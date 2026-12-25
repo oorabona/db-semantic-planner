@@ -22,14 +22,7 @@ import type {
 	WhereOrIntent,
 } from '@dbsp/types';
 import { isParamIntent } from '@dbsp/types';
-import {
-	getNqlBindingRefName,
-	getTrustedNqlRelationFilterFields,
-	isNqlBindingRef,
-	type PredicateScope,
-	predicateFieldPath,
-	predicateScopes,
-} from '@dbsp/types/internal';
+import { getNqlBindingRefName, isNqlBindingRef } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlDelete,
@@ -62,107 +55,6 @@ function assignMutationValue(
 	target[column] = expressionToOperand(value, ctx, fns);
 }
 
-export function collectPredicateBindings(
-	where: WhereIntent | undefined,
-	source: string,
-	ctx: CompilerContext,
-	bindings: ReadonlyMap<string, QueryIntent>,
-	references: Set<string>,
-	scopes: readonly PredicateScope[] = [{ table: source }],
-): void {
-	if (!where) return;
-	const recordPath = (segments: readonly string[], from = source) => {
-		const path = ctx.validator?.resolveDeclaredPath(from, segments);
-		if (path?.ok) {
-			for (const hop of path.hops)
-				if (bindings.has(hop.toTable)) references.add(hop.toTable);
-			return path.targetTable;
-		}
-	};
-	if ('field' in where) {
-		const { table, relations } = predicateFieldPath(
-			where,
-			scopes,
-			(table, name) => ctx.validator?.getRelation(table, name) !== undefined,
-		);
-		if (relations.length > 0) recordPath(relations, table);
-	}
-	switch (where.kind) {
-		case 'and':
-		case 'or':
-			for (const condition of where.conditions)
-				collectPredicateBindings(
-					condition,
-					source,
-					ctx,
-					bindings,
-					references,
-					scopes,
-				);
-			return;
-		case 'not':
-			collectPredicateBindings(
-				where.condition,
-				source,
-				ctx,
-				bindings,
-				references,
-				scopes,
-			);
-			return;
-		case 'in':
-			if (where.subquery) {
-				const query = where.subquery;
-				if (bindings.has(query.from)) references.add(query.from);
-				collectPredicateBindings(
-					query.where,
-					query.from,
-					ctx,
-					bindings,
-					references,
-					[{ table: query.from }, ...scopes],
-				);
-			}
-			return;
-		case 'exists':
-		case 'notExists':
-		case 'relationFilter': {
-			const trusted = getTrustedNqlRelationFilterFields(where);
-			if (trusted !== undefined) {
-				for (const hop of trusted.hops)
-					if (bindings.has(hop.target)) references.add(hop.target);
-				if (bindings.has(trusted.targetTable))
-					references.add(trusted.targetTable);
-				collectPredicateBindings(
-					where.where,
-					trusted.targetTable,
-					ctx,
-					bindings,
-					references,
-					predicateScopes(where, trusted.targetTable, scopes),
-				);
-				return;
-			}
-			const segments =
-				typeof where.relation === 'string'
-					? where.relation.split('.')
-					: where.relation;
-			const target = recordPath(segments);
-			if (target !== undefined) {
-				collectPredicateBindings(
-					where.where,
-					target,
-					ctx,
-					bindings,
-					references,
-					predicateScopes(where, target, scopes),
-				);
-			}
-			return;
-		}
-	}
-}
-
 /**
  * Compile a mutation pipeline (mutation + clauses like RETURNING).
  */
@@ -173,7 +65,8 @@ export function compileMutationPipeline(
 	bindings?: Map<string, QueryIntent>,
 	lexical?: {
 		readonly mutationBindings: ReadonlyMap<string, MutationIntent>;
-		readonly references: Set<string>;
+		readonly references: ReadonlySet<string>;
+		readonly relationReads: (mutation: MutationIntent) => readonly string[];
 		readonly dependencies: ReadonlyMap<string, readonly string[]>;
 	},
 ): { mutation: MutationIntent; returning?: readonly string[] } {
@@ -182,15 +75,6 @@ export function compileMutationPipeline(
 	let mutation = compileMutation(pipeline.mutation, ctx, fns, bindings);
 	if (mutation.type === 'insert_from' || mutation.type === 'upsert_from') {
 		const source = mutation.source;
-		if (bindings?.size && lexical !== undefined) {
-			collectPredicateBindings(
-				mutation.where,
-				source,
-				ctx,
-				bindings,
-				lexical.references,
-			);
-		}
 		const sourceKind = lexical?.mutationBindings.has(source)
 			? 'write-binding'
 			: bindings?.has(source)
@@ -199,9 +83,12 @@ export function compileMutationPipeline(
 		const canInlineRead =
 			sourceKind === 'read-binding' &&
 			(lexical?.dependencies.get(source)?.length ?? 0) === 0;
-		const roots = [...(lexical?.references ?? [])].filter(
-			(name) => name !== source || !canInlineRead,
-		);
+		const roots = [
+			...new Set([
+				...(lexical?.references ?? []),
+				...(lexical?.relationReads(mutation) ?? []),
+			]),
+		].filter((name) => name !== source || !canInlineRead);
 		const reads: Record<string, readonly string[]> = Object.create(null);
 		const reachable = new Set(roots);
 		for (const name of reachable) {

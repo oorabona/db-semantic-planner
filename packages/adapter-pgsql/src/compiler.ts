@@ -1780,10 +1780,7 @@ export class PlanCompiler {
 				? this.allocateBindingRelationAlias()
 				: undefined;
 			const junctionTable = hasCompleteManyToManyProof
-				? resolveDeclaredIdentifier(this.declaredNames, this.dbCasing, {
-						kind: 'table',
-						table: fields.through!,
-					})
+				? this.tableIdentifier(fields.through!, true)
 				: undefined;
 			const junctionSchema = hasCompleteManyToManyProof
 				? this.schemaForRangeVar(plan, fields.through!)

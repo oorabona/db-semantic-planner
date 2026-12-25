@@ -5,7 +5,7 @@
  */
 
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { createHookManager, createOrm, eq } from '@dbsp/core';
+import { createHookManager, createOrm, eq, nqlRaw } from '@dbsp/core';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -270,6 +270,286 @@ b | select double`.all(),
 		).rejects.toThrow(
 			/unsupported snapshot shape \(#186\).*computed-expression column 'double'/,
 		);
+	});
+
+	// The binding `posts` has post 1 under author 1. The update moves it to author
+	// 2 in the table, so a statement that reads the table answers with author 2.
+	describe('a binding that a relation reads after a mutation (#2012)', () => {
+		const captured = 'posts | select id, title, authorId | bind posts';
+		const moved =
+			'update posts set authorId = 2 where id = 1 | select id | bind moved';
+		const run = async (...statements: string[]) => {
+			const orm = createOrm({
+				schema: blogSchema,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const undo = new Error('undo');
+			let rows: unknown;
+			await orm
+				.transaction(async (trx) => {
+					rows = await trx.nql`${nqlRaw(statements.join('\n'))}`.all();
+					throw undo;
+				})
+				.catch((error: unknown) => {
+					if (error !== undo) throw error;
+				});
+			return rows;
+		};
+
+		it.each<[string, string, unknown]>([
+			[
+				'a quantifier',
+				'authors | where some(posts, id = 1) | select id',
+				[{ id: 1 }],
+			],
+			[
+				'a quantifier with an alias, under not',
+				'authors | where not (some(posts as p, p.id = 1)) | select id',
+				[{ id: 2 }],
+			],
+			['a path', 'authors | where posts.id = 1 | select id', [{ id: 1 }]],
+			[
+				'a relation on the way to another',
+				'comments | where id = 1 and post.author.id = 1 | select id',
+				[{ id: 1 }],
+			],
+			[
+				'a subquery',
+				'companies | where id in (authors | where some(posts, id = 1) | select id) | select id',
+				[{ id: 1 }],
+			],
+			[
+				'a condition after group by',
+				'authors | group by id | where some(posts, id = 1) | select id',
+				[{ id: 1 }],
+			],
+			[
+				'a selected path',
+				'comments | where id = 1 | select id, post.authorId',
+				[{ id: 1, post: { authorId: 1 } }],
+			],
+			[
+				'a selected path with several rows',
+				'authors | where id = 2 | select id, posts.id',
+				[{ id: 2, posts: [{ id: 3 }, { id: 5 }] }],
+			],
+			[
+				'a joined path',
+				'comments | where id = 1 | select id, post.authorId | flat',
+				[{ id: 1, 'post.authorId': 1 }],
+			],
+			[
+				'a selected case',
+				"comments | where id = 1 | select id, case when post.authorId = 1 then 'one' else 'two' end as author",
+				[{ id: 1, author: 'one' }],
+			],
+			[
+				'the result of a selected case',
+				'comments | where id = 1 | select id, case when id = 1 then (authors | where some(posts, id = 1) | select max(id)) else 0 end as author',
+				[{ id: 1, author: 1 }],
+			],
+			[
+				'the other result of a selected case',
+				'comments | where id = 1 | select id, case when id = 2 then 0 else (authors | where some(posts, id = 1) | select max(id)) end as author',
+				[{ id: 1, author: 1 }],
+			],
+			[
+				'a selected subquery',
+				'companies | select id, (authors | where some(posts, id = 1) | select max(id)) as author',
+				[{ id: 1, author: 1 }],
+			],
+			[
+				'the condition of an update',
+				"update authors set name = 'z' where some(posts, id = 1) | select id",
+				[{ id: 1 }],
+			],
+			[
+				'the value of an update',
+				"update comments set content = case when post.authorId = 1 then 'one' else 'two' end where id = 1 | select content",
+				[{ content: 'one' }],
+			],
+			[
+				'the condition of a delete',
+				'delete from comments where id = 1 and post.authorId = 1 | select id',
+				[{ id: 1 }],
+			],
+			[
+				'a subquery of a delete',
+				'delete from comments where id in (authors | where some(posts, id = 1) | select id) | select id',
+				[{ id: 1 }],
+			],
+		])('reads the captured rows in %s', async (_, last, rows) => {
+			expect(await run(captured, moved, last)).toEqual(rows);
+		});
+
+		it.each<[string, string, unknown]>([
+			[
+				'a quantifier',
+				'c | where id = 1 and some(post, authorId = 1) | select id',
+				[{ id: 1 }],
+			],
+			[
+				'a selected path',
+				'c | where id = 1 | select id, post.authorId',
+				[{ id: 1, 'post.authorId': 1 }],
+			],
+		])('reads them from another binding, in %s', async (_, last, rows) => {
+			expect(
+				await run(
+					captured,
+					'comments | select id, postId | bind c',
+					moved,
+					last,
+				),
+			).toEqual(rows);
+		});
+
+		it.each([
+			[
+				'insert',
+				'insert into companies from a where not (id in (authors | where some(posts, id = 1) | select id))',
+				2,
+			],
+			[
+				'upsert',
+				'upsert into companies on id from a where id in (authors | where some(posts, id = 1) | select id)',
+				1,
+			],
+		])('copies by the captured rows, in an %s', async (_, copy, id) => {
+			expect(
+				await run(
+					captured,
+					'authors | select id, name | bind a',
+					moved,
+					`${copy} | select id`,
+				),
+			).toEqual([{ id }]);
+		});
+
+		it('reads a captured count', async () => {
+			expect(
+				await run(
+					'posts | where id < 10 | group by authorId | select authorId, count(*) as total | bind posts',
+					'update posts set authorId = 2 where authorId = 1 | select authorId | bind moved',
+					'authors | where some(posts, total = 3) | select id',
+				),
+			).toEqual([{ id: 1 }]);
+		});
+
+		it('keeps a computed column that is read before the write only', async () => {
+			expect(
+				await run(
+					'posts | select id, authorId, id * 2 as double | bind posts',
+					'authors | where some(posts, double = 2) | select id | bind a',
+					moved,
+					'a | select id',
+				),
+			).toEqual([{ id: 1 }]);
+		});
+
+		it.each<[string, string, unknown]>([
+			['alone', 'authors | where some(posts, id < 3) | select id', [{ id: 2 }]],
+			[
+				'beside a condition that writes the name',
+				'authors | where some(posts, id = 2) or id in (posts | select authorId) | select id',
+				[{ id: 2 }],
+			],
+			[
+				'beside a condition that finds nothing in the name',
+				'authors | where some(posts, id = 1) or id in (posts | where id = 2 | select authorId) | select id',
+				[{ id: 2 }],
+			],
+			[
+				'in the condition of an update',
+				"update authors set name = 'z' where some(posts, id < 3) | select id",
+				[{ id: 2 }],
+			],
+			[
+				'in the condition of an insert',
+				'insert into companies from a where id in (authors | where some(posts, id = 1) | select id) | select id',
+				[{ id: 2 }],
+			],
+		])('reads the rows a write returned, %s (#2068)', async (_, last, rows) => {
+			expect(
+				await run(
+					'authors | select id, name | bind a',
+					'update posts set authorId = 2 where id = 1 | select id, authorId | bind posts',
+					last,
+				),
+			).toEqual(rows);
+		});
+
+		it('reads a binding it cannot capture after a write to another table', async () => {
+			expect(
+				await run(
+					'posts | where id < 10 | group by authorId | select authorId, sum(id) as total | bind posts',
+					"update comments set content = 'z' where id = 1 | select id | bind changed",
+					'authors | where some(posts, total = 7) | select id',
+				),
+			).toEqual([{ id: 1 }]);
+		});
+
+		it('counts a write to a partition as a write to its table', async () => {
+			const adapter = await getTestAdapter();
+			const pool = await getTestPool();
+			const name = `${SCHEMA}_partitions`;
+			await sql.raw(`DROP SCHEMA IF EXISTS ${name} CASCADE`).execute(pool);
+			await sql.raw(`CREATE SCHEMA ${name}`).execute(pool);
+			try {
+				await sql
+					.raw(
+						`CREATE TABLE ${name}.customers (id int PRIMARY KEY);
+						CREATE TABLE ${name}.orders (id int PRIMARY KEY, customer_id int REFERENCES ${name}.customers) PARTITION BY RANGE (id);
+						CREATE TABLE ${name}.recent_orders PARTITION OF ${name}.orders FOR VALUES FROM (1) TO (100);
+						CREATE TABLE ${name}.lines (id int PRIMARY KEY, order_id int REFERENCES ${name}.orders ON DELETE CASCADE);
+						CREATE TABLE ${name}.labels (id int PRIMARY KEY, order_id int REFERENCES ${name}.recent_orders ON DELETE CASCADE);
+						CREATE TABLE ${name}.logs (id int PRIMARY KEY);
+						INSERT INTO ${name}.customers VALUES (1);
+						INSERT INTO ${name}.orders VALUES (1, 1);`,
+					)
+					.execute(pool);
+				const orm = createOrm({
+					model: await adapter.introspect({ schema: name }),
+					adapter,
+				}).withSchema(name);
+				const after = (table: string) =>
+					orm.nql`${nqlRaw(
+						`orders | select id, customer_id, id * 2 as double | bind orders
+delete from ${table} where id = 1 | select id | bind gone
+customers | where some(orders, double = 2) | select id`,
+					)}`.all();
+				expect(await after('logs')).toEqual([{ id: 1 }]);
+				await expect(after('recent_orders')).rejects.toThrow(
+					'unsupported snapshot shape (#186)',
+				);
+				// The keys of other tables follow the rows, up and down the tree.
+				for (const [read, table, reader] of [
+					['lines', 'recent_orders', 'orders'],
+					['labels', 'orders', 'recent_orders'],
+				])
+					await expect(
+						orm.nql`${nqlRaw(
+							`${read} | select id, order_id, id * 2 as double | bind ${read}
+delete from ${table} where id = 1 | select id | bind gone
+${reader} | where some(${read}, double = 2) | select id`,
+						)}`.all(),
+					).rejects.toThrow('unsupported snapshot shape (#186)');
+			} finally {
+				await sql.raw(`DROP SCHEMA ${name} CASCADE`).execute(pool);
+			}
+		});
+
+		it('refuses a binding it cannot capture', async () => {
+			await expect(
+				run(
+					'posts | select id, authorId, id * 2 as double | bind posts',
+					moved,
+					'authors | where some(posts, id = 1) | select id',
+				),
+			).rejects.toThrow(
+				"NQL compilation failed: read binding referenced across a mutation: unsupported snapshot shape (#186): snapshotting currently supports only a direct single-table column projection; binding 'posts' has computed-expression column 'double', so it cannot be materialized - move the reference before the mutation, or bind the mutation RETURNING result.",
+			);
+		});
 	});
 
 	it('rolls back the whole program when a later mutation fails', async () => {

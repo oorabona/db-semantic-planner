@@ -20,7 +20,7 @@ import {
 	sortBy,
 	sqlColumnRefStar,
 } from '../../ast-helpers.js';
-import { sourceBindingFor } from '../../binding-registry.js';
+import { rangeBinding, sourceBindingFor } from '../../binding-registry.js';
 import {
 	requireRelationTargetColumns,
 	resolveRelationTarget,
@@ -65,6 +65,35 @@ function emittedQualifierColumn(
 		emittedRange(qualifier, ctx),
 		ctx.declaredNames,
 	);
+}
+
+/** The names a traversal reads: those of the named query, or of the table. */
+function traversalSource(
+	table: string,
+	alias: string,
+	ctx: ExpressionCompilerContext,
+): {
+	readonly table: SqlIdentifier;
+	readonly schema: SqlIdentifier | undefined;
+	readonly column: (name: string) => SqlIdentifier;
+} {
+	const range = rangeBinding(queryLocal(alias), table, ctx.scope);
+	const source = sourceBindingFor(ctx.scope, queryLocal(table));
+	const casing = ctx.dbCasing ?? 'preserve';
+	return {
+		table:
+			source?.qualifier ??
+			resolveDeclaredIdentifier(ctx.declaredNames, casing, {
+				kind: 'table',
+				table,
+			}),
+		schema:
+			source !== undefined || ctx.schema === undefined
+				? undefined
+				: queryLocal(ctx.schema),
+		column: (name) =>
+			expressionColumnIdentifier(name, range, ctx.declaredNames, casing),
+	};
 }
 
 /**
@@ -124,32 +153,17 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		[pkColumn, fkColumn, selectColumn].map(queryLocal),
 		'traversal column',
 	);
-	const dbTable = resolveDeclaredIdentifier(
-		ctx.declaredNames,
-		ctx.dbCasing ?? 'preserve',
-		{ kind: 'table', table },
-	);
-	const dbPk = resolveDeclaredIdentifier(
-		ctx.declaredNames,
-		ctx.dbCasing ?? 'preserve',
-		{ kind: 'column', table, column: pkColumn },
-	);
-	const dbFk = resolveDeclaredIdentifier(
-		ctx.declaredNames,
-		ctx.dbCasing ?? 'preserve',
-		{ kind: 'column', table, column: fkColumn },
-	);
+	const source = traversalSource(table, '__n', ctx);
+	const dbTable = source.table;
+	const dbPk = source.column(pkColumn);
+	const dbFk = source.column(fkColumn);
 	const dbOuter = emittedQualifier(ctx, outerAlias);
 	const dbOuterSeed = emittedQualifierColumn(
 		ctx,
 		outerAlias,
 		outerSeedColumn ?? (isAncestors ? fkColumn : pkColumn),
 	);
-	const schemaName =
-		ctx.schema === undefined ||
-		sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
-			? undefined
-			: queryLocal(ctx.schema);
+	const schemaName = source.schema;
 
 	// Inner alias for CTE iterations
 	const innerAlias = '__n';
@@ -420,11 +434,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 	};
 
 	// Build final SELECT with json_agg
-	const dbSelectCol = resolveDeclaredIdentifier(
-		ctx.declaredNames,
-		ctx.dbCasing ?? 'preserve',
-		{ kind: 'column', table, column: selectColumn },
-	);
+	const dbSelectCol = source.column(selectColumn);
 	const finalSelect: SelectStmt = {
 		targetList: [
 			{
@@ -585,26 +595,11 @@ export const singleHopPseudoHandler: ExpressionHandler = {
 			[pkColumn, fkColumn, targetColumn].map(queryLocal),
 			'traversal column',
 		);
-		const dbTable = resolveDeclaredIdentifier(
-			ctx.declaredNames,
-			ctx.dbCasing ?? 'preserve',
-			{ kind: 'table', table },
-		);
-		const dbPk = resolveDeclaredIdentifier(
-			ctx.declaredNames,
-			ctx.dbCasing ?? 'preserve',
-			{ kind: 'column', table, column: pkColumn },
-		);
-		const schemaName =
-			ctx.schema === undefined ||
-			sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
-				? undefined
-				: queryLocal(ctx.schema);
-		const dbCol = resolveDeclaredIdentifier(
-			ctx.declaredNames,
-			ctx.dbCasing ?? 'preserve',
-			{ kind: 'column', table, column: targetColumn },
-		);
+		const source = traversalSource(table, '__p', ctx);
+		const dbTable = source.table;
+		const dbPk = source.column(pkColumn);
+		const schemaName = source.schema;
+		const dbCol = source.column(targetColumn);
 		const outerAlias = emittedQualifier(ctx, ctx.currentAlias ?? ctx.rootTable);
 		const outerParentFk = emittedQualifierColumn(
 			ctx,
@@ -676,11 +671,7 @@ export const singleHopPseudoHandler: ExpressionHandler = {
 									{ String: { sval: innerAlias } },
 									{
 										String: {
-											sval: resolveDeclaredIdentifier(
-												ctx.declaredNames,
-												ctx.dbCasing ?? 'preserve',
-												{ kind: 'column', table, column: fkColumn },
-											),
+											sval: source.column(fkColumn),
 										},
 									},
 								],
@@ -735,26 +726,11 @@ export const chainedPseudoHandler: ExpressionHandler = {
 			throw new Error('Chained pseudo handler requires traversals array');
 		}
 
-		const dbTable = resolveDeclaredIdentifier(
-			ctx.declaredNames,
-			ctx.dbCasing ?? 'preserve',
-			{ kind: 'table', table },
-		);
-		const dbPk = resolveDeclaredIdentifier(
-			ctx.declaredNames,
-			ctx.dbCasing ?? 'preserve',
-			{ kind: 'column', table, column: pkColumn },
-		);
-		const dbFk = resolveDeclaredIdentifier(
-			ctx.declaredNames,
-			ctx.dbCasing ?? 'preserve',
-			{ kind: 'column', table, column: fkColumn },
-		);
-		const schemaName =
-			ctx.schema === undefined ||
-			sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
-				? undefined
-				: queryLocal(ctx.schema);
+		const source = traversalSource(table, '__p', ctx);
+		const dbTable = source.table;
+		const dbPk = source.column(pkColumn);
+		const dbFk = source.column(fkColumn);
+		const schemaName = source.schema;
 
 		// Build from innermost to outermost
 		// Start with the final column selection
@@ -769,10 +745,12 @@ export const chainedPseudoHandler: ExpressionHandler = {
 			[pkColumn, fkColumn, targetColumn].map(queryLocal),
 			'traversal column',
 		);
-		const targetCol = resolveDeclaredIdentifier(
-			ctx.declaredNames,
-			ctx.dbCasing ?? 'preserve',
-			{ kind: 'column', table, column: targetColumn },
+		const targetCol = source.column(targetColumn);
+
+		const outerFk = emittedQualifierColumn(
+			ctx,
+			ctx.currentAlias ?? ctx.rootTable,
+			fkColumn,
 		);
 
 		// Build nested subqueries from inside out
@@ -816,7 +794,7 @@ export const chainedPseudoHandler: ExpressionHandler = {
 						ColumnRef: {
 							fields: [
 								{ String: { sval: outerRef } },
-								{ String: { sval: dbFk } },
+								{ String: { sval: i === 0 ? outerFk : dbFk } },
 							],
 						},
 					},

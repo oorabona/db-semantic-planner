@@ -582,9 +582,13 @@ export {
 	isFieldRef,
 	namedRow,
 	type PredicateScope,
-	predicateFieldPath,
-	predicateScopes,
 } from './intent/where-intent.js';
+export {
+	conditionSources,
+	type IntentRelations,
+	mutationSources,
+	querySources,
+} from './intent-sources.js';
 export type {
 	AuthorAttestedNativeDefault,
 	HierarchyIR,

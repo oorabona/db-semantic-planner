@@ -5,6 +5,7 @@
 
 import type {
 	ColumnJsReadType,
+	MutationIntent,
 	NqlBindingColumnTypeInfo,
 	NqlBindingRelationFilterMetadata,
 	NqlBindingVirtualRelation,
@@ -15,6 +16,7 @@ import {
 	describeUnknownRelation,
 	escapeDiagnosticText,
 	explainUnsupportedNqlBindingIncludeHop,
+	type IntentRelations,
 	type NqlBindingIncludeRelationShape,
 	resolveDeclaredRelationPath,
 } from '@dbsp/types/internal';
@@ -656,6 +658,117 @@ export class ColumnValidator {
 		segments: readonly string[],
 	): DeclaredRelationPathResult<ColumnValidatorRelation> {
 		return resolveDeclaredRelationPath(this.schema, sourceTable, segments);
+	}
+
+	/** The relations a path follows from a table or from a named query. */
+	followedRelations(
+		sourceTable: string,
+		segments: readonly string[],
+	): ReturnType<IntentRelations> {
+		const [first, ...rest] = segments;
+		const virtual =
+			first === undefined
+				? undefined
+				: (this.getVirtualBindingRelation(sourceTable, first) ??
+					this.getVirtualBindingScalarRelation(sourceTable, first));
+		const path = virtual
+			? this.resolveDeclaredPath(virtual.targetTable, rest)
+			: this.resolveDeclaredPath(sourceTable, segments);
+		if (!path.ok) return undefined;
+		if (!virtual) return path.relations;
+		return [
+			...virtual.hops,
+			{ target: virtual.targetTable, through: virtual.through },
+			...path.relations,
+		];
+	}
+
+	/**
+	 * The tables whose rows a write can change: its own, and those that the
+	 * actions of foreign keys reach. When the model leaves a doubt, a table
+	 * counts: one too many is an error, one too few is a wrong row. So all the
+	 * partitioned tables and partitions count as one, a key counts whatever its
+	 * schema, and a cascade writes its whole key. Undefined when the schema does
+	 * not list its tables.
+	 */
+	tablesChangedBy(mutation: MutationIntent): ReadonlySet<string> | undefined {
+		const { tables } = this.schema;
+		if (tables === undefined) return undefined;
+		const partitions = [...tables].flatMap(([name, { catalog }]) =>
+			catalog && (catalog.partitioned || catalog.ancestors.length > 0)
+				? [name]
+				: [],
+		);
+		const changed = new Set<string>();
+		const visited = new Set<string>();
+		// `columns` are those an update changes; undefined when rows are deleted.
+		const visit = (table: string, columns?: readonly string[]): void => {
+			const key = JSON.stringify([table, columns]);
+			if (visited.has(key)) return;
+			visited.add(key);
+			const sharing = partitions.includes(table) ? partitions : [table];
+			for (const name of sharing) changed.add(name);
+			for (const [name, { foreignKeys }] of tables)
+				for (const { references, onDelete, onUpdate, ...own } of foreignKeys) {
+					if (own.notEnforced || !sharing.includes(references.table)) continue;
+					const action =
+						columns === undefined
+							? onDelete
+							: references.columns.some((column) =>
+										columns.some((written) =>
+											ColumnValidator.columnsMatch(written, column),
+										),
+									)
+								? onUpdate
+								: undefined;
+					if (action === 'CASCADE')
+						visit(name, columns === undefined ? undefined : own.columns);
+					else if (action === 'SET NULL' || action === 'SET DEFAULT')
+						visit(
+							name,
+							(columns === undefined && own.onDeleteColumns) || own.columns,
+						);
+				}
+		};
+		visit(mutation.table, this.updatedColumns(mutation));
+		return changed;
+	}
+
+	/** The columns that a write changes in existing rows; undefined for a delete. */
+	private updatedColumns(
+		mutation: MutationIntent,
+	): readonly string[] | undefined {
+		switch (mutation.type) {
+			case 'delete':
+				return undefined;
+			case 'insert':
+			case 'insert_from':
+			case 'insert_select':
+				return [];
+			case 'update':
+				return Object.keys(mutation.set);
+			case 'upsert': {
+				const { action, onConflict } = mutation;
+				if (action.type === 'doNothing') return [];
+				const conflict = 'columns' in onConflict ? onConflict.columns : [];
+				return Object.keys(action.set ?? {}).filter(
+					(column) => !conflict.includes(column),
+				);
+			}
+			default: {
+				const all = this.schema
+					.getTable(mutation.table)
+					?.columns.map(({ name }) => name);
+				const conflict =
+					mutation.type === 'upsert_from' ? mutation.conflictColumns : [];
+				return (all ?? []).filter(
+					(name) =>
+						!conflict.some((column) =>
+							ColumnValidator.columnsMatch(column, name),
+						),
+				);
+			}
+		}
 	}
 
 	/** The table a relation path ends at; `written` is the caller's construct. */
