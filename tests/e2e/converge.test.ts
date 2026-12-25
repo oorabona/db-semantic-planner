@@ -20213,6 +20213,159 @@ describe('PostgreSQL schema migration', () => {
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
+		describe('an index declared in another form than the stored one (#1276)', () => {
+			const keyed = (
+				index: Omit<TableIR['indexes'][number], 'name'>,
+				codeType = 'text',
+			): TableIR => ({
+				name: 'keyed',
+				columns: [
+					intColumn('id'),
+					{ ...textColumn('code', true), originalDbType: codeType },
+					intColumn('group_id', true),
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [{ name: 'keyed_index', ...index }],
+			});
+			const lower = { columns: [], expressions: ['lower(code)'] };
+
+			it.each([
+				[
+					'an implicit cast',
+					{ columns: ['group_id'], expressions: ['lower(code)'] },
+					'varchar',
+				],
+				[
+					'a column among the expressions',
+					{ columns: [], expressions: ['lower(code)', 'group_id'] },
+				],
+				[
+					'a column before the expression',
+					{ columns: [], expressions: ['group_id', 'lower(code)'] },
+				],
+				[
+					'the default operator class',
+					{ columns: ['group_id'], opclass: { group_id: 'int4_ops' } },
+				],
+				[
+					'a collation',
+					{ columns: [], expressions: ['lower(code) COLLATE "C"'] },
+				],
+				['a sort order', { columns: [], expressions: ['lower(code) DESC'] }],
+				['other spacing', { columns: [], expressions: ['lower( code )'] }],
+				[
+					'an IN list',
+					{
+						columns: [],
+						expressions: ["(code IN ('a','b'))"],
+					},
+					'varchar',
+				],
+			] as [string, Omit<TableIR['indexes'][number], 'name'>, string?][])(
+				'%s: the next calls find no drift',
+				async (_name, index, codeType) => {
+					const table = keyed(index, codeType);
+					const target = await managedTables([table]);
+					const pool = await getTestPool();
+					const before = await liveIndexOid(target, 'keyed_index');
+					for (const mode of ['check', 'apply'] as const)
+						await expect(
+							migratePgInternal(pool, model([table]), { schema: target, mode }),
+						).resolves.toMatchObject({ kind: 'no-drift' });
+					await expect(liveIndexOid(target, 'keyed_index')).resolves.toBe(
+						before,
+					);
+				},
+			);
+
+			it.each([
+				['another expression', { columns: [], expressions: ['upper(code)'] }],
+				['another sort order', { ...lower, expressions: ['lower(code) DESC'] }],
+				[
+					'another collation',
+					{ ...lower, expressions: ['lower(code) COLLATE "C"'] },
+				],
+				['uniqueness', { ...lower, unique: true }],
+				[
+					'another operator class',
+					{ ...lower, expressions: ['lower(code) text_pattern_ops'] },
+				],
+				[
+					'a column that is not there',
+					{ ...lower, expressions: ['lower(gone)'] },
+				],
+			] as [string, Omit<TableIR['indexes'][number], 'name'>][])(
+				'%s is still a difference',
+				async (_name, index) => {
+					const target = await managedTables([keyed(lower)]);
+					const pool = await getTestPool();
+					await expect(
+						migratePgInternal(pool, model([keyed(index)]), {
+							schema: target,
+							mode: 'check',
+						}),
+					).rejects.toMatchObject({ refusal: 'unsupported-change' });
+				},
+			);
+
+			it('an invalid one is paired and gets the REINDEX repair', async () => {
+				const table = keyed({ columns: [], expressions: ['lower( code )'] });
+				const target = await managedTables([table]);
+				await invalidate(target, 'keyed_index');
+				const error = await refusalOf(
+					migratePgInternal(await getTestPool(), model([table]), {
+						schema: target,
+						mode: 'check',
+					}),
+				);
+				expect(error.detail).toContain(
+					`converge refuses invalid index "keyed_index" on "keyed"`,
+				);
+				expect(error.detail).toContain(
+					`run REINDEX INDEX "${target}"."keyed_index"`,
+				);
+			});
+
+			it('an index PostgreSQL cannot build hides neither itself nor the next one', async () => {
+				const table = keyed({ columns: [], expressions: ['lower( code )'] });
+				const indexes = (first: string) => ({
+					...table,
+					indexes: [
+						{ name: 'a_index', columns: [], expressions: [first] },
+						...table.indexes,
+					],
+				});
+				const target = await managedTables([indexes('upper(code)')]);
+				await expect(
+					migratePgInternal(
+						await getTestPool(),
+						model([indexes('upper(gone)')]),
+						{ schema: target, mode: 'check' },
+					),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					changes: [{ kind: 'create_index', index: 'a_index' }],
+				});
+			});
+
+			it('another order of the keys is still a difference', async () => {
+				const target = await managedTables([
+					keyed({ columns: [], expressions: ['lower(code)', 'group_id'] }),
+				]);
+				const pool = await getTestPool();
+				await expect(
+					migratePgInternal(
+						pool,
+						model([
+							keyed({ columns: [], expressions: ['group_id', 'lower(code)'] }),
+						]),
+						{ schema: target, mode: 'check' },
+					),
+				).rejects.toMatchObject({ refusal: 'unsupported-change' });
+			});
+		});
+
 		it('B9 / paired by structure: names the live index the comparison paired with another declared name', async () => {
 			const target = await managedTables([parentTable()]);
 			const pool = await getTestPool();

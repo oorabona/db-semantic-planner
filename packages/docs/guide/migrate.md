@@ -262,12 +262,14 @@ managed by dbsp follows its own rules above.
   sets no `statement_timeout` or `transaction_timeout` on the build: the server's settings for the
   session or role apply, and their expiry fails the step. A
   unique index over duplicate rows fails its step and leaves nothing behind. Still refused with the
-  option: an index on a partitioned table, an index on an expression (the comparison recognises an
-  expression index only when it is declared exactly as PostgreSQL stores it, so a build could be
-  planned again on every call), and an index the same call would build while
+  option: an index on a partitioned table, an index on an expression, and an index the same call would build while
   it drops another index of that table (declare the new index under its own name while keeping the
   old one, and remove the old one in a later call once the new one is built, so a failed build never
   follows a committed drop), and an index whose name another relation of the schema already holds. A changed definition of an existing index stays refused.
+  An index with an expression or an operator class can be declared in another form than the one
+  PostgreSQL stores, such as `lower(code)` for `lower((code)::text)`: when the two texts differ,
+  PostgreSQL builds the declared index on a temporary copy of the table and the definitions are
+  compared. A role that may not create temporary tables gets the comparison of the texts.
 - **Foreign key on an existing table.** Planned as two steps in the same call, with no option: an
   `add_foreign_key` that adds the constraint `NOT VALID`, then a `validate_constraint` that validates
   it. The addition takes `SHARE ROW EXCLUSIVE` on both tables, briefly; while it waits for its lock,
