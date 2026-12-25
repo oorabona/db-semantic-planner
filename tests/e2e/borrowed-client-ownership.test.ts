@@ -1329,6 +1329,74 @@ describe('PgAdapter borrowed client ownership', () => {
 		expect(await itemIds()).toEqual([45, 46]);
 	});
 
+	it('keeps a transaction usable when its BEGIN was only queued on the borrowed client', async () => {
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		let committed = false;
+		try {
+			// The client still says that no transaction is open.
+			await client.query('SELECT 1');
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			await Promise.all([
+				client.query('BEGIN'),
+				client.query(
+					`INSERT INTO "${SCHEMA}".items (id, label) VALUES (46, 'before')`,
+				),
+				expect(
+					adapter.introspect({ schema: 'bad\u0000schema' }),
+				).rejects.toMatchObject({ code: '22021' }),
+			]);
+
+			await client.query(
+				`INSERT INTO "${SCHEMA}".items (id, label) VALUES ($1, $2)`,
+				[47, 'after introspect failure behind a queued BEGIN'],
+			);
+			await client.query('COMMIT');
+			committed = true;
+		} finally {
+			if (!committed) {
+				await client.query('ROLLBACK').catch(() => undefined);
+			}
+			client.release();
+		}
+
+		expect(await itemIds()).toEqual([46, 47]);
+	});
+
+	it('undoes only its scratch work when the BEGIN was only queued on the borrowed client', async () => {
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		let committed = false;
+		try {
+			await client.query('SELECT 1');
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				managedTransactions: true,
+			});
+			const [, , scratchRows] = await Promise.all([
+				client.query('BEGIN'),
+				client.query(
+					`INSERT INTO "${SCHEMA}".items (id, label) VALUES (48, 'caller')`,
+				),
+				adapter.withScratchScope((scratch) =>
+					scratch.executeRaw(
+						`INSERT INTO "${SCHEMA}".items (id, label) VALUES (49, 'scratch') RETURNING id`,
+					),
+				),
+			]);
+			expect(scratchRows).toEqual([{ id: 49 }]);
+			await client.query('COMMIT');
+			committed = true;
+		} finally {
+			if (!committed) {
+				await client.query('ROLLBACK').catch(() => undefined);
+			}
+			client.release();
+		}
+
+		expect(await itemIds()).toEqual([48]);
+	});
+
 	it('rolls back an unawaited nested transaction that failed before the parent closes', async () => {
 		const pool = await getTestPool();
 		const client = await pool.connect();

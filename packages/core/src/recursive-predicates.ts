@@ -28,7 +28,9 @@ export function testsNothing(
 ): boolean {
 	return (
 		condition === undefined ||
-		(condition.kind === 'and' && condition.conditions.every(testsNothing))
+		(condition.kind === 'and' &&
+			!(condition as { readonly oneRow?: true }).oneRow &&
+			condition.conditions.every(testsNothing))
 	);
 }
 

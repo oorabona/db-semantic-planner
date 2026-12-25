@@ -4251,6 +4251,156 @@ END $$;`),
 		);
 	});
 
+	describe('relations that are not tables (#1722)', () => {
+		const wrapper = `ddl_keep_fdw_${suffix}`;
+		const server = `ddl_keep_server_${suffix}`;
+		const foreign = (sql: string) => [
+			`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
+			`CREATE SERVER ${server} FOREIGN DATA WRAPPER ${wrapper}`,
+			`${sql} SERVER ${server}`,
+		];
+		afterEach(async () => {
+			await executeDdl([
+				`DROP SERVER IF EXISTS ${server} CASCADE`,
+				`DROP FOREIGN DATA WRAPPER IF EXISTS ${wrapper} CASCADE`,
+			]);
+		});
+		const relations = [
+			{
+				name: 'a view',
+				ddl: ['CREATE VIEW $S.other AS SELECT 1 AS x'],
+			},
+			{
+				name: 'a foreign table',
+				ddl: foreign('CREATE FOREIGN TABLE $S.other (x integer)'),
+			},
+		];
+
+		it('reads what each relation is', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.kept (id integer)',
+					'CREATE VIEW $S.reader AS SELECT 1 AS x',
+					'CREATE TABLE $S.events (id integer) PARTITION BY RANGE (id)',
+					...foreign('CREATE FOREIGN TABLE $S.remote (x integer)'),
+					`CREATE FOREIGN TABLE $S.events_remote PARTITION OF $S.events FOR VALUES FROM (0) TO (10) SERVER ${server}`,
+					`CREATE FOREIGN TABLE $S.kept_remote () INHERITS ($S.kept) SERVER ${server}`,
+					'CREATE TABLE $S.kept_child () INHERITS ($S.kept)',
+					'CREATE TABLE $S.events_local PARTITION OF $S.events FOR VALUES FROM (10) TO (20)',
+				].map(at),
+			);
+			const live = await createPgAdapter(await getTestPool()).introspect({
+				schema: target,
+			});
+			expect(
+				[...live.tables.values()]
+					.map(({ name, catalog }) => [
+						name,
+						catalog?.relation,
+						catalog?.inherits,
+					])
+					.sort(),
+			).toEqual([
+				['events', 'table', false],
+				['events_local', 'table', true],
+				['events_remote', 'foreign-table', true],
+				['kept', 'table', false],
+				['kept_child', 'table', true],
+				['kept_remote', 'foreign-table', true],
+				['reader', 'view', false],
+				['remote', 'foreign-table', false],
+			]);
+		});
+
+		it.each(relations)(
+			'proposes nothing for $name the model does not declare, and still the rest',
+			async ({ ddl }) => {
+				await executeDdl(['CREATE TABLE $S.kept (id integer)', ...ddl].map(at));
+				const diff = await compare([
+					table('kept', [integer('id'), integer('added')]),
+				]);
+				expect(summary(diff)).toEqual([{ kind: 'add_column', table: 'kept' }]);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					`ALTER TABLE "${target}"."kept" ADD COLUMN "added" INTEGER;`,
+				]);
+			},
+		);
+
+		it.each(relations)('compares $name the model declares', async ({ ddl }) => {
+			await executeDdl(ddl.map(at));
+			const diff = await compare([table('other', [text('x')])]);
+			expect(summary(diff)).toEqual([
+				{ kind: 'alter_column_type', table: 'other' },
+			]);
+		});
+
+		it('reports a foreign partition of a kept table, without SQL', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.events (id integer) PARTITION BY RANGE (id)',
+					...foreign(
+						'CREATE FOREIGN TABLE $S.events_remote PARTITION OF $S.events FOR VALUES FROM (0) TO (10)',
+					),
+				].map(at),
+			);
+			const diff = await compare([table('events', [integer('id')], byId)]);
+			expect(summary(diff)).toEqual([
+				{ kind: 'undeclared_partition', table: 'events_remote' },
+			]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+		});
+
+		it('proposes removing a foreign partition with its table, as any partition', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.events (id integer) PARTITION BY RANGE (id)',
+					...foreign(
+						'CREATE FOREIGN TABLE $S.events_remote PARTITION OF $S.events FOR VALUES FROM (0) TO (10)',
+					),
+				].map(at),
+			);
+			const diff = await compare([]);
+			expect(summary(diff)).toEqual([
+				{ kind: 'drop_table', table: 'events' },
+				{ kind: 'drop_table', table: 'events_remote' },
+			]);
+		});
+
+		it('compares a foreign table that inherits from a declared table', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.kept (id integer, gone integer)',
+					...foreign(
+						'CREATE FOREIGN TABLE $S.kept_remote () INHERITS ($S.kept)',
+					),
+				].map(at),
+			);
+			const diff = await compare([table('kept', [integer('id')])]);
+			expect(summary(diff)).toEqual([
+				{ kind: 'drop_column', table: 'kept' },
+				{ kind: 'drop_table', table: 'kept_remote' },
+			]);
+		});
+
+		it('removes a column a view reads only with the view, which it leaves', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.kept (id integer, gone integer)',
+					'CREATE VIEW $S.reader AS SELECT gone FROM $S.kept',
+				].map(at),
+			);
+			const diff = await compare([table('kept', [integer('id')])]);
+			expect(summary(diff)).toEqual([{ kind: 'drop_column', table: 'kept' }]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				`ALTER TABLE "${target}"."kept" DROP COLUMN "gone";`,
+			]);
+			expect(await migrate(diff)).toMatchObject({ code: '2BP01' });
+			expect(
+				await rows("SELECT to_regclass('$S.reader') IS NOT NULL AS kept"),
+			).toEqual([{ kept: true }]);
+		});
+	});
+
 	describe('dependents of a removed object', () => {
 		it.each([
 			{

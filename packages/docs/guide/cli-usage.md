@@ -216,6 +216,13 @@ In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant,
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
 
+The reports write a number inside a JSON value or a `numeric[]` with the digits that PostgreSQL sent,
+also when JavaScript cannot hold it, unless the value is nested thousands of levels deep.
+In `db.value.equals` and the `rows` of `--format json`, such a number can be rounded, or `null` in
+`rows` when it is too large. The rest of such a value can change in a report: `NaN`
+can be `null`, a key written twice can have one value, and an array can lose its bounds. Cast the
+column to text to get exactly what PostgreSQL holds.
+
 When columns of a result have the same name, the CSV and table reports write each of them, in the
 order of the query, if the result has rows. The JSON report and the assertions `db.value.equals` and
 `db.output` read a value by its name, and get the last one. Give each column its own name with `AS`

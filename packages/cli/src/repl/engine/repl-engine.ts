@@ -5,7 +5,6 @@
  * No React/Ink dependency — usable by interactive REPL, batch mode, tests.
  */
 
-import { showIncludedValues } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR } from '@dbsp/core';
 import { NqlLexer } from '@dbsp/nql';
 import { getResolvedIncludeNode } from '@dbsp/types/internal';
@@ -24,6 +23,7 @@ import {
 	getDatabaseName,
 } from '../db-connection.js';
 import { type BatchState, processDotCommand } from '../dot-commands.js';
+import { showIncluded } from '../exact-values.js';
 import { getModeWarning, parseInputMode } from '../mode-escape.js';
 import { compileNqlToSql } from '../nql-executor.js';
 import type { QueryResult } from '../types.js';
@@ -742,7 +742,7 @@ export class ReplEngine {
 					finalSql,
 					result.params,
 				);
-				showIncludedValues(execResult.rows, result.includePayloads);
+				showIncluded(execResult, result.includePayloads);
 				this.emit({
 					type: 'execution-result',
 					result: execResult,
