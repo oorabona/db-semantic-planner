@@ -242,7 +242,8 @@ is interpreted. Converge does not put back any other setting a trigger changes.
 
 These rules apply to a table converge manages under its live identity, which converge checks while it
 plans; DDL another session runs after that check is outside what converge proves. They also apply to what
-converge adds to a table that the same call [adopts](#adopting-an-existing-install). A table created or not
+converge adds to a table that the same call [adopts](#adopting-an-existing-install), where a missing
+index without the option below is refused `adoption-refused`. A table created or not
 managed by dbsp follows its own rules above.
 
 - **Index.** Refused `unsupported-change` (`converge refuses change create_index`) unless you pass
@@ -942,7 +943,7 @@ A restored database can lag the model: the new version of your program declares 
 column that the backup does not have. One call adopts what exists and adds what is missing:
 
 - If the restored schema has no ledger, call `migratePg` with `initialize: 'adopt-existing'`.
-- If it has one that no longer matches the database, the call refuses `incompatible-ledger` or
+- If the backup brought the ledger of another database, the call refuses `incompatible-ledger` or
   `initialization-refused`. Run `runPgReinitializePreflight` once, then make the same call.
 
 The parts that a call adds to a table it adopts are missing columns, indexes and foreign keys, each under the rules of

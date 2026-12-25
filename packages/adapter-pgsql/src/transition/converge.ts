@@ -3092,9 +3092,10 @@ export async function convergePgPhysical(
 				partition === undefined ? [] : [name],
 			),
 		);
-		const addsInheritedColumn = diff.changes.some(
-			(change) =>
-				change.kind === 'add_column' && partitionedTables.has(change.table),
+		const inheritedColumns = new Set(
+			diff.changes.flatMap(({ kind, table, column }) =>
+				kind === 'add_column' && partitionedTables.has(table) ? [column] : [],
+			),
 		);
 		const adoptableTables = [...model.tables.values()].filter((table) =>
 			standingAdoptionRelations === undefined
@@ -3128,7 +3129,7 @@ export async function convergePgPhysical(
 			);
 			const differences =
 				ownChanges.length > 0 ||
-				addsInheritedColumn ||
+				table.columns.some(({ name }) => inheritedColumns.has(name)) ||
 				table.primaryKey === undefined ||
 				table.primaryKey.length === 0
 					? (

@@ -19020,20 +19020,35 @@ describe('PostgreSQL schema migration', () => {
 			const converge = async (
 				target: string,
 				tables: readonly TableIR[],
-				options: Omit<Parameters<typeof migratePgInternal>[2], 'schema'> = {},
+				options: {
+					readonly initialize?: 'adopt-existing';
+					readonly existingTableIndexes?: 'build-in-transaction';
+				} = {},
 			) =>
 				migratePgInternal(await getTestPool(), model(tables), {
 					schema: target,
 					...options,
 				});
 
+			const checkOf = async (
+				target: string,
+				tables: readonly TableIR[],
+				options: {
+					readonly initialize?: 'adopt-existing';
+					readonly existingTableIndexes?: 'build-in-transaction';
+				} = {},
+			) =>
+				migratePgInternal(await getTestPool(), model(tables), {
+					schema: target,
+					...buildOption,
+					...options,
+					mode: 'check',
+				});
+
 			const expectNoDrift = async (
 				target: string,
 				tables: readonly TableIR[],
-			) =>
-				expect(
-					await converge(target, tables, { ...buildOption, mode: 'check' }),
-				).toEqual({ kind: 'no-drift' });
+			) => expect(await checkOf(target, tables)).toEqual({ kind: 'no-drift' });
 
 			const createParent = 'CREATE TABLE @.parent (id integer PRIMARY KEY)';
 			const createChild =
@@ -19057,7 +19072,7 @@ describe('PostgreSQL schema migration', () => {
 					plainParent,
 					rankedChild({ indexes: [childIndex, rankIndex] }),
 				];
-				const adopting = marked
+				const adopting: readonly TableIR[] = marked
 					? desired.map((declared) => ({ ...declared, adopt: true }))
 					: desired;
 				const options = marked ? buildOption : adoptExisting;
@@ -19068,11 +19083,9 @@ describe('PostgreSQL schema migration', () => {
 					'create_index',
 				];
 
-				expect(
-					stepKinds(
-						await converge(target, adopting, { ...options, mode: 'check' }),
-					),
-				).toEqual(steps);
+				expect(stepKinds(await checkOf(target, adopting, options))).toEqual(
+					steps,
+				);
 				expect(await eventCount(target)).toBe(0);
 				await expect(
 					liveIndexOid(target, 'child_rank_index'),
@@ -19416,14 +19429,7 @@ describe('PostgreSQL schema migration', () => {
 				await expect(
 					migratePgInternal(
 						watched,
-						model([
-							childTable([
-								fkTo('parent_id', 'parent', {
-									name: 'child_parent_id_fkey',
-								}),
-							]),
-							plainParent,
-						]),
+						model([childTable([fkTo('parent_id', 'parent')]), plainParent]),
 						{ schema: target, ...adoptExisting },
 					),
 				).rejects.toMatchObject({
