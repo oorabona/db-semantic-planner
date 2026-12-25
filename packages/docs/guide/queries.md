@@ -129,19 +129,23 @@ expression it cannot support.
 
 On a column that is an array, each element of the list is one array: `inArray('tags', [['a', 'b'], ['c']])`
 finds the rows whose `tags` is `{a,b}` or `{c}`. It compiles to `tags IN ($1, $2)`, with one parameter per
-array, so each array counts toward PostgreSQL's limit of 65,535 parameters in one query. An empty list is then a
-constant and has no parameter. On any other column the list is one parameter: `status = ANY ($1)`.
+array, so each array counts toward PostgreSQL's limit of 65,535 parameters in one query. On any other column a list
+that has elements is one parameter: `status = ANY ($1)`.
 
-A single `param()` gives the whole list to `inArray` and `$in`: `inArray('tags', [param(['a', 'b'])])` looks for the
-elements `'a'` and `'b'`. Write `[['a', 'b']]` to look for the array `{a,b}`.
+An empty list finds no row. It compiles to the constant `false` and has no parameter, except in `any` on a column that
+dbsp does not know to be an array: the empty list is then the parameter.
+
+A single `param()` gives the whole list to `inArray` and `$in`: `inArray('id', [param([1, 2])])` is
+`inArray('id', [1, 2])`. On an array column, `inArray('tags', [param(['a', 'b'])])` thus lists `'a'` and `'b'`, which
+are not arrays, and PostgreSQL refuses them. Write `[['a', 'b']]` to look for the array `{a,b}`.
 
 dbsp must know that the column is an array. Its `dbType` says so, as `text[]` does, and an output that passes such a
 column on or casts to such a type keeps it. dbsp does not know it for a domain over an array, nor for every computed
-output, such as the result of most functions. The list is then one parameter, and PostgreSQL refuses it. Cast the
-output, for example `cast(ref('computed'), 'text[]')`.
+output, such as the result of most functions. A list of arrays is then one parameter, and PostgreSQL refuses it. Cast
+the output, for example `cast(ref('computed'), 'text[]')`.
 
-In NQL, `tags in (${['a', 'b']})` gives the whole list, so its elements are `'a'` and `'b'`. To look for the array
-`{a,b}`, write the list around it: `tags in (${[['a', 'b']]})`.
+In NQL, `tags in (${['a', 'b']})` gives the whole list, so its elements are `'a'` and `'b'`, and PostgreSQL refuses them. To look for the
+array `{a,b}`, write the list around it: `tags in (${[['a', 'b']]})`.
 
 A query builder (`orm.select(...)`, `subquery('t').select('col')`) is a scalar subquery: `eq('id', builder)`,
 `{ id: builder }` and `{ id: { $gt: builder } }` compare with `(SELECT …)`, the object-filter operators compiling as

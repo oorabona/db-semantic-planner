@@ -1308,17 +1308,19 @@ function compileResolvedConditionUnchecked(
 			const values = Array.isArray(tree.values.value)
 				? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
 				: [];
-			// First, because it refuses a wrong composite declaration.
+			const arrayType = leftType(tree.left, ctx, state);
+			const isArray =
+				arrayType !== undefined && isKnownNativeArrayType(arrayType);
+			// As for an empty IN list, no operand is compiled.
+			if (isArray && values.length === 0) return booleanConstNode(false);
+			// It refuses a wrong composite declaration, so an array needs it too.
 			const type =
 				writeSourceType === 'pg_catalog.uuid'
 					? { cast: writeSourceType }
 					: writeSourceType === 'deferred'
 						? undefined
 						: comparisonType(tree.left, ctx, state);
-			const arrayType = leftType(tree.left, ctx, state);
-			if (arrayType !== undefined && isKnownNativeArrayType(arrayType)) {
-				// As for an empty IN list, no operand is compiled.
-				if (values.length === 0) return booleanConstNode(false);
+			if (isArray)
 				return compileInValues(
 					left(tree.left),
 					state,
@@ -1327,7 +1329,6 @@ function compileResolvedConditionUnchecked(
 					arrayType,
 					true,
 				);
-			}
 			const node = compileAny(left(tree.left), values, state, type);
 			return writeSourceType === 'deferred'
 				? Object.assign(node, { deferredWriteSourceUuid: true })

@@ -411,7 +411,7 @@ WHERE employees.name LIKE $1
 
 ### IN (Value List)
 
-Check membership against a list of values. The list is bound as one array parameter. On a column that dbsp knows to be an array, each element is one parameter: see [queries](../guide/queries.md).
+Check membership against a list of values. The list is bound as one array parameter, and an empty list has no parameter. On a column that dbsp knows to be an array, each element is one parameter: see [queries](../guide/queries.md).
 
 ```nql
 employees | where departmentId in (1, 2, 3)

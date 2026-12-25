@@ -275,6 +275,12 @@ d | where id > ${0} and labels in (${['a', 'b']}, ${['c']}) | select id | order 
 update docs set body = ${'1'} where id = ${-1} | select id | bind updated
 saved | where labels in (${lists}) | select id | order by id`;
 			expect(await stored.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const guarded = scoped.nql`docs | select id, labels | bind saved
+update docs set body = ${'1'} where id = ${-1} | select id | bind updated
+saved | where labels = ${['a', null]} | select id`;
+			expect(guarded.dump().sql).toBe(
+				"WITH saved(id, labels) AS (SELECT NULL::integer AS id, NULL::text[] AS labels WHERE false) SELECT saved.id FROM saved WHERE saved.labels = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
+			);
 
 			const negated = {
 				kind: 'in',
@@ -292,6 +298,17 @@ saved | where labels in (${lists}) | select id | order by id`;
 				expect(sql).toBe(`SELECT docs.* FROM ${SCHEMA}.docs WHERE false`);
 				expect(params).toEqual([]);
 				expect(await ids(not(none))).toEqual([1, 2, 3, 4, 5, 6, 7, 30, 31, 32]);
+			}
+			expect(await ids(any('labels', [['c'], null] as never))).toEqual([30]);
+			// A single param() is the whole list, here of arrays written as text.
+			const texts = [param(['{a,b}', '{c}'])];
+			for (const where of [
+				inArray('labels', texts as never),
+				{ labels: { $in: texts } } as unknown as Where,
+			]) {
+				const query = scoped.select('docs').where(where);
+				expect(query.dump().params).toEqual(['{a,b}', '{c}']);
+				expect(await ids(where)).toEqual([1, 30]);
 			}
 			// With a NULL in the list, an array that no element equals is neither
 			// in the list nor out of it.
@@ -395,7 +412,11 @@ saved | where labels in (${lists}) | select id | order by id`;
 						.select('docs')
 						.where(inArray('labels', [['z'], ['a', null]]))
 						.all(),
-				).rejects.toMatchObject({ code: '22P02' });
+				).rejects.toMatchObject({
+					code: '22P02',
+					message:
+						'invalid input syntax for type integer: "in list: SQL NULL cells were bound as text; array_nulls must be on; array length 2"',
+				});
 			} finally {
 				await client.query('ROLLBACK');
 				client.release();
