@@ -1030,7 +1030,9 @@ const LEAD_SCHEMA = 'nql_nested_quantifiers_lead_e2e';
 afterAll(async () => {
 	try {
 		const pool = await getTestPool();
-		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA}, ${LEAD_SCHEMA} CASCADE`);
+		await pool.query(
+			`DROP SCHEMA IF EXISTS ${SCHEMA}, ${LEAD_SCHEMA}, ${PERIOD} CASCADE`,
+		);
 	} finally {
 		await closeTestDb();
 	}
@@ -1478,7 +1480,7 @@ describe('every() and a condition that is NULL (#1875)', () => {
 });
 
 // A period is one value: through a relation, one related row holds both of its
-// bounds (#2011). The relation is named apart from its table, `purchases`. Ada has orders on 2023-12-31 and 2024-04-02, none in the
+// bounds (#2011). The relation is named apart from its table, `purchases`. Ada has orders on 2023-12-30 and 2024-04-02, none in the
 // first quarter of 2024; Bob has one on 2024-02-01; Cy has none.
 const PERIOD = 'nql_period_one_row_e2e';
 const periodDefinition = schema({
@@ -1511,7 +1513,7 @@ const PERIOD_SETUP = `
 	INSERT INTO ${PERIOD}.departments VALUES (1, 'd1'), (2, 'd2');
 	INSERT INTO ${PERIOD}.employees VALUES (1, 'Ada', 1), (2, 'Bob', 2), (3, 'Cy', 1);
 	INSERT INTO ${PERIOD}.orders VALUES
-		(10, 1, '2023-12-31 12:00+00'),
+		(10, 1, '2023-12-30 12:00+00'),
 		(11, 1, '2024-04-02 12:00+00'),
 		(12, 2, '2024-02-01 12:00+00');
 `;
@@ -1556,6 +1558,13 @@ describe('a period through a relation tests one related row (#2011)', () => {
 			label: 'a path from the alias of a quantifier',
 			nql: "departments | where some(staff as s, s.purchases.placed_at in '2024-Q1') | select id",
 			sql: `SELECT departments.id FROM ${PERIOD}.departments WHERE EXISTS (SELECT 1 FROM ${PERIOD}.employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees_exists_0.id = orders_exists_1.employee_id AND ${inQuarter('orders_exists_1')}))`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+		{
+			label: 'a path from the alias of an enclosing quantifier',
+			nql: "departments | where some(staff as s, some(department as d, s.purchases.placed_at in '2024-Q1')) | select id",
+			sql: `SELECT departments.id FROM ${PERIOD}.departments WHERE EXISTS (SELECT 1 FROM ${PERIOD}.employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM ${PERIOD}.departments AS departments_exists_1 WHERE employees_exists_0.department_id = departments_exists_1.id AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_2 WHERE employees_exists_0.id = orders_exists_2.employee_id AND ${inQuarter('orders_exists_2')})))`,
 			params: ['2024-01-01', '2024-04-01'],
 			rows: [{ id: 2 }],
 		},
