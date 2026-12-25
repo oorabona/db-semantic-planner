@@ -860,4 +860,39 @@ matrixDescribe(matrixSuiteName, () => {
 			}
 		},
 	);
+	matrixProof(
+		'names what a declaration cannot say, on each version',
+		async () => {
+			const pool = livePool();
+			const source = newMatrixSchemaName();
+			const owned = await createOwnedMatrixSchema(pool, source);
+			try {
+				await pool.query(`
+					CREATE FUNCTION ${source}.noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+					CREATE TABLE ${source}.items (
+						id integer PRIMARY KEY DEFERRABLE,
+						n integer CONSTRAINT items_n UNIQUE NULLS NOT DISTINCT,
+						twice integer GENERATED ALWAYS AS (id * 2) STORED,
+						during int4range,
+						CONSTRAINT items_during EXCLUDE USING gist (during WITH &&)
+					);
+					CREATE INDEX items_order ON ${source}.items (n DESC);
+					CREATE TRIGGER items_trigger AFTER INSERT ON ${source}.items
+						FOR EACH ROW EXECUTE FUNCTION ${source}.noop();`);
+				const read = await getSchemaFromDb(
+					createPgAdapter(pool, { schemaName: source }),
+					{ schema: source },
+				);
+				expect(read.warnings).toEqual([
+					'Table "items" has the trigger "items_trigger". A copy does not have it.',
+					'Table "items" has the EXCLUDE constraint "items_during". A copy does not have it.',
+					'Table "items" has options on the constraints "items_n" (NULLS NOT DISTINCT), "items_pkey" (DEFERRABLE). A copy does not have these options.',
+					'Table "items" has the generated column "twice". A copy has an ordinary column.',
+					'Table "items" has the index "items_order" with an order or a collation of its own. A copy does not have this order or collation.',
+				]);
+			} finally {
+				await dropOwnedMatrixSchema(owned);
+			}
+		},
+	);
 });

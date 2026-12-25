@@ -703,7 +703,7 @@ The list does not have everything:
 - `nextval` of a text inside a larger expression, such as `1 + nextval('badge'::text)`, and any other text that holds a name.
 - An object of an extension. An extension is one for the whole database: dropping the schema where it is installed removes it everywhere.
 - What a function does. A function of a third schema can use the source.
-- A sequence that belongs to a column. A copy does not create it for a default of another column: create it first.
+- A sequence that belongs to a column. A copy does not create it for a default of another column: create it first. `warnings` names it.
 
 A file without `boundTo` is not checked.
 
@@ -712,6 +712,25 @@ constraints, foreign keys, CHECK constraints, defaults of foreign key columns, e
 a comparison with the declaration proposes to remove the object: declare it, or do not apply that change. `model`
 still has the CHECK constraints, all the indexes and the temporal keys. The function prints nothing, and `warnings` is
 absent when there is nothing to say.
+
+`warnings` then names what a copy, a schema created from the declaration, lacks or has in another form, with one warning for
+each fact of a table. The first ones cost a protection or data:
+
+- row-level security and its policies, `FORCE ROW LEVEL SECURITY`, triggers and rules;
+- `EXCLUDE` constraints; `DEFERRABLE`, `INCLUDE`, `WITHOUT OVERLAPS` and `NULLS NOT DISTINCT` on a primary key or on a UNIQUE
+  constraint of one column;
+- a primary key that the declaration has and that was not read, because `schema()` gives one to a column `id` or to foreign
+  key columns, or that was read with its columns in another order;
+- partitioning and inheritance; views, materialized views and foreign tables;
+- a sequence that belongs to a column and that a copy does not create, an enum without labels, generated and identity columns.
+
+The others are the order or the collation of an index, the collation of a column, storage parameters, `UNLOGGED`, a `NOT NULL`
+that is `NOT VALID`, and comments.
+
+These warnings are about the declaration. `model` has some of these facts, such as row-level security, and the DDL of a physical
+model made from it creates them. Read the schema with a role that can read all the facts, such as the owner: the warnings do
+not name a table on which the role has no privilege. Nothing names grants, owners, functions, extended statistics, column storage and
+compression, tablespaces, publications and invalid indexes: compare with `pg_dump --schema-only` when they matter.
 
 **Names that do not come back.** With `snake_case`, `"userName"` becomes `userName`, which a query writes as `user_name`:
 `warnings` names such a table or column. When the new name belongs to another column of the table, or to another table, view

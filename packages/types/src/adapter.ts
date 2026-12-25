@@ -715,6 +715,41 @@ export interface IntrospectionOptions {
 	readonly exclude?: readonly string[];
 	/** Also give `catalogNames` in the result. */
 	readonly catalogNames?: boolean;
+	/** Also give `unsaid` in the result. */
+	readonly unsaid?: boolean;
+}
+
+/** What a fact is about. The order of the warnings depends on it. */
+export type UnsaidFactKind =
+	| 'rowSecurity'
+	| 'forcedRowSecurity'
+	| 'trigger'
+	| 'rule'
+	| 'exclusion'
+	| 'keyOption'
+	| 'primaryKey'
+	| 'partitioning'
+	| 'inheritance'
+	| 'materializedView'
+	| 'view'
+	| 'foreignTable'
+	| 'sequence'
+	| 'enum'
+	| 'generated'
+	| 'identity'
+	| 'indexOrder'
+	| 'collation'
+	| 'storage'
+	| 'notNull'
+	| 'comment';
+
+/** Something that the database has, and that neither a schema nor the model says. */
+export interface UnsaidFact {
+	/** The whole warning, with the names of the database. */
+	readonly text: string;
+	readonly kind?: UnsaidFactKind;
+	/** The table, or the relation of another kind, that has it. */
+	readonly relation?: string;
 }
 
 /**
@@ -752,6 +787,11 @@ export interface IntrospectionResult extends ModelIR {
 	readonly defaultFacts?: ColumnDefaultFacts;
 	/** The columns whose type is an object of the schema that was read. */
 	readonly schemaTypes?: SchemaBinding;
+	/**
+	 * What the database has and the model does not say. An empty list says that
+	 * there is none. Without a list, the adapter does not read them, or was not asked.
+	 */
+	readonly unsaid?: readonly UnsaidFact[];
 }
 
 /** A CHECK constraint of the database. */

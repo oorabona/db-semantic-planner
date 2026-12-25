@@ -78,7 +78,14 @@ columns, the CHECK constraints, the enums and the sequences that no column owns.
 warning names each of them that
 [the schema does not declare](/guide/schema#names-in-an-introspected-schema).
 Read the warnings before `apply`: some say that a comparison with the file proposes to
-remove an object that is left out.
+remove an object that is left out. Others name what the file cannot say, such as triggers,
+policies, partitions, generated columns or a view, which `generate ddl` creates as an
+ordinary table: [the whole list](/guide/schema#names-in-an-introspected-schema).
+
+The file is a starting point to complete. Its first lines repeat all the warnings of the
+export. `verify` can report what the file does not declare, and `apply` can change or
+remove it, so run `verify` before `apply`. Export with a role that can read all the facts,
+such as the owner: a warning does not name a table on which the role has no privilege.
 
 You can create the tables in another PostgreSQL schema from this file, with their enums and
 sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a

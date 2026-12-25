@@ -79,6 +79,11 @@ import {
 	logicalIdentityCarrierTableStatus,
 	qualifiedLogicalIdentitySideTable,
 } from './transition/logical-identity-carrier-shape.js';
+import {
+	buildUnsaidFacts,
+	type RawUnsaidFact,
+	unsaidFactsQuery,
+} from './unsaid-facts.js';
 import { escapeDiagnosticText } from './validate.js';
 
 // ============================================================================
@@ -109,6 +114,8 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	readonly include?: readonly string[];
 	/** Also give `catalogNames` in the result. */
 	readonly catalogNames?: boolean;
+	/** Also give `unsaid` in the result: what neither the model nor a schema says. */
+	readonly unsaid?: boolean;
 }
 
 /** Hierarchy pattern detected during introspection */
@@ -140,6 +147,7 @@ export interface IntrospectedModelIR extends ModelIR {
 	readonly schemaTypes?: SchemaBinding;
 	readonly relationWarnings?: readonly string[];
 	readonly catalogNames?: NonNullable<IntrospectionResult['catalogNames']>;
+	readonly unsaid?: NonNullable<IntrospectionResult['unsaid']>;
 }
 
 // ============================================================================
@@ -1810,13 +1818,16 @@ function buildCommentMaps(
 	columnComments: Map<string, string>;
 } {
 	const tableComments = new Map<string, string>();
-	const columnComments = new Map<string, string>(); // key: "table.column"
+	const columnComments = new Map<string, string>(); // key: columnTypeMapKey
 	for (const row of rows) {
 		if (row.column_name === null) {
 			// objsubid = 0 → table comment
 			tableComments.set(row.table_name, row.comment);
 		} else {
-			columnComments.set(`${row.table_name}.${row.column_name}`, row.comment);
+			columnComments.set(
+				columnTypeMapKey(row.table_name, row.column_name),
+				row.comment,
+			);
 		}
 	}
 	return { tableComments, columnComments };
@@ -2116,7 +2127,8 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 				: undefined;
 
 		const colComment =
-			ctx.columnComments.get(`${tableName}.${col.column_name}`) ?? undefined;
+			ctx.columnComments.get(columnTypeMapKey(tableName, col.column_name)) ??
+			undefined;
 		const logicalIdentity = ctx.columnLogicalIdentities
 			.get(tableName)
 			?.get(col.column_name);
@@ -2529,6 +2541,13 @@ async function queryCatalogNames(
 	return new Map(rows.map(({ relation, columns }) => [relation, columns]));
 }
 
+async function queryUnsaidFacts(
+	pool: CatalogQueryExecutor,
+	schema: string,
+): Promise<readonly RawUnsaidFact[]> {
+	return (await pool.query<RawUnsaidFact>(unsaidFactsQuery, [schema])).rows;
+}
+
 async function readIntrospectionCatalog(
 	pool: CatalogQueryExecutor,
 	schema: string,
@@ -2577,6 +2596,9 @@ async function readIntrospectionCatalog(
 					(tableName) => !isDbspLedgerInfrastructureTable(tableName),
 				);
 	tableNames = filterTables(tableNames, options);
+	const unsaid = options?.unsaid
+		? await queryUnsaidFacts(pool, schema)
+		: undefined;
 
 	// Build TableIR map
 	const tables = new Map<string, TableIR>();
@@ -2689,6 +2711,21 @@ async function readIntrospectionCatalog(
 		relationWarnings,
 		...(options?.catalogNames && {
 			catalogNames: await queryCatalogNames(pool, schema),
+		}),
+		...(unsaid && {
+			unsaid: buildUnsaidFacts(unsaid, {
+				selects: (relation) =>
+					schema !== DBSP_META_SCHEMA &&
+					!isDbspLedgerInfrastructureTable(relation) &&
+					isTableInIntrospectionScope(relation, options),
+				declares: (relation) => tables.has(relation),
+				recreatesSequence: (relation, name) => {
+					const column = tables
+						.get(relation)
+						?.columns.find((candidate) => candidate.name === name);
+					return column?.autoIncrement === true && column.default === undefined;
+				},
+			}),
 		}),
 	}) as IntrospectedModelIR;
 }

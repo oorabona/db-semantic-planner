@@ -554,6 +554,8 @@ export type {
 	IntrospectedCheckConstraint,
 	IntrospectionOptions,
 	SchemaTranslationAnswers,
+	UnsaidFact,
+	UnsaidFactKind,
 } from './adapter.js';
 export {
 	type DeclaredRelationPathHop,

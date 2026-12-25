@@ -18,7 +18,10 @@ import type {
 	TableIR,
 	UniqueConstraintIR,
 } from '@dbsp/types';
-import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
+import type {
+	SchemaTranslationAnswers,
+	UnsaidFact,
+} from '@dbsp/types/internal';
 import { getNamingPluginForDbCasing } from '@dbsp/types/internal';
 import { statedForeignKeyAttributes } from '../foreign-key-attributes.js';
 import { copyForeignKeyName, readForeignKeyName } from '../foreign-key-name.js';
@@ -40,6 +43,7 @@ import {
 	schema,
 	validateSchemaIndexOptions,
 } from './schema.js';
+import { declaredKeyColumns, unsaidFacts } from './unsaid-facts.js';
 
 /** A model whose introspection also gives the UNIQUE constraints it read. */
 export type TranslatableModel = ModelIR & {
@@ -50,6 +54,7 @@ export type TranslatableModel = ModelIR & {
 	readonly checkConstraints?: IntrospectionResult['checkConstraints'];
 	readonly defaultFacts?: IntrospectionResult['defaultFacts'];
 	readonly schemaTypes?: IntrospectionResult['schemaTypes'];
+	readonly unsaid?: IntrospectionResult['unsaid'];
 };
 
 /** An object of the database that the schema leaves out. */
@@ -77,6 +82,8 @@ export interface TranslatedSchema {
 	readonly notExpressed: readonly NotExpressed[];
 	/** The foreign keys of the source with a column that was not read. */
 	readonly unreadForeignKeys: ReadonlySet<ForeignKeyIR>;
+	/** What else the database has, in the order of the warnings. */
+	readonly unsaid: readonly UnsaidFact[];
 }
 
 /** The name that a schema gives to a table or a column of the database. */
@@ -1131,6 +1138,9 @@ export function translateIntrospectedModel(
 		...(Object.keys(extras).length > 0 && { extras }),
 		notExpressed,
 		unreadForeignKeys,
+		unsaid: unsaidFacts(model.tables.values(), source.unsaid, (table) =>
+			declaredKeyColumns(table, translatedPrimaryKey(table, casing)),
+		),
 	};
 }
 
