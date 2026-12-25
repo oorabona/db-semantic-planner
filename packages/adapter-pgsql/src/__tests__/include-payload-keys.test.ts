@@ -1,4 +1,5 @@
 import {
+	type AnyQueryBuilder,
 	array,
 	batchValues,
 	cast,
@@ -489,23 +490,21 @@ it('907k normalizes aggregate source and output key', () => {
 		model,
 		adapter: createPgCompileOnlyAdapter({ model }),
 	});
-	for (const fn of ['count', 'sum', 'avg', 'min', 'max'] as const) {
-		const query = orm
-			.select('authors')
-			.join('posts', { type: 'left' })
-			[fn]('id')
-			[fn]('id', fn)
-			.dump();
+	const joined = () => orm.select('authors').join('posts', { type: 'left' });
+	const functions = ['count', 'sum', 'avg', 'min', 'max'] as const;
+	const aggregate = (
+		q: AnyQueryBuilder,
+		fn: (typeof functions)[number],
+		field: string,
+		as?: string,
+	) => (fn === 'count' ? q.count(field, as) : q[fn](field, as));
+	for (const fn of functions) {
+		const query = aggregate(aggregate(joined(), fn, 'id'), fn, 'id', fn).dump();
 		expect(query.sql).toBe(
 			`SELECT ${fn}(authors.id) AS ${fn} FROM authors LEFT JOIN posts AS posts ON authors.id = posts."authorId"`,
 		);
 		expect(() =>
-			orm
-				.select('authors')
-				.join('posts', { type: 'left' })
-				[fn]('id')
-				[fn]('amount', fn)
-				.dump(),
+			aggregate(aggregate(joined(), fn, 'id'), fn, 'amount', fn).dump(),
 		).toThrow(
 			`Include payload '$' has conflicting public key '${fn}' (aggregate:${fn} and aggregate:${fn}).`,
 		);
@@ -941,7 +940,9 @@ articles | select title, author.*`.dump(),
 		expect(() =>
 			orm.nql`with authors as (authors | select id, lower(name))
 articles | select title, author.lower`.dump(),
-		).toThrow(/does not project 'lower'/);
+		).toThrow(
+			"Relation 'author' target 'authors' resolves to the CTE 'authors', which does not project 'lower' (selected column). Available: id",
+		);
 	});
 });
 

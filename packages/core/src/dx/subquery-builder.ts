@@ -5,6 +5,16 @@ import {
 	OUTER_REF_BRAND,
 	SUBQUERY_EXPRESSION_BRAND,
 } from '@dbsp/types/internal';
+import type {
+	// biome-ignore lint/correctness/noUnusedImports: the key of a declared field, which the rule does not see
+	BODY,
+	InBody,
+	OuterName,
+	OuterOf,
+	// biome-ignore lint/correctness/noUnusedImports: the key of a declared field, which the rule does not see
+	QUALIFIED,
+	Uses,
+} from './column-names.js';
 import { BRAND, RAW_SUBQUERY_WHERE } from './symbols.js';
 /**
  * @module subquery-builder
@@ -75,7 +85,11 @@ type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max';
  *     },
  *   })
  */
-export class SubqueryBuilder {
+export class SubqueryBuilder<T extends string = string, B = any, O = any> {
+	/** Type only: the table read, the names the body reads (`B`) and those it reads in the enclosing query (`O`). */
+	declare readonly _table?: T;
+	declare readonly [QUALIFIED]?: O;
+	declare readonly [BODY]?: B;
 	private readonly _from: string;
 	private _select?: string;
 	private _selectExpression?: ExpressionIntent;
@@ -93,7 +107,9 @@ export class SubqueryBuilder {
 	 * expression, a constant, another table's `ColumnRef`) is an expression
 	 * column. `inSubquery` takes a field only.
 	 */
-	select(field: ReferenceLeaf): SubqueryBuilder {
+	select<const L extends ReferenceLeaf>(
+		field: L,
+	): SubqueryBuilder<T, B | InBody<T, L>, O> {
 		const clone = this.clone();
 		if (typeof field === 'string') {
 			clone._select = field;
@@ -168,7 +184,9 @@ export class SubqueryBuilder {
 	 * Add a WHERE condition to the subquery. Successive calls are combined with
 	 * AND. Can include outerRef() to create correlated subqueries.
 	 */
-	where(condition: WhereIntent): SubqueryBuilder {
+	where<const W extends WhereIntent>(
+		condition: W,
+	): SubqueryBuilder<T, B | InBody<T, W>, O | OuterOf<W>> {
 		const clone = this.clone();
 		clone._where = andWhere(this._where, condition);
 		return clone;
@@ -181,35 +199,45 @@ export class SubqueryBuilder {
 	/**
 	 * COUNT aggregate - count rows in subquery
 	 */
-	count(field: SubqueryField = '*'): SubqueryExpression {
+	count<const L extends SubqueryField = '*'>(
+		field: L = '*' as L,
+	): SubqueryExpression<B | InBody<T, L>, O> {
 		return this.aggregate('count', field);
 	}
 
 	/**
 	 * SUM aggregate - sum values in subquery
 	 */
-	sum(field: SubqueryField): SubqueryExpression {
+	sum<const L extends SubqueryField>(
+		field: L,
+	): SubqueryExpression<B | InBody<T, L>, O> {
 		return this.aggregate('sum', field);
 	}
 
 	/**
 	 * AVG aggregate - average values in subquery
 	 */
-	avg(field: SubqueryField): SubqueryExpression {
+	avg<const L extends SubqueryField>(
+		field: L,
+	): SubqueryExpression<B | InBody<T, L>, O> {
 		return this.aggregate('avg', field);
 	}
 
 	/**
 	 * MIN aggregate - minimum value in subquery
 	 */
-	min(field: SubqueryField): SubqueryExpression {
+	min<const L extends SubqueryField>(
+		field: L,
+	): SubqueryExpression<B | InBody<T, L>, O> {
 		return this.aggregate('min', field);
 	}
 
 	/**
 	 * MAX aggregate - maximum value in subquery
 	 */
-	max(field: SubqueryField): SubqueryExpression {
+	max<const L extends SubqueryField>(
+		field: L,
+	): SubqueryExpression<B | InBody<T, L>, O> {
 		return this.aggregate('max', field);
 	}
 
@@ -221,7 +249,7 @@ export class SubqueryBuilder {
 	 * Build the SubqueryExpression for use in WHERE conditions.
 	 * Called automatically by aggregate methods or explicitly when using select().
 	 */
-	build(): SubqueryExpression {
+	build(): SubqueryExpression<B, O> {
 		if (!this._select && !this._selectExpression && !this._aggregate) {
 			throw new Error(
 				'Subquery must have either select() or an aggregate function',
@@ -259,7 +287,7 @@ export class SubqueryBuilder {
 	 * A body given a projection goes through `build()`: an empty one is refused
 	 * there, any other when the predicate is resolved.
 	 */
-	buildExistsBody(): SubqueryExpression {
+	buildExistsBody(): SubqueryExpression<any, any> {
 		if (
 			this._select !== undefined ||
 			this._selectExpression !== undefined ||
@@ -310,7 +338,7 @@ export class SubqueryBuilder {
 	/**
 	 * Create a clone of this builder (immutable pattern).
 	 */
-	private clone(): SubqueryBuilder {
+	private clone(): SubqueryBuilder<any, any, any> {
 		const clone = new SubqueryBuilder(this._from);
 		if (this._select !== undefined) clone._select = this._select;
 		if (this._selectExpression !== undefined)
@@ -334,7 +362,10 @@ export class SubqueryBuilder {
  * across copies of the package, and a plain object (a JSON value with a
  * `_type: 'subquery'` key) never carries it.
  */
-export class SubqueryExpression {
+export class SubqueryExpression<B = any, O = any> {
+	/** Type only: the names the body reads and those of the enclosing query. */
+	declare readonly [QUALIFIED]?: O;
+	declare readonly [BODY]?: B;
 	readonly _type = 'subquery' as const;
 	readonly [SUBQUERY_EXPRESSION_BRAND] = true as const;
 	readonly intent: QueryIntent;
@@ -420,7 +451,9 @@ export class SubqueryExpression {
  *   }
  * })
  */
-export function subquery(table: string): SubqueryBuilder {
+export function subquery<const T extends string>(
+	table: T,
+): SubqueryBuilder<T, string extends T ? any : never, never> {
 	return new SubqueryBuilder(table);
 }
 
@@ -438,7 +471,9 @@ export function subquery(table: string): SubqueryBuilder {
  * // Reference parent 'id' column in subquery
  * subquery('reviews').where(eq('productId', outerRef('id')))
  */
-export function outerRef(column: string): SubqueryRefIntent {
+export function outerRef<const C extends string>(
+	column: C,
+): SubqueryRefIntent & Uses<never, never, NoInfer<OuterName<C>>> {
 	// `outer: true` is the discriminator that distinguishes this genuine
 	// outer-query reference from an inner `ref()` (RefExpressionIntent), which
 	// has the same structural shape `{ kind: 'ref', column }`.  Without the

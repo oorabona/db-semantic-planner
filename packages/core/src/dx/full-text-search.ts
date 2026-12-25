@@ -1,3 +1,4 @@
+import type { LeafUses } from './column-names.js';
 /**
  * @dbsp/core — Full-Text Search Helpers (FR-5)
  *
@@ -168,6 +169,10 @@ export function fullTextSearch({
  * // SQL: SELECT *, paradedb.score("id") AS "score" ... ORDER BY paradedb.score("id") DESC
  * ```
  */
+export function textScore(): ExpressionRef;
+export function textScore<const L extends ReferenceLeaf>(
+	keyField: L,
+): ExpressionRef & LeafUses<L>;
 export function textScore(keyField: ReferenceLeaf = 'id'): ExpressionRef {
 	return fn(
 		'paradedb.score',

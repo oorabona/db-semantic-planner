@@ -1481,9 +1481,7 @@ describe('characterisation: read types through positional merges over local rela
 				],
 				readWalk('lower'),
 			),
-		).toThrow(
-			"Local relation 'walk' does not project expression column 'lower'.",
-		);
+		).toThrow("CTE 'walk' does not project column 'lower'.");
 	});
 
 	it("reads a column a declared table's star returns beyond the model after a merge", () => {
@@ -1761,9 +1759,7 @@ describe('characterisation: read types through positional merges over local rela
 				],
 				readWalk('total'),
 			),
-		).toThrow(
-			"Local relation 'walk' does not project expression column 'lower'.",
-		);
+		).toThrow("CTE 'walk' does not project column 'lower'.");
 	});
 
 	it('drops a read type after a star over a batch of values (#1237)', () => {
@@ -1878,9 +1874,7 @@ describe('characterisation: read types through positional merges over local rela
 				],
 				readWalk('a', 'b'),
 			),
-		).toThrow(
-			"Local relation 'walk' does not project expression column 'lower'.",
-		);
+		).toThrow("CTE 'walk' does not project column 'lower'.");
 	});
 
 	it("keeps a typed body's read type beside a declared table's star (#1237)", () => {

@@ -12,6 +12,7 @@ import {
 import { validateIdentifier } from '../validate.js';
 import { DBSP_LEDGER_EVENT_TABLE, DBSP_META_SCHEMA } from './constants.js';
 import type { TransitionJournalQueryable } from './journal.js';
+import { type PgRead, pgReadText } from './pg-read.js';
 
 export interface PgLedgerAddressChain {
 	readonly ledger: LedgerHome;
@@ -69,7 +70,7 @@ export function pgLedgerEventTable(ledger: LedgerHome): string {
 	return `${quoteIdent(ledgerSchema(ledger), 'schema')}.${quoteIdent(DBSP_LEDGER_EVENT_TABLE, 'table')}`;
 }
 
-function addressParameters(address: LedgerAddress): readonly unknown[] {
+function addressParameters(address: LedgerAddress): readonly string[] {
 	return [
 		address.engine,
 		address.database,
@@ -236,6 +237,19 @@ export function findPgLedgerTerminalMember(
 	return terminal;
 }
 
+/** The statement that reads every ledger event of one address. */
+export function pgLedgerAddressChainRead(
+	ledger: LedgerHome,
+	address: LedgerAddress,
+): PgRead {
+	return {
+		statement: (parameter) =>
+			`SELECT ${EVENT_COLUMNS} FROM ${pgLedgerEventTable(ledger)} WHERE address_engine = ${parameter(1)} AND address_database = ${parameter(2)} AND address_schema = ${parameter(3)} AND address_parent = ${parameter(4)}::jsonb AND address_kind = ${parameter(5)} AND address_name = ${parameter(6)}`,
+		types: ['text', 'text', 'text', 'text', 'text', 'text'],
+		values: addressParameters(address),
+	};
+}
+
 /**
  * Reads one address without imposing an insertion order. The resulting full
  * chain feeds the core projection, which owns all lifecycle interpretation.
@@ -253,10 +267,8 @@ export async function readPgLedgerAddressChain(
 		throw new Error(
 			`ledger schema ${String(ledger.schema)} does not match address schema ${String(address.schema)} for ${address.name}`,
 		);
-	const result = await executor.query(
-		`SELECT ${EVENT_COLUMNS} FROM ${pgLedgerEventTable(ledger)} WHERE address_engine = $1 AND address_database = $2 AND address_schema = $3 AND address_parent = $4::jsonb AND address_kind = $5 AND address_name = $6`,
-		addressParameters(address),
-	);
+	const read = pgLedgerAddressChainRead(ledger, address);
+	const result = await executor.query(pgReadText(read), read.values);
 	const events = result.rows.map((row) =>
 		memberFromRow(row as unknown as PgLedgerEventRow, address.scope),
 	);

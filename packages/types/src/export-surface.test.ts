@@ -105,6 +105,8 @@ const relationNameExports = [
 	'findDeclaredRelation',
 	'listRelationNames',
 ];
+// The refusal of a column name its source does not have (#1729).
+const unknownColumnExports = ['unknownColumnMessage'];
 // The tables a nested condition can name, for the readers of an intent (#1874).
 const predicateScopeExports = [
 	'namedRow',
@@ -168,6 +170,8 @@ const internalNames = [
 	// What core asks the adapter to translate an introspected model (#1904).
 	'SchemaTranslationAnswers',
 	'TableCatalogIR',
+	'ColumnSource',
+	...unknownColumnExports,
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
 	...namingRuntime,
@@ -191,6 +195,7 @@ const movedRuntime = before.root.runtime.filter((name) =>
 	names(moved).includes(name),
 );
 const internalRuntime = [
+	...unknownColumnExports,
 	'convertDeclaredNumericReadValue',
 	...cursorReadExports,
 	...namingRuntime,

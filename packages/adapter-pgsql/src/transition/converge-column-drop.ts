@@ -19,7 +19,10 @@ import type { ScopedApprovalSet } from '@dbsp/types/internal';
 import { quoteIdent } from '../ddl/phases/utils.js';
 import type { SchemaChange } from '../ddl/schema-diff.js';
 import { validateIdentifier } from '../validate.js';
-import { readPgLedgerAddressChain } from './chain-reader.js';
+import {
+	pgLedgerAddressChainRead,
+	readPgLedgerAddressChain,
+} from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
 import { acquirePgLedgerLocks, pgLedgerLockFailureDetail } from './ledger.js';
 import {
@@ -32,6 +35,7 @@ import {
 	readPgOutcomeSessionCompromise,
 	rollbackPgOutcomeGroup,
 } from './outcome-protocol.js';
+import { pgPhaseReads } from './phase-reads.js';
 
 type RefusalCode =
 	| 'invalid-options'
@@ -220,13 +224,23 @@ export async function guardConvergeAdoptionControllers(
 	database: string,
 	schema: string,
 	tables: readonly string[],
+	check: boolean,
 ): Promise<Controller> {
 	try {
 		return await withLockedLedgerProof(client, schema, async () => {
 			const expected = await readDropController(client, 'adoption-refused');
+			const together = pgPhaseReads(client, check, true);
+			await together?.ask(
+				tables.map((name) =>
+					pgLedgerAddressChainRead(
+						schemaHome(schema),
+						tableAddress(database, schema, name),
+					),
+				),
+			);
 			for (const name of tables) {
 				const chain = await readPgLedgerAddressChain(
-					client,
+					together ?? client,
 					schemaHome(schema),
 					tableAddress(database, schema, name),
 				);

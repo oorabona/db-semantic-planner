@@ -641,6 +641,7 @@ export type InferRow<T extends TableDef> = {
  * //   posts: { id: number; title: string; authorId: number | string };
  * // }
  * ```
+ * @internal
  */
 export type InferDB<S extends SchemaDefinition> = {
 	[TableName in keyof S]: {
@@ -676,7 +677,10 @@ type InferRefColumnInput<S extends SchemaDefinition, R extends RefDefinition> =
 	| InferRefInputFromSchema<S, R>
 	| NullInputOf<R['options']>;
 
-/** Values accepted for writes and predicates; exact numeric reads remain strings. */
+/**
+ * Values accepted for writes and predicates; exact numeric reads remain strings.
+ * @internal
+ */
 export type InferDBInput<S extends SchemaDefinition> = {
 	[TableName in keyof S]: {
 		[K in keyof S[TableName]]: S[TableName][K] extends RefDefinition

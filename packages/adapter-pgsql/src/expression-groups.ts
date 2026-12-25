@@ -2,6 +2,11 @@ import { createHash } from 'node:crypto';
 import type { PgGroupedTextSender } from './grouped-text.js';
 import type { PgScratchFacts } from './transition/generated-ddl-settings.js';
 
+/** For dbsp's own tests, which compare both ways of asking PostgreSQL. */
+export function groupsAreOff(): boolean {
+	return process.env.DBSP_TEST_WITHOUT_GROUPS === '1';
+}
+
 /** One text PostgreSQL renders, named by where it is stored. */
 export interface RenderedTextAddress {
 	readonly kind: 'constraint' | 'index' | 'default' | 'view';
