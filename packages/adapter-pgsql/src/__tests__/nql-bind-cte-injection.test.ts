@@ -1235,7 +1235,9 @@ insert into archive from departments where ${where} | select id | bind written
 written | select id`,
 					known,
 				).ast!;
-			const { query, ...bundle } = program(model);
+			const early = program(model);
+			const late = program(null);
+			const { query, ...bundle } = early;
 			const cteQuery = {
 				kind: 'cteQuery' as const,
 				ctes: [
@@ -1252,10 +1254,11 @@ written | select id`,
 				query: query!,
 			};
 			// A bundle written by hand says neither of these. Compiled without a model,
-			// its condition still has the name as it was written.
-			const byHand = (known: ModelIR | null) =>
+			// a program does not know what its relations read (#2012), and its condition
+			// still has the name as it was written.
+			const byHand = ({ mutationBindings }: CompiledNqlQuery) =>
 				new Map(
-					[...program(known).mutationBindings!].map(([name, mutation]) => {
+					[...mutationBindings!].map(([name, mutation]) => {
 						const { sourceKind, requiredBindings, ...rest } =
 							mutation as InsertFromIntent;
 						return [name, rest] as const;
@@ -1264,13 +1267,13 @@ written | select id`,
 			const expected = `WITH __dbsp_write_source_1 AS (SELECT employees.id, employees.name, employees.department_id FROM employees), written AS (INSERT INTO archive (id, name) SELECT id AS id, name AS name FROM departments WHERE ${condition} RETURNING archive.id AS id), employees AS (SELECT teams.id FROM teams) SELECT written.id FROM written`;
 			const adapter = createPgCompileOnlyAdapter({ model });
 			expect(adapter.compile({ ...bundle, cteQuery }).sql).toBe(expected);
-			for (const known of [model, null])
+			for (const mutationBindings of [
+				byHand(early),
+				byHand(late),
+				late.mutationBindings!,
+			])
 				expect(
-					adapter.compile({
-						...bundle,
-						mutationBindings: byHand(known),
-						cteQuery,
-					}).sql,
+					adapter.compile({ ...bundle, mutationBindings, cteQuery }).sql,
 				).toBe(expected);
 		});
 	});

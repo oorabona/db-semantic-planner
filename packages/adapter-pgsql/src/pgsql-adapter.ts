@@ -80,9 +80,7 @@ import type {
 	UpsertFromIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
-	WhereIntent,
 } from '@dbsp/types';
-import { EXPRESSION_BRAND } from '@dbsp/types';
 import {
 	assertCompiledQuery,
 	compiledQueryFromProjection,
@@ -91,11 +89,12 @@ import {
 import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import {
 	type ConnectionAvailability,
+	conditionSources,
 	cursorSlotsOf,
 	enableCountReads,
 	enableCursorReads,
 	getNqlBindingRefName,
-	getTrustedNqlRelationFilterFields,
+	type IntentRelations,
 	isNqlBindingRef,
 	issuedValueMark,
 	issueValue,
@@ -105,9 +104,7 @@ import {
 	NQL_BINDING_PRODUCER,
 	NQL_BINDING_SUBMITTED_SQL,
 	type NqlBindingProducer,
-	type PredicateScope,
-	predicateFieldPath,
-	predicateScopes,
+	querySources,
 	recordCursorCells,
 	resolveDeclaredRelationPath,
 } from '@dbsp/types/internal';
@@ -2381,156 +2378,12 @@ type NqlWriteSourceContext = {
 	readonly pendingOutputNames?: ReadonlyMap<string, ReadonlySet<string>>;
 };
 
-function* legacyPredicateSources(
-	where: WhereIntent | undefined,
-	source: string,
-	model: ModelIR,
-	scopes: readonly PredicateScope[] = [{ table: source }],
-): Iterable<string> {
-	if (where === undefined) return;
-	const relationPath = (segments: readonly string[], from = source) =>
-		resolveDeclaredRelationPath(model, from, segments);
-	if ('field' in where) {
-		const { table, relations } = predicateFieldPath(
-			where,
-			scopes,
-			(table, name) => relationPath([name], table).ok,
-		);
-		if (relations.length > 0) {
-			const path = relationPath(relations, table);
-			if (path.ok) for (const hop of path.hops) yield hop.toTable;
-		}
-	}
-	switch (where.kind) {
-		case 'and':
-		case 'or':
-			for (const condition of where.conditions)
-				yield* legacyPredicateSources(condition, source, model, scopes);
-			break;
-		case 'not':
-			yield* legacyPredicateSources(where.condition, source, model, scopes);
-			break;
-		case 'in':
-		case 'existsSubquery':
-		case 'notExistsSubquery':
-		case 'subquery':
-			if (where.subquery)
-				yield* legacyReadSources(where.subquery, model, scopes);
-			break;
-		case 'comparison':
-		case 'expression': {
-			const emitted =
-				issuedValueMark(where.value, EXPRESSION_BRAND) === true
-					? (where.value as { intent: ExpressionIntent }).intent
-					: undefined;
-			if (emitted)
-				yield* legacyExpressionSources(emitted, source, model, scopes);
-			if (where.kind === 'expression')
-				yield* legacyExpressionSources(where.expr, source, model, scopes);
-			break;
-		}
-		case 'relationFilter':
-		case 'exists':
-		case 'notExists': {
-			const trusted = getTrustedNqlRelationFilterFields(where);
-			if (trusted !== undefined) {
-				for (const hop of trusted.hops) yield hop.target;
-				yield trusted.targetTable;
-				yield* legacyPredicateSources(
-					where.where,
-					trusted.targetTable,
-					model,
-					predicateScopes(where, trusted.targetTable, scopes),
-				);
-				break;
-			}
-			const segments =
-				typeof where.relation === 'string'
-					? where.relation.split('.')
-					: where.relation;
-			const path = relationPath(segments);
-			if (path.ok) {
-				for (const hop of path.hops) yield hop.toTable;
-				yield* legacyPredicateSources(
-					where.where,
-					path.targetTable,
-					model,
-					predicateScopes(where, path.targetTable, scopes),
-				);
-			}
-			break;
-		}
-	}
-}
-
-function* legacyExpressionSources(
-	expression: ExpressionIntent,
-	source: string,
-	model: ModelIR,
-	scopes: readonly PredicateScope[],
-): Iterable<string> {
-	switch (expression.kind) {
-		case 'subquery':
-			yield* legacyReadSources(expression.query, model, scopes);
-			return;
-		case 'customFn':
-			for (const argument of expression.args)
-				yield* legacyExpressionSources(argument, source, model, scopes);
-			yield* legacyPredicateSources(expression.filter, source, model, scopes);
-			return;
-		case 'customOp':
-			yield* legacyExpressionSources(expression.left, source, model, scopes);
-			yield* legacyExpressionSources(expression.right, source, model, scopes);
-			return;
-		case 'cast':
-			yield* legacyExpressionSources(expression.expr, source, model, scopes);
-			return;
-		case 'unary':
-			yield* legacyExpressionSources(expression.operand, source, model, scopes);
-			return;
-		case 'namedArg':
-			yield* legacyExpressionSources(expression.value, source, model, scopes);
-			return;
-		case 'array':
-			for (const element of expression.elements)
-				yield* legacyExpressionSources(element, source, model, scopes);
-			return;
-		case 'case':
-			for (const { condition, result } of expression.when) {
-				yield* legacyPredicateSources(condition, source, model, scopes);
-				yield* legacyExpressionSources(result, source, model, scopes);
-			}
-			if (expression.else)
-				yield* legacyExpressionSources(expression.else, source, model, scopes);
-	}
-}
-
-function* legacyReadSources(
-	query: QueryIntent,
-	model: ModelIR,
-	enclosing: readonly PredicateScope[] = [],
-): Iterable<string> {
-	const source = query.from;
-	const scopes = [{ table: source }, ...enclosing];
-	yield source;
-	yield* legacyPredicateSources(query.where, source, model, scopes);
-	yield* legacyPredicateSources(query.having, source, model, scopes);
-	for (const join of query.joins ?? []) {
-		if (join.table !== undefined) yield join.table;
-		if (join.relation !== undefined) {
-			const path = resolveDeclaredRelationPath(
-				model,
-				source,
-				join.relation.split('.'),
-			);
-			if (path.ok) for (const hop of path.hops) yield hop.toTable;
-		}
-		yield* legacyPredicateSources(join.on, source, model, scopes);
-	}
-	if (query.select?.type === 'expressions') {
-		for (const expression of query.select.columns)
-			yield* legacyExpressionSources(expression, source, model, scopes);
-	}
+/** The relations a path follows from a table of the model. */
+function modelRelations(model: ModelIR): IntentRelations {
+	return (table, path) => {
+		const resolved = resolveDeclaredRelationPath(model, table, path);
+		return resolved.ok ? resolved.relations : undefined;
+	};
 }
 
 function recursiveOutputNames(
@@ -4951,9 +4804,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					names?.has(root) &&
 					policy?.model.getTable(root) !== undefined
 				) {
-					const [, ...bodyReferences] = legacyReadSources(
+					const [, ...bodyReferences] = querySources(
 						source.query,
-						policy.model,
+						modelRelations(policy.model),
 					);
 					if (emittedRoot === undefined || bodyReferences.includes(root))
 						throw new InvalidOperationError(
@@ -5173,12 +5026,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...(bundle.runtimeBindings?.keys() ?? []),
 			...(bundle.mutationBindings?.keys() ?? []),
 		]);
+		const relations = modelRelations(model);
 		const retainReadScope = (
 			read: QueryIntent,
 			position: number,
 			viaNamesake = false,
 		): void => {
-			for (const name of legacyReadSources(read, model))
+			for (const name of querySources(read, relations))
 				retainBinding(name, position, viaNamesake);
 			const select = read.select;
 			const aggregates =
@@ -5188,10 +5042,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						? select.columns.filter((column) => column.kind === 'aggregate')
 						: [];
 			for (const aggregate of aggregates) {
-				for (const name of legacyPredicateSources(
+				for (const name of conditionSources(
 					aggregate.filter,
 					read.from,
-					model,
+					relations,
 				)) {
 					if (
 						finalNames.has(name) &&
@@ -5237,15 +5091,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					if ((bindingPositions.get(required) ?? position) < position)
 						referencedBeforeLeaf.add(required);
 				}
-				if (mutation.sourceKind === undefined) {
-					for (const name of legacyPredicateSources(
-						mutation.where,
-						mutation.source,
-						model,
-					)) {
-						retainBinding(name, position);
-					}
-				}
+				// The program may have been compiled without a model: what the write
+				// reads through a relation is then known only here.
+				for (const name of conditionSources(
+					mutation.where,
+					mutation.source,
+					relations,
+				))
+					retainBinding(name, position);
 				if (mutation.sourceKind !== 'declared')
 					retainBinding(mutation.source, position);
 				if (

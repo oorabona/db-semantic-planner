@@ -105,11 +105,13 @@ const relationNameExports = [
 	'findDeclaredRelation',
 	'listRelationNames',
 ];
-// The tables a nested condition can name, for the readers of an intent (#1874).
-const predicateScopeExports = [
-	'namedRow',
-	'predicateFieldPath',
-	'predicateScopes',
+// The row a name of a nested condition is read from (#1874).
+const predicateScopeExports = ['namedRow'];
+// What an intent reads, for the capture of a binding before a write (#2012).
+const intentSourceExports = [
+	'conditionSources',
+	'mutationSources',
+	'querySources',
 ];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
@@ -164,6 +166,7 @@ const internalNames = [
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	'IntentRelations',
 	'PredicateScope',
 	// What core asks the adapter to translate an introspected model (#1904).
 	'SchemaTranslationAnswers',
@@ -178,6 +181,7 @@ const internalNames = [
 	...relationNameExports,
 	...resolvedIncludeExports,
 	...predicateScopeExports,
+	...intentSourceExports,
 	...relationPathTypes,
 	...rootNames,
 	...names(before.internal.declarations).filter(
@@ -200,6 +204,7 @@ const internalRuntime = [
 	...relationNameExports,
 	...resolvedIncludeExports,
 	...predicateScopeExports,
+	...intentSourceExports,
 	...rootRuntime,
 	...before.internal.runtime.filter(
 		(name) => !before.root.runtime.includes(name) && !replaced.includes(name),

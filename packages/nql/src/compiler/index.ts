@@ -57,7 +57,12 @@ import type {
 	QueryIntent,
 	SetOperationIntent,
 } from '@dbsp/types';
-import { NQL_INTERNAL_COMPILER_OPTIONS } from '@dbsp/types/internal';
+import {
+	type IntentRelations,
+	mutationSources,
+	NQL_INTERNAL_COMPILER_OPTIONS,
+	querySources,
+} from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlMutationPipeline,
@@ -77,7 +82,6 @@ import { ColumnValidator } from './column-validator.js';
 import { compileWithQuery } from './compile-cte.js';
 import { compileExpression, MAX_ANY_ITEMS } from './compile-expression.js';
 import {
-	collectPredicateBindings,
 	compileMutationPipeline,
 	extractBindName,
 } from './compile-mutation.js';
@@ -413,14 +417,22 @@ function collectStatementReadBindingReferences(
 	return references;
 }
 
+/** Adds the bound reads that a statement reaches, through a relation included. */
 function collectCompileResultReadBindingReferences(
 	result: CompileResult,
-	readBindingNames: ReadonlySet<string>,
+	ctx: CompilerContext,
+	readBindings: ReadonlyMap<string, number>,
 	references: Set<string>,
 ): void {
-	if (result.query) {
-		addReadBindingReference(references, readBindingNames, result.query.from);
-	}
+	if (readBindings.size === 0) return;
+	const relations: IntentRelations = (table, path) =>
+		ctx.validator?.followedRelations(table, path);
+	const sources = result.query
+		? querySources(result.query, relations)
+		: result.mutation
+			? mutationSources(result.mutation, relations)
+			: [];
+	for (const name of sources) if (readBindings.has(name)) references.add(name);
 }
 
 function addTransitiveBindingDependency(
@@ -621,12 +633,6 @@ export class NqlCompiler {
 		const definedBindingNames = new Set<string>();
 		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
-		const hasWriteFrom = program.statements.some(
-			(stmt) =>
-				stmt.type === 'mutationPipeline' &&
-				(stmt.mutation.type === 'insert_from' ||
-					stmt.mutation.type === 'upsert_from'),
-		);
 		let lastMutationStatement = -1;
 		let lastResult: CompileResult = {};
 
@@ -668,17 +674,10 @@ export class NqlCompiler {
 			});
 			collectCompileResultReadBindingReferences(
 				lastResult,
-				definedBindingNames,
+				this.ctx,
+				readBindingDefinitions,
 				readBindingReferences,
 			);
-			if (hasWriteFrom && lastResult.query !== undefined && bindings.size > 0)
-				collectPredicateBindings(
-					lastResult.query.where,
-					lastResult.query.from,
-					this.ctx,
-					bindings,
-					readBindingReferences,
-				);
 			statementBindingDependencies = collectTransitiveReadBindingDependencies(
 				readBindingReferences,
 				bindingDependencies,

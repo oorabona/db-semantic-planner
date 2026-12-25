@@ -15,6 +15,7 @@ import {
 	describeUnknownRelation,
 	escapeDiagnosticText,
 	explainUnsupportedNqlBindingIncludeHop,
+	type IntentRelations,
 	type NqlBindingIncludeRelationShape,
 	resolveDeclaredRelationPath,
 } from '@dbsp/types/internal';
@@ -656,6 +657,29 @@ export class ColumnValidator {
 		segments: readonly string[],
 	): DeclaredRelationPathResult<ColumnValidatorRelation> {
 		return resolveDeclaredRelationPath(this.schema, sourceTable, segments);
+	}
+
+	/** The relations a path follows from a table or from a named query. */
+	followedRelations(
+		sourceTable: string,
+		segments: readonly string[],
+	): ReturnType<IntentRelations> {
+		const [first, ...rest] = segments;
+		const virtual =
+			first === undefined
+				? undefined
+				: (this.getVirtualBindingRelation(sourceTable, first) ??
+					this.getVirtualBindingScalarRelation(sourceTable, first));
+		const path = virtual
+			? this.resolveDeclaredPath(virtual.targetTable, rest)
+			: this.resolveDeclaredPath(sourceTable, segments);
+		if (!path.ok) return undefined;
+		if (!virtual) return path.relations;
+		return [
+			...virtual.hops,
+			{ target: virtual.targetTable, through: virtual.through },
+			...path.relations,
+		];
 	}
 
 	/** The table a relation path ends at; `written` is the caller's construct. */

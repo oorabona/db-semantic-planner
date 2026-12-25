@@ -2007,7 +2007,7 @@ Constraints to rely on:
 - Later statements may reference only columns projected by the bound query or mutation.
 - Bound mutation rows are materialized for later statements as standard SQL CTEs: runtime rows use `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false UNION ALL VALUES (...)`, while compile-only empty bindings use only the typed `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.
 - Where-less NQL `update` and `delete` fail unless the compiler is explicitly configured with `allowUnfilteredMutations`.
-- A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows.
+- A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows. A binding with the name of a table is also referenced by each relation to that table: after `posts | … | bind posts`, `authors | where some(posts, …)` reads the binding, in every clause and in a write.
 
 #### Snapshot semantics across an intervening mutation
 

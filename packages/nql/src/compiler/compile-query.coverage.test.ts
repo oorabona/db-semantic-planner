@@ -827,6 +827,110 @@ ${finalStatement}`,
 		},
 	);
 
+	// The rows are read on PostgreSQL in tests/e2e/nql-multi-mutation.test.ts.
+	describe('a binding that a relation reads after a mutation (#2012)', () => {
+		const users = 'users | select id, name | bind users';
+		const change =
+			"update companies set name = 'x' where id = 1 | select id | bind changed";
+		const postTags = 'postTags | select postId, tagId | bind postTags';
+		const categories =
+			'categories | select id, name, parentId | bind categories';
+		const captured = (...statements: string[]) => {
+			const { ast, errors } = compile(statements.join('\n'), schema);
+			expect(errors).toEqual([]);
+			return ast?.nqlProgramSequence
+				?.filter((step) => step.kind === 'query' && step.snapshot)
+				.map((step) => step.bindName);
+		};
+
+		it.each([
+			[
+				'the middle table of a relation, in a condition',
+				[postTags, change, "posts | where some(tags, name = 'x') | select id"],
+				['postTags'],
+			],
+			[
+				'the middle table of a selected relation',
+				[postTags, change, 'posts | select id, tags.name'],
+				['postTags'],
+			],
+			[
+				'the middle table of a relation of another binding',
+				[
+					postTags,
+					'posts | select id | bind p',
+					change,
+					'p | select id, tags.name',
+				],
+				['postTags', 'p'],
+			],
+			[
+				'a hierarchy of another binding',
+				[
+					'categories | select id, parentId | bind c',
+					categories,
+					change,
+					'c | select id, descendant.name',
+				],
+				['c', 'categories'],
+			],
+			[
+				'an argument of a function',
+				[
+					users,
+					change,
+					"posts | select id, coalesce(case when author.name = 'x' then 1 else 2 end, 3) as n",
+				],
+				['users'],
+			],
+			[
+				'an operand of an arithmetic expression',
+				[
+					users,
+					change,
+					"posts | select id, id + case when author.name = 'x' then 1 else 2 end as n",
+				],
+				['users'],
+			],
+			[
+				'the value of a comparison',
+				[
+					users,
+					change,
+					"posts | where id > case when author.name = 'x' then 1 else 2 end | select id",
+				],
+				['users'],
+			],
+		])('captures %s', (_, statements, names) => {
+			expect(captured(...statements)).toEqual(names);
+		});
+
+		it.each([
+			[
+				'no relation reaches it',
+				[users, change, 'posts | where id = 1 | select id'],
+			],
+			[
+				'only a statement before the mutation reads it',
+				[
+					users,
+					'posts | where author.id = 1 | select id | bind p',
+					change,
+					'posts | select id',
+				],
+			],
+			[
+				'the name is that of the result of the mutation',
+				[
+					"update users set name = 'x' where id = 1 | select id, name | bind users",
+					'posts | where author.id = 1 | select id',
+				],
+			],
+		])('captures nothing when %s', (_, statements) => {
+			expect(captured(...statements)).toEqual([]);
+		});
+	});
+
 	it('accepts IN subqueries over real tables from a final query that reads a bind source', () => {
 		const result = compile(
 			'posts | where published = false | select id | bind draft_posts\ndraft_posts | where id in (comments | select postId) | select id',
