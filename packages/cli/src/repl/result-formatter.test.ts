@@ -69,8 +69,8 @@ describe('ExecutionResultDisplay', () => {
 			columns: ['id', 'id'],
 			rowCount: 1,
 		});
-		expect(output).toMatch(/id +id/);
-		expect(output).toMatch(/1 +2\n/);
+		expect(output).toMatch(/id[ │]+id/);
+		expect(output).toMatch(/1[ │]+2[ │]*\n/);
 	});
 
 	it('shows the text of PostgreSQL where JavaScript cannot print the value', () => {
