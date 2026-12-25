@@ -102,6 +102,17 @@ c | select id, descendant[1.9].id as below`.dump(),
 		);
 	});
 
+	it('gives each column its own depth', async () => {
+		const orm = createOrm({
+			model: categoriesModel,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		expect(
+			await orm.nql`categories | where id = 1 | select id, parentId | bind c
+c | select descendant[1].id as near, descendant[2].id as far, descendant.id as whole`.all(),
+		).toEqual([{ near: [2], far: [2, 3], whole: [2, 3, 4] }]);
+	});
+
 	it('terminates recursive binding columns on cyclic adjacency data', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ model: categoriesModel, adapter }).withSchema(

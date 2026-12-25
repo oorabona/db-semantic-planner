@@ -309,7 +309,7 @@ function selectedHierarchyDepths(
 			);
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,
-				`One select list reads ${written.join(' and ')}. They are the same rows, so write the same depth on each.`,
+				`One select list reads ${written.join(' and ')}. They are the same rows, so write the same depth on each column; a star takes no depth.`,
 			);
 		}
 		read.set(role, depth);
@@ -1266,7 +1266,7 @@ function compileQueryInternal(
 		}
 	}
 
-	// A later select replaces an earlier one: only the last list is read.
+	// A later select replaces an earlier one: the last list gives the columns.
 	const hierarchyDepths =
 		selectClause && !isBindingSource
 			? selectedHierarchyDepths(selectClause, ctx, query.table)
