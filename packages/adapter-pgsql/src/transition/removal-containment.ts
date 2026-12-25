@@ -585,6 +585,49 @@ export async function readPgRemovalEffectsClosure(input: {
 }
 
 /**
+ * Why a plan cannot remove these tables: PostgreSQL drops the partitions of a
+ * table with it, so each partition must be a table that the plan removes too and
+ * that dbsp manages.
+ */
+export async function readPgPartitionRemovalRefusal(input: {
+	readonly executor: Queryable;
+	readonly removedTables: readonly LedgerAddress[];
+	readonly isManaged: (address: LedgerAddress) => Promise<boolean>;
+}): Promise<string | undefined> {
+	if (input.removedTables.length === 0) return undefined;
+	const { rows } = await input.executor.query(
+		`SELECT namespace.nspname::text AS schema, relation.relname::text AS name, partition_namespace.nspname::text AS partition_schema, partition.relname::text AS partition_name, parent_namespace.nspname::text AS parent_schema, parent.relname::text AS parent_name ` +
+			`FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) AS removed(schema, name) JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = removed.schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = removed.name ` +
+			`CROSS JOIN LATERAL pg_catalog.pg_partition_tree(relation.oid) tree JOIN pg_catalog.pg_class partition ON partition.oid = tree.relid JOIN pg_catalog.pg_namespace partition_namespace ON partition_namespace.oid = partition.relnamespace JOIN pg_catalog.pg_class parent ON parent.oid = tree.parentrelid JOIN pg_catalog.pg_namespace parent_namespace ON parent_namespace.oid = parent.relnamespace ` +
+			`WHERE tree.relid <> relation.oid ORDER BY 1, 2, tree.level, 3, 4`,
+		[
+			input.removedTables.map(({ schema }) => schema),
+			input.removedTables.map(({ name }) => name),
+		],
+	);
+	const checked = new Set<string>();
+	for (const row of rows) {
+		const partition = qualifiedName(row.partition_schema, row.partition_name);
+		if (checked.has(partition)) continue;
+		checked.add(partition);
+		const removed = input.removedTables.find(
+			({ schema, name }) =>
+				schema === row.partition_schema && name === row.partition_name,
+		);
+		if (removed && (await input.isManaged(removed))) continue;
+		const sameSchema = row.partition_schema === row.schema;
+		return `table ${qualifiedName(row.schema, row.name)} cannot be removed: PostgreSQL also removes its partition ${partition}, which ${removed ? 'dbsp does not manage' : 'this plan does not remove'}. To keep the partition, run ALTER TABLE ${qualifiedName(row.parent_schema, row.parent_name)} DETACH PARTITION ${partition}${removed ? '; otherwise drop it yourself' : sameSchema ? '; otherwise remove it from the schema too' : ''}`;
+	}
+	return undefined;
+}
+
+function qualifiedName(schema: unknown, name: unknown): string {
+	return [schema, name]
+		.map((part) => `"${String(part).replaceAll('"', '""')}"`)
+		.join('.');
+}
+
+/**
  * What the removal of a constraint takes away that its dependencies below do
  * not report: the copies of partitions, in any schema, and a replica identity
  * chosen with REPLICA IDENTITY USING INDEX.

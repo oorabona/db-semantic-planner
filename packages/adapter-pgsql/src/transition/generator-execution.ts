@@ -65,7 +65,10 @@ import {
 } from './outcome-protocol.js';
 import { executePgPersistedTableReaddress } from './readdress.js';
 import { readPgLedgerScopeCurrency } from './reinitialize-preflight.js';
-import { readPgRemovalEffectsClosure } from './removal-containment.js';
+import {
+	readPgPartitionRemovalRefusal,
+	readPgRemovalEffectsClosure,
+} from './removal-containment.js';
 
 type GeneratorExecutionExecutor = Pool | Pick<PoolClient, 'query' | 'release'>;
 
@@ -1350,6 +1353,25 @@ export async function executeGeneratorPlan(input: {
 				detail:
 					'replacement selection does not cover every reviewed replacement',
 			};
+		const removedTables = steps.flatMap((step) => {
+			const address = step.address ?? step.closure?.root;
+			return step.classification === 'removal' && address?.kind === 'table'
+				? [address]
+				: [];
+		});
+		const partitionRefusal = (executor: LedgerQueryable) =>
+			readPgPartitionRemovalRefusal({
+				executor,
+				removedTables,
+				isManaged: (candidate) => managed(executor, candidate),
+			});
+		const refusedPartition = await partitionRefusal(input.pool);
+		if (refusedPartition !== undefined)
+			return {
+				outcome: 'destructive-authority-refused',
+				detail: refusedPartition,
+				refusal: { withheldAuthority: 'destructive containment authority' },
+			};
 		for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
 			const step = steps[stepIndex]!;
 			if (
@@ -1669,7 +1691,9 @@ export async function executeGeneratorPlan(input: {
 							lockedAuthority.containment?.kind !==
 								'all-contained-or-managed' ||
 							containment.closureDigest !==
-								lockedAuthority.containment.closureDigest)
+								lockedAuthority.containment.closureDigest ||
+							(address.kind === 'table' &&
+								(await partitionRefusal(executor)) !== undefined))
 					) {
 						destructiveClosureReplanRequired = true;
 						const decision = decideDestructiveDecision(

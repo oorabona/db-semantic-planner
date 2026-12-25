@@ -813,11 +813,39 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
 			'INSERT INTO $S.parent VALUES (1)',
 		];
+		// A NOT NULL is a dependency of its own on PostgreSQL 18.
+		const nullable = tree.map((sql) => sql.replace(' NOT NULL', ''));
 		const undecidable = (detail = '') => ({
 			outcome: 'destructive-authority-refused',
 			detail: `containment closure is undecidable${detail}; destructive closure changed under lock; replan required`,
 			refusal: { withheldAuthority: 'destructive containment authority' },
 		});
+
+		const keepsPartition = (
+			table: string,
+			partition: string,
+			reason: string,
+			parent: string,
+			advice: string,
+		) => ({
+			outcome: 'destructive-authority-refused',
+			detail: expect.stringMatching(
+				new RegExp(
+					`^table "\\w+"\\."${table}" cannot be removed: PostgreSQL also removes its partition "\\w+"\\."${partition}", which ${reason}\\. To keep the partition, run ALTER TABLE "\\w+"\\."${parent}" DETACH PARTITION "\\w+"\\."${partition}"${advice}$`,
+				),
+			),
+			refusal: { withheldAuthority: 'destructive containment authority' },
+		});
+		const notRemoved = 'this plan does not remove';
+		const removeToo = '; otherwise remove it from the schema too';
+		const notManaged = 'dbsp does not manage';
+		const dropYourself = '; otherwise drop it yourself';
+		const twoLevels = [
+			'CREATE TABLE $S.parent (id integer) PARTITION BY RANGE (id)',
+			'CREATE TABLE $S.middle PARTITION OF $S.parent FOR VALUES FROM (0) TO (9) PARTITION BY RANGE (id)',
+			'CREATE TABLE $S.leaf PARTITION OF $S.middle FOR VALUES FROM (0) TO (5)',
+			'INSERT INTO $S.parent VALUES (1)',
+		];
 
 		async function run(input: {
 			ddl: readonly string[];
@@ -860,19 +888,25 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		it.each([
 			{
 				name: 'a removed parent keeps its declared partition',
-				ddl: tree,
+				ddl: nullable,
 				managed: [
 					['table', 'parent'],
 					['table', 'leaf'],
 				] as const,
 				tables: [table('leaf')],
-				outcome: undecidable(),
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notRemoved,
+					'parent',
+					removeToo,
+				),
 				read: 'SELECT id FROM $S.leaf',
 				left: [{ id: 1 }],
 			},
 			{
 				name: 'a parent and its partition, both managed, go',
-				ddl: tree,
+				ddl: nullable,
 				managed: [
 					['table', 'parent'],
 					['table', 'leaf'],
@@ -883,13 +917,69 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				left: [{ parent: null, leaf: null }],
 			},
 			{
-				name: 'a removed parent keeps a partition that is not managed',
-				ddl: tree,
+				name: 'a removed parent keeps a declared partition that is not managed',
+				ddl: nullable,
 				managed: [['table', 'parent']] as const,
 				tables: [table('leaf')],
-				outcome: undecidable(),
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notRemoved,
+					'parent',
+					removeToo,
+				),
 				read: 'SELECT id FROM $S.leaf',
 				left: [{ id: 1 }],
+			},
+			{
+				name: 'nothing goes when one partition of the plan is not managed',
+				ddl: ['CREATE TABLE $S.a_first (id integer)', ...nullable],
+				managed: [
+					['table', 'a_first'],
+					['table', 'parent'],
+				] as const,
+				tables: [],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notManaged,
+					'parent',
+					dropYourself,
+				),
+				read: "SELECT id, to_regclass('$S.a_first') IS NOT NULL AS first FROM $S.leaf",
+				left: [{ id: 1, first: true }],
+			},
+			{
+				name: 'a partition of a partition stays',
+				ddl: twoLevels,
+				managed: [
+					['table', 'parent'],
+					['table', 'middle'],
+					['table', 'leaf'],
+				] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'(?:parent|middle)',
+					'leaf',
+					notRemoved,
+					'middle',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'a parent, its partition and the partition of that one, all managed, go',
+				ddl: twoLevels,
+				managed: [
+					['table', 'parent'],
+					['table', 'middle'],
+					['table', 'leaf'],
+				] as const,
+				tables: [],
+				outcome: { outcome: 'completed' },
+				read: "SELECT to_regclass('$S.parent') AS parent, to_regclass('$S.middle') AS middle, to_regclass('$S.leaf') AS leaf",
+				left: [{ parent: null, middle: null, leaf: null }],
 			},
 			{
 				name: 'two tables joined by a foreign key stay',
@@ -954,6 +1044,59 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			});
 			expect(await rows(read)).toEqual(left);
 			expect(result).toEqual(outcome);
+		});
+
+		it('keeps a partition that is in another schema', async () => {
+			const pool = await getTestPool();
+			const archive = `archive_${randomUUID().replaceAll('-', '')}`;
+			try {
+				const { result } = await run({
+					ddl: [
+						nullable[0]!,
+						`CREATE SCHEMA ${archive}`,
+						`CREATE TABLE ${archive}.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)`,
+						'INSERT INTO $S.parent VALUES (1)',
+					],
+					managed: [['table', 'parent']],
+					source: source([]),
+				});
+				expect(
+					(await pool.query(`SELECT id FROM ${archive}.leaf`)).rows,
+				).toEqual([{ id: 1 }]);
+				expect(result).toEqual(
+					keepsPartition('parent', 'leaf', notRemoved, 'parent', ''),
+				);
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${archive} CASCADE`);
+			}
+		});
+
+		it('keeps a partition that is attached while the plan runs', async () => {
+			const pool = await getTestPool();
+			const trigger = `attach_${randomUUID().replaceAll('-', '')}`;
+			try {
+				const { result, rows } = await run({
+					ddl: [
+						'CREATE TABLE $S.a_first (id integer)',
+						nullable[0]!,
+						`CREATE FUNCTION $S.attach() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+						  IF EXISTS (SELECT FROM pg_event_trigger_dropped_objects() WHERE object_name = 'a_first' AND format('%I', schema_name) = trim('$S', '"')) THEN
+						    CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5);
+						    INSERT INTO $S.parent VALUES (1);
+						  END IF; END $f$`,
+						`CREATE EVENT TRIGGER ${trigger} ON sql_drop EXECUTE FUNCTION $S.attach()`,
+					],
+					managed: [
+						['table', 'a_first'],
+						['table', 'parent'],
+					],
+					source: source([]),
+				});
+				expect(await rows('SELECT id FROM $S.leaf')).toEqual([{ id: 1 }]);
+				expect(result).toEqual(undecidable());
+			} finally {
+				await pool.query(`DROP EVENT TRIGGER IF EXISTS ${trigger}`);
+			}
 		});
 
 		it('removes an unused enum before a sequence takes its name', async () => {

@@ -116,4 +116,23 @@ describe('SC-64 refusal channel matrix', () => {
 			});
 		},
 	);
+
+	it('prints the reason of a refused removal after its address', () => {
+		expect(
+			formatApplyHuman({
+				outcome: 'destructive-authority-refused',
+				runId: 'run-1',
+				result: {
+					outcome: 'destructive-authority-refused',
+					detail: 'table "public"."events" cannot be removed',
+				},
+				refusal: preAppendRefusalFor('ERR-04', { address, state: 'managed' }),
+			})
+				.split('\n')
+				.slice(-2),
+		).toEqual([
+			'resolving command: dbsp apply',
+			'detail: table "public"."events" cannot be removed',
+		]);
+	});
 });

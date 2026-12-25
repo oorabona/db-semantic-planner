@@ -933,7 +933,14 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 	const line = `${escapeDiagnosticText(result.outcome)}: ${escapeDiagnosticText(result.runId)}`;
 	if (result.refusal) {
 		if ('address' in result.refusal)
-			return formatPreAppendRefusalHuman(line, result.refusal);
+			return [
+				formatPreAppendRefusalHuman(line, result.refusal),
+				...('result' in result &&
+				result.outcome === 'destructive-authority-refused' &&
+				'detail' in result.result
+					? [`detail: ${escapeDiagnosticText(String(result.result.detail))}`]
+					: []),
+			].join('\n');
 		return [
 			line,
 			`refusal: ${escapeDiagnosticText(result.refusal.cause)}`,

@@ -95,6 +95,11 @@ and one that is the replica identity of its table. `verify` reports it as inform
 write the schema with `dbsp introspect`, or add the constraints you want to keep to
 `uniqueConstraints`.
 
+PostgreSQL removes the partitions of a table with it. `apply` refuses, before it changes any
+table, a plan that removes a partitioned table when the plan does not remove one of its
+partitions too, or when dbsp does not manage that partition. The refusal names the partition.
+To keep it, detach it with `ALTER TABLE ... DETACH PARTITION`, then run `apply` again.
+
 By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
 gives `user_name` back. Some database names do not come back: `"userName"` also
 becomes `user_name`, `"Accounts"` becomes `accounts`, and `account_i_d` becomes
