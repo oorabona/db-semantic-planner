@@ -163,9 +163,10 @@ function flattenRows(
 			row.flatMap(({ column, value, cells }) => {
 				const isObject =
 					typeof value === 'object' && value !== null && !Array.isArray(value);
-				return isObject && whole.has(column)
-					? [[column, texts?.[i]?.[column] ?? JSON.stringify(value)]]
-					: cells;
+				if (!isObject || !whole.has(column)) return cells;
+				// A `json` value keeps its line ends, always outside its strings.
+				const text = texts?.[i]?.[column]?.replace(/[\r\n]\s*/g, ' ');
+				return [[column, text ?? JSON.stringify(value)]];
 			}),
 		),
 	);

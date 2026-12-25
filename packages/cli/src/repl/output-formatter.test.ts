@@ -103,6 +103,24 @@ describe('formatOutput', () => {
 		);
 	});
 
+	it('writes an object kept whole on one line', () => {
+		const texts = [{ a: '{\n  "n": "x\\ny"\r\n}', a_n: '1' }];
+		expect(
+			formatOutput(
+				[{ a: { n: 'x\ny' }, a_n: 1 }],
+				['a', 'a_n'],
+				'table',
+				texts,
+			),
+		).toBe(
+			[
+				'a               | a_n',
+				'----------------+----',
+				'{ "n": "x\\ny" } | 1  ',
+			].join('\n'),
+		);
+	});
+
 	it('writes the arrays of a column in one form', () => {
 		const rows = [
 			{ days: [], ids: [] },

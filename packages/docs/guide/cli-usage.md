@@ -172,8 +172,8 @@ SQL text, credentials, and declarations are not logged by default.
 
 In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant, such as
 `2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
-infinite date as `null`. Both hold `null` for a date in a `DateStyle` other than ISO. Cast the column to text to get the day that PostgreSQL holds. The CSV and
-table reports write that day.
+infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
+column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
 
 ## `.dump` and `.load` do not copy a table
 
