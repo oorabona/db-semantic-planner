@@ -9,19 +9,15 @@
 
 import { escapeCsvField } from './csv.js';
 import type { ExecutionResult } from './db-connection.js';
-import {
-	columnLabel,
-	printedRows,
-	withRepeatedColumns,
-} from './printed-rows.js';
+import { type PrintedTable, printedTable } from './printed-rows.js';
 
 export type OutputMode = 'json' | 'table' | 'csv';
 
 /**
  * Format rows according to the specified output mode.
  * `texts` holds the text that PostgreSQL sent for each value of `rows`.
- * `repeated` holds the values of the columns whose name comes again. JSON
- * leaves them out, because an object has one value for each name.
+ * `repeated` holds the values by position when columns have the same name. JSON
+ * does not use it, because an object has one value for each name.
  */
 export function formatOutput(
 	rows: Record<string, unknown>[],
@@ -31,15 +27,13 @@ export function formatOutput(
 	repeated?: ExecutionResult['repeated'],
 ): string {
 	if (mode === 'json') return formatAsJson(rows);
-	const all = withRepeatedColumns({
+	const table = printedTable({
 		rows,
 		columns,
 		...(texts && { texts }),
 		...(repeated && { repeated }),
 	});
-	return mode === 'table'
-		? formatAsTable(all.rows, all.columns, all.texts)
-		: formatAsCsv(all.rows, all.columns, all.texts);
+	return mode === 'table' ? formatAsTable(table) : formatAsCsv(table);
 }
 
 /**
@@ -55,71 +49,38 @@ function formatAsJson(rows: Record<string, unknown>[]): string {
 /**
  * Format as ASCII table (flattens nested objects)
  */
-function formatAsTable(
-	rows: Record<string, unknown>[],
-	columns: string[],
-	texts: ExecutionResult['texts'],
-): string {
-	if (rows.length === 0) {
+function formatAsTable(result: PrintedTable): string {
+	if (result.rows.length === 0) {
 		return '(empty result set)';
 	}
-
-	// Flatten nested objects and get all columns
-	const flattenedRows = flattenRows(printedRows({ rows, texts }), texts);
-	const allColumns = getAllColumns(flattenedRows, columns);
+	const { header, rows } = flattenTable(result);
 
 	// Calculate column widths
-	const widths = allColumns.map((col) => {
+	const widths = header.map((name, i) =>
 		// Spreading a large result into Math.max() overflows the stack.
-		return flattenedRows.reduce(
-			(width, row) => Math.max(width, formatValue(row[col]).length),
-			columnLabel(col).length,
-		);
-	});
-
-	// Header row
-	const header = allColumns
-		.map((col, i) => columnLabel(col).padEnd(widths[i] ?? 0))
-		.join(' | ');
+		rows.reduce(
+			(width, row) => Math.max(width, row[i]?.length ?? 0),
+			name.length,
+		),
+	);
+	const line = (cells: string[]) =>
+		cells.map((cell, i) => cell.padEnd(widths[i] ?? 0)).join(' | ');
 	const separator = widths.map((w) => '-'.repeat(w)).join('-+-');
 
-	// Data rows
-	const dataRows = flattenedRows.map((row) =>
-		allColumns
-			.map((col, i) => formatValue(row[col]).padEnd(widths[i] ?? 0))
-			.join(' | '),
-	);
-
-	return [header, separator, ...dataRows].join('\n');
+	return [line(header), separator, ...rows.map(line)].join('\n');
 }
 
 /**
  * Format as CSV (flattens nested objects)
  */
-function formatAsCsv(
-	rows: Record<string, unknown>[],
-	columns: string[],
-	texts: ExecutionResult['texts'],
-): string {
-	if (rows.length === 0) {
+function formatAsCsv(result: PrintedTable): string {
+	if (result.rows.length === 0) {
 		return '';
 	}
-
-	// Flatten nested objects and get all columns
-	const flattenedRows = flattenRows(printedRows({ rows, texts }), texts);
-	const allColumns = getAllColumns(flattenedRows, columns);
-
-	// Header row
-	const header = allColumns
-		.map((col) => escapeCsvField(columnLabel(col)))
-		.join(',');
-
-	// Data rows
-	const dataRows = flattenedRows.map((row) =>
-		allColumns.map((col) => escapeCsvField(formatValue(row[col]))).join(','),
-	);
-
-	return [header, ...dataRows].join('\n');
+	const { header, rows } = flattenTable(result);
+	return [header, ...rows]
+		.map((cells) => cells.map(escapeCsvField).join(','))
+		.join('\n');
 }
 
 /**
@@ -147,67 +108,70 @@ function flattenValue(
 /**
  * Flatten the nested objects of each row.
  * A column keeps its objects whole, as PostgreSQL writes them, when one of its
- * flattened names is that of another column, or comes twice in one row.
+ * flattened names is that of a column with another name, or comes twice in one
+ * row.
  */
-function flattenRows(
-	rows: Record<string, unknown>[],
-	texts: ExecutionResult['texts'],
-): Record<string, unknown>[] {
+function flattenTable({ columns, rows, texts, repeated }: PrintedTable): {
+	header: string[];
+	rows: string[][];
+} {
 	const owners = new Map<string, Set<string>>();
 	const whole = new Set<string>();
 	const flattened = rows.map((row) =>
-		Object.entries(row).map(([column, value]) => {
+		row.flatMap((value, index) => {
+			if (value === undefined) return [];
+			const column = columns[index] ?? '';
 			const cells = flattenValue(column, value);
 			const names = cells.map(([name]) => name);
 			if (new Set(names).size < names.length) whole.add(column);
 			for (const name of [column, ...names]) {
 				owners.set(name, (owners.get(name) ?? new Set()).add(column));
 			}
-			return { column, value, cells };
+			return [{ index, column, value, cells }];
 		}),
 	);
-	for (const columns of owners.values()) {
-		if (columns.size > 1) for (const column of columns) whole.add(column);
+	for (const sources of owners.values()) {
+		if (sources.size > 1) for (const column of sources) whole.add(column);
 	}
-	return flattened.map((row, i) =>
-		Object.fromEntries(
-			row.flatMap(({ column, value, cells }) => {
-				const isObject =
-					typeof value === 'object' && value !== null && !Array.isArray(value);
-				if (!isObject || !whole.has(column)) return cells;
-				// A `json` value keeps its line ends, always outside its strings.
-				const text = texts?.[i]?.[column]?.replace(/[\r\n]\s*/g, ' ');
-				return [[column, text ?? JSON.stringify(value)]];
-			}),
+
+	// A cell belongs to a column of the result, and then has its own name.
+	const own = columns.map((): string | undefined => undefined);
+	const nested = new Map<string, { index: number; name: string }>();
+	const printed = flattened.map((row, i) => {
+		const cells = new Map<string, string>();
+		for (const { index, column, value, cells: flat } of row) {
+			const isObject =
+				typeof value === 'object' && value !== null && !Array.isArray(value);
+			// A `json` value keeps its line ends, always outside its strings.
+			const text = () =>
+				texts?.[i]?.[index]?.replace(/[\r\n]\s*/g, ' ') ??
+				JSON.stringify(value);
+			for (const [name, cell] of isObject && whole.has(column)
+				? [[column, text()] as const]
+				: flat) {
+				const key = `${index}:${name}`;
+				if (name === column) own[index] = key;
+				else nested.set(key, { index, name });
+				cells.set(key, formatValue(cell));
+			}
+		}
+		return cells;
+	});
+
+	const order = [
+		...own.flatMap((key, index) =>
+			key === undefined ? [] : [{ key, index, name: columns[index] ?? '' }],
 		),
-	);
-}
-
-/**
- * Get all unique column names from flattened rows
- * Preserves original column order when possible
- */
-function getAllColumns(
-	flattenedRows: Record<string, unknown>[],
-	baseColumns: string[],
-): string[] {
-	const allKeys = new Set<string>();
-
-	// First add base columns that exist in flattened data
-	for (const col of baseColumns) {
-		if (flattenedRows.some((row) => col in row)) {
-			allKeys.add(col);
-		}
-	}
-
-	// Then add any new columns from flattening
-	for (const row of flattenedRows) {
-		for (const key of Object.keys(row)) {
-			allKeys.add(key);
-		}
-	}
-
-	return Array.from(allKeys);
+		...[...nested].map(([key, cell]) => ({ key, ...cell })),
+	];
+	// Only its position tells a column from another one with the same name.
+	if (repeated) order.sort((a, b) => a.index - b.index);
+	return {
+		header: order.map(({ name }) => name),
+		rows: printed.map((cells) =>
+			order.map(({ key }) => cells.get(key) ?? formatValue(undefined)),
+		),
+	};
 }
 
 /**

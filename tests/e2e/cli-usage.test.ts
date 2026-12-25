@@ -314,31 +314,79 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}, 60_000);
 
 			it('are all in the reports when columns have the same name (#2055)', async () => {
-				const read =
-					"!SELECT 1 AS id, DATE '2026-01-02' AS day, 2 AS id, 'infinity'::date AS day, '{\"a\":3}'::json AS tag, '{\"a\":4}'::json AS tag";
-				const report = await run([
+				const read = (sql: string) => [
 					'.output csv',
-					read,
+					`!${sql}`,
 					'.output table',
-					read,
+					`!${sql}`,
+				];
+				const report = await run([
+					...read(
+						"SELECT 1 AS id, DATE '2026-01-02' AS day, NULL AS id, 'infinity'::date AS day, true AS id",
+					),
+					...read(
+						`SELECT '{"x":1}'::json AS id, 'hi' AS note, 2 AS id, NULL AS note`,
+					),
+					...read(`SELECT '{"a":1}'::json AS tag, 9 AS tag_a, 2 AS tag`),
+					...read(
+						`SELECT '{"ab\\u0000cd":1,"ab":2}'::json AS payload, 3 AS id, 4 AS id`,
+					),
 					'.output json',
 					"!SELECT 1 AS id, 'x' AS note, 2 AS id",
+					'!SELECT 1 AS id, NULL AS id',
 				]);
-				expect(report).toContain(
-					'\nid,day,id,day,tag_a,tag_a\n1,2026-01-02,2,infinity,3,4\n',
-				);
-				expect(report).toContain(
+				for (const [csv, table] of [
 					[
-						'',
-						'id | day        | id | day      | tag_a | tag_a',
-						'---+------------+----+----------+-------+------',
-						'1  | 2026-01-02 | 2  | infinity | 3     | 4    ',
-						'',
-					].join('\n'),
-				);
+						['id,day,id,day,id', '1,2026-01-02,null,infinity,true'],
+						[
+							'id | day        | id   | day      | id  ',
+							'---+------------+------+----------+-----',
+							'1  | 2026-01-02 | null | infinity | true',
+						],
+					],
+					[
+						['id_x,note,id,note', '1,hi,2,null'],
+						[
+							'id_x | note | id | note',
+							'-----+------+----+-----',
+							'1    | hi   | 2  | null',
+						],
+					],
+					[
+						['tag,tag_a,tag', '"{""a"":1}",9,2'],
+						[
+							'tag     | tag_a | tag',
+							'--------+-------+----',
+							'{"a":1} | 9     | 2  ',
+						],
+					],
+					[
+						['payload_ab\0cd,payload_ab,id,id', '1,2,3,4'],
+						[
+							'payload_ab\0cd | payload_ab | id | id',
+							'--------------+------------+----+---',
+							'1             | 2          | 3  | 4 ',
+						],
+					],
+				] as const) {
+					expect(report).toContain(`\n${csv.join('\n')}\n`);
+					expect(report).toContain(`\n${table.join('\n')}\n`);
+				}
 				expect(report).toContain(
 					'[\n  {\n    "id": 2,\n    "note": "x"\n  }\n]',
 				);
+				expect(report).toContain('[\n  {\n    "id": null\n  }\n]');
+			}, 60_000);
+
+			it('are all in the reports after the first 100 rows (#2055)', async () => {
+				const report = await run([
+					'.begin',
+					'.output csv',
+					'!SELECT i AS id, -i AS id FROM generate_series(1, 101) AS i',
+					'.rollback',
+				]);
+				expect(report).toContain('\nid,id\n1,-1\n2,-2\n');
+				expect(report).toContain('\n100,-100\n101,-101\n');
 			}, 60_000);
 
 			it('keep the form of the driver in a JSON report', async () => {

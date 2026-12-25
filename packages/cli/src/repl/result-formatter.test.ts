@@ -59,18 +59,20 @@ describe('ExecutionResultDisplay', () => {
 
 	it('shows each of the columns that have the same name (#2055)', () => {
 		const output = display({
-			rows: [{ id: 2 }],
-			texts: [{ id: '2' }],
+			rows: [Object.fromEntries([['__proto__', 2]])],
+			texts: [Object.fromEntries([['__proto__', '2']])],
 			repeated: {
-				keys: ['id\x000\x00', 'id'],
-				rows: [{ 'id\x000\x00': 1 }],
-				texts: [{ 'id\x000\x00': '1' }],
+				rows: [[Number.POSITIVE_INFINITY, 2]],
+				texts: [['infinity', '2']],
 			},
-			columns: ['id', 'id'],
+			columns: ['__proto__', '__proto__'],
 			rowCount: 1,
 		});
-		expect(output).toMatch(/id[ │]+id/);
-		expect(output).toMatch(/1[ │]+2[ │]*\n/);
+		const cells = output
+			.split('\n')
+			.map((line) => line.split(/[ │|]+/).filter(Boolean));
+		expect(cells).toContainEqual(['__proto__', '__proto__']);
+		expect(cells).toContainEqual(['infinity', '2']);
 	});
 
 	it('shows the text of PostgreSQL where JavaScript cannot print the value', () => {

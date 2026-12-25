@@ -10,7 +10,6 @@ import {
 	releasePgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
 import pg from 'pg';
-import { repeatedColumnKey } from './printed-rows.js';
 
 const { Pool } = pg;
 
@@ -37,14 +36,12 @@ export interface DbConnection {
 }
 
 /**
- * The values that `rows` cannot hold, because a later column has the same name.
- * Each of these columns has its own key.
+ * The values of every column, by position. `rows` cannot hold them all when
+ * columns have the same name.
  */
 export interface RepeatedColumns {
-	/** The key of every column of the result: its name, or its own key. */
-	keys: string[];
-	rows: Record<string, unknown>[];
-	texts: Record<string, string | null>[];
+	rows: unknown[][];
+	texts: (string | null)[][];
 }
 
 export interface ExecutionResult {
@@ -62,38 +59,25 @@ export interface ExecutionResult {
 
 /** Read the rows as the driver does, from the text of their values. */
 function readRows(
-	values: (string | null)[][],
+	texts: (string | null)[][],
 	fields: readonly pg.FieldDef[],
 ): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated'> {
-	const lastIndex = new Map(fields.map(({ name }, i) => [name, i]));
-	const columns = fields.map(({ name, dataTypeID }, i) => ({
-		index: i,
-		key: lastIndex.get(name) === i ? name : repeatedColumnKey(name, i),
-		parse: pg.types.getTypeParser(dataTypeID),
-	}));
-	const read = (selected: typeof columns) => ({
-		rows: values.map((row) =>
-			Object.fromEntries(
-				selected.map(({ index, key, parse }) => {
-					const text = row[index] ?? null;
-					return [key, text === null ? null : parse(text)];
-				}),
-			),
-		),
-		texts: values.map((row) =>
-			Object.fromEntries(
-				selected.map(({ index, key }) => [key, row[index] ?? null]),
-			),
-		),
-	});
+	const parsers = fields.map(({ dataTypeID }) =>
+		pg.types.getTypeParser(dataTypeID),
+	);
+	const rows = texts.map((row) =>
+		row.map((text, i) => (text === null ? null : parsers[i]?.(text))),
+	);
 	// Like the driver, put the last value of a name where the name comes first.
-	const named = [...lastIndex.values()].flatMap((i) => columns[i] ?? []);
-	const repeated = columns.filter((column) => !named.includes(column));
+	const named = [...new Map(fields.map(({ name }, i) => [name, i]))];
+	const byName = <V>(values: V[][]): Record<string, V>[] =>
+		values.map((row) =>
+			Object.fromEntries(named.map(([name, i]) => [name, row[i] as V])),
+		);
 	return {
-		...read(named),
-		...(repeated.length > 0 && {
-			repeated: { keys: columns.map(({ key }) => key), ...read(repeated) },
-		}),
+		rows: byName(rows),
+		texts: byName(texts),
+		...(named.length < fields.length && { repeated: { rows, texts } }),
 	};
 }
 

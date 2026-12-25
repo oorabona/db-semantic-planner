@@ -36,7 +36,6 @@ function withDisplayedRows(event: EngineEvent): EngineEvent {
 			...(texts && { texts: texts.slice(0, MAX_DISPLAYED_ROWS) }),
 			...(repeated && {
 				repeated: {
-					...repeated,
 					rows: repeated.rows.slice(0, MAX_DISPLAYED_ROWS),
 					texts: repeated.texts.slice(0, MAX_DISPLAYED_ROWS),
 				},

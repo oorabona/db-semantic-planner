@@ -6,46 +6,6 @@
 
 import type { ExecutionResult } from './db-connection.js';
 
-/** A name of PostgreSQL cannot hold this character. */
-const MARK = '\0';
-
-/** The key of a column whose name comes again later in the result. */
-export function repeatedColumnKey(name: string, index: number): string {
-	return `${name}${MARK}${index}${MARK}`;
-}
-
-/** The name to print for a column key, or for a name made from it. */
-export function columnLabel(key: string): string {
-	return key
-		.split(MARK)
-		.filter((_, i) => i !== 1)
-		.join('');
-}
-
-/** The result with one key for each column, the repeated names included. */
-export function withRepeatedColumns<
-	T extends Pick<ExecutionResult, 'rows' | 'texts' | 'columns' | 'repeated'>,
->(result: T): T {
-	const { rows, texts, repeated } = result;
-	if (!repeated) return result;
-	const merge = <V>(
-		named: Record<string, V>[],
-		others: Record<string, V>[],
-	): Record<string, V>[] =>
-		named.map((row, i) => {
-			const all = { ...others[i], ...row };
-			return Object.fromEntries(
-				repeated.keys.map((key) => [key, all[key] as V]),
-			);
-		});
-	return {
-		...result,
-		columns: repeated.keys,
-		rows: merge(rows, repeated.rows),
-		...(texts && { texts: merge(texts, repeated.texts) }),
-	};
-}
-
 /** Whether JavaScript cannot print the value as PostgreSQL holds it. */
 function isUnprintable(value: unknown): boolean {
 	if (typeof value === 'number') return !Number.isFinite(value);
@@ -70,19 +30,56 @@ function hasUnprintableItem(array: readonly unknown[]): boolean {
 	return false;
 }
 
-/** The rows to print, with the text of PostgreSQL where it is needed. */
-export function printedRows({
+/** A result by position. A row can have no value (`undefined`) in a column. */
+export interface PrintedTable {
+	columns: string[];
+	rows: unknown[][];
+	texts?: (string | null)[][];
+	/** Whether columns have the same name. */
+	repeated: boolean;
+}
+
+/** The values to print, with the text of PostgreSQL where it is needed. */
+export function printedTable({
 	rows,
+	columns: names,
 	texts,
-}: {
-	rows: ExecutionResult['rows'];
-	texts?: ExecutionResult['texts'] | undefined;
-}): Record<string, unknown>[] {
-	if (!texts) return rows;
+	repeated,
+}: Pick<
+	ExecutionResult,
+	'rows' | 'columns' | 'texts' | 'repeated'
+>): PrintedTable {
+	if (repeated)
+		return {
+			columns: names,
+			rows: printedRows(repeated.rows, repeated.texts),
+			texts: repeated.texts,
+			repeated: true,
+		};
+	const all = new Set(names);
+	for (const row of rows) for (const name of Object.keys(row)) all.add(name);
+	const columns = [...all];
+	const values = rows.map((row) =>
+		columns.map((name) => (Object.hasOwn(row, name) ? row[name] : undefined)),
+	);
+	if (!texts) return { columns, rows: values, repeated: false };
+	const cells = texts.map((row) => columns.map((name) => row[name] ?? null));
+	return {
+		columns,
+		rows: printedRows(values, cells),
+		texts: cells,
+		repeated: false,
+	};
+}
+
+function printedRows(
+	rows: unknown[][],
+	texts: (string | null)[][],
+): unknown[][] {
 	// The arrays of a column all have the same form, the empty ones too.
-	const textArrays = new Set<string>();
+	const textArrays = new Set<number>();
 	for (const row of rows) {
-		for (const [column, value] of Object.entries(row)) {
+		for (const [column, value] of row.entries()) {
 			if (
 				Array.isArray(value) &&
 				!textArrays.has(column) &&
@@ -93,16 +90,14 @@ export function printedRows({
 		}
 	}
 	return rows.map((row, i) =>
-		Object.fromEntries(
-			Object.entries(row).map(([column, value]) => {
-				const text = texts[i]?.[column] ?? null;
-				// The driver reads as null a date in a style that it does not know.
-				const unread = value === null && text !== null && text !== 'null';
-				const usesText = Array.isArray(value)
-					? textArrays.has(column)
-					: unread || isUnprintable(value);
-				return [column, usesText ? text : value];
-			}),
-		),
+		row.map((value, column) => {
+			const text = texts[i]?.[column] ?? null;
+			// The driver reads as null a date in a style that it does not know.
+			const unread = value === null && text !== null && text !== 'null';
+			const usesText = Array.isArray(value)
+				? textArrays.has(column)
+				: unread || isUnprintable(value);
+			return usesText ? text : value;
+		}),
 	);
 }

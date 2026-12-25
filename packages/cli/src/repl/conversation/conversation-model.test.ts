@@ -49,7 +49,10 @@ describe('ConversationManager', () => {
 			result: {
 				rows,
 				texts,
-				repeated: { keys: ['first', 'id'], rows, texts },
+				repeated: {
+					rows: rows.map(({ id }) => [-id, id]),
+					texts: rows.map(({ id }) => [`${-id}`, `${id}`]),
+				},
 				columns: ['id', 'id'],
 				rowCount: 101,
 				executionTimeMs: 5,
@@ -65,9 +68,13 @@ describe('ConversationManager', () => {
 		expect(event.result.rows[99]).toEqual({ id: 100 });
 		expect(event.result.texts).toHaveLength(100);
 		expect(event.result.texts?.[99]).toEqual({ id: '100' });
-		expect(event.result.repeated?.keys).toEqual(['first', 'id']);
-		expect(event.result.repeated?.rows).toHaveLength(100);
-		expect(event.result.repeated?.texts).toHaveLength(100);
+		const { repeated } = event.result;
+		expect(repeated?.rows).toHaveLength(100);
+		expect(repeated?.rows[0]).toEqual([-1, 1]);
+		expect(repeated?.rows[99]).toEqual([-100, 100]);
+		expect(repeated?.texts).toHaveLength(100);
+		expect(repeated?.texts[0]).toEqual(['-1', '1']);
+		expect(repeated?.texts[99]).toEqual(['-100', '100']);
 		// The panel and a batch report read the same result: it stays whole.
 		expect(rows).toHaveLength(101);
 		expect(texts).toHaveLength(101);
