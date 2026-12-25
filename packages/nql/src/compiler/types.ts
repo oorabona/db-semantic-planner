@@ -60,7 +60,7 @@ export interface ColumnValidatorSchema {
 		| {
 				readonly columns: readonly ColumnValidatorTableColumn[];
 				readonly pseudoColumns?: readonly ColumnValidatorPseudoColumn[];
-				/** The key of a relation that names none. Without it, the key is `id`. */
+				/** The declared primary key: the key of a relation to or from this table that names none, unless it is recursive. */
 				readonly primaryKey?: string | readonly string[];
 		  }
 		| undefined;

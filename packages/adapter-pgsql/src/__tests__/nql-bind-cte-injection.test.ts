@@ -3051,4 +3051,54 @@ describe('a relation of a binding that has the name of a table', () => {
 			);
 		});
 	});
+
+	it.each(['employees', 'b'])(
+		'keeps the key that a relation names over the primary key: %s',
+		(name) => {
+			const { model: unique } = schema({
+				departments: { id, code: { type: 'integer', unique: true } },
+				employees: {
+					id,
+					dept_code: ref('departments', { references: ['code'], as: 'dept' }),
+				},
+			});
+			expect(
+				sql(
+					unique,
+					'employees | select id, dept_code as own',
+					name,
+					'select id, dept.*',
+				),
+			).toBe(
+				`WITH ${name} AS (SELECT employees.id, employees.dept_code AS own FROM employees) SELECT ${name}.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'code', __t__.code) ORDER BY __t__.id ASC NULLS LAST) FROM departments AS __t__ WHERE __t__.code = ${name}.own), '[]'::json) AS dept_json FROM ${name}`,
+			);
+		},
+	);
+
+	it.each(['employees', 'b'])(
+		'joins by the column of that exact name when another differs by its casing: %s',
+		(name) => {
+			const { model: twins } = schema({
+				departments: { id },
+				employees: {
+					id,
+					deptId: 'integer',
+					dept_id: ref('departments', { as: 'dept', inverse: 'staff' }),
+				},
+			});
+			const read = (first: string) =>
+				sql(twins, `employees | select ${first}`, name, 'select id, dept.*');
+			const join = (own: string) =>
+				`COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM departments AS __t__ WHERE __t__.id = ${name}.${own}), '[]'::json) AS dept_json FROM ${name}`;
+			expect(read('id, deptId as other, dept_id')).toBe(
+				`WITH ${name} AS (SELECT employees.id, employees."deptId" AS other, employees.dept_id FROM employees) SELECT ${name}.id, ${join('dept_id')}`,
+			);
+			expect(read('id, deptId, dept_id as own')).toBe(
+				`WITH ${name} AS (SELECT employees.id, employees."deptId", employees.dept_id AS own FROM employees) SELECT ${name}.id, ${join('own')}`,
+			);
+			expect(() => read('id, deptId as other')).toThrow(
+				`relation 'dept' FK column 'dept_id' is not projected as a direct source-column projection by binding '${name}' (available columns: id, other)`,
+			);
+		},
+	);
 });

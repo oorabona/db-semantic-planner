@@ -345,7 +345,7 @@ export class ColumnValidator {
 			const directProjection = metadata.directProjectionLineage?.find(
 				(projection) =>
 					projection.sourceTable === sourceTable &&
-					ColumnValidator.columnsMatch(projection.sourceColumn, fkColumn),
+					projection.sourceColumn === fkColumn,
 			);
 			if (!directProjection) {
 				const available = this.virtualBindingTables
@@ -425,7 +425,7 @@ export class ColumnValidator {
 			const directProjection = metadata.directProjectionLineage?.find(
 				(projection) =>
 					projection.sourceTable === sourceTable &&
-					ColumnValidator.columnsMatch(projection.sourceColumn, sourceColumn),
+					projection.sourceColumn === sourceColumn,
 			);
 			if (!directProjection) {
 				const available = this.virtualBindingTables
@@ -452,7 +452,7 @@ export class ColumnValidator {
 			const directProjection = metadata.directProjectionLineage?.find(
 				(projection) =>
 					projection.sourceTable === sourceTable &&
-					ColumnValidator.columnsMatch(projection.sourceColumn, sourceColumn),
+					projection.sourceColumn === sourceColumn,
 			);
 			if (!directProjection) {
 				const available = this.virtualBindingTables
@@ -544,7 +544,7 @@ export class ColumnValidator {
 			const directProjection = metadata.directProjectionLineage?.find(
 				(projection) =>
 					projection.sourceTable === sourceTable &&
-					ColumnValidator.columnsMatch(projection.sourceColumn, seedColumn),
+					projection.sourceColumn === seedColumn,
 			);
 			if (!directProjection) {
 				const available = this.virtualBindingTables
@@ -580,6 +580,17 @@ export class ColumnValidator {
 		);
 	}
 
+	/** The column of that exact name, else the first one that differs by its casing. */
+	private static declaredColumn(
+		columns: readonly { readonly name: string }[],
+		column: string,
+	): string | undefined {
+		return (
+			columns.find((c) => c.name === column) ??
+			columns.find((c) => ColumnValidator.columnsMatch(column, c.name))
+		)?.name;
+	}
+
 	/**
 	 * Resolve a user-authored column spelling to the model column name.
 	 * Uses the same exact-or-snake/camel equivalence as validateColumn().
@@ -594,18 +605,14 @@ export class ColumnValidator {
 		if (this.knownCteTables.has(table)) return column;
 		const tableInfo = this.schema.getTable(table);
 		if (!tableInfo) return undefined;
-		return tableInfo.columns.find((c) =>
-			ColumnValidator.columnsMatch(column, c.name),
-		)?.name;
+		return ColumnValidator.declaredColumn(tableInfo.columns, column);
 	}
 
 	resolvePhysicalColumnName(table: string, column: string): string | undefined {
 		if (column === '*') return column;
 		const tableInfo = this.schema.getTable(table);
 		if (!tableInfo) return undefined;
-		return tableInfo.columns.find((c) =>
-			ColumnValidator.columnsMatch(column, c.name),
-		)?.name;
+		return ColumnValidator.declaredColumn(tableInfo.columns, column);
 	}
 
 	validateColumn(table: string, column: string): void {
@@ -676,16 +683,23 @@ export class ColumnValidator {
 		sourceTable: string,
 	): ColumnValidatorRelation {
 		if (relation.recursive !== undefined) return relation;
+		const readsSourceKey = relation.type !== 'belongsTo';
+		const readsTargetKey =
+			relation.type === 'belongsTo' || relation.type === 'belongsToMany';
 		const sourceKey =
-			relation.type === 'belongsTo'
-				? relation.sourceKey
-				: (relation.sourceKey ?? this.schema.getTable(sourceTable)?.primaryKey);
+			readsSourceKey && relation.sourceKey === undefined
+				? this.schema.getTable(sourceTable)?.primaryKey
+				: undefined;
 		const targetKey =
-			relation.type === 'belongsTo' || relation.type === 'belongsToMany'
-				? (relation.targetKey ??
-					this.schema.getTable(relation.target)?.primaryKey)
-				: relation.targetKey;
-		return { ...relation, sourceKey, targetKey };
+			readsTargetKey && relation.targetKey === undefined
+				? this.schema.getTable(relation.target)?.primaryKey
+				: undefined;
+		if (sourceKey === undefined && targetKey === undefined) return relation;
+		return {
+			...relation,
+			...(sourceKey !== undefined && { sourceKey }),
+			...(targetKey !== undefined && { targetKey }),
+		};
 	}
 
 	/** The table a relation path ends at; `written` is the caller's construct. */
