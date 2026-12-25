@@ -370,8 +370,9 @@ describe('migration-sql coverage', () => {
 				const [created] = generateMigrationSQL(
 					makeDiff([{ ...change, kind: 'create_table', meta: { table } }]),
 				);
-				expect(created).toContain(`"id" ${serial}`);
-				expect(created).not.toContain('NOT NULL');
+				expect(created).toBe(
+					`CREATE TABLE "t" (\n  "id" ${serial},\n  CONSTRAINT "pk_t" PRIMARY KEY ("id")\n);`,
+				);
 				expect(
 					generateMigrationSQL(
 						makeDiff([{ ...change, kind: 'add_column', meta: { column } }]),

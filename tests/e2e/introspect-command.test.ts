@@ -83,31 +83,31 @@ afterEach(async () => {
 		await rm(directory, { recursive: true, force: true });
 });
 
-describe('dbsp introspect', { concurrent: false }, () => {
-	async function exportCatalog(source: string, casing = 'preserve') {
-		const url = process.env.DATABASE_URL;
-		if (!url) throw new Error('DATABASE_URL is required for CLI E2E');
-		const directory = await mkdtemp(
-			join(repositoryRoot, '.dbsp-introspect-command-'),
-		);
-		directories.push(directory);
-		const output = join(directory, 'dbsp.schema.ts');
-		await introspectCommand.parseAsync(
-			[
-				'--db',
-				url,
-				'--schema-name',
-				source,
-				'--db-casing',
-				casing,
-				'--out',
-				output,
-			],
-			{ from: 'user' },
-		);
-		return { ...(await loadSchema(output)), output };
-	}
+async function exportCatalog(source: string, casing = 'preserve') {
+	const url = process.env.DATABASE_URL;
+	if (!url) throw new Error('DATABASE_URL is required for CLI E2E');
+	const directory = await mkdtemp(
+		join(repositoryRoot, '.dbsp-introspect-command-'),
+	);
+	directories.push(directory);
+	const output = join(directory, 'dbsp.schema.ts');
+	await introspectCommand.parseAsync(
+		[
+			'--db',
+			url,
+			'--schema-name',
+			source,
+			'--db-casing',
+			casing,
+			'--out',
+			output,
+		],
+		{ from: 'user' },
+	);
+	return { ...(await loadSchema(output)), output };
+}
 
+describe('dbsp introspect', { concurrent: false }, () => {
 	async function typecheckExport(output: string, consumer: string) {
 		const path = join(output, '../consumer.ts');
 		await writeFile(
@@ -9707,59 +9707,81 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 		[
 			'smallserial',
 			'int2',
+			'items_n_seq',
+			'ALTER SEQUENCE items_n_seq MAXVALUE 100',
+		],
+		[
+			'smallserial',
+			'int2',
 			'numbers',
 			'ALTER SEQUENCE items_n_seq RENAME TO numbers',
 		],
 		['smallserial', 'int2', 'items_n_seq', ''],
-		['serial', 'int4', 'items_n_seq', ''],
+		['serial2', 'int2', 'items_n_seq', ''],
+		['serial4', 'int4', 'items_n_seq', ''],
 		['bigserial', 'int8', 'items_n_seq', ''],
 	])(
-		'reports no change for a %s declared as %s with the nextval of %s (#2087), after "%s"',
+		'compares a %s with a declared %s and the nextval of %s (#2087), after "%s"',
 		async (serial, dbType, sequence, change) => {
 			const live = 'dbsp_serial_live';
+			const other = 'dbsp_serial_other';
 			await createSchema(live);
+			await createSchema(other);
 			try {
 				const pool = await getTestPool();
 				await pool.query(
-					`SET search_path = ${live}; CREATE TABLE items (n ${serial} CONSTRAINT pk_items PRIMARY KEY); CREATE SEQUENCE unrelated; ${change}; RESET search_path`,
+					`CREATE SEQUENCE ${other}.unrelated; SET search_path = ${live}; CREATE TABLE items (n ${serial} CONSTRAINT pk_items PRIMARY KEY, m ${serial}); ${change}; RESET search_path`,
 				);
-				const changesFor = async (
-					adapter: Awaited<ReturnType<typeof createPgsqlAdapterForSchema>>,
-					column: object,
+				type Adapter = Awaited<ReturnType<typeof createPgsqlAdapterForSchema>>;
+				const changesOf = async (
+					adapter: Adapter,
+					model: ModelIR,
+					canonicalizeExpressions = true,
 				) =>
 					(
 						await comparePgDatabaseSchema(
 							adapter,
-							createPgPhysicalModel({
-								mode: 'logical',
-								model: schema({
-									items: {
-										n: { type: 'integer', primaryKey: true, ...column },
-									},
-								}).model,
-								schema: live,
-							}),
-							{ ignoreUnmanagedExtensions: true },
+							createPgPhysicalModel({ mode: 'logical', model, schema: live }),
+							{ ignoreUnmanagedExtensions: true, canonicalizeExpressions },
 						)
-					).changes
-						// Nothing declares the sequence "unrelated".
-						.filter(({ kind }) => kind !== 'drop_sequence')
-						.map(({ kind }) => kind);
-				const nextval = (text: string) => ({
-					dbType,
-					default: { sql: `nextval('${text}'::regclass)` },
+					).changes.map(({ kind, column }) => `${kind} ${column}`);
+				const nextval = (name: string) => ({
+					sql: `nextval('${name}'::regclass)`,
 				});
+				const m = { dbType, default: nextval(`${live}.items_m_seq`) };
+				const changesFor = (
+					adapter: Adapter,
+					n: object,
+					ofM: object = m,
+					canonicalize = true,
+				) =>
+					changesOf(
+						adapter,
+						schema({
+							items: {
+								n: { type: 'integer', primaryKey: true, ...n },
+								m: { type: 'integer', ...ofM },
+							},
+						}).model,
+						canonicalize,
+					);
 				const outside = await createPgsqlAdapterForSchema(live);
-				expect(await changesFor(outside, { dbType: serial })).toEqual([]);
+				expect(
+					await changesFor(outside, { dbType: serial }, { dbType: serial }),
+				).toEqual([]);
+				// The file of an export says the same as the database.
+				expect(
+					await changesOf(outside, (await exportCatalog(live)).model),
+				).toEqual([]);
 				// Only a sequence that SERIAL makes again can be left out of the model.
 				const { model } = await getSchemaFromDb(outside, { schema: live });
 				const column = model.getTable('items')?.columns[0];
 				expect(column?.autoIncrement).toBe(true);
 				expect(column?.default).toEqual(
-					change === ''
-						? undefined
-						: { sql: `nextval('${live}.${sequence}'::regclass)` },
+					change === '' ? undefined : nextval(`${live}.${sequence}`),
 				);
+				const same = { dbType, default: nextval(`${live}.${sequence}`) };
+				expect(await changesFor(outside, same, m, false)).toEqual([]);
 				// PostgreSQL leaves out the schema of a sequence that the session sees.
 				const inside = new Pool({
 					connectionString: process.env.DATABASE_URL,
@@ -9770,29 +9792,93 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 						outside,
 						createPgAdapter(inside, { schemaName: live }),
 					]) {
-						expect(
-							await changesFor(adapter, nextval(`${live}.${sequence}`)),
-						).toEqual([]);
-						expect(
-							await changesFor(adapter, nextval(`${live}.unrelated`)),
-						).toEqual(['alter_column_auto_increment']);
-						expect(
-							await changesFor(adapter, {
-								dbType,
-								default: {
-									sql: `nextval('${live}.${sequence}'::regclass) + 1`,
-								},
-							}),
-						).toEqual(['alter_column_auto_increment']);
+						expect(await changesFor(adapter, same)).toEqual([]);
+						for (const sql of [
+							`nextval('${other}.unrelated'::regclass)`,
+							`${same.default.sql} + 1`,
+						])
+							expect(
+								await changesFor(adapter, { dbType, default: { sql } }),
+							).toEqual(['alter_column_auto_increment n']);
 					}
 				} finally {
 					await inside.end();
 				}
 			} finally {
 				await dropSchema(live);
+				await dropSchema(other);
 			}
 		},
 	);
+
+	it('compares the width of a generated column with the type that the DDL writes (#2087)', async () => {
+		const live = 'dbsp_serial_width';
+		await createSchema(live);
+		try {
+			await (await getTestPool()).query(
+				`CREATE TABLE ${live}.items (id int4 CONSTRAINT pk_items PRIMARY KEY, small smallserial, regular serial)`,
+			);
+			const adapter = await createPgsqlAdapterForSchema(live);
+			const changesFor = async (columns: object) =>
+				(
+					await comparePgDatabaseSchema(
+						adapter,
+						createPgPhysicalModel({
+							mode: 'logical',
+							model: schema({
+								items: {
+									id: { type: 'integer', primaryKey: true },
+									small: {
+										type: 'integer',
+										dbType: 'int2',
+										autoIncrement: true,
+									},
+									regular: { type: 'integer', autoIncrement: true },
+									...columns,
+								},
+							}).model,
+							schema: live,
+						}),
+						{ ignoreUnmanagedExtensions: true },
+					)
+				).changes.map(({ details }) => details);
+			for (const dbType of ['int2', 'pg_catalog.int2', '"int2"'])
+				expect(
+					await changesFor({
+						small: { type: 'integer', dbType, autoIncrement: true },
+					}),
+				).toEqual([]);
+			expect(
+				await changesFor({ small: { type: 'integer', autoIncrement: true } }),
+			).toEqual([
+				'Retype generated auto-increment for "small"',
+				'Change type of "small" from smallint to integer',
+			]);
+			expect(
+				await changesFor({
+					regular: {
+						type: 'integer',
+						dbType: 'int2',
+						default: { sql: `nextval('${live}.items_regular_seq'::regclass)` },
+					},
+				}),
+			).toEqual([
+				'Retype generated auto-increment for "regular"',
+				'Change type of "regular" from int4 to int2',
+			]);
+			// SERIAL makes the column NOT NULL: the two parts disagree.
+			expect(
+				await changesFor({
+					regular: { type: 'integer', dbType: 'serial', nullable: true },
+				}),
+			).toEqual([
+				'Disable generated auto-increment for "regular"',
+				'Change nullable of "regular" from false to true',
+			]);
+		} finally {
+			await dropSchema(live);
+		}
+	});
 
 	it('re-emits introspected SERIAL, BIGSERIAL and SMALLSERIAL (#2087) with independent owned sequences', async () => {
 		const source = 'dbsp_serial_source';

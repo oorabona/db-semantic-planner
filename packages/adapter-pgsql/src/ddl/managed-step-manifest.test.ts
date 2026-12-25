@@ -1570,9 +1570,15 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		);
 	});
 
-	it.each(['integer', 'smallint'])(
+	it.each([
+		['integer', 'integer'],
+		['smallint', 'smallint'],
+		['pg_catalog.int2', 'smallint'],
+		['"int2"', 'smallint'],
+		['pg_catalog.int4', 'integer'],
+	])(
 		'records the generated default of %s as a generated-sequence expectation',
-		(originalDbType) => {
+		(originalDbType, type) => {
 			expect(
 				generatedPostconditionForChange({
 					change: {
@@ -1596,7 +1602,7 @@ describe('PostgreSQL generated managed-step manifest', () => {
 				v3({
 					kind: 'column',
 					column: {
-						type: originalDbType,
+						type,
 						nullable: false,
 						authoredCollation: null,
 						default: {

@@ -39,6 +39,7 @@ import {
 	emitsLiveBuiltInType,
 	enumReferenceKind,
 	isPgSerialPseudoType,
+	pgBuiltInTypeFamily,
 	renderColumnDbType,
 } from '../db-type.js';
 import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
@@ -1991,10 +1992,11 @@ function compareColumnDetails(
 	const declaredGeneratedSequence =
 		schema.default === undefined &&
 		(schema.autoIncrement === true ||
-			// dbType: 'serial' creates its sequence too.
+			// dbType: 'serial' creates its sequence too, and a NOT NULL column.
 			(liveGeneratedSequence &&
+				!schema.nullable &&
 				schema.originalDbType !== undefined &&
-				isPgSerialPseudoType(schema.originalDbType)));
+				isPgSerialPseudoType(renderColumnDbType(schema))));
 	const generatedSequenceChanged =
 		declaredGeneratedSequence !== liveGeneratedSequence &&
 		!liveGeneratedDefault;
@@ -2039,10 +2041,20 @@ function compareColumnDetails(
 			{ ...db, originalDbType: dbOriginalDbType },
 		);
 	const emittedTypeMatchesLiveOriginalDbType = emitsLiveBuiltInType(schema, db);
-	const typeChanged = bothCarryOriginalDbType
-		? physicalTypesDiffer
-		: !areTypesEquivalent(schema.type, db.type) &&
-			!emittedTypeMatchesLiveOriginalDbType;
+	// SMALLSERIAL, SERIAL and BIGSERIAL: the width that the DDL writes decides.
+	const integerWidths =
+		declaredGeneratedSequence && liveGeneratedSequence
+			? [schema, db].map((column) =>
+					pgBuiltInTypeFamily(renderColumnDbType(column)),
+				)
+			: [];
+	const typeChanged =
+		integerWidths[0] !== undefined && integerWidths[1] !== undefined
+			? integerWidths[0] !== integerWidths[1]
+			: bothCarryOriginalDbType
+				? physicalTypesDiffer
+				: !areTypesEquivalent(schema.type, db.type) &&
+					!emittedTypeMatchesLiveOriginalDbType;
 
 	if (typeChanged && bothCarryOriginalDbType) {
 		// Both have originalDbType and they differ → precision/type change.
@@ -2068,12 +2080,16 @@ function compareColumnDetails(
 			table: tableName,
 			column: schema.name,
 			destructive: true,
-			details: `Change type of "${schema.name}" from ${db.type} to ${schema.type}`,
+			details: `Change type of "${schema.name}" from ${integerWidths[1] ?? db.type} to ${integerWidths[0] ?? schema.type}`,
 			meta: { fromType: db.type, toType: schema.type, column: schema },
 		});
 	}
 
-	if (declaredGeneratedSequence && liveGeneratedSequence && typeChanged) {
+	if (
+		(declaredGeneratedSequence || liveGeneratedDefault) &&
+		liveGeneratedSequence &&
+		typeChanged
+	) {
 		changes.splice(changeStart, 0, {
 			kind: 'alter_column_auto_increment',
 			table: tableName,

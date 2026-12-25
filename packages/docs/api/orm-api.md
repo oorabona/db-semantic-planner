@@ -213,7 +213,7 @@ Shorthand (type only) or object with options:
 |--------|------|-------------|
 | `type` | `ColumnType` | Column data type (required in object form) |
 | `primaryKey` | `boolean` | Mark as primary key |
-| `autoIncrement` | `boolean` | Auto-increment: the DDL writes `smallserial`, `serial` or `bigserial`, by the type of the column. A column with `autoIncrement: true` cannot declare a `default`. |
+| `autoIncrement` | `boolean` | Auto-increment: the DDL writes `smallserial`, `serial` or `bigserial`, by the type of the column, which must be `smallint`, `integer` or `bigint` and not nullable. A column with `autoIncrement: true` cannot declare a `default`. |
 | `nullable` | `boolean` | Allow NULL values |
 | `unique` | `boolean` | Unique constraint |
 | `index` | `boolean` | Create index |

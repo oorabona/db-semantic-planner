@@ -3606,22 +3606,25 @@ function cloneModelWithCanonicalChecks(
 function withGeneratedDefaults(desired: ModelIR, database: ModelIR): ModelIR {
 	const facts = defaultFactsOf(database);
 	const generated = new Map<string, Map<string, { readonly sql: string }>>();
-	for (const table of facts === undefined ? [] : desired.tables.values()) {
-		const live = database.tables.get(table.name)?.columns;
-		for (const column of table.columns) {
-			const { default: value } = column;
+	for (const table of desired.tables.values()) {
+		const factsOfTable = facts?.get(table.name);
+		if (factsOfTable === undefined) continue;
+		const omitted = new Set(
+			database.tables
+				.get(table.name)
+				?.columns.filter(
+					(column) =>
+						column.autoIncrement === true && column.default === undefined,
+				)
+				.map((column) => column.name),
+		);
+		for (const { name, default: value } of table.columns) {
+			const fact = factsOfTable.get(name);
+			if (fact === undefined || !omitted.has(name)) continue;
 			if (typeof value !== 'object' || value === null || !('sql' in value))
 				continue;
-			const fact = facts?.get(table.name)?.get(column.name);
-			const dbColumn = live?.find(({ name }) => name === column.name);
-			if (
-				fact === undefined ||
-				dbColumn?.autoIncrement !== true ||
-				dbColumn.default !== undefined
-			)
-				continue;
 			const ofTable = generated.get(table.name) ?? new Map();
-			generated.set(table.name, ofTable.set(column.name, { sql: fact.sql }));
+			generated.set(table.name, ofTable.set(name, { sql: fact.sql }));
 		}
 	}
 	return generated.size === 0

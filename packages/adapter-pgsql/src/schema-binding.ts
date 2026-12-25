@@ -119,7 +119,8 @@ export function sameDefaultByFact(
 
 /**
  * Whether a declared default is the very text of the generated default that the
- * database has. The column of a SERIAL has no default in its model, only the fact.
+ * database has. When SERIAL makes the same sequence again, the model of the
+ * column has no default, and only the fact has its text.
  */
 export function isLiveGeneratedDefault(
 	declared: ColumnIR,
