@@ -3634,6 +3634,59 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			}
 		});
 
+		it('compares an index expression as written when the role cannot create temp tables', async () => {
+			const desired = makeModel({
+				name: 'employees',
+				columns: [makeCol('id'), makeCol('name', 'string')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [
+					{
+						name: 'employees_name',
+						columns: [],
+						expressions: ['lower( name )'],
+					},
+				],
+			});
+			const state = await setupNoTempRole(
+				pool,
+				uniquePgName('index_no_temp'),
+				'index-no-temp',
+				uniquePgName('index_no_temp_schema'),
+			);
+			const restrictedPool = new pg.Pool({
+				connectionString: state.restrictedDatabaseUrl,
+				max: 1,
+			});
+			try {
+				await executeDdl(
+					state.databasePool,
+					generateDDL(desired, { schemaName: state.schemaName }),
+				);
+				if (state.roleToGrantTableRead !== undefined)
+					await grantNoTempRoleTableRead(
+						state.databasePool,
+						state.roleToGrantTableRead,
+						state.schemaName,
+					);
+				const compare = async (from: pg.Pool) =>
+					changeKinds(
+						await comparePgDatabaseSchema(createPgAdapter(from), desired, {
+							schema: state.schemaName,
+						}),
+					);
+				if (state.roleToDrop !== undefined)
+					expect(await compare(state.databasePool)).toEqual([]);
+				expect((await compare(restrictedPool)).sort()).toEqual([
+					'create_index',
+					'drop_index',
+				]);
+			} finally {
+				await restrictedPool.end();
+				await cleanupNoTempRole(pool, state);
+			}
+		});
+
 		it('honours dbCasing exported by the loaded schema', async () => {
 			await pool.query(`
 				CREATE TABLE ${SCHEMA}.user_profiles (

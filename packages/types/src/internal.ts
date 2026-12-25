@@ -761,5 +761,6 @@ export function markPlannedReport<T extends import('./planner.js').PlanReport>(
 	return Object.freeze(issued);
 }
 
+export { isUniqueOrder } from './json-agg-order-key.js';
 export * from './naming-plugin.js';
 export { assertNoUnsupportedSubqueryModifiers } from './subquery-options.js';
