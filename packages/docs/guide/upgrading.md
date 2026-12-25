@@ -1269,6 +1269,84 @@ ORDER BY 1, 2;
 
 For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = 'f'`.
 
+### A foreign key declared with a name
+
+A name given in `ref(…, { name })` now counts ([#2007](https://github.com/oorabona/db-semantic-planner/pull/2007)).
+Before, a key that the database lacked was added as `fk_<table>_<columns>` whatever name was declared, and the
+comparison did not read the name of a key that was there. Without `name` in `ref()`, nothing changes. With
+`departmentId: ref('departments', { name: 'employees_department' })`:
+
+| The database has | Before | Now |
+|---|---|---|
+| no such key | added as `fk_employees_departmentId` | added as `employees_department`, exactly as written: `dbCasing` does not map it |
+| the key, named `employees_departmentId_fkey` | no change | `foreign_key_name_mismatch`, without SQL: `dbsp verify` fails with `fk_name_mismatch` and gives the statement that renames it; `dbsp plan`, `dbsp apply` and `migratePg` ignore it |
+| no such key, and another constraint of the table named `employees_department` | the key added as `fk_employees_departmentId` | `foreign_key_name_taken`, without SQL: `dbsp verify` fails with `fk_name_taken`, `dbsp apply` and `migratePg` refuse and change nothing |
+| two keys with its columns and its reference, `k1` and `k2`, that differ (`ON DELETE CASCADE` on `k2`), neither named `employees_department` | `foreign_key_name_mismatch` on `k2`, against `fk_employees_departmentId` | `foreign_key_ambiguous`, without SQL: `dbsp verify` fails with `fk_ambiguous` and gives the statements that rename either one; `dbsp apply` and `migratePg` refuse |
+
+What to do, before the first `dbsp apply`:
+
+1. Search the schema for `ref(` with `name:`. If there is none, stop here.
+2. Run `dbsp verify --json` against each database.
+3. For each `fk_name_mismatch`, run the statement it gives, once; or remove `name` to accept any name.
+4. For `fk_name_taken`, rename or remove the other constraint. For `fk_ambiguous`, rename the right key.
+
+SQL or scripts that name a key added from now on use its declared name, not `fk_<table>_<columns>`. The details are
+in [keys and foreign keys](/guide/schema-versioning#keys-and-foreign-keys).
+
+::: details Example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — compares a real database
+import { ref, schema } from '@dbsp/core';
+import {
+  comparePgDatabaseSchema,
+  createPgAdapter,
+  createPgPhysicalModel,
+  generateMigrationSQL,
+} from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const app = schema({
+  departments: { id: { type: 'integer', primaryKey: true } },
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    departmentId: ref('departments', { nullable: true, name: 'employees_department' }),
+  },
+});
+const compare = async (key: string) => {
+  await pool.query(`
+    DROP SCHEMA IF EXISTS upgrade_fk_name CASCADE;
+    CREATE SCHEMA upgrade_fk_name;
+    CREATE TABLE upgrade_fk_name.departments (id integer CONSTRAINT pk_departments PRIMARY KEY);
+    CREATE TABLE upgrade_fk_name.employees (id integer CONSTRAINT pk_employees PRIMARY KEY, "departmentId" integer);
+    CREATE INDEX "idx_employees_departmentId" ON upgrade_fk_name.employees ("departmentId");
+    ${key}
+  `);
+  const diff = await comparePgDatabaseSchema(
+    createPgAdapter(pool),
+    createPgPhysicalModel({ mode: 'logical', model: app.model, schema: 'upgrade_fk_name' }),
+  );
+  return { kinds: diff.changes.map((change) => change.kind), sql: generateMigrationSQL(diff) };
+};
+try {
+  expect(await compare('')).toEqual({
+    kinds: ['add_foreign_key'],
+    sql: [
+      'ALTER TABLE "upgrade_fk_name"."employees" ADD CONSTRAINT "employees_department" FOREIGN KEY ("departmentId") REFERENCES "upgrade_fk_name"."departments" ("id");',
+    ],
+  });
+  const renamed = await compare(`ALTER TABLE upgrade_fk_name.employees ADD CONSTRAINT "employees_departmentId_fkey"
+    FOREIGN KEY ("departmentId") REFERENCES upgrade_fk_name.departments (id);`);
+  expect(renamed).toEqual({ kinds: ['foreign_key_name_mismatch'], sql: [] });
+} finally {
+  await pool.query('DROP SCHEMA IF EXISTS upgrade_fk_name CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
 <!-- Add a check of this kind as a level-3 heading here. -->
 
 ## What stops with an error or no longer compiles
@@ -1326,6 +1404,7 @@ For temporal keys: `pg_get_constraintdef(oid) LIKE '%PERIOD%'` with `contype = '
 | Generated SQL names the schema of `public` types ([#1836](https://github.com/oorabona/db-semantic-planner/pull/1836)) | `"shade"` | `"public"."shade"`; update stored SQL snapshots | snapshots of generated SQL |
 | A changed partitioning and a removed enum value ([#1868](https://github.com/oorabona/db-semantic-planner/pull/1868)) | `drop_table` with `isPartitionChange`, `drop_enum` with `isValueRemoval` | `partition_change`, `enum_value_removal`; `generateMigrationSQL()` throws `DataMigrationRequiredError` | those kinds |
 | Enum labels in another order than the declared one ([#1996](https://github.com/oorabona/db-semantic-planner/pull/1996)) | a label added at the end, a reorder ignored | a label is added in its declared place; a reorder is `enum_value_order`, and `generateMigrationSQL()` throws `DataMigrationRequiredError` | an exhaustive `switch` over `ChangeKind`; see [an enum whose labels are in another order](#an-enum-whose-labels-are-in-another-order) |
+| The name declared in `ref(…, { name })` ([#2007](https://github.com/oorabona/db-semantic-planner/pull/2007)) | no `foreign_key_name_taken`, `foreign_key_ambiguous` | two new `ChangeKind` values, without SQL | an exhaustive `switch` over `ChangeKind`; see [a foreign key declared with a name](#a-foreign-key-declared-with-a-name) |
 | Extensions ([#1867](https://github.com/oorabona/db-semantic-planner/pull/1867)) | `'vector'` | `{ name: 'vector', schema: 'public' }`; `ModelIR.extensions` holds these objects | `extensions:` |
 | Ledger writes ([#1890](https://github.com/oorabona/db-semantic-planner/pull/1890)) | `appendTransitionAuthorization()` took an executor | it takes the run from `openPgTransitionJournalRun()`; a run ID alone is refused when that run has no event | `appendTransitionAuthorization(`, `writeCompletionJournal(` |
 | Observation contexts ([#1808](https://github.com/oorabona/db-semantic-planner/pull/1808)) | an omitted schema meant `public` | the `schema` argument is required | `readPgObservationContextFrom` |
