@@ -497,7 +497,8 @@ WHERE NOT (employees.department_id = ANY ($1))
 
 ### ORDER BY
 
-Sort results by any column. Defaults to `asc`; specify `desc` for descending order.
+Sort results by any column. Defaults to `asc`; specify `desc` for descending order. An item can also be an
+expression of the row, such as `order by coalesce(bonus, 0) desc, lower(name)`.
 
 ```nql
 posts | order by viewCount desc
@@ -744,6 +745,9 @@ SELECT role_edges.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id
 *Schema: ecommerce*
 
 Aggregate functions combine with `group by` for per-group statistics. Here we count orders per customer.
+An aggregate also takes an expression of the row, such as `sum(price * quantity)`, except under `distinct`.
+`group by` takes columns: an expression there is refused with its text, so compute it as a named output of a
+query, `| bind` it, and group the next query by that name.
 
 ```nql
 orders | group by customerId | select count(*)
@@ -881,6 +885,8 @@ SELECT count(DISTINCT comments.author_name)
 ### RANK with PARTITION BY
 
 Rank products by price within each category. `PARTITION BY` creates independent ranking groups — NQL mirrors the SQL window function syntax exactly.
+The argument of a window function and the items of its `partition by` and `order by` are columns: an expression there
+is refused with its text, as in `group by`.
 
 ```nql
 products | select *, rank() over (partition by categoryId order by price desc) as priceRank

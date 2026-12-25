@@ -1345,7 +1345,7 @@ ids | where id > bonus | select id`,
 	});
 });
 
-describe('coalesce called through fn() (#1109)', () => {
+describe('an expression inside an aggregate or an order by (#2009, #1109)', () => {
 	const payDefinition = schema({
 		pay: {
 			id: { type: 'integer', primaryKey: true },
@@ -1378,6 +1378,26 @@ describe('coalesce called through fn() (#1109)', () => {
 		`);
 	});
 
+	it('aggregates an expression', async () => {
+		const db = await payOrm();
+		const program = db.nql`pay | select sum(salary * 2) as s, avg(coalesce(bonus, 0)) as a`;
+		expect(program.dump().sql).toBe(
+			'SELECT sum(pay.salary * 2) AS s, avg(COALESCE(pay.bonus, 0)) AS a FROM nql_value_expressions_e2e.pay',
+		);
+		expect(await program.all()).toEqual([
+			{ s: 1200n, a: '20.0000000000000000' },
+		]);
+	});
+
+	it('sorts on an expression', async () => {
+		const db = await payOrm();
+		const program = db.nql`pay | select id | order by coalesce(bonus, 0) desc, lower(name)`;
+		expect(program.dump().sql).toBe(
+			'SELECT pay.id FROM nql_value_expressions_e2e.pay ORDER BY COALESCE(pay.bonus, 0) DESC, lower(pay.name) ASC',
+		);
+		expect(await program.all()).toEqual([{ id: 2 }, { id: 3 }, { id: 1 }]);
+	});
+
 	it('calls coalesce through fn()', async () => {
 		const db = await payOrm();
 		const query = db
@@ -1388,5 +1408,29 @@ describe('coalesce called through fn() (#1109)', () => {
 			'SELECT COALESCE(bonus, 0) AS b FROM nql_value_expressions_e2e.pay ORDER BY pay.id ASC',
 		);
 		expect(await query.all()).toEqual([{ b: 0 }, { b: 50 }, { b: 10 }]);
+	});
+
+	it.each([
+		[
+			'pay | group by lower(name) | select count(*) as n',
+			"group by takes a column, and 'lower(name)' is an expression.",
+		],
+		[
+			'pay | select id, rank() over (order by salary + bonus) as r',
+			"order by of a window takes a column, and '(salary + bonus)' is an expression.",
+		],
+		[
+			'pay | select id, sum(salary) over (partition by lower(name)) as r',
+			"partition by of a window takes a column, and 'lower(name)' is an expression.",
+		],
+		[
+			'pay | select count(distinct salary * 2) as n',
+			"count(distinct ...) takes a column, and '(salary * 2)' is an expression.",
+		],
+	])('names the expression it refuses in %s', async (text, message) => {
+		const db = await payOrm();
+		expect(() =>
+			db.nql([text] as unknown as TemplateStringsArray).dump(),
+		).toThrow(message);
 	});
 });

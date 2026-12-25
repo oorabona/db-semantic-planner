@@ -57,15 +57,16 @@ import {
 	relationCardinality,
 	scalarRelationJoinColumns,
 } from './binding-relation-utils.js';
+import { compileExpressionToIntent } from './compile-select.js';
 import {
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
 	conditionRows,
 	expressionToField,
-	expressionToSql,
 	getKnownBindingColumns,
 	isBindingTable,
 	namedQueryInList,
+	refuseExpressionIn,
 	resolveBindingRecursiveRelationColumn,
 	resolveBindingRelationColumn,
 	resolveBindingRelationFilter,
@@ -1255,7 +1256,7 @@ function compileQueryInternal(
 				currentIncludeBatch = undefined;
 				break;
 			case 'orderBy':
-				orderBy = compileOrderByClause(clause as NqlOrderByClause, ctx);
+				orderBy = compileOrderByClause(clause as NqlOrderByClause, ctx, fns);
 				break;
 			case 'limit': {
 				const lc = clause as NqlLimitClause;
@@ -2093,8 +2094,46 @@ function compileGroupByClause(
 			}
 			return field;
 		}
-		return expressionToSql(expr);
+		return refuseExpressionIn('group by', expr);
 	});
+}
+
+/**
+ * The expression primitives an ORDER BY expression compiles from, for the
+ * SELECT item intent of the same NQL expression (#2009): a column name is a
+ * ref, arithmetic an operator, a function call a call.
+ */
+function sortExpression(
+	value: unknown,
+	table: string | undefined,
+): ExpressionIntent {
+	if (typeof value === 'string')
+		return {
+			kind: 'ref',
+			column:
+				table !== undefined && !value.includes('.')
+					? `${table}.${value}`
+					: value,
+		};
+	if (typeof value === 'number') return { kind: 'literal', value };
+	const intent = value as ExpressionIntent;
+	switch (intent.kind) {
+		case 'arithmetic':
+			return {
+				kind: 'customOp',
+				operator: intent.operator,
+				left: sortExpression(intent.left, table),
+				right: sortExpression(intent.right, table),
+			};
+		case 'function':
+			return {
+				kind: 'customFn',
+				name: intent.name,
+				args: intent.args.map((arg) => sortExpression(arg, table)),
+			};
+		default:
+			return intent;
+	}
 }
 
 /**
@@ -2103,8 +2142,9 @@ function compileGroupByClause(
 function compileOrderByClause(
 	clause: NqlOrderByClause,
 	ctx: CompilerContext,
+	fns: CompilerFns,
 ): readonly OrderByIntent[] {
-	return clause.items.map((item) => compileOrderItem(item, ctx));
+	return clause.items.map((item) => compileOrderItem(item, ctx, fns));
 }
 
 /**
@@ -2113,6 +2153,7 @@ function compileOrderByClause(
 function compileOrderItem(
 	item: NqlOrderItem,
 	ctx: CompilerContext,
+	fns: CompilerFns,
 ): OrderByIntent {
 	validateNqlExpressionPaths(item.expression, ctx);
 	const field = expressionToField(item.expression);
@@ -2140,6 +2181,11 @@ function compileOrderItem(
 			'Choose a trusted structural path for dynamic ordering, such as nqlRaw("order by ...") or the query builder after validating the requested column and direction.',
 		);
 	}
-	const sqlExpr = expressionToSql(item.expression);
-	return { field: sqlExpr, direction: item.direction };
+	return {
+		expression: sortExpression(
+			compileExpressionToIntent(item.expression, ctx, fns),
+			ctx.currentFromTable,
+		),
+		direction: item.direction,
+	};
 }

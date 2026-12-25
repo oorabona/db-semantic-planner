@@ -3436,13 +3436,19 @@ describe('flat mode with pre-existing includes', () => {
 // ============================================================================
 
 describe('ORDER BY edge cases', () => {
-	it('ORDER BY with expression falls through to expressionToSql', () => {
-		const result = compileNql('orders | order by price + tax desc');
-		expect(result.ast?.query).toBeDefined();
-		expect(result.ast?.query?.orderBy).toBeDefined();
-		expect(result.ast?.query?.orderBy?.[0]?.direction).toBe('desc');
-		// The field should be a SQL-like expression string
-		expect(typeof result.ast?.query?.orderBy?.[0]?.field).toBe('string');
+	it('ORDER BY with arithmetic sorts on the expression (#2009)', () => {
+		const result = compileNql('orders | order by total + id desc');
+		expect(result.ast?.query?.orderBy).toEqual([
+			{
+				expression: {
+					kind: 'customOp',
+					operator: '+',
+					left: { kind: 'ref', column: 'orders.total' },
+					right: { kind: 'ref', column: 'orders.id' },
+				},
+				direction: 'desc',
+			},
+		]);
 	});
 });
 
@@ -3534,10 +3540,18 @@ describe('GROUP BY edge cases', () => {
 // ============================================================================
 
 describe('ORDER BY with non-field expression', () => {
-	it('ORDER BY with function falls to expressionToSql (line 352)', () => {
+	it('ORDER BY with a function sorts on the call (#2009)', () => {
 		const result = compileNql('users | order by upper(name) desc');
-		expect(result.ast?.query?.orderBy?.[0]?.direction).toBe('desc');
-		expect(typeof result.ast?.query?.orderBy?.[0]?.field).toBe('string');
+		expect(result.ast?.query?.orderBy).toEqual([
+			{
+				expression: {
+					kind: 'customFn',
+					name: 'upper',
+					args: [{ kind: 'ref', column: 'users.name' }],
+				},
+				direction: 'desc',
+			},
+		]);
 	});
 
 	it('ORDER BY with schema validates field (line 352)', () => {
