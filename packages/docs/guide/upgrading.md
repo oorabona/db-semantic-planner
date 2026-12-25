@@ -35,6 +35,7 @@ the published release returns for the same code.
 | calls `listAncestors()` or `listDescendants()` on a table with two self-references | `listAncestors(`, `listDescendants(` | [hierarchy shortcuts](#listancestors-and-listdescendants-follow-the-parentid-you-give) |
 | reads `pagination.total` of a `paginate()` on a distinct, grouped, joined or inner-include read, or under a `beforeQuery` hook | `paginate(` | [paginate totals](#a-paginate-total-counts-the-rows-the-read-returns) |
 | reads its schema from the database, and a foreign key references a unique `id` column that is not the primary key | `getSchemaFromDb(`, `introspect(` | [introspected foreign keys](#an-introspected-foreign-key-joins-the-column-it-references) |
+| reads its schema with `getSchemaFromDb()`, or exports it with `dbsp introspect` | `getSchemaFromDb(`, `include(` on such a schema | [introspected names](#an-introspected-schema-is-named-like-its-export) |
 | declares a foreign key to another schema with `ref()` under `dbCasing: 'snake_case'` | `ref(` with `schema:` | [foreign keys to another schema](#a-foreign-key-to-another-schema-names-its-target-as-written) |
 | migrates a table with a primary key that the schema does not declare, or copies a schema read from the database | tables without `primaryKey`, `ON CONFLICT ON CONSTRAINT` | [undeclared primary keys](#a-primary-key-that-the-schema-does-not-declare-is-removed) |
 | uses `every()` on a column that can be NULL | `every(`, NQL `every(` and `all ` | [`every()` and NULL](#every-no-longer-keeps-a-row-whose-related-row-makes-the-condition-null) |
@@ -934,6 +935,84 @@ try {
 
 **Find it:** in the database, a table with a unique `id` column and another primary key, that a foreign key
 references.
+
+### An introspected schema is named like its export
+
+`getSchemaFromDb()` now gives tables, columns and relations the names of the file that `dbsp introspect` writes for the
+same database ([#2051](https://github.com/oorabona/db-semantic-planner/pull/2051)). With an adapter whose `dbCasing` is
+`snake_case`, table and column names become camelCase, in queries, writes and rows. With `preserve`, the default, they
+do not change. The names of most `hasMany` relations change under both settings:
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+const adapter = createPgAdapter(pool, { dbCasing: 'snake_case' });
+const orm = createOrm({ schema: await getSchemaFromDb(adapter), adapter });
+await orm.select('users').include('author_posts').all();
+// before: include('posts'), and each post as { id: 10, author_id: 1 }
+// now:    include('author_posts'), and each post as { id: 10, authorId: 1 }
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, getSchemaFromDb } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_from_db;
+  CREATE TABLE upgrade_from_db.users (id integer PRIMARY KEY);
+  CREATE TABLE upgrade_from_db.posts (id integer PRIMARY KEY, author_id integer REFERENCES upgrade_from_db.users (id));
+  INSERT INTO upgrade_from_db.users VALUES (1);
+  INSERT INTO upgrade_from_db.posts VALUES (10, 1);
+`);
+try {
+  const adapter = createPgAdapter(pool, { dbCasing: 'snake_case' });
+  const db = await getSchemaFromDb(adapter, { schema: 'upgrade_from_db' });
+  expect([...db.model.relations.keys()].sort()).toEqual(['posts.author', 'users.author_posts']);
+  const orm = createOrm({ schema: db, adapter }).withSchema('upgrade_from_db');
+  expect(await orm.select('users').include('author_posts').all()).toEqual([
+    { id: 1, author_posts: [{ id: 10, authorId: 1 }] },
+  ]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_from_db CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+| Foreign key | Before | Now |
+|---|---|---|
+| `posts.author_id` to `users`, the column under `snake_case` | `author_id` | `authorId` |
+| the same, from `users` | `include('posts')` | `include('author_posts')` |
+| `assets.owner_id` to both `teams` and `vendors`, from `teams` | `include('assets')` | `include('owner_assets')` |
+| `employees.manager_id` to `employees`, from a manager | `include('employees')` | `include('managers')` |
+
+An include under a former name is refused, and the message names the relations of the table. To list the relations
+under their new names, print `[...db.model.relations.keys()]`. To keep the former names for a while, either give the
+adapter `dbCasing: 'preserve'` (column and table names only), or pass the model to `createOrm()` directly:
+`createOrm({ model: await adapter.introspect({ schema: 'public' }), adapter })`.
+
+`getSchemaFromDb()` also changes in these ways:
+
+- The result has `warnings` when the database holds something the schema cannot express. Nothing is printed.
+- Under `snake_case`, two database names that become one name, such as `account_i_d` and `account_id`, are refused.
+- `listAncestors()` and `listDescendants()` refuse a column that has several foreign keys to its own table, and name
+  the relations to include instead.
+
+A file that `dbsp introspect` writes can differ from the former one in these cases only:
+
+- A table has several foreign keys to itself: each one gets its own `ancestors` and `descendants`, such as
+  `manager_ancestors`. The former file did not load.
+- A table with a foreign key to itself has a column named `ancestors` or `descendants`: the relation takes another name.
+- One column references its own table and another table: the key to its own table now has relations too.
+- A UNIQUE constraint over several columns has the name that dbsp computes for the primary key, `pk_<table>`: it is left
+  out, with a warning. With the former file, `createOrm()` refused every query.
+
+**Find it:** `getSchemaFromDb(` in your code, and a file that `dbsp introspect` wrote.
 
 ### A foreign key to another schema names its target as written
 
