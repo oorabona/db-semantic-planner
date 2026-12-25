@@ -959,6 +959,29 @@ export function columnDbTypesDiffer(
 	);
 }
 
+/**
+ * Whether a column declared without its database type is emitted with the
+ * built-in type the live column has: `json` is emitted as JSONB, for example.
+ */
+export function emitsLiveBuiltInType(
+	declared: ColumnIR,
+	live: ColumnIR,
+): boolean {
+	return (
+		!declared.originalDbType?.trim() &&
+		live.originalDbType !== undefined &&
+		live.originalDbType.trim() !== '' &&
+		// A rendered built-in must not match a custom type with the same bare
+		// spelling (for example tenant.int4). Introspection gives every built-in
+		// the `builtin` identity and custom types a target or absolute identity.
+		columnDbTypeSchemaIdentity(live) === 'builtin' &&
+		dbTypesEqual(
+			stripDbTypeSchema(renderColumnDbType(declared)),
+			stripDbTypeSchema(live.originalDbType),
+		)
+	);
+}
+
 function customTypeName(type: string): string {
 	const split = splitDbType(type);
 	const name = splitQualifiedIdentifier(split.base)?.name ?? split.base;
