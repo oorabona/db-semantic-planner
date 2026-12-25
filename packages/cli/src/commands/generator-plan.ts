@@ -619,8 +619,14 @@ export async function runGeneratorPlan(input: {
 					firstReaddress,
 					`a run that re-addresses a table holds nothing else (${others.map((change) => change.details).join('; ')}); apply the re-address alone, then remove the directive and run the other changes after`,
 				);
+			// One re-address per run: a refusal never follows a move already committed.
+			const [, secondReaddress] = readdresses;
+			if (secondReaddress !== undefined)
+				refuse(
+					secondReaddress,
+					`a run re-addresses one table (${firstReaddress.details} is in the same run); apply each re-address alone`,
+				);
 			const database = await databaseId(pool);
-			const sources = new Map<string, string>();
 			for (const change of readdresses) {
 				const declaration = change.meta?.readdress as TableReaddressDeclaration;
 				const fromSchema = declaration.from.schema ?? schema;
@@ -648,13 +654,6 @@ export async function runGeneratorPlan(input: {
 						change,
 						`its source "${source}" is also declared, and the move would take it away`,
 					);
-				const earlier = sources.get(source);
-				if (earlier !== undefined)
-					refuse(
-						change,
-						`its source "${source}" is also re-addressed to "${earlier}"; declare one re-address per source`,
-					);
-				sources.set(source, change.table);
 			}
 		}
 		if (diff.changes.length === 0 && !declaredLifecycleWork) {

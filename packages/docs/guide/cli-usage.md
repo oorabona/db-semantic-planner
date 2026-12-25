@@ -52,8 +52,8 @@ security or policies on any table.
 A table declared with `readdress: { from: { name: 'employees' }, to: { name: 'staff' } }`
 under its new name `staff` is renamed by no-argument `apply`, with its rows. The run
 holds nothing else: `apply` refuses, before it changes anything, a run that also changes
-another object, a directive whose source is still declared, two directives from one
-source, a target that is not the table the directive is declared on, and a move to
+another object, a directive whose source is still declared, a second re-address
+(apply each one alone), a target that is not the table the directive is declared on, and a move to
 another database. A re-address handles the address only. A column added to the
 declaration is refused, and other differences of the table are not compared: the
 result says so in one line, in the text and as `notice` in the JSON. Remove the

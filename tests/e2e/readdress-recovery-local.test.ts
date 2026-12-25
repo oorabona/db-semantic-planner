@@ -1307,13 +1307,13 @@ describe('dbsp apply with a declared re-address (#1793)', {
 				),
 		},
 		{
-			label: 'two directives from one source',
+			label: 'two re-addresses of one source',
 			body: () =>
 				`schema({ staff: ${columns()}, people: ${columns()} }, { staff: { readdress: { from: { name: 'employees' }, to: { name: 'staff' } } }, people: { readdress: { from: { name: 'employees' }, to: { name: 'people' } } } })`,
-			detail: (schema: string) =>
+			detail: () =>
 				refuses(
 					'Re-address table "employees" to "people"',
-					`its source "${schema}.employees" is also re-addressed to "staff"; declare one re-address per source`,
+					`a run re-addresses one table (${MOVE} is in the same run); apply each re-address alone`,
 				),
 		},
 		{
@@ -1327,6 +1327,35 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		const { schema, databaseId, before } = await managedEmployees();
 		expect(await apply(schema, c.body())).toMatchObject(
 			refusal(c.detail(schema, databaseId)),
+		);
+		expect(await state(schema)).toEqual(before);
+	});
+
+	it('refuses two tables re-addressed in one run, and renames neither', async () => {
+		const { schema } = await fixture();
+		const departments = (name: string) =>
+			`${name}: { id: { type: 'integer', primaryKey: true } }`;
+		expect(
+			(
+				await apply(
+					schema,
+					`schema({ employees: ${columns()}, ${departments('departments')} })`,
+				)
+			).document.outcome,
+		).toBe('completed');
+		const before = await state(schema);
+		expect(
+			await apply(
+				schema,
+				`schema({ staff: ${columns()}, ${departments('divisions')} }, { staff: { readdress: { from: { name: 'employees' }, to: { name: 'staff' } } }, divisions: { readdress: { from: { name: 'departments' }, to: { name: 'divisions' } } } })`,
+			),
+		).toMatchObject(
+			refusal(
+				refuses(
+					'Re-address table "departments" to "divisions"',
+					`a run re-addresses one table (${MOVE} is in the same run); apply each re-address alone`,
+				),
+			),
 		);
 		expect(await state(schema)).toEqual(before);
 	});
