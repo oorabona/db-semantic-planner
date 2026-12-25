@@ -83,7 +83,7 @@ function matrixAddresses() {
 // The longest postcondition proof has 14 bounded statements (feature probe plus
 // the 13 statement single-scope index proof) and two 5 s checkouts:
 // 14 * 10 s + 2 * 5 s = 150 s < 160 s. The proofs that introspect send more
-// statements: for them, 160 s is only the limit after which the client is closed.
+// statements: for them, 160 s is only the limit after which Vitest fails the test.
 // beforeAll has 4 statements and 3 checkouts: 4 * 10 s + 3 * 5 s = 55 s < 60 s.
 
 if (matrixDatabaseUrl === undefined)
@@ -358,7 +358,7 @@ matrixDescribe(matrixSuiteName, () => {
 							current_setting('is_superuser') = 'on' AS superuser`,
 					);
 					const virtual = server[0]?.virtual === true;
-					// The roles and the foreign table need a superuser, which CI always has.
+					// CREATE FOREIGN DATA WRAPPER needs a superuser, which CI always has.
 					if (server[0]?.superuser !== true && expectedPgMajor === undefined) {
 						skip('the role of MATRIX_DATABASE_URL is not a superuser');
 					}
