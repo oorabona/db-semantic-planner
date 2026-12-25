@@ -7,6 +7,8 @@
 import type {
 	ExpressionIntent,
 	ParamIntent,
+	QueryIntent,
+	SelectFieldsIntent,
 	WhereAnyIntent,
 	WhereComparisonIntent,
 	WhereExpressionIntent,
@@ -44,6 +46,7 @@ import {
 	filterField,
 	isAggregateFunction,
 	mapComparisonOperator,
+	namedQueryInList,
 	RELATION_FILTER_VALUE_POSITION,
 	resolveBindingRelationFilter,
 	resolveFilterValue,
@@ -117,11 +120,65 @@ function compileLogical(
 }
 
 /**
- * The right side of a comparison: an expression compiles into the predicate
- * (#1815). Inside a relation filter, or against a column reached through a
- * relation, the table an expression's columns would be read from is not
- * settled, so values keep their data-only resolution, which refuses an
- * expression.
+ * The output columns of a bound query (#1138), each named or `undefined` when
+ * unnamed: `select id` exposes `id`, `select id as key` and
+ * `select lower(title) as t` expose `key` and `t`. Undefined when the select
+ * form does not list its columns.
+ */
+function bindingOutputColumns(
+	query: QueryIntent,
+): readonly (string | undefined)[] | undefined {
+	const select = query.select;
+	if (select && 'fields' in select)
+		return (select as SelectFieldsIntent).fields;
+	if (select?.type !== 'expressions') return undefined;
+	return select.columns.map((column) => {
+		const named = column as {
+			alias?: unknown;
+			as?: unknown;
+			defaultRelationColumnLabel?: unknown;
+		};
+		// A relation column's default label (`posts.id`) reads as a relation path.
+		if (named.defaultRelationColumnLabel === true) return undefined;
+		if (typeof named.alias === 'string') return named.alias;
+		if (typeof named.as === 'string') return named.as;
+		return column.kind === 'column' ? column.column : undefined;
+	});
+}
+
+/** `in (name)` reads the one column of the query of that name. */
+function readNamedQuery(
+	name: string,
+	field: string,
+	ctx: CompilerContext,
+): QueryIntent {
+	const columns = bindingOutputColumns(
+		ctx.namedQueries.get(name) as QueryIntent,
+	);
+	if (columns === undefined) return { type: 'select', from: name };
+	if (columns.length !== 1)
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`where ${field} in (${name}) needs a binding that exposes exactly one column; '${name}' exposes ${columns.length} (${columns.map((column) => column ?? 'an unnamed expression').join(', ')})`,
+		);
+	const [column] = columns;
+	if (column === undefined)
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`where ${field} in (${name}) needs the binding's column to have a name; alias it in the binding (select … as name)`,
+		);
+	return {
+		type: 'select',
+		from: name,
+		select: { type: 'fields', fields: [column] },
+	};
+}
+
+/**
+ * The right side of a comparison: a name is a column of a row the condition
+ * can read, and an expression compiles into the predicate (#1815). Inside a relation filter, or
+ * against a column reached through a relation, the table an expression's
+ * columns would be read from is not settled, so an expression is refused.
  */
 function inRelationScope(ctx: CompilerContext, field: string): boolean {
 	return ctx.quantifiers !== undefined || field.includes('.');
@@ -133,7 +190,7 @@ function filterOperand(
 	fns: CompilerFns,
 	field: string,
 ): unknown {
-	return inRelationScope(ctx, field)
+	return expr.type === 'path' || inRelationScope(ctx, field)
 		? resolveFilterValue(expr, ctx, RELATION_FILTER_VALUE_POSITION)
 		: expressionToOperand(expr, ctx, fns);
 }
@@ -385,6 +442,15 @@ function compileMembership(
 
 	let values: unknown[];
 	if (Array.isArray(inExpr.values)) {
+		const named = namedQueryInList(inExpr.values, ctx);
+		if (named !== undefined) {
+			const result: WhereInIntent = {
+				kind: 'in',
+				...target,
+				subquery: readNamedQuery(named, target.field, ctx),
+			};
+			return inExpr.negated ? { kind: 'not', condition: result } : result;
+		}
 		// Inside a relation filter, a comparison of a column with an
 		// expression is refused too, so the list gets the relation message
 		// rather than advice to write such comparisons.
@@ -486,6 +552,7 @@ function compileBetween(
 
 	const lower = resolveFilterValue(between.low, ctx);
 	const upper = resolveFilterValue(between.high, ctx);
+	for (const bound of [lower, upper]) assertNoColumn(bound, 'a BETWEEN bound');
 	const lowerValue = paramValue(lower);
 	const upperValue = paramValue(upper);
 

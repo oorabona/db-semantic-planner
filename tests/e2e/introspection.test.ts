@@ -421,6 +421,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					 CREATE INDEX employees_${i}_open ON index_description_cost.employees_${i} (name) WHERE status = 'open'`,
 				);
 			}
+			// A temporary table hides the catalogue of the same name from a bare name.
+			await client.query(
+				'CREATE TEMP TABLE pg_index (LIKE pg_catalog.pg_index) ON COMMIT DROP',
+			);
 			query.mockClear();
 			const model = await createPgAdapter(client, {
 				borrowedClient: true,
@@ -453,7 +457,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const loops: number[] = [];
 			const visit = (node: Record<string, unknown>) => {
 				const groupKey = node['Group Key'] as string[] | undefined;
-				if (groupKey?.some((key) => /^i(_\d+)?\.oid$/.test(key)))
+				if (
+					groupKey?.some((key) => /^i(_\d+)?\.oid$/.test(key)) ||
+					node['CTE Name'] === 'described'
+				)
 					loops.push(node['Actual Loops'] as number);
 				for (const child of (node.Plans ?? []) as Record<string, unknown>[])
 					visit(child);

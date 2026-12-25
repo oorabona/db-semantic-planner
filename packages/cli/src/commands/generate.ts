@@ -42,7 +42,7 @@ export const generateCommand = new Command('generate')
 	)
 	.option(
 		'--casing <type>',
-		'Column naming: snake | camel | none (default: based on dialect)',
+		'Column naming: snake | camel | none (default: the dbCasing that the schema file exports, else snake)',
 	)
 	.action(
 		async (

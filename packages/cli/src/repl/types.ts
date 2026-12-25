@@ -179,6 +179,12 @@ export interface ExecutionResult {
 	types?: number[];
 	/** Row count */
 	rowCount: number;
+	/**
+	 * Sum of the counts of the INSERT, UPDATE, DELETE and MERGE statements sent,
+	 * 0 included. Absent when none of them was sent: a DO block, CREATE TABLE AS
+	 * or COPY can write rows without a count here.
+	 */
+	affectedRows?: number;
 	/** Execution time in milliseconds */
 	executionTimeMs: number;
 	/** Error message if execution failed */

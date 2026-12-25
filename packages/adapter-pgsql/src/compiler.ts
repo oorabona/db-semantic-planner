@@ -832,7 +832,6 @@ export interface CompilerOptions {
 	readonly deriveFkColumnName?: FkColumnDerivation;
 	/** ModelIR for type-aware parameter casting in WHERE clauses */
 	readonly model?: import('@dbsp/types').ModelIR;
-	readonly typeLookupModel?: import('@dbsp/types').ModelIR | undefined;
 	/** Query-local CTE/binding names that must not be schema-qualified. */
 	readonly bindingNames?: BindingNameRegistry;
 	readonly scope?: QueryScope;
@@ -848,7 +847,6 @@ export class PlanCompiler {
 	private readonly defaultPk: string;
 	private readonly deriveFk: FkColumnDerivation;
 	private readonly model: import('@dbsp/types').ModelIR | undefined;
-	private readonly typeLookupModel: import('@dbsp/types').ModelIR | undefined;
 	private readonly dialectCapabilities: DialectCapabilities | undefined;
 	private readonly bindingNames: BindingNameRegistry | undefined;
 	private readonly scope: QueryScope | undefined;
@@ -882,6 +880,8 @@ export class PlanCompiler {
 	private keylessJoinProjections = new Map<string, Node[]>();
 	/** CTE nodes from include handlers (e.g., CTE strategy) */
 	private pendingCtes: Node[] = [];
+	/** Targets whose value is a JSON list of related rows built by this compiler. */
+	private readonly relatedListTargets = new WeakSet<Node>();
 	/** Local aliases for binding relation-column scalar subqueries. */
 	private bindingRelationColumnSubqueryIndex = 0;
 	/**
@@ -920,7 +920,6 @@ export class PlanCompiler {
 		this.defaultPk = options.defaultPkColumnName ?? DEFAULT_PK_COLUMN;
 		this.deriveFk = options.deriveFkColumnName ?? defaultFkDerivation;
 		this.model = options.model ?? undefined;
-		this.typeLookupModel = options.typeLookupModel;
 		this.dialectCapabilities = options.dialectCapabilities;
 		this.bindingNames = options.bindingNames;
 		this.scope = options.scope;
@@ -951,7 +950,6 @@ export class PlanCompiler {
 				relationTargetProjections: this.relationTargetProjections,
 			}),
 			...(this.model != null && { model: this.model }),
-			typeLookupModel: this.typeLookupModel,
 			compileCustomFnFilter: buildCustomFnFilter,
 		} as HandlerCompilerContext;
 	}
@@ -1362,7 +1360,6 @@ export class PlanCompiler {
 				relationTargetProjections: this.relationTargetProjections,
 			}),
 			...(this.model != null && { model: this.model }),
-			typeLookupModel: this.typeLookupModel,
 			...(plan.rootsResolved && { rootsResolved: true }),
 			...this.conditionIndexes(plan),
 			...(this.nestedSelectCompiler !== undefined && {
@@ -2788,12 +2785,15 @@ export class PlanCompiler {
 							plan,
 							this.dialectCapabilities,
 						);
-						targetList.push({
+						const target: Node = {
 							ResTarget: {
 								val: node,
 								...(decision.alias ? { name: decision.alias } : {}),
 							},
-						});
+						};
+						if (trusted.cardinality === 'many')
+							this.relatedListTargets.add(target);
+						targetList.push(target);
 						break;
 					}
 					if (this.isNqlBindingRoot(plan)) {
@@ -2887,6 +2887,7 @@ export class PlanCompiler {
 			precompiled ?? this.compileIncludeViaHandler(decision, plan);
 		if (includeResult.targets) {
 			for (const target of includeResult.targets) {
+				if (decision.choice === 'json_agg') this.relatedListTargets.add(target);
 				targetList.push(target);
 				const fields = (
 					target as {
@@ -3786,6 +3787,18 @@ export class PlanCompiler {
 		};
 	}
 
+	/**
+	 * Read the lists of related rows as `jsonb`: SELECT DISTINCT compares every
+	 * value of a row, and PostgreSQL has no equality for `json`.
+	 */
+	private compareRelatedLists(targets: readonly Node[]): void {
+		for (const target of targets) {
+			if (!this.relatedListTargets.has(target)) continue;
+			const { ResTarget } = target as { ResTarget: { val: Node } };
+			ResTarget.val = typeCast(ResTarget.val, 'pg_catalog.jsonb');
+		}
+	}
+
 	private compileSelect(plan: SimplifiedPlanReport): Node {
 		const decisions = mergeDuplicateJoinIncludeDecisions(
 			plan.decisions,
@@ -3936,6 +3949,7 @@ export class PlanCompiler {
 		}
 
 		flushRootWhere();
+		if (distinct === true) this.compareRelatedLists(targetList);
 
 		const having = plan.rawHaving
 			? this.compilePositionCondition(

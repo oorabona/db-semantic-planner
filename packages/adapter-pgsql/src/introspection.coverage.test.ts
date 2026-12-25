@@ -99,7 +99,7 @@ describe('introspection — column type mapping', () => {
 		};
 		const pool = catalogFixturePool(
 			vi.fn((sql: string) => {
-				if (sql.includes('columns.selectable')) return columns;
+				if (sql.includes('is_generated_sequence_default')) return columns;
 				return { rows: [] };
 			}),
 		) as any;

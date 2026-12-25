@@ -151,7 +151,11 @@ describe('#245 introspection index intent round-trip (real PG)', () => {
 		expect(generatedCode).toContain("where: '(deleted_at IS NULL)'");
 		expect(generatedCode).toContain("name: 'idx_rt_users_note_literal'");
 		expect(generatedCode).toContain("note = \\'a;b\\'");
-		expect(generatedCode).not.toContain('idx_rt_users_lower_email');
+		// The header of the file names the index in its warning; the declaration does not.
+		const [header, declaration] = generatedCode.split('export const dbSchema');
+		expect(header).toContain('idx_rt_users_lower_email');
+		expect(declaration).toContain("name: 'my_lookup_idx'");
+		expect(declaration).not.toContain('idx_rt_users_lower_email');
 		const tmpDir = mkdtempSync(join(process.cwd(), '.tmp-index-roundtrip-'));
 
 		try {

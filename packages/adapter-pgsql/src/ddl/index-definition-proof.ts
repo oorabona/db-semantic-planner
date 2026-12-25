@@ -11,6 +11,10 @@
  * standalone unique index that a foreign key references proves equal to its
  * scratch copy.
  *
+ * PostgreSQL can store one predicate in two texts, as after a dump and a
+ * restore. Two predicates that differ are read back through views on the
+ * scratch table and compared again.
+ *
  * The caller holds the parent table lock it needs; this proof takes none.
  */
 import type { IndexIR } from '@dbsp/types';
@@ -178,6 +182,43 @@ function errorCode(error: unknown): string | undefined {
 		: undefined;
 }
 
+/**
+ * Whether PostgreSQL renders two predicates alike once it has read their texts
+ * back. The views are parsed and never planned, so the functions that a
+ * predicate calls do not run; only the types of its literals read their text.
+ * A text that PostgreSQL refuses proves nothing; the caller's savepoint undoes
+ * that failure.
+ */
+async function rereadPredicatesAgree(
+	executor: Queryable,
+	runScratchDdl: ReturnType<typeof pgScratchDdlRunner>,
+	scratchTable: string,
+	suffix: string,
+	predicates: readonly (string | null)[],
+): Promise<boolean> {
+	if (predicates.includes(null)) return false;
+	const views = predicates.map(
+		(_predicate, side) => `dbsp_index_proof_view_${side}_${suffix}`,
+	);
+	for (const [side, view] of views.entries())
+		try {
+			await runScratchDdl(
+				executor,
+				`CREATE TEMP VIEW ${quoteIdent(view, 'table')} AS SELECT (${predicates[side]}) AS dbsp_predicate FROM ${quoteIdent(scratchTable, 'table')}`,
+			);
+		} catch (error) {
+			if (/^(?:22|42)/.test(errorCode(error) ?? '')) return false;
+			throw error;
+		}
+	const row = (
+		await executor.query(
+			'SELECT pg_catalog.pg_get_viewdef($1::pg_catalog.regclass, false) AS live, pg_catalog.pg_get_viewdef($2::pg_catalog.regclass, false) AS expected',
+			views,
+		)
+	).rows[0];
+	return typeof row?.live === 'string' && row.live === row.expected;
+}
+
 let scratchSequence = 0;
 
 /**
@@ -261,10 +302,21 @@ export async function provePgIndexDefinition(
 				throw new Error(
 					'converge index definition proof lost its scratch index',
 				);
-			const differingFields = differingDefinitionFields(
-				live.projection,
-				observation(row).projection,
-			);
+			const scratch = observation(row).projection;
+			let differingFields = differingDefinitionFields(live.projection, scratch);
+			if (
+				differingFields.includes('predicate') &&
+				(await rereadPredicatesAgree(
+					executor,
+					runScratchDdl,
+					scratchTable,
+					suffix,
+					[live.projection.predicate, scratch.predicate],
+				))
+			)
+				differingFields = differingFields.filter(
+					(field) => field !== 'predicate',
+				);
 			outcome =
 				differingFields.length === 0
 					? { kind: 'match', ...live }

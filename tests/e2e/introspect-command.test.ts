@@ -9,6 +9,7 @@ import {
 	compareSchemata,
 	createPgAdapter,
 	createPgPhysicalModel,
+	escapeDiagnosticText,
 	generateDDL,
 	generateDownSQL,
 	generateMigrationSQL,
@@ -26,10 +27,11 @@ import {
 import { projectLedgerChain, readForeignKeyName } from '@dbsp/core/internal';
 import type { IntrospectionResult, ModelIR } from '@dbsp/types';
 import type { IntrospectionOptions } from '@dbsp/types/internal';
-import { Pool } from 'pg';
+import { Client, Pool } from 'pg';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { generateCommand } from '../../packages/cli/src/commands/generate.js';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
+import { verifyCommand } from '../../packages/cli/src/commands/verify.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
 import {
 	RELATION_META,
@@ -49,6 +51,11 @@ import {
 	dropSchema,
 	getTestPool,
 } from './testkit/index.js';
+import {
+	UNSAID_FACTS_DECLARATIONS,
+	UNSAID_FACTS_SQL,
+	UNSAID_FACTS_WARNINGS,
+} from './testkit/unsaid-facts.js';
 
 const schemas: string[] = [];
 const directories: string[] = [];
@@ -56,6 +63,11 @@ const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 function testSchema(): string {
 	return `introspect_command_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+}
+
+/** The header lists the warnings, which name what the declarations leave out. */
+function afterHeader(file: string): string {
+	return file.slice(file.indexOf(' */\n') + ' */\n'.length);
 }
 
 function schemaStatements(statements: readonly string[]): string[] {
@@ -2996,7 +3008,7 @@ void dbSchema.tables.parents.child;
 				file,
 				`import { createPgAdapter } from '@dbsp/adapter-pgsql';
 				import { getSchemaFromDb } from '@dbsp/core';
-				import { Pool } from 'pg';
+				import { Client, Pool } from 'pg';
 				const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 				export default await getSchemaFromDb(createPgAdapter(pool, ${options}), { schema: '${source}' });
 				await pool.end();`,
@@ -3555,8 +3567,8 @@ void dbSchema.tables.parents.child;
 				),
 			).rejects.toThrow('column "account_i_d" of table "orders" becomes');
 			expect(asked).toEqual([
-				{ schema: source },
-				{ schema: source, catalogNames: true },
+				{ schema: source, unsaid: true },
+				{ schema: source, catalogNames: true, unsaid: true },
 			]);
 		});
 
@@ -3807,7 +3819,7 @@ void dbSchema.tables.parents.child;
 					CONSTRAINT "stay\nfk" FOREIGN KEY (room, PERIOD held) REFERENCES "${source}".rooms (id, PERIOD held)
 				);`);
 			const { model, output } = await exportCatalog(source);
-			expect(await readFile(output, 'utf8')).not.toContain('stay');
+			expect(afterHeader(await readFile(output, 'utf8'))).not.toContain('stay');
 			expect(model.getTable('bookings')?.foreignKeys).toEqual([]);
 
 			const adapter = await createPgsqlAdapterForSchema(source);
@@ -4556,8 +4568,6 @@ void dbSchema.tables.parents.child;
 						'ddl',
 						'--schema',
 						output,
-						'--casing',
-						'none',
 						'--schema-name',
 						target,
 					]);
@@ -5512,7 +5522,9 @@ void dbSchema.tables.parents.child;
 			// The command prints these warnings too; the one on casing names its option.
 			const others = (texts: readonly string[] = []) =>
 				texts.filter((text) => !text.startsWith('dbCasing ')).sort();
-			expect(others(printed)).toEqual(others(read.warnings));
+			expect(others(printed)).toEqual(
+				others(read.warnings).map(escapeDiagnosticText),
+			);
 			return {
 				adapter,
 				read,
@@ -5704,7 +5716,7 @@ void dbSchema.tables.parents.child;
 			const lines = (await readFile(output, 'utf8')).split('\n');
 			expect(
 				lines
-					.slice(0, 8)
+					.slice(0, 10)
 					.map((line) => line.replace(/^( \* (Source|Generated): ).+$/, '$1…')),
 			).toEqual([
 				'/**',
@@ -5712,11 +5724,13 @@ void dbSchema.tables.parents.child;
 				' * Source: …',
 				' * Generated: …',
 				' *',
-				' * Review before using in production.',
+				' * This file is a starting point to complete. `dbsp verify` can report what it',
+				' * does not declare, and `dbsp apply` can change or remove it: run `dbsp verify`',
+				' * before `dbsp apply`.',
 				' */',
 				'',
 			]);
-			expect(lines.slice(8)).toEqual([
+			expect(lines.slice(10)).toEqual([
 				"import { schema } from '@dbsp/core';",
 				'',
 				'export const dbSchema = schema({',
@@ -5729,6 +5743,8 @@ void dbSchema.tables.parents.child;
 				'});',
 				'',
 				'export default dbSchema;',
+				'',
+				"export const dbCasing = 'preserve';",
 				'',
 			]);
 		});
@@ -6044,6 +6060,18 @@ void dbSchema.tables.parents.child;
 				);
 				for (const name of ['c_n', 'c_secret', 'c_row'])
 					expect(command.written).toContain(`name: '${name}'`);
+				expect(
+					(await loadSchema(command.output)).model.getTable('items')
+						?.checkConstraints,
+				).toEqual([
+					{ name: 'c_n', expression: 'CHECK ((n > 0))' },
+					{
+						name: 'c_row',
+						expression:
+							"CHECK (((to_jsonb(items.*) ->> 'secret'::text) <> '7'::text))",
+					},
+					{ name: 'c_secret', expression: 'CHECK ((secret > n))' },
+				]);
 				const read = await getSchemaFromDb(
 					createPgAdapter(reader, { schemaName: source }),
 					{ schema: source },
@@ -6287,6 +6315,52 @@ void dbSchema.tables.parents.child;
 			).toEqual(['LeftOut', 'c_code']);
 		});
 
+		it('gives the commands the names of an export with --db-casing preserve (#1790)', async () => {
+			const source = await database(
+				`CREATE TABLE $S."Employees" (id integer PRIMARY KEY, "areaCode" integer NOT NULL, area_code integer)`,
+			);
+			const { output } = await introspectInto(source, [
+				'--db-casing',
+				'preserve',
+			]);
+			const run = (file: string, ...casing: string[]) =>
+				executeCli(dirname(output), [
+					'generate',
+					'ddl',
+					'--schema',
+					file,
+					'--schema-name',
+					'copy',
+					...casing,
+				]);
+			const generate = (...casing: string[]) => {
+				const answer = run(output, ...casing);
+				expect(answer.status).toBe(0);
+				return answer.stdout.trim();
+			};
+			const table = (name: string, area: string) =>
+				`CREATE TABLE "copy"."${name}" (\n  "id" INTEGER NOT NULL,\n  "${area}" INTEGER NOT NULL,\n  "area_code" INTEGER,\n  CONSTRAINT "pk_${name}" PRIMARY KEY ("id")\n);`;
+			expect(generate()).toBe(table('Employees', 'areaCode'));
+			expect(generate('--casing', 'none')).toBe(generate());
+			// The option wins over the file: both columns become area_code.
+			expect(run(output, '--casing', 'snake').status).not.toBe(0);
+			const script = output.replace(/\.ts$/, '.js');
+			await writeFile(script, await readFile(output));
+			// Node.js alone, without a loader for TypeScript.
+			const dbCasing = JSON.parse(
+				execFileSync(
+					process.execPath,
+					[
+						'--input-type=module',
+						'--eval',
+						`console.log(JSON.stringify((await import(${JSON.stringify(pathToFileURL(script).href)})).dbCasing))`,
+					],
+					{ encoding: 'utf8', cwd: dirname(output) },
+				),
+			);
+			expect(dbCasing).toBe('preserve');
+		});
+
 		it('gives the DDL of the command the types, enums, CHECK constraints and sequences', async () => {
 			const source = await database(`
 				CREATE TYPE $S.mood AS ENUM ('sad', 'ok');
@@ -6295,17 +6369,7 @@ void dbSchema.tables.parents.child;
 			const { output } = await declared(source);
 			const ddl = join(dirname(output), 'copy.sql');
 			await generateCommand.parseAsync(
-				[
-					'ddl',
-					'--schema',
-					output,
-					'--schema-name',
-					source,
-					'--casing',
-					'none',
-					'--out',
-					ddl,
-				],
+				['ddl', '--schema', output, '--schema-name', source, '--out', ddl],
 				{ from: 'user' },
 			);
 			const sql = await readFile(ddl, 'utf8');
@@ -7055,16 +7119,7 @@ saved | select moods`.all(),
 
 			// The schema that was read is a target as today.
 			for (const args of [
-				[
-					'generate',
-					'ddl',
-					'--schema',
-					output,
-					'--schema-name',
-					source,
-					'--casing',
-					'none',
-				],
+				['generate', 'ddl', '--schema', output, '--schema-name', source],
 				['verify', '--db', url(), '--schema', output, '--schema-name', source],
 			]) {
 				const answer = executeCli(directory, args);
@@ -7428,16 +7483,7 @@ saved | select moods`.all(),
 				'DROP TABLE people; DROP TYPE mood; DROP SEQUENCE badge',
 			);
 			const sql = join(directory, 'copy.sql');
-			cli(
-				'generate',
-				'ddl',
-				'--schema',
-				file,
-				'--casing',
-				'none',
-				'--out',
-				sql,
-			);
+			cli('generate', 'ddl', '--schema', file, '--out', sql);
 			await pool.query(await readFile(sql, 'utf8'));
 			expect(
 				JSON.parse(cli('verify', '--db', db, '--schema', file, '--json'))
@@ -7615,6 +7661,892 @@ saved | select moods`.all(),
 				sequence: `${target}.serial_child_narrow_id_seq`,
 			},
 		]);
+	});
+
+	describe('what a declaration cannot say (#1786)', () => {
+		const PRINTED = '   ⚠️  ';
+
+		async function database(sql: string) {
+			const source = await emptySchema();
+			if (sql.includes('$W'))
+				onTestFinished(async () => {
+					await (await getTestPool()).query(
+						`DROP FOREIGN DATA WRAPPER IF EXISTS "${source}_w" CASCADE`,
+					);
+				});
+			await run(source, sql);
+			return source;
+		}
+
+		async function run(source: string, sql: string) {
+			await (await getTestPool()).query(
+				sql.replaceAll('$S', `"${source}"`).replaceAll('$W', `"${source}_w"`),
+			);
+		}
+
+		const read = async (
+			source: string,
+			options: { tables?: string[]; exclude?: string[] } = {},
+			url = process.env.DATABASE_URL as string,
+		) => {
+			const pool = new Pool({ connectionString: url });
+			try {
+				return await getSchemaFromDb(
+					createPgAdapter(pool, { schemaName: source }),
+					{ schema: source, ...options },
+				);
+			} finally {
+				await pool.end();
+			}
+		};
+
+		const list = (names?: readonly string[]) => names?.join(',') ?? '';
+
+		/** The warnings of the library, after a check that the command gives the same. */
+		async function warnings(
+			source: string,
+			options: { tables?: string[]; exclude?: string[] } = {},
+			url?: string,
+		) {
+			const library = (await read(source, options, url)).warnings ?? [];
+			const { result, written } = await introspectInto(
+				source,
+				[
+					...(options.tables ? ['--include', list(options.tables)] : []),
+					...(options.exclude ? ['--exclude', list(options.exclude)] : []),
+				],
+				url,
+			);
+			expect(result.status).toBe(0);
+			const lines = library.map(escapeDiagnosticText);
+			expect(printedIn(result.stdout)).toEqual(lines);
+			expect(listedIn(written)).toEqual(
+				lines.map((line) => line.replaceAll('*/', '*\\/')),
+			);
+			return library;
+		}
+
+		const printedIn = (stdout: string) =>
+			stdout
+				.split('\n')
+				.filter((line) => line.startsWith(PRINTED))
+				.map((line) => line.slice(PRINTED.length));
+
+		const listedIn = (file: string) =>
+			file
+				.split('\n')
+				.filter((line) => line.startsWith(' * - '))
+				.map((line) => line.slice(' * - '.length));
+
+		const noKey = (table: string) => `Table "${table}" has no primary key`;
+
+		it('names each fact once, in one order, and keeps the declarations', async () => {
+			const source = await database(UNSAID_FACTS_SQL);
+			expect(await warnings(source)).toEqual(UNSAID_FACTS_WARNINGS);
+
+			const { written, output } = await introspectInto(source);
+			expect(
+				afterHeader(written)
+					.split('\n')
+					.filter((line) => !line.startsWith('\t// This is a '))
+					.join('\n'),
+			).toBe(UNSAID_FACTS_DECLARATIONS.replaceAll('$S', source));
+
+			const { model } = await loadSchema(output);
+			expect(model.getTable('keyRefs')?.primaryKey).toEqual(['x', 'y']);
+			expect(model.getTable('keyOrder')?.primaryKey).toEqual(['a', 'b']);
+			expect(model.getTable('keyId')?.primaryKey).toBe('id');
+		});
+
+		it('says nothing when the adapter does not read these facts', async () => {
+			const source = await database(`
+				CREATE TABLE $S.notes (id integer PRIMARY KEY);
+				ALTER TABLE $S.notes ENABLE ROW LEVEL SECURITY;`);
+			const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+			try {
+				const adapter = createPgAdapter(pool, { schemaName: source });
+				const introspect = adapter.introspect.bind(adapter);
+				adapter.introspect = async (options) => {
+					const { unsaid: _unread, ...result } = await introspect(options);
+					return result as never;
+				};
+				expect(
+					(await getSchemaFromDb(adapter, { schema: source })).warnings,
+				).toBeUndefined();
+			} finally {
+				await pool.end();
+			}
+			expect((await read(source)).warnings).toHaveLength(1);
+		});
+
+		it('keeps row-level security in the model, not in the declaration', async () => {
+			const source = await database(`
+				CREATE TABLE $S.notes (id integer PRIMARY KEY);
+				ALTER TABLE $S.notes ENABLE ROW LEVEL SECURITY;`);
+			const { model, definition } = await read(source);
+			const ddl = (of: ModelIR) =>
+				schemaStatements(
+					generateDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							model: of,
+							schema: source,
+						}),
+					),
+				);
+			const table = (id: string) =>
+				`CREATE TABLE "${source}"."notes" (\n  "id" ${id},\n  CONSTRAINT "pk_notes" PRIMARY KEY ("id")\n);`;
+			expect(ddl(model)).toEqual([
+				table('INT4 NOT NULL'),
+				`ALTER TABLE "${source}"."notes" ENABLE ROW LEVEL SECURITY;`,
+			]);
+			expect(ddl(schema(definition).model)).toEqual([
+				table('INTEGER NOT NULL'),
+			]);
+		});
+
+		it('says nothing of what a copy has', async () => {
+			const source = await database(`
+				CREATE DOMAIN $S.code AS text COLLATE "C";
+				CREATE TABLE $S.target (id integer PRIMARY KEY, a integer, b integer,
+					CONSTRAINT u_pair UNIQUE NULLS NOT DISTINCT (a, b) DEFERRABLE,
+					CONSTRAINT u_cover UNIQUE (b, a) INCLUDE (id),
+					CONSTRAINT u_plain UNIQUE (a, b));
+				CREATE TABLE $S.linked (id integer PRIMARY KEY, a integer, b integer,
+					c integer CONSTRAINT f_loose REFERENCES $S.target NOT ENFORCED,
+					CONSTRAINT f_full FOREIGN KEY (a, b) REFERENCES $S.target (a, b) MATCH FULL);
+				ALTER TABLE $S.linked ADD CONSTRAINT f_late FOREIGN KEY (id) REFERENCES $S.target NOT VALID;
+				CREATE UNIQUE INDEX i_nulls ON $S.linked (a, b) NULLS NOT DISTINCT;
+				CREATE INDEX i_filled ON $S.linked (b) WITH (fillfactor = 70);
+				CREATE TABLE $S.items (
+					id serial PRIMARY KEY,
+					code $S.code NOT NULL,
+					n integer NOT NULL GENERATED ALWAYS AS IDENTITY,
+					target_id integer REFERENCES $S.target DEFERRABLE INITIALLY DEFERRED
+				);
+				CREATE INDEX i_code ON $S.items (code);
+				CREATE INDEX i_hash ON $S.items USING hash (n);
+				CREATE VIEW $S.listing AS SELECT n FROM $S.items;`);
+			expect(await warnings(source)).toEqual([
+				noKey('listing'),
+				`Type "${source}.code" is not created by the DDL of this schema: it must exist before the tables that use it.`,
+				'Table "items" has the identity column "n". A copy has an ordinary column.',
+				'"listing" is a view. A copy has an ordinary table.',
+			]);
+		});
+
+		it('names the triggers and rules of the user only', async () => {
+			const source = await database(`
+				CREATE FUNCTION $S.noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+				CREATE TABLE $S.target (id integer PRIMARY KEY);
+				CREATE TABLE $S.items (id integer PRIMARY KEY REFERENCES $S.target);
+				CREATE CONSTRAINT TRIGGER t_checked AFTER INSERT ON $S.items FOR EACH ROW EXECUTE FUNCTION $S.noop();
+				CREATE TABLE $S.parts (id integer PRIMARY KEY) PARTITION BY LIST (id);
+				CREATE TABLE $S.part PARTITION OF $S.parts DEFAULT;
+				CREATE TRIGGER t_parts AFTER INSERT ON $S.parts FOR EACH ROW EXECUTE FUNCTION $S.noop();
+				CREATE VIEW $S.listing AS SELECT id FROM $S.items;
+				CREATE RULE r_listing AS ON DELETE TO $S.listing DO INSTEAD NOTHING;
+				CREATE VIEW $S.nothing AS SELECT;
+				CREATE TRIGGER t_nothing INSTEAD OF INSERT ON $S.nothing FOR EACH ROW EXECUTE FUNCTION $S.noop();`);
+			expect(await warnings(source)).toEqual([
+				noKey('listing'),
+				'Table "items" has the trigger "t_checked". A copy does not have it.',
+				'View "listing" has the rule "r_listing". A copy does not have it.',
+				'View "listing" has the primary key ("id") in this schema. The export read no primary key.',
+				'"listing" is a view. A copy has an ordinary table.',
+				'View "nothing" has the trigger "t_nothing". A copy does not have it.',
+				'"nothing" is a view. A copy does not have it.',
+				'Table "part" is a partition of another table. A copy has an ordinary table.',
+				'Table "parts" has the trigger "t_parts". A copy does not have it.',
+				'Table "parts" is partitioned. A copy has an ordinary table.',
+			]);
+		});
+
+		it('follows the table filters, by the name of the relation', async () => {
+			const source = await database(`
+				CREATE TYPE $S.no_label AS ENUM ();
+				CREATE FUNCTION $S.noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+				CREATE TABLE $S.active (n integer NOT NULL, kind $S.no_label);
+				CREATE TRIGGER t_active AFTER INSERT ON $S.active FOR EACH ROW EXECUTE FUNCTION $S.noop();
+				CREATE MATERIALIZED VIEW $S.mat AS SELECT n FROM $S.active;
+				CREATE VIEW $S.nothing AS SELECT;
+				CREATE TABLE $S.words (id integer PRIMARY KEY, kinds $S.no_label[]);
+				CREATE TABLE $S.parent (n integer NOT NULL);
+				CREATE TABLE $S.child () INHERITS ($S.parent);`);
+			const mat = '"mat" is a materialized view. A copy does not have it.';
+			const nothing = '"nothing" is a view. A copy does not have it.';
+			const trigger =
+				'Table "active" has the trigger "t_active". A copy does not have it.';
+			const noLabel = 'Enum "no_label" has no labels. A copy does not have it.';
+			const type = (name: string) =>
+				`Type "${source}.${name}" is not created by the DDL of this schema: it must exist before the tables that use it.`;
+			const parent =
+				'Table "parent" has tables that inherit from it, and a read of it includes their rows. A copy reads its own rows only.';
+			expect(await warnings(source, { tables: ['mat'] })).toEqual([
+				mat,
+				noLabel,
+			]);
+			expect(await warnings(source, { tables: ['noth*'] })).toEqual([
+				nothing,
+				noLabel,
+			]);
+			expect(await warnings(source, { tables: ['nothing'] })).toEqual([
+				nothing,
+				noLabel,
+			]);
+			const all = await warnings(source);
+			for (const [name, absent] of [
+				['mat', [mat]],
+				['nothing', [nothing]],
+				['active', [noKey('active'), trigger]],
+			] as const) {
+				expect(all).toEqual(expect.arrayContaining([...absent]));
+				expect(await warnings(source, { exclude: [name] })).toEqual(
+					all.filter((text) => !(absent as readonly string[]).includes(text)),
+				);
+			}
+			expect(await warnings(source, { tables: ['active'] })).toEqual([
+				noKey('active'),
+				type('no_label'),
+				trigger,
+			]);
+			expect(await warnings(source, { tables: ['words'] })).toEqual([
+				type('no_label'),
+			]);
+			expect(await warnings(source, { tables: ['parent'] })).toEqual([
+				noKey('parent'),
+				parent,
+				noLabel,
+			]);
+			expect(
+				await warnings(source, {
+					exclude: ['mat', 'nothing', 'active', 'words', 'child'],
+				}),
+			).toEqual([noKey('parent'), parent, noLabel]);
+			// The only table that uses the type is excluded.
+			await run(source, 'ALTER TABLE $S.active DROP COLUMN kind');
+			expect(
+				await warnings(source, {
+					tables: ['words', 'mat'],
+					exclude: ['words'],
+				}),
+			).toEqual([mat, noLabel]);
+		});
+
+		it('names an enum without labels when the role cannot read its column', async () => {
+			const source = await database(`
+				CREATE TYPE $S.no_label AS ENUM ();
+				CREATE TABLE $S.items (n integer NOT NULL, hidden $S.no_label[]);`);
+			const url = await readerOf(source, ['(n) ON items']);
+			expect(await warnings(source, {}, url)).toEqual([
+				noKey('items'),
+				'Enum "no_label" has no labels. A copy does not have it.',
+			]);
+		});
+
+		it('names a sequence by the tables that the role can see', async () => {
+			const source = await database(`
+				CREATE TABLE $S.owner (n integer PRIMARY KEY);
+				CREATE SEQUENCE $S.numbers OWNED BY $S.owner.n;
+				CREATE TABLE $S.items (n bigint PRIMARY KEY DEFAULT nextval('$S.numbers'));
+				CREATE TABLE $S.other (n integer PRIMARY KEY);`);
+			const url = await readerOf(source, [' ON items', ' ON other']);
+			const used = [
+				'A copy does not have the sequence "numbers", which belongs to a column of a table that was not read. A default that takes its numbers from it needs it.',
+			];
+			expect(await warnings(source, {}, url)).toEqual([
+				noKey('items'),
+				noKey('other'),
+				...used,
+			]);
+			expect(await warnings(source, { tables: ['other'] }, url)).toEqual([
+				noKey('other'),
+			]);
+			// The owner is read, and the table that uses the sequence is not.
+			const reader = `"${source}_reader"`;
+			await run(
+				source,
+				`REVOKE SELECT ON $S.items FROM ${reader}; GRANT SELECT ON $S.owner TO ${reader}`,
+			);
+			expect(await warnings(source, { tables: ['items'] }, url)).toEqual([]);
+		});
+
+		it('names the sequence of a default that is left out', async () => {
+			const source = await database(`
+				CREATE TABLE $S.target (n integer PRIMARY KEY);
+				CREATE TABLE $S.owner (n integer PRIMARY KEY);
+				CREATE SEQUENCE $S.numbers OWNED BY $S.owner.n;
+				CREATE TABLE $S.items (n integer PRIMARY KEY, target_n integer NOT NULL
+					DEFAULT (nextval('$S.numbers') + length('a\\b')) REFERENCES $S.target);`);
+			const said = await warnings(source, { tables: ['items', 'target'] });
+			expect(said).toHaveLength(2);
+			expect(said[0]).toContain(
+				'Column "target_n" of table "items" has a default that is left out of the schema',
+			);
+			expect(said[1]).toBe(
+				'A copy does not have the sequence "numbers", which belongs to column "n" of table "owner". A default that takes its numbers from it needs it.',
+			);
+		});
+
+		it('names the order of the index of an EXCLUDE constraint', async () => {
+			const source = await database(`
+				CREATE TABLE $S.items (n integer PRIMARY KEY, m integer NOT NULL,
+					CONSTRAINT x_m EXCLUDE USING btree (m DESC NULLS LAST WITH =));`);
+			expect(await warnings(source)).toEqual([
+				'Table "items" has the EXCLUDE constraint "x_m". A copy does not have it.',
+				'Table "items" has the index "x_m" with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
+			]);
+		});
+
+		it('names the storage parameters of the TOAST table', async () => {
+			const source = await database(`
+				CREATE TABLE $S.items (n integer PRIMARY KEY, body text NOT NULL)
+					WITH (fillfactor = 70, toast.autovacuum_enabled = false);`);
+			expect(await warnings(source)).toEqual([
+				'Table "items" has the storage parameters "fillfactor", "toast.autovacuum_enabled". A copy does not have them.',
+			]);
+		});
+
+		it('names the order of a key with a column that JavaScript puts first', async () => {
+			const source = await database(
+				'CREATE TABLE $S.items (b integer, "0" integer, PRIMARY KEY (b, "0"))',
+			);
+			const said = [
+				'Table "items" has the primary key ("0", "b") in this schema. The export read the primary key ("b", "0").',
+			];
+			expect(await warnings(source)).toEqual(said);
+			const { model } = await loadSchema((await introspectInto(source)).output);
+			expect(model.getTable('items')?.primaryKey).toEqual(['0', 'b']);
+		});
+
+		it('names an index for the order or the collation of any of its columns', async () => {
+			const source = await database(`
+				CREATE TABLE $S.items (n integer PRIMARY KEY, a text NOT NULL, b text NOT NULL);
+				CREATE INDEX i_collation ON $S.items (a, b COLLATE "C");
+				CREATE INDEX i_first ON $S.items (a NULLS FIRST);
+				CREATE INDEX i_plain ON $S.items (a, b);
+				CREATE INDEX i_second ON $S.items (a, b DESC);
+				CREATE TABLE $S.parts (n integer PRIMARY KEY) PARTITION BY LIST (n);
+				CREATE INDEX i_parts ON $S.parts (n DESC);`);
+			expect(
+				(await warnings(source)).filter((text) => text.includes('index')),
+			).toEqual([
+				'Table "items" has the indexes "i_collation", "i_first", "i_second", each with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
+				'Table "parts" has the index "i_parts" with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
+			]);
+		});
+
+		it('names the order of a key by the names of the database', async () => {
+			const source = await database(
+				'CREATE TABLE $S.items (z_key integer, a_key integer, PRIMARY KEY (a_key, z_key))',
+			);
+			expect(await warnings(source)).toEqual([
+				'Table "items" has the primary key ("z_key", "a_key") in this schema. The export read the primary key ("a_key", "z_key").',
+			]);
+		});
+
+		it('names a sequence for a default, not for a generated column', async () => {
+			const source = await database(`
+				CREATE TABLE $S.owner (n integer PRIMARY KEY);
+				CREATE SEQUENCE $S.numbers OWNED BY $S.owner.n;
+				CREATE TABLE $S.computed (n integer PRIMARY KEY,
+					r regclass GENERATED ALWAYS AS ('$S.numbers'::regclass) STORED);
+				CREATE TABLE $S.first (n bigint PRIMARY KEY DEFAULT nextval('$S.numbers'));
+				CREATE TABLE $S.second (n bigint PRIMARY KEY DEFAULT nextval('$S.numbers'));`);
+			const sequence =
+				'A copy does not have the sequence "numbers", which belongs to column "n" of table "owner". A default that takes its numbers from it needs it.';
+			expect(await warnings(source, { tables: ['second'] })).toEqual([
+				sequence,
+			]);
+			expect(await warnings(source, { tables: ['computed'] })).toEqual([
+				'Table "computed" has the generated column "r". A copy has an ordinary column.',
+			]);
+		});
+
+		it('says nothing of the order of an invalid index', async () => {
+			const source = await database(`
+				CREATE TABLE $S.parts (n integer PRIMARY KEY, m integer NOT NULL) PARTITION BY LIST (n);
+				CREATE TABLE $S.part PARTITION OF $S.parts DEFAULT;
+				CREATE INDEX i_invalid ON ONLY $S.parts (m DESC);
+				CREATE INDEX i_valid ON $S.part (m DESC);`);
+			expect(
+				(await warnings(source)).filter((text) => text.includes('index')),
+			).toEqual([
+				'Table "part" has the index "i_valid" with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
+			]);
+		});
+
+		it('says nothing of the tables of dbsp', async () => {
+			const source = await database(`
+				CREATE FUNCTION $S.noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+				CREATE TABLE $S.dbsp_ledger_event (id integer PRIMARY KEY);
+				CREATE TRIGGER t_ledger AFTER INSERT ON $S.dbsp_ledger_event FOR EACH ROW EXECUTE FUNCTION $S.noop();
+				CREATE TABLE $S.notes (id integer PRIMARY KEY);
+				CREATE TRIGGER t_notes AFTER INSERT ON $S.notes FOR EACH ROW EXECUTE FUNCTION $S.noop();`);
+			expect(await warnings(source)).toEqual([
+				'Table "notes" has the trigger "t_notes". A copy does not have it.',
+			]);
+		});
+
+		it.each([
+			{
+				title: 'by the table that uses the sequence, its owner excluded',
+				options: { exclude: ['owner'] },
+			},
+			{
+				title: 'by the table that uses the sequence alone',
+				options: { tables: ['users'] },
+			},
+			{
+				title: 'by the table that owns the sequence alone',
+				options: { tables: ['owner'] },
+			},
+			{ title: 'by both, once', options: {} },
+		])(
+			'names a sequence that belongs to a column: $title',
+			async ({ options }) => {
+				const source = await database(`
+				CREATE TABLE $S.owner (a integer PRIMARY KEY);
+				CREATE SEQUENCE $S.numbers OWNED BY $S.owner.a;
+				CREATE TABLE $S.users (a bigint PRIMARY KEY DEFAULT nextval('$S.numbers'));`);
+				expect(await warnings(source, options)).toEqual([
+					'A copy does not have the sequence "numbers", which belongs to column "a" of table "owner". A default that takes its numbers from it needs it.',
+				]);
+			},
+		);
+
+		it.each([
+			{
+				title: 'a SERIAL with another increment',
+				sql: `CREATE TABLE $S.items (n serial PRIMARY KEY);
+					ALTER SEQUENCE $S.items_n_seq INCREMENT BY 5;`,
+				sequence: 'items_n_seq',
+			},
+			{
+				title: 'a second sequence of a SERIAL column',
+				sql: `CREATE TABLE $S.items (n serial PRIMARY KEY);
+					CREATE SEQUENCE $S.second OWNED BY $S.items.n;`,
+				sequence: 'second',
+			},
+			{
+				title: 'a column whose default uses it, as another table does',
+				sql: `CREATE TABLE $S.items (n bigint PRIMARY KEY);
+					CREATE SEQUENCE $S.shared INCREMENT BY 2 OWNED BY $S.items.n;
+					ALTER TABLE $S.items ALTER n SET DEFAULT nextval('$S.shared');
+					CREATE TABLE $S.users (n bigint PRIMARY KEY DEFAULT nextval('$S.shared'));`,
+				sequence: 'shared',
+			},
+			{
+				title: 'a default by a text without a schema',
+				sql: `CREATE TABLE $S.items (n integer PRIMARY KEY);
+					CREATE SEQUENCE $S.late OWNED BY $S.items.n;
+					ALTER TABLE $S.items ALTER n SET DEFAULT nextval('late'::text);`,
+				sequence: 'late',
+			},
+		])('names the sequence of $title', async ({ sql, sequence }) => {
+			const source = await database(sql);
+			expect(await warnings(source)).toEqual([
+				`A copy does not have the sequence "${sequence}", which belongs to column "n" of table "items". A default that takes its numbers from it needs it.`,
+			]);
+		});
+
+		it('says nothing of the sequence of a SERIAL, nor of an index with the collation of its column', async () => {
+			const source = await database(`
+				CREATE TABLE $S.items (n serial PRIMARY KEY, word text COLLATE "C" NOT NULL);
+				CREATE INDEX i_word ON $S.items (word);`);
+			expect(await warnings(source)).toEqual([
+				'Table "items" has a column with a collation of its own: "word" ("C"). A copy has the one of its type.',
+			]);
+		});
+
+		it('writes each warning on one line, so that two names stay two names', async () => {
+			const names = ['a\nb', 'a\u2028b', 'a*/b', 'a* /b', 'a\\b'];
+			const source = await database(
+				names
+					.map(
+						(name) => `
+							CREATE TABLE $S."t${name}" (n integer PRIMARY KEY);
+							COMMENT ON TABLE $S."t${name}" IS 'secret text';
+							CREATE VIEW $S."v${name}" AS SELECT n FROM $S."t${name}";`,
+					)
+					.join('\n'),
+			);
+			const { result, written, output } = await introspectInto(source, [
+				'--db-casing',
+				'preserve',
+			]);
+			expect(result.status).toBe(0);
+			const expected = (end: string) => {
+				// This warning writes the name as it is, before the encoding of the line.
+				const plain = ['\\nb', '* /b', `${end}b`, '\\\\b', '\\u2028b'];
+				const quoted = ['\\\\nb', '* /b', `${end}b`, '\\\\\\\\b', '\\u2028b'];
+				return [
+					...plain.map((rest) => `Table "va${rest}" has no primary key`),
+					...quoted.map(
+						(rest) => `"va${rest}" is a view. A copy has an ordinary table.`,
+					),
+					...quoted.map(
+						(rest) =>
+							`Table "ta${rest}" has a comment on itself. A copy does not have it.`,
+					),
+				];
+			};
+			expect(printedIn(result.stdout)).toEqual(expected('*/'));
+			expect(listedIn(written)).toEqual(expected('*\\/'));
+			expect(written).not.toContain('secret text');
+			const { model } = await loadSchema(output);
+			expect([...model.tables.keys()].sort()).toEqual(
+				[
+					...names.map((name) => `t${name}`),
+					...names.map((name) => `v${name}`),
+				].sort(),
+			);
+			for (const table of model.tables.values())
+				expect(table.columns).toEqual([
+					expect.objectContaining({ name: 'n', type: 'integer' }),
+				]);
+			const lines = afterHeader(written).split('\n');
+			expect(
+				lines.filter((line, at) =>
+					lines[at - 1]?.startsWith('\t// This is a '),
+				),
+			).toEqual(lines.filter((line) => /^\t['"]v/.test(line)));
+			expect(lines.filter((line) => /^\t['"]v/.test(line))).toHaveLength(5);
+			// The header has the guidance, one line for each warning, and nothing else.
+			const head = written.slice(0, written.indexOf(' */\n')).split('\n');
+			expect(head.slice(head.indexOf(' * Warnings of the export:'))).toEqual([
+				' * Warnings of the export:',
+				...expected('*\\/').map((line) => ` * - ${line}`),
+				'',
+			]);
+			expect((await read(source)).warnings).toContain(
+				'"va\u2028b" is a view. A copy has an ordinary table.',
+			);
+		});
+
+		it('always says that the file is to complete, and lists nothing without a warning', async () => {
+			const bare = await database(
+				'CREATE TABLE $S.notes (id integer PRIMARY KEY, body text NOT NULL)',
+			);
+			const header = (file: string) =>
+				file.slice(0, file.indexOf(' */\n')).split('\n').slice(4);
+			const guidance = [
+				' *',
+				' * This file is a starting point to complete. `dbsp verify` can report what it',
+				' * does not declare, and `dbsp apply` can change or remove it: run `dbsp verify`',
+				' * before `dbsp apply`.',
+			];
+			expect(await warnings(bare)).toEqual([]);
+			expect((await read(bare)).warnings).toBeUndefined();
+			expect(header((await introspectInto(bare)).written)).toEqual([
+				...guidance,
+				'',
+			]);
+			const old = await database('CREATE TABLE $S.notes (body text NOT NULL)');
+			expect(await warnings(old)).toEqual([noKey('notes')]);
+			expect(header((await introspectInto(old)).written)).toEqual([
+				...guidance,
+				' *',
+				' * Warnings of the export:',
+				' * - Table "notes" has no primary key',
+				'',
+			]);
+			await run(old, 'CREATE INDEX i_body ON $S.notes (lower(body))');
+			await run(old, 'ALTER TABLE $S.notes ADD PRIMARY KEY (body)');
+			expect(await warnings(old)).toEqual([
+				'Expression index "i_body" on table "notes" cannot be represented in the schema. It may be reported as destructive drift; list it in externalIndexes to keep it.',
+			]);
+		});
+
+		it('says above a view and a foreign table what they are', async () => {
+			const source = await database(`
+				CREATE VIEW $S.user_listing AS SELECT 1 AS n;
+				CREATE FOREIGN DATA WRAPPER $W;
+				CREATE SERVER $W FOREIGN DATA WRAPPER $W;
+				CREATE FOREIGN TABLE $S.web_items (n integer NOT NULL) SERVER $W;`);
+			const { written, output } = await introspectInto(source);
+			expect(afterHeader(written).split('\n').slice(3, 14)).toEqual([
+				'',
+				'export const dbSchema = schema({',
+				'\t// This is a view in the database. `dbsp generate ddl` creates an ordinary table.',
+				'\tuserListing: {',
+				"\t\tn: { type: 'integer', nullable: true } /* from: int4 */,",
+				'\t},',
+				'',
+				'\t// This is a foreign table in the database. `dbsp generate ddl` creates an ordinary table.',
+				'\twebItems: {',
+				"\t\tn: 'integer' /* from: int4 */,",
+				'\t}',
+			]);
+			expect(listedIn(written)).toEqual([
+				noKey('user_listing'),
+				noKey('web_items'),
+				'"user_listing" is a view. A copy has an ordinary table.',
+				'"web_items" is a foreign table. A copy has an ordinary table.',
+			]);
+			const ddl = executeCli(join(output, '..'), [
+				'generate',
+				'ddl',
+				'--schema',
+				output,
+				'--schema-name',
+				source,
+			]);
+			expect(ddl.status, ddl.stderr).toBe(0);
+			expect(ddl.stdout.match(/CREATE TABLE [^;]*;/g)).toEqual([
+				`CREATE TABLE "${source}"."user_listing" (\n  "n" INTEGER\n);`,
+				`CREATE TABLE "${source}"."web_items" (\n  "n" INTEGER NOT NULL\n);`,
+			]);
+		});
+
+		/** The new read is the only one that asks for this attribute. */
+		const isNewRead = (query: unknown) =>
+			(typeof query === 'string'
+				? query
+				: ((query as { text?: string })?.text ?? '')
+			).includes('relforcerowsecurity');
+
+		it('reads these facts for an export only', async () => {
+			const source = await database(`
+				CREATE TABLE $S.notes (id integer NOT NULL);
+				ALTER TABLE $S.notes FORCE ROW LEVEL SECURITY;`);
+			const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+			onTestFinished(() => pool.end());
+			const adapter = createPgAdapter(pool, { schemaName: source });
+			const query = vi.spyOn(Client.prototype, 'query');
+			const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+			onTestFinished(() => {
+				query.mockRestore();
+				log.mockRestore();
+			});
+			const reads = async (work: () => Promise<unknown>) => {
+				query.mockClear();
+				await work();
+				expect(query.mock.calls.length).toBeGreaterThan(0);
+				return query.mock.calls.filter(([text]) => isNewRead(text)).length;
+			};
+			let output = '';
+			expect(
+				await reads(async () => {
+					({ output } = await exportCatalog(source));
+				}),
+			).toBe(1);
+			expect(
+				await reads(() => getSchemaFromDb(adapter, { schema: source })),
+			).toBe(1);
+			const { model } = await loadSchema(output);
+			expect(
+				await reads(() =>
+					comparePgDatabaseSchema(
+						adapter,
+						createPgPhysicalModel({ mode: 'logical', model, schema: source }),
+						{ ignoreUnmanagedExtensions: true },
+					),
+				),
+			).toBe(0);
+			expect(await reads(() => adapter.introspect({ schema: source }))).toBe(0);
+			const exitCode = process.exitCode;
+			try {
+				expect(
+					await reads(() =>
+						verifyCommand.parseAsync(
+							[
+								'--db',
+								process.env.DATABASE_URL as string,
+								'--schema',
+								output,
+								'--schema-name',
+								source,
+							],
+							{ from: 'user' },
+						),
+					),
+				).toBe(0);
+			} finally {
+				process.exitCode = exitCode;
+			}
+
+			const asked = await adapter.introspect({ schema: source, unsaid: true });
+			const plain = await adapter.introspect({ schema: source });
+			expect(asked.unsaid).toEqual([
+				{
+					kind: 'forcedRowSecurity',
+					relation: 'notes',
+					text: 'Table "notes" has the option FORCE ROW LEVEL SECURITY. A copy does not have it.',
+				},
+			]);
+			expect(plain).not.toHaveProperty('unsaid');
+			expect(plain.warnings).toEqual([noKey('notes')]);
+			expect(asked.warnings).toEqual(plain.warnings);
+			const queries = async (unsaid: boolean) => {
+				query.mockClear();
+				await adapter.introspect({ schema: source, unsaid });
+				return query.mock.calls.length;
+			};
+			expect((await queries(true)) - (await queries(false))).toBe(1);
+			const silent = await getSchemaFromDb(
+				{
+					introspect: async (options?: IntrospectionOptions) => {
+						const { unsaid: _, ...rest } = await adapter.introspect(options);
+						return {
+							...rest,
+							getTable: (name: string) => rest.tables.get(name),
+						};
+					},
+				},
+				{ schema: source },
+			);
+			expect(silent.warnings).toEqual([noKey('notes')]);
+		});
+
+		it('fails, and leaves the file as it was, when the read of these facts fails', async () => {
+			const source = await database(
+				'CREATE TABLE $S.notes (id integer PRIMARY KEY)',
+			);
+			const { output } = await exportCatalog(source);
+			await writeFile(output, 'previous export');
+			const query = Client.prototype.query;
+			const broken = vi
+				.spyOn(Client.prototype, 'query')
+				.mockImplementation(function (this: Client, ...args: unknown[]) {
+					if (isNewRead(args[0])) {
+						if (typeof args[0] === 'string') args[0] = 'SELECT 1 / 0, $1::text';
+						else
+							args[0] = {
+								...(args[0] as object),
+								text: 'SELECT 1 / 0, $1::text',
+							};
+					}
+					return Reflect.apply(query, this, args);
+				} as never);
+			const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+			const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+			const exit = vi.spyOn(process, 'exit').mockImplementation(((
+				code?: number,
+			) => {
+				throw new Error(`exit ${code}`);
+			}) as never);
+			onTestFinished(() => {
+				for (const spy of [broken, log, error, exit]) spy.mockRestore();
+			});
+			await expect(
+				introspectCommand.parseAsync(
+					[
+						'--db',
+						process.env.DATABASE_URL as string,
+						'--schema-name',
+						source,
+						'--out',
+						output,
+					],
+					{ from: 'user' },
+				),
+			).rejects.toThrow('exit 1');
+			expect(error.mock.calls).toEqual([['❌ division by zero']]);
+			expect(log.mock.calls.flat().join('\n')).not.toContain(
+				'Generated schema',
+			);
+			expect(await readFile(output, 'utf8')).toBe('previous export');
+			await expect(read(source)).rejects.toThrow('division by zero');
+
+			// The transaction of the caller goes on.
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query('BEGIN');
+				await expect(
+					getSchemaFromDb(
+						createPgAdapter(client, {
+							borrowedClient: true,
+							schemaName: source,
+						}),
+						{ schema: source },
+					),
+				).rejects.toThrow('division by zero');
+				expect((await client.query('SELECT 1 AS one')).rows).toEqual([
+					{ one: 1 },
+				]);
+			} finally {
+				await client.query('ROLLBACK');
+				client.release();
+			}
+		});
+
+		it('names the relations that the role may use, and no other', async () => {
+			const source = await database(`
+				CREATE FUNCTION $S.noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+				CREATE TABLE $S.active (n integer NOT NULL, secret integer NOT NULL);
+				CREATE TRIGGER t_active AFTER INSERT ON $S.active FOR EACH ROW EXECUTE FUNCTION $S.noop();
+				CREATE MATERIALIZED VIEW $S.mat AS SELECT n FROM $S.active;
+				CREATE VIEW $S.nothing AS SELECT;
+				CREATE TABLE $S.open (n integer NOT NULL);`);
+			const url = await readerOf(source, ['(n) ON open']);
+			const trigger = [
+				noKey('active'),
+				noKey('open'),
+				'Table "active" has the trigger "t_active". A copy does not have it.',
+			];
+			expect(await warnings(source, {}, url)).toEqual([noKey('open')]);
+			const grant = (right: string) =>
+				run(source, `GRANT ${right} TO "${source}_reader"`);
+			for (const right of ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) {
+				await grant(`${right} (n) ON $S.active`);
+				expect(await warnings(source, {}, url)).toEqual(trigger);
+				await run(
+					source,
+					`REVOKE ${right} (n) ON $S.active FROM "${source}_reader"`,
+				);
+				expect((await read(source, {}, url)).warnings).toEqual([noKey('open')]);
+			}
+			await grant('SELECT ON $S.active, $S.mat, $S.nothing');
+			expect(await warnings(source, {}, url)).toEqual([
+				...trigger,
+				'"mat" is a materialized view. A copy does not have it.',
+				'"nothing" is a view. A copy does not have it.',
+			]);
+			// The owner of a table that has no other right on it.
+			await run(
+				source,
+				`REVOKE ALL ON $S.active, $S.mat, $S.nothing FROM "${source}_reader";
+				ALTER TABLE $S.active OWNER TO "${source}_reader";
+				REVOKE ALL ON $S.active FROM "${source}_reader"`,
+			);
+			expect(await warnings(source, {}, url)).toEqual(trigger);
+		});
+
+		it('gives a comment to its own column', async () => {
+			const source = await database(`
+				CREATE TABLE $S.a ("b.c" integer PRIMARY KEY);
+				CREATE TABLE $S."a.b" (c integer PRIMARY KEY);
+				COMMENT ON COLUMN $S.a."b.c" IS 'secret text';`);
+			const { model } = await read(source);
+			expect(await warnings(source)).toEqual([
+				'Table "a" has a comment on the column "b.c". A copy does not have it.',
+			]);
+			expect(model.getTable('a.b')?.columns[0]).not.toHaveProperty('comment');
+		});
+
+		it('takes the schema of the connection, by its exact name, and no other', async () => {
+			const source = await database(`
+				CREATE TABLE $S.notes (id integer PRIMARY KEY);
+				COMMENT ON TABLE $S.notes IS 'x';`);
+			const quoted = `${source}"q`;
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE SCHEMA "${source}""q";
+				CREATE TABLE "${source}""q".notes (id integer PRIMARY KEY);
+				ALTER TABLE "${source}""q".notes FORCE ROW LEVEL SECURITY;`);
+			onTestFinished(async () => {
+				await pool.query(`DROP SCHEMA "${source}""q" CASCADE`);
+			});
+			const own = new Pool({ connectionString: process.env.DATABASE_URL });
+			onTestFinished(() => own.end());
+			const facts = async (name: string) =>
+				(
+					await createPgAdapter(own).introspect({ schema: name, unsaid: true })
+				).unsaid?.map(({ kind }) => kind);
+			expect(await facts(source)).toEqual([]);
+			expect(await facts(quoted)).toEqual(['forcedRowSecurity']);
+		});
 	});
 });
 

@@ -79,6 +79,11 @@ import {
 	logicalIdentityCarrierTableStatus,
 	qualifiedLogicalIdentitySideTable,
 } from './transition/logical-identity-carrier-shape.js';
+import {
+	buildUnsaidFacts,
+	type RawUnsaidFact,
+	unsaidFactsQuery,
+} from './unsaid-facts.js';
 import { escapeDiagnosticText } from './validate.js';
 
 // ============================================================================
@@ -117,6 +122,8 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	 * key members information_schema shows it.
 	 */
 	readonly allColumns?: boolean;
+	/** Also give `unsaid` in the result: what neither the model nor a schema says. */
+	readonly unsaid?: boolean;
 }
 
 /** Hierarchy pattern detected during introspection */
@@ -148,6 +155,7 @@ export interface IntrospectedModelIR extends ModelIR {
 	readonly schemaTypes?: SchemaBinding;
 	readonly relationWarnings?: readonly string[];
 	readonly catalogNames?: NonNullable<IntrospectionResult['catalogNames']>;
+	readonly unsaid?: NonNullable<IntrospectionResult['unsaid']>;
 }
 
 // ============================================================================
@@ -819,63 +827,66 @@ async function queryAllCatalogs(
 ): Promise<CatalogResults> {
 	const catalogQueries = [
 		() =>
-			// 1. Relations and their columns (including identity, collation and SERIAL ownership).
-			// The columns come from pg_attribute, with the fields information_schema.columns
-			// computes: that view hides the columns the role holds no privilege on.
+			// 1. Relations and every column (including identity, collation and SERIAL ownership).
+			// The fields have the formulas of information_schema.columns, its types on the
+			// wire (varchar, name) included. That view hides the columns the role holds no
+			// privilege on; each row says whether the view shows it (visible) and whether
+			// the role may select it (selectable).
 			pool.query<RawRelationColumn>(
-				`SELECT table_relation.relname AS table_name, columns.column_name, columns.data_type, columns.udt_name,
-			        columns.udt_schema, columns.domain_name, columns.domain_schema,
-			        columns.is_nullable, columns.column_default, columns.collation_name,
-			        columns.is_identity, columns.identity_generation,
+				`SELECT table_relation.relname AS table_name, attribute.attname AS column_name,
+			        (CASE
+			          WHEN COALESCE(base_type.typelem, column_type.typelem) <> 0
+			           AND COALESCE(base_type.typlen, column_type.typlen) = -1 THEN 'ARRAY'
+			          WHEN COALESCE(base_namespace.nspname, type_namespace.nspname) = 'pg_catalog'
+			            THEN pg_catalog.format_type(COALESCE(base_type.oid, column_type.oid), NULL)
+			          WHEN column_type.oid IS NOT NULL THEN 'USER-DEFINED'
+			        END)::varchar AS data_type,
+			        COALESCE(base_type.typname, column_type.typname) AS udt_name,
+			        COALESCE(base_namespace.nspname, type_namespace.nspname) AS udt_schema,
+			        CASE WHEN column_type.typtype = 'd' THEN column_type.typname END AS domain_name,
+			        CASE WHEN column_type.typtype = 'd' THEN type_namespace.nspname END AS domain_schema,
+			        (CASE
+			          WHEN attribute.attnotnull
+			            OR (column_type.typtype = 'd' AND column_type.typnotnull) THEN 'NO'
+			          WHEN attribute.attnum IS NOT NULL THEN 'YES'
+			        END)::varchar(3) AS is_nullable,
+			        (CASE WHEN attribute.attgenerated = ''
+			          THEN pg_catalog.pg_get_expr(default_value.adbin, default_value.adrelid)
+			        END)::varchar AS column_default,
+			        (
+			          SELECT collation_row.collname
+			          FROM pg_catalog.pg_collation collation_row
+			          JOIN pg_catalog.pg_namespace collation_namespace
+			            ON collation_namespace.oid = collation_row.collnamespace
+			          WHERE collation_row.oid = attribute.attcollation
+			            AND (collation_namespace.nspname <> 'pg_catalog' OR collation_row.collname <> 'default')
+			        ) AS collation_name,
+			        (CASE
+			          WHEN attribute.attidentity IN ('a', 'd') THEN 'YES'
+			          WHEN attribute.attnum IS NOT NULL THEN 'NO'
+			        END)::varchar(3) AS is_identity,
+			        (CASE attribute.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' END)::varchar AS identity_generation,
 			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
 			        owned_sequence.regenerable_name AS regenerable_sequence_name,
 			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches,
-			        columns.selectable, columns.visible
+			        pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum, 'SELECT') AS selectable,
+			        (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
+			          OR pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum,
+			            'SELECT, INSERT, UPDATE, REFERENCES')) AS visible
 			 FROM pg_catalog.pg_class table_relation
 			 JOIN pg_catalog.pg_namespace table_namespace
 			   ON table_namespace.oid = table_relation.relnamespace
-			 LEFT JOIN LATERAL (
-			          SELECT table_namespace.nspname AS table_schema,
-			            table_relation.relname AS table_name,
-			            a.attname::pg_catalog.text AS column_name,
-			            a.attnum AS ordinal_position,
-			            CASE WHEN COALESCE(pg_catalog.to_jsonb(a) ->> 'attgenerated', '') = ''
-			              THEN pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) END AS column_default,
-			            CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)
-			              THEN 'NO' ELSE 'YES' END AS is_nullable,
-			            CASE WHEN t.typtype = 'd' THEN
-			              CASE WHEN bt.typelem <> 0 AND bt.typlen = -1 THEN 'ARRAY'
-			                WHEN nbt.nspname = 'pg_catalog' THEN pg_catalog.format_type(t.typbasetype, NULL)
-			                ELSE 'USER-DEFINED' END
-			            ELSE
-			              CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
-			                WHEN nt.nspname = 'pg_catalog' THEN pg_catalog.format_type(a.atttypid, NULL)
-			                ELSE 'USER-DEFINED' END
-			            END AS data_type,
-			            co.collname::pg_catalog.text AS collation_name,
-			            CASE WHEN t.typtype = 'd' THEN nt.nspname::pg_catalog.text END AS domain_schema,
-			            CASE WHEN t.typtype = 'd' THEN t.typname::pg_catalog.text END AS domain_name,
-			            COALESCE(nbt.nspname, nt.nspname)::pg_catalog.text AS udt_schema,
-			            COALESCE(bt.typname, t.typname)::pg_catalog.text AS udt_name,
-			            CASE WHEN a.attidentity IN ('a', 'd') THEN 'YES' ELSE 'NO' END AS is_identity,
-			            CASE a.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' END
-			              AS identity_generation,
-			            pg_catalog.has_column_privilege(table_relation.oid, a.attnum, 'SELECT') AS selectable,
-			            pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
-			              OR pg_catalog.has_column_privilege(table_relation.oid, a.attnum,
-			                'SELECT, INSERT, UPDATE, REFERENCES') AS visible
-			          FROM pg_catalog.pg_attribute a
-			          JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-			          JOIN pg_catalog.pg_namespace nt ON nt.oid = t.typnamespace
-			          LEFT JOIN (pg_catalog.pg_type bt
-			            JOIN pg_catalog.pg_namespace nbt ON nbt.oid = bt.typnamespace)
-			            ON t.typtype = 'd' AND t.typbasetype = bt.oid
-			          LEFT JOIN (pg_catalog.pg_collation co
-			            JOIN pg_catalog.pg_namespace nco ON nco.oid = co.collnamespace)
-			            ON a.attcollation = co.oid AND (nco.nspname <> 'pg_catalog' OR co.collname <> 'default')
-			          LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-			          WHERE a.attrelid = table_relation.oid AND a.attnum > 0 AND NOT a.attisdropped
-			        ) columns ON true
+			 LEFT JOIN pg_catalog.pg_attribute attribute
+			   ON attribute.attrelid = table_relation.oid
+			  AND attribute.attnum > 0
+			  AND NOT attribute.attisdropped
+			 LEFT JOIN pg_catalog.pg_type column_type ON column_type.oid = attribute.atttypid
+			 LEFT JOIN pg_catalog.pg_namespace type_namespace ON type_namespace.oid = column_type.typnamespace
+			 LEFT JOIN pg_catalog.pg_type base_type
+			   ON column_type.typtype = 'd' AND base_type.oid = column_type.typbasetype
+			 LEFT JOIN pg_catalog.pg_namespace base_namespace ON base_namespace.oid = base_type.typnamespace
+			 LEFT JOIN pg_catalog.pg_attrdef default_value
+			   ON default_value.adrelid = attribute.attrelid AND default_value.adnum = attribute.attnum
 			 LEFT JOIN LATERAL (
 			          SELECT owned.oid, CASE WHEN
 			            owned.relpersistence = 'p'
@@ -906,26 +917,13 @@ async function queryAllCatalogs(
 			              pg_catalog.to_regclass(pg_catalog.quote_ident(owned.relname))::pg_catalog.oid = owned.oid,
 			              true
 			            ) AS unqualified_name_matches
-			          FROM pg_catalog.pg_namespace namespace
-			          JOIN pg_catalog.pg_class relation
-			            ON relation.relnamespace = namespace.oid
-			          JOIN pg_catalog.pg_attribute attribute
-			            ON attribute.attrelid = relation.oid
-			           AND attribute.attnum > 0
-			           AND NOT attribute.attisdropped
-			          JOIN pg_catalog.pg_attrdef default_value
-			            ON default_value.adrelid = attribute.attrelid
-			           AND default_value.adnum = attribute.attnum
-			          CROSS JOIN LATERAL (${generatedSequenceDefaultQuery({
-									relation: 'relation',
+			          FROM (${generatedSequenceDefaultQuery({
+									relation: 'table_relation',
 									attribute: 'attribute',
 									attrdef: 'default_value',
 								})}) owned
 			          JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = owned.oid
-			          WHERE namespace.nspname = columns.table_schema
-			            AND relation.relname = columns.table_name
-			            AND attribute.attname = columns.column_name
-			            AND attribute.atttypid IN ('pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)
+			          WHERE attribute.atttypid IN ('pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)
 			        ) owned_sequence ON true
 			 WHERE table_namespace.nspname = $1
 			   AND table_relation.relkind IN ('r', 'p', 'v', 'f')
@@ -935,8 +933,8 @@ async function queryAllCatalogs(
 			     OR pg_catalog.has_table_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
 			     OR pg_catalog.has_any_column_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
 			   -- Only tables are admitted without a column.
-			   AND (columns.column_name IS NOT NULL OR table_relation.relkind IN ('r', 'p'))
-			 ORDER BY table_relation.relname, columns.ordinal_position`,
+			   AND (attribute.attnum IS NOT NULL OR table_relation.relkind IN ('r', 'p'))
+			 ORDER BY table_relation.relname, attribute.attnum`,
 				[schema],
 			),
 		() =>
@@ -1046,10 +1044,11 @@ async function queryAllCatalogs(
 			//   - INCLUDE columns: indkey positions > indnkeyatts
 			//   - Expression index entries: attnum = 0 in indkey → pg_get_expr(indexprs)
 			//   - Per-column operator classes: pg_opclass join on indclass, non-default only
-			// MATERIALIZED: PostgreSQL would otherwise inline the description and
-			// compute it again for each relation of the outer join.
+			// FULL, though every described index is an occupant: PostgreSQL never runs a
+			// full join as a nested loop, so the descriptions are computed and read once,
+			// not once for each relation.
 			pool.query<RawIndexCatalogueRow>(
-				`WITH described AS MATERIALIZED (
+				`WITH described AS (
 			 SELECT
 			   i.relname AS index_name,
 			   t.relname AS table_name,
@@ -1076,27 +1075,27 @@ async function queryAllCatalogs(
 			   am.amname AS method,
 			   pg_get_expr(ix.indpred, ix.indrelid, false) AS predicate,
 			   i.reloptions AS reloptions
-			 FROM pg_index ix
-			 JOIN pg_class i ON i.oid = ix.indexrelid
-			 JOIN pg_class t ON t.oid = ix.indrelid
-			 JOIN pg_namespace n ON n.oid = t.relnamespace
-			 JOIN pg_am am ON am.oid = i.relam
+			 FROM pg_catalog.pg_index ix
+			 JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
+			 JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
+			 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+			 JOIN pg_catalog.pg_am am ON am.oid = i.relam
 			 -- Unnest all indkey entries (key + INCLUDE positions)
 			 CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
 			 -- Real column (key positions, attnum != 0)
-			 LEFT JOIN pg_attribute a
+			 LEFT JOIN pg_catalog.pg_attribute a
 			   ON a.attrelid = t.oid AND a.attnum = k.attnum AND k.attnum != 0
 			 -- INCLUDE column (positions past indnkeyatts)
-			 LEFT JOIN pg_attribute a_inc
+			 LEFT JOIN pg_catalog.pg_attribute a_inc
 			   ON a_inc.attrelid = t.oid AND a_inc.attnum = k.attnum AND k.n > ix.indnkeyatts
 			 -- Operator class for key columns (indclass is oidvector, cast to oid[])
-			 LEFT JOIN pg_opclass oc
+			 LEFT JOIN pg_catalog.pg_opclass oc
 			   ON oc.oid = (ix.indclass::oid[])[k.n - 1]
 			   AND k.n <= ix.indnkeyatts AND k.attnum != 0
 			 WHERE n.nspname = $1
 			   AND NOT ix.indisprimary
 			   AND NOT EXISTS (
-			     SELECT 1 FROM pg_constraint c
+			     SELECT 1 FROM pg_catalog.pg_constraint c
 			     WHERE c.conindid = i.oid
 			       AND c.contype = 'u'
 			   )
@@ -1106,7 +1105,7 @@ async function queryAllCatalogs(
 			 )
 			 SELECT described.*, pg_catalog.to_jsonb(namespace) AS namespace_occupant
 			 FROM (${indexInventoryQuery()}) namespace
-			 LEFT JOIN described ON described.index_oid = namespace.oid
+			 FULL JOIN described ON described.index_oid = namespace.oid
 			 ORDER BY described.table_name, described.index_name`,
 				[schema],
 			),
@@ -1878,13 +1877,16 @@ function buildCommentMaps(
 	columnComments: Map<string, string>;
 } {
 	const tableComments = new Map<string, string>();
-	const columnComments = new Map<string, string>(); // key: "table.column"
+	const columnComments = new Map<string, string>(); // key: columnTypeMapKey
 	for (const row of rows) {
 		if (row.column_name === null) {
 			// objsubid = 0 → table comment
 			tableComments.set(row.table_name, row.comment);
 		} else {
-			columnComments.set(`${row.table_name}.${row.column_name}`, row.comment);
+			columnComments.set(
+				columnTypeMapKey(row.table_name, row.column_name),
+				row.comment,
+			);
 		}
 	}
 	return { tableComments, columnComments };
@@ -2188,7 +2190,8 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 				: undefined;
 
 		const colComment =
-			ctx.columnComments.get(`${tableName}.${col.column_name}`) ?? undefined;
+			ctx.columnComments.get(columnTypeMapKey(tableName, col.column_name)) ??
+			undefined;
 		const logicalIdentity = ctx.columnLogicalIdentities
 			.get(tableName)
 			?.get(col.column_name);
@@ -2605,6 +2608,13 @@ async function queryCatalogNames(
 	return new Map(rows.map(({ relation, columns }) => [relation, columns]));
 }
 
+async function queryUnsaidFacts(
+	pool: CatalogQueryExecutor,
+	schema: string,
+): Promise<readonly RawUnsaidFact[]> {
+	return (await pool.query<RawUnsaidFact>(unsaidFactsQuery, [schema])).rows;
+}
+
 async function readIntrospectionCatalog(
 	pool: CatalogQueryExecutor,
 	schema: string,
@@ -2615,6 +2625,9 @@ async function readIntrospectionCatalog(
 	const catalogNames = options?.catalogNames
 		? await queryCatalogNames(pool, schema)
 		: undefined;
+	const unsaid = options?.unsaid
+		? await queryUnsaidFacts(pool, schema)
+		: undefined;
 	const visible = informationSchemaRows(raw);
 	if (options?.allColumns !== true) {
 		const runtime = runtimeRows(raw);
@@ -2624,6 +2637,7 @@ async function readIntrospectionCatalog(
 			schema,
 			options,
 			catalogNames,
+			unsaid,
 			false,
 			runtime.unreadKeys,
 		);
@@ -2634,6 +2648,7 @@ async function readIntrospectionCatalog(
 		schema,
 		options,
 		catalogNames,
+		unsaid,
 		true,
 	);
 	return visible === undefined
@@ -2645,6 +2660,7 @@ async function readIntrospectionCatalog(
 					schema,
 					options,
 					catalogNames,
+					unsaid,
 					false,
 				),
 			});
@@ -2716,6 +2732,7 @@ function buildIntrospectedModel(
 	schema: string,
 	options: IntrospectionOptions | undefined,
 	catalogNames: Awaited<ReturnType<typeof queryCatalogNames>> | undefined,
+	unsaid: readonly RawUnsaidFact[] | undefined,
 	warnUnselectable: boolean,
 	unreadKeys?: ReadonlySet<string>,
 ): IntrospectedModelIR {
@@ -2882,6 +2899,25 @@ function buildIntrospectedModel(
 		checkConstraints: buildDeclarableChecks(raw.checks),
 		relationWarnings,
 		...(catalogNames && { catalogNames }),
+		...(unsaid && {
+			unsaid: buildUnsaidFacts(unsaid, {
+				selects: (relation) =>
+					schema !== DBSP_META_SCHEMA &&
+					!isDbspLedgerInfrastructureTable(relation) &&
+					isTableInIntrospectionScope(relation, options),
+				declares: (relation) => tables.has(relation),
+				declaresColumn: (relation, name) =>
+					tables
+						.get(relation)
+						?.columns.some((column) => column.name === name) === true,
+				recreatesSequence: (relation, name) => {
+					const column = tables
+						.get(relation)
+						?.columns.find((candidate) => candidate.name === name);
+					return column?.autoIncrement === true && column.default === undefined;
+				},
+			}),
+		}),
 	}) as IntrospectedModelIR;
 }
 

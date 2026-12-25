@@ -175,6 +175,8 @@ const internalNames = [
 	'PredicateScope',
 	// What core asks the adapter to translate an introspected model (#1904).
 	'IntrospectedCheckConstraint',
+	'UnsaidFact',
+	'UnsaidFactKind',
 	'SchemaTranslationAnswers',
 	'TableCatalogIR',
 	'ColumnSource',
