@@ -153,7 +153,7 @@ The provisional refusal applies to the query's includes (any strategy, NQL relat
 To-one join includes accept omitted `select`, `select: { type: 'all' }`, or `select: { type: 'fields', fields: [...] }` with plain column names and no `'*'`.
 A non-recursive include refuses `cte`, whether a relation hint or `defaultIncludeStrategy` selects it: only a recursive include reads its relation through a CTE.
 
-A nested include of a `hasMany` relation refuses `lateral` in the same way, at any depth: a lateral join gives one row per related row, not one list per root row. Without a default and without hints on the relations of the include, PostgreSQL reads them all with `json_agg`. Flat output keeps `lateral`, since it wants one row per related row.
+A nested include of a `hasMany` relation refuses `lateral` in the same way, at any depth: a lateral join gives flat rows, not the list that nested output needs. Without a hint, a default or an explicit `join`, PostgreSQL reads a nested include with `json_agg`, unless it is recursive. In NQL, the relations that a query reads from a binding always use `json_agg`, whatever their hint. Flat output keeps `lateral`, since it wants one row per related row.
 
 ### Include Options Reference
 

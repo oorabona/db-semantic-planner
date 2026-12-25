@@ -704,6 +704,7 @@ function createBindingTailIncludeDecisions(
 				...decision,
 				id: `binding-include-${includeIndex}-tail-${tailIndex}`,
 				choice: 'json_agg',
+				alternatives: [],
 				reasoning:
 					'NQL binding-final tail include uses real-table relation metadata and is forced through the json_agg include pipeline.',
 				context: {

@@ -824,7 +824,7 @@ describe('planner: lateral on a to-many include (#1987)', () => {
 	const refused = (path: string) =>
 		new InvalidOperationError(
 			'include',
-			`Include ${path} cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation: a lateral join gives one row per related row, not one list per root row. Remove that default.`,
+			`Include ${path} cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Remove that default.`,
 		);
 
 	it.each([
@@ -911,6 +911,13 @@ describe('planner: lateral on a to-many include (#1987)', () => {
 			'include[0].include[0](author.posts)',
 		],
 		[
+			'an include limited to one row',
+			'users',
+			{ ...posts, limit: 1 },
+			'auto',
+			'include[0](posts)',
+		],
+		[
 			'where the default asks for it too',
 			'users',
 			posts,
@@ -930,7 +937,7 @@ describe('planner: lateral on a to-many include (#1987)', () => {
 			expect(error).toEqual(
 				new InvalidOperationError(
 					'include',
-					`Include ${path} cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives one row per related row, not one list per root row. Change that hint.`,
+					`Include ${path} cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Change that hint.`,
 				),
 			);
 		},

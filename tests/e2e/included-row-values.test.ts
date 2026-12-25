@@ -402,6 +402,9 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 					[2, [2, 3, 4, 5]],
 				]);
 				const rows: Row[] = tops.flatMap((top) => top.mids);
+				expect(
+					[1, 2, 3, 4, 5].map((mid) => ids(byId(rows, mid)?.leaves)),
+				).toEqual([[1], [2], [], [], []]);
 				const mids = [byId(rows, 1), byId(rows, 2)];
 				check(mids[0], mids[1]);
 				check(mids[0]?.leaves[0], mids[1]?.leaves[0]);

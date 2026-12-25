@@ -1471,7 +1471,7 @@ function processInclude(
 				resolution.source === 'relation hint'
 					? `the includeStrategy hint of relation '${relation.name}'`
 					: 'the defaultIncludeStrategy'
-			}, for a to-many relation: a lateral join gives one row per related row, not one list per root row. ${
+			}, for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. ${
 				resolution.source === 'relation hint'
 					? 'Change that hint.'
 					: 'Remove that default.'

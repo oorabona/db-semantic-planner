@@ -211,22 +211,53 @@ for (const text of [
 		});
 		expect(() => orm.nql`${nqlRaw(text)}`.dump()).toThrow(cteRefusal('author'));
 	});
-it.each(['join', 'lateral', 'json_agg', 'cte'] as const)(
-	'nests a to-many relation after a binding with json_agg, whatever the hint: %s',
-	(strategy) => {
-		const model = hintedModel(strategy);
-		const hinted = createOrm({
-			model,
-			adapter: createPgCompileOnlyAdapter({ model }),
-		});
-		expect(
-			hinted.nql`posts | select id, authorId | bind p
-p | select *, author.posts.*`.dump().sql,
-		).toBe(
-			"WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'fileId', __t__.\"fileId\") || jsonb_build_object('posts', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'authorId', __t1__.\"authorId\", 'title', __t1__.title) ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
-		);
-	},
-);
+const boundReads = [
+	[
+		'author.file.*',
+		"WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'fileId', __t__.\"fileId\") || jsonb_build_object('file', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'path', __t1__.path) ORDER BY __t1__.id ASC NULLS LAST) FROM files AS __t1__ WHERE __t1__.id = __t__.\"fileId\"), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+	],
+	[
+		'author.posts.*',
+		"WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'fileId', __t__.\"fileId\") || jsonb_build_object('posts', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'authorId', __t1__.\"authorId\", 'title', __t1__.title) ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+	],
+	[
+		'author.posts.author.*',
+		"WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'fileId', __t__.\"fileId\") || jsonb_build_object('posts', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'authorId', __t1__.\"authorId\", 'title', __t1__.title) || jsonb_build_object('author', COALESCE((SELECT json_agg(jsonb_build_object('id', __t2__.id, 'name', __t2__.name, 'fileId', __t2__.\"fileId\") ORDER BY __t2__.id ASC NULLS LAST) FROM users AS __t2__ WHERE __t2__.id = __t1__.\"authorId\"), '[]'::json)) ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+	],
+] as const;
+for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
+	it.each(boundReads)(
+		`nests %s after a binding with json_agg, whatever the hint: ${strategy}`,
+		async (path, sql) => {
+			const model = hintedModel(strategy);
+			const pool = {
+				query: vi.fn().mockResolvedValue({
+					rows: [{ id: 10, authorId: null, author_json: '[]' }],
+				}),
+			} as unknown as Pool;
+			const query = createOrm({
+				model,
+				adapter: createPgAdapter(pool, { model }),
+			})
+				.nql`${nqlRaw(`posts | select id, authorId | bind p\np | select *, ${path}`)}`;
+			expect(query.dump().sql).toBe(sql);
+			expect(
+				query
+					.plan()
+					.decisions.filter(({ type }) => type === 'include-strategy')
+					.map(({ choice, alternatives }) => [choice, alternatives]),
+			).toEqual(
+				path
+					.split('.')
+					.slice(1)
+					.map(() => ['json_agg', []]),
+			);
+			expect(await query.all()).toEqual([
+				{ id: 10, authorId: null, author: null },
+			]);
+		},
+	);
+}
 it('takes a lateral hint of a to-many relation in flat output alone', () => {
 	const model = hintedModel('lateral');
 	const hinted = createOrm({
@@ -237,7 +268,7 @@ it('takes a lateral hint of a to-many relation in flat output alone', () => {
 		'SELECT users.id, posts_lat_0.id AS "posts.id" FROM users LEFT JOIN LATERAL (SELECT posts_inner_0.id FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id) AS posts_lat_0 ON true',
 	);
 	expect(() => hinted.nql`users | select id, posts.id`.dump()).toThrow(
-		"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives one row per related row, not one list per root row. Change that hint.",
+		"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Change that hint.",
 	);
 });
 const refusal =
@@ -343,7 +374,7 @@ for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
 					: strategy === 'lateral' && text === cteRead
 						? new InvalidOperationError(
 								'include',
-								"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives one row per related row, not one list per root row. Change that hint.",
+								"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Change that hint.",
 							)
 						: new Error(bodyRefusal),
 		);
