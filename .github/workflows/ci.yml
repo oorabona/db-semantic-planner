@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A push to a pull request cancels the run of the head it replaces. On main a
+  # run that has started finishes, and only the newest waiting run is kept.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -127,11 +133,13 @@ jobs:
           overwrite: true
 
   # `e2e` is a required check, and GitHub counts a skipped required job as
-  # passed. This job therefore always runs, and fails unless every job it needs
-  # passed.
+  # passed. This job therefore also runs after a failure, and fails unless every
+  # job it needs passed. In a cancelled run GitHub reports it as cancelled, which
+  # does not pass. With `always()` it would wait for a runner there, and the run
+  # that replaces the cancelled one would wait for it.
   e2e:
     needs: [test, e2e-shard]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Require every job this one needs to have passed
@@ -252,7 +260,7 @@ jobs:
 
   compile-cache-verification:
     needs: [compile-cache-unit, compile-cache-e2e]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Require every job this one needs to have passed

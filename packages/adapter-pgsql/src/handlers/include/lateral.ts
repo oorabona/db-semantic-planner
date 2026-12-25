@@ -22,7 +22,11 @@ import {
 	sqlRangeVar,
 	sqlResTarget,
 } from '../../ast-helpers.js';
-import { rangeBinding, withRanges } from '../../binding-registry.js';
+import {
+	assertDeclaredTableNameable,
+	rangeBinding,
+	withRanges,
+} from '../../binding-registry.js';
 import {
 	contextScope,
 	requireRelationTargetColumns,
@@ -86,6 +90,20 @@ function buildLateralSubquery(
 		queryLocal(targetTable),
 		ctx,
 	).cteName;
+	const tableName =
+		localTarget ??
+		resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
+			kind: 'table',
+			table: targetTable,
+		});
+	if (localTarget === undefined)
+		assertDeclaredTableNameable(
+			targetTable,
+			tableName,
+			ctx.scope,
+			ctx.bindingNames,
+			ctx.schema !== undefined,
+		);
 	// Build the correlation condition
 	// LATERAL can reference outer columns directly
 	let whereClause = buildKeyCorrelation(
@@ -135,15 +153,7 @@ function buildLateralSubquery(
 		targetList,
 		fromClause: [
 			sqlRangeVar(
-				localTarget ??
-					resolveDeclaredIdentifier(
-						ctx.declaredNames,
-						ctx.dbCasing ?? 'preserve',
-						{
-							kind: 'table',
-							table: targetTable,
-						},
-					),
+				tableName,
 				queryLocal(innerAlias),
 				localTarget !== undefined || ctx.schema === undefined
 					? undefined

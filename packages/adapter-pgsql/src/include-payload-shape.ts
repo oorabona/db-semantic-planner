@@ -480,20 +480,26 @@ export function resolveIncludePayloadShapes(
 			!flatPaths.has(path) &&
 			(d.emptyProjection || columns.length > 0 || children.length > 0)
 		) {
-			const key = toColumnList(table?.primaryKey)[0];
+			// The rows of a CTE owe nothing to the table's primary key. The column
+			// that joins them is not null in a row that is there.
+			const key = toColumnList(
+				target.cteName === undefined ? table?.primaryKey : d.targetColumn,
+			)[0];
 			const physicalName = key
 				? identifierText(
 						requireRelationTargetColumn(
 							target,
 							queryLocal(key),
-							'presence key',
+							target.cteName === undefined ? 'presence key' : 'join key',
 							path,
 						)?.outputKey ??
-							resolveDeclaredIdentifier(
-								deps.declaredNames,
-								deps.dbCasing ?? 'preserve',
-								{ kind: 'column', table: tableName, column: key },
-							),
+							(target.cteName === undefined
+								? resolveDeclaredIdentifier(
+										deps.declaredNames,
+										deps.dbCasing ?? 'preserve',
+										{ kind: 'column', table: tableName, column: key },
+									)
+								: queryLocal(key)),
 					)
 				: undefined;
 			presence = { outputLabel: '', ...(physicalName && { physicalName }) };

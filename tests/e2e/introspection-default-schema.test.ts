@@ -132,7 +132,7 @@ describe('#289 PostgreSQL introspection schema selection', () => {
 				if (
 					typeof args.at(-1) === 'function' ||
 					typeof input !== 'string' ||
-					!/current_schema\(\)|information_schema\.columns/u.test(input)
+					!/current_schema\(\)|is_generated_sequence_default/u.test(input)
 				)
 					return result;
 				return Promise.resolve(result).then(async (rows) => {
@@ -292,7 +292,7 @@ describe('#289 PostgreSQL introspection schema selection', () => {
 					const result = query(sql, ...args);
 					if (typeof sql !== 'string') return result;
 					if (sql.includes('current_schema()')) resolverReads++;
-					if (!sql.includes('information_schema.columns')) return result;
+					if (!sql.includes('is_generated_sequence_default')) return result;
 					return Promise.resolve(result).then(async (rows) => {
 						await observer.query(
 							`ALTER SCHEMA ${selected} RENAME TO ${renamed}`,
@@ -670,7 +670,7 @@ describe('#289 PostgreSQL introspection schema selection', () => {
 					const phase = ${JSON.stringify(phase)};
 					const matches = typeof sql === 'string' && (
 						phase === 'opening' ? sql.startsWith('BEGIN') :
-						phase === 'inventory' ? sql.includes('information_schema.columns') :
+						phase === 'inventory' ? sql.includes('is_generated_sequence_default') :
 						sql === 'ROLLBACK' || sql === 'COMMIT'
 					);
 					if (!matches) return query(sql, ...args);

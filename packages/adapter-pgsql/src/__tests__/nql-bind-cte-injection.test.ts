@@ -3141,7 +3141,6 @@ describe('a relation of a binding that has the name of a table', () => {
 							through: 'employee_skills',
 							sourceForeignKey: ['employee_no'],
 							targetForeignKey: ['skill_id'],
-							sourceKey: ['code_no'],
 							inverse: 'holders',
 						}),
 					},

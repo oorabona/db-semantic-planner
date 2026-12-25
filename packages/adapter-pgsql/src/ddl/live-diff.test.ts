@@ -288,7 +288,7 @@ class FakeLiveDiffClient {
 			};
 		}
 
-		if (normalized.includes('information_schema.columns')) {
+		if (normalized.includes('is_generated_sequence_default')) {
 			return {
 				rows: this.adoptionColumns ?? [
 					{
@@ -323,7 +323,7 @@ class FakeLiveDiffClient {
 				rowCount: this.adoptionForeignKeys.length,
 			};
 		}
-		if (normalized.includes('FROM pg_index ix')) {
+		if (normalized.includes('AS namespace_occupant')) {
 			return {
 				rows: this.adoptionIndexes,
 				rowCount: this.adoptionIndexes.length,
@@ -347,6 +347,10 @@ class FakeLiveDiffClient {
 						expression: this.databaseCheckExpression,
 						not_valid: false,
 						raw_table: 'users',
+						predicate: this.databaseCheckExpression.slice(7, -1),
+						no_inherit: false,
+						enforced: true,
+						columns: ['age'],
 					},
 				],
 				rowCount: 1,
@@ -397,7 +401,7 @@ class FakeEnumValueLiveDiffClient implements FakeQueryableClient {
 			};
 		}
 
-		if (normalized.includes('information_schema.columns')) {
+		if (normalized.includes('is_generated_sequence_default')) {
 			return {
 				rows: [
 					{

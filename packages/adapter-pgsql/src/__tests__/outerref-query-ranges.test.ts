@@ -1034,7 +1034,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		[
 			'a lateral include of a CTE (#1576)',
 			() => topics('lateral'),
-			`${topicsSql}SELECT articles.*, "articleTopics_lat_0"."topicId" AS "topics.topicId", "articleTopics_lat_0"."articleId" AS "topics.articleId", "articleTopics_lat_0".__dbsp_presence_topics AS __dbsp_presence_topics FROM articles LEFT JOIN LATERAL (SELECT "articleTopics_inner_0"."topicId", "articleTopics_inner_0"."articleId", "articleTopics_inner_0"."topicId" AS __dbsp_presence_topics FROM "articleTopics" AS "articleTopics_inner_0" WHERE "articleTopics_inner_0"."articleId" = articles.id) AS "articleTopics_lat_0" ON true`,
+			`${topicsSql}SELECT articles.*, "articleTopics_lat_0"."topicId" AS "topics.topicId", "articleTopics_lat_0"."articleId" AS "topics.articleId", "articleTopics_lat_0".__dbsp_presence_topics AS __dbsp_presence_topics FROM articles LEFT JOIN LATERAL (SELECT "articleTopics_inner_0"."topicId", "articleTopics_inner_0"."articleId", "articleTopics_inner_0"."articleId" AS __dbsp_presence_topics FROM "articleTopics" AS "articleTopics_inner_0" WHERE "articleTopics_inner_0"."articleId" = articles.id) AS "articleTopics_lat_0" ON true`,
 			[[77], [4]],
 		],
 	] as const)('spells the columns of %s', (_name, build, sql, params) => {

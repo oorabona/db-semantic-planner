@@ -43,30 +43,45 @@ describe('ConversationManager', () => {
 		const entry = manager.addEntry('test');
 		const rows = Array.from({ length: 101 }, (_, i) => ({ id: i + 1 }));
 		const texts = rows.map(({ id }) => ({ id: `${id}` }));
+		const positions = {
+			rows: rows.map(({ id }) => [-id, id]),
+			texts: rows.map(({ id }) => [`${-id}`, `${id}`]),
+		};
 
+		const result = {
+			rows,
+			texts,
+			repeated: positions,
+			columns: ['id', 'id'],
+			rowCount: 101,
+			executionTimeMs: 5,
+		};
 		manager.appendEvent(entry.id, {
 			type: 'execution-result',
-			result: {
-				rows,
-				texts,
-				columns: ['id'],
-				rowCount: 101,
-				executionTimeMs: 5,
-			},
+			result,
 			query: { sql: 'SELECT 1', params: [] },
 		} as never);
 
 		const [event] = entry.events;
 		if (event?.type !== 'execution-result') throw new Error('no result');
 		expect(event.result.rowCount).toBe(101);
-		expect(event.result.rows).toHaveLength(100);
-		expect(event.result.rows[0]).toEqual({ id: 1 });
-		expect(event.result.rows[99]).toEqual({ id: 100 });
+		expect(event.result.rows).toEqual(
+			Array.from({ length: 100 }, (_, i) => ({ id: i + 1 })),
+		);
 		expect(event.result.texts).toHaveLength(100);
 		expect(event.result.texts?.[99]).toEqual({ id: '100' });
+		const { repeated } = event.result;
+		expect(repeated?.rows).toHaveLength(100);
+		expect(repeated?.rows[0]).toEqual([-1, 1]);
+		expect(repeated?.rows[99]).toEqual([-100, 100]);
+		expect(repeated?.texts).toHaveLength(100);
+		expect(repeated?.texts[0]).toEqual(['-1', '1']);
+		expect(repeated?.texts[99]).toEqual(['-100', '100']);
 		// The panel and a batch report read the same result: it stays whole.
-		expect(rows).toHaveLength(101);
-		expect(texts).toHaveLength(101);
+		expect(result.rows).toHaveLength(101);
+		expect(result.texts).toHaveLength(101);
+		expect(positions.rows).toHaveLength(101);
+		expect(positions.texts).toHaveLength(101);
 	});
 
 	it('ignores appending to non-existent entry', () => {
