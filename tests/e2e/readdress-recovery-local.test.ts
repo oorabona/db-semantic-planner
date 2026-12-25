@@ -1868,8 +1868,7 @@ describe('dbsp apply with a declared re-address (#1793)', {
 				outcome: 'partially-applied',
 				apply: {
 					result: {
-						detail:
-							'ownership is unknown; catalogue identity is differs; operator acceptance is absent',
+						detail: 'operator acceptance is absent',
 						completedStepKeys: ['generator:0'],
 						notStartedStepKeys: ['generator:1'],
 					},

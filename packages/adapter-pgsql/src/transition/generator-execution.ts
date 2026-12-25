@@ -65,6 +65,7 @@ import {
 	beginPgOutcome,
 	commitPgOutcome,
 	executePgAdmittedOperation,
+	objectLabel,
 	PgCommitAcknowledgementAmbiguousError,
 	type PgLockedRun,
 	type PgOutcomeCheckpointObserver,
@@ -336,7 +337,7 @@ function withheldDestructiveAuthorityFromReason(
 ): string | undefined {
 	if (
 		reason.includes('operator acceptance') ||
-		reason.includes('destructive approval outside its scope or trust root')
+		reason.includes('destructive approval outside its trust root')
 	)
 		return 'destructive operator acceptance authority';
 	if (reason.includes('ledger lineage'))
@@ -652,13 +653,6 @@ async function removalContainment(
 	});
 }
 
-function quotedName(...parts: readonly (string | undefined)[]): string {
-	return parts
-		.filter((part): part is string => part !== undefined)
-		.map((part) => `"${part.replaceAll('"', '""')}"`)
-		.join('.');
-}
-
 /**
  * A refusal of an object dbsp cannot show it manages: name it and say why. The
  * change is left to a migration written and reviewed by hand, since a bare
@@ -669,12 +663,7 @@ function unownedObjectDetail(
 	removal: boolean,
 	reasons: readonly string[],
 ): string {
-	const parent = address.parent;
-	const object =
-		parent === undefined
-			? `${address.kind} ${quotedName(address.schema, address.name)}`
-			: `${address.kind} ${quotedName(address.name)} of ${parent.kind} ${quotedName(parent.schema, parent.name)}`;
-	return `${object} cannot be ${removal ? 'removed' : 'changed'}: dbsp cannot show that it manages it (${reasons.join('; ')}). Write and review a migration for it by hand`;
+	return `${objectLabel(address)} cannot be ${removal ? 'removed' : 'changed'}: dbsp cannot show that it manages it (${reasons.join('; ')}). Write and review a migration for it by hand`;
 }
 
 /**
@@ -1379,6 +1368,7 @@ async function executeGeneratorPlanSteps(
 					recomputedPlanDigest: input.planDigest,
 					operation: {
 						kind: 'single-outcome',
+						requireDestructiveApproval: true,
 						request: {
 							plan: {
 								claimId,
