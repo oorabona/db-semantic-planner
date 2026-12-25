@@ -405,8 +405,8 @@ In these cases dbsp does not know the column of the list, and the values stay as
 - a list inside an expression, such as `coalesce()` or `case`;
 - a set operation where another branch has `null`, another type or an ordinary column at that position;
 - a list read by a scalar subquery;
-- a list of lists: a relation column whose own value is already a list;
-- a relation column that comes from a binding or a `with` query named like a table, also with `flat`.
+- a list whose values come from a binding or a `with` query named like the table of the relation, and a list of lists made that way;
+- a list that such a binding holds, read with `flat`.
 
 The `js` option of the column does not change these values, and NQL has no such option on an output. Select the list itself, in its own output, to get its exact values.
 

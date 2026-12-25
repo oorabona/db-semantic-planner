@@ -860,6 +860,11 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 			[rounded, rounded],
 		],
 		[
+			'a relation whose table is a binding',
+			'sales | select id, amount, shopId | bind sales\ns | select id, sales.amount as v',
+			[rounded, [2, 3]],
+		],
+		[
 			'a list of lists',
 			'l | select id, v as amount, id as shopId | bind sales\ns | select id, sales.amount as v',
 			[[rounded], [[2, 3]]],
