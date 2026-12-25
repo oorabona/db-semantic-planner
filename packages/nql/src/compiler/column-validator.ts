@@ -655,7 +655,37 @@ export class ColumnValidator {
 		sourceTable: string,
 		segments: readonly string[],
 	): DeclaredRelationPathResult<ColumnValidatorRelation> {
-		return resolveDeclaredRelationPath(this.schema, sourceTable, segments);
+		const path = resolveDeclaredRelationPath(
+			this.schema,
+			sourceTable,
+			segments,
+		);
+		if (!path.ok) return path;
+		let table = sourceTable;
+		const relations = path.relations.map((relation) => {
+			const from = table;
+			table = relation.target;
+			return this.withDeclaredKeys(relation, from);
+		});
+		return { ...path, relations };
+	}
+
+	/** A relation that names no key reads the primary key that its table declares. */
+	private withDeclaredKeys(
+		relation: ColumnValidatorRelation,
+		sourceTable: string,
+	): ColumnValidatorRelation {
+		if (relation.recursive !== undefined) return relation;
+		const sourceKey =
+			relation.type === 'belongsTo'
+				? relation.sourceKey
+				: (relation.sourceKey ?? this.schema.getTable(sourceTable)?.primaryKey);
+		const targetKey =
+			relation.type === 'belongsTo' || relation.type === 'belongsToMany'
+				? (relation.targetKey ??
+					this.schema.getTable(relation.target)?.primaryKey)
+				: relation.targetKey;
+		return { ...relation, sourceKey, targetKey };
 	}
 
 	/** The table a relation path ends at; `written` is the caller's construct. */
