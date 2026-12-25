@@ -1339,7 +1339,7 @@ export {
 	lead,
 	rank,
 	rowNumber,
-	WindowBuilder,
+	type WindowBuilder,
 	wAvg,
 	wCount,
 	wMax,

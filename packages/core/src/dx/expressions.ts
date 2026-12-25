@@ -269,7 +269,7 @@ export const PREDICATE_REF_DISCRIMINATOR = 'dbsp.predicate.v1' as const;
  * `ExpressionRef`; the WHERE form is derived when a builder consumes it.
  * @internal
  */
-class ExpressionPredicateRef extends ExpressionRef {
+class ExpressionPredicate extends ExpressionRef {
 	declare readonly [VALUE_ONLY]?: false;
 	declare readonly [PREDICATE_BRAND]: typeof PREDICATE_REF_DISCRIMINATOR;
 	declare readonly intent: StandaloneWhereExpressionIntent;
@@ -284,21 +284,21 @@ class ExpressionPredicateRef extends ExpressionRef {
 		alias: TAlias,
 		options?: ExpressionReadOptions,
 	): PredicateExpressionRef & AliasedExprColumn<TAlias> & SameUses<this> {
-		return new ExpressionPredicateRef(
+		return new ExpressionPredicate(
 			namedExpression(this.intent, alias, options),
 		) as never;
 	}
 }
 
 /** A scalar predicate created by `op()`, `boolFn()`, or `unsafeAsPredicate()`. */
-export type PredicateExpressionRef = ExpressionPredicateRef;
+export interface PredicateExpressionRef extends ExpressionPredicate {}
 
 /**
  * A composed predicate has no scalar-expression representation in this API.
  * Its canonical representation is the complete WHERE intent.
  * @internal
  */
-class WhereOnlyPredicateRef {
+class ComposedPredicate {
 	declare readonly [PREDICATE_BRAND]: typeof PREDICATE_REF_DISCRIMINATOR;
 
 	constructor(readonly intent: WhereIntent) {
@@ -312,9 +312,7 @@ class WhereOnlyPredicateRef {
 }
 
 /** A composed predicate that is accepted only in `.where()`. */
-export type WhereOnlyPredicate = WhereOnlyPredicateRef;
-/** The types only: a declaration names these classes, nothing outside builds them. */
-export type { ExpressionPredicateRef, WhereOnlyPredicateRef };
+export interface WhereOnlyPredicate extends ComposedPredicate {}
 
 /**
  * A value accepted by `.where()` as a predicate.
@@ -332,8 +330,7 @@ export type PredicateRef = PredicateExpressionRef | WhereOnlyPredicate;
  */
 export function isPredicateRef(value: unknown): value is PredicateRef {
 	return (
-		value instanceof ExpressionPredicateRef ||
-		value instanceof WhereOnlyPredicateRef
+		value instanceof ExpressionPredicate || value instanceof ComposedPredicate
 	);
 }
 
@@ -444,7 +441,7 @@ export function op<
 	operator: BinaryPredicateOperator,
 	left: L,
 	right: R,
-): ExpressionPredicateRef & LeafUses<L | R>;
+): PredicateExpressionRef & LeafUses<L | R>;
 
 /** Any non-predicate operator remains an ordinary expression. */
 export function op<
@@ -460,7 +457,7 @@ export function op<
 export function op(
 	operator: string,
 	...operands: unknown[]
-): ExpressionRef | WhereOnlyPredicateRef {
+): ExpressionRef | WhereOnlyPredicate {
 	const [left, right] = operands;
 	if (!operator || !OPERATOR_PATTERN.test(operator)) {
 		throw new Error(`Invalid operator: ${operator}`);
@@ -473,7 +470,7 @@ export function op(
 		if (!isPredicateRef(left) || !isPredicateRef(right)) {
 			throw new Error(`${operator} requires predicate operands`);
 		}
-		return new WhereOnlyPredicateRef({
+		return new ComposedPredicate({
 			kind: operator === 'AND' ? 'and' : 'or',
 			conditions: [predicateWhereIntent(left), predicateWhereIntent(right)],
 		});
@@ -486,7 +483,7 @@ export function op(
 		if (!isPredicateRef(left)) {
 			throw new Error('NOT requires a predicate operand');
 		}
-		return new WhereOnlyPredicateRef({
+		return new ComposedPredicate({
 			kind: 'not',
 			condition: predicateWhereIntent(left),
 		});
@@ -504,7 +501,7 @@ export function op(
 	} satisfies CustomOpExpressionIntent;
 
 	if (isPredicateOperator(operator)) {
-		return new ExpressionPredicateRef(intent);
+		return new ExpressionPredicate(intent);
 	}
 	return new ExpressionRef(intent);
 }
@@ -518,14 +515,14 @@ export function op(
 export function unsafeAsPredicate<L extends ExpressionRef>(
 	expr: L,
 ): PredicateExpressionRef & SameUses<L> {
-	if (expr instanceof ExpressionPredicateRef) return expr;
+	if (expr instanceof ExpressionPredicate) return expr;
 	if (!isStandaloneWhereExpressionIntent(expr.intent)) {
 		throw new InvalidOperationError(
 			'unsafeAsPredicate',
 			`unsupported standalone WHERE expression kind '${expr.intent.kind}'`,
 		);
 	}
-	return new ExpressionPredicateRef(expr.intent);
+	return new ExpressionPredicate(expr.intent);
 }
 
 function isStandaloneWhereExpressionIntent(
@@ -691,7 +688,7 @@ export function boolFn<const A extends readonly (ExprInput | DistinctField)[]>(
 	name: string,
 	...args: A
 ): PredicateExpressionRef & LeafUses<A[number]> {
-	return new ExpressionPredicateRef(customFnIntent('boolFn', name, args));
+	return new ExpressionPredicate(customFnIntent('boolFn', name, args));
 }
 
 /**

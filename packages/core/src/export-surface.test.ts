@@ -78,7 +78,6 @@ const inferredTypes = [
 	'BareOf',
 	'BodyOf',
 	'ColumnRefBase',
-	'ExpressionPredicateRef',
 	'InferDB',
 	'InferDBInput',
 	'LeafBare',
@@ -109,7 +108,7 @@ const inferredTypes = [
 	'WhereExpressionIntent',
 	'WhereNotExistsIntent',
 	'WhereNotExistsSubqueryIntent',
-	'WhereOnlyPredicateRef',
+	'WhereOnlyPredicate',
 	'WhereRelationFilterIntent',
 	'WindowBuilder',
 ];
@@ -235,7 +234,10 @@ const internalRuntime = [
 ];
 
 // Read the built declaration target from the package exports map, never src/index.ts.
-function declarations(subpath: '.' | './internal') {
+function declarations(
+	subpath: '.' | './internal',
+	kind: 'every' | 'value' = 'every',
+) {
 	const file = fileURLToPath(
 		new URL('../' + manifest.exports[subpath].types, import.meta.url),
 	);
@@ -250,8 +252,18 @@ function declarations(subpath: '.' | './internal') {
 	const checker = program.getTypeChecker();
 	const symbol = checker.getSymbolAtLocation(source);
 	if (!symbol) throw new Error('No module symbol: ' + file);
+	const isValue = (entry: ts.Symbol) => {
+		const target =
+			entry.flags & ts.SymbolFlags.Alias
+				? checker.getAliasedSymbol(entry)
+				: entry;
+		return (target.flags & ts.SymbolFlags.Value) !== 0;
+	};
 	return sorted(
-		checker.getExportsOfModule(symbol).map((symbol) => symbol.name),
+		checker
+			.getExportsOfModule(symbol)
+			.filter((entry) => kind === 'every' || isValue(entry))
+			.map((entry) => entry.name),
 	);
 }
 
@@ -261,6 +273,14 @@ describe('built package export surface (#860)', () => {
 	});
 	it('internal declaration exports follow the exact union', () => {
 		expect(declarations('./internal')).toEqual(sorted(internalNames));
+	});
+	it('declares as a value only what the module exports', async () => {
+		const root = await import('@dbsp/core');
+		const internal = await import('@dbsp/core/internal');
+		expect(declarations('.', 'value')).toEqual(Object.keys(root).sort());
+		expect(declarations('./internal', 'value')).toEqual(
+			Object.keys(internal).sort(),
+		);
 	});
 	it('root runtime exports follow the same subtraction', async () => {
 		const entry = await import('@dbsp/core');

@@ -393,10 +393,7 @@ export type {
 	SameUses,
 	Uses,
 } from './dx/column-names.js';
-export type {
-	ExpressionPredicateRef,
-	WhereOnlyPredicateRef,
-} from './dx/expressions.js';
+export type { WhereOnlyPredicate } from './dx/expressions.js';
 export type { NamedAnd, NamedComparison, NamedOr } from './dx/filters.js';
 export type { NqlRawFragment } from './dx/nql.js';
 export type {

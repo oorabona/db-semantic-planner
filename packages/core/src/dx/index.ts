@@ -142,7 +142,7 @@ export {
 	type SqlRawExpression,
 	some,
 	sql,
-	WindowBuilder,
+	type WindowBuilder,
 	wAvg,
 	wCount,
 	wMax,
