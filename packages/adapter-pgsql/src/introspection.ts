@@ -1137,8 +1137,7 @@ async function queryAllCatalogs(
 				 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
 				 JOIN pg_catalog.pg_attribute att ON att.attrelid = k.conrelid AND att.attnum = k.conkey[1]
 				 WHERE (k.contype = 'p' OR (k.contype = 'u' AND pg_catalog.array_length(k.conkey, 1) = 1))
-				   AND ns.nspname = $1
-				 ORDER BY rel.relname, k.conname`,
+				   AND ns.nspname = $1`,
 				[schema],
 			),
 		() =>
@@ -1717,9 +1716,12 @@ function buildIndexMap(rows: RawIndex[]): Map<string, IndexIR[]> {
 	return result;
 }
 
-/** The keys with options. */
+/** The keys with options, in the order of their names. */
 function buildKeyOptions(rows: RawUniqueColumn[]): PgObservedKeyOptions[] {
-	return rows.flatMap((row) =>
+	const byName = [...rows].sort((left, right) =>
+		left.constraint_name < right.constraint_name ? -1 : 1,
+	);
+	return byName.flatMap((row) =>
 		row.options
 			? [
 					{

@@ -2281,7 +2281,8 @@ function compareKeyOptions(
 		others: readonly PgObservedKeyOptions[],
 		sentence: (key: string) => string,
 	) => {
-		// One key accounts for one key: that of its name first, then a renamed one.
+		// The options of a column compare as a set, one key for one key. The name only
+		// decides which of several equal keys is left.
 		const free = new Set(others);
 		const take = (key: PgObservedKeyOptions, sameName: boolean) => {
 			for (const other of free) {
