@@ -113,12 +113,8 @@ const intentSourceExports = [
 	'mutationSources',
 	'querySources',
 ];
-// The tables a nested condition can name, for the readers of an intent (#1874).
-const predicateScopeExports = [
-	'namedRow',
-	'predicateFieldPath',
-	'predicateScopes',
-];
+// The row a name of a nested condition is read from (#1874).
+const predicateScopeExports = ['namedRow'];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
 // Readers of include decisions find their resolved include node (#891 step 5).

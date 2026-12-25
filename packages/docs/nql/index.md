@@ -2008,7 +2008,7 @@ Constraints to rely on:
 - Bound mutation rows are materialized for later statements as standard SQL CTEs: runtime rows use `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false UNION ALL VALUES (...)`, while compile-only empty bindings use only the typed `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.
 - Where-less NQL `update` and `delete` fail unless the compiler is explicitly configured with `allowUnfilteredMutations`.
 - A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows. A binding with the name of a table is also referenced by each relation to that table: after `posts | … | bind posts`, `authors | where some(posts, …)` reads the binding. This holds wherever NQL accepts a relation, in a query or in a write.
-- The rows that a bound mutation returns follow the same rule. After `update posts … | select id, authorId | bind posts`, a relation to `posts` reads the returned rows only. To read the whole table, give the binding a name that no table has.
+- The rows that a bound mutation returns follow the same rule. After `update posts … | select id, authorId | bind posts`, a relation to `posts` reads the returned rows only, without the default filter of the table. To read the whole table, give the binding a name that no table has.
 
 #### Snapshot semantics across an intervening mutation
 

@@ -424,15 +424,15 @@ const cases = [
 	},
 	{
 		behavior:
-			'filters a relation read whose target table names a binding the final statement does not emit',
+			'reads the rows a write returned as the relation target, unfiltered',
 		query:
 			"update users set name = 'x' where id = 1 | select id, name | bind users\nposts | select id, authorId | bind p\np | select *, author.*",
 		filtered: {
-			sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId" AND __t__."deletedAt" IS NULL), \'[]\'::json) AS author_json FROM p',
+			sql: 'WITH users(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.id, NULL)) AS oid), __t__.id) AS text), \'name\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.name, NULL)) AS oid), __t__.name) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p',
 			params: [],
 		},
 		unfiltered: {
-			sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', CAST(ROW(CAST(pg_typeof(COALESCE(__t__."deletedAt", NULL)) AS oid), __t__."deletedAt") AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId"), \'[]\'::json) AS author_json FROM p',
+			sql: "WITH users(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.id, NULL)) AS oid), __t__.id) AS text), 'name', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.name, NULL)) AS oid), __t__.name) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
 			params: [],
 		},
 	},
@@ -625,7 +625,7 @@ p | select id, author.name`.dump();
 			{ sql: 'SELECT posts.* FROM posts', params: [] },
 		]);
 	});
-	it('plans the include filter of a relation whose target table names a binding the final statement does not emit', () => {
+	it('plans no include filter for a relation to the rows a write returned', () => {
 		const program = nqlRaw(
 			"update users set name = 'x' where id = 1 | select id, name | bind users\nposts | select id, authorId | bind p\np | select *, author.*",
 		);
@@ -633,22 +633,7 @@ p | select id, author.name`.dump();
 			orm.nql`${program}`
 				.plan()
 				.execution?.includes?.map((include) => include.defaultFilter);
-		expect(filters(make())).toEqual([
-			{
-				kind: 'null',
-				left: {
-					kind: 'column',
-					range: {
-						id: 'r1',
-						table: 'users',
-						alias: '__t__',
-						source: 'declared',
-					},
-					column: 'deletedAt',
-				},
-				operator: 'isNull',
-			},
-		]);
+		expect(filters(make())).toEqual([undefined]);
 		expect(
 			filters(make().withoutDefaultFilters() as ReturnType<typeof make>),
 		).toEqual([undefined]);
