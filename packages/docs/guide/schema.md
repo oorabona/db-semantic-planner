@@ -318,10 +318,10 @@ What is refused is to create the primary key or the column's constraint while an
 `generateDDL()` refuses it. A comparison refuses it when it creates the table, adds the primary key or makes the column
 unique, also when the other object exists already. Rename the declared one. A new column is not refused: PostgreSQL gives
 its constraint a free name. If that name is the one of an object that the migration creates later, PostgreSQL refuses that
-object: add the two in two migrations, the declared object first.
+object. Give the declared object another name, or, when it does not use the new column, add it in a first migration.
 
 `.onConflictConstraint()` finds a declared constraint by its name. It does not accept a computed name that two constraints
-of the table can have: use the columns.
+of the table have in the schema: use the columns.
 
 A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
 that names both sides and plans nothing:

@@ -60,7 +60,9 @@ real one can differ, and another object can have the predicted name (#1881). A c
 model, and refused by what creates the constraint: DDL generation, and a comparison that creates its table, adds the
 primary key or makes the column unique. An added `UNIQUE` column is not refused: PostgreSQL chooses a name that is free at
 that statement, and dbsp does not predict it. The inventory has no predicted name that another constraint of the table
-has, as written or in the database: such a name could lead `ON CONFLICT` to that constraint.
+has in the model, before or after `dbCasing`: such a name could lead `ON CONFLICT` to that constraint. The model does
+not say the real name of a `UNIQUE` constraint of one column, so such a constraint can still have the name predicted for
+another column (#2077).
 
 `@dbsp/types` owns the dialect-neutral part: an immutable logical-address-to-physical-name inventory and the
 generic duplicate rule (tables per schema, columns per table). The adapter uses the inventory while it builds

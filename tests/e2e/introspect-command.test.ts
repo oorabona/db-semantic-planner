@@ -3437,10 +3437,10 @@ void dbSchema.tables.parents.child;
 					const { model } = create('', options);
 					const [add, second, ...rest] = await compare(db, model, 'snake_case');
 					expect(rest).toEqual([]);
+					expect(add).toContain('ADD COLUMN "area_code" INTEGER UNIQUE');
+					expect(second).toContain(`"${column}"`);
 					await db.pool.query(add!);
-					await expect(db.pool.query(second!)).rejects.toThrow(
-						'already exists',
-					);
+					await expect(db.pool.query(second!)).rejects.toThrow(`"${column}"`);
 				}
 				for (const existing of [
 					`, CONSTRAINT ${column} CHECK (area > 0)`,
@@ -3475,12 +3475,51 @@ void dbSchema.tables.parents.child;
 				).toEqual([]);
 			});
 
+			it('says when a child table has a CHECK of the name with another rule', async () => {
+				const elsewhere = await emptySchema();
+				const db = await database(
+					`CREATE TABLE $S."Employees" (area integer);
+					CREATE TABLE "${elsewhere}".child (CONSTRAINT "Positive" CHECK (area > 5)) INHERITS ($S."Employees");
+					CREATE TABLE $S.employees (area integer CONSTRAINT "Positive" CHECK (area > 0));`,
+					'preserve',
+				);
+				const { pool, source } = db;
+				const { model } = schema(
+					{
+						Employees: { area: { type: 'integer', nullable: true } },
+						employees: { area: { type: 'integer', nullable: true } },
+					},
+					{
+						employees: {
+							checkConstraints: [{ name: 'Positive', expression: 'area > 0' }],
+						},
+						Employees: {
+							checkConstraints: [{ name: 'Positive', expression: 'area > 0' }],
+						},
+					},
+				);
+				const statements = await compare(db, model, 'preserve');
+				expect(statements).toHaveLength(1);
+				const [statement] = statements;
+				await expect(pool.query(statement!)).rejects.toMatchObject({
+					code: '42710',
+				});
+				await pool.query(
+					`ALTER TABLE "${elsewhere}".child DROP CONSTRAINT "Positive"`,
+				);
+				await pool.query(statement!);
+				await pool.query(statement!);
+				expect(await compare(db, model, 'preserve')).toEqual([]);
+			});
+
 			it('takes no computed name in ON CONFLICT that two constraints of the table can have', async () => {
 				const long = 'c'.repeat(50);
 				const { pool, source, read, connect } = await database(
 					`CREATE TABLE $S.employees (id integer CONSTRAINT pk_employees PRIMARY KEY, ${long}_aaaaaaa1 integer UNIQUE, ${long}_aaaaaaa2 integer UNIQUE, note text);
 					CREATE TABLE $S.badges (id integer PRIMARY KEY, area_code integer UNIQUE, note text);
 					CREATE TABLE $S.badges_area (id integer PRIMARY KEY, code integer UNIQUE);
+					CREATE TABLE $S.tags (id integer PRIMARY KEY, area_code integer UNIQUE, note text);
+					CREATE TABLE $S.tags_area (id integer PRIMARY KEY, code integer CONSTRAINT c_uq UNIQUE, CONSTRAINT tags_area_code_key CHECK (code > 0));
 					INSERT INTO $S.employees VALUES (1, 10, 20, 'a'), (2, 11, 21, 'b');`,
 					'preserve',
 				);
@@ -3546,6 +3585,25 @@ void dbSchema.tables.parents.child;
 						.doNothing()
 						.execute(),
 				).rejects.toThrow('does not exist');
+				// The CHECK of another table changes nothing. On its own table the name is the one of the CHECK.
+				await pool.query(`INSERT INTO "${source}".tags VALUES (1, 10, 'a');`);
+				await orm
+					.upsert('tags')
+					.values([{ id: 2, area_code: 10, note: 'b' }] as never)
+					.onConflictConstraint('tags_area_code_key')
+					.doUpdate({ note: 'b' })
+					.execute();
+				expect(
+					(await pool.query(`SELECT * FROM "${source}".tags`)).rows,
+				).toEqual([{ id: 1, area_code: 10, note: 'b' }]);
+				await expect(
+					orm
+						.upsert('tags_area')
+						.values([{ id: 1, code: 1 }] as never)
+						.onConflictConstraint('tags_area_code_key')
+						.doNothing()
+						.execute(),
+				).rejects.toThrow('has no associated index');
 			});
 
 			it('migrates a database that has both names, and creates no table that needs both', async () => {
