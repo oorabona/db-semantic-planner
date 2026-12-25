@@ -198,18 +198,19 @@ CSV file:
 
 Both use `COPY`, with the CSV format of PostgreSQL, in UTF-8. An empty cell is `NULL`, and `""` is
 an empty text. `.load` can read back what `.dump` wrote, into a table with the same columns, except
-a table with a generated column. PostgreSQL writes some types by the settings of the session, such
+a table without columns or with a generated column. PostgreSQL writes some types by the settings of the session, such
 as `DateStyle`, `extra_float_digits` and `lc_monetary`: keep the same settings for both commands,
 with the default `extra_float_digits`.
 
-`.load` reads the names of the columns in the first line. The file may leave columns out or have
+`.load` reads the names of the columns in the header of the file. The file may leave columns out or have
 another order. PostgreSQL refuses a name that the table does not have. If it refuses a row, `.load`
 inserts none.
 
 `.load --detect` guesses the format of a file instead: its separator, its quote character, and
 whether it has a header. Use it for a file of another tool, for example with `;` between the cells.
 It also inserts the rows without `COPY`, which refuses most views, and a table when its row-level
-security applies to you.
+security applies to you. `COPY` runs the triggers of a table, but not its `ON INSERT` rules: use
+`--detect` for a table that has such a rule.
 
 ```text
 .load --detect employees export.csv

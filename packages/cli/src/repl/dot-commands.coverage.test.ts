@@ -14,6 +14,7 @@
 import {
 	existsSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -594,9 +595,15 @@ describe('processDotCommand — coverage', () => {
 				'COPY users, line 2',
 				'duplicate key value violates unique constraint "users_pkey" (COPY users, line 2)',
 			],
+			[
+				'22P02',
+				'invalid input syntax for type integer: "x"',
+				'COPY users, line 3, column id: "x"',
+				'invalid input syntax for type integer: "x" (COPY users, line 3, column id). For a file of another tool, or a view or a table that COPY refuses, use .load --detect',
+			],
 			[undefined, 'connection timeout', undefined, 'connection timeout'],
 		])(
-			'reports the error %s with its line, without the text of the file',
+			'reports the error %s with its line, without the line itself',
 			async (code, message, where, error) => {
 				const csvFile = join(testDir, 'refused.csv');
 				writeFileSync(csvFile, 'email,id\nsecret\n');
@@ -635,6 +642,13 @@ describe('processDotCommand — coverage', () => {
 			expect(await load(emptyFile)).toEqual({
 				output: '⚠️ CSV file is empty — no rows to import',
 			});
+			const badFile = join(testDir, 'bad-header.csv');
+			writeFileSync(badFile, '"id"x,email\n1,a\n');
+			const bad = await load(badFile);
+			expect(bad.success).toBe(false);
+			expect(bad.dbSuccess).toBeUndefined();
+			expect(bad.error).toMatch(/use \.load --detect$/);
+
 			const error = 'EISDIR: illegal operation on a directory, read';
 			expect(await load(testDir)).toEqual({
 				output: `❌ Load failed: ${error}`,
@@ -879,11 +893,19 @@ describe('processDotCommand — coverage', () => {
 			expect(readFileSync(outFile, 'utf8')).toBe('id,name\n1,Zoé\n');
 		});
 
-		it('returns the error of COPY', async () => {
+		it('keeps an earlier file when COPY fails after some rows', async () => {
 			const outFile = join(testDir, 'dump-throw.csv');
+			writeFileSync(outFile, 'earlier\n');
+			const temporary = join(testDir, 'temporary');
+			mkdirSync(temporary);
+			vi.stubEnv('TMPDIR', temporary);
 			const state = createState({
 				dbConnection: createMockDbConnection({
-					copyTo: vi.fn().mockRejectedValue(new Error('connection timeout')),
+					copyTo: async (_sql, write) => {
+						await write(Buffer.from('id\n1\n'));
+						expect(readdirSync(temporary)).toHaveLength(1);
+						throw new Error('connection timeout');
+					},
 				}),
 			});
 
@@ -892,6 +914,7 @@ describe('processDotCommand — coverage', () => {
 				mockSchema,
 				state,
 			);
+			vi.unstubAllEnvs();
 
 			expect(result).toEqual({
 				output: '❌ Dump failed: connection timeout',
@@ -899,7 +922,8 @@ describe('processDotCommand — coverage', () => {
 				dbSuccess: false,
 				error: 'connection timeout',
 			});
-			expect(existsSync(outFile)).toBe(false);
+			expect(readFileSync(outFile, 'utf8')).toBe('earlier\n');
+			expect(readdirSync(temporary)).toEqual([]);
 		});
 	});
 

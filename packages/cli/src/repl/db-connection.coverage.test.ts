@@ -65,6 +65,18 @@ describe('createDbConnection', () => {
 			expect(mockRelease).toHaveBeenCalledTimes(1);
 		});
 
+		it('fails when PostgreSQL refuses the command after the output', async () => {
+			answer((output) => {
+				output.emit('error', new Error('duplicate key value'));
+			});
+			const connection = await createDbConnection('postgres://localhost/db');
+
+			await expect(
+				connection.copyTo('COPY t TO STDOUT', async () => {}),
+			).rejects.toThrow('duplicate key value');
+			expect(mockRelease).toHaveBeenCalledTimes(1);
+		});
+
 		it('fails when the connection is lost before the confirmation', async () => {
 			answer((output) => {
 				const lost = new Error('Connection terminated unexpectedly');

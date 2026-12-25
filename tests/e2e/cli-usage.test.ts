@@ -496,6 +496,49 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			);
 		}, 60_000);
 
+		it('follow what PostgreSQL does with the rows', async () => {
+			const { directory, run, read } = await prepare(
+				"employees: { id: 'integer', note: 'text' }, late: { id: 'integer' }",
+				`CREATE TABLE employees (id integer CHECK (id <> 150), note text);
+				 CREATE FUNCTION skip_ten() RETURNS trigger LANGUAGE plpgsql AS
+				   'BEGIN IF NEW.id <= 10 THEN RETURN NULL; END IF; RETURN NEW; END';
+				 CREATE TRIGGER skip_ten BEFORE INSERT ON employees FOR EACH ROW EXECUTE FUNCTION skip_ten();
+				 CREATE TABLE audit (id integer UNIQUE DEFERRABLE INITIALLY DEFERRED);
+				 CREATE FUNCTION log_read() RETURNS integer LANGUAGE sql VOLATILE
+				   BEGIN ATOMIC INSERT INTO audit VALUES (1), (1) RETURNING id; END;
+				 CREATE VIEW late AS SELECT log_read() AS id`,
+			);
+			const rows = (last: number) =>
+				`id,note\n${Array.from({ length: last }, (_, i) => `${i + 1},Zoé\n`).join('')}`;
+			await writeFile(join(directory, 'good.csv'), rows(110));
+			await writeFile(join(directory, 'bad.csv'), rows(150));
+			await writeFile(join(directory, 'late.csv'), 'earlier\n');
+
+			const loaded = await run([
+				'.load employees good.csv',
+				'.load --detect employees good.csv',
+			]);
+			expect(loaded.stdout.match(/Loaded 100 rows/g)).toHaveLength(2);
+			expect(
+				await read(
+					'SELECT count(*)::int, min(note), max(note) FROM $schema.employees',
+				),
+			).toEqual([[200, 'Zoé', 'Zoé']]);
+
+			const refused = await run(['.load --detect employees bad.csv']);
+			expect(refused.stdout + refused.stderr).toContain('row 101');
+
+			// PostgreSQL refuses this read when it commits, after the last row.
+			const late = await run(['.dump late late.csv']);
+			expect(late.status).toBe(1);
+			expect(late.stdout + late.stderr).toContain(
+				'duplicate key value violates unique constraint "audit_id_key"',
+			);
+			expect(await readFile(join(directory, 'late.csv'), 'utf8')).toBe(
+				'earlier\n',
+			);
+		}, 60_000);
+
 		it('leave a file that COPY refuses to .load --detect', async () => {
 			const { directory, run, read } = await prepare(
 				"employees: { id: 'integer', note: 'text' }, notes: { id: 'integer', note: 'text' }",
@@ -508,6 +551,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				'twice.csv': 'id,twice\n2,4\n',
 				'blank.csv': '\n42\n',
 				'other.csv': "id;note;extra\n3;'a';x\n\n4;;x\n",
+				'big.csv': 'id\n100\n',
 			};
 			for (const [name, content] of Object.entries(files))
 				await writeFile(join(directory, name), content);
@@ -531,9 +575,12 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				expect((await run(['.load employees ids.csv'])).status).toBe(0);
 				await refused(
 					['.load employees twice.csv'],
-					'column "twice" is a generated column',
+					'column "twice" is a generated column\n',
 				);
-				await refused(['.load employees blank.csv'], hint);
+				await refused(
+					['.load employees blank.csv'],
+					`zero-length delimited identifier at or near """"${hint}`,
+				);
 				await refused(
 					['.load notes ids.csv'],
 					`cannot copy to view "notes"${hint}`,
@@ -541,6 +588,10 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				await refused(
 					[`!SET ROLE ${role}`, '.load employees ids.csv'],
 					`COPY FROM not supported with row-level security${hint}`,
+				);
+				await refused(
+					[`!SET ROLE ${role}`, '.load --detect employees big.csv'],
+					'new row violates row-level security policy',
 				);
 				expect(await read('SELECT * FROM $schema.employees')).toEqual([
 					[1, 'none', 2],

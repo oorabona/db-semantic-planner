@@ -217,11 +217,15 @@ export async function createDbConnection(
 		copyTo: (sql, write) =>
 			runCopy(async (client) => {
 				const output = client.query(copyToStdout(sql));
+				let refusal: Error | undefined;
+				output.on('error', (error) => {
+					refusal = error;
+				});
 				for await (const chunk of output) await write(chunk);
 				// The output ends before PostgreSQL confirms the command and gives its
-				// number of rows. The next query waits for both, or fails.
-				output.on('error', () => {});
+				// number of rows, or refuses it. The next query waits for that.
 				await client.query('');
+				if (refusal) throw refusal;
 				return output.rowCount;
 			}),
 
