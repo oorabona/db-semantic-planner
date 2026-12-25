@@ -72,8 +72,8 @@ function exactJson(text: string): unknown {
 	try {
 		return JSON.parse(text, exact);
 	} catch (error) {
-		// Exact numbers cannot be read some 2200 levels deep, where the driver still
-		// reads the value.
+		// The exact reading of a deeply nested value can overflow the stack.
+		// The driver still reads the value then.
 		if (error instanceof RangeError) return JSON.parse(text);
 		throw error;
 	}

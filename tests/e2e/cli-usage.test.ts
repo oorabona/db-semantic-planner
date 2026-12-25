@@ -216,7 +216,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			CREATE TABLE ${quoteIdent(schema)}.departments (id integer PRIMARY KEY, attributes jsonb, opened date);
 			CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY, "departmentId" integer, amounts numeric[], department_json numeric[]);
 			INSERT INTO ${quoteIdent(schema)}.departments VALUES (1, '{"n":9007199254740993}', '2025-01-02');
-			INSERT INTO ${quoteIdent(schema)}.employees VALUES (7, 1, '{9007199254740993,1.50}');
+			INSERT INTO ${quoteIdent(schema)}.employees VALUES (7, 1, '{9007199254740993,1.50}', '{5}');
 		`);
 		await writeFile(
 			join(directory, 'dbsp.schema.ts'),
@@ -271,7 +271,7 @@ export default schema({
 			'"amounts":[9007199254740993,1.50],"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
 		);
 		expect(result.stdout).toContain(
-			'\nid,departmentId,amounts,department_json,department_json\n7,1,"[9007199254740993,1.50]",null,"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
+			'\nid,departmentId,amounts,department_json,department_json\n7,1,"[9007199254740993,1.50]",[5],"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
 		);
 	}, 60_000);
 

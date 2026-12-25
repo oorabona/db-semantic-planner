@@ -188,8 +188,8 @@ column to text to get the day that PostgreSQL holds. The CSV and table reports w
 
 The reports write a number inside a JSON value or a `numeric[]` with the digits that PostgreSQL sent,
 also when JavaScript cannot hold it, unless the value is nested thousands of levels deep.
-`db.value.equals` and the `rows` of `--format json` hold the number of JavaScript: a rounded one, and
-`null` in `rows` for one that is too large. The rest of such a value can change in a report: `NaN`
+In `db.value.equals` and the `rows` of `--format json`, such a number can be rounded, or `null` in
+`rows` when it is too large. The rest of such a value can change in a report: `NaN`
 can be `null`, a key written twice can have one value, and an array can lose its bounds. Cast the
 column to text to get exactly what PostgreSQL holds.
 
