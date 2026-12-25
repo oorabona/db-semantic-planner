@@ -433,7 +433,7 @@ WHERE employees.name LIKE $1
 
 ### IN (Value List)
 
-Check membership against a list of values. The values are bound as one array parameter, and each column in the list is compared on its own. Texts that name a period, such as `'2025-Q1'`, are the exception: each stands for its range of dates, and such a list can hold nothing else.
+Check membership against a list of values. The values are bound as one array parameter, an empty list has no parameter, and each column in the list is compared on its own. On a column that dbsp knows to be an array, each element is one parameter: see [queries](../guide/queries.md). Texts that name a period, such as `'2025-Q1'`, are the exception: each stands for its range of dates, and such a list can hold nothing else.
 
 ```nql
 employees | where departmentId in (1, 2, 3)

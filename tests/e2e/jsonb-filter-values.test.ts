@@ -4,6 +4,7 @@
  * bound for it is checked.
  */
 
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
 	any,
@@ -17,8 +18,10 @@ import {
 	fn,
 	gt,
 	inArray,
+	inSubquery,
 	isDistinctFrom,
 	literal,
+	max,
 	neq,
 	not,
 	op,
@@ -212,6 +215,223 @@ describe('#1916 filters on JSON columns', () => {
 		expect(await ids(eq('labels', ['a', 'b']))).toEqual([1]);
 		expect(await ids(eq('cells', [1, 2]))).toEqual([1]);
 		expect(await ids(eq('listed', [1, 2]))).toEqual([1]);
+	});
+
+	it('finds the arrays of a list on a PostgreSQL array column', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.docs (id, labels, cells) VALUES (30, '{c}', '{3}'), (31, '{}', '{}'), (32, '{a,NULL}', NULL)`,
+		);
+		try {
+			const scoped = await orm;
+			// Arrays of different lengths cannot be the rows of one array.
+			const lists = [['a', 'b'], ['c']];
+			for (const where of [
+				inArray('labels', lists),
+				any('labels', lists),
+				{ labels: { $in: lists } } as unknown as Where,
+			]) {
+				const { sql, params } = scoped.select('docs').where(where).dump();
+				expect(sql).toBe(
+					`SELECT docs.* FROM ${SCHEMA}.docs WHERE docs.labels IN ($1, $2)`,
+				);
+				expect(params).toEqual([['a', 'b'], ['c']]);
+				expect(await ids(where)).toEqual([1, 30]);
+			}
+			expect(await ids(not(inArray('labels', lists)))).toEqual([31, 32]);
+			expect(await ids(inArray('labels', [[]]))).toEqual([31]);
+			expect(await ids(inArray('labels', []))).toEqual([]);
+			expect(await ids(any('labels', []))).toEqual([]);
+			expect(await ids(inArray('labels', ['{a,b}']))).toEqual([1]);
+			for (const where of [
+				any('cells', [[1, 2], [3]]),
+				inArray('cells', [[1, 2], [3]]),
+			])
+				expect(await ids(where)).toEqual([1, 30]);
+			// The parameters of the list follow the one that comes before it.
+			const bound = scoped.nql`docs | select id, labels | bind d
+d | where id > ${0} and labels in (${['a', 'b']}, ${['c']}) | select id | order by id`;
+			const dumped = bound.dump();
+			expect(dumped.sql).toBe(
+				`WITH d AS (SELECT docs.id, docs.labels FROM ${SCHEMA}.docs) SELECT d.id FROM d WHERE d.id > $1 AND d.labels IN ($2, $3) ORDER BY d.id ASC`,
+			);
+			expect(dumped.params).toEqual([0, ['a', 'b'], ['c']]);
+			expect(await bound.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const whole = scoped.nql`docs | where labels = any(${lists}) | select id | order by id`;
+			expect(whole.dump().sql).toBe(
+				`SELECT docs.id FROM ${SCHEMA}.docs WHERE docs.labels IN ($1, $2) ORDER BY docs.id ASC`,
+			);
+			expect(await whole.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const one = scoped.nql`docs | where labels in (${[['a', 'b']]}) | select id`;
+			expect(one.dump().params).toEqual([['a', 'b']]);
+			expect(await one.all()).toEqual([{ id: 1 }]);
+
+			// A flat list has the text of two arrays, and 'a' is not one.
+			const flat = scoped.nql`docs | where labels in (${['a', 'b']}) | select id`;
+			expect(flat.dump().params).toEqual(['a', 'b']);
+			await expect(flat.all()).rejects.toMatchObject({ code: '22P02' });
+			// The rows of a binding before a write are read back with their types.
+			const stored = scoped.nql`docs | select id, labels | bind saved
+update docs set body = ${'1'} where id = ${-1} | select id | bind updated
+saved | where labels in (${lists}) | select id | order by id`;
+			expect(await stored.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const guarded = scoped.nql`docs | select id, labels | bind saved
+update docs set body = ${'1'} where id = ${-1} | select id | bind updated
+saved | where labels = ${['a', null]} | select id`;
+			expect(guarded.dump().sql).toBe(
+				"WITH saved(id, labels) AS (SELECT NULL::integer AS id, NULL::text[] AS labels WHERE false) SELECT saved.id FROM saved WHERE saved.labels = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
+			);
+
+			const negated = {
+				kind: 'in',
+				field: 'labels',
+				values: lists,
+				not: true,
+			} as unknown as Where;
+			expect(scoped.select('docs').where(negated).dump().sql).toBe(
+				`SELECT docs.* FROM ${SCHEMA}.docs WHERE docs.labels NOT IN ($1, $2)`,
+			);
+			expect(await ids(negated)).toEqual([31, 32]);
+			// Nothing is in an empty list, a NULL column included.
+			for (const none of [any('labels', []), inArray('labels', [])]) {
+				const { sql, params } = scoped.select('docs').where(none).dump();
+				expect(sql).toBe(`SELECT docs.* FROM ${SCHEMA}.docs WHERE false`);
+				expect(params).toEqual([]);
+				expect(await ids(not(none))).toEqual([1, 2, 3, 4, 5, 6, 7, 30, 31, 32]);
+			}
+			expect(await ids(any('labels', [['c'], null] as never))).toEqual([30]);
+			// A single param() is the whole list, here of arrays written as text.
+			const texts = [param(['{a,b}', '{c}'])];
+			for (const where of [
+				inArray('labels', texts as never),
+				{ labels: { $in: texts } } as unknown as Where,
+			]) {
+				const query = scoped.select('docs').where(where);
+				expect(query.dump().params).toEqual(['{a,b}', '{c}']);
+				expect(await ids(where)).toEqual([1, 30]);
+			}
+			// With a NULL in the list, an array that no element equals is neither
+			// in the list nor out of it.
+			expect(await ids(not(any('labels', [['c'], null] as never)))).toEqual([]);
+			expect(await ids(not(inArray('labels', [['c'], null] as never)))).toEqual(
+				[],
+			);
+			expect(await ids(inArray('labels', [['c'], null] as never))).toEqual([
+				30,
+			]);
+
+			const withNull = scoped
+				.select('docs')
+				.where(inArray('labels', [['a', null], ['c']]))
+				.dump();
+			expect(withNull.params).toEqual([['a', null], ['c']]);
+			expect(withNull.sql).toBe(
+				`SELECT docs.* FROM ${SCHEMA}.docs WHERE docs.labels IN (CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('in list: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END, $2)`,
+			);
+			expect(await ids(inArray('labels', [['a', null], ['c']]))).toEqual([
+				30, 32,
+			]);
+			expect(
+				scoped
+					.select('docs')
+					.where(any('labels', [['a', null], ['c']]))
+					.dump(),
+			).toMatchObject({ sql: withNull.sql, params: withNull.params });
+
+			// The schema that builds a nested query says that its column is an array.
+			const other = createOrm({
+				schema: schema({
+					docs: { id: { type: 'integer', primaryKey: true }, labels: 'text' },
+				}),
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			for (const list of [inArray('labels', lists), any('labels', lists)]) {
+				const nested = other
+					.select('docs')
+					.columns(['id'])
+					.where(
+						inSubquery('id', scoped.select('docs').columns(['id']).where(list)),
+					)
+					.orderBy('id');
+				expect(nested.dump().params).toEqual(lists);
+				expect(await nested.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			}
+
+			const catalog = createOrm({
+				schema: schema({
+					docs: {
+						id: { type: 'integer', primaryKey: true },
+						labels: { type: 'text', dbType: 'pg_catalog._text' },
+					},
+				}),
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			expect(
+				await catalog
+					.select('docs')
+					.columns(['id'])
+					.where(inArray('labels', lists as never))
+					.orderBy('id')
+					.all(),
+			).toEqual([{ id: 1 }, { id: 30 }]);
+			const computed = scoped
+				.withCte('c')
+				.as(
+					scoped
+						.select('docs')
+						.columns(['id', cast(ref('labels'), 'text[]').as('v')]),
+				)
+				.query((cte) =>
+					cte
+						.select('c')
+						.columns(['id'])
+						.where(inArray('v', lists))
+						.orderBy('id'),
+				);
+			expect(await computed.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const highest = scoped
+				.select('docs')
+				.columns([max('labels').as('top')])
+				.having(any('top', [['z'], ['c']]));
+			expect(highest.dump().sql).toBe(
+				`SELECT max(docs.labels) AS top FROM ${SCHEMA}.docs HAVING max(docs.labels) IN ($1, $2)`,
+			);
+			expect(await highest.all()).toEqual([{ top: ['c'] }]);
+
+			// Every parameter is checked, not only the first one.
+			const client = await pool.connect();
+			try {
+				await client.query('BEGIN');
+				await client.query('SET LOCAL array_nulls = off');
+				const off = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				}).withSchema(SCHEMA);
+				await expect(
+					off
+						.select('docs')
+						.where(inArray('labels', [['z'], ['a', null]]))
+						.all(),
+				).rejects.toMatchObject({
+					code: '22P02',
+					message:
+						'invalid input syntax for type integer: "in list: SQL NULL cells were bound as text; array_nulls must be on; array length 2"',
+				});
+			} finally {
+				await client.query('ROLLBACK');
+				client.release();
+			}
+
+			// The FILTER of an aggregate that is not compiled binds no parameter.
+			const top = scoped
+				.select('docs')
+				.columns([max('labels').filter(eq('id', 1)).as('top')])
+				.having(any('top', []));
+			expect(top.dump().params).toEqual([1]);
+			expect(await top.all()).toEqual([]);
+		} finally {
+			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id IN (30, 31, 32)`);
+		}
 	});
 
 	it('publishes the document that it binds', async () => {
