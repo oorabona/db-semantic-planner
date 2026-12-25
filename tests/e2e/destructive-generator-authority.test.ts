@@ -824,7 +824,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		const nullable = tree.map((sql) => sql.replace(' NOT NULL', ''));
 		const undecidable = (detail = '') => ({
 			outcome: 'destructive-authority-refused',
-			detail: `containment closure is undecidable${detail}; destructive closure changed under lock; replan required`,
+			detail: `containment closure is undecidable${detail}`,
 			refusal: { withheldAuthority: 'destructive containment authority' },
 		});
 
@@ -962,7 +962,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: {
 					...undecidable(),
 					detail: expect.stringMatching(
-						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for \d+; destructive closure changed under lock; replan required$/,
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for \d+$/,
 					),
 				},
 				read: "SELECT to_regclass('$S.a') IS NOT NULL AS a, to_regclass('$S.b') IS NOT NULL AS b",

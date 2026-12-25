@@ -545,6 +545,19 @@ function unownedObjectDetail(
 	return `${object} cannot be ${removal ? 'removed' : 'changed'}: dbsp cannot show that it manages it (${reasons.join('; ')}). Write and review a migration for it by hand`;
 }
 
+/** Whether the closure read under the lock differs from the one read before it. */
+function closureMoved(
+	before: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+	locked: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+): boolean {
+	if (
+		before?.kind === 'all-contained-or-managed' &&
+		locked?.kind === 'all-contained-or-managed'
+	)
+		return before.closureDigest !== locked.closureDigest;
+	return !isDeepStrictEqual(before, locked);
+}
+
 /**
  * Executes the in-memory, just-presented generator material.  It never reads
  * a generator run back by id: that persisted row remains review-only.
@@ -1750,7 +1763,10 @@ export async function executeGeneratorPlan(input: {
 								lockedAuthority.containment.closureDigest ||
 							attachedPartition !== undefined)
 					) {
-						destructiveClosureReplanRequired = true;
+						// A new plan reads the same closure again unless it moved.
+						destructiveClosureReplanRequired =
+							attachedPartition !== undefined ||
+							closureMoved(containment, lockedAuthority.containment);
 						const decision = decideDestructiveDecision(
 							{ kind: 'removal', address },
 							{ ...lockedAuthority.evidence, containment: 'undecidable' },
