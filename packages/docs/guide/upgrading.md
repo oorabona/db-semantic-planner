@@ -1317,8 +1317,11 @@ Copy each one into the second argument of `schema()`, under the name of its tabl
 
 An extension is declared with its schema: `{ name: 'vector', schema: 'public' }` instead of `'vector'`
 ([#1867](https://github.com/oorabona/db-semantic-planner/pull/1867)). Use the schema where it is installed. Every
-generated creation writes `WITH SCHEMA`, and `migratePg` and `dbsp verify` report an extension installed in another
-schema.
+generated creation writes `WITH SCHEMA`. When an extension is installed in another schema than the one declared, the
+commands refuse and change nothing: `migratePg` and `convergePg` throw, `dbsp apply` fails, `dbsp plan` is blocked,
+and `dbsp verify` exits 1 with an `extension_schema_mismatch` error. The message names both schemas and the
+`ALTER EXTENSION ... SET SCHEMA` that moves it. If the extension stays where it is, declare its real schema, or remove
+its declaration: an extension that is not declared is not compared, so dbsp no longer checks it.
 
 **Find it:** `extensions:` in your schema, against where the database installed each one:
 
