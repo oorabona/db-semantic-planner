@@ -1,6 +1,7 @@
 import {
 	and,
 	batchValues,
+	cast,
 	createOrm,
 	eq,
 	every,
@@ -11,6 +12,7 @@ import {
 	gt,
 	inSubquery,
 	isNull,
+	literal,
 	planRecursive,
 	type QueryBuilder,
 	RawCteQueryBuilder,
@@ -538,7 +540,7 @@ describe('a name reads the visible CTE of that name', () => {
 		['no schema', undefined, ''],
 		['a schema', 'probe', 'probe.'],
 	])(
-		'reads the CTE for a lateral include of many rows, without the key of the table: %s',
+		'reads the CTE for a lateral include of a to-many relation, without the key of the table: %s',
 		(_, name, prefix) => {
 			const base = createOrm({
 				schema: schema(
@@ -1234,22 +1236,21 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 		});
 	});
 	describe('a self-relation whose table a CTE captures', () => {
-		const base = createOrm({
-			schema: schema({
-				userNodes: {
-					id: { type: 'integer', primaryKey: true },
-					parent_id: ref('userNodes', {
-						nullable: true,
-						roles: { parent: 'parent', children: 'children' },
-					}),
-				},
-				posts: {
-					id: { type: 'integer', primaryKey: true },
-					nodeId: ref('userNodes', { as: 'node' }),
-				},
-			}),
-			adapter: snake,
+		const selfRelated = schema({
+			userNodes: {
+				id: { type: 'integer', primaryKey: true },
+				parent_id: ref('userNodes', {
+					nullable: true,
+					roles: { parent: 'parent', children: 'children' },
+				}),
+			},
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				nodeId: ref('userNodes', { as: 'node' }),
+			},
+			lookup: { id: { type: 'integer', primaryKey: true } },
 		});
+		const base = createOrm({ schema: selfRelated, adapter: snake });
 		const probe = base.withSchema('probe');
 		const captured = new Error(
 			"Declared table 'userNodes' emits as 'user_nodes', which is shadowed by bind or CTE 'user_nodes' in scope.",
@@ -1287,10 +1288,19 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 		});
 		it('treats the walk in the base of a recursive CTE of that name alike', () => {
 			const inBase = (o: typeof base) =>
-				o.recursive('user_nodes', { base: walk(o), step: o.select('posts') });
+				o.recursive('user_nodes', {
+					base: walk(o),
+					step: o
+						.select('posts')
+						.columns([
+							'id',
+							'nodeId',
+							cast(literal('[]'), 'json').as('children'),
+						]),
+				});
 			expect(() => inBase(base).dump()).toThrowError(captured);
 			expect(dumped(inBase(probe))).toEqual({
-				sql: `WITH RECURSIVE user_nodes AS (${walkSql('probe.user_nodes', 1)} UNION ALL SELECT posts.* FROM probe.posts) SELECT user_nodes.* FROM user_nodes`,
+				sql: `WITH RECURSIVE user_nodes AS (${walkSql('probe.user_nodes', 1)} UNION ALL SELECT posts.id, posts.node_id, '[]'::json AS children FROM probe.posts) SELECT user_nodes.* FROM user_nodes`,
 				params: [[1], [null]],
 			});
 		});
@@ -1301,11 +1311,19 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 						.select('posts')
 						.include('node')
 						.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
-					step: o.select('posts'),
+					step: o
+						.select('posts')
+						.columns([
+							'id',
+							'nodeId',
+							exprRef('id').as('a'),
+							exprRef('id').as('b'),
+							exprRef('id').as('c'),
+						]),
 				});
 			expect(() => inBase(base).dump()).toThrowError(captured);
 			expect(dumped(inBase(probe))).toEqual({
-				sql: 'WITH RECURSIVE user_nodes AS (SELECT posts.*, "userNodes_lat_0".id AS "node.id", "userNodes_lat_0".parent_id AS "node.parent_id", "userNodes_lat_0".__dbsp_presence_node AS __dbsp_presence_node FROM probe.posts LEFT JOIN LATERAL (SELECT "userNodes_inner_0".id, "userNodes_inner_0".parent_id, "userNodes_inner_0".id AS __dbsp_presence_node FROM probe.user_nodes AS "userNodes_inner_0" WHERE "userNodes_inner_0".id = posts.node_id) AS "userNodes_lat_0" ON true UNION ALL SELECT posts.* FROM probe.posts) SELECT user_nodes.* FROM user_nodes',
+				sql: 'WITH RECURSIVE user_nodes AS (SELECT posts.*, "userNodes_lat_0".id AS "node.id", "userNodes_lat_0".parent_id AS "node.parent_id", "userNodes_lat_0".__dbsp_presence_node AS __dbsp_presence_node FROM probe.posts LEFT JOIN LATERAL (SELECT "userNodes_inner_0".id, "userNodes_inner_0".parent_id, "userNodes_inner_0".id AS __dbsp_presence_node FROM probe.user_nodes AS "userNodes_inner_0" WHERE "userNodes_inner_0".id = posts.node_id) AS "userNodes_lat_0" ON true UNION ALL SELECT posts.id, posts.node_id, id AS a, id AS b, id AS c FROM probe.posts) SELECT user_nodes.* FROM user_nodes',
 				params: [],
 			});
 		});
@@ -1318,6 +1336,39 @@ posts | select id, node.* | limit node 1`;
 			expect(dumped(bound(probe))).toEqual({
 				sql: 'WITH user_nodes AS (SELECT posts.id FROM probe.posts) SELECT posts.id, "userNodes_lat_0".id AS "node.id", "userNodes_lat_0".parent_id AS "node.parent_id" FROM probe.posts LEFT JOIN LATERAL (SELECT "userNodes_inner_0".id, "userNodes_inner_0".parent_id FROM probe.user_nodes AS "userNodes_inner_0" WHERE "userNodes_inner_0".id = posts.node_id ORDER BY "userNodes_inner_0".id ASC NULLS LAST LIMIT 1) AS "userNodes_lat_0" ON true',
 				params: [],
+			});
+		});
+		it('reads the bind of the logical name for a limited NQL include', () => {
+			expect(
+				dumped(base.nql`userNodes | select id, parent_id | bind userNodes
+posts | select id, node.* | limit node 1`),
+			).toEqual({
+				sql: 'WITH "userNodes" AS (SELECT user_nodes.id, user_nodes.parent_id FROM user_nodes) SELECT posts.id, "userNodes_lat_0".id AS "node.id", "userNodes_lat_0".parent_id AS "node.parent_id" FROM posts LEFT JOIN LATERAL (SELECT "userNodes_inner_0".id, "userNodes_inner_0".parent_id FROM "userNodes" AS "userNodes_inner_0" WHERE "userNodes_inner_0".id = posts.node_id ORDER BY "userNodes_inner_0".id ASC NULLS LAST LIMIT 1) AS "userNodes_lat_0" ON true',
+				params: [],
+			});
+		});
+		it('reads the table for a lateral include beside a join alias of that name', () => {
+			expect(
+				dumped(
+					base
+						.select('posts')
+						.join('lookup', {
+							as: 'user_nodes',
+							on: eq('nodeId', exprRef('user_nodes.id')),
+						})
+						.include('node')
+						.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+				),
+			).toEqual({
+				sql: 'SELECT posts.*, "userNodes_lat_0".id AS "node.id", "userNodes_lat_0".parent_id AS "node.parent_id", "userNodes_lat_0".__dbsp_presence_node AS __dbsp_presence_node FROM posts JOIN lookup AS user_nodes ON posts.node_id = user_nodes.id LEFT JOIN LATERAL (SELECT "userNodes_inner_0".id, "userNodes_inner_0".parent_id, "userNodes_inner_0".id AS __dbsp_presence_node FROM user_nodes AS "userNodes_inner_0" WHERE "userNodes_inner_0".id = posts.node_id) AS "userNodes_lat_0" ON true',
+				params: [],
+			});
+		});
+		it('walks from VALUES whose alias is the SQL name of the table', () => {
+			const preserved = createOrm({ schema: selfRelated, adapter });
+			expect(dumped(walk(preserved))).toEqual({
+				sql: walkSql('"userNodes"', 1),
+				params: [[1], [null]],
 			});
 		});
 	});

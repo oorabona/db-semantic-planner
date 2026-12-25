@@ -1157,6 +1157,31 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 				]);
 			},
 		);
+		it('a join include keeps a CTE row whose only selected column is null', async () => {
+			const o = await scopedOrm(postsFiltered);
+			expect(
+				await o
+					.withCte('badges')
+					.fromUnnest(
+						{ id: [null], userId: [1] },
+						{ id: 'int4', userId: 'int4' },
+					)
+					.query(
+						o
+							.select('users')
+							.columns(['id'])
+							.include('badge', {
+								join: 'left',
+								select: { type: 'fields', fields: ['id'] },
+							})
+							.orderBy('id'),
+					)
+					.all(),
+			).toEqual([
+				{ id: 1, badge: { id: null } },
+				{ id: 2, badge: null },
+			]);
+		});
 		it('an ORM-issued body in an include filter reads the CTE (#1182)', async () => {
 			const o = await scopedOrm();
 			// Group 2's owner is user 2: the CTE holds it, the filtered table

@@ -493,11 +493,13 @@ export function resolveIncludePayloadShapes(
 							target.cteName === undefined ? 'presence key' : 'join key',
 							path,
 						)?.outputKey ??
-							resolveDeclaredIdentifier(
-								deps.declaredNames,
-								deps.dbCasing ?? 'preserve',
-								{ kind: 'column', table: tableName, column: key },
-							),
+							(target.cteName === undefined
+								? resolveDeclaredIdentifier(
+										deps.declaredNames,
+										deps.dbCasing ?? 'preserve',
+										{ kind: 'column', table: tableName, column: key },
+									)
+								: queryLocal(key)),
 					)
 				: undefined;
 			presence = { outputLabel: '', ...(physicalName && { physicalName }) };

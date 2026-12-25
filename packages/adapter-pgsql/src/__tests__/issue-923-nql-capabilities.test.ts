@@ -476,6 +476,42 @@ for (const relations of [
 	}
 }
 
+it.each([
+	[
+		'join',
+		'SELECT users.id AS root_id, badge.*, badge."userId" AS __dbsp_presence_badge FROM users LEFT JOIN badges AS badge ON users.id = badge."userId"',
+	],
+	[
+		'lateral',
+		'SELECT users.id AS root_id, badges_lat_0.* FROM users LEFT JOIN LATERAL (SELECT badges_inner_0.*, badges_inner_0."userId" AS __dbsp_presence_badge FROM badges AS badges_inner_0 WHERE badges_inner_0."userId" = users.id) AS badges_lat_0 ON true',
+	],
+] as const)(
+	'marks the row of an open binding by the column that a %s joins',
+	(strategy, sql) => {
+		// The model does not declare `lookup."userId"`, so the binding is open.
+		const { model } = schema({
+			users: { id: { type: 'integer', primaryKey: true } },
+			lookup: { id: { type: 'integer', primaryKey: true } },
+			badges: {
+				id: { type: 'integer', primaryKey: true },
+				userId: ref('users', { as: 'user', inverse: 'badge', unique: true }),
+			},
+		});
+		const hinted = hintedModel(strategy, model);
+		const orm = createOrm({
+			model: hinted,
+			adapter: createPgCompileOnlyAdapter({
+				model: hinted,
+				dbCasing: 'snake_case',
+			}),
+		});
+		expect(
+			orm.nql`lookup | bind badges
+users | select id as root_id, badge.*`.dump().sql,
+		).toBe(`WITH badges AS (SELECT lookup.* FROM lookup) ${sql}`);
+	},
+);
+
 it.each(['json_agg', 'cte'] as const)(
 	'terminal flat refuses %s hint',
 	(strategy) => {
