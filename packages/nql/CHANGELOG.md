@@ -1,5 +1,23 @@
 # Changelog
 
+## [6.0.1](https://github.com/oorabona/db-semantic-planner/compare/nql-v6.0.0...nql-v6.0.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **core:** Join a binding's relation by the key that the binding renames ([#2156](https://github.com/oorabona/db-semantic-planner/issues/2156)) ([03b8785](https://github.com/oorabona/db-semantic-planner/commit/03b8785400c0560dc6aa9ba30e0e784b25602646)), closes [#2136](https://github.com/oorabona/db-semantic-planner/issues/2136) [#2114](https://github.com/oorabona/db-semantic-planner/issues/2114)
+* **nql,core:** Follow the hierarchy that a role names after a bind ([#2108](https://github.com/oorabona/db-semantic-planner/issues/2108)) ([0f22354](https://github.com/oorabona/db-semantic-planner/commit/0f22354f9ed5a6f9ac6d7c1a39174e6ff7321db9))
+* **nql,core:** Read a name on the right of a condition as a column ([#2084](https://github.com/oorabona/db-semantic-planner/issues/2084)) ([c38c4f7](https://github.com/oorabona/db-semantic-planner/commit/c38c4f7d19d98919b58bd5c798ef53b62e714a34)), closes [#2082](https://github.com/oorabona/db-semantic-planner/issues/2082)
+* **nql:** Read the depth written after the name of a hierarchy ([#2116](https://github.com/oorabona/db-semantic-planner/issues/2116)) ([df3c0c6](https://github.com/oorabona/db-semantic-planner/commit/df3c0c6aa7c76b5feb0d56463d013e861aeb32f1)), closes [#2106](https://github.com/oorabona/db-semantic-planner/issues/2106)
+* **types,nql,core:** Test both bounds of a period on one related row ([#2078](https://github.com/oorabona/db-semantic-planner/issues/2078)) ([b6813c0](https://github.com/oorabona/db-semantic-planner/commit/b6813c03608bed6bd7027fdb4530f2baabce00eb)), closes [#2011](https://github.com/oorabona/db-semantic-planner/issues/2011)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 11.1.0
+
 ## [6.0.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v5.0.2...nql-v6.0.0) (2026-12-25)
 
 
