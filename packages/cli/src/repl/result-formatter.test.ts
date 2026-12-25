@@ -59,20 +59,25 @@ describe('ExecutionResultDisplay', () => {
 
 	it('shows each of the columns that have the same name (#2055)', () => {
 		const output = display({
-			rows: [Object.fromEntries([['__proto__', 2]])],
-			texts: [Object.fromEntries([['__proto__', '2']])],
+			rows: Array(101).fill(Object.fromEntries([['__proto__', 2]])),
+			texts: Array(101).fill(Object.fromEntries([['__proto__', '2']])),
 			repeated: {
-				rows: [[Number.POSITIVE_INFINITY, 2]],
-				texts: [['infinity', '2']],
+				rows: Array.from({ length: 101 }, (_, i) => [Infinity, i + 1, 2]),
+				texts: Array.from({ length: 101 }, (_, i) => [
+					'infinity',
+					`${i + 1}`,
+					'2',
+				]),
 			},
-			columns: ['__proto__', '__proto__'],
-			rowCount: 1,
+			columns: ['__proto__', 'note', '__proto__'],
+			rowCount: 101,
 		});
 		const cells = output
 			.split('\n')
 			.map((line) => line.split(/[ │|]+/).filter(Boolean));
-		expect(cells).toContainEqual(['__proto__', '__proto__']);
-		expect(cells).toContainEqual(['infinity', '2']);
+		expect(cells).toContainEqual(['__proto__', 'note', '__proto__']);
+		expect(cells).toContainEqual(['infinity', '100', '2']);
+		expect(cells).not.toContainEqual(['infinity', '101', '2']);
 	});
 
 	it('shows the text of PostgreSQL where JavaScript cannot print the value', () => {

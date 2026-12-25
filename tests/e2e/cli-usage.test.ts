@@ -331,7 +331,13 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					...read(
 						`SELECT '{"ab\\u0000cd":1,"ab":2}'::json AS payload, 3 AS id, 4 AS id`,
 					),
+					...read(
+						`SELECT 1 AS tag, 9 AS tag_a, '{"a":9007199254740993}'::json AS tag`,
+					),
+					...read("SELECT ARRAY['infinity'::date] AS list, ARRAY[1,2] AS list"),
+					...read('SELECT 1 AS nothing, 2 AS nothing WHERE false'),
 					'.output json',
+					'!SELECT 1 AS "__proto__", 2 AS "__proto__"',
 					"!SELECT 1 AS id, 'x' AS note, 2 AS id",
 					'!SELECT 1 AS id, NULL AS id',
 				]);
@@ -368,6 +374,18 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 							'1             | 2          | 3  | 4 ',
 						],
 					],
+					[
+						['tag,tag_a,tag', '1,9,"{""a"":9007199254740993}"'],
+						[
+							'tag | tag_a | tag                   ',
+							'----+-------+-----------------------',
+							'1   | 9     | {"a":9007199254740993}',
+						],
+					],
+					[
+						['list,list', '{infinity},"[1,2]"'],
+						['list       | list ', '-----------+------', '{infinity} | [1,2]'],
+					],
 				] as const) {
 					expect(report).toContain(`\n${csv.join('\n')}\n`);
 					expect(report).toContain(`\n${table.join('\n')}\n`);
@@ -376,17 +394,27 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					'[\n  {\n    "id": 2,\n    "note": "x"\n  }\n]',
 				);
 				expect(report).toContain('[\n  {\n    "id": null\n  }\n]');
+				expect(report).toContain('[\n  {\n    "__proto__": 2\n  }\n]');
+				expect(report).toContain('\n(empty result set)\n');
+				expect(report).not.toMatch(/^nothing/m);
 			}, 60_000);
 
 			it('are all in the reports after the first 100 rows (#2055)', async () => {
 				const report = await run([
 					'.begin',
 					'.output csv',
-					'!SELECT i AS id, -i AS id FROM generate_series(1, 101) AS i',
+					'!SELECT i AS id, -i AS id FROM generate_series(1, 101) AS i ORDER BY i',
+					'.output table',
+					'!SELECT i AS id, -i AS id FROM generate_series(1, 101) AS i ORDER BY i',
 					'.rollback',
 				]);
-				expect(report).toContain('\nid,id\n1,-1\n2,-2\n');
-				expect(report).toContain('\n100,-100\n101,-101\n');
+				const numbers = Array.from({ length: 101 }, (_, i) => i + 1);
+				expect(report).toContain(
+					`\nid,id\n${numbers.map((i) => `${i},-${i}`).join('\n')}\n`,
+				);
+				expect(report).toContain(
+					`\n${numbers.map((i) => `${`${i}`.padEnd(3)} | ${`-${i}`.padEnd(4)}`).join('\n')}\n`,
+				);
 			}, 60_000);
 
 			it('keep the form of the driver in a JSON report', async () => {

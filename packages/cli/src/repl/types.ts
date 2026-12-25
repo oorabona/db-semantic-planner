@@ -171,7 +171,7 @@ export interface ExecutionResult {
 	rows: Record<string, unknown>[];
 	/** The text that PostgreSQL sent for each value of `rows`. */
 	texts?: Record<string, string | null>[];
-	/** Values of the columns whose name comes again later in the result */
+	/** The values of every column by position, when columns have the same name. */
 	repeated?: RepeatedColumns;
 	/** Column names in order */
 	columns: string[];
