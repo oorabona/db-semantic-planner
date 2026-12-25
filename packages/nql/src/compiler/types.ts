@@ -60,7 +60,7 @@ export interface ColumnValidatorSchema {
 		| {
 				readonly columns: readonly ColumnValidatorTableColumn[];
 				readonly pseudoColumns?: readonly ColumnValidatorPseudoColumn[];
-				/** The declared primary key: the key of a relation to or from this table that names none, unless it is recursive. */
+				/** The declared primary key: the key that a foreign key refers to when a relation names none, unless the relation is recursive. */
 				readonly primaryKey?: string | readonly string[];
 		  }
 		| undefined;

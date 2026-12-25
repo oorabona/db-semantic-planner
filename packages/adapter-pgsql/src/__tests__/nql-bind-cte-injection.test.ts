@@ -8,6 +8,7 @@ import {
 	inSubquery,
 	isNull,
 	literal,
+	manyToMany,
 	nqlRaw,
 	ref,
 	schema,
@@ -3101,4 +3102,110 @@ describe('a relation of a binding that has the name of a table', () => {
 			);
 		},
 	);
+
+	describe('a twin column that differs by its casing', () => {
+		const { model: twins } = schema(
+			{
+				departments: { id },
+				skills: { id },
+				employees: {
+					id,
+					codeNo: 'integer',
+					code_no: { type: 'integer', unique: true },
+					deptId: 'integer',
+					dept_id: ref('departments', { as: 'dept', inverse: 'staff' }),
+					bossId: 'integer',
+					boss_id: ref('employees', {
+						nullable: true,
+						roles: { parent: 'boss', children: 'team' },
+					}),
+				},
+				badges: {
+					id,
+					holder_no: ref('employees', {
+						references: ['code_no'],
+						as: 'holder',
+						inverse: 'badges',
+					}),
+				},
+				employee_skills: {
+					employee_no: ref('employees', { references: ['code_no'] }),
+					skill_id: ref('skills'),
+				},
+			},
+			undefined,
+			{
+				relations: {
+					employees: {
+						skills: manyToMany('skills', {
+							through: 'employee_skills',
+							sourceForeignKey: ['employee_no'],
+							targetForeignKey: ['skill_id'],
+							sourceKey: ['code_no'],
+							inverse: 'holders',
+						}),
+					},
+				},
+			},
+		);
+
+		it.each([
+			[
+				'a condition',
+				'deptId',
+				'dept_id',
+				'where some(dept).id = 1 | select id',
+				'b.id FROM b WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0 WHERE b.own = departments_exists_0.id AND departments_exists_0.id = $1)',
+				"relation 'dept' FK column 'dept_id'",
+			],
+			[
+				'a column of a relation to one row',
+				'deptId',
+				'dept_id',
+				'select id, dept.id',
+				'b.id, (SELECT rc_0.id FROM departments AS rc_0 WHERE rc_0.id = b.own) AS "dept.id" FROM b',
+				"relation 'dept' FK column 'dept_id'",
+			],
+			[
+				'an inverse relation',
+				'codeNo',
+				'code_no',
+				'select id, badges.*',
+				"b.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'holder_no', __t__.holder_no) ORDER BY __t__.id ASC NULLS LAST) FROM badges AS __t__ WHERE __t__.holder_no = b.own), '[]'::json) AS badges_json FROM b",
+				"relation 'badges' source key column 'code_no'",
+			],
+			[
+				'a relation through a junction',
+				'codeNo',
+				'code_no',
+				'select id, skills.id',
+				'b.id, (SELECT COALESCE(json_agg(rc_0.id ORDER BY CAST(rc_0.id AS text) NULLS LAST), \'[]\'::json) FROM skills AS rc_0 JOIN employee_skills AS rc_1 ON rc_0.id = rc_1.skill_id WHERE rc_1.employee_no = b.own) AS "skills.id" FROM b',
+				"relation 'skills' source key column 'code_no'",
+			],
+			[
+				'a hierarchy',
+				'bossId',
+				'boss_id',
+				'select id, ascendant.id',
+				'b.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM employees AS __n WHERE __n.id = b.own UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN employees AS __n ON __n.id = __rc_0.boss_id WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.id ORDER BY __rc_0.__depth), \'[]\'::json) FROM __rc_0) AS "ascendant.id" FROM b',
+				"recursive traversal 'ascendant' self-ref FK column 'boss_id'",
+			],
+		])('is not the key of %s', (_, twin, key, read, body, refused) => {
+			expect(
+				sql(
+					twins,
+					`employees | select id, ${twin} as other, ${key} as own`,
+					'b',
+					read,
+				),
+			).toBe(
+				`WITH b AS (SELECT employees.id, employees."${twin}" AS other, employees.${key} AS own FROM employees) SELECT ${body}`,
+			);
+			expect(() =>
+				sql(twins, `employees | select id, ${twin} as other`, 'b', read),
+			).toThrow(
+				`${refused} is not projected as a direct source-column projection by binding 'b' (available columns: id, other)`,
+			);
+		});
+	});
 });
