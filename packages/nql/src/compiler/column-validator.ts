@@ -684,53 +684,45 @@ export class ColumnValidator {
 	}
 
 	/**
-	 * The tables whose rows a write can change, as far as the schema declares it:
-	 * its own, those above and below it in a partition tree, and those that the
-	 * actions of foreign keys reach. Undefined when the schema does not list its
-	 * tables.
+	 * The tables whose rows a write can change: its own, and those that the
+	 * actions of foreign keys reach. When the model leaves a doubt, a table
+	 * counts: one too many is an error, one too few is a wrong row. So all the
+	 * partitioned tables and partitions count as one, a key counts whatever its
+	 * schema, and a cascade writes its whole key. Undefined when the schema does
+	 * not list its tables.
 	 */
 	tablesChangedBy(mutation: MutationIntent): ReadonlySet<string> | undefined {
 		const { tables } = this.schema;
 		if (tables === undefined) return undefined;
-		const under = (name: string, above: string) =>
-			tables
-				.get(name)
-				?.catalog?.ancestors.some((table) => table.name === above);
+		const partitions = [...tables].flatMap(([name, { catalog }]) =>
+			catalog && (catalog.partitioned || catalog.ancestors.length > 0)
+				? [name]
+				: [],
+		);
 		const changed = new Set<string>();
 		const visited = new Set<string>();
-		// `columns` are those an update writes; undefined when rows are deleted.
+		// `columns` are those an update changes; undefined when rows are deleted.
 		const visit = (table: string, columns?: readonly string[]): void => {
 			const key = JSON.stringify([table, columns]);
 			if (visited.has(key)) return;
 			visited.add(key);
-			const written = (name: string | undefined) =>
-				columns?.some((column) =>
-					ColumnValidator.columnsMatch(column, name ?? ''),
-				);
-			const sharing = new Set([table]);
-			for (const name of tables.keys())
-				if (under(name, table) || under(table, name)) sharing.add(name);
+			const sharing = partitions.includes(table) ? partitions : [table];
 			for (const name of sharing) changed.add(name);
 			for (const [name, { foreignKeys }] of tables)
-				for (const { references, notEnforced, ...own } of foreignKeys) {
-					if (
-						notEnforced ||
-						references.schema !== undefined ||
-						!sharing.has(references.table)
-					)
-						continue;
+				for (const { references, onDelete, onUpdate, ...own } of foreignKeys) {
+					if (own.notEnforced || !sharing.includes(references.table)) continue;
 					const action =
 						columns === undefined
-							? own.onDelete
-							: references.columns.some(written)
-								? own.onUpdate
+							? onDelete
+							: references.columns.some((column) =>
+										columns.some((written) =>
+											ColumnValidator.columnsMatch(written, column),
+										),
+									)
+								? onUpdate
 								: undefined;
 					if (action === 'CASCADE')
-						visit(
-							name,
-							columns &&
-								own.columns.filter((_, at) => written(references.columns[at])),
-						);
+						visit(name, columns === undefined ? undefined : own.columns);
 					else if (action === 'SET NULL' || action === 'SET DEFAULT')
 						visit(
 							name,
@@ -742,23 +734,10 @@ export class ColumnValidator {
 		return changed;
 	}
 
-	/**
-	 * The columns that a write changes in existing rows; undefined for a delete.
-	 * A row found by its conflict columns keeps them.
-	 */
+	/** The columns that a write changes in existing rows; undefined for a delete. */
 	private updatedColumns(
 		mutation: MutationIntent,
 	): readonly string[] | undefined {
-		const except = (
-			columns: readonly string[],
-			conflict: readonly string[] = [],
-		) =>
-			columns.filter(
-				(name) =>
-					!conflict.some((column) =>
-						ColumnValidator.columnsMatch(column, name),
-					),
-			);
 		switch (mutation.type) {
 			case 'delete':
 				return undefined;
@@ -771,20 +750,23 @@ export class ColumnValidator {
 			case 'upsert': {
 				const { action, onConflict } = mutation;
 				if (action.type === 'doNothing') return [];
-				return except(
-					Object.keys(action.set ?? {}),
-					'columns' in onConflict ? onConflict.columns : [],
+				const conflict = 'columns' in onConflict ? onConflict.columns : [];
+				return Object.keys(action.set ?? {}).filter(
+					(column) => !conflict.includes(column),
 				);
 			}
 			default: {
-				const all =
-					this.schema
-						.getTable(mutation.table)
-						?.columns.map(({ name }) => name) ?? [];
-				if (mutation.type !== 'upsert_from') return all;
-				// The columns of the source, when it is a named query with known ones.
-				const written = this.getVirtualBindingColumns(mutation.source) ?? all;
-				return except(written, mutation.conflictColumns);
+				const all = this.schema
+					.getTable(mutation.table)
+					?.columns.map(({ name }) => name);
+				const conflict =
+					mutation.type === 'upsert_from' ? mutation.conflictColumns : [];
+				return (all ?? []).filter(
+					(name) =>
+						!conflict.some((column) =>
+							ColumnValidator.columnsMatch(column, name),
+						),
+				);
 			}
 		}
 	}

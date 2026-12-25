@@ -1531,6 +1531,7 @@ function filterMapByRuntimeBindingDependencies<T>(
 	for (const step of steps)
 		if (
 			step.bindName !== undefined &&
+			filtered.has(step.bindName) &&
 			!dependencies.has(step.bindName) &&
 			step.bindingDependencies?.some(absent)
 		)

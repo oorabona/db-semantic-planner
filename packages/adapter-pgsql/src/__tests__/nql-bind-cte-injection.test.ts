@@ -1450,7 +1450,7 @@ written | select id`,
 			expect(statements(...program).at(-1)).toBe(
 				'WITH posts(id, author_id) AS (SELECT NULL::integer AS id, NULL::integer AS author_id WHERE false), __dbsp_write_source_1 AS (SELECT archive.id, archive.id AS author_id FROM app.archive) INSERT INTO app.posts (id, author_id) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.author_id AS author_id FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0) RETURNING posts.id AS id',
 			);
-			// Without a schema, nothing tells the table from the named rows.
+			// Without a schema, a target with the name of a named query is refused.
 			expect(() =>
 				createOrm({
 					schema: db,
@@ -1688,15 +1688,21 @@ written | select id`,
 		const run = (...program: string[]) =>
 			orm.nql`${nqlRaw([...program, reader].join('\n'))}`.dump();
 
-		it('is refused when the first of two writes changes what it reads', () => {
-			expect(() =>
-				run(
-					badges,
-					'delete from badges where id = 1 | select id | bind gone',
-					'delete from logs where id = 1 | select id | bind cleared',
-				),
-			).toThrow('unsupported snapshot shape (#186)');
-		});
+		it.each([
+			['first', ['badges', 'logs']],
+			['second', ['logs', 'badges']],
+		])(
+			'is refused when the %s of two writes changes what it reads',
+			(_, [a, b]) => {
+				expect(() =>
+					run(
+						badges,
+						`delete from ${a} where id = 1 | select id | bind x`,
+						`delete from ${b} where id = 1 | select id | bind y`,
+					),
+				).toThrow('unsupported snapshot shape (#186)');
+			},
+		);
 
 		it('runs with its reader when that write comes before it', () => {
 			const { sequence } = run(
@@ -1709,19 +1715,14 @@ written | select id`,
 			);
 		});
 
-		it('counts the columns that an upsert copies, not the others', () => {
-			const copy = (columns: string) =>
+		it('is refused after an upsert that copies the key it refers to', () => {
+			expect(() =>
 				run(
-					`logs | select ${columns} | bind source`,
+					'logs | select id, name | bind source',
 					badges,
 					'upsert into employees on name from source | select id | bind changed',
-				);
-			expect(copy('name, id as department_id').sequence!.at(-2)!.sql).toBe(
-				'WITH __dbsp_write_source_1 AS (SELECT logs.name, logs.id AS department_id FROM logs), badges AS (SELECT badges.id, badges.owner_id, badges.id * 2 AS double FROM badges) INSERT INTO employees (name, department_id) SELECT __dbsp_write_source_1.name AS name, __dbsp_write_source_1.department_id AS department_id FROM __dbsp_write_source_1 ON CONFLICT (name) DO UPDATE SET department_id = excluded.department_id RETURNING employees.id AS id',
-			);
-			expect(() => copy('id, name')).toThrow(
-				'unsupported snapshot shape (#186)',
-			);
+				),
+			).toThrow('unsupported snapshot shape (#186)');
 		});
 
 		describe('with one more key of the table it reads', () => {
@@ -1733,27 +1734,16 @@ written | select id`,
 			) => {
 				const { model } = schema(
 					{
-						offices: { id, code: key, floor: 'integer' },
+						offices: { id, code: key },
 						rooms: { id, office_code: key },
 						employees: { id, name: 'text' },
 						badges: {
 							id,
 							owner_id: ref('employees', { as: 'owner', inverse: 'badges' }),
 							code: 'integer',
-							floor: key,
-						},
-						stamps: {
-							id,
-							badge_id: ref('badges', { as: 'badge', inverse: 'stamps' }),
-							badge_floor: 'integer',
 						},
 					},
 					{
-						offices: {
-							uniqueConstraints: [
-								{ name: 'offices_place', columns: ['code', 'floor'] },
-							],
-						},
 						rooms: {
 							foreignKeys: [
 								ref('offices', {
@@ -1768,33 +1758,26 @@ written | select id`,
 						badges: {
 							foreignKeys: [ref(target, { as: 'place', ...place })],
 						},
-						stamps: {
-							foreignKeys: [
-								ref('badges', {
-									columns: ['badge_floor'],
-									references: ['floor'],
-									onUpdate: 'CASCADE',
-									as: 'floorBadge',
-								}),
-							],
-						},
 					},
 				);
-				return (bound: string, relation: string) =>
-					createOrm({
-						schema: { model } as never,
-						adapter: createPgCompileOnlyAdapter({ model }),
-					}).nql`${nqlRaw(
-						`${bound}\n${write} | select id | bind changed\n${relation}`,
-					)}`.dump();
+				return createOrm({
+					schema: { model } as never,
+					adapter: createPgCompileOnlyAdapter({ model }),
+				}).nql`${nqlRaw(
+					`${badges}\n${write} | select id | bind changed\n${reader}`,
+				)}`.dump();
 			};
-			const read = [badges, reader] as const;
 			const code = { columns: ['code'], references: ['code'] };
 
 			it.each<[string, Parameters<typeof ref>[1], string]>([
 				[
 					'empties to its default',
 					{ ...code, onDelete: 'SET DEFAULT' },
+					'delete from offices where id = 1',
+				],
+				[
+					'deletes by a key that names its schema',
+					{ ...code, onDelete: 'CASCADE', schema: 'app' },
 					'delete from offices where id = 1',
 				],
 				[
@@ -1808,50 +1791,19 @@ written | select id`,
 				],
 			])('is refused when a write %s', (_, key, write) => {
 				const target = write.startsWith('update') ? 'rooms' : 'offices';
-				expect(() => after(key, write, target)(...read)).toThrow(
+				expect(() => after(key, write, target)).toThrow(
 					'unsupported snapshot shape (#186)',
 				);
 			});
 
-			it.each<[string, Parameters<typeof ref>[1]]>([
-				[
-					'is not enforced',
-					{ ...code, onDelete: 'CASCADE', notEnforced: true },
-				],
-				[
-					'refers to another schema',
-					{ ...code, onDelete: 'CASCADE', schema: 'other' },
-				],
-			])('runs with its reader when that key %s', (_, key) => {
+			it('runs with its reader when that key is not enforced', () => {
 				const { sequence } = after(
-					key,
+					{ ...code, onDelete: 'CASCADE', notEnforced: true },
 					'delete from offices where id = 1',
-				)(...read);
+				);
 				expect(sequence!.at(-1)!.sql).toBe(
 					'WITH badges AS (SELECT badges.id, badges.owner_id, badges.id * 2 AS double FROM badges) SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM badges AS badges_exists_0 WHERE employees.id = badges_exists_0.owner_id AND badges_exists_0.double = $1)',
 				);
-			});
-
-			it('follows a key of two columns by the column that is written', () => {
-				const both = {
-					columns: ['code', 'floor'],
-					references: ['code', 'floor'],
-					onUpdate: 'CASCADE',
-				} as const;
-				const stamps = [
-					'stamps | select id, badge_id, id * 2 as double | bind stamps',
-					'badges | where some(stamps, double = 2) | select id',
-				] as const;
-				const { sequence } = after(
-					both,
-					'update offices set code = 9 where id = 1',
-				)(...stamps);
-				expect(sequence!.at(-1)!.sql).toBe(
-					'WITH stamps AS (SELECT stamps.id, stamps.badge_id, stamps.id * 2 AS double FROM stamps) SELECT badges.id FROM badges WHERE EXISTS (SELECT 1 FROM stamps AS stamps_exists_0 WHERE badges.id = stamps_exists_0.badge_id AND stamps_exists_0.double = $1)',
-				);
-				expect(() =>
-					after(both, 'update offices set floor = 9 where id = 1')(...stamps),
-				).toThrow('unsupported snapshot shape (#186)');
 			});
 		});
 	});

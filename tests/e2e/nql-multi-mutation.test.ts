@@ -455,6 +455,11 @@ b | select double`.all(),
 				[{ id: 2 }],
 			],
 			[
+				'beside a condition that finds nothing in the name',
+				'authors | where some(posts, id = 1) or id in (posts | where id = 2 | select authorId) | select id',
+				[{ id: 2 }],
+			],
+			[
 				'in the condition of an update',
 				"update authors set name = 'z' where some(posts, id < 3) | select id",
 				[{ id: 2 }],
@@ -484,7 +489,7 @@ b | select double`.all(),
 			).toEqual([{ id: 1 }]);
 		});
 
-		it('counts a write to a partition as a write to its table, not to another', async () => {
+		it('counts a write to a partition as a write to its table', async () => {
 			const adapter = await getTestAdapter();
 			const pool = await getTestPool();
 			const name = `${SCHEMA}_partitions`;
@@ -498,8 +503,7 @@ b | select double`.all(),
 						CREATE TABLE ${name}.recent_orders PARTITION OF ${name}.orders FOR VALUES FROM (1) TO (100);
 						CREATE TABLE ${name}.lines (id int PRIMARY KEY, order_id int REFERENCES ${name}.orders ON DELETE CASCADE);
 						CREATE TABLE ${name}.labels (id int PRIMARY KEY, order_id int REFERENCES ${name}.recent_orders ON DELETE CASCADE);
-						CREATE TABLE ${name}.logs (id int PRIMARY KEY) PARTITION BY RANGE (id);
-						CREATE TABLE ${name}.recent_logs PARTITION OF ${name}.logs FOR VALUES FROM (1) TO (100);
+						CREATE TABLE ${name}.logs (id int PRIMARY KEY);
 						INSERT INTO ${name}.customers VALUES (1);
 						INSERT INTO ${name}.orders VALUES (1, 1);`,
 					)
@@ -514,7 +518,7 @@ b | select double`.all(),
 delete from ${table} where id = 1 | select id | bind gone
 customers | where some(orders, double = 2) | select id`,
 					)}`.all();
-				expect(await after('recent_logs')).toEqual([{ id: 1 }]);
+				expect(await after('logs')).toEqual([{ id: 1 }]);
 				await expect(after('recent_orders')).rejects.toThrow(
 					'unsupported snapshot shape (#186)',
 				);
