@@ -4605,6 +4605,37 @@ void dbSchema.tables.parents.child;
 			return fixture;
 		}
 
+		it('compares every column in verify when the role can select only some of them (#1740)', async () => {
+			const fixture = await managed();
+			const role = `${fixture.schema}_partial`;
+			await fixture.pool.query(`
+				CREATE ROLE "${role}" LOGIN PASSWORD 'reader';
+				GRANT USAGE ON SCHEMA "${fixture.schema}" TO "${role}";
+				GRANT SELECT (id) ON "${fixture.schema}".employees TO "${role}";
+				GRANT USAGE ON SCHEMA dbsp_meta TO "${role}";
+				GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO "${role}";
+			`);
+			onTestFinished(async () => {
+				await fixture.pool.query(
+					`DROP OWNED BY "${role}"; DROP ROLE "${role}"`,
+				);
+			});
+			const url = new URL(fixture.databaseUrl);
+			url.username = role;
+			url.password = 'reader';
+			// The declaration the owner applied: the role cannot select area, code or note.
+			const { status, stdout } = await run(
+				{ ...fixture, databaseUrl: url.toString() },
+				'verify',
+				employees(''),
+				'--json',
+			);
+			expect({ status, issues: JSON.parse(stdout).issues }).toEqual({
+				status: 0,
+				issues: [],
+			});
+		});
+
 		it('reports a missing and a different constraint as errors of verify', async () => {
 			const fixture = await managed();
 			const issues = async (source: string) => {

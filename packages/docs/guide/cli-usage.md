@@ -86,7 +86,8 @@ function of it. The file lists them in `boundTo`, and the commands refuse anothe
 [you have handled each one](/guide/schema#names-in-an-introspected-schema).
 
 `introspect` reads columns and keys from the PostgreSQL catalogue, so a role with privileges on
-some columns of a table gets every column of it, its whole primary key and its foreign keys. It
+some columns of a table gets every column of it, its whole primary key, and its foreign keys to
+the tables that are read too. It
 warns for each table with columns that the role cannot select, and names them. A table stays out
 when the role neither owns it nor holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it or on
 one of its columns. When the server refuses a catalogue, `introspect` stops

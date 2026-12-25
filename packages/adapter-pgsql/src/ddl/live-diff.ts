@@ -142,7 +142,8 @@ export interface ComparePgDeclaredAdoptionSchemaInput {
 	readonly catalogRead?: PgAdoptionCatalogRead;
 	/**
 	 * Compare with what information_schema shows the role: without the columns it holds
-	 * no privilege on, and with the key members key_column_usage gives.
+	 * no privilege on, and with the key members key_column_usage gives of a key whose
+	 * constraint table_constraints shows.
 	 */
 	readonly informationSchemaView?: true;
 }
