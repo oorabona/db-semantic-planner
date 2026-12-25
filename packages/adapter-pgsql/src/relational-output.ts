@@ -11,7 +11,7 @@ export function assertRelationalOutput(
 	// NQL refuses | flat on a binding, the one local source with relations.
 	if (nested && plan?.execution?.rootRange.source === 'local') {
 		throw new Error(
-			`${context} with nested relation output are not supported; read the columns of '${nested.path}' from the binding '${plan.rootTable}' one by one.`,
+			`${context} with nested relation output are not supported: '${nested.path}' of the binding '${plan.rootTable}'.`,
 		);
 	}
 	if (nested) {

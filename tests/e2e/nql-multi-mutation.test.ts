@@ -81,7 +81,7 @@ update posts set title = ${'empty binding should not update'} where id in (touch
 		expect(rows).toEqual([]);
 	});
 
-	it('reads every column of a relation of a binding after a write (#2140)', async () => {
+	it('reads the rows that a write added to a relation of a binding (#2140)', async () => {
 		const pool = await getTestPool();
 		await sql`
 			INSERT INTO ${sql.ref(SCHEMA)}.authors (id, name, email)

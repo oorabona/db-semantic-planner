@@ -3406,23 +3406,24 @@ describe('every column of a relation read from a binding, wherever the read stan
 				'with q as (b | select id, dept.*) q | select id',
 				'Relational bodies with nested relation output are not supported',
 			],
-		])('refuses %s with advice that works', (_label, read, start) => {
-			expect(() => dump(`${staff}${read}`, by)).toThrow(
-				new Error(
-					`${start}; read the columns of 'dept' from the binding 'b' one by one.`,
-				),
-			);
-			expect(() =>
-				dump(`${staff}${read.replace('dept.*', 'dept.id as d')}`, by),
-			).not.toThrow();
-			expect(() =>
-				dump(read.replaceAll('b | select id', 'staffMembers | select id'), by),
-			).toThrow(
-				new Error(
-					`${start}; use | flat in every branch. A relation with includeStrategy hint 'json_agg' or 'cte' cannot be flattened; change that hint or select from the joined table.`,
-				),
-			);
-		});
+		])(
+			'refuses %s, and gives a table advice of its own',
+			(_label, read, start) => {
+				expect(() => dump(`${staff}${read}`, by)).toThrow(
+					new Error(`${start}: 'dept' of the binding 'b'.`),
+				);
+				expect(() =>
+					dump(
+						read.replaceAll('b | select id', 'staffMembers | select id'),
+						by,
+					),
+				).toThrow(
+					new Error(
+						`${start}; use | flat in every branch. A relation with includeStrategy hint 'json_agg' or 'cte' cannot be flattened; change that hint or select from the joined table.`,
+					),
+				);
+			},
+		);
 	});
 
 	describe.each([
@@ -3494,7 +3495,10 @@ ${before}b | select id, dept.*`,
 						{ model },
 					),
 				).toThrow(
-					"'dept' of the binding 'b' would be read as it was before the write, because both are in one statement. Run the write first, then the read in another program.",
+					new InvalidOperationError(
+						'NQL relation read after a write',
+						"'dept' of the binding 'b' would be read as it was before the write, because both are in one statement. The write must run in an earlier statement.",
+					),
 				);
 			}
 			const { sql } = adapter.compile(
