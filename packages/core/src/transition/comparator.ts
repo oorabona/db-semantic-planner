@@ -526,7 +526,7 @@ function externalTableNames(
 ): ReadonlySet<string> {
 	const desiredManagedTables = new Set(desired.tables.keys());
 	// A view or a foreign table the declaration does not name is not dbsp's,
-	// unless it inherits: what changes its parent changes it too.
+	// unless it inherits: some changes to its parent reach it.
 	const relations = [...current.tables.values()]
 		.filter(
 			({ catalog }) =>

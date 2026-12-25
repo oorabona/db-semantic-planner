@@ -421,7 +421,7 @@ export class PgNamedForeignKeyPlanRefusal extends Error {
  */
 /**
  * A view or a foreign table that inherits from nothing: dbsp has nothing to say
- * about it unless declared. One that inherits changes with its parent.
+ * about it unless declared. One that inherits stays compared, as before.
  */
 function outsideTheDeclaration(table: TableIR | undefined): boolean {
 	const catalog = table?.catalog;
@@ -789,7 +789,7 @@ export function compareSchemata(
 	// 2. Tables that exist in DB but not in schema → drop_table, unless the table
 	// is a partition of one that stays: dropping it would remove that table's rows.
 	// A view or a foreign table the schema does not declare is not a difference,
-	// unless it inherits: what changes its parent changes it too.
+	// unless it inherits: some changes to its parent reach it.
 	const undeclaredTables = new Set(
 		[...dbTables.keys()].filter(
 			(name) =>

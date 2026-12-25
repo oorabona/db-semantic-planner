@@ -838,5 +838,32 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 				});
 			},
 		);
+
+		it('still compares a foreign table that inherits from a declared table', async () => {
+			const { databaseUrl, schema, directory } = await prepare((s) => [
+				`CREATE TABLE ${s}.kept (x integer)`,
+				`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
+				`CREATE SERVER ${wrapper}_server FOREIGN DATA WRAPPER ${wrapper}`,
+				`CREATE FOREIGN TABLE ${s}.kept_remote () INHERITS (${s}.kept) SERVER ${wrapper}_server`,
+			]);
+			await writeFile(
+				join(directory, 'schema.ts'),
+				"import { schema } from '@dbsp/core';\nexport default schema({ kept: { x: { type: 'int', nullable: true } } });\n",
+				'utf8',
+			);
+			const planned = plan(directory, databaseUrl, schema);
+			expect(JSON.parse(planned.stdout)).toMatchObject({
+				compareKind: expect.not.stringMatching(/^no-drift$/),
+				assessment: {
+					reasons: [
+						{
+							changes: expect.arrayContaining([
+								expect.objectContaining({ kind: 'table', name: 'kept_remote' }),
+							]),
+						},
+					],
+				},
+			});
+		});
 	});
 });
