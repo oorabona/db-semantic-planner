@@ -53,7 +53,10 @@ import {
 } from './db-type.js';
 import { generatedSequenceDefaultQuery } from './ddl/generated-sequence-default.js';
 import { normalizeSequenceInteger } from './ddl/generated-source-normalizers.js';
-import { escapeCanonicalSqlLiterals } from './ddl/rendered-sql.js';
+import {
+	escapeCanonicalSqlLiterals,
+	readConformingSql,
+} from './ddl/rendered-sql.js';
 import {
 	type PgIndexFact,
 	type PgIndexInventory,
@@ -687,6 +690,8 @@ interface CatalogResults {
 		permissive: boolean;
 		using_expr: string | null;
 		with_check_expr: string | null;
+		/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
+		conforming_strings?: string;
 	}>;
 	formattedColumnTypes: RawFormattedColumnType[];
 	schemaUses: RawSchemaUse[];
@@ -1323,6 +1328,8 @@ async function queryAllCatalogs(
 				permissive: boolean;
 				using_expr: string | null;
 				with_check_expr: string | null;
+				/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
+				conforming_strings?: string;
 			}>(
 				`SELECT
 			   c.relname AS table_name,
@@ -1332,7 +1339,8 @@ async function queryAllCatalogs(
 			          WHERE oid = ANY(p.polroles) ORDER BY rolname) AS roles,
 			   p.polpermissive AS permissive,
 			   pg_get_expr(p.polqual, p.polrelid) AS using_expr,
-			   pg_get_expr(p.polwithcheck, p.polrelid) AS with_check_expr
+			   pg_get_expr(p.polwithcheck, p.polrelid) AS with_check_expr,
+			   pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings
 			 FROM pg_policy p
 			 JOIN pg_class c ON c.oid = p.polrelid
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -1474,6 +1482,8 @@ async function queryAllCatalogs(
 			permissive: boolean;
 			using_expr: string | null;
 			with_check_expr: string | null;
+			/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
+			conforming_strings?: string;
 		}>,
 		QueryResult<RawFormattedColumnType>,
 		QueryResult<RawCompositeUnique>,
@@ -1621,7 +1631,10 @@ function buildCheckMap(
 		// compared as if it were part of the predicate, and re-emitted into the DDL.
 		const checkIR: CheckConstraintIR = {
 			name: ck.name,
-			expression: stripNotValidSuffix(ck.expression),
+			expression: readConformingSql(
+				stripNotValidSuffix(ck.expression),
+				ck.conforming_strings,
+			),
 			...(ck.not_valid ? { notValid: true } : {}),
 		};
 		const existing = result.get(tableName);
@@ -1955,6 +1968,8 @@ function buildRLSMaps(
 		permissive: boolean;
 		using_expr: string | null;
 		with_check_expr: string | null;
+		/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
+		conforming_strings?: string;
 	}>,
 ): {
 	tableRlsEnabled: Map<string, boolean>;
@@ -1984,8 +1999,17 @@ function buildRLSMaps(
 			command,
 			...(row.roles.length > 0 ? { roles: row.roles } : {}),
 			...(!row.permissive ? { permissive: false } : {}),
-			...(row.using_expr ? { using: row.using_expr } : {}),
-			...(row.with_check_expr ? { withCheck: row.with_check_expr } : {}),
+			...(row.using_expr
+				? { using: readConformingSql(row.using_expr, row.conforming_strings) }
+				: {}),
+			...(row.with_check_expr
+				? {
+						withCheck: readConformingSql(
+							row.with_check_expr,
+							row.conforming_strings,
+						),
+					}
+				: {}),
 		};
 		const existing = tablePolicies.get(row.table_name);
 		if (existing) {

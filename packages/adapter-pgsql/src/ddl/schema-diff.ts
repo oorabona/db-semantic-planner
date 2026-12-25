@@ -94,7 +94,7 @@ import {
 	isQualifyingUniqueIndex,
 	sameColumnSet,
 } from './key-column-set.js';
-import { escapeCanonicalSqlLiterals } from './rendered-sql.js';
+import { writableSql } from './rendered-sql.js';
 import {
 	addUniqueConstraintChange,
 	compareUniqueConstraints,
@@ -4187,15 +4187,13 @@ function compareSequences(
 // ============================================================================
 
 /** PostgreSQL writes a backslash of a literal alone, and a declaration writes it in `E'…'`. */
-function withEscapedLiterals(policy: PolicyIR): PolicyIR {
+function withWritableSql(policy: PolicyIR): PolicyIR {
 	return {
 		...policy,
-		...(policy.using === undefined
-			? {}
-			: { using: escapeCanonicalSqlLiterals(policy.using) }),
+		...(policy.using === undefined ? {} : { using: writableSql(policy.using) }),
 		...(policy.withCheck === undefined
 			? {}
-			: { withCheck: escapeCanonicalSqlLiterals(policy.withCheck) }),
+			: { withCheck: writableSql(policy.withCheck) }),
 	};
 }
 
@@ -4233,7 +4231,7 @@ function comparePolicies(
 
 	if (!managesPolicies) return;
 	const schemaPolicies = schema.policies!;
-	const dbPolicies = (db.policies ?? []).map(withEscapedLiterals);
+	const dbPolicies = (db.policies ?? []).map(withWritableSql);
 
 	const schemaMap = new Map<string, PolicyIR>(
 		schemaPolicies.map((p) => [p.name, p]),
@@ -4266,7 +4264,7 @@ function comparePolicies(
 				});
 				continue;
 			}
-			const declared = comparablePolicy(withEscapedLiterals(policy));
+			const declared = comparablePolicy(withWritableSql(policy));
 			const changed =
 				declared.command !== live.command ||
 				declared.using !== live.using ||

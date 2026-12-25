@@ -1,3 +1,5 @@
+import { validateSchemaExpression } from '../validate.js';
+
 /**
  * Re-spell ordinary quoted literals with backslashes as PostgreSQL escape
  * strings. Call this only for SQL PostgreSQL itself deparsed: authored
@@ -14,6 +16,47 @@
 export function escapeCanonicalSqlLiterals(
 	sql: string,
 	backslashesDoubled = false,
+): string {
+	return rewriteBackslashLiterals(
+		sql,
+		(content) =>
+			`E'${backslashesDoubled ? content : content.replaceAll('\\', '\\\\')}'`,
+	);
+}
+
+/**
+ * What PostgreSQL deparsed with `standard_conforming_strings` off, as it writes it
+ * with the setting on: a backslash of a literal is written once.
+ */
+export function readConformingSql(
+	sql: string,
+	conformingStrings: string | undefined,
+): string {
+	return conformingStrings === 'off'
+		? rewriteBackslashLiterals(
+				sql,
+				(content) => `'${content.replaceAll('\\\\', '\\')}'`,
+			)
+		: sql;
+}
+
+/**
+ * An expression of a model, as DDL can write it. A text that DDL accepts stays as it is;
+ * the others are read as PostgreSQL deparses them, with a backslash of a literal alone.
+ */
+export function writableSql(sql: string): string {
+	try {
+		validateSchemaExpression(sql, 'model expression');
+		return sql;
+	} catch {
+		return escapeCanonicalSqlLiterals(sql);
+	}
+}
+
+/** Rewrite each ordinary literal that holds a backslash. */
+function rewriteBackslashLiterals(
+	sql: string,
+	rewrite: (content: string) => string,
 ): string {
 	let i = 0;
 	let rewritten = '';
@@ -40,12 +83,9 @@ export function escapeCanonicalSqlLiterals(
 				!isEscapeStringPrefix(sql, i) && !isUnicodeEscapeStringPrefix(sql, i);
 			const literal = scanSingleQuotedLiteral(sql, i);
 			if (ordinary && literal.hasBackslash) {
-				const content = sql.slice(i + 1, literal.end - 1);
 				rewritten +=
 					sql.slice(copiedThrough, i) +
-					"E'" +
-					(backslashesDoubled ? content : content.replaceAll('\\', '\\\\')) +
-					"'";
+					rewrite(sql.slice(i + 1, literal.end - 1));
 				copiedThrough = literal.end;
 			}
 			i = literal.end;

@@ -1343,7 +1343,10 @@ type PolicySpec = {
 	withCheck?: string;
 };
 
-function buildMinimalModel(policies: PolicySpec[]): any {
+function buildMinimalModel(
+	policies: PolicySpec[],
+	checkConstraints: { name: string; expression: string }[] = [],
+): any {
 	const table = {
 		name: 'users',
 		columns: [
@@ -1362,6 +1365,7 @@ function buildMinimalModel(policies: PolicySpec[]): any {
 			using: p.using,
 			withCheck: p.withCheck,
 		})),
+		checkConstraints,
 	};
 	return {
 		tables: new Map([['users', table]]),
@@ -1737,6 +1741,61 @@ describe('SQL tokens inside a literal of a schema expression (#2092)', () => {
 		expect(() => formatSqlDefault('f(); DROP TABLE x; SELECT f()')).toThrow(
 			'forbidden token ";" outside string literal',
 		);
+	});
+
+	it('writes in DOWN the dollar-quoted text of a model as it is', async () => {
+		const { compareSchemata } = await import('../ddl/schema-diff.js');
+		const using = String.raw`(name <> $q$'a\b'$q$)`;
+		const expression = String.raw`name <> $q$'c\d'$q$`;
+		const down = generateDownSQL(
+			compareSchemata(
+				buildMinimalModel([]),
+				buildMinimalModel([{ name: 'p', using }], [{ name: 'c', expression }]),
+			),
+			{ includeDestructive: true },
+		).join('\n');
+		expect(down).toContain(` USING (${using});`);
+		expect(down).toContain(`CHECK (${expression})`);
+	});
+
+	it('writes a new column and a new default with their text', () => {
+		const sql = String.raw`E'C:\\in; --'::text`;
+		const change = { table: 'users', column: 'note', destructive: false };
+		expect(
+			generateMigrationSQL({
+				changes: [
+					{
+						...change,
+						kind: 'add_column',
+						details: '',
+						meta: {
+							column: {
+								name: 'note',
+								type: 'text',
+								nullable: true,
+								default: { sql },
+							},
+						},
+					},
+					{
+						...change,
+						kind: 'alter_column_default',
+						details: '',
+						meta: { default: { sql } },
+					},
+				],
+				hasDestructive: false,
+				summary: {
+					tables: { added: 0, dropped: 0 },
+					columns: { added: 1, dropped: 0, altered: 1 },
+					indexes: { added: 0, dropped: 0 },
+					constraints: { added: 0, dropped: 0, altered: 0 },
+				},
+			}),
+		).toEqual([
+			`ALTER TABLE "users" ALTER COLUMN "note" SET DEFAULT ${sql};`,
+			`ALTER TABLE "users" ADD COLUMN "note" TEXT DEFAULT ${sql};`,
+		]);
 	});
 
 	it('still writes a Unicode-escape literal without a backslash', () => {

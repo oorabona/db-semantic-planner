@@ -79,7 +79,7 @@ import {
 	validateEnumLabel,
 } from './phases/utils.js';
 import { renderPolicyClauses } from './policy-clauses.js';
-import { escapeCanonicalSqlLiterals } from './rendered-sql.js';
+import { escapeCanonicalSqlLiterals, writableSql } from './rendered-sql.js';
 import {
 	collectReferencedKeyRemovalConflicts,
 	DataMigrationRequiredError,
@@ -2223,10 +2223,7 @@ function changeToDownSQL(
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR | undefined;
 			if (!check) return { sql: undefined, destructive: true };
-			// PostgreSQL wrote this text, so its backslashes are read as they are.
-			const expression = escapeCanonicalSqlLiterals(
-				renderCheckConstraintClause(check),
-			);
+			const expression = writableSql(renderCheckConstraintClause(check));
 			if (!isEngineCanonicalCheck(check)) {
 				validateCheckExpression(
 					expression,

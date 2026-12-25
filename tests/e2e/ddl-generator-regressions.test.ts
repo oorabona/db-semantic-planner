@@ -37,6 +37,7 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
+import pg from 'pg';
 import {
 	afterAll,
 	afterEach,
@@ -45,6 +46,7 @@ import {
 	describe,
 	expect,
 	it,
+	onTestFinished,
 } from 'vitest';
 import { guardedDrop } from '../../packages/adapter-pgsql/src/__tests__/helpers/guarded-drop.js';
 import { CliFixtures, executeCli } from './testkit/cli.js';
@@ -98,6 +100,7 @@ describe('#484 generated DROP guards', () => {
 		enums?: Map<string, EnumIR>,
 		extensions?: ModelIR['extensions'],
 		sequences?: Map<string, SequenceIR>,
+		pool?: pg.Pool,
 	) {
 		const physical = createPgPhysicalModel({
 			mode: 'logical',
@@ -111,7 +114,7 @@ describe('#484 generated DROP guards', () => {
 			),
 		});
 		return comparePgDatabaseSchema(
-			createPgAdapter(await getTestPool()),
+			createPgAdapter(pool ?? (await getTestPool())),
 			physical,
 		);
 	}
@@ -585,60 +588,71 @@ export default db;
 			},
 		);
 
-		it('compares a literal by its value, and creates its policy and CHECK again in DOWN (#2092)', async () => {
-			const policy = {
-				name: 'p',
-				using: String.raw`(note <> E'C:\\temp; --'::text)`,
-				withCheck: String.raw`(note <> E'\\'::text)`,
-			};
-			const columns: TableIR['columns'] = [
-				id,
-				{ name: 'note', type: 'text', nullable: true },
-			];
-			const declared = {
-				...declare(policy, columns),
-				checkConstraints: [
-					{ name: 'digits', expression: String.raw`note ~ E'^\\d+$'` },
-				],
-			};
-			const checks = async () =>
-				(
-					await (
-						await getTestPool()
-					).query(
-						"SELECT pg_get_constraintdef(oid) AS sql FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'c'",
-						[`${namespace}.employees`],
-					)
-				).rows;
-			const digits = [{ sql: String.raw`CHECK ((note ~ '^\d+$'::text))` }];
-			await executeDdl(generatePhysicalMigrationSQL(await compare([declared])));
-			const before = await livePolicy();
-			expect(before).toMatchObject([
-				{
-					qual: String.raw`(note <> 'C:\temp; --'::text)`,
-					with_check: String.raw`(note <> '\'::text)`,
-				},
-			]);
-			expect((await compare([declared])).changes).toEqual([]);
-			const other = {
-				...policy,
-				using: String.raw`(note <> E'C:\\tmp'::text)`,
-			};
-			expect(
-				(await compare([{ ...declared, policies: [other] }])).changes.map(
-					({ kind }) => kind,
-				),
-			).toEqual(['drop_policy', 'create_policy']);
-			expect(await checks()).toEqual(digits);
-			const removed = await compare([
-				{ ...declared, policies: [], checkConstraints: [] },
-			]);
-			await executeDdl(generatePhysicalMigrationSQL(removed));
-			expect([await livePolicy(), await checks()]).toEqual([[], []]);
-			await executeDdl(generatePhysicalDownSQL(removed));
-			expect(await livePolicy()).toEqual(before);
-			expect(await checks()).toEqual(digits);
-		});
+		it.each(['on', 'off'])(
+			'compares a backslash of a literal by its value, and creates its policy and CHECK again in DOWN, with standard_conforming_strings %s (#2092)',
+			async (setting) => {
+				const pool = new pg.Pool({
+					connectionString: process.env.DATABASE_URL,
+					max: 1,
+					options: `-c standard_conforming_strings=${setting}`,
+				});
+				onTestFinished(() => pool.end());
+				const read = (tables: readonly TableIR[]) =>
+					compare(tables, undefined, undefined, undefined, pool);
+				const policy = {
+					name: 'p',
+					using: String.raw`(note <> E'C:\\temp; --'::text)`,
+					withCheck: String.raw`(note <> E'\\'::text)`,
+				};
+				const columns: TableIR['columns'] = [
+					id,
+					{ name: 'note', type: 'text', nullable: true },
+				];
+				const declared = {
+					...declare(policy, columns),
+					checkConstraints: [
+						{ name: 'digits', expression: String.raw`note ~ E'^\\d+$'` },
+					],
+				};
+				const checks = async () =>
+					(
+						await (
+							await getTestPool()
+						).query(
+							"SELECT pg_get_constraintdef(oid) AS sql FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'c'",
+							[`${namespace}.employees`],
+						)
+					).rows;
+				const digits = [{ sql: String.raw`CHECK ((note ~ '^\d+$'::text))` }];
+				await executeDdl(generatePhysicalMigrationSQL(await read([declared])));
+				const before = await livePolicy();
+				expect(before).toMatchObject([
+					{
+						qual: String.raw`(note <> 'C:\temp; --'::text)`,
+						with_check: String.raw`(note <> '\'::text)`,
+					},
+				]);
+				expect((await read([declared])).changes).toEqual([]);
+				for (const other of [
+					{ ...policy, using: String.raw`(note <> E'C:\\tmp'::text)` },
+					{ ...policy, withCheck: String.raw`(note <> E'\\\\'::text)` },
+				])
+					expect(
+						(await read([{ ...declared, policies: [other] }])).changes.map(
+							({ kind }) => kind,
+						),
+					).toEqual(['drop_policy', 'create_policy']);
+				expect(await checks()).toEqual(digits);
+				const removed = await read([
+					{ ...declared, policies: [], checkConstraints: [] },
+				]);
+				await executeDdl(generatePhysicalMigrationSQL(removed));
+				expect([await livePolicy(), await checks()]).toEqual([[], []]);
+				await executeDdl(generatePhysicalDownSQL(removed));
+				expect(await livePolicy()).toEqual(before);
+				expect(await checks()).toEqual(digits);
+			},
+		);
 
 		it.each([{}, { includeDestructive: false }])(
 			'creates a removed policy again with its role, with the options %o',
