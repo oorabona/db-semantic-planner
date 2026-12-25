@@ -585,24 +585,31 @@ export async function readPgRemovalEffectsClosure(input: {
 }
 
 /**
- * Why a plan cannot remove these tables: PostgreSQL drops the partitions of a
- * table with it, so each partition must be a table that the plan removes too and
- * that dbsp manages.
+ * The first partition that a removal would take away against the plan, as a
+ * reason to refuse it. PostgreSQL removes the partitions of a table with it, so
+ * each partition of `tables` must be one of the `removedTables` of the plan and
+ * dbsp must manage it. A partition whose concurrent detach did not finish still
+ * goes with its table, and pg_partition_tree does not list it.
  */
 export async function readPgPartitionRemovalRefusal(input: {
 	readonly executor: Queryable;
+	readonly tables: readonly LedgerAddress[];
 	readonly removedTables: readonly LedgerAddress[];
 	readonly isManaged: (address: LedgerAddress) => Promise<boolean>;
-}): Promise<string | undefined> {
-	if (input.removedTables.length === 0) return undefined;
+}): Promise<
+	{ readonly address: LedgerAddress; readonly detail: string } | undefined
+> {
+	if (input.tables.length === 0) return undefined;
 	const { rows } = await input.executor.query(
-		`SELECT namespace.nspname::text AS schema, relation.relname::text AS name, partition_namespace.nspname::text AS partition_schema, partition.relname::text AS partition_name, parent_namespace.nspname::text AS parent_schema, parent.relname::text AS parent_name ` +
-			`FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) AS removed(schema, name) JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = removed.schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = removed.name ` +
-			`CROSS JOIN LATERAL pg_catalog.pg_partition_tree(relation.oid) tree JOIN pg_catalog.pg_class partition ON partition.oid = tree.relid JOIN pg_catalog.pg_namespace partition_namespace ON partition_namespace.oid = partition.relnamespace JOIN pg_catalog.pg_class parent ON parent.oid = tree.parentrelid JOIN pg_catalog.pg_namespace parent_namespace ON parent_namespace.oid = parent.relnamespace ` +
-			`WHERE tree.relid <> relation.oid ORDER BY 1, 2, tree.level, 3, 4`,
+		`WITH RECURSIVE tree AS (` +
+			`SELECT root.position, link.inhrelid, link.inhparent, link.inhdetachpending, 1 AS level FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS root(schema, name, position) JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = root.schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = root.name JOIN pg_catalog.pg_inherits link ON link.inhparent = relation.oid WHERE relation.relkind = 'p' ` +
+			`UNION ALL SELECT tree.position, link.inhrelid, link.inhparent, link.inhdetachpending, tree.level + 1 FROM tree JOIN pg_catalog.pg_class relation ON relation.oid = tree.inhrelid AND relation.relkind = 'p' JOIN pg_catalog.pg_inherits link ON link.inhparent = relation.oid) ` +
+			`SELECT tree.position::pg_catalog.int4 AS position, tree.inhdetachpending AS detaching, partition_namespace.nspname::text AS partition_schema, partition.relname::text AS partition_name, parent_namespace.nspname::text AS parent_schema, parent.relname::text AS parent_name ` +
+			`FROM tree JOIN pg_catalog.pg_class partition ON partition.oid = tree.inhrelid JOIN pg_catalog.pg_namespace partition_namespace ON partition_namespace.oid = partition.relnamespace JOIN pg_catalog.pg_class parent ON parent.oid = tree.inhparent JOIN pg_catalog.pg_namespace parent_namespace ON parent_namespace.oid = parent.relnamespace ` +
+			`ORDER BY tree.position, tree.level, 3, 4`,
 		[
-			input.removedTables.map(({ schema }) => schema),
-			input.removedTables.map(({ name }) => name),
+			input.tables.map(({ schema }) => schema),
+			input.tables.map(({ name }) => name),
 		],
 	);
 	const checked = new Set<string>();
@@ -615,8 +622,12 @@ export async function readPgPartitionRemovalRefusal(input: {
 				schema === row.partition_schema && name === row.partition_name,
 		);
 		if (removed && (await input.isManaged(removed))) continue;
-		const sameSchema = row.partition_schema === row.schema;
-		return `table ${qualifiedName(row.schema, row.name)} cannot be removed: PostgreSQL also removes its partition ${partition}, which ${removed ? 'dbsp does not manage' : 'this plan does not remove'}. To keep the partition, run ALTER TABLE ${qualifiedName(row.parent_schema, row.parent_name)} DETACH PARTITION ${partition}${removed ? '; otherwise drop it yourself' : sameSchema ? '; otherwise remove it from the schema too' : ''}`;
+		const address = input.tables[Number(row.position) - 1]!;
+		const sameSchema = row.partition_schema === address.schema;
+		return {
+			address,
+			detail: `table ${qualifiedName(address.schema, address.name)} cannot be removed: PostgreSQL also removes its partition ${partition}, which ${removed ? 'dbsp does not manage' : 'this plan does not remove'}. To keep the partition, run ALTER TABLE ${qualifiedName(row.parent_schema, row.parent_name)} DETACH PARTITION ${partition}${row.detaching === true ? ' FINALIZE' : ''}${removed ? '; otherwise drop it yourself' : sameSchema ? '; otherwise remove it from the schema too' : ''}`,
+		};
 	}
 	return undefined;
 }

@@ -98,7 +98,9 @@ write the schema with `dbsp introspect`, or add the constraints you want to keep
 PostgreSQL removes the partitions of a table with it. `apply` refuses, before it changes any
 table, a plan that removes a partitioned table when the plan does not remove one of its
 partitions too, or when dbsp does not manage that partition. The refusal names the partition.
-To keep it, detach it with `ALTER TABLE ... DETACH PARTITION`, then run `apply` again.
+To keep it, detach it with `ALTER TABLE ... DETACH PARTITION`, keep it in the schema file if it
+is in the same PostgreSQL schema, then run `apply` again. A partition that is attached while
+`apply` runs also stops the removal of its table; the changes already made stay.
 
 By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
 gives `user_name` back. Some database names do not come back: `"userName"` also

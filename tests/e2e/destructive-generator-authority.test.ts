@@ -821,21 +821,28 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			refusal: { withheldAuthority: 'destructive containment authority' },
 		});
 
+		// The schema of the run is written $S.
 		const keepsPartition = (
 			table: string,
 			partition: string,
 			reason: string,
 			parent: string,
 			advice: string,
+			partitionSchema = '$S',
 		) => ({
 			outcome: 'destructive-authority-refused',
-			detail: expect.stringMatching(
-				new RegExp(
-					`^table "\\w+"\\."${table}" cannot be removed: PostgreSQL also removes its partition "\\w+"\\."${partition}", which ${reason}\\. To keep the partition, run ALTER TABLE "\\w+"\\."${parent}" DETACH PARTITION "\\w+"\\."${partition}"${advice}$`,
-				),
-			),
-			refusal: { withheldAuthority: 'destructive containment authority' },
+			detail: `table "$S"."${table}" cannot be removed: PostgreSQL also removes its partition "${partitionSchema}"."${partition}", which ${reason}. To keep the partition, run ALTER TABLE "$S"."${parent}" DETACH PARTITION "${partitionSchema}"."${partition}"${advice}`,
+			refusal: {
+				withheldAuthority: 'destructive containment authority',
+				address: expect.objectContaining({
+					kind: 'table',
+					schema: '$S',
+					name: table,
+				}),
+			},
 		});
+		const unnamed = (result: unknown, schema: string) =>
+			JSON.parse(JSON.stringify(result).replaceAll(schema, '$S'));
 		const notRemoved = 'this plan does not remove';
 		const removeToo = '; otherwise remove it from the schema too';
 		const notManaged = 'dbsp does not manage';
@@ -887,24 +894,6 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 
 		it.each([
 			{
-				name: 'a removed parent keeps its declared partition',
-				ddl: nullable,
-				managed: [
-					['table', 'parent'],
-					['table', 'leaf'],
-				] as const,
-				tables: [table('leaf')],
-				outcome: keepsPartition(
-					'parent',
-					'leaf',
-					notRemoved,
-					'parent',
-					removeToo,
-				),
-				read: 'SELECT id FROM $S.leaf',
-				left: [{ id: 1 }],
-			},
-			{
 				name: 'a parent and its partition, both managed, go',
 				ddl: nullable,
 				managed: [
@@ -917,56 +906,16 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				left: [{ parent: null, leaf: null }],
 			},
 			{
-				name: 'a removed parent keeps a declared partition that is not managed',
-				ddl: nullable,
-				managed: [['table', 'parent']] as const,
-				tables: [table('leaf')],
-				outcome: keepsPartition(
-					'parent',
-					'leaf',
-					notRemoved,
-					'parent',
-					removeToo,
-				),
-				read: 'SELECT id FROM $S.leaf',
-				left: [{ id: 1 }],
-			},
-			{
-				name: 'nothing goes when one partition of the plan is not managed',
-				ddl: ['CREATE TABLE $S.a_first (id integer)', ...nullable],
+				name: 'a parent and its partition go when the name of the parent comes first',
+				ddl: nullable.map((sql) => sql.replaceAll('.parent', '.a_parent')),
 				managed: [
-					['table', 'a_first'],
-					['table', 'parent'],
-				] as const,
-				tables: [],
-				outcome: keepsPartition(
-					'parent',
-					'leaf',
-					notManaged,
-					'parent',
-					dropYourself,
-				),
-				read: "SELECT id, to_regclass('$S.a_first') IS NOT NULL AS first FROM $S.leaf",
-				left: [{ id: 1, first: true }],
-			},
-			{
-				name: 'a partition of a partition stays',
-				ddl: twoLevels,
-				managed: [
-					['table', 'parent'],
-					['table', 'middle'],
+					['table', 'a_parent'],
 					['table', 'leaf'],
 				] as const,
-				tables: [table('leaf')],
-				outcome: keepsPartition(
-					'(?:parent|middle)',
-					'leaf',
-					notRemoved,
-					'middle',
-					removeToo,
-				),
-				read: 'SELECT id FROM $S.leaf',
-				left: [{ id: 1 }],
+				tables: [],
+				outcome: { outcome: 'completed' },
+				read: "SELECT to_regclass('$S.a_parent') AS parent, to_regclass('$S.leaf') AS leaf",
+				left: [{ parent: null, leaf: null }],
 			},
 			{
 				name: 'a parent, its partition and the partition of that one, all managed, go',
@@ -1046,36 +995,164 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			expect(result).toEqual(outcome);
 		});
 
+		it.each([
+			{
+				name: 'a removed parent keeps its declared partition',
+				ddl: nullable,
+				managed: [
+					['table', 'parent'],
+					['table', 'leaf'],
+				] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notRemoved,
+					'parent',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'a removed parent keeps a declared partition that is not managed',
+				ddl: nullable,
+				managed: [['table', 'parent']] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notRemoved,
+					'parent',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'nothing goes when one partition of the plan is not managed',
+				ddl: ['CREATE TABLE $S.a_first (id integer)', ...nullable],
+				managed: [
+					['table', 'a_first'],
+					['table', 'parent'],
+				] as const,
+				tables: [],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notManaged,
+					'parent',
+					dropYourself,
+				),
+				read: "SELECT id, to_regclass('$S.a_first') IS NOT NULL AS first FROM $S.leaf",
+				left: [{ id: 1, first: true }],
+			},
+			{
+				name: 'a partition of a partition stays',
+				ddl: twoLevels,
+				managed: [
+					['table', 'parent'],
+					['table', 'middle'],
+					['table', 'leaf'],
+				] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'middle',
+					'leaf',
+					notRemoved,
+					'middle',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
+			const { result, rows, schema } = await run({
+				ddl,
+				managed,
+				source: source(tables),
+			});
+			expect(await rows(read)).toEqual(left);
+			expect(unnamed(result, schema)).toEqual(outcome);
+		});
+
 		it('keeps a partition that is in another schema', async () => {
 			const pool = await getTestPool();
 			const archive = `archive_${randomUUID().replaceAll('-', '')}`;
 			try {
-				const { result } = await run({
+				const { result, schema } = await run({
 					ddl: [
-						nullable[0]!,
+						...nullable,
 						`CREATE SCHEMA ${archive}`,
-						`CREATE TABLE ${archive}.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)`,
-						'INSERT INTO $S.parent VALUES (1)',
+						`CREATE TABLE ${archive}.leaf PARTITION OF $S.parent FOR VALUES FROM (5) TO (9)`,
+						'INSERT INTO $S.parent VALUES (6)',
 					],
-					managed: [['table', 'parent']],
+					managed: [
+						['table', 'parent'],
+						['table', 'leaf'],
+					],
 					source: source([]),
 				});
 				expect(
 					(await pool.query(`SELECT id FROM ${archive}.leaf`)).rows,
-				).toEqual([{ id: 1 }]);
-				expect(result).toEqual(
-					keepsPartition('parent', 'leaf', notRemoved, 'parent', ''),
+				).toEqual([{ id: 6 }]);
+				expect(unnamed(result, schema)).toEqual(
+					keepsPartition('parent', 'leaf', notRemoved, 'parent', '', archive),
 				);
 			} finally {
 				await pool.query(`DROP SCHEMA IF EXISTS ${archive} CASCADE`);
 			}
 		});
 
+		it('keeps a partition whose concurrent detach did not finish', async () => {
+			const pool = await getTestPool();
+			const { schema, database } = await fixture();
+			const at = (sql: string) => sql.replaceAll('$S', quote(schema));
+			for (const sql of nullable) await pool.query(at(sql));
+			await adopt(tableAddress(schema, database, 'parent'));
+			const reader = await pool.connect();
+			const detacher = await pool.connect();
+			try {
+				await reader.query('BEGIN');
+				await reader.query(at('SELECT id FROM $S.parent'));
+				await detacher.query("SET lock_timeout = '500ms'");
+				await expect(
+					detacher.query(
+						at('ALTER TABLE $S.parent DETACH PARTITION $S.leaf CONCURRENTLY'),
+					),
+				).rejects.toThrow('lock timeout');
+			} finally {
+				await reader.query('ROLLBACK');
+				reader.release();
+				await detacher.query('RESET lock_timeout');
+				detacher.release();
+			}
+			const result = await executeDrop({
+				schema,
+				database,
+				name: '',
+				accepts: ['accept'],
+				source: source([]),
+			});
+			expect((await pool.query(at('SELECT id FROM $S.leaf'))).rows).toEqual([
+				{ id: 1 },
+			]);
+			expect(unnamed(result, schema)).toEqual(
+				keepsPartition(
+					'parent',
+					'leaf',
+					notManaged,
+					'parent',
+					` FINALIZE${dropYourself}`,
+				),
+			);
+		});
+
 		it('keeps a partition that is attached while the plan runs', async () => {
 			const pool = await getTestPool();
 			const trigger = `attach_${randomUUID().replaceAll('-', '')}`;
 			try {
-				const { result, rows } = await run({
+				const { result, rows, schema } = await run({
 					ddl: [
 						'CREATE TABLE $S.a_first (id integer)',
 						nullable[0]!,
@@ -1093,7 +1170,9 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					source: source([]),
 				});
 				expect(await rows('SELECT id FROM $S.leaf')).toEqual([{ id: 1 }]);
-				expect(result).toEqual(undecidable());
+				expect(unnamed(result, schema)).toEqual(
+					keepsPartition('parent', 'leaf', notRemoved, 'parent', removeToo),
+				);
 			} finally {
 				await pool.query(`DROP EVENT TRIGGER IF EXISTS ${trigger}`);
 			}

@@ -1490,6 +1490,10 @@ async function runApplyInternal(
 						? defaultRefusal
 						: {
 								...defaultRefusal,
+								...(execution.outcome === 'destructive-authority-refused' &&
+								execution.refusal?.address !== undefined
+									? { address: execution.refusal.address }
+									: {}),
 								refusal: {
 									...defaultRefusal.refusal,
 									withheldAuthority,

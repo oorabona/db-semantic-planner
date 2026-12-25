@@ -124,15 +124,18 @@ describe('SC-64 refusal channel matrix', () => {
 				runId: 'run-1',
 				result: {
 					outcome: 'destructive-authority-refused',
-					detail: 'table "public"."events" cannot be removed',
+					detail: 'table "public"."ev\nents" cannot be removed',
 				},
 				refusal: preAppendRefusalFor('ERR-04', { address, state: 'managed' }),
-			})
-				.split('\n')
-				.slice(-2),
+			}).split('\n'),
 		).toEqual([
+			'destructive-authority-refused: run-1',
+			'refusal: removal containment cannot be proven',
+			'address: {"scope":"schema","engine":"postgresql","database":"fixture","schema":"public","kind":"table","name":"accounts"}',
+			'state: managed',
+			'withheld authority: destructive removal authority',
 			'resolving command: dbsp apply',
-			'detail: table "public"."events" cannot be removed',
+			'detail: table "public"."ev\\nents" cannot be removed',
 		]);
 	});
 });

@@ -164,7 +164,11 @@ export type GeneratorExecutionResult =
 			readonly outcome: 'destructive-authority-refused';
 			readonly detail: string;
 			/** The exact live authority that remained withheld at admission. */
-			readonly refusal?: { readonly withheldAuthority: string };
+			readonly refusal?: {
+				readonly withheldAuthority: string;
+				/** The refused table, when it is not the first one of the plan. */
+				readonly address?: LedgerAddress;
+			};
 	  }
 	| { readonly outcome: 'prior-step-events-refusal'; readonly detail: string }
 	| {
@@ -597,7 +601,12 @@ export async function executeGeneratorPlan(input: {
 		approvals: (input.accepts ?? []).map((value) => ({ class: value })),
 	};
 	const completedStepKeys: string[] = [];
-	let destructiveRefusal: { readonly withheldAuthority: string } | undefined;
+	let destructiveRefusal:
+		| {
+				readonly withheldAuthority: string;
+				readonly address?: LedgerAddress;
+		  }
+		| undefined;
 	let destructiveClosureReplanRequired = false;
 	const partial = (detail: string): GeneratorExecutionResult =>
 		completedStepKeys.length === 0
@@ -1359,18 +1368,25 @@ export async function executeGeneratorPlan(input: {
 				? [address]
 				: [];
 		});
-		const partitionRefusal = (executor: LedgerQueryable) =>
+		const partitionRefusal = (
+			executor: LedgerQueryable,
+			tables: readonly LedgerAddress[],
+		) =>
 			readPgPartitionRemovalRefusal({
 				executor,
+				tables,
 				removedTables,
 				isManaged: (candidate) => managed(executor, candidate),
 			});
-		const refusedPartition = await partitionRefusal(input.pool);
+		const refusedPartition = await partitionRefusal(input.pool, removedTables);
 		if (refusedPartition !== undefined)
 			return {
 				outcome: 'destructive-authority-refused',
-				detail: refusedPartition,
-				refusal: { withheldAuthority: 'destructive containment authority' },
+				detail: refusedPartition.detail,
+				refusal: {
+					withheldAuthority: 'destructive containment authority',
+					address: refusedPartition.address,
+				},
 			};
 		for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
 			const step = steps[stepIndex]!;
@@ -1669,6 +1685,7 @@ export async function executeGeneratorPlan(input: {
 					reservation: childReservation,
 				});
 			}
+			let attachedPartition: Awaited<ReturnType<typeof partitionRefusal>>;
 			const admitRequest = {
 				plan: claim,
 				reservations: [baseReservation],
@@ -1685,6 +1702,8 @@ export async function executeGeneratorPlan(input: {
 						planDigest: input.planDigest,
 						approval,
 					});
+					if (step.classification === 'removal' && address.kind === 'table')
+						attachedPartition = await partitionRefusal(executor, [address]);
 					if (
 						step.classification === 'removal' &&
 						(containment?.kind !== 'all-contained-or-managed' ||
@@ -1692,8 +1711,7 @@ export async function executeGeneratorPlan(input: {
 								'all-contained-or-managed' ||
 							containment.closureDigest !==
 								lockedAuthority.containment.closureDigest ||
-							(address.kind === 'table' &&
-								(await partitionRefusal(executor)) !== undefined))
+							attachedPartition !== undefined)
 					) {
 						destructiveClosureReplanRequired = true;
 						const decision = decideDestructiveDecision(
@@ -1915,6 +1933,15 @@ export async function executeGeneratorPlan(input: {
 				return partial(
 					`destructive claim ${claim.claimId} remains pending after executing: ${executed.reason}`,
 				);
+			if (attachedPartition !== undefined)
+				return {
+					outcome: 'destructive-authority-refused',
+					detail: attachedPartition.detail,
+					refusal: {
+						withheldAuthority: 'destructive containment authority',
+						address: attachedPartition.address,
+					},
+				};
 			if (executed.kind !== 'executed-destructive-outcome')
 				return {
 					outcome: 'destructive-authority-refused',
