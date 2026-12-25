@@ -389,7 +389,7 @@ If a date or timestamp column can hold `infinity`, check the value before you ca
 | `deferred` | Defer the check by default (`DEFERRABLE INITIALLY DEFERRED`) |
 | `notValid` | Do not check the existing rows when the foreign key is added (`NOT VALID`) |
 | `notEnforced` | Never check the foreign key (`NOT ENFORCED`, PostgreSQL 18 and later) |
-| `name` | The constraint's name in the database, exactly as written: `dbCasing` does not map it |
+| `name` | The constraint's name in the database, exactly as written: `dbCasing` does not map it. A foreign key that has [another name in the database](/guide/schema-versioning#keys-and-foreign-keys) is reported, not renamed |
 | `schema` | The schema of a referenced table [outside the model](#a-table-in-another-schema); the table and `references` then take their database names |
 | `as` | Custom name for this relation direction |
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
