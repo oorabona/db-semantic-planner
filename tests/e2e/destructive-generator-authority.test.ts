@@ -946,6 +946,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				read: "SELECT (SELECT array_agg(id) FROM $S.kept) AS ids, to_regclass('$S.kept_gone') AS index, (SELECT array_agg(attname::text) FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attnum > 0 AND NOT attisdropped) AS columns",
 				left: [{ ids: [1], index: null, columns: ['id'] }],
 			},
+			{
+				name: 'a NOT NULL column goes',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer NOT NULL)',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept')],
+				outcome: { outcome: 'completed' },
+				read: 'SELECT * FROM $S.kept',
+				left: [{ id: 1 }],
+			},
 		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
 			const { result, rows } = await run({
 				ddl,
@@ -1540,6 +1555,29 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		} finally {
 			await pool.query(`DROP SCHEMA IF EXISTS ${quote(archive)} CASCADE`);
 		}
+	});
+
+	it('counts the NOT NULL of a removed column as part of it, and nothing else', async () => {
+		const { schema, database } = await fixture();
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${quote(schema)}.kept (plain integer NOT NULL, checked integer NOT NULL CONSTRAINT positive CHECK (checked > 0))`,
+		);
+		const closureOf = async (column: string) =>
+			(
+				await readPgRemovalEffectsClosure({
+					executor: pool,
+					root: {
+						...tableAddress(schema, database, 'kept'),
+						kind: 'column',
+						name: column,
+						parent: tableAddress(schema, database, 'kept'),
+					} as Parameters<typeof readPgRemovalEffectsClosure>[0]['root'],
+					isManaged: async () => false,
+				})
+			).kind;
+		expect(await closureOf('plain')).toBe('all-contained-or-managed');
+		expect(await closureOf('checked')).toBe('reaches-unmanaged');
 	});
 
 	it('OBL-CTRL4 / OBL-AUTH8 containment: a superuser-planted pg_catalog dependent is positive unmanaged evidence and no removal DDL is issued', async () => {
