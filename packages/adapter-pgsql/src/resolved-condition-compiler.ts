@@ -2,7 +2,7 @@ import { isDate } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	escapeDiagnosticText,
-	getOuterOperandModel,
+	getDeclaringModel,
 	getRelationalReadPolicy,
 	validateTypeName,
 } from '@dbsp/core/internal';
@@ -17,6 +17,7 @@ import type {
 	ResolvedParameter,
 	ResolvedProjection,
 	ResolvedRange,
+	ResolvedRelationPredicate,
 	ResolvedRhs,
 	ResolvedSubqueryBody,
 } from '@dbsp/types';
@@ -297,7 +298,6 @@ export function withIssuedReadDeps(
 		: {
 				...deps,
 				...authority,
-				typeLookupModel: deps.typeLookupModel ?? deps.model,
 			};
 }
 
@@ -309,7 +309,6 @@ export function withReadModel(
 		? deps
 		: {
 				...deps,
-				typeLookupModel: deps.typeLookupModel ?? deps.model,
 				...physicalReadAuthority(
 					model,
 					deps.schemaName,
@@ -318,12 +317,15 @@ export function withReadModel(
 			};
 }
 
-function operandContext(
-	operand: ResolvedColumnOperand,
+/**
+ * A column of an enclosing query, or a relation from it, has the names and types
+ * of the schema that declares it.
+ */
+function declaringContext(
+	read: ResolvedColumnOperand | ResolvedRelationPredicate,
 	ctx: CompilerContext,
 ): CompilerContext {
-	const model =
-		operand.kind === 'outerRef' ? getOuterOperandModel(operand) : undefined;
+	const model = getDeclaringModel(read);
 	return model === undefined || model === ctx.model
 		? ctx
 		: {
@@ -351,7 +353,7 @@ function address(
 			: operand.range.alias;
 	return resolveAddressedColumn(
 		{ ...operand, range: { ...operand.range, alias } },
-		operandContext(operand, ctx),
+		declaringContext(operand, ctx),
 		correlationRelation,
 		enclosing,
 	);
@@ -369,6 +371,7 @@ function metadata(
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
+	ctx = declaringContext(operand, ctx);
 	const { binding } = address(operand, ctx);
 	return resolveAddressedColumnMetadata(
 		binding.pendingOutputNames === undefined
@@ -384,6 +387,7 @@ function columnType(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string | undefined {
+	ctx = declaringContext(operand, ctx);
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -415,6 +419,7 @@ function operandDeclaration(
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
+	ctx = declaringContext(operand, ctx);
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -460,13 +465,7 @@ function jsonOperand(
 	inList = false,
 ): JsonOperand | undefined {
 	if (operand === undefined || operand.kind === 'aggregate') return undefined;
-	// The query that reads the column declares it: the model of the statement
-	// that contains the query can lack the column, or give it another type.
-	const { output, col } = operandDeclaration(
-		operand,
-		{ ...operandContext(operand, ctx), typeLookupModel: undefined },
-		state,
-	);
+	const { output, col } = operandDeclaration(operand, ctx, state);
 	if (output !== undefined && provenJsonDocument(output))
 		return { name: operand.column, arrayIsDocument: true };
 	if (output !== undefined && output.shape.kind !== 'scalar') return undefined;
@@ -526,6 +525,7 @@ function comparisonType(
 	state: CompilerState,
 ): ComparisonParameterType | undefined {
 	if (operand.kind === 'aggregate') return undefined;
+	ctx = declaringContext(operand, ctx);
 	const { output, col } = operandDeclaration(operand, ctx, state);
 	const source = output?.source;
 	const declared =
@@ -565,8 +565,7 @@ function comparisonType(
 			return { cast: base };
 	}
 	if (isArray || col?.type === 'uuid' || builtin) return undefined;
-	const enumType =
-		ctx.typeLookupModel?.enums?.get(name) ?? ctx.model?.enums?.get(name);
+	const enumType = ctx.model?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
 		return undefined;
@@ -882,7 +881,6 @@ function compileResolvedSubqueryBodyUnchecked(
 		ctx = {
 			...ctx,
 			...authority,
-			typeLookupModel: ctx.typeLookupModel ?? ctx.model,
 		};
 	const selected =
 		body.use === 'in'
@@ -1522,6 +1520,9 @@ function compileResolvedConditionUnchecked(
 		}
 		case 'relation': {
 			if (tree.vacuous) return booleanConstNode(true);
+			const declaring = declaringContext(tree, ctx);
+			if (declaring !== ctx)
+				return compileResolvedConditionUnchecked(tree, declaring, state);
 			let predicate = tree.predicate && visit(tree.predicate);
 			// A row for which the condition is NULL does not satisfy it.
 			if (predicate && tree.quantifier === 'every')
