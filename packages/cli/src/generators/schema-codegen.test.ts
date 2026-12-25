@@ -663,9 +663,7 @@ describe('generateSchemaFileWithDiagnostics', () => {
 
 			const result = generateSchemaCode(model, { dbCasing: 'snake_case' });
 
-			expect(result).toContain(
-				"export const dbCasing = 'snake_case' as const;",
-			);
+			expect(result).toContain("export const dbCasing = 'snake_case';");
 		});
 
 		it('adds adapter import when dbCasing is set', () => {
@@ -692,7 +690,7 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			const result = generateSchemaCode(model, { dbCasing: 'preserve' });
 
 			expect(result.trimEnd().split('\n').at(-1)).toBe(
-				"export const dbCasing = 'preserve' as const;",
+				"export const dbCasing = 'preserve';",
 			);
 			expect(result).not.toContain('Usage: columns');
 		});
@@ -1566,9 +1564,7 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			expect(result).toContain('/* from: text */');
 
 			// --- dbCasing export ---
-			expect(result).toContain(
-				"export const dbCasing = 'snake_case' as const;",
-			);
+			expect(result).toContain("export const dbCasing = 'snake_case';");
 			expect(result).toContain('createPgAdapter(pool');
 
 			// --- Syntactic validity: balanced braces ---
@@ -1601,7 +1597,7 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			expect(result).toContain("ref('user_profiles')");
 			expect(result).not.toContain('userProfiles');
 			expect(result.trimEnd().split('\n').at(-1)).toBe(
-				"export const dbCasing = 'preserve' as const;",
+				"export const dbCasing = 'preserve';",
 			);
 			expect(result).not.toContain('Usage: columns');
 		});

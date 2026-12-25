@@ -276,8 +276,8 @@ const FACTS: Readonly<
 		kind: 'indexOrder',
 		say: (names, several) =>
 			several
-				? `has the indexes ${names}, each with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.`
-				: `has the index ${names} with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.`,
+				? `has the indexes ${names}, each with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.`
+				: `has the index ${names} with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.`,
 	},
 	collation: {
 		kind: 'collation',

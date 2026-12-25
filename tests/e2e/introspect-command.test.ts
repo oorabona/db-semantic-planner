@@ -5619,7 +5619,7 @@ void dbSchema.tables.parents.child;
 				'',
 				'export default dbSchema;',
 				'',
-				"export const dbCasing = 'preserve' as const;",
+				"export const dbCasing = 'preserve';",
 				'',
 			]);
 		});
@@ -6187,16 +6187,18 @@ void dbSchema.tables.parents.child;
 				'--db-casing',
 				'preserve',
 			]);
-			const generate = (...casing: string[]) => {
-				const answer = executeCli(dirname(output), [
+			const run = (file: string, ...casing: string[]) =>
+				executeCli(dirname(output), [
 					'generate',
 					'ddl',
 					'--schema',
-					output,
+					file,
 					'--schema-name',
 					'copy',
 					...casing,
 				]);
+			const generate = (...casing: string[]) => {
+				const answer = run(output, ...casing);
 				expect(answer.status).toBe(0);
 				return answer.stdout.trim();
 			};
@@ -6204,6 +6206,23 @@ void dbSchema.tables.parents.child;
 				`CREATE TABLE "copy"."${name}" (\n  "id" INTEGER NOT NULL,\n  "${area}" INTEGER NOT NULL,\n  "area_code" INTEGER,\n  CONSTRAINT "pk_${name}" PRIMARY KEY ("id")\n);`;
 			expect(generate()).toBe(table('Employees', 'areaCode'));
 			expect(generate('--casing', 'none')).toBe(generate());
+			// The option wins over the file: both columns become area_code.
+			expect(run(output, '--casing', 'snake').status).not.toBe(0);
+			const script = output.replace(/\.ts$/, '.js');
+			await writeFile(script, await readFile(output));
+			// Node.js alone, without a loader for TypeScript.
+			const dbCasing = JSON.parse(
+				execFileSync(
+					process.execPath,
+					[
+						'--input-type=module',
+						'--eval',
+						`console.log(JSON.stringify((await import(${JSON.stringify(pathToFileURL(script).href)})).dbCasing))`,
+					],
+					{ encoding: 'utf8', cwd: dirname(output) },
+				),
+			);
+			expect(dbCasing).toBe('preserve');
 		});
 
 		it('gives the DDL of the command the types, enums, CHECK constraints and sequences', async () => {
@@ -7839,7 +7858,7 @@ saved | select moods`.all(),
 					CONSTRAINT x_m EXCLUDE USING btree (m DESC NULLS LAST WITH =));`);
 			expect(await warnings(source)).toEqual([
 				'Table "items" has the EXCLUDE constraint "x_m". A copy does not have it.',
-				'Table "items" has the index "x_m" with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
+				'Table "items" has the index "x_m" with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
 			]);
 		});
 
@@ -7876,8 +7895,8 @@ saved | select moods`.all(),
 			expect(
 				(await warnings(source)).filter((text) => text.includes('index')),
 			).toEqual([
-				'Table "items" has the indexes "i_collation", "i_first", "i_second", each with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
-				'Table "parts" has the index "i_parts" with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
+				'Table "items" has the indexes "i_collation", "i_first", "i_second", each with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
+				'Table "parts" has the index "i_parts" with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
 			]);
 		});
 
@@ -7903,11 +7922,9 @@ saved | select moods`.all(),
 			expect(await warnings(source, { tables: ['second'] })).toEqual([
 				sequence,
 			]);
-			expect(
-				(await warnings(source, { tables: ['computed'] })).filter((text) =>
-					text.includes('sequence'),
-				),
-			).toEqual([]);
+			expect(await warnings(source, { tables: ['computed'] })).toEqual([
+				'Table "computed" has the generated column "r". A copy has an ordinary column.',
+			]);
 		});
 
 		it('says nothing of the order of an invalid index', async () => {
@@ -7919,7 +7936,7 @@ saved | select moods`.all(),
 			expect(
 				(await warnings(source)).filter((text) => text.includes('index')),
 			).toEqual([
-				'Table "part" has the index "i_valid" with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
+				'Table "part" has the index "i_valid" with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
 			]);
 		});
 

@@ -730,7 +730,8 @@ that is `NOT VALID`, and comments.
 These warnings are about the declaration. `model` has some of these facts, such as row-level security, and the DDL of a physical
 model made from it creates them. Read the schema with a role that can read all the facts, such as the owner: the warnings do
 not name a table on which the role has no privilege. They do not list grants, owners, functions, extended statistics, column storage and
-compression, tablespaces, publications, nor that an index is invalid: compare with `pg_dump --schema-only` when they matter.
+compression, tablespaces and publications: compare with `pg_dump --schema-only` when they matter. They do not say that an index is
+invalid: read `indisvalid` in `pg_index`.
 
 **Names that do not come back.** With `snake_case`, `"userName"` becomes `userName`, which a query writes as `user_name`:
 `warnings` names such a table or column. When the new name belongs to another column of the table, or to another table, view

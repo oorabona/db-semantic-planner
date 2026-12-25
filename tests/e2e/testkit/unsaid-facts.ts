@@ -138,7 +138,7 @@ export const UNSAID_FACTS_WARNINGS: readonly string[] = [
 	'Enum "no_label" has no labels. A copy does not have it.',
 	'Table "collated" has columns with a collation of their own: "a" ("C"), "b" ("POSIX"). A copy has the ones of their types.',
 	'Table "commented" has comments on itself and on the columns "b", "c". A copy does not have them.',
-	'Table "index_order" has the indexes "i_collation", "i_order", each with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
+	'Table "index_order" has the indexes "i_collation", "i_order", each with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
 	'Table "not_valid" has a NOT NULL that is NOT VALID on the column "a". A copy has an ordinary NOT NULL.',
 	'Table "policy_only" has a comment on itself. A copy does not have it.',
 	'Table "storage" has the storage parameters "autovacuum_enabled", "fillfactor". A copy does not have them.',
@@ -341,5 +341,5 @@ export default dbSchema;
  * });
  * \`\`\`
  */
-export const dbCasing = 'snake_case' as const;
+export const dbCasing = 'snake_case';
 `;

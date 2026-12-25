@@ -481,7 +481,8 @@ export function generateSchemaFileWithDiagnostics(
 		lines.push(' */');
 	}
 	// Without it, `generate ddl` takes snake_case and the other commands preserve.
-	lines.push(`export const dbCasing = '${casing}' as const;`);
+	// No `as const`: the file can be JavaScript.
+	lines.push(`export const dbCasing = '${casing}';`);
 	lines.push('');
 
 	return {

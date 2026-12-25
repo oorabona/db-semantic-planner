@@ -888,7 +888,7 @@ matrixDescribe(matrixSuiteName, () => {
 					'Table "items" has the EXCLUDE constraint "items_during". A copy does not have it.',
 					'Table "items" has options on the constraints "items_n" (NULLS NOT DISTINCT), "items_pkey" (DEFERRABLE). A copy does not have these options.',
 					'Table "items" has the generated column "twice". A copy has an ordinary column.',
-					'Table "items" has the index "items_order" with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
+					'Table "items" has the index "items_order" with an order or a collation of its own. An index that the declaration creates has the default order and the collation of its column.',
 				]);
 			} finally {
 				await dropOwnedMatrixSchema(owned);
