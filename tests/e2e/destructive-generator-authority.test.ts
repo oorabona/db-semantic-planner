@@ -569,7 +569,7 @@ async function executeDrop(input: {
 	/** The schema module; a schema without any object by default. */
 	source?: string;
 	replace?: readonly string[];
-	/** The acceptance covers these tables and indexes only. */
+	/** The scope that the acceptance is limited to; an empty list sets no limit. */
 	scope?: readonly { kind: string; name: string }[];
 	/** Receives the refusal that the command prints. */
 	onRefusal?: (refusal: unknown) => void;
@@ -1399,7 +1399,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		});
 
 		it('says that nothing was applied when the steps before the refusal had nothing to do (#2144)', async () => {
-			const { result, rows } = await run({
+			const { result, refusal, rows, schema } = await run({
 				ddl: [
 					'CREATE TABLE $S.items (id integer NOT NULL)',
 					'CREATE TABLE $S.old_items (id integer)',
@@ -1415,30 +1415,46 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: 'destructive-authority-refused',
 				detail:
 					'admitted operation refuses destructive approval outside its scope or trust root',
+				refusedStepKey: 'generator:0',
 				refusal: {
 					withheldAuthority: 'destructive operator acceptance authority',
 				},
+			});
+			expect(refusal).toMatchObject({
+				address: { kind: 'table', schema, name: 'old_items' },
 			});
 			expect(
 				await rows("SELECT to_regclass('$S.old_items') IS NOT NULL AS kept"),
 			).toEqual([{ kept: true }]);
 		});
 
-		it.each(['text', 'json'])(
-			'prints a removal refused after another one and exits with 11, as %s (#2144)',
-			async (format) => {
+		it.each([
+			{ format: 'text', first: 'removed', exitCode: 11 },
+			{ format: 'json', first: 'removed', exitCode: 11 },
+			{ format: 'text', first: 'already adopted', exitCode: 59 },
+			{ format: 'json', first: 'already adopted', exitCode: 59 },
+		])(
+			'prints a removal refused after a table $first and exits with $exitCode, as $format (#2144)',
+			async ({ format, first, exitCode }) => {
+				const partial = first === 'removed';
+				const outcome = partial
+					? 'partially-applied'
+					: 'destructive-authority-refused';
 				const { schema, database: databaseId } = await fixture();
 				const pool = await getTestPool();
 				for (const name of ['a_first', 'b_second']) {
 					await pool.query(
-						`CREATE TABLE ${quote(schema)}.${name} (id integer)`,
+						`CREATE TABLE ${quote(schema)}.${name} (id integer NOT NULL)`,
 					);
 					await adopt(tableAddress(schema, databaseId, name));
 				}
 				const file = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
 				const policy = `${file}.json`;
 				schemaFiles.push(file, policy);
-				await writeFile(file, source([]));
+				await writeFile(
+					file,
+					source(partial ? [] : [table('a_first', {}, { adopt: true })]),
+				);
 				const apply = (...args: string[]) =>
 					executeCli(process.cwd(), [
 						'apply',
@@ -1466,7 +1482,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				);
 				const applied = apply('--yes', '--accept-policy', policy);
 				expect(applied.stderr).toBe('');
-				expect(applied.status).toBe(11);
+				expect(applied.status).toBe(exitCode);
 				const detail =
 					'admitted operation refuses destructive approval outside its scope or trust root';
 				const refusal = {
@@ -1479,15 +1495,19 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				if (format === 'json') {
 					const document = JSON.parse(applied.stdout);
 					expect(document).toMatchObject({
-						outcome: 'partially-applied',
-						exitCode: 11,
+						outcome,
+						exitCode,
 						apply: {
-							outcome: 'partially-applied',
+							outcome,
 							result: {
-								outcome: 'partially-applied',
+								outcome,
 								detail,
-								completedStepKeys: ['generator:0'],
-								notStartedStepKeys: ['generator:1'],
+								...(partial
+									? {
+											completedStepKeys: ['generator:0'],
+											notStartedStepKeys: ['generator:1'],
+										}
+									: { refusedStepKey: 'generator:0' }),
 								refusal: { withheldAuthority: refusal.withheldAuthority },
 							},
 							refusal: { address, refusal: { code: 'ERR-04', ...refusal } },
@@ -1496,14 +1516,22 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					return;
 				}
 				const printed = applied.stdout.slice(
-					applied.stdout.indexOf('partially-applied: '),
+					applied.stdout.indexOf(`${outcome}: `),
 				);
-				expect(printed.trimEnd().split('\n')).toEqual([
-					expect.stringMatching(/^partially-applied: dbsp-generator-/),
-					'completed: generator:0',
-					'not started: generator:1',
+				const lines = printed.trimEnd().split('\n');
+				const printedAddress = lines.find((line) =>
+					line.startsWith('address: '),
+				);
+				expect(JSON.parse(printedAddress!.slice('address: '.length))).toEqual(
+					address,
+				);
+				expect(lines).toEqual([
+					expect.stringMatching(new RegExp(`^${outcome}: dbsp-generator-`)),
+					...(partial
+						? ['completed: generator:0', 'not started: generator:1']
+						: []),
 					`refusal: ${refusal.cause}`,
-					expect.stringMatching(/^address: .*"name":"b_second"/),
+					printedAddress,
 					`state: ${refusal.state}`,
 					`withheld authority: ${refusal.withheldAuthority}`,
 					`resolving command: ${refusal.resolvingCommand}`,

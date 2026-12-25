@@ -1522,7 +1522,11 @@ async function runApplyInternal(
 						: (execution.outcome as ApplyOutcome),
 					persisted.plan,
 					undefined,
-					stoppedByRefusal ? execution.notStartedStepKeys[0] : undefined,
+					stoppedByRefusal
+						? execution.notStartedStepKeys[0]
+						: execution.outcome === 'destructive-authority-refused'
+							? execution.refusedStepKey
+							: undefined,
 				);
 				const withheldAuthority =
 					execution.outcome === 'destructive-authority-refused' ||

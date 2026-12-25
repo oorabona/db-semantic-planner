@@ -175,6 +175,8 @@ export type GeneratorExecutionResult =
 	| {
 			readonly outcome: 'destructive-authority-refused';
 			readonly detail: string;
+			/** The step that was refused, when the steps before it had nothing to do. */
+			readonly refusedStepKey?: string | undefined;
 			readonly refusal?: DestructiveRefusal;
 	  }
 	| { readonly outcome: 'prior-step-events-refusal'; readonly detail: string }
@@ -686,12 +688,21 @@ export async function executeGeneratorPlan(input: {
 	const refusedStep = (
 		detail: string,
 		refusal: DestructiveRefusal | undefined,
-	): GeneratorExecutionResult => ({
-		...(completedStepKeys.length === unchangedSteps
-			? { outcome: 'destructive-authority-refused', detail }
-			: partiallyApplied(detail)),
-		...(refusal === undefined ? {} : { refusal }),
-	});
+	): GeneratorExecutionResult => {
+		const stopped = partiallyApplied(detail);
+		return {
+			...(completedStepKeys.length === unchangedSteps
+				? {
+						outcome: 'destructive-authority-refused',
+						detail,
+						...(unchangedSteps === 0
+							? {}
+							: { refusedStepKey: stopped.notStartedStepKeys[0] }),
+					}
+				: stopped),
+			...(refusal === undefined ? {} : { refusal }),
+		};
+	};
 	const buildCreationOutcome = (
 		step: NormalizedManagedStep,
 		address: LedgerAddress,
