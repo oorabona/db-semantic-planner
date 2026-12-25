@@ -18,7 +18,6 @@ import {
 import type { LoadedSchema } from '../utils/schema-loader.js';
 import { formatCsv, parseCsvFile } from './csv.js';
 import type { DbConnection } from './db-connection.js';
-import { exportedRows } from './printed-rows.js';
 import type { QueryMode } from './types.js';
 
 /** Shared state interface used by dot-commands and batch mode. */
@@ -441,28 +440,6 @@ async function handleImport(
 	}
 }
 
-/**
- * The columns whose type has no empty text as a value, such as a date.
- * Some types that do have one, such as `bytea`, share a category with others,
- * so these are named. Any other column keeps the empty text.
- */
-const NO_EMPTY_TEXT = `
-	SELECT a.attname
-	FROM pg_catalog.pg_attribute a
-	JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-	WHERE a.attrelid = pg_catalog.to_regclass($1)
-		AND a.attnum > 0
-		AND CASE t.typcategory
-			WHEN 'E' THEN NOT EXISTS (
-				SELECT FROM pg_catalog.pg_enum e
-				WHERE e.enumtypid IN (t.oid, t.typbasetype) AND e.enumlabel = ''
-			)
-			WHEN 'U' THEN pg_catalog.format_type(
-				CASE t.typtype WHEN 'd' THEN t.typbasetype ELSE t.oid END, NULL
-			) IN ('json', 'jsonb', 'uuid', 'macaddr', 'macaddr8')
-			ELSE t.typcategory IN ('A', 'B', 'C', 'D', 'G', 'I', 'N', 'R', 'T')
-		END`;
-
 async function handleLoad(
 	arg: string,
 	schema: LoadedSchema,
@@ -541,18 +518,6 @@ async function handleLoad(
 			};
 		}
 
-		const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
-		const table = `${schemaPrefix}"${tableName}"`;
-		const emptyIsNull = new Set<unknown>();
-		if (
-			csvData.rows.some((row) => validColumns.some((col) => row[col] === null))
-		) {
-			const { rows } = await state.dbConnection.executeRaw(NO_EMPTY_TEXT, [
-				table,
-			]);
-			for (const { attname } of rows) emptyIsNull.add(attname);
-		}
-
 		// Batch insert (100 rows per batch to avoid parameter limit)
 		const BATCH_SIZE = 100;
 		let totalInserted = 0;
@@ -565,14 +530,15 @@ async function handleLoad(
 			for (const row of batch) {
 				const placeholders: string[] = [];
 				for (const col of validColumns) {
-					params.push(row[col] ?? (emptyIsNull.has(col) ? null : ''));
+					params.push(row[col] ?? null);
 					placeholders.push(`$${params.length}`);
 				}
 				valueRows.push(`(${placeholders.join(', ')})`);
 			}
 
 			const quotedCols = validColumns.map((c) => `"${c}"`).join(', ');
-			const sql = `INSERT INTO ${table} (${quotedCols}) VALUES ${valueRows.join(', ')}`;
+			const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
+			const sql = `INSERT INTO ${schemaPrefix}"${tableName}" (${quotedCols}) VALUES ${valueRows.join(', ')}`;
 
 			dbSuccess = false;
 			const result = await state.dbConnection.executeRaw(sql, params);
@@ -668,7 +634,7 @@ async function handleDump(
 				? result.columns
 				: dumpTable.columns.map((c) => c.name);
 
-		const csv = formatCsv(exportedRows(result), columns);
+		const csv = formatCsv(result.rows, columns);
 		writeFileSync(resolvedDumpPath, `${csv}\n`, 'utf-8');
 
 		return {

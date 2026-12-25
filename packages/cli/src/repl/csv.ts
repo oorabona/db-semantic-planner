@@ -26,8 +26,7 @@ export interface CsvFormat {
 /** A parsed CSV file ready for insertion. */
 export interface CsvData {
 	readonly format: CsvFormat;
-	/** The cells by column. An empty cell without quotes is `null`. */
-	readonly rows: readonly Record<string, string | null>[];
+	readonly rows: readonly Record<string, string>[];
 }
 
 // ============================================================================
@@ -55,6 +54,7 @@ export class CsvParseError extends Error {
 // ============================================================================
 
 const CANDIDATE_SEPARATORS = [',', ';', '\t', '|'] as const;
+const CANDIDATE_QUOTES = ['"', "'"] as const;
 
 /**
  * Detect CSV format from the first N lines of a file.
@@ -99,16 +99,22 @@ export function sniffCsvFormat(
 }
 
 /**
- * Detect the quote character: a single quote only when it surrounds a cell,
- * because a text can hold an apostrophe, and no cell starts with a double one.
+ * Detect the most likely quote character from sample lines.
  */
 function detectQuoteChar(lines: readonly string[]): string {
-	const sample = lines.join('\n');
-	const doubleQuoted = /(?:^|[,;\t|\n])"/.test(sample);
-	const singleQuoted = /(?:^|[,;\t|\n])'(?:[^']|'')*'(?:[,;\t|\n]|$)/.test(
-		sample,
-	);
-	return singleQuoted && !doubleQuoted ? "'" : '"';
+	const joined = lines.join('');
+	let bestQuote = '"';
+	let bestCount = 0;
+
+	for (const q of CANDIDATE_QUOTES) {
+		const count = joined.split(q).length - 1;
+		if (count > bestCount) {
+			bestCount = count;
+			bestQuote = q;
+		}
+	}
+
+	return bestQuote;
 }
 
 /**
@@ -409,23 +415,16 @@ function tokeniseCsvContent(content: string, quoteChar: string): LogicalRow[] {
  * The rawText may contain embedded newlines inside quoted fields (RFC 4180 §2.6).
  * Uses a character-level state machine — does NOT use parseCsvLine (which is
  * single-line only and throws on unterminated quotes).
- * An empty field without quotes is `null`.
  */
 function parseLogicalRow(
 	row: LogicalRow,
 	separator: string,
 	quote: string,
-): (string | null)[] {
+): string[] {
 	const text = row.rawText;
-	const fields: (string | null)[] = [];
+	const fields: string[] = [];
 	let current = '';
 	let inQuotes = false;
-	let wasQuoted = false;
-	const endField = () => {
-		fields.push(current === '' && !wasQuoted ? null : current);
-		current = '';
-		wasQuoted = false;
-	};
 	let i = 0;
 
 	while (i < text.length) {
@@ -463,12 +462,12 @@ function parseLogicalRow(
 		} else {
 			if (ch === quote && current === '') {
 				inQuotes = true;
-				wasQuoted = true;
 				i++;
 				continue;
 			}
 			if (ch === separator) {
-				endField();
+				fields.push(current);
+				current = '';
 				i++;
 				continue;
 			}
@@ -477,7 +476,7 @@ function parseLogicalRow(
 		}
 	}
 
-	endField();
+	fields.push(current);
 	return fields;
 }
 
@@ -553,7 +552,7 @@ export async function parseCsvFile(
 	// -------------------------------------------------------------------------
 	// Phase 3 — Parse logical rows into field arrays
 	// -------------------------------------------------------------------------
-	const rows: Record<string, string | null>[] = [];
+	const rows: Record<string, string>[] = [];
 	let rowIndex = 0;
 
 	for (const logicalRow of logicalRows) {
@@ -578,10 +577,10 @@ export async function parseCsvFile(
 			);
 		}
 
-		const row: Record<string, string | null> = {};
+		const row: Record<string, string> = {};
 		for (let i = 0; i < format.columns.length; i++) {
 			// biome-ignore lint/style/noNonNullAssertion: loop invariant — i < format.columns.length guaranteed by for-loop condition
-			row[format.columns[i]!] = fields[i] ?? null;
+			row[format.columns[i]!] = fields[i] ?? '';
 		}
 		rows.push(row);
 		rowIndex++;
@@ -609,21 +608,10 @@ export function formatCsv(
 
 	const header = columns.map((c) => escapeCsvField(c)).join(',');
 	const dataLines = rows.map((row) =>
-		columns.map((col) => formatCsvCell(row[col])).join(','),
+		columns.map((col) => escapeCsvField(formatFieldValue(row[col]))).join(','),
 	);
 
 	return [header, ...dataLines].join('\n');
-}
-
-/**
- * Like `COPY`, write an empty text as `""` and `NULL` as an empty cell.
- * Quote also what the reader takes for a blank line or for a quote character.
- */
-function formatCsvCell(value: unknown): string {
-	const cell = formatFieldValue(value);
-	return typeof value === 'string' && /^(?:\s*$|')/.test(value)
-		? `"${cell.replace(/"/g, '""')}"`
-		: escapeCsvField(cell);
 }
 
 /**

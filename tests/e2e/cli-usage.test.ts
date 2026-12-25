@@ -255,9 +255,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				['nothing', 'jsonb', '{}', { nothing: '{}' }],
 				['unset', 'jsonb', 'null', { unset: 'null' }],
 			];
-			const columns = values.map(([name, type]) => `${name} ${type}`);
-
-			const start = async () => {
+			const run = async (lines: string[]) => {
 				const databaseUrl = process.env.DATABASE_URL;
 				if (!databaseUrl)
 					throw new Error('DATABASE_URL is required for CLI E2E');
@@ -265,82 +263,24 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					join(repositoryRoot, '.dbsp-cli-usage-'),
 				);
 				directories.push(directory);
-				const schema = testSchema();
-				schemas.push(schema);
-				await createSchema(schema);
-				const pool = await getTestPool();
-				const original = `${quoteIdent(schema)}.employees`;
-				const copy = `${quoteIdent(schema)}.copies`;
-				await pool.query(`CREATE TABLE ${original} (${columns.join(', ')})`);
-				await pool.query(`CREATE TABLE ${copy} (LIKE ${original})`);
-				await pool.query(
-					`INSERT INTO ${original} VALUES (${values.map((_, i) => `$${i + 1}`).join(', ')})`,
-					values.map(([, , value]) => value),
-				);
-				const table = `{ ${values.map(([name]) => `${name}: 'text'`).join(', ')} }`;
 				await writeFile(
 					join(directory, 'dbsp.schema.ts'),
-					`import { schema } from '@dbsp/core';\nexport default schema({ employees: ${table}, copies: ${table} });\n`,
+					"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: 'integer' } });\n",
 				);
-				const run = async (lines: string[]) => {
-					await writeFile(join(directory, 'input.dbsp'), lines.join('\n'));
-					const result = execute(
-						directory,
-						['repl', '--db', databaseUrl, '--input', 'input.dbsp'],
-						timeZone,
-					);
-					expect(result.status, result.stderr).toBe(0);
-					return result.stdout;
-				};
-				return { directory, schema, pool, original, copy, run };
+				await writeFile(join(directory, 'input.dbsp'), lines.join('\n'));
+				const result = execute(
+					directory,
+					['repl', '--db', databaseUrl, '--input', 'input.dbsp'],
+					timeZone,
+				);
+				expect(result.status, result.stderr).toBe(0);
+				return result.stdout;
 			};
 
-			it('come back the same from .dump and .load', async () => {
-				const { directory, schema, pool, original, copy, run } = await start();
-				await run([
-					`.use ${schema}`,
-					'.dump employees rows.csv',
-					'.load copies rows.csv',
-				]);
-				expect(await readFile(join(directory, 'rows.csv'), 'utf8')).toContain(
-					',true,',
-				);
-				// Some of these types cannot be compared, but their text can.
-				const missing = (from: string, to: string) =>
-					pool.query(
-						`SELECT t::text FROM ${from} t EXCEPT SELECT t::text FROM ${to} t`,
-					);
-				expect(
-					(await pool.query(`SELECT count(*)::int AS n FROM ${copy}`)).rows,
-				).toEqual([{ n: 1 }]);
-				expect((await missing(original, copy)).rows).toEqual([]);
-				expect((await missing(copy, original)).rows).toEqual([]);
-			}, 60_000);
-
-			it('come back as NULL, or as an empty text where the column accepts one', async () => {
-				const { schema, pool, original, copy, run } = await start();
-				await pool.query(`TRUNCATE ${original}`);
-				await pool.query(`INSERT INTO ${original} (day) VALUES (NULL)`);
-				await run([
-					`.use ${schema}`,
-					'.dump employees rows.csv',
-					'.begin',
-					'.load copies rows.csv',
-					'.commit',
-				]);
-				const { rows } = await pool.query(`SELECT * FROM ${copy}`);
-				expect(rows).toHaveLength(1);
-				expect(
-					Object.entries(rows[0]).filter(([, value]) => value !== null),
-				).toEqual([
-					['badge', Buffer.alloc(0)],
-					['attributes_tier', ''],
-				]);
-			}, 60_000);
-
 			it('are all in a CSV and in a table report', async () => {
-				const { original, run } = await start();
-				const read = `!SELECT * FROM ${original}`;
+				const read = `!SELECT ${values
+					.map(([name, type, value]) => `'${value}'::${type} AS ${name}`)
+					.join(', ')}`;
 				const lines = (
 					await run([
 						'!SET TIME ZONE 0',
@@ -373,7 +313,6 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}, 60_000);
 
 			it('keep the form of the driver in a JSON report', async () => {
-				const { run } = await start();
 				const report = await run([
 					"!SELECT DATE '2026-01-02' AS day, 'infinity'::date AS no_end",
 				]);

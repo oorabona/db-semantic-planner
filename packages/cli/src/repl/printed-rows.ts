@@ -36,19 +36,3 @@ export function printedRows({
 		),
 	);
 }
-
-/** The rows to export, in a form that a session with the same settings reads. */
-export function exportedRows({
-	rows,
-	texts,
-}: Pick<ExecutionResult, 'rows' | 'texts'>): Record<string, unknown>[] {
-	if (!texts) return rows;
-	return texts.map((row, i) =>
-		Object.fromEntries(
-			Object.entries(row).map(([column, text]) => {
-				const value = rows[i]?.[column];
-				return [column, typeof value === 'boolean' ? value : text];
-			}),
-		),
-	);
-}
