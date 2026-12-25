@@ -5,9 +5,14 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
 import { Pool } from 'pg';
-import { afterEach, describe, expect, it } from 'vitest';
-import { createDbConnection } from '../../packages/cli/src/repl/db-connection.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+	createDbConnection,
+	type ExecutionResult,
+} from '../../packages/cli/src/repl/db-connection.js';
+import { ReplEngine } from '../../packages/cli/src/repl/engine/repl-engine.js';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
 const schemas: string[] = [];
@@ -238,6 +243,187 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			`✅ Imported: table.sql (schema: ${schema})`,
 		]);
 	}, 60_000);
+
+	describe('a transaction opened by a raw BEGIN (#2184)', () => {
+		async function open(setting?: string) {
+			if (!process.env.DATABASE_URL)
+				throw new Error('DATABASE_URL is required for CLI E2E');
+			const databaseUrl = new URL(process.env.DATABASE_URL);
+			if (setting) databaseUrl.searchParams.set('query_timeout', setting);
+			const scope = testSchema();
+			schemas.push(scope);
+			await createSchema(scope);
+			const observer = await getTestPool();
+			const table = `${quoteIdent(scope)}.employees`;
+			await observer.query(`CREATE TABLE ${table} (id integer PRIMARY KEY)`);
+
+			const model = schema({
+				employees: { id: { type: 'integer', primaryKey: true } },
+			});
+			const engine = new ReplEngine({
+				schema: { definition: model, model: model.model } as never,
+				schemaPath: 'dbsp.schema.ts',
+				databaseUrl: databaseUrl.href,
+				initialExecMode: true,
+			});
+			const results: ExecutionResult[] = [];
+			const messages: string[] = [];
+			engine.on((event) => {
+				if (event.type === 'execution-result') results.push(event.result);
+				if (event.type === 'error' || event.type === 'info')
+					messages.push(event.message);
+			});
+			await engine.init();
+			return {
+				engine,
+				table,
+				insert: `!INSERT INTO ${table} VALUES (1)`,
+				submit: async (input: string) => {
+					const before = results.length;
+					await engine.submit(input);
+					expect(results).toHaveLength(before + 1);
+					return results[before] as ExecutionResult;
+				},
+				command: async (input: string) => {
+					const before = messages.length;
+					await engine.submit(input);
+					expect(messages).toHaveLength(before + 1);
+					return messages[before];
+				},
+				stored: async () =>
+					(await observer.query(`SELECT id FROM ${table}`)).rows,
+				observer,
+			};
+		}
+
+		it.each([
+			['!COMMIT', [{ id: 1 }]],
+			['!ROLLBACK', []],
+		])('holds its write over a pause, until %s', async (end, kept) => {
+			const { engine, insert, submit, stored } = await open();
+			try {
+				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+				try {
+					await submit('!BEGIN');
+					await vi.advanceTimersByTimeAsync(3_600_000);
+					expect((await submit(insert)).affectedRows).toBe(1);
+					await vi.advanceTimersByTimeAsync(3_600_000);
+				} finally {
+					vi.useRealTimers();
+				}
+				expect(await stored()).toEqual([]);
+				expect((await submit(end)).error).toBeUndefined();
+				expect(await stored()).toEqual(kept);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('says that a COMMIT after an error rolled the transaction back (#2188)', async () => {
+			const { engine, insert, submit, stored } = await open();
+			const reason =
+				'PostgreSQL rolled the transaction back because one of its statements failed';
+			try {
+				for (const [end, error] of [
+					['!COMMIT', reason],
+					[
+						`!COMMIT; ${insert.slice(1)}`,
+						`${reason}. The statements after it in the same text ran`,
+					],
+				] as const) {
+					await submit('!BEGIN');
+					await submit(insert);
+					expect((await submit('!SELECT nope')).error).toBe(
+						'column "nope" does not exist',
+					);
+					expect((await submit(end)).error).toBe(error);
+				}
+				expect(await stored()).toEqual([{ id: 1 }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('refuses every statement once its connection is lost, until .rollback', async () => {
+			const { engine, insert, submit, stored, observer } = await open();
+			try {
+				await submit('!BEGIN');
+				const { rows } = await submit('!SELECT pg_backend_pid() AS pid');
+				await observer.query('SELECT pg_terminate_backend($1::integer, 5000)', [
+					rows[0]?.pid,
+				]);
+				// The loss is seen before the first statement or by it. The second
+				// one is refused without being sent.
+				expect((await submit(insert)).error).toMatch(
+					/terminating connection due to administrator command\. The transaction is lost: no statement runs before \.rollback\.$/,
+				);
+				expect((await submit(insert)).error).toBe(
+					'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command. The transaction is lost: no statement runs before .rollback.',
+				);
+				expect(await stored()).toEqual([]);
+				await engine.submit('.rollback');
+				expect((await submit(insert)).affectedRows).toBe(1);
+				expect(await stored()).toEqual([{ id: 1 }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it.each([
+			['its first statement', []],
+			['a later statement', ['!BEGIN']],
+		])(
+			'closes while %s runs, and refuses the one that waits',
+			async (_, before) => {
+				const { engine, table, submit, stored, observer, insert } =
+					await open();
+				const lock = 2184;
+				let running: Promise<unknown> | undefined;
+				const holder = await observer.connect();
+				await holder.query('SELECT pg_advisory_lock($1)', [lock]);
+				try {
+					for (const text of before) await submit(text);
+					const text = `${before.length ? '' : 'BEGIN; '}INSERT INTO ${table} VALUES (2); SELECT pg_advisory_lock(${lock})`;
+					running = submit(`!${text}`).then(() => submit(insert));
+					await vi.waitFor(async () => {
+						const { rows } = await observer.query(
+							"SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query = $1",
+							[text],
+						);
+						expect(rows).toHaveLength(1);
+					});
+				} finally {
+					const closed = engine.destroy();
+					await holder.query('SELECT pg_advisory_unlock($1)', [lock]);
+					holder.release();
+					await closed;
+					await running;
+				}
+				expect(await stored()).toEqual([]);
+			},
+			10_000,
+		);
+
+		it('ends the transaction when .commit gets no answer in time', async () => {
+			const { engine, table, submit, command, stored, observer } =
+				await open('300');
+			const refusal = table.replace('employees', 'refusal');
+			try {
+				await observer.query(`
+					CREATE FUNCTION ${refusal}() RETURNS trigger LANGUAGE plpgsql AS
+						$$ BEGIN PERFORM pg_sleep(1); RAISE EXCEPTION 'refused'; END $$;
+					CREATE CONSTRAINT TRIGGER slow_refusal AFTER INSERT ON ${table}
+						DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${refusal}()`);
+				await submit('!BEGIN');
+				await submit(`!INSERT INTO ${table} VALUES (1)`);
+				expect(await command('.commit')).toMatch(/Query read timeout/);
+				expect(await command('.commit')).toMatch(/No active transaction/);
+				expect(await stored()).toEqual([]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+	});
 
 	it('exports and reports every row of a table larger than the interactive display', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
@@ -1598,6 +1784,130 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			exit: 1,
 			stored: [],
 			error: uncommitted,
+		},
+		{
+			name: 'a raw transaction in which a statement failed',
+			input: `!BEGIN\n!SELECT nope\n${write}\n!ROLLBACK`,
+			outcomes: [
+				'executed: !BEGIN',
+				'failed: !SELECT nope',
+				`failed: ${write}`,
+				'executed: !ROLLBACK',
+			],
+			exit: 1,
+			stored: [],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction that goes back to a savepoint',
+			input: `!BEGIN\n${write}\n!SAVEPOINT s\n!SELECT nope\n!ROLLBACK TO SAVEPOINT s\n!COMMIT`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: !SAVEPOINT s',
+				'failed: !SELECT nope',
+				'executed: !ROLLBACK TO SAVEPOINT s',
+				'executed: !COMMIT',
+			],
+			exit: 1,
+			stored: [1],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		...['COMMIT', '/* COMMIT is refused */ end'].map(
+			(end): Row => ({
+				name: `a raw ${end} after an error`,
+				input: `!BEGIN\n${write}\n!SELECT nope\n!${end}`,
+				outcomes: [
+					'executed: !BEGIN',
+					`executed: ${write}`,
+					'failed: !SELECT nope',
+					`failed: !${end}`,
+				],
+				exit: 1,
+				stored: [],
+				failure: 'Database error: column "nope" does not exist',
+			}),
+		),
+		{
+			name: 'a raw COMMIT after an error, then a write in the same text',
+			input: `.begin\n${write}\n!SELECT nope\n!COMMIT; INSERT INTO final_rows VALUES (2)`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+				'failed: !COMMIT; INSERT INTO final_rows VALUES (2)',
+			],
+			exit: 1,
+			stored: [2],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw ROLLBACK after a comment, in a transaction without an error',
+			input: `!BEGIN\n${write}\n!/* COMMIT is refused */ rollback`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: !/* COMMIT is refused */ rollback',
+			],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a raw transaction whose first text fails',
+			input: `!BEGIN; SELECT nope\n${write}\n!ROLLBACK`,
+			outcomes: [
+				'failed: !BEGIN; SELECT nope',
+				`failed: ${write}`,
+				'executed: !ROLLBACK',
+			],
+			exit: 1,
+			stored: [],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction left open after an error',
+			input: `!BEGIN\n${write}\n!SELECT nope`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+			],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction committed by a dot command',
+			input: `!BEGIN\n${write}\n.commit`,
+			outcomes: ['executed: !BEGIN', `executed: ${write}`, 'executed: .commit'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a raw transaction rolled back by a dot command',
+			input: `!BEGIN\n${write}\n.rollback`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: .rollback',
+			],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'two transactions, the first ended by a raw ROLLBACK',
+			input: `.begin\n${write}\n!ROLLBACK\n.begin\n${write}\n.commit`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: !ROLLBACK',
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: .commit',
+			],
+			exit: 0,
+			stored: [1],
 		},
 		{
 			name: 'a raw transaction committed',
