@@ -122,9 +122,12 @@ the protocol is not done.
 ### Adoption is declared by the caller's model
 
 A table the model marks `adopt: true` is taken into management when it exists, the ledger projects
-its address as unknown, and it matches the declaration exactly after `externalIndexes` masking,
-using the comparison converge plans with, re-run on the locked session inside the adoption claim. A
-mismatch found while planning refuses `adoption-refused` before anything is written. Each table is
+its address as unknown, and it matches the declaration after `externalIndexes` masking, using the
+comparison converge plans with, re-run on the locked session inside the adoption claim. The table may
+lack columns, indexes and foreign keys that converge would add to a table it manages (#2052): the
+record holds the declaration without them, the claim refuses unless exactly those parts are missing,
+and the same call adds them after its adoptions. This lets a restored database start on a newer
+model. Any other mismatch found while planning refuses `adoption-refused` before anything is written. Each table is
 adopted in its own transaction, so a table that changes while its adoption runs is refused after
 earlier tables of the same call were adopted; the next call skips those. The caller sets `adopt` for
 the one pass over an existing install and omits it afterwards. ADR 0008 adds a standing alternative:

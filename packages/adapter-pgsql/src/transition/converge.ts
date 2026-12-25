@@ -1446,6 +1446,74 @@ function declaredAdoptionTable(
 	return table;
 }
 
+/** Whether an adoption accepts this difference: the call adds the part, as on a managed table. */
+function adoptionAddition(
+	change: SchemaChange,
+	database: string,
+	schema: string,
+	existingTableIndexes: boolean,
+): boolean {
+	return (
+		(change.kind === 'add_column' ||
+			change.kind === 'create_index' ||
+			change.kind === 'add_foreign_key') &&
+		additiveChange(change, database, schema, new Set(), existingTableIndexes)
+	);
+}
+
+/** One key per difference of a table, to compare the plan with what the claim reads. */
+function adoptionDifferenceKeys(changes: readonly SchemaChange[]): string {
+	return JSON.stringify(
+		changes
+			.map((change) =>
+				JSON.stringify([
+					change.kind,
+					change.column ?? null,
+					indexForChange(change)?.name ?? null,
+					change.details,
+				]),
+			)
+			.sort(),
+	);
+}
+
+/** The declaration of a table without the parts that the call adds after its adoption. */
+function declarationWithout(
+	table: TableIR,
+	additions: readonly SchemaChange[],
+): TableIR {
+	if (additions.length === 0) return table;
+	const columns = new Set(
+		additions.flatMap(({ kind, column }) =>
+			kind === 'add_column' && column !== undefined ? [column] : [],
+		),
+	);
+	const indexes = additions.flatMap((change) => indexForChange(change) ?? []);
+	const keyOf = ({ columns: from, references }: ForeignKeyIR) =>
+		JSON.stringify([from, references.table, references.columns]);
+	const foreignKeys = new Set(
+		additions.flatMap((change) => {
+			const foreignKey = foreignKeyForChange(change);
+			return foreignKey === undefined ? [] : [keyOf(foreignKey)];
+		}),
+	);
+	return {
+		...table,
+		columns: table.columns.filter(({ name }) => !columns.has(name)),
+		indexes: table.indexes.filter(
+			(index) =>
+				!indexes.some((added) =>
+					index.name === undefined && added.name === undefined
+						? isDeepStrictEqual(index, added)
+						: index.name === added.name,
+				),
+		),
+		foreignKeys: table.foreignKeys.filter(
+			(key) => !foreignKeys.has(keyOf(key)),
+		),
+	};
+}
+
 async function assertOwnedChange(
 	client: PoolClient,
 	change: SchemaChange,
@@ -2034,7 +2102,6 @@ async function assertExistingTableAdmissions(input: {
 	readonly database: string;
 	readonly schema: string;
 	readonly createdTableAddresses: ReadonlySet<string>;
-	readonly adoptedTables: ReadonlySet<string>;
 }): Promise<void> {
 	const { client, changes, model, database, schema, createdTableAddresses } =
 		input;
@@ -2156,12 +2223,6 @@ async function assertExistingTableAdmissions(input: {
 					'unsupported-change',
 					[change],
 					'converge refuses change add_foreign_key',
-				);
-			if (input.adoptedTables.has(referenced.name))
-				throw refusal(
-					'unsupported-change',
-					[change],
-					`${head}: it references ${referenced.name}, which this call adopts`,
 				);
 			if (
 				partitioned(change.table) ||
@@ -3023,6 +3084,18 @@ export async function convergePgPhysical(
 				'converge refuses a column removal while replacing an index that depends on the column',
 			);
 		const adoptionSteps: NormalizedManagedStep[] = [];
+		const plannedDifferences = new Map<string, string>();
+		// The plan of the whole model adds an inherited column on the parent only, so a
+		// partition that also lacks it shows no difference there.
+		const partitionedTables = new Set(
+			[...model.tables.values()].flatMap(({ name, partition }) =>
+				partition === undefined ? [] : [name],
+			),
+		);
+		const addsInheritedColumn = diff.changes.some(
+			(change) =>
+				change.kind === 'add_column' && partitionedTables.has(change.table),
+		);
 		const adoptableTables = [...model.tables.values()].filter((table) =>
 			standingAdoptionRelations === undefined
 				? table.adopt === true
@@ -3048,34 +3121,45 @@ export async function convergePgPhysical(
 					`declared adoption for ${physicalName} refuses ledger admission`,
 				);
 			// The adoption compares the table alone, so a partition declared without its
-			// primary key cannot rely there on the declaration of its parent.
-			const alone =
-				table.primaryKey === undefined || table.primaryKey.length === 0
-					? await compareConvergeMaskedSchema({
-							executor: client,
-							catalogRead: plannedCatalogRead,
-							physical,
-							model: modelForDeclaredAdoption(table),
-							externalIndexes,
-							declaredSequenceNames,
-							...(ownershipMask === undefined
-								? {}
-								: { ownership: ownershipMask }),
-						})
-					: diff;
-			const adoptionChanges = alone.changes.filter(
+			// primary key cannot rely there on the declaration of its parent. The parts
+			// that a table lacks are also read alone, as the claim reads them.
+			const ownChanges = diff.changes.filter(
 				(change) => change.table === physicalName,
 			);
-			if (adoptionChanges.length > 0)
+			const differences =
+				ownChanges.length > 0 ||
+				addsInheritedColumn ||
+				table.primaryKey === undefined ||
+				table.primaryKey.length === 0
+					? (
+							await compareConvergeMaskedSchema({
+								executor: client,
+								catalogRead: plannedCatalogRead,
+								physical,
+								model: modelForDeclaredAdoption(table),
+								externalIndexes,
+								declaredSequenceNames,
+								...(ownershipMask === undefined
+									? {}
+									: { ownership: ownershipMask }),
+							})
+						).changes.filter((change) => change.table === physicalName)
+					: ownChanges;
+			if (
+				!differences.every((change) =>
+					adoptionAddition(change, database, schema, existingTableIndexes),
+				)
+			)
 				throw refusal(
 					'adoption-refused',
-					adoptionChanges,
+					differences,
 					`declared adoption for ${physicalName} refuses live shape mismatch`,
 				);
+			plannedDifferences.set(physicalName, adoptionDifferenceKeys(differences));
 			adoptionSteps.push(
 				createPgDeclaredAdoptionStep({
 					address,
-					table,
+					table: declarationWithout(table, differences),
 					stepKey: `converge:${adoptionSteps.length}:adoption`,
 					order: adoptionSteps.length,
 					catalogueIdentity: admission.catalogueIdentity,
@@ -3300,7 +3384,6 @@ export async function convergePgPhysical(
 			database,
 			schema,
 			createdTableAddresses,
-			adoptedTables: adoptedTableNames,
 		});
 		await assertDefaultedColumnsUseBuiltInBaseTypesOrEnums(
 			client,
@@ -3742,7 +3825,12 @@ export async function convergePgPhysical(
 		const atomicCreationGroup = assembled
 			.filter(({ change }) => atomicCreationChanges.has(change))
 			.map(({ step }) => step.stepKey);
-		const previouslyCreatedAddresses = new Set<string>();
+		// Every adoption precedes the generated steps, so an adopted table is managed there.
+		const previouslyCreatedAddresses = new Set(
+			adoptionSteps.flatMap(({ address }) =>
+				address?.kind === 'table' ? [canonicalJsonDigest(address)] : [],
+			),
+		);
 		const laterCreatedAddresses = new Set(createdTableAddresses);
 		for (const { change, step } of assembled) {
 			if (change.kind === 'create_table' && step.address)
@@ -4009,8 +4097,12 @@ export async function convergePgPhysical(
 					...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 					...(catalogRead === undefined ? {} : { catalogRead }),
 				});
-				return !compared.changes.some(
-					(change) => change.table === address.name,
+				// Exactly the parts that the plan adds: one that appeared since is refused.
+				return (
+					plannedDifferences.get(address.name) ===
+					adoptionDifferenceKeys(
+						compared.changes.filter((change) => change.table === address.name),
+					)
 				);
 			},
 			...(atomicCreationGroup.length === 0 ? {} : { atomicCreationGroup }),

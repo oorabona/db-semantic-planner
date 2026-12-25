@@ -241,8 +241,9 @@ is interpreted. Converge does not put back any other setting a trigger changes.
 ### Indexes and foreign keys on existing tables
 
 These rules apply to a table converge manages under its live identity, which converge checks while it
-plans; DDL another session runs after that check is outside what converge proves. A table created,
-adopted or not managed by dbsp follows its own rules above.
+plans; DDL another session runs after that check is outside what converge proves. They also apply to what
+converge adds to a table that the same call [adopts](#adopting-an-existing-install). A table created or not
+managed by dbsp follows its own rules above.
 
 - **Index.** Refused `unsupported-change` (`converge refuses change create_index`) unless you pass
   `existingTableIndexes: 'build-in-transaction'` in the program. With it, converge builds the index with a plain
@@ -278,7 +279,7 @@ adopted or not managed by dbsp follows its own rules above.
   transaction, with the column additions it needs.
 - **Admission.** A foreign key added to an existing table needs a name no constraint of that table
   already holds. The referenced table must be in the converge schema, declared, created by the call
-  or managed, and not adopted by the same call (adopt it first with a model without the foreign key, then add the foreign key). The
+  adopted by it, or managed. The
   referenced columns must be a primary key, a unique column, a declared UNIQUE constraint that is not
   deferrable, or a declared unique index that is neither partial nor on an expression. A single-column referencing key on an existing table needs a
   declared index on that column (a primary key or unique column on it, a declared btree index with it
@@ -838,7 +839,7 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 | `unmanaged-object` | A live object at an address converge would manage is not managed by dbsp: an existing table or sequence, an object created while converge was running, an index whose removal converge cannot prove it manages, or a `NOT VALID` foreign key to validate that dbsp does not manage under that name (`converge refuses validate_constraint <name> on <table>: dbsp does not manage a constraint of that name`). `dbsp migrate` exits 75 for it. |
 | `unmanaged-parent` | A change targets a table dbsp does not manage. |
 | `concurrent-drift` | A declared object disappeared while converge was planning. |
-| `adoption-refused` | An index record or re-record that refused in its own transaction (its proof, recorded OID or read-back; see [Concurrent reindex](#concurrent-reindex) for re-records, whose other failures are `execution-refused`), or a table or sequence marked `adopt: true`, or treated as marked under `initialize: 'adopt-existing'`, could not be adopted. With an unknown ledger state, it is absent or differs from its declaration; a sequence is also refused when it is owned by a column (`OWNED BY`, serial or identity), is not `bigint` with cache 1, or is declared in another schema. An object already managed under the same catalogue identity is skipped, and its drift follows the ordinary rules (for example `unsupported-change`). Any other ledger state is refused, which includes a managed object that was dropped and recreated; converge offers no way to take over a table or sequence; a declared index taken over after a concurrent reindex is described under [Concurrent reindex](#concurrent-reindex). |
+| `adoption-refused` | An index record or re-record that refused in its own transaction (its proof, recorded OID or read-back; see [Concurrent reindex](#concurrent-reindex) for re-records, whose other failures are `execution-refused`), or a table or sequence marked `adopt: true`, or treated as marked under `initialize: 'adopt-existing'`, could not be adopted. With an unknown ledger state, it is absent or differs from its declaration by more than the parts that converge adds (see [Restoring a backup under a newer model](#restoring-a-backup-under-a-newer-model)); a sequence is also refused when it is owned by a column (`OWNED BY`, serial or identity), is not `bigint` with cache 1, or is declared in another schema. An object already managed under the same catalogue identity is skipped, and its drift follows the ordinary rules (for example `unsupported-change`). Any other ledger state is refused, which includes a managed object that was dropped and recreated; converge offers no way to take over a table or sequence; a declared index taken over after a concurrent reindex is described under [Concurrent reindex](#concurrent-reindex). |
 | `execution-refused` | The executor refused or failed a step; `detail` says why. |
 
 ## Adopting an existing install
@@ -849,13 +850,13 @@ them as `unmanaged-object`. Two ways take them into management:
 - `initialize: 'adopt-existing'` at every start. On every call, each declared table and standalone
   sequence that exists in the schema is treated as marked `adopt: true`, and each one that does not
   exist is created, whatever its declared flag. A call that stops part-way resumes on the next start.
-  A table someone creates later outside dbsp with exactly its declared shape is adopted rather than
-  refused.
+  A table someone creates later outside dbsp is adopted under the same rules rather than refused.
 - One pass in which the model marks each table `adopt: true`, then drop the flag. The rules below
   apply to both ways:
 
 - A table is adopted only if it exists, its ledger state is unknown, and the schema comparison matches
-  its columns, types, defaults, keys and indexes. Indexes follow the lookup rule in
+  its columns, types, defaults, keys and indexes, except for the parts it lacks that converge would add to a
+  table it manages (see [Restoring a backup under a newer model](#restoring-a-backup-under-a-newer-model)). Indexes follow the lookup rule in
   [Index records and removals](#index-records-and-removals). The comparison masks
   [external indexes](#external-indexes) and [owned surfaces](#owned-surfaces), including owned CHECKs,
   indexes and column types. A mismatch found while planning refuses
@@ -864,18 +865,16 @@ them as `unmanaged-object`. Two ways take them into management:
   [Index records and removals](#index-records-and-removals)). In both refusals,
   `initialize: 'adopt-existing'` may already have created the ledger.
 - Each table is adopted in its own transaction. A table that changes while its adoption runs is
-  refused, and tables adopted earlier in the same call stay adopted; the next call skips them.
+  refused, and tables adopted earlier in the same call stay adopted; the next call skips them. That
+  includes a missing part that someone adds in the meantime.
 - A table that is already managed is never adopted again, with `adopt: true` or
   `adopt-existing`: its model changes converge like those of any managed table.
 - Adopting a table also records eligible indexes found at their declared names in the same call
   (see [Index records and removals](#index-records-and-removals)).
 - A declared index that is not valid on a table the call adopts does not stop the adoption; the next
   call, which reads the table as managed, refuses it with its repair (see [Refusals](#refusals)).
-- Converge refuses to add a foreign key that references a table being adopted in the same call.
 - Without `adopt-existing`, `adopt: true` on a table that does not exist is refused, so do not set it
   on a fresh install.
-- An install that lags the model, for example a missing column, must be brought to the model before
-  the adoption pass.
 
 A sequence created outside dbsp is refused as `unmanaged-object` too. Declare it with `adopt: true`
 in the schema's `sequences` for the same pass, or converge with `initialize: 'adopt-existing'`:
@@ -935,6 +934,62 @@ const result = await migratePg(pool, {
   }),
 });
 if (result.kind !== 'no-drift') throw new Error(`expected no-drift, got ${result.kind}`);
+```
+
+### Restoring a backup under a newer model
+
+A restored database can lag the model: the new version of your program declares an index, a table or a
+column that the backup does not have. One call adopts what exists and adds what is missing:
+
+- If the restored schema has no ledger, call `migratePg` with `initialize: 'adopt-existing'`.
+- If it has one that no longer matches the database, the call refuses `incompatible-ledger` or
+  `initialization-refused`. Run `runPgReinitializePreflight` once, then make the same call.
+
+The parts that a call adds to a table it adopts are missing columns, indexes and foreign keys, each under the rules of
+a table converge already manages: an index needs `existingTableIndexes: 'build-in-transaction'`, for
+example (see [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables)).
+Every adoption comes first, then the additions and the new tables. Check mode lists all these steps.
+
+Any other difference refuses the adoption while the call plans it, and the call then adopts and creates nothing: another type, a
+missing CHECK, a column that is `NOT NULL` only in the database, or a column or an index that the model does not
+declare. Correct the difference by hand, or run the version of your program that made the backup first,
+then the new one. Repeat the call after a refusal without another reinitialization: the ledger that the
+first call prepared is still valid.
+
+If an addition fails, for example a unique index over duplicate rows, the call returns
+`partially-applied`: the tables stay adopted. Correct the rows, and the next call plans only what is left.
+
+```typescript
+// doctest: real-db-only — adopts a restored table and adds a missing column and index
+import { migratePg, createPgPhysicalModel } from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
+
+// The table as the backup holds it.
+await pool.query('CREATE SCHEMA IF NOT EXISTS restored_guide');
+await pool.query(
+  'CREATE TABLE IF NOT EXISTS restored_guide.notes ("id" integer NOT NULL PRIMARY KEY, "body" text NOT NULL)',
+);
+
+const program = {
+  physical: createPgPhysicalModel({
+    mode: 'logical',
+    model: schema({
+      notes: {
+        id: { type: 'integer', primaryKey: true },
+        body: 'text',
+        author: { type: 'text', nullable: true },
+      },
+    }, {
+      notes: { indexes: [{ name: 'notes_author', columns: ['author'] }] },
+    }).model,
+    schema: 'restored_guide',
+  }),
+  existingTableIndexes: 'build-in-transaction',
+} as const;
+
+const result = await migratePg(pool, program, { initialize: 'adopt-existing' });
+if (result.kind !== 'applied') throw new Error(`expected applied, got ${result.kind}`);
+// result.applied: ['adopt_table', 'add_column', 'create_index']
 ```
 
 ## Going back to version 13.2.0
