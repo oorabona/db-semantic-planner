@@ -638,7 +638,8 @@ try {
   `warnings` names it. So must a function that a CHECK constraint or a default calls, and a sequence that is left out when
   a default uses it.
 - A CHECK constraint has the expression that PostgreSQL gives. One that is `NO INHERIT` or `NOT ENFORCED` is left out. One
-  that is only `NOT VALID` is declared as an ordinary constraint, and a comparison proposes to validate it.
+  that is only `NOT VALID` is declared as an ordinary constraint, and a comparison proposes to validate it when the
+  table keeps its name.
 - A sequence has its start, increment, bounds and cycle, not its data type or its `CACHE`.
 
 **Warnings.** The declaration leaves out what a schema cannot express. `warnings` on the result names the indexes, UNIQUE

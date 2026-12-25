@@ -4242,9 +4242,9 @@ describe('ref() with the default and the type of the database', () => {
 		expectTypeOf<Row['without']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['options']>().toEqualTypeOf<number | bigint>();
 		expectTypeOf<Row['value']>().toEqualTypeOf<number | bigint>();
-		expectTypeOf<Extract<Input['without'], bigint>>().toEqualTypeOf<never>();
-		expectTypeOf<Extract<Input['options'], bigint>>().toEqualTypeOf<bigint>();
-		expectTypeOf<Extract<Input['value'], bigint>>().toEqualTypeOf<bigint>();
+		expectTypeOf<Input['without']>().toEqualTypeOf<number>();
+		expectTypeOf<Input['options']>().toEqualTypeOf<number | bigint>();
+		expectTypeOf<Input['value']>().toEqualTypeOf<number | bigint>();
 		const { sources } = db.tables;
 		// @ts-expect-error an integer is not compared with a bigint
 		eq(sources.without, 1n);

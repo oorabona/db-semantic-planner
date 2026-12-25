@@ -6007,11 +6007,15 @@ void dbSchema.tables.parents.child;
 					CONSTRAINT c_row CHECK (to_jsonb("Invoice") ->> 'state' <> 'x'),
 					CONSTRAINT c_state CHECK (state <> 'y'));
 				ALTER TABLE $S."Invoice" ADD CONSTRAINT c_later CHECK (state <> 'z') NOT VALID`);
-			const { read, file } = await declared(source, 'snake_case');
+			const { read, file, declaration } = await declared(source, 'snake_case');
+			for (const model of [file, declaration])
+				expect(
+					model.getTable('Invoice')?.checkConstraints?.map(({ name }) => name),
+				).toEqual(['c_later', 'c_state']);
 			expect(read.warnings?.filter((text) => text.startsWith('CHECK'))).toEqual(
 				[
 					'CHECK constraint "c_later" on table "Invoice" is NOT VALID in the database, which a schema cannot declare.',
-					'CHECK constraint "c_row" on table "Invoice" is left out of the schema: it uses the whole row, and dbCasing "snake_case" does not give back the name of the table. A comparison with this schema proposes to remove it.',
+					'CHECK constraint "c_row" on table "Invoice" is left out of the schema: it uses the whole row, and dbCasing "snake_case" does not give back the name of the table.',
 				],
 			);
 			await copy(file, source, 'snake_case');
@@ -6173,7 +6177,7 @@ void dbSchema.tables.parents.child;
 
 		it('leaves out of the file a sequence that the casing renames', async () => {
 			const source = await database(
-				'CREATE TABLE $S.notes (id integer PRIMARY KEY); CREATE SEQUENCE $S."InvoiceSeq"; CREATE SEQUENCE $S.invoice_seq',
+				'CREATE TABLE $S.notes (id integer PRIMARY KEY); CREATE SEQUENCE $S."InvoiceSeq" START 7; CREATE SEQUENCE $S.invoice_seq START 3',
 			);
 			const print = vi.spyOn(console, 'log').mockImplementation(() => {});
 			onTestFinished(() => print.mockRestore());
@@ -6181,6 +6185,7 @@ void dbSchema.tables.parents.child;
 			const printed = print.mock.calls.flat().join('\n');
 			print.mockRestore();
 			expect([...(model.sequences?.keys() ?? [])]).toEqual(['invoiceSeq']);
+			expect(model.sequences?.get('invoiceSeq')?.startWith).toBe('3');
 			expect(printed).toContain(
 				'Sequence "InvoiceSeq" is left out of the schema: dbCasing "snake_case" does not give back its name. A comparison with this schema proposes to remove it.',
 			);

@@ -783,7 +783,9 @@ function translateChecks(
 									? undefined
 									: `the DDL emitter rejected it: ${refusal}`;
 		if (cause !== undefined) {
-			say(`is left out of the schema: ${cause}. ${REMOVED}`);
+			say(
+				`is left out of the schema: ${cause}.${tableRenamed ? '' : ` ${REMOVED}`}`,
+			);
 			return [];
 		}
 		if (check.notValid)
