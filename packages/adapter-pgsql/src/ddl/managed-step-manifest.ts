@@ -399,7 +399,7 @@ function columnDefaultState(
 		hasDefault: true,
 		identity: null,
 		defaultExpression: canonicalSqlFact(
-			formatSqlDefault(column.default, 'generator postcondition'),
+			formatSqlDefault(column.default, 'generator postcondition', schema),
 		),
 	};
 }
@@ -714,6 +714,7 @@ function generatedPostconditionForChangeUnchecked(input: {
 								formatSqlDefault(
 									change.meta?.default,
 									'generator postcondition',
+									schema,
 								),
 							),
 						}

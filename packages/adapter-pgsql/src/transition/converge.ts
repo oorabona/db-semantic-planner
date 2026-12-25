@@ -24,6 +24,7 @@ import type {
 	TransitionRunMetadata,
 } from '@dbsp/types';
 import type { Pool, PoolClient } from 'pg';
+import { isDeclaredEnumType } from '../db-type.js';
 import { hasDeclaredFkIndexAdmission } from '../ddl/fk-index-coverage.js';
 import {
 	createPgGeneratedManagedStep,
@@ -68,7 +69,11 @@ import {
 	PgPhysicalModelInputError,
 } from '../physical-model/index.js';
 import { declaredPgUniqueConstraints } from '../physical-model/observed-constraints.js';
-import { connectPgCheckout, releasePgCheckout } from '../pool-checkout.js';
+import {
+	connectPgCheckout,
+	keepPgCheckoutExclusive,
+	releasePgCheckout,
+} from '../pool-checkout.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import { escapeDiagnosticText } from '../validate.js';
 import {
@@ -1070,14 +1075,20 @@ function startupSafeAddColumn(change: SchemaChange): boolean {
 	// cannot become startup DDL until this list is deliberately reconsidered.
 	if (
 		!Object.keys(record).every((key) =>
-			['name', 'type', 'nullable', 'js', 'originalDbType', 'default'].includes(
-				key,
-			),
+			[
+				'name',
+				'type',
+				'nullable',
+				'js',
+				'originalDbType',
+				'default',
+				// An enum that the schema declares, by its name.
+				...(isDeclaredEnumType(record) ? ['originalDbTypeSchemaScope'] : []),
+			].includes(key),
 		) ||
 		[
 			'logicalIdentity',
 			'originalDbTypeSchema',
-			'originalDbTypeSchemaScope',
 			'unique',
 			'uniqueConstraintName',
 			'autoIncrement',
@@ -2859,6 +2870,7 @@ export async function convergePgPhysical(
 		}
 	}
 	const client = await connectPgCheckout(pool);
+	keepPgCheckoutExclusive(client);
 	let destroyReason:
 		| 'converge could not determine ledger lock acquisition'
 		| 'converge could not confirm ledger lock release'
