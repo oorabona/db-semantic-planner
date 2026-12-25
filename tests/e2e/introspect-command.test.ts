@@ -5908,8 +5908,10 @@ void dbSchema.tables.parents.child;
 
 		it('does not give a partition back a key on a column that its parent lost (#2171)', async () => {
 			const source = await database(`
-				CREATE TABLE $S.parent (ref integer, gone integer, CONSTRAINT p_id PRIMARY KEY (ref) INCLUDE (gone)) PARTITION BY RANGE (ref);
-				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10)`);
+				CREATE TABLE $S.parent (ref integer, code integer, gone integer, CONSTRAINT p_id PRIMARY KEY (ref) INCLUDE (gone)) PARTITION BY RANGE (ref);
+				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10);
+				ALTER TABLE $S.part ADD CONSTRAINT part_one UNIQUE (code) INCLUDE (gone), ADD CONSTRAINT part_two UNIQUE (code, ref) INCLUDE (gone);
+				CREATE TABLE $S.other (code integer, gone integer, note text, CONSTRAINT other_one UNIQUE (code) INCLUDE (note, gone))`);
 			const adapter = createPgAdapter(await getTestPool(), {
 				schemaName: source,
 			});
@@ -5919,7 +5921,9 @@ void dbSchema.tables.parents.child;
 					name,
 					{
 						...table,
-						columns: table.columns.filter((column) => column.name !== 'gone'),
+						columns: table.columns.flatMap(({ unique: _unique, ...column }) =>
+							column.name === 'gone' && name !== 'other' ? [] : [column],
+						),
 					},
 				]),
 			);
@@ -5932,12 +5936,14 @@ void dbSchema.tables.parents.child;
 				}),
 				{ ignoreUnmanagedExtensions: true },
 			);
-			expect(
-				generateDownSQL(diff, { includeDestructive: true }).sort(),
-			).toEqual([
+			const down = generateDownSQL(diff, { includeDestructive: true });
+			expect([...down].sort()).toEqual([
+				'-- WARNING: Cannot reverse alter_column_unique "part"."part_one" -- this migration also removes "gone"',
 				'-- WARNING: Cannot reverse drop_column "parent"."gone" -- column data was lost',
 				'-- WARNING: Cannot reverse drop_primary_key "parent"."p_id" -- this migration also removes "gone"',
 				'-- WARNING: Cannot reverse drop_primary_key "part"."part_pkey" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_unique_constraint "part"."part_two" -- this migration also removes "gone"',
+				`ALTER TABLE "${source}"."other" ADD CONSTRAINT "other_one" UNIQUE ("code") INCLUDE ("note", "gone");`,
 			]);
 		});
 

@@ -945,7 +945,7 @@ export function compareSchemata(
 	const annotatedChanges = annotateLookupDependentColumnRemovals(
 		annotateReferencedKeyRemovals(
 			annotateKeyOptionRemovals(
-				annotateUniqueConstraintRemovals(classifiedChanges),
+				annotateUniqueConstraintRemovals(classifiedChanges, changes),
 				liveKeyOptions,
 				changes,
 			),
@@ -1217,6 +1217,8 @@ function hasKeyOn(
  */
 function annotateUniqueConstraintRemovals(
 	changes: readonly SchemaChange[],
+	/** Before a partition leaves the removal of a column to its parent. */
+	perTable: readonly SchemaChange[],
 ): readonly SchemaChange[] {
 	const released = new Set<string>();
 	const droppedColumns = new Map<string, Set<string>>();
@@ -1224,12 +1226,15 @@ function annotateUniqueConstraintRemovals(
 		if (change.kind === 'drop_unique_constraint') {
 			const constraint = uniqueConstraintForChange(change);
 			if (constraint) released.add(constraint.name);
-		} else if (change.kind === 'drop_column' && change.column !== undefined) {
+		}
+	}
+	if (released.size === 0) return changes;
+	for (const change of perTable) {
+		if (change.kind === 'drop_column' && change.column !== undefined) {
 			const columns = droppedColumns.get(change.table) ?? new Set();
 			droppedColumns.set(change.table, columns.add(change.column));
 		}
 	}
-	if (released.size === 0) return changes;
 	return changes.map((change) => {
 		if (change.kind === 'drop_unique_constraint') {
 			const constraint = uniqueConstraintForChange(change);
