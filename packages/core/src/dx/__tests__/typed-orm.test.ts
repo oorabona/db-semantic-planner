@@ -69,13 +69,13 @@ import { createOrm } from '../orm.js';
 import type { OrmInstance } from '../orm-instance-types.js';
 import type { AnyQueryBuilder, QueryBuilder } from '../query-builder-types.js';
 import { rangeContainedBy, rangeContains, rangeOverlaps } from '../range.js';
-import type { getSchemaFromDb } from '../schema.js';
 import {
 	type InferredRangeValue,
 	type JsonValue,
 	ref,
 	schema,
 } from '../schema.js';
+import type { getSchemaFromDb } from '../schema-from-db.js';
 import { outerRef, subquery } from '../subquery-builder.js';
 import type {
 	ColumnRef,
