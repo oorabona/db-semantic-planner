@@ -103,7 +103,7 @@ const joinIncludeExports = [
 	'belongsToManyTraversalRefusal',
 	'dropsJoinIncludeData',
 ];
-// The one rule for an order that no two rows share (#2172).
+// The one rule for the UNIQUE objects of a model that order rows (#2172).
 const uniqueOrderExports = ['isUniqueOrder'];
 // The one lookup of a relation name, and its refusal (#1688).
 const relationNameExports = [

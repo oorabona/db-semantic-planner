@@ -81,7 +81,8 @@ describe('an order over a UNIQUE constraint of several columns (#2172)', () => {
 				area integer NOT NULL, code integer ${notNull}, label text, ${constraint});
 			INSERT INTO ${SCHEMA}.depts VALUES (1), (2);
 			INSERT INTO ${SCHEMA}.badges VALUES
-				(1, 1, 1, 'a'), (1, 2, 2, 'b'), (1, 2, 1, 'c'), (2, 3, 1, 'd');`);
+				(1, 1, 1, 'a'), (1, 2, 2, 'b'), (1, 2, 1, 'c'), (2, 3, 1, 'd');
+			${nullable ? `INSERT INTO ${SCHEMA}.badges VALUES (2, 3, NULL, 'e')` : ''}`);
 		const read = await getSchemaFromDb(createPgAdapter(pool), {
 			schema: SCHEMA,
 			tables: ['depts', 'badges'],
@@ -101,26 +102,46 @@ describe('an order over a UNIQUE constraint of several columns (#2172)', () => {
 	};
 
 	it.each([
-		['a UNIQUE constraint', 'CONSTRAINT pair UNIQUE (area, code)', false],
+		[
+			'a UNIQUE constraint',
+			'CONSTRAINT pair UNIQUE (area, code)',
+			false,
+			[['c', 'b'], ['d']],
+			[['c', 'b', 'a'], ['d']],
+		],
 		[
 			'a UNIQUE NULLS NOT DISTINCT constraint',
 			'CONSTRAINT pair UNIQUE NULLS NOT DISTINCT (area, code)',
 			true,
+			[
+				['c', 'b'],
+				['e', 'd'],
+			],
+			[
+				['c', 'b', 'a'],
+				['e', 'd'],
+			],
 		],
 	])(
-		'limits the related rows in the order of %s',
-		async (_kind, constraint, nullable) => {
+		'reads the related rows in the order of %s',
+		async (_kind, constraint, nullable, limited, all) => {
 			const { orm, relation } = await badges(constraint, nullable);
-			const rows = await orm
-				.select('depts')
-				.include(relation, { orderBy: byArea, limit: 2 })
-				.orderBy('id')
-				.all();
-			expect(
-				rows.map((row) =>
+			const orderBy = [
+				byArea[0],
+				{ ...byArea[1], ...(nullable && { nulls: 'first' as const }) },
+			];
+			const labels = async (options: { limit?: number }) => {
+				const rows = await orm
+					.select('depts')
+					.include(relation, { orderBy, ...options })
+					.orderBy('id')
+					.all();
+				return rows.map((row) =>
 					(row[relation] as { label: string }[]).map(({ label }) => label),
-				),
-			).toEqual([['c', 'b'], ['d']]);
+				);
+			};
+			expect(await labels({ limit: 2 })).toEqual(limited);
+			expect(await labels({})).toEqual(all);
 		},
 	);
 
