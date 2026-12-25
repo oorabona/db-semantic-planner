@@ -58,6 +58,7 @@ import {
 } from '../sequence-name.js';
 import { pgLedgerEventTable } from '../transition/chain-reader.js';
 import { escapeDiagnosticText } from '../validate.js';
+import { pgIndexHasDefinitionInRolledBackScope } from './index-definition-proof.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import {
 	annotatePartialIndexNameConflicts,
@@ -66,6 +67,8 @@ import {
 	compareSchemata,
 	type EnumColumnTransition,
 	ExpressionCanonicalizationUnavailableError,
+	indexComparisonKey,
+	indexReplacementKey,
 	managedSchemaDiff,
 	misplacedExtensionDetails,
 	needsDataMigration,
@@ -1026,6 +1029,14 @@ async function compareLiveSchema(
 			);
 		}
 	}
+	const provenIndexNames = useCanonicalizer
+		? await proveRespelledIndexes(
+				adapter,
+				desiredForCompare,
+				dbModelForCompare,
+				options.schema,
+			)
+		: undefined;
 	let diff: SchemaDiff;
 	try {
 		// A live comparison: every live foreign key it examines needs its catalogue facts.
@@ -1062,6 +1073,7 @@ async function compareLiveSchema(
 						retiredLookupAuthorship: indexHistory.authored,
 					}),
 			...(managedIndexNames === undefined ? {} : { managedIndexNames }),
+			...(provenIndexNames === undefined ? {} : { provenIndexNames }),
 			...(physicalDesired === undefined
 				? {}
 				: { physicalIndexModel: physicalDesired }),
@@ -1275,6 +1287,84 @@ function assertStrictIndexPredicateCanonicalization(
 			),
 		);
 	}
+}
+
+/**
+ * Address keys of the live indexes that have the definition of the declared
+ * index of the same name, though the two are written differently: PostgreSQL
+ * stores an expression with its casts and its own spacing, and leaves out a
+ * default operator class. PostgreSQL builds the declared index on a temporary
+ * copy of the table and the two definitions are compared. An index it cannot
+ * build there, or that differs, is left to the comparison.
+ */
+async function proveRespelledIndexes(
+	adapter: PgAdapter,
+	desired: ModelIR,
+	database: ModelIR,
+	schema: string,
+): Promise<ReadonlySet<string>> {
+	const candidates = [...desired.tables].flatMap(([table, declared]) => {
+		const live = new Map(
+			database.tables.get(table)?.indexes.map((index) => [index.name, index]),
+		);
+		return declared.indexes.flatMap((expected) => {
+			if (
+				!expected.expressions?.length &&
+				Object.keys(expected.opclass ?? {}).length === 0
+			)
+				return [];
+			const name = indexReplacementKey(table, expected);
+			const found = live.get(name);
+			return found === undefined ||
+				indexComparisonKey(found) === indexComparisonKey(expected)
+				? []
+				: [{ table, name, expected }];
+		});
+	});
+	const proven = new Set<string>();
+	if (candidates.length === 0) return proven;
+	await adapter.withScratchScope(async (scratch) => {
+		// Neither a read-only transaction nor a standby accepts a temporary table.
+		const [session] = await scratch.executeRaw<{ temporary: boolean }>(
+			"SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AND pg_catalog.current_setting('transaction_read_only') = 'off' AS temporary",
+		);
+		if (session?.temporary !== true) return;
+		for (const { table, name, expected } of candidates)
+			try {
+				const same = await scratch.withScratchScope(async (scope) => {
+					const refused: unknown[] = [];
+					const answer = await pgIndexHasDefinitionInRolledBackScope(
+						{
+							query: async (sql, parameters) => {
+								try {
+									return {
+										rows: await scope.executeRaw<Record<string, unknown>>(
+											sql,
+											parameters,
+										),
+									};
+								} catch (error) {
+									refused.push(error);
+									throw error;
+								}
+							},
+						},
+						{ schema, table, name, expected },
+					);
+					// A scope that PostgreSQL left failed ends with the error that did it.
+					if (refused.length > 0) throw refused[0];
+					return answer;
+				});
+				if (same) proven.add(pgIndexAddressKey(table, name));
+			} catch (error) {
+				// PostgreSQL refused the definition or the copy of the table: nothing
+				// is proven. Any other failure says nothing about the index.
+				const code = (error as { readonly code?: unknown } | null)?.code;
+				if (typeof code !== 'string' || !/^(?:0A|22|42)/.test(code))
+					throw error;
+			}
+	});
+	return proven;
 }
 
 async function canonicalizeLiveExpressions(

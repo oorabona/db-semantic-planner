@@ -696,11 +696,17 @@ export function dbTypesEqual(a: string, b: string): boolean {
  */
 export function pgBuiltInTypeFamily(
 	type: string,
-): 'integer' | 'bigint' | undefined {
+): 'smallint' | 'integer' | 'bigint' | undefined {
 	const physicalBuiltInFamily = (
 		name: string,
-	): 'integer' | 'bigint' | undefined =>
-		name === 'int4' ? 'integer' : name === 'int8' ? 'bigint' : undefined;
+	): 'smallint' | 'integer' | 'bigint' | undefined =>
+		name === 'int2'
+			? 'smallint'
+			: name === 'int4'
+				? 'integer'
+				: name === 'int8'
+					? 'bigint'
+					: undefined;
 	const split = splitDbType(type);
 	if (split.modifier !== undefined || split.isArray) return undefined;
 	const qualified = splitQualifiedIdentifier(split.base);
@@ -717,7 +723,9 @@ export function pgBuiltInTypeFamily(
 	// keywords. Only a bare unquoted spelling reaches PostgreSQL's alias rewrite.
 	if (base.includes('"')) return physicalBuiltInFamily(name);
 	const canonical = TYPE_ALIASES.get(name) ?? name;
-	return canonical === 'integer' || canonical === 'bigint'
+	return canonical === 'smallint' ||
+		canonical === 'integer' ||
+		canonical === 'bigint'
 		? canonical
 		: undefined;
 }

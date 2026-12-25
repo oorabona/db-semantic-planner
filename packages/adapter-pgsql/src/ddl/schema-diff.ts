@@ -38,6 +38,8 @@ import {
 	dbTypesEqual,
 	emitsLiveBuiltInType,
 	enumReferenceKind,
+	isPgSerialPseudoType,
+	pgBuiltInTypeFamily,
 	renderColumnDbType,
 } from '../db-type.js';
 import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
@@ -66,6 +68,7 @@ import {
 } from '../physical-model/observed-constraints.js';
 import {
 	defaultFactsOf,
+	isLiveGeneratedDefault,
 	sameDefaultByFact,
 	sequenceOfDefault,
 } from '../schema-binding.js';
@@ -273,6 +276,11 @@ export interface CompareSchemataOptions {
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 	readonly retiredLookupAuthorship?: ReadonlySet<string>;
 	readonly managedIndexNames?: ReadonlySet<string>;
+	/**
+	 * Address keys of the live indexes that PostgreSQL showed to have the
+	 * definition of the declared index of the same name, whatever its spelling.
+	 */
+	readonly provenIndexNames?: ReadonlySet<string>;
 	/** Internal compatibility metadata; public physical-model comparison owns schema. */
 	readonly schema?: string;
 	/**
@@ -801,6 +809,15 @@ export function compareSchemata(
 			options?.managedIndexNames,
 			logicalSources.get(name),
 			options?.retiredLookupAuthorship,
+			// The proof holds for the columns as they are, not for changed ones.
+			changes.some(
+				(change) =>
+					change.table === name &&
+					(change.kind === 'alter_column_type' ||
+						change.kind === 'alter_column_collation'),
+			)
+				? undefined
+				: options?.provenIndexNames,
 		);
 		if (supportsCheckConstraints) {
 			compareCheckConstraints(schemaTable, dbTable, changes);
@@ -1955,6 +1972,10 @@ function compareColumns(
 				{ column: schemaCol, fact: facts.schema?.get(name) },
 				{ column: dbCol, fact: facts.db?.get(name) },
 			),
+			isLiveGeneratedDefault(schemaCol, {
+				column: dbCol,
+				fact: facts.db?.get(name),
+			}),
 		);
 	}
 
@@ -1978,13 +1999,21 @@ function compareColumnDetails(
 	db: ColumnIR,
 	changes: SchemaChange[],
 	sameDefault: boolean | undefined,
+	liveGeneratedDefault: boolean,
 ): void {
 	const changeStart = changes.length;
-	const declaredGeneratedSequence =
-		schema.autoIncrement === true && schema.default === undefined;
 	const liveGeneratedSequence = db.autoIncrement === true;
+	const declaredGeneratedSequence =
+		schema.default === undefined &&
+		(schema.autoIncrement === true ||
+			// dbType: 'serial' creates its sequence too, and a NOT NULL column.
+			(liveGeneratedSequence &&
+				!schema.nullable &&
+				schema.originalDbType !== undefined &&
+				isPgSerialPseudoType(renderColumnDbType(schema))));
 	const generatedSequenceChanged =
-		declaredGeneratedSequence !== liveGeneratedSequence;
+		declaredGeneratedSequence !== liveGeneratedSequence &&
+		!liveGeneratedDefault;
 	if (generatedSequenceChanged) {
 		const direction = declaredGeneratedSequence ? 'Enable' : 'Disable';
 		changes.push({
@@ -2026,10 +2055,22 @@ function compareColumnDetails(
 			{ ...db, originalDbType: dbOriginalDbType },
 		);
 	const emittedTypeMatchesLiveOriginalDbType = emitsLiveBuiltInType(schema, db);
-	const typeChanged = bothCarryOriginalDbType
-		? physicalTypesDiffer
-		: !areTypesEquivalent(schema.type, db.type) &&
-			!emittedTypeMatchesLiveOriginalDbType;
+	// SMALLSERIAL, SERIAL and BIGSERIAL: the width that the DDL writes decides.
+	const integerWidths =
+		liveGeneratedSequence &&
+		(declaredGeneratedSequence ||
+			(liveGeneratedDefault && bothCarryOriginalDbType))
+			? [schema, db].map((column) =>
+					pgBuiltInTypeFamily(renderColumnDbType(column)),
+				)
+			: [];
+	const typeChanged =
+		integerWidths[0] !== undefined && integerWidths[1] !== undefined
+			? integerWidths[0] !== integerWidths[1]
+			: bothCarryOriginalDbType
+				? physicalTypesDiffer
+				: !areTypesEquivalent(schema.type, db.type) &&
+					!emittedTypeMatchesLiveOriginalDbType;
 
 	if (typeChanged && bothCarryOriginalDbType) {
 		// Both have originalDbType and they differ → precision/type change.
@@ -2055,12 +2096,20 @@ function compareColumnDetails(
 			table: tableName,
 			column: schema.name,
 			destructive: true,
-			details: `Change type of "${schema.name}" from ${db.type} to ${schema.type}`,
-			meta: { fromType: db.type, toType: schema.type, column: schema },
+			details: `Change type of "${schema.name}" from ${integerWidths[1] ?? db.type} to ${integerWidths[0] ?? schema.type}`,
+			meta: {
+				fromType: integerWidths[1] ?? db.type,
+				toType: integerWidths[0] ?? schema.type,
+				column: schema,
+			},
 		});
 	}
 
-	if (declaredGeneratedSequence && liveGeneratedSequence && typeChanged) {
+	if (
+		(declaredGeneratedSequence || liveGeneratedDefault) &&
+		liveGeneratedSequence &&
+		typeChanged
+	) {
 		changes.splice(changeStart, 0, {
 			kind: 'alter_column_auto_increment',
 			table: tableName,
@@ -2094,6 +2143,7 @@ function compareColumnDetails(
 	const dbDefault = normalizeDefault(db.default);
 	const ignoreGeneratedSequenceDefault =
 		generatedSequenceChanged ||
+		liveGeneratedDefault ||
 		(declaredGeneratedSequence &&
 			liveGeneratedSequence &&
 			schema.default === undefined &&
@@ -2914,6 +2964,7 @@ function compareIndexes(
 	managed: ReadonlySet<string> | undefined,
 	logical: TableIR | undefined,
 	retiredLookupAuthorship: ReadonlySet<string> | undefined,
+	proven: ReadonlySet<string> | undefined,
 ): void {
 	const retained = new Set(
 		automatic.filter((item) => item.retained).map((item) => item.index.name),
@@ -2955,11 +3006,13 @@ function compareIndexes(
 	);
 	const exactMatches = new Map<IndexIR, IndexIR>();
 	for (const index of schema.indexes) {
-		const live = liveByName.get(indexReplacementKey(schema.name, index));
+		const name = indexReplacementKey(schema.name, index);
+		const live = liveByName.get(name);
 		if (
 			live &&
 			!live.matched &&
-			indexComparisonKey(index) === indexComparisonKey(live.index)
+			(indexComparisonKey(index) === indexComparisonKey(live.index) ||
+				proven?.has(pgIndexAddressKey(schema.name, name)))
 		) {
 			live.matched = true;
 			exactMatches.set(index, live.index);
