@@ -104,6 +104,27 @@ describe('re-address declaration re-keying', () => {
 			payloadKind: 'generated-declaration',
 		});
 	});
+
+	it('changes only the name of an adoption record, keeping its shape, under its canonical digest', () => {
+		const shape = {
+			name: 'source_table',
+			columns: [{ name: 'id', type: 'integer' }],
+		};
+		expect(
+			rekeyDeclaration(
+				{
+					value: { kind: 'table', name: 'source_table', shape },
+					digest: 'adopted',
+				},
+				{ ...source, name: 'target_table' },
+			),
+		).toEqual({
+			value: { kind: 'table', name: 'target_table', shape },
+			digest:
+				'a1792735018221e7c2cf48a141d54d79c7ef6844919d2676e2a932d40c3df6b2',
+			payloadKind: 'generated-declaration',
+		});
+	});
 });
 
 describe('re-address pair recovery', () => {
