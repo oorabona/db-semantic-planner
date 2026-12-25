@@ -104,59 +104,73 @@ c | select id, descendant[1.9].id as below`.dump(),
 
 	const bound =
 		'categories | where id = 1 | select id, parentId | bind c\nc | ';
+	const one = 'descendant[1].name';
+	const two = 'descendant[2].name';
 	it.each([
-		[
-			'both names left out',
-			`${bound}select descendant[1].name, descendant[2].name`,
-			'descendant.name',
-			1,
-			2,
-		],
-		[
-			'the other order',
-			`${bound}select descendant[2].name, descendant[1].name`,
-			'descendant.name',
-			2,
-			1,
-		],
-		[
-			'one alias for both',
-			`${bound}select descendant[1].name as x, descendant[2].name as x`,
-			'x',
-			1,
-			2,
-		],
+		['both names left out', `${one}, ${two}`, 'descendant.name', one, two],
+		['the other order', `${two}, ${one}`, 'descendant.name', two, one],
+		['one alias for both', `${one} as x, ${two} as x`, 'x', one, two],
 		[
 			'no depth on one',
-			`${bound}select descendant.name, descendant[2].name`,
+			`descendant.name, ${two}`,
 			'descendant.name',
-			10,
-			2,
+			'descendant[10].name',
+			two,
+		],
+		[
+			'the ascendants',
+			'ascendant[1].name, ascendant[2].name',
+			'ascendant.name',
+			'ascendant[1].name',
+			'ascendant[2].name',
+		],
+		[
+			'two fields at one depth',
+			`${one} as x, descendant[1].id as x`,
+			'x',
+			one,
+			'descendant[1].id',
+		],
+		[
+			'two directions at one depth',
+			`ascendant[1].name as x, ${one} as x`,
+			'x',
+			'ascendant[1].name',
+			one,
 		],
 		[
 			'a second binding',
-			`${bound}select descendant[1].name, descendant[2].name | bind d\nd | select *`,
+			`${one}, ${two} | bind d\nd | select *`,
 			'descendant.name',
-			1,
-			2,
+			one,
+			two,
 		],
 		[
-			'a leaf of a union',
-			`${bound}select descendant[1].name, descendant[2].name | union (c | select id, parentId)`,
+			'the left of a union',
+			`${one}, ${two} | union (c | select id, parentId)`,
 			'descendant.name',
-			1,
-			2,
+			one,
+			two,
+		],
+		[
+			'the right of a union',
+			`${one} as a, ${two} as b | union (c | select ${one}, ${two})`,
+			'descendant.name',
+			one,
+			two,
 		],
 	])(
-		'refuses two depths of one field under one name: %s',
-		async (_, text, key, first, second) => {
+		'refuses two hierarchy columns under one name: %s',
+		async (_, columns, key, first, second) => {
 			const orm = createOrm({
 				model: categoriesModel,
 				adapter: await getTestAdapter(),
 			}).withSchema(SCHEMA);
-			expect(() => orm.nql`${nqlRaw(text)}`.dump()).toThrow(
+			expect(() =>
+				orm.nql`${nqlRaw(`${bound}select ${columns}`)}`.dump(),
+			).toThrow(
 				new Error(
-					`Include payload '$' has conflicting public key '${key}' (descendant[${first}].name and descendant[${second}].name).`,
+					`Include payload '$' has conflicting public key '${key}' (${first} and ${second}).`,
 				),
 			);
 		},

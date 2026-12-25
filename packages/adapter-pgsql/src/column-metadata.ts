@@ -399,6 +399,7 @@ export function rootProjectionLabels(
 									: undefined;
 		if (key === '*') return fields(['*']);
 		if (!key) return [];
+		const depth = hierarchyDepth(expr);
 		return [
 			{
 				key,
@@ -409,11 +410,10 @@ export function rootProjectionLabels(
 								identity:
 									expr.kind === 'aggregate'
 										? `aggregate:${aggregateProjectionIdentity(expr)}`
-										: `expression:${stableJson([expr, hierarchyDepth(expr)])}`,
+										: `expression:${stableJson([expr, depth])}`,
 								description:
-									expr.kind === 'relationColumn' &&
-									hierarchyDepth(expr) !== undefined
-										? `${expr.relation}[${hierarchyDepth(expr)}].${expr.column}`
+									expr.kind === 'relationColumn' && depth !== undefined
+										? `${expr.relation}[${depth}].${expr.column}`
 										: `${expr.kind}:${truncateIdentifier(key, 63)}`,
 							},
 			},
