@@ -654,29 +654,30 @@ async function queryAllCatalogs(
 		() =>
 			// 1. Relations and visible columns (including identity, collation and SERIAL ownership)
 			// The columns are those of information_schema.columns, with its rules for
-			// privileges and type names. The view is slower: it also joins what is not
-			// read here, and shows no OID, so that the owned sequence is found by names.
+			// privileges and type names, and its types on the wire (varchar, name). The
+			// view is slower: it also joins what is not read here, and shows no OID, so
+			// that its columns had to be found again by names in pg_attribute.
 			pool.query<RawRelationColumn>(
 				`SELECT table_relation.relname AS table_name, attribute.attname AS column_name,
-			        CASE
+			        (CASE
 			          WHEN COALESCE(base_type.typelem, column_type.typelem) <> 0
 			           AND COALESCE(base_type.typlen, column_type.typlen) = -1 THEN 'ARRAY'
 			          WHEN COALESCE(base_namespace.nspname, type_namespace.nspname) = 'pg_catalog'
 			            THEN pg_catalog.format_type(COALESCE(base_type.oid, column_type.oid), NULL)
 			          WHEN column_type.oid IS NOT NULL THEN 'USER-DEFINED'
-			        END AS data_type,
+			        END)::varchar AS data_type,
 			        COALESCE(base_type.typname, column_type.typname) AS udt_name,
 			        COALESCE(base_namespace.nspname, type_namespace.nspname) AS udt_schema,
 			        CASE WHEN column_type.typtype = 'd' THEN column_type.typname END AS domain_name,
 			        CASE WHEN column_type.typtype = 'd' THEN type_namespace.nspname END AS domain_schema,
-			        CASE
+			        (CASE
 			          WHEN attribute.attnotnull
 			            OR (column_type.typtype = 'd' AND column_type.typnotnull) THEN 'NO'
 			          WHEN attribute.attnum IS NOT NULL THEN 'YES'
-			        END AS is_nullable,
-			        CASE WHEN attribute.attgenerated = ''
+			        END)::varchar(3) AS is_nullable,
+			        (CASE WHEN attribute.attgenerated = ''
 			          THEN pg_catalog.pg_get_expr(default_value.adbin, default_value.adrelid)
-			        END AS column_default,
+			        END)::varchar AS column_default,
 			        (
 			          SELECT collation_row.collname
 			          FROM pg_catalog.pg_collation collation_row
@@ -685,11 +686,11 @@ async function queryAllCatalogs(
 			          WHERE collation_row.oid = attribute.attcollation
 			            AND (collation_namespace.nspname <> 'pg_catalog' OR collation_row.collname <> 'default')
 			        ) AS collation_name,
-			        CASE
+			        (CASE
 			          WHEN attribute.attidentity IN ('a', 'd') THEN 'YES'
 			          WHEN attribute.attnum IS NOT NULL THEN 'NO'
-			        END AS is_identity,
-			        CASE attribute.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' END AS identity_generation,
+			        END)::varchar(3) AS is_identity,
+			        (CASE attribute.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' END)::varchar AS identity_generation,
 			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
 			        owned_sequence.regenerable_name AS regenerable_sequence_name,
 			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches
@@ -867,12 +868,11 @@ async function queryAllCatalogs(
 			//   - INCLUDE columns: indkey positions > indnkeyatts
 			//   - Expression index entries: attnum = 0 in indkey → pg_get_expr(indexprs)
 			//   - Per-column operator classes: pg_opclass join on indclass, non-default only
-			// MATERIALIZED: PostgreSQL would otherwise inline the description and
-			// compute it again for each relation of the outer join. FULL, though every
-			// described index is an occupant: PostgreSQL cannot run it as a nested loop,
-			// which reads all the descriptions again for each relation.
+			// FULL, though every described index is an occupant: PostgreSQL never runs a
+			// full join as a nested loop, so the descriptions are computed and read once,
+			// not once for each relation.
 			pool.query<RawIndexCatalogueRow>(
-				`WITH described AS MATERIALIZED (
+				`WITH described AS (
 			 SELECT
 			   i.relname AS index_name,
 			   t.relname AS table_name,
@@ -899,27 +899,27 @@ async function queryAllCatalogs(
 			   am.amname AS method,
 			   pg_get_expr(ix.indpred, ix.indrelid, false) AS predicate,
 			   i.reloptions AS reloptions
-			 FROM pg_index ix
-			 JOIN pg_class i ON i.oid = ix.indexrelid
-			 JOIN pg_class t ON t.oid = ix.indrelid
-			 JOIN pg_namespace n ON n.oid = t.relnamespace
-			 JOIN pg_am am ON am.oid = i.relam
+			 FROM pg_catalog.pg_index ix
+			 JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
+			 JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
+			 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+			 JOIN pg_catalog.pg_am am ON am.oid = i.relam
 			 -- Unnest all indkey entries (key + INCLUDE positions)
 			 CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n)
 			 -- Real column (key positions, attnum != 0)
-			 LEFT JOIN pg_attribute a
+			 LEFT JOIN pg_catalog.pg_attribute a
 			   ON a.attrelid = t.oid AND a.attnum = k.attnum AND k.attnum != 0
 			 -- INCLUDE column (positions past indnkeyatts)
-			 LEFT JOIN pg_attribute a_inc
+			 LEFT JOIN pg_catalog.pg_attribute a_inc
 			   ON a_inc.attrelid = t.oid AND a_inc.attnum = k.attnum AND k.n > ix.indnkeyatts
 			 -- Operator class for key columns (indclass is oidvector, cast to oid[])
-			 LEFT JOIN pg_opclass oc
+			 LEFT JOIN pg_catalog.pg_opclass oc
 			   ON oc.oid = (ix.indclass::oid[])[k.n - 1]
 			   AND k.n <= ix.indnkeyatts AND k.attnum != 0
 			 WHERE n.nspname = $1
 			   AND NOT ix.indisprimary
 			   AND NOT EXISTS (
-			     SELECT 1 FROM pg_constraint c
+			     SELECT 1 FROM pg_catalog.pg_constraint c
 			     WHERE c.conindid = i.oid
 			       AND c.contype = 'u'
 			   )
