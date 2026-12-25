@@ -63,9 +63,10 @@ directive and run `apply` again to compare them. The table keeps the names of it
 indexes and constraints. For a foreign key's index created with the table, which dbsp
 does not record on its own, that next `apply` creates `idx_staff_area`, then stops
 before removing `idx_employees_area` and does not remove it: drop the old index
-yourself once the new one exists. An index dbsp records on its own in the current format (one `migratePg`
-re-recorded after a `REINDEX`, for instance) moves with the table and stays recorded under
-its name; an index recorded in an older format stops the move before it starts (#1215).
+yourself once the new one exists. An index dbsp manages on its own, recorded in the current format (one `migratePg`
+re-recorded after a `REINDEX INDEX CONCURRENTLY`, for instance), moves with the table and
+stays recorded under its name; a managed index recorded in an older format stops the move
+before it starts (#1215).
 
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a
