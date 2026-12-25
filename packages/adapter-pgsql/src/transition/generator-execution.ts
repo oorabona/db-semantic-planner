@@ -532,21 +532,21 @@ function quotedName(...parts: readonly (string | undefined)[]): string {
 }
 
 /**
- * A refusal of an object dbsp holds no record of, which the operator may still
- * change by hand: name it, say why, and give the statement to run.
+ * A refusal of an object dbsp holds no record of: name it and say why. The
+ * change is left to a migration written and reviewed by hand, since a bare
+ * statement would skip the checks the plan makes.
  */
 function unownedObjectDetail(
 	address: LedgerAddress,
 	removal: boolean,
 	reasons: readonly string[],
-	statements: readonly string[],
 ): string {
 	const parent = address.parent;
 	const object =
 		parent === undefined
 			? `${address.kind} ${quotedName(address.schema, address.name)}`
 			: `${address.kind} ${quotedName(address.name)} of ${parent.kind} ${quotedName(parent.schema, parent.name)}`;
-	return `${object} cannot be ${removal ? 'removed' : 'changed'}: dbsp holds no record that it created it (${reasons.join('; ')}). To ${removal ? 'remove' : 'change'} it anyway, run ${statements.join(' ')} yourself, then run dbsp apply again`;
+	return `${object} cannot be ${removal ? 'removed' : 'changed'}: dbsp holds no record that it created it (${reasons.join('; ')}). Write and review a migration for it by hand`;
 }
 
 export async function executeGeneratorPlan(input: {
@@ -1773,7 +1773,6 @@ export async function executeGeneratorPlan(input: {
 									address,
 									true,
 									decision.reasons,
-									step.statementBundle.statements.map(({ sql }) => sql),
 								);
 						}
 						return decision;
@@ -1807,7 +1806,6 @@ export async function executeGeneratorPlan(input: {
 								address,
 								step.classification === 'removal',
 								decision.reasons,
-								step.statementBundle.statements.map(({ sql }) => sql),
 							);
 					}
 					return decision;
