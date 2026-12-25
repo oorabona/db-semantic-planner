@@ -64,6 +64,7 @@ The types check that a name is declared. They say nothing about what PostgreSQL 
 | a qualifier the query does not declare, `eq('x.name', 1)` | any name compiles | checked |
 | `outerRef()` to the query just around | checked | checked |
 | `outerRef()` to a query further out, or in `having` | any name compiles | checked |
+| `ref()` in a condition or an expression, `fn('max', ref('nope'))`. `exprRef()` is checked there | any name compiles | checked |
 | an object kept in a variable, `where(filter)` or `orderBy(order)`, with a known and an unknown key | compiles | checked |
 | the subquery used as an output, `columns([body.asExpr('n')])` | any name compiles in the subquery | checked |
 | an expression as a value of the object form, `where({ id: exprRef('nope') })` | any name compiles in the expression | checked |
