@@ -3384,7 +3384,8 @@ void dbSchema.tables.parents.child;
 				const { model, warnings } = await getSchemaFromDb(adapter, {
 					schema: source,
 				});
-				// A model that runs queries names only what the role can read.
+				// A model that runs queries names only the columns the role holds a
+				// privilege on, and no key information_schema does not show whole.
 				expect(warnings).toEqual([
 					'Table "areas" has a primary key that this role cannot read whole, so the schema gives it none',
 					'Table "sites" has a primary key that this role cannot read whole, so the schema gives it none',
@@ -6048,7 +6049,7 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
-		it('keeps in the file a CHECK on a column that the role cannot select, and leaves it out of getSchemaFromDb', async () => {
+		it('keeps in the file a CHECK on a column that the role cannot select, and leaves it out of the constraints of getSchemaFromDb', async () => {
 			const source = await database(`
 				CREATE TABLE $S.items (id integer PRIMARY KEY, n integer, secret integer,
 					CONSTRAINT c_n CHECK (n > 0), CONSTRAINT c_secret CHECK (secret > n),

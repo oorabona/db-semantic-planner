@@ -118,8 +118,9 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	 * Read every column and the whole key of each table that is read, also those the
 	 * role of the connection cannot select, and warn about such columns. The model then
 	 * describes the database: a query built on it can name a column the role cannot read.
-	 * Without it, the model has only the columns the role holds a privilege on, and the
-	 * key members information_schema shows it.
+	 * Without it, the model has only the columns the role holds a privilege on, and a
+	 * primary key only when information_schema shows the role every member of it; a
+	 * warning names a table whose key it leaves out.
 	 */
 	readonly allColumns?: boolean;
 	/** Also give `unsaid` in the result: what neither the model nor a schema says. */

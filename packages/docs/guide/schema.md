@@ -615,7 +615,9 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 ### Names in an introspected schema
 
 `getSchemaFromDb()` uses the names of the file that `dbsp introspect` writes for the same database and the same `dbCasing`.
-You can start with one and move to the other without changing the names in your queries. The primary key can differ:
+You can start with one and move to the other without changing the names in your queries, except for a table that
+`information_schema` shows the role only in part: the file has its columns, keys and relations that `getSchemaFromDb()`
+leaves out. The primary key can also differ:
 the file lists its columns in the order of the table, and gives a key to a table that has none when it finds a column to
 infer it from. A query that depends on the key, such as `byIds()`, can then read other rows.
 
