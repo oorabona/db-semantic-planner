@@ -46,7 +46,7 @@ import {
 	validateCheckExpression,
 	validateDbTypeName,
 	validateIdentifier,
-	validateSqlExpression,
+	validateSchemaExpression,
 } from '../validate.js';
 import { assertPartitionStrategy } from './ddl-generator.js';
 import {
@@ -258,7 +258,7 @@ function buildPolicySQL(
 				`RLS policy USING: expression must be a plain string, got ${typeof usingExpr}.`,
 			);
 		}
-		validateSqlExpression(usingExpr, 'USING expression');
+		validateSchemaExpression(usingExpr, 'USING expression');
 	}
 	const withCheckExpr = policy.withCheck;
 	if (
@@ -271,7 +271,7 @@ function buildPolicySQL(
 				`RLS policy WITH CHECK: expression must be a plain string, got ${typeof withCheckExpr}.`,
 			);
 		}
-		validateSqlExpression(withCheckExpr, 'WITH CHECK expression');
+		validateSchemaExpression(withCheckExpr, 'WITH CHECK expression');
 	}
 	const usingClause = usingExpr ? ` USING (${usingExpr})` : '';
 	const withCheckClause = withCheckExpr ? ` WITH CHECK (${withCheckExpr})` : '';

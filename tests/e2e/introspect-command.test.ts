@@ -5948,6 +5948,81 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
+		it.each(
+			(['on', 'off'] as const).flatMap((read) =>
+				(['on', 'off'] as const).map((write) => ({ read, write })),
+			),
+		)(
+			'keeps a default whose text holds SQL tokens, standard_conforming_strings $read then $write (#2092)',
+			async ({ read, write }) => {
+				const source = await database(`
+					CREATE TABLE $S.notes (
+						id integer PRIMARY KEY,
+						slash text DEFAULT 'C:\\temp',
+						quoted text DEFAULT 'it''s \\ here',
+						semi text DEFAULT 'a; b',
+						dash text DEFAULT 'a -- b',
+						comment text DEFAULT 'a /* b */',
+						dollar text DEFAULT '$$',
+						called text DEFAULT concat('a;', 'b'),
+						CONSTRAINT notes_slash CHECK (slash <> 'x\\y')
+					)`);
+				const connect = (setting: string) => {
+					const pool = new Pool({
+						connectionString: process.env.DATABASE_URL,
+						max: 1,
+						options: `-c standard_conforming_strings=${setting}`,
+					});
+					onTestFinished(() => pool.end());
+					return pool;
+				};
+				const exported = await getSchemaFromDb(
+					createPgAdapter(connect(read), { schemaName: source }),
+					{ schema: source },
+				);
+				expect(exported.warnings ?? []).toEqual([]);
+				const { model } = schema(
+					exported.definition,
+					exported.constraints,
+					undefined,
+					exported.extras,
+				);
+				expect(await changes(model, source)).toEqual([]);
+				const statements = schemaStatements(
+					generateDDL(physical(model, source, 'preserve')),
+				);
+				const target = connect(write);
+				await target.query(
+					`DROP SCHEMA "${source}" CASCADE; CREATE SCHEMA "${source}"`,
+				);
+				for (const statement of statements) await target.query(statement);
+				expect(
+					(await target.query('SHOW standard_conforming_strings')).rows,
+				).toEqual([{ standard_conforming_strings: write }]);
+				const pool = await getTestPool();
+				await pool.query(`INSERT INTO "${source}".notes (id) VALUES (1)`);
+				expect(
+					(await pool.query(`SELECT * FROM "${source}".notes`)).rows,
+				).toEqual([
+					{
+						id: 1,
+						slash: 'C:\\temp',
+						quoted: "it's \\ here",
+						semi: 'a; b',
+						dash: 'a -- b',
+						comment: 'a /* b */',
+						dollar: '$$',
+						called: 'a;b',
+					},
+				]);
+				await expect(
+					pool.query(
+						`INSERT INTO "${source}".notes (id, slash) VALUES (2, 'x\\y')`,
+					),
+				).rejects.toMatchObject({ constraint: 'notes_slash' });
+			},
+		);
+
 		it('writes no dbType for a type that the DDL gives without it', async () => {
 			const source = await database(
 				'CREATE TABLE $S.notes (id integer PRIMARY KEY, body text NOT NULL, ref uuid NOT NULL, data jsonb NOT NULL)',
@@ -6037,29 +6112,16 @@ void dbSchema.tables.parents.child;
 					CREATE TABLE $S.uses (id integer PRIMARY KEY, word_id text DEFAULT 'a\\b' REFERENCES $S.words)`);
 				const before = await columnsOf(source);
 				const result = await declared(source);
-				expect(
-					result.read.warnings?.filter((text) => text.includes('default')),
-				).toEqual([
-					`Column "other_code" of table "nodes" has a default that is left out of the schema, because the DDL emitter rejected it: Unsafe SQL expression in column default: contains forbidden characters (;, --, /*, */, "$$" (dollar-quoted strings), \\). Value: "'a\\b'::character varying". A comparison with this schema proposes to remove it.`,
-					`Column "word_id" of table "uses" has a default that is left out of the schema, because the DDL emitter rejected it: Unsafe SQL expression in column default: contains forbidden characters (;, --, /*, */, "$$" (dollar-quoted strings), \\). Value: "'a\\b'::text". A comparison with this schema proposes to remove it.`,
-				]);
-				expect(await changes(result[route], source)).toEqual([
-					`Change default of "other_code" from 'a\\b'::character varying to none`,
-					`Change default of "word_id" from 'a\\b'::text to none`,
-				]);
+				expect(result.read.warnings ?? []).toEqual([]);
+				expect(await changes(result[route], source)).toEqual([]);
 				expect(
 					result.read.model
 						.getTable('uses')
 						?.columns.find(({ name }) => name === 'word_id')?.default,
-				).toEqual({ sql: "'a\\b'::text" });
+				).toEqual({ sql: "E'a\\\\b'::text" });
 				const pool = await copy(result[route], source);
-				expect(await columnsOf(source)).toEqual(
-					before.map((column) =>
-						['nodes.other_code', 'uses.word_id'].includes(column.name)
-							? { ...column, value: null }
-							: column,
-					),
-				);
+				expect(await columnsOf(source)).toEqual(before);
+				await pool.query(`INSERT INTO "${source}".areas VALUES ('a\\b')`);
 				await pool.query(
 					`INSERT INTO "${source}".nodes (id, up_id) VALUES (0, NULL), (1, NULL), (2, 1)`,
 				);
@@ -7555,7 +7617,14 @@ saved | select moods`.all(),
 					default: 'roleNo',
 					objects: [`function ${source}.f()`],
 				};
-				expect(read.extras?.boundTo?.uses).toEqual([use]);
+				const child = {
+					table: 'children',
+					default: 'parentCode',
+					objects: [`function ${source}.t(text)`],
+				};
+				expect(read.extras?.boundTo?.uses).toEqual(
+					name === 'EmployeeRoles' ? [use, child] : [child, use],
+				);
 				expect(
 					read.model.boundTo?.uses.map((item) => [item.table, item.objects]),
 				).toEqual(
@@ -7583,10 +7652,11 @@ saved | select moods`.all(),
 				).toThrow(
 					`- default of column "role_no" of table "employee_roles": function ${source}.f()`,
 				);
-				const { [table]: roles, ...others } = read.definition as Record<
-					string,
-					object
-				>;
+				const {
+					[table]: roles,
+					children: _child,
+					...others
+				} = read.definition as Record<string, object>;
 				const { roleNo: _, ...kept } = roles as Record<string, object>;
 				const without = schema(
 					{ ...others, [table]: kept } as never,
@@ -7774,9 +7844,9 @@ saved | select moods`.all(),
 						'For each item',
 					].join('\n'),
 				);
-			expect(() => generateDDL(physical(model, source, 'preserve'))).toThrow(
-				'Unsafe SQL expression in ddl-generator default',
-			);
+			expect(
+				generateDDL(physical(model, source, 'preserve')).join('\n'),
+			).toContain(`DEFAULT E'a\\\\b'::${source}.mood`);
 		});
 	});
 
@@ -9077,21 +9147,16 @@ n | select code, ascendant.code as above`.all(),
 			});
 		});
 
-		it('names the sequence of a default that is left out', async () => {
+		it('names the sequence of a default when the export has no copy of it', async () => {
 			const source = await database(`
 				CREATE TABLE $S.target (n integer PRIMARY KEY);
 				CREATE TABLE $S.owner (n integer PRIMARY KEY);
 				CREATE SEQUENCE $S.numbers OWNED BY $S.owner.n;
 				CREATE TABLE $S.items (n integer PRIMARY KEY, target_n integer NOT NULL
 					DEFAULT (nextval('$S.numbers') + length('a\\b')) REFERENCES $S.target);`);
-			const said = await warnings(source, { tables: ['items', 'target'] });
-			expect(said).toHaveLength(2);
-			expect(said[0]).toContain(
-				'Column "target_n" of table "items" has a default that is left out of the schema',
-			);
-			expect(said[1]).toBe(
+			expect(await warnings(source, { tables: ['items', 'target'] })).toEqual([
 				'A copy does not have the sequence "numbers", which belongs to column "n" of table "owner". A default that takes its numbers from it needs it.',
-			);
+			]);
 		});
 
 		it('names the order of the index of an EXCLUDE constraint', async () => {

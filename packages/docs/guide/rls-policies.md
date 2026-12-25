@@ -155,7 +155,7 @@ RLS is gated by `supportsDDLRowLevelSecurity` capability flag:
 
 ## Gotchas
 
-- `using` and `withCheck` are raw SQL strings and are not parameterized. `validateSqlExpression` lexically rejects semicolons, `--`, `/*`, `*/`, `$$`, and backslashes, including when those tokens occur inside quoted literals; it does not parse PostgreSQL expression syntax.
+- `using` and `withCheck` are raw SQL strings and are not parameterized. dbsp refuses `;`, `--`, `/*`, `*/` and a backslash outside a literal. Inside a literal they are accepted, but write a backslash in an escape string: `E'C:\\temp'`, not `'C:\temp'`, whose value depends on `standard_conforming_strings`. dbsp does not parse the expression.
 - Policy names must be unique per table
 - `PERMISSIVE` is the default; set `permissive: false` for `RESTRICTIVE` policies
 - Introspection reads from `pg_policy` catalog — requires appropriate privileges

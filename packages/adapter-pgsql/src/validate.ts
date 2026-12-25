@@ -662,8 +662,10 @@ export function validateCollationName(
 	}
 }
 
+const FORBIDDEN_IN_SQL_EXPRESSION = /;|--|\/\*|\*\/|\$\$|\\/;
+
 /**
- * Validate a raw SQL expression used in DDL contexts (defaults, policy USING/CHECK).
+ * Validate a raw SQL text that must hold none of these tokens, even inside a literal.
  * Rejects injection vectors: semicolons, line-comment markers, block-comment markers.
  *
  * @security Called before any ModelIR-sourced string is interpolated into DDL.
@@ -678,11 +680,24 @@ export function validateSqlExpression(sql: string, context: string): void {
 	// block comment openers (/*), block comment closers (*/) — defense-in-depth
 	// so a partial payload cannot close an enclosing comment to inject SQL —
 	// dollar-quoted strings ($$), backslashes.
-	if (/[;]|--|\/\*|\*\/|\$\$|\\/.test(sql)) {
+	if (FORBIDDEN_IN_SQL_EXPRESSION.test(sql)) {
 		throw new Error(
 			`Unsafe SQL expression in ${context}: contains forbidden characters (;, --, /*, */, "$$" (dollar-quoted strings), \\). Value: "${sql}"`,
 		);
 	}
+}
+
+/**
+ * Validate an expression of a schema: a default, a policy, an index key or a
+ * conversion. A token that `validateSqlExpression` refuses is accepted where
+ * {@link validateCheckExpression} accepts it, inside a literal.
+ *
+ * @security Called before the expression is interpolated into DDL.
+ */
+export function validateSchemaExpression(sql: string, context: string): void {
+	assertString(sql, `Unsafe SQL expression in ${context}`);
+	if (FORBIDDEN_IN_SQL_EXPRESSION.test(sql))
+		validateCheckExpression(sql, context);
 }
 
 /**
@@ -696,6 +711,7 @@ export function validateSqlExpression(sql: string, context: string): void {
  * dollar-quoted strings. A backslash in an ordinary quoted string is rejected
  * because its meaning depends on
  * `standard_conforming_strings` in the session that eventually applies DDL.
+ * Outside a literal and a quoted identifier it is never valid SQL.
  * Escape strings (`E'...'`) are setting-independent. Unicode-escape strings
  * (`U&'...'`) are still scanned as literals so inert text inside them cannot
  * be mistaken for SQL, but are refused because PostgreSQL only accepts that
@@ -864,7 +880,7 @@ function isUnicodeEscapeStringStart(sql: string, index: number): boolean {
 
 function forbiddenCheckTokenAt(sql: string, index: number): string | undefined {
 	const ch = sql[index];
-	if (ch === ';') return ch;
+	if (ch === ';' || ch === '\\') return ch;
 
 	const pair = sql.slice(index, index + 2);
 	if (pair === '--' || pair === '/*' || pair === '*/') return pair;

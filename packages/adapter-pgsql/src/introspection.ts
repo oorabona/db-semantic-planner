@@ -177,6 +177,8 @@ interface RawColumn {
 	domain_schema: string | null;
 	is_nullable: string;
 	column_default: string | null;
+	/** `standard_conforming_strings` when PostgreSQL wrote `column_default`. */
+	conforming_strings?: string;
 	collation_name: string | null;
 	is_identity: string;
 	identity_generation: string | null;
@@ -861,6 +863,7 @@ async function queryAllCatalogs(
 			        (CASE WHEN attribute.attgenerated = ''
 			          THEN pg_catalog.pg_get_expr(default_value.adbin, default_value.adrelid)
 			        END)::varchar AS column_default,
+			        pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings,
 			        (
 			          SELECT collation_row.collname
 			          FROM pg_catalog.pg_collation collation_row
@@ -1184,6 +1187,7 @@ async function queryAllCatalogs(
 			   pg_get_constraintdef(c.oid, false) AS expression,
 			   NOT c.convalidated AS not_valid,
 			   pg_catalog.pg_get_expr(c.conbin, c.conrelid) AS predicate,
+			   pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings,
 			   c.connoinherit AS no_inherit,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
 			   ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a
@@ -1597,6 +1601,8 @@ interface RawCheck {
 	not_valid: boolean;
 	raw_table: string;
 	predicate: string;
+	/** `standard_conforming_strings` when PostgreSQL wrote `predicate`. */
+	conforming_strings?: string;
 	no_inherit: boolean;
 	enforced: boolean;
 	columns: string[];
@@ -1628,6 +1634,12 @@ function buildCheckMap(
 	return result;
 }
 
+/** An expression of the catalog, with the same value in a session of either setting. */
+const declarableSql = (
+	sql: string,
+	read: { readonly conforming_strings?: string },
+): string => escapeCanonicalSqlLiterals(sql, read.conforming_strings === 'off');
+
 /** The CHECK constraints as a schema can declare them, by table. */
 function buildDeclarableChecks(
 	rows: readonly RawCheck[],
@@ -1638,7 +1650,7 @@ function buildDeclarableChecks(
 		result.set(row.raw_table, checks);
 		checks.push({
 			name: row.name,
-			expression: escapeCanonicalSqlLiterals(row.predicate),
+			expression: declarableSql(row.predicate, row),
 			columns: row.columns,
 			...(row.whole_row && { wholeRow: true }),
 			...(row.not_valid && { notValid: true }),
@@ -2120,7 +2132,7 @@ interface TableIRContext {
 
 /** PostgreSQL's one form for `nextval` of a text, whose name each insert looks up. */
 const literalNextval =
-	/^(?:pg_catalog\.)?nextval\(\('((?:[^']|'')*)'::text\)::regclass\)$/;
+	/^(?:pg_catalog\.)?nextval\(\(E?'((?:[^']|'')*)'::text\)::regclass\)$/;
 
 /** What PostgreSQL recognised in the defaults, and what the items still use of the schema. */
 function buildSchemaUses(
@@ -2177,7 +2189,7 @@ function buildSchemaUses(
 			}
 			// SERIAL creates its own sequence again.
 			if (column.default === undefined) continue;
-			const text = literalNextval.exec(sql)?.[1];
+			const text = literalNextval.exec(sql)?.[1]?.replaceAll('\\\\', '\\');
 			const all =
 				text === undefined
 					? objects
@@ -2287,7 +2299,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			// SERIAL can recreate an unshared, ordinary sequence under its default
 			// name. Preserve the observed SQL for other defaults.
 			...(col.column_default != null && !generatedBySerial
-				? { default: { sql: col.column_default } }
+				? { default: { sql: declarableSql(col.column_default, col) } }
 				: {}),
 			...(col.is_generated_sequence_default ? { autoIncrement: true } : {}),
 			// format_type preserves typmod/array fidelity; any schema qualification it

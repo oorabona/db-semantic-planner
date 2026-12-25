@@ -7,8 +7,14 @@
  * `standard_conforming_strings` is on. In an `E'…'` literal they are escape
  * characters, so double each one while adding the `E` prefix. The resulting
  * literal has the same value independently of that session setting.
+ *
+ * PostgreSQL doubles them itself when it deparses with the setting off:
+ * `backslashesDoubled` then adds the prefix only.
  */
-export function escapeCanonicalSqlLiterals(sql: string): string {
+export function escapeCanonicalSqlLiterals(
+	sql: string,
+	backslashesDoubled = false,
+): string {
 	let i = 0;
 	let rewritten = '';
 	let copiedThrough = 0;
@@ -34,10 +40,11 @@ export function escapeCanonicalSqlLiterals(sql: string): string {
 				!isEscapeStringPrefix(sql, i) && !isUnicodeEscapeStringPrefix(sql, i);
 			const literal = scanSingleQuotedLiteral(sql, i);
 			if (ordinary && literal.hasBackslash) {
+				const content = sql.slice(i + 1, literal.end - 1);
 				rewritten +=
 					sql.slice(copiedThrough, i) +
 					"E'" +
-					sql.slice(i + 1, literal.end - 1).replaceAll('\\', '\\\\') +
+					(backslashesDoubled ? content : content.replaceAll('\\', '\\\\')) +
 					"'";
 				copiedThrough = literal.end;
 			}
