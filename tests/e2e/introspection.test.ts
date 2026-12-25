@@ -149,11 +149,15 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					parent_id integer REFERENCES partial_privileges.parent);
 				CREATE TABLE partial_privileges.writers (id integer PRIMARY KEY,
 					note text DEFAULT 'unsigned', region integer);
+				CREATE TABLE partial_privileges."WorkItems" (a integer, b integer, PRIMARY KEY (a, b));
+				CREATE TABLE partial_privileges.kept (id integer PRIMARY KEY, secret text);
 				GRANT USAGE ON SCHEMA partial_privileges TO partial_reader;
 				GRANT SELECT ON partial_privileges.departments, partial_privileges.parent TO partial_reader;
 				GRANT SELECT (employee_id), INSERT (employee_id) ON partial_privileges.assignments TO partial_reader;
 				GRANT SELECT (id, "parentId") ON partial_privileges.child TO partial_reader;
 				GRANT INSERT (note) ON partial_privileges.writers TO partial_reader;
+				GRANT SELECT (a), INSERT (a) ON partial_privileges."WorkItems" TO partial_reader;
+				GRANT SELECT (id), INSERT (id) ON partial_privileges.kept TO partial_reader;
 				DO $$
 				BEGIN
 					IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
@@ -180,6 +184,13 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				})),
 			).toEqual([
 				{
+					name: 'WorkItems',
+					columns: ['a', 'b'],
+					primaryKey: ['a', 'b'],
+					primaryKeyName: 'WorkItems_pkey',
+					foreignKeys: [],
+				},
+				{
 					name: 'assignments',
 					columns: ['employee_id', 'project_id', 'starts_on'],
 					primaryKey: ['starts_on', 'employee_id', 'project_id'],
@@ -198,6 +209,13 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					columns: ['id', 'code'],
 					primaryKey: 'id',
 					primaryKeyName: 'departments_pkey',
+					foreignKeys: [],
+				},
+				{
+					name: 'kept',
+					columns: ['id', 'secret'],
+					primaryKey: 'id',
+					primaryKeyName: 'kept_pkey',
 					foreignKeys: [],
 				},
 				{
@@ -221,8 +239,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					?.columns.find((column) => column.name === 'note')?.default,
 			).toEqual({ sql: "'unsigned'::text" });
 			expect(model.warnings).toEqual([
+				'Table "WorkItems" has columns this role cannot select: "b"',
 				'Table "assignments" has columns this role cannot select: "project_id", "starts_on"',
 				'Table "child" has columns this role cannot select: "parent_id"',
+				'Table "kept" has columns this role cannot select: "secret"',
 				'Table "writers" has columns this role cannot select: "id", "note", "region"',
 			]);
 			// Convergence reads the tables as information_schema shows them to the role.
@@ -268,34 +288,45 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				),
 			).toEqual(information);
 			expect(information).toEqual({
+				WorkItems: { columns: ['a'], primaryKey: ['a'] },
 				assignments: { columns: ['employee_id'], primaryKey: ['employee_id'] },
 				child: { columns: ['id', 'parentId'], primaryKey: [] },
 				departments: { columns: ['id', 'code'], primaryKey: [] },
+				kept: { columns: ['id'], primaryKey: ['id'] },
 				parent: { columns: ['id'], primaryKey: [] },
 				writers: { columns: ['note'], primaryKey: [] },
 			});
-			// A model that runs queries gives no key that it cannot read whole (#2162).
+			// A model that runs queries gives no key that it cannot read whole (#2162),
+			// and keeps a key it reads whole beside a column it cannot.
 			const runtime = await createSourcePgAdapter(client, {
 				borrowedClient: true,
 			}).introspect({ schema: 'partial_privileges' });
-			expect(
+			const declined = await createSourcePgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: 'partial_privileges', allColumns: false });
+			const shape = (read: typeof runtime) =>
 				Object.fromEntries(
-					[...runtime.tables].map(([name, table]) => [
+					[...read.tables].map(([name, table]) => [
 						name,
 						{
 							columns: table.columns.map((column) => column.name),
 							primaryKey: table.primaryKey,
 						},
 					]),
-				),
-			).toEqual({
+				);
+			expect(shape(declined)).toEqual(shape(runtime));
+			expect(declined.warnings).toEqual(runtime.warnings);
+			expect(shape(runtime)).toEqual({
+				WorkItems: { columns: ['a'], primaryKey: undefined },
 				assignments: { columns: ['employee_id'], primaryKey: undefined },
 				child: { columns: ['id', 'parentId'], primaryKey: undefined },
 				departments: { columns: ['id', 'code'], primaryKey: undefined },
+				kept: { columns: ['id'], primaryKey: 'id' },
 				parent: { columns: ['id'], primaryKey: undefined },
 				writers: { columns: ['note'], primaryKey: undefined },
 			});
 			expect(runtime.warnings).toEqual([
+				'Table "WorkItems" has a primary key that this role cannot read whole, so the schema gives it none',
 				'Table "assignments" has a primary key that this role cannot read whole, so the schema gives it none',
 				'Table "child" has a primary key that this role cannot read whole, so the schema gives it none',
 				'Table "departments" has a primary key that this role cannot read whole, so the schema gives it none',

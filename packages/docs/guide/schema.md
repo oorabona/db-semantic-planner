@@ -671,8 +671,9 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 ### Names in an introspected schema
 
 `getSchemaFromDb()` uses the names of the file that `dbsp introspect` writes for the same database and the same `dbCasing`.
-You can start with one and move to the other without changing the names in your queries. Both have the primary keys of the
-database, except a key that the role of the connection cannot read whole: only the file has it.
+You can start with one and move to the other without changing the names in your queries, except for a table that
+`information_schema` shows the role only in part: the file has its columns, keys and relations that `getSchemaFromDb()`
+leaves out. For the other tables, both have the primary keys of the database.
 
 **Tables and columns.** With an adapter whose `dbCasing` is `snake_case`, `department_id` becomes `departmentId`, in the
 schema, in queries, in writes and in rows. With `preserve`, the default, names stay as they are in the database.
