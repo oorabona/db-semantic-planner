@@ -277,6 +277,26 @@ describe('dbsp apply contract and policy', () => {
 		},
 	);
 
+	it('names the steps that are done and those that are not when an apply stops', () => {
+		expect(
+			formatApplyHuman({
+				outcome: 'partially-applied',
+				runId: 'run-1',
+				result: {
+					outcome: 'partially-applied',
+					detail: 'containment closure is undecidable',
+					completedStepKeys: ['drop:a\nb', 'drop:c'],
+					notStartedStepKeys: ['drop:d'],
+				},
+			}).split('\n'),
+		).toEqual([
+			'partially-applied: run-1',
+			'completed: drop:a\\nb, drop:c',
+			'not started: drop:d',
+			'detail: containment closure is undecidable',
+		]);
+	});
+
 	it('escapes the human heading and plan-digest detail without adding diagnostic lines', () => {
 		const runId = 'run-1\n\u001b[31m';
 		const recoveryText = formatApplyHuman({

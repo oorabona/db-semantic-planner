@@ -1254,17 +1254,68 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						source: source([]),
 					});
 					expect(await rows('SELECT id FROM $S.z_leaf')).toEqual([{ id: 1 }]);
-					expect(unnamed(result, schema)).toEqual(
-						keepsPartition('parent', 'z_leaf', reason, 'parent', advice),
-					);
-					expect(refusal).toMatchObject({
-						address: { kind: 'table', schema, name: 'parent' },
+					expect(unnamed(result, schema)).toEqual({
+						...keepsPartition('parent', 'z_leaf', reason, 'parent', advice),
+						outcome: 'partially-applied',
+						completedStepKeys: ['generator:0'],
+						notStartedStepKeys: [
+							'generator:1',
+							...managed.map(() => 'generator:2'),
+						],
 					});
+					expect(refusal).toBeUndefined();
 				} finally {
 					await pool.query(`DROP EVENT TRIGGER IF EXISTS ${trigger}`);
 				}
 			},
 		);
+
+		it('names the steps done before a removal is refused, and the next plan holds the rest (#2144)', async () => {
+			const pool = await getTestPool();
+			const reports = `reports_${randomUUID().replaceAll('-', '')}`;
+			try {
+				const { result, rows, schema } = await run({
+					ddl: [
+						'CREATE TABLE $S.items (id integer NOT NULL, gone integer)',
+						'CREATE TABLE $S.old_items (id integer)',
+						`CREATE SCHEMA ${reports}`,
+						`CREATE VIEW ${reports}.seen AS SELECT gone FROM $S.items`,
+					],
+					managed: [
+						['table', 'items'],
+						['column', 'gone', 'items'],
+						['table', 'old_items'],
+					],
+					source: source([table('items')]),
+				});
+				expect(unnamed(result, schema)).toEqual({
+					outcome: 'partially-applied',
+					detail: expect.stringMatching(/^containment closure is undecidable/),
+					completedStepKeys: ['generator:0'],
+					notStartedStepKeys: ['generator:1'],
+					refusal: { withheldAuthority: 'destructive containment authority' },
+				});
+				expect(
+					await rows(
+						`SELECT to_regclass('$S.old_items') AS old, count(gone)::int AS seen FROM ${reports}.seen`,
+					),
+				).toEqual([{ old: null, seen: 0 }]);
+				const again = await executeDrop({
+					schema,
+					database: await database(),
+					name: '',
+					accepts: ['accept'],
+					source: source([table('items')]),
+				});
+				expect(again).toEqual({
+					outcome: 'destructive-authority-refused',
+					detail: expect.stringMatching(/^containment closure is undecidable/),
+					refusal: { withheldAuthority: 'destructive containment authority' },
+				});
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${reports} CASCADE`);
+			}
+		});
 
 		const unknown = 'ownership is unknown; catalogue identity is differs';
 		const cannot = (object: string, verb: string, reasons = unknown) =>
@@ -1360,16 +1411,24 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					source: source(tables),
 				});
 				expect(unnamed(result, schema)).toEqual({
-					outcome: 'destructive-authority-refused',
+					...(before === undefined
+						? { outcome: 'destructive-authority-refused' }
+						: {
+								outcome: 'partially-applied',
+								completedStepKeys: ['generator:0'],
+								notStartedStepKeys: ['generator:1'],
+							}),
 					detail,
 					refusal: {
 						withheldAuthority: 'destructive ownership authority',
 						address: expect.objectContaining({ ...address, schema: '$S' }),
 					},
 				});
-				expect(unnamed(refusal, schema)).toMatchObject({
-					address: { ...address, schema: '$S' },
-				});
+				if (before === undefined)
+					expect(unnamed(refusal, schema)).toMatchObject({
+						address: { ...address, schema: '$S' },
+					});
+				else expect(refusal).toBeUndefined();
 				expect(
 					await rows(
 						"SELECT attname, format_type(atttypid, atttypmod) AS type, (SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = attrelid AND contype = 'u') AS unique FROM pg_catalog.pg_attribute WHERE attrelid = '$S.employees'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",

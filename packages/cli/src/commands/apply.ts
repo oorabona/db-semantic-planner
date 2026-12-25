@@ -987,7 +987,16 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
 				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
 			].join('\n');
-		case 'partially-applied':
+		case 'partially-applied': {
+			const stepKeys = (keys: readonly string[]) =>
+				keys.map(escapeDiagnosticText).join(', ') || 'none';
+			return [
+				line,
+				`completed: ${stepKeys(execution.completedStepKeys)}`,
+				`not started: ${stepKeys(execution.notStartedStepKeys)}`,
+				`detail: ${escapeDiagnosticText(execution.detail)}`,
+			].join('\n');
+		}
 		case 'selection-incomplete':
 		case 'adoption-refused':
 		case 'readdress-unsupported':
