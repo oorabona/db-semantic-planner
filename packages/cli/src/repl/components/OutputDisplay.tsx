@@ -188,7 +188,7 @@ export function PlanOutput({
 				) : (
 					hasCtes && (
 						<Text>
-							CTEs: <Text color="cyan">{plan.cteCount} extracted</Text>
+							CTEs: <Text color="cyan">{plan.cteCount}</Text>
 						</Text>
 					)
 				)}

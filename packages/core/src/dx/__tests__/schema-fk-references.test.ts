@@ -764,29 +764,32 @@ describe('FK target uniqueness gate (post-build validateFkTargets)', () => {
 		).not.toThrow();
 	});
 
-	it('rejects FK to a column whose UNIQUE index uses a non-unique-capable method (gin)', () => {
-		// PostgreSQL does not allow UNIQUE on GIN/GiST/BRIN/SP-GiST/HNSW/BM25 indexes.
-		// The gate must reject these schemas at construction time even when unique:true is set.
-		expect(() =>
-			schema(
-				{
-					users: {
-						id: { type: 'uuid', primaryKey: true },
-						email: 'string',
+	it.each(['gin', 'hash'])(
+		'rejects FK to a column whose UNIQUE index uses the %s method',
+		(method) => {
+			// PostgreSQL makes only btree indexes unique ("access method \"hash\" does
+			// not support unique indexes"), so unique: true on another method proves nothing.
+			expect(() =>
+				schema(
+					{
+						users: {
+							id: { type: 'uuid', primaryKey: true },
+							email: 'string',
+						},
+						memberships: {
+							id: { type: 'uuid', primaryKey: true },
+							userEmail: ref('users', { references: ['email'] }),
+						},
 					},
-					memberships: {
-						id: { type: 'uuid', primaryKey: true },
-						userEmail: ref('users', { references: ['email'] }),
+					{
+						users: {
+							indexes: [{ columns: ['email'], unique: true, method }],
+						},
 					},
-				},
-				{
-					users: {
-						indexes: [{ columns: ['email'], unique: true, method: 'gin' }],
-					},
-				},
-			),
-		).toThrow(SchemaValidationError);
-	});
+				),
+			).toThrow(SchemaValidationError);
+		},
+	);
 });
 
 describe('defaultPkColumnName option', () => {

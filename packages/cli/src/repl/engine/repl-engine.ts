@@ -7,6 +7,7 @@
 
 import type { ModelIR } from '@dbsp/core';
 import { NqlLexer } from '@dbsp/nql';
+import type { ResolvedCondition } from '@dbsp/types';
 import { getResolvedIncludeNode } from '@dbsp/types/internal';
 import {
 	config as appConfig,
@@ -762,6 +763,29 @@ export class ReplEngine {
 				node.targetRange.table,
 				...includeTables(node.children),
 			]);
+		/** Adds the tables of the relation predicates of a condition, not those in its subqueries. */
+		const addConditionTables = (
+			condition: ResolvedCondition | undefined,
+			tables: Set<string>,
+		): Set<string> => {
+			switch (condition?.kind) {
+				case 'and':
+				case 'or':
+					for (const part of condition.conditions)
+						addConditionTables(part, tables);
+					break;
+				case 'not':
+					addConditionTables(condition.condition, tables);
+					break;
+				case 'relation':
+					for (const { from, to } of condition.hops)
+						tables.add(from.table).add(to.table);
+					for (const { range } of condition.joins) tables.add(range.table);
+					addConditionTables(condition.predicate, tables);
+					break;
+			}
+			return tables;
+		};
 		return {
 			sql: finalSql,
 			params: nqlResult.params,
@@ -789,6 +813,7 @@ export class ReplEngine {
 							? [
 									pr.execution.rootRange.table,
 									...includeTables(pr.execution.includes),
+									...addConditionTables(pr.execution.where, new Set()),
 								]
 							: []),
 					]),

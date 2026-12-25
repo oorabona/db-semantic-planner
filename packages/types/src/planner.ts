@@ -30,6 +30,7 @@ export type DecisionType =
 	| 'filter-strategy'
 	| 'join-type'
 	| 'include-strategy'
+	/** Not produced: no relation is lifted into a CTE. */
 	| 'cte-extraction'
 	| 'ambiguity'
 	| 'recursive-cte'
@@ -130,7 +131,7 @@ export interface PlanWarning {
 // ============================================================================
 
 export interface CTEDefinition {
-	/** CTE name (used in WITH clause) */
+	/** Name in the report; the statement names its CTEs itself */
 	readonly name: string;
 
 	/** Purpose of this CTE */
@@ -211,7 +212,7 @@ export interface PlanReport {
 	/** Warnings about the plan */
 	readonly warnings: readonly PlanWarning[];
 
-	/** CTEs to be extracted */
+	/** One entry for each self-referential relation that recursive includes read */
 	readonly ctes: readonly CTEDefinition[];
 
 	/** Original intent (for reference) */
@@ -256,14 +257,16 @@ export interface PlanOptions {
 	forceJoinType?: 'left' | 'inner';
 
 	/**
-	 * Enable CTE extraction for repeated subqueries
-	 * @default true
+	 * Changes neither the plan nor the SQL: a relation that several conditions read is
+	 * not lifted into a CTE. Like every plan option, it bypasses the compile cache.
+	 * @deprecated Remove it.
 	 */
 	enableCTEs?: boolean;
 
 	/**
-	 * Threshold for CTE extraction (min references)
-	 * @default 2
+	 * Changes neither the plan nor the SQL: a relation that several conditions read is
+	 * not lifted into a CTE. Like every plan option, it bypasses the compile cache.
+	 * @deprecated Remove it.
 	 */
 	cteThreshold?: number;
 

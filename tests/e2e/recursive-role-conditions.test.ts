@@ -345,6 +345,11 @@ describe('every level of the hierarchy is tested', () => {
 		] as Any);
 		expect(forms(query)).toEqual(['recursive-per-row']);
 		expect(await ids(query)).toEqual([1, 2]);
+		const like = orm.nql([
+			"employees | where some(allReports, data->>'a' like '2%')",
+		] as Any);
+		expect(forms(like)).toEqual(['recursive-per-row']);
+		expect(await ids(like)).toEqual([1, 2]);
 	});
 
 	it('A4, A5: every() and none() see a row two levels below', async () => {
