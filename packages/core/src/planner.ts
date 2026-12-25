@@ -413,7 +413,10 @@ export function planInScope(
 
 	// Process where clause
 	if (optimizedWhere) {
-		processWhere(optimizedWhere, intent.from, model, state, opts, 'where');
+		processWhere(optimizedWhere, intent.from, model, state, opts, 'where', {
+			...TOP_SCOPE,
+			typedOrigin: true,
+		});
 	}
 
 	// Process includes
@@ -1092,10 +1095,10 @@ function optimizeInToExists(
  * so a quantifier the resolver anchors by origin is decided from that table.
  */
 interface DecisionScope {
-	readonly inBody: boolean;
+	readonly typedOrigin: boolean;
 	readonly tokens: ReadonlyMap<object, string>;
 }
-const TOP_SCOPE: DecisionScope = { inBody: false, tokens: new Map() };
+const TOP_SCOPE: DecisionScope = { typedOrigin: false, tokens: new Map() };
 
 function processWhere(
 	where: WhereIntent,
@@ -1124,13 +1127,13 @@ function processWhere(
 
 		case 'relationFilter': {
 			// A callback relation starts at its quantifier's target table; a
-			// table-rooted one below a body at its own table (#1014 O1, O2).
+			// table-rooted one at its own table (#1014 O1, O2).
 			const token = (where as { readonly [CALLBACK_SCOPE]?: object })[
 				CALLBACK_SCOPE
 			];
 			const source =
 				(token !== undefined ? scope.tokens.get(token) : undefined) ??
-				(scope.inBody && where.pathRef && where.pathTable !== undefined
+				(scope.typedOrigin && where.pathRef && where.pathTable !== undefined
 					? where.pathTable
 					: sourceTable);
 			processRelationFilter(
@@ -1319,7 +1322,7 @@ function processRelationFilter(
 					opts,
 					`${intentPath}.where`,
 					{
-						inBody: true,
+						typedOrigin: true,
 						tokens:
 							token === undefined
 								? scope.tokens
