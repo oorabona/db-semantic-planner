@@ -4240,10 +4240,8 @@ function comparePolicies(
 			// Policy exists in both — compare all fields; if changed → drop + recreate
 			const dbPolicy = dbMap.get(name)!;
 			// A schema without roles says nothing about them.
-			if (
-				!policy.roles?.length &&
-				comparablePolicy(dbPolicy).roles.length > 0
-			) {
+			const live = comparablePolicy(dbPolicy);
+			if (!policy.roles?.length && live.roles.length > 0) {
 				const roles = `[${dbPolicy.roles!.map((role) => JSON.stringify(role)).join(', ')}]`;
 				changes.push({
 					kind: 'policy_roles_undeclared',
@@ -4255,7 +4253,6 @@ function comparePolicies(
 				continue;
 			}
 			const declared = comparablePolicy(policy);
-			const live = comparablePolicy(dbPolicy);
 			const changed =
 				declared.command !== live.command ||
 				declared.using !== live.using ||

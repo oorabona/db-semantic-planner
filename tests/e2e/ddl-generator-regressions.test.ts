@@ -265,7 +265,7 @@ describe('#484 generated DROP guards', () => {
 			]);
 		});
 
-		it('plans no change for policies that do the same (#2150)', async () => {
+		it('plans no change for another writing of the same policies (#2150)', async () => {
 			const { databaseUrl, directory, pool, schema } =
 				await cliFixtures.prepared('');
 			await pool.query(`
@@ -311,12 +311,24 @@ export default db;
 				'policies in the other order': [p, a],
 				'permissive written': [{ ...a, permissive: true }, p],
 				'public written': [{ ...a, roles: ['public'] }, p],
+				'no role written': [{ ...a, roles: [] }, p],
+				'public beside a role': [{ ...a, roles: [reader, 'public'] }, p],
 				'a role removed': [a, { ...p, roles: [reader] }],
 				'a role added': [{ ...a, roles: [reader] }, p],
 				'roles not declared': [a, { name: 'p', using: '(id > 0)' }],
 				'opened to all': [a, { ...p, roles: ['public'] }],
 				restrictive: [{ ...a, permissive: false }, p],
 				'another predicate': [{ ...a, using: '(id > 2)' }, p],
+				'another role': [a, { ...p, roles: [reader, 'public_reader'] }],
+				'one role more': [
+					a,
+					{ ...p, roles: [reader, writer, 'public_reader'] },
+				],
+				'another command': [{ ...a, command: 'DELETE' as const }, p],
+				'a check': [a, { ...p, withCheck: '(id > 5)' }],
+				'another name': [{ ...a, name: 'b' }, p],
+				'a policy more': [a, p, { ...a, name: 'b' }],
+				'a policy less': [a],
 			}))
 				outcomes[label] = await plan(policies);
 			expect(outcomes).toEqual({
@@ -326,12 +338,21 @@ export default db;
 				'policies in the other order': 'no-drift',
 				'permissive written': 'no-drift',
 				'public written': 'no-drift',
+				'no role written': 'no-drift',
+				'public beside a role': 'no-drift',
 				'a role removed': 'unsupported',
 				'a role added': 'unsupported',
 				'roles not declared': 'unsupported',
 				'opened to all': 'unsupported',
 				restrictive: 'unsupported',
 				'another predicate': 'unsupported',
+				'another role': 'unsupported',
+				'one role more': 'unsupported',
+				'another command': 'unsupported',
+				'a check': 'unsupported',
+				'another name': 'unsupported',
+				'a policy more': 'unsupported',
+				'a policy less': 'unsupported',
 			});
 		}, 120_000);
 

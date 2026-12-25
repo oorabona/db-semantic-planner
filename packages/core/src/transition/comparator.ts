@@ -519,7 +519,7 @@ function tableForComparison(
 		rlsEnabled: table.rlsEnabled,
 		policies: table.policies
 			?.map(comparablePolicy)
-			.sort((left, right) => left.name.localeCompare(right.name)),
+			.sort((left, right) => (left.name < right.name ? -1 : 1)),
 	};
 }
 

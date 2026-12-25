@@ -1,9 +1,9 @@
 import type { PolicyIR } from '@dbsp/types';
 
 /**
- * A row-level security policy with its defaults written out, so that two
- * policies that do the same in the database compare equal. The order of the
- * roles has no meaning, and PUBLIC includes every other role.
+ * A row-level security policy with its default command, permissiveness and roles
+ * written out. The order of the roles has no meaning, and PUBLIC includes every
+ * other role. The predicates are kept as they are.
  */
 export function comparablePolicy(policy: PolicyIR) {
 	const roles = policy.roles ?? [];
