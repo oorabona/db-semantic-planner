@@ -140,6 +140,25 @@ export class StatementRanges {
 		);
 	}
 
+	/**
+	 * Refuse in ORDER BY, GROUP BY and DISTINCT ON a qualifier that is only the
+	 * table or the CTE that one range reads under another alias. A typed ref
+	 * through a relation arrives there as text: this name may be its relation.
+	 */
+	refuseSourceName(name: string): void {
+		const { qualifier } = this.split(name);
+		if (
+			qualifier !== undefined &&
+			this.readers(qualifier).length === 1 &&
+			!this.index.written.has(qualifier) &&
+			!this.atPath(qualifier) &&
+			!this.include(qualifier)
+		)
+			throw new Error(
+				`${invisibleQualifierMessage('Qualifier', qualifier, this.names)} A table or a CTE joined under an alias is read by that alias.`,
+			);
+	}
+
 	/** Whether an include of this statement joins that name. */
 	private includes(name: string): boolean {
 		return this.ranges.some(

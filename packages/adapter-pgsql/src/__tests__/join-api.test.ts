@@ -12,6 +12,7 @@
 import {
 	aggOrderBy,
 	and,
+	count,
 	createOrm,
 	eq,
 	exprRef,
@@ -20,6 +21,7 @@ import {
 	param,
 	ref,
 	relationColumn,
+	rowNumber,
 	schema,
 } from '@dbsp/core';
 import type { WhereComparisonIntent } from '@dbsp/types';
@@ -579,6 +581,109 @@ describe('#982: multi-hop relation join', () => {
 				.plan(),
 		).toThrowError(
 			new Error("WHERE qualifier 'callee_file' is not visible in this query."),
+		);
+	});
+});
+
+describe('a typed ref of a relation in ORDER BY, GROUP BY and DISTINCT ON (#1939)', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const orm = createOrm({
+		schema: schema({
+			author: { id, name: 'string' },
+			people: { id, name: 'string' },
+			writer: { id, name: 'string' },
+			posts: {
+				id,
+				authorId: ref('author', { as: 'author' }),
+				editorId: ref('author', { as: 'editor' }),
+				writerId: ref('people', { as: 'writer' }),
+			},
+			notes: {
+				id,
+				postId: ref('posts', { as: 'post' }),
+				backupId: ref('writer', { as: 'backup' }),
+			},
+		} as const),
+		adapter: createPgCompileOnlyAdapter(),
+	});
+	const { author, writer } = orm.tables.posts;
+	const posts = () => orm.select('posts').columns(['id']);
+	const counted = () => orm.select('posts').columns([count('id').as('n')]);
+	const notes = () => orm.select('notes').columns(['id']);
+	const editor = 'JOIN author AS editor ON posts."editorId" = editor.id';
+	const unseen = (name: string, ranges: string) =>
+		new Error(
+			`Qualifier '${name}' is not visible in this query. The query reads ${ranges}. A table or a CTE joined under an alias is read by that alias.`,
+		);
+
+	it('is refused when only another relation joins the table', () => {
+		const refusal = unseen('author', "'editor', 'posts'");
+		const read = () => posts().join('editor');
+		expect(() => read().orderBy(author.name).dump()).toThrow(refusal);
+		expect(() =>
+			read()
+				.orderBy([{ column: author.name, direction: 'desc' }])
+				.dump(),
+		).toThrow(refusal);
+		expect(() => read().distinctOn(author.name).dump()).toThrow(refusal);
+		expect(() =>
+			counted().join('editor').groupBy([author.name]).dump(),
+		).toThrow(refusal);
+		expect(() =>
+			posts().include('editor', { join: 'inner' }).orderBy(author.name).dump(),
+		).toThrow(refusal);
+	});
+
+	it('is refused when its text names the table of another join', () => {
+		const read = () => notes().join('post.writer').join('backup');
+		const refusal = unseen(
+			'writer',
+			"'backup', 'notes', 'post', 'post_writer'",
+		);
+		expect(() => read().orderBy(writer.name).dump()).toThrow(refusal);
+		expect(() => read().distinctOn(writer.name).dump()).toThrow(refusal);
+	});
+
+	it('reads its relation under the alias of the join, beside another one', () => {
+		const from = `FROM posts ${editor} JOIN author AS w ON posts."authorId" = w.id`;
+		const read = () => posts().join('editor').join('author', { as: 'w' });
+		expect(read().orderBy(author.name).dump().sql).toBe(
+			`SELECT posts.id ${from} ORDER BY w.name ASC`,
+		);
+		expect(read().distinctOn(author.name).dump().sql).toBe(
+			`SELECT DISTINCT ON (w.name) posts.id ${from}`,
+		);
+		expect(
+			counted()
+				.join('editor')
+				.join('author', { as: 'w' })
+				.groupBy([author.name])
+				.dump().sql,
+		).toBe(`SELECT count(posts.id) AS n ${from} GROUP BY w.name`);
+	});
+
+	it('reads an include that joins its relation, and the root of its name', () => {
+		expect(
+			posts().include('author', { join: 'inner' }).orderBy(author.name).dump()
+				.sql,
+		).toBe(
+			'SELECT posts.id, author.id AS "author.id", author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts JOIN author AS author ON posts."authorId" = author.id ORDER BY author.name ASC',
+		);
+		expect(
+			orm.select('author').columns(['id']).orderBy(author.name).dump().sql,
+		).toBe('SELECT author.id FROM author ORDER BY author.name ASC');
+	});
+
+	it('orderBy() sorts by an output that has its name', () => {
+		expect(
+			orm
+				.select('posts')
+				.columns([rowNumber().orderBy('id').as('author.name')])
+				.join('editor')
+				.orderBy(author.name)
+				.dump().sql,
+		).toBe(
+			`SELECT row_number() OVER (ORDER BY posts.id ASC) AS "author.name" FROM posts ${editor} ORDER BY "author.name" ASC`,
 		);
 	});
 });
