@@ -28,6 +28,7 @@ import {
 	not,
 	op,
 	outerRef,
+	param,
 	plan,
 	planRecursive,
 	type QueryIntent,
@@ -1011,7 +1012,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					id,
 					docId: 'integer',
 					span: 'daterange',
-					labels: 'text',
+					labels: { type: 'integer', dbType: 'int4[]' },
 					price: {
 						type: 'text',
 						dbType: 'app.weight',
@@ -1066,22 +1067,133 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			});
 		});
 
+		const guarded = (type: string, operation: string) =>
+			`CASE WHEN CASE WHEN NOT ((CAST($1 AS ${type}))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${operation}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS ${type}))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END`;
+		const labels = ['a', null];
+
 		it.each(containing)(
 			'guards a NULL cell of an array when the containing model %s',
 			(_name, dump) => {
-				const labels = ['a', null];
-				const nested = dump(
-					existsSubquery(issuer.select('notes').where(eq('labels', labels))),
-				);
-				const root = issuer.select('notes').where(eq('labels', labels)).dump();
-				const condition = root.sql.slice(root.sql.indexOf('notes.labels'));
-				expect(condition).toMatch(/^notes\.labels = CASE WHEN /);
-				expect(nested.sql).toBe(
-					`SELECT docs.* FROM docs WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE ${condition.replace('notes.labels', 'notes_sq.labels')})`,
-				);
-				expect(nested.params).toEqual([labels]);
+				expect(
+					dump(
+						existsSubquery(issuer.select('notes').where(eq('labels', labels))),
+					),
+				).toMatchObject({
+					sql: `SELECT docs.* FROM docs WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE notes_sq.labels = ${guarded('text[]', 'comparison')})`,
+					params: [labels],
+				});
 			},
 		);
+
+		it('does not take the type that only the containing model declares', () => {
+			const untyped = createOrm({
+				schema: schema({ notes: { id, span: 'text' } }),
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			expect(() =>
+				differing
+					.select('docs')
+					.where(
+						existsSubquery(
+							untyped
+								.select('notes')
+								.where(rangeOverlaps('span', { lower: 1, upper: 3 } as never)),
+						),
+					)
+					.dump(),
+			).toThrow("'span' is declared 'text'");
+		});
+
+		it('keeps the types of each query of the statement', () => {
+			const read = differing
+				.select('notes')
+				.columns([
+					'id',
+					overlapping().columns(['docId']).limit(1).asExpr('found'),
+				])
+				.where(existsSubquery(overlapping()))
+				.where(
+					rangeOverlaps('span', { lower: '2026-01-01', upper: '2026-01-02' }),
+				)
+				.dump();
+			expect(read.sql).toBe(
+				"SELECT notes.id, (SELECT notes_1.\"docId\" FROM notes AS notes_1 WHERE notes_1.span && int4range($1, $2, '[)') LIMIT 1) AS found FROM notes WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE notes_sq.span && int4range($3, $4, '[)')) AND notes.span && daterange($5, $6, '[)')",
+			);
+			expect(read.params).toEqual([1, 3, 1, 3, '2026-01-01', '2026-01-02']);
+		});
+
+		it.each(['int4[]', 'text'] as const)(
+			'reads a column of the containing query with its own type when the body declares %s',
+			(declared) => {
+				const docs = (dbType: 'text[]' | 'int4[]' | 'text') => ({
+					id,
+					tags: { type: 'text', dbType } as const,
+				});
+				const outer = createOrm({
+					schema: schema({ docs: docs('text[]') }),
+					adapter: createPgCompileOnlyAdapter(),
+				});
+				const inner = createOrm({
+					schema: schema({ docs: docs(declared), notes: { id } }),
+					adapter: createPgCompileOnlyAdapter(),
+				});
+				const same = () => op('=', exprRef('docs.tags'), param(labels));
+				const projected = outer
+					.select('docs')
+					.columns([
+						inner
+							.select('notes')
+							.columns([same().as('v')])
+							.asExpr('w'),
+					])
+					.dump();
+				expect(projected.sql).toBe(
+					`SELECT (SELECT docs.tags = ${guarded('text[]', 'operator')} AS v FROM notes) AS w FROM docs`,
+				);
+				expect(projected.params).toEqual([labels]);
+			},
+		);
+
+		it('keeps the types of a body in a join, in each arm of a union and in a recursive walk', () => {
+			const dates = rangeOverlaps('span', {
+				lower: '2026-01-01',
+				upper: '2026-01-02',
+			});
+			expect(
+				differing
+					.select('docs')
+					.columns(['id'])
+					.join('notes', {
+						as: 'n',
+						on: inSubquery('docs.id', overlapping().columns(['docId'])),
+					})
+					.dump().sql,
+			).toBe(
+				'SELECT docs.id FROM docs JOIN notes AS n ON docs.id = ANY (SELECT notes_subq_0."docId" FROM notes AS notes_subq_0 WHERE notes_subq_0.span && int4range($1, $2, \'[)\'))',
+			);
+			expect(
+				differing
+					.select('notes')
+					.columns(['id'])
+					.where(dates)
+					.unionAll(overlapping().columns(['id']))
+					.dump().sql,
+			).toBe(
+				"SELECT notes.id FROM notes WHERE notes.span && daterange($1, $2, '[)') UNION ALL SELECT notes.id FROM notes WHERE notes.span && int4range($3, $4, '[)')",
+			);
+			expect(
+				differing
+					.recursive('walk', {
+						base: differing.select('notes').columns(['id']).where(dates),
+						step: overlapping()
+							.columns(['docId'])
+							.join('walk', { on: eq('notes.id', exprRef('walk.id')) }),
+					})
+					.dump().sql,
+			).toBe(
+				"WITH RECURSIVE walk AS (SELECT notes.id FROM notes WHERE notes.span && daterange($1, $2, '[)') UNION ALL SELECT notes.\"docId\" FROM notes JOIN walk AS walk ON notes.id = walk.id WHERE notes.span && int4range($3, $4, '[)')) SELECT walk.* FROM walk",
+			);
+		});
 	});
 
 	it.each(configs)(
