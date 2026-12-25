@@ -175,6 +175,8 @@ export interface ExecutionResult {
 	repeated?: RepeatedColumns;
 	/** Column names in order */
 	columns: string[];
+	/** The PostgreSQL type (OID) of each of `columns`. */
+	types?: number[];
 	/** Row count */
 	rowCount: number;
 	/** Execution time in milliseconds */

@@ -203,6 +203,78 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		}
 	}, 120_000);
 
+	it('reports the values of an included row as PostgreSQL wrote them (#2075)', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${quoteIdent(schema)}.departments (id integer PRIMARY KEY, attributes jsonb, opened date);
+			CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY, "departmentId" integer, amounts numeric[], department_json numeric[]);
+			INSERT INTO ${quoteIdent(schema)}.departments VALUES (1, '{"n":9007199254740993}', '2025-01-02');
+			INSERT INTO ${quoteIdent(schema)}.employees VALUES (7, 1, '{9007199254740993,1.50}', '{5}');
+		`);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			`import { ref, schema } from '@dbsp/core';
+export default schema({
+	departments: { id: { type: 'integer', primaryKey: true }, attributes: 'jsonb', opened: 'date' },
+	employees: { id: { type: 'integer', primaryKey: true }, departmentId: ref('departments', { inverse: 'employees' }), amounts: 'numeric[]' },
+});
+`,
+		);
+		const read =
+			'employees | select id, department.opened, department.attributes';
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			[
+				`.use ${schema}`,
+				'.output csv',
+				read,
+				// This column has the name that an included relation would have.
+				'employees | select id, amounts as department_json, department.opened | flat',
+				'.output table',
+				read,
+				'.output json',
+				read,
+				// The table has a column of this name, which the schema does not declare.
+				'employees | select *, department.opened, department.attributes',
+				'.output csv',
+				'employees | select *, department.opened, department.attributes',
+			].join('\n'),
+		);
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--input',
+			'input.dbsp',
+		]);
+		expect(result.status, result.stderr).toBe(0);
+		expect(result.stdout).toContain(
+			'\nid,department_json\n7,"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
+		);
+		expect(result.stdout).toContain(
+			'\nid,department_json,department.opened\n7,"[9007199254740993,1.50]",2025-01-02\n',
+		);
+		expect(result.stdout).toContain(
+			'\n7  | [{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]\n',
+		);
+		expect(result.stdout.replace(/\s/g, '')).toContain(
+			'[{"id":7,"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
+		);
+		expect(result.stdout.replace(/\s/g, '')).toContain(
+			'"amounts":[9007199254740993,1.50],"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
+		);
+		expect(result.stdout).toContain(
+			'\nid,departmentId,amounts,department_json,department_json\n7,1,"[9007199254740993,1.50]",[5],"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
+		);
+	}, 60_000);
+
 	describe.each(['Europe/Paris', 'America/New_York'])(
 		'the values of PostgreSQL, with the time zone %s',
 		(timeZone) => {
@@ -399,6 +471,60 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				expect(report).not.toMatch(/^nothing/m);
 			}, 60_000);
 
+			it('keep the numbers inside a JSON value or an array (#2075)', async () => {
+				const read = `!SELECT '{"n":9007199254740993,"list":[1.50,{"x":-1e400}]}'::json AS a, '0.1234567890123456789'::jsonb AS b, ARRAY[[9007199254740993, NULL], [0.1234567890123456789, 2.50]] AS amounts, ARRAY['{"n": 9007199254740993}', NULL]::jsonb[] AS items, 1.5::float8 AS ratio`;
+				const report = await run([
+					'.output csv',
+					read,
+					'!SELECT 9007199254740993::numeric AS id, \'{"x":9007199254740993}\'::json AS id',
+					"!SELECT ARRAY['NaN', 9007199254740993]::numeric[] AS unknown",
+					"!SELECT i AS id, CASE WHEN i < 3 THEN ARRAY[9007199254740992 + i, 0.5] END AS amounts, ARRAY[json_build_object('n', 9007199254740992 + i)] AS items FROM generate_series(1, 3) AS i ORDER BY i",
+					'.output table',
+					read,
+					"!SELECT ARRAY['Infinity', 9007199254740993]::numeric[] AS unknown",
+					'.output json',
+					'!SELECT \'{"x":1}\'::json AS id, 5 AS id',
+					"!SELECT i AS id, ARRAY[json_build_object('n', 9007199254740992 + i, 's', '00123')] AS items, CASE WHEN i = 1 THEN ARRAY[]::numeric[] END AS amounts FROM generate_series(1, 2) AS i ORDER BY i",
+					'!SELECT 5 AS id, \'{"x":9007199254740993}\'::json AS id',
+					read,
+				]);
+				expect(report).toContain(
+					`\n${[
+						'id,amounts,items',
+						'1,"[9007199254740993,0.5]","[{""n"":9007199254740993}]"',
+						'2,"[9007199254740994,0.5]","[{""n"":9007199254740994}]"',
+						'3,null,"[{""n"":9007199254740995}]"',
+					].join('\n')}\n`,
+				);
+				expect(report).toMatch(
+					/\nunknown +\n-+\n\{Infinity,9007199254740993\}\n/,
+				);
+				expect(report).toContain('[\n  {\n    "id": 5\n  }\n]');
+				expect(report).toContain(
+					'[\n  {\n    "id": {\n      "x": 9007199254740993\n    }\n  }\n]',
+				);
+				expect(report).toContain(
+					`\n${[
+						'b,amounts,items,ratio,a_n,a_list',
+						'0.1234567890123456789,"[[9007199254740993,null],[0.1234567890123456789,2.50]]","[{""n"":9007199254740993},null]",1.5,9007199254740993,"[1.50,{""x"":-1e400}]"',
+					].join('\n')}\n`,
+				);
+				expect(report).toContain(
+					'\nid,id_x\n9007199254740993,9007199254740993\n',
+				);
+				expect(report).toContain('\nunknown\n"{NaN,9007199254740993}"\n');
+				expect(report).toContain(
+					'\n0.1234567890123456789 | [[9007199254740993,null],[0.1234567890123456789,2.50]] | [{"n":9007199254740993},null] | 1.5   | 9007199254740993 | [1.50,{"x":-1e400}]\n',
+				);
+				expect(report.replace(/\s/g, '')).toContain(
+					'[{"id":1,"items":[{"n":9007199254740993,"s":"00123"}],"amounts":[]},{"id":2,"items":[{"n":9007199254740994,"s":"00123"}],"amounts":null}]',
+				);
+				const json = report.slice(report.lastIndexOf('[\n  {\n    "a"'));
+				expect(json.slice(0, json.indexOf('\n]') + 2).replace(/\s/g, '')).toBe(
+					'[{"a":{"n":9007199254740993,"list":[1.50,{"x":-1e400}]},"b":0.1234567890123456789,"amounts":[[9007199254740993,null],[0.1234567890123456789,2.50]],"items":[{"n":9007199254740993},null],"ratio":1.5}]',
+				);
+			}, 60_000);
+
 			it('are all in the reports after the first 100 rows (#2055)', async () => {
 				const report = await run([
 					'.begin',
@@ -439,7 +565,8 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 						dates,
 						'.rollback',
 						"!SET DateStyle TO 'SQL, DMY'",
-						"!SELECT DATE '2026-01-02' AS british",
+						"!SET TIME ZONE 'UTC'",
+						"!SELECT DATE '2026-01-02' AS british, ARRAY[DATE '2026-01-02'] AS list, ARRAY[TIMESTAMP '2026-01-02 03:04'] AS local, ARRAY[TIMESTAMPTZ '2026-01-02 03:04Z'] AS instant, ARRAY[NULL::date] AS unset",
 					])
 				).split('\n');
 				const start = lines.indexOf('day,days');
@@ -448,7 +575,11 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					'2026-01-01,{}',
 				]);
 				expect(lines[start + 102]).toBe('2025-09-23,{2026-01-02}');
-				expect(lines[lines.indexOf('british') + 1]).toBe('02/01/2026');
+				expect(
+					lines[lines.indexOf('british,list,local,instant,unset') + 1],
+				).toBe(
+					'02/01/2026,{02/01/2026},"{""02/01/2026 03:04:00""}","{""02/01/2026 03:04:00 UTC""}",{NULL}',
+				);
 			}, 60_000);
 		},
 	);
