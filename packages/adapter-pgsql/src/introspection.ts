@@ -109,6 +109,14 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	readonly include?: readonly string[];
 	/** Also give `catalogNames` in the result. */
 	readonly catalogNames?: boolean;
+	/**
+	 * Read every column and the whole key of each table that is read, also those the
+	 * role of the connection cannot select, and warn about such columns. The model then
+	 * describes the database: a query built on it can name a column the role cannot read.
+	 * Without it, the model has only the columns the role holds a privilege on, and the
+	 * key members information_schema shows it.
+	 */
+	readonly allColumns?: boolean;
 }
 
 /** Hierarchy pattern detected during introspection */
@@ -2064,6 +2072,8 @@ interface TableIRContext {
 	tableNames: string[];
 	schema: string;
 	warnings: string[];
+	/** Tables whose primary key the catalogue holds and the model leaves out. */
+	unreadKeys?: ReadonlySet<string>;
 }
 
 /** PostgreSQL's one form for `nextval` of a text, whose name each insert looks up. */
@@ -2280,7 +2290,11 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 	}
 
 	if (!pkCols) {
-		ctx.warnings.push(`Table "${tableName}" has no primary key`);
+		ctx.warnings.push(
+			ctx.unreadKeys?.has(tableName)
+				? `Table "${escapeDiagnosticText(tableName)}" has a primary key that this role cannot read whole, so the schema gives it none`
+				: `Table "${escapeDiagnosticText(tableName)}" has no primary key`,
+		);
 	}
 
 	const checks = ctx.tableChecks.get(tableName);
@@ -2601,6 +2615,19 @@ async function readIntrospectionCatalog(
 	const catalogNames = options?.catalogNames
 		? await queryCatalogNames(pool, schema)
 		: undefined;
+	const visible = informationSchemaRows(raw);
+	if (options?.allColumns !== true) {
+		const runtime = runtimeRows(raw);
+		return buildIntrospectedModel(
+			runtime.rows,
+			logicalIdentities,
+			schema,
+			options,
+			catalogNames,
+			false,
+			runtime.unreadKeys,
+		);
+	}
 	const model = buildIntrospectedModel(
 		raw,
 		logicalIdentities,
@@ -2609,7 +2636,6 @@ async function readIntrospectionCatalog(
 		catalogNames,
 		true,
 	);
-	const visible = informationSchemaRows(raw);
 	return visible === undefined
 		? model
 		: Object.assign(model, {
@@ -2644,6 +2670,30 @@ export function informationSchemaModelOf(
 	);
 }
 
+/**
+ * The rows of a model that runs queries: the columns information_schema shows the role,
+ * and a primary key only when information_schema shows every member of it. A key cut
+ * down to the members the role can see would make a foreign key on them look unique.
+ */
+function runtimeRows(raw: CatalogResults): {
+	rows: CatalogResults;
+	unreadKeys: ReadonlySet<string>;
+} {
+	const unreadKeys = new Set(
+		raw.pks.filter((row) => !row.visible).map((row) => row.table_name),
+	);
+	if (unreadKeys.size === 0 && raw.columns.every((row) => row.visible))
+		return { rows: raw, unreadKeys };
+	return {
+		rows: {
+			...raw,
+			columns: raw.columns.filter((row) => row.visible),
+			pks: raw.pks.filter((row) => !unreadKeys.has(row.table_name)),
+		},
+		unreadKeys,
+	};
+}
+
 /** The rows information_schema shows the role, or undefined when they are all of them. */
 function informationSchemaRows(
 	raw: CatalogResults,
@@ -2667,6 +2717,7 @@ function buildIntrospectedModel(
 	options: IntrospectionOptions | undefined,
 	catalogNames: Awaited<ReturnType<typeof queryCatalogNames>> | undefined,
 	warnUnselectable: boolean,
+	unreadKeys?: ReadonlySet<string>,
 ): IntrospectedModelIR {
 	const warnings: string[] = [];
 
@@ -2733,6 +2784,7 @@ function buildIntrospectedModel(
 			tableNames,
 			schema,
 			warnings,
+			...(unreadKeys && { unreadKeys }),
 		});
 		tables.set(tableName, table);
 		const unselectable = raw.columns.flatMap((column) =>

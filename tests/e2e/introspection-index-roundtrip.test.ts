@@ -233,7 +233,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			`);
 			return await createPgAdapter(client, {
 				borrowedClient: true,
-			}).introspect({ schema: SOURCE });
+			}).introspect({ schema: SOURCE, allColumns: true });
 		} finally {
 			try {
 				await client.query('ROLLBACK');

@@ -433,7 +433,11 @@ const defaultPlanDeps: PlanDeps = {
 			}
 			return await createPgAdapter(lease.client, {
 				borrowedClient: true,
-			}).introspect(schema === undefined ? {} : { schema });
+			}).introspect(
+				schema === undefined
+					? { allColumns: true }
+					: { schema, allColumns: true },
+			);
 		} finally {
 			lease.release();
 		}
@@ -558,7 +562,11 @@ export async function runPlan(
 						{
 							borrowedClient: true,
 						},
-					).introspect(schema === undefined ? {} : { schema });
+					).introspect(
+						schema === undefined
+							? { allColumns: true }
+							: { schema, allColumns: true },
+					);
 					if (pending)
 						pendingAdoptionIdentityTransition ??= logicalIdentityTransition(
 							physical.model,

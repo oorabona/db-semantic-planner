@@ -570,9 +570,13 @@ async function compareDeclaredAdoptionSchema(
 	): Promise<IntrospectedModelIR> => {
 		const shared = input.catalogRead;
 		let read: Promise<IntrospectedModelIR>;
-		if (shared === undefined) read = adapter.introspect(options);
+		if (shared === undefined)
+			read = adapter.introspect({ ...options, allColumns: true });
 		else {
-			shared.introspected ??= adapter.introspect(options);
+			shared.introspected ??= adapter.introspect({
+				...options,
+				allColumns: true,
+			});
 			read = shared.introspected;
 		}
 		return input.informationSchemaView === true
@@ -1780,7 +1784,7 @@ function formatEnumName(enumDef: EnumIR): string {
 function toIntrospectionOptions(
 	options: ComparePgDatabaseSchemaOptions,
 ): IntrospectionOptions {
-	return { schema: options.schema };
+	return { schema: options.schema, allColumns: true };
 }
 
 function supportsDDLCheckConstraints(

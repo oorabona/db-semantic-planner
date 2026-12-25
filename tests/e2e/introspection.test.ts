@@ -1,3 +1,4 @@
+import type { TableIR } from '@dbsp/types';
 /**
  * Introspection E2E Tests
  *
@@ -90,15 +91,26 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				SET LOCAL ROLE zero_column_reader;
 			`);
 			const adapter = createPgAdapter(client, { borrowedClient: true });
-			const catalog = await adapter.introspect({
-				schema: 'zero_column_visibility',
-			});
-			expect(
-				[...catalog.tables].map(([name, table]) => [
+			const columnsOf = (model: { tables: ReadonlyMap<string, TableIR> }) =>
+				[...model.tables].map(([name, table]) => [
 					name,
 					table.columns.map((column) => column.name),
-				]),
+				]);
+			expect(
+				columnsOf(
+					await adapter.introspect({ schema: 'zero_column_visibility' }),
+				),
 			).toEqual([
+				['view_with_column', ['permitted']],
+				['visible_column', ['permitted']],
+				['visible_dropped', []],
+				['visible_empty', []],
+			]);
+			const catalog = await adapter.introspect({
+				schema: 'zero_column_visibility',
+				allColumns: true,
+			});
+			expect(columnsOf(catalog)).toEqual([
 				['view_with_column', ['permitted']],
 				['visible_column', ['permitted', 'hidden']],
 				['visible_dropped', []],
@@ -154,7 +166,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			// The source adapter, so that its model carries the view this module reads.
 			const model = await createSourcePgAdapter(client, {
 				borrowedClient: true,
-			}).introspect({ schema: 'partial_privileges' });
+			}).introspect({ schema: 'partial_privileges', allColumns: true });
 			expect(
 				[...model.tables].map(([name, table]) => ({
 					name,
@@ -262,6 +274,34 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				parent: { columns: ['id'], primaryKey: [] },
 				writers: { columns: ['note'], primaryKey: [] },
 			});
+			// A model that runs queries gives no key that it cannot read whole (#2162).
+			const runtime = await createSourcePgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: 'partial_privileges' });
+			expect(
+				Object.fromEntries(
+					[...runtime.tables].map(([name, table]) => [
+						name,
+						{
+							columns: table.columns.map((column) => column.name),
+							primaryKey: table.primaryKey,
+						},
+					]),
+				),
+			).toEqual({
+				assignments: { columns: ['employee_id'], primaryKey: undefined },
+				child: { columns: ['id', 'parentId'], primaryKey: undefined },
+				departments: { columns: ['id', 'code'], primaryKey: undefined },
+				parent: { columns: ['id'], primaryKey: undefined },
+				writers: { columns: ['note'], primaryKey: undefined },
+			});
+			expect(runtime.warnings).toEqual([
+				'Table "assignments" has a primary key that this role cannot read whole, so the schema gives it none',
+				'Table "child" has a primary key that this role cannot read whole, so the schema gives it none',
+				'Table "departments" has a primary key that this role cannot read whole, so the schema gives it none',
+				'Table "parent" has a primary key that this role cannot read whole, so the schema gives it none',
+				'Table "writers" has a primary key that this role cannot read whole, so the schema gives it none',
+			]);
 		} finally {
 			await client.query('ROLLBACK');
 			client.release();

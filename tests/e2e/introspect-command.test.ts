@@ -3349,7 +3349,7 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
-		it('keeps a foreign key with a column that the role cannot select, and names the column', async () => {
+		it('keeps in the file a foreign key with a column that the role cannot select, and leaves it out of getSchemaFromDb', async () => {
 			const { source } = await database(`
 				CREATE TABLE $S.areas (region integer, area integer, name text, PRIMARY KEY (region, area));
 				CREATE TABLE $S.sites (id integer PRIMARY KEY, region integer, area integer, name text,
@@ -3372,36 +3372,17 @@ void dbSchema.tables.parents.child;
 				const { model, warnings } = await getSchemaFromDb(adapter, {
 					schema: source,
 				});
-				expect(warnings).toEqual(unselectable);
-				expect(relations(model)).toEqual([
-					'areas.region_sites',
-					'areas.region_visits',
-					'sites.region_ref',
-					'visits.region_ref',
+				// A model that runs queries names only what the role can read.
+				expect(warnings).toEqual([
+					'Table "areas" has no primary key',
+					'Table "sites" has no primary key',
+					'Table "visits" has no primary key',
+					'Foreign key "site_area" on table "sites" is left out of the schema: column "area" of table "sites" was not read. The role of the connection needs a privilege on it.',
+					'Foreign key "visit_area" on table "visits" is left out of the schema: column "area" of table "areas" was not read. The role of the connection needs a privilege on it.',
 				]);
-				expect(
-					['sites', 'visits'].map((table) =>
-						model
-							.getTable(table)
-							?.foreignKeys.map(({ columns, references }) => ({
-								columns,
-								references,
-							})),
-					),
-				).toEqual([
-					[
-						{
-							columns: ['region', 'area'],
-							references: { table: 'areas', columns: ['region', 'area'] },
-						},
-					],
-					[
-						{
-							columns: ['region', 'area'],
-							references: { table: 'areas', columns: ['region', 'area'] },
-						},
-					],
-				]);
+				expect(relations(model)).toEqual([]);
+				for (const table of ['sites', 'visits'])
+					expect(model.getTable(table)?.foreignKeys).toEqual([]);
 				expect(
 					await createOrm({ model, adapter })
 						.withSchema(source)
@@ -3423,7 +3404,7 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
-		it('keeps a foreign key on its own column when the role cannot select it', async () => {
+		it('keeps in the file a foreign key on its own column when the role cannot select it', async () => {
 			const { source } = await database(
 				`
 				CREATE TABLE $S.areas (id integer PRIMARY KEY);
@@ -3443,21 +3424,12 @@ void dbSchema.tables.parents.child;
 					createPgAdapter(reader, { schemaName: source }),
 					{ schema: source },
 				);
-				expect(warnings).toEqual([unselectable]);
-				expect(relations(model)).toEqual(['areas.area_sites', 'sites.area']);
-				expect(
-					model
-						.getTable('sites')
-						?.foreignKeys.map(({ columns, references }) => ({
-							columns,
-							references,
-						})),
-				).toEqual([
-					{
-						columns: ['area_id'],
-						references: { table: 'areas', columns: ['id'] },
-					},
+				expect(warnings).toEqual([
+					'Table "areas" has no primary key',
+					'Table "sites" has no primary key',
+					'Foreign key "site_area" on table "sites" is left out of the schema: column "area_id" of table "sites" was not read. The role of the connection needs a privilege on it.',
 				]);
+				expect(relations(model)).toEqual([]);
 			} finally {
 				await reader.end();
 			}
@@ -3471,6 +3443,80 @@ void dbSchema.tables.parents.child;
 				'areas.area_sites',
 				'sites.area',
 			]);
+		});
+
+		it('includes a relation without the columns of its table that the role cannot select (#1740)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.authors (id integer PRIMARY KEY, name text, note text);
+				CREATE TABLE $S.posts (id integer PRIMARY KEY, author_id integer REFERENCES $S.authors, title text);
+				INSERT INTO $S.authors VALUES (1, 'Ada', 'private');
+				INSERT INTO $S.posts VALUES (10, 1, 'First');`);
+			const url = await readerOf(source, [
+				'(id, name) ON authors',
+				'(id, author_id, title) ON posts',
+			]);
+			const reader = new Pool({ connectionString: url });
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model } = await getSchemaFromDb(adapter, { schema: source });
+				expect(
+					await createOrm({ model, adapter })
+						.withSchema(source)
+						.select('posts')
+						.columns(['id'])
+						.include('author')
+						.all(),
+				).toEqual([{ id: 10, author: { id: 1, name: 'Ada' } }]);
+			} finally {
+				await reader.end();
+			}
+		});
+
+		it('gives every row of an include when the role sees part of a composite key (#2162)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.employees (id integer PRIMARY KEY, name text);
+				CREATE TABLE $S.assignments (employee_id integer REFERENCES $S.employees,
+					project_id integer, note text, PRIMARY KEY (employee_id, project_id));
+				INSERT INTO $S.employees VALUES (1, 'Ada');
+				INSERT INTO $S.assignments VALUES (1, 10, 'a'), (1, 20, 'b'), (1, 30, 'c');`);
+			const url = await readerOf(source, [
+				' ON employees',
+				'(employee_id, note) ON assignments',
+			]);
+			const pool = await getTestPool();
+			await pool.query(
+				`GRANT INSERT (employee_id) ON "${source}".assignments TO "${source}_reader"`,
+			);
+			const reader = new Pool({ connectionString: url });
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model, warnings } = await getSchemaFromDb(adapter, {
+					schema: source,
+				});
+				expect(warnings).toEqual([
+					'Table "assignments" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "employees" has a primary key that this role cannot read whole, so the schema gives it none',
+				]);
+				expect(
+					await createOrm({ model, adapter })
+						.withSchema(source)
+						.select('employees')
+						.include('employee_assignments')
+						.all(),
+				).toEqual([
+					{
+						id: 1,
+						name: 'Ada',
+						employee_assignments: [
+							{ employee_id: 1, note: 'a' },
+							{ employee_id: 1, note: 'b' },
+							{ employee_id: 1, note: 'c' },
+						],
+					},
+				]);
+			} finally {
+				await reader.end();
+			}
 		});
 
 		it('names a table and a sequence that the casing does not give back', async () => {
@@ -5980,7 +6026,7 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
-		it('keeps a CHECK on a column that the role cannot select, and names the column', async () => {
+		it('keeps in the file a CHECK on a column that the role cannot select, and leaves it out of getSchemaFromDb', async () => {
 			const source = await database(`
 				CREATE TABLE $S.items (id integer PRIMARY KEY, n integer, secret integer,
 					CONSTRAINT c_n CHECK (n > 0), CONSTRAINT c_secret CHECK (secret > n),
@@ -6003,20 +6049,13 @@ void dbSchema.tables.parents.child;
 					{ schema: source },
 				);
 				expect(read.constraints).toEqual({
-					items: {
-						checkConstraints: [
-							{ name: 'c_n', expression: '(n > 0)' },
-							{
-								name: 'c_row',
-								expression:
-									"((to_jsonb(items.*) ->> 'secret'::text) <> '7'::text)",
-							},
-							{ name: 'c_secret', expression: '(secret > n)' },
-						],
-					},
+					items: { checkConstraints: [{ name: 'c_n', expression: '(n > 0)' }] },
 				});
-				expect(read.warnings).toEqual([
-					'Table "items" has columns this role cannot select: "secret"',
+				expect(
+					read.warnings?.filter((text) => text.startsWith('CHECK')),
+				).toEqual([
+					'CHECK constraint "c_row" on table "items" is left out of the schema: column "secret" was not read, and the role of the connection needs a privilege on it. A comparison with this schema proposes to remove it.',
+					'CHECK constraint "c_secret" on table "items" is left out of the schema: column "secret" was not read, and the role of the connection needs a privilege on it. A comparison with this schema proposes to remove it.',
 				]);
 			} finally {
 				await reader.end();
