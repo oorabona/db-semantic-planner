@@ -156,6 +156,8 @@ const internalNames = [
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	// What core asks the adapter to translate an introspected model (#1904).
+	'SchemaTranslationAnswers',
 	'TableCatalogIR',
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
