@@ -99,12 +99,16 @@ PostgreSQL removes the partitions of a table with it. `apply` refuses, before it
 table, a plan that removes a table with partitions when dbsp does not manage it, or when the plan
 does not remove each of its partitions first, or dbsp does not manage one of them. The refusal
 names the table with partitions when dbsp does not manage it; otherwise it names the partition and
-gives the statement that detaches it. The text output doubles each backslash of a name; copy the statement from the
-`--json` output then. To keep the partition, detach it, keep it in the schema file if it is in the
-same PostgreSQL schema, without `replace: true`, then run `apply` again.
+gives the statement that detaches it. The text output doubles each backslash of a name; copy the
+statement from the output of `--format json` then. To keep the partition, detach it, keep it in the
+schema file if it is in the same PostgreSQL schema, without `replace: true`, then run `apply` again.
 `apply` reads the partitions again just before it removes the table: when it finds a new one, it
 stops there, and the changes already made stay. Do not attach partitions while `apply` runs: one
 that is attached after that last read goes with the table.
+
+A column removed from a table also goes from its partitions. `apply` refuses the removal, and
+names the object, when a partition has its own index or constraint on that column, or when a view
+reads it from the partition. Remove that object first.
 
 By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
 gives `user_name` back. Some database names do not come back: `"userName"` also

@@ -524,6 +524,14 @@ export async function readPgRemovalEffectsClosure(input: {
 			const reason = await constraintRemovalReach(input.executor, oid);
 			if (reason !== undefined) return { kind: 'undecidable', reason };
 		}
+		if (observedRoot.kind === 'column') {
+			const reason = await columnRemovalReach(
+				input.executor,
+				oid,
+				observedRoot.name,
+			);
+			if (reason !== undefined) return { kind: 'undecidable', reason };
+		}
 		// Internal pg_depend edges include a table's implicit row type. They are
 		// still cascade edges: excluding them hides functions and composites that
 		// PostgreSQL will drop through that type. Attributes are not dependency
@@ -686,6 +694,33 @@ async function constraintRemovalReach(
 	return row.replica_identity === true
 		? `the constraint is the replica identity of ${table}; choose another REPLICA IDENTITY first`
 		: `the removal also removes the copy of the constraint on partition ${table}; remove the constraint with the SQL of generateMigrationSQL or by hand`;
+}
+
+/**
+ * What the removal of a column takes away from the partitions and the other
+ * tables that inherit it, in any schema, or what blocks it there. The
+ * dependencies below are read from the column of the parent only. The copies of
+ * an object of the parent, the default and the NOT NULL go with the column.
+ */
+async function columnRemovalReach(
+	executor: Queryable,
+	oid: string,
+	column: string,
+): Promise<string | undefined> {
+	const { rows } = await executor.query(
+		`WITH RECURSIVE heir(oid) AS (SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = $1::pg_catalog.oid UNION SELECT link.inhrelid FROM pg_catalog.pg_inherits link JOIN heir ON link.inhparent = heir.oid) ` +
+			`SELECT namespace.nspname::text AS schema, relation.relname::text AS name, pg_catalog.pg_describe_object(dependency.classid, dependency.objid, dependency.objsubid) AS dependent ` +
+			`FROM heir JOIN pg_catalog.pg_class relation ON relation.oid = heir.oid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace ` +
+			`JOIN pg_catalog.pg_attribute attribute ON attribute.attrelid = heir.oid AND attribute.attname = $2::pg_catalog.text AND NOT attribute.attisdropped AND NOT attribute.attislocal ` +
+			`JOIN pg_catalog.pg_depend dependency ON dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dependency.refobjid = heir.oid AND dependency.refobjsubid = attribute.attnum ` +
+			`LEFT JOIN pg_catalog.pg_class index_copy ON dependency.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND index_copy.oid = dependency.objid AND index_copy.relispartition ` +
+			`LEFT JOIN pg_catalog.pg_constraint part ON dependency.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass AND part.oid = dependency.objid AND (part.contype = 'n' OR part.conparentid <> 0 OR NOT part.conislocal) ` +
+			`WHERE dependency.classid <> 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND index_copy.oid IS NULL AND part.oid IS NULL ORDER BY schema, name, dependent LIMIT 1`,
+		[oid, column],
+	);
+	const row = rows[0];
+	if (row === undefined) return undefined;
+	return `the column is also removed from ${qualifiedName(row.schema, row.name)}, where it has an object of its own: ${String(row.dependent)}; remove that object first`;
 }
 
 async function readManagementOwnership(

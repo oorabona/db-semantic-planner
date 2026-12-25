@@ -1017,6 +1017,56 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				read: 'SELECT * FROM $S.kept',
 				left: [{ id: 1 }],
 			},
+			{
+				name: 'a column goes from the partitions, with the copies of what the parent has',
+				ddl: [
+					'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL DEFAULT 1 CONSTRAINT positive CHECK (gone > 0)) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.parent (gone DEFAULT 2) FOR VALUES FROM (0) TO (5)',
+					'CREATE INDEX parent_gone ON $S.parent (gone)',
+					'INSERT INTO $S.parent VALUES (1, 3)',
+				],
+				managed: [
+					['table', 'parent'],
+					['column', 'gone', 'parent'],
+					['constraint', 'positive', 'parent'],
+					['index', 'parent_gone', 'parent'],
+				] as const,
+				tables: [table('parent', {}, byId)],
+				outcome: { outcome: 'completed' },
+				read: 'SELECT * FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			...(
+				[
+					[
+						'a CHECK constraint',
+						'ALTER TABLE $S.leaf ADD CONSTRAINT own CHECK (gone < 9)',
+						/: constraint own on table .*leaf;/,
+					],
+					['an index', 'CREATE INDEX own ON $S.leaf (gone)', /: index .*own;/],
+				] as const
+			).map(([object, statement, dependent]) => ({
+				name: `a column stays when a partition of a partition has ${object} of its own on it`,
+				ddl: [
+					'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.middle PARTITION OF $S.parent FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf (gone integer NOT NULL, id integer NOT NULL)',
+					'ALTER TABLE $S.middle ATTACH PARTITION $S.leaf FOR VALUES FROM (0) TO (5)',
+					statement,
+					'INSERT INTO $S.parent VALUES (1, 3)',
+				],
+				managed: [
+					['table', 'parent'],
+					['column', 'gone', 'parent'],
+				] as const,
+				tables: [table('parent', {}, byId)],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(dependent),
+				},
+				read: 'SELECT id, gone FROM $S.leaf',
+				left: [{ id: 1, gone: 3 }],
+			})),
 		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
 			const { result, rows } = await run({
 				ddl,
@@ -1163,6 +1213,37 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				);
 			} finally {
 				await pool.query(`DROP SCHEMA IF EXISTS ${archive} CASCADE`);
+			}
+		});
+
+		it('keeps a column of a partition that a view in another schema reads', async () => {
+			const pool = await getTestPool();
+			const reports = `reports_${randomUUID().replaceAll('-', '')}`;
+			try {
+				const { result, rows } = await run({
+					ddl: [
+						'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
+						'INSERT INTO $S.parent VALUES (1, 3)',
+						`CREATE SCHEMA ${reports}`,
+						`CREATE VIEW ${reports}.seen AS SELECT gone FROM $S.leaf`,
+					],
+					managed: [
+						['table', 'parent'],
+						['column', 'gone', 'parent'],
+					],
+					source: source([table('parent', {}, byId)]),
+				});
+				expect(await rows('SELECT id, gone FROM $S.leaf')).toEqual([
+					{ id: 1, gone: 3 },
+				]);
+				// PostgreSQL refuses this removal, which would leave the run to recover.
+				expect(result).toEqual({
+					...undecidable(),
+					detail: expect.stringMatching(/: rule .* on view .*seen;/),
+				});
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${reports} CASCADE`);
 			}
 		});
 
@@ -1873,21 +1954,82 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		await pool.query(
 			`CREATE TABLE ${quote(schema)}.kept (plain integer NOT NULL, checked integer NOT NULL CONSTRAINT positive CHECK (checked > 0))`,
 		);
-		const closureOf = async (column: string) =>
+		const closureOf = (column: string) =>
+			readPgRemovalEffectsClosure({
+				executor: pool,
+				root: {
+					...tableAddress(schema, database, 'kept'),
+					kind: 'column',
+					name: column,
+					parent: tableAddress(schema, database, 'kept'),
+				} as Parameters<typeof readPgRemovalEffectsClosure>[0]['root'],
+				isManaged: async () => false,
+			});
+		const plain = await closureOf('plain');
+		expect(plain.kind).toBe('all-contained-or-managed');
+		const { rows } = await pool.query<{ version: number }>(
+			"SELECT current_setting('server_version_num')::int AS version",
+		);
+		// PostgreSQL stores it as a constraint from version 18 on.
+		if ((rows[0]?.version ?? 0) >= 180_000)
+			expect(plain).toMatchObject({
+				effects: [
+					{
+						address: { kind: 'constraint', name: 'kept_plain_not_null' },
+						internalOwned: true,
+					},
+				],
+			});
+		expect((await closureOf('checked')).kind).toBe('reaches-unmanaged');
+	});
+
+	it('does not count the copy of an index of the parent as an object of the partition', async () => {
+		const { schema, database } = await fixture();
+		const pool = await getTestPool();
+		const parent = `${quote(schema)}.parent`;
+		await pool.query(
+			`CREATE TABLE ${parent} (id integer, gone integer) PARTITION BY RANGE (id);
+			 CREATE TABLE ${quote(schema)}.leaf PARTITION OF ${parent} FOR VALUES FROM (0) TO (5);
+			 CREATE INDEX parent_gone ON ${parent} (gone)`,
+		);
+		const address = tableAddress(schema, database, 'parent');
+		expect(
+			await readPgRemovalEffectsClosure({
+				executor: pool,
+				root: {
+					...address,
+					kind: 'column',
+					name: 'gone',
+					parent: address,
+				} as Parameters<typeof readPgRemovalEffectsClosure>[0]['root'],
+				isManaged: async () => false,
+			}),
+		).toMatchObject({ kind: 'reaches-unmanaged' });
+	});
+
+	it('removes a NOT NULL column that an earlier apply added', async () => {
+		const { schema, database } = await fixture();
+		const pool = await getTestPool();
+		const apply = (columns: string) =>
+			executeDrop({
+				schema,
+				database,
+				name: 'items',
+				accepts: ['yes'],
+				source: `import { schema } from '@dbsp/core';\nexport default schema({ items: { id: { type: 'integer', primaryKey: true }${columns} } });\n`,
+			});
+		const columns = async () =>
 			(
-				await readPgRemovalEffectsClosure({
-					executor: pool,
-					root: {
-						...tableAddress(schema, database, 'kept'),
-						kind: 'column',
-						name: column,
-						parent: tableAddress(schema, database, 'kept'),
-					} as Parameters<typeof readPgRemovalEffectsClosure>[0]['root'],
-					isManaged: async () => false,
-				})
-			).kind;
-		expect(await closureOf('plain')).toBe('all-contained-or-managed');
-		expect(await closureOf('checked')).toBe('reaches-unmanaged');
+				await pool.query(
+					'SELECT attname::text AS name FROM pg_catalog.pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum',
+					[`${quote(schema)}.items`],
+				)
+			).rows.map(({ name }) => name);
+		await apply('');
+		await apply(", x: 'integer'");
+		expect(await columns()).toEqual(['id', 'x']);
+		expect(await apply('')).toMatchObject({ outcome: 'completed' });
+		expect(await columns()).toEqual(['id']);
 	});
 
 	it('OBL-CTRL4 / OBL-AUTH8 containment: a superuser-planted pg_catalog dependent is positive unmanaged evidence and no removal DDL is issued', async () => {
