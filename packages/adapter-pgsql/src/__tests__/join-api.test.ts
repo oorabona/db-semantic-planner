@@ -1301,7 +1301,7 @@ describe.each(['author', 'people'] as const)(
 				);
 		});
 
-		it('a CASE inside another condition follows that condition, a FILTER inside a CASE follows the CASE', () => {
+		it('a CASE inside another condition follows that condition, a FILTER inside a CASE test follows the CASE test', () => {
 			const joined = () => read().join('author', { as: 'writer' });
 			const test = eq(caseWhen(isAnn, literal(1)).else(literal(0)), 1);
 			const inner = table === 'author' ? 'writer.name = $1' : tested(0);
@@ -1403,7 +1403,7 @@ describe.each(['author', 'people'] as const)(
 				);
 		});
 
-		it('starts at no batch, and at no range joined after its ON', () => {
+		it('refuses a batch without its foreign key as start, and a range joined after its ON', () => {
 			const batch = orm.batchValues([[1]], ['id'], ['int4'], {
 				alias: 'posts',
 			});
