@@ -661,19 +661,6 @@ function changesAppliedByUp(
 			`Cannot replace index ${escapeDiagnosticText(requiredPhysicalIndexName(index, nameConflict.table, options?.schemaName))} at its existing address while changing lookup coverage; apply the distinct lookup first`,
 		);
 	}
-	for (const { details, meta } of supportedChanges) {
-		const key = (
-			(meta?.namedKeys ?? []) as readonly {
-				name: string;
-				table: string;
-				removed: boolean;
-			}[]
-		).find(({ removed }) => !(removed && includeDestructive));
-		if (key === undefined) continue;
-		throw new Error(
-			`${escapeDiagnosticText(details)}: the primary key of table ${escapeDiagnosticText(key.table)} has the name ${escapeDiagnosticText(key.name)} in the database. ${key.removed ? 'Its removal is destructive and is left out of this SQL: include the destructive changes, or give one of the two another name.' : 'A comparison does not rename a key: rename its constraint in the database first, then compare again.'}`,
-		);
-	}
 	const conflict = supportedChanges.find(
 		(change) => change.meta?.indexNameInUse === true,
 	);
@@ -688,6 +675,20 @@ function changesAppliedByUp(
 			`Cannot add partial index ${escapeDiagnosticText(name)} on ${escapeDiagnosticText(conflict.table)}: an index of that name already exists; give the new partial index a distinct name`,
 		);
 	}
+	for (const { details, meta } of supportedChanges) {
+		const key = (
+			(meta?.namedKeys ?? []) as readonly {
+				name: string;
+				table: string;
+				removed: boolean;
+			}[]
+		).find(({ removed }) => !(removed && includeDestructive));
+		if (key === undefined) continue;
+		throw new Error(
+			`${escapeDiagnosticText(details)}: the primary key of table ${escapeDiagnosticText(key.table)} has the name ${escapeDiagnosticText(key.name)} in the database. ${key.removed ? 'Its removal is destructive and is left out of this SQL: include the destructive changes, or give one of the two another name.' : 'A comparison does not rename a key: rename its constraint in the database first, then compare again.'}`,
+		);
+	}
+
 	if (options?.managedStep) return supportedChanges;
 	const pairedDrops = new Set(
 		[...indexReplacementPairs(supportedChanges).values()].flat(),
