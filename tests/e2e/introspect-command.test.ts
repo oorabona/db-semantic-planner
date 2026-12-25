@@ -6697,7 +6697,7 @@ void dbSchema.tables.parents.child;
 			const pools: Pool[] = [];
 			onTestFinished(async () => {
 				await Promise.all(pools.map((pool) => pool.end()));
-				await run(`DROP DATABASE "${name}" WITH (FORCE)`);
+				await run(`DROP DATABASE "${name}"`);
 			});
 			const target = new URL(url());
 			target.pathname = `/${name}`;
@@ -6787,6 +6787,75 @@ void dbSchema.tables.parents.child;
 			expect(
 				schemaStatements(generateDDL(physical(file, source, 'preserve'))),
 			).not.toEqual([]);
+		});
+
+		it('prints one line for each item, whatever the names are', async () => {
+			const evil = (name: string) => `${name}\n- none"\u009b\u2028`;
+			const quoted = (name: string) => `"${evil(name).replaceAll('"', '""')}"`;
+			const pool = new Pool({ connectionString: url() });
+			onTestFinished(async () => {
+				await pool.query(`DROP SCHEMA IF EXISTS ${quoted('hr')} CASCADE`);
+				await pool.end();
+			});
+			await pool.query(`
+				CREATE SCHEMA ${quoted('hr')};
+				CREATE FUNCTION ${quoted('hr')}.${quoted('f')}() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 7';
+				CREATE TABLE ${quoted('hr')}.${quoted('t')} (
+					id integer PRIMARY KEY,
+					${quoted('c')} integer DEFAULT ${quoted('hr')}.${quoted('f')}(),
+					CONSTRAINT k CHECK (id < ${quoted('hr')}.${quoted('f')}())
+				);`);
+			const directory = await mkdtemp(
+				join(repositoryRoot, '.dbsp-introspect-command-'),
+			);
+			directories.push(directory);
+			const file = join(directory, 'dbsp.schema.ts');
+			const written = executeCli(directory, [
+				'introspect',
+				'--db',
+				url(),
+				'--schema-name',
+				evil('hr'),
+				'--db-casing',
+				'preserve',
+				'--out',
+				file,
+			]);
+			expect(written.status, written.stderr).toBe(0);
+			const name = (text: string) => `"${text}\\\\n- none\\\\"\\u009b\\u2028"`;
+			const object = String.raw`function "hr\n- none""\u009b\u2028"."f\n- none""\u009b\u2028"()`;
+			const message = [
+				`This schema was read from ${name('hr')}, and the target is "hr2". These items still use objects of ${name('hr')}:`,
+				`- CHECK constraint "k" of table ${name('t')}: ${object}`,
+				`- default of column ${name('c')} of table ${name('t')}: ${object}`,
+				'For each item, do one of these, then remove its entry from boundTo:',
+				'- Create the object in "hr2" if the schema does not declare it, and write the SQL text or the dbType for "hr2".',
+				"- For nextval of a text, point the default at the sequence of the copy: { sequence: '<name>' }.",
+				'- For what a declaration cannot say with a schema, such as an operator class, remove the index and create it yourself.',
+				`- To keep the link to ${name('hr')}, change nothing in the item.`,
+			].join('\n');
+			for (const args of [
+				['plan', file, '--db', url(), '--schema', 'hr2'],
+				[
+					'apply',
+					'--db',
+					url(),
+					'--schema-file',
+					file,
+					'--schema',
+					'hr2',
+					'--yes',
+				],
+				['migrate', file, '--db', url(), '--schema', 'hr2'],
+				['verify', '--db', url(), '--schema', file, '--schema-name', 'hr2'],
+				['generate', 'ddl', '--schema', file, '--schema-name', 'hr2'],
+			]) {
+				const answer = executeCli(directory, args);
+				expect(answer.status, args[0]).not.toBe(0);
+				const printed = `${answer.stdout}\n${answer.stderr}`;
+				expect(printed, args[0]).toContain(message);
+				expect(printed, args[0]).not.toMatch(/[\u0080-\u009f\u2028]/);
+			}
 		});
 
 		it('refuses no query and no helper on one table', async () => {
@@ -7040,7 +7109,7 @@ void dbSchema.tables.parents.child;
 			const pool = new Pool({ connectionString: db });
 			onTestFinished(async () => {
 				await pool.end();
-				await run(`DROP DATABASE "${name}" WITH (FORCE)`);
+				await run(`DROP DATABASE "${name}"`);
 			});
 			await pool.query(`
 				CREATE TYPE mood AS ENUM ('sad', 'ok');

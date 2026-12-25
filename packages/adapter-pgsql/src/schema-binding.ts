@@ -138,8 +138,8 @@ export class PgSchemaBindingError extends Error {
 		readonly uses: readonly SchemaUse[],
 		readonly schema: string,
 	) {
-		const source = JSON.stringify(boundTo.schema);
-		const target = JSON.stringify(schema);
+		const source = escapeDiagnosticText(JSON.stringify(boundTo.schema));
+		const target = escapeDiagnosticText(JSON.stringify(schema));
 		super(
 			[
 				`This schema was read from ${source}, and the target is ${target}. These items still use objects of ${source}:`,
