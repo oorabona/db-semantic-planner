@@ -356,6 +356,12 @@ describe('declared inverse cardinality', () => {
 				`needs a key: mark its columns with ${MARK}`,
 			],
 			[
+				'a name for a table without a key',
+				{ visits: noKey },
+				{ visits: { primaryKey: { name: 'k' } } },
+				`needs a key: mark its columns with ${MARK}`,
+			],
+			[
 				'an object without a value',
 				{ visits },
 				{ visits: { primaryKey: {} } },

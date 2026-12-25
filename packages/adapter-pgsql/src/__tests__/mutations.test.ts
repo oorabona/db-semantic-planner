@@ -740,6 +740,42 @@ describe('insert returning matchInput', () => {
 		);
 	});
 
+	it('reads pk_<table> as the UNIQUE constraint that has that name once mapped', () => {
+		const dump = createOrm({
+			model: new ModelIRImpl(
+				new Map([
+					[
+						'tBox',
+						{
+							...(model.tables.get('t') as TableIR),
+							name: 'tBox',
+							primaryKeyName: 't_box_pkey',
+							uniqueConstraints: [{ name: 'pk_t_box', columns: ['k', 'n'] }],
+						},
+					],
+				]),
+				new Map(),
+			),
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+		})
+			.upsert('tBox')
+			.values(shortRows)
+			.onConflictConstraint('pk_tBox')
+			.doNothing()
+			.returning(['id', 'k'], enabled)
+			.dump();
+		expect(dump.sql).toBe(
+			expectedUpsert
+				.replace(
+					'ON CONFLICT (k) DO NOTHING',
+					'ON CONFLICT ON CONSTRAINT pk_t_box DO NOTHING',
+				)
+				.replace('INSERT INTO t (', 'INSERT INTO t_box (')
+				.replaceAll('upsert on t:', 'upsert on tBox:')
+				.replaceAll(' t.', ' t_box.'),
+		);
+	});
+
 	it('refuses batch and CTE sources, including after where', () => {
 		const batch = orm.batchValues([['x']], ['k'], ['text']);
 		const filter = eq('k', 'x');

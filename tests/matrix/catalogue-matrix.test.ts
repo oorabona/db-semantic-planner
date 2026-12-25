@@ -1118,6 +1118,8 @@ matrixDescribe(matrixSuiteName, () => {
 			const target = newMatrixSchemaName();
 			const owned = await createOwnedMatrixSchema(pool, source);
 			const copy = await createOwnedMatrixSchema(pool, target);
+			const directTarget = newMatrixSchemaName();
+			const direct = await createOwnedMatrixSchema(pool, directTarget);
 			const keysOf = async (name: string) =>
 				(
 					await pool.query(
@@ -1148,16 +1150,20 @@ matrixDescribe(matrixSuiteName, () => {
 					undefined,
 					read.extras,
 				);
-				await pool.query(
-					generateDDL(
-						createPgPhysicalModel({
-							mode: 'logical',
-							model: rebuilt.model,
-							schema: target,
-							dbCasing: 'snake_case',
-						}),
-					).join('\n'),
-				);
+				for (const [model, schemaName] of [
+					[rebuilt.model, target],
+					[read.model, directTarget],
+				] as const)
+					await pool.query(
+						generateDDL(
+							createPgPhysicalModel({
+								mode: 'logical',
+								model,
+								schema: schemaName,
+								dbCasing: 'snake_case',
+							}),
+						).join('\n'),
+					);
 				const keys = [
 					{
 						table: 'dept',
@@ -1172,8 +1178,10 @@ matrixDescribe(matrixSuiteName, () => {
 				];
 				expect(await keysOf(source)).toEqual(keys);
 				expect(await keysOf(target)).toEqual(keys);
+				expect(await keysOf(directTarget)).toEqual(keys);
 			} finally {
 				await dropOwnedMatrixSchema(copy);
+				await dropOwnedMatrixSchema(direct);
 				await dropOwnedMatrixSchema(owned);
 			}
 		},

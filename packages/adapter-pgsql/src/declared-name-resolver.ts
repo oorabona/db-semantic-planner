@@ -179,8 +179,17 @@ export function createDeclaredNameResolver(
 		isPrimaryKey: (table: string, name: string) => {
 			const declared = get({ kind: 'constraint', schema, table, name });
 			const physicalTable = get({ kind: 'table', schema, name: table });
+			const replaced =
+				declared === undefined ? replacedPrimaryKey(table, name) : undefined;
 			return declared === undefined
-				? replacedPrimaryKey(table, name) !== undefined
+				? replaced !== undefined &&
+						// Once mapped, the name can be the one of a declared constraint.
+						!inventory.entries.some(
+							({ logical, physical }) =>
+								logical.kind === 'constraint' &&
+								logical.table === table &&
+								physical === replaced,
+						)
 				: physicalTable !== undefined &&
 						physicalModel.model.getTable(physicalTable)?.primaryKeyName ===
 							declared;

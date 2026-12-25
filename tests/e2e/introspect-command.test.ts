@@ -7828,38 +7828,80 @@ saved | select moods`.all(),
 					`CREATE INDEX "idx_links_left_id" ON "${source}"."links" ("left_id");`,
 					`CREATE INDEX "idx_links_right_id" ON "${source}"."links" ("right_id");`,
 				]);
+			const { output } = await introspectInto(source);
+			const verified = executeCli(dirname(output), [
+				'verify',
+				'--db',
+				process.env.DATABASE_URL as string,
+				'--schema',
+				output,
+				'--schema-name',
+				source,
+				'--json',
+			]);
+			expect(
+				(
+					JSON.parse(verified.stdout) as { issues: { message: string }[] }
+				).issues.map(({ message }) => message),
+			).toEqual([
+				'Create automatic foreign-key index idx_badge_dept_id on (dept_id)',
+				'Create automatic foreign-key index idx_links_left_id on (left_id)',
+				'Create automatic foreign-key index idx_links_right_id on (right_id)',
+			]);
 		});
 
 		it('gives a file written before the option the same keys as before', async () => {
-			const old = schema({
-				assignments: {
-					employeeId: { type: 'integer', primaryKey: true },
-					projectId: { type: 'integer', primaryKey: true },
-					startsOn: { type: 'date', primaryKey: true },
-				},
-				badge: {
-					deptId: ref('dept', {
-						as: 'dept',
-						inverse: 'badge',
-						nullable: true,
-						type: 'integer',
-						onDelete: 'SET NULL',
-						name: 'badge_dept_id_fkey',
-					}),
-					label: { type: 'text', nullable: true },
-				},
-				dept: {
-					id: { type: 'integer', primaryKey: true },
-					name: { type: 'text', nullable: true },
-				},
-			});
-			const read = { ...old, dbCasing: 'snake_case' as const };
-			expect(generateDDL(physicalOf(read, 'copy'))).toEqual([
+			const directory = await mkdtemp(
+				join(repositoryRoot, '.dbsp-introspect-command-'),
+			);
+			directories.push(directory);
+			const file = join(directory, 'dbsp.schema.ts');
+			await writeFile(
+				file,
+				`import { ref, schema } from '@dbsp/core';
+
+const db = schema({
+	assignments: {
+		employeeId: { type: 'integer', primaryKey: true },
+		projectId: { type: 'integer', primaryKey: true },
+		startsOn: { type: 'date', primaryKey: true }
+	},
+
+	badge: {
+		deptId: ref('dept', { as: 'dept', inverse: 'badge', nullable: true, type: 'integer', onDelete: 'SET NULL', name: 'badge_dept_id_fkey' }),
+		label: { type: 'text', nullable: true }
+	},
+
+	dept: {
+		id: { type: 'integer', primaryKey: true },
+		name: { type: 'text', nullable: true }
+	}
+});
+
+export default db;
+
+export const dbCasing = 'snake_case' as const;
+`,
+			);
+			const generated = executeCli(directory, [
+				'generate',
+				'ddl',
+				'--schema',
+				file,
+				'--schema-name',
+				'copy',
+			]);
+			expect(generated.status).toBe(0);
+			const read = await loadSchema(file);
+			const statements = [
 				'CREATE TABLE "copy"."assignments" (\n  "employee_id" INTEGER NOT NULL,\n  "project_id" INTEGER NOT NULL,\n  "starts_on" DATE NOT NULL,\n  CONSTRAINT "pk_assignments" PRIMARY KEY ("employee_id", "project_id", "starts_on")\n);',
 				'CREATE TABLE "copy"."badge" (\n  "dept_id" INTEGER,\n  "label" TEXT,\n  CONSTRAINT "pk_badge" PRIMARY KEY ("dept_id")\n);',
 				'CREATE TABLE "copy"."dept" (\n  "id" INTEGER NOT NULL,\n  "name" TEXT,\n  CONSTRAINT "pk_dept" PRIMARY KEY ("id")\n);',
 				'ALTER TABLE "copy"."badge" ADD CONSTRAINT "badge_dept_id_fkey" FOREIGN KEY ("dept_id") REFERENCES "copy"."dept" ("id") ON DELETE SET NULL;',
-			]);
+			];
+			expect(generateDDL(physicalOf(read, 'copy'))).toEqual(statements);
+			for (const statement of statements)
+				expect(generated.stdout).toContain(statement);
 			expect(await keysOf(await copyOf(read))).toEqual([
 				'assignments: pk_assignments (employee_id,project_id,starts_on)',
 				'badge: pk_badge (dept_id)',
@@ -7907,14 +7949,19 @@ saved | select moods`.all(),
 		);
 
 		it.each([
-			['a UNIQUE constraint', 'CONSTRAINT pk_notes UNIQUE (id, code)'],
+			[
+				'a UNIQUE constraint',
+				'CONSTRAINT pk_notes UNIQUE (id, code)',
+				'UNIQUE (id, code)',
+			],
 			[
 				'a foreign key',
 				'CONSTRAINT pk_notes FOREIGN KEY (code) REFERENCES $S.areas (id)',
+				'FOREIGN KEY (code) REFERENCES $S.areas(id)',
 			],
 		])(
 			'exports %s with that name on a table without a key',
-			async (_kind, constraint) => {
+			async (_kind, constraint, definition) => {
 				const source = await database(`
 				CREATE TABLE $S.areas (id integer PRIMARY KEY);
 				CREATE TABLE $S.notes (id integer, code integer, ${constraint});`);
@@ -7926,11 +7973,11 @@ saved | select moods`.all(),
 						(
 							await run(
 								copy,
-								`SELECT count(*)::int AS n FROM pg_constraint
-							  WHERE connamespace = '$S'::regnamespace AND conname = 'pk_notes'`,
+								`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
+							  WHERE conrelid = '$S.notes'::regclass AND conname = 'pk_notes'`,
 							)
 						).rows,
-					).toEqual([{ n: 1 }]);
+					).toEqual([{ definition: definition.replaceAll('$S', copy) }]);
 				}
 			},
 		);
@@ -7959,13 +8006,16 @@ saved | select moods`.all(),
 					dbCasing: 'snake_case',
 				}),
 			});
-			for (const label of ['a', 'b'])
-				await orm
+			const upsert = (label: string) =>
+				orm
 					.upsert('dailyNotes')
 					.values({ noteId: 1, label })
 					.onConflictConstraint(name)
-					.doUpdate({ label })
-					.execute();
+					.doUpdate({ label });
+			expect(upsert('a').dump().sql).toBe(
+				`INSERT INTO ${source}.daily_notes (note_id, label) VALUES ($1, $2) ON CONFLICT ON CONSTRAINT "Key ""of"" 'Notes'\n" DO UPDATE SET label = $3`,
+			);
+			for (const label of ['a', 'b']) await upsert(label).execute();
 			expect(await orm.select('dailyNotes').all()).toEqual([
 				{ noteId: 1, label: 'b' },
 			]);
@@ -8011,11 +8061,95 @@ saved | select moods`.all(),
 					{ schema: source },
 				);
 				expect(read.constraints).toEqual({ badge: { primaryKey: false } });
-				for (const name of Object.keys(file))
-					expect(read.model.getTable(name)?.primaryKey).toBeUndefined();
+				for (const name of Object.keys(file)) {
+					const table = read.model.getTable(name);
+					expect(table?.name).toBe(name);
+					expect(table?.primaryKey).toBeUndefined();
+				}
 			} finally {
 				await reader.end();
 			}
+		});
+
+		it.each([
+			[
+				'a CHECK constraint',
+				{ checkConstraints: [{ name: 'pk_notes', expression: 'code > 0' }] },
+				'Add CHECK constraint "pk_notes" CHECK ((code > 0))',
+			],
+			[
+				'a UNIQUE constraint',
+				{
+					uniqueConstraints: [{ name: 'pk_notes', columns: ['code', 'area'] }],
+				},
+				'Add UNIQUE constraint "pk_notes": UNIQUE ("code", "area")',
+			],
+			[
+				'an index of another table',
+				{},
+				'Create index on (area)',
+				{ places: { indexes: [{ name: 'pk_notes', columns: ['area'] }] } },
+			],
+			[
+				'a sequence',
+				{},
+				'Create sequence "pk_notes"',
+				{},
+				{ sequences: { pk_notes: {} } },
+			],
+		] as [string, object, string, object?, object?][])(
+			'refuses to add %s under the name that a key keeps in the database',
+			async (_kind, options, change, others = {}, extras = {}) => {
+				const source = await database(`
+					CREATE TABLE $S.places (code integer, area integer, CONSTRAINT places_pkey PRIMARY KEY (code, area));
+					CREATE TABLE $S.notes (id integer CONSTRAINT pk_notes PRIMARY KEY, code integer NOT NULL, area integer NOT NULL);`);
+				const declared = schema(
+					{
+						places: {
+							code: { type: 'integer', primaryKey: true },
+							area: { type: 'integer', primaryKey: true },
+						},
+						notes: {
+							id: { type: 'integer', primaryKey: true },
+							code: 'integer',
+							area: 'integer',
+						},
+					},
+					{
+						...others,
+						notes: { primaryKey: { name: 'notes_pkey' }, ...options },
+					} as never,
+					undefined,
+					extras as never,
+				);
+				await expect(changesOf(declared, source)).rejects.toThrow(
+					`${change}: the primary key of table notes has the name pk_notes in the database. A comparison does not rename a key: rename its constraint in the database first, then compare again.`,
+				);
+				await run(
+					source,
+					'ALTER TABLE $S.notes RENAME CONSTRAINT pk_notes TO notes_pkey',
+				);
+				await run(source, (await changesOf(declared, source)).join('\n'));
+				expect(await changesOf(declared, source)).toEqual([]);
+			},
+		);
+
+		it('adds a CHECK constraint with the name of the key of another table', async () => {
+			const source = await database(`
+				CREATE TABLE $S.notes (id integer CONSTRAINT pk_notes PRIMARY KEY);
+				CREATE TABLE $S.places (id integer CONSTRAINT places_pkey PRIMARY KEY);`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const declared = schema(
+				{ notes: { id }, places: { id } },
+				{
+					notes: { primaryKey: { name: 'notes_pkey' } },
+					places: {
+						checkConstraints: [{ name: 'pk_notes', expression: 'id > 0' }],
+					},
+				},
+			);
+			await run(source, (await changesOf(declared, source)).join('\n'));
+			expect(await changesOf(declared, source)).toEqual([]);
 		});
 
 		it('compares the order of a key and not its name', async () => {
@@ -8094,9 +8228,12 @@ saved | select moods`.all(),
 			expect((await run(source, 'SELECT * FROM $S.employees')).rows).toEqual([
 				{ id: 1, label: 'b' },
 			]);
-			await expect(upsert(source, 'pk_employees')).rejects.toThrow(
-				'constraint "pk_employees" for table "employees" does not exist',
-			);
+			await expect(upsert(source, 'pk_employees')).rejects.toMatchObject({
+				message: expect.stringContaining(
+					'constraint "pk_employees" for table "employees" does not exist',
+				),
+				code: '42704',
+			});
 			await expect(upsert(source, 'other')).rejects.toThrow(
 				"constraint 'employees.other' is absent from the physical model",
 			);

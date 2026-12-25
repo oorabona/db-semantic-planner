@@ -1250,7 +1250,11 @@ describe('foreign key attributes of a hand-built model', () => {
 			});
 
 		it('writes the name as it is and resolves it', () => {
-			for (const name of ['staffKey', 'Key of "staff"', '€'.repeat(21)]) {
+			for (const [name, quoted] of [
+				['staffKey', '"staffKey"'],
+				['Key of "staff"', '"Key of ""staff"""'],
+				['€'.repeat(21), '"€€€€€€€€€€€€€€€€€€€€€"'],
+			] as const) {
 				const physical = named(name);
 				expect(physical.model.getTable('staff_badges')?.primaryKeyName).toBe(
 					name,
@@ -1264,7 +1268,7 @@ describe('foreign key attributes of a hand-built model', () => {
 					}),
 				).toBe(name);
 				expect(generateDDL(physical)).toEqual([
-					`CREATE TABLE "app"."staff_badges" (\n  "id" INTEGER NOT NULL,\n  "area" INTEGER NOT NULL,\n  CONSTRAINT "${name.replaceAll('"', '""')}" PRIMARY KEY ("id")\n);`,
+					`CREATE TABLE "app"."staff_badges" (\n  "id" INTEGER NOT NULL,\n  "area" INTEGER NOT NULL,\n  CONSTRAINT ${quoted} PRIMARY KEY ("id")\n);`,
 				]);
 			}
 		});

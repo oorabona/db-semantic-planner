@@ -133,11 +133,8 @@ export function exportedPrimaryKey(
 	casing: DbCasing,
 ): ExportedPrimaryKey {
 	const declaredName = (column: string) => schemaName(column, casing);
-	const known = new Set(table.columns.map(({ name }) => name));
 	const key = [table.primaryKey ?? []].flat();
-	// A part of a key is not the key: without all of its columns, nothing says it.
-	const read = key.length > 0 && key.every((column) => known.has(column));
-	if (read) {
+	if (key.length > 0) {
 		const columns = declaredKeyColumns(table, key, declaredName);
 		const ordered = columns.every((column, index) => column === key[index]);
 		const { primaryKeyName: name } = table;
@@ -153,9 +150,9 @@ export function exportedPrimaryKey(
 			...(name !== undefined && { name }),
 		};
 	}
-	const { primaryKey: _, ...unmarked } = table;
-	const inferred = translatedPrimaryKey(unmarked, casing);
-	if (key.length === 0 && !source.unreadPrimaryKeys?.includes(table.name))
+	const inferred = translatedPrimaryKey(table, casing);
+	// A key that the role cannot read is not "no key": the file says neither.
+	if (!source.unreadPrimaryKeys?.includes(table.name))
 		return {
 			marked: new Set(),
 			columns: [],

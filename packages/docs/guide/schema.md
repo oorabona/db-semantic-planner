@@ -254,12 +254,17 @@ expect(
 `dbsp introspect` and `getSchemaFromDb()` write the name of each key that they read, its order when the marks give another
 one, and `false` for a table that has no key and would get one. When the role of the connection cannot read the whole key,
 `getSchemaFromDb()` warns, writes no option for that table and gives its model no key. `schema()` can then still take a key
-from a column `id` or from the `ref()` columns of the definition. To keep the key, read the schema with a role that has a
-privilege on all its columns.
+from a column `id` or from the `ref()` columns of the definition. `getSchemaFromDb()` fails when a foreign key refers to
+such a key, unless the column is named `id` or is unique by itself. To keep the key, read the schema as the owner of the
+table; `SELECT` on its columns is not enough. `dbsp introspect` writes the whole key for any role that can use the table.
 
 A comparison ignores the name: a key with another name in the database is no change. `.onConflictConstraint(name)` takes the
 declared name. It also takes `pk_<table>`, with the name of the table in the schema. The database must have a constraint with that
 name, and `dbsp verify` does not check it.
+
+A comparison never renames a key. When the schema gives the name that a key has in the database to something else, a CHECK
+or UNIQUE constraint, an index or a sequence, generating the SQL of the change fails and names the key. Rename the constraint
+of the key in the database first.
 
 ## Unique constraints over several columns
 

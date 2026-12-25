@@ -915,7 +915,10 @@ export function compareSchemata(
 		),
 	);
 	return {
-		changes: annotatePartialIndexNameConflicts(annotatedChanges, dbTables),
+		changes: annotateKeptKeyNames(
+			annotatePartialIndexNameConflicts(annotatedChanges, dbTables),
+			dbTables,
+		),
 		hasDestructive: annotatedChanges.some((c) => c.destructive),
 		summary: buildSummary(annotatedChanges),
 		matches: { foreignKeys: fkMatches, indexes: indexMatches },
@@ -979,6 +982,72 @@ export function partialIndexAdditionNames(
 		}
 	}
 	return additions;
+}
+
+/** The names that a change creates: `relation` ones are unique in the schema. */
+function createdNames({ kind, table, meta }: SchemaChange): {
+	readonly relation: readonly (string | undefined)[];
+	readonly constraint?: string | undefined;
+} {
+	switch (kind) {
+		case 'add_check_constraint':
+			return {
+				relation: [],
+				constraint: (meta?.check as CheckConstraintIR | undefined)?.name,
+			};
+		case 'add_unique_constraint':
+			return {
+				relation: [
+					(meta?.uniqueConstraint as PgObservedUniqueConstraint | undefined)
+						?.name,
+				],
+			};
+		case 'create_index':
+			return { relation: [(meta?.index as IndexIR | undefined)?.name] };
+		case 'create_sequence':
+			return { relation: [(meta?.sequence as SequenceIR | undefined)?.name] };
+		case 'create_table':
+			return {
+				relation: [table, (meta?.table as TableIR | undefined)?.primaryKeyName],
+			};
+		case 'add_primary_key':
+			return { relation: [meta?.name as string | undefined] };
+		default:
+			return { relation: [] };
+	}
+}
+
+/**
+ * Marks the additions that need the name of a primary key that stays. The key keeps
+ * its name in the database when the schema declares another one, so the names of the
+ * schema can be distinct and still collide there.
+ */
+function annotateKeptKeyNames(
+	changes: readonly SchemaChange[],
+	dbTables: ReadonlyMap<string, TableIR>,
+): readonly SchemaChange[] {
+	const removed = new Set(
+		changes.flatMap(({ kind, table }) =>
+			kind === 'drop_primary_key' || kind === 'drop_table' ? [table] : [],
+		),
+	);
+	const kept = new Map<string, string>();
+	for (const [name, { primaryKeyName }] of dbTables)
+		if (primaryKeyName !== undefined && !removed.has(name))
+			kept.set(primaryKeyName, name);
+	return changes.map((change) => {
+		const { relation, constraint } = createdNames(change);
+		const name =
+			constraint !== undefined && kept.get(constraint) === change.table
+				? constraint
+				: relation.find((item) => item !== undefined && kept.has(item));
+		return name === undefined
+			? change
+			: {
+					...change,
+					meta: { ...change.meta, keptKey: { name, table: kept.get(name) } },
+				};
+	});
 }
 
 export interface PartialIndexNameOccupant {
