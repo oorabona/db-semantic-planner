@@ -2,6 +2,7 @@ import type {
 	ColumnIR,
 	CompiledQuery,
 	ModelIR,
+	NqlBindingRelationFilterMetadata,
 	OutputDescriptor,
 	OutputValueShape,
 	PlanReport,
@@ -69,6 +70,8 @@ export type ProjectionEnvelope<T = unknown> = {
 	readonly resultProjection?: ResultProjection;
 	/** Completed local CTE projections retained only inside the adapter compiler. */
 	readonly localCteProjections?: ReadonlyMap<string, ProjectionEnvelope>;
+	/** The relations that an NQL binding keeps, for the reads of its rows. */
+	readonly bindingRelations?: NqlBindingRelationFilterMetadata;
 	/** Explicit names available before a forward producer is emitted. */
 	readonly pendingOutputNames?: ReadonlySet<string>;
 	/** A recursive source lacks a completed issuing target record at this boundary. */

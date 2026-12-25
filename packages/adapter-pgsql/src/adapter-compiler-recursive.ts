@@ -1,7 +1,9 @@
 import {
 	assertRecursiveEmitNotSet,
+	createBindingIncludeDecisions,
 	getRelationalReadPlan,
 	getRelationalReadPolicy,
+	observeIncludeDecisions,
 	planInScope,
 	resolveReportIncludes,
 } from '@dbsp/core/internal';
@@ -25,7 +27,9 @@ import type {
 	CompiledQuery,
 	CompileOptions,
 	CteQueryIntent,
+	DialectCapabilities,
 	ModelIR,
+	NqlBindingRelationFilterMetadata,
 	OutputDescriptor,
 	PlanReport,
 	QueryIntent,
@@ -183,20 +187,46 @@ function getRegisteredProjection(
 	return registry.get(name);
 }
 
+/** What the binding that a query reads keeps of its table's relations. */
+export function bindingOf(query: QueryIntent, deps: AdapterCompilerDeps) {
+	return {
+		relations: deps.relationTargetProjections?.get(query.from)
+			?.bindingRelations,
+		dialectCapabilities: deps.dialectCapabilities,
+	};
+}
+
+/** The plan of a query over a name of the statement: a binding or a WITH. */
 export function createPlanReportForQuery(
 	query: QueryIntent,
 	model: ModelIR | undefined,
 	defaultFilters?: CompileOptions['defaultFilters'],
 	classifySource?: (name: string) => 'local' | 'declared',
+	binding?: {
+		readonly relations: NqlBindingRelationFilterMetadata | undefined;
+		readonly dialectCapabilities: DialectCapabilities | undefined;
+	},
 ): PlanReport {
-	const resolution = resolveReportIncludes(query, [], model, {
+	// Only a binding keeps relations; another local name has none to include.
+	const relations = binding?.relations;
+	const decisions =
+		model && relations
+			? createBindingIncludeDecisions(
+					query,
+					relations,
+					model,
+					binding.dialectCapabilities,
+				)
+			: [];
+	const resolution = resolveReportIncludes(query, decisions, model, {
 		...(defaultFilters && { defaultFilters }),
 		skipRootDefaultFilter: true,
+		...(relations && { rootIsBinding: true }),
 		classifySource,
 	});
 	return markPlannedReport({
 		rootTable: query.from,
-		decisions: [],
+		decisions: observeIncludeDecisions(decisions),
 		warnings: [],
 		ctes: [],
 		intent: query,
@@ -272,6 +302,7 @@ export function createPlanReportForCteQuery(
 			deps.model,
 			issued.filters,
 			classifySource,
+			bindingOf(query, deps),
 		);
 	}
 	return planInScope(

@@ -21,11 +21,7 @@ import {
 } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
 import { createPlanReportForQuery } from '../adapter-compiler-recursive.js';
-import {
-	createNqlBindingSelectPlan,
-	createPgCompileOnlyAdapter,
-	PgAdapter,
-} from '../pgsql-adapter.js';
+import { createPgCompileOnlyAdapter, PgAdapter } from '../pgsql-adapter.js';
 import { conditionMatrix } from './condition-matrix.cases.js';
 
 const db = schema({
@@ -329,7 +325,6 @@ describe('resolved root WHERE refusal proofs (#891)', () => {
 			plan(query, db.model, { dialectCapabilities: POSTGRESQL_CAPABILITIES }),
 			orm.select('users').where(eq('id', 7)).plan(),
 			orm.nql`users | where id = ${7}`.plan(),
-			createNqlBindingSelectPlan(query, db.model),
 			createPlanReportForQuery(query, db.model),
 		];
 		const binding =

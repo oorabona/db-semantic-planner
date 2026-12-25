@@ -90,7 +90,11 @@ export {
 	readMutationCell,
 	requiresScalarDocumentTransport,
 } from './dx/mutation-capture.js';
-export { compileNqlRead, createBindingFinalPlan } from './dx/nql.js';
+export {
+	compileNqlRead,
+	createBindingFinalPlan,
+	createBindingIncludeDecisions,
+} from './dx/nql.js';
 export { type RefDefinition, validateSchemaIndexOptions } from './dx/schema.js';
 export { copyDeclaredExtensions } from './extension-declaration.js';
 export {
