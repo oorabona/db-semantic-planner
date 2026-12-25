@@ -2,6 +2,7 @@ import nodeConsole from 'node:console';
 import { renderToString } from 'ink';
 import { createElement } from 'react';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { config } from '../config.js';
 import type { ExecutionResult } from './db-connection.js';
 import { ExecutionResultDisplay } from './result-formatter.js';
 
@@ -65,6 +66,18 @@ describe('ExecutionResultDisplay', () => {
 		});
 		expect(table).toContain('n\\u009b8m');
 		expect(table).toContain('v\\u001b[8m');
+		// A table that cuts its lines would leave the carriage return alone.
+		vi.spyOn(config, 'getTable').mockReturnValueOnce({
+			...config.getTable(),
+			overflow: 'truncate',
+		});
+		const lines = display({
+			rows: [{ 'c\r\nd': 'a\r\nb' }, { 'c\r\nd': 'a wide value' }],
+			columns: ['c\r\nd'],
+			rowCount: 2,
+		});
+		expect(lines).toContain('a b');
+		expect(lines).not.toContain('\r');
 		expect(display({ error: 'e\u001b[8m\u0007' })).toContain(
 			'e\\u001b[8m\\u0007',
 		);

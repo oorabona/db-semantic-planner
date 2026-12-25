@@ -248,10 +248,10 @@ to read them all.
 `dbsp repl` applies none of the schema's default filters, with or without `--db`. A query that it runs can return rows that `orm.nql` would hide.
 
 On a terminal, a control character in a value, a name or an error of the database has the form
-`\u001b`. Tabs and line ends stay. SQL shown on a terminal has the same form: use a file or a pipe to
-get SQL to run. The reports of `--input` and the other commands do not change the characters that they
-write to a file or a pipe in this way. The interactive session always uses this form, and a narrow
-table can cut it in two.
+`\u001b`. Tabs and line ends stay. SQL shown on a terminal has the same form: do not copy SQL with such
+a character from there. The reports of `--input` and the other commands do not change the characters
+that they write to a file or a pipe in this way. The interactive session always uses this form, except
+in the line that you type, and a narrow table can cut it in two.
 
 ## `.dump` and `.load` do not copy a table
 

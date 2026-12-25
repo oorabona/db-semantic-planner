@@ -735,9 +735,9 @@ export default schema({
 		expect(piped.stdout).toContain('refused\u001b[2J\n');
 
 		const verify = ['verify', '--db', databaseUrl, '--schema-name', schema];
-		expect(execute(directory, verify, undefined, ['stdout']).stdout).toContain(
-			'Drop table "t\\u001b[2J"\n',
-		);
+		const drift = execute(directory, verify, undefined, ['stdout']).stdout;
+		expect(drift).toContain('Drop table "t\\u001b[2J"\n');
+		expect(drift).not.toContain('\u001b');
 		expect(execute(directory, verify, undefined, ['stderr']).stdout).toContain(
 			'Drop table "t\u001b[2J"\n',
 		);

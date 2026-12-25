@@ -28,6 +28,10 @@ function formatValue(value: unknown): string {
 	return String(value);
 }
 
+/** Text of a table cell. A table that cuts its lines turns `\n` into a space, and would leave `\r` alone. */
+const cellText = (text: string): string =>
+	terminalText(text).replaceAll('\r\n', '\n');
+
 /** Text for a database error, which can come without a message. */
 export function describeError(error: string): string {
 	return error || 'PostgreSQL gave no message';
@@ -99,14 +103,14 @@ export function ExecutionResultDisplay({
 	// Format data for @oclif/table
 	const formattedData = rows.map((row) =>
 		Object.fromEntries(
-			columns.map((_, i) => [`column${i}`, terminalText(formatValue(row[i]))]),
+			columns.map((_, i) => [`column${i}`, cellText(formatValue(row[i]))]),
 		),
 	);
 
 	// Build column config with configured overflow
 	const columnConfig = columns.map((name, i) => ({
 		key: `column${i}`,
-		name: terminalText(name),
+		name: cellText(name),
 		overflow: tableConfig.overflow,
 	}));
 
