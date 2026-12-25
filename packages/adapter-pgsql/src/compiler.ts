@@ -3799,6 +3799,48 @@ export class PlanCompiler {
 		}
 	}
 
+	/**
+	 * A relation of a binding is read through the binding's column that keys
+	 * it. Under a group by, PostgreSQL refuses that column unless it is
+	 * grouped, and a binding has no key that decides it; the reader did not
+	 * write it, so the refusal names it (#2178).
+	 */
+	private refuseUngroupedBindingRelations(
+		plan: SimplifiedPlanReport,
+		decisions: readonly PlanDecision[],
+		groupBy: readonly Node[],
+	): void {
+		if (groupBy.length === 0 || !this.isNqlBindingRoot(plan)) return;
+		for (const decision of decisions) {
+			let relation: string | undefined;
+			let columns: readonly string[] = [];
+			if (decision.type === 'selectRelationColumn') {
+				const trusted = getTrustedNqlRelationFilterFields(decision);
+				if (trusted?.selectedColumn === undefined) continue;
+				relation = Array.isArray(trusted.relation)
+					? trusted.relation[0]
+					: (trusted.relation as string);
+				columns = trusted.sourceColumn;
+			} else if (
+				decision.type === 'includeStrategy' &&
+				decision.choice !== 'join' &&
+				decision.sourceTable === plan.rootTable
+			) {
+				// A join reads the key in its ON clause, not in a subquery.
+				relation = decision.relationName;
+				const key = decision.sourceColumn ?? [];
+				columns = typeof key === 'string' ? [key] : key;
+			} else continue;
+			for (const column of columns) {
+				const read = this.compileFieldRef(column, plan.rootTable);
+				if (groupBy.some((group) => sameColumn(group, read))) continue;
+				throw new Error(
+					`'${relation}' of the binding '${plan.rootTable}' is read by '${column}', which is not in the group by. Add ${column} to the group by.`,
+				);
+			}
+		}
+	}
+
 	private compileSelect(plan: SimplifiedPlanReport): Node {
 		const decisions = mergeDuplicateJoinIncludeDecisions(
 			plan.decisions,
@@ -3949,6 +3991,7 @@ export class PlanCompiler {
 		}
 
 		flushRootWhere();
+		this.refuseUngroupedBindingRelations(plan, decisions, groupBy);
 		if (distinct === true) this.compareRelatedLists(targetList);
 
 		const having = plan.rawHaving

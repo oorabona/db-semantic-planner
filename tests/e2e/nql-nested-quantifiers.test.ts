@@ -280,6 +280,52 @@ const CASES: readonly Case[] = [
 			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
 	},
 	{
+		label:
+			'R-G1 grouped binding, relation column keyed by an ungrouped column (#2178)',
+		nql: 'posts | select id, writer_id | bind p\np | group by id | select id, count(*) as n, author.name',
+		refused:
+			"'author' of the binding 'p' is read by 'writer_id', which is not in the group by. Add writer_id to the group by.",
+	},
+	{
+		label:
+			'R-G2 grouped binding, relation include keyed by an ungrouped column (#2178)',
+		nql: 'posts | select id, writer_id | bind p\np | group by id | select id, count(*) as n, author.*',
+		refused:
+			"'author' of the binding 'p' is read by 'writer_id', which is not in the group by. Add writer_id to the group by.",
+	},
+	{
+		label:
+			'R-G3 grouped binding after a with, relation keyed by an ungrouped column (#2178)',
+		nql: 'posts | select id, writer_id | bind p\nwith kept as (users | select id) p | group by id | select id, count(*) as n, author.name',
+		refused:
+			"'author' of the binding 'p' is read by 'writer_id', which is not in the group by. Add writer_id to the group by.",
+	},
+	{
+		label: 'R-G4 grouped binding, relation keyed by a grouped column (#2178)',
+		nql: 'posts | select id, writer_id | bind p\np | group by writer_id | select writer_id, count(*) as n, author.name | order by writer_id',
+		sql: `WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.writer_id, count(*) AS n, (SELECT rc_0.name FROM nql_nested_quantifiers_e2e.users AS rc_0 WHERE rc_0.id = p.writer_id) AS "author.name" FROM p GROUP BY p.writer_id ORDER BY p.writer_id ASC`,
+		params: [],
+		rows: [
+			{ writer_id: 2, n: 1n, 'author.name': 'u2' },
+			{ writer_id: 3, n: 1n, 'author.name': 'u3' },
+		],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label:
+			'R-G5 grouped binding, relation include with its key grouped (#2178)',
+		nql: 'posts | select id, writer_id | bind p\np | group by id, writer_id | select id, count(*) as n, author.* | order by id',
+		sql: `WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id, count(*) AS n, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'writer_id', __t__.writer_id) ORDER BY __t__.id ASC NULLS LAST) FROM nql_nested_quantifiers_e2e.users AS __t__ WHERE __t__.id = p.writer_id), '[]'::json) AS author_json FROM p GROUP BY p.id, p.writer_id ORDER BY p.id ASC`,
+		params: [],
+		rows: [
+			{ id: 10, n: 1n, author: { id: 2, name: 'u2', writer_id: 1 } },
+			{ id: 11, n: 1n, author: { id: 3, name: 'u3', writer_id: null } },
+		],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
 		label: 'R-B3 binding, one level',
 		nql: 'posts | select id, writer_id | bind p\np | where some(author, id = 2) | select id',
 		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND users_exists_0.id = $1)',
