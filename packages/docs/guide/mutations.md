@@ -612,7 +612,7 @@ The basic upsert patterns above cover most use cases. The following patterns han
 
 #### Selecting a specific constraint
 
-When a table has multiple unique constraints, specify which one governs conflict detection. Use `.onConflictConstraint(name)` to target a constraint declared on the target table instead of listing columns. The declared constraint is resolved to its physical database name; a name absent from that table's model declaration is rejected rather than passed through as a catalog constraint.
+When a table has multiple unique constraints, specify which one governs conflict detection. Use `.onConflictConstraint(name)` to target a constraint declared on the target table instead of listing columns. The declared constraint is resolved to its physical database name; any other name is rejected rather than passed through as a catalog constraint, except `pk_<table>`. For the primary key, use the [name that the schema declares](/guide/schema#primary-key-its-order-its-name-or-none). `pk_<table>`, with the name of the table in the schema, is also accepted when no constraint is declared under that name: it stands for the name that dbsp computes for the key of that table, and the database must have a constraint with the computed name.
 
 ```typescript
 // doctest: skip — constraint names are DB-specific

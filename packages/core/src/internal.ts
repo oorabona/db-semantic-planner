@@ -77,12 +77,12 @@ export {
 } from './dx/index.js';
 export {
 	casingChanges,
+	exportedPrimaryKey,
 	introspectionWarnings,
 	type NotExpressed,
 	notExpressedMessage,
 	schemaName,
 	type TranslatedSchema,
-	translatedPrimaryKey,
 	translateIntrospectedModel,
 	withoutTemporalForeignKeys,
 } from './dx/introspected-schema.js';

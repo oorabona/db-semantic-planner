@@ -3044,7 +3044,8 @@ function compileMatchInput(
 			const physicalTable =
 				deps.declaredNames?.physicalModel.model.getTable(tableName);
 			if (
-				constraint === physicalTable?.primaryKeyName ||
+				('constraint' in target &&
+					deps.declaredNames?.isPrimaryKey(table, target.constraint)) ||
 				constraint ===
 					physicalTable?.columns.find(
 						(column) => column.name === columnName(key.name),
