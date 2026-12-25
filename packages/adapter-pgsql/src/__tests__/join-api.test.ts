@@ -687,3 +687,147 @@ describe('a typed ref of a relation in ORDER BY, GROUP BY and DISTINCT ON (#1939
 		);
 	});
 });
+
+describe('a relation that has the SQL name of the root, in ORDER BY, GROUP BY and DISTINCT ON', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	// The root `userProfiles` is `user_profiles` in SQL, like its relation to people.
+	const build = (root: { score?: 'integer' }) =>
+		createOrm({
+			schema: schema({
+				people: { id, score: 'integer' },
+				userProfiles: {
+					id,
+					...root,
+					personId: ref('people', { as: 'user_profiles' }),
+				},
+				notes: { id, profileId: ref('userProfiles', { as: 'profile' }) },
+			}),
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+		});
+	const from =
+		'FROM user_profiles JOIN people AS p ON user_profiles.person_id = p.id';
+	const unseen = (name: string, ranges: string) =>
+		new Error(
+			`Qualifier '${name}' is not visible in this query. The query reads ${ranges}.`,
+		);
+
+	it.each([
+		['has the column too', { score: 'integer' }],
+		['does not have the column', {}],
+	] as const)('reads the relation when the root %s', (_, root) => {
+		const orm = build(root);
+		const read = () =>
+			orm
+				.select('userProfiles')
+				.columns(['id'])
+				.join('user_profiles', { as: 'p' });
+		for (const name of [
+			'user_profiles.score',
+			orm.tables.userProfiles.user_profiles.score,
+		] as const) {
+			expect(
+				read()
+					.orderBy(name as 'user_profiles.score')
+					.dump().sql,
+			).toBe(`SELECT user_profiles.id ${from} ORDER BY p.score ASC`);
+			expect(read().distinctOn(name).dump().sql).toBe(
+				`SELECT DISTINCT ON (p.score) user_profiles.id ${from}`,
+			);
+			expect(
+				orm
+					.select('userProfiles')
+					.columns([count('id').as('n')])
+					.join('user_profiles', { as: 'p' })
+					.groupBy([name])
+					.dump().sql,
+			).toBe(`SELECT count(user_profiles.id) AS n ${from} GROUP BY p.score`);
+		}
+	});
+
+	it('is refused when nothing joins the relation, and the name of the root still reads it', () => {
+		const read = () =>
+			build({ score: 'integer' }).select('userProfiles').columns(['id']);
+		const refusal = unseen('user_profiles', "'userProfiles'");
+		expect(() => read().orderBy('user_profiles.score').dump()).toThrow(refusal);
+		expect(() => read().distinctOn('user_profiles.score').dump()).toThrow(
+			refusal,
+		);
+		expect(() =>
+			build({ score: 'integer' })
+				.select('userProfiles')
+				.columns([count('id').as('n')])
+				.groupBy(['user_profiles.score'])
+				.dump(),
+		).toThrow(refusal);
+		expect(read().orderBy('userProfiles.score').dump().sql).toBe(
+			'SELECT user_profiles.id FROM user_profiles ORDER BY user_profiles.score ASC',
+		);
+	});
+
+	// The query reads the table user_profiles as `profile`: the only range that the
+	// name can mean is the include of the relation `user_profiles`, so its alias,
+	// `user_profiles_1`, is the right one.
+	it('reads the include of that relation, joined deeper in the query', () => {
+		const read = () =>
+			build({})
+				.select('notes')
+				.columns(['id'])
+				.include('profile.user_profiles', { join: 'left' });
+		const included =
+			'notes.id, profile.id AS "profile.id", profile.person_id AS "profile.personId", profile.id AS __dbsp_presence_profile, user_profiles_1.id AS "profile.user_profiles.id", user_profiles_1.score AS "profile.user_profiles.score", user_profiles_1.id AS "__dbsp_presence_profile.user_profiles" FROM notes LEFT JOIN user_profiles AS profile ON notes.profile_id = profile.id LEFT JOIN people AS user_profiles_1 ON profile.person_id = user_profiles_1.id';
+		expect(read().orderBy('user_profiles.score').dump().sql).toBe(
+			`SELECT ${included} ORDER BY user_profiles_1.score ASC`,
+		);
+		expect(read().distinctOn('user_profiles.score').dump().sql).toBe(
+			`SELECT DISTINCT ON (user_profiles_1.score) ${included}`,
+		);
+	});
+
+	it('does not read a nested query by the alias that the compiler gives its table', () => {
+		const orm = createOrm({
+			schema: schema({
+				people: { id, score: 'integer' },
+				users: {
+					id,
+					score: 'integer',
+					personId: ref('people', { as: 'users_1' }),
+				},
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const nested = (name: any) =>
+			orm
+				.select('users')
+				.columns(['id'])
+				.where(
+					eq(
+						'score',
+						orm
+							.select('users')
+							.columns(['score'])
+							.orderBy(name)
+							.limit(1) as any,
+					),
+				)
+				.dump();
+		expect(() => nested(orm.tables.users.users_1.score)).toThrow(
+			unseen('users_1', "'users'"),
+		);
+		expect(nested('users.score').sql).toBe(
+			'SELECT users.id FROM users WHERE users.score = (SELECT users_1.score FROM users AS users_1 ORDER BY users_1.score ASC LIMIT 1)',
+		);
+	});
+
+	it('expressions keep the name of the root', () => {
+		const read = () =>
+			build({ score: 'integer' })
+				.select('userProfiles')
+				.join('user_profiles', { as: 'p' });
+		expect(
+			read().columns(['id']).orderBy(exprRef('user_profiles.score')).dump().sql,
+		).toBe(`SELECT user_profiles.id ${from} ORDER BY user_profiles.score ASC`);
+		expect(read().max('user_profiles.score', 'x').dump().sql).toBe(
+			`SELECT max(user_profiles.score) AS x ${from}`,
+		);
+	});
+});
