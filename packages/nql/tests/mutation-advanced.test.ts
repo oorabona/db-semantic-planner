@@ -646,8 +646,18 @@ describe('F16: Mutation bind with RETURNING', () => {
 		],
 		[
 			'a query that a body of the with clause reads',
-			'users | where id = 1 | select id | bind logs\nwith a as (users | where id in (logs | select id) | select id), logs as (users | select name) a | select id',
+			'users | select id | bind others\nusers | where id = 1 | select id | bind logs\nwith a as (users | where id in (logs | select id) | select id), logs as (users | select name) a | select id',
+			"NQL name 'logs' is used by the bind of statement 2 and by the with clause of statement 3. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.",
+		],
+		[
+			'a query that nothing reads',
+			'users | select id | bind logs\nwith logs as (users | select name) logs | select name',
 			"NQL name 'logs' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.",
+		],
+		[
+			'a bound write, when nothing reads either name',
+			'update users set active = false where id = 1 | select id | bind changed\nwith changed as (users | select id) users | select id',
+			"NQL name 'changed' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.",
 		],
 	])(
 		'refuses a with clause that takes the name of %s (#2096)',
@@ -658,6 +668,15 @@ describe('F16: Mutation bind with RETURNING', () => {
 			});
 		},
 	);
+
+	it('accepts a with clause whose name differs from a bind by its case only', () => {
+		expect(
+			compile(
+				'users | select id | bind activeUsers\nwith activeusers as (users | select name) activeusers | select name',
+				null,
+			),
+		).toMatchObject({ success: true });
+	});
 
 	it('F16g: mixed query bind + mutation bind can reference mutation binding', () => {
 		const result = compileNql(
@@ -743,6 +762,18 @@ describe('F17: read binding references across mutations', () => {
 			'sums',
 			'aliased/computed/aggregate columns',
 			'users | select sum(id) as total | bind sums\nupdate users set active = false where id = 1 | select id | bind changed\nusers | where id in (sums) | select id',
+		],
+		[
+			'sum aggregate column read by a with body',
+			'sums',
+			'aliased/computed/aggregate columns',
+			'users | select sum(id) as total | bind sums\nupdate users set active = false where id = 1 | select id | bind changed\nwith a as (users | where id in (sums) | select id) a | select id',
+		],
+		[
+			'sum aggregate column read by the query after a with clause',
+			'sums',
+			'aliased/computed/aggregate columns',
+			'users | select sum(id) as total | bind sums\nupdate users set active = false where id = 1 | select id | bind changed\nwith a as (users | select id) users | where id in (sums) | select id',
 		],
 	])(
 		'rejects unsupported read-binding snapshot shape: %s (#186)',

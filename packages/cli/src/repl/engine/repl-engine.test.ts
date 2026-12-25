@@ -189,6 +189,16 @@ describe('ReplEngine', () => {
 			const readSql = 'SELECT source_rows.id FROM source_rows';
 			const shadowedWrite =
 				'insert into target_rows from source_rows | select id | bind copied\nwith copied as (source_rows | select id) copied | select id';
+			const renamedWrite =
+				'insert into target_rows from source_rows | select id | bind copied\nwith kept as (copied | select id) kept | select id';
+			const renamedWriteSql =
+				'WITH copied AS (INSERT INTO target_rows (id) SELECT id AS id FROM source_rows RETURNING target_rows.id AS id), kept AS (SELECT copied.id FROM copied) SELECT kept.id FROM kept';
+			const withRead =
+				'with kept as (source_rows | select id) kept | select id';
+			const withReadSql =
+				'WITH kept AS (SELECT source_rows.id FROM source_rows) SELECT kept.id FROM kept';
+			const nameError =
+				"NQL name 'copied' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.";
 			const explainedWriteSql = `EXPLAIN ${writeSql}`;
 			const commentBang = `${write} # confirm later!`;
 
@@ -201,6 +211,9 @@ describe('ReplEngine', () => {
 						`${write}!`,
 						read,
 						shadowedWrite,
+						renamedWrite,
+						`${renamedWrite}!`,
+						withRead,
 						'.explain on',
 						`${write}!`,
 					],
@@ -213,10 +226,16 @@ describe('ReplEngine', () => {
 					{ success: true, type: 'query', sql: readSql, dbSuccess: true },
 					{
 						success: false,
-						error: expect.stringContaining(
-							"NQL name 'copied' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.",
-						),
+						error: expect.stringContaining(nameError),
 					},
+					{ success: true, type: 'mutation', sql: renamedWriteSql },
+					{
+						success: true,
+						type: 'mutation',
+						sql: renamedWriteSql,
+						dbSuccess: true,
+					},
+					{ success: true, type: 'query', sql: withReadSql, dbSuccess: true },
 					{ success: true, type: 'command' },
 					{
 						success: true,
@@ -228,6 +247,8 @@ describe('ReplEngine', () => {
 				expect.soft(executeRaw.mock.calls).toStrictEqual([
 					[writeSql, []],
 					[readSql, []],
+					[renamedWriteSql, []],
+					[withReadSql, []],
 					[explainedWriteSql, []],
 				]);
 				executeRaw.mockClear();
@@ -323,7 +344,21 @@ describe('ReplEngine', () => {
 					expect.soft(executeRaw).not.toHaveBeenCalled();
 					await engine.submit(`${write}!`);
 					await engine.submit(read);
+					events.length = 0;
 					await engine.submit(shadowedWrite);
+					expect(events).toContainEqual(
+						expect.objectContaining({
+							type: 'query-result',
+							result: expect.objectContaining({
+								error: expect.stringContaining(nameError),
+							}),
+						}),
+					);
+					const sent = executeRaw.mock.calls.length;
+					await engine.submit(renamedWrite);
+					expect.soft(executeRaw).toHaveBeenCalledTimes(sent);
+					await engine.submit(`${renamedWrite}!`);
+					await engine.submit(withRead);
 					await engine.submit('.explain on');
 					await engine.submit(`${write}!`);
 				} finally {
@@ -332,6 +367,8 @@ describe('ReplEngine', () => {
 				expect(executeRaw.mock.calls).toStrictEqual([
 					[writeSql, []],
 					[readSql, []],
+					[renamedWriteSql, []],
+					[withReadSql, []],
 					[explainedWriteSql, []],
 				]);
 			}

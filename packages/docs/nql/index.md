@@ -1398,7 +1398,7 @@ recent_users | select username, createdAt
 
 - CTE names are reserved: they act as table references in the outer query
 - Duplicate CTE names are a semantic error
-- A CTE cannot take the name of an earlier `bind` of the same program. Rename one of the two. This program is refused, because `src` names two queries:
+- A CTE cannot take the name of an earlier `bind` of the same program. Rename one of the two. With two tables `products` and `archive` that both have `id` and `price`, this program is refused, because `src` names two queries:
 
   ```text
   products | where price > 9 | select id, price | bind src

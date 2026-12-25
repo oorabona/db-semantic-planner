@@ -732,6 +732,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'items | select id | bind e\nwith local as (archivedItems | select id) local | select id',
 		);
 		if (cteQuery === undefined) throw new Error('expected a WITH query');
+		expect([...(bundle.bindings?.keys() ?? [])]).toEqual(['e']);
 
 		const { error, sql } = tryCompileNqlBundle({
 			...bundle,
