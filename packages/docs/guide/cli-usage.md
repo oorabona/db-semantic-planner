@@ -107,8 +107,11 @@ stops there, and the changes already made stay. Do not attach partitions while `
 that is attached after that last read goes with the table.
 
 A column removed from a table also goes from its partitions. `apply` refuses the removal, and
-names the object, when a partition has its own index or constraint on that column, or when a view
-reads it from the partition. Remove that object first.
+names the object, when a partition has on that column its own index, its own constraint other than
+`NOT NULL`, or a generated column, or when a view reads the column by its name from the partition.
+Remove that object first. `apply` also refuses when the column is in the partition key of a
+partition. It reads these objects just before it removes the column: one that is added after that
+goes with the column.
 
 By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
 gives `user_name` back. Some database names do not come back: `"userName"` also

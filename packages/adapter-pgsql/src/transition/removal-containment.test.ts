@@ -705,7 +705,10 @@ describe('removal effects closure', () => {
 			const closure = await readPgRemovalEffectsClosure({
 				executor: {
 					query: async (sql, params) => {
-						if (sql.includes('indisreplident')) {
+						if (
+							sql.includes('indisreplident') ||
+							sql.includes('pg_describe_object')
+						) {
 							reaches.push(params);
 							return { rows: [] };
 						}
@@ -733,7 +736,13 @@ describe('removal effects closure', () => {
 				kind === 'column' ? columnRoot.name : null,
 				kind === 'column',
 			]);
-			expect(reaches).toEqual(kind === 'constraint' ? [['43']] : []);
+			expect(reaches).toEqual(
+				kind === 'constraint'
+					? [['43']]
+					: kind === 'column'
+						? [['43', 'column_root']]
+						: [],
+			);
 			expect(closure.kind).toBe('all-contained-or-managed');
 		});
 });

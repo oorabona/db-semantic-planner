@@ -697,10 +697,12 @@ async function constraintRemovalReach(
 }
 
 /**
- * What the removal of a column takes away from the partitions and the other
- * tables that inherit it, in any schema, or what blocks it there. The
- * dependencies below are read from the column of the parent only. The copies of
- * an object of the parent, the default and the NOT NULL go with the column.
+ * What the removal of a column takes away from the partitions of its table, in
+ * any schema, or what blocks it there: an object, a generated column or the key
+ * of a partition that has partitions. The dependencies below are read from the
+ * column of the parent only. The copies of an object of the parent, the default
+ * and the NOT NULL go with the column. A partition has one parent, so it always
+ * loses the column; a table that inherits it in another way can keep it.
  */
 async function columnRemovalReach(
 	executor: Queryable,
@@ -708,19 +710,24 @@ async function columnRemovalReach(
 	column: string,
 ): Promise<string | undefined> {
 	const { rows } = await executor.query(
-		`WITH RECURSIVE heir(oid) AS (SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = $1::pg_catalog.oid UNION SELECT link.inhrelid FROM pg_catalog.pg_inherits link JOIN heir ON link.inhparent = heir.oid) ` +
-			`SELECT namespace.nspname::text AS schema, relation.relname::text AS name, pg_catalog.pg_describe_object(dependency.classid, dependency.objid, dependency.objsubid) AS dependent ` +
-			`FROM heir JOIN pg_catalog.pg_class relation ON relation.oid = heir.oid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace ` +
-			`JOIN pg_catalog.pg_attribute attribute ON attribute.attrelid = heir.oid AND attribute.attname = $2::pg_catalog.text AND NOT attribute.attisdropped AND NOT attribute.attislocal ` +
-			`JOIN pg_catalog.pg_depend dependency ON dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dependency.refobjid = heir.oid AND dependency.refobjsubid = attribute.attnum ` +
+		`WITH RECURSIVE member(oid) AS (SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = $1::pg_catalog.oid UNION SELECT link.inhrelid FROM pg_catalog.pg_inherits link JOIN member ON link.inhparent = member.oid), ` +
+			`lost AS (SELECT relation.oid, attribute.attnum, namespace.nspname::text AS schema, relation.relname::text AS name FROM member JOIN pg_catalog.pg_class relation ON relation.oid = member.oid AND relation.relispartition JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace JOIN pg_catalog.pg_attribute attribute ON attribute.attrelid = relation.oid AND attribute.attname = $2::pg_catalog.text AND NOT attribute.attisdropped) ` +
+			// PostgreSQL records the key of a partitioned table as a dependency of the column on its own table.
+			`SELECT lost.schema, lost.name, NULL::text AS dependent FROM lost JOIN pg_catalog.pg_depend key ON key.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND key.objid = lost.oid AND key.objsubid = lost.attnum AND key.refclassid = key.classid AND key.refobjid = lost.oid AND key.refobjsubid = 0 AND key.deptype = 'i' ` +
+			`UNION ALL SELECT lost.schema, lost.name, pg_catalog.pg_describe_object(dependency.classid, dependency.objid, dependency.objsubid) FROM lost ` +
+			`JOIN pg_catalog.pg_depend dependency ON dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dependency.refobjid = lost.oid AND dependency.refobjsubid = lost.attnum ` +
+			`LEFT JOIN pg_catalog.pg_attrdef own_default ON dependency.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND own_default.oid = dependency.objid AND own_default.adnum = lost.attnum ` +
 			`LEFT JOIN pg_catalog.pg_class index_copy ON dependency.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND index_copy.oid = dependency.objid AND index_copy.relispartition ` +
 			`LEFT JOIN pg_catalog.pg_constraint part ON dependency.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass AND part.oid = dependency.objid AND (part.contype = 'n' OR part.conparentid <> 0 OR NOT part.conislocal) ` +
-			`WHERE dependency.classid <> 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND index_copy.oid IS NULL AND part.oid IS NULL ORDER BY schema, name, dependent LIMIT 1`,
+			`WHERE own_default.oid IS NULL AND index_copy.oid IS NULL AND part.oid IS NULL ORDER BY schema, name, dependent LIMIT 1`,
 		[oid, column],
 	);
 	const row = rows[0];
 	if (row === undefined) return undefined;
-	return `the column is also removed from ${qualifiedName(row.schema, row.name)}, where it has an object of its own: ${String(row.dependent)}; remove that object first`;
+	const partition = qualifiedName(row.schema, row.name);
+	return row.dependent === null
+		? `the column is in the partition key of ${partition}, so PostgreSQL cannot remove it`
+		: `the column is also removed from ${partition}, where it has an object of its own: ${String(row.dependent)}; remove that object first`;
 }
 
 async function readManagementOwnership(
