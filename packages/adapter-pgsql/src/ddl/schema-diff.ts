@@ -30,13 +30,11 @@ import type { PartitionIR, TableCatalogIR } from '@dbsp/types/internal';
 import { assertNoCheckConstraintNameCollisions } from '../check-constraint-name.js';
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
-	columnDbTypeSchemaIdentity,
 	columnDbTypesDiffer,
 	dbTypesEqual,
 	emitsLiveBuiltInType,
 	enumReferenceKind,
 	renderColumnDbType,
-	stripDbTypeSchema,
 } from '../db-type.js';
 import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
 import {
