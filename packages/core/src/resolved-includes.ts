@@ -634,15 +634,16 @@ export function resolveReportIncludes(
 							: 'Subquery in JOIN ON condition is not supported.',
 						firstJoinByQualifier,
 						intentIndex,
-						joinedSoFar: new RelationRanges(
-							rootRange,
-							[],
-							followedByJoins(joinsSoFar),
-							joinsSoFar
-								.filter((joined) => joined.kind === 'table')
-								.map((joined) => joined.range),
-							targetOf,
-						),
+						joinedSoFar: () =>
+							new RelationRanges(
+								rootRange,
+								[],
+								followedByJoins(joinsSoFar),
+								joinsSoFar
+									.filter((joined) => joined.kind === 'table')
+									.map((joined) => joined.range),
+								targetOf,
+							),
 					},
 				);
 				const resolvedJoin: ResolvedJoin = {

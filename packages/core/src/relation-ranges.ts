@@ -241,21 +241,21 @@ export class RelationRanges {
 			starts.flatMap(({ id }) => joined.get(id)?.relations.get(relation) ?? []);
 		const joins = following(this.joined);
 		const target = this.targetOf(table, relation);
-		// The caller gave a join with a written `on` the name of the relation.
+		const followed = anyAlias ? [...following(this.included), ...joins] : joins;
 		const named =
-			joins.find(({ alias }) => alias === relation) ??
-			this.written.find(
-				(range) =>
-					range.alias === relation &&
-					range.table === target &&
-					range.source === 'declared',
-			);
+			followed.find(({ alias }) => alias === relation) ??
+			// No join follows the relation: the caller gave its name to a join with
+			// a written `on`.
+			(followed.length === 0
+				? this.written.find(
+						(range) =>
+							range.alias === relation &&
+							range.table === target &&
+							range.source === 'declared',
+					)
+				: undefined);
 		if (named) return named;
-		const ranges = anyAlias
-			? [...following(this.included), ...joins]
-			: relation === target
-				? joins
-				: [];
+		const ranges = anyAlias || relation === target ? followed : [];
 		if (ranges.length > 1)
 			throw new Error(
 				ambiguousQualifierMessage(

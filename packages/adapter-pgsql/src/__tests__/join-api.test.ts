@@ -1118,24 +1118,64 @@ describe.each(['author', 'people'] as const)(
 		it('starts at a range of its own table, never at another root', () => {
 			const post = 'JOIN posts AS post ON notes."postId" = post.id';
 			const own = `JOIN ${table} AS author ON notes."authorId" = author.id`;
-			const unread = new Error(
-				"ColumnRef 'author.name' starts at table 'posts', which no query in scope reads.",
-			);
+			const unread = (ranges: string) =>
+				new Error(
+					`ColumnRef 'author.name' starts at table 'posts', which no query in scope reads. The query reads ${ranges}.`,
+				);
 			expect(compile(onNotes().join('post').where(isAnn))).toBe(
 				`SELECT notes.id FROM notes ${post} WHERE ${tested(1, 'post')}`,
 			);
 			expect(compile(onNotes().join('author').join('post').where(isAnn))).toBe(
 				`SELECT notes.id FROM notes ${own} ${post} WHERE ${tested(2, 'post')}`,
 			);
-			expect(() => onNotes().where(isAnn).dump()).toThrow(unread);
+			expect(() => onNotes().where(isAnn).dump()).toThrow(unread("'notes'"));
 			expect(() => onNotes().join('author').where(isAnn).dump()).toThrow(
-				unread,
+				unread("'author', 'notes'"),
+			);
+		});
+
+		it('reads the join of its relation, not a hand-written one of its name', () => {
+			const read = () =>
+				onNotes()
+					.join('post.author')
+					.join(table, {
+						as: 'author',
+						on: eq('notes.id', exprRef('author.id')),
+					});
+			const from = `FROM notes JOIN posts AS post ON notes."postId" = post.id JOIN ${table} AS post_author ON post."authorId" = post_author.id JOIN ${table} AS author ON notes.id = author.id`;
+			expect(compile(read().where(isAnn))).toBe(
+				`SELECT notes.id ${from} WHERE ${table === 'author' ? 'post_author.name = $1' : tested(3, 'post')}`,
+			);
+			expect(
+				compile(
+					read().columns([
+						caseWhen(isAnn, literal(1)).else(literal(0)).as('k'),
+					]),
+				),
+			).toBe(
+				`SELECT CASE WHEN post_author.name = $1 THEN 1 ELSE 0 END AS k ${from}`,
+			);
+		});
+
+		it('a CASE test reads the include of the relation beside a join of it', () => {
+			expect(
+				compile(
+					read()
+						.include('author', { join: 'left' })
+						.join('author', { as: 'm' })
+						.columns([
+							'id',
+							caseWhen(isAnn, literal(1)).else(literal(0)).as('k'),
+						]),
+				),
+			).toBe(
+				`SELECT posts.id, CASE WHEN author.name = $1 THEN 1 ELSE 0 END AS k, author.id AS "author.id", author.name AS "author.name", author."teamId" AS "author.teamId", author.id AS __dbsp_presence_author FROM posts JOIN ${table} AS m ON posts."authorId" = m.id LEFT JOIN ${table} AS author ON posts."authorId" = author.id`,
 			);
 		});
 
 		it('a write does not read the relation of another table', () => {
 			const unread = new Error(
-				"ColumnRef 'author.name' starts at table 'posts', which no query in scope reads.",
+				"ColumnRef 'author.name' starts at table 'posts', which no query in scope reads. The query reads 'notes'.",
 			);
 			expect(() => orm.delete('notes').where(isAnn).dump()).toThrow(unread);
 			expect(() =>
@@ -1153,7 +1193,7 @@ describe.each(['author', 'people'] as const)(
 			);
 			expect(() => onNotes().where(wrote).dump()).toThrow(
 				new Error(
-					"RelationRef 'author.writings' starts at table 'posts', which no query in scope reads.",
+					"RelationRef 'author.writings' starts at table 'posts', which no query in scope reads. The query reads 'notes'.",
 				),
 			);
 		});

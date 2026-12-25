@@ -74,6 +74,7 @@ import {
 	ambiguousQualifierMessage,
 	invisibleQualifierMessage,
 	PATH_IN_CASE_TEST,
+	quotedNames,
 } from './range-refusals.js';
 import { recursionForm, testsNothing } from './recursive-predicates.js';
 import { type RelationRange, RelationRanges } from './relation-ranges.js';
@@ -579,7 +580,7 @@ export function resolveConditionContext(
 		/** The ranges that relations join in this query. */
 		readonly relations?: RelationRanges;
 		/** In an ON, the ranges that relations have joined so far. */
-		readonly joinedSoFar?: RelationRanges;
+		readonly joinedSoFar?: () => RelationRanges;
 		/** The include that holds the condition: its key, its range, then its sources. */
 		readonly includeOf?: {
 			readonly publicKey: string;
@@ -752,7 +753,11 @@ export function resolveConditionContext(
 			candidates = [];
 		}
 		throw new Error(
-			`${written} starts at table '${table}', which no query in scope reads.`,
+			`${written} starts at table '${table}', which no query in scope reads.${
+				atTopLevel()
+					? ` The query reads ${quotedNames(visible.map(({ alias }) => alias))}.`
+					: ''
+			}`,
 		);
 	};
 	/** O2: the target of the enclosing quantifier occurrence that issued the token. */
@@ -2088,7 +2093,7 @@ export function resolveConditionContext(
 		): ResolvedCondition => {
 			const names = lead.field.split('.');
 			const columnName = names.pop()!;
-			const joined = (mode?.joinedSoFar ?? mode?.relations)?.readBy(
+			const joined = (mode?.joinedSoFar?.() ?? mode?.relations)?.readBy(
 				{
 					written: lead.field,
 					relation: names[0]!,
