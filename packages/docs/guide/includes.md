@@ -341,7 +341,9 @@ If the planner emits a performance warning (e.g., potential N+1), it appears in 
 Include options are honoured or refused at every depth. Limits must be non-negative
 safe integers. `json_agg` honours field-only `orderBy` with or without a limit;
 its array follows that order, with primary-key tie-breakers last. Ordered includes
-require a provable total order. JSON aggregation limits ordered rows per parent
+require a provable total order: a primary key, or an `orderBy` that holds every
+column of a UNIQUE column, constraint or index, none of them nullable (unless it
+is `NULLS NOT DISTINCT`), and not deferrable. JSON aggregation limits ordered rows per parent
 before aggregation, independently at each nested depth. Omitted null placement uses PostgreSQL defaults
 (ASC: NULLS LAST; DESC: NULLS FIRST); explicit `first`/`last` is preserved.
 Lateral limits order rows inside the subquery before limiting each parent;

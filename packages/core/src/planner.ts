@@ -46,6 +46,7 @@ import {
 	belongsToManyTraversalRefusal,
 	dropsJoinIncludeData,
 	findDeclaredRelation,
+	isUniqueOrder,
 	markPlannedReport,
 	resolveDeclaredRelationKeys,
 } from '@dbsp/types/internal';
@@ -2356,27 +2357,7 @@ export function validateIncludeOrdering(
 			...(targetOrder?.fallback ? [] : (targetOrder?.columns ?? [])),
 		]);
 		const unique =
-			targetTable?.columns.some(
-				(column) =>
-					column.unique && !column.nullable && ordered.has(column.name),
-			) ||
-			targetTable?.indexes.some(
-				(index) =>
-					index.unique &&
-					index.valid !== false &&
-					index.ready !== false &&
-					index.where === undefined &&
-					!index.expressions?.length &&
-					index.columns.length > 0 &&
-					index.columns.every(
-						(column) =>
-							ordered.has(column) &&
-							(index.nullsNotDistinct ||
-								targetTable.columns.some(
-									(entry) => entry.name === column && !entry.nullable,
-								)),
-					),
-			);
+			targetTable !== undefined && isUniqueOrder(targetTable, ordered);
 		if (
 			!toColumnList(targetTable?.primaryKey).length &&
 			(targetTable !== undefined || !recordedKey?.length) &&

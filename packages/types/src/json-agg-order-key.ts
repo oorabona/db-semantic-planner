@@ -23,3 +23,42 @@ export function resolveJsonAggOrderKey(table: TableIR): JsonAggOrderKey {
 		? { columns: pkColumns, fallback: false }
 		: { columns: table.columns.map((col) => col.name), fallback: true };
 }
+
+/**
+ * Whether no two rows of a table are equal on all the ordered columns, by a
+ * UNIQUE column, constraint or index. NULLs are distinct from each other unless
+ * the constraint or index says otherwise, so a nullable column does not count.
+ * A deferrable constraint does not count: its rows can be equal until the commit.
+ */
+export function isUniqueOrder(
+	table: TableIR,
+	ordered: ReadonlySet<string>,
+): boolean {
+	const covers = (columns: readonly string[], nullsNotDistinct = false) =>
+		columns.length > 0 &&
+		columns.every(
+			(name) =>
+				ordered.has(name) &&
+				(nullsNotDistinct ||
+					table.columns.some(
+						(column) => column.name === name && !column.nullable,
+					)),
+		);
+	return (
+		table.columns.some((column) => column.unique && covers([column.name])) ||
+		(table.uniqueConstraints ?? []).some(
+			(constraint) =>
+				!constraint.deferrable &&
+				covers(constraint.columns, constraint.nullsNotDistinct),
+		) ||
+		table.indexes.some(
+			(index) =>
+				index.unique &&
+				index.valid !== false &&
+				index.ready !== false &&
+				index.where === undefined &&
+				!index.expressions?.length &&
+				covers(index.columns, index.nullsNotDistinct),
+		)
+	);
+}

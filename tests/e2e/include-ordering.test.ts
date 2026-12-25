@@ -1,4 +1,5 @@
-import { createOrm, eq, inArray } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createOrm, eq, getSchemaFromDb, inArray, schema } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	blogModel,
@@ -62,6 +63,90 @@ describe('include json_agg ordering', () => {
 			laterPostId,
 		]);
 	});
+});
+
+describe('an order over a UNIQUE constraint of several columns (#2172)', () => {
+	const total = 'requires a primary key or unique ordering for a total order';
+	const byArea = [
+		{ field: 'area', direction: 'desc' },
+		{ field: 'code', direction: 'asc' },
+	] as const;
+	const badges = async (constraint: string, nullable = false) => {
+		const pool = await getTestPool();
+		const notNull = nullable ? '' : 'NOT NULL';
+		await pool.query(`
+			DROP TABLE IF EXISTS ${SCHEMA}.badges, ${SCHEMA}.depts;
+			CREATE TABLE ${SCHEMA}.depts (id integer PRIMARY KEY);
+			CREATE TABLE ${SCHEMA}.badges (dept_id integer REFERENCES ${SCHEMA}.depts (id),
+				area integer NOT NULL, code integer ${notNull}, label text, ${constraint});
+			INSERT INTO ${SCHEMA}.depts VALUES (1), (2);
+			INSERT INTO ${SCHEMA}.badges VALUES
+				(1, 1, 1, 'a'), (1, 2, 2, 'b'), (1, 2, 1, 'c'), (2, 3, 1, 'd');`);
+		const read = await getSchemaFromDb(createPgAdapter(pool), {
+			schema: SCHEMA,
+			tables: ['depts', 'badges'],
+		});
+		const db = schema(
+			read.definition,
+			read.constraints,
+			undefined,
+			read.extras,
+		);
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+		});
+		const relation = db.model.getRelationsFrom('depts')[0]?.name;
+		return { orm, relation: relation as string };
+	};
+
+	it.each([
+		['a UNIQUE constraint', 'CONSTRAINT pair UNIQUE (area, code)', false],
+		[
+			'a UNIQUE NULLS NOT DISTINCT constraint',
+			'CONSTRAINT pair UNIQUE NULLS NOT DISTINCT (area, code)',
+			true,
+		],
+	])(
+		'limits the related rows in the order of %s',
+		async (_kind, constraint, nullable) => {
+			const { orm, relation } = await badges(constraint, nullable);
+			const rows = await orm
+				.select('depts')
+				.include(relation, { orderBy: byArea, limit: 2 })
+				.orderBy('id')
+				.all();
+			expect(
+				rows.map((row) =>
+					(row[relation] as { label: string }[]).map(({ label }) => label),
+				),
+			).toEqual([['c', 'b'], ['d']]);
+		},
+	);
+
+	it.each([
+		['a nullable column', 'CONSTRAINT pair UNIQUE (area, code)', true, byArea],
+		[
+			'a column out of the order',
+			'CONSTRAINT pair UNIQUE (area, code)',
+			false,
+			byArea.slice(0, 1),
+		],
+		[
+			'a check that waits for the commit',
+			'CONSTRAINT pair UNIQUE (area, code) DEFERRABLE',
+			false,
+			byArea,
+		],
+	])(
+		'refuses a constraint with %s',
+		async (_kind, constraint, nullable, orderBy) => {
+			const { orm, relation } = await badges(constraint, nullable);
+			expect(() =>
+				orm.select('depts').include(relation, { orderBy, limit: 2 }).dump(),
+			).toThrow(total);
+		},
+	);
 });
 
 describe('distinct() on a query that reads related rows (#2117)', () => {
