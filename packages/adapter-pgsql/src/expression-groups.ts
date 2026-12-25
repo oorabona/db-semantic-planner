@@ -53,6 +53,11 @@ export interface ExpressionScope {
 	underCatalogPath<T>(fn: (scope: ExpressionScope) => Promise<T>): Promise<T>;
 	/** Name the scratch view that reads one text back. */
 	readBackViewName(text: string, table: string | undefined): string;
+	/**
+	 * Name the scratch copy of a table that these definitions make. Steps that
+	 * share a transaction share the copy; a step sent alone keeps its own name.
+	 */
+	scratchCopyName(own: string, definitions: readonly string[]): string;
 	/** Run a step whose scratch statements no later step depends on. */
 	aside<T>(fn: (scope: ExpressionScope) => Promise<T>): Promise<T>;
 	/** Say which steps come next one by one, so that a group can hold them all. */
@@ -83,6 +88,13 @@ export interface ExpressionGroupHost extends ExpressionScope {
 /** Raised by the scope that serves kept answers when it does not hold one. */
 class MissingAnswerError extends Error {}
 
+/**
+ * PostgreSQL ran another number of statements than the group holds. That
+ * happens when an authored default leaves a quote open and a later one closes
+ * it: the text is accepted, but the statements between became a part of it.
+ */
+class LostStatementError extends Error {}
+
 /** PostgreSQL stopped a group for a reason that says nothing on its expressions. */
 export class ExpressionGroupError extends Error {
 	constructor(
@@ -99,11 +111,7 @@ export class ExpressionGroupError extends Error {
 	}
 }
 
-/**
- * The cast to `regclass` refuses the whole read when a scratch table is missing.
- * That happens when an authored default leaves a quote open and a later one
- * closes it: PostgreSQL accepts the text, but the statements between are lost.
- */
+/** The cast to `regclass` refuses the whole read when a relation is missing. */
 const GROUPED_READ = `SELECT wanted.position::pg_catalog.text AS position, rendered.text
    FROM ROWS FROM (
           pg_catalog.unnest($1::pg_catalog.text[]),
@@ -236,20 +244,24 @@ export class ExpressionGroups {
 				.flatMap((request) => request.statements)
 				.map((statement) => [statementKey(statement), statement]),
 		);
-		const text = this.groupedText([...statements.values()]);
+		const lines = this.groupedLines([...statements.values()]);
 		const accepted = await this.attempt(phase, requests, async () => {
 			await this.host.pinSettings();
 			await this.host.transaction(async (tx) => {
 				if (tx.sendGroupedText === undefined)
 					throw new Error('This scope does not send grouped statements.');
-				await tx.sendGroupedText(text);
+				const ran = await tx.sendGroupedText(lines.join(';\n'));
+				if (ran !== lines.length)
+					throw new LostStatementError(
+						`PostgreSQL ran ${ran} of ${lines.length} statements.`,
+					);
 			});
 		});
 		if (accepted) for (const key of statements.keys()) this.passed.add(key);
 		return accepted;
 	}
 
-	private groupedText(statements: readonly ScratchStatement[]): string {
+	private groupedLines(statements: readonly ScratchStatement[]): string[] {
 		const { searchPath, settings } = this.facts;
 		const pathValue = (path: SearchPath) =>
 			path === 'session' ? searchPath : 'pg_catalog';
@@ -275,7 +287,7 @@ export class ExpressionGroups {
 				);
 		}
 		enter('session');
-		return lines.join(';\n');
+		return lines;
 	}
 
 	private async read(
@@ -321,7 +333,8 @@ export class ExpressionGroups {
 			await work();
 			return true;
 		} catch (error) {
-			if (this.isRefusal(error)) return false;
+			if (error instanceof LostStatementError || this.isRefusal(error))
+				return false;
 			throw new ExpressionGroupError(
 				phase,
 				requests.reduce((sum, { read }) => sum + read.texts.length, 0),
@@ -404,13 +417,18 @@ class HeldScope implements ExpressionScope {
 	}
 
 	readBackViewName(text: string, table: string | undefined): string {
-		const identity = JSON.stringify([
-			this.held.tempPrefix(),
-			this.table,
-			table ?? null,
-			text,
-		]);
-		return `_dbsp_read_back_${createHash('sha256').update(identity).digest('hex').slice(0, 32)}`;
+		return `_dbsp_read_back_${this.digest([table ?? null, text])}`;
+	}
+
+	scratchCopyName(_own: string, definitions: readonly string[]): string {
+		return `_dbsp_check_canon_copy_${this.digest(definitions)}`;
+	}
+
+	private digest(identity: readonly unknown[]): string {
+		return createHash('sha256')
+			.update(JSON.stringify([this.held.tempPrefix(), this.table, ...identity]))
+			.digest('hex')
+			.slice(0, 32);
 	}
 
 	async aside<T>(fn: (scope: ExpressionScope) => Promise<T>): Promise<T> {

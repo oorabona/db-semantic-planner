@@ -587,14 +587,14 @@ describe('a text of several scratch statements', () => {
 	async function send(
 		commands: readonly string[],
 		how: (scratch: PgAdapter) => Promise<unknown>,
-	): Promise<void> {
+	): Promise<unknown> {
 		const client = new FakePgClient();
 		const query = client.query.bind(client);
 		client.query = (async (sql: string, parameters?: readonly unknown[]) =>
 			sql === text
 				? commands.map((command) => ({ ...fakeQueryResult([]), command }))
 				: query(sql, parameters)) as typeof client.query;
-		await adapterForPool(new FakePgPool(client)).withScratchScope((scratch) =>
+		return adapterForPool(new FakePgPool(client)).withScratchScope((scratch) =>
 			how(scratch as unknown as PgAdapter),
 		);
 	}
@@ -604,7 +604,7 @@ describe('a text of several scratch statements', () => {
 
 	it('is accepted from the comparison only', async () => {
 		const created = ['CREATE', 'CREATE'];
-		await expect(send(created, grouped)).resolves.toBeUndefined();
+		await expect(send(created, grouped)).resolves.toBe(2);
 		await expect(
 			send(created, (scratch) => scratch.executeRaw(text)),
 		).rejects.toThrow('multi-command raw call');

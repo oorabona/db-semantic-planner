@@ -30,12 +30,11 @@ import type { PartitionIR, TableCatalogIR } from '@dbsp/types/internal';
 import { assertNoCheckConstraintNameCollisions } from '../check-constraint-name.js';
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
-	columnDbTypeSchemaIdentity,
 	columnDbTypesDiffer,
 	dbTypesEqual,
+	emitsLiveBuiltInType,
 	enumReferenceKind,
 	renderColumnDbType,
-	stripDbTypeSchema,
 } from '../db-type.js';
 import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
 import {
@@ -1870,7 +1869,6 @@ function compareColumnDetails(
 	// Compare via dbTypesEqual so equivalent spellings (varchar ≡ character varying,
 	// timestamptz ≡ timestamp with time zone, int4 ≡ integer) do NOT false-diff, while
 	// real modifier changes (timestamptz(3) → timestamptz(6)) still do.
-	const dbTypeIdentity = columnDbTypeSchemaIdentity(db);
 	// Compare the BARE type spelling for equality (so `public.status` ≡ a bare
 	// `status` carrying an equal schema identity) and let the schema IDENTITY carry
 	// any schema difference — avoids double-counting the schema and false-diffing a
@@ -1889,17 +1887,7 @@ function compareColumnDetails(
 			{ ...schema, originalDbType: schemaOriginalDbType },
 			{ ...db, originalDbType: dbOriginalDbType },
 		);
-	const emittedTypeMatchesLiveOriginalDbType =
-		schemaOriginalDbType === undefined &&
-		dbOriginalDbType !== undefined &&
-		// A rendered built-in must not match a custom type with the same bare
-		// spelling (for example tenant.int4). Introspection gives every built-in
-		// the `builtin` identity and custom types a target or absolute identity.
-		dbTypeIdentity === 'builtin' &&
-		dbTypesEqual(
-			stripDbTypeSchema(renderColumnDbType(schema)),
-			stripDbTypeSchema(dbOriginalDbType),
-		);
+	const emittedTypeMatchesLiveOriginalDbType = emitsLiveBuiltInType(schema, db);
 	const typeChanged = bothCarryOriginalDbType
 		? physicalTypesDiffer
 		: !areTypesEquivalent(schema.type, db.type) &&

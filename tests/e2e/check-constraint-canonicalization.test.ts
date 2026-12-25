@@ -1662,6 +1662,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			readonly predicates?: Readonly<Record<string, string>>;
 			readonly defaults?: Readonly<Record<string, string>>;
 			readonly types?: Readonly<Record<string, ColumnIR['type']>>;
+			readonly dbTypes?: Readonly<Record<string, string>>;
+			readonly autoIncrement?: string;
 			readonly parent?: string;
 			readonly index?: true;
 		}
@@ -1685,6 +1687,12 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 								name,
 								columns: Object.entries(types).map(([column, type]) => ({
 									...makeCol(column, type),
+									...(input.dbTypes?.[column] === undefined
+										? {}
+										: { originalDbType: input.dbTypes[column] }),
+									...(input.autoIncrement === column
+										? { autoIncrement: true }
+										: {}),
 									...(input.defaults?.[column] === undefined
 										? {}
 										: { default: { sql: input.defaults[column] } }),
@@ -2263,6 +2271,13 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				expect(result.warnings).toEqual([
 					'Could not canonicalize CHECK constraint "items_check" on table "items" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing_function(integer) does not exist',
 				]);
+				if (process.env[SENT_ALONE] !== '1')
+					expect(
+						result.sent.some(
+							(sql) =>
+								holdsSeveralStatements(sql) && sql.includes('missing_function'),
+						),
+					).toBe(true);
 				const { rows } = await client.query(`
 					SELECT current_setting('search_path') AS path,
 						(SELECT array_agg(relname::text) FROM pg_class
@@ -2330,6 +2345,230 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					table: 'orders',
 					column: 'status',
 				});
+			}));
+
+		it('names a default with an unclosed quote when the same table closes it', () =>
+			onSession(async (session) => {
+				const inputs = (first: string, second: string) =>
+					modelOf({
+						orders: {
+							types: { note: 'string' },
+							defaults: { status: first, note: second },
+						},
+					});
+				await create(inputs("'open'", "'closed'"));
+				const result = await bothWays(session, inputs("'open", "closed'"));
+				expect(result.error).toMatchObject({
+					name: 'ColumnDefaultCanonicalizationError',
+					table: 'orders',
+					column: 'status',
+				});
+			}));
+
+		itGrouped('copies a table once for all its expressions', () =>
+			onSession(async (session) => {
+				const inputs = (list: string, more: TableInput['types'] = {}) => {
+					const input = (name: string): TableInput => ({
+						types: { note: 'string', flag: 'boolean', ...more },
+						checks: {
+							[`${name}_a_check`]: list,
+							[`${name}_b_check`]: 'id > 0',
+						},
+						predicates: {
+							[`${name}_a_index`]: list,
+							[`${name}_b_index`]: 'amount > 1',
+						},
+						defaults: { status: "'open'", note: "'a' || 'b'", amount: '1 + 1' },
+					});
+					return modelOf({ orders: input('orders'), items: input('items') });
+				};
+				const copies = (sent: readonly string[]) =>
+					sent.join('\n').match(/CREATE TEMP TABLE/gu)?.length;
+				await create(inputs(once));
+				const same = await bothWays(session, inputs(once));
+				expect(same).toMatchObject({ changes: [], warnings: [] });
+				expect(copies(same.sent)).toBe(2);
+				const readBack = await bothWays(session, inputs(authored));
+				expect(readBack).toMatchObject({ changes: [], warnings: [] });
+				expect(copies(readBack.sent)).toBe(2);
+				// A column to add makes the declared table another one than the live table.
+				const wider = await bothWays(
+					session,
+					inputs(authored, { extra: 'integer' }),
+				);
+				expect(kinds(wider)).toEqual(['add_column', 'add_column']);
+				expect(copies(wider.sent)).toBe(4);
+				// So does each other change of a column, here of one table.
+				for (const [change, back, expected] of [
+					['ADD extra integer', 'DROP extra', 'drop_column'],
+					[
+						'ALTER amount TYPE bigint',
+						'ALTER amount TYPE integer',
+						'alter_column_type',
+					],
+					[
+						'ALTER note DROP NOT NULL',
+						'ALTER note SET NOT NULL',
+						'alter_column_nullable',
+					],
+				]) {
+					await pool.query(`ALTER TABLE ${SCHEMA}.orders ${change}`);
+					const changed = await bothWays(session, inputs(authored));
+					expect([kinds(changed), copies(changed.sent)]).toEqual([
+						[expected],
+						3,
+					]);
+					await pool.query(`ALTER TABLE ${SCHEMA}.orders ${back}`);
+				}
+			}),
+		);
+
+		it('compares the other expressions of a table whose CHECK is refused', () =>
+			onSession(async (session) => {
+				const inputs = (check: string, list: string, last: string) =>
+					modelOf({
+						orders: {
+							types: { flag: 'boolean' },
+							checks: { orders_check: check },
+							defaults: { flag: list, amount: last },
+							predicates: { orders_index: list.replace("'a'", 'status') },
+						},
+					});
+				await create(inputs('amount > 0', "('a' IN ('a', 'b'))", '1'));
+				const result = await bothWays(
+					session,
+					inputs('missing_function(amount)', "('a' IN ('a', 'b'))", '2'),
+				);
+				expect(
+					result.changes?.map(({ kind, column }) => [kind, column]),
+				).toEqual([
+					['alter_column_default', 'amount'],
+					['drop_check_constraint', undefined],
+					['add_check_constraint', undefined],
+				]);
+				expect(result.warnings).toEqual([
+					'Could not canonicalize CHECK constraint "orders_check" on table "orders" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing_function(integer) does not exist',
+				]);
+			}));
+
+		it('changes the type of a column in the copy when the model asks for it', () =>
+			onSession(async (session) => {
+				const inputs = (type: string, check: string) =>
+					modelOf({
+						orders: {
+							types: { data: 'json' },
+							dbTypes: { data: type },
+							checks: { orders_check: check },
+						},
+					});
+				await create(inputs('json', 'data IS NOT NULL'));
+				// Only jsonb has this operator.
+				const result = await bothWays(session, inputs('jsonb', "data ? 'a'"));
+				expect(result.warnings).toEqual([]);
+				expect(kinds(result)).toEqual([
+					'add_check_constraint',
+					'alter_column_type',
+					'drop_check_constraint',
+				]);
+			}));
+
+		it.each([
+			['pg_catalog', []],
+			[SCHEMA, ['alter_column_type']],
+		])(
+			'tells the jsonb type of %s from another one of that name',
+			(owner, expected) =>
+				onSession(async (session) => {
+					await pool.query(`
+					CREATE DOMAIN ${SCHEMA}.jsonb AS pg_catalog.jsonb;
+					CREATE TABLE ${SCHEMA}.orders (
+						id integer PRIMARY KEY,
+						status character varying(255) NOT NULL,
+						amount integer NOT NULL,
+						data ${owner}.jsonb NOT NULL,
+						CONSTRAINT orders_check CHECK (amount > 0))`);
+					// The other type comes first in the path when the column is built in.
+					const path = owner === SCHEMA ? 'public' : `${SCHEMA}, pg_catalog`;
+					await session.client.query(`SET search_path = ${path}`);
+					const result = await bothWays(
+						session,
+						modelOf({
+							orders: {
+								types: { data: 'json' },
+								checks: { orders_check: 'amount > 0' },
+							},
+						}),
+					);
+					expect(result.warnings).toEqual([]);
+					expect(kinds(result)).toEqual(expected);
+					// Only the copy of the other type is changed, both ways.
+					for (const sent of [result.sent, result.sentAlone])
+						expect(sent.some((sql) => / TYPE JSONB/u.test(sql))).toBe(
+							owner === SCHEMA,
+						);
+				}),
+		);
+
+		it('compares the CHECK of a table with an integer column that increments', () =>
+			onSession(async (session) => {
+				await pool.query(`
+					CREATE TABLE ${SCHEMA}.orders (
+						id serial PRIMARY KEY,
+						status character varying(255) NOT NULL,
+						amount integer NOT NULL,
+						CONSTRAINT orders_check CHECK (amount > 0))`);
+				const result = await bothWays(
+					session,
+					modelOf({
+						orders: {
+							types: { id: 'number' },
+							autoIncrement: 'id',
+							checks: { orders_check: 'amount > 0' },
+						},
+					}),
+				);
+				expect(result).toMatchObject({ changes: [], warnings: [] });
+			}));
+
+		it('leaves the type of a column declared json as it is in the database', () =>
+			onSession(async (session) => {
+				await pool.query(`
+					CREATE EXTENSION citext SCHEMA ${SCHEMA};
+					CREATE TABLE ${SCHEMA}.orders (
+						id integer NOT NULL PRIMARY KEY,
+						status character varying(255) NOT NULL,
+						amount integer NOT NULL DEFAULT 1,
+						data jsonb NOT NULL DEFAULT '{}',
+						plain json NOT NULL DEFAULT '{}',
+						named jsonb NOT NULL DEFAULT '{}',
+						label ${SCHEMA}.citext NOT NULL DEFAULT 'a')`);
+				const result = await bothWays(
+					session,
+					modelOf({
+						orders: {
+							types: {
+								data: 'json',
+								plain: 'json',
+								named: 'json',
+								label: 'json',
+							},
+							dbTypes: { named: 'JSONB', label: 'citext' },
+							defaults: {
+								amount: '1',
+								data: "'{}'",
+								plain: "'{}'",
+								named: "'{}'",
+								label: "'a'",
+							},
+						},
+					}),
+				);
+				expect(result).toMatchObject({ changes: [], warnings: [] });
+				expect(
+					result.sent
+						.concat(result.sentAlone)
+						.filter((sql) => / TYPE /u.test(sql)),
+				).toEqual([]);
 			}));
 
 		it('keeps the authored text of every predicate when one is refused', () =>
