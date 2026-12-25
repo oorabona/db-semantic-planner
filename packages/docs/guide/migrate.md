@@ -632,16 +632,19 @@ A call sends more queries when:
 The time of a call has two parts, which dbsp does not report apart: its own work, and the work of
 your [application steps](#application-steps). To see them, time the whole call, and add up the time
 spent inside each `inspect` and `apply` you wrote; the rest is dbsp. That rest includes what dbsp
-does for the steps. A check reads the ledger records of all steps with one query, so a recorded `once`
-adds none of its own. Each `assert` that it inspects adds a few queries, plus those of your `inspect`.
-The CHECKs that an `assert` [owns](#owned-surfaces) are compared together, whatever the number of
-tables: about 20 to 35 more queries for that step when PostgreSQL accepts every expression. An apply
-that runs a step reads the ledger for each step, and its owned CHECKs one table at a time, about 20
-queries per table.
+does for the steps. A check reads the ledger records of all steps in one short transaction, with one
+query, so one more recorded `once` adds none. Each `assert` that it inspects adds a few queries, plus
+those of your `inspect`. The CHECKs that an `assert` [owns](#owned-surfaces) are compared together,
+whatever the number of tables: about 20 to 35 more queries for that step when the role may create
+temporary tables and PostgreSQL accepts every expression and every common read. Otherwise the number
+grows with the number of tables. An apply that runs a step reads the ledger for each step, and its
+owned CHECKs one table at a time, about 20 queries per table. It compares them before the step's
+`inspect`, and again after its `apply` when there was something to repair.
 
 If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
 fails at once. When the expressions were sent together, the error says how many expression texts were
-to be read, not which one was running.
+to be read, not which one was running. For the CHECKs that an `assert` owns, it names the step and
+gives PostgreSQL's error instead.
 
 An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `search_path` and
 `standard_conforming_strings` are put back after each statement on a temporary table. A trigger that

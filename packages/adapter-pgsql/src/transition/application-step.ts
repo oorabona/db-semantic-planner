@@ -878,7 +878,8 @@ async function admitPgApplicationStepsDuringPlanning(
 				),
 			),
 		);
-		// The role cannot change here: no code of a step runs in this transaction.
+		// One reading of the role serves every step: no code of a step runs in this
+		// transaction, so the connection keeps its role.
 		let role: ReturnType<typeof controller> | undefined;
 		const readController = together && (() => (role ??= controller(together)));
 		for (const step of steps) {
