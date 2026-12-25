@@ -1568,6 +1568,60 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 		]);
 	});
 
+	it('reads each expression on the declared type of a column (#2076)', async () => {
+		const adapter = createPgAdapter(pool);
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.read_as_declared (
+				id SERIAL PRIMARY KEY,
+				notes TEXT,
+				CONSTRAINT declared_id CHECK (id <> 0::integer)
+			);
+			CREATE INDEX declared_key ON ${SCHEMA}.read_as_declared (id) WHERE notes IS NOT NULL;
+		`);
+		const model = schema(
+			{
+				read_as_declared: {
+					id: { type: 'bigint', primaryKey: true, autoIncrement: true },
+					notes: {
+						type: 'json',
+						dbType: 'JSONB',
+						nullable: true,
+						default: { sql: "'{}'" },
+					},
+				},
+			},
+			{
+				read_as_declared: {
+					checkConstraints: [{ name: 'declared_id', expression: 'id <> 0' }],
+					indexes: [
+						{ name: 'declared_key', columns: ['id'], where: "notes ? 'key'" },
+					],
+				},
+			},
+		).model;
+		const warnings: string[] = [];
+		const diff = await comparePgDatabaseSchema(adapter, model, {
+			schema: SCHEMA,
+			ignoreUnmanagedExtensions: true,
+			onExpressionCanonicalizationWarning: ({ message }) =>
+				warnings.push(message),
+		});
+		expect(warnings).toEqual([]);
+		const read = diff.changes.map(({ kind, meta }) => [
+			kind,
+			(meta?.index as { where?: string } | undefined)?.where ??
+				(meta?.default as { sql?: string } | undefined)?.sql,
+		]);
+		expect(read).toEqual([
+			['alter_column_auto_increment', undefined],
+			['alter_column_type', undefined],
+			['alter_column_type', undefined],
+			['alter_column_default', "'{}'::jsonb"],
+			['create_index', "(notes ? 'key'::text)"],
+			['drop_index', '(notes IS NOT NULL)'],
+		]);
+	});
+
 	it('canonicalizes CHECK constraints inside a mixed-case database schema under snake_case dbCasing', async () => {
 		const tenantSchema = 'tenantOne';
 		await dropSchema(tenantSchema);
