@@ -360,6 +360,14 @@ export interface WhereNullIntent extends WhereFieldRow {
 export interface WhereAndIntent {
 	readonly kind: 'and';
 	readonly conditions: readonly WhereIntent[];
+	/**
+	 * One row holds all of the conditions: where their columns are reached
+	 * through a relation, one related row meets every one of them. NQL sets it
+	 * on the two bounds of a period; by hand, write `some(relation, condition)`.
+	 * Every condition must be on a column reached through the same relation
+	 * path, or the condition is refused.
+	 */
+	readonly oneRow?: true;
 }
 
 /**

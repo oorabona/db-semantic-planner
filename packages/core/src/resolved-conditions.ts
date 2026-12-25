@@ -29,7 +29,6 @@ import {
 	findDeclaredRelation,
 	getTrustedNqlRelationFilterFields,
 	isFieldRef,
-	isNqlOneRowCondition,
 	isSubqueryRef,
 	issuedValueMark,
 	listRelationNames,
@@ -547,6 +546,8 @@ export interface OriginFrame {
  */
 interface MovedField {
 	readonly field: string;
+	/** The column each condition of a `oneRow` condition reads, where they differ. */
+	readonly columns?: ReadonlyMap<WhereIntent, string>;
 	readonly writtenOn: {
 		readonly current: ResolvedRange;
 		readonly ranges: readonly ResolvedRange[];
@@ -1975,6 +1976,68 @@ export function resolveConditionContext(
 						{ node: carrier, field: lead.field, moved: move(field) },
 					);
 		};
+		// Where the name of a condition of a `oneRow` condition leads: the row it
+		// starts from, the relations it follows and the column it ends on.
+		const reach = (child: WhereIntent) => {
+			if (!('field' in child) || (child as { readonly pathRef?: true }).pathRef)
+				return undefined;
+			if (child.row !== undefined || child.rowByName) {
+				const read = rowOf(child.field, child, current, ranges, enclosing);
+				return {
+					range: read.range,
+					relations: read.names.slice(0, -1),
+					column: read.names.at(-1)!,
+				};
+			}
+			const parts = child.field.split('.');
+			const havingAlias =
+				aliasActive(ranges) && mode!.havingAliases!.has(child.field);
+			if (havingAlias || mode?.include || parts.length === 1)
+				return { range: current, relations: [], column: child.field };
+			const found = matchQualifier(parts[0]!, ranges, false);
+			if (found) parts.shift();
+			const column = parts.pop()!;
+			return { range: found ?? current, relations: parts, column };
+		};
+		// A `oneRow` condition opens its relation path once and reads every one
+		// of its conditions on the related row it reaches (#2011).
+		const oneRowPath = (carrier: Extract<WhereIntent, { kind: 'and' }>) => {
+			const reaches = carrier.conditions.map(reach);
+			const first = reaches[0];
+			const path = first?.relations.join('.');
+			if (
+				first === undefined ||
+				!reaches.every(
+					(r) =>
+						r !== undefined &&
+						r.range === first.range &&
+						r.relations.join('.') === path,
+				)
+			)
+				throw new Error(
+					'A oneRow condition needs conditions on columns reached through the same relation path; write some(relation, condition) to test several conditions on one related row.',
+				);
+			if (first.relations.length === 0) return undefined;
+			const lead = carrier.conditions[0] as FieldNode;
+			return relation(
+				{ kind: 'exists', relation: path! },
+				first.range,
+				ranges,
+				enclosing,
+				first.relations,
+				undefined,
+				{
+					node: carrier,
+					field: lead.field,
+					moved: {
+						...move(first.column),
+						columns: new Map(
+							carrier.conditions.map((c, i) => [c, reaches[i]!.column]),
+						),
+					},
+				},
+			);
+		};
 		const alongPath = (lead: FieldNode, carrier: WhereIntent) => {
 			const parts = lead.field.split('.');
 			const qualifier = parts[0]!;
@@ -1993,23 +2056,9 @@ export function resolveConditionContext(
 				{ node: carrier, field: lead.field, moved: move(field) },
 			);
 		};
-		// The two bounds of a period test one value: where its name is reached
-		// through a relation, one related row satisfies both (#2011).
-		if (
-			moved === undefined &&
-			node.kind === 'and' &&
-			isNqlOneRowCondition(node)
-		) {
-			const lead = node.conditions[0];
-			if (lead && 'field' in lead) {
-				if (lead.row !== undefined || lead.rowByName) return onRow(lead, node);
-				const havingAlias =
-					aliasActive(ranges) && mode!.havingAliases!.has(lead.field);
-				if (!havingAlias && !mode?.include && lead.field.includes('.')) {
-					const reached = alongPath(lead, node);
-					if (reached) return reached;
-				}
-			}
+		if (moved === undefined && node.kind === 'and' && node.oneRow) {
+			const reached = oneRowPath(node);
+			if (reached) return reached;
 		}
 		if (
 			current === root &&
@@ -2134,7 +2183,7 @@ export function resolveConditionContext(
 		const left = () => {
 			if (!('field' in node)) throw new Error('Condition requires a column');
 			return column(
-				moved?.field ?? node.field,
+				moved?.columns?.get(node) ?? moved?.field ?? node.field,
 				current,
 				ranges,
 				enclosing,
