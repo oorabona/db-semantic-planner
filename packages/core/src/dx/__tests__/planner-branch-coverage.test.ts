@@ -410,20 +410,25 @@ describe('planner: recursive flag on non-self-referential relation', () => {
 // ============================================================================
 
 describe('planner: CTE deduplication', () => {
-	it('does not create duplicate CTEs for same recursive relation', () => {
+	it('reports one CTE for a recursive relation, and none for the conditions on it', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'categories',
+			where: {
+				kind: 'and',
+				conditions: [
+					{ kind: 'exists', relation: 'parent' },
+					{ kind: 'exists', relation: 'parent' },
+				],
+			},
 			include: [{ relation: 'children', recursive: {} }],
 		};
 		const report = plan(intent, selfRefSchema, {
 			dialectCapabilities: POSTGRESQL_CAPABILITIES,
 		});
-		const ctes = report.ctes.filter((c) =>
-			c.name.startsWith('cte_categories_'),
-		);
-		const uniqueNames = new Set(ctes.map((c) => c.name));
-		expect(ctes.length).toBe(uniqueNames.size);
+		expect(report.ctes.map(({ name }) => name)).toEqual([
+			'cte_categories_children',
+		]);
 	});
 });
 

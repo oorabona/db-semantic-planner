@@ -7,6 +7,7 @@
 
 import type { ModelIR } from '@dbsp/core';
 import { NqlLexer } from '@dbsp/nql';
+import type { ResolvedCondition } from '@dbsp/types';
 import { getResolvedIncludeNode } from '@dbsp/types/internal';
 import {
 	config as appConfig,
@@ -762,6 +763,26 @@ export class ReplEngine {
 				node.targetRange.table,
 				...includeTables(node.children),
 			]);
+		/** The tables that the relations of a condition read. */
+		const conditionTables = (
+			condition: ResolvedCondition | undefined,
+		): string[] => {
+			switch (condition?.kind) {
+				case 'and':
+				case 'or':
+					return condition.conditions.flatMap(conditionTables);
+				case 'not':
+					return conditionTables(condition.condition);
+				case 'relation':
+					return [
+						...condition.hops.flatMap(({ from, to }) => [from.table, to.table]),
+						...condition.joins.map(({ range }) => range.table),
+						...conditionTables(condition.predicate),
+					];
+				default:
+					return [];
+			}
+		};
 		return {
 			sql: finalSql,
 			params: nqlResult.params,
@@ -789,6 +810,7 @@ export class ReplEngine {
 							? [
 									pr.execution.rootRange.table,
 									...includeTables(pr.execution.includes),
+									...conditionTables(pr.execution.where),
 								]
 							: []),
 					]),

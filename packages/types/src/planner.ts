@@ -131,7 +131,7 @@ export interface PlanWarning {
 // ============================================================================
 
 export interface CTEDefinition {
-	/** CTE name (used in WITH clause) */
+	/** Name in the report; the statement names its CTEs itself */
 	readonly name: string;
 
 	/** Purpose of this CTE */
@@ -212,7 +212,7 @@ export interface PlanReport {
 	/** Warnings about the plan */
 	readonly warnings: readonly PlanWarning[];
 
-	/** The CTEs that the recursive includes of the query read */
+	/** One entry for each self-referential relation that recursive includes read */
 	readonly ctes: readonly CTEDefinition[];
 
 	/** Original intent (for reference) */
@@ -257,13 +257,15 @@ export interface PlanOptions {
 	forceJoinType?: 'left' | 'inner';
 
 	/**
-	 * Has no effect: a relation that several conditions read is not lifted into a CTE.
+	 * Changes neither the plan nor the SQL: a relation that several conditions read is
+	 * not lifted into a CTE. Like every plan option, it bypasses the compile cache.
 	 * @deprecated Remove it.
 	 */
 	enableCTEs?: boolean;
 
 	/**
-	 * Has no effect: a relation that several conditions read is not lifted into a CTE.
+	 * Changes neither the plan nor the SQL: a relation that several conditions read is
+	 * not lifted into a CTE. Like every plan option, it bypasses the compile cache.
 	 * @deprecated Remove it.
 	 */
 	cteThreshold?: number;

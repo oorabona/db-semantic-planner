@@ -144,24 +144,6 @@ describe('planner coverage', () => {
 		expect(explosionWarning).toBeUndefined();
 	});
 
-	it('should skip CTE extraction when enableCTEs is false', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			where: {
-				kind: 'and',
-				conditions: [
-					{ kind: 'exists', relation: 'author' },
-					{ kind: 'exists', relation: 'author' },
-				],
-			},
-		};
-
-		const report = plan(intent, testSchema, { enableCTEs: false });
-
-		expect(report.ctes.length).toBe(0);
-	});
-
 	it('should optimize IN subquery to EXISTS', () => {
 		const intent: QueryIntent = {
 			type: 'select',

@@ -1,5 +1,5 @@
 /**
- * CTE extraction summary showing CTEs used in the query plan.
+ * The CTEs that the query plan reports, one for each recursive include.
  */
 import { Braces, RotateCw } from 'lucide-react';
 
