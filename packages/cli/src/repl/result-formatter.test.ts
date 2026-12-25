@@ -76,6 +76,7 @@ describe('ExecutionResultDisplay', () => {
 			columns: ['c\r\nd'],
 			rowCount: 2,
 		});
+		expect(lines).toContain('c d');
 		expect(lines).toContain('a b');
 		expect(lines).not.toContain('\r');
 		expect(display({ error: 'e\u001b[8m\u0007' })).toContain(
