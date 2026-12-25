@@ -22,7 +22,7 @@ import {
 	renderCheckConstraintClause,
 	stripNotValidSuffix,
 } from './check-expression.js';
-import { columnDbTypesDiffer } from './db-type.js';
+import { columnDbTypesDiffer, emitsLiveBuiltInType } from './db-type.js';
 import { generateColumnDef } from './ddl/ddl-generator.js';
 import { generateEnumTypesPhase } from './ddl/phases/enum-types.js';
 import { generateSequencesPhase } from './ddl/phases/sequences.js';
@@ -250,6 +250,7 @@ function bindCanonicalizationScope(
 		) => deparseWithCatalogSearchPath(scope, fn),
 		readBackViewName: () =>
 			`_dbsp_read_back_${randomUUID().replaceAll('-', '')}`,
+		scratchCopyName: (own) => own,
 		aside: (fn) => fn(scope),
 		announce: async () => {},
 		sendGroupedText: pgGroupedTextSender(adapter),
@@ -1655,19 +1656,22 @@ async function alignTableIndexPredicates(
 	)
 		return;
 	const liveRelation = qualifiedRelationName(target.dbTableName, options);
-	const liveTable = `${desiredTable}_live`;
-	await createProjectedScratchRelation(adapter, {
-		tempTable: quoteIdent(desiredTable, 'table'),
+	const desiredCopy = await createProjectedScratchRelation(adapter, {
+		ownName: desiredTable,
 		desiredTable: target.modelTable,
 		databaseTable: target.dbTable,
 		liveRelation,
 		options,
 	});
-	await createLiveScratchRelation(adapter, liveTable, liveRelation);
+	const liveCopy = await createLiveScratchRelation(
+		adapter,
+		`${desiredTable}_live`,
+		liveRelation,
+	);
 
 	const texts = [
-		[live, liveTable],
-		[desired, desiredTable],
+		[live, liveCopy],
+		[desired, desiredCopy],
 	] as const;
 	await adapter.announce(
 		texts.flatMap(([predicates, table]) =>
@@ -1857,15 +1861,33 @@ async function readBackThroughView(
 	return definition.slice(0, end);
 }
 
-/** The live relation's own columns, without the changes the migration makes. */
-async function createLiveScratchRelation(
+/**
+ * Copy the live relation's own columns, without the changes the migration
+ * makes, and return the name of the copy.
+ */
+function createLiveScratchRelation(
 	adapter: ExpressionScope,
-	tempTableName: string,
+	ownName: string,
 	liveRelation: string,
-): Promise<void> {
+): Promise<string> {
+	return createScratchCopy(adapter, ownName, liveRelation, []);
+}
+
+/** Copy a live relation, then change the copy; steps may share the result. */
+async function createScratchCopy(
+	adapter: ExpressionScope,
+	ownName: string,
+	liveRelation: string,
+	changes: readonly string[],
+): Promise<string> {
+	const name = adapter.scratchCopyName(ownName, [liveRelation, ...changes]);
+	const table = quoteIdent(name, 'table');
 	await adapter.executeScratchDdl(
-		`CREATE TEMP TABLE ${quoteIdent(tempTableName, 'table')} (LIKE ${liveRelation}) ON COMMIT DROP`,
+		`CREATE TEMP TABLE ${table} (LIKE ${liveRelation}) ON COMMIT DROP`,
 	);
+	for (const change of changes)
+		await adapter.executeScratchDdl(`ALTER TABLE ${table} ${change}`);
+	return name;
 }
 
 /** Adapter-level predicate round trip shared by live comparison and evidence. */
@@ -1897,7 +1919,7 @@ export async function canonicalizeIndexPredicate(
 		'canonicalized index WHERE predicate',
 	);
 	await adapter.pinSettings();
-	const tempTableName = `${request.tempPrefix}_table`;
+	let tempTableName = `${request.tempPrefix}_table`;
 	const tempIndexName = `${request.tempPrefix}_index`;
 	const tempTable = quoteIdent(tempTableName, 'table');
 	if (
@@ -1905,8 +1927,8 @@ export async function canonicalizeIndexPredicate(
 		request.databaseTable !== undefined
 	) {
 		try {
-			await createProjectedScratchRelation(adapter, {
-				tempTable,
+			tempTableName = await createProjectedScratchRelation(adapter, {
+				ownName: tempTableName,
 				desiredTable: request.desiredTable,
 				databaseTable: request.databaseTable,
 				liveRelation: qualifiedRelationName(request.table, request.options),
@@ -1948,7 +1970,7 @@ export async function canonicalizeIndexPredicate(
 	}
 	try {
 		await adapter.executeScratchDdl(
-			`CREATE INDEX ${quoteIdent(tempIndexName, 'alias')} ON ${tempTable} ` +
+			`CREATE INDEX ${quoteIdent(tempIndexName, 'alias')} ON ${quoteIdent(tempTableName, 'table')} ` +
 				`((1)) WHERE ${requestedPredicate}`,
 		);
 	} catch (error) {
@@ -2266,12 +2288,11 @@ async function canonicalizeColumnDefault(
 	const dbColumn = target.dbTable.columns.find(
 		(candidate) => candidate.name === databaseColumnName,
 	)!;
-	const tempTableName = `${names.tempPrefix}_defaults_${targetIndex}_${columnIndex}`;
-	const tempTable = quoteIdent(tempTableName, 'table');
+	let tempTableName: string;
 	try {
-		await adapter.transaction((tx) =>
+		tempTableName = await adapter.transaction((tx) =>
 			createProjectedScratchRelation(tx, {
-				tempTable,
+				ownName: `${names.tempPrefix}_defaults_${targetIndex}_${columnIndex}`,
 				desiredTable: target.modelTable,
 				databaseTable: target.dbTable,
 				liveRelation: qualifiedRelationName(target.dbTableName, options),
@@ -2309,7 +2330,7 @@ async function canonicalizeColumnDefault(
 	try {
 		await adapter.transaction((tx) =>
 			tx.executeScratchDdl(
-				`ALTER TABLE ${tempTable} ALTER COLUMN ${quoteIdent(databaseColumnName, 'column')} SET DEFAULT ${formattedDefault}`,
+				`ALTER TABLE ${quoteIdent(tempTableName, 'table')} ALTER COLUMN ${quoteIdent(databaseColumnName, 'column')} SET DEFAULT ${formattedDefault}`,
 			),
 		);
 	} catch (error) {
@@ -2547,20 +2568,25 @@ async function canonicalizeTableChecks(
 	names: CheckCanonicalizationNameScope,
 	canonicalizeDatabaseChecks: boolean,
 ): Promise<CanonicalizedTableChecks> {
-	const tempTableName = `${names.tempPrefix}_${targetIndex}`;
-	const tempTable = quoteIdent(tempTableName, 'table');
+	const ownTableName = `${names.tempPrefix}_${targetIndex}`;
+	let tempTableName = ownTableName;
 	const canonicalChecks = [...target.checks];
 
 	try {
 		if (target.dbTable === undefined) {
 			await adapter.transaction((tx) =>
-				createDesiredScratchRelation(tx, tempTable, target.modelTable, options),
+				createDesiredScratchRelation(
+					tx,
+					quoteIdent(ownTableName, 'table'),
+					target.modelTable,
+					options,
+				),
 			);
 		} else {
 			const databaseTable = target.dbTable;
-			await adapter.transaction((tx) =>
+			tempTableName = await adapter.transaction((tx) =>
 				createProjectedScratchRelation(tx, {
-					tempTable,
+					ownName: ownTableName,
 					desiredTable: target.modelTable,
 					databaseTable,
 					liveRelation: qualifiedRelationName(target.dbTableName, options),
@@ -2579,6 +2605,7 @@ async function canonicalizeTableChecks(
 		throw error;
 	}
 
+	const tempTable = quoteIdent(tempTableName, 'table');
 	const tempConstraintNamesByIndex = new Map<number, string>();
 	for (let i = 0; i < target.checks.length; i++) {
 		const check = target.checks[i]!;
@@ -2689,7 +2716,6 @@ async function canonicalizeTableChecks(
 		}
 	}
 
-	const liveTableName = `${tempTableName}_live`;
 	const different = [...tempConstraintNamesByIndex.keys()].flatMap((i) => {
 		const live = canonicalDatabaseChecks.find(
 			(candidate) => candidate.name === target.dbCheckNames[i],
@@ -2703,9 +2729,9 @@ async function canonicalizeTableChecks(
 			: [{ i, live: live.expression }];
 	});
 	if (different.length > 0) {
-		await createLiveScratchRelation(
+		const liveTableName = await createLiveScratchRelation(
 			adapter,
-			liveTableName,
+			`${ownTableName}_live`,
 			qualifiedRelationName(target.dbTableName, options),
 		);
 		const agree = (
@@ -2823,23 +2849,20 @@ function toScratchColumn(
  * PostgreSQL to re-resolve its untouched types.  `LIKE` keeps catalog type OIDs,
  * collations, and NOT NULL exactly as they are on the live relation; the small
  * projection below mirrors only column operations the migration will emit.
- * Defaults are intentionally not copied and are never projected here: the
- * expression currently under proof is the sole SET DEFAULT operation.
+ * Defaults are intentionally not copied and are never projected here: only an
+ * expression under proof is set as a default. Returns the name of the copy.
  */
 async function createProjectedScratchRelation(
 	adapter: ExpressionScope,
 	request: {
-		readonly tempTable: string;
+		readonly ownName: string;
 		readonly desiredTable: TableIR;
 		readonly databaseTable: TableIR;
 		readonly liveRelation: string;
 		readonly options: CanonicalizationOptions | undefined;
 	},
-): Promise<void> {
-	await adapter.executeScratchDdl(
-		`CREATE TEMP TABLE ${request.tempTable} (LIKE ${request.liveRelation}) ON COMMIT DROP`,
-	);
-
+): Promise<string> {
+	const changes: string[] = [];
 	const desiredByDatabaseName = new Map(
 		request.desiredTable.columns.map((column) => [column.name, column]),
 	);
@@ -2849,17 +2872,15 @@ async function createProjectedScratchRelation(
 
 	for (const databaseColumn of request.databaseTable.columns) {
 		if (desiredByDatabaseName.has(databaseColumn.name)) continue;
-		await adapter.executeScratchDdl(
-			`ALTER TABLE ${request.tempTable} DROP COLUMN ${quoteIdent(databaseColumn.name, 'column')}`,
-		);
+		changes.push(`DROP COLUMN ${quoteIdent(databaseColumn.name, 'column')}`);
 	}
 
 	for (const desiredColumn of request.desiredTable.columns) {
 		const databaseName = desiredColumn.name;
 		const databaseColumn = databaseByName.get(databaseName);
 		if (databaseColumn === undefined) {
-			await adapter.executeScratchDdl(
-				`ALTER TABLE ${request.tempTable} ADD COLUMN ${generateColumnDef(
+			changes.push(
+				`ADD COLUMN ${generateColumnDef(
 					toScratchColumn(desiredColumn, databaseByName),
 					request.options?.schemaName,
 				)}`,
@@ -2874,16 +2895,22 @@ async function createProjectedScratchRelation(
 			const collation = desiredColumn.collation
 				? ` COLLATE ${quoteCollation(desiredColumn.collation)}`
 				: '';
-			await adapter.executeScratchDdl(
-				`ALTER TABLE ${request.tempTable} ALTER COLUMN ${quoteIdent(databaseName, 'column')} TYPE ${mapColumnType(desiredColumn, request.options?.schemaName)}${collation}`,
+			changes.push(
+				`ALTER COLUMN ${quoteIdent(databaseName, 'column')} TYPE ${mapColumnType(desiredColumn, request.options?.schemaName)}${collation}`,
 			);
 		}
 		if (desiredColumn.nullable !== databaseColumn.nullable) {
-			await adapter.executeScratchDdl(
-				`ALTER TABLE ${request.tempTable} ALTER COLUMN ${quoteIdent(databaseName, 'column')} ${desiredColumn.nullable ? 'DROP NOT NULL' : 'SET NOT NULL'}`,
+			changes.push(
+				`ALTER COLUMN ${quoteIdent(databaseName, 'column')} ${desiredColumn.nullable ? 'DROP NOT NULL' : 'SET NOT NULL'}`,
 			);
 		}
 	}
+	return createScratchCopy(
+		adapter,
+		request.ownName,
+		request.liveRelation,
+		changes,
+	);
 }
 
 /** Desired-shape construction remains necessary only when no live relation exists. */
@@ -2914,7 +2941,10 @@ function scratchColumnTypeChanged(
 			{ ...database, originalDbType: database.originalDbType },
 		);
 	}
-	return !scratchTypesEquivalent(desired.type, database.type);
+	return (
+		!scratchTypesEquivalent(desired.type, database.type) &&
+		!emitsLiveBuiltInType(desired, database)
+	);
 }
 
 function scratchTypesEquivalent(desired: string, database: string): boolean {

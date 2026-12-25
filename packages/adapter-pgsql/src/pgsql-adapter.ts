@@ -863,7 +863,7 @@ type StatementExecutionOptions = {
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
 	/** Set only for dbsp's own grouped scratch text: several results are expected. */
-	readonly severalCommands?: boolean;
+	readonly severalCommands?: (ran: number) => void;
 	readonly positional?: boolean;
 	/** Ask for text results whatever the binary setting of the client. */
 	readonly textResults?: true;
@@ -7941,9 +7941,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		);
 		if (rollbackOnlyScope)
 			registerPgGroupedTextSender(scoped, async (sql) => {
+				let commands = 0;
 				await scoped.executeQueryProtectingOpenTransaction(sql, undefined, {
-					severalCommands: true,
+					severalCommands: (ran) => {
+						commands = ran;
+					},
 				});
+				return commands;
 			});
 		return scoped;
 	}
@@ -9671,7 +9675,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					rawResult,
 					allowedScopeToken,
 				);
-				if (options.severalCommands !== true)
+				if (options.severalCommands !== undefined)
+					options.severalCommands(
+						Array.isArray(rawResult) ? rawResult.length : 1,
+					);
+				else
 					this.assertNoMultiCommandRawCall(
 						executor,
 						rawResult,

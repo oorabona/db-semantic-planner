@@ -642,8 +642,11 @@ to be read, not which one was running.
 An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `search_path` and
 `standard_conforming_strings` are put back after each statement on a temporary table. A trigger that
 changes another setting can change what is compared. When expressions are sent together, a trigger that
-reads the text of the running query, with `current_query()` for example, sees many statements at once,
-and the temporary tables and views are not created in the same order as one expression at a time.
+reads the text of the running query, with `current_query()` for example, sees many statements at once.
+The expressions of an existing table then share a temporary copy of it, with a second copy when its
+columns change and a text must be read a second time. So there can be fewer temporary tables than with
+one expression at a time, in another order, and one can hold several expressions: a trigger that decides
+on what else a temporary table holds can change what is compared.
 
 ## Application steps
 
@@ -936,8 +939,8 @@ if (result.kind !== 'no-drift') throw new Error(`expected no-drift, got ${result
 
 ## Going back to version 13.2.0
 
-Version 13.2.0 of `@dbsp/adapter-pgsql` can check, migrate and adopt on a database that the next major
-version has used, with a model written for 13.2.0. Finish any interrupted migration or stored plan
+Version 13.2.0 of `@dbsp/adapter-pgsql` can check, migrate and adopt on a database that version 14.0.0
+has used, with a model written for 13.2.0. Finish any interrupted migration or stored plan
 first. Version 13.2.0 does not see the attributes of foreign keys that it cannot declare, such as
 `MATCH FULL`: it reports no drift on them.
 
