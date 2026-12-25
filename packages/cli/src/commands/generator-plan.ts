@@ -637,11 +637,13 @@ export async function runGeneratorPlan(input: {
 				schema,
 				dbCasing,
 			});
-			const ambiguous = compared.changes.find(
-				({ kind }) => kind === 'foreign_key_ambiguous',
+			const refused = compared.changes.find(
+				({ kind }) =>
+					kind === 'foreign_key_ambiguous' ||
+					kind === 'policy_roles_undeclared',
 			);
-			if (ambiguous)
-				throw new Error(`generator planning refuses ${ambiguous.details}`);
+			if (refused)
+				throw new Error(`generator planning refuses ${refused.details}`);
 			if (compared.changes.length > 0) adoptionMismatches.add(physicalName);
 		}
 		const database = await databaseId(pool);
@@ -726,6 +728,7 @@ export async function runGeneratorPlan(input: {
 				change.kind === 'foreign_key_ambiguous' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
+				change.kind === 'policy_roles_undeclared' ||
 				needsDataMigration(change),
 		);
 		if (blocking)
