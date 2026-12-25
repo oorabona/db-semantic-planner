@@ -73,7 +73,7 @@ describe('include option refusals', () => {
 	it('refuses join limit with useful guidance', () =>
 		exactError(
 			() => compile({ relation: 'posts', join: 'left', limit: 1 }),
-			"Invalid include: Include include[0](posts) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).",
+			"Invalid include: Include include[0](posts) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output).",
 		));
 	it('refuses lateral orderBy without limit', () =>
 		exactError(

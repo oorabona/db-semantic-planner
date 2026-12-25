@@ -387,17 +387,21 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 			);
 		});
 
-		// A join, lateral or not, cannot carry a to-many relation.
+		// A join, lateral or not, cannot nest the rows of a to-many relation.
 		it.runIf(strategy === 'json_agg')(
 			'reads to-many rows at one and two levels',
 			async () => {
-				const rows = (
-					await from('tops')
-						.include('mids')
-						.include('mids.leaves')
-						.orderBy('id')
-						.all()
-				).flatMap((top: Row) => top.mids) as Row[];
+				const tops: Row[] = await from('tops')
+					.include('mids')
+					.include('mids.leaves')
+					.orderBy('id')
+					.all();
+				const ids = (rows: Row[]) => rows.map(({ id }) => id).sort();
+				expect(tops.map((top) => [top.id, ids(top.mids)])).toEqual([
+					[1, [1]],
+					[2, [2, 3, 4, 5]],
+				]);
+				const rows: Row[] = tops.flatMap((top) => top.mids);
 				const mids = [byId(rows, 1), byId(rows, 2)];
 				check(mids[0], mids[1]);
 				check(mids[0]?.leaves[0], mids[1]?.leaves[0]);

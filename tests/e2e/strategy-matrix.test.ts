@@ -580,7 +580,7 @@ describe('E2E-004: Strategy Matrix', () => {
 				.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
 				.include('posts');
 			await expect(query.all()).rejects.toThrow(
-				"Invalid include: Include include[0](posts) cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation: it would repeat the root row for each related row. Remove that default.",
+				"Invalid include: Include include[0](posts) cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation: a lateral join gives one row per related row, not one list per root row. Remove that default.",
 			);
 			await expect(query.all()).rejects.toBeInstanceOf(InvalidOperationError);
 		});

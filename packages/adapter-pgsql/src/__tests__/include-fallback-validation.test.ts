@@ -40,7 +40,7 @@ describe('#911 fallback includes are planned and validated', () => {
 		],
 		[
 			{ limit: 2 },
-			"Invalid include: Include include[0](enclosing_symbol) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).",
+			"Invalid include: Include include[0](enclosing_symbol) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output).",
 		],
 		[
 			{ orderBy: [{ field: 'name', direction: 'asc' }] },
@@ -56,7 +56,7 @@ describe('#911 fallback includes are planned and validated', () => {
 		],
 		[
 			{ include: [{ relation: 'source_file', join: 'left', limit: 1 }] },
-			"Invalid include: Include include[0].include[0](enclosing_symbol.source_file) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).",
+			"Invalid include: Include include[0].include[0](enclosing_symbol.source_file) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output).",
 		],
 		[
 			{

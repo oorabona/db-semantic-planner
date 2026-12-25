@@ -248,6 +248,7 @@ interface PlannerState {
 	decisionCounters: Record<DecisionType, number>;
 	relationAccessCounts: Map<string, string[]>; // relation path -> intent paths
 	visitedIncludes: Set<string>; // For circular detection
+	readonly includesAs?: PlanScope['includesAs'];
 }
 
 // ============================================================================
@@ -271,6 +272,8 @@ export interface PlanScope {
 	readonly classifySource?:
 		| ((name: string) => ResolvedRange['source'])
 		| undefined;
+	/** The one strategy that the caller compiles nested includes with, whatever a hint or a default asks for. */
+	readonly includesAs?: 'json_agg';
 	/** A scalar subquery body: ranges are allocated by the enclosing query's allocator. */
 	readonly nested?: {
 		readonly allocator: RangeAllocator;
@@ -350,6 +353,7 @@ export function planInScope(
 		},
 		relationAccessCounts: new Map(),
 		visitedIncludes: new Set(),
+		...(scope.includesAs && { includesAs: scope.includesAs }),
 	};
 
 	const opts: Required<PlanOptions> = {
@@ -1424,6 +1428,8 @@ function processInclude(
 	let resolution: IncludeStrategyResolution;
 	if (isRecursiveInclude) {
 		resolution = { strategy: 'cte', source: 'recursive' };
+	} else if (state.includesAs && include.strategy !== 'flat') {
+		resolution = { strategy: state.includesAs, source: 'nested output' };
 	} else {
 		resolution =
 			include.strategy === 'flat'
@@ -1465,7 +1471,7 @@ function processInclude(
 				resolution.source === 'relation hint'
 					? `the includeStrategy hint of relation '${relation.name}'`
 					: 'the defaultIncludeStrategy'
-			}, for a to-many relation: it would repeat the root row for each related row. ${
+			}, for a to-many relation: a lateral join gives one row per related row, not one list per root row. ${
 				resolution.source === 'relation hint'
 					? 'Change that hint.'
 					: 'Remove that default.'
@@ -1886,7 +1892,7 @@ export function validateIncludeOptions(
 					'include',
 					`Include ${optionPath} ${option} is not supported by '${includeStrategy}' strategy.` +
 						(includeStrategy === 'join' && option === 'limit'
-							? ' Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).'
+							? ' Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output).'
 							: ''),
 				);
 			}

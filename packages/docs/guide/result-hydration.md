@@ -111,7 +111,7 @@ No deduplication is needed in the hydrator.
 
 ### Explicit JOIN for hasMany
 
-`hasMany` join includes are refused by `plan()`, whether selected explicitly, by a relation hint, or by a default. Use `.join()` or NQL `| flat` for a flat rowset, or a `json_agg` include for nested rows. A nested `lateral` include of a `hasMany` relation is refused too, from a relation hint or a default: it would repeat the root row for each related row.
+`hasMany` join includes are refused by `plan()`, whether selected explicitly, by a relation hint, or by a default. Use `.join()` or NQL `| flat` for a flat rowset, or a `json_agg` include for nested rows. A nested `lateral` include of a `hasMany` relation is refused too, from a relation hint or a default: a lateral join gives one row per related row, not one list per root row.
 
 ## Recursive Include Depth
 
@@ -211,7 +211,7 @@ before aggregation, independently at each nested depth. Omitted null placement u
 Lateral limits order rows inside the subquery before limiting each parent;
 lateral `orderBy` without a limit is refused because flat row order is not
 observable without root ordering. Join refuses `orderBy` and `limit`; remove an
-explicit join or use `json_agg` or lateral for per-parent limits. Ordinary and
+explicit join or use `json_agg`, or lateral for a to-one relation or flat output, for per-parent limits. Ordinary and
 recursive CTE includes refuse `limit` and `orderBy`, including nested includes.
 Include ordering accepts fields only; runtime expressions are refused with the
 include path and option. `json_agg` builds wide field projections and child
