@@ -1,4 +1,5 @@
 import type { ResourceAddress } from '@dbsp/types';
+import { type PgRead, pgReadText } from './pg-read.js';
 
 export interface PgCatalogueIdentityQueryable {
 	query(
@@ -30,6 +31,26 @@ function parentOf(address: ResourceAddress): ResourceAddress {
 	return address.parent;
 }
 
+/** The statement that reads the live identity of a table or of a sequence. */
+export function pgCatalogueIdentityRead(address: ResourceAddress): PgRead {
+	const kinds =
+		address.kind === 'table'
+			? "IN ('r', 'p', 'f')"
+			: address.kind === 'sequence'
+				? "= 'S'"
+				: undefined;
+	if (kinds === undefined)
+		throw new Error(
+			`catalogue identity of ${address.kind} ${address.name} has a statement of its own`,
+		);
+	return {
+		statement: (parameter) =>
+			`SELECT relation.oid::text AS oid FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = ${parameter(1)} AND relation.relname = ${parameter(2)} AND relation.relkind ${kinds}`,
+		types: ['name', 'name'],
+		values: [schemaOf(address), address.name],
+	};
+}
+
 /**
  * Re-read the PostgreSQL catalogue identity for one managed address. The
  * adapter deliberately returns absence as undefined; callers decide whether an
@@ -42,13 +63,11 @@ export async function readPgCatalogueIdentity(
 	let row: Record<string, unknown> | undefined;
 	switch (address.kind) {
 		case 'table':
-			row = (
-				await executor.query(
-					`SELECT relation.oid::text AS oid FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = $1 AND relation.relname = $2 AND relation.relkind IN ('r', 'p', 'f')`,
-					[schemaOf(address), address.name],
-				)
-			).rows[0];
+		case 'sequence': {
+			const read = pgCatalogueIdentityRead(address);
+			row = (await executor.query(pgReadText(read), read.values)).rows[0];
 			break;
+		}
 		case 'index':
 			{
 				const parent = parentOf(address);
@@ -59,14 +78,6 @@ export async function readPgCatalogueIdentity(
 					)
 				).rows[0];
 			}
-			break;
-		case 'sequence':
-			row = (
-				await executor.query(
-					`SELECT relation.oid::text AS oid FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = $1 AND relation.relname = $2 AND relation.relkind = 'S'`,
-					[schemaOf(address), address.name],
-				)
-			).rows[0];
 			break;
 		case 'enum':
 			row = (
