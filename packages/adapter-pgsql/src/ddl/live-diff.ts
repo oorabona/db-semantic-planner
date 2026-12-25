@@ -1308,7 +1308,11 @@ async function proveRespelledIndexes(
 			database.tables.get(table)?.indexes.map((index) => [index.name, index]),
 		);
 		return declared.indexes.flatMap((expected) => {
-			if (!expected.expressions?.length && !expected.opclass) return [];
+			if (
+				!expected.expressions?.length &&
+				Object.keys(expected.opclass ?? {}).length === 0
+			)
+				return [];
 			const name = indexReplacementKey(table, expected);
 			const found = live.get(name);
 			return found === undefined ||
@@ -1320,10 +1324,11 @@ async function proveRespelledIndexes(
 	const proven = new Set<string>();
 	if (candidates.length === 0) return proven;
 	await adapter.withScratchScope(async (scratch) => {
-		const [privilege] = await scratch.executeRaw<{ temporary: boolean }>(
-			"SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AS temporary",
+		// Neither a read-only transaction nor a standby accepts a temporary table.
+		const [session] = await scratch.executeRaw<{ temporary: boolean }>(
+			"SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AND pg_catalog.current_setting('transaction_read_only') = 'off' AS temporary",
 		);
-		if (privilege?.temporary !== true) return;
+		if (session?.temporary !== true) return;
 		for (const { table, name, expected } of candidates)
 			try {
 				const same = await scratch.withScratchScope(async (scope) => {

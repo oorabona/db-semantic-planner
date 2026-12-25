@@ -18,6 +18,7 @@
  * The caller holds the parent table lock it needs; this proof takes none.
  */
 import type { IndexIR } from '@dbsp/types';
+import { renamedIndex } from '../expression-provenance.js';
 import { pgScratchDdlRunner } from '../transition/generated-ddl-settings.js';
 import { generateCreateIndex } from './ddl-generator.js';
 import { DEFAULT_DDL_LOCK_TIMEOUT_MS } from './lock-timeout.js';
@@ -244,7 +245,7 @@ const VALIDITY_FIELDS: ReadonlySet<PgIndexDefinitionField> = new Set([
  */
 export async function pgIndexHasDefinitionInRolledBackScope(
 	executor: Queryable,
-	input: PgIndexDefinitionProofInput,
+	input: Omit<PgIndexDefinitionProofInput, 'relationOid'>,
 ): Promise<boolean> {
 	const live = await observePgIndex(executor, input);
 	if (!live) return false;
@@ -268,7 +269,7 @@ async function compareWithScratchIndex(
 	const scratchIndex = `dbsp_index_proof_index_${suffix}`;
 	const scratchSql = generateCreateIndex(
 		scratchTable,
-		{ ...input.expected, name: scratchIndex },
+		renamedIndex(input.expected, scratchIndex),
 		undefined,
 	);
 	const privilege = (

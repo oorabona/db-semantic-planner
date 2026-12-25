@@ -20269,6 +20269,7 @@ describe('PostgreSQL schema migration', () => {
 					const target = await managedTables([table]);
 					const pool = await getTestPool();
 					const before = await liveIndexOid(target, 'keyed_index');
+					expect(before).not.toBeNull();
 					await expect(
 						migratePgInternal(pool, model([table]), {
 							schema: target,
@@ -20332,26 +20333,207 @@ describe('PostgreSQL schema migration', () => {
 				);
 			});
 
-			it('an index PostgreSQL cannot build hides neither itself nor the next one', async () => {
-				const table = keyed({ columns: [], expressions: ['lower( code )'] });
-				const indexes = (first: string) => ({
-					...table,
-					indexes: [
-						{ name: 'a_index', columns: [], expressions: [first] },
-						...table.indexes,
+			it.each([
+				['a missing column', 'upper(gone)'],
+				['a value that is not of its type', "(code || 'x'::integer::text)"],
+			])(
+				'an index PostgreSQL cannot build hides neither itself nor the next one: %s',
+				async (_name, refused) => {
+					const table = keyed({ columns: [], expressions: ['lower( code )'] });
+					const indexes = (first: string) => ({
+						...table,
+						indexes: [
+							{ name: 'a_index', columns: [], expressions: [first] },
+							...table.indexes,
+						],
+					});
+					const target = await managedTables([indexes('upper(code)')]);
+					await expect(
+						migratePgInternal(await getTestPool(), model([indexes(refused)]), {
+							schema: target,
+							mode: 'check',
+						}),
+					).rejects.toMatchObject({
+						refusal: 'unsupported-change',
+						changes: [{ kind: 'create_index', index: 'a_index' }],
+					});
+				},
+			);
+
+			describe('compared without converge', () => {
+				type Index = Omit<TableIR['indexes'][number], 'name'>;
+				/** The changes and pairs found, and the temporary copies asked for. */
+				async function compared(
+					live: string,
+					index: Index,
+					options: Record<string, unknown> = {},
+					before = '',
+				) {
+					const target = await indexSchema();
+					const pool = await getTestPool();
+					await pool.query(
+						`CREATE TABLE "${target}".keyed (id integer PRIMARY KEY, code text, group_id integer)`,
+					);
+					await pool.query(live.replace(' ON keyed', ` ON "${target}".keyed`));
+					const client = await pool.connect();
+					const copies: string[] = [];
+					try {
+						await client.query('BEGIN');
+						if (before) await client.query(before);
+						const query = client.query.bind(client) as (
+							...args: unknown[]
+						) => unknown;
+						client.query = ((...args: unknown[]) => {
+							const sql =
+								typeof args[0] === 'string'
+									? args[0]
+									: (args[0] as { text: string }).text;
+							if (/CREATE TEMP TABLE "dbsp_index_proof/.test(sql))
+								copies.push(sql.slice(sql.indexOf('(LIKE')));
+							return query(...args);
+						}) as typeof client.query;
+						const diff = await comparePgDatabaseSchema(
+							createPgAdapter(client, { borrowedClient: true }),
+							model([keyed(index)]),
+							{ schema: target, ...options },
+						);
+						const left = await query(
+							"SELECT 1 FROM pg_catalog.pg_class WHERE relname LIKE 'dbsp_index_proof%' AND relnamespace = pg_catalog.pg_my_temp_schema()",
+						);
+						return {
+							kinds: diff.changes.map((change) => change.kind).sort(),
+							pairs: diff.matches?.indexes.map((pair) => [
+								pair.declared.expressions,
+								pair.live.columns,
+							]),
+							copies: copies.map((copy) => copy.replace(target, 'S')),
+							left: (left as { rows: unknown[] }).rows,
+						};
+					} finally {
+						delete (client as { query?: unknown }).query;
+						await client.query('ROLLBACK');
+						client.release();
+					}
+				}
+				const changed = ['create_index', 'drop_index'];
+				const oneCopy = [
+					'(LIKE "S"."keyed" INCLUDING DEFAULTS INCLUDING IDENTITY)',
+				];
+				const spaced = { columns: [], expressions: ['lower( code )'] };
+				const stored = 'CREATE INDEX keyed_index ON keyed (lower(code))';
+
+				it('builds on one temporary copy, removes it, and keeps the declaration in the pair', async () => {
+					await expect(
+						compared(
+							'CREATE INDEX keyed_index ON keyed (lower(code), group_id)',
+							{ columns: [], expressions: ['lower(code)', 'group_id'] },
+						),
+					).resolves.toEqual({
+						kinds: [],
+						pairs: [[['lower(code)', 'group_id'], ['group_id']]],
+						copies: oneCopy,
+						left: [],
+					});
+				});
+
+				it.each([
+					[
+						'the texts are equal',
+						'CREATE INDEX keyed_index ON keyed (lower(code), group_id)',
+						{ columns: ['group_id'], expressions: ['lower(code)'] },
+						[],
 					],
+					[
+						'the index has no expression and no operator class',
+						'CREATE INDEX keyed_index ON keyed (code)',
+						{ columns: ['code'], unique: true, opclass: {} },
+						changed,
+					],
+					[
+						'no live index has the name',
+						'CREATE INDEX other_index ON keyed (upper(code))',
+						spaced,
+						changed,
+					],
+				] as [string, string, Index, string[]][])(
+					'makes no copy when %s',
+					async (_name, live, index, kinds) => {
+						await expect(compared(live, index)).resolves.toMatchObject({
+							kinds,
+							copies: [],
+						});
+					},
+				);
+
+				it.each([
+					[
+						'canonicalizeExpressions: false',
+						{ canonicalizeExpressions: false },
+						'',
+					],
+					['a read-only transaction', {}, 'SET TRANSACTION READ ONLY'],
+				])('compares the texts with %s', async (_name, options, before) => {
+					await expect(
+						compared(stored, spaced, options, before),
+					).resolves.toMatchObject({ kinds: changed, copies: [] });
 				});
-				const target = await managedTables([indexes('upper(code)')]);
-				await expect(
-					migratePgInternal(
-						await getTestPool(),
-						model([indexes('upper(gone)')]),
-						{ schema: target, mode: 'check' },
-					),
-				).rejects.toMatchObject({
-					refusal: 'unsupported-change',
-					changes: [{ kind: 'create_index', index: 'a_index' }],
+
+				it('still refuses an index expression in strict mode', async () => {
+					await expect(
+						compared(stored, spaced, {
+							requireExpressionCanonicalization: true,
+						}),
+					).rejects.toMatchObject({
+						name: 'ExpressionCanonicalizationUnavailableError',
+					});
 				});
+
+				it.each([
+					[
+						'an expression and a predicate',
+						"CREATE INDEX keyed_index ON keyed (lower(code)) WHERE code <> 'x'",
+						{ ...spaced, where: "code <> 'x'" },
+					],
+					[
+						'an operator class and a predicate with a backslash',
+						"CREATE INDEX keyed_index ON keyed (group_id) WHERE code ~ E'\\\\d+'",
+						{
+							columns: ['group_id'],
+							opclass: { group_id: 'int4_ops' },
+							where: "code ~ E'\\\\d+'",
+						},
+					],
+				] as [string, string, Index][])(
+					'pairs %s',
+					async (_name, live, index) => {
+						await expect(compared(live, index)).resolves.toMatchObject({
+							kinds: [],
+							copies: oneCopy,
+						});
+					},
+				);
+
+				it.each([
+					['the method', 'USING hash (code)', {}],
+					['an included column', '(code) INCLUDE (id)', {}],
+					['a storage parameter', '(code) WITH (fillfactor = 70)', {}],
+					[
+						'the predicate',
+						'(code) WHERE group_id > 1',
+						{ where: 'group_id > 2' },
+					],
+					['NULLS NOT DISTINCT', '(code) NULLS NOT DISTINCT', { unique: true }],
+				] as [string, string, Partial<Index>][])(
+					'tells %s apart',
+					async (_name, definition, facts) => {
+						await expect(
+							compared(
+								`CREATE ${facts.unique ? 'UNIQUE ' : ''}INDEX keyed_index ON keyed ${definition}`,
+								{ columns: ['code'], opclass: { code: 'text_ops' }, ...facts },
+							),
+						).resolves.toMatchObject({ kinds: changed, copies: oneCopy });
+					},
+				);
 			});
 
 			it('another order of the keys is still a difference', async () => {

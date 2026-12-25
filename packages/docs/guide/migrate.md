@@ -269,7 +269,9 @@ managed by dbsp follows its own rules above.
   An index with an expression or an operator class can be declared in another form than the one
   PostgreSQL stores, such as `lower(code)` for `lower((code)::text)`: when the two texts differ,
   PostgreSQL builds the declared index on a temporary copy of the table and the definitions are
-  compared. A role that may not create temporary tables gets the comparison of the texts.
+  compared. The texts are compared when the role may not create temporary tables, when the
+  transaction is read-only, or when PostgreSQL cannot build the index on the copy, as for an
+  expression that names its own table (`lower(employees.code)`).
 - **Foreign key on an existing table.** Planned as two steps in the same call, with no option: an
   `add_foreign_key` that adds the constraint `NOT VALID`, then a `validate_constraint` that validates
   it. The addition takes `SHARE ROW EXCLUSIVE` on both tables, briefly; while it waits for its lock,
@@ -615,6 +617,7 @@ tables when all of this holds:
 - the schema matches the model, and every object has its ledger record;
 - PostgreSQL accepts every expression and every common read;
 - the role may create temporary tables;
+- no index with an expression or an operator class differs in its text from the one read back;
 - the program has no [application steps](#application-steps), which send queries of their own.
 
 It was 53 to 64 on the schemas we measured, with foreign keys, CHECKs, defaults, indexes and
@@ -631,6 +634,8 @@ A call sends more queries when:
   default, and its `rejectedPredicates` field for a predicate. `dbsp verify` prints the message only.
   When PostgreSQL accepts an expression but refuses to read its own text a second time, the
   comparison goes on and can report a difference.
+- **An index with an expression or an operator class differs in its text from the one read back.** Each
+  such index takes about eight more queries, to compare the two definitions.
 - **The role may not create temporary tables.** No expressions are sent together, and the warnings and
   refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
   when the database has a partial index on columns and the model declares none.
