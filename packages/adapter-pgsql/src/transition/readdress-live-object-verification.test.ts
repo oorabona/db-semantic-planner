@@ -1393,6 +1393,8 @@ describe('re-address member declarations, read by the root rule', () => {
 		);
 	const identityObservation = {
 		value: { kind: 'index', name: 'orders_idx' },
+		digest: 'f8ce4a07c7f7ec6b9406e9770eb9c593b607dfbe9154760bc991556b3b096073',
+		payloadKind: 'generated-identity-observation',
 	};
 
 	const v2 = { postconditionVersion: 2, kind: 'index', name: 'orders_idx' };
@@ -1458,6 +1460,7 @@ describe('re-address member declarations, read by the root rule', () => {
 			detail:
 				'index "tenant"."orders"."orders_idx": generated postcondition version is no longer interpretable; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
 		});
+		expect(mocks.execute).not.toHaveBeenCalled();
 	});
 
 	it('transfers a member valid version 3 declaration unchanged and observes it by identity', async () => {
@@ -1468,7 +1471,7 @@ describe('re-address member declarations, read by the root rule', () => {
 			digest: columnV3.digest,
 			payloadKind: 'generated-declaration',
 		});
-		expect(member(seen)).toMatchObject({ targetObserved: identityObservation });
+		expect(member(seen)?.targetObserved).toEqual(identityObservation);
 		expect(member(seen)).not.toHaveProperty('postDdlReadBack');
 		expect(member(seen)).not.toHaveProperty('untracked');
 	});
@@ -1495,8 +1498,8 @@ describe('re-address member declarations, read by the root rule', () => {
 			'158b9cd2cd718bcbe2dca07b0b245ab75cdeb7e954eee3024c604ed42af3d882',
 		],
 		[
-			'a form dbsp does not produce',
-			{ note: ['kept'], weight: 2 },
+			'a form dbsp does not produce, under an older name',
+			{ note: ['kept'], weight: 2, name: 'old_idx' },
 			{ note: ['kept'], weight: 2, name: 'orders_idx' },
 			'489d84f411991ed7e24e1f7d43009296ee9bb5a8ee5903ae6e3b6117e22cbef4',
 		],
@@ -1513,16 +1516,18 @@ describe('re-address member declarations, read by the root rule', () => {
 				digest,
 				payloadKind: 'generated-declaration',
 			});
-			expect(member(seen)).toMatchObject({
-				targetObserved: identityObservation,
-			});
+			expect(member(seen)?.targetObserved).toEqual(identityObservation);
 			expect(member(seen)).not.toHaveProperty('postDdlReadBack');
 			expect(member(seen)).not.toHaveProperty('untracked');
-			// Used for no proof: the decoder never reads it.
+			// Used for no proof: the decoder reads no unversioned payload, the
+			// recorded one or its re-keyed copy.
 			expect(
 				mocks.decode.mock.calls.filter(
 					(call) =>
-						(call[0] as LedgerPayload).digest === canonicalJsonDigest(value),
+						!Object.hasOwn(
+							(call[0] as { readonly value: object }).value,
+							'postconditionVersion',
+						),
 				),
 			).toEqual([]);
 		},
@@ -1543,13 +1548,13 @@ describe('re-address member declarations, read by the root rule', () => {
 	it('admits a managed member with no recorded declaration, observed by identity', async () => {
 		const seen = setupMember(undefined);
 		await expect(run()).resolves.toMatchObject({ outcome: 'completed' });
-		expect(member(seen)).toMatchObject({
-			targetDeclared: {
-				value: { kind: 'index', name: 'orders_idx' },
-				digest: canonicalJsonDigest({ kind: 'index', name: 'orders_idx' }),
-			},
-			targetObserved: identityObservation,
+		expect(member(seen)?.targetDeclared).toEqual({
+			value: { kind: 'index', name: 'orders_idx' },
+			digest:
+				'f8ce4a07c7f7ec6b9406e9770eb9c593b607dfbe9154760bc991556b3b096073',
+			payloadKind: 'generated-declaration',
 		});
+		expect(member(seen)?.targetObserved).toEqual(identityObservation);
 		expect(member(seen)).not.toHaveProperty('postDdlReadBack');
 		expect(member(seen)).not.toHaveProperty('untracked');
 	});

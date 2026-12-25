@@ -1701,68 +1701,78 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		exitCode: 0,
 	};
 
-	it('renames a table it created twice, with and without a plain apply between, and back to its first name', async () => {
-		const { schema, databaseId, before } = await managedEmployees();
-		const oid = before.tables[0].oid;
-		const pool = await getTestPool();
-		/** The table's state and its index names: a move keeps the key's name. */
-		const at = async (name: string) => {
-			expect(await state(schema)).toEqual({
-				tables: [{ name, oid }],
-				columns: [
-					`${name}.id integer not null`,
-					`${name}.area integer not null`,
-				],
-				constraints: ['PRIMARY KEY (id)'],
-				events: expect.any(Number),
-				rows: [{ id: 1, area: 7 }],
-			});
-			expect(
+	it.each([
+		['directly', false],
+		['with a plain apply between', true],
+	] as const)(
+		'renames a table it created twice %s, and back to its first name',
+		async (_label, between) => {
+			const { schema, databaseId, before } = await managedEmployees();
+			const oid = before.tables[0].oid;
+			const pool = await getTestPool();
+			const keys = async () =>
 				(
 					await pool.query(
-						`SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename NOT LIKE 'dbsp_%' ORDER BY 1`,
+						`SELECT indexname, (quote_ident(schemaname) || '.' || quote_ident(indexname))::regclass::oid::int AS oid
+					   FROM pg_indexes WHERE schemaname = $1 AND tablename NOT LIKE 'dbsp_%' ORDER BY 1`,
 						[schema],
 					)
-				).rows.map((row) => row.indexname),
-			).toEqual(['pk_employees']);
-			expect(await stableState(schema, databaseId, name)).toBe('managed');
-		};
-		const plain = async (name: string) => {
+				).rows;
+			const [key] = await keys();
+			/** The table's state and its index names: a move keeps the key's name. */
+			const at = async (name: string) => {
+				expect(await state(schema)).toEqual({
+					tables: [{ name, oid }],
+					columns: [
+						`${name}.id integer not null`,
+						`${name}.area integer not null`,
+					],
+					constraints: ['PRIMARY KEY (id)'],
+					events: expect.any(Number),
+					rows: [{ id: 1, area: 7 }],
+				});
+				// The key keeps its name and its index.
+				expect(await keys()).toEqual([
+					{ indexname: 'pk_employees', oid: key.oid },
+				]);
+				expect(await stableState(schema, databaseId, name)).toBe('managed');
+			};
+			const plain = async (name: string) => {
+				const events = (await state(schema)).events;
+				expect(
+					await apply(schema, `schema({ ${name}: ${columns()} })`),
+				).toMatchObject({
+					document: {
+						outcome: 'not-executable',
+						plan: { proveKind: 'no-drift' },
+					},
+					exitCode: 0,
+				});
+				expect((await state(schema)).events).toBe(events);
+			};
+			expect(await apply(schema, move('employees', 'staff'))).toMatchObject(
+				COMPLETED,
+			);
+			await at('staff');
+			if (between) await plain('staff');
+			expect(await apply(schema, move('staff', 'people'))).toMatchObject(
+				COMPLETED,
+			);
+			await at('people');
+			expect(await apply(schema, move('people', 'employees'))).toMatchObject(
+				COMPLETED,
+			);
+			await at('employees');
+			await plain('employees');
+			// The last directive applied again changes nothing.
 			const events = (await state(schema)).events;
-			expect(
-				await apply(schema, `schema({ ${name}: ${columns()} })`),
-			).toMatchObject({
-				document: {
-					outcome: 'not-executable',
-					plan: { proveKind: 'no-drift' },
-				},
-				exitCode: 0,
-			});
+			expect(await apply(schema, move('people', 'employees'))).toMatchObject(
+				COMPLETED,
+			);
+			await at('employees');
 			expect((await state(schema)).events).toBe(events);
-		};
-		expect(await apply(schema, move('employees', 'staff'))).toMatchObject(
-			COMPLETED,
-		);
-		await at('staff');
-		await plain('staff');
-		// Two moves in a row, the second back to the first name.
-		expect(await apply(schema, move('staff', 'people'))).toMatchObject(
-			COMPLETED,
-		);
-		await at('people');
-		expect(await apply(schema, move('people', 'employees'))).toMatchObject(
-			COMPLETED,
-		);
-		await at('employees');
-		await plain('employees');
-		// The last directive applied again changes nothing.
-		const events = (await state(schema)).events;
-		expect(await apply(schema, move('people', 'employees'))).toMatchObject(
-			COMPLETED,
-		);
-		await at('employees');
-		expect((await state(schema)).events).toBe(events);
-	});
+		},
+	);
 
 	it('renames twice a table migratePg adopted with an index, which keeps its adoption record', async () => {
 		const { schema, database: databaseId } = await fixture();
