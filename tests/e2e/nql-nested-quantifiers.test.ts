@@ -326,6 +326,16 @@ const CASES: readonly Case[] = [
 			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
 	},
 	{
+		label:
+			'R-G6 grouped binding, relation read in a quantifier before the group by (#2178)',
+		nql: "posts | select id, writer_id | bind p\np | where some(author, name = 'u2') | group by id | select id, count(*) as n | order by id",
+		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id, count(*) AS n FROM p WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND users_exists_0.name = $1) GROUP BY p.id ORDER BY p.id ASC',
+		params: ['u2'],
+		rows: [{ id: 10, n: 1n }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
 		label: 'R-B3 binding, one level',
 		nql: 'posts | select id, writer_id | bind p\np | where some(author, id = 2) | select id',
 		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND users_exists_0.id = $1)',
