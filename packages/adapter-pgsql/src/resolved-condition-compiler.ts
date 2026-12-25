@@ -1303,7 +1303,9 @@ function compileResolvedConditionUnchecked(
 				? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
 				: [];
 			const arrayType = leftType(tree.left, ctx, state);
-			if (arrayType !== undefined && isKnownNativeArrayType(arrayType))
+			if (arrayType !== undefined && isKnownNativeArrayType(arrayType)) {
+				// As for an empty IN list, no operand is compiled.
+				if (values.length === 0) return booleanConstNode(false);
 				return compileInValues(
 					left(tree.left),
 					state,
@@ -1312,6 +1314,7 @@ function compileResolvedConditionUnchecked(
 					arrayType,
 					true,
 				);
+			}
 			const node = compileAny(
 				left(tree.left),
 				values,

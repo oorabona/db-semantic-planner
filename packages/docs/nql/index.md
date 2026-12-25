@@ -411,7 +411,7 @@ WHERE employees.name LIKE $1
 
 ### IN (Value List)
 
-Check membership against a list of values. The list is bound as one array parameter.
+Check membership against a list of values. The list is bound as one array parameter. On a column that is an array, each element is one parameter: see [queries](../guide/queries.md).
 
 ```nql
 employees | where departmentId in (1, 2, 3)

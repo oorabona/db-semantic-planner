@@ -129,7 +129,15 @@ expression it cannot support.
 
 On a column that is an array, each element of the list is one array: `inArray('tags', [['a', 'b'], ['c']])`
 finds the rows whose `tags` is `{a,b}` or `{c}`. It compiles to `tags IN ($1, $2)`, with one parameter per
-array. On any other column the list is one parameter: `status = ANY ($1)`.
+array. On any other column the list is one parameter: `status = ANY ($1)`. An empty list is a constant and has
+no parameter.
+
+dbsp must know that the column is an array: its `dbType` ends with `[]`, or it is an output that a cast to such a type
+computes. It does not know this for a domain over an array or for the result of a function. The list is then one
+parameter, and PostgreSQL refuses it. Cast the output, for example `cast(ref('computed'), 'text[]')`.
+
+In NQL, `tags in (${['a', 'b']})` gives the whole list, so its elements are `'a'` and `'b'`. To look for the array
+`{a,b}`, write the list around it: `tags in (${[['a', 'b']]})`.
 
 A query builder (`orm.select(...)`, `subquery('t').select('col')`) is a scalar subquery: `eq('id', builder)`,
 `{ id: builder }` and `{ id: { $gt: builder } }` compare with `(SELECT …)`, the object-filter operators compiling as

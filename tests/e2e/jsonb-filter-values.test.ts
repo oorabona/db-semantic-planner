@@ -17,8 +17,10 @@ import {
 	fn,
 	gt,
 	inArray,
+	inSubquery,
 	isDistinctFrom,
 	literal,
+	max,
 	neq,
 	not,
 	op,
@@ -241,9 +243,45 @@ describe('#1916 filters on JSON columns', () => {
 			expect(await ids(any('labels', []))).toEqual([]);
 			expect(await ids(inArray('labels', ['{a,b}']))).toEqual([1]);
 			expect(await ids(any('cells', [[1, 2], [3]]))).toEqual([1, 30]);
-			const rows = await scoped.nql`docs | select id, labels | bind d
-d | where labels in (${['a', 'b']}, ${['c']}) | select id | order by id`.all();
-			expect(rows).toEqual([{ id: 1 }, { id: 30 }]);
+			// The parameters of the list follow the one that comes before it.
+			const bound = scoped.nql`docs | select id, labels | bind d
+d | where id > ${0} and labels in (${['a', 'b']}, ${['c']}) | select id | order by id`;
+			const dumped = bound.dump();
+			expect(dumped.sql).toBe(
+				`WITH d AS (SELECT docs.id, docs.labels FROM ${SCHEMA}.docs) SELECT d.id FROM d WHERE d.id > $1 AND d.labels IN ($2, $3) ORDER BY d.id ASC`,
+			);
+			expect(dumped.params).toEqual([0, ['a', 'b'], ['c']]);
+			expect(await bound.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const whole = scoped.nql`docs | where labels = any(${lists}) | select id | order by id`;
+			expect(whole.dump().sql).toBe(
+				`SELECT docs.id FROM ${SCHEMA}.docs WHERE docs.labels IN ($1, $2) ORDER BY docs.id ASC`,
+			);
+			expect(await whole.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const one = scoped.nql`docs | where labels in (${[['a', 'b']]}) | select id`;
+			expect(one.dump().params).toEqual([['a', 'b']]);
+			expect(await one.all()).toEqual([{ id: 1 }]);
+
+			const negated = {
+				kind: 'in',
+				field: 'labels',
+				values: lists,
+				not: true,
+			} as unknown as Where;
+			expect(scoped.select('docs').where(negated).dump().sql).toBe(
+				`SELECT docs.* FROM ${SCHEMA}.docs WHERE docs.labels NOT IN ($1, $2)`,
+			);
+			expect(await ids(negated)).toEqual([31, 32]);
+			// Nothing is in an empty list, a NULL column included.
+			const all = await ids(not(any('labels', [])));
+			expect(all).toEqual(await ids(not(inArray('labels', []))));
+			expect(all.length).toBeGreaterThan(3);
+			// SQL answers neither true nor false when a list has a NULL.
+			expect(await ids(not(inArray('labels', [['c'], null] as never)))).toEqual(
+				[],
+			);
+			expect(await ids(inArray('labels', [['c'], null] as never))).toEqual([
+				30,
+			]);
 
 			const withNull = scoped
 				.select('docs')
@@ -256,6 +294,39 @@ d | where labels in (${['a', 'b']}, ${['c']}) | select id | order by id`.all();
 			expect(await ids(inArray('labels', [['a', null], ['c']]))).toEqual([
 				30, 32,
 			]);
+			expect(
+				scoped
+					.select('docs')
+					.where(any('labels', [['a', null], ['c']]))
+					.dump(),
+			).toMatchObject({ sql: withNull.sql, params: withNull.params });
+
+			// The schema that builds a nested query says that its column is an array.
+			const other = createOrm({
+				schema: schema({
+					docs: { id: { type: 'integer', primaryKey: true }, labels: 'text' },
+				}),
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			for (const list of [inArray('labels', lists), any('labels', lists)]) {
+				const nested = other
+					.select('docs')
+					.columns(['id'])
+					.where(
+						inSubquery('id', scoped.select('docs').columns(['id']).where(list)),
+					)
+					.orderBy('id');
+				expect(nested.dump().params).toEqual(lists);
+				expect(await nested.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			}
+
+			// The FILTER of an aggregate that is not compiled binds no parameter.
+			const top = scoped
+				.select('docs')
+				.columns([max('labels').filter(eq('id', 1)).as('top')])
+				.having(any('top', []));
+			expect(top.dump().params).toEqual([1]);
+			expect(await top.all()).toEqual([]);
 		} finally {
 			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id IN (30, 31, 32)`);
 		}

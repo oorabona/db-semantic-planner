@@ -423,6 +423,8 @@ export function inSubquery(
 /**
  * Array membership filter using PostgreSQL ANY() operator.
  * PostgreSQL normally determines the array type from the compared column.
+ * On a column that is itself an array it compiles to `IN`, with one parameter
+ * per element.
  *
  * @example
  * orm.select('symbols').where(any('id', [1, 2, 3])).all()
