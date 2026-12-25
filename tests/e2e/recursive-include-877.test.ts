@@ -455,6 +455,82 @@ describe('#877 correlated recursive includes', () => {
 			},
 		]);
 	});
+	describe('a depth written after the name of a recursive role in NQL (#2106)', () => {
+		const line = schema({
+			line: {
+				id: { type: 'integer', primaryKey: true },
+				bossId: ref('line', {
+					nullable: true,
+					roles: {
+						parent: 'boss',
+						children: 'team',
+						ancestors: 'chain',
+						descendants: 'reports',
+					},
+				}),
+			},
+		});
+		const read = async (select: string) =>
+			createOrm({ schema: line, adapter: await getTestAdapter() })
+				.withSchema(namespace)
+				.nql([
+					`line | where id = 3 | select ${select}`,
+				] as unknown as TemplateStringsArray)
+				.all();
+		const levels = (first: number, count: number, step = 1) =>
+			Array.from({ length: count }, (_, i) => ({
+				id: first + i * step,
+				depth: i + 1,
+			}));
+
+		beforeAll(async () => {
+			await execInSchema(
+				namespace,
+				'CREATE TABLE line (id integer PRIMARY KEY, boss_id integer REFERENCES line); INSERT INTO line SELECT g, NULLIF(g - 1, 0) FROM generate_series(1, 16) g',
+			);
+		});
+
+		it('stops at the depth written, below or above the limit of the relation', async () => {
+			expect(await read('id, reports[2].id')).toEqual([
+				{ id: 3, reports: levels(4, 2) },
+			]);
+			expect(await read('id, reports[12].id')).toEqual([
+				{ id: 3, reports: levels(4, 12) },
+			]);
+			expect(await read('id, reports.id')).toEqual([
+				{ id: 3, reports: levels(4, 10) },
+			]);
+		});
+
+		it('keeps one depth for each role', async () => {
+			expect(await read('id, chain[1].id, reports[3].id')).toEqual([
+				{ id: 3, chain: levels(2, 1, -1), reports: levels(4, 3) },
+			]);
+		});
+
+		it('reads two columns to the depth that both write', async () => {
+			expect(await read('reports[1].id, reports[1].bossId as boss')).toEqual([
+				{ reports: [{ id: 4, boss: 3, depth: 1 }] },
+			]);
+		});
+
+		it.each([
+			['reports[1].id, reports[2].bossId', "'reports[1]' and 'reports[2]'"],
+			['reports[2].id, reports.bossId', "'reports[2]' and 'reports'"],
+			['reports.*, reports[2].id', "'reports' and 'reports[2]'"],
+		])('refuses two depths for the same rows: %s', async (select, names) => {
+			await expect(read(select)).rejects.toThrow(
+				`One select list reads ${names}. They are the same rows, so write the same depth on each.`,
+			);
+		});
+
+		it.each([0, 101])('refuses a depth of %i', async (depth) => {
+			await expect(read(`reports[${depth}].id`)).rejects.toThrow(
+				`Invalid depth hint [${depth}]: must be an integer between 1 and 100.`,
+			);
+		});
+	});
+
 	it('preserves distinct requested names for two recursive relations', async () => {
 		const labels = schema({
 			labels: {

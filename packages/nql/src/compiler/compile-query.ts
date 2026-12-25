@@ -261,6 +261,59 @@ function recursiveDirection(
 	return undefined;
 }
 
+/**
+ * The depth a select list writes on each recursive role, as in `reports[2].id`.
+ * One role gives one list of rows, so every item that reads it writes the same.
+ */
+function selectedHierarchyDepths(
+	clause: NqlSelectClause,
+	ctx: CompilerContext,
+	source: string,
+): Map<string, number> {
+	const read = new Map<string, number | undefined>();
+	for (const item of clause.items) {
+		const segments =
+			item.type === 'relationStar'
+				? item.relation
+				: item.type === 'expression' &&
+						item.expression.type === 'path' &&
+						item.expression.segments.length > 1
+					? item.expression.segments
+					: undefined;
+		const role = segments?.[0];
+		if (
+			role === undefined ||
+			!recursiveDirection(ctx.validator?.getRelation(source, role)?.recursive)
+		)
+			continue;
+		const depth =
+			item.type === 'expression' && item.expression.type === 'path'
+				? item.expression.depthHint
+				: undefined;
+		if (depth !== undefined && (depth < 1 || depth > 100)) {
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`Invalid depth hint [${depth}]: must be an integer between 1 and 100.`,
+			);
+		}
+		if (read.has(role) && read.get(role) !== depth) {
+			const written = [read.get(role), depth].map((value) =>
+				value === undefined ? `'${role}'` : `'${role}[${value}]'`,
+			);
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`One select list reads ${written.join(' and ')}. They are the same rows, so write the same depth on each.`,
+			);
+		}
+		read.set(role, depth);
+	}
+	return new Map(
+		[...read].filter(
+			(entry): entry is [string, number] => entry[1] !== undefined,
+		),
+	);
+}
+
 function recursiveMaxDepth(recursive: unknown): number | undefined {
 	if (recursive === null || typeof recursive !== 'object') return undefined;
 	const maxDepth = (recursive as { readonly maxDepth?: unknown }).maxDepth;
@@ -1087,6 +1140,7 @@ function compileQueryInternal(
 	const whereConditions: WhereIntent[] = [];
 	const havingConditions: WhereIntent[] = [];
 	let select: SelectIntent | undefined;
+	let hierarchyDepths: ReadonlyMap<string, number> | undefined;
 	let distinct: boolean | undefined;
 	const allIncludes: IncludeIntent[] = [];
 	let currentIncludeBatch: IncludeIntent[] | undefined;
@@ -1159,6 +1213,13 @@ function compileQueryInternal(
 			}
 			case 'select':
 				select = fns.compileSelectClause(clause as NqlSelectClause, ctx, fns);
+				if (!isBindingSource) {
+					hierarchyDepths = selectedHierarchyDepths(
+						clause as NqlSelectClause,
+						ctx,
+						query.table,
+					);
+				}
 				distinct = (clause as NqlSelectClause).distinct || undefined;
 				break;
 			case 'flat':
@@ -1208,10 +1269,12 @@ function compileQueryInternal(
 	const hierarchyIncludes = (
 		includes: IncludeIntent[],
 		source: string,
+		depths?: ReadonlyMap<string, number>,
 	): IncludeIntent[] =>
 		includes.map((include) => {
 			const relation = ctx.validator?.getRelation(source, include.relation);
 			const direction = recursiveDirection(relation?.recursive);
+			const maxDepth = depths?.get(include.relation);
 			return {
 				...include,
 				...(direction && {
@@ -1223,6 +1286,7 @@ function compileQueryInternal(
 						flat: true,
 						omitSelf: true,
 						track: { depth: true },
+						...(maxDepth !== undefined && { maxDepth }),
 					},
 				}),
 				...(include.include &&
@@ -1262,6 +1326,7 @@ function compileQueryInternal(
 				const nestedIncludes = hierarchyIncludes(
 					buildNestedIncludes(relationPaths, flatMode),
 					query.table,
+					hierarchyDepths,
 				);
 				for (const inc of nestedIncludes) {
 					const exists = allIncludes.some(
