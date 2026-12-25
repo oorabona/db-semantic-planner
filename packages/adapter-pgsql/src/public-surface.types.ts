@@ -4,6 +4,7 @@
 import type { ComparePgDatabaseSchemaOptions as NewComparePgDatabaseSchemaOptionsindex } from '@dbsp/adapter-pgsql';
 // @ts-expect-error The retired type must not be exported.
 import type { \u0043omparePgsqlDatabaseSchemaOptions as OldComparePgDatabaseSchemaOptionsindex } from '@dbsp/adapter-pgsql';
+import type { CompareSchemataOptions } from '@dbsp/adapter-pgsql';
 import type { ComparePgDatabaseSchemaOptions as NewComparePgDatabaseSchemaOptionsinternal } from '@dbsp/adapter-pgsql/internal';
 // @ts-expect-error The retired type must not be exported.
 import type { \u0043omparePgsqlDatabaseSchemaOptions as OldComparePgDatabaseSchemaOptionsinternal } from '@dbsp/adapter-pgsql/internal';
@@ -69,6 +70,10 @@ import type {
 export type SurfaceTypeChecks = [
 	NewComparePgDatabaseSchemaOptionsindex,
 	OldComparePgDatabaseSchemaOptionsindex,
+	// @ts-expect-error The proof comes from PostgreSQL, never from the caller.
+	NewComparePgDatabaseSchemaOptionsindex['provenIndexNames'],
+	// @ts-expect-error The proof comes from PostgreSQL, never from the caller.
+	CompareSchemataOptions['provenIndexNames'],
 	NewComparePgDatabaseSchemaOptionsinternal,
 	OldComparePgDatabaseSchemaOptionsinternal,
 	NewComparePgDeclaredAdoptionSchemaInputinternal,

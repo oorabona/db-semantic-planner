@@ -205,7 +205,7 @@ async function rereadPredicatesAgree(
 		try {
 			await runScratchDdl(
 				executor,
-				`CREATE TEMP VIEW ${quoteIdent(view, 'table')} AS SELECT (${predicates[side]}) AS dbsp_predicate FROM pg_temp.${quoteIdent(scratchTable, 'table')}`,
+				`CREATE TEMP VIEW ${quoteIdent(view, 'table')} AS SELECT (${predicates[side]}) AS dbsp_predicate FROM ${quoteIdent(scratchTable, 'table')}`,
 			);
 		} catch (error) {
 			if (/^(?:22|42)/.test(errorCode(error) ?? '')) return false;
@@ -249,13 +249,7 @@ export async function pgIndexHasDefinitionInRolledBackScope(
 ): Promise<boolean> {
 	const live = await observePgIndex(executor, input);
 	if (!live) return false;
-	// The copy has the name of the table: an expression can use it for a column.
-	const proof = await compareWithScratchIndex(
-		executor,
-		input,
-		live,
-		input.table,
-	);
+	const proof = await compareWithScratchIndex(executor, input, live);
 	return (
 		proof.kind === 'match' ||
 		(proof.kind === 'differs' &&
@@ -268,16 +262,15 @@ async function compareWithScratchIndex(
 	executor: Queryable,
 	input: PgIndexDefinitionProofInput,
 	live: PgIndexObservation,
-	copyName?: string,
 ): Promise<PgIndexDefinitionProof> {
 	scratchSequence += 1;
 	const suffix = `${Date.now()}_${scratchSequence}`;
-	const scratchTable = copyName ?? `dbsp_index_proof_table_${suffix}`;
+	const scratchTable = `dbsp_index_proof_table_${suffix}`;
 	const scratchIndex = `dbsp_index_proof_index_${suffix}`;
 	const scratchSql = generateCreateIndex(
 		scratchTable,
 		renamedIndex(input.expected, scratchIndex),
-		'pg_temp',
+		undefined,
 	);
 	const privilege = (
 		await executor.query(
@@ -304,7 +297,7 @@ async function compareWithScratchIndex(
 	const row = (
 		await executor.query(
 			`${PROJECTION_SELECT} WHERE relation.oid = $1::pg_catalog.regclass AND index_relation.relname = $2`,
-			[`pg_temp.${quoteIdent(scratchTable, 'table')}`, scratchIndex],
+			[scratchTable, scratchIndex],
 		)
 	).rows[0];
 	if (!row)

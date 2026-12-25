@@ -20315,27 +20315,48 @@ describe('PostgreSQL schema migration', () => {
 				},
 			);
 
-			it('an invalid one is paired and gets the REINDEX repair', async () => {
-				const table = keyed({ columns: [], expressions: ['lower( code )'] });
-				const target = await managedTables([table]);
+			it.each(['indisvalid', 'indisready'])(
+				'one with %s off is paired and gets the REINDEX repair',
+				async (flag) => {
+					const table = keyed({ columns: [], expressions: ['lower( code )'] });
+					const target = await managedTables([table]);
+					await (await getTestPool()).query(
+						`UPDATE pg_catalog.pg_index SET ${flag} = false WHERE indexrelid = pg_catalog.to_regclass($1)`,
+						[`"${target}"."keyed_index"`],
+					);
+					const error = await refusalOf(
+						migratePgInternal(await getTestPool(), model([table]), {
+							schema: target,
+							mode: 'check',
+						}),
+					);
+					expect(error.detail).toContain(
+						`converge refuses invalid index "keyed_index" on "keyed"`,
+					);
+					expect(error.detail).toContain(
+						`run REINDEX INDEX "${target}"."keyed_index"`,
+					);
+				},
+			);
+
+			it('an invalid one with another definition gets no REINDEX repair', async () => {
+				const target = await managedTables([keyed(lower)]);
 				await invalidate(target, 'keyed_index');
 				const error = await refusalOf(
-					migratePgInternal(await getTestPool(), model([table]), {
-						schema: target,
-						mode: 'check',
-					}),
+					migratePgInternal(
+						await getTestPool(),
+						model([keyed({ columns: [], expressions: ['upper( code )'] })]),
+						{ schema: target, mode: 'check' },
+					),
 				);
-				expect(error.detail).toContain(
-					`converge refuses invalid index "keyed_index" on "keyed"`,
-				);
-				expect(error.detail).toContain(
-					`run REINDEX INDEX "${target}"."keyed_index"`,
-				);
+				expect(error.refusal).toBe('unsupported-change');
+				expect(error.detail).not.toContain('REINDEX');
 			});
 
 			it.each([
 				['a missing column', 'upper(gone)'],
 				['a value that is not of its type', "(code || 'x'::integer::text)"],
+				['a function that is not immutable', '(code || now()::text)'],
 			])(
 				'an index PostgreSQL cannot build hides neither itself nor the next one: %s',
 				async (_name, refused) => {
@@ -20367,7 +20388,7 @@ describe('PostgreSQL schema migration', () => {
 					live: string,
 					index: Index,
 					options: Record<string, unknown> = {},
-					before = '',
+					{ before = '', codeType = 'text', cancel = false } = {},
 				) {
 					const target = await indexSchema();
 					const pool = await getTestPool();
@@ -20388,21 +20409,32 @@ describe('PostgreSQL schema migration', () => {
 								typeof args[0] === 'string'
 									? args[0]
 									: (args[0] as { text: string }).text;
-							if (/CREATE TEMP TABLE "keyed"/.test(sql))
+							if (/CREATE TEMP TABLE "dbsp_index_proof/.test(sql))
 								copies.push(sql.slice(sql.indexOf('(LIKE')));
+							if (cancel && /CREATE INDEX "dbsp_index_proof/.test(sql))
+								return Promise.reject(
+									Object.assign(new Error('canceling statement'), {
+										code: '57014',
+									}),
+								);
 							return query(...args);
 						}) as typeof client.query;
 						const diff = await comparePgDatabaseSchema(
 							createPgAdapter(client, { borrowedClient: true }),
-							model([keyed(index)]),
+							model([keyed(index, codeType)]),
 							{ schema: target, ...options },
 						);
 						const left = await query(
-							"SELECT 1 FROM pg_catalog.pg_class WHERE relkind IN ('r', 'i') AND relnamespace = pg_catalog.pg_my_temp_schema()",
+							"SELECT 1 FROM pg_catalog.pg_class WHERE relname LIKE 'dbsp_index_proof%' AND relnamespace = pg_catalog.pg_my_temp_schema()",
+						);
+						const kept = await query(
+							"SELECT pg_catalog.to_regclass('pg_temp.of_the_caller') IS NOT NULL AS kept",
 						);
 						return {
 							kinds: diff.changes.map((change) => change.kind).sort(),
+							kept: (kept as { rows: { kept: boolean }[] }).rows[0]?.kept,
 							pairs: diff.matches?.indexes.map((pair) => [
+								pair.declared.columns,
 								pair.declared.expressions,
 								pair.live.columns,
 							]),
@@ -20427,10 +20459,13 @@ describe('PostgreSQL schema migration', () => {
 						compared(
 							'CREATE INDEX keyed_index ON keyed (lower(code), group_id)',
 							{ columns: [], expressions: ['lower(code)', 'group_id'] },
+							{},
+							{ before: 'CREATE TEMP TABLE of_the_caller ()' },
 						),
 					).resolves.toEqual({
 						kinds: [],
-						pairs: [[['lower(code)', 'group_id'], ['group_id']]],
+						kept: true,
+						pairs: [[[], ['lower(code)', 'group_id'], ['group_id']]],
 						copies: oneCopy,
 						left: [],
 					});
@@ -20441,6 +20476,16 @@ describe('PostgreSQL schema migration', () => {
 						'the texts are equal',
 						'CREATE INDEX keyed_index ON keyed (lower(code), group_id)',
 						{ columns: ['group_id'], expressions: ['lower(code)'] },
+						[],
+					],
+					[
+						'the texts are equal, with a predicate',
+						"CREATE INDEX keyed_index ON keyed (lower(code), group_id) WHERE (code <> 'x'::text)",
+						{
+							columns: ['group_id'],
+							expressions: ['lower(code)'],
+							where: "(code <> 'x'::text)",
+						},
 						[],
 					],
 					[
@@ -20474,8 +20519,33 @@ describe('PostgreSQL schema migration', () => {
 					['a read-only transaction', {}, 'SET TRANSACTION READ ONLY'],
 				])('compares the texts with %s', async (_name, options, before) => {
 					await expect(
-						compared(stored, spaced, options, before),
+						compared(stored, spaced, options, { before }),
 					).resolves.toMatchObject({ kinds: changed, copies: [] });
+				});
+
+				it('compares the texts when the type of a column changes too', async () => {
+					await expect(
+						compared(stored, spaced, {}, { codeType: 'varchar' }),
+					).resolves.toMatchObject({
+						kinds: ['alter_column_type', ...changed],
+					});
+				});
+
+				it('throws a cancellation instead of comparing the texts', async () => {
+					await expect(
+						compared(stored, spaced, {}, { cancel: true }),
+					).rejects.toMatchObject({ code: '57014' });
+				});
+
+				it('keeps the refusal of a partial index with an expression that differs', async () => {
+					await expect(
+						compared(
+							"CREATE INDEX keyed_index ON keyed (lower(code)) WHERE code <> 'x'",
+							{ ...spaced, where: "code <> 'y'" },
+						),
+					).rejects.toMatchObject({
+						name: 'ExpressionKeyedIndexPredicateCanonicalizationUnsupportedError',
+					});
 				});
 
 				it('still refuses an index expression in strict mode', async () => {
@@ -20489,11 +20559,6 @@ describe('PostgreSQL schema migration', () => {
 				});
 
 				it.each([
-					[
-						'an expression that names its table',
-						stored,
-						{ columns: [], expressions: ['lower(keyed.code)'] },
-					],
 					[
 						'an expression and a predicate',
 						"CREATE INDEX keyed_index ON keyed (lower(code)) WHERE code <> 'x'",

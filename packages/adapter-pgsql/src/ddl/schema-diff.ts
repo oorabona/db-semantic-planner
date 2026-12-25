@@ -806,7 +806,15 @@ export function compareSchemata(
 			options?.managedIndexNames,
 			logicalSources.get(name),
 			options?.retiredLookupAuthorship,
-			options?.provenIndexNames,
+			// The proof holds for the columns as they are, not for changed ones.
+			changes.some(
+				(change) =>
+					change.table === name &&
+					(change.kind === 'alter_column_type' ||
+						change.kind === 'alter_column_collation'),
+			)
+				? undefined
+				: options?.provenIndexNames,
 		);
 		if (supportsCheckConstraints) {
 			compareCheckConstraints(schemaTable, dbTable, changes);
