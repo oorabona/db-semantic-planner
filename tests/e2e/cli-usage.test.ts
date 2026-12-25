@@ -271,6 +271,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			await engine.init();
 			return {
 				engine,
+				table,
 				insert: `!INSERT INTO ${table} VALUES (1)`,
 				submit: async (input: string) => {
 					const before = results.length;
@@ -289,15 +290,16 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			['!ROLLBACK', []],
 		])('holds its write over a pause, until %s', async (end, kept) => {
 			const { engine, insert, submit, stored } = await open();
-			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 			try {
-				await submit('!BEGIN');
-				await vi.advanceTimersByTimeAsync(3_600_000);
-				expect((await submit(insert)).affectedRows).toBe(1);
-			} finally {
-				vi.useRealTimers();
-			}
-			try {
+				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+				try {
+					await submit('!BEGIN');
+					await vi.advanceTimersByTimeAsync(3_600_000);
+					expect((await submit(insert)).affectedRows).toBe(1);
+					await vi.advanceTimersByTimeAsync(3_600_000);
+				} finally {
+					vi.useRealTimers();
+				}
 				expect(await stored()).toEqual([]);
 				expect((await submit(end)).error).toBeUndefined();
 				expect(await stored()).toEqual(kept);
@@ -306,7 +308,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}
 		});
 
-		it('refuses the next statement when its connection is lost', async () => {
+		it('refuses every statement once its connection is lost, until .rollback', async () => {
 			const { engine, insert, submit, stored, observer } = await open();
 			try {
 				await submit('!BEGIN');
@@ -314,17 +316,38 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				await observer.query('SELECT pg_terminate_backend($1::integer, 5000)', [
 					rows[0]?.pid,
 				]);
+				// The loss is seen before the first statement or by it. The second
+				// one is refused without being sent.
+				expect((await submit(insert)).error).toMatch(
+					/terminating connection due to administrator command\. The transaction is lost: use \.rollback to go on\.$/,
+				);
 				expect((await submit(insert)).error).toBe(
-					'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command',
+					'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command. The transaction is lost: use .rollback to go on.',
 				);
 				expect(await stored()).toEqual([]);
-				// The next one has a new connection, without a transaction.
+				await engine.submit('.rollback');
 				expect((await submit(insert)).affectedRows).toBe(1);
 				expect(await stored()).toEqual([{ id: 1 }]);
 			} finally {
 				await engine.destroy();
 			}
 		});
+
+		it('closes while its first statement runs', async () => {
+			const { engine, table, submit, stored, observer } = await open();
+			const text = `BEGIN; INSERT INTO ${table} VALUES (1); SELECT pg_sleep(2)`;
+			const running = submit(`!${text}`);
+			await vi.waitFor(async () => {
+				const { rows } = await observer.query(
+					"SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query = $1",
+					[text],
+				);
+				expect(rows).toHaveLength(1);
+			});
+			await engine.destroy();
+			await running;
+			expect(await stored()).toEqual([]);
+		}, 10_000);
 	});
 
 	it('exports and reports every row of a table larger than the interactive display', async () => {
@@ -1741,10 +1764,30 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			failure: 'Database error: column "nope" does not exist',
 		},
 		{
-			name: 'a raw transaction ended by dot commands',
-			input: `!BEGIN\n.begin\n${write}\n.commit`,
+			name: 'a raw transaction committed by a dot command',
+			input: `!BEGIN\n${write}\n.commit`,
+			outcomes: ['executed: !BEGIN', `executed: ${write}`, 'executed: .commit'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a raw transaction rolled back by a dot command',
+			input: `!BEGIN\n${write}\n.rollback`,
 			outcomes: [
 				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: .rollback',
+			],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'two transactions, the first ended by a raw ROLLBACK',
+			input: `.begin\n${write}\n!ROLLBACK\n.begin\n${write}\n.commit`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: !ROLLBACK',
 				'executed: .begin',
 				`executed: ${write}`,
 				'executed: .commit',
