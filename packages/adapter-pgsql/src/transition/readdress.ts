@@ -450,8 +450,9 @@ function structuralProof(
 }
 
 /**
- * The root's structural read-back, proved from the step's declaration; a step
- * declaration that is not a table postcondition gives none.
+ * The root's structural read-back, proved from the step's declaration. An
+ * absent declaration, or a decoded postcondition of another kind, gives none;
+ * a present one that does not decode refuses with the decoder's reason.
  */
 function readdressMemberReadBack(
 	declaration: LedgerPayload | undefined,

@@ -579,8 +579,9 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 			declaration: { from: { name: 'source' }, to: { name: 'renamed' } },
 		});
 		requireCompleted(result);
-		// The adopted index is tracked, so it moves with the table; migratePg
-		// then reads the renamed table and its index without drift.
+		// The adopted index is tracked, so it moves with the table, its version 3
+		// declaration recorded unchanged; migratePg then reads the renamed table
+		// and its index without drift.
 		const moved = await readPgLedgerAddressChain(
 			pool,
 			{ scope: 'schema', schema },
@@ -593,6 +594,7 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 			),
 		);
 		expect(moved.terminalMember?.eventKind).toBe('readdressed-from');
+		expect(moved.terminalMember?.declared).toEqual(intent.at(-1)?.declared);
 		const left = await readPgLedgerAddressChain(
 			pool,
 			{ scope: 'schema', schema },
@@ -1742,24 +1744,20 @@ describe('dbsp apply with a declared re-address (#1793)', {
 			COMPLETED,
 		);
 		await at('staff');
-		// A second move directly, then after a plain apply.
+		await plain('staff');
+		// Two moves in a row, the second back to the first name.
 		expect(await apply(schema, move('staff', 'people'))).toMatchObject(
 			COMPLETED,
 		);
 		await at('people');
-		await plain('people');
-		expect(await apply(schema, move('people', 'staff'))).toMatchObject(
-			COMPLETED,
-		);
-		await at('staff');
-		await plain('staff');
-		expect(await apply(schema, move('staff', 'employees'))).toMatchObject(
+		expect(await apply(schema, move('people', 'employees'))).toMatchObject(
 			COMPLETED,
 		);
 		await at('employees');
+		await plain('employees');
 		// The last directive applied again changes nothing.
 		const events = (await state(schema)).events;
-		expect(await apply(schema, move('staff', 'employees'))).toMatchObject(
+		expect(await apply(schema, move('people', 'employees'))).toMatchObject(
 			COMPLETED,
 		);
 		await at('employees');
@@ -1817,11 +1815,29 @@ describe('dbsp apply with a declared re-address (#1793)', {
 				name: to,
 			});
 			// The structural read-back, not the identity observation `{ kind, name }`.
-			expect(table.observation?.value).toMatchObject({
+			expect(table.observation?.value).toEqual({
 				kind: 'table',
 				columns: [
-					{ name: 'id', type: 'integer', nullable: false },
-					{ name: 'area', type: 'integer', nullable: false },
+					{
+						name: 'id',
+						type: 'integer',
+						nullable: false,
+						collation: null,
+						identity: null,
+						generatedSequenceDefault: false,
+					},
+					{
+						name: 'area',
+						type: 'integer',
+						nullable: false,
+						collation: null,
+						identity: null,
+						generatedSequenceDefault: false,
+					},
+				],
+				verifiedColumnPositions: [
+					{ name: 'id', position: 1 },
+					{ name: 'area', position: 2 },
 				],
 			});
 			const index = await terminal(schema, databaseId, 'idx_area', to);
@@ -1858,16 +1874,23 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		const allowEventTriggers = (
 			await pool.query('SELECT evtname FROM pg_catalog.pg_event_trigger')
 		).rows.map((row) => row.evtname as string);
-		const withMemo = columns(", memo: { type: 'text', nullable: true }");
+		const note = ", note: { type: 'text', nullable: true }";
 		expect(
-			(await apply(schema, `schema({ employees: ${withMemo} })`)).document
-				.outcome,
+			(
+				await apply(
+					schema,
+					`schema({ employees: ${columns(`, memo: { type: 'text', nullable: true }${note}`)} })`,
+				)
+			).document.outcome,
 		).toBe('completed');
+		// memo, third, is dropped; added again it comes fifth by attribute number
+		// and fourth by visible rank, while its record keeps position 3.
+		const withMemo = columns(`${note}, memo: { type: 'text', nullable: true }`);
 		const path = `${process.cwd()}/.readdress1215-${randomUUID()}.mjs`;
 		files.push(path);
 		await writeFile(
 			path,
-			`import { schema } from '@dbsp/core';\nexport default schema({ employees: ${columns()} });\n`,
+			`import { schema } from '@dbsp/core';\nexport default schema({ employees: ${columns(note)} });\n`,
 		);
 		await expect(
 			migratePg(
@@ -1907,6 +1930,7 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		expect((await state(schema)).columns).toEqual([
 			'staff.id integer not null',
 			'staff.area integer not null',
+			'staff.note text',
 			'staff.memo text',
 		]);
 	});

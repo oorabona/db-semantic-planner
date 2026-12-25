@@ -1359,7 +1359,7 @@ describe('re-address member declarations, read by the root rule', () => {
 		return seen;
 	}
 
-	const run = (memberName = 'orders_idx') =>
+	const run = (memberName = 'orders_idx', toSchema = source.schema) =>
 		executePgPersistedTableReaddress({
 			executor: executor([
 				{ kind: 'table', name: source.name },
@@ -1370,7 +1370,19 @@ describe('re-address member declarations, read by the root rule', () => {
 			recomputedPlanDigest: 'plan',
 			approval: { approvals: [] },
 			executionId: 'attempt',
-			step: step(tableV3),
+			step:
+				toSchema === source.schema
+					? step(tableV3)
+					: ({
+							...(step(tableV3) as unknown as Record<string, unknown>),
+							lifecycle: {
+								kind: 'readdress',
+								declaration: {
+									from: { schema: source.schema, name: source.name },
+									to: { schema: toSchema, name: target.name },
+								},
+							},
+						} as never),
 			database: source.database,
 			targetSchema: source.schema,
 		});
@@ -1439,6 +1451,15 @@ describe('re-address member declarations, read by the root rule', () => {
 		expect(mocks.execute).not.toHaveBeenCalled();
 	});
 
+	it('names the source address of a member moved to another schema', async () => {
+		setupMember({ value: v2, digest: generatedPostconditionDigest(v2) });
+		await expect(run('orders_idx', 'archive')).resolves.toEqual({
+			outcome: 'readdress-refused',
+			detail:
+				'index "tenant"."orders"."orders_idx": generated postcondition version is no longer interpretable; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
+		});
+	});
+
 	it('transfers a member valid version 3 declaration unchanged and observes it by identity', async () => {
 		const seen = setupMember(columnV3);
 		await expect(run()).resolves.toMatchObject({ outcome: 'completed' });
@@ -1497,6 +1518,13 @@ describe('re-address member declarations, read by the root rule', () => {
 			});
 			expect(member(seen)).not.toHaveProperty('postDdlReadBack');
 			expect(member(seen)).not.toHaveProperty('untracked');
+			// Used for no proof: the decoder never reads it.
+			expect(
+				mocks.decode.mock.calls.filter(
+					(call) =>
+						(call[0] as LedgerPayload).digest === canonicalJsonDigest(value),
+				),
+			).toEqual([]);
 		},
 	);
 
@@ -1539,7 +1567,9 @@ describe('re-address member declarations, read by the root rule', () => {
 		expect(mocks.execute).not.toHaveBeenCalled();
 	});
 
-	it('keeps the structural read-back of a member whose version 3 declaration is a table', async () => {
+	// The closure query returns one table, the root; this stubbed second table
+	// only checks which declaration a member's structural read-back is given.
+	it('gives a member with a version 3 table declaration a structural read-back of its own declaration', async () => {
 		const partV3 = v3({
 			canonicalFormVersion: 1,
 			kind: 'table',
@@ -1614,16 +1644,28 @@ describe('re-address member declarations, read by the root rule', () => {
 		).toEqual([partV3.value]);
 	});
 
-	it('refuses a root whose recorded declaration does not decode, naming it, before the operation', async () => {
-		setupMember(undefined, {
-			rootDeclaration: { value: v2, digest: generatedPostconditionDigest(v2) },
-		});
-		await expect(run()).resolves.toEqual({
-			outcome: 'readdress-refused',
-			detail: `table "tenant"."orders": ${'generated postcondition version is no longer interpretable; REPLAN_REQUIRED (replan required): produce a version 3 postcondition'}`,
-		});
-		expect(mocks.execute).not.toHaveBeenCalled();
-	});
+	it.each([
+		[
+			'version 2',
+			{ value: v2, digest: generatedPostconditionDigest(v2) },
+			'generated postcondition version is no longer interpretable; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
+		],
+		[
+			'version 3 whose digest is not its value',
+			{ value: tableV3.value as never, digest: 'f'.repeat(64) },
+			'generated postcondition digest is not paired with its versioned value; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
+		],
+	] as const)(
+		'refuses a root whose recorded %s declaration does not decode, naming it, before the operation',
+		async (_label, rootDeclaration, reason) => {
+			setupMember(undefined, { rootDeclaration });
+			await expect(run()).resolves.toEqual({
+				outcome: 'readdress-refused',
+				detail: `table "tenant"."orders": ${reason}`,
+			});
+			expect(mocks.execute).not.toHaveBeenCalled();
+		},
+	);
 
 	it('proves a root from the step declaration and transfers its own recorded version 3 unchanged', async () => {
 		const recorded = v3({
