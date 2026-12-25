@@ -1459,7 +1459,8 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 	type Answer =
 		| { readonly reads: string }
 		| {
-				readonly refused: string;
+				/** The start of the message, or an error that has the whole one. */
+				readonly refused: string | Error;
 				/** The whole message, in the positions a condition does not hold. */
 				readonly message?: string;
 				/** By each name that the message proposes, the column it reads. */
@@ -1913,16 +1914,18 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 			"a CTE's own name",
 			['ORDER BY field', 'GROUP BY', 'DISTINCT ON'],
 			{
-				refused:
+				refused: new Error(
 					"Qualifier 'walk' is not visible in this query. The query reads 'users', 'w'. A table or a CTE joined under an alias is read by that alias.",
+				),
 			},
 		),
 		...known(
 			"a table's own name under an alias",
 			['ORDER BY field', 'GROUP BY', 'DISTINCT ON'],
 			{
-				refused:
+				refused: new Error(
 					"Qualifier 'accounts' is not visible in this query. The query reads 'a', 'users'. A table or a CTE joined under an alias is read by that alias.",
+				),
 			},
 		),
 	]);
@@ -3592,6 +3595,17 @@ describe('a relation path names the range its joins emit', () => {
 			expect(read(`${name}.points`)).toBe(
 				`SELECT employees.id, ${alias}.points AS x${TWO} FROM employees${BOTH}`,
 			);
+		// A sort by the own name of a table joined under an alias lists them too.
+		expect(() =>
+			both()
+				.join('tags', { as: 't', on: eq('employees.id', exprRef('t.id')) })
+				.orderBy('tags.score')
+				.dump(),
+		).toThrow(
+			new Error(
+				"Qualifier 'tags' is not visible in this query. The query reads 'buddy', 'employees', 'manager', 'manager.mentor', 'mentor_1', 't'. A table or a CTE joined under an alias is read by that alias.",
+			),
+		);
 	});
 
 	it('outerRef() and a CASE condition read the path of a manual join', () => {
