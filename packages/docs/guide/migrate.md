@@ -624,27 +624,29 @@ A call sends more queries when:
   when the database has a partial index on columns and the model declares none.
 - **PostgreSQL refuses a common read that decides whether objects are managed**, for example because a
   privilege is missing. The check then reads those objects one at a time, as an apply does. It does
-  not for the proof that `requireAdoptionController` asks for, which reports the refusal, nor after a
-  timeout or a cancellation, which stops the check.
+  not for the proof that `requireAdoptionController` asks for nor for the ledger records of the
+  application steps, which report the refusal, nor after a timeout or a cancellation, which stops the
+  check.
 - **There is work to do.** Differences have queries of their own. So do some objects without a ledger
   record, such as an index: each check proves them again until an apply records them.
 
 The time of a call has two parts, which dbsp does not report apart: its own work, and the work of
 your [application steps](#application-steps). To see them, time the whole call, and add up the time
 spent inside each `inspect` and `apply` you wrote; the rest is dbsp. That rest includes what dbsp
-does for the steps. A check reads the ledger records of all steps in one short transaction, with one
-query, so one more recorded `once` adds none. Each `assert` that it inspects adds a few queries, plus
+does for the steps. A check reads the ledger records of all steps with one query, and the current role
+once when a step has a record, whatever the number of steps. Each `assert` that it inspects adds a few queries, plus
 those of your `inspect`. The CHECKs that an `assert` [owns](#owned-surfaces) are compared together,
 whatever the number of tables: about 20 to 35 more queries for that step when the role may create
 temporary tables and PostgreSQL accepts every expression and every common read. Otherwise the number
 grows with the number of tables. An apply that runs a step reads the ledger for each step, and its
-owned CHECKs one table at a time, about 20 queries per table. It compares them before the step's
+owned CHECKs one table at a time: about 20 queries per table, and more when PostgreSQL must read a text
+a second time. It compares them before the step's
 `inspect`, and again after its `apply` when there was something to repair.
 
 If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
 fails at once. When the expressions were sent together, the error says how many expression texts were
-to be read, not which one was running. For the CHECKs that an `assert` owns, it names the step and
-gives PostgreSQL's error instead.
+to be read, not which one was running. For the CHECKs that an `assert` owns, it names the step
+instead.
 
 An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `search_path` and
 `standard_conforming_strings` are put back after each statement on a temporary table. A trigger that

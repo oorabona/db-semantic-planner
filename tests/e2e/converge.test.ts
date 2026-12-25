@@ -22028,79 +22028,95 @@ describe('PostgreSQL schema migration', () => {
 					expect(seen).toEqual([]);
 				}));
 
-			it.each([
-				['lockTimeoutMs', '55P03'],
-				['statementTimeoutMs', '57014'],
-			] as const)(
-				'applies the %s of the step to its owned CHECKs',
-				(limit, code) =>
-					applied(async (target) => {
-						const locker = await removalPool.connect();
-						let locked = false;
-						try {
-							const { result } = await watched(
-								removalUrl,
-								(own) =>
-									outcome(
-										migratePg(
-											own,
-											{
-												...program(target, orders(2)),
-												steps: [
-													{
-														...owner(2),
-														lockTimeoutMs: 60_000,
-														statementTimeoutMs: 60_000,
-														[limit]: 200,
-													},
-												],
-											},
-											{ mode: 'check' },
-										),
-									),
-								async (sql, params) => {
-									if (locked || ownedTables(sql, params) === undefined)
-										return undefined;
-									locked = true;
-									await locker.query('BEGIN');
-									await locker.query(
-										`LOCK TABLE "${target}".orders_1 IN ACCESS EXCLUSIVE MODE`,
-									);
-									return undefined;
-								},
-							);
-							expect(result).toMatchObject({
-								refusal: 'application-step-failed',
-								detail: expect.stringContaining(
-									`application step order-checks: ${code} `,
-								),
-							});
-						} finally {
-							await locker.query('ROLLBACK');
-							locker.release();
-						}
-					}),
-			);
-
-			it('compares the controller of every recorded step', () =>
-				inSchema(removalPool, async (target) => {
-					const declared = {
-						...program(target, orders(1)),
-						steps: [once('first'), once('second')],
-					};
-					await migratePg(removalPool, declared, { initialize: 'pristine' });
-					await rewriteRemovalLedger(
-						target,
-						"UPDATE $EVENT SET controller = 'pg_monitor', controller_oid = 'pg_monitor'::regrole::oid WHERE address_name = 'second'",
-						[],
+			it('applies the limits of the step to its owned CHECKs', () =>
+				applied(async (target) => {
+					const { result } = await bothWays(
+						{
+							...program(target, orders(2)),
+							steps: [
+								{ ...owner(2), lockTimeoutMs: 210, statementTimeoutMs: 340 },
+							],
+						},
+						() => {
+							let reading = false;
+							return (sql, params) => {
+								if (ownedTables(sql, params) !== undefined) reading = true;
+								return reading && sql.includes('CREATE TEMP TABLE')
+									? `DO $$ BEGIN RAISE EXCEPTION '% and %', current_setting('lock_timeout'), current_setting('statement_timeout') USING ERRCODE = '55P03'; END $$`
+									: undefined;
+							};
+						},
 					);
-					const { result } = await bothWays(declared);
 					expect(result).toMatchObject({
 						refusal: 'application-step-failed',
-						detail:
-							'application step second: application step controller mismatch',
+						detail: 'application step order-checks: 55P03 210ms and 340ms',
 					});
 				}));
+
+			it('plans the steps in their order, recorded or not', () =>
+				inSchema(removalPool, async (target) => {
+					const declared = program(target, orders(1));
+					await migratePg(
+						removalPool,
+						{ ...declared, steps: [once('second')] },
+						{ initialize: 'pristine' },
+					);
+					const { result } = await bothWays({
+						...declared,
+						steps: [once('first'), once('second'), owner(1), once('third')],
+					});
+					expect(result).toMatchObject({
+						kind: 'would-apply',
+						steps: [
+							{ kind: 'application-step', id: 'first', step: 'once' },
+							{
+								kind: 'application-step',
+								id: 'order-checks',
+								step: 'assert',
+								inspected: false,
+							},
+							{ kind: 'application-step', id: 'third', step: 'once' },
+						],
+					});
+				}));
+
+			it('reports a refused read of the records of the steps', () =>
+				applied(async (target) => {
+					const { result } = await bothWays(
+						{ ...program(target, orders(1)), steps: [once('first')] },
+						() => (sql, params) =>
+							nameOf(sql, params) === 'records of application-step'
+								? `DO $$ BEGIN RAISE EXCEPTION 'not these records' USING ERRCODE = '42501'; END $$`
+								: undefined,
+					);
+					expect(result).toMatchObject({ message: 'not these records' });
+				}));
+
+			it.each([
+				['name', "controller = 'pg_monitor'"],
+				['OID', "controller_oid = 'pg_monitor'::regrole::oid"],
+			])(
+				'compares the %s of the controller of every recorded step',
+				(_, other) =>
+					inSchema(removalPool, async (target) => {
+						const declared = {
+							...program(target, orders(1)),
+							steps: [once('first'), once('second')],
+						};
+						await migratePg(removalPool, declared, { initialize: 'pristine' });
+						await rewriteRemovalLedger(
+							target,
+							`UPDATE $EVENT SET ${other} WHERE address_name = 'second'`,
+							[],
+						);
+						const { result } = await bothWays(declared);
+						expect(result).toMatchObject({
+							refusal: 'application-step-failed',
+							detail:
+								'application step second: application step controller mismatch',
+						});
+					}),
+			);
 
 			it('refuses the first changed step, before it decodes the record of the second', () =>
 				inSchema(removalPool, async (target) => {
@@ -22118,7 +22134,7 @@ describe('PostgreSQL schema migration', () => {
 						const { result } = await bothWays({ ...declared, steps });
 						expect(result).toMatchObject({
 							refusal: 'application-step-changed',
-							detail: expect.stringContaining(id),
+							detail: `application step ${id}: application step once digest changed`,
 						});
 					}
 					await rewriteRemovalLedger(
