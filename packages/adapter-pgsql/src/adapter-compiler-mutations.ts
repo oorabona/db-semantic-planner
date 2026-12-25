@@ -883,6 +883,7 @@ function mutationValuePreparer(
 	const { write: writeJsonAssignment, validate: validateJsonAssignments } =
 		jsonAssignmentWriter(deps, table, operation);
 	let jsonArrayInValues = false;
+	let valueContext: CompilerContext | undefined;
 	const valueScope = () => {
 		const allocator = new RangeAllocator();
 		const root = allocator.bind(table, table);
@@ -946,10 +947,12 @@ function mutationValuePreparer(
 				...(position === 'VALUES' && { unreadableRoot: refuseRead }),
 			},
 		);
-		const ctx = {
+		// One context for every cell: it depends on the statement only.
+		valueContext ??= {
 			...mutationContext(deps, table, MAX_DEPTH_LIMIT),
 			currentAlias: declaredMutationTable(deps, table),
 		};
+		const ctx = valueContext;
 		return issueValue(
 			{
 				[COMPILED_MUTATION_VALUE]: true,
