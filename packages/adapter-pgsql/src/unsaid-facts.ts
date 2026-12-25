@@ -120,7 +120,10 @@ export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 	         JOIN pg_catalog.pg_attrdef d ON d.oid = use.objid
 	         JOIN pg_catalog.pg_class reader ON reader.oid = d.adrelid
 	         JOIN pg_catalog.pg_namespace n ON n.oid = reader.relnamespace
+	         JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
 	         WHERE n.nspname = $1
+	           -- The expression of a generated column is in pg_attrdef too.
+	           AND a.attgenerated = ''
 	           AND use.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
 	           AND use.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
 	           AND use.refobjid = s.oid
@@ -133,6 +136,7 @@ export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 	           AND use.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
 	           AND use.refobjid = s.oid
 	           AND d.adrelid = attribute.attrelid AND d.adnum = attribute.attnum
+	           AND attribute.attgenerated = ''
 	       )
 	FROM pg_catalog.pg_class s
 	JOIN pg_catalog.pg_namespace home ON home.oid = s.relnamespace
@@ -272,8 +276,8 @@ const FACTS: Readonly<
 		kind: 'indexOrder',
 		say: (names, several) =>
 			several
-				? `has the indexes ${names}, each with an order or a collation of its own. A copy does not have these orders and collations.`
-				: `has the index ${names} with an order or a collation of its own. A copy does not have this order or collation.`,
+				? `has the indexes ${names}, each with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.`
+				: `has the index ${names} with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.`,
 	},
 	collation: {
 		kind: 'collation',

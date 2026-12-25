@@ -7840,7 +7840,7 @@ saved | select moods`.all(),
 					CONSTRAINT x_m EXCLUDE USING btree (m DESC NULLS LAST WITH =));`);
 			expect(await warnings(source)).toEqual([
 				'Table "items" has the EXCLUDE constraint "x_m". A copy does not have it.',
-				'Table "items" has the index "x_m" with an order or a collation of its own. A copy does not have this order or collation.',
+				'Table "items" has the index "x_m" with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
 			]);
 		});
 
@@ -7865,7 +7865,53 @@ saved | select moods`.all(),
 			expect(model.getTable('items')?.primaryKey).toEqual(['0', 'b']);
 		});
 
-		it('says nothing of an invalid index', async () => {
+		it('names an index for the order or the collation of any of its columns', async () => {
+			const source = await database(`
+				CREATE TABLE $S.items (n integer PRIMARY KEY, a text NOT NULL, b text NOT NULL);
+				CREATE INDEX i_collation ON $S.items (a, b COLLATE "C");
+				CREATE INDEX i_first ON $S.items (a NULLS FIRST);
+				CREATE INDEX i_plain ON $S.items (a, b);
+				CREATE INDEX i_second ON $S.items (a, b DESC);
+				CREATE TABLE $S.parts (n integer PRIMARY KEY) PARTITION BY LIST (n);
+				CREATE INDEX i_parts ON $S.parts (n DESC);`);
+			expect(
+				(await warnings(source)).filter((text) => text.includes('index')),
+			).toEqual([
+				'Table "items" has the indexes "i_collation", "i_first", "i_second", each with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
+				'Table "parts" has the index "i_parts" with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
+			]);
+		});
+
+		it('names the order of a key by the names of the database', async () => {
+			const source = await database(
+				'CREATE TABLE $S.items (z_key integer, a_key integer, PRIMARY KEY (a_key, z_key))',
+			);
+			expect(await warnings(source)).toEqual([
+				'Table "items" has the primary key ("z_key", "a_key") in this schema. The export read the primary key ("a_key", "z_key").',
+			]);
+		});
+
+		it('names a sequence for a default, not for a generated column', async () => {
+			const source = await database(`
+				CREATE TABLE $S.owner (n integer PRIMARY KEY);
+				CREATE SEQUENCE $S.numbers OWNED BY $S.owner.n;
+				CREATE TABLE $S.computed (n integer PRIMARY KEY,
+					r regclass GENERATED ALWAYS AS ('$S.numbers'::regclass) STORED);
+				CREATE TABLE $S.first (n bigint PRIMARY KEY DEFAULT nextval('$S.numbers'));
+				CREATE TABLE $S.second (n bigint PRIMARY KEY DEFAULT nextval('$S.numbers'));`);
+			const sequence =
+				'A copy does not have the sequence "numbers", which belongs to column "n" of table "owner". A default that takes its numbers from it needs it.';
+			expect(await warnings(source, { tables: ['second'] })).toEqual([
+				sequence,
+			]);
+			expect(
+				(await warnings(source, { tables: ['computed'] })).filter((text) =>
+					text.includes('sequence'),
+				),
+			).toEqual([]);
+		});
+
+		it('says nothing of the order of an invalid index', async () => {
 			const source = await database(`
 				CREATE TABLE $S.parts (n integer PRIMARY KEY, m integer NOT NULL) PARTITION BY LIST (n);
 				CREATE TABLE $S.part PARTITION OF $S.parts DEFAULT;
@@ -7874,7 +7920,7 @@ saved | select moods`.all(),
 			expect(
 				(await warnings(source)).filter((text) => text.includes('index')),
 			).toEqual([
-				'Table "part" has the index "i_valid" with an order or a collation of its own. A copy does not have this order or collation.',
+				'Table "part" has the index "i_valid" with an order or a collation of its own. In a copy, an index has the default order and the collation of its column.',
 			]);
 		});
 
@@ -8062,29 +8108,29 @@ saved | select moods`.all(),
 
 		it('says above a view and a foreign table what they are', async () => {
 			const source = await database(`
-				CREATE VIEW $S.listing AS SELECT 1 AS n;
+				CREATE VIEW $S.user_listing AS SELECT 1 AS n;
 				CREATE FOREIGN DATA WRAPPER $W;
 				CREATE SERVER $W FOREIGN DATA WRAPPER $W;
-				CREATE FOREIGN TABLE $S.remote (n integer NOT NULL) SERVER $W;`);
+				CREATE FOREIGN TABLE $S.web_items (n integer NOT NULL) SERVER $W;`);
 			const { written, output } = await introspectInto(source);
 			expect(afterHeader(written).split('\n').slice(3, 14)).toEqual([
 				'',
 				'export const dbSchema = schema({',
 				'\t// This is a view in the database. `dbsp generate ddl` creates an ordinary table.',
-				'\tlisting: {',
+				'\tuserListing: {',
 				"\t\tn: { type: 'integer', nullable: true } /* from: int4 */,",
 				'\t},',
 				'',
 				'\t// This is a foreign table in the database. `dbsp generate ddl` creates an ordinary table.',
-				'\tremote: {',
+				'\twebItems: {',
 				"\t\tn: 'integer' /* from: int4 */,",
 				'\t}',
 			]);
 			expect(listedIn(written)).toEqual([
-				noKey('listing'),
-				noKey('remote'),
-				'"listing" is a view. A copy has an ordinary table.',
-				'"remote" is a foreign table. A copy has an ordinary table.',
+				noKey('user_listing'),
+				noKey('web_items'),
+				'"user_listing" is a view. A copy has an ordinary table.',
+				'"web_items" is a foreign table. A copy has an ordinary table.',
 			]);
 			const ddl = executeCli(join(output, '..'), [
 				'generate',
@@ -8096,8 +8142,8 @@ saved | select moods`.all(),
 			]);
 			expect(ddl.status, ddl.stderr).toBe(0);
 			expect(ddl.stdout.match(/CREATE TABLE [^;]*;/g)).toEqual([
-				`CREATE TABLE "${source}"."listing" (\n  "n" INTEGER\n);`,
-				`CREATE TABLE "${source}"."remote" (\n  "n" INTEGER NOT NULL\n);`,
+				`CREATE TABLE "${source}"."user_listing" (\n  "n" INTEGER\n);`,
+				`CREATE TABLE "${source}"."web_items" (\n  "n" INTEGER NOT NULL\n);`,
 			]);
 		});
 
@@ -8305,6 +8351,14 @@ saved | select moods`.all(),
 				'"mat" is a materialized view. A copy does not have it.',
 				'"nothing" is a view. A copy does not have it.',
 			]);
+			// The owner of a table that has no other right on it.
+			await run(
+				source,
+				`REVOKE ALL ON $S.active, $S.mat, $S.nothing FROM "${source}_reader";
+				ALTER TABLE $S.active OWNER TO "${source}_reader";
+				REVOKE ALL ON $S.active FROM "${source}_reader"`,
+			);
+			expect(await warnings(source, {}, url)).toEqual(trigger);
 		});
 
 		it('gives a comment to its own column', async () => {
