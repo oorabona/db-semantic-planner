@@ -591,21 +591,27 @@ records the decision.
 
 ### What a check costs
 
-PostgreSQL itself renders the CHECKs, the defaults and the predicates of partial indexes before they
-are compared. The expressions of all tables are sent together, so on an up-to-date schema the number
-of queries of this comparison depends on the kinds of expressions the schema holds, not on the number
-of tables. Planning an apply and comparing with `dbsp verify` work the same way.
+PostgreSQL itself renders the CHECKs, the defaults and the predicates of partial indexes on columns
+before they are compared. The expressions of all tables are sent together, so on an up-to-date schema
+the number of queries of this comparison depends on the kinds of expressions the schema holds, not on
+the number of tables. Planning an apply and comparing with `dbsp verify` work the same way.
 
-A check then reads what the ledger holds of all tables, indexes and sequences together. In all, the
-number of queries does not depend on the number of tables when the schema matches the model, every
-object has its ledger record, PostgreSQL accepts every expression and the role may create temporary
-tables. It was 70 to 81 on the schemas we measured, and an automated test keeps it at 85 or less, for
-tables with foreign keys, CHECKs, defaults, indexes and sequences. An apply reads the ledger one
+A check also groups what it reads of the ledger and of the catalogue for all tables, indexes and
+sequences. For the same kinds of objects, its number of queries does not depend on the number of
+tables when all of this holds:
+
+- the schema matches the model, and every object has its ledger record;
+- PostgreSQL accepts every expression and every common read;
+- the role may create temporary tables;
+- the program has no [application steps](#application-steps), which send queries of their own.
+
+It was 70 to 81 on the schemas we measured, with foreign keys, CHECKs, defaults, indexes and
+sequences. An automated test keeps it at 85 or less on such schemas. An apply reads the ledger one
 object at a time, about eight queries per table, because it decides on what it reads at that moment.
 
 A call sends more queries when:
 
-- **PostgreSQL refuses an expression.** Each check then sends up to four more queries per table for
+- **PostgreSQL refuses an expression.** Each check then sends four or five more queries per table for
   each of the two rounds of expressions, and compares the table with the refused expression one
   expression at a time. For a CHECK, the warning `Could not canonicalize …` names the table and the
   constraint to correct. For a default or an index predicate of the model, the comparison fails. The
@@ -615,13 +621,13 @@ A call sends more queries when:
   comparison goes on and can report a difference.
 - **The role may not create temporary tables.** No expressions are sent together, and the warnings and
   refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
-  when the database has a partial index and the model declares none.
-- **PostgreSQL refuses to read the ledger or the catalogue of several objects together.** The check
-  then reads them one object at a time, as an apply does. The proof that `requireAdoptionController`
-  asks for is an exception: it runs in one transaction, so a refused read there refuses the check.
-- **There is work to do.** Differences, objects without a ledger record and application steps have
-  queries of their own. The checks of a schema you adopt are therefore slower until an apply has
-  recorded its objects.
+  when the database has a partial index on columns and the model declares none.
+- **PostgreSQL refuses a common read that decides whether objects are managed**, for example because a
+  privilege is missing. The check then reads those objects one at a time, as an apply does. It does
+  not for the proof that `requireAdoptionController` asks for, which reports the refusal, nor after a
+  timeout or a cancellation, which stops the check.
+- **There is work to do.** Differences have queries of their own. So do some objects without a ledger
+  record, such as an index: each check proves them again until an apply records them.
 
 If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
 fails at once. When the expressions were sent together, the error says how many expression texts were
@@ -629,9 +635,9 @@ to be read, not which one was running.
 
 An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `search_path` and
 `standard_conforming_strings` are put back after each statement on a temporary table. A trigger that
-changes another setting can change what is compared, and one that reads the text of the running query,
-with `current_query()` for example, sees many statements at once. So does one that looks at the other
-temporary tables and views: they are not created in the same order as one expression at a time.
+changes another setting can change what is compared. When expressions are sent together, a trigger that
+reads the text of the running query, with `current_query()` for example, sees many statements at once,
+and the temporary tables and views are not created in the same order as one expression at a time.
 
 ## Application steps
 

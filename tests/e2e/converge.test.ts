@@ -21448,8 +21448,11 @@ describe('PostgreSQL schema migration', () => {
 					detail:
 						'converge observed declared table orders_1 absent after comparison',
 				});
-				// Once in each of the two calls, for the table that is still there.
-				expect(asked.flat()).toEqual(['orders_0', 'orders_0']);
+				// In each of the two calls, for the table that is still there only.
+				expect(asked).toEqual([
+					process.env[SENT_ALONE] === '1' ? 'orders_0' : ['orders_0'],
+					'orders_0',
+				]);
 			}));
 
 		it('refuses the first table before it decodes an unreadable record of the second', () =>
@@ -21557,12 +21560,16 @@ describe('PostgreSQL schema migration', () => {
 		it('goes on table by table when PostgreSQL refuses to read the indexes together', () =>
 			applied(async (target) => {
 				await forget(target, 'index', 'orders_1_paid_index');
-				const { result, sent } = await bothWays(
+				const asked: unknown[] = [];
+				const { result } = await bothWays(
 					program(target, orders(2)),
-					() => (sql, params) =>
-						isReadTogether(sql) && nameOf(sql, params) === 'indexes'
+					() => (sql, params) => {
+						if (nameOf(sql, params) !== 'indexes') return undefined;
+						asked.push(params[1]);
+						return isReadTogether(sql)
 							? `DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '42501'; END $$`
-							: undefined,
+							: undefined;
+					},
 				);
 				expect(result).toMatchObject({
 					kind: 'would-apply',
@@ -21570,11 +21577,12 @@ describe('PostgreSQL schema migration', () => {
 						{ kind: 'adopt_index', address: { name: 'orders_1_paid_index' } },
 					],
 				});
-				expect(
-					sent.filter(
-						(sql) => !isReadTogether(sql) && nameOf(sql, []) === 'indexes',
-					),
-				).toHaveLength(2);
+				const alone = ['orders_0', 'orders_1'];
+				expect(asked).toEqual([
+					...(process.env[SENT_ALONE] === '1' ? [] : [alone]),
+					...alone,
+					...alone,
+				]);
 			}));
 
 		it('reports every difference of a table it refuses to adopt', () =>
@@ -21593,8 +21601,18 @@ describe('PostgreSQL schema migration', () => {
 					refusal: 'adoption-refused',
 					detail: 'declared adoption for orders_1 refuses live shape mismatch',
 					changes: [
-						{ kind: 'alter_column_nullable', column: 'status' },
-						{ kind: 'alter_column_nullable', column: 'amount' },
+						{
+							kind: 'alter_column_nullable',
+							table: 'orders_1',
+							column: 'status',
+							details: 'Change nullable of "status" from true to false',
+						},
+						{
+							kind: 'alter_column_nullable',
+							table: 'orders_1',
+							column: 'amount',
+							details: 'Change nullable of "amount" from true to false',
+						},
 					],
 				});
 			}));
