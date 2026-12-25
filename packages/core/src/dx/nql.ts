@@ -782,6 +782,7 @@ export function createBindingFinalPlan(
 			defaultFilters: queryLocalDefaultFilters(bundle, defaultFilters),
 		}),
 		skipRootDefaultFilter: true,
+		rootIsBinding: true,
 		classifySource: localSources(bundle),
 	});
 	let filterIndex = 0;

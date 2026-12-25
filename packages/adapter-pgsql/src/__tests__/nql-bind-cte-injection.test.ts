@@ -8,6 +8,7 @@ import {
 	inSubquery,
 	isNull,
 	literal,
+	nqlRaw,
 	ref,
 	schema,
 	subquery,
@@ -2896,4 +2897,47 @@ describe('characterisation: relation columns and bindings over local relations (
 		);
 		expect(metadata(nql)).toEqual([]);
 	});
+});
+
+describe('a relation of a binding that has the name of a table', () => {
+	const { model } = schema({
+		departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			dept_id: ref('departments', { as: 'dept', inverse: 'staff' }),
+		},
+		offices: {
+			id: { type: 'integer', primaryKey: true },
+			dept_id: ref('departments', { as: 'dept', inverse: 'offices' }),
+		},
+	});
+	const orm = createOrm({
+		model,
+		adapter: createPgCompileOnlyAdapter({ model }),
+	});
+	const ROW = "jsonb_build_object('id', __t__.id, 'name', __t__.name)";
+
+	it.each(['employees', 'offices', 'b'])(
+		'joins by the key that the binding renames: %s',
+		(name) => {
+			expect(
+				orm.nql`${nqlRaw(`employees | select id, dept_id as own, id as dept_id | bind ${name}
+${name} | select id, dept.*`)}`.dump().sql,
+			).toBe(
+				`WITH ${name} AS (SELECT employees.id, employees.dept_id AS own, employees.id AS dept_id FROM employees) SELECT ${name}.id, COALESCE((SELECT json_agg(${ROW} ORDER BY __t__.id ASC NULLS LAST) FROM departments AS __t__ WHERE __t__.id = ${name}.own), '[]'::json) AS dept_json FROM ${name}`,
+			);
+		},
+	);
+
+	it.each(['departments', 'b'])(
+		'joins the rows below by the key that the binding renames: %s',
+		(name) => {
+			expect(
+				orm.nql`${nqlRaw(`departments | select id as own, name as id | bind ${name}
+${name} | select own, staff.*`)}`.dump().sql,
+			).toBe(
+				`WITH ${name} AS (SELECT departments.id AS own, departments.name AS id FROM departments) SELECT ${name}.own, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'dept_id', __t__.dept_id) ORDER BY __t__.id ASC NULLS LAST) FROM employees AS __t__ WHERE __t__.dept_id = ${name}.own), '[]'::json) AS staff_json FROM ${name}`,
+			);
+		},
+	);
 });

@@ -7,7 +7,16 @@
  * sends nothing.
  */
 
-import { createOrm, eq, every, exprRef, param, ref, schema } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	every,
+	exprRef,
+	nqlRaw,
+	param,
+	ref,
+	schema,
+} from '@dbsp/core';
 import type pg from 'pg';
 import { Pool } from 'pg';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -1062,6 +1071,37 @@ describe('nested NQL relation quantifiers (#1828)', () => {
 		expect(sent).toEqual([['query', c.sql, c.params]]);
 		expect(await tables()).toBe(c.after);
 	});
+
+	it.each(['posts', 'b'])(
+		'reads the relation of a binding by the key that it renames (#2136): %s',
+		async (name) => {
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(await getTestPool()),
+			}).withSchema(SCHEMA);
+			const read = (first: string, second: string) =>
+				orm.nql`${nqlRaw(`${first} | bind ${name}\n${name} | ${second} | order by id`)}`.all();
+			// `writer_id` of the binding holds the editor, user 3 for both posts.
+			expect(
+				await read(
+					'posts | select id, writer_id as own, editor_id as writer_id',
+					'select id, author.*',
+				),
+			).toEqual([
+				{ id: 10, author: { id: 2, name: 'u2', writer_id: 1 } },
+				{ id: 11, author: { id: 3, name: 'u3', writer_id: null } },
+			]);
+			expect(
+				await read(
+					'posts | select id, writer_id as own',
+					'select id, author.*',
+				),
+			).toEqual([
+				{ id: 10, author: { id: 2, name: 'u2', writer_id: 1 } },
+				{ id: 11, author: { id: 3, name: 'u3', writer_id: null } },
+			]);
+		},
+	);
 });
 
 // The reached table declares a relation with the inner name, on another column
