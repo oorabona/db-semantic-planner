@@ -1002,6 +1002,8 @@ adapter `dbCasing: 'preserve'` (column and table names only), or pass the model 
 - Under `snake_case`, two database names that become one name, such as `account_i_d` and `account_id`, are refused.
 - `listAncestors()` and `listDescendants()` refuse a column that has several foreign keys to its own table, and name
   the relations to include instead.
+- A foreign key on a column that the role of the connection cannot read is left out, with a warning. Before, the
+  schema had relations on that column, which it does not have.
 
 A file that `dbsp introspect` writes can differ from the former one in these cases only:
 
@@ -1011,6 +1013,11 @@ A file that `dbsp introspect` writes can differ from the former one in these cas
 - One column references its own table and another table: the key to its own table now has relations too.
 - A UNIQUE constraint over several columns has the name that dbsp computes for the primary key, `pk_<table>`: it is left
   out, with a warning. With the former file, `createOrm()` refused every query.
+
+A recursive include through the inverse of a UNIQUE foreign key to its own table, declared in `foreignKeys` with a
+name, now walks down to the referencing rows, as an array, with `direction: 'descendants'`. Before, that include took
+`direction: 'ancestors'` and returned the referenced rows, one object per level, under the name of the inverse.
+`direction: 'ancestors'` on it is now refused; to read the referenced rows, include the relation itself (`as`).
 
 **Find it:** `getSchemaFromDb(` in your code, and a file that `dbsp introspect` wrote.
 
