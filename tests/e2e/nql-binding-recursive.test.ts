@@ -1,4 +1,4 @@
-import { createOrm } from '@dbsp/core';
+import { createOrm, nqlRaw } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	categoriesModel,
@@ -100,6 +100,79 @@ c | select id, descendant[1.9].id as below`.dump(),
 		).toThrow(
 			/a depth must be a whole number from 0 to 9007199254740991, got 1\.9/,
 		);
+	});
+
+	const bound =
+		'categories | where id = 1 | select id, parentId | bind c\nc | ';
+	it.each([
+		[
+			'both names left out',
+			`${bound}select descendant[1].name, descendant[2].name`,
+			'descendant.name',
+			1,
+			2,
+		],
+		[
+			'the other order',
+			`${bound}select descendant[2].name, descendant[1].name`,
+			'descendant.name',
+			2,
+			1,
+		],
+		[
+			'one alias for both',
+			`${bound}select descendant[1].name as x, descendant[2].name as x`,
+			'x',
+			1,
+			2,
+		],
+		[
+			'no depth on one',
+			`${bound}select descendant.name, descendant[2].name`,
+			'descendant.name',
+			10,
+			2,
+		],
+		[
+			'a second binding',
+			`${bound}select descendant[1].name, descendant[2].name | bind d\nd | select *`,
+			'descendant.name',
+			1,
+			2,
+		],
+		[
+			'a leaf of a union',
+			`${bound}select descendant[1].name, descendant[2].name | union (c | select id, parentId)`,
+			'descendant.name',
+			1,
+			2,
+		],
+	])(
+		'refuses two depths of one field under one name: %s',
+		async (_, text, key, first, second) => {
+			const orm = createOrm({
+				model: categoriesModel,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			expect(() => orm.nql`${nqlRaw(text)}`.dump()).toThrow(
+				new Error(
+					`Include payload '$' has conflicting public key '${key}' (descendant[${first}].name and descendant[${second}].name).`,
+				),
+			);
+		},
+	);
+
+	it('reads two depths of one field under two names, and one depth written twice once', async () => {
+		const orm = createOrm({
+			model: categoriesModel,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		expect(
+			await orm.nql`${nqlRaw(`${bound}select descendant[1].name as one, descendant[2].name as two`)}`.all(),
+		).toEqual([{ one: ['Hardware'], two: ['Hardware', 'Laptops'] }]);
+		expect(
+			await orm.nql`${nqlRaw(`${bound}select descendant[2].name, descendant[2].name`)}`.all(),
+		).toEqual([{ 'descendant.name': ['Hardware', 'Laptops'] }]);
 	});
 
 	it('terminates recursive binding columns on cyclic adjacency data', async () => {
