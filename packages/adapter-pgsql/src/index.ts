@@ -226,8 +226,11 @@ export {
 	generateCursorName,
 	type StreamConfig,
 } from './streaming/index.js';
-// Transaction-local parameters
-export { setTransactionParameters } from './transaction-parameters.js';
+// Parameters of a transaction, and of each connection of a pool
+export {
+	connectionParameters,
+	setTransactionParameters,
+} from './transaction-parameters.js';
 export type {
 	PgApplicationStepOwnedState,
 	PgApplicationStepTx,
