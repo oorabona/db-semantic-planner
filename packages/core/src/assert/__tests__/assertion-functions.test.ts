@@ -631,6 +631,22 @@ describe('assertDbValueEquals', () => {
 		expect(out.passed).toBe(true);
 	});
 
+	it('should read a null value under the exact column name (#2058)', () => {
+		const spec = { row: 0, column: 'hiredAt' };
+		const alone = makeResult({ rows: [{ hiredAt: null }] });
+		const both = makeResult({ rows: [{ hiredAt: null, hired_at: 'Monday' }] });
+
+		expect(assertDbValueEquals(alone, { ...spec, value: null }).passed).toBe(
+			true,
+		);
+		expect(assertDbValueEquals(both, { ...spec, value: null }).passed).toBe(
+			true,
+		);
+		expect(
+			assertDbValueEquals(both, { ...spec, value: 'Monday' }).message,
+		).toBe('Value at [0]["hiredAt"]: expected "Monday", got null');
+	});
+
 	it('should use row=0, column="", value=spec when spec is non-object', () => {
 		const result = makeResult({ rows: [{ '': 'direct' }] });
 		// empty-string column fallback to direct primitive
