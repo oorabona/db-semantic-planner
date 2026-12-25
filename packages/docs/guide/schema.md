@@ -615,8 +615,11 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 ### Names in an introspected schema
 
 `getSchemaFromDb()` uses the names of the file that `dbsp introspect` writes for the same database and the same `dbCasing`.
-You can start with one and move to the other without changing the names in your queries. The primary key can differ:
-the file lists its columns in the order of the table, and gives a key to a table that has none when it finds a column to
+You can start with one and move to the other without changing the names in your queries when both read the same
+tables: `dbsp introspect` leaves out `_migrations`, `_prisma*` and `pg_*` by default, and `getSchemaFromDb()` does not.
+Where `information_schema` shows the role a table, or a table its relations reference, only in part, the file has
+columns, keys and relations that `getSchemaFromDb()` leaves out, and a relation left out can change the names of the
+others. The primary key can also differ: the file lists its columns in the order of the table, and gives a key to a table that has none when it finds a column to
 infer it from. A query that depends on the key, such as `byIds()`, can then read other rows.
 
 **Tables and columns.** With an adapter whose `dbCasing` is `snake_case`, `department_id` becomes `departmentId`, in the
@@ -624,8 +627,12 @@ schema, in queries, in writes and in rows. With `preserve`, the default, names s
 `tables` and `exclude` always take the names of the database.
 
 **Relations.** Every foreign key between two tables that are read gives a relation to each of them, also when two
-constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a temporal
-key (`PERIOD`), and a key with a column that the role of the connection cannot read.
+constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a
+temporal key (`PERIOD`), and a key with a column that the role of the connection cannot read. A schema read with
+`getSchemaFromDb()` has only the columns `information_schema` shows the role, and no primary key that the role cannot read
+whole: a warning names such a table. The file
+that `dbsp introspect` writes has every column, keeps such a key with its relations, and warns about the columns the
+role cannot select.
 
 | Foreign keys, with `preserve` | Relations |
 |--------------|-----------|
