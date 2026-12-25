@@ -1,6 +1,7 @@
 import {
 	and,
 	batchValues,
+	cast,
 	createOrm,
 	eq,
 	exists,
@@ -10,6 +11,7 @@ import {
 	manyToMany,
 	NotYetSupportedError,
 	outerRef,
+	param,
 	ref,
 	relationColumn,
 	schema,
@@ -319,6 +321,22 @@ describe('ON planning contract (#891)', () => {
 		expect(compiled.params).toEqual(['root%', 'include%', [7], 'on%']);
 		expect(compiled.sql).toBe(
 			'SELECT calls.*, caller.id AS "caller.id", caller.name AS "caller.name", caller.id AS __dbsp_presence_caller FROM calls JOIN (SELECT pg_catalog.unnest(CAST($3 AS integer[])) AS id) AS v ON calls."callerId" = v.id AND v.id LIKE $4 LEFT JOIN users AS caller ON calls."callerId" = caller.id WHERE calls.id LIKE $1 AND caller.name LIKE $2',
+		);
+	});
+	it('checks the NULL cells of the array cast in a values ON', () => {
+		const values = batchValues([[7]], ['id'], ['integer'], { alias: 'v' });
+		const compiled = orm
+			.select('calls')
+			.join(values, {
+				on: and(
+					eq('calls.callerId', exprRef('v.id')),
+					eq(cast(param(['a']), 'text[]'), cast(param(['a', null]), 'text[]')),
+				),
+			})
+			.dump();
+		expect(compiled.params).toEqual([[7], ['a'], ['a', null]]);
+		expect(compiled.sql).toBe(
+			`SELECT calls.* FROM calls JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS v ON calls."callerId" = v.id AND CAST($2 AS text[]) = CASE WHEN CASE WHEN NOT ((CAST($3 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($3 AS text[]) ELSE NULL END`,
 		);
 	});
 });
