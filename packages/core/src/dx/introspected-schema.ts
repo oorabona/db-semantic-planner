@@ -46,11 +46,7 @@ export type TranslatableModel = ModelIR & {
 /** An object of the database that the schema leaves out. */
 export interface NotExpressed {
 	readonly table: string;
-	readonly kind:
-		| 'UNIQUE constraint'
-		| 'Index'
-		| 'Expression index'
-		| 'Foreign key';
+	readonly kind: 'Index' | 'Expression index' | 'Foreign key';
 	readonly name?: string;
 	readonly reason: string;
 }
@@ -627,38 +623,6 @@ function indexNotExpressed(
 		: entry('Index', ` because the DDL emitter rejected it: ${refusal}`);
 }
 
-/** The schema cannot declare two constraints of one name (#1881). */
-function uniqueNotExpressed(
-	table: TableIR,
-	constraint: UniqueConstraintIR,
-	casing: DbCasing,
-	answers: SchemaTranslationAnswers,
-): NotExpressed | undefined {
-	const written = (name: string) =>
-		answers.databaseName?.(schemaName(name, casing), casing) ?? name;
-	const tableName = written(table.name);
-	const column = table.columns.find(
-		({ name, unique }) =>
-			unique === true &&
-			answers.uniqueConstraintName?.(tableName, written(name)) ===
-				constraint.name,
-	);
-	const owner = column
-		? `UNIQUE constraint of column ${JSON.stringify(column.name)}`
-		: answers.primaryKeyName?.(tableName) === constraint.name &&
-				translatedPrimaryKey(table, casing) !== undefined
-			? 'primary key'
-			: undefined;
-	return owner === undefined
-		? undefined
-		: {
-				table: table.name,
-				kind: 'UNIQUE constraint',
-				name: constraint.name,
-				reason: `is left out of the schema: dbsp computes the same name for the ${owner}. A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.`,
-			};
-}
-
 function keepForeignKeys<T extends ModelIR>(
 	source: T,
 	keeps: (fk: ForeignKeyIR, table: TableIR) => boolean,
@@ -777,13 +741,10 @@ export function translateIntrospectedModel(
 		]);
 		const uniqueConstraints = [
 			...(table.uniqueConstraints ?? []),
-			...keep(
-				// The caller may have removed a column since the introspection.
-				(model.uniqueConstraints?.get(table.name) ?? []).filter(
-					({ columns, include = [] }) =>
-						[...columns, ...include].every((column) => columnNames.has(column)),
-				),
-				(constraint) => uniqueNotExpressed(table, constraint, casing, answers),
+			// The caller may have removed a column since the introspection.
+			...(model.uniqueConstraints?.get(table.name) ?? []).filter(
+				({ columns, include = [] }) =>
+					[...columns, ...include].every((column) => columnNames.has(column)),
 			),
 		].map((constraint) => translateUnique(constraint, casing));
 		const indexes = keep(table.indexes, (index) =>

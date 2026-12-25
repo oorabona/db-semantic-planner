@@ -20,6 +20,7 @@ import type {
 import type { NamingPlugin } from '../naming-plugin.js';
 import type { PgAutomaticIndex } from '../physical-model/automatic-indexes.js';
 import {
+	assertPgComputedNamesAreFree,
 	createPgPhysicalModel,
 	pgForeignKeyName,
 	pgPrimaryKeyName,
@@ -189,6 +190,7 @@ export function generateDDL(
 				? {}
 				: { fkAutoIndex: renderOptions.fkAutoIndex }),
 		});
+		assertPgComputedNamesAreFree(physical, () => true);
 		return generateDDL(physical.model, {
 			...renderOptions,
 			...(renderOptions.schemaName === undefined

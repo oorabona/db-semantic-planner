@@ -3022,11 +3022,18 @@ function compileMatchInput(
 			refuse(
 				`needs a different arbiter: the conflict target must name columns other than the key '${key.name}', which the statement reserves`,
 			);
+		// A declared constraint can have the name that dbsp computes for the key.
+		const declared =
+			!('columns' in target) &&
+			modelTable.uniqueConstraints?.some(
+				({ name }) => name === target.constraint,
+			) === true;
 		if (
 			'columns' in target
 				? target.columns.length === 0 || target.columns.includes(key.name)
-				: target.constraint === modelTable.primaryKeyName ||
-					target.constraint === key.uniqueConstraintName
+				: !declared &&
+					(target.constraint === modelTable.primaryKeyName ||
+						target.constraint === key.uniqueConstraintName)
 		)
 			return keyArbiter();
 		const config = conflictClauseConfig(
@@ -3037,7 +3044,7 @@ function compileMatchInput(
 			undefined,
 		);
 		const constraint = config.conflictTarget.constraint;
-		if (constraint !== undefined) {
+		if (constraint !== undefined && !declared) {
 			const physicalTable =
 				deps.declaredNames?.physicalModel.model.getTable(tableName);
 			if (

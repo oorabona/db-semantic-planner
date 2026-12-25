@@ -48,6 +48,7 @@ import {
 	pgIndexAddressKey,
 } from '../physical-model/automatic-indexes.js';
 import {
+	assertPgComputedNamesAreFree,
 	logicalIndexSources,
 	type PgPhysicalModel,
 	pgForeignKeyName,
@@ -817,6 +818,21 @@ export function compareSchemata(
 	);
 
 	if (namedLogicalPlan) assertNamedForeignKeyPlan(plannedChanges);
+	if (options?.physicalIndexModel !== undefined)
+		assertPgComputedNamesAreFree(
+			options.physicalIndexModel,
+			({ table, column }) =>
+				plannedChanges.some(
+					(change) =>
+						change.table === table &&
+						(change.kind === 'create_table' ||
+							(column === undefined
+								? change.kind === 'add_primary_key'
+								: change.kind === 'alter_column_unique' &&
+									change.column === column &&
+									change.meta?.unique === true)),
+				),
+		);
 
 	// Partial creations can contend with a retained lookup on another table.
 	const partialAdditions = new Set(

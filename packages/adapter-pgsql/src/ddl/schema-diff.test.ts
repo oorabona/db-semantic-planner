@@ -6797,11 +6797,6 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			},
 		},
 		{
-			owner: 'primary key employees',
-			taken: 'pk_employees',
-			table: { primaryKey: 'area' },
-		},
-		{
 			owner: 'foreign key employees.area to boss.id',
 			taken: 'fk_employees_area',
 			table: {
@@ -6811,7 +6806,7 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			},
 		},
 	] satisfies { owner: string; taken: string; table: Partial<TableIR> }[])(
-		'refuses the name that $owner has in the database',
+		'refuses the name that $owner has in the schema',
 		({ owner, taken, table }) => {
 			expect(() =>
 				createPgPhysicalModel({
@@ -6833,6 +6828,153 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			);
 		},
 	);
+
+	describe('names that dbsp computes (#1881)', () => {
+		const unique = (name: string) => makeCol({ name, unique: true });
+		const employees = (options: Partial<TableIR>) =>
+			makeTable({
+				name: 'employees',
+				columns: ['id', 'area', 'code', 'area_code'].map((name) =>
+					makeCol({ name }),
+				),
+				...options,
+			});
+		const physical = (...tables: TableIR[]) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'app',
+				model: makeModel(tables),
+			});
+		const catalogue = (...tables: TableIR[]) =>
+			createPgPhysicalModel({
+				mode: 'physical',
+				schema: 'app',
+				model: makeModel(tables),
+			});
+		const taken = named('employees_area_code_key');
+		const columns = ['id', 'area', 'code'].map((name) => makeCol({ name }));
+		const COLUMN =
+			'"employees_area_code_key" is claimed by column-UNIQUE employees.area_code and UNIQUE constraint employees.employees_area_code_key';
+		const KEY =
+			'"pk_employees" is claimed by primary key employees and UNIQUE constraint employees.pk_employees';
+
+		it.each([
+			{
+				subject: 'the UNIQUE constraint of a column',
+				table: {
+					columns: [...columns, unique('area_code')],
+					uniqueConstraints: taken,
+				},
+				message: COLUMN,
+			},
+			{
+				subject: 'a primary key',
+				table: { primaryKey: 'id', uniqueConstraints: named('pk_employees') },
+				message: KEY,
+			},
+		])('refuses to create $subject whose name is declared', (row) => {
+			const desired = physical(employees(row.table));
+			expect(() => generateDDL(desired)).toThrow(row.message);
+			expect(() => comparePhysicalSchemata(desired, catalogue())).toThrow(
+				row.message,
+			);
+		});
+
+		it('refuses to add a primary key whose name is declared', () => {
+			const uniqueConstraints = named('pk_employees');
+			expect(() =>
+				comparePhysicalSchemata(
+					physical(employees({ primaryKey: 'id', uniqueConstraints })),
+					catalogue(employees({ uniqueConstraints })),
+				),
+			).toThrow(KEY);
+		});
+
+		it('refuses to make a column unique when its name is declared, and accepts another column', () => {
+			const live = catalogue(
+				employees({
+					columns: [
+						...columns,
+						makeCol({
+							name: 'area_code',
+							unique: true,
+							uniqueConstraintName: 'area_uq',
+						}),
+					],
+					uniqueConstraints: taken,
+				}),
+			);
+			const both = physical(
+				employees({
+					columns: [
+						makeCol({ name: 'id' }),
+						makeCol({ name: 'area' }),
+						unique('code'),
+						unique('area_code'),
+					],
+					uniqueConstraints: taken,
+				}),
+			);
+			expect(
+				comparePhysicalSchemata(both, live).changes.map(({ kind, column }) => [
+					kind,
+					column,
+				]),
+			).toEqual([['alter_column_unique', 'code']]);
+			expect(() =>
+				comparePhysicalSchemata(
+					both,
+					catalogue(employees({ uniqueConstraints: taken })),
+				),
+			).toThrow(COLUMN);
+		});
+
+		it('accepts a new table whose index has the name computed for an existing one', () => {
+			const badges = makeTable({
+				name: 'badges',
+				columns: [makeCol({ name: 'area' })],
+				indexes: [{ name: 'pk_employees', columns: ['area'] }],
+			});
+			expect(
+				comparePhysicalSchemata(
+					physical(employees({ primaryKey: 'id' }), badges),
+					catalogue(employees({ primaryKey: 'id' })),
+				).changes.map(({ kind, table }) => [kind, table]),
+			).toEqual([
+				['create_table', 'badges'],
+				['create_index', 'badges'],
+			]);
+		});
+
+		it('refuses two declared constraints of one name beside a computed one', () => {
+			expect(() =>
+				physical(
+					employees({
+						primaryKey: 'id',
+						uniqueConstraints: named('pk_employees'),
+						checkConstraints: [
+							{ name: 'pk_employees', expression: 'area > 0' },
+						],
+					}),
+				),
+			).toThrow(
+				'"pk_employees" is claimed by CHECK employees.pk_employees and UNIQUE constraint employees.pk_employees',
+			);
+		});
+
+		it('refuses to create two columns whose UNIQUE constraints have one name', () => {
+			const desired = physical(
+				employees({ columns: [...columns, unique('area_code')] }),
+				makeTable({ name: 'employees_area', columns: [unique('code')] }),
+			);
+			const message =
+				'"employees_area_code_key" is claimed by column-UNIQUE backing index employees.area_code and column-UNIQUE backing index employees_area.code';
+			expect(() => generateDDL(desired)).toThrow(message);
+			expect(() => comparePhysicalSchemata(desired, catalogue())).toThrow(
+				message,
+			);
+		});
+	});
 
 	it.each([
 		{

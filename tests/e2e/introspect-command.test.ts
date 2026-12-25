@@ -2140,75 +2140,31 @@ void dbSchema.tables.parents.child;
 		).toEqual([{ table_name: null }]);
 	});
 
-	it.each([
-		[
-			'the declared PK',
-			'id integer PRIMARY KEY',
-			'pk_child',
-			'primary key child',
-		],
-		['the PK inferred from id', 'id integer', 'pk_child', 'primary key child'],
-		[
-			'the PK inferred from a foreign key',
-			'badge integer',
-			'pk_child',
-			'primary key child',
-		],
-		[
-			'the declared UNIQUE',
-			'id integer PRIMARY KEY',
-			'child_code_key',
-			'column-UNIQUE child.code',
-		],
-	] as const)(
-		'leaves the output intact when an exported FK claims the address of %s',
-		async (_label, firstColumn, constraintName, otherClaim) => {
+	it.each(['id integer', 'badge integer'])(
+		'exports a foreign key with the name of the primary key inferred from "%s", which a comparison refuses to add',
+		async (firstColumn) => {
 			const source = await emptySchema();
 			const pool = await getTestPool();
 			await pool.query(`
 			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
 			CREATE TABLE "${source}".child (
-				${firstColumn}, parent_id integer, code integer,
-				CONSTRAINT actual_code_unique UNIQUE (code),
-				CONSTRAINT ${constraintName} FOREIGN KEY (parent_id) REFERENCES "${source}".parent(id)
+				${firstColumn}, parent_id integer,
+				CONSTRAINT pk_child FOREIGN KEY (parent_id) REFERENCES "${source}".parent(id)
 			);
 		`);
-			const directory = await mkdtemp(
-				join(repositoryRoot, '.dbsp-introspect-command-'),
+			const { model } = await exportCatalog(source);
+			expect(model.getTable('child')?.foreignKeys).toMatchObject([
+				{ name: 'pk_child', columns: ['parent_id'] },
+			]);
+			await expect(
+				comparePgDatabaseSchema(
+					await createPgsqlAdapterForSchema(source),
+					createPgPhysicalModel({ mode: 'logical', model, schema: source }),
+					{ ignoreUnmanagedExtensions: true },
+				),
+			).rejects.toThrow(
+				'"pk_child" is claimed by primary key child and foreign key child.parent_id',
 			);
-			directories.push(directory);
-			const output = join(directory, 'dbsp.schema.ts');
-			await writeFile(output, 'sentinel\n');
-			const report = vi.spyOn(console, 'error');
-			const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
-				throw new Error('introspect refused');
-			});
-			try {
-				await expect(
-					introspectCommand.parseAsync(
-						[
-							'--db',
-							process.env.DATABASE_URL!,
-							'--schema-name',
-							source,
-							'--db-casing',
-							'preserve',
-							'--out',
-							output,
-						],
-						{ from: 'user' },
-					),
-				).rejects.toThrow('introspect refused');
-				expect(exit).toHaveBeenCalledWith(1);
-				const message = report.mock.calls.at(-1)?.[0];
-				expect(message).toContain(constraintName);
-				expect(message).toContain('foreign key child.parent_id');
-				expect(message).toContain(otherClaim);
-				expect(await readFile(output, 'utf8')).toBe('sentinel\n');
-			} finally {
-				report.mockRestore();
-				exit.mockRestore();
-			}
 		},
 	);
 
@@ -3271,81 +3227,240 @@ void dbSchema.tables.parents.child;
 			).toHaveLength(2);
 			expect((await read()).warnings).toEqual([
 				'Table "notes" has no primary key',
-				'UNIQUE constraint "assets_area_code_key" on table "assets" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.',
 				'dbCasing "snake_case" does not give back these names, so a query or a statement of generateDDL() uses another name: column "userName" of table "assets" becomes "user_name". Read the schema with an adapter whose dbCasing is "preserve" to use them, or leave a table out with exclude.',
 			]);
 			for (const spy of spies) expect(spy).not.toHaveBeenCalled();
 		});
 
-		it('leaves out a UNIQUE constraint named like the computed primary key', async () => {
-			const { adapter, read, connect, source } = await database(`
-				CREATE TABLE $S.employees (id integer CONSTRAINT employees_pkey PRIMARY KEY, area integer, code integer,
-					CONSTRAINT pk_employees UNIQUE (area, code));
-				INSERT INTO $S.employees VALUES (1, 2, 3);`);
-			const warning =
-				'UNIQUE constraint "pk_employees" on table "employees" is left out of the schema: dbsp computes the same name for the primary key. A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.';
-			const result = await read();
-			expect(result.warnings).toEqual([warning]);
-			const exported = await introspectInto(source, []);
-			expect(exported.result.stdout).toContain(warning);
-			for (const { model } of [result, await loadSchema(exported.output)])
-				expect(await connect(model).select('employees').all()).toEqual([
-					{ id: 1, area: 2, code: 3 },
+		describe('names that dbsp computes for its own objects (#1881)', () => {
+			const COLUMNS = 'area integer, code integer, area_code integer';
+			const compare = async (
+				{ adapter, source }: Awaited<ReturnType<typeof database>>,
+				model: ModelIR,
+				dbCasing: Casing,
+			) =>
+				(
+					await comparePgDatabaseSchema(
+						adapter,
+						createPgPhysicalModel({
+							mode: 'logical',
+							model,
+							schema: source,
+							dbCasing,
+						}),
+						{ ignoreUnmanagedExtensions: true },
+					)
+				).changes.map(({ kind }) => kind);
+
+			it.each(
+				[
+					{
+						holder: 'a UNIQUE constraint, as PostgreSQL names both',
+						sql: `CREATE TABLE $S.employees (id integer PRIMARY KEY, ${COLUMNS}, UNIQUE (area, code), UNIQUE (area_code));`,
+						unique: ['employees_area_code_key'],
+					},
+					{
+						holder: 'a UNIQUE constraint with the name of the primary key',
+						sql: `CREATE TABLE $S.employees (id integer PRIMARY KEY, ${COLUMNS}, CONSTRAINT pk_employees UNIQUE (area, code));`,
+						unique: ['pk_employees'],
+					},
+					{
+						holder: 'a foreign key with the name of the primary key',
+						sql: `CREATE TABLE $S.departments (id integer PRIMARY KEY);
+							CREATE TABLE $S.employees (id integer PRIMARY KEY, department_id integer CONSTRAINT pk_employees REFERENCES $S.departments);`,
+						changes: ['create_index'],
+					},
+					{
+						holder: 'a foreign key with the name of a column constraint',
+						sql: `CREATE TABLE $S.departments (id integer PRIMARY KEY);
+							CREATE TABLE $S.employees (id integer PRIMARY KEY, code integer CONSTRAINT c_uq UNIQUE, department_id integer CONSTRAINT employees_code_key REFERENCES $S.departments);`,
+						changes: ['create_index'],
+					},
+					{
+						holder: 'an index of the table',
+						sql: `CREATE TABLE $S.employees (id integer PRIMARY KEY, area integer, code integer CONSTRAINT c_uq UNIQUE);
+							CREATE INDEX employees_code_key ON $S.employees (area);`,
+					},
+					{
+						holder: 'an index of another table',
+						sql: `CREATE TABLE $S.employees (id integer PRIMARY KEY, code integer CONSTRAINT c_uq UNIQUE);
+							CREATE TABLE $S.badges (id integer PRIMARY KEY, area integer);
+							CREATE INDEX employees_code_key ON $S.badges (area);`,
+					},
+					{
+						holder: 'an index with the name of the primary key',
+						sql: `CREATE TABLE $S.employees (id integer PRIMARY KEY, area integer);
+							CREATE INDEX pk_employees ON $S.employees (area);`,
+					},
+					{
+						holder: 'a table with the name of the primary key',
+						sql: `CREATE TABLE $S.employees (id integer PRIMARY KEY);
+							CREATE TABLE $S.pk_employees (id integer PRIMARY KEY);`,
+					},
+					{
+						holder: 'the constraint of a column of another table',
+						sql: `CREATE TABLE $S.employees (id integer PRIMARY KEY, area_code integer UNIQUE);
+							CREATE TABLE $S.employees_area (id integer PRIMARY KEY, code integer UNIQUE);`,
+					},
+				].flatMap((row) =>
+					(['snake_case', 'preserve'] as const).map((casing) => ({
+						changes: [] as string[],
+						unique: undefined as string[] | undefined,
+						...row,
+						casing,
+					})),
+				),
+			)(
+				'reads and compares $holder with $casing',
+				async ({ sql, unique, changes, casing }) => {
+					const db = await database(sql, casing);
+					expect((await db.read()).warnings).toBeUndefined();
+					for (const { model } of await db.both()) {
+						expect(
+							model
+								.getTable('employees')
+								?.uniqueConstraints?.map(({ name }) => name),
+						).toEqual(unique);
+						expect(await compare(db, model, casing)).toEqual(changes);
+					}
+				},
+			);
+
+			it('accepts a CHECK that has the name computed for a unique column', async () => {
+				const db = await database(
+					`CREATE TABLE $S.employees (id integer PRIMARY KEY, area integer, area_code integer CONSTRAINT area_uq UNIQUE,
+						CONSTRAINT employees_area_code_key CHECK (area > 0));`,
+				);
+				const { model } = schema(
+					{
+						employees: {
+							id: { type: 'integer', primaryKey: true },
+							area: { type: 'integer', nullable: true },
+							areaCode: { type: 'integer', nullable: true, unique: true },
+						},
+					},
+					{
+						employees: {
+							checkConstraints: [
+								{ name: 'employees_area_code_key', expression: 'area > 0' },
+							],
+						},
+					},
+				);
+				expect(await compare(db, model, 'snake_case')).toEqual([]);
+			});
+
+			it('still gives its derived name to a foreign key that has the name of the primary key', async () => {
+				const { read, source } = await database(`
+					CREATE TABLE $S.departments (id integer PRIMARY KEY);
+					CREATE TABLE $S.employees (id integer PRIMARY KEY, department_id integer CONSTRAINT pk_employees REFERENCES $S.departments);`);
+				const ddl = generateDDL(
+					createPgPhysicalModel({
+						mode: 'logical',
+						model: (await read()).model,
+						schema: source,
+						dbCasing: 'snake_case',
+					}),
+				).join('\n');
+				expect(ddl).toContain('CONSTRAINT "pk_employees" PRIMARY KEY');
+				expect(ddl).toContain(
+					'CONSTRAINT "fk_employees_department_id" FOREIGN KEY',
+				);
+			});
+
+			it('uses a declared constraint that has the computed name only before dbCasing', async () => {
+				const { read, connect } = await database(`
+					CREATE TABLE $S.user_accounts (id serial PRIMARY KEY, area integer, code integer,
+						CONSTRAINT "pk_userAccounts" UNIQUE (area, code));
+					INSERT INTO $S.user_accounts (area, code) VALUES (1, 2);`);
+				expect(
+					await connect((await read()).model)
+						.upsert('userAccounts')
+						.values([{ area: 1, code: 2 }] as never)
+						.onConflictConstraint('pk_userAccounts')
+						.doNothing()
+						.returning(['id'], { matchInput: true })
+						.execute(),
+				).toEqual([null]);
+			});
+
+			it('uses the declared constraint, never the key, in ON CONFLICT', async () => {
+				const { pool, source, read, connect } = await database(`
+					CREATE TABLE $S.employees (id serial PRIMARY KEY, area integer, code integer, note text,
+						CONSTRAINT pk_employees UNIQUE (area, code));
+					CREATE TABLE $S.user_accounts (id serial PRIMARY KEY, area integer, code integer, note text,
+						CONSTRAINT pk_user_accounts UNIQUE (area, code));
+					INSERT INTO $S.employees (area, code, note) VALUES (1, 2, 'old');
+					INSERT INTO $S.user_accounts (area, code, note) VALUES (1, 2, 'old');`);
+				const rows = async (table: string) =>
+					(
+						await pool.query(
+							`SELECT * FROM "${source}"."${table}" ORDER BY area, id`,
+						)
+					).rows;
+				const orm = connect((await read()).model);
+				const upsert = (table: string, row: object, constraint: string) =>
+					orm
+						.upsert(table)
+						.values([row] as never)
+						.onConflictConstraint(constraint);
+
+				await upsert(
+					'employees',
+					{ area: 1, code: 2, note: 'new' },
+					'pk_employees',
+				)
+					.doUpdate({ note: 'new' })
+					.execute();
+				expect(await rows('employees')).toEqual([
+					{ id: 1, area: 1, code: 2, note: 'new' },
 				]);
-			const diff = await comparePgDatabaseSchema(
-				adapter,
-				createPgPhysicalModel({
-					mode: 'logical',
-					model: result.model,
-					schema: source,
-				}),
-				{ ignoreUnmanagedExtensions: true },
-			);
-			expect(generateMigrationSQL(diff)).toEqual([
-				`ALTER TABLE "${source}"."employees" DROP CONSTRAINT IF EXISTS "pk_employees";`,
-			]);
-		});
+				expect(
+					await upsert(
+						'employees',
+						{ area: 1, code: 2, note: 'skipped' },
+						'pk_employees',
+					)
+						.doNothing()
+						.returning(['id'], { matchInput: true })
+						.execute(),
+				).toEqual([null]);
 
-		it('gives DDL that fails when a foreign key needs a UNIQUE constraint left out', async () => {
-			const { pool, read } = await database(`
-				CREATE TABLE $S.offices (id integer CONSTRAINT offices_pkey PRIMARY KEY, area integer, code integer,
-					CONSTRAINT pk_offices UNIQUE (area, code));
-				CREATE TABLE $S.desks (id integer PRIMARY KEY, area integer, code integer,
-					FOREIGN KEY (area, code) REFERENCES $S.offices (area, code));`);
-			const result = await read();
-			expect(result.warnings).toHaveLength(1);
-			const target = await emptySchema();
-			const statements = generateDDL(
-				createPgPhysicalModel({
-					mode: 'logical',
-					model: result.model,
-					schema: target,
-					dbCasing: 'snake_case',
-				}),
-			);
-			await expect(pool.query(statements.join('\n'))).rejects.toThrow(
-				'there is no unique constraint matching given keys for referenced table "offices"',
-			);
-		});
-
-		it('compares the name of a UNIQUE constraint with the names that the DDL computes', async () => {
-			const { read } = await database(`
-				CREATE TABLE $S."UserAccounts" (id integer CONSTRAINT accounts_pkey PRIMARY KEY, "areaCode" integer CONSTRAINT area_uq UNIQUE, area integer, code integer,
-					CONSTRAINT pk_user_accounts UNIQUE (area, code),
-					CONSTRAINT user_accounts_area_code_key UNIQUE (code, area),
-					CONSTRAINT "pk_UserAccounts" UNIQUE (id, code));`);
-			const { constraints, warnings } = await read();
-			expect(
-				constraints?.UserAccounts?.uniqueConstraints?.map(({ name }) => name),
-			).toEqual(['pk_UserAccounts']);
-			expect(
-				warnings
-					?.filter((text) => text.startsWith('UNIQUE'))
-					.map((text) => text.slice(0, text.indexOf('. A comparison'))),
-			).toEqual([
-				'UNIQUE constraint "pk_user_accounts" on table "UserAccounts" is left out of the schema: dbsp computes the same name for the primary key',
-				'UNIQUE constraint "user_accounts_area_code_key" on table "UserAccounts" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "areaCode"',
-			]);
+				await upsert(
+					'userAccounts',
+					{ area: 1, code: 2, note: 'new' },
+					'pk_user_accounts',
+				)
+					.doUpdate({ note: 'new' })
+					.execute();
+				// The name computed for the key becomes pk_user_accounts, which is not the key here.
+				expect(() =>
+					upsert(
+						'userAccounts',
+						{ area: 1, code: 2, note: 'wrong' },
+						'pk_userAccounts',
+					)
+						.doUpdate({ note: 'wrong' })
+						.dump(),
+				).toThrow(
+					"Declared constraint 'userAccounts.pk_userAccounts' is absent from the physical model.",
+				);
+				expect(() =>
+					upsert(
+						'userAccounts',
+						{ area: 1, code: 2, note: 'wrong' },
+						'pk_userAccounts',
+					)
+						.doNothing()
+						.returning(['id'], { matchInput: true })
+						.dump(),
+				).toThrow(
+					"Declared constraint 'userAccounts.pk_userAccounts' is absent from the physical model.",
+				);
+				expect(await rows('user_accounts')).toEqual([
+					{ id: 1, area: 1, code: 2, note: 'new' },
+				]);
+			});
 		});
 
 		it('leaves out a foreign key with a column that the role cannot read', async () => {
@@ -4902,45 +5017,120 @@ void dbSchema.tables.parents.child;
 			expect(await definitions(fixture.schema)).toEqual([]);
 		}, 120_000);
 
-		it('leaves out, with a warning, a constraint that has the computed name of a unique column', async () => {
-			const fixture = await fixtures.prepared('');
-			await fixture.pool.query(
-				`CREATE TABLE "${fixture.schema}".employees (
-					id integer PRIMARY KEY, area integer, code integer, area_code integer,
-					UNIQUE (area, code), UNIQUE (area_code), CONSTRAINT kept UNIQUE (code, area_code))`,
+		it.each([
+			{
+				named: 'the UNIQUE constraint of a column',
+				table: 'UNIQUE (area, code), UNIQUE (area_code)',
+			},
+			{
+				named: 'the primary key',
+				table: 'CONSTRAINT pk_employees UNIQUE (area, code)',
+			},
+		])(
+			'exports, verifies and applies a constraint that has the name computed for $named (#1881)',
+			async ({ table }) => {
+				const fixture = await fixtures.prepared('');
+				await fixture.pool.query(
+					`CREATE TABLE "${fixture.schema}".employees (id integer PRIMARY KEY, area integer, code integer, area_code integer, ${table})`,
+				);
+				const before = await definitions(fixture.schema);
+				const exported = executeCli(fixture.directory, [
+					'introspect',
+					'--db',
+					fixture.databaseUrl,
+					'--schema-name',
+					fixture.schema,
+					'--out',
+					fixture.schemaFile,
+				]);
+				expect(exported.status).toBe(0);
+				expect(exported.stdout).not.toContain('left out');
+				const source = await readFile(fixture.schemaFile, 'utf8');
+				const verified = await run(fixture, 'verify', source);
+				expect(verified.output).toContain('Schema matches database');
+				expect(verified.status).toBe(0);
+				const applied = await run(fixture, 'apply', source, '--format', 'json');
+				expect(JSON.parse(applied.stdout)).toMatchObject({
+					outcome: 'not-executable',
+					plan: { proveKind: 'no-drift' },
+				});
+				expect(await definitions(fixture.schema)).toEqual(before);
+			},
+			120_000,
+		);
+
+		const named = `uniqueConstraints: [{ name: 'employees_area_code_key', columns: ['area', 'code'] }]`;
+		const uniqueColumn = (options: string) =>
+			employees(options).replace(
+				'note: {',
+				"area_code: { type: 'integer', nullable: true, unique: true }, note: {",
 			);
+
+		it('refuses a constraint whose name the constraint of a column has, at every run (#1881)', async () => {
+			const fixture = await managed(uniqueColumn(''));
+			const before = ['employees_area_code_key | UNIQUE (area_code)'];
+			expect(await definitions(fixture.schema)).toEqual(before);
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const refused = await run(
+					fixture,
+					'apply',
+					uniqueColumn(named),
+					'--format',
+					'json',
+				);
+				expect(refused.status).not.toBe(0);
+				expect(refused.output).toContain('execution-failed');
+				expect(refused.output).toContain(
+					'refuses occupied live address employees_area_code_key',
+				);
+				expect(await definitions(fixture.schema)).toEqual(before);
+			}
+		}, 120_000);
+
+		it('adds a unique column beside a constraint that has its computed name (#1881)', async () => {
+			const fixture = await managed(employees(named));
+			const applied = await run(
+				fixture,
+				'apply',
+				uniqueColumn(named),
+				'--format',
+				'json',
+			);
+			expect(JSON.parse(applied.stdout)).toMatchObject({
+				outcome: 'completed',
+			});
 			expect(await definitions(fixture.schema)).toEqual([
 				'employees_area_code_key | UNIQUE (area, code)',
 				'employees_area_code_key1 | UNIQUE (area_code)',
-				'kept | UNIQUE (code, area_code)',
 			]);
-			const exported = executeCli(fixture.directory, [
-				'introspect',
-				'--db',
-				fixture.databaseUrl,
-				'--schema-name',
-				fixture.schema,
-				'--out',
-				fixture.schemaFile,
-			]);
-			expect(exported.status).toBe(0);
-			expect(
-				exported.stdout.split('\n').filter((line) => line.includes('left out')),
-			).toEqual([
-				'   ⚠️  UNIQUE constraint "employees_area_code_key" on table "employees" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.',
-			]);
-			const { model } = await loadSchema(fixture.schemaFile);
-			expect(model.getTable('employees')?.uniqueConstraints).toEqual([
-				{ name: 'kept', columns: ['code', 'areaCode'] },
-			]);
-			const verified = await run(
+			const again = await run(
 				fixture,
-				'verify',
-				await readFile(fixture.schemaFile, 'utf8'),
+				'apply',
+				uniqueColumn(named),
+				'--format',
+				'json',
 			);
-			expect(verified.output).toContain('Schema drift detected (info only)');
-			expect(verified.output).not.toContain('Schema matches database');
-			expect(verified.status).toBe(0);
+			expect(JSON.parse(again.stdout)).toMatchObject({
+				outcome: 'not-executable',
+				plan: { proveKind: 'no-drift' },
+			});
+		}, 120_000);
+
+		it('does not refuse a replacement for the names of another table (#1881)', async () => {
+			const legacy = ", legacy: { id: { type: 'integer', primaryKey: true } }";
+			const fixture = await managed(employees('', legacy));
+			await fixture.pool.query(
+				`ALTER TABLE "${fixture.schema}".employees RENAME CONSTRAINT pk_employees TO employees_pkey`,
+			);
+			const indexed = "indexes: [{ name: 'pk_employees', columns: ['area'] }]";
+			await run(fixture, 'apply', employees(indexed, legacy));
+			const replaced = await run(
+				fixture,
+				'apply',
+				employees(indexed, legacy, ', legacy: { replace: true }'),
+			);
+			expect(replaced.output).not.toContain('collision');
+			expect(replaced.output).toContain('generator:0:replacement-create');
 		}, 120_000);
 
 		it('leaves the constraint absent and unmanaged when duplicate rows refuse it, then adds it once repaired', async () => {
