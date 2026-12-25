@@ -103,7 +103,7 @@ export async function getSchemaFromDb<
 					`${casing} does not give back these names, so a query or a statement of generateDDL() uses another name: ${lost.join('; ')}. Read the schema with an adapter whose dbCasing is "preserve" to use them, or leave a table out with exclude.`,
 				]),
 	];
-	const { definition, constraints } = translated;
+	const { definition, constraints, extras } = translated;
 	const tableNames = Object.keys(definition);
 	return {
 		definition: definition as T,
@@ -112,6 +112,7 @@ export async function getSchemaFromDb<
 		tables: createTablesProxy(model, tableNames) as InferTables<T>,
 		dbCasing,
 		...(Object.keys(constraints).length > 0 && { constraints }),
+		...(extras && { extras }),
 		...(source.introspectedAt && { introspectedAt: source.introspectedAt }),
 		...(warnings.length > 0 && { warnings }),
 	};
