@@ -2,7 +2,7 @@ import { isDate } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	escapeDiagnosticText,
-	getRangeModel,
+	getDeclaringModel,
 	getRelationalReadPolicy,
 	validateTypeName,
 } from '@dbsp/core/internal';
@@ -316,12 +316,12 @@ export function withReadModel(
 			};
 }
 
-/** A range keeps the names and types of the schema that opened it. */
+/** A column of an enclosing query has the names and types of its own schema. */
 function operandContext(
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 ): CompilerContext {
-	const model = getRangeModel(operand.range);
+	const model = getDeclaringModel(operand);
 	return model === undefined || model === ctx.model
 		? ctx
 		: {

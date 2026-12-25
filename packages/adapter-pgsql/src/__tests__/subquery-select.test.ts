@@ -1155,6 +1155,46 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			},
 		);
 
+		it('compiles a plan with the model given to compile()', () => {
+			const adapter = createPgCompileOnlyAdapter();
+			const declare = (span: string, body: 'text' | 'jsonb') =>
+				schema({
+					notes: {
+						id: { type: 'integer', primaryKey: true },
+						span: { type: 'string', dbType: span },
+						body: { type: body },
+					},
+				});
+			const planned = createOrm({
+				schema: declare('int8range', 'text'),
+				adapter,
+			});
+			const other = createOrm({
+				schema: schema({
+					links: { id: { type: 'integer', primaryKey: true } },
+				}),
+				adapter,
+			});
+			const { plan: report } = planned
+				.select('notes')
+				.columns(['id'])
+				.where(
+					and(
+						existsSubquery(other.select('links')),
+						rangeOverlaps('span', { lower: 1, upper: 3 }),
+						eq('body', ['a', null]),
+					),
+				)
+				.dump();
+			const { sql, parameters } = adapter.compile(report!, {
+				model: declare('int4range', 'jsonb').model,
+			});
+			expect([sql, parameters]).toEqual([
+				"SELECT notes.id FROM notes WHERE EXISTS (SELECT 1 FROM links AS links_sq) AND notes.span && int4range($1, $2, '[)') AND notes.body = $3",
+				[1, 3, '["a",null]'],
+			]);
+		});
+
 		describe('a column of an enclosing query', () => {
 			const array = (dbType: string) => ({ type: 'text', dbType }) as const;
 			const orm = <T extends Parameters<typeof schema>[0]>(tables: T) =>
@@ -1295,7 +1335,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				});
 				const middle = orm({
 					docs: { id, tags: array('int4[]') },
-					links: { id, tags: array('uuid[]') },
+					links: { id, tags: array('varchar[]') },
 				});
 				const deep = orm({
 					docs: { id, tags: array('bool[]') },
@@ -1324,7 +1364,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					params: [labels],
 				});
 				expect(nested('links.tags')).toEqual({
-					sql: `SELECT (SELECT (SELECT links.tags = ${guarded('uuid[]', 'operator')} AS v FROM notes) AS x FROM links) AS w FROM docs`,
+					sql: `SELECT (SELECT (SELECT links.tags = ${guarded('varchar[]', 'operator')} AS v FROM notes) AS x FROM links) AS w FROM docs`,
 					params: [labels],
 				});
 				expect(
@@ -1346,7 +1386,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 							.dump(),
 					),
 				).toEqual({
-					sql: `SELECT docs.id FROM docs WHERE EXISTS (SELECT 1 FROM links AS links_sq WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE links_sq.tags = ${guarded('uuid[]', 'comparison')}))`,
+					sql: `SELECT docs.id FROM docs WHERE EXISTS (SELECT 1 FROM links AS links_sq WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE links_sq.tags = ${guarded('varchar[]', 'comparison')}))`,
 					params: [labels],
 				});
 			});

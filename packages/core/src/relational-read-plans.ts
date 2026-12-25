@@ -4,6 +4,7 @@ import type {
 	PlanOptions,
 	PlanReport,
 	QueryIntent,
+	ResolvedColumnOperand,
 	ResolvedRange,
 } from '@dbsp/types';
 import { issuedValueMark, issueValue } from '@dbsp/types/internal';
@@ -61,7 +62,7 @@ export interface RelationalReadEntry extends IssuingReadContext {
 // Retain the plan issued with each builder's policy, including opted-out leaves.
 // These bodies are in-process intents; policy is not public intent syntax.
 const READ_POLICY = Symbol.for('dbsp:brand:relational-read-policy:v1');
-const RANGE_MODEL = Symbol.for('dbsp:brand:outer-operand-model:v1');
+const DECLARING_MODEL = Symbol.for('dbsp:brand:outer-operand-model:v1');
 
 export function registerRelationalReadPlan(
 	report: PlanReport,
@@ -117,17 +118,18 @@ export function retainRelationalReadPolicy<T extends object>(
 }
 
 /**
- * Keep the model of the query that opens a range. A body built from another
- * schema can read that range, and finds its names and types there.
+ * Keep the model that declares a column or a range of an enclosing query, when
+ * the nested query that reads it is compiled with another model.
  */
-export function registerRangeModel(
-	range: ResolvedRange,
-	model: ModelIR | undefined,
+export function registerDeclaringModel(
+	read: ResolvedColumnOperand | ResolvedRange,
+	model: ModelIR,
 ): void {
-	if (model !== undefined && getRangeModel(range) === undefined)
-		issueValue(range, RANGE_MODEL, model);
+	issueValue(read, DECLARING_MODEL, model);
 }
 
-export function getRangeModel(range: ResolvedRange): ModelIR | undefined {
-	return issuedValueMark(range, RANGE_MODEL) as ModelIR | undefined;
+export function getDeclaringModel(
+	read: ResolvedColumnOperand | ResolvedRange,
+): ModelIR | undefined {
+	return issuedValueMark(read, DECLARING_MODEL) as ModelIR | undefined;
 }
