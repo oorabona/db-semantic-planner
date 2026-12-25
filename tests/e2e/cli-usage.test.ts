@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
 import { Pool } from 'pg';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createDbConnection } from '../../packages/cli/src/repl/db-connection.js';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
 const schemas: string[] = [];
@@ -126,6 +127,110 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		expect(JSON.parse(json.stdout)).toMatchObject({ error: refusal });
 	}, 120_000);
 
+	it('counts the rows that raw SQL writes, and keeps an empty error', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const table = `${quoteIdent(schema)}.employees`;
+		await (await getTestPool()).query(
+			`CREATE TABLE ${table} (id integer PRIMARY KEY)`,
+		);
+
+		const connection = await createDbConnection(databaseUrl);
+		try {
+			const run = async (sql: string) => {
+				const { executionTimeMs: _, ...result } =
+					await connection.executeRaw(sql);
+				return result;
+			};
+			expect(await run(`INSERT INTO ${table} VALUES (1), (2)`)).toMatchObject({
+				rows: [],
+				columns: [],
+				affectedRows: 2,
+			});
+			expect(
+				(await run(`DO $$ BEGIN DELETE FROM ${table} WHERE id = 2; END $$`))
+					.affectedRows,
+			).toBeUndefined();
+			expect(
+				await run(`UPDATE ${table} SET id = id + 10 WHERE id = 1`),
+			).toMatchObject({ affectedRows: 1 });
+			expect(
+				await run(
+					`MERGE INTO ${table} t USING (VALUES (11, 1)) AS v(old, new) ON t.id = v.old WHEN MATCHED THEN UPDATE SET id = v.new`,
+				),
+			).toMatchObject({ affectedRows: 1 });
+			// The rows of the read do not stay when the last statement returns none.
+			expect(
+				await run(
+					`SELECT id FROM ${table}; UPDATE ${table} SET id = id WHERE id = 9`,
+				),
+			).toMatchObject({ rows: [], columns: [], affectedRows: 0 });
+			expect(await run(`SELECT id FROM ${table} WHERE id = 9`)).toMatchObject({
+				rows: [],
+				columns: ['id'],
+				rowCount: 0,
+			});
+			expect(
+				await run(
+					`INSERT INTO ${table} VALUES (3), (4); DELETE FROM ${table} WHERE id = 1; SELECT id FROM ${table} ORDER BY id`,
+				),
+			).toMatchObject({
+				rows: [{ id: 3 }, { id: 4 }],
+				columns: ['id'],
+				rowCount: 2,
+				affectedRows: 3,
+			});
+			expect(
+				await run("DO $$ BEGIN RAISE EXCEPTION USING MESSAGE = ''; END $$"),
+			).toEqual({ rows: [], columns: [], rowCount: 0, error: '' });
+		} finally {
+			await connection.close();
+		}
+
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: { type: 'integer', primaryKey: true } } });\n",
+		);
+		await writeFile(
+			join(directory, 'rows.sql'),
+			'INSERT INTO employees VALUES (5), (6);\nINSERT INTO employees VALUES (7);\n',
+		);
+		await writeFile(
+			join(directory, 'none.sql'),
+			'DELETE FROM employees WHERE id = 9;\n',
+		);
+		await writeFile(
+			join(directory, 'table.sql'),
+			'CREATE TABLE projects (id integer);\n',
+		);
+		const imported = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--use',
+			schema,
+			'--import',
+			'rows.sql',
+			'none.sql',
+			'table.sql',
+			'--eval',
+			'.tables',
+		]);
+		expect(imported.status, imported.stderr).toBe(0);
+		expect(
+			imported.stdout.split('\n').filter((line) => line.includes('Imported:')),
+		).toEqual([
+			`✅ Imported: rows.sql (3 rows affected) (schema: ${schema})`,
+			`✅ Imported: none.sql (0 rows affected) (schema: ${schema})`,
+			`✅ Imported: table.sql (schema: ${schema})`,
+		]);
+	}, 60_000);
+
 	it('exports and reports every row of a table larger than the interactive display', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
@@ -162,13 +267,10 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			'✅ Dumped 150 rows from employees to rows.csv',
 		);
 		const csv = await readFile(join(directory, 'rows.csv'), 'utf8');
-		expect(
-			csv
-				.trimEnd()
-				.split('\n')
-				.sort((a, b) => Number(a) - Number(b)),
-		).toEqual(expect.arrayContaining(['id', ...ids]));
-		expect(csv.trimEnd().split('\n')).toHaveLength(151);
+		const [header, ...exported] = csv.trimEnd().split('\n');
+		expect(header).toBe('id');
+		// The export has no declared order.
+		expect(exported.sort((a, b) => Number(a) - Number(b))).toEqual(ids);
 
 		// The second read goes through NQL.
 		const report = JSON.parse(
@@ -199,7 +301,8 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				.split('\n')
 				.map((line) => line.trim());
 			const start = shown.indexOf('id');
-			expect(shown.slice(start, start + lines.length)).toEqual(lines);
+			const end = shown.indexOf('', start);
+			expect(shown.slice(start, end === -1 ? undefined : end)).toEqual(lines);
 		}
 	}, 120_000);
 
