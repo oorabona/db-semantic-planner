@@ -1009,6 +1009,48 @@ describe('PostgreSQL outcome protocol compositions', () => {
 		});
 	});
 
+	it('needs one grant with both the trust root and the scope, and shows the scopes of the trusted ones', () => {
+		const planDigest = 'two-grants-plan';
+		const grant = (name: string) => ({
+			class: `destructive-plan-accepted:${planDigest}`,
+			withinScope: [{ kind: 'table', name }],
+		});
+		const name = 'a "\\b';
+		const claim = request('two-grants-claim');
+		expect(
+			checkApprovalScope({
+				run: lockedRun('two-grants-run', planDigest),
+				approval: {
+					approvals: [
+						grant('orders'),
+						grant('back\\slash'),
+						{
+							...grant(name),
+							fromTrustRoot: { kind: 'policy', policyId: 'unexpected' },
+						},
+					],
+				},
+				operation: {
+					kind: 'destructive-outcome' as const,
+					request: {
+						...claim,
+						plan: { ...claim.plan, address: { ...address, name } },
+						members: [],
+					} as never,
+					readBackAndResolve: async () => ({
+						rootClaimId: 'two-grants-claim',
+						members: [],
+						reservations: [],
+					}),
+				},
+			}),
+		).toStrictEqual({
+			kind: 'outcome-protocol-refused',
+			reason:
+				'operator acceptance does not cover table "tenant"."a ""\\b": its scope is [{"kind":"table","name":"orders"},{"kind":"table","name":"back\\\\slash"}]',
+		});
+	});
+
 	it('refuses a destructive grant whose trust root differs from the declared policy root', () => {
 		const planDigest = 'trust-root-bound-plan';
 		const operation = {

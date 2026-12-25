@@ -25,6 +25,9 @@ export function resourceIsWithin(
 	if (sameResource(resource, parent)) {
 		return true;
 	}
+	if (resource.parent && resourceIsWithin(resource.parent, parent)) {
+		return true;
+	}
 	if (
 		resource.engine !== parent.engine ||
 		resource.database !== parent.database

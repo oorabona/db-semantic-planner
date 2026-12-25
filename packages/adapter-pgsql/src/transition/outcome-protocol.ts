@@ -7,7 +7,6 @@ import {
 	classifyOutcomeRecovery,
 	consumeClaimToken,
 	type DurablyLoadedRun,
-	escapeDiagnosticText,
 	isDestructiveAuthorityPermit,
 	isDurablyLoadedRun,
 	projectLedgerChain,
@@ -2983,7 +2982,7 @@ function objectLabel({ kind, schema, name, parent }: LedgerAddress): string {
 	const quoted = (...parts: readonly (string | undefined)[]) =>
 		parts
 			.filter((part) => part !== undefined)
-			.map((part) => `"${escapeDiagnosticText(part).replaceAll('"', '""')}"`)
+			.map((part) => `"${part.replaceAll('"', '""')}"`)
 			.join('.');
 	return parent === undefined
 		? `${kind} ${quoted(schema, name)}`
@@ -3013,7 +3012,18 @@ export function checkApprovalScope(input: {
 			input.operation.request.plan.claimKind === 'retire-intent' &&
 			subject.address.kind === 'column';
 		const parent = subject.address.parent;
-		const covering = destructiveAcceptances.filter((grant) => {
+		const expectedRoot = input.approval.declaredTrustRoot;
+		const trusted = destructiveAcceptances.filter((grant) =>
+			expectedRoot === undefined
+				? grant.fromTrustRoot === undefined
+				: grant.fromTrustRoot !== undefined &&
+					canonicalJson(grant.fromTrustRoot) === canonicalJson(expectedRoot),
+		);
+		if (trusted.length === 0)
+			return refusal(
+				'admitted operation refuses destructive approval outside its trust root',
+			);
+		const accepted = trusted.some((grant) => {
 			const scope = grant.withinScope;
 			return exactColumnRetirement
 				? scope?.some(
@@ -3033,20 +3043,9 @@ export function checkApprovalScope(input: {
 							selectorMatchesResource(selector, subject.address),
 						);
 		});
-		if (covering.length === 0)
-			return refusal(
-				`operator acceptance does not cover ${objectLabel(subject.address)}: its scope is ${escapeDiagnosticText(canonicalJson(destructiveAcceptances.flatMap((grant) => grant.withinScope ?? [])))}`,
-			);
-		const accepted = covering.some((grant) => {
-			const expectedRoot = input.approval.declaredTrustRoot;
-			return expectedRoot === undefined
-				? grant.fromTrustRoot === undefined
-				: grant.fromTrustRoot !== undefined &&
-						canonicalJson(grant.fromTrustRoot) === canonicalJson(expectedRoot);
-		});
 		if (!accepted)
 			return refusal(
-				'admitted operation refuses destructive approval outside its trust root',
+				`operator acceptance does not cover ${objectLabel(subject.address)}: its scope is ${canonicalJson(trusted.flatMap((grant) => grant.withinScope ?? []))}`,
 			);
 	}
 	return mintApprovalScopeVerdict(subject.address, subject.classification);

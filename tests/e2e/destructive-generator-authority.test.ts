@@ -569,7 +569,7 @@ async function executeDrop(input: {
 	source?: string;
 	replace?: readonly string[];
 	/** The scope that the acceptance is limited to; an empty list sets no limit. */
-	scope?: readonly { kind: string; name: string }[];
+	scope?: readonly { kind?: string; name?: string; within?: string }[];
 	/** Receives the refusal that the command prints. */
 	onRefusal?: (refusal: unknown) => void;
 }) {
@@ -598,9 +598,20 @@ async function executeDrop(input: {
 					JSON.stringify([
 						{
 							class: `destructive-plan-accepted:${options.planDigest}`,
-							withinScope: input.scope.map((selector) => ({
+							withinScope: input.scope.map(({ within, ...selector }) => ({
 								...selector,
 								schema: input.schema,
+								...(within === undefined
+									? {}
+									: {
+											within: {
+												engine: 'postgresql',
+												database: input.database,
+												schema: input.schema,
+												kind: 'table',
+												name: within,
+											},
+										}),
 							})),
 						},
 					]),
@@ -887,7 +898,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			managed: readonly (readonly [string, string, string?])[];
 			source: string;
 			replace?: readonly string[];
-			scope?: readonly { kind: string; name: string }[];
+			scope?: readonly { kind?: string; name?: string; within?: string }[];
 		}) {
 			const { schema, database: databaseId } = await fixture();
 			const pool = await getTestPool();
@@ -1469,7 +1480,16 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 		);
 
-		const declared = "import { ref, schema } from '@dbsp/core';";
+		const foreignKeyIndex = [
+			'CREATE TABLE $S.parents (id integer CONSTRAINT pk_parents PRIMARY KEY)',
+			'CREATE TABLE $S.children (id integer CONSTRAINT pk_children PRIMARY KEY, parent_id integer NOT NULL CONSTRAINT fk_children_parent_id REFERENCES $S.parents (id))',
+			'CREATE INDEX idx_children_parent_id ON $S.children (parent_id)',
+			'CREATE INDEX aaa_full ON $S.children (parent_id)',
+			"COMMENT ON INDEX $S.aaa_full IS 'kept with it'",
+		];
+		const withForeignKey = `import { ref, schema } from '@dbsp/core';
+const id = { type: 'integer', primaryKey: true };
+export default schema({ parents: { id }, children: { id, parent_id: ref('parents', { nullable: false }) } });`;
 		const keptWith = (column: string) => [
 			`CREATE TABLE $S.kept (id integer NOT NULL, ${column})`,
 			'INSERT INTO $S.kept VALUES (1, 2)',
@@ -1479,6 +1499,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		describe.each([
 			{
 				object: ['table', 'gone'],
+				label: 'table "$S"."gone"',
 				ddl: ['CREATE TABLE $S.gone (id integer)'],
 				managed: [['table', 'gone']] as const,
 				source: source([]),
@@ -1486,6 +1507,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 			{
 				object: ['column', 'gone'],
+				label: 'column "gone" of table "$S"."kept"',
 				ddl: keptWith('gone integer'),
 				managed: [
 					['table', 'kept'],
@@ -1496,6 +1518,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 			{
 				object: ['column', 'code'],
+				label: 'column "code" of table "$S"."kept"',
 				change: 'the type of ',
 				ddl: keptWith('code integer NOT NULL'),
 				managed: [
@@ -1507,6 +1530,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 			{
 				object: ['index', 'kept_gone'],
+				label: 'index "kept_gone" of table "$S"."kept"',
 				ddl: [
 					...keptWith('code integer NOT NULL'),
 					'CREATE INDEX kept_gone ON $S.kept (code)',
@@ -1520,24 +1544,20 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 			{
 				object: ['index', 'aaa_full'],
+				label: 'index "aaa_full" of table "$S"."children"',
+				outcome: 'execution-failed',
 				change: 'on a foreign key, ',
-				ddl: [
-					'CREATE TABLE $S.parents (id integer CONSTRAINT pk_parents PRIMARY KEY)',
-					'CREATE TABLE $S.children (id integer CONSTRAINT pk_children PRIMARY KEY, parent_id integer NOT NULL CONSTRAINT fk_children_parent_id REFERENCES $S.parents (id))',
-					'CREATE INDEX idx_children_parent_id ON $S.children (parent_id)',
-					'CREATE INDEX aaa_full ON $S.children (parent_id)',
-				],
+				ddl: foreignKeyIndex,
 				managed: [
 					['table', 'children'],
 					['index', 'aaa_full', 'children'],
 				] as const,
-				source: `${declared}
-const id = { type: 'integer', primaryKey: true };
-export default schema({ parents: { id }, children: { id, parent_id: ref('parents', { nullable: false }) } });`,
-				read: "SELECT to_regclass('$S.aaa_full') IS NOT NULL AS kept",
+				source: withForeignKey,
+				read: "SELECT to_regclass('$S.aaa_full') IS NOT NULL AND obj_description(to_regclass('$S.aaa_full')) = 'kept with it' AS kept",
 			},
 			{
 				object: ['constraint', 'kept_code_check'],
+				label: 'constraint "kept_code_check" of table "$S"."kept"',
 				ddl: keptWith(
 					'code integer NOT NULL CONSTRAINT kept_code_check CHECK (code > 0)',
 				),
@@ -1550,6 +1570,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 			},
 			{
 				object: ['constraint', 'kept_code_key'],
+				label: 'constraint "kept_code_key" of table "$S"."kept"',
 				ddl: keptWith('code integer NOT NULL CONSTRAINT kept_code_key UNIQUE'),
 				managed: [
 					['table', 'kept'],
@@ -1560,6 +1581,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 			},
 			{
 				object: ['constraint', 'kept_pkey'],
+				label: 'constraint "kept_pkey" of table "$S"."kept"',
 				ddl: keptWith('code integer NOT NULL, PRIMARY KEY (id)'),
 				managed: [
 					['table', 'kept'],
@@ -1570,6 +1592,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 			},
 			{
 				object: ['enum', 'tone'],
+				label: 'enum "$S"."tone"',
 				ddl: ["CREATE TYPE $S.tone AS ENUM ('low')"],
 				managed: [['enum', 'tone']] as const,
 				source: source([]),
@@ -1577,42 +1600,71 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 			},
 			{
 				object: ['sequence', 'numbers'],
+				label: 'sequence "$S"."numbers"',
 				ddl: ['CREATE SEQUENCE $S.numbers'],
 				managed: [['sequence', 'numbers']] as const,
 				source: source([], [], []),
 				read: "SELECT to_regclass('$S.numbers') IS NOT NULL AS kept",
 			},
-		] as const)(
+		])(
 			'the acceptance and $change$object (#2163)',
-			({ object: [kind, name], ddl, managed, source, read }) => {
-				const parent = managed.find((entry) => entry[1] === name)?.[2];
-				const label =
-					parent === undefined
-						? `${kind} "$S"."${name}"`
-						: `${kind} "${name}" of table "$S"."${parent}"`;
+			({
+				object,
+				label,
+				outcome = 'destructive-authority-refused',
+				ddl,
+				managed,
+				source,
+				read,
+			}) => {
+				const [kind, name] = object as [string, string];
 				it('keeps it when the scope names another object', async () => {
 					const { result, rows, schema } = await run({
 						ddl,
 						managed,
 						source,
-						scope: [{ kind: 'table', name: 'another' }],
+						scope: [
+							{ kind, name: 'another' },
+							{ kind: 'view', name },
+						],
 					});
 					expect(await rows(read)).toEqual([{ kept: true }]);
 					expect(unnamed(result, schema)).toMatchObject({
-						detail: `operator acceptance does not cover ${label}: its scope is [{"kind":"table","name":"another","schema":"$S"}]`,
+						outcome,
+						detail: `operator acceptance does not cover ${label}: its scope is [{"kind":"${kind}","name":"another","schema":"$S"},{"kind":"view","name":"${name}","schema":"$S"}]`,
 					});
 				});
 
-				it('changes it when the scope names it', async () => {
-					const { result, rows } = await run({
-						ddl,
-						managed,
-						source,
-						scope: [{ kind, name }],
-					});
+				it.each([
+					{ covered: 'names it', scope: [{ name: 'another' }, { kind, name }] },
+					{ covered: 'is empty', scope: [] },
+				])('changes it when the scope $covered', async ({ scope }) => {
+					const { result, rows } = await run({ ddl, managed, source, scope });
 					expect(result).toEqual({ outcome: 'completed' });
 					expect(await rows(read)).toEqual([{ kept: false }]);
 				});
+			},
+		);
+
+		it.each(['children', 'parents'])(
+			'takes an index of children for one within $S.%s only when it is (#2163)',
+			async (within) => {
+				const { result, rows } = await run({
+					ddl: foreignKeyIndex,
+					managed: [
+						['table', 'children'],
+						['index', 'aaa_full', 'children'],
+					],
+					source: withForeignKey,
+					scope: [{ kind: 'index', within }],
+				});
+				const inside = within === 'children';
+				expect(result).toMatchObject({
+					outcome: inside ? 'completed' : 'execution-failed',
+				});
+				expect(
+					await rows("SELECT to_regclass('$S.aaa_full') IS NOT NULL AS kept"),
+				).toEqual([{ kept: !inside }]);
 			},
 		);
 
