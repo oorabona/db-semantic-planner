@@ -1546,6 +1546,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 				object: ['index', 'aaa_full'],
 				label: 'index "aaa_full" of table "$S"."children"',
 				outcome: 'execution-failed',
+				elsewhere: 'parents',
 				change: 'on a foreign key, ',
 				ddl: foreignKeyIndex,
 				managed: [
@@ -1612,6 +1613,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 				object,
 				label,
 				outcome = 'destructive-authority-refused',
+				elsewhere = 'another',
 				ddl,
 				managed,
 				source,
@@ -1651,12 +1653,12 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 						ddl,
 						managed,
 						source,
-						scope: [{ within: 'another' }],
+						scope: [{ kind, within: elsewhere }],
 					});
 					expect(await rows(read)).toEqual([{ kept: true }]);
 					expect(unnamed(result, schema)).toMatchObject({
 						outcome,
-						detail: `operator acceptance does not cover ${label}: its scope is [{"schema":"$S","within":{"database":"${await database()}","engine":"postgresql","kind":"table","name":"another","schema":"$S"}}]`,
+						detail: `operator acceptance does not cover ${label}: its scope is [{"kind":"${kind}","schema":"$S","within":{"database":${JSON.stringify(await database())},"engine":"postgresql","kind":"table","name":"${elsewhere}","schema":"$S"}}]`,
 					});
 				});
 

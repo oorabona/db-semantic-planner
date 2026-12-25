@@ -20,10 +20,13 @@ describe('admission predicate truth tables', () => {
 		expect(within({ ...table, name: 'invoices' })).toBe(false);
 		expect(within({ ...table, schema: 'other' })).toBe(false);
 		expect(within({ ...table, database: 'other' })).toBe(false);
-		const elsewhere = { ...table, database: 'other' };
-		expect(
-			resourceScopeCovers([elsewhere], [{ ...index, parent: elsewhere }]),
-		).toBe(false);
+		for (const elsewhere of [
+			{ ...table, database: 'other' },
+			{ ...table, engine: 'other' },
+		])
+			expect(
+				resourceScopeCovers([elsewhere], [{ ...index, parent: elsewhere }]),
+			).toBe(false);
 	});
 
 	it('OBL-PRED1 mutation: changing one covered resource to a case variant rejects an otherwise exact scope', () => {
