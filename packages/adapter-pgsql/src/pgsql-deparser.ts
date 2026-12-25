@@ -611,6 +611,20 @@ function deparseBoolExpr(node: BoolExpr): string {
 // ---------------------------------------------------------------------------
 
 function deparseFuncCall(node: FuncCall): string {
+	// An unqualified coalesce(...) is the COALESCE expression of SQL's grammar,
+	// not a catalog function: the quoted name would call none (#1109).
+	const only = node.funcname?.length === 1 ? node.funcname[0] : undefined;
+	if (
+		only !== undefined &&
+		'String' in only &&
+		only.String.sval?.toLowerCase() === 'coalesce' &&
+		!node.agg_star &&
+		!node.agg_distinct &&
+		!node.agg_order?.length &&
+		!node.agg_filter &&
+		!node.over
+	)
+		return deparseCoalesceExpr({ args: node.args ?? [] } as CoalesceExpr);
 	const nameParts = (node.funcname ?? []).map((n) => {
 		const r = n as Record<string, unknown>;
 		const k = Object.keys(r)[0]!;

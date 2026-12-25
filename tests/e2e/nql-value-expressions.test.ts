@@ -5,7 +5,7 @@
  * never bound as data.
  */
 
-import { createOrm, ref, schema } from '@dbsp/core';
+import { createOrm, exprRef, fn, literal, ref, schema } from '@dbsp/core';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -1342,5 +1342,51 @@ ids | where id > bonus | select id`,
 	])('refuses %s with its message', async (text, message) => {
 		const query = program(text).then((written) => written.dump());
 		await expect(query).rejects.toThrow(expect.objectContaining({ message }));
+	});
+});
+
+describe('coalesce called through fn() (#1109)', () => {
+	const payDefinition = schema({
+		pay: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			salary: 'integer',
+			bonus: { type: 'integer', nullable: true },
+		},
+	});
+
+	async function payOrm() {
+		const adapter = createPgAdapter(await getTestPool());
+		return createOrm({ schema: payDefinition, adapter }).withSchema(SCHEMA);
+	}
+
+	beforeEach(async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE;
+			CREATE SCHEMA ${SCHEMA};
+			CREATE TABLE ${SCHEMA}.pay (
+				id integer PRIMARY KEY,
+				name text,
+				salary integer,
+				bonus integer
+			);
+			INSERT INTO ${SCHEMA}.pay VALUES
+				(1, 'Ann', 100, NULL),
+				(2, 'bob', 200, 50),
+				(3, 'Cy', 300, 10);
+		`);
+	});
+
+	it('calls coalesce through fn()', async () => {
+		const db = await payOrm();
+		const query = db
+			.select('pay')
+			.columns([fn('coalesce', exprRef('bonus'), literal(0)).as('b')])
+			.orderBy('id', 'asc');
+		expect(query.dump().sql).toBe(
+			'SELECT COALESCE(bonus, 0) AS b FROM nql_value_expressions_e2e.pay ORDER BY pay.id ASC',
+		);
+		expect(await query.all()).toEqual([{ b: 0 }, { b: 50 }, { b: 10 }]);
 	});
 });

@@ -2417,7 +2417,7 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 			),
 		).toEqual([
 			// The quoted outer "coalesce" is #1109; this case pins the FILTER body.
-			'SELECT "coalesce"(count(*) FILTER (WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)), 0) AS n',
+			'SELECT COALESCE(count(*) FILTER (WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)), 0) AS n',
 			[0],
 		]);
 		// An IN body nested in a predicate body reads the filters in force.
