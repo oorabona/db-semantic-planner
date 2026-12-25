@@ -2356,10 +2356,13 @@ export function validateIncludeOrdering(
 			...entries.map((entry) => entry.field),
 			...(targetOrder?.fallback ? [] : (targetOrder?.columns ?? [])),
 		]);
+		const keyed = toColumnList(targetTable?.primaryKey).length > 0;
 		const unique =
-			targetTable !== undefined && isUniqueOrder(targetTable, ordered);
+			targetTable !== undefined &&
+			!keyed &&
+			isUniqueOrder(targetTable, ordered);
 		if (
-			!toColumnList(targetTable?.primaryKey).length &&
+			!keyed &&
 			(targetTable !== undefined || !recordedKey?.length) &&
 			!unique
 		)

@@ -25,10 +25,11 @@ export function resolveJsonAggOrderKey(table: TableIR): JsonAggOrderKey {
 }
 
 /**
- * Whether no two rows of a table are equal on all the ordered columns, by a
- * UNIQUE column, constraint or index. NULLs are distinct from each other unless
- * the constraint or index says otherwise, so a nullable column does not count.
- * A deferrable constraint does not count: its rows can be equal until the commit.
+ * Whether the model says that no two rows of a table are equal on all the ordered
+ * columns, by a UNIQUE column, constraint or index. NULLs are distinct from each
+ * other unless the constraint or index says otherwise, so a nullable column does
+ * not count. A constraint the model gives as deferrable does not count: its rows
+ * can be equal until the commit. `ColumnIR.unique` does not say these options.
  */
 export function isUniqueOrder(
 	table: TableIR,
@@ -45,7 +46,9 @@ export function isUniqueOrder(
 					)),
 		);
 	return (
-		table.columns.some((column) => column.unique && covers([column.name])) ||
+		table.columns.some(
+			(column) => column.unique && !column.nullable && ordered.has(column.name),
+		) ||
 		(table.uniqueConstraints ?? []).some(
 			(constraint) =>
 				!constraint.deferrable &&

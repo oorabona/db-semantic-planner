@@ -133,7 +133,7 @@ describe('an order over a UNIQUE constraint of several columns (#2172)', () => {
 			byArea.slice(0, 1),
 		],
 		[
-			'a check that waits for the commit',
+			'a check that can wait for the commit',
 			'CONSTRAINT pair UNIQUE (area, code) DEFERRABLE',
 			false,
 			byArea,

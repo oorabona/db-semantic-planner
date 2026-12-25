@@ -205,9 +205,13 @@ foreign keys and measure the query cost for your workload.
 Include options are honoured or refused at every depth. Limits must be non-negative
 safe integers. `json_agg` honours field-only `orderBy` with or without a limit;
 its array follows that order, with primary-key tie-breakers last. Ordered includes
-require a provable total order: a primary key, or an `orderBy` that holds every
-column of a UNIQUE column, constraint or index, none of them nullable (unless it
-is `NULLS NOT DISTINCT`), and not deferrable. JSON aggregation limits ordered rows per parent
+require a provable total order: a primary key, or an `orderBy` that holds a
+`unique` column that is not nullable, or every column of a UNIQUE constraint or
+unique index. The columns of that constraint or index are not nullable, unless it
+is `NULLS NOT DISTINCT`; the constraint is not deferrable; the index is valid, on
+plain columns and without a `where`. A constraint over several columns counts in a
+schema that declares it or that `getSchemaFromDb()` read, not in the model that
+`adapter.introspect()` returns. JSON aggregation limits ordered rows per parent
 before aggregation, independently at each nested depth. Omitted null placement uses PostgreSQL defaults
 (ASC: NULLS LAST; DESC: NULLS FIRST); explicit `first`/`last` is preserved.
 Lateral limits order rows inside the subquery before limiting each parent;

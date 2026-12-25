@@ -132,8 +132,7 @@ export function resolveIncludeOrder(
 			: [];
 	const pk = modelKey.length ? modelKey : decisionKey;
 	const ordered = new Set(order.map((entry) => entry.field));
-	const unique = table !== undefined && isUniqueOrder(table, ordered);
-	if (!pk.length && !unique)
+	if (!pk.length && !(table && isUniqueOrder(table, ordered)))
 		throw new Error(
 			`Include ${path} ${decision.limit !== undefined ? 'limit' : 'orderBy'} requires a primary key or unique ordering for a total order`,
 		);
