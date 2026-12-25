@@ -123,6 +123,35 @@ its statements.
 - `generateDDL({ includeDropStatements: true })` drops the tables it is about to
   create, with their partitions.
 
+### What a schema file cannot declare
+
+`dbsp apply` tells two kinds of absence apart:
+
+- **A column that the file no longer declares** is a removal, because the file could declare it. The
+  plan asks for your acceptance before it destroys something.
+- **An identity**, which the file has no way to declare, is left alone. `dbsp apply` applies the rest
+  of the plan. One warning, printed after the plan or after the report that nothing else differs,
+  names each column that the file declares and whose identity stays. `dbsp verify` reports each one
+  as the warning `identity_mismatch`.
+
+To remove an identity, run `ALTER TABLE … ALTER COLUMN … DROP IDENTITY` on the table that carries it.
+When a partition inherits its identity, that is the partitioned table at the root. The next
+comparison no longer reports the identity.
+
+A change that an identity column cannot take, such as a default, still fails: remove the identity
+first.
+
+A directive on the table decides otherwise: `replace` plans to drop the table with its identity, once
+you authorize it, while `adopt` and `readdress` refuse a table that has one.
+
+Other entry points treat such an identity in their own way:
+
+- `dbsp plan` makes no plan: preview it with
+  `dbsp apply --db <url> --schema-file <file> --schema <name> --dry-run`.
+- `migratePg` refuses with `unsupported-change`.
+- `comparePgDatabaseSchema` returns the change `alter_column_identity`, and `generateMigrationSQL`
+  renders `DROP IDENTITY` for it. Leave the change out of the diff to keep the identity.
+
 ### Changes that need a data migration
 
 PostgreSQL cannot change the partitioning of a table in place, and has no
