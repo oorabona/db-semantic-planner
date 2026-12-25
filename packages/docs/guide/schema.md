@@ -163,6 +163,47 @@ const audit = schema({
 
 A `bigint` or `numeric` column does not use the pool's parsers, and neither does an array of them. For a column that is not an array, `type: 'bigint'` or `type: 'decimal'` with `js` chooses the value. See [Result formats and type parsers](./production#result-formats-and-type-parsers).
 
+### Enums and sequences of the schema
+
+The fourth argument of `schema()` declares enums and sequences, and a column names the ones it uses:
+
+```typescript
+import { schema } from '@dbsp/core';
+import { createPgPhysicalModel, generateDDL } from '@dbsp/adapter-pgsql';
+
+const people = schema(
+  {
+    people: {
+      id: { type: 'integer', primaryKey: true },
+      badge: { type: 'bigint', default: { sequence: 'badge' } },
+      first: { type: 'string', dbType: { enum: 'mood' }, default: 'ok' },
+      past: { type: 'string', dbType: { enum: 'mood', array: true }, nullable: true },
+    },
+  },
+  undefined,
+  undefined,
+  { enums: { mood: ['sad', 'ok'] }, sequences: { badge: { startWith: '41' } } },
+);
+
+const inHr = createPgPhysicalModel({ mode: 'logical', model: people.model, schema: 'hr' });
+expect(generateDDL(inHr)).toEqual([
+  'CREATE SEQUENCE "hr"."badge" START WITH 41;',
+  `CREATE TYPE "hr"."mood" AS ENUM ('sad', 'ok');`,
+  `CREATE TABLE "hr"."people" (
+  "id" INTEGER NOT NULL,
+  "badge" BIGINT NOT NULL DEFAULT nextval('"hr"."badge"'::regclass),
+  "first" "hr"."mood" NOT NULL DEFAULT 'ok',
+  "past" "hr"."mood"[],
+  CONSTRAINT "pk_people" PRIMARY KEY ("id")
+);`,
+]);
+```
+
+dbsp writes the schema that it creates in front of both names. `schema()` refuses an enum or a sequence that it does not
+declare. An enum keeps the name that you give it, and `dbCasing` maps the name of a sequence. `type` gives the TypeScript
+type of an enum column. A sequence default follows the declared sequence: a comparison finds a change when the database uses
+another one.
+
 ## Unique constraints over several columns
 
 For one column, use `unique: true`. For several, declare the constraint in the table options, the second argument of
@@ -391,8 +432,8 @@ If a date or timestamp column can hold `infinity`, check the value before you ca
 | `deferred` | Defer the check by default (`DEFERRABLE INITIALLY DEFERRED`) |
 | `notValid` | Do not check the existing rows when the foreign key is added (`NOT VALID`) |
 | `notEnforced` | Never check the foreign key (`NOT ENFORCED`, PostgreSQL 18 and later) |
-| `dbType` | The PostgreSQL type of the column, when it is not the one that the type of the key gives, such as `'varchar(10)'`. It decides [the type of the value](#the-type-that-a-dbtype-gives) as on another column. In `foreignKeys`, declare it on the columns |
-| `default` | The default of the column: a value, or `{ sql: '…' }` for an expression. In `foreignKeys`, declare it on the columns |
+| `dbType` | The PostgreSQL type of the column, when it is not the one that the type of the key gives, such as `'varchar(10)'`, or [an enum of the schema](#enums-and-sequences-of-the-schema). It decides [the type of the value](#the-type-that-a-dbtype-gives) as on another column. In `foreignKeys`, declare it on the columns |
+| `default` | The default of the column: a value, `{ sql: '…' }` for an expression, or `{ sequence: '…' }` for the next value of a declared sequence. In `foreignKeys`, declare it on the columns |
 | `name` | The constraint's name in the database, exactly as written: `dbCasing` does not map it. A foreign key that has [another name in the database](/guide/schema-versioning#keys-and-foreign-keys) is reported, not renamed |
 | `schema` | The schema of a referenced table [outside the model](#a-table-in-another-schema); the table and `references` then take their database names |
 | `as` | Custom name for this relation direction |
@@ -630,17 +671,39 @@ try {
 **Declaring the schema again.** `definition`, `constraints` and `extras` are the arguments of `schema()`:
 `schema(db.definition, db.constraints, undefined, db.extras)`. `extras` has the enums and the sequences that no column owns.
 
-- A column has a `dbType` when its `type` alone would create another type: `{ type: 'integer', dbType: 'int2' }`. A type
-  that PostgreSQL does not define is written with its schema, such as `"hr".mood`. `warnings` names a column with a type
-  that the DDL refuses, which has no `dbType`. Types, defaults and CHECK constraints keep the name of the source schema,
-  and the DDL creates the enums in the schema of the tables: copy them to a schema of the same name.
-- The DDL creates the enums of `extras`. A domain, a composite type, or a type of another schema must exist first, and
+- A column has a `dbType` when its `type` alone would create another type: `{ type: 'integer', dbType: 'int2' }`. An enum
+  or a sequence of `extras` is [named without a schema](#enums-and-sequences-of-the-schema), and another type that
+  PostgreSQL does not define is written with its schema, such as `"hr".posint`. `warnings` names a column with a type
+  that the DDL refuses, which has no `dbType`.
+- The DDL creates the enums and the sequences of `extras`. A domain, a composite type, or a type of another schema must exist first, and
   `warnings` names it. So must a function that a CHECK constraint or a default calls, and a sequence that is left out when
   a default uses it.
 - A CHECK constraint has the expression that PostgreSQL gives. One that is `NO INHERIT` or `NOT ENFORCED` is left out. One
   that is only `NOT VALID` is declared as an ordinary constraint, and a comparison proposes to validate it when the
   table keeps its name.
 - A sequence has its start, increment, bounds and cycle, not its data type or its `CACHE`.
+
+**Copying to another schema.** The enums and the sequences that the file declares are created in the schema that you name, and
+the columns use those. Everything else that comes from the source schema keeps its link to it: a default or a CHECK constraint that
+calls a function of that schema, a column with a domain. `extras.boundTo`, or `boundTo` in the file, lists these items with the objects
+that they use, because dropping the source schema would take them from the copy. While the list names an item that you
+declare, `generate ddl`, `verify`, `plan`, `apply`, `migrate` and `createPgPhysicalModel()` refuse another schema and print the list.
+Queries do not refuse. For each item, do one of these, then remove its entry:
+
+- Create the object in the new schema when the file does not declare it, and write the SQL text or the `dbType` for that schema.
+- For `nextval` of a text, write `default: { sequence: '…' }` with the sequence of the copy. PostgreSQL looks up such a name at
+  each insert, so dbsp cannot tell which sequence it is.
+- For what a declaration cannot say with a schema, such as an operator class, remove the index and create it yourself.
+- To keep the link to the source, change nothing in the item.
+
+The list does not have everything:
+
+- `nextval` of a text inside a larger expression, such as `1 + nextval('badge'::text)`, and any other text that holds a name.
+- An object of an extension. An extension is one for the whole database: dropping the schema where it is installed removes it everywhere.
+- What a function does. A function of a third schema can use the source.
+- A sequence that belongs to a column. A copy does not create it for a default of another column: create it first.
+
+A file without `boundTo` is not checked.
 
 **Warnings.** The declaration leaves out what a schema cannot express. `warnings` on the result names the indexes, UNIQUE
 constraints, foreign keys, CHECK constraints, defaults of foreign key columns, enums and sequences left out. Some say that

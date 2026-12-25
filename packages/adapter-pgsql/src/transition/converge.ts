@@ -24,6 +24,7 @@ import type {
 	TransitionRunMetadata,
 } from '@dbsp/types';
 import type { Pool, PoolClient } from 'pg';
+import { isDeclaredEnumType } from '../db-type.js';
 import { hasDeclaredFkIndexAdmission } from '../ddl/fk-index-coverage.js';
 import {
 	createPgGeneratedManagedStep,
@@ -1070,14 +1071,20 @@ function startupSafeAddColumn(change: SchemaChange): boolean {
 	// cannot become startup DDL until this list is deliberately reconsidered.
 	if (
 		!Object.keys(record).every((key) =>
-			['name', 'type', 'nullable', 'js', 'originalDbType', 'default'].includes(
-				key,
-			),
+			[
+				'name',
+				'type',
+				'nullable',
+				'js',
+				'originalDbType',
+				'default',
+				// An enum that the schema declares, by its name.
+				...(isDeclaredEnumType(record) ? ['originalDbTypeSchemaScope'] : []),
+			].includes(key),
 		) ||
 		[
 			'logicalIdentity',
 			'originalDbTypeSchema',
-			'originalDbTypeSchemaScope',
 			'unique',
 			'uniqueConstraintName',
 			'autoIncrement',

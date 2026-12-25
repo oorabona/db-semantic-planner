@@ -51,6 +51,12 @@ import {
 import { pgGroupedTextSender } from './grouped-text.js';
 import type { PgRollbackOnlyScope } from './pgsql-adapter.js';
 import {
+	defaultFactsOf,
+	sameDefaultByFact,
+	sequenceOfDefault,
+	withDefaultFactsOf,
+} from './schema-binding.js';
+import {
 	type PgScratchDdlRunner,
 	type PgScratchFacts,
 	pgScratchDdlRunner,
@@ -539,7 +545,11 @@ export function fallbackToRawExpressionComparison(
 	for (const outcome of defaultOutcomes) {
 		reportUnavailableColumnDefault(outcome, options);
 	}
-	for (const target of collectColumnDefaultTargets(desired, dbModel)) {
+	for (const target of collectColumnDefaultTargets(
+		desired,
+		dbModel,
+		options?.requireCanonicalization === true,
+	)) {
 		for (const column of target.columns) {
 			reportColumnDefaultCanonicalizationFailure(
 				target,
@@ -757,7 +767,11 @@ export async function canonicalizeExpressionSurfaces(
 	options?: CanonicalizeExpressionSurfacesOptions,
 	grouped = false,
 ): Promise<CanonicalizedExpressionModels> {
-	const defaultTargets = collectColumnDefaultTargets(desired, dbModel);
+	const defaultTargets = collectColumnDefaultTargets(
+		desired,
+		dbModel,
+		options?.requireCanonicalization === true,
+	);
 	const desiredPredicateTargets = collectDesiredIndexPredicateTargets(
 		desired,
 		dbModel,
@@ -1251,19 +1265,35 @@ function defaultOutcomeKey(
 function collectColumnDefaultTargets(
 	desired: ModelIR,
 	dbModel: ModelIR,
+	strict: boolean,
 ): ColumnDefaultTarget[] {
+	const facts = defaultFactsOf(dbModel);
 	const targets: ColumnDefaultTarget[] = [];
 	for (const [modelKey, table] of desired.tables) {
 		const dbTableName = table.name;
 		const dbTable = dbModel.tables.get(dbTableName);
 		if (dbTable === undefined) continue;
-		const dbColumnNames = new Set(dbTable.columns.map((column) => column.name));
-		const columns = table.columns.filter(
-			(column) =>
+		const dbColumns = new Map(
+			dbTable.columns.map((column) => [column.name, column]),
+		);
+		const columns = table.columns.filter((column) => {
+			const dbColumn = dbColumns.get(column.name);
+			return (
 				column.default !== undefined &&
 				column.default !== null &&
-				dbColumnNames.has(column.name),
-		);
+				dbColumn !== undefined &&
+				// The migration can create the sequence later.
+				sequenceOfDefault(column.default) === undefined &&
+				(strict ||
+					sameDefaultByFact(
+						{ column, fact: undefined },
+						{
+							column: dbColumn,
+							fact: facts?.get(dbTableName)?.get(column.name),
+						},
+					) === undefined)
+			);
+		});
 		if (columns.length === 0) continue;
 		targets.push({
 			modelKey,
@@ -2326,6 +2356,7 @@ async function canonicalizeColumnDefault(
 	const formattedDefault = formatSqlDefault(
 		column.default,
 		'canonicalized column default',
+		options?.schemaName,
 	);
 	try {
 		await adapter.transaction((tx) =>
@@ -3442,13 +3473,17 @@ function cloneModelWithCanonicalChecks(
 		);
 	}
 
-	return new ModelIRImpl(
-		tables,
-		new Map(model.relations),
-		model.enums === undefined ? undefined : new Map(model.enums),
-		model.extensions,
-		model.sequences === undefined ? undefined : new Map(model.sequences),
-		model.externalTables,
+	return withDefaultFactsOf(
+		model,
+		new ModelIRImpl(
+			tables,
+			new Map(model.relations),
+			model.enums === undefined ? undefined : new Map(model.enums),
+			model.extensions,
+			model.sequences === undefined ? undefined : new Map(model.sequences),
+			model.externalTables,
+			model.boundTo,
+		),
 	);
 }
 
@@ -3481,13 +3516,17 @@ function cloneModelWithCanonicalDefaults(
 		);
 	}
 
-	return new ModelIRImpl(
-		tables,
-		new Map(model.relations),
-		model.enums === undefined ? undefined : new Map(model.enums),
-		model.extensions,
-		model.sequences === undefined ? undefined : new Map(model.sequences),
-		model.externalTables,
+	return withDefaultFactsOf(
+		model,
+		new ModelIRImpl(
+			tables,
+			new Map(model.relations),
+			model.enums === undefined ? undefined : new Map(model.enums),
+			model.extensions,
+			model.sequences === undefined ? undefined : new Map(model.sequences),
+			model.externalTables,
+			model.boundTo,
+		),
 	);
 }
 
@@ -3516,12 +3555,16 @@ function cloneModelWithCanonicalIndexPredicates(
 					},
 		);
 	}
-	return new ModelIRImpl(
-		tables,
-		new Map(model.relations),
-		model.enums === undefined ? undefined : new Map(model.enums),
-		model.extensions,
-		model.sequences === undefined ? undefined : new Map(model.sequences),
-		model.externalTables,
+	return withDefaultFactsOf(
+		model,
+		new ModelIRImpl(
+			tables,
+			new Map(model.relations),
+			model.enums === undefined ? undefined : new Map(model.enums),
+			model.extensions,
+			model.sequences === undefined ? undefined : new Map(model.sequences),
+			model.externalTables,
+			model.boundTo,
+		),
 	);
 }

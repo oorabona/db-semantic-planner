@@ -26,6 +26,7 @@ import type {
 } from './intent-ast.js';
 import type {
 	CheckConstraintIR,
+	ColumnDefaultFacts,
 	ColumnIR,
 	ColumnJsReadType,
 	ColumnReadFamily,
@@ -37,6 +38,7 @@ import type {
 	ModelIR,
 	NqlBindingRelationType,
 	PartitionIR,
+	SchemaBinding,
 	SequenceIR,
 	TableIR,
 	UniqueConstraintIR,
@@ -746,6 +748,10 @@ export interface IntrospectionResult extends ModelIR {
 		string,
 		readonly IntrospectedCheckConstraint[]
 	>;
+	/** The defaults that are exactly a label of an enum or the next value of a sequence. */
+	readonly defaultFacts?: ColumnDefaultFacts;
+	/** The columns whose type is an object of the schema that was read. */
+	readonly schemaTypes?: SchemaBinding;
 }
 
 /** A CHECK constraint of the database. */
@@ -834,7 +840,7 @@ export interface SchemaTranslationAnswers {
 		enums: readonly EnumIR[],
 	) => {
 		/** The `dbType` to write. Absent when the schema type is enough. */
-		readonly dbType?: string;
+		readonly dbType?: string | { readonly enum: string; readonly array?: true };
 		/** A type that the adapter does not create. */
 		readonly missing?: string;
 		/** Why the type cannot be written. */

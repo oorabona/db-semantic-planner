@@ -52,6 +52,7 @@ import { Command } from 'commander';
 import type { Pool } from 'pg';
 import { createDbConnection } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
+import { printedError } from '../utils/printed-error.js';
 import {
 	decodeGeneratorPlanMaterial,
 	type GeneratorDurablePlan,
@@ -1629,6 +1630,7 @@ export const applyCommand = new Command('apply')
 	.action(async (runId: string | undefined, options: ApplyOptions) => {
 		if (runId === undefined) {
 			let result: NoArgumentApplyResult | { readonly error: string };
+			let thrown: unknown;
 			try {
 				result = await runNoArgumentApply(
 					options,
@@ -1640,6 +1642,7 @@ export const applyCommand = new Command('apply')
 								console.log(formatPlanHuman(plan, options.dryRun === true)),
 				);
 			} catch (error) {
+				thrown = error;
 				result = {
 					error: error instanceof Error ? error.message : String(error),
 				};
@@ -1647,7 +1650,7 @@ export const applyCommand = new Command('apply')
 			if ('error' in result) {
 				if (options.format === 'json')
 					printCliJson({ outcome: 'apply-failed', ...result });
-				else console.error(`❌ ${escapeDiagnosticText(result.error)}`);
+				else console.error(`❌ ${printedError(thrown)}`);
 				process.exitCode = exitCodeForApplyOutcome('apply-failed');
 				return;
 			}

@@ -42,6 +42,7 @@ import type {
 	PseudoColumnMetadata,
 	RelationIR,
 	RelationType,
+	SchemaBinding,
 	TableIR,
 	TableReaddressDeclaration,
 	UniqueConstraintIR,
@@ -80,6 +81,13 @@ export type { ColumnJsReadType } from '../model-ir.js';
  */
 export type SchemaColumnType = ColumnType;
 
+/** An enum that the fourth argument of `schema()` declares, or an array of it. */
+export interface DeclaredEnumType {
+	/** Its key in `enums`. */
+	readonly enum: string;
+	readonly array?: true;
+}
+
 /**
  * Column definition - short form (just type) or long form (with options).
  */
@@ -88,14 +96,15 @@ export type ColumnDef =
 	| {
 			type: SchemaColumnType;
 			js?: ColumnJsReadType;
-			dbType?: string;
+			/** The PostgreSQL type, as text or as an enum of this schema. `type` gives the TypeScript type of an enum. */
+			dbType?: string | DeclaredEnumType;
 			/** Assert that dbType is a named, schema-qualified PostgreSQL composite. */
 			dbTypeKind?: 'composite';
 			nullable?: boolean;
 			unique?: boolean;
 			primaryKey?: boolean;
 			autoIncrement?: boolean;
-			/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. */
+			/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. `{ sequence: string }` is the next value of a sequence of `sequences`. */
 			default?: unknown;
 			index?: boolean;
 	  };
@@ -148,7 +157,7 @@ export interface RefOptions {
 	/** Optional read-side JavaScript representation for bigint/int8 FK columns */
 	js?: ColumnJsReadType;
 	/** PostgreSQL type of a column-level ref(), as `dbType` of a plain column. */
-	dbType?: string;
+	dbType?: string | DeclaredEnumType;
 	/** Default value of a column-level ref(), as `default` of a plain column. */
 	default?: unknown;
 
@@ -325,7 +334,8 @@ export interface SchemaExtras {
 	/**
 	 * Enum types: the name, then its labels in the order that PostgreSQL sorts
 	 * them, for example `{ mood: ['sad', 'ok'] }`. The name is the one of the
-	 * database, which `dbCasing` does not map. A column uses it through `dbType`.
+	 * database, which `dbCasing` does not map. A column uses it as
+	 * `dbType: { enum: 'mood' }`, or `{ enum: 'mood', array: true }`.
 	 */
 	enums?: Readonly<Record<string, readonly string[]>>;
 	/**
@@ -344,6 +354,13 @@ export interface SchemaExtras {
 			adopt?: true;
 		}
 	>;
+	/**
+	 * The items that still use an object of the schema that the file was read
+	 * from, as `dbsp introspect` writes them. dbsp refuses to create or change
+	 * another schema from the file. Remove an entry once its item uses an object
+	 * of the new schema, or to accept that it uses the one of the source.
+	 */
+	boundTo?: SchemaBinding;
 }
 
 /**
@@ -1033,6 +1050,8 @@ export function schemaToModelIR(
 	relations.validate(tables);
 	if (inverseCardinalityError) throw inverseCardinalityError;
 
+	validateDeclaredObjects(tables, extras);
+
 	// Phase 5: Build ModelIR
 	const tableMap = new Map<string, TableIR>();
 	for (const table of tables) {
@@ -1068,7 +1087,64 @@ export function schemaToModelIR(
 		readDeclaredEnums(extras?.enums),
 		extensions,
 		sequenceMap,
+		undefined,
+		extras?.boundTo,
 	);
+}
+
+/** Refuse an enum or a sequence that a column names and nothing declares. */
+function validateDeclaredObjects(
+	tables: readonly TableIR[],
+	extras: SchemaExtras | undefined,
+): void {
+	const declares = (items: object | undefined, name: unknown) =>
+		typeof name === 'string' &&
+		items !== undefined &&
+		Object.hasOwn(items, name);
+	for (const table of tables)
+		for (const column of table.columns) {
+			const refuse = (kind: string, name: unknown, list: string) => {
+				throw new SchemaValidationError(
+					`Column "${table.name}.${column.name}" uses ${kind} ${JSON.stringify(name)}, which ${list} of the fourth argument of schema() does not declare`,
+					table.name,
+					column.name,
+				);
+			};
+			if (
+				column.originalDbTypeSchemaScope === 'target' &&
+				column.originalDbType !== undefined
+			) {
+				const enumName = column.originalDbType
+					.replace(/\[\]$/, '')
+					.slice(1, -1)
+					.replaceAll('""', '"');
+				if (!declares(extras?.enums, enumName))
+					refuse('enum', enumName, 'enums');
+			}
+			const value = column.default;
+			if (
+				typeof value === 'object' &&
+				value !== null &&
+				'sequence' in value &&
+				!declares(extras?.sequences, value.sequence)
+			)
+				refuse('sequence', value.sequence, 'sequences');
+		}
+}
+
+/** Write the declared database type of a column. */
+function applyDbType(
+	column: Mutable<ColumnIR>,
+	dbType: string | DeclaredEnumType | undefined,
+): void {
+	if (typeof dbType === 'object') {
+		column.originalDbType = enumTypeText(dbType);
+		column.originalDbTypeSchemaScope = 'target';
+	} else if (dbType?.trim()) column.originalDbType = dbType.trim();
+}
+
+function enumTypeText({ enum: name, array }: DeclaredEnumType): string {
+	return `"${String(name).replaceAll('"', '""')}"${array === true ? '[]' : ''}`;
 }
 
 function readDeclaredEnums(
@@ -1620,12 +1696,11 @@ function buildRefColumn(
 			columnName,
 			type,
 			columnDef.options.js,
-			columnDef.options.dbType,
+			dbTypeText(columnDef.options.dbType),
 		);
 		col.js = columnDef.options.js;
 	}
-	const dbType = columnDef.options.dbType?.trim();
-	if (dbType) col.originalDbType = dbType;
+	applyDbType(col, columnDef.options.dbType);
 	if (columnDef.options.unique) col.unique = true;
 	if (columnDef.options.autoIncrement) col.autoIncrement = true;
 	if (columnDef.options.default !== undefined)
@@ -1714,10 +1789,15 @@ function buildRegularColumn(
 		nullable: def.nullable ?? false,
 	};
 	if (def.js !== undefined) {
-		validateColumnJsReadType(columnName, def.type, def.js, def.dbType);
+		validateColumnJsReadType(
+			columnName,
+			def.type,
+			def.js,
+			dbTypeText(def.dbType),
+		);
 		col.js = def.js;
 	}
-	if (def.dbType?.trim()) col.originalDbType = def.dbType.trim();
+	applyDbType(col, def.dbType);
 	if (def.dbTypeKind === 'composite')
 		Object.defineProperty(col, 'originalDbTypeKind', { value: def.dbTypeKind });
 	if (def.unique) col.unique = def.unique;
@@ -2071,7 +2151,7 @@ function buildTables(
 function normalizeColumnDef(def: ColumnDef): {
 	type: SchemaColumnType;
 	js?: ColumnJsReadType;
-	dbType?: string;
+	dbType?: string | DeclaredEnumType;
 	dbTypeKind?: 'composite';
 	nullable?: boolean;
 	unique?: boolean;
@@ -2088,6 +2168,12 @@ function normalizeColumnDef(def: ColumnDef): {
 
 function formatJsReadType(js: unknown): string {
 	return typeof js === 'string' ? js : String(js);
+}
+
+function dbTypeText(
+	dbType: string | DeclaredEnumType | undefined,
+): string | undefined {
+	return typeof dbType === 'object' ? enumTypeText(dbType) : dbType;
 }
 
 function validateColumnJsReadType(

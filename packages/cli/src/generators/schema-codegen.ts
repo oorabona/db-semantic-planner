@@ -134,6 +134,12 @@ function emitDefault(d: unknown): string {
 	) {
 		return `{ sql: ${singleQuoteEscape((d as { sql: string }).sql)} }`;
 	}
+	if (
+		typeof d === 'object' &&
+		'sequence' in d &&
+		typeof d.sequence === 'string'
+	)
+		return `{ sequence: ${singleQuoteEscape(d.sequence)} }`;
 	throw new Error(
 		`[schema-codegen] Unrecognized default shape: ${JSON.stringify(d)}`,
 	);
@@ -250,6 +256,21 @@ function emitExtras({ extras }: TranslatedSchema): string | undefined {
 			? []
 			: [`\t${key}: {\n${items.join(',\n')},\n\t}`];
 	});
+	if (extras.boundTo !== undefined) {
+		const { schema, uses } = extras.boundTo;
+		blocks.push(
+			[
+				`\t// These items still use objects of the schema that was read. dbsp refuses to`,
+				`\t// create another schema from this file while the list names them.`,
+				`\tboundTo: {`,
+				`\t\tschema: ${singleQuoteEscape(schema)},`,
+				`\t\tuses: [`,
+				...uses.map((use) => `\t\t\t${emitObject(use)},`),
+				`\t\t],`,
+				`\t}`,
+			].join('\n'),
+		);
+	}
 	return `{\n${blocks.join(',\n')},\n}`;
 }
 

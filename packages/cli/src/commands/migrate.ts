@@ -10,11 +10,13 @@ import {
 	PgMigrateRefusalError,
 	type PgMigrateResult,
 	type PgPhysicalModel,
+	PgSchemaBindingError,
 } from '@dbsp/adapter-pgsql';
 import { Command } from 'commander';
 import type { Pool } from 'pg';
 import { createDbConnection } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
+import { printedError } from '../utils/printed-error.js';
 import { type LoadedSchema, loadSchema } from '../utils/schema-loader.js';
 
 export type MigrateFormat = 'text' | 'json';
@@ -131,6 +133,8 @@ export interface MigrateResult {
 	readonly busyRunIds?: readonly string[];
 	readonly executionIds?: readonly string[];
 	readonly error?: string;
+	/** The error as it was thrown, for the text output only. */
+	readonly thrown?: unknown;
 	readonly cleanupError?: string;
 	readonly result?: PgMigrateResult;
 }
@@ -237,6 +241,7 @@ function failureResult(
 		schema,
 		schemaFile,
 		error: describeThrown(error),
+		...(error instanceof PgSchemaBindingError && { thrown: error }),
 	};
 }
 
@@ -425,7 +430,7 @@ function redactedResult(result: MigrateResult, db: string): MigrateResult {
 
 export function formatMigrateJson(result: MigrateResult, db: string) {
 	const safe = redactedResult(result, db);
-	const { schemaFile: _schemaFile, ...document } = safe;
+	const { schemaFile: _schemaFile, thrown: _thrown, ...document } = safe;
 	return document;
 }
 
@@ -481,7 +486,8 @@ export function formatMigrateHuman(result: MigrateResult, db: string): string {
 				...maintenanceLines(safe.result.ledgerMaintenance, diagnostic),
 			);
 	}
-	if (safe.error !== undefined) lines.push(diagnostic(safe.error));
+	if (safe.error !== undefined)
+		lines.push(printedError(safe.thrown ?? safe.error));
 	if (safe.cleanupError !== undefined)
 		lines.push(`Connection cleanup failed: ${diagnostic(safe.cleanupError)}`);
 	return lines.join('\n');

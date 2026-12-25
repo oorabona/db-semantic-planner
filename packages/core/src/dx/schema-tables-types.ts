@@ -58,13 +58,13 @@ type ColumnDef =
 	| SchemaColumnType
 	| {
 			type: SchemaColumnType;
-			dbType?: string;
+			dbType?: string | { readonly enum: string; readonly array?: true };
 			js?: ColumnJsReadType;
 			nullable?: boolean;
 			unique?: boolean;
 			primaryKey?: boolean;
 			autoIncrement?: boolean;
-			/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. */
+			/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. `{ sequence: string }` is the next value of a sequence of `sequences`. */
 			default?: unknown;
 			index?: boolean;
 	  };
@@ -92,7 +92,7 @@ interface RefOptionsShape {
 	nullable?: boolean;
 	unique?: boolean;
 	js?: ColumnJsReadType;
-	dbType?: string;
+	dbType?: string | { readonly enum: string; readonly array?: true };
 	default?: unknown;
 	references?: readonly string[];
 	onDelete?: string;

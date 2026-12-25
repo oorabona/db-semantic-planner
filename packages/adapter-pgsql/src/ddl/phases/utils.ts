@@ -9,6 +9,7 @@
 
 import type { EnumIR } from '@dbsp/types';
 import { isEngineCanonicalSqlDefault } from '../../expression-provenance.js';
+import { sequenceOfDefault } from '../../schema-binding.js';
 import { sqlStringLiteral } from '../../sql-string-literal.js';
 import {
 	assertString,
@@ -245,6 +246,7 @@ export function qualifyTableIdent(
  * Handles the following value types:
  * - `null` → `NULL`
  * - `{ sql: string }` → raw SQL expression (validated via validateCheckExpression)
+ * - `{ sequence: string }` → the next value of that sequence of the target schema
  * - `string` ending with `()` → emitted unquoted as a bare function call (e.g. `now()`)
  * - `string` (other) → single-quoted literal with `'` escaped as `''` (e.g. `'hello''world'`)
  * - `number` → numeric literal
@@ -254,15 +256,21 @@ export function qualifyTableIdent(
  * @security The `{ sql }` escape hatch is validated via validateCheckExpression()
  * before interpolation to prevent injection of multi-statement or comment-bearing strings.
  *
- * @param value The default value from ModelIR
+ * @param value The default value from ModelIR, with physical names
+ * @param schema The target schema; without one, a sequence is named as the tables are, alone
  * @param context Human-readable label for error messages
  * @returns SQL-safe default clause fragment (without `DEFAULT` keyword)
  */
 export function formatSqlDefault(
 	value: unknown,
 	context = 'column default',
+	schema?: string,
 ): string {
 	if (value === null || value === undefined) return 'NULL';
+
+	const sequence = sequenceOfDefault(value);
+	if (sequence !== undefined)
+		return `nextval(${sqlStringLiteral(qualifyTableIdent(sequence, schema))}::regclass)`;
 
 	// { sql: string } escape hatch — emit verbatim after validation
 	if (typeof value === 'object' && 'sql' in (value as object)) {

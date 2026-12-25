@@ -871,7 +871,8 @@ export async function runGeneratorPlan(input: {
 						},
 					];
 				}),
-				...[...loaded.model.tables.values()]
+				// The physical declaration has the database names of the sequences.
+				...[...physical.model.tables.values()]
 					.filter((table) => table.replace === true)
 					.map((table) => ({
 						kind: 'replace_table',
@@ -917,9 +918,7 @@ export async function runGeneratorPlan(input: {
 				table: change.table,
 			};
 			if (change.kind === 'replace_table' && change.replacement) {
-				const replacementTable = [...loaded.model.tables.values()].find(
-					(table) => table.name === change.table,
-				);
+				const replacementTable = physical.model.tables.get(change.table);
 				const replacementPostcondition = generatedPostconditionForChange({
 					change: {
 						kind: 'create_table',

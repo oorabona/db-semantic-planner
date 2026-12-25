@@ -46,20 +46,24 @@ function columnType(column: ColumnIR, enums: readonly EnumIR[]) {
 	if (refusal !== undefined) return { refusal };
 	if (dbTypesEqual(rendered, mapColumnType(short))) return {};
 	const { originalDbType } = column;
-	const created =
-		originalDbTypeSchema === undefined ||
-		enums.some(
-			(item) =>
-				enumReferenceKind(
-					originalDbType,
-					item.name,
-					item.schema,
-					originalDbTypeSchema,
-				) !== null,
+	for (const item of originalDbTypeSchema === undefined ? [] : enums) {
+		const kind = enumReferenceKind(
+			originalDbType,
+			item.name,
+			item.schema,
+			originalDbTypeSchema,
 		);
+		if (kind !== null)
+			return {
+				dbType: {
+					enum: item.name,
+					...(kind === 'array' && { array: true as const }),
+				},
+			};
+	}
 	return {
 		dbType,
-		...(!created && {
+		...(originalDbTypeSchema !== undefined && {
 			missing: `${originalDbTypeSchema}.${splitDbType(stripDbTypeSchema(originalDbType)).base}`,
 		}),
 	};

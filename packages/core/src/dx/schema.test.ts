@@ -18,6 +18,7 @@ import type {
 	RefOptions,
 	SchemaConstraints,
 	SchemaDefinition,
+	SchemaExtras,
 	SchemaTableOptions,
 } from './schema.js';
 import {
@@ -4122,7 +4123,83 @@ describe('ref() with the default and the type of the database', () => {
 		expect(() => withKey({ dbType: 'smallint' })).toThrow(
 			"Table-level foreignKeys cannot use 'dbType'; declare it on the column instead.",
 		);
+		expect(() => withKey({ dbType: { enum: 'mood' } })).toThrow(
+			"Table-level foreignKeys cannot use 'dbType'; declare it on the column instead.",
+		);
 	});
+
+	it('uses an enum and a sequence of the schema, on a column and on a ref()', () => {
+		const declare = (name: string) =>
+			schema(
+				{
+					targets: { id: { type: 'string', primaryKey: true } },
+					sources: {
+						one: { type: 'string', dbType: { enum: name } },
+						many: { type: 'string', dbType: { enum: name, array: true } },
+						num: { type: 'bigint', default: { sequence: 'badgeNo' } },
+						key: ref('targets', {
+							dbType: { enum: name },
+							default: { sequence: 'badgeNo' },
+						}),
+					},
+				},
+				undefined,
+				undefined,
+				{ enums: { [name]: ['a'] }, sequences: { badgeNo: {} } },
+			).model.getTable('sources')?.columns;
+		const own = (originalDbType: string) => ({
+			type: 'string',
+			nullable: false,
+			originalDbType,
+			originalDbTypeSchemaScope: 'target',
+		});
+		const number = { default: { sequence: 'badgeNo' } };
+		expect(declare('my "mood"')).toEqual([
+			{ name: 'one', ...own('"my ""mood"""') },
+			{ name: 'many', ...own('"my ""mood"""[]') },
+			{ name: 'num', type: 'bigint', nullable: false, ...number },
+			{ name: 'key', ...own('"my ""mood"""'), ...number },
+		]);
+	});
+
+	it.each(['column', 'ref()'])(
+		'refuses an enum or a sequence that nothing declares: %s',
+		(place) => {
+			const declare = (options: RefOptions, extras?: SchemaExtras) =>
+				schema(
+					{
+						targets: target,
+						sources: {
+							own:
+								place === 'column'
+									? { type: 'integer' as const, ...options }
+									: ref('targets', { type: 'integer', ...options }),
+						},
+					} as never,
+					undefined,
+					undefined,
+					extras,
+				);
+			const others = { enums: { other: ['a'] }, sequences: { other: {} } };
+			for (const extras of [undefined, others]) {
+				for (const name of ['mood', 'toString'])
+					expect(() => declare({ dbType: { enum: name } }, extras)).toThrow(
+						`Column "sources.own" uses enum "${name}", which enums of the fourth argument of schema() does not declare`,
+					);
+				expect(() =>
+					declare({ default: { sequence: 'badge' } }, extras),
+				).toThrow(
+					'Column "sources.own" uses sequence "badge", which sequences of the fourth argument of schema() does not declare',
+				);
+			}
+			expect(() =>
+				declare(
+					{ dbType: { enum: 'other' }, default: { sequence: 'other' } },
+					others,
+				),
+			).not.toThrow();
+		},
+	);
 
 	it('types reads and writes from dbType, and is unchanged without it', () => {
 		const db = schema({

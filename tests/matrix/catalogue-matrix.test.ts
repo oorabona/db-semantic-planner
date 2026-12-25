@@ -793,9 +793,14 @@ matrixDescribe(matrixSuiteName, () => {
 			try {
 				await livePool().query(`
 				CREATE TYPE ${source}.mood AS ENUM ('sad', 'ok');
-				CREATE TABLE ${source}.notes (id smallint PRIMARY KEY, mood ${source}.mood NOT NULL,
+				CREATE SEQUENCE ${source}.numbers;
+				CREATE FUNCTION ${source}.f() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+				CREATE TABLE ${source}.notes (id smallint PRIMARY KEY, mood ${source}.mood NOT NULL DEFAULT 'ok',
+					num bigint NOT NULL DEFAULT nextval('${source}.numbers'), called integer NOT NULL DEFAULT ${source}.f(),
+					CONSTRAINT notes_f CHECK (called >= ${source}.f()),
 					CONSTRAINT notes_id CHECK (id > 0),
 					CONSTRAINT notes_alone CHECK (id < 9) NO INHERIT);
+				CREATE INDEX notes_ok ON ${source}.notes (id) WHERE mood = 'ok';
 				ALTER TABLE ${source}.notes ADD CONSTRAINT notes_later CHECK (id <> 7) NOT VALID`);
 				const read = await getSchemaFromDb(createPgAdapter(livePool()), {
 					schema: source,
@@ -803,18 +808,49 @@ matrixDescribe(matrixSuiteName, () => {
 				expect(read.definition).toEqual({
 					notes: {
 						id: { type: 'integer', dbType: 'int2', primaryKey: true },
-						mood: { type: 'string', dbType: `"${source}".mood` },
+						mood: { type: 'string', dbType: { enum: 'mood' }, default: 'ok' },
+						num: { type: 'bigint', default: { sequence: 'numbers' } },
+						called: { type: 'integer', default: { sql: `${source}.f()` } },
 					},
 				});
 				expect(read.constraints).toEqual({
 					notes: {
 						checkConstraints: [
+							{ name: 'notes_f', expression: `(called >= ${source}.f())` },
 							{ name: 'notes_id', expression: '(id > 0)' },
 							{ name: 'notes_later', expression: '(id <> 7)' },
 						],
+						indexes: [
+							{
+								name: 'notes_ok',
+								columns: ['id'],
+								where: `(mood = 'ok'::${source}.mood)`,
+							},
+						],
 					},
 				});
-				expect(read.extras).toEqual({ enums: { mood: ['sad', 'ok'] } });
+				expect(read.extras?.enums).toEqual({ mood: ['sad', 'ok'] });
+				expect(Object.keys(read.extras?.sequences ?? {})).toEqual(['numbers']);
+				expect(read.extras?.boundTo).toEqual({
+					schema: source,
+					uses: [
+						{
+							table: 'notes',
+							check: 'notes_f',
+							objects: [`function ${source}.f()`],
+						},
+						{
+							table: 'notes',
+							default: 'called',
+							objects: [`function ${source}.f()`],
+						},
+						{
+							table: 'notes',
+							index: 'notes_ok',
+							objects: [`type ${source}.mood`],
+						},
+					],
+				});
 				expect(read.warnings).toEqual([
 					'CHECK constraint "notes_alone" on table "notes" is left out of the schema: it is NO INHERIT, which a schema cannot declare. A comparison with this schema proposes to remove it.',
 					'CHECK constraint "notes_later" on table "notes" is NOT VALID in the database, which a schema cannot declare. A comparison with this schema proposes to validate it.',
