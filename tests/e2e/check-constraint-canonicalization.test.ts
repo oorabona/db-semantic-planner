@@ -2271,6 +2271,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				expect(result.warnings).toEqual([
 					'Could not canonicalize CHECK constraint "items_check" on table "items" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing_function(integer) does not exist',
 				]);
+				if (process.env[SENT_ALONE] !== '1')
+					expect(result.sent.some(holdsSeveralStatements)).toBe(true);
 				const { rows } = await client.query(`
 					SELECT current_setting('search_path') AS path,
 						(SELECT array_agg(relname::text) FROM pg_class
@@ -2464,6 +2466,39 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					'drop_check_constraint',
 				]);
 			}));
+
+		it.each([
+			['pg_catalog', []],
+			[SCHEMA, ['alter_column_type']],
+		])(
+			'tells the jsonb type of %s from another one of that name',
+			(owner, expected) =>
+				onSession(async (session) => {
+					await pool.query(`
+					CREATE DOMAIN ${SCHEMA}.jsonb AS pg_catalog.jsonb;
+					CREATE TABLE ${SCHEMA}.orders (
+						id integer PRIMARY KEY,
+						status character varying(255) NOT NULL,
+						amount integer NOT NULL,
+						data ${owner}.jsonb NOT NULL,
+						CONSTRAINT orders_check CHECK (amount > 0))`);
+					// The other type comes first in the path when the column is built in.
+					const path = owner === SCHEMA ? 'public' : `${SCHEMA}, pg_catalog`;
+					await session.client.query(`SET search_path = ${path}`);
+					const result = await bothWays(
+						session,
+						modelOf({
+							orders: {
+								types: { data: 'json' },
+								checks: { orders_check: 'amount > 0' },
+							},
+						}),
+						{ ignoreUnmanagedTypes: true },
+					);
+					expect(result.warnings).toEqual([]);
+					expect(kinds(result)).toEqual(expected);
+				}),
+		);
 
 		it('compares the CHECK of a table with an integer column that increments', () =>
 			onSession(async (session) => {
