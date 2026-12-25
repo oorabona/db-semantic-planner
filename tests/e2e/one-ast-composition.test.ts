@@ -183,6 +183,112 @@ it('keeps the issuing composite type through an NQL binding (#1441)', async () =
 	}
 });
 
+it('reads the column types of the model that issued a nested query (#2044)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TYPE pg_temp.nq_price AS (n int4, amount numeric);
+			CREATE TYPE pg_temp.nq_rounded AS (n int4, amount numeric(3,0));
+			CREATE TEMP TABLE nq_docs (id integer PRIMARY KEY, tags text[]);
+			CREATE TEMP TABLE nq_notes (
+				id integer PRIMARY KEY, doc_id integer, span int4range, price pg_temp.nq_price
+			);
+			INSERT INTO nq_docs VALUES (1, ARRAY['blue', NULL]), (2, ARRAY['red']), (3, NULL);
+			INSERT INTO nq_notes VALUES
+				(1, 1, '[1,5)', '(7,1.4)'), (2, 2, '[8,9)', '(7,1)'), (3, 3, NULL, NULL);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const notes = (span: 'int4range' | 'daterange', dbType: string) => ({
+			id,
+			doc_id: 'integer' as const,
+			span,
+			price: { type: 'text', dbType, dbTypeKind: 'composite' } as const,
+		});
+		const adapter = createPgAdapter(client, { borrowedClient: true });
+		const issuer = createOrm({
+			schema: schema({ nq_notes: notes('int4range', 'pg_temp.nq_price') }),
+			adapter,
+		});
+		const lacking = createOrm({ schema: schema({ nq_docs: { id } }), adapter });
+		const differing = createOrm({
+			schema: schema({
+				nq_docs: { id },
+				nq_notes: notes('daterange', 'pg_temp.nq_rounded'),
+			}),
+			adapter,
+		});
+		const correlated = () =>
+			issuer.select('nq_notes').where(eq('doc_id', outerRef('id')));
+		// numeric(3,0) reads 1.4 as 1, which is the price of the second note.
+		const priced = () => correlated().where(eq('price', '(7,1.4)'));
+		const overlapping = () =>
+			correlated().where(rangeOverlaps('span', { lower: 1, upper: 3 }));
+		for (const read of [
+			(where: WhereIntent) =>
+				lacking
+					.select('nq_docs')
+					.columns(['id'])
+					.where(where)
+					.orderBy('id')
+					.all(),
+			(where: WhereIntent) =>
+				differing
+					.select('nq_docs')
+					.columns(['id'])
+					.where(where)
+					.orderBy('id')
+					.all(),
+		]) {
+			expect(await read(existsSubquery(overlapping()))).toStrictEqual([
+				{ id: 1 },
+			]);
+			expect(await read(existsSubquery(priced()))).toStrictEqual([{ id: 1 }]);
+		}
+		// 'blue' is no integer: a cast to the type of the inner model would fail.
+		const tagged = (dbType: 'text[]' | 'int4[]') => ({
+			id,
+			tags: { type: 'text', dbType } as const,
+		});
+		const inner = createOrm({
+			schema: schema({
+				nq_docs: tagged('int4[]'),
+				nq_notes: notes('int4range', 'pg_temp.nq_price'),
+			}),
+			adapter,
+		});
+		const same = op('=', exprRef('nq_docs.tags'), param(['blue', null]));
+		expect(
+			await createOrm({
+				schema: schema({ nq_docs: tagged('text[]') }),
+				adapter,
+			})
+				.select('nq_docs')
+				.columns([
+					'id',
+					inner
+						.select('nq_notes')
+						.columns([same.as('v')])
+						.where(eq('id', 1))
+						.asExpr('found'),
+				])
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([
+			{ id: 1, found: true },
+			{ id: 2, found: false },
+			{ id: 3, found: null },
+		]);
+	} finally {
+		try {
+			await client.query(
+				'DROP TABLE IF EXISTS pg_temp.nq_docs, pg_temp.nq_notes; DROP TYPE IF EXISTS pg_temp.nq_price, pg_temp.nq_rounded',
+			);
+		} finally {
+			client.release();
+		}
+	}
+});
+
 beforeAll(async () => {
 	await dropSchema(SCHEMA);
 	await createSchema(SCHEMA);
@@ -1430,7 +1536,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			]);
 		});
 
-		it('keeps type lookup in the containing model when the issuer adds a range column', async () => {
+		it('reads a range column that only the issuing model declares', async () => {
 			const outer = schema({ range_widgets: { id } });
 			const inner = schema({
 				range_widgets: { id, period: { type: 'daterange' } },
@@ -1453,9 +1559,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				.columns(['id'])
 				.where(eq('id', 8))
 				.where(existsSubquery(body));
-			await expect(query.all()).rejects.toThrow(
-				"'period' has no declared type",
-			);
+			expect(await query.all()).toStrictEqual([{ id: 8 }]);
 		});
 
 		it.each(['missing field', 'scalar star'] as const)(
@@ -2051,7 +2155,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			]);
 		});
 
-		it('keeps native array guards on the containing model of an issued read', async () => {
+		it('guards a native array with the type of the issuing model', async () => {
 			await withBorrowed(async (client, adapter) => {
 				await client.query(`
 					CREATE TEMP TABLE native_seed (id int4, tags text[]) ON COMMIT DROP;
@@ -2060,10 +2164,11 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				const definition = schema({
 					native_seed: { id, tags: { type: 'text', dbType: 'text[]' } },
 				});
+				const containing = schema({
+					native_seed: { id, tags: { type: 'integer', dbType: 'int4[]' } },
+				});
 				const issuer = createOrm({
-					schema: schema({
-						native_seed: { id, tags: { type: 'integer', dbType: 'int4[]' } },
-					}),
+					schema: definition,
 					adapter: compileOnly(),
 				});
 				const parsed = compileNql(
@@ -2093,7 +2198,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							select: { type: 'fields', fields: ['v'] },
 						},
 					},
-					{ model: definition.model },
+					{ model: containing.model },
 				);
 				expect(compiled.sql).toContain(
 					arrayNullGuard('$1', 'text[]', 'coalesce'),
@@ -2112,53 +2217,67 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			});
 		});
 
-		it('keeps enum comparison inference on the containing model', async () => {
-			await withBorrowed(async (client, adapter) => {
-				await client.query(`
+		it.each(['issuing', 'containing'] as const)(
+			'compares an enum with the declaration of the issuing model when the %s one lists it',
+			async (listed) => {
+				await withBorrowed(async (client, adapter) => {
+					await client.query(`
 					CREATE TYPE ${SCHEMA}.stage AS ENUM ('ready', 'deleted');
 					CREATE TABLE ${SCHEMA}.jobs (id int4, stage ${SCHEMA}.stage);
 					INSERT INTO ${SCHEMA}.jobs VALUES (1, 'ready'), (2, 'deleted');
 				`);
-				const tables = {
-					jobs: { id, stage: { type: 'text', dbType: `${SCHEMA}.stage` } },
-				} as const;
-				const executingModel = Object.assign(schema(tables).model, {
-					enums: new Map([
-						[
-							'stage',
-							{ schema: SCHEMA, name: 'stage', values: ['ready', 'deleted'] },
-						],
-					]),
-				});
-				const issuer = createOrm({
-					schema: schema(tables),
-					adapter: compileOnly(),
-				}).withSchema(SCHEMA);
-				const issued = issuer
-					.select('jobs')
-					.columns(['id'])
-					.where(eq('stage', 'ready'))
-					.asExpr('read').intent;
-				if (issued.kind !== 'subquery')
-					throw new Error('Expected the issued read.');
-				const compiled = adapter.compile(
-					{
-						bindings: new Map([['early', issued.query]]),
-						query: {
-							type: 'select',
-							from: 'early',
-							select: { type: 'fields', fields: ['id'] },
+					const tables = {
+						jobs: { id, stage: { type: 'text', dbType: `${SCHEMA}.stage` } },
+					} as const;
+					const issuing = schema(tables);
+					const containing = schema(tables);
+					const [right, wrong] =
+						listed === 'issuing'
+							? [issuing, containing]
+							: [containing, issuing];
+					Object.assign(right.model, {
+						enums: new Map([
+							[
+								'stage',
+								{ schema: SCHEMA, name: 'stage', values: ['ready', 'deleted'] },
+							],
+						]),
+					});
+					Object.assign(wrong.model, {
+						enums: new Map([
+							['stage', { schema: 'other', name: 'stage', values: ['ready'] }],
+						]),
+					});
+					const issuer = createOrm({
+						schema: issuing,
+						adapter: compileOnly(),
+					}).withSchema(SCHEMA);
+					const issued = issuer
+						.select('jobs')
+						.columns(['id'])
+						.where(eq('stage', 'ready'))
+						.asExpr('read').intent;
+					if (issued.kind !== 'subquery')
+						throw new Error('Expected the issued read.');
+					const compiled = adapter.compile(
+						{
+							bindings: new Map([['early', issued.query]]),
+							query: {
+								type: 'select',
+								from: 'early',
+								select: { type: 'fields', fields: ['id'] },
+							},
 						},
-					},
-					{ model: executingModel, schemaName: SCHEMA },
-				);
-				expect(compiled.sql).toBe(
-					'WITH early AS (SELECT jobs.id FROM one_ast_composition_e2e.jobs WHERE jobs.stage = $1) SELECT early.id FROM early',
-				);
-				expect(compiled.parameters).toStrictEqual(['ready']);
-				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
-			});
-		});
+						{ model: containing.model, schemaName: SCHEMA },
+					);
+					expect(compiled.sql).toBe(
+						`WITH early AS (SELECT jobs.id FROM one_ast_composition_e2e.jobs WHERE jobs.stage = ${listed === 'issuing' ? '$1' : 'CASE WHEN false THEN jobs.stage ELSE $1 END'}) SELECT early.id FROM early`,
+					);
+					expect(compiled.parameters).toStrictEqual(['ready']);
+					expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
+				});
+			},
+		);
 
 		it.each(['immediate', 'deferred'] as const)(
 			'keeps main’s %s UUID proof on a conflicting issued source',

@@ -15,6 +15,7 @@ NQL (Natural Query Language) is a pipe-based query language that compiles to par
 - [Basic Queries](#basic-queries)
 - [Named Parameters and Template Binding](#named-parameters-and-template-binding)
 - [Number Literals](#number-literals)
+- [Names and Texts](#names-and-texts)
 - [Filtering (WHERE)](#filtering-where)
 - [Sorting and Pagination](#sorting-and-pagination)
 - [Relations and Includes](#relations-and-includes)
@@ -82,6 +83,8 @@ A local CTE or read binding exposes the columns its SQL actually emits. Give a c
 `orm.nql` applies schema `defaultFilters` to physical table reads, including roots, relation includes and predicates, joins, subqueries, read bindings, CTE bodies and set-operation leaves. An insert or upsert applies the filter of its selected physical source within PostgreSQL's bind limit, including when a CTE uses the table's SQL name. Mutation targets and reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy. Use `orm.withoutDefaultFilters().nql` to opt out.
 
 Applicable filters on pseudo-column projections, binding relation-column projections and relation reads from projected CTEs are refused with the table name and query path. Many-to-many junction filters remain unsupported until #787.
+
+Default filters belong to the ORM. `adapter.compile()` applies those of its `defaultFilters` option, and none without it. With the option, it also refuses a binding relation-column projection of a filtered table and names the table, even when a binding has the name of that table. `dbsp repl` applies no default filter, with or without `--db`.
 
 ### Pipe Syntax
 
@@ -248,6 +251,25 @@ if (constant.sql !== 'SELECT 9007199254740993 AS n FROM users' || constant.param
 
 ---
 
+## Names and Texts
+
+A word is a column, a text is between single quotes. Double quotes around a word, as in `"bonus"`, also make a name.
+
+| Written | Meaning |
+|---------|---------|
+| `where salary > bonus` | compares two columns of the row |
+| `where salary > "bonus"` | the same |
+| `where salary in (bonus, 7)` | compares with the column `bonus` and with 7 |
+| `update employees set salary = bonus where id = 1` | copies the column `bonus` |
+| `where name = 'bonus'` | compares with the text `bonus` |
+| `where id in (vip)` | reads the query that `bind` or `with` names `vip`, or else the column |
+
+A list reads a named query only when it holds nothing else. The query must name its one column in a `select`. In a quantifier with an alias, such as `some(staff as s, …)`, the word is always a column: write `s.id in (vip | select id)` there.
+
+Some positions take only a text: the pattern of `like`, the key of `?` and the keys of `json_exists()`, `json_extract()` and `json_path()`. They read a word without quotes, or in double quotes, as that text and not as a column. Write single quotes there too: `name like 'bonus'`.
+
+`insert` and `upsert` refuse a column as a value: the new row has none to read. A bound of `between`, the value of `@>`, `<@`, `json_contains()` and `json_contained_by()`, and the default of `lag()` and `lead()` are sent as data, so a column is refused there too. Write `salary >= bonus and salary <= 9` instead of `salary between bonus and 9`.
+
 ## Filtering (WHERE)
 
 ### Equality
@@ -411,7 +433,7 @@ WHERE employees.name LIKE $1
 
 ### IN (Value List)
 
-Check membership against a list of values. The list is bound as one array parameter.
+Check membership against a list of values. The values are bound as one array parameter, and each column in the list is compared on its own. Texts that name a period, such as `'2025-Q1'`, are the exception: each stands for its range of dates, and such a list can hold nothing else.
 
 ```nql
 employees | where departmentId in (1, 2, 3)
@@ -1181,6 +1203,23 @@ WHERE EXISTS (
 
 *(3 rows — only departments that have at least one active employee)*
 
+A period such as `'2024-Q1'` is one value, from its first day up to the first day after it. Through a relation, one
+related row holds both of its bounds. The first query keeps the departments that hired someone in that quarter, and
+`not in` keeps those that hired nobody then:
+
+```nql
+departments | where employees.hireDate in '2024-Q1'
+```
+
+Two comparisons joined by `and` are two conditions, and each one asks whether some related row meets it, so the first
+query below also keeps a department that hired one person before the quarter and another after it. To test both on the
+same row, put them in a quantifier: the second query is the test the period makes.
+
+```nql
+departments | where employees.hireDate >= '2024-01-01' and employees.hireDate < '2024-04-01'
+departments | where some(employees, hireDate >= '2024-01-01' and hireDate < '2024-04-01')
+```
+
 `some(relation, condition)`, `none(…)` and `every(…)` write the same test with a condition of several columns or a
 nested quantifier. This keeps the departments that pay one of their employees more than their own budget:
 
@@ -1212,8 +1251,8 @@ table the name can also start with a relation, `department.name`.
   alias, SQL refuses the name and NQL reads that row: in
   `departments | where some(employees as e, employees.salary > 10)`, `employees.salary` is `e.salary`.
 - In a quantifier with an alias, the right side of a comparison and the members of an `in (…)` list can be columns too.
-  In a quantifier without one, only `alias.column`, with the alias of an outer quantifier, is a column there. It is a
-  column of one row: a relation path stays on the left. `like` patterns, `between` bounds and JSON values are data.
+  In a quantifier without one they can too, and a name without a qualifier is a column of the related row:
+  `departments | where some(staff, salary > bonus)`. It is a column of one row: a relation path stays on the left. `like` patterns, `between` bounds and JSON values are data.
 - The condition tests one related row at a time, so an aggregate such as `count(*)` is refused there.
 
 ---
@@ -1976,7 +2015,7 @@ users | where id in (created_user)`.dump();
   missingReturning = error instanceof Error ? error.message : String(error);
 }
 
-if (!missingReturning.includes('must include a `returning` clause')) {
+if (!missingReturning.includes("returns no rows. Add '| select <columns>' before '| bind created_user'")) {
   throw new Error(missingReturning || 'expected missing RETURNING failure');
 }
 
@@ -2012,7 +2051,7 @@ Constraints to rely on:
 
 - Every non-final statement in a multi-statement tag template must end with `| bind <name>`.
 - Binding names must be unique within one NQL program, and a later `with` clause cannot reuse one.
-- A bound mutation must include `| select ...` / `RETURNING` so it produces a referenceable result.
+- A bound mutation must include `| select ...`, which becomes `RETURNING`, so that later statements have rows to read.
 - Later statements may reference only columns projected by the bound query or mutation.
 - Bound mutation rows are materialized for later statements as standard SQL CTEs: runtime rows use `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false UNION ALL VALUES (...)`, while compile-only empty bindings use only the typed `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.
 - Where-less NQL `update` and `delete` fail unless the compiler is explicitly configured with `allowUnfilteredMutations`.
@@ -2294,6 +2333,27 @@ employees | select name, salary, \
        when salary > 50000 then 'mid' \
        else 'junior' end as level
 ```
+
+The continued line must follow directly. In a batch, a statement whose last line ends with `\` and is followed by a blank line, a comment or the end of the input is an error: the batch executes nothing and exits with code 1. In the interactive REPL, a submitted text that ends with `\` is refused, and pasted lines are joined in the same way.
+
+### Batch Results
+
+With `--input` or `--eval`, every statement has one of four outcomes. The text report names the statements that were compiled only, failed or not run, and its last line gives the counts:
+
+```text
+Statements: 2 executed, 1 compiled only, 0 failed, 1 not run
+```
+
+| Outcome | `status` in JSON | Meaning |
+|---------|------------------|---------|
+| executed | `executed` | The database ran the statement, or the REPL ran the dot command |
+| compiled only | `compiled` | The statement was not sent to the database: no `--db`, execution turned off, or an NQL mutation without its final `!` |
+| failed | `failed` | The statement could not be read, compiled or executed |
+| not run | `not-run` | The batch ended before the statement, after `.exit` or because the input holds an unfinished statement |
+
+With `--format json`, every statement has its `status`, and the counts are in `summary`.
+
+The exit code is 1 when a statement failed, when an assertion failed or targets a statement that did not run, or when the input ends in an open transaction that wrote or locked rows. PostgreSQL rolls its writes back, so end the transaction: with `.commit` or `.rollback` after `.begin`, with `!COMMIT` or `!ROLLBACK` after `!BEGIN`. Statements that were compiled only or not run after `.exit` leave the exit code at 0: read the counts to know whether a write was executed.
 
 ---
 

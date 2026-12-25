@@ -156,7 +156,7 @@ const internalAdditions = [
 	'getRelationalReadPlan',
 	// The issued read policy and its planIn, read by the adapter.
 	'getRelationalReadPolicy',
-	'getOuterOperandModel',
+	'getDeclaringModel',
 	'planInScope',
 	// The recursive emit refusal shared by planRecursive and compileRecursive (#1009).
 	'assertRecursiveEmitNotSet',
