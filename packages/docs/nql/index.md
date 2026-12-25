@@ -83,6 +83,8 @@ A local CTE or read binding exposes the columns its SQL actually emits. Give a c
 
 Applicable filters on pseudo-column projections, binding relation-column projections and relation reads from projected CTEs are refused with the table name and query path. Many-to-many junction filters remain unsupported until #787.
 
+Default filters belong to the ORM. `adapter.compile()` applies those of its `defaultFilters` option, and none without it. With the option, it also refuses a binding relation-column projection of a filtered table and names the table, even when a binding has the name of that table. `dbsp repl` applies no default filter, with or without `--db`.
+
 ### Pipe Syntax
 
 NQL uses pipes (`|`) to chain operators, left to right:

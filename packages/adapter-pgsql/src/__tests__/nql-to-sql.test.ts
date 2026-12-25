@@ -26,6 +26,7 @@ import {
 	isUpsertIntent,
 	literal,
 	type ModelIR,
+	manyToMany,
 	NotYetSupportedError,
 	nqlRaw,
 	op,
@@ -5845,5 +5846,211 @@ departments | where ${where.replace(':x', "'x'")} | select id`;
 					),
 				);
 		});
+	});
+});
+
+describe('default filters given to a compiled NQL bundle', () => {
+	const db = schema(
+		{
+			departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				name: 'text',
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: { parent: 'boss', children: 'team' },
+				}),
+				dept_id: ref('departments', { as: 'dept', inverse: 'staff' }),
+			},
+			badges: {
+				id: { type: 'integer', primaryKey: true },
+				employee_id: ref('employees', { as: 'holder' }),
+			},
+			visits: {
+				id: { type: 'integer', primaryKey: true },
+				badge_id: ref('badges', { as: 'badge' }),
+			},
+			skills: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			employee_skills: {
+				employee_id: ref('employees', { inverse: 'links' }),
+				skill_id: ref('skills', { inverse: 'holders' }),
+			},
+		},
+		undefined,
+		{
+			relations: {
+				employees: {
+					skills: manyToMany('skills', {
+						through: 'employee_skills',
+						sourceForeignKey: ['employee_id'],
+						targetForeignKey: ['skill_id'],
+						inverse: 'experts',
+					}),
+				},
+			},
+		},
+	);
+	const filters = {
+		departments: eq('name', 'open'),
+		employees: eq('name', 'open'),
+	};
+	const compiled = (
+		nql: string,
+		defaultFilters?: Readonly<Record<string, ReturnType<typeof eq>>>,
+	) => {
+		const { ast, errors } = compile(nql, db.model);
+		if (!ast) throw new Error(JSON.stringify(errors));
+		const { sql, parameters } = createPgCompileOnlyAdapter({
+			model: db.model,
+		}).compile(ast, {
+			model: db.model,
+			...(defaultFilters && { defaultFilters }),
+		});
+		return [sql, parameters];
+	};
+	const bound =
+		'employees | select id, name, manager_id, dept_id | bind s\ns | select id, ';
+
+	it.each([
+		['a to-one relation', `${bound}dept.name`, 'departments'],
+		['the rows below', `${bound}descendant.name`, 'employees'],
+		['the rows above', `${bound}ascendant.name`, 'employees'],
+		[
+			'a to-many relation',
+			'departments | select id | bind d\nd | select id, staff.name',
+			'employees',
+		],
+		[
+			'a second binding',
+			`${bound}dept.name as dn | bind t\nt | select dn`,
+			'departments',
+		],
+		[
+			'a leaf of a union',
+			`${bound}dept.name as name | union (departments | select id, name)`,
+			'departments',
+		],
+		[
+			'the other leaf of a union',
+			'employees | select id, dept_id | bind s\nskills | select id, name | union (s | select id, dept.name as name)',
+			'departments',
+		],
+		[
+			'the body of a with clause',
+			'employees | select id, dept_id | bind s\nwith t as (s | select id, dept.name as dn) t | select id, dn',
+			'departments',
+		],
+		[
+			'the query after a with clause',
+			'employees | select id, dept_id | bind s\nwith t as (skills | select id) s | select id, dept.name',
+			'departments',
+		],
+		[
+			'the source of an insert',
+			`${bound}dept.name as name | bind t\ninsert into skills from t`,
+			'departments',
+		],
+		[
+			'the source of an upsert',
+			`${bound}dept.name as name | bind t\nupsert into skills on id from t`,
+			'departments',
+		],
+		[
+			'the binding that takes the name of the filtered table',
+			`${bound}dept.name as name | bind departments\ndepartments | select id, name`,
+			'departments',
+		],
+	])(
+		'refuses a column over a binding that would skip the filter: %s',
+		(_, nql, table) => {
+			expect(() => compiled(nql, filters)).toThrow(
+				new Error(
+					`Default filter for table '${table}' is not supported at expression.relationColumn.`,
+				),
+			);
+			expect(() => compiled(nql)).not.toThrow();
+		},
+	);
+
+	const visit =
+		'visits | select id, badge_id | bind v\nv | select id, badge.holder.dept.name';
+	it.each([
+		['the table of the column', `${bound}dept.name`, 'departments'],
+		['the first table of a path', visit, 'badges'],
+		['a table inside a path', visit, 'employees'],
+		['the last table of a path', visit, 'departments'],
+		['the target of a many-to-many', `${bound}skills.name`, 'skills'],
+		['its junction table', `${bound}skills.name`, 'employee_skills'],
+		['the second column', `${bound}ascendant.name, dept.name`, 'departments'],
+		[
+			'a scalar subquery',
+			'employees | select id, dept_id | bind s\nemployees | select id, (s | select dept.name | limit 1) as dn',
+			'departments',
+		],
+	])(
+		'refuses the column when only one table has a filter: %s',
+		(_, nql, table) => {
+			expect(() => compiled(nql, { [table]: eq('id', 1) })).toThrow(
+				new Error(
+					`Default filter for table '${table}' is not supported at expression.relationColumn.`,
+				),
+			);
+			expect(() => compiled(nql)).not.toThrow();
+		},
+	);
+
+	it('compiles the column when the table it reads has no filter', () => {
+		expect(
+			compiled(`${bound}dept.name`, { employees: filters.employees }),
+		).toEqual([
+			'WITH s AS (SELECT employees.id, employees.name, employees.manager_id, employees.dept_id FROM employees WHERE employees.name = $1) SELECT s.id, (SELECT rc_0.name FROM departments AS rc_0 WHERE rc_0.id = s.dept_id) AS "dept.name" FROM s',
+			['open'],
+		]);
+	});
+
+	const own =
+		'departments | select id, name | bind departments\nemployees | select id, name, dept_id, manager_id | bind employees\n';
+	it.each([
+		['a plain read', 'employees | select id, dept.name', 'departments'],
+		[
+			'a leaf of a union',
+			'skills | select id, name | union (employees | select id, dept.name as name)',
+			'departments',
+		],
+		[
+			'the body of a with clause',
+			'with t as (employees | select id, dept.name as dn) t | select id, dn',
+			'departments',
+		],
+		[
+			'the query after a with clause',
+			'with t as (skills | select id) employees | select id, dept.name',
+			'departments',
+		],
+		['the rows below', 'employees | select id, descendant.name', 'employees'],
+		['the rows above', 'employees | select id, ascendant.name', 'employees'],
+	])(
+		'refuses the column when a binding has the name of the filtered table: %s',
+		(_, nql, table) => {
+			expect(() =>
+				compiled(own + nql, { [table]: eq('name', 'open') }),
+			).toThrow(
+				new Error(
+					`Default filter for table '${table}' is not supported at expression.relationColumn.`,
+				),
+			);
+			expect(() => compiled(own + nql)).not.toThrow();
+		},
+	);
+
+	it('reads a binding that has the name of the filtered table without a second filter', () => {
+		expect(
+			compiled(`${own}employees | select id, name`, {
+				employees: filters.employees,
+			}),
+		).toEqual([
+			'WITH departments AS (SELECT departments.id, departments.name FROM departments), employees AS (SELECT employees.id, employees.name, employees.dept_id, employees.manager_id FROM employees WHERE employees.name = $1) SELECT employees.id, employees.name FROM employees',
+			['open'],
+		]);
 	});
 });

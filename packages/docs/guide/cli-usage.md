@@ -202,6 +202,8 @@ order of the query, if the result has rows. The JSON report and the assertions `
 `db.output` read a value by its name, and get the last one. Give each column its own name with `AS`
 to read them all.
 
+`dbsp repl` applies none of the schema's default filters, with or without `--db`. A query that it runs can return rows that `orm.nql` would hide.
+
 ## `.dump` and `.load` do not copy a table
 
 In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of a
