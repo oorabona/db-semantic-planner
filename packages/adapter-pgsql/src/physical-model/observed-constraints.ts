@@ -40,13 +40,14 @@ export function declaredPgUniqueConstraints(
 }
 
 /** PostgreSQL would truncate a longer name, and cannot store the other ones. */
-export function assertPgUniqueConstraintName(
+export function assertPgKeyConstraintName(
+	kind: 'PRIMARY KEY' | 'UNIQUE',
 	table: string,
 	name: string,
 ): void {
 	const refuse = (reason: string): never => {
 		throw new Error(
-			`UNIQUE constraint ${JSON.stringify(name)} on table ${JSON.stringify(table)} ${reason}`,
+			`${kind} constraint ${JSON.stringify(name)} on table ${JSON.stringify(table)} ${reason}`,
 		);
 	};
 	if (name.length === 0) refuse('needs a name');

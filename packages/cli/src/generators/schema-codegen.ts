@@ -17,12 +17,12 @@ import {
 import { isRef, type ModelIR, type TableIR } from '@dbsp/core';
 import {
 	casingChanges,
+	exportedPrimaryKey,
 	introspectionWarnings,
 	notExpressedMessage,
 	type RefDefinition,
 	schemaName,
 	type TranslatedSchema,
-	translatedPrimaryKey,
 	translateIntrospectedModel,
 	withoutTemporalForeignKeys,
 } from '@dbsp/core/internal';
@@ -263,6 +263,10 @@ function emitTableConstraints(
 					`\t\t${key}: [\n${items.map((item) => `\t\t\t${item}`).join(',\n')}\n\t\t]`,
 				],
 	);
+	if (options.primaryKey !== undefined)
+		blocks.unshift(
+			`\t\tprimaryKey: ${options.primaryKey === false ? 'false' : emitObject(options.primaryKey)}`,
+		);
 	return [`\t${quoteKey(tableName)}: {\n${blocks.join(',\n')}\n\t}`];
 }
 
@@ -357,8 +361,15 @@ export function generateSchemaFileWithDiagnostics(
 				),
 			};
 			// The key that schema() infers depends on the foreign keys of the file.
-			const primaryKey = translatedPrimaryKey(table, casing);
-			return primaryKey === undefined ? table : { ...table, primaryKey };
+			const { primaryKey: _, primaryKeyName: __, ...others } = table;
+			const { columns, name } = exportedPrimaryKey(model, table, casing);
+			return columns.length === 0
+				? others
+				: {
+						...others,
+						primaryKey: columns,
+						...(name !== undefined && { primaryKeyName: name }),
+					};
 		}),
 		options.schemaName ?? 'public',
 		databaseName,

@@ -126,6 +126,7 @@ const rootTypeAdditions = [
 	// The parameter type of a helper that takes any query (#1842).
 	'AnyQueryBuilder',
 	// Declared multi-column UNIQUE constraints (#1763).
+	'SchemaPrimaryKeyOptions',
 	'SchemaUniqueConstraintOptions',
 	// The field an aggregate helper reads and the expression type (#1920).
 	'AggregateField',
@@ -182,7 +183,7 @@ const internalAdditions = [
 	'introspectionWarnings',
 	'notExpressedMessage',
 	'schemaName',
-	'translatedPrimaryKey',
+	'exportedPrimaryKey',
 	'translateIntrospectedModel',
 	'withoutTemporalForeignKeys',
 ];
