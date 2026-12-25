@@ -16,6 +16,7 @@ import {
 	stringConstNode,
 	typeCast,
 } from '../ast-helpers.js';
+import { assertDeclaredTableNameable } from '../binding-registry.js';
 import { truncateIdentifier } from '../column-metadata.js';
 import type {
 	CompilerContext,
@@ -54,6 +55,18 @@ export function compileRecursiveInclude(
 	const target = resolveRelationTarget(queryLocal(table), ctx);
 	if (target.cteName !== undefined)
 		throw new Error('Recursive include of a binding target is not supported');
+	const tableName = resolveDeclaredIdentifier(
+		ctx.declaredNames,
+		ctx.dbCasing ?? 'preserve',
+		{ kind: 'table', table },
+	);
+	assertDeclaredTableNameable(
+		table,
+		tableName,
+		ctx.scope,
+		ctx.bindingNames,
+		ctx.schema !== undefined,
+	);
 	if (decision.columns?.length === 0)
 		throw new Error(
 			'Recursive include option select requires at least one field',
@@ -155,11 +168,7 @@ export function compileRecursiveInclude(
 			),
 		}),
 		internalNames: { node: innerAlias, depth: depthName, visited: visitedName },
-		table: resolveDeclaredIdentifier(
-			ctx.declaredNames,
-			ctx.dbCasing ?? 'preserve',
-			{ kind: 'table', table },
-		),
+		table: tableName,
 		pkColumn: dbPk,
 		fkColumn: dbFk,
 		anchor: { mode: 'standalone' },

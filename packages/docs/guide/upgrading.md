@@ -1101,6 +1101,11 @@ adapter `dbCasing: 'preserve'` (column and table names only), or pass the model 
 
 A file that `dbsp introspect` writes can differ from the former one in these cases only:
 
+- The role of the connection holds privileges on some columns of a table only: the file has every column of the table,
+  its whole primary key, its foreign keys to the tables that are read and its CHECK constraints, and `introspect` warns
+  about the columns the role cannot select. `getSchemaFromDb()` keeps only the columns the role holds a privilege on,
+  so its names can differ from the file's for such a table. It gives no primary key that the role reads in part, so an
+  include of such a table gives a list of every row, where it gave one object for the rows that share the part read.
 - A table has several foreign keys to itself: each one gets its own `ancestors` and `descendants`, such as
   `manager_ancestors`. The former file did not load.
 - A table with a foreign key to itself has a column named `ancestors` or `descendants`: the relation takes another name.
@@ -1318,8 +1323,13 @@ Copy each one into the second argument of `schema()`, under the name of its tabl
 
 An extension is declared with its schema: `{ name: 'vector', schema: 'public' }` instead of `'vector'`
 ([#1867](https://github.com/oorabona/db-semantic-planner/pull/1867)). Use the schema where it is installed. Every
-generated creation writes `WITH SCHEMA`, and `migratePg` and `dbsp verify` report an extension installed in another
-schema.
+generated creation writes `WITH SCHEMA`. When an extension is installed in another schema than the one declared, a
+comparison with the declaration refuses: `migratePg` throws, `dbsp apply --schema-file` fails, `dbsp plan` is blocked,
+and `dbsp verify` exits 1 with an `extension_schema_mismatch` error. The extension and the tables are left as they
+were; `migratePg` with `initialize: 'pristine'` can have created dbsp's ledger before it refuses. The message names
+both schemas. An extension that can be relocated moves with `ALTER EXTENSION ... SET SCHEMA`. If it cannot, or stays
+where it is, declare its real schema, or remove its declaration: an extension that is not declared is not compared, so
+dbsp no longer checks it.
 
 **Find it:** `extensions:` in your schema, against where the database installed each one:
 

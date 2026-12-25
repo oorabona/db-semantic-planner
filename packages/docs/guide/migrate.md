@@ -171,6 +171,13 @@ A role that appends needs `USAGE` on the schema `dbsp_meta` and these privileges
 
 ## What converge applies
 
+Converge compares the live tables as `information_schema` shows them to the role: a column the
+role holds no privilege on, and a key member `key_column_usage` does not give, are not compared.
+`dbsp introspect`, `verify`, `plan` and `apply` read every column and the whole key. `getSchemaFromDb()` and
+`adapter.introspect()` give the columns `information_schema` shows the role, and no primary key that it does not show
+whole, with a warning that names the table; `introspect()` passed `allColumns: true` reads every column and the whole
+key.
+
 - **New tables**, with the indexes, CHECK constraints, UNIQUE constraints and foreign keys declared on them, except that
   [owned CHECKs and indexes](#owned-surfaces) are left to their assertion.
 - **New sequences.** A sequence is created under its physical name, the declared name mapped through

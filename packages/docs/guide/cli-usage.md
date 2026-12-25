@@ -63,10 +63,11 @@ directive and run `apply` again to compare them. The table keeps the names of it
 indexes and constraints. For a foreign key's index created with the table, which dbsp
 does not record on its own, that next `apply` creates `idx_staff_area`, then stops
 before removing `idx_employees_area` and does not remove it: drop the old index
-yourself once the new one exists. An index dbsp manages on its own, recorded in the current format (one `migratePg`
-re-recorded after a `REINDEX INDEX CONCURRENTLY`, for instance), moves with the table and
-stays recorded under its name; a managed index recorded in an older format stops the move
-before it starts (#1215).
+yourself once the new one exists. An index dbsp records on its own (one `migratePg`
+adopted, for instance) moves with the table and stays recorded under its name. Its
+record at the new name observes only its kind and name, so after a `REINDEX CONCURRENTLY`,
+a `migratePg` apply that reaches its re-record proof lists it as not re-recorded, its recorded
+projection being incomplete (see [Concurrent reindex](./migrate#concurrent-reindex)).
 
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a
@@ -110,6 +111,14 @@ You can create the tables in another PostgreSQL schema from this file, with thei
 sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a
 function of it. The file lists them in `boundTo`, and the commands refuse another schema until
 [you have handled each one](/guide/schema#names-in-an-introspected-schema).
+
+`introspect` reads columns and keys from the PostgreSQL catalogue, so a role with privileges on
+some columns of a table gets every column of it, its whole primary key, and its foreign keys to
+the tables that are read too. It
+warns for each table with columns that the role cannot select, and names them. A table stays out
+when the role neither owns it nor holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it or on
+one of its columns. When the server refuses a catalogue, `introspect` stops
+with PostgreSQL's message, which names it (`permission denied for table pg_attribute`).
 
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and

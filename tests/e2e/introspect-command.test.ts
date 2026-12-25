@@ -3341,7 +3341,7 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
-		it('leaves out a foreign key with a column that the role cannot read', async () => {
+		it('keeps in the file a foreign key with a column that the role cannot select, and leaves it out of getSchemaFromDb', async () => {
 			const { source } = await database(`
 				CREATE TABLE $S.areas (region integer, area integer, name text, PRIMARY KEY (region, area));
 				CREATE TABLE $S.sites (id integer PRIMARY KEY, region integer, area integer, name text,
@@ -3354,9 +3354,9 @@ void dbSchema.tables.parents.child;
 				'(id, region, name) ON sites',
 				'(id, region, area) ON visits',
 			]);
-			const left = [
-				'Foreign key "site_area" on table "sites" is left out of the schema: column "area" of table "sites" was not read. The role of the connection needs a privilege on it.',
-				'Foreign key "pk_visits" on table "visits" is left out of the schema: column "area" of table "areas" was not read. The role of the connection needs a privilege on it.',
+			const unselectable = [
+				'Table "areas" has columns this role cannot select: "area"',
+				'Table "sites" has columns this role cannot select: "area"',
 			];
 			const reader = new Pool({ connectionString: url });
 			try {
@@ -3364,7 +3364,16 @@ void dbSchema.tables.parents.child;
 				const { model, warnings } = await getSchemaFromDb(adapter, {
 					schema: source,
 				});
-				expect(warnings).toEqual(expect.arrayContaining(left));
+				// A model that runs queries names only what the role can read.
+				expect(warnings).toEqual([
+					'Table "areas" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "sites" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "visits" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Foreign key "site_area" on table "sites" is left out of the schema: column "area" of table "sites" was not read. The role of the connection needs a privilege on it.',
+					'Foreign key "pk_visits" on table "visits" is left out of the schema: column "area" of table "areas" was not read. The role of the connection needs a privilege on it.',
+					'Table "sites" has the primary key ("id") in this schema. The export read no primary key.',
+					'Table "visits" has the primary key ("id") in this schema. The export read no primary key.',
+				]);
 				expect(relations(model)).toEqual([]);
 				for (const table of ['sites', 'visits'])
 					expect(model.getTable(table)?.foreignKeys).toEqual([]);
@@ -3379,11 +3388,20 @@ void dbSchema.tables.parents.child;
 				await reader.end();
 			}
 			const exported = await introspectInto(source, [], url);
-			for (const text of left) expect(exported.result.stdout).toContain(text);
-			expect(relations((await loadSchema(exported.output)).model)).toEqual([]);
+			// The key of visits is visits_pkey: a foreign key can have the other name.
+			expect(exported.result.status).toBe(0);
+			expect(exported.written).toContain("name: 'pk_visits'");
+			for (const text of unselectable)
+				expect(exported.result.stdout).toContain(text);
+			expect(relations((await loadSchema(exported.output)).model)).toEqual([
+				'areas.region_sites',
+				'areas.region_visits',
+				'sites.region_ref',
+				'visits.region_ref',
+			]);
 		});
 
-		it('takes no other column for one that the role cannot read', async () => {
+		it('keeps in the file a foreign key on its own column when the role cannot select it', async () => {
 			const { source } = await database(
 				`
 				CREATE TABLE $S.areas (id integer PRIMARY KEY);
@@ -3395,15 +3413,21 @@ void dbSchema.tables.parents.child;
 				'(id) ON areas',
 				'(id, "areaId") ON sites',
 			]);
-			const left =
-				'Foreign key "site_area" on table "sites" is left out of the schema: column "area_id" of table "sites" was not read. The role of the connection needs a privilege on it.';
+			const unselectable =
+				'Table "sites" has columns this role cannot select: "area_id"';
 			const reader = new Pool({ connectionString: url });
 			try {
 				const { model, warnings } = await getSchemaFromDb(
 					createPgAdapter(reader, { schemaName: source }),
 					{ schema: source },
 				);
-				expect(warnings).toContain(left);
+				expect(warnings).toEqual([
+					'Table "areas" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "sites" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Foreign key "site_area" on table "sites" is left out of the schema: column "area_id" of table "sites" was not read. The role of the connection needs a privilege on it.',
+					'Table "areas" has the primary key ("id") in this schema. The export read no primary key.',
+					'Table "sites" has the primary key ("id") in this schema. The export read no primary key.',
+				]);
 				expect(relations(model)).toEqual([]);
 			} finally {
 				await reader.end();
@@ -3413,8 +3437,90 @@ void dbSchema.tables.parents.child;
 				['--db-casing', 'preserve'],
 				url,
 			);
-			expect(exported.result.stdout).toContain(left);
-			expect(relations((await loadSchema(exported.output)).model)).toEqual([]);
+			expect(exported.result.stdout).toContain(unselectable);
+			expect(relations((await loadSchema(exported.output)).model)).toEqual([
+				'areas.area_sites',
+				'sites.area',
+			]);
+		});
+
+		it('includes a relation without the columns of its table that the role cannot select (#1740)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.authors (id integer PRIMARY KEY, name text, note text);
+				CREATE TABLE $S.posts (id integer PRIMARY KEY, author_id integer REFERENCES $S.authors, title text);
+				INSERT INTO $S.authors VALUES (1, 'Ada', 'private');
+				INSERT INTO $S.posts VALUES (10, 1, 'First');`);
+			const url = await readerOf(source, [
+				'(id, name) ON authors',
+				'(id, author_id, title) ON posts',
+			]);
+			const reader = new Pool({ connectionString: url });
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model } = await getSchemaFromDb(adapter, { schema: source });
+				expect(
+					await createOrm({ model, adapter })
+						.withSchema(source)
+						.select('posts')
+						.columns(['id'])
+						.include('author')
+						.all(),
+				).toEqual([{ id: 10, author: { id: 1, name: 'Ada' } }]);
+			} finally {
+				await reader.end();
+			}
+		});
+
+		it('gives every row of an include when the role sees part of a composite key (#2162)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.employees (id integer PRIMARY KEY, name text);
+				CREATE TABLE $S.assignments (employee_id integer REFERENCES $S.employees,
+					project_id integer, note text, PRIMARY KEY (employee_id, project_id));
+				INSERT INTO $S.employees VALUES (1, 'Ada');
+				INSERT INTO $S.assignments VALUES (1, 10, 'a'), (1, 20, 'b'), (1, 30, 'c');`);
+			const url = await readerOf(source, [
+				' ON employees',
+				'(employee_id, note) ON assignments',
+			]);
+			const pool = await getTestPool();
+			await pool.query(
+				`GRANT INSERT (employee_id) ON "${source}".assignments TO "${source}_reader"`,
+			);
+			const reader = new Pool({ connectionString: url });
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model, warnings, definition, constraints, extras } =
+					await getSchemaFromDb(adapter, { schema: source });
+				// No option says that the tables have no key, or gives a part of it.
+				expect(constraints).toBeUndefined();
+				const rebuilt = schema(definition, constraints, undefined, extras);
+				for (const read of [model, rebuilt.model])
+					expect(
+						await createOrm({ model: read, adapter })
+							.withSchema(source)
+							.select('employees')
+							.include('employee_assignments')
+							.all(),
+					).toEqual([
+						{
+							id: 1,
+							name: 'Ada',
+							employee_assignments: [
+								{ employee_id: 1, note: 'a' },
+								{ employee_id: 1, note: 'b' },
+								{ employee_id: 1, note: 'c' },
+							],
+						},
+					]);
+				expect(warnings).toEqual([
+					'Table "assignments" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "employees" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "assignments" has the primary key ("employee_id") in this schema. The export read no primary key.',
+					'Table "employees" has the primary key ("id") in this schema. The export read no primary key.',
+				]);
+			} finally {
+				await reader.end();
+			}
 		});
 
 		it('names a table and a sequence that the casing does not give back', async () => {
@@ -4546,6 +4652,37 @@ void dbSchema.tables.parents.child;
 			expect(created.output).toContain('completed');
 			return fixture;
 		}
+
+		it('compares every column in verify when the role can select only some of them (#1740)', async () => {
+			const fixture = await managed();
+			const role = `${fixture.schema}_partial`;
+			await fixture.pool.query(`
+				CREATE ROLE "${role}" LOGIN PASSWORD 'reader';
+				GRANT USAGE ON SCHEMA "${fixture.schema}" TO "${role}";
+				GRANT SELECT (id) ON "${fixture.schema}".employees TO "${role}";
+				GRANT USAGE ON SCHEMA dbsp_meta TO "${role}";
+				GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO "${role}";
+			`);
+			onTestFinished(async () => {
+				await fixture.pool.query(
+					`DROP OWNED BY "${role}"; DROP ROLE "${role}"`,
+				);
+			});
+			const url = new URL(fixture.databaseUrl);
+			url.username = role;
+			url.password = 'reader';
+			// The declaration the owner applied: the role cannot select area, code or note.
+			const { status, stdout } = await run(
+				{ ...fixture, databaseUrl: url.toString() },
+				'verify',
+				employees(''),
+				'--json',
+			);
+			expect({ status, issues: JSON.parse(stdout).issues }).toEqual({
+				status: 0,
+				issues: [],
+			});
+		});
 
 		it('reports a missing and a different constraint as errors of verify', async () => {
 			const fixture = await managed();
@@ -5903,7 +6040,7 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
-		it('leaves out a CHECK on a column that the role cannot read', async () => {
+		it('keeps in the file a CHECK on a column that the role cannot select, and leaves it out of getSchemaFromDb', async () => {
 			const source = await database(`
 				CREATE TABLE $S.items (id integer PRIMARY KEY, n integer, secret integer,
 					CONSTRAINT c_n CHECK (n > 0), CONSTRAINT c_secret CHECK (secret > n),
@@ -5913,15 +6050,26 @@ void dbSchema.tables.parents.child;
 			try {
 				const command = await introspectInto(source, [], url);
 				expect(command.result.status).toBe(0);
-				for (const name of ['c_row', 'c_secret'])
-					expect(command.result.stdout).toContain(
-						`CHECK constraint "${name}" on table "items" is left out of the schema: column "secret" was not read`,
-					);
-				expect(command.written).toContain("name: 'c_n'");
+				expect(command.result.stdout).toContain(
+					'Table "items" has columns this role cannot select: "secret"',
+				);
+				expect(command.result.stdout).not.toContain(
+					'is left out of the schema',
+				);
+				for (const name of ['c_n', 'c_secret', 'c_row'])
+					expect(command.written).toContain(`name: '${name}'`);
 				expect(
 					(await loadSchema(command.output)).model.getTable('items')
 						?.checkConstraints,
-				).toEqual([{ name: 'c_n', expression: 'CHECK ((n > 0))' }]);
+				).toEqual([
+					{ name: 'c_n', expression: 'CHECK ((n > 0))' },
+					{
+						name: 'c_row',
+						expression:
+							"CHECK (((to_jsonb(items.*) ->> 'secret'::text) <> '7'::text))",
+					},
+					{ name: 'c_secret', expression: 'CHECK ((secret > n))' },
+				]);
 				const read = await getSchemaFromDb(
 					createPgAdapter(reader, { schemaName: source }),
 					{ schema: source },
@@ -7828,6 +7976,47 @@ saved | select moods`.all(),
 				]);
 		});
 
+		it('says that a table has no key only when the database says so, whatever the role', async () => {
+			const source = await database(`
+				CREATE TABLE $S.dept (id integer PRIMARY KEY, name text);
+				CREATE TABLE $S.badge (dept_id integer REFERENCES $S.dept (id), label text);
+				CREATE TABLE $S.visits (area integer, day date, note text, CONSTRAINT who_when PRIMARY KEY (day, area));
+				CREATE TABLE $S.hidden (id integer, secret integer, CONSTRAINT hidden_key PRIMARY KEY (secret, id));`);
+			const url = await readerOf(source, [
+				' ON dept',
+				' ON badge',
+				'(area, note) ON visits',
+				'(id) ON hidden',
+			]);
+			const file = {
+				badge: undefined,
+				dept: ['id', 'dept_pkey'],
+				hidden: [['secret', 'id'], 'hidden_key'],
+				visits: [['day', 'area'], 'who_when'],
+			};
+			const exported = await introspectInto(source, [], url);
+			expect(exported.result.status).toBe(0);
+			const { model } = await loadSchema(exported.output);
+			for (const [name, key] of Object.entries(file)) {
+				const table = model.getTable(name);
+				expect(
+					table?.primaryKey && [table.primaryKey, table.primaryKeyName],
+				).toEqual(key);
+			}
+			const reader = new Pool({ connectionString: url });
+			try {
+				const read = await getSchemaFromDb(
+					createPgAdapter(reader, { schemaName: source }),
+					{ schema: source },
+				);
+				expect(read.constraints).toEqual({ badge: { primaryKey: false } });
+				for (const name of Object.keys(file))
+					expect(read.model.getTable(name)?.primaryKey).toBeUndefined();
+			} finally {
+				await reader.end();
+			}
+		});
+
 		it('compares the order of a key and not its name', async () => {
 			const source = await database(
 				'CREATE TABLE $S.visits (a integer, b integer, CONSTRAINT live PRIMARY KEY (b, a))',
@@ -8046,6 +8235,29 @@ n | select code, ascendant.code as above`.all(),
 			return library;
 		}
 
+		/**
+		 * The warnings of each view for a role that cannot read every column: the
+		 * library gives the columns the role may use, the command every column.
+		 */
+		async function views(
+			source: string,
+			options: { tables?: string[] } = {},
+			url: string,
+		) {
+			const library = (await read(source, options, url)).warnings ?? [];
+			const { result, written } = await introspectInto(
+				source,
+				options.tables ? ['--include', list(options.tables)] : [],
+				url,
+			);
+			expect(result.status).toBe(0);
+			const command = printedIn(result.stdout);
+			expect(listedIn(written)).toEqual(
+				command.map((line) => line.replaceAll('*/', '*\\/')),
+			);
+			return { library, command };
+		}
+
 		const printedIn = (stdout: string) =>
 			stdout
 				.split('\n')
@@ -8059,6 +8271,10 @@ n | select code, ascendant.code as above`.all(),
 				.map((line) => line.slice(' * - '.length));
 
 		const noKey = (table: string) => `Table "${table}" has no primary key`;
+		const cutKey = (table: string) =>
+			`Table "${table}" has a primary key that this role cannot read whole, so the schema gives it none`;
+		const hidden = (table: string, columns: string) =>
+			`Table "${table}" has columns this role cannot select: ${columns}`;
 
 		it('names each fact once, in one order, and keeps the declarations', async () => {
 			const source = await database(UNSAID_FACTS_SQL);
@@ -8257,10 +8473,31 @@ n | select code, ascendant.code as above`.all(),
 				CREATE TYPE $S.no_label AS ENUM ();
 				CREATE TABLE $S.items (n integer NOT NULL, hidden $S.no_label[]);`);
 			const url = await readerOf(source, ['(n) ON items']);
-			expect(await warnings(source, {}, url)).toEqual([
-				noKey('items'),
-				'Enum "no_label" has no labels. A copy does not have it.',
-			]);
+			// The command reads the column, so its type is one the file needs.
+			expect(await views(source, {}, url)).toEqual({
+				library: [
+					noKey('items'),
+					'Enum "no_label" has no labels. A copy does not have it.',
+				],
+				command: [
+					noKey('items'),
+					hidden('items', '"hidden"'),
+					`Type "${source}.no_label" is not created by the DDL of this schema: it must exist before the tables that use it.`,
+				],
+			});
+		});
+
+		it('names a generated column that the role cannot select (#1740)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.computed (n integer NOT NULL,
+					g integer GENERATED ALWAYS AS (n * 2) STORED);`);
+			const url = await readerOf(source, ['(n) ON computed']);
+			const generated =
+				'Table "computed" has the generated column "g". A copy has an ordinary column.';
+			expect(await views(source, {}, url)).toEqual({
+				library: [noKey('computed'), generated],
+				command: [noKey('computed'), hidden('computed', '"g"'), generated],
+			});
 		});
 
 		it('names a sequence by the tables that the role can see', async () => {
@@ -8273,21 +8510,25 @@ n | select code, ascendant.code as above`.all(),
 			const used = [
 				'A copy does not have the sequence "numbers", which belongs to a column of a table that was not read. A default that takes its numbers from it needs it.',
 			];
-			expect(await warnings(source, {}, url)).toEqual([
-				noKey('items'),
-				noKey('other'),
-				...used,
-			]);
-			expect(await warnings(source, { tables: ['other'] }, url)).toEqual([
-				noKey('other'),
-			]);
+			// A role with SELECT alone does not see the keys, which the command reads.
+			expect(await views(source, {}, url)).toEqual({
+				library: [cutKey('items'), cutKey('other'), ...used],
+				command: used,
+			});
+			expect(await views(source, { tables: ['other'] }, url)).toEqual({
+				library: [cutKey('other')],
+				command: [],
+			});
 			// The owner is read, and the table that uses the sequence is not.
 			const reader = `"${source}_reader"`;
 			await run(
 				source,
 				`REVOKE SELECT ON $S.items FROM ${reader}; GRANT SELECT ON $S.owner TO ${reader}`,
 			);
-			expect(await warnings(source, { tables: ['items'] }, url)).toEqual([]);
+			expect(await views(source, { tables: ['items'] }, url)).toEqual({
+				library: [],
+				command: [],
+			});
 		});
 
 		it('names the sequence of a default that is left out', async () => {
@@ -8783,12 +9024,23 @@ n | select code, ascendant.code as above`.all(),
 				noKey('open'),
 				'Table "active" has the trigger "t_active". A copy does not have it.',
 			];
-			expect(await warnings(source, {}, url)).toEqual([noKey('open')]);
+			expect(await views(source, {}, url)).toEqual({
+				library: [noKey('open')],
+				command: [noKey('open')],
+			});
 			const grant = (right: string) =>
 				run(source, `GRANT ${right} TO "${source}_reader"`);
 			for (const right of ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) {
 				await grant(`${right} (n) ON $S.active`);
-				expect(await warnings(source, {}, url)).toEqual(trigger);
+				const [active, ...rest] = trigger;
+				expect(await views(source, {}, url)).toEqual({
+					library: trigger,
+					command: [
+						active,
+						hidden('active', right === 'SELECT' ? '"secret"' : '"n", "secret"'),
+						...rest,
+					],
+				});
 				await run(
 					source,
 					`REVOKE ${right} (n) ON $S.active FROM "${source}_reader"`,
@@ -8796,11 +9048,15 @@ n | select code, ascendant.code as above`.all(),
 				expect((await read(source, {}, url)).warnings).toEqual([noKey('open')]);
 			}
 			await grant('SELECT ON $S.active, $S.mat, $S.nothing');
-			expect(await warnings(source, {}, url)).toEqual([
+			const both = [
 				...trigger,
 				'"mat" is a materialized view. A copy does not have it.',
 				'"nothing" is a view. A copy does not have it.',
-			]);
+			];
+			expect(await views(source, {}, url)).toEqual({
+				library: both,
+				command: both,
+			});
 			// The owner of a table that has no other right on it.
 			await run(
 				source,
@@ -8808,7 +9064,12 @@ n | select code, ascendant.code as above`.all(),
 				ALTER TABLE $S.active OWNER TO "${source}_reader";
 				REVOKE ALL ON $S.active FROM "${source}_reader"`,
 			);
-			expect(await warnings(source, {}, url)).toEqual(trigger);
+			// The owner sees every column, and selects none of them.
+			const [active, ...rest] = trigger;
+			expect(await views(source, {}, url)).toEqual({
+				library: trigger,
+				command: [active, hidden('active', '"n", "secret"'), ...rest],
+			});
 		});
 
 		it('gives a comment to its own column', async () => {

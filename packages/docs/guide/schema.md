@@ -252,7 +252,10 @@ expect(
 | `{ name }` | The constraint's name in the database, exactly as written: `dbCasing` does not map it. PostgreSQL keeps at most 63 bytes, and a longer name is refused. Without it, the name is `pk_<table>` |
 
 `dbsp introspect` and `getSchemaFromDb()` write the name of each key that they read, its order when the marks give another
-one, and `false` for a table that has no key and would get one.
+one, and `false` for a table that has no key and would get one. When the role of the connection cannot read the whole key,
+`getSchemaFromDb()` warns, writes no option for that table and gives its model no key. `schema()` can then still take a key
+from a column `id` or from the `ref()` columns of the definition. To keep the key, read the schema with a role that has a
+privilege on all its columns.
 
 A comparison ignores the name: a key with another name in the database is no change. `.onConflictConstraint(name)` takes the
 declared name. It also takes `pk_<table>`, with the name of the table in the schema. The database must have a constraint with that
@@ -668,17 +671,20 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 ### Names in an introspected schema
 
 `getSchemaFromDb()` uses the names of the file that `dbsp introspect` writes for the same database and the same `dbCasing`.
-You can start with one and move to the other without changing the names in your queries. The primary key can differ:
-the file lists its columns in the order of the table, and gives a key to a table that has none when it finds a column to
-infer it from. A query that depends on the key, such as `byIds()`, can then read other rows.
+You can start with one and move to the other without changing the names in your queries. Both have the primary keys of the
+database, except a key that the role of the connection cannot read whole: only the file has it.
 
 **Tables and columns.** With an adapter whose `dbCasing` is `snake_case`, `department_id` becomes `departmentId`, in the
 schema, in queries, in writes and in rows. With `preserve`, the default, names stay as they are in the database.
 `tables` and `exclude` always take the names of the database.
 
 **Relations.** Every foreign key between two tables that are read gives a relation to each of them, also when two
-constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a temporal
-key (`PERIOD`), and a key with a column that the role of the connection cannot read.
+constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a
+temporal key (`PERIOD`), and a key with a column that the role of the connection cannot read. A schema read with
+`getSchemaFromDb()` has only the columns the role holds a privilege on, and no primary key that the role cannot read
+whole: a warning names such a table. The file
+that `dbsp introspect` writes has every column, keeps such a key with its relations, and warns about the columns the
+role cannot select.
 
 | Foreign keys, with `preserve` | Relations |
 |--------------|-----------|
@@ -772,6 +778,8 @@ each fact of a table. The first ones cost a protection or data:
 - row-level security and its policies, `FORCE ROW LEVEL SECURITY`, triggers and rules;
 - `EXCLUDE` constraints; `DEFERRABLE`, `INCLUDE`, `WITHOUT OVERLAPS` and `NULLS NOT DISTINCT` on a primary key or on a UNIQUE
   constraint of one column;
+- a primary key that the role of the connection cannot read whole, when `schema()` gives one to a column `id` or to foreign
+  key columns;
 - partitioning and inheritance; views, materialized views and foreign tables;
 - a sequence that belongs to a column and that a copy does not create, an enum without labels, generated and identity columns.
 

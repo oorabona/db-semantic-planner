@@ -1,7 +1,7 @@
 /**
  * PostgreSQL Schema Introspection (ADAPTER-006)
  *
- * Queries information_schema/pg_catalog to build ModelIR
+ * Queries pg_catalog to build ModelIR
  * from an existing database. Supports:
  * - Table/column/PK discovery
  * - FK → bidirectional relation inference
@@ -114,6 +114,14 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	readonly include?: readonly string[];
 	/** Also give `catalogNames` in the result. */
 	readonly catalogNames?: boolean;
+	/**
+	 * Read every column and the whole key of each table that is read, also those the
+	 * role of the connection cannot select, and warn about such columns. The model then
+	 * describes the database: a query built on it can name a column the role cannot read.
+	 * Without it, the model has only the columns the role holds a privilege on, and the
+	 * key members information_schema shows it.
+	 */
+	readonly allColumns?: boolean;
 	/** Also give `unsaid` in the result: what neither the model nor a schema says. */
 	readonly unsaid?: boolean;
 }
@@ -146,6 +154,7 @@ export interface IntrospectedModelIR extends ModelIR {
 	readonly defaultFacts?: ColumnDefaultFacts;
 	readonly schemaTypes?: SchemaBinding;
 	readonly relationWarnings?: readonly string[];
+	readonly unreadPrimaryKeys?: readonly string[];
 	readonly catalogNames?: NonNullable<IntrospectionResult['catalogNames']>;
 	readonly unsaid?: NonNullable<IntrospectionResult['unsaid']>;
 }
@@ -170,6 +179,10 @@ interface RawColumn {
 	is_generated_sequence_default: boolean;
 	regenerable_sequence_name: string | null;
 	unqualified_sequence_name_matches: boolean | null;
+	/** Whether the introspecting role may select the column. */
+	selectable: boolean;
+	/** Whether information_schema.columns shows the column to the role. */
+	visible: boolean;
 }
 
 type RawRelationColumn = RawColumn | { table_name: string; column_name: null };
@@ -213,6 +226,8 @@ interface RawPrimaryKey {
 	constraint_name: string;
 	table_name: string;
 	column_name: string;
+	/** Whether information_schema.key_column_usage shows the member to the role. */
+	visible: boolean;
 }
 
 interface RawForeignKey {
@@ -813,11 +828,11 @@ async function queryAllCatalogs(
 ): Promise<CatalogResults> {
 	const catalogQueries = [
 		() =>
-			// 1. Relations and visible columns (including identity, collation and SERIAL ownership)
-			// The columns are those of information_schema.columns, with its rules for
-			// privileges and type names, and its types on the wire (varchar, name). The
-			// view is slower: it also joins what is not read here, and shows no OID, so
-			// that its columns had to be found again by names in pg_attribute.
+			// 1. Relations and every column (including identity, collation and SERIAL ownership).
+			// The fields have the formulas of information_schema.columns, its types on the
+			// wire (varchar, name) included. That view hides the columns the role holds no
+			// privilege on; each row says whether the view shows it (visible) and whether
+			// the role may select it (selectable).
 			pool.query<RawRelationColumn>(
 				`SELECT table_relation.relname AS table_name, attribute.attname AS column_name,
 			        (CASE
@@ -854,7 +869,11 @@ async function queryAllCatalogs(
 			        (CASE attribute.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' END)::varchar AS identity_generation,
 			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
 			        owned_sequence.regenerable_name AS regenerable_sequence_name,
-			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches
+			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches,
+			        pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum, 'SELECT') AS selectable,
+			        (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
+			          OR pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum,
+			            'SELECT, INSERT, UPDATE, REFERENCES')) AS visible
 			 FROM pg_catalog.pg_class table_relation
 			 JOIN pg_catalog.pg_namespace table_namespace
 			   ON table_namespace.oid = table_relation.relnamespace
@@ -862,8 +881,6 @@ async function queryAllCatalogs(
 			   ON attribute.attrelid = table_relation.oid
 			  AND attribute.attnum > 0
 			  AND NOT attribute.attisdropped
-			  AND (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
-			   OR pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum, 'SELECT, INSERT, UPDATE, REFERENCES'))
 			 LEFT JOIN pg_catalog.pg_type column_type ON column_type.oid = attribute.atttypid
 			 LEFT JOIN pg_catalog.pg_namespace type_namespace ON type_namespace.oid = column_type.typnamespace
 			 LEFT JOIN pg_catalog.pg_type base_type
@@ -912,37 +929,36 @@ async function queryAllCatalogs(
 			 WHERE table_namespace.nspname = $1
 			   AND table_relation.relkind IN ('r', 'p', 'v', 'f')
 			   AND NOT pg_catalog.pg_is_other_temp_schema(table_namespace.oid)
-			   AND (
-			     attribute.attnum IS NOT NULL
-			     OR (
-			       -- Only tables are admitted without a column descriptor.
-			       table_relation.relkind IN ('r', 'p')
-			       AND (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
-			        OR pg_catalog.has_table_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
-			       -- A relation may have user columns that the role cannot see.
-			       AND NOT EXISTS (
-			         SELECT 1 FROM pg_catalog.pg_attribute hidden
-			         WHERE hidden.attrelid = table_relation.oid
-			           AND hidden.attnum > 0
-			           AND NOT hidden.attisdropped
-			       )
-			     )
-			   )
+			   -- A relation the role may use at all, with every column it has.
+			   AND (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
+			     OR pg_catalog.has_table_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+			     OR pg_catalog.has_any_column_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
+			   -- Only tables are admitted without a column.
+			   AND (attribute.attnum IS NOT NULL OR table_relation.relkind IN ('r', 'p'))
 			 ORDER BY table_relation.relname, attribute.attnum`,
 				[schema],
 			),
 		() =>
-			// 2. Primary keys. A foreign key on another table can reuse a primary key's name.
+			// 2. Primary keys, in key order. The catalogue, not information_schema, which
+			// hides a key, or some of its columns, from a role with partial privileges.
 			pool.query<RawPrimaryKey>(
-				`SELECT tc.table_name, kcu.column_name, tc.constraint_name
-			 FROM information_schema.table_constraints tc
-			 JOIN information_schema.key_column_usage kcu
-			   ON tc.constraint_name = kcu.constraint_name
-			   AND tc.table_schema = kcu.table_schema
-			   AND tc.table_name = kcu.table_name
-			 WHERE tc.constraint_type = 'PRIMARY KEY'
-			   AND tc.table_schema = $1
-			 ORDER BY tc.table_name, kcu.ordinal_position`,
+				`SELECT relation.relname AS table_name, attribute.attname AS column_name,
+			        pk.conname AS constraint_name,
+			        pg_catalog.pg_has_role(relation.relowner, 'USAGE')
+			          OR ((pg_catalog.has_table_privilege(relation.oid,
+			                'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+			              OR pg_catalog.has_any_column_privilege(relation.oid, 'INSERT, UPDATE, REFERENCES'))
+			            AND pg_catalog.has_column_privilege(relation.oid, member.attnum,
+			              'SELECT, INSERT, UPDATE, REFERENCES')) AS visible
+			 FROM pg_catalog.pg_constraint pk
+			 JOIN pg_catalog.pg_class relation ON relation.oid = pk.conrelid
+			 JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+			 CROSS JOIN LATERAL pg_catalog.unnest(pk.conkey) WITH ORDINALITY AS member(attnum, ord)
+			 JOIN pg_catalog.pg_attribute attribute
+			   ON attribute.attrelid = pk.conrelid AND attribute.attnum = member.attnum
+			 WHERE pk.contype = 'p'
+			   AND namespace.nspname = $1
+			 ORDER BY relation.relname, member.ord`,
 				[schema],
 			),
 		() =>
@@ -2059,6 +2075,8 @@ interface TableIRContext {
 	tableNames: string[];
 	schema: string;
 	warnings: string[];
+	/** Tables whose primary key the catalogue holds and the model leaves out. */
+	unreadKeys?: ReadonlySet<string>;
 }
 
 /** PostgreSQL's one form for `nextval` of a text, whose name each insert looks up. */
@@ -2276,7 +2294,11 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 	}
 
 	if (!pkCols) {
-		ctx.warnings.push(`Table "${tableName}" has no primary key`);
+		ctx.warnings.push(
+			ctx.unreadKeys?.has(tableName)
+				? `Table "${tableName}" has a primary key that this role cannot read whole, so the schema gives it none`
+				: `Table "${tableName}" has no primary key`,
+		);
 	}
 
 	const checks = ctx.tableChecks.get(tableName);
@@ -2599,10 +2621,123 @@ async function readIntrospectionCatalog(
 	schema: string,
 	options?: IntrospectionOptions,
 ): Promise<IntrospectedModelIR> {
-	const warnings: string[] = [];
-
 	const raw = await queryAllCatalogs(pool, schema);
 	const logicalIdentities = await queryLogicalIdentityCatalog(pool, schema);
+	const catalogNames = options?.catalogNames
+		? await queryCatalogNames(pool, schema)
+		: undefined;
+	const unsaid = options?.unsaid
+		? await queryUnsaidFacts(pool, schema)
+		: undefined;
+	const visible = informationSchemaRows(raw);
+	if (options?.allColumns !== true) {
+		const runtime = runtimeRows(raw);
+		return buildIntrospectedModel(
+			runtime.rows,
+			logicalIdentities,
+			schema,
+			options,
+			catalogNames,
+			unsaid,
+			false,
+			runtime.unreadKeys,
+		);
+	}
+	const model = buildIntrospectedModel(
+		raw,
+		logicalIdentities,
+		schema,
+		options,
+		catalogNames,
+		unsaid,
+		true,
+	);
+	return visible === undefined
+		? model
+		: Object.assign(model, {
+				[pgInformationSchemaModel]: buildIntrospectedModel(
+					visible,
+					logicalIdentities,
+					schema,
+					options,
+					catalogNames,
+					unsaid,
+					false,
+				),
+			});
+}
+
+/**
+ * The model of what information_schema shows the role: only the columns it holds a
+ * privilege on, and the key members key_column_usage gives. Built from the same read,
+ * and only when it differs from the model.
+ */
+export const pgInformationSchemaModel = Symbol(
+	'PostgreSQL information_schema model',
+);
+
+/** The model information_schema shows the role, or the model itself when it shows every column. */
+export function informationSchemaModelOf(
+	model: IntrospectedModelIR,
+): IntrospectedModelIR {
+	return (
+		(model as { [pgInformationSchemaModel]?: IntrospectedModelIR })[
+			pgInformationSchemaModel
+		] ?? model
+	);
+}
+
+/**
+ * The rows of a model that runs queries: the columns information_schema shows the role,
+ * and a primary key only when information_schema shows every member of it. A key cut
+ * down to the members the role can see would make a foreign key on them look unique.
+ */
+function runtimeRows(raw: CatalogResults): {
+	rows: CatalogResults;
+	unreadKeys: ReadonlySet<string>;
+} {
+	const unreadKeys = new Set(
+		raw.pks.filter((row) => !row.visible).map((row) => row.table_name),
+	);
+	if (unreadKeys.size === 0 && raw.columns.every((row) => row.visible))
+		return { rows: raw, unreadKeys };
+	return {
+		rows: {
+			...raw,
+			columns: raw.columns.filter((row) => row.visible),
+			pks: raw.pks.filter((row) => !unreadKeys.has(row.table_name)),
+		},
+		unreadKeys,
+	};
+}
+
+/** The rows information_schema shows the role, or undefined when they are all of them. */
+function informationSchemaRows(
+	raw: CatalogResults,
+): CatalogResults | undefined {
+	if (
+		raw.columns.every((row) => row.visible) &&
+		raw.pks.every((row) => row.visible)
+	)
+		return undefined;
+	return {
+		...raw,
+		columns: raw.columns.filter((row) => row.visible),
+		pks: raw.pks.filter((row) => row.visible),
+	};
+}
+
+function buildIntrospectedModel(
+	raw: CatalogResults,
+	logicalIdentities: Awaited<ReturnType<typeof queryLogicalIdentityCatalog>>,
+	schema: string,
+	options: IntrospectionOptions | undefined,
+	catalogNames: Awaited<ReturnType<typeof queryCatalogNames>> | undefined,
+	unsaid: readonly RawUnsaidFact[] | undefined,
+	warnUnselectable: boolean,
+	unreadKeys?: ReadonlySet<string>,
+): IntrospectedModelIR {
+	const warnings: string[] = [];
 
 	const tablePartitions = buildPartitionMap(raw.partitions);
 	const tableCatalogs = buildTableCatalogMap(
@@ -2642,9 +2777,6 @@ async function readIntrospectionCatalog(
 					(tableName) => !isDbspLedgerInfrastructureTable(tableName),
 				);
 	tableNames = filterTables(tableNames, options);
-	const unsaid = options?.unsaid
-		? await queryUnsaidFacts(pool, schema)
-		: undefined;
 
 	// Build TableIR map
 	const tables = new Map<string, TableIR>();
@@ -2670,8 +2802,20 @@ async function readIntrospectionCatalog(
 			tableNames,
 			schema,
 			warnings,
+			...(unreadKeys && { unreadKeys }),
 		});
 		tables.set(tableName, table);
+		const unselectable = raw.columns.flatMap((column) =>
+			column.table_name === tableName &&
+			column.column_name !== null &&
+			column.selectable === false
+				? [`"${escapeDiagnosticText(column.column_name)}"`]
+				: [],
+		);
+		if (warnUnselectable && unselectable.length > 0)
+			warnings.push(
+				`Table "${escapeDiagnosticText(tableName)}" has columns this role cannot select: ${unselectable.join(', ')}`,
+			);
 	}
 
 	for (const unique of raw.compositeUniques) {
@@ -2717,6 +2861,9 @@ async function readIntrospectionCatalog(
 		externalTables,
 	);
 
+	const unreadPrimaryKeys = [...tables.keys()].filter((name) =>
+		unreadKeys?.has(name),
+	);
 	const foreignKeyFacts = liveForeignKeyFacts(raw.fks, schema);
 	const model = Object.assign(modelIR, {
 		// Beside the IR, as an own enumerable field, so a spread of the result keeps it.
@@ -2755,9 +2902,8 @@ async function readIntrospectionCatalog(
 		uniqueConstraints: observedPgUniqueConstraintsByTable(model),
 		checkConstraints: buildDeclarableChecks(raw.checks),
 		relationWarnings,
-		...(options?.catalogNames && {
-			catalogNames: await queryCatalogNames(pool, schema),
-		}),
+		...(unreadPrimaryKeys.length > 0 && { unreadPrimaryKeys }),
+		...(catalogNames && { catalogNames }),
 		...(unsaid && {
 			unsaid: buildUnsaidFacts(unsaid, {
 				selects: (relation) =>

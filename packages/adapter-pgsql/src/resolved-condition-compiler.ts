@@ -404,6 +404,12 @@ function columnType(
 			if (isKnownNativeArrayType(type)) return arrayAssignmentBaseType(type);
 		}
 	}
+	if (
+		source?.kind === 'expression' &&
+		source.declaredType !== undefined &&
+		isKnownNativeArrayType(source.declaredType)
+	)
+		return arrayAssignmentBaseType(source.declaredType);
 	const col = metadata(operand, ctx, state);
 	if (!col?.originalDbType) return undefined;
 	const type = renderColumnDbType(col, ctx.schema).trim();
@@ -678,14 +684,18 @@ function rangeConstructorName(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string[] {
-	const col = metadata(operand, ctx, state);
+	const { output, col } = operandDeclaration(operand, ctx, state);
+	const declared =
+		output?.source?.kind === 'expression'
+			? output.source.declaredType
+			: col?.originalDbType && renderColumnDbType(col, ctx.schema);
 	const refuse = (detail: string): never => {
 		throw new Error(
 			`A range value { lower, upper } needs a column declared with a range type; '${field}' ${detail}. Declare the column's range type, or use the tuple form with a rangeType.`,
 		);
 	};
-	if (col?.originalDbType) {
-		const rendered = renderColumnDbType(col, ctx.schema).trim();
+	if (declared) {
+		const rendered = declared.trim();
 		validateDbType(rendered);
 		// The structural split tells a type modifier or an array suffix from a
 		// parenthesis inside a quoted identifier.
@@ -697,7 +707,7 @@ function rangeConstructorName(
 				? isPgBuiltInTypeName(base)
 				: isPgBuiltInTypeName(rendered);
 		if (
-			split.isArray ||
+			isKnownNativeArrayType(rendered) ||
 			split.modifier !== undefined ||
 			base.toLowerCase().endsWith('multirange') ||
 			(builtIn && !BUILT_IN_RANGE_TYPES.has(base.toLowerCase()))
@@ -1303,18 +1313,31 @@ function compileResolvedConditionUnchecked(
 				tree.left.kind === 'aggregate'
 					? undefined
 					: ctx.writeSourceAnyType?.(tree.left);
-			const node = compileAny(
-				left(tree.left),
-				Array.isArray(tree.values.value)
-					? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
-					: [],
-				state,
+			const values = Array.isArray(tree.values.value)
+				? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
+				: [];
+			// First, because it refuses a wrong composite declaration.
+			const type =
 				writeSourceType === 'pg_catalog.uuid'
 					? { cast: writeSourceType }
 					: writeSourceType === 'deferred'
 						? undefined
-						: comparisonType(tree.left, ctx, state),
-			);
+						: comparisonType(tree.left, ctx, state);
+			const arrayType = leftType(tree.left, ctx, state);
+			const isArray =
+				arrayType !== undefined && isKnownNativeArrayType(arrayType);
+			// As for an empty IN list, no operand is compiled.
+			if (isArray && values.length === 0) return booleanConstNode(false);
+			if (isArray)
+				return compileInValues(
+					left(tree.left),
+					state,
+					values,
+					false,
+					arrayType,
+					true,
+				);
+			const node = compileAny(left(tree.left), values, state, type);
 			return writeSourceType === 'deferred'
 				? Object.assign(node, { deferredWriteSourceUuid: true })
 				: node;
@@ -1344,16 +1367,15 @@ function compileResolvedConditionUnchecked(
 				throw new Error(
 					`[in handler] Received a non-array value for operator '${tree.negated ? 'notIn' : 'in'}' on column '${tree.left.kind === 'aggregate' ? tree.left.function : tree.left.column}'. This is a compiler bug: expected a scalar array but received ${values == null ? String(values) : typeof values}. File a bug report.`,
 				);
+			const type = comparisonType(tree.left, ctx, state);
 			return compileInValues(
 				left(tree.left),
 				state,
 				jsonDocuments(values, jsonOf(tree.left, true)),
 				tree.negated,
-				tree.operand.parameter.cast === 'column-array'
-					? leftType(tree.left, ctx, state)
-					: undefined,
+				leftType(tree.left, ctx, state),
 				supportsDialectCapability(ctx.dialectCapabilities, 'supportsArrayType'),
-				comparisonType(tree.left, ctx, state),
+				type,
 			);
 		}
 		case 'range': {

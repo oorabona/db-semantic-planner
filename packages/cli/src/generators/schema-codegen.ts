@@ -362,7 +362,7 @@ export function generateSchemaFileWithDiagnostics(
 			};
 			// The key that schema() infers depends on the foreign keys of the file.
 			const { primaryKey: _, primaryKeyName: __, ...others } = table;
-			const { columns, name } = exportedPrimaryKey(table, casing);
+			const { columns, name } = exportedPrimaryKey(model, table, casing);
 			return columns.length === 0
 				? others
 				: {

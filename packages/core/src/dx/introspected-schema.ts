@@ -55,6 +55,7 @@ export type TranslatableModel = ModelIR & {
 	readonly defaultFacts?: IntrospectionResult['defaultFacts'];
 	readonly schemaTypes?: IntrospectionResult['schemaTypes'];
 	readonly unsaid?: IntrospectionResult['unsaid'];
+	readonly unreadPrimaryKeys?: IntrospectionResult['unreadPrimaryKeys'];
 };
 
 /** An object of the database that the schema leaves out. */
@@ -127,6 +128,7 @@ export interface ExportedPrimaryKey {
 }
 
 export function exportedPrimaryKey(
+	source: TranslatableModel,
 	table: TableIR,
 	casing: DbCasing,
 ): ExportedPrimaryKey {
@@ -153,7 +155,7 @@ export function exportedPrimaryKey(
 	}
 	const { primaryKey: _, ...unmarked } = table;
 	const inferred = translatedPrimaryKey(unmarked, casing);
-	if (key.length === 0)
+	if (key.length === 0 && !source.unreadPrimaryKeys?.includes(table.name))
 		return {
 			marked: new Set(),
 			columns: [],
@@ -717,6 +719,7 @@ function indexNotExpressed(
 
 /** The schema cannot declare two constraints of one name (#1881). */
 function uniqueNotExpressed(
+	source: TranslatableModel,
 	table: TableIR,
 	constraint: UniqueConstraintIR,
 	casing: DbCasing,
@@ -725,7 +728,7 @@ function uniqueNotExpressed(
 	const written = (name: string) =>
 		answers.databaseName?.(schemaName(name, casing), casing) ?? name;
 	const tableName = written(table.name);
-	const primaryKey = exportedPrimaryKey(table, casing);
+	const primaryKey = exportedPrimaryKey(source, table, casing);
 	const column = table.columns.find(
 		({ name, unique }) =>
 			unique === true &&
@@ -1100,7 +1103,7 @@ export function translateIntrospectedModel(
 				.filter((fk) => !constraintKeys.has(fk))
 				.map((fk) => [fk.columns[0], fk]),
 		);
-		const primaryKey = exportedPrimaryKey(table, casing);
+		const primaryKey = exportedPrimaryKey(source, table, casing);
 		definition.push([
 			name,
 			// An assignment would lose a column named __proto__.
@@ -1137,7 +1140,8 @@ export function translateIntrospectedModel(
 					({ columns, include = [] }) =>
 						[...columns, ...include].every((column) => columnNames.has(column)),
 				),
-				(constraint) => uniqueNotExpressed(table, constraint, casing, answers),
+				(constraint) =>
+					uniqueNotExpressed(source, table, constraint, casing, answers),
 			),
 		].map((constraint) => translateUnique(constraint, casing));
 		const indexes = keep(table.indexes, (index) =>
@@ -1197,7 +1201,7 @@ export function translateIntrospectedModel(
 		unsaid: unsaidFacts(
 			model.tables.values(),
 			source.unsaid,
-			(table) => exportedPrimaryKey(table, casing).columns,
+			(table) => exportedPrimaryKey(source, table, casing).columns,
 		),
 	};
 }
