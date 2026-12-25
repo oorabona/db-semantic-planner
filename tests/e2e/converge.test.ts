@@ -18447,33 +18447,36 @@ describe('PostgreSQL schema migration', () => {
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
-		it('validates a managed foreign key under its live name when another is declared', async () => {
-			const target = await managedTables([parentTable(), childTable()]);
-			const pool = await getTestPool();
-			await migrateLogical(
-				pool,
-				model([
-					parentTable(),
-					childTable([fkTo('parent_id', 'parent', { notValid: true })]),
-				]),
-				{ schema: target },
-			);
-			const named = recordForeignKeyName(fkTo('parent_id', 'parent'), {
-				name: 'declared_fk',
-				source: 'declaration',
-			});
-			await expect(
-				migrateLogical(pool, model([parentTable(), childTable([named])]), {
-					schema: target,
-				}),
-			).resolves.toEqual({
-				kind: 'applied',
-				applied: ['validate_constraint'],
-			});
-			await expect(foreignKeys(target)).resolves.toEqual([
-				{ table: 'child', name: 'fk_child_parent_id', valid: true },
-			]);
-		});
+		it.each(['fk_child_parent_id', 'declared_fk'])(
+			'validates a managed foreign key under its live name when %s is declared',
+			async (declaredName) => {
+				const target = await managedTables([parentTable(), childTable()]);
+				const pool = await getTestPool();
+				await migrateLogical(
+					pool,
+					model([
+						parentTable(),
+						childTable([fkTo('parent_id', 'parent', { notValid: true })]),
+					]),
+					{ schema: target },
+				);
+				const named = recordForeignKeyName(fkTo('parent_id', 'parent'), {
+					name: declaredName,
+					source: 'declaration',
+				});
+				await expect(
+					migrateLogical(pool, model([parentTable(), childTable([named])]), {
+						schema: target,
+					}),
+				).resolves.toEqual({
+					kind: 'applied',
+					applied: ['validate_constraint'],
+				});
+				await expect(foreignKeys(target)).resolves.toEqual([
+					{ table: 'child', name: 'fk_child_parent_id', valid: true },
+				]);
+			},
+		);
 
 		it('F5 / to a created table: plans the created table, the dependent addition and its validation', async () => {
 			const owners: TableIR = {
@@ -21022,5 +21025,714 @@ describe('PostgreSQL schema migration', () => {
 				expect(await planned([constraint], [declared], reread)).toEqual(answer);
 			},
 		);
+	});
+
+	describe('objects read together in a check (#1950)', () => {
+		/** The suite can also run with every read sent alone, as an apply does. */
+		const SENT_ALONE = 'DBSP_TEST_WITHOUT_GROUPS';
+		const itGrouped = it.skipIf(process.env[SENT_ALONE] === '1');
+		const isReadTogether = (sql: string) => sql.includes('AS asked_place');
+
+		/** What a read of the admission asks for. */
+		function nameOf(sql: string, params: readonly unknown[]) {
+			if (sql.includes('FROM pg_catalog.pg_roles')) return 'role';
+			if (sql.includes('AS replica_identity')) return 'indexes';
+			if (sql.includes('address_name = ') && params.length === 6)
+				return `records of ${[...new Set([params[4]].flat())]}`;
+			if (sql.includes('relation.oid::text AS oid FROM pg_catalog.pg_class'))
+				return sql.includes("relkind = 'S'") ? 'sequences' : 'tables';
+			return undefined;
+		}
+
+		type Before = (
+			sql: string,
+			params: readonly unknown[],
+		) => Promise<string | undefined> | string | undefined;
+
+		/**
+		 * Runs `work` on one connection and returns every query it sent. `before`
+		 * runs ahead of each and may return a statement to send in its place.
+		 */
+		async function watched<T>(
+			connectionString: string,
+			work: (pool: pg.Pool) => Promise<T>,
+			before: Before = () => undefined,
+		): Promise<{ readonly result: T; readonly sent: readonly string[] }> {
+			const own = new pg.Pool({ connectionString, max: 1 });
+			const sent: string[] = [];
+			own.on('connect', (client) => {
+				const query = client.query.bind(client) as (
+					...args: unknown[]
+				) => Promise<unknown>;
+				client.query = (async (...args: unknown[]) => {
+					const first = args[0] as string | { readonly text: string };
+					const sql = typeof first === 'string' ? first : first.text;
+					sent.push(sql);
+					const instead = await before(
+						sql,
+						(Array.isArray(args[1]) ? args[1] : []) as readonly unknown[],
+					);
+					if (instead === undefined) return query(...args);
+					return instead.includes('$1')
+						? query(instead, args[1])
+						: query(instead);
+				}) as typeof client.query;
+			});
+			try {
+				return { result: await work(own), sent };
+			} finally {
+				await own.end();
+			}
+		}
+
+		/** What a caller sees of a call: its result, or its refusal. */
+		const outcome = (call: Promise<unknown>) =>
+			call.catch((error: unknown) => {
+				const { refusal, detail, message, changes } =
+					error as PgMigrateRefusalError;
+				return { refusal, detail, message, changes };
+			});
+
+		type Input = { readonly adopt?: true; readonly list?: true };
+
+		/** Per table: a key, two CHECKs, two defaults, three indexes, a sequence. */
+		function orders(tables: number, input: Input = {}): ModelIR {
+			const adopt = input.adopt === true ? { adopt: true as const } : {};
+			return model(
+				Array.from({ length: tables }, (_, at): TableIR => {
+					const name = `orders_${at}`;
+					return {
+						name,
+						...adopt,
+						columns: [
+							{ name: 'id', type: 'integer', nullable: false },
+							{ name: 'parent_id', type: 'integer', nullable: true },
+							{
+								name: 'status',
+								type: 'string',
+								nullable: false,
+								default: 'open',
+							},
+							{ name: 'amount', type: 'integer', nullable: false, default: 0 },
+						],
+						primaryKey: 'id',
+						foreignKeys: [
+							{
+								name: `${name}_parent_id_fkey`,
+								columns: ['parent_id'],
+								references: { table: 'orders_0', columns: ['id'] },
+							},
+						],
+						checkConstraints: [
+							{ name: `${name}_amount_check`, expression: 'amount >= 0' },
+							{
+								name: `${name}_status_check`,
+								expression: input.list
+									? "status IN ('open', 'closed')"
+									: "status <> ''",
+							},
+						],
+						indexes: [
+							{ name: `${name}_parent_id_index`, columns: ['parent_id'] },
+							{
+								name: `${name}_open_index`,
+								columns: ['amount'],
+								where: input.list
+									? "status IN ('open', 'closed')"
+									: "status = 'open'",
+							},
+							{
+								name: `${name}_paid_index`,
+								columns: ['status'],
+								where: 'amount > 0',
+							},
+						],
+					};
+				}),
+				Array.from({ length: tables }, (_, at) => ({
+					name: `orders_${at}_numbers`,
+					...adopt,
+				})),
+			);
+		}
+
+		const program = (target: string, declared: ModelIR) => ({
+			physical: createPgPhysicalModel({
+				mode: 'logical',
+				model: declared,
+				schema: target,
+			}),
+		});
+
+		/** What the model declares, created without the ledger. */
+		async function createByHand(
+			database: pg.Pool,
+			target: string,
+			declared: ModelIR,
+		) {
+			for (const statement of generateDDL(program(target, declared).physical))
+				await database.query(statement);
+		}
+
+		/** A schema of its own, dropped at the end. */
+		async function inSchema<T>(
+			database: pg.Pool,
+			work: (target: string) => Promise<T>,
+		): Promise<T> {
+			const target = `read_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+			await database.query(`CREATE SCHEMA "${target}"`);
+			try {
+				return await work(target);
+			} finally {
+				await database.query(`DROP SCHEMA "${target}" CASCADE`);
+			}
+		}
+
+		/** The same check with the reads together, then one by one. */
+		async function bothWays(
+			declared: Parameters<typeof migratePg>[1],
+			prepare: () => Before = () => () => undefined,
+			restore: () => Promise<unknown> = async () => undefined,
+		) {
+			const check = () =>
+				watched(
+					removalUrl,
+					(own) => outcome(migratePg(own, declared, { mode: 'check' })),
+					prepare(),
+				);
+			const before = process.env[SENT_ALONE];
+			try {
+				const together = await check();
+				await restore();
+				process.env[SENT_ALONE] = '1';
+				const alone = await check();
+				await restore();
+				expect(together.result).toEqual(alone.result);
+				expect(alone.sent.some(isReadTogether)).toBe(false);
+				if (before !== '1')
+					expect(together.sent.some(isReadTogether)).toBe(true);
+				return together;
+			} finally {
+				if (before === undefined) delete process.env[SENT_ALONE];
+				else process.env[SENT_ALONE] = before;
+			}
+		}
+
+		describe('sends the same number of queries for 2 and for 12 tables', () => {
+			/** What the guide promises. */
+			const MOST = 85;
+
+			async function count(
+				database: pg.Pool,
+				url: string,
+				tables: number,
+				input: Input = {},
+			) {
+				return inSchema(database, async (target) => {
+					const declared = program(target, orders(tables, input));
+					if (input.adopt) {
+						await createByHand(database, target, orders(tables));
+						await migratePg(database, declared, {
+							initialize: 'adopt-existing',
+						});
+						const { rows } = await database.query(
+							`SELECT address_kind AS kind, count(DISTINCT (address_parent, address_name))::int AS objects FROM "${target}".dbsp_ledger_event GROUP BY 1 ORDER BY 1`,
+						);
+						expect(rows).toEqual([
+							{ kind: 'index', objects: 3 * tables },
+							{ kind: 'sequence', objects: tables },
+							{ kind: 'table', objects: tables },
+						]);
+					} else
+						await expect(
+							migratePg(database, declared, { initialize: 'pristine' }),
+						).resolves.toMatchObject({ kind: 'applied' });
+					const reads: string[] = [];
+					const { result, sent } = await watched(
+						url,
+						(own) =>
+							migratePg(
+								own,
+								input.adopt
+									? { ...declared, requireAdoptionController: true }
+									: declared,
+								{
+									mode: 'check',
+									...(input.adopt ? { initialize: 'never' as const } : {}),
+								},
+							),
+						(sql, params) => {
+							const read = nameOf(sql, params);
+							if (read !== undefined)
+								reads.push(
+									isReadTogether(sql)
+										? `${read}, ${(params[0] as unknown[]).length / tables} per table`
+										: read,
+								);
+							return undefined;
+						},
+					);
+					expect(result).toEqual({ kind: 'no-drift' });
+					// Each phase asks once, in the order in which it decides.
+					const recorded = [
+						'records of table, 1 per table',
+						'tables, 1 per table',
+					];
+					const sequences = [
+						'sequences, 1 per table',
+						'records of sequence, 1 per table',
+					];
+					const declaredTables = [...recorded].reverse();
+					const indexes = [
+						...declaredTables,
+						'indexes, 1 per table',
+						'records of index, 3 per table',
+					];
+					expect(reads).toEqual(
+						input.adopt
+							? [
+									'role',
+									'records of table, 1 per table', // of the controllers
+									...recorded,
+									...declaredTables, // the adopted ones
+									...sequences, // the adopted ones
+									...sequences,
+									...declaredTables,
+									...indexes,
+								]
+							: [...recorded, ...sequences, ...declaredTables, ...indexes],
+					);
+					return sent;
+				});
+			}
+
+			itGrouped.each([
+				['recorded objects', {}],
+				['expressions read back', { list: true }],
+				['adopted objects', { adopt: true }],
+			] as const)('with %s', async (_label, input) => {
+				const two = await count(removalPool, removalUrl, 2, input);
+				const twelve = await count(removalPool, removalUrl, 12, input);
+				expect(twelve.length).toBe(two.length);
+				expect(twelve.length).toBeLessThanOrEqual(MOST);
+			});
+
+			itGrouped('with event triggers', async () => {
+				const pool = await getTestPool();
+				const url = process.env.DATABASE_URL!;
+				await pool.query(`
+					CREATE FUNCTION public.converge_1950_seen() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
+					CREATE EVENT TRIGGER converge_1950_end ON ddl_command_end EXECUTE FUNCTION public.converge_1950_seen();
+					CREATE EVENT TRIGGER converge_1950_drop ON sql_drop EXECUTE FUNCTION public.converge_1950_seen()`);
+				try {
+					const two = await count(pool, url, 2);
+					const twelve = await count(pool, url, 12);
+					expect(twelve.length).toBe(two.length);
+					expect(twelve.length).toBeLessThanOrEqual(MOST);
+				} finally {
+					await pool.query(`
+						DROP EVENT TRIGGER converge_1950_end;
+						DROP EVENT TRIGGER converge_1950_drop;
+						DROP FUNCTION public.converge_1950_seen()`);
+				}
+			});
+		});
+
+		/** Two applied tables and sequences; `work` then changes what is live. */
+		const applied = <T>(work: (target: string) => Promise<T>) =>
+			inSchema(removalPool, async (target) => {
+				await migratePg(removalPool, program(target, orders(2)), {
+					initialize: 'pristine',
+				});
+				return work(target);
+			});
+
+		/** Forget what the ledger holds of some objects. */
+		const forget = (target: string, kind: string, ...names: string[]) =>
+			rewriteRemovalLedger(
+				target,
+				'DELETE FROM $EVENT WHERE address_kind = $1 AND address_name = ANY($2)',
+				[kind, names],
+			);
+
+		it('refuses the first unmanaged table in the order of the model', () =>
+			applied(async (target) => {
+				await forget(target, 'table', 'orders_0', 'orders_1');
+				const { tables, sequences } = orders(2);
+				const reversed = model([...tables.values()].reverse(), [
+					...(sequences?.values() ?? []),
+				]);
+				for (const [declared, first] of [
+					[orders(2), 'orders_0'],
+					[reversed, 'orders_1'],
+				] as const) {
+					const { result } = await bothWays(program(target, declared));
+					expect(result).toMatchObject({
+						refusal: 'unmanaged-object',
+						detail: `converge refuses unmanaged live table ${first}`,
+					});
+				}
+			}));
+
+		/** Another table of the same shape under the same name. */
+		async function replaceSecondByHand(target: string) {
+			await removalPool.query(`
+				ALTER TABLE "${target}".orders_1 RENAME TO orders_old;
+				CREATE TABLE "${target}".orders_1 (LIKE "${target}".orders_old INCLUDING ALL);
+				DROP TABLE "${target}".orders_old;
+				ALTER TABLE "${target}".orders_1 ADD CONSTRAINT orders_1_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES "${target}".orders_0 (id)`);
+			const { rows } = await removalPool.query(
+				'SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = $2',
+				[target, 'orders_1'],
+			);
+			for (const { indexname } of rows as { indexname: string }[]) {
+				const wanted = indexname.includes('parent_id')
+					? 'orders_1_parent_id_index'
+					: indexname.includes('amount')
+						? 'orders_1_open_index'
+						: indexname.includes('status')
+							? 'orders_1_paid_index'
+							: undefined;
+				if (wanted !== undefined && wanted !== indexname)
+					await removalPool.query(
+						`ALTER INDEX "${target}"."${indexname}" RENAME TO ${wanted}`,
+					);
+			}
+		}
+
+		it('refuses a table replaced by hand', () =>
+			applied(async (target) => {
+				await replaceSecondByHand(target);
+				const { result } = await bothWays(program(target, orders(2)));
+				expect(result).toMatchObject({
+					refusal: 'unmanaged-object',
+					detail: 'converge refuses unmanaged live table orders_1',
+				});
+			}));
+
+		it('refuses an unmanaged sequence before an unmanaged table', () =>
+			applied(async (target) => {
+				await forget(target, 'table', 'orders_0');
+				await forget(target, 'sequence', 'orders_1_numbers');
+				const { result } = await bothWays(program(target, orders(2)));
+				expect(result).toMatchObject({
+					refusal: 'unmanaged-object',
+					detail: 'converge refuses unmanaged live sequence orders_1_numbers',
+				});
+			}));
+
+		it('refuses a table that disappears after the comparison', () =>
+			applied(async (target) => {
+				const rename = (from: string, to: string) =>
+					removalPool.query(`ALTER TABLE "${target}".${from} RENAME TO ${to}`);
+				const asked: unknown[] = [];
+				const { result } = await bothWays(
+					program(target, orders(2)),
+					() => {
+						let done = false;
+						return async (sql, params) => {
+							// The stale index records are read once, right after the comparison.
+							if (!done && sql.includes('AS recorded_oid')) {
+								done = true;
+								await rename('orders_1', 'orders_gone');
+							}
+							if (done && nameOf(sql, params) === 'records of table')
+								asked.push(params[5]);
+							return undefined;
+						};
+					},
+					() => rename('orders_gone', 'orders_1'),
+				);
+				expect(result).toMatchObject({
+					refusal: 'concurrent-drift',
+					detail:
+						'converge observed declared table orders_1 absent after comparison',
+				});
+				// In each of the two calls, for the table that is still there only.
+				expect(asked).toEqual([
+					process.env[SENT_ALONE] === '1' ? 'orders_0' : ['orders_0'],
+					'orders_0',
+				]);
+			}));
+
+		it('refuses the first table before it decodes an unreadable record of the second', () =>
+			inSchema(removalPool, async (target) => {
+				// With a foreign key, every record would be read before any refusal.
+				const { tables } = orders(2);
+				const declared = program(
+					target,
+					model(
+						[...tables.values()].map((entry) => ({
+							...entry,
+							foreignKeys: [],
+						})),
+					),
+				);
+				await migratePg(removalPool, declared, { initialize: 'pristine' });
+				await rewriteRemovalLedger(
+					target,
+					"UPDATE $EVENT SET event_kind = 'refused', refusal_code = 'unheard-of', refusal_cause = '', refusal_state = 'unknown', refusal_withheld_authority = '', refusal_resolving_command = '' WHERE address_kind = 'table' AND address_name = 'orders_1'",
+					[],
+				);
+				const second = await bothWays(declared);
+				expect(second.result).toMatchObject({
+					message: 'ledger refusal protocol has an unknown code',
+				});
+				await forget(target, 'table', 'orders_0');
+				const first = await bothWays(declared);
+				expect(first.result).toMatchObject({
+					refusal: 'unmanaged-object',
+					detail: 'converge refuses unmanaged live table orders_0',
+				});
+			}));
+
+		it('reports a refused read of the controllers as it is', () =>
+			inSchema(removalPool, async (target) => {
+				const declared = program(target, orders(2, { adopt: true }));
+				await migratePg(removalPool, program(target, orders(2)), {
+					initialize: 'pristine',
+				});
+				const { result } = await bothWays(
+					{ ...declared, requireAdoptionController: true },
+					() => {
+						let locked = false;
+						return (sql) => {
+							if (sql.startsWith('BEGIN')) locked = true;
+							if (sql.startsWith('ROLLBACK')) locked = false;
+							return locked && sql.includes('address_name = ')
+								? `DO $$ BEGIN RAISE EXCEPTION 'permission denied for table dbsp_ledger_event' USING ERRCODE = '42501'; END $$`
+								: undefined;
+						};
+					},
+				);
+				expect(result).toMatchObject({
+					refusal: 'adoption-refused',
+					detail:
+						'converge could not verify the adoption controller: permission denied for table dbsp_ledger_event',
+				});
+			}));
+
+		it('goes on read by read when PostgreSQL refuses to read together', () =>
+			applied(async (target) => {
+				await forget(target, 'table', 'orders_1');
+				const { result } = await bothWays(
+					program(target, orders(2)),
+					() => (sql) =>
+						isReadTogether(sql)
+							? `DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '42501'; END $$`
+							: undefined,
+				);
+				expect(result).toMatchObject({
+					detail: 'converge refuses unmanaged live table orders_1',
+				});
+			}));
+
+		it.each([
+			[
+				'refused after another was answered',
+				() =>
+					`DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '42501'; END $$`,
+			],
+			[
+				'answered with a place nobody can read',
+				(sql: string) => sql.replace('asked.place::', "('x' || asked.place)::"),
+			],
+		] as const)(
+			'goes on read by read when one read together is %s',
+			(_label, instead) =>
+				applied(async (target) => {
+					const { result, sent } = await bothWays(
+						program(target, orders(2)),
+						() => (sql) =>
+							isReadTogether(sql) && sql.includes('address_name = ')
+								? instead(sql)
+								: undefined,
+					);
+					expect(result).toEqual({ kind: 'no-drift' });
+					expect(
+						sent.some(
+							(sql) => !isReadTogether(sql) && sql.includes('address_name = '),
+						),
+					).toBe(true);
+				}),
+		);
+
+		it('goes on table by table when PostgreSQL refuses to read the indexes together', () =>
+			applied(async (target) => {
+				await forget(target, 'index', 'orders_1_paid_index');
+				const asked: unknown[] = [];
+				const { result } = await bothWays(
+					program(target, orders(2)),
+					() => (sql, params) => {
+						if (nameOf(sql, params) !== 'indexes') return undefined;
+						asked.push(params[1]);
+						return isReadTogether(sql)
+							? `DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '42501'; END $$`
+							: undefined;
+					},
+				);
+				expect(result).toMatchObject({
+					kind: 'would-apply',
+					steps: [
+						{ kind: 'adopt_index', address: { name: 'orders_1_paid_index' } },
+					],
+				});
+				const alone = ['orders_0', 'orders_1'];
+				expect(asked).toEqual([
+					...(process.env[SENT_ALONE] === '1' ? [] : [alone]),
+					...alone,
+					...alone,
+				]);
+			}));
+
+		it('reports every difference of a table it refuses to adopt', () =>
+			inSchema(removalPool, async (target) => {
+				await migratePg(removalPool, program(target, model([])), {
+					initialize: 'pristine',
+				});
+				await createByHand(removalPool, target, orders(2));
+				await removalPool.query(
+					`ALTER TABLE "${target}".orders_1 ALTER COLUMN status DROP NOT NULL, ALTER COLUMN amount DROP NOT NULL`,
+				);
+				const { result } = await bothWays(
+					program(target, orders(2, { adopt: true })),
+				);
+				expect(result).toMatchObject({
+					refusal: 'adoption-refused',
+					detail: 'declared adoption for orders_1 refuses live shape mismatch',
+					changes: [
+						{
+							kind: 'alter_column_nullable',
+							table: 'orders_1',
+							column: 'status',
+							details: 'Change nullable of "status" from true to false',
+						},
+						{
+							kind: 'alter_column_nullable',
+							table: 'orders_1',
+							column: 'amount',
+							details: 'Change nullable of "amount" from true to false',
+						},
+					],
+				});
+			}));
+
+		it('adopts sequences in the order of the model', () =>
+			inSchema(removalPool, async (target) => {
+				await migratePg(removalPool, program(target, model([])), {
+					initialize: 'pristine',
+				});
+				const names = ['order_numbers', 'invoice_numbers'];
+				for (const name of names)
+					await removalPool.query(`CREATE SEQUENCE "${target}".${name}`);
+				const { result } = await bothWays(
+					program(
+						target,
+						model(
+							[],
+							names.map((name) => ({ name, adopt: true as const })),
+						),
+					),
+				);
+				expect(result).toMatchObject({
+					kind: 'would-apply',
+					steps: [
+						{ kind: 'adopt_sequence', address: { name: 'order_numbers' } },
+						{ kind: 'adopt_sequence', address: { name: 'invoice_numbers' } },
+					],
+				});
+			}));
+
+		itGrouped('stops when a read together fails for another reason', () =>
+			applied(async (target) => {
+				const { result, sent } = await watched(
+					removalUrl,
+					(own) =>
+						outcome(
+							migratePg(own, program(target, orders(2)), { mode: 'check' }),
+						),
+					(sql) =>
+						isReadTogether(sql) && sql.includes('address_name = ')
+							? `DO $$ BEGIN RAISE EXCEPTION 'canceled' USING ERRCODE = '57014'; END $$`
+							: undefined,
+				);
+				expect(result).toMatchObject({ message: 'canceled' });
+				const reads = sent.filter((sql) => sql.includes('address_name = '));
+				expect(reads.map(isReadTogether)).toEqual([true]);
+			}),
+		);
+
+		it('reads object by object in an apply with nothing to do', () =>
+			applied(async (target) => {
+				const reads: (string | undefined)[] = [];
+				const { result, sent } = await watched(
+					removalUrl,
+					(own) => migratePg(own, program(target, orders(2))),
+					(sql, params) => {
+						reads.push(nameOf(sql, params));
+						return undefined;
+					},
+				);
+				expect(result).toMatchObject({ kind: 'no-drift' });
+				expect(sent.some(isReadTogether)).toBe(false);
+				expect(reads.filter((read) => read === 'indexes')).toHaveLength(2);
+				expect(
+					reads.filter((read) => read === 'records of index'),
+				).toHaveLength(6);
+			}));
+
+		it('reads the controllers table by table in an apply', () =>
+			inSchema(removalPool, async (target) => {
+				await createByHand(removalPool, target, orders(2));
+				const declared = program(target, orders(2, { adopt: true }));
+				await migratePg(removalPool, declared, {
+					initialize: 'adopt-existing',
+				});
+				const asked: unknown[] = [];
+				let proving = false;
+				const { result, sent } = await watched(
+					removalUrl,
+					(own) =>
+						migratePg(
+							own,
+							{ ...declared, requireAdoptionController: true },
+							{ initialize: 'never' },
+						),
+					(sql, params) => {
+						const read = nameOf(sql, params);
+						if (read === 'role') proving = true;
+						if (/^(COMMIT|ROLLBACK)/u.test(sql)) proving = false;
+						if (proving && read === 'records of table') asked.push(params[5]);
+						return undefined;
+					},
+				);
+				expect(result).toMatchObject({ kind: 'no-drift' });
+				expect(sent.some(isReadTogether)).toBe(false);
+				expect(asked).toEqual(['orders_0', 'orders_1']);
+			}));
+
+		it('reads each table when an apply decides on it', () =>
+			applied(async (target) => {
+				let decided = 0;
+				const { result, sent } = await watched(
+					removalUrl,
+					(own) => outcome(migratePg(own, program(target, orders(2)))),
+					async (sql, params) => {
+						if (
+							sql.includes("relkind IN ('r', 'p', 'f')") &&
+							params[1] === 'orders_0'
+						) {
+							decided += 1;
+							if (decided === 1) await replaceSecondByHand(target);
+						}
+						return undefined;
+					},
+				);
+				expect(sent.some(isReadTogether)).toBe(false);
+				expect(result).toMatchObject({
+					refusal: 'unmanaged-object',
+					detail: 'converge refuses unmanaged live table orders_1',
+				});
+			}));
 	});
 });

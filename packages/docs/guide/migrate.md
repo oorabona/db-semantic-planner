@@ -312,8 +312,15 @@ adopted or not managed by dbsp follows its own rules above.
   ORDER BY 1, 2;
   ```
 
-- **Foreign key that is not a change.** Converge ignores a foreign key whose name in the database is not
-  the declared one, and a temporal foreign key (`PERIOD`) that the model does not declare.
+- **Foreign key whose name is taken.** When another constraint of the table has the declared name of a
+  foreign key to add, the call is refused `unsupported-change` and changes nothing. Rename or remove that
+  constraint, then run the call again.
+- **Foreign key that could be several.** When several foreign keys have the columns and the reference of the
+  declared one, none has its name and they differ, the call is refused `unsupported-change` too, or
+  `adoption-refused` when it adopts the table. Rename the right one to the declared name.
+- **Foreign key that is not a change.** Converge ignores the name of a foreign key that is not the
+  declared one, and applies or refuses its other differences as usual. `dbsp verify`
+  [reports the name](/guide/schema-versioning#keys-and-foreign-keys). It also ignores a temporal foreign key (`PERIOD`) that the model does not declare.
 - **Order.** Steps keep their order otherwise, so a plan without such a dependency is unchanged.
 
 ### Index records and removals
@@ -581,6 +588,62 @@ claims it, can still refuse that apply. A literal or a type with a required `mod
 `PgMigrateCheckResult`. An options value typed as `MigratePgOptions` yields the union of the check and apply results.
 [ADR 0008](https://github.com/oorabona/db-semantic-planner/blob/main/docs/adr/0008-convergence-program.md)
 records the decision.
+
+### What a check costs
+
+PostgreSQL itself renders the CHECKs, the defaults and the predicates of partial indexes on columns
+before they are compared. The expressions of all tables are sent together, so on an up-to-date schema
+the number of queries of this comparison depends on the kinds of expressions the schema holds, not on
+the number of tables. Planning an apply and comparing with `dbsp verify` work the same way.
+
+A check also groups what it reads of the ledger and of the catalogue for all tables, indexes and
+sequences. For the same kinds of objects, its number of queries does not depend on the number of
+tables when all of this holds:
+
+- the schema matches the model, and every object has its ledger record;
+- PostgreSQL accepts every expression and every common read;
+- the role may create temporary tables;
+- the program has no [application steps](#application-steps), which send queries of their own.
+
+It was 70 to 81 on the schemas we measured, with foreign keys, CHECKs, defaults, indexes and
+sequences. An automated test keeps it at 85 or less on such schemas. An apply reads the ledger one
+object at a time, about eight queries per table, because it decides on what it reads at that moment.
+
+A call sends more queries when:
+
+- **PostgreSQL refuses an expression.** Each check then sends four or five more queries per table for
+  each of the two rounds of expressions, and compares the table with the refused expression one
+  expression at a time. For a CHECK, the warning `Could not canonicalize …` names the table and the
+  constraint to correct. For a default or an index predicate of the model, the comparison fails. The
+  message does not name the expression: read the `table` and `column` fields of the error for a
+  default, and its `rejectedPredicates` field for a predicate. `dbsp verify` prints the message only.
+  When PostgreSQL accepts an expression but refuses to read its own text a second time, the
+  comparison goes on and can report a difference.
+- **The role may not create temporary tables.** No expressions are sent together, and the warnings and
+  refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
+  when the database has a partial index on columns and the model declares none.
+- **PostgreSQL refuses a common read that decides whether objects are managed**, for example because a
+  privilege is missing. The check then reads those objects one at a time, as an apply does. It does
+  not for the proof that `requireAdoptionController` asks for, which reports the refusal, nor after a
+  timeout or a cancellation, which stops the check.
+- **There is work to do.** Differences have queries of their own. So do some objects without a ledger
+  record, such as an index: each check proves them again until an apply records them.
+
+The time of a call has two parts, which dbsp does not report apart: its own work, and the work of
+your [application steps](#application-steps). To see them, time the whole call, and add up the time
+spent inside each `inspect` and `apply` you wrote; the rest is dbsp. That rest includes what dbsp
+does for the steps: a few queries for each one, and about 19 queries for each table whose CHECKs an
+`assert` [owns](#owned-surfaces), because it reads these CHECKs one table at a time.
+
+If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
+fails at once. When the expressions were sent together, the error says how many expression texts were
+to be read, not which one was running.
+
+An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `search_path` and
+`standard_conforming_strings` are put back after each statement on a temporary table. A trigger that
+changes another setting can change what is compared. When expressions are sent together, a trigger that
+reads the text of the running query, with `current_query()` for example, sees many statements at once,
+and the temporary tables and views are not created in the same order as one expression at a time.
 
 ## Application steps
 
@@ -870,6 +933,13 @@ const result = await migratePg(pool, {
 });
 if (result.kind !== 'no-drift') throw new Error(`expected no-drift, got ${result.kind}`);
 ```
+
+## Going back to version 13.2.0
+
+Version 13.2.0 of `@dbsp/adapter-pgsql` can check, migrate and adopt on a database that the next major
+version has used, with a model written for 13.2.0. Finish any interrupted migration or stored plan
+first. Version 13.2.0 does not see the attributes of foreign keys that it cannot declare, such as
+`MATCH FULL`: it reports no drift on them.
 
 ## External indexes
 

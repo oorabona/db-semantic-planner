@@ -34,7 +34,7 @@ import {
 	TABLE_META,
 	type TableRef,
 } from './table-ref.js';
-import { createColumnRef } from './table-ref-factory.js';
+import { columnName, createColumnRef } from './table-ref-factory.js';
 import { createMockAdapter } from './test-utils.js';
 
 describe('declared relations on table maps', () => {
@@ -1054,5 +1054,67 @@ describe('Symbols', () => {
 		// Access using imported symbols (simulates cross-module access)
 		expect(obj[TABLE_META]).toBe('test');
 		expect(obj[BRAND]).toBe('TableRef');
+	});
+});
+
+describe('columnName()', () => {
+	const db = schema({
+		departments: { id: { type: 'integer', primaryKey: true } },
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			departmentId: ref('departments', {
+				as: 'department',
+				inverse: 'employees',
+			}),
+		},
+		audits: {
+			id: { type: 'integer', primaryKey: true },
+			indexes: 'integer',
+		},
+	});
+	const orm = createOrm({ schema: db, adapter: createMockAdapter() });
+
+	it('returns a declared column, one named like a table helper included', () => {
+		const { employees, audits } = orm.tables;
+		const id = columnName(employees, 'id');
+		expect(id).toBe('id');
+		expectTypeOf(id).toEqualTypeOf<'id' | 'departmentId'>();
+		const indexes = columnName(audits, 'indexes');
+		expect(indexes).toBe('indexes');
+		expectTypeOf(indexes).toEqualTypeOf<'id' | 'indexes'>();
+	});
+
+	it('gives the same answer from every map of the tables', () => {
+		for (const { employees } of [
+			db.tables,
+			orm.tables,
+			orm.withSchema('archive').tables,
+		]) {
+			expect(columnName(employees, 'departmentId')).toBe('departmentId');
+			expect(() => columnName(employees, 'nope')).toThrow(
+				"Table 'employees' has no column 'nope'.",
+			);
+		}
+	});
+
+	it.each(['nope', 'department', 'constructor', '*', 'truncate', ''])(
+		'refuses %j',
+		(name) => {
+			expect(() => columnName(orm.tables.employees, name)).toThrow(
+				`Table 'employees' has no column '${name}'.`,
+			);
+		},
+	);
+
+	it('shows a control character escaped, on one line', () => {
+		expect(() => columnName(orm.tables.employees, 'a\nb')).toThrow(
+			/^Table 'employees' has no column 'a\\nb'\.$/,
+		);
+	});
+
+	it('refuses a first argument that is not a table', () => {
+		expect(() => columnName({} as never, 'id')).toThrow(
+			/the first argument is a table reference/,
+		);
 	});
 });

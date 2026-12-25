@@ -33,6 +33,7 @@ import {
 import { createOrm } from '../orm.js';
 import { rangeContainedBy, rangeContains, rangeOverlaps } from '../range.js';
 import { schema } from '../schema.js';
+import { columnName } from '../table-ref-factory.js';
 import { whereExpression } from '../test-compat/issue-442.js';
 
 const db = schema({
@@ -644,7 +645,7 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 				torm
 					.select('t')
 					.columns(['id'])
-					.where(rangeOverlaps(column, RV))
+					.where(rangeOverlaps(columnName(torm.tables.t, column), RV))
 					.dump(),
 			);
 		const expected = (column: string, ctor: string) => [
@@ -833,7 +834,7 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 	});
 
 	it('RF5b range bound builder: a select builder is a scalar subquery (ADR 0011 delivery 5)', () => {
-		const sqlOf = (where: ReturnType<typeof rangeOverlaps>) => {
+		const sqlOf = (where: Parameters<ReturnType<typeof q>['where']>[0]) => {
 			const d = q().where(where).dump();
 			return [d.sql, d.params];
 		};
@@ -945,7 +946,11 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
 		});
 		const compile = (column: string) => () =>
-			torm.select('t').columns(['id']).where(rangeOverlaps(column, RV)).dump();
+			torm
+				.select('t')
+				.columns(['id'])
+				.where(rangeOverlaps(columnName(torm.tables.t, column), RV))
+				.dump();
 		expect(compile('multi')).toThrow(
 			msg('multi', "is declared 'int4multirange'"),
 		);
@@ -1072,7 +1077,11 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
 		});
 		const compile = (column: string) => () =>
-			torm.select('t').columns(['id']).where(rangeOverlaps(column, RV)).dump();
+			torm
+				.select('t')
+				.columns(['id'])
+				.where(rangeOverlaps(columnName(torm.tables.t, column), RV))
+				.dump();
 		expect(compile('catalogInt')).toThrow(
 			msg('catalogInt', "is declared 'pg_catalog.int4'"),
 		);

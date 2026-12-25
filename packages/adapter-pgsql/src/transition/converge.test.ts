@@ -111,9 +111,8 @@ vi.mock('../ddl/migration-sql.js', async (importOriginal) => ({
 	generateMigrationSQL: (...args: unknown[]) => forward(mocks.generate, args),
 }));
 
-vi.mock('../ddl/live-diff.js', async (importOriginal) => ({
-	...(await importOriginal<typeof import('../ddl/live-diff.js')>()),
-	comparePgDeclaredAdoptionSchema: async (...args: unknown[]) => {
+vi.mock('../ddl/live-diff.js', async (importOriginal) => {
+	const compare = async (...args: unknown[]) => {
 		const input = args[0] as {
 			readonly model: ModelIR;
 			readonly schema: string;
@@ -203,8 +202,14 @@ vi.mock('../ddl/live-diff.js', async (importOriginal) => ({
 				);
 			}),
 		};
-	},
-}));
+	};
+	return {
+		...(await importOriginal<typeof import('../ddl/live-diff.js')>()),
+		comparePgDeclaredAdoptionSchema: compare,
+		planPgDeclaredAdoptionSchema: compare,
+	};
+});
+
 vi.mock('../pgsql-adapter.js', () => ({
 	createPgAdapter: () => mocks.adapter,
 }));
@@ -220,11 +225,13 @@ vi.mock('./generated-ddl-settings.js', async (importOriginal) => ({
 vi.mock('./generator-execution.js', () => ({
 	executeGeneratorPlan: (...args: unknown[]) => forward(mocks.execute, args),
 }));
-vi.mock('./catalogue-identity.js', () => ({
+vi.mock('./catalogue-identity.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./catalogue-identity.js')>()),
 	readPgCatalogueIdentity: (...args: unknown[]) =>
 		forward(mocks.identity, args),
 }));
-vi.mock('./chain-reader.js', () => ({
+vi.mock('./chain-reader.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./chain-reader.js')>()),
 	pgLedgerEventTable: () => '"ledger"."dbsp_ledger_event"',
 	readPgLedgerAddressChain: (...args: unknown[]) => forward(mocks.chain, args),
 }));

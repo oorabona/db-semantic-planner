@@ -142,7 +142,7 @@ export {
 	type SqlRawExpression,
 	some,
 	sql,
-	WindowBuilder,
+	type WindowBuilder,
 	wAvg,
 	wCount,
 	wMax,
@@ -309,9 +309,6 @@ export {
 	type ColumnJsReadType,
 	// E17: Default filters (soft delete)
 	type DefaultFilters,
-	type GetSchemaFromDbOptions,
-	// ARCH-006: Database introspection → Schema
-	getSchemaFromDb,
 	// Type inference helpers (ARCH-006)
 	type InferColumn,
 	type InferColumnNonNull,
@@ -342,6 +339,11 @@ export {
 	schemaToModelIR,
 	type TableDef,
 } from './schema.js';
+// ARCH-006: Database introspection → Schema
+export {
+	type GetSchemaFromDbOptions,
+	getSchemaFromDb,
+} from './schema-from-db.js';
 // DX-040-SURFACE: InferTables utility type for typed table refs
 export type { InferTables } from './schema-tables-types.js';
 // Set Operation Builder (UNION / INTERSECT / EXCEPT)
@@ -403,10 +405,12 @@ export {
 	type RelationType,
 	type TableRef,
 } from './table-ref.js';
+export { columnName } from './table-ref-factory.js';
 // Types
 export type {
 	AggregateOptions,
 	AliasedExprColumn,
+	AnyQueryBuilder,
 	ColumnSpec,
 	// Pagination (DX-028)
 	CursorPaginatedResult,

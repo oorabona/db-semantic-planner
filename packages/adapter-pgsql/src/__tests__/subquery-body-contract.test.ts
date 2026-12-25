@@ -775,7 +775,7 @@ it.each([
 it('still refuses a projected subquery() body of EXISTS and an unprojected one elsewhere (#1734)', () => {
 	for (const body of [
 		staff().select('id'),
-		staff().select(fn('lower', 'title')),
+		staff().select(fn('lower', 'employees.id')),
 		staff().count(),
 	])
 		for (const predicate of [existsSubquery, notExistsSubquery]) {

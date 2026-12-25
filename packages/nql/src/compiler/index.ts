@@ -538,6 +538,7 @@ export class NqlCompiler {
 		this.ctx = {
 			currentFromTable: undefined,
 			currentRelationTarget: undefined,
+			quantifiers: undefined,
 			currentHavingAliases: undefined,
 			pseudoColumnKeywords,
 			recursiveKeywords,

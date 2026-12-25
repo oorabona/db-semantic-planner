@@ -6,6 +6,18 @@ import {
 	issueValue,
 	SQL_RAW_MARKER,
 } from '@dbsp/types/internal';
+import type {
+	Bare,
+	BareOf,
+	BodyOf,
+	LeafBare,
+	LeafQualified,
+	OuterOf,
+	Qualified,
+	QualifiedOf,
+	SameUses,
+	Uses,
+} from './column-names.js';
 /**
  * @module filters
  * Drizzle-like filter helpers for ergonomic WHERE clause building.
@@ -130,9 +142,11 @@ export interface DistinctField {
  * orm.select('orders').sum(distinct('amount'), 'unique_total').execute();
  * ```
  */
-export function distinct(
-	field: string | ColumnRef<string, string, unknown>,
-): DistinctField {
+export function distinct<
+	const F extends string | ColumnRef<string, string, unknown>,
+>(
+	field: F,
+): DistinctField & Uses<NoInfer<LeafBare<F>>, NoInfer<LeafQualified<F>>> {
 	return {
 		field: coerceColumnName(field, 'distinct', 'aggregate field'),
 		distinct: true,
@@ -184,13 +198,63 @@ type ListedValue<V, TSql> = [JsonValue[]] extends [TSql]
 	? ComparableValue<V, TSql>
 	: Exclude<ComparableValue<V, TSql>, readonly unknown[]>;
 
+/** @internal */
+export interface NamedComparison<
+	C extends string,
+	Q = never,
+	O = never,
+	B = never,
+> extends WhereComparisonIntent,
+		Uses<C, Q, O, B> {}
+/** @internal */
+export interface NamedAnd<C extends string, Q = never, O = never, B = never>
+	extends WhereAndIntent,
+		Uses<C, Q, O, B> {}
+/** @internal */
+export interface NamedOr<C extends string, Q = never, O = never, B = never>
+	extends WhereOrIntent,
+		Uses<C, Q, O, B> {}
+
 type ComparisonFilter = {
+	<const C extends string, V>(
+		field: C,
+		value: V,
+	): NamedComparison<
+		NoInfer<Bare<C> | BareOf<V>>,
+		NoInfer<Qualified<C> | QualifiedOf<V>>,
+		NoInfer<OuterOf<V>>,
+		NoInfer<BodyOf<V>>
+	>;
+	<
+		T extends string,
+		C extends string,
+		V,
+		TSql,
+		const R extends ComparableValue<V, TSql> | ValueExpression,
+	>(
+		field: ColumnRef<T, C, V, TSql>,
+		value: R,
+	): NamedComparison<
+		NoInfer<BareOf<R>>,
+		NoInfer<QualifiedOf<R>>,
+		NoInfer<OuterOf<R>>,
+		NoInfer<BodyOf<R>>
+	>;
+	/** With the four types written in the call, which leaves `value` unchecked until the SQL is built. */
 	<T extends string, C extends string, V, TSql>(
 		field: ColumnRef<T, C, V, TSql>,
 		value: ComparableValue<V, TSql> | ValueExpression,
-	): WhereComparisonIntent;
-	(field: string, value: unknown): WhereComparisonIntent;
-	(field: ExpressionLeftOperand, value: unknown): WhereExpressionIntent;
+	): NamedComparison<never>;
+	<const L extends ExpressionLeftOperand, const V>(
+		field: L,
+		value: V,
+	): WhereExpressionIntent &
+		Uses<
+			NoInfer<LeafBare<L> | BareOf<V>>,
+			NoInfer<LeafQualified<L> | QualifiedOf<V>>,
+			NoInfer<OuterOf<L> | OuterOf<V>>,
+			NoInfer<BodyOf<L> | BodyOf<V>>
+		>;
 };
 
 function createComparisonFilter(
@@ -305,11 +369,11 @@ export function like<T extends string, C extends string>(
 	pattern: string,
 	options?: boolean | { caseInsensitive?: boolean; escape?: string },
 ): WhereLikeIntent;
-export function like(
-	field: string,
+export function like<const C extends string>(
+	field: C,
 	pattern: string,
 	options?: boolean | { caseInsensitive?: boolean; escape?: string },
-): WhereLikeIntent;
+): WhereLikeIntent & Uses<NoInfer<Bare<C>>, NoInfer<Qualified<C>>>;
 export function like(
 	field: ColumnRef<string, string, string> | string,
 	pattern: string,
@@ -348,10 +412,10 @@ export function inArray<T extends string, C extends string, V, TSql>(
 	field: ColumnRef<T, C, V, TSql>,
 	values: readonly ListedValue<V, TSql>[],
 ): WhereInIntent;
-export function inArray(
-	field: string,
+export function inArray<const C extends string>(
+	field: C,
 	values: readonly unknown[],
-): WhereInIntent;
+): WhereInIntent & Uses<NoInfer<Bare<C>>, NoInfer<Qualified<C>>>;
 export function inArray(
 	field: ColumnRef<string, string, unknown> | string,
 	values: readonly unknown[],
@@ -376,9 +440,9 @@ export function inArray(
  * filters) or a `SubqueryExpression`.
  */
 export type SubqueryArgument =
-	| QueryBuilder<unknown>
-	| SubqueryBuilder
-	| SubqueryExpression;
+	| QueryBuilder<unknown, any, any>
+	| SubqueryBuilder<any, any, any>
+	| SubqueryExpression<any, any>;
 
 function subqueryBody(query: unknown, helper: string): QueryIntent {
 	const projected = helper === 'inSubquery';
@@ -416,10 +480,19 @@ function subqueryBody(query: unknown, helper: string): QueryIntent {
  * )).all()
  * // SQL: SELECT * FROM users WHERE id = ANY(SELECT user_id FROM posts)
  */
-export function inSubquery(
-	field: ColumnRef<string, string, unknown> | string,
-	query: SubqueryArgument,
-): WhereInIntent {
+export function inSubquery<
+	const C extends ColumnRef<string, string, unknown> | string,
+	Q extends SubqueryArgument,
+>(
+	field: C,
+	query: Q,
+): WhereInIntent &
+	Uses<
+		NoInfer<LeafBare<C>>,
+		NoInfer<LeafQualified<C> | QualifiedOf<Q>>,
+		never,
+		NoInfer<BodyOf<Q>>
+	> {
 	return scoped(
 		{
 			kind: 'in',
@@ -439,10 +512,18 @@ export function inSubquery(
  * orm.select('symbols').where(any('id', [1, 2, 3])).all()
  * // SQL: SELECT * FROM "symbols" WHERE "id" = ANY($1)
  */
+export function any<const C extends string>(
+	field: C,
+	values: readonly unknown[],
+): WhereAnyIntent & Uses<NoInfer<Bare<C>>, NoInfer<Qualified<C>>>;
+export function any(
+	field: ColumnRef<string, string, unknown>,
+	values: readonly unknown[],
+): WhereAnyIntent;
 export function any(
 	field: ColumnRef<string, string, unknown> | string,
 	values: readonly unknown[],
-): WhereAnyIntent {
+): any {
 	return scoped(
 		{
 			kind: 'any',
@@ -469,7 +550,9 @@ export function any(
 export function isNull<T extends string, C extends string, V>(
 	field: ColumnRef<T, C, V>,
 ): WhereNullIntent;
-export function isNull(field: string): WhereNullIntent;
+export function isNull<const C extends string>(
+	field: C,
+): WhereNullIntent & Uses<NoInfer<Bare<C>>, NoInfer<Qualified<C>>>;
 export function isNull(
 	field: ColumnRef<string, string, unknown> | string,
 ): WhereNullIntent {
@@ -493,7 +576,9 @@ export function isNull(
 export function isNotNull<T extends string, C extends string, V>(
 	field: ColumnRef<T, C, V>,
 ): WhereNullIntent;
-export function isNotNull(field: string): WhereNullIntent;
+export function isNotNull<const C extends string>(
+	field: C,
+): WhereNullIntent & Uses<NoInfer<Bare<C>>, NoInfer<Qualified<C>>>;
 export function isNotNull(
 	field: ColumnRef<string, string, unknown> | string,
 ): WhereNullIntent {
@@ -543,7 +628,23 @@ function logicalConditions(
  * @example and(eq('a', 1), gt('b', 2)) → a = 1 AND b > 2
  * @example and([eq('a', 1), gt('b', 2)]) → a = 1 AND b > 2
  */
-export function and(...conditions: LogicalConditions): WhereAndIntent {
+export function and<T extends readonly LogicalCondition[]>(
+	...conditions: T
+): NamedAnd<
+	NoInfer<BareOf<T[number]>>,
+	NoInfer<QualifiedOf<T[number]>>,
+	NoInfer<OuterOf<T[number]>>,
+	NoInfer<BodyOf<T[number]>>
+>;
+export function and<T extends LogicalCondition>(
+	conditions: readonly T[],
+): NamedAnd<
+	NoInfer<BareOf<T>>,
+	NoInfer<QualifiedOf<T>>,
+	NoInfer<OuterOf<T>>,
+	NoInfer<BodyOf<T>>
+>;
+export function and(...conditions: any[]): any {
 	return { kind: 'and', conditions: logicalConditions(conditions, 'and') };
 }
 
@@ -555,7 +656,23 @@ export function and(...conditions: LogicalConditions): WhereAndIntent {
  * @example or(eq('status', 'active'), eq('status', 'pending'))
  * @example or([eq('status', 'active'), eq('status', 'pending')])
  */
-export function or(...conditions: LogicalConditions): WhereOrIntent {
+export function or<T extends readonly LogicalCondition[]>(
+	...conditions: T
+): NamedOr<
+	NoInfer<BareOf<T[number]>>,
+	NoInfer<QualifiedOf<T[number]>>,
+	NoInfer<OuterOf<T[number]>>,
+	NoInfer<BodyOf<T[number]>>
+>;
+export function or<T extends LogicalCondition>(
+	conditions: readonly T[],
+): NamedOr<
+	NoInfer<BareOf<T>>,
+	NoInfer<QualifiedOf<T>>,
+	NoInfer<OuterOf<T>>,
+	NoInfer<BodyOf<T>>
+>;
+export function or(...conditions: any[]): any {
 	return { kind: 'or', conditions: logicalConditions(conditions, 'or') };
 }
 
@@ -564,7 +681,9 @@ export function or(...conditions: LogicalConditions): WhereOrIntent {
  *
  * @example not(eq('deleted', true)) → NOT (deleted = true)
  */
-export function not(condition: LogicalCondition): WhereNotIntent {
+export function not<const T extends LogicalCondition>(
+	condition: T,
+): WhereNotIntent & SameUses<T> {
 	return { kind: 'not', condition: explicitWhereCondition(condition, 'not') };
 }
 
@@ -670,9 +789,10 @@ export function notExists(
  * // EXISTS with a full query builder — polymorphic table, no FK to source
  * existsSubquery(orm.select('sessions').where(and(eq('status', 'active'), gt('expiresAt', new Date()))))
  */
-export function existsSubquery(
-	sq: SubqueryArgument,
-): WhereExistsSubqueryIntent {
+export function existsSubquery<Q extends SubqueryArgument>(
+	sq: Q,
+): WhereExistsSubqueryIntent &
+	Uses<never, NoInfer<QualifiedOf<Q>>, never, NoInfer<BodyOf<Q>>> {
 	return {
 		kind: 'existsSubquery',
 		subquery: subqueryBody(sq, 'existsSubquery'),
@@ -709,9 +829,10 @@ export function existsSubquery(
  *   orm.select('bans').where(eq('userId', outerRef('id')))
  * ))
  */
-export function notExistsSubquery(
-	sq: SubqueryArgument,
-): WhereNotExistsSubqueryIntent {
+export function notExistsSubquery<Q extends SubqueryArgument>(
+	sq: Q,
+): WhereNotExistsSubqueryIntent &
+	Uses<never, NoInfer<QualifiedOf<Q>>, never, NoInfer<BodyOf<Q>>> {
 	return {
 		kind: 'notExistsSubquery',
 		subquery: subqueryBody(sq, 'notExistsSubquery'),
@@ -957,10 +1078,13 @@ export function some<Relation extends ToManyRelationRef>(
  *   ])
  * ```
  */
-export function coalesce<const TAlias extends string>(
-	fields: readonly string[],
+export function coalesce<
+	const TAlias extends string,
+	const C extends string = string,
+>(
+	fields: readonly C[],
 	as: TAlias,
-): AliasedExprColumn<TAlias> {
+): AliasedExprColumn<TAlias> & Uses<NoInfer<C>> {
 	if (fields.length === 0) {
 		throw new Error('coalesce() requires at least one field');
 	}
@@ -978,7 +1102,7 @@ export function coalesce<const TAlias extends string>(
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	) as unknown as AliasedExprColumn<TAlias>;
+	) as never;
 }
 
 /**
@@ -1040,7 +1164,7 @@ export function raw<const TAlias extends string>(
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	) as unknown as AliasedExprColumn<TAlias>;
+	) as never;
 }
 
 /**
@@ -1067,10 +1191,10 @@ export function raw<const TAlias extends string>(
  * ])
  * ```
  */
-export function col<const TAlias extends string>(
-	column: string,
-	alias: TAlias,
-): AliasedExprColumn<TAlias> {
+export function col<
+	const TAlias extends string,
+	const C extends string = string,
+>(column: C, alias: TAlias): AliasedExprColumn<TAlias> & Uses<NoInfer<C>> {
 	// FIND-008: Validate column name and alias as SQL identifiers (same strictness as coalesce)
 	validateIdentifier(column, 'column');
 	validateIdentifier(alias, 'column');
@@ -1080,7 +1204,7 @@ export function col<const TAlias extends string>(
 		},
 		EXPRESSION_BRAND,
 		true as const,
-	) as unknown as AliasedExprColumn<TAlias>;
+	) as never;
 }
 
 /**
@@ -1226,7 +1350,7 @@ export {
 	lead,
 	rank,
 	rowNumber,
-	WindowBuilder,
+	type WindowBuilder,
 	wAvg,
 	wCount,
 	wMax,

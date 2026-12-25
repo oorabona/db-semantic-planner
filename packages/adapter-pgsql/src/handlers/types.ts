@@ -17,11 +17,13 @@ import type {
 	ParamIntent,
 } from '@dbsp/types';
 import type { JsonAggOrderByEntry } from '@dbsp/types/internal';
+import { unknownColumnMessage } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import type { FkColumnDerivation } from '../assert-field.js';
 import { sqlColumnRef, sqlColumnRefStar } from '../ast-helpers.js';
 import {
 	type BindingNameRegistry,
+	localColumnSource,
 	type QueryScope,
 	type RelationBinding,
 	rangeFor,
@@ -289,7 +291,7 @@ export function expressionColumnIdentifier(
 	if (output === undefined) {
 		if (binding.openOutputs) return queryLocal(column);
 		throw new MissingColumnError(
-			`Local relation '${binding.qualifier}' does not project expression column '${column}'.`,
+			unknownColumnMessage(localColumnSource(binding), column),
 		);
 	}
 	return output.outputKey;

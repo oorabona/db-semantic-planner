@@ -365,12 +365,13 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const adapter = await createPgsqlAdapterForSchema(SCHEMA);
 			const schema = await getSchemaFromDb(adapter, { schema: SCHEMA });
 
-			// authors table has: id (serial → number), name (varchar → string), bio (text), email (varchar)
-			// Note: Introspection maps to JS runtime types, so 'serial/integer' → 'number'
 			const authors = schema.definition.authors;
-			expect(authors).toBeDefined();
-			expect(authors!.id).toBe('number');
-			expect(authors!.name).toBe('string');
+			expect(authors!.id).toEqual({
+				type: 'integer',
+				primaryKey: true,
+				autoIncrement: true,
+			});
+			expect(authors!.name).toBe('text');
 		});
 
 		it('converts foreign keys to ref definitions', async () => {
@@ -381,8 +382,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const posts = schema.definition.posts;
 			expect(posts).toBeDefined();
 
-			// author_id should be a ref definition (using actual DB column name)
-			const authorIdDef = posts!.author_id;
+			const authorIdDef = posts!.authorId;
 			expect(authorIdDef !== undefined && isRef(authorIdDef)).toBe(true);
 			expect(authorIdDef).toMatchObject({
 				target: 'authors',
@@ -654,9 +654,9 @@ describe('Auto-Introspection (ARCH-006)', () => {
 
 			// The one relation left reads another foreign key than teams.assets did.
 			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
-			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
+			const model = await adapter.introspect({ schema: NAMES_SCHEMA });
 			await expect(
-				createOrm({ schema, adapter }).select('teams').include('assets').all(),
+				createOrm({ model, adapter }).select('teams').include('assets').all(),
 			).rejects.toThrow(
 				"'assets' is not a relation of table 'teams'. Its only relation is 'keeper_id_assets_id' (assets.keeper_id).",
 			);
@@ -742,8 +742,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			});
 
 			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
-			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
-			const orm = createOrm({ schema, adapter });
+			const orm = createOrm({
+				model: await adapter.introspect({ schema: NAMES_SCHEMA }),
+				adapter,
+			});
 			const byId = { tenant_id: 1, id: 2, alt: 5 };
 			const byAlt = { tenant_id: 1, id: 3, alt: 2 };
 			const swapped = { tenant_id: 2, id: 1, alt: 7 };
@@ -967,8 +969,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				expect(await read()).toEqual({ relations: after, warnings: [] });
 
 				const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
-				const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
-				const orm = createOrm({ schema, adapter });
+				const orm = createOrm({
+					model: await adapter.introspect({ schema: NAMES_SCHEMA }),
+					adapter,
+				});
 				for (const [address, message] of Object.entries(refused)) {
 					const [table = '', name = ''] = address.split('.');
 					await expect(
@@ -991,8 +995,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				INSERT INTO notes VALUES (20, 1);
 			`);
 			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
-			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
-			const orm = createOrm({ schema, adapter });
+			const orm = createOrm({
+				model: await adapter.introspect({ schema: NAMES_SCHEMA }),
+				adapter,
+			});
 			const byId = { code: 2, id: 1 };
 			const byCode = { code: 1, id: 2 };
 			const post = { id: 10, writer_id: 1 };
@@ -1054,8 +1060,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const adapter = createPgAdapter(await getTestPool(), {
 				schemaName: NAMES_SCHEMA,
 			});
-			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
-			const orm = createOrm({ schema, adapter });
+			const orm = createOrm({
+				model: await adapter.introspect({ schema: NAMES_SCHEMA }),
+				adapter,
+			});
 			/** What each proposed name reads for one row of the table. */
 			async function proposed(table: string, name: string, id: number) {
 				const query = orm.select(table).where(eq('id', id));
@@ -1120,7 +1128,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
 			const connect = async () =>
 				createOrm({
-					schema: await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA }),
+					model: await adapter.introspect({ schema: NAMES_SCHEMA }),
 					adapter,
 				});
 			const written = [
