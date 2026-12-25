@@ -5,7 +5,10 @@
  * Used by `dbsp introspect` to create dbsp.schema.ts from a database.
  */
 
-import { getNamingPluginForDbCasing } from '@dbsp/adapter-pgsql';
+import {
+	escapeDiagnosticText,
+	getNamingPluginForDbCasing,
+} from '@dbsp/adapter-pgsql';
 import {
 	assertPgExportedForeignKeyNames,
 	pgSchemaTranslationAnswers,
@@ -42,8 +45,8 @@ export interface SchemaCodegenOptions {
 	readonly schemaName?: string;
 	/**
 	 * Database column casing convention.
-	 * When set to 'snake_case', column names are converted to camelCase
-	 * and a `dbCasing: 'snake_case'` comment is added to the generated code.
+	 * When set to 'snake_case', column names are converted to camelCase.
+	 * The generated code exports it as `dbCasing`, for the commands that load the file.
 	 * @default 'preserve'
 	 */
 	readonly dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
@@ -186,14 +189,35 @@ function emitRef({ target, options }: RefDefinition): string {
 		: `ref(${singleQuoteEscape(target)}, ${emitObject(options)})`;
 }
 
+/** One warning on one printable line, for the terminal and for a comment. */
+export function warningLine(warning: string): string {
+	return escapeDiagnosticText(warning);
+}
+
+const RELATION_COMMENTS = {
+	view: 'This is a view in the database.',
+	foreignTable: 'This is a foreign table in the database.',
+} as const;
+
+function relationComment(table: TableIR, { unsaid }: TranslatedSchema): string {
+	const fact = unsaid.find(
+		({ kind, relation }) =>
+			relation === table.name && (kind === 'view' || kind === 'foreignTable'),
+	);
+	return fact === undefined
+		? ''
+		: `\t// ${RELATION_COMMENTS[fact.kind as keyof typeof RELATION_COMMENTS]} \`dbsp generate ddl\` creates an ordinary table.\n`;
+}
+
 function emitTable(
 	table: TableIR,
-	{ definition }: TranslatedSchema,
+	translated: TranslatedSchema,
 	casing: DbCasing,
 	dbTypeComments: boolean,
 ): string {
 	const tableName = schemaName(table.name, casing);
-	const columns = definition[tableName] ?? {};
+	const columns = translated.definition[tableName] ?? {};
+	const comment = relationComment(table, translated);
 	const lines = table.columns.map(({ name, originalDbType }) => {
 		const columnName = schemaName(name, casing);
 		const column = columns[columnName];
@@ -205,15 +229,15 @@ function emitTable(
 				: isRef(column)
 					? emitRef(column)
 					: emitObject(column);
-		const comment =
+		const typeComment =
 			dbTypeComments && originalDbType
 				? ` /* from: ${blockCommentText(originalDbType)} */`
 				: '';
-		return `\t\t${quoteKey(columnName)}: ${code}${comment}`;
+		return `\t\t${quoteKey(columnName)}: ${code}${typeComment}`;
 	});
 	return lines.length === 0
-		? `\t${quoteKey(tableName)}: {}`
-		: `\t${quoteKey(tableName)}: {\n${lines.join(',\n')},\n\t}`;
+		? `${comment}\t${quoteKey(tableName)}: {}`
+		: `${comment}\t${quoteKey(tableName)}: {\n${lines.join(',\n')},\n\t}`;
 }
 
 function emitTableConstraints(
@@ -340,9 +364,12 @@ export function generateSchemaFileWithDiagnostics(
 		databaseName,
 	);
 	const warnings = [
-		...introspectionWarnings(model),
-		...translated.notExpressed.map(notExpressedMessage),
-		...casingWarnings,
+		...new Set([
+			...introspectionWarnings(model),
+			...translated.notExpressed.map(notExpressedMessage),
+			...casingWarnings,
+			...translated.unsaid.map(({ text }) => text),
+		]),
 	];
 	for (const warning of warnings) {
 		options.onWarning?.(warning);
@@ -361,7 +388,19 @@ export function generateSchemaFileWithDiagnostics(
 		lines.push(` * Generated: ${options.introspectedAt.toISOString()}`);
 	}
 	lines.push(' *');
-	lines.push(' * Review before using in production.');
+	lines.push(
+		' * This file is a starting point to complete. `dbsp verify` can report what it',
+	);
+	lines.push(
+		' * does not declare, and `dbsp apply` can change or remove it: run `dbsp verify`',
+	);
+	lines.push(' * before `dbsp apply`.');
+	if (warnings.length > 0) {
+		lines.push(' *');
+		lines.push(' * Warnings of the export:');
+		for (const warning of warnings)
+			lines.push(` * - ${warningLine(warning).replaceAll('*/', '*\\/')}`);
+	}
 	lines.push(' */');
 	lines.push('');
 
@@ -440,9 +479,11 @@ export function generateSchemaFileWithDiagnostics(
 		lines.push(' * });');
 		lines.push(' * ```');
 		lines.push(' */');
-		lines.push(`export const dbCasing = '${options.dbCasing}' as const;`);
-		lines.push('');
 	}
+	// Without it, `generate ddl` takes snake_case and the other commands preserve.
+	// No `as const`: the file can be JavaScript.
+	lines.push(`export const dbCasing = '${casing}';`);
+	lines.push('');
 
 	return {
 		code: lines.join('\n'),
