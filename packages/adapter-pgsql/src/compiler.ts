@@ -3836,10 +3836,22 @@ export class PlanCompiler {
 				columns = typeof key === 'string' ? [key] : key;
 			} else continue;
 			for (const column of columns) {
-				const read = this.compileFieldRef(column, plan.rootTable);
-				if (groupBy.some((group) => sameColumn(group, read))) continue;
+				// The correlation reads this exact column of the binding's range.
+				const grouped = groupBy.some((group) => {
+					const address = columnAddress(group);
+					return (
+						address.length === 2 &&
+						address[0] === plan.rootTable &&
+						address[1] === column
+					);
+				});
+				if (grouped) continue;
+				// A group by reads a dot as a path, so a dotted name needs a new one.
+				const advice = column.includes('.')
+					? 'Bind it under a name without a dot, and add that name to the group by.'
+					: `Add ${/^[A-Za-z_][A-Za-z0-9_]*$/.test(column) ? column : `"${column.replaceAll('"', '""')}"`} to the group by.`;
 				throw new Error(
-					`'${relation}' of the binding '${plan.rootTable}' is read by '${column}', which is not in the group by. Add ${column} to the group by.`,
+					`'${relation}' of the binding '${plan.rootTable}' is read by '${column}', which is not in the group by. ${advice}`,
 				);
 			}
 		}
