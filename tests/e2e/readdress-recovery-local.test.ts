@@ -1042,11 +1042,18 @@ describe('dbsp apply with a declared re-address (#1793)', {
 
 	/** `dbsp apply --yes --format json` on a schema file holding `body`: the document it prints and its exit code. */
 	async function apply(schema: string, body: string) {
+		const { lines, exitCode } = await run(schema, body, 'json');
+		expect(lines).toHaveLength(1);
+		return { document: JSON.parse(lines[0]!), exitCode };
+	}
+
+	/** `dbsp apply --yes --format <format>` on a schema file holding `body`: the lines it prints and its exit code. */
+	async function run(schema: string, body: string, format: 'json' | 'text') {
 		const path = `${process.cwd()}/.readdress1793-${randomUUID()}.mjs`;
 		files.push(path);
 		await writeFile(
 			path,
-			`import { schema } from '@dbsp/core';\nexport default ${body};\n`,
+			`import { ref, schema } from '@dbsp/core';\nexport default ${body};\n`,
 		);
 		const output = vi.spyOn(console, 'log').mockImplementation(() => undefined);
 		process.exitCode = undefined;
@@ -1060,14 +1067,13 @@ describe('dbsp apply with a declared re-address (#1793)', {
 				schema,
 				'--yes',
 				'--format',
-				'json',
+				format,
 			],
 			{ from: 'user' },
 		);
-		expect(output).toHaveBeenCalledTimes(1);
-		const document = JSON.parse(String(output.mock.calls[0]?.[0]));
+		const lines = output.mock.calls.map((call) => String(call[0]));
 		output.mockRestore();
-		return { document, exitCode: process.exitCode };
+		return { lines, exitCode: process.exitCode };
 	}
 
 	/** The schema's tables with their OIDs, columns, constraints and rows, and its ledger event count. */
@@ -1182,65 +1188,223 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		}
 	});
 
+	const NOTICE =
+		'Only the address of table "staff" was handled; its other differences were not compared: remove the readdress directive and run dbsp apply again.';
+	const other = "other: { id: { type: 'integer', primaryKey: true } }";
 	const refusal = (detail: string) => ({
 		document: { outcome: 'apply-failed', error: detail },
 		exitCode: 29,
 	});
-	const alone =
-		"a re-address changes nothing but the table's address, so apply it alone, then remove the directive and apply the other changes; no re-address manifest was created";
+	const refuses = (change: string, why: string) =>
+		`generator planning refuses ${change}: ${why}; no re-address manifest was created`;
+	const MOVE = 'Re-address table "employees" to "staff"';
+	const DONE = 'Validate completed re-address table "employees" to "staff"';
+
+	it('says on the move and on each replay, as text, that only the address was handled', async () => {
+		const { schema } = await managedEmployees();
+		for (let replay = 0; replay < 2; replay += 1) {
+			const { lines, exitCode } = await run(schema, renamed(), 'text');
+			expect(exitCode).toBe(0);
+			expect(lines.at(-1)).toBe(NOTICE);
+		}
+	});
 
 	it.each([
 		{
-			label: 'a column added',
-			body: renamed(", code: { type: 'integer', nullable: true }"),
-			detail: `generator planning refuses Validate completed re-address table "employees" to "staff": the declaration also changes the table (Add column "code" (integer)); ${alone}`,
-		},
-		{
-			label:
-				'a CHECK constraint added, the columns declared by their PostgreSQL type',
+			label: 'a CHECK constraint added',
 			body: native(
 				", checkConstraints: [{ name: 'staff_area_check', expression: 'area >= 0' }]",
 			),
-			detail: `generator planning refuses Validate completed re-address table "employees" to "staff": the declaration also changes the table (Add CHECK constraint "staff_area_check" CHECK ((area >= 0))); ${alone}`,
 		},
 		{
 			label: 'the primary key moved',
 			body: `schema({ staff: { id: { type: 'integer', nullable: false }, area: { type: 'integer', primaryKey: true } } }, ${directive()})`,
-			detail: `generator planning refuses Validate completed re-address table "employees" to "staff": the declaration also changes the table (Drop primary key (id); Add primary key (area)); ${alone}`,
 		},
 	])(
-		'refuses the directive left over $label, and changes nothing',
+		'answers a directive left over $label with the notice, and changes nothing',
 		async (c) => {
 			const { schema } = await managedEmployees();
-			expect(await apply(schema, renamed())).toMatchObject({
-				document: { outcome: 'completed' },
+			expect((await apply(schema, renamed())).document.outcome).toBe(
+				'completed',
+			);
+			const moved = await state(schema);
+			expect(await apply(schema, c.body)).toMatchObject({
+				document: { outcome: 'completed', notice: NOTICE },
 				exitCode: 0,
 			});
-			const moved = await state(schema);
-			const answer = await apply(schema, c.body);
-			expect(answer).toMatchObject(refusal(c.detail));
 			expect(await state(schema)).toEqual(moved);
 		},
 	);
 
 	it.each([
 		{
-			label: 'a rename that also adds a column',
-			body: renamed(", code: { type: 'integer', nullable: true }"),
-			detail: `generator planning refuses Re-address table "employees" to "staff": the declaration also changes the table (Add column "code" (integer)); ${alone}`,
+			label: 'before the move',
+			first: false,
+			detail: () =>
+				`source employees structural proof failed: generated table employees structural postcondition differs at columns.count: count mismatch (values redacted)`,
+		},
+		{
+			label: 'after the move',
+			first: true,
+			detail: () =>
+				`target staff structural proof failed: generated table staff structural postcondition differs at columns.count: count mismatch (values redacted)`,
+		},
+	])(
+		'refuses a directive over an added column $label, and changes nothing',
+		async (c) => {
+			const { schema } = await managedEmployees();
+			if (c.first)
+				expect((await apply(schema, renamed())).document.outcome).toBe(
+					'completed',
+				);
+			const before = await state(schema);
+			expect(
+				await apply(
+					schema,
+					renamed(", code: { type: 'integer', nullable: true }"),
+				),
+			).toMatchObject({
+				document: {
+					outcome: 'readdress-refused',
+					apply: {
+						outcome: 'readdress-refused',
+						result: { detail: c.detail() },
+					},
+				},
+				exitCode: 61,
+			});
+			expect(await state(schema)).toEqual(before);
+		},
+	);
+
+	it.each([
+		{
+			label: 'a change to another table',
+			body: () => `schema({ staff: ${columns()}, ${other} }, ${directive()})`,
+			detail: () =>
+				refuses(
+					MOVE,
+					`a run that re-addresses a table holds nothing else (Create table "other" with 1 columns); apply the re-address alone, then remove the directive and run the other changes after`,
+				),
 		},
 		{
 			label: 'a directive whose target is another table',
-			body: renamed('', 'people'),
+			body: () => renamed('', 'people'),
 			detail: (schema: string) =>
-				`generator planning refuses the re-address declared on table "staff": its target is "${schema}"."people", not the table it is declared on; no re-address manifest was created`,
+				refuses(
+					MOVE,
+					`its target is "${schema}"."people", not the table "staff" it is declared on`,
+				),
+		},
+		{
+			label: 'a source still declared',
+			body: () =>
+				`schema({ employees: ${columns()}, staff: ${columns()} }, ${directive()})`,
+			detail: (schema: string) =>
+				refuses(
+					MOVE,
+					`its source "${schema}.employees" is also declared, and the move would take it away`,
+				),
+		},
+		{
+			label: 'two directives from one source',
+			body: () =>
+				`schema({ staff: ${columns()}, people: ${columns()} }, { staff: { readdress: { from: { name: 'employees' }, to: { name: 'staff' } } }, people: { readdress: { from: { name: 'employees' }, to: { name: 'people' } } } })`,
+			detail: (schema: string) =>
+				refuses(
+					'Re-address table "employees" to "people"',
+					`its source "${schema}.employees" is also re-addressed to "staff"; declare one re-address per source`,
+				),
+		},
+		{
+			label: 'a target in another database',
+			body: () =>
+				`schema({ staff: ${columns()} }, { staff: { readdress: { from: { name: 'employees' }, to: { name: 'staff', database: 'elsewhere' } } } })`,
+			detail: () => refuses(MOVE, 'a re-address stays in database "postgres"'),
 		},
 	])('refuses $label before renaming anything', async (c) => {
 		const { schema, before } = await managedEmployees();
-		const answer = await apply(schema, c.body);
-		expect(answer).toMatchObject(
-			refusal(typeof c.detail === 'string' ? c.detail : c.detail(schema)),
+		expect(await apply(schema, c.body())).toMatchObject(
+			refusal(c.detail(schema)),
 		);
 		expect(await state(schema)).toEqual(before);
+	});
+
+	it('refuses a change to another table beside a directive left over a completed move', async () => {
+		const { schema } = await managedEmployees();
+		expect((await apply(schema, renamed())).document.outcome).toBe('completed');
+		const moved = await state(schema);
+		expect(
+			await apply(
+				schema,
+				`schema({ staff: ${columns()}, ${other} }, ${directive()})`,
+			),
+		).toMatchObject(
+			refusal(
+				refuses(
+					DONE,
+					`a run that re-addresses a table holds nothing else (Create table "other" with 1 columns); apply the re-address alone, then remove the directive and run the other changes after`,
+				),
+			),
+		);
+		expect(await state(schema)).toEqual(moved);
+	});
+
+	it('moves a table with an outgoing foreign key; without the directive, the next apply replaces its index', async () => {
+		const { schema } = await fixture();
+		const pool = await getTestPool();
+		const departments =
+			"departments: { id: { type: 'integer', primaryKey: true } }";
+		const body = (table: string, readdress = '') =>
+			`schema({ ${departments}, ${table}: { id: { type: 'integer', primaryKey: true }, area: ref('departments') } }${readdress})`;
+		const indexes = async () =>
+			(
+				await pool.query(
+					`SELECT c.relname || '.' || i.relname AS name FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class c ON c.oid = x.indrelid
+					   WHERE c.relnamespace = $1::text::regnamespace AND c.relname NOT LIKE 'dbsp_%' ORDER BY 1`,
+					[schema],
+				)
+			).rows.map((row) => row.name);
+		expect((await apply(schema, body('employees'))).document.outcome).toBe(
+			'completed',
+		);
+		const created = (await state(schema)).tables;
+		for (let replay = 0; replay < 2; replay += 1)
+			expect(
+				await apply(schema, body('staff', `, ${directive()}`)),
+			).toMatchObject({
+				document: { outcome: 'completed', notice: NOTICE },
+				exitCode: 0,
+			});
+		expect((await state(schema)).tables).toEqual([
+			created[0],
+			{ name: 'staff', oid: created[1]!.oid },
+		]);
+		expect(await indexes()).toEqual([
+			'departments.pk_departments',
+			'staff.idx_employees_area',
+			'staff.pk_employees',
+		]);
+		// The plain comparison wants the index under the new name; the old one
+		// waits for destructive acceptance.
+		expect(await apply(schema, body('staff'))).toMatchObject({
+			document: {
+				outcome: 'partially-applied',
+				apply: {
+					result: {
+						detail: 'operator acceptance is absent',
+						completedStepKeys: ['generator:0'],
+						notStartedStepKeys: ['generator:1'],
+					},
+				},
+			},
+			exitCode: 11,
+		});
+		expect(await indexes()).toEqual([
+			'departments.pk_departments',
+			'staff.idx_employees_area',
+			'staff.idx_staff_area',
+			'staff.pk_employees',
+		]);
 	});
 });

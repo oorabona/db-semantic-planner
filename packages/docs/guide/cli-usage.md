@@ -49,6 +49,19 @@ and one of a table another declared table has a foreign key to, since
 `DROP TABLE` would break it. `apply` does not create comments, row-level
 security or policies on any table.
 
+A table declared with `readdress: { from: { name: 'employees' }, to: { name: 'staff' } }`
+under its new name `staff` is renamed by no-argument `apply`, with its rows. The run
+holds nothing else: `apply` refuses, before it changes anything, a run that also changes
+another object, a directive whose source is still declared, two directives from one
+source, a target that is not the table the directive is declared on, and a move to
+another database. A re-address handles the address only. A column added to the
+declaration is refused, and other differences of the table are not compared: the
+result says so in one line, in the text and as `notice` in the JSON. Remove the
+directive and run `apply` again to compare them. The table keeps the names of its
+indexes and constraints: for a foreign key's index, that next `apply` creates
+`idx_staff_area`, then stops before removing `idx_employees_area` until you accept
+the removal with `--accept destructive-plan-accepted:<digest>`.
+
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a
 reviewed manual migration for it, then plan again. A change of its match type,

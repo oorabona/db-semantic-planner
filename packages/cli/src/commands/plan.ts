@@ -85,6 +85,8 @@ export interface PlanResult {
 	readonly pendingAdoptionIdentityTransition?: string;
 	/** The schema declares a re-address: only generator planning proves its move. */
 	readonly declaredReaddress?: true;
+	/** The tables a generator plan re-addresses, under their new names. */
+	readonly readdressedTables?: readonly string[];
 }
 
 function logicalIdentityTransition(

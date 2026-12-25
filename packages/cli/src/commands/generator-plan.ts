@@ -21,6 +21,7 @@ import {
 	readPgCatalogueIdentity,
 	readPgLedgerAddressChain,
 	renderPgTableReaddressStatements,
+	type SchemaChange,
 	type SchemaDiff,
 } from '@dbsp/adapter-pgsql';
 import {
@@ -599,25 +600,62 @@ export async function runGeneratorPlan(input: {
 			throw new Error(
 				`generator planning refuses ${readdressRefusal.details}; no re-address manifest was created`,
 			);
-		for (const change of diff.changes) {
-			if (change.kind !== 'readdress_table') continue;
-			const declaration = change.meta?.readdress as
-				| TableReaddressDeclaration
-				| undefined;
-			// The move must end at the table the directive is declared on.
-			if (
-				declaration !== undefined &&
-				(declaration.to.name !== change.table ||
-					(declaration.to.schema ?? schema) !== schema)
-			)
+		const readdresses = diff.changes.filter(
+			(change) => change.kind === 'readdress_table',
+		);
+		const [firstReaddress] = readdresses;
+		if (firstReaddress !== undefined) {
+			const refuse = (change: SchemaChange, why: string): never => {
 				throw new Error(
-					`generator planning refuses the re-address declared on table "${change.table}": its target is "${declaration.to.schema ?? schema}"."${declaration.to.name}", not the table it is declared on; no re-address manifest was created`,
+					`generator planning refuses ${change.details}: ${why}; no re-address manifest was created`,
 				);
-			const others = change.meta?.otherChanges as readonly string[] | undefined;
-			if (others !== undefined && others.length > 0)
-				throw new Error(
-					`generator planning refuses ${change.details}: the declaration also changes the table (${others.join('; ')}); a re-address changes nothing but the table's address, so apply it alone, then remove the directive and apply the other changes; no re-address manifest was created`,
+			};
+			// A re-address runs alone: nothing else of the run waits on its move.
+			const others = diff.changes.filter(
+				(change) => change.kind !== 'readdress_table',
+			);
+			if (others.length > 0)
+				refuse(
+					firstReaddress,
+					`a run that re-addresses a table holds nothing else (${others.map((change) => change.details).join('; ')}); apply the re-address alone, then remove the directive and run the other changes after`,
 				);
+			const database = await databaseId(pool);
+			const sources = new Map<string, string>();
+			for (const change of readdresses) {
+				const declaration = change.meta?.readdress as TableReaddressDeclaration;
+				const fromSchema = declaration.from.schema ?? schema;
+				const source = `${fromSchema}.${declaration.from.name}`;
+				if (
+					(declaration.from.database ?? database) !== database ||
+					(declaration.to.database ?? database) !== database
+				)
+					refuse(change, `a re-address stays in database "${database}"`);
+				if (
+					declaration.to.name !== change.table ||
+					(declaration.to.schema ?? schema) !== schema
+				)
+					refuse(
+						change,
+						`its target is "${declaration.to.schema ?? schema}"."${declaration.to.name}", not the table "${change.table}" it is declared on`,
+					);
+				if (
+					fromSchema === schema &&
+					[...physical.model.tables.values()].some(
+						(table) => table.name === declaration.from.name,
+					)
+				)
+					refuse(
+						change,
+						`its source "${source}" is also declared, and the move would take it away`,
+					);
+				const earlier = sources.get(source);
+				if (earlier !== undefined)
+					refuse(
+						change,
+						`its source "${source}" is also re-addressed to "${earlier}"; declare one re-address per source`,
+					);
+				sources.set(source, change.table);
+			}
 		}
 		if (diff.changes.length === 0 && !declaredLifecycleWork) {
 			return {
@@ -1084,6 +1122,9 @@ export async function runGeneratorPlan(input: {
 			planDigest,
 			plan: plan as unknown as InProcessProvenPlan,
 			sql: render({ steps }, planDigest),
+			...(readdresses.length === 0
+				? {}
+				: { readdressedTables: readdresses.map((change) => change.table) }),
 		};
 	} finally {
 		await pool.end();
