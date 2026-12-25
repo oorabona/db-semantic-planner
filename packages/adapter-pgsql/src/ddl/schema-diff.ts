@@ -26,7 +26,11 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import type { PartitionIR, TableCatalogIR } from '@dbsp/types/internal';
+import type {
+	ColumnDefaultFact,
+	PartitionIR,
+	TableCatalogIR,
+} from '@dbsp/types/internal';
 import { assertNoCheckConstraintNameCollisions } from '../check-constraint-name.js';
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
@@ -59,6 +63,11 @@ import {
 	observedPgConstraints,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
+import {
+	defaultFactsOf,
+	sameDefaultByFact,
+	sequenceOfDefault,
+} from '../schema-binding.js';
 import {
 	LegacySequenceNameError,
 	physicalizeDeclaredSequences,
@@ -746,7 +755,10 @@ export function compareSchemata(
 
 		// Table exists in both → compare columns, constraints, indexes
 		const dbTable = dbTables.get(name)!;
-		compareColumns(schemaTable, dbTable, changes);
+		compareColumns(schemaTable, dbTable, changes, {
+			schema: defaultFactsOf(schema)?.get(name),
+			db: defaultFactsOf(db)?.get(name),
+		});
 		comparePrimaryKeys(schemaTable, dbTable, changes);
 		compareForeignKeys(
 			schemaTable,
@@ -1824,6 +1836,10 @@ function compareColumns(
 	schema: TableIR,
 	db: TableIR,
 	changes: SchemaChange[],
+	facts: {
+		readonly schema: ReadonlyMap<string, ColumnDefaultFact> | undefined;
+		readonly db: ReadonlyMap<string, ColumnDefaultFact> | undefined;
+	},
 ): void {
 	const schemaColMap = new Map(schema.columns.map((c) => [c.name, c]));
 	const dbColMap = new Map(db.columns.map((c) => [c.name, c]));
@@ -1844,7 +1860,16 @@ function compareColumns(
 
 		// Column exists in both → compare type, nullable, default
 		const dbCol = dbColMap.get(name)!;
-		compareColumnDetails(schema.name, schemaCol, dbCol, changes);
+		compareColumnDetails(
+			schema.name,
+			schemaCol,
+			dbCol,
+			changes,
+			sameDefaultByFact(
+				{ column: schemaCol, fact: facts.schema?.get(name) },
+				{ column: dbCol, fact: facts.db?.get(name) },
+			),
+		);
 	}
 
 	// Columns in DB but not in schema → drop_column
@@ -1866,6 +1891,7 @@ function compareColumnDetails(
 	schema: ColumnIR,
 	db: ColumnIR,
 	changes: SchemaChange[],
+	sameDefault: boolean | undefined,
 ): void {
 	const changeStart = changes.length;
 	const declaredGeneratedSequence =
@@ -1977,7 +2003,7 @@ function compareColumnDetails(
 		});
 	}
 
-	// Default change — compare normalized string representations
+	// Default change — a label or a sequence, else normalized string representations
 	const schemaDefault = normalizeDefault(schema.default);
 	const dbDefault = normalizeDefault(db.default);
 	const ignoreGeneratedSequenceDefault =
@@ -1986,7 +2012,10 @@ function compareColumnDetails(
 			liveGeneratedSequence &&
 			schema.default === undefined &&
 			(db.default === undefined || isGeneratedSequenceDefault(db.default)));
-	if (!ignoreGeneratedSequenceDefault && schemaDefault !== dbDefault) {
+	if (
+		!ignoreGeneratedSequenceDefault &&
+		!(sameDefault ?? schemaDefault === dbDefault)
+	) {
 		changes.push({
 			kind: 'alter_column_default',
 			table: tableName,
@@ -2098,6 +2127,9 @@ function normalizeDefault(value: unknown): string | undefined {
 		}
 		return rawSql;
 	}
+	const sequence = sequenceOfDefault(value);
+	if (sequence !== undefined)
+		return `the next value of sequence ${JSON.stringify(sequence)}`;
 
 	return String(value);
 }

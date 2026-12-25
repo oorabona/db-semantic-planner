@@ -99,6 +99,7 @@ import {
 	resolveAddressedColumnMetadata,
 } from './handlers/where/utils.js';
 import {
+	bindJsonCastDocument,
 	isCatalogJsonTypeName,
 	jsonArrayDisposition,
 	serialiseJsonArray,
@@ -108,6 +109,7 @@ import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
+import { provenJsonDocument } from './projection-envelope.js';
 import {
 	identifierText,
 	queryLocal,
@@ -440,6 +442,8 @@ function operandDeclaration(
 type JsonOperand = {
 	/** The name to show in a refusal. */
 	readonly name: string;
+	/** What the name is: a column unless the operand is a cast. */
+	readonly nameKind?: 'type';
 	/** False when an array can be the value of a domain over an SQL array. */
 	readonly arrayIsDocument: boolean;
 };
@@ -456,7 +460,15 @@ function jsonOperand(
 	inList = false,
 ): JsonOperand | undefined {
 	if (operand === undefined || operand.kind === 'aggregate') return undefined;
-	const { output, col } = operandDeclaration(operand, ctx, state);
+	// The query that reads the column declares it: the model of the statement
+	// that contains the query can lack the column, or give it another type.
+	const { output, col } = operandDeclaration(
+		operand,
+		{ ...operandContext(operand, ctx), typeLookupModel: undefined },
+		state,
+	);
+	if (output !== undefined && provenJsonDocument(output))
+		return { name: operand.column, arrayIsDocument: true };
 	if (output !== undefined && output.shape.kind !== 'scalar') return undefined;
 	if (col?.type !== 'json' && col?.type !== 'jsonb') return undefined;
 	const disposition = jsonArrayDisposition(col);
@@ -481,9 +493,9 @@ function jsonDocument(
 	if (operand === undefined) return value;
 	if (Array.isArray(value))
 		return operand.arrayIsDocument
-			? serialiseJsonArray(value, operand.name, 'filter')
+			? serialiseJsonArray(value, operand.name, 'filter', operand.nameKind)
 			: value;
-	validateJsonCollection(value, operand.name, 'filter');
+	validateJsonCollection(value, operand.name, 'filter', operand.nameKind);
 	return value;
 }
 
@@ -553,7 +565,8 @@ function comparisonType(
 			return { cast: base };
 	}
 	if (isArray || col?.type === 'uuid' || builtin) return undefined;
-	const enumType = (ctx.typeLookupModel ?? ctx.model)?.enums?.get(name);
+	const enumType =
+		ctx.typeLookupModel?.enums?.get(name) ?? ctx.model?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
 		return undefined;
@@ -1025,6 +1038,7 @@ function compileResolvedExpressionUnchecked(
 			validateTypeName(expr.typeName);
 			{
 				const argument = compile(expr.expression);
+				bindJsonCastDocument(argument, expr.typeName, state.parameters);
 				const cast = typeCast(argument, expr.typeName);
 				return 'ParamRef' in argument && isKnownNativeArrayType(expr.typeName)
 					? guardTypedArrayValue(
@@ -1478,7 +1492,11 @@ function compileResolvedConditionUnchecked(
 								? jsonOperand(tree.expression.operand, ctx, state)
 								: tree.expression.kind === 'cast' &&
 										isCatalogJsonTypeName(tree.expression.typeName)
-									? { name: tree.expression.typeName, arrayIsDocument: true }
+									? {
+											name: tree.expression.typeName,
+											nameKind: 'type',
+											arrayIsDocument: true,
+										}
 									: undefined,
 					)
 				: left;
