@@ -62,6 +62,7 @@ import {
 import {
 	declaredPgUniqueConstraints,
 	observedPgConstraints,
+	observedPgKeyOptions,
 	type PgObservedKeyOptions,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
@@ -581,11 +582,9 @@ export function compareSchemata(
 			: groupFacts(options.liveForeignKeyFacts, (fact) => fact.table);
 
 	// An introspected model holds its constraints beside its tables; a hand-built one declares them.
-	const observedDb = observedPgConstraints(db);
-	const observedSchema = observedPgConstraints(schema);
 	const liveUniqueByTable = groupFacts(
 		options?.liveUniqueConstraints ??
-			observedDb?.unique ??
+			observedPgConstraints(db)?.unique ??
 			[...db.tables.values()].flatMap(declaredPgUniqueConstraints),
 		(constraint) => constraint.table,
 	);
@@ -593,17 +592,18 @@ export function compareSchemata(
 	const desiredUniqueByTable = groupFacts(
 		desiredUniqueConstraints(
 			schema.tables.values(),
-			options?.desiredUniqueConstraints ?? observedSchema?.unique,
+			options?.desiredUniqueConstraints ??
+				observedPgConstraints(schema)?.unique,
 			(table) => dbTables.has(table),
 		),
 		(constraint) => constraint.table,
 	);
 	const liveKeyOptions = groupFacts(
-		options?.liveKeyOptions ?? observedDb?.keyOptions ?? [],
+		options?.liveKeyOptions ?? observedPgKeyOptions(db),
 		(key) => key.table,
 	);
 	const desiredKeyOptions = groupFacts(
-		options?.desiredKeyOptions ?? observedSchema?.keyOptions ?? [],
+		options?.desiredKeyOptions ?? observedPgKeyOptions(schema),
 		(key) => key.table,
 	);
 	const copiesOf = uniqueConstraintCopies(
@@ -2269,7 +2269,7 @@ function compareKeyOptions(
 		table.columns.some((column) => column.name === name && column.unique);
 	const inBoth = ({ column }: PgObservedKeyOptions) =>
 		column === undefined
-			? samePrimaryKey(schema, db)
+			? normalizePK(db.primaryKey).length > 0 && samePrimaryKey(schema, db)
 			: isUnique(schema, column) && isUnique(db, column);
 	const optionsOf = ({ options, include }: PgObservedKeyOptions) =>
 		options.replace(
@@ -2281,15 +2281,24 @@ function compareKeyOptions(
 		others: readonly PgObservedKeyOptions[],
 		sentence: (key: string) => string,
 	) => {
-		for (const key of keys) {
-			if (
-				!inBoth(key) ||
-				others.some(
-					(other) =>
-						other.column === key.column && optionsOf(other) === optionsOf(key),
+		// One key accounts for one key: that of its name first, then a renamed one.
+		const free = new Set(others);
+		const take = (key: PgObservedKeyOptions, sameName: boolean) => {
+			for (const other of free) {
+				if (
+					other.column === key.column &&
+					(!sameName || other.name === key.name) &&
+					optionsOf(other) === optionsOf(key)
 				)
-			)
-				continue;
+					return free.delete(other);
+			}
+			return false;
+		};
+		const different = keys
+			.filter(inBoth)
+			.filter((key) => !take(key, true))
+			.filter((key) => !take(key, false));
+		for (const key of different) {
 			changes.push({
 				kind: 'key_option_mismatch',
 				table: key.table,

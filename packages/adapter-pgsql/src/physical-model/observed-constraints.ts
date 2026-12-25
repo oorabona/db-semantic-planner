@@ -105,25 +105,47 @@ export function groupPgUniqueConstraintsByTable(
 	return byTable;
 }
 
-/** The observed constraints whose table and columns are still in the model. */
-export function observedPgConstraints(
+function recordedConstraints(
 	model: ModelIR,
 ): PgObservedConstraints | undefined {
-	const observed = (
+	return (
 		model as ModelIR & { [pgObservedConstraints]?: PgObservedConstraints }
 	)[pgObservedConstraints];
-	if (
-		observed === undefined ||
-		(observed.unique.length === 0 && !observed.keyOptions?.length)
-	) {
-		return undefined;
-	}
-	const columnsOf = new Map(
+}
+
+function columnNames(model: ModelIR): ReadonlyMap<string, ReadonlySet<string>> {
+	return new Map(
 		[...model.tables.values()].map((table) => [
 			table.name,
 			new Set(table.columns.map((column) => column.name)),
 		]),
 	);
+}
+
+/** The options of the keys whose table and column are still in the model. */
+export function observedPgKeyOptions(
+	model: ModelIR,
+): readonly PgObservedKeyOptions[] {
+	const keyOptions = recordedConstraints(model)?.keyOptions;
+	if (!keyOptions?.length) return [];
+	const columnsOf = columnNames(model);
+	return keyOptions.filter(({ table, column }) => {
+		const columns = columnsOf.get(table);
+		return (
+			columns !== undefined && (column === undefined || columns.has(column))
+		);
+	});
+}
+
+/** The observed UNIQUE constraints whose table and columns are still in the model. */
+export function observedPgConstraints(
+	model: ModelIR,
+): Pick<PgObservedConstraints, 'unique'> | undefined {
+	const observed = recordedConstraints(model);
+	if (observed === undefined || observed.unique.length === 0) {
+		return undefined;
+	}
+	const columnsOf = columnNames(model);
 	return {
 		unique: observed.unique.filter((constraint) => {
 			const columns = columnsOf.get(constraint.table);
@@ -134,16 +156,6 @@ export function observedPgConstraints(
 				)
 			);
 		}),
-		...(observed.keyOptions && {
-			keyOptions: observed.keyOptions.filter(({ table, column, include }) => {
-				const columns = columnsOf.get(table);
-				return (
-					columns !== undefined &&
-					(column === undefined || columns.has(column)) &&
-					include.every((name) => columns.has(name))
-				);
-			}),
-		}),
 	};
 }
 
@@ -153,22 +165,21 @@ export function physicalizeObservedPgConstraints(
 	map: (name: string) => string,
 ): PgObservedConstraints | undefined {
 	const observed = observedPgConstraints(model);
-	if (observed === undefined) return undefined;
+	const keyOptions = observedPgKeyOptions(model);
+	if (observed === undefined && keyOptions.length === 0) return undefined;
 	return Object.freeze({
-		...(observed.keyOptions && {
-			keyOptions: Object.freeze(
-				observed.keyOptions.map((key) =>
-					Object.freeze({
-						...key,
-						table: map(key.table),
-						...(key.column !== undefined && { column: map(key.column) }),
-						include: Object.freeze(key.include.map(map)),
-					}),
-				),
+		keyOptions: Object.freeze(
+			keyOptions.map((key) =>
+				Object.freeze({
+					...key,
+					table: map(key.table),
+					...(key.column !== undefined && { column: map(key.column) }),
+					include: Object.freeze(key.include.map(map)),
+				}),
 			),
-		}),
+		),
 		unique: Object.freeze(
-			observed.unique.map((constraint) =>
+			(observed?.unique ?? []).map((constraint) =>
 				Object.freeze({
 					...constraint,
 					table: map(constraint.table),

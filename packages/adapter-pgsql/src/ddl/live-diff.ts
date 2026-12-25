@@ -50,7 +50,10 @@ import {
 	PgPhysicalModelInputError,
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
-import { observedPgConstraints } from '../physical-model/observed-constraints.js';
+import {
+	observedPgConstraints,
+	observedPgKeyOptions,
+} from '../physical-model/observed-constraints.js';
 import { assertModelTarget } from '../schema-binding.js';
 import {
 	declaredSequenceNamesFromInventory,
@@ -1030,8 +1033,6 @@ async function compareLiveSchema(
 	try {
 		// A live comparison: every live foreign key it examines needs its catalogue facts.
 		const liveForeignKeyFacts = pgLiveForeignKeyFacts(rawDatabaseModel) ?? [];
-		const observedLive = observedPgConstraints(rawDatabaseModel);
-		const observedDesired = observedPgConstraints(desiredModel);
 		diff = compareSchemata(desiredForCompare, dbModelForCompare, {
 			...toCompareOptions(physicalOptions, {
 				delegateExpressionCanonicalization:
@@ -1040,10 +1041,12 @@ async function compareLiveSchema(
 					compareCheckConstraints,
 			}),
 			liveForeignKeyFacts,
-			liveUniqueConstraints: observedLive?.unique ?? [],
-			desiredUniqueConstraints: observedDesired?.unique ?? [],
-			liveKeyOptions: observedLive?.keyOptions ?? [],
-			desiredKeyOptions: observedDesired?.keyOptions ?? [],
+			liveUniqueConstraints:
+				observedPgConstraints(rawDatabaseModel)?.unique ?? [],
+			desiredUniqueConstraints:
+				observedPgConstraints(desiredModel)?.unique ?? [],
+			liveKeyOptions: observedPgKeyOptions(rawDatabaseModel),
+			desiredKeyOptions: observedPgKeyOptions(desiredModel),
 			...(options?.skipExistingFkIndexCreates === undefined
 				? {}
 				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),

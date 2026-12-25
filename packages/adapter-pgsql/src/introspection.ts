@@ -1137,7 +1137,8 @@ async function queryAllCatalogs(
 				 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
 				 JOIN pg_catalog.pg_attribute att ON att.attrelid = k.conrelid AND att.attnum = k.conkey[1]
 				 WHERE (k.contype = 'p' OR (k.contype = 'u' AND pg_catalog.array_length(k.conkey, 1) = 1))
-				   AND ns.nspname = $1`,
+				   AND ns.nspname = $1
+				 ORDER BY rel.relname, k.conname`,
 				[schema],
 			),
 		() =>

@@ -4726,6 +4726,16 @@ void dbSchema.tables.parents.child;
 				0,
 				expect.not.stringContaining('pk_employees'),
 			]);
+			// Another change is applied, and the key stays the same object.
+			const more = await run(fixture, 'apply', employees(constraint()));
+			expect([more.status, more.output]).toEqual([
+				0,
+				expect.stringContaining('completed'),
+			]);
+			const { rows } = await fixture.pool.query(
+				`SELECT 1 FROM pg_constraint WHERE conrelid = '"${fixture.schema}".employees'::regclass AND conname = 'employees_pair'`,
+			);
+			expect(rows).toHaveLength(1);
 			expect(await key()).toEqual(before);
 		}, 120_000);
 
