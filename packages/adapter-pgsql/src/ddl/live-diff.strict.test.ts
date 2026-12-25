@@ -1538,6 +1538,17 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 			]);
 		});
 
+		it('returns a policy whose roles the schema does not declare', async () => {
+			const jobs = { name: 'jobs', indexes: [pending] };
+			const diff = await compare(
+				[[makeTable({ ...jobs, policies: [{ name: 'p' }] })]],
+				[[makeTable({ ...jobs, policies: [{ name: 'p', roles: ['app'] }] })]],
+			);
+			expect(diff.changes.map(({ kind }) => kind)).toEqual([
+				'policy_roles_undeclared',
+			]);
+		});
+
 		it('refuses a raw partial index that only DOWN creates', async () => {
 			await expect(
 				compare(
