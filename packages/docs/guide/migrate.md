@@ -262,12 +262,16 @@ managed by dbsp follows its own rules above.
   sets no `statement_timeout` or `transaction_timeout` on the build: the server's settings for the
   session or role apply, and their expiry fails the step. A
   unique index over duplicate rows fails its step and leaves nothing behind. Still refused with the
-  option: an index on a partitioned table, an index on an expression (the comparison recognises an
-  expression index only when it is declared exactly as PostgreSQL stores it, so a build could be
-  planned again on every call), and an index the same call would build while
+  option: an index on a partitioned table, an index on an expression, and an index the same call would build while
   it drops another index of that table (declare the new index under its own name while keeping the
   old one, and remove the old one in a later call once the new one is built, so a failed build never
   follows a committed drop), and an index whose name another relation of the schema already holds. A changed definition of an existing index stays refused.
+  An index with an expression or an operator class can be declared in another form than the one
+  PostgreSQL stores, such as `lower(code)` for `lower((code)::text)`: when the two texts differ,
+  PostgreSQL builds the declared index on a temporary copy of the table and the definitions are
+  compared. The texts are compared when the role may not create temporary tables, when the
+  transaction is read-only, or when PostgreSQL cannot build the index on the copy, as for an
+  expression that names its own table (`lower(employees.code)`).
 - **Foreign key on an existing table.** Planned as two steps in the same call, with no option: an
   `add_foreign_key` that adds the constraint `NOT VALID`, then a `validate_constraint` that validates
   it. The addition takes `SHARE ROW EXCLUSIVE` on both tables, briefly; while it waits for its lock,
@@ -398,8 +402,8 @@ that table has another OID. A record with no OID, or a name with no live index, 
   table is managed under its live identity and is not adopted in the same call (an adopting call
   leaves it for the next call).
 - **Check** lists each candidate in `ledgerMaintenance.staleIndexRecords` without proving it: it runs
-  neither definition proof, so it creates no temporary table for it and runs no re-record proof for
-  it. An index the comparison reads not valid refuses the call in check and apply alike (see
+  neither definition proof for the record. The comparison itself can still build an index on a
+  temporary copy of its table, when its text differs from the declaration. An index the comparison reads not valid refuses the call in check and apply alike (see
   [Refusals](#refusals)).
 - **Apply** proves each candidate, in model table order then declaration order:
   1. against its declaration, with the scratch definition proof. An absent index is skipped. A
@@ -613,6 +617,7 @@ tables when all of this holds:
 - the schema matches the model, and every object has its ledger record;
 - PostgreSQL accepts every expression and every common read;
 - the role may create temporary tables;
+- no index with an expression or an operator class differs in its text from the one read back;
 - the program has no [application steps](#application-steps), which send queries of their own.
 
 It was 53 to 64 on the schemas we measured, with foreign keys, CHECKs, defaults, indexes and
@@ -629,6 +634,8 @@ A call sends more queries when:
   default, and its `rejectedPredicates` field for a predicate. `dbsp verify` prints the message only.
   When PostgreSQL accepts an expression but refuses to read its own text a second time, the
   comparison goes on and can report a difference.
+- **An index with an expression or an operator class differs in its text from the one read back.** Each
+  such index takes about eight more queries, to compare the two definitions.
 - **The role may not create temporary tables.** No expressions are sent together, and the warnings and
   refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
   when the database has a partial index on columns and the model declares none.
