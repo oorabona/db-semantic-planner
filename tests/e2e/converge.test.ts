@@ -20254,6 +20254,11 @@ describe('PostgreSQL schema migration', () => {
 				],
 				['a sort order', { columns: [], expressions: ['lower(code) DESC'] }],
 				['other spacing', { columns: [], expressions: ['lower( code )'] }],
+				['a bracket', { columns: [], expressions: ['(ARRAY[code, code])'] }],
+				[
+					'a quoted parenthesis',
+					{ columns: [], expressions: ["(code || '(')", 'lower(code)'] },
+				],
 				[
 					'an IN list',
 					{
