@@ -12,17 +12,20 @@
 import {
 	aggOrderBy,
 	and,
+	caseWhen,
 	count,
 	createOrm,
 	eq,
 	exprRef,
 	fn,
+	literal,
 	neq,
 	param,
 	ref,
 	relationColumn,
 	rowNumber,
 	schema,
+	some,
 } from '@dbsp/core';
 import type { WhereComparisonIntent } from '@dbsp/types';
 import { FIELD_REF_INTENT_IDENTITY, issueValue } from '@dbsp/types/internal';
@@ -874,3 +877,285 @@ describe('a relation that has the SQL name of the root, in ORDER BY, GROUP BY an
 		);
 	});
 });
+
+describe.each(['author', 'people'] as const)(
+	'a typed ref of a relation in a condition, its table named %s (#1939)',
+	(table) => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				[table]: { id, name: 'string', teamId: ref('teams', { as: 'team' }) },
+				teams: { id, name: 'string' },
+				boards: { id, name: 'string' },
+				posts: {
+					id,
+					authorId: ref(table, { as: 'author', inverse: 'writings' }),
+					editorId: ref(table, { as: 'editor', inverse: 'edits' }),
+				},
+				notes: {
+					id,
+					authorId: ref(table, { as: 'author', inverse: 'noted' }),
+					postId: ref('posts', { as: 'post' }),
+					ownerId: ref(table, { as: 'owner', inverse: 'owned' }),
+					tagId: ref('teams', { as: 'owner_team' }),
+				},
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		}) as any;
+		const { posts, notes, [table]: people } = orm.tables;
+		const name = posts.author.name;
+		const isAnn = eq(name, 'Ann');
+		const read = () => orm.select('posts').columns(['id']);
+		const onNotes = () => orm.select('notes').columns(['id']);
+		const compile = (query: { dump(): { sql: string } }) => query.dump().sql;
+		/** The test of the relation, `n` ranges into the query, from `root`. */
+		const tested = (n: number, root = 'posts') =>
+			`EXISTS (SELECT 1 FROM ${table} AS ${table}_exists_${n} WHERE ${root}."authorId" = ${table}_exists_${n}.id AND ${table}_exists_${n}.name = $1)`;
+		const editor = `JOIN ${table} AS editor ON posts."editorId" = editor.id`;
+		const writer = `JOIN ${table} AS writer ON posts."authorId" = writer.id`;
+		const byHand = (target: string, as: string) => ({
+			as,
+			on: eq('posts.id', exprRef(`${as}.id`)),
+			target,
+		});
+		const handJoin = (
+			query: ReturnType<typeof read>,
+			{ target, as, on }: ReturnType<typeof byHand>,
+		) => query.join(target, { as, on });
+
+		/** `from` with the condition in each position of the query. */
+		const everywhere = (
+			joined: () => ReturnType<typeof read>,
+			from: string,
+			inWhere: string,
+			inExpression: string,
+		) => {
+			expect(compile(joined().where(isAnn))).toBe(
+				`SELECT posts.id FROM posts ${from} WHERE ${inWhere}`,
+			);
+			expect(
+				compile(joined().count('id', 'n').groupBy(['id']).having(isAnn)),
+			).toBe(
+				`SELECT posts.id, count(posts.id) AS n FROM posts ${from} GROUP BY posts.id HAVING ${inExpression}`,
+			);
+			expect(
+				compile(joined().columns([count('id').filter(isAnn).as('n')])),
+			).toBe(
+				`SELECT count(posts.id) FILTER (WHERE ${inExpression}) AS n FROM posts ${from}`,
+			);
+			expect(
+				compile(
+					joined().columns([
+						caseWhen(isAnn, literal(1)).else(literal(0)).as('k'),
+					]),
+				),
+			).toBe(
+				`SELECT CASE WHEN ${inExpression} THEN 1 ELSE 0 END AS k FROM posts ${from}`,
+			);
+			expect(compile(joined().join('boards', { as: 'b', on: isAnn }))).toBe(
+				`SELECT posts.id FROM posts ${from} JOIN boards AS b ON ${inExpression}`,
+			);
+		};
+
+		it('tests its relation when only another one joins the table', () => {
+			everywhere(() => read().join('editor'), editor, tested(1), tested(0));
+		});
+
+		it('tests its relation when another one has its name as alias', () => {
+			everywhere(
+				() => read().join('editor', { as: 'author' }),
+				`JOIN ${table} AS author ON posts."editorId" = author.id`,
+				tested(1),
+				tested(0),
+			);
+		});
+
+		it('tests its relation beside a hand-written join of the table, or of another table under its name', () => {
+			everywhere(
+				() => handJoin(read(), byHand(table, 'x')),
+				`JOIN ${table} AS x ON posts.id = x.id`,
+				tested(1),
+				tested(0),
+			);
+			everywhere(
+				() => handJoin(read(), byHand('teams', 'author')),
+				'JOIN teams AS author ON posts.id = author.id',
+				tested(1),
+				tested(0),
+			);
+		});
+
+		it('follows its own relation in a longer path', () => {
+			expect(
+				compile(
+					read()
+						.join('editor', { as: 'author' })
+						.where(eq(posts.author.team.name, 'Red')),
+				),
+			).toBe(
+				`SELECT posts.id FROM posts JOIN ${table} AS author ON posts."editorId" = author.id WHERE EXISTS (SELECT 1 FROM ${table} AS ${table}_exists_1 WHERE posts."authorId" = ${table}_exists_1.id AND EXISTS (SELECT 1 FROM teams AS teams_exists_2 WHERE ${table}_exists_1."teamId" = teams_exists_2.id AND teams_exists_2.name = $1))`,
+			);
+			expect(
+				compile(
+					read().join('author.team').where(eq(posts.author.team.name, 'Red')),
+				),
+			).toBe(
+				`SELECT posts.id FROM posts JOIN ${table} AS author ON posts."authorId" = author.id JOIN teams AS author_team ON author."teamId" = author_team.id WHERE EXISTS (SELECT 1 FROM teams AS teams_exists_2 WHERE author."teamId" = teams_exists_2.id AND teams_exists_2.name = $1)`,
+			);
+		});
+
+		it('reads a hand-written join of its table under its name, over a table and over a CTE', () => {
+			const from = `JOIN ${table} AS author ON posts.id = author.id`;
+			everywhere(
+				() => handJoin(read(), byHand(table, 'author')),
+				from,
+				'author.name = $1',
+				'author.name = $1',
+			);
+			expect(
+				compile(
+					orm
+						.withCte('recent')
+						.as(orm.select('posts').columns(['id', 'authorId']))
+						.query((db: any) =>
+							db
+								.select('recent')
+								.columns(['id'])
+								.join(table, {
+									as: 'author',
+									on: eq('recent.authorId', exprRef('author.id')),
+								})
+								.where(isAnn),
+						),
+				),
+			).toBe(
+				`WITH recent AS (SELECT posts.id, posts."authorId" FROM posts) SELECT recent.id FROM recent JOIN ${table} AS author ON recent."authorId" = author.id WHERE author.name = $1`,
+			);
+		});
+
+		it('reads the join of its relation, and keeps the test where it had one', () => {
+			const own = `JOIN ${table} AS author ON posts."authorId" = author.id`;
+			everywhere(
+				() => read().join('author').join('editor'),
+				`${own} ${editor}`,
+				'author.name = $1',
+				'author.name = $1',
+			);
+			const sameName = table === 'author';
+			expect(
+				compile(
+					read().join('editor').join('author', { as: 'writer' }).where(isAnn),
+				),
+			).toBe(
+				`SELECT posts.id FROM posts ${editor} ${writer} WHERE ${sameName ? 'writer.name = $1' : tested(2)}`,
+			);
+			expect(
+				compile(
+					read()
+						.join('author', { as: 'writer' })
+						.count('id', 'n')
+						.groupBy(['id'])
+						.having(isAnn),
+				),
+			).toBe(
+				`SELECT posts.id, count(posts.id) AS n FROM posts ${writer} GROUP BY posts.id HAVING ${sameName ? 'writer.name = $1' : tested(0)}`,
+			);
+			expect(
+				compile(
+					read()
+						.join('editor')
+						.join('author', { as: 'writer' })
+						.columns([caseWhen(isAnn, literal(1)).else(literal(0)).as('k')]),
+				),
+			).toBe(
+				`SELECT CASE WHEN writer.name = $1 THEN 1 ELSE 0 END AS k FROM posts ${editor} ${writer}`,
+			);
+			const twice = () =>
+				read().join('author', { as: 'a' }).join('author', { as: 'b' });
+			if (sameName)
+				expect(() => twice().where(isAnn).dump()).toThrow(
+					new Error("WHERE qualifier 'author' is ambiguous between 'a', 'b'."),
+				);
+			else
+				expect(compile(twice().where(isAnn))).toBe(
+					`SELECT posts.id FROM posts JOIN ${table} AS a ON posts."authorId" = a.id JOIN ${table} AS b ON posts."authorId" = b.id WHERE ${tested(2)}`,
+				);
+		});
+
+		it('an ON does not read a later join of the relation', () => {
+			expect(
+				compile(
+					read()
+						.join('boards', { as: 'b', on: isAnn })
+						.join('author', { as: 'writer' }),
+				),
+			).toBe(
+				`SELECT posts.id FROM posts JOIN boards AS b ON ${tested(0)} ${writer}`,
+			);
+		});
+
+		it('reads a to-many relation under its own name, and tests it under another', () => {
+			const written = eq(people.writings.id, 7);
+			const all = () => orm.select(table).columns(['id']);
+			expect(compile(all().join('writings').where(written))).toBe(
+				`SELECT ${table}.id FROM ${table} JOIN posts AS writings ON ${table}.id = writings."authorId" WHERE writings.id = $1`,
+			);
+			expect(compile(all().join('writings', { as: 'p' }).where(written))).toBe(
+				`SELECT ${table}.id FROM ${table} JOIN posts AS p ON ${table}.id = p."authorId" WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE ${table}.id = posts_exists_1."authorId" AND posts_exists_1.id = $1)`,
+			);
+		});
+
+		it('a relation is not hidden by the alias that a longer join gets', () => {
+			expect(
+				compile(
+					onNotes().join('owner.team').where(eq(notes.owner_team.name, 'Red')),
+				),
+			).toBe(
+				`SELECT notes.id FROM notes JOIN ${table} AS owner ON notes."ownerId" = owner.id JOIN teams AS owner_team ON owner."teamId" = owner_team.id WHERE EXISTS (SELECT 1 FROM teams AS teams_exists_2 WHERE notes."tagId" = teams_exists_2.id AND teams_exists_2.name = $1)`,
+			);
+		});
+
+		it('starts at a range of its own table, never at another root', () => {
+			const post = 'JOIN posts AS post ON notes."postId" = post.id';
+			const own = `JOIN ${table} AS author ON notes."authorId" = author.id`;
+			const unread = new Error(
+				"ColumnRef 'author.name' starts at table 'posts', which no query in scope reads.",
+			);
+			expect(compile(onNotes().join('post').where(isAnn))).toBe(
+				`SELECT notes.id FROM notes ${post} WHERE ${tested(1, 'post')}`,
+			);
+			expect(compile(onNotes().join('author').join('post').where(isAnn))).toBe(
+				`SELECT notes.id FROM notes ${own} ${post} WHERE ${tested(2, 'post')}`,
+			);
+			expect(() => onNotes().where(isAnn).dump()).toThrow(unread);
+			expect(() => onNotes().join('author').where(isAnn).dump()).toThrow(
+				unread,
+			);
+		});
+
+		it('a write does not read the relation of another table', () => {
+			const unread = new Error(
+				"ColumnRef 'author.name' starts at table 'posts', which no query in scope reads.",
+			);
+			expect(() => orm.delete('notes').where(isAnn).dump()).toThrow(unread);
+			expect(() =>
+				orm.update('notes').set({ postId: 1 }).where(isAnn).dump(),
+			).toThrow(unread);
+			expect(compile(orm.delete('posts').where(isAnn))).toBe(
+				`DELETE FROM posts WHERE ${tested(0)}`,
+			);
+		});
+
+		it('a quantifier starts at a range of the table of its relation', () => {
+			const wrote = some(posts.author.writings, (w: any) => eq(w.id, 7));
+			expect(compile(onNotes().join('post').where(wrote))).toBe(
+				`SELECT notes.id FROM notes JOIN posts AS post ON notes."postId" = post.id WHERE EXISTS (SELECT 1 FROM ${table} AS ${table}_exists_1 WHERE post."authorId" = ${table}_exists_1.id AND EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE ${table}_exists_1.id = posts_exists_2."authorId" AND posts_exists_2.id = $1))`,
+			);
+			expect(() => onNotes().where(wrote).dump()).toThrow(
+				new Error(
+					"RelationRef 'author.writings' starts at table 'posts', which no query in scope reads.",
+				),
+			);
+		});
+	},
+);

@@ -578,6 +578,8 @@ export function resolveConditionContext(
 		readonly include?: boolean;
 		/** The ranges that relations join in this query. */
 		readonly relations?: RelationRanges;
+		/** In an ON, the ranges that relations have joined so far. */
+		readonly joinedSoFar?: RelationRanges;
 		/** The include that holds the condition: its key, its range, then its sources. */
 		readonly includeOf?: {
 			readonly publicKey: string;
@@ -2076,6 +2078,39 @@ export function resolveConditionContext(
 				{ node: carrier, field: lead.field, moved: move(field) },
 			);
 		};
+		/** A query without a readable row gives its own refusal, from `current`. */
+		const ownOrigin = (table: string, written: string): ResolvedRange =>
+			mode?.unreadableRange ? current : tableOrigin(table, written);
+		/** A typed path of the query itself: a range its relation joins, else a test. */
+		const alongTypedPath = (
+			lead: FieldNode & WhereIntent,
+			table: string,
+		): ResolvedCondition => {
+			const names = lead.field.split('.');
+			const columnName = names.pop()!;
+			const joined = (mode?.joinedSoFar ?? mode?.relations)?.readBy(
+				{
+					written: lead.field,
+					relation: names[0]!,
+					table,
+					label: currentLabel(),
+				},
+				visible,
+				label === 'CASE WHEN',
+			);
+			if (joined) names.shift();
+			if (joined && names.length === 0)
+				return visit(lead, joined, ranges, enclosing, move(columnName));
+			return relation(
+				{ kind: 'exists', relation: names.join('.') },
+				joined ?? ownOrigin(table, `ColumnRef '${lead.field}'`),
+				ranges,
+				enclosing,
+				names,
+				undefined,
+				{ node: lead, field: lead.field, moved: move(columnName) },
+			);
+		};
 		if (moved === undefined && node.kind === 'and' && node.oneRow) {
 			const reached = oneRowPath(node);
 			if (reached) return reached;
@@ -2124,6 +2159,17 @@ export function resolveConditionContext(
 					const { anchor, rest } = followChain(origin, names, true);
 					assertAnchorInCallQuery(anchor, written);
 					return relation(node, anchor, ranges, enclosing, rest, node.where);
+				}
+				if (table !== undefined && !mode?.include) {
+					const segments = typeof name === 'string' ? name.split('.') : name;
+					return relation(
+						node,
+						ownOrigin(table, `RelationRef '${segments.join('.')}'`),
+						ranges,
+						enclosing,
+						segments,
+						node.where,
+					);
 				}
 			}
 			return relation(
@@ -2179,6 +2225,14 @@ export function resolveConditionContext(
 			moved === undefined && 'field' in node && aliasActive(ranges)
 				? mode!.havingAliases!.get(node.field)
 				: undefined;
+		if (!alias && moved === undefined && 'field' in node && !mode?.include) {
+			const { pathRef, pathTable } = node as {
+				readonly pathRef?: true;
+				readonly pathTable?: string;
+			};
+			if (pathRef && pathTable !== undefined)
+				return alongTypedPath(node, pathTable);
+		}
 		if (
 			alias &&
 			(node.kind === 'like' ||

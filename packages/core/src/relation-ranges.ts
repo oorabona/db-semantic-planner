@@ -222,6 +222,51 @@ export class RelationRanges {
 		);
 	}
 
+	/**
+	 * The range that a condition of the query reads for the first relation of a
+	 * typed path, or none: the condition then tests the relation. A range that
+	 * only shares a name with the relation never answers.
+	 */
+	readBy(
+		{ relation, table, label }: TypedPath,
+		visible: readonly ResolvedRange[],
+		/** A CASE test reads the relation under any alias, or as an include. */
+		anyAlias: boolean,
+	): ResolvedRange | undefined {
+		const starts =
+			this.root.table === table
+				? [this.root]
+				: visible.filter((range) => range.table === table);
+		const following = (joined: Joined) =>
+			starts.flatMap(({ id }) => joined.get(id)?.relations.get(relation) ?? []);
+		const joins = following(this.joined);
+		const target = this.targetOf(table, relation);
+		// The caller gave a join with a written `on` the name of the relation.
+		const named =
+			joins.find(({ alias }) => alias === relation) ??
+			this.written.find(
+				(range) =>
+					range.alias === relation &&
+					range.table === target &&
+					range.source === 'declared',
+			);
+		if (named) return named;
+		const ranges = anyAlias
+			? [...following(this.included), ...joins]
+			: relation === target
+				? joins
+				: [];
+		if (ranges.length > 1)
+			throw new Error(
+				ambiguousQualifierMessage(
+					`${label} qualifier`,
+					relation,
+					ranges.map(({ alias }) => alias),
+				),
+			);
+		return ranges[0];
+	}
+
 	/** Without an include, the relation of a `.join()`, or a join that has its name. */
 	private startingAtJoin(
 		path: TypedPath,
