@@ -1273,14 +1273,14 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 		const ids =
 			'AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t)';
 
-		it('refuses a walk from VALUES, and qualifies it with a schema', () => {
+		it('refuses a walk from batchValues, and qualifies it with a schema', () => {
 			expect(() => under(base, 'user_nodes').dump()).toThrowError(captured);
 			expect(dumped(under(probe, 'user_nodes'))).toEqual({
 				sql: `WITH user_nodes ${ids} ${walkSql('probe.user_nodes', 2)}`,
 				params: [[1], [1], [null]],
 			});
 		});
-		it('walks from VALUES under a CTE of another name', () => {
+		it('walks from batchValues under a CTE of another name', () => {
 			expect(dumped(under(base, 'ids'))).toEqual({
 				sql: `WITH ids ${ids} ${walkSql('user_nodes', 2)}`,
 				params: [[1], [1], [null]],
@@ -1364,7 +1364,7 @@ posts | select id, node.* | limit node 1`),
 				params: [],
 			});
 		});
-		it('walks from VALUES whose alias is the SQL name of the table', () => {
+		it('walks from batchValues whose alias is the SQL name of the table', () => {
 			const preserved = createOrm({ schema: selfRelated, adapter });
 			expect(dumped(walk(preserved))).toEqual({
 				sql: walkSql('"userNodes"', 1),
