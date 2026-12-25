@@ -272,7 +272,8 @@ describe('#484 generated DROP guards', () => {
 				CREATE TABLE ${schema}.employees (id integer PRIMARY KEY);
 				ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
 				CREATE POLICY a ON ${schema}.employees FOR SELECT USING (id > 1);
-				CREATE POLICY p ON ${schema}.employees TO ${reader}, ${writer} USING (id > 0)`);
+				CREATE POLICY p ON ${schema}.employees TO ${reader}, ${writer} USING (id > 0) WITH CHECK (id > 5);
+				CREATE POLICY c ON ${schema}.employees`);
 			const plan = async (
 				policies: readonly PolicyIR[] | undefined,
 				rlsEnabled: 'true' | 'false' | 'undefined' = 'true',
@@ -305,13 +306,17 @@ export default db;
 				name: 'p',
 				roles: [reader, writer],
 				using: '(id > 0)',
+				withCheck: '(id > 5)',
 			};
+			const c: PolicyIR = { name: 'c' };
+			const { withCheck: _check, ...unchecked } = p;
+			const { using: _using, ...unfiltered } = a;
 			const outcomes: Record<string, unknown> = {};
 			for (const [label, policies] of Object.entries({
 				'as in the database': [a, { ...p, command: 'ALL' as const }],
 				'roles in the other order': [a, { ...p, roles: [writer, reader] }],
 				'a role twice': [a, { ...p, roles: [reader, writer, reader] }],
-				'policies in the other order': [p, a],
+				'policies in the other order': [p, c, a],
 				'permissive written': [{ ...a, permissive: true }, p],
 				'public written': [{ ...a, roles: ['public'] }, p],
 				'no role written': [{ ...a, roles: [] }, p],
@@ -328,12 +333,20 @@ export default db;
 					{ ...p, roles: [reader, writer, 'public_reader'] },
 				],
 				'another command': [{ ...a, command: 'DELETE' as const }, p],
-				'a check': [a, { ...p, withCheck: '(id > 5)' }],
+				'a check more': [{ ...a, withCheck: '(id > 5)' }, p],
+				'another check': [a, { ...p, withCheck: '(id > 6)' }],
+				'a check less': [a, unchecked],
+				'a predicate more': [a, p, { ...c, using: '(id > 2)' }],
+				'a predicate less': [unfiltered, p],
 				'another name': [{ ...a, name: 'b' }, p],
 				'a policy more': [a, p, { ...a, name: 'b' }],
-				'a policy less': [a],
+				'a policy less': [a, c],
 			}))
-				outcomes[label] = await plan(policies);
+				outcomes[label] = await plan(
+					policies.some(({ name }) => name === 'c')
+						? policies
+						: [...policies, c],
+				);
 			expect(outcomes).toEqual({
 				'as in the database': 'no-drift',
 				'roles in the other order': 'no-drift',
@@ -352,19 +365,33 @@ export default db;
 				'another role': 'unsupported',
 				'one role more': 'unsupported',
 				'another command': 'unsupported',
-				'a check': 'unsupported',
+				'a check more': 'unsupported',
+				'another check': 'unsupported',
+				'a check less': 'unsupported',
+				'a predicate more': 'unsupported',
+				'a predicate less': 'unsupported',
 				'another name': 'unsupported',
 				'a policy more': 'unsupported',
 				'a policy less': 'unsupported',
 			});
 			// What the schema leaves out is not compared (#2150).
 			expect(await plan(undefined, 'undefined')).toBe('no-drift');
-			expect(await plan([a, p], 'undefined')).toBe('no-drift');
-			expect(await plan([a, p], 'false')).toBe('unsupported');
+			expect(await plan(undefined, 'true')).toBe('no-drift');
+			expect(await plan(undefined, 'false')).toBe('unsupported');
+			const live = [a, p, c];
+			expect(await plan(live, 'undefined')).toBe('no-drift');
+			expect(await plan(live, 'false')).toBe('unsupported');
+			expect(await plan([a, c], 'undefined')).toBe('unsupported');
+			expect(await plan([], 'undefined')).toBe('unsupported');
+			await pool.query(
+				`ALTER TABLE ${schema}.employees DISABLE ROW LEVEL SECURITY`,
+			);
+			expect(await plan(live, 'false')).toBe('no-drift');
+			expect(await plan([a, c], 'false')).toBe('unsupported');
 			await pool.query(`
 				DROP POLICY a ON ${schema}.employees;
 				DROP POLICY p ON ${schema}.employees;
-				ALTER TABLE ${schema}.employees DISABLE ROW LEVEL SECURITY`);
+				DROP POLICY c ON ${schema}.employees`);
 			expect(await plan([], 'false')).toBe('no-drift');
 			expect(await plan([], 'true')).toBe('unsupported');
 			expect(await plan([a], 'false')).toBe('unsupported');
