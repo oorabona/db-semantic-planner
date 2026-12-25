@@ -936,8 +936,8 @@ if (result.kind !== 'no-drift') throw new Error(`expected no-drift, got ${result
 
 ## Going back to version 13.2.0
 
-Version 13.2.0 of `@dbsp/adapter-pgsql` can check, migrate and adopt on a database that the next major
-version has used, with a model written for 13.2.0. Finish any interrupted migration or stored plan
+Version 13.2.0 of `@dbsp/adapter-pgsql` can check, migrate and adopt on a database that version 14.0.0
+has used, with a model written for 13.2.0. Finish any interrupted migration or stored plan
 first. Version 13.2.0 does not see the attributes of foreign keys that it cannot declare, such as
 `MATCH FULL`: it reports no drift on them.
 

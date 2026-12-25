@@ -1,11 +1,12 @@
 ---
-title: Upgrading to the next major
+title: Upgrading to core 12 and adapter-pgsql 14
 ---
 
-# Upgrading to the next major
+# Upgrading to core 12 and adapter-pgsql 14
 
-This page is for code written against `@dbsp/core` 11.2 and `@dbsp/adapter-pgsql` 13.2, the published releases,
-that moves to the next major. Read it in order:
+This page is for code written against `@dbsp/core` 11.2 and `@dbsp/adapter-pgsql` 13.2 that moves to the releases
+published together: `@dbsp/types` 11.0.0, `@dbsp/nql` 6.0.0, `@dbsp/core` 12.0.0, `@dbsp/adapter-pgsql` 14.0.0,
+`@dbsp/cli` 9.0.0 and `@dbsp/mcp-server` 2.0.28. Read it in order:
 
 1. [What gives another answer without an error](#what-gives-another-answer-without-an-error): nothing else will
    warn you about these.
@@ -1279,8 +1280,8 @@ To keep the integer division, write `salary / 7`.
 
 ## What to check in the database before the upgrade
 
-These changes compare the database with the schema more strictly. Run `dbsp verify` against each database with the
-next major before you apply a plan.
+These changes compare the database with the schema more strictly. Run `dbsp verify` against each database with
+`@dbsp/cli` 9.0.0 before you apply a plan.
 
 ### A UNIQUE constraint over several columns that the schema does not declare
 
