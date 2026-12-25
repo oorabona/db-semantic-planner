@@ -79,6 +79,7 @@ import { InvalidOperationError, validateIdentifier } from './errors.js';
 import type { PredicateRef } from './expressions.js';
 import type { QueryBuilder } from './query-builder-types.js';
 import { explicitWhereCondition } from './read-condition.js';
+import type { JsonValue } from './schema.js';
 import type {
 	SubqueryBuilder,
 	SubqueryExpression,
@@ -187,6 +188,16 @@ export type ExpressionLeftOperand = Exclude<
 	string | ColumnRef<string, string, unknown>
 >;
 
+/** An object that is read is compared only when the column also takes it. */
+type ComparableValue<V, TSql> = unknown extends TSql
+	? V
+	: TSql | Exclude<V, object> | Extract<V, Date>;
+
+/** PostgreSQL has no array of arrays, so a list holds no array but a JSON one. */
+type ListedValue<V, TSql> = [JsonValue[]] extends [TSql]
+	? ComparableValue<V, TSql>
+	: Exclude<ComparableValue<V, TSql>, readonly unknown[]>;
+
 /** @internal */
 export interface NamedComparison<
 	C extends string,
@@ -219,7 +230,7 @@ type ComparisonFilter = {
 		C extends string,
 		V,
 		TSql,
-		const R extends V | (unknown extends TSql ? never : TSql) | ValueExpression,
+		const R extends ComparableValue<V, TSql> | ValueExpression,
 	>(
 		field: ColumnRef<T, C, V, TSql>,
 		value: R,
@@ -232,7 +243,7 @@ type ComparisonFilter = {
 	/** With the four types written in the call, which leaves `value` unchecked until the SQL is built. */
 	<T extends string, C extends string, V, TSql>(
 		field: ColumnRef<T, C, V, TSql>,
-		value: V | (unknown extends TSql ? never : TSql) | ValueExpression,
+		value: ComparableValue<V, TSql> | ValueExpression,
 	): NamedComparison<never>;
 	<const L extends ExpressionLeftOperand, const V>(
 		field: L,
@@ -399,7 +410,7 @@ export function like(
  */
 export function inArray<T extends string, C extends string, V, TSql>(
 	field: ColumnRef<T, C, V, TSql>,
-	values: readonly (V | (unknown extends TSql ? never : TSql))[],
+	values: readonly ListedValue<V, TSql>[],
 ): WhereInIntent;
 export function inArray<const C extends string>(
 	field: C,
