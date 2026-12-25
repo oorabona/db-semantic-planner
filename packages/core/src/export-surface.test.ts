@@ -174,17 +174,19 @@ const internalAdditions = [
 	'invisibleQualifierMessage',
 	'severalBranchesMessage',
 	// An introspected model as a schema: the CLI prints it (#1904).
+	'casingChanges',
+	'introspectionWarnings',
 	'notExpressedMessage',
 	'schemaName',
 	'translatedPrimaryKey',
 	'translateIntrospectedModel',
+	'withoutTemporalForeignKeys',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = [
 	'PlanScope',
 	// The answers and the result of that translation.
 	'NotExpressed',
-	'SchemaTranslationAnswers',
 	'TranslatedSchema',
 ];
 const rootNames = [

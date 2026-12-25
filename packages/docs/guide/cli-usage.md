@@ -56,10 +56,20 @@ of the columns `ON DELETE` changes, of its timing or of its enforcement counts a
 a replacement. `dbsp verify` names both values of each: its issue has the type
 `fk_on_delete_mismatch` when `ON DELETE` differs, `fk_definition_mismatch`
 otherwise. An ordinary foreign key that the database does not enforce and the
-schema does is reported only as `fk_not_enforced`, with the statement that
-repairs it; verify again after it to read the other differences. A temporal
+schema does is reported as `fk_not_enforced`, with the statement that
+repairs it, and as `fk_name_mismatch` if its name differs too; verify again after the
+repair to read the other differences. A temporal
 foreign key (`PERIOD`) that the schema does not declare, on a table it declares,
 is no change to apply; `verify` gives it a warning, `fk_temporal_undeclared`.
+
+`verify` also gives an error, `fk_name_mismatch`, for a foreign key whose name in the
+database is not the [declared one](/guide/schema-versioning#keys-and-foreign-keys). It gives the statement
+that renames it, or says that another constraint of the table has the declared name. `plan` and `apply` ignore that difference. The text output doubles
+each backslash of a name; copy the statement from the `--json` output then.
+When another constraint of the table has the name of a foreign key to add,
+`verify` gives the error `fk_name_taken` and `apply` refuses the plan. Both do the same, with the error
+`fk_ambiguous`, when several foreign keys that differ have the columns and the reference of the declared
+one and none has its name.
 
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
@@ -100,6 +110,7 @@ Both take another one, built from all the columns, the table or the constraint n
 when you export again after adding a foreign key, a name can disappear from the file, but
 it does not move to another foreign key. In the rare case where no name is left, `introspect`
 writes no file and lists the names that it tried.
+[`getSchemaFromDb()`](/guide/schema#names-in-an-introspected-schema) gives the same names.
 
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.

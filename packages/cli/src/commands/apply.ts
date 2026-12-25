@@ -21,7 +21,7 @@ import {
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,
 	lockPgJournalRun,
-	modelForDeclaredAdoption,
+	modelForRecordedAdoption,
 } from '@dbsp/adapter-pgsql/internal';
 import {
 	acquireExclusiveTransitionLease,
@@ -1448,7 +1448,7 @@ async function runApplyInternal(
 								// Outcome protocol provides its claimed pg session here. It is
 								// intentionally not the outer pool held by runApply.
 								executor,
-								model: modelForDeclaredAdoption(step.lifecycle.shape),
+								model: modelForRecordedAdoption(step.lifecycle.shape),
 								schema: recordedSchema,
 								dbCasing: material.dbCasing,
 								...(catalogRead === undefined ? {} : { catalogRead }),

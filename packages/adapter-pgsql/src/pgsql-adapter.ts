@@ -88,6 +88,7 @@ import {
 	compiledQueryFromProjection,
 	requiresUnnamedCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
+import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import {
 	type ConnectionAvailability,
 	cursorSlotsOf,
@@ -600,6 +601,7 @@ function materializeExecutedResultRow(
 	}
 }
 
+import { pgSchemaTranslationAnswers } from './schema-translation.js';
 import {
 	compileSetOperationEnvelope as compileSetOperationEnvelopeImpl,
 	type SetOperationLeafCompiler,
@@ -5706,6 +5708,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/** PostgreSQL dialect capabilities for planner strategy selection */
 	get dialectCapabilities(): DialectCapabilities {
 		return POSTGRESQL_CAPABILITIES;
+	}
+
+	/** What a schema made from the introspected model asks of PostgreSQL. */
+	get schemaTranslation(): SchemaTranslationAnswers {
+		return pgSchemaTranslationAnswers;
 	}
 
 	/**
