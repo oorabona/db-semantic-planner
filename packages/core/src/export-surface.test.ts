@@ -1,7 +1,19 @@
-import { readFileSync } from 'node:fs';
+import {
+	cpSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 type Row = { name: string; kind: string; origin?: string };
 type Entry = { declarations: Row[]; runtime: string[] };
@@ -48,12 +60,57 @@ const rootAdditions = [
 	// The EXISTS filters over a structured subquery (#1730, #1140).
 	'existsSubquery',
 	'notExistsSubquery',
+	// The run-time check of a column name (#1729).
+	'columnName',
 	// count(), sum(), avg(), min() and max() as typed expressions (#1920).
 	'avg',
 	'count',
 	'max',
 	'min',
 	'sum',
+];
+// Named by the declarations of a project that exports helpers without writing
+// their return types; the last test of this file says which are needed (#1729).
+const inferredTypes = [
+	'AggOrderByArg',
+	'AliasedExprColumn',
+	'AllColumns',
+	'BareOf',
+	'BodyOf',
+	'ColumnRefBase',
+	'InferDB',
+	'InferDBInput',
+	'LeafBare',
+	'LeafQualified',
+	'LeafUses',
+	'ListHierarchyOptions',
+	'NamedAnd',
+	'NamedComparison',
+	'NamedOr',
+	'NqlCompilerOptions',
+	'NqlRawFragment',
+	'OuterOf',
+	'QualifiedOf',
+	'RawReadOptions',
+	'RawSqlStatement',
+	'RecursivePlanReport',
+	'RefDefinition',
+	'RowSource',
+	'SameUses',
+	'SelectExpressionResult',
+	'StagedTransitionOrchestrator',
+	'TableRefBase',
+	'Uses',
+	'ValueExpression',
+	'WhereAnyIntent',
+	'WhereExistsIntent',
+	'WhereExistsSubqueryIntent',
+	'WhereExpressionIntent',
+	'WhereNotExistsIntent',
+	'WhereNotExistsSubqueryIntent',
+	'WhereOnlyPredicate',
+	'WhereRelationFilterIntent',
+	'WindowBuilder',
 ];
 // The leaf type of the expression constructors' public signatures (ADR 0011, #1045).
 const rootTypeAdditions = [
@@ -66,11 +123,18 @@ const rootTypeAdditions = [
 	'SetOperationOrderBySpec',
 	// The options of explain() (#1818).
 	'ExplainReadOptions',
+	// The parameter type of a helper that takes any query (#1842).
+	'AnyQueryBuilder',
 	// Declared multi-column UNIQUE constraints (#1763).
 	'SchemaUniqueConstraintOptions',
 	// The field an aggregate helper reads and the expression type (#1920).
 	'AggregateField',
 	'AggregateExpressionRef',
+	// The values of interval, point and circle columns (#1922).
+	'IntervalValue',
+	'PointValue',
+	'CircleValue',
+	...inferredTypes,
 ];
 const internalAdditions = [
 	// The mutation value rule's leaf and resolver (ADR 0011 delivery 4).
@@ -176,7 +240,10 @@ const internalRuntime = [
 ];
 
 // Read the built declaration target from the package exports map, never src/index.ts.
-function declarations(subpath: '.' | './internal') {
+function declarations(
+	subpath: '.' | './internal',
+	kind: 'every' | 'value' = 'every',
+) {
 	const file = fileURLToPath(
 		new URL('../' + manifest.exports[subpath].types, import.meta.url),
 	);
@@ -191,8 +258,18 @@ function declarations(subpath: '.' | './internal') {
 	const checker = program.getTypeChecker();
 	const symbol = checker.getSymbolAtLocation(source);
 	if (!symbol) throw new Error('No module symbol: ' + file);
+	const isValue = (entry: ts.Symbol) => {
+		const target =
+			entry.flags & ts.SymbolFlags.Alias
+				? checker.getAliasedSymbol(entry)
+				: entry;
+		return (target.flags & ts.SymbolFlags.Value) !== 0;
+	};
 	return sorted(
-		checker.getExportsOfModule(symbol).map((symbol) => symbol.name),
+		checker
+			.getExportsOfModule(symbol)
+			.filter((entry) => kind === 'every' || isValue(entry))
+			.map((entry) => entry.name),
 	);
 }
 
@@ -203,6 +280,14 @@ describe('built package export surface (#860)', () => {
 	it('internal declaration exports follow the exact union', () => {
 		expect(declarations('./internal')).toEqual(sorted(internalNames));
 	});
+	it('declares as a value only what the module exports', async () => {
+		const root = await import('@dbsp/core');
+		const internal = await import('@dbsp/core/internal');
+		expect(declarations('.', 'value')).toEqual(Object.keys(root).sort());
+		expect(declarations('./internal', 'value')).toEqual(
+			Object.keys(internal).sort(),
+		);
+	}, 60_000);
 	it('root runtime exports follow the same subtraction', async () => {
 		const entry = await import('@dbsp/core');
 		expect(Object.keys(entry).sort()).toEqual(sorted(rootRuntime));
@@ -210,5 +295,183 @@ describe('built package export surface (#860)', () => {
 	it('internal runtime exports follow the same union', async () => {
 		const entry = await import('@dbsp/core/internal');
 		expect(Object.keys(entry).sort()).toEqual(sorted(internalRuntime));
+	});
+});
+
+describe('a project that emits declarations (#1729)', () => {
+	const fixture = 'exported-helpers.fixture.ts';
+	let root: string;
+	let entry: string;
+	let options: ts.CompilerOptions;
+	let host: ts.CompilerHost;
+	let program: ts.Program;
+	let source: ts.SourceFile;
+	const messages = (diagnostics: readonly ts.Diagnostic[]) =>
+		diagnostics.map(
+			({ file, start = 0, messageText }) =>
+				`${file ? `${path.basename(file.fileName)}:${file.getLineAndCharacterOfPosition(start).line + 1}` : ''}: ${ts.flattenDiagnosticMessageText(messageText, ' ')}`,
+		);
+	const problemsOf = (checked: ts.Program) =>
+		messages(ts.getPreEmitDiagnostics(checked));
+
+	// The project sees the packed files of the package, and the packages these
+	// depend on only through them, as pnpm lays them out.
+	beforeAll(() => {
+		root = realpathSync(mkdtempSync(path.join(tmpdir(), 'dbsp-declarations-')));
+		const store = path.join(root, 'node_modules/.pnpm/core/node_modules');
+		const directory = fileURLToPath(new URL('..', import.meta.url));
+		const pack = (from: string, name: string) => {
+			const to = path.join(store, name);
+			const { files, dependencies } = JSON.parse(
+				readFileSync(path.join(from, 'package.json'), 'utf8'),
+			);
+			for (const file of ['package.json', ...files])
+				cpSync(path.join(from, file), path.join(to, file), {
+					recursive: true,
+					filter: (source) => !/\.(js|cjs|map)$/.test(source),
+				});
+			for (const dependency of Object.keys(dependencies ?? {})) {
+				const source = realpathSync(
+					path.join(from, 'node_modules', dependency),
+				);
+				if (existsSync(path.join(store, dependency))) continue;
+				if (dependency.startsWith('@dbsp/')) pack(source, dependency);
+				else symlinkSync(source, path.join(store, dependency));
+			}
+		};
+		pack(directory, manifest.name);
+		mkdirSync(path.join(root, 'node_modules/@dbsp'));
+		symlinkSync(
+			path.join(store, manifest.name),
+			path.join(root, 'node_modules/@dbsp/core'),
+		);
+		writeFileSync(path.join(root, 'package.json'), '{ "type": "module" }');
+		entry = path.join(root, fixture);
+		cpSync(new URL(fixture, import.meta.url), entry);
+		options = {
+			target: ts.ScriptTarget.ES2023,
+			module: ts.ModuleKind.NodeNext,
+			moduleResolution: ts.ModuleResolutionKind.NodeNext,
+			strict: true,
+			skipLibCheck: false,
+			declaration: true,
+			types: ['node'],
+			typeRoots: [path.join(directory, 'node_modules/@types')],
+		};
+		// Nothing installed above the temporary directory belongs to the project.
+		host = ts.createCompilerHost(options);
+		const { directoryExists, fileExists } = host;
+		const above = path.join(path.dirname(root), 'node_modules');
+		host.directoryExists = (name) =>
+			!name.startsWith(above) && directoryExists?.(name) === true;
+		host.fileExists = (name) => !name.startsWith(above) && fileExists(name);
+		program = ts.createProgram([entry], options, host);
+		source = program.getSourceFile(entry) as ts.SourceFile;
+	}, 60_000);
+	afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+	it('names the type of every exported helper', () => {
+		expect(problemsOf(program)).toEqual([]);
+	}, 60_000);
+
+	it('writes declarations that another project can read', () => {
+		const emitted = path.join(root, 'emitted');
+		const { diagnostics } = program.emit(
+			undefined,
+			(file, text) => {
+				mkdirSync(emitted, { recursive: true });
+				writeFileSync(path.join(emitted, path.basename(file)), text);
+			},
+			undefined,
+			true,
+		);
+		expect(messages(diagnostics)).toEqual([]);
+		// The other project uses what it reads: a helper keeps its column name.
+		const user = path.join(emitted, 'user.ts');
+		writeFileSync(
+			user,
+			`import { orm, isOne } from './${path.basename(entry, '.ts')}.js';
+orm.select('employees').where(isOne('id'));
+// @ts-expect-error not a column of employees
+orm.select('employees').where(isOne('nope'));
+`,
+		);
+		expect(problemsOf(ts.createProgram([user], options, host))).toEqual([]);
+	}, 60_000);
+
+	it('calls every function of the package, and every method of the ORM and of a query', () => {
+		const checker = program.getTypeChecker();
+		const declarationOf = (
+			symbol: ts.Symbol | undefined,
+		): ts.Declaration | undefined => {
+			const target =
+				symbol && symbol.flags & ts.SymbolFlags.Alias
+					? checker.getAliasedSymbol(symbol)
+					: symbol;
+			const declaration = target?.declarations?.[0];
+			// `const { eq } = core`: the function is the member it names.
+			return declaration && ts.isBindingElement(declaration)
+				? declarationOf(
+						checker
+							.getTypeAtLocation(declaration.parent)
+							.getProperty(declaration.name.getText()),
+					)
+				: declaration;
+		};
+		const used = new Set<ts.Declaration | undefined>();
+		const visit = (node: ts.Node): void => {
+			const callee = ts.isCallExpression(node)
+				? node.expression
+				: ts.isTaggedTemplateExpression(node)
+					? node.tag
+					: undefined;
+			const named =
+				callee && ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+			if (named) used.add(declarationOf(checker.getSymbolAtLocation(named)));
+			// A member that is not a method is only read.
+			if (
+				ts.isPropertyAccessExpression(node) &&
+				checker.getTypeAtLocation(node).getCallSignatures().length === 0
+			)
+				used.add(declarationOf(checker.getSymbolAtLocation(node.name)));
+			ts.forEachChild(node, visit);
+		};
+		visit(source);
+		const imported = source.statements.find(ts.isImportDeclaration);
+		const symbol =
+			imported && checker.getSymbolAtLocation(imported.moduleSpecifier);
+		if (!symbol) throw new Error('The project does not find @dbsp/core');
+		const exported = checker.getExportsOfModule(symbol).map((entry) => ({
+			name: entry.name,
+			target:
+				entry.flags & ts.SymbolFlags.Alias
+					? checker.getAliasedSymbol(entry)
+					: entry,
+		}));
+		const functions = exported.filter(
+			({ target }) =>
+				target.flags & ts.SymbolFlags.Value &&
+				!(target.flags & ts.SymbolFlags.Class) &&
+				checker.getTypeOfSymbolAtLocation(target, source).getCallSignatures()
+					.length > 0,
+		);
+		const methods = exported
+			.filter(({ name }) => name === 'OrmInstance' || name === 'QueryBuilder')
+			.flatMap(({ target }) =>
+				checker
+					.getDeclaredTypeOfSymbol(target)
+					.getProperties()
+					.map((member) => ({ name: member.name, target: member })),
+			);
+		expect(functions.length).toBeGreaterThan(90);
+		expect(methods.length).toBeGreaterThan(60);
+		expect(
+			[...functions, ...methods]
+				.filter(
+					({ name, target }) =>
+						!name.startsWith('__@') && !used.has(declarationOf(target)),
+				)
+				.map(({ name }) => name),
+		).toEqual([]);
 	});
 });

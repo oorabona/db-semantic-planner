@@ -28,13 +28,14 @@ import type { ModelIR } from '../model-ir.js';
 import { ExecutionError, InvalidOperationError } from './errors.js';
 import { hasAfterQueryHooks, hasHooks, type QueryResultType } from './hooks.js';
 import { validateLimit } from './limit-validation.js';
+import type { GivenQuery } from './query-builder-types.js';
 import {
 	leftmostOperand,
 	type ReadHookRuntime,
 	runStatementRead,
 } from './read-with-hooks.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
-import type { NullsPosition, QueryBuilder, SortDirection } from './types.js';
+import type { NullsPosition, SortDirection } from './types.js';
 
 /** One key of a set operation's order: an output column of its first query. */
 export interface SetOperationOrderBySpec {
@@ -53,12 +54,10 @@ export interface SetOperationOrderBySpec {
  * free. It requires the same number of columns, with a common type at each
  * position.
  */
-// biome-ignore lint/suspicious/noExplicitAny: a combined query can have any filter type and source
-export type SetOperand = QueryBuilder<any, any, any>;
+export type SetOperand = GivenQuery;
 
 /** A query with the same row type, whatever it reads or filters. */
-// biome-ignore lint/suspicious/noExplicitAny: only the row type matters here
-export type SameRowOperand<TResult> = QueryBuilder<TResult, any, any>;
+export type SameRowOperand<TResult> = GivenQuery<TResult>;
 
 /**
  * The rows of queries with different columns keep the names of the first

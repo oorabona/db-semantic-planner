@@ -1299,10 +1299,10 @@ it('aggregates the join that the alias names, and refuses the name of a table jo
 				dbCasing: 'snake_case',
 			}),
 		});
-		const sum = (field: string) =>
+		const sum = (field: 'caller.weight' | 'callee.weight' | 'symbols.weight') =>
 			orm.select('calls').join('caller').join('callee').sum(field, 's').all();
 		const totals = [];
-		for (const field of ['caller.weight', 'callee.weight'])
+		for (const field of ['caller.weight', 'callee.weight'] as const)
 			totals.push(await sum(field));
 		expect(totals).toEqual([[{ s: 20n }], [{ s: 3200n }]]);
 		await expect((async () => sum('symbols.weight'))()).rejects.toThrow(
@@ -1361,7 +1361,7 @@ it('reads in every position the table joined under the name of a CTE, and the CT
 		const value = exprRef(name);
 		const body = () =>
 			subquery('others').where(eq('scoreValue', outerRef(name)));
-		type Build = (q: any) => any;
+		type Build = (q: any, field?: string) => any;
 		const x =
 			(expression: unknown): Build =>
 			(q) =>
@@ -1454,21 +1454,21 @@ it('reads in every position the table joined under the name of a CTE, and the CT
 			[
 				'ORDER BY field',
 				'id',
-				(q) => q.columns(['id']).where(two).orderBy(name),
+				(q, field = name) => q.columns(['id']).where(two).orderBy(field),
 				[1, 2],
 				[2, 1],
 			],
 			[
 				'GROUP BY',
 				'length',
-				(q) => q.columns([count().as('x')]).groupBy([name]),
+				(q, field = name) => q.columns([count().as('x')]).groupBy([field]),
 				2,
 				3,
 			],
 			[
 				'DISTINCT ON',
 				'length',
-				(q) => q.columns(['id']).distinctOn(name),
+				(q, field = name) => q.columns(['id']).distinctOn(field),
 				2,
 				3,
 			],
@@ -1538,12 +1538,26 @@ it('reads in every position the table joined under the name of a CTE, and the CT
 				[2],
 			],
 		];
+		// These take the name of a relation too: a CTE is read there by its alias.
+		const BY_ALIAS = ['ORDER BY field', 'GROUP BY', 'DISTINCT ON'];
 		for (const [position, key, build, ofTable, ofCte] of POSITIONS)
 			for (const [table, alias, expected] of [
 				['accounts', 'walk', ofTable],
 				['walk', 'w', ofCte],
 			] as const) {
-				const result = await rows(table, alias, build);
+				const byAlias = table === 'walk' && BY_ALIAS.includes(position);
+				if (byAlias)
+					await expect(
+						(async () => rows(table, alias, build))(),
+						position,
+					).rejects.toThrow(
+						new Error(
+							"Qualifier 'walk' is not visible in this query. The query reads 'users', 'w'. A table or a CTE joined under an alias is read by that alias.",
+						),
+					);
+				const result = await rows(table, alias, (q) =>
+					byAlias ? build(q, 'w.scoreValue') : build(q),
+				);
 				expect(
 					key === 'length' ? result.length : result.map((row) => row[key]),
 					`${position}, ${table} joined as ${alias}`,
@@ -1614,7 +1628,7 @@ it('reads the range that a name finds, by its table, its CTE or its relation pat
 							on: eq('employees.id', exprRef('b.id')),
 						})
 						.columns(['id', exprRef('bonus.pointValue').as('bonus')])
-						.orderBy('bonus.pointValue'),
+						.orderBy(exprRef('bonus.pointValue')),
 				)
 				.all(),
 		).resolves.toEqual([
@@ -1625,7 +1639,7 @@ it('reads the range that a name finds, by its table, its CTE or its relation pat
 			join: 'left',
 			select: { type: 'fields', fields: ['id'] },
 		} as const;
-		const ids = async (path: string) =>
+		const ids = async (path: `${string}.${string}`) =>
 			(
 				(await orm
 					.select('employees')
@@ -2007,7 +2021,7 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 						.all(),
 					alias,
 				).resolves.toEqual([{ id: 5 }]);
-		const branches = (column: string) =>
+		const branches = <const C extends `${string}.${string}`>(column: C) =>
 			[
 				caseWhen(eq('staff.id', 5), param([1, null]))
 					.else(exprRef(column))

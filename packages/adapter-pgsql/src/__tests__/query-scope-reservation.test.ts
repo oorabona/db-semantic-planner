@@ -27,7 +27,7 @@ it('refuses a manual join alias colliding with the root qualifier', () => {
 	expect(() =>
 		orm
 			.select('uses')
-			.join('files', { as: 'uses', on: eq('uses.file_id', ref('uses.id')) })
+			.join('files', { as: 'uses', on: eq('uses.id', ref('uses.id')) })
 			.dump(),
 	).toThrowError(new Error("Query scope already binds qualifier 'uses'."));
 });

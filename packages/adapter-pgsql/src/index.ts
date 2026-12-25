@@ -72,6 +72,7 @@ export {
 	type NonConvergentSchemaDiffSurface,
 	PartialIndexPredicateNewEnumValueError,
 	type PgSchemaDiff,
+	PolicyRolesUndeclaredError,
 	RawIndexPredicateFallbackError,
 	type ReferencedKeyKind,
 	type ReferencedKeyRemovalConflict,

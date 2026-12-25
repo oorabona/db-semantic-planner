@@ -110,6 +110,7 @@ import {
 	predicateScopes,
 	recordCursorCells,
 	resolveDeclaredRelationPath,
+	unknownColumnMessage,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type {
@@ -862,7 +863,7 @@ type StatementExecutionOptions = {
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
 	/** Set only for dbsp's own grouped scratch text: several results are expected. */
-	readonly severalCommands?: boolean;
+	readonly severalCommands?: (ran: number) => void;
 	readonly positional?: boolean;
 	/** Ask for text results whatever the binary setting of the client. */
 	readonly textResults?: true;
@@ -7940,9 +7941,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		);
 		if (rollbackOnlyScope)
 			registerPgGroupedTextSender(scoped, async (sql) => {
+				let commands = 0;
 				await scoped.executeQueryProtectingOpenTransaction(sql, undefined, {
-					severalCommands: true,
+					severalCommands: (ran) => {
+						commands = ran;
+					},
 				});
+				return commands;
 			});
 		return scoped;
 	}
@@ -9670,7 +9675,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					rawResult,
 					allowedScopeToken,
 				);
-				if (options.severalCommands !== true)
+				if (options.severalCommands !== undefined)
+					options.severalCommands(
+						Array.isArray(rawResult) ? rawResult.length : 1,
+					);
+				else
 					this.assertNoMultiCommandRawCall(
 						executor,
 						rawResult,
@@ -10295,7 +10304,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (column === '*') continue;
 			if (names.column(table, column) === undefined) {
 				throw new Error(
-					`Declared column '${table}.${column}' is missing from the physical inventory.`,
+					unknownColumnMessage({ kind: 'table', name: table }, column),
 				);
 			}
 		}
@@ -10331,7 +10340,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (column === '*') continue;
 			if (names.column(rootTable, column) === undefined) {
 				throw new Error(
-					`Declared column '${rootTable}.${column}' is missing from the physical inventory.`,
+					unknownColumnMessage({ kind: 'table', name: rootTable }, column),
 				);
 			}
 		}
@@ -10348,7 +10357,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (table !== rootTable) continue;
 			if (names.column(rootTable, column) === undefined) {
 				throw new Error(
-					`Declared column '${rootTable}.${column}' is missing from the physical inventory.`,
+					unknownColumnMessage({ kind: 'table', name: rootTable }, column),
 				);
 			}
 		}
@@ -10376,7 +10385,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const physical = names.column(table, column);
 		if (physical === undefined) {
 			throw new Error(
-				`Declared column "${table}.${column}" is missing from the physical inventory`,
+				unknownColumnMessage({ kind: 'table', name: table }, column),
 			);
 		}
 		return physical;

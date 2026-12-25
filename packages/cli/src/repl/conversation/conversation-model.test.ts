@@ -43,11 +43,16 @@ describe('ConversationManager', () => {
 		const entry = manager.addEntry('test');
 		const rows = Array.from({ length: 101 }, (_, i) => ({ id: i + 1 }));
 		const texts = rows.map(({ id }) => ({ id: `${id}` }));
+		const positions = {
+			rows: rows.map(({ id }) => [-id, id]),
+			texts: rows.map(({ id }) => [`${-id}`, `${id}`]),
+		};
 
 		const result = {
 			rows,
 			texts,
-			columns: ['id'],
+			repeated: positions,
+			columns: ['id', 'id'],
 			rowCount: 101,
 			executionTimeMs: 5,
 		};
@@ -65,9 +70,18 @@ describe('ConversationManager', () => {
 		);
 		expect(event.result.texts).toHaveLength(100);
 		expect(event.result.texts?.[99]).toEqual({ id: '100' });
+		const { repeated } = event.result;
+		expect(repeated?.rows).toHaveLength(100);
+		expect(repeated?.rows[0]).toEqual([-1, 1]);
+		expect(repeated?.rows[99]).toEqual([-100, 100]);
+		expect(repeated?.texts).toHaveLength(100);
+		expect(repeated?.texts[0]).toEqual(['-1', '1']);
+		expect(repeated?.texts[99]).toEqual(['-100', '100']);
 		// The panel and a batch report read the same result: it stays whole.
 		expect(result.rows).toHaveLength(101);
 		expect(result.texts).toHaveLength(101);
+		expect(positions.rows).toHaveLength(101);
+		expect(positions.texts).toHaveLength(101);
 	});
 
 	it('ignores appending to non-existent entry', () => {

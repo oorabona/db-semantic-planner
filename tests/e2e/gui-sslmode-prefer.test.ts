@@ -70,6 +70,7 @@ describe.runIf(process.env[LOCAL_CONTAINER_ENV] === '1')(
 				process.env.POSTGRES_IMAGE ??
 				'ghcr.io/oorabona/postgres:18-alpine-full';
 			noTlsContainer = await new PostgreSqlContainer(pgImage)
+				.withLabels({ autoclean: 'true' })
 				.withDatabase('e2e_test')
 				.withUsername('test')
 				.withPassword('test')

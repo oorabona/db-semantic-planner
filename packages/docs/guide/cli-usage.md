@@ -95,6 +95,17 @@ and one that is the replica identity of its table. `verify` reports it as inform
 write the schema with `dbsp introspect`, or add the constraints you want to keep to
 `uniqueConstraints`.
 
+PostgreSQL removes the partitions of a table with it. `apply` refuses, before it changes any
+table, a plan that removes a table with partitions when dbsp does not manage it, or when the plan
+does not remove each of its partitions first, or dbsp does not manage one of them. The refusal
+names the table with partitions when dbsp does not manage it; otherwise it names the partition and
+gives the statement that detaches it. The text output doubles each backslash of a name; copy the statement from the
+`--json` output then. To keep the partition, detach it, keep it in the schema file if it is in the
+same PostgreSQL schema, without `replace: true`, then run `apply` again.
+`apply` reads the partitions again just before it removes the table: when it finds a new one, it
+stops there, and the changes already made stay. Do not attach partitions while `apply` runs: one
+that is attached after that last read goes with the table.
+
 By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
 gives `user_name` back. Some database names do not come back: `"userName"` also
 becomes `user_name`, `"Accounts"` becomes `accounts`, and `account_i_d` becomes
@@ -185,6 +196,18 @@ In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant,
 `2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
+
+The reports write a number inside a JSON value or a `numeric[]` with the digits that PostgreSQL sent,
+also when JavaScript cannot hold it, unless the value is nested thousands of levels deep.
+In `db.value.equals` and the `rows` of `--format json`, such a number can be rounded, or `null` in
+`rows` when it is too large. The rest of such a value can change in a report: `NaN`
+can be `null`, a key written twice can have one value, and an array can lose its bounds. Cast the
+column to text to get exactly what PostgreSQL holds.
+
+When columns of a result have the same name, the CSV and table reports write each of them, in the
+order of the query, if the result has rows. The JSON report and the assertions `db.value.equals` and
+`db.output` read a value by its name, and get the last one. Give each column its own name with `AS`
+to read them all.
 
 ## `.dump` and `.load` do not copy a table
 

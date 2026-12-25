@@ -27,6 +27,7 @@ import { createOrm } from './orm.js';
 import { QueryBuilderImpl } from './query-builder.js';
 import { ref, schema } from './schema.js';
 import { outerRef, subquery } from './subquery-builder.js';
+import { columnName } from './table-ref-factory.js';
 import { createMockAdapter } from './test-utils.js';
 
 // ============================================================================
@@ -262,7 +263,7 @@ describe('cursorPaginate — error paths', () => {
 				...(hooked && { hooks }),
 			});
 			const read = order.reduce(
-				(query, column) => query.orderBy(column),
+				(query, column) => query.orderBy(columnName(o.tables.users, column)),
 				o.select('users').columns([...columns]),
 			);
 			const error = await read.cursorPaginate(options).catch((e) => e);
@@ -706,7 +707,7 @@ describe('ordering, grouping and aggregate leaf refusals (ADR 0011 delivery 3)',
 					'id',
 					orm
 						.select('posts')
-						.where(eq('user_id', outerRef('id')))
+						.where(eq('authorId', outerRef('id')))
 						.count({ as: 'n' }),
 				]),
 			message,
@@ -717,7 +718,7 @@ describe('ordering, grouping and aggregate leaf refusals (ADR 0011 delivery 3)',
 					'id',
 					subquery('posts')
 						.select('id')
-						.where(eq('user_id', outerRef('id'))),
+						.where(eq('authorId', outerRef('id'))),
 				]),
 			message,
 		);

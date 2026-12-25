@@ -1,3 +1,4 @@
+import type { LeafUses } from './column-names.js';
 /**
  * @module range
  * PostgreSQL range operator helpers — expression-level (ExpressionRef) API.
@@ -242,11 +243,11 @@ function objectForm(
  * @example rangeOverlaps('span', [1, 100], 'int4range')
  *          → span && int4range($1, $2)
  */
-export function rangeOverlaps(
-	column: ReferenceLeaf,
+export function rangeOverlaps<const L extends ReferenceLeaf>(
+	column: L,
 	range: readonly [unknown, unknown],
 	rangeType?: RangeType,
-): PredicateExpressionRef;
+): PredicateExpressionRef & LeafUses<L>;
 
 /**
  * Range OVERLAPS — object API: the column's range constructor, honouring
@@ -255,20 +256,26 @@ export function rangeOverlaps(
  * @example rangeOverlaps('dates', { lower: '2025-01-15', upper: '2025-01-20', bounds: '[]' })
  *          → dates && daterange($1, $2, '[]')
  */
-export function rangeOverlaps(
-	field: string | ColumnRef<string, string, unknown>,
+export function rangeOverlaps<
+	const L extends string | ColumnRef<string, string, unknown>,
+>(
+	field: L,
 	// #444: PostgreSQL only defines && for two ranges; keep scalar RHS rejected.
 	value: RangeValue,
-): WhereRangeIntent;
+): WhereRangeIntent & LeafUses<L>;
 
 /**
  * Range OVERLAPS — expression operand: `column && <expression>`. Supply a
  * compatible range expression or bind an array for an array column.
  */
-export function rangeOverlaps(
-	column: ReferenceLeaf,
-	value: ValueExpression,
-): PredicateExpressionRef | WhereRangeIntent;
+export function rangeOverlaps<
+	const L extends ReferenceLeaf,
+	const V extends ValueExpression,
+>(
+	column: L,
+	value: V,
+): (PredicateExpressionRef | WhereRangeIntent) &
+	LeafUses<L | Extract<V, ReferenceLeaf>>;
 
 export function rangeOverlaps(
 	fieldOrColumn: unknown,
@@ -303,11 +310,11 @@ export function rangeOverlaps(
  * @example rangeContains('dateRange', ['2024-06-15', '2024-06-15'])
  *          → dateRange @> daterange($1, $2)
  */
-export function rangeContains(
-	column: ReferenceLeaf,
+export function rangeContains<const L extends ReferenceLeaf>(
+	column: L,
 	range: readonly [unknown, unknown],
 	rangeType?: RangeType,
-): PredicateExpressionRef;
+): PredicateExpressionRef & LeafUses<L>;
 
 /**
  * Range CONTAINS — object API: a `RangeValue` (the column's range
@@ -315,19 +322,22 @@ export function rangeContains(
  *
  * @example rangeContains('date_range', { lower: '2025-01-01', upper: '2025-01-05' })
  */
-export function rangeContains(
-	field: string | ColumnRef<string, string, unknown>,
-	value: RangeOperand,
-): WhereRangeIntent;
+export function rangeContains<
+	const L extends string | ColumnRef<string, string, unknown>,
+>(field: L, value: RangeOperand): WhereRangeIntent & LeafUses<L>;
 
 /**
  * Range CONTAINS — expression operand: `column @> <expression>`. Bound scalar
  * points use the range's subtype. Bound arrays use the array column's type.
  */
-export function rangeContains(
-	column: ReferenceLeaf,
-	value: ValueExpression,
-): PredicateExpressionRef | WhereRangeIntent;
+export function rangeContains<
+	const L extends ReferenceLeaf,
+	const V extends ValueExpression,
+>(
+	column: L,
+	value: V,
+): (PredicateExpressionRef | WhereRangeIntent) &
+	LeafUses<L | Extract<V, ReferenceLeaf>>;
 
 export function rangeContains(
 	fieldOrColumn: unknown,
@@ -362,11 +372,11 @@ export function rangeContains(
  * @example rangeContainedBy('dateRange', ['2024-01-01', '2024-12-31'])
  *          → dateRange <@ daterange($1, $2)
  */
-export function rangeContainedBy(
-	column: ReferenceLeaf,
+export function rangeContainedBy<const L extends ReferenceLeaf>(
+	column: L,
 	range: readonly [unknown, unknown],
 	rangeType?: RangeType,
-): PredicateExpressionRef;
+): PredicateExpressionRef & LeafUses<L>;
 
 /**
  * Range CONTAINED BY — object API: the column's range constructor, honouring
@@ -374,20 +384,26 @@ export function rangeContainedBy(
  *
  * @example rangeContainedBy('event_dates', { lower: '2025-01-01', upper: '2025-12-31' })
  */
-export function rangeContainedBy(
-	field: string | ColumnRef<string, string, unknown>,
+export function rangeContainedBy<
+	const L extends string | ColumnRef<string, string, unknown>,
+>(
+	field: L,
 	// #444: scalar containment has the element on the left, not the RHS here.
 	value: RangeValue,
-): WhereRangeIntent;
+): WhereRangeIntent & LeafUses<L>;
 
 /**
  * Range CONTAINED BY — expression operand: `column <@ <expression>`. Supply
  * a compatible range expression or bind an array for an array column.
  */
-export function rangeContainedBy(
-	column: ReferenceLeaf,
-	value: ValueExpression,
-): PredicateExpressionRef | WhereRangeIntent;
+export function rangeContainedBy<
+	const L extends ReferenceLeaf,
+	const V extends ValueExpression,
+>(
+	column: L,
+	value: V,
+): (PredicateExpressionRef | WhereRangeIntent) &
+	LeafUses<L | Extract<V, ReferenceLeaf>>;
 
 export function rangeContainedBy(
 	fieldOrColumn: unknown,

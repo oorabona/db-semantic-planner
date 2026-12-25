@@ -36,13 +36,33 @@ export interface DbConnection {
 	rollbackTransaction(): Promise<void>;
 	/** Whether a transaction is currently active */
 	readonly inTransaction: boolean;
+	/**
+	 * Whether the session is in a transaction that may hold writes, which closing
+	 * it would roll back. PostgreSQL also counts a transaction that locked rows,
+	 * or that went back to a savepoint set before its writes.
+	 */
+	mayHoldUncommittedWrites(): Promise<boolean>;
+}
+
+/**
+ * The values of every column, by position. `rows` cannot hold them all when
+ * columns have the same name.
+ */
+export interface RepeatedColumns {
+	rows: unknown[][];
+	texts: (string | null)[][];
 }
 
 export interface ExecutionResult {
+	/** The rows by column name. A repeated name holds the last of its columns. */
 	rows: Record<string, unknown>[];
 	/** The text that PostgreSQL sent for each value of `rows`. */
 	texts?: Record<string, string | null>[];
+	/** Present when columns have the same name. */
+	repeated?: RepeatedColumns;
 	columns: string[];
+	/** The PostgreSQL type (OID) of each of `columns`. */
+	types?: number[];
 	rowCount: number;
 	/**
 	 * Sum of the counts of the INSERT, UPDATE, DELETE and MERGE statements sent,
@@ -55,25 +75,27 @@ export interface ExecutionResult {
 }
 
 /** Read the rows as the driver does, from the text of their values. */
-function parseRows(
-	texts: Record<string, string | null>[],
+function readRows(
+	texts: (string | null)[][],
 	fields: readonly pg.FieldDef[],
-): Record<string, unknown>[] {
-	// Like the driver, keep the last of the columns that have the same name.
-	const parsers = new Map(
-		fields.map(({ name, dataTypeID }) => [
-			name,
-			pg.types.getTypeParser(dataTypeID),
-		]),
+): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated'> {
+	const parsers = fields.map(({ dataTypeID }) =>
+		pg.types.getTypeParser(dataTypeID),
 	);
-	return texts.map((row) =>
-		Object.fromEntries(
-			Object.entries(row).map(([name, text]) => [
-				name,
-				text === null ? null : (parsers.get(name)?.(text) ?? null),
-			]),
-		),
+	const rows = texts.map((row) =>
+		row.map((text, i) => (text === null ? null : parsers[i]?.(text))),
 	);
+	// Like the driver, put the last value of a name where the name comes first.
+	const named = [...new Map(fields.map(({ name }, i) => [name, i]))];
+	const byName = <V>(values: V[][]): Record<string, V>[] =>
+		values.map((row) =>
+			Object.fromEntries(named.map(([name, i]) => [name, row[i] as V])),
+		);
+	return {
+		rows: byName(rows),
+		texts: byName(texts),
+		...(named.length < fields.length && { repeated: { rows, texts } }),
+	};
 }
 
 /**
@@ -132,7 +154,13 @@ export async function createDbConnection(
 		}
 		try {
 			const client = txClient;
-			await queryPgCheckout(client, () => client.query(sql));
+			const result = await queryPgCheckout(client, () => client.query(sql));
+			// PostgreSQL answers COMMIT with ROLLBACK when a statement has failed.
+			if (sql === 'COMMIT' && result.command === 'ROLLBACK') {
+				throw new Error(
+					'PostgreSQL rolled the transaction back because one of its statements failed',
+				);
+			}
 		} finally {
 			releasePgCheckout(txClient);
 			txClient = null;
@@ -150,34 +178,34 @@ export async function createDbConnection(
 		const target = txClient ?? pool;
 
 		try {
-			const answer: pg.QueryResult | pg.QueryResult[] = await queryPgCheckout(
-				target,
-				() =>
+			const answer: pg.QueryArrayResult | pg.QueryArrayResult[] =
+				await queryPgCheckout(target, () =>
 					target.query({
 						text: query,
 						values: [...params],
+						rowMode: 'array',
 						types: { getTypeParser: () => String },
 					}),
-			);
+				);
 			// A text with several statements gets one result for each.
 			// The rows shown are those of the last one.
 			const results = Array.isArray(answer) ? answer : [answer];
-			const poolResult = results.at(-1) as pg.QueryResult;
+			const poolResult = results.at(-1) as pg.QueryArrayResult;
 			const writes = results.filter(({ command }) =>
 				ROW_WRITING_COMMANDS.has(command),
 			);
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
 
-			const texts = (poolResult.rows ?? []) as Record<string, string | null>[];
-			const rows = parseRows(texts, poolResult.fields ?? []);
+			const result = readRows(poolResult.rows ?? [], poolResult.fields ?? []);
 			const columns = poolResult.fields?.map((f) => f.name) ?? [];
-			const rowCount = poolResult.rowCount ?? rows?.length ?? 0;
+			const types = poolResult.fields?.map((f) => f.dataTypeID) ?? [];
+			const rowCount = poolResult.rowCount ?? result.rows.length;
 
 			return {
-				rows,
-				texts,
+				...result,
 				columns,
+				types,
 				rowCount,
 				...(writes.length > 0 && {
 					affectedRows: writes.reduce(
@@ -260,6 +288,16 @@ export async function createDbConnection(
 
 		get inTransaction(): boolean {
 			return txClient !== null;
+		},
+
+		async mayHoldUncommittedWrites(): Promise<boolean> {
+			// A statement that runs on its own gets no transaction id for a read.
+			const result = await executeRaw(
+				'SELECT pg_catalog.txid_current_if_assigned() IS NOT NULL AS open',
+			);
+			// A transaction in which a statement failed refuses the question.
+			if (result.error !== undefined) return txClient !== null;
+			return result.rows[0]?.open === true;
 		},
 	};
 }
