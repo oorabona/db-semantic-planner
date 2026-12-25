@@ -387,8 +387,8 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 			);
 		});
 
-		// A join cannot carry a to-many relation.
-		it.runIf(strategy !== 'join')(
+		// A join, lateral or not, cannot carry a to-many relation.
+		it.runIf(strategy === 'json_agg')(
 			'reads to-many rows at one and two levels',
 			async () => {
 				const rows = (
@@ -397,10 +397,10 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 						.include('mids.leaves')
 						.orderBy('id')
 						.all()
-				).flatMap((top: Row) => [top.mids].flat()) as Row[];
+				).flatMap((top: Row) => top.mids) as Row[];
 				const mids = [byId(rows, 1), byId(rows, 2)];
 				check(mids[0], mids[1]);
-				check([mids[0]?.leaves].flat()[0], [mids[1]?.leaves].flat()[0]);
+				check(mids[0]?.leaves[0], mids[1]?.leaves[0]);
 			},
 		);
 	});
