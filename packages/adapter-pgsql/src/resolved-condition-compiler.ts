@@ -1308,6 +1308,13 @@ function compileResolvedConditionUnchecked(
 			const values = Array.isArray(tree.values.value)
 				? jsonDocuments(tree.values.value, jsonOf(tree.left, true))
 				: [];
+			// First, because it refuses a wrong composite declaration.
+			const type =
+				writeSourceType === 'pg_catalog.uuid'
+					? { cast: writeSourceType }
+					: writeSourceType === 'deferred'
+						? undefined
+						: comparisonType(tree.left, ctx, state);
 			const arrayType = leftType(tree.left, ctx, state);
 			if (arrayType !== undefined && isKnownNativeArrayType(arrayType)) {
 				// As for an empty IN list, no operand is compiled.
@@ -1321,16 +1328,7 @@ function compileResolvedConditionUnchecked(
 					true,
 				);
 			}
-			const node = compileAny(
-				left(tree.left),
-				values,
-				state,
-				writeSourceType === 'pg_catalog.uuid'
-					? { cast: writeSourceType }
-					: writeSourceType === 'deferred'
-						? undefined
-						: comparisonType(tree.left, ctx, state),
-			);
+			const node = compileAny(left(tree.left), values, state, type);
 			return writeSourceType === 'deferred'
 				? Object.assign(node, { deferredWriteSourceUuid: true })
 				: node;
@@ -1360,6 +1358,7 @@ function compileResolvedConditionUnchecked(
 				throw new Error(
 					`[in handler] Received a non-array value for operator '${tree.negated ? 'notIn' : 'in'}' on column '${tree.left.kind === 'aggregate' ? tree.left.function : tree.left.column}'. This is a compiler bug: expected a scalar array but received ${values == null ? String(values) : typeof values}. File a bug report.`,
 				);
+			const type = comparisonType(tree.left, ctx, state);
 			return compileInValues(
 				left(tree.left),
 				state,
@@ -1367,7 +1366,7 @@ function compileResolvedConditionUnchecked(
 				tree.negated,
 				leftType(tree.left, ctx, state),
 				supportsDialectCapability(ctx.dialectCapabilities, 'supportsArrayType'),
-				comparisonType(tree.left, ctx, state),
+				type,
 			);
 		}
 		case 'range': {
