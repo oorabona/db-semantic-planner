@@ -73,7 +73,6 @@ export type {
 // ARCH-005: Unified Schema API
 export {
 	type ColumnDef,
-	getSchemaFromDb,
 	isRef,
 	type JsonValue,
 	type ManyToManyDefinition,
@@ -90,6 +89,8 @@ export {
 	schema,
 	type TableDef,
 } from './dx/schema.js';
+// ARCH-006: Database introspection → Schema
+export { getSchemaFromDb } from './dx/schema-from-db.js';
 
 // ============================================================================
 // Conventions (pluralization and casing)
@@ -399,10 +400,7 @@ export type {
 	SameUses,
 	Uses,
 } from './dx/column-names.js';
-export type {
-	ExpressionPredicateRef,
-	WhereOnlyPredicateRef,
-} from './dx/expressions.js';
+export type { WhereOnlyPredicate } from './dx/expressions.js';
 export type { NamedAnd, NamedComparison, NamedOr } from './dx/filters.js';
 export type { NqlRawFragment } from './dx/nql.js';
 export type {

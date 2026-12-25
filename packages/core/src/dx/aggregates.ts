@@ -60,13 +60,7 @@ type AggregateValue<TValue, TNull, TOptions> = TOptions extends {
 			: TValue
 		: TValue;
 
-/**
- * An aggregate expression, with the type of the value it reads.
- *
- * `TValue` is the value without a `js` option; `TNull` is `null` for an
- * aggregate that gives `null` over no rows, and `never` for `count`.
- */
-export class AggregateExpressionRef<
+class AggregateExpression<
 	TValue = unknown,
 	TNull = null,
 > extends ExpressionRef {
@@ -98,7 +92,7 @@ export class AggregateExpressionRef<
 		options?: ExpressionReadOptions,
 	): AggregateExpressionRef<TValue, TNull> {
 		const named = super.as(alias, options);
-		return new AggregateExpressionRef(
+		return new AggregateExpression(
 			named.intent as AggregateExpressionIntent,
 		) as never;
 	}
@@ -120,12 +114,21 @@ export class AggregateExpressionRef<
 			NoInfer<OuterOf<this> | OuterOf<W>>,
 			NoInfer<BodyOf<this> | BodyOf<W>>
 		> {
-		return new AggregateExpressionRef({
+		return new AggregateExpression({
 			...this.intent,
 			filter: condition,
 		}) as never;
 	}
 }
+
+/**
+ * An aggregate expression, with the type of the value it reads.
+ *
+ * `TValue` is the value without a `js` option; `TNull` is `null` for an
+ * aggregate that gives `null` over no rows, and `never` for `count`.
+ */
+export interface AggregateExpressionRef<TValue = unknown, TNull = null>
+	extends AggregateExpression<TValue, TNull> {}
 
 function emptyField(helper: AggregateFunction): never {
 	throw new InvalidOperationError(
@@ -188,14 +191,14 @@ export function count<const F extends AggregateField | DistinctField = '*'>(
 	field?: F,
 ): AggregateExpressionRef<bigint, never> & LeafUses<F> {
 	if (field === undefined)
-		return new AggregateExpressionRef<bigint, never>({
+		return new AggregateExpression<bigint, never>({
 			kind: 'aggregate',
 			function: 'count',
 			field: '*',
 		});
 	if (field instanceof ExpressionRef && field.intent.kind === 'star')
 		throw new InvalidOperationError('count', 'count(*) is written count()');
-	return new AggregateExpressionRef<bigint, never>(
+	return new AggregateExpression<bigint, never>(
 		aggregate('count', field, true),
 	);
 }
@@ -209,9 +212,7 @@ export function count<const F extends AggregateField | DistinctField = '*'>(
 export function sum<const F extends AggregateField | DistinctField>(
 	field: F,
 ): AggregateExpressionRef & LeafUses<F> {
-	return new AggregateExpressionRef<unknown, null>(
-		aggregate('sum', field, true),
-	);
+	return new AggregateExpression<unknown, null>(aggregate('sum', field, true));
 }
 
 /**
@@ -223,9 +224,7 @@ export function sum<const F extends AggregateField | DistinctField>(
 export function avg<const F extends AggregateField | DistinctField>(
 	field: F,
 ): AggregateExpressionRef & LeafUses<F> {
-	return new AggregateExpressionRef<unknown, null>(
-		aggregate('avg', field, true),
-	);
+	return new AggregateExpression<unknown, null>(aggregate('avg', field, true));
 }
 
 /**
@@ -238,9 +237,7 @@ export function avg<const F extends AggregateField | DistinctField>(
 export function min<const F extends AggregateField>(
 	field: F,
 ): AggregateExpressionRef & LeafUses<F> {
-	return new AggregateExpressionRef<unknown, null>(
-		aggregate('min', field, false),
-	);
+	return new AggregateExpression<unknown, null>(aggregate('min', field, false));
 }
 
 /**
@@ -251,7 +248,5 @@ export function min<const F extends AggregateField>(
 export function max<const F extends AggregateField>(
 	field: F,
 ): AggregateExpressionRef & LeafUses<F> {
-	return new AggregateExpressionRef<unknown, null>(
-		aggregate('max', field, false),
-	);
+	return new AggregateExpression<unknown, null>(aggregate('max', field, false));
 }
