@@ -1101,9 +1101,11 @@ function firstPlanAddress(
 		return undefined;
 	const steps = (plan as { readonly steps?: unknown }).steps;
 	if (!Array.isArray(steps)) return undefined;
-	const from = steps.findIndex((step) => step?.stepKey === fromStepKey);
-	for (const step of steps.slice(Math.max(from, 0))) {
+	let reached = fromStepKey === undefined;
+	for (const step of steps) {
 		if (step === null || typeof step !== 'object') continue;
+		reached ||= step.stepKey === fromStepKey;
+		if (!reached) continue;
 		const candidate = step as {
 			readonly managedClaim?: { readonly address?: LedgerAddress };
 			readonly address?: LedgerAddress;
