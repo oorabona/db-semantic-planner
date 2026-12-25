@@ -3538,6 +3538,36 @@ void dbSchema.tables.parents.child;
 			}
 		});
 
+		it('leaves out a foreign key whose target key the role does not see (#2167)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.dept (code text PRIMARY KEY, name text);
+				CREATE TABLE $S.badge (dept_code text REFERENCES $S.dept (code), label text);
+				INSERT INTO $S.dept VALUES ('ops', 'Operations');
+				INSERT INTO $S.badge VALUES ('ops', 'b1');`);
+			const url = await readerOf(source, [' ON dept', ' ON badge']);
+			const reader = new Pool({ connectionString: url });
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model, warnings } = await getSchemaFromDb(adapter, {
+					schema: source,
+				});
+				expect(model.getTable('badge')?.foreignKeys).toEqual([]);
+				expect(
+					await createOrm({ model, adapter })
+						.withSchema(source)
+						.select('badge')
+						.all(),
+				).toEqual([{ dept_code: 'ops', label: 'b1' }]);
+				expect(warnings).toEqual([
+					'Table "badge" has no primary key',
+					'Table "dept" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Foreign key "badge_dept_code_fkey" on table "badge" is left out of the schema: table "dept" has no primary key or unique constraint on ("code") that this role can read.',
+				]);
+			} finally {
+				await reader.end();
+			}
+		});
+
 		it('names a table and a sequence that the casing does not give back', async () => {
 			const { read } = await database(
 				'CREATE TABLE $S."userNotes" (id integer PRIMARY KEY); CREATE SEQUENCE $S."InvoiceSeq"',

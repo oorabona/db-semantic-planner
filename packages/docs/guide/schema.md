@@ -630,7 +630,9 @@ schema, in queries, in writes and in rows. With `preserve`, the default, names s
 constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a
 temporal key (`PERIOD`), and a key with a column that the role of the connection cannot read. A schema read with
 `getSchemaFromDb()` has only the columns `information_schema` shows the role, and no primary key that the role cannot read
-whole: a warning names such a table. The file
+whole: a warning names such a table. It also leaves out, with a warning, a single-column foreign key whose target has
+no primary key or unique constraint that the role can read, such as a key not named `id` that a role with `SELECT`
+only does not see. The file
 that `dbsp introspect` writes has every column, keeps such a key with its relations, and warns about the columns the
 role cannot select.
 

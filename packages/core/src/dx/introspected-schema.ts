@@ -31,6 +31,7 @@ import {
 	type DeclaredEnumType,
 	inferPrimaryKey,
 	isRef,
+	isReferenceableColumn,
 	type RefDefinition,
 	type RefOptions,
 	ref,
@@ -722,11 +723,15 @@ export function withoutTemporalForeignKeys<T extends ModelIR>(source: T): T {
 	return keepForeignKeys(source, (fk) => fk.period !== true);
 }
 
-/** A foreign key can have a column that the role of the connection cannot read. */
+/**
+ * A foreign key can have a column that the role of the connection cannot read, or
+ * refer to a key or unique constraint that information_schema does not show it.
+ */
 function foreignKeyNotExpressed(
 	model: ModelIR,
 	table: TableIR,
 	fk: ForeignKeyIR,
+	casing: DbCasing,
 ): NotExpressed | undefined {
 	const { columns, references } = fk;
 	const target =
@@ -748,7 +753,23 @@ function foreignKeyNotExpressed(
 			reason: `is left out of the schema: column ${JSON.stringify(missing)} of table ${JSON.stringify(owner.name)} was not read. The role of the connection needs a privilege on it.`,
 		};
 	}
-	return undefined;
+	// schema() checks the target of a single-column foreign key only; PostgreSQL
+	// guarantees it, so a target the model gives no key for was not read.
+	const [column] = references.columns;
+	if (
+		target === undefined ||
+		column === undefined ||
+		references.columns.length !== 1 ||
+		isReferenceableColumn(target, translatedPrimaryKey(target, casing), column)
+	)
+		return undefined;
+	const name = readForeignKeyName(fk)?.name ?? fk.name;
+	return {
+		table: table.name,
+		kind: 'Foreign key',
+		...(name !== undefined && { name }),
+		reason: `is left out of the schema: table ${JSON.stringify(target.name)} has no primary key or unique constraint on (${JSON.stringify(column)}) that this role can read.`,
+	};
 }
 
 const REMOVED = 'A comparison with this schema proposes to remove it.';
@@ -975,7 +996,7 @@ export function translateIntrospectedModel(
 	const unreadForeignKeys = new Set<ForeignKeyIR>();
 	const model = keepForeignKeys(source, (fk, table) => {
 		if (fk.period === true) return false;
-		const entry = foreignKeyNotExpressed(source, table, fk);
+		const entry = foreignKeyNotExpressed(source, table, fk, casing);
 		if (entry) {
 			notExpressed.push(entry);
 			unreadForeignKeys.add(fk);
