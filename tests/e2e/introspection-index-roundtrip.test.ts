@@ -596,11 +596,6 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 
 	it.each([
 		{
-			other: 'primary key',
-			name: 'pk_employees',
-			sql: 'ALTER TABLE $s.employees ADD CONSTRAINT employees_pkey PRIMARY KEY (id)',
-		},
-		{
 			other: 'table',
 			name: 'office_pair',
 			sql: 'CREATE TABLE $s."officePair" (id integer)',
@@ -876,8 +871,8 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			);
 
 			const rest = [
-				`CREATE TABLE "${COPY}"."building" (\n  "id" INT4 NOT NULL,\n  CONSTRAINT "pk_building" PRIMARY KEY ("id")\n);`,
-				`CREATE TABLE "${COPY}"."floor" (\n  "id" INT4 NOT NULL,\n  "building_id" INT4,\n  CONSTRAINT "pk_floor" PRIMARY KEY ("id")\n);`,
+				`CREATE TABLE "${COPY}"."building" (\n  "id" INT4 NOT NULL,\n  CONSTRAINT "building_pkey" PRIMARY KEY ("id")\n);`,
+				`CREATE TABLE "${COPY}"."floor" (\n  "id" INT4 NOT NULL,\n  "building_id" INT4,\n  CONSTRAINT "floor_pkey" PRIMARY KEY ("id")\n);`,
 				`CREATE TABLE "${COPY}"."roomCatalog" (\n  "roomNo" INT4RANGE,\n  "valid" DATERANGE\n);`,
 				`ALTER TABLE "${COPY}"."roomCatalog" ADD CONSTRAINT "room_pair" UNIQUE ("roomNo", "valid");`,
 				`ALTER TABLE "${COPY}"."floor" ADD CONSTRAINT "floor_building_id_fkey" FOREIGN KEY ("building_id") REFERENCES "${COPY}"."building" ("id");`,

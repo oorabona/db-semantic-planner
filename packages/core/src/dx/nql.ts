@@ -289,10 +289,8 @@ function getBindingRelationMetadata(
 }
 
 function getScalarBindingRelationsByName(
-	bundle: CompiledNqlQuery,
-	bindingName: string,
+	metadata: NqlBindingRelationFilterMetadata | undefined,
 ): Map<string, NqlBindingVirtualRelation> {
-	const metadata = getBindingRelationMetadata(bundle, bindingName);
 	const relations = new Map<string, NqlBindingVirtualRelation>();
 	for (const relation of metadata?.scalarRelations ?? []) {
 		relations.set(relation.relation, relation);
@@ -435,9 +433,9 @@ function assertProvenBindingInclude(
 
 function getProvenBindingIncludes(
 	intent: QueryIntent,
-	bundle: CompiledNqlQuery,
+	metadata: NqlBindingRelationFilterMetadata | undefined,
 ): Map<string, NqlBindingVirtualRelation> {
-	const provenRelations = getScalarBindingRelationsByName(bundle, intent.from);
+	const provenRelations = getScalarBindingRelationsByName(metadata);
 	const provenIncludes = new Map<string, NqlBindingVirtualRelation>();
 	for (const include of intent.include ?? []) {
 		const proven = assertProvenBindingInclude(
@@ -454,7 +452,10 @@ function assertBindingFinalQueryCanUseSyntheticPlan(
 	intent: QueryIntent,
 	bundle: CompiledNqlQuery,
 ): void {
-	getProvenBindingIncludes(intent, bundle);
+	getProvenBindingIncludes(
+		intent,
+		getBindingRelationMetadata(bundle, intent.from),
+	);
 	const relationColumns =
 		intent.select?.type === 'expressions'
 			? intent.select.columns.flatMap((column) => {
@@ -733,19 +734,16 @@ function createBindingTailIncludeDecisions(
 		});
 }
 
-export function createBindingFinalPlan(
+/** How to read the includes of a query over a binding, from the relations that the binding keeps. */
+export function createBindingIncludeDecisions(
 	intent: QueryIntent,
-	programBundle: CompiledNqlQuery,
+	relations: NqlBindingRelationFilterMetadata | undefined,
 	model: ModelIR,
 	dialectCapabilities?: DialectCapabilities,
-	defaultFilters?: import('./schema.js').DefaultFilters,
-	/** The bindings the statement depends on; the plan sees what it emits. */
-	bindingDependencies?: readonly string[],
-): PlanReport {
-	const bundle = statementVisibleBundle(programBundle, bindingDependencies);
-	assertBindingFinalQueryCanUseSyntheticPlan(intent, bundle);
-	const provenIncludes = getProvenBindingIncludes(intent, bundle);
-	const decisions = (intent.include ?? []).flatMap((include, index) => {
+): PlanDecision[] {
+	if (!intent.include?.length) return [];
+	const provenIncludes = getProvenBindingIncludes(intent, relations);
+	return intent.include.flatMap((include, index) => {
 		if (dialectCapabilities?.supportsJsonAgg === false) {
 			throw bindingFinalIncludeError(
 				intent.from,
@@ -779,6 +777,25 @@ export function createBindingFinalPlan(
 			),
 		];
 	});
+}
+
+export function createBindingFinalPlan(
+	intent: QueryIntent,
+	programBundle: CompiledNqlQuery,
+	model: ModelIR,
+	dialectCapabilities?: DialectCapabilities,
+	defaultFilters?: import('./schema.js').DefaultFilters,
+	/** The bindings the statement depends on; the plan sees what it emits. */
+	bindingDependencies?: readonly string[],
+): PlanReport {
+	const bundle = statementVisibleBundle(programBundle, bindingDependencies);
+	assertBindingFinalQueryCanUseSyntheticPlan(intent, bundle);
+	const decisions = createBindingIncludeDecisions(
+		intent,
+		getBindingRelationMetadata(bundle, intent.from),
+		model,
+		dialectCapabilities,
+	);
 	const resolution = resolveReportIncludes(intent, decisions, model, {
 		...(defaultFilters && {
 			defaultFilters: queryLocalDefaultFilters(bundle, defaultFilters),

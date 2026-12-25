@@ -116,9 +116,6 @@ export const UNSAID_FACTS_WARNINGS: readonly string[] = [
 	'Table "gen_stored" has the generated column "twice". A copy has an ordinary column.',
 	'Table "gen_virtual" has the generated column "twice". A copy has an ordinary column.',
 	'Table "identities" has the identity columns "a", "b". A copy has ordinary columns.',
-	'Table "key_id" has the primary key ("id") in this schema. The export read no primary key.',
-	'Table "key_order" has the primary key ("a", "b") in this schema. The export read the primary key ("b", "a").',
-	'Table "key_refs" has the primary key ("x", "y") in this schema. The export read no primary key.',
 	'A copy does not have the sequence "s_second", which belongs to column "n" of table "numbered". A default that takes its numbers from it needs it.',
 	'A copy does not have the sequence "s_owned", which belongs to column "a" of table "owner". A default that takes its numbers from it needs it.',
 	'Table "parent" has tables that inherit from it, and a read of it includes their rows. A copy reads its own rows only.',
@@ -314,6 +311,38 @@ export const dbSchema = schema({
 			{ columns: ['a'], name: 'i_order' },
 			{ columns: ['a'], name: 'i_plain', include: ['b'] }
 		]
+	},
+
+	keyId: {
+		primaryKey: false
+	},
+
+	keyOrder: {
+		primaryKey: { columns: ['b', 'a'], name: 'k_order' }
+	},
+
+	keyRefs: {
+		primaryKey: false
+	},
+
+	pkDeferrable: {
+		primaryKey: { name: 'k_deferrable' }
+	},
+
+	pkDeferred: {
+		primaryKey: { name: 'k_deferred' }
+	},
+
+	pkInclude: {
+		primaryKey: { name: 'k_include' }
+	},
+
+	pkTemporal: {
+		primaryKey: { name: 'k_temporal' }
+	},
+
+	target: {
+		primaryKey: { name: 'target_pkey' }
 	}
 }, undefined, {
 	// These items still use objects of the schema that was read. dbsp refuses to

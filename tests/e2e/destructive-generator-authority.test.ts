@@ -572,7 +572,7 @@ async function executeDrop(input: {
 	source?: string;
 	replace?: readonly string[];
 	/** The scope that the acceptance is limited to; an empty list sets no limit. */
-	scope?: readonly { kind: string; name: string }[];
+	scope?: readonly { kind?: string; name?: string; within?: string }[];
 	/** Receives the refusal that the command prints. */
 	onRefusal?: (refusal: unknown) => void;
 }) {
@@ -601,9 +601,20 @@ async function executeDrop(input: {
 					JSON.stringify([
 						{
 							class: `destructive-plan-accepted:${options.planDigest}`,
-							withinScope: input.scope.map((selector) => ({
+							withinScope: input.scope.map(({ within, ...selector }) => ({
 								...selector,
 								schema: input.schema,
+								...(within === undefined
+									? {}
+									: {
+											within: {
+												engine: 'postgresql',
+												database: input.database,
+												schema: input.schema,
+												kind: 'table',
+												name: within,
+											},
+										}),
 							})),
 						},
 					]),
@@ -890,7 +901,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			managed: readonly (readonly [string, string, string?])[];
 			source: string;
 			replace?: readonly string[];
-			scope?: readonly { kind: string; name: string }[];
+			scope?: readonly { kind?: string; name?: string; within?: string }[];
 		}) {
 			const { schema, database: databaseId } = await fixture();
 			const pool = await getTestPool();
@@ -1478,6 +1489,229 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 		);
 
+		const foreignKeyIndex = [
+			'CREATE TABLE $S.parents (id integer CONSTRAINT pk_parents PRIMARY KEY)',
+			'CREATE TABLE $S.children (id integer CONSTRAINT pk_children PRIMARY KEY, parent_id integer NOT NULL CONSTRAINT fk_children_parent_id REFERENCES $S.parents (id))',
+			'CREATE INDEX idx_children_parent_id ON $S.children (parent_id)',
+			'CREATE INDEX aaa_full ON $S.children (parent_id)',
+			"COMMENT ON INDEX $S.aaa_full IS 'kept with it'",
+		];
+		const withForeignKey = `import { ref, schema } from '@dbsp/core';
+const id = { type: 'integer', primaryKey: true };
+export default schema({ parents: { id }, children: { id, parent_id: ref('parents', { nullable: false }) } });`;
+		const keptWith = (column: string) => [
+			`CREATE TABLE $S.kept (id integer NOT NULL, ${column})`,
+			'INSERT INTO $S.kept VALUES (1, 2)',
+		];
+		const constrained = (name: string) =>
+			`SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid = '$S.kept'::regclass AND conname = '${name}') AS kept`;
+		describe.each([
+			{
+				object: ['table', 'gone'],
+				label: 'table "$S"."gone"',
+				ddl: ['CREATE TABLE $S.gone (id integer)'],
+				managed: [['table', 'gone']] as const,
+				source: source([]),
+				read: "SELECT to_regclass('$S.gone') IS NOT NULL AS kept",
+			},
+			{
+				object: ['column', 'gone'],
+				label: 'column "gone" of table "$S"."kept"',
+				ddl: keptWith('gone integer'),
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				source: source([table('kept')]),
+				read: "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attname = 'gone') AS kept",
+			},
+			{
+				object: ['column', 'code'],
+				label: 'column "code" of table "$S"."kept"',
+				change: 'the type of ',
+				ddl: keptWith('code integer NOT NULL'),
+				managed: [
+					['table', 'kept'],
+					['column', 'code', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'text' } })]),
+				read: "SELECT atttypid = 'integer'::regtype AS kept FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attname = 'code'",
+			},
+			{
+				object: ['index', 'kept_gone'],
+				label: 'index "kept_gone" of table "$S"."kept"',
+				ddl: [
+					...keptWith('code integer NOT NULL'),
+					'CREATE INDEX kept_gone ON $S.kept (code)',
+				],
+				managed: [
+					['table', 'kept'],
+					['index', 'kept_gone', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'integer' } })]),
+				read: "SELECT to_regclass('$S.kept_gone') IS NOT NULL AS kept",
+			},
+			{
+				object: ['index', 'aaa_full'],
+				label: 'index "aaa_full" of table "$S"."children"',
+				outcome: 'execution-failed',
+				elsewhere: 'parents',
+				change: 'on a foreign key, ',
+				ddl: foreignKeyIndex,
+				managed: [
+					['table', 'children'],
+					['index', 'aaa_full', 'children'],
+				] as const,
+				source: withForeignKey,
+				read: "SELECT to_regclass('$S.aaa_full') IS NOT NULL AND obj_description(to_regclass('$S.aaa_full')) = 'kept with it' AS kept",
+			},
+			{
+				object: ['constraint', 'kept_code_check'],
+				label: 'constraint "kept_code_check" of table "$S"."kept"',
+				ddl: keptWith(
+					'code integer NOT NULL CONSTRAINT kept_code_check CHECK (code > 0)',
+				),
+				managed: [
+					['table', 'kept'],
+					['constraint', 'kept_code_check', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'integer' } })]),
+				read: constrained('kept_code_check'),
+			},
+			{
+				object: ['constraint', 'kept_code_key'],
+				label: 'constraint "kept_code_key" of table "$S"."kept"',
+				ddl: keptWith('code integer NOT NULL CONSTRAINT kept_code_key UNIQUE'),
+				managed: [
+					['table', 'kept'],
+					['constraint', 'kept_code_key', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'integer' } })]),
+				read: constrained('kept_code_key'),
+			},
+			{
+				object: ['constraint', 'kept_pkey'],
+				label: 'constraint "kept_pkey" of table "$S"."kept"',
+				ddl: keptWith('code integer NOT NULL, PRIMARY KEY (id)'),
+				managed: [
+					['table', 'kept'],
+					['constraint', 'kept_pkey', 'kept'],
+				] as const,
+				source: source([table('kept', { code: { type: 'integer' } })]),
+				read: constrained('kept_pkey'),
+			},
+			{
+				object: ['enum', 'tone'],
+				label: 'enum "$S"."tone"',
+				ddl: ["CREATE TYPE $S.tone AS ENUM ('low')"],
+				managed: [['enum', 'tone']] as const,
+				source: source([]),
+				read: "SELECT to_regtype('$S.tone') IS NOT NULL AS kept",
+			},
+			{
+				object: ['sequence', 'numbers'],
+				label: 'sequence "$S"."numbers"',
+				ddl: ['CREATE SEQUENCE $S.numbers'],
+				managed: [['sequence', 'numbers']] as const,
+				source: source([], [], []),
+				read: "SELECT to_regclass('$S.numbers') IS NOT NULL AS kept",
+			},
+		])(
+			'the acceptance and $change$object (#2163)',
+			({
+				object,
+				label,
+				outcome = 'destructive-authority-refused',
+				elsewhere = 'another',
+				ddl,
+				managed,
+				source,
+				read,
+			}) => {
+				const [kind, name] = object as [string, string];
+				it('keeps it when the scope names another object', async () => {
+					const { result, rows, schema } = await run({
+						ddl,
+						managed,
+						source,
+						scope: [
+							{ kind, name: 'another' },
+							{ kind: 'view', name },
+						],
+					});
+					expect(await rows(read)).toEqual([{ kept: true }]);
+					expect(unnamed(result, schema)).toMatchObject({
+						outcome,
+						detail: `operator acceptance does not cover ${label}: its scope is [{"kind":"${kind}","name":"another","schema":"$S"},{"kind":"view","name":"${name}","schema":"$S"}]`,
+					});
+				});
+
+				it.each([
+					{ covered: 'names it', scope: [{ name: 'another' }, { kind, name }] },
+					{ covered: 'is empty', scope: [] },
+				])('changes it when the scope $covered', async ({ scope }) => {
+					const { result, rows } = await run({ ddl, managed, source, scope });
+					expect(result).toEqual({ outcome: 'completed' });
+					expect(await rows(read)).toEqual([{ kept: false }]);
+				});
+
+				const parent = managed.find((entry) => entry[1] === name)?.[2];
+				if (parent === undefined) return;
+				it('keeps it when the scope is within another table', async () => {
+					const { result, rows, schema } = await run({
+						ddl,
+						managed,
+						source,
+						scope: [{ kind, within: elsewhere }],
+					});
+					expect(await rows(read)).toEqual([{ kept: true }]);
+					expect(unnamed(result, schema)).toMatchObject({
+						outcome,
+						detail: `operator acceptance does not cover ${label}: its scope is [{"kind":"${kind}","schema":"$S","within":{"database":${JSON.stringify(await database())},"engine":"postgresql","kind":"table","name":"${elsewhere}","schema":"$S"}}]`,
+					});
+				});
+
+				it('changes it when the scope is within its table', async () => {
+					const { result, rows } = await run({
+						ddl,
+						managed,
+						source,
+						scope: [{ within: parent }],
+					});
+					expect(result).toEqual({ outcome: 'completed' });
+					expect(await rows(read)).toEqual([{ kept: false }]);
+				});
+			},
+		);
+
+		it('keeps the second of two indexes when the scope names the first (#2163)', async () => {
+			const { result, rows, schema } = await run({
+				ddl: [
+					...foreignKeyIndex,
+					'CREATE INDEX aab_full ON $S.children (parent_id)',
+				],
+				managed: [
+					['table', 'children'],
+					['index', 'aaa_full', 'children'],
+					['index', 'aab_full', 'children'],
+				],
+				source: withForeignKey,
+				scope: [{ kind: 'index', name: 'aaa_full' }],
+			});
+			expect(unnamed(result, schema)).toEqual({
+				outcome: 'partially-applied',
+				detail:
+					'operator acceptance does not cover index "aab_full" of table "$S"."children": its scope is [{"kind":"index","name":"aaa_full","schema":"$S"}]',
+				completedStepKeys: ['generator:0'],
+				notStartedStepKeys: ['generator:1'],
+			});
+			expect(
+				await rows(
+					"SELECT to_regclass('$S.aaa_full') IS NOT NULL AS first, to_regclass('$S.aab_full') IS NOT NULL AS second",
+				),
+			).toEqual([{ first: false, second: true }]);
+		});
+
 		it('names the steps done before a removal is refused, and the next plan holds the rest (#2144)', async () => {
 			const pool = await getTestPool();
 			const reason = expect.stringMatching(
@@ -1561,8 +1795,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			});
 			expect(result).toEqual({
 				outcome: 'partially-applied',
-				detail:
-					'admitted operation refuses destructive approval outside its scope or trust root',
+				detail: `operator acceptance does not cover table "${schema}"."b_second": its scope is [{"kind":"table","name":"a_first","schema":"${schema}"},{"kind":"table","name":"c_third","schema":"${schema}"}]`,
 				completedStepKeys: ['generator:0'],
 				notStartedStepKeys: ['generator:1', 'generator:2'],
 				refusal: {
@@ -1597,8 +1830,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			});
 			expect(result).toEqual({
 				outcome: 'destructive-authority-refused',
-				detail:
-					'admitted operation refuses destructive approval outside its scope or trust root',
+				detail: `operator acceptance does not cover table "${schema}"."old_items": its scope is [{"kind":"table","name":"another","schema":"${schema}"}]`,
 				refusedStepKey: 'generator:0',
 				refusal: {
 					withheldAuthority: 'destructive operator acceptance authority',
@@ -1667,8 +1899,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				const applied = apply('--yes', '--accept-policy', policy);
 				expect(applied.stderr).toBe('');
 				expect(applied.status).toBe(exitCode);
-				const detail =
-					'admitted operation refuses destructive approval outside its scope or trust root';
+				const detail = `operator acceptance does not cover table "${schema}"."b_second": its scope is [{"kind":"table","name":"a_first","schema":"${schema}"}]`;
 				const refusal = {
 					cause: 'removal containment cannot be proven',
 					state: 'managed',

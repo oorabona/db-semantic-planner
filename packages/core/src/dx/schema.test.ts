@@ -308,6 +308,148 @@ describe('declared inverse cardinality', () => {
 		expect(actual.getTable('__proto__')?.foreignKeys).toEqual([]);
 	});
 
+	describe('option primaryKey of a table (#1742)', () => {
+		const visits = {
+			a: { type: 'integer', primaryKey: true },
+			b: { type: 'integer', primaryKey: true },
+			note: 'string',
+		} as const;
+		const badges = { userId: ref('users', { isPrimaryKey: true }) };
+		const noKey = { note: 'string' } as const;
+		const MARK = "'primaryKey: true' ('isPrimaryKey: true' in a ref()).";
+
+		it.each([
+			[
+				'false beside a marked column',
+				{ visits },
+				{ visits: { primaryKey: false } },
+				'is false, and the table marks "a", "b" as primary key. Remove the option or the mark.',
+			],
+			[
+				'false beside a marked ref()',
+				{ users, visits: badges },
+				{ visits: { primaryKey: false } },
+				'is false, and the table marks "userId" as primary key. Remove the option or the mark.',
+			],
+			...(
+				[
+					['one column less', ['b'], '"b"'],
+					['an unknown column', ['a', 'c'], '"a", "c"'],
+					['a column that is not in the key', ['a', 'note'], '"a", "note"'],
+					['a column twice', ['a', 'a'], '"a", "a"'],
+					['one column more', ['a', 'b', 'b'], '"a", "b", "b"'],
+					['no column', [], ''],
+				] as const
+			).map(
+				([label, columns, listed]) =>
+					[
+						label,
+						{ visits },
+						{ visits: { primaryKey: { columns } } },
+						`has the columns (${listed}), and the columns of the table give the key ("a", "b"). List the same columns, or mark the ones of the key with ${MARK}`,
+					] as const,
+			),
+			[
+				'an object for a table without a key',
+				{ visits: noKey },
+				{ visits: { primaryKey: { columns: ['note'] } } },
+				`needs a key: mark its columns with ${MARK}`,
+			],
+			[
+				'a name for a table without a key',
+				{ visits: noKey },
+				{ visits: { primaryKey: { name: 'k' } } },
+				`needs a key: mark its columns with ${MARK}`,
+			],
+			[
+				'an object without a value',
+				{ visits },
+				{ visits: { primaryKey: {} } },
+				"needs 'columns' or 'name', or the value false.",
+			],
+			[
+				'an empty name',
+				{ visits },
+				{ visits: { primaryKey: { name: '' } } },
+				'has an empty name.',
+			],
+		] as const)('refuses %s', (_label, definition, constraints, message) => {
+			expect(() => schema(definition as never, constraints as never)).toThrow(
+				expect.objectContaining({
+					name: 'SchemaValidationError',
+					table: 'visits',
+					message: expect.stringContaining(
+						`Option primaryKey of table "visits" ${message}`,
+					),
+				}),
+			);
+		});
+
+		it('refuses the option of a table that the schema does not define', () => {
+			for (const primaryKey of [false, { name: 'k' }] as const)
+				expect(() =>
+					schema({ visits }, { visit: { primaryKey } } as never),
+				).toThrow(
+					'Option primaryKey names table "visit", which the schema does not define.',
+				);
+		});
+
+		it('gives the order, the name, or no key, and keeps the relations of the marks', () => {
+			const keyOf = (
+				definition: Parameters<typeof schema>[0],
+				primaryKey: SchemaTableOptions['primaryKey'],
+			) => {
+				const table = schema(definition, {
+					visits: { primaryKey },
+				} as never).model.getTable('visits');
+				return [table?.primaryKey, table?.primaryKeyName];
+			};
+			expect(keyOf({ visits }, { columns: ['b', 'a'], name: 'k' })).toEqual([
+				['b', 'a'],
+				'k',
+			]);
+			expect(keyOf({ visits }, { columns: ['b', 'a'] })).toEqual([
+				['b', 'a'],
+				undefined,
+			]);
+			expect(keyOf({ visits }, { name: 'k' })).toEqual([['a', 'b'], 'k']);
+			expect(keyOf({ visits: { id: 'integer' } }, false)).toEqual([
+				undefined,
+				undefined,
+			]);
+			expect(keyOf({ visits: { id: 'integer' } }, { name: 'k' })).toEqual([
+				'id',
+				'k',
+			]);
+			const two = {
+				users,
+				visits: {
+					x: ref('users', { as: 'one' }),
+					y: ref('users', { as: 'other' }),
+				},
+			};
+			expect(keyOf(two, undefined)).toEqual([['x', 'y'], undefined]);
+			expect(keyOf(two, false)).toEqual([undefined, undefined]);
+			const badge = schema(
+				{ users, badges },
+				{ badges: { primaryKey: { name: 'one_each' } } },
+			).model;
+			expect(badge.getRelationsFrom('users').map(({ type }) => type)).toEqual([
+				'hasOne',
+			]);
+		});
+
+		it('keeps the key when the caller changes its list', () => {
+			const columns = ['b', 'a'];
+			const { model } = schema(
+				{ visits },
+				{ visits: { primaryKey: { columns } } },
+			);
+			columns.reverse();
+			expect(model.getTable('visits')?.primaryKey).toEqual(['b', 'a']);
+		});
+	});
+
 	it('refuses an object inverse under an own __proto__ key', () => {
 		const build = () => schema({ users }, { ['__proto__']: inheritedOptions });
 		expect(build).toThrow(SchemaValidationError);

@@ -1112,8 +1112,9 @@ A file that `dbsp introspect` writes can differ from the former one in these cas
   `manager_ancestors`. The former file did not load.
 - A table with a foreign key to itself has a column named `ancestors` or `descendants`: the relation takes another name.
 - One column references its own table and another table: the key to its own table now has relations too.
-- A UNIQUE constraint over several columns has the name that dbsp computes for the primary key, `pk_<table>`: it is left
-  out, with a warning. With the former file, `createOrm()` refused every query.
+- A UNIQUE constraint over several columns has the name that dbsp computes for the primary key, `pk_<table>`:
+  `@dbsp/cli` 9.0.0 leaves it out, with a warning, and later versions that write the name of the key keep it. With the
+  former file, `createOrm()` refused every query.
 
 A recursive include through the inverse of a UNIQUE foreign key to its own table, declared in `foreignKeys` with a
 name, now walks down to the referencing rows, as an array, with `direction: 'descendants'`. Before, that include took
