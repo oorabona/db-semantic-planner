@@ -825,10 +825,12 @@ export class IndexPredicateCanonicalizationError extends Error {
 		 */
 		public readonly addedEnumValues: readonly AddedEnumValue[] = [],
 	) {
+		// The predicate of a live index is not read once a declared one is refused.
+		const refused = rejectedPredicates.filter(({ side }) => side === 'desired');
 		super(
-			`PostgreSQL rejected ${rejectedPredicates.length} partial-index predicate(s); ` +
+			`PostgreSQL rejected ${refused.length} partial-index predicate(s); ` +
 				'no migration was emitted. If the predicate uses a function from an extension added by this migration, add that extension in a separate migration before the predicate. ' +
-				`Rejected: ${rejectedPredicates
+				`Rejected: ${refused
 					.map(
 						(rejected) =>
 							namedPredicate(rejected) +

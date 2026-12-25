@@ -2721,6 +2721,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				);
 				expect(result.error).toMatchObject({
 					name: 'IndexPredicateCanonicalizationError',
+					message:
+						'PostgreSQL rejected 1 partial-index predicate(s); no migration was emitted. If the predicate uses a function from an extension added by this migration, add that extension in a separate migration before the predicate. Rejected: the declared predicate of index "items_index" on table "items" (function missing_function(integer) does not exist).',
 					rejected: [
 						[
 							'desired',

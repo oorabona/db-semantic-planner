@@ -661,7 +661,12 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 				canonicalizeExpressions: false,
 				requireExpressionCanonicalization: true,
 			}),
-		).rejects.toThrow(ExpressionCanonicalizationUnavailableError);
+		).rejects.toMatchObject({
+			name: ExpressionCanonicalizationUnavailableError.name,
+			message: expect.stringMatching(
+				/ Surfaces: schema\.users\.state\.DEFAULT, database\.users\.state\.DEFAULT\.$/u,
+			),
+		});
 	});
 
 	it('refuses strict live diffs when database-only defaults or CHECKs stay raw', async () => {
@@ -832,7 +837,12 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 				},
 				onWarning: vi.fn(),
 			}),
-		).rejects.toThrow(NonConvergentSchemaDiffError);
+		).rejects.toMatchObject({
+			name: NonConvergentSchemaDiffError.name,
+			message: expect.stringContaining(
+				'Non-convergent diff for the default of column "state" on table "users": ',
+			),
+		});
 		expect(mockCanonicalizeExpressionSurfaces).not.toHaveBeenCalled();
 	});
 
@@ -970,7 +980,7 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 					],
 				}),
 			],
-			[{ name: 'status', values: ['active', 'pending'] }],
+			[{ name: 'status', values: ['active', 'pending', 'on "hold"'] }],
 		);
 		const dbModel = makeModel(
 			[
@@ -1017,12 +1027,18 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		expect(caught).toBeInstanceOf(CheckConstraintNewEnumValueError);
 		expect(caught).toBeInstanceOf(RootCheckConstraintNewEnumValueError);
 		expect((caught as Error).message).toContain(
+			'could not canonicalise CHECK constraint "jobs_status_check" on table "jobs", and this migration also adds enum values: "pending" of enum "status", "on ""hold""" of enum "status". ',
+		);
+		expect((caught as Error).message).toContain(
 			'Apply the enum change on its own first',
 		);
 		expect((caught as CheckConstraintNewEnumValueErrorType).table).toBe('jobs');
 		expect(
 			(caught as CheckConstraintNewEnumValueErrorType).addedEnumValues,
-		).toEqual([{ enumName: 'status', value: 'pending' }]);
+		).toEqual([
+			{ enumName: 'status', value: 'pending' },
+			{ enumName: 'status', value: 'on "hold"' },
+		]);
 	});
 
 	it('does not infer an enum-transition refusal from a raw default fallback', async () => {
@@ -1357,7 +1373,12 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 				),
 				onWarning: vi.fn(),
 			}),
-		).rejects.toThrow(NonConvergentSchemaDiffError);
+		).rejects.toMatchObject({
+			name: NonConvergentSchemaDiffError.name,
+			message: expect.stringContaining(
+				'Non-convergent diff for CHECK constraint "jobs_status_check" on table "jobs": ',
+			),
+		});
 	});
 
 	it('refuses raw unnamed predicates with index replacements under database casing without pair matching', async () => {

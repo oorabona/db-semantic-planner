@@ -3429,7 +3429,7 @@ function reportIndexPredicateCanonicalizationFailure(
 	}
 }
 
-/** The reason that PostgreSQL gave, without the wrappers that dbsp adds. */
+/** The text of an error, without the wrappers that the canonicalizer adds. */
 export function errorMessage(error: unknown): string {
 	if (error instanceof TaggedExpressionRejection) {
 		return errorMessage(error.cause);
