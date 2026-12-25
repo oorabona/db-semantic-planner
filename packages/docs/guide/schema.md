@@ -624,8 +624,9 @@ schema, in queries, in writes and in rows. With `preserve`, the default, names s
 `tables` and `exclude` always take the names of the database.
 
 **Relations.** Every foreign key between two tables that are read gives a relation to each of them, also when two
-constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a temporal
-key (`PERIOD`), and a key with a column that the role of the connection cannot read.
+constraints repeat the same key. Two kinds give none: the copy that a partition inherits from its parent table, and a
+temporal key (`PERIOD`). A key with a column that the role of the connection cannot select gives its relations too: the
+columns are read from the catalogue, and the result warns about them.
 
 | Foreign keys, with `preserve` | Relations |
 |--------------|-----------|

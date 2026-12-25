@@ -1096,8 +1096,6 @@ adapter `dbCasing: 'preserve'` (column and table names only), or pass the model 
 - Under `snake_case`, two database names that become one name, such as `account_i_d` and `account_id`, are refused.
 - `listAncestors()` and `listDescendants()` refuse a column that has several foreign keys to its own table, and name
   the relations to include instead.
-- A foreign key on a column that the role of the connection cannot read is left out, with a warning. Before, the
-  schema had relations on that column, which it does not have.
 
 A file that `dbsp introspect` writes can differ from the former one in these cases only:
 

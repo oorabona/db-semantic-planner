@@ -5949,7 +5949,7 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
-		it('leaves out a CHECK on a column that the role cannot read', async () => {
+		it('keeps a CHECK on a column that the role cannot select, and names the column', async () => {
 			const source = await database(`
 				CREATE TABLE $S.items (id integer PRIMARY KEY, n integer, secret integer,
 					CONSTRAINT c_n CHECK (n > 0), CONSTRAINT c_secret CHECK (secret > n),
@@ -5959,25 +5959,33 @@ void dbSchema.tables.parents.child;
 			try {
 				const command = await introspectInto(source, [], url);
 				expect(command.result.status).toBe(0);
-				for (const name of ['c_row', 'c_secret'])
-					expect(command.result.stdout).toContain(
-						`CHECK constraint "${name}" on table "items" is left out of the schema: column "secret" was not read`,
-					);
-				expect(command.written).toContain("name: 'c_n'");
-				expect(command.written).not.toContain('c_row');
-				expect(command.written).not.toContain('c_secret');
+				expect(command.result.stdout).toContain(
+					'Table "items" has columns this role cannot select: "secret"',
+				);
+				expect(command.result.stdout).not.toContain(
+					'is left out of the schema',
+				);
+				for (const name of ['c_n', 'c_secret', 'c_row'])
+					expect(command.written).toContain(`name: '${name}'`);
 				const read = await getSchemaFromDb(
 					createPgAdapter(reader, { schemaName: source }),
 					{ schema: source },
 				);
 				expect(read.constraints).toEqual({
-					items: { checkConstraints: [{ name: 'c_n', expression: '(n > 0)' }] },
+					items: {
+						checkConstraints: [
+							{ name: 'c_n', expression: '(n > 0)' },
+							{
+								name: 'c_row',
+								expression:
+									"((to_jsonb(items.*) ->> 'secret'::text) <> '7'::text)",
+							},
+							{ name: 'c_secret', expression: '(secret > n)' },
+						],
+					},
 				});
-				expect(
-					read.warnings?.filter((text) => text.startsWith('CHECK')),
-				).toEqual([
-					'CHECK constraint "c_row" on table "items" is left out of the schema: column "secret" was not read, and the role of the connection needs a privilege on it. A comparison with this schema proposes to remove it.',
-					'CHECK constraint "c_secret" on table "items" is left out of the schema: column "secret" was not read, and the role of the connection needs a privilege on it. A comparison with this schema proposes to remove it.',
+				expect(read.warnings).toEqual([
+					'Table "items" has columns this role cannot select: "secret"',
 				]);
 			} finally {
 				await reader.end();
