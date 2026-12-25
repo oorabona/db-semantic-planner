@@ -210,6 +210,26 @@ export const RAW_SUBQUERY_WHERE: unique symbol = Symbol.for(
 	'dbsp:brand:raw-subquery-where:v1',
 );
 
+/** A column in ORDER BY, GROUP BY or DISTINCT ON, given as a typed ref of a relation. */
+export interface TypedRelationRef {
+	readonly position: 'orderBy' | 'groupBy' | 'distinctOn';
+	/** The field of the intent: `author.name`. */
+	readonly field: string;
+	readonly relation: string;
+	/** The model name of the table the relation starts at. */
+	readonly table: string;
+}
+
+/**
+ * The typed refs of a query whose relation no `.join()` of the query names. The
+ * intent holds each as text; planning reads here that it was not written as
+ * text. An intent that has this key is never cached. It is enumerable, so a hook
+ * that copies the intent keeps it.
+ */
+export const TYPED_RELATION_REFS: unique symbol = Symbol.for(
+	'dbsp:typedRelationRefs',
+);
+
 /**
  * Brand of every other builder (set operations, CTE, recursive, NQL, insert,
  * update, upsert, delete), set on its prototype. Passed as a scalar leaf or as

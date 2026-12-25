@@ -145,6 +145,20 @@ export class RelationRanges {
 		);
 	}
 
+	/** Whether an include or a `.join()` follows the relation, from the root or from `table`. */
+	follows(relation: string, table: string): boolean {
+		return (
+			this.byPath.has(relation) ||
+			this.joinedByPath.has(relation) ||
+			[this.included, this.joined].some((joined) =>
+				[...joined.values()].some(
+					({ source, relations }) =>
+						source.table === table && relations.has(relation),
+				),
+			)
+		);
+	}
+
 	/** The longest leading relation path in a name, and the column after it. */
 	split(
 		name: string,

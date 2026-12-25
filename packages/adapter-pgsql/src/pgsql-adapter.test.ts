@@ -11,6 +11,7 @@ import {
 	any,
 	array,
 	cast,
+	createHookManager,
 	createOrm,
 	eq,
 	exists,
@@ -175,6 +176,71 @@ function hitCounters() {
 		expect(stats.templates - before.templates).toBe(0);
 	};
 }
+
+describe('a typed ref beside the same name as text (#1939)', () => {
+	const db = schema({
+		author: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('author', { as: 'author' }),
+			editorId: ref('author', { as: 'editor' }),
+		},
+	} as const);
+	const refusal =
+		"Invalid orderBy: path 'author.name' starts at table 'posts', from which this query joins no 'author'.";
+
+	it('is refused after the text was cached', async () => {
+		const pool = createMockPool();
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']) as never);
+		const orm = createOrm({
+			schema: db,
+			adapter: new PgAdapter(pool, { model: db.model }),
+		});
+		const posts = () => orm.select('posts').columns(['id']).join('editor');
+		await posts().orderBy('author.name').all();
+		await posts().orderBy('author.name').all();
+		const check = hitCounters();
+		await posts().orderBy('author.name').all();
+		check();
+		await expect(
+			posts().orderBy(orm.tables.posts.author.name).all(),
+		).rejects.toThrow(refusal);
+		expect(pool.query).toHaveBeenCalledTimes(3);
+	});
+
+	it.each([
+		['copies the intent', undefined],
+		['replaces the ordering', [{ field: 'id', direction: 'desc' as const }]],
+	])('when a hook %s, the ordering it returns decides', async (_, orderBy) => {
+		const pool = createMockPool();
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']) as never);
+		const orm = createOrm({
+			schema: db,
+			adapter: new PgAdapter(pool, { model: db.model }),
+			hooks: createHookManager().beforeQuery((context) => ({
+				...context,
+				intent: { ...context.intent, ...(orderBy && { orderBy }) },
+			})),
+		});
+		const read = orm
+			.select('posts')
+			.columns(['id'])
+			.join('editor')
+			.orderBy(orm.tables.posts.author.name)
+			.all();
+		if (orderBy) {
+			await expect(read).resolves.toEqual([]);
+			expect(
+				submittedConfig(vi.mocked(pool.query).mock.lastCall?.[0]).text,
+			).toBe(
+				'SELECT posts.id FROM posts JOIN author AS editor ON posts."editorId" = editor.id ORDER BY posts.id DESC',
+			);
+		} else {
+			await expect(read).rejects.toThrow(refusal);
+			expect(pool.query).not.toHaveBeenCalled();
+		}
+	});
+});
 
 describe('captured compiled parameters', () => {
 	it('binds two observations of the same getter array at their own positions', async () => {

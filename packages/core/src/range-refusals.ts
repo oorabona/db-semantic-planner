@@ -71,6 +71,18 @@ export function unjoinedPathMessage(
 	return `${position} path ${quoted(path)} starts at table ${quoted(table)}, from which this query joins no ${quoted(relation)}. Include ${quoted(relation)} to read it.${root}`;
 }
 
+/** A typed ref whose relation the query does not join, beside other joins of its table. */
+export function unjoinedRefMessage(
+	/** With its column: `author.name`. */
+	path: string,
+	table: string,
+	relation: string,
+	/** The ranges that read the table of that name. */
+	aliases: readonly string[],
+): string {
+	return `path ${quoted(path)} starts at table ${quoted(table)}, from which this query joins no ${quoted(relation)}. Join ${quoted(relation)} to read it. To read another joined row, write its alias as a string: ${quotedNames(aliases)}.`;
+}
+
 /** Added to the refusal of a column that the root of the query lacks. */
 export function elsewhereMessage(names: readonly string[]): string {
 	return ` The query reads it as ${quotedNames(names)}.`;
