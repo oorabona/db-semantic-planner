@@ -20269,10 +20269,15 @@ describe('PostgreSQL schema migration', () => {
 					const target = await managedTables([table]);
 					const pool = await getTestPool();
 					const before = await liveIndexOid(target, 'keyed_index');
-					for (const mode of ['check', 'apply'] as const)
-						await expect(
-							migratePgInternal(pool, model([table]), { schema: target, mode }),
-						).resolves.toMatchObject({ kind: 'no-drift' });
+					await expect(
+						migratePgInternal(pool, model([table]), {
+							schema: target,
+							mode: 'check',
+						}),
+					).resolves.toEqual({ kind: 'no-drift' });
+					await expect(
+						migratePgInternal(pool, model([table]), { schema: target }),
+					).resolves.toEqual({ kind: 'no-drift', applied: [] });
 					await expect(liveIndexOid(target, 'keyed_index')).resolves.toBe(
 						before,
 					);
