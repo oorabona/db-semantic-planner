@@ -1595,6 +1595,7 @@ try {
 | Observation contexts ([#1808](https://github.com/oorabona/db-semantic-planner/pull/1808)) | an omitted schema meant `public` | the `schema` argument is required | `readPgObservationContextFrom` |
 | Pools with `binary: true` ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | binary results | text results for compiled queries and `orm.sql()` | `binary: true` |
 | The bare name of a relation that several includes join, in `orderBy()`, `groupBy()` and `distinctOn()` ([#1895](https://github.com/oorabona/db-semantic-planner/pull/1895)) | `orderBy('author.name')` read the first include | refused: `Qualifier 'author' is joined by several includes. Write the path of one: 'post.author', 'review.author'.` | dotted names in these three calls, in a query with two joined includes whose last relation has the same name |
+| A row-level security policy that the database limits to roles, declared without `roles` | SQL was generated for it | `PolicyRolesUndeclaredError`, the change `policy_roles_undeclared`: the message gives the roles to write in `roles`, or `roles: ['public']` for all roles; `includeDestructive: false` leaves the policy as it is | tables with `policies` in the model |
 
 ### `@dbsp/cli`
 
