@@ -11,7 +11,7 @@ import { config } from '../config.js';
 import { terminalText } from '../utils/output.js';
 import { Text } from './components/Text.js';
 import type { ExecutionResult } from './db-connection.js';
-import { printedRows } from './printed-rows.js';
+import { printedTable } from './printed-rows.js';
 
 /** Rows the interactive table shows. This limit does not apply to exports and batch reports. */
 export const MAX_DISPLAYED_ROWS = 100;
@@ -28,6 +28,25 @@ function formatValue(value: unknown): string {
 	return String(value);
 }
 
+/** Text for a database error, which can come without a message. */
+export function describeError(error: string): string {
+	return error || 'PostgreSQL gave no message';
+}
+
+const countRows = (count: number): string =>
+	`${count} row${count !== 1 ? 's' : ''}`;
+
+/** What a successful statement did: rows returned, rows written, or neither. */
+export function describeOutcome(result: ExecutionResult): string {
+	// A read has columns even when it finds nothing, and `SELECT FROM t` has rows
+	// without columns. Without either, a read looks like any other statement.
+	if (result.columns.length > 0 || result.rows.length > 0)
+		return countRows(result.rowCount);
+	return result.affectedRows === undefined
+		? 'Done'
+		: `${countRows(result.affectedRows)} affected`;
+}
+
 interface ExecutionResultDisplayProps {
 	result: ExecutionResult;
 }
@@ -36,13 +55,13 @@ export function ExecutionResultDisplay({
 	result,
 }: ExecutionResultDisplayProps) {
 	// Handle error
-	if (result.error) {
+	if (result.error !== undefined) {
 		return (
 			<Box flexDirection="column" marginY={1}>
 				<Text bold color="red">
 					❌ Database Error
 				</Text>
-				<Text color="red">{result.error}</Text>
+				<Text color="red">{describeError(result.error)}</Text>
 				<Text color="gray" dimColor>
 					({result.executionTimeMs}ms)
 				</Text>
@@ -54,32 +73,40 @@ export function ExecutionResultDisplay({
 	if (result.rows.length === 0) {
 		return (
 			<Box flexDirection="column" marginY={1}>
-				<Text color="gray">0 rows ({result.executionTimeMs}ms)</Text>
+				<Text color="gray">
+					{describeOutcome(result)} ({result.executionTimeMs}ms)
+				</Text>
 			</Box>
 		);
 	}
 
-	const { columns, rows, rowCount, executionTimeMs } = result;
+	const { rowCount, executionTimeMs } = result;
+	const { repeated, texts, types } = result;
+	const shown = <T,>(rows: T[]) => rows.slice(0, MAX_DISPLAYED_ROWS);
+	const { columns, rows } = printedTable({
+		columns: result.columns,
+		rows: shown(result.rows),
+		...(texts && { texts: shown(texts) }),
+		...(types && { types }),
+		...(repeated && {
+			repeated: { rows: shown(repeated.rows), texts: shown(repeated.texts) },
+		}),
+	});
 
 	// Get table configuration
 	const tableConfig = config.getTable();
 
 	// Format data for @oclif/table
-	const formattedData = printedRows({
-		...result,
-		rows: rows.slice(0, MAX_DISPLAYED_ROWS),
-	}).map((row) => {
-		const formatted: Record<string, string> = {};
-		for (const col of columns) {
-			formatted[col] = terminalText(formatValue(row[col]));
-		}
-		return formatted;
-	});
+	const formattedData = rows.map((row) =>
+		Object.fromEntries(
+			columns.map((_, i) => [`column${i}`, terminalText(formatValue(row[i]))]),
+		),
+	);
 
 	// Build column config with configured overflow
-	const columnConfig = columns.map((col) => ({
-		key: col,
-		name: terminalText(col),
+	const columnConfig = columns.map((name, i) => ({
+		key: `column${i}`,
+		name: terminalText(name),
 		overflow: tableConfig.overflow,
 	}));
 

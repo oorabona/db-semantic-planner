@@ -14,7 +14,11 @@ import React from 'react';
 import { OutputDisplay } from '../components/OutputDisplay.js';
 import { Text } from '../components/Text.js';
 import type { OutputLayout, PlanVerbosity } from '../engine/engine-types.js';
-import { ExecutionResultDisplay } from '../result-formatter.js';
+import {
+	describeError,
+	describeOutcome,
+	ExecutionResultDisplay,
+} from '../result-formatter.js';
 import type { ExecutionResult, QueryResult } from '../types.js';
 import type { ConversationEntry } from './conversation-model.js';
 
@@ -37,12 +41,10 @@ function QuerySummary({
 	const parts: string[] = [];
 
 	if (execResult) {
-		if (execResult.error) {
-			return <Text color="red">✗ {execResult.error}</Text>;
+		if (execResult.error !== undefined) {
+			return <Text color="red">✗ {describeError(execResult.error)}</Text>;
 		}
-		parts.push(
-			`${execResult.rowCount} row${execResult.rowCount !== 1 ? 's' : ''}`,
-		);
+		parts.push(describeOutcome(execResult));
 		parts.push(`${execResult.executionTimeMs.toFixed(0)}ms`);
 	}
 

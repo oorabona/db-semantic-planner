@@ -26,7 +26,11 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import type { PartitionIR, TableCatalogIR } from '@dbsp/types/internal';
+import type {
+	ColumnDefaultFact,
+	PartitionIR,
+	TableCatalogIR,
+} from '@dbsp/types/internal';
 import { assertNoCheckConstraintNameCollisions } from '../check-constraint-name.js';
 import { splitCheckConstraintState } from '../check-expression.js';
 import {
@@ -59,6 +63,11 @@ import {
 	observedPgConstraints,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
+import {
+	defaultFactsOf,
+	sameDefaultByFact,
+	sequenceOfDefault,
+} from '../schema-binding.js';
 import {
 	LegacySequenceNameError,
 	physicalizeDeclaredSequences,
@@ -434,6 +443,20 @@ export class PgNamedForeignKeyPlanRefusal extends Error {
  * @param options - Optional comparison settings (e.g. dbCasing)
  * @returns SchemaDiff for the objects managed by the comparison policy
  */
+/**
+ * A view or a foreign table that inherits from nothing: dbsp has nothing to say
+ * about it unless declared. One that inherits stays compared, as before.
+ */
+function outsideTheDeclaration(table: TableIR | undefined): boolean {
+	const catalog = table?.catalog;
+	return (
+		catalog?.relation !== undefined &&
+		catalog.relation !== 'table' &&
+		catalog.ancestors.length === 0 &&
+		catalog.inherits === false
+	);
+}
+
 export function compareSchemata(
 	schema: ModelIR,
 	db: ModelIR,
@@ -732,7 +755,10 @@ export function compareSchemata(
 
 		// Table exists in both → compare columns, constraints, indexes
 		const dbTable = dbTables.get(name)!;
-		compareColumns(schemaTable, dbTable, changes);
+		compareColumns(schemaTable, dbTable, changes, {
+			schema: defaultFactsOf(schema)?.get(name),
+			db: defaultFactsOf(db)?.get(name),
+		});
 		comparePrimaryKeys(schemaTable, dbTable, changes);
 		compareForeignKeys(
 			schemaTable,
@@ -789,12 +815,15 @@ export function compareSchemata(
 
 	// 2. Tables that exist in DB but not in schema → drop_table, unless the table
 	// is a partition of one that stays: dropping it would remove that table's rows.
+	// A view or a foreign table the schema does not declare is not a difference,
+	// unless it inherits: some changes to its parent reach it.
 	const undeclaredTables = new Set(
 		[...dbTables.keys()].filter(
 			(name) =>
 				!schemaTables.has(name) &&
 				!externalTables.has(name) &&
-				!readdressSources.has(name),
+				!readdressSources.has(name) &&
+				!outsideTheDeclaration(dbTables.get(name)),
 		),
 	);
 	for (const name of undeclaredTables) {
@@ -1807,6 +1836,10 @@ function compareColumns(
 	schema: TableIR,
 	db: TableIR,
 	changes: SchemaChange[],
+	facts: {
+		readonly schema: ReadonlyMap<string, ColumnDefaultFact> | undefined;
+		readonly db: ReadonlyMap<string, ColumnDefaultFact> | undefined;
+	},
 ): void {
 	const schemaColMap = new Map(schema.columns.map((c) => [c.name, c]));
 	const dbColMap = new Map(db.columns.map((c) => [c.name, c]));
@@ -1827,7 +1860,16 @@ function compareColumns(
 
 		// Column exists in both → compare type, nullable, default
 		const dbCol = dbColMap.get(name)!;
-		compareColumnDetails(schema.name, schemaCol, dbCol, changes);
+		compareColumnDetails(
+			schema.name,
+			schemaCol,
+			dbCol,
+			changes,
+			sameDefaultByFact(
+				{ column: schemaCol, fact: facts.schema?.get(name) },
+				{ column: dbCol, fact: facts.db?.get(name) },
+			),
+		);
 	}
 
 	// Columns in DB but not in schema → drop_column
@@ -1849,6 +1891,7 @@ function compareColumnDetails(
 	schema: ColumnIR,
 	db: ColumnIR,
 	changes: SchemaChange[],
+	sameDefault: boolean | undefined,
 ): void {
 	const changeStart = changes.length;
 	const declaredGeneratedSequence =
@@ -1960,7 +2003,7 @@ function compareColumnDetails(
 		});
 	}
 
-	// Default change — compare normalized string representations
+	// Default change — a label or a sequence, else normalized string representations
 	const schemaDefault = normalizeDefault(schema.default);
 	const dbDefault = normalizeDefault(db.default);
 	const ignoreGeneratedSequenceDefault =
@@ -1969,7 +2012,10 @@ function compareColumnDetails(
 			liveGeneratedSequence &&
 			schema.default === undefined &&
 			(db.default === undefined || isGeneratedSequenceDefault(db.default)));
-	if (!ignoreGeneratedSequenceDefault && schemaDefault !== dbDefault) {
+	if (
+		!ignoreGeneratedSequenceDefault &&
+		!(sameDefault ?? schemaDefault === dbDefault)
+	) {
 		changes.push({
 			kind: 'alter_column_default',
 			table: tableName,
@@ -2081,6 +2127,9 @@ function normalizeDefault(value: unknown): string | undefined {
 		}
 		return rawSql;
 	}
+	const sequence = sequenceOfDefault(value);
+	if (sequence !== undefined)
+		return `the next value of sequence ${JSON.stringify(sequence)}`;
 
 	return String(value);
 }
