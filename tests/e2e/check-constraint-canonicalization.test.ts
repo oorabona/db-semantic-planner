@@ -1662,6 +1662,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			readonly predicates?: Readonly<Record<string, string>>;
 			readonly defaults?: Readonly<Record<string, string>>;
 			readonly types?: Readonly<Record<string, ColumnIR['type']>>;
+			readonly dbTypes?: Readonly<Record<string, string>>;
 			readonly parent?: string;
 			readonly index?: true;
 		}
@@ -1685,6 +1686,9 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 								name,
 								columns: Object.entries(types).map(([column, type]) => ({
 									...makeCol(column, type),
+									...(input.dbTypes?.[column] === undefined
+										? {}
+										: { originalDbType: input.dbTypes[column] }),
 									...(input.defaults?.[column] === undefined
 										? {}
 										: { default: { sql: input.defaults[column] } }),
@@ -2330,6 +2334,101 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					table: 'orders',
 					column: 'status',
 				});
+			}));
+
+		it('names a default with an unclosed quote when the same table closes it', () =>
+			onSession(async (session) => {
+				const inputs = (first: string, second: string) =>
+					modelOf({
+						orders: {
+							types: { note: 'string' },
+							defaults: { status: first, note: second },
+						},
+					});
+				await create(inputs("'open'", "'closed'"));
+				const result = await bothWays(session, inputs("'open", "closed'"));
+				expect(result.error).toMatchObject({
+					name: 'ColumnDefaultCanonicalizationError',
+					table: 'orders',
+					column: 'status',
+				});
+			}));
+
+		itGrouped('copies a table once for all its expressions', () =>
+			onSession(async (session) => {
+				const inputs = (list: string, more: TableInput['types'] = {}) => {
+					const input = (name: string): TableInput => ({
+						types: { note: 'string', flag: 'boolean', ...more },
+						checks: {
+							[`${name}_a_check`]: list,
+							[`${name}_b_check`]: 'id > 0',
+						},
+						predicates: {
+							[`${name}_a_index`]: list,
+							[`${name}_b_index`]: 'amount > 1',
+						},
+						defaults: { status: "'open'", note: "'a' || 'b'", amount: '1 + 1' },
+					});
+					return modelOf({ orders: input('orders'), items: input('items') });
+				};
+				const copies = (sent: readonly string[]) =>
+					sent.join('\n').match(/CREATE TEMP TABLE/gu)?.length;
+				await create(inputs(once));
+				const same = await bothWays(session, inputs(once));
+				expect(same).toMatchObject({ changes: [], warnings: [] });
+				expect(copies(same.sent)).toBe(2);
+				const readBack = await bothWays(session, inputs(authored));
+				expect(readBack).toMatchObject({ changes: [], warnings: [] });
+				expect(copies(readBack.sent)).toBe(2);
+				// A column to add makes the declared table another one than the live table.
+				const wider = await bothWays(
+					session,
+					inputs(authored, { extra: 'integer' }),
+				);
+				expect(kinds(wider)).toEqual(['add_column', 'add_column']);
+				expect(copies(wider.sent)).toBe(4);
+			}),
+		);
+
+		it('leaves the type of a column declared json as it is in the database', () =>
+			onSession(async (session) => {
+				await pool.query(`
+					CREATE EXTENSION citext SCHEMA ${SCHEMA};
+					CREATE TABLE ${SCHEMA}.orders (
+						id integer NOT NULL PRIMARY KEY,
+						status character varying(255) NOT NULL,
+						amount integer NOT NULL DEFAULT 1,
+						data jsonb NOT NULL DEFAULT '{}',
+						plain json NOT NULL DEFAULT '{}',
+						named jsonb NOT NULL DEFAULT '{}',
+						label ${SCHEMA}.citext NOT NULL DEFAULT 'a')`);
+				const result = await bothWays(
+					session,
+					modelOf({
+						orders: {
+							types: {
+								data: 'json',
+								plain: 'json',
+								named: 'json',
+								label: 'json',
+							},
+							dbTypes: { named: 'JSONB', label: 'citext' },
+							defaults: {
+								amount: '1',
+								data: "'{}'",
+								plain: "'{}'",
+								named: "'{}'",
+								label: "'a'",
+							},
+						},
+					}),
+				);
+				expect(result).toMatchObject({ changes: [], warnings: [] });
+				expect(
+					result.sent
+						.concat(result.sentAlone)
+						.filter((sql) => / TYPE /u.test(sql)),
+				).toEqual([]);
 			}));
 
 		it('keeps the authored text of every predicate when one is refused', () =>

@@ -53,6 +53,11 @@ export interface ExpressionScope {
 	underCatalogPath<T>(fn: (scope: ExpressionScope) => Promise<T>): Promise<T>;
 	/** Name the scratch view that reads one text back. */
 	readBackViewName(text: string, table: string | undefined): string;
+	/**
+	 * Name the scratch copy of a table that these definitions make. Steps that
+	 * share a transaction share the copy; a step sent alone keeps its own name.
+	 */
+	scratchCopyName(own: string, definitions: readonly string[]): string;
 	/** Run a step whose scratch statements no later step depends on. */
 	aside<T>(fn: (scope: ExpressionScope) => Promise<T>): Promise<T>;
 	/** Say which steps come next one by one, so that a group can hold them all. */
@@ -103,6 +108,8 @@ export class ExpressionGroupError extends Error {
  * The cast to `regclass` refuses the whole read when a scratch table is missing.
  * That happens when an authored default leaves a quote open and a later one
  * closes it: PostgreSQL accepts the text, but the statements between are lost.
+ * When both are on one table, its copy exists and a text is missing instead:
+ * `read` then keeps no answer at all.
  */
 const GROUPED_READ = `SELECT wanted.position::pg_catalog.text AS position, rendered.text
    FROM ROWS FROM (
@@ -304,12 +311,19 @@ export class ExpressionGroups {
 					: text,
 			);
 		let position = 0;
-		for (const request of requests) {
-			const answer = request.read.texts.map(() => found.get(++position));
-			// A text without exactly one row is no answer: the step asks PostgreSQL.
-			if (answer.every((text) => text !== undefined))
-				this.answers.set(request.key, answer);
-		}
+		const answers = requests.map(({ key, read }) => ({
+			key,
+			scratch: read.scratch,
+			texts: read.texts.map(() => found.get(++position)),
+		}));
+		// A text without exactly one row is no answer: the step asks PostgreSQL.
+		const complete = answers.filter(({ texts }) =>
+			texts.every((text) => text !== undefined),
+		);
+		// A scratch text can be missing because another one swallowed its statement.
+		if (answers.some(isLostScratchText)) return;
+		for (const { key, texts } of complete)
+			this.answers.set(key, texts as readonly string[]);
 	}
 
 	private async attempt(
@@ -329,6 +343,13 @@ export class ExpressionGroups {
 			);
 		}
 	}
+}
+
+function isLostScratchText(answer: {
+	readonly scratch: boolean;
+	readonly texts: readonly (string | undefined)[];
+}): boolean {
+	return answer.scratch && answer.texts.includes(undefined);
 }
 
 interface HeldAnswers {
@@ -404,13 +425,18 @@ class HeldScope implements ExpressionScope {
 	}
 
 	readBackViewName(text: string, table: string | undefined): string {
-		const identity = JSON.stringify([
-			this.held.tempPrefix(),
-			this.table,
-			table ?? null,
-			text,
-		]);
-		return `_dbsp_read_back_${createHash('sha256').update(identity).digest('hex').slice(0, 32)}`;
+		return `_dbsp_read_back_${this.digest([table ?? null, text])}`;
+	}
+
+	scratchCopyName(_own: string, definitions: readonly string[]): string {
+		return `_dbsp_check_canon_copy_${this.digest(definitions)}`;
+	}
+
+	private digest(identity: readonly unknown[]): string {
+		return createHash('sha256')
+			.update(JSON.stringify([this.held.tempPrefix(), this.table, ...identity]))
+			.digest('hex')
+			.slice(0, 32);
 	}
 
 	async aside<T>(fn: (scope: ExpressionScope) => Promise<T>): Promise<T> {

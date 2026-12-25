@@ -642,8 +642,9 @@ to be read, not which one was running.
 An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `search_path` and
 `standard_conforming_strings` are put back after each statement on a temporary table. A trigger that
 changes another setting can change what is compared. When expressions are sent together, a trigger that
-reads the text of the running query, with `current_query()` for example, sees many statements at once,
-and the temporary tables and views are not created in the same order as one expression at a time.
+reads the text of the running query, with `current_query()` for example, sees many statements at once.
+The expressions of a table then share one temporary copy of it, so there are fewer temporary tables,
+and they are not created in the same order as one expression at a time.
 
 ## Application steps
 
