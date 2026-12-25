@@ -241,6 +241,27 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		});
 	});
 
+	it('names each declared predicate that PostgreSQL refused, with its own reason', () => {
+		const error = new IndexPredicateCanonicalizationError([
+			{
+				side: 'desired',
+				table: 'users',
+				index: 'users_a',
+				reason: new Error('function first(integer) does not exist'),
+			},
+			{ side: 'database', table: 'users', index: 'users_live' },
+			{
+				side: 'desired',
+				table: 'jobs',
+				index: 'jobs_b',
+				reason: new Error('function second(integer) does not exist'),
+			},
+		]);
+		expect(error.message).toMatch(
+			/^PostgreSQL rejected 2 partial-index predicate\(s\); .* Rejected: the declared predicate of index "users_a" on table "users" \(function first\(integer\) does not exist\), the declared predicate of index "jobs_b" on table "jobs" \(function second\(integer\) does not exist\)\.$/u,
+		);
+	});
+
 	it('names the strict surfaces, escaped', async () => {
 		const desired = makeModel([makeTable({ name: 'jobs\nforged' })]);
 		const dbModel = makeModel([

@@ -3505,18 +3505,25 @@ export default schema({
 });
 			`);
 			try {
-				const result = await runVerifyCommand([
+				const args = [
 					'--schema',
 					schemaPath,
 					'--db',
 					process.env.DATABASE_URL!,
 					'--schema-name',
 					SCHEMA,
-				]);
-				expect(result.stderr).toContain(
-					'Error: Could not canonicalize the default of column "state" on table "refused_defaults" with PostgreSQL. Reason: function missing_state() does not exist',
-				);
+				];
+				const message =
+					'Could not canonicalize the default of column "state" on table "refused_defaults" with PostgreSQL. Reason: function missing_state() does not exist';
+				const result = await runVerifyCommand(args);
+				expect(result.stderr).toContain(`Error: ${message}`);
 				expect(result.exitCode).toBe(1);
+				const json = await runVerifyCommand([...args, '--json']);
+				expect(json.exitCode).toBe(1);
+				expect(JSON.parse(json.stdout)).toEqual({
+					status: 'error',
+					error: message,
+				});
 			} finally {
 				rmSync(tmpDir, { recursive: true, force: true });
 			}
