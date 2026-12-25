@@ -343,6 +343,8 @@ describe('validated managed-step manifests', () => {
 			{ format: 1.5, digest: 'a'.repeat(64) },
 			{ format: 1, digest: 'A'.repeat(64) },
 			{ format: 1, digest: 'a'.repeat(63) },
+			{ format: 1, digest: 'a'.repeat(65) },
+			{ format: 1, digest: `g${'a'.repeat(63)}` },
 			{ format: 1, digest: 'a'.repeat(64), extra: true },
 			'a'.repeat(64),
 		])

@@ -2075,6 +2075,23 @@ describe('generator execution fixture shim', () => {
 			};
 		}
 
+		/** {@link replayStep} at the address of an index of `accounts`. */
+		function indexReplayStep(
+			stepKey: string,
+			creationDigest: ManagedStepCreationDigest | null,
+		): NormalizedManagedStep {
+			const step = replayStep(stepKey, 0, creationDigest);
+			return {
+				...step,
+				address: {
+					...dataDestructiveStep.address!,
+					kind: 'index',
+					name: stepKey,
+					parent: dataDestructiveStep.address!,
+				},
+			};
+		}
+
 		/**
 		 * The chain at the address: by default the creation another plan recorded
 		 * with `intentA`, closed by the terminal `observed`. `recordedDigest: null`
@@ -2464,15 +2481,16 @@ describe('generator execution fixture shim', () => {
 					readonly request: { readonly plan: { readonly declared?: unknown } };
 				};
 			};
-			expect(admission.operation.request.plan.declared).toEqual(
-				pgCreationRecord(stored),
-			);
+			expect(admission.operation.request.plan.declared).toEqual({
+				value: { creationDigestFormat: 1, creationDigest: 'f'.repeat(64) },
+				digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+			});
 		});
 
 		it('AC4/catalogue-still-refuses: a step without a digest is still refused by its catalogue check, without an entry (#1998)', async () => {
 			const { client, pool } = lendingPool();
 			madeBy('plan:0', client, chainOf(null));
-			const step = replayStep('plan:0', 0, null);
+			const step = indexReplayStep('plan:0', null);
 			const mismatch = new Error('index definition differs');
 			replayReads.divergent.add(mismatch);
 			proofFails(step, mismatch);
@@ -2488,7 +2506,7 @@ describe('generator execution fixture shim', () => {
 		it('AC4/catalogue-still-refuses: a step with the recorded digest is still refused by its catalogue check (#1998)', async () => {
 			const { client, pool } = lendingPool();
 			madeBy('plan:0', client, chainOf(intentA));
-			const step = replayStep('plan:0', 0, intentA);
+			const step = indexReplayStep('plan:0', intentA);
 			const mismatch = new Error('index definition differs');
 			replayReads.divergent.add(mismatch);
 			proofFails(step, mismatch);

@@ -96,8 +96,18 @@ vi.mock('@dbsp/core/internal', async (importOriginal) => {
 	};
 });
 
+vi.mock('../utils/db-utils.js', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('../utils/db-utils.js')>();
+	return {
+		...actual,
+		createDbConnection: vi.fn(async () => ({
+			pool: { end: vi.fn(async () => undefined) },
+		})),
+	};
+});
+
 import { transitionPlanDigest } from '@dbsp/core/internal';
-import { formatApplyHuman, runApply } from './apply.js';
+import { applyCommand, formatApplyHuman, runApply } from './apply.js';
 
 const recordedAttemptExecutionId = 'dbsp.generator.execution.recorded-attempt';
 
@@ -422,6 +432,62 @@ describe('apply persisted generator material', () => {
 });
 
 describe('creations a replay skipped without comparing them (#1998)', () => {
+	it('AC7/lines: dbsp apply prints the lines, and lists the entries in result.unverified with --format json', async () => {
+		const previous = {
+			events: fixture.journal.events,
+			plan: fixture.journal.plan,
+			planDigest: fixture.journal.run.planDigest,
+		};
+		prepareReplayableGeneratorJournal();
+		const unverified = [
+			{ stepKey: 'generator:0', reason: 'record-without-digest' },
+			{ stepKey: 'generator:1', reason: 'plan-without-digest' },
+			{ stepKey: 'generator:2', reason: 'format-differs' },
+		];
+		executeGeneratorPlan.mockResolvedValue({
+			outcome: 'completed',
+			unverified,
+		});
+		const output = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+		const previousExitCode = process.exitCode;
+		const run = async (...format: string[]) => {
+			output.mockClear();
+			await applyCommand.parseAsync(
+				[
+					fixture.journal.run.runId,
+					'--db',
+					'postgres://must-not-connect',
+					'--plan-digest',
+					fixture.journal.run.planDigest,
+					...format,
+				],
+				{ from: 'user' },
+			);
+			return output.mock.calls.map((call) => String(call[0])).join('\n');
+		};
+		try {
+			expect(await run()).toBe(
+				[
+					`completed: ${fixture.journal.run.runId}`,
+					'step generator:0: not compared with the creation recorded at its address (no comparable creation record); its identity and catalogue checks passed',
+					'step generator:1: not compared with the creation recorded at its address (stored before creation records); its identity and catalogue checks passed',
+					'step generator:2: not compared with the creation recorded at its address (recorded by another dbsp release); its identity and catalogue checks passed',
+				].join('\n'),
+			);
+			expect(JSON.parse(await run('--format', 'json'))).toMatchObject({
+				outcome: 'completed',
+				result: { outcome: 'completed', unverified },
+			});
+		} finally {
+			process.exitCode = previousExitCode;
+			output.mockRestore();
+			executeGeneratorPlan.mockReset();
+			fixture.journal.events = previous.events;
+			fixture.journal.plan = previous.plan;
+			fixture.journal.run.planDigest = previous.planDigest;
+		}
+	});
+
 	it('AC7/lines: names each skipped creation with its reason, after the outcome line', () => {
 		expect(
 			formatApplyHuman({

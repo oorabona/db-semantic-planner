@@ -17,6 +17,7 @@ export {
 	type ComparePgDeclaredAdoptionSchemaInput,
 	comparePgDatabaseSchema,
 	comparePgDeclaredAdoptionSchema,
+	lookupIndexHistory,
 	modelForDeclaredAdoption,
 	modelForRecordedAdoption,
 	type PgAdoptionComparisonExecutor,

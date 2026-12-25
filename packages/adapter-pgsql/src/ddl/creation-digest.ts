@@ -8,8 +8,9 @@ import type {
 /**
  * The format of {@link pgCreationDigest}. Change it in the same commit as any
  * change to the statements or the declaration produced for one intent: two
- * digests are compared only when their formats are equal, so a new format turns
- * a replay of an older plan into an unverified skip instead of a refusal.
+ * digests are compared only when their formats are equal, so under a new format
+ * a replay of an older plan is decided by its catalogue checks alone, and is
+ * named as unverified when they let it skip.
  */
 export const PG_CREATION_DIGEST_FORMAT = 1;
 

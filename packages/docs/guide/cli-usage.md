@@ -39,12 +39,14 @@ A replay skips a creation when dbsp recorded the same creation at its address, a
 and, for indexes, columns, CHECK constraints and table columns, its definition; a change made by hand to another kind
 of object is not seen: `dbsp plan` and `dbsp verify` compare the schema with the database. When another declaration
 created the object, the replay refuses the address as occupied: plan again, and a new plan does nothing where the
-database already matches. Two declarations written differently are two declarations, even when PostgreSQL ends in the
-same state, such as a sequence with and without `incrementBy: 1`. When the two creations cannot be compared (a plan or
-an object recorded by an earlier release, an object created by `dbsp migrate` or `migratePg`, or one altered,
-adopted or re-addressed since dbsp created it), the
-replay keeps its identity and definition checks, and a line names each creation it skipped; `--format json` lists them
-in `result.unverified`.
+database already matches. Two declarations that generate different statements are two declarations, even when
+PostgreSQL ends in the same state, such as a sequence with and without `incrementBy: 1`. Only what is recorded at the
+object's own address counts: a constraint added later to a column is recorded at the constraint, so the column's
+creation is still compared. When the two creations cannot be compared (a plan or an object recorded by an earlier
+release, an object created by `dbsp migrate` or `migratePg`, or one whose own address records an alteration, an
+adoption or a re-addressing since dbsp created it), the replay keeps its identity and definition checks, and when they
+pass, a line names each creation it skipped; `--format json` lists them in `result.unverified`. A foreign key index
+that dbsp adds by itself records nothing to compare: its checks alone decide, without a line.
 
 A table declared `replace: true` is replaced by a reviewed `DROP TABLE` then
 `CREATE TABLE` from its declaration: run no-argument `apply` with

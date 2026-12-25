@@ -29,6 +29,7 @@ import {
 	appendPgLedgerResolution,
 	executeGeneratorPlan,
 	lockPgJournalRun,
+	lookupIndexHistory,
 	openPgOutcomeClaimGroup,
 	resolvePgOutcomeClaimGroup,
 } from '@dbsp/adapter-pgsql/internal';
@@ -2688,7 +2689,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			);
 		});
 
-		it.each([
+		const ac1Rows = [
 			[
 				'AC1/unique-include',
 				'employees_code_kind',
@@ -2768,7 +2769,9 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				extension('public'),
 				extension('$S'),
 			],
-		] as const)(
+		] as const;
+
+		it.each(ac1Rows)(
 			'%s: refuses the replay and changes nothing',
 			async (_name, address, base, declarationA, declarationB) => {
 				const { schema } = await fixture();
@@ -2787,6 +2790,115 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 		);
 
+		it('AC6/samples AC6/two-databases: plans each declaration A of AC1 with the recorded digest, on two databases', async () => {
+			const pool = await getTestPool();
+			const otherDatabase = `dbsp_1998_${randomUUID().replaceAll('-', '')}`;
+			await pool.query(`CREATE DATABASE ${quote(otherDatabase)}`);
+			const otherUrl = new URL(process.env.DATABASE_URL!);
+			otherUrl.pathname = `/${otherDatabase}`;
+			const other = new pg.Pool({ connectionString: otherUrl.href, max: 2 });
+			const digests: Record<string, string[]> = {};
+			try {
+				for (const [target, url] of [
+					[pool, process.env.DATABASE_URL!],
+					[other, otherUrl.href],
+				] as const) {
+					for (const [name, address, base, declarationA] of ac1Rows) {
+						const schema = `unit1998_sample_${ac1Rows.findIndex((row) => row[0] === name)}`;
+						await target.query(
+							`DROP SCHEMA IF EXISTS ${quote(schema)} CASCADE`,
+						);
+						await target.query(`CREATE SCHEMA ${quote(schema)}`);
+						if (target === pool) schemas.push(schema);
+						await runPgReinitializePreflight({
+							pool: target,
+							schemas: [schema],
+							declarations: {
+								version: 1,
+								digest: `sample-${schema}`,
+								declarations: [],
+							},
+							writeAdoptionFile: async () => {},
+						});
+						const plan = async (body: string, yes: boolean) => {
+							const path = `${process.cwd()}/.unit1998-${randomUUID()}.mjs`;
+							schemaFiles.push(path);
+							await writeFile(
+								path,
+								`import { schema, ref } from '@dbsp/core';\nexport default ${body.replaceAll('$S', schema)};\n`,
+							);
+							return runNoArgumentApply(
+								{ db: url, schemaFile: path, schema, yes },
+								async () => yes,
+								(runId, options) => runApply(runId, options, target),
+							);
+						};
+						expect((await plan(base, true)).outcome).toBe('completed');
+						const planA = await plan(declarationA, false);
+						const steps = await target.query(
+							`SELECT step->'creationDigest'->>'digest' AS digest FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE p.run_id = $1 AND step->'address'->>'name' = $2`,
+							[planA.runId, address],
+						);
+						digests[name] = [...(digests[name] ?? []), steps.rows[0]?.digest];
+						if (address === 'hstore')
+							await target.query('DROP EXTENSION IF EXISTS hstore');
+					}
+				}
+			} finally {
+				await other.end();
+				await pool.query(`DROP DATABASE ${quote(otherDatabase)} WITH (FORCE)`);
+			}
+			// Recorded with format 1: a change to one rendering without a format
+			// change fails here. Each row is planned on two databases.
+			const RECORDED_DIGESTS = {
+				'AC1/unique-include': [
+					'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+					'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+				],
+				'AC1/unique-nulls-not-distinct': [
+					'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+					'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+				],
+				'AC1/unique-deferrable': [
+					'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+					'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+				],
+				'AC1/fk-match-full': [
+					'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+					'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+				],
+				'AC1/fk-set-null-columns': [
+					'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+					'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+				],
+				'AC1/fk-cascade': [
+					'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+					'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+				],
+				'AC1/table-primary-key': [
+					'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+					'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+				],
+				'AC1/table-inline-unique': [
+					'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+					'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+				],
+				'AC1/column-inline-unique': [
+					'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+					'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+				],
+				'AC1/sequence-increment': [
+					'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+					'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+				],
+				'AC1/extension-schema': [
+					'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+					'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+				],
+			};
+			expect(digests).toEqual(RECORDED_DIGESTS);
+		});
+
 		it.each([
 			['AC2/unique', `schema({ ${emp} })`, uq('')],
 			['AC2/fk', `schema({ ${dept} })`, fk('')],
@@ -2800,13 +2912,33 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		] as const)(
 			'%s: completes the replay of the same declaration without an entry',
 			async (_name, base, declaration) => {
+				// A also creates zz_later (an index, or a CHECK after a foreign key) after
+				// the shared creation; B does not, so the replay must go on after its
+				// skip to create it.
+				const later = `indexes: [{ name: 'zz_later', columns: ['id'] }]`;
+				const declarationA = declaration.includes('uniqueConstraints: [')
+					? declaration.replace(
+							'{ employees: { uniqueConstraints:',
+							`{ employees: { ${later}, uniqueConstraints:`,
+						)
+					: declaration.includes("name: 'staff_dept' })]")
+						? declaration.replace(
+								"name: 'staff_dept' })]",
+								"name: 'staff_dept' })], checkConstraints: [{ name: 'zz_later', expression: 'id > 0' }]",
+							)
+						: declaration.includes('}, {}, {}, {')
+							? declaration.replace(
+									'}, {}, {}, {',
+									`}, { employees: { ${later} } }, {}, {`,
+								)
+							: `${declaration.slice(0, -1)}, { employees: { ${later} } })`;
 				const { schema } = await fixture();
 				expect((await applySource(schema, base, true)).outcome).toBe(
 					'completed',
 				);
-				// B creates another table first, so the shared creation has another
+				// B creates other objects first, so the shared creation has another
 				// step key in each plan.
-				const planA = await applySource(schema, declaration, false);
+				const planA = await applySource(schema, declarationA, false);
 				expect(planA.outcome).toBe('confirmation-required');
 				const planB = await applySource(
 					schema,
@@ -2820,7 +2952,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 								)
 						: declaration.replace(
 								'schema({ ',
-								"schema({ aa: { id: { type: 'integer', primaryKey: true } }, ",
+								"schema({ aa: { id: { type: 'integer', primaryKey: true } }, ab: { id: { type: 'integer', primaryKey: true } }, ",
 							),
 					true,
 				);
@@ -2828,18 +2960,40 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				const keys = await (await getTestPool()).query(
 					`SELECT p.run_id = $1 AS a, step->>'stepKey' AS key, step->'address'->>'name' AS name
 					   FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step
-					  WHERE p.run_id IN ($1, $2) AND step ? 'creationDigest' AND step->'address'->>'name' NOT IN ('aa', 'citext')`,
+					  WHERE p.run_id IN ($1, $2) AND step ? 'creationDigest' AND step->'address'->>'name' NOT IN ('aa', 'ab', 'citext', 'zz_later')`,
 					[planA.runId, planB.runId],
 				);
 				expect(keys.rows).toHaveLength(2);
 				expect(keys.rows[0].name).toBe(keys.rows[1].name);
 				expect(keys.rows[0].key).not.toBe(keys.rows[1].key);
+				const order = await (await getTestPool()).query(
+					`SELECT step->'address'->>'name' AS name, (step->>'order')::int AS position
+					   FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step
+					  WHERE p.run_id = $1 AND step->'address'->>'name' IN ($2, 'zz_later')`,
+					[planA.runId, keys.rows[0].name],
+				);
+				const position = (name: string) =>
+					order.rows.find((row) => row.name === name)?.position;
+				expect(position('zz_later')).toBeGreaterThan(
+					position(keys.rows[0].name),
+				);
+				const laterPresent = async () =>
+					(
+						await (
+							await getTestPool()
+						).query(
+							`SELECT to_regclass($1) IS NOT NULL OR EXISTS (SELECT FROM pg_constraint WHERE conname = 'zz_later' AND connamespace = $2::regnamespace) AS present`,
+							[`${quote(schema)}.zz_later`, quote(schema)],
+						)
+					).rows[0].present;
+				expect(await laterPresent()).toBe(false);
 
 				expect(await replay(planA)).toEqual({
 					outcome: 'completed',
 					runId: planA.runId,
 					result: { outcome: 'completed' },
 				});
+				expect(await laterPresent()).toBe(true);
 			},
 		);
 
@@ -2886,6 +3040,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: 'completed',
 				runId: planA.runId,
 				result: { outcome: 'completed' },
+			});
+			// The planner's index reader keeps the automatic index automatic and the
+			// authored one, whose intent records a creation digest, authored.
+			const history = await lookupIndexHistory(
+				await getTestPool(),
+				schema,
+				undefined,
+				['kids'],
+			);
+			expect({
+				managed: [...history.managed].sort(),
+				authored: [...history.authored].sort(),
+			}).toEqual({
+				managed: ['["kids","idx_kids_parent_id"]', '["kids","kids_b"]'],
+				authored: ['["kids","kids_b"]'],
 			});
 		});
 
@@ -2995,10 +3164,16 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			).toBe('completed');
 
 			expect(await replay(planA)).toMatchObject(declaredOtherwise('s'));
-			expect(await applySource(schema, sequence(''), false)).toMatchObject({
+			const again = await applySource(schema, sequence(''), false);
+			expect(again).toMatchObject({
 				outcome: 'not-executable',
-				plan: { compareKind: 'no-drift' },
+				runId: null,
+				planDigest: null,
+				plan: { compareKind: 'no-drift', persisted: false },
 			});
+			// Nothing to run: no manifest step and no SQL.
+			expect(again.plan.plan?.steps ?? []).toEqual([]);
+			expect(again.plan.sql ?? '').toBe('');
 		});
 	});
 
