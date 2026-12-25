@@ -57,6 +57,7 @@ import { Command } from 'commander';
 import type { Pool, PoolClient } from 'pg';
 import { createDbConnection } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
+import { printedError } from '../utils/printed-error.js';
 import { type LoadedSchema, loadSchema } from '../utils/schema-loader.js';
 
 export type PlanFormat = 'sql' | 'json';
@@ -886,7 +887,7 @@ function formatPlanFailureHuman(error: unknown, fallback?: PlanResult): string {
 		: [];
 	const cleanupError = cleanupFailure(error);
 	return [
-		`❌ ${escapeDiagnosticText(describeThrown(primaryPlanError(error)))}`,
+		`❌ ${printedError(primaryPlanError(error))}`,
 		...fields,
 		...(cleanupError.kind === 'not-failed'
 			? []

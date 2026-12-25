@@ -9,7 +9,7 @@
 import type { ModelIR } from '@dbsp/types';
 import { unknownColumnMessage } from '@dbsp/types/internal';
 import {
-	createPgPhysicalModel,
+	buildPgPhysicalModel,
 	type PgPhysicalModel,
 } from './physical-model/index.js';
 
@@ -97,7 +97,7 @@ export function getCachedPgPhysicalModel(
 	const key = `${schema}\u0000${dbCasing}`;
 	const cached = byKey.get(key);
 	if (cached !== undefined) return cached;
-	const physical = createPgPhysicalModel({
+	const physical = buildPgPhysicalModel({
 		mode: 'logical',
 		model,
 		schema,

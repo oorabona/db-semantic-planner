@@ -68,6 +68,20 @@ CREATE POLICY "tenant_isolation" ON "tenants"
 - New policies → `CREATE POLICY`
 - Removed policies → `DROP POLICY`
 - Changed policies → `DROP + CREATE` (policies are replaced, not altered)
+- A policy that the database limits to roles and that the schema declares without `roles` →
+  `policy_roles_undeclared`, which renders no SQL. `generateMigrationSQL` and `generateDownSQL`
+  throw `PolicyRolesUndeclaredError`, unless they refuse another change of the diff first;
+  `migratePg` and `dbsp apply` refuse the change, and `dbsp verify` reports it as an error. The
+  message gives the roles of the database: write them in `roles` to keep them, or write
+  `roles: ['public']` to open the policy to all roles. With
+  `includeDestructive: false`, both functions leave the policy as it is, do not disable row-level
+  security on its table, and treat the other changes as they do without this policy. dbsp refuses to
+  write SQL for a role name that holds a double quote, a backslash, an ASCII control character, `;`,
+  `--`, `/*`, `*/` or `$$`: change such a policy by hand.
+
+A new policy without `roles` applies to all roles, as in PostgreSQL.
+
+The row-level security of a partitioned table is read and compared like that of any other table.
 
 ### 4. Read under a policy
 
@@ -145,5 +159,6 @@ RLS is gated by `supportsDDLRowLevelSecurity` capability flag:
 - Policy names must be unique per table
 - `PERMISSIVE` is the default; set `permissive: false` for `RESTRICTIVE` policies
 - Introspection reads from `pg_policy` catalog — requires appropriate privileges
+- `dbsp introspect` does not write row-level security or policies in the schema file; add them by hand
 - Phase ordering: RLS enable (phase 17) runs before policy creation (phase 18) — never reversed
 - Changed policies are replaced (DROP + CREATE), not altered — no `ALTER POLICY` is emitted

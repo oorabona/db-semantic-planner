@@ -2263,6 +2263,127 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 		]);
 	});
 
+	it('creates a replaced table again with a default that takes its numbers from the declared sequence', async () => {
+		const { pool, database: databaseId, schemas: names } = await fixture();
+		const schema = names[0]!;
+		const at = (sql: string) => sql.replaceAll('$S', quote(schema));
+		for (const sql of [
+			'CREATE SEQUENCE $S.badge_no START 41',
+			`CREATE TABLE $S.replace_me (id integer NOT NULL, badge bigint NOT NULL DEFAULT nextval('$S.badge_no'::regclass))`,
+			'INSERT INTO $S.replace_me (id) VALUES (1)',
+		])
+			await pool.query(at(sql));
+		await adopt(address(schema, databaseId, 'replace_me'));
+		const file = `${process.cwd()}/.unit13-${unique('replace-sequence')}.mjs`;
+		await writeFile(
+			file,
+			`import { schema } from '@dbsp/core';
+export const dbCasing = 'snake_case';
+export default schema(
+  { replace_me: { id: 'integer', badge: { type: 'bigint', default: { sequence: 'badgeNo' } } } },
+  { replace_me: { replace: true } },
+  undefined,
+  { sequences: { badgeNo: { startWith: '41' } } },
+);
+`,
+		);
+		schemaFiles.push(file);
+		const plan = await runGeneratorPlan({
+			db: process.env.DATABASE_URL!,
+			schema,
+			schemaFile: file,
+		});
+		generatorSchemaFiles.set(plan, file);
+		const reviewed = generatorPlan(plan);
+		expect(reviewed.plan.generator.changes.map(({ kind }) => kind)).toEqual([
+			'replace_table',
+		]);
+		await expect(
+			applyReviewedReplacement(reviewed, schema, {
+				replaces: ['replace_me'],
+				accepts: true,
+			}),
+		).resolves.toEqual({ outcome: 'completed' });
+		// Neither the creation nor its check takes a number.
+		await expect(
+			pool.query(at('SELECT last_value::text, is_called FROM $S.badge_no')),
+		).resolves.toMatchObject({ rows: [{ last_value: '41', is_called: true }] });
+		await pool.query(at('INSERT INTO $S.replace_me (id) VALUES (2)'));
+		await expect(
+			pool.query(at('SELECT id, badge::text FROM $S.replace_me')),
+		).resolves.toMatchObject({ rows: [{ id: 2, badge: '42' }] });
+	});
+
+	it('creates a declared sequence, then sets the default that takes its numbers from it', async () => {
+		const { pool, database: databaseId, schemas: names } = await fixture();
+		const schema = names[0]!;
+		const at = (sql: string) => sql.replaceAll('$S', quote(schema));
+		for (const sql of [
+			'CREATE SEQUENCE $S.first_no',
+			`CREATE TABLE $S.people (id integer CONSTRAINT pk_people PRIMARY KEY, badge bigint DEFAULT nextval('$S.first_no'::regclass))`,
+		])
+			await pool.query(at(sql));
+		await adopt(address(schema, databaseId, 'people'));
+		const file = `${process.cwd()}/.unit13-${unique('default-sequence')}.mjs`;
+		await writeFile(
+			file,
+			`import { schema } from '@dbsp/core';
+export const dbCasing = 'snake_case';
+export default schema(
+  { people: { id: 'integer', badge: { type: 'bigint', nullable: true, default: { sequence: 'secondNo' } } } },
+  undefined,
+  undefined,
+  { sequences: { firstNo: {}, secondNo: { startWith: '7' } } },
+);
+`,
+		);
+		schemaFiles.push(file);
+		const plan = await runGeneratorPlan({
+			db: process.env.DATABASE_URL!,
+			schema,
+			schemaFile: file,
+		});
+		generatorSchemaFiles.set(plan, file);
+		const reviewed = generatorPlan(plan);
+		expect(reviewed.plan.generator.changes.map(({ kind }) => kind)).toEqual([
+			'create_sequence',
+			'alter_column_default',
+		]);
+		// The instruction and the check of the result name the same sequence.
+		const expression = `nextval('${quote(schema)}."second_no"'::regclass)`;
+		expect(reviewed.plan).toMatchObject({
+			steps: [
+				{},
+				{
+					statementBundle: {
+						statements: [
+							{
+								sql: `ALTER TABLE ${quote(schema)}."people" ALTER COLUMN "badge" SET DEFAULT ${expression};`,
+							},
+						],
+					},
+					expectedDeclaration: {
+						value: {
+							declaration: {
+								column: { default: { defaultExpression: { sql: expression } } },
+							},
+						},
+					},
+				},
+			],
+		});
+		await expect(
+			applyReviewedReplacement(reviewed, schema, { accepts: true }),
+		).resolves.toEqual({ outcome: 'completed' });
+		await expect(
+			pool.query(at('SELECT last_value::text, is_called FROM $S.second_no')),
+		).resolves.toMatchObject({ rows: [{ last_value: '7', is_called: false }] });
+		await pool.query(at('INSERT INTO $S.people (id) VALUES (1)'));
+		await expect(
+			pool.query(at('SELECT id, badge::text FROM $S.people')),
+		).resolves.toMatchObject({ rows: [{ id: 1, badge: '7' }] });
+	});
+
 	it('SC-62: an out-of-band SET SCHEMA is drift in both reviewed scopes and neither adoption proceeds while the source claim stands', async () => {
 		const source = unique('source');
 		const target = unique('target');
