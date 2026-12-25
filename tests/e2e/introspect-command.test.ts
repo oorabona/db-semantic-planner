@@ -3240,7 +3240,7 @@ void dbSchema.tables.parents.child;
 				model: ModelIR,
 				dbCasing: Casing,
 			) =>
-				(
+				generateMigrationSQL(
 					await comparePgDatabaseSchema(
 						adapter,
 						createPgPhysicalModel({
@@ -3250,8 +3250,11 @@ void dbSchema.tables.parents.child;
 							dbCasing,
 						}),
 						{ ignoreUnmanagedExtensions: true },
-					)
-				).changes.map(({ kind }) => kind);
+					),
+				);
+			const LOOKUP = [
+				'CREATE INDEX "idx_employees_department_id" ON "$S"."employees" ("department_id");',
+			];
 
 			it.each(
 				[
@@ -3269,13 +3272,13 @@ void dbSchema.tables.parents.child;
 						holder: 'a foreign key with the name of the primary key',
 						sql: `CREATE TABLE $S.departments (id integer PRIMARY KEY);
 							CREATE TABLE $S.employees (id integer PRIMARY KEY, department_id integer CONSTRAINT pk_employees REFERENCES $S.departments);`,
-						changes: ['create_index'],
+						changes: LOOKUP,
 					},
 					{
 						holder: 'a foreign key with the name of a column constraint',
 						sql: `CREATE TABLE $S.departments (id integer PRIMARY KEY);
 							CREATE TABLE $S.employees (id integer PRIMARY KEY, code integer CONSTRAINT c_uq UNIQUE, department_id integer CONSTRAINT employees_code_key REFERENCES $S.departments);`,
-						changes: ['create_index'],
+						changes: LOOKUP,
 					},
 					{
 						holder: 'an index of the table',
@@ -3315,6 +3318,10 @@ void dbSchema.tables.parents.child;
 				'reads and compares $holder with $casing',
 				async ({ sql, unique, changes, casing }) => {
 					const db = await database(sql, casing);
+					const print = vi
+						.spyOn(console, 'log')
+						.mockImplementation(() => undefined);
+					onTestFinished(() => print.mockRestore());
 					expect((await db.read()).warnings).toBeUndefined();
 					for (const { model } of await db.both()) {
 						expect(
@@ -3322,8 +3329,13 @@ void dbSchema.tables.parents.child;
 								.getTable('employees')
 								?.uniqueConstraints?.map(({ name }) => name),
 						).toEqual(unique);
-						expect(await compare(db, model, casing)).toEqual(changes);
+						expect(await compare(db, model, casing)).toEqual(
+							changes.map((sql) => sql.replaceAll('$S', db.source)),
+						);
 					}
+					const printed = print.mock.calls.flat().join('\n');
+					expect(printed).toContain('Introspecting database');
+					expect(printed).not.toContain('left out');
 				},
 			);
 
@@ -3407,21 +3419,46 @@ void dbSchema.tables.parents.child;
 				);
 			});
 
-			it('uses a declared constraint that has the computed name only before dbCasing', async () => {
-				const { read, connect } = await database(`
-					CREATE TABLE $S.user_accounts (id serial PRIMARY KEY, area integer, code integer,
-						CONSTRAINT "pk_userAccounts" UNIQUE (area, code));
-					INSERT INTO $S.user_accounts (area, code) VALUES (1, 2);`);
-				expect(
-					await connect((await read()).model)
-						.upsert('userAccounts')
-						.values([{ area: 1, code: 2 }] as never)
-						.onConflictConstraint('pk_userAccounts')
-						.doNothing()
-						.returning(['id'], { matchInput: true })
-						.execute(),
-				).toEqual([null]);
-			});
+			it.each([
+				{ of: 'the key', written: 'pk_userAccounts', live: 'pk_user_accounts' },
+				{
+					of: 'a column',
+					written: 'userAccounts_areaCode_key',
+					live: 'user_accounts_area_code_key',
+				},
+			])(
+				'finds a declared constraint by the name computed for $of, before and after dbCasing',
+				async ({ written, live }) => {
+					for (const name of [written, live]) {
+						const { read, connect } = await database(`
+							CREATE TABLE $S.user_accounts (id serial PRIMARY KEY, area integer, code integer, area_code integer CONSTRAINT area_uq UNIQUE,
+								CONSTRAINT "${name}" UNIQUE (area, code));
+							INSERT INTO $S.user_accounts (area, code) VALUES (1, 2);`);
+						const orm = connect((await read()).model);
+						const upsert = (constraint: string) =>
+							orm
+								.upsert('userAccounts')
+								.values([{ area: 1, code: 2 }] as never)
+								.onConflictConstraint(constraint)
+								.doNothing();
+						for (const statement of [
+							upsert(name),
+							upsert(name).returning(['id'], { matchInput: true }),
+						])
+							expect(statement.dump().sql).toContain(
+								`ON CONFLICT ON CONSTRAINT ${name === live ? name : `"${name}"`} DO NOTHING`,
+							);
+						expect(
+							await upsert(name)
+								.returning(['id'], { matchInput: true })
+								.execute(),
+						).toEqual([null]);
+						expect(() => upsert(name === live ? written : live).dump()).toThrow(
+							'is absent from the physical model',
+						);
+					}
+				},
+			);
 
 			it('uses the declared constraint, never the key, in ON CONFLICT', async () => {
 				const { pool, source, read, connect } = await database(`
@@ -3473,18 +3510,18 @@ void dbSchema.tables.parents.child;
 					.doUpdate({ note: 'new' })
 					.execute();
 				// The name computed for the key becomes pk_user_accounts, which is not the key here.
-				expect(() =>
+				await expect(
 					upsert(
 						'userAccounts',
 						{ area: 1, code: 2, note: 'wrong' },
 						'pk_userAccounts',
 					)
 						.doUpdate({ note: 'wrong' })
-						.dump(),
-				).toThrow(
+						.execute(),
+				).rejects.toThrow(
 					"Declared constraint 'userAccounts.pk_userAccounts' is absent from the physical model.",
 				);
-				expect(() =>
+				await expect(
 					upsert(
 						'userAccounts',
 						{ area: 1, code: 2, note: 'wrong' },
@@ -3492,8 +3529,8 @@ void dbSchema.tables.parents.child;
 					)
 						.doNothing()
 						.returning(['id'], { matchInput: true })
-						.dump(),
-				).toThrow(
+						.execute(),
+				).rejects.toThrow(
 					"Declared constraint 'userAccounts.pk_userAccounts' is absent from the physical model.",
 				);
 				expect(await rows('user_accounts')).toEqual([
@@ -5153,6 +5190,32 @@ void dbSchema.tables.parents.child;
 				outcome: 'not-executable',
 				plan: { proveKind: 'no-drift' },
 			});
+			const migrate = async (source: string) => {
+				await writeFile(fixture.schemaFile, source);
+				return executeCli(fixture.directory, [
+					'migrate',
+					fixture.schemaFile,
+					'--db',
+					fixture.databaseUrl,
+					'--schema',
+					fixture.schema,
+				]);
+			};
+			const same = await migrate(uniqueColumn(named));
+			expect(`${same.stdout}${same.stderr}`).toContain('no-drift');
+			expect(same.status).toBe(0);
+			const badges = await migrate(
+				uniqueColumn(
+					`${named}, indexes: [{ name: 'pk_badges', columns: ['area'] }]`,
+				).replace(
+					'}, { employees:',
+					"badges: { id: { type: 'integer', primaryKey: true } } }, { employees:",
+				),
+			);
+			expect(badges.status).not.toBe(0);
+			expect(`${badges.stdout}${badges.stderr}`).toContain(
+				'"pk_badges" is claimed by',
+			);
 		}, 120_000);
 
 		it('does not refuse a replacement for the names of another table (#1881)', async () => {
@@ -5170,6 +5233,19 @@ void dbSchema.tables.parents.child;
 			);
 			expect(replaced.output).not.toContain('collision');
 			expect(replaced.output).toContain('generator:0:replacement-create');
+			// The replaced table is created again, so its own key needs a free name.
+			const refused = await run(
+				fixture,
+				'apply',
+				employees(
+					'replace: true',
+					legacy,
+					", legacy: { indexes: [{ name: 'pk_employees', columns: ['id'] }] }",
+				),
+			);
+			expect(refused.status).not.toBe(0);
+			expect(refused.output).toContain('"pk_employees" is claimed by');
+			expect(refused.output).not.toContain('DROP TABLE');
 		}, 120_000);
 
 		it('leaves the constraint absent and unmanaged when duplicate rows refuse it, then adds it once repaired', async () => {

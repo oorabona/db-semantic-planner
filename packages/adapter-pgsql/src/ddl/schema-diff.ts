@@ -817,22 +817,30 @@ export function compareSchemata(
 		options?.schema,
 	);
 
-	if (namedLogicalPlan) assertNamedForeignKeyPlan(plannedChanges);
-	if (options?.physicalIndexModel !== undefined)
+	if (options?.physicalIndexModel !== undefined) {
+		const creations = new Set(
+			plannedChanges.flatMap(({ kind, table, column, meta }) =>
+				kind === 'create_table' ||
+				kind === 'add_primary_key' ||
+				(kind === 'alter_column_unique' && meta?.unique === true)
+					? [
+							`${kind}\0${table}\0${kind === 'alter_column_unique' ? column : ''}`,
+						]
+					: [],
+			),
+		);
 		assertPgComputedNamesAreFree(
 			options.physicalIndexModel,
 			({ table, column }) =>
-				plannedChanges.some(
-					(change) =>
-						change.table === table &&
-						(change.kind === 'create_table' ||
-							(column === undefined
-								? change.kind === 'add_primary_key'
-								: change.kind === 'alter_column_unique' &&
-									change.column === column &&
-									change.meta?.unique === true)),
+				creations.has(`create_table\0${table}\0`) ||
+				creations.has(
+					column === undefined
+						? `add_primary_key\0${table}\0`
+						: `alter_column_unique\0${table}\0${column}`,
 				),
 		);
+	}
+	if (namedLogicalPlan) assertNamedForeignKeyPlan(plannedChanges);
 
 	// Partial creations can contend with a retained lookup on another table.
 	const partialAdditions = new Set(

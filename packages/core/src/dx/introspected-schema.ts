@@ -22,7 +22,6 @@ import { copyForeignKeyName, readForeignKeyName } from '../foreign-key-name.js';
 import { ModelIRImpl } from '../model-impl.js';
 import {
 	type ColumnDef,
-	inferPrimaryKey,
 	type RefDefinition,
 	type RefOptions,
 	ref,
@@ -64,28 +63,6 @@ export function schemaName(name: string, casing: DbCasing): string {
 	return casing === 'snake_case'
 		? name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())
 		: name;
-}
-
-/**
- * Whether `schema()` gives a primary key to the translated table, and its columns.
- * They are in database names, and their order may differ from the one of `schema()`.
- * A foreign key counts even when the model does not have its column, which a role
- * may not be allowed to read. `schema()` does not see that foreign key.
- */
-export function translatedPrimaryKey(
-	table: TableIR,
-	casing: DbCasing,
-): TableIR['primaryKey'] {
-	if (table.primaryKey !== undefined) return table.primaryKey;
-	const constraints = new Set(tableLevelForeignKeys(table));
-	return inferPrimaryKey(
-		[],
-		table.foreignKeys.filter((fk) => !constraints.has(fk)),
-		table.columns.map((column) => ({
-			...column,
-			name: schemaName(column.name, casing),
-		})),
-	);
 }
 
 export function notExpressedMessage(entry: NotExpressed): string {

@@ -19,11 +19,13 @@ import {
 	createPgPhysicalModel,
 	generateDDL,
 	generateMigrationSQL as generatePublicMigrationSQL,
+	PgPhysicalNameCollisionError,
 } from '../index.js';
 import {
 	SequenceNameCollisionError,
 	SequenceNameMapKeyMismatchError,
 } from '../sequence-name.js';
+import { generateDDL as generateNamedDDL } from './ddl-generator.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import {
 	type CompareSchemataOptions,
@@ -6946,6 +6948,70 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			]);
 		});
 
+		it('gives each caller, also with a copy of the model, its own whole error', () => {
+			const desired = physical(
+				employees({
+					primaryKey: 'id',
+					uniqueConstraints: named('pk_employees'),
+				}),
+			);
+			const copy = { ...desired, claims: [...desired.claims] };
+			const errors = [
+				() => generateDDL(desired),
+				() => generateDDL(copy),
+				() => comparePhysicalSchemata(copy, catalogue()),
+				// The generator below the public one, with the names already in the model.
+				() => generateNamedDDL(desired.model, { schemaName: 'app' }),
+			].map((call) => {
+				try {
+					call();
+				} catch (error) {
+					return error;
+				}
+				return undefined;
+			});
+			for (const error of errors) {
+				expect(error).toBeInstanceOf(PgPhysicalNameCollisionError);
+				expect(error).toMatchObject({
+					namespace: 'constraint',
+					schema: 'app',
+					table: 'employees',
+					physicalName: 'pk_employees',
+					message: `PostgreSQL physical name collision in constraint schema "app" table "employees": ${KEY}. Remove the declaration of UNIQUE constraint "pk_employees", or rename it in the database and in the schema`,
+				});
+			}
+			expect(new Set(errors).size).toBe(errors.length);
+		});
+
+		it('names the collision before the changes that a named foreign key forbids', () => {
+			expect(() =>
+				comparePhysicalSchemata(
+					physical(
+						makeTable({
+							name: 'departments',
+							columns: [makeCol({ name: 'id' })],
+							primaryKey: 'id',
+						}),
+						employees({
+							primaryKey: 'id',
+							foreignKeys: [
+								recordForeignKeyName(
+									{
+										columns: ['area'],
+										references: { table: 'departments', columns: ['id'] },
+									},
+									{ name: 'pk_employees', source: 'declaration' },
+								),
+							],
+						}),
+					),
+					catalogue(
+						makeTable({ name: 'legacy', columns: [makeCol({ name: 'id' })] }),
+					),
+				),
+			).toThrow('"pk_employees" is claimed by');
+		});
+
 		it('refuses two declared constraints of one name beside a computed one', () => {
 			expect(() =>
 				physical(
@@ -6970,9 +7036,35 @@ describe('declared multi-column UNIQUE constraints (#1763)', () => {
 			const message =
 				'"employees_area_code_key" is claimed by column-UNIQUE backing index employees.area_code and column-UNIQUE backing index employees_area.code';
 			expect(() => generateDDL(desired)).toThrow(message);
-			expect(() => comparePhysicalSchemata(desired, catalogue())).toThrow(
-				message,
-			);
+			const live = [
+				employees({
+					columns: [
+						...columns,
+						makeCol({
+							name: 'area_code',
+							unique: true,
+							uniqueConstraintName: 'employees_area_code_key',
+						}),
+					],
+				}),
+				makeTable({
+					name: 'employees_area',
+					columns: [
+						makeCol({
+							name: 'code',
+							unique: true,
+							uniqueConstraintName: 'employees_area_code_key1',
+						}),
+					],
+				}),
+			];
+			for (const existing of [[], live.slice(0, 1), live.slice(1)])
+				expect(() =>
+					comparePhysicalSchemata(desired, catalogue(...existing)),
+				).toThrow(message);
+			expect(
+				comparePhysicalSchemata(desired, catalogue(...live)).changes,
+			).toEqual([]);
 		});
 	});
 

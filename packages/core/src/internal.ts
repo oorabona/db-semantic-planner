@@ -82,7 +82,6 @@ export {
 	notExpressedMessage,
 	schemaName,
 	type TranslatedSchema,
-	translatedPrimaryKey,
 	translateIntrospectedModel,
 	withoutTemporalForeignKeys,
 } from './dx/introspected-schema.js';

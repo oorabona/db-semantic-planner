@@ -143,14 +143,11 @@ export interface PgComputedNameOwner {
 	readonly column?: string;
 }
 
-/** The collisions of computed names of a model, by its claims: a copy of the model keeps them. */
-const computedNameCollisions = new WeakMap<
-	PgPhysicalModel['claims'],
-	readonly PgComputedNameCollision[]
->();
-
-interface PgComputedNameCollision {
-	readonly error: PgPhysicalNameCollisionError;
+/** A collision where dbsp computed at least one of the two names. */
+export interface PgComputedNameCollision {
+	readonly collision: PgPhysicalNameCollision;
+	readonly remedy?: string;
+	/** The objects of the computed names. */
 	readonly owners: readonly PgComputedNameOwner[];
 }
 
@@ -162,9 +159,11 @@ export function assertPgComputedNamesAreFree(
 	physical: PgPhysicalModel,
 	creates: (owner: PgComputedNameOwner) => boolean,
 ): void {
-	for (const { error, owners } of computedNameCollisions.get(physical.claims) ??
-		[])
-		if (owners.some(creates)) throw error;
+	const refused = physical.computedNameCollisions.find(({ owners }) =>
+		owners.some(creates),
+	);
+	if (refused !== undefined)
+		throw new PgPhysicalNameCollisionError(refused.collision, refused.remedy);
 }
 
 const physicalIndexInputs = Symbol('PostgreSQL index allocation inputs');
@@ -182,6 +181,8 @@ export interface PgPhysicalModel {
 	readonly model: ModelIR;
 	readonly inventory: PhysicalNameInventory;
 	readonly claims: readonly PgPhysicalNameClaim[];
+	/** Refused only by a change that creates the object of the computed name. */
+	readonly computedNameCollisions: readonly PgComputedNameCollision[];
 }
 
 /** Recover the immutable factory model from a coherent copy at migration admission. */
@@ -201,7 +202,8 @@ export function resolvePgMigrationSnapshot(
 		original.automaticIndexes !== physical.automaticIndexes ||
 		original.model !== physical.model ||
 		original.inventory !== physical.inventory ||
-		original.claims !== physical.claims
+		original.claims !== physical.claims ||
+		original.computedNameCollisions !== physical.computedNameCollisions
 	)
 		return undefined;
 	return original;
@@ -996,9 +998,9 @@ export function createPgPhysicalModel(
 		model: copiedModel,
 		inventory,
 		claims: Object.freeze(claims.values),
+		computedNameCollisions: Object.freeze(claims.computedCollisions),
 	});
 	physicalModelOrigins.set(indexInputTables, physicalModel);
-	computedNameCollisions.set(physicalModel.claims, claims.computedCollisions);
 	return physicalModel;
 }
 
@@ -1483,20 +1485,24 @@ class ClaimCollector {
 			this.values.push(claim);
 			return;
 		}
-		const error = new PgPhysicalNameCollisionError(
-			{
-				namespace,
-				schema,
-				...(table === undefined ? {} : { table }),
-				physicalName,
-				first: first.claim,
-				second: claim,
-			},
-			remedy,
-		);
+		const collision = Object.freeze({
+			namespace,
+			schema,
+			...(table === undefined ? {} : { table }),
+			physicalName,
+			first: first.claim,
+			second: claim,
+		});
 		const owners = [first.owner, owner].filter((item) => item !== undefined);
-		if (owners.length === 0) throw error;
-		this.computedCollisions.push({ error, owners });
+		if (owners.length === 0)
+			throw new PgPhysicalNameCollisionError(collision, remedy);
+		this.computedCollisions.push(
+			Object.freeze({
+				collision,
+				...(remedy === undefined ? {} : { remedy }),
+				owners: Object.freeze(owners),
+			}),
+		);
 		// A later claim of a declared object is compared with this one.
 		if (owner === undefined) this.#seen.set(key, added);
 	}
