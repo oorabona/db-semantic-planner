@@ -154,6 +154,7 @@ const internalAdditions = [
 	'copyDeclaredExtensions',
 	'compileNqlRead',
 	'createBindingFinalPlan',
+	'createBindingIncludeDecisions',
 	'getRelationalReadPlan',
 	// The issued read policy and its planIn, read by the adapter.
 	'getRelationalReadPolicy',

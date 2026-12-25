@@ -10,6 +10,7 @@ import {
 	literal,
 	manyToMany,
 	nqlRaw,
+	POSTGRESQL_CAPABILITIES,
 	ref,
 	schema,
 	subquery,
@@ -3204,6 +3205,329 @@ describe('a relation of a binding that has the name of a table', () => {
 				sql(twins, `employees | select id, ${twin} as other`, 'b', read),
 			).toThrow(
 				`${refused} is not projected as a direct source-column projection by binding 'b' (available columns: id, other)`,
+			);
+		});
+	});
+});
+
+describe('every column of a relation read from a binding, wherever the read stands', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const tables = {
+		sites: { id },
+		departments: {
+			id,
+			fullName: 'text',
+			siteId: ref('sites', { as: 'site' }),
+		},
+		staffMembers: {
+			id,
+			deptId: ref('departments', { as: 'dept', inverse: 'staff' }),
+		},
+		notes: { id, fullName: 'text' },
+	} as const;
+	const active = { departments: eq('fullName', 'kept') };
+	const names = { dbCasing: 'snake_case', schemaName: 'tenant_a' } as const;
+	const shop = schema(
+		{
+			sites: { id },
+			orders: { id, tenantId: id },
+			items: { id, orderId: 'integer', tenantId: 'integer' },
+		},
+		{
+			items: {
+				foreignKeys: [
+					ref('orders', {
+						columns: ['orderId', 'tenantId'],
+						references: ['id', 'tenantId'],
+					}),
+				],
+			},
+		},
+	);
+	const dump = (
+		text: string,
+		by: string,
+		defaultFilters?: typeof active,
+		own?: typeof shop,
+	): { sql: string; params: readonly unknown[] } => {
+		const usual = schema(tables, undefined, {
+			...(defaultFilters && { defaultFilters }),
+		});
+		const db = own ?? usual;
+		const adapter = createPgCompileOnlyAdapter({ model: db.model, ...names });
+		if (by === 'orm.nql') {
+			const orm = own
+				? createOrm({ schema: own, adapter })
+				: createOrm({ schema: usual, adapter });
+			const { sql, params } = orm.nql`${nqlRaw(text)}`.dump();
+			return { sql, params };
+		}
+		const program = compile(text, db.model);
+		if (!program.ast) throw new Error(program.errors[0]?.message);
+		const { sql, parameters } = adapter.compile(program.ast, {
+			model: db.model,
+			...(defaultFilters && { defaultFilters }),
+		});
+		return { sql, params: parameters };
+	};
+	const staff = 'staffMembers | select id, deptId | bind b\n';
+	const staffSql =
+		'WITH b AS (SELECT staff_members.id, staff_members.dept_id FROM tenant_a.staff_members)';
+	const department =
+		"jsonb_build_object('id', __t__.id, 'fullName', __t__.full_name, 'siteId', __t__.site_id)";
+
+	describe.each(['orm.nql', 'adapter.compile'])('%s', (by) => {
+		describe.each([
+			['alone', '', ''],
+			[
+				'after a with',
+				'with q as (sites | select id) ',
+				', q AS (SELECT sites.id FROM tenant_a.sites)',
+			],
+		])('%s', (_, before, beforeSql) => {
+			it.each([
+				[
+					'the row above',
+					staff,
+					'b | select id, dept.*',
+					staffSql,
+					`b.id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = b.dept_id), '[]'::json) AS dept_json FROM b`,
+				],
+				[
+					'the second level',
+					staff,
+					'b | select id, dept.site.*',
+					staffSql,
+					`b.id, COALESCE((SELECT json_agg(${department} || jsonb_build_object('site', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id) ORDER BY __t1__.id ASC NULLS LAST) FROM tenant_a.sites AS __t1__ WHERE __t1__.id = __t__.site_id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = b.dept_id), '[]'::json) AS dept_json FROM b`,
+				],
+				[
+					'the rows below',
+					'departments | select id | bind d\n',
+					'd | select id, staff.*',
+					'WITH d AS (SELECT departments.id FROM tenant_a.departments)',
+					`d.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'deptId', __t__.dept_id) ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.staff_members AS __t__ WHERE __t__.dept_id = d.id), '[]'::json) AS staff_json FROM d`,
+				],
+				[
+					'the row above, by a key that the binding renames',
+					'staffMembers | select id, deptId as own, id as deptId | bind staffMembers\n',
+					'staffMembers | select id, dept.*',
+					'WITH "staffMembers" AS (SELECT staff_members.id, staff_members.dept_id AS own, staff_members.id AS "deptId" FROM tenant_a.staff_members)',
+					`"staffMembers".id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = "staffMembers".own), '[]'::json) AS dept_json FROM "staffMembers"`,
+				],
+				[
+					'the row above, when two bindings give the same names to other columns',
+					'staffMembers | select id, deptId as x, id as y | bind a\nstaffMembers | select id, id as x, deptId as y | bind b\n',
+					'b | select id, dept.*',
+					'WITH a AS (SELECT staff_members.id, staff_members.dept_id AS x, staff_members.id AS y FROM tenant_a.staff_members), b AS (SELECT staff_members.id, staff_members.id AS x, staff_members.dept_id AS y FROM tenant_a.staff_members)',
+					`b.id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = b.y), '[]'::json) AS dept_json FROM b`,
+				],
+				[
+					'the row above, from the first of two such bindings',
+					'staffMembers | select id, deptId as x, id as y | bind a\nstaffMembers | select id, id as x, deptId as y | bind b\n',
+					'a | select id, dept.*',
+					'WITH a AS (SELECT staff_members.id, staff_members.dept_id AS x, staff_members.id AS y FROM tenant_a.staff_members), b AS (SELECT staff_members.id, staff_members.id AS x, staff_members.dept_id AS y FROM tenant_a.staff_members)',
+					`a.id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = a.x), '[]'::json) AS dept_json FROM a`,
+				],
+				[
+					'two relations side by side',
+					'departments | select id, siteId | bind d\n',
+					'd | select id, site.*, staff.*',
+					'WITH d AS (SELECT departments.id, departments.site_id FROM tenant_a.departments)',
+					"d.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.sites AS __t__ WHERE __t__.id = d.site_id), '[]'::json) AS site_json, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'deptId', __t__.dept_id) ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.staff_members AS __t__ WHERE __t__.dept_id = d.id), '[]'::json) AS staff_json FROM d",
+				],
+			])('reads %s', (_label, bound, read, boundSql, readSql) => {
+				expect(dump(`${bound}${before}${read}`, by)).toEqual({
+					sql: `${boundSql}${beforeSql} SELECT ${readSql}`,
+					params: [],
+				});
+			});
+
+			it('reads the row above by every column of its key', () => {
+				expect(
+					dump(
+						`items | select id, orderId as own, tenantId as shop | bind b\n${before}b | select id, order.*`,
+						by,
+						undefined,
+						shop,
+					),
+				).toEqual({
+					sql: `WITH b AS (SELECT items.id, items.order_id AS own, items.tenant_id AS shop FROM tenant_a.items)${beforeSql} SELECT b.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'tenantId', __t__.tenant_id) ORDER BY __t__.id ASC NULLS LAST, __t__.tenant_id ASC NULLS LAST) FROM tenant_a.orders AS __t__ WHERE __t__.id = b.own AND __t__.tenant_id = b.shop), '[]'::json) AS order_json FROM b`,
+					params: [],
+				});
+			});
+
+			it('applies the default filter of the table', () => {
+				expect(
+					dump(`${staff}${before}b | select id, dept.*`, by, active),
+				).toEqual({
+					sql: `${staffSql}${beforeSql} SELECT b.id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = b.dept_id AND __t__.full_name = $1), '[]'::json) AS dept_json FROM b`,
+					params: ['kept'],
+				});
+			});
+		});
+
+		it('reads the with that has the name of the table', () => {
+			expect(
+				dump(
+					`${staff}with departments as (notes | select id, fullName) b | select id, dept.*`,
+					by,
+					active,
+				),
+			).toEqual({
+				sql: `${staffSql}, departments AS (SELECT notes.id, notes.full_name FROM tenant_a.notes) SELECT b.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'fullName', __t__.full_name) ORDER BY __t__.id ASC NULLS LAST) FROM departments AS __t__ WHERE __t__.id = b.dept_id), '[]'::json) AS dept_json FROM b`,
+				params: [],
+			});
+		});
+
+		it('refuses a with that has the name of the table and not its key', () => {
+			expect(() =>
+				dump(
+					`${staff}with departments as (notes | select fullName) b | select id, dept.*`,
+					by,
+				),
+			).toThrow(
+				"Relation 'dept' target 'departments' resolves to the CTE 'departments', which does not project 'id' (column reference). Available: full_name",
+			);
+		});
+
+		it.each([
+			[
+				'the left side of a union',
+				'b | select id, dept.* | union (staffMembers | select id, deptId)',
+				'Set operations with nested relation output are not supported',
+			],
+			[
+				'the right side of a union',
+				'staffMembers | select id, deptId | union (b | select id, dept.*)',
+				'Set operations with nested relation output are not supported',
+			],
+			[
+				'the body of a with',
+				'with q as (b | select id, dept.*) q | select id',
+				'Relational bodies with nested relation output are not supported',
+			],
+		])(
+			'refuses %s, and gives a table advice of its own',
+			(_label, read, start) => {
+				expect(() => dump(`${staff}${read}`, by)).toThrow(
+					new Error(`${start}: 'dept' of the binding 'b'.`),
+				);
+				expect(() =>
+					dump(
+						read.replaceAll('b | select id', 'staffMembers | select id'),
+						by,
+					),
+				).toThrow(
+					new Error(
+						`${start}; use | flat in every branch. A relation with includeStrategy hint 'json_agg' or 'cte' cannot be flattened; change that hint or select from the joined table.`,
+					),
+				);
+			},
+		);
+	});
+
+	describe.each([
+		['alone', '', ''],
+		[
+			'after a with',
+			'with q as (sites | select id) ',
+			', q AS (SELECT sites.id FROM tenant_a.sites)',
+		],
+	])('adapter.compile %s', (_, before, beforeSql) => {
+		const { model } = schema(tables);
+		const adapter = createPgCompileOnlyAdapter({ model, ...names });
+		const program = () => {
+			const { ast } = compile(`${staff}${before}b | select id, dept.*`, model);
+			if (!ast) throw new Error('The program has no result');
+			return ast;
+		};
+
+		it('reads the relation of rows that were read before', () => {
+			const { sql, parameters } = adapter.compile(
+				{
+					...program(),
+					runtimeBindings: new Map([
+						['b', { columns: ['id', 'deptId'], rows: [{ id: 7, deptId: 2 }] }],
+					]),
+				},
+				{ model },
+			);
+			expect({ sql, parameters }).toEqual({
+				sql: `WITH b(id, "deptId") AS (SELECT NULL::integer AS id, NULL::integer AS "deptId" WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer)))${beforeSql} SELECT b.id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = b."deptId"), '[]'::json) AS dept_json FROM b`,
+				parameters: [7, 2],
+			});
+		});
+
+		it('returns the plan and the shape of the relation', () => {
+			const { hydrationPlan } = adapter.compile(program(), { model });
+			expect(hydrationPlan?.decisions).toMatchObject([
+				{
+					type: 'include-strategy',
+					choice: 'json_agg',
+					context: { intentPath: 'include[0]', nodeId: 'include[0]' },
+				},
+			]);
+			expect(hydrationPlan?.includePayloads).toMatchObject([
+				{ path: 'dept', table: 'departments', outputLabel: 'dept_json' },
+			]);
+		});
+
+		it('refuses to read the relation beside a write, and reads it after', () => {
+			const { ast } = compile(
+				`${staff}insert into departments set id = 8 | select id | bind v
+insert into departments set id = 9 | select id | bind w
+${before}b | select id, dept.*`,
+				model,
+			);
+			if (!ast) throw new Error('The program has no result');
+			const b = { columns: ['id', 'deptId'], rows: [] };
+			const ids = { columns: ['id'], rows: [] };
+			for (const runtimeBindings of [
+				undefined,
+				new Map([
+					['b', b],
+					['v', ids],
+				]),
+			]) {
+				expect(() =>
+					adapter.compile(
+						{ ...ast, ...(runtimeBindings && { runtimeBindings }) },
+						{ model },
+					),
+				).toThrow(
+					new InvalidOperationError(
+						'NQL relation read after a write',
+						"'dept' of the binding 'b' would be read as it was before the write, because both are in one statement. The write must run in an earlier statement.",
+					),
+				);
+			}
+			const { sql } = adapter.compile(
+				{
+					...ast,
+					runtimeBindings: new Map([
+						['b', b],
+						['v', ids],
+						['w', ids],
+					]),
+				},
+				{ model },
+			);
+			expect(sql).toBe(
+				`WITH b(id, "deptId") AS (SELECT NULL::integer AS id, NULL::integer AS "deptId" WHERE false), v(id) AS (SELECT NULL::integer AS id WHERE false), w(id) AS (SELECT NULL::integer AS id WHERE false)${beforeSql} SELECT b.id, COALESCE((SELECT json_agg(${department} ORDER BY __t__.id ASC NULLS LAST) FROM tenant_a.departments AS __t__ WHERE __t__.id = b."deptId"), '[]'::json) AS dept_json FROM b`,
+			);
+		});
+
+		it('names the binding when the adapter has no JSON aggregation', () => {
+			expect(() =>
+				adapter.compile(program(), {
+					model,
+					dialectCapabilities: {
+						...POSTGRESQL_CAPABILITIES,
+						supportsJsonAgg: false,
+					},
+				}),
+			).toThrow(
+				"NQL binding-final query 'b' cannot use relation include 'dept' (ref-#192): JSON aggregation for binding includes is not supported by this adapter.",
 			);
 		});
 	});
