@@ -61,7 +61,7 @@ export interface RelationalReadEntry extends IssuingReadContext {
 // Retain the plan issued with each builder's policy, including opted-out leaves.
 // These bodies are in-process intents; policy is not public intent syntax.
 const READ_POLICY = Symbol.for('dbsp:brand:relational-read-policy:v1');
-const OUTER_OPERAND_MODEL = Symbol.for('dbsp:brand:outer-operand-model:v1');
+const RANGE_MODEL = Symbol.for('dbsp:brand:outer-operand-model:v1');
 
 export function registerRelationalReadPlan(
 	report: PlanReport,
@@ -116,15 +116,18 @@ export function retainRelationalReadPolicy<T extends object>(
 	return policy === undefined ? value : issueValue(value, READ_POLICY, policy);
 }
 
-export function registerOuterOperandModel<T extends object>(
-	operand: T,
+/**
+ * Keep the model of the query that opens a range. A body built from another
+ * schema can read that range, and finds its names and types there.
+ */
+export function registerRangeModel(
+	range: ResolvedRange,
 	model: ModelIR | undefined,
-): T {
-	return model === undefined
-		? operand
-		: issueValue(operand, OUTER_OPERAND_MODEL, model);
+): void {
+	if (model !== undefined && getRangeModel(range) === undefined)
+		issueValue(range, RANGE_MODEL, model);
 }
 
-export function getOuterOperandModel(operand: object): ModelIR | undefined {
-	return issuedValueMark(operand, OUTER_OPERAND_MODEL) as ModelIR | undefined;
+export function getRangeModel(range: ResolvedRange): ModelIR | undefined {
+	return issuedValueMark(range, RANGE_MODEL) as ModelIR | undefined;
 }

@@ -2,7 +2,7 @@ import { isDate } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	escapeDiagnosticText,
-	getOuterOperandModel,
+	getRangeModel,
 	getRelationalReadPolicy,
 	validateTypeName,
 } from '@dbsp/core/internal';
@@ -316,12 +316,12 @@ export function withReadModel(
 			};
 }
 
+/** A range keeps the names and types of the schema that opened it. */
 function operandContext(
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 ): CompilerContext {
-	const model =
-		operand.kind === 'outerRef' ? getOuterOperandModel(operand) : undefined;
+	const model = getRangeModel(operand.range);
 	return model === undefined || model === ctx.model
 		? ctx
 		: {
@@ -367,6 +367,7 @@ function metadata(
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
+	ctx = operandContext(operand, ctx);
 	const { binding } = address(operand, ctx);
 	return resolveAddressedColumnMetadata(
 		binding.pendingOutputNames === undefined
@@ -382,6 +383,7 @@ function columnType(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string | undefined {
+	ctx = operandContext(operand, ctx);
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -413,6 +415,7 @@ function operandDeclaration(
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
+	ctx = operandContext(operand, ctx);
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -458,11 +461,7 @@ function jsonOperand(
 	inList = false,
 ): JsonOperand | undefined {
 	if (operand === undefined || operand.kind === 'aggregate') return undefined;
-	const { output, col } = operandDeclaration(
-		operand,
-		operandContext(operand, ctx),
-		state,
-	);
+	const { output, col } = operandDeclaration(operand, ctx, state);
 	if (output !== undefined && provenJsonDocument(output))
 		return { name: operand.column, arrayIsDocument: true };
 	if (output !== undefined && output.shape.kind !== 'scalar') return undefined;
@@ -522,6 +521,7 @@ function comparisonType(
 	state: CompilerState,
 ): ComparisonParameterType | undefined {
 	if (operand.kind === 'aggregate') return undefined;
+	ctx = operandContext(operand, ctx);
 	const { output, col } = operandDeclaration(operand, ctx, state);
 	const source = output?.source;
 	const declared =

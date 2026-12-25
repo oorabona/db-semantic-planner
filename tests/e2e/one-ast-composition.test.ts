@@ -2216,60 +2216,67 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			});
 		});
 
-		it('compares an enum with the declaration of the issuing model', async () => {
-			await withBorrowed(async (client, adapter) => {
-				await client.query(`
+		it.each(['issuing', 'containing'] as const)(
+			'compares an enum with the declaration of the issuing model when the %s one lists it',
+			async (listed) => {
+				await withBorrowed(async (client, adapter) => {
+					await client.query(`
 					CREATE TYPE ${SCHEMA}.stage AS ENUM ('ready', 'deleted');
 					CREATE TABLE ${SCHEMA}.jobs (id int4, stage ${SCHEMA}.stage);
 					INSERT INTO ${SCHEMA}.jobs VALUES (1, 'ready'), (2, 'deleted');
 				`);
-				const tables = {
-					jobs: { id, stage: { type: 'text', dbType: `${SCHEMA}.stage` } },
-				} as const;
-				const issuing = schema(tables);
-				Object.assign(issuing.model, {
-					enums: new Map([
-						[
-							'stage',
-							{ schema: SCHEMA, name: 'stage', values: ['ready', 'deleted'] },
-						],
-					]),
-				});
-				const containing = schema(tables);
-				Object.assign(containing.model, {
-					enums: new Map([
-						['stage', { schema: 'other', name: 'stage', values: ['ready'] }],
-					]),
-				});
-				const issuer = createOrm({
-					schema: issuing,
-					adapter: compileOnly(),
-				}).withSchema(SCHEMA);
-				const issued = issuer
-					.select('jobs')
-					.columns(['id'])
-					.where(eq('stage', 'ready'))
-					.asExpr('read').intent;
-				if (issued.kind !== 'subquery')
-					throw new Error('Expected the issued read.');
-				const compiled = adapter.compile(
-					{
-						bindings: new Map([['early', issued.query]]),
-						query: {
-							type: 'select',
-							from: 'early',
-							select: { type: 'fields', fields: ['id'] },
+					const tables = {
+						jobs: { id, stage: { type: 'text', dbType: `${SCHEMA}.stage` } },
+					} as const;
+					const issuing = schema(tables);
+					const containing = schema(tables);
+					const [right, wrong] =
+						listed === 'issuing'
+							? [issuing, containing]
+							: [containing, issuing];
+					Object.assign(right.model, {
+						enums: new Map([
+							[
+								'stage',
+								{ schema: SCHEMA, name: 'stage', values: ['ready', 'deleted'] },
+							],
+						]),
+					});
+					Object.assign(wrong.model, {
+						enums: new Map([
+							['stage', { schema: 'other', name: 'stage', values: ['ready'] }],
+						]),
+					});
+					const issuer = createOrm({
+						schema: issuing,
+						adapter: compileOnly(),
+					}).withSchema(SCHEMA);
+					const issued = issuer
+						.select('jobs')
+						.columns(['id'])
+						.where(eq('stage', 'ready'))
+						.asExpr('read').intent;
+					if (issued.kind !== 'subquery')
+						throw new Error('Expected the issued read.');
+					const compiled = adapter.compile(
+						{
+							bindings: new Map([['early', issued.query]]),
+							query: {
+								type: 'select',
+								from: 'early',
+								select: { type: 'fields', fields: ['id'] },
+							},
 						},
-					},
-					{ model: containing.model, schemaName: SCHEMA },
-				);
-				expect(compiled.sql).toBe(
-					'WITH early AS (SELECT jobs.id FROM one_ast_composition_e2e.jobs WHERE jobs.stage = $1) SELECT early.id FROM early',
-				);
-				expect(compiled.parameters).toStrictEqual(['ready']);
-				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
-			});
-		});
+						{ model: containing.model, schemaName: SCHEMA },
+					);
+					expect(compiled.sql).toBe(
+						`WITH early AS (SELECT jobs.id FROM one_ast_composition_e2e.jobs WHERE jobs.stage = ${listed === 'issuing' ? '$1' : 'CASE WHEN false THEN jobs.stage ELSE $1 END'}) SELECT early.id FROM early`,
+					);
+					expect(compiled.parameters).toStrictEqual(['ready']);
+					expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
+				});
+			},
+		);
 
 		it.each(['immediate', 'deferred'] as const)(
 			'keeps main’s %s UUID proof on a conflicting issued source',

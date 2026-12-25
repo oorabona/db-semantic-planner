@@ -21,6 +21,7 @@ import {
 	exprRef,
 	fn,
 	gt,
+	inArray,
 	inSubquery,
 	isNull,
 	literal,
@@ -1067,8 +1068,8 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			});
 		});
 
-		const guarded = (type: string, operation: string) =>
-			`CASE WHEN CASE WHEN NOT ((CAST($1 AS ${type}))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${operation}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS ${type}))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END`;
+		const guarded = (type: string, operation: string, bind = '$1') =>
+			`CASE WHEN CASE WHEN NOT ((CAST(${bind} AS ${type}))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${operation}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST(${bind} AS ${type}))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN ${bind} ELSE NULL END`;
 		const labels = ['a', null];
 
 		it.each(containing)(
@@ -1154,6 +1155,245 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			},
 		);
 
+		describe('a column of an enclosing query', () => {
+			const array = (dbType: string) => ({ type: 'text', dbType }) as const;
+			const orm = <T extends Parameters<typeof schema>[0]>(tables: T) =>
+				createOrm({
+					schema: schema(tables),
+					adapter: createPgCompileOnlyAdapter(),
+				});
+			const tables = (tags: string, price: string, body: 'jsonb' | 'text') => ({
+				docs: { id, tags: array(tags) },
+				comments: {
+					id,
+					doc_id: ref('docs', { as: 'doc', inverse: 'comments' }),
+					tags: array(tags),
+					price: {
+						type: 'text',
+						dbType: price,
+						dbTypeKind: 'composite',
+					} as const,
+					body,
+				},
+			});
+			const outer = orm(tables('text[]', 'app.price', 'jsonb'));
+			const other = orm({
+				...tables('int4[]', 'app.rounded', 'text'),
+				notes: { id },
+			});
+			const bare = orm({ notes: { id } });
+			const partial = orm({ docs: { id }, comments: { id }, notes: { id } });
+			const isTagged = (column = 'docs.tags'): WhereIntent =>
+				({
+					kind: 'expression',
+					expr: outerRef(column),
+					operator: '=',
+					value: param(labels),
+				}) as never;
+			const read = ({ sql, params }: { sql: string; params: unknown }) => ({
+				sql,
+				params,
+			});
+
+			it.each([
+				['gives other types', other],
+				['lacks the table', bare],
+				['lacks the column', partial],
+			] as unknown as [string, typeof bare][])(
+				'has its own type when the body %s',
+				(_name, inner) => {
+					const notes = () => inner.select('notes');
+					expect(
+						read(
+							outer
+								.select('docs')
+								.columns(['id'])
+								.where(existsSubquery(notes().where(isTagged())))
+								.dump(),
+						),
+					).toEqual({
+						sql: `SELECT docs.id FROM docs WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE docs.tags = ${guarded('text[]', 'comparison')})`,
+						params: [labels],
+					});
+					expect(
+						read(
+							outer
+								.select('docs')
+								.columns([
+									notes()
+										.columns([
+											caseWhen(isTagged(), literal('a'))
+												.else(literal('b'))
+												.as('c'),
+										] as never)
+										.where(isTagged())
+										.asExpr('w'),
+								])
+								.dump(),
+						),
+					).toEqual({
+						sql: `SELECT (SELECT CASE WHEN docs.tags = ${guarded('text[]', 'comparison')} THEN 'a' ELSE 'b' END AS c FROM notes WHERE docs.tags = ${guarded('text[]', 'comparison', '$2')}) AS w FROM docs`,
+						params: [labels, labels],
+					});
+					const { comments } = outer.tables.docs as unknown as {
+						comments: Parameters<typeof some>[0];
+					};
+					const captured = (
+						where: (c: typeof outer.tables.comments) => WhereIntent,
+					) =>
+						read(
+							outer
+								.select('docs')
+								.columns(['id'])
+								.where(
+									some(comments, (c) =>
+										existsSubquery(notes().where(where(c as never))),
+									),
+								)
+								.dump(),
+						);
+					const sql = (test: string) =>
+						`SELECT docs.id FROM docs WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE docs.id = comments_exists_0.doc_id AND EXISTS (SELECT 1 FROM notes AS notes_sq WHERE comments_exists_0.${test}))`;
+					expect(captured((c) => eq(c.price, '(7,1)'))).toEqual({
+						sql: sql('price = CAST($1 AS app.price)'),
+						params: ['(7,1)'],
+					});
+					expect(captured((c) => inArray(c.price, ['(7,1)']))).toEqual({
+						sql: sql('price = ANY (CAST($1 AS app.price[]))'),
+						params: [['(7,1)']],
+					});
+					expect(captured((c) => eq(c.tags, labels as never))).toEqual({
+						sql: sql(`tags = ${guarded('text[]', 'comparison')}`),
+						params: [labels],
+					});
+					expect(captured((c) => eq(c.body, labels as never))).toEqual({
+						sql: sql('body = $1'),
+						params: ['["a",null]'],
+					});
+				},
+			);
+
+			it('has the type of its own query through a join and two levels', () => {
+				const same = (name: string) =>
+					op('=', exprRef(name), param(labels)).as('v');
+				expect(
+					read(
+						outer
+							.select('docs')
+							.columns([
+								other
+									.select('notes')
+									.columns([same('c.tags')])
+									.asExpr('w'),
+							])
+							.join('comments', { as: 'c' })
+							.dump(),
+					),
+				).toEqual({
+					sql: `SELECT (SELECT c.tags = ${guarded('text[]', 'operator')} AS v FROM notes) AS w FROM docs JOIN comments AS c ON docs.id = c.doc_id`,
+					params: [labels],
+				});
+				const middle = orm({
+					docs: { id, tags: array('int4[]') },
+					links: { id, tags: array('uuid[]') },
+				});
+				const deep = orm({
+					docs: { id, tags: array('bool[]') },
+					links: { id, tags: array('bool[]') },
+					notes: { id },
+				});
+				const nested = (name: string) =>
+					read(
+						outer
+							.select('docs')
+							.columns([
+								middle
+									.select('links')
+									.columns([
+										deep
+											.select('notes')
+											.columns([same(name)])
+											.asExpr('x'),
+									])
+									.asExpr('w'),
+							])
+							.dump(),
+					);
+				expect(nested('docs.tags')).toEqual({
+					sql: `SELECT (SELECT (SELECT docs.tags = ${guarded('text[]', 'operator')} AS v FROM notes) AS x FROM links) AS w FROM docs`,
+					params: [labels],
+				});
+				expect(nested('links.tags')).toEqual({
+					sql: `SELECT (SELECT (SELECT links.tags = ${guarded('uuid[]', 'operator')} AS v FROM notes) AS x FROM links) AS w FROM docs`,
+					params: [labels],
+				});
+				expect(
+					read(
+						outer
+							.select('docs')
+							.columns(['id'])
+							.where(
+								existsSubquery(
+									middle
+										.select('links')
+										.where(
+											existsSubquery(
+												deep.select('notes').where(isTagged('links.tags')),
+											),
+										),
+								),
+							)
+							.dump(),
+					),
+				).toEqual({
+					sql: `SELECT docs.id FROM docs WHERE EXISTS (SELECT 1 FROM links AS links_sq WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE links_sq.tags = ${guarded('uuid[]', 'comparison')}))`,
+					params: [labels],
+				});
+			});
+		});
+
+		it('gives its types to a body that no model built, to a walk and to an update', () => {
+			const range = rangeOverlaps('span', { lower: 1, upper: 3 });
+			const body = differing
+				.select('docs')
+				.where(
+					existsSubquery(
+						issuer
+							.select('notes')
+							.where(
+								inSubquery('id', subquery('notes').select('id').where(range)),
+							),
+					),
+				)
+				.dump();
+			expect(body.sql).toBe(
+				"SELECT docs.* FROM docs WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE notes_sq.id = ANY (SELECT notes_subq_0.id FROM notes AS notes_subq_0 WHERE notes_subq_0.span && int4range($1, $2, '[)')))",
+			);
+			expect(body.params).toEqual([1, 3]);
+			const walk = differing
+				.recursive('walk', {
+					base: overlapping().columns(['id']),
+					step: differing
+						.select('notes')
+						.columns(['id'])
+						.join('walk', { on: eq('notes.id', exprRef('walk.id')) }),
+				})
+				.dump();
+			expect(walk.sql).toBe(
+				"WITH RECURSIVE walk AS (SELECT notes.id FROM notes WHERE notes.span && int4range($1, $2, '[)') UNION ALL SELECT notes.id FROM notes JOIN walk AS walk ON notes.id = walk.id) SELECT walk.* FROM walk",
+			);
+			expect(walk.params).toEqual([1, 3]);
+			const update = differing
+				.update('docs')
+				.set({ id: 4 })
+				.where(existsSubquery(overlapping()))
+				.dump();
+			expect(update.sql).toBe(
+				"UPDATE docs SET id = $1 WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE notes_sq.span && int4range($2, $3, '[)'))",
+			);
+			expect(update.params).toEqual([4, 1, 3]);
+		});
+
 		it('keeps the types of a body in a join, in each arm of a union and in a recursive walk', () => {
 			const dates = rangeOverlaps('span', {
 				lower: '2026-01-01',
@@ -1167,20 +1407,22 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 						as: 'n',
 						on: inSubquery('docs.id', overlapping().columns(['docId'])),
 					})
-					.dump().sql,
-			).toBe(
-				'SELECT docs.id FROM docs JOIN notes AS n ON docs.id = ANY (SELECT notes_subq_0."docId" FROM notes AS notes_subq_0 WHERE notes_subq_0.span && int4range($1, $2, \'[)\'))',
-			);
+					.dump(),
+			).toMatchObject({
+				sql: 'SELECT docs.id FROM docs JOIN notes AS n ON docs.id = ANY (SELECT notes_subq_0."docId" FROM notes AS notes_subq_0 WHERE notes_subq_0.span && int4range($1, $2, \'[)\'))',
+				params: [1, 3],
+			});
 			expect(
 				differing
 					.select('notes')
 					.columns(['id'])
 					.where(dates)
 					.unionAll(overlapping().columns(['id']))
-					.dump().sql,
-			).toBe(
-				"SELECT notes.id FROM notes WHERE notes.span && daterange($1, $2, '[)') UNION ALL SELECT notes.id FROM notes WHERE notes.span && int4range($3, $4, '[)')",
-			);
+					.dump(),
+			).toMatchObject({
+				sql: "SELECT notes.id FROM notes WHERE notes.span && daterange($1, $2, '[)') UNION ALL SELECT notes.id FROM notes WHERE notes.span && int4range($3, $4, '[)')",
+				params: ['2026-01-01', '2026-01-02', 1, 3],
+			});
 			expect(
 				differing
 					.recursive('walk', {
@@ -1189,10 +1431,11 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 							.columns(['docId'])
 							.join('walk', { on: eq('notes.id', exprRef('walk.id')) }),
 					})
-					.dump().sql,
-			).toBe(
-				"WITH RECURSIVE walk AS (SELECT notes.id FROM notes WHERE notes.span && daterange($1, $2, '[)') UNION ALL SELECT notes.\"docId\" FROM notes JOIN walk AS walk ON notes.id = walk.id WHERE notes.span && int4range($3, $4, '[)')) SELECT walk.* FROM walk",
-			);
+					.dump(),
+			).toMatchObject({
+				sql: "WITH RECURSIVE walk AS (SELECT notes.id FROM notes WHERE notes.span && daterange($1, $2, '[)') UNION ALL SELECT notes.\"docId\" FROM notes JOIN walk AS walk ON notes.id = walk.id WHERE notes.span && int4range($3, $4, '[)')) SELECT walk.* FROM walk",
+				params: ['2026-01-01', '2026-01-02', 1, 3],
+			});
 		});
 	});
 
