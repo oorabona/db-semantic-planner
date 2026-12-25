@@ -71,21 +71,35 @@ export function unjoinedPathMessage(
 	return `${position} path ${quoted(path)} starts at table ${quoted(table)}, from which this query joins no ${quoted(relation)}. Include ${quoted(relation)} to read it.${root}`;
 }
 
-/** A typed ref whose relation the query does not join, beside other joins of its table. */
+/** A typed ref of a relation, whose text does not name the range that follows it. */
 export function unjoinedRefMessage(
 	/** With its column: `author.name`. */
 	path: string,
 	table: string,
 	relation: string,
-	/** The query reads `table` at its root, so `.join()` can name the relation. */
-	fromRoot: boolean,
-	/** The names that read the other joins of the table. */
+	/** The names of the ranges that do follow the relation. */
+	followed: readonly string[],
+	/** What to write to join the relation, where a join can follow it. */
+	join: string | undefined,
+	/** The names of the ranges that read the table named like the relation. */
 	names: readonly string[],
 ): string {
-	const join = fromRoot
+	const state = followed.length
+		? `whose ${quoted(relation)} this query reads as ${quotedNames(followed)}.`
+		: `from which this query joins no ${quoted(relation)}.${join ? ` ${join} to read it.` : ''}`;
+	return `path ${quoted(path)} starts at table ${quoted(table)}, ${state} The query reads table ${quoted(relation)} as ${quotedNames(names)}.`;
+}
+
+/** What to write so that the query joins the relation. */
+export function joinAdvice(
+	relation: string,
+	table: string,
+	/** The query reads `table` at its root, so `.join()` can name the relation. */
+	fromRoot: boolean,
+): string {
+	return fromRoot
 		? `Add .join(${quoted(relation)})`
 		: `Join the relation ${quoted(relation)} of ${quoted(table)}`;
-	return `path ${quoted(path)} starts at table ${quoted(table)}, from which this query joins no ${quoted(relation)}. ${join} to read it. To read another joined row, write its name as a string: ${quotedNames(names)}.`;
 }
 
 /** Added to the refusal of a column that the root of the query lacks. */

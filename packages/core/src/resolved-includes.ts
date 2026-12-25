@@ -47,7 +47,7 @@ import {
 } from './dx/symbols.js';
 import { isBoundPayload } from './intent-payload.js';
 import { containsOriginRefs } from './path-ref-scan.js';
-import { unjoinedRefMessage } from './range-refusals.js';
+import { joinAdvice, unjoinedRefMessage } from './range-refusals.js';
 import { type RelationRange, RelationRanges } from './relation-ranges.js';
 import {
 	type HavingAggregate,
@@ -223,16 +223,18 @@ function copyRepeatedOccurrences(intent: QueryIntent): QueryIntent {
 }
 
 /**
- * Refuse a typed ref of ORDER BY, GROUP BY or DISTINCT ON whose relation nothing
- * joins, where its name would read another join of the table that has the name of
- * the relation. The root of that name, a range that has it as its alias and, in
- * ORDER BY, an output column of that name are still read.
+ * Refuse a typed ref through one relation in ORDER BY, GROUP BY or DISTINCT ON
+ * where the query reads the table that has the name of the relation, but its text
+ * does not name the range that follows the relation. The root of that name, a
+ * range that has it as its alias and, in ORDER BY, an output column of that name
+ * are still read.
  */
 function refuseUnjoinedRelationRefs(
 	intent: QueryIntent,
 	relations: RelationRanges,
 	root: ResolvedRange,
 	ranges: readonly ResolvedRange[],
+	model: ModelIR | undefined,
 ): void {
 	const refs = (
 		intent as { readonly [TYPED_RELATION_REFS]?: readonly TypedRelationRef[] }
@@ -248,11 +250,14 @@ function refuseUnjoinedRelationRefs(
 			!written ||
 			// The alias of the root of a subquery may be generated.
 			root.table === relation ||
-			relations.follows(relation, table) ||
+			relations.readsByName(relation, table) ||
 			ranges.some(({ alias }) => alias === relation)
 		)
 			continue;
 		const readers = ranges.filter((range) => range.table === relation);
+		const named = (read: readonly ResolvedRange[]) =>
+			read.map((range) => relations.includedAs(range) ?? range.alias);
+		const type = model?.getRelation(`${table}.${relation}`)?.type;
 		if (readers.length > 0)
 			throw new InvalidOperationError(
 				position,
@@ -260,8 +265,11 @@ function refuseUnjoinedRelationRefs(
 					field,
 					table,
 					relation,
-					root.table === table,
-					readers.map((range) => relations.includedAs(range) ?? range.alias),
+					named(relations.followed(relation, table)),
+					type === 'belongsToMany'
+						? undefined
+						: joinAdvice(relation, table, root.table === table),
+					named(readers),
 				),
 			);
 	}
@@ -275,7 +283,11 @@ function namesOutput(select: QueryIntent['select'], name: string): boolean {
 			: select?.type === 'aggregate'
 				? select.aggregates
 				: [];
-	return outputs.some((output) => 'as' in output && output.as === name);
+	return outputs.some(
+		(output) =>
+			('as' in output && output.as === name) ||
+			('alias' in output && output.alias === name),
+	);
 }
 
 /** HAVING's aggregate aliases: builder aggregates and aggregate columns with a field. */
@@ -1010,7 +1022,7 @@ export function resolveReportIncludes(
 		joins.filter(({ kind }) => kind === 'table').map(({ range }) => range),
 		(table, relation) => model?.getRelation(`${table}.${relation}`)?.target,
 	);
-	refuseUnjoinedRelationRefs(intent, relations, rootRange, visible);
+	refuseUnjoinedRelationRefs(intent, relations, rootRange, visible, model);
 	/** The range of an include, then its sources up to the root. */
 	const lineOf = (node: ResolvedIncludeNode): readonly ResolvedRange[] => {
 		const line = [node.targetRange];

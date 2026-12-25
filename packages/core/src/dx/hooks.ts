@@ -33,6 +33,7 @@ import type {
 	UpdateIntent,
 	UpsertIntent,
 } from '../intent-ast.js';
+import { TYPED_RELATION_REFS } from './symbols.js';
 
 // ============================================================================
 // Hook Context Types
@@ -574,6 +575,28 @@ export async function runAfterQueryObservers(
 	return runObservers(observers, ctx, result, 'afterQuery', onObserverError);
 }
 
+/** A hook that builds its intent anew does not know the key of the typed refs. */
+function keepTypedRelationRefs(
+	returned: QueryHookContext,
+	received: QueryHookContext,
+): QueryHookContext {
+	const refs = Object.getOwnPropertyDescriptor(
+		received.intent,
+		TYPED_RELATION_REFS,
+	)?.value;
+	return refs === undefined ||
+		!returned.intent ||
+		Object.hasOwn(returned.intent, TYPED_RELATION_REFS)
+		? returned
+		: {
+				...returned,
+				intent: Object.assign(
+					{ ...returned.intent },
+					{ [TYPED_RELATION_REFS]: refs },
+				),
+			};
+}
+
 /**
  * @internal
  * Runs beforeQuery hooks in registration order (FIFO).
@@ -612,7 +635,8 @@ export async function runBeforeQueryHooks(
 			throw error;
 		}
 		if (result !== undefined && result !== null) {
-			current = accept ? accept(result, frozen) : result;
+			const returned = keepTypedRelationRefs(result, frozen);
+			current = accept ? accept(returned, frozen) : returned;
 		}
 	}
 	return current;

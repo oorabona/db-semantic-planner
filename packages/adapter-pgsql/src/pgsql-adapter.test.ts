@@ -259,6 +259,11 @@ describe('a typed ref beside the same name as text (#1939)', () => {
 		['spreads the intent', (intent) => ({ ...intent, limit: 5 })],
 		['clones the intent', (intent) => structuredClone(intent)],
 		[
+			'builds the intent anew',
+			({ type, from, select, joins, orderBy }) =>
+				({ type, from, select, joins, orderBy, limit: 1 }) as QueryIntent,
+		],
+		[
 			'removes the join of the relation',
 			(intent) => ({
 				...intent,
@@ -276,7 +281,21 @@ describe('a typed ref beside the same name as text (#1939)', () => {
 		expect(pool.query).not.toHaveBeenCalled();
 	});
 
-	it('is not refused when a hook replaces the clause that had it', async () => {
+	it('is read through the join that a hook adds', async () => {
+		const { pool, posts, name } = hooked((intent) => ({
+			...intent,
+			joins: [
+				...intent.joins!,
+				{ relation: 'author', alias: 'writer', type: 'inner' },
+			],
+		}));
+		await posts.orderBy(name).all();
+		expect(submittedConfig(vi.mocked(pool.query).mock.lastCall?.[0]).text).toBe(
+			`SELECT posts.id ${from} JOIN author AS writer ON posts."authorId" = writer.id ORDER BY writer.name ASC`,
+		);
+	});
+
+	it('is not refused when a hook puts another column in its place', async () => {
 		const sent = async (
 			change: (intent: QueryIntent) => QueryIntent,
 			clause: 'orderBy' | 'groupBy' | 'distinctOn',

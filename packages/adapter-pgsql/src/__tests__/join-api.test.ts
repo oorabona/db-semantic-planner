@@ -18,10 +18,12 @@ import {
 	fn,
 	InvalidOperationError,
 	inSubquery,
+	manyToMany,
 	neq,
 	param,
 	ref,
 	relationColumn,
+	rowNumber,
 	schema,
 } from '@dbsp/core';
 import type { WhereComparisonIntent } from '@dbsp/types';
@@ -627,7 +629,7 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 		}
 		expect(error).toBeInstanceOf(InvalidOperationError);
 		expect((error as Error).message).toBe(
-			`Invalid ${call}: path 'author.name' starts at table '${table}', from which this query joins no 'author'. ${join} to read it. To read another joined row, write its name as a string: ${names}.`,
+			`Invalid ${call}: path 'author.name' starts at table '${table}', from which this query joins no 'author'. ${join} to read it. The query reads table 'author' as ${names}.`,
 		);
 	};
 	const editor = 'JOIN author AS editor ON posts."editorId" = editor.id';
@@ -690,7 +692,9 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 			"'draft.writer', 'review.writer'",
 			"Join the relation 'author' of 'posts'",
 		);
-		expect(() => query().orderBy('review.writer.name').dump()).not.toThrow();
+		expect(query().orderBy('review.writer.name').dump().sql).toMatch(
+			/ JOIN drafts AS (\w+) ON desks\."reviewId" = \1\.id JOIN author AS (\w+) ON \1\."writerId" = \2\.id ORDER BY \2\.name ASC$/,
+		);
 	});
 
 	it('the relation of the same name from another table is another relation', () => {
@@ -705,6 +709,54 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 		expect(notes().orderBy(name).dump().sql).toBe(
 			'SELECT notes.id FROM notes JOIN posts AS post ON notes."postId" = post.id JOIN author AS post_author ON post."authorId" = post_author.id ORDER BY post_author.name ASC',
 		);
+	});
+
+	it('refuses the second of two refs when a join follows only the first', () => {
+		refused(
+			() =>
+				orm
+					.select('notes')
+					.columns(['id'])
+					.join('post.author')
+					.orderBy([
+						{ column: name },
+						{ column: orm.tables.notes.author.name },
+					]),
+			'orderBy',
+			"'post_author'",
+			"Add .join('author')",
+			'notes',
+		);
+	});
+
+	it('a ref of the table itself reads its one join', () => {
+		expect(
+			posts().join('editor').orderBy(orm.tables.author.name).dump().sql,
+		).toBe(`SELECT posts.id FROM posts ${editor} ORDER BY editor.name ASC`);
+	});
+
+	it('keeps the direction and the place of nulls of an accepted ref in a list', () => {
+		expect(
+			posts()
+				.join('author', { as: 'writer' })
+				.orderBy([
+					{ column: 'id' },
+					{ column: name, direction: 'desc', nulls: 'last' },
+				])
+				.dump().sql,
+		).toBe(
+			'SELECT posts.id FROM posts JOIN author AS writer ON posts."authorId" = writer.id ORDER BY posts.id ASC, writer.name DESC NULLS LAST',
+		);
+	});
+
+	it('GROUP BY and DISTINCT ON do not read an output column of that name', () => {
+		const labelled = () =>
+			orm
+				.select('posts')
+				.columns([exprRef('posts.id').as('author.name')])
+				.join('editor');
+		refused(() => labelled().groupBy([name]), 'groupBy');
+		refused(() => labelled().distinctOn(name), 'distinctOn');
 	});
 
 	it('the body of a CTE and a leaf of a set operation refuse it', () => {
@@ -727,6 +779,103 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 		refused(() => parent.orderBy(name), 'orderBy');
 		expect(parent.dump().sql).toBe(
 			`SELECT posts.id FROM posts ${editor} ORDER BY editor.name ASC`,
+		);
+	});
+
+	describe('a relation that has the name of another table', () => {
+		const homonym = schema({
+			people: { id: { type: 'integer', primaryKey: true }, name: 'string' },
+			writer: { id: { type: 'integer', primaryKey: true }, name: 'string' },
+			tags: { id: { type: 'integer', primaryKey: true }, name: 'string' },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				writerId: ref('people', { as: 'writer' }),
+			},
+			notes: {
+				id: { type: 'integer', primaryKey: true },
+				postId: ref('posts', { as: 'post' }),
+				backupId: ref('writer', { as: 'backup' }),
+			},
+		} as const);
+		const other = createOrm({
+			schema: homonym,
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const writer = other.tables.posts.writer.name;
+
+		it.each([
+			['a join', "'post_writer'", () => notes().join('post.writer')],
+			[
+				'an include',
+				"'post.writer'",
+				() => notes().include('post.writer', { join: 'inner' }),
+			],
+		] as const)(
+			'is refused below the root when its text reads that table, beside %s',
+			(_, followed, query) => {
+				const message = `path 'writer.name' starts at table 'posts', whose 'writer' this query reads as ${followed}. The query reads table 'writer' as 'backup'.`;
+				expect(() =>
+					query().join('backup').orderBy(writer).dump(),
+				).toThrowError(`Invalid orderBy: ${message}`);
+				expect(() =>
+					query().join('backup').distinctOn(writer).dump(),
+				).toThrowError(`Invalid distinctOn: ${message}`);
+			},
+		);
+
+		it('is read from the root through its join', () => {
+			expect(
+				other
+					.select('posts')
+					.columns(['id'])
+					.join('writer')
+					.orderBy(writer)
+					.dump().sql,
+			).toBe(
+				'SELECT posts.id FROM posts JOIN people AS writer ON posts."writerId" = writer.id ORDER BY writer.name ASC',
+			);
+		});
+
+		const notes = () => other.select('notes').columns(['id']);
+	});
+
+	it('does not advise a join that a many-to-many relation refuses', () => {
+		const tagged = createOrm({
+			schema: schema(
+				{
+					tags: { id: { type: 'integer', primaryKey: true }, name: 'string' },
+					posts: {
+						id: { type: 'integer', primaryKey: true },
+						featuredId: ref('tags', { as: 'featured' }),
+					},
+					post_tags: {
+						postId: ref('posts'),
+						tagId: ref('tags'),
+					},
+				},
+				undefined,
+				{
+					relations: {
+						posts: {
+							tags: manyToMany('tags', {
+								through: 'post_tags',
+								sourceForeignKey: ['postId'],
+								targetForeignKey: ['tagId'],
+								inverse: 'posts',
+							}),
+						},
+					},
+				},
+			),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const { tags } = tagged.tables.posts as unknown as {
+			tags: { name: typeof name };
+		};
+		expect(() =>
+			tagged.select('posts').join('featured').orderBy(tags.name).dump(),
+		).toThrowError(
+			"path 'tags.name' starts at table 'posts', from which this query joins no 'tags'. The query reads table 'tags' as 'featured'.",
 		);
 	});
 
@@ -757,6 +906,19 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 				.dump().sql,
 		).toBe(
 			`SELECT min(posts.id) AS "author.name" FROM posts ${editor} ORDER BY "author.name" ASC`,
+		);
+	});
+
+	it('ORDER BY still reads a window output of that name', () => {
+		expect(
+			orm
+				.select('posts')
+				.columns([rowNumber().orderBy('id').as('author.name')])
+				.join('editor')
+				.orderBy(name)
+				.dump().sql,
+		).toBe(
+			`SELECT row_number() OVER (ORDER BY posts.id ASC) AS "author.name" FROM posts ${editor} ORDER BY "author.name" ASC`,
 		);
 	});
 
@@ -811,6 +973,10 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 	});
 
 	it('a later distinctOn() replaces the refused one, its text included', () => {
+		refused(
+			() => posts().join('editor').distinctOn('author.name').distinctOn(name),
+			'distinctOn',
+		);
 		expect(
 			posts().join('editor').distinctOn(name).distinctOn('author.name').dump()
 				.sql,
