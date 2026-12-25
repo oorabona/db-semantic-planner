@@ -2138,9 +2138,7 @@ filtered_posts
 			blogCteToSQL(
 				'with authors as (authors | select id) posts | select title, author.id | flat | order by author.name',
 			),
-		).toThrow(
-			"Local relation 'author' does not project expression column 'name'.",
-		);
+		).toThrow("CTE 'authors' does not project column 'name'.");
 	});
 
 	it('rejects root CTE references outside the CTE projection', () => {
@@ -2148,16 +2146,12 @@ filtered_posts
 			blogCteToSQL(
 				'with authors as (authors | select name) authors | select id',
 			),
-		).toThrow(
-			"Local relation 'authors' does not project expression column 'id'.",
-		);
+		).toThrow("CTE 'authors' does not project column 'id'.");
 		expect(() =>
 			blogCteToSQL(
 				'with authors as (authors | select name) authors | where id = 1 | select id',
 			),
-		).toThrow(
-			"Local relation 'authors' does not project expression column 'id'.",
-		);
+		).toThrow("CTE 'authors' does not project column 'id'.");
 	});
 
 	it('expands a reduced visible CTE wildcard from its projection', () => {
@@ -5133,9 +5127,7 @@ describe('exact number of an NQL function argument (#1628)', () => {
 		});
 		expect(() =>
 			orm.nql([`items | ${text}`] as unknown as TemplateStringsArray).dump(),
-		).toThrow(
-			`Declared column 'items.${column}' is absent from the physical model.`,
-		);
+		).toThrow(`Table 'items' has no column '${column}'.`);
 	});
 });
 

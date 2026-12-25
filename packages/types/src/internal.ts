@@ -563,7 +563,11 @@ export {
 	resolveDeclaredRelationKeys,
 	resolveDeclaredRelationPath,
 } from './declared-relation-path.js';
-export { escapeDiagnosticText } from './diagnostic-text.js';
+export {
+	type ColumnSource,
+	escapeDiagnosticText,
+	unknownColumnMessage,
+} from './diagnostic-text.js';
 // Re-export all public types for convenience
 export * from './index.js';
 export type { SubqueryExpressionIntent } from './intent/expression-intent.js';

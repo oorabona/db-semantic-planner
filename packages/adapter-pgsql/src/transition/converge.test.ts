@@ -225,11 +225,13 @@ vi.mock('./generated-ddl-settings.js', async (importOriginal) => ({
 vi.mock('./generator-execution.js', () => ({
 	executeGeneratorPlan: (...args: unknown[]) => forward(mocks.execute, args),
 }));
-vi.mock('./catalogue-identity.js', () => ({
+vi.mock('./catalogue-identity.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./catalogue-identity.js')>()),
 	readPgCatalogueIdentity: (...args: unknown[]) =>
 		forward(mocks.identity, args),
 }));
-vi.mock('./chain-reader.js', () => ({
+vi.mock('./chain-reader.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./chain-reader.js')>()),
 	pgLedgerEventTable: () => '"ledger"."dbsp_ledger_event"',
 	readPgLedgerAddressChain: (...args: unknown[]) => forward(mocks.chain, args),
 }));

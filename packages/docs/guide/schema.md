@@ -96,6 +96,73 @@ const db = schema({
 
 Use `{ type: 'text', nullable: true }` for nullable columns.
 
+### The type that a `dbType` gives
+
+A `dbType` that dbsp knows decides the TypeScript type of the column, whatever its `type` says:
+
+| `dbType` | Read as |
+|----------|---------|
+| `smallint`, `integer`, `oid`, `real`, `double precision`, the `serial` types up to `serial4` | `number` |
+| `bigint`, `bigserial` | `bigint` |
+| `numeric` | `string` |
+| `boolean` | `boolean` |
+| `date`, `timestamp`, `timestamptz` | `Date` |
+| `json`, `jsonb` | the JSON value |
+| `bytea` | `Uint8Array` |
+| `interval` | an object with the parts that are not zero, such as `{ days: 1 }`, and a `toPostgres()` method |
+| `point`, `circle` | `{ x, y }`, `{ x, y, radius }` |
+| an array of these types (except `circle` and the `serial` types), of a text type, `uuid`, `money`, `time`, `timetz`, `inet`, `cidr`, `macaddr`, `numrange` or `regproc` | an array whose elements can be `null` |
+
+An element of an array has the value that a column of its type has: a `bigint` in a `bigint[]`, the exact text in a `numeric[]`. `JSON.stringify()` refuses a `bigint`.
+
+Some values do not have the type of this table:
+
+- `infinity` in a date or a timestamp, also as an element of an array, is read as the number `Infinity`. Check the value before you call a `Date` method.
+- An array of two dimensions is read as an array of arrays. Write its `dbType` with two pairs of brackets, `integer[][]`, to keep the type that `type` gives.
+- With `IntervalStyle` set to `iso_8601`, an interval is read as an empty object. See [Settings that change what you read or write](./transactions).
+
+Some values lose a part when you read them and write them back. For example, a `Date` holds milliseconds, so the microseconds of a timestamp are lost. A number in a JSON value is rounded when a JavaScript number cannot hold it. An array with another lower bound than 1, such as `[0:1]={10,20}`, is written back with the bound 1. To copy or compare these values exactly, read the column as text: `cast(exprRef('at'), 'text').as('at')`.
+
+An array of another type is read as one text, such as `'{ok,NULL}'`, and keeps the type that `type` gives: an enum, `daterange`, `int4range`, `tstzrange` and the other ranges except `numrange`, `circle`, `xml`, `bit`, `tsvector`, `name`. To read an array, cast the column: `cast(exprRef('moods'), 'text[]').as('moods')`.
+
+```typescript
+import { createOrm, schema } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const library = schema({
+  books: {
+    id: { type: 'integer', dbType: 'int8' },
+    tags: { type: 'text', dbType: 'text[]' },
+    loan: { type: 'string', dbType: 'interval' },
+  },
+});
+const orm = createOrm({ schema: library, adapter: createPgCompileOnlyAdapter() });
+
+orm.select('books').columns(['id', 'tags']).dump().sql;
+// SQL: SELECT books.id, books.tags FROM books
+// rows: { id: bigint; tags: (string | null)[] }[]
+```
+
+These spellings name the same type: the aliases of PostgreSQL (`int8` and `bigint`, `varchar` and `character varying`), upper or lower case, a length or a precision (`numeric(10, 2)`, `timestamp(3) with time zone`), the prefix `pg_catalog.`, and `[]` at the end. Another spelling, such as `_int4` for `int4[]` or a name between double quotes, can keep the type that `type` gives.
+
+The column keeps the type that `type` gives when dbsp does not know the `dbType`: an enum, a domain, a type of an extension, a type in another schema, an array with two pairs of brackets. For those, choose the `type` that matches the value you read. A column without a `dbType` is typed by its `type` alone, even when the column in PostgreSQL has another type. A `ref()` takes the `type` of the key, not its `dbType`.
+
+To write JSON values, declare the column with `type: 'json'` or `type: 'jsonb'`. With `type: 'string'` or `type: 'text'` and `dbType: 'jsonb'`, the value read is typed as JSON, and what you write is the JSON text.
+
+**With your own parsers.** When you register a parser for a type, the value is what it returns, and dbsp does not know its type. Widen the `dbType` to keep the type that `type` gives:
+
+```typescript
+import { schema } from '@dbsp/core';
+
+// The pool has a parser that returns the text of a timestamptz.
+const audit = schema({
+  events: { id: 'integer', at: { type: 'string', dbType: 'timestamptz' as string } },
+});
+// rows: { id: number; at: string }[]
+```
+
+A `bigint` or `numeric` column does not use the pool's parsers, and neither does an array of them. For a column that is not an array, `type: 'bigint'` or `type: 'decimal'` with `js` chooses the value. See [Result formats and type parsers](./production#result-formats-and-type-parsers).
+
 ## Unique constraints over several columns
 
 For one column, use `unique: true`. For several, declare the constraint in the table options, the second argument of

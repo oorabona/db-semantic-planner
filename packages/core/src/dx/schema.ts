@@ -51,9 +51,10 @@ import {
 	assertScanDefaultFilter,
 	resolveConditionContext,
 } from '../resolved-conditions.js';
+import type { WritableReadType } from './db-type-read-type.js';
 import { isWhereIntent } from './object-filter.js';
 import type {
-	DecimalColumnReadType,
+	DecimalStorageReadType,
 	InferRefInputFromSchema,
 	InferRefOptionsReadType,
 	InferRefReadTypeFromSchema,
@@ -61,6 +62,7 @@ import type {
 	JsReadOr,
 	NullInputOf,
 	NullOf,
+	StorageReadType,
 } from './schema-tables-types.js';
 import { createTablesProxy } from './table-ref-factory.js';
 
@@ -511,16 +513,6 @@ export type JsonValue =
 	| { [key: string]: JsonValue };
 
 /**
- * Range value type for PostgreSQL range types.
- */
-export interface InferredRangeValue<T> {
-	readonly start: T | null;
-	readonly end: T | null;
-	readonly startInclusive?: boolean;
-	readonly endInclusive?: boolean;
-}
-
-/**
  * Maps a ColumnType string to its TypeScript type.
  */
 export type InferColumnType<T extends SchemaColumnType> =
@@ -542,17 +534,17 @@ export type InferColumnType<T extends SchemaColumnType> =
 						: // JSON types
 							T extends 'json' | 'jsonb'
 							? JsonValue
-							: // PostgreSQL range types
-								T extends 'daterange'
-								? InferredRangeValue<Date>
-								: T extends 'tsrange' | 'tstzrange'
-									? InferredRangeValue<Date>
-									: T extends 'int4range' | 'int8range'
-										? InferredRangeValue<number>
-										: T extends 'numrange'
-											? InferredRangeValue<number>
-											: // Fallback
-												unknown;
+							: // A range is read as its text, `[1,3)`
+								T extends
+										| 'daterange'
+										| 'tsrange'
+										| 'tstzrange'
+										| 'int4range'
+										| 'int8range'
+										| 'numrange'
+								? string
+								: // Fallback
+									unknown;
 
 /**
  * Extracts the type string from a ColumnDef (handles short and long forms).
@@ -566,17 +558,17 @@ type ExtractColumnType<C extends ColumnDef> = C extends SchemaColumnType
 /**
  * Infers the non-null TypeScript type for a single column definition.
  * Exact decimal columns read as text by default; bigint columns read as bigint.
- * Floating storage reads as number.
+ * A `dbType` that dbsp knows decides the type, whatever `type` says.
  */
 export type InferColumnNonNull<C extends ColumnDef> = C extends unknown
 	? ColumnReadOfType<ExtractColumnType<C>, C>
 	: never;
 
 type ColumnReadOfType<Type extends SchemaColumnType, C> = Type extends 'bigint'
-	? JsReadOr<C, bigint>
+	? JsReadOr<C, StorageReadType<C, bigint>>
 	: Type extends 'decimal'
-		? DecimalColumnReadType<C>
-		: InferColumnType<Type>;
+		? JsReadOr<C, DecimalStorageReadType<C>>
+		: StorageReadType<C, InferColumnType<Type>>;
 
 /**
  * Infers the TypeScript type for a single column definition.
@@ -641,6 +633,7 @@ export type InferRow<T extends TableDef> = {
  * //   posts: { id: number; title: string; authorId: number | string };
  * // }
  * ```
+ * @internal
  */
 export type InferDB<S extends SchemaDefinition> = {
 	[TableName in keyof S]: {
@@ -652,7 +645,12 @@ export type InferDB<S extends SchemaDefinition> = {
 	};
 };
 
-type ColumnInputOfType<
+/** What a write accepts: the values of `type`, and those read from `dbType`. */
+type ColumnInputOfType<Type extends SchemaColumnType, C> =
+	| DeclaredInputOfType<Type, C>
+	| WritableReadType<StorageReadType<C, never>>;
+
+type DeclaredInputOfType<
 	Type extends SchemaColumnType,
 	C,
 > = Type extends 'decimal'
@@ -666,7 +664,9 @@ type ColumnInputOfType<
 		}
 		? number
 		: number | string
-	: ColumnReadOfType<Type, C> | (Type extends 'bigint' ? bigint : never);
+	: Type extends 'bigint'
+		? JsReadOr<C, bigint> | bigint
+		: InferColumnType<Type>;
 
 type InferColumnInput<C extends ColumnDef> =
 	| (C extends unknown ? ColumnInputOfType<ExtractColumnType<C>, C> : never)
@@ -676,7 +676,10 @@ type InferRefColumnInput<S extends SchemaDefinition, R extends RefDefinition> =
 	| InferRefInputFromSchema<S, R>
 	| NullInputOf<R['options']>;
 
-/** Values accepted for writes and predicates; exact numeric reads remain strings. */
+/**
+ * Values accepted for writes and predicates; exact numeric reads remain strings.
+ * @internal
+ */
 export type InferDBInput<S extends SchemaDefinition> = {
 	[TableName in keyof S]: {
 		[K in keyof S[TableName]]: S[TableName][K] extends RefDefinition

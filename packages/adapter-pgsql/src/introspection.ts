@@ -927,7 +927,8 @@ async function queryAllCatalogs(
 			 JOIN pg_namespace n ON n.oid = t.typnamespace
 			 WHERE t.typtype = 'e'
 			   AND n.nspname = $1
-			 GROUP BY t.typname, n.nspname`,
+			 GROUP BY t.typname, n.nspname
+			 ORDER BY t.typname`,
 				[schema],
 			),
 		() =>
@@ -966,7 +967,8 @@ async function queryAllCatalogs(
 			 JOIN pg_class r ON r.oid = c.conrelid
 			 JOIN pg_namespace n ON n.oid = r.relnamespace
 			 WHERE c.contype = 'c'
-			   AND n.nspname = $1`,
+			   AND n.nspname = $1
+			 ORDER BY r.relname, c.conname`,
 				[schema],
 			),
 		() =>
@@ -1061,7 +1063,8 @@ async function queryAllCatalogs(
 				       AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
 				       AND d.refobjsubid > 0
 				       AND d.deptype IN ('a', 'i')
-				   )`,
+				   )
+				 ORDER BY s.sequencename`,
 				[schema],
 			),
 		() =>
@@ -1071,7 +1074,7 @@ async function queryAllCatalogs(
 			 FROM pg_class c
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
 			 WHERE n.nspname = $1
-			   AND c.relkind = 'r'`,
+			   AND c.relkind IN ('r', 'p')`,
 				[schema],
 			),
 		() =>
@@ -1089,14 +1092,16 @@ async function queryAllCatalogs(
 			   c.relname AS table_name,
 			   p.polname AS policy_name,
 			   p.polcmd AS cmd,
-			   ARRAY(SELECT rolname FROM pg_roles WHERE oid = ANY(p.polroles)) AS roles,
+			   ARRAY(SELECT rolname::pg_catalog.text FROM pg_catalog.pg_roles
+			          WHERE oid = ANY(p.polroles) ORDER BY rolname) AS roles,
 			   p.polpermissive AS permissive,
 			   pg_get_expr(p.polqual, p.polrelid) AS using_expr,
 			   pg_get_expr(p.polwithcheck, p.polrelid) AS with_check_expr
 			 FROM pg_policy p
 			 JOIN pg_class c ON c.oid = p.polrelid
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 WHERE n.nspname = $1`,
+			 WHERE n.nspname = $1
+			 ORDER BY c.relname, p.polname`,
 				[schema],
 			),
 		() =>
@@ -1665,12 +1670,14 @@ function buildRLSMaps(
 	};
 	for (const row of policiesRows) {
 		const command = cmdMap[row.cmd] ?? 'ALL';
+		if (!Array.isArray(row.roles))
+			throw new Error(
+				`Cannot read the roles of policy "${escapeDiagnosticText(row.policy_name)}" on table "${escapeDiagnosticText(row.table_name)}": the pool does not parse text[] as an array.`,
+			);
 		const policyIR: PolicyIR = {
 			name: row.policy_name,
 			command,
-			...(Array.isArray(row.roles) && row.roles.length > 0
-				? { roles: row.roles as readonly string[] }
-				: {}),
+			...(row.roles.length > 0 ? { roles: row.roles } : {}),
 			...(!row.permissive ? { permissive: false } : {}),
 			...(row.using_expr ? { using: row.using_expr } : {}),
 			...(row.with_check_expr ? { withCheck: row.with_check_expr } : {}),

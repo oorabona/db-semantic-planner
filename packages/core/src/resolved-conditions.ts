@@ -38,6 +38,7 @@ import {
 	PARAM_EXPRESSION_IDENTITY,
 	PARAM_INTENT_IDENTITY,
 	resolveDeclaredRelationPath,
+	unknownColumnMessage,
 } from '@dbsp/types/internal';
 import {
 	getDefaultFilter,
@@ -996,17 +997,18 @@ export function resolveConditionContext(
 			mode?.include && range.source === 'declared'
 				? modelFor(range)
 				: undefined;
-		if (
-			mode?.include &&
-			parts.join('.') !== '*' &&
-			rangeModel &&
-			!rangeModel
-				.getTable(range.table)
-				?.columns.some((c) => c.name === parts.join('.'))
-		)
-			throw new Error(
-				`Declared column '${range.table}.${parts.join('.')}' is absent from the physical model.`,
-			);
+		const missing = rangeModel ? parts.join('.') : '*';
+		if (rangeModel && missing !== '*') {
+			const table = rangeModel.getTable(range.table);
+			if (!table)
+				throw new Error(
+					`Declared column '${range.table}.${missing}' is absent from the physical model.`,
+				);
+			if (!table.columns.some((c) => c.name === missing))
+				throw new Error(
+					unknownColumnMessage({ kind: 'table', name: range.table }, missing),
+				);
+		}
 		const operand: ResolvedColumnOperand = {
 			kind: outer ? 'outerRef' : 'column',
 			range,
