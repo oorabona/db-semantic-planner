@@ -2,7 +2,7 @@
  * RFC 4180 compliance regression tests for the CSV parser rewrite (Commit 3).
  *
  * Covers the 6 findings from the worklist:
- *   S1 - Multiline quoted fields (round-trip via formatCsv + parseCsvFile)
+ *   S1 - Multiline quoted fields
  *   S2 - Single-pass read (readFile called once)
  *   M1 - Field count validation (CsvParseError with line number)
  *   M2 - Header detection with leading blank lines
@@ -15,7 +15,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CsvParseError, formatCsv, parseCsvFile } from './csv.js';
+import { CsvParseError, escapeCsvField, parseCsvFile } from './csv.js';
 
 function createTempCsv(content: string): string {
 	const dir = mkdtempSync(join(tmpdir(), 'csv-rfc4180-'));
@@ -25,7 +25,7 @@ function createTempCsv(content: string): string {
 }
 
 // ============================================================================
-// S1 — Multiline quoted fields: round-trip
+// S1 — Multiline quoted fields
 // ============================================================================
 
 describe('RFC 4180 multiline quoted fields', () => {
@@ -44,27 +44,19 @@ describe('RFC 4180 multiline quoted fields', () => {
 		expect(data.rows[0]).toEqual({ id: '1', body: 'line1\nline2\nline3' });
 	});
 
-	it('round-trips a row with embedded newline via formatCsv + parseCsvFile', async () => {
+	it('reads a row with embedded newline', async () => {
 		const originalValue = 'hello\nworld';
-		const dumpedCsv = formatCsv([{ notes: originalValue }], ['notes']);
-
-		expect(dumpedCsv).toBe('notes\n"hello\nworld"');
-
-		const path = createTempCsv(dumpedCsv);
+		const path = createTempCsv('notes\n"hello\nworld"');
 		const data = await parseCsvFile(path);
 
 		expect(data.rows).toHaveLength(1);
 		expect(data.rows[0]!.notes).toBe(originalValue);
 	});
 
-	it('round-trips multiple multiline fields', async () => {
-		const rows = [
-			{ id: '1', content: 'line A\nline B' },
-			{ id: '2', content: 'plain' },
-			{ id: '3', content: 'first\nsecond\nthird' },
-		];
-		const csv = formatCsv(rows, ['id', 'content']);
-		const path = createTempCsv(csv);
+	it('reads multiple multiline fields', async () => {
+		const path = createTempCsv(
+			'id,content\n1,"line A\nline B"\n2,plain\n3,"first\nsecond\nthird"',
+		);
 		const data = await parseCsvFile(path);
 
 		expect(data.rows).toHaveLength(3);
@@ -218,19 +210,16 @@ describe('extra chars after closing quote', () => {
 
 describe('escapeCsvField \\r handling', () => {
 	it('quotes a value containing \\r', () => {
-		const csv = formatCsv([{ col: 'a\rb' }], ['col']);
-		expect(csv).toBe('col\n"a\rb"');
+		expect(escapeCsvField('a\rb')).toBe('"a\rb"');
 	});
 
 	it('quotes a value containing only \\r', () => {
-		const csv = formatCsv([{ col: '\r' }], ['col']);
-		expect(csv).toBe('col\n"\r"');
+		expect(escapeCsvField('\r')).toBe('"\r"');
 	});
 
-	it('round-trips a value with \\r through formatCsv + parseCsvFile', async () => {
+	it('reads a value with \\r', async () => {
 		const originalValue = 'a\rb';
-		const dumpedCsv = formatCsv([{ col: originalValue }], ['col']);
-		const path = createTempCsv(dumpedCsv);
+		const path = createTempCsv('col\n"a\rb"');
 		const data = await parseCsvFile(path);
 		expect(data.rows[0]!.col).toBe(originalValue);
 	});

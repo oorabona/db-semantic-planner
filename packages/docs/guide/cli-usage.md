@@ -186,16 +186,41 @@ In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant,
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
 
-## `.dump` and `.load` do not copy a table
+## Export and load a table
 
 In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of a
-CSV file. Use `pg_dump` or `COPY` to copy a table: `.dump` then `.load` can lose, change or refuse
+CSV file:
 
-- a date, a `bytea`, an interval, a point or an array;
-- a large number inside a JSON value;
-- a `NULL`, which comes back as an empty text, or stops `.load` in a column of another type;
-- a text that holds an apostrophe;
-- a `NULL` or blank row, in a table of one column.
+```text
+.dump employees rows.csv
+.load employees rows.csv
+```
+
+Both use `COPY`, with the CSV format of PostgreSQL, in UTF-8. An empty cell is `NULL`, and `""` is
+an empty text. `.load` can read back what `.dump` wrote, into a table with the same columns, except
+a table without columns or with a generated column. PostgreSQL writes some types by the settings of the session, such
+as `DateStyle`, `extra_float_digits` and `lc_monetary`: keep the same settings for both commands,
+with the default `extra_float_digits`.
+
+`.load` reads the names of the columns in the header of the file. The file may leave columns out or have
+another order. PostgreSQL refuses a name that the table does not have. If it refuses a row, `.load`
+inserts none.
+
+`.load --detect` guesses the format of a file instead: its separator, its quote character, and
+whether it has a header. Use it for a file of another tool, for example with `;` between the cells.
+It also inserts the rows without `COPY`, which refuses most views, and a table when its row-level
+security applies to you. `COPY` runs the triggers of a table, but not its `ON INSERT` rules: use
+`--detect` for a table that has such a rule. It cannot give a value to an identity column that is
+`GENERATED ALWAYS`.
+
+```text
+.load --detect employees export.csv
+```
+
+Do not use it to copy a table. An empty cell becomes an empty text, a blank line is skipped, a cell
+between apostrophes can lose them, and a column that the schema file does not have is left out. The
+rows are inserted 100 at a time: outside a transaction, an insert that fails keeps the rows of the
+inserts before it.
 
 ## Published internal adapter export
 

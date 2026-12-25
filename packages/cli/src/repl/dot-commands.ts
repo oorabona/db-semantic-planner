@@ -5,7 +5,16 @@
  * Extracted from batch.ts for SRP (Phase 5.5).
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+	createReadStream,
+	createWriteStream,
+	existsSync,
+	readFileSync,
+} from 'node:fs';
+import { mkdtemp, open, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import type { ModelIR } from '@dbsp/core';
 import {
 	InvalidIdentifierError,
@@ -16,7 +25,7 @@ import {
 	validatePathInCwd,
 } from '../utils/path-containment.js';
 import type { LoadedSchema } from '../utils/schema-loader.js';
-import { formatCsv, parseCsvFile } from './csv.js';
+import { CsvParseError, parseCsvFile, readCopyCsvHeader } from './csv.js';
 import type { DbConnection } from './db-connection.js';
 import type { QueryMode } from './types.js';
 
@@ -224,7 +233,12 @@ async function runTransactionAction(
 		};
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return { output: `❌ ${cfg.failPrefix}: ${message}`, dbSuccess: false };
+		return {
+			output: `❌ ${cfg.failPrefix}: ${message}`,
+			// The connection gives its client back even when the command fails.
+			stateChange: { inTransaction: state.dbConnection.inTransaction },
+			dbSuccess: false,
+		};
 	}
 }
 
@@ -246,8 +260,9 @@ function handleHelp(): DotCommandResult {
   .sql              - Switch to SQL mode
   .output [mode]    - Set output format (json|table|csv)
   .import <file>    - Execute SQL file (DDL, seed data)
-  .load <table> <f> - Import CSV file into table
-  .dump <table> <f> - Export table to CSV file
+  .load <table> <f> - Import CSV file, in the format of PostgreSQL, into table
+  .load --detect <table> <f> - Import CSV file of another tool, guessing its format
+  .dump <table> <f> - Export table to CSV file, in the format of PostgreSQL
   .begin            - Start a transaction
   .commit           - Commit the active transaction
   .rollback         - Rollback the active transaction
@@ -440,17 +455,89 @@ async function handleImport(
 	}
 }
 
+/** Split a text after its first word. The rest keeps its inner spaces. */
+function splitFirstWord(text: string): [word: string, rest: string] {
+	const trimmed = text.trim();
+	const word = trimmed.split(/\s/, 1)[0] ?? '';
+	return [word, trimmed.slice(word.length).trim()];
+}
+
+/** Errors on the format of the file, or on a target that COPY cannot write to. */
+const LOAD_DETECT_SQLSTATES = new Set([
+	'0A000', // feature_not_supported: row-level security
+	'22007', // invalid_datetime_format
+	'22P02', // invalid_text_representation
+	'22P04', // bad_copy_file_format
+	'42601', // syntax_error: a column without a name
+	'42703', // undefined_column
+	'42809', // wrong_object_type: a view
+]);
+
+/** Say why a load failed, and name the other reader when it may read the file. */
+function loadErrorMessage(err: unknown): string {
+	if (!(err instanceof Error)) return String(err);
+	const { code, where } = err as { code?: unknown; where?: unknown };
+	// "COPY employees, line 3, column hired: "…"": the text of the file is left out.
+	const place = typeof where === 'string' ? where.split(': "')[0] : '';
+	const message = place ? `${err.message} (${place})` : err.message;
+	return err instanceof CsvParseError ||
+		(typeof code === 'string' && LOAD_DETECT_SQLSTATES.has(code))
+		? `${message}. For a file of another tool, or a view or a table that COPY refuses, use .load --detect`
+		: message;
+}
+
+/** Load a file with one `COPY`: if PostgreSQL refuses a row, it inserts none. */
+async function loadWithCopy(
+	connection: DbConnection,
+	table: string,
+	target: string,
+	filePath: string,
+): Promise<DotCommandResult> {
+	let dbSuccess: boolean | undefined;
+	try {
+		const columns = await readCopyCsvHeader(filePath);
+		if (columns === undefined) {
+			return { output: '⚠️ CSV file is empty — no rows to import' };
+		}
+		// COPY skips the header without reading it, so the names have to say where
+		// each value goes.
+		const columnList = columns
+			.map((name) => `"${name.replaceAll('"', '""')}"`)
+			.join(', ');
+		dbSuccess = false;
+		const rowCount = await connection.copyFrom(
+			`COPY ${target} (${columnList}) FROM STDIN (FORMAT csv, HEADER, ENCODING 'UTF8')`,
+			filePath,
+		);
+		return {
+			output: `✅ Loaded ${rowCount} rows into ${table}`,
+			success: true,
+			dbSuccess: true,
+		};
+	} catch (err) {
+		const error = loadErrorMessage(err);
+		return {
+			output: `❌ Load failed: ${error}`,
+			success: false,
+			...(dbSuccess !== undefined && { dbSuccess }),
+			error,
+		};
+	}
+}
+
 async function handleLoad(
 	arg: string,
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const loadParts = arg.split(/\s+/);
-	const tableName = loadParts[0];
-	const filePath = loadParts.slice(1).join(' ');
+	const [firstWord, afterFirstWord] = splitFirstWord(arg);
+	const detect = firstWord === '--detect';
+	const [tableName, filePath] = detect
+		? splitFirstWord(afterFirstWord)
+		: [firstWord, afterFirstWord];
 
 	if (!tableName || !filePath) {
-		return { output: '❌ Usage: .load <table> <file.csv>' };
+		return { output: '❌ Usage: .load [--detect] <table> <file.csv>' };
 	}
 
 	if (!state.dbConnection) {
@@ -466,12 +553,6 @@ async function handleLoad(
 		return { output: `❌ ${reason}` };
 	}
 
-	// Check schema for column hints (optional — table may exist only in DB)
-	const loadTable = schema.model.tables.get(tableName);
-	const schemaColumns = loadTable
-		? loadTable.columns.map((c) => c.name)
-		: undefined;
-
 	// [SEC-M2] Path containment for file argument
 	let loadFilePath: string;
 	try {
@@ -484,6 +565,18 @@ async function handleLoad(
 	if (!existsSync(loadFilePath)) {
 		return { output: `❌ File not found: ${filePath}` };
 	}
+
+	const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
+	const target = `${schemaPrefix}"${tableName}"`;
+	if (!detect) {
+		return loadWithCopy(state.dbConnection, tableName, target, loadFilePath);
+	}
+
+	// Check schema for column hints (optional — table may exist only in DB)
+	const loadTable = schema.model.tables.get(tableName);
+	const schemaColumns = loadTable
+		? loadTable.columns.map((c) => c.name)
+		: undefined;
 
 	let dbSuccess: boolean | undefined;
 	try {
@@ -537,21 +630,20 @@ async function handleLoad(
 			}
 
 			const quotedCols = validColumns.map((c) => `"${c}"`).join(', ');
-			const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
-			const sql = `INSERT INTO ${schemaPrefix}"${tableName}" (${quotedCols}) VALUES ${valueRows.join(', ')}`;
+			const sql = `INSERT INTO ${target} (${quotedCols}) VALUES ${valueRows.join(', ')}`;
 
 			dbSuccess = false;
 			const result = await state.dbConnection.executeRaw(sql, params);
 			if (result.error !== undefined) {
 				return {
-					output: `❌ Insert failed at row ${totalInserted + 1}: ${result.error}`,
+					output: `❌ Insert failed in the batch that starts at row ${i + 1}: ${result.error}`,
 					success: false,
 					dbSuccess,
 					error: result.error,
 				};
 			}
 			dbSuccess = true;
-			totalInserted += batch.length;
+			totalInserted += result.rowCount;
 		}
 
 		const formatInfo = `separator: '${csvData.format.separator === '\t' ? '\\t' : csvData.format.separator}', header: ${csvData.format.hasHeader ? 'yes' : 'no'}`;
@@ -576,9 +668,7 @@ async function handleDump(
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const dumpParts = arg.split(/\s+/);
-	const dumpTableName = dumpParts[0];
-	const dumpFilePath = dumpParts.slice(1).join(' ');
+	const [dumpTableName, dumpFilePath] = splitFirstWord(arg);
 
 	if (!dumpTableName || !dumpFilePath) {
 		return { output: '❌ Usage: .dump <table> <file.csv>' };
@@ -613,32 +703,41 @@ async function handleDump(
 	}
 
 	const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
-	let dbSuccess = false;
+	let dbSuccess: boolean | undefined;
+	let directory: string | undefined;
 	try {
-		const result = await state.dbConnection.executeRaw(
-			`SELECT * FROM ${schemaPrefix}"${dumpTableName}"`,
+		// The rows go through a temporary file, so that an earlier file stays as it
+		// was when PostgreSQL refuses the dump.
+		directory = await mkdtemp(join(tmpdir(), 'dbsp-dump-'));
+		const temporaryPath = join(directory, 'rows.csv');
+		const file = await open(temporaryPath, 'w');
+		let fileError: unknown;
+		let rowCount: number;
+		try {
+			dbSuccess = false;
+			rowCount = await state.dbConnection.copyTo(
+				`COPY (SELECT * FROM ${schemaPrefix}"${dumpTableName}") TO STDOUT (FORMAT csv, HEADER, ENCODING 'UTF8')`,
+				async (chunk) => {
+					if (fileError !== undefined) return;
+					try {
+						await file.appendFile(chunk);
+					} catch (err) {
+						fileError = err;
+					}
+				},
+			);
+			dbSuccess = true;
+		} finally {
+			await file.close();
+		}
+		if (fileError !== undefined) throw fileError;
+		await pipeline(
+			createReadStream(temporaryPath),
+			createWriteStream(resolvedDumpPath),
 		);
 
-		if (result.error !== undefined) {
-			return {
-				output: `❌ Query failed: ${result.error}`,
-				success: false,
-				dbSuccess,
-				error: result.error,
-			};
-		}
-		dbSuccess = true;
-
-		const columns =
-			result.columns.length > 0
-				? result.columns
-				: dumpTable.columns.map((c) => c.name);
-
-		const csv = formatCsv(result.rows, columns);
-		writeFileSync(resolvedDumpPath, `${csv}\n`, 'utf-8');
-
 		return {
-			output: `✅ Dumped ${result.rows.length} rows from ${dumpTableName} to ${dumpFilePath}`,
+			output: `✅ Dumped ${rowCount} rows from ${dumpTableName} to ${dumpFilePath}`,
 			success: true,
 			dbSuccess,
 		};
@@ -647,9 +746,11 @@ async function handleDump(
 		return {
 			output: `❌ Dump failed: ${message}`,
 			success: false,
-			dbSuccess,
+			...(dbSuccess !== undefined && { dbSuccess }),
 			error: message,
 		};
+	} finally {
+		if (directory) await rm(directory, { recursive: true, force: true });
 	}
 }
 
@@ -697,10 +798,10 @@ export async function processDotCommand(
 	schema: LoadedSchema,
 	state: BatchState,
 ): Promise<DotCommandResult> {
-	const parts = input.split(/\s+/);
-	const command = (parts[0] ?? '').toLowerCase();
+	const [name, rest] = splitFirstWord(input);
+	const command = name.toLowerCase();
 	// [SEC-M2] Strip NUL bytes from arg before any use
-	const arg = parts.slice(1).join(' ').trim().replace(/\0/g, '');
+	const arg = rest.replace(/\0/g, '');
 
 	const handler = DOT_COMMAND_HANDLERS.get(command);
 	if (!handler) {

@@ -35,6 +35,62 @@ beforeEach(() => {
 });
 
 describe('createDbConnection', () => {
+	describe('copyTo', () => {
+		// PostgreSQL ends the output of COPY, then confirms the command.
+		const answer = (confirm: (output) => void) => {
+			let output: unknown;
+			mockClientQuery.mockImplementation(async () => confirm(output));
+			mockClientQuery.mockImplementationOnce((copy) => {
+				output = copy;
+				output.push('id\n1\n');
+				output.push(null);
+				return output;
+			});
+		};
+
+		it('returns the number of rows that PostgreSQL confirms after the output', async () => {
+			answer((output) => output.handleCommandComplete({ text: 'COPY 1' }));
+			const connection = await createDbConnection('postgres://localhost/db');
+			const chunks: string[] = [];
+
+			const rowCount = await connection.copyTo(
+				'COPY t TO STDOUT',
+				async (c) => {
+					chunks.push(String(c));
+				},
+			);
+
+			expect(rowCount).toBe(1);
+			expect(chunks).toEqual(['id\n1\n']);
+			expect(mockRelease).toHaveBeenCalledTimes(1);
+		});
+
+		it('fails when PostgreSQL refuses the command after the output', async () => {
+			answer((output) => {
+				output.emit('error', new Error('duplicate key value'));
+			});
+			const connection = await createDbConnection('postgres://localhost/db');
+
+			await expect(
+				connection.copyTo('COPY t TO STDOUT', async () => {}),
+			).rejects.toThrow('duplicate key value');
+			expect(mockRelease).toHaveBeenCalledTimes(1);
+		});
+
+		it('fails when the connection is lost before the confirmation', async () => {
+			answer((output) => {
+				const lost = new Error('Connection terminated unexpectedly');
+				output.emit('error', lost);
+				throw lost;
+			});
+			const connection = await createDbConnection('postgres://localhost/db');
+
+			await expect(
+				connection.copyTo('COPY t TO STDOUT', async () => {}),
+			).rejects.toThrow('Connection terminated unexpectedly');
+		});
+	});
+
 	describe('validation', () => {
 		it('rejects non-postgres URL', async () => {
 			await expect(createDbConnection('mysql://localhost/db')).rejects.toThrow(

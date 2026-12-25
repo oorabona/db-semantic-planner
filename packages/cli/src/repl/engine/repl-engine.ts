@@ -15,6 +15,11 @@ import {
 	TABLE_OPTIONS,
 } from '../../config.js';
 import {
+	dropLeadingComments,
+	NO_LINE,
+	unfinishedStatementError,
+} from '../batch-internals.js';
+import {
 	CompletionProvider,
 	enhanceErrorWithSuggestion,
 } from '../completion.js';
@@ -48,24 +53,6 @@ const DIALECT_STRATEGIES: Record<string, readonly string[]> = {
 	mssql: ['auto', 'join', 'cte'],
 	duckdb: ['auto', 'join', 'cte', 'json_agg'],
 };
-
-/**
- * Check if the last character of the input is inside a single-quoted string literal.
- * NQL uses SQL-style single quotes; escaped quotes are '' (doubled).
- */
-export function isInsideStringLiteral(input: string): boolean {
-	let inString = false;
-	for (let i = 0; i < input.length - 1; i++) {
-		if (input[i] === "'") {
-			if (inString && i + 1 < input.length - 1 && input[i + 1] === "'") {
-				i++; // skip escaped quote ''
-			} else {
-				inString = !inString;
-			}
-		}
-	}
-	return inString;
-}
 
 type TableConfigKey = keyof typeof TABLE_OPTIONS;
 
@@ -123,7 +110,6 @@ export class ReplEngine {
 	private dbConnection: DbConnection | null = null;
 	private completionProvider: CompletionProvider;
 	private databaseUrl: string | undefined;
-	private continuationBuffer = '';
 	private readonly engineDotHandlers: Map<string, (arg: string) => void>;
 
 	constructor(config: EngineConfig) {
@@ -236,36 +222,26 @@ export class ReplEngine {
 	 * Handles dot commands, raw SQL, and NQL queries.
 	 */
 	async submit(input: string): Promise<void> {
-		const trimmed = input.trim();
+		const statement = dropLeadingComments(input);
+		if (!statement) return;
 
-		// Blank line or comment — flush continuation buffer (separator) and skip
-		if (!trimmed || trimmed.startsWith('#')) {
-			this.continuationBuffer = '';
+		if (statement.endsWith('\\')) {
+			this.emit({
+				type: 'error',
+				message: unfinishedStatementError(NO_LINE),
+			});
 			return;
 		}
-
-		// Backslash continuation: accumulate and wait for next line
-		if (trimmed.endsWith('\\')) {
-			this.continuationBuffer +=
-				(this.continuationBuffer ? '\n' : '') + trimmed.slice(0, -1);
-			return;
-		}
-
-		// Merge continuation buffer with current line
-		const merged = this.continuationBuffer
-			? `${this.continuationBuffer}\n${trimmed}`
-			: trimmed;
-		this.continuationBuffer = '';
 
 		// --- Dot commands ---
-		if (merged.startsWith('.')) {
-			await this.processDotCommand(merged);
+		if (statement.startsWith('.')) {
+			await this.processDotCommand(statement);
 			return;
 		}
 
 		// --- Query execution ---
 		const { content, isRawSql, escaped } = parseInputMode(
-			merged,
+			statement,
 			this.state.mode,
 		);
 
@@ -285,6 +261,11 @@ export class ReplEngine {
 		} else {
 			await this.handleNql(content);
 		}
+	}
+
+	/** Whether closing now could lose writes that no COMMIT has kept. */
+	async mayHoldUncommittedWrites(): Promise<boolean> {
+		return (await this.dbConnection?.mayHoldUncommittedWrites()) ?? false;
 	}
 
 	/** Cleanup resources. */
@@ -694,10 +675,10 @@ export class ReplEngine {
 
 		try {
 			const trimmed = content.trim();
-			// A terminal bang must be outside NQL strings and comments.
+			// The lexer reads a bang inside a string or a comment as part of it, and
+			// reports one outside of them, because NQL has no such token.
 			const hasBangSuffix =
 				trimmed.endsWith('!') &&
-				!isInsideStringLiteral(trimmed) &&
 				NqlLexer.tokenize(trimmed).errors.some(
 					({ offset }) => offset === trimmed.length - 1,
 				);

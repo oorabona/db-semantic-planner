@@ -418,7 +418,7 @@ describe('Database execution assertions in a connected batch', () => {
 		).toEqual([{ id: 10 }, { id: 20 }]);
 	});
 
-	it('records database outcomes for .load (#1405)', async () => {
+	it('records database outcomes for .load --detect (#1405)', async () => {
 		const input = fixtureFile('one.csv', 'id,name,email\n30,loaded,loaded\n');
 		const firstChunk = Array.from(
 			{ length: 100 },
@@ -443,14 +443,14 @@ describe('Database execution assertions in a connected batch', () => {
 		const directory = resolve(fixtureDir!, 'directory');
 		mkdirSync(directory);
 		const { results, assertions } = await submit([
-			[`.load users ${input}`, 'db.success: true'],
-			[`.load users ${partial}`, 'db.success: false'],
-			[`.load users ${empty}`, 'db.success: true'],
+			[`.load --detect users ${input}`, 'db.success: true'],
+			[`.load --detect users ${partial}`, 'db.success: false'],
+			[`.load --detect users ${empty}`, 'db.success: true'],
 			[
-				`.load users ${resolve(fixtureDir!, 'missing.csv')}`,
+				`.load --detect users ${resolve(fixtureDir!, 'missing.csv')}`,
 				'db.success: false',
 			],
-			[`.load users ${directory}`, 'db.success: false'],
+			[`.load --detect users ${directory}`, 'db.success: false'],
 		]);
 
 		expect
@@ -462,7 +462,9 @@ describe('Database execution assertions in a connected batch', () => {
 				[false, undefined],
 				[false, undefined],
 			]);
-		expect(results[1]?.error).toContain('Insert failed at row 101');
+		expect(results[1]?.error).toContain(
+			'Insert failed in the batch that starts at row 101: ',
+		);
 		expect(assertions.map(({ passed }) => passed)).toEqual([
 			true,
 			true,

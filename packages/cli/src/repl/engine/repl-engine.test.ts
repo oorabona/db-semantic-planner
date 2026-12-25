@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { executeBatch } from '../batch.js';
 import { createDbConnection, type DbConnection } from '../db-connection.js';
 import type { EngineEvent } from './engine-types.js';
-import { isInsideStringLiteral, ReplEngine } from './repl-engine.js';
+import { ReplEngine } from './repl-engine.js';
 
 vi.mock('../db-connection.js', async (importOriginal) => ({
 	...(await importOriginal<typeof import('../db-connection.js')>()),
@@ -74,6 +74,8 @@ describe('ReplEngine', () => {
 				rowCount: 1,
 				executionTimeMs: 1,
 			}),
+			copyTo: vi.fn().mockResolvedValue(0),
+			copyFrom: vi.fn().mockResolvedValue(0),
 			ping: vi.fn().mockResolvedValue(true),
 			close: vi.fn().mockResolvedValue(undefined),
 			getPool: vi.fn(),
@@ -81,6 +83,7 @@ describe('ReplEngine', () => {
 			commitTransaction: vi.fn(),
 			rollbackTransaction: vi.fn(),
 			inTransaction: false,
+			mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 		});
 		const batch = await executeBatch({
 			schema: {
@@ -108,8 +111,11 @@ describe('ReplEngine', () => {
 			.mockRejectedValue(new Error('pool exhausted'));
 		vi.mocked(createDbConnection).mockResolvedValueOnce({
 			executeRaw: vi.fn(),
+			copyTo: vi.fn().mockResolvedValue(0),
+			copyFrom: vi.fn().mockResolvedValue(0),
 			ping: vi.fn().mockResolvedValue(true),
 			close: vi.fn().mockResolvedValue(undefined),
+			mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 			getPool: vi.fn(),
 			beginTransaction,
 			commitTransaction: vi.fn(),
@@ -168,8 +174,11 @@ describe('ReplEngine', () => {
 			});
 			vi.mocked(createDbConnection).mockResolvedValue({
 				executeRaw,
+				copyTo: vi.fn().mockResolvedValue(0),
+				copyFrom: vi.fn().mockResolvedValue(0),
 				ping: vi.fn().mockResolvedValue(true),
 				close: vi.fn().mockResolvedValue(undefined),
+				mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 				getPool: vi.fn(),
 				beginTransaction: vi.fn(),
 				commitTransaction: vi.fn(),
@@ -838,52 +847,6 @@ describe('ReplEngine', () => {
 				}
 			}
 		}
-	});
-});
-
-describe('isInsideStringLiteral', () => {
-	it('should return false for bang outside string', () => {
-		expect(isInsideStringLiteral("insert into users set name = 'John'!")).toBe(
-			false,
-		);
-	});
-
-	it('should return true for bang inside string literal', () => {
-		expect(isInsideStringLiteral("insert into users set name = 'John!'")).toBe(
-			true,
-		);
-	});
-
-	it('should return false for bang after closed string with bang inside', () => {
-		expect(isInsideStringLiteral("insert into users set name = 'John!'!")).toBe(
-			false,
-		);
-	});
-
-	it('should return false for no string literals', () => {
-		expect(isInsideStringLiteral('update users set active = true!')).toBe(
-			false,
-		);
-	});
-
-	it('should handle escaped quotes (doubled single quotes)', () => {
-		expect(
-			isInsideStringLiteral("insert into users set name = 'O''Brien'!"),
-		).toBe(false);
-	});
-
-	it('should return true when bang is inside string with escaped quotes', () => {
-		expect(
-			isInsideStringLiteral("insert into users set name = 'O''Brien!'"),
-		).toBe(true);
-	});
-
-	it('should handle multiple string literals', () => {
-		expect(
-			isInsideStringLiteral(
-				"insert into users set name = 'Alice', email = 'alice@test.com'!",
-			),
-		).toBe(false);
 	});
 });
 

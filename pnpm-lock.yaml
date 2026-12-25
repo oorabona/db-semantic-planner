@@ -93,6 +93,9 @@ catalogs:
     '@types/pg':
       specifier: ^8.20.0
       version: 8.23.1
+    '@types/pg-copy-streams':
+      specifier: ^1.2.5
+      version: 1.2.5
     '@types/react':
       specifier: ^19.2.17
       version: 19.2.18
@@ -150,6 +153,9 @@ catalogs:
     pg:
       specifier: ^8.21.0
       version: 8.23.0
+    pg-copy-streams:
+      specifier: ^7.0.0
+      version: 7.0.0
     pgsql-deparser:
       specifier: 18.3.6
       version: 18.3.6
@@ -373,6 +379,9 @@ importers:
       pg:
         specifier: 'catalog:'
         version: 8.23.0
+      pg-copy-streams:
+        specifier: 'catalog:'
+        version: 7.0.0
       react:
         specifier: 'catalog:'
         version: 19.2.8
@@ -380,6 +389,9 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 26.4.1
+      '@types/pg-copy-streams':
+        specifier: 'catalog:'
+        version: 1.2.5
       '@types/react':
         specifier: 'catalog:'
         version: 19.2.18
@@ -3108,6 +3120,9 @@ packages:
   '@types/node@26.4.1':
     resolution: {integrity: sha512-k97ENvZWtvA6yqz5/FS6a7duDgOPEeOQOc2iKS/nY6mX6qJUKtLnWzQS+Xj6tXweyj6ZcTAK2Qecetnvi9nCLA==}
 
+  '@types/pg-copy-streams@1.2.5':
+    resolution: {integrity: sha512-7D6/GYW2uHIaVU6S/5omI+6RZnwlZBpLQDZAH83xX1rjxAOK0f6/deKyyUTewxqts145VIGn6XWYz1YGf50G5g==}
+
   '@types/pg@8.23.1':
     resolution: {integrity: sha512-fKVHpikPdg4GKks3JuLEhvwSyvwzF23hnabPy6DD8ljVbC7+6J5dQzdv4arV6jqq57djnMgs1HKBxX4P8aBI3A==}
 
@@ -5072,6 +5087,9 @@ packages:
 
   pg-connection-string@2.14.0:
     resolution: {integrity: sha512-XwWDGcLRGCXAR8F/AM5bG7Q+A3Wm2s6QeEjlOKZLlH3UYcguiqCWKyWXVag5TLTIjR7oOJUY8kcADaZgWPyLeg==}
+
+  pg-copy-streams@7.0.0:
+    resolution: {integrity: sha512-zBvnY6wtaBRE2ae2xXWOOGMaNVPkXh1vhypAkNSKgMdciJeTyIQAHZaEeRAxUjs/p1El5jgzYmwG5u871Zj3dQ==}
 
   pg-int8@1.0.1:
     resolution: {integrity: sha512-WCtabS6t3c8SkpDBUlb1kjOs7l66xsGdKpIPZsg4wR+B3+u9UAum2odSsF9tnvxg80h4ZxLWMy4pRjOsFIqQpw==}
@@ -8436,6 +8454,11 @@ snapshots:
     dependencies:
       undici-types: 8.3.0
 
+  '@types/pg-copy-streams@1.2.5':
+    dependencies:
+      '@types/node': 26.4.1
+      '@types/pg': 8.23.1
+
   '@types/pg@8.23.1':
     dependencies:
       '@types/node': 26.4.1
@@ -10590,6 +10613,8 @@ snapshots:
     optional: true
 
   pg-connection-string@2.14.0: {}
+
+  pg-copy-streams@7.0.0: {}
 
   pg-int8@1.0.1: {}
 

@@ -8,7 +8,7 @@
  * and NQL query compilation with plan structure.
  *
  * This file exclusively covers:
- * - Backslash continuation (multiline) buffer
+ * - Statement text: comments before it, a trailing backslash
  * - init() connection success & failure
  * - destroy() with active connection
  * - Accessor methods (getCompletionProvider, getSchema, getSchemaPath, getDatabaseName)
@@ -24,12 +24,11 @@
  * - NQL explainMode (EXPLAIN prefix)
  * - NQL execution path
  * - NQL error handling (enhanceErrorWithSuggestion)
- * - isInsideStringLiteral edge cases (empty, single char)
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from './engine-types.js';
-import { isInsideStringLiteral, ReplEngine } from './repl-engine.js';
+import { ReplEngine } from './repl-engine.js';
 
 // ---------------------------------------------------------------------------
 // Mocks — vi.mock factories are hoisted, so they cannot reference top-level vars.
@@ -50,8 +49,11 @@ const {
 			rowCount: 1,
 			executionTimeMs: 5,
 		}),
+		copyTo: vi.fn().mockResolvedValue(0),
+		copyFrom: vi.fn().mockResolvedValue(0),
 		ping: vi.fn().mockResolvedValue(true),
 		close: vi.fn().mockResolvedValue(undefined),
+		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 		getPool: vi.fn(),
 		beginTransaction: vi.fn().mockImplementation(async () => {
 			conn.inTransaction = true;
@@ -229,74 +231,54 @@ describe('ReplEngine — coverage', () => {
 	});
 
 	// =========================================================================
-	// Backslash continuation (multiline input buffer)
+	// Statement text
 	// =========================================================================
 
-	describe('backslash continuation', () => {
-		it('accumulates lines ending with backslash', async () => {
-			const engine = createEngine();
-			const events = collectEvents(engine);
-
-			// First line with continuation — should NOT produce output yet
-			await engine.submit('users \\');
-			expect(events).toHaveLength(0);
-
-			// Second line without backslash — should merge and process
-			await engine.submit('where id = 1');
-			expect(events.length).toBeGreaterThan(0);
-			expect(findEvent(events, 'query-result')).toBeDefined();
+	it('leaves the transaction when PostgreSQL refuses the commit', async () => {
+		const engine = createEngine({ databaseUrl: 'postgres://localhost/test' });
+		await engine.init();
+		await engine.submit('.begin');
+		expect(engine.getState().inTransaction).toBe(true);
+		mockConnection.commitTransaction.mockImplementationOnce(async () => {
+			mockConnection.inTransaction = false;
+			throw new Error('duplicate key value');
 		});
 
-		it('accumulates multiple continuation lines', async () => {
+		await engine.submit('.commit');
+
+		expect(engine.getState().inTransaction).toBe(false);
+	});
+
+	describe('statement text', () => {
+		it('refuses a statement that ends with a backslash', async () => {
 			const engine = createEngine();
 			const events = collectEvents(engine);
 
 			await engine.submit('users \\');
-			expect(events).toHaveLength(0);
 
-			await engine.submit('where \\');
-			expect(events).toHaveLength(0);
-
-			await engine.submit('id = 1');
-			expect(events.length).toBeGreaterThan(0);
+			expect(events).toEqual([
+				{
+					type: 'error',
+					message:
+						'Unfinished statement: its last line ends with "\\", then a blank line or the end of the text follows.',
+				},
+			]);
 		});
 
-		it('flushes continuation buffer on empty line', async () => {
+		it('ignores a submission without a statement', async () => {
 			const engine = createEngine();
 			const events = collectEvents(engine);
 
-			await engine.submit('users \\');
-			expect(events).toHaveLength(0);
-
-			// Empty line flushes the buffer
 			await engine.submit('');
-			expect(events).toHaveLength(0);
+			await engine.submit('# note\n\n# another');
 
-			// Next input should NOT merge with the flushed buffer
-			await engine.submit('users');
-			const qr = findEvent(events, 'query-result');
-			expect(qr).toBeDefined();
+			expect(events).toEqual([]);
 		});
 
-		it('flushes continuation buffer on comment line', async () => {
+		it('runs the statement that follows a comment', async () => {
 			const engine = createEngine();
-			const events = collectEvents(engine);
 
-			await engine.submit('users \\');
-			await engine.submit('# comment resets');
-			expect(events).toHaveLength(0);
-
-			// This should process independently
-			await engine.submit('users');
-			expect(findEvent(events, 'query-result')).toBeDefined();
-		});
-
-		it('continuation works with dot commands', async () => {
-			const engine = createEngine();
-			const events = collectEvents(engine);
-
-			await engine.submit('.strategy \\');
-			await engine.submit('cte');
+			await engine.submit('# note\n.strategy cte');
 
 			expect(engine.getState().includeStrategy).toBe('cte');
 		});
@@ -876,14 +858,14 @@ describe('ReplEngine — coverage', () => {
 
 	describe('delegated dot-command error output', () => {
 		it('emits error event when dot command result has error field', async () => {
-			// .dump on a connected engine with executeRaw throwing triggers the
+			// .dump on a connected engine with copyTo throwing triggers the
 			// catch block in processDotCommand which sets error on the result
 			const engine = createEngine({
 				databaseUrl: 'postgres://localhost/test',
 			});
 			await engine.init();
 
-			mockConnection.executeRaw.mockRejectedValueOnce(
+			mockConnection.copyTo.mockRejectedValueOnce(
 				new Error('relation does not exist'),
 			);
 
@@ -1195,7 +1177,7 @@ describe('ReplEngine — coverage', () => {
 		});
 
 		it('CC-4 regression: mutation ending with quoted value + ! is NOT dry-run', async () => {
-			// Regression for isInsideStringLiteral off-by-one: a closing quote at
+			// Regression: a closing quote at
 			// length-2 (penultimate char, right before '!') must correctly end the string
 			// so hasBangSuffix=true and the mutation is executed, not silently dropped.
 			const engine = createEngine({ databaseUrl: 'postgres://localhost/test' });
@@ -1224,8 +1206,6 @@ describe('ReplEngine — coverage', () => {
 			await engine.submit("users | update set status = 'active'!");
 
 			// The mutation must execute — not be treated as dry-run.
-			// If isInsideStringLiteral had an off-by-one, hasBangSuffix would be false
-			// → isDryRun=true → executeRaw would NOT be called.
 			expect(mockConnection.executeRaw).toHaveBeenCalled();
 			const qr = findEvent(events, 'query-result');
 			expect(qr).toBeDefined();
@@ -1405,66 +1385,6 @@ describe('ReplEngine — coverage', () => {
 				expect(qr.result.plan?.strategy).toBe('NQL v2');
 			}
 		});
-	});
-});
-
-// ---------------------------------------------------------------------------
-// isInsideStringLiteral — edge cases
-// ---------------------------------------------------------------------------
-
-describe('isInsideStringLiteral — edge cases', () => {
-	it('returns false for empty string', () => {
-		expect(isInsideStringLiteral('')).toBe(false);
-	});
-
-	it('returns false for single character (not a quote)', () => {
-		expect(isInsideStringLiteral('a')).toBe(false);
-	});
-
-	it('returns false for single quote alone', () => {
-		expect(isInsideStringLiteral("'")).toBe(false);
-	});
-
-	it('returns true for open string with content', () => {
-		expect(isInsideStringLiteral("'abc")).toBe(true);
-	});
-
-	it('returns true for string where last char is closing quote', () => {
-		// The function checks if the position of the last char is inside a string.
-		// For "'abc'", the last char IS the closing quote — the loop only processes
-		// up to length-2, so the closing quote is never toggled. Result: true.
-		expect(isInsideStringLiteral("'abc'")).toBe(true);
-	});
-
-	it('returns true for two single quotes (empty string literal)', () => {
-		// "''" has length 2. Loop processes only index 0: opens string (inString=true).
-		// Index 1 (the second quote, the "last char") is never processed.
-		expect(isInsideStringLiteral("''")).toBe(true);
-	});
-
-	it('handles consecutive escaped quotes inside string', () => {
-		// 'a''b' — the '' is an escaped quote, string is closed by final '
-		expect(isInsideStringLiteral("'a''b'x")).toBe(false);
-	});
-
-	it('returns true when last char is inside deeply nested escaped quotes', () => {
-		// 'a''b — opens with ', escaped '' keeps us in string, b is still inside
-		expect(isInsideStringLiteral("'a''b")).toBe(true);
-	});
-
-	// CC-4 regression: mutations ending with 'val'! must NOT be treated as dry-run.
-	// The closing quote is at length-2 (penultimate char); loop must correctly toggle
-	// inString to false before returning, so hasBangSuffix=true in handleNql.
-	it("CC-4 regression: 'val'! returns false (closing quote at length-2)", () => {
-		// Minimal: 'v'! — the closing ' is the penultimate char, ! is at length-1.
-		expect(isInsideStringLiteral("'v'!")).toBe(false);
-	});
-
-	it('CC-4 regression: NQL update with quoted value followed by ! is not inside string', () => {
-		// Full NQL mutation input as passed to isInsideStringLiteral
-		expect(isInsideStringLiteral("users | update set status = 'active'!")).toBe(
-			false,
-		);
 	});
 });
 

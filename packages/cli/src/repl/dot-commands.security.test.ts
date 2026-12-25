@@ -60,8 +60,11 @@ function createMockDbConnection(
 			rowCount: 0,
 			executionTimeMs: 1,
 		}),
+		copyTo: vi.fn().mockResolvedValue(0),
+		copyFrom: vi.fn().mockResolvedValue(0),
 		ping: vi.fn().mockResolvedValue(true),
 		close: vi.fn().mockResolvedValue(undefined),
+		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 		getPool: vi.fn() as unknown as DbConnection['getPool'],
 		beginTransaction: vi.fn().mockResolvedValue(undefined),
 		commitTransaction: vi.fn().mockResolvedValue(undefined),
@@ -250,7 +253,23 @@ describe('[SEC-S2] .dump table name validation', () => {
 	});
 });
 
-describe('[SEC-S2] CSV column name validation in .load', () => {
+describe('[SEC-S2] CSV column names in .load', () => {
+	it('quotes a column name that holds a quote', async () => {
+		const db = createMockDbConnection();
+		const csvFile = join(tmpDir, 'quoted-header.csv');
+		writeFileSync(csvFile, 'id,"x"") FROM STDIN; --"\n1,foo\n');
+
+		await processDotCommand(
+			`.load users ${csvFile}`,
+			mockSchema,
+			createState({ dbConnection: db }),
+		);
+		expect(db.copyFrom).toHaveBeenCalledWith(
+			'COPY "users" ("id", "x"") FROM STDIN; --") FROM STDIN (FORMAT csv, HEADER, ENCODING \'UTF8\')',
+			csvFile,
+		);
+	});
+
 	it('rejects CSV with injected column header', async () => {
 		const db = createMockDbConnection();
 		const csvFile = join(tmpDir, 'evil-headers.csv');
@@ -258,7 +277,7 @@ describe('[SEC-S2] CSV column name validation in .load', () => {
 		writeFileSync(csvFile, '"id","name"); DROP TABLE users; --\n1,foo\n');
 
 		const result = await processDotCommand(
-			`.load evil_table ${csvFile}`,
+			`.load --detect evil_table ${csvFile}`,
 			mockSchema,
 			createState({ dbConnection: db }),
 		);
