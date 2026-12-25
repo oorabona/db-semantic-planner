@@ -22,11 +22,7 @@ import type {
 	WhereOrIntent,
 } from '@dbsp/types';
 import { isParamIntent } from '@dbsp/types';
-import {
-	getNqlBindingRefName,
-	isNqlBindingRef,
-	mutationSources,
-} from '@dbsp/types/internal';
+import { getNqlBindingRefName, isNqlBindingRef } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlDelete,
@@ -69,7 +65,8 @@ export function compileMutationPipeline(
 	bindings?: Map<string, QueryIntent>,
 	lexical?: {
 		readonly mutationBindings: ReadonlyMap<string, MutationIntent>;
-		readonly references: Set<string>;
+		readonly references: ReadonlySet<string>;
+		readonly relationReads: (mutation: MutationIntent) => readonly string[];
 		readonly dependencies: ReadonlyMap<string, readonly string[]>;
 	},
 ): { mutation: MutationIntent; returning?: readonly string[] } {
@@ -78,12 +75,6 @@ export function compileMutationPipeline(
 	let mutation = compileMutation(pipeline.mutation, ctx, fns, bindings);
 	if (mutation.type === 'insert_from' || mutation.type === 'upsert_from') {
 		const source = mutation.source;
-		if (bindings?.size && lexical !== undefined) {
-			for (const name of mutationSources(mutation, (table, path) =>
-				ctx.validator?.followedRelations(table, path),
-			))
-				if (bindings.has(name)) lexical.references.add(name);
-		}
 		const sourceKind = lexical?.mutationBindings.has(source)
 			? 'write-binding'
 			: bindings?.has(source)
@@ -92,9 +83,12 @@ export function compileMutationPipeline(
 		const canInlineRead =
 			sourceKind === 'read-binding' &&
 			(lexical?.dependencies.get(source)?.length ?? 0) === 0;
-		const roots = [...(lexical?.references ?? [])].filter(
-			(name) => name !== source || !canInlineRead,
-		);
+		const roots = [
+			...new Set([
+				...(lexical?.references ?? []),
+				...(lexical?.relationReads(mutation) ?? []),
+			]),
+		].filter((name) => name !== source || !canInlineRead);
 		const reads: Record<string, readonly string[]> = Object.create(null);
 		const reachable = new Set(roots);
 		for (const name of reachable) {

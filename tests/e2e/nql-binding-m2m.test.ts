@@ -1,4 +1,4 @@
-import { createOrm } from '@dbsp/core';
+import { createOrm, nqlRaw } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	blogExtendedModel,
@@ -95,4 +95,45 @@ bt
 			{ id: 8, tagNames: [] },
 		]);
 	});
+
+	it.each([
+		[
+			'narrowed',
+			[],
+			'postTags | where tagId = 3 | select postId, tagId | bind postTags',
+			['Tutorial'],
+		],
+		[
+			'captured before a write',
+			['delete from postTags where postId = 1 | select tagId | bind gone'],
+			'postTags | select postId, tagId | bind postTags',
+			['Beginner', 'Tutorial', 'TypeScript'],
+		],
+	])(
+		'reads the middle table from a named query, %s (#2012)',
+		async (_, write, links, tagNames) => {
+			const orm = createOrm({
+				model: blogExtendedModel,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const undo = new Error('undo');
+			let rows: unknown;
+			await orm
+				.transaction(async (trx) => {
+					rows = await trx.nql`${nqlRaw(
+						[
+							'posts | where id = 1 | select id | bind p',
+							links,
+							...write,
+							'p | select id, tags.name as tagNames',
+						].join('\n'),
+					)}`.all();
+					throw undo;
+				})
+				.catch((error: unknown) => {
+					if (error !== undo) throw error;
+				});
+			expect(rows).toEqual([{ id: 1, tagNames }]);
+		},
+	);
 });

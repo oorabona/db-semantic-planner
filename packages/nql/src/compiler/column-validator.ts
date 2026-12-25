@@ -5,6 +5,7 @@
 
 import type {
 	ColumnJsReadType,
+	MutationIntent,
 	NqlBindingColumnTypeInfo,
 	NqlBindingRelationFilterMetadata,
 	NqlBindingVirtualRelation,
@@ -680,6 +681,93 @@ export class ColumnValidator {
 			{ target: virtual.targetTable, through: virtual.through },
 			...path.relations,
 		];
+	}
+
+	/**
+	 * The tables whose rows a write can change: its own, those that the actions
+	 * of declared foreign keys reach, and partitions. Undefined when the schema
+	 * does not list its tables.
+	 */
+	tablesChangedBy(mutation: MutationIntent): ReadonlySet<string> | undefined {
+		const { tables } = this.schema;
+		if (tables === undefined) return undefined;
+		const changed = new Set<string>();
+		const visited = new Set<string>();
+		// `columns` are those an update changes; undefined when rows are deleted.
+		const visit = (table: string, columns?: readonly string[]): void => {
+			const key = JSON.stringify([table, columns]);
+			if (visited.has(key)) return;
+			visited.add(key);
+			changed.add(table);
+			for (const [name, { foreignKeys }] of tables)
+				for (const { references, onDelete, onUpdate, ...own } of foreignKeys) {
+					if (references.table !== table) continue;
+					const action =
+						columns === undefined
+							? onDelete
+							: references.columns.some((column) =>
+										columns.some((written) =>
+											ColumnValidator.columnsMatch(written, column),
+										),
+									)
+								? onUpdate
+								: undefined;
+					if (action === 'CASCADE')
+						visit(name, columns === undefined ? undefined : own.columns);
+					else if (action === 'SET NULL' || action === 'SET DEFAULT')
+						visit(
+							name,
+							(columns === undefined && own.onDeleteColumns) || own.columns,
+						);
+				}
+		};
+		visit(mutation.table, this.updatedColumns(mutation));
+		// A partition and the tables above it share rows.
+		const partitions = [...tables].flatMap(([name, { catalog }]) =>
+			catalog && (catalog.partitioned || catalog.ancestors.length > 0)
+				? [name]
+				: [],
+		);
+		if (partitions.some((name) => changed.has(name)))
+			for (const name of partitions) changed.add(name);
+		return changed;
+	}
+
+	/** The columns that a write changes in existing rows; undefined for a delete. */
+	private updatedColumns(
+		mutation: MutationIntent,
+	): readonly string[] | undefined {
+		switch (mutation.type) {
+			case 'delete':
+				return undefined;
+			case 'insert':
+			case 'insert_from':
+			case 'insert_select':
+				return [];
+			case 'update':
+				return Object.keys(mutation.set);
+			case 'upsert': {
+				const { action, onConflict } = mutation;
+				if (action.type === 'doNothing') return [];
+				const conflict = 'columns' in onConflict ? onConflict.columns : [];
+				return Object.keys(action.set ?? {}).filter(
+					(column) => !conflict.includes(column),
+				);
+			}
+			default: {
+				const all = this.schema
+					.getTable(mutation.table)
+					?.columns.map(({ name }) => name);
+				const conflict =
+					mutation.type === 'upsert_from' ? mutation.conflictColumns : [];
+				return (all ?? []).filter(
+					(name) =>
+						!conflict.some((column) =>
+							ColumnValidator.columnsMatch(column, name),
+						),
+				);
+			}
+		}
 	}
 
 	/** The table a relation path ends at; `written` is the caller's construct. */

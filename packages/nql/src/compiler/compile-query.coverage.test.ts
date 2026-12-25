@@ -908,7 +908,11 @@ ${finalStatement}`,
 		it.each([
 			[
 				'no relation reaches it',
-				[users, change, 'posts | where id = 1 | select id'],
+				[
+					users,
+					change,
+					"posts | where id in (1, 2) and title like 'x%' and title is not null | select id",
+				],
 			],
 			[
 				'only a statement before the mutation reads it',
@@ -916,6 +920,15 @@ ${finalStatement}`,
 					users,
 					'posts | where author.id = 1 | select id | bind p',
 					change,
+					'posts | select id',
+				],
+			],
+			[
+				'no statement uses the one that reads it',
+				[
+					users,
+					change,
+					'posts | where author.id = 1 | select id | bind p',
 					'posts | select id',
 				],
 			],
@@ -928,6 +941,21 @@ ${finalStatement}`,
 			],
 		])('captures nothing when %s', (_, statements) => {
 			expect(captured(...statements)).toEqual([]);
+		});
+
+		it('refuses a binding it cannot capture when the schema does not list its tables', () => {
+			const { success, errors } = compile(
+				[
+					'users | select id, name, id * 2 as double | bind users',
+					change,
+					'posts | where author.double = 2 | select id',
+				].join('\n'),
+				schema,
+			);
+			expect(success).toBe(false);
+			expect(errors[0]?.message).toContain(
+				"unsupported snapshot shape (#186): snapshotting currently supports only a direct single-table column projection; binding 'users' has computed-expression column 'double'",
+			);
 		});
 	});
 

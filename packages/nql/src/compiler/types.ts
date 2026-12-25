@@ -10,6 +10,7 @@ import type {
 	NqlBindingRelationFilterMetadata,
 	QueryIntent,
 	SetOperationIntent,
+	TableIR,
 	WhereIntent,
 } from '@dbsp/types';
 import { NQL_INTERNAL_COMPILER_OPTIONS } from '@dbsp/types/internal';
@@ -64,6 +65,11 @@ export interface ColumnValidatorSchema {
 		| undefined;
 	getRelationsFrom(sourceTable: string): readonly ColumnValidatorRelation[];
 	getRelation?(qualifiedName: string): ColumnValidatorRelation | undefined;
+	/** Every table. Without it, what a write changes besides its table is unknown. */
+	readonly tables?: ReadonlyMap<
+		string,
+		Pick<TableIR, 'foreignKeys' | 'catalog'>
+	>;
 }
 
 export interface ColumnValidatorRelation {

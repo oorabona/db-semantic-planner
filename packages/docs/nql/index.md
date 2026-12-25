@@ -2007,13 +2007,16 @@ Constraints to rely on:
 - Later statements may reference only columns projected by the bound query or mutation.
 - Bound mutation rows are materialized for later statements as standard SQL CTEs: runtime rows use `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false UNION ALL VALUES (...)`, while compile-only empty bindings use only the typed `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.
 - Where-less NQL `update` and `delete` fail unless the compiler is explicitly configured with `allowUnfilteredMutations`.
-- A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows. A binding with the name of a table is also referenced by each relation to that table: after `posts | … | bind posts`, `authors | where some(posts, …)` reads the binding, in every clause and in a write.
+- A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows. A binding with the name of a table is also referenced by each relation to that table: after `posts | … | bind posts`, `authors | where some(posts, …)` reads the binding. This holds wherever NQL accepts a relation, in a query or in a write.
+- The rows that a bound mutation returns follow the same rule. After `update posts … | select id, authorId | bind posts`, a relation to `posts` reads the returned rows only. To read the whole table, give the binding a name that no table has.
 
 #### Snapshot semantics across an intervening mutation
 
 When a read-only `| bind` is referenced after a mutation in the same program, NQL materializes it as a pre-mutation snapshot instead of re-evaluating it inline (which would observe the mutation's effects — a read-after-write drift). Snapshotting requires every projected column's type to be statically resolvable, because the captured rows are re-injected as typed SQL values.
 
 Supported shapes: direct physical columns, aliased columns (`select name as n`), transitive chains (a binding built `from` another binding — read or mutation-RETURNING source), and `count(*)` / `count(col)` aggregates. Computed expressions (arithmetic, function calls, CASE) and other aggregates (`sum`, `avg`, `min`, `max`) are rejected at compile time with an `unsupported snapshot shape (#186)` error naming the offending column — move the reference before the mutation, or bind the mutation's RETURNING result instead.
+
+A binding that a statement reaches only through a relation is rejected for its shape only when a mutation between the two can change a table it reads. NQL counts the written table, and the tables that the declared `onDelete` and `onUpdate` actions reach from it. With the model of `introspect()`, a write to a partition counts for the whole table. NQL does not see what a trigger, a view or a mutation hook writes or reads: give such a binding a shape that can be captured.
 
 ```typescript
 const snapshotDb = schema({
@@ -2141,7 +2144,7 @@ WITH active_users AS (SELECT users.id, users.username FROM iam_example.users WHE
 
 *(1 row — the final query reads from the `active_users` binding)*
 
-**A named query that has the name of a table replaces that table** in the statements after it, as `WITH` does in SQL. This holds for a source you write and for a relation that reaches the table: a condition such as `some()`, a `flat` join, a relation in a `select`, and the condition of an `update` or a `delete`. The table that a write changes is always the table itself. Use the rule to narrow a table on purpose:
+**A named query that has the name of a table replaces that table** in the statements after it, as `WITH` does in SQL. The rows returned by a write and named with `bind` do the same. This holds for a source you write and for a relation that reaches the table: a condition such as `some()`, a `flat` join, a relation in a `select`, and the condition of an `update` or a `delete`. The table that a write changes is always the table itself. Use the rule to narrow a table on purpose:
 
 ```text
 employees | where active = true | bind employees

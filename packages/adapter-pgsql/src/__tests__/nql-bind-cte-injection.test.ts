@@ -1,16 +1,25 @@
 import {
 	and,
 	any,
+	caseWhen,
+	cast,
 	createOrm,
+	type ExpressionRef,
 	eq,
+	fn,
 	gt,
 	InvalidOperationError,
 	inSubquery,
 	isNull,
 	literal,
+	manyToMany,
+	namedArg,
+	nqlRaw,
+	op,
 	ref,
 	schema,
 	subquery,
+	unary,
 } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
 import type {
@@ -1276,6 +1285,364 @@ written | select id`,
 					adapter.compile({ ...bundle, mutationBindings, cteQuery }).sql,
 				).toBe(expected);
 		});
+	});
+
+	describe('the statements of a program whose relations read a named query (#2012)', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const db = schema(
+			{
+				authors: { id, name: 'text' },
+				posts: {
+					id,
+					author_id: ref('authors', { as: 'author', inverse: 'posts' }),
+				},
+				tags: { id, name: 'text' },
+				postTags: {
+					postId: ref('posts', { as: 'post', inverse: 'links' }),
+					tagId: ref('tags', { as: 'tag', inverse: 'links' }),
+				},
+				archive: { id, name: 'text' },
+				orgUnits: {
+					id,
+					name: 'text',
+					parentId: ref('orgUnits', {
+						nullable: true,
+						roles: { parent: 'parent', children: 'children' },
+					}),
+				},
+			},
+			undefined,
+			{
+				relations: {
+					posts: {
+						tags: manyToMany('tags', {
+							through: 'postTags',
+							sourceForeignKey: ['postId'],
+							targetForeignKey: ['tagId'],
+							inverse: 'posts',
+						}),
+					},
+				},
+			},
+		);
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({
+				model: db.model,
+				dbCasing: 'snake_case',
+			}),
+		}).withSchema('app');
+		const statements = (...program: string[]) => {
+			const { sql, sequence } = orm.nql`${nqlRaw(program.join('\n'))}`.dump();
+			return sequence?.map((step) => step.sql) ?? [sql];
+		};
+		const authors = 'authors | select id, name | bind authors';
+		const computed =
+			'authors | select id, name, id * 2 as double | bind authors';
+		const reader = "posts | where author.name = 'x' | select id | bind b";
+		const change =
+			"update authors set name = 'q' where id = 2 | select id | bind m";
+		const update = (cte = '') =>
+			`${cte}UPDATE app.authors SET name = $1 WHERE authors.id = $2 RETURNING authors.id AS id`;
+		const inline =
+			'authors AS (SELECT authors.id, authors.name, authors.id * 2 AS double FROM app.authors)';
+		const captured =
+			'authors(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false)';
+		const some = (alias: string, condition: string) =>
+			`EXISTS (SELECT 1 FROM authors AS ${alias} WHERE posts.author_id = ${alias}.id AND ${alias}.${condition})`;
+
+		it('reads the table once for two statements', () => {
+			expect(
+				statements(
+					authors,
+					change,
+					reader,
+					'posts | where some(author, id = 1) and id in (b) | select id',
+				),
+			).toEqual([
+				'SELECT authors.id, authors.name FROM app.authors',
+				update(),
+				`WITH ${captured} SELECT posts.id FROM app.posts WHERE ${some('authors_exists_0', 'name = $1')}`,
+				`WITH ${captured}, b AS (SELECT posts.id FROM app.posts WHERE ${some('authors_exists_0', 'name = $1')}) SELECT posts.id FROM app.posts WHERE ${some('authors_exists_0', 'id = $2')} AND posts.id = ANY (SELECT b_subq_1.id FROM b AS b_subq_1)`,
+			]);
+		});
+
+		it('captures the reader only, when it runs before the write', () => {
+			expect(statements(computed, reader, change, 'b | select id')).toEqual([
+				'SELECT authors.id, authors.name, authors.id * 2 AS double FROM app.authors',
+				`WITH ${inline} SELECT posts.id FROM app.posts WHERE ${some('authors_exists_0', 'name = $1')}`,
+				update(`WITH ${inline} `),
+				`WITH ${inline}, b(id) AS (SELECT NULL::integer AS id WHERE false) SELECT b.id FROM b`,
+			]);
+		});
+
+		it('captures nothing for a reader that no statement uses', () => {
+			expect(statements(computed, change, reader, 'tags | select id')).toEqual([
+				'SELECT authors.id, authors.name, authors.id * 2 AS double FROM app.authors',
+				update(`WITH ${inline} `),
+				`WITH ${inline} SELECT posts.id FROM app.posts WHERE ${some('authors_exists_0', 'name = $1')}`,
+				`WITH ${inline}, b AS (SELECT posts.id FROM app.posts WHERE ${some('authors_exists_0', 'name = $1')}) SELECT tags.id FROM app.tags`,
+			]);
+		});
+
+		it('selects a relation of a query that reads it too, without a write', () => {
+			expect(
+				statements(
+					authors,
+					"posts | where author.name = 'x' | select id, author_id | bind b",
+					'b | select id, author.name',
+				),
+			).toEqual([
+				`WITH authors AS (SELECT authors.id, authors.name FROM app.authors), b AS (SELECT posts.id, posts.author_id FROM app.posts WHERE ${some('authors_exists_0', 'name = $1')}) SELECT b.id, (SELECT rc_0.name FROM authors AS rc_0 WHERE rc_0.id = b.author_id) AS "author.name" FROM b`,
+			]);
+		});
+
+		it('names a middle table by the named query, not by the table', () => {
+			expect(
+				statements(
+					'postTags | where tagId = 2 | select postId, tagId | bind postTags',
+					'posts | select id | bind p',
+					'p | select id, tags.name',
+				),
+			).toEqual([
+				`WITH "postTags" AS (SELECT post_tags.post_id, post_tags.tag_id FROM app.post_tags WHERE post_tags.tag_id = $1), p AS (SELECT posts.id FROM app.posts) SELECT p.id, (SELECT COALESCE(json_agg(rc_0.name ORDER BY CAST(rc_0.name AS text) NULLS LAST), '[]'::json) FROM app.tags AS rc_0 JOIN "postTags" AS rc_1 ON rc_0.id = rc_1.tag_id WHERE rc_1.post_id = p.id) AS "tags.name" FROM p`,
+			]);
+		});
+
+		const returned =
+			"update authors set name = 'q' where id = 2 | select id, name | bind authors";
+		it('copies by the rows a write returned, in a case of its condition', () => {
+			const [, copy] = statements(
+				'update posts set author_id = 3 where id = 2 | select id, author_id | bind posts',
+				'insert into archive from authors where id > case when posts.id = 1 then 0 else 1 end | select id',
+			);
+			expect(copy).toBe(
+				'WITH posts(id, author_id) AS (SELECT NULL::integer AS id, NULL::integer AS author_id WHERE false) INSERT INTO app.archive (id, name) SELECT id AS id, name AS name FROM app.authors WHERE authors.id > CASE WHEN EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE authors.id = posts_exists_0.author_id AND posts_exists_0.id = $1) THEN 0 ELSE 1 END RETURNING archive.id AS id',
+			);
+		});
+
+		it('copies through the rows a write returned, a named source included', () => {
+			const [, , copy] = statements(
+				returned,
+				'posts | where some(author, id = 1) | select id | bind picked',
+				'insert into archive from picked | select id',
+			);
+			expect(copy).toBe(
+				`WITH ${captured}, __dbsp_write_source_1 AS (SELECT posts.id FROM app.posts WHERE ${some('authors_exists_0', 'id = $1')}) INSERT INTO app.archive (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING archive.id AS id`,
+			);
+		});
+
+		it('selects a relation of a query that reads the rows a write returned', () => {
+			const program = statements(
+				returned,
+				'posts | where some(author, id = 1) | select id, author_id | bind picked',
+				'picked | select id, author.name',
+			);
+			expect(program.at(-1)).toBe(
+				`WITH ${captured}, picked AS (SELECT posts.id, posts.author_id FROM app.posts WHERE ${some('authors_exists_0', 'id = $1')}) SELECT picked.id, (SELECT rc_0.name FROM authors AS rc_0 WHERE rc_0.id = picked.author_id) AS "author.name" FROM picked`,
+			);
+		});
+
+		it('names a hierarchy by the named query, not by the table', () => {
+			expect(
+				statements(
+					'orgUnits | where id < 9 | select id, name, parentId | bind orgUnits',
+					'orgUnits | select id, descendant.name',
+				),
+			).toEqual([
+				`WITH "orgUnits" AS (SELECT org_units.id, org_units.name, org_units.parent_id FROM app.org_units WHERE org_units.id < $1) SELECT "orgUnits".id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM "orgUnits" AS __n WHERE __n.parent_id = "orgUnits".id UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN "orgUnits" AS __n ON __n.parent_id = __rc_0.id WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.name ORDER BY __rc_0.__depth), '[]'::json) FROM __rc_0) AS "descendant.name" FROM "orgUnits"`,
+			]);
+		});
+
+		it.each<[string, (value: ExpressionRef) => ExpressionRef, string, string]>([
+			['a cast', (value) => cast(value, 'integer'), 'CAST(', ' AS integer)'],
+			['an operator before it', (value) => unary('-', value), '(- ', ')'],
+			['an operator', (value) => op('+', value, literal(1)), '(', ' + 1)'],
+			[
+				'a named argument',
+				(value) => fn('f', namedArg('x', value)),
+				'f(x => ',
+				')',
+			],
+		])(
+			'keeps what a relation reads inside %s, without a recorded reference',
+			(_, wrap, before, after) => {
+				const program = compile(
+					`posts | select id, author_id | bind posts
+insert into archive from authors where id = 1 | select id | bind written
+written | select id`,
+					db.model,
+				).ast!;
+				const { query, ...bundle } = program;
+				const { sourceKind, requiredBindings, ...written } =
+					program.mutationBindings!.get('written') as InsertFromIntent;
+				const value = caseWhen(eq('posts.id', 1), literal(1)).else(literal(2));
+				expect(
+					createPgCompileOnlyAdapter({
+						model: db.model,
+						dbCasing: 'snake_case',
+					}).compile({
+						...bundle,
+						mutationBindings: new Map([
+							['written', { ...written, where: eq('id', wrap(value)) }],
+						]),
+						// A final CTE takes the name of the binding.
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [
+								{
+									kind: 'simpleCte',
+									name: 'posts',
+									query: {
+										type: 'select',
+										from: 'tags',
+										select: { type: 'fields', fields: ['id'] },
+									},
+								},
+							],
+							query: query!,
+						},
+					}).sql,
+				).toBe(
+					`WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.author_id FROM posts), written AS (INSERT INTO archive (id, name) SELECT id AS id, name AS name FROM authors WHERE authors.id = ${before}CASE WHEN EXISTS (SELECT 1 FROM __dbsp_write_source_1 AS posts_exists_0 WHERE authors.id = posts_exists_0.author_id AND posts_exists_0.id = $1) THEN 1 ELSE 2 END${after} RETURNING archive.id AS id), posts AS (SELECT tags.id FROM tags) SELECT written.id FROM written`,
+				);
+			},
+		);
+
+		it('binds an object that a function receives, whatever its keys', () => {
+			const program = compile(
+				`authors | select id, coalesce(name, 'x') as name | bind take
+insert into archive from take | select id | bind written
+written | select id`,
+				db.model,
+			).ast!;
+			const data = { kind: 'subquery' };
+			const { sql, parameters } = createPgCompileOnlyAdapter({
+				model: db.model,
+				dbCasing: 'snake_case',
+			}).compile({
+				...program,
+				bindings: new Map(program.bindings).set('take', {
+					type: 'select',
+					from: 'authors',
+					select: {
+						type: 'expressions',
+						columns: [
+							{ kind: 'column', column: 'id' },
+							{ kind: 'function', name: 'coalesce', args: [data], as: 'name' },
+						],
+					},
+				}),
+			});
+			expect({ sql, parameters }).toEqual({
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT authors.id, COALESCE($1) AS name FROM authors), written AS (INSERT INTO archive (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 RETURNING archive.id AS id) SELECT written.id FROM written',
+				parameters: [data],
+			});
+		});
+	});
+
+	describe('a named query that cannot be captured, reached after a write (#2012)', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const actions = { onUpdate: 'CASCADE' } as const;
+		const db = schema({
+			departments: { id, name: 'text' },
+			employees: {
+				id,
+				name: 'text',
+				department_id: ref('departments', {
+					as: 'department',
+					inverse: 'staff',
+					onDelete: 'CASCADE',
+					...actions,
+				}),
+			},
+			badges: {
+				id,
+				owner_id: ref('employees', {
+					as: 'owner',
+					inverse: 'badges',
+					onDelete: 'SET NULL',
+					...actions,
+				}),
+			},
+			logs: { id, name: 'text' },
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		});
+		const badges =
+			'badges | select id, owner_id, id * 2 as double | bind badges';
+		const last = (write: string, ...named: string[]) => {
+			const { sequence } = orm.nql`${nqlRaw(
+				[
+					...named,
+					`${write} | select id | bind changed`,
+					'employees | where some(badges, double = 2) | select id',
+				].join('\n'),
+			)}`.dump();
+			return sequence!.at(-1)!.sql;
+		};
+
+		it.each([
+			['the table it reads', 'delete from badges where id = 1'],
+			[
+				'a table whose delete empties a key',
+				'delete from employees where id = 1',
+			],
+			['a table two deletes away', 'delete from departments where id = 1'],
+			['the key it refers to', 'update employees set id = 9 where id = 1'],
+			[
+				'that key, on conflict',
+				"upsert into employees on name set name = 'x', id = 9",
+			],
+		])('is refused after a write to %s', (_, write) => {
+			expect(() => last(write, badges)).toThrow(
+				"unsupported snapshot shape (#186): snapshotting currently supports only a direct single-table column projection; binding 'badges' has computed-expression column 'double'",
+			);
+		});
+
+		it.each([
+			['an unrelated table', 'delete from logs where id = 1'],
+			[
+				'new rows of the table it refers to',
+				"insert into employees set id = 9, name = 'x', department_id = 1",
+			],
+			[
+				'another column of that table',
+				"update employees set name = 'x' where id = 1",
+			],
+			[
+				'another column, on conflict',
+				"upsert into employees on id set id = 1, name = 'x', department_id = 1",
+			],
+			[
+				'a key that stops at that table',
+				'update departments set id = 9 where id = 1',
+			],
+		])('runs with its reader after a write to %s', (_, write) => {
+			expect(last(write, badges)).toBe(
+				'WITH badges AS (SELECT badges.id, badges.owner_id, badges.id * 2 AS double FROM badges) SELECT employees.id FROM employees WHERE EXISTS (SELECT 1 FROM badges AS badges_exists_0 WHERE employees.id = badges_exists_0.owner_id AND badges_exists_0.double = $1)',
+			);
+		});
+
+		it.each([
+			[
+				'a relation',
+				"badges | where owner.name = 'x' | select id, owner_id, id * 2 as double | bind badges",
+			],
+			[
+				'another such query',
+				'employees | select id, id * 2 as twice | bind e\nbadges | where owner_id in (e | select twice) | select id, owner_id, id * 2 as double | bind badges',
+			],
+		])(
+			'is refused after a write to a table it reads through %s',
+			(_, named) => {
+				expect(() =>
+					last("update employees set name = 'y' where id = 1", named),
+				).toThrow('unsupported snapshot shape (#186)');
+			},
+		);
 	});
 
 	it('materializes runtime bindings as typed CTEs without writable mutation CTEs', () => {

@@ -1,8 +1,10 @@
 /**
  * The names of the tables or named queries an intent reads, relations included.
  * NQL uses them to capture a named query before a write, and the adapter to
- * keep it in the statement. Every clause is listed here, once: a new kind of
- * condition or expression does not compile until it has a case.
+ * keep it in the statement. Every kind of condition and expression is listed
+ * here, once: a new one does not compile until it has a case. The joins inside
+ * an EXISTS and the bounds of a range are not followed: NQL cannot write a
+ * relation there.
  */
 
 import type { ExpressionIntent } from './intent/expression-intent.js';
@@ -17,7 +19,11 @@ import {
 	type WhereIntent,
 } from './intent/where-intent.js';
 import { getTrustedNqlRelationFilterFields } from './internal.js';
-import { EXPRESSION_BRAND, issuedValueMark } from './value-brands.js';
+import {
+	EXPRESSION_BRAND,
+	issuedValueMark,
+	NQL_EXPRESSION_IDENTITY,
+} from './value-brands.js';
 
 /** The relations a declared path follows from a table, or undefined. */
 export type IntentRelations = (
@@ -131,16 +137,17 @@ function* valueSources(
 	relations: IntentRelations,
 	scopes: readonly PredicateScope[] = [{ table }],
 ): Generator<string, void> {
-	if (issuedValueMark(value, EXPRESSION_BRAND) === true)
-		yield* expressionSources(
-			(value as { readonly intent: ExpressionIntent }).intent,
-			table,
-			relations,
-			scopes,
-		);
+	const expression =
+		issuedValueMark(value, EXPRESSION_BRAND) === true
+			? (value as { readonly intent: ExpressionIntent }).intent
+			: issuedValueMark(value, NQL_EXPRESSION_IDENTITY) === true
+				? (value as ExpressionIntent)
+				: undefined;
+	if (expression !== undefined)
+		yield* expressionSources(expression, table, relations, scopes);
 }
 
-/** An operand of an expression: another expression, or a value. */
+/** A position that holds an expression, or a short form such as a column name. */
 function* operandSources(
 	value: unknown,
 	table: string,
@@ -165,6 +172,8 @@ function* expressionSources(
 ): Generator<string, void> {
 	const operand = (value: unknown) =>
 		operandSources(value, table, relations, scopes);
+	const argument = (value: unknown) =>
+		valueSources(value, table, relations, scopes);
 	switch (expression.kind) {
 		case 'subquery':
 			yield* querySources(expression.query, relations, scopes);
@@ -183,19 +192,22 @@ function* expressionSources(
 			yield* operand(expression.else);
 			return;
 		case 'function':
-			for (const argument of expression.args) yield* operand(argument);
+			for (const value of expression.args) yield* argument(value);
 			return;
 		case 'customFn':
-			for (const argument of expression.args) yield* operand(argument);
+			for (const value of expression.args) yield* operand(value);
 			yield* conditionSources(expression.filter, table, relations, scopes);
 			return;
 		case 'arithmetic':
+			yield* argument(expression.left);
+			yield* argument(expression.right);
+			return;
 		case 'customOp':
 			yield* operand(expression.left);
 			yield* operand(expression.right);
 			return;
 		case 'comparison':
-			yield* operand(expression.value);
+			yield* argument(expression.value);
 			return;
 		case 'cast':
 			yield* operand(expression.expr);

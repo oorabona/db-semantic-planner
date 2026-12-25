@@ -1,4 +1,4 @@
-import { createOrm } from '@dbsp/core';
+import { createOrm, nqlRaw } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	categoriesModel,
@@ -125,4 +125,37 @@ c
 			rows[0]?.descendantNames.length,
 		);
 	});
+
+	it.each([
+		['itself', [], 'categories'],
+		['another one', ['categories | select id, parentId | bind c'], 'c'],
+	])(
+		'walks a hierarchy captured before a write, from %s (#2012)',
+		async (_, other, from) => {
+			const orm = createOrm({
+				model: categoriesModel,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const undo = new Error('undo');
+			let rows: unknown;
+			await orm
+				.transaction(async (trx) => {
+					rows = await trx.nql`${nqlRaw(
+						[
+							...other,
+							'categories | select id, name, parentId | bind categories',
+							'update categories set parentId = 1 where id = 4 | select id | bind moved',
+							`${from} | where id = 2 | select id, ascendant.name as up, descendant.name as down`,
+						].join('\n'),
+					)}`.all();
+					throw undo;
+				})
+				.catch((error: unknown) => {
+					if (error !== undo) throw error;
+				});
+			expect(rows).toEqual([
+				{ id: 2, up: ['Root'], down: ['Laptops', 'Ultrabooks'] },
+			]);
+		},
+	);
 });
