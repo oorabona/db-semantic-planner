@@ -1498,7 +1498,7 @@ staff | select name, allReports.name
 - The binding must select the column that the walk starts from: the foreign key (`managerId`) for `managementChain`, the key it references (`id`) for `allReports`.
 - `ascendant` and `descendant` stand for the two directions without the name of a role. When the table has several hierarchies, they follow the first one of the schema whose column the binding selects. Write the name of the role there. A hierarchy that is itself called `ascendant` or `descendant` is read under that name.
 - In a cycle, a walk that comes back to its starting row returns that row too, once. Without a binding, the starting row is left out.
-- A hierarchy is refused elsewhere in a query that reads a binding, such as `where` or `order by`. `orm.nql` also refuses it on a table that has a default filter.
+- A hierarchy is refused elsewhere in a query that reads a binding, such as `where` or `order by`. `orm.nql` also refuses it on a table where a default filter applies.
 
 ---
 

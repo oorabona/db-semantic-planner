@@ -413,6 +413,58 @@ describe('NQL binding over a table with several hierarchies', () => {
 		);
 	});
 
+	it.each([
+		['ancestors', 'descendant', "self-ref FK column 'lead_code'"],
+		['descendants', 'descendant', "target key column 'code'"],
+		['ancestors', 'ascendant', "self-ref FK column 'lead_code'"],
+		['descendants', 'ascendant', "target key column 'code'"],
+	] as const)(
+		'never follows another hierarchy when the %s are named %s: %s',
+		async (role, name, missing) => {
+			const named = schema({
+				employees: {
+					id,
+					code,
+					manager_id,
+					lead_code: ref('employees', {
+						nullable: true,
+						references: ['code'],
+						roles: { ...roles('lead'), [role]: name },
+					}),
+				},
+			});
+			await expect(
+				read(named, 'id, manager_id', `select ${name}.id`),
+			).rejects.toThrow(
+				`recursive traversal '${name}' ${missing} is not projected`,
+			);
+		},
+	);
+
+	it('leaves the generic word to the hierarchy when only another relation or table has its name', async () => {
+		const shared = schema({
+			employees: {
+				id,
+				manager_id,
+				team_id: ref('teams', { nullable: true, as: 'descendant' }),
+			},
+			teams: {
+				id,
+				parent_id: ref('teams', {
+					nullable: true,
+					roles: { ...roles('parent'), descendants: 'ascendant' },
+				}),
+			},
+		});
+		expect(
+			await read(
+				shared,
+				'id, manager_id',
+				'where id = 2 | select descendant.id as below, ascendant.id as above',
+			),
+		).toEqual([{ below: [4], above: [1] }]);
+	});
+
 	it('refuses the name of a role in a condition or an order', async () => {
 		await expect(
 			read(

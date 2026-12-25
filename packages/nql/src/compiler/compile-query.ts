@@ -629,6 +629,7 @@ function getBindingRelationFilterMetadata(
 	const relations: NqlBindingVirtualRelation[] = [];
 	const hierarchies: NqlBindingVirtualRelation[] = [];
 	const genericHierarchies: NqlBindingVirtualRelation[] = [];
+	const hierarchyNames = new Set<string>();
 	const scalarRelations: NqlBindingVirtualRelation[] = [];
 	const relationNames = new Set(
 		ctx.validator
@@ -637,6 +638,9 @@ function getBindingRelationFilterMetadata(
 	);
 	for (const relationName of relationNames ?? []) {
 		const relation = ctx.validator?.getRelation(sourceTable, relationName);
+		if (recursiveDirection(relation?.recursive)) {
+			hierarchyNames.add(relationName);
+		}
 		const recursiveRelation = recursiveVirtualRelationForBinding(
 			relation,
 			sourceTable,
@@ -645,15 +649,8 @@ function getBindingRelationFilterMetadata(
 		);
 		if (recursiveRelation) {
 			hierarchies.push(recursiveRelation.named);
-			const { generic } = recursiveRelation;
-			// A hierarchy that has the name of the keyword never gives way to another.
-			if (
-				generic &&
-				!recursiveDirection(
-					ctx.validator?.getRelation(sourceTable, generic.relation)?.recursive,
-				)
-			) {
-				genericHierarchies.push(generic);
+			if (recursiveRelation.generic) {
+				genericHierarchies.push(recursiveRelation.generic);
 			}
 		}
 		const virtualRelation = virtualRelationForBinding(
@@ -676,7 +673,10 @@ function getBindingRelationFilterMetadata(
 		// The first match answers: a generic keyword follows the first hierarchy.
 		scalarRelations: [
 			...hierarchies,
-			...genericHierarchies,
+			// A hierarchy that has the name of the keyword never gives way to another.
+			...genericHierarchies.filter(
+				({ relation }) => !hierarchyNames.has(relation),
+			),
 			...scalarRelations,
 		],
 	};

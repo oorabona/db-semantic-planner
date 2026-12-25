@@ -2388,6 +2388,17 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 		});
 	});
 
+	it.each([
+		'categories | select descendant[0].name',
+		'categories | select descendant[101].name',
+		'categories | select id, parentId | bind c\nc | select descendant[0].name',
+		'categories | select id, parentId | bind c\nc | select descendant[101].name',
+	])('gives a depth out of range the code of a syntax error: %s', (nql) => {
+		expect(compile(nql, schema).errors.map(({ code }) => code)).toEqual([
+			'ERR-SEM-007',
+		]);
+	});
+
 	it('allows recursive relation columns from a bind source when the proven seed columns are projected', () => {
 		const result = compile(
 			'categories | select id, parentId | bind c\nc | select id, ascendant.name, descendant.name',
