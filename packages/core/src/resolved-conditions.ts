@@ -1981,7 +1981,7 @@ export function resolveConditionContext(
 		// Where the name of a condition of a `oneRow` condition leads: the row it
 		// starts from, the relations it follows and the column it ends on.
 		const reach = (child: WhereIntent) => {
-			// Comparisons naming their column; a typed column reference is refused.
+			// Comparisons naming their field; a typed reference through a relation is refused.
 			if (child.kind !== 'comparison' || child.pathRef) return undefined;
 			if (child.row !== undefined || child.rowByName) {
 				const read = rowOf(child.field, child, current, ranges, enclosing);

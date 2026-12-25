@@ -1609,50 +1609,65 @@ describe('a period through a relation tests one related row (#2011)', () => {
 		expect(sent).toEqual([['query', c.sql, c.params]]);
 	});
 
-	it('keeps one related row through a hook that copies the read', async () => {
-		const { adapter, sent } = await watchedPool();
-		const observed: unknown[] = [];
-		const hooks = createHookManager()
-			// The copy also narrows the read, so only a read of the copy sends its limit.
-			.beforeQuery((ctx) => ({
-				...ctx,
-				intent: { ...structuredClone(ctx.intent), limit: 1 },
-			}))
-			.observeAfterQuery((ctx) => {
-				observed.push(ctx.intent.where);
-			});
-		const db = createOrm({
-			schema: periodDefinition,
-			adapter,
-			hooks,
-		}).withSchema(PERIOD);
-		const rows =
-			await db.nql`employees | where purchases.placed_at in '2024-Q1' | select id`.all();
-		const sql = `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')}) LIMIT 1`;
-		expect(byId(rows)).toEqual([{ id: 2 }]);
-		expect(sent).toEqual([['query', sql, ['2024-01-01', '2024-04-01']]]);
-		// The observer's copy of the read still says one row.
-		expect(observed).toEqual([
-			{
-				kind: 'and',
-				oneRow: true,
-				conditions: [
-					{
-						kind: 'comparison',
-						field: 'purchases.placed_at',
-						operator: 'gte',
-						value: '2024-01-01',
-					},
-					{
-						kind: 'comparison',
-						field: 'purchases.placed_at',
-						operator: 'lt',
-						value: '2024-04-01',
-					},
-				],
-			},
-		]);
-	});
+	it.each([
+		{
+			label: 'structuredClone',
+			copy: <T>(value: T): T => structuredClone(value),
+		},
+		{
+			label: 'a JSON round trip',
+			copy: <T>(value: T): T => JSON.parse(JSON.stringify(value)),
+		},
+	])(
+		'keeps one related row through a hook that copies the read with $label',
+		async (c) => {
+			const { adapter, sent } = await watchedPool();
+			const observed: unknown[] = [];
+			const hooks = createHookManager()
+				// The copy moves the lower bound past Bob's order, so only a read of
+				// the copy finds no row.
+				.beforeQuery((ctx) => {
+					const intent = c.copy(ctx.intent);
+					const where = intent.where as Extract<WhereIntent, { kind: 'and' }>;
+					(where.conditions[0] as { value: unknown }).value = '2024-02-02';
+					return { ...ctx, intent };
+				})
+				.observeAfterQuery((ctx) => {
+					observed.push(ctx.intent.where);
+				});
+			const db = createOrm({
+				schema: periodDefinition,
+				adapter,
+				hooks,
+			}).withSchema(PERIOD);
+			const rows =
+				await db.nql`employees | where purchases.placed_at in '2024-Q1' | select id`.all();
+			const sql = `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')})`;
+			expect(byId(rows)).toEqual([]);
+			expect(sent).toEqual([['query', sql, ['2024-02-02', '2024-04-01']]]);
+			// The observer reads the copy, still one row.
+			expect(observed).toEqual([
+				{
+					kind: 'and',
+					oneRow: true,
+					conditions: [
+						{
+							kind: 'comparison',
+							field: 'purchases.placed_at',
+							operator: 'gte',
+							value: '2024-02-02',
+						},
+						{
+							kind: 'comparison',
+							field: 'purchases.placed_at',
+							operator: 'lt',
+							value: '2024-04-01',
+						},
+					],
+				},
+			]);
+		},
+	);
 
 	const oneRow = (...conditions: WhereIntent[]): WhereIntent => ({
 		kind: 'and',
@@ -1733,6 +1748,26 @@ describe('a period through a relation tests one related row (#2011)', () => {
 					operator: 'eq',
 					value: 'd1',
 				}),
+		},
+		{
+			label: 'the same relation from two rows',
+			where: (): WhereIntent =>
+				({
+					kind: 'relationFilter',
+					relation: ['department'],
+					mode: 'some',
+					alias: 'd',
+					where: {
+						kind: 'relationFilter',
+						relation: ['staff'],
+						mode: 'some',
+						alias: 's',
+						where: oneRow(
+							{ ...placedFrom, row: 0 },
+							{ ...placedFrom, operator: 'lt', value: '2024-04-01', row: 2 },
+						),
+					},
+				}) as WhereIntent,
 		},
 		{
 			label: 'a condition that is not a comparison',

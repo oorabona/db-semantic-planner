@@ -535,3 +535,37 @@ describe('NQL Reference Guide — Plan Validation', () => {
 		expect(total).toBeGreaterThan(30);
 	});
 });
+
+const ONE_ROW =
+	'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0."departmentId" AND employees_exists_0."hireDate" >= $1 AND employees_exists_0."hireDate" < $2)';
+const TWO_ROWS =
+	'SELECT departments.* FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0."departmentId" AND employees_exists_0."hireDate" >= $1) AND EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE departments.id = employees_exists_1."departmentId" AND employees_exists_1."hireDate" < $2)';
+
+it('compiles the period examples to one related row, and two hand-written comparisons to two (#2011)', async () => {
+	const blocks = allBlocks.filter((block) =>
+		/employees\.hireDate|some\(employees, hireDate/.test(block.nql),
+	);
+	expect(blocks.map((block) => [block.schema, block.nql])).toEqual([
+		['test-strategies', "departments | where employees.hireDate in '2024-Q1'"],
+		[
+			'test-strategies',
+			"departments | where employees.hireDate >= '2024-01-01' and employees.hireDate < '2024-04-01'",
+		],
+		[
+			'test-strategies',
+			"departments | where some(employees, hireDate >= '2024-01-01' and hireDate < '2024-04-01')",
+		],
+	]);
+	const schema = await loadExampleSchema(blocks[0]!.schema);
+	expect(
+		blocks.map((block) => {
+			const { sql, params } = compileQuery(block.nql, schema);
+			return { sql, params };
+		}),
+	).toEqual(
+		[ONE_ROW, TWO_ROWS, ONE_ROW].map((sql) => ({
+			sql,
+			params: ['2024-01-01', '2024-04-01'],
+		})),
+	);
+});
