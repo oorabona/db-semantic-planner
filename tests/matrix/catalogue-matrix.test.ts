@@ -438,6 +438,7 @@ matrixDescribe(matrixSuiteName, () => {
 							// Another table also uses the sequence of `id`.
 							['orders', 'id', null, true],
 							['orders', 'big', 'orders_big_seq', true],
+							['orders', 'small', 'orders_small_seq', true],
 						],
 						// The default of the partition uses the sequence of its parent.
 						others: [

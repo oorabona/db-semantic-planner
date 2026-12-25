@@ -38,6 +38,7 @@ import {
 	dbTypesEqual,
 	emitsLiveBuiltInType,
 	enumReferenceKind,
+	isPgSerialPseudoType,
 	renderColumnDbType,
 } from '../db-type.js';
 import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
@@ -1986,9 +1987,14 @@ function compareColumnDetails(
 	liveGeneratedDefault: boolean,
 ): void {
 	const changeStart = changes.length;
-	const declaredGeneratedSequence =
-		schema.autoIncrement === true && schema.default === undefined;
 	const liveGeneratedSequence = db.autoIncrement === true;
+	const declaredGeneratedSequence =
+		schema.default === undefined &&
+		(schema.autoIncrement === true ||
+			// dbType: 'serial' creates its sequence too.
+			(liveGeneratedSequence &&
+				schema.originalDbType !== undefined &&
+				isPgSerialPseudoType(schema.originalDbType)));
 	const generatedSequenceChanged =
 		declaredGeneratedSequence !== liveGeneratedSequence &&
 		!liveGeneratedDefault;

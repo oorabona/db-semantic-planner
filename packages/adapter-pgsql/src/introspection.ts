@@ -2095,18 +2095,13 @@ function buildSchemaUses(
 	const facts = new Map<string, Map<string, ColumnDefaultFact>>();
 	const uses: SchemaUse[] = [];
 	const schemaTypes: SchemaUse[] = [];
-	const generatedDefaults = new Map(
-		raw.columns.flatMap((row) =>
-			row.is_generated_sequence_default && row.column_default !== null
-				? [
-						[
-							JSON.stringify([row.table_name, row.column_name]),
-							row.column_default,
-						] as const,
-					]
-				: [],
-		),
-	);
+	const generatedDefaults = new Map<string, string>();
+	for (const row of raw.columns)
+		if (row.is_generated_sequence_default && row.column_default !== null)
+			generatedDefaults.set(
+				JSON.stringify([row.table_name, row.column_name]),
+				row.column_default,
+			);
 	for (const row of raw.schemaUses) {
 		const table = tables.get(row.table_name);
 		if (table === undefined) continue;

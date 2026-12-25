@@ -8,7 +8,11 @@
  */
 
 import type { ColumnIR } from '@dbsp/types';
-import { isPgBuiltInTypeName, renderColumnDbType } from '../db-type.js';
+import {
+	isPgBuiltInTypeName,
+	isPgSerialPseudoType,
+	renderColumnDbType,
+} from '../db-type.js';
 import { validateDbTypeName } from '../validate.js';
 import { decideColumnEmission } from './column-emission-decision.js';
 
@@ -35,7 +39,7 @@ export function mapColumnType(col: ColumnIR, targetSchema?: string): string {
 
 /** Whether a type that mapColumnType() wrote makes its column NOT NULL. */
 export function impliesNotNull(typeName: string): boolean {
-	return ['SMALLSERIAL', 'SERIAL', 'BIGSERIAL'].includes(typeName);
+	return isPgSerialPseudoType(typeName);
 }
 
 function uppercaseOutsideQuotedIdentifiers(type: string): string {

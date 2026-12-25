@@ -9699,28 +9699,34 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 
 	it.each([
 		[
-			'another increment',
-			'ALTER SEQUENCE %s.items_n_seq INCREMENT 5',
+			'smallserial',
+			'int2',
 			'items_n_seq',
+			'ALTER SEQUENCE items_n_seq INCREMENT 5',
 		],
 		[
-			'another name',
-			'ALTER SEQUENCE %s.items_n_seq RENAME TO numbers',
+			'smallserial',
+			'int2',
 			'numbers',
+			'ALTER SEQUENCE items_n_seq RENAME TO numbers',
 		],
-		['its own options', '', 'items_n_seq'],
+		['smallserial', 'int2', 'items_n_seq', ''],
+		['serial', 'int4', 'items_n_seq', ''],
+		['bigserial', 'int8', 'items_n_seq', ''],
 	])(
-		'reports no change for a default that names the live sequence with %s (#2087)',
-		async (_kind, change, sequence) => {
+		'reports no change for a %s declared as %s with the nextval of %s (#2087), after "%s"',
+		async (serial, dbType, sequence, change) => {
 			const live = 'dbsp_serial_live';
 			await createSchema(live);
 			try {
 				const pool = await getTestPool();
 				await pool.query(
-					`CREATE TABLE ${live}.items (n smallserial CONSTRAINT pk_items PRIMARY KEY); ${change.replace('%s', live)}`,
+					`SET search_path = ${live}; CREATE TABLE items (n ${serial} CONSTRAINT pk_items PRIMARY KEY); CREATE SEQUENCE unrelated; ${change}; RESET search_path`,
 				);
-				const adapter = await createPgsqlAdapterForSchema(live);
-				const changesFor = async (name: string) =>
+				const changesFor = async (
+					adapter: Awaited<ReturnType<typeof createPgsqlAdapterForSchema>>,
+					column: object,
+				) =>
 					(
 						await comparePgDatabaseSchema(
 							adapter,
@@ -9728,26 +9734,60 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 								mode: 'logical',
 								model: schema({
 									items: {
-										n: {
-											type: 'integer',
-											dbType: 'int2',
-											primaryKey: true,
-											default: {
-												sql: `nextval('${live}.${name}'::regclass)`,
-											},
-										},
+										n: { type: 'integer', primaryKey: true, ...column },
 									},
 								}).model,
 								schema: live,
 							}),
 							{ ignoreUnmanagedExtensions: true },
 						)
-					).changes.map(({ kind }) => kind);
-				expect(await changesFor(sequence)).toEqual([]);
-				await pool.query(`CREATE SEQUENCE ${live}.unrelated`);
-				expect(await changesFor('unrelated')).toContain(
-					'alter_column_auto_increment',
+					).changes
+						// Nothing declares the sequence "unrelated".
+						.filter(({ kind }) => kind !== 'drop_sequence')
+						.map(({ kind }) => kind);
+				const nextval = (text: string) => ({
+					dbType,
+					default: { sql: `nextval('${text}'::regclass)` },
+				});
+				const outside = await createPgsqlAdapterForSchema(live);
+				expect(await changesFor(outside, { dbType: serial })).toEqual([]);
+				// Only a sequence that SERIAL makes again can be left out of the model.
+				const { model } = await getSchemaFromDb(outside, { schema: live });
+				const column = model.getTable('items')?.columns[0];
+				expect(column?.autoIncrement).toBe(true);
+				expect(column?.default).toEqual(
+					change === ''
+						? undefined
+						: { sql: `nextval('${live}.${sequence}'::regclass)` },
 				);
+				// PostgreSQL leaves out the schema of a sequence that the session sees.
+				const inside = new Pool({
+					connectionString: process.env.DATABASE_URL,
+					options: `-c search_path=${live}`,
+				});
+				try {
+					for (const adapter of [
+						outside,
+						createPgAdapter(inside, { schemaName: live }),
+					]) {
+						expect(
+							await changesFor(adapter, nextval(`${live}.${sequence}`)),
+						).toEqual([]);
+						expect(
+							await changesFor(adapter, nextval(`${live}.unrelated`)),
+						).toEqual(['alter_column_auto_increment']);
+						expect(
+							await changesFor(adapter, {
+								dbType,
+								default: {
+									sql: `nextval('${live}.${sequence}'::regclass) + 1`,
+								},
+							}),
+						).toEqual(['alter_column_auto_increment']);
+					}
+				} finally {
+					await inside.end();
+				}
 			} finally {
 				await dropSchema(live);
 			}

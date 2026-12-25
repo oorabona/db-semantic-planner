@@ -1570,41 +1570,45 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		);
 	});
 
-	it('records SERIAL defaults as generated-sequence expectations', () => {
-		expect(
-			generatedPostconditionForChange({
-				change: {
-					kind: 'add_column',
-					table: 'ledger',
-					destructive: false,
-					details: 'add serial id',
-					meta: {
-						column: {
-							name: 'id',
-							type: 'integer',
-							nullable: false,
-							autoIncrement: true,
+	it.each(['integer', 'smallint'])(
+		'records the generated default of %s as a generated-sequence expectation',
+		(originalDbType) => {
+			expect(
+				generatedPostconditionForChange({
+					change: {
+						kind: 'add_column',
+						table: 'ledger',
+						destructive: false,
+						details: 'add serial id',
+						meta: {
+							column: {
+								name: 'id',
+								type: 'integer',
+								originalDbType,
+								nullable: false,
+								autoIncrement: true,
+							},
 						},
 					},
-				},
-				schema: 'public',
-			})?.value,
-		).toEqual(
-			v3({
-				kind: 'column',
-				column: {
-					type: 'INTEGER',
-					nullable: false,
-					authoredCollation: null,
-					default: {
-						defaultKind: 'generated-sequence',
-						hasDefault: true,
-						identity: null,
+					schema: 'public',
+				})?.value,
+			).toEqual(
+				v3({
+					kind: 'column',
+					column: {
+						type: originalDbType,
+						nullable: false,
+						authoredCollation: null,
+						default: {
+							defaultKind: 'generated-sequence',
+							hasDefault: true,
+							identity: null,
+						},
 					},
-				},
-			}),
-		);
-	});
+				}),
+			);
+		},
+	);
 
 	it('shares the autoIncrement emission decision with the mapper', () => {
 		expect(
