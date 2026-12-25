@@ -380,7 +380,7 @@ A declared column of an included row has the value that selecting the same colum
 | `numeric[]` | An array with the exact text of each element |
 | Other arrays, `interval`, `point` and other types | What the parser of the connection returns |
 
-`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. A column of a to-many relation or of a hierarchy selected after a `bind` is a list of JSON values: a `bigint` or a `decimal` in it is a number and can lose digits. `stream()` gives the read values in the transport field.
+`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. `stream()` gives the read values in the transport field.
 
 Rows that travel as JSON (`json_agg` and recursive includes) keep the value that JSON holds in two cases:
 
