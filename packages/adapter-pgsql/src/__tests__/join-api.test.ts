@@ -598,16 +598,38 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 			postId: ref('posts', { as: 'post' }),
 			authorId: ref('author', { as: 'author' }),
 		},
+		drafts: {
+			id: { type: 'integer', primaryKey: true },
+			writerId: ref('author', { as: 'writer' }),
+		},
+		desks: {
+			id: { type: 'integer', primaryKey: true },
+			draftId: ref('drafts', { as: 'draft' }),
+			reviewId: ref('drafts', { as: 'review' }),
+		},
 	} as const);
 	const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 	const name = orm.tables.posts.author.name;
 	const posts = () => orm.select('posts').columns(['id']);
 	const counted = () => orm.select('posts').columns([]).count('id', 'n');
-	const refusal = (call: string, table = 'posts', aliases = "'editor'") =>
-		new InvalidOperationError(
-			call,
-			`path 'author.name' starts at table '${table}', from which this query joins no 'author'. Join 'author' to read it. To read another joined row, write its alias as a string: ${aliases}.`,
+	const refused = (
+		query: () => { dump(): unknown },
+		call: string,
+		names = "'editor'",
+		join = "Add .join('author')",
+		table = 'posts',
+	) => {
+		let error: unknown;
+		try {
+			query().dump();
+		} catch (thrown) {
+			error = thrown;
+		}
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect((error as Error).message).toBe(
+			`Invalid ${call}: path 'author.name' starts at table '${table}', from which this query joins no 'author'. ${join} to read it. To read another joined row, write its name as a string: ${names}.`,
 		);
+	};
 	const editor = 'JOIN author AS editor ON posts."editorId" = editor.id';
 
 	it.each([
@@ -617,60 +639,125 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 			() =>
 				posts()
 					.join('editor')
-					.orderBy([{ column: name, direction: 'desc' }]),
+					.orderBy([{ column: 'id' }, { column: name, direction: 'desc' }]),
 		],
-		['groupBy', () => counted().join('editor').groupBy([name])],
-		['distinctOn', () => posts().join('editor').distinctOn(name)],
+		['orderBy', () => posts().join('editor').orderBy(name).orderBy('id')],
+		['orderBy', () => posts().join('editor').orderBy(name).distinctOn('id')],
+		['groupBy', () => counted().join('editor').groupBy(['id', name])],
+		['groupBy', () => counted().join('editor').groupBy([name]).groupBy(['id'])],
+		['groupBy', () => posts().join('editor').groupBy([name]).distinctOn('id')],
+		['distinctOn', () => posts().join('editor').distinctOn('id', name)],
 	])(
-		'%s() refuses it when only another relation joins the table',
+		'%s() refuses it when only another relation joins the table (%#)',
 		(call, query) => {
-			expect(() => query().dump()).toThrowError(refusal(call));
+			refused(query, call);
 		},
 	);
 
 	it('an include that is not compiled as a join does not follow the relation', () => {
-		expect(() =>
-			posts().join('editor').include('author').orderBy(name).dump(),
-		).toThrowError(refusal('orderBy'));
+		refused(
+			() => posts().join('editor').include('author').orderBy(name),
+			'orderBy',
+		);
 	});
 
 	it('an include or a written on that joins the same table does not follow it', () => {
-		expect(() =>
-			posts().include('editor', { join: 'inner' }).orderBy(name).dump(),
-		).toThrowError(refusal('orderBy'));
-		expect(() =>
-			posts()
-				.join('author', { as: 'x', on: eq('posts.id', exprRef('x.id')) })
-				.join('editor')
-				.orderBy(name)
-				.dump(),
-		).toThrowError(refusal('orderBy', 'posts', "'editor', 'x'"));
+		refused(
+			() => posts().include('editor', { join: 'inner' }).orderBy(name),
+			'orderBy',
+		);
+		refused(
+			() =>
+				posts()
+					.join('author', { as: 'x', on: eq('posts.id', exprRef('x.id')) })
+					.join('editor')
+					.orderBy(name),
+			'orderBy',
+			"'editor', 'x'",
+		);
+	});
+
+	it('names the path of an include whose alias would not name one', () => {
+		const query = () =>
+			orm
+				.select('desks')
+				.columns([])
+				.include('draft.writer', { join: 'inner' })
+				.include('review.writer', { join: 'inner' });
+		refused(
+			() => query().orderBy(name),
+			'orderBy',
+			"'draft.writer', 'review.writer'",
+			"Join the relation 'author' of 'posts'",
+		);
+		expect(() => query().orderBy('review.writer.name').dump()).not.toThrow();
 	});
 
 	it('the relation of the same name from another table is another relation', () => {
 		const notes = () => orm.select('notes').columns(['id']).join('post.author');
-		expect(() =>
-			notes().orderBy(orm.tables.notes.author.name).dump(),
-		).toThrowError(refusal('orderBy', 'notes', "'post_author'"));
+		refused(
+			() => notes().orderBy(orm.tables.notes.author.name),
+			'orderBy',
+			"'post_author'",
+			"Add .join('author')",
+			'notes',
+		);
 		expect(notes().orderBy(name).dump().sql).toBe(
 			'SELECT notes.id FROM notes JOIN posts AS post ON notes."postId" = post.id JOIN author AS post_author ON post."authorId" = post_author.id ORDER BY post_author.name ASC',
 		);
 	});
 
-	it('the body of a CTE refuses it', () => {
-		expect(() =>
-			orm
-				.withCte('q')
-				.as(posts().join('editor').orderBy(name).limit(1))
-				.query((d) => d.select('q'))
-				.dump(),
-		).toThrowError(refusal('orderBy'));
+	it('the body of a CTE and a leaf of a set operation refuse it', () => {
+		refused(
+			() =>
+				orm
+					.withCte('q')
+					.as(posts().join('editor').orderBy(name).limit(1))
+					.query((d) => d.select('q')),
+			'orderBy',
+		);
+		refused(
+			() => posts().join('editor').distinctOn(name).union(posts()),
+			'distinctOn',
+		);
 	});
 
-	it('a leaf of a set operation refuses it', () => {
-		expect(() =>
-			posts().join('editor').distinctOn(name).union(posts()).dump(),
-		).toThrowError(refusal('distinctOn'));
+	it('a branch that is refused leaves its parent as it was', () => {
+		const parent = posts().join('editor').orderBy('author.name');
+		refused(() => parent.orderBy(name), 'orderBy');
+		expect(parent.dump().sql).toBe(
+			`SELECT posts.id FROM posts ${editor} ORDER BY editor.name ASC`,
+		);
+	});
+
+	it('keeps the refusal of a table that nothing reads', () => {
+		expect(() => posts().orderBy(name).dump()).toThrowError(
+			"Qualifier 'author' is not visible in this query. The query reads 'posts'.",
+		);
+	});
+
+	it('ORDER BY still reads an output column of that name', () => {
+		expect(
+			orm
+				.select('posts')
+				.columns([exprRef('posts.id').as('author.name')])
+				.join('editor')
+				.orderBy(name)
+				.dump().sql,
+		).toBe(
+			`SELECT posts.id AS "author.name" FROM posts ${editor} ORDER BY "author.name" ASC`,
+		);
+		expect(
+			orm
+				.select('posts')
+				.columns([])
+				.min('id', 'author.name')
+				.join('editor')
+				.orderBy(name)
+				.dump().sql,
+		).toBe(
+			`SELECT min(posts.id) AS "author.name" FROM posts ${editor} ORDER BY "author.name" ASC`,
+		);
 	});
 
 	it.each([
@@ -710,6 +797,19 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 		);
 	});
 
+	it('reads the relation that the plan includes as a join', () => {
+		expect(
+			posts()
+				.join('editor')
+				.include('author')
+				.withPlanOptions({ defaultIncludeStrategy: 'join' })
+				.orderBy(name)
+				.dump().sql,
+		).toBe(
+			`SELECT posts.id, author.id AS "author.id", author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts ${editor} JOIN author AS author ON posts."authorId" = author.id ORDER BY author.name ASC`,
+		);
+	});
+
 	it('a later distinctOn() replaces the refused one, its text included', () => {
 		expect(
 			posts().join('editor').distinctOn(name).distinctOn('author.name').dump()
@@ -743,6 +843,33 @@ describe('a typed ref of a relation that no join follows (#1939)', () => {
 				.dump().sql,
 		).toBe(
 			'SELECT posts.id FROM posts JOIN author AS author ON posts.id = author.id ORDER BY author.name ASC',
+		);
+	});
+
+	it('still reads the root of a scalar subquery, whose alias is generated', () => {
+		const body = () => orm.select('author').columns(['id']);
+		expect(
+			orm
+				.select('author')
+				.columns([body().orderBy(name).limit(1).asExpr('one')])
+				.dump().sql,
+		).toBe(
+			'SELECT (SELECT author_1.id FROM author AS author_1 ORDER BY author_1.name ASC LIMIT 1) AS one FROM author',
+		);
+	});
+
+	it('still reads a range of another table that has that name as its alias', () => {
+		expect(
+			posts()
+				.join('editor')
+				.join('notes', {
+					as: 'author',
+					on: eq('posts.id', exprRef('author.postId')),
+				})
+				.orderBy(orm.tables.posts.author.id)
+				.dump().sql,
+		).toBe(
+			`SELECT posts.id FROM posts ${editor} JOIN notes AS author ON posts.id = author."postId" ORDER BY author.id ASC`,
 		);
 	});
 

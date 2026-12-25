@@ -225,11 +225,13 @@ function copyRepeatedOccurrences(intent: QueryIntent): QueryIntent {
 /**
  * Refuse a typed ref of ORDER BY, GROUP BY or DISTINCT ON whose relation nothing
  * joins, where its name would read another join of the table that has the name of
- * the relation. A range that has that name as its alias is still read.
+ * the relation. The root of that name, a range that has it as its alias and, in
+ * ORDER BY, an output column of that name are still read.
  */
 function refuseUnjoinedRelationRefs(
 	intent: QueryIntent,
 	relations: RelationRanges,
+	root: ResolvedRange,
 	ranges: readonly ResolvedRange[],
 ): void {
 	const refs = (
@@ -239,11 +241,17 @@ function refuseUnjoinedRelationRefs(
 		// A hook may have replaced the ordering or the keys.
 		const written =
 			position === 'orderBy'
-				? intent.orderBy?.some((order) => order.field === field)
+				? intent.orderBy?.some((order) => order.field === field) &&
+					!namesOutput(intent.select, field)
 				: intent[position]?.includes(field);
-		if (!written || relations.follows(relation, table)) continue;
-		// The root is one of these: its alias is the name of its table.
-		if (ranges.some(({ alias }) => alias === relation)) continue;
+		if (
+			!written ||
+			// The alias of the root of a subquery may be generated.
+			root.table === relation ||
+			relations.follows(relation, table) ||
+			ranges.some(({ alias }) => alias === relation)
+		)
+			continue;
 		const readers = ranges.filter((range) => range.table === relation);
 		if (readers.length > 0)
 			throw new InvalidOperationError(
@@ -252,10 +260,22 @@ function refuseUnjoinedRelationRefs(
 					field,
 					table,
 					relation,
-					readers.map(({ alias }) => alias),
+					root.table === table,
+					readers.map((range) => relations.includedAs(range) ?? range.alias),
 				),
 			);
 	}
+}
+
+/** Whether a selected column or aggregate is returned under this name. */
+function namesOutput(select: QueryIntent['select'], name: string): boolean {
+	const outputs =
+		select?.type === 'expressions'
+			? select.columns
+			: select?.type === 'aggregate'
+				? select.aggregates
+				: [];
+	return outputs.some((output) => 'as' in output && output.as === name);
 }
 
 /** HAVING's aggregate aliases: builder aggregates and aggregate columns with a field. */
@@ -990,7 +1010,7 @@ export function resolveReportIncludes(
 		joins.filter(({ kind }) => kind === 'table').map(({ range }) => range),
 		(table, relation) => model?.getRelation(`${table}.${relation}`)?.target,
 	);
-	refuseUnjoinedRelationRefs(intent, relations, visible);
+	refuseUnjoinedRelationRefs(intent, relations, rootRange, visible);
 	/** The range of an include, then its sources up to the root. */
 	const lineOf = (node: ResolvedIncludeNode): readonly ResolvedRange[] => {
 		const line = [node.targetRange];

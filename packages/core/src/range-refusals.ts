@@ -77,10 +77,15 @@ export function unjoinedRefMessage(
 	path: string,
 	table: string,
 	relation: string,
-	/** The ranges that read the table of that name. */
-	aliases: readonly string[],
+	/** The query reads `table` at its root, so `.join()` can name the relation. */
+	fromRoot: boolean,
+	/** The names that read the other joins of the table. */
+	names: readonly string[],
 ): string {
-	return `path ${quoted(path)} starts at table ${quoted(table)}, from which this query joins no ${quoted(relation)}. Join ${quoted(relation)} to read it. To read another joined row, write its alias as a string: ${quotedNames(aliases)}.`;
+	const join = fromRoot
+		? `Add .join(${quoted(relation)})`
+		: `Join the relation ${quoted(relation)} of ${quoted(table)}`;
+	return `path ${quoted(path)} starts at table ${quoted(table)}, from which this query joins no ${quoted(relation)}. ${join} to read it. To read another joined row, write its name as a string: ${quotedNames(names)}.`;
 }
 
 /** Added to the refusal of a column that the root of the query lacks. */

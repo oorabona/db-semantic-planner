@@ -600,12 +600,12 @@ export class QueryBuilderImpl<TResult = unknown>
 						'orderBy',
 						'an orderBy list element must be { column, direction?, nulls? }; use orderBy(x) for a single column',
 					);
-				const item = spec as OrderBySpec;
+				const { column, direction: way, nulls } = spec as OrderBySpec;
 				builder.orderByIntents.push(
-					orderingOf(item.column, item.direction ?? 'asc', item.nulls, true),
+					orderingOf(column, way ?? 'asc', nulls, true),
 				);
 				builder.typedRelationRefs.push(
-					...typedRelationRefs('orderBy', [item.column]),
+					...typedRelationRefs('orderBy', [column]),
 				);
 			}
 			return builder;
@@ -1476,14 +1476,17 @@ export class QueryBuilderImpl<TResult = unknown>
 		if (this.joinIntents.length > 0) {
 			intent.joins = [...this.joinIntents];
 		}
-		const unjoined = this.typedRelationRefs.filter(
+		// A hook may remove the join.
+		const mayChange = (this.ctx.hookStore?.beforeQuery.length ?? 0) > 0;
+		const toCheck = this.typedRelationRefs.filter(
 			(ref) =>
+				mayChange ||
 				!this.joinIntents.some(
 					(join) => 'relation' in join && join.relation === ref.relation,
 				),
 		);
-		if (unjoined.length > 0)
-			Object.assign(intent, { [TYPED_RELATION_REFS]: unjoined });
+		if (toCheck.length > 0)
+			Object.assign(intent, { [TYPED_RELATION_REFS]: toCheck });
 
 		return intent as QueryIntent;
 	}
@@ -2002,8 +2005,8 @@ function isPlainOptions(value: unknown): value is object {
 }
 
 /**
- * The leaves of a position that are columns of one relation. A longer path never
- * reads a table by its name.
+ * The leaves of a position that are columns of one relation. A longer path is
+ * not recorded, so it is not checked.
  */
 function typedRelationRefs(
 	position: TypedRelationRef['position'],

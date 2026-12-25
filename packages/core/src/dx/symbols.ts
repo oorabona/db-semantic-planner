@@ -221,14 +221,13 @@ export interface TypedRelationRef {
 }
 
 /**
- * The typed refs of a query whose relation no `.join()` of the query names. The
- * intent holds each as text; planning reads here that it was not written as
- * text. An intent that has this key is never cached. It is enumerable, so a hook
- * that copies the intent keeps it.
+ * The key of an intent that lists its typed refs of a relation. The intent holds
+ * each ref as text; planning reads here that it was not written as text. Without
+ * a `beforeQuery` hook, a ref whose relation a `.join()` names is left out: an
+ * intent that has this key is never cached. The key and its value are plain data,
+ * so a hook that copies the intent keeps them.
  */
-export const TYPED_RELATION_REFS: unique symbol = Symbol.for(
-	'dbsp:typedRelationRefs',
-);
+export const TYPED_RELATION_REFS = 'typedRelationRefs';
 
 /**
  * Brand of every other builder (set operations, CTE, recursive, NQL, insert,
