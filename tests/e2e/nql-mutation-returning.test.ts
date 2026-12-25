@@ -128,6 +128,10 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read 'posts.id' in a separate query.",
 		],
 		[
+			"update employees set name = 'b' where id = 1 | select posts.id as n",
+			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read 'posts.id' in a separate query.",
+		],
+		[
 			'update employees set level = 1 where id > 0 | select distinct level',
 			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
 		],
@@ -193,6 +197,45 @@ delete from employees where name = 'ann' | select id`;
 		);
 		expect(await deleted.all()).toEqual([{ id: 1 }]);
 		expect(await rows()).toEqual([{ ...SEED[1], name: 'z' }]);
+	});
+
+	it('inserts, upserts and filters the table when a binding has its name (#2045)', async () => {
+		const { db } = await watchedOrm();
+		const bound = 'employees | where level > 5 | select id | bind employees\n';
+		const run = (text: string) =>
+			db.nql<{ id: number; name: string }>([
+				bound + text,
+			] as unknown as TemplateStringsArray);
+		const inserted = run(
+			"insert into employees set id = 3, name = 'cy', level = 1 | select id, name",
+		);
+		expect(inserted.dump().sql).toBe(
+			'WITH employees AS (SELECT employees.id FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) INSERT INTO nql_mutation_returning_e2e.employees (id, name, level) VALUES ($2, $3, $4) RETURNING employees.id AS id, employees.name AS name',
+		);
+		expect(await inserted.all()).toEqual([{ id: 3, name: 'cy' }]);
+		const upserted = run(
+			"upsert into employees on id set id = 1, name = 'z', level = 5 | select id, name",
+		);
+		expect(await upserted.all()).toEqual([{ id: 1, name: 'z' }]);
+		// After the subquery, which reads the binding, level is the table's.
+		const updated = run(
+			"update employees set name = 'y' where id in (employees | select id) and level > 6 | select id, name",
+		);
+		expect(updated.dump().sql).toBe(
+			'WITH employees AS (SELECT employees.id FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) UPDATE nql_mutation_returning_e2e.employees SET name = $2 WHERE employees.id = ANY (SELECT employees_subq_0.id FROM employees AS employees_subq_0) AND employees.level > $3 RETURNING employees.id AS id, employees.name AS name',
+		);
+		expect(await updated.all()).toEqual([{ id: 2, name: 'y' }]);
+		expect(await rows()).toEqual([
+			{ ...SEED[0], name: 'z' },
+			{ ...SEED[1], name: 'y' },
+			{ id: 3, name: 'cy', level: 1 },
+		]);
+		// A relation path is read on the table, not refused as a path over a binding.
+		expect(() =>
+			run("delete from employees where posts.title = 'x' | select id").dump(),
+		).toThrow(
+			"condition 'posts.title': 'posts' is not a relation of table 'employees'. Table 'employees' has no relation.",
+		);
 	});
 
 	it('computes an expression from the bound rows of the mutation', async () => {
