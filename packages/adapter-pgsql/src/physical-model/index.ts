@@ -157,14 +157,10 @@ export interface PgComputedNameCollision {
  */
 export function assertPgComputedNamesAreFree(
 	physical: PgPhysicalModel,
-	creates: (
-		owner: PgComputedNameOwner,
-		collision: PgPhysicalNameCollision,
-	) => boolean,
+	creates: (owner: PgComputedNameOwner) => boolean,
 ): void {
-	const refused = physical.computedNameCollisions.find(
-		({ owners, collision }) =>
-			owners.some((owner) => creates(owner, collision)),
+	const refused = physical.computedNameCollisions.find(({ owners }) =>
+		owners.some(creates),
 	);
 	if (refused !== undefined)
 		throw new PgPhysicalNameCollisionError(refused.collision, refused.remedy);
@@ -975,10 +971,14 @@ export function createPgPhysicalModel(
 		sequences,
 		physical ? name : (value) => value,
 	);
-	// A computed name leads nowhere when a declared constraint has it, as written or in the database,
-	// or when another object of the model claims it: it could lead to another constraint.
+	// A computed name that another constraint of the table has, as written or in the database, could lead
+	// to that one. The names of another table cannot: PostgreSQL looks in the target table only.
 	const disputedNames = new Set(
-		claims.computedCollisions.map(({ collision }) => collision.physicalName),
+		claims.computedCollisions.flatMap(({ collision }) =>
+			collision.namespace === 'constraint'
+				? [`${collision.table}\0${collision.physicalName}`]
+				: [],
+		),
 	);
 	const declaredNames = new Set(
 		entries.flatMap(({ logical }) =>
@@ -992,7 +992,7 @@ export function createPgPhysicalModel(
 		...computedEntries.filter(
 			({ logical, physical }) =>
 				logical.kind !== 'constraint' ||
-				(!disputedNames.has(physical) &&
+				(!disputedNames.has(`${tableNames.get(logical.table)}\0${physical}`) &&
 					!declaredNames.has(`${logical.table}\0${logical.name}`)),
 		),
 	]);

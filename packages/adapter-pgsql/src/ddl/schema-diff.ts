@@ -2169,50 +2169,22 @@ function assertComputedNamesOfPlanAreFree(
 ): void {
 	const key = (...parts: readonly (string | undefined)[]) => parts.join('\0');
 	const creations = new Set<string>();
-	const declared = new Set<string>();
-	for (const change of changes) {
-		const { kind, table, column, meta } = change;
-		const constraint = (name: string) =>
-			declared.add(key('constraint', table, name));
-		const relation = (name: string) =>
-			declared.add(key('pg_class', undefined, name));
+	for (const { kind, table, column, meta } of changes) {
 		if (kind === 'create_table' || kind === 'add_primary_key')
 			creations.add(key(kind, table));
-		else if (
-			kind === 'add_column' ||
-			(kind === 'alter_column_unique' && meta?.unique === true)
-		)
+		// For a new column PostgreSQL chooses a free name itself.
+		else if (kind === 'alter_column_unique' && meta?.unique === true)
 			creations.add(key(kind, table, column));
-		else if (kind === 'add_check_constraint') {
-			const check = meta?.check as CheckConstraintIR | undefined;
-			if (check !== undefined) constraint(check.name);
-		} else if (kind === 'add_foreign_key') {
-			const fk = meta?.fk as ForeignKeyIR | undefined;
-			if (fk !== undefined) constraint(foreignKeyLabel(fk));
-		} else if (kind === 'add_unique_constraint') {
-			const name = uniqueConstraintForChange(change)?.name;
-			if (name !== undefined) {
-				constraint(name);
-				relation(name);
-			}
-		} else if (kind === 'create_index') {
-			const name = indexForChange(change)?.name;
-			if (name !== undefined) relation(name);
-		}
 	}
 	assertPgComputedNamesAreFree(
 		physical,
-		({ table, column }, collision) =>
+		({ table, column }) =>
 			creations.has(key('create_table', table)) ||
-			(column === undefined
-				? creations.has(key('add_primary_key', table))
-				: creations.has(key('alter_column_unique', table, column)) ||
-					// PostgreSQL gives a new column a free name, but it does so before it creates
-					// the declared object, which then finds its own name taken.
-					(creations.has(key('add_column', table, column)) &&
-						declared.has(
-							key(collision.namespace, collision.table, collision.physicalName),
-						))),
+			creations.has(
+				column === undefined
+					? key('add_primary_key', table)
+					: key('alter_column_unique', table, column),
+			),
 	);
 }
 

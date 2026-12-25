@@ -1512,14 +1512,25 @@ function upAddCheckConstraint(
 			'migration check constraint expression',
 		);
 	}
+	return addCheckConstraintSQL(
+		qualifyTable(change.table, schemaName),
+		check.name,
+		canonicalCheck ? escapeCanonicalSqlLiterals(expression) : expression,
+	);
+}
+
+/** Can run again. The name of a constraint that is not a CHECK stays an error: the CHECK would be missing. */
+function addCheckConstraintSQL(
+	table: string,
+	name: string,
+	clause: string,
+): string {
+	const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
 	return buildDoBlock(
-		'BEGIN ALTER TABLE ' +
-			qualifyTable(change.table, schemaName) +
-			' ADD CONSTRAINT ' +
-			quoteIdent(check.name, 'alias') +
-			' ' +
-			(canonicalCheck ? escapeCanonicalSqlLiterals(expression) : expression) +
-			'; EXCEPTION WHEN duplicate_object THEN NULL; END',
+		`BEGIN ALTER TABLE ${table} ADD CONSTRAINT ${quoteIdent(name, 'alias')} ${clause}; ` +
+			'EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint ' +
+			`WHERE conrelid = ${literal(table)}::pg_catalog.regclass AND conname = ${literal(name)} AND contype = 'c') ` +
+			'THEN RAISE; END IF; END',
 	);
 }
 
@@ -2141,16 +2152,10 @@ function changeToDownSQL(
 				);
 			}
 			return {
-				sql: buildDoBlock(
-					'BEGIN ALTER TABLE ' +
-						qualifyTable(change.table, schemaName) +
-						' ADD CONSTRAINT ' +
-						quoteIdent(check.name, 'alias') +
-						' ' +
-						(canonicalCheck
-							? escapeCanonicalSqlLiterals(expression)
-							: expression) +
-						'; EXCEPTION WHEN duplicate_object THEN NULL; END',
+				sql: addCheckConstraintSQL(
+					qualifyTable(change.table, schemaName),
+					check.name,
+					canonicalCheck ? escapeCanonicalSqlLiterals(expression) : expression,
 				),
 				// Allowlisted: re-adds the dropped CHECK constraint from metadata.
 				destructive: false,

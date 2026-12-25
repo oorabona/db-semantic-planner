@@ -3425,15 +3425,21 @@ void dbSchema.tables.parents.child;
 						),
 						claimed: 'column-UNIQUE userAccounts.areaCode',
 					},
-					// A new column takes the name before the declared object is created.
-					...[named, check, index].map((options) => ({
-						...create(without, options),
-						claimed: 'column-UNIQUE',
-					})),
 				]) {
 					const db = await database(sql);
 					await expect(compare(db, model, 'snake_case')).rejects.toThrow(
 						`is claimed by ${claimed}`,
+					);
+				}
+				// A new column takes the name before the declared object is created: PostgreSQL refuses that one.
+				for (const options of [named, check, index]) {
+					const db = await database(without);
+					const { model } = create('', options);
+					const [add, second, ...rest] = await compare(db, model, 'snake_case');
+					expect(rest).toEqual([]);
+					await db.pool.query(add!);
+					await expect(db.pool.query(second!)).rejects.toThrow(
+						'already exists',
 					);
 				}
 				for (const existing of [
@@ -3452,13 +3458,28 @@ void dbSchema.tables.parents.child;
 					await db.pool.query(statements[0]!);
 					expect(await compare(db, model, 'snake_case')).toEqual([]);
 				}
+				// The statement of a CHECK can run again.
+				const db = await database(
+					'CREATE TABLE $S.user_accounts (id integer PRIMARY KEY, area_code integer CONSTRAINT c_uq UNIQUE, area integer)',
+				);
+				const statements = await compare(
+					db,
+					create('', check).model,
+					'snake_case',
+				);
+				expect(statements).toHaveLength(1);
+				await db.pool.query(statements[0]!);
+				await db.pool.query(statements[0]!);
+				expect(
+					await compare(db, create('', check).model, 'snake_case'),
+				).toEqual([]);
 			});
 
-			it('takes no computed name in ON CONFLICT that two objects can have', async () => {
+			it('takes no computed name in ON CONFLICT that two constraints of the table can have', async () => {
 				const long = 'c'.repeat(50);
 				const { pool, source, read, connect } = await database(
-					`CREATE TABLE $S.employees (id integer PRIMARY KEY, ${long}_aaaaaaa1 integer UNIQUE, ${long}_aaaaaaa2 integer UNIQUE, note text);
-					CREATE TABLE $S.badges (id integer PRIMARY KEY, area_code integer UNIQUE);
+					`CREATE TABLE $S.employees (id integer CONSTRAINT pk_employees PRIMARY KEY, ${long}_aaaaaaa1 integer UNIQUE, ${long}_aaaaaaa2 integer UNIQUE, note text);
+					CREATE TABLE $S.badges (id integer PRIMARY KEY, area_code integer UNIQUE, note text);
 					CREATE TABLE $S.badges_area (id integer PRIMARY KEY, code integer UNIQUE);
 					INSERT INTO $S.employees VALUES (1, 10, 20, 'a'), (2, 11, 21, 'b');`,
 					'preserve',
@@ -3489,25 +3510,42 @@ void dbSchema.tables.parents.child;
 					{ id: 1, note: 'a' },
 					{ id: 2, note: 'b' },
 				]);
-				for (const [table, column] of [
-					['badges', 'area_code'],
-					['badges_area', 'code'],
-				] as const) {
-					const upsert = () =>
-						orm.upsert(table).values([{ id: 1, [column]: 1 }] as never);
-					expect(() =>
-						upsert()
-							.onConflictConstraint('badges_area_code_key')
-							.doNothing()
-							.dump(),
-					).toThrow('is absent from the physical model');
-					expect(
-						upsert()
-							.onConflict([column] as never)
-							.doNothing()
-							.dump().sql,
-					).toContain(`ON CONFLICT (${column}) DO NOTHING`);
-				}
+				// A computed name that no other constraint has still works.
+				await orm
+					.upsert('employees')
+					.values([{ ...row, id: 2 }] as never)
+					.onConflictConstraint('pk_employees')
+					.doUpdate({ note: 'key' })
+					.execute();
+				expect(
+					(
+						await pool.query(
+							`SELECT id, note FROM "${source}".employees ORDER BY id`,
+						)
+					).rows,
+				).toEqual([
+					{ id: 1, note: 'a' },
+					{ id: 2, note: 'key' },
+				]);
+				// The same name on two tables leads each time to the table of the statement.
+				await pool.query(`INSERT INTO "${source}".badges VALUES (1, 10, 'a');`);
+				await orm
+					.upsert('badges')
+					.values([{ id: 2, area_code: 10, note: 'b' }] as never)
+					.onConflictConstraint('badges_area_code_key')
+					.doUpdate({ note: 'b' })
+					.execute();
+				expect(
+					(await pool.query(`SELECT * FROM "${source}".badges`)).rows,
+				).toEqual([{ id: 1, area_code: 10, note: 'b' }]);
+				await expect(
+					orm
+						.upsert('badges_area')
+						.values([{ id: 1, code: 1 }] as never)
+						.onConflictConstraint('badges_area_code_key')
+						.doNothing()
+						.execute(),
+				).rejects.toThrow('does not exist');
 			});
 
 			it('migrates a database that has both names, and creates no table that needs both', async () => {
