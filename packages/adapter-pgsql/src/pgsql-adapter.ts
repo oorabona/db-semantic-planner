@@ -249,7 +249,13 @@ import {
 	takeJsonNullCells,
 	verifyReturnedArray,
 } from './json-array-cells.js';
-import { type ListRead, readList, UnreadJson } from './list-values.js';
+import {
+	JsonParserFailure,
+	jsonText,
+	type ListRead,
+	readList,
+	UnreadJson,
+} from './list-values.js';
 import {
 	decodeMatchInput,
 	matchInputResultFor,
@@ -602,7 +608,7 @@ function readResultLists(
 				cell instanceof UnreadJson
 					? cell.text
 					: typeof cell === 'string' || Buffer.isBuffer(cell)
-						? String(cell)
+						? jsonText(cell)
 						: JSON.stringify(cell);
 			row[position] = readList(json, read.list, read.key, parserOf);
 		}
@@ -644,7 +650,10 @@ function readResultIncludes(
 
 function assertIncludesRead(result: QueryResult): void {
 	const failed = failedIncludedReads.get(result);
-	if (failed !== undefined) markCompletedStatementError(failed.error);
+	if (failed === undefined) return;
+	// The error of the client's own parser stays as the driver raises it.
+	if (failed.error instanceof JsonParserFailure) throw failed.error.thrown;
+	markCompletedStatementError(failed.error);
 }
 
 function markCompletedStatementError(error: unknown): never {
@@ -10073,9 +10082,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								deferredParsers.push(parse);
 								return asReceived;
 							}
-							if (includes?.lists !== undefined && oid === 114)
+							// A distinct list is jsonb.
+							if (
+								includes?.lists !== undefined &&
+								(oid === 114 || oid === 3802)
+							)
 								return (value: string | Buffer) =>
-									new UnreadJson(String(value), () => parse(value));
+									new UnreadJson(value, () => parse(value));
 							if (format === 'binary') return parse;
 							return markJsonNulls && decodedJsonKind(oid) === 'json'
 								? markJsonNullCells(parser, String)

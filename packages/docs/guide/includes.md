@@ -398,19 +398,25 @@ shops | select id | bind s
 s | select id, sales.amount as amounts
 ```
 
-PostgreSQL sends this list as JSON. dbsp reads each value as a direct select of `sales.amount` returns it: a `bigint`, the exact text of a `decimal`, a `Date`. The `js` option of the column applies. This holds when the list is selected by its name, by `*`, under another name, through other bindings and `with` queries, and in a set operation whose branches all have a list of the same type at that position.
+PostgreSQL sends this list as JSON. dbsp reads each value as a direct select of `sales.amount` returns it: a `bigint`, the exact text of a `decimal`, a `Date`. The `js` option of the column applies. This holds when the list is selected by its name, by `*`, under another name, with `distinct`, through other bindings and `with` queries, and through a to-one relation whose table is a binding that holds the list. It also holds in a `union all` whose branches all have a list of the same type at that position; when their `js` options differ, the values are read as if none had this option, as for plain columns. PostgreSQL cannot compare `json` values, so it refuses `union`, `intersect` and `except` on a list.
 
-In these cases dbsp does not know the column of the list, and the values stay as `JSON.parse()` gives them. A number beyond `Number.MAX_SAFE_INTEGER`, or with more digits than a double holds, is rounded without an error, and a date is text:
+In these cases dbsp does not know the column of the list, and the parser of the connection for JSON reads it, as for any JSON output. The default one is `JSON.parse()`: it rounds, without an error, a number beyond `Number.MAX_SAFE_INTEGER` or with more digits than a double holds, and a date is text:
 
 - a list inside an expression, such as `coalesce()` or `case`;
-- a set operation where another branch has `null`, another type or an ordinary column at that position;
+- a `union all` where another branch has `null`, a list of another type or an ordinary column at that position;
 - a list read by a scalar subquery;
-- a list whose values come from a binding or a `with` query named like the table of the relation, and a list of lists made that way;
+- a list that is built from the rows of a binding or a `with` query named like the table of the relation, also when each value is itself a list;
 - a list that such a binding holds, read with `flat`.
 
 The `js` option of the column does not change these values, and NQL has no such option on an output. Select the list itself, in its own output, to get its exact values.
 
-Inside a list, some values differ from a direct select even when dbsp knows the column. A composite value is an object with its fields. An array of a type that the driver does not parse, such as an array of an enum, is an array and not text, and an array loses its lower bounds. A type that dbsp does not know, such as one of an extension, keeps its JSON form.
+Inside a list, some values differ from a direct select even when dbsp knows the column:
+
+- PostgreSQL writes the dates of a JSON value in the ISO style. A session with another `DateStyle` changes a direct select and not a list.
+- A composite value is an object with its fields.
+- An array of an enum is an array and not text, and an array loses its lower bounds.
+- A type that dbsp does not know, such as one of an extension, keeps its JSON form. So does a domain, unless its column is declared `bigint`, `decimal`, `date`, `time` or `timestamp`.
+- A parser that your connection replaces for a type that JSON keeps, such as `text` or `integer`, does not apply.
 
 SQL reads the list as JSON: a function in the query, or a write that stores the list, gets the JSON that PostgreSQL built, with every digit. `dbsp repl` also shows that JSON.
 

@@ -183,6 +183,22 @@ const TYPES = {
 		`ROW(1, 'a b')::${SCOPE}.pair`,
 		'(1,"a b")',
 	],
+	oids: ['oid', { type: 'string', dbType: 'oid' }, '123', 123],
+	quoted: ['float8', { type: 'number', dbType: '"float8"' }, '1.75', 1.75],
+	bigs_named: [
+		'bigint[]',
+		{ type: 'bigint', dbType: '_int8' },
+		`'{${WIDE}}'`,
+		[WIDE],
+	],
+	ratio: [`${SCOPE}.ratio`, { type: 'number', dbType: 'ratio' }, '1.75', 1.75],
+	// The driver has no parser for this array.
+	circles: [
+		'circle[]',
+		{ type: 'string', dbType: 'circle[]' },
+		`'{"<(1,2),3>",NULL}'`,
+		'{"<(1,2),3>",NULL}',
+	],
 	domain_day: [
 		`${SCOPE}.day`,
 		{ type: 'date', dbType: 'day' },
@@ -263,6 +279,7 @@ beforeAll(async () => {
 		CREATE SCHEMA ${SCOPE};
 		CREATE TYPE ${SCOPE}.mood AS ENUM (E'a"b\\\\c,(d)\\n', '', U&'a\\00A0b');
 		CREATE DOMAIN ${SCOPE}.day AS date;
+		CREATE DOMAIN ${SCOPE}.ratio AS float8;
 		CREATE TYPE ${SCOPE}.pair AS (n integer, label text);
 		CREATE TABLE ${SCOPE}.tops (id integer PRIMARY KEY, ${columns});
 		CREATE TABLE ${SCOPE}.mids (
@@ -447,15 +464,19 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 			row: Row | undefined,
 			filled: number,
 			empty: number,
+			hierarchy = false,
 		): void => {
 			for (const name of NAMES) {
 				const values = listOf(row?.[name]);
-				const present = values.filter((value) => value !== null);
-				const kept = name === 'doc_null' ? 0 : filled;
-				expect([name, values.length, present]).toEqual([
+				// A to-many list ends with its missing values; a hierarchy has no order.
+				if (hierarchy)
+					values.sort((left, right) => +(left === null) - +(right === null));
+				expect([name, values]).toEqual([
 					name,
-					filled + empty,
-					Array.from({ length: kept }, () => expected[name]),
+					[
+						...Array.from({ length: filled }, () => expected[name]),
+						...Array.from({ length: empty }, () => null),
+					],
 				]);
 			}
 		};
@@ -471,13 +492,13 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 		const mids = await nql(
 			`mids | select id | bind m\nm | select id, ${lists('descendant')}`,
 		);
-		checkLists(byId(mids, 1), 2, 2);
-		checkLists(byId(mids, 3), 1, 1);
-		checkLists(byId(mids, 5), 0, 0);
+		checkLists(byId(mids, 1), 2, 2, true);
+		checkLists(byId(mids, 3), 1, 1, true);
+		checkLists(byId(mids, 5), 0, 0, true);
 		const up = await nql(
 			`mids | select id, bossId | bind m\nm | select id, ${lists('ascendant')}`,
 		);
-		checkLists(byId(up, 4), 2, 0);
+		checkLists(byId(up, 4), 2, 0, true);
 	});
 });
 
@@ -798,7 +819,10 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 	const valuesOf = (rows: readonly Row[]) =>
 		rows
 			.map(({ id, v }) => ({ id, v }))
-			.sort((left, right) => left.id - right.id || (left.v === null ? -1 : 0))
+			.sort(
+				(left, right) =>
+					left.id - right.id || (String(left.v) < String(right.v) ? -1 : 1),
+			)
 			.map(({ v }) => v);
 	const first = [2n, WIDE];
 	const second = [2n, 3n];
@@ -815,6 +839,16 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 			'in each branch of a set operation',
 			'l | select id, v | union all (l | select id, v)',
 			[first, first, second, second],
+		],
+		[
+			'under another name in the other branch',
+			'l | select id, v | union all (l | select id, v as w)',
+			[first, first, second, second],
+		],
+		[
+			'without repeated rows',
+			's | select distinct id, sales.amount as v',
+			[first, second],
 		],
 		[
 			'by star in each branch of a set operation',
@@ -847,12 +881,32 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 		[
 			'a set operation with another column',
 			'l | select id, v | union all (l | select id, n as v)',
-			[rounded, [1, 2], [2, 3], [3, 4]],
+			[[1, 2], rounded, [2, 3], [3, 4]],
 		],
 		[
 			'a set operation with null',
 			'l | select id, null as v | union all (l | select id, v)',
-			[null, rounded, null, [2, 3]],
+			[rounded, null, [2, 3], null],
+		],
+		[
+			'a set operation with a list of another type',
+			's | select id, sales.amount as v | union all (s | select id, sales.id as v)',
+			[[1, 2], rounded, [2, 3], [3, 4]],
+		],
+		[
+			'a set operation with a list of arrays',
+			's | select id, sales.amount as v | union all (s | select id, sales.ids as v)',
+			[
+				rounded,
+				[[9007199254740992], [9007199254740992]],
+				[2, 3],
+				[[9007199254740992], [9007199254740992]],
+			],
+		],
+		[
+			'a relation whose table is a with query',
+			'with sales as (l | select id, id as shopId, n as amount)\ns | select id, sales.amount as v',
+			[[[1, 2]], [[3, 4]]],
 		],
 		[
 			'a scalar subquery',
@@ -968,8 +1022,199 @@ s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
 
 	it('leaves the JSON of the list to PostgreSQL', async () => {
 		const query = await nql(
-			"with c as (l | select id, v)\nc | select id, json_path_text(v, '0') as v",
+			"with c as (l | select id, v)\nc | select id, json_path_text(v, '1') as v",
 		);
-		expect(valuesOf(await query.all())).toEqual(['2', '2']);
+		expect(valuesOf(await query.all())).toEqual([`${WIDE}`, '3']);
+	});
+
+	it('reads every list of a star', async () => {
+		const rows = await (await nql('l | where id = 1')).all();
+		expect(rows).toEqual([
+			{
+				id: 1,
+				v: first,
+				t: [
+					new Date('2026-01-02T03:04:05.000Z'),
+					new Date('2026-01-03T03:04:05.000Z'),
+				],
+				n: [1, 2],
+			},
+		]);
+	});
+
+	it('reads a list without an alias under its own name', async () => {
+		const rows = await (
+			await nql('s | where id = 1 | select sales.amount')
+		).all();
+		expect(rows).toEqual([{ 'sales.amount': first }]);
+	});
+
+	it('reads branches with other js options as plain columns', async () => {
+		const mixed = schema({
+			shops: { id },
+			sales: {
+				id: { type: 'bigint', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				amount: { type: 'bigint', js: 'number' },
+				at: 'timestamp',
+			},
+		});
+		const pool = await getTestPool();
+		await pool.query(`ALTER TABLE ${SCOPE}.sales ALTER id TYPE bigint`);
+		try {
+			const read = async (program: string) =>
+				valuesOf(await nqlOn(pool, program, mixed).all());
+			expect(
+				await read(
+					's | select id, sales.amount as v | union all (s | select id, sales.id as v)',
+				),
+			).toEqual([[1n, 2n], first, second, [3n, 4n]]);
+			expect(
+				await read(
+					'sales | where id = 2 | select id, amount as v | union all (sales | where id = 2 | select id, id as v)',
+				),
+			).toEqual([2n, 2n]);
+		} finally {
+			await pool.query(`ALTER TABLE ${SCOPE}.sales ALTER id TYPE integer`);
+		}
+	});
+
+	it('leaves a document beside a list to the parser of the client', async () => {
+		const thrown = Object.assign(new TypeError('refused'), { code: 'MINE' });
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const program = 'l | where id = 1 | select v, coalesce(n, null) as doc';
+		try {
+			const client = await pool.connect();
+			client.setTypeParser(114, 'text', (value) => `seen:${value}`);
+			client.release();
+			expect(await nqlOn(pool, program).all()).toEqual([
+				{ v: first, doc: 'seen:[1, 2]' },
+			]);
+			const again = await pool.connect();
+			again.setTypeParser(114, 'text', () => {
+				throw thrown;
+			});
+			again.release();
+			const error = await nqlOn(pool, program)
+				.all()
+				.catch((reason: unknown) => reason);
+			expect(error).toBe(thrown);
+			expect(await ormOn(pool).select('shops').columns(['id']).all()).toEqual([
+				{ id: 1 },
+				{ id: 2 },
+			]);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it('gives the parser of an array the text of a direct select', async () => {
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		try {
+			const client = await pool.connect();
+			client.setTypeParser(1182 as never, 'text', (value) => `seen:${value}`);
+			client.release();
+			const query =
+				'tops | select id | bind t\nt | where id = 1 | select mids.days as v';
+			expect(
+				await ormOn(pool)
+					.nql(Object.assign([query], { raw: [query] }))
+					.all(),
+			).toEqual([{ v: ['seen:{2026-01-02}'] }]);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it('streams the values and closes the cursor of a refused one', async () => {
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const refused = schema({
+			shops: { id },
+			sales: {
+				id,
+				shopId: ref('shops', { inverse: 'sales' }),
+				amount: { type: 'bigint', js: 'number' },
+				at: 'timestamp',
+			},
+		});
+		const stream = async (model: any, rows: unknown[]) => {
+			const adapter = createPgAdapter(pool, { schemaName: SCOPE });
+			let compiled: any;
+			const capture = Object.create(adapter, {
+				execute: {
+					value: async (query: unknown) => {
+						compiled = query;
+						return [];
+					},
+				},
+			});
+			const program = `${SOURCE}l | select id, v | order by id desc`;
+			await (createOrm({ schema: model, adapter: capture }) as any)
+				.nql(Object.assign([program], { raw: [program] }))
+				.all();
+			for await (const row of adapter.stream(compiled, { chunkSize: 1 }))
+				rows.push(row);
+		};
+		try {
+			const rows: unknown[] = [];
+			await stream(db, rows);
+			expect(rows).toEqual([
+				{ id: 2, v: second },
+				{ id: 1, v: first },
+			]);
+			const some: unknown[] = [];
+			await expect(stream(refused, some)).rejects.toThrow(RangeError);
+			expect(some).toEqual([{ id: 2, v: [2, 3] }]);
+			expect((await pool.query('SELECT name FROM pg_cursors')).rows).toEqual(
+				[],
+			);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it('is stored with every digit', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${SCOPE}.copies (id integer PRIMARY KEY, v jsonb)`,
+		);
+		const model = schema({
+			shops: { id },
+			sales: {
+				id,
+				shopId: ref('shops', { inverse: 'sales' }),
+				amount: 'bigint',
+				at: 'timestamp',
+			},
+			copies: { id, v: 'jsonb' },
+		});
+		try {
+			await nqlOn(
+				pool,
+				'l | select id, v | bind c\ninsert into copies from c',
+				model,
+			).run();
+			expect(
+				(
+					await pool.query(
+						`SELECT id, v::text FROM ${SCOPE}.copies ORDER BY id`,
+					)
+				).rows,
+			).toEqual([
+				{ id: 1, v: `[2, ${WIDE}]` },
+				{ id: 2, v: '[2, 3]' },
+			]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCOPE}.copies`);
+		}
 	});
 });
