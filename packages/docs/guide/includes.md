@@ -153,6 +153,8 @@ The provisional refusal applies to the query's includes (any strategy, NQL relat
 To-one join includes accept omitted `select`, `select: { type: 'all' }`, or `select: { type: 'fields', fields: [...] }` with plain column names and no `'*'`.
 A non-recursive include refuses `cte`, whether a relation hint or `defaultIncludeStrategy` selects it: only a recursive include reads its relation through a CTE.
 
+In NQL, the relations that a query reads from a binding always use `json_agg`, whatever their hint.
+
 ### Include Options Reference
 
 | Option | Type | Description |
