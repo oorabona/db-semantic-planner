@@ -99,6 +99,17 @@ export type ManagedStepLifecycle =
 			readonly declaration: TableReaddressDeclaration;
 	  };
 
+/**
+ * The digest of a creation step's intent and the format it was computed in.
+ * Two digests are compared only when their formats are equal.
+ */
+export interface ManagedStepCreationDigest {
+	/** A positive integer. */
+	readonly format: number;
+	/** 64 lowercase hexadecimal characters. */
+	readonly digest: string;
+}
+
 /** A digest-covered, ordered unit of managed DDL. */
 export interface NormalizedManagedStep {
 	readonly stepKey: string;
@@ -121,6 +132,8 @@ export interface NormalizedManagedStep {
 	readonly classification: ManagedStepClassification;
 	readonly requiresVacancy: boolean;
 	readonly expectedDeclaration?: LedgerPayload;
+	/** The digest of this creation's intent, compared when a stored plan is replayed. */
+	readonly creationDigest?: ManagedStepCreationDigest;
 	readonly expectedCatalogueIdentity?: import('./resource.js').CatalogueIdentity;
 	readonly selection?: ManagedStepSelectionRequirement;
 	readonly lifecycle?: ManagedStepLifecycle;

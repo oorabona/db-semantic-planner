@@ -17,6 +17,7 @@ export {
 	type ComparePgDeclaredAdoptionSchemaInput,
 	comparePgDatabaseSchema,
 	comparePgDeclaredAdoptionSchema,
+	lookupIndexHistory,
 	modelForDeclaredAdoption,
 	modelForRecordedAdoption,
 	type PgAdoptionComparisonExecutor,
@@ -72,6 +73,8 @@ export {
 } from './transition/converge.js';
 export { readStaleIndexCandidates } from './transition/converge-index-plan.js';
 export {
+	type CreationUnverifiedEntry,
+	type CreationUnverifiedReason,
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,
 } from './transition/generator-execution.js';

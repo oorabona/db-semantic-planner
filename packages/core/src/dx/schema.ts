@@ -1961,23 +1961,22 @@ function buildPseudoColumns(
 ): PseudoColumnMetadata[] {
 	const pseudoColumns: PseudoColumnMetadata[] = [];
 	const refs = refsByTable.get(tableName) ?? [];
-	const referenced = new Map(
-		foreignKeys.map((fk) => [fk.columns[0], fk.references.columns[0]]),
-	);
 
 	for (const ref of refs) {
-		const target = referenced.get(ref.columnName);
 		if (
-			target !== undefined &&
 			!hasExternalSchema(ref.options.schema) &&
 			ref.options.roles &&
 			ref.target === tableName
 		) {
+			const referencedColumn = foreignKeys.find(
+				(fk) => fk.columns.length === 1 && fk.columns[0] === ref.columnName,
+			)?.references.columns[0];
+			if (referencedColumn === undefined) continue;
 			pseudoColumns.push(
 				createPseudoColumnMetadata(
 					tableName,
 					ref.columnName,
-					target,
+					referencedColumn,
 					ref.options.roles.parent,
 					ref.options.roles.children,
 				),

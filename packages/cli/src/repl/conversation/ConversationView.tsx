@@ -9,9 +9,10 @@
  * - full: everything inline (legacy behavior)
  */
 
-import { Box, Text } from 'ink';
+import { Box } from 'ink';
 import React from 'react';
 import { OutputDisplay } from '../components/OutputDisplay.js';
+import { Text } from '../components/Text.js';
 import type { OutputLayout, PlanVerbosity } from '../engine/engine-types.js';
 import {
 	describeError,

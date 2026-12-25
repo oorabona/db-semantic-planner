@@ -277,6 +277,66 @@ describe('dbsp apply contract and policy', () => {
 		},
 	);
 
+	it('prints the refusal with the steps that are done when a removal is refused later', () => {
+		const text = formatApplyHuman({
+			outcome: 'partially-applied',
+			runId: 'run-1',
+			result: {
+				outcome: 'partially-applied',
+				detail: 'operator acceptance is absent',
+				completedStepKeys: ['generator:0'],
+				notStartedStepKeys: ['generator:1'],
+				refusal: { withheldAuthority: 'operator acceptance' },
+			},
+			refusal: {
+				code: 'ERR-04',
+				address: {
+					databaseId: 'db',
+					schema: 'app',
+					kind: 'table',
+					name: 'old_items',
+				},
+				refusal: {
+					cause: 'the cause',
+					state: 'managed',
+					withheldAuthority: 'operator acceptance',
+					resolvingCommand: 'dbsp apply',
+				},
+			} as never,
+		});
+		expect(text.split('\n')).toEqual([
+			'partially-applied: run-1',
+			'completed: generator:0',
+			'not started: generator:1',
+			'refusal: the cause',
+			'address: {"databaseId":"db","schema":"app","kind":"table","name":"old_items"}',
+			'state: managed',
+			'withheld authority: operator acceptance',
+			'resolving command: dbsp apply',
+			'detail: operator acceptance is absent',
+		]);
+	});
+
+	it('names the steps that are done and those that are not when an apply stops', () => {
+		expect(
+			formatApplyHuman({
+				outcome: 'partially-applied',
+				runId: 'run-1',
+				result: {
+					outcome: 'partially-applied',
+					detail: 'containment closure is undecidable',
+					completedStepKeys: ['drop:a\nb', 'drop:c'],
+					notStartedStepKeys: ['drop:d'],
+				},
+			}).split('\n'),
+		).toEqual([
+			'partially-applied: run-1',
+			'completed: drop:a\\nb, drop:c',
+			'not started: drop:d',
+			'detail: containment closure is undecidable',
+		]);
+	});
+
 	it('escapes the human heading and plan-digest detail without adding diagnostic lines', () => {
 		const runId = 'run-1\n\u001b[31m';
 		const recoveryText = formatApplyHuman({

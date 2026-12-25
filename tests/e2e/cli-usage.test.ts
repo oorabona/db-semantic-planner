@@ -26,20 +26,28 @@ function execute(
 	directory: string,
 	args: readonly string[],
 	timeZone?: string,
+	terminals: readonly ('stdout' | 'stderr')[] = [],
 ) {
 	const cliPath = fileURLToPath(
 		new URL('../../packages/cli/src/index.ts', import.meta.url),
 	);
-	return spawnSync(process.execPath, ['--import', 'tsx', cliPath, ...args], {
-		cwd: directory,
-		encoding: 'utf8',
-		env: {
-			...process.env,
-			FORCE_COLOR: '0',
-			NO_COLOR: undefined,
-			...(timeZone && { TZ: timeZone }),
+	const imports = ['tsx'];
+	for (const stream of terminals)
+		imports.push(`data:text/javascript,process.${stream}.isTTY=true`);
+	return spawnSync(
+		process.execPath,
+		[...imports.flatMap((name) => ['--import', name]), cliPath, ...args],
+		{
+			cwd: directory,
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				FORCE_COLOR: '0',
+				NO_COLOR: undefined,
+				...(timeZone && { TZ: timeZone }),
+			},
 		},
-	});
+	);
 }
 
 afterEach(async () => {
@@ -686,6 +694,62 @@ export default schema({
 			}, 60_000);
 		},
 	);
+
+	it('writes control characters in a printable form on a terminal only', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		await (await getTestPool()).query(
+			`CREATE TABLE ${quoteIdent(schema)}."t\u001b[2J" (id integer)`,
+		);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({});\n",
+		);
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			[
+				'.output csv',
+				"!SELECT chr(27) || '[2J' || chr(155) || chr(9) || 'x' AS v",
+				"!SELECT 'a' || chr(13) || 'b' || chr(127) || 'é' AS w",
+				'.output json',
+				"!SELECT chr(27) || '[2J' || chr(155) || chr(9) || 'x' AS v",
+				"!DO $$ BEGIN RAISE EXCEPTION 'refused%', chr(27) || '[2J'; END $$",
+			].join('\n'),
+		);
+		const repl = ['repl', '--db', databaseUrl, '--input', 'input.dbsp'];
+		const shown = execute(directory, repl, undefined, ['stdout']);
+		expect(shown.stdout).toContain('\nv\n\\u001b[2J\\u009b\tx\n');
+		expect(shown.stdout).toContain('"v": "\\u001b[2J\\u009b\\tx"');
+		expect(shown.stdout).toContain('a\\u000db\\u007fé');
+		expect(shown.stdout).toContain('refused\\u001b[2J\n');
+		expect(shown.stdout).not.toMatch(/[^\P{Cc}\n\t]/u);
+		const piped = execute(directory, repl);
+		expect(piped.stdout).toContain('\nv\n\u001b[2J\u009b\tx\n');
+		expect(piped.stdout).toContain('"v": "\\u001b[2J\u009b\\tx"');
+		expect(piped.stdout).toContain('a\rb\u007fé');
+		expect(piped.stdout).toContain('refused\u001b[2J\n');
+
+		const verify = ['verify', '--db', databaseUrl, '--schema-name', schema];
+		const drift = execute(directory, verify, undefined, ['stdout']).stdout;
+		expect(drift).toContain('Drop table "t\\u001b[2J"\n');
+		expect(drift).not.toContain('\u001b');
+		expect(execute(directory, verify, undefined, ['stderr']).stdout).toContain(
+			'Drop table "t\u001b[2J"\n',
+		);
+
+		const missing = ['repl', '--input', 'none\u001b[2J.dbsp'];
+		const refused = execute(directory, missing, undefined, ['stderr']);
+		expect(refused.stderr).toContain('none\\u001b[2J.dbsp');
+		expect(refused.stderr).not.toContain('\u001b');
+		expect(execute(directory, missing, undefined, ['stdout']).stderr).toContain(
+			'none\u001b[2J.dbsp',
+		);
+	}, 60_000);
 
 	it('keeps the existing CLI target when the session defaults to a different schema', async () => {
 		const databaseUrl = process.env.DATABASE_URL;

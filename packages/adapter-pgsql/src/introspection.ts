@@ -118,7 +118,8 @@ export interface IntrospectionOptions extends SchemaScopeOptions {
 	 * Read every column and the whole key of each table that is read, also those the
 	 * role of the connection cannot select, and warn about such columns. The model then
 	 * describes the database: a query built on it can name a column the role cannot read.
-	 * Without it, the model has only the columns the role holds a privilege on, and a
+	 * Without it, the model has only the columns information_schema shows the role (those
+	 * it holds a privilege on, every column to a member of the owning role), and a
 	 * primary key only when information_schema shows the role every member of it; a
 	 * warning names a table whose key it leaves out.
 	 */
@@ -2297,7 +2298,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 	if (!pkCols) {
 		ctx.warnings.push(
 			ctx.unreadKeys?.has(tableName)
-				? `Table "${tableName}" has a primary key that this role cannot read whole, so the schema gives it none`
+				? `Table "${escapeDiagnosticText(tableName)}" has a primary key that this role cannot read whole, so the schema gives it none`
 				: `Table "${tableName}" has no primary key`,
 		);
 	}
@@ -2806,14 +2807,14 @@ function buildIntrospectedModel(
 			...(unreadKeys && { unreadKeys }),
 		});
 		tables.set(tableName, table);
-		const unselectable = raw.columns.flatMap((column) =>
-			column.table_name === tableName &&
-			column.column_name !== null &&
-			column.selectable === false
-				? [`"${escapeDiagnosticText(column.column_name)}"`]
-				: [],
+		if (!warnUnselectable) continue;
+		const unselectable = (tableColumns.get(tableName) ?? []).flatMap(
+			(column) =>
+				column.column_name !== null && column.selectable === false
+					? [`"${escapeDiagnosticText(column.column_name)}"`]
+					: [],
 		);
-		if (warnUnselectable && unselectable.length > 0)
+		if (unselectable.length > 0)
 			warnings.push(
 				`Table "${escapeDiagnosticText(tableName)}" has columns this role cannot select: ${unselectable.join(', ')}`,
 			);

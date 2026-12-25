@@ -676,9 +676,11 @@ The adapter's own `introspect()` returns the model without building a schema. Th
 ### Names in an introspected schema
 
 `getSchemaFromDb()` uses the names of the file that `dbsp introspect` writes for the same database and the same `dbCasing`.
-You can start with one and move to the other without changing the names in your queries, except for a table that
-`information_schema` shows the role only in part: the file has its columns, keys and relations that `getSchemaFromDb()`
-leaves out. For the other tables, both have the primary keys of the database.
+You can start with one and move to the other without changing the names in your queries when both read the same
+tables: `dbsp introspect` leaves out `_migrations`, `_prisma*` and `pg_*` by default, and `getSchemaFromDb()` does not.
+Where `information_schema` shows the role a table, or a table its relations reference, only in part, the file has
+columns, keys and relations that `getSchemaFromDb()` leaves out, and a relation left out can change the names of the
+others. For the other tables, both have the primary keys of the database.
 
 **Tables and columns.** With an adapter whose `dbCasing` is `snake_case`, `department_id` becomes `departmentId`, in the
 schema, in queries, in writes and in rows. With `preserve`, the default, names stay as they are in the database.
@@ -687,7 +689,7 @@ schema, in queries, in writes and in rows. With `preserve`, the default, names s
 **Relations.** Every foreign key between two tables that are read gives a relation to each of them, also when two
 constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a
 temporal key (`PERIOD`), and a key with a column that the role of the connection cannot read. A schema read with
-`getSchemaFromDb()` has only the columns the role holds a privilege on, and no primary key that the role cannot read
+`getSchemaFromDb()` has only the columns `information_schema` shows the role, and no primary key that the role cannot read
 whole: a warning names such a table. The file
 that `dbsp introspect` writes has every column, keeps such a key with its relations, and warns about the columns the
 role cannot select.
