@@ -11,6 +11,7 @@ import {
 } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
+	batchValues,
 	caseWhen,
 	eq,
 	exists,
@@ -918,7 +919,99 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		}
 	});
 
-	it('RF6 column refused by the range-type rule: no type, a non-range type, a multirange, arrays and modifiers', () => {
+	it('reads the range type that a CTE or a batch gives its column (#2061)', () => {
+		const model = schema({
+			notes: {
+				id: { type: 'integer', primaryKey: true },
+				span: 'int4range',
+				own: { type: 'string', dbType: 'app.floats' },
+				body: 'text',
+			},
+		});
+		const orm = createOrm({
+			schema: model,
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const value = { lower: 1, upper: 3 };
+		const read = (column: 'span' | 'own' | 'body') =>
+			orm
+				.withCte('periods')
+				.as(orm.select('notes').columns(['id', column]))
+				.query((db) =>
+					db
+						.select('periods')
+						.columns(['id'])
+						.where(rangeOverlaps(column, value)),
+				)
+				.dump();
+		expect(read('span')).toMatchObject({
+			sql: "WITH periods AS (SELECT notes.id, notes.span FROM notes) SELECT periods.id FROM periods WHERE periods.span && int4range($1, $2, '[)')",
+			params: [1, 3],
+		});
+		expect(read('own')).toMatchObject({
+			sql: "WITH periods AS (SELECT notes.id, notes.own FROM notes) SELECT periods.id FROM periods WHERE periods.own && app.floats($1, $2, '[)')",
+			params: [1, 3],
+		});
+		expect(() => read('body')).toThrow(
+			"A range value { lower, upper } needs a column declared with a range type; 'body' is declared 'text'.",
+		);
+		expect(
+			orm
+				.withCte('periods')
+				.as(orm.select('notes').columns(['id', 'span']))
+				.query((db) =>
+					db
+						.select('periods')
+						.columns(['id'])
+						.where(
+							existsSubquery(
+								db.select('periods').where(rangeOverlaps('span', value)),
+							),
+						),
+				)
+				.dump(),
+		).toMatchObject({
+			sql: "WITH periods AS (SELECT notes.id, notes.span FROM notes) SELECT periods.id FROM periods WHERE EXISTS (SELECT 1 FROM periods AS periods_sq WHERE periods_sq.span && int4range($1, $2, '[)'))",
+			params: [1, 3],
+		});
+		const batch = (type: string) =>
+			orm
+				.from(
+					batchValues([[1], ['[1,2)']], ['id', 'span'], ['integer', type], {
+						alias: 'v',
+					}),
+				)
+				.where(rangeOverlaps('span', value))
+				.dump();
+		expect(batch('int4range')).toMatchObject({
+			sql: "SELECT v.* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS int4range[])) AS span) AS v WHERE v.span && int4range($3, $4, '[)')",
+			params: [[1], ['[1,2)'], 1, 3],
+		});
+		expect(() => batch('text')).toThrow(
+			"A range value { lower, upper } needs a column declared with a range type; 'span' is declared 'text'.",
+		);
+		// An expression has no declared type.
+		expect(() =>
+			orm
+				.withCte('periods')
+				.as(
+					orm
+						.select('notes')
+						.columns(['id', fn('lower', ref('span')).as('start')]),
+				)
+				.query((db) =>
+					db
+						.select('periods')
+						.columns(['id'])
+						.where(rangeOverlaps('start', value)),
+				)
+				.dump(),
+		).toThrow(
+			"A range value { lower, upper } needs a column declared with a range type; 'start' has no declared type.",
+		);
+	});
+
+	it('RF6 column refused by the range-type rule: a non-range type, a multirange, arrays and modifiers', () => {
 		const msg = (field: string, detail: string) =>
 			`A range value { lower, upper } needs a column declared with a range type; '${field}' ${detail}. Declare the column's range type, or use the tuple form with a rangeType.`;
 		const base = d6.select('posts').columns(['id', 'score']);
@@ -927,7 +1020,7 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 				.recursive('tree', { base, step: base })
 				.where(rangeOverlaps('score', RV))
 				.dump(),
-		).toThrow(msg('score', 'has no declared type'));
+		).toThrow(msg('score', "is declared 'integer'"));
 		expect(() => q().where(rangeOverlaps('score', RV)).dump()).toThrow(
 			msg('score', "is declared 'integer'"),
 		);

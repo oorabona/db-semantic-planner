@@ -346,6 +346,27 @@ describe('PostgreSQL Range Types', () => {
 			]);
 		});
 
+		it('selects the overlapping rows on a range column read through a CTE (#2061)', async () => {
+			const orm = createOrm({
+				schema: d6Db,
+				adapter: await getTestAdapter(),
+			}).withSchema(D6);
+			const read = (lower: number, upper: number) =>
+				orm
+					.withCte('periods')
+					.as(orm.select('spans').columns(['id', 'span']))
+					.query((db) =>
+						db
+							.select('periods')
+							.columns(['id'])
+							.where(rangeOverlaps('span', { lower, upper })),
+					)
+					.execute();
+			expect(await read(1, 6)).toEqual([{ id: 1 }]);
+			expect(await read(0, 1)).toEqual([{ id: 2 }]);
+			expect(await read(1, 5)).toEqual([]);
+		});
+
 		it('AC17 Date bound matches the tuple form under a non-UTC time zone', async () => {
 			const previous = process.env.TZ;
 			process.env.TZ = 'Europe/Paris';

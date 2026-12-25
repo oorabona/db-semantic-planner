@@ -666,14 +666,18 @@ function rangeConstructorName(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string[] {
-	const col = metadata(operand, ctx, state);
+	const { output, col } = operandDeclaration(operand, ctx, state);
+	const declared =
+		output?.source?.kind === 'expression'
+			? output.source.declaredType
+			: col?.originalDbType && renderColumnDbType(col, ctx.schema);
 	const refuse = (detail: string): never => {
 		throw new Error(
 			`A range value { lower, upper } needs a column declared with a range type; '${field}' ${detail}. Declare the column's range type, or use the tuple form with a rangeType.`,
 		);
 	};
-	if (col?.originalDbType) {
-		const rendered = renderColumnDbType(col, ctx.schema).trim();
+	if (declared) {
+		const rendered = declared.trim();
 		validateDbType(rendered);
 		// The structural split tells a type modifier or an array suffix from a
 		// parenthesis inside a quoted identifier.

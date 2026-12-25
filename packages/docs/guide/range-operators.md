@@ -78,7 +78,8 @@ compiles to the column's range constructor with its bounds as the third argument
   A bound can also be another column (`exprRef('score')`, a schema `ref()`) or, inside a subquery, `outerRef()`.
 - The constructor is named after the column's declared SQL type: a built-in range column (`'daterange'`, …),
   or the `dbType` it was declared with, a custom range type included (`{ type: 'string', dbType: 'ipspan' }`
-  gives `ipspan($1, $2, '[)')`). A column with no declared type, a built-in non-range type, a multirange, an array
+  gives `ipspan($1, $2, '[)')`). A CTE column that forwards such a column has its type, and a `batchValues()` column
+  has the type the batch gives it. A column with no declared type, a built-in non-range type, a multirange, an array
   or a modified type is refused by name; use the tuple form with a `rangeType` there. Any other declared type is
   used as the constructor name, so a custom type that is not a range is rejected by PostgreSQL ("function … does
   not exist").
