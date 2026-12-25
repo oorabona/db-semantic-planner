@@ -142,7 +142,7 @@ Include `select` support by strategy:
 | `cte` | Recursive includes only: fields and all |
 | `lateral` | All columns only: omitted select, `all`, or fields `['*']` |
 
-A to-one join include with omitted `select` or `select: { type: 'all' }` returns every target column, enumerated with `"relation.column"` transport labels and declared public keys. Explicit field selection returns exactly those fields, with no unrequested primary key. A private presence marker distinguishes an existing row of null values from a missing row; hydration removes it. `hasMany` join includes are refused at planning and compilation, including join hints and defaults. Use `.join()`, NQL `| flat`, or a `json_agg` include instead; a nested `lateral` include of a `hasMany` relation repeats the root row (#1987).
+A to-one join include with omitted `select` or `select: { type: 'all' }` returns every target column, enumerated with `"relation.column"` transport labels and declared public keys. Explicit field selection returns exactly those fields, with no unrequested primary key. A private presence marker distinguishes an existing row of null values from a missing row; hydration removes it. `hasMany` join includes are refused at planning and compilation, including join hints and defaults. Use `.join()`, NQL `| flat`, or a `json_agg` include instead.
 
 A `belongsToMany` include of the query is refused in every strategy, including explicit strategies, hints and defaults. For a `tags` include, `plan()` throws:
 
@@ -323,7 +323,7 @@ The planner picks the SQL strategy from the query shape by default:
 | Strategy | When used | Notes |
 |----------|-----------|-------|
 | `json_agg` | Nested non-recursive to-one and `hasMany` includes, when supported | JSON subquery aggregation |
-| `lateral` | Flat includes with a direct or nested per-parent `limit`, when supported | Uses `LATERAL` join for per-row subqueries |
+| `lateral` | Flat includes with a direct or nested per-parent `limit`, when supported | Uses `LATERAL` join for per-row subqueries. A nested include that holds a `hasMany` relation uses `json_agg` instead, even when `lateral` is asked for |
 | `join` | Flat includes without limits, or nested output without JSON aggregation support | SQL JOIN |
 
 Inspect the chosen strategy at any time with `dump()`:

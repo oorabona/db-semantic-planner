@@ -701,6 +701,61 @@ describe('planner coverage', () => {
 		},
 	);
 
+	it('replaces lateral by json_agg where nested output holds a to-many relation', () => {
+		const capabilities = {
+			name: 'PostgreSQL',
+			supportsJsonAgg: true,
+			supportsLateralJoin: true,
+			supportsRecursiveCTE: true,
+		};
+		const decide = (intent: QueryIntent, dialectCapabilities = capabilities) =>
+			plan(intent, testSchema, {
+				defaultIncludeStrategy: 'lateral',
+				dialectCapabilities,
+			})
+				.decisions.filter((d) => d.type === 'include-strategy')
+				.map(({ choice, reasoning, alternatives }) => ({
+					choice,
+					reasoning,
+					alternatives,
+				}));
+		const nested: QueryIntent = {
+			type: 'select',
+			from: 'posts',
+			include: [{ relation: 'author', include: [{ relation: 'posts' }] }],
+		};
+		expect(decide(nested)).toEqual([
+			{
+				choice: 'json_agg',
+				reasoning:
+					'Relation posts.author (belongsTo, cardinality: one) - using json_agg instead of lateral, which cannot nest the rows of a to-many relation',
+				alternatives: [],
+			},
+			{
+				choice: 'json_agg',
+				reasoning:
+					'Relation users.posts (hasMany, cardinality: many) - using json_agg instead of lateral, which cannot nest the rows of a to-many relation',
+				alternatives: [],
+			},
+		]);
+		// Flat output wants one row per related row: lateral gives it.
+		expect(
+			decide({
+				type: 'select',
+				from: 'posts',
+				include: [
+					{
+						relation: 'author',
+						include: [{ relation: 'posts', strategy: 'flat' }],
+					},
+				],
+			}).map(({ choice }) => choice),
+		).toEqual(['lateral', 'lateral']);
+		expect(() =>
+			decide(nested, { ...capabilities, supportsJsonAgg: false }),
+		).toThrow(UnsupportedStrategyError);
+	});
+
 	it('should handle alternatives without capabilities', () => {
 		const intent: QueryIntent = {
 			type: 'select',

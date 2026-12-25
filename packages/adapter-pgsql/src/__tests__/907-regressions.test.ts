@@ -15,18 +15,24 @@ import { expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { unreadIncludes } from './helpers/unread-includes.js';
 
-const model = schema({
-	users: { id: { type: 'integer', primaryKey: true } },
-	calls: {
-		id: { type: 'integer', primaryKey: true },
-		userId: ref('users', { inverse: 'calls' }),
-		amount: { type: 'bigint', js: 'bigint' },
-	},
-}).model;
+const callsModel = (unique: boolean) =>
+	schema({
+		users: { id: { type: 'integer', primaryKey: true } },
+		calls: {
+			id: { type: 'integer', primaryKey: true },
+			userId: ref('users', { inverse: 'calls', unique }),
+			amount: { type: 'bigint', js: 'bigint' },
+		},
+	}).model;
+const model = callsModel(false);
 const adapter = createPgCompileOnlyAdapter({ model });
 const orm = createOrm({ model, adapter });
 it('907 item 1 duplicate wildcard keeps exact SQL shape and hydrated rows', () => {
 	for (const strategy of ['json_agg', 'lateral'] as const) {
+		// Nested output keeps lateral only for to-one relations.
+		const model = callsModel(strategy === 'lateral');
+		const adapter = createPgCompileOnlyAdapter({ model });
+		const orm = createOrm({ model, adapter });
 		for (const path of ['calls', 'calls.user']) {
 			const base = orm
 				.select('users')

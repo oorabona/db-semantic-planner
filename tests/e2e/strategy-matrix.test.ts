@@ -322,12 +322,11 @@ describe('E2E-004: Strategy Matrix', () => {
 					},
 				});
 
-				const query = orm.withSchema(SCHEMA).select('authors').include('posts');
+				const query = orm.withSchema(SCHEMA).select('posts').include('author');
 				const dump = query.dump();
 
 				// Uses lateral instead of the automatic json_agg due to planner option.
-				// ARCH-005: inverse relation name is 'posts'
-				const decision = getIncludeStrategyDecision(dump.plan!, 'posts');
+				const decision = getIncludeStrategyDecision(dump.plan!, 'author');
 				expect(decision).toBeDefined();
 				expect(decision?.choice).toBe('lateral');
 			});
@@ -556,7 +555,7 @@ describe('E2E-004: Strategy Matrix', () => {
 			},
 		);
 
-		it.each(['json_agg', 'auto'] as const)(
+		it.each(['json_agg', 'auto', 'lateral'] as const)(
 			'returns the posts of each author with %s',
 			async (strategy) => {
 				const orm = await blogOrm();
@@ -573,6 +572,171 @@ describe('E2E-004: Strategy Matrix', () => {
 				expect(await query.all()).toEqual(postsOfAuthors);
 			},
 		);
+
+		// A lateral join gives one output row per related row, so an include that
+		// holds a to-many relation takes json_agg at every level.
+		describe.each(['json_agg', 'lateral'] as const)(
+			'a to-many relation asked with %s',
+			(strategy) => {
+				const PLAN = { defaultIncludeStrategy: strategy };
+				const ids = { type: 'fields', fields: ['id'] } as const;
+				const byId = [{ field: 'id', direction: 'asc' }] as const;
+				const lastFirst = [{ field: 'id', direction: 'desc' }] as const;
+
+				it('limits and orders the rows of each parent, and gives [] for none', async () => {
+					const orm = await blogOrm();
+					const query = orm
+						.select('posts')
+						.withPlanOptions(PLAN)
+						.columns(['id'])
+						.include('comments', { limit: 2, orderBy: lastFirst })
+						.orderBy('id');
+					const rows = (await query.all()) as unknown as {
+						id: number;
+						comments: { id: number }[];
+					}[];
+					expect(
+						rows.map((row) => [row.id, row.comments.map(({ id }) => id)]),
+					).toEqual([
+						[1, [9, 3]],
+						[2, [10, 5]],
+						[3, [8, 7]],
+						[4, []],
+						[5, []],
+					]);
+				});
+
+				it('nests a to-many relation under another', async () => {
+					const orm = await blogOrm();
+					const query = orm
+						.select('authors')
+						.withPlanOptions(PLAN)
+						.columns(['id'])
+						.include('posts', {
+							select: ids,
+							orderBy: byId,
+							include: [{ relation: 'comments', select: ids, orderBy: byId }],
+						})
+						.orderBy('id');
+					expect(await query.all()).toEqual([
+						{
+							id: 1,
+							posts: [
+								{
+									id: 1,
+									comments: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 9 }],
+								},
+								{ id: 2, comments: [{ id: 4 }, { id: 5 }, { id: 10 }] },
+								{ id: 4, comments: [] },
+							],
+						},
+						{
+							id: 2,
+							posts: [
+								{ id: 3, comments: [{ id: 6 }, { id: 7 }, { id: 8 }] },
+								{ id: 5, comments: [] },
+							],
+						},
+					]);
+				});
+
+				it('nests a to-many relation under a to-one relation', async () => {
+					const orm = await blogOrm();
+					const query = orm
+						.select('posts')
+						.withPlanOptions(PLAN)
+						.columns(['id'])
+						.include('author', {
+							select: ids,
+							include: [{ relation: 'posts', select: ids, orderBy: byId }],
+						})
+						.orderBy('id')
+						.limit(3);
+					expect(await query.all()).toEqual([
+						{
+							id: 1,
+							author: { id: 1, posts: [{ id: 1 }, { id: 2 }, { id: 4 }] },
+						},
+						{
+							id: 2,
+							author: { id: 1, posts: [{ id: 1 }, { id: 2 }, { id: 4 }] },
+						},
+						{ id: 3, author: { id: 2, posts: [{ id: 3 }, { id: 5 }] } },
+					]);
+				});
+
+				it('counts root rows in limit, offset and exists', async () => {
+					const orm = await blogOrm();
+					const read = () =>
+						orm
+							.select('authors')
+							.withPlanOptions(PLAN)
+							.columns(['id'])
+							.include('posts', { select: ids, orderBy: byId });
+					expect(await read().orderBy('id').limit(1).all()).toEqual([
+						postsOfAuthors[0],
+					]);
+					expect(await read().orderBy('id').limit(1).offset(1).all()).toEqual([
+						postsOfAuthors[1],
+					]);
+					expect(await read().offset(1).exists()).toBe(true);
+					expect(await read().offset(2).exists()).toBe(false);
+				});
+			},
+		);
+
+		it('keeps lateral for a to-one include beside a to-many one', async () => {
+			const orm = await blogOrm();
+			const query = orm
+				.select('posts')
+				.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+				.columns(['id'])
+				.include('author')
+				.include('comments', {
+					select: { type: 'fields', fields: ['id'] },
+					orderBy: [{ field: 'id', direction: 'asc' }],
+				})
+				.where(eq('id', 3));
+			expect(
+				query
+					.plan()
+					.decisions.filter((d) => d.type === 'include-strategy')
+					.map((d) => d.choice),
+			).toEqual(['lateral', 'json_agg']);
+			expect(await query.all()).toEqual([
+				{ id: 3, author: BOB, comments: [{ id: 6 }, { id: 7 }, { id: 8 }] },
+			]);
+		});
+
+		it('takes json_agg at every level when a relation asks for lateral', async () => {
+			const hinted = schema({
+				users: { id: { type: 'integer', primaryKey: true } },
+				posts: {
+					id: { type: 'integer', primaryKey: true },
+					userId: ref('users', { inverse: 'posts' }),
+				},
+			});
+			const relation = hinted.model.relations.get('posts.user');
+			if (!relation) throw new Error('Missing posts.user relation');
+			(relation as { includeStrategy?: string }).includeStrategy = 'lateral';
+			const orm = createOrm({
+				model: hinted.model,
+				adapter: await getTestAdapter(),
+			});
+			const choices = (query: Parameters<typeof chosen>[0]) =>
+				query
+					.plan()
+					.decisions.filter((d) => d.type === 'include-strategy')
+					.map((d) => d.choice);
+			expect(choices(orm.select('posts').include('user'))).toEqual(['lateral']);
+			expect(
+				choices(
+					orm
+						.select('posts')
+						.include('user', { include: [{ relation: 'posts' }] }),
+				),
+			).toEqual(['json_agg', 'json_agg']);
+		});
 
 		it('refuses cte on a to-one include, chosen by the plan default', async () => {
 			const orm = await blogOrm();

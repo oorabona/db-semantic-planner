@@ -234,7 +234,7 @@ Strategies:
 | Value | SQL form | Best for |
 |-------|----------|----------|
 | `'join'` | `LEFT JOIN` | to-one relations (belongsTo, hasOne) |
-| `'lateral'` | `LEFT JOIN LATERAL … ON true` | to-one relations, and flat output with a per-parent limit; a nested to-many include repeats the root row (#1987) |
+| `'lateral'` | `LEFT JOIN LATERAL … ON true` | to-one relations, and flat output with a per-parent limit; a nested include that holds a to-many relation uses `'json_agg'` instead |
 | `'json_agg'` | JSON subquery aggregation | to-many, no row explosion (PostgreSQL default) |
 | `'cte'` | `WITH RECURSIVE` | recursive / hierarchical trees |
 | `'auto'` | planner decides | default — resolved before compilation |
@@ -257,7 +257,7 @@ flat shape (determineFlatIncludeStrategy) → direct/nested per-parent limit ? '
 nested shape (selectNestedOutputStrategy) → supportsJsonAgg ? 'json_agg' : 'join'
 ```
 
-Flat output runs through `determineFlatIncludeStrategy()`; nested output runs through `selectNestedOutputStrategy()` after authority resolution. `selectNestedOutputStrategy()` does not inspect relation cardinality, so to-one and to-many relations share the nested selection. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
+Flat output runs through `determineFlatIncludeStrategy()`; nested output runs through `selectNestedOutputStrategy()` after authority resolution. `selectNestedOutputStrategy()` does not inspect relation cardinality, so to-one and to-many relations share the nested selection. `determineIncludeStrategy()` replaces a selected `lateral` with `json_agg` when the nested include tree holds a to-many relation. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
 
 ### Convention
 

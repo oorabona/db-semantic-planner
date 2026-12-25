@@ -43,11 +43,13 @@ Hydration requires `CompiledQuery.hydrationPlan.includePayloads` (or the compile
 |----------------------|-----------------|-----------|
 | `belongsTo` / `hasOne` (to-one) | `json_agg` | Same capability-based selection as to-many |
 | `hasMany` (to-many) | `json_agg` | Avoids row explosion |
-| Non-recursive include without explicit join + relation `includeStrategy` hint | Requested compatible strategy | The hint is honoured; flat output accepts only `join` or `lateral`, otherwise planning fails |
+| Non-recursive include without explicit join + relation `includeStrategy` hint | Requested compatible strategy | The hint is honoured, except `lateral` where nested output holds a `hasMany` relation (see below); flat output accepts only `join` or `lateral`, otherwise planning fails |
 
-These defaults apply to non-recursive includes with nested output. Recursive includes always compile as `cte`, require recursive CTE support, ignore `defaultIncludeStrategy`, and accept only `auto` or `cte` as the relation hint. A non-recursive include with nested output refuses `cte` from a relation hint or a default. For flat output (`| flat` or `strategy: 'flat'`), a relation hint of `join` or `lateral` is honoured, while `json_agg` or `cte` is refused. A `defaultIncludeStrategy` of `join` or `lateral` applies to flat output; `json_agg`, `cte`, and `auto` do not apply to an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node). If no compatible hint or default applies, the planner selects `lateral` when the include or any nested include has a per-parent limit, and `join` otherwise. When flat output with a limit requires `lateral`, planning fails if `join` was selected or the dialect does not support lateral joins; the planner never silently drops the limit or replaces a selected strategy. Selected strategies remain subject to dialect capabilities and existing operation constraints. Mixed parent/child strategies and includes nested under a `cte` include are refused before SQL is generated.
+These defaults apply to non-recursive includes with nested output. Recursive includes always compile as `cte`, require recursive CTE support, ignore `defaultIncludeStrategy`, and accept only `auto` or `cte` as the relation hint. A non-recursive include with nested output refuses `cte` from a relation hint or a default. For flat output (`| flat` or `strategy: 'flat'`), a relation hint of `join` or `lateral` is honoured, while `json_agg` or `cte` is refused. A `defaultIncludeStrategy` of `join` or `lateral` applies to flat output; `json_agg`, `cte`, and `auto` do not apply to an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node). If no compatible hint or default applies, the planner selects `lateral` when the include or any nested include has a per-parent limit, and `join` otherwise. When flat output with a limit requires `lateral`, planning fails if `join` was selected or the dialect does not support lateral joins; the planner never drops the limit or replaces the strategy selected for flat output. Selected strategies remain subject to dialect capabilities and existing operation constraints. Mixed parent/child strategies and includes nested under a `cte` include are refused before SQL is generated.
 
 For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
+
+`lateral`, from a hint or a default, applies to nested output only while every relation of the include is to-one. A lateral join returns one row per related row, so it cannot nest the rows of a `hasMany` relation. An include that holds one, at any depth, uses `json_agg` at every level: one row per root row and an array, `[]` when there is no related row. The plan shows `json_agg` as the choice and says why.
 
 ## Compiled shape contract
 
@@ -111,7 +113,7 @@ No deduplication is needed in the hydrator.
 
 ### Explicit JOIN for hasMany
 
-`hasMany` join includes are refused by `plan()`, whether selected explicitly, by a relation hint, or by a default. Use `.join()` or NQL `| flat` for a flat rowset, or a `json_agg` include for nested rows. A nested `lateral` include of a `hasMany` relation repeats the root row (#1987).
+`hasMany` join includes are refused by `plan()`, whether selected explicitly, by a relation hint, or by a default. Use `.join()` or NQL `| flat` for a flat rowset, or a `json_agg` include for nested rows. `lateral` gives way to `json_agg` there, as said above.
 
 ## Recursive Include Depth
 

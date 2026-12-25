@@ -473,25 +473,14 @@ p | select *, author.*`.all();
 				.withPlanOptions({ defaultIncludeStrategy: strategy })
 				.orderBy('id')
 				.all();
-			if (strategy === 'json_agg') {
-				expect(rows).toEqual([
-					expect.objectContaining({
-						id: 1,
-						authored: [expect.objectContaining({ id: 11 })],
-					}),
-					expect.objectContaining({ id: 3, authored: [] }),
-					expect.objectContaining({ id: 4, authored: [] }),
-				]);
-			} else {
-				expect(rows).toEqual([
-					expect.objectContaining({
-						id: 1,
-						authored: { id: 11, authorId: 1, deletedAt: null, title: 'live' },
-					}),
-					expect.objectContaining({ id: 3, authored: null }),
-					expect.objectContaining({ id: 4, authored: null }),
-				]);
-			}
+			expect(rows).toEqual([
+				expect.objectContaining({
+					id: 1,
+					authored: [{ id: 11, authorId: 1, deletedAt: null, title: 'live' }],
+				}),
+				expect.objectContaining({ id: 3, authored: [] }),
+				expect.objectContaining({ id: 4, authored: [] }),
+			]);
 		});
 	}
 	it('makes exists false and every true when all children are filtered out', async () => {

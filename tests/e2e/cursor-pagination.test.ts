@@ -2127,59 +2127,35 @@ describe('paginate() totals count the rows the read returns', () => {
 		});
 	});
 
-	it('counts one row per parent of a to-many include', async () => {
-		const db = await staffOrm();
-		const page = await db
-			.select('units')
-			.include('members')
-			.orderBy('id')
-			.paginate({ page: 1, perPage: 2 });
-		expect(page.pagination).toEqual({
-			page: 1,
-			perPage: 2,
-			total: 3,
-			totalPages: 2,
-			hasNextPage: true,
-			hasPrevPage: false,
-		});
-		expect(
-			// The string include() API does not type the included relation.
-			(page.data as unknown as { id: number; members: { id: number }[] }[]).map(
-				(unit) => [unit.id, unit.members.map((member) => member.id)],
-			),
-		).toEqual([
-			[1, [1, 2, 5]],
-			[2, [3]],
-		]);
-	});
-
-	it('counts one row per member of a lateral to-many include, its flat rows', async () => {
-		const db = await staffOrm();
-		const page = await db
-			.select('units')
-			.columns(['id'])
-			.include('members')
-			.orderBy('id')
-			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
-			.paginate({ page: 1, perPage: 3 });
-		expect(page.pagination).toEqual({
-			page: 1,
-			perPage: 3,
-			total: 5,
-			totalPages: 2,
-			hasNextPage: true,
-			hasPrevPage: false,
-		});
-		expect(
-			(page.data as unknown as { id: number; members: { id: number } }[])
-				.map((row) => [row.id, row.members.id])
-				.sort(([, a], [, b]) => (a as number) - (b as number)),
-		).toEqual([
-			[1, 1],
-			[1, 2],
-			[1, 5],
-		]);
-	});
+	it.each(['json_agg', 'lateral'] as const)(
+		'counts one row per parent of a to-many include with %s',
+		async (strategy) => {
+			const db = await staffOrm();
+			const page = await db
+				.select('units')
+				.include('members')
+				.orderBy('id')
+				.withPlanOptions({ defaultIncludeStrategy: strategy })
+				.paginate({ page: 1, perPage: 2 });
+			expect(page.pagination).toEqual({
+				page: 1,
+				perPage: 2,
+				total: 3,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			});
+			expect(
+				// The string include() API does not type the included relation.
+				(
+					page.data as unknown as { id: number; members: { id: number }[] }[]
+				).map((unit) => [unit.id, unit.members.map((member) => member.id)]),
+			).toEqual([
+				[1, [1, 2, 5]],
+				[2, [3]],
+			]);
+		},
+	);
 
 	it('counts the rows a join keeps', async () => {
 		const db = await staffOrm();

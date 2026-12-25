@@ -1,4 +1,4 @@
-import { createOrm, schema } from '@dbsp/core';
+import { createOrm, POSTGRESQL_CAPABILITIES, plan, schema } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	blogModel,
@@ -130,26 +130,34 @@ it('DESC limit honours PostgreSQL NULLS FIRST by default', async () => {
 		{ id: 3, posts: [{ id: 21 }] },
 	]);
 });
-it('lateral orders the top row independently per parent', async () => {
-	const orm = createOrm({
-		model: rankModel,
-		adapter: await getTestAdapter(),
-	}).withSchema(SCHEMA);
-	const dump = orm
-		.select('authors')
-		.columns(['name'])
-		.orderBy('id')
-		.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
-		.include('posts', {
-			limit: 1,
-			orderBy: [{ field: 'rank', direction: 'desc' }],
-		})
-		.dump();
-	expect(dump.sql).toBe(
-		'SELECT authors.name, posts_lat_0.id AS "posts.id", posts_lat_0.title AS "posts.title", posts_lat_0.content AS "posts.content", posts_lat_0.author_id AS "posts.authorId", posts_lat_0.published AS "posts.published", posts_lat_0.created_at AS "posts.createdAt", posts_lat_0.rank AS "posts.rank", posts_lat_0.__dbsp_presence_posts AS __dbsp_presence_posts FROM include_limit_e2e.authors LEFT JOIN LATERAL (SELECT posts_inner_0.id, posts_inner_0.title, posts_inner_0.content, posts_inner_0.author_id, posts_inner_0.published, posts_inner_0.created_at, posts_inner_0.rank, posts_inner_0.id AS __dbsp_presence_posts FROM include_limit_e2e.posts AS posts_inner_0 WHERE posts_inner_0.author_id = authors.id ORDER BY posts_inner_0.rank DESC, posts_inner_0.id ASC NULLS LAST LIMIT 1) AS posts_lat_0 ON true ORDER BY authors.id ASC',
+it('lateral orders the top row independently per parent in flat output', async () => {
+	const adapter = await getTestAdapter();
+	const { sql: text, parameters } = adapter.compile(
+		plan(
+			{
+				type: 'select',
+				from: 'authors',
+				select: { type: 'fields', fields: ['name'] },
+				include: [
+					{
+						relation: 'posts',
+						strategy: 'flat',
+						limit: 1,
+						orderBy: [{ field: 'rank', direction: 'desc' }],
+					},
+				],
+				orderBy: [{ field: 'id', direction: 'asc' }],
+			},
+			rankModel,
+			{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+		),
+		{ model: rankModel, schemaName: SCHEMA },
+	);
+	expect(text).toBe(
+		'SELECT authors.name, posts_lat_0.id AS "posts.id", posts_lat_0.title AS "posts.title", posts_lat_0.content AS "posts.content", posts_lat_0.author_id AS "posts.authorId", posts_lat_0.published AS "posts.published", posts_lat_0.created_at AS "posts.createdAt", posts_lat_0.rank AS "posts.rank" FROM include_limit_e2e.authors LEFT JOIN LATERAL (SELECT posts_inner_0.id, posts_inner_0.title, posts_inner_0.content, posts_inner_0.author_id, posts_inner_0.published, posts_inner_0.created_at, posts_inner_0.rank FROM include_limit_e2e.posts AS posts_inner_0 WHERE posts_inner_0.author_id = authors.id ORDER BY posts_inner_0.rank DESC, posts_inner_0.id ASC NULLS LAST LIMIT 1) AS posts_lat_0 ON true ORDER BY authors.id ASC',
 	);
 	const pool = await getTestPool();
-	const { rows } = await pool.query(dump.sql, [...dump.params]);
+	const { rows } = await pool.query(text, [...parameters]);
 	expect(
 		rows.map((row) => ({ name: row.name, postId: row['posts.id'] })),
 	).toEqual([

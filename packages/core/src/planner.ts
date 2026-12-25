@@ -427,6 +427,8 @@ export function planInScope(
 					false,
 					'',
 					intent,
+					[],
+					nestsToManyRows(inc, intent.from, model),
 				);
 			}
 		}
@@ -1344,6 +1346,8 @@ function processInclude(
 	queryIntent?: QueryIntent,
 	/** The names the caller gave the parents, for a refusal. */
 	writtenParents: readonly string[] = [],
+	/** Whether the whole include tree nests the rows of a to-many relation. */
+	treeNestsToManyRows = false,
 ): void {
 	state.relationsAnalyzed++;
 	const pathSegment = include.via || include.relation;
@@ -1438,6 +1442,7 @@ function processInclude(
 						opts,
 						intentPath,
 						fullPath,
+						treeNestsToManyRows,
 					);
 	}
 	const includeStrategy = resolution.strategy;
@@ -1614,6 +1619,7 @@ function processInclude(
 					fullPath,
 					queryIntent,
 					[...writtenParents, include.relation],
+					treeNestsToManyRows,
 				);
 			}
 		}
@@ -1697,6 +1703,7 @@ type IncludeStrategySource =
 	| 'defaultIncludeStrategy'
 	| 'per-parent limit'
 	| 'nested output'
+	| 'nested to-many rows'
 	| 'flat output'
 	| 'recursive';
 interface IncludeStrategyResolution {
@@ -1745,6 +1752,7 @@ function determineIncludeStrategy(
 	opts: Required<PlanOptions>,
 	intentPath: string,
 	fullPath = include.relation,
+	treeNestsToManyRows = false,
 ): IncludeStrategyResolution {
 	const resolution = resolveIncludeAuthority(
 		relation,
@@ -1757,7 +1765,34 @@ function determineIncludeStrategy(
 		source: 'nested output' as const,
 	};
 	validateIncludeStrategy(resolution.strategy, opts.dialectCapabilities);
+	// A lateral join returns one output row per related row: it cannot nest them
+	// under one root row. One tree takes one strategy, so its to-one includes
+	// follow.
+	if (resolution.strategy === 'lateral' && treeNestsToManyRows) {
+		validateIncludeStrategy('json_agg', opts.dialectCapabilities);
+		return { strategy: 'json_agg', source: 'nested to-many rows' };
+	}
 	return resolution;
+}
+
+/** Whether an include, or one under it, nests the rows of a to-many relation. */
+function nestsToManyRows(
+	include: IncludeIntent,
+	sourceTable: string,
+	model: ModelIR,
+): boolean {
+	const relation = findDeclaredRelation(
+		model,
+		sourceTable,
+		include.via ?? include.relation,
+	);
+	if (!relation) return false;
+	return (
+		(include.strategy !== 'flat' && isToManyInclude(relation)) ||
+		(include.include ?? []).some((child) =>
+			nestsToManyRows(child, relation.target, model),
+		)
+	);
 }
 
 /** Resolve applicable authority inputs before validating flat output and limits. */
@@ -1964,7 +1999,7 @@ function getAlternativeStrategies(
 		)
 			return false;
 		if (include.join !== undefined && s !== 'join') return false;
-		// A nested lateral include of a to-many relation repeats the root row (#1987).
+		// See determineIncludeStrategy(): lateral cannot nest to-many rows.
 		if (
 			s === 'lateral' &&
 			include.strategy !== 'flat' &&
@@ -2153,6 +2188,8 @@ function generateIncludeReasoning(
 		return `Recursive include on self-referential relation "${relation.name}" → forced CTE strategy`;
 	}
 	const prefix = `Relation ${relation.source}.${relation.name} (${relation.type}, cardinality: ${relation.cardinality})`;
+	if (resolution.source === 'nested to-many rows')
+		return `${prefix} - using json_agg instead of lateral, which cannot nest the rows of a to-many relation`;
 	return `${prefix} - using ${resolution.strategy} selected by ${resolution.source}`;
 }
 

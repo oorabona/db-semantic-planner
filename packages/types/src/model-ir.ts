@@ -148,7 +148,9 @@ export type Optionality = 'required' | 'optional';
  * Include strategy for fetching related data.
  * - 'join': Use JOIN (efficient for to-one, risk of row explosion for to-many)
  * - 'cte': Recursive includes only; a non-recursive include refuses it
- * - 'lateral': Use LATERAL JOIN (PostgreSQL/MSSQL CROSS APPLY, handles LIMIT)
+ * - 'lateral': Use LATERAL JOIN (PostgreSQL/MSSQL CROSS APPLY, handles LIMIT);
+ *   an include with nested output that holds a to-many relation, at any depth,
+ *   uses 'json_agg' instead
  * - 'json_agg': Use JSON aggregation (PostgreSQL/MySQL/DuckDB, single row per parent)
  * - 'auto': Planner decides based on relation type + dialect capabilities
  */
