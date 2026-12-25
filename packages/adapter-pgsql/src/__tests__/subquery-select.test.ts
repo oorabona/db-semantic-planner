@@ -1215,7 +1215,9 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				}),
 				adapter,
 			});
-			const matches = (expr: ReturnType<typeof outerRef>): WhereIntent => ({
+			const matches = (
+				expr: Extract<WhereIntent, { kind: 'expression' }>['expr'],
+			): WhereIntent => ({
 				kind: 'expression',
 				expr,
 				operator: 'eq',
@@ -1389,7 +1391,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			);
 
 			it('has the type of its own query through a join and two levels', () => {
-				const same = (name: string) =>
+				const same = <const N extends string>(name: N) =>
 					op('=', exprRef(name), param(labels)).as('v');
 				expect(
 					read(
@@ -1417,7 +1419,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					links: { id, tags: array('bool[]') },
 					notes: { id },
 				});
-				const nested = (name: string) =>
+				const nested = (name: 'docs.tags' | 'links.tags') =>
 					read(
 						outer
 							.select('docs')
