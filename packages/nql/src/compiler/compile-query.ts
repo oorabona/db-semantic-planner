@@ -29,6 +29,7 @@ import {
 	type WhereIntent,
 } from '@dbsp/types';
 import {
+	escapeDiagnosticText,
 	getTrustedNqlRelationFilterFields,
 	type Mutable,
 } from '@dbsp/types/internal';
@@ -259,6 +260,65 @@ function recursiveDirection(
 	if (direction === 'up' || direction === 'ancestors') return 'up';
 	if (direction === 'down' || direction === 'descendants') return 'down';
 	return undefined;
+}
+
+/**
+ * The depth a select list writes on each recursive role, as in `reports[2].id`.
+ * One role gives one list of rows, so every item that reads it writes the same.
+ */
+function selectedHierarchyDepths(
+	clause: NqlSelectClause,
+	ctx: CompilerContext,
+	source: string,
+): Map<string, number> {
+	const read = new Map<string, number | undefined>();
+	for (const item of clause.items) {
+		// A longer path would nest a relation in the walk, which is refused later.
+		const role =
+			item.type === 'relationStar'
+				? item.relation.length === 1
+					? item.relation[0]
+					: undefined
+				: item.type === 'expression' &&
+						item.expression.type === 'path' &&
+						item.expression.segments.length === 2
+					? item.expression.segments[0]
+					: undefined;
+		if (
+			role === undefined ||
+			!recursiveDirection(ctx.validator?.getRelation(source, role)?.recursive)
+		)
+			continue;
+		const depth =
+			item.type === 'expression' && item.expression.type === 'path'
+				? item.expression.depthHint
+				: undefined;
+		if (
+			depth !== undefined &&
+			(!Number.isInteger(depth) || depth < 1 || depth > 100)
+		) {
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`Invalid depth hint [${depth}]: must be an integer between 1 and 100.`,
+			);
+		}
+		if (read.has(role) && read.get(role) !== depth) {
+			const name = escapeDiagnosticText(role);
+			const written = [read.get(role), depth].map((value) =>
+				value === undefined ? `'${name}'` : `'${name}[${value}]'`,
+			);
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`One select list reads ${written.join(' and ')}. They are the same rows, so write the same depth on each column; a star takes no depth.`,
+			);
+		}
+		read.set(role, depth);
+	}
+	return new Map(
+		[...read].filter(
+			(entry): entry is [string, number] => entry[1] !== undefined,
+		),
+	);
 }
 
 function recursiveMaxDepth(recursive: unknown): number | undefined {
@@ -1088,6 +1148,7 @@ function compileQueryInternal(
 	const whereConditions: WhereIntent[] = [];
 	const havingConditions: WhereIntent[] = [];
 	let select: SelectIntent | undefined;
+	let selectClause: NqlSelectClause | undefined;
 	let distinct: boolean | undefined;
 	const allIncludes: IncludeIntent[] = [];
 	let currentIncludeBatch: IncludeIntent[] | undefined;
@@ -1150,8 +1211,9 @@ function compileQueryInternal(
 				break;
 			}
 			case 'select':
-				select = fns.compileSelectClause(clause as NqlSelectClause, ctx, fns);
-				distinct = (clause as NqlSelectClause).distinct || undefined;
+				selectClause = clause as NqlSelectClause;
+				select = fns.compileSelectClause(selectClause, ctx, fns);
+				distinct = selectClause.distinct || undefined;
 				break;
 			case 'flat':
 				flatMode = true;
@@ -1196,14 +1258,22 @@ function compileQueryInternal(
 		}
 	}
 
+	// A later select replaces an earlier one: the last list gives the columns.
+	const hierarchyDepths =
+		selectClause && !isBindingSource
+			? selectedHierarchyDepths(selectClause, ctx, query.table)
+			: undefined;
+
 	// Hierarchy projections request their flat transport explicitly.
 	const hierarchyIncludes = (
 		includes: IncludeIntent[],
 		source: string,
+		depths?: ReadonlyMap<string, number>,
 	): IncludeIntent[] =>
 		includes.map((include) => {
 			const relation = ctx.validator?.getRelation(source, include.relation);
 			const direction = recursiveDirection(relation?.recursive);
+			const maxDepth = depths?.get(include.relation);
 			return {
 				...include,
 				...(direction && {
@@ -1215,6 +1285,7 @@ function compileQueryInternal(
 						flat: true,
 						omitSelf: true,
 						track: { depth: true },
+						...(maxDepth !== undefined && { maxDepth }),
 					},
 				}),
 				...(include.include &&
@@ -1254,6 +1325,7 @@ function compileQueryInternal(
 				const nestedIncludes = hierarchyIncludes(
 					buildNestedIncludes(relationPaths, flatMode),
 					query.table,
+					hierarchyDepths,
 				);
 				for (const inc of nestedIncludes) {
 					const exists = allIncludes.some(
