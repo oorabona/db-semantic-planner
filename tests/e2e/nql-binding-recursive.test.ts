@@ -111,6 +111,10 @@ c | select id, descendant[1.9].id as below`.dump(),
 			await orm.nql`categories | where id = 1 | select id, parentId | bind c
 c | select descendant[1].id as near, descendant[2].id as far, descendant.id as whole`.all(),
 		).toEqual([{ near: [2], far: [2, 3], whole: [2, 3, 4] }]);
+		expect(
+			await orm.nql`categories | select id, parentId | bind c
+c | where id = 4 | select ascendant[1].name as near, ascendant[2].id as far`.all(),
+		).toEqual([{ near: ['Laptops'], far: [3, 2] }]);
 	});
 
 	it('terminates recursive binding columns on cyclic adjacency data', async () => {

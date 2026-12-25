@@ -520,10 +520,14 @@ describe('#877 correlated recursive includes', () => {
 			// Two walks in one direction, then one with a depth and one without.
 			expect(await read('mentees[2].id, reports[1].id')).toEqual([
 				{
-					mentees: [6, 7, 12, 13, 14, 15].map((id) => ({
-						id,
-						depth: id < 8 ? 1 : 2,
-					})),
+					mentees: [
+						{ id: 6, depth: 1 },
+						{ id: 7, depth: 1 },
+						{ id: 12, depth: 2 },
+						{ id: 13, depth: 2 },
+						{ id: 14, depth: 2 },
+						{ id: 15, depth: 2 },
+					],
 					reports: levels(4, 1),
 				},
 			]);
@@ -597,13 +601,17 @@ describe('#877 correlated recursive includes', () => {
 		});
 
 		it.each(['reports[0].boss.id', 'reports[1].id, reports.boss.*'])(
-			'names the relation nested in the walk, not the depth: %s',
+			'refuses a relation nested in the walk before a wrong depth: %s',
 			async (select) => {
 				await expect(read(select)).rejects.toThrow(
 					'Recursive include option include is not supported',
 				);
 			},
 		);
+
+		it('refuses a depth on the star', async () => {
+			await expect(read('reports[2].*')).rejects.toThrow("but found: '*'");
+		});
 
 		it.each([0, 101])('refuses a depth of %i', async (depth) => {
 			await expect(read(`reports[${depth}].id`)).rejects.toThrow(
