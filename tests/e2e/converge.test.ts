@@ -21033,6 +21033,17 @@ describe('PostgreSQL schema migration', () => {
 		const itGrouped = it.skipIf(process.env[SENT_ALONE] === '1');
 		const isReadTogether = (sql: string) => sql.includes('AS asked_place');
 
+		/** What a read of the admission asks for. */
+		function nameOf(sql: string, params: readonly unknown[]) {
+			if (sql.includes('FROM pg_catalog.pg_roles')) return 'role';
+			if (sql.includes('AS replica_identity')) return 'indexes';
+			if (sql.includes('address_name = ') && params.length === 6)
+				return `records of ${[...new Set([params[4]].flat())]}`;
+			if (sql.includes('relation.oid::text AS oid FROM pg_catalog.pg_class'))
+				return sql.includes("relkind = 'S'") ? 'sequences' : 'tables';
+			return undefined;
+		}
+
 		type Before = (
 			sql: string,
 			params: readonly unknown[],
@@ -21061,7 +21072,10 @@ describe('PostgreSQL schema migration', () => {
 						sql,
 						(Array.isArray(args[1]) ? args[1] : []) as readonly unknown[],
 					);
-					return instead === undefined ? query(...args) : query(instead);
+					if (instead === undefined) return query(...args);
+					return instead.includes('$1')
+						? query(instead, args[1])
+						: query(instead);
 				}) as typeof client.query;
 			});
 			try {
@@ -21225,7 +21239,7 @@ describe('PostgreSQL schema migration', () => {
 						await expect(
 							migratePg(database, declared, { initialize: 'pristine' }),
 						).resolves.toMatchObject({ kind: 'applied' });
-					const chains: string[] = [];
+					const reads: string[] = [];
 					const { result, sent } = await watched(
 						url,
 						(own) =>
@@ -21240,28 +21254,45 @@ describe('PostgreSQL schema migration', () => {
 								},
 							),
 						(sql, params) => {
-							if (isReadTogether(sql) && sql.includes('address_name = ')) {
-								const kinds = params[4] as string[];
-								chains.push(`${kinds.length / tables} ${[...new Set(kinds)]}`);
-							}
+							const read = nameOf(sql, params);
+							if (read !== undefined)
+								reads.push(
+									isReadTogether(sql)
+										? `${read}, ${(params[0] as unknown[]).length / tables} per table`
+										: read,
+								);
 							return undefined;
 						},
 					);
 					expect(result).toEqual({ kind: 'no-drift' });
-					// Records read together, per table: each phase asks once for its own.
-					expect(chains).toEqual(
+					// Each phase asks once, in the order in which it decides.
+					const recorded = [
+						'records of table, 1 per table',
+						'tables, 1 per table',
+					];
+					const sequences = [
+						'sequences, 1 per table',
+						'records of sequence, 1 per table',
+					];
+					const declaredTables = [...recorded].reverse();
+					const indexes = [
+						...declaredTables,
+						'indexes, 1 per table',
+						'records of index, 3 per table',
+					];
+					expect(reads).toEqual(
 						input.adopt
 							? [
-									'1 table', // the controllers
-									'1 table', // the recorded adoption indexes
-									'1 table', // the adopted tables
-									'1 sequence', // the adopted sequences
-									'1 sequence', // the declared sequences
-									'1 table', // the declared tables
-									'1 table', // the tables of the declared indexes
-									'3 index', // the declared indexes
+									'role',
+									'records of table, 1 per table', // of the controllers
+									...recorded,
+									...declaredTables, // the adopted ones
+									...sequences, // the adopted ones
+									...sequences,
+									...declaredTables,
+									...indexes,
 								]
-							: ['1 table', '1 sequence', '1 table', '1 table', '3 index'],
+							: [...recorded, ...sequences, ...declaredTables, ...indexes],
 					);
 					return sent;
 				});
@@ -21408,7 +21439,7 @@ describe('PostgreSQL schema migration', () => {
 				});
 			}));
 
-		it('refuses the first table before it reads an unreadable record of the second', () =>
+		it('refuses the first table before it decodes an unreadable record of the second', () =>
 			inSchema(removalPool, async (target) => {
 				// With a foreign key, every record would be read before any refusal.
 				const { tables } = orders(2);
@@ -21480,6 +21511,62 @@ describe('PostgreSQL schema migration', () => {
 				});
 			}));
 
+		it.each([
+			[
+				'refused after another was answered',
+				() =>
+					`DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '42501'; END $$`,
+			],
+			[
+				'answered with a place nobody can read',
+				(sql: string) => sql.replace('asked.place::', "('x' || asked.place)::"),
+			],
+		] as const)(
+			'goes on read by read when one read together is %s',
+			(_label, instead) =>
+				applied(async (target) => {
+					const { result, sent } = await bothWays(
+						program(target, orders(2)),
+						() => (sql) =>
+							isReadTogether(sql) && sql.includes('address_name = ')
+								? instead(sql)
+								: undefined,
+					);
+					expect(result).toEqual({ kind: 'no-drift' });
+					expect(
+						sent.some(
+							(sql) => !isReadTogether(sql) && sql.includes('address_name = '),
+						),
+					).toBe(true);
+				}),
+		);
+
+		it('adopts sequences in the order of the model', () =>
+			inSchema(removalPool, async (target) => {
+				await migratePg(removalPool, program(target, model([])), {
+					initialize: 'pristine',
+				});
+				const names = ['order_numbers', 'invoice_numbers'];
+				for (const name of names)
+					await removalPool.query(`CREATE SEQUENCE "${target}".${name}`);
+				const { result } = await bothWays(
+					program(
+						target,
+						model(
+							[],
+							names.map((name) => ({ name, adopt: true as const })),
+						),
+					),
+				);
+				expect(result).toMatchObject({
+					kind: 'would-apply',
+					steps: [
+						{ kind: 'adopt_sequence', address: { name: 'order_numbers' } },
+						{ kind: 'adopt_sequence', address: { name: 'invoice_numbers' } },
+					],
+				});
+			}));
+
 		itGrouped('stops when a read together fails for another reason', () =>
 			applied(async (target) => {
 				const { result, sent } = await watched(
@@ -21498,6 +21585,25 @@ describe('PostgreSQL schema migration', () => {
 				expect(reads.map(isReadTogether)).toEqual([true]);
 			}),
 		);
+
+		it('reads object by object in an apply with nothing to do', () =>
+			applied(async (target) => {
+				const reads: (string | undefined)[] = [];
+				const { result, sent } = await watched(
+					removalUrl,
+					(own) => migratePg(own, program(target, orders(2))),
+					(sql, params) => {
+						reads.push(nameOf(sql, params));
+						return undefined;
+					},
+				);
+				expect(result).toMatchObject({ kind: 'no-drift' });
+				expect(sent.some(isReadTogether)).toBe(false);
+				expect(reads.filter((read) => read === 'indexes')).toHaveLength(2);
+				expect(
+					reads.filter((read) => read === 'records of index'),
+				).toHaveLength(6);
+			}));
 
 		it('reads each table when an apply decides on it', () =>
 			applied(async (target) => {

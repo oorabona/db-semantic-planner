@@ -57,7 +57,14 @@ export class PgPhaseReads implements TransitionJournalQueryable {
 				continue;
 			}
 			const answers = same.map((): Answer['rows'][number][] => []);
-			for (const row of rows) answers[Number(row.asked_place) - 1]?.push(row);
+			let told = true;
+			for (const row of rows) {
+				const answer = answers[Number(row.asked_place) - 1];
+				if (answer === undefined) told = false;
+				else answer.push(row);
+			}
+			// The caller's own type parsers can change the place: ask one by one.
+			if (!told) continue;
 			for (const [index, read] of same.entries())
 				this.#answers.set(keyOf(text, read.values), {
 					rows: answers[index] ?? [],

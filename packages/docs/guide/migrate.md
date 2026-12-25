@@ -596,12 +596,13 @@ are compared. The expressions of all tables are sent together, so on an up-to-da
 of queries of this comparison depends on the kinds of expressions the schema holds, not on the number
 of tables. Planning an apply and comparing with `dbsp verify` work the same way.
 
-A check then reads what the ledger holds of all tables, indexes and sequences together. In all, a
-check of an up-to-date schema sends the same number of queries whatever the number of tables: at most
-85. An apply reads the ledger one object at a time, about eight queries per table, because it decides
-on what it reads at that moment.
+A check then reads what the ledger holds of all tables, indexes and sequences together. In all, the
+number of queries of a check of an up-to-date schema does not depend on the number of tables. It was
+70 to 81 on the schemas we measured, and an automated test keeps it at 85 or less, for tables with
+foreign keys, CHECKs, defaults, indexes and sequences. An apply reads the ledger one object at a
+time, about eight queries per table, because it decides on what it reads at that moment.
 
-The comparison sends more queries when:
+A call sends more queries when:
 
 - **PostgreSQL refuses an expression.** Each check then sends up to four more queries per table for
   each of the two rounds of expressions, and compares the table with the refused expression one
@@ -614,6 +615,8 @@ The comparison sends more queries when:
 - **The role may not create temporary tables.** No expressions are sent together, and the warnings and
   refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
   when the database has a partial index and the model declares none.
+- **PostgreSQL refuses to read the ledger or the catalogue of several objects together.** The check
+  then reads them one object at a time, as an apply does.
 - **There is work to do.** Differences, objects without a ledger record and application steps have
   queries of their own. The first check of a schema you adopt is therefore slower than the next ones.
 
