@@ -2170,6 +2170,9 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 				outcome: {
 					outcome: 'adoption-refused',
 					detail: 'declared adoption for parent refuses live shape mismatch',
+					refusal: {
+						address: expect.objectContaining({ kind: 'table', name: 'parent' }),
+					},
 				},
 				steps: [
 					{
@@ -2188,7 +2191,11 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 					outcome: 'destructive-authority-refused',
 					detail:
 						'replacement requires a named --replace selector from the reviewed plan',
-					refusal: { withheldAuthority: 'destructive declaration authority' },
+					refusal: {
+						withheldAuthority: 'destructive declaration authority',
+						address: expect.objectContaining({ kind: 'table', name: 'parent' }),
+						state: 'managed',
+					},
 				},
 				steps: [
 					{
