@@ -520,10 +520,6 @@ async function removalContainment(
 	});
 }
 
-/**
- * Executes the in-memory, just-presented generator material.  It never reads
- * a generator run back by id: that persisted row remains review-only.
- */
 function quotedName(...parts: readonly (string | undefined)[]): string {
 	return parts
 		.filter((part): part is string => part !== undefined)
@@ -532,7 +528,7 @@ function quotedName(...parts: readonly (string | undefined)[]): string {
 }
 
 /**
- * A refusal of an object dbsp holds no record of: name it and say why. The
+ * A refusal of an object dbsp cannot show it manages: name it and say why. The
  * change is left to a migration written and reviewed by hand, since a bare
  * statement would skip the checks the plan makes.
  */
@@ -546,9 +542,13 @@ function unownedObjectDetail(
 		parent === undefined
 			? `${address.kind} ${quotedName(address.schema, address.name)}`
 			: `${address.kind} ${quotedName(address.name)} of ${parent.kind} ${quotedName(parent.schema, parent.name)}`;
-	return `${object} cannot be ${removal ? 'removed' : 'changed'}: dbsp holds no record that it created it (${reasons.join('; ')}). Write and review a migration for it by hand`;
+	return `${object} cannot be ${removal ? 'removed' : 'changed'}: dbsp cannot show that it manages it (${reasons.join('; ')}). Write and review a migration for it by hand`;
 }
 
+/**
+ * Executes the in-memory, just-presented generator material.  It never reads
+ * a generator run back by id: that persisted row remains review-only.
+ */
 export async function executeGeneratorPlan(input: {
 	/**
 	 * A pg pool or checked-out PoolClient. A connected standalone pg.Client is
@@ -1768,12 +1768,14 @@ export async function executeGeneratorPlan(input: {
 								lockedAuthority.evidence.ownership !== 'managed-by-me' &&
 								lockedAuthority.evidence.operatorAcceptance ===
 									'destructive-plan-accepted'
-							)
+							) {
 								unownedRefusal = unownedObjectDetail(
 									address,
 									true,
 									decision.reasons,
 								);
+								destructiveRefusal = { ...destructiveRefusal, address };
+							}
 						}
 						return decision;
 					}
@@ -1801,12 +1803,14 @@ export async function executeGeneratorPlan(input: {
 							lockedAuthority.evidence.ownership !== 'managed-by-me' &&
 							lockedAuthority.evidence.operatorAcceptance ===
 								'destructive-plan-accepted'
-						)
+						) {
 							unownedRefusal = unownedObjectDetail(
 								address,
 								step.classification === 'removal',
 								decision.reasons,
 							);
+							destructiveRefusal = { ...destructiveRefusal, address };
+						}
 					}
 					return decision;
 				},
