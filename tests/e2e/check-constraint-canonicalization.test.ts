@@ -1574,7 +1574,12 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			CREATE TABLE ${SCHEMA}.read_as_declared (
 				id SERIAL PRIMARY KEY,
 				notes TEXT,
-				CONSTRAINT declared_id CHECK (id <> 0::integer)
+				CONSTRAINT declared_id CHECK (id <> 0::integer),
+				CONSTRAINT declared_wide CHECK (id <> 1)
+			);
+			CREATE TABLE ${SCHEMA}.read_as_narrow (
+				id BIGSERIAL PRIMARY KEY,
+				CONSTRAINT declared_narrow CHECK (id <> 1)
 			);
 			CREATE INDEX declared_key ON ${SCHEMA}.read_as_declared (id) WHERE notes IS NOT NULL;
 		`);
@@ -1589,12 +1594,24 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						default: { sql: "'{}'" },
 					},
 				},
+				read_as_narrow: {
+					id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				},
 			},
 			{
 				read_as_declared: {
-					checkConstraints: [{ name: 'declared_id', expression: 'id <> 0' }],
+					checkConstraints: [
+						{ name: 'declared_id', expression: 'id <> 0' },
+						// Out of the range of the type that the column has.
+						{ name: 'declared_wide', expression: "id <> '4294967296'" },
+					],
 					indexes: [
 						{ name: 'declared_key', columns: ['id'], where: "notes ? 'key'" },
+					],
+				},
+				read_as_narrow: {
+					checkConstraints: [
+						{ name: 'declared_narrow', expression: "id <> '0'" },
 					],
 				},
 			},
@@ -1610,7 +1627,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 		const read = diff.changes.map(({ kind, meta }) => [
 			kind,
 			(meta?.index as { where?: string } | undefined)?.where ??
-				(meta?.default as { sql?: string } | undefined)?.sql,
+				(meta?.default as { sql?: string } | undefined)?.sql ??
+				(meta?.check as { expression?: string } | undefined)?.expression,
 		]);
 		expect(read).toEqual([
 			['alter_column_auto_increment', undefined],
@@ -1619,6 +1637,12 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			['alter_column_default', "'{}'::jsonb"],
 			['create_index', "(notes ? 'key'::text)"],
 			['drop_index', '(notes IS NOT NULL)'],
+			['drop_check_constraint', 'CHECK ((id <> 1))'],
+			['add_check_constraint', "CHECK ((id <> '4294967296'::bigint))"],
+			['alter_column_auto_increment', undefined],
+			['alter_column_type', undefined],
+			['drop_check_constraint', 'CHECK ((id <> 1))'],
+			['add_check_constraint', 'CHECK ((id <> 0))'],
 		]);
 	});
 
