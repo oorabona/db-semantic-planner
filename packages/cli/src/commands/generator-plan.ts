@@ -21,6 +21,7 @@ import {
 	readPgCatalogueIdentity,
 	readPgLedgerAddressChain,
 	renderPgTableReaddressStatements,
+	type SchemaChange,
 	type SchemaDiff,
 } from '@dbsp/adapter-pgsql';
 import {
@@ -611,6 +612,72 @@ export async function runGeneratorPlan(input: {
 			throw new Error(
 				`generator planning refuses ${readdressRefusal.details}; no re-address manifest was created`,
 			);
+		const readdresses = diff.changes.filter(
+			(change) => change.kind === 'readdress_table',
+		);
+		const [firstReaddress] = readdresses;
+		if (firstReaddress !== undefined) {
+			const refuse = (change: SchemaChange, why: string): never => {
+				throw new Error(
+					`generator planning refuses ${change.details}: ${why}; no re-address manifest was created`,
+				);
+			};
+			// A re-address runs alone: nothing else of the run waits on its move.
+			const others = diff.changes.filter(
+				(change) => change.kind !== 'readdress_table',
+			);
+			if (others.length > 0)
+				refuse(
+					firstReaddress,
+					`a run that re-addresses a table holds nothing else (${others.map((change) => change.details).join('; ')}); apply the re-address alone, then remove the directive and run the other changes after`,
+				);
+			// One re-address per run: a refusal never follows a move already committed.
+			const [, secondReaddress] = readdresses;
+			if (secondReaddress !== undefined) {
+				// A directive left over a completed move is validated, and its refusal could follow a commit.
+				const done = readdresses.find(
+					(change) => change.meta?.readdressAssessment === 'target-only',
+				);
+				if (done !== undefined)
+					refuse(
+						done,
+						'its target is present and its source absent, as after a completed move; remove its directive, or apply it alone to check it, then apply again',
+					);
+				refuse(
+					secondReaddress,
+					`a run renames one table (${firstReaddress.details} is in the same run); rename each table with its own apply`,
+				);
+			}
+			const database = await databaseId(pool);
+			for (const change of readdresses) {
+				const declaration = change.meta?.readdress as TableReaddressDeclaration;
+				const fromSchema = declaration.from.schema ?? schema;
+				const source = `${fromSchema}.${declaration.from.name}`;
+				if (
+					(declaration.from.database ?? database) !== database ||
+					(declaration.to.database ?? database) !== database
+				)
+					refuse(change, `a re-address stays in database "${database}"`);
+				if (
+					declaration.to.name !== change.table ||
+					(declaration.to.schema ?? schema) !== schema
+				)
+					refuse(
+						change,
+						`its target is "${declaration.to.schema ?? schema}"."${declaration.to.name}", not the table "${change.table}" it is declared on`,
+					);
+				if (
+					fromSchema === schema &&
+					[...physical.model.tables.values()].some(
+						(table) => table.name === declaration.from.name,
+					)
+				)
+					refuse(
+						change,
+						`its source "${source}" is also declared, and the move would take it away`,
+					);
+			}
+		}
 		if (diff.changes.length === 0 && !declaredLifecycleWork) {
 			return {
 				compareKind: 'no-drift',
@@ -637,11 +704,13 @@ export async function runGeneratorPlan(input: {
 				schema,
 				dbCasing,
 			});
-			const ambiguous = compared.changes.find(
-				({ kind }) => kind === 'foreign_key_ambiguous',
+			const refused = compared.changes.find(
+				({ kind }) =>
+					kind === 'foreign_key_ambiguous' ||
+					kind === 'policy_roles_undeclared',
 			);
-			if (ambiguous)
-				throw new Error(`generator planning refuses ${ambiguous.details}`);
+			if (refused)
+				throw new Error(`generator planning refuses ${refused.details}`);
 			if (compared.changes.length > 0) adoptionMismatches.add(physicalName);
 		}
 		const database = await databaseId(pool);
@@ -726,6 +795,7 @@ export async function runGeneratorPlan(input: {
 				change.kind === 'foreign_key_ambiguous' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
+				change.kind === 'policy_roles_undeclared' ||
 				needsDataMigration(change),
 		);
 		if (blocking)
@@ -885,7 +955,8 @@ export async function runGeneratorPlan(input: {
 						},
 					];
 				}),
-				...[...loaded.model.tables.values()]
+				// The physical declaration has the database names of the sequences.
+				...[...physical.model.tables.values()]
 					.filter((table) => table.replace === true)
 					.map((table) => ({
 						kind: 'replace_table',
@@ -931,9 +1002,7 @@ export async function runGeneratorPlan(input: {
 				table: change.table,
 			};
 			if (change.kind === 'replace_table' && change.replacement) {
-				const replacementTable = [...loaded.model.tables.values()].find(
-					(table) => table.name === change.table,
-				);
+				const replacementTable = physical.model.tables.get(change.table);
 				const replacementPostcondition = generatedPostconditionForChange({
 					change: {
 						kind: 'create_table',
@@ -1036,6 +1105,21 @@ export async function runGeneratorPlan(input: {
 				...lifecycleSteps.filter((step) => !isAdoption(step)),
 			].map((step, order) => ({ ...step, order })),
 		);
+		// Steps added after the change filter (a replacement, an adoption) are held to the same rule.
+		const readdressStep = steps.find(
+			(step) => step.lifecycle?.kind === 'readdress',
+		);
+		if (readdressStep !== undefined && steps.length > 1) {
+			const others = steps
+				.filter((step) => step !== readdressStep)
+				.map(
+					(step) =>
+						`${step.lifecycle?.kind ?? step.classification} ${step.address?.kind ?? 'object'} "${step.address?.name ?? step.stepKey}"`,
+				);
+			throw new Error(
+				`generator planning refuses the re-address of table "${readdressStep.address?.name}": a run that re-addresses a table holds nothing else (${others.join('; ')}); apply the re-address alone, then remove the directive and run the other changes after; no re-address manifest was created`,
+			);
+		}
 		const plan = asDurableGeneratorPlan(material, steps);
 		const planDigest = transitionPlanDigest(
 			plan as unknown as InProcessProvenPlan,
@@ -1078,6 +1162,9 @@ export async function runGeneratorPlan(input: {
 			planDigest,
 			plan: plan as unknown as InProcessProvenPlan,
 			sql: render({ steps }, planDigest),
+			...(readdresses.length === 0
+				? {}
+				: { readdressedTables: readdresses.map((change) => change.table) }),
 		};
 	} finally {
 		await pool.end();

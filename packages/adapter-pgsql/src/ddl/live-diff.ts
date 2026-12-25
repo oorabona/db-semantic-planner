@@ -48,6 +48,7 @@ import {
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
 import { observedPgConstraints } from '../physical-model/observed-constraints.js';
+import { assertModelTarget } from '../schema-binding.js';
 import {
 	declaredSequenceNamesFromInventory,
 	LegacySequenceNameError,
@@ -859,6 +860,7 @@ async function compareLiveSchema(
 ): Promise<SchemaDiff> {
 	if (typeof options?.schema !== 'string' || options.schema.length === 0)
 		throw new PgPhysicalModelInputError('schema');
+	assertModelTarget(desired, options.schema);
 	const physicalDesired =
 		options?.physicalIndexModel ??
 		(options?.dbCasing === undefined
@@ -1719,6 +1721,7 @@ function hasEmittedPredicateBearingCreateIndex(
 				change.kind !== 'alter_foreign_key' &&
 				change.kind !== 'add_foreign_key' &&
 				!needsDataMigration(change) &&
+				change.kind !== 'policy_roles_undeclared' &&
 				change.meta?.protectedIndexRemoval !== true &&
 				change.meta?.unsafePartitionIndexCreation !== true &&
 				change.meta?.lookupDependentColumnRemoval === undefined &&
