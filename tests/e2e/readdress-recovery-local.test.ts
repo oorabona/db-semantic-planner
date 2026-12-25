@@ -1318,6 +1318,76 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		]);
 	});
 
+	it.each([
+		{
+			name: 'a column renamed after the move, at its proved position',
+			sql: (s: string) => [
+				`ALTER TABLE ${s}.staff RENAME COLUMN note TO remark`,
+			],
+			column: 'remark',
+		},
+		{
+			name: 'a column that takes the proved name at another position',
+			sql: (s: string) => [
+				`ALTER TABLE ${s}.staff RENAME COLUMN note TO remark`,
+				`ALTER TABLE ${s}.staff ADD COLUMN note text`,
+			],
+			column: 'note',
+		},
+	])('keeps $name, which migratePg cannot drop', async ({ sql, column }) => {
+		const { schema } = await fixture();
+		const pool = await getTestPool();
+		const allowEventTriggers = (
+			await pool.query('SELECT evtname FROM pg_catalog.pg_event_trigger')
+		).rows.map((row) => row.evtname as string);
+		const withNote = columns(", note: { type: 'text', nullable: true }");
+		expect(
+			(await apply(schema, `schema({ employees: ${withNote} })`)).document
+				.outcome,
+		).toBe('completed');
+		expect(
+			(await apply(schema, `schema({ staff: ${withNote} }, ${directive()})`))
+				.document.outcome,
+		).toBe('completed');
+		for (const statement of sql(quote(schema))) await pool.query(statement);
+		await pool.query(
+			`INSERT INTO ${quote(schema)}.staff (id, area, ${quote(column)}) VALUES (1, 1, 'kept')`,
+		);
+		const path = `${process.cwd()}/.readdress2097-${randomUUID()}.mjs`;
+		files.push(path);
+		const kept =
+			column === 'note' ? ", remark: { type: 'text', nullable: true }" : '';
+		await writeFile(
+			path,
+			`import { schema } from '@dbsp/core';\nexport default schema({ staff: ${columns(kept)} });\n`,
+		);
+		const loaded = await loadSchema(path);
+		const outcome = await migratePg(
+			pool,
+			{
+				physical: createPgPhysicalModel({
+					mode: 'logical',
+					schema,
+					model: loaded.model,
+				}),
+			},
+			{ allowDropColumns: [{ table: 'staff', column }], allowEventTriggers },
+		).then(
+			(value) => ({ value }),
+			(error: unknown) => ({ error: (error as Error).message }),
+		);
+		expect(outcome).toEqual({
+			error: `converge refuses drop_column staff.${column}: the live column does not match a recorded slot`,
+		});
+		expect(
+			(
+				await pool.query(
+					`SELECT ${quote(column)} AS value FROM ${quote(schema)}.staff`,
+				)
+			).rows,
+		).toEqual([{ value: 'kept' }]);
+	});
+
 	const NOTICE =
 		'Only the address of table "staff" was handled; its other differences were not compared: remove the readdress directive and run dbsp apply again.';
 	const other = "other: { id: { type: 'integer', primaryKey: true } }";

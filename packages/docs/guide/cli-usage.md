@@ -56,15 +56,16 @@ another object, a directive whose source is still declared, a second re-address
 (rename two tables with one `apply` each; a directive whose target is present and source
 absent, as after a completed move, is named, to be removed or applied alone first), a target that is not the table the directive is declared on, and a move to
 another database. A re-address handles the address only. The declared columns are
-checked against the table (names, order, types, nullability, defaults, collation and
-identity) and a difference is refused; other differences of the table are not compared: the
+checked against the table (names, order, types, nullability, defaults, identity, and
+collation where the declaration names one) and a difference is refused; other differences of the table are not compared: the
 result says so in one line, in the text and as `notice` in the JSON. Remove the
 directive and run `apply` again to compare them. The table keeps the names of its
 indexes and constraints. For a foreign key's index created with the table, which dbsp
 does not record on its own, that next `apply` creates `idx_staff_area`, then stops
 before removing `idx_employees_area` and does not remove it: drop the old index
-yourself once the new one exists. An index dbsp records on its own (one `migratePg`
-adopted, for instance) moves with the table and stays recorded under its name.
+yourself once the new one exists. An index dbsp records on its own in the current format (one `migratePg`
+re-recorded after a `REINDEX`, for instance) moves with the table and stays recorded under
+its name; an index recorded in an older format stops the move before it starts (#1215).
 
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a

@@ -319,8 +319,8 @@ type ColumnPosition = { readonly name: string; readonly position: number };
 /**
  * The column positions a move may record at its target: those the source
  * table's own observation already proved, still at the same attribute number,
- * for columns with no ledger history of their own (a released column keeps its
- * refusal).
+ * for columns with no ledger history of their own in the read the move admits
+ * (a column released before that read keeps its refusal).
  */
 function transferableColumnPositions(
 	rootChain: ClosureMember['sourceChain'],
