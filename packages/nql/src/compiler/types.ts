@@ -65,7 +65,10 @@ export interface ColumnValidatorSchema {
 		| undefined;
 	getRelationsFrom(sourceTable: string): readonly ColumnValidatorRelation[];
 	getRelation?(qualifiedName: string): ColumnValidatorRelation | undefined;
-	/** Every table. Without it, what a write changes besides its table is unknown. */
+	/**
+	 * Every table. Without it, what a write changes is unknown, so a named query
+	 * that cannot be captured is refused when a relation reaches it after a write.
+	 */
 	readonly tables?: ReadonlyMap<
 		string,
 		Pick<TableIR, 'foreignKeys' | 'catalog'>

@@ -4784,7 +4784,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const emittedTable = inferColumns
 				? declared.table(mutation.table)
 				: identifierText(declaredTable(declared, mutation.table));
-			if (emittedTable !== undefined && bindingNames?.has(emittedTable)) {
+			// A schema in front of the target tells it from a bind or CTE.
+			if (
+				deps.schemaName === undefined &&
+				emittedTable !== undefined &&
+				bindingNames?.has(emittedTable)
+			) {
 				throw new Error(
 					`Declared table '${mutation.table}' emits as '${emittedTable}', which is shadowed by bind or CTE '${emittedTable}' in scope.`,
 				);

@@ -344,6 +344,16 @@ b | select double`.all(),
 				[{ id: 1, author: 'one' }],
 			],
 			[
+				'the result of a selected case',
+				'comments | where id = 1 | select id, case when id = 1 then (authors | where some(posts, id = 1) | select max(id)) else 0 end as author',
+				[{ id: 1, author: 1 }],
+			],
+			[
+				'the other result of a selected case',
+				'comments | where id = 1 | select id, case when id = 2 then 0 else (authors | where some(posts, id = 1) | select max(id)) end as author',
+				[{ id: 1, author: 1 }],
+			],
+			[
 				'a selected subquery',
 				'companies | select id, (authors | where some(posts, id = 1) | select max(id)) as author',
 				[{ id: 1, author: 1 }],
@@ -438,10 +448,15 @@ b | select double`.all(),
 		});
 
 		it.each<[string, string, unknown]>([
-			['alone', 'authors | where some(posts, id = 3) | select id', []],
+			['alone', 'authors | where some(posts, id < 3) | select id', [{ id: 2 }]],
 			[
 				'beside a condition that writes the name',
-				'authors | where some(posts, id = 3) or id in (posts | select authorId) | select id',
+				'authors | where some(posts, id = 2) or id in (posts | select authorId) | select id',
+				[{ id: 2 }],
+			],
+			[
+				'in the condition of an update',
+				"update authors set name = 'z' where some(posts, id < 3) | select id",
 				[{ id: 2 }],
 			],
 			[
@@ -469,7 +484,7 @@ b | select double`.all(),
 			).toEqual([{ id: 1 }]);
 		});
 
-		it('counts a write to a partition as a write to its table', async () => {
+		it('counts a write to a partition as a write to its table, not to another', async () => {
 			const adapter = await getTestAdapter();
 			const pool = await getTestPool();
 			const name = `${SCHEMA}_partitions`;
@@ -481,7 +496,10 @@ b | select double`.all(),
 						`CREATE TABLE ${name}.customers (id int PRIMARY KEY);
 						CREATE TABLE ${name}.orders (id int PRIMARY KEY, customer_id int REFERENCES ${name}.customers) PARTITION BY RANGE (id);
 						CREATE TABLE ${name}.recent_orders PARTITION OF ${name}.orders FOR VALUES FROM (1) TO (100);
-						CREATE TABLE ${name}.logs (id int PRIMARY KEY);
+						CREATE TABLE ${name}.lines (id int PRIMARY KEY, order_id int REFERENCES ${name}.orders ON DELETE CASCADE);
+						CREATE TABLE ${name}.labels (id int PRIMARY KEY, order_id int REFERENCES ${name}.recent_orders ON DELETE CASCADE);
+						CREATE TABLE ${name}.logs (id int PRIMARY KEY) PARTITION BY RANGE (id);
+						CREATE TABLE ${name}.recent_logs PARTITION OF ${name}.logs FOR VALUES FROM (1) TO (100);
 						INSERT INTO ${name}.customers VALUES (1);
 						INSERT INTO ${name}.orders VALUES (1, 1);`,
 					)
@@ -496,10 +514,22 @@ b | select double`.all(),
 delete from ${table} where id = 1 | select id | bind gone
 customers | where some(orders, double = 2) | select id`,
 					)}`.all();
-				expect(await after('logs')).toEqual([{ id: 1 }]);
+				expect(await after('recent_logs')).toEqual([{ id: 1 }]);
 				await expect(after('recent_orders')).rejects.toThrow(
 					'unsupported snapshot shape (#186)',
 				);
+				// The keys of other tables follow the rows, up and down the tree.
+				for (const [read, table, reader] of [
+					['lines', 'recent_orders', 'orders'],
+					['labels', 'orders', 'recent_orders'],
+				])
+					await expect(
+						orm.nql`${nqlRaw(
+							`${read} | select id, order_id, id * 2 as double | bind ${read}
+delete from ${table} where id = 1 | select id | bind gone
+${reader} | where some(${read}, double = 2) | select id`,
+						)}`.all(),
+					).rejects.toThrow('unsupported snapshot shape (#186)');
 			} finally {
 				await sql.raw(`DROP SCHEMA ${name} CASCADE`).execute(pool);
 			}

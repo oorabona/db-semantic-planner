@@ -829,7 +829,7 @@ function createNqlStatementBundle(
 ): CompiledNqlQuery {
 	const statementBindings = filterMapByRuntimeBindingDependencies(
 		bindings,
-		runtimeSourceBindingNames(sourceBundle),
+		sourceBundle,
 		bindingDependencies,
 	);
 	const statementRuntimeBindings = filterMapByBindingDependencies(
@@ -876,7 +876,7 @@ function statementVisibleBundle(
 	if (bundle.bindings === undefined) return bundle;
 	const visible = filterMapByRuntimeBindingDependencies(
 		bundle.bindings,
-		runtimeSourceBindingNames(bundle),
+		bundle,
 		bindingDependencies,
 	);
 	return visible.size === bundle.bindings.size
@@ -1505,29 +1505,36 @@ function runtimeSourceBindingNames(
 	return names.size > 0 ? names : undefined;
 }
 
-// Inline read bindings are cheap SQL CTEs and remain always-emitted; bindings
-// materialized into runtime VALUES rows are dependency-filtered.
+// Inline read bindings are cheap SQL CTEs and stay in every statement, except
+// one the statement does not use that reads rows it does not carry. Bindings
+// materialized into runtime VALUES rows are there only when it depends on them.
 function filterMapByRuntimeBindingDependencies<T>(
 	source: ReadonlyMap<string, T> | undefined,
-	runtimeSourceBindings: ReadonlySet<string> | undefined,
+	bundle: CompiledNqlQuery,
 	bindingDependencies: readonly string[] | undefined,
 ): Map<string, T> {
-	if (source === undefined) return new Map();
+	const filtered = new Map(source);
+	const runtimeSourceBindings = runtimeSourceBindingNames(bundle);
 	if (
 		bindingDependencies === undefined ||
-		runtimeSourceBindings === undefined ||
-		runtimeSourceBindings.size === 0
+		runtimeSourceBindings === undefined
 	) {
-		return new Map(source);
+		return filtered;
 	}
 
 	const dependencies = new Set(bindingDependencies);
-	const filtered = new Map<string, T>();
-	for (const [bindName, value] of source) {
-		if (!runtimeSourceBindings.has(bindName) || dependencies.has(bindName)) {
-			filtered.set(bindName, value);
-		}
-	}
+	const absent = (name: string) =>
+		runtimeSourceBindings.has(name) && !dependencies.has(name);
+	for (const name of filtered.keys()) if (absent(name)) filtered.delete(name);
+	const steps: readonly NqlProgramSequenceStepWithDependencies[] =
+		bundle.nqlProgramSequence ?? [];
+	for (const step of steps)
+		if (
+			step.bindName !== undefined &&
+			!dependencies.has(step.bindName) &&
+			step.bindingDependencies?.some(absent)
+		)
+			filtered.delete(step.bindName);
 	return filtered;
 }
 

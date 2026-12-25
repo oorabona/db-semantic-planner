@@ -109,6 +109,12 @@ bt
 			'postTags | select postId, tagId | bind postTags',
 			['Beginner', 'Tutorial', 'TypeScript'],
 		],
+		[
+			'of the rows a delete returned',
+			[],
+			'delete from postTags where postId = 1 and tagId = 3 | select postId, tagId | bind postTags',
+			['Tutorial'],
+		],
 	])(
 		'reads the middle table from a named query, %s (#2012)',
 		async (_, write, links, tagNames) => {

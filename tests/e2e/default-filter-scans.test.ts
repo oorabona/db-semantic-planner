@@ -364,12 +364,12 @@ describe('default filters on physical read scans', () => {
 		}
 	});
 
-	it('filters a relation read whose target table names a binding the final statement does not emit (#1194)', async () => {
+	it('reads the rows a write returned under the name of the target table (#2068)', async () => {
 		const orm = await makeOrm();
-		// User 4 is already visible: the update changes nothing. Its result is bound as `users` and the
-		// final statement does not read it, so `author` reads the table.
+		// The update changes nothing. Its rows are bound as `users`, so `author` reads
+		// them and not the table: user 2 is there, although the default filter hides it.
 		const program = (o: typeof orm) =>
-			o.nql`update users set deletedAt = null where id = 4 | select id | bind users
+			o.nql`update users set id = 2 where id = 2 | select id | bind users
 posts | select id, authorId | bind p
 p | select *, author.*`.all();
 		const authors = (rows: readonly unknown[]) =>
@@ -380,16 +380,16 @@ p | select *, author.*`.all();
 				})
 				.sort();
 		expect(authors(await program(orm))).toEqual([
-			[11, 1],
-			[12, null],
+			[11, null],
+			[12, 2],
 		]);
 		expect(
 			authors(await program(orm.withoutDefaultFilters() as typeof orm)),
 		).toEqual([
-			[10, 1],
-			[11, 1],
+			[10, null],
+			[11, null],
 			[12, 2],
-			[13, 3],
+			[13, null],
 		]);
 	});
 	it('counts only visible rows in a selectExpression body (#891)', async () => {

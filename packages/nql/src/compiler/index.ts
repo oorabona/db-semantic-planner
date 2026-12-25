@@ -520,12 +520,10 @@ function markReadBindingDependenciesRequiringSnapshot(
 	}
 }
 
-/** What a statement reads, names bound before it and tables, and what it writes. */
-interface StatementEffects {
+/** What a statement reads: names bound before it, and tables. */
+interface StatementReads {
 	readonly bindings: ReadonlySet<string>;
 	readonly tables: ReadonlySet<string>;
-	/** The tables it can change; undefined when that is unknown. */
-	readonly changes: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -537,20 +535,23 @@ interface StatementEffects {
  */
 function captureProgramReads(
 	steps: readonly NqlProgramSequenceStepWithDependencies[],
-	statementEffects: readonly StatementEffects[],
+	statementReads: readonly StatementReads[],
 	readBindingDefinitions: ReadonlyMap<string, number>,
 	snapshotReadBindings: Set<string>,
 	readBindingSnapshotShapes: ReadonlyMap<string, ReadBindingSnapshotShape>,
+	tablesChangedAt: (step: number) => ReadonlySet<string> | undefined,
 ): readonly NqlProgramSequenceStepWithDependencies[] {
 	const complete = [...steps];
-	const writes = steps.map(({ kind }) => kind === 'mutation');
+	const writes = steps.flatMap(({ kind }, at) =>
+		kind === 'mutation' ? [at] : [],
+	);
 	// The queries it reads in turn are followed, and checked, on their own.
 	const canChange = (write: number, definition: number): boolean => {
-		const { changes } = statementEffects[write]!;
+		const changed = tablesChangedAt(write);
 		return (
-			changes === undefined ||
-			[...statementEffects[definition]!.tables].some((table) =>
-				changes.has(table),
+			changed === undefined ||
+			[...statementReads[definition]!.tables].some((table) =>
+				changed.has(table),
 			)
 		);
 	};
@@ -559,8 +560,10 @@ function captureProgramReads(
 		const captured =
 			step.bindName !== undefined && snapshotReadBindings.has(step.bindName);
 		const runs = step.kind === 'mutation' || step.final || captured;
+		while (writes.length > 0 && writes.at(-1)! >= i) writes.pop();
+		const lastWrite = writes.at(-1) ?? -1;
 		const reads = new Set(step.bindingDependencies);
-		const pending = [...statementEffects[i]!.bindings];
+		const pending = [...statementReads[i]!.bindings];
 		const seen = new Set<string>();
 		for (const name of pending) {
 			if (seen.has(name)) continue;
@@ -568,14 +571,14 @@ function captureProgramReads(
 			reads.add(name);
 			const definition = readBindingDefinitions.get(name);
 			if (definition === undefined) continue;
-			const between = writes.flatMap((write, at) =>
-				write && at > definition && at < i ? [at] : [],
-			);
 			if (
 				runs &&
-				between.length > 0 &&
+				definition < lastWrite &&
+				!snapshotReadBindings.has(name) &&
 				(readBindingSnapshotShapes.get(name)?.supported ||
-					between.some((write) => canChange(write, definition)))
+					writes.some(
+						(write) => write > definition && canChange(write, definition),
+					))
 			)
 				markReadBindingReferenceAcrossMutation(
 					name,
@@ -583,7 +586,7 @@ function captureProgramReads(
 					readBindingSnapshotShapes,
 				);
 			if (!snapshotReadBindings.has(name))
-				pending.push(...statementEffects[definition]!.bindings);
+				pending.push(...statementReads[definition]!.bindings);
 		}
 		complete[i] = {
 			...step,
@@ -711,7 +714,8 @@ export class NqlCompiler {
 		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
 		// What each statement and each named query reads, relations included.
-		const statementEffects: StatementEffects[] = [];
+		const statementReads: StatementReads[] = [];
+		const mutations = new Map<number, MutationIntent>();
 		const bindingReads = new Map<string, readonly string[]>();
 		let lastMutationStatement = -1;
 		let lastResult: CompileResult = {};
@@ -763,12 +767,10 @@ export class NqlCompiler {
 			);
 			const sources = [...statementSources(lastResult, this.ctx)];
 			const bound = (name: string) => definedBindingNames.has(name);
-			statementEffects.push({
+			if (lastResult.mutation) mutations.set(i, lastResult.mutation);
+			statementReads.push({
 				bindings: new Set([...readBindingReferences, ...sources.filter(bound)]),
 				tables: new Set(sources.filter((name) => !bound(name))),
-				changes:
-					lastResult.mutation &&
-					this.ctx.validator?.tablesChangedBy(lastResult.mutation),
 			});
 			statementBindingDependencies = collectTransitiveReadBindingDependencies(
 				readBindingReferences,
@@ -835,7 +837,7 @@ export class NqlCompiler {
 					readBindingDefinitions.set(bindName, i);
 					definedBindingNames.add(bindName);
 					bindingDependencies.set(bindName, [...readBindingReferences]);
-					bindingReads.set(bindName, [...statementEffects[i]!.bindings]);
+					bindingReads.set(bindName, [...statementReads[i]!.bindings]);
 				} else if (lastResult.mutation?.returning?.length) {
 					// Mutation with RETURNING: store the mutation for runtime CTE
 					// materialization and a synthetic QueryIntent for reference resolution.
@@ -897,13 +899,22 @@ export class NqlCompiler {
 		const hasBindingOutputSchemas = bindingOutputSchemas.size > 0;
 		const hasNqlProgramSequence =
 			nqlProgramSequence.length === program.statements.length;
+		const changedTables = new Map<number, ReadonlySet<string> | undefined>();
 		const taggedNqlProgramSequence = hasNqlProgramSequence
 			? captureProgramReads(
 					nqlProgramSequence,
-					statementEffects,
+					statementReads,
 					readBindingDefinitions,
 					snapshotReadBindings,
 					readBindingSnapshotShapes,
+					(step) => {
+						if (!changedTables.has(step))
+							changedTables.set(
+								step,
+								this.ctx.validator?.tablesChangedBy(mutations.get(step)!),
+							);
+						return changedTables.get(step);
+					},
 				)
 			: [];
 		if (bindings.size > 0) {
