@@ -468,8 +468,10 @@ function recursiveVirtualRelationForBinding(
 	pseudoColumns: readonly ColumnValidatorPseudoColumn[],
 ):
 	| {
-			readonly named: NqlBindingVirtualRelation;
-			readonly generic: NqlBindingVirtualRelation | undefined;
+			/** The generic word that may stand for this hierarchy. */
+			readonly word: string | undefined;
+			/** Absent when the binding lacks the column that the walk starts from. */
+			readonly named: NqlBindingVirtualRelation | undefined;
 	  }
 	| undefined {
 	const direction = recursiveDirection(relation?.recursive);
@@ -519,14 +521,14 @@ function recursiveVirtualRelationForBinding(
 				: [DEFAULT_RELATION_TARGET_COLUMN],
 	);
 	if (!selfRefColumn || !targetKeyColumn) return undefined;
-	const keyword = pseudoColumnKeyword(pseudoColumn, direction);
+	const word = pseudoColumnKeyword(pseudoColumn, direction);
 	const seedColumn = direction === 'up' ? selfRefColumn : targetKeyColumn;
 	const sourceProjection = findDirectSourceProjection(
 		sourceTable,
 		seedColumn,
 		directProjectionLineage,
 	);
-	if (!sourceProjection) return undefined;
+	if (!sourceProjection) return { word, named: undefined };
 	const named: NqlBindingVirtualRelation = {
 		relation: relation.name,
 		sourceTable,
@@ -543,11 +545,7 @@ function recursiveVirtualRelationForBinding(
 			targetKeyColumn,
 		},
 	};
-	return {
-		named,
-		generic:
-			keyword === undefined ? undefined : { ...named, relation: keyword },
-	};
+	return { word, named };
 }
 
 function scalarVirtualRelationForBinding(
@@ -628,8 +626,10 @@ function getBindingRelationFilterMetadata(
 	const sourceTable = intent.from;
 	const relations: NqlBindingVirtualRelation[] = [];
 	const hierarchies: NqlBindingVirtualRelation[] = [];
-	const genericHierarchies: NqlBindingVirtualRelation[] = [];
-	const declaredHierarchies = new Map<string, 'up' | 'down'>();
+	const hierarchyNames = new Set<string>();
+	// The hierarchy that each generic word stands for, or undefined for a word
+	// that may mean several.
+	const generic = new Map<string, NqlBindingVirtualRelation | undefined>();
 	const scalarRelations: NqlBindingVirtualRelation[] = [];
 	const relationNames = new Set(
 		ctx.validator
@@ -638,8 +638,9 @@ function getBindingRelationFilterMetadata(
 	);
 	for (const relationName of relationNames ?? []) {
 		const relation = ctx.validator?.getRelation(sourceTable, relationName);
-		const direction = recursiveDirection(relation?.recursive);
-		if (direction) declaredHierarchies.set(relationName, direction);
+		if (recursiveDirection(relation?.recursive)) {
+			hierarchyNames.add(relationName);
+		}
 		const recursiveRelation = recursiveVirtualRelationForBinding(
 			relation,
 			sourceTable,
@@ -647,9 +648,10 @@ function getBindingRelationFilterMetadata(
 			ctx.validator?.getPseudoColumns(sourceTable) ?? [],
 		);
 		if (recursiveRelation) {
-			hierarchies.push(recursiveRelation.named);
-			if (recursiveRelation.generic) {
-				genericHierarchies.push(recursiveRelation.generic);
+			const { word, named } = recursiveRelation;
+			if (named) hierarchies.push(named);
+			if (word !== undefined) {
+				generic.set(word, generic.has(word) ? undefined : named);
 			}
 		}
 		const virtualRelation = virtualRelationForBinding(
@@ -665,20 +667,17 @@ function getBindingRelationFilterMetadata(
 		);
 		if (scalarRelation) scalarRelations.push(scalarRelation);
 	}
-	const directions = [...declaredHierarchies.values()];
 	return {
 		sourceTable,
 		directProjectionLineage: outputSchema.directProjectionLineage,
 		relations,
 		scalarRelations: [
 			...hierarchies,
-			// A generic keyword stands for the only hierarchy of its direction, and
-			// a hierarchy that has the name of the keyword never gives way to it.
-			...genericHierarchies.filter(
-				({ relation, recursive }) =>
-					!declaredHierarchies.has(relation) &&
-					directions.filter((direction) => direction === recursive?.direction)
-						.length === 1,
+			// A hierarchy that has the name of a generic word never gives way to it.
+			...[...generic].flatMap(([word, named]) =>
+				named && !hierarchyNames.has(word)
+					? [{ ...named, relation: word }]
+					: [],
 			),
 			...scalarRelations,
 		],

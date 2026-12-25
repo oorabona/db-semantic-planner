@@ -162,6 +162,9 @@ describe('NQL binding over a table with several hierarchies', () => {
 	const code = { type: 'integer', unique: true } as const;
 	const managerFirst = schema({ employees: { id, manager_id, mentor_id } });
 	const mentorFirst = schema({ employees: { id, mentor_id, manager_id } });
+	const threeHierarchies = schema({
+		employees: { id, code, manager_id, mentor_id, lead_code },
+	});
 	const managerOnly = schema({ employees: { id, manager_id } });
 	const leadOnly = schema({ employees: { id, code, lead_code } });
 
@@ -251,31 +254,49 @@ describe('NQL binding over a table with several hierarchies', () => {
 	});
 
 	it.each([
+		['descendant', managerFirst, "'manager_descendants', 'mentor_descendants'"],
+		['ascendant', mentorFirst, "'mentor_ancestors', 'manager_ancestors'"],
 		[
 			'descendant',
-			managerFirst,
-			"'manager_descendants' (manager_id), 'mentor_descendants' (mentor_id)",
+			threeHierarchies,
+			"'manager_descendants', 'mentor_descendants', 'lead_descendants'",
 		],
 		[
 			'ascendant',
-			mentorFirst,
-			"'mentor_ancestors' (mentor_id), 'manager_ancestors' (manager_id)",
+			threeHierarchies,
+			"'manager_ancestors', 'mentor_ancestors', 'lead_ancestors'",
 		],
 	])(
-		'refuses %s, which may mean two hierarchies',
-		async (keyword, db, names) => {
-			const refusal = `table 'employees' has several hierarchies, and '${keyword}' does not say which one to follow. Use the name of one: ${names}`;
+		'refuses %s, which may mean several hierarchies',
+		async (word, db, names) => {
 			for (const columns of [
 				'id, manager_id, mentor_id',
 				'id, manager_id',
 				'manager_id',
+				'id',
 			]) {
-				await expect(read(db, columns, `select ${keyword}.id`)).rejects.toThrow(
-					refusal,
-				);
+				for (const column of ['id', '*']) {
+					await expect(
+						read(db, columns, `select ${word}.${column}`),
+					).rejects.toMatchObject({
+						message: expect.stringMatching(
+							new RegExp(
+								`table 'employees' has several hierarchies, and '${word}' does not say which one to follow\\. Read a column of one of them by its name: ${names}\\.$`,
+							),
+						),
+					});
+				}
 			}
 		},
 	);
+
+	it('refuses descendant where the binding selects the key of one hierarchy', async () => {
+		await expect(
+			read(threeHierarchies, 'code', 'select descendant.id'),
+		).rejects.toThrow(
+			"table 'employees' has several hierarchies, and 'descendant' does not say which one to follow.",
+		);
+	});
 
 	it('reads one role to a depth of its own in each column', async () => {
 		expect(
@@ -383,6 +404,23 @@ describe('NQL binding over a table with several hierarchies', () => {
 				named,
 				'id, manager_id, mentor_id',
 				'where id = 1 | select descendant.id as below',
+			),
+		).toEqual([{ below: [3, 5] }]);
+		const raised = schema({
+			employees: {
+				id,
+				manager_id,
+				mentor_id: ref('employees', {
+					nullable: true,
+					roles: { ...roles('mentor'), descendants: 'ascendant' },
+				}),
+			},
+		});
+		expect(
+			await read(
+				raised,
+				'id, manager_id, mentor_id',
+				'where id = 1 | select ascendant.id as below',
 			),
 		).toEqual([{ below: [3, 5] }]);
 		const upward = schema({

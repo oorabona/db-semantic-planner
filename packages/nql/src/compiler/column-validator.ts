@@ -536,12 +536,10 @@ export class ColumnValidator {
 						ColumnValidator.recursiveDirection(relation.recursive) ===
 						direction,
 				);
-		if (!named && recursiveRelations.length > 1) {
-			const names = recursiveRelations.map(
-				(relation) =>
-					`'${relation.name}' (${toColumnList(relation.foreignKey).join(', ')})`,
-			);
-			return `table '${sourceTable}' has several hierarchies, and '${relationName}' does not say which one to follow. Use the name of one: ${names.join(', ')}`;
+		// Several hierarchies share the word, whatever columns the binding selects.
+		if (!named && matching.length > 1) {
+			const names = recursiveRelations.map((relation) => `'${relation.name}'`);
+			return `table '${sourceTable}' has several hierarchies, and '${relationName}' does not say which one to follow. Read a column of one of them by its name: ${names.join(', ')}`;
 		}
 		if (recursiveRelations.length === 0) {
 			return `recursive traversal '${relationName}' is missing recursive relation metadata for direction '${direction}' (ref-#193)`;
