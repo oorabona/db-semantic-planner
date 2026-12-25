@@ -156,6 +156,13 @@ function matchesReviewedReplacementSelector(
 	);
 }
 
+type DestructiveRefusal = {
+	/** The exact live authority that remained withheld at admission. */
+	readonly withheldAuthority: string;
+	/** The object that the refusal names, when it names one. */
+	readonly address?: LedgerAddress;
+};
+
 export type GeneratorExecutionResult = (
 	| { readonly outcome: 'completed' }
 	| {
@@ -163,6 +170,11 @@ export type GeneratorExecutionResult = (
 			readonly detail: string;
 			readonly completedStepKeys: readonly string[];
 			readonly notStartedStepKeys: readonly string[];
+			/**
+			 * The authority that refused the destructive step that stopped the run. The
+			 * removal of an index in a transaction gives its reason in `detail` only.
+			 */
+			readonly refusal?: DestructiveRefusal;
 	  }
 	| { readonly outcome: 'selection-incomplete'; readonly detail: string }
 	| { readonly outcome: 'adoption-refused'; readonly detail: string }
@@ -171,12 +183,9 @@ export type GeneratorExecutionResult = (
 	| {
 			readonly outcome: 'destructive-authority-refused';
 			readonly detail: string;
-			/** The exact live authority that remained withheld at admission. */
-			readonly refusal?: {
-				readonly withheldAuthority: string;
-				/** The refused table, when it is not the first one of the plan. */
-				readonly address?: LedgerAddress;
-			};
+			/** The step that was refused, when the steps before it had nothing to do. */
+			readonly refusedStepKey?: string | undefined;
+			readonly refusal?: DestructiveRefusal;
 	  }
 	| { readonly outcome: 'prior-step-events-refusal'; readonly detail: string }
 	| {
@@ -325,7 +334,10 @@ function withheldDestructiveAuthority(
 function withheldDestructiveAuthorityFromReason(
 	reason: string,
 ): string | undefined {
-	if (reason.includes('operator acceptance'))
+	if (
+		reason.includes('operator acceptance') ||
+		reason.includes('destructive approval outside its scope or trust root')
+	)
 		return 'destructive operator acceptance authority';
 	if (reason.includes('ledger lineage'))
 		return 'destructive ledger lineage authority';
@@ -791,25 +803,42 @@ async function executeGeneratorPlanSteps(
 		approvals: (input.accepts ?? []).map((value) => ({ class: value })),
 	};
 	const completedStepKeys: string[] = [];
-	let destructiveRefusal:
-		| {
-				readonly withheldAuthority: string;
-				readonly address?: LedgerAddress;
-		  }
-		| undefined;
+	/** Completed steps that had nothing to do in this run. */
+	let unchangedSteps = 0;
+	let destructiveRefusal: DestructiveRefusal | undefined;
 	let destructiveClosureReplanRequired = false;
 	let unownedRefusal: string | undefined;
+	const partiallyApplied = (detail: string) => ({
+		outcome: 'partially-applied' as const,
+		detail,
+		completedStepKeys,
+		notStartedStepKeys: managedSteps(manifest)
+			.filter((step) => !completedStepKeys.includes(step.stepKey))
+			.map((step) => step.stepKey),
+	});
 	const partial = (detail: string): GeneratorExecutionResult =>
 		completedStepKeys.length === 0
 			? { outcome: 'execution-failed', detail }
-			: {
-					outcome: 'partially-applied',
-					detail,
-					completedStepKeys,
-					notStartedStepKeys: managedSteps(manifest)
-						.filter((step) => !completedStepKeys.includes(step.stepKey))
-						.map((step) => step.stepKey),
-				};
+			: partiallyApplied(detail);
+	// What this run did before a refusal stays done, so the result names it.
+	const refusedStep = (
+		detail: string,
+		refusal: DestructiveRefusal | undefined,
+	): GeneratorExecutionResult => {
+		const stopped = partiallyApplied(detail);
+		return {
+			...(completedStepKeys.length === unchangedSteps
+				? {
+						outcome: 'destructive-authority-refused',
+						detail,
+						...(unchangedSteps === 0
+							? {}
+							: { refusedStepKey: stopped.notStartedStepKeys[0] }),
+					}
+				: stopped),
+			...(refusal === undefined ? {} : { refusal }),
+		};
+	};
 	const buildCreationOutcome = (
 		step: NormalizedManagedStep,
 		address: LedgerAddress,
@@ -1696,6 +1725,7 @@ async function executeGeneratorPlanSteps(
 					...(input.observer === undefined ? {} : { observer: input.observer }),
 				});
 				if (adopted.outcome === 'completed' || adopted.outcome === 'no-op') {
+					if (adopted.outcome === 'no-op') unchangedSteps += 1;
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
@@ -1738,6 +1768,7 @@ async function executeGeneratorPlanSteps(
 					...(input.observer === undefined ? {} : { observer: input.observer }),
 				});
 				if (result.outcome === 'completed' || result.outcome === 'no-op') {
+					if (result.outcome === 'no-op') unchangedSteps += 1;
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
@@ -1749,6 +1780,7 @@ async function executeGeneratorPlanSteps(
 					detail: `adoption step ${step.stepKey} was not dispatched as an adoption`,
 				};
 			if (step.statementBundle.statements.length === 0) {
+				unchangedSteps += 1;
 				completedStepKeys.push(step.stepKey);
 				continue;
 			}
@@ -1780,6 +1812,7 @@ async function executeGeneratorPlanSteps(
 							stepKey: step.stepKey,
 							reason: replay.unverified,
 						});
+					unchangedSteps += 1;
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
@@ -2215,33 +2248,25 @@ async function executeGeneratorPlanSteps(
 					`destructive claim ${claim.claimId} remains pending after executing: ${executed.reason}`,
 				);
 			if (attachedPartition !== undefined)
-				return {
-					outcome: 'destructive-authority-refused',
-					detail: attachedPartition.detail,
-					refusal: {
-						withheldAuthority: attachedPartition.withheldAuthority,
-						address: attachedPartition.address,
-					},
-				};
-			if (executed.kind !== 'executed-destructive-outcome')
-				return {
-					outcome: 'destructive-authority-refused',
-					detail:
-						unownedRefusal ??
+				return refusedStep(attachedPartition.detail, {
+					withheldAuthority: attachedPartition.withheldAuthority,
+					address: attachedPartition.address,
+				});
+			if (executed.kind !== 'executed-destructive-outcome') {
+				const withheldAuthority = withheldDestructiveAuthorityFromReason(
+					executed.reason,
+				);
+				return refusedStep(
+					unownedRefusal ??
 						(destructiveClosureReplanRequired
 							? `${executed.reason}; destructive closure changed under lock; replan required`
 							: executed.reason),
-					...(destructiveRefusal === undefined &&
-					withheldDestructiveAuthorityFromReason(executed.reason) === undefined
-						? {}
-						: {
-								refusal: destructiveRefusal ?? {
-									withheldAuthority:
-										withheldDestructiveAuthorityFromReason(executed.reason) ??
-										'destructive authority',
-								},
-							}),
-				};
+					destructiveRefusal ??
+						(withheldAuthority === undefined
+							? undefined
+							: { withheldAuthority }),
+				);
+			}
 			completedStepKeys.push(step.stepKey);
 		}
 		return { outcome: 'completed' };
