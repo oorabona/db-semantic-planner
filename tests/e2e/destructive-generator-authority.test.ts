@@ -3994,13 +3994,65 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 			},
 		);
 
+		it('names it in the output of the commands', async () => {
+			const schema = await withIdentities();
+			const path = `${process.cwd()}/.unit2164-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`import { schema } from '@dbsp/core';\nexport default schema({ employees: { ${ID}, area: { type: 'text', nullable: true } }, teams: { ${ID} } });\n`,
+			);
+			const db = process.env.DATABASE_URL!;
+			const preview = (...format: string[]) =>
+				executeCli(process.cwd(), [
+					...['apply', '--db', db, '--schema-file', path],
+					...['--schema', schema, '--dry-run', ...format],
+				]);
+			const [warning] = kept('"employees"."id"', '"teams"."id"');
+			const text = preview();
+			expect(text.status).toBe(0);
+			expect(text.stdout).toContain('ADD COLUMN "area" TEXT;');
+			expect(text.stdout).not.toContain('DROP IDENTITY');
+			expect(
+				text.stdout.split('\n').filter((line) => line.startsWith('Warning:')),
+			).toEqual([`Warning: ${warning}`]);
+			const { plan } = JSON.parse(preview('--format', 'json').stdout);
+			expect(plan.warnings).toEqual([warning]);
+			expect(JSON.stringify(plan)).not.toContain('DROP IDENTITY');
+
+			const verified = executeCli(process.cwd(), [
+				...['verify', '--db', db, '--schema', path],
+				...['--schema-name', schema, '--json'],
+			]);
+			expect(
+				JSON.parse(verified.stdout).issues.filter(
+					({ type }: { type: string }) => type === 'identity_mismatch',
+				),
+			).toMatchObject([
+				{
+					severity: 'warning',
+					message:
+						'Column "employees"."id" is an identity column, which a schema file cannot declare',
+				},
+				{
+					severity: 'warning',
+					message:
+						'Column "teams"."id" is an identity column, which a schema file cannot declare',
+				},
+			]);
+		});
+
 		it('changes the type of its column and keeps it', async () => {
 			const { schema } = await fixture();
 			const pool = await getTestPool();
+			// `teams` has a column of the same name without an identity.
 			const badge = (type: string) =>
-				`{ employees: { ${ID}, badge: '${type}' } }`;
+				`{ employees: { ${ID}, badge: '${type}' }, teams: { ${ID}, badge: '${type}' } }`;
 			// A column added after its table: dbsp can change its type.
-			for (const source of [`{ employees: { ${ID} } }`, badge('integer')])
+			for (const source of [
+				`{ employees: { ${ID} }, teams: { ${ID} } }`,
+				badge('integer'),
+			])
 				expect((await apply(schema, source)).outcome).toBe('completed');
 			await pool.query(
 				`ALTER TABLE ${quote(schema)}.employees ALTER COLUMN badge ADD GENERATED ALWAYS AS IDENTITY`,
@@ -4017,16 +4069,18 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 			expect(await columns(schema)).toEqual([
 				'employees.id',
 				'employees.badge a',
+				'teams.id',
+				'teams.badge',
 			]);
 			expect(
 				(
 					await pool.query(
 						`SELECT data_type FROM information_schema.columns
-						  WHERE table_schema = $1 AND table_name = 'employees' AND column_name = 'badge'`,
+						  WHERE table_schema = $1 AND column_name = 'badge'`,
 						[schema],
 					)
 				).rows,
-			).toEqual([{ data_type: 'bigint' }]);
+			).toEqual([{ data_type: 'bigint' }, { data_type: 'bigint' }]);
 		});
 
 		it('does not call the identity of a replaced table kept', async () => {

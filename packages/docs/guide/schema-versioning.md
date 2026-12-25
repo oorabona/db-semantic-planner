@@ -130,21 +130,24 @@ its statements.
 - **A column that the file no longer declares** is a removal, because the file could declare it. The
   plan asks for your acceptance before it destroys something.
 - **An identity**, which the file has no way to declare, is left alone. `dbsp apply` applies the rest
-  of the plan and names the identity columns in one warning, which it prints with the plan, or alone
-  when nothing else differs. `dbsp verify` reports each one as the warning `identity_mismatch`.
+  of the plan. One warning, printed after the plan or after the report that nothing else differs,
+  names the identity columns of the tables that the file declares. `dbsp verify` reports each one as
+  the warning `identity_mismatch`.
 
-To remove an identity, run `ALTER TABLE … ALTER COLUMN … DROP IDENTITY`, on the parent when the table
-is a partition. The next comparison no longer reports it.
+To remove an identity, run `ALTER TABLE … ALTER COLUMN … DROP IDENTITY` on the table that carries it.
+When a partition inherits its identity, that is the partitioned table at the root. The next
+comparison no longer reports the identity.
 
-A change that PostgreSQL refuses on an identity column, such as a default, still fails when the plan
-runs: remove the identity first.
+A change that an identity column cannot take, such as a default, still fails: remove the identity
+first.
 
-A directive on the table decides otherwise: `replace` drops the table with its identity, while
-`adopt` and `readdress` refuse a table that has one.
+A directive on the table decides otherwise: `replace` plans to drop the table with its identity, once
+you authorize it, while `adopt` and `readdress` refuse a table that has one.
 
 Other entry points treat such an identity in their own way:
 
-- `dbsp plan` makes no plan: preview it with `dbsp apply --schema-file <file> --dry-run`.
+- `dbsp plan` makes no plan: preview it with
+  `dbsp apply --db <url> --schema-file <file> --dry-run`.
 - `migratePg` refuses with `unsupported-change`.
 - `comparePgDatabaseSchema` returns the change `alter_column_identity`, and `generateMigrationSQL`
   renders `DROP IDENTITY` for it. Leave the change out of the diff to keep the identity.
