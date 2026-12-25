@@ -538,6 +538,43 @@ describe('removal effects closure', () => {
 		});
 	});
 
+	it.each([
+		{
+			described: [{ description: 'rule _RETURN on view app.reader' }],
+			shown: 'rule _RETURN on view app.reader',
+		},
+		{ described: [], shown: '22630' },
+	])(
+		'describes only the dependent it names, or gives its id: $shown',
+		async ({ described, shown }) => {
+			const queries: unknown[][] = [];
+			const dependent = (objectId: string) => ({
+				unhandled_class: 'pg_rewrite',
+				class_id: '2618',
+				object_id: objectId,
+				object_subid: '0',
+			});
+			const closure = await readPgRemovalEffectsClosure({
+				executor: {
+					query: async (_sql: string, params: unknown[] = []) => {
+						queries.push(params);
+						if (queries.length === 1) return { rows: [{ oid: '42' }] };
+						if (queries.length === 2)
+							return { rows: [dependent('22630'), dependent('22631')] };
+						return { rows: described };
+					},
+				},
+				root,
+				isManaged: async () => false,
+			});
+			expect(closure).toEqual({
+				kind: 'undecidable',
+				reason: `undecidable: unhandled catalogue class pg_rewrite for ${shown}`,
+			});
+			expect(queries.slice(2)).toEqual([['2618', '22630', '0']]);
+		},
+	);
+
 	it('SC-51 consults management only for non-internal cascade dependents', async () => {
 		let calls = 0;
 		const ownershipLookups: LedgerAddress[] = [];

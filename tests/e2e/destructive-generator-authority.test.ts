@@ -962,7 +962,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: {
 					...undecidable(),
 					detail: expect.stringMatching(
-						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for \d+; destructive closure changed under lock; replan required$/,
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for [^;]*\bRI_ConstraintTrigger_[ac]_\d+\b[^;]*\bdestructive_generator_[0-9a-f]+\.[ab]\b[^;]*; destructive closure changed under lock; replan required$/,
 					),
 				},
 				read: "SELECT to_regclass('$S.a') IS NOT NULL AS a, to_regclass('$S.b') IS NOT NULL AS b",
@@ -1111,6 +1111,45 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				},
 				read: 'SELECT count(gone)::int AS gone FROM $S.leaf',
 				left: [{ gone: 0 }],
+			},
+			{
+				name: 'a column a view reads stays, and the refusal names the view (#1722)',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer)',
+					'CREATE VIEW $S.reader AS SELECT gone FROM $S.kept',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept')],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for [^;]*\b_RETURN\b[^;]*\bdestructive_generator_[0-9a-f]+\.reader; destructive closure changed under lock; replan required$/,
+					),
+				},
+				read: "SELECT (SELECT array_agg(gone) FROM $S.kept) AS gone, to_regclass('$S.reader') IS NOT NULL AS reader",
+				left: [{ gone: [2], reader: true }],
+			},
+			{
+				name: 'a table a view reads stays, and the refusal names the view (#1722)',
+				ddl: [
+					'CREATE TABLE $S.gone (id integer NOT NULL)',
+					'CREATE VIEW $S.reader AS SELECT id FROM $S.gone',
+					'INSERT INTO $S.gone VALUES (1)',
+				],
+				managed: [['table', 'gone']] as const,
+				tables: [],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for [^;]*\b_RETURN\b[^;]*\bdestructive_generator_[0-9a-f]+\.reader; destructive closure changed under lock; replan required$/,
+					),
+				},
+				read: "SELECT (SELECT array_agg(id) FROM $S.gone) AS ids, to_regclass('$S.reader') IS NOT NULL AS reader",
+				left: [{ ids: [1], reader: true }],
 			},
 		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
 			const { result, rows } = await run({

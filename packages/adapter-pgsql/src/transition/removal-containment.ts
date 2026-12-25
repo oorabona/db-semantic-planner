@@ -240,6 +240,26 @@ export function removalClosureDigest(
  * Classifies a fully enumerated cascade. Non-declarable dependent kinds refuse
  * before SQL; adopted-extension members are the sole parent-accounted carveout.
  */
+/** PostgreSQL's own description of a dependent object (`rule _RETURN on view s.v`), or its id. */
+async function describedObject(
+	executor: Queryable,
+	row: Readonly<Record<string, unknown>>,
+): Promise<string> {
+	const id = typeof row.object_id === 'string' ? row.object_id : '<unknown>';
+	if (
+		typeof row.class_id !== 'string' ||
+		typeof row.object_id !== 'string' ||
+		typeof row.object_subid !== 'string'
+	)
+		return id;
+	const described = await executor.query(
+		'SELECT pg_catalog.pg_describe_object($1::pg_catalog.oid, $2::pg_catalog.oid, $3::pg_catalog.int4) AS description',
+		[row.class_id, row.object_id, row.object_subid],
+	);
+	const description = described.rows[0]?.description;
+	return typeof description === 'string' ? description : id;
+}
+
 export function classifyRemovalEffectsClosure(input: {
 	readonly root: LedgerAddress;
 	readonly effects: readonly PgRemovalEffectAddress[];
@@ -564,7 +584,7 @@ export async function readPgRemovalEffectsClosure(input: {
 			if (unhandledClass)
 				return {
 					kind: 'undecidable',
-					reason: `undecidable: unhandled catalogue class ${unhandledClass} for ${typeof row.object_id === 'string' ? row.object_id : '<unknown>'}`,
+					reason: `undecidable: unhandled catalogue class ${unhandledClass} for ${await describedObject(input.executor, row)}`,
 				};
 			const effect = addressFromRow(observedRoot, oid, row);
 			if (!effect)
