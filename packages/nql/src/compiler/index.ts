@@ -615,7 +615,7 @@ export class NqlCompiler {
 				if (bound !== undefined)
 					throw new NqlSemanticException(
 						NqlErrorCodes.SEM_DUPLICATE_BINDING,
-						`NQL name '${name}' is used by the bind of statement ${bound + 1} and by the with clause of statement ${i + 1}. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.`,
+						`NQL name '${name}' is used by the bind of statement ${bound + 1} and by the with clause of statement ${i + 1}. Rename one of them, and every use of it: '| bind <other name>' or 'with <other name> as (...)'.`,
 					);
 			}
 			const bindName = extractBindName(stmt);

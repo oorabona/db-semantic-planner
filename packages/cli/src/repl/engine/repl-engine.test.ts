@@ -194,11 +194,11 @@ describe('ReplEngine', () => {
 			const renamedWriteSql =
 				'WITH copied AS (INSERT INTO target_rows (id) SELECT id AS id FROM source_rows RETURNING target_rows.id AS id), kept AS (SELECT copied.id FROM copied) SELECT kept.id FROM kept';
 			const withRead =
-				'with kept as (source_rows | select id) kept | select id';
+				'source_rows | select id | bind picked\nwith kept as (picked | select id) kept | select id';
 			const withReadSql =
-				'WITH kept AS (SELECT source_rows.id FROM source_rows) SELECT kept.id FROM kept';
+				'WITH picked AS (SELECT source_rows.id FROM source_rows), kept AS (SELECT picked.id FROM picked) SELECT kept.id FROM kept';
 			const nameError =
-				"NQL name 'copied' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.";
+				"NQL name 'copied' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them, and every use of it: '| bind <other name>' or 'with <other name> as (...)'.";
 			const explainedWriteSql = `EXPLAIN ${writeSql}`;
 			const commentBang = `${write} # confirm later!`;
 
@@ -211,6 +211,7 @@ describe('ReplEngine', () => {
 						`${write}!`,
 						read,
 						shadowedWrite,
+						`${shadowedWrite}!`,
 						renamedWrite,
 						`${renamedWrite}!`,
 						withRead,
@@ -228,7 +229,16 @@ describe('ReplEngine', () => {
 						success: false,
 						error: expect.stringContaining(nameError),
 					},
-					{ success: true, type: 'mutation', sql: renamedWriteSql },
+					{
+						success: false,
+						error: expect.stringContaining(nameError),
+					},
+					{
+						success: true,
+						type: 'mutation',
+						sql: renamedWriteSql,
+						requiresConfirmation: true,
+					},
 					{
 						success: true,
 						type: 'mutation',
@@ -344,18 +354,26 @@ describe('ReplEngine', () => {
 					expect.soft(executeRaw).not.toHaveBeenCalled();
 					await engine.submit(`${write}!`);
 					await engine.submit(read);
-					events.length = 0;
-					await engine.submit(shadowedWrite);
+					const sent = executeRaw.mock.calls.length;
+					for (const refused of [shadowedWrite, `${shadowedWrite}!`]) {
+						events.length = 0;
+						await engine.submit(refused);
+						expect(events).toContainEqual(
+							expect.objectContaining({
+								type: 'query-result',
+								result: expect.objectContaining({
+									error: expect.stringContaining(nameError),
+								}),
+							}),
+						);
+					}
+					await engine.submit(renamedWrite);
 					expect(events).toContainEqual(
 						expect.objectContaining({
 							type: 'query-result',
-							result: expect.objectContaining({
-								error: expect.stringContaining(nameError),
-							}),
+							result: expect.objectContaining({ sql: renamedWriteSql }),
 						}),
 					);
-					const sent = executeRaw.mock.calls.length;
-					await engine.submit(renamedWrite);
 					expect.soft(executeRaw).toHaveBeenCalledTimes(sent);
 					await engine.submit(`${renamedWrite}!`);
 					await engine.submit(withRead);

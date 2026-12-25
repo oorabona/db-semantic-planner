@@ -1398,7 +1398,7 @@ recent_users | select username, createdAt
 
 - CTE names are reserved: they act as table references in the outer query
 - Duplicate CTE names are a semantic error
-- A CTE cannot take the name of an earlier `bind` of the same program. Rename one of the two. With two tables `products` and `archive` that both have `id` and `price`, this program is refused, because `src` names two queries:
+- A CTE cannot take the name that an earlier statement of the same program is bound to. Rename one of the two, with every use of it. With two tables `products` and `archive` that both have `id` and `price`, this program is refused, because `src` names two queries:
 
   ```text
   products | where price > 9 | select id, price | bind src
@@ -1406,7 +1406,7 @@ recent_users | select username, createdAt
   with src as (added | select id) src | select id
   ```
 
-  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it. `orm.nql` supports no `with` after a write.
+  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it when it gets the three lines as one program: in one `--eval`, or in an `--input` file with ` \` at the end of the first two lines. Add `!` at the end to run the write. `orm.nql` supports no `with` after a write.
 - A set operation (`| union`, `| intersect`, `| except`) as a CTE body or as the outer query of a `with` is not supported yet (#1080): `compile()` reports it with the code `ERR-NOTYET-001` and the fields `construct`, `position` and `issue`, and `orm.nql` throws `NotYetSupportedError`
 - `with` is now a **reserved keyword** — identifiers named `with` require quoting
 
