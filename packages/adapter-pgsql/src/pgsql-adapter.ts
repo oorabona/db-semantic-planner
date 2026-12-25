@@ -250,6 +250,13 @@ import {
 	verifyReturnedArray,
 } from './json-array-cells.js';
 import {
+	JsonParserFailure,
+	jsonText,
+	type ListRead,
+	readList,
+	UnreadJson,
+} from './list-values.js';
+import {
 	decodeMatchInput,
 	matchInputResultFor,
 	requireMatchInputArrayTerminal,
@@ -303,6 +310,7 @@ import {
 	bindResultProjection,
 	encodeResultProjection,
 	fixedResultSlots,
+	hasLists,
 	materializeResultRow,
 	type ResultProjection,
 	type ResultSlot,
@@ -544,14 +552,83 @@ function textParserOf(client: object): TextParserOf {
 /** Why the included values of a result could not be read. */
 const failedIncludedReads = new WeakMap<object, { readonly error: unknown }>();
 
+/** The outputs of a result whose values travel as JSON. */
+type JsonValues = {
+	readonly includes: readonly IncludePayloadShape[];
+	/** The lists of a result, by position. */
+	readonly lists?: (
+		fields: readonly FieldDef[],
+	) => ReadonlyMap<number, { readonly key: string; readonly list: ListRead }>;
+};
+
+function jsonValuesOf(
+	query: CompiledQuery,
+	projection: ResultProjection | undefined,
+	publicWidth: (fields: readonly FieldDef[]) => number = ({ length }) => length,
+): JsonValues | undefined {
+	const includes = includedValueShapes(query.hydrationPlan?.includePayloads);
+	if (!hasLists(projection)) return includes && { includes };
+	return {
+		includes: includes ?? [],
+		lists(fields) {
+			let slots: readonly BoundResultSlot[];
+			try {
+				slots = bindResultProjection(
+					projection,
+					fields.slice(0, publicWidth(fields)),
+				);
+			} catch {
+				// The caller binds the same projection and reports why it cannot.
+				return new Map();
+			}
+			return new Map(
+				slots.flatMap(({ key, list }, position) =>
+					list === undefined ? [] : [[position, { key, list }] as const],
+				),
+			);
+		},
+	};
+}
+
+/** Read the lists of the rows, and parse every other JSON output kept as text. */
+function readResultLists(
+	result: QueryResult,
+	lists: ReadonlyMap<number, { readonly key: string; readonly list: ListRead }>,
+	parserOf: TextParserOf,
+): void {
+	for (const row of result.rows as unknown[][])
+		for (const [position, cell] of row.entries()) {
+			const read = lists.get(position);
+			if (read === undefined) {
+				if (cell instanceof UnreadJson) row[position] = cell.parse();
+				continue;
+			}
+			if (cell === null || cell === undefined) continue;
+			const json =
+				cell instanceof UnreadJson
+					? cell.text
+					: typeof cell === 'string' || Buffer.isBuffer(cell)
+						? jsonText(cell)
+						: JSON.stringify(cell);
+			row[position] = readList(json, read.list, read.key, parserOf);
+		}
+}
+
 /** Runs while the statement holds its client; the failure is raised after it. */
 function readResultIncludes(
 	result: QueryResult,
-	includes: readonly IncludePayloadShape[],
+	{ includes, lists }: JsonValues,
 	parserOf: TextParserOf,
 	deferredParsers?: DeferredFieldParser[],
 ): void {
 	try {
+		if (lists !== undefined) {
+			const read = lists(result.fields);
+			readResultLists(result, read, parserOf);
+			if (deferredParsers !== undefined)
+				for (const position of read.keys())
+					deferredParsers[position] = asReceived;
+		}
 		const positions = readIncludedValues(
 			result.rows as unknown[][],
 			result.fields,
@@ -573,7 +650,10 @@ function readResultIncludes(
 
 function assertIncludesRead(result: QueryResult): void {
 	const failed = failedIncludedReads.get(result);
-	if (failed !== undefined) markCompletedStatementError(failed.error);
+	if (failed === undefined) return;
+	// The error of the client's own parser stays as the driver raises it.
+	if (failed.error instanceof JsonParserFailure) throw failed.error.thrown;
+	markCompletedStatementError(failed.error);
 }
 
 function markCompletedStatementError(error: unknown): never {
@@ -646,7 +726,7 @@ import {
 type StreamRowMapper<T> = {
 	readonly positional?: true;
 	readonly arrayInput?: readonly ArrayInputSite[];
-	readonly includes?: readonly IncludePayloadShape[] | undefined;
+	readonly includes?: JsonValues | undefined;
 	readonly read: (result: QueryResult) => T[];
 };
 
@@ -878,7 +958,7 @@ type StatementExecutionOptions = {
 	/** Tell a JSON null from SQL NULL in the rows of a consumed NQL binding. */
 	readonly markJsonNulls?: boolean;
 	/** Includes whose values are read with the parsers of the executing client. */
-	readonly includes?: readonly IncludePayloadShape[] | undefined;
+	readonly includes?: JsonValues | undefined;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -6423,8 +6503,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(arrayInput !== undefined && { arrayInput }),
 				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
 				...(producer !== undefined && { markJsonNulls: true }),
-				includes: includedValueShapes(
-					guardedQuery.hydrationPlan?.includePayloads,
+				// The rows of a consumed binding go back to PostgreSQL as JSON.
+				includes: jsonValuesOf(
+					guardedQuery,
+					producer === undefined ? projection : undefined,
+					({ length }) =>
+						cursorSlots === undefined
+							? length
+							: length - privateCursorWidth(cursorSlots),
 				),
 				// dbsp reads the private positions of these results itself.
 				...((cursorSlots !== undefined || matchInput !== undefined) && {
@@ -6643,9 +6729,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			{
 				positional: true,
 				...(arrayInput !== undefined && { arrayInput }),
-				includes: includedValueShapes(
-					guardedQuery.hydrationPlan?.includePayloads,
-				),
+				includes: jsonValuesOf(guardedQuery, projection),
 				read: (result: QueryResult<unknown[]>) => {
 					const { fields, rows } = result;
 					assertIncludesRead(result);
@@ -9921,7 +10005,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		markJsonNulls = false,
 		deferParsers = false,
 		serverText = false,
-		includes?: readonly IncludePayloadShape[],
+		includes?: JsonValues,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -9998,6 +10082,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								deferredParsers.push(parse);
 								return asReceived;
 							}
+							// A distinct list is jsonb.
+							if (
+								includes?.lists !== undefined &&
+								(oid === 114 || oid === 3802)
+							)
+								return (value: string | Buffer) =>
+									new UnreadJson(value, () => parse(value));
 							if (format === 'binary') return parse;
 							return markJsonNulls && decodedJsonKind(oid) === 'json'
 								? markJsonNullCells(parser, String)
