@@ -148,6 +148,7 @@ import {
 } from './handlers/types.js';
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
+import { emitsJsonDocument } from './json-array-cells.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { inheritedOutput } from './projection-envelope.js';
@@ -513,6 +514,7 @@ export type CompiledTargetRecord = {
 		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
+		readonly jsonDocument?: true;
 	};
 	readonly unnamed?: true;
 	readonly transportName?: string;
@@ -2317,6 +2319,7 @@ export class PlanCompiler {
 				}),
 				...requestedReadOf(inherited),
 				...(inherited.arrayFamily && { arrayFamily: true }),
+				...(inherited.jsonDocument && { jsonDocument: true }),
 			};
 		}
 		if (binding.logicalTable === undefined) return undefined;
@@ -2443,6 +2446,7 @@ export class PlanCompiler {
 							shape: { kind: 'scalar', cardinality: 'one' },
 							...(nativeArrayType !== undefined && { nativeArrayType }),
 							...(arrayFamily && { arrayFamily: true }),
+							...(emitsJsonDocument(value) && { jsonDocument: true }),
 						},
 					};
 		if (fields?.at(-1) && 'A_Star' in fields.at(-1)!) {
@@ -2999,6 +3003,9 @@ export class PlanCompiler {
 										shape: inherited.shape,
 										...(inherited.producerColumn && {
 											producerColumn: inherited.producerColumn,
+										}),
+										...(inherited.jsonDocument && {
+											jsonDocument: true as const,
 										}),
 										...(inherited.agreedConversion && {
 											agreedConversion: inherited.agreedConversion,
