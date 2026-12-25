@@ -617,7 +617,7 @@ export function formatCsv(
 /**
  * Escape a CSV field value (RFC 4180).
  */
-function escapeCsvField(value: string): string {
+export function escapeCsvField(value: string): string {
 	if (
 		value.includes(',') ||
 		value.includes('\n') ||
