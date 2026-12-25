@@ -111,9 +111,8 @@ vi.mock('../ddl/migration-sql.js', async (importOriginal) => ({
 	generateMigrationSQL: (...args: unknown[]) => forward(mocks.generate, args),
 }));
 
-vi.mock('../ddl/live-diff.js', async (importOriginal) => ({
-	...(await importOriginal<typeof import('../ddl/live-diff.js')>()),
-	comparePgDeclaredAdoptionSchema: async (...args: unknown[]) => {
+vi.mock('../ddl/live-diff.js', async (importOriginal) => {
+	const compare = async (...args: unknown[]) => {
 		const input = args[0] as {
 			readonly model: ModelIR;
 			readonly schema: string;
@@ -203,8 +202,14 @@ vi.mock('../ddl/live-diff.js', async (importOriginal) => ({
 				);
 			}),
 		};
-	},
-}));
+	};
+	return {
+		...(await importOriginal<typeof import('../ddl/live-diff.js')>()),
+		comparePgDeclaredAdoptionSchema: compare,
+		planPgDeclaredAdoptionSchema: compare,
+	};
+});
+
 vi.mock('../pgsql-adapter.js', () => ({
 	createPgAdapter: () => mocks.adapter,
 }));
@@ -2738,14 +2743,16 @@ describe('migratePgInternal refusal boundary', () => {
 			{
 				name: 'legacy_adoption',
 				adopt: true,
-				columns: [],
+				columns: [{ name: 'id', type: 'integer', nullable: false }],
+				primaryKey: 'id',
 				foreignKeys: [],
 				indexes: [],
 			},
 			{
 				name: 'unrelated_table',
 				adopt: true,
-				columns: [],
+				columns: [{ name: 'id', type: 'integer', nullable: false }],
+				primaryKey: 'id',
 				foreignKeys: [],
 				indexes: [],
 			},
@@ -3307,6 +3314,30 @@ describe('migratePgInternal refusal boundary', () => {
 			'unsupported-change',
 		);
 	});
+
+	it.each(['partition_change', 'enum_value_removal', 'enum_value_order'])(
+		'refuses %s with the details of the change',
+		async (kind) => {
+			mocks.compare.mockResolvedValue({
+				changes: [
+					{
+						kind,
+						table: '',
+						destructive: true,
+						details: 'Cannot make this change in place',
+					},
+				],
+			});
+			await expect(
+				migratePgInternal(poolFor(), emptyModel(), { schema: 'public' }),
+			).rejects.toMatchObject({
+				name: 'PgMigrateRefusalError',
+				refusal: 'unsupported-change',
+				detail: 'converge refuses Cannot make this change in place',
+			});
+			expect(mocks.execute).not.toHaveBeenCalled();
+		},
+	);
 
 	it('plans only DROP NOT NULL for an existing column becoming nullable', async () => {
 		const delta = {

@@ -228,6 +228,38 @@ describe('handleRunAssertions', () => {
 			expect(result.summary.failed).toBe(0);
 		});
 
+		it('shows the text of an included date', async () => {
+			const { ref, schema } = await import('@dbsp/core');
+			const model = schema({
+				shops: { id: { type: 'integer', primaryKey: true } },
+				sales: {
+					id: { type: 'integer', primaryKey: true },
+					shopId: ref('shops', { inverse: 'sales' }),
+					day: 'date',
+				},
+			}).model;
+			const result = await handleRunAssertions(
+				{
+					connectionId: 'test-conn',
+					dbspContent: 'shops | select id, sales.day',
+					assertContent: '--- query: 0\ndb.success: true',
+					execute: true,
+				},
+				async () => model,
+				() =>
+					({
+						query: async () => ({
+							rows: [{ id: 1, sales_json: [{ day: '(1082,2026-01-02)' }] }],
+							fields: [{ name: 'id' }, { name: 'sales_json' }],
+							rowCount: 1,
+						}),
+					}) as never,
+			);
+			expect(result.queryResults[0]?.rows).toEqual([
+				{ id: 1, sales_json: [{ day: '2026-01-02' }] },
+			]);
+		});
+
 		it('handles DB execution errors gracefully', async () => {
 			const dbspContent = 'users';
 			const assertContent = ['--- query: 0', 'success: true'].join('\n');

@@ -147,7 +147,7 @@ export type Optionality = 'required' | 'optional';
 /**
  * Include strategy for fetching related data.
  * - 'join': Use JOIN (efficient for to-one, risk of row explosion for to-many)
- * - 'cte': Use CTE-based include (good for recursive/hierarchical)
+ * - 'cte': Recursive includes only; a non-recursive include refuses it
  * - 'lateral': Use LATERAL JOIN (PostgreSQL/MSSQL CROSS APPLY, handles LIMIT)
  * - 'json_agg': Use JSON aggregation (PostgreSQL/MySQL/DuckDB, single row per parent)
  * - 'auto': Planner decides based on relation type + dialect capabilities
@@ -472,6 +472,8 @@ export interface TableCatalogIR {
 	readonly extension?: string;
 	/** Foreign keys that a partition has only through an ancestor's, when a declaration can state them. */
 	readonly inheritedForeignKeys?: readonly ForeignKeyIR[];
+	/** Table that owns the primary key a partition has only through an ancestor. */
+	readonly primaryKeyOwner?: { readonly schema: string; readonly name: string };
 }
 
 /**

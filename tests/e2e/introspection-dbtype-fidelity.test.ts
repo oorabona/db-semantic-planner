@@ -198,7 +198,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
   "history" "${TENANT_SCHEMA}".status[] NOT NULL,
   "public_state" "public".${PUBLIC_ENUM_TYPE} NOT NULL,
   "public_history" "public".${PUBLIC_ENUM_TYPE}[] NOT NULL,
-  CONSTRAINT "pk_enum_identity" PRIMARY KEY ("id")
+  CONSTRAINT "enum_identity_pkey" PRIMARY KEY ("id")
 );`;
 		expect(
 			generateDDL(tenantModel, { schemaName: TENANT_SCHEMA }).filter(
@@ -237,7 +237,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
   "history" "tenant_2".status[] NOT NULL,
   "public_state" "public".${PUBLIC_ENUM_TYPE} NOT NULL,
   "public_history" "public".${PUBLIC_ENUM_TYPE}[] NOT NULL,
-  CONSTRAINT "pk_enum_identity" PRIMARY KEY ("id")
+  CONSTRAINT "enum_identity_pkey" PRIMARY KEY ("id")
 );`;
 		expect(
 			generateDDL(tenantModel, { schemaName: 'tenant_2' }).filter(
@@ -266,7 +266,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
   "id" INT4 NOT NULL,
   "state" "public".${PUBLIC_ENUM_TYPE} NOT NULL,
   "history" "public".${PUBLIC_ENUM_TYPE}[] NOT NULL,
-  CONSTRAINT "pk_${PUBLIC_TABLE}" PRIMARY KEY ("id")
+  CONSTRAINT "${PUBLIC_TABLE}_pkey" PRIMARY KEY ("id")
 );`;
 		expect(() => generateDDL(publicModel)).toThrow(
 			'generateDDL requires an explicit schemaName',

@@ -59,6 +59,7 @@ import type {
 	DumpMeta,
 	ExplainReadOptions,
 	ExpressionIntent,
+	IncludePayloadShape,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -219,7 +220,13 @@ import {
 } from './declared-name-resolver.js';
 import { deparseQuoted } from './deparse.js';
 import { describeArrayInput } from './describe-array-input.js';
+import { registerPgGroupedTextSender } from './grouped-text.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
+import {
+	includedValueShapes,
+	readIncludedValues,
+	type TextParserOf,
+} from './included-values.js';
 import {
 	type IntrospectedModelIR,
 	type IntrospectionOptions,
@@ -485,6 +492,84 @@ function parseDeferredRow(
 	}
 }
 
+/**
+ * An array of numbers as JSON texts. PostgreSQL quotes no element of such an
+ * array, and writes the bounds first when they do not start at 1.
+ */
+function arrayTextAsJson(value: string | Buffer): string {
+	return String(value)
+		.replace(/^.*=/, '')
+		.replace(/[^{},]+/g, (item) => (item === 'NULL' ? 'null' : `"${item}"`))
+		.replaceAll('{', '[')
+		.replaceAll('}', ']');
+}
+
+/** Read a `numeric[]` with the exact text of each element. */
+function readNumericArray(value: string | Buffer): unknown {
+	return JSON.parse(arrayTextAsJson(value));
+}
+
+/** Read an `int8[]` with a `bigint` for each element, like an `int8` column. */
+function readInt8Array(value: string | Buffer): unknown {
+	return JSON.parse(arrayTextAsJson(value), (_key, item) =>
+		typeof item === 'string' ? BigInt(item) : item,
+	);
+}
+
+/** The arrays that dbsp reads itself, by type OID. */
+const exactArrayReaders: ReadonlyMap<
+	number,
+	(value: string | Buffer) => unknown
+> = new Map([
+	[1016, readInt8Array],
+	[1231, readNumericArray],
+]);
+
+/** The text parsers of a client, or the driver's when it has none of its own. */
+function textParserOf(client: object): TextParserOf {
+	const own = client as Partial<Pick<PoolClient, 'getTypeParser'>>;
+	return (oid) =>
+		exactArrayReaders.get(oid) ??
+		(typeof own.getTypeParser === 'function'
+			? own.getTypeParser(oid, 'text')
+			: pg.types.getTypeParser(oid, 'text'));
+}
+
+/** Why the included values of a result could not be read. */
+const failedIncludedReads = new WeakMap<object, { readonly error: unknown }>();
+
+/** Runs while the statement holds its client; the failure is raised after it. */
+function readResultIncludes(
+	result: QueryResult,
+	includes: readonly IncludePayloadShape[],
+	parserOf: TextParserOf,
+	deferredParsers?: DeferredFieldParser[],
+): void {
+	try {
+		const positions = readIncludedValues(
+			result.rows as unknown[][],
+			result.fields,
+			includes,
+			parserOf,
+			deferredParsers === undefined
+				? undefined
+				: (cell, position) =>
+						typeof cell === 'string' || Buffer.isBuffer(cell)
+							? deferredParsers[position]!(cell)
+							: cell,
+		);
+		if (deferredParsers !== undefined)
+			for (const position of positions) deferredParsers[position] = asReceived;
+	} catch (error) {
+		failedIncludedReads.set(result, { error });
+	}
+}
+
+function assertIncludesRead(result: QueryResult): void {
+	const failed = failedIncludedReads.get(result);
+	if (failed !== undefined) markCompletedStatementError(failed.error);
+}
+
 function markCompletedStatementError(error: unknown): never {
 	const message = error instanceof Error ? error.message : String(error);
 	const wrapped =
@@ -554,6 +639,7 @@ import {
 type StreamRowMapper<T> = {
 	readonly positional?: true;
 	readonly arrayInput?: readonly ArrayInputSite[];
+	readonly includes?: readonly IncludePayloadShape[] | undefined;
 	readonly read: (result: QueryResult) => T[];
 };
 
@@ -770,6 +856,8 @@ type StatementExecutionOptions = {
 	readonly protectBorrowedClientTransaction?: boolean;
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
+	/** Set only for dbsp's own grouped scratch text: several results are expected. */
+	readonly severalCommands?: boolean;
 	readonly positional?: boolean;
 	/** Ask for text results whatever the binary setting of the client. */
 	readonly textResults?: true;
@@ -782,6 +870,8 @@ type StatementExecutionOptions = {
 	readonly nqlArrayCapture?: NqlArrayCapture;
 	/** Tell a JSON null from SQL NULL in the rows of a consumed NQL binding. */
 	readonly markJsonNulls?: boolean;
+	/** Includes whose values are read with the parsers of the executing client. */
+	readonly includes?: readonly IncludePayloadShape[] | undefined;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -2062,6 +2152,21 @@ function resolvePgAdvisoryLockKey(
 	throw new PgAdvisoryLockOptionsError(
 		'PostgreSQL advisory lock key must be a bigint or { classId, objId }; strings are not accepted and dbsp does not hash lock keys.',
 	);
+}
+
+/** Whether `target` is already among the causes of `error`. */
+function hasErrorCause(error: unknown, target: unknown): boolean {
+	const seen = new Set<unknown>();
+	const pending: unknown[] = [error];
+	while (pending.length > 0) {
+		const item = pending.pop();
+		if (item === target) return true;
+		if (typeof item !== 'object' || item === null || seen.has(item)) continue;
+		seen.add(item);
+		pending.push((item as { readonly cause?: unknown }).cause);
+		if (item instanceof AggregateError) pending.push(...item.errors);
+	}
+	return false;
 }
 
 function isRawSqlTransactionControlError(error: unknown): boolean {
@@ -5159,19 +5264,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...bindingNamesInOrder,
 			...localCteNames,
 		]);
-		const plannedLeaf = bundle.cteQuery?.ctes.some(
-			({ kind }) => kind === 'rawCte',
-		)
-			? getRelationalReadPolicy(bundle.cteQuery.query)?.planIn?.(
-					sourceClassifier(recursiveSourceNames, undefined),
-				)
-			: undefined;
-		const generatedCteNames = new Set(
-			plannedLeaf?.execution?.includes.flatMap((include) =>
-				include.cteRange === undefined ? [] : [include.cteRange.alias],
-			) ?? [],
-		);
-		for (const name of generatedCteNames) recursiveSourceNames.add(name);
 		const bindingNames =
 			bindingNamesInOrder.length > 0 ? new Set(bindingNamesInOrder) : undefined;
 		const bindingProjections = new Map<string, ProjectionEnvelope>(
@@ -5247,7 +5339,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const query = forwardReads.get(name);
 			if (query === undefined) return;
 			if (
-				(rawCteNames.has(query.from) || generatedCteNames.has(query.from)) &&
+				rawCteNames.has(query.from) &&
 				!resolvedLocalProjections?.has(query.from)
 			)
 				return;
@@ -5408,8 +5500,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingRequiresUnnamed ||= compiled.requiresUnnamedExecution === true;
 			assertRelationalOutput(compiled.hydrationPlan, 'Relational bodies');
 			const bindingProjection: ProjectionEnvelope =
-				((rawCteNames.has(queryIntent.from) ||
-					generatedCteNames.has(queryIntent.from)) &&
+				(rawCteNames.has(queryIntent.from) &&
 					!resolvedLocalProjections?.has(queryIntent.from)) ||
 				bindingProjections.get(queryIntent.from)?.sourceTypeUnresolved
 					? { ...compiled, sourceTypeUnresolved: true }
@@ -6284,6 +6375,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(arrayInput !== undefined && { arrayInput }),
 				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
 				...(producer !== undefined && { markJsonNulls: true }),
+				includes: includedValueShapes(
+					guardedQuery.hydrationPlan?.includePayloads,
+				),
 				// dbsp reads the private positions of these results itself.
 				...((cursorSlots !== undefined || matchInput !== undefined) && {
 					deferParsers: true as const,
@@ -6295,6 +6389,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		);
 		const metadata = queryResultMetadata(result);
 		requireResultFields(result.fields);
+		assertIncludesRead(result);
 		// The compiler appends cursor targets after the public projection.
 		// Only the public prefix participates in result decoding by label.
 		const cursorStart =
@@ -6500,8 +6595,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			{
 				positional: true,
 				...(arrayInput !== undefined && { arrayInput }),
+				includes: includedValueShapes(
+					guardedQuery.hydrationPlan?.includePayloads,
+				),
 				read: (result: QueryResult<unknown[]>) => {
 					const { fields, rows } = result;
+					assertIncludesRead(result);
 					const slots = bindResultProjection(projection, fields);
 					const values = rows.map(
 						(row) => materializeExecutedResultRow(row, slots) as T,
@@ -6745,6 +6844,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					{
 						...(allowedScopeToken !== undefined && { allowedScopeToken }),
 						...(mapRows.positional && { positional: true }),
+						includes: mapRows.includes,
 					},
 				);
 				fetching = false;
@@ -7798,7 +7898,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		scopeState: DbspScopeState,
 		rollbackOnlyScope = false,
 	): PgAdapter<DB> {
-		return createPgsqlAdapterFromConstructionOptions<DB>(
+		const scoped = createPgsqlAdapterFromConstructionOptions<DB>(
 			client,
 			this.cloneOptions({
 				borrowedClient: true,
@@ -7809,6 +7909,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				dbspScopeState: scopeState,
 			}),
 		);
+		if (rollbackOnlyScope)
+			registerPgGroupedTextSender(scoped, async (sql) => {
+				await scoped.executeQueryProtectingOpenTransaction(sql, undefined, {
+					severalCommands: true,
+				});
+			});
+		return scoped;
 	}
 
 	private createPinnedConnectionAdapter(
@@ -9088,7 +9195,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const poison = scopeState?.poisoned;
 		if (poison === undefined || poison.error === error) return error;
 		if (poison.origin === 'cleanup') {
-			if (error instanceof Error && !Object.hasOwn(error, 'cause')) {
+			if (
+				error instanceof Error &&
+				!Object.hasOwn(error, 'cause') &&
+				!hasErrorCause(poison.error, error)
+			) {
 				Object.defineProperty(error, 'cause', {
 					value: poison.error,
 					configurable: true,
@@ -9099,10 +9210,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		if (!isRawSqlTransactionControlError(poison.error)) {
 			return error;
 		}
-		Object.defineProperty(poison.error, 'cause', {
-			value: error,
-			configurable: true,
-		});
+		// The caller may have wrapped this very error: a loop would never end.
+		if (!hasErrorCause(error, poison.error))
+			Object.defineProperty(poison.error, 'cause', {
+				value: error,
+				configurable: true,
+			});
 		return poison.error;
 	}
 
@@ -9516,6 +9629,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.markJsonNulls,
 				options.deferParsers,
 				options.serverText,
+				options.includes,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -9527,11 +9641,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					rawResult,
 					allowedScopeToken,
 				);
-				this.assertNoMultiCommandRawCall(
-					executor,
-					rawResult,
-					allowedScopeToken,
-				);
+				if (options.severalCommands !== true)
+					this.assertNoMultiCommandRawCall(
+						executor,
+						rawResult,
+						allowedScopeToken,
+					);
 			}
 			result = lastQueryResult(rawResult);
 		} catch (error) {
@@ -9699,6 +9814,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		markJsonNulls = false,
 		deferParsers = false,
 		serverText = false,
+		includes?: readonly IncludePayloadShape[],
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -9757,6 +9873,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								if (deferParsers) deferredParsers.push(asReceived);
 								return asReceived;
 							}
+							const readArray =
+								format === 'text' ? exactArrayReaders.get(oid) : undefined;
+							if (readArray !== undefined) {
+								if (!deferParsers) return readArray;
+								deferredParsers.push(readArray);
+								return asReceived;
+							}
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
@@ -9778,16 +9901,24 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				const complete = (
 					result: MaybeMultipleQueryResults<T>,
 				): MaybeMultipleQueryResults<T> => {
-					if (deferParsers && query.types !== undefined) {
-						const last = lastQueryResult(result);
-						// Earlier statements of one command also selected parsers.
-						deferredResultParsers.set(
+					if (!deferParsers && includes === undefined) return result;
+					const last = lastQueryResult(result);
+					// Earlier statements of one command also selected parsers.
+					const positionParsers =
+						deferParsers && query.types !== undefined
+							? deferredParsers.slice(
+									deferredParsers.length - last.fields.length,
+								)
+							: undefined;
+					if (positionParsers !== undefined)
+						deferredResultParsers.set(last, positionParsers);
+					if (includes !== undefined)
+						readResultIncludes(
 							last,
-							deferredParsers.slice(
-								deferredParsers.length - last.fields.length,
-							),
+							includes,
+							textParserOf(client),
+							positionParsers,
 						);
-					}
 					return result;
 				};
 				const forceText = asksText(client);
@@ -9842,7 +9973,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				);
 			};
 			if (isPoolClientLike(executor)) return submitOnClient(executor);
-			if (!needsClient) return executor.query<T>(query);
+			if (!needsClient) {
+				const result = await executor.query<T>(query);
+				if (includes !== undefined)
+					readResultIncludes(
+						lastQueryResult(result),
+						includes,
+						textParserOf(executor),
+					);
+				return result;
+			}
 			// Prepared-statement replay remains governed by the caller's ownership.
 			const client = await connectPgCheckout(executor);
 			let releaseError: Error | boolean | undefined;

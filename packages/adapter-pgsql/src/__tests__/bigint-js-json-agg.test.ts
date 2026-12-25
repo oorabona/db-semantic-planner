@@ -21,6 +21,7 @@ import {
 	type ResolvedRelationTarget,
 } from '../relation-target-projection.js';
 import { queryLocal } from '../sql-identifier.js';
+import { unreadIncludes } from './helpers/unread-includes.js';
 
 const includeSchema = schema({
 	parents: {
@@ -314,7 +315,7 @@ describe('bigint js json_agg SQL projection', () => {
 		];
 		new ResultHydrator(includeSchema.model, 'parents').hydrateJsonAggIncludes(
 			rows,
-			hydrationPlan as PlanReport,
+			unreadIncludes({ hydrationPlan }).hydrationPlan as PlanReport,
 		);
 
 		expect(rows).toEqual([

@@ -941,6 +941,75 @@ describe('PostgreSQL transition observation issuer', () => {
 		]);
 	});
 
+	it.each([
+		['its savepoint is restored', undefined],
+		[
+			'its savepoint cannot be restored',
+			Object.assign(new Error('rollback to savepoint failed'), {
+				code: 'XX000',
+			}),
+		],
+	])(
+		'reports a comparison cancelled while a text is read back when %s',
+		async (_case, cleanupError) => {
+			const cancelled = Object.assign(new Error('canceling statement'), {
+				code: '57014',
+			});
+			const caught = await createPgObservationIssuer()
+				.execute(
+					{
+						kind: EXPRESSION_DEPARSE_OBSERVATION,
+						scope: [],
+						detail: {
+							surface: 'index-predicate',
+							category: 'predicate',
+							schema: 'tenant',
+							table: 'users',
+							index: 'idx_users_note',
+							expression: 'note IS NOT NULL',
+						},
+					},
+					createTestTransitionSession({
+						query: async (sql: string, parameters?: readonly unknown[]) => {
+							if (sql.includes('current_schemas('))
+								return { rows: [{ schemas: ['tenant', 'public'] }] };
+							if (sql.includes("current_setting('search_path')"))
+								return { rows: [{ search_path: 'tenant' }] };
+							if (sql.includes('pg_get_expr('))
+								return {
+									rows: [
+										{
+											predicate: String(parameters?.[0]).startsWith('_dbsp_')
+												? '(note IS NOT NULL)'
+												: '(note IS NULL)',
+										},
+									],
+								};
+							if (sql.startsWith('CREATE TEMP VIEW ')) throw cancelled;
+							if (
+								cleanupError !== undefined &&
+								sql.startsWith('ROLLBACK TO SAVEPOINT "_dbsp_observation_')
+							)
+								throw cleanupError;
+							return { rows: [] };
+						},
+					}),
+					{
+						...context,
+						sessionConfiguration: { standard_conforming_strings: 'on' },
+					},
+				)
+				.catch((error: unknown) => error);
+
+			if (cleanupError === undefined) expect(caught).toBe(cancelled);
+			else
+				expect(caught).toMatchObject({
+					originalError: cancelled,
+					cleanupError,
+				});
+		},
+	);
+
 	it('propagates a non-25P01 index-predicate savepoint failure without taking transaction ownership', async () => {
 		const issuer = createPgObservationIssuer();
 		const savepointError = Object.assign(
@@ -1038,7 +1107,7 @@ describe('PostgreSQL transition observation issuer', () => {
 		expect(queries[firstSavepoint + 1]).toBe('BEGIN');
 		expect(queries[firstSavepoint + 2]).toMatch(/^SAVEPOINT /u);
 		expect(queries[firstSavepoint + 3]).toBe(
-			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger",
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger, pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AS may_create_temp, pg_catalog.current_setting('standard_conforming_strings') AS standard_conforming_strings, pg_catalog.current_setting('search_path') AS search_path",
 		);
 		expect(queries[firstSavepoint + 4]).toMatch(/^CREATE TEMP TABLE /u);
 		expect(queries).toContain('ROLLBACK');

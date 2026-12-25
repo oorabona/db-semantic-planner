@@ -37,6 +37,7 @@ import {
 	modelForDeclaredAdoption,
 	type PgAdoptionCatalogRead,
 	pgsqlSurfaceKey,
+	planPgDeclaredAdoptionSchema,
 	resolvePgsqlDeclaredIndexName,
 } from '../ddl/live-diff.js';
 import {
@@ -1010,9 +1011,15 @@ async function compareConvergeMaskedSchema(input: {
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 	readonly catalogRead?: PgAdoptionCatalogRead;
+	/** Set for the plan of the whole model only: nothing else is grouped. */
+	readonly planning?: true;
 }) {
+	const compare =
+		input.planning === true
+			? planPgDeclaredAdoptionSchema
+			: comparePgDeclaredAdoptionSchema;
 	try {
-		return await comparePgDeclaredAdoptionSchema({
+		return await compare({
 			executor: input.executor,
 			model: input.model ?? input.physical.model,
 			schema: input.physical.schema,
@@ -2948,6 +2955,7 @@ export async function convergePgPhysical(
 				if (index.name)
 					withdrawnIndexes.add(pgsqlSurfaceKey(table.name, index.name));
 		}
+		const plannedCatalogRead: PgAdoptionCatalogRead = {};
 		const compared = await compareConvergeMaskedSchema({
 			executor: client,
 			physical,
@@ -2955,6 +2963,8 @@ export async function convergePgPhysical(
 			declaredSequenceNames,
 			tolerateAdoptedLookups: toleratedLookups,
 			withdrawnIndexNames: withdrawnIndexes,
+			catalogRead: plannedCatalogRead,
+			planning: true,
 			...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 		});
 		const diff = compared;
@@ -2976,9 +2986,6 @@ export async function convergePgPhysical(
 					: !standingAdoptionRelations.tables.has(physicalName)
 			)
 				continue;
-			const adoptionChanges = diff.changes.filter(
-				(change) => change.table === physicalName,
-			);
 			const address = {
 				scope: 'schema' as const,
 				engine: 'postgresql',
@@ -2995,6 +3002,25 @@ export async function convergePgPhysical(
 					[],
 					`declared adoption for ${physicalName} refuses ledger admission`,
 				);
+			// The adoption compares the table alone, so a partition declared without its
+			// primary key cannot rely there on the declaration of its parent.
+			const alone =
+				table.primaryKey === undefined || table.primaryKey.length === 0
+					? await compareConvergeMaskedSchema({
+							executor: client,
+							catalogRead: plannedCatalogRead,
+							physical,
+							model: modelForDeclaredAdoption(table),
+							externalIndexes,
+							declaredSequenceNames,
+							...(ownershipMask === undefined
+								? {}
+								: { ownership: ownershipMask }),
+						})
+					: diff;
+			const adoptionChanges = alone.changes.filter(
+				(change) => change.table === physicalName,
+			);
 			if (adoptionChanges.length > 0)
 				throw refusal(
 					'adoption-refused',
