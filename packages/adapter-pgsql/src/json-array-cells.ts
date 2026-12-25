@@ -276,46 +276,6 @@ export function decodedJsonKind(
 	return undefined;
 }
 
-/** A JSON null the driver decoded to null or undefined. */
-class JsonNullCell {
-	constructor(
-		readonly text: string,
-		readonly value: null | undefined,
-	) {}
-}
-
-/**
- * Wrap the parser of a json/jsonb field. pg parses only a cell that is not
- * SQL NULL, so a JSON null is known here and nowhere after.
- */
-export function markJsonNullCells<TWire>(
-	parser: (wire: TWire) => unknown,
-	textOf: (wire: TWire) => string,
-): (wire: TWire) => unknown {
-	return (wire) => {
-		const value = parser(wire);
-		if (value !== null && value !== undefined) return value;
-		const text = textOf(wire);
-		return text.trim() === 'null' ? new JsonNullCell(text, value) : value;
-	};
-}
-
-/** Give marked cells back as decoded and return their JSON text by column. */
-export function takeJsonNullCells(
-	row: unknown[],
-	jsonFields: readonly { readonly index: number; readonly key: string }[],
-): ReadonlyMap<string, string> | undefined {
-	let texts: Map<string, string> | undefined;
-	for (const { index, key } of jsonFields) {
-		const cell = row[index];
-		if (!(cell instanceof JsonNullCell)) continue;
-		row[index] = cell.value;
-		texts ??= new Map();
-		texts.set(key, cell.text);
-	}
-	return texts;
-}
-
 const jsonTexts = (value: unknown): unknown =>
 	Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype
 		? value.map((item) =>
@@ -324,8 +284,8 @@ const jsonTexts = (value: unknown): unknown =>
 		: value;
 
 /**
- * The fallback for a runtime binding receiving a driver's decoded cell
- * (#1171, #1181). The driver decodes a json/jsonb cell into its JSON value and
+ * The fallback for a runtime binding whose rows carry no PostgreSQL text: it
+ * receives a cell that the driver decoded (#1171, #1181). The driver decodes a json/jsonb cell into its JSON value and
  * a json[]/jsonb[] cell into an array of JSON values; sent back unchanged, a
  * JavaScript array would travel as a PostgreSQL array literal. So a cell the
  * driver decoded from JSON goes back as its JSON text, and each element of a
@@ -341,16 +301,12 @@ const jsonTexts = (value: unknown): unknown =>
  * reports no result metadata) the cast type decides, and it cannot tell a
  * domain over json from another type: there a returned array of such a domain
  * still travels as a PostgreSQL array.
- *
- * `jsonNull` is the text of a json/jsonb cell that held a JSON null.
  */
 export function rebindReturnedCell(
 	decoded: 'json' | 'jsonArray' | undefined | 'unreported',
 	pgType: string | undefined,
 	value: unknown,
-	jsonNull?: string,
 ): unknown {
-	if (jsonNull !== undefined) return jsonNull;
 	if (value === null || value === undefined) return value;
 	if (decoded !== 'unreported') {
 		if (decoded === 'json') return JSON.stringify(value);
@@ -536,14 +492,6 @@ export function nqlArrayTypeCatalog(): Node {
 					[
 						typeCast(sqlColumnRef(arrayOid, chain), 'pg_catalog.text'),
 						jsonArray(
-							orExpr(
-								...['date', 'timestamp', 'timestamptz'].map((name) =>
-									equal(
-										sqlColumnRef(oid, chain),
-										typeOid(typeCast(nullConstNode(), `pg_catalog.${name}`)),
-									),
-								),
-							),
 							equal(
 								typeCast(sqlColumnRef(sender, chain), 'pg_catalog.oid'),
 								zeroOid,
@@ -585,7 +533,7 @@ export function encodeReturnedArrayEvidence(
 	);
 	const isBuiltIn = (type: Node) =>
 		equal(
-			typeCast(arrayEvidencePath(type, 4), 'pg_catalog.oid'),
+			typeCast(arrayEvidencePath(type, 3), 'pg_catalog.oid'),
 			catalogNamespace,
 		);
 	const widening: Node =
@@ -622,8 +570,8 @@ export function encodeReturnedArrayEvidence(
 											typeOid(typeCast(nullConstNode(), admittedTypes.replay)),
 											'pg_catalog.int8',
 										),
+										arrayEvidencePath(catalogType, 1),
 										arrayEvidencePath(catalogType, 2),
-										arrayEvidencePath(catalogType, 3),
 									),
 								},
 							},
@@ -641,17 +589,8 @@ export function encodeReturnedArrayEvidence(
 				},
 				{
 					CaseWhen: {
-						expr: andExpr(
-							{ NullTest: { arg: cell, nulltesttype: 'IS_NOT_NULL' } },
-							typeCast(arrayEvidencePath(catalogType, 0), 'pg_catalog.bool'),
-						),
-						result: jsonArray(stringConstNode('temporal')),
-					},
-				},
-				{
-					CaseWhen: {
 						expr: typeCast(
-							arrayEvidencePath(catalogType, 1),
+							arrayEvidencePath(catalogType, 0),
 							'pg_catalog.bool',
 						),
 						result: jsonArray(stringConstNode('missingSender')),

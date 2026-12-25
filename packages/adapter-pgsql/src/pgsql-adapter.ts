@@ -99,8 +99,8 @@ import {
 	issuedValueMark,
 	issueValue,
 	NQL_BINDING_ARRAY_CELLS,
-	NQL_BINDING_JSON_NULLS,
 	NQL_BINDING_PRODUCER,
+	NQL_BINDING_ROW_TEXT,
 	NQL_BINDING_SUBMITTED_SQL,
 	type NqlBindingProducer,
 	type PredicateScope,
@@ -241,12 +241,11 @@ import {
 import {
 	decodedJsonKind,
 	encodeReturnedArrayEvidence,
-	markJsonNullCells,
+	isCatalogJsonTypeName,
 	nqlArrayTypeCatalog,
 	type ReturnedArrayCell,
 	type ReturnedArrayEvidence,
 	rebindReturnedCell,
-	takeJsonNullCells,
 	verifyReturnedArray,
 } from './json-array-cells.js';
 import {
@@ -328,6 +327,16 @@ type NqlArrayCapture = {
 	readonly arrayInput: readonly ArrayInputSite[] | undefined;
 	readonly mutationCommand?: 'INSERT' | 'UPDATE' | 'DELETE';
 	readonly recordSql: (sql: string) => void;
+};
+/** Where a consumed binding finds each of its columns in a returned row. */
+type ReturnedTextColumns = ReadonlyMap<
+	string,
+	{ readonly index: number; readonly typeOid: number }
+>;
+/** The cells of a returned row as PostgreSQL sent them, before any parser. */
+type ReturnedRowText = {
+	readonly columns: ReturnedTextColumns;
+	readonly cells: readonly unknown[];
 };
 type NqlArrayObservation =
 	| { readonly rows: readonly (readonly ReturnedArrayEvidence[])[] }
@@ -436,8 +445,6 @@ function observeNqlArrayResult<T extends QueryResultRow>(
 						if (status === 'scalar')
 							reason =
 								'PostgreSQL returned a scalar where a native array was declared';
-						else if (status === 'temporal')
-							reason = 'replaying a non-null temporal array is unsupported';
 						else if (status === 'missingSender')
 							reason =
 								'the PostgreSQL array element type lacks a binary send function';
@@ -875,8 +882,6 @@ type StatementExecutionOptions = {
 	readonly rawSqlStatement?: boolean;
 	readonly arrayInput?: ArrayInputCheck;
 	readonly nqlArrayCapture?: NqlArrayCapture;
-	/** Tell a JSON null from SQL NULL in the rows of a consumed NQL binding. */
-	readonly markJsonNulls?: boolean;
 	/** Includes whose values are read with the parsers of the executing client. */
 	readonly includes?: readonly IncludePayloadShape[] | undefined;
 };
@@ -3641,75 +3646,247 @@ function replayNativeArray(encoded: Node, type: string): Node {
 	};
 }
 
-function verifiedArrayBindingRows(
-	valuesLists: Node[],
+/** The rows of a bind, and the parameters that they bring. */
+type BindingRows = {
+	readonly relation: Node;
+	readonly parameters: readonly unknown[];
+};
+
+/** How the statement that reads a bind reads one column of its rows. */
+type ReturnedColumn = {
+	/** The type the relation gives the column, when dbsp knows it. */
+	readonly type: string | undefined;
+	/** The type the parameter gives the cell, before the relation casts it. */
+	readonly cellType: string;
+	/** What PostgreSQL proved of a returned array, checked when it is read. */
+	readonly array?: ReturnedArrayCell;
+};
+
+/** The text of every row of a bind, or nothing when one row carries none. */
+function returnedRowTexts(
 	binding: NqlRuntimeBinding,
-	rowTypes: readonly (string | undefined)[],
-	arrayTypes: ReadonlyMap<number, ReturnedArrayCell>,
+): readonly ReturnedRowText[] | undefined {
+	const texts: ReturnedRowText[] = [];
+	for (const row of binding.rows) {
+		const text = issuedValueMark(row, NQL_BINDING_ROW_TEXT) as
+			| ReturnedRowText
+			| undefined;
+		if (text === undefined) return undefined;
+		texts.push(text);
+	}
+	return texts;
+}
+
+/** PostgreSQL's date, timestamp and timestamptz. A domain reports its base. */
+const DATE_TYPE_OIDS = new Set([1082, 1114, 1184]);
+const ISO_DATE = /^(?:\d{4,}-\d\d-\d\d|-?infinity$)/;
+
+/** One cell as JSON: PostgreSQL's text, or null for an SQL NULL. */
+function returnedCell(
+	label: string,
+	column: string,
+	{ columns, cells }: ReturnedRowText,
+): string | null {
+	const position = columns.get(column);
+	const text = position === undefined ? undefined : cells[position.index];
+	if (position === undefined || (text !== null && typeof text !== 'string'))
+		throw new InvalidOperationError(
+			label,
+			'the text that PostgreSQL returned is missing',
+		);
+	if (
+		text !== null &&
+		DATE_TYPE_OIDS.has(position.typeOid) &&
+		!ISO_DATE.test(text)
+	)
+		throw new InvalidOperationError(
+			label,
+			"the DateStyle of the session is not ISO, so a later statement can read another date. Run SET datestyle = 'ISO', or leave this column out of the bind",
+		);
+	return text;
+}
+
+/**
+ * The rows of a bind as one parameter: a JSON array with one object for each
+ * row, and in it the text that PostgreSQL returned for each cell. The function
+ * that reads it gives each text to the input function of the column's type.
+ */
+function returnedRowsRelation(
 	name: string,
-): Node {
-	const input = queryLocal('nql_binding_input');
-	const replayed = queryLocal('nql_binding_replayed');
-	const positions = binding.columns.map((_, index) =>
-		queryLocal(`cell_${index}`),
+	binding: NqlRuntimeBinding,
+	parameterOffset: number,
+	rowTypes: readonly (string | undefined)[],
+	texts: readonly ReturnedRowText[],
+): BindingRows {
+	const arrays = new Map<number, ReturnedArrayCell>();
+	const isArray = rowTypes.map(
+		(type) => type !== undefined && isKnownNativeArrayType(type),
 	);
+	const labels = binding.columns.map(
+		(column) => `NQL binding ${name}.${column}`,
+	);
+	const rows = texts.map((text, rowIndex) =>
+		Object.fromEntries(
+			binding.columns.map((column, index) => {
+				const key = `c${index}`;
+				if (!isArray[index])
+					return [key, returnedCell(labels[index]!, column, text)];
+				const cell = returnedArrayCell(
+					labels[index]!,
+					binding.rows[rowIndex]!,
+					column,
+					arrays.get(index),
+				);
+				arrays.set(index, cell);
+				return [key, [cell.textBase64, cell.binaryBase64, cell.encoding]];
+			}),
+		),
+	);
+	const columns = binding.columns.map((column, index): ReturnedColumn => {
+		const type = rowTypes[index];
+		const array = arrays.get(index);
+		if (array !== undefined)
+			return { type, cellType: 'pg_catalog.text', array };
+		const typeOid = texts[0]!.columns.get(column)!.typeOid;
+		// A JSON column would read the text of a document as a JSON string.
+		const isJson =
+			decodedJsonKind(typeOid) === 'json' ||
+			(type !== undefined && isCatalogJsonTypeName(type));
+		return {
+			type,
+			cellType: type === undefined || isJson ? 'pg_catalog.text' : type,
+		};
+	});
+	const input = queryLocal('nql_binding_input');
+	const source: Node = {
+		RangeFunction: {
+			functions: [
+				{
+					List: {
+						items: [
+							funcCall(
+								['pg_catalog', 'json_to_recordset'],
+								[
+									typeCast(
+										createParamRef(parameterOffset + 1),
+										'pg_catalog.json',
+									),
+								],
+							),
+						],
+					},
+				},
+			],
+			alias: { aliasname: identifierText(input) },
+			coldeflist: columns.map(({ cellType }, index) => ({
+				ColumnDef: {
+					colname: `c${index}`,
+					typeName: { names: [stringNode(cellType)], typemod: -1 },
+				},
+			})),
+		},
+	};
+	const cells = columns.map((column, index) => {
+		const position = queryLocal(`c${index}`);
+		const value = sqlColumnRef(position, input);
+		return {
+			column,
+			position,
+			value,
+			target: sqlResTarget(
+				column.array !== undefined
+					? replayNativeArray(value, column.type!)
+					: column.type === undefined || column.type === column.cellType
+						? value
+						: runtimeBindingCast(value, column.type),
+				position,
+			),
+		};
+	});
+	return {
+		relation:
+			arrays.size === 0
+				? selectStmt({
+						targetList: cells.map(({ target }) => target),
+						from: [source],
+					})
+				: verifiedArrayRows(source, cells, labels),
+		parameters: [JSON.stringify(rows)],
+	};
+}
+
+function returnedArrayCell(
+	label: string,
+	row: object,
+	column: string,
+	prior: ReturnedArrayCell | undefined,
+): ReturnedArrayCell {
+	const cells = issuedValueMark(row, NQL_BINDING_ARRAY_CELLS) as
+		| ReadonlyMap<string, ReturnedArrayCell>
+		| undefined;
+	const cell = cells?.get(column);
+	if (
+		cell === undefined ||
+		(prior !== undefined &&
+			(prior.typeOid !== cell.typeOid ||
+				prior.widening?.replayOid !== cell.widening?.replayOid ||
+				prior.widening?.sourceSchema !== cell.widening?.sourceSchema ||
+				prior.widening?.sourceType !== cell.widening?.sourceType))
+	)
+		return refuseMissingArrayText(label);
+	return cell;
+}
+
+function refuseMissingArrayText(label: string): never {
+	throw new InvalidOperationError(
+		label,
+		'PostgreSQL array text evidence is missing or inconsistent',
+	);
+}
+
+/** Read the arrays of a bind back, and compare each with PostgreSQL's proof. */
+function verifiedArrayRows(
+	source: Node,
+	cells: readonly {
+		readonly column: ReturnedColumn;
+		readonly position: SqlIdentifier;
+		readonly value: Node;
+		readonly target: Node;
+	}[],
+	labels: readonly string[],
+): Node {
+	const replayed = queryLocal('nql_binding_replayed');
 	const proofs = queryLocal('cell_proofs');
-	const arrayPositions = positions.filter((_, index) => arrayTypes.has(index));
+	const arrays = cells.filter(({ column }) => column.array !== undefined);
 	const castRows = selectStmt({
 		targetList: [
-			...positions.map((position, index) => {
-				const value = sqlColumnRef(position, input);
-				return sqlResTarget(
-					arrayTypes.has(index)
-						? replayNativeArray(value, rowTypes[index]!)
-						: value,
-					position,
-				);
-			}),
+			...cells.map(({ target }) => target),
 			sqlResTarget(
 				funcCall(
 					['pg_catalog', 'jsonb_object'],
 					[
 						{
 							A_ArrayExpr: {
-								elements: arrayPositions.map((position) =>
+								elements: arrays.map(({ position }) =>
 									stringConstNode(identifierText(position)),
 								),
 							},
 						},
-						{
-							A_ArrayExpr: {
-								elements: arrayPositions.map((position) =>
-									sqlColumnRef(position, input),
-								),
-							},
-						},
+						{ A_ArrayExpr: { elements: arrays.map(({ value }) => value) } },
 					],
 				),
 				proofs,
 			),
 		],
-		withClause: {
-			ctes: [
-				commonTableExpression(
-					identifierText(input),
-					{ SelectStmt: { valuesLists } },
-					{
-						columns: positions.map(identifierText),
-					},
-				),
-			],
-		},
-		from: [sqlRangeVar(input)],
+		from: [source],
 		// Keep the cast once per cell, even when both the proof and result use it.
 		offset: integerNode(0),
 	});
 	return selectStmt({
-		targetList: positions.map((position, index) => {
+		targetList: cells.map(({ column, position }, index) => {
 			const value = sqlColumnRef(position, replayed);
-			const source = arrayTypes.get(index);
 			return sqlResTarget(
-				source === undefined
+				column.array === undefined
 					? value
 					: verifyReturnedArray(
 							value,
@@ -3723,8 +3900,8 @@ function verifiedArrayBindingRows(
 								),
 								'pg_catalog.jsonb',
 							),
-							source,
-							`NQL binding ${name}.${binding.columns[index]}`,
+							column.array,
+							labels[index]!,
 						),
 			);
 		}),
@@ -3740,9 +3917,11 @@ function verifiedArrayBindingRows(
 }
 
 /**
- * The runtime binding's CTE: `name (columns) AS (anchor [UNION ALL VALUES
- * rows])`. Each row cell is a `ParamRef` numbered after `parameterOffset`,
- * the parameters of the CTEs before it, cast when its type is known.
+ * The runtime binding's CTE: `name (columns) AS (anchor [UNION ALL rows])`.
+ * The rows that PostgreSQL returned travel as their text, in one parameter.
+ * Rows without that text (a caller's own, or those of an adapter that does not
+ * report it) are a VALUES list with a parameter for each cell. The parameters
+ * are numbered after `parameterOffset`, those of the CTEs before it.
  */
 function runtimeBindingCteNode(
 	name: string,
@@ -3760,107 +3939,69 @@ function runtimeBindingCteNode(
 			parameters: [],
 		};
 	}
-	assertRuntimeBindingValuesParameterCount(name, binding, parameterOffset);
-	const parameters: unknown[] = [];
 	const hasProducer =
 		issuedValueMark(binding, NQL_BINDING_PRODUCER) !== undefined;
-	const arrayTypes = new Map<number, ReturnedArrayCell>();
-	let nextParam = parameterOffset + 1;
-	const valuesLists: Node[] = binding.rows.map((row) => {
-		const jsonNulls = hasProducer
-			? (issuedValueMark(row, NQL_BINDING_JSON_NULLS) as
-					| ReadonlyMap<string, string>
-					| undefined)
-			: undefined;
-		return {
-			List: {
-				items: binding.columns.map((column, columnIndex) => {
-					const pgType = rowTypes[columnIndex];
-					const value = row[column];
-					if (
-						hasProducer &&
-						pgType !== undefined &&
-						isKnownNativeArrayType(pgType)
-					) {
-						const cells = issuedValueMark(row, NQL_BINDING_ARRAY_CELLS) as
-							| ReadonlyMap<string, ReturnedArrayCell>
-							| undefined;
-						const cell = cells?.get(column);
-						const prior = arrayTypes.get(columnIndex);
-						if (
-							cell === undefined ||
-							(prior !== undefined &&
-								(prior.typeOid !== cell.typeOid ||
-									prior.widening?.replayOid !== cell.widening?.replayOid ||
-									prior.widening?.sourceSchema !==
-										cell.widening?.sourceSchema ||
-									prior.widening?.sourceType !== cell.widening?.sourceType))
-						) {
-							throw new InvalidOperationError(
-								`NQL binding ${name}.${column}`,
-								'PostgreSQL array text evidence is missing or inconsistent',
-							);
-						}
-						arrayTypes.set(columnIndex, cell);
-						parameters.push(
-							JSON.stringify([
-								cell.textBase64,
-								cell.binaryBase64,
-								cell.encoding,
-							]),
-						);
-						return typeCast(createParamRef(nextParam++), 'pg_catalog.text');
-					}
-					// The driver decoded a returned JSON cell into its JSON value; it
-					// goes back as JSON text, or the driver would send an array as a
-					// PostgreSQL array (#1171, #1181). This reads the values pg's default
-					// json/jsonb parsers return.
-					const rebound = rebindReturnedCell(
-						binding.decodedJsonColumns === undefined
-							? 'unreported'
-							: Object.hasOwn(binding.decodedJsonColumns, column)
-								? binding.decodedJsonColumns[column]
-								: undefined,
-						pgType,
-						value,
-						jsonNulls?.get(column),
-					);
-					parameters.push(rebound);
-					const paramRef = createParamRef(nextParam++);
-					if (pgType === undefined) return paramRef;
-					const cast = runtimeBindingCast(paramRef, pgType);
-					return isKnownNativeArrayType(pgType)
-						? guardTypedArrayValue(
-								rebound,
-								cast,
-								`NQL binding ${name}.${column}`,
-							)
-						: cast;
-				}),
-			},
-		};
-	});
+	const texts = hasProducer ? returnedRowTexts(binding) : undefined;
+	const { relation, parameters } =
+		texts === undefined
+			? callerRowsRelation(
+					name,
+					binding,
+					parameterOffset,
+					rowTypes,
+					hasProducer,
+				)
+			: returnedRowsRelation(name, binding, parameterOffset, rowTypes, texts);
 	return {
 		cte: commonTableExpression(
 			cteName,
-			setOperationStatement(
-				'union',
-				true,
-				{ SelectStmt: anchor },
-				arrayTypes.size === 0
-					? { SelectStmt: { valuesLists } }
-					: verifiedArrayBindingRows(
-							valuesLists,
-							binding,
-							rowTypes,
-							arrayTypes,
-							name,
-						),
-			),
+			setOperationStatement('union', true, { SelectStmt: anchor }, relation),
 			header,
 		),
 		parameters,
 	};
+}
+
+/** A VALUES list with one parameter for each JavaScript value. */
+function callerRowsRelation(
+	name: string,
+	binding: NqlRuntimeBinding,
+	parameterOffset: number,
+	rowTypes: readonly (string | undefined)[],
+	hasProducer: boolean,
+): BindingRows {
+	assertRuntimeBindingValuesParameterCount(name, binding, parameterOffset);
+	const parameters: unknown[] = [];
+	let nextParam = parameterOffset + 1;
+	const valuesLists: Node[] = binding.rows.map((row) => ({
+		List: {
+			items: binding.columns.map((column, columnIndex) => {
+				const pgType = rowTypes[columnIndex];
+				const label = `NQL binding ${name}.${column}`;
+				const isArray = pgType !== undefined && isKnownNativeArrayType(pgType);
+				if (hasProducer && isArray) return refuseMissingArrayText(label);
+				// The driver decoded a returned JSON cell into its JSON value; it
+				// goes back as JSON text, or the driver would send an array as a
+				// PostgreSQL array (#1171, #1181). This reads the values pg's default
+				// json/jsonb parsers return.
+				const rebound = rebindReturnedCell(
+					binding.decodedJsonColumns === undefined
+						? 'unreported'
+						: Object.hasOwn(binding.decodedJsonColumns, column)
+							? binding.decodedJsonColumns[column]
+							: undefined,
+					pgType,
+					row[column],
+				);
+				parameters.push(rebound);
+				const paramRef = createParamRef(nextParam++);
+				if (pgType === undefined) return paramRef;
+				const cast = runtimeBindingCast(paramRef, pgType);
+				return isArray ? guardTypedArrayValue(rebound, cast, label) : cast;
+			}),
+		},
+	}));
+	return { relation: { SelectStmt: { valuesLists } }, parameters };
 }
 
 const falseConstant: Node = { A_Const: { boolval: { boolval: false } } };
@@ -4073,9 +4214,6 @@ function compileNqlRuntimeBindingCte(
 		],
 		whereClause: falseConstant,
 	};
-	if (binding.rows.length > 0) {
-		assertRuntimeBindingValuesParameterCount(name, binding, parameterOffset);
-	}
 	const columnTypes =
 		binding.rows.length === 0
 			? []
@@ -6410,12 +6548,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				textResults: true,
 				...(arrayInput !== undefined && { arrayInput }),
 				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
-				...(producer !== undefined && { markJsonNulls: true }),
 				includes: includedValueShapes(
 					guardedQuery.hydrationPlan?.includePayloads,
 				),
-				// dbsp reads the private positions of these results itself.
-				...((cursorSlots !== undefined || matchInput !== undefined) && {
+				// dbsp reads the private positions of these results itself, and
+				// keeps the text of the rows that a later statement reads.
+				...((cursorSlots !== undefined ||
+					matchInput !== undefined ||
+					producer !== undefined) && {
 					deferParsers: true as const,
 				}),
 				prepareEligible:
@@ -6516,25 +6656,28 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			});
 			rowCount = aligned.rowCount;
 		} else {
-			const jsonFields =
+			const textColumns: ReturnedTextColumns | undefined =
 				producer === undefined
 					? undefined
-					: slots.flatMap(({ key }, index) =>
-							decodedJsonKind(fields[index]?.dataTypeID ?? 0) === 'json'
-								? [{ index, key }]
-								: [],
+					: new Map(
+							slots.map(({ key }, index) => [
+								key,
+								{ index, typeOid: fields[index]!.dataTypeID },
+							]),
 						);
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
 				: result.rows.map((row, index) => {
 						if (cursorSlots === undefined) {
-							const jsonNulls =
-								jsonFields === undefined
+							// The parsers replace each text of the row by its value.
+							const text: ReturnedRowText | undefined =
+								textColumns === undefined
 									? undefined
-									: takeJsonNullCells(row, jsonFields);
+									: { columns: textColumns, cells: [...row] };
+							if (text !== undefined) parseRow(row);
 							const data = materializeExecutedResultRow(row, slots);
-							if (jsonNulls !== undefined)
-								issueValue(data, NQL_BINDING_JSON_NULLS, jsonNulls);
+							if (text !== undefined)
+								issueValue(data, NQL_BINDING_ROW_TEXT, text);
 							if (arraySlots !== undefined && arrayRows !== undefined) {
 								const cells = new Map<string, ReturnedArrayCell>();
 								for (const [
@@ -9717,7 +9860,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.textResults ?? false,
 				options.arrayInput,
 				options.nqlArrayCapture,
-				options.markJsonNulls,
 				options.deferParsers,
 				options.serverText,
 				options.includes,
@@ -9906,7 +10048,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		textResults = false,
 		arrayInput?: ArrayInputCheck,
 		nqlArrayCapture?: NqlArrayCapture,
-		markJsonNulls = false,
 		deferParsers = false,
 		serverText = false,
 		includes?: readonly IncludePayloadShape[],
@@ -9987,9 +10128,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								return asReceived;
 							}
 							if (format === 'binary') return parse;
-							return markJsonNulls && decodedJsonKind(oid) === 'json'
-								? markJsonNullCells(parser, String)
-								: parser;
+							return parser;
 						},
 					};
 				}

@@ -30,7 +30,7 @@ import type {
 } from '@dbsp/types';
 import {
 	issueValue,
-	NQL_BINDING_JSON_NULLS,
+	NQL_BINDING_ROW_TEXT,
 	PARAM_INTENT_IDENTITY,
 } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
@@ -1476,14 +1476,13 @@ written | select id`,
 			throw new Error('NQL compilation failed');
 		// Such a row keeps its private evidence; only the caller's cells count.
 		const returnedByAnEarlierProgram = (row: Record<string, unknown>) =>
-			issueValue(
-				row,
-				NQL_BINDING_JSON_NULLS,
-				new Map([
-					['jb', 'null'],
-					['j', 'null'],
+			issueValue(row, NQL_BINDING_ROW_TEXT, {
+				columns: new Map([
+					['jb', { index: 0, typeOid: 3802 }],
+					['j', { index: 1, typeOid: 114 }],
 				]),
-			);
+				cells: ['"stale"', '"stale"'],
+			});
 		const bundle: CompiledNqlQuery = {
 			...compiled.ast,
 			runtimeBindings: new Map([

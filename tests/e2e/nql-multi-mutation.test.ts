@@ -4,10 +4,22 @@
  * These tests require the PostgreSQL Testcontainers setup used by test:e2e.
  */
 
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { createHookManager, createOrm, eq } from '@dbsp/core';
+import {
+	createPgAdapter,
+	DEFAULT_REDACTION_PATTERNS,
+	redactParams,
+} from '@dbsp/adapter-pgsql';
+import { createHookManager, createOrm, eq, schema } from '@dbsp/core';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
 import {
 	blogSchema,
 	closeTestDb,
@@ -582,8 +594,8 @@ b | where total = 3 | select total`.all();
 				snapshot.map(({ text, values }) => ({ text, values })),
 			).toStrictEqual([
 				{
-					text: 'WITH b(total) AS (SELECT NULL::bigint AS total WHERE false UNION ALL VALUES (CAST($1 AS bigint))) SELECT b.total FROM b WHERE b.total = $2',
-					values: [3n, 3],
+					text: 'WITH b(total) AS (SELECT NULL::bigint AS total WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 bigint)) SELECT b.total FROM b WHERE b.total = $2',
+					values: ['[{"c0":"3"}]', 3],
 				},
 			]);
 		} finally {
@@ -992,5 +1004,483 @@ b | select title`.all();
 			await unhooked.pool.end();
 			await guarded.pool.end();
 		}
+	});
+});
+
+describe('rows of a bind in a later statement (#2181, #2183)', () => {
+	const SCOPE = 'bind_rows';
+	/** One column for each value: its type, its model type and its text. */
+	const VALUES: Record<string, readonly [string, string, string | null]> = {
+		at: ['timestamptz', 'timestamp', '2024-01-01 00:00:00.123456+00'],
+		at_bc: ['timestamp', 'timestamp', '0044-03-15 12:00:00.5 BC'],
+		at_infinity: ['timestamptz', 'timestamp', 'infinity'],
+		day: ['date', 'date', '0044-03-15 BC'],
+		day_infinity: ['date', 'date', '-infinity'],
+		doc: ['jsonb', 'json', '{"d": 1.10, "n": 9007199254740993}'],
+		doc_null: ['jsonb', 'json', 'null'],
+		raw_doc: ['json', 'json', '{"a" : 1,  "a":2, "z":"\\u0000"}'],
+		doc_domain: [`${SCOPE}.doc_domain`, 'json', '{"n": 9007199254740993}'],
+		at_domain: [
+			`${SCOPE}.at_domain`,
+			'timestamp',
+			'2024-01-01 00:00:00.123456+00',
+		],
+		tags_domain: [`${SCOPE}.tags_domain`, 'text', '{a,NULL,"NULL"}'],
+		mood: [`${SCOPE}.mood`, 'text', "it's ok"],
+		pair: [`${SCOPE}.pair`, 'text', '(1,"x ""y"", (z)")'],
+		pairs: [`${SCOPE}.pair[]`, 'text', '{"(1,a)","(2,)"}'],
+		tags: ['text[]', 'text', '{a,NULL,"NULL","q\\"\\\\"}'],
+		numbers: ['integer[]', 'text', '[0:1]={1,2}'],
+		empty_list: ['integer[]', 'text', '{}'],
+		bytes: ['bytea', 'text', '\\x00ff5c27'],
+		note: ['text', 'text', `q'"\\ é 漢 \n\t,{}`],
+		word: ['text', 'text', 'NULL'],
+		empty: ['text', 'text', ''],
+		missing: ['text', 'text', null],
+		span: ['int4range', 'text', '[1,5)'],
+		spans: ['int4multirange', 'text', '{[1,3),[5,7)}'],
+		period: ['tstzrange', 'text', '["2024-01-01 00:00:00.123456+00",)'],
+		ratio: ['double precision', 'number', '0.30000000000000004'],
+		not_a_number: ['double precision', 'number', 'NaN'],
+		amount: ['numeric(20,2)', 'text', '12345678901234567.10'],
+		big: ['bigint', 'text', '9223372036854775807'],
+		lapse: ['interval', 'text', '1 mon -3 days +00:00:00.000001'],
+		code: ['uuid', 'text', '00000000-0000-0000-0000-000000000001'],
+		bits: ['bit(3)', 'text', '101'],
+		yes: ['boolean', 'boolean', 'true'],
+		padded: ['char(5)', 'text', '  ab'],
+		price: ['money', 'text', '$12.50'],
+		host: ['inet', 'text', '10.0.0.1/8'],
+		words: ['tsvector', 'text', "'a':1 'b':2"],
+	};
+	const NAMES = Object.keys(VALUES);
+	const SOURCES = ['write', 'kept read'] as const;
+	const id = { type: 'integer', primaryKey: true } as const;
+	const valueColumns = Object.fromEntries(
+		Object.entries(VALUES).map(([name, [dbType, type]]) => [
+			name,
+			{ type, dbType, nullable: true },
+		]),
+	) as Record<string, { type: 'text'; dbType: string; nullable: true }>;
+	const narrow = {
+		id,
+		word: { type: 'text', dbType: 'varchar(5)' },
+		letters: { type: 'text', dbType: 'char(3)' },
+		bits: { type: 'text', dbType: 'bit(3)' },
+		amount: { type: 'text', dbType: 'numeric(6,2)' },
+	} as const;
+	const definition = schema({
+		events: { id, label: 'text', ...valueColumns },
+		old_events: { id, ...valueColumns },
+		narrow_events: { ...narrow, label: 'text' },
+		narrow_copies: narrow,
+		audit: { id, zone: 'text' },
+		numbers: { id, label: 'text' },
+	});
+	let pool: pg.Pool;
+
+	beforeAll(async () => {
+		pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
+		const columns = Object.entries(VALUES)
+			.map(([name, [dbType]]) => `${name} ${dbType}`)
+			.join(', ');
+		await pool.query(`DROP SCHEMA IF EXISTS ${SCOPE} CASCADE;
+			CREATE SCHEMA ${SCOPE};
+			CREATE TYPE ${SCOPE}.mood AS ENUM ('it''s ok');
+			CREATE TYPE ${SCOPE}.pair AS (a integer, b text);
+			CREATE FUNCTION ${SCOPE}.pair_of(text) RETURNS ${SCOPE}.pair LANGUAGE sql
+				AS $$ SELECT ROW(0, 'cast')::${SCOPE}.pair $$;
+			CREATE CAST (text AS ${SCOPE}.pair) WITH FUNCTION ${SCOPE}.pair_of(text);
+			CREATE DOMAIN ${SCOPE}.doc_domain AS jsonb;
+			CREATE DOMAIN ${SCOPE}.at_domain AS timestamptz;
+			CREATE DOMAIN ${SCOPE}.tags_domain AS text[];
+			CREATE TABLE ${SCOPE}.events(id integer PRIMARY KEY, label text, ${columns});
+			CREATE TABLE ${SCOPE}.old_events(id integer PRIMARY KEY, ${columns});
+			CREATE TABLE ${SCOPE}.narrow_events(id integer PRIMARY KEY, word text, letters text, bits varbit, amount numeric, label text);
+			CREATE TABLE ${SCOPE}.narrow_copies(id integer PRIMARY KEY, word text, letters text, bits varbit, amount numeric);
+			CREATE TABLE ${SCOPE}.numbers(id integer PRIMARY KEY, label text);
+			CREATE TABLE ${SCOPE}.audit(id integer PRIMARY KEY, zone text);
+			CREATE FUNCTION ${SCOPE}.move_zone() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN PERFORM pg_catalog.set_config('TimeZone', NEW.zone, true); RETURN NEW; END $$;
+			CREATE TRIGGER move_zone BEFORE UPDATE ON ${SCOPE}.audit
+				FOR EACH ROW EXECUTE FUNCTION ${SCOPE}.move_zone()`);
+	});
+
+	beforeEach(async () => {
+		await pool.query(
+			`RESET ALL; TRUNCATE ${SCOPE}.events, ${SCOPE}.old_events, ${SCOPE}.narrow_events, ${SCOPE}.narrow_copies, ${SCOPE}.numbers, ${SCOPE}.audit`,
+		);
+		await pool.query('SET TimeZone = UTC');
+		await pool.query(
+			`INSERT INTO ${SCOPE}.events(id, label, ${NAMES.join(', ')}) VALUES (1, 'old', ${NAMES.map((_, index) => `$${index + 1}`).join(', ')})`,
+			NAMES.map((name) => VALUES[name]?.[2]),
+		);
+		await pool.query(`INSERT INTO ${SCOPE}.audit VALUES (1, 'old')`);
+	});
+
+	afterAll(async () => {
+		await pool.query(`DROP SCHEMA IF EXISTS ${SCOPE} CASCADE`);
+		await pool.end();
+	});
+
+	const boundOrm = (hooks?: ReturnType<typeof createHookManager>) =>
+		createOrm({
+			schema: definition,
+			adapter: createPgAdapter(pool, {
+				model: definition.model,
+				schemaName: SCOPE,
+			}),
+			...(hooks && { hooks }),
+		}).withSchema(SCOPE);
+	type BoundOrm = ReturnType<typeof boundOrm>;
+	const run = (
+		orm: BoundOrm,
+		text: string,
+	): Promise<Record<string, unknown>[]> =>
+		orm
+			.nql<Record<string, unknown>>(
+				Object.assign([text], { raw: [text] }) as TemplateStringsArray,
+			)
+			.all();
+	/** The statements that give `w` its rows and write before the last one. */
+	const produce = (
+		source: (typeof SOURCES)[number],
+		columns: string,
+		table = 'events',
+	) =>
+		source === 'write'
+			? `update ${table} set label = 'new' where id > 0 | select ${columns} | bind w\n`
+			: `${table} | select ${columns} | bind w\nupdate ${table} set label = 'new' where id > 0 | select id | bind touched\n`;
+	const texts = async (table: string, names = NAMES) =>
+		(
+			await pool.query(
+				`SELECT ${['id', ...names.map((name) => `${name}::text`)].join(', ')} FROM ${SCOPE}.${table} ORDER BY id`,
+			)
+		).rows;
+	const stored = Object.fromEntries(
+		NAMES.map((name) => [name, VALUES[name]?.[2]]),
+	);
+	const labels = async () =>
+		(await pool.query(`SELECT id, label FROM ${SCOPE}.events ORDER BY id`))
+			.rows;
+	const DATE_STYLE_REFUSAL = (column: string) =>
+		`Invalid NQL binding w.${column}: the DateStyle of the session is not ISO, so a later statement can read another date. Run SET datestyle = 'ISO', or leave this column out of the bind`;
+
+	it.each(SOURCES)(
+		'reads 20 000 rows of a %s from one parameter',
+		async (source) => {
+			await pool.query(
+				`INSERT INTO ${SCOPE}.numbers SELECT n, 'n' || n FROM pg_catalog.generate_series(1, 20000) n`,
+			);
+			const sent: (readonly unknown[])[] = [];
+			const orm = boundOrm(
+				createHookManager().observeAfterQuery((context) => {
+					sent.push(context.parameters ?? []);
+				}),
+			);
+			expect(
+				await run(
+					orm,
+					`${produce(source, 'id, label', 'numbers')}w | where id = 7 or id = 19999 | select id | order by id desc`,
+				),
+			).toStrictEqual([{ id: 19999 }, { id: 7 }]);
+			const params = sent.at(-1) as [string, ...unknown[]];
+			expect(params.slice(1)).toStrictEqual([7, 19999]);
+			const rows = JSON.parse(params[0]) as Record<string, unknown>[];
+			expect(rows).toHaveLength(20000);
+			expect(rows.find((row) => row.c0 === '7')).toStrictEqual({
+				c0: '7',
+				c1: source === 'write' ? 'new' : 'n7',
+			});
+		},
+	);
+
+	it.each(
+		SOURCES.flatMap((source) =>
+			(['on', 'off'] as const).map((nulls) => ({ source, nulls })),
+		),
+	)(
+		'stores every value of a $source as PostgreSQL returned it, array_nulls $nulls',
+		async ({ source, nulls }) => {
+			await pool.query(`SET array_nulls = ${nulls}`);
+			// A NULL in an array becomes a text when the server reads it back in
+			// this mode, so these columns are refused or have another test.
+			const names =
+				nulls === 'on'
+					? NAMES
+					: NAMES.filter((name) => name !== 'tags' && name !== 'tags_domain');
+			expect(
+				await run(
+					boundOrm(),
+					`${produce(source, `id, ${names.join(', ')}`)}insert into old_events from w | select id`,
+				),
+			).toStrictEqual([{ id: 1 }]);
+			const expected = [
+				{ id: 1, ...Object.fromEntries(names.map((n) => [n, stored[n]])) },
+			];
+			expect(await texts('events', names)).toStrictEqual(expected);
+			expect(await texts('old_events', names)).toStrictEqual(expected);
+		},
+	);
+
+	it.each(
+		SOURCES.flatMap((source) =>
+			['at', 'doc'].map((column) => ({ source, column })),
+		),
+	)(
+		'finds the row of a $source by its $column (#2181)',
+		async ({ source, column }) => {
+			expect(
+				await run(
+					boundOrm(),
+					`${produce(source, column)}events | where ${column} in (w) | select id`,
+				),
+			).toStrictEqual([{ id: 1 }]);
+		},
+	);
+
+	it('gives hooks and callers a Date and a parsed document', async () => {
+		const seen: unknown[] = [];
+		const orm = boundOrm(
+			createHookManager()
+				.afterMutation((_, rows) => {
+					seen.push(rows);
+					return rows;
+				})
+				.afterQuery((_, rows) => {
+					seen.push(rows);
+					return rows;
+				}),
+		);
+		const decoded = [
+			{
+				id: 1,
+				at: new Date('2024-01-01T00:00:00.123Z'),
+				doc: { d: 1.1, n: 9007199254740992 },
+			},
+		];
+		for (const source of SOURCES) {
+			seen.length = 0;
+			expect(
+				await run(
+					orm,
+					`${produce(source, 'id, at, doc')}w | select id, at, doc`,
+				),
+			).toStrictEqual(decoded);
+			expect(seen[0]).toStrictEqual(decoded);
+			expect(seen.at(-1)).toStrictEqual(decoded);
+		}
+	});
+
+	it.each(SOURCES)(
+		'stores the bytes that PostgreSQL returned when a hook changes the rows of a %s',
+		async (source) => {
+			const change = (rows: unknown) => {
+				for (const row of rows as { bytes?: Buffer; note?: string }[]) {
+					row.bytes?.fill(0);
+					if (row.note !== undefined) row.note = 'changed';
+				}
+			};
+			const orm = boundOrm(
+				createHookManager()
+					.afterMutation((_, rows) => {
+						change(rows);
+						return rows;
+					})
+					.afterQuery((_, rows) => {
+						change(rows);
+						return rows;
+					}),
+			);
+			await run(
+				orm,
+				`${produce(source, 'id, bytes, note')}insert into old_events from w | select id`,
+			);
+			expect(await texts('old_events', ['bytes', 'note'])).toStrictEqual([
+				{ id: 1, bytes: stored.bytes, note: stored.note },
+			]);
+		},
+	);
+
+	it.each(SOURCES)(
+		'keeps the whole value of a %s when the model is narrower than the table',
+		async (source) => {
+			await pool.query(
+				`INSERT INTO ${SCOPE}.narrow_events VALUES (1, 'abcdefgh', 'abcdef', B'10101', 12345678.12345, 'old')`,
+			);
+			await run(
+				boundOrm(),
+				`${produce(source, 'id, word, letters, bits, amount', 'narrow_events')}insert into narrow_copies from w | select id`,
+			);
+			expect(
+				await texts('narrow_copies', ['word', 'letters', 'bits', 'amount']),
+			).toStrictEqual([
+				{
+					id: 1,
+					word: 'abcdefgh',
+					letters: 'abcdef',
+					bits: '10101',
+					amount: '12345678.12345',
+				},
+			]);
+		},
+	);
+
+	it('gives two binds and the constants of a statement their own places', async () => {
+		await pool.query(
+			`INSERT INTO ${SCOPE}.numbers VALUES (1, 'one'), (2, 'two'), (3, 'three')`,
+		);
+		const sent: unknown[] = [];
+		const orm = boundOrm(
+			createHookManager().observeAfterQuery((context) => {
+				sent.push([context.sql, context.parameters]);
+			}),
+		);
+		expect(
+			await run(
+				orm,
+				`update numbers set label = 'x' where id = 1 | select id, label | bind a
+update numbers set label = 'y' where id = 2 | select id, label | bind b
+update numbers set label = 'z' where id = 99 | select id | bind nobody
+numbers | where id in (a | where label = 'x' | select id) or id in (b | where label = 'y' | select id) or id in (nobody) or label = 'three' | select id | order by id`,
+			),
+		).toStrictEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		expect(sent.at(-1)).toStrictEqual([
+			'WITH a(id, label) AS (SELECT NULL::integer AS id, NULL::text AS label WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0, nql_binding_input.c1 AS c1 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer, c1 text)), b(id, label) AS (SELECT NULL::integer AS id, NULL::text AS label WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0, nql_binding_input.c1 AS c1 FROM pg_catalog.json_to_recordset(CAST($2 AS pg_catalog.json)) AS nql_binding_input(c0 integer, c1 text)), nobody(id) AS (SELECT NULL::integer AS id WHERE false) SELECT numbers.id FROM bind_rows.numbers WHERE numbers.id = ANY (SELECT a_subq_0.id FROM a AS a_subq_0 WHERE a_subq_0.label = $3) OR numbers.id = ANY (SELECT b_subq_1.id FROM b AS b_subq_1 WHERE b_subq_1.label = $4) OR numbers.id = ANY (SELECT nobody_subq_2.id FROM nobody AS nobody_subq_2) OR numbers.label = $5 ORDER BY numbers.id ASC',
+			['[{"c0":"1","c1":"x"}]', '[{"c0":"2","c1":"y"}]', 'x', 'y', 'three'],
+		]);
+	});
+
+	const DATES = {
+		day: '02/03/2025',
+		at_bc: '02/03/2025 12:00:00',
+		at: '02/03/2025 12:00:00 UTC',
+		at_domain: '02/03/2025 12:00:00 UTC',
+	};
+	it.each(
+		Object.entries(DATES).flatMap(([column, text]) =>
+			SOURCES.map((source) => ({ column, text, source })),
+		),
+	)(
+		'refuses the $column of a $source outside the ISO style and writes nothing (#2183)',
+		async ({ column, text, source }) => {
+			await pool.query("SET datestyle = 'SQL, MDY'");
+			await pool.query(`UPDATE ${SCOPE}.events SET ${column} = '${text}'`);
+			expect(await texts('events', [column])).toStrictEqual([
+				{ id: 1, [column]: text },
+			]);
+			const seen: string[] = [];
+			const orm = boundOrm(
+				createHookManager()
+					.afterMutation((context, rows) => {
+						seen.push(`write ${context.table}`);
+						return rows;
+					})
+					.afterQuery((context, rows) => {
+						seen.push(`read ${context.table}`);
+						return rows;
+					}),
+			);
+			const producer = produce(source, `id, ${column}`);
+			for (const consumer of [
+				`insert into old_events from w | select id`,
+				'events | where id in (w | select id) | select id',
+			]) {
+				seen.length = 0;
+				await expect(run(orm, producer + consumer)).rejects.toThrow(
+					DATE_STYLE_REFUSAL(column),
+				);
+				expect(seen).toStrictEqual(
+					source === 'write'
+						? ['write events']
+						: ['read events', 'write events'],
+				);
+				expect(await labels()).toStrictEqual([{ id: 1, label: 'old' }]);
+				expect(await texts('old_events', [])).toStrictEqual([]);
+			}
+			expect(await run(orm, `${producer}events | select id`)).toStrictEqual([
+				{ id: 1 },
+			]);
+			expect(await labels()).toStrictEqual([{ id: 1, label: 'new' }]);
+		},
+	);
+
+	it('undoes a refused program and lets the outer transaction go on', async () => {
+		await pool.query("SET datestyle = 'SQL, MDY'");
+		await boundOrm().transaction(async (tx) => {
+			await expect(
+				tx.nql`update events set label = 'new' where id = 1 | select id, at | bind w
+insert into old_events from w | select id`.all(),
+			).rejects.toThrow(DATE_STYLE_REFUSAL('at'));
+			await tx.nql`insert into numbers set id = 1, label = 'after'`.run();
+		});
+		expect(await labels()).toStrictEqual([{ id: 1, label: 'old' }]);
+		expect(
+			(await pool.query(`SELECT id, label FROM ${SCOPE}.numbers`)).rows,
+		).toStrictEqual([{ id: 1, label: 'after' }]);
+	});
+
+	it.each(SOURCES)(
+		'accepts infinity and SQL NULL dates of a %s outside the ISO style',
+		async (source) => {
+			await pool.query("SET datestyle = 'SQL, MDY'");
+			await pool.query(`UPDATE ${SCOPE}.events SET at = NULL`);
+			await run(
+				boundOrm(),
+				`${produce(source, 'id, at, at_infinity, day_infinity')}insert into old_events from w | select id`,
+			);
+			expect(
+				await texts('old_events', ['at', 'at_infinity', 'day_infinity']),
+			).toStrictEqual([
+				{ id: 1, at: null, at_infinity: 'infinity', day_infinity: '-infinity' },
+			]);
+		},
+	);
+
+	it('keeps the instant of a timestamptz when a trigger changes the time zone', async () => {
+		await run(
+			boundOrm(),
+			`update events set label = 'new' where id = 1 | select id, at | bind w
+update audit set zone = 'Asia/Shanghai' where id = 1 | select id | bind moved
+insert into old_events from w | select id`,
+		);
+		expect(await texts('old_events', ['at'])).toStrictEqual([
+			{ id: 1, at: stored.at },
+		]);
+	});
+
+	it('hides the rows of a bind from a log when one cell is a token', async () => {
+		await pool.query(
+			`INSERT INTO ${SCOPE}.numbers VALUES (1, 'Bearer abc'), (2, 'two')`,
+		);
+		const logged: unknown[] = [];
+		const received: unknown[] = [];
+		const orm = boundOrm(
+			createHookManager().afterQuery((context, rows) => {
+				received.push(context.parameters);
+				logged.push(
+					redactParams(context.parameters ?? [], {
+						patterns: DEFAULT_REDACTION_PATTERNS,
+					}),
+				);
+				return rows;
+			}),
+		);
+		const program = (first: number) =>
+			run(
+				orm,
+				`update numbers set id = id where id >= ${first} | select id, label | bind w
+w | where id = 2 | select id`,
+			);
+		expect(await program(1)).toStrictEqual([{ id: 2 }]);
+		expect(await program(2)).toStrictEqual([{ id: 2 }]);
+		expect(received).toStrictEqual([
+			['[{"c0":"1","c1":"Bearer abc"},{"c0":"2","c1":"two"}]', 2],
+			['[{"c0":"2","c1":"two"}]', 2],
+		]);
+		expect(logged).toStrictEqual([
+			['[REDACTED]', 2],
+			['[{"c0":"2","c1":"two"}]', 2],
+		]);
 	});
 });

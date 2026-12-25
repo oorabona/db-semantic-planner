@@ -154,4 +154,28 @@ describe('redactParams', () => {
 		});
 		expect(result).toEqual([sha]); // NOT redacted
 	});
+
+	test.each([
+		['a text cell', '[{"c0":"1","c1":null},{"c0":"2","c1":"Bearer abc"}]'],
+		// The base64 text is {Bearer abc}.
+		['an array cell', '[{"c0":["e0JlYXJlciBhYmN9","AAAA","UTF8"]}]'],
+	])('replaces the rows of a bind as a whole for %s (#2183)', (_, rows) => {
+		const sent = [rows, 'kept', 3];
+		const patterns = [...DEFAULT_REDACTION_PATTERNS, /^\{Bearer /];
+		expect(redactParams(sent, { patterns })).toEqual(['[REDACTED]', 'kept', 3]);
+		expect(sent).toEqual([rows, 'kept', 3]);
+	});
+
+	test.each([
+		['the rows of a bind', '[{"c0":"1","c1":null},{"c0":"2","c1":"abc"}]'],
+		['another key', '[{"c0":"Bearer abc","name":"Bearer abc"}]'],
+		['another value', '[{"c0":"Bearer abc","c1":{"a":1}}]'],
+		['a list of texts', '["Bearer abc"]'],
+		['a document', '{"c0":"Bearer abc"}'],
+		['a text that is not JSON', '[{"c0":"Bearer abc"'],
+	])('keeps %s in which no whole value matches (#2183)', (_, value) => {
+		expect(
+			redactParams([value], { patterns: DEFAULT_REDACTION_PATTERNS }),
+		).toEqual([value]);
+	});
 });

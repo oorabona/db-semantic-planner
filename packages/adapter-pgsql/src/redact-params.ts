@@ -5,6 +5,9 @@
  * literal parameter values (e.g. an email in a WHERE clause), this replaces
  * any string value matching a configured pattern with the `replacement`
  * placeholder. Non-string values are passed through unchanged.
+ *
+ * The rows of an NQL bind are one JSON parameter. It is replaced as a whole
+ * when one of its cells matches.
  */
 
 export type RedactionPattern = string | RegExp;
@@ -45,8 +48,34 @@ export function redactParams(
 ): readonly unknown[] {
 	const replacement = config.replacement ?? DEFAULT_REPLACEMENT;
 	return params.map((value) =>
-		matchesAnyPattern(value, config.patterns) ? replacement : value,
+		matchesAnyPattern(value, config.patterns) ||
+		boundCells(value).some((cell) => matchesAnyPattern(cell, config.patterns))
+			? replacement
+			: value,
 	);
+}
+
+/** The cells of a parameter that has the form of the rows of an NQL bind. */
+function boundCells(value: unknown): string[] {
+	if (typeof value !== 'string' || !value.startsWith('[{"c0":')) return [];
+	let rows: unknown;
+	try {
+		rows = JSON.parse(value);
+	} catch {
+		return [];
+	}
+	const cells: string[] = [];
+	for (const row of rows as unknown[]) {
+		if (row === null || typeof row !== 'object') return [];
+		for (const [index, [key, cell]] of Object.entries(row).entries()) {
+			if (key !== `c${index}`) return [];
+			if (typeof cell === 'string') cells.push(cell);
+			else if (Array.isArray(cell) && typeof cell[0] === 'string')
+				cells.push(Buffer.from(cell[0], 'base64').toString());
+			else if (cell !== null) return [];
+		}
+	}
+	return cells;
 }
 
 function matchesAnyPattern(
