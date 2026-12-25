@@ -3846,6 +3846,7 @@ END $$;`),
 					'CREATE TABLE $S.events (id integer) PARTITION BY RANGE (id)',
 					...foreign('CREATE FOREIGN TABLE $S.remote (x integer)'),
 					`CREATE FOREIGN TABLE $S.events_remote PARTITION OF $S.events FOR VALUES FROM (0) TO (10) SERVER ${server}`,
+					`CREATE FOREIGN TABLE $S.kept_remote () INHERITS ($S.kept) SERVER ${server}`,
 				].map(at),
 			);
 			const live = await createPgAdapter(await getTestPool()).introspect({
@@ -3853,14 +3854,19 @@ END $$;`),
 			});
 			expect(
 				[...live.tables.values()]
-					.map(({ name, catalog }) => [name, catalog?.relation])
+					.map(({ name, catalog }) => [
+						name,
+						catalog?.relation,
+						catalog?.inherits,
+					])
 					.sort(),
 			).toEqual([
-				['events', 'table'],
-				['events_remote', 'foreign-table'],
-				['kept', 'table'],
-				['reader', 'view'],
-				['remote', 'foreign-table'],
+				['events', 'table', false],
+				['events_remote', 'foreign-table', true],
+				['kept', 'table', false],
+				['kept_remote', 'foreign-table', true],
+				['reader', 'view', false],
+				['remote', 'foreign-table', false],
 			]);
 		});
 
@@ -3902,7 +3908,7 @@ END $$;`),
 			expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
 		});
 
-		it('removes a foreign partition with its table, as any partition', async () => {
+		it('proposes removing a foreign partition with its table, as any partition', async () => {
 			await executeDdl(
 				[
 					'CREATE TABLE $S.events (id integer) PARTITION BY RANGE (id)',
@@ -3915,6 +3921,22 @@ END $$;`),
 			expect(summary(diff)).toEqual([
 				{ kind: 'drop_table', table: 'events' },
 				{ kind: 'drop_table', table: 'events_remote' },
+			]);
+		});
+
+		it('compares a foreign table that inherits from a declared table', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.kept (id integer, gone integer)',
+					...foreign(
+						'CREATE FOREIGN TABLE $S.kept_remote () INHERITS ($S.kept)',
+					),
+				].map(at),
+			);
+			const diff = await compare([table('kept', [integer('id')])]);
+			expect(summary(diff)).toEqual([
+				{ kind: 'drop_column', table: 'kept' },
+				{ kind: 'drop_table', table: 'kept_remote' },
 			]);
 		});
 

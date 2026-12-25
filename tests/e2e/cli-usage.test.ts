@@ -742,7 +742,7 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 				'json',
 			]);
 
-		it.each([
+		const relations = [
 			{
 				name: 'a view',
 				create: (s: string) => [`CREATE VIEW ${s}.other AS SELECT 1 AS x`],
@@ -755,7 +755,9 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 					`CREATE FOREIGN TABLE ${s}.other (x integer) SERVER ${wrapper}_server`,
 				],
 			},
-		])(
+		];
+
+		it.each(relations)(
 			'plans, verifies and applies nothing for $name the schema does not declare',
 			async ({ create }) => {
 				const { databaseUrl, schema, directory, pool } = await prepare(create);
@@ -812,28 +814,29 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 			},
 		);
 
-		it('still compares a view the schema declares', async () => {
-			const { databaseUrl, schema, directory } = await prepare((s) => [
-				`CREATE VIEW ${s}.other AS SELECT 1 AS x`,
-			]);
-			await writeFile(
-				join(directory, 'schema.ts'),
-				"import { schema } from '@dbsp/core';\nexport default schema({ other: { x: { type: 'string', nullable: true } } });\n",
-				'utf8',
-			);
-			const planned = plan(directory, databaseUrl, schema);
-			expect(JSON.parse(planned.stdout)).toMatchObject({
-				compareKind: expect.not.stringMatching(/^no-drift$/),
-				assessment: {
-					reasons: [
-						{
-							changes: expect.arrayContaining([
-								expect.objectContaining({ kind: 'column', name: 'x' }),
-							]),
-						},
-					],
-				},
-			});
-		});
+		it.each(relations)(
+			'still compares $name the schema declares',
+			async ({ create }) => {
+				const { databaseUrl, schema, directory } = await prepare(create);
+				await writeFile(
+					join(directory, 'schema.ts'),
+					"import { schema } from '@dbsp/core';\nexport default schema({ other: { x: { type: 'string', nullable: true } } });\n",
+					'utf8',
+				);
+				const planned = plan(directory, databaseUrl, schema);
+				expect(JSON.parse(planned.stdout)).toMatchObject({
+					compareKind: expect.not.stringMatching(/^no-drift$/),
+					assessment: {
+						reasons: [
+							{
+								changes: expect.arrayContaining([
+									expect.objectContaining({ kind: 'column', name: 'x' }),
+								]),
+							},
+						],
+					},
+				});
+			},
+		);
 	});
 });

@@ -252,7 +252,7 @@ async function describedObject(
 	)
 		return id;
 	const described = await executor.query(
-		'SELECT pg_catalog.pg_describe_object($1::oid, $2::oid, $3::int4) AS description',
+		'SELECT pg_catalog.pg_describe_object($1::pg_catalog.oid, $2::pg_catalog.oid, $3::pg_catalog.int4) AS description',
 		[row.class_id, row.object_id, row.object_subid],
 	);
 	const description = described.rows[0]?.description;

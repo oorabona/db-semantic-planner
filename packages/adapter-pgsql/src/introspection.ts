@@ -495,6 +495,7 @@ interface RawPartition {
 	columns: string[] | null;
 	partitioned?: boolean;
 	relation?: TableCatalogIR['relation'];
+	inherits?: boolean;
 	ancestor_schemas?: string[];
 	ancestor_names?: string[];
 	constraint_names?: string[];
@@ -984,6 +985,7 @@ async function queryAllCatalogs(
 			      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = pk.attnum) AS columns,
 			   c.relkind = 'p' AS partitioned,
 			   CASE c.relkind WHEN 'v' THEN 'view' WHEN 'f' THEN 'foreign-table' ELSE 'table' END AS relation,
+			   EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid) AS inherits,
 			   ancestor.schemas AS ancestor_schemas,
 			   ancestor.names AS ancestor_names,
 			   ARRAY(SELECT k.conname::pg_catalog.text FROM pg_constraint k
@@ -1321,6 +1323,7 @@ function buildTableCatalogMap(
 		result.set(row.table_name, {
 			schema,
 			relation: row.relation,
+			...(row.inherits === undefined ? {} : { inherits: row.inherits }),
 			partitioned: row.partitioned,
 			ancestors: names.map((name, index) => ({
 				schema: schemas[index]!,
