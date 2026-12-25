@@ -545,7 +545,11 @@ function unownedObjectDetail(
 	return `${object} cannot be ${removal ? 'removed' : 'changed'}: dbsp cannot show that it manages it (${reasons.join('; ')}). Write and review a migration for it by hand`;
 }
 
-/** Whether the closure read under the lock differs from the one read before it. */
+/**
+ * Whether the closure reading under the lock differs from the one before it.
+ * An undecidable reading keeps only its first cause, so a change behind that
+ * cause is not seen; a new plan would stop at the same cause.
+ */
 function closureMoved(
 	before: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
 	locked: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
@@ -555,7 +559,19 @@ function closureMoved(
 		locked?.kind === 'all-contained-or-managed'
 	)
 		return before.closureDigest !== locked.closureDigest;
-	return !isDeepStrictEqual(before, locked);
+	return !isDeepStrictEqual(unordered(before), unordered(locked));
+}
+
+/** A reading whose effects are compared as a set, not in row order. */
+function unordered(
+	closure: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+): unknown {
+	return closure?.kind === 'reaches-unmanaged'
+		? {
+				...closure,
+				effects: closure.effects.map((effect) => JSON.stringify(effect)).sort(),
+			}
+		: closure;
 }
 
 /**
@@ -1763,10 +1779,11 @@ export async function executeGeneratorPlan(input: {
 								lockedAuthority.containment.closureDigest ||
 							attachedPartition !== undefined)
 					) {
-						// A new plan reads the same closure again unless it moved.
-						destructiveClosureReplanRequired =
-							attachedPartition !== undefined ||
-							closureMoved(containment, lockedAuthority.containment);
+						// A new plan meets the same refusal unless the reading moved.
+						destructiveClosureReplanRequired = closureMoved(
+							containment,
+							lockedAuthority.containment,
+						);
 						const decision = decideDestructiveDecision(
 							{ kind: 'removal', address },
 							{ ...lockedAuthority.evidence, containment: 'undecidable' },
