@@ -133,8 +133,10 @@ jobs:
           overwrite: true
 
   # `e2e` is a required check, and GitHub counts a skipped required job as
-  # passed. This job therefore always runs, and fails unless every job it needs
-  # passed.
+  # passed. This job therefore also runs after a failure, and fails unless every
+  # job it needs passed. In a cancelled run GitHub reports it as cancelled, which
+  # does not pass. With `always()` it would wait for a runner there, and the run
+  # that replaces the cancelled one would wait for it.
   e2e:
     needs: [test, e2e-shard]
     if: ${{ !cancelled() }}
