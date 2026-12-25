@@ -1089,6 +1089,7 @@ describe('a column compared with or assigned from a column of its row (#1844)', 
 		['salary > "bonus"', 'employees.salary > employees.bonus', [], [1]],
 		['name = nickname', 'employees.name = employees.nickname', [], [1]],
 		["name = 'nickname'", 'employees.name = $1', ['nickname'], [4]],
+		['salary in (bonus)', 'employees.salary = employees.bonus', [], [3]],
 		[
 			'salary in (bonus, 7)',
 			'employees.salary = ANY ($1) OR employees.salary = employees.bonus',
@@ -1103,6 +1104,12 @@ describe('a column compared with or assigned from a column of its row (#1844)', 
 		],
 		[
 			"data->>'nick' = name",
+			'(employees.data ->> $1) = employees.name',
+			['nick'],
+			[1],
+		],
+		[
+			"json_extract_text(data, 'nick') = name",
 			'(employees.data ->> $1) = employees.name',
 			['nick'],
 			[1],
@@ -1164,34 +1171,86 @@ paid | where pay > bonus | select id`,
 		expect(await query.all()).toEqual([{ id: 2, salary: 9 }]);
 	});
 
-	it('keeps the named query in a list that holds only its name', async () => {
-		// The query is called like a column of the table it filters.
-		const query = await program(
-			`employees | where salary > 8 | select id | bind bonus
-employees | where id in (bonus) | select id | order by id`,
-		);
-		expect(await query.all()).toEqual([{ id: 1 }, { id: 4 }]);
-	});
-
 	it.each([
+		['employees | where id in (bonus) | select id', [{ id: 1 }]],
 		[
-			'departments | where some(staff, id in (bonus | select id)) | select id | order by id',
-			[{ id: 1 }, { id: 2 }],
+			'employees | where id not in (bonus) | select id | order by id',
+			[{ id: 2 }, { id: 3 }, { id: 4 }],
+		],
+		['departments | where some(staff, id in (bonus)) | select id', [{ id: 1 }]],
+		[
+			'departments | where some(staff, id in (bonus | select id)) | select id',
+			[{ id: 1 }],
 		],
 		[
-			'employees | select id, case when id in (bonus | select id) then 1 end as x | order by id',
+			'employees | where id < 3 | select id, case when id in (bonus) then 1 end as x | order by id',
 			[
 				{ id: 1, x: 1 },
 				{ id: 2, x: null },
-				{ id: 3, x: null },
-				{ id: 4, x: 1 },
 			],
 		],
-	])('reads a named query with a select in %s', async (text, rows) => {
+		[
+			'employees | select id | bind ids\nids | where id in (bonus) | select id',
+			[{ id: 1 }],
+		],
+		[
+			'update employees set salary = case when id in (bonus) then 0 else 1 end where id = 1 | select id, salary',
+			[{ id: 1, salary: 0 }],
+		],
+		// Anywhere else, the word is a column, and in quotes it is a text.
+		['employees | where salary > bonus | select id', [{ id: 1 }]],
+		[
+			'employees | where salary in (bonus, 7) | select id | order by id',
+			[{ id: 2 }, { id: 3 }],
+		],
+		["employees | where name in ('bonus') | select id", []],
+	])(
+		'finds the named query and the column of one name: %s',
+		async (text, rows) => {
+			const query = await program(
+				`employees | where salary > 9 | select id | bind bonus\n${text}`,
+			);
+			expect(await query.all()).toEqual(rows);
+		},
+	);
+
+	it('reads in a list the query that a with clause names', async () => {
 		const query = await program(
-			`employees | where salary > 8 | select id | bind bonus\n${text}`,
+			'with bonus as (employees | where salary > 9 | select id) employees | where id in (bonus) | select id',
 		);
-		expect(await query.all()).toEqual(rows);
+		expect(await query.all()).toEqual([{ id: 1 }]);
+	});
+
+	it('reads a name as a column in a quantifier with an alias', async () => {
+		const query = await program(
+			`employees | where salary > 9 | select id | bind budget
+departments | where some(staff as s, s.id in (budget)) | select id`,
+		);
+		expect(query.dump().sql).toBe(
+			`WITH budget AS (SELECT employees.id FROM ${S}.employees WHERE employees.salary > $1) SELECT departments.id FROM ${S}.departments WHERE EXISTS (SELECT 1 FROM ${S}.employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND employees_exists_0.id = departments.budget)`,
+		);
+		expect(await query.all()).toEqual([]);
+	});
+
+	it('reads in a subquery a column of the row an alias names', async () => {
+		const query = await program(
+			'departments | where some(staff as s, s.id in (departments | where id = s.department_id | select id)) | select id',
+		);
+		expect(await query.all()).toEqual([{ id: 1 }]);
+	});
+
+	it('reads the column in a simple case and in a condition on groups', async () => {
+		const simple = await program(
+			'employees | where id > 2 | select id, case salary when bonus then 1 else 2 end as x | order by id',
+		);
+		expect(await simple.all()).toEqual([
+			{ id: 3, x: 1 },
+			{ id: 4, x: 2 },
+		]);
+		const groups = await program(
+			'employees | group by department_id | select department_id, count() as n | where count() > department_id',
+		);
+		expect(await groups.all()).toEqual([{ department_id: 1, n: 2n }]);
 	});
 
 	it.each([
@@ -1200,14 +1259,30 @@ employees | where id in (bonus) | select id | order by id`,
 			"Invalid insert: values() cannot read column 'bonus'; an INSERT row has no columns in scope. Use a value, param(), literal() or an uncorrelated subquery",
 		],
 		[
-			`employees | where salary > 8 | select id | bind bonus
-departments | where some(staff, id in (bonus)) | select id`,
-			"NQL compilation failed: 'bonus' is a named query, and a list inside a relation condition does not read one by its name. Write in (bonus | select <column>).",
-		],
-		[
 			`update employees set salary = 9 where id = 1 | bind raised
 employees | where id in (raised) | select id`,
-			"NQL compilation failed: statement 1 of 2 binds 'raised' but produces no referenceable result — a mutation used as a binding must include a `returning` clause.",
+			"NQL compilation failed: statement 1 of 2 binds 'raised' but returns no rows. Add '| select <columns>' before '| bind raised'.",
+		],
+		[
+			'upsert into employees on id set id = 1, salary = bonus',
+			"Invalid upsert: values() cannot read column 'bonus'; an INSERT row has no columns in scope. Use a value, param(), literal() or an uncorrelated subquery",
+		],
+		[
+			`employees | select id | bind ids
+ids | where id > bonus | select id`,
+			"NQL compilation failed: Column 'bonus' is not projected by NQL binding 'ids'. Available columns: id",
+		],
+		[
+			'employees | where data <@ data | select id',
+			"NQL compilation failed: Column 'data' cannot be the value of '<@', which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			'employees | where json_contained_by(data, data) | select id',
+			"NQL compilation failed: Column 'data' cannot be the value of json_contained_by(), which is bound as data. Use a literal or a named parameter.",
+		],
+		[
+			'employees | select id, lead(salary, 1, bonus) over (order by id) as x',
+			"NQL compilation failed: The column 'bonus' cannot be used as a value here: this position binds its value as data. Use a literal or a named parameter.",
 		],
 		[
 			'employees | where data @> data | select id',

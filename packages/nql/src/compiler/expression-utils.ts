@@ -869,6 +869,21 @@ function insideAlias(ctx: CompilerContext): boolean {
 	return ctx.quantifiers?.at(-1)?.alias !== undefined;
 }
 
+/**
+ * The query a list reads: its only member is the name of one. In a quantifier
+ * with an alias, a name is a column.
+ */
+export function namedQueryInList(
+	values: readonly NqlExpression[],
+	ctx: CompilerContext,
+): string | undefined {
+	const only = values[0];
+	if (values.length !== 1 || only?.type !== 'path' || insideAlias(ctx))
+		return undefined;
+	const name = only.segments.join('.');
+	return ctx.namedQueries.has(name) ? name : undefined;
+}
+
 /** A name in a condition, without its alias, and the row it starts from. */
 interface ConditionName {
 	readonly name: string;
@@ -930,7 +945,7 @@ function validateNamedField(
 	ctx: CompilerContext,
 	named: ConditionName,
 ): ConditionName {
-	if (!ctx.quantifiers) {
+	if (!ctx.quantifiers && named.row === 0) {
 		validateWhereField(ctx, named.name);
 		return named;
 	}

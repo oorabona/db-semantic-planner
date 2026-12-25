@@ -7,6 +7,8 @@
 import type {
 	ExpressionIntent,
 	ParamIntent,
+	QueryIntent,
+	SelectFieldsIntent,
 	WhereAnyIntent,
 	WhereComparisonIntent,
 	WhereExpressionIntent,
@@ -17,11 +19,7 @@ import type {
 	WhereRangeIntent,
 	WhereRelationFilterIntent,
 } from '@dbsp/types';
-import {
-	createNqlBindingRef,
-	isFieldRef,
-	markNqlTrustedRelationFilter,
-} from '@dbsp/types/internal';
+import { isFieldRef, markNqlTrustedRelationFilter } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlAnyExpression,
@@ -47,8 +45,8 @@ import {
 	type FilterField,
 	filterField,
 	isAggregateFunction,
-	isBindingTable,
 	mapComparisonOperator,
+	namedQueryInList,
 	RELATION_FILTER_VALUE_POSITION,
 	resolveBindingRelationFilter,
 	resolveFilterValue,
@@ -122,8 +120,63 @@ function compileLogical(
 }
 
 /**
- * The right side of a comparison: a name is read like one on the left, and an
- * expression compiles into the predicate (#1815). Inside a relation filter, or
+ * The output columns of a bound query (#1138), each named or `undefined` when
+ * unnamed: `select id` exposes `id`, `select id as key` and
+ * `select lower(title) as t` expose `key` and `t`. Undefined when the select
+ * form does not list its columns.
+ */
+function bindingOutputColumns(
+	query: QueryIntent,
+): readonly (string | undefined)[] | undefined {
+	const select = query.select;
+	if (select && 'fields' in select)
+		return (select as SelectFieldsIntent).fields;
+	if (select?.type !== 'expressions') return undefined;
+	return select.columns.map((column) => {
+		const named = column as {
+			alias?: unknown;
+			as?: unknown;
+			defaultRelationColumnLabel?: unknown;
+		};
+		// A relation column's default label (`posts.id`) reads as a relation path.
+		if (named.defaultRelationColumnLabel === true) return undefined;
+		if (typeof named.alias === 'string') return named.alias;
+		if (typeof named.as === 'string') return named.as;
+		return column.kind === 'column' ? column.column : undefined;
+	});
+}
+
+/** `in (name)` reads the one column of the query of that name. */
+function readNamedQuery(
+	name: string,
+	field: string,
+	ctx: CompilerContext,
+): QueryIntent {
+	const columns = bindingOutputColumns(
+		ctx.namedQueries.get(name) as QueryIntent,
+	);
+	if (columns === undefined) return { type: 'select', from: name };
+	if (columns.length !== 1)
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`where ${field} in (${name}) needs a binding that exposes exactly one column; '${name}' exposes ${columns.length} (${columns.map((column) => column ?? 'an unnamed expression').join(', ')})`,
+		);
+	const [column] = columns;
+	if (column === undefined)
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`where ${field} in (${name}) needs the binding's column to have a name; alias it in the binding (select … as name)`,
+		);
+	return {
+		type: 'select',
+		from: name,
+		select: { type: 'fields', fields: [column] },
+	};
+}
+
+/**
+ * The right side of a comparison: a name is a column of a row the condition
+ * can read, and an expression compiles into the predicate (#1815). Inside a relation filter, or
  * against a column reached through a relation, the table an expression's
  * columns would be read from is not settled, so an expression is refused.
  */
@@ -389,6 +442,15 @@ function compileMembership(
 
 	let values: unknown[];
 	if (Array.isArray(inExpr.values)) {
+		const named = namedQueryInList(inExpr.values, ctx);
+		if (named !== undefined) {
+			const result: WhereInIntent = {
+				kind: 'in',
+				...target,
+				subquery: readNamedQuery(named, target.field, ctx),
+			};
+			return inExpr.negated ? { kind: 'not', condition: result } : result;
+		}
 		// Inside a relation filter, a comparison of a column with an
 		// expression is refused too, so the list gets the relation message
 		// rather than advice to write such comparisons.
@@ -402,22 +464,7 @@ function compileMembership(
 						return `Write the comparisons instead (${inExpr.negated ? `not (${comparison})` : comparison}), or use literals and named parameters in the list.`;
 					},
 				};
-		// `in (name)` reads the named query of that name, if there is one.
-		const [only, ...others] = inExpr.values;
-		const binding =
-			others.length === 0 && only?.type === 'path'
-				? only.segments.join('.')
-				: undefined;
-		if (binding !== undefined && isBindingTable(ctx, binding)) {
-			if (ctx.quantifiers)
-				throw new NqlSemanticException(
-					NqlErrorCodes.SEM_INVALID_SYNTAX,
-					`'${binding}' is a named query, and a list inside a relation condition does not read one by its name. Write in (${binding} | select <column>).`,
-				);
-			values = [createNqlBindingRef(binding)];
-		} else {
-			values = inExpr.values.map((v) => resolveFilterValue(v, ctx, position));
-		}
+		values = inExpr.values.map((v) => resolveFilterValue(v, ctx, position));
 
 		// Amendment 11: detect if ALL values are date range patterns → expand to OR of ANDs
 		const dateRangeValues = values.filter(

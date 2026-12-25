@@ -45,6 +45,7 @@ export function compileWithQuery(
 
 	const enclosing = ctx.validator?.knownCteTableSnapshot() ?? new Set<string>();
 	const visible = new Set(enclosing);
+	const enclosingQueries = ctx.namedQueries;
 
 	try {
 		// 3. Compile each CTE body
@@ -65,6 +66,10 @@ export function compileWithQuery(
 				query: bodyResult as QueryIntent,
 			});
 			visible.add(cte.name);
+			ctx.namedQueries = new Map(ctx.namedQueries).set(
+				cte.name,
+				bodyResult as QueryIntent,
+			);
 		}
 
 		// 4. Compile outer query (CTE names are registered as known tables)
@@ -88,5 +93,6 @@ export function compileWithQuery(
 	} finally {
 		// 5. Always clear CTE names to avoid state leakage between compilations
 		ctx.validator?.replaceKnownCteTables(enclosing);
+		ctx.namedQueries = enclosingQueries;
 	}
 }

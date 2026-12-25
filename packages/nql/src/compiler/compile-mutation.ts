@@ -10,22 +10,13 @@ import type {
 	InsertIntent,
 	MutationIntent,
 	QueryIntent,
-	SelectFieldsIntent,
 	UpdateIntent,
 	UpsertFromIntent,
 	UpsertIntent,
-	WhereAndIntent,
-	WhereInIntent,
 	WhereIntent,
-	WhereInValueIntent,
-	WhereNotIntent,
-	WhereOrIntent,
 } from '@dbsp/types';
-import { isParamIntent } from '@dbsp/types';
 import {
-	getNqlBindingRefName,
 	getTrustedNqlRelationFilterFields,
-	isNqlBindingRef,
 	type PredicateScope,
 	predicateFieldPath,
 	predicateScopes,
@@ -289,11 +280,11 @@ function compileMutation(
 		case 'insert_from':
 			return compileInsertFrom(mutation, ctx, fns, bindings);
 		case 'update':
-			return compileUpdate(mutation, ctx, fns, bindings);
+			return compileUpdate(mutation, ctx, fns);
 		case 'delete':
-			return compileDelete(mutation, ctx, fns, bindings);
+			return compileDelete(mutation, ctx, fns);
 		case 'upsert':
-			return compileUpsert(mutation, ctx, fns, bindings);
+			return compileUpsert(mutation, ctx, fns);
 		case 'upsert_from':
 			return compileUpsertFrom(mutation, ctx, fns, bindings);
 	}
@@ -361,10 +352,7 @@ function compileInsertFrom(
 		/* v8 ignore next — NQL grammar does not produce explicit column lists for INSERT FROM -- @preserve */
 		...(insertFrom.columns !== undefined && { columns: insertFrom.columns }),
 		...(insertFrom.where !== undefined && {
-			where: resolveBindingsInWhere(
-				fns.compileExpression(insertFrom.where, ctx, fns),
-				bindings,
-			),
+			where: fns.compileExpression(insertFrom.where, ctx, fns),
 		}),
 		...(insertFrom.limit !== undefined && {
 			limit: resolveIntegerCount(insertFrom.limit, ctx, 'insert-from limit'),
@@ -376,7 +364,6 @@ function compileUpdate(
 	update: NqlUpdate,
 	ctx: CompilerContext,
 	fns: CompilerFns,
-	bindings?: Map<string, QueryIntent>,
 ): UpdateIntent {
 	ctx.currentFromTable = update.table;
 	ctx.validator?.validateTable(update.table);
@@ -391,10 +378,7 @@ function compileUpdate(
 			type: 'update',
 			table: update.table,
 			set,
-			where: resolveBindingsInWhere(
-				fns.compileExpression(update.where, ctx, fns),
-				bindings,
-			),
+			where: fns.compileExpression(update.where, ctx, fns),
 		};
 	}
 
@@ -416,7 +400,6 @@ function compileDelete(
 	del: NqlDelete,
 	ctx: CompilerContext,
 	fns: CompilerFns,
-	bindings?: Map<string, QueryIntent>,
 ): DeleteIntent {
 	ctx.currentFromTable = del.table;
 	ctx.validator?.validateTable(del.table);
@@ -424,10 +407,7 @@ function compileDelete(
 		return {
 			type: 'delete',
 			table: del.table,
-			where: resolveBindingsInWhere(
-				fns.compileExpression(del.where, ctx, fns),
-				bindings,
-			),
+			where: fns.compileExpression(del.where, ctx, fns),
 		};
 	}
 
@@ -448,7 +428,6 @@ function compileUpsert(
 	upsert: NqlUpsert,
 	ctx: CompilerContext,
 	fns: CompilerFns,
-	bindings?: Map<string, QueryIntent>,
 ): UpsertIntent {
 	ctx.currentFromTable = upsert.table;
 	ctx.validator?.validateTable(upsert.table);
@@ -471,10 +450,7 @@ function compileUpsert(
 			type: 'doUpdate',
 			set: values,
 			...(upsert.where !== undefined && {
-				where: resolveBindingsInWhere(
-					fns.compileExpression(upsert.where, ctx, fns),
-					bindings,
-				),
+				where: fns.compileExpression(upsert.where, ctx, fns),
 			}),
 		},
 	};
@@ -511,10 +487,7 @@ function compileUpsertFrom(
 		}),
 		/* v8 ignore stop -- @preserve */
 		...(upsertFrom.where !== undefined && {
-			where: resolveBindingsInWhere(
-				fns.compileExpression(upsertFrom.where, ctx, fns),
-				bindings,
-			),
+			where: fns.compileExpression(upsertFrom.where, ctx, fns),
 		}),
 		...(upsertFrom.limit !== undefined && {
 			limit: resolveIntegerCount(upsertFrom.limit, ctx, 'upsert-from limit'),
@@ -610,110 +583,6 @@ function extractReturningItems(
 /**
  * Extract RETURNING column names from a SELECT clause after a mutation.
  */
-
-/**
- * The output columns of a bound query (#1138), each named or `undefined` when
- * unnamed: `select id` exposes `id`, `select id as key` and
- * `select lower(title) as t` expose `key` and `t`. Undefined when the select
- * form does not list its columns.
- */
-function bindingOutputColumns(
-	query: QueryIntent,
-): readonly (string | undefined)[] | undefined {
-	const select = query.select;
-	if (select && 'fields' in select)
-		return (select as SelectFieldsIntent).fields;
-	if (select?.type !== 'expressions') return undefined;
-	return select.columns.map((column) => {
-		const named = column as {
-			alias?: unknown;
-			as?: unknown;
-			defaultRelationColumnLabel?: unknown;
-		};
-		// A relation column's default label (`posts.id`) reads as a relation path.
-		if (named.defaultRelationColumnLabel === true) return undefined;
-		if (typeof named.alias === 'string') return named.alias;
-		if (typeof named.as === 'string') return named.as;
-		return column.kind === 'column' ? column.column : undefined;
-	});
-}
-
-/**
- * Walk a WhereIntent tree and resolve any IN clause whose values contain
- * a branded binding reference matching a bound CTE name -> convert to subquery.
- */
-export function resolveBindingsInWhere(
-	where: WhereIntent,
-	bindings?: ReadonlyMap<string, QueryIntent>,
-): WhereIntent {
-	if (!bindings || bindings.size === 0) return where;
-
-	if (where.kind === 'in') {
-		// Narrow to the values branch before accessing .values (XOR: subquery branch has values?: never)
-		const inWhere = where as WhereInIntent;
-		const inValues = inWhere.subquery
-			? undefined
-			: (inWhere as WhereInValueIntent).values;
-		if (inValues && inValues.length === 1) {
-			const val = inValues[0];
-			if (!isParamIntent(val) && isNqlBindingRef(val)) {
-				const ref = getNqlBindingRefName(val);
-				if (bindings.has(ref)) {
-					const boundQuery = bindings.get(ref)!;
-					const outputColumns = bindingOutputColumns(boundQuery);
-					if (outputColumns !== undefined && outputColumns.length !== 1)
-						throw new NqlSemanticException(
-							NqlErrorCodes.SEM_INVALID_SYNTAX,
-							`where ${inWhere.field} in (${ref}) needs a binding that exposes exactly one column; '${ref}' exposes ${outputColumns.length} (${outputColumns.map((name) => name ?? 'an unnamed expression').join(', ')})`,
-						);
-					const onlyName = outputColumns?.[0];
-					if (outputColumns !== undefined && onlyName === undefined)
-						throw new NqlSemanticException(
-							NqlErrorCodes.SEM_INVALID_SYNTAX,
-							`where ${inWhere.field} in (${ref}) needs the binding's column to have a name; alias it in the binding (select … as name)`,
-						);
-					const selectFields = onlyName === undefined ? undefined : [onlyName];
-					const cteRef: QueryIntent = {
-						type: 'select',
-						from: ref,
-						...(selectFields && {
-							select: {
-								type: 'fields' as const,
-								fields: selectFields,
-							},
-						}),
-					};
-					// Subquery branch: omit `values` per XOR constraint on WhereInIntent
-					return {
-						kind: 'in',
-						field: inWhere.field,
-						subquery: cteRef,
-					} as WhereInIntent;
-				}
-			}
-		}
-		return where;
-	}
-
-	if (where.kind === 'not') {
-		const notWhere = where as WhereNotIntent;
-		const resolved = resolveBindingsInWhere(notWhere.condition, bindings);
-		return resolved === notWhere.condition
-			? where
-			: { kind: 'not', condition: resolved };
-	}
-
-	if (where.kind === 'and' || where.kind === 'or') {
-		const compound = where as WhereAndIntent | WhereOrIntent;
-		const resolved = compound.conditions.map((c) =>
-			resolveBindingsInWhere(c, bindings),
-		);
-		const changed = resolved.some((r, i) => r !== compound.conditions[i]);
-		return changed ? { kind: compound.kind, conditions: resolved } : where;
-	}
-
-	return where;
-}
 
 /**
  * Extract the bind name from a statement's clauses, if any.

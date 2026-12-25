@@ -1037,6 +1037,7 @@ function compileAnyExpressionWithParams(params: Record<string, unknown>) {
 		pseudoColumnKeywords: new Set(),
 		recursiveKeywords: new Set(),
 		validator: null,
+		namedQueries: new Map(),
 		bindingOutputColumns: new Map(),
 		bindingRelationFilters: new Map(),
 		params,

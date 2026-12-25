@@ -102,14 +102,14 @@ describe('expressionToValue', () => {
 		expect(expressionToValue(expr)).toBeNull();
 	});
 
-	it.each([[['name']], [['users', 'name']]])(
-		'refuses the column %j',
-		(segments) => {
-			expect(() => expressionToValue({ type: 'path', segments })).toThrow(
-				`The column '${segments.join('.')}' cannot be used as a value here: this position binds its value as data. Use a literal or a named parameter.`,
-			);
-		},
-	);
+	it.each([
+		[['name'], 'name'],
+		[['users', 'name'], 'users.name'],
+	])('refuses the column %j', (segments, name) => {
+		expect(() => expressionToValue({ type: 'path', segments })).toThrow(
+			`The column '${name}' cannot be used as a value here: this position binds its value as data. Use a literal or a named parameter.`,
+		);
+	});
 
 	it('converts unary minus with number operand to negated number', () => {
 		const expr: NqlUnaryExpression = {

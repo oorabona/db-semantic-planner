@@ -255,6 +255,7 @@ function compilerContextForValidator(
 		pseudoColumnKeywords: new Set(),
 		recursiveKeywords: new Set(),
 		validator,
+		namedQueries: new Map(),
 		bindingOutputColumns: new Map(),
 		bindingRelationFilters: new Map(),
 		params: {},
