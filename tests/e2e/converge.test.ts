@@ -10705,6 +10705,7 @@ describe('PostgreSQL schema migration', () => {
 					model: rebuiltModel,
 					inventory,
 					claims,
+					computedNameCollisions,
 				} = withOldCarrier;
 				await expect(
 					migratePg(
@@ -10718,6 +10719,7 @@ describe('PostgreSQL schema migration', () => {
 								model: rebuiltModel,
 								inventory,
 								claims,
+								computedNameCollisions,
 							},
 						},
 						{ mode: 'check' },
