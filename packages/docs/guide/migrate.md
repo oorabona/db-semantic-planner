@@ -629,6 +629,12 @@ A call sends more queries when:
 - **There is work to do.** Differences have queries of their own. So do some objects without a ledger
   record, such as an index: each check proves them again until an apply records them.
 
+The time of a call has two parts, which dbsp does not report apart: its own work, and the work of
+your [application steps](#application-steps). To see them, time the whole call, and add up the time
+spent inside each `inspect` and `apply` you wrote; the rest is dbsp. That rest includes what dbsp
+does for the steps: a few queries for each one, and about 19 queries for each table whose CHECKs an
+`assert` [owns](#owned-surfaces), because it reads these CHECKs one table at a time.
+
 If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
 fails at once. When the expressions were sent together, the error says how many expression texts were
 to be read, not which one was running.
@@ -927,6 +933,13 @@ const result = await migratePg(pool, {
 });
 if (result.kind !== 'no-drift') throw new Error(`expected no-drift, got ${result.kind}`);
 ```
+
+## Going back to version 13.2.0
+
+Version 13.2.0 of `@dbsp/adapter-pgsql` can check, migrate and adopt on a database that the next major
+version has used, with a model written for 13.2.0. Finish any interrupted migration or stored plan
+first. Version 13.2.0 does not see the attributes of foreign keys that it cannot declare, such as
+`MATCH FULL`: it reports no drift on them.
 
 ## External indexes
 
