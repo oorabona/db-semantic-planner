@@ -21,6 +21,18 @@ export function unfinishedStatementError(followedBy: string): string {
 }
 
 /**
+ * Join a line to the text that a backslash left open before it.
+ *
+ * A query keeps the line break. A dot command reads as one line: it keeps the
+ * spaces typed before the backslash, which can belong to a file path, and gets
+ * one space when there are none.
+ */
+function joinContinuation(pending: string, line: string): string {
+	if (!pending.startsWith('.')) return `${pending}\n${line}`;
+	return /\s$/.test(pending) ? pending + line : `${pending} ${line}`;
+}
+
+/**
  * Remove the blank lines and the `#` lines that precede a statement.
  * The result is empty when the text holds nothing else.
  */
@@ -67,7 +79,8 @@ export function readStatements(entries: readonly string[]): BatchStatement[] {
 			cut(entry.trim() ? 'a comment follows' : NO_LINE);
 			continue;
 		}
-		const merged = started === undefined ? text : `${started}\n${text}`;
+		const merged =
+			started === undefined ? text : joinContinuation(started, text);
 		if (text.endsWith('\\')) {
 			started = merged.slice(0, -1);
 			continue;

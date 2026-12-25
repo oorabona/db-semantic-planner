@@ -2237,6 +2237,8 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 					.columns(['id']);
 				for (const where of [
 					any('tags', ['exact']),
+					any('tags', []),
+					inArray('tags', ['exact']),
 					eq('tags', param(['exact'])),
 				]) {
 					await expect.soft(selected.where(where).all()).rejects.toMatchObject({

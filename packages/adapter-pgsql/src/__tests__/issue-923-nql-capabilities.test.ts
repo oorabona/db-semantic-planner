@@ -588,6 +588,76 @@ for (const relations of [
 	}
 }
 
+it.each([
+	[
+		'a key that no table declares',
+		false,
+		'lookup | bind badges\n',
+		'badge.*',
+		'WITH badges AS (SELECT lookup.* FROM lookup) SELECT users.id AS root_id, badge.*, badge."userId" AS __dbsp_presence_badge FROM users LEFT JOIN badges AS badge ON users.id = badge."userId"',
+		'WITH badges AS (SELECT lookup.* FROM lookup) SELECT users.id AS root_id, badges_lat_0.* FROM users LEFT JOIN LATERAL (SELECT badges_inner_0.*, badges_inner_0."userId" AS __dbsp_presence_badge FROM badges AS badges_inner_0 WHERE badges_inner_0."userId" = users.id) AS badges_lat_0 ON true',
+	],
+	[
+		'the same, and one column selected',
+		false,
+		'lookup | bind badges\n',
+		'badge.id',
+		'WITH badges AS (SELECT lookup.* FROM lookup) SELECT users.id AS root_id, badge.id AS "badge.id", badge."userId" AS __dbsp_presence_badge FROM users LEFT JOIN badges AS badge ON users.id = badge."userId"',
+		'WITH badges AS (SELECT lookup.* FROM lookup) SELECT users.id AS root_id, badges_lat_0.id AS "badge.id", badges_lat_0.__dbsp_presence_badge AS __dbsp_presence_badge FROM users LEFT JOIN LATERAL (SELECT badges_inner_0.id, badges_inner_0."userId" AS __dbsp_presence_badge FROM badges AS badges_inner_0 WHERE badges_inner_0."userId" = users.id) AS badges_lat_0 ON true',
+	],
+	[
+		'a key that the table declares',
+		true,
+		'lookup | bind badges\n',
+		'badge.id',
+		'WITH badges AS (SELECT lookup.* FROM lookup) SELECT users.id AS root_id, badge.id AS "badge.id", badge.user_id AS __dbsp_presence_badge FROM users LEFT JOIN badges AS badge ON users.id = badge.user_id',
+		'WITH badges AS (SELECT lookup.* FROM lookup) SELECT users.id AS root_id, badges_lat_0.id AS "badge.id", badges_lat_0.__dbsp_presence_badge AS __dbsp_presence_badge FROM users LEFT JOIN LATERAL (SELECT badges_inner_0.id, badges_inner_0.user_id AS __dbsp_presence_badge FROM badges AS badges_inner_0 WHERE badges_inner_0.user_id = users.id) AS badges_lat_0 ON true',
+	],
+	[
+		'a declared table',
+		true,
+		'',
+		'badge.id',
+		'SELECT users.id AS root_id, badge.id AS "badge.id", badge.badge_key AS __dbsp_presence_badge FROM users LEFT JOIN badges AS badge ON users.id = badge.user_id',
+		'SELECT users.id AS root_id, badges_lat_0.id AS "badge.id", badges_lat_0.__dbsp_presence_badge AS __dbsp_presence_badge FROM users LEFT JOIN LATERAL (SELECT badges_inner_0.id, badges_inner_0.badge_key AS __dbsp_presence_badge FROM badges AS badges_inner_0 WHERE badges_inner_0.user_id = users.id) AS badges_lat_0 ON true',
+	],
+] as const)(
+	'marks an included row by a column that its source has: %s',
+	(_, declared, bind, read, join, lateral) => {
+		// `lookup | bind badges` returns every column of `lookup`, also those that
+		// the model does not declare. Only a declared column has a known SQL name.
+		const { model } = schema({
+			users: { id: { type: 'integer', primaryKey: true } },
+			lookup: {
+				id: { type: 'integer', primaryKey: true },
+				...(declared && { userId: 'integer' }),
+			},
+			badges: {
+				badgeKey: { type: 'integer', primaryKey: true },
+				id: 'integer',
+				userId: ref('users', { as: 'user', inverse: 'badge', unique: true }),
+			},
+		});
+		for (const [strategy, sql] of [
+			['join', join],
+			['lateral', lateral],
+		] as const) {
+			const hinted = hintedModel(strategy, model);
+			const orm = createOrm({
+				model: hinted,
+				adapter: createPgCompileOnlyAdapter({
+					model: hinted,
+					dbCasing: 'snake_case',
+				}),
+			});
+			expect(
+				orm.nql`${nqlRaw(`${bind}users | select id as root_id, ${read}`)}`.dump()
+					.sql,
+			).toBe(sql);
+		}
+	},
+);
+
 it.each(['json_agg', 'cte'] as const)(
 	'terminal flat refuses %s hint',
 	(strategy) => {

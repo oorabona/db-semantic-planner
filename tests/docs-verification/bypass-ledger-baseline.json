@@ -138,7 +138,7 @@
 		},
 		"packages/docs/guide/migrate.md": {
 			"explicit-skip": 3,
-			"real-db-only": 2,
+			"real-db-only": 3,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/migrating-from-drizzle.md": {
