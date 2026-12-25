@@ -9,6 +9,7 @@ import {
 	lostPgCheckout,
 	poolClientTransactionOpen,
 	queryPgCheckout,
+	readSqlKeyword,
 	releasePgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
 import pg from 'pg';
@@ -17,6 +18,9 @@ const { Pool } = pg;
 
 /** Commands whose tag gives the number of rows written. */
 const ROW_WRITING_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
+
+const COMMIT_ROLLED_BACK =
+	'PostgreSQL rolled the transaction back because one of its statements failed';
 
 export interface DbConnection {
 	/** Execute a raw SQL query */
@@ -187,9 +191,7 @@ export async function createDbConnection(
 			const result = await queryPgCheckout(client, () => client.query(sql));
 			// PostgreSQL answers COMMIT with ROLLBACK when a statement has failed.
 			if (sql === 'COMMIT' && result.command === 'ROLLBACK') {
-				throw new Error(
-					'PostgreSQL rolled the transaction back because one of its statements failed',
-				);
+				throw new Error(COMMIT_ROLLED_BACK);
 			}
 		} catch (error) {
 			failure = error;
@@ -244,6 +246,19 @@ export async function createDbConnection(
 			// A text with several statements gets one result for each.
 			// The rows shown are those of the last one.
 			const results = Array.isArray(answer) ? answer : [answer];
+			// PostgreSQL answers a COMMIT with ROLLBACK when a statement of its
+			// transaction has failed. Such a COMMIT comes first in its text: any
+			// other statement would have been refused.
+			if (
+				results[0]?.command === 'ROLLBACK' &&
+				!['ROLLBACK', 'ABORT'].includes(readSqlKeyword(query)?.keyword ?? '')
+			) {
+				throw new Error(
+					results.length === 1
+						? COMMIT_ROLLED_BACK
+						: `${COMMIT_ROLLED_BACK}. The statements after it in the same text ran`,
+				);
+			}
 			const poolResult = results.at(-1) as pg.QueryArrayResult;
 			const writes = results.filter(({ command }) =>
 				ROW_WRITING_COMMANDS.has(command),

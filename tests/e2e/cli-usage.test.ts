@@ -319,6 +319,31 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}
 		});
 
+		it('says that a COMMIT after an error rolled the transaction back (#2188)', async () => {
+			const { engine, insert, submit, stored } = await open();
+			const reason =
+				'PostgreSQL rolled the transaction back because one of its statements failed';
+			try {
+				for (const [end, error] of [
+					['!COMMIT', reason],
+					[
+						`!COMMIT; ${insert.slice(1)}`,
+						`${reason}. The statements after it in the same text ran`,
+					],
+				] as const) {
+					await submit('!BEGIN');
+					await submit(insert);
+					expect((await submit('!SELECT nope')).error).toBe(
+						'column "nope" does not exist',
+					);
+					expect((await submit(end)).error).toBe(error);
+				}
+				expect(await stored()).toEqual([{ id: 1 }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
 		it('refuses every statement once its connection is lost, until .rollback', async () => {
 			const { engine, insert, submit, stored, observer } = await open();
 			try {
@@ -1787,6 +1812,43 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			exit: 1,
 			stored: [1],
 			failure: 'Database error: column "nope" does not exist',
+		},
+		...['COMMIT', '/* COMMIT is refused */ end'].map((end) => ({
+			name: `a raw ${end} after an error`,
+			input: `!BEGIN\n${write}\n!SELECT nope\n!${end}`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+				`failed: !${end}`,
+			],
+			exit: 1,
+			stored: [],
+			failure: 'Database error: column "nope" does not exist',
+		})),
+		{
+			name: 'a raw COMMIT after an error, then a write in the same text',
+			input: `.begin\n${write}\n!SELECT nope\n!COMMIT; INSERT INTO final_rows VALUES (2)`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+				'failed: !COMMIT; INSERT INTO final_rows VALUES (2)',
+			],
+			exit: 1,
+			stored: [2],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw ROLLBACK after a comment, in a transaction without an error',
+			input: `!BEGIN\n${write}\n!/* COMMIT is refused */ rollback`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: !/* COMMIT is refused */ rollback',
+			],
+			exit: 0,
+			stored: [],
 		},
 		{
 			name: 'a raw transaction whose first text fails',

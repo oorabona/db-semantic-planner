@@ -60,6 +60,7 @@ export type {
 	PgMigrateAssertStep,
 	PgMigrateOnceStep,
 } from './transition/application-step.js';
+export { readSqlKeyword } from './transition/application-step.js';
 export {
 	type MigratePgInternalBaseOptions,
 	type MigratePgInternalCheckOptions,
