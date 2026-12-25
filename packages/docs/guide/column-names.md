@@ -136,9 +136,13 @@ An editor proposes the column names in the clauses that take the name itself, su
 
 ## Passing a query to a function
 
-A parameter typed `QueryBuilder<T>` takes a query whose rows are `T`, whatever it reads. The compiler checks the names in the call that passes the query. The names that the function itself uses are checked when the SQL is built.
+A parameter typed `QueryBuilder<T>` takes a query whose rows are `T`. The compiler checks the names in the call that passes the query. The names that the function itself uses are checked when the SQL is built.
 
-`AnyQueryBuilder` is for a variable that holds queries with different rows: what `columns()` returns on it is not typed.
+One query is refused: its row has an alias with the name of a column of the table, and another type. An example is `coalesce(['nickname', 'name'], 'nickname')`, where the column `nickname` can be null and the alias cannot. In the function, `columns(['nickname'])` would read the column. Choose another alias, or type the parameter `AnyQueryBuilder<T>`.
+
+In such a function, `columns(['name'])` gives `unknown` to a name that `T` does not have, and the keys of `columns([])` and `columns(['*'])` are optional.
+
+`AnyQueryBuilder<T>` takes any query whose rows are `T`. It is also the type of a variable that holds queries with different rows. What `columns()` returns on it is not typed.
 
 ```typescript
 // doctest: typecheck
@@ -182,6 +186,7 @@ Run the type check again after the last correction: with `declaration: true` or 
 | `(cond ? q : q.join(…)).count()`, and `.columns()` or `.join()` there. Same message | `let r = q; if (cond) r = q.join(…);` then `r.count()` |
 | the same choice between queries on two tables: `(cond ? orm.select('orders') : orm.select('customers')).join(…)`. Message for `.join()`: `Argument of type 'string' is not assignable to parameter of type 'BatchValuesRef'` | `const r: AnyQueryBuilder = cond ? … : …;` then `r.join(…)`: the names used on `r` are checked when the SQL is built |
 | a projection stored in the variable of the query: `let q = orm.select('orders'); q = q.columns(['id'])` | a new variable, or `let q: AnyQueryBuilder = orm.select('orders')` |
+| a query with an alias that has the name of a column and another type, passed to a function that takes `QueryBuilder<T>`: `page(q.coalesce(['nickname', 'name'], 'nickname'))` | another alias, or a parameter typed `AnyQueryBuilder<T>` |
 | a parameter typed `ReturnType<typeof orm.select>` | `AnyQueryBuilder` |
 | a parameter typed `ReturnType<typeof subquery>` | `SubqueryBuilder` |
 | a parameter typed `ReturnType<typeof outerRef>` | `SubqueryRefIntent` |

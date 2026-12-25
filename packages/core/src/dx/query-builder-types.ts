@@ -125,9 +125,36 @@ type IsAny<T> = 0 extends 1 & T ? true : false;
 /** Column names; any string where the source is `any`, never another type. */
 type Names<T extends string> = unknown extends T ? string : T;
 
+declare const TABLE_ROW: unique symbol;
+/** The row of the table read, as far as a `QueryBuilder<T>` says it. */
+interface ReadsRow<TRow> {
+	readonly [TABLE_ROW]?: TRow;
+}
+/** With it, a row that has none of the names of `T` is accepted too. */
+// biome-ignore lint/suspicious/noEmptyInterface: a type literal `{}` would be removed from the intersection
+interface NoCommonName {}
 /**
- * What a query reads. A `QueryBuilder<T>` written without it reads the row `T`;
- * nothing is known of an `AnyQueryBuilder`.
+ * What a query says of the row of its table. Written without its source, a
+ * `QueryBuilder<T>` takes a query on a table where a column with a name of `T`
+ * has the type it has in `T`: `columns()` and `coalesce()` read that column.
+ */
+type TableRow<TResult, TInput, TSource extends RowSource> =
+	IsAny<TSource> extends true
+		? IsAny<TInput> extends true
+			? TInput
+			: unknown extends TResult
+				? // biome-ignore lint/suspicious/noExplicitAny: nothing is known of the row
+					any
+				: Partial<TResult> & NoCommonName
+		: unknown extends TSource['row']
+			? // biome-ignore lint/suspicious/noExplicitAny: nothing is known of the row
+				any
+			: NoInfer<TSource['row']>;
+
+/**
+ * What a query reads. A `QueryBuilder<T>` written without it returns `T`, and
+ * a column of its table with a name of `T` has the type it has there; nothing
+ * is known of an `AnyQueryBuilder`.
  */
 type Known<TSource extends RowSource, TInput, TResult> =
 	IsAny<TSource> extends true
@@ -135,6 +162,41 @@ type Known<TSource extends RowSource, TInput, TResult> =
 			? TSource
 			: RowSource<string, TResult>
 		: TSource;
+
+type BareName<N> = N extends `${string}.${infer C}` ? BareName<C> : N;
+/** The names of a list that the row does not have. */
+type OtherNames<TRow, E> = string extends E
+	? never
+	: Exclude<BareName<Exclude<Extract<E, string>, '*'>>, keyof TRow>;
+/**
+ * The row of `columns()` on a `QueryBuilder<T>` written without its source.
+ * Some keys of `T` may be aliases that the new list replaces: they are certain
+ * only when the list names them.
+ */
+type HelperRow<TResult, TInput, TList extends readonly unknown[]> =
+	IsAny<TInput> extends true
+		? // biome-ignore lint/suspicious/noExplicitAny: nothing is known of the query
+			ColumnsRow<TResult, any, TList>
+		: unknown extends TResult
+			? TResult
+			: HelperList<
+					ProjectedRow<
+						RowSource<
+							string,
+							TResult & { [K in OtherNames<TResult, TList[number]>]: unknown }
+						>,
+						TList
+					>,
+					TList
+				>;
+type HelperList<
+	TRow,
+	TList extends readonly unknown[],
+> = TList extends readonly []
+	? Partial<TRow>
+	: '*' extends TList[number]
+		? Partial<TRow>
+		: TRow;
 
 /** The row with an aggregate: alone when nothing else is selected. */
 type Aggregates<A, V = unknown> = [Extract<A, Perhaps>] extends [never]
@@ -551,10 +613,13 @@ type CheckedEntry<TSource extends RowSource> = string extends TSource['names']
 export interface QueryBuilder<
 	TResult = unknown,
 	TInput = TResult,
-	// `any`: a function that takes a `QueryBuilder<T>` compares the rows only.
+	// `any`: a function that takes a `QueryBuilder<T>` compares the row returned
+	// and the row of the table, not the methods.
 	// biome-ignore lint/suspicious/noExplicitAny: a comparison of the source repeats every method for each query
 	TSource extends RowSource = any,
-> extends BodyReads<TSource['outer']> {
+	TTableRow = TableRow<TResult, TInput, TSource>,
+> extends BodyReads<TSource['outer']>,
+		ReadsRow<TTableRow> {
 	/**
 	 * Include a related entity in the query results.
 	 *
@@ -623,7 +688,9 @@ export interface QueryBuilder<
 	>(
 		columns: T,
 	): QueryBuilder<
-		ColumnsRow<TResult, Known<TSource, TInput, TResult>, T>,
+		IsAny<TSource> extends true
+			? HelperRow<TResult, TInput, T>
+			: ColumnsRow<TResult, TSource, T>,
 		TInput,
 		Listed<
 			Known<TSource, TInput, TResult>,

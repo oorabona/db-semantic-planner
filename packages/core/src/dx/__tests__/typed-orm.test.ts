@@ -1190,6 +1190,13 @@ describe('row type of columns()', () => {
 			.columns(['id', 'note'])
 			.coalesce(Array.of('note'), 'value');
 		expectTypeOf<null>().toMatchTypeOf<Coalesced<typeof untyped>>();
+		// Compiled, never run.
+		void (() => {
+			// @ts-expect-error not a name
+			rowsOrm.from(batch).groupBy([true]);
+			// @ts-expect-error not a name
+			rowsOrm.from(batch).sum(true);
+		});
 	});
 
 	it('adds the alias of coalesce() only when it is known', () => {
@@ -2500,6 +2507,7 @@ describe('column names of a typed query (#1729)', () => {
 				.as(q.columns(['id']))
 				.query(db.select('employees'));
 		expectTypeOf<RowOf<ReturnType<typeof closed>>>().toEqualTypeOf<Employee>();
+		const anyColumns = (x: AnyQueryBuilder<Employee>) => x.columns(['id']);
 		const alone = () => inferred(q.count());
 		expectTypeOf<RowOf<ReturnType<typeof alone>>>().toEqualTypeOf<{
 			readonly count: bigint;
@@ -2525,6 +2533,86 @@ describe('column names of a typed query (#1729)', () => {
 		expectTypeOf<RowOf<ReturnType<typeof merged>>>().toEqualTypeOf<
 			Flat<Partial<Employee> & { shown: string }>
 		>();
+		expectTypeOf<
+			Awaited<ReturnType<ReturnType<typeof anyColumns>['all']>>[number]
+		>().toBeAny();
+	});
+
+	it('does not take an output for the column of the same name in a helper', () => {
+		const { employees, departments } = db.tables;
+		// `salary` has the type of the column, `id` and `nickname` another one, and
+		// `label` is no column.
+		const salary = q.columns([employees.name.as('salary')]);
+		const joined = q
+			.join('departments', { as: 'd', on: eq('d.id', 1) })
+			.columns([departments.title.as('id')]);
+		const nickname = q.coalesce(['nickname', 'name'], 'nickname');
+		const label = q.coalesce(['name'], 'label');
+		const count = q.count();
+		const page = <T>(x: QueryBuilder<T>) => x.limit(20);
+		const anyPage = <T>(x: AnyQueryBuilder<T>) => x.limit(20);
+		const id = <T>(x: QueryBuilder<T>) => x.columns(['id']);
+		const none = <T>(x: QueryBuilder<T>) => x.columns([]);
+		const star = <T>(x: QueryBuilder<T>) => x.columns(['*']);
+		const optional = (x: QueryBuilder<{ nickname?: string }>) =>
+			x.coalesce(['nickname'], 'shown');
+		compiled(() => {
+			// @ts-expect-error the column id is a number
+			id(joined);
+			page(salary);
+			// @ts-expect-error the column nickname can be null
+			optional(nickname);
+			// @ts-expect-error the column nickname can be null
+			page(nickname);
+			anyPage(nickname);
+			anyPage(salary);
+			anyPage(joined);
+			// @ts-expect-error another direction does not exist
+			(x: QueryBuilder<{ id: number }>) => x.orderBy({ id: 'up' });
+			// @ts-expect-error not a name
+			(x: QueryBuilder<{ id: number }>) => x.orderBy(true);
+		});
+		type Rows<T> = Flat<NonNullable<RowOf<T>>>;
+		const paged = () => page(label);
+		expectTypeOf<Rows<ReturnType<typeof paged>>>().toEqualTypeOf<{
+			label: string;
+		}>();
+		const idOfLabel = () => id(label);
+		expectTypeOf<Rows<ReturnType<typeof idOfLabel>>>().toEqualTypeOf<{
+			id: unknown;
+		}>();
+		const noneOfLabel = () => none(label);
+		expectTypeOf<Rows<ReturnType<typeof noneOfLabel>>>().toEqualTypeOf<{
+			label?: string;
+		}>();
+		const starOfLabel = () => star(label);
+		expectTypeOf<Rows<ReturnType<typeof starOfLabel>>>().toEqualTypeOf<{
+			label?: string;
+		}>();
+		const noneOfCount = () => none(count);
+		expectTypeOf<Rows<ReturnType<typeof noneOfCount>>>().toEqualTypeOf<{
+			readonly count?: bigint;
+		}>();
+		const noneOfGroup = () => none(q.groupBy(['id']).count());
+		expectTypeOf<Rows<ReturnType<typeof noneOfGroup>>>().toEqualTypeOf<{
+			readonly id?: number;
+			readonly count?: bigint;
+		}>();
+		const idOfCount = () => id(q.groupBy(['id']).count());
+		expectTypeOf<
+			NonNullable<RowOf<ReturnType<typeof idOfCount>>>['id']
+		>().toEqualTypeOf<number>();
+		const twice = (x: typeof count) => x.count({ as: 'n' });
+		expectTypeOf<Rows<ReturnType<typeof twice>>>().toEqualTypeOf<{
+			readonly count: bigint;
+			readonly n: bigint;
+		}>();
+		expect(id(label).dump().sql).toBe('SELECT employees.id FROM employees');
+		expect(none(label).dump().sql).toBe('SELECT * FROM employees');
+		expect(none(count).dump().sql).toBe('SELECT count(*) FROM employees');
+		expect(none(q.groupBy(['id']).count()).dump().sql).toBe(
+			'SELECT count(*) FROM employees GROUP BY employees.id',
+		);
 	});
 
 	it('composes a query and its conditions through variables', () => {
