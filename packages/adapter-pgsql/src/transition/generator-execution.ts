@@ -1362,29 +1362,35 @@ export async function executeGeneratorPlan(input: {
 				detail:
 					'replacement selection does not cover every reviewed replacement',
 			};
-		const removedTables = steps.flatMap((step) => {
-			const address = step.address ?? step.closure?.root;
-			return step.classification === 'removal' && address?.kind === 'table'
-				? [address]
-				: [];
-		});
+		const removedTables = (from: number) =>
+			steps.slice(from).flatMap((step) => {
+				const address = step.address ?? step.closure?.root;
+				return step.classification === 'removal' && address?.kind === 'table'
+					? [address]
+					: [];
+			});
 		const partitionRefusal = (
 			executor: LedgerQueryable,
 			tables: readonly LedgerAddress[],
+			removals: readonly LedgerAddress[],
 		) =>
 			readPgPartitionRemovalRefusal({
 				executor,
 				tables,
-				removedTables,
+				removals,
 				isManaged: (candidate) => managed(executor, candidate),
 			});
-		const refusedPartition = await partitionRefusal(input.pool, removedTables);
+		const refusedPartition = await partitionRefusal(
+			input.pool,
+			removedTables(0),
+			removedTables(0),
+		);
 		if (refusedPartition !== undefined)
 			return {
 				outcome: 'destructive-authority-refused',
 				detail: refusedPartition.detail,
 				refusal: {
-					withheldAuthority: 'destructive containment authority',
+					withheldAuthority: refusedPartition.withheldAuthority,
 					address: refusedPartition.address,
 				},
 			};
@@ -1703,7 +1709,12 @@ export async function executeGeneratorPlan(input: {
 						approval,
 					});
 					if (step.classification === 'removal' && address.kind === 'table')
-						attachedPartition = await partitionRefusal(executor, [address]);
+						attachedPartition = await partitionRefusal(
+							executor,
+							[address],
+							// Its partitions are gone by now: only a later step can name one.
+							removedTables(stepIndex),
+						);
 					if (
 						step.classification === 'removal' &&
 						(containment?.kind !== 'all-contained-or-managed' ||
@@ -1938,7 +1949,7 @@ export async function executeGeneratorPlan(input: {
 					outcome: 'destructive-authority-refused',
 					detail: attachedPartition.detail,
 					refusal: {
-						withheldAuthority: 'destructive containment authority',
+						withheldAuthority: attachedPartition.withheldAuthority,
 						address: attachedPartition.address,
 					},
 				};

@@ -585,48 +585,74 @@ export async function readPgRemovalEffectsClosure(input: {
 }
 
 /**
- * The first partition that a removal would take away against the plan, as a
- * reason to refuse it. PostgreSQL removes the partitions of a table with it, so
- * each partition of `tables` must be one of the `removedTables` of the plan and
- * dbsp must manage it. A partition whose concurrent detach did not finish still
- * goes with its table, and pg_partition_tree does not list it.
+ * Why a table cannot be removed because of its partitions. PostgreSQL removes
+ * the partitions of a table with it, so dbsp must manage the table, and must
+ * manage and remove each partition before it. `removals` holds the tables that
+ * the plan removes, in its order; a table that is not in it, or that comes after
+ * its parent, would go without a step of its own. The partitions of a partition
+ * need no other read: a removed partition is itself one of the `tables`.
+ * pg_partition_tree is not used, because it leaves out a partition whose
+ * concurrent detach did not finish, and that one still goes with its table.
  */
 export async function readPgPartitionRemovalRefusal(input: {
 	readonly executor: Queryable;
 	readonly tables: readonly LedgerAddress[];
-	readonly removedTables: readonly LedgerAddress[];
+	readonly removals: readonly LedgerAddress[];
 	readonly isManaged: (address: LedgerAddress) => Promise<boolean>;
 }): Promise<
-	{ readonly address: LedgerAddress; readonly detail: string } | undefined
+	| {
+			readonly address: LedgerAddress;
+			readonly detail: string;
+			readonly withheldAuthority: string;
+	  }
+	| undefined
 > {
 	if (input.tables.length === 0) return undefined;
 	const { rows } = await input.executor.query(
-		`WITH RECURSIVE tree AS (` +
-			`SELECT root.position, link.inhrelid, link.inhparent, link.inhdetachpending, 1 AS level FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS root(schema, name, position) JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = root.schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = root.name JOIN pg_catalog.pg_inherits link ON link.inhparent = relation.oid WHERE relation.relkind = 'p' ` +
-			`UNION ALL SELECT tree.position, link.inhrelid, link.inhparent, link.inhdetachpending, tree.level + 1 FROM tree JOIN pg_catalog.pg_class relation ON relation.oid = tree.inhrelid AND relation.relkind = 'p' JOIN pg_catalog.pg_inherits link ON link.inhparent = relation.oid) ` +
-			`SELECT tree.position::pg_catalog.int4 AS position, tree.inhdetachpending AS detaching, partition_namespace.nspname::text AS partition_schema, partition.relname::text AS partition_name, parent_namespace.nspname::text AS parent_schema, parent.relname::text AS parent_name ` +
-			`FROM tree JOIN pg_catalog.pg_class partition ON partition.oid = tree.inhrelid JOIN pg_catalog.pg_namespace partition_namespace ON partition_namespace.oid = partition.relnamespace JOIN pg_catalog.pg_class parent ON parent.oid = tree.inhparent JOIN pg_catalog.pg_namespace parent_namespace ON parent_namespace.oid = parent.relnamespace ` +
-			`ORDER BY tree.position, tree.level, 3, 4`,
+		`SELECT removed.position::pg_catalog.int4 AS position, link.inhdetachpending AS detaching, partition_namespace.nspname::text AS partition_schema, partition.relname::text AS partition_name ` +
+			`FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS removed(schema, name, position) JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = removed.schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = removed.name AND relation.relkind = 'p' ` +
+			`JOIN pg_catalog.pg_inherits link ON link.inhparent = relation.oid JOIN pg_catalog.pg_class partition ON partition.oid = link.inhrelid JOIN pg_catalog.pg_namespace partition_namespace ON partition_namespace.oid = partition.relnamespace ORDER BY removed.position, 3, 4`,
 		[
 			input.tables.map(({ schema }) => schema),
 			input.tables.map(({ name }) => name),
 		],
 	);
-	const checked = new Set<string>();
+	const position = new Map<string, number>();
+	for (const [index, { schema, name }] of input.removals.entries()) {
+		const key = qualifiedName(schema, name);
+		if (!position.has(key)) position.set(key, index);
+	}
+	const managedParents = new Set<string>();
 	for (const row of rows) {
-		const partition = qualifiedName(row.partition_schema, row.partition_name);
-		if (checked.has(partition)) continue;
-		checked.add(partition);
-		const removed = input.removedTables.find(
-			({ schema, name }) =>
-				schema === row.partition_schema && name === row.partition_name,
-		);
-		if (removed && (await input.isManaged(removed))) continue;
 		const address = input.tables[Number(row.position) - 1]!;
-		const sameSchema = row.partition_schema === address.schema;
+		const table = qualifiedName(address.schema, address.name);
+		if (!managedParents.has(table)) {
+			if (!(await input.isManaged(address)))
+				return {
+					address,
+					detail: `table ${table} cannot be removed: dbsp does not manage it`,
+					withheldAuthority: 'destructive ownership authority',
+				};
+			managedParents.add(table);
+		}
+		const partition = qualifiedName(row.partition_schema, row.partition_name);
+		const index = position.get(partition);
+		let reason: string;
+		let otherwise = '';
+		if (index === undefined) {
+			reason = 'this plan does not remove';
+			if (row.partition_schema === address.schema)
+				otherwise = '; otherwise remove it from the schema too';
+		} else if (!(await input.isManaged(input.removals[index]!))) {
+			reason = 'dbsp does not manage';
+			otherwise = '; otherwise drop it yourself';
+		} else if (index > (position.get(table) ?? -1))
+			reason = 'this plan does not remove first';
+		else continue;
 		return {
 			address,
-			detail: `table ${qualifiedName(address.schema, address.name)} cannot be removed: PostgreSQL also removes its partition ${partition}, which ${removed ? 'dbsp does not manage' : 'this plan does not remove'}. To keep the partition, run ALTER TABLE ${qualifiedName(row.parent_schema, row.parent_name)} DETACH PARTITION ${partition}${row.detaching === true ? ' FINALIZE' : ''}${removed ? '; otherwise drop it yourself' : sameSchema ? '; otherwise remove it from the schema too' : ''}`,
+			detail: `table ${table} cannot be removed: PostgreSQL also removes its partition ${partition}, which ${reason}. To keep the partition, run ALTER TABLE ${table} DETACH PARTITION ${partition}${row.detaching === true ? ' FINALIZE' : ''}${otherwise}`,
+			withheldAuthority: 'destructive containment authority',
 		};
 	}
 	return undefined;

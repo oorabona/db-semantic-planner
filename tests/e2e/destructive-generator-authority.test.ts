@@ -567,6 +567,9 @@ async function executeDrop(input: {
 	accepts?: readonly string[];
 	/** The schema module; a schema without any object by default. */
 	source?: string;
+	replace?: readonly string[];
+	/** Receives the refusal that the command prints. */
+	onRefusal?: (refusal: unknown) => void;
 }) {
 	const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
 	await writeFile(
@@ -582,6 +585,7 @@ async function executeDrop(input: {
 			schemaFile: path,
 			schema: input.schema,
 			yes: true,
+			...(input.replace ? { replace: input.replace } : {}),
 		},
 		async () => true,
 		(runId, options) =>
@@ -606,6 +610,9 @@ async function executeDrop(input: {
 			`no-argument apply did not execute removal: ${applied.outcome}`,
 			{ cause: applied },
 		);
+	input.onRefusal?.(
+		(applied.result as { readonly refusal?: unknown } | undefined)?.refusal,
+	);
 	return applied.result &&
 		typeof applied.result === 'object' &&
 		'result' in applied.result
@@ -844,6 +851,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		const unnamed = (result: unknown, schema: string) =>
 			JSON.parse(JSON.stringify(result).replaceAll(schema, '$S'));
 		const notRemoved = 'this plan does not remove';
+		const notRemovedFirst = 'this plan does not remove first';
 		const removeToo = '; otherwise remove it from the schema too';
 		const notManaged = 'dbsp does not manage';
 		const dropYourself = '; otherwise drop it yourself';
@@ -858,6 +866,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			ddl: readonly string[];
 			managed: readonly (readonly [string, string, string?])[];
 			source: string;
+			replace?: readonly string[];
 		}) {
 			const { schema, database: databaseId } = await fixture();
 			const pool = await getTestPool();
@@ -877,15 +886,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					`SELECT count(*)::int AS plans FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE}`,
 				);
 			const before = await plans();
+			let refusal: unknown;
 			const result = await executeDrop({
 				schema,
 				database: databaseId,
 				name: '',
 				accepts: ['accept'],
 				source: input.source,
+				...(input.replace ? { replace: input.replace } : {}),
+				onRefusal: (value) => {
+					refusal = value;
+				},
 			}).catch((error: unknown) => error);
 			return {
 				result,
+				refusal,
 				rows,
 				schema,
 				persisted: JSON.stringify(await plans()) !== JSON.stringify(before),
@@ -919,15 +934,17 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 			{
 				name: 'a parent, its partition and the partition of that one, all managed, go',
-				ddl: twoLevels,
+				ddl: twoLevels.map((sql) =>
+					sql.replaceAll('.middle', '.a_middle').replaceAll('.leaf', '.z_leaf'),
+				),
 				managed: [
 					['table', 'parent'],
-					['table', 'middle'],
-					['table', 'leaf'],
+					['table', 'a_middle'],
+					['table', 'z_leaf'],
 				] as const,
 				tables: [],
 				outcome: { outcome: 'completed' },
-				read: "SELECT to_regclass('$S.parent') AS parent, to_regclass('$S.middle') AS middle, to_regclass('$S.leaf') AS leaf",
+				read: "SELECT to_regclass('$S.parent') AS parent, to_regclass('$S.a_middle') AS middle, to_regclass('$S.z_leaf') AS leaf",
 				left: [{ parent: null, middle: null, leaf: null }],
 			},
 			{
@@ -1031,12 +1048,17 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 			{
 				name: 'nothing goes when one partition of the plan is not managed',
-				ddl: ['CREATE TABLE $S.a_first (id integer)', ...nullable],
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL)',
+					'CREATE INDEX kept_idx ON $S.kept (id)',
+					...nullable,
+				],
 				managed: [
-					['table', 'a_first'],
+					['table', 'kept'],
+					['index', 'kept_idx', 'kept'],
 					['table', 'parent'],
 				] as const,
-				tables: [],
+				tables: [table('kept')],
 				outcome: keepsPartition(
 					'parent',
 					'leaf',
@@ -1044,8 +1066,25 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					'parent',
 					dropYourself,
 				),
-				read: "SELECT id, to_regclass('$S.a_first') IS NOT NULL AS first FROM $S.leaf",
-				left: [{ id: 1, first: true }],
+				read: "SELECT id, to_regclass('$S.kept_idx') IS NOT NULL AS index FROM $S.leaf",
+				left: [{ id: 1, index: true }],
+			},
+			{
+				name: 'a managed partition of a parent that is not managed stays',
+				ddl: nullable,
+				managed: [['table', 'leaf']] as const,
+				tables: [],
+				outcome: {
+					outcome: 'destructive-authority-refused',
+					detail:
+						'table "$S"."parent" cannot be removed: dbsp does not manage it',
+					refusal: {
+						withheldAuthority: 'destructive ownership authority',
+						address: expect.objectContaining({ kind: 'table', name: 'parent' }),
+					},
+				},
+				read: 'SELECT id FROM $S.parent',
+				left: [{ id: 1 }],
 			},
 			{
 				name: 'a partition of a partition stays',
@@ -1078,7 +1117,8 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 
 		it('keeps a partition that is in another schema', async () => {
 			const pool = await getTestPool();
-			const archive = `archive_${randomUUID().replaceAll('-', '')}`;
+			const suffix = randomUUID().replaceAll('-', '');
+			const archive = `"archive""${suffix}"`;
 			try {
 				const { result, schema } = await run({
 					ddl: [
@@ -1097,11 +1137,34 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					(await pool.query(`SELECT id FROM ${archive}.leaf`)).rows,
 				).toEqual([{ id: 6 }]);
 				expect(unnamed(result, schema)).toEqual(
-					keepsPartition('parent', 'leaf', notRemoved, 'parent', '', archive),
+					keepsPartition(
+						'parent',
+						'leaf',
+						notRemoved,
+						'parent',
+						'',
+						`archive""${suffix}`,
+					),
 				);
 			} finally {
 				await pool.query(`DROP SCHEMA IF EXISTS ${archive} CASCADE`);
 			}
+		});
+
+		it('keeps a partition that the plan replaces after its parent', async () => {
+			const { result, rows, schema } = await run({
+				ddl: nullable,
+				managed: [
+					['table', 'parent'],
+					['table', 'leaf'],
+				],
+				source: source([table('leaf', {}, { replace: true })]),
+				replace: ['leaf'],
+			});
+			expect(await rows('SELECT id FROM $S.parent')).toEqual([{ id: 1 }]);
+			expect(unnamed(result, schema)).toEqual(
+				keepsPartition('parent', 'leaf', notRemovedFirst, 'parent', ''),
+			);
 		});
 
 		it('keeps a partition whose concurrent detach did not finish', async () => {
@@ -1148,35 +1211,60 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			);
 		});
 
-		it('keeps a partition that is attached while the plan runs', async () => {
-			const pool = await getTestPool();
-			const trigger = `attach_${randomUUID().replaceAll('-', '')}`;
-			try {
-				const { result, rows, schema } = await run({
-					ddl: [
-						'CREATE TABLE $S.a_first (id integer)',
-						nullable[0]!,
-						`CREATE FUNCTION $S.attach() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+		it.each([
+			{
+				leaf: 'new',
+				ddl: [],
+				managed: [],
+				reason: notRemoved,
+				advice: removeToo,
+			},
+			{
+				leaf: 'planned',
+				ddl: [
+					'CREATE TABLE $S.z_leaf (id integer)',
+					'INSERT INTO $S.z_leaf VALUES (1)',
+				],
+				managed: [['table', 'z_leaf']] as const,
+				reason: notRemovedFirst,
+				advice: '',
+			},
+		])(
+			'keeps a $leaf partition that is attached while the plan runs',
+			async ({ ddl, managed, reason, advice }) => {
+				const pool = await getTestPool();
+				const trigger = `attach_${randomUUID().replaceAll('-', '')}`;
+				try {
+					const { result, refusal, rows, schema } = await run({
+						ddl: [
+							...ddl,
+							'CREATE TABLE $S.a_first (id integer)',
+							nullable[0]!,
+							`CREATE FUNCTION $S.attach() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
 						  IF EXISTS (SELECT FROM pg_event_trigger_dropped_objects() WHERE object_name = 'a_first' AND format('%I', schema_name) = trim('$S', '"')) THEN
-						    CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5);
-						    INSERT INTO $S.parent VALUES (1);
+						    ${
+									ddl.length === 0
+										? 'CREATE TABLE $S.z_leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5); INSERT INTO $S.parent VALUES (1);'
+										: 'ALTER TABLE $S.parent ATTACH PARTITION $S.z_leaf FOR VALUES FROM (0) TO (5);'
+								}
 						  END IF; END $f$`,
-						`CREATE EVENT TRIGGER ${trigger} ON sql_drop EXECUTE FUNCTION $S.attach()`,
-					],
-					managed: [
-						['table', 'a_first'],
-						['table', 'parent'],
-					],
-					source: source([]),
-				});
-				expect(await rows('SELECT id FROM $S.leaf')).toEqual([{ id: 1 }]);
-				expect(unnamed(result, schema)).toEqual(
-					keepsPartition('parent', 'leaf', notRemoved, 'parent', removeToo),
-				);
-			} finally {
-				await pool.query(`DROP EVENT TRIGGER IF EXISTS ${trigger}`);
-			}
-		});
+							`CREATE EVENT TRIGGER ${trigger} ON sql_drop EXECUTE FUNCTION $S.attach()`,
+						],
+						managed: [['table', 'a_first'], ['table', 'parent'], ...managed],
+						source: source([]),
+					});
+					expect(await rows('SELECT id FROM $S.z_leaf')).toEqual([{ id: 1 }]);
+					expect(unnamed(result, schema)).toEqual(
+						keepsPartition('parent', 'z_leaf', reason, 'parent', advice),
+					);
+					expect(refusal).toMatchObject({
+						address: { kind: 'table', schema, name: 'parent' },
+					});
+				} finally {
+					await pool.query(`DROP EVENT TRIGGER IF EXISTS ${trigger}`);
+				}
+			},
+		);
 
 		it('removes an unused enum before a sequence takes its name', async () => {
 			const { result, rows } = await run({
