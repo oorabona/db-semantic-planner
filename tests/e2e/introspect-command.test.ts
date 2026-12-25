@@ -5818,6 +5818,82 @@ void dbSchema.tables.parents.child;
 			).toEqual(said.map(() => ['warning', 'key_option_mismatch']));
 		});
 
+		it('restores a removed key with its options (#2171)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.nulls (ref integer, code integer, note text, CONSTRAINT n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note, ref) DEFERRABLE);
+				CREATE TABLE $S.keyed (ref integer, area integer, extra integer, CONSTRAINT k_id PRIMARY KEY (ref, area) INCLUDE (extra) DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE $S.replaced (ref integer CONSTRAINT r_id PRIMARY KEY DEFERRABLE, code integer NOT NULL);
+				CREATE TABLE $S.ordinary (ref integer CONSTRAINT o_id PRIMARY KEY, code integer CONSTRAINT o_code UNIQUE);
+				CREATE TABLE $S.lost (ref integer CONSTRAINT l_id PRIMARY KEY, code integer, gone integer, CONSTRAINT l_code UNIQUE (code) INCLUDE (gone));
+				CREATE TABLE $S.keyless (ref integer, gone integer, CONSTRAINT kl_id PRIMARY KEY (ref) INCLUDE (gone));
+				CREATE TABLE $S.rooms (room int4range, held daterange, CONSTRAINT t_id PRIMARY KEY (room, held WITHOUT OVERLAPS))`);
+			const pool = await getTestPool();
+			const adapter = createPgAdapter(pool, { schemaName: source });
+			const nullable = { type: 'integer', nullable: true } as const;
+			const model = schema({
+				nulls: {
+					ref: nullable,
+					code: nullable,
+					note: { type: 'text', nullable: true },
+				},
+				keyed: { ref: 'integer', area: 'integer', extra: nullable },
+				replaced: {
+					ref: 'integer',
+					code: { type: 'integer', primaryKey: true },
+				},
+				ordinary: { ref: 'integer', code: nullable },
+				lost: { ref: { type: 'integer', primaryKey: true }, code: nullable },
+				keyless: { ref: 'integer' },
+				rooms: {
+					room: { type: 'string', dbType: 'int4range' },
+					held: { type: 'string', dbType: 'daterange' },
+				},
+			}).model;
+			const keys = async () =>
+				(
+					await pool.query<{ key: string }>(
+						`SELECT conname || ' ' || pg_get_constraintdef(oid) AS key FROM pg_constraint
+						 WHERE connamespace = $1::regnamespace AND contype IN ('p', 'u') ORDER BY conname`,
+						[`"${source}"`],
+					)
+				).rows.map(({ key }) => key);
+			const before = await keys();
+			const diff = await comparePgDatabaseSchema(
+				adapter,
+				createPgPhysicalModel({ mode: 'logical', model, schema: source }),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			const options = { includeDestructive: true };
+			const down = generateDownSQL(diff, options);
+			expect(down.filter((line) => line.startsWith('--')).sort()).toEqual([
+				'-- WARNING: Cannot reverse alter_column_unique "lost"."l_code" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_column "keyless"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "lost"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_primary_key "keyless"."kl_id" -- this migration also removes "gone"',
+			]);
+			for (const statement of generateMigrationSQL(diff, options))
+				await pool.query(statement);
+			expect(await keys()).toEqual([
+				'l_id PRIMARY KEY (ref)',
+				'pk_replaced PRIMARY KEY (code)',
+			]);
+			for (const statement of down) await pool.query(statement);
+			expect(await keys()).toEqual(
+				before.filter((key) => !/^(l_code|kl_id) /.test(key)),
+			);
+			expect(before).toEqual([
+				'k_id PRIMARY KEY (ref, area) INCLUDE (extra) DEFERRABLE INITIALLY DEFERRED',
+				'kl_id PRIMARY KEY (ref) INCLUDE (gone)',
+				'l_code UNIQUE (code) INCLUDE (gone)',
+				'l_id PRIMARY KEY (ref)',
+				'n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note, ref) DEFERRABLE',
+				'o_code UNIQUE (code)',
+				'o_id PRIMARY KEY (ref)',
+				'r_id PRIMARY KEY (ref) DEFERRABLE',
+				't_id PRIMARY KEY (room, held WITHOUT OVERLAPS)',
+			]);
+		});
+
 		it('writes no dbType for a type that the DDL gives without it', async () => {
 			const source = await database(
 				'CREATE TABLE $S.notes (id integer PRIMARY KEY, body text NOT NULL, ref uuid NOT NULL, data jsonb NOT NULL)',

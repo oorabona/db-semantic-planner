@@ -36,6 +36,7 @@ import {
 	pgPrimaryKeyName,
 	pgUniqueConstraintName,
 } from '../physical-model/index.js';
+import type { PgObservedKeyOptions } from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import { sqlStringLiteral } from '../sql-string-literal.js';
 import {
@@ -1356,11 +1357,49 @@ function upAlterColumnDefault(
 	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def, schemaName)};`;
 }
 
+/** The definition of a key, with the options that a removed one had in the database. */
+function keyClause(
+	kind: 'PRIMARY KEY' | 'UNIQUE',
+	columns: readonly string[],
+	live?: PgObservedKeyOptions,
+): string {
+	const options = new Set(live?.options.split(', '));
+	const nulls = options.delete('NULLS NOT DISTINCT')
+		? ' NULLS NOT DISTINCT'
+		: '';
+	const overlaps = options.delete('WITHOUT OVERLAPS')
+		? ' WITHOUT OVERLAPS'
+		: '';
+	const include = options.delete('INCLUDE')
+		? ` INCLUDE (${(live?.include ?? []).map(quoteCatalogIdentifier).join(', ')})`
+		: '';
+	// What is left is the deferrability, which PostgreSQL reads last.
+	const rest = [...options].map((option) => ` ${option}`).join('');
+	return `${kind}${nulls} (${columns.map((column) => quoteIdent(column, 'alias')).join(', ')}${overlaps})${include}${rest}`;
+}
+
+function removedKeyOptions(
+	change: SchemaChange,
+): PgObservedKeyOptions | undefined {
+	return change.meta?.keyOptions as PgObservedKeyOptions | undefined;
+}
+
+/** A key cannot be added back once the migration also removes a column of its INCLUDE. */
+function irreversibleKey(change: SchemaChange): DownChangeSQL | undefined {
+	const lost = change.meta?.droppedColumns;
+	if (!Array.isArray(lost)) return undefined;
+	return {
+		sql: `-- WARNING: Cannot reverse ${change.kind} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(removedKeyOptions(change)?.name)}" -- this migration also removes ${lost.map((column) => `"${sanitizeCommentText(String(column))}"`).join(', ')}`,
+		destructive: true,
+	};
+}
+
 function addColumnUniqueSQL(
 	table: string,
 	column: string,
 	schemaName?: string,
 	constraintName?: string,
+	live?: PgObservedKeyOptions,
 ): string {
 	const name = requiredName(
 		constraintName,
@@ -1369,7 +1408,7 @@ function addColumnUniqueSQL(
 	);
 	validateIdentifier(name, 'alias');
 	const quotedConstraintName = quoteIdent(name, 'alias');
-	return `ALTER TABLE ${qualifyTable(table, schemaName)} ADD CONSTRAINT ${quotedConstraintName} UNIQUE (${quoteIdent(column, 'alias')});`;
+	return `ALTER TABLE ${qualifyTable(table, schemaName)} ADD CONSTRAINT ${quotedConstraintName} ${keyClause('UNIQUE', [column], live)};`;
 }
 
 function dropColumnUniqueSQL(
@@ -1980,6 +2019,8 @@ function changeToDownSQL(
 					destructive: true,
 				};
 			}
+			const irreversible = irreversibleKey(change);
+			if (irreversible) return irreversible;
 			const constraintName = change.meta?.constraintName as string | undefined;
 			return {
 				sql: unique
@@ -1994,6 +2035,7 @@ function changeToDownSQL(
 							change.column,
 							schemaName,
 							constraintName,
+							removedKeyOptions(change),
 						),
 				destructive: unique === true,
 			};
@@ -2010,9 +2052,10 @@ function changeToDownSQL(
 		case 'drop_primary_key': {
 			const columns = change.meta?.columns as readonly string[] | undefined;
 			if (Array.isArray(columns) && columns.length > 0) {
-				const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
+				const irreversible = irreversibleKey(change);
+				if (irreversible) return irreversible;
 				return {
-					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)} PRIMARY KEY (${pkCols});`,
+					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)} ${keyClause('PRIMARY KEY', columns, removedKeyOptions(change))};`,
 					// Allowlisted: re-adds the dropped primary-key constraint from metadata.
 					destructive: false,
 				};

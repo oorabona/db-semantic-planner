@@ -944,7 +944,10 @@ export function compareSchemata(
 	];
 	const annotatedChanges = annotateLookupDependentColumnRemovals(
 		annotateReferencedKeyRemovals(
-			annotateUniqueConstraintRemovals(classifiedChanges),
+			annotateKeyOptionRemovals(
+				annotateUniqueConstraintRemovals(classifiedChanges),
+				liveKeyOptions,
+			),
 			db,
 			options?.schema,
 			copiesOf,
@@ -1248,6 +1251,45 @@ function annotateUniqueConstraintRemovals(
 		return name !== undefined && released.has(name)
 			? { ...change, destructive: true }
 			: change;
+	});
+}
+
+/** The options that a removed key has in the database, without which the DOWN would add another key. */
+function annotateKeyOptionRemovals(
+	changes: readonly SchemaChange[],
+	liveKeyOptions: ReadonlyMap<string, readonly PgObservedKeyOptions[]>,
+): readonly SchemaChange[] {
+	if (liveKeyOptions.size === 0) return changes;
+	const isDropped = (table: string, column: string) =>
+		changes.some(
+			(change) =>
+				change.kind === 'drop_column' &&
+				change.table === table &&
+				change.column === column,
+		);
+	return changes.map((change) => {
+		const removesUnique =
+			change.kind === 'alter_column_unique' && change.meta?.unique === false;
+		if (!removesUnique && change.kind !== 'drop_primary_key') return change;
+		const keyOptions = liveKeyOptions
+			.get(change.table)
+			?.find(
+				(key) =>
+					key.column === (removesUnique ? change.column : undefined) &&
+					(!removesUnique || key.name === change.meta?.constraintName),
+			);
+		if (keyOptions === undefined) return change;
+		const lost = keyOptions.include.filter((column) =>
+			isDropped(change.table, column),
+		);
+		return {
+			...change,
+			meta: {
+				...change.meta,
+				keyOptions,
+				...(lost.length > 0 && { droppedColumns: lost }),
+			},
+		};
 	});
 }
 
