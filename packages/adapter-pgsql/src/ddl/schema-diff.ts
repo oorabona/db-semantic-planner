@@ -273,6 +273,11 @@ export interface CompareSchemataOptions {
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 	readonly retiredLookupAuthorship?: ReadonlySet<string>;
 	readonly managedIndexNames?: ReadonlySet<string>;
+	/**
+	 * Address keys of the live indexes that PostgreSQL showed to have the
+	 * definition of the declared index of the same name, whatever its spelling.
+	 */
+	readonly provenIndexNames?: ReadonlySet<string>;
 	/** Internal compatibility metadata; public physical-model comparison owns schema. */
 	readonly schema?: string;
 	/**
@@ -801,6 +806,15 @@ export function compareSchemata(
 			options?.managedIndexNames,
 			logicalSources.get(name),
 			options?.retiredLookupAuthorship,
+			// The proof holds for the columns as they are, not for changed ones.
+			changes.some(
+				(change) =>
+					change.table === name &&
+					(change.kind === 'alter_column_type' ||
+						change.kind === 'alter_column_collation'),
+			)
+				? undefined
+				: options?.provenIndexNames,
 		);
 		if (supportsCheckConstraints) {
 			compareCheckConstraints(schemaTable, dbTable, changes);
@@ -2914,6 +2928,7 @@ function compareIndexes(
 	managed: ReadonlySet<string> | undefined,
 	logical: TableIR | undefined,
 	retiredLookupAuthorship: ReadonlySet<string> | undefined,
+	proven: ReadonlySet<string> | undefined,
 ): void {
 	const retained = new Set(
 		automatic.filter((item) => item.retained).map((item) => item.index.name),
@@ -2955,11 +2970,13 @@ function compareIndexes(
 	);
 	const exactMatches = new Map<IndexIR, IndexIR>();
 	for (const index of schema.indexes) {
-		const live = liveByName.get(indexReplacementKey(schema.name, index));
+		const name = indexReplacementKey(schema.name, index);
+		const live = liveByName.get(name);
 		if (
 			live &&
 			!live.matched &&
-			indexComparisonKey(index) === indexComparisonKey(live.index)
+			(indexComparisonKey(index) === indexComparisonKey(live.index) ||
+				proven?.has(pgIndexAddressKey(schema.name, name)))
 		) {
 			live.matched = true;
 			exactMatches.set(index, live.index);
