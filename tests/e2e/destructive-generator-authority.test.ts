@@ -2194,6 +2194,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 					refusal: {
 						withheldAuthority: 'destructive declaration authority',
 						address: expect.objectContaining({ kind: 'table', name: 'parent' }),
+						state: 'managed',
 					},
 				},
 				steps: [

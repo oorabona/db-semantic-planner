@@ -162,6 +162,8 @@ type DestructiveRefusal = {
 	readonly withheldAuthority: string;
 	/** The object that the refusal names, when it names one. */
 	readonly address?: LedgerAddress;
+	/** What the ledger records of that object, when the refusal read it. */
+	readonly state?: 'managed' | 'unknown';
 };
 
 export type GeneratorExecutionResult = (
@@ -1585,13 +1587,19 @@ async function executeGeneratorPlanSteps(
 			.filter((selector): selector is string => selector !== undefined);
 		if (replacementSelectors.length > 0 && !input.replaces?.length) {
 			const address = replacementSteps[0]?.address;
+			// The refusal stands whether or not the ledger can be read.
+			const isManaged =
+				address !== undefined &&
+				(await managed(input.pool, address).catch(() => false));
 			return {
 				outcome: 'destructive-authority-refused',
 				detail:
 					'replacement requires a named --replace selector from the reviewed plan',
 				refusal: {
 					withheldAuthority: 'destructive declaration authority',
-					...(address === undefined ? {} : { address }),
+					...(address === undefined
+						? {}
+						: { address, state: isManaged ? 'managed' : 'unknown' }),
 				},
 			};
 		}

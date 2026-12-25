@@ -1588,6 +1588,10 @@ async function runApplyInternal(
 									? 'destructive ledger lineage authority'
 									: undefined))
 						: undefined;
+				const recordedState =
+					execution.outcome === 'destructive-authority-refused'
+						? execution.refusal?.state
+						: undefined;
 				const preAppendRefusal =
 					defaultRefusal === undefined || withheldAuthority === undefined
 						? defaultRefusal
@@ -1599,7 +1603,9 @@ async function runApplyInternal(
 									// Neither refusal rests on a recorded management of the object.
 									...(withheldAuthority === 'destructive ownership authority' ||
 									withheldAuthority === 'destructive declaration authority'
-										? { state: 'unknown' as const }
+										? {
+												state: recordedState ?? ('unknown' as const),
+											}
 										: {}),
 								},
 							};
