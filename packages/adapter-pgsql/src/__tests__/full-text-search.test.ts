@@ -522,6 +522,7 @@ describe('the left operand of @@@ (#1084)', () => {
 			);
 			expect(
 				fromJoin()
+					// @ts-expect-error a column of a joined table is written with its qualifier
 					.columns(['id', op('@@@', exprRef('title'), param('x')).as('m')])
 					.dump().sql,
 			).toBe(
@@ -540,7 +541,10 @@ describe('the left operand of @@@ (#1084)', () => {
 			for (const name of ['users.*', 'users'])
 				expect(() =>
 					twice()
-						.columns(['id', op('@@@', exprRef(name), param('x')).as('m')])
+						.columns([
+							'id',
+							op('@@@', exprRef(name as never), param('x')).as('m'),
+						])
 						.dump(),
 				).toThrow("Qualifier 'users' is ambiguous between 'u', 'v'.");
 			expect(
@@ -682,7 +686,7 @@ describe('the left operand of @@@ (#1084)', () => {
 					n
 						.select('posts')
 						.where(eq('authorId', outerRef('id')))
-						.columns([op('@@@', exprRef(operand), param('x')).as('m')])
+						.columns([op('@@@', exprRef(operand as never), param('x')).as('m')])
 						.limit(1)
 						.asExpr('m'),
 				])

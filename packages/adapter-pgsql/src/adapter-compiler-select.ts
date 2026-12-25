@@ -197,6 +197,7 @@ function batchValuesBinding(
 	return relationBinding({
 		qualifier: queryLocal(alias),
 		kind: 'batch-values',
+		reads: batch.alias,
 		outputs: new Map(
 			columns.map((column, index) => {
 				const declaration =
@@ -452,8 +453,10 @@ function compileJoinIntents(
 			// Compile the ON condition.
 			// We use a minimal param state with paramIndex already advanced past bvParams
 			// so that any ON condition params (rare for batch joins) get correct indices.
-			// The ON params start at bvParams.length + 1 (1-indexed).
+			// The ON params start at bvParams.length + 1 (1-indexed), after the
+			// arrays: `$N` names the same value here and in the parameter list.
 			const bvOnParamState = createCompilerState();
+			bvOnParamState.parameters.push(...bvParams);
 			bvOnParamState.paramIndex = bvParams.length;
 
 			const onNode = compileResolvedCondition(
@@ -465,10 +468,7 @@ function compileJoinIntents(
 			// Combine bv unnest params + any ON condition params into batchValuesParams.
 			// compileJoinDecision appends these together and offsets the batch range
 			// and ON placeholders by the number of parameters already in the query.
-			const allBvParams: unknown[] = [
-				...bvParams,
-				...bvOnParamState.parameters,
-			];
+			const allBvParams: unknown[] = bvOnParamState.parameters;
 
 			results.push({
 				type: 'join',

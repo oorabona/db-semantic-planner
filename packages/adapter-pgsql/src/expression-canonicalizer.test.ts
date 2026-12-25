@@ -84,9 +84,7 @@ describe('owned CHECK rendering', () => {
 		const executeRaw = vi.fn(async (sql: string) => {
 			if (sql.includes("current_setting('search_path')"))
 				return [{ search_path: 'app, public' }];
-			if (sql.includes('SELECT pg_catalog.to_regclass'))
-				return [{ exists: true }];
-			if (sql.includes('FROM pg_catalog.pg_constraint c')) return [];
+			if (sql.includes('JOIN pg_catalog.pg_constraint c')) return [];
 			return [];
 		});
 		const scope = {
@@ -120,11 +118,10 @@ describe('owned CHECK rendering', () => {
 		const executeRaw = vi.fn(async (sql: string, parameters?: unknown[]) => {
 			if (sql.includes("current_setting('search_path')"))
 				return [{ search_path: 'app, public' }];
-			if (sql.includes('SELECT pg_catalog.to_regclass'))
-				return [{ exists: true }];
-			if (sql.includes('FROM pg_catalog.pg_constraint c'))
+			if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 				return [
 					{
+						place: '0',
 						name: 'present_check',
 						expression: 'CHECK ((state > 0))',
 						validated: true,
@@ -177,21 +174,22 @@ describe('owned CHECK rendering', () => {
 					return [{ definition: readBack.shift() }];
 				if (sql.includes("current_setting('search_path')"))
 					return [{ search_path: 'app, public' }];
-				if (sql.includes('SELECT pg_catalog.to_regclass'))
-					return [{ exists: true }];
-				if (sql.includes('FROM pg_catalog.pg_constraint c'))
+				if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 					return [
 						{
+							place: '0',
 							name: 'healthy_check',
 							expression: 'CHECK ((state > 0))',
 							validated: true,
 						},
 						{
+							place: '0',
 							name: 'not_valid_check',
 							expression: 'CHECK ((state > 0)) NOT VALID',
 							validated: false,
 						},
 						{
+							place: '0',
 							name: 'different_check',
 							expression: 'CHECK ((state < 0))',
 							validated: true,
@@ -587,14 +585,14 @@ describe('a text of several scratch statements', () => {
 	async function send(
 		commands: readonly string[],
 		how: (scratch: PgAdapter) => Promise<unknown>,
-	): Promise<void> {
+	): Promise<unknown> {
 		const client = new FakePgClient();
 		const query = client.query.bind(client);
 		client.query = (async (sql: string, parameters?: readonly unknown[]) =>
 			sql === text
 				? commands.map((command) => ({ ...fakeQueryResult([]), command }))
 				: query(sql, parameters)) as typeof client.query;
-		await adapterForPool(new FakePgPool(client)).withScratchScope((scratch) =>
+		return adapterForPool(new FakePgPool(client)).withScratchScope((scratch) =>
 			how(scratch as unknown as PgAdapter),
 		);
 	}
@@ -604,7 +602,7 @@ describe('a text of several scratch statements', () => {
 
 	it('is accepted from the comparison only', async () => {
 		const created = ['CREATE', 'CREATE'];
-		await expect(send(created, grouped)).resolves.toBeUndefined();
+		await expect(send(created, grouped)).resolves.toBe(2);
 		await expect(
 			send(created, (scratch) => scratch.executeRaw(text)),
 		).rejects.toThrow('multi-command raw call');

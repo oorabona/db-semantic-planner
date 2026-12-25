@@ -18,3 +18,26 @@ export function escapeDiagnosticText(value: string): string {
 		}
 	});
 }
+
+/** What a query reads columns from, under the name its declaration gives it. */
+export type ColumnSource = {
+	readonly kind: 'table' | 'cte' | 'batch';
+	readonly name: string;
+};
+
+/** The one sentence for a column name that its source does not have. */
+export function unknownColumnMessage(
+	source: ColumnSource,
+	column: string,
+): string {
+	const name = escapeDiagnosticText(source.name);
+	const missing = escapeDiagnosticText(column);
+	switch (source.kind) {
+		case 'table':
+			return `Table '${name}' has no column '${missing}'.`;
+		case 'cte':
+			return `CTE '${name}' does not project column '${missing}'.`;
+		case 'batch':
+			return `Batch '${name}' has no column '${missing}'.`;
+	}
+}

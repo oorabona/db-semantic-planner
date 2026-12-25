@@ -1032,6 +1032,8 @@ function optimizeInToExists(
 
 		case 'and': {
 			const andWhere = where as WhereAndIntent;
+			// A `oneRow` condition reaches the resolver as written, which checks it.
+			if (andWhere.oneRow) return where;
 			const optimized = andWhere.conditions.map((c) =>
 				optimizeInToExists(c, sourceTable, model, classifySource, negated),
 			);
@@ -2449,7 +2451,9 @@ export function normalizeRecursiveIncludeOptions(
 				? relation?.recursive.direction === 'up'
 					? 'ancestors'
 					: 'descendants'
-				: relation?.type === 'belongsTo' || relation?.type === 'hasOne'
+				: relation?.type === 'belongsTo' ||
+						// The inverse of a UNIQUE column has a sourceKey, and goes down.
+						(relation?.type === 'hasOne' && relation.sourceKey === undefined)
 					? 'ancestors'
 					: 'descendants'),
 		maxDepth: options?.maxDepth ?? relation?.recursive?.maxDepth ?? 100,

@@ -26,6 +26,7 @@ import {
 	isExpressionCanonicalizationInfrastructureUnavailableError,
 	PlannedSchemaStagingError,
 } from '../expression-canonicalizer.js';
+import { groupsAreOff } from '../expression-groups.js';
 import { isEngineCanonicalIndex } from '../expression-provenance.js';
 import type {
 	IntrospectedModelIR,
@@ -47,6 +48,7 @@ import {
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
 import { observedPgConstraints } from '../physical-model/observed-constraints.js';
+import { assertModelTarget } from '../schema-binding.js';
 import {
 	declaredSequenceNamesFromInventory,
 	LegacySequenceNameError,
@@ -832,7 +834,7 @@ async function comparePgDatabaseSchemaGrouped(
 			(model) => {
 				live = model;
 			},
-			groupExpressions && !expressionGroupsAreOff(),
+			groupExpressions && !groupsAreOff(),
 		);
 	} catch (error) {
 		// No diff carries the misplaced extensions now, so the error lists them:
@@ -858,6 +860,7 @@ async function compareLiveSchema(
 ): Promise<SchemaDiff> {
 	if (typeof options?.schema !== 'string' || options.schema.length === 0)
 		throw new PgPhysicalModelInputError('schema');
+	assertModelTarget(desired, options.schema);
 	const physicalDesired =
 		options?.physicalIndexModel ??
 		(options?.dbCasing === undefined
@@ -1253,11 +1256,6 @@ function assertStrictIndexPredicateCanonicalization(
 			),
 		);
 	}
-}
-
-/** For dbsp's own tests, which compare both ways of asking PostgreSQL. */
-function expressionGroupsAreOff(): boolean {
-	return process.env.DBSP_TEST_WITHOUT_GROUPS === '1';
 }
 
 async function canonicalizeLiveExpressions(
@@ -1723,6 +1721,7 @@ function hasEmittedPredicateBearingCreateIndex(
 				change.kind !== 'alter_foreign_key' &&
 				change.kind !== 'add_foreign_key' &&
 				!needsDataMigration(change) &&
+				change.kind !== 'policy_roles_undeclared' &&
 				change.meta?.protectedIndexRemoval !== true &&
 				change.meta?.unsafePartitionIndexCreation !== true &&
 				change.meta?.lookupDependentColumnRemoval === undefined &&

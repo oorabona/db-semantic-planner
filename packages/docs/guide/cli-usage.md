@@ -73,7 +73,17 @@ one and none has its name.
 
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
-temporal one, which it leaves out with a warning.
+temporal one, which it leaves out with a warning. It also writes the exact type of the
+columns, the CHECK constraints, the enums and the sequences that no column owns. A
+warning names each of them that
+[the schema does not declare](/guide/schema#names-in-an-introspected-schema).
+Read the warnings before `apply`: some say that a comparison with the file proposes to
+remove an object that is left out.
+
+You can create the tables in another PostgreSQL schema from this file, with their enums and
+sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a
+function of it. The file lists them in `boundTo`, and the commands refuse another schema until
+[you have handled each one](/guide/schema#names-in-an-introspected-schema).
 
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and
@@ -95,6 +105,17 @@ and one that is the replica identity of its table. `verify` reports it as inform
 write the schema with `dbsp introspect`, or add the constraints you want to keep to
 `uniqueConstraints`.
 
+PostgreSQL removes the partitions of a table with it. `apply` refuses, before it changes any
+table, a plan that removes a table with partitions when dbsp does not manage it, or when the plan
+does not remove each of its partitions first, or dbsp does not manage one of them. The refusal
+names the table with partitions when dbsp does not manage it; otherwise it names the partition and
+gives the statement that detaches it. The text output doubles each backslash of a name; copy the statement from the
+`--json` output then. To keep the partition, detach it, keep it in the schema file if it is in the
+same PostgreSQL schema, without `replace: true`, then run `apply` again.
+`apply` reads the partitions again just before it removes the table: when it finds a new one, it
+stops there, and the changes already made stay. Do not attach partitions while `apply` runs: one
+that is attached after that last read goes with the table.
+
 By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
 gives `user_name` back. Some database names do not come back: `"userName"` also
 becomes `user_name`, `"Accounts"` becomes `accounts`, and `account_i_d` becomes
@@ -110,6 +131,7 @@ Both take another one, built from all the columns, the table or the constraint n
 when you export again after adding a foreign key, a name can disappear from the file, but
 it does not move to another foreign key. In the rare case where no name is left, `introspect`
 writes no file and lists the names that it tried.
+[`getSchemaFromDb()`](/guide/schema#names-in-an-introspected-schema) gives the same names.
 
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
@@ -179,6 +201,27 @@ exploration and validation tools.
 Commands that support JSON emit one JSON document to stdout. Human diagnostics
 escape control and terminal-control sequences in database-controlled names;
 SQL text, credentials, and declarations are not logged by default.
+
+In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant, such as
+`2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
+infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
+column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
+
+When columns of a result have the same name, the CSV and table reports write each of them, in the
+order of the query, if the result has rows. The JSON report and the assertions `db.value.equals` and
+`db.output` read a value by its name, and get the last one. Give each column its own name with `AS`
+to read them all.
+
+## `.dump` and `.load` do not copy a table
+
+In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of a
+CSV file. Use `pg_dump` or `COPY` to copy a table: `.dump` then `.load` can lose, change or refuse
+
+- a date, a `bytea`, an interval, a point or an array;
+- a large number inside a JSON value;
+- a `NULL`, which comes back as an empty text, or stops `.load` in a column of another type;
+- a text that holds an apostrophe;
+- a `NULL` or blank row, in a table of one column.
 
 ## Published internal adapter export
 

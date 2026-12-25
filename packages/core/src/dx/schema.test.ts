@@ -8,15 +8,17 @@ import { REF_BRAND } from '@dbsp/types';
 
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { avg, sum } from './aggregates.js';
-import { inArray, like } from './filters.js';
+import type { IntervalValue } from './db-type-read-type.js';
+import { eq, inArray, like } from './filters.js';
 import { createOrm } from './orm.js';
 import type {
 	InferDB,
-	InferredRangeValue,
+	InferDBInput,
 	JsonValue,
 	RefOptions,
 	SchemaConstraints,
 	SchemaDefinition,
+	SchemaExtras,
 	SchemaTableOptions,
 } from './schema.js';
 import {
@@ -617,6 +619,264 @@ describe('bigint js schema validation', () => {
 		>().toEqualTypeOf<number>();
 		// @ts-expect-error A decimal reference remains numeric in SQL despite its string read mode.
 		like(refOrm.tables.pointers.amountId, '1%');
+	});
+
+	it('infers a row from the dbType of its columns (#1921, #1922)', () => {
+		const optional: { type: 'string'; dbType?: 'int8' } = { type: 'string' };
+		const either = { type: 'boolean', dbType: 'int8' } as {
+			type: 'boolean';
+			dbType: 'int8' | 'mood';
+		};
+		const db = schema({
+			samples: {
+				int8: { type: 'integer', dbType: 'INT8' },
+				real: { type: 'string', dbType: 'real' },
+				bool: { type: 'string', dbType: 'bool', nullable: true },
+				stamp: { type: 'string', dbType: 'timestamp(3) with time zone' },
+				bytes: { type: 'string', dbType: 'bytea' },
+				json: { type: 'string', dbType: 'jsonb' },
+				span: { type: 'string', dbType: 'interval day to second(3)' },
+				point: { type: 'string', dbType: 'point' },
+				circle: { type: 'string', dbType: 'circle' },
+				dates: { type: 'string', dbType: 'date[]' },
+				points: { type: 'string', dbType: 'point[]' },
+				ranges: { type: 'integer', dbType: 'pg_catalog.numrange[]' },
+				names: { type: 'string', dbType: 'character varying(20)[]' },
+				grid: { type: 'boolean', dbType: 'int4[][]' },
+				mood: { type: 'boolean', dbType: 'mood' },
+				ownInt8: { type: 'boolean', dbType: 'app.int8' },
+				optional,
+				either,
+				days: 'int8range',
+				hours: 'tstzrange',
+				small: { type: 'bigint', dbType: 'int4' },
+				flags: { type: 'string', dbType: 'bool[]' },
+				chars: { type: 'integer', dbType: 'char[]' },
+				bytesOfOne: { type: 'integer', dbType: 'pg_catalog.char[]' },
+				moods: { type: 'integer', dbType: 'mood[]' },
+				widened: { type: 'string', dbType: 'int8' as string },
+			},
+			keys: { id: { type: 'integer', dbType: 'int8', primaryKey: true } },
+			links: { key: ref('keys') },
+		} as const);
+		type Expected = {
+			int8: bigint;
+			real: number;
+			bool: boolean | null;
+			stamp: Date;
+			bytes: Uint8Array;
+			json: JsonValue;
+			span: IntervalValue;
+			point: { readonly x: number; readonly y: number };
+			circle: {
+				readonly x: number;
+				readonly y: number;
+				readonly radius: number;
+			};
+			dates: (Date | null)[];
+			points: ({ readonly x: number; readonly y: number } | null)[];
+			ranges: (string | null)[];
+			names: (string | null)[];
+			grid: boolean;
+			mood: boolean;
+			ownInt8: boolean;
+			optional: string | bigint;
+			either: boolean | bigint;
+			days: string;
+			hours: string;
+			small: number;
+			flags: (boolean | null)[];
+			chars: (string | null)[];
+			bytesOfOne: number;
+			moods: number;
+			widened: string;
+		};
+		const orm = createOrm({ adapter: createMockAdapter(), schema: db });
+		type Row = Awaited<ReturnType<typeof read>>[number];
+		const read = () => orm.select('samples').all();
+		type Tables = typeof db.tables.samples;
+		expectTypeOf<{
+			[K in keyof Expected]: Row[K];
+		}>().toEqualTypeOf<Expected>();
+		expectTypeOf<{
+			[K in keyof Expected]: Tables[K]['_type'];
+		}>().toEqualTypeOf<Expected>();
+		const readLinks = () => orm.select('links').all();
+		expectTypeOf<
+			Awaited<ReturnType<typeof readLinks>>[number]['key']
+		>().toEqualTypeOf<number | string>();
+		expectTypeOf<
+			ReturnType<IntervalValue['toPostgres']>
+		>().toEqualTypeOf<string>();
+		expectTypeOf<IntervalValue['days']>().toEqualTypeOf<number | undefined>();
+	});
+
+	it('types a ref() like its own column, not by the dbType of the key', () => {
+		const db = schema({
+			big: { id: { type: 'integer', dbType: 'int8', primaryKey: true } },
+			exact: { id: { type: 'integer', dbType: 'numeric', primaryKey: true } },
+			small: { id: { type: 'bigint', dbType: 'int4', primaryKey: true } },
+			links: { big: ref('big'), exact: ref('exact'), small: ref('small') },
+		} as const);
+		const { links } = db.tables;
+		expectTypeOf(links.big._type).toEqualTypeOf<number | string>();
+		expectTypeOf(links.exact._type).toEqualTypeOf<number | string>();
+		expectTypeOf(links.small._type).toEqualTypeOf<bigint>();
+		expect(
+			db.model
+				.getTable('links')
+				?.columns.map(({ name, type, originalDbType }) => [
+					name,
+					type,
+					originalDbType,
+				]),
+		).toEqual([
+			['big', 'integer', undefined],
+			['exact', 'integer', undefined],
+			['small', 'bigint', undefined],
+		]);
+	});
+
+	it('compares a column with the bytes, dates and arrays that it reads', () => {
+		const maybe = { type: 'integer', dbType: 'int4[]', nullable: false } as {
+			type: 'integer';
+			dbType: 'int4[]';
+			nullable: boolean;
+		};
+		const db = schema({
+			samples: {
+				prices: { type: 'decimal', dbType: 'numeric[]' },
+				exactBytes: { type: 'decimal', dbType: 'bytea' },
+				bytes: { type: 'string', dbType: 'bytea', nullable: true },
+				range: 'int4range',
+				ranges: { type: 'text', dbType: 'numrange[]' },
+				dates: { type: 'string', dbType: 'date[]' },
+				maybe,
+			},
+		} as const);
+		const orm = createOrm({ adapter: createMockAdapter(), schema: db });
+		const prices = ['1.20', null];
+		const bytes = new Uint8Array([1]);
+		const dates = [new Date(0), null];
+
+		const { samples } = db.tables;
+		eq(samples.prices, prices);
+		// @ts-expect-error PostgreSQL has no array of numeric[]
+		inArray(samples.prices, [prices]);
+		eq(samples.exactBytes, bytes);
+		eq(samples.bytes, bytes);
+		inArray(samples.bytes, [bytes]);
+		eq(samples.range, '[1,3)');
+		eq(samples.ranges, ['[1,3)']);
+		eq(samples.dates, dates);
+		eq(samples.maybe, [1]);
+		// @ts-expect-error a number is not bytes
+		eq(samples.bytes, 1);
+
+		const columns = orm.tables.samples;
+		eq(columns.prices, prices);
+		// @ts-expect-error PostgreSQL has no array of numeric[]
+		inArray(columns.prices, [prices]);
+		eq(columns.exactBytes, bytes);
+		eq(columns.bytes, bytes);
+		inArray(columns.bytes, [bytes]);
+		eq(columns.range, '[1,3)');
+		eq(columns.ranges, ['[1,3)']);
+		eq(columns.dates, dates);
+		eq(columns.maybe, [1]);
+		// @ts-expect-error a number is not bytes
+		eq(columns.bytes, 1);
+
+		orm.select('samples').where({ prices });
+		orm.select('samples').where({ bytes });
+		// @ts-expect-error a number is not bytes
+		orm.select('samples').where({ bytes: 1 });
+		expect(eq(columns.prices, prices)).toMatchObject({
+			field: 'samples.prices',
+			value: prices,
+		});
+	});
+
+	it('refuses the JSON arrays, points and circles read from a column declared string', () => {
+		const db = schema({
+			samples: {
+				id: 'integer',
+				json: { type: 'string', dbType: 'jsonb' },
+				jsons: { type: 'string', dbType: 'jsonb[]' },
+				point: { type: 'string', dbType: 'point' },
+				points: { type: 'string', dbType: 'point[]' },
+				circle: { type: 'string', dbType: 'circle' },
+				span: { type: 'string', dbType: 'interval' },
+				document: 'jsonb',
+			},
+		} as const);
+		const orm = createOrm({ adapter: createMockAdapter(), schema: db });
+		type Input = Parameters<
+			ReturnType<typeof orm.insert<'samples'>>['values']
+		>[0];
+		const span = { days: 1, toPostgres: () => '1 day' };
+		const accepted: Input = {
+			id: 1,
+			json: '[]',
+			jsons: '{}',
+			point: '(1,2)',
+			points: '{"(1,2)"}',
+			circle: '<(1,2),3>',
+			span,
+			document: [],
+		};
+		expect(accepted.document).toEqual([]);
+		// @ts-expect-error the driver would write [] as {}
+		orm.insert('samples').values({ ...accepted, json: [] });
+		// @ts-expect-error the driver would write a nested array
+		orm.insert('samples').values({ ...accepted, jsons: [[1, 2]] });
+		// @ts-expect-error PostgreSQL does not read a point from this object
+		orm.insert('samples').values({ ...accepted, point: { x: 1, y: 2 } });
+		// @ts-expect-error nor from the elements of an array
+		orm.insert('samples').values({ ...accepted, points: [{ x: 1, y: 2 }] });
+		const circle = { x: 1, y: 2, radius: 3 };
+		// @ts-expect-error nor a circle
+		orm.insert('samples').values({ ...accepted, circle });
+		// @ts-expect-error the driver would send [] as {}
+		orm.select('samples').where({ json: [] });
+
+		const { samples } = db.tables;
+		eq(samples.json, '[]');
+		eq(samples.document, []);
+		eq(samples.span, span);
+		eq(samples.span, '1 day');
+		inArray(samples.document, [[], { a: 1 }]);
+		// @ts-expect-error the driver would send [] as {}
+		eq(samples.json, []);
+		// @ts-expect-error the same in a list
+		inArray(samples.json, [[]]);
+		// @ts-expect-error PostgreSQL does not read a point from this object
+		eq(samples.point, { x: 1, y: 2 });
+		// @ts-expect-error nor from the elements of an array
+		eq(samples.points, [{ x: 1, y: 2 }]);
+		// @ts-expect-error nor a circle
+		inArray(samples.circle, [circle]);
+		// @ts-expect-error the driver would send a nested array
+		eq(samples.jsons, [[1, 2]]);
+
+		const columns = orm.tables.samples;
+		eq(columns.json, '[]');
+		eq(columns.document, []);
+		eq(columns.span, span);
+		eq(columns.span, '1 day');
+		inArray(columns.document, [[], { a: 1 }]);
+		// @ts-expect-error the driver would send [] as {}
+		eq(columns.json, []);
+		// @ts-expect-error the same in a list
+		inArray(columns.json, [[]]);
+		// @ts-expect-error PostgreSQL does not read a point from this object
+		eq(columns.point, { x: 1, y: 2 });
+		// @ts-expect-error nor from the elements of an array
+		eq(columns.points, [{ x: 1, y: 2 }]);
+		// @ts-expect-error nor a circle
+		inArray(columns.circle, [circle]);
+		// @ts-expect-error the driver would send a nested array
+		eq(columns.jsons, [[1, 2]]);
 	});
 
 	it('rejects decimal bigint mode and floating-storage read modes (#351)', () => {
@@ -2350,19 +2610,11 @@ describe('Type Inference (ARCH-006)', () => {
 			expectTypeOf<TestRow['jsonCol']>().toEqualTypeOf<JsonValue>();
 			expectTypeOf<TestRow['jsonbCol']>().toEqualTypeOf<JsonValue>();
 
-			// PostgreSQL range types → InferredRangeValue<T>
-			expectTypeOf<TestRow['dateRangeCol']>().toEqualTypeOf<
-				InferredRangeValue<Date>
-			>();
-			expectTypeOf<TestRow['tsRangeCol']>().toEqualTypeOf<
-				InferredRangeValue<Date>
-			>();
-			expectTypeOf<TestRow['int4RangeCol']>().toEqualTypeOf<
-				InferredRangeValue<number>
-			>();
-			expectTypeOf<TestRow['numRangeCol']>().toEqualTypeOf<
-				InferredRangeValue<number>
-			>();
+			// PostgreSQL range types → their text
+			expectTypeOf<TestRow['dateRangeCol']>().toEqualTypeOf<string>();
+			expectTypeOf<TestRow['tsRangeCol']>().toEqualTypeOf<string>();
+			expectTypeOf<TestRow['int4RangeCol']>().toEqualTypeOf<string>();
+			expectTypeOf<TestRow['numRangeCol']>().toEqualTypeOf<string>();
 
 			// Runtime assertion
 			const orm = createOrm({
@@ -3777,5 +4029,380 @@ describe('declared extensions', () => {
 
 	it('gives a model without the list for an empty declaration', () => {
 		expect(withExtensions([]).model.extensions).toBeUndefined();
+	});
+});
+
+describe('ref() with the default and the type of the database', () => {
+	const target = { id: 'integer', code: 'string' } as const;
+
+	it('gives them to the column, as a plain column does', () => {
+		const { model } = schema({
+			targets: target,
+			sources: {
+				plain: { type: 'integer', dbType: 'smallint', default: 0 },
+				targetId: ref('targets', {
+					as: 'target',
+					type: 'integer',
+					dbType: ' smallint ',
+					default: 0,
+				}),
+				inferredId: ref('targets', { as: 'inferred', dbType: 'smallint' }),
+				bareId: ref('targets', { as: 'bare' }),
+			},
+		});
+		expect(model.getTable('sources')?.columns).toEqual([
+			{
+				name: 'plain',
+				type: 'integer',
+				nullable: false,
+				originalDbType: 'smallint',
+				default: 0,
+			},
+			{
+				name: 'targetId',
+				type: 'integer',
+				nullable: false,
+				originalDbType: 'smallint',
+				default: 0,
+			},
+			{
+				name: 'inferredId',
+				type: 'integer',
+				nullable: false,
+				originalDbType: 'smallint',
+			},
+			{ name: 'bareId', type: 'integer', nullable: false },
+		]);
+	});
+
+	it('refuses the combinations that a plain column refuses', () => {
+		expect(() =>
+			schema({
+				targets: target,
+				sources: {
+					targetId: ref('targets', {
+						type: 'integer',
+						autoIncrement: true,
+						default: 1,
+					}),
+				},
+			}),
+		).toThrow(
+			'Column "sources.targetId" cannot combine autoIncrement with an authored default',
+		);
+		expect(() =>
+			schema({
+				targets: target,
+				sources: {
+					targetId: ref('targets', {
+						type: 'decimal',
+						dbType: 'real',
+						js: 'number',
+					}),
+				},
+			}),
+		).toThrow('`js` read type is unavailable for floating storage');
+	});
+
+	it('refuses them on a table-level key and names the option', () => {
+		const withKey = (options: RefOptions) =>
+			schema(
+				{ targets: target, sources: { targetId: 'integer' } },
+				{
+					sources: {
+						foreignKeys: [
+							ref('targets', { columns: ['targetId'], ...options }),
+						],
+					},
+				},
+			);
+		expect(() => withKey({})).not.toThrow();
+		expect(() => withKey({ default: 0 })).toThrow(
+			"Table-level foreignKeys cannot use 'default'; declare it on the column instead.",
+		);
+		expect(() => withKey({ dbType: 'smallint' })).toThrow(
+			"Table-level foreignKeys cannot use 'dbType'; declare it on the column instead.",
+		);
+		expect(() => withKey({ dbType: { enum: 'mood' } })).toThrow(
+			"Table-level foreignKeys cannot use 'dbType'; declare it on the column instead.",
+		);
+	});
+
+	it('uses an enum and a sequence of the schema, on a column and on a ref()', () => {
+		const declare = (name: string) =>
+			schema(
+				{
+					targets: { id: { type: 'string', primaryKey: true } },
+					sources: {
+						one: { type: 'string', dbType: { enum: name } },
+						many: { type: 'string', dbType: { enum: name, array: true } },
+						num: { type: 'bigint', default: { sequence: 'badgeNo' } },
+						key: ref('targets', {
+							dbType: { enum: name },
+							default: { sequence: 'badgeNo' },
+						}),
+					},
+				},
+				undefined,
+				undefined,
+				{ enums: { [name]: ['a'] }, sequences: { badgeNo: {} } },
+			).model.getTable('sources')?.columns;
+		const own = (originalDbType: string) => ({
+			type: 'string',
+			nullable: false,
+			originalDbType,
+			originalDbTypeSchemaScope: 'target',
+		});
+		const number = { default: { sequence: 'badgeNo' } };
+		expect(declare('my "mood"')).toEqual([
+			{ name: 'one', ...own('"my ""mood"""') },
+			{ name: 'many', ...own('"my ""mood"""[]') },
+			{ name: 'num', type: 'bigint', nullable: false, ...number },
+			{ name: 'key', ...own('"my ""mood"""'), ...number },
+		]);
+	});
+
+	it.each(['column', 'ref()'])(
+		'refuses an enum or a sequence that nothing declares: %s',
+		(place) => {
+			const declare = (options: RefOptions, extras?: SchemaExtras) =>
+				schema(
+					{
+						targets: target,
+						sources: {
+							own:
+								place === 'column'
+									? { type: 'integer' as const, ...options }
+									: ref('targets', { type: 'integer', ...options }),
+						},
+					} as never,
+					undefined,
+					undefined,
+					extras,
+				);
+			const others = { enums: { other: ['a'] }, sequences: { other: {} } };
+			for (const extras of [undefined, others]) {
+				for (const name of ['mood', 'toString'])
+					expect(() => declare({ dbType: { enum: name } }, extras)).toThrow(
+						`Column "sources.own" uses enum "${name}", which enums of the fourth argument of schema() does not declare`,
+					);
+				expect(() =>
+					declare({ default: { sequence: 'badge' } }, extras),
+				).toThrow(
+					'Column "sources.own" uses sequence "badge", which sequences of the fourth argument of schema() does not declare',
+				);
+			}
+			expect(() =>
+				declare(
+					{ dbType: { enum: 'other' }, default: { sequence: 'other' } },
+					others,
+				),
+			).not.toThrow();
+		},
+	);
+
+	it('types reads and writes from dbType, and is unchanged without it', () => {
+		const db = schema({
+			targets: { id: 'integer', amount: 'decimal' },
+			sources: {
+				plain: { type: 'decimal', dbType: 'real' },
+				key: ref('targets', { as: 'a', type: 'decimal', dbType: 'real' }),
+				inferred: ref('targets', { as: 'b', dbType: 'real' }),
+				exact: ref('targets', { as: 'c', type: 'decimal' }),
+			},
+		});
+		type Row = InferDB<typeof db.definition>['sources'];
+		type Input = InferDBInput<typeof db.definition>['sources'];
+		expectTypeOf<Row['plain']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['key']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['inferred']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['exact']>().toEqualTypeOf<string>();
+		expectTypeOf<Input['plain']>().toEqualTypeOf<number>();
+		expectTypeOf<Input['key']>().toEqualTypeOf<number>();
+		expectTypeOf<Input['inferred']>().toEqualTypeOf<number>();
+		expectTypeOf<Input['exact']>().toEqualTypeOf<string | number>();
+	});
+
+	it('accepts the writes of every dbType chosen at run time', () => {
+		const chosen = Date.now() > 0;
+		const dbType: 'smallint' | undefined = chosen ? 'smallint' : undefined;
+		const db = schema({
+			targets: { id: 'integer' },
+			sources: {
+				without: ref('targets', { as: 'a' }),
+				options: ref(
+					'targets',
+					chosen ? { as: 'b', dbType: 'smallint' } : { as: 'b' },
+				),
+				value: ref('targets', { as: 'c', ...(dbType && { dbType }) }),
+				always: ref('targets', { as: 'd', dbType: 'smallint' }),
+			},
+		});
+		type Input = InferDBInput<typeof db.definition>['sources'];
+		expectTypeOf<Input['without']>().toEqualTypeOf<string | number>();
+		expectTypeOf<Input['options']>().toEqualTypeOf<string | number>();
+		expectTypeOf<Input['value']>().toEqualTypeOf<string | number>();
+		expectTypeOf<Input['always']>().toEqualTypeOf<number>();
+	});
+
+	it('types a ref with a dbType as a plain column of the same type', () => {
+		const either = (Date.now() > 0 ? 'decimal' : 'boolean') as
+			| 'decimal'
+			| 'boolean';
+		const db = schema({
+			codes: { id: { type: 'string', dbType: 'varchar(10)' } },
+			flags: { id: 'boolean' },
+			pairs: {
+				code: { type: 'string', dbType: 'varchar(10)' },
+				codeRef: ref('codes', { as: 'a', dbType: 'varchar(10)' }),
+				mood: { type: 'string', dbType: 'hr.mood' },
+				moodRef: ref('codes', { as: 'b', dbType: 'hr.mood' }),
+				either: { type: either, dbType: 'app.my_domain' },
+				eitherRef: ref('codes', {
+					as: 'c',
+					type: either,
+					dbType: 'app.my_domain',
+				}),
+				two: {
+					type: 'integer',
+					dbType: 'int2' as 'int2' | 'int8',
+				},
+				twoRef: ref('codes', {
+					as: 'd',
+					type: 'integer',
+					dbType: 'int2' as 'int2' | 'int8',
+				}),
+				json: { type: 'jsonb', dbType: 'app.document' },
+				jsonRef: ref('codes', {
+					as: 'e',
+					type: 'jsonb',
+					dbType: 'app.document',
+				}),
+			},
+		});
+		type Row = InferDB<typeof db.definition>['pairs'];
+		type Input = InferDBInput<typeof db.definition>['pairs'];
+		expectTypeOf<Row['codeRef']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['codeRef']>().toEqualTypeOf<Row['code']>();
+		expectTypeOf<Row['moodRef']>().toEqualTypeOf<Row['mood']>();
+		expectTypeOf<Row['eitherRef']>().toEqualTypeOf<Row['either']>();
+		expectTypeOf<Row['twoRef']>().toEqualTypeOf<Row['two']>();
+		expectTypeOf<Row['jsonRef']>().toEqualTypeOf<Row['json']>();
+		expectTypeOf<Input['codeRef']>().toEqualTypeOf<Input['code']>();
+		expectTypeOf<Input['moodRef']>().toEqualTypeOf<Input['mood']>();
+		expectTypeOf<Input['eitherRef']>().toEqualTypeOf<Input['either']>();
+		expectTypeOf<Input['twoRef']>().toEqualTypeOf<Input['two']>();
+	});
+
+	it('adds the values of a dbType that an option may give', () => {
+		const chosen = Date.now() > 0;
+		const dbType: 'int8' | undefined = chosen ? 'int8' : undefined;
+		const db = schema({
+			targets: { id: 'integer' },
+			sources: {
+				without: ref('targets', { as: 'a', type: 'integer' }),
+				options: ref(
+					'targets',
+					chosen
+						? { as: 'b', type: 'integer', dbType: 'int8' }
+						: { as: 'b', type: 'integer' },
+				),
+				value: ref('targets', {
+					as: 'c',
+					type: 'integer',
+					...(dbType && { dbType }),
+				}),
+			},
+		});
+		type Row = InferDB<typeof db.definition>['sources'];
+		type Input = InferDBInput<typeof db.definition>['sources'];
+		expectTypeOf<Row['without']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['options']>().toEqualTypeOf<number | bigint>();
+		expectTypeOf<Row['value']>().toEqualTypeOf<number | bigint>();
+		expectTypeOf<Input['without']>().toEqualTypeOf<number>();
+		expectTypeOf<Input['options']>().toEqualTypeOf<number | bigint>();
+		expectTypeOf<Input['value']>().toEqualTypeOf<number | bigint>();
+		const { sources } = db.tables;
+		// @ts-expect-error an integer is not compared with a bigint
+		eq(sources.without, 1n);
+		eq(sources.options, 1n);
+		eq(sources.value, 1n);
+	});
+
+	it('compares with the values of every dbType chosen at run time', () => {
+		const db = schema({
+			flags: { id: 'boolean' },
+			entries: {
+				without: ref('flags', { as: 'a' }),
+				chosen: ref(
+					'flags',
+					Date.now() > 0 ? { as: 'b', dbType: 'boolean' } : { as: 'b' },
+				),
+				always: ref('flags', { as: 'c', dbType: 'boolean' }),
+			},
+		});
+		const { entries } = db.tables;
+		eq(entries.without, 'true');
+		eq(entries.chosen, 'true');
+		eq(entries.chosen, true);
+		eq(entries.always, true);
+		// @ts-expect-error a plain boolean column takes no text either
+		eq(entries.always, 'true');
+		type Row = InferDB<typeof db.definition>['entries'];
+		expectTypeOf<Row['chosen']>().toEqualTypeOf<boolean>();
+	});
+
+	it('reads and writes such a ref through the ORM', async () => {
+		const db = schema({
+			targets: { id: 'integer' },
+			sources: {
+				id: 'integer',
+				rate: ref('targets', { as: 'a', type: 'decimal', dbType: 'real' }),
+			},
+		});
+		const orm = createOrm({ adapter: createMockAdapter(), schema: db });
+		const rows = () => orm.select('sources').columns(['rate']).all();
+		expectTypeOf<
+			Awaited<ReturnType<typeof rows>>[number]['rate']
+		>().toEqualTypeOf<number>();
+		orm.insert('sources').values({ id: 1, rate: 1.5 });
+		// @ts-expect-error a real is written as a number
+		orm.insert('sources').values({ id: 1, rate: '1.5' });
+	});
+});
+
+describe('schema() with enums', () => {
+	const withEnums = (enums: unknown) =>
+		schema({ posts: { id: 'integer' } }, undefined, undefined, {
+			enums: enums as Record<string, readonly string[]>,
+		});
+
+	it('gives them to the model, with names and order as written', () => {
+		expect([
+			...(withEnums({
+				user_mood: ['sad', 'ok', 'happy'],
+				'Work Mood': ['b', 'a', ''],
+			}).model.enums ?? []),
+		]).toEqual([
+			['user_mood', { name: 'user_mood', values: ['sad', 'ok', 'happy'] }],
+			['Work Mood', { name: 'Work Mood', values: ['b', 'a', ''] }],
+		]);
+		expect(schema({ posts: { id: 'integer' } }).model.enums).toBeUndefined();
+	});
+
+	it('refuses what is not an enum', () => {
+		expect(() => withEnums({ '': ['a'] })).toThrow('enums has an empty name');
+		expect(() => withEnums({ mood: [] })).toThrow(
+			'enums["mood"] must be a list of one or more labels',
+		);
+		expect(() => withEnums({ mood: 'sad' })).toThrow(
+			'enums["mood"] must be a list of one or more labels',
+		);
+		expect(() => withEnums({ mood: ['a', 1] })).toThrow(
+			'enums["mood"] has a label that is not text: 1',
+		);
+		expect(() => withEnums({ mood: ['a', 'b', 'a'] })).toThrow(
+			'enums["mood"] has the label "a" twice',
+		);
 	});
 });

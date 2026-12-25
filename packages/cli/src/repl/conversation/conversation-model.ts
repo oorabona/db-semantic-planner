@@ -27,8 +27,21 @@ function withDisplayedRows(event: EngineEvent): EngineEvent {
 	) {
 		return event;
 	}
-	const rows = event.result.rows.slice(0, MAX_DISPLAYED_ROWS);
-	return { ...event, result: { ...event.result, rows } };
+	const { rows, texts, repeated } = event.result;
+	return {
+		...event,
+		result: {
+			...event.result,
+			rows: rows.slice(0, MAX_DISPLAYED_ROWS),
+			...(texts && { texts: texts.slice(0, MAX_DISPLAYED_ROWS) }),
+			...(repeated && {
+				repeated: {
+					rows: repeated.rows.slice(0, MAX_DISPLAYED_ROWS),
+					texts: repeated.texts.slice(0, MAX_DISPLAYED_ROWS),
+				},
+			}),
+		},
+	};
 }
 
 export class ConversationManager {

@@ -88,6 +88,7 @@ import {
 	compiledQueryFromProjection,
 	requiresUnnamedCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
+import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import {
 	type ConnectionAvailability,
 	cursorSlotsOf,
@@ -104,8 +105,12 @@ import {
 	NQL_BINDING_PRODUCER,
 	NQL_BINDING_SUBMITTED_SQL,
 	type NqlBindingProducer,
+	type PredicateScope,
+	predicateFieldPath,
+	predicateScopes,
 	recordCursorCells,
 	resolveDeclaredRelationPath,
+	unknownColumnMessage,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type {
@@ -198,6 +203,7 @@ import {
 import {
 	dbTypeCastTarget,
 	fixedWidthArrayCastTarget,
+	isDeclaredEnumType,
 	renderColumnDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -599,6 +605,7 @@ function materializeExecutedResultRow(
 	}
 }
 
+import { pgSchemaTranslationAnswers } from './schema-translation.js';
 import {
 	compileSetOperationEnvelope as compileSetOperationEnvelopeImpl,
 	type SetOperationLeafCompiler,
@@ -857,7 +864,7 @@ type StatementExecutionOptions = {
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
 	/** Set only for dbsp's own grouped scratch text: several results are expected. */
-	readonly severalCommands?: boolean;
+	readonly severalCommands?: (ran: number) => void;
 	readonly positional?: boolean;
 	/** Ask for text results whatever the binary setting of the client. */
 	readonly textResults?: true;
@@ -2380,15 +2387,19 @@ function* legacyPredicateSources(
 	where: WhereIntent | undefined,
 	source: string,
 	model: ModelIR,
+	scopes: readonly PredicateScope[] = [{ table: source }],
 ): Iterable<string> {
 	if (where === undefined) return;
-	const relationPath = (segments: readonly string[]) =>
-		resolveDeclaredRelationPath(model, source, segments);
-	if ('field' in where && where.field.includes('.')) {
-		const segments = where.field.split('.');
-		if (segments[0] === source) segments.shift();
-		if (segments.length > 1) {
-			const path = relationPath(segments.slice(0, -1));
+	const relationPath = (segments: readonly string[], from = source) =>
+		resolveDeclaredRelationPath(model, from, segments);
+	if ('field' in where) {
+		const { table, relations } = predicateFieldPath(
+			where,
+			scopes,
+			(table, name) => relationPath([name], table).ok,
+		);
+		if (relations.length > 0) {
+			const path = relationPath(relations, table);
 			if (path.ok) for (const hop of path.hops) yield hop.toTable;
 		}
 	}
@@ -2396,16 +2407,17 @@ function* legacyPredicateSources(
 		case 'and':
 		case 'or':
 			for (const condition of where.conditions)
-				yield* legacyPredicateSources(condition, source, model);
+				yield* legacyPredicateSources(condition, source, model, scopes);
 			break;
 		case 'not':
-			yield* legacyPredicateSources(where.condition, source, model);
+			yield* legacyPredicateSources(where.condition, source, model, scopes);
 			break;
 		case 'in':
 		case 'existsSubquery':
 		case 'notExistsSubquery':
 		case 'subquery':
-			if (where.subquery) yield* legacyReadSources(where.subquery, model);
+			if (where.subquery)
+				yield* legacyReadSources(where.subquery, model, scopes);
 			break;
 		case 'comparison':
 		case 'expression': {
@@ -2413,9 +2425,10 @@ function* legacyPredicateSources(
 				issuedValueMark(where.value, EXPRESSION_BRAND) === true
 					? (where.value as { intent: ExpressionIntent }).intent
 					: undefined;
-			if (emitted) yield* legacyExpressionSources(emitted, source, model);
+			if (emitted)
+				yield* legacyExpressionSources(emitted, source, model, scopes);
 			if (where.kind === 'expression')
-				yield* legacyExpressionSources(where.expr, source, model);
+				yield* legacyExpressionSources(where.expr, source, model, scopes);
 			break;
 		}
 		case 'relationFilter':
@@ -2425,7 +2438,12 @@ function* legacyPredicateSources(
 			if (trusted !== undefined) {
 				for (const hop of trusted.hops) yield hop.target;
 				yield trusted.targetTable;
-				yield* legacyPredicateSources(where.where, trusted.targetTable, model);
+				yield* legacyPredicateSources(
+					where.where,
+					trusted.targetTable,
+					model,
+					predicateScopes(where, trusted.targetTable, scopes),
+				);
 				break;
 			}
 			const segments =
@@ -2435,7 +2453,12 @@ function* legacyPredicateSources(
 			const path = relationPath(segments);
 			if (path.ok) {
 				for (const hop of path.hops) yield hop.toTable;
-				yield* legacyPredicateSources(where.where, path.targetTable, model);
+				yield* legacyPredicateSources(
+					where.where,
+					path.targetTable,
+					model,
+					predicateScopes(where, path.targetTable, scopes),
+				);
 			}
 			break;
 		}
@@ -2446,51 +2469,54 @@ function* legacyExpressionSources(
 	expression: ExpressionIntent,
 	source: string,
 	model: ModelIR,
+	scopes: readonly PredicateScope[],
 ): Iterable<string> {
 	switch (expression.kind) {
 		case 'subquery':
-			yield* legacyReadSources(expression.query, model);
+			yield* legacyReadSources(expression.query, model, scopes);
 			return;
 		case 'customFn':
 			for (const argument of expression.args)
-				yield* legacyExpressionSources(argument, source, model);
-			yield* legacyPredicateSources(expression.filter, source, model);
+				yield* legacyExpressionSources(argument, source, model, scopes);
+			yield* legacyPredicateSources(expression.filter, source, model, scopes);
 			return;
 		case 'customOp':
-			yield* legacyExpressionSources(expression.left, source, model);
-			yield* legacyExpressionSources(expression.right, source, model);
+			yield* legacyExpressionSources(expression.left, source, model, scopes);
+			yield* legacyExpressionSources(expression.right, source, model, scopes);
 			return;
 		case 'cast':
-			yield* legacyExpressionSources(expression.expr, source, model);
+			yield* legacyExpressionSources(expression.expr, source, model, scopes);
 			return;
 		case 'unary':
-			yield* legacyExpressionSources(expression.operand, source, model);
+			yield* legacyExpressionSources(expression.operand, source, model, scopes);
 			return;
 		case 'namedArg':
-			yield* legacyExpressionSources(expression.value, source, model);
+			yield* legacyExpressionSources(expression.value, source, model, scopes);
 			return;
 		case 'array':
 			for (const element of expression.elements)
-				yield* legacyExpressionSources(element, source, model);
+				yield* legacyExpressionSources(element, source, model, scopes);
 			return;
 		case 'case':
 			for (const { condition, result } of expression.when) {
-				yield* legacyPredicateSources(condition, source, model);
-				yield* legacyExpressionSources(result, source, model);
+				yield* legacyPredicateSources(condition, source, model, scopes);
+				yield* legacyExpressionSources(result, source, model, scopes);
 			}
 			if (expression.else)
-				yield* legacyExpressionSources(expression.else, source, model);
+				yield* legacyExpressionSources(expression.else, source, model, scopes);
 	}
 }
 
 function* legacyReadSources(
 	query: QueryIntent,
 	model: ModelIR,
+	enclosing: readonly PredicateScope[] = [],
 ): Iterable<string> {
 	const source = query.from;
+	const scopes = [{ table: source }, ...enclosing];
 	yield source;
-	yield* legacyPredicateSources(query.where, source, model);
-	yield* legacyPredicateSources(query.having, source, model);
+	yield* legacyPredicateSources(query.where, source, model, scopes);
+	yield* legacyPredicateSources(query.having, source, model, scopes);
 	for (const join of query.joins ?? []) {
 		if (join.table !== undefined) yield join.table;
 		if (join.relation !== undefined) {
@@ -2501,11 +2527,11 @@ function* legacyReadSources(
 			);
 			if (path.ok) for (const hop of path.hops) yield hop.toTable;
 		}
-		yield* legacyPredicateSources(join.on, source, model);
+		yield* legacyPredicateSources(join.on, source, model, scopes);
 	}
 	if (query.select?.type === 'expressions') {
 		for (const expression of query.select.columns)
-			yield* legacyExpressionSources(expression, source, model);
+			yield* legacyExpressionSources(expression, source, model, scopes);
 	}
 }
 
@@ -3529,9 +3555,10 @@ function nqlArrayCaptureQuery(
 function declaredNativeArray(column: {
 	readonly originalDbType?: string;
 	readonly originalDbTypeSchema?: string;
+	readonly originalDbTypeSchemaScope?: 'target' | 'absolute';
 }): boolean {
 	const type = column.originalDbType?.trim();
-	if (type === undefined) return false;
+	if (type === undefined || isDeclaredEnumType(column)) return false;
 	return (
 		isKnownNativeArrayType(type) ||
 		(column.originalDbTypeSchema === 'pg_catalog' &&
@@ -5705,6 +5732,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/** PostgreSQL dialect capabilities for planner strategy selection */
 	get dialectCapabilities(): DialectCapabilities {
 		return POSTGRESQL_CAPABILITIES;
+	}
+
+	/** What a schema made from the introspected model asks of PostgreSQL. */
+	get schemaTranslation(): SchemaTranslationAnswers {
+		return pgSchemaTranslationAnswers;
 	}
 
 	/**
@@ -7911,9 +7943,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		);
 		if (rollbackOnlyScope)
 			registerPgGroupedTextSender(scoped, async (sql) => {
+				let commands = 0;
 				await scoped.executeQueryProtectingOpenTransaction(sql, undefined, {
-					severalCommands: true,
+					severalCommands: (ran) => {
+						commands = ran;
+					},
 				});
+				return commands;
 			});
 		return scoped;
 	}
@@ -9641,7 +9677,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					rawResult,
 					allowedScopeToken,
 				);
-				if (options.severalCommands !== true)
+				if (options.severalCommands !== undefined)
+					options.severalCommands(
+						Array.isArray(rawResult) ? rawResult.length : 1,
+					);
+				else
 					this.assertNoMultiCommandRawCall(
 						executor,
 						rawResult,
@@ -10266,7 +10306,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (column === '*') continue;
 			if (names.column(table, column) === undefined) {
 				throw new Error(
-					`Declared column '${table}.${column}' is missing from the physical inventory.`,
+					unknownColumnMessage({ kind: 'table', name: table }, column),
 				);
 			}
 		}
@@ -10302,7 +10342,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (column === '*') continue;
 			if (names.column(rootTable, column) === undefined) {
 				throw new Error(
-					`Declared column '${rootTable}.${column}' is missing from the physical inventory.`,
+					unknownColumnMessage({ kind: 'table', name: rootTable }, column),
 				);
 			}
 		}
@@ -10319,7 +10359,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (table !== rootTable) continue;
 			if (names.column(rootTable, column) === undefined) {
 				throw new Error(
-					`Declared column '${rootTable}.${column}' is missing from the physical inventory.`,
+					unknownColumnMessage({ kind: 'table', name: rootTable }, column),
 				);
 			}
 		}
@@ -10347,7 +10387,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const physical = names.column(table, column);
 		if (physical === undefined) {
 			throw new Error(
-				`Declared column "${table}.${column}" is missing from the physical inventory`,
+				unknownColumnMessage({ kind: 'table', name: table }, column),
 			);
 		}
 		return physical;

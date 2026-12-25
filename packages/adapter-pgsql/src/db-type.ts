@@ -853,6 +853,20 @@ export function stripDbTypeSchema(dbType: string): string {
 }
 
 /**
+ * Whether the type of a column is an enum that the schema declares, by its name
+ * alone: it is in the schema that the model is created in, whatever a type of
+ * PostgreSQL is named.
+ */
+export function isDeclaredEnumType(
+	col: Pick<ColumnIR, 'originalDbTypeSchema' | 'originalDbTypeSchemaScope'>,
+): boolean {
+	return (
+		col.originalDbTypeSchemaScope === 'target' &&
+		col.originalDbTypeSchema === undefined
+	);
+}
+
+/**
  * Render a column's PostgreSQL type at an emission site. Structural custom type
  * identity lives in `originalDbTypeSchema`/`originalDbTypeSchemaScope`; this
  * function qualifies every custom type whose schema is known, `public` included,
@@ -865,7 +879,9 @@ export function renderColumnDbType(
 	const originalDbType = col.originalDbType?.trim();
 	if (!originalDbType) return mapColumnTypeFallback(col.type);
 
-	const originalSchema = col.originalDbTypeSchema;
+	const originalSchema = isDeclaredEnumType(col)
+		? targetSchema
+		: col.originalDbTypeSchema;
 	// A defined non-pg_catalog schema means a CUSTOM type — qualify it even if its
 	// bare name collides with a built-in (a custom type literally named `text`).
 	if (
@@ -894,6 +910,7 @@ export function renderColumnDbType(
 export function columnDbTypeSchemaIdentity(col: ColumnIR): string | undefined {
 	const originalDbType = col.originalDbType?.trim();
 	if (!originalDbType) return undefined;
+	if (isDeclaredEnumType(col)) return 'target';
 
 	const originalSchema = col.originalDbTypeSchema;
 	// A defined non-pg_catalog schema is a CUSTOM type (even if its bare name
@@ -956,6 +973,29 @@ export function columnDbTypesDiffer(
 	return !dbTypesEqual(
 		stripDbTypeSchema(declared.originalDbType),
 		stripDbTypeSchema(live.originalDbType),
+	);
+}
+
+/**
+ * Whether a column declared without its database type is emitted with the
+ * built-in type the live column has: `json` is emitted as JSONB, for example.
+ */
+export function emitsLiveBuiltInType(
+	declared: ColumnIR,
+	live: ColumnIR,
+): boolean {
+	return (
+		!declared.originalDbType?.trim() &&
+		live.originalDbType !== undefined &&
+		live.originalDbType.trim() !== '' &&
+		// A rendered built-in must not match a custom type with the same bare
+		// spelling (for example tenant.int4). Introspection gives every built-in
+		// the `builtin` identity and custom types a target or absolute identity.
+		columnDbTypeSchemaIdentity(live) === 'builtin' &&
+		dbTypesEqual(
+			stripDbTypeSchema(renderColumnDbType(declared)),
+			stripDbTypeSchema(live.originalDbType),
+		)
 	);
 }
 
