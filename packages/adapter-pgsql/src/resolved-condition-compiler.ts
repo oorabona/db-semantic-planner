@@ -400,6 +400,12 @@ function columnType(
 			if (isKnownNativeArrayType(type)) return arrayAssignmentBaseType(type);
 		}
 	}
+	if (
+		source?.kind === 'expression' &&
+		source.declaredType !== undefined &&
+		isKnownNativeArrayType(source.declaredType)
+	)
+		return arrayAssignmentBaseType(source.declaredType);
 	const col = metadata(operand, ctx, state);
 	if (!col?.originalDbType) return undefined;
 	const type = renderColumnDbType(col, ctx.schema).trim();
