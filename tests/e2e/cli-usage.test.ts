@@ -245,9 +245,11 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 	}, 60_000);
 
 	describe('a transaction opened by a raw BEGIN (#2184)', () => {
-		async function open() {
-			const databaseUrl = process.env.DATABASE_URL;
-			if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		async function open(setting?: string) {
+			if (!process.env.DATABASE_URL)
+				throw new Error('DATABASE_URL is required for CLI E2E');
+			const databaseUrl = new URL(process.env.DATABASE_URL);
+			if (setting) databaseUrl.searchParams.set('query_timeout', setting);
 			const scope = testSchema();
 			schemas.push(scope);
 			await createSchema(scope);
@@ -261,12 +263,15 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			const engine = new ReplEngine({
 				schema: { definition: model, model: model.model } as never,
 				schemaPath: 'dbsp.schema.ts',
-				databaseUrl,
+				databaseUrl: databaseUrl.href,
 				initialExecMode: true,
 			});
 			const results: ExecutionResult[] = [];
+			const messages: string[] = [];
 			engine.on((event) => {
 				if (event.type === 'execution-result') results.push(event.result);
+				if (event.type === 'error' || event.type === 'info')
+					messages.push(event.message);
 			});
 			await engine.init();
 			return {
@@ -278,6 +283,12 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					await engine.submit(input);
 					expect(results).toHaveLength(before + 1);
 					return results[before] as ExecutionResult;
+				},
+				command: async (input: string) => {
+					const before = messages.length;
+					await engine.submit(input);
+					expect(messages).toHaveLength(before + 1);
+					return messages[before];
 				},
 				stored: async () =>
 					(await observer.query(`SELECT id FROM ${table}`)).rows,
@@ -319,10 +330,10 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				// The loss is seen before the first statement or by it. The second
 				// one is refused without being sent.
 				expect((await submit(insert)).error).toMatch(
-					/terminating connection due to administrator command\. The transaction is lost: use \.rollback to go on\.$/,
+					/terminating connection due to administrator command\. The transaction is lost: no statement runs before \.rollback\.$/,
 				);
 				expect((await submit(insert)).error).toBe(
-					'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command. The transaction is lost: use .rollback to go on.',
+					'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command. The transaction is lost: no statement runs before .rollback.',
 				);
 				expect(await stored()).toEqual([]);
 				await engine.submit('.rollback');
@@ -333,21 +344,60 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			}
 		});
 
-		it('closes while its first statement runs', async () => {
-			const { engine, table, submit, stored, observer } = await open();
-			const text = `BEGIN; INSERT INTO ${table} VALUES (1); SELECT pg_sleep(2)`;
-			const running = submit(`!${text}`);
-			await vi.waitFor(async () => {
-				const { rows } = await observer.query(
-					"SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query = $1",
-					[text],
-				);
-				expect(rows).toHaveLength(1);
-			});
-			await engine.destroy();
-			await running;
-			expect(await stored()).toEqual([]);
-		}, 10_000);
+		it.each([
+			['its first statement', []],
+			['a later statement', ['!BEGIN']],
+		])(
+			'closes while %s runs, and refuses the one that waits',
+			async (_, before) => {
+				const { engine, table, submit, stored, observer, insert } =
+					await open();
+				const lock = 2184;
+				let running: Promise<unknown> | undefined;
+				const holder = await observer.connect();
+				await holder.query('SELECT pg_advisory_lock($1)', [lock]);
+				try {
+					for (const text of before) await submit(text);
+					const text = `${before.length ? '' : 'BEGIN; '}INSERT INTO ${table} VALUES (2); SELECT pg_advisory_lock(${lock})`;
+					running = submit(`!${text}`).then(() => submit(insert));
+					await vi.waitFor(async () => {
+						const { rows } = await observer.query(
+							"SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query = $1",
+							[text],
+						);
+						expect(rows).toHaveLength(1);
+					});
+				} finally {
+					const closed = engine.destroy();
+					await holder.query('SELECT pg_advisory_unlock($1)', [lock]);
+					holder.release();
+					await closed;
+					await running;
+				}
+				expect(await stored()).toEqual([]);
+			},
+			10_000,
+		);
+
+		it('ends the transaction when .commit gets no answer in time', async () => {
+			const { engine, table, submit, command, stored, observer } =
+				await open('300');
+			const refusal = table.replace('employees', 'refusal');
+			try {
+				await observer.query(`
+					CREATE FUNCTION ${refusal}() RETURNS trigger LANGUAGE plpgsql AS
+						$$ BEGIN PERFORM pg_sleep(1); RAISE EXCEPTION 'refused'; END $$;
+					CREATE CONSTRAINT TRIGGER slow_refusal AFTER INSERT ON ${table}
+						DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${refusal}()`);
+				await submit('!BEGIN');
+				await submit(`!INSERT INTO ${table} VALUES (1)`);
+				expect(await command('.commit')).toMatch(/Query read timeout/);
+				expect(await command('.commit')).toMatch(/No active transaction/);
+				expect(await stored()).toEqual([]);
+			} finally {
+				await engine.destroy();
+			}
+		});
 	});
 
 	it('exports and reports every row of a table larger than the interactive display', async () => {

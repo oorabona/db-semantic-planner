@@ -144,8 +144,8 @@ export async function createDbConnection(
 	// The client of an open transaction, whether `.begin` or a raw BEGIN opened
 	// it. In the pool, a pause or a failed statement would close its connection,
 	// and the next write would be committed on another one. If the connection is
-	// lost, the client stays: every statement is refused until the user ends the
-	// transaction.
+	// lost once PostgreSQL has answered in the transaction, the client stays:
+	// every statement is refused until the user ends the transaction.
 	let txClient: pg.PoolClient | null = null;
 	let closing = false;
 
@@ -182,8 +182,9 @@ export async function createDbConnection(
 			throw new Error('No active transaction. Use .begin first.');
 		}
 		const client = txClient;
+		let failure: unknown;
 		try {
-			const result = await ask(client, () => client.query(sql));
+			const result = await queryPgCheckout(client, () => client.query(sql));
 			// PostgreSQL answers COMMIT with ROLLBACK when a statement has failed.
 			if (sql === 'COMMIT' && result.command === 'ROLLBACK') {
 				throw new Error(
@@ -191,13 +192,13 @@ export async function createDbConnection(
 				);
 			}
 		} catch (error) {
-			// PostgreSQL rolls a transaction back when its connection ends.
-			if (sql === 'COMMIT' || !lostPgCheckout(client)) throw error;
+			failure = error;
+			throw error;
 		} finally {
-			if (lostPgCheckout(client)) {
-				txClient = null;
-				releasePgCheckout(client);
-			} else settle(client, false);
+			// Whatever the answer, the transaction ends here. Without an answer,
+			// closing the connection ends it.
+			txClient = null;
+			releasePgCheckout(client, failure);
 		}
 	}
 
@@ -205,6 +206,9 @@ export async function createDbConnection(
 	async function send(
 		query: pg.QueryArrayConfig,
 	): Promise<pg.QueryArrayResult | pg.QueryArrayResult[]> {
+		// A statement that waits for the one in progress must not run after the
+		// rollback of close().
+		if (closing) throw new Error('The connection is closed');
 		const held = txClient !== null;
 		const client = txClient ?? (await connectPgCheckout(pool));
 		try {
@@ -216,7 +220,7 @@ export async function createDbConnection(
 			if (txClient === null || !lostPgCheckout(client)) throw error;
 			const reason = error instanceof Error ? error.message : String(error);
 			throw new Error(
-				`${reason}. The transaction is lost: use .rollback to go on.`,
+				`${reason}. The transaction is lost: no statement runs before .rollback.`,
 			);
 		}
 	}
