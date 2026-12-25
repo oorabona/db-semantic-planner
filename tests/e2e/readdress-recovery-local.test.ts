@@ -1702,37 +1702,68 @@ describe('dbsp apply with a declared re-address (#1793)', {
 	it('renames a table it created twice, with and without a plain apply between, and back to its first name', async () => {
 		const { schema, databaseId, before } = await managedEmployees();
 		const oid = before.tables[0].oid;
+		const pool = await getTestPool();
+		/** The table's state and its index names: a move keeps the key's name. */
+		const at = async (name: string) => {
+			expect(await state(schema)).toEqual({
+				tables: [{ name, oid }],
+				columns: [
+					`${name}.id integer not null`,
+					`${name}.area integer not null`,
+				],
+				constraints: ['PRIMARY KEY (id)'],
+				events: expect.any(Number),
+				rows: [{ id: 1, area: 7 }],
+			});
+			expect(
+				(
+					await pool.query(
+						`SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename NOT LIKE 'dbsp_%' ORDER BY 1`,
+						[schema],
+					)
+				).rows.map((row) => row.indexname),
+			).toEqual(['pk_employees']);
+			expect(await stableState(schema, databaseId, name)).toBe('managed');
+		};
+		const plain = async (name: string) => {
+			const events = (await state(schema)).events;
+			expect(
+				await apply(schema, `schema({ ${name}: ${columns()} })`),
+			).toMatchObject({
+				document: {
+					outcome: 'not-executable',
+					plan: { proveKind: 'no-drift' },
+				},
+				exitCode: 0,
+			});
+			expect((await state(schema)).events).toBe(events);
+		};
 		expect(await apply(schema, move('employees', 'staff'))).toMatchObject(
 			COMPLETED,
 		);
+		await at('staff');
+		// A second move directly, then after a plain apply.
 		expect(await apply(schema, move('staff', 'people'))).toMatchObject(
 			COMPLETED,
 		);
-		expect(
-			await apply(schema, `schema({ people: ${columns()} })`),
-		).toMatchObject({
-			document: { outcome: 'not-executable', plan: { proveKind: 'no-drift' } },
-			exitCode: 0,
-		});
-		expect(await apply(schema, move('people', 'employees'))).toMatchObject(
+		await at('people');
+		await plain('people');
+		expect(await apply(schema, move('people', 'staff'))).toMatchObject(
 			COMPLETED,
 		);
-		const moved = await state(schema);
-		expect(moved).toEqual({
-			tables: [{ name: 'employees', oid }],
-			columns: [
-				'employees.id integer not null',
-				'employees.area integer not null',
-			],
-			constraints: ['PRIMARY KEY (id)'],
-			events: expect.any(Number),
-			rows: [{ id: 1, area: 7 }],
-		});
-		expect(await stableState(schema, databaseId, 'employees')).toBe('managed');
-		expect(await apply(schema, move('people', 'employees'))).toMatchObject(
+		await at('staff');
+		await plain('staff');
+		expect(await apply(schema, move('staff', 'employees'))).toMatchObject(
 			COMPLETED,
 		);
-		expect(await state(schema)).toEqual(moved);
+		await at('employees');
+		// The last directive applied again changes nothing.
+		const events = (await state(schema)).events;
+		expect(await apply(schema, move('staff', 'employees'))).toMatchObject(
+			COMPLETED,
+		);
+		await at('employees');
+		expect((await state(schema)).events).toBe(events);
 	});
 
 	it('renames twice a table migratePg adopted with an index, which keeps its adoption record', async () => {
@@ -1755,9 +1786,16 @@ describe('dbsp apply with a declared re-address (#1793)', {
 			'idx_area',
 			'employees',
 		);
+		// Both adoption records carry their shape.
+		expect(adopted.declared?.value).toMatchObject({
+			kind: 'table',
+			name: 'employees',
+			shape: { name: 'employees' },
+		});
 		expect(adoptedIndex.declared?.value).toMatchObject({
 			kind: 'index',
 			name: 'idx_area',
+			shape: { name: 'idx_area' },
 		});
 		const indexOid = async () =>
 			(
@@ -1787,10 +1825,8 @@ describe('dbsp apply with a declared re-address (#1793)', {
 				],
 			});
 			const index = await terminal(schema, databaseId, 'idx_area', to);
-			expect(index).toMatchObject({
-				eventKind: 'readdressed-from',
-				declared: { value: adoptedIndex.declared?.value },
-			});
+			expect(index.eventKind).toBe('readdressed-from');
+			expect(index.declared?.value).toEqual(adoptedIndex.declared?.value);
 			const events = (await state(schema)).events;
 			expect(await apply(schema, body)).toMatchObject(COMPLETED);
 			expect((await state(schema)).events).toBe(events);
@@ -1863,10 +1899,11 @@ describe('dbsp apply with a declared re-address (#1793)', {
 		).toMatchObject(COMPLETED);
 		expect(
 			await terminal(schema, databaseId, 'memo', 'staff', 'column'),
-		).toMatchObject({
-			eventKind: 'readdressed-from',
-			declared: { value: dropped },
-		});
+		).toMatchObject({ eventKind: 'readdressed-from' });
+		expect(
+			(await terminal(schema, databaseId, 'memo', 'staff', 'column')).declared
+				?.value,
+		).toEqual(dropped);
 		expect((await state(schema)).columns).toEqual([
 			'staff.id integer not null',
 			'staff.area integer not null',

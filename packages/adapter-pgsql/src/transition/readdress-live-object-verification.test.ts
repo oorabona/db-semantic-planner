@@ -1442,16 +1442,23 @@ describe('re-address member declarations, read by the root rule', () => {
 	it('transfers a member valid version 3 declaration unchanged and observes it by identity', async () => {
 		const seen = setupMember(columnV3);
 		await expect(run()).resolves.toMatchObject({ outcome: 'completed' });
-		expect(member(seen)).toMatchObject({
-			targetDeclared: { value: columnV3.value, digest: columnV3.digest },
-			targetObserved: identityObservation,
+		expect(member(seen)?.targetDeclared).toEqual({
+			value: columnV3.value,
+			digest: columnV3.digest,
+			payloadKind: 'generated-declaration',
 		});
+		expect(member(seen)).toMatchObject({ targetObserved: identityObservation });
 		expect(member(seen)).not.toHaveProperty('postDdlReadBack');
 		expect(member(seen)).not.toHaveProperty('untracked');
 	});
 
 	it.each([
-		['an identity record', { kind: 'index', name: 'orders_idx' }],
+		[
+			'an identity record',
+			{ kind: 'index', name: 'orders_idx' },
+			{ kind: 'index', name: 'orders_idx' },
+			'f8ce4a07c7f7ec6b9406e9770eb9c593b607dfbe9154760bc991556b3b096073',
+		],
 		[
 			'an adoption record',
 			{
@@ -1459,25 +1466,37 @@ describe('re-address member declarations, read by the root rule', () => {
 				name: 'orders_idx',
 				shape: { columns: ['area'], unique: false },
 			},
+			{
+				kind: 'index',
+				name: 'orders_idx',
+				shape: { columns: ['area'], unique: false },
+			},
+			'158b9cd2cd718bcbe2dca07b0b245ab75cdeb7e954eee3024c604ed42af3d882',
 		],
-		['a form dbsp does not produce', { note: ['kept'], weight: 2 }],
+		[
+			'a form dbsp does not produce',
+			{ note: ['kept'], weight: 2 },
+			{ note: ['kept'], weight: 2, name: 'orders_idx' },
+			'489d84f411991ed7e24e1f7d43009296ee9bb5a8ee5903ae6e3b6117e22cbef4',
+		],
 	] as const)(
 		'admits a member with %s, transferred with its name and observed by identity',
-		async (_label, value) => {
+		async (_label, value, transferred, digest) => {
 			const seen = setupMember({
 				value: value as never,
 				digest: canonicalJsonDigest(value),
 			});
 			await expect(run()).resolves.toMatchObject({ outcome: 'completed' });
-			const transferred = { ...value, name: 'orders_idx' };
+			expect(member(seen)?.targetDeclared).toEqual({
+				value: transferred,
+				digest,
+				payloadKind: 'generated-declaration',
+			});
 			expect(member(seen)).toMatchObject({
-				targetDeclared: {
-					value: transferred,
-					digest: canonicalJsonDigest(transferred),
-				},
 				targetObserved: identityObservation,
 			});
 			expect(member(seen)).not.toHaveProperty('postDdlReadBack');
+			expect(member(seen)).not.toHaveProperty('untracked');
 		},
 	);
 
@@ -1503,6 +1522,7 @@ describe('re-address member declarations, read by the root rule', () => {
 			},
 			targetObserved: identityObservation,
 		});
+		expect(member(seen)).not.toHaveProperty('postDdlReadBack');
 		expect(member(seen)).not.toHaveProperty('untracked');
 	});
 
@@ -1520,6 +1540,19 @@ describe('re-address member declarations, read by the root rule', () => {
 	});
 
 	it('keeps the structural read-back of a member whose version 3 declaration is a table', async () => {
+		const partV3 = v3({
+			canonicalFormVersion: 1,
+			kind: 'table',
+			columns: [
+				{
+					name: 'part',
+					type: 'INTEGER',
+					nullable: false,
+					authoredCollation: null,
+					default: { defaultKind: 'none', hasDefault: false, identity: null },
+				},
+			],
+		});
 		const seen = setupMember(undefined);
 		const priorReadChain = mocks.readChain.getMockImplementation()!;
 		const priorProject = mocks.project.getMockImplementation()!;
@@ -1545,7 +1578,7 @@ describe('re-address member declarations, read by the root rule', () => {
 				? {
 						kind: 'projected-ledger-chain',
 						stableState: 'managed',
-						declaration: tableV3,
+						declaration: partV3,
 					}
 				: priorProject(chain),
 		);
@@ -1569,14 +1602,16 @@ describe('re-address member declarations, read by the root rule', () => {
 			(candidate) =>
 				(candidate.source as { readonly name: string }).name === 'orders_part',
 		);
-		expect(part).toMatchObject({
-			targetDeclared: { value: tableV3.value, digest: tableV3.digest },
+		expect(part?.targetDeclared).toEqual({
+			value: partV3.value,
+			digest: partV3.digest,
+			payloadKind: 'generated-declaration',
 		});
 		mocks.verifyTable.mockClear();
 		await (part!.postDdlReadBack as (session: unknown) => Promise<unknown>)({});
 		expect(
 			mocks.verifyTable.mock.calls.map((call) => call[0].postcondition),
-		).toEqual([tableV3.value]);
+		).toEqual([partV3.value]);
 	});
 
 	it('refuses a root whose recorded declaration does not decode, naming it, before the operation', async () => {
@@ -1610,8 +1645,10 @@ describe('re-address member declarations, read by the root rule', () => {
 			(candidate) =>
 				(candidate.source as { readonly kind: string }).kind === 'table',
 		);
-		expect(root).toMatchObject({
-			targetDeclared: { value: recorded.value, digest: recorded.digest },
+		expect(root?.targetDeclared).toEqual({
+			value: recorded.value,
+			digest: recorded.digest,
+			payloadKind: 'generated-declaration',
 		});
 		await (root!.postDdlReadBack as (session: unknown) => Promise<unknown>)({});
 		expect(

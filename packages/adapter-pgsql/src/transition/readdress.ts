@@ -1178,19 +1178,6 @@ export async function executePgPersistedTableReaddress(
 							catalogueIdentity: live.catalogueIdentity,
 						});
 					}
-					if (root.sourceDeclared) {
-						try {
-							decodeVersionedGeneratedPostcondition(
-								root.sourceDeclared,
-								`readdress:${source.kind}:${source.name}`,
-							);
-						} catch (error) {
-							return {
-								kind: 'outcome-protocol-refused',
-								reason: `recorded declaration is not decodable for ${source.name}: ${error instanceof Error ? error.message : String(error)}`,
-							};
-						}
-					}
 					try {
 						const rootAdmissionProof = generatedPostconditionProof(
 							input.step.expectedDeclaration,
