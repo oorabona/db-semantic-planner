@@ -21035,7 +21035,7 @@ describe('PostgreSQL schema migration', () => {
 
 		/** What a read of the admission asks for. */
 		function nameOf(sql: string, params: readonly unknown[]) {
-			if (sql.includes('FROM pg_catalog.pg_roles')) return 'role';
+			if (sql.includes('FROM pg_catalog.pg_roles WHERE rolname')) return 'role';
 			if (sql.includes('AS replica_identity')) return 'indexes';
 			if (sql.includes('address_name = ') && params.length === 6)
 				return `records of ${[...new Set([params[4]].flat())]}`;
