@@ -20,6 +20,7 @@ import type {
 import type { NamingPlugin } from '../naming-plugin.js';
 import type { PgAutomaticIndex } from '../physical-model/automatic-indexes.js';
 import {
+	assertPgComputedNamesAreFree,
 	createPgPhysicalModel,
 	pgForeignKeyName,
 	pgPrimaryKeyName,
@@ -189,6 +190,7 @@ export function generateDDL(
 				? {}
 				: { fkAutoIndex: renderOptions.fkAutoIndex }),
 		});
+		assertPgComputedNamesAreFree(physical, () => true);
 		return generateDDL(physical.model, {
 			...renderOptions,
 			...(renderOptions.schemaName === undefined
@@ -206,15 +208,17 @@ export function generateDDL(
 	} = renderOptions;
 
 	const tables = Array.from(schema.tables.values());
-	const automaticIndexes =
-		renderOptions.automaticIndexes ??
-		(resolvedFkAutoIndex
-			? createPgPhysicalModel({
-					mode: 'physical',
-					model: schema,
-					schema: schemaName ?? 'public',
-				}).automaticIndexes
-			: []);
+	let automaticIndexes = renderOptions.automaticIndexes;
+	if (automaticIndexes === undefined && resolvedFkAutoIndex) {
+		const physical = createPgPhysicalModel({
+			mode: 'physical',
+			model: schema,
+			schema: schemaName ?? 'public',
+		});
+		assertPgComputedNamesAreFree(physical, () => true);
+		automaticIndexes = physical.automaticIndexes;
+	}
+	automaticIndexes ??= [];
 	const scope = collectModelScopeEvidence(schema, {
 		includeEnums: sup(caps, caps?.supportsDDLEnumTypes),
 	});

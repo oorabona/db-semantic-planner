@@ -50,10 +50,19 @@ claimed, not rewritten; dbsp finds those sequences through `pg_depend`, never by
 introspected catalog records only the names its IR carries and predicts none: the catalog's own constraint, index and
 sequence names are whatever PostgreSQL holds, and PostgreSQL already keeps them collision-free.
 
-Before any SQL is produced, the model admits every claim into its PostgreSQL namespace: `pg_class` and
-`pg_type` (row types and implicit array types included) per effective schema, and columns, constraints and
-policies per table. A collision refuses the model with `PgPhysicalNameCollisionError`, naming the namespace,
-the physical name and both logical origins. dbsp never relies on PostgreSQL adding a numeric suffix.
+The model checks every claim in its PostgreSQL namespace when it is built: `pg_class` and `pg_type` (row types and
+implicit array types included) per effective schema, and columns, constraints and policies per table. A collision
+refuses the model with `PgPhysicalNameCollisionError`, naming the namespace, the physical name and both logical origins,
+unless one of the names is the predicted name of a primary key or of a column `UNIQUE`.
+
+The name of a primary key or of an unnamed column `UNIQUE` is a prediction, not a fact about an existing database: the
+real one can differ, and another object can have the predicted name (#1881). A collision with such a name is kept with the
+model, and refused by what creates the constraint: DDL generation, and a comparison that creates its table, adds the
+primary key or makes the column unique. An added `UNIQUE` column is not refused: PostgreSQL chooses a name that is free at
+that statement, and dbsp does not predict it. The inventory has no predicted name that another constraint of the table
+has in the model, before or after `dbCasing`: such a name could lead `ON CONFLICT` to that constraint. The model does
+not say the real name of a `UNIQUE` constraint of one column, so such a constraint can still have the name predicted for
+another column (#2077).
 
 `@dbsp/types` owns the dialect-neutral part: an immutable logical-address-to-physical-name inventory and the
 generic duplicate rule (tables per schema, columns per table). The adapter uses the inventory while it builds
@@ -80,7 +89,10 @@ and internal symbols do not (#860 tracks the convention for the existing exports
   never renames it automatically. Primary-key, foreign-key and column-`UNIQUE` constraint names are not compared:
   the comparison matches those constraints by their columns (a foreign key also by its reference), as it did before
   this decision.
-- A colliding model is refused before any SQL is rendered, any connection is made, or any ledger row is written.
+- A model where two declared names collide is refused before any SQL is rendered, any connection is made, or any ledger
+  row is written. A creation that a collision with a predicted name forbids is refused before any SQL of the
+  schema is rendered. A comparison with a database has read it by then, and `migratePg()` may have created the ledger
+  that `initialize` asks for.
 - The table physicalisation is exhaustive: adding a field to `TableIR` without classifying it fails the type
   check, so a field cannot be silently dropped again.
 

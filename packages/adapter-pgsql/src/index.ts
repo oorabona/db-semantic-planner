@@ -187,6 +187,8 @@ export {
 // PostgreSQL physical-name authority
 export {
 	createPgPhysicalModel,
+	type PgComputedNameCollision,
+	type PgComputedNameOwner,
 	type PgPhysicalModel,
 	type PgPhysicalModelInput,
 	PgPhysicalModelInputError,

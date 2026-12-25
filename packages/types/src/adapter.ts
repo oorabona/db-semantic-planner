@@ -803,10 +803,6 @@ export interface IntrospectingAdapter extends BaseAdapter {
 export interface SchemaTranslationAnswers {
 	/** The database name written for a name of the schema. */
 	readonly databaseName?: (name: string, casing: DbCasing) => string;
-	/** The name computed for the primary key of a table. */
-	readonly primaryKeyName?: (table: string) => string;
-	/** The name computed for the UNIQUE constraint of a `unique: true` column. */
-	readonly uniqueConstraintName?: (table: string, column: string) => string;
 	/** Why the adapter cannot create this index, or nothing. */
 	readonly indexRefusal?: (table: string, index: IndexIR) => string | undefined;
 }

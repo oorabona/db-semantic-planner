@@ -189,7 +189,7 @@ describe('dbsp migrate outcomes', () => {
 		expect(deps.migrate).not.toHaveBeenCalled();
 	});
 
-	it('refuses a physical-name collision before creating a database connection', async () => {
+	it('refuses two declared objects of one name before creating a database connection', async () => {
 		const collidingModel = new ModelIRImpl(
 			new Map([
 				[
@@ -201,11 +201,10 @@ describe('dbsp migrate outcomes', () => {
 								name: 'email',
 								type: 'string',
 								nullable: false,
-								unique: true,
 							},
 						],
 						foreignKeys: [],
-						indexes: [{ name: 'widgets_email_key', columns: ['email'] }],
+						indexes: [{ name: 'widgets', columns: ['email'] }],
 					},
 				],
 			]),

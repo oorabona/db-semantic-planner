@@ -1586,7 +1586,7 @@ describe('generateMigrationSQL', () => {
 			expect(generateDownSQL(diff, { includeDestructive: false })).toEqual([]);
 			expect(generateMigrationSQL(diff, { includeDestructive: true })).toEqual([
 				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_age_check";',
-				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age >= 18)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age >= 18)); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_age_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 			]);
 			expect(
 				compareSchemata(makeModel([schemaTable]), makeModel([schemaTable]))
@@ -2762,7 +2762,7 @@ describe('generateDownSQL', () => {
 			);
 
 			expect(checkSql).toBe(
-				'DO $$ BEGIN ALTER TABLE "payments" ADD CONSTRAINT "payments_amount_check" CHECK (amount > 0); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+				'DO $$ BEGIN ALTER TABLE "payments" ADD CONSTRAINT "payments_amount_check" CHECK (amount > 0); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"payments"\'::pg_catalog.regclass AND conname = \'payments_amount_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 			);
 		});
 
@@ -3221,7 +3221,7 @@ describe('CHECK constraints migration SQL', () => {
 		]);
 		const sql = generateMigrationSQL(diff);
 		expect(sql[0]).toBe(
-			'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+			'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_age_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 		);
 	});
 
@@ -3242,7 +3242,7 @@ describe('CHECK constraints migration SQL', () => {
 		]);
 		const sql = generateMigrationSQL(diff);
 		expect(sql).toEqual([
-			`DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_status_check" CHECK (status IN ('a;b', 'c--d')); EXCEPTION WHEN duplicate_object THEN NULL; END $$;`,
+			`DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_status_check" CHECK (status IN ('a;b', 'c--d')); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"users"'::pg_catalog.regclass AND conname = 'users_status_check' AND contype = 'c') THEN RAISE; END IF; END $$;`,
 		]);
 	});
 
@@ -3264,7 +3264,7 @@ describe('CHECK constraints migration SQL', () => {
 		]);
 		const sql = generateMigrationSQL(diff);
 		expect(sql).toEqual([
-			`DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_status_any_check" CHECK (status = ANY (ARRAY['a;b'::text, 'c/*x*/d'::text])); EXCEPTION WHEN duplicate_object THEN NULL; END $$;`,
+			`DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_status_any_check" CHECK (status = ANY (ARRAY['a;b'::text, 'c/*x*/d'::text])); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"users"'::pg_catalog.regclass AND conname = 'users_status_any_check' AND contype = 'c') THEN RAISE; END IF; END $$;`,
 		]);
 	});
 
@@ -3285,7 +3285,7 @@ describe('CHECK constraints migration SQL', () => {
 		]);
 		const sql = generateMigrationSQL(diff);
 		expect(sql).toEqual([
-			`DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_note_check" CHECK (note = 'it''s'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;`,
+			`DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_note_check" CHECK (note = 'it''s'); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"users"'::pg_catalog.regclass AND conname = 'users_note_check' AND contype = 'c') THEN RAISE; END IF; END $$;`,
 		]);
 	});
 
@@ -3306,7 +3306,7 @@ describe('CHECK constraints migration SQL', () => {
 		]);
 		const sql = generateMigrationSQL(diff);
 		expect(sql).toEqual([
-			'DO $dbsp_check$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_note_check" CHECK (note = $$a;b$$); EXCEPTION WHEN duplicate_object THEN NULL; END $dbsp_check$;',
+			'DO $dbsp_check$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_note_check" CHECK (note = $$a;b$$); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_note_check\' AND contype = \'c\') THEN RAISE; END IF; END $dbsp_check$;',
 		]);
 	});
 
@@ -5547,7 +5547,7 @@ describe('generateDownSQL — drop_check_constraint dollar-quoting (F-002 regres
 		expect(sql[0]).not.toMatch(/DO \$ BEGIN/);
 		expect(sql[0]).not.toMatch(/END \$;/);
 		expect(sql[0]).toBe(
-			'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+			'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_age_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 		);
 	});
 
@@ -5568,7 +5568,7 @@ describe('generateDownSQL — drop_check_constraint dollar-quoting (F-002 regres
 		]);
 		const sql = generateDownSQL(diff);
 		expect(sql).toEqual([
-			`DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_status_check" CHECK (status IN ('a;b', 'c--d')); EXCEPTION WHEN duplicate_object THEN NULL; END $$;`,
+			`DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_status_check" CHECK (status IN ('a;b', 'c--d')); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"users"'::pg_catalog.regclass AND conname = 'users_status_check' AND contype = 'c') THEN RAISE; END IF; END $$;`,
 		]);
 	});
 
@@ -5779,7 +5779,7 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 			]);
 			const sql = generateMigrationSQL(diff);
 			expect(sql[0]).toBe(
-				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)) NOT VALID; EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_age_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 			);
 		});
 
@@ -5800,7 +5800,7 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 			]);
 			const sql = generateMigrationSQL(diff);
 			expect(sql[0]).toBe(
-				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_age_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 			);
 		});
 
@@ -5821,7 +5821,7 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 			]);
 			const sql = generateMigrationSQL(diff);
 			expect(sql[0]).toBe(
-				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)) NOT VALID; EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_age_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 			);
 		});
 
@@ -5843,7 +5843,7 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 			]);
 			const sql = generateMigrationSQL(diff);
 			expect(sql[0]).toBe(
-				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_age_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 			);
 		});
 
@@ -5866,7 +5866,7 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 				]),
 			);
 			expect(down.statements).toEqual([
-				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)) NOT VALID; EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_age_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 			]);
 			expect(down.destructive).toBe(false);
 		});
@@ -6217,7 +6217,7 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 			expect(diff.changes.every((change) => change.destructive)).toBe(true);
 			expect(generateMigrationSQL(diff)).toEqual([
 				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_age_check";',
-				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+				'DO $$ BEGIN ALTER TABLE "users" ADD CONSTRAINT "users_age_check" CHECK ((age > 0)) NOT VALID; EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"users"\'::pg_catalog.regclass AND conname = \'users_age_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 			]);
 			expect(generateMigrationSQL(diff, { includeDestructive: false })).toEqual(
 				[],

@@ -182,7 +182,6 @@ const internalAdditions = [
 	'introspectionWarnings',
 	'notExpressedMessage',
 	'schemaName',
-	'translatedPrimaryKey',
 	'translateIntrospectedModel',
 	'withoutTemporalForeignKeys',
 ];

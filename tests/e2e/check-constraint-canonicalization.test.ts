@@ -1275,7 +1275,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 		]);
 		expect(statements).toEqual([
 			'ALTER TABLE "check_canonicalization_test"."payments" DROP CONSTRAINT IF EXISTS "payments_amount_check";',
-			'DO $$ BEGIN ALTER TABLE "check_canonicalization_test"."payments" ADD CONSTRAINT "payments_amount_check" CHECK ((amount >= 0)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+			'DO $$ BEGIN ALTER TABLE "check_canonicalization_test"."payments" ADD CONSTRAINT "payments_amount_check" CHECK ((amount >= 0)); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"check_canonicalization_test"."payments"\'::pg_catalog.regclass AND conname = \'payments_amount_check\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 		]);
 		await executeDdl(pool, statements);
 

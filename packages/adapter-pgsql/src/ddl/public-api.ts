@@ -2,7 +2,10 @@
 
 import type { PgAdapter } from '../pgsql-adapter.js';
 import { withPgAutomaticIndexEntries } from '../physical-model/automatic-indexes.js';
-import type { PgPhysicalModel } from '../physical-model/index.js';
+import {
+	assertPgComputedNamesAreFree,
+	type PgPhysicalModel,
+} from '../physical-model/index.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import {
 	generateDDL as generateDDLForPhysicalModel,
@@ -94,6 +97,7 @@ export function generateDDL(
 	physical: PgPhysicalModel,
 	options: GenerateDDLOptions = {},
 ): string[] {
+	assertPgComputedNamesAreFree(physical, () => true);
 	return generateDDLForPhysicalModel(physical.model, {
 		...options,
 		schemaName: physical.schema,

@@ -1546,8 +1546,8 @@ describe('generated migration SQL keeps what the plan does not remove', () => {
 				columns: [id],
 				fields: positive,
 				sql: [
-					'DO $$ BEGIN ALTER TABLE "$S"."l" ADD CONSTRAINT "positive" CHECK ((id > 0)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
-					'DO $$ BEGIN ALTER TABLE "$S"."p" ADD CONSTRAINT "positive" CHECK ((id > 0)); EXCEPTION WHEN duplicate_object THEN NULL; END $$;',
+					'DO $$ BEGIN ALTER TABLE "$S"."l" ADD CONSTRAINT "positive" CHECK ((id > 0)); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"$S"."l"\'::pg_catalog.regclass AND conname = \'positive\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
+					'DO $$ BEGIN ALTER TABLE "$S"."p" ADD CONSTRAINT "positive" CHECK ((id > 0)); EXCEPTION WHEN duplicate_object THEN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = \'"$S"."p"\'::pg_catalog.regclass AND conname = \'positive\' AND contype = \'c\') THEN RAISE; END IF; END $$;',
 				],
 			},
 			{

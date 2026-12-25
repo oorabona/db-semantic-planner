@@ -47,6 +47,7 @@ import {
 	pgIndexAddressKey,
 } from '../physical-model/automatic-indexes.js';
 import {
+	assertPgComputedNamesAreFree,
 	logicalIndexSources,
 	type PgPhysicalModel,
 	pgForeignKeyName,
@@ -815,6 +816,11 @@ export function compareSchemata(
 		options?.schema,
 	);
 
+	if (options?.physicalIndexModel?.computedNameCollisions.length)
+		assertComputedNamesOfPlanAreFree(
+			options.physicalIndexModel,
+			plannedChanges,
+		);
 	if (namedLogicalPlan) assertNamedForeignKeyPlan(plannedChanges);
 
 	// Partial creations can contend with a retained lookup on another table.
@@ -2143,6 +2149,31 @@ function normalizePK(pk: string | readonly string[] | undefined): string[] {
 	if (!pk) return [];
 	if (typeof pk === 'string') return [pk];
 	return Array.from(pk);
+}
+
+function assertComputedNamesOfPlanAreFree(
+	physical: PgPhysicalModel,
+	changes: readonly SchemaChange[],
+): void {
+	const key = (...parts: readonly (string | undefined)[]) => parts.join('\0');
+	const creations = new Set<string>();
+	for (const { kind, table, column, meta } of changes) {
+		if (kind === 'create_table' || kind === 'add_primary_key')
+			creations.add(key(kind, table));
+		// For a new column PostgreSQL chooses a free name itself.
+		else if (kind === 'alter_column_unique' && meta?.unique === true)
+			creations.add(key(kind, table, column));
+	}
+	assertPgComputedNamesAreFree(
+		physical,
+		({ table, column }) =>
+			creations.has(key('create_table', table)) ||
+			creations.has(
+				column === undefined
+					? key('add_primary_key', table)
+					: key('alter_column_unique', table, column),
+			),
+	);
 }
 
 // ============================================================================

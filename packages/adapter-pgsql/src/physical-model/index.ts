@@ -137,6 +137,35 @@ export class PgPhysicalModelInputError extends Error {
 	}
 }
 
+/** The object that gets a name computed by dbsp: the UNIQUE constraint of a column, or the primary key of a table. */
+export interface PgComputedNameOwner {
+	readonly table: string;
+	readonly column?: string;
+}
+
+/** A collision where dbsp computed at least one of the two names. */
+export interface PgComputedNameCollision {
+	readonly collision: PgPhysicalNameCollision;
+	readonly remedy?: string;
+	/** The objects of the computed names. */
+	readonly owners: readonly PgComputedNameOwner[];
+}
+
+/**
+ * Refuse a change that creates an object under a computed name that another object of the model has.
+ * An object that the database already has keeps its own name, which the model does not know.
+ */
+export function assertPgComputedNamesAreFree(
+	physical: PgPhysicalModel,
+	creates: (owner: PgComputedNameOwner) => boolean,
+): void {
+	const refused = physical.computedNameCollisions.find(({ owners }) =>
+		owners.some(creates),
+	);
+	if (refused !== undefined)
+		throw new PgPhysicalNameCollisionError(refused.collision, refused.remedy);
+}
+
 const physicalIndexInputs = Symbol('PostgreSQL index allocation inputs');
 const physicalModelOrigins = new WeakMap<
 	ReadonlyMap<string, TableIR>,
@@ -152,6 +181,8 @@ export interface PgPhysicalModel {
 	readonly model: ModelIR;
 	readonly inventory: PhysicalNameInventory;
 	readonly claims: readonly PgPhysicalNameClaim[];
+	/** Refused only by a change that creates the object of the computed name. */
+	readonly computedNameCollisions: readonly PgComputedNameCollision[];
 }
 
 /** Recover the immutable factory model from a coherent copy at migration admission. */
@@ -171,7 +202,8 @@ export function resolvePgMigrationSnapshot(
 		original.automaticIndexes !== physical.automaticIndexes ||
 		original.model !== physical.model ||
 		original.inventory !== physical.inventory ||
-		original.claims !== physical.claims
+		original.claims !== physical.claims ||
+		original.computedNameCollisions !== physical.computedNameCollisions
 	)
 		return undefined;
 	return original;
@@ -332,12 +364,10 @@ export function assertPgExportedForeignKeyNames(
 	const claims = new ClaimCollector();
 	for (const table of tables) {
 		const physicalTable = truncateIdentifier(physicalName(table.name));
-		const names = new Set<string>();
 		for (const fk of table.foreignKeys) {
 			const name = readForeignKeyName(fk)?.name ?? fk.name;
 			if (name === undefined) continue;
 			quoteCatalogIdentifier(name);
-			names.add(name);
 			claims.add(
 				'constraint',
 				schema,
@@ -345,33 +375,6 @@ export function assertPgExportedForeignKeyNames(
 				name,
 				foreignKeyClaim(table.name, fk),
 			);
-		}
-		if (names.size === 0) continue;
-		const pk = pgPrimaryKeyName(physicalTable);
-		if (table.primaryKey !== undefined && names.has(pk)) {
-			claims.add(
-				'constraint',
-				schema,
-				physicalTable,
-				pk,
-				`primary key ${table.name}`,
-			);
-		}
-		for (const column of table.columns) {
-			if (!column.unique) continue;
-			const name = pgUniqueConstraintName(
-				physicalTable,
-				truncateIdentifier(physicalName(column.name)),
-			);
-			if (names.has(name)) {
-				claims.add(
-					'constraint',
-					schema,
-					physicalTable,
-					name,
-					`column-UNIQUE ${table.name}.${column.name}`,
-				);
-			}
 		}
 	}
 }
@@ -445,6 +448,8 @@ export function createPgPhysicalModel(
 	const derived = (value: string): string => truncateIdentifier(value);
 	const fkAutoIndex = input.fkAutoIndex ?? true;
 	const entries: PhysicalNameEntry[] = [];
+	/** Constraints under a computed name: a declared constraint of that name comes first. */
+	const computedEntries: PhysicalNameEntry[] = [];
 	const claims = new ClaimCollector();
 	/** The constraint names declared as the database's, by table: the renderers quote any of them. */
 	const catalogueConstraintNames = new Map<string, Set<string>>();
@@ -515,7 +520,11 @@ export function createPgPhysicalModel(
 					? pgUniqueConstraintName(physicalTable, physicalColumn)
 					: column.uniqueConstraintName!;
 				uniqueConstraintName = physicalUnique;
-				entries.push(
+				const owner = Object.freeze({
+					table: physicalTable,
+					column: physicalColumn,
+				});
+				computedEntries.push(
 					entry(
 						'constraint',
 						tableSchema,
@@ -530,6 +539,8 @@ export function createPgPhysicalModel(
 					physicalTable,
 					physicalUnique,
 					`column-UNIQUE ${table.name}.${column.name}`,
+					undefined,
+					owner,
 				);
 				claims.add(
 					'pg_class',
@@ -537,6 +548,8 @@ export function createPgPhysicalModel(
 					undefined,
 					physicalUnique,
 					`column-UNIQUE backing index ${table.name}.${column.name}`,
+					undefined,
+					owner,
 				);
 			}
 			if (physical && (column.autoIncrement || column.identity)) {
@@ -570,7 +583,8 @@ export function createPgPhysicalModel(
 			const physicalPk = physical
 				? pgPrimaryKeyName(physicalTable)
 				: table.primaryKeyName!;
-			entries.push(
+			const owner = Object.freeze({ table: physicalTable });
+			computedEntries.push(
 				entry('constraint', tableSchema, table.name, logicalPk, physicalPk),
 			);
 			claims.add(
@@ -579,6 +593,8 @@ export function createPgPhysicalModel(
 				physicalTable,
 				physicalPk,
 				`primary key ${table.name}`,
+				undefined,
+				owner,
 			);
 			claims.add(
 				'pg_class',
@@ -586,6 +602,8 @@ export function createPgPhysicalModel(
 				undefined,
 				physicalPk,
 				`primary-key index ${table.name}`,
+				undefined,
+				owner,
 			);
 		}
 
@@ -953,7 +971,31 @@ export function createPgPhysicalModel(
 		sequences,
 		physical ? name : (value) => value,
 	);
-	const inventory = createPhysicalNameInventory(entries);
+	// A computed name that another constraint of the table has, as written or in the database, could lead
+	// to that one. The names of another table cannot: PostgreSQL looks in the target table only.
+	const disputedNames = new Set(
+		claims.computedCollisions.flatMap(({ collision }) =>
+			collision.namespace === 'constraint'
+				? [`${collision.table}\0${collision.physicalName}`]
+				: [],
+		),
+	);
+	const declaredNames = new Set(
+		entries.flatMap(({ logical }) =>
+			logical.kind === 'constraint'
+				? [`${logical.table}\0${logical.name}`]
+				: [],
+		),
+	);
+	const inventory = createPhysicalNameInventory([
+		...entries,
+		...computedEntries.filter(
+			({ logical, physical }) =>
+				logical.kind !== 'constraint' ||
+				(!disputedNames.has(`${tableNames.get(logical.table)}\0${physical}`) &&
+					!declaredNames.has(`${logical.table}\0${logical.name}`)),
+		),
+	]);
 	const physicalModel: PgPhysicalModel = Object.freeze({
 		mode: input.mode,
 		schema: input.schema,
@@ -963,6 +1005,7 @@ export function createPgPhysicalModel(
 		model: copiedModel,
 		inventory,
 		claims: Object.freeze(claims.values),
+		computedNameCollisions: Object.freeze(claims.computedCollisions),
 	});
 	physicalModelOrigins.set(indexInputTables, physicalModel);
 	return physicalModel;
@@ -1408,7 +1451,14 @@ function claimKey(
 
 class ClaimCollector {
 	readonly values: PgPhysicalNameClaim[] = [];
-	#seen = new Map<string, PgPhysicalNameClaim>();
+	readonly computedCollisions: PgComputedNameCollision[] = [];
+	#seen = new Map<
+		string,
+		{
+			readonly claim: PgPhysicalNameClaim;
+			readonly owner?: PgComputedNameOwner;
+		}
+	>();
 	has(
 		namespace: PgPhysicalNamespace,
 		schema: string,
@@ -1417,6 +1467,7 @@ class ClaimCollector {
 	): boolean {
 		return this.#seen.has(claimKey(namespace, schema, table, physicalName));
 	}
+	/** With an owner the name is computed: a collision matters only when a change creates the owner. */
 	add(
 		namespace: PgPhysicalNamespace,
 		schema: string,
@@ -1424,6 +1475,7 @@ class ClaimCollector {
 		physicalName: string,
 		logicalOrigin: string,
 		remedy?: string,
+		owner?: PgComputedNameOwner,
 	): void {
 		const claim = Object.freeze({
 			namespace,
@@ -1432,22 +1484,34 @@ class ClaimCollector {
 			physicalName,
 			logicalOrigin,
 		});
+		const added = { claim, ...(owner === undefined ? {} : { owner }) };
 		const key = claimKey(namespace, schema, table, physicalName);
 		const first = this.#seen.get(key);
-		if (first)
-			throw new PgPhysicalNameCollisionError(
-				{
-					namespace,
-					schema,
-					...(table === undefined ? {} : { table }),
-					physicalName,
-					first,
-					second: claim,
-				},
-				remedy,
-			);
-		this.#seen.set(key, claim);
-		this.values.push(claim);
+		if (first === undefined) {
+			this.#seen.set(key, added);
+			this.values.push(claim);
+			return;
+		}
+		const collision = Object.freeze({
+			namespace,
+			schema,
+			...(table === undefined ? {} : { table }),
+			physicalName,
+			first: first.claim,
+			second: claim,
+		});
+		const owners = [first.owner, owner].filter((item) => item !== undefined);
+		if (owners.length === 0)
+			throw new PgPhysicalNameCollisionError(collision, remedy);
+		this.computedCollisions.push(
+			Object.freeze({
+				collision,
+				...(remedy === undefined ? {} : { remedy }),
+				owners: Object.freeze(owners),
+			}),
+		);
+		// A later claim of a declared object is compared with this one.
+		if (owner === undefined) this.#seen.set(key, added);
 	}
 }
 

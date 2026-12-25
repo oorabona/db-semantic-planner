@@ -824,9 +824,25 @@ describe('createPgPhysicalModel', () => {
 			]),
 			'column',
 		],
-		[
-			'truncated derived primary keys',
-			model([
+	])('refuses %s in the expected namespace', (_subject, source, namespace) => {
+		try {
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: source,
+				schema: 'app',
+				dbCasing: 'snake_case',
+			});
+			expect.unreachable();
+		} catch (error) {
+			expect(error).toBeInstanceOf(PgPhysicalNameCollisionError);
+			expect((error as PgPhysicalNameCollisionError).namespace).toBe(namespace);
+		}
+	});
+
+	it('refuses to create two primary keys whose truncated names are equal', () => {
+		const physical = createPgPhysicalModel({
+			mode: 'logical',
+			model: model([
 				{
 					name: `${'a'.repeat(61)}x`,
 					columns: [{ name: 'id', type: 'integer', nullable: false }],
@@ -842,21 +858,9 @@ describe('createPgPhysicalModel', () => {
 					indexes: [],
 				},
 			]),
-			'pg_class',
-		],
-	])('refuses %s in the expected namespace', (_subject, source, namespace) => {
-		try {
-			createPgPhysicalModel({
-				mode: 'logical',
-				model: source,
-				schema: 'app',
-				dbCasing: 'snake_case',
-			});
-			expect.unreachable();
-		} catch (error) {
-			expect(error).toBeInstanceOf(PgPhysicalNameCollisionError);
-			expect((error as PgPhysicalNameCollisionError).namespace).toBe(namespace);
-		}
+			schema: 'app',
+		});
+		expect(() => generateDDL(physical)).toThrow(PgPhysicalNameCollisionError);
 	});
 
 	it('claims collisions caused by row types, enum arrays, and generated sequences', () => {

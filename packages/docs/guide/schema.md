@@ -309,11 +309,19 @@ expect(await planned([])).toEqual([
 await pool.query('DROP SCHEMA unique_guide CASCADE');
 ```
 
-`dbsp introspect` leaves a constraint out, with a warning, when its name is the one that dbsp computes for the UNIQUE
-constraint of a column: `employees_area_code_key` on a table `employees` whose column `area_code` is unique. A schema
-that declares both is refused. The same goes for a constraint with the name computed for the primary key, `pk_employees`.
-A comparison of the database with that file can then propose to drop the constraint: rename it in the database and export again
-to keep it.
+dbsp computes a name for a constraint that a schema declares without one: `employees_area_code_key` for the UNIQUE
+constraint of column `area_code`, `pk_employees` for the primary key. Another object of the database can have such a name:
+PostgreSQL itself calls `UNIQUE (area, code)` `employees_area_code_key`. The schema declares it under that name, and a
+comparison finds no difference.
+
+What is refused is to create the primary key or the column's constraint while another object of the schema has its name.
+`generateDDL()` refuses it. A comparison refuses it when it creates the table, adds the primary key or makes the column
+unique, also when the other object exists already. Rename the declared one. A new column is not refused: PostgreSQL gives
+its constraint a free name. If that name is the one of an object that the migration creates later, PostgreSQL refuses that
+object. Give the declared object another name, or, when it does not use the new column, add it in a first migration.
+
+`.onConflictConstraint()` finds a declared constraint by its name. It does not accept a computed name that two constraints
+of the table have in the schema: use the columns.
 
 A declared constraint that the database lacks is a change to apply. In three cases it is instead reported as a mismatch
 that names both sides and plans nothing:
@@ -626,7 +634,7 @@ try {
 ```
 
 **Warnings.** `definition` and `constraints` leave out what a schema cannot express. `warnings` on the result names the
-indexes, UNIQUE constraints and foreign keys left out; a CHECK constraint is left out without a warning. `model` still has
+indexes and foreign keys left out; a CHECK constraint is left out without a warning. `model` still has
 the CHECK constraints, all the indexes and the temporal keys. The function prints nothing, and `warnings` is absent when there is nothing to say.
 
 **Names that do not come back.** With `snake_case`, `"userName"` becomes `userName`, which a query writes as `user_name`:
