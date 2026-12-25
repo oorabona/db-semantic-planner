@@ -18447,33 +18447,36 @@ describe('PostgreSQL schema migration', () => {
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
-		it('validates a managed foreign key under its live name when another is declared', async () => {
-			const target = await managedTables([parentTable(), childTable()]);
-			const pool = await getTestPool();
-			await migrateLogical(
-				pool,
-				model([
-					parentTable(),
-					childTable([fkTo('parent_id', 'parent', { notValid: true })]),
-				]),
-				{ schema: target },
-			);
-			const named = recordForeignKeyName(fkTo('parent_id', 'parent'), {
-				name: 'declared_fk',
-				source: 'declaration',
-			});
-			await expect(
-				migrateLogical(pool, model([parentTable(), childTable([named])]), {
-					schema: target,
-				}),
-			).resolves.toEqual({
-				kind: 'applied',
-				applied: ['validate_constraint'],
-			});
-			await expect(foreignKeys(target)).resolves.toEqual([
-				{ table: 'child', name: 'fk_child_parent_id', valid: true },
-			]);
-		});
+		it.each(['fk_child_parent_id', 'declared_fk'])(
+			'validates a managed foreign key under its live name when %s is declared',
+			async (declaredName) => {
+				const target = await managedTables([parentTable(), childTable()]);
+				const pool = await getTestPool();
+				await migrateLogical(
+					pool,
+					model([
+						parentTable(),
+						childTable([fkTo('parent_id', 'parent', { notValid: true })]),
+					]),
+					{ schema: target },
+				);
+				const named = recordForeignKeyName(fkTo('parent_id', 'parent'), {
+					name: declaredName,
+					source: 'declaration',
+				});
+				await expect(
+					migrateLogical(pool, model([parentTable(), childTable([named])]), {
+						schema: target,
+					}),
+				).resolves.toEqual({
+					kind: 'applied',
+					applied: ['validate_constraint'],
+				});
+				await expect(foreignKeys(target)).resolves.toEqual([
+					{ table: 'child', name: 'fk_child_parent_id', valid: true },
+				]);
+			},
+		);
 
 		it('F5 / to a created table: plans the created table, the dependent addition and its validation', async () => {
 			const owners: TableIR = {

@@ -54,10 +54,11 @@ function formatAsTable(
 
 	// Calculate column widths
 	const widths = allColumns.map((col) => {
-		const maxDataWidth = Math.max(
-			...flattenedRows.map((row) => formatValue(row[col]).length),
+		// Spreading a large result into Math.max() overflows the stack.
+		return flattenedRows.reduce(
+			(width, row) => Math.max(width, formatValue(row[col]).length),
+			col.length,
 		);
-		return Math.max(col.length, maxDataWidth);
 	});
 
 	// Header row
