@@ -39,6 +39,7 @@ import {
 	ExpressionGroups,
 	type ExpressionScope,
 	type ExpressionUnit,
+	groupsAreOff,
 	type RenderedTextRead,
 } from './expression-groups.js';
 import {
@@ -198,17 +199,89 @@ export interface RenderedOwnedTableCheck {
 	readonly state: OwnedCheckState;
 }
 
+interface OwnedTableChecks {
+	readonly physicalTable: string;
+	readonly checks: readonly OwnedTableCheckRequest[];
+}
+
 /** Run owned-CHECK rendering inside an adapter-created rollback-only scope. */
 export function renderOwnedTableChecksInScratchScope(
 	adapter: PgRollbackOnlyScope,
-	request: {
+	request: OwnedTableChecks & {
 		readonly schema: string;
-		readonly physicalTable: string;
-		readonly checks: readonly OwnedTableCheckRequest[];
 		readonly tempPrefix: string;
 	},
 ): Promise<readonly RenderedOwnedTableCheck[]> {
 	return renderOwnedTableChecks(canonicalizationScope(adapter), request);
+}
+
+/**
+ * Render the owned CHECKs of several tables, one result per table. The
+ * questions of all tables are sent together when PostgreSQL accepts them.
+ */
+export async function renderOwnedChecksInScratchScope(
+	adapter: PgRollbackOnlyScope,
+	schema: string,
+	tables: readonly OwnedTableChecks[],
+	tempPrefix: string,
+): Promise<readonly (readonly RenderedOwnedTableCheck[])[]> {
+	const scope = canonicalizationScope(adapter);
+	const requests = tables.map((table, index) => ({
+		...table,
+		schema,
+		tempPrefix: `${tempPrefix}_${index}`,
+	}));
+	const together = await askOwnedChecksTogether(scope, requests);
+	const rendered: (readonly RenderedOwnedTableCheck[])[] = [];
+	for (const [index, request] of requests.entries())
+		rendered.push(
+			await renderOwnedTableChecks(
+				scope,
+				request,
+				together && {
+					live: together.live[index]!,
+					groups: together.groups,
+				},
+			),
+		);
+	return rendered;
+}
+
+/** Undefined when each table must ask PostgreSQL itself. */
+async function askOwnedChecksTogether(
+	scope: PgsqlCanonicalizationScope,
+	requests: readonly OwnedTableChecksRequest[],
+): Promise<
+	| {
+			readonly live: readonly LiveTableChecks[];
+			readonly groups: ExpressionGroups;
+	  }
+	| undefined
+> {
+	if (scope.sendGroupedText === undefined || groupsAreOff()) return undefined;
+	await scope.pinSettings();
+	const facts = await scope.scratchFacts();
+	if (!facts.mayCreateTemp) return undefined;
+	let live: readonly LiveTableChecks[];
+	try {
+		live = await deparseOwnedTableChecks(scope, requests);
+	} catch (error) {
+		if (isExpressionGroupRefusal(error)) return undefined;
+		throw error;
+	}
+	const groups = new ExpressionGroups(
+		scope,
+		facts,
+		createCheckCanonicalizationNameScope().tempPrefix,
+		isExpressionGroupRefusal,
+	);
+	await groups.prepare(
+		requests.flatMap((request, index) => {
+			const unit = ownedChecksUnit(request, live[index]!);
+			return unit === undefined ? [] : [unit];
+		}),
+	);
+	return { live, groups };
 }
 
 /** Mint canonicalization provenance from a rollback-only scope. */
@@ -2006,42 +2079,59 @@ export async function canonicalizeIndexPredicate(
  */
 async function renderOwnedTableChecks(
 	adapter: PgsqlCanonicalizationScope,
-	request: {
-		readonly schema: string;
-		readonly physicalTable: string;
-		readonly checks: readonly OwnedTableCheckRequest[];
-		readonly tempPrefix: string;
+	request: OwnedTableChecksRequest,
+	together?: {
+		readonly live: LiveTableChecks;
+		readonly groups: ExpressionGroups;
 	},
 ): Promise<readonly RenderedOwnedTableCheck[]> {
 	if (request.checks.length === 0) return [];
-	await adapter.pinSettings();
+	// Asking for all tables together has pinned them for the whole scope.
+	if (together === undefined) await adapter.pinSettings();
 
-	const live = await deparseOwnedTableChecks(
-		adapter,
-		request.schema,
-		request.physicalTable,
-		request.checks.map((check) => check.physicalName),
-	);
-	if (!live.exists)
+	const live =
+		together?.live ?? (await deparseOwnedTableChecks(adapter, [request]))[0]!;
+	const unit = ownedChecksUnit(request, live);
+	if (unit === undefined)
 		return request.checks.map((check) => ({
 			physicalName: check.physicalName,
 			state: 'absent',
 		}));
+	return runExpressionUnit(adapter, together?.groups, unit, request);
+}
+
+/** Undefined when the table has none of these CHECKs. */
+function ownedChecksUnit(
+	request: OwnedTableChecksRequest,
+	live: LiveTableChecks,
+): ExpressionUnit<readonly RenderedOwnedTableCheck[]> | undefined {
+	return request.checks.some(({ physicalName }) =>
+		live.checks.has(physicalName),
+	)
+		? {
+				table: request.physicalTable,
+				run: (scope, tempPrefix) =>
+					compareOwnedTableChecks(scope, { ...request, tempPrefix }, live),
+			}
+		: undefined;
+}
+
+async function compareOwnedTableChecks(
+	adapter: ExpressionScope,
+	request: OwnedTableChecksRequest,
+	live: LiveTableChecks,
+): Promise<readonly RenderedOwnedTableCheck[]> {
 	const presentChecks = request.checks.filter((check) =>
 		live.checks.has(check.physicalName),
 	);
-	if (presentChecks.length === 0)
-		return request.checks.map((check) => ({
-			physicalName: check.physicalName,
-			state: 'absent',
-		}));
-
-	const tempTableName = `${request.tempPrefix}_table`;
-	const tempTable = quoteIdent(tempTableName, 'table');
 	const liveRelation = `${quoteIdent(request.schema, 'schema')}.${quoteIdent(
 		request.physicalTable,
 		'table',
 	)}`;
+	const tempTableName = adapter.scratchCopyName(`${request.tempPrefix}_table`, [
+		liveRelation,
+	]);
+	const tempTable = quoteIdent(tempTableName, 'table');
 	await adapter.executeScratchDdl(
 		`CREATE TEMP TABLE ${tempTable} (LIKE ${liveRelation}) ON COMMIT DROP`,
 	);
@@ -2068,13 +2158,15 @@ async function renderOwnedTableChecks(
 	if (tempNamesByPhysicalName.size > 0) {
 		const tempNames = [...tempNamesByPhysicalName.values()];
 		const rows = await adapter.underCatalogPath((tx) =>
-			tx.executeRaw<{ name: string; expression: string }>(
-				`SELECT conname AS name, pg_get_constraintdef(oid, false) AS expression
+			tx.readRendered({
+				sql: `SELECT conname AS name, pg_get_constraintdef(oid, false) AS expression
 				   FROM pg_catalog.pg_constraint
 				  WHERE conrelid = $1::pg_catalog.regclass
 				    AND conname = ANY($2::pg_catalog.text[])`,
-				[tempTableName, tempNames],
-			),
+				parameters: [tempTableName, tempNames],
+				...constraintTexts(tempTableName, tempNames),
+				scratch: true,
+			}),
 		);
 		const byTempName = new Map(
 			rows.map((row) => [
@@ -2090,6 +2182,19 @@ async function renderOwnedTableChecks(
 		}
 	}
 
+	const agree = (scope: ExpressionScope, declared: string, stored: string) =>
+		renderedChecksAgree(
+			scope,
+			{ text: declared, table: tempTableName },
+			{ text: stored, table: tempTableName },
+		);
+	await adapter.announce(
+		[...declaredByPhysicalName].map(
+			([physicalName, declared]) =>
+				(scope) =>
+					agree(scope, declared, live.checks.get(physicalName)!.expression),
+		),
+	);
 	const rendered: RenderedOwnedTableCheck[] = [];
 	for (const { physicalName } of request.checks) {
 		const liveCheck = live.checks.get(physicalName);
@@ -2097,13 +2202,7 @@ async function renderOwnedTableChecks(
 		let state: RenderedOwnedTableCheck['state'];
 		if (liveCheck === undefined) state = 'absent';
 		else if (declared === undefined) state = 'unrenderable';
-		else if (
-			!(await renderedChecksAgree(
-				adapter,
-				{ text: declared, table: tempTableName },
-				{ text: liveCheck.expression, table: tempTableName },
-			))
-		)
+		else if (!(await agree(adapter, declared, liveCheck.expression)))
 			state = 'definition-mismatch';
 		else state = liveCheck.validated ? 'healthy' : 'unvalidated';
 		rendered.push({ physicalName, state });
@@ -2111,58 +2210,70 @@ async function renderOwnedTableChecks(
 	return rendered;
 }
 
+interface OwnedTableChecksRequest extends OwnedTableChecks {
+	readonly schema: string;
+	readonly tempPrefix: string;
+}
+
+interface LiveTableChecks {
+	/** The requested CHECKs that exist; none when the table does not. */
+	readonly checks: ReadonlyMap<
+		string,
+		{ readonly expression: string; readonly validated: boolean }
+	>;
+}
+
+/** The live CHECKs of each request, in the order of the requests. */
 async function deparseOwnedTableChecks(
 	adapter: PgsqlCanonicalizationScope,
-	schema: string,
-	table: string,
-	constraintNames: readonly string[],
-): Promise<
-	Readonly<{
-		exists: boolean;
-		checks: ReadonlyMap<
-			string,
-			{ readonly expression: string; readonly validated: boolean }
-		>;
-	}>
-> {
-	const relationName = `${quoteIdent(schema, 'schema')}.${quoteIdent(table, 'table')}`;
-	const relation = await adapter.executeRaw<{ exists: boolean }>(
-		'SELECT pg_catalog.to_regclass($1::pg_catalog.text) IS NOT NULL AS exists',
-		[relationName],
+	requests: readonly OwnedTableChecksRequest[],
+): Promise<readonly LiveTableChecks[]> {
+	const wanted = requests.flatMap(({ schema, physicalTable, checks }, place) =>
+		checks.map(({ physicalName }) => ({
+			place: String(place),
+			relation: `${quoteIdent(schema, 'schema')}.${quoteIdent(physicalTable, 'table')}`,
+			name: physicalName,
+		})),
 	);
-	if (!requireServerBoolean(relation[0]?.exists, 'reading the table checks'))
-		return { exists: false, checks: new Map() };
 	const rows = await adapter.underCatalogPath((tx) =>
 		tx.executeRaw<{
+			place: string;
 			name: string;
 			expression: string;
 			validated: boolean;
 		}>(
-			`SELECT c.conname AS name,
+			`SELECT wanted.place,
+			        c.conname AS name,
 			        pg_catalog.pg_get_constraintdef(c.oid, false) AS expression,
 			        c.convalidated AS validated
-			   FROM pg_catalog.pg_constraint c
-			  WHERE c.conrelid = $1::pg_catalog.regclass
-			    AND c.contype = 'c'
-			    AND c.conname = ANY($2::pg_catalog.text[])`,
-			[relationName, constraintNames],
+			   FROM ROWS FROM (
+			          pg_catalog.unnest($1::pg_catalog.text[]),
+			          pg_catalog.unnest($2::pg_catalog.text[]),
+			          pg_catalog.unnest($3::pg_catalog.text[])
+			        ) AS wanted(place, relation, name)
+			   JOIN pg_catalog.pg_constraint c
+			     ON c.conrelid = pg_catalog.to_regclass(wanted.relation)
+			    AND c.conname = wanted.name
+			  WHERE c.contype = 'c'`,
+			[
+				wanted.map(({ place }) => place),
+				wanted.map(({ relation }) => relation),
+				wanted.map(({ name }) => name),
+			],
 		),
 	);
-	return {
-		exists: true,
-		checks: new Map(
-			rows.map((row) => [
-				row.name,
-				{
-					expression: stripNotValidSuffix(row.expression),
-					validated: requireServerBoolean(
-						row.validated,
-						'reading the table checks',
-					),
-				},
-			]),
-		),
-	};
+	const live = requests.map(
+		() => new Map<string, { expression: string; validated: boolean }>(),
+	);
+	for (const row of rows)
+		live[Number(row.place)]!.set(row.name, {
+			expression: stripNotValidSuffix(row.expression),
+			validated: requireServerBoolean(
+				row.validated,
+				'reading the table checks',
+			),
+		});
+	return live.map((checks) => ({ checks }));
 }
 
 async function deparseDatabaseIndexPredicate(
