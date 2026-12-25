@@ -159,9 +159,14 @@ describe('redactParams', () => {
 		['a text cell', '[{"c0":"1","c1":null},{"c0":"2","c1":"Bearer abc"}]'],
 		// The base64 text is {Bearer abc}.
 		['an array cell', '[{"c0":["e0JlYXJlciBhYmN9","AAAA","UTF8"]}]'],
+		['a document', '[{"c0":"{\\"token\\": \\"abc\\"}"}]'],
 	])('replaces the rows of a bind as a whole for %s (#2183)', (_, rows) => {
 		const sent = [rows, 'kept', 3];
-		const patterns = [...DEFAULT_REDACTION_PATTERNS, /^\{Bearer /];
+		const patterns = [
+			...DEFAULT_REDACTION_PATTERNS,
+			/^\{Bearer /,
+			/^\{"token":"abc"\}$/,
+		];
 		expect(redactParams(sent, { patterns })).toEqual(['[REDACTED]', 'kept', 3]);
 		expect(sent).toEqual([rows, 'kept', 3]);
 	});

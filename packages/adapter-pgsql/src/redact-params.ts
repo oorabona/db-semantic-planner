@@ -7,7 +7,8 @@
  * placeholder. Non-string values are passed through unchanged.
  *
  * The rows of an NQL bind are one JSON parameter. It is replaced as a whole
- * when one of its cells matches.
+ * when one of its cells matches. A document is also compared as
+ * `JSON.stringify` writes it, without the spaces that PostgreSQL adds.
  */
 
 export type RedactionPattern = string | RegExp;
@@ -69,13 +70,22 @@ function boundCells(value: unknown): string[] {
 		if (row === null || typeof row !== 'object') return [];
 		for (const [index, [key, cell]] of Object.entries(row).entries()) {
 			if (key !== `c${index}`) return [];
-			if (typeof cell === 'string') cells.push(cell);
+			if (typeof cell === 'string') cells.push(cell, ...compactJson(cell));
 			else if (Array.isArray(cell) && typeof cell[0] === 'string')
 				cells.push(Buffer.from(cell[0], 'base64').toString());
 			else if (cell !== null) return [];
 		}
 	}
 	return cells;
+}
+
+function compactJson(text: string): string[] {
+	if (!/^\s*[[{"]/.test(text)) return [];
+	try {
+		return [JSON.stringify(JSON.parse(text))];
+	} catch {
+		return [];
+	}
 }
 
 function matchesAnyPattern(
