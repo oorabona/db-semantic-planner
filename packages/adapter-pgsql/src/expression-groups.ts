@@ -88,6 +88,13 @@ export interface ExpressionGroupHost extends ExpressionScope {
 /** Raised by the scope that serves kept answers when it does not hold one. */
 class MissingAnswerError extends Error {}
 
+/**
+ * PostgreSQL ran another number of statements than the group holds. That
+ * happens when an authored default leaves a quote open and a later one closes
+ * it: the text is accepted, but the statements between became a part of it.
+ */
+class LostStatementError extends Error {}
+
 /** PostgreSQL stopped a group for a reason that says nothing on its expressions. */
 export class ExpressionGroupError extends Error {
 	constructor(
@@ -104,13 +111,7 @@ export class ExpressionGroupError extends Error {
 	}
 }
 
-/**
- * The cast to `regclass` refuses the whole read when a scratch table is missing.
- * That happens when an authored default leaves a quote open and a later one
- * closes it: PostgreSQL accepts the text, but the statements between are lost.
- * When both are on one table, its copy exists and a text is missing instead:
- * `read` then keeps no answer at all.
- */
+/** The cast to `regclass` refuses the whole read when a relation is missing. */
 const GROUPED_READ = `SELECT wanted.position::pg_catalog.text AS position, rendered.text
    FROM ROWS FROM (
           pg_catalog.unnest($1::pg_catalog.text[]),
@@ -243,20 +244,24 @@ export class ExpressionGroups {
 				.flatMap((request) => request.statements)
 				.map((statement) => [statementKey(statement), statement]),
 		);
-		const text = this.groupedText([...statements.values()]);
+		const lines = this.groupedLines([...statements.values()]);
 		const accepted = await this.attempt(phase, requests, async () => {
 			await this.host.pinSettings();
 			await this.host.transaction(async (tx) => {
 				if (tx.sendGroupedText === undefined)
 					throw new Error('This scope does not send grouped statements.');
-				await tx.sendGroupedText(text);
+				const ran = await tx.sendGroupedText(lines.join(';\n'));
+				if (ran !== lines.length)
+					throw new LostStatementError(
+						`PostgreSQL ran ${ran} of ${lines.length} statements.`,
+					);
 			});
 		});
 		if (accepted) for (const key of statements.keys()) this.passed.add(key);
 		return accepted;
 	}
 
-	private groupedText(statements: readonly ScratchStatement[]): string {
+	private groupedLines(statements: readonly ScratchStatement[]): string[] {
 		const { searchPath, settings } = this.facts;
 		const pathValue = (path: SearchPath) =>
 			path === 'session' ? searchPath : 'pg_catalog';
@@ -282,7 +287,7 @@ export class ExpressionGroups {
 				);
 		}
 		enter('session');
-		return lines.join(';\n');
+		return lines;
 	}
 
 	private async read(
@@ -311,19 +316,12 @@ export class ExpressionGroups {
 					: text,
 			);
 		let position = 0;
-		const answers = requests.map(({ key, read }) => ({
-			key,
-			scratch: read.scratch,
-			texts: read.texts.map(() => found.get(++position)),
-		}));
-		// A text without exactly one row is no answer: the step asks PostgreSQL.
-		const complete = answers.filter(({ texts }) =>
-			texts.every((text) => text !== undefined),
-		);
-		// A scratch text can be missing because another one swallowed its statement.
-		if (answers.some(isLostScratchText)) return;
-		for (const { key, texts } of complete)
-			this.answers.set(key, texts as readonly string[]);
+		for (const request of requests) {
+			const answer = request.read.texts.map(() => found.get(++position));
+			// A text without exactly one row is no answer: the step asks PostgreSQL.
+			if (answer.every((text) => text !== undefined))
+				this.answers.set(request.key, answer);
+		}
 	}
 
 	private async attempt(
@@ -335,7 +333,8 @@ export class ExpressionGroups {
 			await work();
 			return true;
 		} catch (error) {
-			if (this.isRefusal(error)) return false;
+			if (error instanceof LostStatementError || this.isRefusal(error))
+				return false;
 			throw new ExpressionGroupError(
 				phase,
 				requests.reduce((sum, { read }) => sum + read.texts.length, 0),
@@ -343,13 +342,6 @@ export class ExpressionGroups {
 			);
 		}
 	}
-}
-
-function isLostScratchText(answer: {
-	readonly scratch: boolean;
-	readonly texts: readonly (string | undefined)[];
-}): boolean {
-	return answer.scratch && answer.texts.includes(undefined);
 }
 
 interface HeldAnswers {

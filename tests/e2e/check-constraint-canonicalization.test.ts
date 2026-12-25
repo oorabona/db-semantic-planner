@@ -1663,6 +1663,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 			readonly defaults?: Readonly<Record<string, string>>;
 			readonly types?: Readonly<Record<string, ColumnIR['type']>>;
 			readonly dbTypes?: Readonly<Record<string, string>>;
+			readonly autoIncrement?: string;
 			readonly parent?: string;
 			readonly index?: true;
 		}
@@ -1689,6 +1690,9 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 									...(input.dbTypes?.[column] === undefined
 										? {}
 										: { originalDbType: input.dbTypes[column] }),
+									...(input.autoIncrement === column
+										? { autoIncrement: true }
+										: {}),
 									...(input.defaults?.[column] === undefined
 										? {}
 										: { default: { sql: input.defaults[column] } }),
@@ -2387,8 +2391,100 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				);
 				expect(kinds(wider)).toEqual(['add_column', 'add_column']);
 				expect(copies(wider.sent)).toBe(4);
+				// So does each other change of a column, here of one table.
+				for (const [change, back, expected] of [
+					['ADD extra integer', 'DROP extra', 'drop_column'],
+					[
+						'ALTER amount TYPE bigint',
+						'ALTER amount TYPE integer',
+						'alter_column_type',
+					],
+					[
+						'ALTER note DROP NOT NULL',
+						'ALTER note SET NOT NULL',
+						'alter_column_nullable',
+					],
+				]) {
+					await pool.query(`ALTER TABLE ${SCHEMA}.orders ${change}`);
+					const changed = await bothWays(session, inputs(authored));
+					expect([kinds(changed), copies(changed.sent)]).toEqual([
+						[expected],
+						3,
+					]);
+					await pool.query(`ALTER TABLE ${SCHEMA}.orders ${back}`);
+				}
 			}),
 		);
+
+		it('compares the other expressions of a table whose CHECK is refused', () =>
+			onSession(async (session) => {
+				const inputs = (check: string, list: string, last: string) =>
+					modelOf({
+						orders: {
+							types: { flag: 'boolean' },
+							checks: { orders_check: check },
+							defaults: { flag: list, amount: last },
+							predicates: { orders_index: list.replace("'a'", 'status') },
+						},
+					});
+				await create(inputs('amount > 0', "('a' IN ('a', 'b'))", '1'));
+				const result = await bothWays(
+					session,
+					inputs('missing_function(amount)', "('a' IN ('a', 'b'))", '2'),
+				);
+				expect(
+					result.changes?.map(({ kind, column }) => [kind, column]),
+				).toEqual([
+					['alter_column_default', 'amount'],
+					['drop_check_constraint', undefined],
+					['add_check_constraint', undefined],
+				]);
+				expect(result.warnings).toEqual([
+					'Could not canonicalize CHECK constraint "orders_check" on table "orders" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing_function(integer) does not exist',
+				]);
+			}));
+
+		it('changes the type of a column in the copy when the model asks for it', () =>
+			onSession(async (session) => {
+				const inputs = (type: string, check: string) =>
+					modelOf({
+						orders: {
+							types: { data: 'json' },
+							dbTypes: { data: type },
+							checks: { orders_check: check },
+						},
+					});
+				await create(inputs('json', 'data IS NOT NULL'));
+				// Only jsonb has this operator.
+				const result = await bothWays(session, inputs('jsonb', "data ? 'a'"));
+				expect(result.warnings).toEqual([]);
+				expect(kinds(result)).toEqual([
+					'add_check_constraint',
+					'alter_column_type',
+					'drop_check_constraint',
+				]);
+			}));
+
+		it('compares the CHECK of a table with an integer column that increments', () =>
+			onSession(async (session) => {
+				await pool.query(`
+					CREATE TABLE ${SCHEMA}.orders (
+						id serial PRIMARY KEY,
+						status character varying(255) NOT NULL,
+						amount integer NOT NULL,
+						CONSTRAINT orders_check CHECK (amount > 0))`);
+				const result = await bothWays(
+					session,
+					modelOf({
+						orders: {
+							types: { id: 'number' },
+							autoIncrement: 'id',
+							checks: { orders_check: 'amount > 0' },
+						},
+					}),
+				);
+				expect(result).toMatchObject({ changes: [], warnings: [] });
+			}));
 
 		it('leaves the type of a column declared json as it is in the database', () =>
 			onSession(async (session) => {

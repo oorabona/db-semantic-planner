@@ -643,8 +643,10 @@ An event trigger sees this work. `TimeZone`, `DateStyle`, `IntervalStyle`, `sear
 `standard_conforming_strings` are put back after each statement on a temporary table. A trigger that
 changes another setting can change what is compared. When expressions are sent together, a trigger that
 reads the text of the running query, with `current_query()` for example, sees many statements at once.
-The expressions of a table then share one temporary copy of it, so there are fewer temporary tables,
-and they are not created in the same order as one expression at a time.
+The expressions of an existing table then share a temporary copy of it, with a second copy when its
+columns change and a text must be read a second time. So there are fewer temporary tables than with one
+expression at a time, they are not created in the same order, and each holds several expressions: a
+trigger that decides on what else a temporary table holds can change what is compared.
 
 ## Application steps
 
