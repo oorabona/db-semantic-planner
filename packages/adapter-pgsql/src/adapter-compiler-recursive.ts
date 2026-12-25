@@ -215,7 +215,7 @@ export function createPlanReportForQuery(
 	if (binding?.besideWrite && included)
 		throw new InvalidOperationError(
 			'NQL relation read after a write',
-			`'${included.relation}' of the binding '${query.from}' would be read as it was before the write, because both are in one statement. Run the write first, then the read, or run the program with orm.nql.`,
+			`'${included.relation}' of the binding '${query.from}' would be read as it was before the write, because both are in one statement. Run the write first, then the read in another program.`,
 		);
 	const decisions =
 		model && relations

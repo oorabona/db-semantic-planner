@@ -741,8 +741,9 @@ export function createBindingIncludeDecisions(
 	model: ModelIR,
 	dialectCapabilities?: DialectCapabilities,
 ): PlanDecision[] {
+	if (!intent.include?.length) return [];
 	const provenIncludes = getProvenBindingIncludes(intent, relations);
-	return (intent.include ?? []).flatMap((include, index) => {
+	return intent.include.flatMap((include, index) => {
 		if (dialectCapabilities?.supportsJsonAgg === false) {
 			throw bindingFinalIncludeError(
 				intent.from,
