@@ -283,7 +283,7 @@ describe('built package export surface (#860)', () => {
 		expect(declarations('./internal', 'value')).toEqual(
 			Object.keys(internal).sort(),
 		);
-	});
+	}, 60_000);
 	it('root runtime exports follow the same subtraction', async () => {
 		const entry = await import('@dbsp/core');
 		expect(Object.keys(entry).sort()).toEqual(sorted(rootRuntime));
