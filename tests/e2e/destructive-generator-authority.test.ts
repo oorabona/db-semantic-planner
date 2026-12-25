@@ -1284,7 +1284,15 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					`constraint "employees_code_key" ${employees}`,
 					'removed',
 				),
-				address: { kind: 'constraint', name: 'employees_code_key' },
+				address: {
+					kind: 'constraint',
+					name: 'employees_code_key',
+					parent: expect.objectContaining({
+						kind: 'table',
+						schema: '$S',
+						name: 'employees',
+					}),
+				},
 				left: kept,
 				// A managed table the plan removes first: the refusal still names
 				// the constraint, not the plan's first address.
@@ -1296,7 +1304,15 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					table('employees', { code: { type: 'bigint', nullable: true } }),
 				],
 				detail: cannot(`column "code" ${employees}`, 'changed'),
-				address: { kind: 'column', name: 'code' },
+				address: {
+					kind: 'column',
+					name: 'code',
+					parent: expect.objectContaining({
+						kind: 'table',
+						schema: '$S',
+						name: 'employees',
+					}),
+				},
 				left: kept,
 			},
 			{
@@ -1307,7 +1323,15 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					'removed',
 					`${unknown}; containment closure is undecidable`,
 				),
-				address: { kind: 'column', name: 'code' },
+				address: {
+					kind: 'column',
+					name: 'code',
+					parent: expect.objectContaining({
+						kind: 'table',
+						schema: '$S',
+						name: 'employees',
+					}),
+				},
 				left: kept,
 			},
 			{
