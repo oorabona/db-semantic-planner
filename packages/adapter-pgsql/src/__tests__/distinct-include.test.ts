@@ -120,3 +120,50 @@ describe('DISTINCT-VECTOR: DISTINCT with join include does not leak vector colum
 		expect(sql, 'Should NOT contain JOIN').not.toMatch(/\bjoin\b/i);
 	});
 });
+
+describe('DISTINCT compares the related rows of a JSON include (#2117)', () => {
+	const read = () =>
+		buildOrm().select('symbols').columns(['name']).include('parents');
+	const list =
+		"COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'symbol_id', __t__.symbol_id) ORDER BY __t__.id ASC NULLS LAST) FROM symbol_parents AS __t__ WHERE __t__.symbol_id = symbols.id), '[]'::json)";
+
+	it('reads them as jsonb, which has an equality', () => {
+		expect(read().distinct().dump().sql).toBe(
+			`SELECT DISTINCT symbols.name, CAST(${list} AS pg_catalog.jsonb) AS parents_json FROM symbols`,
+		);
+	});
+
+	it.each([
+		['without DISTINCT', () => read(), 'SELECT symbols.name'],
+		[
+			'under DISTINCT ON, which compares its own columns only',
+			() => read().distinctOn('name'),
+			'SELECT DISTINCT ON (name) symbols.name',
+		],
+	])('leaves them as they are %s', (_case, build, select) => {
+		expect(build().dump().sql).toBe(
+			`${select}, ${list} AS parents_json FROM symbols`,
+		);
+	});
+
+	it('reads the lists of an NQL binding as jsonb, whatever type the column has', () => {
+		const { model } = schema({
+			employees: { id: { type: 'integer', primaryKey: true } },
+			reviews: {
+				id: { type: 'integer', primaryKey: true },
+				employeeId: ref('employees', { inverse: 'reviews' }),
+				stored: { type: 'json', dbType: 'json' },
+				binary: { type: 'json', dbType: 'jsonb' },
+			},
+		});
+		const orm = createOrm({
+			model,
+			adapter: createPgCompileOnlyAdapter({ model }),
+		});
+		const { sql } = orm.nql`employees | select id | bind e
+e | select distinct reviews.stored as stored, reviews.binary as binary`.dump();
+		expect(sql).toBe(
+			'WITH e AS (SELECT employees.id FROM employees) SELECT DISTINCT CAST((SELECT COALESCE(json_agg(rc_0.stored ORDER BY CAST(rc_0.stored AS text) NULLS LAST), \'[]\'::json) FROM reviews AS rc_0 WHERE rc_0."employeeId" = e.id) AS pg_catalog.jsonb) AS stored, CAST((SELECT COALESCE(json_agg(rc_1."binary" ORDER BY CAST(rc_1."binary" AS text) NULLS LAST), \'[]\'::json) FROM reviews AS rc_1 WHERE rc_1."employeeId" = e.id) AS pg_catalog.jsonb) AS "binary" FROM e',
+		);
+	});
+});

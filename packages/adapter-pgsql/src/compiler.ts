@@ -93,6 +93,7 @@ import { compileCondition } from './condition-compiler.js';
 import {
 	canonicalDbTypeParts,
 	catalogTypeFromDeclaration,
+	isDeclaredEnumType,
 	normalizeIdentifierForComparison,
 	renderColumnDbType,
 	serialTransportType,
@@ -148,10 +149,10 @@ import {
 } from './handlers/types.js';
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
-import { listValueNode } from './included-values.js';
+import { emitsJsonDocument } from './json-array-cells.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
-import { inheritedOutput, resultSlotForOutput } from './projection-envelope.js';
+import { inheritedOutput } from './projection-envelope.js';
 import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
@@ -166,7 +167,6 @@ import {
 import { assertConditionRootRecorded } from './resolved-condition-roots.js';
 import {
 	inheritedProjection,
-	type ListRead,
 	type RequestedRead,
 	type ResultProjection,
 	writtenRead,
@@ -515,6 +515,7 @@ export type CompiledTargetRecord = {
 		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
+		readonly jsonDocument?: true;
 	};
 	readonly unnamed?: true;
 	readonly transportName?: string;
@@ -639,6 +640,8 @@ function cursorTransport(
 			keepsDistinctness?: true;
 	  }
 	| undefined {
+	// A declared enum can share its name with a built-in type.
+	if (isDeclaredEnumType(declaration)) return undefined;
 	const physical = renderColumnDbType(declaration);
 	const { base, isArray } = splitDbType(physical);
 	if (isArray) return undefined;
@@ -829,15 +832,12 @@ export interface CompilerOptions {
 	readonly deriveFkColumnName?: FkColumnDerivation;
 	/** ModelIR for type-aware parameter casting in WHERE clauses */
 	readonly model?: import('@dbsp/types').ModelIR;
-	readonly typeLookupModel?: import('@dbsp/types').ModelIR | undefined;
 	/** Query-local CTE/binding names that must not be schema-qualified. */
 	readonly bindingNames?: BindingNameRegistry;
 	readonly scope?: QueryScope;
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;
 	/** Compiles a scalar subquery body that core resolved as a nested select. */
 	readonly compileNestedSelect?: NestedSelectCompiler;
-	/** Collects how the values of each relation list are read. */
-	readonly listReads?: ListRead[];
 }
 
 export class PlanCompiler {
@@ -847,7 +847,6 @@ export class PlanCompiler {
 	private readonly defaultPk: string;
 	private readonly deriveFk: FkColumnDerivation;
 	private readonly model: import('@dbsp/types').ModelIR | undefined;
-	private readonly typeLookupModel: import('@dbsp/types').ModelIR | undefined;
 	private readonly dialectCapabilities: DialectCapabilities | undefined;
 	private readonly bindingNames: BindingNameRegistry | undefined;
 	private readonly scope: QueryScope | undefined;
@@ -855,7 +854,6 @@ export class PlanCompiler {
 		| RelationTargetProjectionRegistry
 		| undefined;
 	private readonly nestedSelectCompiler: NestedSelectCompiler | undefined;
-	private readonly listReads: ListRead[] | undefined;
 	/** Mutable state shared with extracted condition/value compilation functions */
 	private state: HandlerCompilerState = {
 		parameters: [],
@@ -882,6 +880,8 @@ export class PlanCompiler {
 	private keylessJoinProjections = new Map<string, Node[]>();
 	/** CTE nodes from include handlers (e.g., CTE strategy) */
 	private pendingCtes: Node[] = [];
+	/** Targets whose value is a JSON list of related rows built by this compiler. */
+	private readonly relatedListTargets = new WeakSet<Node>();
 	/** Local aliases for binding relation-column scalar subqueries. */
 	private bindingRelationColumnSubqueryIndex = 0;
 	/**
@@ -920,13 +920,11 @@ export class PlanCompiler {
 		this.defaultPk = options.defaultPkColumnName ?? DEFAULT_PK_COLUMN;
 		this.deriveFk = options.deriveFkColumnName ?? defaultFkDerivation;
 		this.model = options.model ?? undefined;
-		this.typeLookupModel = options.typeLookupModel;
 		this.dialectCapabilities = options.dialectCapabilities;
 		this.bindingNames = options.bindingNames;
 		this.scope = options.scope;
 		this.relationTargetProjections = options.relationTargetProjections;
 		this.nestedSelectCompiler = options.compileNestedSelect;
-		this.listReads = options.listReads;
 	}
 
 	/** Build immutable context for handler-based WHERE compilation */
@@ -952,7 +950,6 @@ export class PlanCompiler {
 				relationTargetProjections: this.relationTargetProjections,
 			}),
 			...(this.model != null && { model: this.model }),
-			typeLookupModel: this.typeLookupModel,
 			compileCustomFnFilter: buildCustomFnFilter,
 		} as HandlerCompilerContext;
 	}
@@ -1363,7 +1360,6 @@ export class PlanCompiler {
 				relationTargetProjections: this.relationTargetProjections,
 			}),
 			...(this.model != null && { model: this.model }),
-			typeLookupModel: this.typeLookupModel,
 			...(plan.rootsResolved && { rootsResolved: true }),
 			...this.conditionIndexes(plan),
 			...(this.nestedSelectCompiler !== undefined && {
@@ -1590,50 +1586,8 @@ export class PlanCompiler {
 			isAncestors: recursive.direction === 'up',
 			maxDepth: recursive.maxDepth,
 			selectColumn: fields.selectedColumn!,
-			listValue: (value) =>
-				this.listValue(
-					value,
-					fields.selectedColumn!,
-					this.bodyRange(relatedAlias, fields.targetTable),
-				),
 			ctx: this.createHandlerContext(plan, plan.rootTable),
 		});
-	}
-
-	/** A value of a relation list, with the entry of `listReads` that reads it. */
-	private listValue(
-		value: Node,
-		column: string,
-		source: RelationBinding,
-	): Node {
-		if (this.listReads === undefined) return value;
-		const emitted = (
-			value as { ColumnRef?: { fields?: { String?: { sval?: string } }[] } }
-		).ColumnRef?.fields?.at(-1)?.String?.sval;
-		const output = this.emittedColumnDescriptor(
-			column,
-			source,
-			undefined,
-			emitted ?? column,
-		);
-		return listValueNode(
-			value,
-			output === undefined
-				? undefined
-				: {
-						slot: resultSlotForOutput({
-							...output,
-							logicalKey: output.logicalKey ?? column,
-						}),
-						// A computed value or another list can hold lists itself.
-						...(output.source.kind === 'modelColumn' &&
-							output.shape.kind === 'scalar' &&
-							output.producerColumn !== undefined && {
-								column: output.producerColumn,
-							}),
-					},
-			this.listReads,
-		);
 	}
 
 	private compileBindingRelationColumnSubquery(
@@ -1858,11 +1812,6 @@ export class PlanCompiler {
 				relatedAlias,
 				handlerContext,
 			);
-			const listed = this.listValue(
-				relatedColumn,
-				fields.selectedColumn!,
-				this.bodyRange(relatedAlias, fields.targetTable),
-			);
 			const fromNode = hasCompleteManyToManyProof
 				? innerJoin(
 						relatedTable,
@@ -1905,7 +1854,7 @@ export class PlanCompiler {
 							{
 								ResTarget: {
 									val: coalesceExpr([
-										funcCall('json_agg', [listed], {
+										funcCall('json_agg', [relatedColumn], {
 											orderBy: [
 												sortBy(
 													typeCast(relatedColumn, 'text'),
@@ -2370,6 +2319,7 @@ export class PlanCompiler {
 				}),
 				...requestedReadOf(inherited),
 				...(inherited.arrayFamily && { arrayFamily: true }),
+				...(inherited.jsonDocument && { jsonDocument: true }),
 			};
 		}
 		if (binding.logicalTable === undefined) return undefined;
@@ -2496,6 +2446,7 @@ export class PlanCompiler {
 							shape: { kind: 'scalar', cardinality: 'one' },
 							...(nativeArrayType !== undefined && { nativeArrayType }),
 							...(arrayFamily && { arrayFamily: true }),
+							...(emitsJsonDocument(value) && { jsonDocument: true }),
 						},
 					};
 		if (fields?.at(-1) && 'A_Star' in fields.at(-1)!) {
@@ -2834,12 +2785,15 @@ export class PlanCompiler {
 							plan,
 							this.dialectCapabilities,
 						);
-						targetList.push({
+						const target: Node = {
 							ResTarget: {
 								val: node,
 								...(decision.alias ? { name: decision.alias } : {}),
 							},
-						});
+						};
+						if (trusted.cardinality === 'many')
+							this.relatedListTargets.add(target);
+						targetList.push(target);
 						break;
 					}
 					if (this.isNqlBindingRoot(plan)) {
@@ -2933,6 +2887,7 @@ export class PlanCompiler {
 			precompiled ?? this.compileIncludeViaHandler(decision, plan);
 		if (includeResult.targets) {
 			for (const target of includeResult.targets) {
+				if (decision.choice === 'json_agg') this.relatedListTargets.add(target);
 				targetList.push(target);
 				const fields = (
 					target as {
@@ -3052,6 +3007,9 @@ export class PlanCompiler {
 										shape: inherited.shape,
 										...(inherited.producerColumn && {
 											producerColumn: inherited.producerColumn,
+										}),
+										...(inherited.jsonDocument && {
+											jsonDocument: true as const,
 										}),
 										...(inherited.agreedConversion && {
 											agreedConversion: inherited.agreedConversion,
@@ -3829,6 +3787,18 @@ export class PlanCompiler {
 		};
 	}
 
+	/**
+	 * Read the lists of related rows as `jsonb`: SELECT DISTINCT compares every
+	 * value of a row, and PostgreSQL has no equality for `json`.
+	 */
+	private compareRelatedLists(targets: readonly Node[]): void {
+		for (const target of targets) {
+			if (!this.relatedListTargets.has(target)) continue;
+			const { ResTarget } = target as { ResTarget: { val: Node } };
+			ResTarget.val = typeCast(ResTarget.val, 'pg_catalog.jsonb');
+		}
+	}
+
 	private compileSelect(plan: SimplifiedPlanReport): Node {
 		const decisions = mergeDuplicateJoinIncludeDecisions(
 			plan.decisions,
@@ -3979,6 +3949,7 @@ export class PlanCompiler {
 		}
 
 		flushRootWhere();
+		if (distinct === true) this.compareRelatedLists(targetList);
 
 		const having = plan.rawHaving
 			? this.compilePositionCondition(

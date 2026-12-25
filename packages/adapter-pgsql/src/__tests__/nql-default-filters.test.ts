@@ -303,7 +303,7 @@ const cases = [
 				"Default filter for table 'posts' is not supported at NQL.query.select.columns[1].relation.",
 		},
 		unfiltered: {
-			sql: 'WITH u AS (SELECT users.id FROM users) SELECT u.id, (SELECT COALESCE(json_agg(CAST(ROW(\'dbsp:0\', to_json(rc_0.title)) AS text) ORDER BY CAST(rc_0.title AS text) NULLS LAST), \'[]\'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS "authored.title" FROM u',
+			sql: 'WITH u AS (SELECT users.id FROM users) SELECT u.id, (SELECT COALESCE(json_agg(rc_0.title ORDER BY CAST(rc_0.title AS text) NULLS LAST), \'[]\'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS "authored.title" FROM u',
 			params: [],
 		},
 	},
@@ -329,7 +329,7 @@ const cases = [
 				"Default filter for table 'nodes' is not supported at NQL.query.select.columns[1].relation.",
 		},
 		unfiltered: {
-			sql: 'WITH n AS (SELECT nodes.id, nodes."parentId" FROM nodes) SELECT n.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE __n.id = n."parentId" UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN nodes AS __n ON __n.id = __rc_0."parentId" WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(CAST(ROW(\'dbsp:0\', to_json(__rc_0.name)) AS text) ORDER BY __rc_0.__depth), \'[]\'::json) FROM __rc_0) AS "ascendant.name" FROM n',
+			sql: 'WITH n AS (SELECT nodes.id, nodes."parentId" FROM nodes) SELECT n.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE __n.id = n."parentId" UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN nodes AS __n ON __n.id = __rc_0."parentId" WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.name ORDER BY __rc_0.__depth), \'[]\'::json) FROM __rc_0) AS "ascendant.name" FROM n',
 			params: [],
 		},
 	},
@@ -342,7 +342,7 @@ const cases = [
 				"Default filter for table 'nodes' is not supported at NQL.query.select.columns[1].relation.",
 		},
 		unfiltered: {
-			sql: 'WITH n AS (SELECT nodes.id, nodes."parentId" FROM nodes) SELECT n.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE __n."parentId" = n.id UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN nodes AS __n ON __n."parentId" = __rc_0.id WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(CAST(ROW(\'dbsp:0\', to_json(__rc_0.name)) AS text) ORDER BY __rc_0.__depth), \'[]\'::json) FROM __rc_0) AS "descendant.name" FROM n',
+			sql: 'WITH n AS (SELECT nodes.id, nodes."parentId" FROM nodes) SELECT n.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE __n."parentId" = n.id UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN nodes AS __n ON __n."parentId" = __rc_0.id WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.name ORDER BY __rc_0.__depth), \'[]\'::json) FROM __rc_0) AS "descendant.name" FROM n',
 			params: [],
 		},
 	},
@@ -356,7 +356,7 @@ const cases = [
 				"Default filter for table 'nodes' is not supported at NQL.query.select.columns[1].relation.",
 		},
 		unfiltered: {
-			sql: 'WITH n AS (SELECT nodes.id, nodes."parentId" FROM nodes) SELECT n.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE __n.id = n."parentId" UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN nodes AS __n ON __n.id = __rc_0."parentId" WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(CAST(ROW(\'dbsp:0\', to_json(__rc_0.name)) AS text) ORDER BY __rc_0.__depth), \'[]\'::json) FROM __rc_0) AS "ascendant.name", (WITH RECURSIVE __rc_1 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE __n."parentId" = n.id UNION ALL SELECT __n.*, __rc_1.__depth + 1 AS __depth, __rc_1.__visited || __n.id AS __visited FROM __rc_1 JOIN nodes AS __n ON __n."parentId" = __rc_1.id WHERE __rc_1.__depth < 10 AND __n.id <> ALL (__rc_1.__visited)) SELECT COALESCE(json_agg(CAST(ROW(\'dbsp:1\', to_json(__rc_1.name)) AS text) ORDER BY __rc_1.__depth), \'[]\'::json) FROM __rc_1) AS "descendant.name" FROM n',
+			sql: 'WITH n AS (SELECT nodes.id, nodes."parentId" FROM nodes) SELECT n.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE __n.id = n."parentId" UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN nodes AS __n ON __n.id = __rc_0."parentId" WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.name ORDER BY __rc_0.__depth), \'[]\'::json) FROM __rc_0) AS "ascendant.name", (WITH RECURSIVE __rc_1 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE __n."parentId" = n.id UNION ALL SELECT __n.*, __rc_1.__depth + 1 AS __depth, __rc_1.__visited || __n.id AS __visited FROM __rc_1 JOIN nodes AS __n ON __n."parentId" = __rc_1.id WHERE __rc_1.__depth < 10 AND __n.id <> ALL (__rc_1.__visited)) SELECT COALESCE(json_agg(__rc_1.name ORDER BY __rc_1.__depth), \'[]\'::json) FROM __rc_1) AS "descendant.name" FROM n',
 			params: [],
 		},
 	},
@@ -470,7 +470,7 @@ const cases = [
 				"Default filter for table 'postTags' is not supported at NQL.query.select.columns[1].junction.",
 		},
 		unfiltered: {
-			sql: 'WITH p AS (SELECT posts.id FROM posts) SELECT p.id, (SELECT COALESCE(json_agg(CAST(ROW(\'dbsp:0\', to_json(rc_0.name)) AS text) ORDER BY CAST(rc_0.name AS text) NULLS LAST), \'[]\'::json) FROM tags AS rc_0 JOIN "postTags" AS rc_1 ON rc_0.id = rc_1."tagId" WHERE rc_1."postId" = p.id) AS "tags.name" FROM p',
+			sql: 'WITH p AS (SELECT posts.id FROM posts) SELECT p.id, (SELECT COALESCE(json_agg(rc_0.name ORDER BY CAST(rc_0.name AS text) NULLS LAST), \'[]\'::json) FROM tags AS rc_0 JOIN "postTags" AS rc_1 ON rc_0.id = rc_1."tagId" WHERE rc_1."postId" = p.id) AS "tags.name" FROM p',
 			params: [],
 		},
 	},

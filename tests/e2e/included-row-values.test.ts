@@ -80,9 +80,6 @@ const TYPES = {
 	],
 	doc: ['jsonb', 'jsonb', `'{"a":[1,2]}'`, { a: [1, 2] }],
 	doc_null: ['jsonb', 'jsonb', `'null'`, null],
-	// Values written like the ones that the adapter marks itself.
-	marked: ['text', 'text', `'(dbsp:0,20,7)'`, '(dbsp:0,20,7)'],
-	marked_doc: ['jsonb', 'jsonb', `'["(dbsp:0,20,7)"]'`, ['(dbsp:0,20,7)']],
 	raw_doc: [
 		'json',
 		{ type: 'json', dbType: 'json' },
@@ -226,7 +223,6 @@ const db = schema({
 		midId: ref('mids', { as: 'mid', inverse: 'leaves' }),
 		...declared,
 	},
-	copies: { id, v: { type: 'jsonb', nullable: true } },
 	shops: { id, opened: 'date', ...arrays },
 	sales: {
 		id,
@@ -334,22 +330,15 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 			? {
 					doc: '{"a": [1, 2]}',
 					doc_null: 'null',
-					marked_doc: '["(dbsp:0,20,7)"]',
 					raw_doc: '{"escape":"\\u0000"}',
 				}
 			: {};
 	const check = (full: Row | undefined, empty: Row | undefined) => {
 		// A jsonb value stays a document inside the JSON of its row.
-		const {
-			doc: _doc,
-			doc_null: _null,
-			marked_doc: _marked,
-			...rest
-		} = typed(full);
+		const { doc: _doc, doc_null: _null, ...rest } = typed(full);
 		const {
 			doc: _expectedDoc,
 			doc_null: _expectedNull,
-			marked_doc: _expectedMarked,
 			...expected
 		} = { ...VALUES, ...documents } as Row;
 		expect(rest).toEqual(expected);
@@ -434,41 +423,6 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 			check(byId(reports, 4), byId(reports, 5));
 		},
 	);
-
-	it('reads the lists that follow a bind', async () => {
-		const lists = (relation: string) =>
-			NAMES.map((column) => `${relation}.${column} as ${column}`).join(', ');
-		const nql = (program: string): Promise<Row[]> =>
-			orm.nql(Object.assign([program], { raw: [program] })).all();
-		const at = (row: Row | undefined, index: number) =>
-			Object.fromEntries(NAMES.map((column) => [column, row?.[column][index]]));
-
-		const tops = await nql(
-			`tops | select id | bind t\nt | select id, ${lists('mids')}`,
-		);
-		expect(NAMES.map((column) => byId(tops, 1)?.[column].length)).toEqual(
-			NAMES.map(() => 1),
-		);
-		expect(NAMES.map((column) => byId(tops, 2)?.[column].length)).toEqual(
-			NAMES.map(() => 4),
-		);
-		check(at(byId(tops, 1), 0), at(byId(tops, 2), 3));
-		expect(at(byId(tops, 1), 0)).toMatchObject({
-			doc: { a: [1, 2] },
-			doc_null: null,
-			marked_doc: ['(dbsp:0,20,7)'],
-		});
-		check(at(byId(tops, 2), 1), at(byId(tops, 2), 2));
-
-		const mids = await nql(
-			`mids | select id | bind m\nm | select id, ${lists('descendant')}`,
-		);
-		check(at(byId(mids, 1), 1), at(byId(mids, 1), 3));
-		check(at(byId(mids, 3), 0), at(byId(mids, 3), 1));
-		expect(at(byId(mids, 5), 0)).toEqual(
-			Object.fromEntries(NAMES.map((column) => [column, undefined])),
-		);
-	});
 });
 
 describe('included rows by entry point', () => {
@@ -606,135 +560,6 @@ sales | where id = 1 | select id, shop.*`.all(),
 		).toEqual([
 			{ id: 1, shop: { id: 1, opened: new Date(2026, 0, 2), ...ARRAY_VALUES } },
 		]);
-	});
-});
-
-describe('a list that follows a bind', () => {
-	const SOURCE = `shops | select id | bind s
-s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
-`;
-	const nql = async (program: string) => {
-		const source = SOURCE + program;
-		return ormOn(await getTestPool()).nql(
-			Object.assign([source], { raw: [source] }),
-		);
-	};
-	const first = [2n, WIDE];
-	const second = [2n, 3n];
-
-	it.each([
-		['by name', 'l | select id, v', [first, second]],
-		['by star', 'l', [first, second]],
-		[
-			'renamed twice',
-			'l | select id, v as w | bind r\nr | select id, w as v',
-			[first, second],
-		],
-		[
-			'through coalesce',
-			'l | select id, coalesce(v, null) as v',
-			[first, second],
-		],
-		[
-			'through coalesce in a bind',
-			'l | select id, coalesce(v, null) as v | bind r\nr | select id, v',
-			[first, second],
-		],
-		[
-			'through case',
-			'l | select id, case when id = 1 then v else null end as v',
-			[first, null],
-		],
-		[
-			'beside another JSON value',
-			`l | select id, case when id = 1 then v else '["a", 1]' end as v`,
-			[first, ['a', 1]],
-		],
-		[
-			'beside a list that travels as JSON',
-			'l | select id, case when id = 1 then v else n end as v',
-			[first, [3, 4]],
-		],
-		[
-			'in each branch of a set operation',
-			'l | select id, v | union all (l | select id, v)',
-			[first, first, second, second],
-		],
-		[
-			'in the last branch of a set operation',
-			'l | select id, null as v | union all (l | select id, v)',
-			[null, first, null, second],
-		],
-		[
-			'in a with clause',
-			'with c as (l | select id, v)\nc | select id, v',
-			[first, second],
-		],
-		[
-			'read by a with clause',
-			'with c as (s | select id, sales.amount as v)\nc | select id, v',
-			[first, second],
-		],
-		[
-			'in a scalar subquery',
-			'shops | select id, (l | where id = 1 | select v) as v',
-			[first, first],
-		],
-		[
-			'inside another list',
-			'l | select id, v as amount, id as shopId | bind sales\ns | select id, sales.amount as v',
-			[[first], [second]],
-		],
-	])('keeps its values %s', async (_name, program, expected) => {
-		const rows: Row[] = await (await nql(program)).all();
-		const lists = rows
-			.map((row) => ({ id: row.id, v: row.v }))
-			.sort((left, right) => left.id - right.id || (left.v === null ? -1 : 0));
-		expect(lists.map(({ v }) => v)).toEqual(expected);
-	});
-
-	it('keeps its values in a relation selected with flat', async () => {
-		const rows = await (
-			await nql(
-				'l | select id, v as opened | bind shops\nsales | where id = 3 | select id, shop.opened | flat',
-			)
-		).all();
-		expect(rows).toEqual([{ id: 3, 'shop.opened': second }]);
-	});
-
-	it('gives dates of the server type, not text', async () => {
-		const [row] = await (await nql('l | where id = 1 | select t')).all();
-		expect(row).toEqual({
-			t: [
-				new Date('2026-01-02T03:04:05.000Z'),
-				new Date('2026-01-03T03:04:05.000Z'),
-			],
-		});
-	});
-
-	it('is stored as the JSON of its values', async () => {
-		const pool = await getTestPool();
-		await pool.query(
-			`CREATE TABLE ${SCOPE}.copies (id integer PRIMARY KEY, v jsonb)`,
-		);
-		try {
-			const program = `${SOURCE}l | select id, v | bind c\ninsert into copies from c`;
-			await ormOn(pool)
-				.nql(Object.assign([program], { raw: [program] }))
-				.run();
-			expect(
-				(
-					await pool.query(
-						`SELECT id, v::text FROM ${SCOPE}.copies ORDER BY id`,
-					)
-				).rows,
-			).toEqual([
-				{ id: 1, v: `[2, ${WIDE}]` },
-				{ id: 2, v: '[2, 3]' },
-			]);
-		} finally {
-			await pool.query(`DROP TABLE ${SCOPE}.copies`);
-		}
 	});
 });
 

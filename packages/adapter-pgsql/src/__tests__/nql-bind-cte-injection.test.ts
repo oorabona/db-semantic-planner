@@ -2892,7 +2892,7 @@ describe('characterisation: relation columns and bindings over local relations (
 		const nql =
 			'users | select id | bind u\nu | select id, authored.amount as amount | bind users\nposts | select id, authorId | bind b\nb | select author.amount as seen';
 		expect(compiled(nql).sql).toBe(
-			`WITH u AS (SELECT users.id FROM users), users AS (SELECT u.id, (SELECT COALESCE(json_agg(CAST(ROW('dbsp:0', CAST(pg_typeof(COALESCE(rc_0.amount, NULL)) AS oid), rc_0.amount) AS text) ORDER BY CAST(rc_0.amount AS text) NULLS LAST), '[]'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS amount FROM u), b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen FROM b`,
+			`WITH u AS (SELECT users.id FROM users), users AS (SELECT u.id, (SELECT COALESCE(json_agg(rc_0.amount ORDER BY CAST(rc_0.amount AS text) NULLS LAST), '[]'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS amount FROM u), b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen FROM b`,
 		);
 		expect(metadata(nql)).toEqual([]);
 	});

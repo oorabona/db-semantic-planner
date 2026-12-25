@@ -1,5 +1,4 @@
 import {
-	copyDefaultFilters,
 	planInScope,
 	requireServerBoolean,
 	resolveFromlessExpression,
@@ -8,6 +7,7 @@ import {
 } from '@dbsp/core/internal';
 import {
 	connectPgCheckout,
+	isExclusivePgCheckout,
 	lostPgCheckout,
 	notePgCheckoutError,
 	queryPgCheckout,
@@ -59,6 +59,7 @@ import type {
 	DumpMeta,
 	ExplainReadOptions,
 	ExpressionIntent,
+	IncludePayloadShape,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -202,6 +203,7 @@ import {
 import {
 	dbTypeCastTarget,
 	fixedWidthArrayCastTarget,
+	isDeclaredEnumType,
 	renderColumnDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -228,7 +230,6 @@ import { registerPgGroupedTextSender } from './grouped-text.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
 import {
 	includedValueShapes,
-	type JsonValues,
 	readIncludedValues,
 	type TextParserOf,
 } from './included-values.js';
@@ -302,7 +303,6 @@ import {
 	bindResultProjection,
 	encodeResultProjection,
 	fixedResultSlots,
-	type ListRead,
 	materializeResultRow,
 	type ResultProjection,
 	type ResultSlot,
@@ -547,7 +547,7 @@ const failedIncludedReads = new WeakMap<object, { readonly error: unknown }>();
 /** Runs while the statement holds its client; the failure is raised after it. */
 function readResultIncludes(
 	result: QueryResult,
-	includes: JsonValues,
+	includes: readonly IncludePayloadShape[],
 	parserOf: TextParserOf,
 	deferredParsers?: DeferredFieldParser[],
 ): void {
@@ -646,7 +646,7 @@ import {
 type StreamRowMapper<T> = {
 	readonly positional?: true;
 	readonly arrayInput?: readonly ArrayInputSite[];
-	readonly includes?: JsonValues | undefined;
+	readonly includes?: readonly IncludePayloadShape[] | undefined;
 	readonly read: (result: QueryResult) => T[];
 };
 
@@ -878,7 +878,7 @@ type StatementExecutionOptions = {
 	/** Tell a JSON null from SQL NULL in the rows of a consumed NQL binding. */
 	readonly markJsonNulls?: boolean;
 	/** Includes whose values are read with the parsers of the executing client. */
-	readonly includes?: JsonValues | undefined;
+	readonly includes?: readonly IncludePayloadShape[] | undefined;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -1028,9 +1028,8 @@ export class PgAdvisoryLockOptionsError extends Error {
  * not the cause: `55P03` is also raised by `FOR UPDATE NOWAIT`, and `57014` is also
  * raised by an external cancel (e.g. `pg_cancel_backend`). There is no locale-stable
  * structured field that separates the timeout from the other cause, so the message
- * text is deliberately NOT parsed. dbsp never emits `NOWAIT` itself, so a `55P03`
- * here is the configured `lock_timeout` unless the caller's own raw SQL used
- * `NOWAIT`; a `57014` is the configured `statement_timeout` unless the backend was
+ * text is deliberately NOT parsed. A `55P03` here is the configured `lock_timeout`
+ * unless the statement used `NOWAIT` (the `noWait()` of a query, or raw SQL); a `57014` is the configured `statement_timeout` unless the backend was
  * cancelled from outside. Inspect `cause` when that distinction matters.
  */
 export class PgTransactionTimeoutError extends Error {
@@ -1112,6 +1111,18 @@ function poolClientTransactionOpen(client: PoolClient): boolean | undefined {
 	if (status === 'T' || status === 'E') return true;
 	if (status === 'I') return false;
 	return undefined;
+}
+
+/**
+ * Whether a savepoint could only be refused, as no transaction is open. The
+ * status is the one of the last answer, so a `BEGIN` still without answer does
+ * not show: the operation that keeps the client awaits its own, and a client
+ * lent by a caller never qualifies.
+ */
+function isOutsideTransaction(client: PoolClient): boolean {
+	return (
+		isExclusivePgCheckout(client) && poolClientTransactionOpen(client) === false
+	);
 }
 
 function isPgErrorWithCode(error: unknown, code: string): boolean {
@@ -1771,6 +1782,17 @@ function transactionTimeoutErrorOrOriginal(
 	return classifyPgsqlTransactionTimeout(error, options) ?? error;
 }
 
+/** Reads a setting as PostgreSQL sent it, whatever parsers the application set. */
+const SERVER_TEXT = { positional: true, serverText: true } as const;
+
+function shownSetting(result: QueryResult): string {
+	const row = result.rows[0] as unknown as readonly unknown[] | undefined;
+	const value = row?.[0];
+	if (typeof value !== 'string')
+		throw new Error('SHOW did not return a string value');
+	return value;
+}
+
 const transactionTimeoutSupport = new WeakMap<PoolClient, boolean>();
 const transactionSessions = new WeakMap<PoolClient, PgTransactionSession>();
 
@@ -2381,18 +2403,7 @@ type NqlWriteSourceContext = {
 	readonly forwardBindings?: ReadonlySet<string>;
 	readonly recursiveNames?: BindingNameRegistry;
 	readonly pendingOutputNames?: ReadonlyMap<string, ReadonlySet<string>>;
-	/** How the lists of a program that only returns rows are read. */
-	readonly listReads?: ListRead[];
 };
-
-function withListReads(
-	deps: AdapterCompilerDeps,
-	context: Pick<NqlWriteSourceContext, 'listReads'> | undefined,
-): AdapterCompilerDeps {
-	return context?.listReads === undefined
-		? deps
-		: { ...deps, listReads: context.listReads };
-}
 
 function* legacyPredicateSources(
 	where: WhereIntent | undefined,
@@ -3566,9 +3577,10 @@ function nqlArrayCaptureQuery(
 function declaredNativeArray(column: {
 	readonly originalDbType?: string;
 	readonly originalDbTypeSchema?: string;
+	readonly originalDbTypeSchemaScope?: 'target' | 'absolute';
 }): boolean {
 	const type = column.originalDbType?.trim();
-	if (type === undefined) return false;
+	if (type === undefined || isDeclaredEnumType(column)) return false;
 	return (
 		isKnownNativeArrayType(type) ||
 		(column.originalDbTypeSchema === 'pg_catalog' &&
@@ -5078,17 +5090,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			const queryFromBinding = hasBindingName(bindingNames, bundle.query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
-			const scanFilters = options?.defaultFilters
-				? copyDefaultFilters(
-						options.defaultFilters,
-						(table) => !hasBindingName(bindingNames, table),
-					)
-				: undefined;
 			const issued = issuedReadPlan(
 				bundle.query,
 				bindingNames,
 				deps.scope,
-				scanFilters,
+				options?.defaultFilters,
 			);
 			const suppliedPlan =
 				getRelationalReadPolicy(bundle.query) === undefined
@@ -5117,25 +5123,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									},
 									{ classifySource },
 								)));
-			return compileSelectEnvelope<T>(
-				planReport,
-				options,
-				withListReads(deps, writeSources),
-			);
+			const compiled = compileSelectEnvelope<T>(planReport, options, deps);
+			return compiled;
 		}
 		if (bundle.cteQuery !== undefined) {
 			const compiled = compileCteQueryEnvelope<T>(
 				bundle.cteQuery,
 				options,
-				withListReads(
-					this.buildCompileDeps(
-						options,
-						model,
-						bindingNames,
-						bindingProjections,
-					),
-					writeSources,
-				),
+				this.buildCompileDeps(options, model, bindingNames, bindingProjections),
 				bindingProjections,
 			);
 			guardCompiledQuery(finalizeEnvelope<T>(compiled), 'NQL CTE query');
@@ -5150,7 +5145,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						options,
 						bindingNames,
 						bindingProjections,
-						writeSources,
 					),
 					'NQL set operation',
 				),
@@ -5331,10 +5325,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			builtBindings,
 			writableBindings,
 			previewedBindings: previewed,
-			...(bundle.mutation === undefined &&
-				[...(bundle.mutationBindings?.keys() ?? [])].every((name) =>
-					bundle.runtimeBindings?.has(name),
-				) && { listReads: [] }),
 			record(mutation, source, declaredBody) {
 				writePositions.add(ctes.length);
 				if (source.kind === 'query') {
@@ -5683,7 +5673,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const mode =
 			bundle.mutation || bundle.mutationBindings?.size ? 'write' : 'read';
 		const original = guardCompiledQuery(
-			finalizeEnvelope<T>(envelope, mode, writeSources.listReads),
+			finalizeEnvelope<T>(envelope, mode),
 			'NQL bundle',
 		);
 		const filtered = applyNqlWriteSourceFilters(
@@ -5721,7 +5711,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				ast,
 			}),
 			mode,
-			writeSources.listReads,
 		);
 	}
 
@@ -6267,7 +6256,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		options?: CompileOptions,
 		bindingNames?: BindingNameRegistry,
 		bindingProjections?: NqlBindingProjectionRegistry,
-		lists?: Pick<NqlWriteSourceContext, 'listReads'>,
 	): CompiledQuery<T> {
 		validateRecursiveSetOperation(intent, model, this.dialectCapabilities);
 		const compileFn: SetOperationLeafCompiler = (query) => {
@@ -6305,11 +6293,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								},
 								{ classifySource },
 							);
-			return compileSelectEnvelope(
-				planReport,
-				options,
-				withListReads(deps, lists),
-			);
+			const compiled = compileSelectEnvelope(planReport, options, deps);
+			return compiled;
 		};
 		const envelope = compileSetOperationEnvelopeImpl(intent, compileFn);
 		return guardCompiledQuery(finalizeEnvelope<T>(envelope), 'set operation');
@@ -6440,7 +6425,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(producer !== undefined && { markJsonNulls: true }),
 				includes: includedValueShapes(
 					guardedQuery.hydrationPlan?.includePayloads,
-					statementProjection?.listReads,
 				),
 				// dbsp reads the private positions of these results itself.
 				...((cursorSlots !== undefined || matchInput !== undefined) && {
@@ -6661,7 +6645,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(arrayInput !== undefined && { arrayInput }),
 				includes: includedValueShapes(
 					guardedQuery.hydrationPlan?.includePayloads,
-					statementProjection?.listReads,
 				),
 				read: (result: QueryResult<unknown[]>) => {
 					const { fields, rows } = result;
@@ -6863,6 +6846,54 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/**
 	 * Internal: Stream with an existing client using cursors.
 	 */
+	/** Runs one cursor statement under the stream's own limits, if it has any. */
+	private async executeStreamStatement(
+		limits: ResolvedPgsqlTransactionBeginOptions | undefined,
+		client: PoolClient,
+		sql: string,
+		parameters: readonly unknown[] | undefined,
+		options: StatementExecutionOptions,
+	): Promise<QueryResult> {
+		const scopeToken = options.allowedScopeToken ?? this.scopeToken;
+		const scope = this.findClientScope(client, scopeToken);
+		if (limits === undefined || limits.timeoutStatements.length === 0 || !scope)
+			return this.executeConnectionStatement(client, sql, parameters, options);
+
+		this.assertCanUseClient(client, scopeToken);
+		const run = (
+			text: string,
+			values?: readonly unknown[],
+			statementOptions: StatementExecutionOptions = {},
+		) =>
+			this.executeConnectionStatementUnlocked(
+				client,
+				text,
+				values,
+				{ ...statementOptions, allowClosingScope: true },
+				scopeToken,
+			);
+		// One lock for the group: no other query of dbsp runs under these limits.
+		return this.runWithScopeStatementLock(scope.state, async () => {
+			const previous: string[] = [];
+			for (const { parameter } of limits.timeoutStatements) {
+				const shown = await run(`SHOW ${parameter}`, undefined, SERVER_TEXT);
+				// statement_timeout is set last and restored first.
+				previous.unshift(
+					setLocalTransactionTimeoutSql(parameter, shownSetting(shown)),
+				);
+			}
+			try {
+				for (const limit of limits.timeoutStatements) await run(limit.sql);
+				const result = await run(sql, parameters, options);
+				for (const statement of previous) await run(statement);
+				return result;
+			} catch (error) {
+				// The rollback that must follow also restores the limits.
+				throw transactionTimeoutErrorOrOriginal(error, limits);
+			}
+		});
+	}
+
 	private async *streamWithClient<T>(
 		client: PoolClient,
 		sql: string,
@@ -6871,6 +6902,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		mapRows: StreamRowMapper<T>,
 		allowedScopeToken?: DbspScopeToken,
 		recoverFromFetchFailure?: () => Promise<void>,
+		limits?: ResolvedPgsqlTransactionBeginOptions,
 	): AsyncIterableIterator<T> {
 		// Generate unique cursor name
 		const cursorName = generateCursorName();
@@ -6886,7 +6918,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			parameters,
 			declaration.length,
 		);
-		await this.executeConnectionStatement(
+		await this.executeStreamStatement(
+			limits,
 			client,
 			declaration + sql,
 			parameters as unknown[],
@@ -6902,7 +6935,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			// Fetch in batches
 			while (true) {
 				fetching = true;
-				const result = await this.executeConnectionStatement(
+				const result = await this.executeStreamStatement(
+					limits,
 					client,
 					`FETCH FORWARD ${chunkSize} FROM ${cursorName}`,
 					undefined,
@@ -7002,21 +7036,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		if (this.adapterManagedTransaction) {
 			this.assertCanUseClient(client, this.scopeToken);
-			if (
-				options.isolationLevel !== undefined ||
-				options.readOnly !== undefined ||
-				options.timeoutStatements.length > 0
-			) {
-				yield* this.streamWithManagedClientSavepointScope<T>(
-					client,
-					sql,
-					parameters,
-					chunkSize,
-					mapRows,
-					options,
-				);
-				return;
+			for (const option of ['isolationLevel', 'readOnly'] as const) {
+				if (options[option] !== undefined)
+					throw new PgTransactionOptionsError(
+						`The stream option ${option} applies to a whole transaction, and this stream runs inside transaction(). Set ${option} on the top-level transaction.`,
+					);
 			}
+			// No savepoint: the caller can use the transaction between two rows.
 			yield* this.streamWithClient<T>(
 				client,
 				sql,
@@ -7025,6 +7051,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				mapRows,
 				this.scopeToken,
 				this.scopeState?.streamFailureRecovery,
+				options,
 			);
 			return;
 		}
@@ -8091,6 +8118,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		successAction: SavepointTransactionSuccessAction = 'release',
 		options?: ResolvedPgsqlTransactionOptions,
 	): Promise<T> {
+		if (isOutsideTransaction(client))
+			return this.transactionWithClientTransaction(
+				client,
+				fn,
+				childObserver,
+				successAction === 'rollback' ? 'rollback' : 'commit',
+				options,
+			);
 		return this.transactionWithManagedClientSavepointScope(
 			client,
 			fn,
@@ -8410,14 +8445,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				scopeToken,
 				scopeState,
 				`SHOW ${statement.parameter}`,
+				SERVER_TEXT,
 			);
-			const value = result.rows[0]?.[statement.parameter];
-			if (typeof value !== 'string') {
-				throw new Error(
-					`SHOW ${statement.parameter} did not return a string value`,
-				);
-			}
-			snapshot.push({ parameter: statement.parameter, value });
+			snapshot.push({
+				parameter: statement.parameter,
+				value: shownSetting(result),
+			});
 		}
 
 		await this.applyTransactionTimeouts(
@@ -9564,7 +9597,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return (
 			this.client !== undefined &&
 			!this.adapterManagedTransaction &&
-			!this.adapterManagedPinnedConnection
+			!this.adapterManagedPinnedConnection &&
+			!isOutsideTransaction(this.client)
 		);
 	}
 
@@ -9887,7 +9921,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		markJsonNulls = false,
 		deferParsers = false,
 		serverText = false,
-		includes?: JsonValues,
+		includes?: readonly IncludePayloadShape[],
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],

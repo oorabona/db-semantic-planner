@@ -4908,7 +4908,7 @@ articles | select title, author.missing`.all(),
 u | select id, authored.amount as amount | bind users
 posts | select id, authorId | bind b
 b | select author.amount as seen`.all(),
-		).toEqual([{ seen: [39n, 42n] }, { seen: [39n, 42n] }]);
+		).toEqual([{ seen: [39, 42] }, { seen: [39, 42] }]);
 	});
 
 	it('converts a relation column read through a binding root (#1237)', async () => {

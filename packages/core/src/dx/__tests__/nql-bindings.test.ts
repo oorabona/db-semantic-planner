@@ -1271,7 +1271,7 @@ active_users | select posts.title`.dump();
 		const bundle = expectCompiledNqlBundle(compile.mock.calls[0]?.[0]);
 		expect(bundle.query?.from).toBe('active_users');
 		expect(dump.sql).toMatch(
-			/\(SELECT COALESCE\(json_agg\(CAST\(ROW\('dbsp:0', to_json\(rc_\d+\.title\)\) AS text\) ORDER BY CAST\(rc_\d+\.title AS text\) NULLS LAST\), '\[\]'::json\) FROM posts AS rc_\d+ WHERE rc_\d+\."userId" = active_users\.id\) AS "posts\.title"/i,
+			/\(SELECT COALESCE\(json_agg\(rc_\d+\.title ORDER BY CAST\(rc_\d+\.title AS text\) NULLS LAST\), '\[\]'::json\) FROM posts AS rc_\d+ WHERE rc_\d+\."userId" = active_users\.id\) AS "posts\.title"/i,
 		);
 		expect(dump.sql).not.toMatch(/\bJOIN\s+"?posts"?/i);
 	});
@@ -1296,7 +1296,7 @@ projected_posts | select id, tags.name`.dump();
 		expect(bundle.query?.from).toBe('projected_posts');
 		expect(dump.sql).toMatch(/^WITH projected_posts AS \(/);
 		expect(dump.sql).toMatch(
-			/\(SELECT COALESCE\(json_agg\(CAST\(ROW\('dbsp:0', to_json\(rc_\d+\.name\)\) AS text\) ORDER BY CAST\(rc_\d+\.name AS text\) NULLS LAST\), '\[\]'::json\) FROM tags AS rc_\d+ JOIN post_tags AS rc_\d+ ON rc_\d+\.id = rc_\d+\.tag_id WHERE rc_\d+\.post_id = projected_posts\.id\) AS "tags\.name"/i,
+			/\(SELECT COALESCE\(json_agg\(rc_\d+\.name ORDER BY CAST\(rc_\d+\.name AS text\) NULLS LAST\), '\[\]'::json\) FROM tags AS rc_\d+ JOIN post_tags AS rc_\d+ ON rc_\d+\.id = rc_\d+\.tag_id WHERE rc_\d+\.post_id = projected_posts\.id\) AS "tags\.name"/i,
 		);
 		expect(dump.sql).not.toMatch(/WHERE rc_\d+\.id = projected_posts\.id/i);
 	});
@@ -2536,7 +2536,7 @@ update users set active = ${true} where id in (new_user) | select id`.all();
 		expect(() => {
 			nql`insert into users set name = ${'Alice'} | bind new_user
 users | select id`.dump();
-		}).toThrow(/must include a `returning` clause/);
+		}).toThrow(/but returns no rows\. Add '\| select <columns>' before/);
 	});
 
 	it('fails loud when a later statement references a non-projected mutation binding column', () => {

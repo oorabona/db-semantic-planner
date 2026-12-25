@@ -350,7 +350,7 @@ n | select id, ascendant.name`.dump(),
 projected_posts | select id, tags.name`.dump();
 
 			expect({ sql, params }).toEqual({
-				sql: "WITH projected_posts AS (SELECT posts.id FROM posts) SELECT projected_posts.id, (SELECT COALESCE(json_agg(CAST(ROW('dbsp:0', to_json(rc_0.name)) AS text) ORDER BY CAST(rc_0.name AS text) NULLS LAST), '[]'::json) FROM tags AS rc_0 JOIN post_tags AS rc_1 ON rc_0.id = rc_1.tag_id WHERE rc_1.post_id = projected_posts.id) AS \"tags.name\" FROM projected_posts",
+				sql: 'WITH projected_posts AS (SELECT posts.id FROM posts) SELECT projected_posts.id, (SELECT COALESCE(json_agg(rc_0.name ORDER BY CAST(rc_0.name AS text) NULLS LAST), \'[]\'::json) FROM tags AS rc_0 JOIN post_tags AS rc_1 ON rc_0.id = rc_1.tag_id WHERE rc_1.post_id = projected_posts.id) AS "tags.name" FROM projected_posts',
 				params: [],
 			});
 		});
@@ -361,7 +361,7 @@ projected_posts | select id, tags.name`.dump();
 projected_posts | select id, tags.name, tags.slug`.dump();
 
 			expect({ sql, params }).toEqual({
-				sql: 'WITH projected_posts AS (SELECT posts.id FROM posts) SELECT projected_posts.id, (SELECT COALESCE(json_agg(CAST(ROW(\'dbsp:0\', to_json(rc_0.name)) AS text) ORDER BY CAST(rc_0.name AS text) NULLS LAST), \'[]\'::json) FROM tags AS rc_0 JOIN "postTags" AS rc_1 ON rc_0.id = rc_1."tagId" WHERE rc_1."postId" = projected_posts.id) AS "tags.name", (SELECT COALESCE(json_agg(CAST(ROW(\'dbsp:1\', to_json(rc_2.slug)) AS text) ORDER BY CAST(rc_2.slug AS text) NULLS LAST), \'[]\'::json) FROM tags AS rc_2 JOIN "postTags" AS rc_3 ON rc_2.id = rc_3."tagId" WHERE rc_3."postId" = projected_posts.id) AS "tags.slug" FROM projected_posts',
+				sql: 'WITH projected_posts AS (SELECT posts.id FROM posts) SELECT projected_posts.id, (SELECT COALESCE(json_agg(rc_0.name ORDER BY CAST(rc_0.name AS text) NULLS LAST), \'[]\'::json) FROM tags AS rc_0 JOIN "postTags" AS rc_1 ON rc_0.id = rc_1."tagId" WHERE rc_1."postId" = projected_posts.id) AS "tags.name", (SELECT COALESCE(json_agg(rc_2.slug ORDER BY CAST(rc_2.slug AS text) NULLS LAST), \'[]\'::json) FROM tags AS rc_2 JOIN "postTags" AS rc_3 ON rc_2.id = rc_3."tagId" WHERE rc_3."postId" = projected_posts.id) AS "tags.slug" FROM projected_posts',
 				params: [],
 			});
 		});

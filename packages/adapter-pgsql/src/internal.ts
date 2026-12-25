@@ -42,7 +42,7 @@ export {
 	managedSchemaDiff,
 	needsDataMigration,
 } from './ddl/schema-diff.js';
-export { showIncludedValues } from './included-values.js';
+export { includedValueShapes, showIncludedValues } from './included-values.js';
 export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {
@@ -50,7 +50,6 @@ export {
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
-export { listReadsFor } from './result-projection.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
 export type {
 	PgApplicationStepTx,

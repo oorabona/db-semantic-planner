@@ -1278,7 +1278,7 @@ function enumTransitionSQL(
 		...(column.default === undefined || column.default === null
 			? []
 			: [
-					`ALTER TABLE ONLY ${target} ALTER COLUMN ${name} SET DEFAULT ${formatDefault(column.default)};`,
+					`ALTER TABLE ONLY ${target} ALTER COLUMN ${name} SET DEFAULT ${formatDefault(column.default, schemaName)};`,
 				]),
 	];
 }
@@ -1303,7 +1303,9 @@ function upAddColumn(
 			? ' NOT NULL'
 			: '';
 	const def =
-		col.default !== undefined ? ` DEFAULT ${formatDefault(col.default)}` : '';
+		col.default !== undefined
+			? ` DEFAULT ${formatDefault(col.default, schemaName)}`
+			: '';
 	const unique = col.unique ? ' UNIQUE' : '';
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD COLUMN ${quoteIdent(col.name, 'alias')} ${typeName}${notNull}${def}${unique};`;
 }
@@ -1338,7 +1340,7 @@ function upAlterColumnDefault(
 	if (def === undefined || def === null) {
 		return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} DROP DEFAULT;`;
 	}
-	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def)};`;
+	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def, schemaName)};`;
 }
 
 function addColumnUniqueSQL(
@@ -1950,7 +1952,7 @@ function changeToDownSQL(
 				};
 			}
 			return {
-				sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault)};`,
+				sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault, schemaName)};`,
 				// Allowlisted: restores the recorded prior default value.
 				destructive: false,
 			};
@@ -2578,7 +2580,7 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 		if (!col.nullable && typeName !== 'SERIAL' && typeName !== 'BIGSERIAL')
 			parts.push('NOT NULL');
 		if (col.default !== undefined)
-			parts.push(`DEFAULT ${formatDefault(col.default)}`);
+			parts.push(`DEFAULT ${formatDefault(col.default, schemaName)}`);
 		if (col.unique) parts.push('UNIQUE');
 		// S-2: validate collation name before quoting — uses quoteCollation which
 		// accepts locale strings like `en_US.utf8`, `en-US-x-icu`, `C.UTF-8`
@@ -2665,6 +2667,6 @@ function addForeignKeyClause(
 // M-6: formatDefault is now a thin alias for the shared formatSqlDefault from phases/utils.
 // The duplicate implementations in migration-sql.ts, table-operations.ts, and ddl-generator.ts
 // have been consolidated. See formatSqlDefault in packages/adapter-pgsql/src/ddl/phases/utils.ts.
-function formatDefault(value: unknown): string {
-	return formatSqlDefault(value, 'migration-sql default');
+function formatDefault(value: unknown, schema: string | undefined): string {
+	return formatSqlDefault(value, 'migration-sql default', schema);
 }

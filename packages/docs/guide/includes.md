@@ -336,7 +336,7 @@ console.log(dump.plan?.decisions);
 
 If the planner emits a performance warning (e.g., potential N+1), it appears in `dump.plan?.warnings`.
 
-`defaultIncludeStrategy` applies only to non-recursive includes. Recursive includes always use `cte`; a recursive relation hint must be `auto` or `cte`. A non-recursive include refuses `cte` when it is the strategy selected, from a relation hint or a default (an explicit `join` is selected first), except that an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node) refuses a `cte` hint and does not apply a `cte` default. The first relation step of an NQL read from a bound source (`p | select *, author.*`) is planned as `json_agg` whatever the relation hint. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
+`defaultIncludeStrategy` applies only to non-recursive includes. Recursive includes always use `cte`; a recursive relation hint must be `auto` or `cte`. A non-recursive include refuses `cte` when it is the strategy selected, from a relation hint or a default (an explicit `join` is selected first), except that an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node) refuses a `cte` hint and does not apply a `cte` default. An NQL include read from a bound source (`p | select *, author.posts.*`) is the exception: each of its relation steps is planned as `json_agg`, whatever the hint. For every other non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
 
 Include options are honoured or refused at every depth. Limits must be non-negative
 safe integers. `json_agg` honours field-only `orderBy` with or without a limit;
@@ -380,7 +380,7 @@ A declared column of an included row has the value that selecting the same colum
 | `numeric[]` | An array with the exact text of each element |
 | Other arrays, `interval`, `point` and other types | What the parser of the connection returns |
 
-`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. `stream()` gives the read values in the transport field.
+`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. A column of a to-many relation or of a hierarchy selected after a `bind` is a list of JSON values: a `bigint` or a `decimal` in it is a number and can lose digits. `stream()` gives the read values in the transport field.
 
 Rows that travel as JSON (`json_agg` and recursive includes) keep the value that JSON holds in two cases:
 
@@ -388,20 +388,6 @@ Rows that travel as JSON (`json_agg` and recursive includes) keep the value that
 - A column that the schema does not declare, when the include takes every column (`sales.*`) of a named query over `select *`. Name the column in the include, as in `sales.extra`, to read it like a selected one.
 
 In that same form, PostgreSQL turns the whole row into `jsonb`, declared columns included, so it refuses a native `json` document that holds `\u0000`. Name the columns in the include, or use `sales.* | flat`.
-
-#### Lists that follow a `bind`
-
-A column of a to-many relation or of a hierarchy selected after a `bind` is a list, and each value of the list follows the same rule:
-
-```text
-authors | select id | bind a
-a | select id, posts.views as views, posts.published_at as published
--- views: [7n, 9007199254740993n], published: [Date, Date]
-```
-
-The list keeps these values through a rename, another `bind`, `coalesce`, `case`, a set operation and a CTE. `orm.nql<T>` uses the caller's type: declare the elements as `bigint`, `string` or `Date` there.
-
-A program that writes, such as `insert into copies from a`, stores the list as plain JSON: numbers with all their digits, and dates as text.
 
 A non-recursive include returns its rows under the name of its relation at every depth: `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, and `include('users', { via: 'author' })` returns `author`. A recursive include keeps the written name, also with `via`.
 

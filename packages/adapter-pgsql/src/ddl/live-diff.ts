@@ -48,6 +48,7 @@ import {
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
 import { observedPgConstraints } from '../physical-model/observed-constraints.js';
+import { assertModelTarget } from '../schema-binding.js';
 import {
 	declaredSequenceNamesFromInventory,
 	LegacySequenceNameError,
@@ -859,6 +860,7 @@ async function compareLiveSchema(
 ): Promise<SchemaDiff> {
 	if (typeof options?.schema !== 'string' || options.schema.length === 0)
 		throw new PgPhysicalModelInputError('schema');
+	assertModelTarget(desired, options.schema);
 	const physicalDesired =
 		options?.physicalIndexModel ??
 		(options?.dbCasing === undefined
