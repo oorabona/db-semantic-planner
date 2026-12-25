@@ -524,6 +524,31 @@ async function removalContainment(
  * Executes the in-memory, just-presented generator material.  It never reads
  * a generator run back by id: that persisted row remains review-only.
  */
+function quotedName(...parts: readonly (string | undefined)[]): string {
+	return parts
+		.filter((part): part is string => part !== undefined)
+		.map((part) => `"${part.replaceAll('"', '""')}"`)
+		.join('.');
+}
+
+/**
+ * A refusal of an object dbsp holds no record of, which the operator may still
+ * change by hand: name it, say why, and give the statement to run.
+ */
+function unownedObjectDetail(
+	address: LedgerAddress,
+	removal: boolean,
+	reasons: readonly string[],
+	statements: readonly string[],
+): string {
+	const parent = address.parent;
+	const object =
+		parent === undefined
+			? `${address.kind} ${quotedName(address.schema, address.name)}`
+			: `${address.kind} ${quotedName(address.name)} of ${parent.kind} ${quotedName(parent.schema, parent.name)}`;
+	return `${object} cannot be ${removal ? 'removed' : 'changed'}: dbsp holds no record that it created it (${reasons.join('; ')}). To ${removal ? 'remove' : 'change'} it anyway, run ${statements.join(' ')} yourself, then run dbsp apply again`;
+}
+
 export async function executeGeneratorPlan(input: {
 	/**
 	 * A pg pool or checked-out PoolClient. A connected standalone pg.Client is
@@ -608,6 +633,7 @@ export async function executeGeneratorPlan(input: {
 		  }
 		| undefined;
 	let destructiveClosureReplanRequired = false;
+	let unownedRefusal: string | undefined;
 	const partial = (detail: string): GeneratorExecutionResult =>
 		completedStepKeys.length === 0
 			? { outcome: 'execution-failed', detail }
@@ -1729,7 +1755,7 @@ export async function executeGeneratorPlan(input: {
 							{ kind: 'removal', address },
 							{ ...lockedAuthority.evidence, containment: 'undecidable' },
 						);
-						if (decision.kind === 'destructive-decision-refused')
+						if (decision.kind === 'destructive-decision-refused') {
 							destructiveRefusal = {
 								withheldAuthority:
 									withheldDestructiveAuthority({
@@ -1737,6 +1763,19 @@ export async function executeGeneratorPlan(input: {
 										containment: 'undecidable',
 									}) ?? 'destructive containment authority',
 							};
+							if (
+								attachedPartition === undefined &&
+								lockedAuthority.evidence.ownership !== 'managed-by-me' &&
+								lockedAuthority.evidence.operatorAcceptance ===
+									'destructive-plan-accepted'
+							)
+								unownedRefusal = unownedObjectDetail(
+									address,
+									true,
+									decision.reasons,
+									step.statementBundle.statements.map(({ sql }) => sql),
+								);
+						}
 						return decision;
 					}
 					const decision = decideDestructiveDecision(
@@ -1753,12 +1792,24 @@ export async function executeGeneratorPlan(input: {
 						},
 						lockedAuthority.evidence,
 					);
-					if (decision.kind === 'destructive-decision-refused')
+					if (decision.kind === 'destructive-decision-refused') {
 						destructiveRefusal = {
 							withheldAuthority:
 								withheldDestructiveAuthority(lockedAuthority.evidence) ??
 								'destructive authority',
 						};
+						if (
+							lockedAuthority.evidence.ownership !== 'managed-by-me' &&
+							lockedAuthority.evidence.operatorAcceptance ===
+								'destructive-plan-accepted'
+						)
+							unownedRefusal = unownedObjectDetail(
+								address,
+								step.classification === 'removal',
+								decision.reasons,
+								step.statementBundle.statements.map(({ sql }) => sql),
+							);
+					}
 					return decision;
 				},
 				...(input.observer === undefined ? {} : { observer: input.observer }),
@@ -1956,9 +2007,11 @@ export async function executeGeneratorPlan(input: {
 			if (executed.kind !== 'executed-destructive-outcome')
 				return {
 					outcome: 'destructive-authority-refused',
-					detail: destructiveClosureReplanRequired
-						? `${executed.reason}; destructive closure changed under lock; replan required`
-						: executed.reason,
+					detail:
+						unownedRefusal ??
+						(destructiveClosureReplanRequired
+							? `${executed.reason}; destructive closure changed under lock; replan required`
+							: executed.reason),
 					...(destructiveRefusal === undefined &&
 					withheldDestructiveAuthorityFromReason(executed.reason) === undefined
 						? {}

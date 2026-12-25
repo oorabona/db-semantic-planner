@@ -1266,6 +1266,64 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 		);
 
+		const unknown = 'ownership is unknown; catalogue identity is differs';
+		it.each([
+			{
+				change: 'the UNIQUE constraint of a column',
+				columns: { code: { type: 'integer', nullable: true } },
+				detail: `constraint "employees_code_key" of table "$S"."employees" cannot be removed: dbsp holds no record that it created it (${unknown}). To remove it anyway, run ALTER TABLE "$S"."employees" DROP CONSTRAINT IF EXISTS "employees_code_key"; yourself, then run dbsp apply again`,
+				after: { constraints: [], columns: ['id', 'code'] },
+			},
+			{
+				change: 'the type of a column',
+				columns: { code: { type: 'bigint', nullable: true } },
+				detail: `column "code" of table "$S"."employees" cannot be changed: dbsp holds no record that it created it (${unknown}). To change it anyway, run ALTER TABLE "$S"."employees" ALTER COLUMN "code" TYPE BIGINT; yourself, then run dbsp apply again`,
+				after: {
+					constraints: [{ conname: 'employees_code_key' }],
+					columns: ['id', 'code'],
+				},
+			},
+			{
+				change: 'a column',
+				columns: {},
+				detail: `column "code" of table "$S"."employees" cannot be removed: dbsp holds no record that it created it (${unknown}; containment closure is undecidable). To remove it anyway, run ALTER TABLE "$S"."employees" DROP COLUMN "code"; yourself, then run dbsp apply again`,
+				after: { constraints: [], columns: ['id'] },
+			},
+		])(
+			'names $change its CREATE TABLE wrote and the statement to run (#1919)',
+			async ({ columns, detail, after }) => {
+				const { result, rows, schema } = await run({
+					ddl: [
+						'CREATE TABLE $S.employees (id integer NOT NULL, code integer UNIQUE)',
+					],
+					managed: [['table', 'employees']],
+					source: source([table('employees', columns)]),
+				});
+				expect(unnamed(result, schema)).toEqual({
+					outcome: 'destructive-authority-refused',
+					detail,
+					refusal: { withheldAuthority: 'destructive ownership authority' },
+				});
+				const unique = () =>
+					rows(
+						"SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = '$S.employees'::regclass AND contype = 'u'",
+					);
+				expect(await unique()).toEqual([{ conname: 'employees_code_key' }]);
+				// The statement it names is the one PostgreSQL runs.
+				await rows(
+					/run (.*) yourself/.exec(detail)![1]!.replaceAll('"$S"', '$S'),
+				);
+				expect({
+					constraints: await unique(),
+					columns: (
+						await rows(
+							"SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = '$S.employees'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+						)
+					).map(({ attname }) => attname),
+				}).toEqual(after);
+			},
+		);
+
 		it('removes an unused enum before a sequence takes its name', async () => {
 			const { result, rows } = await run({
 				ddl: ["CREATE TYPE $S.tone AS ENUM ('low')"],
