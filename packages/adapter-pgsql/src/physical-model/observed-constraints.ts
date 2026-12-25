@@ -18,9 +18,19 @@ export interface PgObservedUniqueConstraint {
 	};
 }
 
+/** The options of a primary key, or of a UNIQUE constraint on one column, that a schema cannot declare. */
+export interface PgObservedKeyOptions {
+	readonly table: string;
+	readonly name: string;
+	/** The column of the UNIQUE constraint; absent for the primary key. */
+	readonly column?: string;
+	readonly options: string;
+}
+
 /** Catalogue constraints that a snapshot carries beside its tables. */
 export interface PgObservedConstraints {
 	readonly unique: readonly PgObservedUniqueConstraint[];
+	readonly keyOptions?: readonly PgObservedKeyOptions[];
 }
 
 /** The constraints that a table declares, in the form the catalogue's are read in. */
@@ -100,7 +110,10 @@ export function observedPgConstraints(
 	const observed = (
 		model as ModelIR & { [pgObservedConstraints]?: PgObservedConstraints }
 	)[pgObservedConstraints];
-	if (observed === undefined || observed.unique.length === 0) {
+	if (
+		observed === undefined ||
+		(observed.unique.length === 0 && !observed.keyOptions?.length)
+	) {
 		return undefined;
 	}
 	const columnsOf = new Map(
@@ -119,6 +132,14 @@ export function observedPgConstraints(
 				)
 			);
 		}),
+		...(observed.keyOptions && {
+			keyOptions: observed.keyOptions.filter(({ table, column }) => {
+				const columns = columnsOf.get(table);
+				return (
+					columns !== undefined && (column === undefined || columns.has(column))
+				);
+			}),
+		}),
 	};
 }
 
@@ -130,6 +151,17 @@ export function physicalizeObservedPgConstraints(
 	const observed = observedPgConstraints(model);
 	if (observed === undefined) return undefined;
 	return Object.freeze({
+		...(observed.keyOptions && {
+			keyOptions: Object.freeze(
+				observed.keyOptions.map((key) =>
+					Object.freeze({
+						...key,
+						table: map(key.table),
+						...(key.column !== undefined && { column: map(key.column) }),
+					}),
+				),
+			),
+		}),
 		unique: Object.freeze(
 			observed.unique.map((constraint) =>
 				Object.freeze({

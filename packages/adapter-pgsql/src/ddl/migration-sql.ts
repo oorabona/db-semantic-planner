@@ -418,6 +418,7 @@ function isChangeSupported(
 		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 		case 'drop_unique_constraint':
 			return true;
 		case 'extension_schema_mismatch':
@@ -1012,6 +1013,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 		case 'policy_roles_undeclared':
 			return 17;
 		case 'enable_rls':
@@ -1762,6 +1764,7 @@ function changeToUpSQL(
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 			// Diagnostic only: the repair is the operator's, no SQL is rendered.
 			return undefined;
 		case 'drop_check_constraint': {
@@ -2440,6 +2443,7 @@ function changeToDownSQL(
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 			return { sql: undefined, destructive: false };
 		case 'validate_constraint':
 			// DOWN: VALIDATE CONSTRAINT cannot be reversed in PostgreSQL

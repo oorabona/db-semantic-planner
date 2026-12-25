@@ -64,6 +64,7 @@ import { makeObjectName } from './physical-model/index.js';
 import {
 	observedPgUniqueConstraintsByTable,
 	type PgObservedConstraints,
+	type PgObservedKeyOptions,
 	pgObservedConstraints,
 } from './physical-model/observed-constraints.js';
 import {
@@ -81,6 +82,7 @@ import {
 } from './transition/logical-identity-carrier-shape.js';
 import {
 	buildUnsaidFacts,
+	keyOptionsSql,
 	type RawUnsaidFact,
 	unsaidFactsQuery,
 } from './unsaid-facts.js';
@@ -383,6 +385,8 @@ interface RawUniqueColumn {
 	table_name: string;
 	column_name: string;
 	constraint_name: string;
+	is_primary?: boolean;
+	options?: string;
 }
 
 type RawIndexOccupant = {
@@ -1113,15 +1117,17 @@ async function queryAllCatalogs(
 				[schema],
 			),
 		() =>
-			// 5. Single-column UNIQUE constraints tracked as ColumnIR.unique
+			// 5. Single-column UNIQUE constraints tracked as ColumnIR.unique, and the
+			// options of these constraints and of the primary keys
 			pool.query<RawUniqueColumn>(
-				`SELECT rel.relname AS table_name, att.attname AS column_name, c.conname AS constraint_name
-				 FROM pg_constraint c
-				 JOIN pg_class rel ON rel.oid = c.conrelid
+				`SELECT rel.relname AS table_name, att.attname AS column_name, k.conname AS constraint_name,
+				        k.contype = 'p' AS is_primary, ${keyOptionsSql} AS options
+				 FROM pg_constraint k
+				 JOIN pg_index i ON i.indexrelid = k.conindid
+				 JOIN pg_class rel ON rel.oid = k.conrelid
 				 JOIN pg_namespace ns ON ns.oid = rel.relnamespace
-				 JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = c.conkey[1]
-				 WHERE c.contype = 'u'
-				   AND array_length(c.conkey, 1) = 1
+				 JOIN pg_attribute att ON att.attrelid = k.conrelid AND att.attnum = k.conkey[1]
+				 WHERE (k.contype = 'p' OR (k.contype = 'u' AND array_length(k.conkey, 1) = 1))
 				   AND ns.nspname = $1`,
 				[schema],
 			),
@@ -1701,12 +1707,32 @@ function buildIndexMap(rows: RawIndex[]): Map<string, IndexIR[]> {
 	return result;
 }
 
+/** The keys with options. One without any is the declared one of its column. */
+function buildKeyOptions(rows: RawUniqueColumn[]): PgObservedKeyOptions[] {
+	const address = (row: RawUniqueColumn) =>
+		JSON.stringify([row.table_name, row.column_name, row.is_primary]);
+	const plain = new Set(rows.filter((row) => !row.options).map(address));
+	return rows.flatMap((row) =>
+		row.options && !plain.has(address(row))
+			? [
+					{
+						table: row.table_name,
+						name: row.constraint_name,
+						...(!row.is_primary && { column: row.column_name }),
+						options: row.options,
+					},
+				]
+			: [],
+	);
+}
+
 /** Build a Map<tableName, Map<columnName, constraintName>> from raw unique constraint rows. */
 function buildUniqueColumnMap(
 	rows: RawUniqueColumn[],
 ): Map<string, Map<string, string>> {
 	const result = new Map<string, Map<string, string>>();
 	for (const row of rows) {
+		if (row.is_primary) continue;
 		const existing = result.get(row.table_name);
 		if (existing) {
 			existing.set(row.column_name, row.constraint_name);
@@ -2873,6 +2899,7 @@ function buildIntrospectedModel(
 		...buildSchemaUses(raw, tables, schema),
 		[pgIndexInventory]: raw.indexInventory,
 		[pgObservedConstraints]: {
+			keyOptions: buildKeyOptions(raw.uniqueColumns),
 			unique: raw.compositeUniques
 				.filter((row) => !row.period)
 				.map((row) => ({

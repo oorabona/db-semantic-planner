@@ -15,6 +15,7 @@ import {
 	generateMigrationSQL,
 	readPgLedgerAddressChain,
 } from '@dbsp/adapter-pgsql';
+import { managedSchemaDiff } from '@dbsp/adapter-pgsql/internal';
 import {
 	createOrm,
 	eq,
@@ -33,6 +34,7 @@ import { generateCommand } from '../../packages/cli/src/commands/generate.js';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
 import { verifyCommand } from '../../packages/cli/src/commands/verify.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
+import { verifyFromDiff } from '../../packages/cli/src/verifier.js';
 import {
 	RELATION_META,
 	RELATION_PATH,
@@ -3843,6 +3845,12 @@ void dbSchema.tables.parents.child;
 					table: 'bookings',
 					details: expect.stringContaining('stay\nfk'),
 				},
+				{
+					kind: 'key_option_mismatch',
+					table: 'rooms',
+					details:
+						'The database has WITHOUT OVERLAPS on the primary key "rooms_pkey" of "rooms", which the schema does not declare',
+				},
 			]);
 			expect(generateMigrationSQL(diff, { includeDestructive: true })).toEqual(
 				[],
@@ -4684,6 +4692,37 @@ void dbSchema.tables.parents.child;
 				issues: [],
 			});
 		});
+
+		it('warns in verify about the options of a key, which plan and apply ignore (#2165)', async () => {
+			const fixture = await managed();
+			const planned = await run(fixture, 'plan', employees(''));
+			await fixture.pool.query(
+				`ALTER TABLE "${fixture.schema}".employees DROP CONSTRAINT pk_employees, ADD CONSTRAINT pk_employees PRIMARY KEY (id) DEFERRABLE`,
+			);
+			const verified = await run(fixture, 'verify', employees(''), '--json');
+			expect([verified.status, JSON.parse(verified.stdout).issues]).toEqual([
+				0,
+				[
+					{
+						severity: 'warning',
+						type: 'key_option_mismatch',
+						table: 'employees',
+						message:
+							'The database has DEFERRABLE on the primary key "pk_employees" of "employees", which the schema does not declare',
+					},
+				],
+			]);
+			expect(await run(fixture, 'plan', employees(''))).toEqual(planned);
+			const applied = await run(fixture, 'apply', employees(''));
+			expect([applied.status, applied.output]).toEqual([
+				0,
+				expect.not.stringContaining('pk_employees'),
+			]);
+			const { rows } = await fixture.pool.query(
+				`SELECT condeferrable FROM pg_constraint WHERE conrelid = '"${fixture.schema}".employees'::regclass AND contype = 'p'`,
+			);
+			expect(rows).toEqual([{ condeferrable: true }]);
+		}, 120_000);
 
 		it('reports a missing and a different constraint as errors of verify', async () => {
 			const fixture = await managed();
@@ -5691,6 +5730,52 @@ void dbSchema.tables.parents.child;
 				expect(await columnsOf(source)).toEqual(before);
 			},
 		);
+
+		it('reports the options of a key that a schema cannot declare, and leaves the key (#2165)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.plain (id integer PRIMARY KEY, code text UNIQUE);
+				CREATE TABLE $S.keyed (id integer CONSTRAINT k_id PRIMARY KEY DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE $S.covered (id integer, extra integer, CONSTRAINT c_id PRIMARY KEY (id) INCLUDE (extra));
+				CREATE TABLE $S.badges (id integer PRIMARY KEY, code integer CONSTRAINT b_code UNIQUE DEFERRABLE);
+				CREATE TABLE $S.twice (id integer PRIMARY KEY, code integer CONSTRAINT t_plain UNIQUE);
+				ALTER TABLE $S.twice ADD CONSTRAINT t_later UNIQUE (code) DEFERRABLE;`);
+			const { adapter, declaration } = await declared(source);
+			const said = [
+				'The database has DEFERRABLE on the UNIQUE constraint "b_code" of "badges", which the schema does not declare',
+				'The database has INCLUDE on the primary key "c_id" of "covered", which the schema does not declare',
+				'The database has DEFERRABLE INITIALLY DEFERRED on the primary key "k_id" of "keyed", which the schema does not declare',
+			];
+			const target = physical(declaration, source, 'preserve');
+			const diff = await comparePgDatabaseSchema(adapter, target, {
+				ignoreUnmanagedExtensions: true,
+			});
+			expect(
+				diff.changes
+					.map(({ kind, details }) => ({ kind, details }))
+					.sort((left, right) => (left.details < right.details ? -1 : 1)),
+			).toEqual(
+				[...said]
+					.sort()
+					.map((details) => ({ kind: 'key_option_mismatch', details })),
+			);
+			expect(generateMigrationSQL(diff)).toEqual([]);
+			expect(generateDownSQL(diff)).toEqual([]);
+			expect(managedSchemaDiff(diff).changes).toEqual([]);
+			// The model of introspect() has these options.
+			const observed = await adapter.introspect({ schema: source });
+			expect(await changes(observed, source)).toEqual([]);
+			await (await getTestPool()).query(
+				`ALTER TABLE "${source}".badges DROP CONSTRAINT b_code, ADD CONSTRAINT b_code UNIQUE (code)`,
+			);
+			expect(await changes(observed, source)).toEqual([
+				'The schema has DEFERRABLE on the UNIQUE constraint "b_code" of "badges", which the database does not have',
+			]);
+			const result = verifyFromDiff(diff, [], []);
+			expect(result.valid).toBe(true);
+			expect(
+				result.issues.map(({ severity, type }) => [severity, type]),
+			).toEqual(said.map(() => ['warning', 'key_option_mismatch']));
+		});
 
 		it('writes no dbType for a type that the DDL gives without it', async () => {
 			const source = await database(

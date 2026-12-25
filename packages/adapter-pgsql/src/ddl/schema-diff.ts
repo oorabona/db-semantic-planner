@@ -62,6 +62,7 @@ import {
 import {
 	declaredPgUniqueConstraints,
 	observedPgConstraints,
+	type PgObservedKeyOptions,
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
 import {
@@ -148,6 +149,9 @@ export type ChangeKind =
 	| 'add_unique_constraint'
 	| 'drop_unique_constraint'
 	| 'unique_constraint_mismatch'
+	// Diagnostic-only: a primary key, or a UNIQUE constraint on one column, has
+	// options that a schema cannot declare. A managed run ignores it.
+	| 'key_option_mismatch'
 	// ENUM types
 	| 'create_enum'
 	| 'alter_enum_add_value'
@@ -286,6 +290,10 @@ export interface CompareSchemataOptions {
 	readonly liveUniqueConstraints?: readonly PgObservedUniqueConstraint[];
 	/** The same for `schema`, when it is a copy of an introspected model. */
 	readonly desiredUniqueConstraints?: readonly PgObservedUniqueConstraint[];
+	/** The options of the live keys, when `db` is a copy that lost those of its introspection. */
+	readonly liveKeyOptions?: readonly PgObservedKeyOptions[];
+	/** The same for `schema`, when it is a copy of an introspected model. */
+	readonly desiredKeyOptions?: readonly PgObservedKeyOptions[];
 	/** Internal callers must already pass physical names; this value is ignored. */
 	dbCasing?: DbCasing;
 	/** Authored standalone-sequence names retained by the physical-model boundary. */
@@ -589,6 +597,16 @@ export function compareSchemata(
 		),
 		(constraint) => constraint.table,
 	);
+	const liveKeyOptions = groupFacts(
+		options?.liveKeyOptions ?? observedPgConstraints(db)?.keyOptions ?? [],
+		(key) => key.table,
+	);
+	const desiredKeyOptions = groupFacts(
+		options?.desiredKeyOptions ??
+			observedPgConstraints(schema)?.keyOptions ??
+			[],
+		(key) => key.table,
+	);
 	const copiesOf = uniqueConstraintCopies(
 		[...liveUniqueByTable.values()].flat(),
 	);
@@ -761,6 +779,13 @@ export function compareSchemata(
 			db: defaultFactsOf(db)?.get(name),
 		});
 		comparePrimaryKeys(schemaTable, dbTable, changes);
+		compareKeyOptions(
+			schemaTable,
+			dbTable,
+			desiredKeyOptions.get(name) ?? [],
+			liveKeyOptions.get(name) ?? [],
+			changes,
+		);
 		compareForeignKeys(
 			schemaTable,
 			dbTable,
@@ -2233,19 +2258,74 @@ function isGeneratedSequenceDefault(value: unknown): boolean {
 // Primary Key Comparison
 // ============================================================================
 
+/** The options of the keys that both sides have. A key to add or to remove has its own change. */
+function compareKeyOptions(
+	schema: TableIR,
+	db: TableIR,
+	desired: readonly PgObservedKeyOptions[],
+	live: readonly PgObservedKeyOptions[],
+	changes: SchemaChange[],
+): void {
+	const isUnique = (table: TableIR, name: string) =>
+		table.columns.some((column) => column.name === name && column.unique);
+	const inBoth = ({ column }: PgObservedKeyOptions) =>
+		column === undefined
+			? samePrimaryKey(schema, db)
+			: isUnique(schema, column) && isUnique(db, column);
+	const report = (
+		keys: readonly PgObservedKeyOptions[],
+		others: readonly PgObservedKeyOptions[],
+		sentence: (key: string) => string,
+	) => {
+		for (const key of keys) {
+			if (
+				!inBoth(key) ||
+				others.some(
+					(other) =>
+						other.column === key.column && other.options === key.options,
+				)
+			)
+				continue;
+			changes.push({
+				kind: 'key_option_mismatch',
+				table: key.table,
+				destructive: false,
+				details: sentence(
+					`${key.options} on the ${key.column === undefined ? 'primary key' : 'UNIQUE constraint'} ${quoteAny(key.name)} of ${quoteAny(key.table)}`,
+				),
+				meta: { keyOptions: key },
+			});
+		}
+	};
+	report(
+		live,
+		desired,
+		(key) => `The database has ${key}, which the schema does not declare`,
+	);
+	report(
+		desired,
+		live,
+		(key) => `The schema has ${key}, which the database does not have`,
+	);
+}
+
+function samePrimaryKey(left: TableIR, right: TableIR): boolean {
+	const columns = normalizePK(left.primaryKey);
+	const others = normalizePK(right.primaryKey);
+	return (
+		columns.length === others.length &&
+		columns.every((column, index) => column === others[index])
+	);
+}
+
 function comparePrimaryKeys(
 	schema: TableIR,
 	db: TableIR,
 	changes: SchemaChange[],
 ): void {
+	if (samePrimaryKey(schema, db)) return;
 	const schemaPK = normalizePK(schema.primaryKey);
 	const dbPK = normalizePK(db.primaryKey);
-
-	const sameKeys =
-		schemaPK.length === dbPK.length &&
-		schemaPK.every((col, i) => col === dbPK[i]);
-
-	if (sameKeys) return;
 
 	// PK in schema but not in DB → add
 	if (schemaPK.length > 0 && dbPK.length === 0) {
@@ -2682,7 +2762,8 @@ export function managedSchemaDiff(diff: SchemaDiff): SchemaDiff {
 		changes: diff.changes.filter(
 			({ kind }) =>
 				kind !== 'undeclared_temporal_foreign_key' &&
-				kind !== 'foreign_key_name_mismatch',
+				kind !== 'foreign_key_name_mismatch' &&
+				kind !== 'key_option_mismatch',
 		),
 	};
 }

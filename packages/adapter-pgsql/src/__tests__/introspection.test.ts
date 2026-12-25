@@ -1153,12 +1153,12 @@ describe('introspect', () => {
 			['"dbsp_meta"."dbsp_logical_identity"'], // Logical-identity carrier
 		]);
 		const uniqueConstraintQuery = mockQuery.mock.calls.find((call) =>
-			String(call[0]).includes('array_length(c.conkey, 1) = 1'),
+			String(call[0]).includes('array_length(k.conkey, 1) = 1'),
 		);
 		expect(uniqueConstraintQuery?.[0]).toContain(
-			'c.conname AS constraint_name',
+			'k.conname AS constraint_name',
 		);
-		expect(uniqueConstraintQuery?.[0]).toContain("c.contype = 'u'");
+		expect(uniqueConstraintQuery?.[0]).toContain("k.contype = 'u'");
 	});
 
 	it('should handle FK onDelete rules', async () => {
