@@ -25,11 +25,12 @@ the published release returns for the same code.
 | You are concerned if your code… | Search for | Read |
 |---|---|---|
 | compares a relation path such as `'department.name'` with `ref()`, `exprRef()`, `outerRef()` or a typed column | a dotted first argument beside `ref(`, `exprRef(`, `outerRef(` | [the right side of a condition](#the-right-side-of-a-condition-is-read-from-the-row-it-is-written-on) |
-| reads a count, a sum or another `bigint` or `numeric` output | `count`, `sum`, `avg`, `fn(`, `.asExpr(`, NQL aggregates | [bigint outputs](#counts-and-other-bigint-outputs-are-bigint-values) |
+| reads a count, a sum or another `bigint` or `numeric` output, or a column declared `'integer'` that is `int8` in the database | `count`, `sum`, `avg`, `fn(`, `.asExpr(`, NQL aggregates, `'integer'` columns | [bigint outputs](#counts-and-other-bigint-outputs-are-bigint-values) |
 | filters, updates or deletes on an `ancestors` or `descendants` role | the role names in `roles: { ancestors, descendants }` | [recursive roles](#a-condition-on-a-recursive-role-reads-every-level) |
 | writes numbers of more than 15 digits in NQL text | long numbers in NQL | [NQL numbers](#a-number-written-in-nql-keeps-its-digits) |
 | passes a body built by another `createOrm()` to `existsSubquery()` (`rawExists()`) | `rawExists(`, `rawNotExists(` | [subquery bodies](#an-existssubquery-body-built-by-another-orm-follows-its-own-schema) |
 | nests NQL quantifiers over a `bind` | `bind` with nested `some`, `none`, `every` | [NQL bindings](#a-nested-nql-quantifier-over-a-binding-follows-the-table-it-reached) |
+| writes an NQL quantifier with an alias, and a name without that alias in its condition | `some(… as …`, `none(… as …`, `every(… as …` | [quantifier aliases](#a-name-in-an-nql-quantifier-with-an-alias-reads-the-row-it-names) |
 | filters an include with a typed path in a query that also has a `.join()` with `on` | `orm.tables.` inside `include(` | [include filters](#a-typed-path-in-the-where-of-an-include-reads-the-include-of-its-relation) |
 | reads `ctx.phase` in an `onError` hook | `onError(` | [`onError` phases](#onerror-receives-the-stage-that-failed) |
 | calls `listAncestors()` or `listDescendants()` on a table with two self-references | `listAncestors(`, `listDescendants(` | [hierarchy shortcuts](#listancestors-and-listdescendants-follow-the-parentid-you-give) |
@@ -131,6 +132,10 @@ An expression, an aggregate or a column the schema does not declare is read by t
 ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)). A `count(*)` was the string `'3'`; it is now
 `3n`. `sum()` over an `integer` column is a `bigint` too. A `numeric` output, such as `avg()`, is its exact text.
 
+A column declared `'integer'` that is `int8` in the database is read the same way: it gave the text `'9'`, and now
+gives `9n`. Its row type still says `number`, so the type check does not see it. Declare it
+`{ type: 'bigint', js: 'number' }` to read `9`, or `{ type: 'bigint', js: 'string' }` to keep `'9'`.
+
 ```typescript
 // doctest: skip — excerpt of the complete example below, which runs
 const [row] = await orm
@@ -145,20 +150,28 @@ const [row] = await orm
 
 ```typescript
 // doctest: real-db-only — reads real rows
-import { createOrm, exprRef, fn, schema, star } from '@dbsp/core';
+import { createOrm, eq, exprRef, fn, schema, star } from '@dbsp/core';
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import { Pool } from 'pg';
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 await pool.query(`
   CREATE SCHEMA upgrade_counts;
-  CREATE TABLE upgrade_counts.employees (id int PRIMARY KEY, name text NOT NULL, salary int NOT NULL);
-  INSERT INTO upgrade_counts.employees VALUES (1, 'Ada', 5000), (2, 'Bob', 4000), (3, 'Cid', 4000);
+  CREATE TABLE upgrade_counts.employees (
+    id int PRIMARY KEY, name text NOT NULL, salary int NOT NULL, badge int8 NOT NULL, code int8 NOT NULL
+  );
+  INSERT INTO upgrade_counts.employees VALUES (1, 'Ada', 5000, 9, 9), (2, 'Bob', 4000, 8, 8), (3, 'Cid', 4000, 7, 7);
 `);
 try {
   const orm = createOrm({
     schema: schema({
-      employees: { id: { type: 'integer', primaryKey: true }, name: 'text', salary: 'integer' },
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        name: 'text',
+        salary: 'integer',
+        badge: 'integer',
+        code: { type: 'bigint', js: 'number' },
+      },
     }),
     adapter: createPgAdapter(pool),
   }).withSchema('upgrade_counts');
@@ -173,6 +186,10 @@ try {
     .all();
   expect(rows).toEqual([{ n: 3n, total: 13000n, mean: '4333.3333333333333333' }]);
   expect(await orm.select('employees').count('id', 'n').all()).toEqual([{ n: 3n }]);
+  // badge is declared 'integer' and is int8 in the database; code is declared bigint, read as a number.
+  expect(await orm.select('employees').columns(['badge', 'code']).where(eq('id', 1)).all()).toEqual([
+    { badge: 9n, code: 9 },
+  ]);
 } finally {
   await pool.query('DROP SCHEMA upgrade_counts CASCADE');
   await pool.end();
@@ -202,7 +219,13 @@ through `*` must be named to carry the option.
 **Find it:** every `count`, `sum`, `avg`, `min` and `max`, as a builder method (`.count(`), through `fn(` or in NQL;
 `.asExpr(`; columns read through `*` that the schema does not declare; and the code that compares, adds or
 serializes what they return. The type check does not see a row that you cast yourself: search for `as unknown as`
-near a count.
+near a count. The `int8` columns of a schema, to compare with the ones you declare `'integer'`:
+
+```sql
+SELECT table_name, column_name FROM information_schema.columns
+WHERE table_schema = 'public' AND data_type = 'bigint'
+ORDER BY 1, 2;
+```
 
 ### The elements of `numeric[]` and `int8[]` are read like their column
 
@@ -564,6 +587,76 @@ the reached table does not declare is now refused, instead of joining on that co
 
 **Find it:** NQL programs with `bind` whose binding is the source of a nested `some`, `none` or `every`, above all in
 `update` and `delete`.
+
+### A name in an NQL quantifier with an alias reads the row it names
+
+In `some`, `none` or `every` with an alias, a name written without that alias no longer reads the related row
+([#1992](https://github.com/oorabona/db-semantic-planner/pull/1992)). A column name reads the table around the
+quantifier, and a table name reads the row of that table outside the quantifier. Write the alias to read the related
+row:
+
+```typescript
+// doctest: skip — excerpt of the complete example below, which runs
+orm.nql`departments | where some(staff as s, name = 'x')`;
+// before: departments with an employee named 'x'
+// now:    the department named 'x', if it has staff; write s.name for the former answer
+```
+
+::: details Complete example, run against PostgreSQL
+
+```typescript
+// doctest: real-db-only — reads real rows
+import { createOrm, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await pool.query(`
+  CREATE SCHEMA upgrade_quantifier_alias;
+  CREATE TABLE upgrade_quantifier_alias.departments (id int PRIMARY KEY, name text);
+  CREATE TABLE upgrade_quantifier_alias.employees (
+    id int PRIMARY KEY, name text, department_id int REFERENCES upgrade_quantifier_alias.departments
+  );
+  INSERT INTO upgrade_quantifier_alias.departments VALUES (1, 'x'), (2, 'y');
+  INSERT INTO upgrade_quantifier_alias.employees VALUES (10, 'a', 1), (20, 'x', 2);
+`);
+try {
+  const orm = createOrm({
+    schema: schema({
+      departments: { id: { type: 'integer', primaryKey: true }, name: { type: 'text' } },
+      employees: {
+        id: { type: 'integer', primaryKey: true },
+        name: { type: 'text' },
+        department_id: ref('departments', { as: 'department', inverse: 'staff' }),
+      },
+    }),
+    adapter: createPgAdapter(pool),
+  }).withSchema('upgrade_quantifier_alias');
+
+  expect(await orm.nql`departments | where some(staff as s, name = 'x') | select id`.all()).toEqual([{ id: 1 }]);
+  expect(await orm.nql`departments | where some(staff as s, s.name = 'x') | select id`.all()).toEqual([{ id: 2 }]);
+} finally {
+  await pool.query('DROP SCHEMA upgrade_quantifier_alias CASCADE');
+  await pool.end();
+}
+```
+
+:::
+
+`employees` has a `department` (inverse `staff`) and a `manager` (inverse `reports`):
+
+| Condition | Before, the name read | Now, it reads | Former meaning |
+|---|---|---|---|
+| `departments \| where some(staff as s, name = 'x')` | the employee | the department | `s.name` |
+| `employees \| where some(reports as r, manager.name = 'x')` | the manager of the report | the manager of the starting employee | `r.manager.name` |
+| `employees \| where some(reports as r, employees.name = 'x')` | the report | the starting employee | `r.name` |
+| `employees \| where department_id in (departments \| where some(staff as s, employees.name = 'x') \| select id)` | the employee in the subquery | the employee of the outer query | `s.name` |
+
+Where quantifiers are nested, the nearest one decides. A quantifier without an alias reads as before: a first word is
+the related row's column, else one of its relations, else the name of a table around it.
+
+**Find it:** NQL `some(… as …`, `none(… as …` and `every(… as …` whose condition has a name that does not start with
+the alias.
 
 ### A typed path in the `where` of an include reads the include of its relation
 
@@ -1474,6 +1567,8 @@ try {
 | `limit`, `offset`, a depth and the offset of `lag` and `lead` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `limit 1.9` read as `limit 1` | refused when not whole or above 9007199254740991; `limit 1.0` still works | those keywords followed by a decimal |
 | A function that takes text, given a large number ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | the text of a rounded number | refused by PostgreSQL; quote it: `lower('9007199254740993')` | large numbers in function arguments |
 | A nested quantifier named by a table ([#1870](https://github.com/oorabona/db-semantic-planner/pull/1870)) | `some(teams, some(members, …))` compiled when the query's table declared `members` | refused; write the relation's name, `some(teams, some(roster, …))` | nested `some`, `none`, `every` |
+| A name of a relation of the related row, without the alias of its quantifier ([#1992](https://github.com/oorabona/db-semantic-planner/pull/1992)) | `departments \| where some(staff as s, manager.name = 'x')` read the manager of the employee | refused: `condition 'manager.name': 'manager' is not a relation of table 'departments'. Its only relation is 'staff' (employees.department_id).`; write `s.manager.name` | `some(… as …` whose condition names a relation without the alias |
+| A column as the value of `@>`, `<@`, `json_contains()` or `json_contained_by()`, read through the alias of a quantifier ([#1992](https://github.com/oorabona/db-semantic-planner/pull/1992)) | `some(staff as s, s.data @> s.data)` bound the column's description as data and matched nothing | refused: `Column 'data' cannot be the value of '@>', which is bound as data. Use a literal or a named parameter.` | those operators and functions with a column on the right, inside `some(… as …` |
 | A number where text goes, in an NQL expression ([#1981](https://github.com/oorabona/db-semantic-planner/pull/1981)) | sent as a parameter, typed as text | refused by PostgreSQL: `lower(42)` (42883), `coalesce(name, 0)` (42804), `lag(name, 1, 0) over (…)` (42883); quote the digits, `lower('42')`, `coalesce(name, '0')`. Newly accepted: `1 + 2`, `salary * 1.1`, `salary + 3000000000`, `coalesce(level, 0.5)` | numbers as arguments of text functions, `coalesce(` and `lag(` in NQL |
 | `NqlNumberLiteral.value` ([#1910](https://github.com/oorabona/db-semantic-planner/pull/1910)) | `number` | `string`, the text written; `LiteralExpressionIntent.value` can also be `{ exactNumber: '…' }` | code that walks the NQL tree or the intents |
 
@@ -1511,3 +1606,10 @@ try {
 3. Run your tests, and compare the SQL of the queries that matter with `.dump()` against the published release, above
    all for the cases of [the first part](#what-gives-another-answer-without-an-error).
 4. Run `dbsp verify` against each database before you apply a plan, and act on what it reports.
+5. With `migratePg()`, run it first with `mode: 'check'`. It throws the refusals an apply throws and writes nothing;
+   `would-apply` says there are steps to run. A check skips the definition proofs of the indexes an apply would
+   re-record, so an apply can still refuse one ([concurrent reindex](./migrate.md#concurrent-reindex)).
+
+To go back, `@dbsp/adapter-pgsql` 13.2 can check, migrate and adopt on a database that this version has used, with a
+model written for 13.2. Finish any interrupted migration or stored plan first. It does not see the attributes of
+foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it reports no drift on them.
