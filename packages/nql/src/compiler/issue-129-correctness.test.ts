@@ -519,6 +519,13 @@ describe('item 7 — multiple unbound statements throw', () => {
 		expect(msg).toBe(
 			"statement 1 of 2 binds 'ignored' but returns no rows. Add '| select <columns>' before '| bind ignored'.",
 		);
+		expect(
+			compileFails(
+				'users | select id | bind ids\nupdate users set active = false where id in (ids) | bind ignored\nusers | select id',
+			),
+		).toBe(
+			"statement 2 of 3 binds 'ignored' but returns no rows. Add '| select <columns>' before '| bind ignored'.",
+		);
 	});
 
 	it('non-last mutation with returning and bind compiles', () => {

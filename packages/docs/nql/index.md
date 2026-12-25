@@ -262,7 +262,7 @@ A word is a column, a text is between single quotes. Double quotes around a word
 | `where name = 'bonus'` | compares with the text `bonus` |
 | `where id in (vip)` | reads the query that `bind` or `with` names `vip`, or else the column |
 
-A list reads a named query only when it holds nothing else. The query must have one column. In a quantifier with an alias, such as `some(staff as s, …)`, the word is always a column: write `s.id in (vip | select id)` there.
+A list reads a named query only when it holds nothing else. The query must name its one column in a `select`. In a quantifier with an alias, such as `some(staff as s, …)`, the word is always a column: write `s.id in (vip | select id)` there.
 
 Some positions take only a text: the pattern of `like`, the key of `?` and the keys of `json_exists()`, `json_extract()` and `json_path()`. They read a word without quotes, or in double quotes, as that text and not as a column. Write single quotes there too: `name like 'bonus'`.
 
@@ -431,7 +431,7 @@ WHERE employees.name LIKE $1
 
 ### IN (Value List)
 
-Check membership against a list of values. The values are bound as one array parameter, and each column in the list is compared on its own. A text that names a period, such as `'2025-Q1'`, stands for its range of dates.
+Check membership against a list of values. The values are bound as one array parameter, and each column in the list is compared on its own. Texts that name a period, such as `'2025-Q1'`, are the exception: each stands for its range of dates, and such a list can hold nothing else.
 
 ```nql
 employees | where departmentId in (1, 2, 3)

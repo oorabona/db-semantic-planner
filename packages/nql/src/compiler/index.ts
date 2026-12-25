@@ -784,7 +784,11 @@ export class NqlCompiler {
 					i < program.statements.length - 1
 				)
 					throw new Error(
-						`statement ${i + 1} of ${program.statements.length} binds '${bindName}' but returns no rows. Add '| select <columns>' before '| bind ${bindName}'.`,
+						`statement ${i + 1} of ${program.statements.length} binds '${bindName}' ${
+							lastResult.setOperation
+								? 'to a set operation, which later statements cannot read.'
+								: `but returns no rows. Add '| select <columns>' before '| bind ${bindName}'.`
+						}`,
 					);
 			}
 			const sequenceStep = programSequenceStepFromResult(
