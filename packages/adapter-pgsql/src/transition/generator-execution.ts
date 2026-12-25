@@ -1170,6 +1170,7 @@ export async function executeGeneratorPlan(input: {
 					recomputedPlanDigest: input.planDigest,
 					operation: {
 						kind: 'single-outcome',
+						requireDestructiveApproval: true,
 						request: {
 							plan: {
 								claimId,

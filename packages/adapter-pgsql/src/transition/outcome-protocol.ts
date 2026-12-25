@@ -7,6 +7,7 @@ import {
 	classifyOutcomeRecovery,
 	consumeClaimToken,
 	type DurablyLoadedRun,
+	escapeDiagnosticText,
 	isDestructiveAuthorityPermit,
 	isDurablyLoadedRun,
 	projectLedgerChain,
@@ -2977,6 +2978,18 @@ export function checkValidatedManifest(input: {
 	return mintValidatedManifestVerdict();
 }
 
+/** The object as SQL names it, with its parent when it has one. */
+function objectLabel({ kind, schema, name, parent }: LedgerAddress): string {
+	const quoted = (...parts: readonly (string | undefined)[]) =>
+		parts
+			.filter((part) => part !== undefined)
+			.map((part) => `"${escapeDiagnosticText(part).replaceAll('"', '""')}"`)
+			.join('.');
+	return parent === undefined
+		? `${kind} ${quoted(schema, name)}`
+		: `${kind} ${quoted(name)} of ${parent.kind} ${quoted(parent.schema, parent.name)}`;
+}
+
 export function checkApprovalScope(input: {
 	readonly run: PgLockedRun;
 	readonly approval: ScopedApprovalSet;
@@ -3000,9 +3013,9 @@ export function checkApprovalScope(input: {
 			input.operation.request.plan.claimKind === 'retire-intent' &&
 			subject.address.kind === 'column';
 		const parent = subject.address.parent;
-		const accepted = destructiveAcceptances.some((grant) => {
+		const covering = destructiveAcceptances.filter((grant) => {
 			const scope = grant.withinScope;
-			const inScope = exactColumnRetirement
+			return exactColumnRetirement
 				? scope?.some(
 						(selector) =>
 							selector.kind === subject.address.kind &&
@@ -3015,21 +3028,25 @@ export function checkApprovalScope(input: {
 								canonicalJson(canonicalResourceParent(parent)),
 					)
 				: scope === undefined ||
-					scope.length === 0 ||
-					scope.some((selector) =>
-						selectorMatchesResource(selector, subject.address),
-					);
+						scope.length === 0 ||
+						scope.some((selector) =>
+							selectorMatchesResource(selector, subject.address),
+						);
+		});
+		if (covering.length === 0)
+			return refusal(
+				`operator acceptance does not cover ${objectLabel(subject.address)}: its scope is ${escapeDiagnosticText(canonicalJson(destructiveAcceptances.flatMap((grant) => grant.withinScope ?? [])))}`,
+			);
+		const accepted = covering.some((grant) => {
 			const expectedRoot = input.approval.declaredTrustRoot;
-			const trustRootChecked =
-				expectedRoot === undefined
-					? grant.fromTrustRoot === undefined
-					: grant.fromTrustRoot !== undefined &&
+			return expectedRoot === undefined
+				? grant.fromTrustRoot === undefined
+				: grant.fromTrustRoot !== undefined &&
 						canonicalJson(grant.fromTrustRoot) === canonicalJson(expectedRoot);
-			return inScope && trustRootChecked;
 		});
 		if (!accepted)
 			return refusal(
-				'admitted operation refuses destructive approval outside its scope or trust root',
+				'admitted operation refuses destructive approval outside its trust root',
 			);
 	}
 	return mintApprovalScopeVerdict(subject.address, subject.classification);

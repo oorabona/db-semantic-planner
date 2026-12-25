@@ -954,7 +954,7 @@ describe('PostgreSQL outcome protocol compositions', () => {
 		).toMatchObject({
 			kind: 'outcome-protocol-refused',
 			reason:
-				'admitted operation refuses destructive approval outside its scope or trust root',
+				'operator acceptance does not cover table "tenant"."accounts": its scope is [{"schema":"another_schema"}]',
 		});
 	});
 
@@ -999,13 +999,13 @@ describe('PostgreSQL outcome protocol compositions', () => {
 		expect(verdict('another')).toStrictEqual({
 			kind: 'outcome-protocol-refused',
 			reason:
-				'admitted operation refuses destructive approval outside its scope or trust root',
+				'operator acceptance does not cover column "obsolete" of table "tenant"."accounts": its scope is [{"kind":"column","name":"another","schema":"tenant","within":{"database":"app","engine":"postgresql","kind":"table","name":"accounts","schema":"tenant","scope":"schema"}}]',
 		});
 		expect(verdict('obsolete')).not.toHaveProperty('kind');
 		expect(verdict('obsolete', { ...address, kind: 'column' })).toStrictEqual({
 			kind: 'outcome-protocol-refused',
 			reason:
-				'admitted operation refuses destructive approval outside its scope or trust root',
+				'operator acceptance does not cover column "obsolete" of table "tenant"."accounts": its scope is [{"kind":"column","name":"obsolete","schema":"tenant","within":{"database":"app","engine":"postgresql","kind":"column","name":"accounts","schema":"tenant","scope":"schema"}}]',
 		});
 	});
 
@@ -1037,7 +1037,7 @@ describe('PostgreSQL outcome protocol compositions', () => {
 		).toMatchObject({
 			kind: 'outcome-protocol-refused',
 			reason:
-				'admitted operation refuses destructive approval outside its scope or trust root',
+				'admitted operation refuses destructive approval outside its trust root',
 		});
 	});
 
@@ -1095,7 +1095,9 @@ describe('PostgreSQL outcome protocol compositions', () => {
 				reason:
 					_attack === 'a different plan digest'
 						? 'operator acceptance is absent'
-						: 'admitted operation refuses destructive approval outside its scope or trust root',
+						: _attack === 'a different address scope'
+							? 'operator acceptance does not cover table "tenant"."accounts": its scope is [{"schema":"other"}]'
+							: 'admitted operation refuses destructive approval outside its trust root',
 			});
 		},
 	);

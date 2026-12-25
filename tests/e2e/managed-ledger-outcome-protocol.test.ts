@@ -307,8 +307,11 @@ describe('managed ledger outcome protocol (SC-32, SC-40…42)', {
 					runAdmitted(pool, retirement, refused),
 				).resolves.toStrictEqual({
 					kind: 'outcome-protocol-refused',
-					reason:
-						'admitted operation refuses destructive approval outside its scope or trust root',
+					reason: expect.stringContaining(
+						root
+							? `operator acceptance does not cover table "${schema}"."${parent.name}": its scope is [`
+							: `operator acceptance does not cover column "obsolete" of table "${schema}"."${parent.name}": its scope is [`,
+					),
 				});
 			}
 			if (refusedApprovals.length > 0) {
