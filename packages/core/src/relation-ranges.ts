@@ -242,18 +242,7 @@ export class RelationRanges {
 		const joins = following(this.joined);
 		const target = this.targetOf(table, relation);
 		const followed = anyAlias ? [...following(this.included), ...joins] : joins;
-		const named =
-			followed.find(({ alias }) => alias === relation) ??
-			// No join follows the relation: the caller gave its name to a join with
-			// a written `on`.
-			(followed.length === 0
-				? this.written.find(
-						(range) =>
-							range.alias === relation &&
-							range.table === target &&
-							range.source === 'declared',
-					)
-				: undefined);
+		const named = followed.find(({ alias }) => alias === relation);
 		if (named) return named;
 		const ranges = anyAlias || relation === target ? followed : [];
 		if (ranges.length > 1)
@@ -264,7 +253,14 @@ export class RelationRanges {
 					ranges.map(({ alias }) => alias),
 				),
 			);
-		return ranges[0];
+		if (ranges[0]) return ranges[0];
+		// The caller gave a join with a written `on` the name of the relation.
+		return this.written.find(
+			(range) =>
+				range.alias === relation &&
+				range.table === target &&
+				range.source === 'declared',
+		);
 	}
 
 	/** Without an include, the relation of a `.join()`, or a join that has its name. */

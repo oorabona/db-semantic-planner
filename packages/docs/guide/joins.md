@@ -598,9 +598,10 @@ A qualifier binds the range it names first: a join alias, or the root, whose nam
 
 A typed column ref of a table compiles as its qualified name, `orm.tables.files.id` as `files.id`, and follows the rules above. A ref reached through a relation, `orm.tables.symbols.file.path`, reads that relation of that table, whatever other join has its name or its table. In `where()`, `having()`, an aggregate FILTER, a CASE test and the `on` of a join:
 
-- After `.join('file')` it filters the joined row. A table that you join with your own `on` under the name of the relation, `.join('files', { as: 'file', on: … })`, counts as that join when no join follows the relation: dbsp does not compare your `on` with the foreign key.
-- Without such a join it tests the relation with `EXISTS`, also when another relation is joined under the name `file`. A join of the relation under another alias, `.join('file', { as: 'f' })`, is read in a CASE test of `columns()` and `orderBy()`, and in the other conditions when the relation has the name of its table; otherwise the relation is tested. Write `'f.path'` to filter the joined row in every case.
-- It starts at the root when the root is of its table, otherwise at the one range of that table. A query that does not read the table refuses the ref.
+- After `.join('file')` it filters the joined row. A table that you join with your own `on` under the name of the relation, `.join('files', { as: 'file', on: … })`, is read like that join when the condition can read no join of the relation: dbsp does not compare your `on` with the foreign key.
+- A join of the relation under another alias, `.join('file', { as: 'f' })`, is read by a CASE of `columns()` or `orderBy()`, and by the other conditions, a CASE inside them included, when the relation has the name of its table. Write `'f.path'` to name the joined row yourself.
+- Otherwise it tests the relation with `EXISTS`, also when another relation is joined under the name `file`. The test starts at the root when the root is of the table of the ref, else at the one range of that table. A query that reads no such range, or several, refuses the ref.
+- In `having()`, an aggregate alias spelled like the ref still comes first.
 
 In an aggregate, a window, `orderBy()`, `groupBy()` and `distinctOn()`, a ref reached through a relation still compiles as the relation path `file.path` and follows the rules above. In the `where` of an include, a path names [the relation joined from its table](./includes.md#names-in-an-include-where). Inside `every()`, `some()` and `none()`, the callback's own columns (`c.label`) bind to the related row.
 

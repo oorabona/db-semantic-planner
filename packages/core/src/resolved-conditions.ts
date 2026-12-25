@@ -619,6 +619,7 @@ export function resolveConditionContext(
 	refuseTypedFunctionObjects(where, false);
 	const label = mode?.label ?? 'WHERE';
 	const labels = [label];
+	let joinedRelations: RelationRanges | undefined;
 	const currentLabel = (): string => labels[labels.length - 1]!;
 	let filterDepth = 0;
 	const within = <T>(position: 'CASE WHEN' | 'FILTER', run: () => T): T => {
@@ -755,7 +756,7 @@ export function resolveConditionContext(
 		throw new Error(
 			`${written} starts at table '${table}', which no query in scope reads.${
 				atTopLevel()
-					? ` The query reads ${quotedNames(visible.map(({ alias }) => alias))}.`
+					? ` The query reads ${quotedNames(rootScope.map(({ alias }) => alias))}.`
 					: ''
 			}`,
 		);
@@ -2093,7 +2094,8 @@ export function resolveConditionContext(
 		): ResolvedCondition => {
 			const names = lead.field.split('.');
 			const columnName = names.pop()!;
-			const joined = (mode?.joinedSoFar?.() ?? mode?.relations)?.readBy(
+			joinedRelations ??= mode?.joinedSoFar?.() ?? mode?.relations;
+			const joined = joinedRelations?.readBy(
 				{
 					written: lead.field,
 					relation: names[0]!,

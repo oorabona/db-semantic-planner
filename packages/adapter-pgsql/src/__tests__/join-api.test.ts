@@ -18,8 +18,10 @@ import {
 	eq,
 	exprRef,
 	fn,
+	isNull,
 	literal,
 	neq,
+	not,
 	param,
 	ref,
 	relationColumn,
@@ -1129,12 +1131,16 @@ describe.each(['author', 'people'] as const)(
 				`SELECT notes.id FROM notes ${own} ${post} WHERE ${tested(2, 'post')}`,
 			);
 			expect(() => onNotes().where(isAnn).dump()).toThrow(unread("'notes'"));
-			expect(() => onNotes().join('author').where(isAnn).dump()).toThrow(
-				unread("'author', 'notes'"),
-			);
+			for (const query of [
+				onNotes().join('author'),
+				onNotes().include('author', { join: 'left' }),
+			])
+				expect(() => query.where(isAnn).dump()).toThrow(
+					unread("'author', 'notes'"),
+				);
 		});
 
-		it('reads the join of its relation, not a hand-written one of its name', () => {
+		it('reads the join of its relation before a hand-written one of its name', () => {
 			const read = () =>
 				onNotes()
 					.join('post.author')
@@ -1144,7 +1150,7 @@ describe.each(['author', 'people'] as const)(
 					});
 			const from = `FROM notes JOIN posts AS post ON notes."postId" = post.id JOIN ${table} AS post_author ON post."authorId" = post_author.id JOIN ${table} AS author ON notes.id = author.id`;
 			expect(compile(read().where(isAnn))).toBe(
-				`SELECT notes.id ${from} WHERE ${table === 'author' ? 'post_author.name = $1' : tested(3, 'post')}`,
+				`SELECT notes.id ${from} WHERE ${table === 'author' ? 'post_author' : 'author'}.name = $1`,
 			);
 			expect(
 				compile(
@@ -1154,6 +1160,117 @@ describe.each(['author', 'people'] as const)(
 				),
 			).toBe(
 				`SELECT CASE WHEN post_author.name = $1 THEN 1 ELSE 0 END AS k ${from}`,
+			);
+		});
+
+		it('a hand-written join of its name keeps the rows of a left join', () => {
+			expect(
+				compile(
+					onNotes()
+						.join('post.author', { type: 'left', as: ['p', 'writer'] })
+						.join(table, {
+							type: 'left',
+							as: 'author',
+							on: eq('p.authorId', exprRef('author.id')),
+						})
+						.where(isNull(name)),
+				),
+			).toBe(
+				`SELECT notes.id FROM notes LEFT JOIN posts AS p ON notes."postId" = p.id LEFT JOIN ${table} AS writer ON p."authorId" = writer.id LEFT JOIN ${table} AS author ON p."authorId" = author.id WHERE ${table === 'author' ? 'writer' : 'author'}.name IS NULL`,
+			);
+		});
+
+		it('reads a hand-written join in its own ON and before a longer path, a CTE never', () => {
+			expect(compile(read().join(table, { as: 'author', on: isAnn }))).toBe(
+				`SELECT posts.id FROM posts JOIN ${table} AS author ON author.name = $1`,
+			);
+			expect(
+				compile(
+					handJoin(read(), byHand(table, 'author')).where(
+						eq(posts.author.team.name, 'Red'),
+					),
+				),
+			).toBe(
+				`SELECT posts.id FROM posts JOIN ${table} AS author ON posts.id = author.id WHERE EXISTS (SELECT 1 FROM teams AS teams_exists_1 WHERE author."teamId" = teams_exists_1.id AND teams_exists_1.name = $1)`,
+			);
+			expect(
+				compile(
+					orm
+						.withCte('named')
+						.as(orm.select(table).columns(['id', 'name']))
+						.query((db: any) =>
+							db
+								.select('posts')
+								.columns(['id'])
+								.join('named', {
+									as: 'author',
+									on: eq('posts.id', exprRef('author.id')),
+								})
+								.where(isAnn),
+						),
+				),
+			).toBe(
+				`WITH named AS (SELECT ${table}.id, ${table}.name FROM ${table}) SELECT posts.id FROM posts JOIN named AS author ON posts.id = author.id WHERE ${tested(1)}`,
+			);
+		});
+
+		it('reads the join of its relation, not the same relation of another table', () => {
+			expect(
+				compile(onNotes().join('author').join('post.author').where(isAnn)),
+			).toBe(
+				`SELECT notes.id FROM notes JOIN ${table} AS author ON notes."authorId" = author.id JOIN posts AS post ON notes."postId" = post.id JOIN ${table} AS post_author ON post."authorId" = post_author.id WHERE ${table === 'author' ? 'post_author.name = $1' : tested(3, 'post')}`,
+			);
+		});
+
+		it('is refused between two ranges of its table', () => {
+			const read = () =>
+				onNotes().join('post', { as: 'p1' }).join('post', { as: 'p2' });
+			const several = (ref: string) =>
+				new Error(
+					`${ref} starts at table 'posts', which several ranges in scope read: 'p1', 'p2'; use the callback parameter of a quantifier, or write the path from this query's root.`,
+				);
+			expect(() => read().where(isAnn).dump()).toThrow(
+				several("ColumnRef 'author.name'"),
+			);
+			expect(() =>
+				read()
+					.where(some(posts.author.writings, (w: any) => eq(w.id, 7)))
+					.dump(),
+			).toThrow(several("RelationRef 'author.writings'"));
+		});
+
+		it('reads a left join under another alias where it reads an inner one', () => {
+			const left = () => read().join('author', { as: 'writer', type: 'left' });
+			const from = `SELECT posts.id FROM posts LEFT JOIN ${table} AS writer ON posts."authorId" = writer.id WHERE`;
+			const direct = table === 'author';
+			expect(compile(left().where(isAnn))).toBe(
+				`${from} ${direct ? 'writer.name = $1' : tested(1)}`,
+			);
+			expect(compile(left().where(not(isAnn)))).toBe(
+				`${from} NOT (${direct ? 'writer.name = $1' : tested(1)})`,
+			);
+			expect(compile(left().where(isNull(name)))).toBe(
+				`${from} ${direct ? 'writer.name IS NULL' : tested(1).replace('= $1)', 'IS NULL)')}`,
+			);
+		});
+
+		it('a CASE test of orderBy() reads the join, and refuses two', () => {
+			const test = () => caseWhen(isAnn, literal(1)).else(literal(0));
+			expect(
+				compile(read().join('author', { as: 'writer' }).orderBy(test())),
+			).toBe(
+				`SELECT posts.id FROM posts ${writer} ORDER BY CASE WHEN writer.name = $1 THEN 1 ELSE 0 END ASC`,
+			);
+			expect(() =>
+				read()
+					.join('author', { as: 'a' })
+					.join('author', { as: 'b' })
+					.columns([test().as('k')])
+					.dump(),
+			).toThrow(
+				new Error(
+					"CASE WHEN qualifier 'author' is ambiguous between 'a', 'b'.",
+				),
 			);
 		});
 
@@ -1181,6 +1298,14 @@ describe.each(['author', 'people'] as const)(
 			expect(() =>
 				orm.update('notes').set({ postId: 1 }).where(isAnn).dump(),
 			).toThrow(unread);
+			expect(() =>
+				orm
+					.upsertInto(notes)
+					.values({ id: 1 })
+					.onConflict(['id'])
+					.doUpdate({ postId: 2 }, isAnn)
+					.dump(),
+			).toThrow(unread);
 			expect(compile(orm.delete('posts').where(isAnn))).toBe(
 				`DELETE FROM posts WHERE ${tested(0)}`,
 			);
@@ -1199,3 +1324,46 @@ describe.each(['author', 'people'] as const)(
 		});
 	},
 );
+
+it('the plan of a quantifier starts where its SQL starts (#1939)', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const orm = createOrm({
+		schema: schema({
+			people: { id },
+			teams: { id },
+			posts: {
+				id,
+				authorId: ref('people', { as: 'author', inverse: 'writings' }),
+			},
+			// The author of a review is a team, and the writings of a team are reviews.
+			reviews: {
+				id,
+				authorId: ref('teams', { as: 'author', inverse: 'writings' }),
+				postId: ref('posts', { as: 'post' }),
+			},
+		} as const),
+		adapter: createPgCompileOnlyAdapter(),
+	});
+	const query = orm
+		.select('reviews')
+		.columns(['id'])
+		.join('post')
+		.where(
+			some((orm.tables.posts.author as any).writings, (w: any) => eq(w.id, 7)),
+		);
+	expect(query.dump().sql).toBe(
+		'SELECT reviews.id FROM reviews JOIN posts AS post ON reviews."postId" = post.id WHERE EXISTS (SELECT 1 FROM people AS people_exists_1 WHERE post."authorId" = people_exists_1.id AND EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE people_exists_1.id = posts_exists_2."authorId" AND posts_exists_2.id = $1))',
+	);
+	expect(
+		query
+			.plan()
+			.decisions.filter(({ type }) => type === 'filter-strategy')
+			.map(({ context }) => context),
+	).toEqual([
+		expect.objectContaining({
+			sourceTable: 'people',
+			relation: 'writings',
+			target: 'posts',
+		}),
+	]);
+});
