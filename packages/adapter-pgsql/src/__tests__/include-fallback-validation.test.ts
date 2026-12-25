@@ -40,7 +40,7 @@ describe('#911 fallback includes are planned and validated', () => {
 		],
 		[
 			{ limit: 2 },
-			"Invalid include: Include include[0](enclosing_symbol) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).",
+			"Invalid include: Include include[0](enclosing_symbol) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output).",
 		],
 		[
 			{ orderBy: [{ field: 'name', direction: 'asc' }] },
@@ -56,7 +56,7 @@ describe('#911 fallback includes are planned and validated', () => {
 		],
 		[
 			{ include: [{ relation: 'source_file', join: 'left', limit: 1 }] },
-			"Invalid include: Include include[0].include[0](enclosing_symbol.source_file) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).",
+			"Invalid include: Include include[0].include[0](enclosing_symbol.source_file) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output).",
 		],
 		[
 			{
@@ -215,7 +215,7 @@ for (const [strategy, expectedSql] of [
 	],
 	[
 		'lateral',
-		'SELECT users.*, posts_lat_0."authorId" AS "posts.authorId", posts_lat_0.rank AS "posts.rank", posts_lat_0.title AS "posts.title", posts_lat_0.__dbsp_presence_posts AS __dbsp_presence_posts FROM users LEFT JOIN LATERAL (SELECT posts_inner_0."authorId", posts_inner_0.rank, posts_inner_0.title, 1 AS __dbsp_presence_posts FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id ORDER BY posts_inner_0.rank DESC LIMIT 1) AS posts_lat_0 ON true',
+		'SELECT users.*, posts_lat_0."authorId" AS "posts.authorId", posts_lat_0.rank AS "posts.rank", posts_lat_0.title AS "posts.title" FROM users LEFT JOIN LATERAL (SELECT posts_inner_0."authorId", posts_inner_0.rank, posts_inner_0.title FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id ORDER BY posts_inner_0.rank DESC LIMIT 1) AS posts_lat_0 ON true',
 	],
 ] as const) {
 	it(`#911 uses authored unique ordering without a PK for ${strategy}`, () => {
@@ -242,6 +242,7 @@ for (const [strategy, expectedSql] of [
 						relation: 'posts',
 						limit: 1,
 						orderBy: [{ field: 'rank', direction: 'desc' }],
+						...(strategy === 'lateral' && { strategy: 'flat' }),
 					},
 				],
 			},

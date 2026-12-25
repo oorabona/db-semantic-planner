@@ -248,6 +248,7 @@ interface PlannerState {
 	decisionCounters: Record<DecisionType, number>;
 	relationAccessCounts: Map<string, string[]>; // relation path -> intent paths
 	visitedIncludes: Set<string>; // For circular detection
+	readonly includesAs?: PlanScope['includesAs'];
 }
 
 // ============================================================================
@@ -271,6 +272,8 @@ export interface PlanScope {
 	readonly classifySource?:
 		| ((name: string) => ResolvedRange['source'])
 		| undefined;
+	/** The one strategy that the caller compiles nested includes with, whatever a hint or a default asks for. */
+	readonly includesAs?: 'json_agg';
 	/** A scalar subquery body: ranges are allocated by the enclosing query's allocator. */
 	readonly nested?: {
 		readonly allocator: RangeAllocator;
@@ -350,6 +353,7 @@ export function planInScope(
 		},
 		relationAccessCounts: new Map(),
 		visitedIncludes: new Set(),
+		...(scope.includesAs && { includesAs: scope.includesAs }),
 	};
 
 	const opts: Required<PlanOptions> = {
@@ -1344,6 +1348,8 @@ function processInclude(
 	queryIntent?: QueryIntent,
 	/** The names the caller gave the parents, for a refusal. */
 	writtenParents: readonly string[] = [],
+	/** Whether a parent has flat output, which its children then share. */
+	parentIsFlat = false,
 ): void {
 	state.relationsAnalyzed++;
 	const pathSegment = include.via || include.relation;
@@ -1422,6 +1428,8 @@ function processInclude(
 	let resolution: IncludeStrategyResolution;
 	if (isRecursiveInclude) {
 		resolution = { strategy: 'cte', source: 'recursive' };
+	} else if (state.includesAs && include.strategy !== 'flat') {
+		resolution = { strategy: state.includesAs, source: 'nested output' };
 	} else {
 		resolution =
 			include.strategy === 'flat'
@@ -1451,6 +1459,23 @@ function processInclude(
 			resolution.source === 'relation hint'
 				? `Include ${optionPath} cannot use 'cte', the includeStrategy hint of relation '${relation.name}': only a recursive include reads its relation through a CTE. Change that hint.`
 				: `Include ${optionPath} cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.`,
+		);
+
+	const isFlat = parentIsFlat || include.strategy === 'flat';
+	// A lateral join returns one output row per related row (#1987). Checked
+	// before the options, whose refusals would advise how to keep the strategy.
+	if (includeStrategy === 'lateral' && isToManyInclude(relation) && !isFlat)
+		throw new InvalidOperationError(
+			'include',
+			`Include ${optionPath} cannot use 'lateral', ${
+				resolution.source === 'relation hint'
+					? `the includeStrategy hint of relation '${relation.name}'`
+					: 'the defaultIncludeStrategy'
+			}, for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. ${
+				resolution.source === 'relation hint'
+					? 'Change that hint.'
+					: 'Remove that default.'
+			}`,
 		);
 
 	validateIncludeOptions(include, includeStrategy, intentPath, fullPath);
@@ -1614,6 +1639,7 @@ function processInclude(
 					fullPath,
 					queryIntent,
 					[...writtenParents, include.relation],
+					isFlat,
 				);
 			}
 		}
@@ -1866,7 +1892,7 @@ export function validateIncludeOptions(
 					'include',
 					`Include ${optionPath} ${option} is not supported by '${includeStrategy}' strategy.` +
 						(includeStrategy === 'join' && option === 'limit'
-							? ' Remove the explicit join or use a strategy that limits per parent (json_agg, lateral).'
+							? ' Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output).'
 							: ''),
 				);
 			}
@@ -1964,7 +1990,7 @@ function getAlternativeStrategies(
 		)
 			return false;
 		if (include.join !== undefined && s !== 'join') return false;
-		// A nested lateral include of a to-many relation repeats the root row (#1987).
+		// A nested lateral include of a to-many relation is refused (#1987).
 		if (
 			s === 'lateral' &&
 			include.strategy !== 'flat' &&

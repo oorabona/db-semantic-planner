@@ -404,7 +404,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral)."
+      "message": "Invalid include: Include include[0](children) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output)."
     },
     "payloads": [],
     "rows": []
@@ -415,7 +415,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral)."
+      "message": "Invalid include: Include include[0](children) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output)."
     },
     "payloads": [],
     "rows": []
@@ -426,7 +426,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](children) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, lateral)."
+      "message": "Invalid include: Include include[0](children) limit is not supported by 'join' strategy. Remove the explicit join or use a strategy that limits per parent (json_agg, or lateral for a to-one relation or flat output)."
     },
     "payloads": [],
     "rows": []

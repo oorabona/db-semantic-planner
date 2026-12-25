@@ -809,6 +809,190 @@ describe('planner: determineJoinType — relation.joinDefault hint (L1392)', () 
 	});
 });
 
+describe('planner: lateral on a to-many include (#1987)', () => {
+	const read = (
+		from: string,
+		include: NonNullable<QueryIntent['include']>[number],
+		model = simpleSchema,
+		defaultIncludeStrategy: 'lateral' | 'auto' = 'lateral',
+	) =>
+		plan({ type: 'select', from, include: [include] }, model, {
+			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			defaultIncludeStrategy,
+		});
+	const posts = { relation: 'posts' } as const;
+	const refused = (path: string) =>
+		new InvalidOperationError(
+			'include',
+			`Include ${path} cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Remove that default.`,
+		);
+
+	it.each([
+		['the include itself', 'users', posts, 'include[0](posts)'],
+		[
+			'an include with options that lateral refuses too',
+			'users',
+			{ ...posts, select: { type: 'fields', fields: ['id'] } },
+			'include[0](posts)',
+		],
+		[
+			'an include ordered without a limit',
+			'users',
+			{ ...posts, orderBy: [{ field: 'id', direction: 'asc' }] },
+			'include[0](posts)',
+		],
+		[
+			'an include limited to one row',
+			'users',
+			{ ...posts, limit: 1 },
+			'include[0](posts)',
+		],
+		[
+			'under two to-one relations',
+			'comments',
+			{
+				relation: 'post',
+				include: [{ relation: 'author', include: [posts] }],
+			},
+			'include[0].include[0].include[0](post.author.posts)',
+		],
+		[
+			'beside a to-one relation',
+			'comments',
+			{
+				relation: 'post',
+				include: [{ relation: 'author' }, { relation: 'comments' }],
+			},
+			'include[0].include[1](post.comments)',
+		],
+		[
+			'beside a flat relation',
+			'comments',
+			{
+				relation: 'post',
+				include: [
+					{ relation: 'author', strategy: 'flat' },
+					{ relation: 'comments' },
+				],
+			},
+			'include[0].include[1](post.comments)',
+		],
+		[
+			'renamed by via',
+			'users',
+			{ relation: 'written', via: 'posts' },
+			'include[0](posts)',
+		],
+	] as const)('refuses it: %s', (_place, from, include, path) => {
+		expect(() => read(from, include)).toThrow(refused(path));
+	});
+
+	const hinted = (includeStrategy: 'lateral' | 'json_agg') => {
+		const { model } = schema({
+			users: { id: { type: 'integer', primaryKey: true } },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+			},
+		});
+		const relation = model.getRelation('users.posts');
+		if (!relation) throw new Error('Missing users.posts relation');
+		Object.assign(relation, { includeStrategy });
+		return model;
+	};
+
+	it.each([
+		['the include itself', 'users', posts, 'auto', 'include[0](posts)'],
+		[
+			'under a to-one relation',
+			'posts',
+			{ relation: 'author', include: [posts] },
+			'auto',
+			'include[0].include[0](author.posts)',
+		],
+		[
+			'an include limited to one row',
+			'users',
+			{ ...posts, limit: 1 },
+			'auto',
+			'include[0](posts)',
+		],
+		[
+			'where the default asks for it too',
+			'users',
+			posts,
+			'lateral',
+			'include[0](posts)',
+		],
+	] as const)(
+		'names the hint of the relation: %s',
+		(_place, from, include, byDefault, path) => {
+			let error: unknown;
+			try {
+				read(from, include, hinted('lateral'), byDefault);
+			} catch (thrown) {
+				error = thrown;
+			}
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			expect(error).toEqual(
+				new InvalidOperationError(
+					'include',
+					`Include ${path} cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Change that hint.`,
+				),
+			);
+		},
+	);
+
+	it.each([
+		['a json_agg hint decides over the default', 'json_agg', posts, 'json_agg'],
+		[
+			'flat output keeps a lateral hint',
+			'lateral',
+			{ ...posts, strategy: 'flat' },
+			'lateral',
+		],
+	] as const)('%s', (_rule, hint, include, choice) => {
+		expect(
+			read('users', include, hinted(hint)).decisions.find(
+				(d) => d.type === 'include-strategy',
+			)?.choice,
+		).toBe(choice);
+	});
+
+	// Flat output wants one row per related row, and what stands under it is flat.
+	it.each([
+		['a to-one relation', 'comments', { relation: 'post' }, ['lateral']],
+		[
+			'a flat to-many relation',
+			'users',
+			{ ...posts, strategy: 'flat' },
+			['lateral'],
+		],
+		[
+			'a to-many relation under a flat one',
+			'users',
+			{ ...posts, strategy: 'flat', include: [{ relation: 'comments' }] },
+			['lateral', 'lateral'],
+		],
+		[
+			'a to-many relation under two levels, the first one flat',
+			'comments',
+			{
+				relation: 'post',
+				strategy: 'flat',
+				include: [{ relation: 'author', include: [posts] }],
+			},
+			['lateral', 'lateral', 'lateral'],
+		],
+	] as const)('keeps it for %s', (_shape, from, include, choices) => {
+		expect(
+			read(from, include)
+				.decisions.filter((d) => d.type === 'include-strategy')
+				.map((d) => d.choice),
+		).toEqual(choices);
+	});
+});
+
 // ============================================================================
 // generateIncludeReasoning: CTE selected by planner default
 // ============================================================================

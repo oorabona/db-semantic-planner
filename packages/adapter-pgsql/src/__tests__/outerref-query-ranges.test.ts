@@ -899,7 +899,17 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		`(SELECT pg_catalog.unnest(CAST(${ids} AS integer[])) AS id, pg_catalog.unnest(CAST(${values} AS integer[])) AS "camelValue") AS ${alias}`;
 	const oneId = () => batchValues([[1]], ['id'], ['integer']);
 	const topics = (strategy: 'json_agg' | 'lateral') =>
-		snake(tables)
+		snake({
+			...tables,
+			articleTopics: {
+				topicId: id,
+				articleId: ref('articles', {
+					as: 'article',
+					inverse: 'topics',
+					unique: strategy === 'lateral',
+				}),
+			},
+		})
 			.withCte('articleTopics')
 			.fromUnnest(
 				{ topicId: [77], articleId: [4] },
@@ -1363,12 +1373,12 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		},
 	);
 
-	const blog = () =>
+	const blog = (unique = false) =>
 		snake({
 			users: { id, score: 'integer' },
 			posts: {
 				id,
-				userId: ref('users', { as: 'author', inverse: 'posts' }),
+				userId: ref('users', { as: 'author', inverse: 'posts', unique }),
 			},
 			tags: { id, postId: ref('posts', { as: 'post' }) },
 		});
@@ -1378,7 +1388,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		[
 			'the join key of a lateral include',
 			() =>
-				blog()
+				blog(true)
 					.withCte('posts')
 					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query((db) =>

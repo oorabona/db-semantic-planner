@@ -460,7 +460,7 @@ it('non-bigint scalar keys retain their text despite stray js metadata', () => {
 
 for (const strategy of ['json_agg', 'join', 'lateral'] as const) {
 	it(`one source requested under two aliases returns both keys with ${strategy}`, () => {
-		const model = strategy === 'join' ? oneModel : manyModel;
+		const model = strategy === 'json_agg' ? manyModel : oneModel;
 		const adapter = createPgCompileOnlyAdapter({ model });
 		const report = createOrm({ model, adapter })
 			.select('roots')

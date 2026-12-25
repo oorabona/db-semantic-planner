@@ -322,12 +322,11 @@ describe('E2E-004: Strategy Matrix', () => {
 					},
 				});
 
-				const query = orm.withSchema(SCHEMA).select('authors').include('posts');
+				const query = orm.withSchema(SCHEMA).select('posts').include('author');
 				const dump = query.dump();
 
 				// Uses lateral instead of the automatic json_agg due to planner option.
-				// ARCH-005: inverse relation name is 'posts'
-				const decision = getIncludeStrategyDecision(dump.plan!, 'posts');
+				const decision = getIncludeStrategyDecision(dump.plan!, 'author');
 				expect(decision).toBeDefined();
 				expect(decision?.choice).toBe('lateral');
 			});
@@ -573,6 +572,18 @@ describe('E2E-004: Strategy Matrix', () => {
 				expect(await query.all()).toEqual(postsOfAuthors);
 			},
 		);
+
+		it('refuses lateral on a to-many include, chosen by the plan default', async () => {
+			const orm = await blogOrm();
+			const query = orm
+				.select('authors')
+				.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+				.include('posts');
+			await expect(query.all()).rejects.toThrow(
+				"Invalid include: Include include[0](posts) cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation: a lateral join gives flat rows, not the list that nested output needs. Remove that default.",
+			);
+			await expect(query.all()).rejects.toBeInstanceOf(InvalidOperationError);
+		});
 
 		it('refuses cte on a to-one include, chosen by the plan default', async () => {
 			const orm = await blogOrm();

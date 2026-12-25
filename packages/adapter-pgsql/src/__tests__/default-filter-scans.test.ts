@@ -63,11 +63,14 @@ const db = schema(
 );
 const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 const cases: Record<string, (o: typeof orm) => QueryBuilder<unknown>> = {};
-for (const strategy of ['json_agg', 'lateral'] as const)
+for (const [strategy, from, relation] of [
+	['json_agg', 'users', 'authored'],
+	['lateral', 'posts', 'author'],
+] as const)
 	cases[strategy] = (o) =>
 		o
-			.select('users')
-			.include('authored', {
+			.select(from)
+			.include(relation, {
 				limit: 2,
 				orderBy: [{ field: 'id', direction: 'desc' }],
 			})
@@ -163,22 +166,22 @@ describe('default filters on physical read scans', () => {
 			params: [],
 		});
 	});
-	it('filters lateral children before ordering and limiting', () => {
+	it('filters the row of a lateral include before ordering and limiting', () => {
 		const build = cases['lateral'];
 		if (!build) throw new Error('Missing query factory');
 		const filtered = build(orm).dump();
 		const unfiltered = build(orm).withoutDefaultFilters().dump();
 		expect({ sql: filtered.sql, params: filtered.params }).toEqual({
-			sql: 'SELECT users.*, posts_lat_0.id AS "authored.id", posts_lat_0.title AS "authored.title", posts_lat_0."deletedAt" AS "authored.deletedAt", posts_lat_0."authorId" AS "authored.authorId", posts_lat_0.__dbsp_presence_authored AS __dbsp_presence_authored FROM users LEFT JOIN LATERAL (SELECT posts_inner_0.id, posts_inner_0.title, posts_inner_0."deletedAt", posts_inner_0."authorId", posts_inner_0.id AS __dbsp_presence_authored FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id AND posts_inner_0."deletedAt" IS NULL ORDER BY posts_inner_0.id DESC LIMIT 2) AS posts_lat_0 ON true WHERE users."deletedAt" IS NULL',
+			sql: 'SELECT posts.*, users_lat_0.id AS "author.id", users_lat_0.name AS "author.name", users_lat_0."deletedAt" AS "author.deletedAt", users_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM posts LEFT JOIN LATERAL (SELECT users_inner_0.id, users_inner_0.name, users_inner_0."deletedAt", users_inner_0.id AS __dbsp_presence_author FROM users AS users_inner_0 WHERE users_inner_0.id = posts."authorId" AND users_inner_0."deletedAt" IS NULL ORDER BY users_inner_0.id DESC LIMIT 2) AS users_lat_0 ON true WHERE posts."deletedAt" IS NULL',
 			params: [],
 		});
 		expect({ sql: unfiltered.sql, params: unfiltered.params }).toEqual({
-			sql: 'SELECT users.*, posts_lat_0.id AS "authored.id", posts_lat_0.title AS "authored.title", posts_lat_0."deletedAt" AS "authored.deletedAt", posts_lat_0."authorId" AS "authored.authorId", posts_lat_0.__dbsp_presence_authored AS __dbsp_presence_authored FROM users LEFT JOIN LATERAL (SELECT posts_inner_0.id, posts_inner_0.title, posts_inner_0."deletedAt", posts_inner_0."authorId", posts_inner_0.id AS __dbsp_presence_authored FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id ORDER BY posts_inner_0.id DESC LIMIT 2) AS posts_lat_0 ON true',
+			sql: 'SELECT posts.*, users_lat_0.id AS "author.id", users_lat_0.name AS "author.name", users_lat_0."deletedAt" AS "author.deletedAt", users_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM posts LEFT JOIN LATERAL (SELECT users_inner_0.id, users_inner_0.name, users_inner_0."deletedAt", users_inner_0.id AS __dbsp_presence_author FROM users AS users_inner_0 WHERE users_inner_0.id = posts."authorId" ORDER BY users_inner_0.id DESC LIMIT 2) AS users_lat_0 ON true',
 			params: [],
 		});
 		const view = build(orm.withoutDefaultFilters()).dump();
 		expect({ sql: view.sql, params: view.params }).toEqual({
-			sql: 'SELECT users.*, posts_lat_0.id AS "authored.id", posts_lat_0.title AS "authored.title", posts_lat_0."deletedAt" AS "authored.deletedAt", posts_lat_0."authorId" AS "authored.authorId", posts_lat_0.__dbsp_presence_authored AS __dbsp_presence_authored FROM users LEFT JOIN LATERAL (SELECT posts_inner_0.id, posts_inner_0.title, posts_inner_0."deletedAt", posts_inner_0."authorId", posts_inner_0.id AS __dbsp_presence_authored FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id ORDER BY posts_inner_0.id DESC LIMIT 2) AS posts_lat_0 ON true',
+			sql: 'SELECT posts.*, users_lat_0.id AS "author.id", users_lat_0.name AS "author.name", users_lat_0."deletedAt" AS "author.deletedAt", users_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM posts LEFT JOIN LATERAL (SELECT users_inner_0.id, users_inner_0.name, users_inner_0."deletedAt", users_inner_0.id AS __dbsp_presence_author FROM users AS users_inner_0 WHERE users_inner_0.id = posts."authorId" ORDER BY users_inner_0.id DESC LIMIT 2) AS users_lat_0 ON true',
 			params: [],
 		});
 	});

@@ -5846,7 +5846,7 @@ describe('PgAdapter', () => {
 		const propagationModel = schema({
 			customers: { id: 'integer' },
 			orders: {
-				customer_id: ref('customers', { inverse: 'orders' }),
+				customer_id: ref('customers', { inverse: 'orders', unique: true }),
 				id: 'integer',
 				name: 'text',
 				total: 'integer',

@@ -142,7 +142,7 @@ Include `select` support by strategy:
 | `cte` | Recursive includes only: fields and all |
 | `lateral` | All columns only: omitted select, `all`, or fields `['*']` |
 
-A to-one join include with omitted `select` or `select: { type: 'all' }` returns every target column, enumerated with `"relation.column"` transport labels and declared public keys. Explicit field selection returns exactly those fields, with no unrequested primary key. A private presence marker distinguishes an existing row of null values from a missing row; hydration removes it. `hasMany` join includes are refused at planning and compilation, including join hints and defaults. Use `.join()`, NQL `| flat`, or a `json_agg` include instead; a nested `lateral` include of a `hasMany` relation repeats the root row (#1987).
+A to-one join include with omitted `select` or `select: { type: 'all' }` returns every target column, enumerated with `"relation.column"` transport labels and declared public keys. Explicit field selection returns exactly those fields, with no unrequested primary key. A private presence marker distinguishes an existing row of null values from a missing row; hydration removes it. `hasMany` join includes are refused at planning and compilation, including join hints and defaults. Use `.join()`, NQL `| flat`, or a `json_agg` include instead.
 
 A `belongsToMany` include of the query is refused in every strategy, including explicit strategies, hints and defaults. For a `tags` include, `plan()` throws:
 
@@ -152,6 +152,8 @@ The provisional refusal applies to the query's includes (any strategy, NQL relat
 
 To-one join includes accept omitted `select`, `select: { type: 'all' }`, or `select: { type: 'fields', fields: [...] }` with plain column names and no `'*'`.
 A non-recursive include refuses `cte`, whether a relation hint or `defaultIncludeStrategy` selects it: only a recursive include reads its relation through a CTE.
+
+A nested include of a `hasMany` relation refuses `lateral` in the same way, at any depth: a lateral join gives flat rows, not the list that nested output needs. Without a hint, a default or an explicit `join`, PostgreSQL reads a nested include with `json_agg`, unless it is recursive. In NQL, the relations that a query reads from a binding always use `json_agg`, whatever their hint. Flat output keeps `lateral`, since it wants one row per related row.
 
 ### Include Options Reference
 

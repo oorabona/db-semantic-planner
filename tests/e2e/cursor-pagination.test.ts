@@ -2153,34 +2153,6 @@ describe('paginate() totals count the rows the read returns', () => {
 		]);
 	});
 
-	it('counts one row per member of a lateral to-many include, its flat rows', async () => {
-		const db = await staffOrm();
-		const page = await db
-			.select('units')
-			.columns(['id'])
-			.include('members')
-			.orderBy('id')
-			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
-			.paginate({ page: 1, perPage: 3 });
-		expect(page.pagination).toEqual({
-			page: 1,
-			perPage: 3,
-			total: 5,
-			totalPages: 2,
-			hasNextPage: true,
-			hasPrevPage: false,
-		});
-		expect(
-			(page.data as unknown as { id: number; members: { id: number } }[])
-				.map((row) => [row.id, row.members.id])
-				.sort(([, a], [, b]) => (a as number) - (b as number)),
-		).toEqual([
-			[1, 1],
-			[1, 2],
-			[1, 5],
-		]);
-	});
-
 	it('counts the rows a join keeps', async () => {
 		const db = await staffOrm();
 		const read = db
