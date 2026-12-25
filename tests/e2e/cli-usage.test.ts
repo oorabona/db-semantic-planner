@@ -1813,7 +1813,7 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			stored: [1],
 			failure: 'Database error: column "nope" does not exist',
 		},
-		...['COMMIT', '/* COMMIT is refused */ end'].map((end) => ({
+		...['COMMIT', '/* COMMIT is refused */ end'].map((end): Row => ({
 			name: `a raw ${end} after an error`,
 			input: `!BEGIN\n${write}\n!SELECT nope\n!${end}`,
 			outcomes: [
