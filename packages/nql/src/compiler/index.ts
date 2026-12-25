@@ -256,20 +256,6 @@ function addReadBindingReference(
 	}
 }
 
-function withoutLocalCteNames(
-	readBindingNames: ReadonlySet<string>,
-	ctes: readonly { readonly name: string }[],
-): ReadonlySet<string> {
-	if (ctes.length === 0) return readBindingNames;
-	const localCteNames = new Set(ctes.map((cte) => cte.name));
-	if (![...localCteNames].some((name) => readBindingNames.has(name))) {
-		return readBindingNames;
-	}
-	return new Set(
-		[...readBindingNames].filter((name) => !localCteNames.has(name)),
-	);
-}
-
 function collectQueryReadBindingReferences(
 	query: NqlQuery,
 	readBindingNames: ReadonlySet<string>,
@@ -284,20 +270,12 @@ function collectWithQueryReadBindingReferences(
 	readBindingNames: ReadonlySet<string>,
 	references: Set<string>,
 ): void {
-	const scopedReadBindingNames = withoutLocalCteNames(
-		readBindingNames,
-		withQuery.ctes,
-	);
 	for (const cte of withQuery.ctes) {
-		collectQueryReadBindingReferences(
-			cte.query,
-			scopedReadBindingNames,
-			references,
-		);
+		collectQueryReadBindingReferences(cte.query, readBindingNames, references);
 	}
 	collectQueryReadBindingReferences(
 		withQuery.query,
-		scopedReadBindingNames,
+		readBindingNames,
 		references,
 	);
 }
@@ -632,6 +610,14 @@ export class NqlCompiler {
 
 		for (let i = 0; i < program.statements.length; i++) {
 			const stmt = program.statements[i]!;
+			for (const { name } of stmt.type === 'withQuery' ? stmt.ctes : []) {
+				const bound = seenBindNames.get(name);
+				if (bound !== undefined)
+					throw new NqlSemanticException(
+						NqlErrorCodes.SEM_DUPLICATE_BINDING,
+						`NQL name '${name}' is used by the bind of statement ${bound + 1} and by the with clause of statement ${i + 1}. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.`,
+					);
+			}
 			const bindName = extractBindName(stmt);
 			if (bindName) {
 				const previousStatement = seenBindNames.get(bindName);

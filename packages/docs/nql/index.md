@@ -1398,6 +1398,15 @@ recent_users | select username, createdAt
 
 - CTE names are reserved: they act as table references in the outer query
 - Duplicate CTE names are a semantic error
+- A CTE cannot take the name of an earlier `bind` of the same program. Rename one of the two. This program is refused, because `src` names two queries:
+
+  ```text
+  products | where price > 9 | select id, price | bind src
+  insert into archive from src | select id | bind added
+  with src as (added | select id) src | select id
+  ```
+
+  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it. `orm.nql` supports no `with` after a write.
 - A set operation (`| union`, `| intersect`, `| except`) as a CTE body or as the outer query of a `with` is not supported yet (#1080): `compile()` reports it with the code `ERR-NOTYET-001` and the fields `construct`, `position` and `issue`, and `orm.nql` throws `NotYetSupportedError`
 - `with` is now a **reserved keyword** — identifiers named `with` require quoting
 
@@ -2002,7 +2011,7 @@ if (!nonProjectedColumn.includes("Column 'email' is not projected by NQL binding
 Constraints to rely on:
 
 - Every non-final statement in a multi-statement tag template must end with `| bind <name>`.
-- Binding names must be unique within one NQL program.
+- Binding names must be unique within one NQL program, and a later `with` clause cannot reuse one.
 - A bound mutation must include `| select ...` / `RETURNING` so it produces a referenceable result.
 - Later statements may reference only columns projected by the bound query or mutation.
 - Bound mutation rows are materialized for later statements as standard SQL CTEs: runtime rows use `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false UNION ALL VALUES (...)`, while compile-only empty bindings use only the typed `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.

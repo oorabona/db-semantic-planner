@@ -189,8 +189,6 @@ describe('ReplEngine', () => {
 			const readSql = 'SELECT source_rows.id FROM source_rows';
 			const shadowedWrite =
 				'insert into target_rows from source_rows | select id | bind copied\nwith copied as (source_rows | select id) copied | select id';
-			const shadowedWriteSql =
-				'WITH copied AS (SELECT source_rows.id FROM source_rows) SELECT copied.id FROM copied';
 			const explainedWriteSql = `EXPLAIN ${writeSql}`;
 			const commentBang = `${write} # confirm later!`;
 
@@ -214,10 +212,10 @@ describe('ReplEngine', () => {
 					{ success: true, type: 'mutation', sql: writeSql, dbSuccess: true },
 					{ success: true, type: 'query', sql: readSql, dbSuccess: true },
 					{
-						success: true,
-						type: 'query',
-						sql: shadowedWriteSql,
-						dbSuccess: true,
+						success: false,
+						error: expect.stringContaining(
+							"NQL name 'copied' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.",
+						),
 					},
 					{ success: true, type: 'command' },
 					{
@@ -230,7 +228,6 @@ describe('ReplEngine', () => {
 				expect.soft(executeRaw.mock.calls).toStrictEqual([
 					[writeSql, []],
 					[readSql, []],
-					[shadowedWriteSql, []],
 					[explainedWriteSql, []],
 				]);
 				executeRaw.mockClear();
@@ -335,7 +332,6 @@ describe('ReplEngine', () => {
 				expect(executeRaw.mock.calls).toStrictEqual([
 					[writeSql, []],
 					[readSql, []],
-					[shadowedWriteSql, []],
 					[explainedWriteSql, []],
 				]);
 			}

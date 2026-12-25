@@ -633,6 +633,32 @@ describe('F16: Mutation bind with RETURNING', () => {
 		);
 	});
 
+	it.each([
+		[
+			'a bound write',
+			'update users set active = false where id = 1 | select id | bind changed\nwith changed as (users | select id) changed | select id',
+			"NQL name 'changed' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.",
+		],
+		[
+			'a query that a write reads',
+			'users | where active = true | select id | bind logs\ndelete from users where id in (logs) | select id | bind gone\nwith logs as (users | select name) gone | select id',
+			"NQL name 'logs' is used by the bind of statement 1 and by the with clause of statement 3. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.",
+		],
+		[
+			'a query that a body of the with clause reads',
+			'users | where id = 1 | select id | bind logs\nwith a as (users | where id in (logs | select id) | select id), logs as (users | select name) a | select id',
+			"NQL name 'logs' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them: '| bind <other name>' or 'with <other name> as (...)'.",
+		],
+	])(
+		'refuses a with clause that takes the name of %s (#2096)',
+		(_, text, message) => {
+			expect(compile(text, null)).toMatchObject({
+				success: false,
+				errors: [{ code: 'ERR-SEM-004', message }],
+			});
+		},
+	);
+
 	it('F16g: mixed query bind + mutation bind can reference mutation binding', () => {
 		const result = compileNql(
 			'users | where active = true | select id | bind activeIds\ninsert into logs set userId = 1 | select id | bind logIds\nlogs | where id in (logIds)',
