@@ -3512,7 +3512,7 @@ void dbSchema.tables.parents.child;
 				title: 'two sequences that become a name the database does not have',
 				sql: 'CREATE SEQUENCE $S."invoiceSeq"; CREATE SEQUENCE $S."InvoiceSeq"',
 				names:
-					'sequence "InvoiceSeq" becomes "invoice_seq", like sequence "invoiceSeq"',
+					'sequence "invoiceSeq" becomes "invoice_seq", like sequence "InvoiceSeq"',
 			},
 			{
 				title: 'a sequence',
