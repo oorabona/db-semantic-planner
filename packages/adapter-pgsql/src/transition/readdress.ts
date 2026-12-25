@@ -906,7 +906,8 @@ export async function executePgPersistedTableReaddress(
 	const closureKey = (member: ClosureMember) =>
 		JSON.stringify([member.source, member.target]);
 	// The ledger accepts pair events only from a managed source; any other
-	// member keeps no chain at either address and is checked by identity alone.
+	// member gets none, keeps any history it has at its old address, and is
+	// checked by identity alone.
 	const tracksMember = (member: ClosureMember) => {
 		const projection = projectLedgerChain(member.sourceChain);
 		return (
