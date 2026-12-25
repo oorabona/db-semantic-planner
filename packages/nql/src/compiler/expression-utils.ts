@@ -345,11 +345,31 @@ export function resolveBindingRelationFilter(
 	throwBindingRelationFilter182(actualBindingName, relation, reason);
 }
 
+/** Refuse a depth `[n]` outside 1 to 100. */
+export function assertDepthHint(depthHint: number): void {
+	if (!Number.isInteger(depthHint) || depthHint < 1 || depthHint > 100) {
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`Invalid depth hint [${depthHint}]: must be an integer between 1 and 100.`,
+		);
+	}
+}
+
+function withMaxDepth(
+	relation: NqlBindingVirtualRelation,
+	maxDepth: number | undefined,
+): NqlBindingVirtualRelation {
+	if (maxDepth === undefined || !relation.recursive) return relation;
+	assertDepthHint(maxDepth);
+	return { ...relation, recursive: { ...relation.recursive, maxDepth } };
+}
+
 export function resolveBindingRelationColumn(
 	ctx: CompilerContext,
 	bindingName: string | undefined,
 	relationPath: readonly string[],
 	selectedColumn: string,
+	maxDepth?: number,
 ): NqlBindingVirtualRelation | undefined {
 	if (!isBindingTable(ctx, bindingName)) return undefined;
 	const actualBindingName = bindingName as string;
@@ -383,7 +403,7 @@ export function resolveBindingRelationColumn(
 	}
 	if (relationPath.length === 1) {
 		ctx.validator.validateColumn(virtualRelation.targetTable, selectedColumn);
-		return virtualRelation;
+		return withMaxDepth(virtualRelation, maxDepth);
 	}
 	const firstHop = ctx.validator.getRelation(
 		virtualRelation.sourceTable,
@@ -506,9 +526,13 @@ export function resolveBindingRecursiveRelationColumn(
 			'model metadata is not available',
 		);
 	}
+	// A declared name keeps its direction, even when the binding lacks its column:
+	// only an undeclared one is read as the generic keyword.
 	const virtualRelation = ctx.validator.getVirtualBindingScalarRelation(
 		actualBindingName,
-		traversalName,
+		ctx.validator.bindingSourceDeclaresRelation(actualBindingName, traversal)
+			? traversal
+			: traversalName,
 	);
 	if (!isRecursiveTraversal && !virtualRelation?.recursive) {
 		return undefined;
@@ -516,19 +540,12 @@ export function resolveBindingRecursiveRelationColumn(
 	if (!virtualRelation?.recursive) {
 		const reason = ctx.validator.explainVirtualBindingScalarRelationRejection(
 			actualBindingName,
-			traversalName,
+			traversal,
 		);
-		throwBindingRelationColumn182(actualBindingName, traversalName, reason);
+		throwBindingRelationColumn182(actualBindingName, traversal, reason);
 	}
 	ctx.validator.validateColumn(virtualRelation.targetTable, selectedColumn);
-	if (maxDepth === undefined) return virtualRelation;
-	return {
-		...virtualRelation,
-		recursive: {
-			...virtualRelation.recursive,
-			maxDepth,
-		},
-	};
+	return withMaxDepth(virtualRelation, maxDepth);
 }
 
 export function assertNoBindingRelationPath(
