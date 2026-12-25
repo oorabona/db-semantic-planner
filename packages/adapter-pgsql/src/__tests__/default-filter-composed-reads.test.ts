@@ -534,6 +534,50 @@ describe('a name reads the visible CTE of that name', () => {
 		},
 	);
 
+	it.each([
+		['no schema', undefined, ''],
+		['a schema', 'probe', 'probe.'],
+	])(
+		'reads the CTE for a lateral include of many rows, without the key of the table: %s',
+		(_, name, prefix) => {
+			const base = createOrm({
+				schema: schema(
+					{
+						users: { id: { type: 'integer', primaryKey: true } },
+						posts: {
+							id: { type: 'integer', primaryKey: true },
+							authorId: ref('users', { as: 'author', inverse: 'posts' }),
+							live: 'boolean',
+						},
+					},
+					undefined,
+					{ defaultFilters: { posts: eq('live', true) } },
+				),
+				adapter,
+			});
+			const o = name ? base.withSchema(name) : base;
+			expect(
+				dumped(
+					o
+						.withCte('posts')
+						.fromUnnest(
+							{ authorId: [1], live: [false] },
+							{ authorId: 'int4', live: 'bool' },
+						)
+						.query(
+							o
+								.select('users')
+								.include('posts')
+								.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+						),
+				),
+			).toEqual({
+				sql: `WITH posts AS (SELECT t."authorId" AS "authorId", t.live AS live FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS "authorId", pg_catalog.unnest(CAST($2 AS bool[])) AS live) AS t) SELECT users.*, posts_lat_0."authorId" AS "posts.authorId", posts_lat_0.live AS "posts.live", posts_lat_0.__dbsp_presence_posts AS __dbsp_presence_posts FROM ${prefix}users LEFT JOIN LATERAL (SELECT posts_inner_0."authorId", posts_inner_0.live, posts_inner_0."authorId" AS __dbsp_presence_posts FROM posts AS posts_inner_0 WHERE posts_inner_0."authorId" = users.id) AS posts_lat_0 ON true`,
+				params: [[1], [false]],
+			});
+		},
+	);
+
 	it('takes no model filter in an ORM-issued body that reads the CTE (#1182)', () => {
 		const local = createOrm({
 			schema: schema(
@@ -1189,7 +1233,7 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 			}
 		});
 	});
-	it('refuses a walk from VALUES whose table a CTE captures, and qualifies it with a schema', () => {
+	describe('a self-relation whose table a CTE captures', () => {
 		const base = createOrm({
 			schema: schema({
 				userNodes: {
@@ -1199,35 +1243,82 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 						roles: { parent: 'parent', children: 'children' },
 					}),
 				},
+				posts: {
+					id: { type: 'integer', primaryKey: true },
+					nodeId: ref('userNodes', { as: 'node' }),
+				},
 			}),
 			adapter: snake,
 		});
+		const probe = base.withSchema('probe');
+		const captured = new Error(
+			"Declared table 'userNodes' emits as 'user_nodes', which is shadowed by bind or CTE 'user_nodes' in scope.",
+		);
 		const walk = (o: typeof base) =>
 			o
-				.withCte('user_nodes')
+				.from(
+					batchValues([[1], [null]], ['id', 'parent_id'], ['int4', 'int4'], {
+						alias: 'userNodes',
+					}),
+				)
+				.include('children', { recursive: true, direction: 'descendants' });
+		const walkSql = (table: string, first: number) =>
+			`SELECT "userNodes".*, COALESCE((WITH RECURSIVE children_walk AS (SELECT __n.id AS id, __n.parent_id AS parent_id, 1 AS __depth, array_remove(ARRAY["userNodes".id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.parent_id AS text) AS __parent_text FROM ${table} AS __n WHERE __n.parent_id = "userNodes".id AND __n.id IS DISTINCT FROM "userNodes".id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.parent_id AS parent_id, children_walk.__depth + 1 AS __depth, children_walk.__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.parent_id AS text) AS __parent_text FROM children_walk JOIN ${table} AS __n ON __n.parent_id = children_walk.id WHERE children_walk.__depth < 100 AND __n.id <> ALL (children_walk.__visited)), children_output AS (SELECT children_walk.id, children_walk.parent_id, children_walk.__depth, children_walk.__visited, children_walk.__node_text, children_walk.__parent_text FROM children_walk UNION ALL SELECT "userNodes".id AS id, "userNodes".parent_id AS parent_id, 0 AS __depth, array_remove(ARRAY["userNodes".id], NULL) AS __visited, CAST("userNodes".id AS text) AS __node_text, CAST("userNodes".parent_id AS text) AS __parent_text) SELECT json_agg(json_build_object('id', children_walk.id, 'parent_id', children_walk.parent_id, '__dbsp_node', children_walk.__node_text, '__dbsp_parent', children_walk.__parent_text, '__dbsp_depth', children_walk.__depth) ORDER BY children_walk.__depth, children_walk.id) FROM children_output AS children_walk), '[]'::json) AS children_json FROM (SELECT pg_catalog.unnest(CAST($${first} AS int4[])) AS id, pg_catalog.unnest(CAST($${first + 1} AS int4[])) AS parent_id WHERE CASE WHEN NOT ((CAST($${first + 1} AS int4[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch userNodes: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($${first + 1} AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS "userNodes"`;
+		const under = (o: typeof base, name: string) =>
+			o
+				.withCte(name)
 				.fromUnnest({ id: [1] }, { id: 'int4' })
-				.query(
-					o
-						.from(
-							batchValues(
-								[[1], [null]],
-								['id', 'parent_id'],
-								['int4', 'int4'],
-								{
-									alias: 'userNodes',
-								},
-							),
-						)
-						.include('children', { recursive: true, direction: 'descendants' }),
-				);
-		expect(() => walk(base).dump()).toThrowError(
-			new Error(
-				"Declared table 'userNodes' emits as 'user_nodes', which is shadowed by bind or CTE 'user_nodes' in scope.",
-			),
-		);
-		expect(dumped(walk(base.withSchema('probe')))).toEqual({
-			sql: `WITH user_nodes AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT "userNodes".*, COALESCE((WITH RECURSIVE children_walk AS (SELECT __n.id AS id, __n.parent_id AS parent_id, 1 AS __depth, array_remove(ARRAY["userNodes".id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.parent_id AS text) AS __parent_text FROM probe.user_nodes AS __n WHERE __n.parent_id = "userNodes".id AND __n.id IS DISTINCT FROM "userNodes".id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.parent_id AS parent_id, children_walk.__depth + 1 AS __depth, children_walk.__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.parent_id AS text) AS __parent_text FROM children_walk JOIN probe.user_nodes AS __n ON __n.parent_id = children_walk.id WHERE children_walk.__depth < 100 AND __n.id <> ALL (children_walk.__visited)), children_output AS (SELECT children_walk.id, children_walk.parent_id, children_walk.__depth, children_walk.__visited, children_walk.__node_text, children_walk.__parent_text FROM children_walk UNION ALL SELECT "userNodes".id AS id, "userNodes".parent_id AS parent_id, 0 AS __depth, array_remove(ARRAY["userNodes".id], NULL) AS __visited, CAST("userNodes".id AS text) AS __node_text, CAST("userNodes".parent_id AS text) AS __parent_text) SELECT json_agg(json_build_object('id', children_walk.id, 'parent_id', children_walk.parent_id, '__dbsp_node', children_walk.__node_text, '__dbsp_parent', children_walk.__parent_text, '__dbsp_depth', children_walk.__depth) ORDER BY children_walk.__depth, children_walk.id) FROM children_output AS children_walk), '[]'::json) AS children_json FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS int4[])) AS parent_id WHERE CASE WHEN NOT ((CAST($3 AS int4[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch userNodes: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS "userNodes"`,
-			params: [[1], [1], [null]],
+				.query(walk(o));
+		const ids =
+			'AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t)';
+
+		it('refuses a walk from VALUES, and qualifies it with a schema', () => {
+			expect(() => under(base, 'user_nodes').dump()).toThrowError(captured);
+			expect(dumped(under(probe, 'user_nodes'))).toEqual({
+				sql: `WITH user_nodes ${ids} ${walkSql('probe.user_nodes', 2)}`,
+				params: [[1], [1], [null]],
+			});
+		});
+		it('walks from VALUES under a CTE of another name', () => {
+			expect(dumped(under(base, 'ids'))).toEqual({
+				sql: `WITH ids ${ids} ${walkSql('user_nodes', 2)}`,
+				params: [[1], [1], [null]],
+			});
+		});
+		it('treats the walk in the base of a recursive CTE of that name alike', () => {
+			const inBase = (o: typeof base) =>
+				o.recursive('user_nodes', { base: walk(o), step: o.select('posts') });
+			expect(() => inBase(base).dump()).toThrowError(captured);
+			expect(dumped(inBase(probe))).toEqual({
+				sql: `WITH RECURSIVE user_nodes AS (${walkSql('probe.user_nodes', 1)} UNION ALL SELECT posts.* FROM probe.posts) SELECT user_nodes.* FROM user_nodes`,
+				params: [[1], [null]],
+			});
+		});
+		it('treats a lateral include in the base of a recursive CTE of that name alike', () => {
+			const inBase = (o: typeof base) =>
+				o.recursive('user_nodes', {
+					base: o
+						.select('posts')
+						.include('node')
+						.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+					step: o.select('posts'),
+				});
+			expect(() => inBase(base).dump()).toThrowError(captured);
+			expect(dumped(inBase(probe))).toEqual({
+				sql: 'WITH RECURSIVE user_nodes AS (SELECT posts.*, "userNodes_lat_0".id AS "node.id", "userNodes_lat_0".parent_id AS "node.parent_id", "userNodes_lat_0".__dbsp_presence_node AS __dbsp_presence_node FROM probe.posts LEFT JOIN LATERAL (SELECT "userNodes_inner_0".id, "userNodes_inner_0".parent_id, "userNodes_inner_0".id AS __dbsp_presence_node FROM probe.user_nodes AS "userNodes_inner_0" WHERE "userNodes_inner_0".id = posts.node_id) AS "userNodes_lat_0" ON true UNION ALL SELECT posts.* FROM probe.posts) SELECT user_nodes.* FROM user_nodes',
+				params: [],
+			});
+		});
+		it('treats a limited NQL include under a bind of that name alike', () => {
+			const bound = (
+				o: typeof base,
+			) => o.nql`posts | select id | bind user_nodes
+posts | select id, node.* | limit node 1`;
+			expect(() => bound(base).dump()).toThrowError(captured);
+			expect(dumped(bound(probe))).toEqual({
+				sql: 'WITH user_nodes AS (SELECT posts.id FROM probe.posts) SELECT posts.id, "userNodes_lat_0".id AS "node.id", "userNodes_lat_0".parent_id AS "node.parent_id" FROM probe.posts LEFT JOIN LATERAL (SELECT "userNodes_inner_0".id, "userNodes_inner_0".parent_id FROM probe.user_nodes AS "userNodes_inner_0" WHERE "userNodes_inner_0".id = posts.node_id ORDER BY "userNodes_inner_0".id ASC NULLS LAST LIMIT 1) AS "userNodes_lat_0" ON true',
+				params: [],
+			});
 		});
 	});
 	it('compiles a recursive CTE whose logical name differs from its base table physical name', () => {
