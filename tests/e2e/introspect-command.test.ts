@@ -3384,8 +3384,8 @@ void dbSchema.tables.parents.child;
 				const { model, warnings } = await getSchemaFromDb(adapter, {
 					schema: source,
 				});
-				// A model that runs queries names only the columns the role holds a
-				// privilege on, and no key information_schema does not show whole.
+				// A model that runs queries names only the columns information_schema
+				// shows the role, and no key it does not show whole.
 				expect(warnings).toEqual([
 					'Table "areas" has a primary key that this role cannot read whole, so the schema gives it none',
 					'Table "sites" has a primary key that this role cannot read whole, so the schema gives it none',

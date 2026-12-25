@@ -463,6 +463,9 @@ matrixDescribe(matrixSuiteName, () => {
 						'seen_orders.mood',
 						'seen_orders.amount',
 					];
+					// The columns of `orders` as its owner is shown them: the reader's
+					// read has every one of them, as the commands describe the table.
+					let ordersColumns: string[] = [];
 					for (const [as, path, count, owned, empty, chosen] of [
 						[
 							undefined,
@@ -497,6 +500,7 @@ matrixDescribe(matrixSuiteName, () => {
 						);
 						expect(shown.rows, label).toHaveLength(count);
 						const selectable = chosen ?? every(shown.rows);
+						if (as === 'owner') ordersColumns = every(shown.rows);
 						const answers: pg.QueryResult[] = [];
 						const watched = new Proxy(client, {
 							get(of, key) {
@@ -573,6 +577,17 @@ matrixDescribe(matrixSuiteName, () => {
 								visible,
 							}),
 						);
+						expect(every(read.rows), label).toEqual(
+							as === 'reader'
+								? [...ordersColumns, ...readerSelects.slice(1)]
+								: every(shown.rows),
+						);
+						for (const { row, selectable, visible } of flagged)
+							if (row.column_name !== null)
+								expect([typeof selectable, typeof visible], label).toEqual([
+									'boolean',
+									'boolean',
+								]);
 						expect(
 							flagged
 								.filter(({ visible }) => visible !== false)

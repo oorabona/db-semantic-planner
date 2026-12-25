@@ -237,7 +237,7 @@ describe('introspect', () => {
 		const pool = createMockPool([
 			[
 				{
-					table_name: 'line\nbreak',
+					table_name: 'line\nbreak\u202e',
 					column_name: 'id',
 					data_type: 'integer',
 					udt_name: 'int4',
@@ -245,15 +245,17 @@ describe('introspect', () => {
 					column_default: null,
 				},
 			],
-			[{ table_name: 'line\nbreak', column_name: 'id', visible: false }],
+			[{ table_name: 'line\nbreak\u202e', column_name: 'id', visible: false }],
 			[],
 		]);
 
 		const result = await introspect(pool);
 
-		expect(result.tables.get('line\nbreak')?.primaryKey).toBeUndefined();
+		const table = result.tables.get('line\nbreak\u202e');
+		expect(table?.columns.map((column) => column.name)).toEqual(['id']);
+		expect(table?.primaryKey).toBeUndefined();
 		expect(result.warnings).toEqual([
-			'Table "line\\nbreak" has a primary key that this role cannot read whole, so the schema gives it none',
+			'Table "line\\nbreak\\u202e" has a primary key that this role cannot read whole, so the schema gives it none',
 		]);
 	});
 
