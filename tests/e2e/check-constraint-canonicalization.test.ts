@@ -2272,7 +2272,12 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					'Could not canonicalize CHECK constraint "items_check" on table "items" with PostgreSQL; falling back to best-effort raw string comparison. Reason: function missing_function(integer) does not exist',
 				]);
 				if (process.env[SENT_ALONE] !== '1')
-					expect(result.sent.some(holdsSeveralStatements)).toBe(true);
+					expect(
+						result.sent.some(
+							(sql) =>
+								holdsSeveralStatements(sql) && sql.includes('missing_function'),
+						),
+					).toBe(true);
 				const { rows } = await client.query(`
 					SELECT current_setting('search_path') AS path,
 						(SELECT array_agg(relname::text) FROM pg_class
@@ -2493,10 +2498,14 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 								checks: { orders_check: 'amount > 0' },
 							},
 						}),
-						{ ignoreUnmanagedTypes: true },
 					);
 					expect(result.warnings).toEqual([]);
 					expect(kinds(result)).toEqual(expected);
+					// Only the copy of the other type is changed, both ways.
+					for (const sent of [result.sent, result.sentAlone])
+						expect(sent.some((sql) => / TYPE JSONB/u.test(sql))).toBe(
+							owner === SCHEMA,
+						);
 				}),
 		);
 
