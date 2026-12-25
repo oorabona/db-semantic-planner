@@ -2106,33 +2106,67 @@ function compileGroupByClause(
 function sortExpression(
 	value: unknown,
 	table: string | undefined,
-): ExpressionIntent {
-	if (typeof value === 'string')
-		return {
-			kind: 'ref',
-			column:
-				table !== undefined && !value.includes('.')
-					? `${table}.${value}`
-					: value,
-		};
-	if (typeof value === 'number') return { kind: 'literal', value };
+): ExpressionIntent | undefined {
+	const column = (name: string): ExpressionIntent => ({
+		kind: 'ref',
+		column:
+			table !== undefined && !name.includes('.') ? `${table}.${name}` : name,
+	});
+	if (typeof value === 'string') return column(value);
+	if (typeof value === 'number' || value === null)
+		return { kind: 'literal', value };
 	const intent = value as ExpressionIntent;
 	switch (intent.kind) {
-		case 'arithmetic':
+		case 'arithmetic': {
+			const left = sortExpression(intent.left, table);
+			const right = sortExpression(intent.right, table);
+			return left && right
+				? { kind: 'customOp', operator: intent.operator, left, right }
+				: undefined;
+		}
+		case 'function': {
+			const args = intent.args.map((arg) => sortExpression(arg, table));
+			return args.every((arg) => arg !== undefined)
+				? { kind: 'customFn', name: intent.name, args }
+				: undefined;
+		}
+		case 'jsonExtract':
+			// Each key is bound; the last step gives text when the access does.
+			return intent.path.reduce<ExpressionIntent>(
+				(left, key, index) => ({
+					kind: 'customOp',
+					operator:
+						index === intent.path.length - 1 && intent.mode === 'text'
+							? '->>'
+							: '->',
+					left,
+					right: typeof key === 'string' ? { kind: 'param', value: key } : key,
+				}),
+				column(intent.field),
+			);
+		case 'jsonPathExtract':
 			return {
 				kind: 'customOp',
-				operator: intent.operator,
-				left: sortExpression(intent.left, table),
-				right: sortExpression(intent.right, table),
+				operator: intent.mode === 'text' ? '#>>' : '#>',
+				left: column(intent.field),
+				right: {
+					kind: 'param',
+					value: intent.path.map((key) =>
+						typeof key === 'string' ? key : key.value,
+					),
+				},
 			};
-		case 'function':
-			return {
-				kind: 'customFn',
-				name: intent.name,
-				args: intent.args.map((arg) => sortExpression(arg, table)),
-			};
-		default:
+		case 'literal':
+		case 'param':
+		case 'case':
+		case 'cast':
+		case 'unary':
+		case 'ref':
+		case 'customOp':
+		case 'customFn':
 			return intent;
+		default:
+			return undefined;
 	}
 }
 
@@ -2181,11 +2215,15 @@ function compileOrderItem(
 			'Choose a trusted structural path for dynamic ordering, such as nqlRaw("order by ...") or the query builder after validating the requested column and direction.',
 		);
 	}
-	return {
-		expression: sortExpression(
-			compileExpressionToIntent(item.expression, ctx, fns),
-			ctx.currentFromTable,
-		),
-		direction: item.direction,
-	};
+	const expression = sortExpression(
+		compileExpressionToIntent(item.expression, ctx, fns),
+		ctx.currentFromTable,
+	);
+	if (expression === undefined)
+		refuseExpressionIn(
+			'order by',
+			item.expression,
+			'a column, arithmetic, a function call, a CASE or a JSON access',
+		);
+	return { expression, direction: item.direction };
 }

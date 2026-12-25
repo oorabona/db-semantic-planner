@@ -5212,18 +5212,21 @@ describe('exact number of an NQL function argument (#1628)', () => {
 				] as unknown as TemplateStringsArray)
 				.dump(),
 		).toThrow(
-			"group by takes a column, and '(id + 9007199254740993)' is an expression.",
+			expect.objectContaining({
+				message:
+					"NQL compilation failed: group by takes a column, and 'id + 9007199254740993' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+			}),
 		);
 	});
 
 	it.each([
 		[
 			'select lag(9007199254740993) over (order by id) as n',
-			"The argument of lag() over (...) takes a column, and '9007199254740993' is an expression.",
+			"NQL compilation failed: The argument of lag() over (...) takes a column, and '9007199254740993' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
 		],
 		[
 			'select lead(9007199254740993) over (order by id) as n',
-			"The argument of lead() over (...) takes a column, and '9007199254740993' is an expression.",
+			"NQL compilation failed: The argument of lead() over (...) takes a column, and '9007199254740993' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
 		],
 	])(
 		'refuses a number as the argument of a window in %s (#2009)',
@@ -5234,7 +5237,7 @@ describe('exact number of an NQL function argument (#1628)', () => {
 			});
 			expect(() =>
 				orm.nql([`items | ${text}`] as unknown as TemplateStringsArray).dump(),
-			).toThrow(message);
+			).toThrow(expect.objectContaining({ message }));
 		},
 	);
 });
