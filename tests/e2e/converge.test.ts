@@ -21379,10 +21379,12 @@ describe('PostgreSQL schema migration', () => {
 					await expect(
 						migratePg(own, declared, { mode: 'check' }),
 					).resolves.toEqual({ kind: 'no-drift' });
+					expect(refused).toEqual([]);
+					await migratePg(own, declared);
+					expect(refused).toEqual([]);
 				} finally {
 					await own.end();
 				}
-				expect(refused).toEqual([]);
 			}));
 
 		/** Two applied tables and sequences; `work` then changes what is live. */

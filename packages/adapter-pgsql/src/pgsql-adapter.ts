@@ -1115,8 +1115,10 @@ function poolClientTransactionOpen(client: PoolClient): boolean | undefined {
 }
 
 /**
- * Whether a savepoint could only be refused: no transaction is open, and nobody
- * else can have queued a `BEGIN`. A client lent by a caller never qualifies.
+ * Whether a savepoint could only be refused, as no transaction is open. The
+ * status is the one of the last answer, so a `BEGIN` still without answer does
+ * not show: the operation that keeps the client awaits its own, and a client
+ * lent by a caller never qualifies.
  */
 function isOutsideTransaction(client: PoolClient): boolean {
 	return (

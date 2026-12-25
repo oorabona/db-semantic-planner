@@ -90,9 +90,9 @@ export function connectPgCheckout(
 }
 
 /**
- * Says that the operation that took this client is alone to use it, until its
- * release, and waits for each statement before it sends the next. The status
- * of the last answer then tells whether a transaction is open.
+ * Says that the operation that took this client keeps it to itself until its
+ * release: no caller gets the client. It says nothing of the order in which
+ * that operation sends its statements.
  */
 export function keepPgCheckoutExclusive(client: object): void {
 	const checkout = checkouts.get(client);
