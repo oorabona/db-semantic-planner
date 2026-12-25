@@ -776,6 +776,60 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		);
 	});
 
+	it.each([
+		{ from: { name: 'users' }, database: 'app', schema: 'public' },
+		{
+			from: { name: 'users', schema: 'legacy' },
+			database: 'app',
+			schema: 'legacy',
+		},
+		{
+			from: { name: 'users', database: 'archive' },
+			database: 'archive',
+			schema: 'public',
+		},
+		{
+			from: { name: 'users', schema: 'legacy', database: 'archive' },
+			database: 'archive',
+			schema: 'legacy',
+		},
+	])(
+		'addresses a re-address step at its declared source $from (#1793)',
+		(c) => {
+			const step = createPgGeneratedManagedStep({
+				change: {
+					kind: 'readdress_table',
+					table: 'accounts',
+					destructive: false,
+					details: 'readdress users to accounts',
+					meta: {
+						readdress: { from: c.from, to: { name: 'accounts' } },
+						table: {
+							name: 'accounts',
+							columns: [{ name: 'id', type: 'bigint', nullable: false }],
+							primaryKey: ['id'],
+							foreignKeys: [],
+							indexes: [],
+						},
+					},
+				},
+				database: 'app',
+				schema: 'public',
+				stepKey: 'generator:readdress',
+				order: 0,
+				statements: ['ALTER TABLE "legacy"."users" RENAME TO "accounts"'],
+			});
+			expect(step.address).toEqual({
+				scope: 'schema',
+				engine: 'postgresql',
+				database: c.database,
+				schema: c.schema,
+				kind: 'table',
+				name: 'users',
+			});
+		},
+	);
+
 	it('refuses a re-address step without its typed target table postcondition', () => {
 		expect(() =>
 			createPgGeneratedManagedStep({

@@ -599,6 +599,26 @@ export async function runGeneratorPlan(input: {
 			throw new Error(
 				`generator planning refuses ${readdressRefusal.details}; no re-address manifest was created`,
 			);
+		for (const change of diff.changes) {
+			if (change.kind !== 'readdress_table') continue;
+			const declaration = change.meta?.readdress as
+				| TableReaddressDeclaration
+				| undefined;
+			// The move must end at the table the directive is declared on.
+			if (
+				declaration !== undefined &&
+				(declaration.to.name !== change.table ||
+					(declaration.to.schema ?? schema) !== schema)
+			)
+				throw new Error(
+					`generator planning refuses the re-address declared on table "${change.table}": its target is "${declaration.to.schema ?? schema}"."${declaration.to.name}", not the table it is declared on; no re-address manifest was created`,
+				);
+			const others = change.meta?.otherChanges as readonly string[] | undefined;
+			if (others !== undefined && others.length > 0)
+				throw new Error(
+					`generator planning refuses ${change.details}: the declaration also changes the table (${others.join('; ')}); a re-address changes nothing but the table's address, so apply it alone, then remove the directive and apply the other changes; no re-address manifest was created`,
+				);
+		}
 		if (diff.changes.length === 0 && !declaredLifecycleWork) {
 			return {
 				compareKind: 'no-drift',

@@ -1158,8 +1158,11 @@ export async function runNoArgumentApply(
 		plan.assessment.decision === 'blocked' &&
 		plan.assessment.reasons.length === 1 &&
 		plan.assessment.reasons[0]?.code === 'unsupported-transition';
+	// A declared re-address is proven only by generator planning: the
+	// transition planner reads the table at its new name and never checks the move.
 	const useGenerator =
 		isUnsupportedRemoval ||
+		plan.declaredReaddress === true ||
 		(plan.pendingExplicitAdoption === true && plan.proveKind === 'no-drift');
 	const effectivePlan =
 		plan.pendingExplicitAdoption === true &&

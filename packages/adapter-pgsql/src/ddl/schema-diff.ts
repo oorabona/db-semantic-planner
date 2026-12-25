@@ -499,6 +499,22 @@ export function compareSchemata(
 		),
 	);
 	const externalTables = new Set([...(schema.externalTables ?? [])]);
+	// A re-address moves a table and changes nothing else. What else the
+	// declaration changes on the live table it is compared with (#1793).
+	const readdressOtherChanges = (
+		live: string,
+		schemaTable: TableIR,
+	): readonly string[] => {
+		const { readdress: _readdress, ...declared } = schemaTable;
+		const liveTable = dbTables.get(live)!;
+		return compareSchemata(
+			{ ...schema, tables: new Map([[live, { ...declared, name: live }]]) },
+			{ ...db, tables: new Map([[live, liveTable]]) },
+			options,
+		)
+			.changes.filter((change) => change.table === live)
+			.map((change) => change.details);
+	};
 	// 0. Compare ENUM types (schema-level, before tables)
 	if (sup(caps?.supportsDDLEnumTypes)) {
 		assertDeclaredEnumMapIdentity(schema.enums);
@@ -572,6 +588,10 @@ export function compareSchemata(
 						readdressAssessment: 'source-only',
 						sourcePresent: true,
 						targetPresent: false,
+						otherChanges: readdressOtherChanges(
+							readdress.from.name,
+							schemaTable,
+						),
 					},
 				});
 				continue;
@@ -610,6 +630,7 @@ export function compareSchemata(
 						readdressAssessment: 'target-only',
 						sourcePresent: false,
 						targetPresent: true,
+						otherChanges: readdressOtherChanges(name, schemaTable),
 					},
 				});
 				continue;

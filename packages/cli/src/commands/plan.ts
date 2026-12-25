@@ -83,6 +83,8 @@ export interface PlanResult {
 	readonly sql?: string;
 	readonly pendingExplicitAdoption?: true;
 	readonly pendingAdoptionIdentityTransition?: string;
+	/** The schema declares a re-address: only generator planning proves its move. */
+	readonly declaredReaddress?: true;
 }
 
 function logicalIdentityTransition(
@@ -548,6 +550,12 @@ export async function runPlan(
 			const pending =
 				options.routeExplicitAdoption === true &&
 				(await hasPendingTableAdoption(pool, physical));
+			const declaredReaddress =
+				options.routeExplicitAdoption === true &&
+				[...loaded.model.tables.values()].some(
+					(table) => table.readdress !== undefined,
+				);
+			const inspect = pending || declaredReaddress;
 			let pendingAdoptionIdentityTransition: string | undefined;
 			const lifecycle = await planPhysicalPgTransitionRun(
 				physical,
@@ -567,8 +575,8 @@ export async function runPlan(
 				},
 				pool,
 				{
-					persist: options.dryRun !== true && !pending,
-					...(pending ? { inspectOnly: true } : {}),
+					persist: options.dryRun !== true && !inspect,
+					...(inspect ? { inspectOnly: true } : {}),
 					beforePersist: async (plan, proofContext) => {
 						renderedSql = deps.createPlanner().render(plan, proofContext);
 					},
@@ -581,13 +589,14 @@ export async function runPlan(
 					compareKind: lifecycle.compare.kind,
 					proveKind: 'proven',
 					assessment: lifecycle.assessment,
-					persisted: options.dryRun !== true && !pending,
+					persisted: options.dryRun !== true && !inspect,
 					runId:
-						options.dryRun === true || pending ? null : lifecycle.run.runId,
+						options.dryRun === true || inspect ? null : lifecycle.run.runId,
 					planDigest: lifecycle.run.planDigest,
 					plan: lifecycle.plan,
 					sql: renderedSql,
 					...(pending ? { pendingExplicitAdoption: true } : {}),
+					...(declaredReaddress ? { declaredReaddress: true } : {}),
 				};
 			} else {
 				result = {
@@ -601,6 +610,7 @@ export async function runPlan(
 					...(pendingAdoptionIdentityTransition === undefined
 						? {}
 						: { pendingAdoptionIdentityTransition }),
+					...(declaredReaddress ? { declaredReaddress: true } : {}),
 				};
 			}
 		} else {
