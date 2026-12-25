@@ -105,15 +105,20 @@ describe('ExecutionResultDisplay', () => {
 
 	it('shows the numbers inside a JSON value as PostgreSQL wrote them (#2075)', () => {
 		const output = display({
-			rows: [{ note: { n: 9007199254740992 }, amount: 9007199254740992 }],
-			texts: [{ note: '{"n":9007199254740993}', amount: '9007199254740993' }],
+			rows: [{ note: { n: 9007199254740992 }, amount: -9007199254740992 }],
+			texts: [
+				{ note: '{"n":9007199254740993}', amount: '-9007199254740993.50' },
+			],
 			columns: ['note', 'amount'],
 			types: [3802, 114],
 			rowCount: 1,
 		});
 		const cells = output
 			.split('\n')
-			.map((line) => line.match(/[\w"{}:]+/g)?.join(' '));
-		expect(cells).toContain('{"n":9007199254740993} 9007199254740993');
+			.map((line) => line.split(/[ │|]+/).filter(Boolean));
+		expect(cells).toContainEqual([
+			'{"n":9007199254740993}',
+			'-9007199254740993.50',
+		]);
 	});
 });

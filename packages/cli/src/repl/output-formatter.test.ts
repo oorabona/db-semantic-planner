@@ -160,7 +160,7 @@ describe('formatOutput', () => {
 	);
 
 	it('writes the rows of a JSON value nested too deep to keep its numbers', () => {
-		const text = `${'['.repeat(20_000)}1${']'.repeat(20_000)}`;
+		const text = `${'['.repeat(3500)}1${']'.repeat(3500)}`;
 		expect(
 			formatOutput([{ v: JSON.parse(text) }], ['v'], 'csv', {
 				texts: [{ v: text }],

@@ -313,6 +313,23 @@ describe('Database execution assertions in a connected batch', () => {
 		]);
 	});
 
+	it('read the numbers of JavaScript inside a value (#2075)', async () => {
+		const { results, assertions } = await submit([
+			[
+				`!SELECT '{"n":9007199254740993}'::json AS note, ARRAY[9007199254740993, 1.50] AS amounts`,
+				[
+					'db.value.equals: {"row": 0, "column": "note", "value": {"n": 9007199254740992}}',
+					'db.value.equals: {"row": 0, "column": "amounts", "value": [9007199254740992, 1.5]}',
+				].join('\n'),
+			],
+		]);
+		expect(assertions.map(({ passed }) => passed)).toEqual([true, true]);
+		expect(JSON.stringify(results[0]?.rows)).toBe(
+			'[{"note":{"n":9007199254740992},"amounts":[9007199254740992,1.5]}]',
+		);
+		expect(results[0]?.output).toContain('"n": 9007199254740993');
+	});
+
 	it.each(['text', 'json'])(
 		'prints the full %s failure report to a pipe before exiting (#1405)',
 		(format) => {

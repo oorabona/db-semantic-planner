@@ -6,7 +6,7 @@
  */
 
 import type { ExecutionResult } from './db-connection.js';
-import { exactValue, isDateArray } from './exact-values.js';
+import { exactValue, holdsNumbers, isDateArray } from './exact-values.js';
 
 /** Whether JavaScript cannot print the value as PostgreSQL holds it. */
 function isUnprintable(value: unknown): boolean {
@@ -80,11 +80,13 @@ function printedRows(
 	texts: (string | null)[][],
 	types: readonly number[],
 ): unknown[][] {
-	const rows = driverRows.map((row, i) =>
-		row.map((value, column) =>
-			exactValue(types[column], texts[i]?.[column] ?? null, value),
-		),
-	);
+	const rows = types.some(holdsNumbers)
+		? driverRows.map((row, i) =>
+				row.map((value, column) =>
+					exactValue(types[column], texts[i]?.[column] ?? null, value),
+				),
+			)
+		: driverRows;
 	// The arrays of a column all have the same form, the empty ones too.
 	// The driver reads as null a date in a style that it does not know.
 	const textArrays = new Set(

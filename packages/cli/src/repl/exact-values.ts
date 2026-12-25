@@ -1,4 +1,7 @@
-import { showIncludedValues } from '@dbsp/adapter-pgsql/internal';
+import {
+	includedValueShapes,
+	showIncludedValues,
+} from '@dbsp/adapter-pgsql/internal';
 import pg from 'pg';
 import type { ExecutionResult } from './db-connection.js';
 
@@ -69,7 +72,7 @@ function exactJson(text: string): unknown {
 	try {
 		return JSON.parse(text, exact);
 	} catch (error) {
-		// Only the reading of exact numbers has a limit of depth, some 2500 levels.
+		// Only the reading of exact numbers has a limit of depth, 2200 levels or more.
 		if (error instanceof RangeError) return JSON.parse(text);
 		throw error;
 	}
@@ -81,10 +84,9 @@ export function showIncluded(
 	includes: Parameters<typeof showIncludedValues>[1],
 ): void {
 	showIncludedValues(rows, includes);
-	for (const include of includes ?? []) {
+	for (const include of includedValueShapes(includes) ?? []) {
 		const name = include.outputLabel;
 		const type = types?.[columns.indexOf(name)];
-		if (!holdsNumbers(type)) continue;
 		for (const row of texts ?? []) {
 			const text = row[name] ?? null;
 			if (text === null) continue;

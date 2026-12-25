@@ -214,16 +214,16 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		const pool = await getTestPool();
 		await pool.query(`
 			CREATE TABLE ${quoteIdent(schema)}.departments (id integer PRIMARY KEY, attributes jsonb, opened date);
-			CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY, "departmentId" integer);
+			CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY, "departmentId" integer, amounts numeric[]);
 			INSERT INTO ${quoteIdent(schema)}.departments VALUES (1, '{"n":9007199254740993}', '2025-01-02');
-			INSERT INTO ${quoteIdent(schema)}.employees VALUES (7, 1);
+			INSERT INTO ${quoteIdent(schema)}.employees VALUES (7, 1, '{9007199254740993,1.50}');
 		`);
 		await writeFile(
 			join(directory, 'dbsp.schema.ts'),
 			`import { ref, schema } from '@dbsp/core';
 export default schema({
 	departments: { id: { type: 'integer', primaryKey: true }, attributes: 'jsonb', opened: 'date' },
-	employees: { id: { type: 'integer', primaryKey: true }, departmentId: ref('departments', { inverse: 'employees' }) },
+	employees: { id: { type: 'integer', primaryKey: true }, departmentId: ref('departments', { inverse: 'employees' }), amounts: 'numeric[]' },
 });
 `,
 		);
@@ -231,7 +231,17 @@ export default schema({
 			'employees | select id, department.opened, department.attributes';
 		await writeFile(
 			join(directory, 'input.dbsp'),
-			[`.use ${schema}`, '.output csv', read, '.output json', read].join('\n'),
+			[
+				`.use ${schema}`,
+				'.output csv',
+				read,
+				// This column has the name that an included relation would have.
+				'employees | select id, amounts as department_json, department.opened | flat',
+				'.output table',
+				read,
+				'.output json',
+				read,
+			].join('\n'),
 		);
 		const result = execute(directory, [
 			'repl',
@@ -243,6 +253,12 @@ export default schema({
 		expect(result.status, result.stderr).toBe(0);
 		expect(result.stdout).toContain(
 			'\nid,department_json\n7,"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
+		);
+		expect(result.stdout).toContain(
+			'\nid,department_json,department.opened\n7,"[9007199254740993,1.50]",2025-01-02\n',
+		);
+		expect(result.stdout).toContain(
+			'\n7  | [{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]\n',
 		);
 		expect(result.stdout.replace(/\s/g, '')).toContain(
 			'[{"id":7,"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
@@ -452,11 +468,30 @@ export default schema({
 					read,
 					'!SELECT 9007199254740993::numeric AS id, \'{"x":9007199254740993}\'::json AS id',
 					"!SELECT ARRAY['NaN', 9007199254740993]::numeric[] AS unknown",
+					"!SELECT i AS id, CASE WHEN i < 3 THEN ARRAY[9007199254740992 + i, 0.5] END AS amounts, ARRAY[json_build_object('n', 9007199254740992 + i)] AS items FROM generate_series(1, 3) AS i ORDER BY i",
 					'.output table',
 					read,
+					"!SELECT ARRAY['Infinity', 9007199254740993]::numeric[] AS unknown",
 					'.output json',
+					'!SELECT \'{"x":1}\'::json AS id, 5 AS id',
+					'!SELECT 5 AS id, \'{"x":9007199254740993}\'::json AS id',
 					read,
 				]);
+				expect(report).toContain(
+					`\n${[
+						'id,amounts,items',
+						'1,"[9007199254740993,0.5]","[{""n"":9007199254740993}]"',
+						'2,"[9007199254740994,0.5]","[{""n"":9007199254740994}]"',
+						'3,null,"[{""n"":9007199254740995}]"',
+					].join('\n')}\n`,
+				);
+				expect(report).toMatch(
+					/\nunknown +\n-+\n\{Infinity,9007199254740993\}\n/,
+				);
+				expect(report).toContain('[\n  {\n    "id": 5\n  }\n]');
+				expect(report).toContain(
+					'[\n  {\n    "id": {\n      "x": 9007199254740993\n    }\n  }\n]',
+				);
 				expect(report).toContain(
 					`\n${[
 						'b,amounts,items,ratio,a_n,a_list',
@@ -516,7 +551,8 @@ export default schema({
 						dates,
 						'.rollback',
 						"!SET DateStyle TO 'SQL, DMY'",
-						"!SELECT DATE '2026-01-02' AS british, ARRAY[DATE '2026-01-02'] AS list",
+						"!SET TIME ZONE 'UTC'",
+						"!SELECT DATE '2026-01-02' AS british, ARRAY[DATE '2026-01-02'] AS list, ARRAY[TIMESTAMP '2026-01-02 03:04'] AS local, ARRAY[TIMESTAMPTZ '2026-01-02 03:04Z'] AS instant, ARRAY[NULL::date] AS unset",
 					])
 				).split('\n');
 				const start = lines.indexOf('day,days');
@@ -525,8 +561,10 @@ export default schema({
 					'2026-01-01,{}',
 				]);
 				expect(lines[start + 102]).toBe('2025-09-23,{2026-01-02}');
-				expect(lines[lines.indexOf('british,list') + 1]).toBe(
-					'02/01/2026,{02/01/2026}',
+				expect(
+					lines[lines.indexOf('british,list,local,instant,unset') + 1],
+				).toBe(
+					'02/01/2026,{02/01/2026},"{""02/01/2026 03:04:00""}","{""02/01/2026 03:04:00 UTC""}",{NULL}',
 				);
 			}, 60_000);
 		},
