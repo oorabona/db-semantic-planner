@@ -27,6 +27,7 @@ import {
 	typeCast,
 } from './ast-helpers.js';
 import {
+	isDeclaredEnumType,
 	isPgKeywordType,
 	quoteTypeSchemaIdentifier,
 	splitDbType,
@@ -92,6 +93,7 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	if (declared === '') return logicalJson ? 'serialise' : 'keep';
 	const parts = splitDbType(declared);
 	if (parts.isArray) return 'keep';
+	if (isDeclaredEnumType(column)) return 'describe';
 	const identity = typeIdentity(parts.base);
 	const schema = structural ?? identity.schema;
 	if (logicalJson && isCatalogSchema(schema) && isCatalogJsonTypeName(declared))
@@ -105,6 +107,46 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	)
 		return 'keep';
 	return 'describe';
+}
+
+const jsonDocumentNodes = new WeakSet<Node>();
+
+/** Record that an emitted node reads a JSON document out of another one. */
+export function markJsonDocument(node: Node): Node {
+	jsonDocumentNodes.add(node);
+	return node;
+}
+
+/** Whether an emitted node is a cast to JSON or a marked JSON extraction. */
+export function emitsJsonDocument(node: Node | undefined): boolean {
+	if (node === undefined) return false;
+	if (jsonDocumentNodes.has(node)) return true;
+	if (!('TypeCast' in node)) return false;
+	const type = node.TypeCast.typeName;
+	if (type === undefined || type.arrayBounds?.length) return false;
+	const names = type.names?.map((part) =>
+		'String' in part ? part.String.sval : undefined,
+	);
+	return (
+		names?.every((name) => name !== undefined) === true &&
+		isCatalogJsonTypeName(names.join('.'))
+	);
+}
+
+/**
+ * Bind an array in a cast to JSON as one document. The cast names the type, so
+ * no column is needed to know it.
+ */
+export function bindJsonCastDocument(
+	argument: Node,
+	typeName: string,
+	parameters: unknown[],
+): void {
+	if (!('ParamRef' in argument) || !isCatalogJsonTypeName(typeName)) return;
+	const index = argument.ParamRef.number! - 1;
+	const value = parameters[index];
+	if (Array.isArray(value))
+		parameters[index] = serialiseJsonArray(value, typeName, 'cast', 'type');
 }
 
 /** The reason a serialiser threw, readable whatever was thrown. */
@@ -122,13 +164,14 @@ function thrownReason(thrown: unknown): string {
  */
 export function serialiseJsonArray(
 	array: readonly unknown[],
-	column: string,
+	target: string,
 	operation: string,
+	targetKind: 'column' | 'type' = 'column',
 ): string {
 	const refuse = (reason: string): never => {
 		throw new InvalidOperationError(
 			operation,
-			`column '${column}': the array cannot be serialised as JSON (${reason}); pass JSON text`,
+			`${targetKind} '${target}': the array cannot be serialised as JSON (${reason}); pass JSON text`,
 		);
 	};
 	let text: unknown;
@@ -169,8 +212,9 @@ const canDetectProxy = Function.prototype.toString
 /** Use the intrinsic collection brand even when the value has no prototype. */
 export function validateJsonCollection(
 	value: unknown,
-	column: string,
+	target: string,
 	operation: string,
+	targetKind: 'column' | 'type' = 'column',
 ): void {
 	if (
 		!canDetectProxy ||
@@ -208,7 +252,7 @@ export function validateJsonCollection(
 		}
 		throw new InvalidOperationError(
 			operation,
-			`column '${column}' requires JSON data. ${brand} has no JSON representation. ${advice}`,
+			`${targetKind} '${target}' requires JSON data. ${brand} has no JSON representation. ${advice}`,
 		);
 	}
 }

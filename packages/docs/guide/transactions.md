@@ -144,7 +144,66 @@ if (attempts !== 2 || !(await isSaved())) {
 
 A client you lent to dbsp stays yours: listen to its `error` event, because Node ends the process when nobody does. For the idle connections of your pool, use `pool.on('error', handler)`.
 
-## PostgreSQL settings for one transaction
+## PostgreSQL settings
+
+PostgreSQL has settings, which it calls parameters, such as `work_mem`, `role`, or a name of your own such as `app.tenant`. `@dbsp/adapter-pgsql` sets them for two scopes, from the same names and values:
+
+| The value | Use | It holds |
+|---|---|---|
+| is the same for the whole program | `connectionParameters()`, in the `options` of your pool | on every connection of the pool |
+| depends on the user or the request | `setTransactionParameters()`, in `orm.transaction()` | until the outermost transaction ends |
+
+`setTransactionParameters()` can replace a value of the connection, which comes back when the outermost transaction ends.
+
+::: warning Settings that change what you read or write
+- `DateStyle`: keep an ISO style, such as `ISO, DMY`. With another style, the driver's default parsers can return `null` for dates and timestamps.
+- `IntervalStyle`: with `iso_8601`, the driver's default parser returns an interval as an empty object.
+- `array_nulls`: with `off`, PostgreSQL reads a `NULL` in an array sent as text as the word `NULL`. See [Mutations](./mutations).
+- `search_path`: it also decides which tables, types, functions and operators PostgreSQL finds when dbsp writes them without a schema, such as pgvector's `<=>`. To choose the schema of your tables, use `orm.withSchema()`.
+- `standard_conforming_strings`: PostgreSQL reads the text you write in `tx.sql()` and `raw()` with the value you chose.
+:::
+
+### For every connection of a pool
+
+`connectionParameters()` writes the `options` text of a `pg` pool or client. The pool stays yours: dbsp sets nothing itself.
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { connectionParameters } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const reportPool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  options: connectionParameters({ work_mem: '64MB', 'app.region': 'north west' }),
+});
+try {
+  const { rows } = await reportPool.query(
+    "SELECT current_setting('work_mem') AS memory, current_setting('app.region') AS region",
+  );
+  expect(rows).toEqual([{ memory: '64MB', region: 'north west' }]);
+} finally {
+  await reportPool.end();
+}
+```
+
+Do not write a value into that text by hand. A space ends the value, a backslash disappears, and text that comes from outside can set another parameter, such as the role. The function escapes the values. It throws `PgTransactionOptionsError` for:
+
+- a value that is not a string, a number or a boolean;
+- `client_encoding`, because the driver always writes UTF-8;
+- a name with `=` or `-`, which PostgreSQL would read as another name;
+- a NUL character, which PostgreSQL text cannot hold.
+
+- **Names and values.** PostgreSQL checks its own parameters when a connection opens, so a wrong name or value makes the first query fail. It cannot check a name with a dot, such as `app.region`, before the extension that owns the prefix is loaded.
+- **Text that is not ASCII** needs a database in UTF-8. In a `LATIN1` database, `café` reads back as `cafÃ©`. Use `setTransactionParameters()` there.
+- **Limits that end the session.** `idle_in_transaction_session_timeout` and, from PostgreSQL 17, `transaction_timeout` are accepted here. When one of them expires, PostgreSQL ends the session. For a limit that dbsp reports with its own errors, use the options of `orm.transaction()` instead. dbsp refuses `transactionTimeoutMs` on a connection that already has a `transaction_timeout`.
+- **`options` in the connection string.** `pg` then uses that text and ignores the one of the pool, without an error. A role given to the pool is ignored too.
+- **The settings that `pg` has itself**, such as `statement_timeout`, `lock_timeout` or `application_name`. Set each one in a single place. A value given to `pg` itself wins over the one in `options`, but `pg` does not send a limit of `0`.
+
+::: warning With PgBouncer
+PgBouncer reads `options` itself. Depending on its version and on `track_extra_parameters` and `ignore_startup_parameters`, it applies a parameter, refuses the connection, or drops the value without an error. Read the setting back on a connection before you rely on it. Or use `setTransactionParameters()`, which sends a query and works with session and transaction pooling. See the [PgBouncer configuration](https://www.pgbouncer.org/config.html).
+:::
+
+### For one transaction
 
 `setTransactionParameters()` from `@dbsp/adapter-pgsql` sets PostgreSQL parameters for the current transaction only. The values last as long as with `SET LOCAL`. Give it the `tx` of the callback:
 
@@ -190,14 +249,6 @@ Three parameters are refused:
 - `client_encoding`, because the driver always writes UTF-8.
 - `transaction_timeout` and `idle_in_transaction_session_timeout`, because their expiry ends the session. Use the options of `orm.transaction()`, so that dbsp handles it: `transactionTimeoutMs` on the outermost call, and `idleInTransactionTimeoutMs`.
 
-::: warning Settings that change what you read or write
-- `DateStyle`: keep an ISO style, such as `ISO, DMY`. With another style, the driver's default parsers can return `null` for dates and timestamps.
-- `IntervalStyle`: with `iso_8601`, the driver's default parser returns an interval as an empty object.
-- `array_nulls`: with `off`, PostgreSQL reads a `NULL` in an array sent as text as the word `NULL`. See [Mutations](./mutations).
-- `search_path`: it also decides which tables, types, functions and operators PostgreSQL finds when dbsp writes them without a schema, such as pgvector's `<=>`. To choose the schema of your tables, use `orm.withSchema()`.
-- `standard_conforming_strings`: PostgreSQL reads the text you write in `tx.sql()` and `raw()` with the value you chose.
-:::
-
 ### Bulk writes on a pool that forces custom plans
 
 A pool can set `plan_cache_mode` to `force_custom_plan`, for example so that every query is planned with its own values. PostgreSQL then also plans each foreign-key check again, once per written row. Give the bulk write the default mode back:
@@ -205,12 +256,12 @@ A pool can set `plan_cache_mode` to `force_custom_plan`, for example so that eve
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
 import { createOrm } from '@dbsp/core';
-import { createPgAdapter, setTransactionParameters } from '@dbsp/adapter-pgsql';
+import { connectionParameters, createPgAdapter, setTransactionParameters } from '@dbsp/adapter-pgsql';
 import { Pool } from 'pg';
 
 const bulkPool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  options: '-c plan_cache_mode=force_custom_plan',
+  options: connectionParameters({ plan_cache_mode: 'force_custom_plan' }),
 });
 const bulkOrm = createOrm({ schema: db, adapter: createPgAdapter(bulkPool) });
 

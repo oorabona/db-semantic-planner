@@ -6,7 +6,7 @@
  * multiple conflict columns, insert from with columns, insert from with
  * WHERE + limit, RETURNING (star, specific columns), mutation + bind,
  * mutationBindings map, extractBindName for mutationPipeline,
- * resolveBindingsInWhere (NOT, AND/OR compound).
+ * a named query in a list of a WHERE (NOT, AND/OR compound).
  */
 
 import type {
@@ -469,9 +469,9 @@ describe('compile-mutation: bind with mutation RETURNING', () => {
 });
 
 // ===========================================================================
-// resolveBindingsInWhere — compound binding resolution
+// A named query in a list of a WHERE
 // ===========================================================================
-describe('compile-mutation: resolveBindingsInWhere', () => {
+describe('compile-mutation: a named query in a list', () => {
 	it('resolves binding ref in update WHERE IN', () => {
 		const result = compileNql(
 			'users | where active = false | select id | bind inactive\nupdate users set active = true where id in (inactive)',
@@ -660,9 +660,9 @@ describe('compile-mutation: edge cases', () => {
 });
 
 // ===========================================================================
-// resolveBindingsInWhere — NOT compound with binding ref
+// A named query in a list under NOT
 // ===========================================================================
-describe('compile-mutation: resolveBindingsInWhere NOT compound', () => {
+describe('compile-mutation: a named query in a list under NOT', () => {
 	it('resolves NOT IN with bound ref through NOT wrapper', () => {
 		const result = compileNql(
 			'users | where active = false | select id | bind inactive\nupdate users set active = true where not (id in (inactive))',
@@ -982,11 +982,11 @@ describe('RETURNING with schema validation', () => {
 });
 
 // ===========================================================================
-// ROUND 2: resolveBindingsInWhere with branded IN binding (lines 296-308)
+// A named query in a list of a delete or an update
 // ===========================================================================
 
-describe('resolveBindingsInWhere with bound IN', () => {
-	it('IN with bound CTE ref resolves to subquery (line 296-326)', () => {
+describe('a named query in a list of a delete or an update', () => {
+	it('IN with bound CTE ref resolves to subquery', () => {
 		const result = compileNql(
 			'users | select id | bind activeIds\ndelete from users where id in (activeIds)',
 		);
@@ -1031,7 +1031,7 @@ describe('resolveBindingsInWhere with bound IN', () => {
 		expect(inWhere.subquery).toBeDefined();
 	});
 
-	it('NOT wrapping around resolveBindingsInWhere (line 333-338)', () => {
+	it('keeps NOT around the subquery', () => {
 		const result = compileNql(
 			'users | select id | bind activeIds\ndelete from users where not id in (activeIds)',
 		);
@@ -1043,7 +1043,7 @@ describe('resolveBindingsInWhere with bound IN', () => {
 		expect(where?.kind).toBe('not');
 	});
 
-	it('AND/OR pass through resolveBindingsInWhere unchanged (line 340-370)', () => {
+	it('keeps the other conditions of an AND', () => {
 		const result = compileNql(
 			'users | select id | bind activeIds\ndelete from users where id in (activeIds) and active = true',
 		);
@@ -1056,10 +1056,10 @@ describe('resolveBindingsInWhere with bound IN', () => {
 });
 
 // ===========================================================================
-// ROUND 2: resolveBindingsInWhere NOT unchanged path (line 336)
+// NOT without a named query
 // ===========================================================================
 
-describe('resolveBindingsInWhere NOT path', () => {
+describe('NOT without a named query', () => {
 	it('NOT wrapping non-IN condition passes through unchanged (line 336)', () => {
 		const result = compileNql(
 			"users | select id | bind ids\ndelete from users where not name = 'test'",
@@ -1072,10 +1072,10 @@ describe('resolveBindingsInWhere NOT path', () => {
 });
 
 // ===========================================================================
-// ROUND 2: resolveBindingsInWhere AND/OR unchanged (line 347)
+// AND and OR without a named query
 // ===========================================================================
 
-describe('resolveBindingsInWhere AND/OR unchanged', () => {
+describe('AND and OR without a named query', () => {
 	it('AND with no bindings passes through unchanged (line 347)', () => {
 		const result = compileNql(
 			"users | select id | bind ids\ndelete from users where name = 'a' and email = 'b'",

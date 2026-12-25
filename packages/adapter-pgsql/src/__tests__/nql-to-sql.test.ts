@@ -5768,6 +5768,22 @@ m | where some(department as m, ${where}) | select id`),
 		);
 
 		it.each([
+			['id = id', 'employees_exists_0.id = employees_exists_0.id'],
+			['id = departments.id', 'employees_exists_0.id = departments.id'],
+			[
+				'id in (department_id)',
+				'employees_exists_0.id = employees_exists_0.department_id',
+			],
+		])(
+			'reads a column on the right in a quantifier without an alias: %s',
+			(where, sql) => {
+				const query = `departments | where some(staff, ${where}) | select id`;
+				expect(dump(query)).toBe(inStaff(sql));
+				expect(dumpLate(query)).toBe(inStaff(sql));
+			},
+		);
+
+		it.each([
 			'some(staff as s, s.department.name = :x)',
 			'some(staff, department.name = :x)',
 		])('follows a path from a binding that a relation reaches: %s', (where) => {
@@ -5776,14 +5792,6 @@ departments | where ${where.replace(':x', "'x'")} | select id`;
 			const sql = `WITH employees AS (SELECT employees.id, employees.department_id FROM employees) ${inStaff('EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name = $1)')}`;
 			expect(dump(query)).toBe(sql);
 			expect(dumpLate(query)).toBe(sql);
-		});
-
-		it('refuses a column on the right in a quantifier without an alias', () => {
-			expect(() =>
-				dump('departments | where some(staff, id = id) | select id'),
-			).toThrow(
-				"NQL binding reference marker 'id' survived into emitted SQL parameters",
-			);
 		});
 
 		it.each([

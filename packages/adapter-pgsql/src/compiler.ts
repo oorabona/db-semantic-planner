@@ -93,6 +93,7 @@ import { compileCondition } from './condition-compiler.js';
 import {
 	canonicalDbTypeParts,
 	catalogTypeFromDeclaration,
+	isDeclaredEnumType,
 	normalizeIdentifierForComparison,
 	renderColumnDbType,
 	serialTransportType,
@@ -148,6 +149,7 @@ import {
 } from './handlers/types.js';
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
+import { emitsJsonDocument } from './json-array-cells.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { inheritedOutput } from './projection-envelope.js';
@@ -513,6 +515,7 @@ export type CompiledTargetRecord = {
 		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
+		readonly jsonDocument?: true;
 	};
 	readonly unnamed?: true;
 	readonly transportName?: string;
@@ -637,6 +640,8 @@ function cursorTransport(
 			keepsDistinctness?: true;
 	  }
 	| undefined {
+	// A declared enum can share its name with a built-in type.
+	if (isDeclaredEnumType(declaration)) return undefined;
 	const physical = renderColumnDbType(declaration);
 	const { base, isArray } = splitDbType(physical);
 	if (isArray) return undefined;
@@ -827,7 +832,6 @@ export interface CompilerOptions {
 	readonly deriveFkColumnName?: FkColumnDerivation;
 	/** ModelIR for type-aware parameter casting in WHERE clauses */
 	readonly model?: import('@dbsp/types').ModelIR;
-	readonly typeLookupModel?: import('@dbsp/types').ModelIR | undefined;
 	/** Query-local CTE/binding names that must not be schema-qualified. */
 	readonly bindingNames?: BindingNameRegistry;
 	readonly scope?: QueryScope;
@@ -843,7 +847,6 @@ export class PlanCompiler {
 	private readonly defaultPk: string;
 	private readonly deriveFk: FkColumnDerivation;
 	private readonly model: import('@dbsp/types').ModelIR | undefined;
-	private readonly typeLookupModel: import('@dbsp/types').ModelIR | undefined;
 	private readonly dialectCapabilities: DialectCapabilities | undefined;
 	private readonly bindingNames: BindingNameRegistry | undefined;
 	private readonly scope: QueryScope | undefined;
@@ -915,7 +918,6 @@ export class PlanCompiler {
 		this.defaultPk = options.defaultPkColumnName ?? DEFAULT_PK_COLUMN;
 		this.deriveFk = options.deriveFkColumnName ?? defaultFkDerivation;
 		this.model = options.model ?? undefined;
-		this.typeLookupModel = options.typeLookupModel;
 		this.dialectCapabilities = options.dialectCapabilities;
 		this.bindingNames = options.bindingNames;
 		this.scope = options.scope;
@@ -946,7 +948,6 @@ export class PlanCompiler {
 				relationTargetProjections: this.relationTargetProjections,
 			}),
 			...(this.model != null && { model: this.model }),
-			typeLookupModel: this.typeLookupModel,
 			compileCustomFnFilter: buildCustomFnFilter,
 		} as HandlerCompilerContext;
 	}
@@ -1357,7 +1358,6 @@ export class PlanCompiler {
 				relationTargetProjections: this.relationTargetProjections,
 			}),
 			...(this.model != null && { model: this.model }),
-			typeLookupModel: this.typeLookupModel,
 			...(plan.rootsResolved && { rootsResolved: true }),
 			...this.conditionIndexes(plan),
 			...(this.nestedSelectCompiler !== undefined && {
@@ -2317,6 +2317,7 @@ export class PlanCompiler {
 				}),
 				...requestedReadOf(inherited),
 				...(inherited.arrayFamily && { arrayFamily: true }),
+				...(inherited.jsonDocument && { jsonDocument: true }),
 			};
 		}
 		if (binding.logicalTable === undefined) return undefined;
@@ -2443,6 +2444,7 @@ export class PlanCompiler {
 							shape: { kind: 'scalar', cardinality: 'one' },
 							...(nativeArrayType !== undefined && { nativeArrayType }),
 							...(arrayFamily && { arrayFamily: true }),
+							...(emitsJsonDocument(value) && { jsonDocument: true }),
 						},
 					};
 		if (fields?.at(-1) && 'A_Star' in fields.at(-1)!) {
@@ -2999,6 +3001,9 @@ export class PlanCompiler {
 										shape: inherited.shape,
 										...(inherited.producerColumn && {
 											producerColumn: inherited.producerColumn,
+										}),
+										...(inherited.jsonDocument && {
+											jsonDocument: true as const,
 										}),
 										...(inherited.agreedConversion && {
 											agreedConversion: inherited.agreedConversion,

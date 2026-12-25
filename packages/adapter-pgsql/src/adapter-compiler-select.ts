@@ -6,7 +6,10 @@ import { lowerResolvedIncludes } from './resolved-include-decisions.js';
  * @internal
  */
 
-import { countDistinctRelationPathsByName } from '@dbsp/core/internal';
+import {
+	countDistinctRelationPathsByName,
+	getDeclaringModel,
+} from '@dbsp/core/internal';
 import type {
 	BatchValuesJoinPayload,
 	CompiledQuery,
@@ -408,7 +411,6 @@ function compileJoinIntents(
 				relationTargetProjections: deps.relationTargetProjections,
 			}),
 			...(deps.model !== undefined && { model: deps.model }),
-			typeLookupModel: deps.typeLookupModel,
 			...(deps.dialectCapabilities !== undefined && {
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
@@ -453,8 +455,10 @@ function compileJoinIntents(
 			// Compile the ON condition.
 			// We use a minimal param state with paramIndex already advanced past bvParams
 			// so that any ON condition params (rare for batch joins) get correct indices.
-			// The ON params start at bvParams.length + 1 (1-indexed).
+			// The ON params start at bvParams.length + 1 (1-indexed), after the
+			// arrays: `$N` names the same value here and in the parameter list.
 			const bvOnParamState = createCompilerState();
+			bvOnParamState.parameters.push(...bvParams);
 			bvOnParamState.paramIndex = bvParams.length;
 
 			const onNode = compileResolvedCondition(
@@ -466,10 +470,7 @@ function compileJoinIntents(
 			// Combine bv unnest params + any ON condition params into batchValuesParams.
 			// compileJoinDecision appends these together and offsets the batch range
 			// and ON placeholders by the number of parameters already in the query.
-			const allBvParams: unknown[] = [
-				...bvParams,
-				...bvOnParamState.parameters,
-			];
+			const allBvParams: unknown[] = bvOnParamState.parameters;
 
 			results.push({
 				type: 'join',
@@ -1182,7 +1183,6 @@ export function compileSelectEnvelope<T = unknown>(
 		...(resolvedModelForCompiler != null && {
 			model: resolvedModelForCompiler,
 		}),
-		typeLookupModel: deps.typeLookupModel,
 		compileNestedSelect: nestedSelectCompiler(options, deps),
 	};
 
@@ -1572,6 +1572,7 @@ export function nestedSelectCompiler(
 							...named.get(enclosing.alias),
 							binding,
 							emittedAs: enclosing.alias,
+							model: getDeclaringModel(enclosing),
 						};
 					}),
 				),
