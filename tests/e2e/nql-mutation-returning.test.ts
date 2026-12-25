@@ -136,6 +136,10 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 			"The select after a mutation can only return columns of the written table, not 'employees.posts.id'. Write the bare column name, or read 'employees.posts.id' in a separate query.",
 		],
 		[
+			"update employees set name = 'b' where id = 1 | select name[2]",
+			"The select after a mutation can only return columns of the written table, not 'name[2]'. Write the bare column name, or read 'name[2]' in a separate query.",
+		],
+		[
 			"update employees set name = 'b' where id = 1 | select employees[2].name",
 			"The select after a mutation can only return columns of the written table, not 'employees[2].name'. Write the bare column name, or read 'employees[2].name' in a separate query.",
 		],
@@ -192,6 +196,20 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 		);
 		expect(await program.all()).toEqual([{ id: 1, n: 'b' }]);
 		expect(await rows()).toEqual([{ ...SEED[0], name: 'b' }, SEED[1]]);
+	});
+
+	it('takes only the last select as the returned columns (#1858)', async () => {
+		const { db } = await watchedOrm();
+		for (const replaced of ['employees[2].name', '"employees.name"'])
+			expect(
+				db
+					.nql([
+						`update employees set name = 'b' where id = 1 | select ${replaced} | select id`,
+					] as unknown as TemplateStringsArray)
+					.dump().sql,
+			).toBe(
+				'UPDATE nql_mutation_returning_e2e.employees SET name = $1 WHERE employees.id = $2 RETURNING employees.id AS id',
+			);
 	});
 
 	it('writes the table when a binding has its name (#2045)', async () => {
@@ -254,6 +272,7 @@ delete from employees where name = 'ann' | select id`;
 		expect(guarded.dump().sql).toBe(
 			'WITH employees AS (SELECT employees.id AS projected_id, employees.name FROM nql_mutation_returning_e2e.employees WHERE employees.level > $1) INSERT INTO nql_mutation_returning_e2e.employees (id, name, level) VALUES ($2, $3, $4) ON CONFLICT (id) DO UPDATE SET id = $5, name = $6, level = $7 WHERE employees.level > $8 RETURNING employees.id AS id',
 		);
+		expect(guarded.dump().params).toEqual([5, 1, 'x', 5, 1, 'x', 5, 9]);
 		expect(await guarded.all()).toEqual([]);
 		expect(() =>
 			renamed(

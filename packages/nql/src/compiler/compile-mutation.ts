@@ -575,6 +575,15 @@ function extractReturningItems(
 			return 'star';
 		}
 		if (item.type === 'expression') {
+			// A replaced select checks only its plain column names, as before.
+			if (
+				!final &&
+				item.expression.type === 'path' &&
+				(item.expression.segments.length !== 1 ||
+					item.expression.depthHint !== undefined ||
+					item.expression.segments[0]?.includes('.'))
+			)
+				continue;
 			const field =
 				item.expression.type === 'path'
 					? returnedColumn(item.expression, ctx.currentFromTable)
