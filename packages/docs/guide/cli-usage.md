@@ -110,6 +110,7 @@ Both take another one, built from all the columns, the table or the constraint n
 when you export again after adding a foreign key, a name can disappear from the file, but
 it does not move to another foreign key. In the rare case where no name is left, `introspect`
 writes no file and lists the names that it tried.
+[`getSchemaFromDb()`](/guide/schema#names-in-an-introspected-schema) gives the same names.
 
 A file written by `introspect --db-casing preserve` keeps the database's column
 names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.

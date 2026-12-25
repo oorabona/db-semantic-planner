@@ -276,7 +276,7 @@ describe('findSelfRefRelation', () => {
 		});
 	});
 
-	it('takes the first relation declared when two share the column', () => {
+	it('refuses a column with two foreign keys that reference different columns', () => {
 		const model = makeMockModel([
 			makeRelation({
 				name: 'byId',
@@ -297,7 +297,28 @@ describe('findSelfRefRelation', () => {
 		]);
 		expect(
 			findSelfRefRelation(model, 'employees', 'ancestors', 'manager_id'),
-		).toEqual({ relation: { name: 'byId', type: 'belongsTo' } });
+		).toEqual({
+			refusal:
+				"column 'manager_id' of table 'employees' has several foreign keys to the table; include one of these relations by its name: 'byId', 'byCode'",
+		});
+	});
+
+	it('takes the first of two relations that join the same columns', () => {
+		const model = makeMockModel(
+			['first', 'second'].map((name) =>
+				makeRelation({
+					name,
+					source: 'employees',
+					target: 'employees',
+					type: 'belongsTo',
+					foreignKey: 'manager_id',
+					targetKey: ['id'],
+				}),
+			),
+		);
+		expect(
+			findSelfRefRelation(model, 'employees', 'ancestors', 'manager_id'),
+		).toEqual({ relation: { name: 'first', type: 'belongsTo' } });
 	});
 
 	it('offers only columns with a relation in the direction asked', () => {
