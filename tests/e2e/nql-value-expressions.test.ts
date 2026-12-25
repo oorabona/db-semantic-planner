@@ -1147,6 +1147,15 @@ describe('a column compared with or assigned from a column of its row (#1844)', 
 			[],
 			[1],
 		],
+		["name like 'nickname'", 'employees.name LIKE $1', ['nickname'], [4]],
+		["data ? 'nick'", 'employees.data ? $1', ['nick'], [1, 2]],
+		["json_exists(data, 'nick')", 'employees.data ? $1', ['nick'], [1, 2]],
+		[
+			"json_extract_text(data, 'nick') = 'ann'",
+			'(employees.data ->> $1) = $2',
+			['nick', 'ann'],
+			[1],
+		],
 		[
 			'salary in (bonus, 7)',
 			'employees.salary = ANY ($1) OR employees.salary = employees.bonus',
@@ -1314,6 +1323,137 @@ departments | where some(staff as s, s.id in (budget)) | select id`,
 		const pool = await getTestPool();
 		await pool.query(`INSERT INTO ${S}.departments VALUES (3, 1)`);
 		expect(await query.all()).toEqual([{ id: 1 }]);
+	});
+
+	// In these positions the word was sent as a text, without an error.
+	it.each([
+		[
+			'employees | where name like name | select id',
+			'LIKE pattern',
+			" For the text, write 'name'.",
+		],
+		[
+			'employees | where name like nickname | select id',
+			'LIKE pattern',
+			" For the text, write 'nickname'.",
+		],
+		[
+			'employees | where name like "nickname" | select id',
+			'LIKE pattern',
+			" For the text, write 'nickname'.",
+		],
+		[
+			'employees | where not name like nickname | select id',
+			'LIKE pattern',
+			" For the text, write 'nickname'.",
+		],
+		[
+			'departments | where some(staff, name like name) | select id',
+			'LIKE pattern',
+			" For the text, write 'name'.",
+		],
+		[
+			'departments | where some(staff as s, s.name like nickname) | select id',
+			'LIKE pattern',
+			" For the text, write 'nickname'.",
+		],
+		[
+			'departments | where some(staff as s, s.name like s.nickname) | select id',
+			'LIKE pattern',
+			'',
+		],
+		[
+			"employees | where data->>'nick' like nickname | select id",
+			'LIKE pattern',
+			" For the text, write 'nickname'.",
+		],
+		[
+			"employees | where json_extract_text(data, 'nick') like nickname | select id",
+			'LIKE pattern',
+			" For the text, write 'nickname'.",
+		],
+		[
+			'employees | select case when name like nickname then 1 else 0 end as x',
+			'LIKE pattern',
+			" For the text, write 'nickname'.",
+		],
+		[
+			'update employees set salary = 0 where name like nickname',
+			'LIKE pattern',
+			" For the text, write 'nickname'.",
+		],
+		[
+			'delete from employees where data ? nick',
+			'? operator key',
+			" For the text, write 'nick'.",
+		],
+		[
+			'employees | where data ? nick | select id',
+			'? operator key',
+			" For the text, write 'nick'.",
+		],
+		[
+			'employees | where data ? "nick" | select id',
+			'? operator key',
+			" For the text, write 'nick'.",
+		],
+		[
+			'departments | where some(staff, data ? nick) | select id',
+			'? operator key',
+			" For the text, write 'nick'.",
+		],
+		[
+			'employees | where json_exists(data, nick) | select id',
+			'json_exists() key',
+			" For the text, write 'nick'.",
+		],
+		[
+			"employees | where json_extract(data, nick) = 'ann' | select id",
+			'json_extract() path argument',
+			" For the text, write 'nick'.",
+		],
+		[
+			"employees | where json_extract_text(data, nick) = 'ann' | select id",
+			'json_extract_text() path argument',
+			" For the text, write 'nick'.",
+		],
+		[
+			'employees | select json_extract(data, nick) as x',
+			'json_extract() path argument',
+			" For the text, write 'nick'.",
+		],
+		[
+			'employees | select json_extract_text(data, nick) as x',
+			'json_extract_text() path argument',
+			" For the text, write 'nick'.",
+		],
+		[
+			'employees | select json_path(data, nick) as x',
+			'json_path() path argument',
+			" For the text, write 'nick'.",
+		],
+		[
+			'employees | select json_path_text(data, nick) as x',
+			'json_path_text() path argument',
+			" For the text, write 'nick'.",
+		],
+	])('refuses a name where a text goes: %s', async (text, position, advice) => {
+		const query = await program(text);
+		await expect(async () => query.all()).rejects.toThrow(
+			new Error(
+				`NQL compilation failed: ${position} must be a string literal or a named parameter, and a word without single quotes is a name.${advice}`,
+			),
+		);
+		const pool = await getTestPool();
+		const { rows } = await pool.query(
+			`SELECT id, salary FROM ${S}.employees ORDER BY id`,
+		);
+		expect(rows).toEqual([
+			{ id: 1, salary: 10 },
+			{ id: 2, salary: 7 },
+			{ id: 3, salary: 8 },
+			{ id: 4, salary: 9 },
+		]);
 	});
 
 	it('reads the column in a simple case and in a condition on groups', async () => {

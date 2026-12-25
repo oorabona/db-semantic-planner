@@ -175,15 +175,15 @@ describe('expressions in positions bound as data (#1815)', () => {
 		],
 		[
 			'users | select json_extract_text(email, 9007199254740993) as l',
-			'json_extract_text() path argument must be a string literal',
+			'json_extract_text() path argument must be a string literal or a named parameter',
 		],
 		[
 			'users | where email ? 9007199254740993 | select id',
-			'? operator key must be a string literal',
+			'? operator key must be a string literal or a named parameter',
 		],
 		[
 			'users | where name like 9007199254740993 | select id',
-			'LIKE pattern must be a string literal',
+			'LIKE pattern must be a string literal or a named parameter',
 		],
 		[
 			"users | where name = email->>'a' | select id",

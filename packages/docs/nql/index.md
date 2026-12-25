@@ -301,7 +301,7 @@ A word is a column, a text is between single quotes. Double quotes around a word
 
 A list reads a named query only when it holds nothing else. The query must name its one column in a `select`. In a quantifier with an alias, such as `some(staff as s, …)`, the word is always a column: write `s.id in (vip | select id)` there.
 
-Some positions take only a text: the pattern of `like`, the key of `?` and the keys of `json_exists()`, `json_extract()` and `json_path()`. They read a word without quotes, or in double quotes, as that text and not as a column. Write single quotes there too: `name like 'bonus'`.
+Some positions take only a text: the pattern of `like`, the key of `?` and `json_exists()`, and the keys of `json_extract()`, `json_extract_text()`, `json_path()` and `json_path_text()`. A name is refused there: write `data ? 'email'`, not `data ? email`.
 
 `insert` and `upsert` refuse a column as a value: the new row has none to read. A bound of `between`, the value of `@>`, `<@`, `json_contains()` and `json_contained_by()`, and the default of `lag()` and `lead()` are sent as data, so a column is refused there too. Write `salary >= bonus and salary <= 9` instead of `salary between bonus and 9`.
 
