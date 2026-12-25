@@ -102,6 +102,7 @@ import {
 	catalogTypeFromDeclaration,
 	columnArrayTransport,
 	dbTypeCastTarget,
+	isDeclaredEnumType,
 	nonCommaDelimiterType,
 	normalizeIdentifierForComparison,
 	quoteTypeIdentifier,
@@ -716,6 +717,7 @@ function getColumnTypes(
 				isKnownNativeArrayType(castTarget) &&
 				targetSchema === undefined &&
 				columnIR.originalDbTypeSchema === undefined &&
+				!isDeclaredEnumType(columnIR) &&
 				splitQualifiedIdentifier(splitDbType(renderedType).base) === null;
 			const describeAssignment = jsonArrayDisposition(columnIR) === 'describe';
 			result[physicalName] = {
@@ -736,6 +738,7 @@ function getColumnTypes(
 				...(authored !== undefined &&
 					targetSchema !== undefined &&
 					columnIR.originalDbTypeSchema === undefined &&
+					!isDeclaredEnumType(columnIR) &&
 					splitDbType(authored).isArray &&
 					splitQualifiedIdentifier(splitDbType(authored).base) === null &&
 					!castTarget.startsWith('pg_catalog.') && {
