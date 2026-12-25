@@ -461,7 +461,9 @@ async function alreadyAppliedCreation(
 	// A standalone automatic foreign key index records no digest: its
 	// catalogue check alone decides, without an entry.
 	const automatic = isStandaloneAutomaticForeignKeyIndex(step);
-	const recorded = recordedCreationDigest(chain.events, terminal);
+	const recorded = automatic
+		? undefined
+		: recordedCreationDigest(chain.events, terminal);
 	const planned = step.creationDigest;
 	const unverified: CreationUnverifiedReason | undefined = automatic
 		? undefined

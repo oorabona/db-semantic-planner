@@ -581,7 +581,7 @@ describe('generated managed-step dependencies', () => {
 		]);
 	});
 
-	it('AC6/samples AC6/two-databases: records a creation digest on each creation step except a standalone automatic foreign key index, whatever the database (#1998)', async () => {
+	it('records a creation digest on each creation step except a standalone automatic foreign key index, whatever the database (#1998)', async () => {
 		const pool = {
 			end: vi.fn(),
 			query: vi.fn().mockResolvedValue({ rows: [{ database_id: 'app' }] }),

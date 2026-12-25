@@ -647,6 +647,26 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 						?.declared?.value ?? {}) as object,
 				),
 			).toEqual(['creationDigest', 'creationDigestFormat']);
+			if (indexed) {
+				// The index was created with its own digest.
+				const child = await readPgLedgerAddressChain(
+					pool,
+					{ scope: 'schema', schema },
+					address(
+						schema,
+						databaseId,
+						'source_b',
+						'index',
+						address(schema, databaseId, 'source'),
+					),
+				);
+				expect(
+					Object.keys(
+						(child.events.find((event) => event.eventKind === 'intent')
+							?.declared?.value ?? {}) as object,
+					),
+				).toEqual(['creationDigest', 'creationDigestFormat']);
+			}
 
 			const request = {
 				database: databaseId,
@@ -665,6 +685,25 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 					.filter((event) => event.eventKind === 'readdressed-from')
 					.map((event) => event.declared?.value),
 			).toEqual([{ kind: 'table', name: 'renamed' }]);
+			if (indexed) {
+				// The index moves with its table and records the plain declaration of an index.
+				const child = await readPgLedgerAddressChain(
+					pool,
+					{ scope: 'schema', schema },
+					address(
+						schema,
+						databaseId,
+						'source_b',
+						'index',
+						address(schema, databaseId, 'renamed'),
+					),
+				);
+				expect(
+					child.events
+						.filter((event) => event.eventKind === 'readdressed-from')
+						.map((event) => event.declared?.value),
+				).toEqual([{ kind: 'index', name: 'source_b' }]);
+			}
 			// Running it again finds the re-address done and appends nothing.
 			expect(await applyPersistedReaddress(request)).toEqual({
 				outcome: 'completed',

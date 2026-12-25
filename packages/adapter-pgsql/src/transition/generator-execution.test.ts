@@ -2431,16 +2431,42 @@ describe('generator execution fixture shim', () => {
 				'format-differs',
 			],
 			[
+				'AC3/terminal claim with an extra payload key',
+				(() => {
+					const chain = chainOf(intentA);
+					const [intent, ...rest] = chain.events;
+					return {
+						...chain,
+						events: [
+							{
+								...intent!,
+								declared: {
+									value: {
+										creationDigestFormat: intentA.format,
+										creationDigest: intentA.digest,
+										extra: true,
+									},
+									digest: 'payload-with-extra',
+								},
+							},
+							...rest,
+						],
+					};
+				})(),
+				intentA,
+				'record-without-digest',
+			],
+			[
+				'AC4/record-without-digest with a malformed recorded digest',
+				chainOf({ format: 1, digest: 'G'.repeat(64) }),
+				intentA,
+				'record-without-digest',
+			],
+			[
 				'AC4/format-differs with another digest',
 				chainOf(intentA),
 				{ format: 2, digest: 'b'.repeat(64) },
 				'format-differs',
-			],
-			[
-				'AC3/readopted',
-				chainOf(intentA, { eventKind: 'adopt', rootClaimId: 'claim:adopt' }),
-				intentA,
-				'record-without-digest',
 			],
 		] as const)(
 			'%s: skips the creation on its checks and names it (#1998)',
@@ -2460,6 +2486,62 @@ describe('generator execution fixture shim', () => {
 				expect(executePgAdmittedOperation).not.toHaveBeenCalled();
 			},
 		);
+
+		it('AC3/readopted: skips the creation on its checks and names it (#1998)', async () => {
+			const { client, pool } = lendingPool();
+			madeBy('plan:0', client);
+			const step = indexReplayStep('plan:0', intentA);
+			const address = step.address!;
+			const member = (
+				eventId: string,
+				eventKind: string,
+				rootClaimId: string,
+				extra: object = {},
+			) => ({
+				eventId,
+				eventKind,
+				rootClaimId,
+				address,
+				controller: 'app',
+				...extra,
+			});
+			const readBack = { value: {}, digest: 'read-back' };
+			// A creation recorded with intentA, then a re-adoption of the index
+			// from managed: the terminal claim is the adoption.
+			const adopted = member('e4', 'adopt', 'e3', {
+				predecessor: 'e3',
+				catalogueIdentity: recorded,
+				observed: readBack,
+			});
+			replayReads.chain = async () => ({
+				address,
+				events: [
+					member('e1', 'intent', 'e1', {
+						declared: pgCreationRecord(intentA),
+					}),
+					member('e2', 'observed', 'e1', {
+						predecessor: 'e1',
+						catalogueIdentity: recorded,
+						observed: readBack,
+					}),
+					member('e3', 'adopt-intent', 'e3', { predecessor: 'e2' }),
+					adopted,
+				],
+				terminalMember: adopted,
+			});
+			// The interpreter itself projects this chain.
+			replayReads.projection = undefined;
+			readGeneratedPostconditionMock.mockResolvedValue(undefined);
+
+			await expect(
+				executeGeneratorPlan(planInput(pool, [step]).input),
+			).resolves.toEqual({
+				outcome: 'completed',
+				unverified: [{ stepKey: 'plan:0', reason: 'record-without-digest' }],
+			});
+			expect(readGeneratedPostconditionMock).toHaveBeenCalledTimes(1);
+			expect(executePgAdmittedOperation).not.toHaveBeenCalled();
+		});
 
 		it("AC6/binding: records the stored step's digest on its creation claim, as stored (#1998)", async () => {
 			const { client, pool } = lendingPool();

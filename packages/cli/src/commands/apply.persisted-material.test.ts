@@ -476,7 +476,41 @@ describe('creations a replay skipped without comparing them (#1998)', () => {
 			);
 			expect(JSON.parse(await run('--format', 'json'))).toMatchObject({
 				outcome: 'completed',
-				result: { outcome: 'completed', unverified },
+				result: {
+					outcome: 'completed',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+						{ stepKey: 'generator:1', reason: 'plan-without-digest' },
+						{ stepKey: 'generator:2', reason: 'format-differs' },
+					],
+				},
+			});
+
+			// A run that stops after the skip keeps its entries.
+			executeGeneratorPlan.mockResolvedValue({
+				outcome: 'partially-applied',
+				detail: 'step generator:1 failed',
+				completedStepKeys: ['generator:0'],
+				notStartedStepKeys: [],
+				unverified: [
+					{ stepKey: 'generator:0', reason: 'record-without-digest' },
+				],
+			});
+			expect(await run()).toBe(
+				[
+					`partially-applied: ${fixture.journal.run.runId}`,
+					'detail: step generator:1 failed',
+					'step generator:0: not compared with the creation recorded at its address (no comparable creation record); its identity and catalogue checks passed',
+				].join('\n'),
+			);
+			expect(JSON.parse(await run('--format', 'json'))).toMatchObject({
+				outcome: 'partially-applied',
+				result: {
+					outcome: 'partially-applied',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+					],
+				},
 			});
 		} finally {
 			process.exitCode = previousExitCode;

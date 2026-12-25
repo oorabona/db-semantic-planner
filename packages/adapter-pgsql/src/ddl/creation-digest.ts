@@ -7,10 +7,11 @@ import type {
 
 /**
  * The format of {@link pgCreationDigest}. Change it in the same commit as any
- * change to the statements or the declaration produced for one intent: two
- * digests are compared only when their formats are equal, so under a new format
- * a replay of an older plan is decided by its catalogue checks alone, and is
- * named as unverified when they let it skip.
+ * change to the statements or the declaration produced for one intent. Two
+ * digests are compared only when the stored step and the ledger record carry
+ * the same format: a step and a record of different formats are decided by
+ * their catalogue checks alone, and named as unverified when those let the
+ * step skip.
  */
 export const PG_CREATION_DIGEST_FORMAT = 1;
 
@@ -78,7 +79,9 @@ export function withPgCreationDigests(
 
 /**
  * The creation digest a ledger payload records, when the payload is exactly
- * the one a creation claim writes: `{ creationDigestFormat, creationDigest }`.
+ * the one a creation claim writes: `{ creationDigestFormat, creationDigest }`,
+ * with the values a stored step may hold (a positive integer format and 64
+ * lowercase hex characters).
  */
 export function recordedPgCreationDigest(
 	payload: LedgerPayload | undefined,
@@ -89,11 +92,16 @@ export function recordedPgCreationDigest(
 	const record = value as Record<string, unknown>;
 	if (
 		Object.keys(record).length !== 2 ||
-		typeof record.creationDigestFormat !== 'number' ||
-		typeof record.creationDigest !== 'string'
+		!Number.isSafeInteger(record.creationDigestFormat) ||
+		(record.creationDigestFormat as number) < 1 ||
+		typeof record.creationDigest !== 'string' ||
+		!/^[0-9a-f]{64}$/.test(record.creationDigest)
 	)
 		return undefined;
-	return { format: record.creationDigestFormat, digest: record.creationDigest };
+	return {
+		format: record.creationDigestFormat as number,
+		digest: record.creationDigest,
+	};
 }
 
 /** The ledger payload of a creation claim: the digest of its intent, nothing else. */

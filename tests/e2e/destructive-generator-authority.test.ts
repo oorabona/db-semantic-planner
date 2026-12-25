@@ -69,6 +69,7 @@ import {
 	runNoArgumentApply,
 } from '../../packages/cli/src/commands/apply.js';
 import type { GeneratorDurablePlan } from '../../packages/cli/src/commands/generator-plan.js';
+import { planCommand } from '../../packages/cli/src/commands/plan.js';
 import { runReconcile } from '../../packages/cli/src/commands/reconcile.js';
 import { spawnCheckpointChild } from './harness/index.js';
 import {
@@ -2628,13 +2629,13 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			);
 		}
 
-		/** The constraints, sequences, tables and hstore of `schema`, its ledger events and the database's extension events. */
+		/** The constraints, sequences and their positions, tables, the rows of `t` and hstore of `schema`, its ledger events and the database's extension events. */
 		async function state(schema: string) {
 			const pool = await getTestPool();
 			const live = await pool.query(
 				`SELECT 'c ' || conname || ' ' || pg_get_constraintdef(oid) AS fact FROM pg_constraint
 				   WHERE connamespace = $1::text::regnamespace AND contype <> 'n'
-				 UNION ALL SELECT 's ' || sequencename || ' increment ' || increment_by FROM pg_sequences WHERE schemaname = $1::text
+				 UNION ALL SELECT 's ' || sequencename || ' increment ' || increment_by || ' at ' || coalesce(last_value::text, 'start') FROM pg_sequences WHERE schemaname = $1::text
 				 UNION ALL SELECT 't ' || tablename FROM pg_tables WHERE schemaname = $1::text AND tablename NOT LIKE 'dbsp_%'
 				 UNION ALL SELECT 'e ' || extname || ' in ' || extnamespace::regnamespace FROM pg_extension WHERE extname = 'hstore'
 				 ORDER BY 1`,
@@ -2652,8 +2653,16 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						`SELECT count(*)::int AS events FROM dbsp_meta.dbsp_ledger_event WHERE address_kind = 'extension'`,
 					)
 				: { rows: [{ events: 0 }] };
+			const rows = live.rows.some((row) => row.fact === 't t')
+				? (
+						await pool.query(
+							`SELECT to_jsonb(t)::text AS row FROM ${quote(schema)}.t ORDER BY 1`,
+						)
+					).rows.map((row) => row.row as string)
+				: [];
 			return {
 				live: live.rows.map((row) => row.fact as string),
+				rows,
 				events: events.rows[0].events as number,
 				databaseEvents: databaseEvents.rows[0].events as number,
 			};
@@ -2783,31 +2792,95 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				expect((await applySource(schema, declarationB, true)).outcome).toBe(
 					'completed',
 				);
+				// Data the refusal must keep: a row of t, a position of s.
+				const pool = await getTestPool();
+				if (address === 't')
+					await pool.query(
+						`INSERT INTO ${quote(schema)}.t SELECT * FROM json_populate_record(NULL::${quote(schema)}.t, '{"id": 1, "a": 1, "b": 1}')`,
+					);
+				if (address === 's')
+					await pool.query(`SELECT nextval($1)`, [`${quote(schema)}.s`]);
 				const before = await state(schema);
+				if (address === 't') expect(before.rows).toHaveLength(1);
 
 				expect(await replay(planA)).toMatchObject(declaredOtherwise(address));
 				expect(await state(schema)).toEqual(before);
 			},
 		);
 
-		it('AC6/samples AC6/two-databases: plans each declaration A of AC1 with the recorded digest, on two databases', async () => {
+		const modelModule = (enums: string) =>
+			[
+				"import { ModelIRImpl, schema } from '@dbsp/core';",
+				'const named = (items) => new Map(items.map((item) => [item.name, item]));',
+				`const tags = { name: 'tags', columns: [{ name: 'id', type: 'integer', nullable: false }], foreignKeys: [], indexes: [] };`,
+				`const model = new ModelIRImpl(named([tags]), new Map(), named(${enums}), undefined, undefined);`,
+				'export default { ...schema({}), model };',
+			].join('\n');
+		const parentsAndKids = (kids: string) =>
+			`schema({ parents: { id: { type: 'integer', primaryKey: true } }${kids} })`;
+		// Each creation kind and conditional rendering of AC6: the declarations A
+		// of AC1 and the creations they leave out.
+		const sampleRows: readonly (readonly [string, string, string])[] = [
+			...ac1Rows.map(
+				([name, , base, declarationA]) => [name, base, declarationA] as const,
+			),
+			[
+				'AC6/enum-labels',
+				modelModule('[]'),
+				modelModule(`[{ name: 'mood', values: ['happy', 'sad'] }]`),
+			],
+			[
+				'AC6/table-with-automatic-index',
+				parentsAndKids(''),
+				parentsAndKids(
+					`, kids: { id: { type: 'integer', primaryKey: true }, parentId: ref('parents', { as: 'parent' }) }`,
+				),
+			],
+			[
+				'AC6/authored-index',
+				`schema({ ${emp} })`,
+				`schema({ ${emp} }, { employees: { indexes: [{ name: 'employees_code', columns: ['code'] }] } })`,
+			],
+			[
+				'AC6/check',
+				`schema({ ${emp} })`,
+				`schema({ ${emp} }, { employees: { checkConstraints: [{ name: 'employees_id_positive', expression: 'id > 0' }] } })`,
+			],
+			[
+				'AC6/standalone-primary-key',
+				table(`a: 'integer', b: 'integer'`),
+				table(`a: { type: 'integer', primaryKey: true }, b: 'integer'`),
+			],
+			[
+				'AC6/column-unique-addition',
+				table(`id: { type: 'integer', primaryKey: true }, b: 'text'`),
+				table(
+					`id: { type: 'integer', primaryKey: true }, b: { type: 'text', unique: true }`,
+				),
+			],
+		];
+
+		it('AC6/samples AC6/two-databases: plans each creation sample with the recorded digest, on two databases', async () => {
 			const pool = await getTestPool();
 			const otherDatabase = `dbsp_1998_${randomUUID().replaceAll('-', '')}`;
 			await pool.query(`CREATE DATABASE ${quote(otherDatabase)}`);
 			const otherUrl = new URL(process.env.DATABASE_URL!);
 			otherUrl.pathname = `/${otherDatabase}`;
 			const other = new pg.Pool({ connectionString: otherUrl.href, max: 2 });
-			const digests: Record<string, string[]> = {};
+			const digests: Record<string, (readonly [string, string])[][]> = {};
 			try {
 				for (const [target, url] of [
 					[pool, process.env.DATABASE_URL!],
 					[other, otherUrl.href],
 				] as const) {
-					for (const [name, address, base, declarationA] of ac1Rows) {
-						const schema = `unit1998_sample_${ac1Rows.findIndex((row) => row[0] === name)}`;
-						await target.query(
-							`DROP SCHEMA IF EXISTS ${quote(schema)} CASCADE`,
-						);
+					for (const [
+						index,
+						[name, base, declarationA],
+					] of sampleRows.entries()) {
+						// A fixed name, since the digest holds the schema: a schema left
+						// by an earlier run makes CREATE SCHEMA fail, rather than being
+						// dropped here.
+						const schema = `unit1998_sample_${index}`;
 						await target.query(`CREATE SCHEMA ${quote(schema)}`);
 						if (target === pool) schemas.push(schema);
 						await runPgReinitializePreflight({
@@ -2825,7 +2898,9 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 							schemaFiles.push(path);
 							await writeFile(
 								path,
-								`import { schema, ref } from '@dbsp/core';\nexport default ${body.replaceAll('$S', schema)};\n`,
+								body.startsWith('import ')
+									? body
+									: `import { schema, ref } from '@dbsp/core';\nexport default ${body.replaceAll('$S', schema)};\n`,
 							);
 							return runNoArgumentApply(
 								{ db: url, schemaFile: path, schema, yes },
@@ -2836,11 +2911,14 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						expect((await plan(base, true)).outcome).toBe('completed');
 						const planA = await plan(declarationA, false);
 						const steps = await target.query(
-							`SELECT step->'creationDigest'->>'digest' AS digest FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE p.run_id = $1 AND step->'address'->>'name' = $2`,
-							[planA.runId, address],
+							`SELECT step->'address'->>'name' AS name, step->'creationDigest'->>'digest' AS digest FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE p.run_id = $1 AND step ? 'creationDigest' ORDER BY (step->>'order')::int`,
+							[planA.runId],
 						);
-						digests[name] = [...(digests[name] ?? []), steps.rows[0]?.digest];
-						if (address === 'hstore')
+						digests[name] = [
+							...(digests[name] ?? []),
+							steps.rows.map((row) => [row.name, row.digest] as const),
+						];
+						if (name === 'AC1/extension-schema')
 							await target.query('DROP EXTENSION IF EXISTS hstore');
 					}
 				}
@@ -2852,48 +2930,250 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			// change fails here. Each row is planned on two databases.
 			const RECORDED_DIGESTS = {
 				'AC1/unique-include': [
-					'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
-					'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+					[
+						[
+							'employees_code_kind',
+							'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+						],
+					],
+					[
+						[
+							'employees_code_kind',
+							'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+						],
+					],
 				],
 				'AC1/unique-nulls-not-distinct': [
-					'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
-					'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+					[
+						[
+							'employees_code_kind',
+							'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+						],
+					],
+					[
+						[
+							'employees_code_kind',
+							'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+						],
+					],
 				],
 				'AC1/unique-deferrable': [
-					'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
-					'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+					[
+						[
+							'employees_code_kind',
+							'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+						],
+					],
+					[
+						[
+							'employees_code_kind',
+							'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+						],
+					],
 				],
 				'AC1/fk-match-full': [
-					'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
-					'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+					[
+						[
+							'staff_dept',
+							'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+						],
+					],
+					[
+						[
+							'staff_dept',
+							'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+						],
+					],
 				],
 				'AC1/fk-set-null-columns': [
-					'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
-					'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+					[
+						[
+							'staff_dept',
+							'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+						],
+					],
+					[
+						[
+							'staff_dept',
+							'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+						],
+					],
 				],
 				'AC1/fk-cascade': [
-					'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
-					'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+					[
+						[
+							'staff_dept',
+							'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+						],
+					],
+					[
+						[
+							'staff_dept',
+							'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+						],
+					],
 				],
 				'AC1/table-primary-key': [
-					'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
-					'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+					[
+						[
+							't',
+							'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+						],
+					],
+					[
+						[
+							't',
+							'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+						],
+					],
 				],
 				'AC1/table-inline-unique': [
-					'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
-					'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+					[
+						[
+							't',
+							'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+						],
+					],
+					[
+						[
+							't',
+							'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+						],
+					],
 				],
 				'AC1/column-inline-unique': [
-					'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
-					'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+					[
+						[
+							'x',
+							'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+						],
+					],
+					[
+						[
+							'x',
+							'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+						],
+					],
 				],
 				'AC1/sequence-increment': [
-					'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
-					'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+					[
+						[
+							's',
+							'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+						],
+					],
+					[
+						[
+							's',
+							'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+						],
+					],
 				],
 				'AC1/extension-schema': [
-					'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
-					'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+					[
+						[
+							'hstore',
+							'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+						],
+					],
+					[
+						[
+							'hstore',
+							'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+						],
+					],
+				],
+				'AC6/enum-labels': [
+					[
+						[
+							'mood',
+							'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+						],
+					],
+					[
+						[
+							'mood',
+							'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+						],
+					],
+				],
+				'AC6/table-with-automatic-index': [
+					[
+						[
+							'kids',
+							'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+						],
+						[
+							'fk_kids_parentId',
+							'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+						],
+					],
+					[
+						[
+							'kids',
+							'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+						],
+						[
+							'fk_kids_parentId',
+							'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+						],
+					],
+				],
+				'AC6/authored-index': [
+					[
+						[
+							'employees_code',
+							'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+						],
+					],
+					[
+						[
+							'employees_code',
+							'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+						],
+					],
+				],
+				'AC6/check': [
+					[
+						[
+							'employees_id_positive',
+							'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+						],
+					],
+					[
+						[
+							'employees_id_positive',
+							'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+						],
+					],
+				],
+				'AC6/standalone-primary-key': [
+					[
+						[
+							'pk_t',
+							'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+						],
+					],
+					[
+						[
+							'pk_t',
+							'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+						],
+					],
+				],
+				'AC6/column-unique-addition': [
+					[
+						[
+							't_b_key',
+							'b24e7aaf1384ed193b11a8298ba27eb227cdbeac3a872de3dc5e06931304bbc2',
+						],
+					],
+					[
+						[
+							't_b_key',
+							'b24e7aaf1384ed193b11a8298ba27eb227cdbeac3a872de3dc5e06931304bbc2',
+						],
+					],
 				],
 			};
 			expect(digests).toEqual(RECORDED_DIGESTS);
@@ -3174,6 +3454,44 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			// Nothing to run: no manifest step and no SQL.
 			expect(again.plan.plan?.steps ?? []).toEqual([]);
 			expect(again.plan.sql ?? '').toBe('');
+
+			// dbsp plan stores nothing and renders no SQL for it either.
+			const path = `${process.cwd()}/.unit1998-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`import { schema, ref } from '@dbsp/core';\nexport default ${sequence('')};\n`,
+			);
+			const output = vi
+				.spyOn(console, 'log')
+				.mockImplementation(() => undefined);
+			const previousExitCode = process.exitCode;
+			try {
+				await planCommand.parseAsync(
+					[
+						path,
+						'--db',
+						process.env.DATABASE_URL!,
+						'--schema',
+						schema,
+						'--format',
+						'json',
+					],
+					{ from: 'user' },
+				);
+				expect(output).toHaveBeenCalledTimes(1);
+				const document = JSON.parse(String(output.mock.calls[0]?.[0]));
+				expect(document).toMatchObject({
+					persisted: false,
+					runId: null,
+					planDigest: null,
+				});
+				expect(document.plan?.steps ?? []).toEqual([]);
+				expect(document.sql).toBeUndefined();
+			} finally {
+				output.mockRestore();
+				process.exitCode = previousExitCode;
+			}
 		});
 	});
 

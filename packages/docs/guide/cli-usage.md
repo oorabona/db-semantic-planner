@@ -42,11 +42,13 @@ created the object, the replay refuses the address as occupied: plan again, and 
 database already matches. Two declarations that generate different statements are two declarations, even when
 PostgreSQL ends in the same state, such as a sequence with and without `incrementBy: 1`. Only what is recorded at the
 object's own address counts: a constraint added later to a column is recorded at the constraint, so the column's
-creation is still compared. When the two creations cannot be compared (a plan or an object recorded by an earlier
-release, an object created by `dbsp migrate` or `migratePg`, or one whose own address records an alteration, an
-adoption or a re-addressing since dbsp created it), the replay keeps its identity and definition checks, and when they
-pass, a line names each creation it skipped; `--format json` lists them in `result.unverified`. A foreign key index
-that dbsp adds by itself records nothing to compare: its checks alone decide, without a line.
+creation is still compared. When the two creations cannot be compared (a plan stored or an object created before dbsp
+recorded creations, a plan and an object recorded under different digest formats, an object created by `dbsp migrate`
+or `migratePg`, or one whose own address records an alteration, an adoption or a re-addressing since dbsp created
+it), the replay keeps its identity and definition checks, and when they pass, a line names each creation it skipped;
+`--format json` lists them in `result.unverified`. A foreign key index that dbsp adds by itself in a step of its own
+records nothing to compare: its checks alone decide, without a line. One created with its table is part of the
+table's creation, and is compared with it.
 
 A table declared `replace: true` is replaced by a reviewed `DROP TABLE` then
 `CREATE TABLE` from its declaration: run no-argument `apply` with
