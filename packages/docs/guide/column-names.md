@@ -67,6 +67,7 @@ The types check that a name is declared. They say nothing about what PostgreSQL 
 | an object kept in a variable, `where(filter)` or `orderBy(order)`, with a known and an unknown key | compiles | checked |
 | the subquery used as an output, `columns([body.asExpr('n')])` | any name compiles in the subquery | checked |
 | an expression as a value of the object form, `where({ id: exprRef('nope') })` | any name compiles in the expression | checked |
+| an expression as a value of `set()` or `values()`, `set({ total: exprRef('nope') })` | any name compiles in the expression | checked |
 | a qualifier that `join()` takes from a list of aliases, `join('customer.region', { as: ['c', 'r'] })` | any name compiles after it | checked |
 | the conditions and options of a relation: `include()`, `exists()`, `some()` | any name compiles | checked |
 | `where()` of `insert().from()` and of `upsert().from()` | any name compiles | checked |
@@ -74,6 +75,7 @@ The types check that a name is declared. They say nothing about what PostgreSQL 
 | the names in `orm.selectExpression()`, which reads no table | any name compiles | refused |
 | the `fields` of `fullTextSearch()` | any name compiles | not checked: they are names of the search index |
 | `'*'` where a column is expected, `eq('*', 1)` | compiles | not checked, except in an aggregate: PostgreSQL refuses it |
+| a condition declared `WhereIntent`, `const c: WhereIntent = eq('nope', 1)`: it carries no column name. Leave the type out: it is inferred, also with `declaration: true` | any name compiles | checked |
 | a name in a part the SQL leaves out: `inArray('nope', [])` | checked | not checked |
 | an ORM created from a `model`, or a schema read with `introspect()` | any name compiles | checked |
 

@@ -1844,6 +1844,22 @@ describe('column names of a typed query (#1729)', () => {
 		expect(kinds.where(eq('kind', 'x')).dump().sql).toBe(
 			'SELECT kinds.* FROM kinds WHERE kinds.kind = $1',
 		);
+		// The value is that of a condition, the object is a filter.
+		expect(kinds.where({ kind: 'comparison', id: 1 }).dump()).toMatchObject({
+			sql: 'SELECT kinds.* FROM kinds WHERE kinds.kind = $1 AND kinds.id = $2',
+			params: ['comparison', 1],
+		});
+		const written: WhereIntent = eq('kind', 'x');
+		const list: WhereIntent[] = [eq('id', 1), eq('id', 2)];
+		compiled(() => {
+			kinds.where(written);
+			kinds.where(or(...list));
+			kinds.where(cond ? eq('id', 1) : eq('kind', 'x'));
+			kinds.where(eq(named.tables.kinds.kind, 'x'));
+			kinds
+				.join('others', { as: 'o', on: eq('o.id', expressionRef('kinds.id')) })
+				.where(and(eq('o.name', 'x'), eq('kinds.kind', 'x')));
+		});
 		expect(fields.where({ field: 'x' }).dump().sql).toBe(
 			'SELECT fields.* FROM fields WHERE fields.field = $1',
 		);
