@@ -214,7 +214,12 @@ const db = schema({
 		topId: ref('tops', { as: 'top', inverse: 'mids' }),
 		bossId: ref('mids', {
 			nullable: true,
-			roles: { parent: 'boss', children: 'reports' },
+			roles: {
+				parent: 'boss',
+				children: 'reports',
+				ascendant: 'ascendant',
+				descendant: 'descendant',
+			},
 		}),
 		...declared,
 	},
@@ -423,6 +428,57 @@ describe.each(pools)('values of included rows on %s', (name, config) => {
 			check(byId(reports, 4), byId(reports, 5));
 		},
 	);
+
+	it('reads the lists that follow a bind', async () => {
+		const lists = (relation: string) =>
+			NAMES.map((column) => `${relation}.${column} as ${column}`).join(', ');
+		const nql = (program: string): Promise<Row[]> =>
+			orm.nql(Object.assign([program], { raw: [program] })).all();
+		// The JSON of a list is the client's own: this pool leaves it as text.
+		const listOf = (cell: unknown): unknown[] =>
+			typeof cell === 'string' ? JSON.parse(cell) : (cell as unknown[]);
+		const expected: Row = {
+			...VALUES,
+			// The compiler does not know the parts of these types.
+			moods: [''],
+			pair: { n: 1, label: 'a b' },
+		};
+		const checkLists = (
+			row: Row | undefined,
+			filled: number,
+			empty: number,
+		): void => {
+			for (const name of NAMES) {
+				const values = listOf(row?.[name]);
+				const present = values.filter((value) => value !== null);
+				const kept = name === 'doc_null' ? 0 : filled;
+				expect([name, values.length, present]).toEqual([
+					name,
+					filled + empty,
+					Array.from({ length: kept }, () => expected[name]),
+				]);
+			}
+		};
+
+		const tops = await nql(
+			`tops | select id | bind t\nt | select id, ${lists('mids')}`,
+		);
+		checkLists(byId(tops, 1), 1, 0);
+		checkLists(byId(tops, 2), 2, 2);
+		expect(Object.is(byId(tops, 1)?.dbl_zero[0], -0)).toBe(true);
+		expect(byId(tops, 1)?.span[0].toISO()).toBe('P0Y0M1DT2H0M0S');
+
+		const mids = await nql(
+			`mids | select id | bind m\nm | select id, ${lists('descendant')}`,
+		);
+		checkLists(byId(mids, 1), 2, 2);
+		checkLists(byId(mids, 3), 1, 1);
+		checkLists(byId(mids, 5), 0, 0);
+		const up = await nql(
+			`mids | select id, bossId | bind m\nm | select id, ${lists('ascendant')}`,
+		);
+		checkLists(byId(up, 4), 2, 0);
+	});
 });
 
 describe('included rows by entry point', () => {
@@ -722,5 +778,193 @@ describe('the client that runs the statement', () => {
 			'PostgreSQL statement executed, but Cannot convert PostgreSQL bigint column "sales.amount" output key "amount" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
 		);
 		expect(error.statementExecuted).toBe(true);
+	});
+});
+
+describe('a list that follows a bind', () => {
+	const SOURCE = `shops | select id | bind s
+s | select id, sales.amount as v, sales.at as t, sales.id as n | bind l
+`;
+	const nqlOn = (pool: pg.Pool, program: string, model: any = db) => {
+		const source = SOURCE + program;
+		return (
+			createOrm({
+				schema: model,
+				adapter: createPgAdapter(pool, { schemaName: SCOPE }),
+			}) as any
+		).nql(Object.assign([source], { raw: [source] }));
+	};
+	const nql = async (program: string) => nqlOn(await getTestPool(), program);
+	const valuesOf = (rows: readonly Row[]) =>
+		rows
+			.map(({ id, v }) => ({ id, v }))
+			.sort((left, right) => left.id - right.id || (left.v === null ? -1 : 0))
+			.map(({ v }) => v);
+	const first = [2n, WIDE];
+	const second = [2n, 3n];
+
+	it.each([
+		['by name', 'l | select id, v', [first, second]],
+		['by star', 'l', [first, second]],
+		[
+			'renamed twice',
+			'l | select id, v as w | bind r\nr | select id, w as v',
+			[first, second],
+		],
+		[
+			'in each branch of a set operation',
+			'l | select id, v | union all (l | select id, v)',
+			[first, first, second, second],
+		],
+		[
+			'by star in each branch of a set operation',
+			'l | union all (l)',
+			[first, first, second, second],
+		],
+		[
+			'in a with clause',
+			'with c as (l | select id, v)\nc | select id, v',
+			[first, second],
+		],
+		[
+			'read by a with clause',
+			'with c as (s | select id, sales.amount as v)\nc | select id, v',
+			[first, second],
+		],
+	])('has the values of a direct select %s', async (_name, program, lists) => {
+		expect(valuesOf(await (await nql(program)).all())).toEqual(lists);
+	});
+
+	// JSON.parse() rounds 9007199254740993 to the nearest double.
+	const rounded = [2, 9007199254740992];
+	it.each([
+		['coalesce()', 'l | select id, coalesce(v, null) as v', [rounded, [2, 3]]],
+		[
+			'case',
+			'l | select id, case when id = 1 then v else null end as v',
+			[rounded, null],
+		],
+		[
+			'a set operation with another column',
+			'l | select id, v | union all (l | select id, n as v)',
+			[rounded, [1, 2], [2, 3], [3, 4]],
+		],
+		[
+			'a set operation with null',
+			'l | select id, null as v | union all (l | select id, v)',
+			[null, rounded, null, [2, 3]],
+		],
+		[
+			'a scalar subquery',
+			'shops | select id, (l | where id = 1 | select v) as v',
+			[rounded, rounded],
+		],
+		[
+			'a list of lists',
+			'l | select id, v as amount, id as shopId | bind sales\ns | select id, sales.amount as v',
+			[[rounded], [[2, 3]]],
+		],
+	])('has its JSON values through %s', async (_name, program, lists) => {
+		expect(valuesOf(await (await nql(program)).all())).toEqual(lists);
+	});
+
+	it('has its JSON values in a relation selected with flat', async () => {
+		const rows = await (
+			await nql(
+				'l | select id, v as opened | bind shops\nsales | where id = 1 | select id, shop.opened | flat',
+			)
+		).all();
+		expect(rows).toEqual([{ id: 1, 'shop.opened': rounded }]);
+	});
+
+	it('gives dates, not text', async () => {
+		const [row] = await (await nql('l | where id = 1 | select t')).all();
+		expect(row).toEqual({
+			t: [
+				new Date('2026-01-02T03:04:05.000Z'),
+				new Date('2026-01-03T03:04:05.000Z'),
+			],
+		});
+	});
+
+	it('gives the parser of a client the text of a direct select', async () => {
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			options: '-c TimeZone=UTC',
+		});
+		try {
+			const client = await pool.connect();
+			client.setTypeParser(1184, 'text', (value) => `seen:${value}`);
+			client.release();
+			const rows = await nqlOn(pool, 'l | where id = 1 | select t').all();
+			expect(rows).toEqual([
+				{
+					t: ['seen:2026-01-02 03:04:05+00', 'seen:2026-01-03 03:04:05+00'],
+				},
+			]);
+			expect(
+				await ormOn(pool)
+					.select('sales')
+					.columns(['at'])
+					.where(eq('id', 1))
+					.all(),
+			).toEqual([{ at: 'seen:2026-01-02 03:04:05+00' }]);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it('names the list whose parser fails', async () => {
+		const pool = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		try {
+			const cause = new Error('no such instant');
+			const client = await pool.connect();
+			client.setTypeParser(1184, 'text', () => {
+				throw cause;
+			});
+			client.release();
+			const error: any = await nqlOn(pool, 'l | select t')
+				.all()
+				.catch((reason: unknown) => reason);
+			expect(error.message).toBe(
+				"PostgreSQL statement executed, but The parser of type 1184 failed on the list 't'.",
+			);
+			expect(error.statementExecuted).toBe(true);
+			expect(error.cause.cause).toBe(cause);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it('refuses a bigint that a number cannot hold', async () => {
+		const unsafe = schema({
+			shops: { id },
+			sales: {
+				id,
+				shopId: ref('shops', { inverse: 'sales' }),
+				amount: { type: 'bigint', js: 'number' },
+				at: 'timestamp',
+			},
+		});
+		const pool = await getTestPool();
+		expect(
+			await nqlOn(pool, 'l | where id = 2 | select v', unsafe).all(),
+		).toEqual([{ v: [2, 3] }]);
+		const error = await nqlOn(pool, 'l | select v', unsafe)
+			.all()
+			.catch((reason: unknown) => reason);
+		expect(error).toBeInstanceOf(RangeError);
+		expect(error.statementExecuted).toBe(true);
+	});
+
+	it('leaves the JSON of the list to PostgreSQL', async () => {
+		const query = await nql(
+			"with c as (l | select id, v)\nc | select id, json_path_text(v, '0') as v",
+		);
+		expect(valuesOf(await query.all())).toEqual(['2', '2']);
 	});
 });

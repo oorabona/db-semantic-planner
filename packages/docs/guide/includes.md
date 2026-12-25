@@ -380,7 +380,7 @@ A declared column of an included row has the value that selecting the same colum
 | `numeric[]` | An array with the exact text of each element |
 | Other arrays, `interval`, `point` and other types | What the parser of the connection returns |
 
-`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. A column of a to-many relation or of a hierarchy selected after a `bind` is a list of JSON values: a `bigint` or a `decimal` in it is a number and can lose digits. `stream()` gives the read values in the transport field.
+`include()` and the NQL relation selections, the outputs of an included named query (`sum`, `count`, `max`), and every method that returns included rows follow this rule. [Lists after a `bind`](#lists-after-a-bind) have their own rule. `stream()` gives the read values in the transport field.
 
 Rows that travel as JSON (`json_agg` and recursive includes) keep the value that JSON holds in two cases:
 
@@ -388,6 +388,31 @@ Rows that travel as JSON (`json_agg` and recursive includes) keep the value that
 - A column that the schema does not declare, when the include takes every column (`sales.*`) of a named query over `select *`. Name the column in the include, as in `sales.extra`, to read it like a selected one.
 
 In that same form, PostgreSQL turns the whole row into `jsonb`, declared columns included, so it refuses a native `json` document that holds `\u0000`. Name the columns in the include, or use `sales.* | flat`.
+
+#### Lists after a `bind`
+
+In NQL, a column of a to-many relation or of a hierarchy selected from a binding is a list:
+
+```nql
+shops | select id | bind s
+s | select id, sales.amount as amounts
+```
+
+PostgreSQL sends this list as JSON. dbsp reads each value as a direct select of `sales.amount` returns it: a `bigint`, the exact text of a `decimal`, a `Date`. The `js` option of the column applies. This holds when the list is selected by its name, by `*`, under another name, through other bindings and `with` queries, and in a set operation whose branches all have a list of the same type at that position.
+
+In these cases dbsp does not know the column of the list, and the values stay as `JSON.parse()` gives them. A number beyond `Number.MAX_SAFE_INTEGER`, or with more digits than a double holds, is rounded without an error, and a date is text:
+
+- a list inside an expression, such as `coalesce()` or `case`;
+- a set operation where another branch has `null`, another type or an ordinary column at that position;
+- a list read by a scalar subquery;
+- a list of lists: a relation column whose own value is already a list;
+- a relation column that comes from a binding or a `with` query named like a table, also with `flat`.
+
+The `js` option of the column does not change these values, and NQL has no such option on an output. Select the list itself, in its own output, to get its exact values.
+
+Inside a list, some values differ from a direct select even when dbsp knows the column. A composite value is an object with its fields. An array of a type that the driver does not parse, such as an array of an enum, is an array and not text, and an array loses its lower bounds. A type that dbsp does not know, such as one of an extension, keeps its JSON form.
+
+SQL reads the list as JSON: a function in the query, or a write that stores the list, gets the JSON that PostgreSQL built, with every digit. `dbsp repl` also shows that JSON.
 
 A non-recursive include returns its rows under the name of its relation at every depth: `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, and `include('users', { via: 'author' })` returns `author`. A recursive include keeps the written name, also with `via`.
 

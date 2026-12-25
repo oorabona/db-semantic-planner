@@ -1034,7 +1034,7 @@ user_post_counts | select postViewCount, postSafeViewCount, postStringViewCount`
 		);
 	});
 
-	it('leaves NQL binding outputs projected from many-to-many aggregate relation columns metadata-free', async () => {
+	it('reads the list of a many-to-many relation column as its declared column', async () => {
 		const tagScoresColumn = markNqlTrustedRelationFilter(
 			{
 				kind: 'relationColumn' as const,
@@ -1133,7 +1133,7 @@ user_post_counts | select postViewCount, postSafeViewCount, postStringViewCount`
 
 		const rows = await adapter.execute(compiled);
 
-		expect(rows).toEqual([{ tagScores: ['9007199254740999'] }]);
+		expect(rows).toEqual([{ tagScores: [9007199254740999n] }]);
 	});
 
 	it('converts rows from a WITH body that reads an NQL binding', async () => {

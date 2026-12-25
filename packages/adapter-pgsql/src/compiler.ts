@@ -150,6 +150,7 @@ import {
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
 import { emitsJsonDocument } from './json-array-cells.js';
+import type { ListRead } from './list-values.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { inheritedOutput } from './projection-envelope.js';
@@ -516,6 +517,7 @@ export type CompiledTargetRecord = {
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
 		readonly jsonDocument?: true;
+		readonly list?: ListRead;
 	};
 	readonly unnamed?: true;
 	readonly transportName?: string;
@@ -2290,6 +2292,7 @@ export class PlanCompiler {
 				readonly numericCandidates?: readonly CompiledColumnMetadata[];
 				readonly everyCandidateIsString?: true;
 				readonly requestedRead?: RequestedRead;
+				readonly list?: ListRead;
 		  })
 		| undefined {
 		const outputKey = alias ?? emittedColumn;
@@ -2320,6 +2323,7 @@ export class PlanCompiler {
 				...requestedReadOf(inherited),
 				...(inherited.arrayFamily && { arrayFamily: true }),
 				...(inherited.jsonDocument && { jsonDocument: true }),
+				...(inherited.list && { list: inherited.list }),
 			};
 		}
 		if (binding.logicalTable === undefined) return undefined;

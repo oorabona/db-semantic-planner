@@ -11,6 +11,7 @@ import {
 import type { FieldDef } from 'pg';
 import { truncateIdentifier } from './column-metadata.js';
 import { decodedJsonKind } from './json-array-cells.js';
+import { commonListRead, isListRead, type ListRead } from './list-values.js';
 import { type ArrayInputSite, isArrayInputSite } from './native-array-input.js';
 
 /**
@@ -37,6 +38,8 @@ export type ResultSlot = {
 	readonly everyCandidateIsString?: true;
 	/** Replaces `conversion` for this output. */
 	readonly requestedRead?: RequestedRead;
+	/** The output is a JSON list: how each value is read. */
+	readonly list?: ListRead;
 };
 
 /** A star with declarations within its range and a server-determined width. */
@@ -102,7 +105,13 @@ export function fixedResultSlots(
 		!right.every((branch) => branch?.length === left.length)
 	)
 		return undefined;
-	return left.map((target, index) => {
+	const listed = left.map((target, index) =>
+		withCommonList(
+			target,
+			right.map((branch) => branch![index]!),
+		),
+	);
+	return listed.map((target, index) => {
 		if (target.requestedRead?.option === 'written')
 			return projection.inherited ? inheritedSlot(target) : target;
 		if (
@@ -268,6 +277,17 @@ export function assertSetOperationOptions(
 	}
 }
 
+/** Whether a statement returns a list whose values are read one by one. */
+export function hasLists(projection: ResultProjection | undefined): boolean {
+	if (projection === undefined) return false;
+	if ('branches' in projection) return projection.branches.some(hasLists);
+	return projection.targets.some((target) =>
+		('range' in target ? target.range : [target]).some(
+			({ list }) => list !== undefined,
+		),
+	);
+}
+
 function statementDigest(sql: string): string {
 	return createHash('sha256').update(sql).digest('hex');
 }
@@ -330,6 +350,8 @@ function isSlot(value: unknown): value is ResultSlot {
 	return (
 		isReadConversion(value.conversion) &&
 		isRequestedRead(value.requestedRead) &&
+		(value.list === undefined ||
+			(isListRead(value.list) && isReadConversion(value.list.conversion))) &&
 		(value.numericCandidates === undefined ||
 			(Array.isArray(value.numericCandidates) &&
 				value.numericCandidates.every((candidate) =>
@@ -465,6 +487,7 @@ export type BoundResultSlot = {
 	readonly key: string;
 	readonly conversion: ReadConversion | undefined;
 	readonly requestedRead?: RequestedRead;
+	readonly list?: ListRead;
 	/** Candidate number policies retained through nested positional merges. */
 	readonly numberFamilies?: readonly ('bigint' | 'decimal')[];
 	readonly nestedRange?: {
@@ -479,6 +502,16 @@ export type BoundResultSlot = {
 type BoundSlot = BoundResultSlot;
 
 function describeSlot(
+	slot: ResultSlot | undefined,
+	field: FieldDef,
+): BoundSlot {
+	const described = describeRead(slot, field);
+	return slot?.list === undefined
+		? described
+		: { ...described, list: slot.list };
+}
+
+function describeRead(
 	slot: ResultSlot | undefined,
 	field: FieldDef,
 ): BoundSlot {
@@ -549,18 +582,27 @@ function sameBoundRead(left: BoundSlot, right: BoundSlot): boolean {
 }
 
 function addAlternative(alternatives: BoundSlot[], slot: BoundSlot): void {
-	if (
-		!alternatives.some(
-			(previous) =>
-				previous.key === slot.key &&
-				sameBoundRead(previous, slot) &&
-				previous.nestedRange?.publicPrefix === slot.nestedRange?.publicPrefix &&
-				previous.nestedRange?.nestedPublicKey ===
-					slot.nestedRange?.nestedPublicKey,
-		)
-	) {
-		alternatives.push(slot);
-	}
+	const index = alternatives.findIndex(
+		(previous) =>
+			previous.key === slot.key &&
+			sameBoundRead(previous, slot) &&
+			previous.nestedRange?.publicPrefix === slot.nestedRange?.publicPrefix &&
+			previous.nestedRange?.nestedPublicKey ===
+				slot.nestedRange?.nestedPublicKey,
+	);
+	if (index === -1) alternatives.push(slot);
+	else alternatives[index] = withCommonList(alternatives[index]!, [slot]);
+}
+
+/** `slot`, whose list is read only as every other slot of its position is. */
+function withCommonList<T extends { readonly list?: ListRead }>(
+	slot: T,
+	others: readonly { readonly list?: ListRead }[],
+): T {
+	if (slot.list === undefined) return slot;
+	const { list: _list, ...rest } = slot;
+	const list = commonListRead([slot, ...others].map((item) => item.list));
+	return (list === undefined ? rest : { ...rest, list }) as T;
 }
 
 function layoutError(reason: string): Error {
@@ -820,7 +862,7 @@ function associateProjection(
 	const right = others.map((branch) =>
 		associateProjection(branch, fields, false, decided),
 	);
-	const merged = left.map((choices, index) => {
+	const reads = left.map((choices, index) => {
 		if (decided[index]) return choices;
 		const branches = [choices, ...right.map((branch) => branch[index] ?? [])];
 		if (
@@ -926,6 +968,14 @@ function associateProjection(
 		}
 		return merged;
 	});
+	const merged = reads.map((choices, index) =>
+		choices.map((choice) =>
+			withCommonList(
+				choice,
+				right.flatMap((branch) => branch[index] ?? []),
+			),
+		),
+	);
 	return projection.inherited
 		? merged.map((choices) =>
 				choices.map((choice) =>
