@@ -31,6 +31,7 @@ import {
 	plan,
 	planRecursive,
 	type QueryIntent,
+	rangeOverlaps,
 	raw,
 	ref,
 	SubqueryExpression,
@@ -983,6 +984,104 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				),
 			).toThrow(/schema scope/);
 		});
+	});
+
+	describe('a body reads the column types that its own model declares', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const issuer = createOrm({
+			schema: schema({
+				notes: {
+					id,
+					docId: 'integer',
+					span: 'int4range',
+					labels: { type: 'text', dbType: 'text[]' },
+					price: { type: 'text', dbType: 'app.price', dbTypeKind: 'composite' },
+				},
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const lacking = createOrm({
+			schema: schema({ docs: { id } }),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const differing = createOrm({
+			schema: schema({
+				docs: { id },
+				notes: {
+					id,
+					docId: 'integer',
+					span: 'daterange',
+					labels: 'text',
+					price: {
+						type: 'text',
+						dbType: 'app.weight',
+						dbTypeKind: 'composite',
+					},
+				},
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const containing = [
+			[
+				'lacks the table',
+				(where: WhereIntent) => lacking.select('docs').where(where).dump(),
+			],
+			[
+				'gives the columns other types',
+				(where: WhereIntent) => differing.select('docs').where(where).dump(),
+			],
+		] as const;
+		const overlapping = () =>
+			issuer
+				.select('notes')
+				.where(rangeOverlaps('span', { lower: 1, upper: 3 }));
+
+		it.each(containing)('when the containing model %s', (_name, dump) => {
+			const range = "int4range($1, $2, '[)')";
+			const dumped = (where: WhereIntent) => {
+				const { sql, params } = dump(where);
+				return { sql, params };
+			};
+			expect(dumped(existsSubquery(overlapping()))).toEqual({
+				sql: `SELECT docs.* FROM docs WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE notes_sq.span && ${range})`,
+				params: [1, 3],
+			});
+			expect(
+				dumped(inSubquery('id', overlapping().columns(['docId']))),
+			).toEqual({
+				sql: `SELECT docs.* FROM docs WHERE docs.id = ANY (SELECT notes_subq_0."docId" FROM notes AS notes_subq_0 WHERE notes_subq_0.span && ${range})`,
+				params: [1, 3],
+			});
+			expect(dumped(eq('id', overlapping().columns(['docId'])))).toEqual({
+				sql: `SELECT docs.* FROM docs WHERE docs.id = (SELECT notes."docId" FROM notes WHERE notes.span && ${range})`,
+				params: [1, 3],
+			});
+			expect(
+				dumped(
+					existsSubquery(issuer.select('notes').where(eq('price', '(7,1)'))),
+				),
+			).toEqual({
+				sql: 'SELECT docs.* FROM docs WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE notes_sq.price = CAST($1 AS app.price))',
+				params: ['(7,1)'],
+			});
+		});
+
+		it.each(containing)(
+			'guards a NULL cell of an array when the containing model %s',
+			(_name, dump) => {
+				const labels = ['a', null];
+				const nested = dump(
+					existsSubquery(issuer.select('notes').where(eq('labels', labels))),
+				);
+				const root = issuer.select('notes').where(eq('labels', labels)).dump();
+				const condition = root.sql.slice(root.sql.indexOf('notes.labels'));
+				expect(condition).toMatch(/^notes\.labels = CASE WHEN /);
+				expect(nested.sql).toBe(
+					`SELECT docs.* FROM docs WHERE EXISTS (SELECT 1 FROM notes AS notes_sq WHERE ${condition.replace('notes.labels', 'notes_sq.labels')})`,
+				);
+				expect(nested.params).toEqual([labels]);
+			},
+		);
 	});
 
 	it.each(configs)(

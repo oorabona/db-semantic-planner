@@ -165,7 +165,6 @@ export interface CompilerContext {
 	 * Optional ModelIR for declarations that parameter transport or guards need.
 	 */
 	readonly model?: ModelIR;
-	readonly typeLookupModel?: ModelIR | undefined;
 }
 
 /**
@@ -214,9 +213,7 @@ export function expressionNativeArrayType(
 		output?.producerColumn ??
 		(table === undefined
 			? undefined
-			: (ctx.typeLookupModel ?? ctx.model)
-					?.getTable(table)
-					?.columns.find((item) => item.name === name));
+			: ctx.model?.getTable(table)?.columns.find((item) => item.name === name));
 	if (metadata?.originalDbType === undefined) return undefined;
 	const type = renderColumnDbType(metadata, ctx.schema);
 	return isKnownNativeArrayType(type)

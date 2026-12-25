@@ -297,7 +297,6 @@ export function withIssuedReadDeps(
 		: {
 				...deps,
 				...authority,
-				typeLookupModel: deps.typeLookupModel ?? deps.model,
 			};
 }
 
@@ -309,7 +308,6 @@ export function withReadModel(
 		? deps
 		: {
 				...deps,
-				typeLookupModel: deps.typeLookupModel ?? deps.model,
 				...physicalReadAuthority(
 					model,
 					deps.schemaName,
@@ -460,11 +458,9 @@ function jsonOperand(
 	inList = false,
 ): JsonOperand | undefined {
 	if (operand === undefined || operand.kind === 'aggregate') return undefined;
-	// The query that reads the column declares it: the model of the statement
-	// that contains the query can lack the column, or give it another type.
 	const { output, col } = operandDeclaration(
 		operand,
-		{ ...operandContext(operand, ctx), typeLookupModel: undefined },
+		operandContext(operand, ctx),
 		state,
 	);
 	if (output !== undefined && provenJsonDocument(output))
@@ -565,8 +561,7 @@ function comparisonType(
 			return { cast: base };
 	}
 	if (isArray || col?.type === 'uuid' || builtin) return undefined;
-	const enumType =
-		ctx.typeLookupModel?.enums?.get(name) ?? ctx.model?.enums?.get(name);
+	const enumType = ctx.model?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
 		return undefined;
@@ -882,7 +877,6 @@ function compileResolvedSubqueryBodyUnchecked(
 		ctx = {
 			...ctx,
 			...authority,
-			typeLookupModel: ctx.typeLookupModel ?? ctx.model,
 		};
 	const selected =
 		body.use === 'in'
