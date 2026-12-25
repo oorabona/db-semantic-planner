@@ -7765,6 +7765,23 @@ saved | select moods`.all(),
 			for (const read of [file, declaration, library]) {
 				const copy = await copyOf(read);
 				expect(await keysOf(copy)).toEqual(OFFICE_KEYS);
+				expect(
+					(
+						await run(
+							copy,
+							`SELECT relname::text AS name FROM pg_class
+							  WHERE relnamespace = '$S'::regnamespace AND relkind = 'r' ORDER BY 1`,
+						)
+					).rows.map(({ name }) => name),
+				).toEqual([
+					'assignments',
+					'badge',
+					'dept',
+					'links',
+					'measures',
+					'open_dept',
+					'tallies',
+				]);
 				await run(
 					copy,
 					`INSERT INTO $S.dept VALUES (1, 'a');
@@ -7875,6 +7892,11 @@ const db = schema({
 	dept: {
 		id: { type: 'integer', primaryKey: true },
 		name: { type: 'text', nullable: true }
+	},
+
+	openDept: {
+		id: { type: 'integer', nullable: true },
+		name: { type: 'text', nullable: true }
 	}
 });
 
@@ -7897,15 +7919,34 @@ export const dbCasing = 'snake_case' as const;
 				'CREATE TABLE "copy"."assignments" (\n  "employee_id" INTEGER NOT NULL,\n  "project_id" INTEGER NOT NULL,\n  "starts_on" DATE NOT NULL,\n  CONSTRAINT "pk_assignments" PRIMARY KEY ("employee_id", "project_id", "starts_on")\n);',
 				'CREATE TABLE "copy"."badge" (\n  "dept_id" INTEGER,\n  "label" TEXT,\n  CONSTRAINT "pk_badge" PRIMARY KEY ("dept_id")\n);',
 				'CREATE TABLE "copy"."dept" (\n  "id" INTEGER NOT NULL,\n  "name" TEXT,\n  CONSTRAINT "pk_dept" PRIMARY KEY ("id")\n);',
+				'CREATE TABLE "copy"."open_dept" (\n  "id" INTEGER,\n  "name" TEXT,\n  CONSTRAINT "pk_open_dept" PRIMARY KEY ("id")\n);',
 				'ALTER TABLE "copy"."badge" ADD CONSTRAINT "badge_dept_id_fkey" FOREIGN KEY ("dept_id") REFERENCES "copy"."dept" ("id") ON DELETE SET NULL;',
 			];
 			expect(generateDDL(physicalOf(read, 'copy'))).toEqual(statements);
-			for (const statement of statements)
-				expect(generated.stdout).toContain(statement);
-			expect(await keysOf(await copyOf(read))).toEqual([
+			expect(generated.stdout.trim()).toBe(statements.join('\n\n'));
+			const copy = await copyOf(read);
+			expect(await keysOf(copy)).toEqual([
 				'assignments: pk_assignments (employee_id,project_id,starts_on)',
 				'badge: pk_badge (dept_id)',
 				'dept: pk_dept (id)',
+				'open_dept: pk_open_dept (id)',
+			]);
+
+			// The export of today removes the invented keys of that copy, as a removal.
+			const { file: today } = await exportsOf(await database(OFFICE));
+			const diff = await comparePgDatabaseSchema(
+				await createPgsqlAdapterForSchema(copy),
+				physicalOf(today, copy),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			expect(
+				diff.changes
+					.filter(({ kind }) => kind === 'drop_primary_key')
+					.map(({ table, destructive }) => [table, destructive]),
+			).toEqual([
+				['assignments', true],
+				['badge', true],
+				['open_dept', true],
 			]);
 		});
 
@@ -8061,6 +8102,11 @@ export const dbCasing = 'snake_case' as const;
 					{ schema: source },
 				);
 				expect(read.constraints).toEqual({ badge: { primaryKey: false } });
+				expect(read.model).toHaveProperty('unreadPrimaryKeys', [
+					'dept',
+					'hidden',
+					'visits',
+				]);
 				for (const name of Object.keys(file)) {
 					const table = read.model.getTable(name);
 					expect(table?.name).toBe(name);
@@ -8097,12 +8143,35 @@ export const dbCasing = 'snake_case' as const;
 				{},
 				{ sequences: { pk_notes: {} } },
 			],
-		] as [string, object, string, object?, object?][])(
+			[
+				'the UNIQUE constraint of a column',
+				{},
+				'Change unique of "code" from false to true',
+				{},
+				{},
+				'notes_code_key',
+				{ code: { type: 'integer', unique: true } },
+			],
+			[
+				'a foreign key without a declared name',
+				{},
+				'Add FK (code) → notes(id)',
+				{},
+				{},
+				'fk_notes_code',
+				{
+					code: ref('notes', {
+						nullable: false,
+						roles: { parent: 'origin', children: 'copies' },
+					}),
+				},
+			],
+		] as [string, object, string, object?, object?, string?, object?][])(
 			'refuses to add %s under the name that a key keeps in the database',
-			async (_kind, options, change, others = {}, extras = {}) => {
+			async (_kind, options, change, others = {}, extras = {}, kept = 'pk_notes', columns = {}) => {
 				const source = await database(`
 					CREATE TABLE $S.places (code integer, area integer, CONSTRAINT places_pkey PRIMARY KEY (code, area));
-					CREATE TABLE $S.notes (id integer CONSTRAINT pk_notes PRIMARY KEY, code integer NOT NULL, area integer NOT NULL);`);
+					CREATE TABLE $S.notes (id integer CONSTRAINT ${kept} PRIMARY KEY, code integer NOT NULL, area integer NOT NULL);`);
 				const declared = schema(
 					{
 						places: {
@@ -8113,8 +8182,9 @@ export const dbCasing = 'snake_case' as const;
 							id: { type: 'integer', primaryKey: true },
 							code: 'integer',
 							area: 'integer',
+							...columns,
 						},
-					},
+					} as never,
 					{
 						...others,
 						notes: { primaryKey: { name: 'notes_pkey' }, ...options },
@@ -8123,11 +8193,11 @@ export const dbCasing = 'snake_case' as const;
 					extras as never,
 				);
 				await expect(changesOf(declared, source)).rejects.toThrow(
-					`${change}: the primary key of table notes has the name pk_notes in the database. A comparison does not rename a key: rename its constraint in the database first, then compare again.`,
+					`${change}: the primary key of table notes has the name ${kept} in the database. A comparison does not rename a key: rename its constraint in the database first, then compare again.`,
 				);
 				await run(
 					source,
-					'ALTER TABLE $S.notes RENAME CONSTRAINT pk_notes TO notes_pkey',
+					`ALTER TABLE $S.notes RENAME CONSTRAINT ${kept} TO notes_pkey`,
 				);
 				await run(source, (await changesOf(declared, source)).join('\n'));
 				expect(await changesOf(declared, source)).toEqual([]);
@@ -8149,7 +8219,70 @@ export const dbCasing = 'snake_case' as const;
 				},
 			);
 			await run(source, (await changesOf(declared, source)).join('\n'));
+			expect(
+				(
+					await run(
+						source,
+						`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
+						  WHERE conrelid = '$S.places'::regclass AND conname = 'pk_notes'`,
+					)
+				).rows,
+			).toEqual([{ definition: 'CHECK ((id > 0))' }]);
 			expect(await changesOf(declared, source)).toEqual([]);
+		});
+
+		it('refuses the name of a key that stays because removals are left out', async () => {
+			const source = await database(
+				'CREATE TABLE $S.notes (id integer CONSTRAINT pk_notes PRIMARY KEY, code integer NOT NULL)',
+			);
+			const declared = schema(
+				{ notes: { id: 'integer', code: 'integer' } },
+				{
+					notes: {
+						primaryKey: false,
+						checkConstraints: [{ name: 'pk_notes', expression: 'code > 0' }],
+					},
+				},
+			);
+			const diff = await comparePgDatabaseSchema(
+				await createPgsqlAdapterForSchema(source),
+				physicalOf(declared, source),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			expect(() =>
+				generateMigrationSQL(diff, { includeDestructive: false }),
+			).toThrow(
+				'the primary key of table notes has the name pk_notes in the database',
+			);
+			await run(source, generateMigrationSQL(diff).join('\n'));
+			expect(await changesOf(declared, source)).toEqual([]);
+		});
+
+		it('refuses a key or a table under the name of a key that stays', async () => {
+			const source = await database(`
+				CREATE TABLE $S.notes (id integer CONSTRAINT taken PRIMARY KEY);
+				CREATE TABLE $S.places (id integer NOT NULL);`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			for (const declared of [
+				schema(
+					{ notes: { id }, places: { id } },
+					{ places: { primaryKey: { name: 'taken' } } },
+				),
+				schema(
+					{ notes: { id }, places: { id: 'integer' }, fresh: { id } },
+					{
+						places: { primaryKey: false },
+						fresh: { primaryKey: { name: 'taken' } },
+					},
+				),
+				schema(
+					{ notes: { id }, places: { id: 'integer' }, taken: { id } },
+					{ places: { primaryKey: false } },
+				),
+			])
+				await expect(changesOf(declared, source)).rejects.toThrow(
+					'the primary key of table notes has the name taken in the database',
+				);
 		});
 
 		it('compares the order of a key and not its name', async () => {

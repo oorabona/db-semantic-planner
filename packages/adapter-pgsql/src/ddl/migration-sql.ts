@@ -661,9 +661,16 @@ function changesAppliedByUp(
 			`Cannot replace index ${escapeDiagnosticText(requiredPhysicalIndexName(index, nameConflict.table, options?.schemaName))} at its existing address while changing lookup coverage; apply the distinct lookup first`,
 		);
 	}
-	const taken = supportedChanges.find((change) => change.meta?.keptKey);
-	if (taken) {
-		const key = taken.meta?.keptKey as { name: string; table: string };
+	const keyOf = ({ meta }: SchemaChange) =>
+		meta?.namedKey as
+			| { name: string; table: string; removed: boolean }
+			| undefined;
+	const taken = supportedChanges.find((change) => {
+		const key = keyOf(change);
+		return key !== undefined && !(key.removed && includeDestructive);
+	});
+	const key = taken && keyOf(taken);
+	if (taken && key) {
 		throw new Error(
 			`${escapeDiagnosticText(taken.details)}: the primary key of table ${escapeDiagnosticText(key.table)} has the name ${escapeDiagnosticText(key.name)} in the database. A comparison does not rename a key: rename its constraint in the database first, then compare again.`,
 		);

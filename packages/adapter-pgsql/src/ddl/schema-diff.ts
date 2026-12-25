@@ -56,6 +56,7 @@ import {
 	pgForeignKeyName,
 	pgIndexName,
 	pgPrimaryKeyName,
+	pgUniqueConstraintName,
 	resolvePgAutomaticIndexes,
 } from '../physical-model/index.js';
 import {
@@ -915,7 +916,7 @@ export function compareSchemata(
 		),
 	);
 	return {
-		changes: annotateKeptKeyNames(
+		changes: annotateKeyNames(
 			annotatePartialIndexNameConflicts(annotatedChanges, dbTables),
 			dbTables,
 		),
@@ -985,7 +986,7 @@ export function partialIndexAdditionNames(
 }
 
 /** The names that a change creates: `relation` ones are unique in the schema. */
-function createdNames({ kind, table, meta }: SchemaChange): {
+function createdNames({ kind, table, column, meta }: SchemaChange): {
 	readonly relation: readonly (string | undefined)[];
 	readonly constraint?: string | undefined;
 } {
@@ -1001,6 +1002,21 @@ function createdNames({ kind, table, meta }: SchemaChange): {
 					(meta?.uniqueConstraint as PgObservedUniqueConstraint | undefined)
 						?.name,
 				],
+			};
+		case 'alter_column_unique':
+			return {
+				relation:
+					meta?.unique === true && column !== undefined
+						? [
+								(meta.constraintName as string | undefined) ??
+									pgUniqueConstraintName(table, column),
+							]
+						: [],
+			};
+		case 'add_foreign_key':
+			return {
+				relation: [],
+				constraint: (meta?.fk as ForeignKeyIR | undefined)?.name,
 			};
 		case 'create_index':
 			return { relation: [(meta?.index as IndexIR | undefined)?.name] };
@@ -1018,11 +1034,11 @@ function createdNames({ kind, table, meta }: SchemaChange): {
 }
 
 /**
- * Marks the additions that need the name of a primary key that stays. The key keeps
- * its name in the database when the schema declares another one, so the names of the
- * schema can be distinct and still collide there.
+ * Marks the additions that need the name of a primary key of the database. A key that
+ * stays keeps that name when the schema declares another one, so the names of the
+ * schema can be distinct and still collide there. `removed`: the diff removes the key.
  */
-function annotateKeptKeyNames(
+function annotateKeyNames(
 	changes: readonly SchemaChange[],
 	dbTables: ReadonlyMap<string, TableIR>,
 ): readonly SchemaChange[] {
@@ -1031,22 +1047,19 @@ function annotateKeptKeyNames(
 			kind === 'drop_primary_key' || kind === 'drop_table' ? [table] : [],
 		),
 	);
-	const kept = new Map<string, string>();
+	const keys = new Map<string, string>();
 	for (const [name, { primaryKeyName }] of dbTables)
-		if (primaryKeyName !== undefined && !removed.has(name))
-			kept.set(primaryKeyName, name);
+		if (primaryKeyName !== undefined) keys.set(primaryKeyName, name);
 	return changes.map((change) => {
 		const { relation, constraint } = createdNames(change);
 		const name =
-			constraint !== undefined && kept.get(constraint) === change.table
+			constraint !== undefined && keys.get(constraint) === change.table
 				? constraint
-				: relation.find((item) => item !== undefined && kept.has(item));
-		return name === undefined
-			? change
-			: {
-					...change,
-					meta: { ...change.meta, keptKey: { name, table: kept.get(name) } },
-				};
+				: relation.find((item) => item !== undefined && keys.has(item));
+		if (name === undefined) return change;
+		const table = keys.get(name) as string;
+		const namedKey = { name, table, removed: removed.has(table) };
+		return { ...change, meta: { ...change.meta, namedKey } };
 	});
 }
 

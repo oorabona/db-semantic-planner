@@ -1298,6 +1298,7 @@ export function renameIntrospectedModel(
 	source: ModelIR & {
 		readonly hierarchies?: IntrospectionResult['hierarchies'];
 		readonly defaultFacts?: IntrospectionResult['defaultFacts'];
+		readonly unreadPrimaryKeys?: IntrospectionResult['unreadPrimaryKeys'];
 	},
 	{ definition, constraints, extras, unreadForeignKeys }: TranslatedSchema,
 	casing: DbCasing,
@@ -1414,6 +1415,9 @@ export function renameIntrospectedModel(
 		nodeIdColumn: rename(hierarchy.nodeIdColumn),
 	}));
 	return Object.assign(model, {
+		...(source.unreadPrimaryKeys && {
+			unreadPrimaryKeys: source.unreadPrimaryKeys.map(rename),
+		}),
 		...(hierarchies && { hierarchies }),
 		...(defaultFacts && { defaultFacts }),
 	});
