@@ -289,6 +289,26 @@ const CASES: readonly Case[] = [
 			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
 	},
 	{
+		label:
+			'U-B2 update under a binding of the table name correlates on the table (#2045)',
+		nql: "posts | select id, writer_id as editor_id | bind posts\nupdate posts set title = 'z' where some(author, id = 2) | select id",
+		sql: 'WITH posts AS (SELECT posts.id, posts.writer_id AS editor_id FROM nql_nested_quantifiers_e2e.posts) UPDATE nql_nested_quantifiers_e2e.posts SET title = $1 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE posts.writer_id = users_exists_0.id AND users_exists_0.id = $2) RETURNING posts.id AS id',
+		params: ['z', 2],
+		rows: [{ id: 10 }],
+		after:
+			'posts[10:z,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label:
+			'D-B2 delete under a binding of the table name correlates on the table (#2045)',
+		nql: 'posts | select id, writer_id as editor_id | bind posts\ndelete from posts where none(author, id = 2) | select id',
+		sql: 'WITH posts AS (SELECT posts.id, posts.writer_id AS editor_id FROM nql_nested_quantifiers_e2e.posts) DELETE FROM nql_nested_quantifiers_e2e.posts WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE posts.writer_id = users_exists_0.id AND users_exists_0.id = $1)) RETURNING posts.id AS id',
+		params: [2],
+		rows: [{ id: 11 }],
+		after:
+			'posts[10:a] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
 		label: 'U-T1 update, nested',
 		nql: "update departments set name = 'z' where some(teams, some(members, name = 'x')) | select id",
 		sql: 'UPDATE nql_nested_quantifiers_e2e.departments SET name = $1 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND members_exists_1.name = $2)) RETURNING departments.id AS id',
@@ -1079,6 +1099,36 @@ describe('nested NQL relation quantifiers (#1828)', () => {
 		expect(sent).toEqual([['query', c.sql, c.params]]);
 		expect(await tables()).toBe(c.after);
 	});
+
+	// Team 200 is the only team of a member named x, and the only team of
+	// department 100.
+	it.each([
+		[
+			'some',
+			'WITH p AS (SELECT members.team_id FROM nql_nested_quantifiers_e2e.members WHERE members.name = $1) SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = ANY (SELECT p_subq_1.team_id FROM p AS p_subq_1))',
+			[{ id: 100 }],
+		],
+		[
+			'none',
+			'WITH p AS (SELECT members.team_id FROM nql_nested_quantifiers_e2e.members WHERE members.name = $1) SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = ANY (SELECT p_subq_1.team_id FROM p AS p_subq_1)))',
+			[{ id: 101 }],
+		],
+		[
+			'every',
+			'WITH p AS (SELECT members.team_id FROM nql_nested_quantifiers_e2e.members WHERE members.name = $1) SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND (teams_exists_0.id = ANY (SELECT p_subq_1.team_id FROM p AS p_subq_1)) IS NOT TRUE))',
+			[{ id: 100 }],
+		],
+	])(
+		'reads a binding with in () inside %s (#1876)',
+		async (quantifier, sql, rows) => {
+			const { adapter, sent } = await watchedPool();
+			const db = createOrm({ schema: definition, adapter }).withSchema(SCHEMA);
+			const program = db.nql`${nqlRaw(`members | where name = 'x' | select team_id | bind p\ndepartments | where ${quantifier}(teams, id in (p)) | select id`)}`;
+			expect(program.dump().sql).toBe(sql);
+			expect(byId(await program.all())).toEqual(rows);
+			expect(sent).toEqual([['query', sql, ['x']]]);
+		},
+	);
 
 	it.each(['posts', 'b'])(
 		'reads the relation of a binding by the key that it renames (#2136): %s',

@@ -62,10 +62,10 @@ import {
 	assertNoBindingRelationPath,
 	conditionRows,
 	expressionToField,
-	expressionToSql,
 	getKnownBindingColumns,
 	isBindingTable,
 	namedQueryInList,
+	refuseExpressionIn,
 	resolveBindingRecursiveRelationColumn,
 	resolveBindingRelationColumn,
 	resolveBindingRelationFilter,
@@ -108,6 +108,7 @@ export function compileNestedQuery(
 ): QueryIntent | SetOperationIntent {
 	const savedContext = {
 		currentFromTable: ctx.currentFromTable,
+		currentFromWritten: ctx.currentFromWritten,
 		currentRelationTarget: ctx.currentRelationTarget,
 		quantifiers: ctx.quantifiers,
 		currentHavingAliases: ctx.currentHavingAliases,
@@ -126,6 +127,7 @@ export function compileNestedQuery(
 		return fns.compileQuery(query, ctx);
 	} finally {
 		ctx.currentFromTable = savedContext.currentFromTable;
+		ctx.currentFromWritten = savedContext.currentFromWritten;
 		ctx.currentRelationTarget = savedContext.currentRelationTarget;
 		ctx.quantifiers = savedContext.quantifiers;
 		ctx.currentHavingAliases = savedContext.currentHavingAliases;
@@ -1150,6 +1152,7 @@ function compileQueryInternal(
 	const isBindingSource =
 		bindingSource !== undefined || isBindingTable(ctx, query.table);
 	ctx.currentFromTable = query.table;
+	ctx.currentFromWritten = false;
 	ctx.validator?.validateTable(query.table);
 	if (isBindingSource) {
 		validateBindingFinalQuery(query, ctx);
@@ -2082,15 +2085,13 @@ function compileGroupByClause(
 	ctx: CompilerContext,
 ): readonly string[] {
 	return clause.expressions.map((expr) => {
+		if (expr.type !== 'path') return refuseExpressionIn('group by', expr);
 		validateNqlExpressionPaths(expr, ctx);
-		if (expr.type === 'path') {
-			const field = expr.segments.join('.');
-			if (ctx.currentFromTable && !field.includes('.')) {
-				validateColumnForTable(ctx, ctx.currentFromTable, field);
-			}
-			return field;
+		const field = expr.segments.join('.');
+		if (ctx.currentFromTable && !field.includes('.')) {
+			validateColumnForTable(ctx, ctx.currentFromTable, field);
 		}
-		return expressionToSql(expr);
+		return field;
 	});
 }
 
@@ -2111,9 +2112,9 @@ function compileOrderItem(
 	item: NqlOrderItem,
 	ctx: CompilerContext,
 ): OrderByIntent {
-	validateNqlExpressionPaths(item.expression, ctx);
 	const field = expressionToField(item.expression);
 	if (field) {
+		validateNqlExpressionPaths(item.expression, ctx);
 		if (
 			ctx.currentFromTable &&
 			field.includes('.') &&
@@ -2137,6 +2138,5 @@ function compileOrderItem(
 			'Choose a trusted structural path for dynamic ordering, such as nqlRaw("order by ...") or the query builder after validating the requested column and direction.',
 		);
 	}
-	const sqlExpr = expressionToSql(item.expression);
-	return { field: sqlExpr, direction: item.direction };
+	return refuseExpressionIn('order by', item.expression);
 }
