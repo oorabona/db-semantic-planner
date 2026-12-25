@@ -27,6 +27,7 @@ import {
 	typeCast,
 } from './ast-helpers.js';
 import {
+	isDeclaredEnumType,
 	isPgKeywordType,
 	quoteTypeSchemaIdentifier,
 	splitDbType,
@@ -92,6 +93,7 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	if (declared === '') return logicalJson ? 'serialise' : 'keep';
 	const parts = splitDbType(declared);
 	if (parts.isArray) return 'keep';
+	if (isDeclaredEnumType(column)) return 'describe';
 	const identity = typeIdentity(parts.base);
 	const schema = structural ?? identity.schema;
 	if (logicalJson && isCatalogSchema(schema) && isCatalogJsonTypeName(declared))

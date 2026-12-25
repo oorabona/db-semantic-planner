@@ -7,6 +7,7 @@ import {
 } from '@dbsp/core/internal';
 import {
 	connectPgCheckout,
+	isExclusivePgCheckout,
 	lostPgCheckout,
 	notePgCheckoutError,
 	queryPgCheckout,
@@ -202,6 +203,7 @@ import {
 import {
 	dbTypeCastTarget,
 	fixedWidthArrayCastTarget,
+	isDeclaredEnumType,
 	renderColumnDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -1110,6 +1112,18 @@ function poolClientTransactionOpen(client: PoolClient): boolean | undefined {
 	if (status === 'T' || status === 'E') return true;
 	if (status === 'I') return false;
 	return undefined;
+}
+
+/**
+ * Whether a savepoint could only be refused, as no transaction is open. The
+ * status is the one of the last answer, so a `BEGIN` still without answer does
+ * not show: the operation that keeps the client awaits its own, and a client
+ * lent by a caller never qualifies.
+ */
+function isOutsideTransaction(client: PoolClient): boolean {
+	return (
+		isExclusivePgCheckout(client) && poolClientTransactionOpen(client) === false
+	);
 }
 
 function isPgErrorWithCode(error: unknown, code: string): boolean {
@@ -3553,9 +3567,10 @@ function nqlArrayCaptureQuery(
 function declaredNativeArray(column: {
 	readonly originalDbType?: string;
 	readonly originalDbTypeSchema?: string;
+	readonly originalDbTypeSchemaScope?: 'target' | 'absolute';
 }): boolean {
 	const type = column.originalDbType?.trim();
-	if (type === undefined) return false;
+	if (type === undefined || isDeclaredEnumType(column)) return false;
 	return (
 		isKnownNativeArrayType(type) ||
 		(column.originalDbTypeSchema === 'pg_catalog' &&
@@ -8049,6 +8064,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		successAction: SavepointTransactionSuccessAction = 'release',
 		options?: ResolvedPgsqlTransactionOptions,
 	): Promise<T> {
+		if (isOutsideTransaction(client))
+			return this.transactionWithClientTransaction(
+				client,
+				fn,
+				childObserver,
+				successAction === 'rollback' ? 'rollback' : 'commit',
+				options,
+			);
 		return this.transactionWithManagedClientSavepointScope(
 			client,
 			fn,
@@ -9522,7 +9545,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return (
 			this.client !== undefined &&
 			!this.adapterManagedTransaction &&
-			!this.adapterManagedPinnedConnection
+			!this.adapterManagedPinnedConnection &&
+			!isOutsideTransaction(this.client)
 		);
 	}
 

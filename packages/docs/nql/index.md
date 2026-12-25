@@ -1183,6 +1183,23 @@ WHERE EXISTS (
 
 *(3 rows — only departments that have at least one active employee)*
 
+A period such as `'2024-Q1'` is one value, from its first day up to the first day after it. Through a relation, one
+related row holds both of its bounds. The first query keeps the departments that hired someone in that quarter, and
+`not in` keeps those that hired nobody then:
+
+```nql
+departments | where employees.hireDate in '2024-Q1'
+```
+
+Two comparisons joined by `and` are two conditions, and each one asks whether some related row meets it, so the first
+query below also keeps a department that hired one person before the quarter and another after it. To test both on the
+same row, put them in a quantifier: the second query is the test the period makes.
+
+```nql
+departments | where employees.hireDate >= '2024-01-01' and employees.hireDate < '2024-04-01'
+departments | where some(employees, hireDate >= '2024-01-01' and hireDate < '2024-04-01')
+```
+
 `some(relation, condition)`, `none(…)` and `every(…)` write the same test with a condition of several columns or a
 nested quantifier. This keeps the departments that pay one of their employees more than their own budget:
 
