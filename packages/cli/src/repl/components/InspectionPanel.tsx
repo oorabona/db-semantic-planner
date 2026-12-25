@@ -8,7 +8,7 @@
  * Closed by: .close, Esc
  */
 
-import { Box, Text } from 'ink';
+import { Box } from 'ink';
 import React from 'react';
 import type { PanelView } from '../engine/engine-types.js';
 import { ExecutionResultDisplay } from '../result-formatter.js';
@@ -19,6 +19,7 @@ import {
 	SeparateQueriesOutput,
 	SqlOutput,
 } from './OutputDisplay.js';
+import { Text } from './Text.js';
 
 interface InspectionPanelProps {
 	view: PanelView;

@@ -17,6 +17,7 @@ import {
 } from '@dbsp/adapter-pgsql';
 import {
 	applyPgTransitionRun,
+	type CreationUnverifiedReason,
 	comparePgDeclaredAdoptionSchema,
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,
@@ -931,6 +932,20 @@ type ApplyHumanResult =
 	  };
 
 export function formatApplyHuman(result: ApplyHumanResult): string {
+	const unverified =
+		'result' in result && !('assessment' in result.result)
+			? (result.result.unverified ?? [])
+			: [];
+	return [
+		formatApplyOutcomeHuman(result),
+		...unverified.map(
+			(entry) =>
+				`step ${escapeDiagnosticText(entry.stepKey)}: not compared with the creation recorded at its address (${UNVERIFIED_REASON_TEXT[entry.reason]}); its identity and catalogue checks passed`,
+		),
+	].join('\n');
+}
+
+function formatApplyOutcomeHuman(result: ApplyHumanResult): string {
 	const line = `${escapeDiagnosticText(result.outcome)}: ${escapeDiagnosticText(result.runId)}`;
 	if (result.refusal) {
 		if ('address' in result.refusal)
@@ -971,7 +986,22 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 		const detail = result.result.assessment.reasons[0]?.detail;
 		return detail ? `${line}\n${escapeDiagnosticText(detail)}` : line;
 	}
-	const execution = result.result;
+	return formatGeneratorExecutionHuman(line, result.result, result.runId);
+}
+
+const UNVERIFIED_REASON_TEXT: Readonly<
+	Record<CreationUnverifiedReason, string>
+> = {
+	'record-without-digest': 'no comparable creation record',
+	'plan-without-digest': 'stored before creation records',
+	'format-differs': 'recorded by another dbsp release',
+};
+
+function formatGeneratorExecutionHuman(
+	line: string,
+	execution: GeneratorExecutionResult,
+	runId: string,
+): string {
 	switch (execution.outcome) {
 		case 'completed':
 			return line;
@@ -980,13 +1010,13 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 				line,
 				`claim: ${escapeDiagnosticText(execution.claimId)}`,
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
-				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
+				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 		case 'transport-ambiguous':
 			return [
 				line,
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
-				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
+				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 		case 'partially-applied':
 		case 'selection-incomplete':
@@ -1000,7 +1030,7 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 			return [
 				line,
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
-				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
+				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 	}
 }

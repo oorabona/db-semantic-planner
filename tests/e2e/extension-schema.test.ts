@@ -621,8 +621,8 @@ export default schema(${tables}, undefined, undefined, { extensions: ${extension
 		};
 		const plans = [await save('managed'), await save('tenant')];
 		expect(await installed(pool)).toEqual([]);
-		for (const { runId, planDigest } of plans) {
-			const applied = cli(
+		const replay = ({ runId, planDigest }: (typeof plans)[number]) =>
+			cli(
 				'apply',
 				runId,
 				'--plan-digest',
@@ -632,9 +632,21 @@ export default schema(${tables}, undefined, undefined, { extensions: ${extension
 				'--format',
 				'json',
 			);
-			expect(applied.status, applied.output).toBe(0);
-			expect(applied.json()).toMatchObject({ outcome: 'completed' });
-		}
+		const first = replay(plans[0]!);
+		expect(first.status, first.output).toBe(0);
+		expect(first.json()).toMatchObject({ outcome: 'completed' });
+		// The second plan creates the same extensions elsewhere: the first created them.
+		const second = replay(plans[1]!);
+		expect(second.status, second.output).toBe(56);
+		expect(second.json()).toMatchObject({
+			outcome: 'execution-failed',
+			result: {
+				outcome: 'execution-failed',
+				detail: expect.stringContaining(
+					"refuses occupied live address hstore: another declaration created it; this stored plan's declaration differs.",
+				),
+			},
+		});
 		expect(await installed(pool)).toEqual([
 			{ name: 'citext', schema: 'managed' },
 			{ name: 'hstore', schema: 'managed' },

@@ -5,9 +5,11 @@
  */
 
 import { makeTable } from '@oclif/table';
-import { Box, Text } from 'ink';
+import { Box, Text as InkText } from 'ink';
 import React from 'react';
 import { config } from '../config.js';
+import { terminalText } from '../utils/output.js';
+import { Text } from './components/Text.js';
 import type { ExecutionResult } from './db-connection.js';
 import { printedTable } from './printed-rows.js';
 
@@ -25,6 +27,10 @@ function formatValue(value: unknown): string {
 	if (typeof value === 'object') return JSON.stringify(value);
 	return String(value);
 }
+
+/** Text of a table cell. A table that cuts its lines turns `\n` into a space, and would leave `\r` alone. */
+const cellText = (text: string): string =>
+	terminalText(text).replaceAll('\r\n', '\n');
 
 /** Text for a database error, which can come without a message. */
 export function describeError(error: string): string {
@@ -97,14 +103,14 @@ export function ExecutionResultDisplay({
 	// Format data for @oclif/table
 	const formattedData = rows.map((row) =>
 		Object.fromEntries(
-			columns.map((_, i) => [`column${i}`, formatValue(row[i])]),
+			columns.map((_, i) => [`column${i}`, cellText(formatValue(row[i]))]),
 		),
 	);
 
 	// Build column config with configured overflow
 	const columnConfig = columns.map((name, i) => ({
 		key: `column${i}`,
-		name,
+		name: cellText(name),
 		overflow: tableConfig.overflow,
 	}));
 
@@ -127,7 +133,8 @@ export function ExecutionResultDisplay({
 
 	return (
 		<Box flexDirection="column" marginY={1}>
-			<Text>{tableOutput}</Text>
+			{/* The table has its own colors. */}
+			<InkText>{tableOutput}</InkText>
 			<Text color="green">
 				{rowCount} row{rowCount !== 1 ? 's' : ''} ({executionTimeMs}ms)
 				{rowCount > MAX_DISPLAYED_ROWS && (
