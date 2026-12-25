@@ -21,14 +21,23 @@ function quoteIdent(value: string): string {
 	return `"${value.replaceAll('"', '""')}"`;
 }
 
-function execute(directory: string, args: readonly string[]) {
+function execute(
+	directory: string,
+	args: readonly string[],
+	timeZone?: string,
+) {
 	const cliPath = fileURLToPath(
 		new URL('../../packages/cli/src/index.ts', import.meta.url),
 	);
 	return spawnSync(process.execPath, ['--import', 'tsx', cliPath, ...args], {
 		cwd: directory,
 		encoding: 'utf8',
-		env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: undefined },
+		env: {
+			...process.env,
+			FORCE_COLOR: '0',
+			NO_COLOR: undefined,
+			...(timeZone && { TZ: timeZone }),
+		},
 	});
 }
 
@@ -193,6 +202,256 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			expect(shown.slice(start, start + lines.length)).toEqual(lines);
 		}
 	}, 120_000);
+
+	describe.each(['Europe/Paris', 'America/New_York'])(
+		'the values of PostgreSQL, with the time zone %s',
+		(timeZone) => {
+			// name, type, value, and the cells of a report by the name of their column
+			const values: [string, string, string, Record<string, string>][] = [
+				['day', 'date', '2026-01-02', { day: '2026-01-02' }],
+				['no_end', 'date', 'infinity', { no_end: 'infinity' }],
+				[
+					'local',
+					'timestamp',
+					'2026-01-02 00:00:00.123456',
+					{ local: '2026-01-02 00:00:00.123456' },
+				],
+				[
+					'instant',
+					'timestamptz',
+					'2026-01-02 03:04:05.678901+00',
+					{ instant: '2026-01-02 03:04:05.678901+00' },
+				],
+				['no_start', 'timestamptz', '-infinity', { no_start: '-infinity' }],
+				['badge', 'bytea', '\\x00ff', { badge: '\\x00ff' }],
+				[
+					'leave',
+					'interval',
+					'1 day 02:00:00',
+					{ leave_days: '1', leave_hours: '2' },
+				],
+				['no_leave', 'interval', '00:00:00', { no_leave: '00:00:00' }],
+				['desk', 'point', '(1,2)', { desk_x: '1', desk_y: '2' }],
+				['teams', 'integer[]', '{1,2}', { teams: '[1,2]' }],
+				['names', 'text[]', '{a,"b,c"}', { names: '["a","b,c"]' }],
+				[
+					'days',
+					'date[]',
+					'{2026-01-02,infinity}',
+					{ days: '{2026-01-02,infinity}' },
+				],
+				['badges', 'bytea[]', '{"\\\\x00ff"}', { badges: '{"\\\\x00ff"}' }],
+				['active', 'boolean', 'true', { active: 'true' }],
+				[
+					'salary',
+					'numeric',
+					'12345678901234567890.10',
+					{ salary: '12345678901234567890.10' },
+				],
+				['ratio', 'float8', 'Infinity', { ratio: 'Infinity' }],
+				['attributes_tier', 'text', 'gold', { attributes_tier: 'gold' }],
+				['attributes', 'jsonb', '{"tier": 1}', { attributes: '{"tier": 1}' }],
+				['note', 'jsonb', '"text"', { note: 'text' }],
+				['nothing', 'jsonb', '{}', { nothing: '{}' }],
+				['unset', 'jsonb', 'null', { unset: 'null' }],
+			];
+			const run = async (lines: string[]) => {
+				const databaseUrl = process.env.DATABASE_URL;
+				if (!databaseUrl)
+					throw new Error('DATABASE_URL is required for CLI E2E');
+				const directory = await mkdtemp(
+					join(repositoryRoot, '.dbsp-cli-usage-'),
+				);
+				directories.push(directory);
+				await writeFile(
+					join(directory, 'dbsp.schema.ts'),
+					"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: 'integer' } });\n",
+				);
+				await writeFile(join(directory, 'input.dbsp'), lines.join('\n'));
+				const result = execute(
+					directory,
+					['repl', '--db', databaseUrl, '--input', 'input.dbsp'],
+					timeZone,
+				);
+				expect(result.status, result.stderr).toBe(0);
+				return result.stdout;
+			};
+
+			it('are all in a CSV and in a table report', async () => {
+				const read = `!SELECT ${values
+					.map(([name, type, value]) => `'${value}'::${type} AS ${name}`)
+					.join(', ')}`;
+				const lines = (
+					await run([
+						'!SET TIME ZONE 0',
+						'.output csv',
+						read,
+						'.output table',
+						read,
+					])
+				).split('\n');
+				const expected = Object.assign(
+					{},
+					...values.map(([, , , cells]) => cells),
+				) as Record<string, string>;
+
+				const cells = (line = '') => line.split('|').map((c) => c.trim());
+				const table = lines.findIndex((line) => /^day +\|/.test(line));
+				const header = cells(lines[table]);
+				expect([...header].sort()).toEqual(Object.keys(expected).sort());
+				const shown = cells(lines[table + 2]);
+				expect(shown).toHaveLength(header.length);
+				expect(
+					Object.fromEntries(header.map((name, i) => [name, shown[i]])),
+				).toEqual(expected);
+
+				const csv = lines.indexOf(
+					'day,no_end,local,instant,no_start,badge,no_leave,teams,names,days,badges,active,salary,ratio,attributes_tier,attributes,note,nothing,unset,leave_days,leave_hours,desk_x,desk_y',
+				);
+				expect(lines[csv + 1]).toBe(
+					String.raw`2026-01-02,infinity,2026-01-02 00:00:00.123456,2026-01-02 03:04:05.678901+00,-infinity,\x00ff,00:00:00,"[1,2]","[""a"",""b,c""]","{2026-01-02,infinity}","{""\\x00ff""}",true,12345678901234567890.10,Infinity,gold,"{""tier"": 1}",text,{},null,1,2,1,2`,
+				);
+			}, 60_000);
+
+			it('are all in the reports when columns have the same name (#2055)', async () => {
+				const read = (sql: string) => [
+					'.output csv',
+					`!${sql}`,
+					'.output table',
+					`!${sql}`,
+				];
+				const report = await run([
+					...read(
+						"SELECT 1 AS id, DATE '2026-01-02' AS day, NULL AS id, 'infinity'::date AS day, true AS id",
+					),
+					...read(
+						`SELECT '{"x":1}'::json AS id, 'hi' AS note, 2 AS id, NULL AS note`,
+					),
+					...read(`SELECT '{"a":1}'::json AS tag, 9 AS tag_a, 2 AS tag`),
+					...read(
+						`SELECT '{"ab\\u0000cd":1,"ab":2}'::json AS payload, 3 AS id, 4 AS id`,
+					),
+					...read(
+						`SELECT 1 AS tag, 9 AS tag_a, '{"a":9007199254740993}'::json AS tag`,
+					),
+					...read("SELECT ARRAY['infinity'::date] AS list, ARRAY[1,2] AS list"),
+					...read('SELECT 1 AS nothing, 2 AS nothing WHERE false'),
+					'.output json',
+					'!SELECT 1 AS "__proto__", 2 AS "__proto__"',
+					"!SELECT 1 AS id, 'x' AS note, 2 AS id",
+					'!SELECT 1 AS id, NULL AS id',
+				]);
+				for (const [csv, table] of [
+					[
+						['id,day,id,day,id', '1,2026-01-02,null,infinity,true'],
+						[
+							'id | day        | id   | day      | id  ',
+							'---+------------+------+----------+-----',
+							'1  | 2026-01-02 | null | infinity | true',
+						],
+					],
+					[
+						['id_x,note,id,note', '1,hi,2,null'],
+						[
+							'id_x | note | id | note',
+							'-----+------+----+-----',
+							'1    | hi   | 2  | null',
+						],
+					],
+					[
+						['tag,tag_a,tag', '"{""a"":1}",9,2'],
+						[
+							'tag     | tag_a | tag',
+							'--------+-------+----',
+							'{"a":1} | 9     | 2  ',
+						],
+					],
+					[
+						['payload_ab\0cd,payload_ab,id,id', '1,2,3,4'],
+						[
+							'payload_ab\0cd | payload_ab | id | id',
+							'--------------+------------+----+---',
+							'1             | 2          | 3  | 4 ',
+						],
+					],
+					[
+						['tag,tag_a,tag', '1,9,"{""a"":9007199254740993}"'],
+						[
+							'tag | tag_a | tag                   ',
+							'----+-------+-----------------------',
+							'1   | 9     | {"a":9007199254740993}',
+						],
+					],
+					[
+						['list,list', '{infinity},"[1,2]"'],
+						['list       | list ', '-----------+------', '{infinity} | [1,2]'],
+					],
+				] as const) {
+					expect(report).toContain(`\n${csv.join('\n')}\n`);
+					expect(report).toContain(`\n${table.join('\n')}\n`);
+				}
+				expect(report).toContain(
+					'[\n  {\n    "id": 2,\n    "note": "x"\n  }\n]',
+				);
+				expect(report).toContain('[\n  {\n    "id": null\n  }\n]');
+				expect(report).toContain('[\n  {\n    "__proto__": 2\n  }\n]');
+				expect(report).toContain('\n(empty result set)\n');
+				expect(report).not.toMatch(/^nothing/m);
+			}, 60_000);
+
+			it('are all in the reports after the first 100 rows (#2055)', async () => {
+				const report = await run([
+					'.begin',
+					'.output csv',
+					'!SELECT i AS id, -i AS id FROM generate_series(1, 101) AS i ORDER BY i',
+					'.output table',
+					'!SELECT i AS id, -i AS id FROM generate_series(1, 101) AS i ORDER BY i',
+					'.rollback',
+				]);
+				const numbers = Array.from({ length: 101 }, (_, i) => i + 1);
+				expect(report).toContain(
+					`\nid,id\n${numbers.map((i) => `${i},-${i}`).join('\n')}\n`,
+				);
+				expect(report).toContain(
+					`\n${numbers.map((i) => `${`${i}`.padEnd(3)} | ${`-${i}`.padEnd(4)}`).join('\n')}\n`,
+				);
+			}, 60_000);
+
+			it('keep the form of the driver in a JSON report', async () => {
+				const report = await run([
+					"!SELECT DATE '2026-01-02' AS day, 'infinity'::date AS no_end",
+				]);
+				const day = {
+					'Europe/Paris': '2026-01-01T23:00:00.000Z',
+					'America/New_York': '2026-01-02T05:00:00.000Z',
+				}[timeZone];
+				expect(report).toContain(
+					`[\n  {\n    "day": "${day}",\n    "no_end": null\n  }\n]`,
+				);
+			}, 60_000);
+
+			it('are the same for a read in a transaction, in another DateStyle, and past the 100th row', async () => {
+				const dates = `!SELECT DATE '2026-01-02' - i AS day, CASE WHEN i = 1 THEN '{}' ELSE ARRAY[DATE '2026-01-02'] END AS days FROM generate_series(0, 101) AS i`;
+				const lines = (
+					await run([
+						'.output csv',
+						'.begin',
+						dates,
+						'.rollback',
+						"!SET DateStyle TO 'SQL, DMY'",
+						"!SELECT DATE '2026-01-02' AS british",
+					])
+				).split('\n');
+				const start = lines.indexOf('day,days');
+				expect(lines.slice(start + 1, start + 3)).toEqual([
+					'2026-01-02,{2026-01-02}',
+					'2026-01-01,{}',
+				]);
+				expect(lines[start + 102]).toBe('2025-09-23,{2026-01-02}');
+				expect(lines[lines.indexOf('british') + 1]).toBe('02/01/2026');
+			}, 60_000);
+		},
+	);
 
 	it('keeps the existing CLI target when the session defaults to a different schema', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
@@ -539,6 +798,176 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 		);
 		expect(JSON.parse(inspected.stdout)).toMatchObject({
 			address: { schema, kind: 'table', name: 'users' },
+		});
+	});
+
+	describe('relations that are not tables (#1722)', () => {
+		const wrapper = `cli_usage_fdw_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		afterEach(async () => {
+			const pool = await getTestPool();
+			await pool.query(
+				`DROP FOREIGN DATA WRAPPER IF EXISTS ${wrapper} CASCADE`,
+			);
+		});
+
+		async function prepare(create: (schema: string) => readonly string[]) {
+			const databaseUrl = process.env.DATABASE_URL;
+			if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+			const schema = testSchema();
+			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+			const pool = await getTestPool();
+			schemas.push(schema);
+			directories.push(directory);
+			await createSchema(schema);
+			await runPgReinitializePreflight({
+				pool,
+				schemas: [schema],
+				declarations: {
+					version: 1,
+					digest: `relation-${schema}`,
+					declarations: [],
+				},
+				writeAdoptionFile: async () => {},
+			});
+			for (const sql of create(quoteIdent(schema))) await pool.query(sql);
+			return { databaseUrl, schema, directory, pool };
+		}
+
+		const plan = (directory: string, databaseUrl: string, schema: string) =>
+			execute(directory, [
+				'plan',
+				'./schema.ts',
+				'--db',
+				databaseUrl,
+				'--schema',
+				schema,
+				'--dry-run',
+				'--format',
+				'json',
+			]);
+
+		const relations = [
+			{
+				name: 'a view',
+				create: (s: string) => [`CREATE VIEW ${s}.other AS SELECT 1 AS x`],
+			},
+			{
+				name: 'a foreign table',
+				create: (s: string) => [
+					`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
+					`CREATE SERVER ${wrapper}_server FOREIGN DATA WRAPPER ${wrapper}`,
+					`CREATE FOREIGN TABLE ${s}.other (x integer) SERVER ${wrapper}_server`,
+				],
+			},
+		];
+
+		it.each(relations)(
+			'plans, verifies and applies nothing for $name the schema does not declare',
+			async ({ create }) => {
+				const { databaseUrl, schema, directory, pool } = await prepare(create);
+				await writeFile(
+					join(directory, 'schema.ts'),
+					"import { schema } from '@dbsp/core';\nexport default schema({});\n",
+					'utf8',
+				);
+
+				const planned = plan(directory, databaseUrl, schema);
+				expect(planned.status, `${planned.stdout}\n${planned.stderr}`).toBe(0);
+				expect(JSON.parse(planned.stdout)).toMatchObject({
+					compareKind: 'no-drift',
+					proveKind: 'no-drift',
+				});
+
+				const verified = execute(directory, [
+					'verify',
+					'--db',
+					databaseUrl,
+					'--schema',
+					'./schema.ts',
+					'--schema-name',
+					schema,
+					'--json',
+				]);
+				expect(verified.status, `${verified.stdout}\n${verified.stderr}`).toBe(
+					0,
+				);
+				expect(JSON.parse(verified.stdout)).toMatchObject({ issues: [] });
+
+				const applied = execute(directory, [
+					'apply',
+					'--db',
+					databaseUrl,
+					'--schema-file',
+					'./schema.ts',
+					'--schema',
+					schema,
+					'--yes',
+					'--format',
+					'json',
+				]);
+				expect(applied.status, `${applied.stdout}\n${applied.stderr}`).toBe(0);
+				expect(JSON.parse(applied.stdout)).toMatchObject({
+					outcome: 'not-executable',
+					exitCode: 0,
+				});
+				await expect(
+					pool.query('SELECT to_regclass($1) IS NOT NULL AS kept', [
+						`${quoteIdent(schema)}.other`,
+					]),
+				).resolves.toMatchObject({ rows: [{ kept: true }] });
+			},
+		);
+
+		it.each(relations)(
+			'still compares $name the schema declares',
+			async ({ create }) => {
+				const { databaseUrl, schema, directory } = await prepare(create);
+				await writeFile(
+					join(directory, 'schema.ts'),
+					"import { schema } from '@dbsp/core';\nexport default schema({ other: { x: { type: 'string', nullable: true } } });\n",
+					'utf8',
+				);
+				const planned = plan(directory, databaseUrl, schema);
+				expect(JSON.parse(planned.stdout)).toMatchObject({
+					compareKind: expect.not.stringMatching(/^no-drift$/),
+					assessment: {
+						reasons: [
+							{
+								changes: expect.arrayContaining([
+									expect.objectContaining({ kind: 'column', name: 'x' }),
+								]),
+							},
+						],
+					},
+				});
+			},
+		);
+
+		it('still compares a foreign table that inherits from a declared table', async () => {
+			const { databaseUrl, schema, directory } = await prepare((s) => [
+				`CREATE TABLE ${s}.kept (x integer)`,
+				`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
+				`CREATE SERVER ${wrapper}_server FOREIGN DATA WRAPPER ${wrapper}`,
+				`CREATE FOREIGN TABLE ${s}.kept_remote () INHERITS (${s}.kept) SERVER ${wrapper}_server`,
+			]);
+			await writeFile(
+				join(directory, 'schema.ts'),
+				"import { schema } from '@dbsp/core';\nexport default schema({ kept: { x: { type: 'int', nullable: true } } });\n",
+				'utf8',
+			);
+			const planned = plan(directory, databaseUrl, schema);
+			expect(JSON.parse(planned.stdout)).toMatchObject({
+				compareKind: expect.not.stringMatching(/^no-drift$/),
+				assessment: {
+					reasons: [
+						{
+							changes: expect.arrayContaining([
+								expect.objectContaining({ kind: 'table', name: 'kept_remote' }),
+							]),
+						},
+					],
+				},
+			});
 		});
 	});
 });

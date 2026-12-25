@@ -225,11 +225,13 @@ vi.mock('./generated-ddl-settings.js', async (importOriginal) => ({
 vi.mock('./generator-execution.js', () => ({
 	executeGeneratorPlan: (...args: unknown[]) => forward(mocks.execute, args),
 }));
-vi.mock('./catalogue-identity.js', () => ({
+vi.mock('./catalogue-identity.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./catalogue-identity.js')>()),
 	readPgCatalogueIdentity: (...args: unknown[]) =>
 		forward(mocks.identity, args),
 }));
-vi.mock('./chain-reader.js', () => ({
+vi.mock('./chain-reader.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./chain-reader.js')>()),
 	pgLedgerEventTable: () => '"ledger"."dbsp_ledger_event"',
 	readPgLedgerAddressChain: (...args: unknown[]) => forward(mocks.chain, args),
 }));
@@ -924,11 +926,10 @@ describe('migratePgInternal refusal boundary', () => {
 				executeRaw: async (sql: string) => {
 					if (sql.includes("current_setting('search_path')"))
 						return [{ search_path: 'public' }];
-					if (sql.includes('SELECT pg_catalog.to_regclass'))
-						return [{ exists: true }];
-					if (sql.includes('FROM pg_catalog.pg_constraint c'))
+					if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 						return [
 							{
+								place: '0',
 								name: 'positive',
 								expression: 'CHECK ((score > 0))',
 								validated: true,
@@ -996,11 +997,10 @@ describe('migratePgInternal refusal boundary', () => {
 				executeRaw: async (sql: string) => {
 					if (sql.includes("current_setting('search_path')"))
 						return [{ search_path: 'public' }];
-					if (sql.includes('SELECT pg_catalog.to_regclass'))
-						return [{ exists: true }];
-					if (sql.includes('FROM pg_catalog.pg_constraint c'))
+					if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 						return [
 							{
+								place: '0',
 								name: 'positive',
 								expression: 'CHECK ((score > 0))',
 								validated: true,
@@ -1094,11 +1094,10 @@ describe('migratePgInternal refusal boundary', () => {
 				executeRaw: async (sql: string) => {
 					if (sql.includes("current_setting('search_path')"))
 						return [{ search_path: 'public' }];
-					if (sql.includes('SELECT pg_catalog.to_regclass'))
-						return [{ exists: true }];
-					if (sql.includes('FROM pg_catalog.pg_constraint c'))
+					if (sql.includes('JOIN pg_catalog.pg_constraint c'))
 						return [
 							{
+								place: '0',
 								name: 'positive',
 								expression: 'CHECK ((score > 0))',
 								validated: true,

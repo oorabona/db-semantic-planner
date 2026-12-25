@@ -122,6 +122,7 @@ export async function createStreamingStandbyTopology(): Promise<StreamingStandby
 		network = await new Network().start();
 		starting = 'primary';
 		primary = await new GenericContainer(image)
+			.withLabels({ autoclean: 'true' })
 			.withEnvironment({
 				POSTGRES_DB: POSTGRES_DATABASE,
 				POSTGRES_USER,
@@ -159,6 +160,7 @@ export async function createStreamingStandbyTopology(): Promise<StreamingStandby
 
 		starting = 'standby';
 		standby = await new GenericContainer(image)
+			.withLabels({ autoclean: 'true' })
 			.withEnvironment({ PGDATA: '/var/lib/postgresql/data' })
 			// This script replaces the image entrypoint, so run it as the image's
 			// unprivileged database user. pg_basebackup and mkdir therefore create

@@ -1,3 +1,5 @@
+import type { AllNames, BareNames, RangeMap, Reads } from './column-names.js';
+import type { CheckedCondition } from './query-builder-types.js';
 /**
  * @module mutation-builders
  * Mutation builders for insert, update, and delete operations.
@@ -230,6 +232,16 @@ function coerceMutationValues<T extends object>(
 	}
 	return output as T;
 }
+
+type CheckedMutationCondition<
+	TRow,
+	TTable extends string,
+	TDb,
+> = CheckedCondition<
+	BareNames<TRow> | TTable,
+	RangeMap<TTable, TRow>,
+	AllNames<TDb>
+>;
 
 function toWhereIntent(condition: MutationWhereCondition): WhereIntent {
 	if (isPredicateRef(condition)) return predicateWhereIntent(condition);
@@ -1878,6 +1890,8 @@ export class UpdateBuilder<
 	TRow = unknown,
 	TResult = void,
 	TInputRow = TRow,
+	TTable extends string = string,
+	TDb = unknown,
 > extends MutationBuilderBase<TResult, UpdateIntent | BatchUpdateIntent> {
 	private readonly setData: Record<string, unknown>;
 	private readonly whereIntent: WhereIntent | undefined;
@@ -1919,7 +1933,7 @@ export class UpdateBuilder<
 	 */
 	set<TInput extends Updateable<TInputRow>>(
 		data: ExactMutationPayload<TInput, Updateable<TInputRow>>,
-	): UpdateBuilder<TRow, TResult, TInputRow> {
+	): UpdateBuilder<TRow, TResult, TInputRow, TTable, TDb> {
 		assertMutationObjectPayload('update', data);
 		assertMutationPayloadColumns(
 			'update',
@@ -1928,7 +1942,7 @@ export class UpdateBuilder<
 			Object.keys(data),
 		);
 		return this.keepingDuplicateMatchCheck(
-			new UpdateBuilder<TRow, TResult, TInputRow>({
+			new UpdateBuilder<TRow, TResult, TInputRow, TTable, TDb>({
 				...this.baseOpts,
 				set: coerceMutationValues(
 					Object.defineProperties(
@@ -1953,13 +1967,16 @@ export class UpdateBuilder<
 	 * Add a WHERE condition. Successive calls are combined with AND.
 	 */
 	where(
-		condition: MutationWhereCondition,
-	): UpdateBuilder<TRow, TResult, TInputRow> {
+		condition: CheckedMutationCondition<TRow, TTable, TDb>,
+	): UpdateBuilder<TRow, TResult, TInputRow, TTable, TDb> {
 		return this.keepingDuplicateMatchCheck(
-			new UpdateBuilder<TRow, TResult, TInputRow>({
+			new UpdateBuilder<TRow, TResult, TInputRow, TTable, TDb>({
 				...this.baseOpts,
 				set: this.setData,
-				where: andWhere(this.whereIntent, toWhereIntent(condition)),
+				where: andWhere(
+					this.whereIntent,
+					toWhereIntent(condition as MutationWhereCondition),
+				),
 				allowAll: this.allowAllFlag,
 				returning: this.returningColumns,
 				batchMatchColumns: this.batchMatchColumns,
@@ -1983,9 +2000,21 @@ export class UpdateBuilder<
 	 */
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
-	): UpdateBuilder<TRow, MutationReturningRow<TRow, K>[], TInputRow> {
+	): UpdateBuilder<
+		TRow,
+		MutationReturningRow<TRow, K>[],
+		TInputRow,
+		TTable,
+		TDb
+	> {
 		return this.keepingDuplicateMatchCheck(
-			new UpdateBuilder<TRow, MutationReturningRow<TRow, K>[], TInputRow>({
+			new UpdateBuilder<
+				TRow,
+				MutationReturningRow<TRow, K>[],
+				TInputRow,
+				TTable,
+				TDb
+			>({
 				...this.baseOpts,
 				set: this.setData,
 				where: this.whereIntent,
@@ -2029,7 +2058,7 @@ export class UpdateBuilder<
 		matchColumn: MutationKey<TRow> | MutationKey<TRow>[],
 		data: readonly ExactMutationPayload<TInput, BatchUpdateable<TInputRow>>[],
 		options?: { readonly duplicateMatchCheck?: boolean },
-	): UpdateBuilder<TRow, TResult, TInputRow> {
+	): UpdateBuilder<TRow, TResult, TInputRow, TTable, TDb> {
 		const matchColumns = Array.isArray(matchColumn)
 			? matchColumn
 			: [matchColumn];
@@ -2047,7 +2076,7 @@ export class UpdateBuilder<
 			requiredKeys: matchColumns,
 		});
 		assertMutationPayloadColumns('update', this.model, this.table, columns);
-		const next = new UpdateBuilder<TRow, TResult, TInputRow>({
+		const next = new UpdateBuilder<TRow, TResult, TInputRow, TTable, TDb>({
 			...this.baseOpts,
 			set: this.setData,
 			where: this.whereIntent,
@@ -2062,8 +2091,8 @@ export class UpdateBuilder<
 
 	/** Carry this builder's batchSet() option to a copy of it. */
 	private keepingDuplicateMatchCheck<TNextResult>(
-		next: UpdateBuilder<TRow, TNextResult, TInputRow>,
-	): UpdateBuilder<TRow, TNextResult, TInputRow> {
+		next: UpdateBuilder<TRow, TNextResult, TInputRow, TTable, TDb>,
+	): UpdateBuilder<TRow, TNextResult, TInputRow, TTable, TDb> {
 		next.batchDuplicateMatchCheck = this.batchDuplicateMatchCheck;
 		return next;
 	}
@@ -2152,6 +2181,8 @@ export class UpdateBuilder<
 export class DeleteBuilder<
 	TRow = unknown,
 	TResult = void,
+	TTable extends string = string,
+	TDb = unknown,
 > extends MutationBuilderBase<TResult, DeleteIntent> {
 	private readonly whereIntent: WhereIntent | undefined;
 	private readonly allowAllFlag: boolean;
@@ -2173,10 +2204,15 @@ export class DeleteBuilder<
 	/**
 	 * Add a WHERE condition. Successive calls are combined with AND.
 	 */
-	where(condition: MutationWhereCondition): DeleteBuilder<TRow, TResult> {
-		return new DeleteBuilder<TRow, TResult>({
+	where(
+		condition: CheckedMutationCondition<TRow, TTable, TDb>,
+	): DeleteBuilder<TRow, TResult, TTable, TDb> {
+		return new DeleteBuilder<TRow, TResult, TTable, TDb>({
 			...this.baseOpts,
-			where: andWhere(this.whereIntent, toWhereIntent(condition)),
+			where: andWhere(
+				this.whereIntent,
+				toWhereIntent(condition as MutationWhereCondition),
+			),
 			allowAll: this.allowAllFlag,
 			returning: this.returningColumns,
 		});
@@ -2196,8 +2232,13 @@ export class DeleteBuilder<
 	 */
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
-	): DeleteBuilder<TRow, MutationReturningRow<TRow, K>[]> {
-		return new DeleteBuilder<TRow, MutationReturningRow<TRow, K>[]>({
+	): DeleteBuilder<TRow, MutationReturningRow<TRow, K>[], TTable, TDb> {
+		return new DeleteBuilder<
+			TRow,
+			MutationReturningRow<TRow, K>[],
+			TTable,
+			TDb
+		>({
 			...this.baseOpts,
 			where: this.whereIntent,
 			allowAll: this.allowAllFlag,
@@ -2278,6 +2319,8 @@ export class UpsertBuilder<
 	TResult = void,
 	TSources extends string = never,
 	TInputRow = TRow,
+	TNames extends string = any,
+	TDb = any,
 > extends MutationBuilderBase<TResult, UpsertIntent | UpsertSelectIntent> {
 	private readonly valuesData: readonly Record<string, unknown>[];
 	private readonly valuesGiven: boolean;
@@ -2345,7 +2388,7 @@ export class UpsertBuilder<
 	from(
 		batch: BatchValuesRef,
 		options?: BatchSourceOptions,
-	): UpsertBuilder<TRow, TResult, TSources, TInputRow>;
+	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>;
 	/**
 	 * Read the rows of a CTE of the `withCte` chain whose `query()` scope
 	 * created this builder (#1212); `columns` is required and is resolved as
@@ -2354,12 +2397,12 @@ export class UpsertBuilder<
 	from(
 		cte: TSources,
 		options: CteSourceOptions,
-	): UpsertBuilder<TRow, TResult, TSources, TInputRow>;
+	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>;
 	from(
 		batch: BatchValuesRef | string,
 		options?: BatchSourceOptions,
-	): UpsertBuilder<TRow, TResult, TSources, TInputRow> {
-		return new UpsertBuilder<TRow, TResult, TSources, TInputRow>({
+	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb> {
+		return new UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>({
 			...this.baseOpts,
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
@@ -2384,8 +2427,8 @@ export class UpsertBuilder<
 			| WhereIntent
 			| PredicateRef
 			| WhereFilter<Record<string, unknown>>,
-	): UpsertBuilder<TRow, TResult, TSources, TInputRow> {
-		return new UpsertBuilder<TRow, TResult, TSources, TInputRow>({
+	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb> {
+		return new UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>({
 			...this.baseOpts,
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
@@ -2406,10 +2449,10 @@ export class UpsertBuilder<
 			(TInput extends readonly Insertable<TInputRow>[]
 				? ExactMutationRows<TInput, Insertable<TInputRow>>
 				: ExactMutationPayload<TInput, Insertable<TInputRow>>),
-	): UpsertBuilder<TRow, TResult, TSources, TInputRow>;
+	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>;
 	values(
 		data: Insertable<TInputRow> | readonly Insertable<TInputRow>[],
-	): UpsertBuilder<TRow, TResult, TSources, TInputRow> {
+	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb> {
 		if (this.batchSource !== undefined)
 			throw new InvalidOperationError(
 				'upsert',
@@ -2421,7 +2464,7 @@ export class UpsertBuilder<
 			valueArray,
 		);
 		assertMutationPayloadColumns('upsert', this.model, this.table, columns);
-		return new UpsertBuilder<TRow, TResult, TSources, TInputRow>({
+		return new UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>({
 			...this.baseOpts,
 			values: prepareRows(valueArray, 'upsert', rowKeys),
 			onConflict: this.conflictTarget,
@@ -2436,8 +2479,8 @@ export class UpsertBuilder<
 	 */
 	onConflict(
 		columns: readonly MutationKey<TRow>[],
-	): UpsertBuilder<TRow, TResult, TSources, TInputRow> {
-		return new UpsertBuilder<TRow, TResult, TSources, TInputRow>({
+	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb> {
+		return new UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: { columns: columns as readonly string[] },
@@ -2454,8 +2497,8 @@ export class UpsertBuilder<
 	 */
 	onConflictConstraint(
 		constraintName: string,
-	): UpsertBuilder<TRow, TResult, TSources, TInputRow> {
-		return new UpsertBuilder<TRow, TResult, TSources, TInputRow>({
+	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb> {
+		return new UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: { constraint: constraintName },
@@ -2473,8 +2516,8 @@ export class UpsertBuilder<
 	 */
 	doUpdate<TInput extends Updateable<TInputRow>>(
 		set?: ExactMutationPayload<TInput, Updateable<TInputRow>>,
-		where?: MutationWhereCondition,
-	): UpsertBuilder<TRow, TResult, TSources, TInputRow> {
+		where?: MutationWhereCondition & Reads<TNames, unknown, AllNames<TDb>>,
+	): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb> {
 		if (set !== undefined) {
 			assertMutationObjectPayload('upsert', set);
 			if (Object.keys(set).length === 0)
@@ -2494,9 +2537,9 @@ export class UpsertBuilder<
 			...(set !== undefined && {
 				set: coerceMutationValues(set as Record<string, unknown>, 'upsert'),
 			}),
-			...(where && { where: toWhereIntent(where) }),
+			...(where && { where: toWhereIntent(where as MutationWhereCondition) }),
 		};
-		return new UpsertBuilder<TRow, TResult, TSources, TInputRow>({
+		return new UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: this.conflictTarget,
@@ -2508,8 +2551,8 @@ export class UpsertBuilder<
 	/**
 	 * On conflict, do nothing (skip the insert).
 	 */
-	doNothing(): UpsertBuilder<TRow, TResult, TSources, TInputRow> {
-		return new UpsertBuilder<TRow, TResult, TSources, TInputRow>({
+	doNothing(): UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb> {
+		return new UpsertBuilder<TRow, TResult, TSources, TInputRow, TNames, TDb>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: this.conflictTarget,
@@ -2525,7 +2568,14 @@ export class UpsertBuilder<
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
 		options?: { readonly matchInput?: false },
-	): UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources, TInputRow>;
+	): UpsertBuilder<
+		TRow,
+		MutationReturningRow<TRow, K>[],
+		TSources,
+		TInputRow,
+		TNames,
+		TDb
+	>;
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
 		options: { readonly matchInput?: boolean } | undefined,
@@ -2533,23 +2583,37 @@ export class UpsertBuilder<
 		TRow,
 		(MutationReturningRow<TRow, K> | null)[],
 		TSources,
-		TInputRow
+		TInputRow,
+		TNames,
+		TDb
 	>;
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
 		options?: { readonly matchInput?: boolean },
 	):
-		| UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources, TInputRow>
+		| UpsertBuilder<
+				TRow,
+				MutationReturningRow<TRow, K>[],
+				TSources,
+				TInputRow,
+				TNames,
+				TDb
+		  >
 		| UpsertBuilder<
 				TRow,
 				(MutationReturningRow<TRow, K> | null)[],
 				TSources,
-				TInputRow
+				TInputRow,
+				TNames,
+				TDb
 		  > {
 		return new UpsertBuilder<
 			TRow,
 			(MutationReturningRow<TRow, K> | null)[],
-			TSources
+			TSources,
+			TInputRow,
+			TNames,
+			TDb
 		>({
 			...this.baseOpts,
 			...this.sourceState,

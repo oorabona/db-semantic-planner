@@ -1,4 +1,8 @@
 import type { DbCasing } from '@dbsp/types';
+import {
+	escapeDiagnosticText,
+	unknownColumnMessage,
+} from '@dbsp/types/internal';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 
 const sqlIdentifierBrand: unique symbol = Symbol('SqlIdentifier');
@@ -42,11 +46,16 @@ export function declaredColumn(
 	logicalColumn: string,
 ): SqlIdentifier {
 	const physical = resolver.column(logicalTable, logicalColumn);
-	if (physical === undefined)
-		throw new MissingColumnError(
-			`Declared column '${logicalTable}.${logicalColumn}' is absent from the physical model.`,
-		);
-	return identifier(physical);
+	if (physical !== undefined) return identifier(physical);
+	throw new MissingColumnError(
+		resolver.table(logicalTable) !== undefined
+			? unknownColumnMessage(
+					{ kind: 'table', name: logicalTable },
+					logicalColumn,
+				)
+			: // An unknown table is an unknown qualifier: calling it a table would mislead.
+				`Declared column '${escapeDiagnosticText(logicalTable)}.${escapeDiagnosticText(logicalColumn)}' is absent from the physical model.`,
+	);
 }
 
 /** Resolve a declared logical constraint address through the physical inventory. */

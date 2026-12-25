@@ -7,7 +7,21 @@
  * sends nothing.
  */
 
-import { createOrm, eq, every, exprRef, param, ref, schema } from '@dbsp/core';
+import {
+	createHookManager,
+	createOrm,
+	eq,
+	every,
+	exprRef,
+	gte,
+	inSubquery,
+	lt,
+	param,
+	ref,
+	schema,
+	subquery,
+} from '@dbsp/core';
+import type { WhereIntent } from '@dbsp/types';
 import type pg from 'pg';
 import { Pool } from 'pg';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -716,6 +730,312 @@ const CASES: readonly Case[] = [
 		refused:
 			"NQL compilation failed: HAVING cannot reference SELECT alias 'name'. PostgreSQL does not allow SELECT aliases in HAVING; repeat the aggregate expression or filter the result in an outer query.",
 	},
+	// #1874: in a quantifier with an alias, a name without it belongs to the row
+	// the quantifier starts from, on both sides of a condition.
+	{
+		label: 'S1 bare left',
+		nql: "departments | where some(teams as t, name = 'd1') | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND departments.name = $1)',
+		params: ['d1'],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S2 bare left and alias',
+		nql: 'departments | where some(teams as t, t.id = 200 and id = 100) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = $1 AND departments.id = $2)',
+		params: [200, 100],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S3 bare left, column right',
+		nql: 'departments | where some(teams as t, name < t.name) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND departments.name < teams_exists_0.name)',
+		params: [],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S4 bare left under none',
+		nql: "departments | where none(teams as t, name = 'd1') | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND departments.name = $1))',
+		params: ['d1'],
+		rows: [{ id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S5 bare left, inner level',
+		nql: "departments | where some(teams, some(members as m, name = 't1' and m.name = 'x')) | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND teams_exists_0.name = $1 AND members_exists_1.name = $2))',
+		params: ['t1', 'x'],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S6 bare right, inner level',
+		nql: 'departments | where some(teams, some(members as m, m.team_id > department_id)) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND members_exists_1.team_id > teams_exists_0.department_id))',
+		params: [],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S7 alias of the outer quantifier',
+		nql: "departments | where some(teams as t, some(members as m, t.name = 't2')) | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND teams_exists_0.name = $1))',
+		params: ['t2'],
+		rows: [{ id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S8 bare path',
+		nql: "teams | where some(members as m, department.name = 'd1') | select id",
+		sql: 'SELECT teams.id FROM nql_nested_quantifiers_e2e.teams WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_1 WHERE teams.department_id = departments_exists_1.id AND departments_exists_1.name = $1))',
+		params: ['d1'],
+		rows: [{ id: 200 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S9 list with a column',
+		nql: 'departments | where some(teams as t, id in (t.department_id, 7)) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND (departments.id = ANY ($1) OR departments.id = teams_exists_0.department_id))',
+		params: [[7]],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S10 bare left, DELETE',
+		nql: "delete from members where some(team as t, name = 'x') | select id",
+		sql: 'DELETE FROM nql_nested_quantifiers_e2e.members WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE members.team_id = teams_exists_0.id AND members.name = $1) RETURNING members.id AS id',
+		params: ['x'],
+		rows: [{ id: 300 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[301] logs[10,11]',
+	},
+	{
+		label: 'S11 bare left, binding',
+		nql: 'posts | select id, writer_id | bind p\np | where some(author as a, id = 10) | select id',
+		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND p.id = $1)',
+		params: [10],
+		rows: [{ id: 10 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S12 bare left under every',
+		nql: "departments | where every(teams as t, name = 'd1') | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND (NOT (departments.name = $1) OR NOT (departments.name IS DISTINCT FROM NULL))))',
+		params: ['d1'],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S13 outer alias with the name of the inner table, DELETE',
+		nql: 'delete from logs where id in (departments | where some(teams as members, some(members as m, members.id = m.id)) | select id) | select id',
+		sql: 'DELETE FROM nql_nested_quantifiers_e2e.logs WHERE logs.id = ANY (SELECT departments_subq_0.id FROM nql_nested_quantifiers_e2e.departments AS departments_subq_0 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_1 WHERE departments_subq_0.id = teams_exists_1.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_2 WHERE teams_exists_1.id = members_exists_2.team_id AND teams_exists_1.id = members_exists_2.id))) RETURNING logs.id AS id',
+		params: [],
+		rows: [],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S14 outer alias in a body without one',
+		nql: "departments | where some(teams as t, some(members, t.name = 't2' and name = 'y')) | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND teams_exists_0.name = $1 AND members_exists_1.name = $2))',
+		params: ['t2', 'y'],
+		rows: [{ id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'S15 bare left, column the binding does not project',
+		nql: 'posts | select writer_id | bind p\np | where some(author as a, id = 10) | select writer_id',
+		refused:
+			"NQL compilation failed: Column 'id' is not projected by NQL binding 'p'. Available columns: writer_id",
+	},
+	// A name says its row by an alias or by the name of a table or a binding.
+	{
+		label: 'N1 name of the starting table',
+		nql: "departments | where some(teams as t, departments.name = 'd1') | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND departments.name = $1)',
+		params: ['d1'],
+		rows: [{ id: 100 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N2 name of the starting table, right',
+		nql: 'departments | where some(teams as t, t.department.name = departments.name) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name = departments.name))',
+		params: [],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N3 name of a table two levels out, whose nearest row has an alias',
+		nql: "users | where some(written as w, some(editor as e, users.name = 'u2')) | select id",
+		sql: 'SELECT users.id FROM nql_nested_quantifiers_e2e.users WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_0 WHERE users.id = posts_exists_0.writer_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_1 WHERE posts_exists_0.editor_id = users_exists_1.id AND users.name = $1))',
+		params: ['u2'],
+		rows: [{ id: 2 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N4 path from an alias',
+		nql: "members | where some(team as t, t.department.name = 'd2') | select id",
+		sql: 'SELECT members.id FROM nql_nested_quantifiers_e2e.members WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE members.team_id = teams_exists_0.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name = $1))',
+		params: ['d2'],
+		rows: [{ id: 301 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N5 path from an alias, name on the right',
+		nql: 'departments | where some(teams as t, t.department.name = name) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name = departments.name))',
+		params: [],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N6 outer alias on the right, inner quantifier without one',
+		nql: 'departments | where some(teams as t, some(members, name > t.name)) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND members_exists_1.name > teams_exists_0.name))',
+		params: [],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N7 outer alias on the right, inner alias',
+		nql: "departments | where some(teams as t, some(members as m, m.name > t.name and t.name = 't2')) | select id",
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.members AS members_exists_1 WHERE teams_exists_0.id = members_exists_1.team_id AND members_exists_1.name > teams_exists_0.name AND teams_exists_0.name = $1))',
+		params: ['t2'],
+		rows: [{ id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N8 name of a binding',
+		nql: 'posts | select id, writer_id | bind p\np | where some(author as a, p.id = 10) | select id',
+		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND p.id = $1)',
+		params: [10],
+		rows: [{ id: 10 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N9 name of a binding, right',
+		nql: 'posts | select id, writer_id | bind p\np | where some(author as a, a.writer_id < p.writer_id) | select id',
+		sql: 'WITH p AS (SELECT posts.id, posts.writer_id FROM nql_nested_quantifiers_e2e.posts) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.users AS users_exists_0 WHERE p.writer_id = users_exists_0.id AND users_exists_0.writer_id < p.writer_id)',
+		params: [],
+		rows: [{ id: 10 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N10 name of the written table, DELETE',
+		nql: "delete from members where some(team as t, members.name = 'x') | select id",
+		sql: 'DELETE FROM nql_nested_quantifiers_e2e.members WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE members.team_id = teams_exists_0.id AND members.name = $1) RETURNING members.id AS id',
+		params: ['x'],
+		rows: [{ id: 300 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[301] logs[10,11]',
+	},
+	{
+		label: 'N11 path of an alias beside a column of the same alias',
+		nql: 'departments | where some(teams as t, t.department.name < t.name) | select id',
+		sql: 'SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name < teams_exists_0.name))',
+		params: [],
+		rows: [{ id: 100 }, { id: 101 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N12 in a subquery, name of the table of the query around it',
+		nql: 'posts | where writer_id in (users | where some(edited as e, e.title = posts.title) | select id) | select id',
+		sql: 'SELECT posts.id FROM nql_nested_quantifiers_e2e.posts WHERE posts.writer_id = ANY (SELECT users_subq_0.id FROM nql_nested_quantifiers_e2e.users AS users_subq_0 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.posts AS posts_exists_1 WHERE users_subq_0.id = posts_exists_1.editor_id AND posts_exists_1.title = posts.title))',
+		params: [],
+		rows: [{ id: 11 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label:
+			'N13 a relation of the related row before the starting table of that name',
+		nql: "teams | where some(department, teams.name = 't1') | select id",
+		sql: 'SELECT teams.id FROM nql_nested_quantifiers_e2e.teams WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_0 WHERE teams.department_id = departments_exists_0.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_1 WHERE departments_exists_0.id = teams_exists_1.department_id AND teams_exists_1.name = $1))',
+		params: ['t1'],
+		rows: [{ id: 200 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'N14 name of a table whose two rows have an alias',
+		nql: "posts | where some(author as a, some(edited as e, some(editor as b, users.name = 'u3'))) | select id",
+		refused:
+			"NQL compilation failed: 'users.name' can be read from 2 rows of 'users', and each of them has an alias. Write the one you mean: 'b.name' or 'a.name'.",
+	},
+	// #1886: a select alias of the query is not visible in a quantifier's body.
+	{
+		label: 'H1 select alias',
+		nql: "departments | group by id | where some(teams, name = 't1') | select id, count(*) as name",
+		sql: 'SELECT departments.id, count(*) AS name FROM nql_nested_quantifiers_e2e.departments GROUP BY departments.id HAVING EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.name = $1)',
+		params: ['t1'],
+		rows: [{ id: 100, name: 1n }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'H2 aggregate in a body',
+		nql: 'departments | group by id | where some(teams, count(*) > 1) | select id',
+		refused:
+			'NQL compilation failed: count() is an aggregate, and the condition of a relation quantifier tests one related row at a time. Compare a column of that row instead.',
+	},
+	// #1887: a path in a body starts from the reached row, not from the binding.
+	{
+		label: 'P1 path in a body over a binding',
+		nql: "members | select id, team_id | bind m\nm | where some(team, department.name = 'd1') | select id",
+		sql: 'WITH m AS (SELECT members.id, members.team_id FROM nql_nested_quantifiers_e2e.members) SELECT m.id FROM m WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE m.team_id = teams_exists_0.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_1 WHERE teams_exists_0.department_id = departments_exists_1.id AND departments_exists_1.name = $1))',
+		params: ['d1'],
+		rows: [{ id: 300 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[300,301] logs[10,11]',
+	},
+	{
+		label: 'P2 the same, DELETE',
+		nql: "members | select id, team_id | bind m\ndelete from members where id in (m | where some(team, department.name = 'd1') | select id) | select id",
+		sql: 'WITH m AS (SELECT members.id, members.team_id FROM nql_nested_quantifiers_e2e.members) DELETE FROM nql_nested_quantifiers_e2e.members WHERE members.id = ANY (SELECT m_subq_0.id FROM m AS m_subq_0 WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_1 WHERE m_subq_0.team_id = teams_exists_1.id AND EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.departments AS departments_exists_2 WHERE teams_exists_1.department_id = departments_exists_2.id AND departments_exists_2.name = $1))) RETURNING members.id AS id',
+		params: ['d1'],
+		rows: [{ id: 300 }],
+		after:
+			'posts[10:a,11:b] departments[100:d1,101:d2] members[301] logs[10,11]',
+	},
+	{
+		label: 'P3 path from the binding',
+		nql: "members | select id, team_id | bind m\nm | where team.name = 't1' | select id",
+		refused:
+			"NQL compilation failed: Query 'm' reads from an NQL binding and cannot reference relation path 'team.name'. Relation paths require a physical model table, not a CTE binding.",
+	},
+	{
+		label: 'P4 path from the binding, in an aliased body',
+		nql: "members | select id, team_id | bind m\nm | where some(team as t, team.name = 't1') | select id",
+		refused:
+			"NQL compilation failed: Query 'm' reads from an NQL binding and cannot reference relation path 'team.name'. Relation paths require a physical model table, not a CTE binding.",
+	},
 ];
 
 const LEAD_SCHEMA = 'nql_nested_quantifiers_lead_e2e';
@@ -724,7 +1044,9 @@ const LEAD_SCHEMA = 'nql_nested_quantifiers_lead_e2e';
 afterAll(async () => {
 	try {
 		const pool = await getTestPool();
-		await pool.query(`DROP SCHEMA IF EXISTS ${SCHEMA}, ${LEAD_SCHEMA} CASCADE`);
+		await pool.query(
+			`DROP SCHEMA IF EXISTS ${SCHEMA}, ${LEAD_SCHEMA}, ${PERIOD} CASCADE`,
+		);
 	} finally {
 		await closeTestDb();
 	}
@@ -1168,5 +1490,326 @@ describe('every() and a condition that is NULL (#1875)', () => {
 			`SELECT teams.id FROM ${SCHEMA}.teams WHERE NOT (EXISTS (SELECT 1 FROM ${SCHEMA}.members AS members_exists_0 WHERE teams.id = members_exists_0.team_id AND (NOT (members_exists_0.name = $1) OR NOT (members_exists_0.name IS DISTINCT FROM NULL))))`,
 		);
 		expect(byId(await query.all())).toEqual([{ id: 202 }, { id: 203 }]);
+	});
+});
+
+// A period is one value: through a relation, one related row holds both of its
+// bounds (#2011). The relation is named apart from its table, `purchases`. Ada has orders on 2023-12-30 and 2024-04-02, none in the
+// first quarter of 2024; Bob has one on 2024-02-01; Cy has none.
+const PERIOD = 'nql_period_one_row_e2e';
+const periodDefinition = schema({
+	departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+	employees: {
+		id: { type: 'integer', primaryKey: true },
+		name: 'text',
+		department_id: ref('departments', { as: 'department', inverse: 'staff' }),
+	},
+	orders: {
+		id: { type: 'integer', primaryKey: true },
+		employee_id: ref('employees', { as: 'employee', inverse: 'purchases' }),
+		placed_at: 'timestamp',
+	},
+});
+const PERIOD_SETUP = `
+	DROP SCHEMA IF EXISTS ${PERIOD} CASCADE;
+	CREATE SCHEMA ${PERIOD};
+	CREATE TABLE ${PERIOD}.departments (id integer PRIMARY KEY, name text);
+	CREATE TABLE ${PERIOD}.employees (
+		id integer PRIMARY KEY,
+		name text,
+		department_id integer REFERENCES ${PERIOD}.departments (id)
+	);
+	CREATE TABLE ${PERIOD}.orders (
+		id integer PRIMARY KEY,
+		employee_id integer REFERENCES ${PERIOD}.employees (id),
+		placed_at timestamptz
+	);
+	INSERT INTO ${PERIOD}.departments VALUES (1, 'd1'), (2, 'd2');
+	INSERT INTO ${PERIOD}.employees VALUES (1, 'Ada', 1), (2, 'Bob', 2), (3, 'Cy', 1);
+	INSERT INTO ${PERIOD}.orders VALUES
+		(10, 1, '2023-12-30 12:00+00'),
+		(11, 1, '2024-04-02 12:00+00'),
+		(12, 2, '2024-02-01 12:00+00');
+`;
+const inQuarter = (alias: string) =>
+	`${alias}.placed_at >= $1 AND ${alias}.placed_at < $2`;
+
+describe('a period through a relation tests one related row (#2011)', () => {
+	beforeEach(async () => {
+		await (await getTestPool()).query(PERIOD_SETUP);
+	});
+
+	it.each([
+		{
+			label: 'a period',
+			nql: "employees | where purchases.placed_at in '2024-Q1' | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')})`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+		{
+			label: 'not in a period',
+			nql: "employees | where purchases.placed_at not in '2024-Q1' | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE NOT (EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')}))`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 1 }, { id: 3 }],
+		},
+		{
+			label: 'a list of periods',
+			nql: "employees | where purchases.placed_at in ('2024-Q1', '2024-Q3') | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')}) OR EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees.id = orders_exists_1.employee_id AND orders_exists_1.placed_at >= $3 AND orders_exists_1.placed_at < $4)`,
+			params: ['2024-01-01', '2024-04-01', '2024-07-01', '2024-10-01'],
+			rows: [{ id: 2 }],
+		},
+		{
+			label: 'two comparisons joined by and, each on its own related row',
+			nql: "employees | where purchases.placed_at >= '2024-01-01' and purchases.placed_at < '2024-04-01' | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND orders_exists_0.placed_at >= $1) AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees.id = orders_exists_1.employee_id AND orders_exists_1.placed_at < $2)`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 1 }, { id: 2 }],
+		},
+		{
+			label: 'the same comparisons in a quantifier, on one related row',
+			nql: "employees | where some(purchases, placed_at >= '2024-01-01' and placed_at < '2024-04-01') | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')})`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+		{
+			label: 'a path of two relations',
+			nql: "departments | where staff.purchases.placed_at in '2024-Q1' | select id",
+			sql: `SELECT departments.id FROM ${PERIOD}.departments WHERE EXISTS (SELECT 1 FROM ${PERIOD}.employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees_exists_0.id = orders_exists_1.employee_id AND ${inQuarter('orders_exists_1')}))`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+		{
+			label: 'a path from the alias of a quantifier',
+			nql: "departments | where some(staff as s, s.purchases.placed_at in '2024-Q1') | select id",
+			sql: `SELECT departments.id FROM ${PERIOD}.departments WHERE EXISTS (SELECT 1 FROM ${PERIOD}.employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees_exists_0.id = orders_exists_1.employee_id AND ${inQuarter('orders_exists_1')}))`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+		{
+			label: 'a path from the alias of an enclosing quantifier',
+			nql: "departments | where some(staff as s, some(department as d, s.purchases.placed_at in '2024-Q1')) | select id",
+			sql: `SELECT departments.id FROM ${PERIOD}.departments WHERE EXISTS (SELECT 1 FROM ${PERIOD}.employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM ${PERIOD}.departments AS departments_exists_1 WHERE employees_exists_0.department_id = departments_exists_1.id AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_2 WHERE employees_exists_0.id = orders_exists_2.employee_id AND ${inQuarter('orders_exists_2')})))`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+	])('$label', async (c) => {
+		const { adapter, sent } = await watchedPool();
+		const db = createOrm({ schema: periodDefinition, adapter }).withSchema(
+			PERIOD,
+		);
+		const query = db.nql([c.nql] as unknown as TemplateStringsArray);
+		const dump = query.dump();
+		expect(dump.sql).toBe(c.sql);
+		expect(dump.params).toEqual(c.params);
+		expect(byId(await query.all())).toEqual(c.rows);
+		expect(sent).toEqual([['query', c.sql, c.params]]);
+	});
+
+	it.each([
+		{
+			label: 'structuredClone',
+			copy: <T>(value: T): T => structuredClone(value),
+		},
+		{
+			label: 'a JSON round trip',
+			copy: <T>(value: T): T => JSON.parse(JSON.stringify(value)),
+		},
+	])(
+		'keeps one related row through a hook that copies the read with $label',
+		async (c) => {
+			const { adapter, sent } = await watchedPool();
+			const observed: unknown[] = [];
+			const hooks = createHookManager()
+				// The copy moves the lower bound past Bob's order, so only a read of
+				// the copy finds no row.
+				.beforeQuery((ctx) => {
+					const intent = c.copy(ctx.intent);
+					const where = intent.where as Extract<WhereIntent, { kind: 'and' }>;
+					(where.conditions[0] as { value: unknown }).value = '2024-02-02';
+					return { ...ctx, intent };
+				})
+				.observeAfterQuery((ctx) => {
+					observed.push(ctx.intent.where);
+				});
+			const db = createOrm({
+				schema: periodDefinition,
+				adapter,
+				hooks,
+			}).withSchema(PERIOD);
+			const rows =
+				await db.nql`employees | where purchases.placed_at in '2024-Q1' | select id`.all();
+			const sql = `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')})`;
+			expect(byId(rows)).toEqual([]);
+			expect(sent).toEqual([['query', sql, ['2024-02-02', '2024-04-01']]]);
+			// The observer reads the copy, still one row.
+			expect(observed).toEqual([
+				{
+					kind: 'and',
+					oneRow: true,
+					conditions: [
+						{
+							kind: 'comparison',
+							field: 'purchases.placed_at',
+							operator: 'gte',
+							value: '2024-02-02',
+						},
+						{
+							kind: 'comparison',
+							field: 'purchases.placed_at',
+							operator: 'lt',
+							value: '2024-04-01',
+						},
+					],
+				},
+			]);
+		},
+	);
+
+	const oneRow = (...conditions: WhereIntent[]): WhereIntent => ({
+		kind: 'and',
+		oneRow: true,
+		conditions,
+	});
+
+	it('reads two columns of one related row in a oneRow condition written by hand', async () => {
+		const { adapter, sent } = await watchedPool();
+		const db = createOrm({ schema: periodDefinition, adapter }).withSchema(
+			PERIOD,
+		);
+		// Ada's order 10 is from 2023, her order 11 from 2024: no one order of hers is both.
+		const query = db
+			.select('employees')
+			.columns(['id'])
+			.where(
+				oneRow(
+					{
+						kind: 'comparison',
+						field: 'purchases.placed_at',
+						operator: 'gte',
+						value: '2024-01-01',
+					},
+					{
+						kind: 'comparison',
+						field: 'purchases.id',
+						operator: 'eq',
+						value: 10,
+					},
+				),
+			);
+		const sql = `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND orders_exists_0.placed_at >= $1 AND orders_exists_0.id = $2)`;
+		expect(query.dump().sql).toBe(sql);
+		expect(byId(await query.all())).toEqual([]);
+		expect(sent).toEqual([['query', sql, ['2024-01-01', 10]]]);
+	});
+
+	const placedFrom = {
+		kind: 'comparison',
+		field: 'purchases.placed_at',
+		operator: 'gte',
+		value: '2024-01-01',
+	} as const;
+
+	it('keeps a oneRow condition whole when a second where narrows a mutation', () => {
+		const db = createOrm({
+			schema: periodDefinition,
+			adapter: createPgAdapter(new Pool()),
+		}).withSchema(PERIOD);
+		const { sql, params } = db
+			.delete('employees')
+			.where(
+				oneRow(placedFrom, {
+					...placedFrom,
+					operator: 'lt',
+					value: '2024-04-01',
+				}),
+			)
+			.where({ kind: 'comparison', field: 'id', operator: 'eq', value: 1 })
+			.dump();
+		expect(sql).toBe(
+			`DELETE FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')}) AND employees.id = $3`,
+		);
+		expect(params).toEqual(['2024-01-01', '2024-04-01', 1]);
+	});
+
+	const REFUSED =
+		'A oneRow condition needs comparisons on columns named through the same relation path; write some(relation, condition) to test several conditions on one related row.';
+
+	it.each([
+		{
+			label: 'columns reached through different paths',
+			where: (): WhereIntent =>
+				oneRow(placedFrom, {
+					kind: 'comparison',
+					field: 'department.name',
+					operator: 'eq',
+					value: 'd1',
+				}),
+		},
+		{
+			label: 'the same relation from two rows',
+			where: (): WhereIntent =>
+				({
+					kind: 'relationFilter',
+					relation: ['department'],
+					mode: 'some',
+					alias: 'd',
+					where: {
+						kind: 'relationFilter',
+						relation: ['staff'],
+						mode: 'some',
+						alias: 's',
+						where: oneRow(
+							{ ...placedFrom, row: 0 },
+							{ ...placedFrom, operator: 'lt', value: '2024-04-01', row: 2 },
+						),
+					},
+				}) as WhereIntent,
+		},
+		{
+			label: 'a condition that is not a comparison',
+			where: (): WhereIntent =>
+				oneRow(placedFrom, {
+					kind: 'in',
+					field: 'purchases.id',
+					values: [10],
+				} as WhereIntent),
+		},
+		{
+			label: 'an IN sub-query the planner rewrites',
+			where: (): WhereIntent =>
+				oneRow(
+					placedFrom,
+					inSubquery('id', subquery('orders').select('employee_id')),
+				),
+		},
+		{
+			label: 'typed column references',
+			where: (db: { tables: Record<string, any> }): WhereIntent =>
+				oneRow(
+					gte(db.tables.employees.purchases.placed_at, '2024-01-01'),
+					lt(db.tables.employees.purchases.placed_at, '2024-04-01'),
+				),
+		},
+		{
+			label: 'no condition, under every',
+			where: (): WhereIntent => ({
+				kind: 'relationFilter',
+				relation: 'purchases',
+				mode: 'every',
+				where: oneRow(),
+			}),
+		},
+	])('refuses a oneRow condition with $label, and sends nothing', async (c) => {
+		const { adapter, sent } = await watchedPool();
+		const db = createOrm({ schema: periodDefinition, adapter }).withSchema(
+			PERIOD,
+		);
+		const query = db.select('employees').columns(['id']).where(c.where(db));
+		await expect(query.all()).rejects.toThrow(REFUSED);
+		expect(sent).toEqual([]);
 	});
 });

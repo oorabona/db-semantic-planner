@@ -94,6 +94,7 @@ export {
 	type DiffSummary,
 	ExpressionCanonicalizationUnavailableError,
 	type LiveForeignKeyFact,
+	PolicyRolesUndeclaredError,
 	type ReferencedKeyKind,
 	type ReferencedKeyRemovalConflict,
 	ReferencedKeyRemovalError,

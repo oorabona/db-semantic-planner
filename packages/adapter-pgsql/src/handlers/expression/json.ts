@@ -5,6 +5,7 @@
 
 import type { Node } from '@pgsql/types';
 import { assertDialectCapability } from '../../dialect-capabilities.js';
+import { markJsonDocument } from '../../json-array-cells.js';
 import { unwrapParamIntent } from '../../param-intent.js';
 import type {
 	CompilerState,
@@ -56,7 +57,7 @@ export const jsonExtractHandler: ExpressionHandler = {
 			};
 		}
 
-		return node;
+		return mode === 'text' ? node : markJsonDocument(node);
 	},
 };
 
@@ -112,7 +113,7 @@ export const jsonPathExtractHandler: ExpressionHandler = {
 		const right = compileValue(path, state);
 		const op = mode === 'text' ? '#>>' : '#>';
 
-		return {
+		const node: Node = {
 			A_Expr: {
 				kind: 'AEXPR_OP',
 				name: [{ String: { sval: op } }],
@@ -120,5 +121,6 @@ export const jsonPathExtractHandler: ExpressionHandler = {
 				rexpr: right,
 			},
 		};
+		return mode === 'text' ? node : markJsonDocument(node);
 	},
 };

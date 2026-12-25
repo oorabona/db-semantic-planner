@@ -44,6 +44,9 @@ const brandExports = [
 	'brandValue',
 ];
 const rootNames = [
+	// The items of a model that use the schema that was read (#2104).
+	'SchemaBinding',
+	'SchemaUse',
 	// An extension with its installation schema (#1681).
 	'ExtensionIR',
 	'ColumnReadFamily',
@@ -84,6 +87,8 @@ const rootNames = [
 	'ExplainReadOptions',
 	// The declared UNIQUE constraint over several columns (#1763).
 	'UniqueConstraintIR',
+	// The row a condition's field is read from (#1874).
+	'WhereFieldRow',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -102,6 +107,14 @@ const relationNameExports = [
 	'escapeDiagnosticText',
 	'findDeclaredRelation',
 	'listRelationNames',
+];
+// The refusal of a column name its source does not have (#1729).
+const unknownColumnExports = ['unknownColumnMessage'];
+// The tables a nested condition can name, for the readers of an intent (#1874).
+const predicateScopeExports = [
+	'namedRow',
+	'predicateFieldPath',
+	'predicateScopes',
 ];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
@@ -152,11 +165,20 @@ const cursorReadExports = [
 	'takeCursorCells',
 ];
 const internalNames = [
+	// What the database says of a default (#2104).
+	'ColumnDefaultFact',
+	'ColumnDefaultFacts',
 	'CursorCell',
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	'PredicateScope',
+	// What core asks the adapter to translate an introspected model (#1904).
+	'IntrospectedCheckConstraint',
+	'SchemaTranslationAnswers',
 	'TableCatalogIR',
+	'ColumnSource',
+	...unknownColumnExports,
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
 	...namingRuntime,
@@ -166,6 +188,7 @@ const internalNames = [
 	...joinIncludeExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
+	...predicateScopeExports,
 	...relationPathTypes,
 	...rootNames,
 	...names(before.internal.declarations).filter(
@@ -179,6 +202,7 @@ const movedRuntime = before.root.runtime.filter((name) =>
 	names(moved).includes(name),
 );
 const internalRuntime = [
+	...unknownColumnExports,
 	'convertDeclaredNumericReadValue',
 	...cursorReadExports,
 	...namingRuntime,
@@ -187,6 +211,7 @@ const internalRuntime = [
 	...joinIncludeExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
+	...predicateScopeExports,
 	...rootRuntime,
 	...before.internal.runtime.filter(
 		(name) => !before.root.runtime.includes(name) && !replaced.includes(name),

@@ -239,6 +239,26 @@ export function removalClosureDigest(
  * Classifies a fully enumerated cascade. Non-declarable dependent kinds refuse
  * before SQL; adopted-extension members are the sole parent-accounted carveout.
  */
+/** PostgreSQL's own description of a dependent object (`rule _RETURN on view s.v`), or its id. */
+async function describedObject(
+	executor: Queryable,
+	row: Readonly<Record<string, unknown>>,
+): Promise<string> {
+	const id = typeof row.object_id === 'string' ? row.object_id : '<unknown>';
+	if (
+		typeof row.class_id !== 'string' ||
+		typeof row.object_id !== 'string' ||
+		typeof row.object_subid !== 'string'
+	)
+		return id;
+	const described = await executor.query(
+		'SELECT pg_catalog.pg_describe_object($1::pg_catalog.oid, $2::pg_catalog.oid, $3::pg_catalog.int4) AS description',
+		[row.class_id, row.object_id, row.object_subid],
+	);
+	const description = described.rows[0]?.description;
+	return typeof description === 'string' ? description : id;
+}
+
 export function classifyRemovalEffectsClosure(input: {
 	readonly root: LedgerAddress;
 	readonly effects: readonly PgRemovalEffectAddress[];
@@ -555,7 +575,7 @@ export async function readPgRemovalEffectsClosure(input: {
 			if (unhandledClass)
 				return {
 					kind: 'undecidable',
-					reason: `undecidable: unhandled catalogue class ${unhandledClass} for ${typeof row.object_id === 'string' ? row.object_id : '<unknown>'}`,
+					reason: `undecidable: unhandled catalogue class ${unhandledClass} for ${await describedObject(input.executor, row)}`,
 				};
 			const effect = addressFromRow(observedRoot, oid, row);
 			if (!effect)
@@ -582,6 +602,86 @@ export async function readPgRemovalEffectsClosure(input: {
 			reason: error instanceof Error ? error.message : String(error),
 		};
 	}
+}
+
+/**
+ * Why a table cannot be removed because of its partitions. PostgreSQL removes
+ * the partitions of a table with it, so dbsp must manage the table, and must
+ * manage and remove each partition before it. `removals` holds the tables that
+ * the plan removes, in its order; a table that is not in it, or that comes after
+ * its parent, would go without a step of its own. The partitions of a partition
+ * need no other read: a removed partition is itself one of the `tables`.
+ * pg_partition_tree is not used, because it leaves out a partition whose
+ * concurrent detach did not finish, and that one still goes with its table.
+ */
+export async function readPgPartitionRemovalRefusal(input: {
+	readonly executor: Queryable;
+	readonly tables: readonly LedgerAddress[];
+	readonly removals: readonly LedgerAddress[];
+	readonly isManaged: (address: LedgerAddress) => Promise<boolean>;
+}): Promise<
+	| {
+			readonly address: LedgerAddress;
+			readonly detail: string;
+			readonly withheldAuthority: string;
+	  }
+	| undefined
+> {
+	if (input.tables.length === 0) return undefined;
+	const { rows } = await input.executor.query(
+		`SELECT removed.position::pg_catalog.int4 AS position, link.inhdetachpending AS detaching, partition_namespace.nspname::text AS partition_schema, partition.relname::text AS partition_name ` +
+			`FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS removed(schema, name, position) JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = removed.schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = removed.name AND relation.relkind = 'p' ` +
+			`JOIN pg_catalog.pg_inherits link ON link.inhparent = relation.oid JOIN pg_catalog.pg_class partition ON partition.oid = link.inhrelid JOIN pg_catalog.pg_namespace partition_namespace ON partition_namespace.oid = partition.relnamespace ORDER BY removed.position, 3, 4`,
+		[
+			input.tables.map(({ schema }) => schema),
+			input.tables.map(({ name }) => name),
+		],
+	);
+	const position = new Map<string, number>();
+	for (const [index, { schema, name }] of input.removals.entries()) {
+		const key = qualifiedName(schema, name);
+		if (!position.has(key)) position.set(key, index);
+	}
+	const managedParents = new Set<string>();
+	for (const row of rows) {
+		const address = input.tables[Number(row.position) - 1]!;
+		const table = qualifiedName(address.schema, address.name);
+		if (!managedParents.has(table)) {
+			if (!(await input.isManaged(address)))
+				return {
+					address,
+					detail: `table ${table} cannot be removed: dbsp does not manage it`,
+					withheldAuthority: 'destructive ownership authority',
+				};
+			managedParents.add(table);
+		}
+		const partition = qualifiedName(row.partition_schema, row.partition_name);
+		const index = position.get(partition);
+		let reason: string;
+		let otherwise = '';
+		if (index === undefined) {
+			reason = 'this plan does not remove';
+			if (row.partition_schema === address.schema)
+				otherwise = '; otherwise remove it from the schema too';
+		} else if (!(await input.isManaged(input.removals[index]!))) {
+			reason = 'dbsp does not manage';
+			otherwise = '; otherwise drop it yourself';
+		} else if (index > (position.get(table) ?? -1))
+			reason = 'this plan does not remove first';
+		else continue;
+		return {
+			address,
+			detail: `table ${table} cannot be removed: PostgreSQL also removes its partition ${partition}, which ${reason}. To keep the partition, run ALTER TABLE ${table} DETACH PARTITION ${partition}${row.detaching === true ? ' FINALIZE' : ''}${otherwise}`,
+			withheldAuthority: 'destructive containment authority',
+		};
+	}
+	return undefined;
+}
+
+function qualifiedName(schema: unknown, name: unknown): string {
+	return [schema, name]
+		.map((part) => `"${String(part).replaceAll('"', '""')}"`)
+		.join('.');
 }
 
 /**

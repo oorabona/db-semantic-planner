@@ -16,7 +16,9 @@ import { compile } from '@dbsp/nql';
 import type {
 	ColumnJsReadType,
 	CompiledNqlQuery,
+	InsertFromIntent,
 	InsertIntent,
+	ModelIR,
 	OutputDescriptor,
 	QueryIntent,
 	UpdateIntent,
@@ -724,16 +726,27 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(sql).toContain('WITH ids AS (');
 	});
 
-	it('lets a local WITH CTE shadow a read binding without emitting duplicate CTE names', () => {
-		const bundle = compileNqlBundle(
-			'items | select id | bind e\nwith e as (archivedItems | select id) e | select id',
+	it('lets a CTE of a built bundle shadow a read binding without emitting duplicate CTE names', () => {
+		// NQL refuses this name (#2096); a caller can still build the bundle.
+		const { cteQuery, ...bundle } = compileNqlBundle(
+			'items | select id | bind e\nwith local as (archivedItems | select id) local | select id',
 		);
+		if (cteQuery === undefined) throw new Error('expected a WITH query');
+		expect([...(bundle.bindings?.keys() ?? [])]).toEqual(['e']);
 
-		const { error, sql } = tryCompileNqlBundle(bundle);
+		const { error, sql } = tryCompileNqlBundle({
+			...bundle,
+			cteQuery: {
+				...cteQuery,
+				ctes: cteQuery.ctes.map((cte) => ({ ...cte, name: 'e' })),
+				query: { ...cteQuery.query, from: 'e' },
+			},
+		});
 
 		expect(error).toBeUndefined();
-		expect(sql?.match(/\be AS \(/g)).toHaveLength(1);
-		expect(sql).toContain('FROM "archivedItems"');
+		expect(sql).toBe(
+			'WITH e AS (SELECT "archivedItems".id FROM "archivedItems") SELECT e.id FROM e',
+		);
 	});
 
 	it('keeps distinct local CTE names distinct under snake_case', () => {
@@ -1182,6 +1195,95 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(error).toBeUndefined();
 		expect(sql).toContain('WITH ids AS (');
 		expect(sql).toContain('FROM ids');
+	});
+
+	describe('a write whose condition reaches a binding from a named table (#1874)', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const { model } = schema({
+			departments: { id, name: 'text' },
+			teams: {
+				id,
+				department_id: ref('departments', {
+					as: 'department',
+					inverse: 'teams',
+				}),
+			},
+			members: {
+				id,
+				team_id: ref('teams', { as: 'team', inverse: 'members' }),
+			},
+			employees: {
+				id,
+				name: 'text',
+				department_id: ref('departments', {
+					as: 'department',
+					inverse: 'staff',
+				}),
+			},
+			archive: { id, name: 'text' },
+		});
+		const staff = (alias: string) =>
+			`EXISTS (SELECT 1 FROM __dbsp_write_source_1 AS ${alias} WHERE departments.id = ${alias}.department_id AND ${alias}.name = $1)`;
+
+		// A final CTE takes the name of the binding, so the write reads the binding
+		// under a private name, and only if its reference was found.
+		it.each([
+			[
+				'in a quantifier',
+				"some(teams as t, departments.staff.name = 'x')",
+				`EXISTS (SELECT 1 FROM teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND ${staff('employees_exists_1')})`,
+			],
+			[
+				'from a subquery',
+				"departments.id in (teams | where some(members as m, departments.staff.name = 'x') | select department_id)",
+				`departments.id = ANY (SELECT teams_subq_0.department_id FROM teams AS teams_subq_0 WHERE EXISTS (SELECT 1 FROM members AS members_exists_1 WHERE teams_subq_0.id = members_exists_1.team_id AND ${staff('employees_exists_2')}))`,
+			],
+		])('keeps the binding %s', (_, where, condition) => {
+			const program = (known: ModelIR | null) =>
+				compile(
+					`employees | select id, name, department_id | bind employees
+insert into archive from departments where ${where} | select id | bind written
+written | select id`,
+					known,
+				).ast!;
+			const { query, ...bundle } = program(model);
+			const cteQuery = {
+				kind: 'cteQuery' as const,
+				ctes: [
+					{
+						kind: 'simpleCte' as const,
+						name: 'employees',
+						query: {
+							type: 'select' as const,
+							from: 'teams',
+							select: { type: 'fields' as const, fields: ['id'] },
+						},
+					},
+				],
+				query: query!,
+			};
+			// A bundle written by hand says neither of these. Compiled without a model,
+			// its condition still has the name as it was written.
+			const byHand = (known: ModelIR | null) =>
+				new Map(
+					[...program(known).mutationBindings!].map(([name, mutation]) => {
+						const { sourceKind, requiredBindings, ...rest } =
+							mutation as InsertFromIntent;
+						return [name, rest] as const;
+					}),
+				);
+			const expected = `WITH __dbsp_write_source_1 AS (SELECT employees.id, employees.name, employees.department_id FROM employees), written AS (INSERT INTO archive (id, name) SELECT id AS id, name AS name FROM departments WHERE ${condition} RETURNING archive.id AS id), employees AS (SELECT teams.id FROM teams) SELECT written.id FROM written`;
+			const adapter = createPgCompileOnlyAdapter({ model });
+			expect(adapter.compile({ ...bundle, cteQuery }).sql).toBe(expected);
+			for (const known of [model, null])
+				expect(
+					adapter.compile({
+						...bundle,
+						mutationBindings: byHand(known),
+						cteQuery,
+					}).sql,
+				).toBe(expected);
+		});
 	});
 
 	it('materializes runtime bindings as typed CTEs without writable mutation CTEs', () => {

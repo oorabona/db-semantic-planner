@@ -3,7 +3,7 @@
  * Coverage tests for expression-utils.ts — exercises all uncovered branches
  * in pure expression utility functions: expressionToField, expressionToValue,
  * expressionToSql, expressionToRangeValue, resolveFilterValue,
- * isAggregateFunction, mapComparisonOperator, validateWhereField.
+ * isAggregateFunction, mapComparisonOperator, filterField, validateWhereField.
  */
 
 import { getNqlBindingRefName, isNqlBindingRef } from '@dbsp/types/internal';
@@ -26,6 +26,7 @@ import {
 	expressionToRangeValue,
 	expressionToSql,
 	expressionToValue,
+	filterField,
 	isAggregateFunction,
 	mapComparisonOperator,
 	resolveFilterValue,
@@ -54,36 +55,6 @@ describe('expressionToField', () => {
 			segments: ['users', 'name'],
 		};
 		expect(expressionToField(expr)).toBe('users.name');
-	});
-
-	it('strips aliasContext prefix from path', () => {
-		const expr: NqlPathExpression = {
-			type: 'path',
-			segments: ['o', 'status'],
-		};
-		expect(expressionToField(expr, 'o')).toBe('status');
-	});
-
-	it('strips aliasContext prefix with deep path', () => {
-		const expr: NqlPathExpression = {
-			type: 'path',
-			segments: ['o', 'item', 'name'],
-		};
-		expect(expressionToField(expr, 'o')).toBe('item.name');
-	});
-
-	it('does not strip when single segment matches alias', () => {
-		const expr: NqlPathExpression = { type: 'path', segments: ['o'] };
-		// Single segment — aliasContext stripping requires length > 1
-		expect(expressionToField(expr, 'o')).toBe('o');
-	});
-
-	it('does not strip when first segment does not match alias', () => {
-		const expr: NqlPathExpression = {
-			type: 'path',
-			segments: ['x', 'status'],
-		};
-		expect(expressionToField(expr, 'o')).toBe('x.status');
 	});
 
 	it('returns null for non-path expression', () => {
@@ -510,19 +481,21 @@ describe('resolveFilterValue', () => {
 		...overrides,
 	});
 
-	it('delegates to expressionToValue when no aliasContext', () => {
+	it('delegates to expressionToValue outside of a quantifier', () => {
 		const ctx = makeCtx();
 		const expr: NqlStringLiteral = { type: 'string', value: 'hello' };
 		expect(resolveFilterValue(expr, ctx)).toBe('hello');
 	});
 
 	it('returns inner FieldRef for alias-prefixed path', () => {
-		const ctx = makeCtx();
+		const ctx = makeCtx({
+			quantifiers: [{ source: 'users', target: 'posts', alias: 'r' }],
+		});
 		const expr: NqlPathExpression = {
 			type: 'path',
 			segments: ['r', 'status'],
 		};
-		const result = resolveFilterValue(expr, ctx, 'r');
+		const result = resolveFilterValue(expr, ctx);
 		expect(result).toEqual({
 			kind: 'fieldRef',
 			column: 'status',
@@ -531,62 +504,78 @@ describe('resolveFilterValue', () => {
 	});
 
 	it('returns inner FieldRef with deep path after alias', () => {
-		const ctx = makeCtx();
+		const ctx = makeCtx({
+			quantifiers: [{ source: 'users', target: 'posts', alias: 'r' }],
+		});
 		const expr: NqlPathExpression = {
 			type: 'path',
 			segments: ['r', 'item', 'name'],
 		};
-		const result = resolveFilterValue(expr, ctx, 'r');
+		const result = resolveFilterValue(expr, ctx);
 		expect(result).toEqual({
 			kind: 'fieldRef',
 			column: 'item.name',
 			scope: 'inner',
+			row: 0,
 		});
 	});
 
 	it('returns outer FieldRef for outerAlias-prefixed path', () => {
-		const ctx = makeCtx();
+		const ctx = makeCtx({
+			quantifiers: [
+				{ source: 'teams', target: 'users', alias: 'u' },
+				{ source: 'users', target: 'posts', alias: 'r' },
+			],
+		});
 		const expr: NqlPathExpression = {
 			type: 'path',
 			segments: ['u', 'name'],
 		};
-		const result = resolveFilterValue(expr, ctx, 'r', ['u']);
+		const result = resolveFilterValue(expr, ctx);
 		expect(result).toEqual({
 			kind: 'fieldRef',
 			column: 'name',
 			scope: 'outer',
-			alias: 'u',
+			row: 1,
 		});
 	});
 
 	it('returns outer FieldRef for bare column in aliased context', () => {
-		const ctx = makeCtx();
+		const ctx = makeCtx({
+			quantifiers: [{ source: 'users', target: 'posts', alias: 'r' }],
+		});
 		const expr: NqlPathExpression = { type: 'path', segments: ['email'] };
-		const result = resolveFilterValue(expr, ctx, 'r');
+		const result = resolveFilterValue(expr, ctx);
 		expect(result).toEqual({
 			kind: 'fieldRef',
 			column: 'email',
 			scope: 'outer',
+			row: 1,
 		});
 	});
 
 	it('returns standard value for non-path expression in aliased context', () => {
-		const ctx = makeCtx();
+		const ctx = makeCtx({
+			quantifiers: [{ source: 'users', target: 'posts', alias: 'r' }],
+		});
 		const expr: NqlStringLiteral = { type: 'string', value: 'active' };
-		const result = resolveFilterValue(expr, ctx, 'r');
+		const result = resolveFilterValue(expr, ctx);
 		expect(result).toBe('active');
 	});
 
 	it('returns standard value for number literal in aliased context', () => {
-		const ctx = makeCtx();
+		const ctx = makeCtx({
+			quantifiers: [{ source: 'users', target: 'posts', alias: 'r' }],
+		});
 		const expr: NqlNumberLiteral = { type: 'number', value: '42' };
-		const result = resolveFilterValue(expr, ctx, 'r');
+		const result = resolveFilterValue(expr, ctx);
 		expect(result).toBe(42);
 	});
 
 	it('validates inner column when validator is provided', () => {
 		const validateColumn = vi.fn();
 		const ctx = makeCtx({
+			quantifiers: [{ source: 'users', target: 'orders', alias: 'r' }],
 			validator: {
 				validateTable: vi.fn(),
 				validateColumn,
@@ -598,13 +587,17 @@ describe('resolveFilterValue', () => {
 			type: 'path',
 			segments: ['r', 'status'],
 		};
-		resolveFilterValue(expr, ctx, 'r');
+		resolveFilterValue(expr, ctx);
 		expect(validateColumn).toHaveBeenCalledWith('orders', 'status');
 	});
 
 	it('validates outer column when validator is provided and outerAlias used', () => {
 		const validateColumn = vi.fn();
 		const ctx = makeCtx({
+			quantifiers: [
+				{ source: 'teams', target: 'users', alias: 'u' },
+				{ source: 'users', target: 'posts', alias: 'r' },
+			],
 			validator: {
 				validateTable: vi.fn(),
 				validateColumn,
@@ -616,13 +609,14 @@ describe('resolveFilterValue', () => {
 			type: 'path',
 			segments: ['u', 'name'],
 		};
-		resolveFilterValue(expr, ctx, 'r', ['u']);
+		resolveFilterValue(expr, ctx);
 		expect(validateColumn).toHaveBeenCalledWith('users', 'name');
 	});
 
 	it('validates bare column against root table', () => {
 		const validateColumn = vi.fn();
 		const ctx = makeCtx({
+			quantifiers: [{ source: 'users', target: 'posts', alias: 'r' }],
 			validator: {
 				validateTable: vi.fn(),
 				validateColumn,
@@ -631,13 +625,14 @@ describe('resolveFilterValue', () => {
 			currentFromTable: 'users',
 		});
 		const expr: NqlPathExpression = { type: 'path', segments: ['email'] };
-		resolveFilterValue(expr, ctx, 'r');
+		resolveFilterValue(expr, ctx);
 		expect(validateColumn).toHaveBeenCalledWith('users', 'email');
 	});
 
 	it('skips validation for dotted inner column', () => {
 		const validateColumn = vi.fn();
 		const ctx = makeCtx({
+			quantifiers: [{ source: 'users', target: 'orders', alias: 'r' }],
 			validator: {
 				validateTable: vi.fn(),
 				validateColumn,
@@ -649,7 +644,7 @@ describe('resolveFilterValue', () => {
 			type: 'path',
 			segments: ['r', 'item', 'name'],
 		};
-		resolveFilterValue(expr, ctx, 'r');
+		resolveFilterValue(expr, ctx);
 		// Dotted column (item.name) — validation skipped because includes '.'
 		expect(validateColumn).not.toHaveBeenCalled();
 	});
@@ -657,6 +652,7 @@ describe('resolveFilterValue', () => {
 	it('skips validation when no currentRelationTarget for inner scope', () => {
 		const validateColumn = vi.fn();
 		const ctx = makeCtx({
+			quantifiers: [{ source: 'users', target: undefined, alias: 'r' }],
 			validator: {
 				validateTable: vi.fn(),
 				validateColumn,
@@ -668,7 +664,7 @@ describe('resolveFilterValue', () => {
 			type: 'path',
 			segments: ['r', 'status'],
 		};
-		resolveFilterValue(expr, ctx, 'r');
+		resolveFilterValue(expr, ctx);
 		expect(validateColumn).not.toHaveBeenCalled();
 	});
 });
@@ -792,11 +788,12 @@ describe('validateWhereField', () => {
 		expect(validateColumn).toHaveBeenCalledWith('users', 'name');
 	});
 
-	it('validates inner scope column with aliasContext', () => {
+	it('validates alias.column on the related table', () => {
 		const validateColumn = vi.fn();
 		const ctx: CompilerContext = {
 			currentFromTable: 'users',
 			currentRelationTarget: 'orders',
+			quantifiers: [{ source: 'users', target: 'orders', alias: 'o' }],
 			pseudoColumnKeywords: new Set(),
 			recursiveKeywords: new Set(),
 			bindingOutputColumns: new Map(),
@@ -810,15 +807,16 @@ describe('validateWhereField', () => {
 			type: 'path',
 			segments: ['o', 'status'],
 		};
-		validateWhereField(ctx, 'status', 'o', originalExpr);
+		expect(filterField(originalExpr, ctx)).toEqual({ field: 'status' });
 		expect(validateColumn).toHaveBeenCalledWith('orders', 'status');
 	});
 
-	it('validates outer scope column with aliasContext (non-alias path)', () => {
+	it('validates a name without the alias on the starting table', () => {
 		const validateColumn = vi.fn();
 		const ctx: CompilerContext = {
 			currentFromTable: 'users',
 			currentRelationTarget: 'orders',
+			quantifiers: [{ source: 'users', target: 'orders', alias: 'o' }],
 			pseudoColumnKeywords: new Set(),
 			recursiveKeywords: new Set(),
 			bindingOutputColumns: new Map(),
@@ -833,11 +831,14 @@ describe('validateWhereField', () => {
 			type: 'path',
 			segments: ['email'],
 		};
-		validateWhereField(ctx, 'email', 'o', originalExpr);
+		expect(filterField(originalExpr, ctx)).toEqual({
+			field: 'email',
+			row: 1,
+		});
 		expect(validateColumn).toHaveBeenCalledWith('users', 'email');
 	});
 
-	it('validates against relation target when no aliasContext and currentRelationTarget set', () => {
+	it('validates against relation target in a quantifier without an alias', () => {
 		const validateColumn = vi.fn();
 		const ctx: CompilerContext = {
 			currentFromTable: 'users',
@@ -855,11 +856,12 @@ describe('validateWhereField', () => {
 		expect(validateColumn).toHaveBeenCalledWith('orders', 'status');
 	});
 
-	it('skips validation for dotted field with aliasContext', () => {
+	it('skips validation for a dotted field in a quantifier with an alias', () => {
 		const validateColumn = vi.fn();
 		const ctx: CompilerContext = {
 			currentFromTable: 'users',
 			currentRelationTarget: 'orders',
+			quantifiers: [{ source: 'users', target: 'orders', alias: 'o' }],
 			pseudoColumnKeywords: new Set(),
 			recursiveKeywords: new Set(),
 			bindingOutputColumns: new Map(),
@@ -873,7 +875,10 @@ describe('validateWhereField', () => {
 			type: 'path',
 			segments: ['o', 'item', 'name'],
 		};
-		validateWhereField(ctx, 'item.name', 'o', originalExpr);
+		expect(filterField(originalExpr, ctx)).toEqual({
+			field: 'item.name',
+			row: 0,
+		});
 		// Dotted field — validation skipped
 		expect(validateColumn).not.toHaveBeenCalled();
 	});
