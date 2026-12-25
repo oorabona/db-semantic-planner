@@ -553,6 +553,33 @@ d | where document = ${value} | select id`.all(),
 		);
 	});
 
+	it('matches like along two keys and with an interpolated pattern (#2000)', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.docs (id, body) VALUES (40, '{"a": {"b": "xyz"}}'), (41, '{"a": {"b": "abc"}}')`,
+		);
+		try {
+			const scoped = await orm;
+			const nested = scoped.nql`docs | where body->'a'->>'b' like 'x%' | select id`;
+			expect(nested.dump().sql).toBe(
+				`SELECT docs.id FROM ${SCHEMA}.docs WHERE (docs.body -> $1) ->> $2 LIKE $3`,
+			);
+			expect(nested.dump().params).toEqual(['a', 'b', 'x%']);
+			expect(await nested.all()).toEqual([{ id: 40 }]);
+			const pattern = 'a%';
+			const bound = scoped.nql`docs | where body->'a'->>'b' like ${pattern} | select id`;
+			expect(bound.dump().params).toEqual(['a', 'b', 'a%']);
+			expect(await bound.all()).toEqual([{ id: 41 }]);
+			expect(() =>
+				scoped.nql`docs | where json_extract(body, 'a') like '[1%' | select id`.dump(),
+			).toThrow(
+				'like matches text, and json_extract() gives a JSON value. Extract the text with ->> or json_extract_text().',
+			);
+		} finally {
+			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id IN (40, 41)`);
+		}
+	});
+
 	it('reads a related column that the root table does not have', async () => {
 		const rows = await (await orm)
 			.select('notes')
