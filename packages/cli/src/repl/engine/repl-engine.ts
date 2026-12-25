@@ -763,7 +763,7 @@ export class ReplEngine {
 				node.targetRange.table,
 				...includeTables(node.children),
 			]);
-		/** Adds the tables on the relation paths of a condition. */
+		/** Adds the tables of the relation predicates of a condition, not those in its subqueries. */
 		const addConditionTables = (
 			condition: ResolvedCondition | undefined,
 			tables: Set<string>,
