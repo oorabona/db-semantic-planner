@@ -1,6 +1,7 @@
 /** Unit 12: one shared PostgreSQL container, isolated schemas and pair recovery. */
 
 import { randomUUID } from 'node:crypto';
+import { unlink, writeFile } from 'node:fs/promises';
 import type { SchemaChange } from '@dbsp/adapter-pgsql';
 import {
 	acquirePgLedgerLocks,
@@ -29,7 +30,10 @@ import type {
 } from '@dbsp/types';
 import type { LedgerReservationRow } from '@dbsp/types/internal';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { runApply } from '../../packages/cli/src/commands/apply.js';
+import {
+	runApply,
+	runNoArgumentApply,
+} from '../../packages/cli/src/commands/apply.js';
 import type { GeneratorDurablePlan } from '../../packages/cli/src/commands/generator-plan.js';
 import { runInspect } from '../../packages/cli/src/commands/inspect.js';
 import { openFixtureOutcomeClaim } from './outcome-claim-fixture.js';
@@ -1023,5 +1027,100 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 			format: 'json',
 		});
 		expect(JSON.stringify(inspected)).toContain('json_source');
+	});
+});
+
+describe('dbsp apply with a declared re-address (#1793)', {
+	concurrent: false,
+}, () => {
+	const files: string[] = [];
+	afterEach(async () => {
+		while (files.length) await unlink(files.pop()!).catch(() => {});
+	});
+
+	/** `dbsp apply --yes` on a schema file holding `body`. */
+	async function apply(schema: string, body: string) {
+		const path = `${process.cwd()}/.readdress1793-${randomUUID()}.mjs`;
+		files.push(path);
+		await writeFile(
+			path,
+			`import { schema } from '@dbsp/core';\nexport default ${body};\n`,
+		);
+		const pool = await getTestPool();
+		return runNoArgumentApply(
+			{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes: true },
+			async () => true,
+			(runId, options) => runApply(runId, options, pool),
+		);
+	}
+
+	async function tables(schema: string) {
+		const pool = await getTestPool();
+		const rows = await pool.query(
+			`SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename NOT LIKE 'dbsp_%' ORDER BY 1`,
+			[schema],
+		);
+		return rows.rows.map((row) => row.tablename);
+	}
+
+	const columns = (extra = '') =>
+		`{ id: { type: 'integer', primaryKey: true }, area: { type: 'integer', nullable: false }${extra} }`;
+	const renamed = (extra = '') =>
+		`schema({ staff: ${columns(extra)} }, { staff: { readdress: { from: { name: 'employees' }, to: { name: 'staff' } } } })`;
+
+	/** The stable state the schema's ledger projects for table `name`. */
+	async function stableState(schema: string, databaseId: string, name: string) {
+		const chain = await readPgLedgerAddressChain(
+			await getTestPool(),
+			{ scope: 'schema', schema },
+			address(schema, databaseId, name),
+		);
+		const projection = projectLedgerChain(chain);
+		return projection.kind === 'projected-ledger-chain'
+			? projection.stableState
+			: projection.kind;
+	}
+
+	it('renames the table, records it at its new name, and refuses a directive left over a changed table', async () => {
+		const { schema, database: databaseId } = await fixture();
+		expect(
+			await apply(schema, `schema({ employees: ${columns()} })`),
+		).toMatchObject({ outcome: 'completed' });
+
+		const moved = await apply(schema, renamed());
+		expect(moved).toMatchObject({
+			outcome: 'completed',
+			result: { result: { outcome: 'completed' } },
+		});
+		expect(await tables(schema)).toEqual(['staff']);
+		expect(await stableState(schema, databaseId, 'staff')).toBe('managed');
+
+		// The directive left in the file: nothing else differs, nothing changes.
+		expect(await apply(schema, renamed())).toMatchObject({
+			outcome: 'completed',
+			result: { result: { outcome: 'completed' } },
+		});
+		expect(await tables(schema)).toEqual(['staff']);
+
+		// The directive left in the file hides the new column from the comparison: refused, not completed.
+		const drift = await apply(
+			schema,
+			renamed(", code: { type: 'integer', nullable: true }"),
+		);
+		expect(drift).toMatchObject({
+			outcome: 'readdress-refused',
+			result: {
+				result: {
+					outcome: 'readdress-refused',
+					detail:
+						'target staff structural proof failed: generated table staff structural postcondition differs at columns.count: count mismatch (values redacted)',
+				},
+			},
+		});
+		const live = await (await getTestPool()).query(
+			`SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'staff' ORDER BY ordinal_position`,
+			[schema],
+		);
+		expect(live.rows.map((row) => row.column_name)).toEqual(['id', 'area']);
 	});
 });

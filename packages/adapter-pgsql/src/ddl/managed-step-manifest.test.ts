@@ -718,6 +718,7 @@ describe('PostgreSQL generated managed-step manifest', () => {
 				destructive: false,
 				details: 'readdress users to accounts',
 				meta: {
+					readdress: { from: { name: 'users' }, to: { name: 'accounts' } },
 					table: {
 						name: 'accounts',
 						columns: [
@@ -742,6 +743,15 @@ describe('PostgreSQL generated managed-step manifest', () => {
 			stepKey: 'generator:readdress',
 			order: 0,
 			statements: ['ALTER TABLE "public"."users" RENAME TO "accounts"'],
+		});
+		// The step acts on the table the move starts from (#1793).
+		expect(step.address).toEqual({
+			scope: 'schema',
+			engine: 'postgresql',
+			database: 'app',
+			schema: 'public',
+			kind: 'table',
+			name: 'users',
 		});
 		expect(step.expectedDeclaration?.value).toEqual(
 			v3({
@@ -774,6 +784,9 @@ describe('PostgreSQL generated managed-step manifest', () => {
 					table: 'accounts',
 					destructive: false,
 					details: 'readdress users to accounts',
+					meta: {
+						readdress: { from: { name: 'users' }, to: { name: 'accounts' } },
+					},
 				},
 				database: 'app',
 				schema: 'public',

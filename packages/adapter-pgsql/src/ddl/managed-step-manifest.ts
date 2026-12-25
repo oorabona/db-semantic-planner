@@ -1065,9 +1065,20 @@ export function addressForChange(input: {
 	const fkName = (fk: Readonly<Record<string, unknown>>) =>
 		physicalName(fk.name, 'foreign-key constraint');
 	switch (change.kind) {
+		case 'readdress_table': {
+			// A re-address acts on its declared source: the table the move starts from.
+			const from = requiredRecord(
+				requiredRecord(meta?.readdress, change.kind).from,
+				`${change.kind} readdress.from`,
+			);
+			return tableAddress(
+				typeof from.database === 'string' ? from.database : database,
+				typeof from.schema === 'string' ? from.schema : schema,
+				text(from.name, `${change.kind} readdress.from.name`),
+			);
+		}
 		case 'create_table':
 		case 'drop_table':
-		case 'readdress_table':
 		case 'enable_rls':
 		case 'disable_rls':
 			return tableAddress(database, schema, change.table);
