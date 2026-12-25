@@ -52,6 +52,8 @@ export interface ExecutionResult {
 	/** Present when columns have the same name. */
 	repeated?: RepeatedColumns;
 	columns: string[];
+	/** The PostgreSQL type (OID) of each of `columns`. */
+	types?: number[];
 	rowCount: number;
 	executionTimeMs: number;
 	error?: string;
@@ -168,9 +170,10 @@ export async function createDbConnection(
 
 			const result = readRows(poolResult.rows ?? [], poolResult.fields ?? []);
 			const columns = poolResult.fields?.map((f) => f.name) ?? [];
+			const types = poolResult.fields?.map((f) => f.dataTypeID) ?? [];
 			const rowCount = poolResult.rowCount ?? result.rows.length;
 
-			return { ...result, columns, rowCount, executionTimeMs };
+			return { ...result, columns, types, rowCount, executionTimeMs };
 		} catch (error) {
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
