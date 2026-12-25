@@ -32,6 +32,7 @@ import {
 	isEngineCanonicalSqlDefault,
 	markEngineCanonicalCheck,
 } from './expression-provenance.js';
+import { pgGroupedTextSender } from './grouped-text.js';
 import * as namingPlugin from './naming-plugin.js';
 import { PgAdapter } from './pgsql-adapter.js';
 import { createPgPhysicalModel } from './physical-model/index.js';
@@ -166,8 +167,14 @@ describe('owned CHECK rendering', () => {
 	});
 
 	it('reports canonical definition and validation state without exposing rendered text', async () => {
+		const readBack = [
+			' SELECT (state > 0) AS dbsp_expression\n   FROM owned_table dbsp_row;',
+			' SELECT (state < 0) AS dbsp_expression\n   FROM owned_table dbsp_row;',
+		];
 		const scope = {
 			executeRaw: async (sql: string) => {
+				if (sql.includes('pg_get_viewdef'))
+					return [{ definition: readBack.shift() }];
 				if (sql.includes("current_setting('search_path')"))
 					return [{ search_path: 'app, public' }];
 				if (sql.includes('SELECT pg_catalog.to_regclass'))
@@ -276,7 +283,7 @@ function legacyCanonicalizationName(name: string): string {
 
 /** Sent once, before the first scratch statement. */
 const EVENT_TRIGGER_PROBE =
-	"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger";
+	"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D') AS has_event_trigger, pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP') AS may_create_temp, pg_catalog.current_setting('standard_conforming_strings') AS standard_conforming_strings, pg_catalog.current_setting('search_path') AS search_path";
 
 class FakePgClient {
 	readonly statements: string[] = [];
@@ -292,6 +299,7 @@ class FakePgClient {
 	readonly canonicalDatabaseExpressions = new Map<string, string>();
 	readonly canonicalDefaults = new Map<string, string>();
 	readonly canonicalPredicates = new Map<string, string>();
+	readonly viewDefinitions = new Map<string, string>();
 	canonicalPredicateFallback: string | undefined;
 	canonicalPredicateFromCreateIndex = false;
 	requiredPredicateSearchPathSchema: string | undefined;
@@ -376,6 +384,22 @@ class FakePgClient {
 				throw new Error(`relation "${tempTableName}" already exists`);
 			}
 			this.tempTables.add(tempTableName);
+		}
+		const createViewMatch =
+			/^CREATE TEMP VIEW "([^"]+)" AS (SELECT .+? AS dbsp_expression)(?: FROM (.+))?$/u.exec(
+				normalized,
+			);
+		if (createViewMatch)
+			this.viewDefinitions.set(
+				createViewMatch[1]!,
+				createViewMatch[3] === undefined
+					? ` ${createViewMatch[2]};`
+					: ` ${createViewMatch[2]}\n   FROM ${createViewMatch[3]};`,
+			);
+		if (normalized.startsWith('SELECT pg_catalog.pg_get_viewdef(')) {
+			const definition = this.viewDefinitions.get(String(parameters?.[0]));
+			if (definition === undefined) throw new Error('unknown view');
+			return fakeQueryResult([{ definition }]);
 		}
 		const createIndexMatch =
 			/^CREATE INDEX "([^"]+)" ON "([^"]+)" \(\(1\)\) WHERE (.+)$/u.exec(
@@ -554,6 +578,48 @@ function createdTempTableNames(client: FakePgClient): string[] {
 	}
 	return names;
 }
+
+describe('a text of several scratch statements', () => {
+	const text =
+		'CREATE TEMP TABLE a (id integer); CREATE TEMP TABLE b (id integer)';
+
+	/** The scratch scope of a client that answers `text` with these commands. */
+	async function send(
+		commands: readonly string[],
+		how: (scratch: PgAdapter) => Promise<unknown>,
+	): Promise<void> {
+		const client = new FakePgClient();
+		const query = client.query.bind(client);
+		client.query = (async (sql: string, parameters?: readonly unknown[]) =>
+			sql === text
+				? commands.map((command) => ({ ...fakeQueryResult([]), command }))
+				: query(sql, parameters)) as typeof client.query;
+		await adapterForPool(new FakePgPool(client)).withScratchScope((scratch) =>
+			how(scratch as unknown as PgAdapter),
+		);
+	}
+	const grouped = (scratch: PgAdapter) =>
+		pgGroupedTextSender(scratch)?.(text) ??
+		Promise.reject(new Error('no sender'));
+
+	it('is accepted from the comparison only', async () => {
+		const created = ['CREATE', 'CREATE'];
+		await expect(send(created, grouped)).resolves.toBeUndefined();
+		await expect(
+			send(created, (scratch) => scratch.executeRaw(text)),
+		).rejects.toThrow('multi-command raw call');
+	});
+
+	it('is refused when one of its commands ended the transaction', async () => {
+		await expect(send(['CREATE', 'COMMIT'], grouped)).rejects.toThrow('COMMIT');
+	});
+
+	it('has no way through outside a scratch scope', () => {
+		expect(
+			pgGroupedTextSender(adapterForPool(new FakePgPool(new FakePgClient()))),
+		).toBeUndefined();
+	});
+});
 
 describe('canonicalizeCheckConstraints', () => {
 	it('refuses an enum key/name mismatch before scratch enum staging', async () => {
@@ -1128,7 +1194,7 @@ describe('canonicalizeCheckConstraints', () => {
 				table: 'jobs',
 				constraint: 'jobs_status_check',
 				message: expect.stringContaining(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "jobs_status_check" on table "jobs"',
 				),
 			}),
 		]);
@@ -1220,7 +1286,7 @@ describe('canonicalizeCheckConstraints', () => {
 			expect.objectContaining({
 				constraint: 'jobs_status_check',
 				message: expect.stringContaining(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "jobs_status_check" on table "jobs"',
 				),
 			}),
 		]);
@@ -1709,7 +1775,9 @@ describe('canonicalizeCheckConstraints', () => {
 			{ name: 'users_age_check', expression: 'age > 0' },
 		]);
 		expect(warnings).toEqual([
-			expect.stringContaining('Could not canonicalize one CHECK constraint'),
+			expect.stringContaining(
+				'Could not canonicalize CHECK constraint "users_age_check" on table "users"',
+			),
 		]);
 		expect(warnings[0]).toContain('best-effort raw string comparison');
 		expect(client.tempTables.size).toBe(0);
@@ -1753,7 +1821,7 @@ describe('canonicalizeCheckConstraints', () => {
 		}
 		expect(warning.mock.calls).toEqual([
 			[
-				'Warning: Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. Inspect the warning table and constraint fields for its identity. Reason: permission denied to create temporary tables',
+				'Warning: Could not canonicalize CHECK constraint "users_age_check" on table "users" with PostgreSQL; falling back to best-effort raw string comparison. Reason: permission denied to create temporary tables',
 			],
 		]);
 	});
@@ -1839,7 +1907,7 @@ describe('canonicalizeCheckConstraints', () => {
 				table: 'users',
 				constraint: 'users_age_check',
 				message: expect.stringContaining(
-					'Could not canonicalize one CHECK constraint',
+					'Could not canonicalize CHECK constraint "users_age_check" on table "users"',
 				),
 			}),
 		]);
@@ -2155,7 +2223,9 @@ describe('canonicalizeCheckConstraints', () => {
 				{ canonicalizeCheckConstraints: false },
 			);
 			expect(warn).toHaveBeenCalledWith(
-				expect.stringContaining('Could not canonicalize one column default'),
+				expect.stringContaining(
+					'Could not canonicalize the default of column "state\\tdefault" on table "jobs\\nwarning"',
+				),
 			);
 			expect(warn).toHaveBeenCalledWith(
 				expect.stringContaining('database\\nerror\\u001b[2J'),
@@ -2543,6 +2613,9 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 			expect.objectContaining({
 				kind: 'index_predicate',
 				outcome: 'rejected',
+				message: expect.stringContaining(
+					'Could not canonicalize the declared predicate of index "idx_jobs_payload_digest" on table "jobs" with PostgreSQL; the live migration is refused. Reason: ',
+				),
 			}),
 		);
 		expect(client.statements).not.toContainEqual(
@@ -2572,10 +2645,10 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 		]);
 		const database = makeModel([
 			makeTable({
-				name: 'jobs',
+				name: 'events',
 				indexes: [
 					{
-						name: 'idx_jobs_live',
+						name: 'idx_events_live',
 						columns: ['id'],
 						where: 'state = 1',
 					},
@@ -2599,15 +2672,29 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 			}),
 			expect.objectContaining({
 				side: 'database',
-				index: 'idx_jobs_live',
+				index: 'idx_events_live',
 				status: 'rejected',
 				comparison: 'raw',
 			}),
 		]);
-		expect(onWarning).toHaveBeenCalledTimes(2);
-		expect(onWarning).toHaveBeenCalledWith(
-			expect.objectContaining({ side: 'database', name: 'idx_jobs_live' }),
-		);
+		expect(onWarning.mock.calls).toEqual([
+			[
+				expect.objectContaining({
+					side: 'desired',
+					name: 'idx_jobs_desired',
+					message:
+						'Could not canonicalize the declared predicate of index "idx_jobs_desired" on table "jobs" with PostgreSQL; the live migration is refused. Reason: function does not exist',
+				}),
+			],
+			[
+				expect.objectContaining({
+					side: 'database',
+					name: 'idx_events_live',
+					message:
+						'Did not canonicalize the live predicate of index "idx_events_live" on table "events" because PostgreSQL refused the declared predicate of index "idx_jobs_desired" on table "jobs"; the live migration is refused. Reason: function does not exist',
+				}),
+			],
+		]);
 	});
 
 	it('canonicalizes duplicate structural indexes independently without overwriting either predicate', async () => {
@@ -2756,7 +2843,19 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 				],
 			}),
 		]);
-		const database = makeModel([makeTable({ name: 'users' })]);
+		const database = makeModel([
+			makeTable({
+				name: 'users',
+				indexes: [
+					{
+						name: 'idx "live"\nemail',
+						columns: [],
+						expressions: ['lower(email)'],
+						where: 'active',
+					},
+				],
+			}),
+		]);
 		const onWarning = vi.fn();
 
 		const canonical = await adapterForPool(
@@ -2779,14 +2878,17 @@ describe('canonicalizeExpressionSurfaces partial-index predicates', () => {
 						'Partial-index predicates on expression-keyed indexes are not canonicalized.',
 				}),
 			}),
-		]);
-		expect(onWarning).toHaveBeenCalledWith(
 			expect.objectContaining({
-				kind: 'index_predicate',
-				name: 'idx_users_active_email',
-				outcome: 'unavailable',
+				side: 'database',
+				index: 'idx "live"\nemail',
+				status: 'unavailable',
+				comparison: 'raw',
 			}),
-		);
+		]);
+		expect(onWarning.mock.calls.map(([warning]) => warning.message)).toEqual([
+			'Could not canonicalize the declared predicate of index "idx_users_active_email" on table "users" with PostgreSQL; falling back to raw comparison for this predicate. Reason: Partial-index predicates on expression-keyed indexes are not canonicalized.',
+			'Could not canonicalize the live predicate of index "idx ""live""\\nemail" on table "users" with PostgreSQL; falling back to raw comparison for this predicate. Reason: Partial-index predicates on expression-keyed indexes are not canonicalized.',
+		]);
 		expect(client.statements).not.toContainEqual(
 			expect.stringMatching(/^CREATE INDEX/u),
 		);
@@ -3976,6 +4078,8 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 				kind: 'column_default',
 				name: 'state',
 				outcome: 'unavailable',
+				message:
+					'Could not canonicalize the default of column "state" on table "jobs" with PostgreSQL; falling back to verbatim raw comparison for this column. Reason: PostgreSQL default disappeared before paired deparse',
 				comparison: 'raw',
 			}),
 		]);
@@ -4148,9 +4252,11 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 			await adapterForPool(new FakePgPool(new FakePgClient())).withScratchScope(
 				(scratch) => canonicalizeExpressionSurfaces(scratch, desired, database),
 			);
-			expect(warning).toHaveBeenCalledWith(
-				expect.stringContaining('Could not canonicalize one column default'),
-			);
+			expect(warning.mock.calls).toEqual([
+				[
+					'Warning: Could not canonicalize the default of column "state" on table "jobs" with PostgreSQL because it has no matching default on the opposite model side; comparison is unavailable for this column. Reason: the column is absent from the database',
+				],
+			]);
 			expect(consoleWarning).not.toHaveBeenCalled();
 		} finally {
 			resetLogger();
@@ -4193,7 +4299,8 @@ describe('canonicalizeExpressionSurfaces column defaults', () => {
 		expect(warnings).toEqual([
 			expect.objectContaining({
 				outcome: 'refused',
-				message: expect.not.stringContaining('falling back'),
+				message:
+					'Could not canonicalize the default of column "state" on table "jobs" with PostgreSQL; strict canonicalization refused raw comparison for this column. Reason: PostgreSQL default disappeared before paired deparse',
 			}),
 		]);
 	});

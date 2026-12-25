@@ -265,7 +265,7 @@ Use `ref()` to define foreign key relationships. The planner auto-infers `belong
 
 ```typescript
 // doctest: skip — illustrative data/type literal fragment (not executable code)
-// Simple FK — targets the primary key of the referenced table
+// Simple FK — targets the column `id` of the referenced table
 authorId: ref('users'),
 
 // Optional FK (nullable)
@@ -286,6 +286,8 @@ parentId: ref('categories', {
   roles: { parent: 'parent', children: 'children' },
 }),
 ```
+
+A `ref()` references the column `id`, or the one that `references` names, which must be a primary key or unique. It takes the type of that column. When that column is itself a `ref()`, it takes the type that column gets in the same way. Set `type` when the two columns have different types, and on one of the columns when `ref()` columns reference each other in a circle: without it they are `uuid`. TypeScript follows at most twelve `ref()` columns in a row; set `type` in a longer chain.
 
 A foreign key to a boolean, date, time or JSON column is read with the type of that column, unless its own options set `type` or `js`. To write one that references a JSON column, pass the JSON text, for example `JSON.stringify(value)`. Here `shifts.day` is a `Date` and `shifts.endsAt` a `string`:
 
@@ -320,7 +322,7 @@ If a date or timestamp column can hold `infinity`, check the value before you ca
 | `deferred` | Defer the check by default (`DEFERRABLE INITIALLY DEFERRED`) |
 | `notValid` | Do not check the existing rows when the foreign key is added (`NOT VALID`) |
 | `notEnforced` | Never check the foreign key (`NOT ENFORCED`, PostgreSQL 18 and later) |
-| `name` | The constraint's name in the database, exactly as written: `dbCasing` does not map it |
+| `name` | The constraint's name in the database, exactly as written: `dbCasing` does not map it. A foreign key that has [another name in the database](/guide/schema-versioning#keys-and-foreign-keys) is reported, not renamed |
 | `schema` | The schema of a referenced table [outside the model](#a-table-in-another-schema); the table and `references` then take their database names |
 | `as` | Custom name for this relation direction |
 | `inverse` | Reverse relation name on the target table, either as a string or as `{ name: string; many: boolean }` on a column FK |
@@ -395,8 +397,6 @@ column outside the key or comes without `'SET NULL'` or `'SET DEFAULT'`; `deferr
 again when dbsp can recreate the columns they reference with their primary key or `UNIQUE` constraint. Known limits:
 
 - a temporal foreign key (`PERIOD`) cannot be declared: the export leaves it out and warns;
-- a column with a foreign key to a column `id` that is not the primary key takes the type of the primary key
-  ([#1743](https://github.com/oorabona/db-semantic-planner/issues/1743));
 - a foreign key whose referenced columns are unique only through a separate unique index fails in an empty database,
   because `generateDDL` creates the index after the foreign key
   ([#1761](https://github.com/oorabona/db-semantic-planner/issues/1761)).

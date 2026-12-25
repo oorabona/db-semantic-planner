@@ -28,15 +28,21 @@ import {
 	expressionNamedColumnRef,
 	expressionNativeArrayType,
 } from '../types.js';
-import { exactNumberNode, isExactNumber } from './numeric-literal.js';
+import {
+	exactNumberNode,
+	isExactNumber,
+	numericLiteralNode,
+} from './numeric-literal.js';
 import { bindParameter } from './param-value.js';
 
-/** The constant for a `lag`/`lead` default that NQL wrote as an exact number. */
-function exactDefaultNode(value: unknown): Node | undefined {
+/** The constant for a `lag`/`lead` default that NQL wrote as a number. */
+function numberDefaultNode(value: unknown): Node | undefined {
 	if (issuedValueMark(value, NQL_EXPRESSION_IDENTITY) !== true) return;
 	const literal = value as { kind?: unknown; value?: unknown };
-	return literal.kind === 'literal' && isExactNumber(literal.value)
-		? exactNumberNode(literal.value)
+	if (literal.kind !== 'literal') return;
+	if (isExactNumber(literal.value)) return exactNumberNode(literal.value);
+	return typeof literal.value === 'number'
+		? numericLiteralNode(literal.value)
 		: undefined;
 }
 
@@ -229,9 +235,9 @@ function createLagLeadHandler(
 
 			let familyDefault: { value: unknown; param: Node } | undefined;
 			// Optional default value
-			const exactDefault = exactDefaultNode(decision.value);
-			if (exactDefault !== undefined) {
-				args.push(exactDefault);
+			const numberDefault = numberDefaultNode(decision.value);
+			if (numberDefault !== undefined) {
+				args.push(numberDefault);
 			} else if (decision.value !== undefined) {
 				assertCompatibleValue(decision.value, funcName);
 				const bound = unwrapIssuedParamIntent(decision.value);
@@ -357,9 +363,9 @@ export const genericWindowHandler: ExpressionHandler = {
 
 		let familyDefault: { value: unknown; param: Node } | undefined;
 		// Add default value for lag/lead
-		const exactDefault = exactDefaultNode(decision.value);
-		if (exactDefault !== undefined) {
-			args.push(exactDefault);
+		const numberDefault = numberDefaultNode(decision.value);
+		if (numberDefault !== undefined) {
+			args.push(numberDefault);
 		} else if (decision.value !== undefined) {
 			assertCompatibleValue(decision.value, funcName);
 			const bound = unwrapIssuedParamIntent(decision.value);

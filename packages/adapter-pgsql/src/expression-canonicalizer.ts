@@ -32,7 +32,15 @@ import {
 	quoteCollation,
 	quoteIdent,
 } from './ddl/phases/utils.js';
+import { indexComparisonKey, indexReplacementKey } from './ddl/schema-diff.js';
 import { mapColumnType } from './ddl/type-mapping.js';
+import {
+	type ExpressionGroupHost,
+	ExpressionGroups,
+	type ExpressionScope,
+	type ExpressionUnit,
+	type RenderedTextRead,
+} from './expression-groups.js';
 import {
 	type EngineCanonicalExpression,
 	engineCanonicalSqlDefault,
@@ -40,9 +48,11 @@ import {
 	markEngineCanonicalCheck,
 	markEngineCanonicalIndex,
 } from './expression-provenance.js';
+import { pgGroupedTextSender } from './grouped-text.js';
 import type { PgRollbackOnlyScope } from './pgsql-adapter.js';
 import {
 	type PgScratchDdlRunner,
+	type PgScratchFacts,
 	pgScratchDdlRunner,
 } from './transition/generated-ddl-settings.js';
 import type { TransitionJournalQueryable } from './transition/journal.js';
@@ -77,7 +87,7 @@ export interface IndexPredicateCanonicalizationWarning {
 	readonly message: string;
 	readonly cause: unknown;
 	readonly outcome: 'unavailable' | 'rejected' | 'refused';
-	/** Predicate fallback always compares both complete models raw. */
+	/** No canonical text is used for this predicate: its input text is compared, or the comparison is refused. */
 	readonly comparison: 'raw';
 	readonly side?: 'desired' | 'database';
 }
@@ -104,7 +114,7 @@ export interface CanonicalizeCheckConstraintsOptions {
 
 export interface CanonicalizeExpressionSurfacesOptions
 	extends Omit<CanonicalizeCheckConstraintsOptions, 'onWarning'> {
-	/** Called when PostgreSQL cannot canonicalise a CHECK or column default. */
+	/** Called when a CHECK, a column default or an index predicate is not canonicalised. */
 	readonly onWarning?: (warning: ExpressionCanonicalizationWarning) => void;
 }
 
@@ -158,16 +168,15 @@ const expressionIndexPredicateCanonicalizationUnavailable = new Error(
  * `SET LOCAL` and `ON COMMIT DROP` only have the required lifetime inside this
  * branded scope.  A plain auto-commit implementation cannot satisfy it.
  */
-export type PgsqlCanonicalizationScope = {
-	executeRaw<T = unknown>(
-		sql: string,
-		parameters?: readonly unknown[],
-	): Promise<T[]>;
-	/** Run scratch DDL; under an event trigger, put the DDL settings back after it. */
-	executeScratchDdl(sql: string): Promise<void>;
+export type PgsqlCanonicalizationScope = ExpressionGroupHost & {
 	transaction<T>(
 		fn: (scope: PgsqlCanonicalizationScope) => Promise<T>,
 	): Promise<T>;
+	underCatalogPath<T>(
+		fn: (scope: PgsqlCanonicalizationScope) => Promise<T>,
+	): Promise<T>;
+	/** Read, once per scratch transaction, what it found when it opened. */
+	scratchFacts(): Promise<PgScratchFacts>;
 	readonly [pgsqlCanonicalizationScopeBrand]: typeof pgsqlCanonicalizationScopeBrand;
 };
 
@@ -221,16 +230,33 @@ type RawScratchScope = {
 function bindCanonicalizationScope(
 	adapter: RawScratchScope,
 	runScratchDdl: PgScratchDdlRunner,
+	strings: { pinned?: 'on' } = {},
 ): PgsqlCanonicalizationScope {
-	return {
+	const scope: PgsqlCanonicalizationScope = {
 		executeRaw: (sql, parameters) => adapter.executeRaw(sql, parameters),
-		executeScratchDdl: (sql) => runScratchDdl(rawExecutor(adapter), sql),
-		transaction: (fn) =>
+		executeScratchDdl: (sql) =>
+			runScratchDdl(rawExecutor(adapter), sql, strings.pinned),
+		transaction: <T>(fn: (scope: PgsqlCanonicalizationScope) => Promise<T>) =>
 			adapter.transaction((tx) =>
-				fn(bindCanonicalizationScope(tx, runScratchDdl)),
+				fn(bindCanonicalizationScope(tx, runScratchDdl, strings)),
 			),
+		readRendered: ({ sql, parameters }) => adapter.executeRaw(sql, parameters),
+		pinSettings: async () => {
+			await adapter.executeRaw("SET LOCAL standard_conforming_strings TO 'on'");
+			strings.pinned = 'on';
+		},
+		underCatalogPath: <T>(
+			fn: (scope: PgsqlCanonicalizationScope) => Promise<T>,
+		) => deparseWithCatalogSearchPath(scope, fn),
+		readBackViewName: () =>
+			`_dbsp_read_back_${randomUUID().replaceAll('-', '')}`,
+		aside: (fn) => fn(scope),
+		announce: async () => {},
+		sendGroupedText: pgGroupedTextSender(adapter),
+		scratchFacts: () => runScratchDdl.facts(rawExecutor(adapter)),
 		[pgsqlCanonicalizationScopeBrand]: pgsqlCanonicalizationScopeBrand,
 	};
+	return scope;
 }
 
 function rawExecutor(adapter: RawScratchScope): TransitionJournalQueryable {
@@ -267,7 +293,8 @@ const TRANSACTION_INTEGRITY_OR_CLEANUP_SQLSTATE_CODES = new Set([
 type ExpressionStatement =
 	| 'alter_column_set_default'
 	| 'add_check_constraint'
-	| 'create_partial_index';
+	| 'create_partial_index'
+	| 'read_back';
 
 /**
  * Keep the source statement in a wrapper we own. PostgreSQL errors can be
@@ -597,6 +624,7 @@ async function canonicalizeCheckConstraintModels(
 	options: CanonicalizationOptions | undefined,
 	canonicalizeDatabaseChecks: boolean,
 	createEnumTypes = true,
+	groups?: ExpressionGroups,
 ): Promise<CanonicalizedExpressionModels> {
 	const targets = collectCheckConstraintTargets(desired, dbModel);
 	if (targets.length === 0) {
@@ -662,13 +690,11 @@ async function canonicalizeCheckConstraintModels(
 		}
 		for (let i = 0; i < targets.length; i++) {
 			const target = targets[i]!;
-			const canonicalChecks = await canonicalizeTableChecksBestEffort(
+			const canonicalChecks = await runExpressionUnit(
 				adapter,
-				target,
-				i,
-				options,
+				groups,
+				tableChecksUnit(target, i, options, canonicalizeDatabaseChecks),
 				names,
-				canonicalizeDatabaseChecks,
 			);
 			if (canonicalChecks !== undefined) {
 				canonicalChecksByTable.set(target.modelKey, canonicalChecks.desired);
@@ -719,12 +745,16 @@ async function canonicalizeCheckConstraintModels(
  * rendering is deliberately never parsed again. The migration may use a
  * different lease; #473 tracks binding its resolution path to this planning
  * lease.
+ *
+ * With `grouped`, the questions of all tables are sent together first. The
+ * steps below stay the ones that decide, in the same order.
  */
 export async function canonicalizeExpressionSurfaces(
 	adapter: PgRollbackOnlyScope,
 	desired: ModelIR,
 	dbModel: ModelIR,
 	options?: CanonicalizeExpressionSurfacesOptions,
+	grouped = false,
 ): Promise<CanonicalizedExpressionModels> {
 	const defaultTargets = collectColumnDefaultTargets(desired, dbModel);
 	const desiredPredicateTargets = collectDesiredIndexPredicateTargets(
@@ -844,6 +874,20 @@ export async function canonicalizeExpressionSurfaces(
 		};
 	}
 
+	const groups = grouped
+		? await askExpressionsTogether(
+				scope,
+				{
+					checks: hasChecks
+						? collectCheckConstraintTargets(desired, dbModel)
+						: [],
+					defaults: defaultTargets,
+					desiredPredicates: canonicalDesiredPredicateTargets,
+					databasePredicates: canonicalDatabasePredicateTargets,
+				},
+				options,
+			)
+		: undefined;
 	const canonicalPredicates = await canonicalizeIndexPredicates(
 		scope,
 		desired,
@@ -851,6 +895,7 @@ export async function canonicalizeExpressionSurfaces(
 		canonicalDesiredPredicateTargets,
 		canonicalDatabasePredicateTargets,
 		options,
+		groups,
 	);
 	let checkModels: CanonicalizedExpressionModels = {
 		desired: canonicalPredicates.desired,
@@ -866,9 +911,10 @@ export async function canonicalizeExpressionSurfaces(
 			options,
 			true,
 			false,
+			groups,
 		);
 	} else if (defaultTargets.length > 0) {
-		await pinCanonicalizationSettings(scope);
+		await scope.pinSettings();
 	}
 	const canonicalDefaults = await canonicalizeColumnDefaults(
 		scope,
@@ -876,6 +922,7 @@ export async function canonicalizeExpressionSurfaces(
 		checkModels.database,
 		defaultTargets,
 		options,
+		groups,
 	);
 	for (const outcome of unavailableDefaultOutcomes) {
 		reportUnavailableColumnDefault(outcome, options);
@@ -892,6 +939,150 @@ export async function canonicalizeExpressionSurfaces(
 			...canonicalPredicates.indexPredicateOutcomes,
 		],
 	};
+}
+
+/** Run one step on the answers already given, or on PostgreSQL. */
+function runExpressionUnit<T>(
+	adapter: ExpressionScope,
+	groups: ExpressionGroups | undefined,
+	unit: ExpressionUnit<T>,
+	names: CheckCanonicalizationNameScope,
+): Promise<T> {
+	const alone = () => unit.run(adapter, names.tempPrefix);
+	return groups === undefined ? alone() : groups.decide(unit, alone);
+}
+
+/**
+ * Send the questions of every step together. A role that may not create
+ * temporary tables gets none: each step then meets PostgreSQL's refusal itself.
+ */
+async function askExpressionsTogether(
+	scope: PgsqlCanonicalizationScope,
+	targets: {
+		readonly checks: readonly CheckConstraintTarget[];
+		readonly defaults: readonly ColumnDefaultTarget[];
+		readonly desiredPredicates: readonly DesiredIndexPredicateTarget[];
+		readonly databasePredicates: readonly DatabaseIndexPredicateTarget[];
+	},
+	options: CanonicalizeExpressionSurfacesOptions | undefined,
+): Promise<ExpressionGroups | undefined> {
+	if (scope.sendGroupedText === undefined) return undefined;
+	const facts = await scope.scratchFacts();
+	if (!facts.mayCreateTemp) return undefined;
+	// Without a declared predicate, a live one is read under the session's own
+	// `standard_conforming_strings`, which a grouped text would change first.
+	if (
+		!facts.standardConformingStrings &&
+		targets.desiredPredicates.length === 0 &&
+		targets.databasePredicates.length > 0
+	)
+		return undefined;
+	const silent = { ...options, onWarning: () => {} };
+	const desiredPredicates = targets.desiredPredicates.map((target, index) => ({
+		target,
+		unit: desiredPredicateUnit(target, index, silent),
+	}));
+	const databasePredicates = targets.databasePredicates.map((target) => ({
+		target,
+		unit: databasePredicateUnit(target, silent),
+	}));
+	const desiredByModelKey = groupBy(
+		desiredPredicates,
+		({ target }) => target.modelKey,
+	);
+	const databaseByTable = groupBy(
+		databasePredicates,
+		({ target }) => target.tableName,
+	);
+	const units: ExpressionUnit<unknown>[] = [
+		...desiredPredicates.map(({ unit }) => unit),
+		...databasePredicates.map(({ unit }) => unit),
+		...predicateTablesToAlign(targets.desiredPredicates).map(
+			(target, tableIndex): ExpressionUnit<unknown> => ({
+				table: target.dbTableName,
+				run: async (tx, tempPrefix) => {
+					const desired = new Map<IndexIR, EngineCanonicalExpression>();
+					for (const { target: own, unit } of desiredByModelKey.get(
+						target.modelKey,
+					) ?? [])
+						desired.set(
+							own.index,
+							await tx.aside((scope) => unit.run(scope, tempPrefix)),
+						);
+					const live = new Map<IndexIR, EngineCanonicalExpression>();
+					for (const { target: own, unit } of databaseByTable.get(
+						target.dbTableName,
+					) ?? []) {
+						const text = await tx.aside((scope) => unit.run(scope, tempPrefix));
+						if (text !== undefined) live.set(own.index, text);
+					}
+					if (live.size === 0) return;
+					await alignPredicatesUnit(
+						target,
+						tableIndex,
+						desired,
+						live,
+						silent,
+					).run(tx, tempPrefix);
+				},
+			}),
+		),
+	];
+	targets.checks.forEach((target, index) => {
+		units.push(tableChecksUnit(target, index, silent, true));
+		// Asked with the declared texts, which it would otherwise wait for.
+		const live = liveCheckNames(target, target.dbCheckNames);
+		if (live.length > 0)
+			units.push({
+				table: target.dbTableName,
+				run: (tx) => readDatabaseChecks(tx, target, live, silent),
+			});
+	});
+	targets.defaults.forEach((target, targetIndex) => {
+		target.columns.forEach((column, columnIndex) => {
+			units.push(
+				columnDefaultUnit(target, targetIndex, column, columnIndex, silent),
+			);
+		});
+	});
+	const groups = new ExpressionGroups(
+		scope,
+		facts,
+		createCheckCanonicalizationNameScope().tempPrefix,
+		isExpressionGroupRefusal,
+	);
+	await groups.prepare(units);
+	return groups;
+}
+
+function groupBy<T>(
+	items: readonly T[],
+	keyOf: (item: T) => string,
+): ReadonlyMap<string, readonly T[]> {
+	const groups = new Map<string, T[]>();
+	for (const item of items) {
+		const own = groups.get(keyOf(item));
+		if (own === undefined) groups.set(keyOf(item), [item]);
+		else own.push(item);
+	}
+	return groups;
+}
+
+/** Whether the steps, sent one by one, can still tell what PostgreSQL refused. */
+function isExpressionGroupRefusal(error: unknown): boolean {
+	if (hasOnlyExpressionSqlStateErrors(error)) return true;
+	// A failure of another class beside the refusal, such as a cancellation, stays one.
+	return (
+		isScratchRelationSetupUnavailableError(error) &&
+		errorChain(error).every((item) => {
+			const code = pgErrorCode(item);
+			return code === undefined
+				? nestedErrors(item).length > 0 || isTempTableUnavailableErrorItem(item)
+				: code.startsWith('22') ||
+						code.startsWith('42') ||
+						isTempTableUnavailableErrorItem(item);
+		})
+	);
 }
 
 function unavailableExpressionIndexPredicateOutcomes(
@@ -1151,6 +1342,7 @@ async function canonicalizeColumnDefaults(
 	dbModel: ModelIR,
 	targets: readonly ColumnDefaultTarget[],
 	options: CanonicalizeExpressionSurfacesOptions | undefined,
+	groups?: ExpressionGroups,
 ): Promise<CanonicalizedExpressionModels> {
 	const desiredDefaults = new Map<
 		string,
@@ -1171,6 +1363,7 @@ async function canonicalizeColumnDefaults(
 			targetIndex,
 			options,
 			names,
+			groups,
 		);
 		for (const result of targetDefaults) {
 			if (result.status === 'canonicalised') {
@@ -1219,6 +1412,79 @@ async function canonicalizeColumnDefaults(
 	};
 }
 
+function desiredPredicateUnit(
+	target: DesiredIndexPredicateTarget,
+	targetIndex: number,
+	options: CanonicalizeExpressionSurfacesOptions | undefined,
+): ExpressionUnit<EngineCanonicalExpression> {
+	return {
+		table: target.dbTableName,
+		run: (scope, tempPrefix) =>
+			scope.transaction((tx) =>
+				canonicalizeIndexPredicate(tx, {
+					table: target.dbTableName,
+					predicate: target.predicate,
+					columns: target.modelTable.columns,
+					...(target.dbTable === undefined
+						? {}
+						: {
+								desiredTable: target.modelTable,
+								databaseTable: target.dbTable,
+							}),
+					tempPrefix: `${tempPrefix}_predicate_${targetIndex}`,
+					...(options === undefined ? {} : { options }),
+				}),
+			),
+	};
+}
+
+function databasePredicateUnit(
+	target: DatabaseIndexPredicateTarget,
+	options: CanonicalizeExpressionSurfacesOptions | undefined,
+): ExpressionUnit<EngineCanonicalExpression | undefined> {
+	return {
+		table: target.tableName,
+		run: (scope) =>
+			scope.underCatalogPath((tx) =>
+				deparseDatabaseIndexPredicate(
+					tx,
+					qualifiedRelationName(target.tableName, options),
+					indexPredicateName(target.index),
+				),
+			),
+	};
+}
+
+/** One target for each table that declares a predicate. */
+function predicateTablesToAlign(
+	targets: readonly DesiredIndexPredicateTarget[],
+): DesiredIndexPredicateTarget[] {
+	return [
+		...new Map(targets.map((target) => [target.dbTableName, target])).values(),
+	];
+}
+
+function alignPredicatesUnit(
+	target: DesiredIndexPredicateTarget,
+	tableIndex: number,
+	desired: Map<IndexIR, EngineCanonicalExpression>,
+	live: Map<IndexIR, EngineCanonicalExpression>,
+	options: CanonicalizeExpressionSurfacesOptions | undefined,
+): ExpressionUnit<void> {
+	return {
+		table: target.dbTableName,
+		run: (scope, tempPrefix) =>
+			alignTableIndexPredicates(
+				scope,
+				target,
+				desired,
+				live,
+				`${tempPrefix}_read_back_${tableIndex}`,
+				options,
+			),
+	};
+}
+
 /**
  * Canonicalise a partial-index predicate by letting PostgreSQL bind it against
  * a rollback-only scratch relation and then reading `pg_index.indpred`.  The
@@ -1233,6 +1499,7 @@ async function canonicalizeIndexPredicates(
 	desiredTargets: readonly DesiredIndexPredicateTarget[],
 	databaseTargets: readonly DatabaseIndexPredicateTarget[],
 	options: CanonicalizeExpressionSurfacesOptions | undefined,
+	groups: ExpressionGroups | undefined,
 ): Promise<
 	Pick<
 		CanonicalizedExpressionModels,
@@ -1257,21 +1524,12 @@ async function canonicalizeIndexPredicates(
 		const target = desiredTargets[targetIndex]!;
 		const indexName = indexPredicateName(target.index);
 		try {
-			const canonical = await adapter.transaction(async (tx) => {
-				return canonicalizeIndexPredicate(tx, {
-					table: target.dbTableName,
-					predicate: target.predicate,
-					columns: target.modelTable.columns,
-					...(target.dbTable === undefined
-						? {}
-						: {
-								desiredTable: target.modelTable,
-								databaseTable: target.dbTable,
-							}),
-					tempPrefix: `${names.tempPrefix}_predicate_${targetIndex}`,
-					...(options === undefined ? {} : { options }),
-				});
-			});
+			const canonical = await runExpressionUnit(
+				adapter,
+				groups,
+				desiredPredicateUnit(target, targetIndex, options),
+				names,
+			);
 			setCanonicalIndexPredicate(
 				desiredPredicates,
 				target.modelKey,
@@ -1321,19 +1579,22 @@ async function canonicalizeIndexPredicates(
 					reason: rejection.reason,
 				};
 				outcomes.push(outcome);
-				reportIndexPredicateCanonicalizationFailure(outcome, options);
+				reportIndexPredicateCanonicalizationFailure(
+					outcome,
+					options,
+					rejection,
+				);
 			}
 		}
 		return { desired, database, indexPredicateOutcomes: outcomes };
 	}
 
 	for (const target of databaseTargets) {
-		const canonical = await deparseWithCatalogSearchPath(adapter, (tx) =>
-			deparseDatabaseIndexPredicate(
-				tx,
-				qualifiedRelationName(target.tableName, options),
-				indexPredicateName(target.index),
-			),
+		const canonical = await runExpressionUnit(
+			adapter,
+			groups,
+			databasePredicateUnit(target, options),
+			names,
 		);
 		if (canonical === undefined) {
 			throw new Error('PostgreSQL did not return a canonical index predicate.');
@@ -1352,6 +1613,20 @@ async function canonicalizeIndexPredicates(
 		});
 	}
 
+	for (const [tableIndex, target] of predicateTablesToAlign(
+		desiredTargets,
+	).entries()) {
+		const own = desiredPredicates.get(target.modelKey);
+		const live = databasePredicates.get(target.dbTableName);
+		if (own === undefined || live === undefined) continue;
+		await runExpressionUnit(
+			adapter,
+			groups,
+			alignPredicatesUnit(target, tableIndex, own, live, options),
+			names,
+		);
+	}
+
 	return {
 		desired: cloneModelWithCanonicalIndexPredicates(desired, desiredPredicates),
 		database: cloneModelWithCanonicalIndexPredicates(
@@ -1362,9 +1637,240 @@ async function canonicalizeIndexPredicates(
 	};
 }
 
+/**
+ * Give every predicate of a table that reads back as the same text one text,
+ * the one a live index holds, so that the index comparison can pair them.
+ */
+async function alignTableIndexPredicates(
+	adapter: ExpressionScope,
+	target: DesiredIndexPredicateTarget,
+	desired: Map<IndexIR, EngineCanonicalExpression>,
+	live: Map<IndexIR, EngineCanonicalExpression>,
+	desiredTable: string,
+	options: CanonicalizationOptions | undefined,
+): Promise<void> {
+	if (
+		target.dbTable === undefined ||
+		everyPredicateIsLive(target.dbTableName, desired, live)
+	)
+		return;
+	const liveRelation = qualifiedRelationName(target.dbTableName, options);
+	const liveTable = `${desiredTable}_live`;
+	await createProjectedScratchRelation(adapter, {
+		tempTable: quoteIdent(desiredTable, 'table'),
+		desiredTable: target.modelTable,
+		databaseTable: target.dbTable,
+		liveRelation,
+		options,
+	});
+	await createLiveScratchRelation(adapter, liveTable, liveRelation);
+
+	const texts = [
+		[live, liveTable],
+		[desired, desiredTable],
+	] as const;
+	await adapter.announce(
+		texts.flatMap(([predicates, table]) =>
+			[...new Set(predicates.values())].map(
+				(text) => (tx: ExpressionScope) =>
+					readExpressionBack(tx, { text, table }),
+			),
+		),
+	);
+	const liveTextByReadBack = new Map<string, EngineCanonicalExpression>();
+	const alignedTexts: [
+		Map<IndexIR, EngineCanonicalExpression>,
+		Map<string, EngineCanonicalExpression>,
+	][] = [];
+	for (const [predicates, table] of texts) {
+		const aligned = new Map<string, EngineCanonicalExpression>();
+		for (const text of new Set(predicates.values())) {
+			const readBack = await readExpressionBack(adapter, { text, table });
+			if (readBack === undefined) continue;
+			if (predicates === live && !liveTextByReadBack.has(readBack))
+				liveTextByReadBack.set(readBack, text);
+			const liveText = liveTextByReadBack.get(readBack);
+			if (liveText !== undefined) aligned.set(text, liveText);
+		}
+		alignedTexts.push([predicates, aligned]);
+	}
+	// Written once every text is read, so that a table left halfway starts again
+	// from the texts PostgreSQL rendered.
+	for (const [predicates, aligned] of alignedTexts)
+		for (const [index, text] of [...predicates])
+			predicates.set(index, aligned.get(text) ?? text);
+}
+
+/**
+ * Whether each desired predicate has a live index of its own, text for text.
+ * The comparison pairs equal indexes by address first, so a live index at a
+ * declared address with another text has to be read back before that.
+ */
+function everyPredicateIsLive(
+	tableName: string,
+	desired: ReadonlyMap<IndexIR, EngineCanonicalExpression>,
+	live: ReadonlyMap<IndexIR, EngineCanonicalExpression>,
+): boolean {
+	const keyOf = (index: IndexIR, where: string) =>
+		indexComparisonKey({ ...index, where });
+	const liveKeys = new Map<string, string>();
+	const available = new Map<string, number>();
+	for (const [index, where] of live) {
+		const key = keyOf(index, where);
+		liveKeys.set(indexReplacementKey(tableName, index), key);
+		available.set(key, (available.get(key) ?? 0) + 1);
+	}
+	for (const [index, where] of desired) {
+		const key = keyOf(index, where);
+		const atAddress = liveKeys.get(indexReplacementKey(tableName, index));
+		if (atAddress !== undefined && atAddress !== key) return false;
+		const count = available.get(key) ?? 0;
+		if (count === 0) return false;
+		available.set(key, count - 1);
+	}
+	return true;
+}
+
+/** A text PostgreSQL rendered under the canonical deparse path. */
+export interface RenderedExpression {
+	readonly text: string;
+	/** The scratch table whose columns it names; a default names none. */
+	readonly table?: string;
+}
+
+/**
+ * Whether two texts PostgreSQL rendered stand for the same stored expression.
+ *
+ * PostgreSQL can render an expression as a text that it renders differently
+ * once it has read that text back: a varchar compared with a list keeps one
+ * array cast at the first reading and gets one cast per element at the next.
+ * A database holds either text, depending on how its object was created. So
+ * texts that differ still agree when both read back as the same text.
+ */
+export async function renderedExpressionsAgree(
+	adapter: ExpressionScope,
+	left: RenderedExpression,
+	right: RenderedExpression,
+): Promise<boolean> {
+	if (left.text === right.text) return true;
+	await adapter.announce([
+		(tx) => readExpressionBack(tx, left),
+		(tx) => readExpressionBack(tx, right),
+	]);
+	const readBack = await readExpressionBack(adapter, left);
+	return (
+		readBack !== undefined &&
+		readBack === (await readExpressionBack(adapter, right))
+	);
+}
+
+/** The same for two CHECK clauses, whose options must be equal. */
+export async function renderedChecksAgree(
+	adapter: ExpressionScope,
+	left: RenderedExpression,
+	right: RenderedExpression,
+): Promise<boolean> {
+	if (left.text === right.text) return true;
+	const conditions = checkConditions(left.text, right.text);
+	if (conditions === undefined) return false;
+	return renderedExpressionsAgree(
+		adapter,
+		{ ...left, text: conditions[0] },
+		{ ...right, text: conditions[1] },
+	);
+}
+
+/** The conditions of two CHECK clauses; undefined when their options differ. */
+function checkConditions(
+	left: string,
+	right: string,
+): readonly [string, string] | undefined {
+	const leftClause = CHECK_CLAUSE.exec(left);
+	const rightClause = CHECK_CLAUSE.exec(right);
+	return leftClause === null ||
+		rightClause === null ||
+		leftClause[2] !== rightClause[2]
+		? undefined
+		: [leftClause[1]!, rightClause[1]!];
+}
+
+const CHECK_CLAUSE = /^CHECK (\(.*\))( NO INHERIT)?$/su;
+
+/**
+ * Have PostgreSQL read one of its own texts and render it again; undefined
+ * when it refuses the text.
+ *
+ * A view is parsed and never planned, so the functions the expression calls
+ * are not run, as a CHECK or an index would run them; only the types of its
+ * literals read their text. The text is read under the search path it was
+ * rendered with, where its unqualified names mean what they meant then.
+ */
+function readExpressionBack(
+	adapter: ExpressionScope,
+	expression: RenderedExpression,
+): Promise<string | undefined> {
+	return adapter.aside((scope) => readBackThroughView(scope, expression));
+}
+
+async function readBackThroughView(
+	adapter: ExpressionScope,
+	{ text, table }: RenderedExpression,
+): Promise<string | undefined> {
+	const view = adapter.readBackViewName(text, table);
+	const from =
+		table === undefined
+			? ''
+			: ` FROM ${quoteIdent(table, 'table')} AS dbsp_row`;
+	await adapter.pinSettings();
+	try {
+		await adapter.underCatalogPath(async (tx) => {
+			try {
+				await tx.executeScratchDdl(
+					`CREATE TEMP VIEW ${quoteIdent(view, 'table')} AS SELECT (${text}) AS dbsp_expression${from}`,
+				);
+			} catch (error) {
+				throw markExpressionRejection(error, 'read_back') ?? error;
+			}
+		});
+	} catch (error) {
+		if (isSemanticExpressionRejection(error, 'read_back')) return undefined;
+		throw error;
+	}
+	const rows = await adapter.underCatalogPath((tx) =>
+		tx.readRendered({
+			sql: 'SELECT pg_catalog.pg_get_viewdef($1::pg_catalog.regclass, false) AS definition',
+			parameters: [view],
+			texts: [{ kind: 'view', relation: view, name: '' }],
+			scratch: true,
+			rows: ([definition]) => [{ definition: definition! }],
+		}),
+	);
+	const definition = rows[0]?.definition;
+	// The scratch tables of two texts have different names. Theirs is the last
+	// FROM, since nothing after it comes from the expression.
+	const end =
+		table === undefined
+			? definition?.length
+			: definition?.lastIndexOf('\n   FROM ');
+	if (definition === undefined || end === undefined || end < 0)
+		throw new Error('PostgreSQL did not return the expression it read back.');
+	return definition.slice(0, end);
+}
+
+/** The live relation's own columns, without the changes the migration makes. */
+async function createLiveScratchRelation(
+	adapter: ExpressionScope,
+	tempTableName: string,
+	liveRelation: string,
+): Promise<void> {
+	await adapter.executeScratchDdl(
+		`CREATE TEMP TABLE ${quoteIdent(tempTableName, 'table')} (LIKE ${liveRelation}) ON COMMIT DROP`,
+	);
+}
+
 /** Adapter-level predicate round trip shared by live comparison and evidence. */
 export async function canonicalizeIndexPredicate(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	request: {
 		readonly table: string;
 		readonly predicate: string;
@@ -1390,7 +1896,7 @@ export async function canonicalizeIndexPredicate(
 		requestedPredicate,
 		'canonicalized index WHERE predicate',
 	);
-	await adapter.executeRaw("SET LOCAL standard_conforming_strings TO 'on'");
+	await adapter.pinSettings();
 	const tempTableName = `${request.tempPrefix}_table`;
 	const tempIndexName = `${request.tempPrefix}_index`;
 	const tempTable = quoteIdent(tempTableName, 'table');
@@ -1451,14 +1957,17 @@ export async function canonicalizeIndexPredicate(
 			new StagedExpressionError('create_partial_index', error)
 		);
 	}
-	const rows = await deparseWithCatalogSearchPath(adapter, (tx) =>
-		tx.executeRaw<{ predicate: string }>(
-			`SELECT pg_catalog.pg_get_expr(ix.indpred, ix.indrelid, false) AS predicate
+	const rows = await adapter.underCatalogPath((tx) =>
+		tx.readRendered({
+			sql: `SELECT pg_catalog.pg_get_expr(ix.indpred, ix.indrelid, false) AS predicate
 			   FROM pg_catalog.pg_index ix
 			   JOIN pg_catalog.pg_class c ON c.oid = ix.indexrelid
 			  WHERE ix.indrelid = $1::pg_catalog.regclass AND c.relname = $2`,
-			[tempTableName, tempIndexName],
-		),
+			parameters: [tempTableName, tempIndexName],
+			texts: [{ kind: 'index', relation: tempTableName, name: tempIndexName }],
+			scratch: true,
+			rows: ([predicate]) => [{ predicate: predicate! }],
+		}),
 	);
 	const predicate = rows[0]?.predicate;
 	if (typeof predicate !== 'string') {
@@ -1483,7 +1992,7 @@ async function renderOwnedTableChecks(
 	},
 ): Promise<readonly RenderedOwnedTableCheck[]> {
 	if (request.checks.length === 0) return [];
-	await pinCanonicalizationSettings(adapter);
+	await adapter.pinSettings();
 
 	const live = await deparseOwnedTableChecks(
 		adapter,
@@ -1536,7 +2045,7 @@ async function renderOwnedTableChecks(
 
 	if (tempNamesByPhysicalName.size > 0) {
 		const tempNames = [...tempNamesByPhysicalName.values()];
-		const rows = await deparseWithCatalogSearchPath(adapter, (tx) =>
+		const rows = await adapter.underCatalogPath((tx) =>
 			tx.executeRaw<{ name: string; expression: string }>(
 				`SELECT conname AS name, pg_get_constraintdef(oid, false) AS expression
 				   FROM pg_catalog.pg_constraint
@@ -1559,20 +2068,25 @@ async function renderOwnedTableChecks(
 		}
 	}
 
-	return request.checks.map((check) => {
-		const liveCheck = live.checks.get(check.physicalName);
-		if (liveCheck === undefined)
-			return { physicalName: check.physicalName, state: 'absent' };
-		const declared = declaredByPhysicalName.get(check.physicalName);
-		if (declared === undefined)
-			return { physicalName: check.physicalName, state: 'unrenderable' };
-		if (declared !== stripNotValidSuffix(liveCheck.expression))
-			return { physicalName: check.physicalName, state: 'definition-mismatch' };
-		return {
-			physicalName: check.physicalName,
-			state: liveCheck.validated ? 'healthy' : 'unvalidated',
-		};
-	});
+	const rendered: RenderedOwnedTableCheck[] = [];
+	for (const { physicalName } of request.checks) {
+		const liveCheck = live.checks.get(physicalName);
+		const declared = declaredByPhysicalName.get(physicalName);
+		let state: RenderedOwnedTableCheck['state'];
+		if (liveCheck === undefined) state = 'absent';
+		else if (declared === undefined) state = 'unrenderable';
+		else if (
+			!(await renderedChecksAgree(
+				adapter,
+				{ text: declared, table: tempTableName },
+				{ text: liveCheck.expression, table: tempTableName },
+			))
+		)
+			state = 'definition-mismatch';
+		else state = liveCheck.validated ? 'healthy' : 'unvalidated';
+		rendered.push({ physicalName, state });
+	}
+	return rendered;
 }
 
 async function deparseOwnedTableChecks(
@@ -1596,7 +2110,7 @@ async function deparseOwnedTableChecks(
 	);
 	if (!requireServerBoolean(relation[0]?.exists, 'reading the table checks'))
 		return { exists: false, checks: new Map() };
-	const rows = await deparseWithCatalogSearchPath(adapter, (tx) =>
+	const rows = await adapter.underCatalogPath((tx) =>
 		tx.executeRaw<{
 			name: string;
 			expression: string;
@@ -1630,17 +2144,20 @@ async function deparseOwnedTableChecks(
 }
 
 async function deparseDatabaseIndexPredicate(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	relationName: string,
 	indexName: string,
 ): Promise<EngineCanonicalExpression | undefined> {
-	const rows = await adapter.executeRaw<{ predicate: string | null }>(
-		`SELECT pg_catalog.pg_get_expr(ix.indpred, ix.indrelid, false) AS predicate
+	const rows = await adapter.readRendered<{ predicate: string | null }>({
+		sql: `SELECT pg_catalog.pg_get_expr(ix.indpred, ix.indrelid, false) AS predicate
 		   FROM pg_catalog.pg_index ix
 		   JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
 		  WHERE ix.indrelid = $1::pg_catalog.regclass AND i.relname = $2`,
-		[relationName, indexName],
-	);
+		parameters: [relationName, indexName],
+		texts: [{ kind: 'index', relation: relationName, name: indexName }],
+		scratch: false,
+		rows: ([predicate]) => [{ predicate: predicate! }],
+	});
 	return typeof rows[0]?.predicate === 'string'
 		? engineCanonicalExpression(rows[0].predicate)
 		: undefined;
@@ -1648,12 +2165,12 @@ async function deparseDatabaseIndexPredicate(
 
 /** Read an existing partial-index predicate under the canonical deparse path. */
 export async function deparseIndexPredicate(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	relationName: string,
 	indexName: string,
 	_options?: CanonicalizationOptions,
 ): Promise<EngineCanonicalExpression | undefined> {
-	return deparseWithCatalogSearchPath(adapter, (tx) =>
+	return adapter.underCatalogPath((tx) =>
 		deparseDatabaseIndexPredicate(tx, relationName, indexName),
 	);
 }
@@ -1676,12 +2193,37 @@ type CanonicalColumnDefault =
 			readonly reason: unknown;
 	  };
 
+function columnDefaultUnit(
+	target: ColumnDefaultTarget,
+	targetIndex: number,
+	column: TableIR['columns'][number],
+	columnIndex: number,
+	options: CanonicalizeExpressionSurfacesOptions | undefined,
+): ExpressionUnit<CanonicalColumnDefault> {
+	return {
+		table: target.dbTableName,
+		run: (scope, tempPrefix) =>
+			scope.transaction((tx) =>
+				canonicalizeColumnDefault(
+					tx,
+					target,
+					targetIndex,
+					column,
+					columnIndex,
+					options,
+					{ tempPrefix },
+				),
+			),
+	};
+}
+
 async function canonicalizeTableDefaultsBestEffort(
 	adapter: PgsqlCanonicalizationScope,
 	target: ColumnDefaultTarget,
 	targetIndex: number,
 	options: CanonicalizeExpressionSurfacesOptions | undefined,
 	names: CheckCanonicalizationNameScope,
+	groups: ExpressionGroups | undefined,
 ): Promise<CanonicalColumnDefault[]> {
 	const results: CanonicalColumnDefault[] = [];
 	for (
@@ -1693,16 +2235,11 @@ async function canonicalizeTableDefaultsBestEffort(
 		const databaseColumnName = column.name;
 		try {
 			results.push(
-				await adapter.transaction((tx) =>
-					canonicalizeColumnDefault(
-						tx,
-						target,
-						targetIndex,
-						column,
-						columnIndex,
-						options,
-						names,
-					),
+				await runExpressionUnit(
+					adapter,
+					groups,
+					columnDefaultUnit(target, targetIndex, column, columnIndex, options),
+					names,
 				),
 			);
 		} catch (error) {
@@ -1717,7 +2254,7 @@ async function canonicalizeTableDefaultsBestEffort(
 }
 
 async function canonicalizeColumnDefault(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	target: ColumnDefaultTarget,
 	targetIndex: number,
 	column: TableIR['columns'][number],
@@ -1781,7 +2318,7 @@ async function canonicalizeColumnDefault(
 		throw markExpressionRejection(error, 'alter_column_set_default') ?? error;
 	}
 
-	const defaults = await deparseWithCatalogSearchPath(adapter, (tx) =>
+	const defaults = await adapter.underCatalogPath((tx) =>
 		deparseColumnDefaults(
 			tx,
 			tempTableName,
@@ -1814,18 +2351,28 @@ async function canonicalizeColumnDefault(
 			reason: outcome.reason,
 		};
 	}
+	let desired = defaults.desired;
+	if (
+		defaults.database !== undefined &&
+		(await renderedExpressionsAgree(
+			adapter,
+			{ text: desired },
+			{ text: defaults.database },
+		))
+	)
+		desired = defaults.database;
 	return {
 		side: 'desired',
 		modelColumnName: column.name,
 		databaseColumnName,
-		desired: defaults.desired,
+		desired,
 		...(defaults.database === undefined ? {} : { database: defaults.database }),
 		status: 'canonicalised',
 	};
 }
 
 async function deparseColumnDefaults(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	tempTableName: string,
 	columnName: string,
 	databaseRelationName: string | undefined,
@@ -1839,20 +2386,34 @@ async function deparseColumnDefaults(
 			? []
 			: [['database', databaseRelationName]]),
 	] as const;
-	const rows = await adapter.executeRaw<{ source: string; expression: string }>(
-		`SELECT source, pg_get_expr(d.adbin, d.adrelid, false) AS expression
+	const rows = await adapter.readRendered<{
+		source: string;
+		expression: string;
+	}>({
+		sql: `SELECT source, pg_get_expr(d.adbin, d.adrelid, false) AS expression
 		   FROM unnest($1::text[], $2::text[]) AS relation(source, name)
 		   JOIN pg_attrdef d ON d.adrelid = relation.name::regclass
 		   JOIN pg_attribute a
 		     ON a.attrelid = d.adrelid
 		    AND a.attnum = d.adnum
 		  WHERE a.attname = $3`,
-		[
+		parameters: [
 			relations.map(([source]) => source),
 			relations.map(([, relationName]) => relationName),
 			columnName,
 		],
-	);
+		texts: relations.map(([, relation]) => ({
+			kind: 'default',
+			relation,
+			name: columnName,
+		})),
+		scratch: true,
+		rows: (texts) =>
+			relations.map(([source], position) => ({
+				source,
+				expression: texts[position]!,
+			})),
+	});
 	const defaults = new Map(
 		rows.map((row) => [row.source, engineCanonicalExpression(row.expression)]),
 	);
@@ -1895,8 +2456,52 @@ function collectCheckConstraintTargets(
 	return targets;
 }
 
+function tableChecksUnit(
+	target: CheckConstraintTarget,
+	targetIndex: number,
+	options: CanonicalizationOptions | undefined,
+	canonicalizeDatabaseChecks: boolean,
+): ExpressionUnit<CanonicalizedTableChecks | undefined> {
+	return {
+		table: target.dbTableName,
+		run: (scope, tempPrefix) =>
+			canonicalizeTableChecksBestEffort(
+				scope,
+				target,
+				targetIndex,
+				options,
+				{ tempPrefix },
+				canonicalizeDatabaseChecks,
+			),
+	};
+}
+
+/** The names among these that the live table has a CHECK under, in their order. */
+function liveCheckNames(
+	target: CheckConstraintTarget,
+	names: readonly string[],
+): string[] {
+	const live = target.dbTable?.checkConstraints ?? [];
+	return names.filter((name) => live.some((check) => check.name === name));
+}
+
+function readDatabaseChecks(
+	adapter: ExpressionScope,
+	target: CheckConstraintTarget,
+	names: readonly string[],
+	options: CanonicalizationOptions | undefined,
+): Promise<Map<string, string>> {
+	return adapter.underCatalogPath((tx) =>
+		deparseDatabaseChecks(
+			tx,
+			qualifiedRelationName(target.dbTableName, options),
+			names,
+		),
+	);
+}
+
 async function canonicalizeTableChecksBestEffort(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	target: CheckConstraintTarget,
 	targetIndex: number,
 	options: CanonicalizationOptions | undefined,
@@ -1905,7 +2510,7 @@ async function canonicalizeTableChecksBestEffort(
 ): Promise<CanonicalizedTableChecks | undefined> {
 	try {
 		return await adapter.transaction(async (tx) => {
-			await pinCanonicalizationSettings(tx);
+			await tx.pinSettings();
 			return canonicalizeTableChecks(
 				tx,
 				target,
@@ -1935,7 +2540,7 @@ async function canonicalizeTableChecksBestEffort(
 }
 
 async function canonicalizeTableChecks(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	target: CheckConstraintTarget,
 	targetIndex: number,
 	options: CanonicalizationOptions | undefined,
@@ -2013,19 +2618,18 @@ async function canonicalizeTableChecks(
 		return { desired: canonicalChecks };
 	}
 
-	const rows = await deparseWithCatalogSearchPath(adapter, (tx) =>
-		tx.executeRaw<{
-			name: string;
-			expression: string;
-		}>(
-			`SELECT conname AS name,
+	const rows = await adapter.underCatalogPath((tx) =>
+		tx.readRendered({
+			sql: `SELECT conname AS name,
 		        pg_get_constraintdef(oid, false) AS expression
 		   FROM pg_constraint
 		  WHERE conrelid = $1::regclass
 		    AND conname = ANY($2::text[])
 		  ORDER BY array_position($2::text[], conname)`,
-			[tempTableName, tempConstraintNames],
-		),
+			parameters: [tempTableName, tempConstraintNames],
+			...constraintTexts(tempTableName, tempConstraintNames),
+			scratch: true,
+		}),
 	);
 
 	const canonicalByTempName = new Map(
@@ -2061,20 +2665,18 @@ async function canonicalizeTableChecks(
 	}
 
 	const canonicalDatabaseChecks = [...(target.dbTable.checkConstraints ?? [])];
-	const matchingDatabaseCheckNames = [...tempConstraintNamesByIndex.keys()]
-		.map((index) => target.dbCheckNames[index]!)
-		.filter((name) =>
-			canonicalDatabaseChecks.some((check) => check.name === name),
-		);
+	const matchingDatabaseCheckNames = liveCheckNames(
+		target,
+		[...tempConstraintNamesByIndex.keys()].map(
+			(index) => target.dbCheckNames[index]!,
+		),
+	);
 	if (matchingDatabaseCheckNames.length > 0) {
-		const databaseExpressions = await deparseWithCatalogSearchPath(
+		const databaseExpressions = await readDatabaseChecks(
 			adapter,
-			(tx) =>
-				deparseDatabaseChecks(
-					tx,
-					qualifiedRelationName(target.dbTableName, options),
-					matchingDatabaseCheckNames,
-				),
+			target,
+			matchingDatabaseCheckNames,
+			options,
 		);
 		for (let i = 0; i < canonicalDatabaseChecks.length; i++) {
 			const databaseCheck = canonicalDatabaseChecks[i]!;
@@ -2087,21 +2689,76 @@ async function canonicalizeTableChecks(
 		}
 	}
 
+	const liveTableName = `${tempTableName}_live`;
+	const different = [...tempConstraintNamesByIndex.keys()].flatMap((i) => {
+		const live = canonicalDatabaseChecks.find(
+			(candidate) => candidate.name === target.dbCheckNames[i],
+		);
+		return live === undefined ||
+			!isEngineCanonicalCheck(live) ||
+			live.expression === canonicalChecks[i]!.expression ||
+			checkConditions(canonicalChecks[i]!.expression, live.expression) ===
+				undefined
+			? []
+			: [{ i, live: live.expression }];
+	});
+	if (different.length > 0) {
+		await createLiveScratchRelation(
+			adapter,
+			liveTableName,
+			qualifiedRelationName(target.dbTableName, options),
+		);
+		const agree = (
+			scope: ExpressionScope,
+			{ i, live }: (typeof different)[number],
+		) =>
+			renderedChecksAgree(
+				scope,
+				{ text: canonicalChecks[i]!.expression, table: tempTableName },
+				{ text: live, table: liveTableName },
+			);
+		await adapter.announce(different.map((pair) => (tx) => agree(tx, pair)));
+		for (const pair of different)
+			if (await agree(adapter, pair))
+				canonicalChecks[pair.i] = markEngineCanonicalCheck({
+					...canonicalChecks[pair.i]!,
+					expression: pair.live,
+				});
+	}
+
 	return { desired: canonicalChecks, database: canonicalDatabaseChecks };
 }
 
+function constraintTexts(
+	relation: string,
+	names: readonly string[],
+): Pick<
+	RenderedTextRead<{ name: string; expression: string }>,
+	'texts' | 'rows'
+> {
+	return {
+		texts: names.map((name) => ({ kind: 'constraint', relation, name })),
+		rows: (texts) =>
+			names.map((name, position) => ({ name, expression: texts[position]! })),
+	};
+}
+
 async function deparseDatabaseChecks(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	relationName: string,
 	constraintNames: readonly string[],
 ): Promise<Map<string, string>> {
-	const rows = await adapter.executeRaw<{ name: string; expression: string }>(
-		`SELECT conname AS name,
+	const rows = await adapter.readRendered<{ name: string; expression: string }>(
+		{
+			sql: `SELECT conname AS name,
 		        pg_get_constraintdef(oid, false) AS expression
 		   FROM pg_constraint
 		  WHERE conrelid = $1::regclass
 		    AND conname = ANY($2::text[])`,
-		[relationName, constraintNames],
+			parameters: [relationName, constraintNames],
+			...constraintTexts(relationName, constraintNames),
+			scratch: false,
+		},
 	);
 	const expressions = new Map<string, string>();
 	for (const row of rows) {
@@ -2170,7 +2827,7 @@ function toScratchColumn(
  * expression currently under proof is the sole SET DEFAULT operation.
  */
 async function createProjectedScratchRelation(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	request: {
 		readonly tempTable: string;
 		readonly desiredTable: TableIR;
@@ -2231,7 +2888,7 @@ async function createProjectedScratchRelation(
 
 /** Desired-shape construction remains necessary only when no live relation exists. */
 async function createDesiredScratchRelation(
-	adapter: PgsqlCanonicalizationScope,
+	adapter: ExpressionScope,
 	tempTable: string,
 	table: TableIR,
 	options: CanonicalizationOptions | undefined,
@@ -2371,12 +3028,6 @@ function missingDesiredSequences(
 	return missing;
 }
 
-async function pinCanonicalizationSettings(
-	adapter: PgsqlCanonicalizationScope,
-): Promise<void> {
-	await adapter.executeRaw("SET LOCAL standard_conforming_strings TO 'on'");
-}
-
 /**
  * PostgreSQL's deparsers omit qualification for objects visible through the
  * current search path. Canonical expressions are later emitted by a different
@@ -2387,7 +3038,7 @@ async function pinCanonicalizationSettings(
  * searches its temporary schema first for relation lookup even when `pg_temp`
  * is not listed explicitly.
  */
-async function deparseWithCatalogSearchPath<T>(
+export async function deparseWithCatalogSearchPath<T>(
 	adapter: PgsqlCanonicalizationScope,
 	deparse: (adapter: PgsqlCanonicalizationScope) => Promise<T>,
 ): Promise<T> {
@@ -2440,6 +3091,13 @@ function createCheckCanonicalizationNameScope(): CheckCanonicalizationNameScope 
 	};
 }
 
+/** Name one object for a reader who only gets the text of a warning. */
+function namedOnTable(kind: string, name: string, table: string): string {
+	const quoted = (text: string) =>
+		`"${escapeDiagnosticText(text).replaceAll('"', '""')}"`;
+	return `${kind} ${quoted(name)} on table ${quoted(table)}`;
+}
+
 function reportCanonicalizationFailure(
 	target: CheckConstraintTarget,
 	cause: unknown,
@@ -2458,8 +3116,7 @@ function reportConstraintCanonicalizationFailure(
 ): void {
 	const dbCheckName = target.dbCheckNames[checkIndex]!;
 	const message =
-		'Could not canonicalize one CHECK constraint with PostgreSQL; falling back to best-effort raw string comparison. ' +
-		'Inspect the warning table and constraint fields for its identity. ' +
+		`Could not canonicalize ${namedOnTable('CHECK constraint', dbCheckName, target.dbTableName)} with PostgreSQL; falling back to best-effort raw string comparison. ` +
 		`Reason: ${errorMessage(cause)}`;
 	const warning: CheckConstraintCanonicalizationWarning = {
 		table: target.dbTableName,
@@ -2488,8 +3145,7 @@ function reportColumnDefaultCanonicalizationFailure(
 ): void {
 	const columnName = column.name;
 	const message =
-		'Could not canonicalize one column default with PostgreSQL; falling back to verbatim raw comparison. ' +
-		'Inspect the warning table and name fields for its identity. ' +
+		`Could not canonicalize ${namedOnTable('the default of column', columnName, target.dbTableName)} with PostgreSQL; falling back to verbatim raw comparison. ` +
 		`Reason: ${errorMessage(cause)}`;
 	const warning: ColumnDefaultCanonicalizationWarning = {
 		table: target.dbTableName,
@@ -2522,9 +3178,8 @@ function reportUnavailableColumnDefault(
 				? 'with PostgreSQL; strict canonicalization refused raw comparison for this column. '
 				: 'with PostgreSQL; falling back to verbatim raw comparison for this column. ';
 	const message =
-		'Could not canonicalize one column default ' +
+		`Could not canonicalize ${namedOnTable('the default of column', outcome.column, outcome.table)} ` +
 		comparisonMessage +
-		'Inspect the warning table and name fields for its identity. ' +
 		`Reason: ${errorMessage(cause)}`;
 	const warning: ColumnDefaultCanonicalizationWarning = {
 		table: outcome.table,
@@ -2549,16 +3204,26 @@ function reportIndexPredicateCanonicalizationFailure(
 		{ readonly status: 'unavailable' | 'rejected' }
 	>,
 	options: CanonicalizeExpressionSurfacesOptions | undefined,
+	/** The refused predicate that left this one unread. */
+	refusedFirst?: { readonly index: string; readonly table: string },
 ): void {
 	const refused = options?.requireCanonicalization === true;
+	const predicate = namedOnTable(
+		`the ${outcome.side === 'desired' ? 'declared' : 'live'} predicate of index`,
+		outcome.index,
+		outcome.table,
+	);
 	const message =
-		'Could not canonicalize one partial-index predicate with PostgreSQL; ' +
+		(refusedFirst === undefined
+			? `Could not canonicalize ${predicate} with PostgreSQL; `
+			: `Did not canonicalize ${predicate} because PostgreSQL refused ${namedOnTable('the declared predicate of index', refusedFirst.index, refusedFirst.table)}; `) +
 		(outcome.status === 'rejected'
 			? 'the live migration is refused. '
 			: refused
 				? 'strict canonicalization refused raw comparison. '
-				: 'the live comparison restarts from both raw models. ') +
-		'Inspect the warning table and name fields for its identity. ' +
+				: outcome.unavailableCause === 'expression-keyed'
+					? 'falling back to raw comparison for this predicate. '
+					: 'the live comparison restarts from both raw models. ') +
 		`Reason: ${errorMessage(outcome.reason)}`;
 	const warning: IndexPredicateCanonicalizationWarning = {
 		table: outcome.table,

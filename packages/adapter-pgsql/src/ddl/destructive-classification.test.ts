@@ -49,10 +49,13 @@ const FROZEN_CHANGE_KIND_CLASSIFICATIONS: Readonly<
 	drop_policy: 'refuses',
 	foreign_key_not_enforced: 'refuses',
 	foreign_key_name_mismatch: 'refuses',
+	foreign_key_name_taken: 'refuses',
+	foreign_key_ambiguous: 'refuses',
 	undeclared_temporal_foreign_key: 'refuses',
 	partition_change: 'refuses',
 	undeclared_partition: 'refuses',
 	enum_value_removal: 'refuses',
+	enum_value_order: 'refuses',
 	extension_schema_mismatch: 'refuses',
 	unique_constraint_mismatch: 'refuses',
 };

@@ -7,6 +7,7 @@
  */
 
 import type { EngineEvent } from '../engine/engine-types.js';
+import { MAX_DISPLAYED_ROWS } from '../result-formatter.js';
 
 /** Maximum number of entries kept in memory. */
 const MAX_ENTRIES = 100;
@@ -16,6 +17,18 @@ export interface ConversationEntry {
 	timestamp: Date;
 	input: string;
 	events: EngineEvent[];
+}
+
+/** Keep of a result only the rows that the conversation can show. */
+function withDisplayedRows(event: EngineEvent): EngineEvent {
+	if (
+		event.type !== 'execution-result' ||
+		event.result.rows.length <= MAX_DISPLAYED_ROWS
+	) {
+		return event;
+	}
+	const rows = event.result.rows.slice(0, MAX_DISPLAYED_ROWS);
+	return { ...event, result: { ...event.result, rows } };
 }
 
 export class ConversationManager {
@@ -44,7 +57,7 @@ export class ConversationManager {
 	appendEvent(entryId: number, event: EngineEvent): void {
 		const entry = this.entries.find((e) => e.id === entryId);
 		if (entry) {
-			entry.events.push(event);
+			entry.events.push(withDisplayedRows(event));
 		}
 	}
 

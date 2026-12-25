@@ -79,6 +79,8 @@ export type DriftType =
 	| 'constraint_validation_mismatch'
 	| 'fk_not_enforced'
 	| 'fk_name_mismatch'
+	| 'fk_name_taken'
+	| 'fk_ambiguous'
 	| 'fk_temporal_undeclared'
 	// Row-Level Security
 	| 'rls_enabled_mismatch'
@@ -105,7 +107,7 @@ export interface DriftIssue {
 }
 
 export interface VerifyResult {
-	/** Whether the schema matches the database */
+	/** Whether no issue is an error: warnings and infos leave it true */
 	valid: boolean;
 	/** List of drift issues found */
 	issues: DriftIssue[];
@@ -163,6 +165,7 @@ const CHANGE_TO_DRIFT: Record<
 	create_enum: { type: 'missing_enum_in_db', severity: 'error' },
 	alter_enum_add_value: { type: 'enum_value_mismatch', severity: 'warning' },
 	enum_value_removal: { type: 'enum_value_mismatch', severity: 'warning' },
+	enum_value_order: { type: 'enum_value_mismatch', severity: 'warning' },
 	drop_enum: { type: 'missing_enum_in_schema', severity: 'warning' },
 	// Column enhancements
 	alter_column_collation: { type: 'collation_mismatch', severity: 'warning' },
@@ -191,6 +194,8 @@ const CHANGE_TO_DRIFT: Record<
 	},
 	foreign_key_not_enforced: { type: 'fk_not_enforced', severity: 'error' },
 	foreign_key_name_mismatch: { type: 'fk_name_mismatch', severity: 'error' },
+	foreign_key_name_taken: { type: 'fk_name_taken', severity: 'error' },
+	foreign_key_ambiguous: { type: 'fk_ambiguous', severity: 'error' },
 	undeclared_temporal_foreign_key: {
 		type: 'fk_temporal_undeclared',
 		severity: 'warning',
@@ -306,6 +311,8 @@ export function verifyFromDiff(
 const RAW_CATALOGUE_TEXT: ReadonlySet<DriftIssue['type']> = new Set([
 	'fk_not_enforced',
 	'fk_name_mismatch',
+	'fk_name_taken',
+	'fk_ambiguous',
 	'fk_temporal_undeclared',
 	'extension_schema_mismatch',
 	'missing_unique_constraint',
@@ -323,12 +330,19 @@ function issueText(issue: DriftIssue): string {
 }
 
 export function formatVerifyResult(result: VerifyResult): string {
+	const errors = result.issues.filter((i) => i.severity === 'error');
+	const warnings = result.issues.filter((i) => i.severity === 'warning');
+	const infos = result.issues.filter((i) => i.severity === 'info');
 	const lines: string[] = [];
 
-	if (result.valid) {
-		lines.push('✅ Schema matches database');
-	} else {
+	if (errors.length > 0) {
 		lines.push('❌ Schema drift detected');
+	} else if (warnings.length > 0) {
+		lines.push('⚠️  Schema drift detected (no errors)');
+	} else if (infos.length > 0) {
+		lines.push('ℹ️  Schema drift detected (info only)');
+	} else {
+		lines.push('✅ Schema matches database');
 	}
 
 	lines.push('');
@@ -339,10 +353,6 @@ export function formatVerifyResult(result: VerifyResult): string {
 	if (result.issues.length === 0) {
 		lines.push('No issues found.');
 	} else {
-		const errors = result.issues.filter((i) => i.severity === 'error');
-		const warnings = result.issues.filter((i) => i.severity === 'warning');
-		const infos = result.issues.filter((i) => i.severity === 'info');
-
 		if (errors.length > 0) {
 			lines.push(`❌ ${errors.length} error(s):`);
 			for (const issue of errors) {

@@ -21,6 +21,7 @@ import type {
 	ExtensionIR,
 	ForeignKeyIR,
 	IndexIR,
+	IntrospectionResult,
 	LogicalIdentity,
 	ModelIR,
 	OnDeleteAction,
@@ -55,6 +56,7 @@ import {
 } from './physical-model/automatic-indexes.js';
 import { makeObjectName } from './physical-model/index.js';
 import {
+	observedPgUniqueConstraintsByTable,
 	type PgObservedConstraints,
 	pgObservedConstraints,
 } from './physical-model/observed-constraints.js';
@@ -120,6 +122,9 @@ export interface IntrospectedModelIR extends ModelIR {
 	 * filled by this introspection; a live comparison refuses any live foreign key it examines without its fact.
 	 */
 	readonly foreignKeyFacts?: readonly PgLiveForeignKeyFact[];
+	readonly uniqueConstraints?: NonNullable<
+		IntrospectionResult['uniqueConstraints']
+	>;
 }
 
 // ============================================================================
@@ -487,6 +492,7 @@ interface RawPartition {
 	partitioned?: boolean;
 	ancestor_schemas?: string[];
 	ancestor_names?: string[];
+	constraint_names?: string[];
 	key_owner_schema?: string | null;
 	key_owner_name?: string | null;
 	extension?: string | null;
@@ -972,6 +978,8 @@ async function queryAllCatalogs(
 			   c.relkind = 'p' AS partitioned,
 			   ancestor.schemas AS ancestor_schemas,
 			   ancestor.names AS ancestor_names,
+			   ARRAY(SELECT k.conname::pg_catalog.text FROM pg_constraint k
+			          WHERE k.conrelid = c.oid ORDER BY k.conname) AS constraint_names,
 			   key_owner.schema AS key_owner_schema,
 			   key_owner.name AS key_owner_name,
 			   (SELECT e.extname::pg_catalog.text
@@ -1003,6 +1011,8 @@ async function queryAllCatalogs(
 			   SELECT kn.nspname::pg_catalog.text AS schema, kc.relname::pg_catalog.text AS name
 			     FROM parent
 			     JOIN pg_constraint k ON k.oid = parent.oid AND k.conparentid = 0
+			      -- On PostgreSQL 15, the parent of a primary key can be a UNIQUE constraint.
+			      AND k.contype = 'p'
 			     JOIN pg_class kc ON kc.oid = k.conrelid
 			     JOIN pg_namespace kn ON kn.oid = kc.relnamespace
 			 ) key_owner ON true
@@ -1301,6 +1311,9 @@ function buildTableCatalogMap(
 			})),
 			...(row.extension ? { extension: row.extension } : {}),
 			...(inherited ? { inheritedForeignKeys: inherited } : {}),
+			...(row.constraint_names === undefined
+				? {}
+				: { constraintNames: row.constraint_names }),
 			...(row.key_owner_schema && row.key_owner_name
 				? {
 						primaryKeyOwner: {
@@ -2354,7 +2367,7 @@ async function readIntrospectionCatalog(
 	);
 
 	const foreignKeyFacts = liveForeignKeyFacts(raw.fks, schema);
-	return Object.assign(modelIR, {
+	const model = Object.assign(modelIR, {
 		// Beside the IR, as an own enumerable field, so a spread of the result keeps it.
 		foreignKeyFacts,
 		[pgIndexInventory]: raw.indexInventory,
@@ -2385,6 +2398,9 @@ async function readIntrospectionCatalog(
 		hierarchies,
 		introspectedAt: new Date(),
 		warnings,
+	});
+	return Object.assign(model, {
+		uniqueConstraints: observedPgUniqueConstraintsByTable(model),
 	}) as IntrospectedModelIR;
 }
 

@@ -51,6 +51,7 @@ import {
 	onTestFinished,
 	vi,
 } from 'vitest';
+
 import { readPgIndexInventory } from '../../packages/adapter-pgsql/src/introspection.js';
 import {
 	connect,
@@ -2909,6 +2910,65 @@ export default { ...schema({}), model: new ModelIRImpl(
 		expect(
 			diff.changes.filter(({ kind }) => kind === 'drop_primary_key'),
 		).toMatchObject([{ table: 'orders_2024_q1' }]);
+	});
+
+	it('reports the primary key of a partition whose owner is a homonym in another schema (#1847)', async () => {
+		const pool = await getTestPool();
+		const archive = `${SCHEMA}_archive`;
+		const columns = [column('year', 'integer')];
+		await pool.query(`CREATE SCHEMA "${archive}"`);
+		try {
+			await pool.query(
+				`CREATE TABLE "${archive}"."orders" (year integer NOT NULL, PRIMARY KEY (year)) PARTITION BY RANGE (year);
+				 CREATE TABLE "${SCHEMA}"."orders_2024" PARTITION OF "${archive}"."orders" FOR VALUES FROM (2024) TO (2025);
+				 CREATE TABLE "${SCHEMA}"."orders" (year integer NOT NULL, PRIMARY KEY (year))`,
+			);
+			const diff = await changes(
+				model([
+					table('orders', columns, { primaryKey: 'year' }),
+					table('orders_2024', columns),
+				]),
+			);
+			expect(
+				diff.changes.filter(({ kind }) => kind === 'drop_primary_key'),
+			).toMatchObject([{ table: 'orders_2024' }]);
+		} finally {
+			await pool.query(`DROP SCHEMA "${archive}" CASCADE`);
+		}
+	});
+
+	it('reads the catalogue once to plan the adoption of tables without a primary key (#1847)', async () => {
+		const pool = await getTestPool();
+		const columns = [column('year', 'integer')];
+		const names = ['orders', 'invoices'];
+		await migratePgInternal(pool, model([table('customers', columns)]), {
+			schema: SCHEMA,
+			initialize: 'pristine',
+		});
+		for (const name of names)
+			await pool.query(
+				`CREATE TABLE "${SCHEMA}"."${name}" (year integer NOT NULL)`,
+			);
+		const query = vi.spyOn(Client.prototype, 'query');
+		try {
+			await expect(
+				migratePgInternal(
+					pool,
+					model([
+						table('customers', columns),
+						...names.map((name) => table(name, columns, { adopt: true })),
+					]),
+					{ schema: SCHEMA, mode: 'check' },
+				),
+			).resolves.toMatchObject({ kind: 'would-apply' });
+			expect(
+				query.mock.calls.filter(([statement]) =>
+					JSON.stringify(statement)?.includes('partition_lookup_columns'),
+				),
+			).toHaveLength(1);
+		} finally {
+			query.mockRestore();
+		}
 	});
 
 	it.each([

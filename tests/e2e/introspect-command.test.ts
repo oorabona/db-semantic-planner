@@ -347,6 +347,113 @@ void dbSchema.tables.parents.child;
 		);
 	});
 
+	it('recreates the type of each foreign key column, and a chain of shared primary keys (#1743, #1530)', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".departments (department_key uuid PRIMARY KEY, id integer UNIQUE NOT NULL);
+			CREATE TABLE "${source}".employees (
+				id integer PRIMARY KEY, department_id integer REFERENCES "${source}".departments (id)
+			);
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".middle (id integer PRIMARY KEY REFERENCES "${source}".parent);
+			CREATE TABLE "${source}".leaf (id integer PRIMARY KEY REFERENCES "${source}".middle);
+			CREATE TABLE "${source}".archives (id bigint PRIMARY KEY REFERENCES "${source}".departments (id));
+			CREATE TABLE "${source}".left_side (left_key integer PRIMARY KEY, id integer UNIQUE);
+			CREATE TABLE "${source}".right_side (
+				right_key integer PRIMARY KEY, id integer UNIQUE REFERENCES "${source}".left_side (id)
+			);
+			ALTER TABLE "${source}".left_side ADD FOREIGN KEY (id) REFERENCES "${source}".right_side (id);
+		`);
+		const loaded = await exportCatalog(source);
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: target,
+		});
+		for (const statement of generateDDL(desired)) await pool.query(statement);
+		const { rows } = await pool.query(
+			`SELECT conrelid::regclass::text AS source_table, format_type(atttypid, atttypmod) AS type,
+			        pg_get_constraintdef(c.oid) AS definition
+			 FROM pg_constraint c JOIN pg_attribute ON attrelid = conrelid AND attnum = conkey[1]
+			 WHERE connamespace = $1::regnamespace AND contype IN ('f', 'p') ORDER BY 1, contype`,
+			[target],
+		);
+		expect(rows).toEqual([
+			{
+				source_table: `${target}.archives`,
+				type: 'bigint',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.departments(id)`,
+			},
+			{
+				source_table: `${target}.archives`,
+				type: 'bigint',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.departments`,
+				type: 'uuid',
+				definition: 'PRIMARY KEY (department_key)',
+			},
+			{
+				source_table: `${target}.employees`,
+				type: 'integer',
+				definition: `FOREIGN KEY (department_id) REFERENCES ${target}.departments(id)`,
+			},
+			{
+				source_table: `${target}.employees`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.leaf`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.middle(id)`,
+			},
+			{
+				source_table: `${target}.leaf`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.left_side`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.right_side(id)`,
+			},
+			{
+				source_table: `${target}.left_side`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (left_key)',
+			},
+			{
+				source_table: `${target}.middle`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.parent(id)`,
+			},
+			{
+				source_table: `${target}.middle`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.parent`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (id)',
+			},
+			{
+				source_table: `${target}.right_side`,
+				type: 'integer',
+				definition: `FOREIGN KEY (id) REFERENCES ${target}.left_side(id)`,
+			},
+			{
+				source_table: `${target}.right_side`,
+				type: 'integer',
+				definition: 'PRIMARY KEY (right_key)',
+			},
+		]);
+	});
+
 	it('requires the FK alias when two constraints use one column to reference different keys of the same table', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
@@ -2014,23 +2121,34 @@ void dbSchema.tables.parents.child;
 	});
 
 	it.each([
-		['the declared PK', 'PRIMARY KEY', 'pk_child', 'primary key child'],
-		['the inferred PK', '', 'pk_child', 'primary key child'],
+		[
+			'the declared PK',
+			'id integer PRIMARY KEY',
+			'pk_child',
+			'primary key child',
+		],
+		['the PK inferred from id', 'id integer', 'pk_child', 'primary key child'],
+		[
+			'the PK inferred from a foreign key',
+			'badge integer',
+			'pk_child',
+			'primary key child',
+		],
 		[
 			'the declared UNIQUE',
-			'PRIMARY KEY',
+			'id integer PRIMARY KEY',
 			'child_code_key',
 			'column-UNIQUE child.code',
 		],
 	] as const)(
 		'leaves the output intact when an exported FK claims the address of %s',
-		async (_label, primaryKey, constraintName, otherClaim) => {
+		async (_label, firstColumn, constraintName, otherClaim) => {
 			const source = await emptySchema();
 			const pool = await getTestPool();
 			await pool.query(`
 			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
 			CREATE TABLE "${source}".child (
-				id integer ${primaryKey}, parent_id integer, code integer,
+				${firstColumn}, parent_id integer, code integer,
 				CONSTRAINT actual_code_unique UNIQUE (code),
 				CONSTRAINT ${constraintName} FOREIGN KEY (parent_id) REFERENCES "${source}".parent(id)
 			);
@@ -2073,6 +2191,21 @@ void dbSchema.tables.parents.child;
 			}
 		},
 	);
+
+	it('exports a table-level foreign key named like a primary key that is not inferred', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (area integer, code integer, PRIMARY KEY (area, code));
+			CREATE TABLE "${source}".child (
+				area integer, code integer,
+				CONSTRAINT pk_child FOREIGN KEY (area, code) REFERENCES "${source}".parent (area, code)
+			);
+		`);
+		const child = (await exportCatalog(source)).model.getTable('child');
+		expect(child?.primaryKey).toBeUndefined();
+		expect(child?.foreignKeys.map(({ name }) => name)).toEqual(['pk_child']);
+	});
 
 	it('validates UTF-8 byte length and refuses conflicting explicit and allocated FK addresses', async () => {
 		const target = await emptySchema();
@@ -3645,7 +3778,8 @@ void dbSchema.tables.parents.child;
 				'verify',
 				await readFile(fixture.schemaFile, 'utf8'),
 			);
-			expect(verified.output).toContain('Schema matches database');
+			expect(verified.output).toContain('Schema drift detected (info only)');
+			expect(verified.output).not.toContain('Schema matches database');
 			expect(verified.status).toBe(0);
 		}, 120_000);
 

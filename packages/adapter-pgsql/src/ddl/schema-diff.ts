@@ -119,9 +119,14 @@ export type ChangeKind =
 	| 'drop_foreign_key'
 	| 'alter_foreign_key'
 	| 'validate_constraint'
-	// Diagnostic-only foreign-key states: they render no SQL and refuse to plan
+	// Diagnostic-only: they render no SQL. A managed run refuses the first and
+	// ignores the second.
 	| 'foreign_key_not_enforced'
 	| 'foreign_key_name_mismatch'
+	// Diagnostic-only: the name of the key to add is not free
+	| 'foreign_key_name_taken'
+	// Diagnostic-only: several keys that differ could be the declared one
+	| 'foreign_key_ambiguous'
 	// Diagnostic-only: a live temporal key, which a schema cannot declare
 	| 'undeclared_temporal_foreign_key'
 	// Indexes
@@ -138,8 +143,9 @@ export type ChangeKind =
 	| 'create_enum'
 	| 'alter_enum_add_value'
 	| 'drop_enum'
-	// Diagnostic-only: needs a data migration, refuses to render
+	// Diagnostic-only: need a data migration, refuse to render
 	| 'enum_value_removal'
+	| 'enum_value_order'
 	// Column enhancements
 	| 'alter_column_collation'
 	| 'alter_column_identity'
@@ -356,8 +362,17 @@ export class ReferencedKeyRemovalError extends Error {
 }
 
 /** Whether a change can only be made by a data migration the caller writes. */
+/** Labels as PostgreSQL writes literals, so that each label keeps its boundaries. */
+function labelList(labels: readonly string[]): string {
+	return labels.map((label) => `'${label.replaceAll("'", "''")}'`).join(', ');
+}
+
 export function needsDataMigration({ kind }: SchemaChange): boolean {
-	return kind === 'partition_change' || kind === 'enum_value_removal';
+	return (
+		kind === 'partition_change' ||
+		kind === 'enum_value_removal' ||
+		kind === 'enum_value_order'
+	);
 }
 
 /**
@@ -1254,7 +1269,7 @@ function formatReferencedKeyRemovalConflict(
 		`Refusing to remove or replace ${namedKey} on ${formatDiagnosticIdentifier(conflict.table)} ` +
 		`${formatDiagnosticColumns(conflict.keyColumns)}: foreign key ` +
 		`${formatDiagnosticIdentifier(conflict.referencingTable)}${formatDiagnosticColumns(conflict.foreignKeyColumns)} ` +
-		'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#319). ' +
+		'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#1869). ' +
 		'Keep the key unchanged, or run a reviewed manual migration that drops the foreign key, changes the key and recreates the foreign key, then plan again. ' +
 		'Do not retry with CASCADE.'
 	);
@@ -1431,17 +1446,28 @@ const PARENT_ONLY_KINDS: ReadonlySet<SchemaChange['kind']> = new Set([
 ]);
 
 /**
- * The change that a declared foreign key still needs on a partition: none when the
- * partition already has it through an ancestor. The ancestor's own change can take it away.
+ * The changes that a declared foreign key still needs on a partition: none when the
+ * partition already has it through an ancestor under the declared name. The ancestor's
+ * own change can take it away.
  */
 function withInheritedForeignKey(
 	change: SchemaChange,
 	catalog: TableCatalogIR | undefined,
 	changesOf: (table: string) => readonly SchemaChange[],
 	comparedSchema: string | undefined,
-): SchemaChange | undefined {
-	if (catalog === undefined || catalog.ancestors.length === 0) return change;
+): readonly SchemaChange[] {
 	const fk = change.meta?.fk as ForeignKeyIR;
+	if (catalog === undefined) return [change];
+	const declaredName =
+		change.kind === 'add_foreign_key' ? declaredForeignKeyName(fk) : undefined;
+	const declaredNameIsTaken =
+		declaredName !== undefined &&
+		catalog.constraintNames?.includes(declaredName) === true;
+	const addition = () =>
+		declaredNameIsTaken
+			? foreignKeyNameTaken(change.table, fk, declaredName)
+			: change;
+	if (catalog.ancestors.length === 0) return [addition()];
 	const isDeclared = (candidate: ForeignKeyIR) =>
 		sameForeignKey(candidate, fk, comparedSchema);
 	const ancestorChanges = catalog.ancestors
@@ -1454,15 +1480,38 @@ function withInheritedForeignKey(
 			const given = meta?.fk as ForeignKeyIR;
 			return !isDeclared(given) && isTakenForSame(given, fk, comparedSchema);
 		})
-			? { ...change, meta: { ...change.meta, followsParentKey: true } }
-			: change;
-	if (change.kind !== 'add_foreign_key') return change;
+			? [{ ...change, meta: { ...change.meta, followsParentKey: true } }]
+			: [change];
+	if (change.kind !== 'add_foreign_key') return [change];
 	const allInherited = catalog.inheritedForeignKeys ?? [];
+	const hasDeclaredName = ({ name }: ForeignKeyIR) =>
+		declaredName !== undefined && name === declaredName;
+	const ofDeclaredName = allInherited.filter(
+		(copy) => isDeclared(copy) && hasDeclaredName(copy),
+	);
 	const inherited = allInherited.filter(isDeclared);
 	const addedName = fk.name ?? pgForeignKeyName(change.table, fk.columns);
-	const nameIsTaken = allInherited.some(({ name }) => name === addedName);
+	const namesake = allInherited.find(({ name }) => name === addedName);
+	/** The diagnostic for a key that the partition has under other names than the declared one. */
+	const otherName = (copies: readonly ForeignKeyIR[]) =>
+		declaredName === undefined ||
+		copies.length === 0 ||
+		copies.some(hasDeclaredName)
+			? []
+			: [
+					foreignKeyNameMismatch(
+						change.table,
+						fk,
+						{ live: copies[0]!.name!, declared: declaredName },
+						catalog.constraintNames,
+						comparedSchema,
+					),
+				];
+	let nameIsFreed = false;
+	let parentHasName = false;
 	let followsDestructiveChange = false;
 	let followsParentKey = false;
+	let losesOneOfSeveral = false;
 	for (const { kind, meta, destructive } of ancestorChanges) {
 		// A key that the partition already has when the parent gets another one can
 		// be attached to it, or refuse it. DOWN then removes the partition's first.
@@ -1471,54 +1520,98 @@ function withInheritedForeignKey(
 			followsParentKey ||=
 				fkKey(given, comparedSchema) === fkKey(fk, comparedSchema) &&
 				!isDeclared(given);
+			const givenName =
+				kind === 'add_foreign_key'
+					? given.name
+					: foreignKeyDifference(meta?.oldFk as ForeignKeyIR, given).replaces
+						? (meta?.live as LiveForeignKeyState | undefined)?.name
+						: undefined;
+			parentHasName ||= givenName === addedName && !isDeclared(given);
 		}
 		if (kind !== 'drop_foreign_key' && kind !== 'alter_foreign_key') continue;
 		const removed = (
 			kind === 'drop_foreign_key' ? meta?.fk : meta?.oldFk
 		) as ForeignKeyIR;
 		if (inherited.length > 0 && isDeclared(removed)) {
+			losesOneOfSeveral ||= inherited.length > 1;
 			inherited.pop();
 			followsDestructiveChange ||= destructive;
 		}
+		const replacement =
+			kind === 'alter_foreign_key' ? (meta?.fk as ForeignKeyIR) : undefined;
+		if (
+			namesake !== undefined &&
+			// Two copies of one definition can come from two ancestors.
+			allInherited.filter((copy) =>
+				isTakenForSame(copy, removed, comparedSchema),
+			).length === 1 &&
+			isTakenForSame(namesake, removed, comparedSchema) &&
+			(replacement === undefined ||
+				foreignKeyDifference(removed, replacement).replaces)
+		) {
+			nameIsFreed = true;
+			followsDestructiveChange ||= destructive;
+		}
 		// The replacement has no name to validate yet.
-		if (kind === 'alter_foreign_key') {
+		if (replacement !== undefined) {
 			// The partition still has a foreign key of that name from its parent.
-			followsParentKey ||= nameIsTaken;
-			const replacement = meta?.fk as ForeignKeyIR;
+			followsParentKey ||= namesake !== undefined;
 			if (
+				ofDeclaredName.length === 0 &&
 				isDeclared(replacement) &&
 				(fk.notValid === true || replacement.notValid !== true)
 			)
-				return undefined;
+				// A replaced key gets its name again: the next comparison reads it.
+				return foreignKeyDifference(removed, replacement).replaces
+					? []
+					: otherName(
+							allInherited.filter((copy) =>
+								isTakenForSame(copy, removed, comparedSchema),
+							),
+						);
 		}
 	}
-	if (inherited.length === 0)
-		return {
-			...change,
-			meta: {
-				...change.meta,
-				...(followsDestructiveChange ? { followsDestructiveChange } : {}),
-				...(followsParentKey ? { followsParentKey } : {}),
+	if (inherited.length === 0) {
+		if (declaredNameIsTaken) return [addition()];
+		if (namesake !== undefined && !nameIsFreed)
+			return [foreignKeyNameTaken(change.table, fk, addedName)];
+		// Added first, the key keeps the name and PostgreSQL gives the parent's another one.
+		if (parentHasName && followsParentKey)
+			return [foreignKeyNameTaken(change.table, fk, addedName, true)];
+		return [
+			{
+				...change,
+				meta: {
+					...change.meta,
+					...(followsDestructiveChange ? { followsDestructiveChange } : {}),
+					...(followsParentKey ? { followsParentKey } : {}),
+				},
 			},
-		};
-	if (
-		fk.notValid === true ||
-		inherited.some(({ notValid }) => notValid !== true)
-	)
-		return undefined;
-	return {
-		kind: 'validate_constraint',
-		table: change.table,
-		destructive: false,
-		details: `Validate FK constraint on (${fk.columns.join(', ')})`,
-		meta: {
-			fk,
-			live: {
-				name: inherited[0]!.name!,
-				period: false,
-			} satisfies LiveForeignKeyState,
+		];
+	}
+	// Which copy stays is not known: the next comparison reads it.
+	if (losesOneOfSeveral) return [];
+	const kept =
+		ofDeclaredName[0] ??
+		inherited.find(({ notValid }) => notValid !== true) ??
+		inherited[0]!;
+	if (fk.notValid === true || kept.notValid !== true) return otherName([kept]);
+	return [
+		...otherName([kept]),
+		{
+			kind: 'validate_constraint',
+			table: change.table,
+			destructive: false,
+			details: `Validate FK constraint on (${fk.columns.join(', ')})`,
+			meta: {
+				fk,
+				live: {
+					name: kept.name!,
+					period: false,
+				} satisfies LiveForeignKeyState,
+			},
 		},
-	};
+	];
 }
 
 /**
@@ -1580,18 +1673,26 @@ function planPartitionTrees(
 	}
 	const changesOf = (table: string) => byTable.get(table) ?? [];
 
-	const planned = changes.flatMap((declared) => {
-		const catalog = dbTables.get(declared.table)?.catalog;
-		const change = withInheritedForeignKey(
+	// A partition reads what its ancestors still need, not what they first asked for.
+	const neededFor = new Map<SchemaChange, readonly SchemaChange[]>();
+	const neededOf = (declared: SchemaChange): readonly SchemaChange[] => {
+		const known = neededFor.get(declared);
+		if (known !== undefined) return known;
+		const needed = withInheritedForeignKey(
 			declared,
-			catalog,
-			changesOf,
+			dbTables.get(declared.table)?.catalog,
+			(ancestor) => changesOf(ancestor).flatMap(neededOf),
 			comparedSchema,
 		);
+		neededFor.set(declared, needed);
+		return needed;
+	};
+	const needed = changes.flatMap(neededOf);
+	const planned = needed.flatMap((change) => {
+		const catalog = dbTables.get(change.table)?.catalog;
 		if (
-			change === undefined ||
-			(change.kind === 'drop_primary_key' &&
-				keepsInheritedPrimaryKey(change.table, schema, dbTables, changesOf))
+			change.kind === 'drop_primary_key' &&
+			keepsInheritedPrimaryKey(change.table, schema, dbTables, changesOf)
 		)
 			return [];
 		const ancestors = ancestorsOf.get(change.table);
@@ -2142,17 +2243,13 @@ function compareForeignKeys(
 	// FKs in schema but not in DB → add
 	for (const [key, declaration] of schemaFKMap) {
 		const name = readForeignKeyName(declaration);
-		const named = name?.source === 'declaration' ? name.name : undefined;
-		// A standalone operation on an existing table keeps the old migration
-		// address. The catalog name is used for fresh DDL.
+		const declaredName = declaredForeignKeyName(declaration);
 		const fk =
-			named === undefined
+			declaredName === undefined
 				? declaration
-				: {
-						...declaration,
-						name: pgForeignKeyName(schema.name, declaration.columns),
-					};
-		// So does a catalogue name of the declaration the live side does not confirm.
+				: recordForeignKeyName({ ...declaration, name: declaredName }, name);
+		// A name that introspection recorded is not declared: an addition to an
+		// existing table takes the derived one.
 		const addressed =
 			name?.source === 'catalog' && name.name === declaration.name
 				? {
@@ -2160,7 +2257,18 @@ function compareForeignKeys(
 						name: pgForeignKeyName(schema.name, declaration.columns),
 					}
 				: fk;
-		if (!dbFKMap.has(key)) {
+		const occurrences = dbFKMap.get(key) ?? [];
+		const nameOf = (occurrence: (typeof occurrences)[number]) =>
+			occurrence.live?.name ?? occurrence.fk.name;
+		// The partition has the declared key through its parent, beside another of its own.
+		const isInherited =
+			declaredName !== undefined &&
+			!occurrences.some((occurrence) => nameOf(occurrence) === declaredName) &&
+			db.catalog?.inheritedForeignKeys?.some(
+				(copy) =>
+					copy.name === declaredName && fkKey(copy, comparedSchema) === key,
+			) === true;
+		if (occurrences.length === 0 || isInherited) {
 			changes.push({
 				kind: 'add_foreign_key',
 				table: schema.name,
@@ -2170,17 +2278,35 @@ function compareForeignKeys(
 			});
 		} else {
 			// FK exists in both. An ordinary declaration takes an ordinary key before a temporal one.
-			const occurrences = dbFKMap.get(key)!;
-			const {
-				fk: dbFK,
-				facts,
-				live,
-			} = occurrences
-				.filter(
-					(occurrence) =>
-						(occurrence.fk.period === true) === (fk.period === true),
-				)
-				.at(-1) ?? occurrences.at(-1)!;
+			const sameKind = occurrences.filter(
+				(occurrence) =>
+					(occurrence.fk.period === true) === (fk.period === true),
+			);
+			const candidates = sameKind.length > 0 ? sameKind : occurrences;
+			// A recorded name is no declaration, but it still tells its key from others.
+			const ofName =
+				name &&
+				candidates.find((occurrence) => nameOf(occurrence) === name.name);
+			// The renderers refuse a temporal key that only an ordinary declaration matches.
+			if (name !== undefined && ofName === undefined && sameKind.length > 0) {
+				const ambiguous = foreignKeyAmbiguous(
+					schema.name,
+					fk,
+					name.name,
+					candidates.map((occurrence) => ({
+						fk: occurrence.fk,
+						name: nameOf(occurrence),
+					})),
+					db.catalog?.constraintNames,
+					comparedSchema,
+				);
+				if (ambiguous !== undefined) {
+					for (const candidate of candidates) matched.add(candidate.fk);
+					changes.push(ambiguous);
+					continue;
+				}
+			}
+			const { fk: dbFK, facts, live } = ofName ?? candidates.at(-1)!;
 			matched.add(dbFK);
 			fkMatches.push({
 				table: schema.name,
@@ -2196,23 +2322,46 @@ function compareForeignKeys(
 				difference.timing ||
 				difference.stopsEnforcing ||
 				(temporal && (difference.startsEnforcing || difference.validates));
+			const currentName = live?.name ?? dbFK.name;
 			const changeMeta =
-				live === undefined ? { fk: addressed } : { fk: addressed, live };
+				live !== undefined
+					? { fk: addressed, live }
+					: declaredName !== undefined && currentName !== undefined
+						? {
+								fk: recordForeignKeyName(
+									{ ...fk, name: currentName },
+									{ name: currentName, source: 'catalog' },
+								),
+							}
+						: { fk: addressed };
+			if (
+				declaredName !== undefined &&
+				currentName !== undefined &&
+				currentName !== declaredName
+			)
+				changes.push(
+					foreignKeyNameMismatch(
+						schema.name,
+						fk,
+						{ live: currentName, declared: declaredName },
+						db.catalog?.constraintNames,
+						comparedSchema,
+					),
+				);
 			// A blocking state is a diagnostic change that renders no SQL and replaces any DDL for the pair.
 			if (difference.startsEnforcing && !temporal) {
-				const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
-				const declaredName =
+				const addedName =
 					fk.name ??
 					catalogueForeignKeyName(fk) ??
 					pgForeignKeyName(schema.name, fk.columns);
-				const liveName = live?.name ?? dbFK.name ?? declaredName;
-				const repair = `ALTER TABLE ${quote(comparedSchema ?? 'public')}.${quote(schema.name)} ALTER CONSTRAINT ${quote(liveName)} ENFORCED`;
+				const liveName = currentName ?? addedName;
+				const repair = `ALTER TABLE ${quoteAny(comparedSchema ?? 'public')}.${quoteAny(schema.name)} ALTER CONSTRAINT ${quoteAny(liveName)} ENFORCED`;
 				changes.push({
 					kind: 'foreign_key_not_enforced',
 					table: schema.name,
 					destructive: false,
 					details: `foreign key ${liveName} on ${schema.name}: it is NOT ENFORCED; remove the rows that break it, then run ${repair}`,
-					meta: { fk, liveName, declaredName, repair },
+					meta: { fk, liveName, declaredName: addedName, repair },
 				});
 				continue;
 			}
@@ -2273,12 +2422,129 @@ function compareForeignKeys(
 	}
 }
 
+/** Quotes any name for a statement that the user runs. */
+function quoteAny(name: string): string {
+	return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** The name that `ref({ name })` gives the key. */
+function declaredForeignKeyName(fk: ForeignKeyIR): string | undefined {
+	const recorded = readForeignKeyName(fk);
+	return recorded?.source === 'declaration' ? recorded.name : undefined;
+}
+
+/** The key has another name than the declared one. The user runs the statement that renames it. */
+function foreignKeyNameMismatch(
+	table: string,
+	fk: ForeignKeyIR,
+	names: { readonly live: string; readonly declared: string },
+	constraintNames: readonly string[] | undefined,
+	comparedSchema: string | undefined,
+): SchemaChange {
+	const { live, declared } = names;
+	const rename = `ALTER TABLE ${quoteAny(comparedSchema ?? 'public')}.${quoteAny(table)} RENAME CONSTRAINT ${quoteAny(live)} TO ${quoteAny(declared)}`;
+	// Names that do not hold the live one were read at another moment.
+	const known = constraintNames?.includes(live) ? constraintNames : undefined;
+	const taken = known?.includes(declared);
+	const advice =
+		taken === undefined
+			? `; check that no other constraint of the table has that name, then rename it`
+			: taken
+				? `, and another constraint of the table has that name; rename or remove that one, then compare again`
+				: `; rename it with ${rename}`;
+	return {
+		kind: 'foreign_key_name_mismatch',
+		table,
+		destructive: false,
+		details: `foreign key ${live} on ${table}: it is named ${live}, not ${declared}${advice}`,
+		meta: {
+			fk,
+			liveName: live,
+			declaredName: declared,
+			...(taken === false ? { repair: rename } : {}),
+		},
+	};
+}
+
+/**
+ * Several live keys could be the one of that name, none has it, and they differ: comparing
+ * any of them would be a guess. Keys that are alike all give the same answer.
+ */
+function foreignKeyAmbiguous(
+	table: string,
+	fk: ForeignKeyIR,
+	name: string,
+	keys: readonly {
+		readonly fk: ForeignKeyIR;
+		readonly name: string | undefined;
+	}[],
+	constraintNames: readonly string[] | undefined,
+	comparedSchema: string | undefined,
+): SchemaChange | undefined {
+	const [first, ...others] = keys;
+	const differences = others.flatMap((other) => {
+		const { details } = foreignKeyDifference(first!.fk, other.fk);
+		const validity = ({ fk: { notValid } }: typeof other) =>
+			notValid === true ? 'NOT VALID' : 'VALID';
+		const all =
+			validity(first!) === validity(other)
+				? details
+				: [
+						...details.filter((detail) => !detail.includes('VALID →')),
+						`${validity(first!)} → ${validity(other)}`,
+					];
+		return all.length === 0
+			? []
+			: [`${first!.name} → ${other.name}: ${all.join('; ')}`];
+	});
+	if (differences.length === 0 || keys.some((key) => key.name === undefined))
+		return undefined;
+	const names = keys.map((key) => key.name!);
+	const renames = names.map(
+		(live) =>
+			`ALTER TABLE ${quoteAny(comparedSchema ?? 'public')}.${quoteAny(table)} RENAME CONSTRAINT ${quoteAny(live)} TO ${quoteAny(name)}`,
+	);
+	const advice = constraintNames?.includes(name)
+		? `another constraint of the table has that name; rename or remove that one, then compare again`
+		: names.every((live) => constraintNames?.includes(live))
+			? `rename the right one with ${renames.join(' or ')}, then compare again`
+			: `check that no other constraint of the table has that name, rename the right one, then compare again`;
+	return {
+		kind: 'foreign_key_ambiguous',
+		table,
+		destructive: false,
+		details: `foreign key ${name} on ${table}: several foreign keys, ${names.join(', ')}, have its columns and its reference, none has its name, and they differ (${differences.join(', ')}); ${advice}`,
+		meta: { fk, liveName: name, declaredName: name },
+	};
+}
+
+/** Takes the place of the addition of a key whose name another constraint has or gets. */
+function foreignKeyNameTaken(
+	table: string,
+	fk: ForeignKeyIR,
+	name: string,
+	byParent = false,
+): SchemaChange {
+	const reason = byParent
+		? `the partition gets a foreign key named ${name} from its parent; declare another name for one of them, then compare again`
+		: `another constraint of the table is named ${name}; rename or remove that one, then compare again`;
+	return {
+		kind: 'foreign_key_name_taken',
+		table,
+		destructive: false,
+		details: `foreign key ${name} on ${table}: it cannot be added, because ${reason}`,
+		meta: { fk, liveName: name, declaredName: name },
+	};
+}
+
 /** The difference a managed run acts on: a diagnostic about a key that dbsp leaves alone is no drift. */
 export function managedSchemaDiff(diff: SchemaDiff): SchemaDiff {
 	return {
 		...diff,
 		changes: diff.changes.filter(
-			({ kind }) => kind !== 'undeclared_temporal_foreign_key',
+			({ kind }) =>
+				kind !== 'undeclared_temporal_foreign_key' &&
+				kind !== 'foreign_key_name_mismatch',
 		),
 	};
 }
@@ -2939,7 +3205,7 @@ function isAutoUniqueIndex(
 	);
 }
 
-function indexReplacementKey(tableName: string, idx: IndexIR): string {
+export function indexReplacementKey(tableName: string, idx: IndexIR): string {
 	return idx.name ?? pgIndexName(tableName, idx.columns, undefined);
 }
 
@@ -3225,22 +3491,53 @@ function compareEnums(
 		} else {
 			// Exists in both → check for new values
 			const dbEnum = dbEnums.get(name)!;
-			// Find values in schema that are not in DB → add
+			const dbLabels = new Set(dbEnum.values);
+			const declaredLabels = new Set(enumDef.values);
+			// Find values in schema that are not in DB → add. A value goes after the
+			// declared one before it, which exists or is added first; the first value
+			// goes before the first declared value the database has.
 			for (let i = 0; i < enumDef.values.length; i++) {
 				const val = enumDef.values[i]!;
-				if (!dbEnum.values.includes(val)) {
+				if (!dbLabels.has(val)) {
 					const prevVal = i > 0 ? enumDef.values[i - 1] : undefined;
+					const nextVal =
+						prevVal === undefined
+							? enumDef.values.find((value) => dbLabels.has(value))
+							: undefined;
+					const position =
+						prevVal !== undefined
+							? { after: prevVal }
+							: nextVal !== undefined
+								? { before: nextVal }
+								: {};
 					changes.push({
 						kind: 'alter_enum_add_value',
 						table: '',
 						destructive: false,
-						details: `Add value '${val}' to enum "${name}"${prevVal ? ` after '${prevVal}'` : ''}`,
-						meta: { enum: enumDef, value: val, after: prevVal },
+						details: `Add value '${val}' to enum "${name}"${prevVal !== undefined ? ` after '${prevVal}'` : nextVal !== undefined ? ` before '${nextVal}'` : ''}`,
+						meta: { enum: enumDef, value: val, ...position },
 					});
 				}
 			}
+			// PostgreSQL sorts and compares an enum by the order of its labels, and
+			// has no statement that moves an existing label.
+			const declaredOrder = enumDef.values.filter((value) =>
+				dbLabels.has(value),
+			);
+			const dbOrder = dbEnum.values.filter((value) =>
+				declaredLabels.has(value),
+			);
+			if (declaredOrder.some((value, index) => dbOrder[index] !== value)) {
+				changes.push({
+					kind: 'enum_value_order',
+					table: '',
+					destructive: true,
+					details: `Cannot reorder enum "${name}": the labels that the database and the schema both hold are in the order (${labelList(dbOrder)}) in the database and (${labelList(declaredOrder)}) in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`,
+					meta: { enum: dbEnum, declaredOrder, dbOrder },
+				});
+			}
 			const removedValues = dbEnum.values.filter(
-				(value) => !enumDef.values.includes(value),
+				(value) => !declaredLabels.has(value),
 			);
 			if (removedValues.length > 0) {
 				changes.push({
@@ -3698,6 +3995,7 @@ function buildSummary(changes: readonly SchemaChange[]): DiffSummary {
 			case 'alter_enum_add_value':
 			case 'drop_enum':
 			case 'enum_value_removal':
+			case 'enum_value_order':
 				// ENUM changes are schema-level; not counted in table/column/index summaries
 				break;
 			case 'alter_column_collation':
