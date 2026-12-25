@@ -836,10 +836,11 @@ async function canonicalizeCheckConstraintModels(
 export async function canonicalizeExpressionSurfaces(
 	adapter: PgRollbackOnlyScope,
 	desired: ModelIR,
-	dbModel: ModelIR,
+	liveModel: ModelIR,
 	options?: CanonicalizeExpressionSurfacesOptions,
 	grouped = false,
 ): Promise<CanonicalizedExpressionModels> {
+	const dbModel = withGeneratedDefaults(desired, liveModel);
 	const defaultTargets = collectColumnDefaultTargets(
 		desired,
 		dbModel,
@@ -1448,14 +1449,8 @@ async function canonicalizeColumnDefaults(
 	options: CanonicalizeExpressionSurfacesOptions | undefined,
 	groups?: ExpressionGroups,
 ): Promise<CanonicalizedExpressionModels> {
-	const desiredDefaults = new Map<
-		string,
-		Map<string, EngineCanonicalExpression>
-	>();
-	const databaseDefaults = new Map<
-		string,
-		Map<string, EngineCanonicalExpression>
-	>();
+	const desiredDefaults = new Map<string, Map<string, unknown>>();
+	const databaseDefaults = new Map<string, Map<string, unknown>>();
 	const names = createCheckCanonicalizationNameScope();
 	const defaultOutcomes: ColumnDefaultCanonicalizationOutcome[] = [];
 
@@ -1483,7 +1478,10 @@ async function canonicalizeColumnDefaults(
 						defaults = new Map();
 						desiredDefaults.set(target.modelKey, defaults);
 					}
-					defaults.set(result.modelColumnName, result.desired);
+					defaults.set(
+						result.modelColumnName,
+						engineCanonicalSqlDefault(result.desired),
+					);
 				}
 				if (result.database !== undefined) {
 					let defaults = databaseDefaults.get(target.dbTableName);
@@ -1491,7 +1489,10 @@ async function canonicalizeColumnDefaults(
 						defaults = new Map();
 						databaseDefaults.set(target.dbTableName, defaults);
 					}
-					defaults.set(result.databaseColumnName, result.database);
+					defaults.set(
+						result.databaseColumnName,
+						engineCanonicalSqlDefault(result.database),
+					);
 				}
 			} else {
 				defaultOutcomes.push(
@@ -1509,8 +1510,8 @@ async function canonicalizeColumnDefaults(
 	}
 
 	return {
-		desired: cloneModelWithCanonicalDefaults(desired, desiredDefaults),
-		database: cloneModelWithCanonicalDefaults(dbModel, databaseDefaults),
+		desired: cloneModelWithDefaults(desired, desiredDefaults),
+		database: cloneModelWithDefaults(dbModel, databaseDefaults),
 		defaultOutcomes,
 		indexPredicateOutcomes: [],
 	};
@@ -3598,16 +3599,46 @@ function cloneModelWithCanonicalChecks(
 	);
 }
 
-function cloneModelWithCanonicalDefaults(
+/**
+ * Give a live SERIAL column the default that its model leaves out, when the
+ * declaration has one: PostgreSQL then writes both texts in the same way.
+ */
+function withGeneratedDefaults(desired: ModelIR, database: ModelIR): ModelIR {
+	const facts = defaultFactsOf(database);
+	const generated = new Map<string, Map<string, { readonly sql: string }>>();
+	for (const table of desired.tables.values()) {
+		const factsOfTable = facts?.get(table.name);
+		if (factsOfTable === undefined) continue;
+		const omitted = new Set(
+			database.tables
+				.get(table.name)
+				?.columns.filter(
+					(column) =>
+						column.autoIncrement === true && column.default === undefined,
+				)
+				.map((column) => column.name),
+		);
+		for (const { name, default: value } of table.columns) {
+			const fact = factsOfTable.get(name);
+			if (fact === undefined || !omitted.has(name)) continue;
+			if (typeof value !== 'object' || value === null || !('sql' in value))
+				continue;
+			const ofTable = generated.get(table.name) ?? new Map();
+			generated.set(table.name, ofTable.set(name, { sql: fact.sql }));
+		}
+	}
+	return generated.size === 0
+		? database
+		: cloneModelWithDefaults(database, generated);
+}
+
+function cloneModelWithDefaults(
 	model: ModelIR,
-	canonicalDefaultsByTable: ReadonlyMap<
-		string,
-		ReadonlyMap<string, EngineCanonicalExpression>
-	>,
+	defaultsByTable: ReadonlyMap<string, ReadonlyMap<string, unknown>>,
 ): ModelIR {
 	const tables = new Map<string, TableIR>();
 	for (const [key, table] of model.tables) {
-		const defaults = canonicalDefaultsByTable.get(key);
+		const defaults = defaultsByTable.get(key);
 		tables.set(
 			key,
 			defaults === undefined
@@ -3615,13 +3646,10 @@ function cloneModelWithCanonicalDefaults(
 				: {
 						...table,
 						columns: table.columns.map((column) => {
-							const expression = defaults.get(column.name);
-							return expression === undefined
+							const value = defaults.get(column.name);
+							return value === undefined
 								? column
-								: {
-										...column,
-										default: engineCanonicalSqlDefault(expression),
-									};
+								: { ...column, default: value };
 						}),
 					},
 		);

@@ -11,7 +11,7 @@ export type ColumnEmissionDecision =
 			readonly defaultKind?: 'authored';
 	  }
 	| {
-			readonly type: 'serial' | 'bigserial';
+			readonly type: 'smallserial' | 'serial' | 'bigserial';
 			readonly defaultKind: 'generated-sequence';
 	  };
 
@@ -19,17 +19,17 @@ export type ColumnEmissionDecision =
 export class AutoIncrementColumnTypeError extends Error {
 	constructor(type: string) {
 		super(
-			`generator planning refuses autoIncrement: ${type} is not an integer or bigint column type`,
+			`generator planning refuses autoIncrement: ${type} is not a smallint, integer or bigint column type`,
 		);
 		this.name = 'AutoIncrementColumnTypeError';
 	}
 }
 
-/** SERIAL/BIGSERIAL would silently strengthen an explicitly nullable column. */
+/** SMALLSERIAL/SERIAL/BIGSERIAL would silently strengthen an explicitly nullable column. */
 export class AutoIncrementNullableColumnError extends Error {
 	constructor(type: string) {
 		super(
-			`generator planning refuses autoIncrement: ${type} emits SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable`,
+			`generator planning refuses autoIncrement: ${type} emits SMALLSERIAL/SERIAL/BIGSERIAL, which PostgreSQL makes NOT NULL while the column is nullable`,
 		);
 		this.name = 'AutoIncrementNullableColumnError';
 	}
@@ -68,6 +68,8 @@ export function decideColumnEmission(
 	const family = pgBuiltInTypeFamily(databaseType);
 	if (family !== undefined && column.nullable)
 		throw new AutoIncrementNullableColumnError(databaseType);
+	if (family === 'smallint')
+		return { type: 'smallserial', defaultKind: 'generated-sequence' };
 	if (family === 'integer')
 		return { type: 'serial', defaultKind: 'generated-sequence' };
 	if (family === 'bigint')

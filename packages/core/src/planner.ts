@@ -46,6 +46,7 @@ import {
 	belongsToManyTraversalRefusal,
 	dropsJoinIncludeData,
 	findDeclaredRelation,
+	isUniqueOrder,
 	markPlannedReport,
 	resolveDeclaredRelationKeys,
 } from '@dbsp/types/internal';
@@ -90,14 +91,6 @@ import { getRelationalReadPolicy } from './relational-read-plans.js';
 
 /**
  * A warning about the query plan
- */
-
-// ============================================================================
-// CTE Types
-// ============================================================================
-
-/**
- * CTE definition for extracted subqueries
  */
 
 // ============================================================================
@@ -240,13 +233,17 @@ export function validateRecursiveShape(intent: RecursiveIntent): void {
 // Planner State (Internal)
 // ============================================================================
 
+/** Every option that the planner reads, with its default. */
+type ResolvedPlanOptions = Required<
+	Omit<PlanOptions, 'enableCTEs' | 'cteThreshold'>
+>;
+
 interface PlannerState {
 	decisions: PlanDecision[];
 	warnings: PlanWarning[];
 	ctes: CTEDefinition[];
 	relationsAnalyzed: number;
 	decisionCounters: Record<DecisionType, number>;
-	relationAccessCounts: Map<string, string[]>; // relation path -> intent paths
 	visitedIncludes: Set<string>; // For circular detection
 	readonly includesAs?: PlanScope['includesAs'];
 }
@@ -351,19 +348,16 @@ export function planInScope(
 			'recursive-cte': 0,
 			'bidirectional-edges': 0,
 		},
-		relationAccessCounts: new Map(),
 		visitedIncludes: new Set(),
 		...(scope.includesAs && { includesAs: scope.includesAs }),
 	};
 
-	const opts: Required<PlanOptions> = {
+	const opts: ResolvedPlanOptions = {
 		whereReservedNames: options.whereReservedNames ?? [],
 		defaultFilters: copyDefaultFilters(
 			options.defaultFilters ?? Object.create(null),
 		),
 		forceJoinType: options.forceJoinType as 'left' | 'inner',
-		enableCTEs: options.enableCTEs ?? true,
-		cteThreshold: options.cteThreshold ?? 2,
 		maxIncludeDepth: options.maxIncludeDepth ?? 5,
 		defaultIncludeStrategy: options.defaultIncludeStrategy ?? 'auto',
 		dialectCapabilities: options.dialectCapabilities as DialectCapabilities,
@@ -412,7 +406,10 @@ export function planInScope(
 
 	// Process where clause
 	if (optimizedWhere) {
-		processWhere(optimizedWhere, intent.from, model, state, opts, 'where');
+		processWhere(optimizedWhere, intent.from, model, state, opts, 'where', {
+			...TOP_SCOPE,
+			typedOrigin: true,
+		});
 	}
 
 	// Process includes
@@ -475,11 +472,6 @@ export function planInScope(
 			),
 		};
 	});
-
-	// Extract CTEs if enabled
-	if (opts.enableCTEs) {
-		extractCTEs(state, opts.cteThreshold);
-	}
 
 	// Detect raw SQL usage and add security warnings
 	detectRawSqlUsage(intent, state);
@@ -647,7 +639,6 @@ export function planRecursive(
 			'recursive-cte': 0,
 			'bidirectional-edges': 0,
 		},
-		relationAccessCounts: new Map(),
 		visitedIncludes: new Set(),
 	};
 
@@ -1091,17 +1082,17 @@ function optimizeInToExists(
  * so a quantifier the resolver anchors by origin is decided from that table.
  */
 interface DecisionScope {
-	readonly inBody: boolean;
+	readonly typedOrigin: boolean;
 	readonly tokens: ReadonlyMap<object, string>;
 }
-const TOP_SCOPE: DecisionScope = { inBody: false, tokens: new Map() };
+const TOP_SCOPE: DecisionScope = { typedOrigin: false, tokens: new Map() };
 
 function processWhere(
 	where: WhereIntent,
 	sourceTable: string,
 	model: ModelIR,
 	state: PlannerState,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	scope: DecisionScope = TOP_SCOPE,
 ): void {
@@ -1123,13 +1114,13 @@ function processWhere(
 
 		case 'relationFilter': {
 			// A callback relation starts at its quantifier's target table; a
-			// table-rooted one below a body at its own table (#1014 O1, O2).
+			// table-rooted one at its own table (#1014 O1, O2).
 			const token = (where as { readonly [CALLBACK_SCOPE]?: object })[
 				CALLBACK_SCOPE
 			];
 			const source =
 				(token !== undefined ? scope.tokens.get(token) : undefined) ??
-				(scope.inBody && where.pathRef && where.pathTable !== undefined
+				(scope.typedOrigin && where.pathRef && where.pathTable !== undefined
 					? where.pathTable
 					: sourceTable);
 			processRelationFilter(
@@ -1248,7 +1239,7 @@ function processRelationFilter(
 	sourceTable: string,
 	model: ModelIR,
 	state: PlannerState,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	nestedWhere?: WhereIntent,
 	mode?: 'some' | 'every' | 'none',
@@ -1278,12 +1269,6 @@ function processRelationFilter(
 
 		// Validate traversal even for plan() callers; compilation resolves physical pairs.
 		resolveDeclaredRelationKeys(model, currentSource, relation);
-
-		// Track relation access for CTE extraction
-		const relPath = `${currentSource}.${relation.name}`;
-		const paths = state.relationAccessCounts.get(relPath) ?? [];
-		paths.push(chainPath);
-		state.relationAccessCounts.set(relPath, paths);
 
 		// Determine filter strategy (only for last relation in chain)
 		if (isLastInChain) {
@@ -1318,7 +1303,7 @@ function processRelationFilter(
 					opts,
 					`${intentPath}.where`,
 					{
-						inBody: true,
+						typedOrigin: true,
 						tokens:
 							token === undefined
 								? scope.tokens
@@ -1342,7 +1327,7 @@ function processInclude(
 	sourceTable: string,
 	model: ModelIR,
 	state: PlannerState,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	depth: number,
 	ancestorIsLeftJoin = false,
@@ -1395,12 +1380,6 @@ function processInclude(
 		);
 	}
 	if (!isSelfReferentialRelation) state.visitedIncludes.add(includePath);
-
-	// Track relation access for CTE extraction
-	const relationPath = `${sourceTable}.${relation.name}`;
-	const paths = state.relationAccessCounts.get(relationPath) ?? [];
-	paths.push(intentPath);
-	state.relationAccessCounts.set(relationPath, paths);
 
 	const isRecursiveInclude = validateRecursiveIncludeStrategy(
 		include,
@@ -1716,7 +1695,7 @@ interface IncludeStrategyResolution {
 function resolveIncludeAuthority(
 	relation: RelationIR,
 	include: IncludeIntent,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	fullPath = include.relation,
 ): IncludeStrategyResolution | undefined {
@@ -1750,7 +1729,7 @@ function resolveIncludeAuthority(
 function determineIncludeStrategy(
 	relation: RelationIR,
 	include: IncludeIntent,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	fullPath = include.relation,
 ): IncludeStrategyResolution {
@@ -1772,7 +1751,7 @@ function determineIncludeStrategy(
 function determineFlatIncludeStrategy(
 	relation: RelationIR,
 	include: IncludeIntent,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	fullPath = include.relation,
 ): IncludeStrategyResolution {
@@ -2007,7 +1986,7 @@ function getAlternativeStrategies(
 
 function determineJoinType(
 	relation: RelationIR,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	hasFilter: boolean,
 ): 'left' | 'inner' {
 	// Forced join type takes precedence
@@ -2060,71 +2039,6 @@ function detectRawSqlUsage(intent: QueryIntent, state: PlannerState): void {
 						'Ensure the SQL is safe and consider using built-in expression helpers instead.',
 				});
 			}
-		}
-	}
-}
-
-// ============================================================================
-// CTE Extraction
-// ============================================================================
-
-function extractCTEs(state: PlannerState, threshold: number): void {
-	// PERF (FIND-053): build O(1) lookup structures once before the R-relation loop,
-	// replacing O(R×D) linear scans (decisions.find + ctes.some) inside the loop.
-	const decisionByTableRelation = new Map<string, PlanDecision>();
-	for (const d of state.decisions) {
-		if (d.type === 'include-strategy') {
-			const k = `${d.context?.sourceTable ?? ''}:${d.context?.relation ?? ''}`;
-			// Keep first match (earliest decision wins)
-			if (!decisionByTableRelation.has(k)) {
-				decisionByTableRelation.set(k, d);
-			}
-		}
-	}
-	const cteNameSet = new Set(state.ctes.map((c) => c.name));
-
-	for (const [relationPath, intentPaths] of state.relationAccessCounts) {
-		if (intentPaths.length >= threshold) {
-			const parts = relationPath.split('.');
-			const table = parts[0] ?? 'unknown';
-			const relation = parts[1] ?? 'unknown';
-			const cteName = `cte_${table}_${relation}`;
-
-			// SPEC-002: Skip CTE extraction if the include strategy is 'json_agg'.
-			// json_agg uses a subquery that doesn't benefit from CTEs and would conflict.
-			// Other strategies (join, cte, separate) can still use CTE extraction.
-			const includeStrategyDecision = decisionByTableRelation.get(
-				`${table}:${relation}`,
-			);
-			if (includeStrategyDecision?.choice === 'json_agg') {
-				// json_agg strategy uses its own subquery - CTE extraction not needed
-				continue;
-			}
-
-			// Skip if CTE already exists (from include processing)
-			if (cteNameSet.has(cteName)) {
-				continue;
-			}
-
-			state.ctes.push({
-				name: cteName,
-				purpose: `${relation} relation accessed ${intentPaths.length} times`,
-				referencedBy: Object.freeze(intentPaths.slice()),
-				sourceIntent: relationPath,
-			});
-
-			const decisionId = generateDecisionId(state, 'cte-extraction');
-			state.decisions.push({
-				id: decisionId,
-				type: 'cte-extraction',
-				context: {
-					sourceTable: table,
-					relation,
-				},
-				choice: cteName,
-				reasoning: `Extracting ${relationPath} to CTE "${cteName}" because it is accessed ${intentPaths.length} times (threshold: ${threshold})`,
-				alternatives: ['inline'],
-			});
 		}
 	}
 }
@@ -2355,30 +2269,13 @@ export function validateIncludeOrdering(
 			...entries.map((entry) => entry.field),
 			...(targetOrder?.fallback ? [] : (targetOrder?.columns ?? [])),
 		]);
+		const keyed = toColumnList(targetTable?.primaryKey).length > 0;
 		const unique =
-			targetTable?.columns.some(
-				(column) =>
-					column.unique && !column.nullable && ordered.has(column.name),
-			) ||
-			targetTable?.indexes.some(
-				(index) =>
-					index.unique &&
-					index.valid !== false &&
-					index.ready !== false &&
-					index.where === undefined &&
-					!index.expressions?.length &&
-					index.columns.length > 0 &&
-					index.columns.every(
-						(column) =>
-							ordered.has(column) &&
-							(index.nullsNotDistinct ||
-								targetTable.columns.some(
-									(entry) => entry.name === column && !entry.nullable,
-								)),
-					),
-			);
+			targetTable !== undefined &&
+			!keyed &&
+			isUniqueOrder(targetTable, ordered);
 		if (
-			!toColumnList(targetTable?.primaryKey).length &&
+			!keyed &&
 			(targetTable !== undefined || !recordedKey?.length) &&
 			!unique
 		)

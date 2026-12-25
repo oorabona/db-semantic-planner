@@ -20,7 +20,7 @@ features:
       width: 24
       height: 24
     title: Semantic Planning
-    details: The planner chooses relation filters by cardinality and include strategies by query shape and dialect capabilities. You describe what, it decides how.
+    details: The planner tests relations with EXISTS and chooses include strategies by query shape and dialect capabilities. You describe what, it decides how.
   - icon:
       src: /icons/search.svg
       width: 24
@@ -85,7 +85,7 @@ features:
     <div class="step-number">2</div>
     <div class="step-content">
       <h3>Planner decides</h3>
-      <p>The semantic planner selects relation filters by cardinality, selects includes by query shape and capabilities, extracts CTEs, optimizes.</p>
+      <p>The semantic planner tests relations with EXISTS and selects include strategies by query shape and capabilities.</p>
       <code class="step-code">include-strategy: json_agg (PostgreSQL default)</code>
     </div>
   </div>

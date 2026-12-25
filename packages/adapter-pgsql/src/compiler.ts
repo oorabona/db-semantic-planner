@@ -1787,9 +1787,13 @@ export class PlanCompiler {
 						table: fields.through!,
 					})
 				: undefined;
-			const junctionSchema = hasCompleteManyToManyProof
-				? this.schemaForRangeVar(plan, fields.through!)
-				: undefined;
+			// The junction is written by its physical name: a binding of its name
+			// in the model alone does not stand in its place.
+			const junctionSchema =
+				junctionTable === undefined
+					? undefined
+					: (this.schemaForRangeVar(plan, fields.through!) ??
+						this.schemaForRangeVar(plan, identifierText(junctionTable)));
 			if (hasCompleteManyToManyProof) {
 				const throughTarget = resolveRelationTarget(
 					queryLocal(fields.through!),
