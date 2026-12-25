@@ -357,6 +357,7 @@ describe('introspect', () => {
 				[],
 				[],
 				[],
+				[],
 				[{ exists: true }],
 				[carrierShape],
 				[{ invalid_marker_rows: '0' }],
@@ -1019,6 +1020,10 @@ describe('introspect', () => {
 							expression: 'CHECK ((n > 0))',
 							not_valid: false,
 							raw_table: readsBareRelname ? 'jobQueue' : 'tenant."jobQueue"',
+							predicate: '(n > 0)',
+							no_inherit: false,
+							enforced: true,
+							columns: ['n'],
 						},
 					];
 					return queryResult(rows);
@@ -1118,6 +1123,7 @@ describe('introspect', () => {
 			['tenant_1'], // Policies
 			['tenant_1'], // Formatted column types
 			['tenant_1'], // Multi-column unique constraints
+			['tenant_1'], // Uses of the objects of the schema
 			['"dbsp_meta"."dbsp_logical_identity"'], // Logical-identity carrier
 		]);
 		const uniqueConstraintQuery = mockQuery.mock.calls.find((call) =>

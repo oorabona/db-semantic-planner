@@ -38,6 +38,7 @@ import {
 	isKnownNativeArrayType,
 } from '../../column-array-null-guard.js';
 import { arrayAssignmentBaseType } from '../../db-type.js';
+import { bindJsonCastDocument } from '../../json-array-cells.js';
 import { createParamRef } from '../../param-ref.js';
 import { escapeDiagnosticText, validateIdentifier } from '../../validate.js';
 import type {
@@ -328,6 +329,7 @@ export function compileSelectedExpression(
 			// are not yet supported and will be rejected.
 			validateTypeName(typeName);
 			const argNode = compileExpressionIntent(i.expr, ctx, state);
+			bindJsonCastDocument(argNode, typeName, state.parameters);
 			const cast = typeCast(argNode, typeName);
 			return 'ParamRef' in argNode && isKnownNativeArrayType(typeName)
 				? guardTypedArrayValue(
