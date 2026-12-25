@@ -1139,7 +1139,9 @@ export function translateIntrospectedModel(
 		notExpressed,
 		unreadForeignKeys,
 		unsaid: unsaidFacts(model.tables.values(), source.unsaid, (table) =>
-			declaredKeyColumns(table, translatedPrimaryKey(table, casing)),
+			declaredKeyColumns(table, translatedPrimaryKey(table, casing), (name) =>
+				schemaName(name, casing),
+			),
 		),
 	};
 }

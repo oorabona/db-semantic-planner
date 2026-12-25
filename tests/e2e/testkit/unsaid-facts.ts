@@ -132,7 +132,7 @@ export const UNSAID_FACTS_WARNINGS: readonly string[] = [
 	'Table "pk_temporal" has options on the constraint "k_temporal" (WITHOUT OVERLAPS). A copy does not have these options.',
 	'Table "policy_only" has the policy "p_only", and row-level security is not enabled. A copy does not have it.',
 	'Table "secured" has row-level security with the policies "p_one", "p_two". A copy does not have them, so a role that may read the table reads every row.',
-	'Table "secured" forces row-level security on its owner. A copy does not have it.',
+	'Table "secured" has the option FORCE ROW LEVEL SECURITY. A copy does not have it.',
 	'Table "secured_empty" has row-level security. A copy does not have it, so a role that may read the table reads every row.',
 	'Table "uniques" has options on the constraints "u_deferrable" (DEFERRABLE), "u_include" (INCLUDE), "u_nulls" (NULLS NOT DISTINCT). A copy does not have these options.',
 	'Enum "no_label" has no labels. A copy does not have it.',

@@ -1144,7 +1144,7 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			expectValidTypeScript(result.code);
 		});
 
-		it('keeps malicious expression-index warning text out of generated source', () => {
+		it('keeps malicious expression-index warning text inside the comment of the header', () => {
 			const error = vi.spyOn(console, 'error').mockImplementation(() => {});
 			const warnings: string[] = [];
 			const injected =
@@ -1171,7 +1171,11 @@ describe('generateSchemaFileWithDiagnostics', () => {
 
 			expect(error).not.toHaveBeenCalled();
 			expect(warningText).toContain('generated source injection');
-			expect(afterHeader(result)).not.toContain('generated source injection');
+			expect(
+				result.split('\n').filter((line) => line.includes('source injection')),
+			).toEqual([
+				` * - Expression index "idx_users_email_*\\/\\\\nthrow new Error('generated source injection');\\\\n/*\`\${" on table "users" cannot be represented in the schema. It may be reported as destructive drift; list it in externalIndexes to keep it.`,
+			]);
 			expect(result).not.toContain('Warnings:');
 			expectValidTypeScript(result);
 		});

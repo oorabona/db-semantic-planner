@@ -2719,6 +2719,10 @@ async function readIntrospectionCatalog(
 					!isDbspLedgerInfrastructureTable(relation) &&
 					isTableInIntrospectionScope(relation, options),
 				declares: (relation) => tables.has(relation),
+				declaresColumn: (relation, name) =>
+					tables
+						.get(relation)
+						?.columns.some((column) => column.name === name) === true,
 				recreatesSequence: (relation, name) => {
 					const column = tables
 						.get(relation)

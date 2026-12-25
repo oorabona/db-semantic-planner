@@ -79,8 +79,8 @@ warning names each of them that
 [the schema does not declare](/guide/schema#names-in-an-introspected-schema).
 Read the warnings before `apply`: some say that a comparison with the file proposes to
 remove an object that is left out. Others name what the file cannot say, such as triggers,
-policies, partitions, generated columns or a view, which `generate ddl` creates as an
-ordinary table: [the whole list](/guide/schema#names-in-an-introspected-schema).
+policies, partitions, generated columns or a view. `generate ddl` creates an ordinary
+table for each view that the file declares: [the whole list](/guide/schema#names-in-an-introspected-schema).
 
 The file is a starting point to complete. Its first lines repeat all the warnings of the
 export. `verify` can report what the file does not declare, and `apply` can change or

@@ -62,15 +62,21 @@ const quoted = (names: readonly string[]) =>
 
 const sorted = (names: readonly string[]) => quoted([...names].sort(compare));
 
-/** The columns of a declared key are in the order of the table. */
+/**
+ * The columns of a declared key are in the order of the columns of the
+ * declaration, an object, where a name such as "0" comes first.
+ */
 export function declaredKeyColumns(
 	table: TableIR,
 	key: TableIR['primaryKey'],
+	declaredName: (column: string) => string,
 ): readonly string[] {
 	const columns = new Set([key ?? []].flat());
-	return table.columns
-		.map(({ name }) => name)
-		.filter((name) => columns.has(name));
+	return Object.values(
+		Object.fromEntries(
+			table.columns.map(({ name }) => [declaredName(name), name]),
+		),
+	).filter((name) => columns.has(name));
 }
 
 function tableFacts(

@@ -719,7 +719,11 @@ export interface IntrospectionOptions {
 	readonly unsaid?: boolean;
 }
 
-/** What a fact is about. The order of the warnings depends on it. */
+/**
+ * What a fact is about. The order of the warnings depends on it. `rowSecurity`
+ * says that row-level security is enabled: for a table of the model, one warning
+ * with its policies replaces the text of the fact.
+ */
 export type UnsaidFactKind =
 	| 'rowSecurity'
 	| 'forcedRowSecurity'
@@ -743,7 +747,7 @@ export type UnsaidFactKind =
 	| 'notNull'
 	| 'comment';
 
-/** Something that the database has, and that neither a schema nor the model says. */
+/** Something that the database has and that a declared schema does not say. */
 export interface UnsaidFact {
 	/** The whole warning, with the names of the database. */
 	readonly text: string;

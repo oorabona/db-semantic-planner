@@ -28,8 +28,11 @@ export interface RawUnsaidFact {
 	readonly relkind: string | null;
 	readonly name: string | null;
 	readonly detail: string | null;
-	/** The relations with a column that uses the sequence or the enum. */
-	readonly used_by: readonly string[] | null;
+	/**
+	 * What uses the object: `[relation]` for a sequence, `[relation, column]` for
+	 * an enum.
+	 */
+	readonly used_by: readonly (readonly string[])[] | null;
 	/** Whether the default of the column that owns the sequence uses it. */
 	readonly own_default: boolean | null;
 }
@@ -40,7 +43,7 @@ export interface RawUnsaidFact {
  */
 export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 	SELECT c.oid, c.relname::text AS name, c.relkind::text AS relkind, c.relrowsecurity,
-	       c.relforcerowsecurity, c.relpersistence, c.reloptions, c.relispartition
+	       c.relforcerowsecurity, c.relpersistence, c.reloptions, c.reltoastrelid, c.relispartition
 	FROM pg_catalog.pg_class c
 	JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 	WHERE n.nspname = $1
@@ -108,9 +111,11 @@ export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 	WHERE relkind IN ('r', 'f')
 	  AND EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent = relation.oid)
 	UNION ALL
-	SELECT 'sequence', relation.oid, s.relname::text, attribute.name,
+	-- A table may use a sequence whose owner the role cannot see.
+	SELECT 'sequence', relation.oid, s.relname::text,
+	       CASE WHEN relation.oid IS NOT NULL THEN attribute.attname::text END,
 	       ARRAY(
-	         SELECT DISTINCT reader.relname::text
+	         SELECT DISTINCT ARRAY[reader.relname::text]
 	         FROM pg_catalog.pg_depend use
 	         JOIN pg_catalog.pg_attrdef d ON d.oid = use.objid
 	         JOIN pg_catalog.pg_class reader ON reader.oid = d.adrelid
@@ -127,21 +132,23 @@ export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 	         WHERE use.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
 	           AND use.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
 	           AND use.refobjid = s.oid
-	           AND d.adrelid = relation.oid AND d.adnum = attribute.attnum
+	           AND d.adrelid = attribute.attrelid AND d.adnum = attribute.attnum
 	       )
-	FROM relation
-	JOIN attribute ON attribute.attrelid = relation.oid
+	FROM pg_catalog.pg_class s
+	JOIN pg_catalog.pg_namespace home ON home.oid = s.relnamespace
 	JOIN pg_catalog.pg_depend owned
-	  ON owned.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-	 AND owned.refobjid = relation.oid
-	 AND owned.refobjsubid = attribute.attnum
-	 AND owned.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+	  ON owned.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+	 AND owned.objid = s.oid
+	 AND owned.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
 	 AND owned.deptype = 'a'
-	JOIN pg_catalog.pg_class s ON s.oid = owned.objid AND s.relkind = 'S'
+	JOIN pg_catalog.pg_attribute attribute
+	  ON attribute.attrelid = owned.refobjid AND attribute.attnum = owned.refobjsubid
+	LEFT JOIN relation ON relation.oid = owned.refobjid
+	WHERE home.nspname = $1 AND s.relkind = 'S'
 	UNION ALL
 	SELECT 'enum', NULL, t.typname::text, NULL,
 	       ARRAY(
-	         SELECT DISTINCT reader.name
+	         SELECT DISTINCT ARRAY[reader.name, attribute.name]
 	         FROM attribute
 	         JOIN relation reader ON reader.oid = attribute.attrelid
 	         WHERE attribute.atttypid IN (t.oid, t.typarray)
@@ -158,11 +165,7 @@ export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 	FROM relation
 	JOIN pg_catalog.pg_index i ON i.indrelid = relation.oid
 	JOIN pg_catalog.pg_class named ON named.oid = i.indexrelid
-	WHERE i.indexprs IS NULL
-	  AND NOT EXISTS (
-	    SELECT 1 FROM pg_catalog.pg_constraint k
-	    WHERE k.conindid = i.indexrelid AND k.contype = 'x'
-	  )
+	WHERE i.indexprs IS NULL AND i.indisvalid
 	  AND EXISTS (
 	    SELECT 1
 	    FROM ROWS FROM (
@@ -184,6 +187,12 @@ export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 	UNION ALL
 	SELECT 'storage', relation.oid, pg_catalog.split_part(option, '=', 1), NULL, NULL, NULL
 	FROM relation CROSS JOIN LATERAL pg_catalog.unnest(relation.reloptions) option
+	WHERE relation.relkind = 'r'
+	UNION ALL
+	SELECT 'storage', relation.oid, 'toast.' || pg_catalog.split_part(option, '=', 1), NULL, NULL, NULL
+	FROM relation
+	JOIN pg_catalog.pg_class toast ON toast.oid = relation.reltoastrelid
+	CROSS JOIN LATERAL pg_catalog.unnest(toast.reloptions) option
 	WHERE relation.relkind = 'r'
 	UNION ALL
 	SELECT 'unlogged', oid, NULL, NULL, NULL, NULL
@@ -230,7 +239,7 @@ const FACTS: Readonly<
 	'forced row security': {
 		kind: 'forcedRowSecurity',
 		say: () =>
-			'forces row-level security on its owner. A copy does not have it.',
+			'has the option FORCE ROW LEVEL SECURITY. A copy does not have it.',
 	},
 	trigger: { kind: 'trigger', say: listed('trigger', 'triggers') },
 	rule: { kind: 'rule', say: listed('rule', 'rules') },
@@ -317,12 +326,15 @@ export function buildUnsaidFacts(
 	{
 		selects,
 		declares,
+		declaresColumn,
 		recreatesSequence,
 	}: {
 		/** Whether the filters of the introspection keep a relation of this name. */
 		readonly selects: (relation: string) => boolean;
 		/** Whether the introspected model has the relation. */
 		readonly declares: (relation: string) => boolean;
+		/** Whether the introspected model has the column, which the role may not read. */
+		readonly declaresColumn: (relation: string, column: string) => boolean;
 		/** Whether a copy creates the sequence of this column again. */
 		readonly recreatesSequence: (relation: string, column: string) => boolean;
 	},
@@ -342,26 +354,40 @@ export function buildUnsaidFacts(
 		const usedBy = row.used_by ?? [];
 		if (fact === 'enum') {
 			// The type of an exported column has its own warning.
-			if (!usedBy.some((user) => selects(user) && declares(user)))
+			if (
+				!usedBy.some(
+					([user = '', column = '']) =>
+						selects(user) && declaresColumn(user, column),
+				)
+			)
 				facts.push({
 					kind: 'enum',
 					text: `Enum ${JSON.stringify(name)} has no labels. A copy does not have it.`,
 				});
 			continue;
 		}
-		if (relation === null) continue;
 		if (fact === 'sequence') {
-			if (
-				[relation, ...usedBy].some(selects) &&
-				!(row.own_default && recreatesSequence(relation, detail as string))
-			)
+			const used = usedBy.some(
+				([user = '']) => selects(user) && declares(user),
+			);
+			const owned = relation !== null && selects(relation);
+			const recreated =
+				row.own_default === true &&
+				relation !== null &&
+				recreatesSequence(relation, detail as string);
+			if ((used || owned) && !recreated)
 				facts.push({
 					kind: 'sequence',
-					relation,
-					text: `A copy does not have the sequence ${JSON.stringify(name)}, which belongs to column ${JSON.stringify(detail)} of table ${JSON.stringify(relation)}. A default that takes its numbers from it needs it.`,
+					...(relation === null ? {} : { relation }),
+					text: `A copy does not have the sequence ${JSON.stringify(name)}, which belongs to ${
+						relation === null
+							? 'a column of a table that was not read'
+							: `column ${JSON.stringify(detail)} of table ${JSON.stringify(relation)}`
+					}. A default that takes its numbers from it needs it.`,
 				});
 			continue;
 		}
+		if (relation === null) continue;
 		if (!selects(relation)) continue;
 		if (fact === 'relation') {
 			facts.push(relationFact(relation, relkind, declares(relation)));
