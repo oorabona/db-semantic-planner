@@ -78,8 +78,14 @@ import {
 	runPgApplicationSteps,
 	validatePgMigrateApplicationSteps,
 } from './application-step.js';
-import { readPgCatalogueIdentity } from './catalogue-identity.js';
-import { readPgLedgerAddressChain } from './chain-reader.js';
+import {
+	pgCatalogueIdentityRead,
+	readPgCatalogueIdentity,
+} from './catalogue-identity.js';
+import {
+	pgLedgerAddressChainRead,
+	readPgLedgerAddressChain,
+} from './chain-reader.js';
 import {
 	columnDropKey,
 	createConvergeColumnDropManifest,
@@ -104,7 +110,10 @@ import {
 import { classifyPgDatabaseWritability } from './database-writability.js';
 import { readPgGeneratedDdlSettings } from './generated-ddl-settings.js';
 import { executeGeneratorPlan } from './generator-execution.js';
-import { readTransitionRunIdsForExecutionIds } from './journal.js';
+import {
+	readTransitionRunIdsForExecutionIds,
+	type TransitionJournalQueryable,
+} from './journal.js';
 import {
 	acquirePgLedgerSessionLock,
 	ensurePgLedgerStorageVersion,
@@ -119,6 +128,7 @@ import {
 	type PgLockedRun,
 	readPgOutcomeSessionCompromise,
 } from './outcome-protocol.js';
+import { pgPhaseReads } from './phase-reads.js';
 import {
 	type PgLedgerScopeCurrency,
 	readPgLedgerScopeCurrency,
@@ -1352,14 +1362,14 @@ type DeclaredAdoptionAdmission =
 
 /** Read one catalogue identity and classify its corresponding ledger terminal. */
 async function isManagedCurrent(
-	client: PoolClient,
+	client: TransitionJournalQueryable,
 	address: LedgerAddress,
 ): Promise<ManagedCurrent> {
 	return (await readCurrentOwnership(client, address)).state;
 }
 
 async function readCurrentOwnership(
-	client: PoolClient,
+	client: TransitionJournalQueryable,
 	address: LedgerAddress,
 ): Promise<{
 	readonly state: ManagedCurrent;
@@ -1395,7 +1405,7 @@ async function readCurrentOwnership(
  * ownership: adopt-intent opens only from a projected unknown ledger state.
  */
 async function declaredAdoptionAdmission(
-	client: PoolClient,
+	client: TransitionJournalQueryable,
 	address: LedgerAddress,
 ): Promise<DeclaredAdoptionAdmission> {
 	const live = await readPgCatalogueIdentity(client, address);
@@ -1570,21 +1580,26 @@ async function assertExistingDeclaredTablesManaged(
 	model: ModelIR,
 	createdTables: ReadonlySet<string>,
 	adoptedTables: ReadonlySet<string>,
+	check: boolean,
 ): Promise<void> {
-	for (const table of model.tables.values()) {
-		const address: LedgerAddress = {
-			scope: 'schema',
-			engine: 'postgresql',
-			database,
-			schema,
-			kind: 'table',
-			name: table.name,
-		};
-		// An absent table has a create_table change and is admitted as fresh work;
-		// an adoption step separately owns the sole unmanaged-table exception.
-		if (createdTables.has(address.name) || adoptedTables.has(address.name))
-			continue;
-		const managed = await isManagedCurrent(client, address);
+	// An absent table has a create_table change and is admitted as fresh work;
+	// an adoption step separately owns the sole unmanaged-table exception.
+	const addresses = [...model.tables.values()]
+		.filter(({ name }) => !createdTables.has(name) && !adoptedTables.has(name))
+		.map(
+			({ name }): LedgerAddress => ({
+				scope: 'schema',
+				engine: 'postgresql',
+				database,
+				schema,
+				kind: 'table',
+				name,
+			}),
+		);
+	const together = pgPhaseReads(client, check);
+	await together?.askOwnership(addresses, addressHome);
+	for (const address of addresses) {
+		const managed = await isManagedCurrent(together ?? client, address);
 		if (managed === 'absent')
 			throw refusal(
 				'concurrent-drift',
@@ -1607,25 +1622,31 @@ async function assertExistingDeclaredSequencesManaged(
 	sequences: ReadonlyMap<string, SequenceIR>,
 	createdSequenceAddresses: ReadonlySet<string>,
 	adoptedSequenceAddresses: ReadonlySet<string>,
+	check: boolean,
 ): Promise<void> {
-	for (const sequence of sequences.values()) {
-		const address = generatedAddress(
-			{
-				kind: 'create_sequence',
-				table: '',
-				destructive: false,
-				details: `Create sequence ${sequence.name}`,
-				meta: { sequence },
-			},
-			database,
-			schema,
-		);
-		if (
-			createdSequenceAddresses.has(canonicalJsonDigest(address)) ||
-			adoptedSequenceAddresses.has(canonicalJsonDigest(address))
+	const addresses = [...sequences.values()]
+		.map((sequence) =>
+			generatedAddress(
+				{
+					kind: 'create_sequence',
+					table: '',
+					destructive: false,
+					details: `Create sequence ${sequence.name}`,
+					meta: { sequence },
+				},
+				database,
+				schema,
+			),
 		)
-			continue;
-		const managed = await isManagedCurrent(client, address);
+		.filter(
+			(address) =>
+				!createdSequenceAddresses.has(canonicalJsonDigest(address)) &&
+				!adoptedSequenceAddresses.has(canonicalJsonDigest(address)),
+		);
+	const together = pgPhaseReads(client, check);
+	await together?.askOwnership(addresses, addressHome);
+	for (const address of addresses) {
+		const managed = await isManagedCurrent(together ?? client, address);
 		if (managed === 'absent')
 			throw refusal(
 				'concurrent-drift',
@@ -2925,6 +2946,7 @@ export async function convergePgPhysical(
 						database,
 						schema,
 						guardedTables,
+						check,
 					);
 		const standingAdoptionRelations =
 			initialization === 'adopt-existing'
@@ -2938,17 +2960,38 @@ export async function convergePgPhysical(
 				: undefined;
 		const toleratedLookups = new Set(standingAdoptionRelations?.tables ?? []);
 		const withdrawnIndexes = new Set<string>();
+		const addressOf = <Kind extends 'table' | 'sequence'>(
+			kind: Kind,
+			name: string,
+		) => ({
+			scope: 'schema' as const,
+			engine: 'postgresql',
+			database,
+			schema,
+			kind,
+			name,
+		});
+
+		const hasSingleColumnKey = (table: TableIR) =>
+			table.foreignKeys.some((fk) => fk.columns.length === 1);
+		const keyed = [...model.tables.values()]
+			.filter(hasSingleColumnKey)
+			.map(({ name }) => addressOf('table', name));
+		const recordedReads = pgPhaseReads(client, check);
+		await recordedReads?.ask(
+			keyed.map((address) =>
+				pgLedgerAddressChainRead(schemaHome(schema), address),
+			),
+		);
+		await recordedReads?.ask(keyed.map(pgCatalogueIdentityRead));
 		for (const table of model.tables.values()) {
 			if (table.adopt === true) toleratedLookups.add(table.name);
-			if (!table.foreignKeys.some((fk) => fk.columns.length === 1)) continue;
-			const recorded = await recordedAdoptionIndexes(client, schema, {
-				scope: 'schema',
-				engine: 'postgresql',
-				kind: 'table',
-				database,
+			if (!hasSingleColumnKey(table)) continue;
+			const recorded = await recordedAdoptionIndexes(
+				recordedReads ?? client,
 				schema,
-				name: table.name,
-			});
+				addressOf('table', table.name),
+			);
 			if (recorded === undefined) continue;
 			toleratedLookups.add(table.name);
 			for (const index of recorded.flat())
@@ -2978,23 +3021,23 @@ export async function convergePgPhysical(
 				'converge refuses a column removal while replacing an index that depends on the column',
 			);
 		const adoptionSteps: NormalizedManagedStep[] = [];
-		for (const table of model.tables.values()) {
+		const adoptableTables = [...model.tables.values()].filter((table) =>
+			standingAdoptionRelations === undefined
+				? table.adopt === true
+				: standingAdoptionRelations.tables.has(table.name),
+		);
+		const adoptableTableReads = pgPhaseReads(client, check);
+		await adoptableTableReads?.askOwnership(
+			adoptableTables.map(({ name }) => addressOf('table', name)),
+			addressHome,
+		);
+		for (const table of adoptableTables) {
 			const physicalName = table.name;
-			if (
-				standingAdoptionRelations === undefined
-					? table.adopt !== true
-					: !standingAdoptionRelations.tables.has(physicalName)
-			)
-				continue;
-			const address = {
-				scope: 'schema' as const,
-				engine: 'postgresql',
-				database,
-				schema,
-				kind: 'table' as const,
-				name: physicalName,
-			};
-			const admission = await declaredAdoptionAdmission(client, address);
+			const address = addressOf('table', physicalName);
+			const admission = await declaredAdoptionAdmission(
+				adoptableTableReads ?? client,
+				address,
+			);
 			if (admission.kind === 'managed') continue;
 			if (admission.kind !== 'unknown')
 				throw refusal(
@@ -3037,28 +3080,30 @@ export async function convergePgPhysical(
 				}),
 			);
 		}
-		for (const [physicalName, sequence] of declaredSequences) {
-			if (
+
+		const adoptableSequences = [...declaredSequences].filter(
+			([physicalName, sequence]) =>
 				standingAdoptionRelations === undefined
-					? sequence.adopt !== true
-					: !standingAdoptionRelations.sequences.has(physicalName)
-			)
-				continue;
+					? sequence.adopt === true
+					: standingAdoptionRelations.sequences.has(physicalName),
+		);
+		const adoptableSequenceReads = pgPhaseReads(client, check);
+		await adoptableSequenceReads?.askOwnership(
+			adoptableSequences.map(([name]) => addressOf('sequence', name)),
+			addressHome,
+		);
+		for (const [physicalName, sequence] of adoptableSequences) {
 			if (sequence.schema !== undefined && sequence.schema !== schema)
 				throw refusal(
 					'adoption-refused',
 					[],
 					`declared sequence adoption for ${physicalName} refuses declared schema ${sequence.schema}; converge target schema is ${schema}`,
 				);
-			const address = {
-				scope: 'schema' as const,
-				engine: 'postgresql',
-				database,
-				schema,
-				kind: 'sequence' as const,
-				name: physicalName,
-			};
-			const admission = await declaredAdoptionAdmission(client, address);
+			const address = addressOf('sequence', physicalName);
+			const admission = await declaredAdoptionAdmission(
+				adoptableSequenceReads ?? client,
+				address,
+			);
 			if (admission.kind === 'managed') continue;
 			if (admission.kind !== 'unknown')
 				throw refusal(
@@ -3131,6 +3176,7 @@ export async function convergePgPhysical(
 						: [],
 				),
 			),
+			check,
 		);
 		const adoptedTableNames = new Set(
 			adoptionSteps
@@ -3311,6 +3357,7 @@ export async function convergePgPhysical(
 					.map((step) => step.address?.name)
 					.filter((name): name is string => name !== undefined),
 			),
+			check,
 		);
 		const declaredIndexWork = await planDeclaredIndexAdoptions({
 			client,

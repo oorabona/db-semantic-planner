@@ -587,8 +587,12 @@ records the decision.
 PostgreSQL itself renders the CHECKs, the defaults and the predicates of partial indexes before they
 are compared. The expressions of all tables are sent together, so on an up-to-date schema the number
 of queries of this comparison depends on the kinds of expressions the schema holds, not on the number
-of tables. Planning an apply and comparing with `dbsp verify` work the same way. The reads of the
-ledger that follow still take about eight queries per table.
+of tables. Planning an apply and comparing with `dbsp verify` work the same way.
+
+A check then reads what the ledger holds of all tables, indexes and sequences together. In all, a
+check of an up-to-date schema sends the same number of queries whatever the number of tables: at most
+85. An apply reads the ledger one object at a time, about eight queries per table, because it decides
+on what it reads at that moment.
 
 The comparison sends more queries when:
 
