@@ -45,8 +45,8 @@ export interface SchemaCodegenOptions {
 	readonly schemaName?: string;
 	/**
 	 * Database column casing convention.
-	 * When set to 'snake_case', column names are converted to camelCase
-	 * and a `dbCasing: 'snake_case'` comment is added to the generated code.
+	 * When set to 'snake_case', column names are converted to camelCase.
+	 * The generated code exports it as `dbCasing`, for the commands that load the file.
 	 * @default 'preserve'
 	 */
 	readonly dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
@@ -479,9 +479,10 @@ export function generateSchemaFileWithDiagnostics(
 		lines.push(' * });');
 		lines.push(' * ```');
 		lines.push(' */');
-		lines.push(`export const dbCasing = '${options.dbCasing}' as const;`);
-		lines.push('');
 	}
+	// Without it, `generate ddl` takes snake_case and the other commands preserve.
+	lines.push(`export const dbCasing = '${casing}' as const;`);
+	lines.push('');
 
 	return {
 		code: lines.join('\n'),

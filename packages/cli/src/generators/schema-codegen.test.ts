@@ -682,7 +682,7 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			);
 		});
 
-		it('does not export dbCasing when preserve', () => {
+		it('exports dbCasing when preserve', () => {
 			const model = schema({
 				users: {
 					id: { type: 'uuid', primaryKey: true },
@@ -691,7 +691,10 @@ describe('generateSchemaFileWithDiagnostics', () => {
 
 			const result = generateSchemaCode(model, { dbCasing: 'preserve' });
 
-			expect(result).not.toContain('export const dbCasing');
+			expect(result.trimEnd().split('\n').at(-1)).toBe(
+				"export const dbCasing = 'preserve' as const;",
+			);
+			expect(result).not.toContain('Usage: columns');
 		});
 
 		it('includes usage hint with dbCasing in example', () => {
@@ -1578,7 +1581,7 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			expect(result).toContain('});');
 		});
 
-		it('generates valid code without dbCasing (preserve mode)', () => {
+		it('records preserve without the option', () => {
 			const model = schema({
 				user_profiles: {
 					id: { type: 'uuid', primaryKey: true },
@@ -1597,7 +1600,10 @@ describe('generateSchemaFileWithDiagnostics', () => {
 			expect(result).toContain('first_name:');
 			expect(result).toContain("ref('user_profiles')");
 			expect(result).not.toContain('userProfiles');
-			expect(result).not.toContain('export const dbCasing');
+			expect(result.trimEnd().split('\n').at(-1)).toBe(
+				"export const dbCasing = 'preserve' as const;",
+			);
+			expect(result).not.toContain('Usage: columns');
 		});
 	});
 

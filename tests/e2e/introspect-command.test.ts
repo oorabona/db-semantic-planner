@@ -4474,8 +4474,6 @@ void dbSchema.tables.parents.child;
 						'ddl',
 						'--schema',
 						output,
-						'--casing',
-						'none',
 						'--schema-name',
 						target,
 					]);
@@ -5621,6 +5619,8 @@ void dbSchema.tables.parents.child;
 				'',
 				'export default dbSchema;',
 				'',
+				"export const dbCasing = 'preserve' as const;",
+				'',
 			]);
 		});
 
@@ -6179,6 +6179,33 @@ void dbSchema.tables.parents.child;
 			).toEqual(['LeftOut', 'c_code']);
 		});
 
+		it('gives the commands the names of an export with --db-casing preserve (#1790)', async () => {
+			const source = await database(
+				`CREATE TABLE $S."Employees" (id integer PRIMARY KEY, "areaCode" integer NOT NULL, area_code integer)`,
+			);
+			const { output } = await introspectInto(source, [
+				'--db-casing',
+				'preserve',
+			]);
+			const generate = (...casing: string[]) => {
+				const answer = executeCli(dirname(output), [
+					'generate',
+					'ddl',
+					'--schema',
+					output,
+					'--schema-name',
+					'copy',
+					...casing,
+				]);
+				expect(answer.status).toBe(0);
+				return answer.stdout.trim();
+			};
+			const table = (name: string, area: string) =>
+				`CREATE TABLE "copy"."${name}" (\n  "id" INTEGER NOT NULL,\n  "${area}" INTEGER NOT NULL,\n  "area_code" INTEGER,\n  CONSTRAINT "pk_${name}" PRIMARY KEY ("id")\n);`;
+			expect(generate()).toBe(table('Employees', 'areaCode'));
+			expect(generate('--casing', 'none')).toBe(generate());
+		});
+
 		it('gives the DDL of the command the types, enums, CHECK constraints and sequences', async () => {
 			const source = await database(`
 				CREATE TYPE $S.mood AS ENUM ('sad', 'ok');
@@ -6187,17 +6214,7 @@ void dbSchema.tables.parents.child;
 			const { output } = await declared(source);
 			const ddl = join(dirname(output), 'copy.sql');
 			await generateCommand.parseAsync(
-				[
-					'ddl',
-					'--schema',
-					output,
-					'--schema-name',
-					source,
-					'--casing',
-					'none',
-					'--out',
-					ddl,
-				],
+				['ddl', '--schema', output, '--schema-name', source, '--out', ddl],
 				{ from: 'user' },
 			);
 			const sql = await readFile(ddl, 'utf8');
@@ -6947,16 +6964,7 @@ saved | select moods`.all(),
 
 			// The schema that was read is a target as today.
 			for (const args of [
-				[
-					'generate',
-					'ddl',
-					'--schema',
-					output,
-					'--schema-name',
-					source,
-					'--casing',
-					'none',
-				],
+				['generate', 'ddl', '--schema', output, '--schema-name', source],
 				['verify', '--db', url(), '--schema', output, '--schema-name', source],
 			]) {
 				const answer = executeCli(directory, args);
@@ -7320,16 +7328,7 @@ saved | select moods`.all(),
 				'DROP TABLE people; DROP TYPE mood; DROP SEQUENCE badge',
 			);
 			const sql = join(directory, 'copy.sql');
-			cli(
-				'generate',
-				'ddl',
-				'--schema',
-				file,
-				'--casing',
-				'none',
-				'--out',
-				sql,
-			);
+			cli('generate', 'ddl', '--schema', file, '--out', sql);
 			await pool.query(await readFile(sql, 'utf8'));
 			expect(
 				JSON.parse(cli('verify', '--db', db, '--schema', file, '--json'))

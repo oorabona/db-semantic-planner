@@ -140,8 +140,10 @@ it does not move to another foreign key. In the rare case where no name is left,
 writes no file and lists the names that it tried.
 [`getSchemaFromDb()`](/guide/schema#names-in-an-introspected-schema) gives the same names.
 
-A file written by `introspect --db-casing preserve` keeps the database's column
-names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
+An exported file says its casing: `export const dbCasing = 'preserve'` when you exported with
+`--db-casing preserve`. The commands use it. For a file without this line, `generate ddl` takes
+`snake_case` and the other commands take the names as they are. If you exported such a file with
+`--db-casing preserve`, add the line, or pass `--casing none` to `generate ddl`.
 
 ## Which schema the commands use
 
