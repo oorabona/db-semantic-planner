@@ -149,9 +149,9 @@ PostgreSQL has settings, which it calls parameters, such as `work_mem`, `role`, 
 | The value | Use | It holds |
 |---|---|---|
 | is the same for the whole program | `connectionParameters()`, in the `options` of your pool | on every connection of the pool |
-| depends on the user or the request | `setTransactionParameters()`, in `orm.transaction()` | until the transaction ends |
+| depends on the user or the request | `setTransactionParameters()`, in `orm.transaction()` | until the outermost transaction ends |
 
-A transaction can replace a value of the connection. The value of the connection comes back after it.
+`setTransactionParameters()` can replace a value of the connection, which comes back when the outermost transaction ends.
 
 ::: warning Settings that change what you read or write
 - `DateStyle`: keep an ISO style, such as `ISO, DMY`. With another style, the driver's default parsers can return `null` for dates and timestamps.
@@ -191,13 +191,14 @@ Do not write a value into that text by hand. A space ends the value, a backslash
 - a name with `=` or `-`, which PostgreSQL would read as another name;
 - a NUL character, which PostgreSQL text cannot hold.
 
-- **Names and values.** PostgreSQL checks them when a connection opens, so a wrong one makes the first query fail. It accepts an unknown name with a dot, such as `app.region`, until an extension claims its prefix.
-- **Limits that end the session.** `idle_in_transaction_session_timeout` and, from PostgreSQL 17, `transaction_timeout` are accepted here. When one of them expires, PostgreSQL ends the session. See the options of `orm.transaction()` for a limit that dbsp reports with its own errors.
+- **Names and values.** PostgreSQL checks its own parameters when a connection opens, so a wrong name or value makes the first query fail. It cannot check a name with a dot, such as `app.region`, before the extension that owns the prefix is loaded.
+- **Text that is not ASCII** needs a database in UTF-8. In a `LATIN1` database, `café` reads back as `cafÃ©`. Use `setTransactionParameters()` there.
+- **Limits that end the session.** `idle_in_transaction_session_timeout` and, from PostgreSQL 17, `transaction_timeout` are accepted here. When one of them expires, PostgreSQL ends the session. For a limit that dbsp reports with its own errors, use the options of `orm.transaction()` instead. dbsp refuses `transactionTimeoutMs` on a connection that already has a `transaction_timeout`.
 - **`options` in the connection string.** `pg` then uses that text and ignores the one of the pool, without an error. A role given to the pool is ignored too.
-- **The settings that `pg` has itself**, such as `statement_timeout`, `lock_timeout` or `application_name`. When you also give one of them to the pool, that value is used and not the one in `options`.
+- **The settings that `pg` has itself**, such as `statement_timeout`, `lock_timeout` or `application_name`. Set each one in a single place. A value given to `pg` itself wins over the one in `options`, but `pg` does not send a limit of `0`.
 
 ::: warning With PgBouncer
-PgBouncer 1.26 refuses the connection when `options` has a parameter that it does not track, such as `work_mem` or `role`. When `track_extra_parameters` names the parameter, PgBouncer applies the value. When `ignore_startup_parameters` names it, or names `options`, the connection opens and the value is dropped without an error. Older versions can also drop a value that `track_extra_parameters` names. Read the setting back on a connection before you rely on it, or use `setTransactionParameters()`, which does not depend on PgBouncer. See the [PgBouncer configuration](https://www.pgbouncer.org/config.html).
+PgBouncer reads `options` itself. Depending on its version and on `track_extra_parameters` and `ignore_startup_parameters`, it applies a parameter, refuses the connection, or drops the value without an error. Read the setting back on a connection before you rely on it. Or use `setTransactionParameters()`, which sends a query and works with session and transaction pooling. See the [PgBouncer configuration](https://www.pgbouncer.org/config.html).
 :::
 
 ### For one transaction

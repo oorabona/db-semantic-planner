@@ -983,10 +983,11 @@ describe('Transactions', () => {
 		const open = async <T>(
 			options: string,
 			read: (pool: pg.Pool) => Promise<T>,
+			max = 1,
 		) => {
 			const pool = new pg.Pool({
 				connectionString: process.env.DATABASE_URL,
-				max: 1,
+				max,
 				options,
 			});
 			try {
@@ -1027,7 +1028,17 @@ describe('Transactions', () => {
 			},
 		);
 
-		it('accepts numbers, booleans, and the limits that end a session', async () => {
+		it('escapes a name, and takes only the own properties of the object', () => {
+			expect(
+				connectionParameters(
+					Object.assign(Object.create({ work_mem: '77MB' }), {
+						'demo.a b\\c': 'x',
+					}),
+				),
+			).toBe('-c demo.a\\ b\\\\c=x');
+		});
+
+		it('accepts numbers, booleans, and a limit that ends a session', async () => {
 			await open(
 				connectionParameters({
 					enable_seqscan: false,
@@ -1035,13 +1046,11 @@ describe('Transactions', () => {
 					max_parallel_workers_per_gather: 0,
 					random_page_cost: 1.1,
 					idle_in_transaction_session_timeout: 5000,
-					transaction_timeout: '7s',
 				}),
 				async (pool) => {
 					expect(await show(pool, 'enable_seqscan')).toBe('off');
 					expect(await show(pool, 'quote_all_identifiers')).toBe('on');
 					expect(await show(pool, 'max_parallel_workers_per_gather')).toBe('0');
-					expect(await show(pool, 'transaction_timeout')).toBe('7s');
 					expect(await show(pool, 'random_page_cost')).toBe('1.1');
 					expect(await show(pool, 'idle_in_transaction_session_timeout')).toBe(
 						'5s',
@@ -1051,8 +1060,23 @@ describe('Transactions', () => {
 			expect(connectionParameters({})).toBe('');
 		});
 
+		it('leaves transaction_timeout to PostgreSQL, which has it from version 17', async () => {
+			const version = await open('', (pool) =>
+				show(pool, 'server_version_num'),
+			);
+			const timeout = open(
+				connectionParameters({ transaction_timeout: '7s' }),
+				(pool) => show(pool, 'transaction_timeout'),
+			);
+			if (Number(version) >= 170000) expect(await timeout).toBe('7s');
+			else await expect(timeout).rejects.toMatchObject({ code: '42704' });
+		});
+
 		it('comes back after a transaction that replaced it', async () => {
 			await open(connectionParameters({ work_mem: '5MB' }), async (pool) => {
+				const session = async () =>
+					(await pool.query('SELECT pg_catalog.pg_backend_pid() AS pid')).rows;
+				const before = await session();
 				await createOrm({
 					schema: blogSchema,
 					adapter: createPgAdapter(pool),
@@ -1063,6 +1087,7 @@ describe('Transactions', () => {
 					]);
 				});
 				expect(await show(pool, 'work_mem')).toBe('5MB');
+				expect(await session()).toEqual(before);
 			});
 		});
 
@@ -1070,10 +1095,19 @@ describe('Transactions', () => {
 			await open(
 				connectionParameters({ role: 'pg_read_all_data' }),
 				async (pool) => {
-					expect(
-						(await pool.query('SELECT current_user::text AS role')).rows,
-					).toEqual([{ role: 'pg_read_all_data' }]);
+					const first = await pool.connect();
+					try {
+						// The first connection is in use, so this opens a second one.
+						for (const on of [first, pool])
+							expect(
+								(await on.query('SELECT current_user::text AS role')).rows,
+							).toEqual([{ role: 'pg_read_all_data' }]);
+						expect(pool.totalCount).toBe(2);
+					} finally {
+						first.release();
+					}
 				},
+				2,
 			);
 		});
 
@@ -1093,6 +1127,14 @@ describe('Transactions', () => {
 			[
 				{ Client_Encoding: 'LATIN1' },
 				'connectionParameters() cannot change "Client_Encoding": the driver always writes UTF-8.',
+			],
+			[
+				{ client_encoding: 'UTF8' },
+				'connectionParameters() cannot change "client_encoding": the driver always writes UTF-8.',
+			],
+			[
+				{ 'work-mem': '6MB' },
+				'connectionParameters() cannot set "work-mem": PostgreSQL has no parameter name with "=" or "-".',
 			],
 			[
 				{ 'demo.x': null },

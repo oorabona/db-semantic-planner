@@ -92,17 +92,19 @@ const invoicesDb = schema({
 const invoicesOrm = createOrm({ schema: invoicesDb, adapter: createPgAdapter(pool) });
 
 try {
-  // In the program, for each request:
+  // In the program, for each request, with a tenant the user may read:
   const read = (tenant?: string) =>
     invoicesOrm.transaction(async (tx) => {
       await setTransactionParameters(tx, {
         role: 'app_reader',
-        ...(tenant === undefined ? {} : { 'app.tenant': tenant }),
+        // Always set it, to replace a value that the connection could have.
+        'app.tenant': tenant ?? '',
       });
       return tx.select('invoices').all();
     });
 
   expect(await read('a')).toEqual([{ id: 1, tenant: 'a' }]);
+  expect(await read('b')).toEqual([{ id: 2, tenant: 'b' }]);
   // Without a tenant, the policy gives no row.
   expect(await read()).toEqual([]);
 } finally {
@@ -111,10 +113,10 @@ try {
 }
 ```
 
-The role and the tenant go away with the transaction, so the next user of the connection does not get them. The role that connects must be allowed to take the other one, for example with `GRANT app_reader TO app_login`. When the whole program reads with one role, connect as that role, which then needs `LOGIN`. You can also give it to the pool with [`connectionParameters()`](./transactions#for-every-connection-of-a-pool), but `options` in the connection string, or PgBouncer, can drop it without an error.
+The role and the tenant go away when the outermost transaction ends, so the next user of the connection does not get them. The role that connects must be allowed to take the other one, for example with `GRANT app_reader TO app_login`. When the whole program reads with one role, connect as that role, which then needs `LOGIN`.
 
 ::: warning No default tenant on a pool that serves several
-Do not give the tenant to such a pool with `connectionParameters()`. A transaction that forgets its tenant would then read the rows of the default one, without an error. Without a default, the policy above gives no row.
+Do not give the tenant to such a pool with [`connectionParameters()`](./transactions#for-every-connection-of-a-pool). A transaction that forgets its tenant would then read the rows of the default one, without an error. Without a default, the policy above gives no row.
 
 After a transaction that set the tenant, the parameter is an empty text on that connection, and no longer unknown. `NULLIF` in the policy makes both cases the same. Without it, a row whose tenant is empty would be read, and a conversion such as `::uuid` would fail.
 :::

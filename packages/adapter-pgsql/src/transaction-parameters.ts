@@ -49,14 +49,16 @@ function checkedEntries(
 
 /**
  * Write PostgreSQL parameters as the `options` text of a `pg` pool or client,
- * so that each of its connections starts with them. A transaction can replace a
- * value; the value of the connection comes back after it.
+ * so that each of its connections starts with them.
+ * {@link setTransactionParameters} can replace a value until the outermost
+ * transaction ends.
  *
  * PostgreSQL decides which names and values exist, when a connection opens. It
- * accepts an unknown dotted name while no loaded library has claimed it.
+ * cannot check a dotted name while no loaded library has claimed it. Text that
+ * is not ASCII needs a database in UTF-8.
  *
- * `pg` ignores this text when the connection string has `options` of its own,
- * and its own settings, such as `statement_timeout`, are used over it.
+ * `pg` ignores this text when the connection string has `options` of its own.
+ * A setting that `pg` sends itself, such as `statement_timeout`, wins over it.
  *
  * @param parameters - Values by parameter name; an empty object gives an empty
  * text
@@ -68,7 +70,7 @@ function checkedEntries(
  * ```typescript
  * const pool = new Pool({
  *   connectionString: process.env.DATABASE_URL,
- *   options: connectionParameters({ role: 'app_reader', work_mem: '64MB' }),
+ *   options: connectionParameters({ work_mem: '64MB', 'app.region': 'west' }),
  * });
  * ```
  */
