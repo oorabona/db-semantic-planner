@@ -22,6 +22,7 @@ import {
 	migratePgInternal,
 	recoverPgAdmittedReaddressPair,
 } from '@dbsp/adapter-pgsql/internal';
+import { schema as declareSchema } from '@dbsp/core';
 import { projectLedgerChain, transitionPlanDigest } from '@dbsp/core/internal';
 import type {
 	LedgerAddress,
@@ -35,6 +36,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	applyCommand,
 	runApply,
+	runNoArgumentApply,
 } from '../../packages/cli/src/commands/apply.js';
 import type { GeneratorDurablePlan } from '../../packages/cli/src/commands/generator-plan.js';
 import { runInspect } from '../../packages/cli/src/commands/inspect.js';
@@ -239,6 +241,8 @@ async function applyPersistedReaddress(input: {
 	readonly targetSchema: string;
 	readonly declaration: TableReaddressDeclaration;
 	readonly corruptPersistedMaterial?: 'substitute-step' | 'remove-steps';
+	/** The declared target table; the bytea fixture table by default. */
+	readonly table?: TableIR;
 }) {
 	const pool = await getTestPool();
 	const sourceName = input.declaration.from.name;
@@ -249,7 +253,7 @@ async function applyPersistedReaddress(input: {
 		details: `readdress ${sourceName}`,
 		meta: {
 			readdress: input.declaration,
-			table: readdressTable(input.declaration.to.name),
+			table: input.table ?? readdressTable(input.declaration.to.name),
 		},
 	};
 	const step = createPgGeneratedManagedStep({
@@ -620,6 +624,176 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 				{ schema },
 			),
 		).resolves.toMatchObject({ kind: 'no-drift', applied: [] });
+	});
+
+	describe('a table a generator plan created with a creation record (#1998)', () => {
+		const schemaFiles: string[] = [];
+		afterEach(async () => {
+			while (schemaFiles.length)
+				await unlink(schemaFiles.pop()!).catch(() => {});
+		});
+
+		const columns = `{ id: { type: 'integer', primaryKey: true }, b: 'text' }`;
+		const options = (name: string, indexed: boolean) =>
+			indexed
+				? `{ ${name}: { indexes: [{ name: '${name}_b', columns: ['b'] }] } }`
+				: '{}';
+
+		/** Plans or applies one table `name` through `dbsp apply`. */
+		async function applyTable(
+			schema: string,
+			name: string,
+			indexed: boolean,
+			yes: boolean,
+		) {
+			const path = `${process.cwd()}/.readdress1998-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`import { schema } from '@dbsp/core';\nexport default schema({ ${name}: ${columns} }, ${options(name, indexed)});\n`,
+			);
+			const pool = await getTestPool();
+			return runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+				async () => yes,
+				(runId, runOptions) => runApply(runId, runOptions, pool),
+			);
+		}
+
+		/** The declared table IR of `name`, as the schema module declares it. */
+		function declaredTable(name: string, indexed: boolean): TableIR {
+			const declared = declareSchema(
+				{ [name]: { id: { type: 'integer', primaryKey: true }, b: 'text' } },
+				indexed
+					? { [name]: { indexes: [{ name: `${name}_b`, columns: ['b'] }] } }
+					: {},
+			).model.tables.get(name);
+			if (declared === undefined) throw new Error(`no declared table ${name}`);
+			return declared;
+		}
+
+		it.each([
+			['AC5/readdress', false],
+			['AC5/readdress-child', true],
+		] as const)('%s: re-addresses it', async (_name, indexed) => {
+			const { schema, database: databaseId } = await fixture();
+			const pool = await getTestPool();
+			expect((await applyTable(schema, 'source', indexed, true)).outcome).toBe(
+				'completed',
+			);
+			const created = await readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema },
+				address(schema, databaseId, 'source'),
+			);
+			expect(
+				Object.keys(
+					(created.events.find((event) => event.eventKind === 'intent')
+						?.declared?.value ?? {}) as object,
+				),
+			).toEqual(['creationDigest', 'creationDigestFormat']);
+			if (indexed) {
+				// The index was created with its own digest.
+				const child = await readPgLedgerAddressChain(
+					pool,
+					{ scope: 'schema', schema },
+					address(
+						schema,
+						databaseId,
+						'source_b',
+						'index',
+						address(schema, databaseId, 'source'),
+					),
+				);
+				expect(
+					Object.keys(
+						(child.events.find((event) => event.eventKind === 'intent')
+							?.declared?.value ?? {}) as object,
+					),
+				).toEqual(['creationDigest', 'creationDigestFormat']);
+			}
+
+			const request = {
+				database: databaseId,
+				targetSchema: schema,
+				declaration: { from: { name: 'source' }, to: { name: 'renamed' } },
+				table: declaredTable('renamed', indexed),
+			} as const;
+			requireCompleted(await applyPersistedReaddress(request));
+			const target = await readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema },
+				address(schema, databaseId, 'renamed'),
+			);
+			expect(
+				target.events
+					.filter((event) => event.eventKind === 'readdressed-from')
+					.map((event) => event.declared?.value),
+			).toEqual([{ kind: 'table', name: 'renamed' }]);
+			if (indexed) {
+				// The index moves with its table and records the plain declaration of an index.
+				const child = await readPgLedgerAddressChain(
+					pool,
+					{ scope: 'schema', schema },
+					address(
+						schema,
+						databaseId,
+						'source_b',
+						'index',
+						address(schema, databaseId, 'renamed'),
+					),
+				);
+				expect(
+					child.events
+						.filter((event) => event.eventKind === 'readdressed-from')
+						.map((event) => event.declared?.value),
+				).toEqual([{ kind: 'index', name: 'source_b' }]);
+			}
+			// Running it again finds the re-address done and appends nothing.
+			expect(await applyPersistedReaddress(request)).toEqual({
+				outcome: 'completed',
+			});
+			const repeated = await readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema },
+				address(schema, databaseId, 'renamed'),
+			);
+			expect(repeated.events).toHaveLength(target.events.length);
+		});
+
+		it('AC3/renamed: keeps the catalogue answer over a table re-addressed onto the address', async () => {
+			const { schema, database: databaseId } = await fixture();
+			const planA = await applyTable(schema, 'renamed', false, false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await applyTable(schema, 'source', false, true)).outcome).toBe(
+				'completed',
+			);
+			requireCompleted(
+				await applyPersistedReaddress({
+					database: databaseId,
+					targetSchema: schema,
+					declaration: { from: { name: 'source' }, to: { name: 'renamed' } },
+					table: declaredTable('renamed', false),
+				}),
+			);
+
+			expect(
+				await runApply(
+					planA.runId!,
+					{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+					await getTestPool(),
+				),
+			).toEqual({
+				outcome: 'completed',
+				runId: planA.runId,
+				result: {
+					outcome: 'completed',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+					],
+				},
+			});
+		});
 	});
 
 	it('SC-54: cross-schema move carries the table, index, owned sequence, and one pair id', async () => {
@@ -1988,25 +2162,29 @@ describe('dbsp apply with a declared re-address (#1793)', {
 				},
 			),
 		).resolves.toMatchObject({ kind: 'applied', applied: ['drop_column'] });
-		// Added again, memo comes last and its chain keeps the drop's declaration.
+		// Added again, memo comes last and its chain records the digest of that creation.
 		expect(
 			(await apply(schema, `schema({ employees: ${withMemo} })`)).document
 				.outcome,
 		).toBe('completed');
-		const dropped = { kind: 'column', name: 'memo', position: 3 };
 		expect(
-			await terminal(schema, databaseId, 'memo', 'employees', 'column'),
-		).toMatchObject({ declared: { value: dropped } });
+			Object.keys(
+				((await terminal(schema, databaseId, 'memo', 'employees', 'column'))
+					.declared?.value ?? {}) as object,
+			),
+		).toEqual(['creationDigest', 'creationDigestFormat']);
 		expect(
 			await apply(schema, move('employees', 'staff', withMemo)),
 		).toMatchObject(COMPLETED);
-		expect(
-			await terminal(schema, databaseId, 'memo', 'staff', 'column'),
-		).toMatchObject({ eventKind: 'readdressed-from' });
-		expect(
-			(await terminal(schema, databaseId, 'memo', 'staff', 'column')).declared
-				?.value,
-		).toEqual(dropped);
+		// A creation record is not carried: the new address records the plain declaration.
+		const moved = await terminal(schema, databaseId, 'memo', 'staff', 'column');
+		expect({
+			eventKind: moved.eventKind,
+			declared: moved.declared?.value,
+		}).toEqual({
+			eventKind: 'readdressed-from',
+			declared: { kind: 'column', name: 'memo' },
+		});
 		expect((await state(schema)).columns).toEqual([
 			'staff.id integer not null',
 			'staff.area integer not null',
