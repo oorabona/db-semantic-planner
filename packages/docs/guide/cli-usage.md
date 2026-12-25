@@ -63,10 +63,11 @@ directive and run `apply` again to compare them. The table keeps the names of it
 indexes and constraints. For a foreign key's index created with the table, which dbsp
 does not record on its own, that next `apply` creates `idx_staff_area`, then stops
 before removing `idx_employees_area` and does not remove it: drop the old index
-yourself once the new one exists. An index dbsp manages on its own, recorded in the current format (one `migratePg`
-re-recorded after a `REINDEX INDEX CONCURRENTLY`, for instance), moves with the table and
-stays recorded under its name; a managed index recorded in an older format stops the move
-before it starts (#1215).
+yourself once the new one exists. An index dbsp records on its own (one `migratePg`
+adopted, for instance) moves with the table and stays recorded under its name. Its
+record at the new name observes only its kind and name, so after a `REINDEX CONCURRENTLY`,
+a `migratePg` apply that reaches its re-record proof lists it as not re-recorded, its recorded
+projection being incomplete (see [Concurrent reindex](./migrate#concurrent-reindex)).
 
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a
@@ -128,12 +129,19 @@ PostgreSQL removes the partitions of a table with it. `apply` refuses, before it
 table, a plan that removes a table with partitions when dbsp does not manage it, or when the plan
 does not remove each of its partitions first, or dbsp does not manage one of them. The refusal
 names the table with partitions when dbsp does not manage it; otherwise it names the partition and
-gives the statement that detaches it. The text output doubles each backslash of a name; copy the statement from the
-`--json` output then. To keep the partition, detach it, keep it in the schema file if it is in the
-same PostgreSQL schema, without `replace: true`, then run `apply` again.
+gives the statement that detaches it. The text output doubles each backslash of a name; copy the
+statement from the output of `--format json` then. To keep the partition, detach it, keep it in the
+schema file if it is in the same PostgreSQL schema, without `replace: true`, then run `apply` again.
 `apply` reads the partitions again just before it removes the table: when it finds a new one, it
 stops there, and the changes already made stay. Do not attach partitions while `apply` runs: one
 that is attached after that last read goes with the table.
+
+A column removed from a table also goes from its partitions, and from a table that has the column
+only because it inherits it. `apply` refuses the removal, and names the object, when such a table
+has on that column its own index or its own constraint other than `NOT NULL`, or when a view reads
+the column by its name from that table. Remove that object first. `apply` also refuses the removal
+when the column is in a partition key, or when a generated column reads it. It reads all this just
+before it removes the column: do not change these tables while `apply` runs.
 
 By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
 gives `user_name` back. Some database names do not come back: `"userName"` also
@@ -237,6 +245,8 @@ When columns of a result have the same name, the CSV and table reports write eac
 order of the query, if the result has rows. The JSON report and the assertions `db.value.equals` and
 `db.output` read a value by its name, and get the last one. Give each column its own name with `AS`
 to read them all.
+
+`dbsp repl` applies none of the schema's default filters, with or without `--db`. A query that it runs can return rows that `orm.nql` would hide.
 
 ## `.dump` and `.load` do not copy a table
 
