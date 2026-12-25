@@ -3075,7 +3075,12 @@ export async function convergePgPhysical(
 				throw refusal(
 					'adoption-refused',
 					adoptionChanges,
-					`declared adoption for ${physicalName} refuses live shape mismatch`,
+					[
+						`declared adoption for ${physicalName} refuses live shape mismatch`,
+						...adoptionChanges
+							.filter(({ kind }) => kind === 'policy_roles_undeclared')
+							.map(({ details }) => details),
+					].join('; '),
 				);
 			adoptionSteps.push(
 				createPgDeclaredAdoptionStep({
@@ -3221,6 +3226,7 @@ export async function convergePgPhysical(
 				change.kind === 'foreign_key_ambiguous' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
+				change.kind === 'policy_roles_undeclared' ||
 				change.kind === 'drop_unique_constraint' ||
 				needsDataMigration(change);
 			const liveName = (change: SchemaChange) =>

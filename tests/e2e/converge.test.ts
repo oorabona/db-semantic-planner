@@ -18,6 +18,7 @@ import {
 	openPgTransitionJournalRun,
 	PG_LEDGER_SHAPE_VERSION,
 	type PgApplicationStepTx,
+	type PgMigrateAssertStep,
 	readPgLedgerAddressChain,
 	readPgObservationContextFromLessor,
 	reconcilePgTransitionRun,
@@ -3276,7 +3277,9 @@ describe('PostgreSQL schema migration', () => {
 							expect(new Set(observed)).toStrictEqual(new Set(['healthy']));
 							expect(repair).not.toHaveBeenCalled();
 							expect(
-								fired.some((line) => line.includes('dbsp_owned_check_')),
+								fired.some((line) =>
+									/dbsp_owned_check_|_dbsp_check_canon_copy_/u.test(line),
+								),
 							).toBe(true);
 						},
 					);
@@ -13176,11 +13179,6 @@ describe('PostgreSQL schema migration', () => {
 		const original = pg.Client.prototype.query;
 		for (const [column, parse, type] of [
 			[
-				'to_regclass($1::pg_catalog.text) IS NOT NULL AS exists',
-				(value: string) => (value === 't' ? 1 : 0),
-				'number',
-			],
-			[
 				'c.convalidated AS validated',
 				(value: string) => (value === 't' ? 1 : 0),
 				'number',
@@ -21035,7 +21033,7 @@ describe('PostgreSQL schema migration', () => {
 
 		/** What a read of the admission asks for. */
 		function nameOf(sql: string, params: readonly unknown[]) {
-			if (sql.includes('FROM pg_catalog.pg_roles')) return 'role';
+			if (sql.includes('FROM pg_catalog.pg_roles WHERE rolname')) return 'role';
 			if (sql.includes('AS replica_identity')) return 'indexes';
 			if (sql.includes('address_name = ') && params.length === 6)
 				return `records of ${[...new Set([params[4]].flat())]}`;
@@ -21088,9 +21086,10 @@ describe('PostgreSQL schema migration', () => {
 		/** What a caller sees of a call: its result, or its refusal. */
 		const outcome = (call: Promise<unknown>) =>
 			call.catch((error: unknown) => {
-				const { refusal, detail, message, changes } =
+				const { refusal, detail, message, changes, cause } =
 					error as PgMigrateRefusalError;
-				return { refusal, detail, message, changes };
+				const { code } = (cause ?? {}) as { readonly code?: unknown };
+				return { refusal, detail, message, changes, code };
 			});
 
 		type Input = { readonly adopt?: true; readonly list?: true };
@@ -21785,5 +21784,498 @@ describe('PostgreSQL schema migration', () => {
 					detail: 'converge refuses unmanaged live table orders_1',
 				});
 			}));
+
+		describe('for application steps', () => {
+			type Owned = Parameters<PgMigrateAssertStep['inspect']>[1];
+
+			const once = (id: string, digest = 'v1') => ({
+				kind: 'once' as const,
+				id,
+				digest,
+				phase: 'after-generated-ddl' as const,
+				apply: async () => undefined,
+			});
+
+			/** An assert that owns both CHECKs of each table and keeps what it gets. */
+			const owner = (tables: number, seen: Owned[] = []) => ({
+				kind: 'assert' as const,
+				id: 'order-checks',
+				digest: 'v1',
+				phase: 'after-generated-ddl' as const,
+				owns: {
+					checks: Array.from({ length: tables }, (_, at) =>
+						['amount', 'status'].map((column) => ({
+							table: `orders_${at}`,
+							name: `orders_${at}_${column}_check`,
+						})),
+					).flat(),
+				},
+				inspect: async (_tx: PgApplicationStepTx, owned: Owned) => {
+					seen.push(owned);
+					return 'healthy' as const;
+				},
+				apply: async () => undefined,
+			});
+
+			/** The live CHECKs asked for by one statement, or undefined. */
+			const ownedTables = (sql: string, params: readonly unknown[]) =>
+				sql.includes('c.convalidated AS validated')
+					? [...new Set(params[1] as string[])].map(
+							(relation) => relation.split('"')[3],
+						)
+					: undefined;
+
+			itGrouped(
+				'sends the same number of queries for 2 and for 12 tables and steps',
+				async () => {
+					/** PostgreSQL's own text of a list, which it renders otherwise once read back. */
+					const listed = (...values: string[]) =>
+						`(status)::text = ANY ((ARRAY[${values.map((value) => `'${value}'::character varying`).join(', ')}])::text[])`;
+					const count = (size: number, amountCheck: string) =>
+						inSchema(removalPool, async (target) => {
+							const { tables, sequences } = orders(size, { list: true });
+							const lists = model(
+								[...tables.values()].map((entry) => ({
+									...entry,
+									checkConstraints: [
+										{
+											name: `${entry.name}_amount_check`,
+											expression: "status IN ('open', 'closed', 'held')",
+										},
+										...entry.checkConstraints!.slice(1),
+									],
+								})),
+								[...(sequences?.values() ?? [])],
+							);
+							const declared = {
+								...program(target, lists),
+								steps: [
+									...Array.from({ length: size }, (_, at) =>
+										once(`fill-${at}`),
+									),
+									owner(size),
+								],
+							};
+							await migratePg(removalPool, declared, {
+								initialize: 'pristine',
+							});
+							for (let at = 0; at < size; at++)
+								for (const [column, condition] of [
+									['amount', amountCheck],
+									['status', listed('open', 'closed')],
+								])
+									await removalPool.query(
+										`ALTER TABLE "${target}".orders_${at} ADD CONSTRAINT orders_${at}_${column}_check CHECK (${condition})`,
+									);
+							const seen: Owned[] = [];
+							const records: unknown[] = [];
+							const { result, sent } = await watched(
+								removalUrl,
+								(own) =>
+									migratePg(
+										own,
+										{
+											...declared,
+											steps: [
+												...declared.steps.slice(0, -1),
+												owner(size, seen),
+											],
+										},
+										{ mode: 'check' },
+									),
+								(sql, params) => {
+									if (nameOf(sql, params) === 'records of application-step')
+										records.push(params[5]);
+									return undefined;
+								},
+							);
+							expect(result).toEqual({ kind: 'no-drift' });
+							expect(records).toEqual([declared.steps.map(({ id }) => id)]);
+							expect(
+								seen.map(({ checks }) => checks.map(({ state }) => state)),
+							).toEqual([Array(2 * size).fill('healthy')]);
+							return sent.length;
+						});
+					// One text of each table to read back, then two.
+					const two = await count(2, "status IN ('open', 'closed', 'held')");
+					const twelve = await count(12, listed('open', 'closed', 'held'));
+					expect(twelve).toBe(two);
+				},
+			);
+
+			it('gives an assert the state of each CHECK it owns', () =>
+				inSchema(removalPool, async (target) => {
+					await migratePg(removalPool, program(target, orders(6)), {
+						initialize: 'pristine',
+					});
+					const amount = (at: number, condition?: string) =>
+						removalPool.query(
+							`ALTER TABLE "${target}".orders_${at} DROP CONSTRAINT orders_${at}_amount_check${
+								condition === undefined
+									? ''
+									: `, ADD CONSTRAINT orders_${at}_amount_check ${condition}`
+							}`,
+						);
+					await amount(1);
+					await amount(2, 'CHECK (amount >= 0) NOT VALID');
+					await amount(3, 'CHECK (amount >= 1)');
+					const { tables, sequences } = orders(6);
+					const declared = model(
+						[...tables.values()].map((entry) =>
+							entry.name === 'orders_4'
+								? {
+										...entry,
+										checkConstraints: [
+											{
+												name: 'orders_4_amount_check',
+												expression: 'no_such_function(amount)',
+											},
+											...entry.checkConstraints!.slice(1),
+										],
+									}
+								: entry,
+						),
+						[...(sequences?.values() ?? [])],
+					);
+					const seen: Owned[] = [];
+					const { result } = await bothWays({
+						...program(target, declared),
+						steps: [owner(6, seen)],
+					});
+					expect(result).toEqual({ kind: 'no-drift' });
+					const [together, alone] = seen;
+					expect(together).toEqual(alone);
+					expect(
+						together?.checks.map(({ table, name, state }) => [
+							table,
+							name,
+							state,
+						]),
+					).toEqual([
+						['orders_0', 'orders_0_amount_check', 'healthy'],
+						['orders_0', 'orders_0_status_check', 'healthy'],
+						['orders_1', 'orders_1_amount_check', 'absent'],
+						['orders_1', 'orders_1_status_check', 'healthy'],
+						['orders_2', 'orders_2_amount_check', 'unvalidated'],
+						['orders_2', 'orders_2_status_check', 'healthy'],
+						['orders_3', 'orders_3_amount_check', 'definition-mismatch'],
+						['orders_3', 'orders_3_status_check', 'healthy'],
+						['orders_4', 'orders_4_amount_check', 'unrenderable'],
+						['orders_4', 'orders_4_status_check', 'healthy'],
+						['orders_5', 'orders_5_amount_check', 'healthy'],
+						['orders_5', 'orders_5_status_check', 'healthy'],
+					]);
+				}));
+
+			it('keeps apart the constraints that share a name', () =>
+				inSchema(removalPool, async (target) => {
+					const { tables, sequences } = orders(3);
+					const names = ['Orders', 'orders', 'items'];
+					const declared = model(
+						[...tables.values()].map((entry, at) => ({
+							...entry,
+							name: names[at]!,
+							foreignKeys: [],
+							checkConstraints: [
+								{ name: 'Amount_check', expression: 'amount >= 0' },
+							],
+						})),
+						[...(sequences?.values() ?? [])],
+					);
+					await migratePg(removalPool, program(target, declared), {
+						initialize: 'pristine',
+					});
+					await removalPool.query(
+						`ALTER TABLE "${target}".orders DROP CONSTRAINT "Amount_check", ADD CONSTRAINT "Amount_check" CHECK (amount >= 0) NOT VALID;
+						ALTER TABLE "${target}".items DROP CONSTRAINT "Amount_check";
+						CREATE FUNCTION "${target}".leave() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+						CREATE CONSTRAINT TRIGGER "Amount_check" AFTER INSERT ON "${target}".items FOR EACH ROW EXECUTE FUNCTION "${target}".leave()`,
+					);
+					const seen: Owned[] = [];
+					const { result } = await bothWays({
+						...program(target, declared),
+						steps: [
+							{
+								...owner(0, seen),
+								owns: {
+									checks: names.map((table) => ({
+										table,
+										name: 'Amount_check',
+									})),
+								},
+							},
+						],
+					});
+					expect(result).toEqual({ kind: 'no-drift' });
+					const expected = [
+						['Orders', 'healthy'],
+						['orders', 'unvalidated'],
+						['items', 'absent'],
+					];
+					expect(
+						seen.map(({ checks }) =>
+							checks.map(({ table, state }) => [table, state]),
+						),
+					).toEqual([expected, expected]);
+				}));
+
+			itGrouped(
+				'reads the owned CHECKs of each table when PostgreSQL refuses to read them together',
+				() =>
+					applied(async (target) => {
+						const asked: string[][] = [];
+						const seen: Owned[] = [];
+						const { result } = await watched(
+							removalUrl,
+							(own) =>
+								migratePg(
+									own,
+									{ ...program(target, orders(2)), steps: [owner(2, seen)] },
+									{ mode: 'check' },
+								),
+							(sql, params) => {
+								const tables = ownedTables(sql, params);
+								if (tables !== undefined) asked.push(tables as string[]);
+								return tables !== undefined && tables.length > 1
+									? `DO $$ BEGIN RAISE EXCEPTION 'not together' USING ERRCODE = '42501'; END $$`
+									: undefined;
+							},
+						);
+						expect(result).toEqual({ kind: 'no-drift' });
+						expect(asked).toEqual([
+							['orders_0', 'orders_1'],
+							['orders_0'],
+							['orders_1'],
+						]);
+						expect(
+							seen.map(({ checks }) => checks.map(({ state }) => state)),
+						).toEqual([Array(4).fill('healthy')]);
+					}),
+			);
+
+			it('stops at a cancellation of the owned CHECKs and names the step', () =>
+				applied(async (target) => {
+					const seen: Owned[] = [];
+					const { result } = await bothWays(
+						{ ...program(target, orders(2)), steps: [owner(2, seen)] },
+						() => {
+							let next: 'read' | 'cancel' | 'nothing' = 'read';
+							return (sql, params) => {
+								if (next === 'read' && ownedTables(sql, params) !== undefined)
+									next = 'cancel';
+								if (next !== 'cancel' || !sql.includes('CREATE TEMP TABLE'))
+									return undefined;
+								// Once: a second try would succeed.
+								next = 'nothing';
+								return `DO $$ BEGIN RAISE EXCEPTION 'stopped by hand' USING ERRCODE = '57014'; END $$`;
+							};
+						},
+					);
+					expect(result).toMatchObject({
+						refusal: 'application-step-failed',
+						detail: 'application step order-checks: 57014 stopped by hand',
+						code: '57014',
+					});
+					expect(seen).toEqual([]);
+				}));
+
+			it('applies the limits of the step to its owned CHECKs', () =>
+				applied(async (target) => {
+					const { result } = await bothWays(
+						{
+							...program(target, orders(2)),
+							steps: [
+								{ ...owner(2), lockTimeoutMs: 210, statementTimeoutMs: 340 },
+							],
+						},
+						() => {
+							let reading = false;
+							return (sql, params) => {
+								if (ownedTables(sql, params) !== undefined) reading = true;
+								return reading && sql.includes('CREATE TEMP TABLE')
+									? `DO $$ BEGIN RAISE EXCEPTION '% and %', current_setting('lock_timeout'), current_setting('statement_timeout') USING ERRCODE = '55P03'; END $$`
+									: undefined;
+							};
+						},
+					);
+					expect(result).toMatchObject({
+						refusal: 'application-step-failed',
+						detail: 'application step order-checks: 55P03 210ms and 340ms',
+					});
+				}));
+
+			it('plans the steps in their order, recorded or not', () =>
+				inSchema(removalPool, async (target) => {
+					const declared = program(target, orders(1));
+					await migratePg(
+						removalPool,
+						{ ...declared, steps: [once('second')] },
+						{ initialize: 'pristine' },
+					);
+					const { result } = await bothWays({
+						...declared,
+						steps: [once('first'), once('second'), owner(1), once('third')],
+					});
+					expect(result).toMatchObject({
+						kind: 'would-apply',
+						steps: [
+							{ kind: 'application-step', id: 'first', step: 'once' },
+							{
+								kind: 'application-step',
+								id: 'order-checks',
+								step: 'assert',
+								inspected: false,
+							},
+							{ kind: 'application-step', id: 'third', step: 'once' },
+						],
+					});
+				}));
+
+			it('reports a refused read of the records of the steps', () =>
+				applied(async (target) => {
+					const { result } = await bothWays(
+						{ ...program(target, orders(1)), steps: [once('first')] },
+						() => (sql, params) =>
+							nameOf(sql, params) === 'records of application-step'
+								? `DO $$ BEGIN RAISE EXCEPTION 'not these records' USING ERRCODE = '42501'; END $$`
+								: undefined,
+					);
+					expect(result).toMatchObject({ message: 'not these records' });
+				}));
+
+			it.each([
+				['name', "controller = 'pg_monitor'"],
+				['OID', "controller_oid = 'pg_monitor'::regrole::oid"],
+			])(
+				'compares the %s of the controller of every recorded step',
+				(_, other) =>
+					inSchema(removalPool, async (target) => {
+						const declared = {
+							...program(target, orders(1)),
+							steps: [once('first'), once('second')],
+						};
+						await migratePg(removalPool, declared, { initialize: 'pristine' });
+						await rewriteRemovalLedger(
+							target,
+							`UPDATE $EVENT SET ${other} WHERE address_name = 'second'`,
+							[],
+						);
+						const { result } = await bothWays(declared);
+						expect(result).toMatchObject({
+							refusal: 'application-step-failed',
+							detail:
+								'application step second: application step controller mismatch',
+						});
+					}),
+			);
+
+			it('refuses the first changed step, before it decodes the record of the second', () =>
+				inSchema(removalPool, async (target) => {
+					const declared = program(target, orders(1));
+					await migratePg(
+						removalPool,
+						{ ...declared, steps: [once('first'), once('second')] },
+						{ initialize: 'pristine' },
+					);
+					const changed = [once('first', 'v2'), once('second', 'v2')];
+					for (const [steps, id] of [
+						[changed, 'first'],
+						[[...changed].reverse(), 'second'],
+					] as const) {
+						const { result } = await bothWays({ ...declared, steps });
+						expect(result).toMatchObject({
+							refusal: 'application-step-changed',
+							detail: `application step ${id}: application step once digest changed`,
+						});
+					}
+					await rewriteRemovalLedger(
+						target,
+						"UPDATE $EVENT SET event_kind = 'refused', refusal_code = 'unheard-of', refusal_cause = '', refusal_state = 'unknown', refusal_withheld_authority = '', refusal_resolving_command = '' WHERE address_name = 'second'",
+						[],
+					);
+					const first = await bothWays({ ...declared, steps: changed });
+					expect(first.result).toMatchObject({
+						refusal: 'application-step-changed',
+						detail: expect.stringContaining('first'),
+					});
+					const second = await bothWays({
+						...declared,
+						steps: [once('first'), once('second')],
+					});
+					expect(second.result).toMatchObject({
+						message: 'ledger refusal protocol has an unknown code',
+					});
+				}));
+
+			it('reads step by step and table by table in an apply', () =>
+				applied(async (target) => {
+					const asked: unknown[] = [];
+					const seen: Owned[] = [];
+					const { result, sent } = await watched(
+						removalUrl,
+						(own) =>
+							migratePg(own, {
+								...program(target, orders(2)),
+								steps: [once('first'), owner(2, seen)],
+							}),
+						(sql, params) => {
+							const tables = ownedTables(sql, params);
+							if (tables !== undefined) asked.push(tables);
+							return undefined;
+						},
+					);
+					expect(result).toEqual({
+						kind: 'applied',
+						applied: ['application-step:first'],
+					});
+					expect(sent.some(isReadTogether)).toBe(false);
+					expect(asked).toEqual([['orders_0'], ['orders_1']]);
+					expect(seen).toHaveLength(1);
+				}));
+
+			itGrouped('groups the plan of an apply, not the step it repairs', () =>
+				applied(async (target) => {
+					let repaired = false;
+					const asked: { tables: unknown; severalAfter: boolean }[] = [];
+					const { result } = await watched(
+						removalUrl,
+						(own) =>
+							migratePg(own, {
+								...program(target, orders(2)),
+								steps: [
+									{
+										...owner(2),
+										inspect: async () => (repaired ? 'healthy' : 'unhealthy'),
+										apply: async () => {
+											repaired = true;
+										},
+									},
+								],
+							}),
+						(sql, params) => {
+							const tables = ownedTables(sql, params);
+							if (tables !== undefined)
+								asked.push({ tables, severalAfter: false });
+							else if (sql.includes('CREATE TEMP TABLE') && sql.includes(';\n'))
+								for (const read of asked.slice(-1)) read.severalAfter = true;
+							return undefined;
+						},
+					);
+					expect(result).toMatchObject({
+						kind: 'applied',
+						applied: ['application-step:order-checks'],
+					});
+					const alone = [
+						{ tables: ['orders_0'], severalAfter: false },
+						{ tables: ['orders_1'], severalAfter: false },
+					];
+					expect(asked).toEqual([
+						{ tables: ['orders_0', 'orders_1'], severalAfter: true },
+						...alone,
+						...alone,
+					]);
+				}),
+			);
+		});
 	});
 });

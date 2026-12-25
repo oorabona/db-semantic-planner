@@ -72,7 +72,8 @@ export function classifyGeneratedMutation(
 		kind === 'enum_value_removal' ||
 		kind === 'enum_value_order' ||
 		kind === 'extension_schema_mismatch' ||
-		kind === 'unique_constraint_mismatch'
+		kind === 'unique_constraint_mismatch' ||
+		kind === 'policy_roles_undeclared'
 	)
 		throw new Error(
 			`generator planning refuses ${kind}: non-declarable changes have no execution classification`,
