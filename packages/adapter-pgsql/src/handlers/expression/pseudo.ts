@@ -43,6 +43,23 @@ import { emittedRange, expressionColumnIdentifier } from '../types.js';
 // ============================================================================
 
 /**
+ * The schema of the table that a traversal walks. A binding that has the name
+ * of the table in the model leaves it out only when the physical name, which
+ * is the one written, is the name of a visible binding too.
+ */
+function traversalSchema(
+	table: string,
+	dbTable: SqlIdentifier,
+	ctx: ExpressionCompilerContext,
+): SqlIdentifier | undefined {
+	return ctx.schema === undefined ||
+		(sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined &&
+			sourceBindingFor(ctx.scope, dbTable) !== undefined)
+		? undefined
+		: queryLocal(ctx.schema);
+}
+
+/**
  * A qualifier is either a query-local range variable/CTE or a declared table.
  * Only the latter crosses the physical-name boundary.  Keeping this decision
  * here prevents pseudo traversals from silently changing a binding such as
@@ -145,11 +162,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		outerAlias,
 		outerSeedColumn ?? (isAncestors ? fkColumn : pkColumn),
 	);
-	const schemaName =
-		ctx.schema === undefined ||
-		sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
-			? undefined
-			: queryLocal(ctx.schema);
+	const schemaName = traversalSchema(table, dbTable, ctx);
 
 	// Inner alias for CTE iterations
 	const innerAlias = '__n';
@@ -624,11 +637,7 @@ export const singleHopPseudoHandler: ExpressionHandler = {
 			ctx.dbCasing ?? 'preserve',
 			{ kind: 'column', table, column: pkColumn },
 		);
-		const schemaName =
-			ctx.schema === undefined ||
-			sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
-				? undefined
-				: queryLocal(ctx.schema);
+		const schemaName = traversalSchema(table, dbTable, ctx);
 		const dbCol = resolveDeclaredIdentifier(
 			ctx.declaredNames,
 			ctx.dbCasing ?? 'preserve',
@@ -779,11 +788,7 @@ export const chainedPseudoHandler: ExpressionHandler = {
 			ctx.dbCasing ?? 'preserve',
 			{ kind: 'column', table, column: fkColumn },
 		);
-		const schemaName =
-			ctx.schema === undefined ||
-			sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
-				? undefined
-				: queryLocal(ctx.schema);
+		const schemaName = traversalSchema(table, dbTable, ctx);
 
 		// Build from innermost to outermost
 		// Start with the final column selection
