@@ -113,6 +113,14 @@ async function runVerifyCommand(
 			stderr: stderr.join('\n'),
 			exitCode: process.exitCode,
 		};
+	} catch (error) {
+		const exit = /^process\.exit:(\d+)$/u.exec((error as Error).message);
+		if (exit === null) throw error;
+		return {
+			stdout: stdout.join('\n'),
+			stderr: stderr.join('\n'),
+			exitCode: Number(exit[1]),
+		};
 	} finally {
 		process.exitCode = previousExitCode;
 		logSpy.mockRestore();
@@ -2443,7 +2451,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				expect(check.error).toMatchObject({
 					name: 'CheckConstraintCanonicalizationError',
 					message:
-						'Could not canonicalize 1 CHECK constraint expression(s). Inspect the table and constraints fields for their identities.',
+						'Could not canonicalize CHECK constraint "items_check" on table "items" with PostgreSQL. Reason: function missing_check(integer) does not exist',
 					table: 'items',
 					constraints: ['items_check'],
 				});
@@ -3283,8 +3291,9 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					});
 					expect(strict.error).toMatchObject({
 						name: 'CheckConstraintCanonicalizationError',
-						message:
-							'Could not canonicalize 1 CHECK constraint expression(s). Inspect the table and constraints fields for their identities.',
+						message: expect.stringContaining(
+							'Could not canonicalize CHECK constraint "orders_check" on table "orders" with PostgreSQL. Reason: permission denied to create temporary tables in database ',
+						),
 						table: 'orders',
 						constraints: ['orders_check'],
 					});
@@ -3479,6 +3488,38 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 	});
 
 	describe('verify command', () => {
+		it('names the default that PostgreSQL refuses (#2017)', async () => {
+			await pool.query(
+				`CREATE TABLE ${SCHEMA}.refused_defaults (id integer PRIMARY KEY, state text DEFAULT 'open')`,
+			);
+			const { schemaPath, tmpDir } = writeTempSchemaFile(`
+import { schema } from '@dbsp/core';
+
+export default schema({
+	refused_defaults: {
+		id: { type: 'integer', primaryKey: true },
+		state: { type: 'text', nullable: true, default: { sql: 'missing_state()' } },
+	},
+});
+			`);
+			try {
+				const result = await runVerifyCommand([
+					'--schema',
+					schemaPath,
+					'--db',
+					process.env.DATABASE_URL!,
+					'--schema-name',
+					SCHEMA,
+				]);
+				expect(result.stderr).toContain(
+					'Error: Could not canonicalize the default of column "state" on table "refused_defaults" with PostgreSQL. Reason: function missing_state() does not exist',
+				);
+				expect(result.exitCode).toBe(1);
+			} finally {
+				rmSync(tmpDir, { recursive: true, force: true });
+			}
+		});
+
 		it('reports no drift when a CHECK differs only by PostgreSQL rendering', async () => {
 			const desired = schema(
 				{

@@ -352,7 +352,7 @@ export class ExpressionCanonicalizationUnavailableError extends Error {
 				'listed surface. Index expressions are not covered by the ' +
 				'live canonicalizer. Omit ' +
 				'requireExpressionCanonicalization for best-effort raw string comparison. ' +
-				'Inspect the surfaces field for their identities.',
+				`Surfaces: ${surfaces.map(escapeDiagnosticText).join(', ')}.`,
 		);
 		this.name = 'ExpressionCanonicalizationUnavailableError';
 	}
