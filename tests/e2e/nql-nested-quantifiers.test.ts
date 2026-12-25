@@ -1080,6 +1080,36 @@ describe('nested NQL relation quantifiers (#1828)', () => {
 		expect(await tables()).toBe(c.after);
 	});
 
+	// Team 200 is the only team of a member named x, and the only team of
+	// department 100.
+	it.each([
+		[
+			'some',
+			'WITH p AS (SELECT members.team_id FROM nql_nested_quantifiers_e2e.members WHERE members.name = $1) SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = ANY (SELECT p_subq_1.team_id FROM p AS p_subq_1))',
+			[{ id: 100 }],
+		],
+		[
+			'none',
+			'WITH p AS (SELECT members.team_id FROM nql_nested_quantifiers_e2e.members WHERE members.name = $1) SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND teams_exists_0.id = ANY (SELECT p_subq_1.team_id FROM p AS p_subq_1)))',
+			[{ id: 101 }],
+		],
+		[
+			'every',
+			'WITH p AS (SELECT members.team_id FROM nql_nested_quantifiers_e2e.members WHERE members.name = $1) SELECT departments.id FROM nql_nested_quantifiers_e2e.departments WHERE NOT (EXISTS (SELECT 1 FROM nql_nested_quantifiers_e2e.teams AS teams_exists_0 WHERE departments.id = teams_exists_0.department_id AND (teams_exists_0.id = ANY (SELECT p_subq_1.team_id FROM p AS p_subq_1)) IS NOT TRUE))',
+			[{ id: 100 }],
+		],
+	])(
+		'reads a binding with in () inside %s (#1876)',
+		async (quantifier, sql, rows) => {
+			const { adapter, sent } = await watchedPool();
+			const db = createOrm({ schema: definition, adapter }).withSchema(SCHEMA);
+			const program = db.nql`${nqlRaw(`members | where name = 'x' | select team_id | bind p\ndepartments | where ${quantifier}(teams, id in (p)) | select id`)}`;
+			expect(program.dump().sql).toBe(sql);
+			expect(byId(await program.all())).toEqual(rows);
+			expect(sent).toEqual([['query', sql, ['x']]]);
+		},
+	);
+
 	it.each(['posts', 'b'])(
 		'reads the relation of a binding by the key that it renames (#2136): %s',
 		async (name) => {

@@ -241,6 +241,40 @@ describe('NQL value expressions (#1815)', () => {
 		expect(await rows()).toEqual([SEED[0], { ...SEED[1], name: 'high' }]);
 	});
 
+	// Only bob has a level above 6.
+	it('reads a binding with in () in the condition of a CASE written as a value (#1845)', async () => {
+		const db = await orm();
+		const nql = (text: string) =>
+			db.nql([
+				`employees | where level > 6 | select id | bind b\n${text}`,
+			] as unknown as TemplateStringsArray);
+		const selected = nql(
+			"employees | select id, case when id in (b) then 'in' else 'out' end as t | order by id",
+		);
+		expect(selected.dump().sql).toBe(
+			"WITH b AS (SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.level > $1) SELECT employees.id, CASE WHEN employees.id = ANY (SELECT b_subq_0.id FROM b AS b_subq_0) THEN 'in' ELSE 'out' END AS t FROM nql_value_expressions_e2e.employees ORDER BY employees.id ASC",
+		);
+		expect(await selected.all()).toEqual([
+			{ id: 1, t: 'out' },
+			{ id: 2, t: 'in' },
+		]);
+		const compared = nql(
+			'employees | where level > case when id in (b) then 6 else 100 end | select id',
+		);
+		expect(compared.dump().sql).toBe(
+			'WITH b AS (SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.level > $1) SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.level > CASE WHEN employees.id = ANY (SELECT b_subq_0.id FROM b AS b_subq_0) THEN 6 ELSE 100 END',
+		);
+		expect(await compared.all()).toEqual([{ id: 2 }]);
+		const updated = nql(
+			'update employees set level = case when id in (b) then 1 else 0 end where id = 2 | select id, level',
+		);
+		expect(updated.dump().sql).toBe(
+			'WITH b AS (SELECT employees.id FROM nql_value_expressions_e2e.employees WHERE employees.level > $1) UPDATE nql_value_expressions_e2e.employees SET level = CASE WHEN employees.id = ANY (SELECT b_subq_0.id FROM b AS b_subq_0) THEN 1 ELSE 0 END WHERE employees.id = $2 RETURNING employees.id AS id, employees.level AS level',
+		);
+		expect(await updated.all()).toEqual([{ id: 2, level: 1 }]);
+		expect(await rows()).toEqual([SEED[0], { ...SEED[1], level: 1 }]);
+	});
+
 	it('binds an interpolated value and a string operand as data inside arithmetic', async () => {
 		const db = await orm();
 		const interpolated = db.nql`update employees set salary = salary + ${7} where id = 1 | select salary`;
