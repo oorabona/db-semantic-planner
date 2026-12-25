@@ -516,8 +516,10 @@ export interface Schema<T extends SchemaDefinition> {
 	 */
 	readonly introspectedAt?: Date;
 	/**
-	 * What getSchemaFromDb() could not take from the database, or changed.
-	 * Absent when there is nothing to say.
+	 * What getSchemaFromDb() could not take from the database, or changed, in
+	 * the declaration: `schema(definition, constraints, undefined, extras)`.
+	 * `model` has some of these facts, such as row-level security, and the DDL of
+	 * a physical model made from it creates them. Absent when there is nothing to say.
 	 */
 	readonly warnings?: readonly string[];
 	/**
@@ -1888,12 +1890,10 @@ export function inferPrimaryKey(
 function buildPseudoColumns(
 	tableName: string,
 	refsByTable: Map<string, CollectedRef[]>,
-	finalPk: string | readonly string[] | undefined,
+	foreignKeys: readonly ForeignKeyIR[],
 ): PseudoColumnMetadata[] {
 	const pseudoColumns: PseudoColumnMetadata[] = [];
 	const refs = refsByTable.get(tableName) ?? [];
-	const pkColumn =
-		typeof finalPk === 'string' ? finalPk : (finalPk?.[0] ?? 'id');
 
 	for (const ref of refs) {
 		if (
@@ -1901,11 +1901,15 @@ function buildPseudoColumns(
 			ref.options.roles &&
 			ref.target === tableName
 		) {
+			const referencedColumn = foreignKeys.find(
+				(fk) => fk.columns.length === 1 && fk.columns[0] === ref.columnName,
+			)?.references.columns[0];
+			if (referencedColumn === undefined) continue;
 			pseudoColumns.push(
 				createPseudoColumnMetadata(
 					tableName,
 					ref.columnName,
-					pkColumn,
+					referencedColumn,
 					ref.options.roles.parent,
 					ref.options.roles.children,
 				),
@@ -2115,7 +2119,11 @@ function buildTables(
 			definition,
 		);
 		const finalPk = inferPrimaryKey(primaryKey, foreignKeys, columns, options);
-		const pseudoColumns = buildPseudoColumns(tableName, refsByTable, finalPk);
+		const pseudoColumns = buildPseudoColumns(
+			tableName,
+			refsByTable,
+			foreignKeys,
+		);
 		const columnIndexes = buildColumnIndexes(tableName, tableDef);
 		const { extraIndexes, checkConstraints, extraForeignKeys } =
 			buildTableConstraints(tableName, tableConstraints);

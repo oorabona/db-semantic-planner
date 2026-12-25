@@ -68,6 +68,7 @@ export async function getSchemaFromDb<
 		...(options.tables !== undefined && { include: options.tables }),
 		...(options.exclude !== undefined && { exclude: options.exclude }),
 		...(dbCasing !== 'preserve' && { catalogNames: true }),
+		unsaid: true,
 	});
 
 	const casing = `dbCasing ${JSON.stringify(dbCasing)}`;
@@ -102,6 +103,7 @@ export async function getSchemaFromDb<
 			: [
 					`${casing} does not give back these names, so a query or a statement of generateDDL() uses another name: ${lost.join('; ')}. Read the schema with an adapter whose dbCasing is "preserve" to use them, or leave a table out with exclude.`,
 				]),
+		...translated.unsaid.map(({ text }) => text),
 	];
 	const { definition, constraints, extras } = translated;
 	const tableNames = Object.keys(definition);

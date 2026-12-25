@@ -20,6 +20,7 @@ import type {
 	LedgerReservationRow,
 	ScopedApprovalSet,
 } from '@dbsp/types/internal';
+import { recordedPgCreationDigest } from '../ddl/creation-digest.js';
 import {
 	decodeGeneratedPostconditionPayload,
 	type GeneratedPostconditionBindingAddress,
@@ -27,6 +28,7 @@ import {
 	verifyGeneratedTablePostcondition,
 	withPinnedGeneratedPostconditionSession,
 } from '../ddl/generated-postcondition-verifier.js';
+import type { GeneratedPostcondition } from '../ddl/managed-step-manifest.js';
 import { validateIdentifier } from '../validate.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
@@ -200,6 +202,18 @@ function readdressPairSide(
 	return side === 'source' || side === 'target' ? side : undefined;
 }
 
+function quotePgName(name: string): string {
+	return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** A member as a refusal names it: its kind and qualified source address. */
+function describeMember(address: LedgerAddress): string {
+	const parts = [address.schema, address.parent?.name, address.name].filter(
+		(part): part is string => typeof part === 'string',
+	);
+	return `${address.kind} ${parts.map(quotePgName).join('.')}`;
+}
+
 function carriesGeneratedPostconditionVersion(value: unknown): boolean {
 	return (
 		value !== null &&
@@ -229,6 +243,18 @@ function generatedDeclaration(
 		digest,
 		payloadKind: 'generated-declaration',
 	};
+}
+
+/**
+ * The source declaration a re-address carries to its target. A creation record
+ * (the digest of a creation's intent) is no declaration, so it is not carried.
+ */
+function transferableDeclaration(
+	declaration: LedgerPayload | undefined,
+): LedgerPayload | undefined {
+	return recordedPgCreationDigest(declaration) === undefined
+		? declaration
+		: undefined;
 }
 
 export function rekeyDeclaration(
@@ -361,10 +387,22 @@ function generatedPostconditionProof(
 		throw new Error(
 			`generated postcondition is absent; REPLAN_REQUIRED (replan required): produce a version 3 postcondition`,
 		);
-	const postcondition = decodeGeneratedPostconditionPayload(
-		declaration,
-		`readdress:${address.kind}:${address.name}`,
+	return structuralProof(
+		decodeGeneratedPostconditionPayload(
+			declaration,
+			`readdress:${address.kind}:${address.name}`,
+		),
+		address,
+		transferable,
 	);
+}
+
+/** The structural read-back of one decoded table postcondition. */
+function structuralProof(
+	postcondition: GeneratedPostcondition,
+	address: LedgerAddress,
+	transferable: readonly ColumnPosition[],
+): GeneratedProof {
 	const observe = (projection: unknown): GeneratedStructuralObservation => {
 		const value = JSON.parse(
 			canonicalJson(projection),
@@ -425,9 +463,9 @@ function generatedPostconditionProof(
 }
 
 /**
- * Table declarations receive structural read-back. Every non-table member
- * receives generic identity observation while its declaration remains in
- * targetDeclared; undecodable declarations refuse before either claim.
+ * The root's structural read-back, proved from the step's declaration. An
+ * absent declaration, or a decoded postcondition of another kind, gives none;
+ * a present one that does not decode refuses with the decoder's reason.
  */
 function readdressMemberReadBack(
 	declaration: LedgerPayload | undefined,
@@ -641,7 +679,7 @@ async function verifyPgTargetOnlyReaddressNoOp(
 						`readdress:${target.kind}:${target.name}`,
 					);
 					const recordedSourceTransfer = rekeyDeclaration(
-						sourceProjection.declaration,
+						transferableDeclaration(sourceProjection.declaration),
 						target,
 					);
 					if (
@@ -942,19 +980,42 @@ export async function executePgPersistedTableReaddress(
 						: {}),
 				};
 			const sourceProjection = projectLedgerChain(member.sourceChain);
-			const sourceDeclared =
+			const sourceDeclared = transferableDeclaration(
 				sourceProjection.kind === 'projected-ledger-chain'
 					? sourceProjection.declaration
-					: undefined;
-			const targetDeclared = rekeyDeclaration(sourceDeclared, member.target);
-			const sourceIsRoot = sameLedgerAddress(member.source, source);
-			const postDdlProof = readdressMemberReadBack(
-				sourceIsRoot ? input.step.expectedDeclaration : sourceDeclared,
-				member.target,
-				sourceIsRoot
-					? transferableColumnPositions(member.sourceChain, members)
-					: [],
+					: undefined,
 			);
+			const sourceIsRoot = sameLedgerAddress(member.source, source);
+			// A tracked member's declaration, root included, follows one rule: decoded
+			// once when it claims a postcondition version, otherwise used for no proof.
+			let decoded: GeneratedPostcondition | undefined;
+			try {
+				decoded =
+					sourceDeclared &&
+					carriesGeneratedPostconditionVersion(sourceDeclared.value)
+						? decodeGeneratedPostconditionPayload(
+								sourceDeclared,
+								`readdress:${member.target.kind}:${member.target.name}`,
+							)
+						: undefined;
+			} catch (error) {
+				throw new Error(
+					`${describeMember(member.source)}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			const targetDeclared =
+				decoded && sourceDeclared
+					? generatedDeclaration(sourceDeclared.value, sourceDeclared.digest)
+					: rekeyDeclaration(sourceDeclared, member.target);
+			const postDdlProof = sourceIsRoot
+				? readdressMemberReadBack(
+						input.step.expectedDeclaration,
+						member.target,
+						transferableColumnPositions(member.sourceChain, members),
+					)
+				: decoded?.declaration.kind === 'table'
+					? structuralProof(decoded, member.target, [])
+					: undefined;
 			return {
 				source: member.source,
 				target: member.target,
@@ -1131,19 +1192,6 @@ export async function executePgPersistedTableReaddress(
 							target: member.target,
 							catalogueIdentity: live.catalogueIdentity,
 						});
-					}
-					if (root.sourceDeclared) {
-						try {
-							decodeVersionedGeneratedPostcondition(
-								root.sourceDeclared,
-								`readdress:${source.kind}:${source.name}`,
-							);
-						} catch (error) {
-							return {
-								kind: 'outcome-protocol-refused',
-								reason: `recorded declaration is not decodable for ${source.name}: ${error instanceof Error ? error.message : String(error)}`,
-							};
-						}
 					}
 					try {
 						const rootAdmissionProof = generatedPostconditionProof(

@@ -35,6 +35,21 @@ digest printed by `plan` or `apply`: a recorded `apply <run-id>` is available
 only for replayable runs. A declined removal is not replayable; re-plan it when
 you are ready to proceed. `--yes` accepts the presentation step.
 
+A replay skips a creation when dbsp recorded the same creation at its address, and still checks the object's identity
+and, for indexes, columns, CHECK constraints and table columns, its definition; a change made by hand to another kind
+of object is not seen: `dbsp plan` and `dbsp verify` compare the schema with the database. When another declaration
+created the object, the replay refuses the address as occupied: plan again, and a new plan does nothing where the
+database already matches. Two declarations that generate different statements are two declarations, even when
+PostgreSQL ends in the same state, such as a sequence with and without `incrementBy: 1`. Only what is recorded at the
+object's own address counts: a constraint added later to a column is recorded at the constraint, so the column's
+creation is still compared. When the two creations cannot be compared (a plan stored or an object created before dbsp
+recorded creations, a plan and an object recorded under different digest formats, an object created by `dbsp migrate`
+or `migratePg`, or one whose own address records an alteration, an adoption or a re-addressing since dbsp created
+it), the replay keeps its identity and definition checks, and when they pass, a line names each creation it skipped;
+`--format json` lists them in `result.unverified`. A foreign key index that dbsp adds by itself in a step of its own
+records nothing to compare: its checks alone decide, without a line. One created with its table is part of the
+table's creation, and is compared with it.
+
 A table declared `replace: true` is replaced by a reviewed `DROP TABLE` then
 `CREATE TABLE` from its declaration: run no-argument `apply` with
 `--replace <table>` and `--accept destructive-plan-accepted:<digest>` from the
@@ -63,10 +78,11 @@ directive and run `apply` again to compare them. The table keeps the names of it
 indexes and constraints. For a foreign key's index created with the table, which dbsp
 does not record on its own, that next `apply` creates `idx_staff_area`, then stops
 before removing `idx_employees_area` and does not remove it: drop the old index
-yourself once the new one exists. An index dbsp manages on its own, recorded in the current format (one `migratePg`
-re-recorded after a `REINDEX INDEX CONCURRENTLY`, for instance), moves with the table and
-stays recorded under its name; a managed index recorded in an older format stops the move
-before it starts (#1215).
+yourself once the new one exists. An index dbsp records on its own (one `migratePg`
+adopted, for instance) moves with the table and stays recorded under its name. Its
+record at the new name observes only its kind and name, so after a `REINDEX CONCURRENTLY`,
+a `migratePg` apply that reaches its re-record proof lists it as not re-recorded, its recorded
+projection being incomplete (see [Concurrent reindex](./migrate#concurrent-reindex)).
 
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a
@@ -97,7 +113,14 @@ columns, the CHECK constraints, the enums and the sequences that no column owns.
 warning names each of them that
 [the schema does not declare](/guide/schema#names-in-an-introspected-schema).
 Read the warnings before `apply`: some say that a comparison with the file proposes to
-remove an object that is left out.
+remove an object that is left out. Others name what the file cannot say, such as triggers,
+policies, partitions, generated columns or a view. `generate ddl` creates an ordinary
+table for each view that the file declares: [the whole list](/guide/schema#names-in-an-introspected-schema).
+
+The file is a starting point to complete. Its first lines repeat all the warnings of the
+export. `verify` can report what the file does not declare, and `apply` can change or
+remove it, so run `verify` before `apply`. Export with a role that can read all the facts,
+such as the owner: a warning does not name a table on which the role has no privilege.
 
 You can create the tables in another PostgreSQL schema from this file, with their enums and
 sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a
@@ -159,8 +182,10 @@ it does not move to another foreign key. In the rare case where no name is left,
 writes no file and lists the names that it tried.
 [`getSchemaFromDb()`](/guide/schema#names-in-an-introspected-schema) gives the same names.
 
-A file written by `introspect --db-casing preserve` keeps the database's column
-names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
+An exported file says its casing: `export const dbCasing = 'preserve'` when you exported with
+`--db-casing preserve`. The commands use it. For a file without this line, `generate ddl` takes
+`snake_case` and the other commands take the names as they are. If you exported such a file with
+`--db-casing preserve`, add the line, or pass `--casing none` to `generate ddl`.
 
 ## Which schema the commands use
 
@@ -246,6 +271,13 @@ order of the query, if the result has rows. The JSON report and the assertions `
 to read them all.
 
 `dbsp repl` applies none of the schema's default filters, with or without `--db`. A query that it runs can return rows that `orm.nql` would hide.
+
+On a terminal, a control character in a value, a name or an error of the database has the form
+`\u001b`. Tabs and line ends stay, but an interactive table that cuts its lines writes a space for a
+line end. SQL shown on a terminal has the same form: do not copy SQL with such a character from there.
+The reports of `--input` and the other commands do not change the characters that they write to a file
+or a pipe in this way. The interactive session always uses this form, except in the line that you type,
+and a narrow table can cut it in two.
 
 ## `.dump` and `.load` do not copy a table
 

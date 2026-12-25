@@ -89,6 +89,8 @@ const rootNames = [
 	'UniqueConstraintIR',
 	// The row a condition's field is read from (#1874).
 	'WhereFieldRow',
+	// The creation digest a managed step records (#1998).
+	'ManagedStepCreationDigest',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -175,6 +177,8 @@ const internalNames = [
 	'PredicateScope',
 	// What core asks the adapter to translate an introspected model (#1904).
 	'IntrospectedCheckConstraint',
+	'UnsaidFact',
+	'UnsaidFactKind',
 	'SchemaTranslationAnswers',
 	'TableCatalogIR',
 	'ColumnSource',

@@ -433,7 +433,7 @@ WHERE employees.name LIKE $1
 
 ### IN (Value List)
 
-Check membership against a list of values. The values are bound as one array parameter, and each column in the list is compared on its own. Texts that name a period, such as `'2025-Q1'`, are the exception: each stands for its range of dates, and such a list can hold nothing else.
+Check membership against a list of values. The values are bound as one array parameter, an empty list has no parameter, and each column in the list is compared on its own. On a column that dbsp knows to be an array, each element is one parameter: see [queries](../guide/queries.md). Texts that name a period, such as `'2025-Q1'`, are the exception: each stands for its range of dates, and such a list can hold nothing else.
 
 ```nql
 employees | where departmentId in (1, 2, 3)
@@ -1520,6 +1520,11 @@ SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n
 ```
 </details>
 
+In a column of the list, a depth after the name stops the walk there: `allReports[2].name` returns the first two levels.
+It is a whole number from 1 to 100, and it replaces the relation's `maxDepth`. The star takes no depth. In a query
+that reads a table, the columns of one hierarchy are read from the same rows, so each of them writes the same depth: `allReports[2].name, allReports.title`
+is refused.
+
 Selected pseudo-column fields use the same payload resolver and private traversal keys:
 
 ```nql
@@ -1532,6 +1537,22 @@ employees | select name, allReports.name
 SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n.name AS name, __n.id AS id, __n.manager_id AS manager_id, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.manager_id = employees.id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.name AS name, __n.id AS id, __n.manager_id AS manager_id, "allReports_walk".__depth + 1 AS __depth, "allReports_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "allReports_walk" JOIN hierarchy.employees AS __n ON __n.manager_id = "allReports_walk".id WHERE "allReports_walk".__depth < 10 AND __n.id <> ALL ("allReports_walk".__visited)) SELECT json_agg(json_build_object('name', "allReports_walk".name, '__dbsp_node', "allReports_walk".__node_text, '__dbsp_parent', "allReports_walk".__parent_text, '__dbsp_depth', "allReports_walk".__depth) ORDER BY "allReports_walk".__depth, "allReports_walk".id) FROM "allReports_walk"), '[]'::json) AS "allReports_json" FROM hierarchy.employees
 ```
 </details>
+
+### A Hierarchy after `bind`
+
+A role also reads the hierarchy of each row of a binding, in a column of the `select`:
+
+```nql
+employees | select id, name, managerId | bind staff
+staff | select name, allReports.name
+```
+
+- The column holds the values alone, nearest level first and without `depth`: `{ "name": "Ada", "allReports.name": ["Grace", "Linus"] }`. `allReports[1].name` stops at the first level.
+- The values are JSON values: a `bigint` or a `decimal` in the list is a number and can lose digits. Read such a column without the `bind` to keep them.
+- The binding must select the column that the walk starts from: the foreign key (`managerId`) for `managementChain`, the key it references (`id`) for `allReports`.
+- `ascendant` and `descendant` stand for the two directions without the name of a role. When the table has several hierarchies, they follow the first one of the schema whose column the binding selects. Write the name of the role there. A hierarchy that is itself called `ascendant` or `descendant` is read under that name.
+- In a cycle, a walk that comes back to its starting row returns that row too, once. Without a binding, the starting row is left out.
+- A hierarchy is refused elsewhere in a query that reads a binding, such as `where` or `order by`. `orm.nql` also refuses it on a table where a default filter applies.
 
 ---
 
@@ -2333,6 +2354,27 @@ employees | select name, salary, \
        when salary > 50000 then 'mid' \
        else 'junior' end as level
 ```
+
+The continued line must follow directly. In a batch, a statement whose last line ends with `\` and is followed by a blank line, a comment or the end of the input is an error: the batch executes nothing and exits with code 1. In the interactive REPL, a submitted text that ends with `\` is refused, and pasted lines are joined in the same way.
+
+### Batch Results
+
+With `--input` or `--eval`, every statement has one of four outcomes. The text report names the statements that were compiled only, failed or not run, and its last line gives the counts:
+
+```text
+Statements: 2 executed, 1 compiled only, 0 failed, 1 not run
+```
+
+| Outcome | `status` in JSON | Meaning |
+|---------|------------------|---------|
+| executed | `executed` | The database ran the statement, or the REPL ran the dot command |
+| compiled only | `compiled` | The statement was not sent to the database: no `--db`, execution turned off, or an NQL mutation without its final `!` |
+| failed | `failed` | The statement could not be read, compiled or executed |
+| not run | `not-run` | The batch ended before the statement, after `.exit` or because the input holds an unfinished statement |
+
+With `--format json`, every statement has its `status`, and the counts are in `summary`.
+
+The exit code is 1 when a statement failed, when an assertion failed or targets a statement that did not run, or when the input ends in an open transaction that wrote or locked rows. PostgreSQL rolls its writes back, so end the transaction: with `.commit` or `.rollback` after `.begin`, with `!COMMIT` or `!ROLLBACK` after `!BEGIN`. Statements that were compiled only or not run after `.exit` leave the exit code at 0: read the counts to know whether a write was executed.
 
 ---
 

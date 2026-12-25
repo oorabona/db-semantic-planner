@@ -36,6 +36,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A push to a pull request cancels the run of the head it replaces. On main a
+  # run that has started finishes, and only the newest waiting run is kept. The
+  # event is in the name so that a schedule and a push never replace each other.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   catalogue-matrix:
     runs-on: ubuntu-latest
