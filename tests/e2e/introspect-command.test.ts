@@ -25,7 +25,7 @@ import {
 	schema,
 } from '@dbsp/core';
 import { projectLedgerChain, readForeignKeyName } from '@dbsp/core/internal';
-import type { IntrospectionResult, ModelIR } from '@dbsp/types';
+import type { IntrospectionResult, ModelIR, TableIR } from '@dbsp/types';
 import type { IntrospectionOptions } from '@dbsp/types/internal';
 import { Client, Pool } from 'pg';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -3552,6 +3552,116 @@ void dbSchema.tables.parents.child;
 			} finally {
 				await reader.end();
 			}
+		});
+
+		it.each([
+			{
+				title: 'three tables',
+				sql: `
+				CREATE TABLE $S.dept (code text PRIMARY KEY);
+				CREATE TABLE $S.badge (dept_code text PRIMARY KEY REFERENCES $S.dept (code));
+				CREATE TABLE $S.tag (badge_code text REFERENCES $S.badge (dept_code));`,
+				grants: [' ON dept', ' ON badge', ' ON tag'],
+				warnings: [
+					'Table "badge" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "dept" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "tag" has no primary key',
+					'Foreign key "badge_dept_code_fkey" on table "badge" is left out of the schema: table "dept" has no primary key or unique constraint on ("code") that this role can read.',
+					'Foreign key "tag_badge_code_fkey" on table "tag" is left out of the schema: table "badge" has no primary key or unique constraint on ("dept_code") that this role can read.',
+				],
+			},
+			{
+				title: 'four tables',
+				sql: `
+				CREATE TABLE $S.dept (code text PRIMARY KEY);
+				CREATE TABLE $S.badge (dept_code text PRIMARY KEY REFERENCES $S.dept (code));
+				CREATE TABLE $S.tag (badge_code text PRIMARY KEY REFERENCES $S.badge (dept_code));
+				CREATE TABLE $S.pin (tag_code text REFERENCES $S.tag (badge_code));`,
+				grants: [' ON dept', ' ON badge', ' ON tag', ' ON pin'],
+				warnings: [
+					'Table "badge" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "dept" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Table "pin" has no primary key',
+					'Table "tag" has a primary key that this role cannot read whole, so the schema gives it none',
+					'Foreign key "badge_dept_code_fkey" on table "badge" is left out of the schema: table "dept" has no primary key or unique constraint on ("code") that this role can read.',
+					'Foreign key "pin_tag_code_fkey" on table "pin" is left out of the schema: table "tag" has no primary key or unique constraint on ("badge_code") that this role can read.',
+					'Foreign key "tag_badge_code_fkey" on table "tag" is left out of the schema: table "badge" has no primary key or unique constraint on ("dept_code") that this role can read.',
+				],
+			},
+		])(
+			'leaves out each foreign key of a chain of $title whose key rests on the one before (#2167)',
+			async ({ sql, grants, warnings }) => {
+				const { source } = await database(sql);
+				const reader = new Pool({
+					connectionString: await readerOf(source, grants),
+				});
+				try {
+					const adapter = createPgAdapter(reader, { schemaName: source });
+					const read = await getSchemaFromDb(adapter, { schema: source });
+					expect(
+						[...read.model.tables.values()].flatMap(
+							(table) => table.foreignKeys,
+						),
+					).toEqual([]);
+					expect(read.warnings).toEqual(warnings);
+				} finally {
+					await reader.end();
+				}
+			},
+		);
+
+		it.each([
+			{
+				title:
+					'keeps a foreign key whose target has a unique index of its column',
+				index: 'CREATE UNIQUE INDEX dept_code_key ON $S.dept (code)',
+				foreignKeys: 1,
+			},
+			{
+				title:
+					'leaves out a foreign key whose target index also holds an expression',
+				index:
+					'CREATE UNIQUE INDEX dept_code_key ON $S.dept (code, lower(name))',
+				foreignKeys: 0,
+			},
+		])('$title (#2167)', async ({ index, foreignKeys }) => {
+			const { source } = await database(`
+				CREATE TABLE $S.dept (code text PRIMARY KEY, name text);
+				${index};
+				CREATE TABLE $S.badge (dept_code text REFERENCES $S.dept (code), label text);`);
+			const reader = new Pool({
+				connectionString: await readerOf(source, [' ON dept', ' ON badge']),
+			});
+			try {
+				const adapter = createPgAdapter(reader, { schemaName: source });
+				const { model } = await getSchemaFromDb(adapter, { schema: source });
+				expect(model.getTable('badge')?.foreignKeys).toHaveLength(foreignKeys);
+			} finally {
+				await reader.end();
+			}
+		});
+
+		it('keeps in the file of dbsp introspect each foreign key that the role does not see a target key for (#2167)', async () => {
+			const { source } = await database(`
+				CREATE TABLE $S.dept (code text PRIMARY KEY);
+				CREATE TABLE $S.badge (dept_code text PRIMARY KEY REFERENCES $S.dept (code));
+				CREATE TABLE $S.tag (badge_code text REFERENCES $S.badge (dept_code));`);
+			const url = await readerOf(source, [' ON dept', ' ON badge', ' ON tag']);
+			const { result, output } = await introspectInto(source, [], url);
+			expect(result.status).toBe(0);
+			const { dbSchema } = await import(pathToFileURL(output).href);
+			expect(
+				[...dbSchema.model.tables.values()].map(
+					({ name, foreignKeys }: TableIR) => [
+						name,
+						foreignKeys.map(({ references }) => references),
+					],
+				),
+			).toEqual([
+				['badge', [{ table: 'dept', columns: ['code'] }]],
+				['dept', []],
+				['tag', [{ table: 'badge', columns: ['deptCode'] }]],
+			]);
 		});
 
 		it('names a table and a sequence that the casing does not give back', async () => {

@@ -254,10 +254,11 @@ expect(
 `dbsp introspect` and `getSchemaFromDb()` write the name of each key that they read, its order when the marks give another
 one, and `false` for a table that has no key and would get one. When the role of the connection cannot read the whole key,
 `getSchemaFromDb()` warns, writes no option for that table and gives its model no key. `schema()` can then still take a key
-from a column `id` or from the `ref()` columns of the definition. `getSchemaFromDb()` fails when a foreign key of one
-column refers to such a key, unless that column is named `id` or is unique by itself. A foreign key is left out, with a
-warning, when the role cannot read one of its columns or, in a table of the same schema, a column that it refers to. To keep the key, read the schema as the owner of the table; `SELECT`
-on its columns is not enough. `dbsp introspect` writes the whole key of every table that it reads.
+from a column `id` or from the `ref()` columns of the definition. A foreign key is left out, with a warning, when the role
+cannot read one of its columns or, in a table of the same schema, a column that it refers to. So is a foreign key of one
+column that refers to such a key, unless that column is named `id` or is unique by itself through a unique B-tree index
+of that column alone, and a foreign key that refers to a key `schema()` took from a foreign key left out. To keep the key,
+read the schema as the owner of the table; `SELECT` on its columns is not enough. `dbsp introspect` writes the whole key of every table that it reads.
 
 A comparison ignores the name: a key with another name in the database is no change. `.onConflictConstraint(name)` takes the
 declared name. When no constraint is declared as `pk_<table>`, with the name of the
@@ -693,9 +694,8 @@ schema, in queries, in writes and in rows. With `preserve`, the default, names s
 constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a
 temporal key (`PERIOD`), and a key with a column that the role of the connection cannot read. A schema read with
 `getSchemaFromDb()` has only the columns `information_schema` shows the role, and no primary key that the role cannot read
-whole: a warning names such a table. It also leaves out, with a warning, a single-column foreign key whose target has
-no primary key or unique constraint that the role can read, such as a key not named `id` that a role with `SELECT`
-only does not see. The file
+whole: a warning names such a table, and the foreign keys left out with it are listed under
+[Primary key](#primary-key-its-order-its-name-or-none). The file
 that `dbsp introspect` writes has every column, keeps such a key with its relations, and warns about the columns the
 role cannot select.
 
