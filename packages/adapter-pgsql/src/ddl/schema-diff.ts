@@ -2043,7 +2043,9 @@ function compareColumnDetails(
 	const emittedTypeMatchesLiveOriginalDbType = emitsLiveBuiltInType(schema, db);
 	// SMALLSERIAL, SERIAL and BIGSERIAL: the width that the DDL writes decides.
 	const integerWidths =
-		declaredGeneratedSequence && liveGeneratedSequence
+		liveGeneratedSequence &&
+		(declaredGeneratedSequence ||
+			(liveGeneratedDefault && bothCarryOriginalDbType))
 			? [schema, db].map((column) =>
 					pgBuiltInTypeFamily(renderColumnDbType(column)),
 				)
@@ -2081,7 +2083,11 @@ function compareColumnDetails(
 			column: schema.name,
 			destructive: true,
 			details: `Change type of "${schema.name}" from ${integerWidths[1] ?? db.type} to ${integerWidths[0] ?? schema.type}`,
-			meta: { fromType: db.type, toType: schema.type, column: schema },
+			meta: {
+				fromType: integerWidths[1] ?? db.type,
+				toType: integerWidths[0] ?? schema.type,
+				column: schema,
+			},
 		});
 	}
 

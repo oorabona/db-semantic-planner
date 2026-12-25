@@ -9842,12 +9842,16 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 						{ ignoreUnmanagedExtensions: true },
 					)
 				).changes.map(({ details }) => details);
+			const kept = (name: string) => ({
+				default: { sql: `nextval('${live}.items_${name}_seq'::regclass)` },
+			});
 			for (const dbType of ['int2', 'pg_catalog.int2', '"int2"'])
-				expect(
-					await changesFor({
-						small: { type: 'integer', dbType, autoIncrement: true },
-					}),
-				).toEqual([]);
+				for (const generated of [{ autoIncrement: true }, kept('small')])
+					expect(
+						await changesFor({
+							small: { type: 'integer', dbType, ...generated },
+						}),
+					).toEqual([]);
 			expect(
 				await changesFor({ small: { type: 'integer', autoIncrement: true } }),
 			).toEqual([
@@ -9859,7 +9863,7 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 					regular: {
 						type: 'integer',
 						dbType: 'int2',
-						default: { sql: `nextval('${live}.items_regular_seq'::regclass)` },
+						...kept('regular'),
 					},
 				}),
 			).toEqual([
