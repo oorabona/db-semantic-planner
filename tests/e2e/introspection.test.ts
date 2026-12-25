@@ -114,6 +114,40 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		}
 	});
 
+	it('lists sequences, enums, checks and policies by name (#2064)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE SCHEMA introspection_order;
+				SET LOCAL search_path = introspection_order;
+				CREATE SEQUENCE ticket_seq; CREATE SEQUENCE badge_seq; CREATE SEQUENCE "Badge_seq";
+				CREATE TYPE status AS ENUM ('open'); CREATE TYPE grade AS ENUM ('a');
+				CREATE TABLE employees (id integer,
+					CONSTRAINT upper_bound CHECK (id < 9), CONSTRAINT lower_bound CHECK (id > 0));
+				CREATE POLICY writers ON employees; CREATE POLICY readers ON employees;
+			`);
+			const model = await createPgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: 'introspection_order' });
+			const employees = model.getTable('employees');
+			expect({
+				sequences: [...(model.sequences?.keys() ?? [])],
+				enums: [...(model.enums?.keys() ?? [])],
+				checks: employees?.checkConstraints?.map(({ name }) => name),
+				policies: employees?.policies?.map(({ name }) => name),
+			}).toEqual({
+				sequences: ['Badge_seq', 'badge_seq', 'ticket_seq'],
+				enums: ['grade', 'status'],
+				checks: ['lower_bound', 'upper_bound'],
+				policies: ['readers', 'writers'],
+			});
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
 	it('describes the indexes of a schema once, not once per relation (#1952)', async () => {
 		const pool = await getTestPool();
 		const client = await pool.connect();
