@@ -204,6 +204,7 @@ import {
 import {
 	dbTypeCastTarget,
 	fixedWidthArrayCastTarget,
+	isDeclaredEnumType,
 	renderColumnDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -3567,9 +3568,10 @@ function nqlArrayCaptureQuery(
 function declaredNativeArray(column: {
 	readonly originalDbType?: string;
 	readonly originalDbTypeSchema?: string;
+	readonly originalDbTypeSchemaScope?: 'target' | 'absolute';
 }): boolean {
 	const type = column.originalDbType?.trim();
-	if (type === undefined) return false;
+	if (type === undefined || isDeclaredEnumType(column)) return false;
 	return (
 		isKnownNativeArrayType(type) ||
 		(column.originalDbTypeSchema === 'pg_catalog' &&
