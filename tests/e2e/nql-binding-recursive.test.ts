@@ -290,6 +290,26 @@ describe('NQL binding over a table with several hierarchies', () => {
 		},
 	);
 
+	it('lets no other relation answer for a word that is refused', async () => {
+		const team = schema({
+			units: { id },
+			teams: { id, unit_id: ref('units', { as: 'unit', nullable: true }) },
+			employees: {
+				id,
+				manager_id,
+				mentor_id,
+				lead_code: ref('teams', { as: 'descendant', nullable: true }),
+			},
+		});
+		for (const column of ['id', '*', 'unit.*']) {
+			await expect(
+				read(team, 'id, lead_code', `select descendant.${column}`),
+			).rejects.toThrow(
+				"table 'employees' has several hierarchies, and 'descendant' does not say which one to follow.",
+			);
+		}
+	});
+
 	it('refuses descendant where the binding selects the key of one hierarchy', async () => {
 		await expect(
 			read(threeHierarchies, 'code', 'select descendant.id'),

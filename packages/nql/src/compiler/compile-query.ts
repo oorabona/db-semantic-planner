@@ -627,9 +627,10 @@ function getBindingRelationFilterMetadata(
 	const relations: NqlBindingVirtualRelation[] = [];
 	const hierarchies: NqlBindingVirtualRelation[] = [];
 	const hierarchyNames = new Set<string>();
-	// The hierarchy that each generic word stands for, or undefined for a word
-	// that may mean several.
+	// The hierarchy that each generic word stands for, undefined when the binding
+	// lacks the column it starts from.
 	const generic = new Map<string, NqlBindingVirtualRelation | undefined>();
+	const ambiguousWords = new Set<string>();
 	const scalarRelations: NqlBindingVirtualRelation[] = [];
 	const relationNames = new Set(
 		ctx.validator
@@ -651,7 +652,8 @@ function getBindingRelationFilterMetadata(
 			const { word, named } = recursiveRelation;
 			if (named) hierarchies.push(named);
 			if (word !== undefined) {
-				generic.set(word, generic.has(word) ? undefined : named);
+				if (generic.has(word)) ambiguousWords.add(word);
+				generic.set(word, named);
 			}
 		}
 		const virtualRelation = virtualRelationForBinding(
@@ -675,11 +677,14 @@ function getBindingRelationFilterMetadata(
 			...hierarchies,
 			// A hierarchy that has the name of a generic word never gives way to it.
 			...[...generic].flatMap(([word, named]) =>
-				named && !hierarchyNames.has(word)
+				named && !ambiguousWords.has(word) && !hierarchyNames.has(word)
 					? [{ ...named, relation: word }]
 					: [],
 			),
-			...scalarRelations,
+			// Another relation does not answer for a word that is refused.
+			...scalarRelations.filter(
+				({ relation }) => !ambiguousWords.has(relation),
+			),
 		],
 	};
 }

@@ -536,9 +536,28 @@ export class ColumnValidator {
 						ColumnValidator.recursiveDirection(relation.recursive) ===
 						direction,
 				);
-		// Several hierarchies share the word, whatever columns the binding selects.
-		if (!named && matching.length > 1) {
-			const names = recursiveRelations.map((relation) => `'${relation.name}'`);
+		// The hierarchies that share the word, whatever columns the binding selects.
+		const sharing = named
+			? []
+			: hierarchies.filter((relation) =>
+					matching.some(
+						(candidate) =>
+							(ColumnValidator.recursiveDirection(relation.recursive) === 'up'
+								? candidate.ascendantKeyword
+								: candidate.descendantKeyword
+							)?.toLowerCase() === lowerRelationName &&
+							toColumnList(relation.foreignKey).some(
+								(column) =>
+									candidate.foreignKeyColumn !== undefined &&
+									ColumnValidator.columnsMatch(
+										candidate.foreignKeyColumn,
+										column,
+									),
+							),
+					),
+				);
+		if (sharing.length > 1) {
+			const names = sharing.map((relation) => `'${relation.name}'`);
 			return `table '${sourceTable}' has several hierarchies, and '${relationName}' does not say which one to follow. Read a column of one of them by its name: ${names.join(', ')}`;
 		}
 		if (recursiveRelations.length === 0) {

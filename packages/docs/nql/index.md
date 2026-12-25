@@ -1496,7 +1496,7 @@ staff | select name, allReports.name
 
 - The column holds the values alone, nearest level first and without `depth`: `{ "name": "Ada", "allReports.name": ["Grace", "Linus"] }`. `allReports[1].name` stops at the first level.
 - The binding must select the column that the walk starts from: the foreign key (`managerId`) for `managementChain`, the key it references (`id`) for `allReports`.
-- `ascendant` and `descendant` stand for the two directions of the only hierarchy of a table. When the table has several, they are refused with the names of the roles to use. A hierarchy that is itself called `ascendant` or `descendant` is read under that name.
+- `ascendant` and `descendant` stand for the two directions of the only hierarchy of a table. With `schema()`, all the hierarchies of a table share these two words, so a table with several refuses them and names the roles to use. A hierarchy that is itself called `ascendant` or `descendant` is read under that name.
 - In a cycle, a walk that comes back to its starting row returns that row too, once. Without a binding, the starting row is left out.
 - A hierarchy is refused elsewhere in a query that reads a binding, such as `where` or `order by`. `orm.nql` also refuses it on a table where a default filter applies.
 

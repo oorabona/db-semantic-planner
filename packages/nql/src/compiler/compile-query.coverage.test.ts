@@ -2448,6 +2448,109 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 		});
 	});
 
+	describe('generic words that a model gives to each hierarchy', () => {
+		// 'walk' goes down one hierarchy and up the other.
+		const words = {
+			managerId: ['above', 'walk'],
+			mentorId: ['walk', 'below'],
+			leadId: ['led_by', 'leads'],
+		} as const;
+		const relations = Object.keys(words).flatMap((foreignKey) => {
+			const role = foreignKey.replace('Id', '');
+			const ends = { source: 'staff', target: 'staff', foreignKey };
+			return [
+				{
+					...ends,
+					name: `${role}_ancestors`,
+					type: 'belongsTo' as const,
+					recursive: { direction: 'up' },
+				},
+				{
+					...ends,
+					name: `${role}_descendants`,
+					type: 'hasMany' as const,
+					recursive: { direction: 'down' },
+				},
+			];
+		});
+		const staffSchema = {
+			getTable: (name: string) =>
+				name !== 'staff'
+					? undefined
+					: {
+							columns: ['id', 'name', ...Object.keys(words)].map((column) => ({
+								name: column,
+							})),
+							pseudoColumns: Object.entries(words).map(
+								([
+									foreignKeyColumn,
+									[ascendantKeyword, descendantKeyword],
+								]) => ({
+									table: 'staff',
+									foreignKeyColumn,
+									targetColumn: 'id',
+									parentRole: `${foreignKeyColumn}_parent`,
+									childRole: `${foreignKeyColumn}_children`,
+									ascendantKeyword,
+									descendantKeyword,
+								}),
+							),
+						},
+			getRelationsFrom: (source: string) =>
+				source === 'staff' ? relations : [],
+			getRelation: (qualifiedName: string) =>
+				relations.find(({ name }) => `staff.${name}` === qualifiedName),
+		};
+		const keywords = Object.values(words).flat();
+		const read = (columns: string, column: string) =>
+			compile(
+				`staff | select ${columns} | bind s\ns | select ${column}`,
+				staffSchema,
+				undefined,
+				{ pseudoColumnKeywords: keywords, recursiveKeywords: keywords },
+			);
+
+		it.each([
+			['above', 'up', 'managerId'],
+			['below', 'down', 'mentorId'],
+		])('follows the one hierarchy that %s means', (word, direction, column) => {
+			const select = read('id, managerId, mentorId', `${word}.name`).ast?.query
+				?.select;
+			expect(
+				select?.type === 'expressions' &&
+					getTrustedNqlRelationFilterFields(select.columns[0]),
+			).toMatchObject({
+				relation: word,
+				selectedColumn: 'name',
+				recursive: {
+					direction,
+					selfRefColumn: column,
+					targetKeyColumn: 'id',
+				},
+			});
+		});
+
+		it.each([
+			['above', 'id', "self-ref FK column 'managerId'"],
+			['below', 'mentorId', "target key column 'id'"],
+		])('names the column that %s lacks', (word, columns, missing) => {
+			expect(read(columns, `${word}.name`).errors[0]?.message).toContain(
+				`recursive traversal '${word}' ${missing} is not projected`,
+			);
+		});
+
+		it.each(['walk.name', 'walk.*'])(
+			'refuses %s with the two hierarchies that share the word',
+			(column) => {
+				expect(
+					read('id, managerId, mentorId, leadId', column).errors[0]?.message,
+				).toMatch(
+					/table 'staff' has several hierarchies, and 'walk' does not say which one to follow\. Read a column of one of them by its name: 'manager_descendants', 'mentor_ancestors'\.$/,
+				);
+			},
+		);
+	});
+
 	it('uses pseudo metadata as the recursive target key fallback for non-id self-ref bindings', () => {
 		const nonIdSelfRefSchema = {
 			...schema,
