@@ -53,7 +53,10 @@ function checkedEntries(
  * value; the value of the connection comes back after it.
  *
  * PostgreSQL decides which names and values exist, when a connection opens. It
- * cannot check a dotted name while no loaded library has claimed it.
+ * accepts an unknown dotted name while no loaded library has claimed it.
+ *
+ * `pg` ignores this text when the connection string has `options` of its own,
+ * and its own settings, such as `statement_timeout`, are used over it.
  *
  * @param parameters - Values by parameter name; an empty object gives an empty
  * text

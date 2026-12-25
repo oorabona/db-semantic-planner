@@ -78,11 +78,12 @@ A policy applies to the role that runs the query. It does not apply to a superus
 import { createOrm, schema } from '@dbsp/core';
 import { createPgAdapter, setTransactionParameters } from '@dbsp/adapter-pgsql';
 
+// Once, as an administrator:
 await pool.query('CREATE ROLE app_reader');
 await pool.query('CREATE TABLE invoices (id int PRIMARY KEY, tenant text NOT NULL)');
-await pool.query("INSERT INTO invoices VALUES (1, 'a'), (2, 'b')");
+await pool.query("INSERT INTO invoices VALUES (1, 'a'), (2, 'b'), (3, '')");
 await pool.query('ALTER TABLE invoices ENABLE ROW LEVEL SECURITY');
-await pool.query("CREATE POLICY tenant_rows ON invoices USING (tenant = current_setting('app.tenant', true))");
+await pool.query("CREATE POLICY tenant_rows ON invoices USING (tenant = NULLIF(current_setting('app.tenant', true), ''))");
 await pool.query('GRANT SELECT ON invoices TO app_reader');
 
 const invoicesDb = schema({
@@ -91,27 +92,31 @@ const invoicesDb = schema({
 const invoicesOrm = createOrm({ schema: invoicesDb, adapter: createPgAdapter(pool) });
 
 try {
-  const read = (parameters: Record<string, string>) =>
+  // In the program, for each request:
+  const read = (tenant?: string) =>
     invoicesOrm.transaction(async (tx) => {
-      await setTransactionParameters(tx, { role: 'app_reader', ...parameters });
+      await setTransactionParameters(tx, {
+        role: 'app_reader',
+        ...(tenant === undefined ? {} : { 'app.tenant': tenant }),
+      });
       return tx.select('invoices').all();
     });
 
-  expect(await read({ 'app.tenant': 'a' })).toEqual([{ id: 1, tenant: 'a' }]);
+  expect(await read('a')).toEqual([{ id: 1, tenant: 'a' }]);
   // Without a tenant, the policy gives no row.
-  expect(await read({})).toEqual([]);
+  expect(await read()).toEqual([]);
 } finally {
   await pool.query('DROP TABLE invoices');
   await pool.query('DROP ROLE app_reader');
 }
 ```
 
-The role and the tenant go away with the transaction, so the next user of the connection does not get them. The role that connects must be a member of the other role, or a superuser. When the whole program reads with one role, connect as that role, or give it to the pool with [`connectionParameters()`](./transactions#for-every-connection-of-a-pool).
+The role and the tenant go away with the transaction, so the next user of the connection does not get them. The role that connects must be allowed to take the other one, for example with `GRANT app_reader TO app_login`. When the whole program reads with one role, connect as that role, which then needs `LOGIN`. You can also give it to the pool with [`connectionParameters()`](./transactions#for-every-connection-of-a-pool), but `options` in the connection string, or PgBouncer, can drop it without an error.
 
 ::: warning No default tenant on a pool that serves several
 Do not give the tenant to such a pool with `connectionParameters()`. A transaction that forgets its tenant would then read the rows of the default one, without an error. Without a default, the policy above gives no row.
 
-With `current_setting('app.tenant')`, without `true`, PostgreSQL reports an error when the session has never known the parameter. After a transaction that set it, the parameter is an empty text on that connection. A policy that converts it, for example with `::uuid`, then fails on that empty text.
+After a transaction that set the tenant, the parameter is an empty text on that connection, and no longer unknown. `NULLIF` in the policy makes both cases the same. Without it, a row whose tenant is empty would be read, and a conversion such as `::uuid` would fail.
 :::
 
 ### 5. Multi-dialect support

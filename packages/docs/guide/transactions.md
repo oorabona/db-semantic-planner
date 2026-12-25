@@ -153,6 +153,14 @@ PostgreSQL has settings, which it calls parameters, such as `work_mem`, `role`, 
 
 A transaction can replace a value of the connection. The value of the connection comes back after it.
 
+::: warning Settings that change what you read or write
+- `DateStyle`: keep an ISO style, such as `ISO, DMY`. With another style, the driver's default parsers can return `null` for dates and timestamps.
+- `IntervalStyle`: with `iso_8601`, the driver's default parser returns an interval as an empty object.
+- `array_nulls`: with `off`, PostgreSQL reads a `NULL` in an array sent as text as the word `NULL`. See [Mutations](./mutations).
+- `search_path`: it also decides which tables, types, functions and operators PostgreSQL finds when dbsp writes them without a schema, such as pgvector's `<=>`. To choose the schema of your tables, use `orm.withSchema()`.
+- `standard_conforming_strings`: PostgreSQL reads the text you write in `tx.sql()` and `raw()` with the value you chose.
+:::
+
 ### For every connection of a pool
 
 `connectionParameters()` writes the `options` text of a `pg` pool or client. The pool stays yours: dbsp sets nothing itself.
@@ -166,9 +174,14 @@ const reportPool = new Pool({
   connectionString: process.env.DATABASE_URL,
   options: connectionParameters({ work_mem: '64MB', 'app.region': 'north west' }),
 });
-const { rows } = await reportPool.query("SELECT current_setting('app.region') AS region");
-expect(rows).toEqual([{ region: 'north west' }]);
-await reportPool.end();
+try {
+  const { rows } = await reportPool.query(
+    "SELECT current_setting('work_mem') AS memory, current_setting('app.region') AS region",
+  );
+  expect(rows).toEqual([{ memory: '64MB', region: 'north west' }]);
+} finally {
+  await reportPool.end();
+}
 ```
 
 Do not write a value into that text by hand. A space ends the value, a backslash disappears, and text that comes from outside can set another parameter, such as the role. The function escapes the values. It throws `PgTransactionOptionsError` for:
@@ -178,10 +191,13 @@ Do not write a value into that text by hand. A space ends the value, a backslash
 - a name with `=` or `-`, which PostgreSQL would read as another name;
 - a NUL character, which PostgreSQL text cannot hold.
 
-PostgreSQL checks the names and the values when a connection opens, so a wrong one makes the first query fail. It accepts any name with a dot, such as `app.region`, until an extension claims its prefix. `transaction_timeout` and `idle_in_transaction_session_timeout` are accepted here. When one of them expires, PostgreSQL ends the session: see the options of `orm.transaction()` for a limit that dbsp reports with its own errors. If the connection string has an `options` of its own, `pg` uses that one and ignores the option of the pool.
+- **Names and values.** PostgreSQL checks them when a connection opens, so a wrong one makes the first query fail. It accepts an unknown name with a dot, such as `app.region`, until an extension claims its prefix.
+- **Limits that end the session.** `idle_in_transaction_session_timeout` and, from PostgreSQL 17, `transaction_timeout` are accepted here. When one of them expires, PostgreSQL ends the session. See the options of `orm.transaction()` for a limit that dbsp reports with its own errors.
+- **`options` in the connection string.** `pg` then uses that text and ignores the one of the pool, without an error. A role given to the pool is ignored too.
+- **The settings that `pg` has itself**, such as `statement_timeout`, `lock_timeout` or `application_name`. When you also give one of them to the pool, that value is used and not the one in `options`.
 
 ::: warning With PgBouncer
-PgBouncer reads `options` from version 1.20. It refuses the connection when `options` has a parameter that it does not track, such as `work_mem` or `role`, unless its configuration names the parameter. With `track_extra_parameters`, PgBouncer applies the value. With `ignore_startup_parameters`, it accepts the connection and drops the value without an error. See the [PgBouncer configuration](https://www.pgbouncer.org/config.html).
+PgBouncer 1.26 refuses the connection when `options` has a parameter that it does not track, such as `work_mem` or `role`. When `track_extra_parameters` names the parameter, PgBouncer applies the value. When `ignore_startup_parameters` names it, or names `options`, the connection opens and the value is dropped without an error. Older versions can also drop a value that `track_extra_parameters` names. Read the setting back on a connection before you rely on it, or use `setTransactionParameters()`, which does not depend on PgBouncer. See the [PgBouncer configuration](https://www.pgbouncer.org/config.html).
 :::
 
 ### For one transaction
@@ -229,14 +245,6 @@ Three parameters are refused:
 
 - `client_encoding`, because the driver always writes UTF-8.
 - `transaction_timeout` and `idle_in_transaction_session_timeout`, because their expiry ends the session. Use the options of `orm.transaction()`, so that dbsp handles it: `transactionTimeoutMs` on the outermost call, and `idleInTransactionTimeoutMs`.
-
-::: warning Settings that change what you read or write
-- `DateStyle`: keep an ISO style, such as `ISO, DMY`. With another style, the driver's default parsers can return `null` for dates and timestamps.
-- `IntervalStyle`: with `iso_8601`, the driver's default parser returns an interval as an empty object.
-- `array_nulls`: with `off`, PostgreSQL reads a `NULL` in an array sent as text as the word `NULL`. See [Mutations](./mutations).
-- `search_path`: it also decides which tables, types, functions and operators PostgreSQL finds when dbsp writes them without a schema, such as pgvector's `<=>`. To choose the schema of your tables, use `orm.withSchema()`.
-- `standard_conforming_strings`: PostgreSQL reads the text you write in `tx.sql()` and `raw()` with the value you chose.
-:::
 
 ### Bulk writes on a pool that forces custom plans
 

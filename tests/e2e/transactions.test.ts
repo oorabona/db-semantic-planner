@@ -1006,6 +1006,7 @@ describe('Transactions', () => {
 		it.each([
 			'a b',
 			'a\\b',
+			'a\\ b',
 			'x -c work_mem=77MB',
 			' \t\n\v\f\r ',
 			`'"`,
@@ -1014,7 +1015,7 @@ describe('Transactions', () => {
 			'',
 			'\\',
 		])(
-			'gives the value %j back as it is, and sets nothing else',
+			'gives the value %j back as it is, and keeps the other parameter',
 			async (value) => {
 				await open(
 					connectionParameters({ work_mem: '5MB', 'demo.tenant': value }),
@@ -1030,11 +1031,17 @@ describe('Transactions', () => {
 			await open(
 				connectionParameters({
 					enable_seqscan: false,
+					quote_all_identifiers: true,
+					max_parallel_workers_per_gather: 0,
 					random_page_cost: 1.1,
 					idle_in_transaction_session_timeout: 5000,
+					transaction_timeout: '7s',
 				}),
 				async (pool) => {
 					expect(await show(pool, 'enable_seqscan')).toBe('off');
+					expect(await show(pool, 'quote_all_identifiers')).toBe('on');
+					expect(await show(pool, 'max_parallel_workers_per_gather')).toBe('0');
+					expect(await show(pool, 'transaction_timeout')).toBe('7s');
 					expect(await show(pool, 'random_page_cost')).toBe('1.1');
 					expect(await show(pool, 'idle_in_transaction_session_timeout')).toBe(
 						'5s',
@@ -1059,12 +1066,27 @@ describe('Transactions', () => {
 			});
 		});
 
-		it('leaves an unknown name to PostgreSQL', async () => {
+		it('opens each connection with the role', async () => {
+			await open(
+				connectionParameters({ role: 'pg_read_all_data' }),
+				async (pool) => {
+					expect(
+						(await pool.query('SELECT current_user::text AS role')).rows,
+					).toEqual([{ role: 'pg_read_all_data' }]);
+				},
+			);
+		});
+
+		it.each([
+			['an unknown name', { enable_seqscn: 'off' }, '42704'],
+			['a wrong value', { enable_seqscan: 'maybe' }, '22023'],
+		])('leaves %s to PostgreSQL', async (_, parameters, code) => {
 			await expect(
-				open(connectionParameters({ enable_seqscn: 'off' }), (pool) =>
-					pool.query('SELECT 1'),
+				open(
+					connectionParameters(parameters as unknown as Record<string, string>),
+					(pool) => pool.query('SELECT 1'),
 				),
-			).rejects.toMatchObject({ code: '42704' });
+			).rejects.toMatchObject({ code });
 		});
 
 		it.each([
@@ -1074,6 +1096,14 @@ describe('Transactions', () => {
 			],
 			[
 				{ 'demo.x': null },
+				'connectionParameters() needs a string, number or boolean for "demo.x".',
+			],
+			[
+				{ 'demo.x': undefined },
+				'connectionParameters() needs a string, number or boolean for "demo.x".',
+			],
+			[
+				{ 'demo.x': { secret: 's3cret' } },
 				'connectionParameters() needs a string, number or boolean for "demo.x".',
 			],
 			[
@@ -1093,12 +1123,13 @@ describe('Transactions', () => {
 				'connectionParameters() cannot set "demo.\\u0000x": PostgreSQL text has no NUL character.',
 			],
 		])('refuses %j', (refused, message) => {
-			expect(() =>
+			const refuse = () =>
 				connectionParameters({
 					work_mem: '5MB',
 					...(refused as unknown as Record<string, string>),
-				}),
-			).toThrow(new PgTransactionOptionsError(message));
+				});
+			expect(refuse).toThrow(PgTransactionOptionsError);
+			expect(refuse).toThrow(new PgTransactionOptionsError(message));
 		});
 	});
 });
