@@ -197,6 +197,11 @@ In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant,
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
 
+On a terminal, a control character in a value, a name or an error of the database has the form
+`\u001b`. Tabs and line ends stay. SQL shown on a terminal has the same form: use a file or a pipe to
+get SQL to run. The reports of `--input` and the other commands do not change the characters that they
+write to a file or a pipe in this way.
+
 ## `.dump` and `.load` do not copy a table
 
 In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of a

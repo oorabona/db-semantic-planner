@@ -3,9 +3,10 @@ import React from 'react';
  * DX-030: REPL Output Display Component
  */
 
-import { Box, Text } from 'ink';
+import { Box } from 'ink';
 import type { PlanVerbosity } from '../engine/engine-types.js';
 import type { QueryResult, SeparateQueryResult } from '../types.js';
+import { Text } from './Text.js';
 
 interface OutputDisplayProps {
 	result: QueryResult | null;

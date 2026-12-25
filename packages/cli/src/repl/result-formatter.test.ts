@@ -57,6 +57,19 @@ describe('ExecutionResultDisplay', () => {
 		expect(output).not.toContain('truncated');
 	});
 
+	it('writes the control characters of a value, a name and an error', () => {
+		const table = display({
+			rows: [{ 'n\u009b8m': 'v\u001b[8m' }],
+			columns: ['n\u009b8m'],
+			rowCount: 1,
+		});
+		expect(table).toContain('n\\u009b8m');
+		expect(table).toContain('v\\u001b[8m');
+		expect(display({ error: 'e\u001b[8m\u0007' })).toContain(
+			'e\\u001b[8m\\u0007\n',
+		);
+	});
+
 	it('shows the text of PostgreSQL where JavaScript cannot print the value', () => {
 		const output = display({
 			rows: [

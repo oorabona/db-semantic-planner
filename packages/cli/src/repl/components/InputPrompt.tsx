@@ -5,11 +5,12 @@ import React from 'react';
  * CLI-MUT: Ctrl+R reverse history search
  */
 
-import { Box, Text, useInput } from 'ink';
+import { Box, useInput } from 'ink';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { CommandHistory } from '../history.js';
 import type { QueryMode } from '../types.js';
 import { EnhancedTextInput } from './EnhancedTextInput.js';
+import { Text } from './Text.js';
 
 interface InputPromptProps {
 	onSubmit: (value: string) => void;

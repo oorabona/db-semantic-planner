@@ -5,9 +5,11 @@
  */
 
 import { makeTable } from '@oclif/table';
-import { Box, Text } from 'ink';
+import { Box, Text as InkText } from 'ink';
 import React from 'react';
 import { config } from '../config.js';
+import { terminalText } from '../utils/output.js';
+import { Text } from './components/Text.js';
 import type { ExecutionResult } from './db-connection.js';
 import { printedRows } from './printed-rows.js';
 
@@ -69,7 +71,7 @@ export function ExecutionResultDisplay({
 	}).map((row) => {
 		const formatted: Record<string, string> = {};
 		for (const col of columns) {
-			formatted[col] = formatValue(row[col]);
+			formatted[col] = terminalText(formatValue(row[col]));
 		}
 		return formatted;
 	});
@@ -77,7 +79,7 @@ export function ExecutionResultDisplay({
 	// Build column config with configured overflow
 	const columnConfig = columns.map((col) => ({
 		key: col,
-		name: col,
+		name: terminalText(col),
 		overflow: tableConfig.overflow,
 	}));
 
@@ -100,7 +102,8 @@ export function ExecutionResultDisplay({
 
 	return (
 		<Box flexDirection="column" marginY={1}>
-			<Text>{tableOutput}</Text>
+			{/* The table has its own colors. */}
+			<InkText>{tableOutput}</InkText>
 			<Text color="green">
 				{rowCount} row{rowCount !== 1 ? 's' : ''} ({executionTimeMs}ms)
 				{rowCount > MAX_DISPLAYED_ROWS && (
