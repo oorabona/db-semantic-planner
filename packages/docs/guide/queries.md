@@ -378,6 +378,8 @@ if (
 }
 ```
 
+`.distinct()` compares every value that a row returns, the rows of a relation read with `.include()` too. Select the key to get one row for each root row. Without it, two root rows are merged only when their related rows are equal as well. A column of type `json` has no equality in PostgreSQL, which refuses it under `.distinct()`; declare it `jsonb`, or leave it out.
+
 ---
 
 ## Table-Ref `from()`

@@ -125,4 +125,22 @@ c
 			rows[0]?.descendantNames.length,
 		);
 	});
+
+	it('merges the rows whose related values are equal under distinct (#2117)', async () => {
+		const orm = createOrm({
+			model: categoriesModel,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const rows = await orm.nql<{ below: string[] }>`categories
+			| where id = ${2} or id = ${4} or id = ${11} or parentId = ${3}
+			| select id, parentId
+			| bind c
+c
+			| select distinct descendant.name as below`.all();
+		expect(rows.map(({ below }) => below).sort()).toEqual([
+			[],
+			['Cycle C', 'Cycle A', 'Cycle B'],
+			['Laptops', 'Ultrabooks'],
+		]);
+	});
 });

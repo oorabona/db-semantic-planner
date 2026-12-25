@@ -120,3 +120,29 @@ describe('DISTINCT-VECTOR: DISTINCT with join include does not leak vector colum
 		expect(sql, 'Should NOT contain JOIN').not.toMatch(/\bjoin\b/i);
 	});
 });
+
+describe('DISTINCT compares the related rows of a JSON include (#2117)', () => {
+	const read = () =>
+		buildOrm().select('symbols').columns(['name']).include('parents');
+	const list =
+		"COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'symbol_id', __t__.symbol_id) ORDER BY __t__.id ASC NULLS LAST) FROM symbol_parents AS __t__ WHERE __t__.symbol_id = symbols.id), '[]'::json)";
+
+	it('reads them as jsonb, which has an equality', () => {
+		expect(read().distinct().dump().sql).toBe(
+			`SELECT DISTINCT symbols.name, CAST(${list} AS jsonb) AS parents_json FROM symbols`,
+		);
+	});
+
+	it.each([
+		['without DISTINCT', () => read(), 'SELECT symbols.name'],
+		[
+			'under DISTINCT ON, which compares its own columns only',
+			() => read().distinctOn('name'),
+			'SELECT DISTINCT ON (name) symbols.name',
+		],
+	])('leaves them as they are %s', (_case, build, select) => {
+		expect(build().dump().sql).toBe(
+			`${select}, ${list} AS parents_json FROM symbols`,
+		);
+	});
+});
