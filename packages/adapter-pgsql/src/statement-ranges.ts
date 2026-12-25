@@ -42,14 +42,22 @@ function push<T>(index: Map<string, T[]>, key: string, value: T): void {
 	else index.set(key, [value]);
 }
 
-function indexRanges(ranges: readonly StatementRange[]) {
+function indexRanges(ranges: readonly StatementRange[], callerNames: boolean) {
 	const written = new Map<string, StatementRange>();
 	const generated = new Map<string, StatementRange>();
 	const paths = new Map<string, StatementRange[]>();
 	const includes = new Map<string, StatementRange[]>();
 	const reads = new Map<string, StatementRange[]>();
-	for (const range of ranges)
-		(range.included ? generated : written).set(aliasOf(range), range);
+	for (const range of ranges) {
+		const alias = aliasOf(range);
+		if (
+			callerNames &&
+			range.written.length > 0 &&
+			!range.written.includes(alias)
+		)
+			continue;
+		(range.included ? generated : written).set(alias, range);
+	}
 	for (const range of ranges) {
 		// An alias keeps its range when it is also the logical name of the root.
 		for (const name of range.written)
@@ -65,12 +73,25 @@ function indexRanges(ranges: readonly StatementRange[]) {
 
 export class StatementRanges {
 	private built: ReturnType<typeof indexRanges> | undefined;
+	private direct: StatementRanges | undefined;
 
 	constructor(
 		/** In FROM order; the root, when there is one, comes first. */
 		readonly ranges: readonly StatementRange[],
 		readonly root: StatementRange | undefined = ranges[0],
+		/** Leave out an alias that the compiler chose in place of a written name. */
+		private readonly callerNames = false,
 	) {}
+
+	/**
+	 * The ranges as ORDER BY, GROUP BY and DISTINCT ON name them: an alias that
+	 * the compiler gave the root, such as `user_profiles` for `userProfiles`,
+	 * does not hide the relation of that name.
+	 */
+	get fields(): StatementRanges {
+		this.direct ??= new StatementRanges(this.ranges, this.root, true);
+		return this.direct;
+	}
 
 	/** Ranges known only by their alias, the root first. */
 	static of(bindings: readonly RelationBinding[]): StatementRanges {
@@ -87,7 +108,7 @@ export class StatementRanges {
 	}
 
 	private get index() {
-		this.built ??= indexRanges(this.ranges);
+		this.built ??= indexRanges(this.ranges, this.callerNames);
 		return this.built;
 	}
 
