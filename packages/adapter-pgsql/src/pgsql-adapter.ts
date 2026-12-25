@@ -1027,9 +1027,8 @@ export class PgAdvisoryLockOptionsError extends Error {
  * not the cause: `55P03` is also raised by `FOR UPDATE NOWAIT`, and `57014` is also
  * raised by an external cancel (e.g. `pg_cancel_backend`). There is no locale-stable
  * structured field that separates the timeout from the other cause, so the message
- * text is deliberately NOT parsed. dbsp never emits `NOWAIT` itself, so a `55P03`
- * here is the configured `lock_timeout` unless the caller's own raw SQL used
- * `NOWAIT`; a `57014` is the configured `statement_timeout` unless the backend was
+ * text is deliberately NOT parsed. A `55P03` here is the configured `lock_timeout`
+ * unless the statement used `NOWAIT` (the `noWait()` of a query, or raw SQL); a `57014` is the configured `statement_timeout` unless the backend was
  * cancelled from outside. Inspect `cause` when that distinction matters.
  */
 export class PgTransactionTimeoutError extends Error {
@@ -1768,6 +1767,17 @@ function transactionTimeoutErrorOrOriginal(
 	options: ResolvedPgsqlTransactionBeginOptions | undefined,
 ): unknown {
 	return classifyPgsqlTransactionTimeout(error, options) ?? error;
+}
+
+/** Reads a setting as PostgreSQL sent it, whatever parsers the application set. */
+const SERVER_TEXT = { positional: true, serverText: true } as const;
+
+function shownSetting(result: QueryResult): string {
+	const row = result.rows[0] as unknown as readonly unknown[] | undefined;
+	const value = row?.[0];
+	if (typeof value !== 'string')
+		throw new Error('SHOW did not return a string value');
+	return value;
 }
 
 const transactionTimeoutSupport = new WeakMap<PoolClient, boolean>();
@@ -6854,25 +6864,25 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				{ ...statementOptions, allowClosingScope: true },
 				scopeToken,
 			);
-		// One lock for the group: no other statement runs under these limits.
+		// One lock for the group: no other query of dbsp runs under these limits.
 		return this.runWithScopeStatementLock(scope.state, async () => {
 			const previous: string[] = [];
 			for (const { parameter } of limits.timeoutStatements) {
-				const shown = await run(`SHOW ${parameter}`);
-				previous.push(
-					setLocalTransactionTimeoutSql(parameter, shown.rows[0]?.[parameter]),
+				const shown = await run(`SHOW ${parameter}`, undefined, SERVER_TEXT);
+				// statement_timeout is set last and restored first.
+				previous.unshift(
+					setLocalTransactionTimeoutSql(parameter, shownSetting(shown)),
 				);
 			}
-			for (const limit of limits.timeoutStatements) await run(limit.sql);
-			let result: QueryResult;
 			try {
-				result = await run(sql, parameters, options);
+				for (const limit of limits.timeoutStatements) await run(limit.sql);
+				const result = await run(sql, parameters, options);
+				for (const statement of previous) await run(statement);
+				return result;
 			} catch (error) {
 				// The rollback that must follow also restores the limits.
 				throw transactionTimeoutErrorOrOriginal(error, limits);
 			}
-			for (const statement of previous) await run(statement);
-			return result;
 		});
 	}
 
@@ -8419,14 +8429,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				scopeToken,
 				scopeState,
 				`SHOW ${statement.parameter}`,
+				SERVER_TEXT,
 			);
-			const value = result.rows[0]?.[statement.parameter];
-			if (typeof value !== 'string') {
-				throw new Error(
-					`SHOW ${statement.parameter} did not return a string value`,
-				);
-			}
-			snapshot.push({ parameter: statement.parameter, value });
+			snapshot.push({
+				parameter: statement.parameter,
+				value: shownSetting(result),
+			});
 		}
 
 		await this.applyTransactionTimeouts(

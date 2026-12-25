@@ -6,10 +6,13 @@
  */
 
 import {
+	createPgAdapter,
+	PgTransactionAbortedError,
 	PgTransactionOptionsError,
 	PgTransactionTimeoutError,
 } from '@dbsp/adapter-pgsql';
 import { createOrm, type Dump, eq } from '@dbsp/core';
+import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	blogModel,
@@ -595,6 +598,164 @@ describe('STREAMING-001: Cursor/Streaming Support', () => {
 				return limits(scope as Raw);
 			});
 			expect(after).toBe('0 0');
+		});
+
+		it('restores the exact limits under the parsers of the application', async () => {
+			const parse = (value: string) =>
+				value.endsWith('s') ? { seconds: value } : value;
+			const pool = new pg.Pool({
+				...(await getTestPool()).options,
+				max: 1,
+				types: {
+					getTypeParser: ((oid: number, format?: 'text' | 'binary') =>
+						oid === 25
+							? parse
+							: pg.types.getTypeParser(oid, format as 'text')) as never,
+				},
+			});
+			try {
+				const adapter = createPgAdapter(pool) as Raw;
+				const seen = await adapter.transaction(
+					async (scope) => {
+						const tx = scope as Raw;
+						const rows = await collect(
+							tx.streamRaw(THREE, [], { statementTimeoutMs: 20_000 }),
+						);
+						const after = await limits(tx);
+						const nested = await tx.transaction(
+							(inner) => limits(inner as Raw),
+							{
+								statementTimeoutMs: 9_000,
+							},
+						);
+						return { rows, after, nested, last: await limits(tx) };
+					},
+					{ statementTimeoutMs: 33_000 },
+				);
+				expect(seen).toEqual({
+					rows: [{ n: 1 }, { n: 2 }, { n: 3 }],
+					after: '33s 0',
+					nested: '9s 0',
+					last: '33s 0',
+				});
+			} finally {
+				await pool.end();
+			}
+		});
+
+		it('keeps the other limit, a changed limit, and closes the cursor', async () => {
+			const adapter = await getPgsqlAdapter();
+			const own = `SELECT n, current_setting('statement_timeout') || ' ' || current_setting('lock_timeout') AS limits FROM generate_series(1, $1) n`;
+			const result = await adapter.transaction(
+				async (scope) => {
+					const tx = scope as Raw;
+					const statement: unknown[] = [];
+					const between: unknown[] = [];
+					for await (const row of tx.streamRaw<{ n: number }>(own, [3], {
+						chunkSize: 2,
+						statementTimeoutMs: 20_000,
+					})) {
+						statement.push(row);
+						if (row.n === 1)
+							await tx.executeRaw("SET LOCAL statement_timeout = '44s'");
+						between.push(await limits(tx));
+					}
+					between.push(await limits(tx));
+					const lock = await collect(
+						tx.streamRaw(own, [1], { lockTimeoutMs: 5_000 }),
+					);
+					const cursors = await tx.executeRaw(
+						"SELECT count(*)::int AS open FROM pg_cursors WHERE name <> ''",
+					);
+					return { statement, between, lock, cursors };
+				},
+				{ statementTimeoutMs: 33_000, lockTimeoutMs: 8_000 },
+			);
+			expect(result).toEqual({
+				statement: [
+					{ n: 1, limits: '20s 8s' },
+					{ n: 2, limits: '20s 8s' },
+					{ n: 3, limits: '20s 8s' },
+				],
+				between: ['44s 8s', '44s 8s', '44s 8s', '44s 8s'],
+				lock: [{ n: 1, limits: '44s 5s' }],
+				cursors: [{ open: 0 }],
+			});
+		});
+
+		it('streams a query of the ORM under its limit', async () => {
+			const orm = createOrm({
+				model: blogModel,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const rows = await orm.transaction((tx) =>
+				collect(
+					tx
+						.select('posts')
+						.columns(['id'])
+						.where(eq('id', 1))
+						.stream({ chunkSize: 1, statementTimeoutMs: 20_000 }),
+				),
+			);
+			expect(rows).toEqual([{ id: 1 }]);
+		});
+
+		it.each([
+			['a row, on FETCH', 'SELECT 1 FROM posts WHERE id = 1 FOR UPDATE'],
+			['a table, on DECLARE', 'LOCK TABLE posts IN ACCESS EXCLUSIVE MODE'],
+		])('raises a typed lock timeout for %s', async (_, lock) => {
+			const adapter = await getPgsqlAdapter();
+			const holder = await (await getTestPool()).connect();
+			try {
+				await holder.query(`BEGIN; SET LOCAL search_path = "${SCHEMA}"`);
+				await holder.query(lock);
+				const error = await adapter
+					.transaction(
+						(tx) =>
+							collect(
+								(tx as Raw).streamRaw(
+									`SELECT id FROM "${SCHEMA}".posts WHERE id = 1 FOR UPDATE`,
+									[],
+									{ lockTimeoutMs: 50 },
+								),
+							),
+						{ statementTimeoutMs: 10_000 },
+					)
+					.catch((e: unknown) => e);
+				expect(error).toBeInstanceOf(PgTransactionTimeoutError);
+				expect(error).toMatchObject({
+					timeout: 'lock_timeout',
+					cause: { code: '55P03' },
+				});
+			} finally {
+				await holder.query('ROLLBACK').catch(() => undefined);
+				holder.release();
+			}
+		});
+
+		it('aborts the transaction when a statement of the stream fails', async () => {
+			const adapter = await getPgsqlAdapter();
+			const pool = await getTestPool();
+			await pool.query(`CREATE TABLE "${SCHEMA}".kept (n integer)`);
+			let caught: unknown;
+			await expect(
+				adapter.transaction(async (scope) => {
+					const tx = scope as Raw;
+					await tx.executeRaw(`INSERT INTO "${SCHEMA}".kept VALUES (1)`);
+					caught = await collect(
+						tx.streamRaw(
+							'SELECT 1 / (n - 1) FROM generate_series(1, 2) n',
+							[],
+							{
+								statementTimeoutMs: 20_000,
+							},
+						),
+					).catch((e: unknown) => e);
+				}),
+			).rejects.toBeInstanceOf(PgTransactionAbortedError);
+			expect(caught).toMatchObject({ code: '22012' });
+			const kept = await pool.query(`SELECT n FROM "${SCHEMA}".kept`);
+			expect(kept.rows).toEqual([]);
 		});
 
 		it.each([
