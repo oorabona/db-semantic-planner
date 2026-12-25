@@ -3013,6 +3013,247 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		},
 	);
 
+	describe('a stored plan replayed after another one (#556)', () => {
+		async function apply(
+			schema: string,
+			index: string | readonly (readonly [string, string])[],
+			yes: boolean,
+		) {
+			const indexes =
+				typeof index === 'string'
+					? index === ''
+						? []
+						: [['employees_lookup', index] as const]
+					: index;
+			const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`
+				import { schema } from '@dbsp/core';
+				export default schema(
+					{ employees: { id: { type: 'integer', primaryKey: true }, area: 'text', code: 'text' } },
+					${indexes.length === 0 ? '{}' : `{ employees: { indexes: [${indexes.map(([name, column]) => `{ name: '${name}', columns: ['${column}'] }`).join(', ')}] } }`},
+				);
+			`,
+			);
+			const pool = await getTestPool();
+			return runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+				async () => yes,
+				(runId, options) => runApply(runId, options, pool),
+			);
+		}
+
+		it('completes a stored plan whose creation another plan made the same way', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+			await expect(
+				runApply(
+					planA.runId!,
+					{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+					pool,
+				),
+			).resolves.toMatchObject({ outcome: 'completed' });
+		});
+
+		it('does not report a creation that another plan made at its address', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await apply(schema, 'code', true)).outcome).toBe('completed');
+
+			const replayed = await runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				pool,
+			);
+			expect(replayed).toMatchObject({
+				outcome: 'execution-failed',
+				result: {
+					outcome: 'execution-failed',
+					detail: expect.stringMatching(
+						/^creation claim \S+ refuses occupied live address employees_lookup$/,
+					),
+				},
+			});
+			expect(
+				(
+					await pool.query(
+						`SELECT pg_get_indexdef(to_regclass($1)) AS definition`,
+						[`${quote(schema)}.employees_lookup`],
+					)
+				).rows,
+			).toEqual([
+				{
+					definition: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (code)`,
+				},
+			]);
+		});
+
+		/** Applies the stored plan of a run that asked for confirmation. */
+		async function replay(planA: {
+			readonly runId: string | null;
+			readonly planDigest: string | null;
+		}) {
+			return runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				await getTestPool(),
+			);
+		}
+
+		async function definitions(schema: string) {
+			return (
+				await (
+					await getTestPool()
+				).query(
+					`SELECT indexname, indexdef FROM pg_indexes
+					 WHERE schemaname = $1 AND tablename = 'employees' AND indexname <> 'pk_employees'
+					 ORDER BY indexname`,
+					[schema],
+				)
+			).rows;
+		}
+
+		const occupied = (index: string) => ({
+			outcome: 'execution-failed',
+			result: {
+				outcome: 'execution-failed',
+				detail: expect.stringMatching(
+					new RegExp(
+						`^creation claim \\S+ refuses occupied live address ${index}$`,
+					),
+				),
+			},
+		});
+
+		it('still completes a plan that matches after another plan was refused', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			const planC = await apply(schema, 'code', false);
+			expect((await apply(schema, 'code', true)).outcome).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+			expect(await replay(planC)).toMatchObject({ outcome: 'completed' });
+			expect(await definitions(schema)).toEqual([
+				{
+					indexname: 'employees_lookup',
+					indexdef: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (code)`,
+				},
+			]);
+		});
+
+		it('creates the next index of a plan whose first index another plan made', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(
+				schema,
+				[
+					['employees_lookup', 'area'],
+					['employees_code', 'code'],
+				],
+				false,
+			);
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject({ outcome: 'completed' });
+			expect(await definitions(schema)).toEqual([
+				{
+					indexname: 'employees_code',
+					indexdef: `CREATE INDEX employees_code ON ${schema}.employees USING btree (code)`,
+				},
+				{
+					indexname: 'employees_lookup',
+					indexdef: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (area)`,
+				},
+			]);
+		});
+
+		it('refuses an identical index that no plan created', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			await (await getTestPool()).query(
+				`CREATE INDEX employees_lookup ON ${quote(schema)}.employees (area)`,
+			);
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+		});
+
+		it('refuses an identical index that replaced the one a plan created', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+			await (await getTestPool()).query(
+				`DROP INDEX ${quote(schema)}.employees_lookup;
+				 CREATE INDEX employees_lookup ON ${quote(schema)}.employees (area)`,
+			);
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+		});
+
+		it('reports the error of a proof that cannot take the default of the plan', async () => {
+			const { schema } = await fixture();
+			const withNote = async (note: string, yes: boolean) => {
+				const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+				schemaFiles.push(path);
+				await writeFile(
+					path,
+					`
+					import { schema } from '@dbsp/core';
+					export default schema({
+						employees: { id: { type: 'integer', primaryKey: true }, area: 'text', code: 'text'${note} },
+					});
+				`,
+				);
+				const pool = await getTestPool();
+				return runNoArgumentApply(
+					{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+					async () => yes,
+					(runId, options) => runApply(runId, options, pool),
+				);
+			};
+			expect((await withNote('', true)).outcome).toBe('completed');
+			const planA = await withNote(
+				`, note: { type: 'text', nullable: true, default: 'pending' }`,
+				false,
+			);
+			expect(
+				(await withNote(`, note: { type: 'integer', nullable: true }`, true))
+					.outcome,
+			).toBe('completed');
+
+			expect(await replay(planA)).toEqual({
+				outcome: 'execution-failed',
+				runId: planA.runId,
+				result: {
+					outcome: 'execution-failed',
+					detail: 'invalid input syntax for type integer: "pending"',
+				},
+			});
+			expect(
+				(
+					await (
+						await getTestPool()
+					).query(
+						`SELECT data_type, column_default FROM information_schema.columns
+						 WHERE table_schema = $1 AND table_name = 'employees' AND column_name = 'note'`,
+						[schema],
+					)
+				).rows,
+			).toEqual([{ data_type: 'integer', column_default: null }]);
+		});
+	});
+
 	describe('ledger writes for a run that is gone', () => {
 		const replacement = { targetContextDigest: 'replacement-context' };
 
