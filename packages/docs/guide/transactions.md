@@ -71,6 +71,8 @@ Pass the limits in the second argument to `orm.transaction()`. The adapter appli
 
 When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the physical transaction.
 
+`stream()` takes `lockTimeoutMs` and `statementTimeoutMs` too. Inside `transaction()`, they apply to the statements that read the stream and to nothing else: a query that you run between two rows keeps the limits of the transaction. For each chunk, dbsp then sends the limits and restores them, so a larger `chunkSize` costs fewer round trips. When such a limit expires, the transaction is aborted, as after any failed statement; run the stream in a [nested transaction](#nested-transactions-are-savepoints) to catch the error and continue. `isolationLevel` and `readOnly` belong to the whole transaction, so a stream inside `transaction()` refuses them.
+
 ## Losing the connection
 
 PostgreSQL can end a connection at any time: an administrator ends the session, the server restarts, or a limit configured on the server expires. The connection then leaves the pool, and what your call returns depends on the scope below. The `cause` of dbsp's error is the one PostgreSQL sent, for example with the code `57P01`, or the driver's error when PostgreSQL sent none. A statement that was running rejects with that error itself.

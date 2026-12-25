@@ -6828,6 +6828,54 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/**
 	 * Internal: Stream with an existing client using cursors.
 	 */
+	/** Runs one cursor statement under the stream's own limits, if it has any. */
+	private async executeStreamStatement(
+		limits: ResolvedPgsqlTransactionBeginOptions | undefined,
+		client: PoolClient,
+		sql: string,
+		parameters: readonly unknown[] | undefined,
+		options: StatementExecutionOptions,
+	): Promise<QueryResult> {
+		const scopeToken = options.allowedScopeToken ?? this.scopeToken;
+		const scope = this.findClientScope(client, scopeToken);
+		if (limits === undefined || limits.timeoutStatements.length === 0 || !scope)
+			return this.executeConnectionStatement(client, sql, parameters, options);
+
+		this.assertCanUseClient(client, scopeToken);
+		const run = (
+			text: string,
+			values?: readonly unknown[],
+			statementOptions: StatementExecutionOptions = {},
+		) =>
+			this.executeConnectionStatementUnlocked(
+				client,
+				text,
+				values,
+				{ ...statementOptions, allowClosingScope: true },
+				scopeToken,
+			);
+		// One lock for the group: no other statement runs under these limits.
+		return this.runWithScopeStatementLock(scope.state, async () => {
+			const previous: string[] = [];
+			for (const { parameter } of limits.timeoutStatements) {
+				const shown = await run(`SHOW ${parameter}`);
+				previous.push(
+					setLocalTransactionTimeoutSql(parameter, shown.rows[0]?.[parameter]),
+				);
+			}
+			for (const limit of limits.timeoutStatements) await run(limit.sql);
+			let result: QueryResult;
+			try {
+				result = await run(sql, parameters, options);
+			} catch (error) {
+				// The rollback that must follow also restores the limits.
+				throw transactionTimeoutErrorOrOriginal(error, limits);
+			}
+			for (const statement of previous) await run(statement);
+			return result;
+		});
+	}
+
 	private async *streamWithClient<T>(
 		client: PoolClient,
 		sql: string,
@@ -6836,6 +6884,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		mapRows: StreamRowMapper<T>,
 		allowedScopeToken?: DbspScopeToken,
 		recoverFromFetchFailure?: () => Promise<void>,
+		limits?: ResolvedPgsqlTransactionBeginOptions,
 	): AsyncIterableIterator<T> {
 		// Generate unique cursor name
 		const cursorName = generateCursorName();
@@ -6851,7 +6900,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			parameters,
 			declaration.length,
 		);
-		await this.executeConnectionStatement(
+		await this.executeStreamStatement(
+			limits,
 			client,
 			declaration + sql,
 			parameters as unknown[],
@@ -6867,7 +6917,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			// Fetch in batches
 			while (true) {
 				fetching = true;
-				const result = await this.executeConnectionStatement(
+				const result = await this.executeStreamStatement(
+					limits,
 					client,
 					`FETCH FORWARD ${chunkSize} FROM ${cursorName}`,
 					undefined,
@@ -6967,21 +7018,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		if (this.adapterManagedTransaction) {
 			this.assertCanUseClient(client, this.scopeToken);
-			if (
-				options.isolationLevel !== undefined ||
-				options.readOnly !== undefined ||
-				options.timeoutStatements.length > 0
-			) {
-				yield* this.streamWithManagedClientSavepointScope<T>(
-					client,
-					sql,
-					parameters,
-					chunkSize,
-					mapRows,
-					options,
-				);
-				return;
+			for (const option of ['isolationLevel', 'readOnly'] as const) {
+				if (options[option] !== undefined)
+					throw new PgTransactionOptionsError(
+						`The stream option ${option} applies to a whole transaction, and this stream runs inside transaction(). Set ${option} on the top-level transaction.`,
+					);
 			}
+			// No savepoint: the caller can use the transaction between two rows.
 			yield* this.streamWithClient<T>(
 				client,
 				sql,
@@ -6990,6 +7033,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				mapRows,
 				this.scopeToken,
 				this.scopeState?.streamFailureRecovery,
+				options,
 			);
 			return;
 		}

@@ -68,6 +68,11 @@ const threeRows = [
 	[],
 	{ chunkSize: 1 },
 ] satisfies Parameters<PgAdapter['streamRaw']>;
+const limitedRows = [
+	threeRows[0],
+	[],
+	{ chunkSize: 1, statementTimeoutMs: 60_000 },
+] satisfies Parameters<PgAdapter['streamRaw']>;
 const applicationFailure = new Error('application failure');
 
 /** Waits until PostgreSQL runs `pg_sleep()` for the client dbsp holds. */
@@ -269,6 +274,23 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 				await lose();
 				break;
 			}
+		}),
+	'transaction, stream with a limit': () =>
+		adapter.transaction(async (tx) => {
+			for await (const _ of (tx as PgAdapter).streamRaw(...limitedRows))
+				await lose();
+		}),
+	'transaction, stream with a limit, early break': () =>
+		adapter.transaction(async (tx) => {
+			for await (const _ of (tx as PgAdapter).streamRaw(...limitedRows)) {
+				await lose();
+				break;
+			}
+		}),
+	'transaction, running fetch with a limit': () =>
+		adapter.transaction(async (tx) => {
+			const rows = (tx as PgAdapter).streamRaw(sleep, [], limitedRows[2]);
+			await loseDuring(rows.next());
 		}),
 	'pinned, introspection': () =>
 		adapter.withPinnedConnection(async (pinned) => {

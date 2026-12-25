@@ -5,7 +5,10 @@
  * Uses the blog schema for comprehensive testing.
  */
 
-import { PgTransactionTimeoutError } from '@dbsp/adapter-pgsql';
+import {
+	PgTransactionOptionsError,
+	PgTransactionTimeoutError,
+} from '@dbsp/adapter-pgsql';
 import { createOrm, type Dump, eq } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -494,6 +497,119 @@ describe('STREAMING-001: Cursor/Streaming Support', () => {
 				await holder.query('ROLLBACK').catch(() => undefined);
 				holder.release();
 			}
+		});
+	});
+
+	describe('A stream with its own limits inside transaction() (#1852)', () => {
+		const THREE = 'SELECT generate_series(1, 3) AS n';
+		const LIMITS =
+			"SELECT current_setting('statement_timeout') || ' ' || current_setting('lock_timeout') AS limits";
+		type Raw = Awaited<ReturnType<typeof getPgsqlAdapter>>;
+		const limits = async (tx: Raw) =>
+			(await tx.executeRaw<{ limits: string }>(LIMITS))[0]?.limits;
+		const collect = async (rows: AsyncIterable<unknown>) => {
+			const seen: unknown[] = [];
+			for await (const row of rows) seen.push(row);
+			return seen;
+		};
+
+		it('limits only the stream, and leaves the transaction usable between rows', async () => {
+			const adapter = await getPgsqlAdapter();
+			const pool = await getTestPool();
+			await pool.query(`CREATE TABLE "${SCHEMA}".seen (n integer)`);
+			const inStream: unknown[] = [];
+			const between: unknown[] = [];
+			await adapter.transaction(
+				async (scope) => {
+					const tx = scope as Raw;
+					for await (const row of tx.streamRaw<{ n: number; limits: string }>(
+						`SELECT n, current_setting('statement_timeout') || ' ' || current_setting('lock_timeout') AS limits FROM generate_series(1, 2) n`,
+						[],
+						{ chunkSize: 1, statementTimeoutMs: 20_000, lockTimeoutMs: 7_000 },
+					)) {
+						inStream.push(row);
+						between.push(await limits(tx));
+						await tx.executeRaw(`INSERT INTO "${SCHEMA}".seen VALUES ($1)`, [
+							row.n,
+						]);
+					}
+					between.push(await limits(tx));
+					for await (const _ of tx.streamRaw(THREE, [], {
+						chunkSize: 1,
+						lockTimeoutMs: 7_000,
+					})) {
+						await tx.executeRaw(`INSERT INTO "${SCHEMA}".seen VALUES (3)`);
+						break;
+					}
+					between.push(await limits(tx));
+				},
+				{ statementTimeoutMs: 33_000 },
+			);
+			expect(inStream).toEqual([
+				{ n: 1, limits: '20s 7s' },
+				{ n: 2, limits: '20s 7s' },
+			]);
+			expect(between).toEqual(['33s 0', '33s 0', '33s 0', '33s 0']);
+			const kept = await pool.query(
+				`SELECT n FROM "${SCHEMA}".seen ORDER BY n`,
+			);
+			expect(kept.rows).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+		});
+
+		it('keeps the limits of two streams and of a query at the same time apart', async () => {
+			const adapter = await getPgsqlAdapter();
+			const own = `SELECT current_setting('statement_timeout') AS own FROM generate_series(1, 3)`;
+			const result = await adapter.transaction(async (scope) => {
+				const tx = scope as Raw;
+				const stream = (statementTimeoutMs: number) =>
+					collect(tx.streamRaw(own, [], { chunkSize: 1, statementTimeoutMs }));
+				const together = await Promise.all([
+					stream(20_000),
+					stream(9_000),
+					limits(tx),
+					limits(tx),
+				]);
+				return [...together, await limits(tx)];
+			});
+			const three = (value: string) => Array(3).fill({ own: value });
+			expect(result).toEqual([three('20s'), three('9s'), '0 0', '0 0', '0 0']);
+		});
+
+		it('raises a typed timeout, which a nested transaction can recover from', async () => {
+			const adapter = await getPgsqlAdapter();
+			const slow = (scope: unknown) =>
+				collect(
+					(scope as Raw).streamRaw('SELECT pg_sleep(30)', [], {
+						statementTimeoutMs: 50,
+					}),
+				);
+			const error = await adapter.transaction(slow).catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(PgTransactionTimeoutError);
+			expect((error as PgTransactionTimeoutError).timeout).toBe(
+				'statement_timeout',
+			);
+			const after = await adapter.transaction(async (scope) => {
+				await expect(scope.transaction(slow)).rejects.toBeInstanceOf(
+					PgTransactionTimeoutError,
+				);
+				return limits(scope as Raw);
+			});
+			expect(after).toBe('0 0');
+		});
+
+		it.each([
+			['readOnly', { readOnly: true }],
+			['readOnly', { readOnly: false }],
+			['isolationLevel', { isolationLevel: 'serializable' as const }],
+		])('refuses %s by its name: %o', async (name, options) => {
+			const adapter = await getPgsqlAdapter();
+			const error = await adapter
+				.transaction((tx) => collect((tx as Raw).streamRaw(THREE, [], options)))
+				.catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(PgTransactionOptionsError);
+			expect((error as Error).message).toBe(
+				`The stream option ${name} applies to a whole transaction, and this stream runs inside transaction(). Set ${name} on the top-level transaction.`,
+			);
 		});
 	});
 
