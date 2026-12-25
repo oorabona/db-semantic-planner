@@ -153,6 +153,8 @@ The provisional refusal applies to the query's includes (any strategy, NQL relat
 To-one join includes accept omitted `select`, `select: { type: 'all' }`, or `select: { type: 'fields', fields: [...] }` with plain column names and no `'*'`.
 A non-recursive include refuses `cte`, whether a relation hint or `defaultIncludeStrategy` selects it: only a recursive include reads its relation through a CTE.
 
+A nested include of a `hasMany` relation refuses `lateral` in the same way, at any depth: a lateral join returns one row per related row, so it would repeat the root row. Remove the default, or change the hint, and the planner reads the relation with `json_agg`. Flat output keeps `lateral`, since it wants one row per related row.
+
 ### Include Options Reference
 
 | Option | Type | Description |
@@ -323,7 +325,7 @@ The planner picks the SQL strategy from the query shape by default:
 | Strategy | When used | Notes |
 |----------|-----------|-------|
 | `json_agg` | Nested non-recursive to-one and `hasMany` includes, when supported | JSON subquery aggregation |
-| `lateral` | Flat includes with a direct or nested per-parent `limit`, when supported | Uses `LATERAL` join for per-row subqueries. A nested include that holds a `hasMany` relation uses `json_agg` instead, even when `lateral` is asked for |
+| `lateral` | Flat includes with a direct or nested per-parent `limit`, when supported | Uses `LATERAL` join for per-row subqueries |
 | `join` | Flat includes without limits, or nested output without JSON aggregation support | SQL JOIN |
 
 Inspect the chosen strategy at any time with `dump()`:

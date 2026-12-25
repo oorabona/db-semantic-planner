@@ -95,6 +95,9 @@ it('907 item 1 duplicate wildcard keeps exact SQL shape and hydrated rows', () =
 		}
 	}
 	for (const strategy of ['json_agg', 'lateral'] as const) {
+		const model = callsModel(strategy === 'lateral');
+		const adapter = createPgCompileOnlyAdapter({ model });
+		const orm = createOrm({ model, adapter });
 		const report = orm
 			.select('users')
 			.withPlanOptions({ defaultIncludeStrategy: strategy })

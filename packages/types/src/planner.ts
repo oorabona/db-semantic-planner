@@ -281,9 +281,8 @@ export interface PlanOptions {
 	 *   default); an include node whose own strategy is 'flat' does not apply
 	 *   it (NQL `| flat` marks every node), and recursive includes use 'cte'
 	 *   regardless
-	 * - 'lateral': Use LATERAL JOIN (PostgreSQL) / CROSS APPLY (MSSQL). An
-	 *   include with nested output that holds a to-many relation, at any depth,
-	 *   uses 'json_agg' instead
+	 * - 'lateral': Use LATERAL JOIN (PostgreSQL) / CROSS APPLY (MSSQL); a
+	 *   to-many include with nested output refuses it
 	 * - 'json_agg': Use JSON aggregation (PostgreSQL/MySQL/DuckDB)
 	 * - 'auto': Smart selection based on relation type + dialect capabilities
 	 * Applies only to non-recursive includes. Recursive includes always use 'cte',

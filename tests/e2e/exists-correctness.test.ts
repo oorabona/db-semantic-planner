@@ -2045,23 +2045,16 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 				.all(),
 		).resolves.toEqual([{ id: 5, first: [1, null], last: [1, null] }]);
 
-		for (const strategy of ['json_agg', 'lateral'] as const)
-			await expect(
-				orm
-					.withCte('articleTopics')
-					.fromUnnest(
-						{ topicId: [77], articleId: [4] },
-						{ topicId: 'int4', articleId: 'int4' },
-					)
-					.query((db) =>
-						db
-							.select('articles')
-							.include('topics')
-							.withPlanOptions({ defaultIncludeStrategy: strategy }),
-					)
-					.all(),
-				strategy,
-			).resolves.toEqual([{ id: 4, topics: [{ topicId: 77, articleId: 4 }] }]);
+		await expect(
+			orm
+				.withCte('articleTopics')
+				.fromUnnest(
+					{ topicId: [77], articleId: [4] },
+					{ topicId: 'int4', articleId: 'int4' },
+				)
+				.query((db) => db.select('articles').include('topics'))
+				.all(),
+		).resolves.toEqual([{ id: 4, topics: [{ topicId: 77, articleId: 4 }] }]);
 
 		// The default filter of `offices` follows the table, whatever its alias.
 		const open = (cte: string, table: string, as: string) =>

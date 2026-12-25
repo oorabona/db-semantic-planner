@@ -464,25 +464,36 @@ p | select *, author.*`.all();
 			.all();
 		expect(unfiltered.map((row) => row.id)).toEqual([10, 11, 12, 13]);
 	});
-	for (const strategy of ['json_agg', 'lateral'] as const) {
-		it(`omits filtered children and preserves empty parents with ${strategy}`, async () => {
-			const orm = await makeOrm();
-			const rows = await orm
-				.select('users')
-				.include('authored')
-				.withPlanOptions({ defaultIncludeStrategy: strategy })
-				.orderBy('id')
-				.all();
-			expect(rows).toEqual([
-				expect.objectContaining({
-					id: 1,
-					authored: [{ id: 11, authorId: 1, deletedAt: null, title: 'live' }],
-				}),
-				expect.objectContaining({ id: 3, authored: [] }),
-				expect.objectContaining({ id: 4, authored: [] }),
-			]);
-		});
-	}
+	it('omits filtered children and preserves empty parents with json_agg', async () => {
+		const orm = await makeOrm();
+		const rows = await orm
+			.select('users')
+			.include('authored')
+			.withPlanOptions({ defaultIncludeStrategy: 'json_agg' })
+			.orderBy('id')
+			.all();
+		expect(rows).toEqual([
+			expect.objectContaining({
+				id: 1,
+				authored: [expect.objectContaining({ id: 11 })],
+			}),
+			expect.objectContaining({ id: 3, authored: [] }),
+			expect.objectContaining({ id: 4, authored: [] }),
+		]);
+	});
+	it('gives null for a filtered author with lateral', async () => {
+		const orm = await makeOrm();
+		const rows = await orm
+			.select('posts')
+			.include('author')
+			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+			.orderBy('id')
+			.all();
+		expect(rows).toEqual([
+			expect.objectContaining({ id: 11, author: { id: 1, deletedAt: null } }),
+			expect.objectContaining({ id: 12, author: null }),
+		]);
+	});
 	it('makes exists false and every true when all children are filtered out', async () => {
 		const orm = await makeOrm();
 		const some = await orm

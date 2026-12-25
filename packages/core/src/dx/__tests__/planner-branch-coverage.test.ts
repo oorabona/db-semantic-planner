@@ -809,6 +809,113 @@ describe('planner: determineJoinType — relation.joinDefault hint (L1392)', () 
 	});
 });
 
+describe('planner: lateral on a to-many include (#1987)', () => {
+	const read = (
+		from: string,
+		include: NonNullable<QueryIntent['include']>[number],
+		model = simpleSchema,
+		defaultIncludeStrategy: 'lateral' | 'auto' = 'lateral',
+	) =>
+		plan({ type: 'select', from, include: [include] }, model, {
+			dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			defaultIncludeStrategy,
+		});
+	const posts = { relation: 'posts' } as const;
+	const refused = (path: string) =>
+		new InvalidOperationError(
+			'include',
+			`Include ${path} cannot use 'lateral', the defaultIncludeStrategy, for a to-many relation: it would repeat the root row for each related row. Remove that default.`,
+		);
+
+	it.each([
+		['the include itself', 'users', posts, 'include[0](posts)'],
+		[
+			'an include with options that lateral refuses too',
+			'users',
+			{ ...posts, select: { type: 'fields', fields: ['id'] } },
+			'include[0](posts)',
+		],
+		[
+			'under two to-one relations',
+			'comments',
+			{
+				relation: 'post',
+				include: [{ relation: 'author', include: [posts] }],
+			},
+			'include[0].include[0].include[0](post.author.posts)',
+		],
+		[
+			'beside a to-one relation',
+			'comments',
+			{
+				relation: 'post',
+				include: [{ relation: 'author' }, { relation: 'comments' }],
+			},
+			'include[0].include[1](post.comments)',
+		],
+		[
+			'renamed by via',
+			'users',
+			{ relation: 'written', via: 'posts' },
+			'include[0](posts)',
+		],
+	] as const)('refuses it: %s', (_place, from, include, path) => {
+		expect(() => read(from, include)).toThrow(refused(path));
+	});
+
+	it('names the hint of the relation', () => {
+		const hinted = schema({
+			users: { id: { type: 'integer', primaryKey: true } },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+			},
+		});
+		const relation = hinted.model.getRelation('users.posts');
+		if (!relation) throw new Error('Missing users.posts relation');
+		Object.assign(relation, { includeStrategy: 'lateral' });
+		expect(() => read('users', posts, hinted.model, 'auto')).toThrow(
+			new InvalidOperationError(
+				'include',
+				"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: it would repeat the root row for each related row. Change that hint.",
+			),
+		);
+	});
+
+	// Flat output wants one row per related row, and what stands under it is flat.
+	it.each([
+		['a to-one relation', 'comments', { relation: 'post' }, ['lateral']],
+		[
+			'a flat to-many relation',
+			'users',
+			{ ...posts, strategy: 'flat' },
+			['lateral'],
+		],
+		[
+			'a to-many relation under a flat one',
+			'users',
+			{ ...posts, strategy: 'flat', include: [{ relation: 'comments' }] },
+			['lateral', 'lateral'],
+		],
+		[
+			'a to-many relation under two levels, the first one flat',
+			'comments',
+			{
+				relation: 'post',
+				strategy: 'flat',
+				include: [{ relation: 'author', include: [posts] }],
+			},
+			['lateral', 'lateral', 'lateral'],
+		],
+	] as const)('keeps it for %s', (_shape, from, include, choices) => {
+		expect(
+			read(from, include)
+				.decisions.filter((d) => d.type === 'include-strategy')
+				.map((d) => d.choice),
+		).toEqual(choices);
+	});
+});
+
 // ============================================================================
 // generateIncludeReasoning: CTE selected by planner default
 // ============================================================================

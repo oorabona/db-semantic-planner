@@ -311,7 +311,12 @@ for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
 					)
 				: strategy === 'cte'
 					? cteRefusal(text === cteRead ? 'posts' : 'author')
-					: new Error(bodyRefusal),
+					: strategy === 'lateral' && text === cteRead
+						? new InvalidOperationError(
+								'include',
+								"Include include[0](posts) cannot use 'lateral', the includeStrategy hint of relation 'posts', for a to-many relation: it would repeat the root row for each related row. Change that hint.",
+							)
+						: new Error(bodyRefusal),
 		);
 	});
 }
