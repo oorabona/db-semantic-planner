@@ -17,6 +17,7 @@ import {
 } from '@dbsp/adapter-pgsql';
 import {
 	applyPgTransitionRun,
+	type CreationUnverifiedReason,
 	comparePgDeclaredAdoptionSchema,
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,
@@ -964,6 +965,28 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 		return detail ? `${line}\n${escapeDiagnosticText(detail)}` : line;
 	}
 	const execution = result.result;
+	return [
+		formatGeneratorExecutionHuman(line, execution, result.runId),
+		...(execution.unverified ?? []).map(
+			(entry) =>
+				`step ${escapeDiagnosticText(entry.stepKey)}: not compared with the creation recorded at its address (${UNVERIFIED_REASON_TEXT[entry.reason]}); its identity and catalogue checks passed`,
+		),
+	].join('\n');
+}
+
+const UNVERIFIED_REASON_TEXT: Readonly<
+	Record<CreationUnverifiedReason, string>
+> = {
+	'record-without-digest': 'no comparable creation record',
+	'plan-without-digest': 'stored before creation records',
+	'format-differs': 'recorded by another dbsp release',
+};
+
+function formatGeneratorExecutionHuman(
+	line: string,
+	execution: GeneratorExecutionResult,
+	runId: string,
+): string {
 	switch (execution.outcome) {
 		case 'completed':
 			return line;
@@ -972,13 +995,13 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 				line,
 				`claim: ${escapeDiagnosticText(execution.claimId)}`,
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
-				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
+				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 		case 'transport-ambiguous':
 			return [
 				line,
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
-				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
+				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 		case 'partially-applied':
 		case 'selection-incomplete':
@@ -992,7 +1015,7 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 			return [
 				line,
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
-				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
+				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 	}
 }

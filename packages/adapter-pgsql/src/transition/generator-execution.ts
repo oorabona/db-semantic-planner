@@ -19,6 +19,7 @@ import type {
 	LedgerClaimKind,
 	LedgerHome,
 	LedgerPayload,
+	ManagedStepCreationDigest,
 	NormalizedManagedStep,
 	TableIR,
 } from '@dbsp/types';
@@ -29,6 +30,10 @@ import type {
 } from '@dbsp/types/internal';
 import { ledgerAddressKey } from '@dbsp/types/internal';
 import type { Pool, PoolClient } from 'pg';
+import {
+	pgCreationRecord,
+	recordedPgCreationDigest,
+} from '../ddl/creation-digest.js';
 import {
 	readGeneratedPostcondition,
 	readGeneratedPostconditionReadBack,
@@ -147,7 +152,7 @@ function matchesReviewedReplacementSelector(
 	);
 }
 
-export type GeneratorExecutionResult =
+export type GeneratorExecutionResult = (
 	| { readonly outcome: 'completed' }
 	| {
 			readonly outcome: 'partially-applied';
@@ -172,7 +177,11 @@ export type GeneratorExecutionResult =
 			readonly detail: string;
 	  }
 	| { readonly outcome: 'transport-ambiguous'; readonly detail: string }
-	| { readonly outcome: 'execution-failed'; readonly detail: string };
+	| { readonly outcome: 'execution-failed'; readonly detail: string }
+) & {
+	/** The replayed creations skipped without comparing their intent, when there are any. */
+	readonly unverified?: readonly CreationUnverifiedEntry[];
+};
 
 function validateAtomicCreationGroup(
 	manifest: ValidatedManagedStepManifest,
@@ -361,19 +370,68 @@ async function managed(
 	);
 }
 
+/** Why a skipped replayed creation was not compared with the creation recorded at its address. */
+export type CreationUnverifiedReason =
+	| 'record-without-digest'
+	| 'plan-without-digest'
+	| 'format-differs';
+
+/** A replayed creation step that was skipped without comparing its intent. */
+export interface CreationUnverifiedEntry {
+	readonly stepKey: string;
+	readonly reason: CreationUnverifiedReason;
+}
+
+type CreationReplay =
+	| {
+			readonly kind: 'applied';
+			readonly unverified?: CreationUnverifiedReason;
+	  }
+	| { readonly kind: 'divergent'; readonly declarationDiffers?: true }
+	| { readonly kind: 'unproven' };
+
+/**
+ * The creation digest recorded by the claim the address's terminal event
+ * closes. Only an `observed` or `resolved` closure of an `intent` whose
+ * payload is exactly `{ creationDigestFormat, creationDigest }` gives one;
+ * anything after the creation (an alteration, an adoption, a re-addressing)
+ * is the terminal and gives none.
+ */
+function recordedCreationDigest(
+	events: readonly LedgerChainMember[],
+	terminal: LedgerChainMember,
+): ManagedStepCreationDigest | undefined {
+	if (
+		(terminal.eventKind !== 'observed' && terminal.eventKind !== 'resolved') ||
+		terminal.rootClaimId === undefined
+	)
+		return undefined;
+	const intents = events.filter(
+		(event) =>
+			event.eventKind === 'intent' &&
+			event.rootClaimId === terminal.rootClaimId,
+	);
+	if (intents.length !== 1) return undefined;
+	return recordedPgCreationDigest(intents[0]?.declared);
+}
+
 /**
  * A generator document is re-evaluated against live state on every delivery.
  * Once a creation claim has already reached its managed terminal state, its
  * address being present is evidence of that earlier delivery, not permission to
- * send its fixed bundle again. The replay checks the identity the ledger
- * recorded and the facts this step's postcondition reads; a kind whose
- * postcondition reads only its identity is accepted on that identity. A
- * managed occupant for which the proof reports a structural mismatch is
- * `divergent`: the step refuses it as an occupied address before opening a
- * claim, so the ledger keeps the identity of the object in place. A proof that
- * fails for another reason, such as a default its scratch copy cannot take,
- * reports that error. Any other occupant is `unproven` and follows the vacancy
- * refusal.
+ * send its fixed bundle again. The replay first requires the identity the
+ * ledger recorded at its terminal event. It then compares the step's creation
+ * digest with the one recorded by the claim that terminal event closes: a
+ * different digest in the same format is `divergent` (another declaration
+ * created the object); an equal one goes on. When the two cannot be compared
+ * (either side has none, or their formats differ), the step goes on and, if it
+ * is skipped, says why. Last, the facts this step's postcondition reads are
+ * checked; a kind whose postcondition reads only its identity is accepted on
+ * that identity. A structural mismatch is `divergent`. A `divergent` step
+ * refuses the address before opening a claim, so the ledger keeps the identity
+ * of the object in place. A proof that fails for another reason, such as a
+ * default its scratch copy cannot take, reports that error. Any other occupant
+ * is `unproven` and follows the vacancy refusal.
  */
 async function alreadyAppliedCreation(
 	executor: LedgerQueryable,
@@ -382,36 +440,60 @@ async function alreadyAppliedCreation(
 	prove: <T>(
 		work: (session: GeneratedPostconditionSession) => Promise<T>,
 	) => Promise<T>,
-): Promise<'applied' | 'divergent' | 'unproven'> {
+): Promise<CreationReplay> {
 	const live = await readPgCatalogueIdentity(executor, address);
-	if (!live?.catalogueIdentity) return 'unproven';
+	if (!live?.catalogueIdentity) return { kind: 'unproven' };
 	const chain = await readPgLedgerAddressChain(
 		executor,
 		home(address),
 		address,
 	);
 	const projection = projectLedgerChain(chain);
-	const recorded = chain.terminalMember?.catalogueIdentity;
+	const terminal = chain.terminalMember;
 	if (
 		projection.kind !== 'projected-ledger-chain' ||
 		projection.stableState !== 'managed' ||
-		recorded === undefined ||
-		!isDeepStrictEqual(recorded, live.catalogueIdentity)
+		terminal?.catalogueIdentity === undefined ||
+		!isDeepStrictEqual(terminal.catalogueIdentity, live.catalogueIdentity)
 	)
-		return 'unproven';
+		return { kind: 'unproven' };
+	const recorded = recordedCreationDigest(chain.events, terminal);
+	const planned = step.creationDigest;
+	const unverified: CreationUnverifiedReason | undefined =
+		recorded === undefined
+			? 'record-without-digest'
+			: planned === undefined
+				? 'plan-without-digest'
+				: recorded.format !== planned.format
+					? 'format-differs'
+					: undefined;
+	if (unverified === undefined && recorded?.digest !== planned?.digest)
+		return { kind: 'divergent', declarationDiffers: true };
 	try {
 		await prove((session) =>
 			readGeneratedPostcondition(session, step, address),
 		);
-		return 'applied';
+		return unverified === undefined
+			? { kind: 'applied' }
+			: { kind: 'applied', unverified };
 	} catch (error) {
-		if (isStructuralMismatchFailure(error)) return 'divergent';
+		if (isStructuralMismatchFailure(error)) return { kind: 'divergent' };
 		throw error;
 	}
 }
 
 function occupiedRefusal(claimId: string, address: LedgerAddress): string {
 	return `creation claim ${claimId} refuses occupied live address ${address.name}`;
+}
+
+function replayRefusal(
+	claimId: string,
+	address: LedgerAddress,
+	replay: { readonly declarationDiffers?: true },
+): string {
+	return replay.declarationDiffers
+		? `${occupiedRefusal(claimId, address)}: another declaration created it; this stored plan's declaration differs. Plan again: a new plan does nothing where the database already matches.`
+		: occupiedRefusal(claimId, address);
 }
 
 function observed(address: LedgerAddress): LedgerPayload {
@@ -544,63 +626,79 @@ async function removalContainment(
  * Executes the in-memory, just-presented generator material.  It never reads
  * a generator run back by id: that persisted row remains review-only.
  */
-export async function executeGeneratorPlan(input: {
-	/**
-	 * A pg pool or checked-out PoolClient. A connected standalone pg.Client is
-	 * deliberately unsupported: although session-pinned, it has no release(),
-	 * and the pool/client distinction must not try to connect it again.
-	 */
-	readonly pool: GeneratorExecutionExecutor;
-	/** Bound by apply after validating the persisted durable manifest. */
-	readonly manifest?: ValidatedManagedStepManifest;
-	/** @deprecated Compatibility shim for direct fixtures; it is validated before use. */
-	readonly plan?: { readonly steps: readonly unknown[] };
-	readonly planDigest: string;
-	readonly schema: string;
-	/** The plan's casing; the fallback adoption check names the recorded (logical) shape with it. */
-	readonly dbCasing?: DbCasing;
-	/** Preserve scopes and trust roots until admission; never reduce to classes. */
-	readonly approval?: ScopedApprovalSet;
-	/** Durable witness minted while apply holds this run's journal lock. */
-	readonly run: PgLockedRun;
-	/** Appends the run-to-attempt mapping before any ledger claim may be opened. */
-	readonly recordAttempt: (executionId: string) => Promise<void>;
-	/** Test-only admitted-path observation; absent from every CLI invocation. */
-	readonly observer?: PgOutcomeCheckpointObserver;
-	/** Contiguous fresh-object steps that must commit as one PostgreSQL transaction. */
-	readonly atomicCreationGroup?: readonly string[];
-	/**
-	 * Converge supplies its lock-holding canonical comparison here.  The
-	 * callback receives both the preflight executor and the executor inside the
-	 * admitted outcome transaction, so adoption never escapes that session.
-	 * `catalogRead` is given only while the steps are checked together, before
-	 * any claim opens. Without it a table comparison must read the catalogue
-	 * again.
-	 */
-	readonly verifyDeclaredAdoptionShape?: (
-		executor: TransitionJournalQueryable,
-		step: NormalizedManagedStep,
-		catalogRead?: PgAdoptionCatalogRead,
-	) => Promise<boolean>;
-	/**
-	 * Converge's transactional index operations. When present, an index
-	 * adoption step and an index removal step each run as one transaction:
-	 * claim, checks, DDL, read-back and terminal commit or roll back together.
-	 */
-	readonly indexOperations?: PgGeneratorIndexOperations;
-	/** The configured settings each generated creation is interpreted under. */
-	readonly generatedDdlSettings?: PgGeneratedDdlSettings;
-	/** Include unexecuted late work after an earlier adoption committed. */
-	readonly reportAdoptionPartial?: true;
-	readonly adoptionPositionProof?: 'if-complete' | 'required';
-	readonly verifyAdoptionController?: (
-		executor: TransitionJournalQueryable,
-	) => Promise<boolean>;
-	/** @deprecated Compatibility shim for old direct fixtures. */
-	readonly accepts?: readonly string[];
-	readonly replaces?: readonly string[];
-	readonly runId: string;
-}): Promise<GeneratorExecutionResult> {
+export async function executeGeneratorPlan(
+	input: Parameters<typeof executeGeneratorPlanSteps>[0],
+): Promise<GeneratorExecutionResult> {
+	const unverified: CreationUnverifiedEntry[] = [];
+	const result = await executeGeneratorPlanSteps(input, unverified);
+	return unverified.length === 0 ? result : { ...result, unverified };
+}
+
+/**
+ * The steps of {@link executeGeneratorPlan}. A replayed creation it skips
+ * without comparing its intent is added to `unverified`; an atomic creation
+ * group adds its entries only once it commits.
+ */
+async function executeGeneratorPlanSteps(
+	input: {
+		/**
+		 * A pg pool or checked-out PoolClient. A connected standalone pg.Client is
+		 * deliberately unsupported: although session-pinned, it has no release(),
+		 * and the pool/client distinction must not try to connect it again.
+		 */
+		readonly pool: GeneratorExecutionExecutor;
+		/** Bound by apply after validating the persisted durable manifest. */
+		readonly manifest?: ValidatedManagedStepManifest;
+		/** @deprecated Compatibility shim for direct fixtures; it is validated before use. */
+		readonly plan?: { readonly steps: readonly unknown[] };
+		readonly planDigest: string;
+		readonly schema: string;
+		/** The plan's casing; the fallback adoption check names the recorded (logical) shape with it. */
+		readonly dbCasing?: DbCasing;
+		/** Preserve scopes and trust roots until admission; never reduce to classes. */
+		readonly approval?: ScopedApprovalSet;
+		/** Durable witness minted while apply holds this run's journal lock. */
+		readonly run: PgLockedRun;
+		/** Appends the run-to-attempt mapping before any ledger claim may be opened. */
+		readonly recordAttempt: (executionId: string) => Promise<void>;
+		/** Test-only admitted-path observation; absent from every CLI invocation. */
+		readonly observer?: PgOutcomeCheckpointObserver;
+		/** Contiguous fresh-object steps that must commit as one PostgreSQL transaction. */
+		readonly atomicCreationGroup?: readonly string[];
+		/**
+		 * Converge supplies its lock-holding canonical comparison here.  The
+		 * callback receives both the preflight executor and the executor inside the
+		 * admitted outcome transaction, so adoption never escapes that session.
+		 * `catalogRead` is given only while the steps are checked together, before
+		 * any claim opens. Without it a table comparison must read the catalogue
+		 * again.
+		 */
+		readonly verifyDeclaredAdoptionShape?: (
+			executor: TransitionJournalQueryable,
+			step: NormalizedManagedStep,
+			catalogRead?: PgAdoptionCatalogRead,
+		) => Promise<boolean>;
+		/**
+		 * Converge's transactional index operations. When present, an index
+		 * adoption step and an index removal step each run as one transaction:
+		 * claim, checks, DDL, read-back and terminal commit or roll back together.
+		 */
+		readonly indexOperations?: PgGeneratorIndexOperations;
+		/** The configured settings each generated creation is interpreted under. */
+		readonly generatedDdlSettings?: PgGeneratedDdlSettings;
+		/** Include unexecuted late work after an earlier adoption committed. */
+		readonly reportAdoptionPartial?: true;
+		readonly adoptionPositionProof?: 'if-complete' | 'required';
+		readonly verifyAdoptionController?: (
+			executor: TransitionJournalQueryable,
+		) => Promise<boolean>;
+		/** @deprecated Compatibility shim for old direct fixtures. */
+		readonly accepts?: readonly string[];
+		readonly replaces?: readonly string[];
+		readonly runId: string;
+	},
+	unverified: CreationUnverifiedEntry[],
+): Promise<GeneratorExecutionResult> {
 	const validation = input.manifest
 		? { ok: true as const, manifest: input.manifest }
 		: validateNormalizedManagedStepManifest(
@@ -661,7 +759,11 @@ export async function executeGeneratorPlan(input: {
 			claimKind: step.claimKind,
 			statementBundle: step.statementBundle,
 			requiresVacancy: step.requiresVacancy,
-			...(automatic ? { declared } : {}),
+			...(automatic
+				? { declared }
+				: step.creationDigest === undefined
+					? {}
+					: { declared: pgCreationRecord(step.creationDigest) }),
 		};
 		return {
 			request: {
@@ -722,12 +824,16 @@ export async function executeGeneratorPlan(input: {
 		steps: readonly NormalizedManagedStep[],
 		executionId: string,
 	): Promise<
-		| { readonly kind: 'committed' }
+		| {
+				readonly kind: 'committed';
+				readonly unverified: readonly CreationUnverifiedEntry[];
+		  }
 		| { readonly kind: 'failed'; readonly detail: string }
 		| { readonly kind: 'ambiguous'; readonly detail: string }
 	> =>
 		withPgOutcomeSession(input.pool, async (session) => {
 			let transactionOpen = false;
+			const groupUnverified: CreationUnverifiedEntry[] = [];
 			const fail = async (detail: string) => {
 				if (transactionOpen) await rollbackPgOutcomeGroup(session);
 				return { kind: 'failed' as const, detail };
@@ -752,12 +858,20 @@ export async function executeGeneratorPlan(input: {
 							step,
 							(work) => withPinnedGeneratedPostconditionSession(session, work),
 						);
-						if (replay === 'applied') continue;
-						if (replay === 'divergent')
+						if (replay.kind === 'applied') {
+							if (replay.unverified !== undefined)
+								groupUnverified.push({
+									stepKey: step.stepKey,
+									reason: replay.unverified,
+								});
+							continue;
+						}
+						if (replay.kind === 'divergent')
 							return fail(
-								occupiedRefusal(
+								replayRefusal(
 									outcomeClaimId(executionId, plannedClaimKey, address),
 									address,
+									replay,
 								),
 							);
 					}
@@ -788,7 +902,7 @@ export async function executeGeneratorPlan(input: {
 				try {
 					await commitPgOutcome(session, input.observer);
 					transactionOpen = false;
-					return { kind: 'committed' as const };
+					return { kind: 'committed' as const, unverified: groupUnverified };
 				} catch (error) {
 					transactionOpen = false;
 					if (error instanceof PgCommitAcknowledgementAmbiguousError)
@@ -1402,6 +1516,7 @@ export async function executeGeneratorPlan(input: {
 				if (group.kind === 'ambiguous')
 					return { outcome: 'transport-ambiguous', detail: group.detail };
 				if (group.kind === 'failed') return partial(group.detail);
+				unverified.push(...group.unverified);
 				completedStepKeys.push(...atomicCreationGroup);
 				stepIndex += atomicCreationGroup.length - 1;
 				continue;
@@ -1549,15 +1664,21 @@ export async function executeGeneratorPlan(input: {
 							withPinnedGeneratedPostconditionSession(session, work),
 						),
 				);
-				if (replay === 'applied') {
+				if (replay.kind === 'applied') {
+					if (replay.unverified !== undefined)
+						unverified.push({
+							stepKey: step.stepKey,
+							reason: replay.unverified,
+						});
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
-				if (replay === 'divergent')
+				if (replay.kind === 'divergent')
 					return partial(
-						occupiedRefusal(
+						replayRefusal(
 							outcomeClaimId(executionId, plannedClaimKey, address),
 							address,
+							replay,
 						),
 					);
 			}

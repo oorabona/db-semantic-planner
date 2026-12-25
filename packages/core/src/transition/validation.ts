@@ -7,6 +7,7 @@ import type {
 	JsonObject,
 	JsonValue,
 	LedgerPayload,
+	ManagedStepCreationDigest,
 	ManagedStepLifecycle,
 	ManagedStepSelectionRequirement,
 	NormalizedManagedStep,
@@ -199,6 +200,23 @@ function payload(value: unknown, detail: string): LedgerPayload {
 	};
 }
 
+function creationDigest(
+	value: unknown,
+	detail: string,
+): ManagedStepCreationDigest {
+	const source = record(value, detail);
+	if (
+		Object.keys(source).length !== 2 ||
+		typeof source.format !== 'number' ||
+		!Number.isSafeInteger(source.format) ||
+		source.format < 1 ||
+		typeof source.digest !== 'string' ||
+		!/^[0-9a-f]{64}$/.test(source.digest)
+	)
+		return parseError(detail);
+	return { format: source.format, digest: source.digest };
+}
+
 function selection(
 	value: unknown,
 	detail: string,
@@ -384,6 +402,13 @@ function parseStep(value: unknown, index: number): NormalizedManagedStep {
 					source.expectedDeclaration,
 					`${prefix} has invalid expected declaration`,
 				);
+	const stepCreationDigest =
+		source.creationDigest === undefined
+			? undefined
+			: creationDigest(
+					source.creationDigest,
+					`${prefix} has invalid creation digest`,
+				);
 	const expectedCatalogueIdentity =
 		source.expectedCatalogueIdentity === undefined
 			? undefined
@@ -430,6 +455,9 @@ function parseStep(value: unknown, index: number): NormalizedManagedStep {
 			source.classification as NormalizedManagedStep['classification'],
 		requiresVacancy: source.requiresVacancy,
 		...(expectedDeclaration === undefined ? {} : { expectedDeclaration }),
+		...(stepCreationDigest === undefined
+			? {}
+			: { creationDigest: stepCreationDigest }),
 		...(expectedCatalogueIdentity === undefined
 			? {}
 			: { expectedCatalogueIdentity }),

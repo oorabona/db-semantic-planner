@@ -22,6 +22,7 @@ import {
 	readPgLedgerAddressChain,
 	renderPgTableReaddressStatements,
 	type SchemaDiff,
+	withPgCreationDigests,
 } from '@dbsp/adapter-pgsql';
 import {
 	addressForChange,
@@ -1015,12 +1016,14 @@ export async function runGeneratorPlan(input: {
 		const isAdoption = (step: NormalizedManagedStep) =>
 			step.lifecycle?.kind === 'adoption' ||
 			step.lifecycle?.kind === 'adoption-refused';
-		const steps = linearizeGeneratedManagedStepDependencies(
-			[
-				...lifecycleSteps.filter(isAdoption),
-				...ordinarySteps,
-				...lifecycleSteps.filter((step) => !isAdoption(step)),
-			].map((step, order) => ({ ...step, order })),
+		const steps = withPgCreationDigests(
+			linearizeGeneratedManagedStepDependencies(
+				[
+					...lifecycleSteps.filter(isAdoption),
+					...ordinarySteps,
+					...lifecycleSteps.filter((step) => !isAdoption(step)),
+				].map((step, order) => ({ ...step, order })),
+			),
 		);
 		const plan = asDurableGeneratorPlan(material, steps);
 		const planDigest = transitionPlanDigest(

@@ -1,6 +1,7 @@
 /** Unit 12: one shared PostgreSQL container, isolated schemas and pair recovery. */
 
 import { randomUUID } from 'node:crypto';
+import { unlink, writeFile } from 'node:fs/promises';
 import type { SchemaChange } from '@dbsp/adapter-pgsql';
 import {
 	acquirePgLedgerLocks,
@@ -19,6 +20,7 @@ import {
 	migratePgInternal,
 	recoverPgAdmittedReaddressPair,
 } from '@dbsp/adapter-pgsql/internal';
+import { schema as declareSchema } from '@dbsp/core';
 import { projectLedgerChain, transitionPlanDigest } from '@dbsp/core/internal';
 import type {
 	LedgerAddress,
@@ -29,7 +31,10 @@ import type {
 } from '@dbsp/types';
 import type { LedgerReservationRow } from '@dbsp/types/internal';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { runApply } from '../../packages/cli/src/commands/apply.js';
+import {
+	runApply,
+	runNoArgumentApply,
+} from '../../packages/cli/src/commands/apply.js';
 import type { GeneratorDurablePlan } from '../../packages/cli/src/commands/generator-plan.js';
 import { runInspect } from '../../packages/cli/src/commands/inspect.js';
 import { openFixtureOutcomeClaim } from './outcome-claim-fixture.js';
@@ -232,6 +237,8 @@ async function applyPersistedReaddress(input: {
 	readonly targetSchema: string;
 	readonly declaration: TableReaddressDeclaration;
 	readonly corruptPersistedMaterial?: 'substitute-step' | 'remove-steps';
+	/** The declared target table; the bytea fixture table by default. */
+	readonly table?: TableIR;
 }) {
 	const pool = await getTestPool();
 	const sourceName = input.declaration.from.name;
@@ -242,7 +249,7 @@ async function applyPersistedReaddress(input: {
 		details: `readdress ${sourceName}`,
 		meta: {
 			readdress: input.declaration,
-			table: readdressTable(input.declaration.to.name),
+			table: input.table ?? readdressTable(input.declaration.to.name),
 		},
 	};
 	const step = createPgGeneratedManagedStep({
@@ -572,6 +579,127 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 			declaration: { from: { name: 'source' }, to: { name: 'renamed' } },
 		});
 		requireCompleted(result);
+	});
+
+	describe('a table a generator plan created with a creation record (#1998)', () => {
+		const schemaFiles: string[] = [];
+		afterEach(async () => {
+			while (schemaFiles.length)
+				await unlink(schemaFiles.pop()!).catch(() => {});
+		});
+
+		const columns = `{ id: { type: 'integer', primaryKey: true }, b: 'text' }`;
+		const options = (name: string, indexed: boolean) =>
+			indexed
+				? `{ ${name}: { indexes: [{ name: '${name}_b', columns: ['b'] }] } }`
+				: '{}';
+
+		/** Plans or applies one table `name` through `dbsp apply`. */
+		async function applyTable(
+			schema: string,
+			name: string,
+			indexed: boolean,
+			yes: boolean,
+		) {
+			const path = `${process.cwd()}/.readdress1998-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`import { schema } from '@dbsp/core';\nexport default schema({ ${name}: ${columns} }, ${options(name, indexed)});\n`,
+			);
+			const pool = await getTestPool();
+			return runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+				async () => yes,
+				(runId, runOptions) => runApply(runId, runOptions, pool),
+			);
+		}
+
+		/** The declared table IR of `name`, as the schema module declares it. */
+		function declaredTable(name: string, indexed: boolean): TableIR {
+			const declared = declareSchema(
+				{ [name]: { id: { type: 'integer', primaryKey: true }, b: 'text' } },
+				indexed
+					? { [name]: { indexes: [{ name: `${name}_b`, columns: ['b'] }] } }
+					: {},
+			).model.tables.get(name);
+			if (declared === undefined) throw new Error(`no declared table ${name}`);
+			return declared;
+		}
+
+		it.each([
+			['AC5/readdress', false],
+			['AC5/readdress-child', true],
+		] as const)('%s: re-addresses it', async (_name, indexed) => {
+			const { schema, database: databaseId } = await fixture();
+			const pool = await getTestPool();
+			expect((await applyTable(schema, 'source', indexed, true)).outcome).toBe(
+				'completed',
+			);
+			const created = await readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema },
+				address(schema, databaseId, 'source'),
+			);
+			expect(
+				Object.keys(
+					(created.events.find((event) => event.eventKind === 'intent')
+						?.declared?.value ?? {}) as object,
+				),
+			).toEqual(['creationDigest', 'creationDigestFormat']);
+
+			const result = await applyPersistedReaddress({
+				database: databaseId,
+				targetSchema: schema,
+				declaration: { from: { name: 'source' }, to: { name: 'renamed' } },
+				table: declaredTable('renamed', indexed),
+			});
+			requireCompleted(result);
+			const target = await readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema },
+				address(schema, databaseId, 'renamed'),
+			);
+			expect(
+				target.events
+					.filter((event) => event.eventKind === 'readdressed-from')
+					.map((event) => event.declared?.value),
+			).toEqual([{ kind: 'table', name: 'renamed' }]);
+		});
+
+		it('AC3/renamed: keeps the catalogue answer over a table re-addressed onto the address', async () => {
+			const { schema, database: databaseId } = await fixture();
+			const planA = await applyTable(schema, 'renamed', false, false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await applyTable(schema, 'source', false, true)).outcome).toBe(
+				'completed',
+			);
+			requireCompleted(
+				await applyPersistedReaddress({
+					database: databaseId,
+					targetSchema: schema,
+					declaration: { from: { name: 'source' }, to: { name: 'renamed' } },
+					table: declaredTable('renamed', false),
+				}),
+			);
+
+			expect(
+				await runApply(
+					planA.runId!,
+					{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+					await getTestPool(),
+				),
+			).toEqual({
+				outcome: 'completed',
+				runId: planA.runId,
+				result: {
+					outcome: 'completed',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+					],
+				},
+			});
+		});
 	});
 
 	it('SC-54: cross-schema move carries the table, index, owned sequence, and one pair id', async () => {

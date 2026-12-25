@@ -2388,7 +2388,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			).resolves.toMatchObject({ outcome: 'completed' });
 		});
 
-		it('does not report a creation that another plan made at its address', async () => {
+		it('AC1/index: refuses a creation that another declaration made at its address (#556, #1998)', async () => {
 			const { schema } = await fixture();
 			const pool = await getTestPool();
 			expect((await apply(schema, '', true)).outcome).toBe('completed');
@@ -2406,7 +2406,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				result: {
 					outcome: 'execution-failed',
 					detail: expect.stringMatching(
-						/^creation claim \S+ refuses occupied live address employees_lookup$/,
+						/^creation claim \S+ refuses occupied live address employees_lookup: another declaration created it; this stored plan's declaration differs\. Plan again: a new plan does nothing where the database already matches\.$/,
 					),
 				},
 			});
@@ -2461,6 +2461,19 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 		});
 
+		/** The refusal of a creation another declaration made at `address` (#1998). */
+		const declaredOtherwise = (address: string) => ({
+			outcome: 'execution-failed',
+			result: {
+				outcome: 'execution-failed',
+				detail: expect.stringMatching(
+					new RegExp(
+						`^creation claim \\S+ refuses occupied live address ${address}: another declaration created it; this stored plan's declaration differs\\. Plan again: a new plan does nothing where the database already matches\\.$`,
+					),
+				),
+			},
+		});
+
 		it('still completes a plan that matches after another plan was refused', async () => {
 			const { schema } = await fixture();
 			expect((await apply(schema, '', true)).outcome).toBe('completed');
@@ -2468,8 +2481,14 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			const planC = await apply(schema, 'code', false);
 			expect((await apply(schema, 'code', true)).outcome).toBe('completed');
 
-			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
-			expect(await replay(planC)).toMatchObject({ outcome: 'completed' });
+			expect(await replay(planA)).toMatchObject(
+				declaredOtherwise('employees_lookup'),
+			);
+			expect(await replay(planC)).toEqual({
+				outcome: 'completed',
+				runId: planC.runId,
+				result: { outcome: 'completed' },
+			});
 			expect(await definitions(schema)).toEqual([
 				{
 					indexname: 'employees_lookup',
@@ -2528,7 +2547,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
 		});
 
-		it('reports the error of a proof that cannot take the default of the plan', async () => {
+		it('AC1/column: refuses a column another declaration added before its proof reads the default (#1998)', async () => {
 			const { schema } = await fixture();
 			const withNote = async (note: string, yes: boolean) => {
 				const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
@@ -2559,13 +2578,9 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					.outcome,
 			).toBe('completed');
 
-			expect(await replay(planA)).toEqual({
-				outcome: 'execution-failed',
+			expect(await replay(planA)).toMatchObject({
 				runId: planA.runId,
-				result: {
-					outcome: 'execution-failed',
-					detail: 'invalid input syntax for type integer: "pending"',
-				},
+				...declaredOtherwise('note'),
 			});
 			expect(
 				(
@@ -2578,6 +2593,317 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					)
 				).rows,
 			).toEqual([{ data_type: 'integer', column_default: null }]);
+		});
+	});
+
+	describe('a stored plan whose creation another declaration made (#1998)', () => {
+		/** Plans or applies the schema module `body`, where `$S` is the test schema. */
+		async function applySource(schema: string, body: string, yes: boolean) {
+			const path = `${process.cwd()}/.unit1998-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`import { schema, ref } from '@dbsp/core';\nexport default ${body.replaceAll('$S', schema)};\n`,
+			);
+			const pool = await getTestPool();
+			return runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+				async () => yes,
+				(runId, options) => runApply(runId, options, pool),
+			);
+		}
+
+		async function replay(planA: {
+			readonly runId: string | null;
+			readonly planDigest: string | null;
+		}) {
+			return runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				await getTestPool(),
+			);
+		}
+
+		/** The constraints, sequences, tables and hstore of `schema`, and its ledger events. */
+		async function state(schema: string) {
+			const pool = await getTestPool();
+			const live = await pool.query(
+				`SELECT 'c ' || conname || ' ' || pg_get_constraintdef(oid) AS fact FROM pg_constraint
+				   WHERE connamespace = $1::text::regnamespace AND contype <> 'n'
+				 UNION ALL SELECT 's ' || sequencename || ' increment ' || increment_by FROM pg_sequences WHERE schemaname = $1::text
+				 UNION ALL SELECT 't ' || tablename FROM pg_tables WHERE schemaname = $1::text AND tablename NOT LIKE 'dbsp_%'
+				 UNION ALL SELECT 'e ' || extname || ' in ' || extnamespace::regnamespace FROM pg_extension WHERE extname = 'hstore'
+				 ORDER BY 1`,
+				[schema],
+			);
+			const events = await pool.query(
+				`SELECT count(*)::int AS events FROM ${quote(schema)}.dbsp_ledger_event`,
+			);
+			return {
+				live: live.rows.map((row) => row.fact as string),
+				events: events.rows[0].events as number,
+			};
+		}
+
+		const declaredOtherwise = (address: string) => ({
+			outcome: 'execution-failed',
+			result: {
+				outcome: 'execution-failed',
+				detail: expect.stringMatching(
+					new RegExp(
+						`^creation claim \\S+ refuses occupied live address ${address}: another declaration created it; this stored plan's declaration differs\\. Plan again: a new plan does nothing where the database already matches\\.$`,
+					),
+				),
+			},
+		});
+
+		const emp = `employees: { id: { type: 'integer', primaryKey: true }, code: 'text', kind: 'text', area: 'text' }`;
+		const dept = `departments: { a: { type: 'integer', primaryKey: true }, b: { type: 'integer', primaryKey: true } }, staff: { id: { type: 'integer', primaryKey: true }, a: { type: 'integer', nullable: true }, b: { type: 'integer', nullable: true } }`;
+		const fk = (options: string) =>
+			`schema({ ${dept} }, { staff: { foreignKeys: [ref('departments', { columns: ['a', 'b'], references: ['a', 'b'], name: 'staff_dept'${options} })] } })`;
+		const uq = (options: string) =>
+			`schema({ ${emp} }, { employees: { uniqueConstraints: [{ name: 'employees_code_kind', columns: ['code', 'kind']${options} }] } })`;
+		const table = (columns: string) => `schema({ ${emp}, t: { ${columns} } })`;
+		const sequence = (options: string) =>
+			`schema({ ${emp} }, {}, {}, { sequences: { s: { ${options} } } })`;
+		const extension = (schema: string) =>
+			`schema({ ${emp} }, {}, {}, { extensions: [{ name: 'hstore', schema: '${schema}' }] })`;
+
+		afterEach(async () => {
+			await (await getTestPool()).query('DROP EXTENSION IF EXISTS hstore');
+		});
+
+		it.each([
+			[
+				'AC1/unique-include',
+				'employees_code_kind',
+				`schema({ ${emp} })`,
+				uq(`, include: ['area']`),
+				uq(''),
+			],
+			[
+				'AC1/unique-nulls-not-distinct',
+				'employees_code_kind',
+				`schema({ ${emp} })`,
+				uq(', nullsNotDistinct: true'),
+				uq(''),
+			],
+			[
+				'AC1/unique-deferrable',
+				'employees_code_kind',
+				`schema({ ${emp} })`,
+				uq(', deferrable: true'),
+				uq(''),
+			],
+			[
+				'AC1/fk-match-full',
+				'staff_dept',
+				`schema({ ${dept} })`,
+				fk(`, match: 'FULL'`),
+				fk(''),
+			],
+			[
+				'AC1/fk-set-null-columns',
+				'staff_dept',
+				`schema({ ${dept} })`,
+				fk(`, onDelete: 'SET NULL', onDeleteColumns: ['b']`),
+				fk(`, onDelete: 'SET NULL'`),
+			],
+			[
+				'AC1/fk-cascade',
+				'staff_dept',
+				`schema({ ${dept} })`,
+				fk(`, onDelete: 'CASCADE'`),
+				fk(''),
+			],
+			[
+				'AC1/table-primary-key',
+				't',
+				`schema({ ${emp} })`,
+				table(`a: { type: 'integer', primaryKey: true }, b: 'integer'`),
+				table(`a: 'integer', b: { type: 'integer', primaryKey: true }`),
+			],
+			[
+				'AC1/table-inline-unique',
+				't',
+				`schema({ ${emp} })`,
+				table(
+					`id: { type: 'integer', primaryKey: true }, b: { type: 'text', unique: true }`,
+				),
+				table(`id: { type: 'integer', primaryKey: true }, b: 'text'`),
+			],
+			[
+				'AC1/sequence-increment',
+				's',
+				`schema({ ${emp} })`,
+				sequence('incrementBy: 5'),
+				sequence('incrementBy: 1'),
+			],
+			[
+				'AC1/extension-schema',
+				'hstore',
+				`schema({ ${emp} })`,
+				extension('public'),
+				extension('$S'),
+			],
+		] as const)(
+			'%s: refuses the replay and changes nothing',
+			async (_name, address, base, declarationA, declarationB) => {
+				const { schema } = await fixture();
+				expect((await applySource(schema, base, true)).outcome).toBe(
+					'completed',
+				);
+				const planA = await applySource(schema, declarationA, false);
+				expect(planA.outcome).toBe('confirmation-required');
+				expect((await applySource(schema, declarationB, true)).outcome).toBe(
+					'completed',
+				);
+				const before = await state(schema);
+
+				expect(await replay(planA)).toMatchObject(declaredOtherwise(address));
+				expect(await state(schema)).toEqual(before);
+			},
+		);
+
+		it.each([
+			['AC2/unique', `schema({ ${emp} })`, uq('')],
+			['AC2/fk', `schema({ ${dept} })`, fk('')],
+			[
+				'AC2/table',
+				`schema({ ${emp} })`,
+				table(`id: { type: 'integer', primaryKey: true }, b: 'text'`),
+			],
+			['AC2/sequence', `schema({ ${emp} })`, sequence('incrementBy: 5')],
+			['AC2/extension', `schema({ ${emp} })`, extension('public')],
+		] as const)(
+			'%s: completes the replay of the same declaration without an entry',
+			async (_name, base, declaration) => {
+				const { schema } = await fixture();
+				expect((await applySource(schema, base, true)).outcome).toBe(
+					'completed',
+				);
+				const planA = await applySource(schema, declaration, false);
+				expect(planA.outcome).toBe('confirmation-required');
+				expect((await applySource(schema, declaration, true)).outcome).toBe(
+					'completed',
+				);
+
+				expect(await replay(planA)).toEqual({
+					outcome: 'completed',
+					runId: planA.runId,
+					result: { outcome: 'completed' },
+				});
+			},
+		);
+
+		it('AC3/recreated-from-managed: compares a replay with the creation that re-created the object', async () => {
+			const { schema } = await fixture();
+			expect(
+				(await applySource(schema, `schema({ ${emp} })`, true)).outcome,
+			).toBe('completed');
+			const planA = await applySource(
+				schema,
+				sequence('incrementBy: 5'),
+				false,
+			);
+			expect(
+				(await applySource(schema, sequence('incrementBy: 5'), true)).outcome,
+			).toBe('completed');
+			await (await getTestPool()).query(`DROP SEQUENCE ${quote(schema)}.s`);
+			expect(
+				(await applySource(schema, sequence('incrementBy: 5'), true)).outcome,
+			).toBe('completed');
+
+			expect(await replay(planA)).toEqual({
+				outcome: 'completed',
+				runId: planA.runId,
+				result: { outcome: 'completed' },
+			});
+		});
+
+		it('AC3/altered: keeps the catalogue answer over an altered object and names the skipped creation', async () => {
+			const { schema } = await fixture();
+			expect(
+				(await applySource(schema, `schema({ ${emp} })`, true)).outcome,
+			).toBe('completed');
+			const planA = await applySource(
+				schema,
+				sequence('incrementBy: 5'),
+				false,
+			);
+			expect(
+				(await applySource(schema, sequence('incrementBy: 5'), true)).outcome,
+			).toBe('completed');
+			expect(
+				(await applySource(schema, sequence('incrementBy: 7'), true)).outcome,
+			).toBe('completed');
+
+			expect(await replay(planA)).toEqual({
+				outcome: 'completed',
+				runId: planA.runId,
+				result: {
+					outcome: 'completed',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+					],
+				},
+			});
+		});
+
+		it('AC6/binding: records the stored step creation digest on its creation claim', async () => {
+			const { schema } = await fixture();
+			expect(
+				(await applySource(schema, `schema({ ${emp} })`, true)).outcome,
+			).toBe('completed');
+			const applied = await applySource(
+				schema,
+				sequence('incrementBy: 5'),
+				true,
+			);
+			expect(applied.outcome).toBe('completed');
+			const pool = await getTestPool();
+			const stored = await pool.query(
+				`SELECT plan -> 'steps' -> 0 -> 'creationDigest' AS digest
+				   FROM dbsp_meta.dbsp_transition_run_plan WHERE run_id = $1`,
+				[applied.runId],
+			);
+			const recorded = await pool.query(
+				`SELECT declared FROM ${quote(schema)}.dbsp_ledger_event
+				  WHERE address_kind = 'sequence' AND address_name = 's' AND event_kind = 'intent'`,
+			);
+			expect(stored.rows).toEqual([
+				{
+					digest: {
+						format: 1,
+						digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+					},
+				},
+			]);
+			expect(recorded.rows).toEqual([
+				{
+					declared: {
+						creationDigestFormat: stored.rows[0].digest.format,
+						creationDigest: stored.rows[0].digest.digest,
+					},
+				},
+			]);
+		});
+
+		it('AC8: refuses a sequence declared without a default another declaration set, then plans nothing for it', async () => {
+			const { schema } = await fixture();
+			expect(
+				(await applySource(schema, `schema({ ${emp} })`, true)).outcome,
+			).toBe('completed');
+			const planA = await applySource(schema, sequence(''), false);
+			expect(
+				(await applySource(schema, sequence('incrementBy: 1'), true)).outcome,
+			).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject(declaredOtherwise('s'));
+			expect(await applySource(schema, sequence(''), false)).toMatchObject({
+				outcome: 'not-executable',
+				plan: { compareKind: 'no-drift' },
+			});
 		});
 	});
 

@@ -1,0 +1,103 @@
+import { canonicalJsonDigest } from '@dbsp/core/internal';
+import type {
+	LedgerPayload,
+	ManagedStepCreationDigest,
+	NormalizedManagedStep,
+} from '@dbsp/types';
+
+/**
+ * The format of {@link pgCreationDigest}. Change it in the same commit as any
+ * change to the statements or the declaration produced for one intent: two
+ * digests are compared only when their formats are equal, so a new format turns
+ * a replay of an older plan into an unverified skip instead of a refusal.
+ */
+export const PG_CREATION_DIGEST_FORMAT = 1;
+
+function isStandaloneAutomaticForeignKeyIndex(
+	step: NormalizedManagedStep,
+): boolean {
+	return (
+		step.address?.kind === 'index' &&
+		(
+			step.expectedDeclaration?.value as
+				| { declaration?: { automaticForeignKeyIndex?: unknown } }
+				| undefined
+		)?.declaration?.automaticForeignKeyIndex === true
+	);
+}
+
+/**
+ * The digest of a creation step's intent: its address without the database,
+ * its statements in order, and its expected declaration. Undefined for a step
+ * that creates nothing at a vacant address, and for a standalone automatic
+ * foreign key index, whose replay its catalogue check decides.
+ */
+export function pgCreationDigest(
+	step: NormalizedManagedStep,
+): ManagedStepCreationDigest | undefined {
+	const address = step.address;
+	if (
+		!step.requiresVacancy ||
+		address === undefined ||
+		isStandaloneAutomaticForeignKeyIndex(step)
+	)
+		return undefined;
+	return {
+		format: PG_CREATION_DIGEST_FORMAT,
+		digest: canonicalJsonDigest({
+			format: PG_CREATION_DIGEST_FORMAT,
+			kind: address.kind,
+			schema: address.schema ?? null,
+			parent:
+				address.parent === undefined
+					? null
+					: { kind: address.parent.kind, name: address.parent.name },
+			name: address.name,
+			statements: step.statementBundle.statements.map(
+				(statement) => statement.sql,
+			),
+			declaration: step.expectedDeclaration?.value ?? null,
+		}),
+	};
+}
+
+/** Adds the creation digest to each creation step of a generated plan. */
+export function withPgCreationDigests(
+	steps: readonly NormalizedManagedStep[],
+): NormalizedManagedStep[] {
+	return steps.map((step) => {
+		const creationDigest = pgCreationDigest(step);
+		return creationDigest === undefined ? step : { ...step, creationDigest };
+	});
+}
+
+/**
+ * The creation digest a ledger payload records, when the payload is exactly
+ * the one a creation claim writes: `{ creationDigestFormat, creationDigest }`.
+ */
+export function recordedPgCreationDigest(
+	payload: LedgerPayload | undefined,
+): ManagedStepCreationDigest | undefined {
+	const value = payload?.value;
+	if (!value || typeof value !== 'object' || Array.isArray(value))
+		return undefined;
+	const record = value as Record<string, unknown>;
+	if (
+		Object.keys(record).length !== 2 ||
+		typeof record.creationDigestFormat !== 'number' ||
+		typeof record.creationDigest !== 'string'
+	)
+		return undefined;
+	return { format: record.creationDigestFormat, digest: record.creationDigest };
+}
+
+/** The ledger payload of a creation claim: the digest of its intent, nothing else. */
+export function pgCreationRecord(
+	creationDigest: ManagedStepCreationDigest,
+): LedgerPayload {
+	const value = {
+		creationDigestFormat: creationDigest.format,
+		creationDigest: creationDigest.digest,
+	};
+	return { value, digest: canonicalJsonDigest(value) };
+}

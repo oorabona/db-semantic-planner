@@ -321,4 +321,32 @@ describe('validated managed-step manifests', () => {
 			detail: expect.stringContaining('missing dependency'),
 		});
 	});
+
+	it('keeps a well-formed creation digest and refuses a malformed one (#1998)', () => {
+		const creationDigest = { format: 1, digest: 'a'.repeat(64) };
+		const accepted = validateNormalizedManagedStepManifest([
+			addressedStep({ creationDigest }),
+		]);
+		expect(accepted.ok).toBe(true);
+		if (!accepted.ok) return;
+		expect(accepted.manifest.steps[0]?.creationDigest).toEqual(creationDigest);
+		for (const malformed of [
+			{ format: 0, digest: 'a'.repeat(64) },
+			{ format: 1.5, digest: 'a'.repeat(64) },
+			{ format: 1, digest: 'A'.repeat(64) },
+			{ format: 1, digest: 'a'.repeat(63) },
+			{ format: 1, digest: 'a'.repeat(64), extra: true },
+			'a'.repeat(64),
+		])
+			expect(
+				validateNormalizedManagedStepManifest([
+					addressedStep({
+						creationDigest: malformed as never,
+					}),
+				]),
+			).toEqual({
+				ok: false,
+				detail: 'managed step step:orders has invalid creation digest',
+			});
+	});
 });

@@ -20,6 +20,7 @@ import type {
 	LedgerReservationRow,
 	ScopedApprovalSet,
 } from '@dbsp/types/internal';
+import { recordedPgCreationDigest } from '../ddl/creation-digest.js';
 import {
 	decodeGeneratedPostconditionPayload,
 	type GeneratedPostconditionBindingAddress,
@@ -864,9 +865,14 @@ export async function executePgPersistedTableReaddress(
 				: claimId(pairId, 'source', member.source);
 			const targetClaimId = claimId(pairId, 'target', member.target);
 			const sourceProjection = projectLedgerChain(member.sourceChain);
-			const sourceDeclared =
+			const projectedDeclaration =
 				sourceProjection.kind === 'projected-ledger-chain'
 					? sourceProjection.declaration
+					: undefined;
+			// A creation record (the digest of a creation's intent) is no declaration.
+			const sourceDeclared =
+				recordedPgCreationDigest(projectedDeclaration) === undefined
+					? projectedDeclaration
 					: undefined;
 			const targetDeclared = rekeyDeclaration(sourceDeclared, member.target);
 			const sourceIsRoot = sameLedgerAddress(member.source, source);

@@ -580,6 +580,130 @@ describe('generated managed-step dependencies', () => {
 		]);
 	});
 
+	it('AC6/samples AC6/two-databases: records a creation digest on each creation step except a standalone automatic foreign key index, whatever the database (#1998)', async () => {
+		const pool = {
+			end: vi.fn(),
+			query: vi.fn().mockResolvedValue({ rows: [{ database_id: 'app' }] }),
+		};
+		const parent = {
+			name: 'parent',
+			columns: [{ name: 'id', type: 'integer', nullable: false }],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes: [{ name: 'parent_id_key', columns: ['id'], unique: true }],
+		};
+		generator.loadSchema.mockResolvedValue({
+			model: { tables: new Map([[parent.name, parent]]) },
+		});
+		generator.createDbConnection.mockResolvedValue({ pool });
+		generator.createPgAdapter.mockReturnValue({});
+		const automaticIndex = {
+			kind: 'create_index',
+			table: 'parent',
+			destructive: false,
+			details: 'automatic foreign key index',
+			meta: {
+				index: { name: 'parent_id_idx', columns: ['id'] },
+				automaticForeignKeyIndex: true,
+			},
+		};
+		const changes = (indexSql: string) =>
+			indexSql === 'standalone'
+				? [automaticIndex]
+				: [
+						{
+							kind: 'create_table',
+							table: 'parent',
+							destructive: false,
+							details: 'create parent',
+							meta: { table: parent },
+						},
+						{
+							kind: 'create_index',
+							table: 'parent',
+							destructive: false,
+							details: `parent unique index ${indexSql}`,
+							meta: {
+								index: { name: 'parent_id_key', columns: ['id'], unique: true },
+							},
+						},
+						automaticIndex,
+					];
+		const plan = async (indexSql: string) => {
+			generator.comparePgDatabaseSchema.mockResolvedValue({
+				changes: changes(indexSql),
+				hasDestructive: false,
+				summary: {
+					tables: { added: 1, dropped: 0 },
+					columns: { added: 0, dropped: 0, altered: 0 },
+					indexes: { added: 2, dropped: 0 },
+					constraints: { added: 0, dropped: 0, altered: 0 },
+				},
+			});
+			generator.generateMigrationSQL.mockImplementation((diff) => {
+				const change = diff.changes[0];
+				return [
+					change.kind === 'create_index' &&
+					change.meta?.automaticForeignKeyIndex !== true
+						? indexSql
+						: `SQL ${change.kind}:${change.meta.index?.name ?? change.table}`,
+				];
+			});
+			const result = await runGeneratorPlan({
+				db: 'postgres://unused',
+				schemaFile: 'schema.ts',
+				dryRun: true,
+			});
+			return (result.plan as GeneratorDurablePlan)
+				.steps as unknown as readonly NormalizedManagedStep[];
+		};
+
+		const first = await plan('SQL unique index');
+		expect(
+			first.map((planned) => [planned.address?.name, planned.creationDigest]),
+		).toEqual([
+			[
+				'parent',
+				{
+					format: 1,
+					digest:
+						'475cf25f539190b90de35af3534eeca3ae7f4aa3840381f3a9f85cfe9a109d30',
+				},
+			],
+			[
+				'parent_id_key',
+				{ format: 1, digest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+			],
+		]);
+		const standalone = await plan('standalone');
+		expect(
+			standalone.map((planned) => [
+				planned.address?.name,
+				planned.requiresVacancy,
+				planned.creationDigest,
+			]),
+		).toEqual([['parent_id_idx', true, undefined]]);
+		expect(validateNormalizedManagedStepManifest(first)).toMatchObject({
+			ok: true,
+		});
+		const again = await plan('SQL unique index');
+		expect(again.map((planned) => planned.creationDigest)).toEqual(
+			first.map((planned) => planned.creationDigest),
+		);
+		pool.query.mockResolvedValue({ rows: [{ database_id: 'other' }] });
+		const otherDatabase = await plan('SQL unique index');
+		expect(otherDatabase[0]?.address?.database).toBe('other');
+		expect(otherDatabase.map((planned) => planned.creationDigest)).toEqual(
+			first.map((planned) => planned.creationDigest),
+		);
+		pool.query.mockResolvedValue({ rows: [{ database_id: 'app' }] });
+		const otherSql = await plan('SQL another unique index');
+		expect(otherSql[0]?.creationDigest).toEqual(first[0]?.creationDigest);
+		expect(otherSql[1]?.creationDigest?.digest).not.toBe(
+			first[1]?.creationDigest?.digest,
+		);
+	});
+
 	it('physicalizes declared adoption material under dbCasing while retaining its logical declaration', async () => {
 		const pool = {
 			end: vi.fn(),

@@ -420,3 +420,51 @@ describe('apply persisted generator material', () => {
 		}
 	});
 });
+
+describe('creations a replay skipped without comparing them (#1998)', () => {
+	it('AC7/lines: names each skipped creation with its reason, after the outcome line', () => {
+		expect(
+			formatApplyHuman({
+				outcome: 'completed',
+				runId: 'run-1',
+				result: {
+					outcome: 'completed',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+						{ stepKey: 'generator:1\nforged', reason: 'plan-without-digest' },
+						{ stepKey: 'generator:2', reason: 'format-differs' },
+					],
+				},
+			}),
+		).toBe(
+			[
+				'completed: run-1',
+				'step generator:0: not compared with the creation recorded at its address (no comparable creation record); its identity and catalogue checks passed',
+				'step generator:1\\nforged: not compared with the creation recorded at its address (stored before creation records); its identity and catalogue checks passed',
+				'step generator:2: not compared with the creation recorded at its address (recorded by another dbsp release); its identity and catalogue checks passed',
+			].join('\n'),
+		);
+	});
+
+	it('AC7/lines: prints them after the detail of a refusal that followed the skip', () => {
+		expect(
+			formatApplyHuman({
+				outcome: 'execution-failed',
+				runId: 'run-2',
+				result: {
+					outcome: 'execution-failed',
+					detail: 'refused',
+					unverified: [
+						{ stepKey: 'generator:0', reason: 'record-without-digest' },
+					],
+				},
+			}),
+		).toBe(
+			[
+				'execution-failed: run-2',
+				'detail: refused',
+				'step generator:0: not compared with the creation recorded at its address (no comparable creation record); its identity and catalogue checks passed',
+			].join('\n'),
+		);
+	});
+});

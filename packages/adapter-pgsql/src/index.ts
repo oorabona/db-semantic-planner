@@ -71,7 +71,9 @@ export {
 	NonConvergentSchemaDiffError,
 	type NonConvergentSchemaDiffSurface,
 	PartialIndexPredicateNewEnumValueError,
+	PG_CREATION_DIGEST_FORMAT,
 	type PgSchemaDiff,
+	pgCreationDigest,
 	RawIndexPredicateFallbackError,
 	type ReferencedKeyKind,
 	type ReferencedKeyRemovalConflict,
@@ -90,6 +92,7 @@ export {
 	verifyGeneratedIndexPostcondition,
 	verifyGeneratedTablePostcondition,
 	withGeneratedPostconditionSession,
+	withPgCreationDigests,
 } from './ddl/index.js';
 // DDL Generation
 export type {

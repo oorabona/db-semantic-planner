@@ -4,9 +4,14 @@ import {
 	type ValidatedManagedStepManifest,
 	validateNormalizedManagedStepManifest,
 } from '@dbsp/core/internal';
-import type { LedgerAddress, NormalizedManagedStep } from '@dbsp/types';
+import type {
+	LedgerAddress,
+	ManagedStepCreationDigest,
+	NormalizedManagedStep,
+} from '@dbsp/types';
 import type { PoolClient } from 'pg';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { pgCreationRecord } from '../ddl/creation-digest.js';
 import {
 	type GeneratedIdentityObservation,
 	type GeneratedStructuralObservation,
@@ -2054,13 +2059,52 @@ describe('generator execution fixture shim', () => {
 
 	describe('a creation another plan already made (#556)', () => {
 		const recorded = { format: 2, oid: 41 };
+		const intentA = { format: 1, digest: 'a'.repeat(64) };
 
-		function replayStep(stepKey: string, order: number): NormalizedManagedStep {
+		function replayStep(
+			stepKey: string,
+			order: number,
+			creationDigest: ManagedStepCreationDigest | null = intentA,
+		): NormalizedManagedStep {
 			const step = atomicStep(stepKey, order);
 			return {
 				...step,
 				requiresVacancy: true,
 				address: { ...dataDestructiveStep.address!, name: stepKey },
+				...(creationDigest === null ? {} : { creationDigest }),
+			};
+		}
+
+		/**
+		 * The chain at the address: by default the creation another plan recorded
+		 * with `intentA`, closed by the terminal `observed`. `recordedDigest: null`
+		 * is a creation recorded without a digest; `terminal` replaces the closing
+		 * event, as a later event of another claim would.
+		 */
+		function chainOf(
+			recordedDigest: ManagedStepCreationDigest | null,
+			terminal?: { readonly eventKind: string; readonly rootClaimId: string },
+		) {
+			const intent = {
+				eventKind: 'intent',
+				rootClaimId: 'claim:made',
+				...(recordedDigest === null
+					? {}
+					: { declared: pgCreationRecord(recordedDigest) }),
+			};
+			const closing = {
+				eventKind: 'observed',
+				rootClaimId: 'claim:made',
+				catalogueIdentity: recorded,
+			};
+			const last =
+				terminal === undefined
+					? closing
+					: { ...terminal, catalogueIdentity: recorded };
+			return {
+				events:
+					terminal === undefined ? [intent, closing] : [intent, closing, last],
+				terminalMember: last,
 			};
 		}
 
@@ -2068,6 +2112,7 @@ describe('generator execution fixture shim', () => {
 		function madeBy(
 			made: string | readonly string[],
 			executor: ReturnType<typeof atomicExecutor>,
+			chain: ReturnType<typeof chainOf> = chainOf(intentA),
 		) {
 			const sessions: unknown[] = [];
 			const names = typeof made === 'string' ? [made] : made;
@@ -2075,9 +2120,7 @@ describe('generator execution fixture shim', () => {
 				names.includes((address as { name: string }).name)
 					? { ...(address as object), catalogueIdentity: recorded }
 					: undefined;
-			replayReads.chain = async () => ({
-				terminalMember: { catalogueIdentity: recorded },
-			});
+			replayReads.chain = async () => chain;
 			replayReads.projection = () => ({
 				kind: 'projected-ledger-chain',
 				stableState: 'managed',
@@ -2308,6 +2351,140 @@ describe('generator execution fixture shim', () => {
 				detail: 'canceling statement due to lock timeout',
 			});
 			expect(executePgAdmittedOperation).not.toHaveBeenCalled();
+		});
+
+		/** The refusal of a step whose creation another declaration made. */
+		function declarationRefusal(
+			executionId: string | undefined,
+			step: NormalizedManagedStep,
+		): string {
+			const address = step.address as LedgerAddress;
+			const claim = outcomeClaimId(
+				executionId as string,
+				step.plannedClaimKeys[0] as string,
+				address,
+			);
+			return `creation claim ${claim} refuses occupied live address ${address.name}: another declaration created it; this stored plan's declaration differs. Plan again: a new plan does nothing where the database already matches.`;
+		}
+
+		it('AC1/enum-labels: refuses a creation another declaration made, before its proof (#1998)', async () => {
+			const { client, pool } = lendingPool();
+			madeBy('enum:shade', client);
+			readGeneratedPostconditionMock.mockResolvedValue(undefined);
+			const step = {
+				...replayStep('enum:shade', 0, {
+					format: 1,
+					digest: 'b'.repeat(64),
+				}),
+				address: {
+					...dataDestructiveStep.address!,
+					kind: 'enum' as const,
+					name: 'enum:shade',
+				},
+			};
+			const { attempt, input } = planInput(pool, [step]);
+
+			const result = await executeGeneratorPlan(input);
+			expect(result).toEqual({
+				outcome: 'execution-failed',
+				detail: declarationRefusal(attempt.executionId, step),
+			});
+			expect(readGeneratedPostconditionMock).not.toHaveBeenCalled();
+			expect(executePgAdmittedOperation).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			[
+				'AC4/plan-without-digest',
+				chainOf(intentA),
+				null,
+				'plan-without-digest',
+			],
+			[
+				'AC4/record-without-digest',
+				chainOf(null),
+				intentA,
+				'record-without-digest',
+			],
+			['AC4/both-without-digest', chainOf(null), null, 'record-without-digest'],
+			[
+				'AC4/format-differs',
+				chainOf(intentA),
+				{ format: 2, digest: intentA.digest },
+				'format-differs',
+			],
+			[
+				'AC3/readopted',
+				chainOf(intentA, { eventKind: 'adopt', rootClaimId: 'claim:adopt' }),
+				intentA,
+				'record-without-digest',
+			],
+		] as const)(
+			'%s: skips the creation on its checks and names it (#1998)',
+			async (_name, chain, digest, reason) => {
+				const { client, pool } = lendingPool();
+				madeBy('plan:0', client, chain);
+				readGeneratedPostconditionMock.mockResolvedValue(undefined);
+				const step = replayStep('plan:0', 0, digest);
+
+				await expect(
+					executeGeneratorPlan(planInput(pool, [step]).input),
+				).resolves.toEqual({
+					outcome: 'completed',
+					unverified: [{ stepKey: 'plan:0', reason }],
+				});
+				expect(readGeneratedPostconditionMock).toHaveBeenCalledTimes(1);
+				expect(executePgAdmittedOperation).not.toHaveBeenCalled();
+			},
+		);
+
+		it('AC4/catalogue-still-refuses: a step without a digest is still refused by its catalogue check, without an entry (#1998)', async () => {
+			const { client, pool } = lendingPool();
+			madeBy('plan:0', client, chainOf(null));
+			const step = replayStep('plan:0', 0, null);
+			const mismatch = new Error('index definition differs');
+			replayReads.divergent.add(mismatch);
+			proofFails(step, mismatch);
+			const { attempt, input } = planInput(pool, [step]);
+			const result = await executeGeneratorPlan(input);
+			expect(result).toEqual({
+				outcome: 'execution-failed',
+				detail: refusal(attempt.executionId, step),
+			});
+			expect(executePgAdmittedOperation).not.toHaveBeenCalled();
+		});
+
+		it('drops the entries of an atomic group that rolls back (#1998)', async () => {
+			const { client, pool } = lendingPool();
+			madeBy(['atomic:0', 'atomic:1'], client, chainOf(null));
+			const steps = [replayStep('atomic:0', 0), replayStep('atomic:1', 1)];
+			const mismatch = new Error('index definition differs');
+			replayReads.divergent.add(mismatch);
+			proofFails(steps[1] as NormalizedManagedStep, mismatch);
+			const { attempt, input } = planInput(pool, steps, true);
+
+			const result = await executeGeneratorPlan(input);
+			expect(result).toEqual({
+				outcome: 'execution-failed',
+				detail: refusal(attempt.executionId, steps[1] as NormalizedManagedStep),
+			});
+		});
+
+		it('keeps the entries of an atomic group that commits (#1998)', async () => {
+			const { client, pool } = lendingPool();
+			madeBy('atomic:0', client, chainOf(null));
+			readGeneratedPostconditionMock.mockResolvedValue(undefined);
+			executePgAdmittedOperation.mockResolvedValue({
+				kind: 'executed-outcome-claim',
+			});
+			const steps = [replayStep('atomic:0', 0), replayStep('atomic:1', 1)];
+
+			await expect(
+				executeGeneratorPlan(planInput(pool, steps, true).input),
+			).resolves.toEqual({
+				outcome: 'completed',
+				unverified: [{ stepKey: 'atomic:0', reason: 'record-without-digest' }],
+			});
 		});
 	});
 

@@ -365,6 +365,7 @@ export {
 	type LedgerStableState,
 	type ManagedDeclaration,
 	type ManagedStepClaimMaterial,
+	type ManagedStepCreationDigest,
 	type ManagedStepLifecycle,
 	type ManagedStepSelectionRequirement,
 	type NormalizedManagedStep,
