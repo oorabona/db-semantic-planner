@@ -44,10 +44,12 @@ export {
 	needsDataMigration,
 } from './ddl/schema-diff.js';
 export { includedValueShapes, showIncludedValues } from './included-values.js';
+export { poolClientTransactionOpen } from './pgsql-adapter.js';
 export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {
 	connectPgCheckout,
+	lostPgCheckout,
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';

@@ -5,9 +5,14 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
+import { schema } from '@dbsp/core';
 import { Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDbConnection } from '../../packages/cli/src/repl/db-connection.js';
+import {
+	createDbConnection,
+	type ExecutionResult,
+} from '../../packages/cli/src/repl/db-connection.js';
+import { ReplEngine } from '../../packages/cli/src/repl/engine/repl-engine.js';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
 const schemas: string[] = [];
@@ -239,46 +244,88 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		]);
 	}, 60_000);
 
-	it.each([
-		['COMMIT', [{ id: 1 }]],
-		['ROLLBACK', []],
-	])(
-		'keeps a transaction opened by a raw BEGIN over a pause, until %s (#2184)',
-		async (end, stored) => {
+	describe('a transaction opened by a raw BEGIN (#2184)', () => {
+		async function open() {
 			const databaseUrl = process.env.DATABASE_URL;
 			if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
-			const schema = testSchema();
-			schemas.push(schema);
-			await createSchema(schema);
-			const table = `${quoteIdent(schema)}.employees`;
-			await (await getTestPool()).query(
-				`CREATE TABLE ${table} (id integer PRIMARY KEY)`,
-			);
+			const scope = testSchema();
+			schemas.push(scope);
+			await createSchema(scope);
+			const observer = await getTestPool();
+			const table = `${quoteIdent(scope)}.employees`;
+			await observer.query(`CREATE TABLE ${table} (id integer PRIMARY KEY)`);
 
+			const model = schema({
+				employees: { id: { type: 'integer', primaryKey: true } },
+			});
+			const engine = new ReplEngine({
+				schema: { definition: model, model: model.model } as never,
+				schemaPath: 'dbsp.schema.ts',
+				databaseUrl,
+				initialExecMode: true,
+			});
+			const results: ExecutionResult[] = [];
+			engine.on((event) => {
+				if (event.type === 'execution-result') results.push(event.result);
+			});
+			await engine.init();
+			return {
+				engine,
+				insert: `!INSERT INTO ${table} VALUES (1)`,
+				submit: async (input: string) => {
+					const before = results.length;
+					await engine.submit(input);
+					expect(results).toHaveLength(before + 1);
+					return results[before] as ExecutionResult;
+				},
+				stored: async () =>
+					(await observer.query(`SELECT id FROM ${table}`)).rows,
+				observer,
+			};
+		}
+
+		it.each([
+			['!COMMIT', [{ id: 1 }]],
+			['!ROLLBACK', []],
+		])('holds its write over a pause, until %s', async (end, kept) => {
+			const { engine, insert, submit, stored } = await open();
 			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-			const connection = await createDbConnection(databaseUrl);
 			try {
-				expect((await connection.executeRaw('BEGIN')).error).toBeUndefined();
+				await submit('!BEGIN');
 				await vi.advanceTimersByTimeAsync(3_600_000);
-				expect(
-					(await connection.executeRaw(`INSERT INTO ${table} VALUES (1)`))
-						.affectedRows,
-				).toBe(1);
-				expect(
-					(await connection.executeRaw(`SELECT id FROM ${table}`)).rows,
-				).toEqual([{ id: 1 }]);
-				expect((await connection.executeRaw(end)).error).toBeUndefined();
+				expect((await submit(insert)).affectedRows).toBe(1);
 			} finally {
-				await connection.close();
 				vi.useRealTimers();
 			}
+			try {
+				expect(await stored()).toEqual([]);
+				expect((await submit(end)).error).toBeUndefined();
+				expect(await stored()).toEqual(kept);
+			} finally {
+				await engine.destroy();
+			}
+		});
 
-			const { rows } = await (await getTestPool()).query(
-				`SELECT id FROM ${table}`,
-			);
-			expect(rows).toEqual(stored);
-		},
-	);
+		it('refuses the next statement when its connection is lost', async () => {
+			const { engine, insert, submit, stored, observer } = await open();
+			try {
+				await submit('!BEGIN');
+				const { rows } = await submit('!SELECT pg_backend_pid() AS pid');
+				await observer.query('SELECT pg_terminate_backend($1::integer, 5000)', [
+					rows[0]?.pid,
+				]);
+				expect((await submit(insert)).error).toBe(
+					'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command',
+				);
+				expect(await stored()).toEqual([]);
+				// The next one has a new connection, without a transaction.
+				expect((await submit(insert)).affectedRows).toBe(1);
+				expect(await stored()).toEqual([{ id: 1 }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+	});
 
 	it('exports and reports every row of a table larger than the interactive display', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
@@ -1639,6 +1686,71 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			exit: 1,
 			stored: [],
 			error: uncommitted,
+		},
+		{
+			name: 'a raw transaction in which a statement failed',
+			input: `!BEGIN\n!SELECT nope\n${write}\n!ROLLBACK`,
+			outcomes: [
+				'executed: !BEGIN',
+				'failed: !SELECT nope',
+				`failed: ${write}`,
+				'executed: !ROLLBACK',
+			],
+			exit: 1,
+			stored: [],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction that goes back to a savepoint',
+			input: `!BEGIN\n${write}\n!SAVEPOINT s\n!SELECT nope\n!ROLLBACK TO SAVEPOINT s\n!COMMIT`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: !SAVEPOINT s',
+				'failed: !SELECT nope',
+				'executed: !ROLLBACK TO SAVEPOINT s',
+				'executed: !COMMIT',
+			],
+			exit: 1,
+			stored: [1],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction whose first text fails',
+			input: `!BEGIN; SELECT nope\n${write}\n!ROLLBACK`,
+			outcomes: [
+				'failed: !BEGIN; SELECT nope',
+				`failed: ${write}`,
+				'executed: !ROLLBACK',
+			],
+			exit: 1,
+			stored: [],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction left open after an error',
+			input: `!BEGIN\n${write}\n!SELECT nope`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+			],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction ended by dot commands',
+			input: `!BEGIN\n.begin\n${write}\n.commit`,
+			outcomes: [
+				'executed: !BEGIN',
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: .commit',
+			],
+			exit: 0,
+			stored: [1],
 		},
 		{
 			name: 'a raw transaction committed',

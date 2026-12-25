@@ -6,6 +6,8 @@
 
 import {
 	connectPgCheckout,
+	lostPgCheckout,
+	poolClientTransactionOpen,
 	queryPgCheckout,
 	releasePgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
@@ -123,8 +125,7 @@ export async function createDbConnection(
 		connectionString,
 		max: 1, // Single connection for REPL
 		connectionTimeoutMillis: 10000,
-		// A raw BEGIN leaves its transaction on the idle connection.
-		idleTimeoutMillis: 0,
+		idleTimeoutMillis: 30000,
 	});
 
 	// The pool drops an idle client whose connection is lost. The next query
@@ -140,8 +141,21 @@ export async function createDbConnection(
 		throw new Error(`Failed to connect to database: ${message}`);
 	}
 
-	// Transaction state: dedicated client held for the duration of .begin → .commit/.rollback
+	// The client of an open transaction, whether `.begin` or a raw BEGIN opened
+	// it. In the pool, a pause or a failed statement would close its connection,
+	// and the next write would be committed on another one.
 	let txClient: pg.PoolClient | null = null;
+	// From `.begin` to `.commit` or `.rollback`.
+	let begun = false;
+
+	/** Keep the client while its transaction is open, or give it back. */
+	function settle(client: pg.PoolClient, failure?: unknown): void {
+		const open =
+			lostPgCheckout(client) === undefined &&
+			poolClientTransactionOpen(client) === true;
+		txClient = begun || open ? client : null;
+		if (txClient === null) releasePgCheckout(client, failure);
+	}
 
 	/**
 	 * Execute COMMIT or ROLLBACK on the active transaction client, then release it.
@@ -150,11 +164,11 @@ export async function createDbConnection(
 	async function runTransactionControl(
 		sql: 'COMMIT' | 'ROLLBACK',
 	): Promise<void> {
-		if (!txClient) {
+		if (!begun || !txClient) {
 			throw new Error('No active transaction. Use .begin first.');
 		}
+		const client = txClient;
 		try {
-			const client = txClient;
 			const result = await queryPgCheckout(client, () => client.query(sql));
 			// PostgreSQL answers COMMIT with ROLLBACK when a statement has failed.
 			if (sql === 'COMMIT' && result.command === 'ROLLBACK') {
@@ -163,31 +177,46 @@ export async function createDbConnection(
 				);
 			}
 		} finally {
-			releasePgCheckout(txClient);
-			txClient = null;
+			begun = false;
+			settle(client);
+		}
+	}
+
+	/** Send a query on the client of the open transaction, or on one of the pool. */
+	async function send(
+		query: pg.QueryArrayConfig,
+	): Promise<pg.QueryArrayResult | pg.QueryArrayResult[]> {
+		const client = txClient ?? (await connectPgCheckout(pool));
+		let failure: unknown;
+		try {
+			return await queryPgCheckout(client, () => client.query(query));
+		} catch (error) {
+			failure = error;
+			// PostgreSQL sends the error before the state of the transaction, which
+			// is known once the client answers again. A lost one rejects.
+			await queryPgCheckout(client, () => client.query('')).catch(() => {});
+			throw error;
+		} finally {
+			settle(client, failure);
 		}
 	}
 
 	/**
-	 * Execute a query on the active target (transaction client or pool).
+	 * Execute a query and read its result.
 	 */
 	async function executeRaw(
 		query: string,
 		params: readonly unknown[] = [],
 	): Promise<ExecutionResult> {
 		const startTime = performance.now();
-		const target = txClient ?? pool;
 
 		try {
-			const answer: pg.QueryArrayResult | pg.QueryArrayResult[] =
-				await queryPgCheckout(target, () =>
-					target.query({
-						text: query,
-						values: [...params],
-						rowMode: 'array',
-						types: { getTypeParser: () => String },
-					}),
-				);
+			const answer = await send({
+				text: query,
+				values: [...params],
+				rowMode: 'array',
+				types: { getTypeParser: () => String },
+			});
 			// A text with several statements gets one result for each.
 			// The rows shown are those of the last one.
 			const results = Array.isArray(answer) ? answer : [answer];
@@ -251,8 +280,9 @@ export async function createDbConnection(
 				} catch {
 					// Best-effort rollback on close
 				}
-				releasePgCheckout(txClient);
+				releasePgCheckout(client);
 				txClient = null;
+				begun = false;
 			}
 			await pool.end();
 		},
@@ -262,20 +292,19 @@ export async function createDbConnection(
 		},
 
 		async beginTransaction(): Promise<void> {
-			if (txClient) {
+			if (begun) {
 				throw new Error(
 					'Transaction already active. Use .commit or .rollback first.',
 				);
 			}
-			const client = await connectPgCheckout(pool);
-			txClient = client;
+			const client = txClient ?? (await connectPgCheckout(pool));
 			try {
 				await queryPgCheckout(client, () => client.query('BEGIN'));
-			} catch (err) {
-				// M4: release client on BEGIN failure to avoid pool deadlock (max: 1)
-				releasePgCheckout(txClient);
-				txClient = null;
-				throw err;
+				begun = true;
+			} finally {
+				// Without a transaction the client goes back, or the pool (max: 1)
+				// would have none left.
+				settle(client);
 			}
 		},
 
@@ -288,7 +317,7 @@ export async function createDbConnection(
 		},
 
 		get inTransaction(): boolean {
-			return txClient !== null;
+			return begun;
 		},
 
 		async mayHoldUncommittedWrites(): Promise<boolean> {

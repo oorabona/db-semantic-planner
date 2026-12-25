@@ -1106,7 +1106,13 @@ function isPoolClientLike(
 	);
 }
 
-function poolClientTransactionOpen(client: PoolClient): boolean | undefined {
+/**
+ * Whether PostgreSQL's last answer on this client left a transaction open, a
+ * failed one included. `undefined` when the driver does not record it.
+ */
+export function poolClientTransactionOpen(
+	client: PoolClient,
+): boolean | undefined {
 	const status = (client as { readonly _txStatus?: unknown })._txStatus;
 	if (status === 'T' || status === 'E') return true;
 	if (status === 'I') return false;
