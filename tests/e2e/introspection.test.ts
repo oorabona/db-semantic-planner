@@ -137,6 +137,13 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				GRANT SELECT ON partial_privileges.departments, partial_privileges.parent TO partial_reader;
 				GRANT SELECT (employee_id), INSERT (employee_id) ON partial_privileges.assignments TO partial_reader;
 				GRANT SELECT (id, "parentId") ON partial_privileges.child TO partial_reader;
+				DO $$
+				BEGIN
+					IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+						GRANT USAGE ON SCHEMA dbsp_meta TO partial_reader;
+						GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO partial_reader;
+					END IF;
+				END $$;
 				SET LOCAL ROLE partial_reader;
 			`);
 			const model = await createPgAdapter(client, {
