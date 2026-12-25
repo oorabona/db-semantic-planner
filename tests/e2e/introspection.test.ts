@@ -56,7 +56,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		await closeTestDb();
 	});
 
-	it('includes visible zero-column tables and keeps the existing column descriptor visibility', async () => {
+	it('includes visible zero-column tables, and every column of a table the role may use', async () => {
 		const pool = await getTestPool();
 		const client = await pool.connect();
 		try {
@@ -98,9 +98,14 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				]),
 			).toEqual([
 				['view_with_column', ['permitted']],
-				['visible_column', ['permitted']],
+				['visible_column', ['permitted', 'hidden']],
 				['visible_dropped', []],
 				['visible_empty', []],
+			]);
+			expect(
+				catalog.warnings.filter((warning) => warning.includes('cannot select')),
+			).toEqual([
+				'Table "visible_column" has columns this role cannot select: "hidden"',
 			]);
 			const filtered = await adapter.introspect({
 				schema: 'zero_column_visibility',
@@ -108,6 +113,80 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				exclude: ['visible_dropped'],
 			});
 			expect([...filtered.tables.keys()]).toEqual(['visible_empty']);
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
+	it('reads keys and columns a role with partial privileges cannot select (#1740)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE SCHEMA partial_privileges;
+				CREATE ROLE partial_reader;
+				CREATE TABLE partial_privileges.departments (id integer PRIMARY KEY, code integer);
+				CREATE TABLE partial_privileges.assignments (
+					employee_id integer, project_id integer, starts_on date,
+					PRIMARY KEY (starts_on, employee_id, project_id));
+				CREATE TABLE partial_privileges.parent (id integer PRIMARY KEY);
+				CREATE TABLE partial_privileges.child (id integer PRIMARY KEY, "parentId" integer,
+					parent_id integer REFERENCES partial_privileges.parent);
+				GRANT USAGE ON SCHEMA partial_privileges TO partial_reader;
+				GRANT SELECT ON partial_privileges.departments, partial_privileges.parent TO partial_reader;
+				GRANT SELECT (employee_id), INSERT (employee_id) ON partial_privileges.assignments TO partial_reader;
+				GRANT SELECT (id, "parentId") ON partial_privileges.child TO partial_reader;
+				SET LOCAL ROLE partial_reader;
+			`);
+			const model = await createPgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: 'partial_privileges' });
+			expect(
+				[...model.tables].map(([name, table]) => ({
+					name,
+					columns: table.columns.map((column) => column.name),
+					primaryKey: table.primaryKey,
+					primaryKeyName: table.primaryKeyName,
+					foreignKeys: table.foreignKeys.map(({ columns, references }) => ({
+						columns,
+						references: references.columns,
+					})),
+				})),
+			).toEqual([
+				{
+					name: 'assignments',
+					columns: ['employee_id', 'project_id', 'starts_on'],
+					primaryKey: ['starts_on', 'employee_id', 'project_id'],
+					primaryKeyName: 'assignments_pkey',
+					foreignKeys: [],
+				},
+				{
+					name: 'child',
+					columns: ['id', 'parentId', 'parent_id'],
+					primaryKey: 'id',
+					primaryKeyName: 'child_pkey',
+					foreignKeys: [{ columns: ['parent_id'], references: ['id'] }],
+				},
+				{
+					name: 'departments',
+					columns: ['id', 'code'],
+					primaryKey: 'id',
+					primaryKeyName: 'departments_pkey',
+					foreignKeys: [],
+				},
+				{
+					name: 'parent',
+					columns: ['id'],
+					primaryKey: 'id',
+					primaryKeyName: 'parent_pkey',
+					foreignKeys: [],
+				},
+			]);
+			expect(model.warnings).toEqual([
+				'Table "assignments" has columns this role cannot select: "project_id", "starts_on"',
+				'Table "child" has columns this role cannot select: "parent_id"',
+			]);
 		} finally {
 			await client.query('ROLLBACK');
 			client.release();

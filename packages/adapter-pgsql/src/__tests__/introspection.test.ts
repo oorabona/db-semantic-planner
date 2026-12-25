@@ -982,7 +982,7 @@ describe('introspect', () => {
 			async (sql: string): Promise<QueryResult<Record<string, unknown>>> => {
 				const normalized = sql.replace(/\s+/g, ' ').trim();
 
-				if (normalized.includes('information_schema.columns')) {
+				if (normalized.includes('columns.selectable')) {
 					const rows = [
 						{
 							table_name: 'jobQueue',
@@ -1004,7 +1004,7 @@ describe('introspect', () => {
 					return queryResult(rows);
 				}
 
-				if (normalized.includes('FROM information_schema.table_constraints')) {
+				if (normalized.includes("pk.contype = 'p'")) {
 					const rows = [{ table_name: 'jobQueue', column_name: 'id' }];
 					return queryResult(rows);
 				}

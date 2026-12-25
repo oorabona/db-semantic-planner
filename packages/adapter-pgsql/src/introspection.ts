@@ -1,7 +1,7 @@
 /**
  * PostgreSQL Schema Introspection (ADAPTER-006)
  *
- * Queries information_schema/pg_catalog to build ModelIR
+ * Queries pg_catalog to build ModelIR
  * from an existing database. Supports:
  * - Table/column/PK discovery
  * - FK → bidirectional relation inference
@@ -151,6 +151,8 @@ interface RawColumn {
 	is_generated_sequence_default: boolean;
 	regenerable_sequence_name: string | null;
 	unqualified_sequence_name_matches: boolean | null;
+	/** Whether the introspecting role may select the column. */
+	selectable: boolean;
 }
 
 type RawRelationColumn = RawColumn | { table_name: string; column_name: null };
@@ -652,7 +654,9 @@ async function queryAllCatalogs(
 ): Promise<CatalogResults> {
 	const catalogQueries = [
 		() =>
-			// 1. Relations and visible columns (including identity, collation and SERIAL ownership)
+			// 1. Relations and their columns (including identity, collation and SERIAL ownership).
+			// The columns come from pg_attribute, with the fields information_schema.columns
+			// computes: that view hides the columns the role holds no privilege on.
 			pool.query<RawRelationColumn>(
 				`SELECT table_relation.relname AS table_name, columns.column_name, columns.data_type, columns.udt_name,
 			        columns.udt_schema, columns.domain_name, columns.domain_schema,
@@ -660,13 +664,50 @@ async function queryAllCatalogs(
 			        columns.is_identity, columns.identity_generation,
 			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
 			        owned_sequence.regenerable_name AS regenerable_sequence_name,
-			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches
+			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches,
+			        columns.selectable
 			 FROM pg_catalog.pg_class table_relation
 			 JOIN pg_catalog.pg_namespace table_namespace
 			   ON table_namespace.oid = table_relation.relnamespace
-			 LEFT JOIN information_schema.columns columns
-			   ON columns.table_schema = table_namespace.nspname
-			  AND columns.table_name = table_relation.relname
+			 LEFT JOIN LATERAL (
+			          SELECT table_namespace.nspname AS table_schema,
+			            table_relation.relname AS table_name,
+			            a.attname::pg_catalog.text AS column_name,
+			            a.attnum AS ordinal_position,
+			            CASE WHEN COALESCE(pg_catalog.to_jsonb(a) ->> 'attgenerated', '') = ''
+			              THEN pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) END AS column_default,
+			            CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)
+			              THEN 'NO' ELSE 'YES' END AS is_nullable,
+			            CASE WHEN t.typtype = 'd' THEN
+			              CASE WHEN bt.typelem <> 0 AND bt.typlen = -1 THEN 'ARRAY'
+			                WHEN nbt.nspname = 'pg_catalog' THEN pg_catalog.format_type(t.typbasetype, NULL)
+			                ELSE 'USER-DEFINED' END
+			            ELSE
+			              CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
+			                WHEN nt.nspname = 'pg_catalog' THEN pg_catalog.format_type(a.atttypid, NULL)
+			                ELSE 'USER-DEFINED' END
+			            END AS data_type,
+			            co.collname::pg_catalog.text AS collation_name,
+			            CASE WHEN t.typtype = 'd' THEN nt.nspname::pg_catalog.text END AS domain_schema,
+			            CASE WHEN t.typtype = 'd' THEN t.typname::pg_catalog.text END AS domain_name,
+			            COALESCE(nbt.nspname, nt.nspname)::pg_catalog.text AS udt_schema,
+			            COALESCE(bt.typname, t.typname)::pg_catalog.text AS udt_name,
+			            CASE WHEN a.attidentity IN ('a', 'd') THEN 'YES' ELSE 'NO' END AS is_identity,
+			            CASE a.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' END
+			              AS identity_generation,
+			            pg_catalog.has_column_privilege(table_relation.oid, a.attnum, 'SELECT') AS selectable
+			          FROM pg_catalog.pg_attribute a
+			          JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+			          JOIN pg_catalog.pg_namespace nt ON nt.oid = t.typnamespace
+			          LEFT JOIN (pg_catalog.pg_type bt
+			            JOIN pg_catalog.pg_namespace nbt ON nbt.oid = bt.typnamespace)
+			            ON t.typtype = 'd' AND t.typbasetype = bt.oid
+			          LEFT JOIN (pg_catalog.pg_collation co
+			            JOIN pg_catalog.pg_namespace nco ON nco.oid = co.collnamespace)
+			            ON a.attcollation = co.oid AND (nco.nspname <> 'pg_catalog' OR co.collname <> 'default')
+			          LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+			          WHERE a.attrelid = table_relation.oid AND a.attnum > 0 AND NOT a.attisdropped
+			        ) columns ON true
 			 LEFT JOIN LATERAL (
 			          SELECT owned.oid, CASE WHEN
 			            owned.relpersistence = 'p'
@@ -721,37 +762,30 @@ async function queryAllCatalogs(
 			 WHERE table_namespace.nspname = $1
 			   AND table_relation.relkind IN ('r', 'p', 'v', 'f')
 			   AND NOT pg_catalog.pg_is_other_temp_schema(table_namespace.oid)
-			   AND (
-			     columns.column_name IS NOT NULL
-			     OR (
-			       -- Only tables are admitted without a column descriptor.
-			       table_relation.relkind IN ('r', 'p')
-			       AND (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
-			        OR pg_catalog.has_table_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
-			       -- A relation may have user columns hidden by the column view.
-			       AND NOT EXISTS (
-			         SELECT 1 FROM pg_catalog.pg_attribute attribute
-			         WHERE attribute.attrelid = table_relation.oid
-			           AND attribute.attnum > 0
-			           AND NOT attribute.attisdropped
-			       )
-			     )
-			   )
+			   -- A relation the role may use at all, with every column it has.
+			   AND (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
+			     OR pg_catalog.has_table_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+			     OR pg_catalog.has_any_column_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
+			   -- Only tables are admitted without a column.
+			   AND (columns.column_name IS NOT NULL OR table_relation.relkind IN ('r', 'p'))
 			 ORDER BY table_relation.relname, columns.ordinal_position`,
 				[schema],
 			),
 		() =>
-			// 2. Primary keys. A foreign key on another table can reuse a primary key's name.
+			// 2. Primary keys, in key order. The catalogue, not information_schema, which
+			// hides a key, or some of its columns, from a role with partial privileges.
 			pool.query<RawPrimaryKey>(
-				`SELECT tc.table_name, kcu.column_name, tc.constraint_name
-			 FROM information_schema.table_constraints tc
-			 JOIN information_schema.key_column_usage kcu
-			   ON tc.constraint_name = kcu.constraint_name
-			   AND tc.table_schema = kcu.table_schema
-			   AND tc.table_name = kcu.table_name
-			 WHERE tc.constraint_type = 'PRIMARY KEY'
-			   AND tc.table_schema = $1
-			 ORDER BY tc.table_name, kcu.ordinal_position`,
+				`SELECT relation.relname AS table_name, attribute.attname AS column_name,
+			        pk.conname AS constraint_name
+			 FROM pg_catalog.pg_constraint pk
+			 JOIN pg_catalog.pg_class relation ON relation.oid = pk.conrelid
+			 JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+			 CROSS JOIN LATERAL pg_catalog.unnest(pk.conkey) WITH ORDINALITY AS member(attnum, ord)
+			 JOIN pg_catalog.pg_attribute attribute
+			   ON attribute.attrelid = pk.conrelid AND attribute.attnum = member.attnum
+			 WHERE pk.contype = 'p'
+			   AND namespace.nspname = $1
+			 ORDER BY relation.relname, member.ord`,
 				[schema],
 			),
 		() =>
@@ -2357,6 +2391,17 @@ async function readIntrospectionCatalog(
 			warnings,
 		});
 		tables.set(tableName, table);
+		const unselectable = raw.columns.flatMap((column) =>
+			column.table_name === tableName &&
+			column.column_name !== null &&
+			column.selectable === false
+				? [`"${escapeDiagnosticText(column.column_name)}"`]
+				: [],
+		);
+		if (unselectable.length > 0)
+			warnings.push(
+				`Table "${escapeDiagnosticText(tableName)}" has columns this role cannot select: ${unselectable.join(', ')}`,
+			);
 	}
 
 	for (const unique of raw.compositeUniques) {
