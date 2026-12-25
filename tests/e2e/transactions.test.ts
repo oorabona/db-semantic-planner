@@ -5,6 +5,7 @@
  */
 
 import {
+	connectionParameters,
 	createPgAdapter,
 	PgAdapter,
 	PgTransactionAbortedError,
@@ -975,6 +976,129 @@ describe('Transactions', () => {
 					'8MB',
 				]),
 			});
+		});
+	});
+
+	describe('connectionParameters', () => {
+		const open = async <T>(
+			options: string,
+			read: (pool: pg.Pool) => Promise<T>,
+		) => {
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				max: 1,
+				options,
+			});
+			try {
+				return await read(pool);
+			} finally {
+				await pool.end();
+			}
+		};
+		const show = async (on: pg.Pool | pg.PoolClient, name: string) =>
+			(
+				await on.query<{ v: string }>(
+					'SELECT pg_catalog.current_setting($1, true) AS v',
+					[name],
+				)
+			).rows[0]?.v;
+
+		it.each([
+			'a b',
+			'a\\b',
+			'x -c work_mem=77MB',
+			' \t\n\v\f\r ',
+			`'"`,
+			'é\u00a0\u2003',
+			'a=b',
+			'',
+			'\\',
+		])(
+			'gives the value %j back as it is, and sets nothing else',
+			async (value) => {
+				await open(
+					connectionParameters({ work_mem: '5MB', 'demo.tenant': value }),
+					async (pool) => {
+						expect(await show(pool, 'demo.tenant')).toBe(value);
+						expect(await show(pool, 'work_mem')).toBe('5MB');
+					},
+				);
+			},
+		);
+
+		it('accepts numbers, booleans, and the limits that end a session', async () => {
+			await open(
+				connectionParameters({
+					enable_seqscan: false,
+					random_page_cost: 1.1,
+					idle_in_transaction_session_timeout: 5000,
+				}),
+				async (pool) => {
+					expect(await show(pool, 'enable_seqscan')).toBe('off');
+					expect(await show(pool, 'random_page_cost')).toBe('1.1');
+					expect(await show(pool, 'idle_in_transaction_session_timeout')).toBe(
+						'5s',
+					);
+				},
+			);
+			expect(connectionParameters({})).toBe('');
+		});
+
+		it('comes back after a transaction that replaced it', async () => {
+			await open(connectionParameters({ work_mem: '5MB' }), async (pool) => {
+				await createOrm({
+					schema: blogSchema,
+					adapter: createPgAdapter(pool),
+				}).transaction(async (tx) => {
+					await setTransactionParameters(tx, { work_mem: '6MB' });
+					expect(await tx.sql('SHOW work_mem').all()).toEqual([
+						{ work_mem: '6MB' },
+					]);
+				});
+				expect(await show(pool, 'work_mem')).toBe('5MB');
+			});
+		});
+
+		it('leaves an unknown name to PostgreSQL', async () => {
+			await expect(
+				open(connectionParameters({ enable_seqscn: 'off' }), (pool) =>
+					pool.query('SELECT 1'),
+				),
+			).rejects.toMatchObject({ code: '42704' });
+		});
+
+		it.each([
+			[
+				{ Client_Encoding: 'LATIN1' },
+				'connectionParameters() cannot change "Client_Encoding": the driver always writes UTF-8.',
+			],
+			[
+				{ 'demo.x': null },
+				'connectionParameters() needs a string, number or boolean for "demo.x".',
+			],
+			[
+				{ 'demo.x=y': 'z' },
+				'connectionParameters() cannot set "demo.x=y": PostgreSQL has no parameter name with "=" or "-".',
+			],
+			[
+				{ 'client-encoding': 'LATIN1' },
+				'connectionParameters() cannot set "client-encoding": PostgreSQL has no parameter name with "=" or "-".',
+			],
+			[
+				{ 'demo.x': 'a\0work_mem\x0077MB' },
+				'connectionParameters() cannot set "demo.x": PostgreSQL text has no NUL character.',
+			],
+			[
+				{ 'demo.\0x': 'a' },
+				'connectionParameters() cannot set "demo.\\u0000x": PostgreSQL text has no NUL character.',
+			],
+		])('refuses %j', (refused, message) => {
+			expect(() =>
+				connectionParameters({
+					work_mem: '5MB',
+					...(refused as unknown as Record<string, string>),
+				}),
+			).toThrow(new PgTransactionOptionsError(message));
 		});
 	});
 });

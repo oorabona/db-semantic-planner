@@ -142,7 +142,49 @@ if (attempts !== 2 || !(await isSaved())) {
 
 A client you lent to dbsp stays yours: listen to its `error` event, because Node ends the process when nobody does. For the idle connections of your pool, use `pool.on('error', handler)`.
 
-## PostgreSQL settings for one transaction
+## PostgreSQL settings
+
+PostgreSQL has settings, which it calls parameters, such as `work_mem`, `role`, or a name of your own such as `app.tenant`. `@dbsp/adapter-pgsql` sets them for two scopes, from the same names and values:
+
+| The value | Use | It holds |
+|---|---|---|
+| is the same for the whole program | `connectionParameters()`, in the `options` of your pool | on every connection of the pool |
+| depends on the user or the request | `setTransactionParameters()`, in `orm.transaction()` | until the transaction ends |
+
+A transaction can replace a value of the connection. The value of the connection comes back after it.
+
+### For every connection of a pool
+
+`connectionParameters()` writes the `options` text of a `pg` pool or client. The pool stays yours: dbsp sets nothing itself.
+
+```typescript
+// doctest: real-db-only — requires a live PostgreSQL connection
+import { connectionParameters } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
+
+const reportPool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  options: connectionParameters({ work_mem: '64MB', 'app.region': 'north west' }),
+});
+const { rows } = await reportPool.query("SELECT current_setting('app.region') AS region");
+expect(rows).toEqual([{ region: 'north west' }]);
+await reportPool.end();
+```
+
+Do not write a value into that text by hand. A space ends the value, a backslash disappears, and text that comes from outside can set another parameter, such as the role. The function escapes the values. It throws `PgTransactionOptionsError` for:
+
+- a value that is not a string, a number or a boolean;
+- `client_encoding`, because the driver always writes UTF-8;
+- a name with `=` or `-`, which PostgreSQL would read as another name;
+- a NUL character, which PostgreSQL text cannot hold.
+
+PostgreSQL checks the names and the values when a connection opens, so a wrong one makes the first query fail. It accepts any name with a dot, such as `app.region`, until an extension claims its prefix. `transaction_timeout` and `idle_in_transaction_session_timeout` are accepted here. When one of them expires, PostgreSQL ends the session: see the options of `orm.transaction()` for a limit that dbsp reports with its own errors. If the connection string has an `options` of its own, `pg` uses that one and ignores the option of the pool.
+
+::: warning With PgBouncer
+PgBouncer reads `options` from version 1.20. It refuses the connection when `options` has a parameter that it does not track, such as `work_mem` or `role`, unless its configuration names the parameter. With `track_extra_parameters`, PgBouncer applies the value. With `ignore_startup_parameters`, it accepts the connection and drops the value without an error. See the [PgBouncer configuration](https://www.pgbouncer.org/config.html).
+:::
+
+### For one transaction
 
 `setTransactionParameters()` from `@dbsp/adapter-pgsql` sets PostgreSQL parameters for the current transaction only. The values last as long as with `SET LOCAL`. Give it the `tx` of the callback:
 
@@ -203,12 +245,12 @@ A pool can set `plan_cache_mode` to `force_custom_plan`, for example so that eve
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
 import { createOrm } from '@dbsp/core';
-import { createPgAdapter, setTransactionParameters } from '@dbsp/adapter-pgsql';
+import { connectionParameters, createPgAdapter, setTransactionParameters } from '@dbsp/adapter-pgsql';
 import { Pool } from 'pg';
 
 const bulkPool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  options: '-c plan_cache_mode=force_custom_plan',
+  options: connectionParameters({ plan_cache_mode: 'force_custom_plan' }),
 });
 const bulkOrm = createOrm({ schema: db, adapter: createPgAdapter(bulkPool) });
 
