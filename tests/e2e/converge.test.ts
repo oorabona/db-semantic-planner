@@ -21219,7 +21219,7 @@ describe('PostgreSQL schema migration', () => {
 
 		describe('sends the same number of queries for 2 and for 12 tables', () => {
 			/** What the guide promises. */
-			const MOST = 85;
+			const MOST = 70;
 
 			async function count(
 				database: pg.Pool,
@@ -21336,6 +21336,57 @@ describe('PostgreSQL schema migration', () => {
 				}
 			});
 		});
+
+		/** The awaited statements that fail while `work` runs, with their code. */
+		async function failedDuring(work: (own: pg.Pool) => Promise<void>) {
+			const own = new pg.Pool({ connectionString: removalUrl, max: 1 });
+			const failed: unknown[] = [];
+			own.on('connect', (client) => {
+				const query = client.query.bind(client) as (
+					...args: unknown[]
+				) => Promise<unknown>;
+				client.query = ((...args: unknown[]) =>
+					query(...args).catch((error: unknown) => {
+						failed.push([args[0], (error as { code?: unknown }).code]);
+						throw error;
+					})) as typeof client.query;
+			});
+			try {
+				await work(own);
+			} finally {
+				await own.end();
+			}
+			return failed;
+		}
+
+		it('sends no savepoint outside a transaction when nothing drifts (#2054)', () =>
+			inSchema(removalPool, async (target) => {
+				const plain = program(target, orders(2, { list: true }));
+				const declared = {
+					...plain,
+					steps: [
+						{
+							kind: 'assert' as const,
+							id: 'amounts',
+							digest: 'v1',
+							phase: 'after-generated-ddl' as const,
+							owns: {
+								checks: [{ table: 'orders_0', name: 'orders_0_amount_check' }],
+							},
+							inspect: async () => 'healthy' as const,
+							apply: async () => undefined,
+						},
+					],
+				};
+				await migratePg(removalPool, plain, { initialize: 'pristine' });
+				const failed = await failedDuring(async (own) => {
+					for (const mode of ['check', 'apply'] as const)
+						await expect(
+							migratePg(own, declared, { mode }),
+						).resolves.toMatchObject({ kind: 'no-drift' });
+				});
+				expect(failed).toEqual([]);
+			}));
 
 		/** Two applied tables and sequences; `work` then changes what is live. */
 		const applied = <T>(work: (target: string) => Promise<T>) =>

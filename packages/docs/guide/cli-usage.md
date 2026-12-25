@@ -49,6 +49,25 @@ and one of a table another declared table has a foreign key to, since
 `DROP TABLE` would break it. `apply` does not create comments, row-level
 security or policies on any table.
 
+A table declared with `readdress: { from: { name: 'employees' }, to: { name: 'staff' } }`
+under its new name `staff` is renamed by no-argument `apply`, with its rows. The run
+holds nothing else: `apply` refuses, before it changes anything, a run that also changes
+another object, a directive whose source is still declared, a second re-address
+(rename two tables with one `apply` each; a directive whose target is present and source
+absent, as after a completed move, is named, to be removed or applied alone first), a target that is not the table the directive is declared on, and a move to
+another database. A re-address handles the address only. The declared columns are
+checked against the table (names, order, types, nullability, defaults, identity, and
+collation where the declaration names one) and a difference is refused; other differences of the table are not compared: the
+result says so in one line, in the text and as `notice` in the JSON. Remove the
+directive and run `apply` again to compare them. The table keeps the names of its
+indexes and constraints. For a foreign key's index created with the table, which dbsp
+does not record on its own, that next `apply` creates `idx_staff_area`, then stops
+before removing `idx_employees_area` and does not remove it: drop the old index
+yourself once the new one exists. An index dbsp manages on its own, recorded in the current format (one `migratePg`
+re-recorded after a `REINDEX INDEX CONCURRENTLY`, for instance), moves with the table and
+stays recorded under its name; a managed index recorded in an older format stops the move
+before it starts (#1215).
+
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a
 reviewed manual migration for it, then plan again. A change of its match type,
@@ -206,6 +225,13 @@ In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant,
 `2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
+
+The reports write a number inside a JSON value or a `numeric[]` with the digits that PostgreSQL sent,
+also when JavaScript cannot hold it, unless the value is nested thousands of levels deep.
+In `db.value.equals` and the `rows` of `--format json`, such a number can be rounded, or `null` in
+`rows` when it is too large. The rest of such a value can change in a report: `NaN`
+can be `null`, a key written twice can have one value, and an array can lose its bounds. Cast the
+column to text to get exactly what PostgreSQL holds.
 
 When columns of a result have the same name, the CSV and table reports write each of them, in the
 order of the query, if the result has rows. The JSON report and the assertions `db.value.equals` and
