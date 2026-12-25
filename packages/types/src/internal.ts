@@ -552,6 +552,7 @@ export type {
 	CompileOnlyAdapter,
 	ConnectionAvailability,
 	IntrospectionOptions,
+	SchemaTranslationAnswers,
 } from './adapter.js';
 export {
 	type DeclaredRelationPathHop,

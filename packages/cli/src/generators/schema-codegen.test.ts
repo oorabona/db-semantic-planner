@@ -1102,7 +1102,7 @@ describe('generateSchemaFileWithDiagnostics', () => {
 
 			expect(warnings).toEqual([
 				'Expression index "by_double" on table "accounts" cannot be represented in the schema. It may be reported as destructive drift; list it in externalIndexes to keep it.',
-				'UNIQUE constraint "employees_area_code_key" on table "employees" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". Rename it in the database and export again to keep it.',
+				'UNIQUE constraint "employees_area_code_key" on table "employees" is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column "area_code". A comparison with this schema can propose to drop the constraint. The DDL of this schema does not create it, and fails when a foreign key needs it. Rename it in the database and export again to keep it.',
 				'Expression index "by_sum" on table "employees" cannot be represented in the schema. It may be reported as destructive drift; list it in externalIndexes to keep it.',
 				'dbCasing "snake_case" does not give back these names, so a query cannot read them: column "Area" of table "employees" becomes "area". Export with --db-casing preserve to use them, or leave a table out with --exclude.',
 			]);
