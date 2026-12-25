@@ -5826,7 +5826,9 @@ void dbSchema.tables.parents.child;
 				CREATE TABLE $S.ordinary (ref integer CONSTRAINT o_id PRIMARY KEY, code integer CONSTRAINT o_code UNIQUE);
 				CREATE TABLE $S.lost (ref integer CONSTRAINT l_id PRIMARY KEY, code integer, gone integer, CONSTRAINT l_code UNIQUE (code) INCLUDE (gone));
 				CREATE TABLE $S.keyless (ref integer, gone integer, CONSTRAINT kl_id PRIMARY KEY (ref) INCLUDE (gone));
-				CREATE TABLE $S.rooms (room int4range, held daterange, CONSTRAINT t_id PRIMARY KEY (room, held WITHOUT OVERLAPS))`);
+				CREATE TABLE $S.rooms (room int4range, held daterange, CONSTRAINT t_id PRIMARY KEY (room, held WITHOUT OVERLAPS));
+				CREATE TABLE $S.two (ref integer CONSTRAINT w_id PRIMARY KEY, code integer, "select" integer, gone integer, more integer, CONSTRAINT w_code UNIQUE (code) INCLUDE ("select") DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE $S.several (ref integer, kept integer, gone integer, more integer, CONSTRAINT s_id PRIMARY KEY (ref) INCLUDE (gone, kept, more))`);
 			const pool = await getTestPool();
 			const adapter = createPgAdapter(pool, { schemaName: source });
 			const nullable = { type: 'integer', nullable: true } as const;
@@ -5848,6 +5850,8 @@ void dbSchema.tables.parents.child;
 					room: { type: 'string', dbType: 'int4range' },
 					held: { type: 'string', dbType: 'daterange' },
 				},
+				two: { ref: 'integer', code: nullable, select: nullable },
+				several: { ref: 'integer', kept: nullable },
 			}).model;
 			const keys = async () =>
 				(
@@ -5869,7 +5873,12 @@ void dbSchema.tables.parents.child;
 				'-- WARNING: Cannot reverse alter_column_unique "lost"."l_code" -- this migration also removes "gone"',
 				'-- WARNING: Cannot reverse drop_column "keyless"."gone" -- column data was lost',
 				'-- WARNING: Cannot reverse drop_column "lost"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "several"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "several"."more" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "two"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "two"."more" -- column data was lost',
 				'-- WARNING: Cannot reverse drop_primary_key "keyless"."kl_id" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_primary_key "several"."s_id" -- this migration also removes "gone", "more"',
 			]);
 			for (const statement of generateMigrationSQL(diff, options))
 				await pool.query(statement);
@@ -5879,7 +5888,7 @@ void dbSchema.tables.parents.child;
 			]);
 			for (const statement of down) await pool.query(statement);
 			expect(await keys()).toEqual(
-				before.filter((key) => !/^(l_code|kl_id) /.test(key)),
+				before.filter((key) => !/^(l_code|kl_id|s_id) /.test(key)),
 			);
 			expect(before).toEqual([
 				'k_id PRIMARY KEY (ref, area) INCLUDE (extra) DEFERRABLE INITIALLY DEFERRED',
@@ -5890,7 +5899,45 @@ void dbSchema.tables.parents.child;
 				'o_code UNIQUE (code)',
 				'o_id PRIMARY KEY (ref)',
 				'r_id PRIMARY KEY (ref) DEFERRABLE',
+				's_id PRIMARY KEY (ref) INCLUDE (gone, kept, more)',
 				't_id PRIMARY KEY (room, held WITHOUT OVERLAPS)',
+				'w_code UNIQUE (code) INCLUDE ("select") DEFERRABLE INITIALLY DEFERRED',
+				'w_id PRIMARY KEY (ref)',
+			]);
+		});
+
+		it('does not give a partition back a key on a column that its parent lost (#2171)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.parent (ref integer, gone integer, CONSTRAINT p_id PRIMARY KEY (ref) INCLUDE (gone)) PARTITION BY RANGE (ref);
+				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10)`);
+			const adapter = createPgAdapter(await getTestPool(), {
+				schemaName: source,
+			});
+			const live = await adapter.introspect({ schema: source });
+			const tables = new Map(
+				[...live.tables].map(([name, { primaryKey: _key, ...table }]) => [
+					name,
+					{
+						...table,
+						columns: table.columns.filter((column) => column.name !== 'gone'),
+					},
+				]),
+			);
+			const diff = await comparePgDatabaseSchema(
+				adapter,
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: new ModelIRImpl(tables, new Map()),
+					schema: source,
+				}),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			expect(
+				generateDownSQL(diff, { includeDestructive: true }).sort(),
+			).toEqual([
+				'-- WARNING: Cannot reverse drop_column "parent"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_primary_key "parent"."p_id" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_primary_key "part"."part_pkey" -- this migration also removes "gone"',
 			]);
 		});
 

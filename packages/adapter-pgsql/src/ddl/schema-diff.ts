@@ -947,6 +947,7 @@ export function compareSchemata(
 			annotateKeyOptionRemovals(
 				annotateUniqueConstraintRemovals(classifiedChanges),
 				liveKeyOptions,
+				changes,
 			),
 			db,
 			options?.schema,
@@ -1258,15 +1259,17 @@ function annotateUniqueConstraintRemovals(
 function annotateKeyOptionRemovals(
 	changes: readonly SchemaChange[],
 	liveKeyOptions: ReadonlyMap<string, readonly PgObservedKeyOptions[]>,
+	/** Before a partition leaves the removal of a column to its parent. */
+	perTable: readonly SchemaChange[],
 ): readonly SchemaChange[] {
 	if (liveKeyOptions.size === 0) return changes;
-	const isDropped = (table: string, column: string) =>
-		changes.some(
-			(change) =>
-				change.kind === 'drop_column' &&
-				change.table === table &&
-				change.column === column,
-		);
+	const columnKey = (table: string, column?: string) =>
+		JSON.stringify([table, column]);
+	const dropped = new Set(
+		perTable
+			.filter(({ kind }) => kind === 'drop_column')
+			.map(({ table, column }) => columnKey(table, column)),
+	);
 	return changes.map((change) => {
 		const removesUnique =
 			change.kind === 'alter_column_unique' && change.meta?.unique === false;
@@ -1280,7 +1283,7 @@ function annotateKeyOptionRemovals(
 			);
 		if (keyOptions === undefined) return change;
 		const lost = keyOptions.include.filter((column) =>
-			isDropped(change.table, column),
+			dropped.has(columnKey(change.table, column)),
 		);
 		return {
 			...change,

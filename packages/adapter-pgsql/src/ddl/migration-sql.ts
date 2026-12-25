@@ -1357,7 +1357,10 @@ function upAlterColumnDefault(
 	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def, schemaName)};`;
 }
 
-/** The definition of a key, with the options that a removed one had in the database. */
+/**
+ * The definition of a key, with the NULLS NOT DISTINCT, WITHOUT OVERLAPS, INCLUDE and
+ * DEFERRABLE that a removed one had in the database.
+ */
 function keyClause(
 	kind: 'PRIMARY KEY' | 'UNIQUE',
 	columns: readonly string[],
@@ -1374,7 +1377,13 @@ function keyClause(
 		? ` INCLUDE (${(live?.include ?? []).map(quoteCatalogIdentifier).join(', ')})`
 		: '';
 	// What is left is the deferrability, which PostgreSQL reads last.
-	const rest = [...options].map((option) => ` ${option}`).join('');
+	const rest = [...options]
+		.map((option) => {
+			if (!/^DEFERRABLE( INITIALLY DEFERRED)?$/.test(option))
+				throw new Error(`Unknown option of a removed key: ${option}`);
+			return ` ${option}`;
+		})
+		.join('');
 	return `${kind}${nulls} (${columns.map((column) => quoteIdent(column, 'alias')).join(', ')}${overlaps})${include}${rest}`;
 }
 

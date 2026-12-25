@@ -351,8 +351,11 @@ DOWN does not restore everything:
   changes the type of such a column explicitly (#1817).
 - A policy that reads a removed column cannot be created again, because DOWN does
   not restore the column.
-- A primary key or a UNIQUE constraint whose `INCLUDE` lists a removed column cannot be
-  created again either. DOWN gives a `-- WARNING: Cannot reverse …` line in its place.
+- When a migration removes a primary key or a UNIQUE constraint, and also a column that
+  its `INCLUDE` lists, the key cannot be created again either. DOWN gives a
+  `-- WARNING: Cannot reverse …` line in its place.
+- A primary key or a UNIQUE constraint on one column comes back without its storage
+  parameters, such as `fillfactor`, and without its tablespace.
 - DOWN refuses to remove a table that has partitions the same DOWN does not remove,
   or that is itself a partition of a table that stays.
 
