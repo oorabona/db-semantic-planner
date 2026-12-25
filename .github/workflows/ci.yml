@@ -137,7 +137,7 @@ jobs:
   # passed.
   e2e:
     needs: [test, e2e-shard]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Require every job this one needs to have passed
@@ -258,7 +258,7 @@ jobs:
 
   compile-cache-verification:
     needs: [compile-cache-unit, compile-cache-e2e]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Require every job this one needs to have passed
