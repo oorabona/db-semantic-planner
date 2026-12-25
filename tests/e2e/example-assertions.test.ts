@@ -297,6 +297,39 @@ describe('Database execution assertions in a connected batch', () => {
 		).toEqual([{ id: 10 }]);
 	});
 
+	it('read the last of the columns that have the same name (#2055)', async () => {
+		const value = (expected: number) =>
+			`db.value.equals: {"row": 0, "column": "id", "value": ${expected}}`;
+		const { assertions } = await submit([
+			['!SELECT 1 AS id, 2 AS id', `${value(2)}\n${value(1)}`],
+			['!SELECT 1 AS id, 2 AS id', 'db.output:\n| id |\n| 2 |'],
+			['!SELECT 1 AS id, 2 AS id', 'db.output:\n| id |\n| 1 |'],
+		]);
+		expect(assertions.map(({ type, passed }) => [type, passed])).toEqual([
+			['db.value.equals', true],
+			['db.value.equals', false],
+			['db.output', true],
+			['db.output', false],
+		]);
+	});
+
+	it('read the numbers of JavaScript inside a value (#2075)', async () => {
+		const { results, assertions } = await submit([
+			[
+				`!SELECT '{"n":9007199254740993}'::json AS note, ARRAY[9007199254740993, 1.50] AS amounts`,
+				[
+					'db.value.equals: {"row": 0, "column": "note", "value": {"n": 9007199254740992}}',
+					'db.value.equals: {"row": 0, "column": "amounts", "value": [9007199254740992, 1.5]}',
+				].join('\n'),
+			],
+		]);
+		expect(assertions.map(({ passed }) => passed)).toEqual([true, true]);
+		expect(JSON.stringify(results[0]?.rows)).toBe(
+			'[{"note":{"n":9007199254740992},"amounts":[9007199254740992,1.5]}]',
+		);
+		expect(results[0]?.output).toContain('"n": 9007199254740993');
+	});
+
 	it.each(['text', 'json'])(
 		'prints the full %s failure report to a pipe before exiting (#1405)',
 		(format) => {

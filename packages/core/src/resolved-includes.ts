@@ -1163,6 +1163,21 @@ export function resolveReportIncludes(
 		}
 		const node = value as Record<string, unknown>;
 		if (node.kind === 'literal' || node.kind === 'param') return;
+		if (node.kind === 'relationColumn') {
+			// Over a binding, the column is a scan of its own that takes no filter.
+			const trusted = getTrustedNqlRelationFilterFields(node);
+			for (const table of trusted && rootRange.source === 'local'
+				? [
+						...(trusted.through ? [trusted.through] : []),
+						...trusted.hops.map(({ target }) => target),
+						trusted.targetTable,
+					]
+				: [])
+				if (getDefaultFilter(options.defaultFilters, table))
+					throw new Error(
+						`Default filter for table '${table}' is not supported at expression.relationColumn.`,
+					);
+		}
 		if (node.kind === 'pseudoColumn') {
 			if (getDefaultFilter(options.defaultFilters, rootRange.table))
 				throw new Error(

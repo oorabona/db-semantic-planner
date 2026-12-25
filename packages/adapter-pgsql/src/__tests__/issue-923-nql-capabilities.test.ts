@@ -164,7 +164,7 @@ it('run discards program read rows without parsing JSON', async () => {
 });
 
 function hintedModel(
-	strategy: 'join' | 'lateral' | 'json_agg' | 'cte',
+	strategy: 'auto' | 'join' | 'lateral' | 'json_agg' | 'cte',
 	base = db.model,
 ) {
 	const hints = {
@@ -211,6 +211,118 @@ for (const text of [
 		});
 		expect(() => orm.nql`${nqlRaw(text)}`.dump()).toThrow(cteRefusal('author'));
 	});
+const ada = { id: 2, name: 'Ada', fileId: 7 };
+const boundReads = [
+	{
+		path: 'author.file.*',
+		nested: 1,
+		sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'fileId', __t__.\"fileId\") || jsonb_build_object('file', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'path', __t1__.path) ORDER BY __t1__.id ASC NULLS LAST) FROM files AS __t1__ WHERE __t1__.id = __t__.\"fileId\"), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+		sent: { file: [{ id: 7, path: 'ada.png' }] },
+		read: { file: { id: 7, path: 'ada.png' } },
+	},
+	{
+		path: 'author.posts.*',
+		nested: 1,
+		sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'fileId', __t__.\"fileId\") || jsonb_build_object('posts', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'authorId', __t1__.\"authorId\", 'title', __t1__.title) ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+		sent: {
+			posts: [
+				{ id: 10, authorId: 2, title: 'Notes' },
+				{ id: 11, authorId: 2, title: 'Sketch' },
+			],
+		},
+		read: {
+			posts: [
+				{ id: 10, authorId: 2, title: 'Notes' },
+				{ id: 11, authorId: 2, title: 'Sketch' },
+			],
+		},
+	},
+	{
+		path: 'author.posts.author.*',
+		nested: 2,
+		sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'fileId', __t__.\"fileId\") || jsonb_build_object('posts', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'authorId', __t1__.\"authorId\", 'title', __t1__.title) || jsonb_build_object('author', COALESCE((SELECT json_agg(jsonb_build_object('id', __t2__.id, 'name', __t2__.name, 'fileId', __t2__.\"fileId\") ORDER BY __t2__.id ASC NULLS LAST) FROM users AS __t2__ WHERE __t2__.id = __t1__.\"authorId\"), '[]'::json)) ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+		sent: {
+			posts: [
+				{
+					id: 10,
+					authorId: 2,
+					title: 'Notes',
+					author: [{ id: 2, name: 'Ada', fileId: 7 }],
+				},
+			],
+		},
+		read: {
+			posts: [
+				{
+					id: 10,
+					authorId: 2,
+					title: 'Notes',
+					author: { id: 2, name: 'Ada', fileId: 7 },
+				},
+			],
+		},
+	},
+	{
+		path: 'author.file.*, author.posts.*',
+		nested: 2,
+		sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'fileId', __t__.\"fileId\") || jsonb_build_object('file', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'path', __t1__.path) ORDER BY __t1__.id ASC NULLS LAST) FROM files AS __t1__ WHERE __t1__.id = __t__.\"fileId\"), '[]'::json), 'posts', COALESCE((SELECT json_agg(jsonb_build_object('id', __t1__.id, 'authorId', __t1__.\"authorId\", 'title', __t1__.title) ORDER BY __t1__.id ASC NULLS LAST) FROM posts AS __t1__ WHERE __t1__.\"authorId\" = __t__.id), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+		sent: {
+			file: [{ id: 7, path: 'ada.png' }],
+			posts: [{ id: 10, authorId: 2, title: 'Notes' }],
+		},
+		read: {
+			file: { id: 7, path: 'ada.png' },
+			posts: [{ id: 10, authorId: 2, title: 'Notes' }],
+		},
+	},
+];
+for (const strategy of [
+	'auto',
+	'join',
+	'lateral',
+	'json_agg',
+	'cte',
+] as const) {
+	it.each(boundReads)(
+		`nests $path after a binding with json_agg, whatever the hint: ${strategy}`,
+		async ({ path, nested, sql, sent, read }) => {
+			const model = hintedModel(strategy);
+			const pool = {
+				query: vi.fn().mockResolvedValue({
+					rows: [
+						{
+							id: 10,
+							authorId: 2,
+							author_json: JSON.stringify([{ ...ada, ...sent }]),
+						},
+					],
+				}),
+			} as unknown as Pool;
+			const query = createOrm({
+				model,
+				adapter: createPgAdapter(pool, { model }),
+			})
+				.nql`${nqlRaw(`posts | select id, authorId | bind p\np | select *, ${path}`)}`;
+			expect(query.dump().sql).toBe(sql);
+			expect(
+				query
+					.plan()
+					.decisions.filter(({ type }) => type === 'include-strategy')
+					.map(({ choice, alternatives }) => [choice, alternatives]),
+			).toEqual(Array.from({ length: nested + 1 }, () => ['json_agg', []]));
+			expect(await query.all()).toEqual([
+				{ id: 10, authorId: 2, author: { ...ada, ...read } },
+			]);
+			expect(
+				vi
+					.mocked(pool.query)
+					.mock.calls.map(([text]) =>
+						driverQueryText(text as unknown as string),
+					),
+			).toEqual([sql]);
+		},
+	);
+}
 const refusal =
 	"Set operations with nested relation output are not supported; use | flat in every branch. A relation with includeStrategy hint 'json_agg' or 'cte' cannot be flattened; change that hint or select from the joined table.";
 for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {

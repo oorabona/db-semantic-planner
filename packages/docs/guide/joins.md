@@ -499,6 +499,11 @@ returns `category.title`, `eligible.category.title` reads that column. The quali
 3. the alias chosen for an include;
 4. the one range that reads the table or the CTE of that name.
 
+A name written directly in `.orderBy()`, `.groupBy()` or `.distinctOn()` is refused when only step 4 finds it: a table or
+a CTE joined under an alias is read there by that alias. In `.orderBy()`, an output that `.as()` gives that name comes
+before the four steps. An `exprRef()` in `.orderBy()` keeps step 4. A typed ref through a relation, such as
+`orm.tables.posts.author.name`, is the name `author.name` in these three calls and follows the same steps.
+
 It is refused when several ranges match at the same step (`Qualifier 'accounts' is ambiguous between 'a', 'b'.`) and when
 none does (`Qualifier 'tags' is not visible in this query. The query reads 'a', 'employees'.`). Write one of the names
 that the message lists. When several includes join a relation of the same name, its bare name is refused and the message
@@ -509,7 +514,7 @@ In a `CASE` condition, write that path in `exprRef()`: `eq(exprRef('manager.ment
 such a row exists, as in `WHERE`, so `not()` is true for a manager without a mentor. In the `where` of an include, both
 forms read the joined row ([Names in an include `where`](./includes.md#names-in-an-include-where)).
 
-**Without a qualifier**, a name reads the root, or in `.orderBy()` the output of that name. When the root does not have
+**Without a qualifier**, a name reads the root, or in `.orderBy()` the output that `.as()` gives that name. When the root does not have
 the column and a join returns it, the message gives the qualified name:
 `Table 'employees' has no column 'score'. The query reads it as 'a.score'.` Write that name
 in the call of the position:
@@ -518,7 +523,7 @@ in the call of the position:
 |----------|------|
 | `.columns()` | `exprRef('a.score').as('score')` (a plain string names a column of the root) |
 | operator, function argument, `cast()`, `CASE` result | `exprRef('a.score')` |
-| `.orderBy()` | `exprRef('a.score')`; the string `'a.score'` sorts by the output of that name when there is one |
+| `.orderBy()` | `exprRef('a.score')`; the string `'a.score'` sorts by the output that `.as()` gives that name when there is one |
 | `.groupBy()`, `.distinctOn()`, `partitionBy()`, window `orderBy()`, `aggOrderBy()`, `.max()` and the other aggregates | `'a.score'` |
 | `WHERE`, `HAVING`, `FILTER` and `CASE` conditions, `ON` | `'a.score'` as the field, `exprRef('a.score')` as an operand |
 | a subquery body, for a column of the enclosing query | `outerRef('a.score')` in its conditions; in the expressions of a scalar body, `exprRef('a.score')` |
