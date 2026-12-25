@@ -25,6 +25,8 @@ export interface PgObservedKeyOptions {
 	/** The column of the UNIQUE constraint; absent for the primary key. */
 	readonly column?: string;
 	readonly options: string;
+	/** The columns of `INCLUDE`, which `options` only names. */
+	readonly include: readonly string[];
 }
 
 /** Catalogue constraints that a snapshot carries beside its tables. */
@@ -133,10 +135,12 @@ export function observedPgConstraints(
 			);
 		}),
 		...(observed.keyOptions && {
-			keyOptions: observed.keyOptions.filter(({ table, column }) => {
+			keyOptions: observed.keyOptions.filter(({ table, column, include }) => {
 				const columns = columnsOf.get(table);
 				return (
-					columns !== undefined && (column === undefined || columns.has(column))
+					columns !== undefined &&
+					(column === undefined || columns.has(column)) &&
+					include.every((name) => columns.has(name))
 				);
 			}),
 		}),
@@ -158,6 +162,7 @@ export function physicalizeObservedPgConstraints(
 						...key,
 						table: map(key.table),
 						...(key.column !== undefined && { column: map(key.column) }),
+						include: Object.freeze(key.include.map(map)),
 					}),
 				),
 			),

@@ -16,6 +16,7 @@ import {
 	PgPhysicalModelInputError,
 	PgPhysicalNameCollisionError,
 } from './index.js';
+import { pgObservedConstraints } from './observed-constraints.js';
 
 function model(tables: readonly TableIR[]): ModelIR {
 	const tableMap = new Map(tables.map((table) => [table.name, table]));
@@ -1320,5 +1321,66 @@ describe('foreign key attributes of a hand-built model', () => {
 				'UNIQUE constraint "k" on table "badges" has the name of another table or index in the generated DDL',
 			);
 		});
+	});
+});
+
+describe('the options of the keys of an introspected model (#2165)', () => {
+	it('follow the names of the tables and columns to their physical names', () => {
+		const table = (names: readonly [string, string, string]): TableIR => ({
+			name: names[0],
+			columns: [
+				{ name: names[1], type: 'integer', nullable: false, unique: true },
+				{ name: names[2], type: 'integer', nullable: false },
+			],
+			foreignKeys: [],
+			indexes: [],
+		});
+		const physical = (source: ModelIR) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'app',
+				dbCasing: 'snake_case',
+				model: source,
+			});
+		const observed = Object.assign(
+			model([table(['orderItems', 'partNo', 'listPrice'])]),
+			{
+				[pgObservedConstraints]: {
+					unique: [],
+					keyOptions: [
+						{
+							table: 'orderItems',
+							name: 'part_key',
+							column: 'partNo',
+							options: 'INCLUDE, DEFERRABLE',
+							include: ['listPrice'],
+						},
+					],
+				},
+			},
+		);
+		expect(
+			compareSchemata(
+				physical(model([table(['orderItems', 'partNo', 'listPrice'])])),
+				physical(observed),
+			).changes,
+		).toEqual([
+			{
+				kind: 'key_option_mismatch',
+				table: 'order_items',
+				destructive: false,
+				details:
+					'The database has INCLUDE ("list_price"), DEFERRABLE on the UNIQUE constraint "part_key" of "order_items", which the schema does not declare',
+				meta: {
+					keyOptions: {
+						table: 'order_items',
+						name: 'part_key',
+						column: 'part_no',
+						options: 'INCLUDE, DEFERRABLE',
+						include: ['list_price'],
+					},
+				},
+			},
+		]);
 	});
 });

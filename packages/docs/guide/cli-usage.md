@@ -107,8 +107,9 @@ When another constraint of the table has the name of a foreign key to add,
 one and none has its name.
 
 A schema cannot declare the options of a primary key, or of a UNIQUE constraint on one column:
-`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT` and `WITHOUT OVERLAPS`. `verify` gives the warning
-`key_option_mismatch` for each key that has some in the database. `plan` and `apply` ignore them and leave the key.
+`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT` and `WITHOUT OVERLAPS`. When the schema declares
+the key and the database has it with some of these options, `verify` gives the warning `key_option_mismatch`.
+`plan` and `apply` ignore this difference.
 
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a

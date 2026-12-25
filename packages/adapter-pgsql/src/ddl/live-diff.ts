@@ -1030,6 +1030,8 @@ async function compareLiveSchema(
 	try {
 		// A live comparison: every live foreign key it examines needs its catalogue facts.
 		const liveForeignKeyFacts = pgLiveForeignKeyFacts(rawDatabaseModel) ?? [];
+		const observedLive = observedPgConstraints(rawDatabaseModel);
+		const observedDesired = observedPgConstraints(desiredModel);
 		diff = compareSchemata(desiredForCompare, dbModelForCompare, {
 			...toCompareOptions(physicalOptions, {
 				delegateExpressionCanonicalization:
@@ -1038,12 +1040,10 @@ async function compareLiveSchema(
 					compareCheckConstraints,
 			}),
 			liveForeignKeyFacts,
-			liveUniqueConstraints:
-				observedPgConstraints(rawDatabaseModel)?.unique ?? [],
-			desiredUniqueConstraints:
-				observedPgConstraints(desiredModel)?.unique ?? [],
-			liveKeyOptions: observedPgConstraints(rawDatabaseModel)?.keyOptions ?? [],
-			desiredKeyOptions: observedPgConstraints(desiredModel)?.keyOptions ?? [],
+			liveUniqueConstraints: observedLive?.unique ?? [],
+			desiredUniqueConstraints: observedDesired?.unique ?? [],
+			liveKeyOptions: observedLive?.keyOptions ?? [],
+			desiredKeyOptions: observedDesired?.keyOptions ?? [],
 			...(options?.skipExistingFkIndexCreates === undefined
 				? {}
 				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),

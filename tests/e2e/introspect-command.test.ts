@@ -4696,9 +4696,17 @@ void dbSchema.tables.parents.child;
 		it('warns in verify about the options of a key, which plan and apply ignore (#2165)', async () => {
 			const fixture = await managed();
 			const planned = await run(fixture, 'plan', employees(''));
+			const key = async () =>
+				(
+					await fixture.pool.query(
+						`SELECT oid, condeferrable FROM pg_constraint WHERE conrelid = '"${fixture.schema}".employees'::regclass AND contype = 'p'`,
+					)
+				).rows;
 			await fixture.pool.query(
 				`ALTER TABLE "${fixture.schema}".employees DROP CONSTRAINT pk_employees, ADD CONSTRAINT pk_employees PRIMARY KEY (id) DEFERRABLE`,
 			);
+			const before = await key();
+			expect(before).toMatchObject([{ condeferrable: true }]);
 			const verified = await run(fixture, 'verify', employees(''), '--json');
 			expect([verified.status, JSON.parse(verified.stdout).issues]).toEqual([
 				0,
@@ -4718,10 +4726,7 @@ void dbSchema.tables.parents.child;
 				0,
 				expect.not.stringContaining('pk_employees'),
 			]);
-			const { rows } = await fixture.pool.query(
-				`SELECT condeferrable FROM pg_constraint WHERE conrelid = '"${fixture.schema}".employees'::regclass AND contype = 'p'`,
-			);
-			expect(rows).toEqual([{ condeferrable: true }]);
+			expect(await key()).toEqual(before);
 		}, 120_000);
 
 		it('reports a missing and a different constraint as errors of verify', async () => {
@@ -5738,11 +5743,14 @@ void dbSchema.tables.parents.child;
 				CREATE TABLE $S.covered (id integer, extra integer, CONSTRAINT c_id PRIMARY KEY (id) INCLUDE (extra));
 				CREATE TABLE $S.badges (id integer PRIMARY KEY, code integer CONSTRAINT b_code UNIQUE DEFERRABLE);
 				CREATE TABLE $S.twice (id integer PRIMARY KEY, code integer CONSTRAINT t_plain UNIQUE);
-				ALTER TABLE $S.twice ADD CONSTRAINT t_later UNIQUE (code) DEFERRABLE;`);
+				ALTER TABLE $S.twice ADD CONSTRAINT t_later UNIQUE (code) DEFERRABLE;
+				CREATE TABLE $S.nulls (id integer PRIMARY KEY, code integer, note text, CONSTRAINT n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note, id));`);
 			const { adapter, declaration } = await declared(source);
 			const said = [
 				'The database has DEFERRABLE on the UNIQUE constraint "b_code" of "badges", which the schema does not declare',
-				'The database has INCLUDE on the primary key "c_id" of "covered", which the schema does not declare',
+				'The database has INCLUDE ("extra") on the primary key "c_id" of "covered", which the schema does not declare',
+				'The database has INCLUDE ("note", "id"), NULLS NOT DISTINCT on the UNIQUE constraint "n_code" of "nulls", which the schema does not declare',
+				'The database has DEFERRABLE on the UNIQUE constraint "t_later" of "twice", which the schema does not declare',
 				'The database has DEFERRABLE INITIALLY DEFERRED on the primary key "k_id" of "keyed", which the schema does not declare',
 			];
 			const target = physical(declaration, source, 'preserve');
@@ -5764,12 +5772,35 @@ void dbSchema.tables.parents.child;
 			// The model of introspect() has these options.
 			const observed = await adapter.introspect({ schema: source });
 			expect(await changes(observed, source)).toEqual([]);
-			await (await getTestPool()).query(
-				`ALTER TABLE "${source}".badges DROP CONSTRAINT b_code, ADD CONSTRAINT b_code UNIQUE (code)`,
-			);
-			expect(await changes(observed, source)).toEqual([
+			const pool = await getTestPool();
+			await pool.query(`
+				ALTER TABLE "${source}".badges DROP CONSTRAINT b_code, ADD CONSTRAINT b_code UNIQUE (code);
+				ALTER TABLE "${source}".keyed RENAME CONSTRAINT k_id TO renamed;
+				ALTER TABLE "${source}".nulls DROP CONSTRAINT n_code, ADD CONSTRAINT n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (id);
+				ALTER TABLE "${source}".covered DROP CONSTRAINT c_id`);
+			const nullsOptions = [
+				'The database has INCLUDE ("id"), NULLS NOT DISTINCT on the UNIQUE constraint "n_code" of "nulls", which the schema does not declare',
+				'The schema has INCLUDE ("note", "id"), NULLS NOT DISTINCT on the UNIQUE constraint "n_code" of "nulls", which the database does not have',
+			];
+			const later = [
 				'The schema has DEFERRABLE on the UNIQUE constraint "b_code" of "badges", which the database does not have',
-			]);
+				'Add primary key (id)',
+				...nullsOptions,
+			];
+			expect((await changes(observed, source)).sort()).toEqual(
+				[...later].sort(),
+			);
+			const offline = compareSchemata(
+				physical(observed, source, 'preserve'),
+				physical(
+					await adapter.introspect({ schema: source }),
+					source,
+					'preserve',
+				),
+			);
+			expect(offline.changes.map(({ details }) => details).sort()).toEqual(
+				[...later].sort(),
+			);
 			const result = verifyFromDiff(diff, [], []);
 			expect(result.valid).toBe(true);
 			expect(

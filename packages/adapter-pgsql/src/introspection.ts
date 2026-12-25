@@ -387,6 +387,7 @@ interface RawUniqueColumn {
 	constraint_name: string;
 	is_primary?: boolean;
 	options?: string;
+	include?: string[];
 }
 
 type RawIndexOccupant = {
@@ -1121,13 +1122,21 @@ async function queryAllCatalogs(
 			// options of these constraints and of the primary keys
 			pool.query<RawUniqueColumn>(
 				`SELECT rel.relname AS table_name, att.attname AS column_name, k.conname AS constraint_name,
-				        k.contype = 'p' AS is_primary, ${keyOptionsSql} AS options
-				 FROM pg_constraint k
-				 JOIN pg_index i ON i.indexrelid = k.conindid
-				 JOIN pg_class rel ON rel.oid = k.conrelid
-				 JOIN pg_namespace ns ON ns.oid = rel.relnamespace
-				 JOIN pg_attribute att ON att.attrelid = k.conrelid AND att.attnum = k.conkey[1]
-				 WHERE (k.contype = 'p' OR (k.contype = 'u' AND array_length(k.conkey, 1) = 1))
+				        k.contype = 'p' AS is_primary, ${keyOptionsSql} AS options,
+				        ARRAY(
+				          SELECT included.attname::text
+				          FROM pg_catalog.unnest(i.indkey::smallint[]) WITH ORDINALITY AS part(attnum, position)
+				          JOIN pg_catalog.pg_attribute included
+				            ON included.attrelid = i.indrelid AND included.attnum = part.attnum
+				          WHERE part.position > i.indnkeyatts
+				          ORDER BY part.position
+				        ) AS include
+				 FROM pg_catalog.pg_constraint k
+				 JOIN pg_catalog.pg_index i ON i.indexrelid = k.conindid
+				 JOIN pg_catalog.pg_class rel ON rel.oid = k.conrelid
+				 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
+				 JOIN pg_catalog.pg_attribute att ON att.attrelid = k.conrelid AND att.attnum = k.conkey[1]
+				 WHERE (k.contype = 'p' OR (k.contype = 'u' AND pg_catalog.array_length(k.conkey, 1) = 1))
 				   AND ns.nspname = $1`,
 				[schema],
 			),
@@ -1707,19 +1716,17 @@ function buildIndexMap(rows: RawIndex[]): Map<string, IndexIR[]> {
 	return result;
 }
 
-/** The keys with options. One without any is the declared one of its column. */
+/** The keys with options. */
 function buildKeyOptions(rows: RawUniqueColumn[]): PgObservedKeyOptions[] {
-	const address = (row: RawUniqueColumn) =>
-		JSON.stringify([row.table_name, row.column_name, row.is_primary]);
-	const plain = new Set(rows.filter((row) => !row.options).map(address));
 	return rows.flatMap((row) =>
-		row.options && !plain.has(address(row))
+		row.options
 			? [
 					{
 						table: row.table_name,
 						name: row.constraint_name,
 						...(!row.is_primary && { column: row.column_name }),
 						options: row.options,
+						include: row.include ?? [],
 					},
 				]
 			: [],

@@ -293,6 +293,26 @@ describe('PostgreSQL generated managed-step manifest', () => {
 		);
 	});
 
+	it('refuses a step for the options of a key, which a schema cannot declare (#2165)', () => {
+		expect(() =>
+			createPgGeneratedManagedStep({
+				change: {
+					kind: 'key_option_mismatch',
+					table: 'orders',
+					destructive: false,
+					details: 'the key is DEFERRABLE',
+				},
+				database: 'app',
+				schema: 'public',
+				stepKey: 'generator:key-options',
+				order: 0,
+				statements: ['SELECT 1'],
+			}),
+		).toThrow(
+			'generator planning refuses key_option_mismatch: it is diagnostic-only and non-declarable',
+		);
+	});
+
 	it('rejects non-boolean sequence flags instead of applying truthiness', () => {
 		expect(() =>
 			buildSequenceClause('CREATE SEQUENCE', '"orders_id_seq"', {

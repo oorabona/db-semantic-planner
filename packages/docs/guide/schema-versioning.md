@@ -434,7 +434,8 @@ A name declared with [`ref(…, { name })`](/guide/schema#foreign-key-attributes
   `cannot drop column … of table … because other objects depend on it`. When a declaration matches it and no
   ordinary foreign key, both renderers throw.
 - A primary key, or a UNIQUE constraint on one column, can have options that a schema cannot declare
-  (`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT`, `WITHOUT OVERLAPS`). The comparison reports them as
-  `key_option_mismatch`, without SQL. `dbsp apply` and `migratePg` ignore this change.
+  (`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT`, `WITHOUT OVERLAPS`). When both sides have the key, the comparison
+  reports the options that differ as `key_option_mismatch`. That change renders no SQL, and `dbsp apply` and
+  `migratePg` ignore it.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.

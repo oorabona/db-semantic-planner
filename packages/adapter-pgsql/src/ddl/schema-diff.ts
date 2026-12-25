@@ -581,9 +581,11 @@ export function compareSchemata(
 			: groupFacts(options.liveForeignKeyFacts, (fact) => fact.table);
 
 	// An introspected model holds its constraints beside its tables; a hand-built one declares them.
+	const observedDb = observedPgConstraints(db);
+	const observedSchema = observedPgConstraints(schema);
 	const liveUniqueByTable = groupFacts(
 		options?.liveUniqueConstraints ??
-			observedPgConstraints(db)?.unique ??
+			observedDb?.unique ??
 			[...db.tables.values()].flatMap(declaredPgUniqueConstraints),
 		(constraint) => constraint.table,
 	);
@@ -591,20 +593,17 @@ export function compareSchemata(
 	const desiredUniqueByTable = groupFacts(
 		desiredUniqueConstraints(
 			schema.tables.values(),
-			options?.desiredUniqueConstraints ??
-				observedPgConstraints(schema)?.unique,
+			options?.desiredUniqueConstraints ?? observedSchema?.unique,
 			(table) => dbTables.has(table),
 		),
 		(constraint) => constraint.table,
 	);
 	const liveKeyOptions = groupFacts(
-		options?.liveKeyOptions ?? observedPgConstraints(db)?.keyOptions ?? [],
+		options?.liveKeyOptions ?? observedDb?.keyOptions ?? [],
 		(key) => key.table,
 	);
 	const desiredKeyOptions = groupFacts(
-		options?.desiredKeyOptions ??
-			observedPgConstraints(schema)?.keyOptions ??
-			[],
+		options?.desiredKeyOptions ?? observedSchema?.keyOptions ?? [],
 		(key) => key.table,
 	);
 	const copiesOf = uniqueConstraintCopies(
@@ -2272,6 +2271,11 @@ function compareKeyOptions(
 		column === undefined
 			? samePrimaryKey(schema, db)
 			: isUnique(schema, column) && isUnique(db, column);
+	const optionsOf = ({ options, include }: PgObservedKeyOptions) =>
+		options.replace(
+			'INCLUDE',
+			() => `INCLUDE (${include.map(quoteAny).join(', ')})`,
+		);
 	const report = (
 		keys: readonly PgObservedKeyOptions[],
 		others: readonly PgObservedKeyOptions[],
@@ -2282,7 +2286,7 @@ function compareKeyOptions(
 				!inBoth(key) ||
 				others.some(
 					(other) =>
-						other.column === key.column && other.options === key.options,
+						other.column === key.column && optionsOf(other) === optionsOf(key),
 				)
 			)
 				continue;
@@ -2291,7 +2295,7 @@ function compareKeyOptions(
 				table: key.table,
 				destructive: false,
 				details: sentence(
-					`${key.options} on the ${key.column === undefined ? 'primary key' : 'UNIQUE constraint'} ${quoteAny(key.name)} of ${quoteAny(key.table)}`,
+					`${optionsOf(key)} on the ${key.column === undefined ? 'primary key' : 'UNIQUE constraint'} ${quoteAny(key.name)} of ${quoteAny(key.table)}`,
 				),
 				meta: { keyOptions: key },
 			});
