@@ -49,6 +49,8 @@ const {
 			rowCount: 1,
 			executionTimeMs: 5,
 		}),
+		copyTo: vi.fn().mockResolvedValue(0),
+		copyFrom: vi.fn().mockResolvedValue(0),
 		ping: vi.fn().mockResolvedValue(true),
 		close: vi.fn().mockResolvedValue(undefined),
 		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
@@ -856,14 +858,14 @@ describe('ReplEngine — coverage', () => {
 
 	describe('delegated dot-command error output', () => {
 		it('emits error event when dot command result has error field', async () => {
-			// .dump on a connected engine with executeRaw throwing triggers the
+			// .dump on a connected engine with copyTo throwing triggers the
 			// catch block in processDotCommand which sets error on the result
 			const engine = createEngine({
 				databaseUrl: 'postgres://localhost/test',
 			});
 			await engine.init();
 
-			mockConnection.executeRaw.mockRejectedValueOnce(
+			mockConnection.copyTo.mockRejectedValueOnce(
 				new Error('relation does not exist'),
 			);
 

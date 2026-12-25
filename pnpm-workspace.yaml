@@ -77,6 +77,7 @@ catalog:
   '@types/better-sqlite3': ^7.6.13
   '@types/node': ^26.1.0
   '@types/pg': ^8.20.0
+  '@types/pg-copy-streams': ^1.2.5
   '@types/react': ^19.2.17
   '@types/react-dom': ^19.2.3
   '@vitejs/plugin-react': ^6.0.3
@@ -105,6 +106,7 @@ catalog:
   # reason in the code — a consumer excluded from the range is a consumer
   # forced into a second copy. Raising the major is a breaking change.
   pg: ^8.21.0
+  pg-copy-streams: ^7.0.0
   pgsql-deparser: 18.3.6
   pgsql-parser: 18.2.6
   radix-ui: ^1.6.1

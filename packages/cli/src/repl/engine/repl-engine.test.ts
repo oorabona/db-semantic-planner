@@ -74,6 +74,8 @@ describe('ReplEngine', () => {
 				rowCount: 1,
 				executionTimeMs: 1,
 			}),
+			copyTo: vi.fn().mockResolvedValue(0),
+			copyFrom: vi.fn().mockResolvedValue(0),
 			ping: vi.fn().mockResolvedValue(true),
 			close: vi.fn().mockResolvedValue(undefined),
 			getPool: vi.fn(),
@@ -109,6 +111,8 @@ describe('ReplEngine', () => {
 			.mockRejectedValue(new Error('pool exhausted'));
 		vi.mocked(createDbConnection).mockResolvedValueOnce({
 			executeRaw: vi.fn(),
+			copyTo: vi.fn().mockResolvedValue(0),
+			copyFrom: vi.fn().mockResolvedValue(0),
 			ping: vi.fn().mockResolvedValue(true),
 			close: vi.fn().mockResolvedValue(undefined),
 			mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
@@ -170,6 +174,8 @@ describe('ReplEngine', () => {
 			});
 			vi.mocked(createDbConnection).mockResolvedValue({
 				executeRaw,
+				copyTo: vi.fn().mockResolvedValue(0),
+				copyFrom: vi.fn().mockResolvedValue(0),
 				ping: vi.fn().mockResolvedValue(true),
 				close: vi.fn().mockResolvedValue(undefined),
 				mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),

@@ -6,12 +6,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import {
-	formatCsv,
-	parseCsvFile,
-	parseCsvLine,
-	sniffCsvFormat,
-} from './csv.js';
+import { parseCsvFile, parseCsvLine, sniffCsvFormat } from './csv.js';
 
 // ============================================================================
 // parseCsvLine
@@ -178,48 +173,5 @@ describe('parseCsvFile', () => {
 			name: 'Alice',
 			address: '123 Main St, Apt 4',
 		});
-	});
-});
-
-// ============================================================================
-// formatCsv
-// ============================================================================
-
-describe('formatCsv', () => {
-	it('should format rows with header', () => {
-		const rows = [
-			{ name: 'Alice', age: 30 },
-			{ name: 'Bob', age: 25 },
-		];
-		const csv = formatCsv(rows, ['name', 'age']);
-		expect(csv).toBe('name,age\nAlice,30\nBob,25');
-	});
-
-	it('should escape values with commas', () => {
-		const rows = [{ name: 'Smith, John', age: 30 }];
-		const csv = formatCsv(rows, ['name', 'age']);
-		expect(csv).toBe('name,age\n"Smith, John",30');
-	});
-
-	it('should escape values with quotes', () => {
-		const rows = [{ name: 'He said "hi"', age: 30 }];
-		const csv = formatCsv(rows, ['name', 'age']);
-		expect(csv).toBe('name,age\n"He said ""hi""",30');
-	});
-
-	it('should handle null/undefined as empty string', () => {
-		const rows = [{ name: null, age: undefined }];
-		const csv = formatCsv(rows, ['name', 'age']);
-		expect(csv).toBe('name,age\n,');
-	});
-
-	it('should handle objects as JSON', () => {
-		const rows = [{ data: { x: 1 } }];
-		const csv = formatCsv(rows, ['data']);
-		expect(csv).toBe('data\n"{""x"":1}"');
-	});
-
-	it('should return empty string for no columns', () => {
-		expect(formatCsv([], [])).toBe('');
 	});
 });

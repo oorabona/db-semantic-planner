@@ -1,10 +1,11 @@
 /**
  * @module csv
- * CSV parsing and format detection for .load / .dump commands.
+ * CSV parsing and format detection for `.load --detect`, and the header of `.load`.
  *
  * No external dependencies — uses RFC 4180 parsing with smart format sniffing.
  */
 
+import { createReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 
 // ============================================================================
@@ -590,29 +591,34 @@ export async function parseCsvFile(
 }
 
 // ============================================================================
-// CSV Export (for .dump)
+// Files in the CSV format of PostgreSQL
 // ============================================================================
 
 /**
- * Format rows as CSV string with header.
- *
- * @param rows - Data rows to export
- * @param columns - Column names for header and field ordering
- * @returns CSV string with header row
+ * Read the column names in the first record of a file that `COPY` reads with its
+ * default CSV options. Returns no name for an empty file.
  */
-export function formatCsv(
-	rows: readonly Record<string, unknown>[],
-	columns: readonly string[],
-): string {
-	if (columns.length === 0) return '';
-
-	const header = columns.map((c) => escapeCsvField(c)).join(',');
-	const dataLines = rows.map((row) =>
-		columns.map((col) => escapeCsvField(formatFieldValue(row[col]))).join(','),
-	);
-
-	return [header, ...dataLines].join('\n');
+export async function readCopyCsvHeader(filePath: string): Promise<string[]> {
+	let header = '';
+	let inQuotes = false;
+	read: for await (const chunk of createReadStream(filePath, 'utf-8')) {
+		for (let i = 0; i < chunk.length; i++) {
+			if (chunk[i] === '"') inQuotes = !inQuotes;
+			else if (!inQuotes && (chunk[i] === '\n' || chunk[i] === '\r')) {
+				header += chunk.slice(0, i);
+				break read;
+			}
+		}
+		header += chunk;
+	}
+	// Some tools start a UTF-8 file with a byte order mark.
+	header = header.replace(/^\uFEFF/, '');
+	return header === '' ? [] : parseCsvLine(header, ',', '"', 1);
 }
+
+// ============================================================================
+// CSV Export
+// ============================================================================
 
 /**
  * Escape a CSV field value (RFC 4180).
@@ -627,13 +633,4 @@ export function escapeCsvField(value: string): string {
 		return `"${value.replace(/"/g, '""')}"`;
 	}
 	return value;
-}
-
-/**
- * Convert a value to its CSV string representation.
- */
-function formatFieldValue(value: unknown): string {
-	if (value === null || value === undefined) return '';
-	if (typeof value === 'object') return JSON.stringify(value);
-	return String(value);
 }

@@ -4,12 +4,15 @@
  * Manages PostgreSQL connection for REPL execution mode.
  */
 
+import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import {
 	connectPgCheckout,
 	queryPgCheckout,
 	releasePgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
 import pg from 'pg';
+import { from as copyFromStdin, to as copyToStdout } from 'pg-copy-streams';
 
 const { Pool } = pg;
 
@@ -19,6 +22,14 @@ export interface DbConnection {
 		query: string,
 		params?: readonly unknown[],
 	): Promise<ExecutionResult>;
+	/**
+	 * Run a `COPY … TO STDOUT` and give its output to `write`, piece by piece.
+	 * `write` must not reject: output left unread blocks the connection.
+	 * Returns the number of rows.
+	 */
+	copyTo(sql: string, write: (chunk: Buffer) => Promise<void>): Promise<number>;
+	/** Run a `COPY … FROM STDIN` on the bytes of a file. Returns the number of rows. */
+	copyFrom(sql: string, filePath: string): Promise<number>;
 	/** Test the connection */
 	ping(): Promise<boolean>;
 	/** Close the connection */
@@ -184,8 +195,34 @@ export async function createDbConnection(
 		}
 	}
 
+	/** Run a COPY on the transaction client, or on a client of the pool. */
+	async function runCopy(
+		copy: (client: pg.PoolClient) => Promise<number>,
+	): Promise<number> {
+		const client = txClient ?? (await connectPgCheckout(pool));
+		try {
+			return await queryPgCheckout(client, () => copy(client));
+		} finally {
+			if (client !== txClient) releasePgCheckout(client);
+		}
+	}
+
 	return {
 		executeRaw,
+
+		copyTo: (sql, write) =>
+			runCopy(async (client) => {
+				const output = client.query(copyToStdout(sql));
+				for await (const chunk of output) await write(chunk);
+				return output.rowCount;
+			}),
+
+		copyFrom: (sql, filePath) =>
+			runCopy(async (client) => {
+				const input = client.query(copyFromStdin(sql));
+				await pipeline(createReadStream(filePath), input);
+				return input.rowCount;
+			}),
 
 		async ping(): Promise<boolean> {
 			try {

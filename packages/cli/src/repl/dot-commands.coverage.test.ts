@@ -11,7 +11,13 @@
  * .dump edge cases.
  */
 
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ModelIR, TableIR } from '@dbsp/core';
@@ -129,6 +135,8 @@ function createMockDbConnection(
 			rowCount: 0,
 			executionTimeMs: 1,
 		}),
+		copyTo: vi.fn().mockResolvedValue(0),
+		copyFrom: vi.fn().mockResolvedValue(0),
 		ping: vi.fn().mockResolvedValue(true),
 		close: vi.fn().mockResolvedValue(undefined),
 		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
@@ -525,14 +533,18 @@ describe('processDotCommand — coverage', () => {
 			const db = createMockDbConnection();
 			const state = createState({ dbConnection: db });
 			const result = await processDotCommand('.load', mockSchema, state);
-			expect(result.output).toContain('Usage: .load <table> <file.csv>');
+			expect(result.output).toContain(
+				'Usage: .load [--detect] <table> <file.csv>',
+			);
 		});
 
 		it('returns error when only table name (no file)', async () => {
 			const db = createMockDbConnection();
 			const state = createState({ dbConnection: db });
 			const result = await processDotCommand('.load users', mockSchema, state);
-			expect(result.output).toContain('Usage: .load <table> <file.csv>');
+			expect(result.output).toContain(
+				'Usage: .load [--detect] <table> <file.csv>',
+			);
 		});
 
 		it('returns error when no DB connection', async () => {
@@ -569,6 +581,37 @@ describe('processDotCommand — coverage', () => {
 			expect(result.output).toContain('empty');
 		});
 
+		it('gives PostgreSQL the columns in the order of the file', async () => {
+			const csvFile = join(testDir, 'copy.csv');
+			writeFileSync(
+				csvFile,
+				'\uFEFFemail,"first\nname",id\r\na@b.com,Al,1\r\n',
+			);
+			const copyFrom = vi.fn().mockResolvedValue(1);
+			const state = createState({
+				dbConnection: createMockDbConnection({ copyFrom }),
+				schemaName: 'my_tenant',
+			});
+
+			const result = await processDotCommand(
+				`.load users ${csvFile}`,
+				mockSchema,
+				state,
+			);
+
+			expect(copyFrom.mock.calls).toEqual([
+				[
+					'COPY "my_tenant"."users" ("email", "first\nname", "id") FROM STDIN (FORMAT csv, HEADER)',
+					csvFile,
+				],
+			]);
+			expect(result).toEqual({
+				output: '✅ Loaded 1 rows into users',
+				success: true,
+				dbSuccess: true,
+			});
+		});
+
 		it('loads CSV rows successfully', async () => {
 			const csvFile = join(testDir, 'users.csv');
 			writeFileSync(
@@ -585,7 +628,7 @@ describe('processDotCommand — coverage', () => {
 			const state = createState({ dbConnection: db });
 
 			const result = await processDotCommand(
-				`.load users ${csvFile}`,
+				`.load --detect users ${csvFile}`,
 				mockSchema,
 				state,
 			);
@@ -608,7 +651,7 @@ describe('processDotCommand — coverage', () => {
 			const state = createState({ dbConnection: db });
 
 			const result = await processDotCommand(
-				`.load users ${csvFile}`,
+				`.load --detect users ${csvFile}`,
 				mockSchema,
 				state,
 			);
@@ -629,7 +672,11 @@ describe('processDotCommand — coverage', () => {
 			const db = createMockDbConnection({ executeRaw: mockExecuteRaw });
 			const state = createState({ dbConnection: db, schemaName: 'my_tenant' });
 
-			await processDotCommand(`.load users ${csvFile}`, mockSchema, state);
+			await processDotCommand(
+				`.load --detect users ${csvFile}`,
+				mockSchema,
+				state,
+			);
 
 			const sql = mockExecuteRaw.mock.calls[0][0];
 			expect(sql).toContain('"my_tenant".');
@@ -652,7 +699,7 @@ describe('processDotCommand — coverage', () => {
 			const state = createState({ dbConnection: db });
 
 			const result = await processDotCommand(
-				`.load users ${csvFile}`,
+				`.load --detect users ${csvFile}`,
 				mockSchema,
 				state,
 			);
@@ -673,7 +720,7 @@ describe('processDotCommand — coverage', () => {
 			const state = createState({ dbConnection: db });
 
 			const result = await processDotCommand(
-				`.load users ${binFile}`,
+				`.load --detect users ${binFile}`,
 				mockSchema,
 				state,
 			);
@@ -735,16 +782,19 @@ describe('processDotCommand — coverage', () => {
 			expect(result.output).toContain('Table not found: unknown_table');
 		});
 
-		it('dumps table rows to CSV file', async () => {
+		it('writes the output of COPY to the file', async () => {
 			const outFile = join(testDir, 'dump-output.csv');
-			const mockExecuteRaw = vi.fn().mockResolvedValue({
-				rows: [{ id: 1, name: 'Alice', email: 'a@b.com' }],
-				columns: ['id', 'name', 'email'],
-				rowCount: 1,
-				executionTimeMs: 1,
+			const copyTo = vi.fn(
+				async (_sql: string, write: (chunk: Buffer) => Promise<void>) => {
+					await write(Buffer.from('id,name\n1,'));
+					await write(Buffer.from('Alice\n'));
+					return 1;
+				},
+			);
+			const state = createState({
+				dbConnection: createMockDbConnection({ copyTo }),
+				schemaName: 'tenant_x',
 			});
-			const db = createMockDbConnection({ executeRaw: mockExecuteRaw });
-			const state = createState({ dbConnection: db });
 
 			const result = await processDotCommand(
 				`.dump users ${outFile}`,
@@ -752,78 +802,24 @@ describe('processDotCommand — coverage', () => {
 				state,
 			);
 
-			expect(result.output).toContain('Dumped 1 rows from users');
-			expect(result.success).toBe(true);
-			expect(existsSync(outFile)).toBe(true);
-		});
-
-		it('returns error when query fails with result.error', async () => {
-			const outFile = join(testDir, 'dump-error.csv');
-			const mockExecuteRaw = vi.fn().mockResolvedValue({
-				rows: [],
-				columns: [],
-				rowCount: 0,
-				executionTimeMs: 0,
-				error: 'relation does not exist',
-			});
-			const db = createMockDbConnection({ executeRaw: mockExecuteRaw });
-			const state = createState({ dbConnection: db });
-
-			const result = await processDotCommand(
-				`.dump users ${outFile}`,
-				mockSchema,
-				state,
+			expect(copyTo.mock.calls[0]?.[0]).toBe(
+				'COPY (SELECT * FROM "tenant_x"."users") TO STDOUT (FORMAT csv, HEADER)',
 			);
-
-			expect(result.output).toContain('Query failed');
-			expect(result.success).toBe(false);
-		});
-
-		it('uses schema prefix when schemaName is set', async () => {
-			const outFile = join(testDir, 'dump-schema.csv');
-			const mockExecuteRaw = vi.fn().mockResolvedValue({
-				rows: [],
-				columns: ['id'],
-				rowCount: 0,
-				executionTimeMs: 1,
+			expect(result).toEqual({
+				output: `✅ Dumped 1 rows from users to ${outFile}`,
+				success: true,
+				dbSuccess: true,
 			});
-			const db = createMockDbConnection({ executeRaw: mockExecuteRaw });
-			const state = createState({ dbConnection: db, schemaName: 'tenant_x' });
-
-			await processDotCommand(`.dump users ${outFile}`, mockSchema, state);
-
-			const sql = mockExecuteRaw.mock.calls[0][0];
-			expect(sql).toContain('"tenant_x".');
+			expect(readFileSync(outFile, 'utf8')).toBe('id,name\n1,Alice\n');
 		});
 
-		it('uses table columns when result.columns is empty', async () => {
-			const outFile = join(testDir, 'dump-nocols.csv');
-			const mockExecuteRaw = vi.fn().mockResolvedValue({
-				rows: [{ id: 1, name: 'Alice', email: 'a@b.com' }],
-				columns: [],
-				rowCount: 1,
-				executionTimeMs: 1,
-			});
-			const db = createMockDbConnection({ executeRaw: mockExecuteRaw });
-			const state = createState({ dbConnection: db });
-
-			const result = await processDotCommand(
-				`.dump users ${outFile}`,
-				mockSchema,
-				state,
-			);
-
-			expect(result.output).toContain('Dumped 1 rows');
-			expect(result.success).toBe(true);
-		});
-
-		it('returns error when executeRaw throws', async () => {
+		it('returns the error of COPY', async () => {
 			const outFile = join(testDir, 'dump-throw.csv');
-			const mockExecuteRaw = vi
-				.fn()
-				.mockRejectedValue(new Error('connection timeout'));
-			const db = createMockDbConnection({ executeRaw: mockExecuteRaw });
-			const state = createState({ dbConnection: db });
+			const state = createState({
+				dbConnection: createMockDbConnection({
+					copyTo: vi.fn().mockRejectedValue(new Error('connection timeout')),
+				}),
+			});
 
 			const result = await processDotCommand(
 				`.dump users ${outFile}`,
@@ -831,8 +827,13 @@ describe('processDotCommand — coverage', () => {
 				state,
 			);
 
-			expect(result.output).toContain('Dump failed');
-			expect(result.output).toContain('connection timeout');
+			expect(result).toEqual({
+				output: '❌ Dump failed: connection timeout',
+				success: false,
+				dbSuccess: false,
+				error: 'connection timeout',
+			});
+			expect(existsSync(outFile)).toBe(false);
 		});
 	});
 
@@ -889,7 +890,7 @@ describe('processDotCommand — coverage', () => {
 			const state = createState({ dbConnection: db });
 
 			const result = await processDotCommand(
-				`.load unknown_table ${csvFile}`,
+				`.load --detect unknown_table ${csvFile}`,
 				mockSchema,
 				state,
 			);

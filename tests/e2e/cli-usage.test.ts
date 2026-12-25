@@ -349,6 +349,189 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		},
 	);
 
+	describe('.dump and .load', () => {
+		const prepare = async (definition: string, statements: string) => {
+			const databaseUrl = process.env.DATABASE_URL;
+			if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+			directories.push(directory);
+			const schema = testSchema();
+			schemas.push(schema);
+			await createSchema(schema);
+			await (await getTestPool()).query(
+				`SET LOCAL search_path = ${quoteIdent(schema)}; ${statements}`,
+			);
+			await writeFile(
+				join(directory, 'dbsp.schema.ts'),
+				`import { schema } from '@dbsp/core';\nexport default schema({ ${definition} });\n`,
+			);
+			const run = async (lines: string[]) => {
+				await writeFile(
+					join(directory, 'input.dbsp'),
+					[`.use ${schema}`, ...lines].join('\n'),
+				);
+				return execute(directory, [
+					'repl',
+					'--db',
+					databaseUrl,
+					'--input',
+					'input.dbsp',
+				]);
+			};
+			const read = async (query: string) =>
+				(
+					await (
+						await getTestPool()
+					).query({
+						text: query.replaceAll('$schema', quoteIdent(schema)),
+						rowMode: 'array',
+					})
+				).rows;
+			return { directory, run, read };
+		};
+
+		it('give every row back as it was', async () => {
+			const types = {
+				id: 'integer',
+				hired: 'date',
+				seen: 'timestamptz',
+				shift: 'interval',
+				desk: 'point',
+				badge: 'bytea',
+				salary: 'numeric',
+				ratio: 'float8',
+				active: 'boolean',
+				attributes: 'jsonb',
+				source: 'json',
+				teams: 'integer[]',
+				days: 'date[]',
+				note: 'text',
+				'Full, "name"': 'text',
+			};
+			const columns = Object.entries(types)
+				.map(([name, type]) => `"${name.replaceAll('"', '""')}" ${type}`)
+				.join(', ');
+			const { directory, run, read } = await prepare(
+				"employees: { id: 'integer' }, copies: { id: 'integer' }, scores: { note: 'text' }, score_copies: { note: 'text' }",
+				String.raw`
+				CREATE TABLE employees (${columns});
+				CREATE TABLE copies (LIKE employees);
+				INSERT INTO employees VALUES
+					(1, '2026-01-02', '2026-01-02 03:04:05.678901+00', '1 day 02:00', '(1,2)', '\x00ff', 12345678901234567890.10, 'Infinity', true, '{"n": 9007199254740993}', '{"b":1,  "a":2}', '{1,NULL}', '{2026-01-02}', 'it''s', '''a'''),
+					(2, 'infinity', '-infinity', '0', NULL, '', NULL, 'NaN', false, 'null', 'null', '{}', NULL, 'He said "hi", twice', ' b '),
+					(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, E'a\nb\r\nc\\\t', NULL),
+					(4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '', 'NULL'),
+					(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+				CREATE TABLE scores (note text);
+				CREATE TABLE score_copies (LIKE scores);
+				INSERT INTO scores VALUES ('1'), (NULL), (''), ('  '), ('\.'), (E'\n'), ('3');
+			`,
+			);
+
+			const result = await run([
+				'.dump employees rows.csv',
+				'.load copies rows.csv',
+				'.dump scores scores.csv',
+				'.load score_copies scores.csv',
+			]);
+
+			expect(result.status, result.stdout + result.stderr).toBe(0);
+			expect(result.stdout).toContain('✅ Loaded 5 rows into copies');
+			expect(result.stdout).toContain('✅ Loaded 7 rows into score_copies');
+			for (const [table, copy] of [
+				['employees', 'copies'],
+				['scores', 'score_copies'],
+			]) {
+				const rows = await read(
+					`SELECT t::text FROM $schema.${table} t ORDER BY 1`,
+				);
+				expect(rows).toHaveLength(table === 'scores' ? 7 : 5);
+				expect(
+					await read(`SELECT t::text FROM $schema.${copy} t ORDER BY 1`),
+				).toEqual(rows);
+			}
+			expect(await readFile(join(directory, 'scores.csv'), 'utf8')).toBe(
+				'note\n1\n\n""\n  \n"\\."\n"\n"\n3\n',
+			);
+		}, 60_000);
+
+		it('puts each value in the column that the file names, and takes all rows or none', async () => {
+			const { directory, run, read } = await prepare(
+				"employees: { id: 'integer', first: 'text', last: 'text' }",
+				'CREATE TABLE employees (id integer PRIMARY KEY, first text, last text)',
+			);
+			await writeFile(
+				join(directory, 'order.csv'),
+				'last,first,id\nLovelace,Ada,1\n',
+			);
+			const many = Array.from({ length: 150 }, (_, i) => `${i + 10}`);
+			await writeFile(
+				join(directory, 'twice.csv'),
+				['id', ...many, '10', ''].join('\n'),
+			);
+			await writeFile(join(directory, 'other.csv'), 'id;first\n2;Grace\n');
+			await writeFile(join(directory, 'empty.csv'), '');
+			const hint =
+				'For a file of another tool, a view or a table with row-level security, use .load --detect';
+
+			const loaded = await run([
+				'.load employees order.csv',
+				'.load --detect employees other.csv',
+				'.load employees empty.csv',
+			]);
+			expect(loaded.status, loaded.stdout + loaded.stderr).toBe(0);
+			const twice = await run(['.load employees twice.csv']);
+			expect(twice.status).toBe(1);
+			expect(twice.stdout + twice.stderr).toContain(
+				'duplicate key value violates unique constraint "employees_pkey" (COPY employees, line 152)',
+			);
+			const other = await run(['.load employees other.csv']);
+			expect(other.status).toBe(1);
+			expect(other.stdout + other.stderr).toContain(
+				`column "id;first" of relation "employees" does not exist. ${hint}`,
+			);
+
+			expect(await read('SELECT * FROM $schema.employees ORDER BY id')).toEqual(
+				[
+					[1, 'Ada', 'Lovelace'],
+					[2, 'Grace', null],
+				],
+			);
+		}, 60_000);
+
+		it('follow the transaction, and leave the session usable after an error', async () => {
+			const { directory, run, read } = await prepare(
+				"employees: { id: 'integer' }, absent: { id: 'integer' }",
+				'CREATE TABLE employees (id integer); INSERT INTO employees VALUES (1)',
+			);
+			await writeFile(join(directory, 'two.csv'), 'id\n2\n');
+			await writeFile(join(directory, 'kept.csv'), 'earlier');
+
+			const result = await run([
+				'.begin',
+				'.load employees two.csv',
+				'.dump employees inside.csv',
+				'.rollback',
+				'.dump absent kept.csv',
+				'.dump employees no/such/folder.csv',
+				'.load employees two.csv',
+				'.dump employees after.csv',
+			]);
+
+			expect(result.stdout + result.stderr).toContain(
+				'.absent" does not exist',
+			);
+			const lines = async (file: string) =>
+				(await readFile(join(directory, file), 'utf8')).split('\n').sort();
+			expect(await lines('inside.csv')).toEqual(['', '1', '2', 'id']);
+			expect(await lines('kept.csv')).toEqual(['earlier']);
+			expect(await lines('after.csv')).toEqual(['', '1', '2', 'id']);
+			expect(
+				await read('SELECT count(*)::integer FROM $schema.employees'),
+			).toEqual([[2]]);
+		}, 60_000);
+	});
+
 	it('keeps the existing CLI target when the session defaults to a different schema', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');

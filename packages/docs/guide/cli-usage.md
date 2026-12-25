@@ -186,16 +186,38 @@ In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant,
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
 
-## `.dump` and `.load` do not copy a table
+## Export and load a table
 
 In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of a
-CSV file. Use `pg_dump` or `COPY` to copy a table: `.dump` then `.load` can lose, change or refuse
+CSV file:
 
-- a date, a `bytea`, an interval, a point or an array;
-- a large number inside a JSON value;
-- a `NULL`, which comes back as an empty text, or stops `.load` in a column of another type;
-- a text that holds an apostrophe;
-- a `NULL` or blank row, in a table of one column.
+```text
+.dump employees rows.csv
+.load employees rows.csv
+```
+
+Both use `COPY`, with the CSV format of PostgreSQL. An empty cell is `NULL`, and `""` is an empty
+text. The rows that `.dump` writes come back the same from `.load`, into a table with the same
+columns and the same `DateStyle` and `IntervalStyle`. `.load` inserts all the rows, or none if one
+row fails.
+
+`.load` reads the names of the columns in the first line. The file may leave columns out or have
+another order. PostgreSQL refuses a name that the table does not have, and a value for a generated
+column.
+
+`.load --detect` guesses the format of a file instead: its separator, its quote character, and
+whether it has a header. Use it
+
+- for a file of another tool, for example with `;` between the cells;
+- to load into a view, or into a table with row-level security, which `COPY` refuses.
+
+```text
+.load --detect employees export.csv
+```
+
+Do not use it to copy a table. An empty cell becomes an empty text, a blank line is skipped, a cell
+between apostrophes can lose them, and a column that the schema file does not have is left out. The
+rows are inserted 100 at a time, and an error keeps the rows inserted before it.
 
 ## Published internal adapter export
 
