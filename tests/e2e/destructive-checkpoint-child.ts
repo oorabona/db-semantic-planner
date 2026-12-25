@@ -90,7 +90,7 @@ void (async () => {
 	if (
 		result.outcome !== 'destructive-authority-refused' ||
 		result.refusal?.withheldAuthority !== 'destructive containment authority' ||
-		// The dependent added under the lock moves the closure: a new plan sees it.
+		// The dependent added under the lock makes the two closure readings differ.
 		!result.detail?.endsWith(
 			'; destructive closure changed under lock; replan required',
 		)

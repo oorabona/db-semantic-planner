@@ -548,7 +548,7 @@ function unownedObjectDetail(
 /**
  * Whether the closure reading under the lock differs from the one before it.
  * An undecidable reading keeps only its first cause, so a change behind that
- * cause is not seen; a new plan would stop at the same cause.
+ * cause is not seen.
  */
 function closureMoved(
 	before: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
