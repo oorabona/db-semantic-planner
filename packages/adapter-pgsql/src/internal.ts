@@ -50,6 +50,7 @@ export {
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
+export { listReadsFor } from './result-projection.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
 export type {
 	PgApplicationStepTx,

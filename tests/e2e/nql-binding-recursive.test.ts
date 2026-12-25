@@ -70,10 +70,10 @@ c
 		expect(leafDump.sql).toMatch(/WITH RECURSIVE __rc_\d+ AS/i);
 		expect(rootDump.sql).toMatch(/WITH RECURSIVE __rc_\d+ AS/i);
 		expect(leafDump.sql).toMatch(
-			/json_agg\(__rc_\d+\.name ORDER BY __rc_\d+\.__depth\)/i,
+			/json_agg\(CAST\(ROW\('dbsp:0', to_json\(__rc_\d+\.name\)\) AS text\) ORDER BY __rc_\d+\.__depth\)/i,
 		);
 		expect(rootDump.sql).toMatch(
-			/json_agg\(__rc_\d+\.name ORDER BY __rc_\d+\.__depth\)/i,
+			/json_agg\(CAST\(ROW\('dbsp:0', to_json\(__rc_\d+\.name\)\) AS text\) ORDER BY __rc_\d+\.__depth\)/i,
 		);
 
 		expect(leafRows).toEqual([

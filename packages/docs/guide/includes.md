@@ -389,6 +389,20 @@ Rows that travel as JSON (`json_agg` and recursive includes) keep the value that
 
 In that same form, PostgreSQL turns the whole row into `jsonb`, declared columns included, so it refuses a native `json` document that holds `\u0000`. Name the columns in the include, or use `sales.* | flat`.
 
+#### Lists that follow a `bind`
+
+A column of a to-many relation or of a hierarchy selected after a `bind` is a list, and each value of the list follows the same rule:
+
+```text
+authors | select id | bind a
+a | select id, posts.views as views, posts.published_at as published
+-- views: [7n, 9007199254740993n], published: [Date, Date]
+```
+
+The list keeps these values through a rename, another `bind`, `coalesce`, `case`, a set operation and a CTE. `orm.nql<T>` uses the caller's type: declare the elements as `bigint`, `string` or `Date` there.
+
+A program that writes, such as `insert into copies from a`, stores the list as plain JSON: numbers with all their digits, and dates as text.
+
 A non-recursive include returns its rows under the name of its relation at every depth: `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, and `include('users', { via: 'author' })` returns `author`. A recursive include keeps the written name, also with `via`.
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL keeps that label; nested JSON uses the column's declared name. An explicit `as` supplies the public column key.

@@ -276,12 +276,14 @@ export function encodeResultProjection(
 	sql: string,
 	projection: ResultProjection | undefined,
 	arrayInput?: readonly ArrayInputSite[],
+	listReads?: readonly ListRead[],
 ): string {
 	return JSON.stringify({
 		version: 1,
 		statement: statementDigest(sql),
 		projection,
 		arrayInput,
+		listReads,
 	});
 }
 
@@ -337,6 +339,14 @@ function isSlot(value: unknown): value is ResultSlot {
 				))) &&
 		(value.everyCandidateIsString === undefined ||
 			value.everyCandidateIsString === true)
+	);
+}
+
+function isListRead(value: unknown): value is ListRead {
+	return (
+		isRecord(value) &&
+		(value.slot === undefined || isSlot(value.slot)) &&
+		(value.lists === undefined || value.lists === true)
 	);
 }
 
@@ -399,9 +409,19 @@ function isProjection(value: unknown): value is ResultProjection {
 	);
 }
 
+/** How the values of one relation list are read. */
+export type ListRead = {
+	/** Absent for a value that travels as JSON. */
+	readonly slot?: ResultSlot;
+	/** A value can itself hold lists. */
+	readonly lists?: true;
+};
+
 type StatementProjection = {
 	readonly projection?: ResultProjection;
 	readonly arrayInput?: readonly ArrayInputSite[];
+	/** Each value of a relation list names its entry. */
+	readonly listReads?: readonly ListRead[];
 };
 
 export function statementProjectionFor(
@@ -421,7 +441,12 @@ export function statementProjectionFor(
 			isRecord(parsed) &&
 			parsed.version === 1 &&
 			parsed.statement === statementDigest(query.sql) &&
-			(parsed.projection !== undefined || parsed.arrayInput !== undefined) &&
+			(parsed.projection !== undefined ||
+				parsed.arrayInput !== undefined ||
+				parsed.listReads !== undefined) &&
+			(parsed.listReads === undefined ||
+				(Array.isArray(parsed.listReads) &&
+					parsed.listReads.every(isListRead))) &&
 			(parsed.projection === undefined || isProjection(parsed.projection)) &&
 			(parsed.arrayInput === undefined ||
 				(Array.isArray(parsed.arrayInput) &&
@@ -441,6 +466,12 @@ export function resultProjectionFor(
 	query: CompiledQuery,
 ): ResultProjection | undefined {
 	return statementProjectionFor(query)?.projection;
+}
+
+export function listReadsFor(
+	query: CompiledQuery,
+): readonly ListRead[] | undefined {
+	return statementProjectionFor(query)?.listReads;
 }
 
 export function arrayInputSitesFor(

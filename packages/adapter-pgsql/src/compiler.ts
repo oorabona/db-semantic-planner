@@ -148,9 +148,10 @@ import {
 } from './handlers/types.js';
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
+import { listValueNode } from './included-values.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
-import { inheritedOutput } from './projection-envelope.js';
+import { inheritedOutput, resultSlotForOutput } from './projection-envelope.js';
 import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
@@ -165,6 +166,7 @@ import {
 import { assertConditionRootRecorded } from './resolved-condition-roots.js';
 import {
 	inheritedProjection,
+	type ListRead,
 	type RequestedRead,
 	type ResultProjection,
 	writtenRead,
@@ -834,6 +836,8 @@ export interface CompilerOptions {
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;
 	/** Compiles a scalar subquery body that core resolved as a nested select. */
 	readonly compileNestedSelect?: NestedSelectCompiler;
+	/** Collects how the values of each relation list are read. */
+	readonly listReads?: ListRead[];
 }
 
 export class PlanCompiler {
@@ -851,6 +855,7 @@ export class PlanCompiler {
 		| RelationTargetProjectionRegistry
 		| undefined;
 	private readonly nestedSelectCompiler: NestedSelectCompiler | undefined;
+	private readonly listReads: ListRead[] | undefined;
 	/** Mutable state shared with extracted condition/value compilation functions */
 	private state: HandlerCompilerState = {
 		parameters: [],
@@ -921,6 +926,7 @@ export class PlanCompiler {
 		this.scope = options.scope;
 		this.relationTargetProjections = options.relationTargetProjections;
 		this.nestedSelectCompiler = options.compileNestedSelect;
+		this.listReads = options.listReads;
 	}
 
 	/** Build immutable context for handler-based WHERE compilation */
@@ -1584,8 +1590,50 @@ export class PlanCompiler {
 			isAncestors: recursive.direction === 'up',
 			maxDepth: recursive.maxDepth,
 			selectColumn: fields.selectedColumn!,
+			listValue: (value) =>
+				this.listValue(
+					value,
+					fields.selectedColumn!,
+					this.bodyRange(relatedAlias, fields.targetTable),
+				),
 			ctx: this.createHandlerContext(plan, plan.rootTable),
 		});
+	}
+
+	/** A value of a relation list, with the entry of `listReads` that reads it. */
+	private listValue(
+		value: Node,
+		column: string,
+		source: RelationBinding,
+	): Node {
+		if (this.listReads === undefined) return value;
+		const emitted = (
+			value as { ColumnRef?: { fields?: { String?: { sval?: string } }[] } }
+		).ColumnRef?.fields?.at(-1)?.String?.sval;
+		const output = this.emittedColumnDescriptor(
+			column,
+			source,
+			undefined,
+			emitted ?? column,
+		);
+		return listValueNode(
+			value,
+			output === undefined
+				? undefined
+				: {
+						slot: resultSlotForOutput({
+							...output,
+							logicalKey: output.logicalKey ?? column,
+						}),
+						// A computed value or another list can hold lists itself.
+						...(output.source.kind === 'modelColumn' &&
+							output.shape.kind === 'scalar' &&
+							output.producerColumn !== undefined && {
+								column: output.producerColumn,
+							}),
+					},
+			this.listReads,
+		);
 	}
 
 	private compileBindingRelationColumnSubquery(
@@ -1810,6 +1858,11 @@ export class PlanCompiler {
 				relatedAlias,
 				handlerContext,
 			);
+			const listed = this.listValue(
+				relatedColumn,
+				fields.selectedColumn!,
+				this.bodyRange(relatedAlias, fields.targetTable),
+			);
 			const fromNode = hasCompleteManyToManyProof
 				? innerJoin(
 						relatedTable,
@@ -1852,7 +1905,7 @@ export class PlanCompiler {
 							{
 								ResTarget: {
 									val: coalesceExpr([
-										funcCall('json_agg', [relatedColumn], {
+										funcCall('json_agg', [listed], {
 											orderBy: [
 												sortBy(
 													typeCast(relatedColumn, 'text'),

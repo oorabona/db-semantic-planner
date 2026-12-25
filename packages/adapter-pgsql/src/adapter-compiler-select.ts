@@ -1184,6 +1184,7 @@ export function compileSelectEnvelope<T = unknown>(
 		}),
 		typeLookupModel: deps.typeLookupModel,
 		compileNestedSelect: nestedSelectCompiler(options, deps),
+		...(deps.listReads !== undefined && { listReads: deps.listReads }),
 	};
 
 	const rootsResolved = plan.execution?.rootsResolved === true;

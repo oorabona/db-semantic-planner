@@ -742,7 +742,11 @@ export class ReplEngine {
 					finalSql,
 					result.params,
 				);
-				showIncludedValues(execResult.rows, result.includePayloads);
+				showIncludedValues(
+					execResult.rows,
+					result.includePayloads,
+					result.listReads,
+				);
 				this.emit({
 					type: 'execution-result',
 					result: execResult,

@@ -73,6 +73,8 @@ jsonb_build_object('id', __t__.id, 'day', CAST(ROW(CAST(pg_typeof(COALESCE(__t__
 -- {"id": 1, "day": "(1082,2026-01-02)"}
 ```
 
+Each value of a [list that follows a `bind`](./includes.md#lists-that-follow-a-bind) also names the entry of the compiled query that reads it, as in `(dbsp:0,20,9007199254740993)`.
+
 A query that you copy from `dump()` and run on your own connection returns this text. `ResultHydrator` does not decode it: run the query through the adapter to read the values. See [Values of included columns](./includes.md#values-of-included-columns).
 
 Hydration is atomic per row: if a read conversion fails, that row retains its

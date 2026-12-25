@@ -59,7 +59,6 @@ import type {
 	DumpMeta,
 	ExplainReadOptions,
 	ExpressionIntent,
-	IncludePayloadShape,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -229,6 +228,7 @@ import { registerPgGroupedTextSender } from './grouped-text.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
 import {
 	includedValueShapes,
+	type JsonValues,
 	readIncludedValues,
 	type TextParserOf,
 } from './included-values.js';
@@ -302,6 +302,7 @@ import {
 	bindResultProjection,
 	encodeResultProjection,
 	fixedResultSlots,
+	type ListRead,
 	materializeResultRow,
 	type ResultProjection,
 	type ResultSlot,
@@ -546,7 +547,7 @@ const failedIncludedReads = new WeakMap<object, { readonly error: unknown }>();
 /** Runs while the statement holds its client; the failure is raised after it. */
 function readResultIncludes(
 	result: QueryResult,
-	includes: readonly IncludePayloadShape[],
+	includes: JsonValues,
 	parserOf: TextParserOf,
 	deferredParsers?: DeferredFieldParser[],
 ): void {
@@ -645,7 +646,7 @@ import {
 type StreamRowMapper<T> = {
 	readonly positional?: true;
 	readonly arrayInput?: readonly ArrayInputSite[];
-	readonly includes?: readonly IncludePayloadShape[] | undefined;
+	readonly includes?: JsonValues | undefined;
 	readonly read: (result: QueryResult) => T[];
 };
 
@@ -877,7 +878,7 @@ type StatementExecutionOptions = {
 	/** Tell a JSON null from SQL NULL in the rows of a consumed NQL binding. */
 	readonly markJsonNulls?: boolean;
 	/** Includes whose values are read with the parsers of the executing client. */
-	readonly includes?: readonly IncludePayloadShape[] | undefined;
+	readonly includes?: JsonValues | undefined;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -2380,7 +2381,18 @@ type NqlWriteSourceContext = {
 	readonly forwardBindings?: ReadonlySet<string>;
 	readonly recursiveNames?: BindingNameRegistry;
 	readonly pendingOutputNames?: ReadonlyMap<string, ReadonlySet<string>>;
+	/** How the lists of a program that only returns rows are read. */
+	readonly listReads?: ListRead[];
 };
+
+function withListReads(
+	deps: AdapterCompilerDeps,
+	context: Pick<NqlWriteSourceContext, 'listReads'> | undefined,
+): AdapterCompilerDeps {
+	return context?.listReads === undefined
+		? deps
+		: { ...deps, listReads: context.listReads };
+}
 
 function* legacyPredicateSources(
 	where: WhereIntent | undefined,
@@ -5105,14 +5117,25 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									},
 									{ classifySource },
 								)));
-			const compiled = compileSelectEnvelope<T>(planReport, options, deps);
-			return compiled;
+			return compileSelectEnvelope<T>(
+				planReport,
+				options,
+				withListReads(deps, writeSources),
+			);
 		}
 		if (bundle.cteQuery !== undefined) {
 			const compiled = compileCteQueryEnvelope<T>(
 				bundle.cteQuery,
 				options,
-				this.buildCompileDeps(options, model, bindingNames, bindingProjections),
+				withListReads(
+					this.buildCompileDeps(
+						options,
+						model,
+						bindingNames,
+						bindingProjections,
+					),
+					writeSources,
+				),
 				bindingProjections,
 			);
 			guardCompiledQuery(finalizeEnvelope<T>(compiled), 'NQL CTE query');
@@ -5127,6 +5150,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						options,
 						bindingNames,
 						bindingProjections,
+						writeSources,
 					),
 					'NQL set operation',
 				),
@@ -5307,6 +5331,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			builtBindings,
 			writableBindings,
 			previewedBindings: previewed,
+			...(bundle.mutation === undefined &&
+				[...(bundle.mutationBindings?.keys() ?? [])].every((name) =>
+					bundle.runtimeBindings?.has(name),
+				) && { listReads: [] }),
 			record(mutation, source, declaredBody) {
 				writePositions.add(ctes.length);
 				if (source.kind === 'query') {
@@ -5655,7 +5683,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const mode =
 			bundle.mutation || bundle.mutationBindings?.size ? 'write' : 'read';
 		const original = guardCompiledQuery(
-			finalizeEnvelope<T>(envelope, mode),
+			finalizeEnvelope<T>(envelope, mode, writeSources.listReads),
 			'NQL bundle',
 		);
 		const filtered = applyNqlWriteSourceFilters(
@@ -5693,6 +5721,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				ast,
 			}),
 			mode,
+			writeSources.listReads,
 		);
 	}
 
@@ -6238,6 +6267,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		options?: CompileOptions,
 		bindingNames?: BindingNameRegistry,
 		bindingProjections?: NqlBindingProjectionRegistry,
+		lists?: Pick<NqlWriteSourceContext, 'listReads'>,
 	): CompiledQuery<T> {
 		validateRecursiveSetOperation(intent, model, this.dialectCapabilities);
 		const compileFn: SetOperationLeafCompiler = (query) => {
@@ -6275,8 +6305,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								},
 								{ classifySource },
 							);
-			const compiled = compileSelectEnvelope(planReport, options, deps);
-			return compiled;
+			return compileSelectEnvelope(
+				planReport,
+				options,
+				withListReads(deps, lists),
+			);
 		};
 		const envelope = compileSetOperationEnvelopeImpl(intent, compileFn);
 		return guardCompiledQuery(finalizeEnvelope<T>(envelope), 'set operation');
@@ -6407,6 +6440,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(producer !== undefined && { markJsonNulls: true }),
 				includes: includedValueShapes(
 					guardedQuery.hydrationPlan?.includePayloads,
+					statementProjection?.listReads,
 				),
 				// dbsp reads the private positions of these results itself.
 				...((cursorSlots !== undefined || matchInput !== undefined) && {
@@ -6627,6 +6661,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(arrayInput !== undefined && { arrayInput }),
 				includes: includedValueShapes(
 					guardedQuery.hydrationPlan?.includePayloads,
+					statementProjection?.listReads,
 				),
 				read: (result: QueryResult<unknown[]>) => {
 					const { fields, rows } = result;
@@ -9852,7 +9887,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		markJsonNulls = false,
 		deferParsers = false,
 		serverText = false,
-		includes?: readonly IncludePayloadShape[],
+		includes?: JsonValues,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],

@@ -80,6 +80,8 @@ export interface RecursiveCteConfig {
 	isAncestors: boolean;
 	maxDepth: number;
 	selectColumn: string;
+	/** How a value travels in the list. */
+	listValue?: (value: Node) => Node;
 	ctx: ExpressionCompilerContext;
 }
 
@@ -425,36 +427,31 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		ctx.dbCasing ?? 'preserve',
 		{ kind: 'column', table, column: selectColumn },
 	);
+	const selected: Node = {
+		ColumnRef: {
+			fields: [
+				{ String: { sval: cteAlias } },
+				{ String: { sval: dbSelectCol } },
+			],
+		},
+	};
 	const finalSelect: SelectStmt = {
 		targetList: [
 			{
 				ResTarget: {
 					val: coalesceExpr([
-						funcCall(
-							'json_agg',
-							[
-								{
+						funcCall('json_agg', [config.listValue?.(selected) ?? selected], {
+							orderBy: [
+								sortBy({
 									ColumnRef: {
 										fields: [
 											{ String: { sval: cteAlias } },
-											{ String: { sval: dbSelectCol } },
+											{ String: { sval: '__depth' } },
 										],
 									},
-								},
+								}),
 							],
-							{
-								orderBy: [
-									sortBy({
-										ColumnRef: {
-											fields: [
-												{ String: { sval: cteAlias } },
-												{ String: { sval: '__depth' } },
-											],
-										},
-									}),
-								],
-							},
-						),
+						}),
 						// Empty array fallback: '[]'::json
 						emptyJsonArrayNode(),
 					]),

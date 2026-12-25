@@ -7,6 +7,7 @@
  * Part of NQLM (NQL CLI Migration) - Block 2
  */
 
+import type { showIncludedValues } from '@dbsp/adapter-pgsql/internal';
 import {
 	extractPseudoColumnKeywords,
 	type ModelIR,
@@ -161,6 +162,8 @@ export interface NqlCompileOnlyResult {
 	planReport?: PlanReport;
 	/** How the compiled SQL returns included rows. */
 	includePayloads?: PlanReport['includePayloads'];
+	/** How the compiled SQL returns the values of relation lists. */
+	listReads?: Parameters<typeof showIncludedValues>[2];
 }
 
 /**
@@ -202,6 +205,7 @@ export async function compileNqlToSql(
 	// pgsql-parser has issues with ESM dynamic requires, so we defer its import
 	// until it's actually needed (CLI-PGSQL-LAZY-LOAD)
 	const { createPgCompileOnlyAdapter } = await import('@dbsp/adapter-pgsql');
+	const { listReadsFor } = await import('@dbsp/adapter-pgsql/internal');
 
 	// Create compile-only adapter for SQL generation (no DB connection needed)
 	const adapter = createPgCompileOnlyAdapter({
@@ -264,6 +268,7 @@ export async function compileNqlToSql(
 			intentType,
 			...(hasWrites && { hasWrites }),
 			includePayloads: result.hydrationPlan?.includePayloads,
+			listReads: listReadsFor(result),
 			intent: summary,
 			...(read
 				? { planReport: read.planReport }

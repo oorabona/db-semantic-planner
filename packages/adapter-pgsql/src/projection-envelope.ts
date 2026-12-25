@@ -44,6 +44,7 @@ import {
 	fixedResultSlots,
 	inheritedProjection,
 	inheritedRequest,
+	type ListRead,
 	mergedRequest,
 	type RequestedRead,
 	type ResultProjection,
@@ -1521,6 +1522,7 @@ export function expressionColumn(
 export function finalizeEnvelope<T = unknown>(
 	env: ProjectionEnvelope,
 	mode: 'read' | 'write' = 'read',
+	listReads?: readonly ListRead[],
 ): CompiledQuery<T> {
 	const columnMetadata = new Map<string, CompiledColumnMetadata>();
 	const outputKeyMap = new Map<string, string>();
@@ -1568,11 +1570,14 @@ export function finalizeEnvelope<T = unknown>(
 		parameterSources: env.parameters,
 		columnMetadata,
 		outputKeyMap,
-		...((resultProjection !== undefined || arrayInput !== undefined) && {
+		...((resultProjection !== undefined ||
+			arrayInput !== undefined ||
+			listReads?.length) && {
 			resultProjection: encodeResultProjection(
 				sql,
 				resultProjection,
 				arrayInput,
+				listReads?.length ? listReads : undefined,
 			),
 		}),
 		...(env.hydrationPlan !== undefined
