@@ -1,13 +1,18 @@
-import { createOrm } from '@dbsp/core';
+import { createOrm, type ModelIR, ref, schema } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	categoriesModel,
 	closeTestDb,
 	createCategoriesSchema,
+	createSchema,
 	dropCategoriesSchema,
+	dropSchema,
+	execInSchema,
 	getTestAdapter,
 	seedCategoriesData,
 } from './testkit/index.js';
+
+afterAll(closeTestDb);
 
 describe('NQL binding recursive relation columns E2E', () => {
 	const SCHEMA = 'nql_binding_recursive_e2e';
@@ -20,7 +25,6 @@ describe('NQL binding recursive relation columns E2E', () => {
 
 	afterAll(async () => {
 		await dropCategoriesSchema(SCHEMA);
-		await closeTestDb();
 	});
 
 	it('executes ascendant and descendant scalar columns from a binding', async () => {
@@ -123,6 +127,201 @@ c
 		]);
 		expect(new Set(rows[0]?.descendantNames).size).toBe(
 			rows[0]?.descendantNames.length,
+		);
+	});
+});
+
+/**
+ * The rows, the same for every case:
+ *
+ *   manager_id:  1 <- 2 <- 4     mentor_id:  1 <- 3 <- 5
+ *   lead_code:   10 (row 1) <- row 5
+ */
+describe('NQL binding over a table with several hierarchies', () => {
+	const SCHEMA = 'nql_binding_hierarchies_e2e';
+	const id = { type: 'integer', primaryKey: true } as const;
+	const roles = (name: string) => ({
+		parent: name,
+		children: `${name}s`,
+		ancestors: `${name}_ancestors`,
+		descendants: `${name}_descendants`,
+	});
+	const manager_id = ref('employees', {
+		nullable: true,
+		roles: roles('manager'),
+	});
+	const mentor_id = ref('employees', {
+		nullable: true,
+		roles: roles('mentor'),
+	});
+	const lead_code = ref('employees', {
+		references: ['code'],
+		nullable: true,
+		roles: roles('lead'),
+	});
+	const code = { type: 'integer', unique: true } as const;
+	const managerFirst = schema({ employees: { id, manager_id, mentor_id } });
+	const mentorFirst = schema({ employees: { id, mentor_id, manager_id } });
+	const managerOnly = schema({ employees: { id, manager_id } });
+	const leadOnly = schema({ employees: { id, code, lead_code } });
+
+	const read = async (
+		db: { readonly model: ModelIR },
+		columns: string,
+		query: string,
+	) =>
+		createOrm({ model: db.model, adapter: await getTestAdapter() })
+			.withSchema(SCHEMA)
+			.nql([
+				`employees | select ${columns} | bind e\ne | ${query}`,
+			] as unknown as TemplateStringsArray)
+			.all();
+
+	beforeAll(async () => {
+		await dropSchema(SCHEMA);
+		await createSchema(SCHEMA);
+		await execInSchema(
+			SCHEMA,
+			`CREATE TABLE employees (
+				id integer PRIMARY KEY,
+				code integer UNIQUE,
+				manager_id integer REFERENCES employees,
+				mentor_id integer REFERENCES employees,
+				lead_code integer REFERENCES employees (code)
+			)`,
+		);
+		await execInSchema(
+			SCHEMA,
+			`INSERT INTO employees VALUES
+				(1, 10, NULL, NULL, NULL),
+				(2, 20, 1, NULL, NULL),
+				(3, 30, NULL, 1, NULL),
+				(4, 40, 2, NULL, NULL),
+				(5, 50, NULL, 3, 10)`,
+		);
+	});
+
+	afterAll(async () => {
+		await dropSchema(SCHEMA);
+	});
+
+	it.each([
+		['manager_id first', managerFirst],
+		['mentor_id first', mentorFirst],
+	])('follows the hierarchy that a role names, with %s', async (_, db) => {
+		const columns = 'id, manager_id, mentor_id';
+		expect(
+			await read(
+				db,
+				columns,
+				'where id = 1 | select manager_descendants.id, mentor_descendants.id',
+			),
+		).toEqual([
+			{ 'manager_descendants.id': [2, 4], 'mentor_descendants.id': [3, 5] },
+		]);
+		expect(
+			await read(
+				db,
+				columns,
+				'where id in (4, 5) | select id, manager_ancestors.id as managers, mentor_ancestors.id as mentors | order by id',
+			),
+		).toEqual([
+			{ id: 4, managers: [2, 1], mentors: [] },
+			{ id: 5, managers: [], mentors: [3, 1] },
+		]);
+	});
+
+	it('stops at the depth written after the name of a role', async () => {
+		expect(
+			await read(
+				managerFirst,
+				'id, manager_id, mentor_id',
+				'where id = 1 | select mentor_descendants[1].id as below',
+			),
+		).toEqual([{ below: [3] }]);
+		await expect(
+			read(
+				managerFirst,
+				'id, manager_id, mentor_id',
+				'select mentor_descendants[101].id',
+			),
+		).rejects.toThrow(
+			'Invalid depth hint [101]: must be an integer between 1 and 100.',
+		);
+	});
+
+	it.each([
+		[
+			'descendant',
+			"'manager_descendants' (manager_id), 'mentor_descendants' (mentor_id)",
+		],
+		[
+			'ascendant',
+			"'manager_ancestors' (manager_id), 'mentor_ancestors' (mentor_id)",
+		],
+	])('refuses %s, which may mean two hierarchies', async (keyword, names) => {
+		await expect(
+			read(
+				managerFirst,
+				'id, manager_id, mentor_id',
+				`where id = 1 | select id, ${keyword}.id`,
+			),
+		).rejects.toThrow(
+			`table 'employees' has several hierarchies, and '${keyword}' does not say which one to follow. Use the name of one: ${names}`,
+		);
+	});
+
+	it('refuses descendant when the binding holds the column of one hierarchy only', async () => {
+		await expect(
+			read(managerFirst, 'id, manager_id', 'select ascendant.id'),
+		).rejects.toThrow("'ascendant' does not say which one to follow");
+	});
+
+	it('names the column that the binding lacks to follow a role', async () => {
+		await expect(
+			read(managerFirst, 'id, manager_id', 'select mentor_ancestors.id'),
+		).rejects.toThrow(
+			"recursive traversal 'mentor_ancestors' self-ref FK column 'mentor_id' is not projected as a direct source-column projection by binding 'e' (available columns: id, manager_id)",
+		);
+	});
+
+	it('reads the only hierarchy of a table under both names', async () => {
+		expect(
+			await read(
+				managerOnly,
+				'id, manager_id',
+				'where id = 1 | select descendant.id, manager_descendants.id',
+			),
+		).toEqual([{ 'descendant.id': [2, 4], 'manager_descendants.id': [2, 4] }]);
+	});
+
+	it('follows a foreign key to a unique column', async () => {
+		const columns = 'id, code, lead_code';
+		expect(
+			await read(
+				leadOnly,
+				columns,
+				'where id = 1 | select descendant.id, lead_descendants.id',
+			),
+		).toEqual([{ 'descendant.id': [5], 'lead_descendants.id': [5] }]);
+		expect(
+			await read(
+				leadOnly,
+				columns,
+				'where id = 5 | select ascendant.id, lead_ancestors.id',
+			),
+		).toEqual([{ 'ascendant.id': [1], 'lead_ancestors.id': [1] }]);
+	});
+
+	it('does not advise a name in a condition, where none is read', async () => {
+		await expect(
+			read(
+				managerFirst,
+				'id, manager_id, mentor_id',
+				'where descendant.id = 2 | select id',
+			),
+		).rejects.toThrow(
+			"Query 'e' reads from an NQL binding and cannot use pseudo-column traversals (descendant). Relation constructs require a physical model table, not a CTE binding.",
 		);
 	});
 });

@@ -226,6 +226,13 @@ function splitNqlQueries(content: string): string[] {
 	}
 	if (pending) contLines.push(pending.trimEnd());
 
+	// Keep a binding with the statement that reads it.
+	for (let i = contLines.length - 2; i >= 0; i--) {
+		if (/\|\s*bind\s+\w+$/.test(contLines[i]!) && contLines[i + 1]) {
+			contLines.splice(i, 2, `${contLines[i]}\n${contLines[i + 1]}`);
+		}
+	}
+
 	// Second pass: join multi-line CTE blocks into a single logical line.
 	//
 	// Multi-line CTE patterns found in NQL docs:
@@ -338,8 +345,9 @@ function isCompilableNql(nql: string): boolean {
 	// Skip raw SQL escape hatches
 	if (trimmed.startsWith('!')) return false;
 
-	// Skip bind (multi-statement context, not supported in compile-only)
-	if (trimmed.includes('| bind ')) return false;
+	// Skip a bind without the statement that reads it, and one that a write reads
+	if (/\| bind \w+(\n(insert|update|delete|upsert)\b.*)?$/i.test(trimmed))
+		return false;
 
 	// Skip EXISTS subquery (not supported in NQL)
 	if (trimmed.includes('where exists (')) return false;
@@ -409,6 +417,13 @@ function compileQuery(
 		throw new Error(
 			`NQL parse failed: ${compiled.errors.map((e) => e.message).join(', ')}`,
 		);
+	}
+
+	if (compiled.ast.bindings?.size) {
+		const result = createPgCompileOnlyAdapter().compile(compiled.ast, {
+			model: schemaObj.model,
+		});
+		return { sql: result.sql, params: result.parameters };
 	}
 
 	const planReport = plan(compiled.ast.query, schemaObj.model, {

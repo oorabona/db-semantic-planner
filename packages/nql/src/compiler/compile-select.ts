@@ -51,6 +51,7 @@ import type {
 } from '../parser/ast.js';
 import { compileSubquery } from './compile-query.js';
 import {
+	assertDepthHint,
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
 	coerceToStringKey,
@@ -703,13 +704,7 @@ function compileMultiSegmentPath(
 						`Only recursive traversals support depth hints.`,
 				);
 			}
-			/* v8 ignore start — defensive: parser produces valid finite integers for depth hints -- @preserve */
-			if (!Number.isFinite(depthHint) || depthHint < 1 || depthHint > 100) {
-				throw new Error(
-					`Invalid depth hint [${depthHint}]: must be an integer between 1 and 100.`,
-				);
-			}
-			/* v8 ignore stop -- @preserve */
+			assertDepthHint(depthHint);
 		}
 
 		const traversals: string[] = [firstSegment];
@@ -735,7 +730,7 @@ function compileMultiSegmentPath(
 				? resolveBindingRecursiveRelationColumn(
 						ctx,
 						ctx.currentFromTable,
-						firstSegment,
+						segments[0]!,
 						targetColumn,
 						depthHint,
 					)
@@ -805,6 +800,7 @@ function compileMultiSegmentPath(
 		ctx.currentFromTable,
 		segments.slice(0, -1),
 		column,
+		expr.depthHint,
 	);
 	if (!bindingRelation) {
 		assertNoBindingRelationConstruct(

@@ -271,6 +271,17 @@ function recursiveMaxDepth(recursive: unknown): number | undefined {
 		: undefined;
 }
 
+function pseudoColumnKeyword(
+	pseudoColumn: ColumnValidatorPseudoColumn,
+	direction: RecursiveDirection,
+): string | undefined {
+	return (
+		direction === 'up'
+			? pseudoColumn.ascendantKeyword
+			: pseudoColumn.descendantKeyword
+	)?.toLowerCase();
+}
+
 function pseudoColumnMatchesSelfRef(
 	pseudoColumn: ColumnValidatorPseudoColumn,
 	sourceTable: string,
@@ -444,6 +455,11 @@ function manyToManyVirtualRelationForBinding(
 	};
 }
 
+/**
+ * One hierarchy of the binding's source table under its own name, and the
+ * generic keyword (`ascendant`, `descendant`) when no other hierarchy of the
+ * table answers to it.
+ */
 function recursiveVirtualRelationForBinding(
 	relation: ReturnType<
 		NonNullable<CompilerContext['validator']>['getRelation']
@@ -451,7 +467,12 @@ function recursiveVirtualRelationForBinding(
 	sourceTable: string,
 	directProjectionLineage: readonly NqlBindingColumnLineage[],
 	pseudoColumns: readonly ColumnValidatorPseudoColumn[],
-): NqlBindingVirtualRelation | undefined {
+):
+	| {
+			readonly named: NqlBindingVirtualRelation;
+			readonly generic: NqlBindingVirtualRelation | undefined;
+	  }
+	| undefined {
 	const direction = recursiveDirection(relation?.recursive);
 	if (!relation || !direction) return undefined;
 	if (relation.source !== relation.target || relation.source !== sourceTable) {
@@ -499,11 +520,11 @@ function recursiveVirtualRelationForBinding(
 				: [DEFAULT_RELATION_TARGET_COLUMN],
 	);
 	if (!selfRefColumn || !targetKeyColumn) return undefined;
-	const relationName =
-		direction === 'up'
-			? pseudoColumn.ascendantKeyword
-			: pseudoColumn.descendantKeyword;
-	if (!relationName) return undefined;
+	const keyword = pseudoColumnKeyword(pseudoColumn, direction);
+	const sharesKeyword =
+		pseudoColumns.filter(
+			(candidate) => pseudoColumnKeyword(candidate, direction) === keyword,
+		).length > 1;
 	const seedColumn = direction === 'up' ? selfRefColumn : targetKeyColumn;
 	const sourceProjection = findDirectSourceProjection(
 		sourceTable,
@@ -511,8 +532,8 @@ function recursiveVirtualRelationForBinding(
 		directProjectionLineage,
 	);
 	if (!sourceProjection) return undefined;
-	return {
-		relation: relationName.toLowerCase(),
+	const named: NqlBindingVirtualRelation = {
+		relation: relation.name,
 		sourceTable,
 		targetTable: relation.target,
 		sourceColumn: [sourceProjection.outputColumn],
@@ -526,6 +547,13 @@ function recursiveVirtualRelationForBinding(
 			selfRefColumn,
 			targetKeyColumn,
 		},
+	};
+	return {
+		named,
+		generic:
+			keyword === undefined || sharesKeyword
+				? undefined
+				: { ...named, relation: keyword },
 	};
 }
 
@@ -606,6 +634,8 @@ function getBindingRelationFilterMetadata(
 	}
 	const sourceTable = intent.from;
 	const relations: NqlBindingVirtualRelation[] = [];
+	const hierarchies: NqlBindingVirtualRelation[] = [];
+	const genericHierarchies: NqlBindingVirtualRelation[] = [];
 	const scalarRelations: NqlBindingVirtualRelation[] = [];
 	const relationNames = new Set(
 		ctx.validator
@@ -620,7 +650,12 @@ function getBindingRelationFilterMetadata(
 			outputSchema.directProjectionLineage ?? [],
 			ctx.validator?.getPseudoColumns(sourceTable) ?? [],
 		);
-		if (recursiveRelation) scalarRelations.push(recursiveRelation);
+		if (recursiveRelation) {
+			hierarchies.push(recursiveRelation.named);
+			if (recursiveRelation.generic) {
+				genericHierarchies.push(recursiveRelation.generic);
+			}
+		}
 		const virtualRelation = virtualRelationForBinding(
 			relation,
 			sourceTable,
@@ -638,7 +673,12 @@ function getBindingRelationFilterMetadata(
 		sourceTable,
 		directProjectionLineage: outputSchema.directProjectionLineage,
 		relations,
-		scalarRelations,
+		// The first match answers: a declared name comes before a generic keyword.
+		scalarRelations: [
+			...hierarchies,
+			...genericHierarchies,
+			...scalarRelations,
+		],
 	};
 }
 
@@ -661,18 +701,6 @@ function validateBindingFinalPath(
 
 	const firstSegment = segments[0]!;
 	if (ctx.pseudoColumnKeywords.has(firstSegment.toLowerCase())) {
-		if (
-			segments.length === 2 &&
-			resolveBindingRecursiveRelationColumn(
-				ctx,
-				bindingName,
-				firstSegment,
-				segments[1]!,
-				expr.depthHint,
-			)
-		) {
-			return;
-		}
 		assertNoBindingRelationConstruct(
 			ctx,
 			bindingName,
@@ -959,6 +987,7 @@ function validateBindingFinalSelectClause(
 							bindingName,
 							segments.slice(0, -1),
 							segments.at(-1)!,
+							item.expression.depthHint,
 						);
 					}
 				} else {

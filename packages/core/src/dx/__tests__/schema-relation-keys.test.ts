@@ -53,6 +53,14 @@ it('resolves a self-reference to a unique non-primary key', () => {
 			targetKey: ['slug'],
 		});
 	}
+	expect(
+		model
+			.getTable('nodes')
+			?.pseudoColumns?.map(({ foreignKeyColumn, targetColumn }) => ({
+				foreignKeyColumn,
+				targetColumn,
+			})),
+	).toEqual([{ foreignKeyColumn: 'parentSlug', targetColumn: 'slug' }]);
 });
 
 it('resolves an ordinary ref using the documented id default', () => {

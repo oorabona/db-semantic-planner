@@ -481,24 +481,55 @@ export class ColumnValidator {
 		sourceTable: string,
 		metadata: NqlBindingRelationFilterMetadata,
 	): string | undefined {
-		const lowerRelationName = relationName.toLowerCase();
-		const pseudoColumn = this.getPseudoColumns(sourceTable).find(
-			(candidate) =>
-				candidate.ascendantKeyword?.toLowerCase() === lowerRelationName ||
-				candidate.descendantKeyword?.toLowerCase() === lowerRelationName,
-		);
-		if (!pseudoColumn) return undefined;
-		const direction =
-			pseudoColumn.ascendantKeyword?.toLowerCase() === lowerRelationName
-				? 'up'
-				: 'down';
-		const recursiveRelations = this.getRelationsFrom(sourceTable).filter(
+		const hierarchies = this.getRelationsFrom(sourceTable).filter(
 			(relation) =>
 				relation.recursive !== undefined &&
 				relation.source === relation.target &&
-				relation.source === sourceTable &&
-				ColumnValidator.recursiveDirection(relation.recursive) === direction,
+				relation.source === sourceTable,
 		);
+		const named = hierarchies.find(
+			(relation) => relation.name === relationName,
+		);
+		const lowerRelationName = relationName.toLowerCase();
+		const pseudoColumns = this.getPseudoColumns(sourceTable);
+		const namedFkColumns = toColumnList(named?.foreignKey);
+		const matching = pseudoColumns.filter((candidate) => {
+			if (!named) {
+				return (
+					candidate.ascendantKeyword?.toLowerCase() === lowerRelationName ||
+					candidate.descendantKeyword?.toLowerCase() === lowerRelationName
+				);
+			}
+			const fkColumn = candidate.foreignKeyColumn;
+			return (
+				fkColumn === undefined ||
+				namedFkColumns.length === 0 ||
+				namedFkColumns.some((column) =>
+					ColumnValidator.columnsMatch(fkColumn, column),
+				)
+			);
+		});
+		const pseudoColumn = matching[0];
+		if (!pseudoColumn) return undefined;
+		const direction = named
+			? ColumnValidator.recursiveDirection(named.recursive)
+			: pseudoColumn.ascendantKeyword?.toLowerCase() === lowerRelationName
+				? 'up'
+				: 'down';
+		const recursiveRelations = named
+			? [named]
+			: hierarchies.filter(
+					(relation) =>
+						ColumnValidator.recursiveDirection(relation.recursive) ===
+						direction,
+				);
+		if (!named && matching.length > 1 && recursiveRelations.length > 1) {
+			const names = recursiveRelations.map(
+				(relation) =>
+					`'${relation.name}' (${toColumnList(relation.foreignKey).join(', ')})`,
+			);
+			return `table '${sourceTable}' has several hierarchies, and '${relationName}' does not say which one to follow. Use the name of one: ${names.join(', ')}`;
+		}
 		if (recursiveRelations.length === 0) {
 			return `recursive traversal '${relationName}' is missing recursive relation metadata for direction '${direction}' (ref-#193)`;
 		}

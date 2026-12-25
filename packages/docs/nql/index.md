@@ -1485,6 +1485,20 @@ SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n
 ```
 </details>
 
+### A Hierarchy after `bind`
+
+A role also reads the hierarchy of each row of a binding, in a column of the `select`:
+
+```nql
+employees | select id, name, managerId | bind staff
+staff | select name, allReports.name
+```
+
+- The column holds the values alone, nearest level first and without `depth`: `{ "name": "Ada", "allReports.name": ["Grace", "Linus"] }`. `allReports[1].name` stops at the first level.
+- The binding must select the column that the walk starts from: the foreign key (`managerId`) for `managementChain`, the key it references (`id`) for `allReports`.
+- `ascendant` and `descendant` stand for the two directions of the only hierarchy of a table. When the table has several, they are refused with the names to use.
+- Elsewhere in a query that reads a binding, such as `where` or `order by`, a hierarchy is refused.
+
 ---
 
 ## Range Types
