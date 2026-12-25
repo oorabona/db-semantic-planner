@@ -17,6 +17,8 @@ interface PgCheckout {
 	fatal?: Error;
 	/** Set once the connection is known to be lost. */
 	lost?: Error;
+	/** Set when one dbsp operation alone sends statements on the client. */
+	exclusive?: true;
 	stopListening(): void;
 }
 
@@ -85,6 +87,20 @@ export function connectPgCheckout(
 				if (client) deliver(watchPgCheckout(client));
 			}, reject);
 	});
+}
+
+/**
+ * Says that the operation that took this client is alone to use it, until its
+ * release, and waits for each statement before it sends the next. The status
+ * of the last answer then tells whether a transaction is open.
+ */
+export function keepPgCheckoutExclusive(client: object): void {
+	const checkout = checkouts.get(client);
+	if (checkout !== undefined) checkout.exclusive = true;
+}
+
+export function isExclusivePgCheckout(client: object): boolean {
+	return checkouts.get(client)?.exclusive === true;
 }
 
 /** The loss of a client dbsp took from a pool, or `undefined` while it works. */

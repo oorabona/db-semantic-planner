@@ -605,8 +605,8 @@ tables when all of this holds:
 - the role may create temporary tables;
 - the program has no [application steps](#application-steps), which send queries of their own.
 
-It was 70 to 81 on the schemas we measured, with foreign keys, CHECKs, defaults, indexes and
-sequences. An automated test keeps it at 85 or less on such schemas. An apply reads the ledger one
+It was 53 to 64 on the schemas we measured, with foreign keys, CHECKs, defaults, indexes and
+sequences. An automated test keeps it at 70 or less on such schemas. An apply reads the ledger one
 object at a time, about eight queries per table, because it decides on what it reads at that moment.
 
 A call sends more queries when:

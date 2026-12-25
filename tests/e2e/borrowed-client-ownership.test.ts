@@ -1329,6 +1329,36 @@ describe('PgAdapter borrowed client ownership', () => {
 		expect(await itemIds()).toEqual([45, 46]);
 	});
 
+	it('keeps a transaction usable when its BEGIN was only queued on the borrowed client', async () => {
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		let committed = false;
+		try {
+			// The client still says that no transaction is open.
+			await client.query('SELECT 1');
+			const begun = client.query('BEGIN');
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			await expect(
+				adapter.introspect({ schema: 'bad\u0000schema' }),
+			).rejects.toThrow();
+			await begun;
+
+			await client.query(
+				`INSERT INTO "${SCHEMA}".items (id, label) VALUES ($1, $2)`,
+				[47, 'after introspect failure behind a queued BEGIN'],
+			);
+			await client.query('COMMIT');
+			committed = true;
+		} finally {
+			if (!committed) {
+				await client.query('ROLLBACK').catch(() => undefined);
+			}
+			client.release();
+		}
+
+		expect(await itemIds()).toEqual([47]);
+	});
+
 	it('rolls back an unawaited nested transaction that failed before the parent closes', async () => {
 		const pool = await getTestPool();
 		const client = await pool.connect();

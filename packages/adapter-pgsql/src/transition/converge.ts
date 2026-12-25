@@ -68,7 +68,11 @@ import {
 	PgPhysicalModelInputError,
 } from '../physical-model/index.js';
 import { declaredPgUniqueConstraints } from '../physical-model/observed-constraints.js';
-import { connectPgCheckout, releasePgCheckout } from '../pool-checkout.js';
+import {
+	connectPgCheckout,
+	keepPgCheckoutExclusive,
+	releasePgCheckout,
+} from '../pool-checkout.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import { escapeDiagnosticText } from '../validate.js';
 import {
@@ -2859,6 +2863,7 @@ export async function convergePgPhysical(
 		}
 	}
 	const client = await connectPgCheckout(pool);
+	keepPgCheckoutExclusive(client);
 	let destroyReason:
 		| 'converge could not determine ledger lock acquisition'
 		| 'converge could not confirm ledger lock release'

@@ -21220,7 +21220,7 @@ describe('PostgreSQL schema migration', () => {
 
 		describe('sends the same number of queries for 2 and for 12 tables', () => {
 			/** What the guide promises. */
-			const MOST = 85;
+			const MOST = 70;
 
 			async function count(
 				database: pg.Pool,
@@ -21337,6 +21337,53 @@ describe('PostgreSQL schema migration', () => {
 				}
 			});
 		});
+
+		it('sends nothing that PostgreSQL refuses (#2054)', () =>
+			inSchema(removalPool, async (target) => {
+				const declared = {
+					...program(target, orders(2, { list: true })),
+					steps: [
+						{
+							kind: 'assert' as const,
+							id: 'amounts',
+							digest: 'v1',
+							phase: 'after-generated-ddl' as const,
+							owns: {
+								checks: [{ table: 'orders_0', name: 'orders_0_amount_check' }],
+							},
+							inspect: async () => 'healthy' as const,
+							apply: async () => undefined,
+						},
+					],
+				};
+				await migratePg(
+					removalPool,
+					program(target, orders(2, { list: true })),
+					{
+						initialize: 'pristine',
+					},
+				);
+				const own = new pg.Pool({ connectionString: removalUrl, max: 1 });
+				const refused: unknown[] = [];
+				own.on('connect', (client) => {
+					const query = client.query.bind(client) as (
+						...args: unknown[]
+					) => Promise<unknown>;
+					client.query = ((...args: unknown[]) =>
+						query(...args).catch((error: unknown) => {
+							refused.push([args[0], (error as { code?: unknown }).code]);
+							throw error;
+						})) as typeof client.query;
+				});
+				try {
+					await expect(
+						migratePg(own, declared, { mode: 'check' }),
+					).resolves.toEqual({ kind: 'no-drift' });
+				} finally {
+					await own.end();
+				}
+				expect(refused).toEqual([]);
+			}));
 
 		/** Two applied tables and sequences; `work` then changes what is live. */
 		const applied = <T>(work: (target: string) => Promise<T>) =>
