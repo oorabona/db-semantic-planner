@@ -633,15 +633,15 @@ A call sends more queries when:
 The time of a call has two parts, which dbsp does not report apart: its own work, and the work of
 your [application steps](#application-steps). To see them, time the whole call, and add up the time
 spent inside each `inspect` and `apply` you wrote; the rest is dbsp. That rest includes what dbsp
-does for the steps. A check reads the ledger records of all steps with one query, and the current role
-once when a step has a record, whatever the number of steps. Each `assert` that it inspects adds a few queries, plus
-those of your `inspect`. The CHECKs that an `assert` [owns](#owned-surfaces) are compared together,
-whatever the number of tables: about 20 to 35 more queries for that step when the role may create
-temporary tables and PostgreSQL accepts every expression and every common read. Otherwise the number
-grows with the number of tables. An apply that runs a step reads the ledger for each step, and its
-owned CHECKs one table at a time: about 20 queries per table, and more when PostgreSQL must read a text
-a second time. It compares them before the step's
-`inspect`, and again after its `apply` when there was something to repair.
+does for the steps. A check reads the ledger records of all steps with one query, and the current
+role at most once, whatever the number of steps. Each `assert` that it inspects adds a few queries,
+plus those of your `inspect`. The CHECKs that an `assert` [owns](#owned-surfaces) are compared
+together, whatever the number of tables: about 20 to 35 more queries for that step when the role may
+create temporary tables and PostgreSQL accepts every expression and every common read. Otherwise the
+number grows with the number of tables. An apply that runs a step reads the ledger for each step,
+and its owned CHECKs one table at a time: about 20 queries for a table with one CHECK, more for each
+other CHECK, and more when PostgreSQL must read a text a second time. It compares them before the
+step's `inspect`, and again after its `apply` when there was something to repair.
 
 If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
 fails at once. When the expressions were sent together, the error says how many expression texts were
