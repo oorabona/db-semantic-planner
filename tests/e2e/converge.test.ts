@@ -21338,10 +21338,33 @@ describe('PostgreSQL schema migration', () => {
 			});
 		});
 
-		it('sends nothing that PostgreSQL refuses (#2054)', () =>
+		/** What PostgreSQL refuses, by statement and code, while `work` runs. */
+		async function refusedDuring(work: (own: pg.Pool) => Promise<void>) {
+			const own = new pg.Pool({ connectionString: removalUrl, max: 1 });
+			const refused: unknown[] = [];
+			own.on('connect', (client) => {
+				const query = client.query.bind(client) as (
+					...args: unknown[]
+				) => Promise<unknown>;
+				client.query = ((...args: unknown[]) =>
+					query(...args).catch((error: unknown) => {
+						refused.push([args[0], (error as { code?: unknown }).code]);
+						throw error;
+					})) as typeof client.query;
+			});
+			try {
+				await work(own);
+			} finally {
+				await own.end();
+			}
+			return refused;
+		}
+
+		it('sends no savepoint outside a transaction when nothing drifts (#2054)', () =>
 			inSchema(removalPool, async (target) => {
+				const plain = program(target, orders(2, { list: true }));
 				const declared = {
-					...program(target, orders(2, { list: true })),
+					...plain,
 					steps: [
 						{
 							kind: 'assert' as const,
@@ -21356,35 +21379,14 @@ describe('PostgreSQL schema migration', () => {
 						},
 					],
 				};
-				await migratePg(
-					removalPool,
-					program(target, orders(2, { list: true })),
-					{
-						initialize: 'pristine',
-					},
-				);
-				const own = new pg.Pool({ connectionString: removalUrl, max: 1 });
-				const refused: unknown[] = [];
-				own.on('connect', (client) => {
-					const query = client.query.bind(client) as (
-						...args: unknown[]
-					) => Promise<unknown>;
-					client.query = ((...args: unknown[]) =>
-						query(...args).catch((error: unknown) => {
-							refused.push([args[0], (error as { code?: unknown }).code]);
-							throw error;
-						})) as typeof client.query;
+				await migratePg(removalPool, plain, { initialize: 'pristine' });
+				const refused = await refusedDuring(async (own) => {
+					for (const mode of ['check', 'apply'] as const)
+						await expect(
+							migratePg(own, declared, { mode }),
+						).resolves.toMatchObject({ kind: 'no-drift' });
 				});
-				try {
-					await expect(
-						migratePg(own, declared, { mode: 'check' }),
-					).resolves.toEqual({ kind: 'no-drift' });
-					expect(refused).toEqual([]);
-					await migratePg(own, declared);
-					expect(refused).toEqual([]);
-				} finally {
-					await own.end();
-				}
+				expect(refused).toEqual([]);
 			}));
 
 		/** Two applied tables and sequences; `work` then changes what is live. */

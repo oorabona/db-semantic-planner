@@ -1339,6 +1339,9 @@ describe('PgAdapter borrowed client ownership', () => {
 			const adapter = createPgAdapter(client, { borrowedClient: true });
 			await Promise.all([
 				client.query('BEGIN'),
+				client.query(
+					`INSERT INTO "${SCHEMA}".items (id, label) VALUES (46, 'before')`,
+				),
 				expect(
 					adapter.introspect({ schema: 'bad\u0000schema' }),
 				).rejects.toMatchObject({ code: '22021' }),
@@ -1357,7 +1360,7 @@ describe('PgAdapter borrowed client ownership', () => {
 			client.release();
 		}
 
-		expect(await itemIds()).toEqual([47]);
+		expect(await itemIds()).toEqual([46, 47]);
 	});
 
 	it('undoes only its scratch work when the BEGIN was only queued on the borrowed client', async () => {
@@ -1370,17 +1373,18 @@ describe('PgAdapter borrowed client ownership', () => {
 				borrowedClient: true,
 				managedTransactions: true,
 			});
-			await Promise.all([
+			const [, , scratchRows] = await Promise.all([
 				client.query('BEGIN'),
 				client.query(
 					`INSERT INTO "${SCHEMA}".items (id, label) VALUES (48, 'caller')`,
 				),
 				adapter.withScratchScope((scratch) =>
 					scratch.executeRaw(
-						`INSERT INTO "${SCHEMA}".items (id, label) VALUES (49, 'scratch')`,
+						`INSERT INTO "${SCHEMA}".items (id, label) VALUES (49, 'scratch') RETURNING id`,
 					),
 				),
 			]);
+			expect(scratchRows).toEqual([{ id: 49 }]);
 			await client.query('COMMIT');
 			committed = true;
 		} finally {
