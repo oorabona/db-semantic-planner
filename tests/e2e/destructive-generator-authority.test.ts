@@ -3618,7 +3618,17 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				}
 			} finally {
 				await other.end();
-				await pool.query(`DROP DATABASE ${quote(otherDatabase)} WITH (FORCE)`);
+				// A closed connection leaves the server a moment later; a forced drop
+				// would kill it while its client ends and raise an unhandled error.
+				for (let attempt = 0; attempt < 100; attempt += 1) {
+					const { rows } = await pool.query(
+						'SELECT count(*)::int AS open FROM pg_catalog.pg_stat_activity WHERE datname = $1',
+						[otherDatabase],
+					);
+					if (rows[0].open === 0) break;
+					await new Promise((resolve) => setTimeout(resolve, 100));
+				}
+				await pool.query(`DROP DATABASE ${quote(otherDatabase)}`);
 			}
 			// Recorded with format 1: a change to one rendering without a format
 			// change fails here. Each row is planned on two databases.
