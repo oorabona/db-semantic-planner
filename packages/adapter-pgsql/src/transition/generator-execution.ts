@@ -666,6 +666,35 @@ function unownedObjectDetail(
 }
 
 /**
+ * Whether the closure reading under the lock differs from the one before it.
+ * An undecidable reading keeps only its first cause, so a change behind that
+ * cause is not seen.
+ */
+function closureMoved(
+	before: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+	locked: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+): boolean {
+	if (
+		before?.kind === 'all-contained-or-managed' &&
+		locked?.kind === 'all-contained-or-managed'
+	)
+		return before.closureDigest !== locked.closureDigest;
+	return !isDeepStrictEqual(unordered(before), unordered(locked));
+}
+
+/** A reading whose effects are compared as a set, not in row order. */
+function unordered(
+	closure: Awaited<ReturnType<typeof readPgRemovalEffectsClosure>> | undefined,
+): unknown {
+	return closure?.kind === 'reaches-unmanaged'
+		? {
+				...closure,
+				effects: closure.effects.map((effect) => JSON.stringify(effect)).sort(),
+			}
+		: closure;
+}
+
+/**
  * Executes the in-memory, just-presented generator material.  It never reads
  * a generator run back by id: that persisted row remains review-only.
  */
@@ -1934,7 +1963,11 @@ async function executeGeneratorPlanSteps(
 								lockedAuthority.containment.closureDigest ||
 							attachedPartition !== undefined)
 					) {
-						destructiveClosureReplanRequired = true;
+						// The advice says the two closure readings of this step differ.
+						destructiveClosureReplanRequired = closureMoved(
+							containment,
+							lockedAuthority.containment,
+						);
 						const decision = decideDestructiveDecision(
 							{ kind: 'removal', address },
 							{ ...lockedAuthority.evidence, containment: 'undecidable' },
