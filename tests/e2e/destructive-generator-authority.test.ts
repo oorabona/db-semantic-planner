@@ -3974,6 +3974,14 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 				'employees.area',
 				'teams.id a',
 			]);
+
+			const removal = await apply(
+				schema,
+				`{ employees: { ${ID} }, teams: { ${ID} } }`,
+				true,
+			);
+			expect(removal.plan.sql).toContain('DROP COLUMN "area";');
+			expect(removal.plan.sql).not.toContain('IDENTITY');
 		});
 
 		it.each([false, true])(

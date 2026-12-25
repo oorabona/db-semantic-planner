@@ -131,8 +131,8 @@ its statements.
   plan asks for your acceptance before it destroys something.
 - **An identity**, which the file has no way to declare, is left alone. `dbsp apply` applies the rest
   of the plan. One warning, printed after the plan or after the report that nothing else differs,
-  names the identity columns of the tables that the file declares. `dbsp verify` reports each one as
-  the warning `identity_mismatch`.
+  names each column that the file declares and whose identity stays. `dbsp verify` reports each one
+  as the warning `identity_mismatch`.
 
 To remove an identity, run `ALTER TABLE … ALTER COLUMN … DROP IDENTITY` on the table that carries it.
 When a partition inherits its identity, that is the partitioned table at the root. The next
@@ -147,7 +147,7 @@ you authorize it, while `adopt` and `readdress` refuse a table that has one.
 Other entry points treat such an identity in their own way:
 
 - `dbsp plan` makes no plan: preview it with
-  `dbsp apply --db <url> --schema-file <file> --dry-run`.
+  `dbsp apply --db <url> --schema-file <file> --schema <name> --dry-run`.
 - `migratePg` refuses with `unsupported-change`.
 - `comparePgDatabaseSchema` returns the change `alter_column_identity`, and `generateMigrationSQL`
   renders `DROP IDENTITY` for it. Leave the change out of the diff to keep the identity.
