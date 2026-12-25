@@ -124,6 +124,10 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 			expressionRefusal("'n'"),
 		],
 		[
+			"update employees set name = 'b' where id = 1 | select posts.id",
+			"The select after a mutation can only return columns of the written table, not 'posts.id'. Write the bare column name, or read 'posts.id' in a separate query.",
+		],
+		[
 			'update employees set level = 1 where id > 0 | select distinct level',
 			"The select after a mutation cannot be distinct: it returns every written row. Bind its rows with '| bind <name>' and read them in a following '<name> | select distinct ...'.",
 		],
@@ -162,6 +166,16 @@ update employees set level = 9 where id = 2 | select upper(name) as n`,
 		);
 		expect(await program.all()).toEqual([{ id: 1, n: 'B' }]);
 		expect(await rows()).toEqual([{ ...SEED[0], name: 'B' }, SEED[1]]);
+	});
+
+	it('returns a column qualified with the written table (#1858)', async () => {
+		const { db } = await watchedOrm();
+		const program = db.nql`update employees set name = 'b' where id = 1 | select employees.id, employees.name as n`;
+		expect(program.dump().sql).toBe(
+			'UPDATE nql_mutation_returning_e2e.employees SET name = $1 WHERE employees.id = $2 RETURNING employees.id AS id, employees.name AS n',
+		);
+		expect(await program.all()).toEqual([{ id: 1, n: 'b' }]);
+		expect(await rows()).toEqual([{ ...SEED[0], name: 'b' }, SEED[1]]);
 	});
 
 	it('computes an expression from the bound rows of the mutation', async () => {

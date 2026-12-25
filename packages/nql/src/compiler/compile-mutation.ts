@@ -505,6 +505,21 @@ function compileUpsertFrom(
  * the ONLY producer of alias info — `extractReturningColumns` derives its
  * collapsed name list from this, never the other way around.
  */
+/**
+ * The column of the written table that a select after a mutation names: a path
+ * starting with the name of that table reads its column; any other path is refused.
+ */
+function returnedColumn(field: string, table: string | undefined): string {
+	if (!field.includes('.')) return field;
+	const [first, column, ...rest] = field.split('.');
+	if (table !== undefined && first === table && rest.length === 0 && column)
+		return column;
+	throw new NqlSemanticException(
+		NqlErrorCodes.SEM_INVALID_SYNTAX,
+		`The select after a mutation can only return columns of the written table, not '${field}'. Write the bare column name, or read '${field}' in a separate query.`,
+	);
+}
+
 function extractReturningItems(
 	clause: NqlSelectClause,
 	ctx: CompilerContext,
@@ -538,16 +553,12 @@ function extractReturningItems(
 			return 'star';
 		}
 		if (item.type === 'expression') {
-			const field = expressionToField(item.expression);
+			const written = expressionToField(item.expression);
+			const field =
+				written === null ? null : returnedColumn(written, ctx.currentFromTable);
 			if (field) {
 				const aliased = item.alias !== undefined;
-				if (aliased && field.includes('.')) {
-					throw new NqlSemanticException(
-						NqlErrorCodes.SEM_INVALID_SYNTAX,
-						`Mutation RETURNING alias cannot use dotted source '${field}'.`,
-					);
-				}
-				if (ctx.currentFromTable && !field.includes('.')) {
+				if (ctx.currentFromTable) {
 					ctx.validator?.validateColumn(ctx.currentFromTable, field);
 				}
 				const output = item.alias ?? field;
