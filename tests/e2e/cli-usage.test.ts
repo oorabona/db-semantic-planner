@@ -377,6 +377,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			[
 				'.output csv',
 				"!SELECT chr(27) || '[2J' || chr(155) || chr(9) || 'x' AS v",
+				"!SELECT 'a' || chr(13) || 'b' || chr(127) || 'é' AS w",
 				'.output json',
 				"!SELECT chr(27) || '[2J' || chr(155) || chr(9) || 'x' AS v",
 				"!DO $$ BEGIN RAISE EXCEPTION 'refused%', chr(27) || '[2J'; END $$",
@@ -386,10 +387,13 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		const shown = execute(directory, repl, undefined, ['stdout']);
 		expect(shown.stdout).toContain('\nv\n\\u001b[2J\\u009b\tx\n');
 		expect(shown.stdout).toContain('"v": "\\u001b[2J\\u009b\\tx"');
+		expect(shown.stdout).toContain('a\\u000db\\u007fé');
 		expect(shown.stdout).toContain('refused\\u001b[2J\n');
+		expect(shown.stdout).not.toMatch(/[^\P{Cc}\n\t]/u);
 		const piped = execute(directory, repl);
 		expect(piped.stdout).toContain('\nv\n\u001b[2J\u009b\tx\n');
 		expect(piped.stdout).toContain('"v": "\\u001b[2J\u009b\\tx"');
+		expect(piped.stdout).toContain('a\rb\u007fé');
 		expect(piped.stdout).toContain('refused\u001b[2J\n');
 
 		const verify = ['verify', '--db', databaseUrl, '--schema-name', schema];
