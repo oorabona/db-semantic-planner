@@ -255,6 +255,7 @@ function compilerContextForValidator(
 		pseudoColumnKeywords: new Set(),
 		recursiveKeywords: new Set(),
 		validator,
+		namedQueries: new Map(),
 		bindingOutputColumns: new Map(),
 		bindingRelationFilters: new Map(),
 		params: {},
@@ -742,6 +743,12 @@ describe('binding-final query sources', () => {
 		expect(() =>
 			compileWithReusableCompiler(compiler, 'projected_users | select id'),
 		).toThrow(/Table 'projected_users' does not exist/);
+		expect(() =>
+			compileWithReusableCompiler(
+				compiler,
+				'users | where id in (projected_users)',
+			),
+		).toThrow(/Column 'projected_users' does not exist on table 'users'/);
 	});
 
 	it('clears virtual binding tables when a reused compiler compile throws', () => {
@@ -758,6 +765,12 @@ describe('binding-final query sources', () => {
 		expect(() =>
 			compileWithReusableCompiler(compiler, 'projected_users | select id'),
 		).toThrow(/Table 'projected_users' does not exist/);
+		expect(() =>
+			compileWithReusableCompiler(
+				compiler,
+				'users | where id in (projected_users)',
+			),
+		).toThrow(/Column 'projected_users' does not exist on table 'users'/);
 	});
 
 	it('accepts a final query FROM that references a declared bind name with schema validation enabled', () => {

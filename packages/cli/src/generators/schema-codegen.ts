@@ -112,6 +112,8 @@ function blockCommentText(s: string): string {
  * letters, digits, underscores, or $.
  */
 function quoteKey(name: string): string {
+	// A plain __proto__ key would set the prototype.
+	if (name === '__proto__') return "['__proto__']";
 	if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)) {
 		return name;
 	}
@@ -132,6 +134,12 @@ function emitDefault(d: unknown): string {
 	) {
 		return `{ sql: ${singleQuoteEscape((d as { sql: string }).sql)} }`;
 	}
+	if (
+		typeof d === 'object' &&
+		'sequence' in d &&
+		typeof d.sequence === 'string'
+	)
+		return `{ sequence: ${singleQuoteEscape(d.sequence)} }`;
 	throw new Error(
 		`[schema-codegen] Unrecognized default shape: ${JSON.stringify(d)}`,
 	);
@@ -222,6 +230,7 @@ function emitTableConstraints(
 		['indexes', options.indexes?.map(emitObject)],
 		['uniqueConstraints', options.uniqueConstraints?.map(emitObject)],
 		['foreignKeys', options.foreignKeys?.map(emitRef)],
+		['checkConstraints', options.checkConstraints?.map(emitObject)],
 	] as const;
 	const blocks = lists.flatMap(([key, items]) =>
 		items === undefined
@@ -231,6 +240,38 @@ function emitTableConstraints(
 				],
 	);
 	return [`\t${quoteKey(tableName)}: {\n${blocks.join(',\n')}\n\t}`];
+}
+
+/** The enums and sequences, as the fourth argument of schema(). */
+function emitExtras({ extras }: TranslatedSchema): string | undefined {
+	if (extras === undefined) return undefined;
+	const lists = [extras.enums, extras.sequences].map((items) =>
+		Object.entries(items ?? {}).map(
+			([name, value]) => `\t\t${quoteKey(name)}: ${emitValue('', value)}`,
+		),
+	);
+	const blocks = ['enums', 'sequences'].flatMap((key, index) => {
+		const items = lists[index] ?? [];
+		return items.length === 0
+			? []
+			: [`\t${key}: {\n${items.join(',\n')},\n\t}`];
+	});
+	if (extras.boundTo !== undefined) {
+		const { schema, uses } = extras.boundTo;
+		blocks.push(
+			[
+				`\t// These items still use objects of the schema that was read. dbsp refuses to`,
+				`\t// create another schema from this file while the list names them.`,
+				`\tboundTo: {`,
+				`\t\tschema: ${singleQuoteEscape(schema)},`,
+				`\t\tuses: [`,
+				...uses.map((use) => `\t\t\t${emitObject(use)},`),
+				`\t\t],`,
+				`\t}`,
+			].join('\n'),
+		);
+	}
+	return `{\n${blocks.join(',\n')},\n}`;
 }
 
 /** Refuse a name that dbCasing turns into the name of something else. */
@@ -358,10 +399,17 @@ export function generateSchemaFileWithDiagnostics(
 	const constraintBlocks = tables.flatMap((table) =>
 		emitTableConstraints(table, translated, casing),
 	);
-	lines.push(
+	const constraintsCode =
 		constraintBlocks.length > 0
-			? `}, {\n${constraintBlocks.join(',\n\n')}\n});`
-			: '});',
+			? `{\n${constraintBlocks.join(',\n\n')}\n}`
+			: undefined;
+	const extrasCode = emitExtras(translated);
+	lines.push(
+		extrasCode !== undefined
+			? `}, ${constraintsCode ?? 'undefined'}, undefined, ${extrasCode});`
+			: constraintsCode !== undefined
+				? `}, ${constraintsCode});`
+				: '});',
 	);
 	lines.push('');
 

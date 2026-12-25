@@ -21,8 +21,6 @@ export interface AdapterCompilerDeps {
 	readonly dbCasing?: DbCasing;
 	readonly schemaName: string | undefined;
 	readonly model: ModelIR;
-	/** Model used by the containing statement for SQL type lookup. */
-	readonly typeLookupModel?: ModelIR | undefined;
 	/** Cached physical authority for the logical model used by this compile. */
 	readonly physicalModel?: PgPhysicalModel | undefined;
 	/** Resolves declared model objects; query-local names never go through it. */

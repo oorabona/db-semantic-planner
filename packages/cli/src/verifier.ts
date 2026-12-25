@@ -85,7 +85,8 @@ export type DriftType =
 	// Row-Level Security
 	| 'rls_enabled_mismatch'
 	| 'missing_policy_in_db'
-	| 'missing_policy_in_schema';
+	| 'missing_policy_in_schema'
+	| 'policy_roles_undeclared';
 
 export interface DriftIssue {
 	/** Issue severity */
@@ -205,6 +206,10 @@ const CHANGE_TO_DRIFT: Record<
 	disable_rls: { type: 'rls_enabled_mismatch', severity: 'warning' },
 	create_policy: { type: 'missing_policy_in_db', severity: 'warning' },
 	drop_policy: { type: 'missing_policy_in_schema', severity: 'warning' },
+	policy_roles_undeclared: {
+		type: 'policy_roles_undeclared',
+		severity: 'error',
+	},
 };
 
 function changesForeignKeyDeletion(change: SchemaChange): boolean {
@@ -321,6 +326,7 @@ const RAW_CATALOGUE_TEXT: ReadonlySet<DriftIssue['type']> = new Set([
 	'enum_value_mismatch',
 	'partition_mismatch',
 	'undeclared_partition',
+	'policy_roles_undeclared',
 ]);
 
 function issueText(issue: DriftIssue): string {

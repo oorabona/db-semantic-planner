@@ -1,23 +1,30 @@
 /**
- * #1916: a filter on a declared jsonb column compares JSON documents, by the
+ * #1916, #1964: a filter on a declared jsonb column compares JSON documents, by the
  * rule that writes follow. A native json column has no equality: only the value
  * bound for it is checked.
  */
 
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
 	any,
+	batchValues,
 	caseWhen,
 	cast,
 	createOrm,
 	eq,
+	existsSubquery,
 	exprRef,
+	fn,
 	gt,
 	inArray,
+	inSubquery,
 	isDistinctFrom,
 	literal,
+	max,
 	neq,
 	not,
+	op,
 	param,
 	ref,
 	schema,
@@ -131,6 +138,15 @@ describe('#1916 filters on JSON columns', () => {
 		['any on a domain', any('boxed', [[1, 2]]), [1]],
 		['not inArray with NULL', not(inArray('body', [[1, 2], null])), []],
 		['gt', gt('body', [1]), [1, 2, 6]],
+		['a cast value', eq('body', cast(param([1, 2]), 'jsonb')), [1]],
+		['a cast empty array', eq('body', cast(param([]), 'jsonb')), [4]],
+		['a cast object', eq('body', cast(param({ a: [1, 2] }), 'jsonb')), [2]],
+		['a cast text', eq('body', cast(param('[1,2]'), 'jsonb')), [1]],
+		[
+			'a cast value in op()',
+			op('=', exprRef('body'), cast(param([1, 2]), 'jsonb')) as never,
+			[1],
+		],
 		[
 			'an IN intent that is negated',
 			{
@@ -199,6 +215,223 @@ describe('#1916 filters on JSON columns', () => {
 		expect(await ids(eq('labels', ['a', 'b']))).toEqual([1]);
 		expect(await ids(eq('cells', [1, 2]))).toEqual([1]);
 		expect(await ids(eq('listed', [1, 2]))).toEqual([1]);
+	});
+
+	it('finds the arrays of a list on a PostgreSQL array column', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${SCHEMA}.docs (id, labels, cells) VALUES (30, '{c}', '{3}'), (31, '{}', '{}'), (32, '{a,NULL}', NULL)`,
+		);
+		try {
+			const scoped = await orm;
+			// Arrays of different lengths cannot be the rows of one array.
+			const lists = [['a', 'b'], ['c']];
+			for (const where of [
+				inArray('labels', lists),
+				any('labels', lists),
+				{ labels: { $in: lists } } as unknown as Where,
+			]) {
+				const { sql, params } = scoped.select('docs').where(where).dump();
+				expect(sql).toBe(
+					`SELECT docs.* FROM ${SCHEMA}.docs WHERE docs.labels IN ($1, $2)`,
+				);
+				expect(params).toEqual([['a', 'b'], ['c']]);
+				expect(await ids(where)).toEqual([1, 30]);
+			}
+			expect(await ids(not(inArray('labels', lists)))).toEqual([31, 32]);
+			expect(await ids(inArray('labels', [[]]))).toEqual([31]);
+			expect(await ids(inArray('labels', []))).toEqual([]);
+			expect(await ids(any('labels', []))).toEqual([]);
+			expect(await ids(inArray('labels', ['{a,b}']))).toEqual([1]);
+			for (const where of [
+				any('cells', [[1, 2], [3]]),
+				inArray('cells', [[1, 2], [3]]),
+			])
+				expect(await ids(where)).toEqual([1, 30]);
+			// The parameters of the list follow the one that comes before it.
+			const bound = scoped.nql`docs | select id, labels | bind d
+d | where id > ${0} and labels in (${['a', 'b']}, ${['c']}) | select id | order by id`;
+			const dumped = bound.dump();
+			expect(dumped.sql).toBe(
+				`WITH d AS (SELECT docs.id, docs.labels FROM ${SCHEMA}.docs) SELECT d.id FROM d WHERE d.id > $1 AND d.labels IN ($2, $3) ORDER BY d.id ASC`,
+			);
+			expect(dumped.params).toEqual([0, ['a', 'b'], ['c']]);
+			expect(await bound.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const whole = scoped.nql`docs | where labels = any(${lists}) | select id | order by id`;
+			expect(whole.dump().sql).toBe(
+				`SELECT docs.id FROM ${SCHEMA}.docs WHERE docs.labels IN ($1, $2) ORDER BY docs.id ASC`,
+			);
+			expect(await whole.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const one = scoped.nql`docs | where labels in (${[['a', 'b']]}) | select id`;
+			expect(one.dump().params).toEqual([['a', 'b']]);
+			expect(await one.all()).toEqual([{ id: 1 }]);
+
+			// A flat list has the text of two arrays, and 'a' is not one.
+			const flat = scoped.nql`docs | where labels in (${['a', 'b']}) | select id`;
+			expect(flat.dump().params).toEqual(['a', 'b']);
+			await expect(flat.all()).rejects.toMatchObject({ code: '22P02' });
+			// The rows of a binding before a write are read back with their types.
+			const stored = scoped.nql`docs | select id, labels | bind saved
+update docs set body = ${'1'} where id = ${-1} | select id | bind updated
+saved | where labels in (${lists}) | select id | order by id`;
+			expect(await stored.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const guarded = scoped.nql`docs | select id, labels | bind saved
+update docs set body = ${'1'} where id = ${-1} | select id | bind updated
+saved | where labels = ${['a', null]} | select id`;
+			expect(guarded.dump().sql).toBe(
+				"WITH saved(id, labels) AS (SELECT NULL::integer AS id, NULL::text[] AS labels WHERE false) SELECT saved.id FROM saved WHERE saved.labels = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
+			);
+
+			const negated = {
+				kind: 'in',
+				field: 'labels',
+				values: lists,
+				not: true,
+			} as unknown as Where;
+			expect(scoped.select('docs').where(negated).dump().sql).toBe(
+				`SELECT docs.* FROM ${SCHEMA}.docs WHERE docs.labels NOT IN ($1, $2)`,
+			);
+			expect(await ids(negated)).toEqual([31, 32]);
+			// Nothing is in an empty list, a NULL column included.
+			for (const none of [any('labels', []), inArray('labels', [])]) {
+				const { sql, params } = scoped.select('docs').where(none).dump();
+				expect(sql).toBe(`SELECT docs.* FROM ${SCHEMA}.docs WHERE false`);
+				expect(params).toEqual([]);
+				expect(await ids(not(none))).toEqual([1, 2, 3, 4, 5, 6, 7, 30, 31, 32]);
+			}
+			expect(await ids(any('labels', [['c'], null] as never))).toEqual([30]);
+			// A single param() is the whole list, here of arrays written as text.
+			const texts = [param(['{a,b}', '{c}'])];
+			for (const where of [
+				inArray('labels', texts as never),
+				{ labels: { $in: texts } } as unknown as Where,
+			]) {
+				const query = scoped.select('docs').where(where);
+				expect(query.dump().params).toEqual(['{a,b}', '{c}']);
+				expect(await ids(where)).toEqual([1, 30]);
+			}
+			// With a NULL in the list, an array that no element equals is neither
+			// in the list nor out of it.
+			expect(await ids(not(any('labels', [['c'], null] as never)))).toEqual([]);
+			expect(await ids(not(inArray('labels', [['c'], null] as never)))).toEqual(
+				[],
+			);
+			expect(await ids(inArray('labels', [['c'], null] as never))).toEqual([
+				30,
+			]);
+
+			const withNull = scoped
+				.select('docs')
+				.where(inArray('labels', [['a', null], ['c']]))
+				.dump();
+			expect(withNull.params).toEqual([['a', null], ['c']]);
+			expect(withNull.sql).toBe(
+				`SELECT docs.* FROM ${SCHEMA}.docs WHERE docs.labels IN (CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('in list: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END, $2)`,
+			);
+			expect(await ids(inArray('labels', [['a', null], ['c']]))).toEqual([
+				30, 32,
+			]);
+			expect(
+				scoped
+					.select('docs')
+					.where(any('labels', [['a', null], ['c']]))
+					.dump(),
+			).toMatchObject({ sql: withNull.sql, params: withNull.params });
+
+			// The schema that builds a nested query says that its column is an array.
+			const other = createOrm({
+				schema: schema({
+					docs: { id: { type: 'integer', primaryKey: true }, labels: 'text' },
+				}),
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			for (const list of [inArray('labels', lists), any('labels', lists)]) {
+				const nested = other
+					.select('docs')
+					.columns(['id'])
+					.where(
+						inSubquery('id', scoped.select('docs').columns(['id']).where(list)),
+					)
+					.orderBy('id');
+				expect(nested.dump().params).toEqual(lists);
+				expect(await nested.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			}
+
+			const catalog = createOrm({
+				schema: schema({
+					docs: {
+						id: { type: 'integer', primaryKey: true },
+						labels: { type: 'text', dbType: 'pg_catalog._text' },
+					},
+				}),
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			expect(
+				await catalog
+					.select('docs')
+					.columns(['id'])
+					.where(inArray('labels', lists as never))
+					.orderBy('id')
+					.all(),
+			).toEqual([{ id: 1 }, { id: 30 }]);
+			const computed = scoped
+				.withCte('c')
+				.as(
+					scoped
+						.select('docs')
+						.columns(['id', cast(ref('labels'), 'text[]').as('v')]),
+				)
+				.query((cte) =>
+					cte
+						.select('c')
+						.columns(['id'])
+						.where(inArray('v', lists))
+						.orderBy('id'),
+				);
+			expect(await computed.all()).toEqual([{ id: 1 }, { id: 30 }]);
+			const highest = scoped
+				.select('docs')
+				.columns([max('labels').as('top')])
+				.having(any('top', [['z'], ['c']]));
+			expect(highest.dump().sql).toBe(
+				`SELECT max(docs.labels) AS top FROM ${SCHEMA}.docs HAVING max(docs.labels) IN ($1, $2)`,
+			);
+			expect(await highest.all()).toEqual([{ top: ['c'] }]);
+
+			// Every parameter is checked, not only the first one.
+			const client = await pool.connect();
+			try {
+				await client.query('BEGIN');
+				await client.query('SET LOCAL array_nulls = off');
+				const off = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				}).withSchema(SCHEMA);
+				await expect(
+					off
+						.select('docs')
+						.where(inArray('labels', [['z'], ['a', null]]))
+						.all(),
+				).rejects.toMatchObject({
+					code: '22P02',
+					message:
+						'invalid input syntax for type integer: "in list: SQL NULL cells were bound as text; array_nulls must be on; array length 2"',
+				});
+			} finally {
+				await client.query('ROLLBACK');
+				client.release();
+			}
+
+			// The FILTER of an aggregate that is not compiled binds no parameter.
+			const top = scoped
+				.select('docs')
+				.columns([max('labels').filter(eq('id', 1)).as('top')])
+				.having(any('top', []));
+			expect(top.dump().params).toEqual([1]);
+			expect(await top.all()).toEqual([]);
+		} finally {
+			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id IN (30, 31, 32)`);
+		}
 	});
 
 	it('publishes the document that it binds', async () => {
@@ -326,6 +559,347 @@ d | where document = ${value} | select id`.all(),
 		} finally {
 			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id IN (20, 21)`);
 		}
+	});
+
+	it('stores a cast array as one document', async () => {
+		const pool = await getTestPool();
+		try {
+			expect(
+				await (await orm)
+					.insert('docs')
+					.values({ id: 40, body: cast(param([]), 'jsonb') as never })
+					.returning(['id', 'body'])
+					.execute(),
+			).toEqual([{ id: 40, body: [] }]);
+		} finally {
+			await pool.query(`DELETE FROM ${SCHEMA}.docs WHERE id = 40`);
+		}
+	});
+
+	it('selects a cast array as one document', async () => {
+		expect(
+			await (await orm)
+				.select('docs')
+				.columns(['id', cast(param([1, 2]), 'jsonb').as('value')])
+				.where(eq('id', 1))
+				.all(),
+		).toEqual([{ id: 1, value: [1, 2] }]);
+	});
+
+	it('keeps an array cast to an SQL array', async () => {
+		const { params } = (await orm)
+			.select('docs')
+			.where(eq('cells', cast(param([1, 2]), 'jsonb[]')))
+			.dump();
+		expect(params).toEqual([[1, 2]]);
+	});
+
+	it.each<[string, Where, unknown[]]>([
+		['eq', eq('doc', [1, 2]), [{ doc: [1, 2] }]],
+		['eq with an empty array', eq('doc', []), [{ doc: [] }]],
+		['inArray', inArray('doc', [[1, 2], [9]]), [{ doc: [1, 2] }]],
+	])('compares a column of batchValues(): %s', async (_name, where, rows) => {
+		for (const type of ['jsonb', 'pg_catalog.jsonb'])
+			expect(
+				await (await orm)
+					.from(batchValues([[[1, 2], [], {}]], ['doc'], [type]))
+					.where(where)
+					.all(),
+			).toEqual(rows);
+	});
+
+	it('compares a computed output with a document', async () => {
+		const scoped = await orm;
+		const value = [1, 2];
+		const rows = [{ id: 2 }];
+		expect(
+			await scoped.nql`docs | select id, json_extract(body, 'a') as doc | bind d
+d | where doc = ${value} | select id`.all(),
+		).toEqual(rows);
+		expect(
+			await scoped.nql`docs | select id, json_path(body, 'a') as doc | bind d
+d | where doc in (${value}, ${[]}) | select id`.all(),
+		).toEqual(rows);
+		expect(
+			await scoped.nql`docs | select id, json_extract(body, 'a') as doc | bind d
+d | bind e
+e | select id, doc as renamed | bind f
+f | where renamed = ${value} | select id`.all(),
+		).toEqual(rows);
+		expect(
+			await scoped
+				.withCte('d')
+				.as(
+					scoped
+						.select('docs')
+						.columns(['id', cast(exprRef('body'), 'jsonb').as('doc')]),
+				)
+				.query((from) =>
+					from.select('d').columns(['id']).where(eq('doc', value)),
+				)
+				.all(),
+		).toEqual([{ id: 1 }]);
+	});
+
+	it('binds a document for a json column of batchValues() and a json cast', async () => {
+		const scoped = await orm;
+		expect(
+			scoped
+				.from(batchValues([[[1, 2]]], ['doc'], ['json']))
+				.where(eq('doc', []))
+				.dump().params,
+		).toEqual([['[1,2]'], '[]']);
+		expect(
+			scoped
+				.withCte('d')
+				.as(
+					scoped
+						.select('docs')
+						.columns(['id', cast(exprRef('body'), 'json').as('doc')]),
+				)
+				.query((from) => from.select('d').columns(['id']).where(eq('doc', [])))
+				.dump().params,
+		).toEqual(['[]']);
+		expect(
+			scoped
+				.select('docs')
+				.where(eq('native', cast(param([]), 'json')))
+				.dump().params,
+		).toEqual(['[]']);
+	});
+
+	it('compares the columns of a joined batchValues()', async () => {
+		const joined = async (doc: unknown) =>
+			(await orm)
+				.select('docs')
+				.columns(['id'])
+				.join(
+					batchValues(
+						[
+							[1, 4],
+							[[1, 2], []],
+						],
+						['id', 'doc'],
+						['integer', 'jsonb'],
+						{ alias: 'b' },
+					),
+					{ on: and(eq('docs.id', exprRef('b.id')), eq('b.doc', doc)) },
+				)
+				.all();
+		expect(await joined([])).toEqual([{ id: 4 }]);
+		expect(await joined(cast(param([]), 'jsonb'))).toEqual([{ id: 4 }]);
+		expect(await joined(cast(param([1, 2]), 'jsonb'))).toEqual([{ id: 1 }]);
+	});
+
+	it('compares an output that both parts of recursive() cast', async () => {
+		const scoped = await orm;
+		const known = <const C extends string>(column: C) =>
+			cast(exprRef(column), 'jsonb').as('doc');
+		// Returns jsonb, which the compiler does not know.
+		const opaque = <const C extends string>(column: C) =>
+			fn('jsonb_strip_nulls', exprRef(column)).as('doc');
+		const walk = (base: typeof known, step: typeof known) =>
+			scoped
+				.recursive('walk', {
+					base: scoped
+						.select('docs')
+						.columns([
+							'id',
+							base('body'),
+							cast(literal(1), 'integer').as('depth'),
+						])
+						.where(inArray('id', [1, 4])),
+					step: scoped
+						.select('walk' as never)
+						.columns([
+							'id',
+							step('doc'),
+							op('+', exprRef('depth'), literal(1)).as('depth'),
+						]),
+					maxDepth: 2,
+				})
+				.columns(['id', 'depth'])
+				.where(eq('doc', []))
+				.orderBy('depth');
+		expect(await walk(known, known).all()).toEqual([
+			{ id: 4, depth: 1 },
+			{ id: 4, depth: 2 },
+		]);
+		// A part of unknown type leaves the output unknown.
+		for (const query of [walk(known, opaque), walk(opaque, known)]) {
+			expect(query.dump().params).toEqual([[1, 4], 2, []]);
+			// PostgreSQL accepts the query and reads the array as `{}`.
+			expect(await query.all()).toEqual([]);
+		}
+	});
+
+	it('compares an extraction that a flat projection relays', async () => {
+		const scoped = await orm;
+		const value: unknown[] = [1, 2];
+		expect(
+			await scoped.nql`docs | select id, json_extract(body, 'a') as body | bind docs
+notes | select id, doc.body as document | flat | bind enriched
+enriched | where document = ${value} | select id`.all(),
+		).toEqual([{ id: 2 }]);
+		// The relayed column stays an SQL array: its NULL cells are checked.
+		const cells: unknown[] = [1, null];
+		const relayed = scoped.nql`docs | select id, cells | bind docs
+notes | select id, doc.cells as document | flat | bind enriched
+enriched | where document = ${cells} | select id`.dump();
+		expect(relayed.params).toEqual([[1, null]]);
+		expect(relayed.sql).toBe(
+			`WITH docs AS (SELECT docs.id, docs.cells FROM ${SCHEMA}.docs), enriched AS (SELECT notes.id, doc.cells AS document FROM ${SCHEMA}.notes JOIN docs AS doc ON notes.doc_id = doc.id) SELECT enriched.id FROM enriched WHERE enriched.document = CASE WHEN CASE WHEN NOT ((CAST($1 AS jsonb[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS jsonb[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END`,
+		);
+	});
+
+	it('keeps an output cast to an SQL array', async () => {
+		const scoped = await orm;
+		expect(
+			scoped
+				.withCte('d')
+				.as(
+					scoped
+						.select('docs')
+						.columns(['id', cast(exprRef('cells'), 'jsonb[]').as('doc')]),
+				)
+				.query((from) =>
+					from
+						.select('d')
+						.columns(['id'])
+						.where(eq('doc', [1, 2])),
+				)
+				.dump().params,
+		).toEqual([[1, 2]]);
+	});
+
+	it('names the type of a cast whose array JSON cannot hold', async () => {
+		await expect(ids(eq('body', cast(param([1n]), 'jsonb')))).rejects.toThrow(
+			"Invalid cast: type 'jsonb': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+		await expect(ids(eq(cast(exprRef('body'), 'jsonb'), [1n]))).rejects.toThrow(
+			"Invalid filter: type 'jsonb': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+		await expect(
+			ids(eq(cast(exprRef('body'), 'jsonb'), new Set([1]))),
+		).rejects.toThrow(
+			"Invalid filter: type 'jsonb' requires JSON data. Set has no JSON representation. Pass [...value] as JSON data.",
+		);
+		const nothing = Object.assign([1], { toJSON: () => undefined });
+		await expect(
+			ids(eq('native', cast(param(nothing), 'json'))),
+		).rejects.toThrow(
+			"Invalid cast: type 'json': the array cannot be serialised as JSON (JSON.stringify did not return text); pass JSON text",
+		);
+	});
+
+	it('leaves an extracted text output as it is', async () => {
+		const { params } = (await orm)
+			.nql`docs | select id, json_extract_text(body, 'a') as doc | bind d
+d | where doc = ${[1, 2]} | select id`.dump();
+		expect(params).toEqual(['a', [1, 2]]);
+		const path = (await orm)
+			.nql`docs | select id, json_path_text(body, 'a') as doc | bind d
+d | where doc = ${[1, 2]} | select id`.dump();
+		expect(path.params.at(-1)).toEqual([1, 2]);
+	});
+
+	it.each([
+		['does not declare', undefined],
+		['declares as an array of text', { type: 'string', dbType: 'text[]' }],
+	] as const)(
+		'prefers the inner model for a column that the outer one %s',
+		async (_name, labels) => {
+			const outer = schema({
+				docs: { id: { type: 'integer', primaryKey: true } },
+				notes: {
+					id: { type: 'integer', primaryKey: true },
+					...(labels && { labels }),
+				},
+			} as const);
+			const outerOrm = createOrm({
+				schema: outer,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const notes = (await orm).select('notes');
+			const read = (label: unknown[]) =>
+				outerOrm
+					.select('docs')
+					.columns(['id'])
+					.where(
+						and(eq('id', 1), existsSubquery(notes.where(eq('labels', label)))),
+					);
+			expect(read([]).dump().params).toEqual([1, '[]']);
+			expect(await read([1]).all()).toEqual([{ id: 1 }]);
+			expect(await read([9]).all()).toEqual([]);
+		},
+	);
+
+	it('keeps an array of text that the outer model declares as JSON', async () => {
+		const outer = schema({
+			docs: { id: { type: 'integer', primaryKey: true }, labels: 'jsonb' },
+		} as const);
+		const query = createOrm({ schema: outer, adapter: await getTestAdapter() })
+			.withSchema(SCHEMA)
+			.select('docs')
+			.columns(['id'])
+			.where(
+				and(
+					eq('id', 1),
+					existsSubquery(
+						(await orm).select('docs').where(eq('labels', ['a', 'b'])),
+					),
+				),
+			);
+		expect(query.dump().params).toEqual([1, ['a', 'b']]);
+		expect(await query.all()).toEqual([{ id: 1 }]);
+	});
+
+	it('uses the model of the inner query in existsSubquery()', async () => {
+		const outer = schema({
+			docs: { id: { type: 'integer', primaryKey: true }, body: 'jsonb' },
+		});
+		const outerOrm = createOrm({
+			schema: outer,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const notes = (await orm).select('notes');
+		const read = (body: unknown, label: unknown) =>
+			outerOrm
+				.select('docs')
+				.columns(['id'])
+				.where(
+					and(
+						eq('body', [1, 2]),
+						existsSubquery(notes.where(eq('body', body))),
+						existsSubquery(notes.where(inArray('labels', [label]))),
+					),
+				);
+		const { sql, params } = read([1, 2], [1]).dump();
+		expect(sql).toBe(
+			`SELECT docs.id FROM ${SCHEMA}.docs WHERE docs.body = $1 AND EXISTS (SELECT 1 FROM ${SCHEMA}.notes AS notes_sq WHERE notes_sq.body = $2) AND EXISTS (SELECT 1 FROM ${SCHEMA}.notes AS notes_sq_1 WHERE notes_sq_1.labels = ANY ($3))`,
+		);
+		expect(params).toEqual(['[1,2]', '[1,2]', ['[1]']]);
+		expect(await read([1, 2], [1]).all()).toEqual([{ id: 1 }]);
+		expect(await read([9], [1]).all()).toEqual([]);
+		expect(await read([1, 2], [9]).all()).toEqual([]);
+	});
+
+	it('leaves the array of op() and a lone param() in a list', async () => {
+		const scoped = await orm;
+		const path = op('#>', exprRef('body'), param(['a']));
+		expect(
+			await scoped
+				.select('docs')
+				.columns(['id', path.as('found')])
+				.where(eq('id', 2))
+				.all(),
+		).toEqual([{ id: 2, found: [1, 2] }]);
+		expect(
+			scoped
+				.select('docs')
+				.where(inArray('body', [param([1, 2])]))
+				.dump().params,
+		).toEqual([[1, 2]]);
 	});
 
 	it.each<[string, Where, unknown]>([

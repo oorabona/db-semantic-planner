@@ -35,7 +35,9 @@ import {
 } from '../ddl/generated-postcondition-reader.js';
 import {
 	type GeneratedPostconditionSession,
+	isStructuralMismatchFailure,
 	withGeneratedPostconditionSession,
+	withPinnedGeneratedPostconditionSession,
 } from '../ddl/generated-postcondition-verifier.js';
 import {
 	comparePgDeclaredAdoptionSchema,
@@ -65,7 +67,10 @@ import {
 } from './outcome-protocol.js';
 import { executePgPersistedTableReaddress } from './readdress.js';
 import { readPgLedgerScopeCurrency } from './reinitialize-preflight.js';
-import { readPgRemovalEffectsClosure } from './removal-containment.js';
+import {
+	readPgPartitionRemovalRefusal,
+	readPgRemovalEffectsClosure,
+} from './removal-containment.js';
 
 type GeneratorExecutionExecutor = Pool | Pick<PoolClient, 'query' | 'release'>;
 
@@ -161,7 +166,11 @@ export type GeneratorExecutionResult =
 			readonly outcome: 'destructive-authority-refused';
 			readonly detail: string;
 			/** The exact live authority that remained withheld at admission. */
-			readonly refusal?: { readonly withheldAuthority: string };
+			readonly refusal?: {
+				readonly withheldAuthority: string;
+				/** The refused table, when it is not the first one of the plan. */
+				readonly address?: LedgerAddress;
+			};
 	  }
 	| { readonly outcome: 'prior-step-events-refusal'; readonly detail: string }
 	| {
@@ -363,15 +372,26 @@ async function managed(
  * A generator document is re-evaluated against live state on every delivery.
  * Once a creation claim has already reached its managed terminal state, its
  * address being present is evidence of that earlier delivery, not permission to
- * send its fixed bundle again. An unmanaged occupant still follows the normal
- * vacancy refusal path.
+ * send its fixed bundle again. The replay checks the identity the ledger
+ * recorded and the facts this step's postcondition reads; a kind whose
+ * postcondition reads only its identity is accepted on that identity. A
+ * managed occupant for which the proof reports a structural mismatch is
+ * `divergent`: the step refuses it as an occupied address before opening a
+ * claim, so the ledger keeps the identity of the object in place. A proof that
+ * fails for another reason, such as a default its scratch copy cannot take,
+ * reports that error. Any other occupant is `unproven` and follows the vacancy
+ * refusal.
  */
 async function alreadyAppliedCreation(
 	executor: LedgerQueryable,
 	address: LedgerAddress,
-): Promise<boolean> {
+	step: NormalizedManagedStep,
+	prove: <T>(
+		work: (session: GeneratedPostconditionSession) => Promise<T>,
+	) => Promise<T>,
+): Promise<'applied' | 'divergent' | 'unproven'> {
 	const live = await readPgCatalogueIdentity(executor, address);
-	if (!live?.catalogueIdentity) return false;
+	if (!live?.catalogueIdentity) return 'unproven';
 	const chain = await readPgLedgerAddressChain(
 		executor,
 		home(address),
@@ -379,12 +399,26 @@ async function alreadyAppliedCreation(
 	);
 	const projection = projectLedgerChain(chain);
 	const recorded = chain.terminalMember?.catalogueIdentity;
-	return (
-		projection.kind === 'projected-ledger-chain' &&
-		projection.stableState === 'managed' &&
-		recorded !== undefined &&
-		isDeepStrictEqual(recorded, live.catalogueIdentity)
-	);
+	if (
+		projection.kind !== 'projected-ledger-chain' ||
+		projection.stableState !== 'managed' ||
+		recorded === undefined ||
+		!isDeepStrictEqual(recorded, live.catalogueIdentity)
+	)
+		return 'unproven';
+	try {
+		await prove((session) =>
+			readGeneratedPostcondition(session, step, address),
+		);
+		return 'applied';
+	} catch (error) {
+		if (isStructuralMismatchFailure(error)) return 'divergent';
+		throw error;
+	}
+}
+
+function occupiedRefusal(claimId: string, address: LedgerAddress): string {
+	return `creation claim ${claimId} refuses occupied live address ${address.name}`;
 }
 
 function observed(address: LedgerAddress): LedgerPayload {
@@ -594,7 +628,12 @@ export async function executeGeneratorPlan(input: {
 		approvals: (input.accepts ?? []).map((value) => ({ class: value })),
 	};
 	const completedStepKeys: string[] = [];
-	let destructiveRefusal: { readonly withheldAuthority: string } | undefined;
+	let destructiveRefusal:
+		| {
+				readonly withheldAuthority: string;
+				readonly address?: LedgerAddress;
+		  }
+		| undefined;
 	let destructiveClosureReplanRequired = false;
 	const partial = (detail: string): GeneratorExecutionResult =>
 		completedStepKeys.length === 0
@@ -685,7 +724,7 @@ export async function executeGeneratorPlan(input: {
 					(await readPgCatalogueIdentity(executor, address))
 						? {
 								kind: 'occupied' as const,
-								reason: `creation claim ${claim.claimId} refuses occupied live address ${address.name}`,
+								reason: occupiedRefusal(claim.claimId, address),
 							}
 						: { kind: 'vacant' as const },
 			},
@@ -718,11 +757,22 @@ export async function executeGeneratorPlan(input: {
 						return fail(
 							`managed step ${step.stepKey} has no planned claim key`,
 						);
-					if (
-						step.requiresVacancy &&
-						(await alreadyAppliedCreation(session, address))
-					)
-						continue;
+					if (step.requiresVacancy) {
+						const replay = await alreadyAppliedCreation(
+							session,
+							address,
+							step,
+							(work) => withPinnedGeneratedPostconditionSession(session, work),
+						);
+						if (replay === 'applied') continue;
+						if (replay === 'divergent')
+							return fail(
+								occupiedRefusal(
+									outcomeClaimId(executionId, plannedClaimKey, address),
+									address,
+								),
+							);
+					}
 					const { request } = buildCreationOutcome(
 						step,
 						address,
@@ -1350,6 +1400,38 @@ export async function executeGeneratorPlan(input: {
 				detail:
 					'replacement selection does not cover every reviewed replacement',
 			};
+		const removedTables = (from: number) =>
+			steps.slice(from).flatMap((step) => {
+				const address = step.address ?? step.closure?.root;
+				return step.classification === 'removal' && address?.kind === 'table'
+					? [address]
+					: [];
+			});
+		const partitionRefusal = (
+			executor: LedgerQueryable,
+			tables: readonly LedgerAddress[],
+			removals: readonly LedgerAddress[],
+		) =>
+			readPgPartitionRemovalRefusal({
+				executor,
+				tables,
+				removals,
+				isManaged: (candidate) => managed(executor, candidate),
+			});
+		const refusedPartition = await partitionRefusal(
+			input.pool,
+			removedTables(0),
+			removedTables(0),
+		);
+		if (refusedPartition !== undefined)
+			return {
+				outcome: 'destructive-authority-refused',
+				detail: refusedPartition.detail,
+				refusal: {
+					withheldAuthority: refusedPartition.withheldAuthority,
+					address: refusedPartition.address,
+				},
+			};
 		for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
 			const step = steps[stepIndex]!;
 			if (
@@ -1501,13 +1583,27 @@ export async function executeGeneratorPlan(input: {
 					outcome: 'execution-failed',
 					detail: `managed step ${step.stepKey} has no planned claim key`,
 				};
-			if (
-				step.classification === 'non-destructive' &&
-				step.requiresVacancy &&
-				(await alreadyAppliedCreation(input.pool, address))
-			) {
-				completedStepKeys.push(step.stepKey);
-				continue;
+			if (step.classification === 'non-destructive' && step.requiresVacancy) {
+				const replay = await alreadyAppliedCreation(
+					input.pool,
+					address,
+					step,
+					(work) =>
+						withPgOutcomeSession(input.pool, (session) =>
+							withPinnedGeneratedPostconditionSession(session, work),
+						),
+				);
+				if (replay === 'applied') {
+					completedStepKeys.push(step.stepKey);
+					continue;
+				}
+				if (replay === 'divergent')
+					return partial(
+						occupiedRefusal(
+							outcomeClaimId(executionId, plannedClaimKey, address),
+							address,
+						),
+					);
 			}
 			if (step.classification === 'non-destructive') {
 				const { request } = buildCreationOutcome(
@@ -1647,6 +1743,7 @@ export async function executeGeneratorPlan(input: {
 					reservation: childReservation,
 				});
 			}
+			let attachedPartition: Awaited<ReturnType<typeof partitionRefusal>>;
 			const admitRequest = {
 				plan: claim,
 				reservations: [baseReservation],
@@ -1663,13 +1760,21 @@ export async function executeGeneratorPlan(input: {
 						planDigest: input.planDigest,
 						approval,
 					});
+					if (step.classification === 'removal' && address.kind === 'table')
+						attachedPartition = await partitionRefusal(
+							executor,
+							[address],
+							// Its partitions are gone by now: only a later step can name one.
+							removedTables(stepIndex),
+						);
 					if (
 						step.classification === 'removal' &&
 						(containment?.kind !== 'all-contained-or-managed' ||
 							lockedAuthority.containment?.kind !==
 								'all-contained-or-managed' ||
 							containment.closureDigest !==
-								lockedAuthority.containment.closureDigest)
+								lockedAuthority.containment.closureDigest ||
+							attachedPartition !== undefined)
 					) {
 						destructiveClosureReplanRequired = true;
 						const decision = decideDestructiveDecision(
@@ -1891,6 +1996,15 @@ export async function executeGeneratorPlan(input: {
 				return partial(
 					`destructive claim ${claim.claimId} remains pending after executing: ${executed.reason}`,
 				);
+			if (attachedPartition !== undefined)
+				return {
+					outcome: 'destructive-authority-refused',
+					detail: attachedPartition.detail,
+					refusal: {
+						withheldAuthority: attachedPartition.withheldAuthority,
+						address: attachedPartition.address,
+					},
+				};
 			if (executed.kind !== 'executed-destructive-outcome')
 				return {
 					outcome: 'destructive-authority-refused',

@@ -983,11 +983,10 @@ function compileExpressionToIntent(
  * value core compiles as an expression: a comparison's right side, a CASE
  * condition value, a mutation assignment (#1815).
  *
- * Arithmetic, a function call, a unary minus over a non-literal and a CASE
- * are lowered to the ExpressionIntent a SELECT item compiles to, wrapped as
- * an expression value; everything else goes through `expressionToValue`,
- * which returns a literal or a parameter, carries a path as a binding
- * reference and refuses the rest.
+ * A column, arithmetic, a function call, a unary minus over a non-literal and
+ * a CASE are lowered to the ExpressionIntent a SELECT item compiles to, wrapped
+ * as an expression value; everything else goes through `expressionToValue`,
+ * which returns a literal or a parameter and refuses the rest.
  * A JSON extraction anywhere inside the expression is refused: value
  * positions do not resolve it.
  */
@@ -997,6 +996,7 @@ export function expressionToOperand(
 	fns: CompilerFns,
 ): unknown {
 	const compiles =
+		expr.type === 'path' ||
 		(expr.type === 'binary' && !['and', 'or'].includes(expr.operator)) ||
 		(expr.type === 'unary' &&
 			expr.operator === '-' &&

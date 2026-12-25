@@ -15,10 +15,12 @@ import type {
 	ModelIR,
 	PolicyIR,
 	RelationIR,
+	SchemaBinding,
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
 import {
+	type ColumnDefaultFacts,
 	createPhysicalNameInventory,
 	type PhysicalNameEntry,
 	type PhysicalNameInventory,
@@ -30,6 +32,11 @@ import {
 	identityNaming,
 	type NamingPlugin,
 } from '../naming-plugin.js';
+import {
+	assertModelTarget,
+	defaultFactsOf,
+	sequenceOfDefault,
+} from '../schema-binding.js';
 import {
 	physicalizeDeclaredSequences,
 	SequenceNameMapKeyMismatchError,
@@ -426,6 +433,15 @@ export function createPgPhysicalModel(
 	input: PgPhysicalModelInput,
 ): PgPhysicalModel {
 	assertInput(input);
+	assertModelTarget(input.model, input.schema);
+	return buildPgPhysicalModel(input);
+}
+
+/** The physical model for queries, which read the tables of any schema that has them. */
+export function buildPgPhysicalModel(
+	input: PgPhysicalModelInput,
+): PgPhysicalModel {
+	assertInput(input);
 	const physical = input.mode === 'logical';
 	const naming = physical
 		? (input.naming ??
@@ -558,7 +574,12 @@ export function createPgPhysicalModel(
 					`generated sequence ${table.name}.${column.name}`,
 				);
 			}
-			return physicalizeColumn(column, physicalColumn, uniqueConstraintName);
+			return physicalizeColumn(
+				column,
+				physicalColumn,
+				uniqueConstraintName,
+				name,
+			);
 		});
 
 		const primaryKey = mapColumnList(table.primaryKey, columnNames, name);
@@ -1085,10 +1106,15 @@ function physicalizeColumn(
 	column: ColumnIR,
 	name: string,
 	uniqueConstraintName: string | undefined,
+	map: (value: string) => string,
 ): ColumnIR {
+	const sequence = sequenceOfDefault(column.default);
 	return Object.freeze({
 		...cloneRecord(column),
 		name,
+		...(sequence !== undefined && {
+			default: Object.freeze({ sequence: map(sequence) }),
+		}),
 		...(uniqueConstraintName === undefined ? {} : { uniqueConstraintName }),
 	});
 }
@@ -1156,6 +1182,27 @@ export function recordedIndexSpellings(
 	return results;
 }
 
+function physicalizeBinding(
+	{ schema, uses }: SchemaBinding,
+	map: (value: string) => string,
+): SchemaBinding {
+	return Object.freeze({
+		schema,
+		uses: Object.freeze(
+			uses.map((use) =>
+				Object.freeze({
+					...cloneRecord(use),
+					table: map(use.table),
+					...('default' in use && { default: map(use.default) }),
+					...('type' in use && { type: map(use.type) }),
+					...('check' in use && { check: map(use.check) }),
+					...('index' in use && { index: map(use.index) }),
+				}),
+			),
+		),
+	});
+}
+
 function mapColumnList(
 	primaryKey: TableIR['primaryKey'],
 	columns: ReadonlyMap<string, string>,
@@ -1220,7 +1267,9 @@ function createModel(
 		);
 	const indexInventory = observedPgIndexes(model);
 	const constraints = physicalizeObservedPgConstraints(model, map);
+	const defaultFacts = defaultFactsOf(model);
 	const copied: ModelIR & {
+		defaultFacts?: ColumnDefaultFacts;
 		[pgIndexInventory]?: typeof indexInventory;
 		[pgObservedConstraints]?: typeof constraints;
 	} = {
@@ -1232,6 +1281,23 @@ function createModel(
 		...(constraints === undefined
 			? {}
 			: { [pgObservedConstraints]: constraints }),
+		...(defaultFacts === undefined
+			? {}
+			: {
+					defaultFacts: readOnlyMap(
+						new Map(
+							[...defaultFacts].map(([table, facts]) => [
+								map(table),
+								readOnlyMap(
+									new Map([...facts].map(([key, fact]) => [map(key), fact])),
+								),
+							]),
+						),
+					),
+				}),
+		...(model.boundTo === undefined
+			? {}
+			: { boundTo: physicalizeBinding(model.boundTo, map) }),
 		...(extensions === undefined ||
 		(extensions.length === 0 && model.extensions?.length !== 0)
 			? {}

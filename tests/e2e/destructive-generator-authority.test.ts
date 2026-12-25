@@ -567,6 +567,9 @@ async function executeDrop(input: {
 	accepts?: readonly string[];
 	/** The schema module; a schema without any object by default. */
 	source?: string;
+	replace?: readonly string[];
+	/** Receives the refusal that the command prints. */
+	onRefusal?: (refusal: unknown) => void;
 }) {
 	const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
 	await writeFile(
@@ -582,6 +585,7 @@ async function executeDrop(input: {
 			schemaFile: path,
 			schema: input.schema,
 			yes: true,
+			...(input.replace ? { replace: input.replace } : {}),
 		},
 		async () => true,
 		(runId, options) =>
@@ -606,6 +610,9 @@ async function executeDrop(input: {
 			`no-argument apply did not execute removal: ${applied.outcome}`,
 			{ cause: applied },
 		);
+	input.onRefusal?.(
+		(applied.result as { readonly refusal?: unknown } | undefined)?.refusal,
+	);
 	return applied.result &&
 		typeof applied.result === 'object' &&
 		'result' in applied.result
@@ -813,16 +820,53 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
 			'INSERT INTO $S.parent VALUES (1)',
 		];
+		// A NOT NULL is a dependency of its own on PostgreSQL 18.
+		const nullable = tree.map((sql) => sql.replace(' NOT NULL', ''));
 		const undecidable = (detail = '') => ({
 			outcome: 'destructive-authority-refused',
 			detail: `containment closure is undecidable${detail}; destructive closure changed under lock; replan required`,
 			refusal: { withheldAuthority: 'destructive containment authority' },
 		});
 
+		// The schema of the run is written $S.
+		const keepsPartition = (
+			table: string,
+			partition: string,
+			reason: string,
+			parent: string,
+			advice: string,
+			partitionSchema = '$S',
+		) => ({
+			outcome: 'destructive-authority-refused',
+			detail: `table "$S"."${table}" cannot be removed: PostgreSQL also removes its partition "${partitionSchema}"."${partition}", which ${reason}. To keep the partition, run ALTER TABLE "$S"."${parent}" DETACH PARTITION "${partitionSchema}"."${partition}"${advice}`,
+			refusal: {
+				withheldAuthority: 'destructive containment authority',
+				address: expect.objectContaining({
+					kind: 'table',
+					schema: '$S',
+					name: table,
+				}),
+			},
+		});
+		const unnamed = (result: unknown, schema: string) =>
+			JSON.parse(JSON.stringify(result).replaceAll(schema, '$S'));
+		const notRemoved = 'this plan does not remove';
+		const notRemovedFirst = 'this plan does not remove first';
+		const removeToo = '; otherwise remove it from the schema too';
+		const notManaged = 'dbsp does not manage';
+		const dropYourself = '; otherwise drop it yourself';
+		const twoLevels = [
+			'CREATE TABLE $S.parent (id integer) PARTITION BY RANGE (id)',
+			'CREATE TABLE $S.middle PARTITION OF $S.parent FOR VALUES FROM (0) TO (9) PARTITION BY RANGE (id)',
+			'CREATE TABLE $S.leaf PARTITION OF $S.middle FOR VALUES FROM (0) TO (5)',
+			'INSERT INTO $S.parent VALUES (1)',
+		];
+
 		async function run(input: {
 			ddl: readonly string[];
 			managed: readonly (readonly [string, string, string?])[];
 			source: string;
+			replace?: readonly string[];
 		}) {
 			const { schema, database: databaseId } = await fixture();
 			const pool = await getTestPool();
@@ -842,15 +886,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					`SELECT count(*)::int AS plans FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE}`,
 				);
 			const before = await plans();
+			let refusal: unknown;
 			const result = await executeDrop({
 				schema,
 				database: databaseId,
 				name: '',
 				accepts: ['accept'],
 				source: input.source,
+				...(input.replace ? { replace: input.replace } : {}),
+				onRefusal: (value) => {
+					refusal = value;
+				},
 			}).catch((error: unknown) => error);
 			return {
 				result,
+				refusal,
 				rows,
 				schema,
 				persisted: JSON.stringify(await plans()) !== JSON.stringify(before),
@@ -859,20 +909,8 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 
 		it.each([
 			{
-				name: 'a removed parent keeps its declared partition',
-				ddl: tree,
-				managed: [
-					['table', 'parent'],
-					['table', 'leaf'],
-				] as const,
-				tables: [table('leaf')],
-				outcome: undecidable(),
-				read: 'SELECT id FROM $S.leaf',
-				left: [{ id: 1 }],
-			},
-			{
 				name: 'a parent and its partition, both managed, go',
-				ddl: tree,
+				ddl: nullable,
 				managed: [
 					['table', 'parent'],
 					['table', 'leaf'],
@@ -883,13 +921,31 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				left: [{ parent: null, leaf: null }],
 			},
 			{
-				name: 'a removed parent keeps a partition that is not managed',
-				ddl: tree,
-				managed: [['table', 'parent']] as const,
-				tables: [table('leaf')],
-				outcome: undecidable(),
-				read: 'SELECT id FROM $S.leaf',
-				left: [{ id: 1 }],
+				name: 'a parent and its partition go when the name of the parent comes first',
+				ddl: nullable.map((sql) => sql.replaceAll('.parent', '.a_parent')),
+				managed: [
+					['table', 'a_parent'],
+					['table', 'leaf'],
+				] as const,
+				tables: [],
+				outcome: { outcome: 'completed' },
+				read: "SELECT to_regclass('$S.a_parent') AS parent, to_regclass('$S.leaf') AS leaf",
+				left: [{ parent: null, leaf: null }],
+			},
+			{
+				name: 'a parent, its partition and the partition of that one, all managed, go',
+				ddl: twoLevels.map((sql) =>
+					sql.replaceAll('.middle', '.a_middle').replaceAll('.leaf', '.z_leaf'),
+				),
+				managed: [
+					['table', 'parent'],
+					['table', 'a_middle'],
+					['table', 'z_leaf'],
+				] as const,
+				tables: [],
+				outcome: { outcome: 'completed' },
+				read: "SELECT to_regclass('$S.parent') AS parent, to_regclass('$S.a_middle') AS middle, to_regclass('$S.z_leaf') AS leaf",
+				left: [{ parent: null, middle: null, leaf: null }],
 			},
 			{
 				name: 'two tables joined by a foreign key stay',
@@ -906,7 +962,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: {
 					...undecidable(),
 					detail: expect.stringMatching(
-						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for \d+; destructive closure changed under lock; replan required$/,
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for [^;]*\bRI_ConstraintTrigger_[ac]_\d+\b[^;]*\bdestructive_generator_[0-9a-f]+\.[ab]\b[^;]*; destructive closure changed under lock; replan required$/,
 					),
 				},
 				read: "SELECT to_regclass('$S.a') IS NOT NULL AS a, to_regclass('$S.b') IS NOT NULL AS b",
@@ -946,6 +1002,155 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				read: "SELECT (SELECT array_agg(id) FROM $S.kept) AS ids, to_regclass('$S.kept_gone') AS index, (SELECT array_agg(attname::text) FROM pg_attribute WHERE attrelid = '$S.kept'::regclass AND attnum > 0 AND NOT attisdropped) AS columns",
 				left: [{ ids: [1], index: null, columns: ['id'] }],
 			},
+			{
+				name: 'a NOT NULL column goes',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer NOT NULL)',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept')],
+				outcome: { outcome: 'completed' },
+				read: 'SELECT * FROM $S.kept',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'a column goes from the partitions, with the copies of what the parent has',
+				ddl: [
+					'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL DEFAULT 1 CONSTRAINT positive CHECK (gone > 0)) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.parent (gone DEFAULT 2) FOR VALUES FROM (0) TO (5)',
+					'CREATE INDEX parent_gone ON $S.parent (gone)',
+					'CREATE INDEX leaf_id ON $S.leaf (id)',
+					'INSERT INTO $S.parent VALUES (1, 3)',
+				],
+				managed: [
+					['table', 'parent'],
+					['column', 'gone', 'parent'],
+					['constraint', 'positive', 'parent'],
+					['index', 'parent_gone', 'parent'],
+				] as const,
+				tables: [table('parent', {}, byId)],
+				outcome: { outcome: 'completed' },
+				read: 'SELECT * FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			...(
+				[
+					[
+						'a CHECK constraint',
+						'ALTER TABLE $S.leaf ADD CONSTRAINT own CHECK (gone < 9)',
+						/ from "[^"]+"\."leaf", where .*: constraint own on table .*leaf; remove that object first/,
+					],
+					[
+						'an index',
+						'CREATE INDEX own ON $S.leaf (gone)',
+						/ from "[^"]+"\."leaf", where .*: index .*own; remove that object first/,
+					],
+				] as const
+			).map(([object, statement, dependent]) => ({
+				name: `a column stays when a partition of a partition has ${object} of its own on it`,
+				ddl: [
+					'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.middle PARTITION OF $S.parent FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf (gone integer NOT NULL, id integer NOT NULL)',
+					'ALTER TABLE $S.middle ATTACH PARTITION $S.leaf FOR VALUES FROM (0) TO (5)',
+					statement,
+					'INSERT INTO $S.parent VALUES (1, 3)',
+				],
+				managed: [
+					['table', 'parent'],
+					['column', 'gone', 'parent'],
+				] as const,
+				tables: [table('parent', {}, byId)],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(dependent),
+				},
+				read: 'SELECT id, gone FROM $S.leaf',
+				left: [{ id: 1, gone: 3 }],
+			})),
+			{
+				name: 'a column stays when a generated column of its table reads it',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer, derived integer GENERATED ALWAYS AS (gone + 1) STORED)',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept', { derived: { type: 'integer' } })],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/the generated column "derived" of "[^"]+"\."kept" reads the column; change or remove that generated column first/,
+					),
+				},
+				read: 'SELECT * FROM $S.kept',
+				left: [{ id: 1, gone: 2, derived: 3 }],
+			},
+			{
+				name: 'a column stays when it is the partition key of a partition',
+				ddl: [
+					'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (gone)',
+				],
+				managed: [
+					['table', 'parent'],
+					['column', 'gone', 'parent'],
+				] as const,
+				tables: [table('parent', {}, byId)],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/the column is in the partition key of "[^"]+"\."leaf", so PostgreSQL cannot remove it/,
+					),
+				},
+				read: 'SELECT count(gone)::int AS gone FROM $S.leaf',
+				left: [{ gone: 0 }],
+			},
+			{
+				name: 'a column a view reads stays, and the refusal names the view (#1722)',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer)',
+					'CREATE VIEW $S.reader AS SELECT gone FROM $S.kept',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept')],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for [^;]*\b_RETURN\b[^;]*\bdestructive_generator_[0-9a-f]+\.reader; destructive closure changed under lock; replan required$/,
+					),
+				},
+				read: "SELECT (SELECT array_agg(gone) FROM $S.kept) AS gone, to_regclass('$S.reader') IS NOT NULL AS reader",
+				left: [{ gone: [2], reader: true }],
+			},
+			{
+				name: 'a table a view reads stays, and the refusal names the view (#1722)',
+				ddl: [
+					'CREATE TABLE $S.gone (id integer NOT NULL)',
+					'CREATE VIEW $S.reader AS SELECT id FROM $S.gone',
+					'INSERT INTO $S.gone VALUES (1)',
+				],
+				managed: [['table', 'gone']] as const,
+				tables: [],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for [^;]*\b_RETURN\b[^;]*\bdestructive_generator_[0-9a-f]+\.reader; destructive closure changed under lock; replan required$/,
+					),
+				},
+				read: "SELECT (SELECT array_agg(id) FROM $S.gone) AS ids, to_regclass('$S.reader') IS NOT NULL AS reader",
+				left: [{ ids: [1], reader: true }],
+			},
 		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
 			const { result, rows } = await run({
 				ddl,
@@ -955,6 +1160,293 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			expect(await rows(read)).toEqual(left);
 			expect(result).toEqual(outcome);
 		});
+
+		it.each([
+			{
+				name: 'a removed parent keeps its declared partition',
+				ddl: nullable,
+				managed: [
+					['table', 'parent'],
+					['table', 'leaf'],
+				] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notRemoved,
+					'parent',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'a removed parent keeps a declared partition that is not managed',
+				ddl: nullable,
+				managed: [['table', 'parent']] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notRemoved,
+					'parent',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'nothing goes when one partition of the plan is not managed',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL)',
+					'CREATE INDEX kept_idx ON $S.kept (id)',
+					...nullable,
+				],
+				managed: [
+					['table', 'kept'],
+					['index', 'kept_idx', 'kept'],
+					['table', 'parent'],
+				] as const,
+				tables: [table('kept')],
+				outcome: keepsPartition(
+					'parent',
+					'leaf',
+					notManaged,
+					'parent',
+					dropYourself,
+				),
+				read: "SELECT id, to_regclass('$S.kept_idx') IS NOT NULL AS index FROM $S.leaf",
+				left: [{ id: 1, index: true }],
+			},
+			{
+				name: 'a managed partition of a parent that is not managed stays',
+				ddl: nullable,
+				managed: [['table', 'leaf']] as const,
+				tables: [],
+				outcome: {
+					outcome: 'destructive-authority-refused',
+					detail:
+						'table "$S"."parent" cannot be removed: dbsp does not manage it',
+					refusal: {
+						withheldAuthority: 'destructive ownership authority',
+						address: expect.objectContaining({ kind: 'table', name: 'parent' }),
+					},
+				},
+				read: 'SELECT id FROM $S.parent',
+				left: [{ id: 1 }],
+			},
+			{
+				name: 'a partition of a partition stays',
+				ddl: twoLevels,
+				managed: [
+					['table', 'parent'],
+					['table', 'middle'],
+					['table', 'leaf'],
+				] as const,
+				tables: [table('leaf')],
+				outcome: keepsPartition(
+					'middle',
+					'leaf',
+					notRemoved,
+					'middle',
+					removeToo,
+				),
+				read: 'SELECT id FROM $S.leaf',
+				left: [{ id: 1 }],
+			},
+		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
+			const { result, rows, schema } = await run({
+				ddl,
+				managed,
+				source: source(tables),
+			});
+			expect(await rows(read)).toEqual(left);
+			expect(unnamed(result, schema)).toEqual(outcome);
+		});
+
+		it('keeps a partition that is in another schema', async () => {
+			const pool = await getTestPool();
+			const suffix = randomUUID().replaceAll('-', '');
+			const archive = `"archive""${suffix}"`;
+			try {
+				const { result, schema } = await run({
+					ddl: [
+						...nullable,
+						`CREATE SCHEMA ${archive}`,
+						`CREATE TABLE ${archive}.leaf PARTITION OF $S.parent FOR VALUES FROM (5) TO (9)`,
+						'INSERT INTO $S.parent VALUES (6)',
+					],
+					managed: [
+						['table', 'parent'],
+						['table', 'leaf'],
+					],
+					source: source([]),
+				});
+				expect(
+					(await pool.query(`SELECT id FROM ${archive}.leaf`)).rows,
+				).toEqual([{ id: 6 }]);
+				expect(unnamed(result, schema)).toEqual(
+					keepsPartition(
+						'parent',
+						'leaf',
+						notRemoved,
+						'parent',
+						'',
+						`archive""${suffix}`,
+					),
+				);
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${archive} CASCADE`);
+			}
+		});
+
+		it('keeps a column of a partition that a view in another schema reads', async () => {
+			const pool = await getTestPool();
+			const reports = `reports_${randomUUID().replaceAll('-', '')}`;
+			try {
+				const { result, rows } = await run({
+					ddl: [
+						'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL) PARTITION BY RANGE (id)',
+						'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
+						'INSERT INTO $S.parent VALUES (1, 3)',
+						`CREATE SCHEMA ${reports}`,
+						`CREATE VIEW ${reports}.seen AS SELECT gone FROM $S.leaf`,
+					],
+					managed: [
+						['table', 'parent'],
+						['column', 'gone', 'parent'],
+					],
+					source: source([table('parent', {}, byId)]),
+				});
+				expect(await rows('SELECT id, gone FROM $S.leaf')).toEqual([
+					{ id: 1, gone: 3 },
+				]);
+				// PostgreSQL refuses this removal, which would leave the run to recover.
+				expect(result).toEqual({
+					...undecidable(),
+					detail: expect.stringMatching(
+						/ from "[^"]+"\."leaf", where .*: rule .* on view .*seen; remove that object first/,
+					),
+				});
+			} finally {
+				await pool.query(`DROP SCHEMA IF EXISTS ${reports} CASCADE`);
+			}
+		});
+
+		it('keeps a partition that the plan replaces after its parent', async () => {
+			const { result, rows, schema } = await run({
+				ddl: nullable,
+				managed: [
+					['table', 'parent'],
+					['table', 'leaf'],
+				],
+				source: source([table('leaf', {}, { replace: true })]),
+				replace: ['leaf'],
+			});
+			expect(await rows('SELECT id FROM $S.parent')).toEqual([{ id: 1 }]);
+			expect(unnamed(result, schema)).toEqual(
+				keepsPartition('parent', 'leaf', notRemovedFirst, 'parent', ''),
+			);
+		});
+
+		it('keeps a partition whose concurrent detach did not finish', async () => {
+			const pool = await getTestPool();
+			const { schema, database } = await fixture();
+			const at = (sql: string) => sql.replaceAll('$S', quote(schema));
+			for (const sql of nullable) await pool.query(at(sql));
+			await adopt(tableAddress(schema, database, 'parent'));
+			const reader = await pool.connect();
+			const detacher = await pool.connect();
+			try {
+				await reader.query('BEGIN');
+				await reader.query(at('SELECT id FROM $S.parent'));
+				await detacher.query("SET lock_timeout = '500ms'");
+				await expect(
+					detacher.query(
+						at('ALTER TABLE $S.parent DETACH PARTITION $S.leaf CONCURRENTLY'),
+					),
+				).rejects.toThrow('lock timeout');
+			} finally {
+				await reader.query('ROLLBACK');
+				reader.release();
+				await detacher.query('RESET lock_timeout');
+				detacher.release();
+			}
+			const result = await executeDrop({
+				schema,
+				database,
+				name: '',
+				accepts: ['accept'],
+				source: source([]),
+			});
+			expect((await pool.query(at('SELECT id FROM $S.leaf'))).rows).toEqual([
+				{ id: 1 },
+			]);
+			expect(unnamed(result, schema)).toEqual(
+				keepsPartition(
+					'parent',
+					'leaf',
+					notManaged,
+					'parent',
+					` FINALIZE${dropYourself}`,
+				),
+			);
+		});
+
+		it.each([
+			{
+				leaf: 'new',
+				ddl: [],
+				managed: [],
+				reason: notRemoved,
+				advice: removeToo,
+			},
+			{
+				leaf: 'planned',
+				ddl: [
+					'CREATE TABLE $S.z_leaf (id integer)',
+					'INSERT INTO $S.z_leaf VALUES (1)',
+				],
+				managed: [['table', 'z_leaf']] as const,
+				reason: notRemovedFirst,
+				advice: '',
+			},
+		])(
+			'keeps a $leaf partition that is attached while the plan runs',
+			async ({ ddl, managed, reason, advice }) => {
+				const pool = await getTestPool();
+				const trigger = `attach_${randomUUID().replaceAll('-', '')}`;
+				try {
+					const { result, refusal, rows, schema } = await run({
+						ddl: [
+							...ddl,
+							'CREATE TABLE $S.a_first (id integer)',
+							nullable[0]!,
+							`CREATE FUNCTION $S.attach() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+						  IF EXISTS (SELECT FROM pg_event_trigger_dropped_objects() WHERE object_name = 'a_first' AND format('%I', schema_name) = trim('$S', '"')) THEN
+						    ${
+									ddl.length === 0
+										? 'CREATE TABLE $S.z_leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5); INSERT INTO $S.parent VALUES (1);'
+										: 'ALTER TABLE $S.parent ATTACH PARTITION $S.z_leaf FOR VALUES FROM (0) TO (5);'
+								}
+						  END IF; END $f$`,
+							`CREATE EVENT TRIGGER ${trigger} ON sql_drop EXECUTE FUNCTION $S.attach()`,
+						],
+						managed: [['table', 'a_first'], ['table', 'parent'], ...managed],
+						source: source([]),
+					});
+					expect(await rows('SELECT id FROM $S.z_leaf')).toEqual([{ id: 1 }]);
+					expect(unnamed(result, schema)).toEqual(
+						keepsPartition('parent', 'z_leaf', reason, 'parent', advice),
+					);
+					expect(refusal).toMatchObject({
+						address: { kind: 'table', schema, name: 'parent' },
+					});
+				} finally {
+					await pool.query(`DROP EVENT TRIGGER IF EXISTS ${trigger}`);
+				}
+			},
+		);
 
 		it('removes an unused enum before a sequence takes its name', async () => {
 			const { result, rows } = await run({
@@ -1540,6 +2032,187 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		} finally {
 			await pool.query(`DROP SCHEMA IF EXISTS ${quote(archive)} CASCADE`);
 		}
+	});
+
+	it('counts the NOT NULL of a removed column as part of it, and nothing else', async () => {
+		const { schema, database } = await fixture();
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${quote(schema)}.kept (plain integer NOT NULL, checked integer NOT NULL CONSTRAINT positive CHECK (checked > 0))`,
+		);
+		const closureOf = (column: string) =>
+			readPgRemovalEffectsClosure({
+				executor: pool,
+				root: {
+					...tableAddress(schema, database, 'kept'),
+					kind: 'column',
+					name: column,
+					parent: tableAddress(schema, database, 'kept'),
+				} as Parameters<typeof readPgRemovalEffectsClosure>[0]['root'],
+				isManaged: async () => false,
+			});
+		const plain = await closureOf('plain');
+		expect(plain.kind).toBe('all-contained-or-managed');
+		const { rows } = await pool.query<{ version: number }>(
+			"SELECT current_setting('server_version_num')::int AS version",
+		);
+		// PostgreSQL stores it as a constraint from version 18 on.
+		if ((rows[0]?.version ?? 0) >= 180_000)
+			expect(plain).toMatchObject({
+				effects: [
+					{
+						address: { kind: 'constraint', name: 'kept_plain_not_null' },
+						internalOwned: true,
+					},
+				],
+			});
+		expect((await closureOf('checked')).kind).toBe('reaches-unmanaged');
+	});
+
+	const partitioned =
+		'CREATE TABLE $S.parent (id integer, gone integer) PARTITION BY RANGE (id)';
+	const itsObject = (object: string) =>
+		`the column is also removed from "$O"."leaf", where it has an object of its own: ${object}; remove that object first`;
+	it.each([
+		{
+			name: 'a copy of an index or of a CHECK of the parent is not an object of the partition',
+			ddl: [
+				partitioned,
+				'CREATE TABLE $O.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
+				'CREATE INDEX parent_gone ON $S.parent (gone)',
+				'ALTER TABLE $S.parent ADD CONSTRAINT positive CHECK (gone > 0)',
+			],
+			closure: { kind: 'reaches-unmanaged' },
+		},
+		{
+			name: 'an index of a partition in another schema counts',
+			ddl: [
+				partitioned,
+				'CREATE TABLE $O.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'undecidable', reason: itsObject('index $O.own') },
+		},
+		{
+			name: 'a generated column of a partition counts',
+			since: 160000, // before, a partition must have the expression of the parent
+			ddl: [
+				partitioned,
+				'ALTER TABLE $S.parent ADD COLUMN derived integer GENERATED ALWAYS AS (id) STORED',
+				'CREATE TABLE $O.leaf (id integer, gone integer, derived integer GENERATED ALWAYS AS (gone) STORED)',
+				'ALTER TABLE $S.parent ATTACH PARTITION $O.leaf FOR VALUES FROM (0) TO (5)',
+			],
+			closure: {
+				kind: 'undecidable',
+				reason:
+					'the generated column "derived" of "$O"."leaf" reads the column; change or remove that generated column first',
+			},
+		},
+		{
+			name: 'the partition key of the table itself counts',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer) PARTITION BY RANGE (gone)',
+			],
+			closure: {
+				kind: 'undecidable',
+				reason:
+					'the column is in the partition key of "$S"."parent", so PostgreSQL cannot remove it',
+			},
+		},
+		...['gone', '(gone + 1)'].map((key) => ({
+			name: `the partition key ${key} of a partition counts`,
+			ddl: [
+				partitioned,
+				`CREATE TABLE $O.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (${key})`,
+			],
+			closure: {
+				kind: 'undecidable',
+				reason:
+					'the column is in the partition key of "$O"."leaf", so PostgreSQL cannot remove it',
+			},
+		})),
+		{
+			name: 'an index of a table that inherits the column counts',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer)',
+				'CREATE TABLE $O.leaf () INHERITS ($S.parent)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'undecidable', reason: itsObject('index $O.own') },
+		},
+		{
+			name: 'an index of a table that declares the column too does not count',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer)',
+				'CREATE TABLE $O.leaf (gone integer) INHERITS ($S.parent)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'all-contained-or-managed' },
+		},
+		{
+			name: 'an index of a table that keeps the column from another parent does not count',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer)',
+				'CREATE TABLE $S.other (gone integer)',
+				'CREATE TABLE $O.leaf () INHERITS ($S.parent, $S.other)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'all-contained-or-managed' },
+		},
+	])('for the removal of a column, $name', async (item) => {
+		const { ddl, closure } = item;
+		const { schema, database } = await fixture();
+		const other = `other_${randomUUID().replaceAll('-', '')}`;
+		schemas.push(other);
+		const pool = await getTestPool();
+		const at = (sql: string) =>
+			sql.replaceAll('$S', quote(schema)).replaceAll('$O', quote(other));
+		const { rows: server } = await pool.query(
+			"SELECT current_setting('server_version_num')::int AS version",
+		);
+		if ('since' in item && server[0].version < item.since) return;
+		for (const sql of ['CREATE SCHEMA $O', ...ddl]) await pool.query(at(sql));
+		const address = tableAddress(schema, database, 'parent');
+		const read = await readPgRemovalEffectsClosure({
+			executor: pool,
+			root: {
+				...address,
+				kind: 'column',
+				name: 'gone',
+				parent: address,
+			} as Parameters<typeof readPgRemovalEffectsClosure>[0]['root'],
+			isManaged: async () => false,
+		});
+		expect(
+			JSON.parse(
+				JSON.stringify(read).replaceAll(other, '$O').replaceAll(schema, '$S'),
+			),
+		).toMatchObject(closure);
+	});
+
+	it('removes a NOT NULL column that an earlier apply added', async () => {
+		const { schema, database } = await fixture();
+		const pool = await getTestPool();
+		const apply = (columns: string) =>
+			executeDrop({
+				schema,
+				database,
+				name: 'items',
+				accepts: ['yes'],
+				source: `import { schema } from '@dbsp/core';\nexport default schema({ items: { id: { type: 'integer', primaryKey: true }${columns} } });\n`,
+			});
+		const columns = async () =>
+			(
+				await pool.query(
+					'SELECT attname::text AS name FROM pg_catalog.pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum',
+					[`${quote(schema)}.items`],
+				)
+			).rows.map(({ name }) => name);
+		await apply('');
+		await apply(", x: 'integer'");
+		expect(await columns()).toEqual(['id', 'x']);
+		expect(await apply('')).toMatchObject({ outcome: 'completed' });
+		expect(await columns()).toEqual(['id']);
 	});
 
 	it('OBL-CTRL4 / OBL-AUTH8 containment: a superuser-planted pg_catalog dependent is positive unmanaged evidence and no removal DDL is issued', async () => {
@@ -2339,6 +3012,247 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			}
 		},
 	);
+
+	describe('a stored plan replayed after another one (#556)', () => {
+		async function apply(
+			schema: string,
+			index: string | readonly (readonly [string, string])[],
+			yes: boolean,
+		) {
+			const indexes =
+				typeof index === 'string'
+					? index === ''
+						? []
+						: [['employees_lookup', index] as const]
+					: index;
+			const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`
+				import { schema } from '@dbsp/core';
+				export default schema(
+					{ employees: { id: { type: 'integer', primaryKey: true }, area: 'text', code: 'text' } },
+					${indexes.length === 0 ? '{}' : `{ employees: { indexes: [${indexes.map(([name, column]) => `{ name: '${name}', columns: ['${column}'] }`).join(', ')}] } }`},
+				);
+			`,
+			);
+			const pool = await getTestPool();
+			return runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+				async () => yes,
+				(runId, options) => runApply(runId, options, pool),
+			);
+		}
+
+		it('completes a stored plan whose creation another plan made the same way', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+			await expect(
+				runApply(
+					planA.runId!,
+					{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+					pool,
+				),
+			).resolves.toMatchObject({ outcome: 'completed' });
+		});
+
+		it('does not report a creation that another plan made at its address', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect(planA.outcome).toBe('confirmation-required');
+			expect((await apply(schema, 'code', true)).outcome).toBe('completed');
+
+			const replayed = await runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				pool,
+			);
+			expect(replayed).toMatchObject({
+				outcome: 'execution-failed',
+				result: {
+					outcome: 'execution-failed',
+					detail: expect.stringMatching(
+						/^creation claim \S+ refuses occupied live address employees_lookup$/,
+					),
+				},
+			});
+			expect(
+				(
+					await pool.query(
+						`SELECT pg_get_indexdef(to_regclass($1)) AS definition`,
+						[`${quote(schema)}.employees_lookup`],
+					)
+				).rows,
+			).toEqual([
+				{
+					definition: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (code)`,
+				},
+			]);
+		});
+
+		/** Applies the stored plan of a run that asked for confirmation. */
+		async function replay(planA: {
+			readonly runId: string | null;
+			readonly planDigest: string | null;
+		}) {
+			return runApply(
+				planA.runId!,
+				{ db: process.env.DATABASE_URL!, planDigest: planA.planDigest! },
+				await getTestPool(),
+			);
+		}
+
+		async function definitions(schema: string) {
+			return (
+				await (
+					await getTestPool()
+				).query(
+					`SELECT indexname, indexdef FROM pg_indexes
+					 WHERE schemaname = $1 AND tablename = 'employees' AND indexname <> 'pk_employees'
+					 ORDER BY indexname`,
+					[schema],
+				)
+			).rows;
+		}
+
+		const occupied = (index: string) => ({
+			outcome: 'execution-failed',
+			result: {
+				outcome: 'execution-failed',
+				detail: expect.stringMatching(
+					new RegExp(
+						`^creation claim \\S+ refuses occupied live address ${index}$`,
+					),
+				),
+			},
+		});
+
+		it('still completes a plan that matches after another plan was refused', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			const planC = await apply(schema, 'code', false);
+			expect((await apply(schema, 'code', true)).outcome).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+			expect(await replay(planC)).toMatchObject({ outcome: 'completed' });
+			expect(await definitions(schema)).toEqual([
+				{
+					indexname: 'employees_lookup',
+					indexdef: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (code)`,
+				},
+			]);
+		});
+
+		it('creates the next index of a plan whose first index another plan made', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(
+				schema,
+				[
+					['employees_lookup', 'area'],
+					['employees_code', 'code'],
+				],
+				false,
+			);
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+
+			expect(await replay(planA)).toMatchObject({ outcome: 'completed' });
+			expect(await definitions(schema)).toEqual([
+				{
+					indexname: 'employees_code',
+					indexdef: `CREATE INDEX employees_code ON ${schema}.employees USING btree (code)`,
+				},
+				{
+					indexname: 'employees_lookup',
+					indexdef: `CREATE INDEX employees_lookup ON ${schema}.employees USING btree (area)`,
+				},
+			]);
+		});
+
+		it('refuses an identical index that no plan created', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			await (await getTestPool()).query(
+				`CREATE INDEX employees_lookup ON ${quote(schema)}.employees (area)`,
+			);
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+		});
+
+		it('refuses an identical index that replaced the one a plan created', async () => {
+			const { schema } = await fixture();
+			expect((await apply(schema, '', true)).outcome).toBe('completed');
+			const planA = await apply(schema, 'area', false);
+			expect((await apply(schema, 'area', true)).outcome).toBe('completed');
+			await (await getTestPool()).query(
+				`DROP INDEX ${quote(schema)}.employees_lookup;
+				 CREATE INDEX employees_lookup ON ${quote(schema)}.employees (area)`,
+			);
+
+			expect(await replay(planA)).toMatchObject(occupied('employees_lookup'));
+		});
+
+		it('reports the error of a proof that cannot take the default of the plan', async () => {
+			const { schema } = await fixture();
+			const withNote = async (note: string, yes: boolean) => {
+				const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+				schemaFiles.push(path);
+				await writeFile(
+					path,
+					`
+					import { schema } from '@dbsp/core';
+					export default schema({
+						employees: { id: { type: 'integer', primaryKey: true }, area: 'text', code: 'text'${note} },
+					});
+				`,
+				);
+				const pool = await getTestPool();
+				return runNoArgumentApply(
+					{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes },
+					async () => yes,
+					(runId, options) => runApply(runId, options, pool),
+				);
+			};
+			expect((await withNote('', true)).outcome).toBe('completed');
+			const planA = await withNote(
+				`, note: { type: 'text', nullable: true, default: 'pending' }`,
+				false,
+			);
+			expect(
+				(await withNote(`, note: { type: 'integer', nullable: true }`, true))
+					.outcome,
+			).toBe('completed');
+
+			expect(await replay(planA)).toEqual({
+				outcome: 'execution-failed',
+				runId: planA.runId,
+				result: {
+					outcome: 'execution-failed',
+					detail: 'invalid input syntax for type integer: "pending"',
+				},
+			});
+			expect(
+				(
+					await (
+						await getTestPool()
+					).query(
+						`SELECT data_type, column_default FROM information_schema.columns
+						 WHERE table_schema = $1 AND table_name = 'employees' AND column_name = 'note'`,
+						[schema],
+					)
+				).rows,
+			).toEqual([{ data_type: 'integer', column_default: null }]);
+		});
+	});
 
 	describe('ledger writes for a run that is gone', () => {
 		const replacement = { targetContextDigest: 'replacement-context' };
