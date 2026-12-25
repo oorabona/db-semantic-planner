@@ -155,7 +155,7 @@ export function mapEventsToBatchResult(
 					...outputLines,
 					'',
 					`Rows: ${er.rowCount}`,
-					formatOutput(er.rows, er.columns, outputMode, er.texts),
+					formatOutput(er.rows, er.columns, outputMode, er.texts, er.repeated),
 				].join('\n');
 			}
 		}

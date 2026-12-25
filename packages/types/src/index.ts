@@ -242,6 +242,8 @@ export type {
 	RelationIR,
 	RelationKind,
 	RelationType,
+	SchemaBinding,
+	SchemaUse,
 	SequenceIR,
 	TableIR,
 	TableReaddressAddress,
