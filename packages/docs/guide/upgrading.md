@@ -1104,7 +1104,8 @@ A file that `dbsp introspect` writes can differ from the former one in these cas
 - The role of the connection holds privileges on some columns of a table only: the file has every column of the table,
   its whole primary key, its foreign keys to the tables that are read and its CHECK constraints, and `introspect` warns
   about the columns the role cannot select. `getSchemaFromDb()` keeps only the columns the role holds a privilege on,
-  so its names can differ from the file's for such a table.
+  so its names can differ from the file's for such a table. It gives no primary key that the role reads in part, so an
+  include of such a table gives a list of every row, where it gave one object for the rows that share the part read.
 - A table has several foreign keys to itself: each one gets its own `ancestors` and `descendants`, such as
   `manager_ancestors`. The former file did not load.
 - A table with a foreign key to itself has a column named `ancestors` or `descendants`: the relation takes another name.

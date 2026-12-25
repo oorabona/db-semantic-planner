@@ -2295,8 +2295,8 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 	if (!pkCols) {
 		ctx.warnings.push(
 			ctx.unreadKeys?.has(tableName)
-				? `Table "${escapeDiagnosticText(tableName)}" has a primary key that this role cannot read whole, so the schema gives it none`
-				: `Table "${escapeDiagnosticText(tableName)}" has no primary key`,
+				? `Table "${tableName}" has a primary key that this role cannot read whole, so the schema gives it none`
+				: `Table "${tableName}" has no primary key`,
 		);
 	}
 

@@ -626,7 +626,8 @@ schema, in queries, in writes and in rows. With `preserve`, the default, names s
 **Relations.** Every foreign key between two tables that are read gives a relation to each of them, also when two
 constraints repeat the same key. Three kinds give none: the copy that a partition inherits from its parent table, a
 temporal key (`PERIOD`), and a key with a column that the role of the connection cannot read. A schema read with
-`getSchemaFromDb()` has only the columns the role holds a privilege on. The file
+`getSchemaFromDb()` has only the columns the role holds a privilege on, and no primary key that the role cannot read
+whole: a warning names such a table. The file
 that `dbsp introspect` writes has every column, keeps such a key with its relations, and warns about the columns the
 role cannot select.
 

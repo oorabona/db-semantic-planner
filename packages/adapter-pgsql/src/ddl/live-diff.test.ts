@@ -643,7 +643,10 @@ describe('comparePgDatabaseSchema', () => {
 				})
 			).changes,
 		).toEqual([]);
-		expect(introspect).toHaveBeenCalledWith({ schema: 'public' });
+		expect(introspect).toHaveBeenCalledWith({
+			schema: 'public',
+			allColumns: true,
+		});
 	});
 
 	it('refuses a live comparison whose examined foreign keys lack catalogue facts', async () => {
