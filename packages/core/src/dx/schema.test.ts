@@ -13,6 +13,7 @@ import { eq, inArray, like } from './filters.js';
 import { createOrm } from './orm.js';
 import type {
 	InferDB,
+	InferDBInput,
 	JsonValue,
 	RefOptions,
 	SchemaConstraints,
@@ -4027,5 +4028,179 @@ describe('declared extensions', () => {
 
 	it('gives a model without the list for an empty declaration', () => {
 		expect(withExtensions([]).model.extensions).toBeUndefined();
+	});
+});
+
+describe('ref() with the default and the type of the database', () => {
+	const target = { id: 'integer', code: 'string' } as const;
+
+	it('gives them to the column, as a plain column does', () => {
+		const { model } = schema({
+			targets: target,
+			sources: {
+				plain: { type: 'integer', dbType: 'smallint', default: 0 },
+				targetId: ref('targets', {
+					as: 'target',
+					type: 'integer',
+					dbType: ' smallint ',
+					default: 0,
+				}),
+				inferredId: ref('targets', { as: 'inferred', dbType: 'smallint' }),
+				bareId: ref('targets', { as: 'bare' }),
+			},
+		});
+		expect(model.getTable('sources')?.columns).toEqual([
+			{
+				name: 'plain',
+				type: 'integer',
+				nullable: false,
+				originalDbType: 'smallint',
+				default: 0,
+			},
+			{
+				name: 'targetId',
+				type: 'integer',
+				nullable: false,
+				originalDbType: 'smallint',
+				default: 0,
+			},
+			{
+				name: 'inferredId',
+				type: 'integer',
+				nullable: false,
+				originalDbType: 'smallint',
+			},
+			{ name: 'bareId', type: 'integer', nullable: false },
+		]);
+	});
+
+	it('refuses the combinations that a plain column refuses', () => {
+		expect(() =>
+			schema({
+				targets: target,
+				sources: {
+					targetId: ref('targets', {
+						type: 'integer',
+						autoIncrement: true,
+						default: 1,
+					}),
+				},
+			}),
+		).toThrow(
+			'Column "sources.targetId" cannot combine autoIncrement with an authored default',
+		);
+		expect(() =>
+			schema({
+				targets: target,
+				sources: {
+					targetId: ref('targets', {
+						type: 'decimal',
+						dbType: 'real',
+						js: 'number',
+					}),
+				},
+			}),
+		).toThrow('`js` read type is unavailable for floating storage');
+	});
+
+	it('refuses them on a table-level key and names the option', () => {
+		const withKey = (options: RefOptions) =>
+			schema(
+				{ targets: target, sources: { targetId: 'integer' } },
+				{
+					sources: {
+						foreignKeys: [
+							ref('targets', { columns: ['targetId'], ...options }),
+						],
+					},
+				},
+			);
+		expect(() => withKey({})).not.toThrow();
+		expect(() => withKey({ default: 0 })).toThrow(
+			"Table-level foreignKeys cannot use 'default'; declare it on the column instead.",
+		);
+		expect(() => withKey({ dbType: 'smallint' })).toThrow(
+			"Table-level foreignKeys cannot use 'dbType'; declare it on the column instead.",
+		);
+	});
+
+	it('types reads and writes from dbType, and is unchanged without it', () => {
+		const db = schema({
+			targets: { id: 'integer', amount: 'decimal' },
+			sources: {
+				plain: { type: 'decimal', dbType: 'real' },
+				key: ref('targets', { as: 'a', type: 'decimal', dbType: 'real' }),
+				inferred: ref('targets', { as: 'b', dbType: 'real' }),
+				exact: ref('targets', { as: 'c', type: 'decimal' }),
+			},
+		});
+		type Row = InferDB<typeof db.definition>['sources'];
+		type Input = InferDBInput<typeof db.definition>['sources'];
+		expectTypeOf<Row['plain']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['key']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['inferred']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['exact']>().toEqualTypeOf<string>();
+		expectTypeOf<Input['plain']>().toEqualTypeOf<number>();
+		expectTypeOf<Input['key']>().toEqualTypeOf<number>();
+		expectTypeOf<Input['inferred']>().toEqualTypeOf<number>();
+		expectTypeOf<Input['exact']>().toEqualTypeOf<string | number>();
+	});
+
+	it('accepts the writes of every dbType chosen at run time', () => {
+		const chosen = Date.now() > 0;
+		const dbType: 'smallint' | undefined = chosen ? 'smallint' : undefined;
+		const db = schema({
+			targets: { id: 'integer' },
+			sources: {
+				without: ref('targets', { as: 'a' }),
+				options: ref(
+					'targets',
+					chosen ? { as: 'b', dbType: 'smallint' } : { as: 'b' },
+				),
+				value: ref('targets', { as: 'c', ...(dbType && { dbType }) }),
+				always: ref('targets', { as: 'd', dbType: 'smallint' }),
+			},
+		});
+		type Input = InferDBInput<typeof db.definition>['sources'];
+		expectTypeOf<Input['without']>().toEqualTypeOf<string | number>();
+		expectTypeOf<Input['options']>().toEqualTypeOf<string | number>();
+		expectTypeOf<Input['value']>().toEqualTypeOf<string | number>();
+		expectTypeOf<Input['always']>().toEqualTypeOf<number>();
+	});
+});
+
+describe('schema() with enums', () => {
+	const withEnums = (enums: unknown) =>
+		schema({ posts: { id: 'integer' } }, undefined, undefined, {
+			enums: enums as Record<string, readonly string[]>,
+		});
+
+	it('gives them to the model, with names and order as written', () => {
+		expect([
+			...(withEnums({
+				user_mood: ['sad', 'ok', 'happy'],
+				'Work Mood': ['b', 'a', ''],
+			}).model.enums ?? []),
+		]).toEqual([
+			['user_mood', { name: 'user_mood', values: ['sad', 'ok', 'happy'] }],
+			['Work Mood', { name: 'Work Mood', values: ['b', 'a', ''] }],
+		]);
+		expect(schema({ posts: { id: 'integer' } }).model.enums).toBeUndefined();
+	});
+
+	it('refuses what is not an enum', () => {
+		expect(() => withEnums({ '': ['a'] })).toThrow('enums has an empty name');
+		expect(() => withEnums({ mood: [] })).toThrow(
+			'enums["mood"] must be a list of one or more labels',
+		);
+		expect(() => withEnums({ mood: 'sad' })).toThrow(
+			'enums["mood"] must be a list of one or more labels',
+		);
+		expect(() => withEnums({ mood: ['a', 1] })).toThrow(
+			'enums["mood"] has a label that is not text: 1',
+		);
+		expect(() => withEnums({ mood: ['a', 'b', 'a'] })).toThrow(
+			'enums["mood"] has the label "a" twice',
+		);
 	});
 });

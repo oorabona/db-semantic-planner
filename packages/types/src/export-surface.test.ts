@@ -168,6 +168,7 @@ const internalNames = [
 	'NqlBindingProducer',
 	'PredicateScope',
 	// What core asks the adapter to translate an introspected model (#1904).
+	'IntrospectedCheckConstraint',
 	'SchemaTranslationAnswers',
 	'TableCatalogIR',
 	'ColumnSource',

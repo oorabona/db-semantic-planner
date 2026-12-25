@@ -3429,6 +3429,7 @@ void dbSchema.tables.parents.child;
 				'CREATE TABLE $S."userNotes" (id integer PRIMARY KEY); CREATE SEQUENCE $S."InvoiceSeq"',
 			);
 			expect((await read()).warnings).toEqual([
+				'Sequence "InvoiceSeq" is left out of the schema: dbCasing "snake_case" does not give back its name. A comparison with this schema proposes to remove it.',
 				'dbCasing "snake_case" does not give back these names, so a query or a statement of generateDDL() uses another name: table "userNotes" becomes "user_notes"; sequence "InvoiceSeq" becomes "invoice_seq". Read the schema with an adapter whose dbCasing is "preserve" to use them, or leave a table out with exclude.',
 			]);
 		});
@@ -5345,6 +5346,582 @@ void dbSchema.tables.parents.child;
 				120_000,
 			);
 		});
+	});
+
+	describe('types, enums, CHECK constraints and sequences of the source (#1932)', () => {
+		type Casing = 'preserve' | 'snake_case';
+
+		async function database(sql: string) {
+			const source = await emptySchema();
+			await (await getTestPool()).query(sql.replaceAll('$S', `"${source}"`));
+			return source;
+		}
+
+		async function declared(source: string, casing: Casing = 'preserve') {
+			const url = process.env.DATABASE_URL;
+			if (!url) throw new Error('DATABASE_URL is required');
+			const pool = new Pool({ connectionString: url });
+			onTestFinished(() => pool.end());
+			const adapter = createPgAdapter(pool, {
+				schemaName: source,
+				dbCasing: casing,
+			});
+			const read = await getSchemaFromDb(adapter, { schema: source });
+			const { model, output } = await exportCatalog(source, casing);
+			return {
+				adapter,
+				read,
+				file: model,
+				output,
+				declaration: schema(
+					read.definition,
+					read.constraints,
+					undefined,
+					read.extras,
+				).model,
+			};
+		}
+
+		const physical = (model: ModelIR, source: string, casing: Casing) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema: source,
+				dbCasing: casing,
+				fkAutoIndex: false,
+			});
+
+		async function changes(
+			model: ModelIR,
+			source: string,
+			casing: Casing = 'preserve',
+		) {
+			const diff = await comparePgDatabaseSchema(
+				createPgAdapter(await getTestPool(), {
+					schemaName: source,
+					dbCasing: casing,
+				}),
+				physical(model, source, casing),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			return diff.changes.map(({ details }) => details);
+		}
+
+		/** Replace the source with its copy, so that nothing can use the source. */
+		async function copy(
+			model: ModelIR,
+			source: string,
+			casing: Casing = 'preserve',
+			before = '',
+		) {
+			const statements = schemaStatements(
+				generateDDL(physical(model, source, casing)),
+			);
+			const pool = await getTestPool();
+			await pool.query(
+				`DROP SCHEMA "${source}" CASCADE; CREATE SCHEMA "${source}"; ${before.replaceAll('$S', `"${source}"`)}`,
+			);
+			for (const statement of statements) await pool.query(statement);
+			return pool;
+		}
+
+		async function columnsOf(source: string) {
+			const { rows } = await (await getTestPool()).query(
+				`SELECT c.relname || '.' || a.attname AS name,
+				        format_type(a.atttypid, a.atttypmod) AS type,
+				        t.typname::text AS typname, n.nspname::text AS type_schema,
+				        a.atttypmod AS modifier,
+				        pg_get_expr(d.adbin, d.adrelid) AS value
+				   FROM pg_attribute a
+				   JOIN pg_class c ON c.oid = a.attrelid AND c.relkind = 'r'
+				   JOIN pg_type t ON t.oid = a.atttypid
+				   JOIN pg_namespace n ON n.oid = t.typnamespace
+				   LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+				  WHERE c.relnamespace = $1::regnamespace AND a.attnum > 0
+				  ORDER BY c.relname, a.attnum`,
+				[`"${source}"`],
+			);
+			return rows;
+		}
+
+		const BUILT_IN_TYPES = [
+			'smallint',
+			'integer',
+			'bigint',
+			'numeric',
+			'numeric(10,2)',
+			'real',
+			'double precision',
+			'boolean',
+			'text',
+			'varchar',
+			'varchar(10)',
+			'char(3)',
+			'"char"',
+			'name',
+			'date',
+			'time',
+			'time(3)',
+			'timetz',
+			'timestamp',
+			'timestamp(3)',
+			'timestamptz',
+			'timestamptz(3)',
+			'interval',
+			'interval(3)',
+			'interval day to second',
+			'uuid',
+			'json',
+			'jsonb',
+			'xml',
+			'bytea',
+			'inet',
+			'cidr',
+			'macaddr',
+			'money',
+			'bit(3)',
+			'varbit(8)',
+			'point',
+			'polygon',
+			'tsvector',
+			'tsquery',
+			'oid',
+			'regclass',
+			'int4range',
+			'int8range',
+			'numrange',
+			'daterange',
+			'tsrange',
+			'tstzrange',
+			'int4multirange',
+			'integer[]',
+			'text[]',
+			'numeric(6,2)[]',
+			'varchar(5)[]',
+			'jsonb[]',
+			'timestamptz[]',
+		];
+
+		it.each(['file', 'declaration'] as const)(
+			'gives every column of the copy the type of the source: %s',
+			async (route) => {
+				const others = `CREATE DOMAIN $S.posint AS integer CHECK (VALUE > 0);
+					CREATE TYPE $S.pair AS (a integer, b text);`;
+				const types = [
+					...BUILT_IN_TYPES,
+					'$S.mood',
+					'$S.mood[]',
+					'$S."Kind"',
+					'$S.text',
+					'$S.posint',
+					'$S.posint[]',
+					'$S.pair',
+				];
+				const source = await database(`
+					CREATE TYPE $S.mood AS ENUM ('sad', 'ok', 'happy');
+					CREATE TYPE $S."Kind" AS ENUM ('b', 'a');
+					CREATE TYPE $S.text AS ENUM ('x');
+					${others}
+					CREATE TABLE $S.kinds (${types.map((type, index) => `c${index} ${type}`).join(', ')})`);
+				const before = await columnsOf(source);
+				expect(before).toHaveLength(62);
+				const result = await declared(source);
+				expect(
+					result.read.warnings?.filter((text) => text.startsWith('Type ')),
+				).toEqual([
+					`Type "${source}.posint" is not created by the DDL of this schema: it must exist before the tables that use it.`,
+					`Type "${source}.pair" is not created by the DDL of this schema: it must exist before the tables that use it.`,
+				]);
+				// The collation of a column of type name is not declared.
+				expect(await changes(result[route], source)).toEqual([
+					'Change collation of "c13" to default',
+				]);
+				await copy(result[route], source, 'preserve', others);
+				expect(await columnsOf(source)).toEqual(before);
+			},
+		);
+
+		it('writes no dbType for a type that the DDL gives without it', async () => {
+			const source = await database(
+				'CREATE TABLE $S.notes (id integer PRIMARY KEY, body text NOT NULL, ref uuid NOT NULL, data jsonb NOT NULL)',
+			);
+			const { read, output } = await declared(source);
+			expect(read.definition).toEqual({
+				notes: {
+					id: { type: 'integer', primaryKey: true },
+					body: 'text',
+					ref: 'uuid',
+					data: 'jsonb',
+				},
+			});
+			expect(read.extras).toBeUndefined();
+			expect((await readFile(output, 'utf8')).split('\n').slice(8)).toEqual([
+				"import { schema } from '@dbsp/core';",
+				'',
+				'export const dbSchema = schema({',
+				'\tnotes: {',
+				"\t\tid: { type: 'integer', primaryKey: true } /* from: int4 */,",
+				"\t\tbody: 'text' /* from: text */,",
+				"\t\tref: 'uuid' /* from: uuid */,",
+				"\t\tdata: 'jsonb' /* from: jsonb */,",
+				'\t}',
+				'});',
+				'',
+				'export default dbSchema;',
+				'',
+			]);
+		});
+
+		it('declares no type and no CHECK for an adapter that answers nothing', async () => {
+			const source = await database(
+				'CREATE TABLE $S.notes (id integer PRIMARY KEY, body varchar(10) NOT NULL CHECK (length(body) > 1))',
+			);
+			const { adapter } = await declared(source);
+			const read = await getSchemaFromDb(
+				{
+					introspect: async (options?: IntrospectionOptions) => {
+						const { checkConstraints: _, ...model } =
+							await adapter.introspect(options);
+						return {
+							...model,
+							getTable: (name: string) => model.tables.get(name),
+						};
+					},
+				},
+				{ schema: source },
+			);
+			expect(read.definition).toEqual({
+				notes: { id: { type: 'integer', primaryKey: true }, body: 'string' },
+			});
+			expect(read.constraints).toBeUndefined();
+		});
+
+		it.each(['file', 'declaration'] as const)(
+			'keeps the type and the default of a foreign key column: %s',
+			async (route) => {
+				const source = await database(`
+					CREATE TABLE $S.areas (code varchar(10) PRIMARY KEY);
+					CREATE TABLE $S.nodes (
+						id smallint PRIMARY KEY,
+						up_id smallint DEFAULT 0 REFERENCES $S.nodes ON DELETE SET DEFAULT,
+						area_code varchar(10) REFERENCES $S.areas,
+						other_code varchar(10) DEFAULT 'a\\b' REFERENCES $S.areas
+					)`);
+				const before = await columnsOf(source);
+				const result = await declared(source);
+				expect(
+					result.read.warnings?.filter((text) => text.includes('default')),
+				).toEqual([
+					`Column "other_code" of table "nodes" has a default that is left out of the schema, because the DDL emitter rejected it: Unsafe SQL expression in column default: contains forbidden characters (;, --, /*, */, "$$" (dollar-quoted strings), \\). Value: "'a\\b'::character varying". A comparison with this schema proposes to remove it.`,
+				]);
+				const pool = await copy(result[route], source);
+				expect(await columnsOf(source)).toEqual(
+					before.map((column) =>
+						column.name === 'nodes.other_code'
+							? { ...column, value: null }
+							: column,
+					),
+				);
+				await pool.query(
+					`INSERT INTO "${source}".nodes (id, up_id) VALUES (0, NULL), (1, NULL), (2, 1)`,
+				);
+				await pool.query(`DELETE FROM "${source}".nodes WHERE id = 1`);
+				expect(
+					(
+						await pool.query(
+							`SELECT id, up_id FROM "${source}".nodes ORDER BY id`,
+						)
+					).rows,
+				).toEqual([
+					{ id: 0, up_id: null },
+					{ id: 2, up_id: 0 },
+				]);
+			},
+		);
+
+		it.each(
+			(['preserve', 'snake_case'] as const).flatMap((casing) =>
+				(['file', 'declaration'] as const).map((route) => ({ casing, route })),
+			),
+		)(
+			'declares the enums, which the copy reads and writes: $casing, $route',
+			async ({ casing, route }) => {
+				const source = await database(`
+					CREATE TYPE $S.user_mood AS ENUM ('sad', 'ok', 'happy');
+					CREATE TYPE $S.empty_kind AS ENUM ();
+					CREATE TABLE $S.notes (
+						id integer PRIMARY KEY, first $S.user_mood NOT NULL,
+						second $S.user_mood NOT NULL, list $S.user_mood[] NOT NULL
+					)`);
+				const result = await declared(source, casing);
+				expect(result.read.extras).toEqual({
+					enums: { user_mood: ['sad', 'ok', 'happy'] },
+				});
+				expect(await changes(result[route], source, casing)).toEqual([]);
+				await copy(result[route], source, casing);
+				const orm = createOrm({
+					schema: { ...result.read, model: result[route] },
+					adapter: result.adapter,
+				});
+				await orm
+					.insert('notes')
+					.values([
+						{ id: 1, first: 'ok', second: 'sad', list: ['happy', 'sad'] },
+						{ id: 2, first: 'happy', second: 'sad', list: ['ok'] },
+					])
+					.execute();
+				expect(
+					await orm.select('notes').where(eq('first', 'ok')).all(),
+				).toEqual([{ id: 1, first: 'ok', second: 'sad', list: '{happy,sad}' }]);
+				expect(
+					await orm
+						.select('notes')
+						.columns(['id'])
+						.where(eq('list', ['ok']))
+						.all(),
+				).toEqual([{ id: 2 }]);
+				// The order of the labels is the one of the source, not of the alphabet.
+				expect(
+					await orm
+						.select('notes')
+						.columns(['id'])
+						.orderBy('first', 'desc')
+						.all(),
+				).toEqual([{ id: 2 }, { id: 1 }]);
+			},
+		);
+
+		it('names an enum that cannot be declared', async () => {
+			const source = await database(`
+				CREATE TYPE $S.empty_kind AS ENUM ();
+				CREATE TYPE $S.tabbed AS ENUM (E'a\\tb');
+				CREATE TABLE $S.notes (id integer PRIMARY KEY, kind $S.empty_kind, tab $S.tabbed)`);
+			const { read } = await declared(source);
+			expect(read.extras).toBeUndefined();
+			expect(read.warnings).toEqual([
+				'Enum "tabbed" is left out of the schema: the DDL emitter rejected it: Invalid enum value: contains control characters (only printable characters allowed). A comparison with this schema proposes to remove it.',
+				`Type "${source}.empty_kind" is not created by the DDL of this schema: it must exist before the tables that use it.`,
+				`Type "${source}.tabbed" is not created by the DDL of this schema: it must exist before the tables that use it.`,
+			]);
+		});
+
+		const CHECKS = `
+			CREATE TABLE $S.items (
+				id integer PRIMARY KEY, code text, "userName" text, state text, n integer,
+				CONSTRAINT c_digits CHECK (code ~ '^\\d+$'),
+				CONSTRAINT c_name CHECK ("userName" <> 'O''B'),
+				CONSTRAINT c_state CHECK (state IN ('a', 'b')),
+				CONSTRAINT c_line CHECK (state <> E'a\\nb'),
+				CONSTRAINT "AmountCheck" CHECK (n > 0)
+			)`;
+
+		it.each(['file', 'declaration'] as const)(
+			'declares the CHECK constraints, which the copy enforces: %s',
+			async (route) => {
+				const source = await database(CHECKS);
+				const result = await declared(source);
+				expect(result.read.warnings).toBeUndefined();
+				expect(await changes(result[route], source)).toEqual([]);
+				const pool = await copy(result[route], source);
+				const insert = (column: string, value: unknown) =>
+					pool.query(
+						`INSERT INTO "${source}".items (id, "${column}") VALUES ((SELECT count(*) FROM "${source}".items), $1)`,
+						[value],
+					);
+				for (const [column, good, bad, constraint] of [
+					['code', '12', '1d', 'c_digits'],
+					['userName', 'OB', "O'B", 'c_name'],
+					['state', 'a', 'c', 'c_state'],
+					['n', 1, 0, 'AmountCheck'],
+				] as const) {
+					await insert(column, good);
+					await expect(insert(column, bad)).rejects.toMatchObject({
+						code: '23514',
+						constraint,
+					});
+				}
+			},
+		);
+
+		it('leaves out a CHECK with a name that the casing does not give back', async () => {
+			const source = await database(CHECKS);
+			const { read, file, declaration } = await declared(source, 'snake_case');
+			expect(read.warnings?.filter((text) => text.startsWith('CHECK'))).toEqual(
+				[
+					'CHECK constraint "AmountCheck" on table "items" is left out of the schema: dbCasing "snake_case" does not give back its name. A comparison with this schema proposes to remove it.',
+					'CHECK constraint "c_name" on table "items" is left out of the schema: dbCasing "snake_case" does not give back the name of column "userName". A comparison with this schema proposes to remove it.',
+				],
+			);
+			for (const model of [file, declaration])
+				expect(
+					model.getTable('items')?.checkConstraints?.map(({ name }) => name),
+				).toEqual(['c_digits', 'c_line', 'c_state']);
+		});
+
+		it.each(['file', 'declaration'] as const)(
+			'names the attributes of a CHECK that a schema cannot declare: %s',
+			async (route) => {
+				const source = await database(`
+					CREATE TABLE $S.items (id integer PRIMARY KEY, n integer,
+						CONSTRAINT c_alone CHECK (n < 100) NO INHERIT,
+						CONSTRAINT c_idle CHECK (n < 50) NOT ENFORCED);
+					ALTER TABLE $S.items ADD CONSTRAINT c_later CHECK (n <> 7) NOT VALID,
+						ADD CONSTRAINT c_both CHECK (n <> 8) NO INHERIT NOT VALID`);
+				const result = await declared(source);
+				expect(result.read.warnings).toEqual([
+					'CHECK constraint "c_alone" on table "items" is left out of the schema: it is NO INHERIT, which a schema cannot declare. A comparison with this schema proposes to remove it.',
+					'CHECK constraint "c_both" on table "items" is left out of the schema: it is NO INHERIT, which a schema cannot declare. A comparison with this schema proposes to remove it.',
+					'CHECK constraint "c_idle" on table "items" is left out of the schema: it is NOT ENFORCED, which a schema cannot declare. A comparison with this schema proposes to remove it.',
+					'CHECK constraint "c_later" on table "items" is NOT VALID in the database, which a schema cannot declare. A comparison with this schema proposes to validate it.',
+				]);
+				expect(result[route].getTable('items')?.checkConstraints).toEqual([
+					{ name: 'c_later', expression: 'CHECK ((n <> 7))' },
+				]);
+				expect((await changes(result[route], source)).sort()).toEqual([
+					'Drop CHECK constraint "c_alone"',
+					'Drop CHECK constraint "c_both"',
+					'Drop CHECK constraint "c_idle"',
+					'Validate CHECK constraint "c_later"',
+				]);
+			},
+		);
+
+		it('names a CHECK constraint and an enum with a name that the DDL refuses', async () => {
+			const source = await database(`
+				CREATE TYPE $S."my mood" AS ENUM ('a');
+				CREATE TABLE $S.items (id integer PRIMARY KEY, mood $S."my mood",
+					CONSTRAINT "is positive" CHECK (id > 0), CONSTRAINT c_text CHECK (id <> length('a;b--c')))`);
+			const { read, file } = await declared(source);
+			expect(file.getTable('items')?.checkConstraints).toEqual([
+				{
+					name: 'c_text',
+					expression: "CHECK ((id <> length('a;b--c'::text)))",
+				},
+			]);
+			expect(file.enums).toBeUndefined();
+			expect(read.extras).toBeUndefined();
+			const refused = (name: string) =>
+				`is left out of the schema: the DDL emitter rejected it: Invalid alias identifier "${name}": contains invalid characters (only letters, digits, underscore, and $ allowed). A comparison with this schema proposes to remove it.`;
+			expect(read.warnings).toEqual([
+				`Enum "my mood" ${refused('my mood')}`,
+				`Type "${source}.\\"my mood\\"" is not created by the DDL of this schema: it must exist before the tables that use it.`,
+				`CHECK constraint "is positive" on table "items" ${refused('is positive')}`,
+			]);
+		});
+
+		it('names a type that an adapter refuses to write', async () => {
+			const source = await database(
+				'CREATE TABLE $S.notes (id integer PRIMARY KEY, body varchar(10) NOT NULL)',
+			);
+			const { adapter } = await declared(source);
+			const read = await getSchemaFromDb(
+				{
+					introspect: (options?: IntrospectionOptions) =>
+						adapter.introspect(options),
+					schemaTranslation: {
+						columnType: ({ name }: { name: string }) =>
+							name === 'body' ? { refusal: 'no such type here' } : {},
+					},
+				},
+				{ schema: source },
+			);
+			expect(read.definition).toEqual({
+				notes: { id: { type: 'integer', primaryKey: true }, body: 'string' },
+			});
+			expect(read.warnings).toEqual([
+				'Column "body" of table "notes" has type "character varying(10)", which the schema does not declare because the DDL emitter rejected it: no such type here. The DDL of this schema gives it another type.',
+			]);
+		});
+
+		it('leaves out a CHECK on a column that the role cannot read', async () => {
+			const source = await database(
+				'CREATE TABLE $S.items (id integer PRIMARY KEY, n integer, secret integer, CONSTRAINT c_n CHECK (n > 0), CONSTRAINT c_secret CHECK (secret > n))',
+			);
+			const reader = new Pool({
+				connectionString: await readerOf(source, ['(id, n) ON items']),
+			});
+			try {
+				const read = await getSchemaFromDb(
+					createPgAdapter(reader, { schemaName: source }),
+					{ schema: source },
+				);
+				expect(read.constraints).toEqual({
+					items: { checkConstraints: [{ name: 'c_n', expression: '(n > 0)' }] },
+				});
+				expect(
+					read.warnings?.filter((text) => text.startsWith('CHECK')),
+				).toEqual([
+					'CHECK constraint "c_secret" on table "items" is left out of the schema: column "secret" was not read, and the role of the connection needs a privilege on it. A comparison with this schema proposes to remove it.',
+				]);
+			} finally {
+				await reader.end();
+			}
+		});
+
+		it.each(
+			(['preserve', 'snake_case'] as const).flatMap((casing) =>
+				(['file', 'declaration'] as const).map((route) => ({ casing, route })),
+			),
+		)(
+			'declares the options of a standalone sequence: $casing, $route',
+			async ({ casing, route }) => {
+				const source = await database(`
+					CREATE TABLE $S.notes (id integer PRIMARY KEY);
+					CREATE SEQUENCE $S.invoice_seq START 5 INCREMENT 3 MINVALUE 2 MAXVALUE 9007199254740993 CYCLE`);
+				const result = await declared(source, casing);
+				expect(await changes(result[route], source, casing)).toEqual([]);
+				const pool = await copy(result[route], source, casing);
+				expect(
+					(
+						await pool.query(
+							`SELECT sequencename::text AS name, start_value::text AS start,
+							        increment_by::text AS increment, min_value::text AS min,
+							        max_value::text AS max, cycle
+							   FROM pg_sequences WHERE schemaname = $1`,
+							[source],
+						)
+					).rows,
+				).toEqual([
+					{
+						name: 'invoice_seq',
+						start: '5',
+						increment: '3',
+						min: '2',
+						max: '9007199254740993',
+						cycle: true,
+					},
+				]);
+			},
+		);
+
+		it('leaves out of the file a sequence that the casing renames', async () => {
+			const source = await database(
+				'CREATE TABLE $S.notes (id integer PRIMARY KEY); CREATE SEQUENCE $S."InvoiceSeq"; CREATE SEQUENCE $S.invoice_seq',
+			);
+			const print = vi.spyOn(console, 'log').mockImplementation(() => {});
+			const { model } = await exportCatalog(source, 'snake_case');
+			const printed = print.mock.calls.flat().join('\n');
+			print.mockRestore();
+			expect([...(model.sequences?.keys() ?? [])]).toEqual(['invoiceSeq']);
+			expect(printed).toContain(
+				'Sequence "InvoiceSeq" is left out of the schema: dbCasing "snake_case" does not give back its name. A comparison with this schema proposes to remove it.',
+			);
+		});
+
+		it.each([
+			{ kind: 'enums', sql: "CREATE TYPE $S.__proto__ AS ENUM ('a')" },
+			{ kind: 'sequences', sql: 'CREATE SEQUENCE $S.__proto__' },
+		] as const)(
+			'writes one of the $kind named __proto__',
+			async ({ kind, sql }) => {
+				const { file } = await declared(
+					await database(
+						`CREATE TABLE $S.notes (id integer PRIMARY KEY); ${sql}`,
+					),
+				);
+				expect([...(file[kind]?.keys() ?? [])]).toEqual(['__proto__']);
+			},
+		);
 	});
 
 	it('writes a schema file from the live PostgreSQL fixture', async () => {

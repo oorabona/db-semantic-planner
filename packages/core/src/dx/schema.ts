@@ -18,7 +18,7 @@ import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
  * ```
  */
 
-import type { ExtensionIR, WhereIntent } from '@dbsp/types';
+import type { EnumIR, ExtensionIR, WhereIntent } from '@dbsp/types';
 import type { Mutable } from '@dbsp/types/internal';
 import type { DbCasing } from '../adapter.js';
 import { copyDeclaredExtensions } from '../extension-declaration.js';
@@ -55,6 +55,7 @@ import type { WritableReadType } from './db-type-read-type.js';
 import { isWhereIntent } from './object-filter.js';
 import type {
 	DecimalStorageReadType,
+	Held,
 	InferRefInputFromSchema,
 	InferRefOptionsReadType,
 	InferRefReadTypeFromSchema,
@@ -62,6 +63,7 @@ import type {
 	JsReadOr,
 	NullInputOf,
 	NullOf,
+	RefTypeFromSchema,
 	StorageReadType,
 } from './schema-tables-types.js';
 import { createTablesProxy } from './table-ref-factory.js';
@@ -145,6 +147,10 @@ export interface RefOptions {
 	autoIncrement?: boolean;
 	/** Optional read-side JavaScript representation for bigint/int8 FK columns */
 	js?: ColumnJsReadType;
+	/** PostgreSQL type of a column-level ref(), as `dbType` of a plain column. */
+	dbType?: string;
+	/** Default value of a column-level ref(), as `default` of a plain column. */
+	default?: unknown;
 
 	// FK behavior
 	/** ON DELETE action */
@@ -307,7 +313,7 @@ export interface SchemaTableOptions {
 export type SchemaConstraints = Record<string, SchemaTableOptions>;
 
 /**
- * Top-level schema-wide DDL objects: extensions, sequences.
+ * Top-level schema-wide DDL objects: extensions, enums, sequences.
  */
 export interface SchemaExtras {
 	/**
@@ -316,6 +322,12 @@ export interface SchemaExtras {
 	 * used as written. The implicit plpgsql extension is unmanaged.
 	 */
 	extensions?: readonly ExtensionIR[];
+	/**
+	 * Enum types: the name, then its labels in the order that PostgreSQL sorts
+	 * them, for example `{ mood: ['sad', 'ok'] }`. The name is the one of the
+	 * database, which `dbCasing` does not map. A column uses it through `dbType`.
+	 */
+	enums?: Readonly<Record<string, readonly string[]>>;
 	/**
 	 * Sequences to create (CREATE SEQUENCE), or, with `adopt: true`, an existing standalone
 	 * sequence for `migratePg` to take into management. Key = sequence name
@@ -673,8 +685,32 @@ type InferColumnInput<C extends ColumnDef> =
 	| NullInputOf<C>;
 
 type InferRefColumnInput<S extends SchemaDefinition, R extends RefDefinition> =
-	| InferRefInputFromSchema<S, R>
+	| ([Held<R['options'], 'dbType'>] extends [undefined]
+			? InferRefInputFromSchema<S, R>
+			: RefInputOfChoice<S, R['target'], R['options']>)
 	| NullInputOf<R['options']>;
+
+/**
+ * With a `dbType`, a ref accepts what a plain column of its type accepts. Each
+ * choice of options made at run time adds the values it accepts.
+ */
+type RefInputOfChoice<
+	S extends SchemaDefinition,
+	Target extends string,
+	Options,
+> = Options extends RefOptions
+	?
+			| (undefined extends Held<Options, 'dbType'>
+					? InferRefInputFromSchema<S, RefDefinition<Target, Options>>
+					: never)
+			| ([Held<Options, 'dbType'>] extends [undefined]
+					? never
+					: RefTypeFromSchema<S, Target, Options> extends infer Type
+						? Type extends SchemaColumnType
+							? ColumnInputOfType<Type, Options>
+							: InferRefInputFromSchema<S, RefDefinition<Target, Options>>
+						: never)
+	: never;
 
 /**
  * Values accepted for writes and predicates; exact numeric reads remain strings.
@@ -1003,7 +1039,7 @@ export function schemaToModelIR(
 		tableMap.set(table.name, table);
 	}
 
-	// Phase 6: Build extras (extensions, sequences)
+	// Phase 6: Build extras (extensions, enums, sequences)
 	const extensions =
 		extras?.extensions &&
 		copyDeclaredExtensions(
@@ -1029,9 +1065,39 @@ export function schemaToModelIR(
 	return new ModelIRImpl(
 		tableMap,
 		relations.modelRelations,
-		undefined,
+		readDeclaredEnums(extras?.enums),
 		extensions,
 		sequenceMap,
+	);
+}
+
+function readDeclaredEnums(
+	enums: SchemaExtras['enums'],
+): Map<string, EnumIR> | undefined {
+	if (enums === undefined) return undefined;
+	return new Map(
+		Object.entries(enums).map(([name, values]) => {
+			if (name === '')
+				throw new SchemaValidationError('enums has an empty name');
+			const place = `enums[${JSON.stringify(name)}]`;
+			if (!Array.isArray(values) || values.length === 0)
+				throw new SchemaValidationError(
+					`${place} must be a list of one or more labels`,
+				);
+			const seen = new Set<unknown>();
+			for (const value of values) {
+				if (typeof value !== 'string')
+					throw new SchemaValidationError(
+						`${place} has a label that is not text: ${String(value)}`,
+					);
+				if (seen.has(value))
+					throw new SchemaValidationError(
+						`${place} has the label ${JSON.stringify(value)} twice`,
+					);
+				seen.add(value);
+			}
+			return [name, { name, values: [...values] }];
+		}),
 	);
 }
 
@@ -1550,11 +1616,20 @@ function buildRefColumn(
 		nullable: columnDef.options.nullable ?? false,
 	};
 	if (columnDef.options.js !== undefined) {
-		validateColumnJsReadType(columnName, type, columnDef.options.js);
+		validateColumnJsReadType(
+			columnName,
+			type,
+			columnDef.options.js,
+			columnDef.options.dbType,
+		);
 		col.js = columnDef.options.js;
 	}
+	const dbType = columnDef.options.dbType?.trim();
+	if (dbType) col.originalDbType = dbType;
 	if (columnDef.options.unique) col.unique = true;
 	if (columnDef.options.autoIncrement) col.autoIncrement = true;
+	if (columnDef.options.default !== undefined)
+		col.default = columnDef.options.default;
 
 	const fk: Mutable<ForeignKeyIR> = {
 		columns: [columnName],
@@ -1897,6 +1972,12 @@ function buildTableConstraints(
 					tableName,
 				);
 			}
+			for (const option of ['default', 'dbType'] as const)
+				if (fkRef.options[option] !== undefined)
+					throw new SchemaValidationError(
+						`Table-level foreignKeys cannot use '${option}'; declare it on the column instead.`,
+						tableName,
+					);
 			if (!fkRef.options.columns?.length) {
 				throw new SchemaValidationError(
 					`Composite FK on "${tableName}" → "${fkRef.target}" requires 'columns' option`,

@@ -1019,6 +1019,10 @@ describe('introspect', () => {
 							expression: 'CHECK ((n > 0))',
 							not_valid: false,
 							raw_table: readsBareRelname ? 'jobQueue' : 'tenant."jobQueue"',
+							predicate: '(n > 0)',
+							no_inherit: false,
+							enforced: true,
+							columns: ['n'],
 						},
 					];
 					return queryResult(rows);

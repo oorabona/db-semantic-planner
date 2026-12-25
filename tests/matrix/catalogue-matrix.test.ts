@@ -11,7 +11,11 @@ import {
 	verifyGeneratedTablePostcondition,
 	withGeneratedPostconditionSession,
 } from '@dbsp/adapter-pgsql';
-import { schema as defineSchema, ModelIRImpl } from '@dbsp/core';
+import {
+	schema as defineSchema,
+	getSchemaFromDb,
+	ModelIRImpl,
+} from '@dbsp/core';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -779,6 +783,45 @@ matrixDescribe(matrixSuiteName, () => {
 					deleteColumnList: false,
 				},
 			]);
+		},
+	);
+	matrixProof(
+		'declares the types, enums and CHECK constraints it reads',
+		async () => {
+			const source = newMatrixSchemaName();
+			const owned = await createOwnedMatrixSchema(livePool(), source);
+			try {
+				await livePool().query(`
+				CREATE TYPE ${source}.mood AS ENUM ('sad', 'ok');
+				CREATE TABLE ${source}.notes (id smallint PRIMARY KEY, mood ${source}.mood NOT NULL,
+					CONSTRAINT notes_id CHECK (id > 0),
+					CONSTRAINT notes_alone CHECK (id < 9) NO INHERIT);
+				ALTER TABLE ${source}.notes ADD CONSTRAINT notes_later CHECK (id <> 7) NOT VALID`);
+				const read = await getSchemaFromDb(createPgAdapter(livePool()), {
+					schema: source,
+				});
+				expect(read.definition).toEqual({
+					notes: {
+						id: { type: 'integer', dbType: 'int2', primaryKey: true },
+						mood: { type: 'string', dbType: `"${source}".mood` },
+					},
+				});
+				expect(read.constraints).toEqual({
+					notes: {
+						checkConstraints: [
+							{ name: 'notes_id', expression: '(id > 0)' },
+							{ name: 'notes_later', expression: '(id <> 7)' },
+						],
+					},
+				});
+				expect(read.extras).toEqual({ enums: { mood: ['sad', 'ok'] } });
+				expect(read.warnings).toEqual([
+					'CHECK constraint "notes_alone" on table "notes" is left out of the schema: it is NO INHERIT, which a schema cannot declare. A comparison with this schema proposes to remove it.',
+					'CHECK constraint "notes_later" on table "notes" is NOT VALID in the database, which a schema cannot declare. A comparison with this schema proposes to validate it.',
+				]);
+			} finally {
+				await dropOwnedMatrixSchema(owned);
+			}
 		},
 	);
 });

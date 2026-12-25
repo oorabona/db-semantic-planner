@@ -1,22 +1,96 @@
+import type { ColumnIR, EnumIR } from '@dbsp/types';
 import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
+import {
+	dbTypesEqual,
+	enumReferenceKind,
+	renderColumnDbType,
+	stripDbTypeSchema,
+} from './db-type.js';
 import { generateCreateIndex } from './ddl/ddl-generator.js';
+import { createEnumSQL } from './ddl/phases/enum-types.js';
+import { formatSqlDefault } from './ddl/phases/utils.js';
+import { mapColumnType } from './ddl/type-mapping.js';
 import {
 	pgDatabaseName,
 	pgPrimaryKeyName,
 	pgUniqueConstraintName,
 } from './physical-model/index.js';
+import { validateCheckExpression, validateIdentifier } from './validate.js';
+
+/** The message of what `emit` throws, or nothing. */
+function refusalOf(emit: () => unknown): string | undefined {
+	try {
+		emit();
+		return undefined;
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+}
+
+function columnType(column: ColumnIR, enums: readonly EnumIR[]) {
+	const { name, type, nullable, autoIncrement, originalDbTypeSchema } = column;
+	if (column.originalDbType === undefined) return {};
+	const short: ColumnIR = {
+		name,
+		type,
+		nullable,
+		...(autoIncrement &&
+			column.default === undefined && { autoIncrement: true }),
+	};
+	const dbType = renderColumnDbType(column);
+	const refusal = refusalOf(() =>
+		mapColumnType({ ...short, originalDbType: dbType }),
+	);
+	if (refusal !== undefined) return { refusal };
+	if (
+		dbTypesEqual(
+			mapColumnType({ ...short, originalDbType: dbType }),
+			mapColumnType(short),
+		)
+	)
+		return {};
+	const { originalDbType } = column;
+	const created =
+		originalDbTypeSchema === undefined ||
+		enums.some(
+			(item) =>
+				enumReferenceKind(
+					originalDbType,
+					item.name,
+					item.schema,
+					originalDbTypeSchema,
+				) !== null,
+		);
+	return {
+		dbType,
+		...(!created && {
+			missing: `${originalDbTypeSchema}.${stripDbTypeSchema(originalDbType).replace(/\[\]$/, '')}`,
+		}),
+	};
+}
 
 /** What core asks PostgreSQL's adapter to translate an introspected model. */
 export const pgSchemaTranslationAnswers: SchemaTranslationAnswers = {
 	databaseName: pgDatabaseName,
 	primaryKeyName: pgPrimaryKeyName,
 	uniqueConstraintName: pgUniqueConstraintName,
-	indexRefusal(table, index) {
-		try {
-			generateCreateIndex(table, index, undefined);
-			return undefined;
-		} catch (error) {
-			return error instanceof Error ? error.message : String(error);
-		}
-	},
+	indexRefusal: (table, index) =>
+		refusalOf(() => generateCreateIndex(table, index, undefined)),
+	columnType,
+	enumRefusal: (value) => refusalOf(() => createEnumSQL(value)),
+	// The text of a declaration is validated; the one read from PostgreSQL is not.
+	defaultRefusal: (value) =>
+		refusalOf(() =>
+			formatSqlDefault(
+				typeof value === 'object' && value !== null ? { ...value } : value,
+			),
+		),
+	checkRefusal: (name, expression) =>
+		refusalOf(() => {
+			validateIdentifier(name, 'alias');
+			validateCheckExpression(
+				`CHECK (${expression})`,
+				'check constraint expression',
+			);
+		}),
 };

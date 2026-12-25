@@ -145,7 +145,7 @@ orm.select('books').columns(['id', 'tags']).dump().sql;
 
 These spellings name the same type: the aliases of PostgreSQL (`int8` and `bigint`, `varchar` and `character varying`), upper or lower case, a length or a precision (`numeric(10, 2)`, `timestamp(3) with time zone`), the prefix `pg_catalog.`, and `[]` at the end. Another spelling, such as `_int4` for `int4[]` or a name between double quotes, can keep the type that `type` gives.
 
-The column keeps the type that `type` gives when dbsp does not know the `dbType`: an enum, a domain, a type of an extension, a type in another schema, an array with two pairs of brackets. For those, choose the `type` that matches the value you read. A column without a `dbType` is typed by its `type` alone, even when the column in PostgreSQL has another type. A `ref()` takes the `type` of the key, not its `dbType`.
+The column keeps the type that `type` gives when dbsp does not know the `dbType`: an enum, a domain, a type of an extension, a type in another schema, an array with two pairs of brackets. For those, choose the `type` that matches the value you read. A column without a `dbType` is typed by its `type` alone, even when the column in PostgreSQL has another type. A `ref()` takes the `type` of the key, not its `dbType`: give it [its own](#ref-options).
 
 To write JSON values, declare the column with `type: 'json'` or `type: 'jsonb'`. With `type: 'string'` or `type: 'text'` and `dbType: 'jsonb'`, the value read is typed as JSON, and what you write is the JSON text.
 
@@ -391,6 +391,8 @@ If a date or timestamp column can hold `infinity`, check the value before you ca
 | `deferred` | Defer the check by default (`DEFERRABLE INITIALLY DEFERRED`) |
 | `notValid` | Do not check the existing rows when the foreign key is added (`NOT VALID`) |
 | `notEnforced` | Never check the foreign key (`NOT ENFORCED`, PostgreSQL 18 and later) |
+| `dbType` | The PostgreSQL type of the column, when it is not the one that the type of the key gives, such as `'varchar(10)'`. It decides [the type of the value](#the-type-that-a-dbtype-gives) as on another column. In `foreignKeys`, declare it on the columns |
+| `default` | The default of the column: a value, or `{ sql: '…' }` for an expression. In `foreignKeys`, declare it on the columns |
 | `name` | The constraint's name in the database, exactly as written: `dbCasing` does not map it. A foreign key that has [another name in the database](/guide/schema-versioning#keys-and-foreign-keys) is reported, not renamed |
 | `schema` | The schema of a referenced table [outside the model](#a-table-in-another-schema); the table and `references` then take their database names |
 | `as` | Custom name for this relation direction |
@@ -625,15 +627,29 @@ try {
 }
 ```
 
-**Warnings.** `definition` and `constraints` leave out what a schema cannot express. `warnings` on the result names the
-indexes, UNIQUE constraints and foreign keys left out; a CHECK constraint is left out without a warning. `model` still has
-the CHECK constraints, all the indexes and the temporal keys. The function prints nothing, and `warnings` is absent when there is nothing to say.
+**Declaring the schema again.** `definition`, `constraints` and `extras` are the arguments of `schema()`:
+`schema(db.definition, db.constraints, undefined, db.extras)`. `extras` has the enums and the sequences that no column owns.
+
+- A column has a `dbType` when its `type` alone would create another type: `{ type: 'integer', dbType: 'int2' }`. A type
+  that PostgreSQL does not define is written with its schema, such as `"hr".mood`, so the declaration creates its tables
+  only in a schema of the same name.
+- The DDL creates the enums of `extras`. A domain, a composite type, or a type of another schema must exist first, and
+  `warnings` names it. So must a function that a CHECK constraint or a default calls.
+- A CHECK constraint has the expression that PostgreSQL gives. One that is `NO INHERIT` or `NOT ENFORCED` is left out. One
+  that is `NOT VALID` is declared as an ordinary constraint.
+- A sequence has its start, increment, bounds and cycle, not its data type or its `CACHE`.
+
+**Warnings.** The declaration leaves out what a schema cannot express. `warnings` on the result names the indexes, UNIQUE
+constraints, foreign keys, CHECK constraints, defaults of foreign key columns, enums and sequences left out. A comparison
+with the declaration proposes to remove such an object from the database: declare it, or do not apply that change. `model`
+still has the CHECK constraints, all the indexes and the temporal keys. The function prints nothing, and `warnings` is
+absent when there is nothing to say.
 
 **Names that do not come back.** With `snake_case`, `"userName"` becomes `userName`, which a query writes as `user_name`:
 `warnings` names such a table or column. When the new name belongs to another column of the table, or to another table, view
 or sequence of the PostgreSQL schema, also one left out with `exclude`, `getSchemaFromDb()` throws and names both. Read the
-schema with an adapter whose `dbCasing` is `preserve` to use these names. `dbsp introspect` writes no sequences, so it
-accepts two sequences whose names become one.
+schema with an adapter whose `dbCasing` is `preserve` to use these names. `dbsp introspect` leaves out a sequence whose name
+does not come back, with a warning, so it accepts two sequences whose names become one.
 
 To choose the names, generate the file with `dbsp introspect` and change `as` and `inverse` in it, or `roles` for a foreign
 key to its own table.

@@ -92,6 +92,8 @@ interface RefOptionsShape {
 	nullable?: boolean;
 	unique?: boolean;
 	js?: ColumnJsReadType;
+	dbType?: string;
+	default?: unknown;
 	references?: readonly string[];
 	onDelete?: string;
 	onUpdate?: string;
@@ -122,7 +124,7 @@ type ExtractColumnType<C> = C extends SchemaColumnType
 		: never;
 
 /** What an option can hold over every branch; `undefined` when it may be absent. */
-type Held<Options, Key extends PropertyKey> = Options extends unknown
+export type Held<Options, Key extends PropertyKey> = Options extends unknown
 	? Key extends keyof Options
 		? [Options[Key]] extends [never]
 			? undefined
@@ -286,6 +288,13 @@ type ResolveRef<
 		>
 	: never;
 
+/** The schema type of a ref, or why it is not known. */
+export type RefTypeFromSchema<
+	S extends SchemaDefinition,
+	Target,
+	Options,
+> = ResolveRef<S, Target, Options, []>;
+
 type TargetReadOfType<Type, Json> = Type extends 'bigint'
 	? bigint
 	: Type extends 'decimal'
@@ -315,9 +324,21 @@ type DeclaredReadOr<Declared, Default> = Declared extends 'decimal'
 		? MapColumnTypeToTS<Declared>
 		: Default;
 
+/** The read type that a `dbType` gives to a ref; `Default` without one. */
+type RefStorageReadType<Options, Type, Default> = [Type] extends ['decimal']
+	? DecimalStorageReadType<Options>
+	: StorageReadType<Options, Default>;
+
 /** The read type of a ref whose schema is not known. */
 export type InferRefOptionsReadType<Options> = Options extends unknown
-	? JsReadOr<Options, DeclaredReadOr<Held<Options, 'type'>, number | string>>
+	? JsReadOr<
+			Options,
+			RefStorageReadType<
+				Options,
+				Held<Options, 'type'>,
+				DeclaredReadOr<Held<Options, 'type'>, number | string>
+			>
+		>
 	: never;
 
 type ReadOfRefOptions<
@@ -328,11 +349,15 @@ type ReadOfRefOptions<
 > = Options extends unknown
 	? JsReadOr<
 			Options,
-			DeclaredReadOr<
-				Held<Options, 'type'>,
-				TargetReadOfType<
-					ResolveTarget<S, Target, Held<Options, 'references'>, []>,
-					Json
+			RefStorageReadType<
+				Options,
+				ResolveRef<S, Target, Options, []>,
+				DeclaredReadOr<
+					Held<Options, 'type'>,
+					TargetReadOfType<
+						ResolveTarget<S, Target, Held<Options, 'references'>, []>,
+						Json
+					>
 				>
 			>
 		>
@@ -415,7 +440,12 @@ type ColumnSqlOfType<Type, C> = Type extends 'decimal'
 			| NullOf<C>;
 
 type InferColumnSqlType<S extends SchemaDefinition, C> = C extends RefDefinition
-	? InferRefSqlTypeFromSchema<S, C>
+	? [Held<C['options'], 'dbType'>] extends [undefined]
+		? InferRefSqlTypeFromSchema<S, C>
+		: ColumnSqlOfType<
+				ResolveRef<S, C['target'], C['options'], []>,
+				C['options']
+			>
 	: C extends ColumnDef
 		? ColumnSqlOfType<ExtractColumnType<C>, C>
 		: never;

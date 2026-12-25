@@ -551,6 +551,7 @@ export type {
 	CompiledColumnMetadata,
 	CompileOnlyAdapter,
 	ConnectionAvailability,
+	IntrospectedCheckConstraint,
 	IntrospectionOptions,
 	SchemaTranslationAnswers,
 } from './adapter.js';

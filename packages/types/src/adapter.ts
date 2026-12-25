@@ -741,6 +741,23 @@ export interface IntrospectionResult extends ModelIR {
 		string,
 		readonly UniqueConstraintIR[]
 	>;
+	/** The CHECK constraints that the database has, by table, to declare them. */
+	readonly checkConstraints?: ReadonlyMap<
+		string,
+		readonly IntrospectedCheckConstraint[]
+	>;
+}
+
+/** A CHECK constraint of the database. */
+export interface IntrospectedCheckConstraint {
+	readonly name: string;
+	/** The condition alone, in SQL that the adapter accepts in a declaration. */
+	readonly expression: string;
+	/** The columns that the condition uses, by their database names. */
+	readonly columns: readonly string[];
+	readonly notValid?: true;
+	readonly noInherit?: true;
+	readonly notEnforced?: true;
 }
 
 /**
@@ -809,6 +826,27 @@ export interface SchemaTranslationAnswers {
 	readonly uniqueConstraintName?: (table: string, column: string) => string;
 	/** Why the adapter cannot create this index, or nothing. */
 	readonly indexRefusal?: (table: string, index: IndexIR) => string | undefined;
+	/** How to declare the type of a column, with the enums that are declared. */
+	readonly columnType?: (
+		column: ColumnIR,
+		enums: readonly EnumIR[],
+	) => {
+		/** The `dbType` to write. Absent when the schema type is enough. */
+		readonly dbType?: string;
+		/** A type that the adapter does not create. */
+		readonly missing?: string;
+		/** Why the type cannot be written. */
+		readonly refusal?: string;
+	};
+	/** Why the adapter cannot create this enum, or nothing. */
+	readonly enumRefusal?: (value: EnumIR) => string | undefined;
+	/** Why the adapter cannot write this default from a declaration, or nothing. */
+	readonly defaultRefusal?: (value: unknown) => string | undefined;
+	/** Why the adapter cannot create this CHECK constraint, or nothing. */
+	readonly checkRefusal?: (
+		name: string,
+		expression: string,
+	) => string | undefined;
 }
 
 /**

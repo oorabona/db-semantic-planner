@@ -33,6 +33,7 @@ import type {
 } from '@dbsp/types';
 import type {
 	HierarchyIR,
+	IntrospectedCheckConstraint,
 	PartitionIR,
 	TableCatalogIR,
 } from '@dbsp/types/internal';
@@ -48,6 +49,7 @@ import {
 } from './db-type.js';
 import { generatedSequenceDefaultQuery } from './ddl/generated-sequence-default.js';
 import { normalizeSequenceInteger } from './ddl/generated-source-normalizers.js';
+import { escapeCanonicalSqlLiterals } from './ddl/rendered-sql.js';
 import {
 	type PgIndexFact,
 	type PgIndexInventory,
@@ -126,6 +128,9 @@ export interface IntrospectedModelIR extends ModelIR {
 	readonly foreignKeyFacts?: readonly PgLiveForeignKeyFact[];
 	readonly uniqueConstraints?: NonNullable<
 		IntrospectionResult['uniqueConstraints']
+	>;
+	readonly checkConstraints?: NonNullable<
+		IntrospectionResult['checkConstraints']
 	>;
 	readonly relationWarnings?: readonly string[];
 	readonly catalogNames?: NonNullable<IntrospectionResult['catalogNames']>;
@@ -610,12 +615,7 @@ interface CatalogResults {
 		column_name: string | null;
 		comment: string;
 	}>;
-	checks: Array<{
-		name: string;
-		expression: string;
-		not_valid: boolean;
-		raw_table: string;
-	}>;
+	checks: RawCheck[];
 	partitions: RawPartition[];
 	extensions: ExtensionIR[];
 	sequences: Array<{
@@ -952,16 +952,17 @@ async function queryAllCatalogs(
 			),
 		() =>
 			// 8. CHECK constraints
-			pool.query<{
-				name: string;
-				expression: string;
-				not_valid: boolean;
-				raw_table: string;
-			}>(
+			pool.query<RawCheck>(
 				`SELECT
 			   c.conname AS name,
 			   pg_get_constraintdef(c.oid, false) AS expression,
 			   NOT c.convalidated AS not_valid,
+			   pg_catalog.pg_get_expr(c.conbin, c.conrelid) AS predicate,
+			   c.connoinherit AS no_inherit,
+			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
+			   ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a
+			          WHERE a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+			          ORDER BY a.attnum) AS columns,
 			   r.relname AS raw_table
 			 FROM pg_constraint c
 			 JOIN pg_class r ON r.oid = c.conrelid
@@ -1213,12 +1214,7 @@ async function queryAllCatalogs(
 			column_name: string | null;
 			comment: string;
 		}>,
-		QueryResult<{
-			name: string;
-			expression: string;
-			not_valid: boolean;
-			raw_table: string;
-		}>,
+		QueryResult<RawCheck>,
 		QueryResult<RawPartition>,
 		QueryResult<ExtensionIR>,
 		QueryResult<{
@@ -1349,14 +1345,20 @@ function inheritedForeignKeysByTable(
 	return result;
 }
 
+interface RawCheck {
+	name: string;
+	expression: string;
+	not_valid: boolean;
+	raw_table: string;
+	predicate: string;
+	no_inherit: boolean;
+	enforced: boolean;
+	columns: string[];
+}
+
 /** Build a Map<tableName, CheckConstraintIR[]> from raw check rows. */
 function buildCheckMap(
-	rows: Array<{
-		name: string;
-		expression: string;
-		not_valid: boolean;
-		raw_table: string;
-	}>,
+	rows: readonly RawCheck[],
 ): Map<string, CheckConstraintIR[]> {
 	const result = new Map<string, CheckConstraintIR[]>();
 	for (const ck of rows) {
@@ -1375,6 +1377,26 @@ function buildCheckMap(
 		} else {
 			result.set(tableName, [checkIR]);
 		}
+	}
+	return result;
+}
+
+/** The CHECK constraints as a schema can declare them, by table. */
+function buildDeclarableChecks(
+	rows: readonly RawCheck[],
+): Map<string, IntrospectedCheckConstraint[]> {
+	const result = new Map<string, IntrospectedCheckConstraint[]>();
+	for (const row of rows) {
+		const checks = result.get(row.raw_table) ?? [];
+		result.set(row.raw_table, checks);
+		checks.push({
+			name: row.name,
+			expression: escapeCanonicalSqlLiterals(row.predicate),
+			columns: row.columns,
+			...(row.not_valid && { notValid: true }),
+			...(row.no_inherit && { noInherit: true }),
+			...(!row.enforced && { notEnforced: true }),
+		});
 	}
 	return result;
 }
@@ -1881,7 +1903,8 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			formattedType?.isComposite && formattedType.typeSchema === 'pg_catalog';
 		const originalDbType =
 			(catalogComposite ? undefined : formattedType?.dbType) ??
-			quoteTypeIdentifier(col.udt_name);
+			// Without its quotes, "char" is another type: character(1).
+			(col.udt_name === 'char' ? '"char"' : quoteTypeIdentifier(col.udt_name));
 		const originalDbTypeSchema =
 			formattedType?.typeSchema !== undefined &&
 			formattedType.typeSchema !== 'pg_catalog'
@@ -2434,6 +2457,7 @@ async function readIntrospectionCatalog(
 	});
 	return Object.assign(model, {
 		uniqueConstraints: observedPgUniqueConstraintsByTable(model),
+		checkConstraints: buildDeclarableChecks(raw.checks),
 		relationWarnings,
 		...(options?.catalogNames && {
 			catalogNames: await queryCatalogNames(pool, schema),
