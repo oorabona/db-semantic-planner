@@ -1175,8 +1175,39 @@ employees | where id in (bonus) | select id | order by id`,
 
 	it.each([
 		[
+			'departments | where some(staff, id in (bonus | select id)) | select id | order by id',
+			[{ id: 1 }, { id: 2 }],
+		],
+		[
+			'employees | select id, case when id in (bonus | select id) then 1 end as x | order by id',
+			[
+				{ id: 1, x: 1 },
+				{ id: 2, x: null },
+				{ id: 3, x: null },
+				{ id: 4, x: 1 },
+			],
+		],
+	])('reads a named query with a select in %s', async (text, rows) => {
+		const query = await program(
+			`employees | where salary > 8 | select id | bind bonus\n${text}`,
+		);
+		expect(await query.all()).toEqual(rows);
+	});
+
+	it.each([
+		[
 			'insert into employees set id = 5, salary = bonus',
 			"Invalid insert: values() cannot read column 'bonus'; an INSERT row has no columns in scope. Use a value, param(), literal() or an uncorrelated subquery",
+		],
+		[
+			`employees | where salary > 8 | select id | bind bonus
+departments | where some(staff, id in (bonus)) | select id`,
+			"NQL compilation failed: 'bonus' is a named query, and a list inside a relation condition does not read one by its name. Write in (bonus | select <column>).",
+		],
+		[
+			`update employees set salary = 9 where id = 1 | bind raised
+employees | where id in (raised) | select id`,
+			"NQL compilation failed: statement 1 of 2 binds 'raised' but produces no referenceable result — a mutation used as a binding must include a `returning` clause.",
 		],
 		[
 			'employees | where data @> data | select id',

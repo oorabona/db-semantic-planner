@@ -251,7 +251,7 @@ if (constant.sql !== 'SELECT 9007199254740993 AS n FROM users' || constant.param
 
 ## Names and Texts
 
-A word without quotes, or in double quotes, is a name. A text is in single quotes.
+A word is a column, a text is between single quotes. Double quotes make a name, not a text.
 
 | Written | Meaning |
 |---------|---------|
@@ -262,7 +262,9 @@ A word without quotes, or in double quotes, is a name. A text is in single quote
 | `where name = 'bonus'` | compares with the text `bonus` |
 | `where id in (vip)` | reads the named query `vip`, if there is one |
 
-A list reads a named query only when it holds nothing else and stands in the `where` itself, not in `some(…)` or in a `case`. Everywhere else, write `id in (vip | select id)`.
+A list reads a named query only when it holds nothing else and stands in the `where` itself, not in `some(…)` or in a `case`. There, write `id in (vip | select id)`.
+
+Put the pattern of `like`, the key of `?` and the keys of `json_exists()`, `json_extract()` and `json_path()` between single quotes too: `name like 'bonus'`. These positions take only a text, and read a bare word as that text, not as a column.
 
 `insert` and `upsert` refuse a column as a value: the new row has none to read. A bound of `between`, the value of `@>`, `<@`, `json_contains()` and `json_contained_by()`, and the default of `lag()` and `lead()` are sent as data, so a column is refused there too. Write `salary >= bonus and salary <= 9` instead of `salary between bonus and 9`.
 

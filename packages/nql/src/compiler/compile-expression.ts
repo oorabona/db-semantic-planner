@@ -405,12 +405,19 @@ function compileMembership(
 		// `in (name)` reads the named query of that name, if there is one.
 		const [only, ...others] = inExpr.values;
 		const binding =
-			others.length === 0 && only?.type === 'path' && !ctx.quantifiers
+			others.length === 0 && only?.type === 'path'
 				? only.segments.join('.')
 				: undefined;
-		values = isBindingTable(ctx, binding)
-			? [createNqlBindingRef(binding!)]
-			: inExpr.values.map((v) => resolveFilterValue(v, ctx, position));
+		if (binding !== undefined && isBindingTable(ctx, binding)) {
+			if (ctx.quantifiers)
+				throw new NqlSemanticException(
+					NqlErrorCodes.SEM_INVALID_SYNTAX,
+					`'${binding}' is a named query, and a list inside a relation condition does not read one by its name. Write in (${binding} | select <column>).`,
+				);
+			values = [createNqlBindingRef(binding)];
+		} else {
+			values = inExpr.values.map((v) => resolveFilterValue(v, ctx, position));
+		}
 
 		// Amendment 11: detect if ALL values are date range patterns → expand to OR of ANDs
 		const dateRangeValues = values.filter(
