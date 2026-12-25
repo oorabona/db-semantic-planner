@@ -105,13 +105,19 @@ const relationNameExports = [
 	'findDeclaredRelation',
 	'listRelationNames',
 ];
-// The row a name of a nested condition is read from (#1874).
-const predicateScopeExports = ['namedRow'];
+// The refusal of a column name its source does not have (#1729).
+const unknownColumnExports = ['unknownColumnMessage'];
 // What an intent reads, for the capture of a binding before a write (#2012).
 const intentSourceExports = [
 	'conditionSources',
 	'mutationSources',
 	'querySources',
+];
+// The tables a nested condition can name, for the readers of an intent (#1874).
+const predicateScopeExports = [
+	'namedRow',
+	'predicateFieldPath',
+	'predicateScopes',
 ];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
@@ -171,6 +177,8 @@ const internalNames = [
 	// What core asks the adapter to translate an introspected model (#1904).
 	'SchemaTranslationAnswers',
 	'TableCatalogIR',
+	'ColumnSource',
+	...unknownColumnExports,
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
 	...namingRuntime,
@@ -195,6 +203,7 @@ const movedRuntime = before.root.runtime.filter((name) =>
 	names(moved).includes(name),
 );
 const internalRuntime = [
+	...unknownColumnExports,
 	'convertDeclaredNumericReadValue',
 	...cursorReadExports,
 	...namingRuntime,

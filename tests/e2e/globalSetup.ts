@@ -75,6 +75,7 @@ export async function setup(): Promise<void> {
 
 	try {
 		container = await new PostgreSqlContainer(pgImage)
+			.withLabels({ autoclean: 'true' })
 			.withDatabase('e2e_test')
 			.withUsername('test')
 			.withPassword('test')

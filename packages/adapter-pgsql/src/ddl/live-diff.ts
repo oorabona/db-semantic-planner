@@ -26,6 +26,7 @@ import {
 	isExpressionCanonicalizationInfrastructureUnavailableError,
 	PlannedSchemaStagingError,
 } from '../expression-canonicalizer.js';
+import { groupsAreOff } from '../expression-groups.js';
 import { isEngineCanonicalIndex } from '../expression-provenance.js';
 import type {
 	IntrospectedModelIR,
@@ -832,7 +833,7 @@ async function comparePgDatabaseSchemaGrouped(
 			(model) => {
 				live = model;
 			},
-			groupExpressions && !expressionGroupsAreOff(),
+			groupExpressions && !groupsAreOff(),
 		);
 	} catch (error) {
 		// No diff carries the misplaced extensions now, so the error lists them:
@@ -1253,11 +1254,6 @@ function assertStrictIndexPredicateCanonicalization(
 			),
 		);
 	}
-}
-
-/** For dbsp's own tests, which compare both ways of asking PostgreSQL. */
-function expressionGroupsAreOff(): boolean {
-	return process.env.DBSP_TEST_WITHOUT_GROUPS === '1';
 }
 
 async function canonicalizeLiveExpressions(

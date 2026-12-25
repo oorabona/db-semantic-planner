@@ -154,11 +154,7 @@ describe('include predicate report construction', () => {
 				},
 				model,
 			),
-		).toThrow(
-			new Error(
-				"Declared column 'users.nope' is absent from the physical model.",
-			),
-		);
+		).toThrow(new Error("Table 'users' has no column 'nope'."));
 	});
 });
 

@@ -1,5 +1,6 @@
 import { EXPRESSION_BRAND } from '@dbsp/types';
 import { brandIssuedValue } from '@dbsp/types/internal';
+import type { LeafBare, LeafQualified, Uses } from './column-names.js';
 /**
  * @module window-functions
  * Fluent builders for SQL window functions (ROW_NUMBER, RANK, SUM OVER, etc.).
@@ -54,25 +55,7 @@ type WindowFunctionKind =
 	  }
 	| { type: 'offset'; fn: 'lag' | 'lead'; field: string };
 
-/**
- * Fluent builder for window functions.
- *
- * Create via factory functions: rowNumber(), rank(), sum(field), etc.
- * Chain with .partitionBy(), .orderBy(), then finalize with .as(alias).
- *
- * @example
- * ```typescript
- * // Ranking
- * rowNumber().orderBy('created_at', 'desc').as('rn')
- *
- * // Aggregate with partition
- * sum('amount').partitionBy('user_id').orderBy('date').as('running_total')
- *
- * // Multiple partition/order fields (chaining appends)
- * rank().partitionBy('dept').partitionBy('team').orderBy('salary', 'desc').as('rank')
- * ```
- */
-export class WindowBuilder {
+class WindowBuilderClass<C extends string = never, Q = never> {
 	private constructor(
 		private readonly fnKind: WindowFunctionKind,
 		private readonly partitions: readonly string[] = [],
@@ -87,7 +70,7 @@ export class WindowBuilder {
 	 * @internal Use factory functions instead: rowNumber(), rank(), denseRank()
 	 */
 	static ranking(fn: 'row_number' | 'rank' | 'dense_rank'): WindowBuilder {
-		return new WindowBuilder({ type: 'ranking', fn });
+		return new WindowBuilderClass({ type: 'ranking', fn });
 	}
 
 	/**
@@ -98,7 +81,7 @@ export class WindowBuilder {
 		fn: 'sum' | 'avg' | 'count' | 'min' | 'max',
 		field?: string,
 	): WindowBuilder {
-		return new WindowBuilder({
+		return new WindowBuilderClass({
 			type: 'aggregate',
 			fn,
 			...(field !== undefined ? { field } : {}),
@@ -110,7 +93,7 @@ export class WindowBuilder {
 	 * @internal Use factory functions instead: lag(field), lead(field)
 	 */
 	static offset(fn: 'lag' | 'lead', field: string): WindowBuilder {
-		return new WindowBuilder({ type: 'offset', fn, field });
+		return new WindowBuilderClass({ type: 'offset', fn, field });
 	}
 
 	/**
@@ -125,13 +108,15 @@ export class WindowBuilder {
 	 * @example DX-040 with ColumnRef
 	 * rank().partitionBy(users.dept).orderBy(users.salary, 'desc')
 	 */
-	partitionBy(
-		...fields: (string | ColumnRef<string, string, unknown>)[]
-	): WindowBuilder {
+	partitionBy<
+		const F extends readonly (string | ColumnRef<string, string, unknown>)[],
+	>(
+		...fields: F
+	): WindowBuilder<C | LeafBare<F[number]>, Q | LeafQualified<F[number]>> {
 		const fieldNames = fields.map((f) =>
 			coerceColumnName(f, 'partitionBy', 'window partition'),
 		);
-		return new WindowBuilder(
+		return new WindowBuilderClass(
 			this.fnKind,
 			[...this.partitions, ...fieldNames],
 			this.orders,
@@ -153,12 +138,12 @@ export class WindowBuilder {
 	 * @example DX-040 with ColumnRef
 	 * rank().partitionBy(users.dept).orderBy(users.salary, 'desc')
 	 */
-	orderBy(
-		field: string | ColumnRef<string, string, unknown>,
+	orderBy<const F extends string | ColumnRef<string, string, unknown>>(
+		field: F,
 		direction: 'asc' | 'desc' = 'asc',
-	): WindowBuilder {
+	): WindowBuilder<C | LeafBare<F>, Q | LeafQualified<F>> {
 		const fieldName = coerceColumnName(field, 'orderBy', 'window order');
-		return new WindowBuilder(this.fnKind, this.partitions, [
+		return new WindowBuilderClass(this.fnKind, this.partitions, [
 			...this.orders,
 			{ field: fieldName, direction },
 		]);
@@ -177,7 +162,7 @@ export class WindowBuilder {
 	as<const TAlias extends string>(
 		alias: TAlias,
 		options?: ExpressionReadOptions,
-	): AliasedExprColumn<TAlias> {
+	): AliasedExprColumn<TAlias> & Uses<NoInfer<C>, NoInfer<Q>> {
 		const { js } = outputNameFields('as', alias, options);
 		return brandIssuedValue(
 			{
@@ -188,7 +173,7 @@ export class WindowBuilder {
 			},
 			EXPRESSION_BRAND,
 			true as const,
-		) as unknown as AliasedExprColumn<TAlias>;
+		) as unknown as AliasedExprColumn<TAlias> & Uses<C, Q>;
 	}
 
 	/**
@@ -237,6 +222,27 @@ export class WindowBuilder {
 	}
 }
 
+/**
+ * Fluent builder for window functions.
+ *
+ * Create via factory functions: rowNumber(), rank(), sum(field), etc.
+ * Chain with .partitionBy(), .orderBy(), then finalize with .as(alias).
+ *
+ * @example
+ * ```typescript
+ * // Ranking
+ * rowNumber().orderBy('created_at', 'desc').as('rn')
+ *
+ * // Aggregate with partition
+ * sum('amount').partitionBy('user_id').orderBy('date').as('running_total')
+ *
+ * // Multiple partition/order fields (chaining appends)
+ * rank().partitionBy('dept').partitionBy('team').orderBy('salary', 'desc').as('rank')
+ * ```
+ */
+export interface WindowBuilder<C extends string = never, Q = never>
+	extends WindowBuilderClass<C, Q> {}
+
 // ============================================================================
 // Window Function Factory Functions
 // ============================================================================
@@ -249,7 +255,7 @@ export class WindowBuilder {
  * // → ROW_NUMBER() OVER (ORDER BY "created_at" DESC) AS "rn"
  */
 export function rowNumber(): WindowBuilder {
-	return WindowBuilder.ranking('row_number');
+	return WindowBuilderClass.ranking('row_number');
 }
 
 /**
@@ -260,7 +266,7 @@ export function rowNumber(): WindowBuilder {
  * // → RANK() OVER (PARTITION BY "category" ORDER BY "price" ASC) AS "price_rank"
  */
 export function rank(): WindowBuilder {
-	return WindowBuilder.ranking('rank');
+	return WindowBuilderClass.ranking('rank');
 }
 
 /**
@@ -271,7 +277,7 @@ export function rank(): WindowBuilder {
  * // → DENSE_RANK() OVER (PARTITION BY "dept" ORDER BY "salary" DESC) AS "salary_rank"
  */
 export function denseRank(): WindowBuilder {
-	return WindowBuilder.ranking('dense_rank');
+	return WindowBuilderClass.ranking('dense_rank');
 }
 
 /**
@@ -283,10 +289,14 @@ export function denseRank(): WindowBuilder {
  * wSum('amount').partitionBy('user_id').orderBy('date').as('running_total')
  * // → SUM("amount") OVER (PARTITION BY "user_id" ORDER BY "date" ASC) AS "running_total"
  */
-export function wSum(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
-	return WindowBuilder.aggregate(
+export function wSum<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
+	return WindowBuilderClass.aggregate(
 		'sum',
 		coerceColumnName(field, 'wSum', 'window field'),
 	);
@@ -301,10 +311,14 @@ export function wSum(
  * wAvg('price').partitionBy('category').as('avg_price')
  * // → AVG("price") OVER (PARTITION BY "category") AS "avg_price"
  */
-export function wAvg(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
-	return WindowBuilder.aggregate(
+export function wAvg<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
+	return WindowBuilderClass.aggregate(
 		'avg',
 		coerceColumnName(field, 'wAvg', 'window field'),
 	);
@@ -324,10 +338,14 @@ export function wAvg(
  * wCount('id').partitionBy('category').as('items_in_category')
  * // → COUNT("id") OVER (PARTITION BY "category") AS "items_in_category"
  */
-export function wCount(
-	field?: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
-	return WindowBuilder.aggregate(
+export function wCount<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field?: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
+	return WindowBuilderClass.aggregate(
 		'count',
 		field === undefined
 			? undefined
@@ -344,10 +362,14 @@ export function wCount(
  * wMin('price').partitionBy('category').as('min_price')
  * // → MIN("price") OVER (PARTITION BY "category") AS "min_price"
  */
-export function wMin(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
-	return WindowBuilder.aggregate(
+export function wMin<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
+	return WindowBuilderClass.aggregate(
 		'min',
 		coerceColumnName(field, 'wMin', 'window field'),
 	);
@@ -362,10 +384,14 @@ export function wMin(
  * wMax('price').partitionBy('category').as('max_price')
  * // → MAX("price") OVER (PARTITION BY "category") AS "max_price"
  */
-export function wMax(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
-	return WindowBuilder.aggregate(
+export function wMax<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
+	return WindowBuilderClass.aggregate(
 		'max',
 		coerceColumnName(field, 'wMax', 'window field'),
 	);
@@ -380,10 +406,14 @@ export function wMax(
  * lag('amount').orderBy('date').as('prev_amount')
  * // → LAG("amount") OVER (ORDER BY "date" ASC) AS "prev_amount"
  */
-export function lag(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
-	return WindowBuilder.offset(
+export function lag<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
+	return WindowBuilderClass.offset(
 		'lag',
 		coerceColumnName(field, 'lag', 'window field'),
 	);
@@ -398,10 +428,14 @@ export function lag(
  * lead('amount').orderBy('date').as('next_amount')
  * // → LEAD("amount") OVER (ORDER BY "date" ASC) AS "next_amount"
  */
-export function lead(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
-	return WindowBuilder.offset(
+export function lead<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
+	return WindowBuilderClass.offset(
 		'lead',
 		coerceColumnName(field, 'lead', 'window field'),
 	);

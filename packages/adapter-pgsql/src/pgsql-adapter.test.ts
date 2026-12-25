@@ -1472,9 +1472,7 @@ describe('owned compiled reads', () => {
 		});
 		await expect(
 			orm.tables.things.indexes.create({ name: 'by_name', columns: ['name'] }),
-		).rejects.toThrow(
-			'Declared column "things.name" is missing from the physical inventory',
-		);
+		).rejects.toThrow("Table 'things' has no column 'name'.");
 		expect(pool.query).not.toHaveBeenCalled();
 	});
 
@@ -1956,7 +1954,7 @@ describe('owned compiled reads', () => {
 			'INSERT INTO second_preview.things (id, name) VALUES ($1, $2)',
 		);
 		expect(() => preview.dump(undefinedModel)).toThrow(
-			"Declared column 'things.name' is missing from the physical inventory.",
+			"Table 'things' has no column 'name'.",
 		);
 		const fallbackTable = fallback.getTable('things');
 		if (!fallbackTable) throw new Error('Missing fixture table');
@@ -1966,9 +1964,7 @@ describe('owned compiled reads', () => {
 		});
 		expect(() =>
 			preview.dump({ ...undefinedModel, schemaName: 'new_preview' }),
-		).toThrow(
-			"Declared column 'things.name' is missing from the physical inventory.",
-		);
+		).toThrow("Table 'things' has no column 'name'.");
 		expect(
 			preview.dump({ model: fallback, schemaName: 'caller_preview' }).sql,
 		).toBe('INSERT INTO caller_preview.things (id, name) VALUES ($1, $2)');
