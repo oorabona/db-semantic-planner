@@ -44,6 +44,9 @@ const brandExports = [
 	'brandValue',
 ];
 const rootNames = [
+	// The items of a model that use the schema that was read (#2104).
+	'SchemaBinding',
+	'SchemaUse',
 	// An extension with its installation schema (#1681).
 	'ExtensionIR',
 	'ColumnReadFamily',
@@ -86,6 +89,8 @@ const rootNames = [
 	'UniqueConstraintIR',
 	// The row a condition's field is read from (#1874).
 	'WhereFieldRow',
+	// The creation digest a managed step records (#1998).
+	'ManagedStepCreationDigest',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -162,12 +167,18 @@ const cursorReadExports = [
 	'takeCursorCells',
 ];
 const internalNames = [
+	// What the database says of a default (#2104).
+	'ColumnDefaultFact',
+	'ColumnDefaultFacts',
 	'CursorCell',
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
 	'PredicateScope',
 	// What core asks the adapter to translate an introspected model (#1904).
+	'IntrospectedCheckConstraint',
+	'UnsaidFact',
+	'UnsaidFactKind',
 	'SchemaTranslationAnswers',
 	'TableCatalogIR',
 	'ColumnSource',

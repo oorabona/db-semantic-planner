@@ -44,6 +44,7 @@ function createMockPool(
 	policies: QueryResult<any> = { rows: [] },
 	formattedColumnTypes: QueryResult<any> = { rows: [] },
 	compositeUniques: QueryResult<any> = { rows: [] },
+	schemaUses: QueryResult<any> = { rows: [] },
 ) {
 	return catalogFixturePool(
 		vi
@@ -63,6 +64,7 @@ function createMockPool(
 			.mockResolvedValueOnce(policies) // RLS policies
 			.mockResolvedValueOnce(formattedColumnTypes) // formatted column types
 			.mockResolvedValueOnce(compositeUniques) // multi-column unique constraints
+			.mockResolvedValueOnce(schemaUses) // uses of the objects of the schema
 			.mockResolvedValueOnce({ rows: [{ exists: false }] }), // logical identity side table
 	) as any;
 }
@@ -97,7 +99,7 @@ describe('introspection — column type mapping', () => {
 		};
 		const pool = catalogFixturePool(
 			vi.fn((sql: string) => {
-				if (sql.includes('information_schema.columns')) return columns;
+				if (sql.includes('is_generated_sequence_default')) return columns;
 				return { rows: [] };
 			}),
 		) as any;
@@ -122,7 +124,20 @@ describe('introspection — column type mapping', () => {
 				?.columns.find((column) => column.name === 'not_generated')
 				?.autoIncrement,
 		).toBeUndefined();
-		expect(pool.query).toHaveBeenCalledTimes(16);
+		expect(pool.query).toHaveBeenCalledTimes(17);
+	});
+
+	it('fails when the objects that the items use cannot be read', async () => {
+		const pool = catalogFixturePool(
+			vi.fn((sql: string) => {
+				if (sql.includes('pg_describe_object'))
+					throw new Error('permission denied for pg_depend');
+				return { rows: [] };
+			}),
+		) as any;
+		await expect(introspect(pool)).rejects.toThrow(
+			'permission denied for pg_depend',
+		);
 	});
 
 	it('maps uuid UDT type', async () => {
@@ -2069,7 +2084,7 @@ describe('introspection — hierarchy detection', () => {
 		);
 		expect(model.introspectedAt.getTime()).toBeLessThanOrEqual(after.getTime());
 		// Default schema = 'public' (passed to queries); 14 catalog queries plus the logical-identity carrier probe.
-		expect(pool.query).toHaveBeenCalledTimes(16);
+		expect(pool.query).toHaveBeenCalledTimes(17);
 		expect(pool.query.mock.calls[0][1]).toEqual(['public']);
 	});
 

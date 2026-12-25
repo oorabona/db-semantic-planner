@@ -551,8 +551,11 @@ export type {
 	CompiledColumnMetadata,
 	CompileOnlyAdapter,
 	ConnectionAvailability,
+	IntrospectedCheckConstraint,
 	IntrospectionOptions,
 	SchemaTranslationAnswers,
+	UnsaidFact,
+	UnsaidFactKind,
 } from './adapter.js';
 export {
 	type DeclaredRelationPathHop,
@@ -587,6 +590,8 @@ export {
 } from './intent/where-intent.js';
 export type {
 	AuthorAttestedNativeDefault,
+	ColumnDefaultFact,
+	ColumnDefaultFacts,
 	HierarchyIR,
 	PartitionIR,
 	RequiredEnumLabelIR,

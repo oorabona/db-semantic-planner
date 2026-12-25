@@ -148,6 +148,70 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		}
 	});
 
+	it('reads the roles of a policy, and none for a policy of every role', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE ROLE z_introspected; CREATE ROLE a_introspected;
+				CREATE SCHEMA introspection_roles;
+				CREATE TABLE introspection_roles.employees (id integer);
+				CREATE POLICY open_to_all ON introspection_roles.employees;
+				CREATE POLICY restricted ON introspection_roles.employees
+					TO z_introspected, a_introspected;
+			`);
+			const { model } = await getSchemaFromDb(
+				createPgAdapter(client, { borrowedClient: true }),
+				{ schema: 'introspection_roles' },
+			);
+			expect(model.getTable('employees')?.policies).toEqual([
+				{ name: 'open_to_all', command: 'ALL' },
+				{
+					name: 'restricted',
+					command: 'ALL',
+					roles: ['a_introspected', 'z_introspected'],
+				},
+			]);
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
+	it('refuses the roles of a policy that the client does not read as an array', async () => {
+		const client = await (await getTestPool()).connect();
+		const send = client.query.bind(client) as (
+			...args: unknown[]
+		) => Promise<{ rows: Record<string, unknown>[] }>;
+		const query = vi.spyOn(client, 'query').mockImplementation((async (
+			...args: unknown[]
+		) => {
+			const result = await send(...args);
+			for (const row of result.rows ?? [])
+				if ('policy_name' in row) row.roles = '{app_user}';
+			return result;
+		}) as never);
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE SCHEMA introspection_roles;
+				CREATE TABLE introspection_roles.employees (id integer);
+				CREATE POLICY readers ON introspection_roles.employees;
+			`);
+			await expect(
+				createPgAdapter(client, { borrowedClient: true }).introspect({
+					schema: 'introspection_roles',
+				}),
+			).rejects.toThrow(
+				'Cannot read the roles of policy "readers" on table "employees": the pool does not parse text[] as an array.',
+			);
+		} finally {
+			query.mockRestore();
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
 	it('describes the indexes of a schema once, not once per relation (#1952)', async () => {
 		const pool = await getTestPool();
 		const client = await pool.connect();
@@ -163,6 +227,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 					 CREATE INDEX employees_${i}_open ON index_description_cost.employees_${i} (name) WHERE status = 'open'`,
 				);
 			}
+			// A temporary table hides the catalogue of the same name from a bare name.
+			await client.query(
+				'CREATE TEMP TABLE pg_index (LIKE pg_catalog.pg_index) ON COMMIT DROP',
+			);
 			query.mockClear();
 			const model = await createPgAdapter(client, {
 				borrowedClient: true,
@@ -195,7 +263,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const loops: number[] = [];
 			const visit = (node: Record<string, unknown>) => {
 				const groupKey = node['Group Key'] as string[] | undefined;
-				if (groupKey?.some((key) => /^i(_\d+)?\.oid$/.test(key)))
+				if (
+					groupKey?.some((key) => /^i(_\d+)?\.oid$/.test(key)) ||
+					node['CTE Name'] === 'described'
+				)
 					loops.push(node['Actual Loops'] as number);
 				for (const child of (node.Plans ?? []) as Record<string, unknown>[])
 					visit(child);

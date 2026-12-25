@@ -29,6 +29,7 @@ import {
 	type WhereIntent,
 } from '@dbsp/types';
 import {
+	escapeDiagnosticText,
 	getTrustedNqlRelationFilterFields,
 	type Mutable,
 } from '@dbsp/types/internal';
@@ -56,7 +57,6 @@ import {
 	relationCardinality,
 	scalarRelationJoinColumns,
 } from './binding-relation-utils.js';
-import { resolveBindingsInWhere } from './compile-mutation.js';
 import {
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
@@ -65,6 +65,7 @@ import {
 	expressionToSql,
 	getKnownBindingColumns,
 	isBindingTable,
+	namedQueryInList,
 	resolveBindingRecursiveRelationColumn,
 	resolveBindingRelationColumn,
 	resolveBindingRelationFilter,
@@ -261,6 +262,65 @@ function recursiveDirection(
 	return undefined;
 }
 
+/**
+ * The depth a select list writes on each recursive role, as in `reports[2].id`.
+ * One role gives one list of rows, so every item that reads it writes the same.
+ */
+function selectedHierarchyDepths(
+	clause: NqlSelectClause,
+	ctx: CompilerContext,
+	source: string,
+): Map<string, number> {
+	const read = new Map<string, number | undefined>();
+	for (const item of clause.items) {
+		// A longer path would nest a relation in the walk, which is refused later.
+		const role =
+			item.type === 'relationStar'
+				? item.relation.length === 1
+					? item.relation[0]
+					: undefined
+				: item.type === 'expression' &&
+						item.expression.type === 'path' &&
+						item.expression.segments.length === 2
+					? item.expression.segments[0]
+					: undefined;
+		if (
+			role === undefined ||
+			!recursiveDirection(ctx.validator?.getRelation(source, role)?.recursive)
+		)
+			continue;
+		const depth =
+			item.type === 'expression' && item.expression.type === 'path'
+				? item.expression.depthHint
+				: undefined;
+		if (
+			depth !== undefined &&
+			(!Number.isInteger(depth) || depth < 1 || depth > 100)
+		) {
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`Invalid depth hint [${depth}]: must be an integer between 1 and 100.`,
+			);
+		}
+		if (read.has(role) && read.get(role) !== depth) {
+			const name = escapeDiagnosticText(role);
+			const written = [read.get(role), depth].map((value) =>
+				value === undefined ? `'${name}'` : `'${name}[${value}]'`,
+			);
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`One select list reads ${written.join(' and ')}. They are the same rows, so write the same depth on each column; a star takes no depth.`,
+			);
+		}
+		read.set(role, depth);
+	}
+	return new Map(
+		[...read].filter(
+			(entry): entry is [string, number] => entry[1] !== undefined,
+		),
+	);
+}
+
 function recursiveMaxDepth(recursive: unknown): number | undefined {
 	if (recursive === null || typeof recursive !== 'object') return undefined;
 	const maxDepth = (recursive as { readonly maxDepth?: unknown }).maxDepth;
@@ -269,6 +329,17 @@ function recursiveMaxDepth(recursive: unknown): number | undefined {
 		maxDepth > 0
 		? maxDepth
 		: undefined;
+}
+
+function pseudoColumnKeyword(
+	pseudoColumn: ColumnValidatorPseudoColumn,
+	direction: RecursiveDirection,
+): string | undefined {
+	return (
+		direction === 'up'
+			? pseudoColumn.ascendantKeyword
+			: pseudoColumn.descendantKeyword
+	)?.toLowerCase();
 }
 
 function pseudoColumnMatchesSelfRef(
@@ -327,7 +398,7 @@ function findDirectSourceProjection(
 	return directProjectionLineage.find(
 		(projection) =>
 			projection.sourceTable === sourceTable &&
-			columnsMatch(projection.sourceColumn, sourceColumn),
+			projection.sourceColumn === sourceColumn,
 	);
 }
 
@@ -444,6 +515,10 @@ function manyToManyVirtualRelationForBinding(
 	};
 }
 
+/**
+ * One hierarchy of the binding's source table, under its own name and under
+ * the generic keyword (`ascendant`, `descendant`).
+ */
 function recursiveVirtualRelationForBinding(
 	relation: ReturnType<
 		NonNullable<CompilerContext['validator']>['getRelation']
@@ -451,7 +526,12 @@ function recursiveVirtualRelationForBinding(
 	sourceTable: string,
 	directProjectionLineage: readonly NqlBindingColumnLineage[],
 	pseudoColumns: readonly ColumnValidatorPseudoColumn[],
-): NqlBindingVirtualRelation | undefined {
+):
+	| {
+			readonly named: NqlBindingVirtualRelation;
+			readonly generic: NqlBindingVirtualRelation | undefined;
+	  }
+	| undefined {
 	const direction = recursiveDirection(relation?.recursive);
 	if (!relation || !direction) return undefined;
 	if (relation.source !== relation.target || relation.source !== sourceTable) {
@@ -499,11 +579,7 @@ function recursiveVirtualRelationForBinding(
 				: [DEFAULT_RELATION_TARGET_COLUMN],
 	);
 	if (!selfRefColumn || !targetKeyColumn) return undefined;
-	const relationName =
-		direction === 'up'
-			? pseudoColumn.ascendantKeyword
-			: pseudoColumn.descendantKeyword;
-	if (!relationName) return undefined;
+	const keyword = pseudoColumnKeyword(pseudoColumn, direction);
 	const seedColumn = direction === 'up' ? selfRefColumn : targetKeyColumn;
 	const sourceProjection = findDirectSourceProjection(
 		sourceTable,
@@ -511,8 +587,8 @@ function recursiveVirtualRelationForBinding(
 		directProjectionLineage,
 	);
 	if (!sourceProjection) return undefined;
-	return {
-		relation: relationName.toLowerCase(),
+	const named: NqlBindingVirtualRelation = {
+		relation: relation.name,
 		sourceTable,
 		targetTable: relation.target,
 		sourceColumn: [sourceProjection.outputColumn],
@@ -526,6 +602,11 @@ function recursiveVirtualRelationForBinding(
 			selfRefColumn,
 			targetKeyColumn,
 		},
+	};
+	return {
+		named,
+		generic:
+			keyword === undefined ? undefined : { ...named, relation: keyword },
 	};
 }
 
@@ -606,6 +687,9 @@ function getBindingRelationFilterMetadata(
 	}
 	const sourceTable = intent.from;
 	const relations: NqlBindingVirtualRelation[] = [];
+	const hierarchies: NqlBindingVirtualRelation[] = [];
+	const genericHierarchies: NqlBindingVirtualRelation[] = [];
+	const hierarchyNames = new Set<string>();
 	const scalarRelations: NqlBindingVirtualRelation[] = [];
 	const relationNames = new Set(
 		ctx.validator
@@ -614,13 +698,21 @@ function getBindingRelationFilterMetadata(
 	);
 	for (const relationName of relationNames ?? []) {
 		const relation = ctx.validator?.getRelation(sourceTable, relationName);
+		if (recursiveDirection(relation?.recursive)) {
+			hierarchyNames.add(relationName);
+		}
 		const recursiveRelation = recursiveVirtualRelationForBinding(
 			relation,
 			sourceTable,
 			outputSchema.directProjectionLineage ?? [],
 			ctx.validator?.getPseudoColumns(sourceTable) ?? [],
 		);
-		if (recursiveRelation) scalarRelations.push(recursiveRelation);
+		if (recursiveRelation) {
+			hierarchies.push(recursiveRelation.named);
+			if (recursiveRelation.generic) {
+				genericHierarchies.push(recursiveRelation.generic);
+			}
+		}
 		const virtualRelation = virtualRelationForBinding(
 			relation,
 			sourceTable,
@@ -638,7 +730,15 @@ function getBindingRelationFilterMetadata(
 		sourceTable,
 		directProjectionLineage: outputSchema.directProjectionLineage,
 		relations,
-		scalarRelations,
+		// The first match answers: a generic keyword follows the first hierarchy.
+		scalarRelations: [
+			...hierarchies,
+			// A hierarchy that has the name of the keyword never gives way to another.
+			...genericHierarchies.filter(
+				({ relation }) => !hierarchyNames.has(relation),
+			),
+			...scalarRelations,
+		],
 	};
 }
 
@@ -661,18 +761,6 @@ function validateBindingFinalPath(
 
 	const firstSegment = segments[0]!;
 	if (ctx.pseudoColumnKeywords.has(firstSegment.toLowerCase())) {
-		if (
-			segments.length === 2 &&
-			resolveBindingRecursiveRelationColumn(
-				ctx,
-				bindingName,
-				firstSegment,
-				segments[1]!,
-				expr.depthHint,
-			)
-		) {
-			return;
-		}
 		assertNoBindingRelationConstruct(
 			ctx,
 			bindingName,
@@ -772,6 +860,7 @@ function validateBindingFinalExpression(
 				allowRelationFilters,
 			);
 			if (Array.isArray(expr.values)) {
+				if (namedQueryInList(expr.values, ctx) !== undefined) break;
 				for (const value of expr.values) {
 					validateBindingFinalExpression(
 						value,
@@ -959,6 +1048,7 @@ function validateBindingFinalSelectClause(
 							bindingName,
 							segments.slice(0, -1),
 							segments.at(-1)!,
+							item.expression.depthHint,
 						);
 					}
 				} else {
@@ -1087,6 +1177,7 @@ function compileQueryInternal(
 	const whereConditions: WhereIntent[] = [];
 	const havingConditions: WhereIntent[] = [];
 	let select: SelectIntent | undefined;
+	let selectClause: NqlSelectClause | undefined;
 	let distinct: boolean | undefined;
 	const allIncludes: IncludeIntent[] = [];
 	let currentIncludeBatch: IncludeIntent[] | undefined;
@@ -1108,13 +1199,10 @@ function compileQueryInternal(
 					ctx.currentHavingAliases = havingAliases;
 					const condition = (() => {
 						try {
-							return resolveBindingsInWhere(
-								fns.compileExpression(
-									(clause as NqlWhereClause).condition,
-									ctx,
-									fns,
-								),
-								bindings,
+							return fns.compileExpression(
+								(clause as NqlWhereClause).condition,
+								ctx,
+								fns,
 							);
 						} finally {
 							ctx.currentHavingAliases = previousHavingAliases;
@@ -1125,13 +1213,10 @@ function compileQueryInternal(
 					currentIncludeBatch &&
 					currentIncludeBatch.length > 0
 				) {
-					const condition = resolveBindingsInWhere(
-						fns.compileExpression(
-							(clause as NqlWhereClause).condition,
-							ctx,
-							fns,
-						),
-						bindings,
+					const condition = fns.compileExpression(
+						(clause as NqlWhereClause).condition,
+						ctx,
+						fns,
 					);
 					const targetInclude =
 						currentIncludeBatch[currentIncludeBatch.length - 1]!;
@@ -1145,21 +1230,19 @@ function compileQueryInternal(
 						mutableInclude.where = condition;
 					}
 				} /* v8 ignore stop -- @preserve */ else {
-					const condition = resolveBindingsInWhere(
-						fns.compileExpression(
-							(clause as NqlWhereClause).condition,
-							ctx,
-							fns,
-						),
-						bindings,
+					const condition = fns.compileExpression(
+						(clause as NqlWhereClause).condition,
+						ctx,
+						fns,
 					);
 					whereConditions.push(condition);
 				}
 				break;
 			}
 			case 'select':
-				select = fns.compileSelectClause(clause as NqlSelectClause, ctx, fns);
-				distinct = (clause as NqlSelectClause).distinct || undefined;
+				selectClause = clause as NqlSelectClause;
+				select = fns.compileSelectClause(selectClause, ctx, fns);
+				distinct = selectClause.distinct || undefined;
 				break;
 			case 'flat':
 				flatMode = true;
@@ -1204,14 +1287,22 @@ function compileQueryInternal(
 		}
 	}
 
+	// A later select replaces an earlier one: the last list gives the columns.
+	const hierarchyDepths =
+		selectClause && !isBindingSource
+			? selectedHierarchyDepths(selectClause, ctx, query.table)
+			: undefined;
+
 	// Hierarchy projections request their flat transport explicitly.
 	const hierarchyIncludes = (
 		includes: IncludeIntent[],
 		source: string,
+		depths?: ReadonlyMap<string, number>,
 	): IncludeIntent[] =>
 		includes.map((include) => {
 			const relation = ctx.validator?.getRelation(source, include.relation);
 			const direction = recursiveDirection(relation?.recursive);
+			const maxDepth = depths?.get(include.relation);
 			return {
 				...include,
 				...(direction && {
@@ -1223,6 +1314,7 @@ function compileQueryInternal(
 						flat: true,
 						omitSelf: true,
 						track: { depth: true },
+						...(maxDepth !== undefined && { maxDepth }),
 					},
 				}),
 				...(include.include &&
@@ -1262,6 +1354,7 @@ function compileQueryInternal(
 				const nestedIncludes = hierarchyIncludes(
 					buildNestedIncludes(relationPaths, flatMode),
 					query.table,
+					hierarchyDepths,
 				);
 				for (const inc of nestedIncludes) {
 					const exists = allIncludes.some(

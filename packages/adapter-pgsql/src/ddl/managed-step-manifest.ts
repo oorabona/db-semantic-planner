@@ -399,7 +399,7 @@ function columnDefaultState(
 		hasDefault: true,
 		identity: null,
 		defaultExpression: canonicalSqlFact(
-			formatSqlDefault(column.default, 'generator postcondition'),
+			formatSqlDefault(column.default, 'generator postcondition', schema),
 		),
 	};
 }
@@ -714,6 +714,7 @@ function generatedPostconditionForChangeUnchecked(input: {
 								formatSqlDefault(
 									change.meta?.default,
 									'generator postcondition',
+									schema,
 								),
 							),
 						}
@@ -918,6 +919,7 @@ export function assertDeclarableChangeKind(
 	| 'enum_value_order'
 	| 'extension_schema_mismatch'
 	| 'unique_constraint_mismatch'
+	| 'policy_roles_undeclared'
 > {
 	switch (kind) {
 		case 'foreign_key_not_enforced':
@@ -931,6 +933,7 @@ export function assertDeclarableChangeKind(
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'policy_roles_undeclared':
 			throw new Error(
 				`generator planning refuses ${kind}: it is diagnostic-only and non-declarable`,
 			);
@@ -1065,9 +1068,20 @@ export function addressForChange(input: {
 	const fkName = (fk: Readonly<Record<string, unknown>>) =>
 		physicalName(fk.name, 'foreign-key constraint');
 	switch (change.kind) {
+		case 'readdress_table': {
+			// A re-address acts on its declared source: the table the move starts from.
+			const from = requiredRecord(
+				requiredRecord(meta?.readdress, change.kind).from,
+				`${change.kind} readdress.from`,
+			);
+			return tableAddress(
+				typeof from.database === 'string' ? from.database : database,
+				typeof from.schema === 'string' ? from.schema : schema,
+				text(from.name, `${change.kind} readdress.from.name`),
+			);
+		}
 		case 'create_table':
 		case 'drop_table':
-		case 'readdress_table':
 		case 'enable_rls':
 		case 'disable_rls':
 			return tableAddress(database, schema, change.table);
@@ -1168,6 +1182,7 @@ export function addressForChange(input: {
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'policy_roles_undeclared':
 			throw new Error(
 				`generator planning refuses ${change.kind}: it is diagnostic-only and non-declarable`,
 			);

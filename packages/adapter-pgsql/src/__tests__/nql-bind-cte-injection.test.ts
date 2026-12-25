@@ -8,6 +8,8 @@ import {
 	inSubquery,
 	isNull,
 	literal,
+	manyToMany,
+	nqlRaw,
 	ref,
 	schema,
 	subquery,
@@ -2895,5 +2897,314 @@ describe('characterisation: relation columns and bindings over local relations (
 			`WITH u AS (SELECT users.id FROM users), users AS (SELECT u.id, (SELECT COALESCE(json_agg(rc_0.amount ORDER BY CAST(rc_0.amount AS text) NULLS LAST), '[]'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS amount FROM u), b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen FROM b`,
 		);
 		expect(metadata(nql)).toEqual([]);
+	});
+});
+
+describe('a relation of a binding that has the name of a table', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	// Each of offices, wards and employees has its own relation `dept`.
+	const { model } = schema({
+		countries: { code: id, id: 'integer' },
+		departments: {
+			num: id,
+			id: 'integer',
+			country_code: ref('countries', { references: ['code'], as: 'country' }),
+		},
+		campuses: { num: id },
+		employees: {
+			id,
+			dept_id: ref('departments', {
+				references: ['num'],
+				as: 'dept',
+				inverse: 'staff',
+			}),
+		},
+		leases: {
+			id,
+			dept_id: ref('departments', {
+				references: ['num'],
+				unique: true,
+				as: 'dept',
+				inverse: 'lease',
+			}),
+		},
+		offices: {
+			id,
+			dept_id: ref('campuses', { references: ['num'], as: 'dept' }),
+		},
+		wards: { id },
+		visits: { id, ward_id: ref('wards', { inverse: 'dept' }) },
+	});
+	const withoutKeys = <R extends object>(relation: R) => {
+		const {
+			sourceKey: _source,
+			targetKey: _target,
+			...rest
+		} = relation as R & {
+			sourceKey?: unknown;
+			targetKey?: unknown;
+		};
+		return rest;
+	};
+	// A model written by hand can leave out the key that a relation references.
+	const modelWithoutKeys = new Proxy(model, {
+		get(target, property) {
+			if (property === 'getRelation')
+				return (name: string) => {
+					const relation = target.getRelation(name);
+					return relation && withoutKeys(relation);
+				};
+			if (property === 'getRelationsFrom')
+				return (table: string) =>
+					target.getRelationsFrom(table).map(withoutKeys);
+			if (property === 'relations')
+				return new Map(
+					[...target.relations].map(([name, relation]) => [
+						name,
+						withoutKeys(relation),
+					]),
+				);
+			const value = Reflect.get(target, property, target);
+			return typeof value === 'function' ? value.bind(target) : value;
+		},
+	});
+	const sql = (used: typeof model, first: string, name: string, last: string) =>
+		createOrm({
+			model: used,
+			adapter: createPgCompileOnlyAdapter({ model: used }),
+		}).nql`${nqlRaw(`${first} | bind ${name}\n${name} | ${last}`)}`.dump().sql;
+
+	describe.each([
+		['the relations name their keys', model],
+		['the relations name no referenced key', modelWithoutKeys],
+	])('%s', (_label, used) => {
+		it.each(['employees', 'offices', 'wards', 'b'])(
+			'joins the row above by the key that the binding renames: %s',
+			(name) => {
+				expect(
+					sql(
+						used,
+						'employees | select id, dept_id as own, id as dept_id',
+						name,
+						'select id, dept.*',
+					),
+				).toBe(
+					`WITH ${name} AS (SELECT employees.id, employees.dept_id AS own, employees.id AS dept_id FROM employees) SELECT ${name}.id, COALESCE((SELECT json_agg(jsonb_build_object('num', __t__.num, 'id', __t__.id, 'country_code', __t__.country_code) ORDER BY __t__.num ASC NULLS LAST) FROM departments AS __t__ WHERE __t__.num = ${name}.own), '[]'::json) AS dept_json FROM ${name}`,
+				);
+			},
+		);
+
+		it.each(['employees', 'b'])(
+			'joins the second level by the key of its table: %s',
+			(name) => {
+				expect(
+					sql(
+						used,
+						'employees | select id, dept_id as own, id as dept_id',
+						name,
+						'select id, dept.country.*',
+					),
+				).toBe(
+					`WITH ${name} AS (SELECT employees.id, employees.dept_id AS own, employees.id AS dept_id FROM employees) SELECT ${name}.id, COALESCE((SELECT json_agg(jsonb_build_object('num', __t__.num, 'id', __t__.id, 'country_code', __t__.country_code) || jsonb_build_object('country', COALESCE((SELECT json_agg(jsonb_build_object('code', __t1__.code, 'id', __t1__.id) ORDER BY __t1__.code ASC NULLS LAST) FROM countries AS __t1__ WHERE __t1__.code = __t__.country_code), '[]'::json)) ORDER BY __t__.num ASC NULLS LAST) FROM departments AS __t__ WHERE __t__.num = ${name}.own), '[]'::json) AS dept_json FROM ${name}`,
+				);
+			},
+		);
+
+		it.each([
+			['departments', 'staff', 'employees'],
+			['b', 'staff', 'employees'],
+			['departments', 'lease', 'leases'],
+			['b', 'lease', 'leases'],
+		])(
+			'joins the rows below by the key that the binding renames: %s, %s',
+			(name, relation, table) => {
+				expect(
+					sql(
+						used,
+						'departments | select num as own, id as num',
+						name,
+						`select own, ${relation}.*`,
+					),
+				).toBe(
+					`WITH ${name} AS (SELECT departments.num AS own, departments.id AS num FROM departments) SELECT ${name}.own, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'dept_id', __t__.dept_id) ORDER BY __t__.id ASC NULLS LAST) FROM ${table} AS __t__ WHERE __t__.dept_id = ${name}.own), '[]'::json) AS ${relation}_json FROM ${name}`,
+				);
+			},
+		);
+
+		it('reads a relation column by the keys of its tables', () => {
+			expect(
+				sql(
+					used,
+					'employees | select id, dept_id as own',
+					'b',
+					'select id, dept.id, dept.country.id',
+				),
+			).toBe(
+				'WITH b AS (SELECT employees.id, employees.dept_id AS own FROM employees) SELECT b.id, (SELECT rc_0.id FROM departments AS rc_0 WHERE rc_0.num = b.own) AS "dept.id", (SELECT rc_1_h1.id FROM departments AS rc_1 JOIN countries AS rc_1_h1 ON rc_1_h1.code = rc_1.country_code WHERE rc_1.num = b.own) AS "dept.country.id" FROM b',
+			);
+		});
+
+		it('names the key that the binding does not give', () => {
+			expect(() =>
+				sql(used, 'departments | select id', 'b', 'select id, staff.*'),
+			).toThrow(
+				"relation 'staff' source key column 'num' is not projected as a direct source-column projection by binding 'b' (available columns: id)",
+			);
+		});
+	});
+
+	it.each(['employees', 'b'])(
+		'keeps the key that a relation names over the primary key: %s',
+		(name) => {
+			const { model: unique } = schema({
+				departments: { id, code: { type: 'integer', unique: true } },
+				employees: {
+					id,
+					dept_code: ref('departments', { references: ['code'], as: 'dept' }),
+				},
+			});
+			expect(
+				sql(
+					unique,
+					'employees | select id, dept_code as own',
+					name,
+					'select id, dept.*',
+				),
+			).toBe(
+				`WITH ${name} AS (SELECT employees.id, employees.dept_code AS own FROM employees) SELECT ${name}.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'code', __t__.code) ORDER BY __t__.id ASC NULLS LAST) FROM departments AS __t__ WHERE __t__.code = ${name}.own), '[]'::json) AS dept_json FROM ${name}`,
+			);
+		},
+	);
+
+	it.each(['employees', 'b'])(
+		'joins by the column of that exact name when another differs by its casing: %s',
+		(name) => {
+			const { model: twins } = schema({
+				departments: { id },
+				employees: {
+					id,
+					deptId: 'integer',
+					dept_id: ref('departments', { as: 'dept', inverse: 'staff' }),
+				},
+			});
+			const read = (first: string) =>
+				sql(twins, `employees | select ${first}`, name, 'select id, dept.*');
+			const join = (own: string) =>
+				`COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM departments AS __t__ WHERE __t__.id = ${name}.${own}), '[]'::json) AS dept_json FROM ${name}`;
+			expect(read('id, deptId as other, dept_id')).toBe(
+				`WITH ${name} AS (SELECT employees.id, employees."deptId" AS other, employees.dept_id FROM employees) SELECT ${name}.id, ${join('dept_id')}`,
+			);
+			expect(read('id, deptId, dept_id as own')).toBe(
+				`WITH ${name} AS (SELECT employees.id, employees."deptId", employees.dept_id AS own FROM employees) SELECT ${name}.id, ${join('own')}`,
+			);
+			expect(() => read('id, deptId as other')).toThrow(
+				`relation 'dept' FK column 'dept_id' is not projected as a direct source-column projection by binding '${name}' (available columns: id, other)`,
+			);
+		},
+	);
+
+	describe('a twin column that differs by its casing', () => {
+		const { model: twins } = schema(
+			{
+				departments: { id },
+				skills: { id },
+				employees: {
+					id,
+					codeNo: 'integer',
+					code_no: { type: 'integer', unique: true },
+					deptId: 'integer',
+					dept_id: ref('departments', { as: 'dept', inverse: 'staff' }),
+					bossId: 'integer',
+					boss_id: ref('employees', {
+						nullable: true,
+						roles: { parent: 'boss', children: 'team' },
+					}),
+				},
+				badges: {
+					id,
+					holder_no: ref('employees', {
+						references: ['code_no'],
+						as: 'holder',
+						inverse: 'badges',
+					}),
+				},
+				employee_skills: {
+					employee_no: ref('employees', { references: ['code_no'] }),
+					skill_id: ref('skills'),
+				},
+			},
+			undefined,
+			{
+				relations: {
+					employees: {
+						skills: manyToMany('skills', {
+							through: 'employee_skills',
+							sourceForeignKey: ['employee_no'],
+							targetForeignKey: ['skill_id'],
+							inverse: 'holders',
+						}),
+					},
+				},
+			},
+		);
+
+		it.each([
+			[
+				'a condition',
+				'deptId',
+				'dept_id',
+				'where some(dept).id = 1 | select id',
+				'b.id FROM b WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0 WHERE b.own = departments_exists_0.id AND departments_exists_0.id = $1)',
+				"relation 'dept' FK column 'dept_id'",
+			],
+			[
+				'a column of a relation to one row',
+				'deptId',
+				'dept_id',
+				'select id, dept.id',
+				'b.id, (SELECT rc_0.id FROM departments AS rc_0 WHERE rc_0.id = b.own) AS "dept.id" FROM b',
+				"relation 'dept' FK column 'dept_id'",
+			],
+			[
+				'an inverse relation',
+				'codeNo',
+				'code_no',
+				'select id, badges.*',
+				"b.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'holder_no', __t__.holder_no) ORDER BY __t__.id ASC NULLS LAST) FROM badges AS __t__ WHERE __t__.holder_no = b.own), '[]'::json) AS badges_json FROM b",
+				"relation 'badges' source key column 'code_no'",
+			],
+			[
+				'a relation through a junction',
+				'codeNo',
+				'code_no',
+				'select id, skills.id',
+				'b.id, (SELECT COALESCE(json_agg(rc_0.id ORDER BY CAST(rc_0.id AS text) NULLS LAST), \'[]\'::json) FROM skills AS rc_0 JOIN employee_skills AS rc_1 ON rc_0.id = rc_1.skill_id WHERE rc_1.employee_no = b.own) AS "skills.id" FROM b',
+				"relation 'skills' source key column 'code_no'",
+			],
+			[
+				'a hierarchy',
+				'bossId',
+				'boss_id',
+				'select id, ascendant.id',
+				'b.id, (WITH RECURSIVE __rc_0 AS (SELECT __n.*, 1 AS __depth, ARRAY[__n.id] AS __visited FROM employees AS __n WHERE __n.id = b.own UNION ALL SELECT __n.*, __rc_0.__depth + 1 AS __depth, __rc_0.__visited || __n.id AS __visited FROM __rc_0 JOIN employees AS __n ON __n.id = __rc_0.boss_id WHERE __rc_0.__depth < 10 AND __n.id <> ALL (__rc_0.__visited)) SELECT COALESCE(json_agg(__rc_0.id ORDER BY __rc_0.__depth), \'[]\'::json) FROM __rc_0) AS "ascendant.id" FROM b',
+				"recursive traversal 'ascendant' self-ref FK column 'boss_id'",
+			],
+		])('is not the key of %s', (_, twin, key, read, body, refused) => {
+			expect(
+				sql(
+					twins,
+					`employees | select id, ${twin} as other, ${key} as own`,
+					'b',
+					read,
+				),
+			).toBe(
+				`WITH b AS (SELECT employees.id, employees."${twin}" AS other, employees.${key} AS own FROM employees) SELECT ${body}`,
+			);
+			expect(() =>
+				sql(twins, `employees | select id, ${twin} as other`, 'b', read),
+			).toThrow(
+				`${refused} is not projected as a direct source-column projection by binding 'b' (available columns: id, other)`,
+			);
+		});
 	});
 });

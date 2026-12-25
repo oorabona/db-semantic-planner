@@ -207,6 +207,19 @@ export class ColumnValidator {
 			?.scalarRelations?.find((relation) => relation.relation === relationName);
 	}
 
+	/** Whether the table that a binding reads declares a relation of this name. */
+	bindingSourceDeclaresRelation(
+		bindingName: string,
+		relationName: string,
+	): boolean {
+		const sourceTable =
+			this.virtualBindingRelationFilters.get(bindingName)?.sourceTable;
+		return (
+			sourceTable !== undefined &&
+			this.getRelation(sourceTable, relationName) !== undefined
+		);
+	}
+
 	private static virtualRelationIncludeShape(
 		relation: NqlBindingVirtualRelation,
 	): NqlBindingIncludeRelationShape {
@@ -345,7 +358,7 @@ export class ColumnValidator {
 			const directProjection = metadata.directProjectionLineage?.find(
 				(projection) =>
 					projection.sourceTable === sourceTable &&
-					ColumnValidator.columnsMatch(projection.sourceColumn, fkColumn),
+					projection.sourceColumn === fkColumn,
 			);
 			if (!directProjection) {
 				const available = this.virtualBindingTables
@@ -425,7 +438,7 @@ export class ColumnValidator {
 			const directProjection = metadata.directProjectionLineage?.find(
 				(projection) =>
 					projection.sourceTable === sourceTable &&
-					ColumnValidator.columnsMatch(projection.sourceColumn, sourceColumn),
+					projection.sourceColumn === sourceColumn,
 			);
 			if (!directProjection) {
 				const available = this.virtualBindingTables
@@ -452,7 +465,7 @@ export class ColumnValidator {
 			const directProjection = metadata.directProjectionLineage?.find(
 				(projection) =>
 					projection.sourceTable === sourceTable &&
-					ColumnValidator.columnsMatch(projection.sourceColumn, sourceColumn),
+					projection.sourceColumn === sourceColumn,
 			);
 			if (!directProjection) {
 				const available = this.virtualBindingTables
@@ -481,24 +494,48 @@ export class ColumnValidator {
 		sourceTable: string,
 		metadata: NqlBindingRelationFilterMetadata,
 	): string | undefined {
-		const lowerRelationName = relationName.toLowerCase();
-		const pseudoColumn = this.getPseudoColumns(sourceTable).find(
-			(candidate) =>
-				candidate.ascendantKeyword?.toLowerCase() === lowerRelationName ||
-				candidate.descendantKeyword?.toLowerCase() === lowerRelationName,
-		);
-		if (!pseudoColumn) return undefined;
-		const direction =
-			pseudoColumn.ascendantKeyword?.toLowerCase() === lowerRelationName
-				? 'up'
-				: 'down';
-		const recursiveRelations = this.getRelationsFrom(sourceTable).filter(
+		const hierarchies = this.getRelationsFrom(sourceTable).filter(
 			(relation) =>
 				relation.recursive !== undefined &&
 				relation.source === relation.target &&
-				relation.source === sourceTable &&
-				ColumnValidator.recursiveDirection(relation.recursive) === direction,
+				relation.source === sourceTable,
 		);
+		const named = hierarchies.find(
+			(relation) => relation.name === relationName,
+		);
+		const lowerRelationName = relationName.toLowerCase();
+		const pseudoColumns = this.getPseudoColumns(sourceTable);
+		const namedFkColumns = toColumnList(named?.foreignKey);
+		const matching = pseudoColumns.filter((candidate) => {
+			if (!named) {
+				return (
+					candidate.ascendantKeyword?.toLowerCase() === lowerRelationName ||
+					candidate.descendantKeyword?.toLowerCase() === lowerRelationName
+				);
+			}
+			const fkColumn = candidate.foreignKeyColumn;
+			return (
+				fkColumn === undefined ||
+				namedFkColumns.length === 0 ||
+				namedFkColumns.some((column) =>
+					ColumnValidator.columnsMatch(fkColumn, column),
+				)
+			);
+		});
+		const pseudoColumn = matching[0];
+		if (!pseudoColumn) return undefined;
+		const direction = named
+			? ColumnValidator.recursiveDirection(named.recursive)
+			: pseudoColumn.ascendantKeyword?.toLowerCase() === lowerRelationName
+				? 'up'
+				: 'down';
+		const recursiveRelations = named
+			? [named]
+			: hierarchies.filter(
+					(relation) =>
+						ColumnValidator.recursiveDirection(relation.recursive) ===
+						direction,
+				);
 		if (recursiveRelations.length === 0) {
 			return `recursive traversal '${relationName}' is missing recursive relation metadata for direction '${direction}' (ref-#193)`;
 		}
@@ -544,7 +581,7 @@ export class ColumnValidator {
 			const directProjection = metadata.directProjectionLineage?.find(
 				(projection) =>
 					projection.sourceTable === sourceTable &&
-					ColumnValidator.columnsMatch(projection.sourceColumn, seedColumn),
+					projection.sourceColumn === seedColumn,
 			);
 			if (!directProjection) {
 				const available = this.virtualBindingTables
@@ -580,6 +617,17 @@ export class ColumnValidator {
 		);
 	}
 
+	/** The column of that exact name, else the first one that differs by its casing. */
+	private static declaredColumn(
+		columns: readonly { readonly name: string }[],
+		column: string,
+	): string | undefined {
+		return (
+			columns.find((c) => c.name === column) ??
+			columns.find((c) => ColumnValidator.columnsMatch(column, c.name))
+		)?.name;
+	}
+
 	/**
 	 * Resolve a user-authored column spelling to the model column name.
 	 * Uses the same exact-or-snake/camel equivalence as validateColumn().
@@ -594,18 +642,14 @@ export class ColumnValidator {
 		if (this.knownCteTables.has(table)) return column;
 		const tableInfo = this.schema.getTable(table);
 		if (!tableInfo) return undefined;
-		return tableInfo.columns.find((c) =>
-			ColumnValidator.columnsMatch(column, c.name),
-		)?.name;
+		return ColumnValidator.declaredColumn(tableInfo.columns, column);
 	}
 
 	resolvePhysicalColumnName(table: string, column: string): string | undefined {
 		if (column === '*') return column;
 		const tableInfo = this.schema.getTable(table);
 		if (!tableInfo) return undefined;
-		return tableInfo.columns.find((c) =>
-			ColumnValidator.columnsMatch(column, c.name),
-		)?.name;
+		return ColumnValidator.declaredColumn(tableInfo.columns, column);
 	}
 
 	validateColumn(table: string, column: string): void {
@@ -655,7 +699,44 @@ export class ColumnValidator {
 		sourceTable: string,
 		segments: readonly string[],
 	): DeclaredRelationPathResult<ColumnValidatorRelation> {
-		return resolveDeclaredRelationPath(this.schema, sourceTable, segments);
+		const path = resolveDeclaredRelationPath(
+			this.schema,
+			sourceTable,
+			segments,
+		);
+		if (!path.ok) return path;
+		let table = sourceTable;
+		const relations = path.relations.map((relation) => {
+			const from = table;
+			table = relation.target;
+			return this.withDeclaredKeys(relation, from);
+		});
+		return { ...path, relations };
+	}
+
+	/** A relation that names no key reads the primary key that its table declares. */
+	private withDeclaredKeys(
+		relation: ColumnValidatorRelation,
+		sourceTable: string,
+	): ColumnValidatorRelation {
+		if (relation.recursive !== undefined) return relation;
+		const readsSourceKey = relation.type !== 'belongsTo';
+		const readsTargetKey =
+			relation.type === 'belongsTo' || relation.type === 'belongsToMany';
+		const sourceKey =
+			readsSourceKey && relation.sourceKey === undefined
+				? this.schema.getTable(sourceTable)?.primaryKey
+				: undefined;
+		const targetKey =
+			readsTargetKey && relation.targetKey === undefined
+				? this.schema.getTable(relation.target)?.primaryKey
+				: undefined;
+		if (sourceKey === undefined && targetKey === undefined) return relation;
+		return {
+			...relation,
+			...(sourceKey !== undefined && { sourceKey }),
+			...(targetKey !== undefined && { targetKey }),
+		};
 	}
 
 	/** The table a relation path ends at; `written` is the caller's construct. */

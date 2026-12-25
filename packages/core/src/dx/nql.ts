@@ -87,7 +87,7 @@ import type {
 } from '../intent-ast.js';
 import type { ModelIR, RelationIR } from '../model-ir.js';
 import type { PlanDecision, PlanReport } from '../planner.js';
-import { plan as executePlan, planInScope } from '../planner.js';
+import { planInScope } from '../planner.js';
 import { ExecutionError, InvalidOperationError } from './errors.js';
 import { and } from './filters.js';
 import {
@@ -642,14 +642,15 @@ function createBindingTailIncludeDecisions(
 		model,
 	);
 
-	const tailPlan = executePlan(
+	const tailPlan = planInScope(
 		{
 			type: 'select',
 			from: firstHopRelation.targetTable,
 			include: nestedIncludes,
 		},
 		model,
-		{ defaultIncludeStrategy: 'json_agg' },
+		{},
+		{ includesAs: 'json_agg' },
 	);
 
 	return tailPlan.decisions
@@ -703,6 +704,7 @@ function createBindingTailIncludeDecisions(
 				...decision,
 				id: `binding-include-${includeIndex}-tail-${tailIndex}`,
 				choice: 'json_agg',
+				alternatives: [],
 				reasoning:
 					'NQL binding-final tail include uses real-table relation metadata and is forced through the json_agg include pipeline.',
 				context: {
@@ -782,6 +784,7 @@ export function createBindingFinalPlan(
 			defaultFilters: queryLocalDefaultFilters(bundle, defaultFilters),
 		}),
 		skipRootDefaultFilter: true,
+		rootIsBinding: true,
 		classifySource: localSources(bundle),
 	});
 	let filterIndex = 0;

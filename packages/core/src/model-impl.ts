@@ -12,6 +12,7 @@ import type {
 	LogicalIdentityCarrier,
 	ModelIR,
 	RelationIR,
+	SchemaBinding,
 	SequenceIR,
 	TableIR,
 } from './model-ir.js';
@@ -52,6 +53,7 @@ export class ModelIRImpl implements ModelIR {
 	readonly enums?: ReadonlyMap<string, EnumIR>;
 	readonly extensions?: readonly ExtensionIR[];
 	readonly sequences?: ReadonlyMap<string, SequenceIR>;
+	readonly boundTo?: SchemaBinding;
 
 	// Pre-computed indexes for efficient lookups
 	private readonly relationsBySource: ReadonlyMap<
@@ -70,6 +72,7 @@ export class ModelIRImpl implements ModelIR {
 		extensions?: readonly ExtensionIR[],
 		sequences?: Map<string, SequenceIR>,
 		externalTables?: Iterable<string>,
+		boundTo?: SchemaBinding,
 	) {
 		// Freeze the maps to ensure immutability
 		this.tables = Object.freeze(new Map(tables)) as ReadonlyMap<
@@ -95,6 +98,8 @@ export class ModelIRImpl implements ModelIR {
 				SequenceIR
 			>;
 		}
+
+		if (boundTo) this.boundTo = boundTo;
 
 		// Build indexes
 		this.relationsBySource = this.buildRelationsBySourceIndex(relations);

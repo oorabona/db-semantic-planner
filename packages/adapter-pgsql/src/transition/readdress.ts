@@ -20,6 +20,7 @@ import type {
 	LedgerReservationRow,
 	ScopedApprovalSet,
 } from '@dbsp/types/internal';
+import { recordedPgCreationDigest } from '../ddl/creation-digest.js';
 import {
 	decodeGeneratedPostconditionPayload,
 	type GeneratedPostconditionBindingAddress,
@@ -27,6 +28,7 @@ import {
 	verifyGeneratedTablePostcondition,
 	withPinnedGeneratedPostconditionSession,
 } from '../ddl/generated-postcondition-verifier.js';
+import type { GeneratedPostcondition } from '../ddl/managed-step-manifest.js';
 import { validateIdentifier } from '../validate.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
@@ -200,6 +202,18 @@ function readdressPairSide(
 	return side === 'source' || side === 'target' ? side : undefined;
 }
 
+function quotePgName(name: string): string {
+	return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** A member as a refusal names it: its kind and qualified source address. */
+function describeMember(address: LedgerAddress): string {
+	const parts = [address.schema, address.parent?.name, address.name].filter(
+		(part): part is string => typeof part === 'string',
+	);
+	return `${address.kind} ${parts.map(quotePgName).join('.')}`;
+}
+
 function carriesGeneratedPostconditionVersion(value: unknown): boolean {
 	return (
 		value !== null &&
@@ -229,6 +243,18 @@ function generatedDeclaration(
 		digest,
 		payloadKind: 'generated-declaration',
 	};
+}
+
+/**
+ * The source declaration a re-address carries to its target. A creation record
+ * (the digest of a creation's intent) is no declaration, so it is not carried.
+ */
+function transferableDeclaration(
+	declaration: LedgerPayload | undefined,
+): LedgerPayload | undefined {
+	return recordedPgCreationDigest(declaration) === undefined
+		? declaration
+		: undefined;
 }
 
 export function rekeyDeclaration(
@@ -314,18 +340,69 @@ function tableBindingAddress(
 }
 
 /** The decode-and-dispatch definition for root admission, no-op and table proofs. */
+type ColumnPosition = { readonly name: string; readonly position: number };
+
+/**
+ * The column positions a move may record at its target: those the source
+ * table's own observation already proved, still at the same attribute number,
+ * for columns with no ledger history of their own in the read the move admits
+ * (a column released before that read keeps its refusal).
+ */
+function transferableColumnPositions(
+	rootChain: ClosureMember['sourceChain'],
+	members: readonly ClosureMember[],
+): readonly ColumnPosition[] {
+	const projection = projectLedgerChain(rootChain);
+	const recorded =
+		projection.kind === 'projected-ledger-chain'
+			? (projection.observation?.value as
+					| { readonly verifiedColumnPositions?: unknown }
+					| undefined)
+			: undefined;
+	const positions = recorded?.verifiedColumnPositions;
+	if (!Array.isArray(positions)) return [];
+	const withHistory = new Set(
+		members
+			.filter(
+				(member) =>
+					member.source.kind === 'column' &&
+					member.sourceChain.events.length > 0,
+			)
+			.map((member) => member.source.name),
+	);
+	return positions.filter(
+		(item): item is ColumnPosition =>
+			typeof item?.name === 'string' &&
+			typeof item.position === 'number' &&
+			!withHistory.has(item.name),
+	);
+}
+
 function generatedPostconditionProof(
 	declaration: LedgerPayload | undefined,
 	address: LedgerAddress,
+	transferable: readonly ColumnPosition[] = [],
 ): GeneratedProof {
 	if (!declaration)
 		throw new Error(
 			`generated postcondition is absent; REPLAN_REQUIRED (replan required): produce a version 3 postcondition`,
 		);
-	const postcondition = decodeGeneratedPostconditionPayload(
-		declaration,
-		`readdress:${address.kind}:${address.name}`,
+	return structuralProof(
+		decodeGeneratedPostconditionPayload(
+			declaration,
+			`readdress:${address.kind}:${address.name}`,
+		),
+		address,
+		transferable,
 	);
+}
+
+/** The structural read-back of one decoded table postcondition. */
+function structuralProof(
+	postcondition: GeneratedPostcondition,
+	address: LedgerAddress,
+	transferable: readonly ColumnPosition[],
+): GeneratedProof {
 	const observe = (projection: unknown): GeneratedStructuralObservation => {
 		const value = JSON.parse(
 			canonicalJson(projection),
@@ -346,7 +423,16 @@ function generatedPostconditionProof(
 						postcondition,
 						address: tableBindingAddress(address),
 					});
+					// The shape creation records, so a later drop finds the positions the source proved.
 					return observe({
+						kind: verified.kind,
+						verifiedColumnPositions: verified.projection.columnPositions.filter(
+							(live) =>
+								transferable.some(
+									(item) =>
+										item.name === live.name && item.position === live.position,
+								),
+						),
 						columns: verified.projection.columns.map((column) => ({
 							name: column.name,
 							type: column.type,
@@ -377,13 +463,14 @@ function generatedPostconditionProof(
 }
 
 /**
- * Table declarations receive structural read-back. Every non-table member
- * receives generic identity observation while its declaration remains in
- * targetDeclared; undecodable declarations refuse before either claim.
+ * The root's structural read-back, proved from the step's declaration. An
+ * absent declaration, or a decoded postcondition of another kind, gives none;
+ * a present one that does not decode refuses with the decoder's reason.
  */
 function readdressMemberReadBack(
 	declaration: LedgerPayload | undefined,
 	address: LedgerAddress,
+	transferable: readonly ColumnPosition[] = [],
 ): GeneratedProof | undefined {
 	if (!declaration) return undefined;
 	const postcondition = decodeGeneratedPostconditionPayload(
@@ -391,7 +478,7 @@ function readdressMemberReadBack(
 		`readdress:${address.kind}:${address.name}`,
 	);
 	if (postcondition.declaration.kind !== 'table') return undefined;
-	return generatedPostconditionProof(declaration, address);
+	return generatedPostconditionProof(declaration, address, transferable);
 }
 
 function endpointAddress(
@@ -592,7 +679,7 @@ async function verifyPgTargetOnlyReaddressNoOp(
 						`readdress:${target.kind}:${target.name}`,
 					);
 					const recordedSourceTransfer = rekeyDeclaration(
-						sourceProjection.declaration,
+						transferableDeclaration(sourceProjection.declaration),
 						target,
 					);
 					if (
@@ -856,6 +943,19 @@ export async function executePgPersistedTableReaddress(
 	const pairId = outcomeClaimId(executionId, plannedClaimKey, source);
 	const closureKey = (member: ClosureMember) =>
 		JSON.stringify([member.source, member.target]);
+	// The ledger accepts pair events only from a managed source; any other
+	// member gets none, keeps any history it has at its old address, and is
+	// checked by identity alone.
+	const tracksMember = (member: ClosureMember) => {
+		const projection = projectLedgerChain(member.sourceChain);
+		return (
+			projection.kind === 'projected-ledger-chain' &&
+			projection.stableState === 'managed'
+		);
+	};
+	const tracked = new Set(
+		members.filter(tracksMember).map((member) => closureKey(member)),
+	);
 	let operationMembers: PgPairedReaddressOperation['request']['members'];
 	try {
 		operationMembers = members.map((member) => {
@@ -863,17 +963,59 @@ export async function executePgPersistedTableReaddress(
 				? pairId
 				: claimId(pairId, 'source', member.source);
 			const targetClaimId = claimId(pairId, 'target', member.target);
+			if (!tracked.has(closureKey(member)))
+				return {
+					source: member.source,
+					target: member.target,
+					sourceClaimId,
+					targetClaimId,
+					targetDeclared: rekeyDeclaration(undefined, member.target),
+					targetObserved: observed(member.target),
+					untracked: true,
+					...(member.target.kind === 'sequence'
+						? {
+								postDdlVerify: (session: TransitionJournalQueryable) =>
+									verifyPgOwnedSequenceTarget(session, member.target),
+							}
+						: {}),
+				};
 			const sourceProjection = projectLedgerChain(member.sourceChain);
-			const sourceDeclared =
+			const sourceDeclared = transferableDeclaration(
 				sourceProjection.kind === 'projected-ledger-chain'
 					? sourceProjection.declaration
-					: undefined;
-			const targetDeclared = rekeyDeclaration(sourceDeclared, member.target);
-			const sourceIsRoot = sameLedgerAddress(member.source, source);
-			const postDdlProof = readdressMemberReadBack(
-				sourceIsRoot ? input.step.expectedDeclaration : sourceDeclared,
-				member.target,
+					: undefined,
 			);
+			const sourceIsRoot = sameLedgerAddress(member.source, source);
+			// A tracked member's declaration, root included, follows one rule: decoded
+			// once when it claims a postcondition version, otherwise used for no proof.
+			let decoded: GeneratedPostcondition | undefined;
+			try {
+				decoded =
+					sourceDeclared &&
+					carriesGeneratedPostconditionVersion(sourceDeclared.value)
+						? decodeGeneratedPostconditionPayload(
+								sourceDeclared,
+								`readdress:${member.target.kind}:${member.target.name}`,
+							)
+						: undefined;
+			} catch (error) {
+				throw new Error(
+					`${describeMember(member.source)}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			const targetDeclared =
+				decoded && sourceDeclared
+					? generatedDeclaration(sourceDeclared.value, sourceDeclared.digest)
+					: rekeyDeclaration(sourceDeclared, member.target);
+			const postDdlProof = sourceIsRoot
+				? readdressMemberReadBack(
+						input.step.expectedDeclaration,
+						member.target,
+						transferableColumnPositions(member.sourceChain, members),
+					)
+				: decoded?.declaration.kind === 'table'
+					? structuralProof(decoded, member.target, [])
+					: undefined;
 			return {
 				source: member.source,
 				target: member.target,
@@ -929,20 +1071,24 @@ export async function executePgPersistedTableReaddress(
 				pairId,
 				executionId: request.executionId,
 				members: operationMembers,
-				reservations: operationMembers.flatMap((member) => [
-					reservation(
-						member.source,
-						request.executionId,
-						pairId,
-						member.sourceClaimId,
-					),
-					reservation(
-						member.target,
-						request.executionId,
-						pairId,
-						member.targetClaimId,
-					),
-				]),
+				reservations: operationMembers.flatMap((member) =>
+					member.untracked
+						? []
+						: [
+								reservation(
+									member.source,
+									request.executionId,
+									pairId,
+									member.sourceClaimId,
+								),
+								reservation(
+									member.target,
+									request.executionId,
+									pairId,
+									member.targetClaimId,
+								),
+							],
+				),
 				statements,
 				manifestPlan,
 				verifyLiveAdmission: async (session, currentController) => {
@@ -989,17 +1135,13 @@ export async function executePgPersistedTableReaddress(
 								kind: 'outcome-protocol-refused',
 								reason: `source ${member.source.kind} ${member.source.name} has no managed chain`,
 							};
-						// Closure members (constraints, indexes and owned sequences) do
-						// not require a pre-existing chain. An empty chain receives its
-						// first source-side pair event; an existing chain must be closable.
-						if (
-							!sourceIsRoot &&
-							member.sourceChain.events.length > 0 &&
-							!['managed', 'unknown'].includes(sourceProjection.stableState)
-						)
+						// A member tracked when the move was prepared must still be, and
+						// an untracked one still untracked: the pair writes events only
+						// for the members it prepared as tracked.
+						if (tracksMember(member) !== tracked.has(closureKey(member)))
 							return {
 								kind: 'outcome-protocol-refused',
-								reason: `source ${member.source.kind} ${member.source.name} has no closable chain`,
+								reason: `source ${member.source.kind} ${member.source.name} changed its ledger state while member ledger homes were locked`,
 							};
 						const recorded = member.sourceChain.terminalMember;
 						if (
@@ -1050,19 +1192,6 @@ export async function executePgPersistedTableReaddress(
 							target: member.target,
 							catalogueIdentity: live.catalogueIdentity,
 						});
-					}
-					if (root.sourceDeclared) {
-						try {
-							decodeVersionedGeneratedPostcondition(
-								root.sourceDeclared,
-								`readdress:${source.kind}:${source.name}`,
-							);
-						} catch (error) {
-							return {
-								kind: 'outcome-protocol-refused',
-								reason: `recorded declaration is not decodable for ${source.name}: ${error instanceof Error ? error.message : String(error)}`,
-							};
-						}
 					}
 					try {
 						const rootAdmissionProof = generatedPostconditionProof(

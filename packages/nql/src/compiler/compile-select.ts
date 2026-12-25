@@ -51,6 +51,7 @@ import type {
 } from '../parser/ast.js';
 import { compileSubquery } from './compile-query.js';
 import {
+	assertDepthHint,
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
 	coerceToStringKey,
@@ -691,6 +692,47 @@ function compileMultiSegmentPath(
 	const segments = expr.segments;
 	const firstSegmentLower = (segments[0] as string).toLowerCase();
 
+	// After a binding, the relation read decides: a keyword that another table
+	// declares takes neither its depth nor the name of its column.
+	const hierarchyColumn = segments[1]!;
+	const bindingHierarchy =
+		segments.length === 2
+			? resolveBindingRecursiveRelationColumn(
+					ctx,
+					ctx.currentFromTable,
+					segments[0]!,
+					hierarchyColumn,
+					expr.depthHint,
+				)
+			: undefined;
+	if (bindingHierarchy) {
+		const relationColumnIntent: ExpressionIntent = {
+			kind: 'relationColumn',
+			relationColumnLabelOrigin: 'nql',
+			relation: bindingHierarchy.relation,
+			column: hierarchyColumn,
+			as: item.alias ?? `${bindingHierarchy.relation}.${hierarchyColumn}`,
+			...(item.alias === undefined && { defaultRelationColumnLabel: true }),
+		};
+		return markNqlTrustedRelationFilter(relationColumnIntent, {
+			relation: bindingHierarchy.relation,
+			targetTable: bindingHierarchy.targetTable,
+			sourceColumn: bindingHierarchy.sourceColumn,
+			targetColumn: bindingHierarchy.targetColumn,
+			hops: bindingHierarchy.hops,
+			selectedColumn: hierarchyColumn,
+			...(bindingHierarchy.cardinality !== undefined && {
+				cardinality: bindingHierarchy.cardinality,
+			}),
+			...(bindingHierarchy.relationType !== undefined && {
+				relationType: bindingHierarchy.relationType,
+			}),
+			...(bindingHierarchy.recursive !== undefined && {
+				recursive: bindingHierarchy.recursive,
+			}),
+		});
+	}
+
 	// Check for pseudo-column traversal
 	if (ctx.pseudoColumnKeywords.has(firstSegmentLower)) {
 		const firstSegment: string = firstSegmentLower;
@@ -703,13 +745,7 @@ function compileMultiSegmentPath(
 						`Only recursive traversals support depth hints.`,
 				);
 			}
-			/* v8 ignore start — defensive: parser produces valid finite integers for depth hints -- @preserve */
-			if (!Number.isFinite(depthHint) || depthHint < 1 || depthHint > 100) {
-				throw new Error(
-					`Invalid depth hint [${depthHint}]: must be an integer between 1 and 100.`,
-				);
-			}
-			/* v8 ignore stop -- @preserve */
+			assertDepthHint(depthHint);
 		}
 
 		const traversals: string[] = [firstSegment];
@@ -730,43 +766,6 @@ function compileMultiSegmentPath(
 		}
 		/* v8 ignore stop -- @preserve */
 		const targetColumn = segments[i]!;
-		const bindingRelation =
-			traversals.length === 1
-				? resolveBindingRecursiveRelationColumn(
-						ctx,
-						ctx.currentFromTable,
-						firstSegment,
-						targetColumn,
-						depthHint,
-					)
-				: undefined;
-		if (bindingRelation) {
-			const relationColumnIntent: ExpressionIntent = {
-				kind: 'relationColumn',
-				relationColumnLabelOrigin: 'nql',
-				relation: bindingRelation.relation,
-				column: targetColumn,
-				as: item.alias ?? `${bindingRelation.relation}.${targetColumn}`,
-				...(item.alias === undefined && { defaultRelationColumnLabel: true }),
-			};
-			return markNqlTrustedRelationFilter(relationColumnIntent, {
-				relation: bindingRelation.relation,
-				targetTable: bindingRelation.targetTable,
-				sourceColumn: bindingRelation.sourceColumn,
-				targetColumn: bindingRelation.targetColumn,
-				hops: bindingRelation.hops,
-				selectedColumn: targetColumn,
-				...(bindingRelation.cardinality !== undefined && {
-					cardinality: bindingRelation.cardinality,
-				}),
-				...(bindingRelation.relationType !== undefined && {
-					relationType: bindingRelation.relationType,
-				}),
-				...(bindingRelation.recursive !== undefined && {
-					recursive: bindingRelation.recursive,
-				}),
-			});
-		}
 		assertNoBindingRelationConstruct(
 			ctx,
 			ctx.currentFromTable,
@@ -805,6 +804,7 @@ function compileMultiSegmentPath(
 		ctx.currentFromTable,
 		segments.slice(0, -1),
 		column,
+		expr.depthHint,
 	);
 	if (!bindingRelation) {
 		assertNoBindingRelationConstruct(
@@ -983,11 +983,10 @@ function compileExpressionToIntent(
  * value core compiles as an expression: a comparison's right side, a CASE
  * condition value, a mutation assignment (#1815).
  *
- * Arithmetic, a function call, a unary minus over a non-literal and a CASE
- * are lowered to the ExpressionIntent a SELECT item compiles to, wrapped as
- * an expression value; everything else goes through `expressionToValue`,
- * which returns a literal or a parameter, carries a path as a binding
- * reference and refuses the rest.
+ * A column, arithmetic, a function call, a unary minus over a non-literal and
+ * a CASE are lowered to the ExpressionIntent a SELECT item compiles to, wrapped
+ * as an expression value; everything else goes through `expressionToValue`,
+ * which returns a literal or a parameter and refuses the rest.
  * A JSON extraction anywhere inside the expression is refused: value
  * positions do not resolve it.
  */
@@ -997,6 +996,7 @@ export function expressionToOperand(
 	fns: CompilerFns,
 ): unknown {
 	const compiles =
+		expr.type === 'path' ||
 		(expr.type === 'binary' && !['and', 'or'].includes(expr.operator)) ||
 		(expr.type === 'unary' &&
 			expr.operator === '-' &&

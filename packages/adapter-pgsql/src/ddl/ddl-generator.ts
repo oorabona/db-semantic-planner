@@ -30,6 +30,7 @@ import {
 	type PgObservedUniqueConstraint,
 } from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
+import { assertModelTarget } from '../schema-binding.js';
 import {
 	escapeDiagnosticText,
 	validateIdentifier,
@@ -152,6 +153,7 @@ export function generateDDL(
 	options: GenerateDDLOptions = {},
 ): string[] {
 	const { naming, ...renderOptions } = options;
+	assertModelTarget(schema, renderOptions.schemaName ?? 'public');
 	const temporal = [...schema.tables.values()].flatMap((table) =>
 		table.foreignKeys
 			.filter((fk) => fk.period === true)
@@ -505,7 +507,7 @@ export function generateColumnDef(
 
 	// DEFAULT constraint
 	if (col.default !== undefined) {
-		parts.push(`DEFAULT ${formatDefaultValue(col.default)}`);
+		parts.push(`DEFAULT ${formatDefaultValue(col.default, targetSchema)}`);
 	}
 
 	// UNIQUE constraint
@@ -542,8 +544,11 @@ export function generateColumnDef(
 // M-6: formatDefaultValue is now a thin alias for the shared formatSqlDefault from phases/utils.
 // The duplicate implementations have been consolidated.
 // The doc-comment security note is on formatSqlDefault in packages/adapter-pgsql/src/ddl/phases/utils.ts.
-function formatDefaultValue(value: unknown): string {
-	return formatSqlDefault(value, 'ddl-generator default');
+function formatDefaultValue(
+	value: unknown,
+	schema: string | undefined,
+): string {
+	return formatSqlDefault(value, 'ddl-generator default', schema);
 }
 
 // ============================================================================
