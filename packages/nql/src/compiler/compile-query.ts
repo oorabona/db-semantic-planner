@@ -29,6 +29,7 @@ import {
 	type WhereIntent,
 } from '@dbsp/types';
 import {
+	escapeDiagnosticText,
 	getTrustedNqlRelationFilterFields,
 	type Mutable,
 } from '@dbsp/types/internal';
@@ -272,15 +273,17 @@ function selectedHierarchyDepths(
 ): Map<string, number> {
 	const read = new Map<string, number | undefined>();
 	for (const item of clause.items) {
-		const segments =
+		// A longer path would nest a relation in the walk, which is refused later.
+		const role =
 			item.type === 'relationStar'
-				? item.relation
+				? item.relation.length === 1
+					? item.relation[0]
+					: undefined
 				: item.type === 'expression' &&
 						item.expression.type === 'path' &&
-						item.expression.segments.length > 1
-					? item.expression.segments
+						item.expression.segments.length === 2
+					? item.expression.segments[0]
 					: undefined;
-		const role = segments?.[0];
 		if (
 			role === undefined ||
 			!recursiveDirection(ctx.validator?.getRelation(source, role)?.recursive)
@@ -290,15 +293,19 @@ function selectedHierarchyDepths(
 			item.type === 'expression' && item.expression.type === 'path'
 				? item.expression.depthHint
 				: undefined;
-		if (depth !== undefined && (depth < 1 || depth > 100)) {
+		if (
+			depth !== undefined &&
+			(!Number.isInteger(depth) || depth < 1 || depth > 100)
+		) {
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,
 				`Invalid depth hint [${depth}]: must be an integer between 1 and 100.`,
 			);
 		}
 		if (read.has(role) && read.get(role) !== depth) {
+			const name = escapeDiagnosticText(role);
 			const written = [read.get(role), depth].map((value) =>
-				value === undefined ? `'${role}'` : `'${role}[${value}]'`,
+				value === undefined ? `'${name}'` : `'${name}[${value}]'`,
 			);
 			throw new NqlSemanticException(
 				NqlErrorCodes.SEM_INVALID_SYNTAX,
@@ -1140,7 +1147,7 @@ function compileQueryInternal(
 	const whereConditions: WhereIntent[] = [];
 	const havingConditions: WhereIntent[] = [];
 	let select: SelectIntent | undefined;
-	let hierarchyDepths: ReadonlyMap<string, number> | undefined;
+	let selectClause: NqlSelectClause | undefined;
 	let distinct: boolean | undefined;
 	const allIncludes: IncludeIntent[] = [];
 	let currentIncludeBatch: IncludeIntent[] | undefined;
@@ -1212,15 +1219,9 @@ function compileQueryInternal(
 				break;
 			}
 			case 'select':
-				select = fns.compileSelectClause(clause as NqlSelectClause, ctx, fns);
-				if (!isBindingSource) {
-					hierarchyDepths = selectedHierarchyDepths(
-						clause as NqlSelectClause,
-						ctx,
-						query.table,
-					);
-				}
-				distinct = (clause as NqlSelectClause).distinct || undefined;
+				selectClause = clause as NqlSelectClause;
+				select = fns.compileSelectClause(selectClause, ctx, fns);
+				distinct = selectClause.distinct || undefined;
 				break;
 			case 'flat':
 				flatMode = true;
@@ -1264,6 +1265,12 @@ function compileQueryInternal(
 				break;
 		}
 	}
+
+	// A later select replaces an earlier one: only the last list is read.
+	const hierarchyDepths =
+		selectClause && !isBindingSource
+			? selectedHierarchyDepths(selectClause, ctx, query.table)
+			: undefined;
 
 	// Hierarchy projections request their flat transport explicitly.
 	const hierarchyIncludes = (

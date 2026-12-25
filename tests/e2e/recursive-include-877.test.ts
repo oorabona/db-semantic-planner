@@ -468,15 +468,23 @@ describe('#877 correlated recursive includes', () => {
 						descendants: 'reports',
 					},
 				}),
+				mentorId: ref('line', {
+					nullable: true,
+					roles: {
+						parent: 'mentor',
+						children: 'pupils',
+						descendants: 'mentees',
+					},
+				}),
 			},
 		});
-		const read = async (select: string) =>
+		const query = async (select: string) =>
 			createOrm({ schema: line, adapter: await getTestAdapter() })
 				.withSchema(namespace)
 				.nql([
 					`line | where id = 3 | select ${select}`,
-				] as unknown as TemplateStringsArray)
-				.all();
+				] as unknown as TemplateStringsArray);
+		const read = async (select: string) => (await query(select)).all();
 		const levels = (first: number, count: number, step = 1) =>
 			Array.from({ length: count }, (_, i) => ({
 				id: first + i * step,
@@ -486,7 +494,7 @@ describe('#877 correlated recursive includes', () => {
 		beforeAll(async () => {
 			await execInSchema(
 				namespace,
-				'CREATE TABLE line (id integer PRIMARY KEY, boss_id integer REFERENCES line); INSERT INTO line SELECT g, NULLIF(g - 1, 0) FROM generate_series(1, 16) g',
+				'CREATE TABLE line (id integer PRIMARY KEY, boss_id integer REFERENCES line, mentor_id integer REFERENCES line); INSERT INTO line SELECT g, NULLIF(g - 1, 0), NULLIF(GREATEST(g - 2, 0), 0) FROM generate_series(1, 16) g',
 			);
 		});
 
@@ -506,18 +514,49 @@ describe('#877 correlated recursive includes', () => {
 			expect(await read('id, chain[1].id, reports[3].id')).toEqual([
 				{ id: 3, chain: levels(2, 1, -1), reports: levels(4, 3) },
 			]);
+			// Two walks in one direction, then one with a depth and one without.
+			expect(await read('mentees[2].id, reports[1].id')).toEqual([
+				{ mentees: levels(5, 2, 2), reports: levels(4, 1) },
+			]);
+			expect(await read('mentees[1].id, reports.id')).toEqual([
+				{ mentees: levels(5, 1, 2), reports: levels(4, 10) },
+			]);
+		});
+
+		it('bounds the walk itself, up to 100 levels', async () => {
+			expect((await query('reports[100].id')).dump().sql).toBe(
+				"SELECT COALESCE((WITH RECURSIVE reports_walk AS (SELECT __n.id AS id, __n.boss_id AS boss_id, 1 AS __depth, array_remove(ARRAY[line.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.boss_id AS text) AS __parent_text FROM recursive_include_877.line AS __n WHERE __n.boss_id = line.id AND __n.id IS DISTINCT FROM line.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.boss_id AS boss_id, reports_walk.__depth + 1 AS __depth, reports_walk.__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.boss_id AS text) AS __parent_text FROM reports_walk JOIN recursive_include_877.line AS __n ON __n.boss_id = reports_walk.id WHERE reports_walk.__depth < 100 AND __n.id <> ALL (reports_walk.__visited)) SELECT json_agg(json_build_object('id', reports_walk.id, '__dbsp_node', reports_walk.__node_text, '__dbsp_parent', reports_walk.__parent_text, '__dbsp_depth', reports_walk.__depth) ORDER BY reports_walk.__depth, reports_walk.id) FROM reports_walk), '[]'::json) AS reports_json FROM recursive_include_877.line WHERE line.id = $1",
+			);
+		});
+
+		it('reads the depth of the last select list alone', async () => {
+			expect(await read('reports[2].id | select reports.id')).toEqual([
+				{ reports: levels(4, 10) },
+			]);
+			expect(
+				await read('reports[1].id, reports[0].bossId | select id'),
+			).toEqual([{ id: 3 }]);
 		});
 
 		it('reads two columns to the depth that both write', async () => {
 			expect(await read('reports[1].id, reports[1].bossId as boss')).toEqual([
 				{ reports: [{ id: 4, boss: 3, depth: 1 }] },
 			]);
+			const [row] = await read('reports.id, reports.bossId as boss');
+			expect(row).toEqual({
+				reports: levels(4, 10).map((level) => ({
+					...level,
+					boss: level.id - 1,
+				})),
+			});
 		});
 
 		it.each([
 			['reports[1].id, reports[2].bossId', "'reports[1]' and 'reports[2]'"],
 			['reports[2].id, reports.bossId', "'reports[2]' and 'reports'"],
+			['reports.id, reports[2].bossId', "'reports' and 'reports[2]'"],
 			['reports.*, reports[2].id', "'reports' and 'reports[2]'"],
+			['reports[2].id, reports.*', "'reports[2]' and 'reports'"],
 		])('refuses two depths for the same rows: %s', async (select, names) => {
 			await expect(read(select)).rejects.toThrow(
 				`One select list reads ${names}. They are the same rows, so write the same depth on each.`,
