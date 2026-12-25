@@ -118,6 +118,13 @@ c | select id, descendant[1.9].id as below`.dump(),
 			two,
 		],
 		[
+			'a depth above the default',
+			'descendant.name, descendant[20].name',
+			'descendant.name',
+			'descendant[10].name',
+			'descendant[20].name',
+		],
+		[
 			'the ascendants',
 			'ascendant[1].name, ascendant[2].name',
 			'ascendant.name',
@@ -176,6 +183,21 @@ c | select id, descendant[1.9].id as below`.dump(),
 		},
 	);
 
+	it('refuses two depths under one name in a with clause that reads the binding', async () => {
+		const orm = createOrm({
+			model: categoriesModel,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		expect(() =>
+			orm.nql`categories | where id = 1 | select id, parentId | bind c
+with d as (c | select descendant[1].name, descendant[2].name) d | select *`.dump(),
+		).toThrow(
+			new Error(
+				"Include payload '$' has conflicting public key 'descendant.name' (descendant[1].name and descendant[2].name).",
+			),
+		);
+	});
+
 	it('reads two depths of one field under two names, and one depth written twice once', async () => {
 		const orm = createOrm({
 			model: categoriesModel,
@@ -187,6 +209,9 @@ c | select id, descendant[1.9].id as below`.dump(),
 		expect(
 			await orm.nql`${nqlRaw(`${bound}select descendant[2].name, descendant[2].name`)}`.all(),
 		).toEqual([{ 'descendant.name': ['Hardware', 'Laptops'] }]);
+		expect(
+			await orm.nql`${nqlRaw(`${bound}select descendant.name, descendant[10].name`)}`.all(),
+		).toEqual([{ 'descendant.name': ['Hardware', 'Laptops', 'Ultrabooks'] }]);
 	});
 
 	it('terminates recursive binding columns on cyclic adjacency data', async () => {
