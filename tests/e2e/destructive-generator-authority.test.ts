@@ -1450,6 +1450,118 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 		);
 
+		const unknown = 'ownership is unknown; catalogue identity is differs';
+		const cannot = (object: string, verb: string, reasons = unknown) =>
+			`${object} cannot be ${verb}: dbsp cannot show that it manages it (${reasons}). Write and review a migration for it by hand`;
+		const employees = 'of table "$S"."employees"';
+		const kept = [
+			{ attname: 'id', type: 'integer', unique: 'employees_code_key' },
+			{ attname: 'code', type: 'integer', unique: 'employees_code_key' },
+		];
+		it.each([
+			{
+				change: 'the UNIQUE constraint of a column',
+				tables: [
+					table('employees', { code: { type: 'integer', nullable: true } }),
+				],
+				detail: cannot(
+					`constraint "employees_code_key" ${employees}`,
+					'removed',
+				),
+				address: {
+					kind: 'constraint',
+					name: 'employees_code_key',
+					parent: expect.objectContaining({
+						kind: 'table',
+						schema: '$S',
+						name: 'employees',
+					}),
+				},
+				left: kept,
+				// A managed table the plan removes first: the refusal still names
+				// the constraint, not the plan's first address.
+				before: 'a_first',
+			},
+			{
+				change: 'the type of a column',
+				tables: [
+					table('employees', { code: { type: 'bigint', nullable: true } }),
+				],
+				detail: cannot(`column "code" ${employees}`, 'changed'),
+				address: {
+					kind: 'column',
+					name: 'code',
+					parent: expect.objectContaining({
+						kind: 'table',
+						schema: '$S',
+						name: 'employees',
+					}),
+				},
+				left: kept,
+			},
+			{
+				change: 'a column',
+				tables: [table('employees')],
+				detail: cannot(
+					`column "code" ${employees}`,
+					'removed',
+					`${unknown}; containment closure is undecidable`,
+				),
+				address: {
+					kind: 'column',
+					name: 'code',
+					parent: expect.objectContaining({
+						kind: 'table',
+						schema: '$S',
+						name: 'employees',
+					}),
+				},
+				left: kept,
+			},
+			{
+				change: 'a table',
+				tables: [],
+				detail: cannot('table "$S"."employees"', 'removed'),
+				address: { kind: 'table', name: 'employees' },
+				left: kept,
+			},
+		])(
+			'names $change that has no record of its own, and leaves it (#1919)',
+			async ({ tables, detail, address, left, before }) => {
+				const { result, refusal, rows, schema } = await run({
+					ddl: [
+						'CREATE TABLE $S.employees (id integer NOT NULL, code integer UNIQUE)',
+						...(before === undefined
+							? []
+							: [`CREATE TABLE $S.${before} (id integer)`]),
+					],
+					// Only the table is recorded, as when dbsp's CREATE TABLE wrote it;
+					// the last case records nothing.
+					managed: [
+						...(tables.length === 0 ? [] : [['table', 'employees'] as const]),
+						...(before === undefined ? [] : [['table', before] as const]),
+					],
+					source: source(tables),
+				});
+				expect(unnamed(result, schema)).toEqual({
+					outcome: 'destructive-authority-refused',
+					detail,
+					refusal: {
+						withheldAuthority: 'destructive ownership authority',
+						address: expect.objectContaining({ ...address, schema: '$S' }),
+					},
+				});
+				expect(unnamed(refusal, schema)).toMatchObject({
+					address: { ...address, schema: '$S' },
+				});
+				expect(
+					await rows(
+						"SELECT attname, format_type(atttypid, atttypmod) AS type, (SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = attrelid AND contype = 'u') AS unique FROM pg_catalog.pg_attribute WHERE attrelid = '$S.employees'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+					),
+				).toEqual(left);
+			},
+		);
+
 		it('removes an unused enum before a sequence takes its name', async () => {
 			const { result, rows } = await run({
 				ddl: ["CREATE TYPE $S.tone AS ENUM ('low')"],

@@ -640,6 +640,31 @@ async function removalContainment(
 	});
 }
 
+function quotedName(...parts: readonly (string | undefined)[]): string {
+	return parts
+		.filter((part): part is string => part !== undefined)
+		.map((part) => `"${part.replaceAll('"', '""')}"`)
+		.join('.');
+}
+
+/**
+ * A refusal of an object dbsp cannot show it manages: name it and say why. The
+ * change is left to a migration written and reviewed by hand, since a bare
+ * statement would skip the checks the plan makes.
+ */
+function unownedObjectDetail(
+	address: LedgerAddress,
+	removal: boolean,
+	reasons: readonly string[],
+): string {
+	const parent = address.parent;
+	const object =
+		parent === undefined
+			? `${address.kind} ${quotedName(address.schema, address.name)}`
+			: `${address.kind} ${quotedName(address.name)} of ${parent.kind} ${quotedName(parent.schema, parent.name)}`;
+	return `${object} cannot be ${removal ? 'removed' : 'changed'}: dbsp cannot show that it manages it (${reasons.join('; ')}). Write and review a migration for it by hand`;
+}
+
 /**
  * Executes the in-memory, just-presented generator material.  It never reads
  * a generator run back by id: that persisted row remains review-only.
@@ -744,6 +769,7 @@ async function executeGeneratorPlanSteps(
 		  }
 		| undefined;
 	let destructiveClosureReplanRequired = false;
+	let unownedRefusal: string | undefined;
 	const partial = (detail: string): GeneratorExecutionResult =>
 		completedStepKeys.length === 0
 			? { outcome: 'execution-failed', detail }
@@ -1913,7 +1939,7 @@ async function executeGeneratorPlanSteps(
 							{ kind: 'removal', address },
 							{ ...lockedAuthority.evidence, containment: 'undecidable' },
 						);
-						if (decision.kind === 'destructive-decision-refused')
+						if (decision.kind === 'destructive-decision-refused') {
 							destructiveRefusal = {
 								withheldAuthority:
 									withheldDestructiveAuthority({
@@ -1921,6 +1947,20 @@ async function executeGeneratorPlanSteps(
 										containment: 'undecidable',
 									}) ?? 'destructive containment authority',
 							};
+							if (
+								attachedPartition === undefined &&
+								lockedAuthority.evidence.ownership !== 'managed-by-me' &&
+								lockedAuthority.evidence.operatorAcceptance ===
+									'destructive-plan-accepted'
+							) {
+								unownedRefusal = unownedObjectDetail(
+									address,
+									true,
+									decision.reasons,
+								);
+								destructiveRefusal = { ...destructiveRefusal, address };
+							}
+						}
 						return decision;
 					}
 					const decision = decideDestructiveDecision(
@@ -1937,12 +1977,25 @@ async function executeGeneratorPlanSteps(
 						},
 						lockedAuthority.evidence,
 					);
-					if (decision.kind === 'destructive-decision-refused')
+					if (decision.kind === 'destructive-decision-refused') {
 						destructiveRefusal = {
 							withheldAuthority:
 								withheldDestructiveAuthority(lockedAuthority.evidence) ??
 								'destructive authority',
 						};
+						if (
+							lockedAuthority.evidence.ownership !== 'managed-by-me' &&
+							lockedAuthority.evidence.operatorAcceptance ===
+								'destructive-plan-accepted'
+						) {
+							unownedRefusal = unownedObjectDetail(
+								address,
+								step.classification === 'removal',
+								decision.reasons,
+							);
+							destructiveRefusal = { ...destructiveRefusal, address };
+						}
+					}
 					return decision;
 				},
 				...(input.observer === undefined ? {} : { observer: input.observer }),
@@ -2140,9 +2193,11 @@ async function executeGeneratorPlanSteps(
 			if (executed.kind !== 'executed-destructive-outcome')
 				return {
 					outcome: 'destructive-authority-refused',
-					detail: destructiveClosureReplanRequired
-						? `${executed.reason}; destructive closure changed under lock; replan required`
-						: executed.reason,
+					detail:
+						unownedRefusal ??
+						(destructiveClosureReplanRequired
+							? `${executed.reason}; destructive closure changed under lock; replan required`
+							: executed.reason),
 					...(destructiveRefusal === undefined &&
 					withheldDestructiveAuthorityFromReason(executed.reason) === undefined
 						? {}
