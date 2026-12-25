@@ -419,6 +419,16 @@ export class PgNamedForeignKeyPlanRefusal extends Error {
  * @param options - Optional comparison settings (e.g. dbCasing)
  * @returns SchemaDiff for the objects managed by the comparison policy
  */
+/** A view or a foreign table that is not a partition: dbsp has nothing to say about it unless declared. */
+function outsideTheDeclaration(table: TableIR | undefined): boolean {
+	const catalog = table?.catalog;
+	return (
+		catalog?.relation !== undefined &&
+		catalog.relation !== 'table' &&
+		catalog.ancestors.length === 0
+	);
+}
+
 export function compareSchemata(
 	schema: ModelIR,
 	db: ModelIR,
@@ -774,14 +784,15 @@ export function compareSchemata(
 
 	// 2. Tables that exist in DB but not in schema → drop_table, unless the table
 	// is a partition of one that stays: dropping it would remove that table's rows.
-	// A view or a foreign table the schema does not declare is not a difference.
+	// A view or a foreign table the schema does not declare is not a difference,
+	// unless it is a partition: its parent's removal would remove it too.
 	const undeclaredTables = new Set(
 		[...dbTables.keys()].filter(
 			(name) =>
 				!schemaTables.has(name) &&
 				!externalTables.has(name) &&
 				!readdressSources.has(name) &&
-				(dbTables.get(name)?.catalog?.relation ?? 'table') === 'table',
+				!outsideTheDeclaration(dbTables.get(name)),
 		),
 	);
 	for (const name of undeclaredTables) {

@@ -223,12 +223,7 @@ describe('generateMigrationSQL', () => {
 			details: '',
 			...(catalog === undefined ? {} : { meta: { catalog } }),
 		});
-		const ordinary = {
-			schema: 'app',
-			relation: 'table',
-			partitioned: false,
-			ancestors: [],
-		} as const;
+		const ordinary = { schema: 'app', partitioned: false, ancestors: [] };
 
 		it('drops ordinary tables in one plain statement', () => {
 			expect(
@@ -3855,7 +3850,6 @@ describe('ENUM types', () => {
 					[
 						live([enumColumn], {
 							schema: 'app',
-							relation: 'table',
 							partitioned: false,
 							ancestors: [],
 						}),

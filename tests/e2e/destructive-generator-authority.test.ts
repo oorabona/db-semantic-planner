@@ -906,7 +906,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: {
 					...undecidable(),
 					detail: expect.stringMatching(
-						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for trigger RI_ConstraintTrigger_[ac]_\d+ on table \S+; destructive closure changed under lock; replan required$/,
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_trigger for [^;]*\bdestructive_generator_[0-9a-f]+\.[ab]\b[^;]*; destructive closure changed under lock; replan required$/,
 					),
 				},
 				read: "SELECT to_regclass('$S.a') IS NOT NULL AS a, to_regclass('$S.b') IS NOT NULL AS b",
@@ -961,11 +961,29 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				outcome: {
 					...undecidable(),
 					detail: expect.stringMatching(
-						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for rule _RETURN on view destructive_generator_[0-9a-f]+\.reader; destructive closure changed under lock; replan required$/,
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for [^;]*\bdestructive_generator_[0-9a-f]+\.reader; destructive closure changed under lock; replan required$/,
 					),
 				},
 				read: "SELECT (SELECT array_agg(gone) FROM $S.kept) AS gone, to_regclass('$S.reader') IS NOT NULL AS reader",
 				left: [{ gone: [2], reader: true }],
+			},
+			{
+				name: 'a table a view reads stays, and the refusal names the view (#1722)',
+				ddl: [
+					'CREATE TABLE $S.gone (id integer NOT NULL)',
+					'CREATE VIEW $S.reader AS SELECT id FROM $S.gone',
+					'INSERT INTO $S.gone VALUES (1)',
+				],
+				managed: [['table', 'gone']] as const,
+				tables: [],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/^containment closure is undecidable: undecidable: unhandled catalogue class pg_rewrite for [^;]*\bdestructive_generator_[0-9a-f]+\.reader; destructive closure changed under lock; replan required$/,
+					),
+				},
+				read: "SELECT (SELECT array_agg(id) FROM $S.gone) AS ids, to_regclass('$S.reader') IS NOT NULL AS reader",
+				left: [{ ids: [1], reader: true }],
 			},
 		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
 			const { result, rows } = await run({

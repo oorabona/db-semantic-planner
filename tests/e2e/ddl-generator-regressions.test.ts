@@ -3816,35 +3816,107 @@ END $$;`),
 	describe('relations that are not tables (#1722)', () => {
 		const wrapper = `ddl_keep_fdw_${suffix}`;
 		const server = `ddl_keep_server_${suffix}`;
+		const foreign = (sql: string) => [
+			`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
+			`CREATE SERVER ${server} FOREIGN DATA WRAPPER ${wrapper}`,
+			`${sql} SERVER ${server}`,
+		];
 		afterEach(async () => {
 			await executeDdl([
 				`DROP SERVER IF EXISTS ${server} CASCADE`,
 				`DROP FOREIGN DATA WRAPPER IF EXISTS ${wrapper} CASCADE`,
 			]);
 		});
-
-		it.each([
+		const relations = [
 			{
 				name: 'a view',
-				ddl: ['CREATE VIEW $S.reader AS SELECT 1 AS x'],
+				ddl: ['CREATE VIEW $S.other AS SELECT 1 AS x'],
 			},
 			{
 				name: 'a foreign table',
-				ddl: [
-					`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
-					`CREATE SERVER ${server} FOREIGN DATA WRAPPER ${wrapper}`,
-					`CREATE FOREIGN TABLE $S.remote (x integer) SERVER ${server}`,
-				],
+				ddl: foreign('CREATE FOREIGN TABLE $S.other (x integer)'),
 			},
-		])(
-			'proposes nothing for $name the model does not declare',
+		];
+
+		it('reads what each relation is', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.kept (id integer)',
+					'CREATE VIEW $S.reader AS SELECT 1 AS x',
+					'CREATE TABLE $S.events (id integer) PARTITION BY RANGE (id)',
+					...foreign('CREATE FOREIGN TABLE $S.remote (x integer)'),
+					`CREATE FOREIGN TABLE $S.events_remote PARTITION OF $S.events FOR VALUES FROM (0) TO (10) SERVER ${server}`,
+				].map(at),
+			);
+			const live = await createPgAdapter(await getTestPool()).introspect({
+				schema: target,
+			});
+			expect(
+				[...live.tables.values()]
+					.map(({ name, catalog }) => [name, catalog?.relation])
+					.sort(),
+			).toEqual([
+				['events', 'table'],
+				['events_remote', 'foreign-table'],
+				['kept', 'table'],
+				['reader', 'view'],
+				['remote', 'foreign-table'],
+			]);
+		});
+
+		it.each(relations)(
+			'proposes nothing for $name the model does not declare, and still the rest',
 			async ({ ddl }) => {
 				await executeDdl(['CREATE TABLE $S.kept (id integer)', ...ddl].map(at));
-				const diff = await compare([table('kept', [integer('id')])]);
-				expect(diff.changes).toEqual([]);
-				expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+				const diff = await compare([
+					table('kept', [integer('id'), integer('added')]),
+				]);
+				expect(summary(diff)).toEqual([{ kind: 'add_column', table: 'kept' }]);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					`ALTER TABLE "${target}"."kept" ADD COLUMN "added" INTEGER;`,
+				]);
 			},
 		);
+
+		it.each(relations)('compares $name the model declares', async ({ ddl }) => {
+			await executeDdl(ddl.map(at));
+			const diff = await compare([table('other', [text('x')])]);
+			expect(summary(diff)).toEqual([
+				{ kind: 'alter_column_type', table: 'other' },
+			]);
+		});
+
+		it('reports a foreign partition of a kept table, without SQL', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.events (id integer) PARTITION BY RANGE (id)',
+					...foreign(
+						'CREATE FOREIGN TABLE $S.events_remote PARTITION OF $S.events FOR VALUES FROM (0) TO (10)',
+					),
+				].map(at),
+			);
+			const diff = await compare([table('events', [integer('id')], byId)]);
+			expect(summary(diff)).toEqual([
+				{ kind: 'undeclared_partition', table: 'events_remote' },
+			]);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+		});
+
+		it('removes a foreign partition with its table, as any partition', async () => {
+			await executeDdl(
+				[
+					'CREATE TABLE $S.events (id integer) PARTITION BY RANGE (id)',
+					...foreign(
+						'CREATE FOREIGN TABLE $S.events_remote PARTITION OF $S.events FOR VALUES FROM (0) TO (10)',
+					),
+				].map(at),
+			);
+			const diff = await compare([]);
+			expect(summary(diff)).toEqual([
+				{ kind: 'drop_table', table: 'events' },
+				{ kind: 'drop_table', table: 'events_remote' },
+			]);
+		});
 
 		it('removes a column a view reads only with the view, which it leaves', async () => {
 			await executeDdl(
@@ -3854,9 +3926,7 @@ END $$;`),
 				].map(at),
 			);
 			const diff = await compare([table('kept', [integer('id')])]);
-			expect(diff.changes.map(({ kind, table }) => [kind, table])).toEqual([
-				['drop_column', 'kept'],
-			]);
+			expect(summary(diff)).toEqual([{ kind: 'drop_column', table: 'kept' }]);
 			expect(generatePhysicalMigrationSQL(diff)).toEqual([
 				`ALTER TABLE "${target}"."kept" DROP COLUMN "gone";`,
 			]);

@@ -697,79 +697,143 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 		});
 	});
 
-	it('plans, verifies and applies nothing for a view the schema does not declare (#1722)', async () => {
-		const databaseUrl = process.env.DATABASE_URL;
-		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
-		const schema = testSchema();
-		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
-		const pool = await getTestPool();
-		schemas.push(schema);
-		directories.push(directory);
-		await createSchema(schema);
-		await runPgReinitializePreflight({
-			pool,
-			schemas: [schema],
-			declarations: { version: 1, digest: `view-${schema}`, declarations: [] },
-			writeAdoptionFile: async () => {},
+	describe('relations that are not tables (#1722)', () => {
+		const wrapper = `cli_usage_fdw_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		afterEach(async () => {
+			const pool = await getTestPool();
+			await pool.query(
+				`DROP FOREIGN DATA WRAPPER IF EXISTS ${wrapper} CASCADE`,
+			);
 		});
-		await pool.query(
-			`CREATE VIEW ${quoteIdent(schema)}.${quoteIdent('reader')} AS SELECT 1 AS x`,
+
+		async function prepare(create: (schema: string) => readonly string[]) {
+			const databaseUrl = process.env.DATABASE_URL;
+			if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+			const schema = testSchema();
+			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+			const pool = await getTestPool();
+			schemas.push(schema);
+			directories.push(directory);
+			await createSchema(schema);
+			await runPgReinitializePreflight({
+				pool,
+				schemas: [schema],
+				declarations: {
+					version: 1,
+					digest: `relation-${schema}`,
+					declarations: [],
+				},
+				writeAdoptionFile: async () => {},
+			});
+			for (const sql of create(quoteIdent(schema))) await pool.query(sql);
+			return { databaseUrl, schema, directory, pool };
+		}
+
+		const plan = (directory: string, databaseUrl: string, schema: string) =>
+			execute(directory, [
+				'plan',
+				'./schema.ts',
+				'--db',
+				databaseUrl,
+				'--schema',
+				schema,
+				'--dry-run',
+				'--format',
+				'json',
+			]);
+
+		it.each([
+			{
+				name: 'a view',
+				create: (s: string) => [`CREATE VIEW ${s}.other AS SELECT 1 AS x`],
+			},
+			{
+				name: 'a foreign table',
+				create: (s: string) => [
+					`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
+					`CREATE SERVER ${wrapper}_server FOREIGN DATA WRAPPER ${wrapper}`,
+					`CREATE FOREIGN TABLE ${s}.other (x integer) SERVER ${wrapper}_server`,
+				],
+			},
+		])(
+			'plans, verifies and applies nothing for $name the schema does not declare',
+			async ({ create }) => {
+				const { databaseUrl, schema, directory, pool } = await prepare(create);
+				await writeFile(
+					join(directory, 'schema.ts'),
+					"import { schema } from '@dbsp/core';\nexport default schema({});\n",
+					'utf8',
+				);
+
+				const planned = plan(directory, databaseUrl, schema);
+				expect(planned.status, `${planned.stdout}\n${planned.stderr}`).toBe(0);
+				expect(JSON.parse(planned.stdout)).toMatchObject({
+					compareKind: 'no-drift',
+					proveKind: 'no-drift',
+				});
+
+				const verified = execute(directory, [
+					'verify',
+					'--db',
+					databaseUrl,
+					'--schema',
+					'./schema.ts',
+					'--schema-name',
+					schema,
+					'--json',
+				]);
+				expect(verified.status, `${verified.stdout}\n${verified.stderr}`).toBe(
+					0,
+				);
+				expect(JSON.parse(verified.stdout)).toMatchObject({ issues: [] });
+
+				const applied = execute(directory, [
+					'apply',
+					'--db',
+					databaseUrl,
+					'--schema-file',
+					'./schema.ts',
+					'--schema',
+					schema,
+					'--yes',
+					'--format',
+					'json',
+				]);
+				expect(applied.status, `${applied.stdout}\n${applied.stderr}`).toBe(0);
+				expect(JSON.parse(applied.stdout)).toMatchObject({
+					outcome: 'not-executable',
+					exitCode: 0,
+				});
+				await expect(
+					pool.query('SELECT to_regclass($1) IS NOT NULL AS kept', [
+						`${quoteIdent(schema)}.other`,
+					]),
+				).resolves.toMatchObject({ rows: [{ kept: true }] });
+			},
 		);
-		await writeFile(
-			join(directory, 'schema.ts'),
-			"import { schema } from '@dbsp/core';\nexport default schema({});\n",
-			'utf8',
-		);
-		const common = ['--db', databaseUrl];
 
-		const planned = execute(directory, [
-			'plan',
-			'./schema.ts',
-			...common,
-			'--schema',
-			schema,
-			'--dry-run',
-			'--format',
-			'json',
-		]);
-		expect(planned.status, `${planned.stdout}\n${planned.stderr}`).toBe(0);
-		expect(JSON.parse(planned.stdout)).toMatchObject({
-			compareKind: 'no-drift',
-			proveKind: 'no-drift',
+		it('still compares a view the schema declares', async () => {
+			const { databaseUrl, schema, directory } = await prepare((s) => [
+				`CREATE VIEW ${s}.other AS SELECT 1 AS x`,
+			]);
+			await writeFile(
+				join(directory, 'schema.ts'),
+				"import { schema } from '@dbsp/core';\nexport default schema({ other: { x: { type: 'string', nullable: true } } });\n",
+				'utf8',
+			);
+			const planned = plan(directory, databaseUrl, schema);
+			expect(JSON.parse(planned.stdout)).toMatchObject({
+				compareKind: expect.not.stringMatching(/^no-drift$/),
+				assessment: {
+					reasons: [
+						{
+							changes: expect.arrayContaining([
+								expect.objectContaining({ kind: 'column', name: 'x' }),
+							]),
+						},
+					],
+				},
+			});
 		});
-
-		const verified = execute(directory, [
-			'verify',
-			...common,
-			'--schema',
-			'./schema.ts',
-			'--schema-name',
-			schema,
-			'--json',
-		]);
-		expect(verified.status, `${verified.stdout}\n${verified.stderr}`).toBe(0);
-		expect(JSON.parse(verified.stdout)).toMatchObject({ issues: [] });
-
-		const applied = execute(directory, [
-			'apply',
-			...common,
-			'--schema-file',
-			'./schema.ts',
-			'--schema',
-			schema,
-			'--yes',
-			'--format',
-			'json',
-		]);
-		expect(applied.status, `${applied.stdout}\n${applied.stderr}`).toBe(0);
-		expect(JSON.parse(applied.stdout)).toMatchObject({
-			outcome: 'not-executable',
-			exitCode: 0,
-		});
-		await expect(
-			pool.query('SELECT to_regclass($1) IS NOT NULL AS kept', [
-				`${quoteIdent(schema)}.reader`,
-			]),
-		).resolves.toMatchObject({ rows: [{ kept: true }] });
 	});
 });
