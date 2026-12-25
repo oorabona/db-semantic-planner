@@ -64,7 +64,9 @@ indexes and constraints. For a foreign key's index created with the table, which
 does not record on its own, that next `apply` creates `idx_staff_area`, then stops
 before removing `idx_employees_area` and does not remove it: drop the old index
 yourself once the new one exists. An index dbsp records on its own (one `migratePg`
-adopted, for instance) moves with the table and stays recorded under its name.
+adopted, for instance) moves with the table and stays recorded under its name. Its
+record at the new name observes only its kind and name, so after a `REINDEX CONCURRENTLY`
+`migratePg` lists it as not re-recorded (see [Concurrent reindex](./migrate#concurrent-reindex)).
 
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a

@@ -13,7 +13,24 @@ const mocks = vi.hoisted(() => ({
 	locks: vi.fn(),
 	transaction: vi.fn(),
 	lockTimeout: vi.fn(),
+	decode: vi.fn(),
+	realDecode: undefined as unknown as (
+		payload: unknown,
+		context?: string,
+	) => unknown,
 }));
+
+/** A stand-in decoder that accepts any object whose version is 3. */
+function stubDecode(payload: unknown) {
+	const value = (payload as { readonly value?: unknown }).value;
+	if (
+		!value ||
+		typeof value !== 'object' ||
+		(value as { postconditionVersion?: unknown }).postconditionVersion !== 3
+	)
+		throw new Error('generated postcondition format is unsupported; replan');
+	return value;
+}
 
 vi.mock('@dbsp/core/internal', async (importOriginal) => ({
 	...(await importOriginal<typeof import('@dbsp/core/internal')>()),
@@ -34,26 +51,28 @@ vi.mock('./outcome-protocol.js', () => ({
 	setPgTransitionLockTimeout: mocks.lockTimeout,
 	withPgTransitionTransaction: mocks.transaction,
 }));
-vi.mock('../ddl/generated-postcondition-verifier.js', () => ({
-	decodeGeneratedPostconditionPayload: (payload: unknown) => {
-		const value = (payload as { readonly value?: unknown }).value;
-		if (
-			!value ||
-			typeof value !== 'object' ||
-			(value as { postconditionVersion?: unknown }).postconditionVersion !== 3
-		)
-			throw new Error('generated postcondition format is unsupported; replan');
-		return value;
+vi.mock(
+	'../ddl/generated-postcondition-verifier.js',
+	async (importOriginal) => {
+		mocks.realDecode = (
+			await importOriginal<
+				typeof import('../ddl/generated-postcondition-verifier.js')
+			>()
+		).decodeGeneratedPostconditionPayload as typeof mocks.realDecode;
+		return {
+			decodeGeneratedPostconditionPayload: mocks.decode,
+			withPinnedGeneratedPostconditionSession: async (
+				session: unknown,
+				work: (capability: unknown) => Promise<unknown>,
+			) => work(session),
+			verifyGeneratedTablePostcondition: mocks.verifyTable,
+			verifyGeneratedIndexPostcondition: mocks.verifyIndex,
+			verifyGeneratedCheckPostcondition: mocks.verifyCheck,
+		};
 	},
-	withPinnedGeneratedPostconditionSession: async (
-		session: unknown,
-		work: (capability: unknown) => Promise<unknown>,
-	) => work(session),
-	verifyGeneratedTablePostcondition: mocks.verifyTable,
-	verifyGeneratedIndexPostcondition: mocks.verifyIndex,
-	verifyGeneratedCheckPostcondition: mocks.verifyCheck,
-}));
+);
 
+import { generatedPostconditionDigest } from '../ddl/managed-step-manifest.js';
 import {
 	executePgPersistedTableReaddress,
 	rekeyDeclaration,
@@ -229,6 +248,7 @@ function setupAdmission() {
 describe('re-address live-object verification', () => {
 	beforeEach(() => {
 		vi.resetAllMocks();
+		mocks.decode.mockImplementation(stubDecode);
 		mocks.transaction.mockImplementation(async (session, work) =>
 			work(session),
 		);
@@ -405,7 +425,10 @@ describe('re-address live-object verification', () => {
 				? {
 						kind: 'projected-ledger-chain',
 						stableState: 'managed',
-						declaration: { value: { kind: 'index' }, digest: 'legacy' },
+						declaration: {
+							value: { kind: 'index', postconditionVersion: 2 },
+							digest: 'legacy',
+						},
 					}
 				: priorProject(chain),
 		);
@@ -426,7 +449,8 @@ describe('re-address live-object verification', () => {
 			}),
 		).resolves.toMatchObject({
 			outcome: 'readdress-refused',
-			detail: expect.stringContaining('replan'),
+			detail:
+				'index "tenant"."orders"."orders_idx": generated postcondition format is unsupported; replan',
 		});
 		expect(mocks.execute).not.toHaveBeenCalled();
 	});
@@ -1221,5 +1245,377 @@ describe('re-address live-object verification', () => {
 			outcome: 'readdress-refused',
 			detail: expect.stringContaining('structural proof failed'),
 		});
+	});
+});
+
+/** A version 3 postcondition with its real digest. */
+function v3(declaration: unknown, bindingKind = 'managed-step-address') {
+	const value = {
+		postconditionVersion: 3 as const,
+		targetBinding: { bindingVersion: 1 as const, bindingKind },
+		declaration,
+	};
+	return {
+		value,
+		digest: generatedPostconditionDigest(value as never),
+	} as LedgerPayload;
+}
+const tableV3 = v3({ canonicalFormVersion: 1, kind: 'table', columns: [] });
+const columnV3 = v3({
+	canonicalFormVersion: 1,
+	kind: 'column',
+	column: {
+		type: 'TEXT',
+		nullable: true,
+		authoredCollation: null,
+		default: { defaultKind: 'none', hasDefault: false, identity: null },
+	},
+});
+const memberIdentity = {
+	engine: 'postgresql',
+	format: 1,
+	value: { oid: '43' },
+};
+const MEMBER = 'index "tenant"."orders"."orders_idx"';
+
+describe('re-address member declarations, read by the root rule', () => {
+	beforeEach(() => {
+		vi.resetAllMocks();
+		mocks.transaction.mockImplementation(async (session, work) =>
+			work(session),
+		);
+	});
+
+	/**
+	 * A managed table `orders` with one managed index `orders_idx`, both read
+	 * through the real postcondition decoder; returns the members the operation
+	 * receives once the run ends.
+	 */
+	function setupMember(
+		memberDeclaration: LedgerPayload | undefined,
+		options: {
+			readonly rootDeclaration?: LedgerPayload;
+			readonly memberLive?: typeof memberIdentity;
+			readonly memberRead?: () => never;
+		} = {},
+	) {
+		setupAdmission();
+		mocks.decode.mockImplementation(mocks.realDecode);
+		const priorReadChain = mocks.readChain.getMockImplementation()!;
+		const priorProject = mocks.project.getMockImplementation()!;
+		const isMember = (address: {
+			readonly kind: string;
+			readonly parent?: { readonly name: string };
+		}) => address.kind === 'index' && address.parent?.name === source.name;
+		mocks.readIdentity.mockImplementation(async (_session: unknown, address) =>
+			address.name === source.name
+				? { ...source, catalogueIdentity: identity }
+				: isMember(address)
+					? {
+							...address,
+							catalogueIdentity: options.memberLive ?? memberIdentity,
+						}
+					: undefined,
+		);
+		mocks.readChain.mockImplementation(async (session, home, address) => {
+			if (!isMember(address)) return priorReadChain(session, home, address);
+			options.memberRead?.();
+			return {
+				marker: 'member',
+				events: [{}],
+				terminalMember: { catalogueIdentity: memberIdentity },
+			};
+		});
+		mocks.project.mockImplementation((chain) =>
+			chain.marker === 'member'
+				? {
+						kind: 'projected-ledger-chain',
+						stableState: 'managed',
+						...(memberDeclaration ? { declaration: memberDeclaration } : {}),
+					}
+				: chain.marker === 'source'
+					? {
+							kind: 'projected-ledger-chain',
+							stableState: 'managed',
+							declaration: options.rootDeclaration ?? tableV3,
+						}
+					: priorProject(chain),
+		);
+		mocks.verifyTable.mockResolvedValue({
+			kind: 'table',
+			projection: { columns: [], columnPositions: [] },
+		});
+		const seen: { members: Record<string, unknown>[] } = { members: [] };
+		mocks.execute.mockImplementation(async (executor, input) => {
+			seen.members = input.operation.request.members;
+			const admission = await input.operation.request.verifyLiveAdmission(
+				executor,
+				{ name: 'owner', oid: '10' },
+			);
+			return Array.isArray(admission)
+				? { kind: 'executed-paired-readdress' }
+				: admission;
+		});
+		return seen;
+	}
+
+	const run = (memberName = 'orders_idx') =>
+		executePgPersistedTableReaddress({
+			executor: executor([
+				{ kind: 'table', name: source.name },
+				{ kind: 'index', name: memberName },
+			]),
+			run: {} as never,
+			manifest: {} as never,
+			recomputedPlanDigest: 'plan',
+			approval: { approvals: [] },
+			executionId: 'attempt',
+			step: step(tableV3),
+			database: source.database,
+			targetSchema: source.schema,
+		});
+	const member = (seen: { members: Record<string, unknown>[] }) =>
+		seen.members.find(
+			(candidate) =>
+				(candidate.source as { readonly kind: string }).kind === 'index',
+		);
+	const identityObservation = {
+		value: { kind: 'index', name: 'orders_idx' },
+	};
+
+	const v2 = { postconditionVersion: 2, kind: 'index', name: 'orders_idx' };
+	const v4 = { postconditionVersion: 4, kind: 'index', name: 'orders_idx' };
+	it.each([
+		[
+			'a version 2',
+			{ value: v2, digest: generatedPostconditionDigest(v2) },
+			'generated postcondition version is no longer interpretable; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
+		],
+		[
+			'a version this dbsp does not know',
+			{ value: v4, digest: generatedPostconditionDigest(v4) },
+			'generated postcondition version is no longer interpretable; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
+		],
+		[
+			'a null version',
+			{
+				value: { postconditionVersion: null },
+				digest: canonicalJsonDigest({ postconditionVersion: null }),
+			},
+			'generated postcondition version is no longer interpretable; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
+		],
+		[
+			'a version 3 whose digest is not its value',
+			{ value: columnV3.value as never, digest: 'f'.repeat(64) },
+			'generated postcondition digest is not paired with its versioned value; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
+		],
+		[
+			'a version 3 with an invalid binding',
+			v3(
+				(columnV3.value as { readonly declaration: unknown }).declaration,
+				'other-binding',
+			),
+			'generated v3 postcondition is unsupported; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
+		],
+	] as const)(
+		'refuses a member with %s declaration, naming it, before the operation',
+		async (_label, declaration, reason) => {
+			setupMember(declaration as LedgerPayload);
+			await expect(run()).resolves.toEqual({
+				outcome: 'readdress-refused',
+				detail: `${MEMBER}: ${reason}`,
+			});
+			expect(mocks.execute).not.toHaveBeenCalled();
+		},
+	);
+
+	it('quotes each part of a member name holding a quote, a dot and a line break', async () => {
+		setupMember({ value: v2, digest: generatedPostconditionDigest(v2) });
+		await expect(run('odd"idx.a\nb')).resolves.toEqual({
+			outcome: 'readdress-refused',
+			detail:
+				'index "tenant"."orders"."odd""idx.a\nb": generated postcondition version is no longer interpretable; REPLAN_REQUIRED (replan required): produce a version 3 postcondition',
+		});
+		expect(mocks.execute).not.toHaveBeenCalled();
+	});
+
+	it('transfers a member valid version 3 declaration unchanged and observes it by identity', async () => {
+		const seen = setupMember(columnV3);
+		await expect(run()).resolves.toMatchObject({ outcome: 'completed' });
+		expect(member(seen)).toMatchObject({
+			targetDeclared: { value: columnV3.value, digest: columnV3.digest },
+			targetObserved: identityObservation,
+		});
+		expect(member(seen)).not.toHaveProperty('postDdlReadBack');
+		expect(member(seen)).not.toHaveProperty('untracked');
+	});
+
+	it.each([
+		['an identity record', { kind: 'index', name: 'orders_idx' }],
+		[
+			'an adoption record',
+			{
+				kind: 'index',
+				name: 'orders_idx',
+				shape: { columns: ['area'], unique: false },
+			},
+		],
+		['a form dbsp does not produce', { note: ['kept'], weight: 2 }],
+	] as const)(
+		'admits a member with %s, transferred with its name and observed by identity',
+		async (_label, value) => {
+			const seen = setupMember({
+				value: value as never,
+				digest: canonicalJsonDigest(value),
+			});
+			await expect(run()).resolves.toMatchObject({ outcome: 'completed' });
+			const transferred = { ...value, name: 'orders_idx' };
+			expect(member(seen)).toMatchObject({
+				targetDeclared: {
+					value: transferred,
+					digest: canonicalJsonDigest(transferred),
+				},
+				targetObserved: identityObservation,
+			});
+			expect(member(seen)).not.toHaveProperty('postDdlReadBack');
+		},
+	);
+
+	it('refuses a member with an unversioned declaration whose live identity is not its recorded one', async () => {
+		const value = { note: ['kept'], weight: 2 };
+		setupMember(
+			{ value, digest: canonicalJsonDigest(value) },
+			{ memberLive: { ...memberIdentity, value: { oid: '99' } } },
+		);
+		await expect(run()).resolves.toEqual({
+			outcome: 'readdress-refused',
+			detail: 'source identity mismatch for index orders_idx',
+		});
+	});
+
+	it('admits a managed member with no recorded declaration, observed by identity', async () => {
+		const seen = setupMember(undefined);
+		await expect(run()).resolves.toMatchObject({ outcome: 'completed' });
+		expect(member(seen)).toMatchObject({
+			targetDeclared: {
+				value: { kind: 'index', name: 'orders_idx' },
+				digest: canonicalJsonDigest({ kind: 'index', name: 'orders_idx' }),
+			},
+			targetObserved: identityObservation,
+		});
+		expect(member(seen)).not.toHaveProperty('untracked');
+	});
+
+	it('keeps the reader refusal when a member chain cannot be read, before the operation', async () => {
+		setupMember(columnV3, {
+			memberRead: () => {
+				throw new Error('ledger read failed');
+			},
+		});
+		await expect(run()).resolves.toEqual({
+			outcome: 'readdress-refused',
+			detail: 'ledger read failed',
+		});
+		expect(mocks.execute).not.toHaveBeenCalled();
+	});
+
+	it('keeps the structural read-back of a member whose version 3 declaration is a table', async () => {
+		const seen = setupMember(undefined);
+		const priorReadChain = mocks.readChain.getMockImplementation()!;
+		const priorProject = mocks.project.getMockImplementation()!;
+		const priorIdentity = mocks.readIdentity.getMockImplementation()!;
+		const isPart = (address: { readonly name: string }) =>
+			address.name === 'orders_part';
+		mocks.readIdentity.mockImplementation(async (session, address) =>
+			isPart(address)
+				? { ...address, catalogueIdentity: memberIdentity }
+				: priorIdentity(session, address),
+		);
+		mocks.readChain.mockImplementation(async (session, home, address) =>
+			isPart(address)
+				? {
+						marker: 'part',
+						events: [{}],
+						terminalMember: { catalogueIdentity: memberIdentity },
+					}
+				: priorReadChain(session, home, address),
+		);
+		mocks.project.mockImplementation((chain) =>
+			chain.marker === 'part'
+				? {
+						kind: 'projected-ledger-chain',
+						stableState: 'managed',
+						declaration: tableV3,
+					}
+				: priorProject(chain),
+		);
+		await expect(
+			executePgPersistedTableReaddress({
+				executor: executor([
+					{ kind: 'table', name: source.name },
+					{ kind: 'table', name: 'orders_part' },
+				]),
+				run: {} as never,
+				manifest: {} as never,
+				recomputedPlanDigest: 'plan',
+				approval: { approvals: [] },
+				executionId: 'attempt',
+				step: step(tableV3),
+				database: source.database,
+				targetSchema: source.schema,
+			}),
+		).resolves.toMatchObject({ outcome: 'completed' });
+		const part = seen.members.find(
+			(candidate) =>
+				(candidate.source as { readonly name: string }).name === 'orders_part',
+		);
+		expect(part).toMatchObject({
+			targetDeclared: { value: tableV3.value, digest: tableV3.digest },
+		});
+		mocks.verifyTable.mockClear();
+		await (part!.postDdlReadBack as (session: unknown) => Promise<unknown>)({});
+		expect(
+			mocks.verifyTable.mock.calls.map((call) => call[0].postcondition),
+		).toEqual([tableV3.value]);
+	});
+
+	it('refuses a root whose recorded declaration does not decode, naming it, before the operation', async () => {
+		setupMember(undefined, {
+			rootDeclaration: { value: v2, digest: generatedPostconditionDigest(v2) },
+		});
+		await expect(run()).resolves.toEqual({
+			outcome: 'readdress-refused',
+			detail: `table "tenant"."orders": ${'generated postcondition version is no longer interpretable; REPLAN_REQUIRED (replan required): produce a version 3 postcondition'}`,
+		});
+		expect(mocks.execute).not.toHaveBeenCalled();
+	});
+
+	it('proves a root from the step declaration and transfers its own recorded version 3 unchanged', async () => {
+		const recorded = v3({
+			canonicalFormVersion: 1,
+			kind: 'table',
+			columns: [
+				{
+					name: 'id',
+					type: 'INTEGER',
+					nullable: false,
+					authoredCollation: null,
+					default: { defaultKind: 'none', hasDefault: false, identity: null },
+				},
+			],
+		});
+		const seen = setupMember(undefined, { rootDeclaration: recorded });
+		await expect(run()).resolves.toMatchObject({ outcome: 'completed' });
+		const root = seen.members.find(
+			(candidate) =>
+				(candidate.source as { readonly kind: string }).kind === 'table',
+		);
+		expect(root).toMatchObject({
+			targetDeclared: { value: recorded.value, digest: recorded.digest },
+		});
+		await (root!.postDdlReadBack as (session: unknown) => Promise<unknown>)({});
+		expect(
+			mocks.verifyTable.mock.calls.map((call) => call[0].postcondition),
+		).toEqual([tableV3.value, tableV3.value]);
 	});
 });
