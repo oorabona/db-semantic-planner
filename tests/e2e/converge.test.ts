@@ -21088,8 +21088,9 @@ describe('PostgreSQL schema migration', () => {
 		/** What a caller sees of a call: its result, or its refusal. */
 		const outcome = (call: Promise<unknown>) =>
 			call.catch((error: unknown) => {
-				const { refusal, detail, message } = error as PgMigrateRefusalError;
-				return { refusal, detail, message };
+				const { refusal, detail, message, changes } =
+					error as PgMigrateRefusalError;
+				return { refusal, detail, message, changes };
 			});
 
 		type Input = { readonly adopt?: true; readonly list?: true };
@@ -21163,6 +21164,16 @@ describe('PostgreSQL schema migration', () => {
 			}),
 		});
 
+		/** What the model declares, created without the ledger. */
+		async function createByHand(
+			database: pg.Pool,
+			target: string,
+			declared: ModelIR,
+		) {
+			for (const statement of generateDDL(program(target, declared).physical))
+				await database.query(statement);
+		}
+
 		/** A schema of its own, dropped at the end. */
 		async function inSchema<T>(
 			database: pg.Pool,
@@ -21220,10 +21231,7 @@ describe('PostgreSQL schema migration', () => {
 				return inSchema(database, async (target) => {
 					const declared = program(target, orders(tables, input));
 					if (input.adopt) {
-						for (const statement of generateDDL(
-							program(target, orders(tables)).physical,
-						))
-							await database.query(statement);
+						await createByHand(database, target, orders(tables));
 						await migratePg(database, declared, {
 							initialize: 'adopt-existing',
 						});
@@ -21417,16 +21425,19 @@ describe('PostgreSQL schema migration', () => {
 			applied(async (target) => {
 				const rename = (from: string, to: string) =>
 					removalPool.query(`ALTER TABLE "${target}".${from} RENAME TO ${to}`);
+				const asked: unknown[] = [];
 				const { result } = await bothWays(
 					program(target, orders(2)),
 					() => {
 						let done = false;
-						return async (sql) => {
+						return async (sql, params) => {
 							// The stale index records are read once, right after the comparison.
 							if (!done && sql.includes('AS recorded_oid')) {
 								done = true;
 								await rename('orders_1', 'orders_gone');
 							}
+							if (done && nameOf(sql, params) === 'records of table')
+								asked.push(params[5]);
 							return undefined;
 						};
 					},
@@ -21437,6 +21448,8 @@ describe('PostgreSQL schema migration', () => {
 					detail:
 						'converge observed declared table orders_1 absent after comparison',
 				});
+				// Once in each of the two calls, for the table that is still there.
+				expect(asked.flat()).toEqual(['orders_0', 'orders_0']);
 			}));
 
 		it('refuses the first table before it decodes an unreadable record of the second', () =>
@@ -21541,6 +21554,51 @@ describe('PostgreSQL schema migration', () => {
 				}),
 		);
 
+		it('goes on table by table when PostgreSQL refuses to read the indexes together', () =>
+			applied(async (target) => {
+				await forget(target, 'index', 'orders_1_paid_index');
+				const { result, sent } = await bothWays(
+					program(target, orders(2)),
+					() => (sql, params) =>
+						isReadTogether(sql) && nameOf(sql, params) === 'indexes'
+							? `DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '42501'; END $$`
+							: undefined,
+				);
+				expect(result).toMatchObject({
+					kind: 'would-apply',
+					steps: [
+						{ kind: 'adopt_index', address: { name: 'orders_1_paid_index' } },
+					],
+				});
+				expect(
+					sent.filter(
+						(sql) => !isReadTogether(sql) && nameOf(sql, []) === 'indexes',
+					),
+				).toHaveLength(2);
+			}));
+
+		it('reports every difference of a table it refuses to adopt', () =>
+			inSchema(removalPool, async (target) => {
+				await migratePg(removalPool, program(target, model([])), {
+					initialize: 'pristine',
+				});
+				await createByHand(removalPool, target, orders(2));
+				await removalPool.query(
+					`ALTER TABLE "${target}".orders_1 ALTER COLUMN status DROP NOT NULL, ALTER COLUMN amount DROP NOT NULL`,
+				);
+				const { result } = await bothWays(
+					program(target, orders(2, { adopt: true })),
+				);
+				expect(result).toMatchObject({
+					refusal: 'adoption-refused',
+					detail: 'declared adoption for orders_1 refuses live shape mismatch',
+					changes: [
+						{ kind: 'alter_column_nullable', column: 'status' },
+						{ kind: 'alter_column_nullable', column: 'amount' },
+					],
+				});
+			}));
+
 		it('adopts sequences in the order of the model', () =>
 			inSchema(removalPool, async (target) => {
 				await migratePg(removalPool, program(target, model([])), {
@@ -21603,6 +21661,36 @@ describe('PostgreSQL schema migration', () => {
 				expect(
 					reads.filter((read) => read === 'records of index'),
 				).toHaveLength(6);
+			}));
+
+		it('reads the controllers table by table in an apply', () =>
+			inSchema(removalPool, async (target) => {
+				await createByHand(removalPool, target, orders(2));
+				const declared = program(target, orders(2, { adopt: true }));
+				await migratePg(removalPool, declared, {
+					initialize: 'adopt-existing',
+				});
+				const asked: unknown[] = [];
+				let proving = false;
+				const { result, sent } = await watched(
+					removalUrl,
+					(own) =>
+						migratePg(
+							own,
+							{ ...declared, requireAdoptionController: true },
+							{ initialize: 'never' },
+						),
+					(sql, params) => {
+						const read = nameOf(sql, params);
+						if (read === 'role') proving = true;
+						if (/^(COMMIT|ROLLBACK)/u.test(sql)) proving = false;
+						if (proving && read === 'records of table') asked.push(params[5]);
+						return undefined;
+					},
+				);
+				expect(result).toMatchObject({ kind: 'no-drift' });
+				expect(sent.some(isReadTogether)).toBe(false);
+				expect(asked).toEqual(['orders_0', 'orders_1']);
 			}));
 
 		it('reads each table when an apply decides on it', () =>

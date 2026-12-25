@@ -597,10 +597,11 @@ of queries of this comparison depends on the kinds of expressions the schema hol
 of tables. Planning an apply and comparing with `dbsp verify` work the same way.
 
 A check then reads what the ledger holds of all tables, indexes and sequences together. In all, the
-number of queries of a check of an up-to-date schema does not depend on the number of tables. It was
-70 to 81 on the schemas we measured, and an automated test keeps it at 85 or less, for tables with
-foreign keys, CHECKs, defaults, indexes and sequences. An apply reads the ledger one object at a
-time, about eight queries per table, because it decides on what it reads at that moment.
+number of queries does not depend on the number of tables when the schema matches the model, every
+object has its ledger record, PostgreSQL accepts every expression and the role may create temporary
+tables. It was 70 to 81 on the schemas we measured, and an automated test keeps it at 85 or less, for
+tables with foreign keys, CHECKs, defaults, indexes and sequences. An apply reads the ledger one
+object at a time, about eight queries per table, because it decides on what it reads at that moment.
 
 A call sends more queries when:
 
@@ -616,9 +617,11 @@ A call sends more queries when:
   refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
   when the database has a partial index and the model declares none.
 - **PostgreSQL refuses to read the ledger or the catalogue of several objects together.** The check
-  then reads them one object at a time, as an apply does.
+  then reads them one object at a time, as an apply does. The proof that `requireAdoptionController`
+  asks for is an exception: it runs in one transaction, so a refused read there refuses the check.
 - **There is work to do.** Differences, objects without a ledger record and application steps have
-  queries of their own. The first check of a schema you adopt is therefore slower than the next ones.
+  queries of their own. The checks of a schema you adopt are therefore slower until an apply has
+  recorded its objects.
 
 If PostgreSQL stops the comparison for another reason, such as a timeout or a cancellation, the call
 fails at once. When the expressions were sent together, the error says how many expression texts were
