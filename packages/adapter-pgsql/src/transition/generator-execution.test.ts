@@ -2463,6 +2463,24 @@ describe('generator execution fixture shim', () => {
 				'record-without-digest',
 			],
 			[
+				'AC4/record-without-digest with a recorded format 0',
+				chainOf({ format: 0, digest: 'a'.repeat(64) }),
+				intentA,
+				'record-without-digest',
+			],
+			[
+				'AC4/record-without-digest with an uppercase recorded digest',
+				chainOf({ format: 1, digest: 'A'.repeat(64) }),
+				intentA,
+				'record-without-digest',
+			],
+			[
+				'AC4/record-without-digest with a short recorded digest',
+				chainOf({ format: 1, digest: 'a'.repeat(63) }),
+				intentA,
+				'record-without-digest',
+			],
+			[
 				'AC4/format-differs with another digest',
 				chainOf(intentA),
 				{ format: 2, digest: 'b'.repeat(64) },
@@ -2486,6 +2504,29 @@ describe('generator execution fixture shim', () => {
 				expect(executePgAdmittedOperation).not.toHaveBeenCalled();
 			},
 		);
+
+		it('AC7/partially-applied: keeps the entry of a skipped creation when a later step is refused (#1998)', async () => {
+			const { client, pool } = lendingPool();
+			madeBy(['plan:0', 'plan:1'], client, chainOf(null));
+			const steps = [
+				replayStep('plan:0', 0, intentA),
+				replayStep('plan:1', 1, intentA),
+			];
+			const mismatch = new Error('index definition differs');
+			replayReads.divergent.add(mismatch);
+			proofFails(steps[1] as NormalizedManagedStep, mismatch);
+			const { attempt, input } = planInput(pool, steps);
+
+			const result = await executeGeneratorPlan(input);
+			expect(result).toEqual({
+				outcome: 'partially-applied',
+				detail: refusal(attempt.executionId, steps[1] as NormalizedManagedStep),
+				completedStepKeys: ['plan:0'],
+				notStartedStepKeys: ['plan:1'],
+				unverified: [{ stepKey: 'plan:0', reason: 'record-without-digest' }],
+			});
+			expect(executePgAdmittedOperation).not.toHaveBeenCalled();
+		});
 
 		it('AC3/readopted: skips the creation on its checks and names it (#1998)', async () => {
 			const { client, pool } = lendingPool();

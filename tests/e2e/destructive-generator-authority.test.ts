@@ -65,11 +65,11 @@ import {
 	vi,
 } from 'vitest';
 import {
+	applyCommand,
 	runApply,
 	runNoArgumentApply,
 } from '../../packages/cli/src/commands/apply.js';
 import type { GeneratorDurablePlan } from '../../packages/cli/src/commands/generator-plan.js';
-import { planCommand } from '../../packages/cli/src/commands/plan.js';
 import { runReconcile } from '../../packages/cli/src/commands/reconcile.js';
 import { spawnCheckpointChild } from './harness/index.js';
 import {
@@ -2816,6 +2816,15 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				`const model = new ModelIRImpl(named([tags]), new Map(), named(${enums}), undefined, undefined);`,
 				'export default { ...schema({}), model };',
 			].join('\n');
+		// A table whose partition configuration the second declaration changes.
+		const irModule = (fields: string) =>
+			[
+				"import { ModelIRImpl, schema } from '@dbsp/core';",
+				'const named = (items) => new Map(items.map((item) => [item.name, item]));',
+				`const parts = { name: 'parts', columns: [{ name: 'id', type: 'integer', nullable: false }], foreignKeys: [], indexes: [], ...${fields} };`,
+				'const model = new ModelIRImpl(named([parts]), new Map(), new Map(), undefined, undefined);',
+				'export default { ...schema({}), model };',
+			].join('\n');
 		const parentsAndKids = (kids: string) =>
 			`schema({ parents: { id: { type: 'integer', primaryKey: true } }${kids} })`;
 		// Each creation kind and conditional rendering of AC6: the declarations A
@@ -2852,6 +2861,18 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				table(`a: { type: 'integer', primaryKey: true }, b: 'integer'`),
 			],
 			[
+				'AC6/replacement-create',
+				irModule('{}'),
+				irModule(
+					`{ partition: { strategy: 'RANGE', columns: ['id'] }, replace: true }`,
+				),
+			],
+			[
+				'AC6/mixed',
+				`schema({ ${dept} })`,
+				`schema({ departments: { a: { type: 'integer', primaryKey: true }, b: { type: 'integer', primaryKey: true } }, staff: { id: { type: 'integer', primaryKey: true }, a: { type: 'integer', nullable: true }, b: { type: 'integer', nullable: true }, z: 'text' }, extra: { id: { type: 'integer', primaryKey: true } } }, { staff: { foreignKeys: [ref('departments', { columns: ['a', 'b'], references: ['a', 'b'], name: 'staff_dept' })] } }, {}, { extensions: [{ name: 'hstore', schema: '$S' }] })`,
+			],
+			[
 				'AC6/column-unique-addition',
 				table(`id: { type: 'integer', primaryKey: true }, b: 'text'`),
 				table(
@@ -2867,7 +2888,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			const otherUrl = new URL(process.env.DATABASE_URL!);
 			otherUrl.pathname = `/${otherDatabase}`;
 			const other = new pg.Pool({ connectionString: otherUrl.href, max: 2 });
-			const digests: Record<string, (readonly [string, string])[][]> = {};
+			const digests: Record<string, (readonly [string, unknown])[][]> = {};
 			try {
 				for (const [target, url] of [
 					[pool, process.env.DATABASE_URL!],
@@ -2911,14 +2932,14 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 						expect((await plan(base, true)).outcome).toBe('completed');
 						const planA = await plan(declarationA, false);
 						const steps = await target.query(
-							`SELECT step->'address'->>'name' AS name, step->'creationDigest'->>'digest' AS digest FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE p.run_id = $1 AND step ? 'creationDigest' ORDER BY (step->>'order')::int`,
+							`SELECT step->'address'->>'name' AS name, step->'creationDigest' AS digest FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step WHERE p.run_id = $1 AND step ? 'creationDigest' ORDER BY (step->>'order')::int`,
 							[planA.runId],
 						);
 						digests[name] = [
 							...(digests[name] ?? []),
 							steps.rows.map((row) => [row.name, row.digest] as const),
 						];
-						if (name === 'AC1/extension-schema')
+						if (name === 'AC1/extension-schema' || name === 'AC6/mixed')
 							await target.query('DROP EXTENSION IF EXISTS hstore');
 					}
 				}
@@ -2933,13 +2954,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'employees_code_kind',
-							'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+							{
+								format: 1,
+								digest:
+									'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+							},
 						],
 					],
 					[
 						[
 							'employees_code_kind',
-							'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+							{
+								format: 1,
+								digest:
+									'1c9968ee3a67be56384092b887a6bf002b63951d99d48abe0e974f8ab0de675d',
+							},
 						],
 					],
 				],
@@ -2947,13 +2976,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'employees_code_kind',
-							'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+							{
+								format: 1,
+								digest:
+									'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+							},
 						],
 					],
 					[
 						[
 							'employees_code_kind',
-							'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+							{
+								format: 1,
+								digest:
+									'95e562baf0dce267b2000fe86b931de312aeda7700da010f0c38c36e14186e60',
+							},
 						],
 					],
 				],
@@ -2961,13 +2998,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'employees_code_kind',
-							'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+							{
+								format: 1,
+								digest:
+									'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+							},
 						],
 					],
 					[
 						[
 							'employees_code_kind',
-							'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+							{
+								format: 1,
+								digest:
+									'ceaaa30dac29f4a9530e040c69228f50efe51d6a6282969a605748613064c79f',
+							},
 						],
 					],
 				],
@@ -2975,13 +3020,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'staff_dept',
-							'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+							{
+								format: 1,
+								digest:
+									'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+							},
 						],
 					],
 					[
 						[
 							'staff_dept',
-							'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+							{
+								format: 1,
+								digest:
+									'66b46b9221d7672b2aaa5cae564ad342e1117876d75e10fc342be24bff2780c0',
+							},
 						],
 					],
 				],
@@ -2989,13 +3042,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'staff_dept',
-							'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+							{
+								format: 1,
+								digest:
+									'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+							},
 						],
 					],
 					[
 						[
 							'staff_dept',
-							'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+							{
+								format: 1,
+								digest:
+									'681b767f7f40be2791b077fe9c6030a7248de9fb511a7080bf5af2e7e8db81dc',
+							},
 						],
 					],
 				],
@@ -3003,13 +3064,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'staff_dept',
-							'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+							{
+								format: 1,
+								digest:
+									'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+							},
 						],
 					],
 					[
 						[
 							'staff_dept',
-							'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+							{
+								format: 1,
+								digest:
+									'8f13641274b75ccde76e0274bd168ec9428b775578f92cafd1702962b5521cab',
+							},
 						],
 					],
 				],
@@ -3017,13 +3086,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							't',
-							'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+							{
+								format: 1,
+								digest:
+									'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+							},
 						],
 					],
 					[
 						[
 							't',
-							'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+							{
+								format: 1,
+								digest:
+									'52a3b4704a285d4b02db324982e1550b16a11747718a8bd89814212e7d78fdeb',
+							},
 						],
 					],
 				],
@@ -3031,13 +3108,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							't',
-							'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+							{
+								format: 1,
+								digest:
+									'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+							},
 						],
 					],
 					[
 						[
 							't',
-							'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+							{
+								format: 1,
+								digest:
+									'99b02ef1ae786c4f1a2cd4a8bf2b732444f590a81ff38991df6c0073d9b6838a',
+							},
 						],
 					],
 				],
@@ -3045,13 +3130,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'x',
-							'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+							{
+								format: 1,
+								digest:
+									'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+							},
 						],
 					],
 					[
 						[
 							'x',
-							'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+							{
+								format: 1,
+								digest:
+									'a344fd561b1ffd94033f8b432f2c32d651cd7839c5804f1c7dd869eab9ae33f4',
+							},
 						],
 					],
 				],
@@ -3059,13 +3152,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							's',
-							'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+							{
+								format: 1,
+								digest:
+									'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+							},
 						],
 					],
 					[
 						[
 							's',
-							'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+							{
+								format: 1,
+								digest:
+									'c74012f7288ce4e3e8a89d4ab58ca235e4df0b416d778e881e72515abc67663f',
+							},
 						],
 					],
 				],
@@ -3073,13 +3174,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'hstore',
-							'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+							{
+								format: 1,
+								digest:
+									'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+							},
 						],
 					],
 					[
 						[
 							'hstore',
-							'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+							{
+								format: 1,
+								digest:
+									'f7c96e010ce32ed00d40fbd8ec7e868f2440b351134f1bb16b112cb2b374a6ba',
+							},
 						],
 					],
 				],
@@ -3087,13 +3196,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'mood',
-							'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+							{
+								format: 1,
+								digest:
+									'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+							},
 						],
 					],
 					[
 						[
 							'mood',
-							'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+							{
+								format: 1,
+								digest:
+									'7586383063eeb0f68ec96337dc29416141d7a6369fa5961ab01dfc72ee8cca40',
+							},
 						],
 					],
 				],
@@ -3101,21 +3218,37 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'kids',
-							'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+							{
+								format: 1,
+								digest:
+									'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+							},
 						],
 						[
 							'fk_kids_parentId',
-							'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+							{
+								format: 1,
+								digest:
+									'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+							},
 						],
 					],
 					[
 						[
 							'kids',
-							'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+							{
+								format: 1,
+								digest:
+									'bf6ab261392346a1b73efc00a983f3de9f02d9d6e9428c99e57f4434ea275fef',
+							},
 						],
 						[
 							'fk_kids_parentId',
-							'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+							{
+								format: 1,
+								digest:
+									'd52ea15f1c2ff1e231db57b3f269c025dbb6f89a35482116d5f14b023f5b134d',
+							},
 						],
 					],
 				],
@@ -3123,13 +3256,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'employees_code',
-							'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+							{
+								format: 1,
+								digest:
+									'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+							},
 						],
 					],
 					[
 						[
 							'employees_code',
-							'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+							{
+								format: 1,
+								digest:
+									'8fef6df4aab9be0d13b79bdd0d6459f693203bce9873c02a8807fef85405f0e9',
+							},
 						],
 					],
 				],
@@ -3137,13 +3278,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'employees_id_positive',
-							'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+							{
+								format: 1,
+								digest:
+									'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+							},
 						],
 					],
 					[
 						[
 							'employees_id_positive',
-							'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+							{
+								format: 1,
+								digest:
+									'73814d61f2092b6832c8008c8162fd4bc797321a658b7221529d63da8f5c635f',
+							},
 						],
 					],
 				],
@@ -3151,13 +3300,113 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							'pk_t',
-							'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+							{
+								format: 1,
+								digest:
+									'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+							},
 						],
 					],
 					[
 						[
 							'pk_t',
-							'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+							{
+								format: 1,
+								digest:
+									'52aff34663193aa793bcca78aefe44b8ed5441178f50b4752fc0079c3e6d97bf',
+							},
+						],
+					],
+				],
+				'AC6/replacement-create': [
+					[
+						[
+							'parts',
+							{
+								format: 1,
+								digest:
+									'8b139f3c2a3a260b9e1dc713bb5feb331ab034293dc74a39ed8d8a7051622791',
+							},
+						],
+					],
+					[
+						[
+							'parts',
+							{
+								format: 1,
+								digest:
+									'8b139f3c2a3a260b9e1dc713bb5feb331ab034293dc74a39ed8d8a7051622791',
+							},
+						],
+					],
+				],
+				'AC6/mixed': [
+					[
+						[
+							'hstore',
+							{
+								format: 1,
+								digest:
+									'729ff5fa48281691b884aa0e774b5e552f929ebe6c5c6c4475f2bcc8359e233e',
+							},
+						],
+						[
+							'extra',
+							{
+								format: 1,
+								digest:
+									'8b60b1dda9abec48933bc8d376d05b2615f3ddae3a0b6a113d5b575d17e36282',
+							},
+						],
+						[
+							'z',
+							{
+								format: 1,
+								digest:
+									'81be0efecb26fe3c971099b83cf69134c060716cfe688c4fd2dae7399df3c7a0',
+							},
+						],
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'1ae01d42a19ee6898384eaecdbf53235d65521465feca1107632419f20c0f262',
+							},
+						],
+					],
+					[
+						[
+							'hstore',
+							{
+								format: 1,
+								digest:
+									'729ff5fa48281691b884aa0e774b5e552f929ebe6c5c6c4475f2bcc8359e233e',
+							},
+						],
+						[
+							'extra',
+							{
+								format: 1,
+								digest:
+									'8b60b1dda9abec48933bc8d376d05b2615f3ddae3a0b6a113d5b575d17e36282',
+							},
+						],
+						[
+							'z',
+							{
+								format: 1,
+								digest:
+									'81be0efecb26fe3c971099b83cf69134c060716cfe688c4fd2dae7399df3c7a0',
+							},
+						],
+						[
+							'staff_dept',
+							{
+								format: 1,
+								digest:
+									'1ae01d42a19ee6898384eaecdbf53235d65521465feca1107632419f20c0f262',
+							},
 						],
 					],
 				],
@@ -3165,13 +3414,21 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 					[
 						[
 							't_b_key',
-							'b24e7aaf1384ed193b11a8298ba27eb227cdbeac3a872de3dc5e06931304bbc2',
+							{
+								format: 1,
+								digest:
+									'cef5a7fbc6adbd7af1d93038cd12df4dd30fc2e7f41a253639582b2050c871d6',
+							},
 						],
 					],
 					[
 						[
 							't_b_key',
-							'b24e7aaf1384ed193b11a8298ba27eb227cdbeac3a872de3dc5e06931304bbc2',
+							{
+								format: 1,
+								digest:
+									'cef5a7fbc6adbd7af1d93038cd12df4dd30fc2e7f41a253639582b2050c871d6',
+							},
 						],
 					],
 				],
@@ -3455,7 +3712,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			expect(again.plan.plan?.steps ?? []).toEqual([]);
 			expect(again.plan.sql ?? '').toBe('');
 
-			// dbsp plan stores nothing and renders no SQL for it either.
+			// The command says the same: nothing to do, nothing stored, no SQL.
 			const path = `${process.cwd()}/.unit1998-${randomUUID()}.mjs`;
 			schemaFiles.push(path);
 			await writeFile(
@@ -3467,11 +3724,13 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				.mockImplementation(() => undefined);
 			const previousExitCode = process.exitCode;
 			try {
-				await planCommand.parseAsync(
+				process.exitCode = undefined;
+				await applyCommand.parseAsync(
 					[
-						path,
 						'--db',
 						process.env.DATABASE_URL!,
+						'--schema-file',
+						path,
 						'--schema',
 						schema,
 						'--format',
@@ -3482,12 +3741,20 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				expect(output).toHaveBeenCalledTimes(1);
 				const document = JSON.parse(String(output.mock.calls[0]?.[0]));
 				expect(document).toMatchObject({
-					persisted: false,
-					runId: null,
-					planDigest: null,
+					outcome: 'not-executable',
+					exitCode: 0,
+					plan: {
+						compareKind: 'no-drift',
+						proveKind: 'no-drift',
+						persisted: false,
+						runId: null,
+						planDigest: null,
+					},
 				});
-				expect(document.plan?.steps ?? []).toEqual([]);
-				expect(document.sql).toBeUndefined();
+				expect(document).not.toHaveProperty('runId');
+				expect(document.plan.plan?.steps ?? []).toEqual([]);
+				expect(document.plan.sql).toBeUndefined();
+				expect(process.exitCode).toBe(0);
 			} finally {
 				output.mockRestore();
 				process.exitCode = previousExitCode;

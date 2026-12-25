@@ -341,6 +341,7 @@ describe('validated managed-step manifests', () => {
 		for (const malformed of [
 			{ format: 0, digest: 'a'.repeat(64) },
 			{ format: 1.5, digest: 'a'.repeat(64) },
+			{ format: '1', digest: 'a'.repeat(64) },
 			{ format: 1, digest: 'A'.repeat(64) },
 			{ format: 1, digest: 'a'.repeat(63) },
 			{ format: 1, digest: 'a'.repeat(65) },
