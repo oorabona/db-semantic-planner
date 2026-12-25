@@ -1,10 +1,12 @@
 /**
  * The driver turns the text of some PostgreSQL values into JavaScript objects.
  * These are right for JSON and for assertions, but not always for printing: a
- * `Date` holds an instant and not a day, and has no infinite value.
+ * `Date` holds an instant and not a day, and has no infinite value. A number of
+ * JavaScript cannot hold every number of a JSON value or of a `numeric[]`.
  */
 
 import type { ExecutionResult } from './db-connection.js';
+import { exactValue, isDateArray } from './exact-values.js';
 
 /** Whether JavaScript cannot print the value as PostgreSQL holds it. */
 function isUnprintable(value: unknown): boolean {
@@ -45,14 +47,15 @@ export function printedTable({
 	columns: names,
 	texts,
 	repeated,
+	types = [],
 }: Pick<
 	ExecutionResult,
-	'rows' | 'columns' | 'texts' | 'repeated'
+	'rows' | 'columns' | 'texts' | 'repeated' | 'types'
 >): PrintedTable {
 	if (repeated)
 		return {
 			columns: names,
-			rows: printedRows(repeated.rows, repeated.texts),
+			rows: printedRows(repeated.rows, repeated.texts, types),
 			texts: repeated.texts,
 			repeated: true,
 		};
@@ -66,18 +69,27 @@ export function printedTable({
 	const cells = texts.map((row) => columns.map((name) => row[name] ?? null));
 	return {
 		columns,
-		rows: printedRows(values, cells),
+		rows: printedRows(values, cells, types),
 		texts: cells,
 		repeated: false,
 	};
 }
 
 function printedRows(
-	rows: unknown[][],
+	driverRows: unknown[][],
 	texts: (string | null)[][],
+	types: readonly number[],
 ): unknown[][] {
+	const rows = driverRows.map((row, i) =>
+		row.map((value, column) =>
+			exactValue(types[column], texts[i]?.[column] ?? null, value),
+		),
+	);
 	// The arrays of a column all have the same form, the empty ones too.
-	const textArrays = new Set<number>();
+	// The driver reads as null a date in a style that it does not know.
+	const textArrays = new Set(
+		[...types.keys()].filter((column) => isDateArray(types[column])),
+	);
 	for (const row of rows) {
 		for (const [column, value] of row.entries()) {
 			if (
@@ -92,7 +104,6 @@ function printedRows(
 	return rows.map((row, i) =>
 		row.map((value, column) => {
 			const text = texts[i]?.[column] ?? null;
-			// The driver reads as null a date in a style that it does not know.
 			const unread = value === null && text !== null && text !== 'null';
 			const usesText = Array.isArray(value)
 				? textArrays.has(column)

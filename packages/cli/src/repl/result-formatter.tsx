@@ -58,12 +58,13 @@ export function ExecutionResultDisplay({
 	}
 
 	const { rowCount, executionTimeMs } = result;
-	const { repeated, texts } = result;
+	const { repeated, texts, types } = result;
 	const shown = <T,>(rows: T[]) => rows.slice(0, MAX_DISPLAYED_ROWS);
 	const { columns, rows } = printedTable({
 		columns: result.columns,
 		rows: shown(result.rows),
 		...(texts && { texts: shown(texts) }),
+		...(types && { types }),
 		...(repeated && {
 			repeated: { rows: shown(repeated.rows), texts: shown(repeated.texts) },
 		}),

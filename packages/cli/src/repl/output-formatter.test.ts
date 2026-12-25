@@ -98,7 +98,7 @@ describe('formatOutput', () => {
 			{ a: JSON.parse('{"n":9007199254740993}'), a_n: 1, list: [1, 2] },
 		];
 		const texts = [{ a: '{"n": 9007199254740993}', a_n: '1', list: '{1,2}' }];
-		expect(formatOutput(rows, ['a', 'a_n', 'list'], 'csv', texts)).toBe(
+		expect(formatOutput(rows, ['a', 'a_n', 'list'], 'csv', { texts })).toBe(
 			'a,a_n,list\n"{""n"": 9007199254740993}",1,"[1,2]"',
 		);
 	});
@@ -106,12 +106,9 @@ describe('formatOutput', () => {
 	it('writes an object kept whole on one line', () => {
 		const texts = [{ a: '{\n  "n": "x\\ny"\r\n}', a_n: '1' }];
 		expect(
-			formatOutput(
-				[{ a: { n: 'x\ny' }, a_n: 1 }],
-				['a', 'a_n'],
-				'table',
+			formatOutput([{ a: { n: 'x\ny' }, a_n: 1 }], ['a', 'a_n'], 'table', {
 				texts,
-			),
+			}),
 		).toBe(
 			[
 				'a               | a_n',
@@ -137,7 +134,7 @@ describe('formatOutput', () => {
 			{ days: null, ids: null },
 		];
 		expect(
-			formatOutput(rows, ['days', 'ids'], 'csv', texts).split('\n'),
+			formatOutput(rows, ['days', 'ids'], 'csv', { texts }).split('\n'),
 		).toEqual([
 			'days,ids',
 			'{},[]',
@@ -155,12 +152,22 @@ describe('formatOutput', () => {
 		'reports a JSON %s nested 2500 times',
 		(_name, open, close, header, cell) => {
 			const text = `${open.repeat(2500)}1${close.repeat(2500)}`;
-			const report = formatOutput([{ v: JSON.parse(text) }], ['v'], 'csv', [
-				{ v: text },
-			]);
+			const report = formatOutput([{ v: JSON.parse(text) }], ['v'], 'csv', {
+				texts: [{ v: text }],
+			});
 			expect(report).toBe(`${header}\n${cell}`);
 		},
 	);
+
+	it('writes the rows of a JSON value nested too deep to keep its numbers', () => {
+		const text = `${'['.repeat(20_000)}1${']'.repeat(20_000)}`;
+		expect(
+			formatOutput([{ v: JSON.parse(text) }], ['v'], 'csv', {
+				texts: [{ v: text }],
+				types: [114],
+			}),
+		).toBe(`v\n${text}`);
+	});
 
 	it('quotes a carriage return in CSV', () => {
 		expect(formatOutput([{ 'a\rb': 'one\rtwo' }], ['a\rb'], 'csv')).toBe(

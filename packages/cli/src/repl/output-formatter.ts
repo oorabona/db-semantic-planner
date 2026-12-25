@@ -9,31 +9,43 @@
 
 import { escapeCsvField } from './csv.js';
 import type { ExecutionResult } from './db-connection.js';
+import { exactValue, holdsNumbers, isRawJSON } from './exact-values.js';
 import { type PrintedTable, printedTable } from './printed-rows.js';
 
 export type OutputMode = 'json' | 'table' | 'csv';
 
 /**
  * Format rows according to the specified output mode.
- * `texts` holds the text that PostgreSQL sent for each value of `rows`.
- * `repeated` holds the values by position when columns have the same name. JSON
- * does not use it, because an object has one value for each name.
+ * `sent` holds what PostgreSQL sent for these rows. JSON does not use its
+ * `repeated`, because an object has one value for each name.
  */
 export function formatOutput(
 	rows: Record<string, unknown>[],
 	columns: string[],
 	mode: OutputMode,
-	texts?: ExecutionResult['texts'],
-	repeated?: ExecutionResult['repeated'],
+	sent: Pick<ExecutionResult, 'texts' | 'repeated' | 'types'> = {},
 ): string {
-	if (mode === 'json') return formatAsJson(rows);
-	const table = printedTable({
-		rows,
-		columns,
-		...(texts && { texts }),
-		...(repeated && { repeated }),
-	});
+	if (mode === 'json') return formatAsJson(exactRows(rows, columns, sent));
+	const table = printedTable({ ...sent, rows, columns });
 	return mode === 'table' ? formatAsTable(table) : formatAsCsv(table);
+}
+
+/** The rows with the numbers inside their values as PostgreSQL wrote them. */
+function exactRows(
+	rows: Record<string, unknown>[],
+	columns: string[],
+	{ texts, types }: Pick<ExecutionResult, 'texts' | 'types'>,
+): Record<string, unknown>[] {
+	const typeOf = new Map(columns.map((name, i) => [name, types?.[i]]));
+	if (!texts || ![...typeOf.values()].some(holdsNumbers)) return rows;
+	return rows.map((row, i) =>
+		Object.fromEntries(
+			Object.entries(row).map(([name, value]) => [
+				name,
+				exactValue(typeOf.get(name), texts[i]?.[name] ?? null, value),
+			]),
+		),
+	);
 }
 
 /**
@@ -83,6 +95,16 @@ function formatAsCsv(result: PrintedTable): string {
 		.join('\n');
 }
 
+/** Whether the value has keys of its own. */
+function isNested(value: unknown): value is object {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		!Array.isArray(value) &&
+		!isRawJSON(value)
+	);
+}
+
 /**
  * Flatten the value of a column into named cells.
  * Uses underscore convention: { a: { b: 1 } } → { "a_b": 1 }
@@ -93,7 +115,7 @@ function flattenValue(
 	cells: [string, unknown][] = [],
 ): [string, unknown][] {
 	const before = cells.length;
-	if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+	if (isNested(value)) {
 		for (const [key, nested] of Object.entries(value)) {
 			flattenValue(`${name}_${key}`, nested, cells);
 		}
@@ -140,13 +162,11 @@ function flattenTable({ columns, rows, texts, repeated }: PrintedTable): {
 	const printed = flattened.map((row, i) => {
 		const cells = new Map<string, string>();
 		for (const { index, column, value, cells: flat } of row) {
-			const isObject =
-				typeof value === 'object' && value !== null && !Array.isArray(value);
 			// A `json` value keeps its line ends, always outside its strings.
 			const text = () =>
 				texts?.[i]?.[index]?.replace(/[\r\n]\s*/g, ' ') ??
 				JSON.stringify(value);
-			for (const [name, cell] of isObject && whole.has(column)
+			for (const [name, cell] of isNested(value) && whole.has(column)
 				? [[column, text()] as const]
 				: flat) {
 				const key = `${index}:${name}`;
