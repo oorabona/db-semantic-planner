@@ -57,7 +57,7 @@ function bySource(entries: readonly RelationRange[]): Joined {
 /** The ranges that `relation` joins from any range of `table`. */
 function startingAt(
 	joined: Joined,
-	{ relation, table }: Pick<TypedPath, 'relation' | 'table'>,
+	{ relation, table }: TypedPath,
 ): ResolvedRange[] {
 	return [...joined.values()]
 		.filter(({ source }) => source.table === table)
@@ -142,23 +142,6 @@ export class RelationRanges {
 				path,
 				ranges.map(({ alias }) => alias),
 			),
-		);
-	}
-
-	/** The ranges that an include or a `.join()` follows the relation to, from any range of `table`. */
-	followed(relation: string, table: string): readonly ResolvedRange[] {
-		return [this.included, this.joined].flatMap((joined) =>
-			startingAt(joined, { relation, table }),
-		);
-	}
-
-	/** Whether the text `relation.column` reads the relation that a query follows from `table`. */
-	readsByName(relation: string, table: string): boolean {
-		return (
-			this.byPath.has(relation) ||
-			this.joinedByPath.has(relation) ||
-			// Below the root, the text names the table that has the name of the relation.
-			this.followed(relation, table).some((range) => range.table === relation)
 		);
 	}
 

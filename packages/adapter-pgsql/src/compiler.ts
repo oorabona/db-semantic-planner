@@ -3333,6 +3333,7 @@ export class PlanCompiler {
 	 */
 	private compileFieldRef(field: string, table: string | undefined): Node {
 		const ctx = this.handlerCtx();
+		if (field.includes('.')) ctx.statementRanges?.refuseSourceName(field);
 		return table === undefined || field.includes('.')
 			? expressionNamedColumnRef(field, ctx)
 			: expressionQualifiedColumnRef(field, table, ctx);

@@ -93,14 +93,16 @@ export class StatementRanges {
 
 	/** The names a refusal lists: each one reads its range. */
 	get names(): readonly string[] {
+		return this.ranges.flatMap((range) => this.namesOf(range));
+	}
+
+	private namesOf(range: StatementRange): readonly string[] {
 		const { includes, paths } = this.index;
-		return this.ranges.flatMap((range) => {
-			const path = range.included && range.path;
-			// Several includes join a relation that has the name of its alias.
-			if (!path || (includes.get(aliasOf(range))?.length ?? 0) < 2)
-				return [shownName(range)];
-			return paths.get(path)!.length === 1 ? [path] : [];
-		});
+		const path = range.included && range.path;
+		// Several includes join a relation that has the name of its alias.
+		if (!path || (includes.get(aliasOf(range))?.length ?? 0) < 2)
+			return [shownName(range)];
+		return paths.get(path)!.length === 1 ? [path] : [];
 	}
 
 	/**
@@ -137,6 +139,33 @@ export class StatementRanges {
 			this.include(qualifier) ??
 			this.only(qualifier, [], this.readers(qualifier)) ??
 			this.branch(qualifier)
+		);
+	}
+
+	/**
+	 * Refuse in ORDER BY, GROUP BY and DISTINCT ON a qualifier that is only the
+	 * table or the CTE that one range reads under another alias. A typed ref
+	 * through a relation arrives there as text: this name may be its relation.
+	 */
+	refuseSourceName(name: string): void {
+		const { qualifier } = this.split(name);
+		if (
+			qualifier === undefined ||
+			this.index.written.has(qualifier) ||
+			this.atPath(qualifier) ||
+			this.include(qualifier)
+		)
+			return;
+		const [range, other] = this.readers(qualifier);
+		if (!range || other) return;
+		const refusal = invisibleQualifierMessage('Qualifier', qualifier);
+		const source =
+			range.binding.logicalTable === undefined ? 'the CTE' : 'the table';
+		const [alias] = this.namesOf(range);
+		throw new Error(
+			alias === undefined
+				? refusal
+				: `${refusal} The query reads ${source} '${qualifier}' as '${alias}'.`,
 		);
 	}
 

@@ -114,12 +114,8 @@ import {
 	CALLBACK_SCOPE,
 	COLUMN_META,
 	RAW_SUBQUERY_WHERE,
-	RELATION_FROM_TABLE,
-	RELATION_PATH,
 	SELECT_BUILDER_BRAND,
 	TABLE_META,
-	TYPED_RELATION_REFS,
-	type TypedRelationRef,
 } from './symbols.js';
 import { type ColumnRef, isAliasedColumn, isColumnRef } from './table-ref.js';
 import {
@@ -181,7 +177,6 @@ export class QueryBuilderImpl<TResult = unknown>
 	private havingIntents: WhereIntent[] = [];
 	private isDistinctQuery = false;
 	private distinctOnColumns: string[] = [];
-	private typedRelationRefs: TypedRelationRef[] = [];
 	private skipDefaultFilters = false;
 	private lockIntent: import('@dbsp/types').LockIntent | undefined = undefined;
 	/** @internal — read by pagination-impl */
@@ -457,7 +452,6 @@ export class QueryBuilderImpl<TResult = unknown>
 				coerceColumnName(f, 'groupBy', 'GROUP BY', this.from),
 			),
 		);
-		builder.typedRelationRefs.push(...typedRelationRefs('groupBy', fields));
 		return builder;
 	}
 
@@ -495,12 +489,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		builder.distinctOnColumns = columns.map((c) =>
 			coerceColumnName(c, 'distinctOn', 'DISTINCT ON'),
 		);
-		builder.typedRelationRefs = [
-			...builder.typedRelationRefs.filter(
-				({ position }) => position !== 'distinctOn',
-			),
-			...typedRelationRefs('distinctOn', columns),
-		];
 		return builder;
 	}
 
@@ -600,12 +588,9 @@ export class QueryBuilderImpl<TResult = unknown>
 						'orderBy',
 						'an orderBy list element must be { column, direction?, nulls? }; use orderBy(x) for a single column',
 					);
-				const { column, direction: way, nulls } = spec as OrderBySpec;
+				const item = spec as OrderBySpec;
 				builder.orderByIntents.push(
-					orderingOf(column, way ?? 'asc', nulls, true),
-				);
-				builder.typedRelationRefs.push(
-					...typedRelationRefs('orderBy', [column]),
+					orderingOf(item.column, item.direction ?? 'asc', item.nulls, true),
 				);
 			}
 			return builder;
@@ -629,9 +614,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		// A single leaf (ADR 0011, reference position)
 		builder.orderByIntents.push(
 			orderingOf(fieldOrRecordOrSpecs, direction ?? 'asc', options?.nulls),
-		);
-		builder.typedRelationRefs.push(
-			...typedRelationRefs('orderBy', [fieldOrRecordOrSpecs]),
 		);
 		return builder;
 	}
@@ -1476,17 +1458,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		if (this.joinIntents.length > 0) {
 			intent.joins = [...this.joinIntents];
 		}
-		// A hook may remove the join.
-		const mayChange = (this.ctx.hookStore?.beforeQuery.length ?? 0) > 0;
-		const toCheck = this.typedRelationRefs.filter(
-			(ref) =>
-				mayChange ||
-				!this.joinIntents.some(
-					(join) => 'relation' in join && join.relation === ref.relation,
-				),
-		);
-		if (toCheck.length > 0)
-			Object.assign(intent, { [TYPED_RELATION_REFS]: toCheck });
 
 		return intent as QueryIntent;
 	}
@@ -1808,7 +1779,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		builder.selectIntent = this.selectIntent;
 		builder.isDistinctQuery = this.isDistinctQuery;
 		builder.distinctOnColumns = [...this.distinctOnColumns];
-		builder.typedRelationRefs = [...this.typedRelationRefs];
 		builder.skipDefaultFilters = this.skipDefaultFilters;
 		builder.limitValue = this.limitValue;
 		builder.offsetValue = this.offsetValue;
@@ -2002,32 +1972,6 @@ function isPlainOptions(value: unknown): value is object {
 		return false;
 	const proto = Object.getPrototypeOf(value);
 	return proto === Object.prototype || proto === null;
-}
-
-/**
- * The leaves of a position that are columns of one relation. A longer path is
- * not recorded, so it is not checked.
- */
-function typedRelationRefs(
-	position: TypedRelationRef['position'],
-	leaves: readonly unknown[],
-): TypedRelationRef[] {
-	return leaves.flatMap((leaf) => {
-		if (!isColumnRef(leaf)) return [];
-		const {
-			[RELATION_PATH]: path,
-			[RELATION_FROM_TABLE]: table,
-			[COLUMN_META]: column,
-		} = leaf as {
-			readonly [RELATION_PATH]?: readonly string[];
-			readonly [RELATION_FROM_TABLE]?: string;
-			readonly [COLUMN_META]: string;
-		};
-		const relation = path?.[0];
-		if (path?.length !== 1 || relation === undefined || table === undefined)
-			return [];
-		return [{ position, field: `${relation}.${column}`, relation, table }];
-	});
 }
 
 /**

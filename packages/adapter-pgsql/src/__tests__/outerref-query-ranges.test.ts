@@ -1908,6 +1908,23 @@ describe('one reference in twenty-five positions of a SELECT', () => {
 					"condition 'e.category.title': 'category' is not a relation of table 'eligible'. Table 'eligible' has no relation.",
 			},
 		),
+		// A typed ref of a relation is written there as `relation.column` (#1939).
+		...known(
+			"a CTE's own name",
+			['ORDER BY field', 'GROUP BY', 'DISTINCT ON'],
+			{
+				refused:
+					"Qualifier 'walk' is not visible in this query. The query reads the CTE 'walk' as 'w'.",
+			},
+		),
+		...known(
+			"a table's own name under an alias",
+			['ORDER BY field', 'GROUP BY', 'DISTINCT ON'],
+			{
+				refused:
+					"Qualifier 'accounts' is not visible in this query. The query reads the table 'accounts' as 'a'.",
+			},
+		),
 	]);
 
 	const matches = (

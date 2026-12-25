@@ -11,7 +11,6 @@ import {
 	any,
 	array,
 	cast,
-	createHookManager,
 	createOrm,
 	eq,
 	exists,
@@ -41,12 +40,7 @@ import {
 	observeCompileCache,
 	supportsExecution,
 } from '@dbsp/core/internal';
-import {
-	brandValue,
-	EXPRESSION_BRAND,
-	type QueryIntent,
-	type WhereIntent,
-} from '@dbsp/types';
+import { brandValue, EXPRESSION_BRAND, type WhereIntent } from '@dbsp/types';
 import {
 	projectionlessCompiledQuery,
 	rebuildCompiledQuery,
@@ -181,149 +175,6 @@ function hitCounters() {
 		expect(stats.templates - before.templates).toBe(0);
 	};
 }
-
-describe('a typed ref beside the same name as text (#1939)', () => {
-	const db = schema({
-		author: { id: { type: 'integer', primaryKey: true }, name: 'text' },
-		posts: {
-			id: { type: 'integer', primaryKey: true },
-			authorId: ref('author', { as: 'author' }),
-			editorId: ref('author', { as: 'editor' }),
-		},
-	} as const);
-	const refusal =
-		"Invalid orderBy: path 'author.name' starts at table 'posts', from which this query joins no 'author'. Add .join('author') to read it.";
-
-	it('is refused after the text was cached', async () => {
-		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']) as never);
-		const orm = createOrm({
-			schema: db,
-			adapter: new PgAdapter(pool, { model: db.model }),
-		});
-		const posts = () => orm.select('posts').columns(['id']).join('editor');
-		await posts().orderBy('author.name').all();
-		await posts().orderBy('author.name').all();
-		const check = hitCounters();
-		await posts().orderBy('author.name').all();
-		check();
-		await expect(
-			posts().orderBy(orm.tables.posts.author.name).all(),
-		).rejects.toThrow(refusal);
-		expect(pool.query).toHaveBeenCalledTimes(3);
-	});
-
-	it('is still cached when a join follows its relation', async () => {
-		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']) as never);
-		const orm = createOrm({
-			schema: db,
-			adapter: new PgAdapter(pool, { model: db.model }),
-		});
-		const read = () =>
-			orm
-				.select('posts')
-				.columns(['id'])
-				.join('author', { as: 'writer' })
-				.orderBy(orm.tables.posts.author.name)
-				.all();
-		await read();
-		await read();
-		const check = hitCounters();
-		await read();
-		check();
-	});
-
-	const from =
-		'FROM posts JOIN author AS editor ON posts."editorId" = editor.id';
-
-	const hooked = (change: (intent: QueryIntent) => QueryIntent) => {
-		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']) as never);
-		const orm = createOrm({
-			schema: db,
-			adapter: new PgAdapter(pool, { model: db.model }),
-			hooks: createHookManager().beforeQuery((context) => ({
-				...context,
-				intent: change(context.intent),
-			})),
-		});
-		return {
-			pool,
-			name: orm.tables.posts.author.name,
-			posts: orm.select('posts').columns(['id']).join('editor'),
-		};
-	};
-
-	it.each<[string, (intent: QueryIntent) => QueryIntent]>([
-		['spreads the intent', (intent) => ({ ...intent, limit: 5 })],
-		['clones the intent', (intent) => structuredClone(intent)],
-		[
-			'builds the intent anew',
-			({ type, from, select, joins, orderBy }) =>
-				({ type, from, select, joins, orderBy, limit: 1 }) as QueryIntent,
-		],
-		[
-			'removes the join of the relation',
-			(intent) => ({
-				...intent,
-				joins: intent.joins!.filter(
-					(join) => !('relation' in join && join.relation === 'author'),
-				),
-			}),
-		],
-	])('is refused when a hook %s', async (label, change) => {
-		const { pool, posts, name } = hooked(change);
-		const query = label.startsWith('removes')
-			? posts.join('author', { as: 'writer' })
-			: posts;
-		await expect(query.orderBy(name).all()).rejects.toThrow(refusal);
-		expect(pool.query).not.toHaveBeenCalled();
-	});
-
-	it('is read through the join that a hook adds', async () => {
-		const { pool, posts, name } = hooked((intent) => ({
-			...intent,
-			joins: [
-				...intent.joins!,
-				{ relation: 'author', alias: 'writer', type: 'inner' },
-			],
-		}));
-		await posts.orderBy(name).all();
-		expect(submittedConfig(vi.mocked(pool.query).mock.lastCall?.[0]).text).toBe(
-			`SELECT posts.id ${from} JOIN author AS writer ON posts."authorId" = writer.id ORDER BY writer.name ASC`,
-		);
-	});
-
-	it('is not refused when a hook puts another column in its place', async () => {
-		const sent = async (
-			change: (intent: QueryIntent) => QueryIntent,
-			clause: 'orderBy' | 'groupBy' | 'distinctOn',
-		) => {
-			const { pool, posts, name } = hooked(change);
-			await (clause === 'groupBy'
-				? posts.groupBy([name])
-				: posts[clause](name)
-			).all();
-			return submittedConfig(vi.mocked(pool.query).mock.lastCall?.[0]).text;
-		};
-		expect(
-			await sent(
-				(intent) => ({
-					...intent,
-					orderBy: [{ field: 'id', direction: 'desc' }],
-				}),
-				'orderBy',
-			),
-		).toBe(`SELECT posts.id ${from} ORDER BY posts.id DESC`);
-		expect(
-			await sent((intent) => ({ ...intent, groupBy: ['id'] }), 'groupBy'),
-		).toBe(`SELECT posts.id ${from} GROUP BY posts.id`);
-		expect(
-			await sent((intent) => ({ ...intent, distinctOn: ['id'] }), 'distinctOn'),
-		).toBe(`SELECT DISTINCT ON (id) posts.id ${from}`);
-	});
-});
 
 describe('captured compiled parameters', () => {
 	it('binds two observations of the same getter array at their own positions', async () => {
