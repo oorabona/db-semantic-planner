@@ -31,20 +31,16 @@ describe('formatOutput', () => {
 	});
 
 	it.each([
-		['an infinite number', Infinity, 'Infinity'],
-		['an array', [1, 2], '[1,2]'],
-		['an empty JSON object', {}, '{}'],
-	])('writes %s in one cell', (_name, value, text) => {
+		['an infinite number', Infinity, 'Infinity', '---+---------'],
+		['an array', [1, 2], '[1,2]', '---+------'],
+		['an empty JSON object', {}, '{}', '---+------'],
+	])('writes %s in one cell', (_name, value, text, separator) => {
 		const rows = [{ id: 1, value }];
 		expect(
 			formatOutput(rows, ['id', 'value'], 'table')
 				.split('\n')
 				.map((line) => line.trimEnd()),
-		).toEqual([
-			'id | value',
-			`---+-${'-'.repeat(Math.max(5, text.length))}`,
-			`1  | ${text}`,
-		]);
+		).toEqual(['id | value', separator, `1  | ${text}`]);
 	});
 
 	it.each([
@@ -97,9 +93,60 @@ describe('formatOutput', () => {
 		]);
 	});
 
+	it('writes an object kept whole as PostgreSQL does', () => {
+		const rows = [
+			{ a: JSON.parse('{"n":9007199254740993}'), a_n: 1, list: [1, 2] },
+		];
+		const texts = [{ a: '{"n": 9007199254740993}', a_n: '1', list: '{1,2}' }];
+		expect(formatOutput(rows, ['a', 'a_n', 'list'], 'csv', texts)).toBe(
+			'a,a_n,list\n"{""n"": 9007199254740993}",1,"[1,2]"',
+		);
+	});
+
+	it('writes the arrays of a column in one form', () => {
+		const rows = [
+			{ days: [], ids: [] },
+			{ days: [null], ids: [null] },
+			{ days: [new Date('2026-01-01T23:00:00Z')], ids: [1] },
+			{ days: [[new Date('2026-01-01T23:00:00Z')]], ids: [[1]] },
+			{ days: null, ids: null },
+		];
+		const texts = [
+			{ days: '{}', ids: '{}' },
+			{ days: '{NULL}', ids: '{NULL}' },
+			{ days: '{2026-01-02}', ids: '{1}' },
+			{ days: '{{2026-01-02}}', ids: '{{1}}' },
+			{ days: null, ids: null },
+		];
+		expect(
+			formatOutput(rows, ['days', 'ids'], 'csv', texts).split('\n'),
+		).toEqual([
+			'days,ids',
+			'{},[]',
+			'{NULL},[null]',
+			'{2026-01-02},[1]',
+			'{{2026-01-02}},[[1]]',
+			'null,null',
+		]);
+	});
+
+	it.each([
+		['object', '{"a":', '}', `v${'_a'.repeat(2500)}`, '1'],
+		['array', '[', ']', 'v', `${'['.repeat(2500)}1${']'.repeat(2500)}`],
+	])(
+		'reports a JSON %s nested 2500 times',
+		(_name, open, close, header, cell) => {
+			const text = `${open.repeat(2500)}1${close.repeat(2500)}`;
+			const report = formatOutput([{ v: JSON.parse(text) }], ['v'], 'csv', [
+				{ v: text },
+			]);
+			expect(report).toBe(`${header}\n${cell}`);
+		},
+	);
+
 	it('quotes a carriage return in CSV', () => {
-		expect(formatOutput([{ text: 'one\rtwo' }], ['text'], 'csv')).toBe(
-			'text\n"one\rtwo"',
+		expect(formatOutput([{ 'a\rb': 'one\rtwo' }], ['a\rb'], 'csv')).toBe(
+			'"a\rb"\n"one\rtwo"',
 		);
 	});
 

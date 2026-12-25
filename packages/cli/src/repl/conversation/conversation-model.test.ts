@@ -66,6 +66,7 @@ describe('ConversationManager', () => {
 		expect(event.result.texts?.[99]).toEqual({ id: '100' });
 		// The panel and a batch report read the same result: it stays whole.
 		expect(rows).toHaveLength(101);
+		expect(texts).toHaveLength(101);
 	});
 
 	it('ignores appending to non-existent entry', () => {

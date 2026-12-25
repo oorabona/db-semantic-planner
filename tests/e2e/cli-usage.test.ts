@@ -250,7 +250,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				],
 				['ratio', 'float8', 'Infinity', { ratio: 'Infinity' }],
 				['attributes_tier', 'text', 'gold', { attributes_tier: 'gold' }],
-				['attributes', 'jsonb', '{"tier": 1}', { attributes: '{"tier":1}' }],
+				['attributes', 'jsonb', '{"tier": 1}', { attributes: '{"tier": 1}' }],
 				['note', 'jsonb', '"text"', { note: 'text' }],
 				['nothing', 'jsonb', '{}', { nothing: '{}' }],
 				['unset', 'jsonb', 'null', { unset: 'null' }],
@@ -300,6 +300,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				const header = cells(lines[table]);
 				expect([...header].sort()).toEqual(Object.keys(expected).sort());
 				const shown = cells(lines[table + 2]);
+				expect(shown).toHaveLength(header.length);
 				expect(
 					Object.fromEntries(header.map((name, i) => [name, shown[i]])),
 				).toEqual(expected);
@@ -308,7 +309,7 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					'day,no_end,local,instant,no_start,badge,no_leave,teams,names,days,badges,active,salary,ratio,attributes_tier,attributes,note,nothing,unset,leave_days,leave_hours,desk_x,desk_y',
 				);
 				expect(lines[csv + 1]).toBe(
-					String.raw`2026-01-02,infinity,2026-01-02 00:00:00.123456,2026-01-02 03:04:05.678901+00,-infinity,\x00ff,00:00:00,"[1,2]","[""a"",""b,c""]","{2026-01-02,infinity}","{""\\x00ff""}",true,12345678901234567890.10,Infinity,gold,"{""tier"":1}",text,{},null,1,2,1,2`,
+					String.raw`2026-01-02,infinity,2026-01-02 00:00:00.123456,2026-01-02 03:04:05.678901+00,-infinity,\x00ff,00:00:00,"[1,2]","[""a"",""b,c""]","{2026-01-02,infinity}","{""\\x00ff""}",true,12345678901234567890.10,Infinity,gold,"{""tier"": 1}",text,{},null,1,2,1,2`,
 				);
 			}, 60_000);
 
@@ -320,7 +321,30 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					'Europe/Paris': '2026-01-01T23:00:00.000Z',
 					'America/New_York': '2026-01-02T05:00:00.000Z',
 				}[timeZone];
-				expect(report).toContain(`"day": "${day}",\n    "no_end": null`);
+				expect(report).toContain(
+					`[\n  {\n    "day": "${day}",\n    "no_end": null\n  }\n]`,
+				);
+			}, 60_000);
+
+			it('are the same for a read in a transaction, in another DateStyle, and past the 100th row', async () => {
+				const dates = `!SELECT DATE '2026-01-02' - i AS day, CASE WHEN i = 1 THEN '{}' ELSE ARRAY[DATE '2026-01-02'] END AS days FROM generate_series(0, 101) AS i`;
+				const lines = (
+					await run([
+						'.output csv',
+						'.begin',
+						dates,
+						'.rollback',
+						"!SET DateStyle TO 'SQL, DMY'",
+						"!SELECT DATE '2026-01-02' AS british",
+					])
+				).split('\n');
+				const start = lines.indexOf('day,days');
+				expect(lines.slice(start + 1, start + 3)).toEqual([
+					'2026-01-02,{2026-01-02}',
+					'2026-01-01,{}',
+				]);
+				expect(lines[start + 102]).toBe('2025-09-23,{2026-01-02}');
+				expect(lines[lines.indexOf('british') + 1]).toBe('02/01/2026');
 			}, 60_000);
 		},
 	);

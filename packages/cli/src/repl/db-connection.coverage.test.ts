@@ -99,21 +99,54 @@ describe('createDbConnection', () => {
 
 		it('gives the value of the driver and the text of PostgreSQL', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockResolvedValueOnce({
-				rows: [{ hired: '2026-01-02 03:04:05.678901+00', left: null }],
+			const sent = [
+				['hired', 1184, '2026-01-02 03:04:05.678901+00'],
+				['active', 16, 'f'],
+				['level', 23, '0'],
+				['note', 25, ''],
+				['code', 23, '1'],
+				['code', 25, '001'],
+			] as const;
+			// Like the driver, read each value with the parser that the query gives.
+			mockQuery.mockImplementationOnce(async ({ types }) => ({
+				rows: [
+					{
+						...Object.fromEntries(
+							sent.map(([name, type, text]) => [
+								name,
+								types.getTypeParser(type)(text),
+							]),
+						),
+						left: null,
+					},
+				],
 				fields: [
-					{ name: 'hired', dataTypeID: 1184 },
+					...sent.map(([name, dataTypeID]) => ({ name, dataTypeID })),
 					{ name: 'left', dataTypeID: 1184 },
 				],
 				rowCount: 1,
-			});
+			}));
 
-			const result = await conn.executeRaw('SELECT hired, left FROM users');
+			const result = await conn.executeRaw('SELECT * FROM users');
 			expect(result.rows).toEqual([
-				{ hired: new Date('2026-01-02T03:04:05.678Z'), left: null },
+				{
+					hired: new Date('2026-01-02T03:04:05.678Z'),
+					active: false,
+					level: 0,
+					note: '',
+					code: '001',
+					left: null,
+				},
 			]);
 			expect(result.texts).toEqual([
-				{ hired: '2026-01-02 03:04:05.678901+00', left: null },
+				{
+					hired: '2026-01-02 03:04:05.678901+00',
+					active: 'f',
+					level: '0',
+					note: '',
+					code: '001',
+					left: null,
+				},
 			]);
 		});
 
