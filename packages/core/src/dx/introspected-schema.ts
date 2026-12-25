@@ -31,6 +31,7 @@ import {
 	type DeclaredEnumType,
 	inferPrimaryKey,
 	isRef,
+	isReferenceableColumn,
 	type RefDefinition,
 	type RefOptions,
 	ref,
@@ -774,8 +775,25 @@ export function withoutTemporalForeignKeys<T extends ModelIR>(source: T): T {
 	return keepForeignKeys(source, (fk) => fk.period !== true);
 }
 
-/** A foreign key can have a column that the role of the connection cannot read. */
-function foreignKeyNotExpressed(
+/**
+ * A foreign key can have a column that the role of the connection cannot read, or
+ * refer to a key or unique constraint that information_schema does not show it.
+ */
+function foreignKeyEntry(
+	table: TableIR,
+	fk: ForeignKeyIR,
+	reason: string,
+): NotExpressed {
+	const name = readForeignKeyName(fk)?.name ?? fk.name;
+	return {
+		table: table.name,
+		kind: 'Foreign key',
+		...(name !== undefined && { name }),
+		reason: `is left out of the schema: ${reason}`,
+	};
+}
+
+function foreignKeyColumnNotRead(
 	model: ModelIR,
 	table: TableIR,
 	fk: ForeignKeyIR,
@@ -792,15 +810,80 @@ function foreignKeyNotExpressed(
 		const known = new Set(owner?.columns.map(({ name }) => name));
 		const missing = names.find((name) => !known.has(name));
 		if (owner === undefined || missing === undefined) continue;
-		const name = readForeignKeyName(fk)?.name ?? fk.name;
-		return {
-			table: table.name,
-			kind: 'Foreign key',
-			...(name !== undefined && { name }),
-			reason: `is left out of the schema: column ${JSON.stringify(missing)} of table ${JSON.stringify(owner.name)} was not read. The role of the connection needs a privilege on it.`,
-		};
+		return foreignKeyEntry(
+			table,
+			fk,
+			`column ${JSON.stringify(missing)} of table ${JSON.stringify(owner.name)} was not read. The role of the connection needs a privilege on it.`,
+		);
 	}
 	return undefined;
+}
+
+/**
+ * schema() checks the target of a single-column foreign key only; PostgreSQL
+ * guarantees it, so a target the model gives no key for was not read.
+ */
+function foreignKeyTargetNotRead(
+	model: ModelIR,
+	table: TableIR,
+	fk: ForeignKeyIR,
+	primaryKeyOf: (target: TableIR) => TableIR['primaryKey'],
+): NotExpressed | undefined {
+	const { references } = fk;
+	const target =
+		references.schema === undefined
+			? model.getTable(references.table)
+			: undefined;
+	const [column] = references.columns;
+	if (
+		target === undefined ||
+		column === undefined ||
+		references.columns.length !== 1 ||
+		isReferenceableColumn(target, primaryKeyOf(target), column)
+	)
+		return undefined;
+	return foreignKeyEntry(
+		table,
+		fk,
+		`table ${JSON.stringify(target.name)} has no primary key or unique constraint on (${JSON.stringify(column)}) that this role can read.`,
+	);
+}
+
+/**
+ * The foreign keys the schema leaves out, by foreign key. A target's inferred key
+ * can rest on the target's own foreign keys, so leaving one out can take away the
+ * key another one needs: the check repeats on what is kept until nothing changes.
+ */
+function unreadForeignKeysOf(
+	source: TranslatableModel,
+	casing: DbCasing,
+): Map<ForeignKeyIR, NotExpressed> {
+	const unread = new Map<ForeignKeyIR, NotExpressed>();
+	for (const table of source.tables.values())
+		for (const fk of table.foreignKeys) {
+			if (fk.period === true) continue;
+			const entry = foreignKeyColumnNotRead(source, table, fk);
+			if (entry) unread.set(fk, entry);
+		}
+	for (;;) {
+		const model = keepForeignKeys(
+			source,
+			(fk) => fk.period !== true && !unread.has(fk),
+		);
+		const keys = new Map<string, TableIR['primaryKey']>();
+		const primaryKeyOf = (target: TableIR) => {
+			if (!keys.has(target.name))
+				keys.set(target.name, translatedPrimaryKey(target, casing));
+			return keys.get(target.name);
+		};
+		const before = unread.size;
+		for (const table of model.tables.values())
+			for (const fk of table.foreignKeys) {
+				const entry = foreignKeyTargetNotRead(model, table, fk, primaryKeyOf);
+				if (entry) unread.set(fk, entry);
+			}
+		if (unread.size === before) return unread;
+	}
 }
 
 const REMOVED = 'A comparison with this schema proposes to remove it.';
@@ -1024,16 +1107,17 @@ export function translateIntrospectedModel(
 	answers: SchemaTranslationAnswers = {},
 ): TranslatedSchema {
 	const notExpressed: NotExpressed[] = [];
-	const unreadForeignKeys = new Set<ForeignKeyIR>();
-	const model = keepForeignKeys(source, (fk, table) => {
-		if (fk.period === true) return false;
-		const entry = foreignKeyNotExpressed(source, table, fk);
-		if (entry) {
-			notExpressed.push(entry);
-			unreadForeignKeys.add(fk);
+	const unread = unreadForeignKeysOf(source, casing);
+	for (const table of source.tables.values())
+		for (const fk of table.foreignKeys) {
+			const entry = unread.get(fk);
+			if (entry) notExpressed.push(entry);
 		}
-		return entry === undefined;
-	});
+	const unreadForeignKeys: ReadonlySet<ForeignKeyIR> = new Set(unread.keys());
+	const model = keepForeignKeys(
+		source,
+		(fk) => fk.period !== true && !unread.has(fk),
+	);
 	const relationNames = allocateRelationNames(model, casing);
 	const keep = <T>(
 		items: readonly T[],
