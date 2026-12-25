@@ -2410,6 +2410,12 @@ describe('generator execution fixture shim', () => {
 			[
 				'AC4/format-differs',
 				chainOf(intentA),
+				{ format: 2, digest: intentA.digest },
+				'format-differs',
+			],
+			[
+				'AC4/format-differs with another digest',
+				chainOf(intentA),
 				{ format: 2, digest: 'b'.repeat(64) },
 				'format-differs',
 			],

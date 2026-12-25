@@ -2683,7 +2683,9 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			`schema({ ${emp} }, {}, {}, { extensions: [{ name: 'hstore', schema: '${schema}' }] })`;
 
 		afterEach(async () => {
-			await (await getTestPool()).query('DROP EXTENSION IF EXISTS hstore');
+			await (await getTestPool()).query(
+				'DROP EXTENSION IF EXISTS hstore, citext',
+			);
 		});
 
 		it.each([
@@ -2802,11 +2804,36 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				expect((await applySource(schema, base, true)).outcome).toBe(
 					'completed',
 				);
+				// B creates another table first, so the shared creation has another
+				// step key in each plan.
 				const planA = await applySource(schema, declaration, false);
 				expect(planA.outcome).toBe('confirmation-required');
-				expect((await applySource(schema, declaration, true)).outcome).toBe(
-					'completed',
+				const planB = await applySource(
+					schema,
+					declaration.includes('{ sequences: ') ||
+						declaration.includes('{ extensions: ')
+						? declaration
+								.replace('{ sequences: { ', '{ sequences: { aa: {}, ')
+								.replace(
+									'{ extensions: [',
+									"{ extensions: [{ name: 'citext', schema: 'public' }, ",
+								)
+						: declaration.replace(
+								'schema({ ',
+								"schema({ aa: { id: { type: 'integer', primaryKey: true } }, ",
+							),
+					true,
 				);
+				expect(planB.outcome).toBe('completed');
+				const keys = await (await getTestPool()).query(
+					`SELECT p.run_id = $1 AS a, step->>'stepKey' AS key, step->'address'->>'name' AS name
+					   FROM dbsp_meta.${DBSP_TRANSITION_RUN_PLAN_TABLE} p, jsonb_array_elements(p.plan->'steps') step
+					  WHERE p.run_id IN ($1, $2) AND step ? 'creationDigest' AND step->'address'->>'name' NOT IN ('aa', 'citext')`,
+					[planA.runId, planB.runId],
+				);
+				expect(keys.rows).toHaveLength(2);
+				expect(keys.rows[0].name).toBe(keys.rows[1].name);
+				expect(keys.rows[0].key).not.toBe(keys.rows[1].key);
 
 				expect(await replay(planA)).toEqual({
 					outcome: 'completed',
