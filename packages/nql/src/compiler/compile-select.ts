@@ -692,6 +692,47 @@ function compileMultiSegmentPath(
 	const segments = expr.segments;
 	const firstSegmentLower = (segments[0] as string).toLowerCase();
 
+	// After a binding, the relation read decides: a keyword that another table
+	// declares takes neither its depth nor the name of its column.
+	const hierarchyColumn = segments[1]!;
+	const bindingHierarchy =
+		segments.length === 2
+			? resolveBindingRecursiveRelationColumn(
+					ctx,
+					ctx.currentFromTable,
+					segments[0]!,
+					hierarchyColumn,
+					expr.depthHint,
+				)
+			: undefined;
+	if (bindingHierarchy) {
+		const relationColumnIntent: ExpressionIntent = {
+			kind: 'relationColumn',
+			relationColumnLabelOrigin: 'nql',
+			relation: bindingHierarchy.relation,
+			column: hierarchyColumn,
+			as: item.alias ?? `${bindingHierarchy.relation}.${hierarchyColumn}`,
+			...(item.alias === undefined && { defaultRelationColumnLabel: true }),
+		};
+		return markNqlTrustedRelationFilter(relationColumnIntent, {
+			relation: bindingHierarchy.relation,
+			targetTable: bindingHierarchy.targetTable,
+			sourceColumn: bindingHierarchy.sourceColumn,
+			targetColumn: bindingHierarchy.targetColumn,
+			hops: bindingHierarchy.hops,
+			selectedColumn: hierarchyColumn,
+			...(bindingHierarchy.cardinality !== undefined && {
+				cardinality: bindingHierarchy.cardinality,
+			}),
+			...(bindingHierarchy.relationType !== undefined && {
+				relationType: bindingHierarchy.relationType,
+			}),
+			...(bindingHierarchy.recursive !== undefined && {
+				recursive: bindingHierarchy.recursive,
+			}),
+		});
+	}
+
 	// Check for pseudo-column traversal
 	if (ctx.pseudoColumnKeywords.has(firstSegmentLower)) {
 		const firstSegment: string = firstSegmentLower;
@@ -725,43 +766,6 @@ function compileMultiSegmentPath(
 		}
 		/* v8 ignore stop -- @preserve */
 		const targetColumn = segments[i]!;
-		const bindingRelation =
-			traversals.length === 1
-				? resolveBindingRecursiveRelationColumn(
-						ctx,
-						ctx.currentFromTable,
-						segments[0]!,
-						targetColumn,
-						depthHint,
-					)
-				: undefined;
-		if (bindingRelation) {
-			const relationColumnIntent: ExpressionIntent = {
-				kind: 'relationColumn',
-				relationColumnLabelOrigin: 'nql',
-				relation: bindingRelation.relation,
-				column: targetColumn,
-				as: item.alias ?? `${bindingRelation.relation}.${targetColumn}`,
-				...(item.alias === undefined && { defaultRelationColumnLabel: true }),
-			};
-			return markNqlTrustedRelationFilter(relationColumnIntent, {
-				relation: bindingRelation.relation,
-				targetTable: bindingRelation.targetTable,
-				sourceColumn: bindingRelation.sourceColumn,
-				targetColumn: bindingRelation.targetColumn,
-				hops: bindingRelation.hops,
-				selectedColumn: targetColumn,
-				...(bindingRelation.cardinality !== undefined && {
-					cardinality: bindingRelation.cardinality,
-				}),
-				...(bindingRelation.relationType !== undefined && {
-					relationType: bindingRelation.relationType,
-				}),
-				...(bindingRelation.recursive !== undefined && {
-					recursive: bindingRelation.recursive,
-				}),
-			});
-		}
 		assertNoBindingRelationConstruct(
 			ctx,
 			ctx.currentFromTable,

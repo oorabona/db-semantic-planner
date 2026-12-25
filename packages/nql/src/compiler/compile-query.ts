@@ -456,9 +456,8 @@ function manyToManyVirtualRelationForBinding(
 }
 
 /**
- * One hierarchy of the binding's source table under its own name, and the
- * generic keyword (`ascendant`, `descendant`) when no other hierarchy of the
- * table answers to it.
+ * One hierarchy of the binding's source table, under its own name and under
+ * the generic keyword (`ascendant`, `descendant`).
  */
 function recursiveVirtualRelationForBinding(
 	relation: ReturnType<
@@ -521,10 +520,6 @@ function recursiveVirtualRelationForBinding(
 	);
 	if (!selfRefColumn || !targetKeyColumn) return undefined;
 	const keyword = pseudoColumnKeyword(pseudoColumn, direction);
-	const sharesKeyword =
-		pseudoColumns.filter(
-			(candidate) => pseudoColumnKeyword(candidate, direction) === keyword,
-		).length > 1;
 	const seedColumn = direction === 'up' ? selfRefColumn : targetKeyColumn;
 	const sourceProjection = findDirectSourceProjection(
 		sourceTable,
@@ -551,9 +546,7 @@ function recursiveVirtualRelationForBinding(
 	return {
 		named,
 		generic:
-			keyword === undefined || sharesKeyword
-				? undefined
-				: { ...named, relation: keyword },
+			keyword === undefined ? undefined : { ...named, relation: keyword },
 	};
 }
 
@@ -652,9 +645,8 @@ function getBindingRelationFilterMetadata(
 		);
 		if (recursiveRelation) {
 			hierarchies.push(recursiveRelation.named);
-			if (recursiveRelation.generic) {
+			if (recursiveRelation.generic)
 				genericHierarchies.push(recursiveRelation.generic);
-			}
 		}
 		const virtualRelation = virtualRelationForBinding(
 			relation,
@@ -673,7 +665,7 @@ function getBindingRelationFilterMetadata(
 		sourceTable,
 		directProjectionLineage: outputSchema.directProjectionLineage,
 		relations,
-		// The first match answers: a declared name comes before a generic keyword.
+		// The first match answers: a generic keyword follows the first hierarchy.
 		scalarRelations: [
 			...hierarchies,
 			...genericHierarchies,

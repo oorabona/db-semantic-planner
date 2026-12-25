@@ -251,31 +251,20 @@ describe('NQL binding over a table with several hierarchies', () => {
 	});
 
 	it.each([
-		[
-			'descendant',
-			"'manager_descendants' (manager_id), 'mentor_descendants' (mentor_id)",
-		],
-		[
-			'ascendant',
-			"'manager_ancestors' (manager_id), 'mentor_ancestors' (mentor_id)",
-		],
-	])('refuses %s, which may mean two hierarchies', async (keyword, names) => {
-		await expect(
-			read(
-				managerFirst,
-				'id, manager_id, mentor_id',
-				`where id = 1 | select id, ${keyword}.id`,
-			),
-		).rejects.toThrow(
-			`table 'employees' has several hierarchies, and '${keyword}' does not say which one to follow. Use the name of one: ${names}`,
-		);
-	});
-
-	it('refuses descendant when the binding holds the column of one hierarchy only', async () => {
-		await expect(
-			read(managerFirst, 'id, manager_id', 'select ascendant.id'),
-		).rejects.toThrow("'ascendant' does not say which one to follow");
-	});
+		['manager_id first', managerFirst, [2, 4], [2, 1]],
+		['mentor_id first', mentorFirst, [3, 5], []],
+	])(
+		'reads the generic words as the first hierarchy, with %s',
+		async (_, db, below, above) => {
+			const columns = 'id, manager_id, mentor_id';
+			expect(
+				await read(db, columns, 'where id = 1 | select descendant.id as below'),
+			).toEqual([{ below }]);
+			expect(
+				await read(db, columns, 'where id = 4 | select ascendant.id as above'),
+			).toEqual([{ above }]);
+		},
+	);
 
 	it('names the column that the binding lacks to follow a role', async () => {
 		await expect(
@@ -283,6 +272,79 @@ describe('NQL binding over a table with several hierarchies', () => {
 		).rejects.toThrow(
 			"recursive traversal 'mentor_ancestors' self-ref FK column 'mentor_id' is not projected as a direct source-column projection by binding 'e' (available columns: id, manager_id)",
 		);
+	});
+
+	it('gives each hierarchy the key that its own column references', async () => {
+		const mixed = schema({ employees: { id, code, manager_id, lead_code } });
+		const names =
+			'manager_descendants.id as managed, lead_descendants.id as led';
+		expect(
+			await read(mixed, 'id, code', `where id = 1 | select ${names}`),
+		).toEqual([{ managed: [2, 4], led: [5] }]);
+		expect(
+			await read(
+				mixed,
+				'id, code as seed_code',
+				`where id = 1 | select ${names}`,
+			),
+		).toEqual([{ managed: [2, 4], led: [5] }]);
+		await expect(
+			read(mixed, 'id', 'select lead_descendants.id'),
+		).rejects.toThrow(
+			"recursive traversal 'lead_descendants' target key column 'code' is not projected as a direct source-column projection by binding 'e' (available columns: id)",
+		);
+	});
+
+	it('keeps the direction of a role that has the name of a generic word', async () => {
+		const crossed = schema({
+			employees: {
+				id,
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: { ...roles('manager'), ancestors: 'Descendant' },
+				}),
+			},
+		});
+		expect(
+			await read(
+				crossed,
+				'id, manager_id',
+				'where id = 2 | select Descendant.id as above, descendant.id as below',
+			),
+		).toEqual([{ above: [1], below: [4] }]);
+		await expect(read(crossed, 'id', 'select Descendant.id')).rejects.toThrow(
+			"recursive traversal 'Descendant' self-ref FK column 'manager_id' is not projected as a direct source-column projection by binding 'e' (available columns: id)",
+		);
+	});
+
+	it('follows the hierarchy that has the name of a generic word, even declared last', async () => {
+		const named = schema({
+			employees: {
+				id,
+				manager_id,
+				mentor_id: ref('employees', {
+					nullable: true,
+					roles: { ...roles('mentor'), descendants: 'descendant' },
+				}),
+			},
+		});
+		expect(
+			await read(
+				named,
+				'id, manager_id, mentor_id',
+				'where id = 1 | select descendant.id as below',
+			),
+		).toEqual([{ below: [3, 5] }]);
+	});
+
+	it('refuses the name of a role in a condition', async () => {
+		await expect(
+			read(
+				managerOnly,
+				'id, manager_id',
+				'where manager_descendants.id = 2 | select id',
+			),
+		).rejects.toThrow("Query 'e' reads from an NQL binding and cannot");
 	});
 
 	it('reads the only hierarchy of a table under both names', async () => {
@@ -311,6 +373,40 @@ describe('NQL binding over a table with several hierarchies', () => {
 				'where id = 5 | select ascendant.id, lead_ancestors.id',
 			),
 		).toEqual([{ 'ascendant.id': [1], 'lead_ancestors.id': [1] }]);
+	});
+
+	it('keeps at every level a row whose unique key is null', async () => {
+		const orgSchema = `${SCHEMA}_null`;
+		await dropSchema(orgSchema);
+		await createSchema(orgSchema);
+		try {
+			await execInSchema(
+				orgSchema,
+				`CREATE TABLE employees (
+					id integer PRIMARY KEY,
+					code integer UNIQUE,
+					lead_code integer REFERENCES employees (code)
+				)`,
+			);
+			await execInSchema(
+				orgSchema,
+				'INSERT INTO employees VALUES (1, 10, NULL), (2, 20, 10), (3, NULL, 20)',
+			);
+			const model = schema({
+				employees: { id, code: { ...code, nullable: true }, lead_code },
+			}).model;
+			expect(
+				await createOrm({ model, adapter: await getTestAdapter() }).withSchema(
+					orgSchema,
+				).nql`employees | select id, code, lead_code | bind e
+e | where id in (1, 3) | select id, lead_descendants.id as below, lead_ancestors.id as above | order by id`.all(),
+			).toEqual([
+				{ id: 1, below: [2, 3], above: [] },
+				{ id: 3, below: [], above: [2, 1] },
+			]);
+		} finally {
+			await dropSchema(orgSchema);
+		}
 	});
 
 	it('does not advise a name in a condition, where none is read', async () => {

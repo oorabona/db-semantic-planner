@@ -1738,15 +1738,15 @@ function buildPseudoColumns(
 	const refs = refsByTable.get(tableName) ?? [];
 
 	for (const ref of refs) {
-		const referencedColumn = foreignKeys.find(
-			(fk) => fk.columns.length === 1 && fk.columns[0] === ref.columnName,
-		)?.references.columns[0];
 		if (
 			!hasExternalSchema(ref.options.schema) &&
 			ref.options.roles &&
-			ref.target === tableName &&
-			referencedColumn !== undefined
+			ref.target === tableName
 		) {
+			const referencedColumn = foreignKeys.find(
+				(fk) => fk.columns.length === 1 && fk.columns[0] === ref.columnName,
+			)?.references.columns[0];
+			if (referencedColumn === undefined) continue;
 			pseudoColumns.push(
 				createPseudoColumnMetadata(
 					tableName,

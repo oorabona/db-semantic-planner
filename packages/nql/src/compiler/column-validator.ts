@@ -207,6 +207,19 @@ export class ColumnValidator {
 			?.scalarRelations?.find((relation) => relation.relation === relationName);
 	}
 
+	/** Whether the table that a binding reads declares a relation of this name. */
+	bindingSourceDeclaresRelation(
+		bindingName: string,
+		relationName: string,
+	): boolean {
+		const sourceTable =
+			this.virtualBindingRelationFilters.get(bindingName)?.sourceTable;
+		return (
+			sourceTable !== undefined &&
+			this.getRelation(sourceTable, relationName) !== undefined
+		);
+	}
+
 	private static virtualRelationIncludeShape(
 		relation: NqlBindingVirtualRelation,
 	): NqlBindingIncludeRelationShape {
@@ -523,13 +536,6 @@ export class ColumnValidator {
 						ColumnValidator.recursiveDirection(relation.recursive) ===
 						direction,
 				);
-		if (!named && matching.length > 1 && recursiveRelations.length > 1) {
-			const names = recursiveRelations.map(
-				(relation) =>
-					`'${relation.name}' (${toColumnList(relation.foreignKey).join(', ')})`,
-			);
-			return `table '${sourceTable}' has several hierarchies, and '${relationName}' does not say which one to follow. Use the name of one: ${names.join(', ')}`;
-		}
 		if (recursiveRelations.length === 0) {
 			return `recursive traversal '${relationName}' is missing recursive relation metadata for direction '${direction}' (ref-#193)`;
 		}

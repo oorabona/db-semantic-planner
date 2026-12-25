@@ -528,24 +528,23 @@ export function resolveBindingRecursiveRelationColumn(
 			'model metadata is not available',
 		);
 	}
-	const virtualRelation =
-		ctx.validator.getVirtualBindingScalarRelation(
-			actualBindingName,
-			traversal,
-		) ??
-		ctx.validator.getVirtualBindingScalarRelation(
-			actualBindingName,
-			traversalName,
-		);
+	// A declared name keeps its direction, even when the binding lacks its column:
+	// only an undeclared one is read as the generic keyword.
+	const virtualRelation = ctx.validator.getVirtualBindingScalarRelation(
+		actualBindingName,
+		ctx.validator.bindingSourceDeclaresRelation(actualBindingName, traversal)
+			? traversal
+			: traversalName,
+	);
 	if (!isRecursiveTraversal && !virtualRelation?.recursive) {
 		return undefined;
 	}
 	if (!virtualRelation?.recursive) {
 		const reason = ctx.validator.explainVirtualBindingScalarRelationRejection(
 			actualBindingName,
-			traversalName,
+			traversal,
 		);
-		throwBindingRelationColumn182(actualBindingName, traversalName, reason);
+		throwBindingRelationColumn182(actualBindingName, traversal, reason);
 	}
 	ctx.validator.validateColumn(virtualRelation.targetTable, selectedColumn);
 	return withMaxDepth(virtualRelation, maxDepth);
