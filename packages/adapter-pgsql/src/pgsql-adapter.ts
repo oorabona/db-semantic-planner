@@ -2,7 +2,6 @@ import {
 	planInScope,
 	requireServerBoolean,
 	resolveFromlessExpression,
-	resolveReportIncludes,
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
 import {
@@ -99,7 +98,6 @@ import {
 	isNqlBindingRef,
 	issuedValueMark,
 	issueValue,
-	markPlannedReport,
 	NQL_BINDING_ARRAY_CELLS,
 	NQL_BINDING_JSON_NULLS,
 	NQL_BINDING_PRODUCER,
@@ -145,9 +143,11 @@ import {
 	type WriteFromSource,
 } from './adapter-compiler-mutations.js';
 import {
+	bindingOf,
 	compileCteQueryEnvelope,
 	compileCteQuery as compileCteQueryImpl,
 	compileRecursive as compileRecursiveImpl,
+	createPlanReportForQuery,
 	explicitCteOutputNames,
 	explicitSelectNames,
 	issuedReadPlan,
@@ -4117,35 +4117,6 @@ function compileNqlRuntimeBindingCte(
 	};
 }
 
-export function createNqlBindingSelectPlan(
-	query: QueryIntent,
-	model: ModelIR | undefined,
-	defaultFilters?: CompileOptions['defaultFilters'],
-	classifySource?: (name: string) => 'local' | 'declared',
-): PlanReport {
-	const resolution = resolveReportIncludes(query, [], model, {
-		...(defaultFilters && { defaultFilters }),
-		skipRootDefaultFilter: true,
-		classifySource,
-	});
-	return markPlannedReport({
-		rootTable: query.from,
-		decisions: [],
-		warnings: [],
-		ctes: [],
-		intent: query,
-		...(resolution.intent !== query && {
-			executableIntent: resolution.intent,
-		}),
-		execution: resolution.execution,
-		metadata: {
-			planningTimeMs: 0,
-			relationsAnalyzed: 0,
-			isAmbiguous: false,
-		},
-	});
-}
-
 type NqlBindingProjectionRegistry = ReadonlyMap<string, ProjectionEnvelope>;
 
 const COMPILE_MODEL_REQUIRED =
@@ -5105,11 +5076,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? issued.report
 					: (suppliedPlan ??
 						(queryFromBinding
-							? createNqlBindingSelectPlan(
+							? createPlanReportForQuery(
 									bundle.query as QueryIntent,
 									deps.model,
 									issued.filters,
 									classifySource,
+									bindingOf(bundle.query, deps),
 								)
 							: planInScope(
 									bundle.query,
@@ -5312,6 +5284,20 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const bindingProjections = new Map<string, ProjectionEnvelope>(
 			resolvedLocalProjections,
 		);
+		const besideWrite = [...(bundle.mutationBindings?.keys() ?? [])].some(
+			(name) => !bundle.runtimeBindings?.has(name),
+		);
+		const bindingRelationsOf = (
+			name: string,
+		): Pick<ProjectionEnvelope, 'bindingRelations' | 'besideWrite'> => {
+			const relations = bundle.bindingOutputSchemas?.get(name)?.relationFilters;
+			return relations === undefined
+				? {}
+				: {
+						bindingRelations: relations,
+						...(besideWrite && { besideWrite }),
+					};
+		};
 		const selectedSources = new Set<string>();
 		const fallbackSources = new Map<number, string>();
 		const declaredWrites = new Set<number>();
@@ -5434,6 +5420,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								pendingOutputNames: explicit,
 							}
 						: {}),
+					...bindingRelationsOf(name),
 				});
 				previewed.add(name);
 			} finally {
@@ -5510,6 +5497,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					}),
 					effectiveUuidOutputs:
 						compiledRuntimeBinding.materializedUuidOutputs ?? new Set(),
+					...bindingRelationsOf(name),
 				});
 				builtBindings.add(name);
 				writableBindings.add(name);
@@ -5559,12 +5547,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			parameters.push(...compiled.parameters);
 			const effectiveUuidOutputs = compiled.effectiveUuidOutputs;
-			bindingProjections.set(
-				name,
-				effectiveUuidOutputs === undefined
-					? bindingProjection
-					: { ...bindingProjection, effectiveUuidOutputs },
-			);
+			bindingProjections.set(name, {
+				...bindingProjection,
+				...(effectiveUuidOutputs !== undefined && { effectiveUuidOutputs }),
+				...bindingRelationsOf(name),
+			});
 			builtBindings.add(name);
 			if (mutation !== undefined) writableBindings.add(name);
 		}
@@ -6275,11 +6262,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				'report' in issued
 					? issued.report
 					: queryFromBinding
-						? createNqlBindingSelectPlan(
+						? createPlanReportForQuery(
 								query,
 								deps.model,
 								issued.filters,
 								classifySource,
+								bindingOf(query, deps),
 							)
 						: planInScope(
 								query,

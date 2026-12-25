@@ -156,6 +156,7 @@ export interface IntrospectedModelIR extends ModelIR {
 	readonly defaultFacts?: ColumnDefaultFacts;
 	readonly schemaTypes?: SchemaBinding;
 	readonly relationWarnings?: readonly string[];
+	readonly unreadPrimaryKeys?: readonly string[];
 	readonly catalogNames?: NonNullable<IntrospectionResult['catalogNames']>;
 	readonly unsaid?: NonNullable<IntrospectionResult['unsaid']>;
 }
@@ -2862,6 +2863,9 @@ function buildIntrospectedModel(
 		externalTables,
 	);
 
+	const unreadPrimaryKeys = [...tables.keys()].filter((name) =>
+		unreadKeys?.has(name),
+	);
 	const foreignKeyFacts = liveForeignKeyFacts(raw.fks, schema);
 	const model = Object.assign(modelIR, {
 		// Beside the IR, as an own enumerable field, so a spread of the result keeps it.
@@ -2900,6 +2904,7 @@ function buildIntrospectedModel(
 		uniqueConstraints: observedPgUniqueConstraintsByTable(model),
 		checkConstraints: buildDeclarableChecks(raw.checks),
 		relationWarnings,
+		...(unreadPrimaryKeys.length > 0 && { unreadPrimaryKeys }),
 		...(catalogNames && { catalogNames }),
 		...(unsaid && {
 			unsaid: buildUnsaidFacts(unsaid, {
