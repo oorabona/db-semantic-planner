@@ -516,10 +516,17 @@ function tableForComparison(
 		pseudoColumns: table.pseudoColumns,
 		comment: table.comment,
 		partition: table.partition,
-		rlsEnabled: table.rlsEnabled,
-		policies: table.policies
-			?.map(comparablePolicy)
-			.sort((left, right) => (left.name < right.name ? -1 : 1)),
+		// Compared only when the schema declares them; the database leaves them out when off.
+		...(desiredIntentTable.rlsEnabled === undefined
+			? {}
+			: { rlsEnabled: table.rlsEnabled ?? false }),
+		...(desiredIntentTable.policies === undefined
+			? {}
+			: {
+					policies: (table.policies ?? [])
+						.map(comparablePolicy)
+						.sort((left, right) => (left.name < right.name ? -1 : 1)),
+				}),
 	};
 }
 

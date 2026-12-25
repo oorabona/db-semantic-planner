@@ -273,14 +273,17 @@ describe('#484 generated DROP guards', () => {
 				ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
 				CREATE POLICY a ON ${schema}.employees FOR SELECT USING (id > 1);
 				CREATE POLICY p ON ${schema}.employees TO ${reader}, ${writer} USING (id > 0)`);
-			const plan = async (policies: readonly PolicyIR[]) => {
+			const plan = async (
+				policies: readonly PolicyIR[] | undefined,
+				rlsEnabled: 'true' | 'false' | 'undefined' = 'true',
+			) => {
 				const file = join(directory, 'policies.ts');
 				await writeFile(
 					file,
 					`import { schema } from '@dbsp/core';
 const db = schema({ employees: { id: { type: 'integer', dbType: 'int4', primaryKey: true } } });
 const { tables } = db.model;
-tables.set('employees', { ...tables.get('employees'), rlsEnabled: true, policies: ${JSON.stringify(policies)} });
+tables.set('employees', { ...tables.get('employees'), rlsEnabled: ${rlsEnabled}, policies: ${JSON.stringify(policies)} });
 export default db;
 `,
 				);
@@ -354,6 +357,17 @@ export default db;
 				'a policy more': 'unsupported',
 				'a policy less': 'unsupported',
 			});
+			// What the schema leaves out is not compared (#2150).
+			expect(await plan(undefined, 'undefined')).toBe('no-drift');
+			expect(await plan([a, p], 'undefined')).toBe('no-drift');
+			expect(await plan([a, p], 'false')).toBe('unsupported');
+			await pool.query(`
+				DROP POLICY a ON ${schema}.employees;
+				DROP POLICY p ON ${schema}.employees;
+				ALTER TABLE ${schema}.employees DISABLE ROW LEVEL SECURITY`);
+			expect(await plan([], 'false')).toBe('no-drift');
+			expect(await plan([], 'true')).toBe('unsupported');
+			expect(await plan([a], 'false')).toBe('unsupported');
 		}, 120_000);
 
 		it('leaves the policy as it is in verify, apply and migratePg', async () => {
