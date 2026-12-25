@@ -3900,7 +3900,12 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 	describe('an identity that the schema file does not declare (#2164)', () => {
 		const ID = `id: { type: 'integer', primaryKey: true }`;
 
-		async function apply(schema: string, tables: string, dryRun = false) {
+		async function apply(
+			schema: string,
+			tables: string,
+			dryRun = false,
+			accept: string[] = [],
+		) {
 			const path = `${process.cwd()}/.unit2164-${randomUUID()}.mjs`;
 			schemaFiles.push(path);
 			await writeFile(
@@ -3915,6 +3920,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 					schema,
 					yes: true,
 					dryRun,
+					accept,
 				},
 				async () => true,
 				(runId, options) => runApply(runId, options, pool),
@@ -3948,7 +3954,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 		}
 
 		const kept = (...names: readonly string[]) => [
-			`Identity kept, which a schema file cannot declare: ${names.join(', ')}. To remove one, run ALTER TABLE … ALTER COLUMN … DROP IDENTITY.`,
+			`The plan leaves alone what a schema file cannot declare: the identity of ${names.join(', ')}`,
 		];
 
 		it('keeps it, says so once, and applies the rest of the plan', async () => {
@@ -3958,6 +3964,7 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 				`{ employees: { ${ID}, area: { type: 'text', nullable: true } }, teams: { ${ID} } }`,
 			);
 			expect(applied.outcome).toBe('completed');
+			expect(applied.plan.sql).toContain('ADD COLUMN "area" TEXT;');
 			expect(applied.plan.sql).not.toContain('IDENTITY');
 			expect(applied.plan.warnings).toEqual(
 				kept('"employees"."id"', '"teams"."id"'),
@@ -3986,6 +3993,41 @@ export default schema({ parents: { id }, children: { id, parent_id: ref('parents
 				expect(await columns(schema)).toEqual(['employees.id d', 'teams.id a']);
 			},
 		);
+
+		it('changes the type of its column and keeps it', async () => {
+			const { schema } = await fixture();
+			const pool = await getTestPool();
+			const badge = (type: string) =>
+				`{ employees: { ${ID}, badge: '${type}' } }`;
+			// A column added after its table: dbsp can change its type.
+			for (const source of [`{ employees: { ${ID} } }`, badge('integer')])
+				expect((await apply(schema, source)).outcome).toBe('completed');
+			await pool.query(
+				`ALTER TABLE ${quote(schema)}.employees ALTER COLUMN badge ADD GENERATED ALWAYS AS IDENTITY`,
+			);
+			const refused = await apply(schema, badge('bigint'));
+			expect(refused.outcome).toBe('destructive-authority-refused');
+			const applied = await apply(schema, badge('bigint'), false, [
+				`destructive-plan-accepted:${refused.planDigest}`,
+			]);
+			expect(applied).toMatchObject({
+				outcome: 'completed',
+				plan: { warnings: kept('"employees"."badge"') },
+			});
+			expect(await columns(schema)).toEqual([
+				'employees.id',
+				'employees.badge a',
+			]);
+			expect(
+				(
+					await pool.query(
+						`SELECT data_type FROM information_schema.columns
+						  WHERE table_schema = $1 AND table_name = 'employees' AND column_name = 'badge'`,
+						[schema],
+					)
+				).rows,
+			).toEqual([{ data_type: 'bigint' }]);
+		});
 
 		it('does not call the identity of a replaced table kept', async () => {
 			const schema = await withIdentities();

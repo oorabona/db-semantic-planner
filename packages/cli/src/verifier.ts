@@ -270,7 +270,7 @@ function changeToDriftIssue(change: SchemaChange): DriftIssue {
 		table: change.table,
 		...(change.column !== undefined ? { column: change.column } : {}),
 		message: isUndeclaredIdentity(change)
-			? `Column "${change.column}" is an identity column, which a schema file cannot declare`
+			? `Column "${change.table}"."${change.column}" is an identity column, which a schema file cannot declare`
 			: change.details,
 	};
 }

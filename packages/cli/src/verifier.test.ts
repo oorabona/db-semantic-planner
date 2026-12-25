@@ -137,7 +137,7 @@ describe('verify (via compareSchemata)', () => {
 	it.each([
 		[
 			undefined,
-			'Column "id" is an identity column, which a schema file cannot declare',
+			'Column "users"."id" is an identity column, which a schema file cannot declare',
 		],
 		['always', 'Change identity of "id" to always'],
 	] as const)(

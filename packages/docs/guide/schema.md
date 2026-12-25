@@ -797,7 +797,7 @@ each fact of a table. The first ones cost a protection or data:
 The others are the order or the collation of an index, the collation of a column, storage parameters, `UNLOGGED`, a `NOT NULL`
 that is `NOT VALID`, and comments.
 
-An identity column stays one when you apply the file to its database: `dbsp apply` leaves it alone and names it in a warning. See
+`dbsp apply` leaves alone an identity that the file does not declare, except on a table with a directive such as `adopt`. See
 [What a schema file cannot declare](/guide/schema-versioning#what-a-schema-file-cannot-declare).
 
 These warnings are about the declaration. `model` has some of these facts, such as row-level security, and the DDL of a physical

@@ -127,14 +127,20 @@ its statements.
 
 `dbsp apply` tells two kinds of absence apart:
 
-- **What the file can declare and does not** is a removal, such as a column, an index or a CHECK
-  constraint. A plan that destroys something asks for your acceptance before it runs.
-- **An identity**, which the file has no way to declare, is left alone. `dbsp apply` names the
-  identity columns in one warning and applies the rest of the plan. `dbsp verify` reports each one as
-  the warning `identity_mismatch`.
+- **A column that the file no longer declares** is a removal, because the file could declare it. The
+  plan asks for your acceptance before it destroys something.
+- **An identity**, which the file has no way to declare, is left alone. `dbsp apply` applies the rest
+  of the plan and names the identity columns in one warning, which it prints with the plan, or alone
+  when nothing else differs. `dbsp verify` reports each one as the warning `identity_mismatch`.
 
-To remove an identity, run `ALTER TABLE … ALTER COLUMN … DROP IDENTITY`: the next comparison has
-nothing to report.
+To remove an identity, run `ALTER TABLE … ALTER COLUMN … DROP IDENTITY`, on the parent when the table
+is a partition. The next comparison no longer reports it.
+
+A change that PostgreSQL refuses on an identity column, such as a default, still fails when the plan
+runs: remove the identity first.
+
+A directive on the table decides otherwise: `replace` drops the table with its identity, while
+`adopt` and `readdress` refuse a table that has one.
 
 Other entry points treat such an identity in their own way:
 
@@ -142,7 +148,6 @@ Other entry points treat such an identity in their own way:
 - `migratePg` refuses with `unsupported-change`.
 - `comparePgDatabaseSchema` returns the change `alter_column_identity`, and `generateMigrationSQL`
   renders `DROP IDENTITY` for it. Leave the change out of the diff to keep the identity.
-- A table marked `replace` is dropped and created again, so its identity goes with it.
 
 ### Changes that need a data migration
 

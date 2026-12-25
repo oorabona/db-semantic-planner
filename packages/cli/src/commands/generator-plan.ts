@@ -49,6 +49,7 @@ import {
 } from '@dbsp/core/internal';
 import type {
 	CatalogueIdentity,
+	ColumnIR,
 	ForeignKeyIR,
 	LedgerAddress,
 	LedgerPayload,
@@ -485,6 +486,22 @@ async function databaseId(pool: Pool): Promise<string> {
 	return value;
 }
 
+/** A step that proves the whole column after it ran expects the identity that the plan keeps. */
+function withKeptIdentity(
+	change: SchemaChange,
+	kept: readonly SchemaChange[],
+): SchemaChange {
+	const identity = kept.find(
+		({ table, column }) => table === change.table && column === change.column,
+	)?.meta?.previousIdentity;
+	const column = change.meta?.column;
+	if (identity === undefined || column === undefined) return change;
+	return {
+		...change,
+		meta: { ...change.meta, column: { ...(column as ColumnIR), identity } },
+	};
+}
+
 /**
  * Produce and (unless previewing) persist the differ's full mutation set.
  * Every change is classified before it can reach the rendered statement list.
@@ -604,17 +621,19 @@ export async function runGeneratorPlan(input: {
 				? {}
 				: {
 						warnings: [
-							`Identity kept, which a schema file cannot declare: ${keptIdentities.map(({ table, column }) => `"${table}"."${column}"`).join(', ')}. To remove one, run ALTER TABLE … ALTER COLUMN … DROP IDENTITY.`,
+							`The plan leaves alone what a schema file cannot declare: the identity of ${keptIdentities.map(({ table, column }) => `"${table}"."${column}"`).join(', ')}`,
 						],
 					};
 		// An undeclared partition of a table that stays is reported, never changed.
 		const diff = managedSchemaDiff({
 			...compared,
-			changes: compared.changes.filter(
-				(change) =>
-					change.kind !== 'undeclared_partition' &&
-					!keptIdentities.includes(change),
-			),
+			changes: compared.changes
+				.filter(
+					(change) =>
+						change.kind !== 'undeclared_partition' &&
+						!keptIdentities.includes(change),
+				)
+				.map((change) => withKeptIdentity(change, keptIdentities)),
 		});
 		const declaredLifecycleWork = [...loaded.model.tables.values()].some(
 			(table) =>
