@@ -18980,10 +18980,6 @@ describe('PostgreSQL schema migration', () => {
 		});
 
 		describe('adoption of a table that lacks parts (#2052)', () => {
-			const adoptExisting = {
-				initialize: 'adopt-existing',
-				...buildOption,
-			} as const;
 			const childIndex = {
 				name: 'child_parent_id_index',
 				columns: ['parent_id'],
@@ -19007,8 +19003,7 @@ describe('PostgreSQL schema migration', () => {
 			async function restored(...statements: string[]): Promise<string> {
 				const target = await indexSchema();
 				const pool = await getTestPool();
-				await migratePgInternal(pool, model([]), {
-					schema: target,
+				await migratePg(pool, programOf(target, []), {
 					initialize: 'pristine',
 				});
 				for (const statement of statements)
@@ -19017,31 +19012,34 @@ describe('PostgreSQL schema migration', () => {
 				return target;
 			}
 
+			const programOf = (
+				target: string,
+				tables: readonly TableIR[],
+				withIndexes = true,
+			) => ({
+				physical: createPgPhysicalModel({
+					mode: 'logical',
+					model: model(tables),
+					schema: target,
+				}),
+				...(withIndexes ? buildOption : {}),
+			});
+			const adoptExisting = { initialize: 'adopt-existing' } as const;
 			const converge = async (
 				target: string,
 				tables: readonly TableIR[],
-				options: {
-					readonly initialize?: 'adopt-existing';
-					readonly existingTableIndexes?: 'build-in-transaction';
-				} = {},
+				initialize: 'never' | 'adopt-existing' = 'adopt-existing',
 			) =>
-				migratePgInternal(await getTestPool(), model(tables), {
-					schema: target,
-					...options,
+				migratePg(await getTestPool(), programOf(target, tables), {
+					initialize,
 				});
-
 			const checkOf = async (
 				target: string,
 				tables: readonly TableIR[],
-				options: {
-					readonly initialize?: 'adopt-existing';
-					readonly existingTableIndexes?: 'build-in-transaction';
-				} = {},
+				initialize: 'never' | 'adopt-existing' = 'never',
 			) =>
-				migratePgInternal(await getTestPool(), model(tables), {
-					schema: target,
-					...buildOption,
-					...options,
+				migratePg(await getTestPool(), programOf(target, tables), {
+					initialize,
 					mode: 'check',
 				});
 
@@ -19075,7 +19073,7 @@ describe('PostgreSQL schema migration', () => {
 				const adopting: readonly TableIR[] = marked
 					? desired.map((declared) => ({ ...declared, adopt: true }))
 					: desired;
-				const options = marked ? buildOption : adoptExisting;
+				const initialize = marked ? 'never' : 'adopt-existing';
 				const steps = [
 					'adopt_table',
 					'adopt_table',
@@ -19083,15 +19081,25 @@ describe('PostgreSQL schema migration', () => {
 					'create_index',
 				];
 
-				expect(stepKinds(await checkOf(target, adopting, options))).toEqual(
-					steps,
-				);
+				const checked = await checkOf(target, adopting, initialize);
+				if (checked.kind !== 'would-apply') throw new Error(checked.kind);
+				expect(
+					checked.steps.map((step) => [
+						step.kind,
+						'address' in step ? step.address?.name : undefined,
+					]),
+				).toEqual([
+					['adopt_table', 'parent'],
+					['adopt_table', 'child'],
+					['adopt_index', 'child_parent_id_index'],
+					['create_index', 'child_rank_index'],
+				]);
 				expect(await eventCount(target)).toBe(0);
 				await expect(
 					liveIndexOid(target, 'child_rank_index'),
 				).resolves.toBeNull();
 
-				await expect(converge(target, adopting, options)).resolves.toEqual({
+				await expect(converge(target, adopting, initialize)).resolves.toEqual({
 					kind: 'applied',
 					applied: steps,
 				});
@@ -19113,31 +19121,29 @@ describe('PostgreSQL schema migration', () => {
 					plainParent,
 					childTable([fkTo('parent_id', 'parent')], [childIndex]),
 				];
-				await expect(converge(target, desired, adoptExisting)).resolves.toEqual(
-					{
-						kind: 'applied',
-						applied: [
-							'adopt_table',
-							'adopt_table',
-							'add_column',
-							'create_index',
-							'add_foreign_key',
-							'validate_constraint',
-						],
-					},
-				);
+				await expect(converge(target, desired)).resolves.toEqual({
+					kind: 'applied',
+					applied: [
+						'adopt_table',
+						'adopt_table',
+						'add_column',
+						'create_index',
+						'add_foreign_key',
+						'validate_constraint',
+					],
+				});
 				await expect(foreignKeys(target)).resolves.toEqual([
 					{ table: 'child', name: 'fk_child_parent_id', valid: true },
 				]);
-				// The intent holds the declaration, and the adoption what it observed.
 				const { rows } = await (await getTestPool()).query<{
-					recorded: { shape: TableIR };
+					shape: TableIR;
 				}>(
-					`SELECT coalesce(declared, observed) AS recorded FROM "${target}".dbsp_ledger_event
+					`SELECT CASE event_kind WHEN 'adopt' THEN observed ELSE declared END->'shape' AS shape
+					 FROM "${target}".dbsp_ledger_event
 					 WHERE event_kind IN ('adopt-intent', 'adopt') AND address_kind = 'table' AND address_name = 'child'`,
 				);
 				expect(
-					rows.map(({ recorded: { shape } }) => [
+					rows.map(({ shape }) => [
 						shape.columns.map(({ name }) => name),
 						shape.indexes,
 						shape.foreignKeys,
@@ -19158,12 +19164,10 @@ describe('PostgreSQL schema migration', () => {
 					plainParent,
 					childTable([fkTo('parent_id', 'parent')]),
 				];
-				await expect(converge(target, desired, adoptExisting)).resolves.toEqual(
-					{
-						kind: 'applied',
-						applied: ['adopt_table', 'add_foreign_key', 'validate_constraint'],
-					},
-				);
+				await expect(converge(target, desired)).resolves.toEqual({
+					kind: 'applied',
+					applied: ['adopt_table', 'add_foreign_key', 'validate_constraint'],
+				});
 				await expect(foreignKeys(target)).resolves.toEqual([
 					{ table: 'child', name: 'fk_child_parent_id', valid: true },
 				]);
@@ -19176,17 +19180,15 @@ describe('PostgreSQL schema migration', () => {
 					plainParent,
 					childTable([fkTo('parent_id', 'parent')]),
 				];
-				await expect(converge(target, desired, adoptExisting)).resolves.toEqual(
-					{
-						kind: 'applied',
-						applied: [
-							'adopt_table',
-							'create_table',
-							'create_index',
-							'add_foreign_key',
-						],
-					},
-				);
+				await expect(converge(target, desired)).resolves.toEqual({
+					kind: 'applied',
+					applied: [
+						'adopt_table',
+						'create_table',
+						'create_index',
+						'add_foreign_key',
+					],
+				});
 				await expect(foreignKeys(target)).resolves.toEqual([
 					{ table: 'child', name: 'fk_child_parent_id', valid: true },
 				]);
@@ -19204,9 +19206,7 @@ describe('PostgreSQL schema migration', () => {
 						indexes: [childIndex, { ...rankIndex, unique: true }],
 					}),
 				];
-				await expect(
-					converge(target, desired, adoptExisting),
-				).resolves.toMatchObject({
+				await expect(converge(target, desired)).resolves.toMatchObject({
 					kind: 'partially-applied',
 					completedStepKeys: [
 						'converge:0:adoption',
@@ -19220,9 +19220,10 @@ describe('PostgreSQL schema migration', () => {
 				await (await getTestPool()).query(
 					`UPDATE "${target}".child SET rank = id`,
 				);
-				await expect(converge(target, desired, adoptExisting)).resolves.toEqual(
-					{ kind: 'applied', applied: ['create_index'] },
-				);
+				await expect(converge(target, desired)).resolves.toEqual({
+					kind: 'applied',
+					applied: ['create_index'],
+				});
 				await expectNoDrift(target, desired);
 			});
 
@@ -19237,9 +19238,7 @@ describe('PostgreSQL schema migration', () => {
 					plainParent,
 					childTable([fkTo('parent_id', 'parent')]),
 				];
-				await expect(
-					converge(target, desired, adoptExisting),
-				).resolves.toMatchObject({
+				await expect(converge(target, desired)).resolves.toMatchObject({
 					kind: 'partially-applied',
 					notStartedStepKeys: ['converge:4'],
 				});
@@ -19247,12 +19246,10 @@ describe('PostgreSQL schema migration', () => {
 					{ table: 'child', name: 'fk_child_parent_id', valid: false },
 				]);
 				await (await getTestPool()).query(`DELETE FROM "${target}".child`);
-				await expect(converge(target, desired, adoptExisting)).resolves.toEqual(
-					{
-						kind: 'applied',
-						applied: ['validate_constraint'],
-					},
-				);
+				await expect(converge(target, desired)).resolves.toEqual({
+					kind: 'applied',
+					applied: ['validate_constraint'],
+				});
 				await expectNoDrift(target, desired);
 			});
 
@@ -19279,13 +19276,172 @@ describe('PostgreSQL schema migration', () => {
 						indexes: [],
 					},
 				];
-				await expect(converge(target, desired, adoptExisting)).resolves.toEqual(
-					{
-						kind: 'applied',
-						applied: ['adopt_table', 'adopt_table', 'add_column'],
-					},
-				);
+				await expect(converge(target, desired)).resolves.toEqual({
+					kind: 'applied',
+					applied: ['adopt_table', 'adopt_table', 'add_column'],
+				});
 				await expectNoDrift(target, desired);
+			});
+
+			it('adds that column when the partition key is an expression', async () => {
+				const target = await restored(
+					'CREATE TABLE @.events (id integer NOT NULL) PARTITION BY RANGE ((id + 1))',
+					'CREATE TABLE @.events_low PARTITION OF @.events (PRIMARY KEY (id)) FOR VALUES FROM (0) TO (100)',
+				);
+				const columns = [intColumn('id'), intColumn('rank', true)];
+				const desired: TableIR[] = [
+					{ name: 'events', columns, foreignKeys: [], indexes: [] },
+					{
+						name: 'events_low',
+						columns,
+						primaryKey: 'id',
+						foreignKeys: [],
+						indexes: [],
+					},
+				];
+				await expect(converge(target, desired)).resolves.toEqual({
+					kind: 'applied',
+					applied: ['adopt_table', 'adopt_table', 'add_column'],
+				});
+				await expectNoDrift(target, desired);
+			});
+
+			it('refuses a partition whose inherited foreign key the model keeps there only', async () => {
+				const target = await restored(
+					createParent,
+					'CREATE TABLE @.events (id integer PRIMARY KEY, parent_id integer) PARTITION BY RANGE (id)',
+					'ALTER TABLE @.events ADD CONSTRAINT fk_events_parent_id FOREIGN KEY (parent_id) REFERENCES @.parent (id)',
+					'CREATE TABLE @.events_low PARTITION OF @.events FOR VALUES FROM (0) TO (100)',
+				);
+				const events = (foreignKeys: TableIR['foreignKeys']): TableIR => ({
+					name: 'events',
+					columns: [intColumn('id'), intColumn('parent_id', true)],
+					primaryKey: 'id',
+					foreignKeys,
+					indexes: [],
+					partition: { strategy: 'RANGE', columns: ['id'] },
+				});
+				const pool = await getTestPool();
+				const run = (tables: readonly TableIR[]) =>
+					migratePg(
+						pool,
+						{
+							physical: createPgPhysicalModel({
+								mode: 'logical',
+								model: model(tables),
+								schema: target,
+								fkAutoIndex: false,
+							}),
+						},
+						adoptExisting,
+					);
+				const key = fkTo('parent_id', 'parent');
+				await expect(run([plainParent, events([key])])).resolves.toMatchObject({
+					kind: 'applied',
+				});
+				const before = await eventCount(target);
+				await expect(
+					run([
+						plainParent,
+						events([]),
+						{
+							name: 'events_low',
+							columns: [intColumn('id'), intColumn('parent_id', true)],
+							primaryKey: 'id',
+							foreignKeys: [key],
+							indexes: [],
+						},
+					]),
+				).rejects.toMatchObject({ refusal: 'adoption-refused' });
+				expect(await eventCount(target)).toBe(before);
+			});
+
+			describe('two foreign keys to one table name in two schemas', () => {
+				async function twoTargets() {
+					const other = await restored(createParent);
+					const target = await restored(
+						createParent,
+						`CREATE TABLE @.child (id integer CONSTRAINT child_pk PRIMARY KEY, parent_id integer
+						 CONSTRAINT other_parent REFERENCES "${other}".parent (id))`,
+						createChildIndex,
+					);
+					const key = (name: string, schema?: string) => ({
+						name,
+						columns: ['parent_id'],
+						references: {
+							table: 'parent',
+							columns: ['id'],
+							...(schema === undefined ? {} : { schema }),
+						},
+					});
+					const run = (pool: pg.Pool) =>
+						migratePg(
+							pool,
+							{
+								physical: createPgPhysicalModel({
+									mode: 'physical',
+									model: model([
+										{ ...plainParent, primaryKeyName: 'parent_pkey' },
+										{
+											...childTable([
+												key('other_parent', other),
+												key('own_parent'),
+											]),
+											primaryKeyName: 'child_pk',
+										},
+									]),
+									schema: target,
+								}),
+								existingTableIndexes: 'build-in-transaction',
+							},
+							{ initialize: 'adopt-existing' },
+						);
+					return { other, target, run };
+				}
+
+				it('records the one that existed', async () => {
+					const { target, run } = await twoTargets();
+					const pool = await getTestPool();
+					await expect(run(pool)).resolves.toMatchObject({ kind: 'applied' });
+					const { rows } = await pool.query<{ names: string[] }>(
+						`SELECT ARRAY(SELECT key->>'name' FROM pg_catalog.jsonb_array_elements(declared->'shape'->'foreignKeys') key) AS names
+						 FROM "${target}".dbsp_ledger_event
+						 WHERE event_kind = 'adopt-intent' AND address_kind = 'table' AND address_name = 'child'`,
+					);
+					expect(rows).toEqual([{ names: ['other_parent'] }]);
+				});
+
+				it('refuses the adoption when the missing one changes before the table lock', async () => {
+					const { target, run } = await twoTargets();
+					const pool = await getTestPool();
+					let swapped = false;
+					const watched = interceptingPool(async (sql) => {
+						if (
+							!swapped &&
+							sql ===
+								`LOCK TABLE ONLY "${target}"."child" IN SHARE UPDATE EXCLUSIVE MODE`
+						) {
+							swapped = true;
+							await pool.query(
+								`ALTER TABLE "${target}".child DROP CONSTRAINT other_parent,
+								 ADD CONSTRAINT own_parent FOREIGN KEY (parent_id) REFERENCES "${target}".parent (id)`,
+							);
+						}
+						return undefined;
+					});
+					try {
+						await expect(run(watched)).rejects.toMatchObject({
+							refusal: 'adoption-refused',
+							detail: 'declared adoption for child refuses live shape mismatch',
+						});
+					} finally {
+						await watched.end();
+					}
+					expect(swapped).toBe(true);
+					await expect(foreignKeys(target)).resolves.toEqual([
+						{ table: 'child', name: 'own_parent', valid: true },
+					]);
+				});
 			});
 
 			const missingRankIndex = rankedChild({
@@ -19296,7 +19452,7 @@ describe('PostgreSQL schema migration', () => {
 				readonly statements: readonly string[];
 				readonly desired: readonly TableIR[];
 				readonly refused?: string;
-				readonly options?: { readonly initialize: 'adopt-existing' };
+				readonly withIndexes?: boolean;
 			}>([
 				{
 					name: 'another column type beside a missing index',
@@ -19320,7 +19476,7 @@ describe('PostgreSQL schema migration', () => {
 					name: 'a missing index without the index option',
 					statements: [createRankedChild, createChildIndex],
 					desired: [missingRankIndex],
-					options: { initialize: 'adopt-existing' },
+					withIndexes: false,
 				},
 				{
 					name: 'a missing CHECK',
@@ -19361,15 +19517,14 @@ describe('PostgreSQL schema migration', () => {
 				},
 			])(
 				'refuses $name and adopts nothing',
-				async ({
-					statements,
-					desired,
-					refused = 'child',
-					options = adoptExisting,
-				}) => {
+				async ({ statements, desired, refused = 'child', withIndexes }) => {
 					const target = await restored(...statements);
 					await expect(
-						converge(target, desired, options),
+						migratePg(
+							await getTestPool(),
+							programOf(target, desired, withIndexes),
+							adoptExisting,
+						),
 					).rejects.toMatchObject({
 						refusal: 'adoption-refused',
 						detail: `declared adoption for ${refused} refuses live shape mismatch`,
@@ -19384,22 +19539,18 @@ describe('PostgreSQL schema migration', () => {
 			it('refuses a missing index on an expression as on a managed table, before the adoption', async () => {
 				const target = await restored(createParent);
 				await expect(
-					converge(
-						target,
-						[
-							{
-								...plainParent,
-								indexes: [
-									{
-										name: 'parent_next_id',
-										columns: [],
-										expressions: ['(id + 1)'],
-									},
-								],
-							},
-						],
-						adoptExisting,
-					),
+					converge(target, [
+						{
+							...plainParent,
+							indexes: [
+								{
+									name: 'parent_next_id',
+									columns: [],
+									expressions: ['(id + 1)'],
+								},
+							],
+						},
+					]),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail:
@@ -19426,16 +19577,23 @@ describe('PostgreSQL schema migration', () => {
 					}
 					return undefined;
 				});
-				await expect(
-					migratePgInternal(
-						watched,
-						model([childTable([fkTo('parent_id', 'parent')]), plainParent]),
-						{ schema: target, ...adoptExisting },
-					),
-				).rejects.toMatchObject({
-					refusal: 'adoption-refused',
-					detail: expect.stringContaining('live shape mismatch'),
-				});
+				try {
+					await expect(
+						migratePg(
+							watched,
+							programOf(target, [
+								childTable([fkTo('parent_id', 'parent')]),
+								plainParent,
+							]),
+							adoptExisting,
+						),
+					).rejects.toMatchObject({
+						refusal: 'adoption-refused',
+						detail: 'declared adoption for child refuses live shape mismatch',
+					});
+				} finally {
+					await watched.end();
+				}
 				expect(appeared).toBe(true);
 				await expect(
 					liveIndexOid(target, 'child_parent_id_index'),
@@ -19444,7 +19602,6 @@ describe('PostgreSQL schema migration', () => {
 					`SELECT address_name FROM "${target}".dbsp_ledger_event WHERE event_kind = 'adopt'`,
 				);
 				expect(rows).toEqual([]);
-				await watched.end();
 			});
 		});
 

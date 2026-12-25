@@ -54,6 +54,7 @@ import {
 	indexReplacementPairs,
 } from '../ddl/migration-sql.js';
 import {
+	fkKey,
 	isLocalReference,
 	type LiveForeignKeyState,
 	needsDataMigration,
@@ -1462,25 +1463,29 @@ function adoptionAddition(
 }
 
 /** One key per difference of a table, to compare the plan with what the claim reads. */
-function adoptionDifferenceKeys(changes: readonly SchemaChange[]): string {
-	return JSON.stringify(
-		changes
-			.map((change) =>
-				JSON.stringify([
-					change.kind,
-					change.column ?? null,
-					indexForChange(change)?.name ?? null,
-					change.details,
-				]),
-			)
-			.sort(),
-	);
+function adoptionDifferenceKeys(
+	changes: readonly SchemaChange[],
+	schema: string,
+): readonly string[] {
+	return changes
+		.map((change) => {
+			const foreignKey = foreignKeyForChange(change);
+			return JSON.stringify([
+				change.kind,
+				change.column ?? null,
+				indexForChange(change)?.name ?? null,
+				foreignKey === undefined ? null : fkKey(foreignKey, schema),
+				change.details,
+			]);
+		})
+		.sort();
 }
 
 /** The declaration of a table without the parts that the call adds after its adoption. */
 function declarationWithout(
 	table: TableIR,
 	additions: readonly SchemaChange[],
+	schema: string,
 ): TableIR {
 	if (additions.length === 0) return table;
 	const columns = new Set(
@@ -1489,12 +1494,10 @@ function declarationWithout(
 		),
 	);
 	const indexes = additions.flatMap((change) => indexForChange(change) ?? []);
-	const keyOf = ({ columns: from, references }: ForeignKeyIR) =>
-		JSON.stringify([from, references.table, references.columns]);
 	const foreignKeys = new Set(
 		additions.flatMap((change) => {
 			const foreignKey = foreignKeyForChange(change);
-			return foreignKey === undefined ? [] : [keyOf(foreignKey)];
+			return foreignKey === undefined ? [] : [fkKey(foreignKey, schema)];
 		}),
 	);
 	return {
@@ -1509,7 +1512,7 @@ function declarationWithout(
 				),
 		),
 		foreignKeys: table.foreignKeys.filter(
-			(key) => !foreignKeys.has(keyOf(key)),
+			(key) => !foreignKeys.has(fkKey(key, schema)),
 		),
 	};
 }
@@ -3087,16 +3090,19 @@ export async function convergePgPhysical(
 		const plannedDifferences = new Map<string, string>();
 		// The plan of the whole model adds an inherited column on the parent only, so a
 		// partition that also lacks it shows no difference there.
-		const partitionedTables = new Set(
-			[...model.tables.values()].flatMap(({ name, partition }) =>
-				partition === undefined ? [] : [name],
+		const liveTables = (await plannedCatalogRead.introspected)?.tables;
+		const widenedTables = new Set(
+			diff.changes.flatMap(({ kind, table }) =>
+				kind === 'add_column' ? [table] : [],
 			),
 		);
-		const inheritedColumns = new Set(
-			diff.changes.flatMap(({ kind, table, column }) =>
-				kind === 'add_column' && partitionedTables.has(table) ? [column] : [],
-			),
-		);
+		const inheritsAddedColumn = (name: string) =>
+			liveTables
+				?.get(name)
+				?.catalog?.ancestors.some(
+					(ancestor) =>
+						ancestor.schema === schema && widenedTables.has(ancestor.name),
+				) === true;
 		const adoptableTables = [...model.tables.values()].filter((table) =>
 			standingAdoptionRelations === undefined
 				? table.adopt === true
@@ -3129,7 +3135,7 @@ export async function convergePgPhysical(
 			);
 			const differences =
 				ownChanges.length > 0 ||
-				table.columns.some(({ name }) => inheritedColumns.has(name)) ||
+				inheritsAddedColumn(physicalName) ||
 				table.primaryKey === undefined ||
 				table.primaryKey.length === 0
 					? (
@@ -3146,21 +3152,26 @@ export async function convergePgPhysical(
 							})
 						).changes.filter((change) => change.table === physicalName)
 					: ownChanges;
+			const differenceKeys = adoptionDifferenceKeys(differences, schema);
+			// A difference that only the whole plan shows is not one the claim can prove.
 			if (
 				!differences.every((change) =>
 					adoptionAddition(change, database, schema, existingTableIndexes),
+				) ||
+				!adoptionDifferenceKeys(ownChanges, schema).every((key) =>
+					differenceKeys.includes(key),
 				)
 			)
 				throw refusal(
 					'adoption-refused',
-					differences,
+					differences.length > 0 ? differences : ownChanges,
 					`declared adoption for ${physicalName} refuses live shape mismatch`,
 				);
-			plannedDifferences.set(physicalName, adoptionDifferenceKeys(differences));
+			plannedDifferences.set(physicalName, JSON.stringify(differenceKeys));
 			adoptionSteps.push(
 				createPgDeclaredAdoptionStep({
 					address,
-					table: declarationWithout(table, differences),
+					table: declarationWithout(table, differences, schema),
 					stepKey: `converge:${adoptionSteps.length}:adoption`,
 					order: adoptionSteps.length,
 					catalogueIdentity: admission.catalogueIdentity,
@@ -4101,8 +4112,13 @@ export async function convergePgPhysical(
 				// Exactly the parts that the plan adds: one that appeared since is refused.
 				return (
 					plannedDifferences.get(address.name) ===
-					adoptionDifferenceKeys(
-						compared.changes.filter((change) => change.table === address.name),
+					JSON.stringify(
+						adoptionDifferenceKeys(
+							compared.changes.filter(
+								(change) => change.table === address.name,
+							),
+							schema,
+						),
 					)
 				);
 			},

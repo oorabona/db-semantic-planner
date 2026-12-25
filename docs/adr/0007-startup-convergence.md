@@ -127,8 +127,9 @@ comparison converge plans with, re-run on the locked session inside the adoption
 lack columns, indexes and foreign keys that converge would add to a table it manages (#2052): the
 record holds the declaration without them, the claim refuses unless exactly those parts are missing,
 and the same call adds them after its adoptions. This lets a restored database start on a newer
-model. Any other mismatch found while planning refuses `adoption-refused` before anything is written. Each table is
-adopted in its own transaction, so a table that changes while its adoption runs is refused after
+model. Any other mismatch found while planning refuses before any adoption or addition, as
+`adoption-refused` or with the refusal a managed table gets; the ledger may have been initialized by
+then. Each table is adopted in its own transaction, so a table that changes while its adoption runs is refused after
 earlier tables of the same call were adopted; the next call skips those. The caller sets `adopt` for
 the one pass over an existing install and omits it afterwards. ADR 0008 adds a standing alternative:
 under `initialize: 'adopt-existing'`, every declared table and standalone sequence that exists is

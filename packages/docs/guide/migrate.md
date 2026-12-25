@@ -949,7 +949,8 @@ column that the backup does not have. One call adopts what exists and adds what 
 The parts that a call adds to a table it adopts are missing columns, indexes and foreign keys, each under the rules of
 a table converge already manages: an index needs `existingTableIndexes: 'build-in-transaction'`, for
 example (see [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables)).
-Every adoption comes first, then the additions and the new tables. Check mode lists all these steps.
+Every adoption comes first, then the additions and the new tables. Check mode lists all these steps once
+the schema has a current ledger; without one it refuses `ledger-absent`.
 
 Any other difference refuses the adoption while the call plans it, and the call then adopts and creates nothing: another type, a
 missing CHECK, a column that is `NOT NULL` only in the database, or a column or an index that the model does not
