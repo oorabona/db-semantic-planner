@@ -21338,17 +21338,17 @@ describe('PostgreSQL schema migration', () => {
 			});
 		});
 
-		/** What PostgreSQL refuses, by statement and code, while `work` runs. */
-		async function refusedDuring(work: (own: pg.Pool) => Promise<void>) {
+		/** The awaited statements that fail while `work` runs, with their code. */
+		async function failedDuring(work: (own: pg.Pool) => Promise<void>) {
 			const own = new pg.Pool({ connectionString: removalUrl, max: 1 });
-			const refused: unknown[] = [];
+			const failed: unknown[] = [];
 			own.on('connect', (client) => {
 				const query = client.query.bind(client) as (
 					...args: unknown[]
 				) => Promise<unknown>;
 				client.query = ((...args: unknown[]) =>
 					query(...args).catch((error: unknown) => {
-						refused.push([args[0], (error as { code?: unknown }).code]);
+						failed.push([args[0], (error as { code?: unknown }).code]);
 						throw error;
 					})) as typeof client.query;
 			});
@@ -21357,7 +21357,7 @@ describe('PostgreSQL schema migration', () => {
 			} finally {
 				await own.end();
 			}
-			return refused;
+			return failed;
 		}
 
 		it('sends no savepoint outside a transaction when nothing drifts (#2054)', () =>
@@ -21380,13 +21380,13 @@ describe('PostgreSQL schema migration', () => {
 					],
 				};
 				await migratePg(removalPool, plain, { initialize: 'pristine' });
-				const refused = await refusedDuring(async (own) => {
+				const failed = await failedDuring(async (own) => {
 					for (const mode of ['check', 'apply'] as const)
 						await expect(
 							migratePg(own, declared, { mode }),
 						).resolves.toMatchObject({ kind: 'no-drift' });
 				});
-				expect(refused).toEqual([]);
+				expect(failed).toEqual([]);
 			}));
 
 		/** Two applied tables and sequences; `work` then changes what is live. */
