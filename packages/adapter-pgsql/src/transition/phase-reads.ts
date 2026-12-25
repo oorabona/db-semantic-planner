@@ -17,7 +17,7 @@ function groupedText(read: PgRead): string {
 		(type, index) =>
 			`pg_catalog.unnest($${index + 1}::pg_catalog.${type === 'name' ? '_name' : '_text'})`,
 	);
-	return `SELECT asked.place::pg_catalog.int4 AS asked_place, answer.* FROM ROWS FROM (${lists.join(', ')}) WITH ORDINALITY AS asked (${columns.join(', ')}, place) CROSS JOIN LATERAL (${read.statement((position) => `asked.p${position}`)}) AS answer`;
+	return `SELECT asked.place::pg_catalog.text AS asked_place, answer.* FROM ROWS FROM (${lists.join(', ')}) WITH ORDINALITY AS asked (${columns.join(', ')}, place) CROSS JOIN LATERAL (${read.statement((position) => `asked.p${position}`)}) AS answer`;
 }
 
 /**

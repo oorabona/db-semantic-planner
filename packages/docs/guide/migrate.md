@@ -604,7 +604,7 @@ The comparison sends more queries when:
   default, and its `rejectedPredicates` field for a predicate. `dbsp verify` prints the message only.
   When PostgreSQL accepts an expression but refuses to read its own text a second time, the
   comparison goes on and can report a difference.
-- **The role may not create temporary tables.** Nothing is sent together, and the warnings and
+- **The role may not create temporary tables.** No expressions are sent together, and the warnings and
   refusals are the usual ones. The same holds for a session with `standard_conforming_strings` off
   when the database has a partial index and the model declares none.
 - **There is work to do.** Differences, objects without a ledger record and application steps have

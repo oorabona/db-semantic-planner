@@ -21222,26 +21222,43 @@ describe('PostgreSQL schema migration', () => {
 						await expect(
 							migratePg(database, declared, { initialize: 'pristine' }),
 						).resolves.toMatchObject({ kind: 'applied' });
-					const { result, sent } = await watched(url, (own) =>
-						migratePg(
-							own,
-							input.adopt
-								? { ...declared, requireAdoptionController: true }
-								: declared,
-							{
-								mode: 'check',
-								...(input.adopt ? { initialize: 'never' as const } : {}),
-							},
-						),
+					const chains: string[] = [];
+					const { result, sent } = await watched(
+						url,
+						(own) =>
+							migratePg(
+								own,
+								input.adopt
+									? { ...declared, requireAdoptionController: true }
+									: declared,
+								{
+									mode: 'check',
+									...(input.adopt ? { initialize: 'never' as const } : {}),
+								},
+							),
+						(sql, params) => {
+							if (isReadTogether(sql) && sql.includes('address_name = ')) {
+								const kinds = params[4] as string[];
+								chains.push(`${kinds.length / tables} ${[...new Set(kinds)]}`);
+							}
+							return undefined;
+						},
 					);
 					expect(result).toEqual({ kind: 'no-drift' });
-					// One read of the ledger for the controllers, inside their transaction.
-					const locked = sent.slice(
-						sent.findIndex((sql) => sql.startsWith('BEGIN ISOLATION')),
-						sent.indexOf('ROLLBACK'),
-					);
-					expect(input.adopt ? locked.filter(isReadTogether).length : 1).toBe(
-						1,
+					// Records read together, per table: each phase asks once for its own.
+					expect(chains).toEqual(
+						input.adopt
+							? [
+									'1 table', // the controllers
+									'1 table', // the recorded adoption indexes
+									'1 table', // the adopted tables
+									'1 sequence', // the adopted sequences
+									'1 sequence', // the declared sequences
+									'1 table', // the declared tables
+									'1 table', // the tables of the declared indexes
+									'3 index', // the declared indexes
+								]
+							: ['1 table', '1 sequence', '1 table', '1 table', '3 index'],
 					);
 					return sent;
 				});
@@ -21460,7 +21477,7 @@ describe('PostgreSQL schema migration', () => {
 				});
 			}));
 
-		it('stops when a read together fails for another reason', () =>
+		itGrouped('stops when a read together fails for another reason', () =>
 			applied(async (target) => {
 				const { result, sent } = await watched(
 					removalUrl,
@@ -21469,15 +21486,15 @@ describe('PostgreSQL schema migration', () => {
 							migratePg(own, program(target, orders(2)), { mode: 'check' }),
 						),
 					(sql) =>
-						sql.includes('address_name = ')
+						isReadTogether(sql) && sql.includes('address_name = ')
 							? `DO $$ BEGIN RAISE EXCEPTION 'canceled' USING ERRCODE = '57014'; END $$`
 							: undefined,
 				);
 				expect(result).toMatchObject({ message: 'canceled' });
-				expect(
-					sent.filter((sql) => sql.includes('address_name = ')),
-				).toHaveLength(1);
-			}));
+				const reads = sent.filter((sql) => sql.includes('address_name = '));
+				expect(reads.map(isReadTogether)).toEqual([true]);
+			}),
+		);
 
 		it('reads each table when an apply decides on it', () =>
 			applied(async (target) => {
