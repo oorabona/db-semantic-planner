@@ -80,9 +80,10 @@ function matrixAddresses() {
 	};
 }
 
-// The longest proof has 14 bounded statements (feature probe plus the 13
-// statement single-scope index proof) and two 5 s checkouts:
-// 14 * 10 s + 2 * 5 s = 150 s < 160 s.
+// The longest postcondition proof has 14 bounded statements (feature probe plus
+// the 13 statement single-scope index proof) and two 5 s checkouts:
+// 14 * 10 s + 2 * 5 s = 150 s < 160 s. The proofs that introspect send more
+// statements: for them, 160 s is only the limit after which the client is closed.
 // beforeAll has 4 statements and 3 checkouts: 4 * 10 s + 3 * 5 s = 55 s < 60 s.
 
 if (matrixDatabaseUrl === undefined)
@@ -262,9 +263,9 @@ async function withMatrixClient<T>(
 
 function matrixProof(
 	name: string,
-	work: (signal: AbortSignal) => Promise<void>,
+	work: (signal: AbortSignal, skip: (reason: string) => void) => Promise<void>,
 ): void {
-	it(name, async ({ signal }) => work(signal), testTimeoutMillis);
+	it(name, async ({ signal, skip }) => work(signal, skip), testTimeoutMillis);
 }
 
 matrixDescribe(matrixSuiteName, () => {
@@ -342,17 +343,25 @@ matrixDescribe(matrixSuiteName, () => {
 
 	matrixProof(
 		'reads the columns that information_schema shows, for each role',
-		async (signal) => {
+		async (signal, skip) => {
 			await withMatrixClient(signal, async (client) => {
 				const target = `${schema}_columns`;
 				const other = `${schema}_types`;
 				const role = (name: string) => `${schema}_${name}`;
 				await client.query('BEGIN');
 				try {
-					const { rows: version } = await client.query<{ virtual: boolean }>(
-						"SELECT current_setting('server_version_num')::int >= 180000 AS virtual",
+					const { rows: server } = await client.query<{
+						virtual: boolean;
+						superuser: boolean;
+					}>(
+						`SELECT current_setting('server_version_num')::int >= 180000 AS virtual,
+							current_setting('is_superuser') = 'on' AS superuser`,
 					);
-					const virtual = version[0]?.virtual === true;
+					const virtual = server[0]?.virtual === true;
+					// The roles and the foreign table need a superuser, which CI always has.
+					if (server[0]?.superuser !== true && expectedPgMajor === undefined) {
+						skip('the role of MATRIX_DATABASE_URL is not a superuser');
+					}
 					await client.query(`
 						CREATE ROLE ${role('owner')};
 						CREATE ROLE ${role('member')} INHERIT IN ROLE ${role('owner')};
@@ -389,14 +398,17 @@ matrixDescribe(matrixSuiteName, () => {
 						);
 						ALTER TABLE orders DROP COLUMN dropped;
 						CREATE TABLE borrowed (order_id int DEFAULT nextval('orders_id_seq'));
-						CREATE TABLE parts (n serial) PARTITION BY RANGE (n);
+						CREATE TABLE parts (n serial, own int) PARTITION BY RANGE (n);
 						CREATE TABLE parts_1 PARTITION OF parts FOR VALUES FROM (1) TO (2);
+						CREATE SEQUENCE own_seq AS int OWNED BY parts_1.own;
+						ALTER TABLE parts_1 ALTER own SET DEFAULT nextval('own_seq');
 						CREATE FOREIGN DATA WRAPPER ${role('wrapper')};
 						CREATE SERVER ${role('server')} FOREIGN DATA WRAPPER ${role('wrapper')};
 						CREATE FOREIGN TABLE remote (n serial) SERVER ${role('server')};
 						CREATE VIEW seen_orders AS SELECT id, mood, amount FROM orders;
+						ALTER VIEW seen_orders ALTER amount SET DEFAULT 7;
 						CREATE MATERIALIZED VIEW counted AS SELECT 1 AS a;
-						CREATE TABLE without_columns ();
+						CREATE TABLE no_columns ();
 						ALTER TABLE orders OWNER TO ${role('owner')};
 						REVOKE ALL ON orders FROM ${role('owner')};
 						GRANT USAGE ON SCHEMA ${target}, ${other} TO PUBLIC;
@@ -426,22 +438,23 @@ matrixDescribe(matrixSuiteName, () => {
 						// The default of the partition uses the sequence of its parent.
 						others: [
 							['parts', 'n', null, true],
+							['parts_1', 'own', 'own_seq', true],
 							['remote', 'n', 'remote_n_seq', true],
 						],
 					};
 					for (const [as, path, count, owned, empty] of [
-						[undefined, target, 32, [...serial.orders, ...serial.others], 1],
+						[undefined, target, 34, [...serial.orders, ...serial.others], true],
 						[
 							undefined,
 							'pg_catalog',
-							32,
+							34,
 							[...serial.orders, ...serial.others],
-							1,
+							true,
 						],
-						['owner', target, 25, serial.orders, 0],
-						['member', target, 25, serial.orders, 0],
-						['outsider', target, 0, [], 0],
-						['reader', target, 7, serial.orders, 0],
+						['owner', target, 25, serial.orders, false],
+						['member', target, 25, serial.orders, false],
+						['outsider', target, 0, [], false],
+						['reader', target, 7, serial.orders, false],
 					] as const) {
 						const label = `${as ?? 'creator'} with ${path}`;
 						await client.query(
@@ -494,39 +507,32 @@ matrixDescribe(matrixSuiteName, () => {
 							regenerable_sequence_name: null,
 							unqualified_sequence_name_matches: null,
 						};
-						expect(
-							read.rows.filter((row) => row.column_name !== null),
-							label,
-						).toEqual(
-							shown.rows.map((row) => {
-								const found = owned.find(
-									([table, column]) =>
-										table === row.table_name && column === row.column_name,
-								);
-								return {
-									...row,
-									...(found === undefined
-										? withoutSequence
-										: {
-												is_generated_sequence_default: true,
-												regenerable_sequence_name: found[2],
-												unqualified_sequence_name_matches: found[3],
-											}),
-								};
-							}),
-						);
-						expect(
-							read.rows.filter((row) => row.column_name === null),
-							label,
-						).toEqual(
-							Array.from({ length: empty }, () => ({
+						const expected = shown.rows.map((row) => {
+							const found = owned.find(
+								([table, column]) =>
+									table === row.table_name && column === row.column_name,
+							);
+							return {
+								...row,
+								...(found === undefined
+									? withoutSequence
+									: {
+											is_generated_sequence_default: true,
+											regenerable_sequence_name: found[2],
+											unqualified_sequence_name_matches: found[3],
+										}),
+							};
+						});
+						// The view does not show a table without columns: it comes after `borrowed`.
+						if (empty)
+							expected.splice(1, 0, {
 								...Object.fromEntries(
 									shown.fields.map(({ name }) => [name, null]),
 								),
-								table_name: 'without_columns',
+								table_name: 'no_columns',
 								...withoutSequence,
-							})),
-						);
+							});
+						expect(read.rows, label).toEqual(expected);
 					}
 				} finally {
 					await client.query('ROLLBACK');

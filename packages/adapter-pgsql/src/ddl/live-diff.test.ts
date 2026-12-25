@@ -323,7 +323,7 @@ class FakeLiveDiffClient {
 				rowCount: this.adoptionForeignKeys.length,
 			};
 		}
-		if (normalized.includes('FROM pg_index ix')) {
+		if (normalized.includes('AS namespace_occupant')) {
 			return {
 				rows: this.adoptionIndexes,
 				rowCount: this.adoptionIndexes.length,
