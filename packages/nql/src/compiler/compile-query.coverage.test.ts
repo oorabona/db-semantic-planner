@@ -3449,6 +3449,22 @@ describe('ORDER BY edge cases', () => {
 			'users | order by 2',
 			"Compile error: order by takes a column, and '2' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
 		],
+		[
+			"users | order by 'name'",
+			"Compile error: order by takes a column, and ''name'' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by true',
+			"Compile error: order by takes a column, and 'true' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by null',
+			"Compile error: order by takes a column, and 'NULL' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by id, lower(name)',
+			"Compile error: order by takes a column, and 'lower(name)' is a function call. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
 	])(
 		'ORDER BY refuses the expression of %s by naming it (#2009)',
 		(text, message) => {

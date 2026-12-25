@@ -498,7 +498,8 @@ WHERE NOT (employees.department_id = ANY ($1))
 ### ORDER BY
 
 Sort results by any column. Defaults to `asc`; specify `desc` for descending order. An expression there is refused,
-as in `group by`, and the message names it.
+as in `group by`: the message shows the expression when it can print it, and its kind otherwise. Over a `bind`, the
+checks of the bind come first: a column it does not project, a JSON operator or a window function is reported instead.
 
 ```nql
 posts | order by viewCount desc
@@ -746,8 +747,10 @@ SELECT role_edges.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id
 
 Aggregate functions combine with `group by` for per-group statistics. Here we count orders per customer.
 An aggregate also takes an expression of the row, such as `sum(price * quantity)`, except under `distinct`.
-`group by` takes columns: an expression there is refused, and the message names it, so compute it as a named
-output of a query, `| bind` it, and group the next query by that name.
+`group by` takes columns: an expression there is refused, so compute it as a named output of a query, `| bind` it,
+and group the next query by that name. The message shows the expression when it can print it, and its kind
+otherwise. Over a `bind`, the checks of the bind come first: a column it does not project, a JSON operator or a window
+function is reported instead.
 
 ```nql
 orders | group by customerId | select count(*)
