@@ -147,7 +147,7 @@ export {
 	severalBranchesMessage,
 } from './range-refusals.js';
 export {
-	getRangeModel,
+	getDeclaringModel,
 	getRelationalReadPlan,
 	getRelationalReadPolicy,
 } from './relational-read-plans.js';

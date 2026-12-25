@@ -76,7 +76,7 @@ import { recursionForm, testsNothing } from './recursive-predicates.js';
 import { type RelationRange, RelationRanges } from './relation-ranges.js';
 import {
 	getRelationalReadPolicy,
-	registerRangeModel,
+	registerDeclaringModel,
 	retainRelationalReadPolicy,
 } from './relational-read-plans.js';
 import { assertScalarBodyConstructs } from './scalar-body.js';
@@ -627,7 +627,6 @@ export function resolveConditionContext(
 		model,
 		...(mode?.localWriteRoot === root.id && { localWriteRoot: root }),
 	};
-	for (const range of rootScope) registerRangeModel(range, model);
 	let frame: OriginFrame = entryFrame;
 	if (mode?.inCallArgument)
 		frame = { parent: entryFrame, kind: 'call', ranges: [] };
@@ -642,6 +641,8 @@ export function resolveConditionContext(
 		}
 		return model;
 	};
+	/** The model that the adapter compiles the current query with. */
+	let compiledModel = model;
 	const callFrame = (): OriginFrame => ({
 		parent: frame,
 		kind: 'call',
@@ -994,6 +995,10 @@ export function resolveConditionContext(
 			range,
 			column: parts.join('.'),
 		};
+		// A captured relation keeps its model without changing the compiled one.
+		const declaring = modelFor(range);
+		if (declaring && declaring !== compiledModel)
+			registerDeclaringModel(operand, declaring);
 		return operand;
 	};
 	const pathFor = (
@@ -1094,6 +1099,11 @@ export function resolveConditionContext(
 			(scope) => writtenQualifiers.get(scope) ?? new Map(),
 		);
 		const relations = scopes.map((scope) => relationsOf.get(scope));
+		for (const range of scopes.flat()) {
+			const declaring = modelFor(range);
+			if (declaring && declaring !== bodyModel)
+				registerDeclaringModel(range, declaring);
+		}
 		const select = planNestedSelect(
 			query,
 			bodyModel,
@@ -1189,8 +1199,9 @@ export function resolveConditionContext(
 		if (!isExpressionBody) allocator.reserve(range.alias);
 		activeNames.add(range.alias);
 		const innerEnclosing = [enclosingScope(ranges), ...enclosing];
-		registerRangeModel(range, bodyModel);
 		const previousFrame = frame;
+		const previousModel = compiledModel;
+		compiledModel = bodyModel;
 		frame = {
 			parent: frame,
 			kind: 'query',
@@ -1251,6 +1262,7 @@ export function resolveConditionContext(
 		activeNames.delete(range.alias);
 		if (isExpressionBody) expressionNext.set(query.from, expressionPrior);
 		frame = previousFrame;
+		compiledModel = previousModel;
 		const defaultFilter = resolveScanDefaultFilter(
 			activeFilters,
 			range,
@@ -1502,8 +1514,6 @@ export function resolveConditionContext(
 			);
 		// A predicate rewritten from an inSubquery keeps the body's query root.
 		const token = mark(node, QUANTIFIER_SCOPE);
-		for (const opened of [...hopRanges.map((hop) => hop.to), ...innerRanges])
-			registerRangeModel(opened, model);
 		const relationFrame: OriginFrame =
 			mark(node, REWRITTEN_SUBQUERY) !== undefined
 				? {

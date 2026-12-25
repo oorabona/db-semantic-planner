@@ -20,7 +20,7 @@ export interface StatementRange {
 	readonly included?: true;
 	/** In an enclosing query: its alias in that FROM, or its table without one. */
 	readonly emittedAs?: string;
-	/** The model that declares the range, when it belongs to an enclosing query. */
+	/** In an enclosing query: the model that declares it, when it is another one. */
 	readonly model?: ModelIR | undefined;
 }
 
