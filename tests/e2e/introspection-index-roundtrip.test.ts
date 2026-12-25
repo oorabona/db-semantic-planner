@@ -237,7 +237,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			`);
 			return await createPgAdapter(client, {
 				borrowedClient: true,
-			}).introspect({ schema: SOURCE });
+			}).introspect({ schema: SOURCE, allColumns: true });
 		} finally {
 			try {
 				await client.query('ROLLBACK');
@@ -516,28 +516,40 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 		);
 		expect(all.getTable('employees')).toBeDefined();
 		expect(all.getTable('employees')?.uniqueConstraints).toBeUndefined();
-		const deferred = {
-			name: 'employees_deferred',
-			columns: ['area', 'badge'],
-			deferrable: true,
-			initiallyDeferred: true,
-		};
-		for (const [columns, expected] of [
-			['area', new Map()],
-			['area, code', new Map()],
-			['area, badge', new Map([['employees', [deferred]]])],
-		] as const)
+		// A role that may select some columns only still reads every constraint.
+		for (const columns of ['area', 'area, code', 'area, badge'])
 			expect(
 				(await introspectAsReader(columns, 'employees')).uniqueConstraints,
-			).toEqual(expected);
+			).toEqual(
+				new Map([
+					[
+						'employees',
+						[
+							{
+								name: 'employees_deferred',
+								columns: ['area', 'badge'],
+								deferrable: true,
+								initiallyDeferred: true,
+							},
+							{
+								name: 'employees_pair',
+								columns: ['code', 'area'],
+								include: ['note'],
+								nullsNotDistinct: true,
+							},
+						],
+					],
+				]),
+			);
 	});
 
-	it('leaves out a constraint on a column the role cannot read', async () => {
+	it('keeps a constraint on a column the role cannot select', async () => {
 		await createSource(
 			`CREATE TABLE $s.employees (area integer, code integer, CONSTRAINT employees_pair UNIQUE (area, code))`,
 		);
 		expect(render(await introspectAsReader('area', 'employees'))).toEqual([
-			`CREATE TABLE "${COPY}"."employees" (\n  "area" INT4\n);`,
+			`CREATE TABLE "${COPY}"."employees" (\n  "area" INT4,\n  "code" INT4\n);`,
+			`ALTER TABLE "${COPY}"."employees" ADD CONSTRAINT "employees_pair" UNIQUE ("area", "code");`,
 		]);
 	});
 
@@ -740,6 +752,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 
 			expect((await introspectAsReader('r', 'room')).warnings).toEqual([
 				'Table "room" has no primary key',
+				'Table "room" has columns this role cannot select: "valid"',
 				warning,
 			]);
 		});

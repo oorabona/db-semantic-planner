@@ -299,7 +299,10 @@ const scenarios: Record<string, () => Promise<unknown>> = {
 				...args: unknown[]
 			) => Promise<unknown>;
 			client.query = ((sql: unknown, ...args: unknown[]) => {
-				if (typeof sql !== 'string' || !sql.includes('information_schema'))
+				if (
+					typeof sql !== 'string' ||
+					!sql.includes('AS is_generated_sequence_default')
+				)
 					return query(sql, ...args);
 				client.query = query as typeof client.query;
 				return loseDuring(query(sleep));

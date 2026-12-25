@@ -1043,6 +1043,8 @@ async function compareConvergeMaskedSchema(input: {
 			schema: input.physical.schema,
 			dbCasing: 'preserve',
 			physical: input.physical,
+			// Convergence compares the columns information_schema shows the role.
+			informationSchemaView: true,
 			externalIndexMask: input.externalIndexes,
 			...(input.ownership === undefined
 				? {}
