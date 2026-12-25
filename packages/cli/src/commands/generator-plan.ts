@@ -61,6 +61,7 @@ import type {
 import type { Pool } from 'pg';
 import { createDbConnection } from '../utils/db-utils.js';
 import { loadSchema } from '../utils/schema-loader.js';
+import { isUndeclaredIdentity } from '../verifier.js';
 import type { PlanResult } from './plan.js';
 
 export interface GeneratorPlanMaterial {
@@ -586,11 +587,33 @@ export async function runGeneratorPlan(input: {
 				ignoreUnmanagedExtensions: true,
 			},
 		);
+		// The adoption or the replacement of a table decides about its identities.
+		const lifecycleTables = new Set(
+			[...loaded.model.tables.values()].flatMap((table) =>
+				table.adopt === true || table.replace === true
+					? [physicalTable(table.name)]
+					: [],
+			),
+		);
+		const keptIdentities = compared.changes.filter(
+			(change) =>
+				isUndeclaredIdentity(change) && !lifecycleTables.has(change.table),
+		);
+		const warnings =
+			keptIdentities.length === 0
+				? {}
+				: {
+						warnings: [
+							`Identity kept, which a schema file cannot declare: ${keptIdentities.map(({ table, column }) => `"${table}"."${column}"`).join(', ')}. To remove one, run ALTER TABLE … ALTER COLUMN … DROP IDENTITY.`,
+						],
+					};
 		// An undeclared partition of a table that stays is reported, never changed.
 		const diff = managedSchemaDiff({
 			...compared,
 			changes: compared.changes.filter(
-				({ kind }) => kind !== 'undeclared_partition',
+				(change) =>
+					change.kind !== 'undeclared_partition' &&
+					!keptIdentities.includes(change),
 			),
 		});
 		const declaredLifecycleWork = [...loaded.model.tables.values()].some(
@@ -691,6 +714,7 @@ export async function runGeneratorPlan(input: {
 				persisted: false,
 				runId: null,
 				planDigest: null,
+				...warnings,
 			};
 		}
 		const adoptionPhysicalNames = new Map<string, string>();
@@ -1165,6 +1189,7 @@ export async function runGeneratorPlan(input: {
 			planDigest,
 			plan: plan as unknown as InProcessProvenPlan,
 			sql: render({ steps }, planDigest),
+			...warnings,
 			...(readdresses.length === 0
 				? {}
 				: { readdressedTables: readdresses.map((change) => change.table) }),

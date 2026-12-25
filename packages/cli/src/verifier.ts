@@ -14,7 +14,7 @@ import {
 	type SchemaDiff,
 } from '@dbsp/adapter-pgsql';
 import { foreignKeyDifference } from '@dbsp/adapter-pgsql/internal';
-import type { ForeignKeyIR } from '@dbsp/types';
+import type { ColumnIR, ForeignKeyIR } from '@dbsp/types';
 
 // ============================================================================
 // Types
@@ -222,6 +222,14 @@ function changesForeignKeyDeletion(change: SchemaChange): boolean {
 	);
 }
 
+/** `schema()` cannot declare an identity, so its absence does not ask to remove the live one. */
+export function isUndeclaredIdentity(change: SchemaChange): boolean {
+	return (
+		change.kind === 'alter_column_identity' &&
+		(change.meta?.column as ColumnIR | undefined)?.identity === undefined
+	);
+}
+
 function changeToDriftIssue(change: SchemaChange): DriftIssue {
 	const mapping = CHANGE_TO_DRIFT[change.kind] ?? {
 		type: 'type_mismatch' as DriftType,
@@ -261,7 +269,9 @@ function changeToDriftIssue(change: SchemaChange): DriftIssue {
 				: mapping.type,
 		table: change.table,
 		...(change.column !== undefined ? { column: change.column } : {}),
-		message: change.details,
+		message: isUndeclaredIdentity(change)
+			? `Column "${change.column}" is an identity column, which a schema file cannot declare`
+			: change.details,
 	};
 }
 

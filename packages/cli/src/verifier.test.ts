@@ -134,6 +134,51 @@ describe('verify (via compareSchemata)', () => {
 		).toEqual([[type, severity, change.details]]);
 	});
 
+	it.each([
+		[
+			undefined,
+			'Column "id" is an identity column, which a schema file cannot declare',
+		],
+		['always', 'Change identity of "id" to always'],
+	] as const)(
+		'reports a live identity without suggesting its removal (declared: %s)',
+		(identity, message) => {
+			const users = (live: 'always' | 'byDefault' | undefined) =>
+				makeModel([
+					[
+						'users',
+						makeTable({
+							name: 'users',
+							columns: [
+								{
+									name: 'id',
+									type: 'integer',
+									nullable: false,
+									...(live === undefined ? {} : { identity: live }),
+								},
+							],
+							primaryKey: 'id',
+						}),
+					],
+				]);
+			const result = verifyFromDiff(
+				compareSchemata(users(identity), users('byDefault')),
+				[],
+				[],
+			);
+			expect(result.valid).toBe(true);
+			expect(result.issues).toEqual([
+				{
+					type: 'identity_mismatch',
+					severity: 'warning',
+					table: 'users',
+					column: 'id',
+					message,
+				},
+			]);
+		},
+	);
+
 	describe('table-level drift', () => {
 		it('should detect missing table in database', () => {
 			const schemaModel = makeModel([
