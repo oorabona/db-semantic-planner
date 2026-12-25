@@ -1,4 +1,4 @@
-// Proof + regression tests for planner perf fixes: FIND-051, FIND-052, FIND-053
+// Proof + regression tests for planner perf fixes: FIND-051, FIND-052
 import { describe, expect, it } from 'vitest';
 import { ref, schema } from './dx/schema.js';
 import type { QueryIntent } from './index.js';
@@ -7,32 +7,6 @@ import { plan } from './planner.js';
 // ---------------------------------------------------------------------------
 // Shared test schemas
 // ---------------------------------------------------------------------------
-
-/**
- * Schema with multiple relations to exercise extractCTEs (FIND-053).
- * Two foreign keys from posts → categories, so accessing both triggers CTE extraction.
- */
-const cteSchema = schema({
-	categories: {
-		id: { type: 'integer', primaryKey: true },
-		name: 'string',
-	},
-	posts: {
-		id: { type: 'integer', primaryKey: true },
-		primaryCategoryId: ref('categories', {
-			as: 'primaryCategory',
-			inverse: 'primaryPosts',
-			nullable: true,
-		}),
-		secondaryCategoryId: ref('categories', {
-			as: 'secondaryCategory',
-			inverse: 'secondaryPosts',
-			nullable: true,
-		}),
-		title: 'string',
-		active: 'boolean',
-	},
-}).model;
 
 /**
  * Schema for basic include to exercise decisions array (FIND-051).
@@ -153,98 +127,6 @@ describe('plan() — isAmbiguous metadata flag (FIND-052)', () => {
 		expect(report.metadata.isAmbiguous).toBe(false);
 		// decisions array is frozen (proves FIND-051 + FIND-052 interact correctly)
 		expect(Object.isFrozen(report.decisions)).toBe(true);
-	});
-});
-
-// ---------------------------------------------------------------------------
-// FIND-053: extractCTEs O(1) lookup structures (Map + Set)
-// ---------------------------------------------------------------------------
-
-describe('plan() — extractCTEs with pre-built Map+Set lookups (FIND-053)', () => {
-	it('extracts CTE for a relation accessed >= cteThreshold times', () => {
-		// Access primaryCategory twice in the intent (via include + where filter)
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [
-				{ relation: 'primaryCategory' },
-				{ relation: 'secondaryCategory' },
-			],
-		};
-
-		// Enable CTEs with threshold=2 (default)
-		const report = plan(intent, cteSchema, {
-			enableCTEs: true,
-			cteThreshold: 2,
-		});
-
-		// Decisions must include include-strategy entries for both relations
-		const incDecisions = report.decisions.filter(
-			(d) => d.type === 'include-strategy',
-		);
-		expect(incDecisions.length).toBeGreaterThanOrEqual(2);
-
-		// The report must be frozen and semantically valid
-		expect(Object.isFrozen(report)).toBe(true);
-		expect(Object.isFrozen(report.decisions)).toBe(true);
-	});
-
-	it('CTE extraction is skipped when threshold is not met', () => {
-		// With threshold=3 and only 1 access, no CTE extraction should occur.
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'primaryCategory' }],
-		};
-
-		const report = plan(intent, cteSchema, {
-			enableCTEs: true,
-			cteThreshold: 3,
-		});
-
-		// No CTE extraction decision: only 1 access, threshold requires 3
-		const cteDecisions = report.decisions.filter(
-			(d) => d.type === 'cte-extraction',
-		);
-		expect(cteDecisions).toHaveLength(0);
-	});
-
-	it('CTE output is identical with pre-built Map vs linear scan — golden regression', () => {
-		// Run the same query twice and verify the decisions are stable (deterministic).
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [
-				{ relation: 'primaryCategory' },
-				{ relation: 'secondaryCategory' },
-			],
-		};
-
-		const r1 = plan(intent, cteSchema, { enableCTEs: true, cteThreshold: 2 });
-		const r2 = plan(intent, cteSchema, { enableCTEs: true, cteThreshold: 2 });
-
-		// Decisions are structurally identical between two runs (deterministic)
-		expect(r1.decisions.length).toBe(r2.decisions.length);
-		for (let i = 0; i < r1.decisions.length; i++) {
-			expect(r1.decisions[i]!.type).toBe(r2.decisions[i]!.type);
-			expect(r1.decisions[i]!.choice).toBe(r2.decisions[i]!.choice);
-		}
-
-		// CTEs are also stable
-		expect(r1.ctes.length).toBe(r2.ctes.length);
-	});
-
-	it('plan with no CTEs threshold: cte array is empty when enableCTEs=false', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'primaryCategory' }],
-		};
-
-		const report = plan(intent, cteSchema, { enableCTEs: false });
-
-		expect(report.ctes).toHaveLength(0);
-		expect(Object.isFrozen(report.ctes)).toBe(true);
 	});
 });
 

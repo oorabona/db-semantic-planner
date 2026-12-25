@@ -144,24 +144,6 @@ describe('planner coverage', () => {
 		expect(explosionWarning).toBeUndefined();
 	});
 
-	it('should skip CTE extraction when enableCTEs is false', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			where: {
-				kind: 'and',
-				conditions: [
-					{ kind: 'exists', relation: 'author' },
-					{ kind: 'exists', relation: 'author' },
-				],
-			},
-		};
-
-		const report = plan(intent, testSchema, { enableCTEs: false });
-
-		expect(report.ctes.length).toBe(0);
-	});
-
 	it('should optimize IN subquery to EXISTS', () => {
 		const intent: QueryIntent = {
 			type: 'select',
@@ -434,46 +416,6 @@ describe('planner coverage', () => {
 
 		const report = plan(intent, testSchema);
 		expect(report.rootTable).toBe('users');
-	});
-
-	it('should handle CTE extraction when relation accessed multiple times', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			where: {
-				kind: 'and',
-				conditions: [
-					{
-						kind: 'relationFilter',
-						relation: 'author',
-						where: {
-							kind: 'comparison',
-							field: 'name',
-							operator: 'eq',
-							value: 'Alice',
-						},
-					},
-					{
-						kind: 'relationFilter',
-						relation: 'author',
-						where: {
-							kind: 'comparison',
-							field: 'active',
-							operator: 'eq',
-							value: true,
-						},
-					},
-				],
-			},
-		};
-
-		const report = plan(intent, testSchema, {
-			enableCTEs: true,
-			cteThreshold: 2,
-		});
-
-		// The author relation is accessed 2 times, should produce CTE extraction
-		expect(report.ctes.length).toBeGreaterThanOrEqual(1);
 	});
 
 	it('should handle include with strategy override (flat + limit → lateral)', () => {
@@ -1224,58 +1166,6 @@ describe('planner coverage', () => {
 
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
-	});
-
-	// ==================================================================
-	// NEW: CTE extraction skip for json_agg strategy
-	// ==================================================================
-
-	it('should skip CTE extraction when include strategy is json_agg', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			where: {
-				kind: 'and',
-				conditions: [
-					{
-						kind: 'relationFilter',
-						relation: 'author',
-						where: {
-							kind: 'comparison',
-							field: 'name',
-							operator: 'eq',
-							value: 'Alice',
-						},
-					},
-					{
-						kind: 'relationFilter',
-						relation: 'author',
-						where: {
-							kind: 'comparison',
-							field: 'name',
-							operator: 'eq',
-							value: 'Bob',
-						},
-					},
-				],
-			},
-			include: [{ relation: 'author' }],
-		};
-
-		const report = plan(intent, testSchema, {
-			enableCTEs: true,
-			cteThreshold: 2,
-			dialectCapabilities: {
-				name: 'PostgreSQL',
-				supportsJsonAgg: true,
-				supportsLateralJoin: true,
-				supportsRecursiveCTE: true,
-			},
-		});
-
-		// json_agg strategy for include means CTE extraction should be skipped
-		// for that relation path
-		expect(report.rootTable).toBe('posts');
 	});
 
 	// ==================================================================

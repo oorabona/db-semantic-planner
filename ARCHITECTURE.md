@@ -89,7 +89,7 @@ type PlanReport = {
   rootTable: string;
   intent: QueryIntent;       // Original intent (for observability)
   decisions: PlanDecision[];  // Typed decisions for the adapter
-  ctes: CteDefinition[];     // Extracted CTEs
+  ctes: CteDefinition[];     // CTEs of recursive includes
   warnings: string[];        // Planner warnings
 };
 ```

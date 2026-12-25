@@ -228,7 +228,6 @@ function getPedagogicalNote(
 	const hasJsonAgg = decisions.some(
 		(d) => d.choice === 'json_agg' || d.choice === 'json-subquery',
 	);
-	const hasCte = decisions.some((d) => d.type === 'cte-extraction');
 	const hasWhere = /\|\s*where\b/.test(nql);
 	const hasOrderLimit = /\|\s*order\s+by\b/.test(nql) || /\|\s*limit\b/.test(nql);
 
@@ -312,14 +311,6 @@ function getPedagogicalNote(
 			'Subqueries in NQL compose naturally — the inner query is just another NQL pipe expression ' +
 			'inside parentheses. The planner compiles it as a correlated or uncorrelated subquery ' +
 			'depending on context, handling aliasing and parameter numbering automatically.'
-		);
-	}
-
-	if (hasCte) {
-		return (
-			'The planner extracted a Common Table Expression (CTE) to make the query more efficient ' +
-			'and readable. CTEs are a powerful SQL pattern, but writing them manually requires ' +
-			'careful scoping. NQL generates them when the query structure benefits from it.'
 		);
 	}
 
