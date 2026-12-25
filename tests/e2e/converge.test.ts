@@ -19103,12 +19103,39 @@ describe('PostgreSQL schema migration', () => {
 					kind: 'applied',
 					applied: steps,
 				});
+				const { rows: adopted } = await (await getTestPool()).query(
+					`SELECT address_name FROM "${target}".dbsp_ledger_event
+					 WHERE event_kind = 'adopt' ORDER BY recorded_at`,
+				);
+				expect(adopted.map(({ address_name }) => address_name)).toEqual([
+					'parent',
+					'child',
+					'child_parent_id_index',
+				]);
 				await expect(
 					liveIndexOid(target, 'child_parent_id_index'),
 				).resolves.toBe(kept);
 				await expect(
 					liveIndexOid(target, 'child_rank_index'),
 				).resolves.not.toBeNull();
+				await expectNoDrift(target, desired);
+			});
+
+			it('adopts and completes a table in one call when the schema has no ledger', async () => {
+				const target = await indexSchema();
+				await (await getTestPool()).query(
+					`CREATE TABLE "${target}".child (id integer PRIMARY KEY, parent_id integer)`,
+				);
+				const desired = [rankedChild({ indexes: [childIndex, rankIndex] })];
+				await expect(converge(target, desired)).resolves.toEqual({
+					kind: 'applied',
+					applied: [
+						'adopt_table',
+						'add_column',
+						'create_index',
+						'create_index',
+					],
+				});
 				await expectNoDrift(target, desired);
 			});
 
@@ -19332,6 +19359,7 @@ describe('PostgreSQL schema migration', () => {
 								schema: target,
 								fkAutoIndex: false,
 							}),
+							...buildOption,
 						},
 						adoptExisting,
 					);
@@ -19349,10 +19377,16 @@ describe('PostgreSQL schema migration', () => {
 							columns: [intColumn('id'), intColumn('parent_id', true)],
 							primaryKey: 'id',
 							foreignKeys: [key],
-							indexes: [],
+							indexes: [childIndex],
 						},
 					]),
-				).rejects.toMatchObject({ refusal: 'adoption-refused' });
+				).rejects.toMatchObject({
+					refusal: 'adoption-refused',
+					changes: [
+						{ kind: 'create_index', table: 'events_low' },
+						{ kind: 'add_foreign_key', table: 'events_low' },
+					],
+				});
 				expect(await eventCount(target)).toBe(before);
 			});
 
@@ -19537,9 +19571,14 @@ describe('PostgreSQL schema migration', () => {
 			);
 
 			it('refuses a missing index on an expression as on a managed table, before the adoption', async () => {
-				const target = await restored(createParent);
+				const target = await restored(
+					createParent,
+					createChild,
+					createChildIndex,
+				);
 				await expect(
 					converge(target, [
+						childTable(),
 						{
 							...plainParent,
 							indexes: [

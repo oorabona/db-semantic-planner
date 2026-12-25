@@ -3154,17 +3154,21 @@ export async function convergePgPhysical(
 					: ownChanges;
 			const differenceKeys = adoptionDifferenceKeys(differences, schema);
 			// A difference that only the whole plan shows is not one the claim can prove.
+			const unproven = ownChanges.filter(
+				(change) =>
+					!differenceKeys.includes(
+						adoptionDifferenceKeys([change], schema)[0]!,
+					),
+			);
 			if (
+				unproven.length > 0 ||
 				!differences.every((change) =>
 					adoptionAddition(change, database, schema, existingTableIndexes),
-				) ||
-				!adoptionDifferenceKeys(ownChanges, schema).every((key) =>
-					differenceKeys.includes(key),
 				)
 			)
 				throw refusal(
 					'adoption-refused',
-					differences.length > 0 ? differences : ownChanges,
+					[...differences, ...unproven],
 					`declared adoption for ${physicalName} refuses live shape mismatch`,
 				);
 			plannedDifferences.set(physicalName, JSON.stringify(differenceKeys));

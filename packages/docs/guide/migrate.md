@@ -990,8 +990,9 @@ const program = {
 } as const;
 
 const result = await migratePg(pool, program, { initialize: 'adopt-existing' });
-if (result.kind !== 'applied') throw new Error(`expected applied, got ${result.kind}`);
-// result.applied: ['adopt_table', 'add_column', 'create_index']
+if (result.kind !== 'applied' && result.kind !== 'no-drift')
+  throw new Error(`expected a converged schema, got ${result.kind}`);
+// The first call applies 'adopt_table', 'add_column' and 'create_index'; the next ones find no drift.
 ```
 
 ## Going back to version 13.2.0
