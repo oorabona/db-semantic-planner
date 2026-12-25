@@ -21,7 +21,7 @@ import {
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,
 	lockPgJournalRun,
-	modelForDeclaredAdoption,
+	modelForRecordedAdoption,
 } from '@dbsp/adapter-pgsql/internal';
 import {
 	acquireExclusiveTransitionLease,
@@ -933,7 +933,14 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 	const line = `${escapeDiagnosticText(result.outcome)}: ${escapeDiagnosticText(result.runId)}`;
 	if (result.refusal) {
 		if ('address' in result.refusal)
-			return formatPreAppendRefusalHuman(line, result.refusal);
+			return [
+				formatPreAppendRefusalHuman(line, result.refusal),
+				...('result' in result &&
+				result.outcome === 'destructive-authority-refused' &&
+				'detail' in result.result
+					? [`detail: ${escapeDiagnosticText(String(result.result.detail))}`]
+					: []),
+			].join('\n');
 		return [
 			line,
 			`refusal: ${escapeDiagnosticText(result.refusal.cause)}`,
@@ -1448,7 +1455,7 @@ async function runApplyInternal(
 								// Outcome protocol provides its claimed pg session here. It is
 								// intentionally not the outer pool held by runApply.
 								executor,
-								model: modelForDeclaredAdoption(step.lifecycle.shape),
+								model: modelForRecordedAdoption(step.lifecycle.shape),
 								schema: recordedSchema,
 								dbCasing: material.dbCasing,
 								...(catalogRead === undefined ? {} : { catalogRead }),
@@ -1483,9 +1490,16 @@ async function runApplyInternal(
 						? defaultRefusal
 						: {
 								...defaultRefusal,
+								...(execution.outcome === 'destructive-authority-refused' &&
+								execution.refusal?.address !== undefined
+									? { address: execution.refusal.address }
+									: {}),
 								refusal: {
 									...defaultRefusal.refusal,
 									withheldAuthority,
+									...(withheldAuthority === 'destructive ownership authority'
+										? { state: 'unknown' as const }
+										: {}),
 								},
 							};
 				result = generatorApplyCommandResult(

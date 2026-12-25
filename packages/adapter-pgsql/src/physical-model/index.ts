@@ -302,6 +302,13 @@ export function logicalIndexSources(physical: PgPhysicalModel | undefined) {
 	return authored;
 }
 
+/** The name that the database gives to a table or a column of a schema. */
+export function pgDatabaseName(name: string, casing: DbCasing): string {
+	return truncateIdentifier(
+		getNamingPluginForDbCasing(casing).toDatabase(name),
+	);
+}
+
 /** The only PostgreSQL templates for dbsp-selected constraint names. */
 export function pgPrimaryKeyName(table: string): string {
 	return truncateIdentifier(`pk_${table}`);

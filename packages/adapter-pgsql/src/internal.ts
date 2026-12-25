@@ -18,6 +18,7 @@ export {
 	comparePgDatabaseSchema,
 	comparePgDeclaredAdoptionSchema,
 	modelForDeclaredAdoption,
+	modelForRecordedAdoption,
 	type PgAdoptionComparisonExecutor,
 } from './ddl/live-diff.js';
 export {

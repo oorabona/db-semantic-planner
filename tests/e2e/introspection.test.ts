@@ -114,6 +114,104 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		}
 	});
 
+	it('lists sequences, enums, checks and policies by name (#2064)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE SCHEMA introspection_order;
+				SET LOCAL search_path = introspection_order;
+				CREATE SEQUENCE ticket_seq; CREATE SEQUENCE badge_seq; CREATE SEQUENCE "Badge_seq";
+				CREATE TYPE status AS ENUM ('open'); CREATE TYPE grade AS ENUM ('a');
+				CREATE TABLE employees (id integer,
+					CONSTRAINT upper_bound CHECK (id < 9), CONSTRAINT lower_bound CHECK (id > 0));
+				CREATE POLICY writers ON employees; CREATE POLICY readers ON employees;
+			`);
+			const model = await createPgAdapter(client, {
+				borrowedClient: true,
+			}).introspect({ schema: 'introspection_order' });
+			const employees = model.getTable('employees');
+			expect({
+				sequences: [...(model.sequences?.keys() ?? [])],
+				enums: [...(model.enums?.keys() ?? [])],
+				checks: employees?.checkConstraints?.map(({ name }) => name),
+				policies: employees?.policies?.map(({ name }) => name),
+			}).toEqual({
+				sequences: ['Badge_seq', 'badge_seq', 'ticket_seq'],
+				enums: ['grade', 'status'],
+				checks: ['lower_bound', 'upper_bound'],
+				policies: ['readers', 'writers'],
+			});
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
+	it('reads the roles of a policy, and none for a policy of every role', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE ROLE z_introspected; CREATE ROLE a_introspected;
+				CREATE SCHEMA introspection_roles;
+				CREATE TABLE introspection_roles.employees (id integer);
+				CREATE POLICY open_to_all ON introspection_roles.employees;
+				CREATE POLICY restricted ON introspection_roles.employees
+					TO z_introspected, a_introspected;
+			`);
+			const { model } = await getSchemaFromDb(
+				createPgAdapter(client, { borrowedClient: true }),
+				{ schema: 'introspection_roles' },
+			);
+			expect(model.getTable('employees')?.policies).toEqual([
+				{ name: 'open_to_all', command: 'ALL' },
+				{
+					name: 'restricted',
+					command: 'ALL',
+					roles: ['a_introspected', 'z_introspected'],
+				},
+			]);
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
+	it('refuses the roles of a policy that the client does not read as an array', async () => {
+		const client = await (await getTestPool()).connect();
+		const send = client.query.bind(client) as (
+			...args: unknown[]
+		) => Promise<{ rows: Record<string, unknown>[] }>;
+		const query = vi.spyOn(client, 'query').mockImplementation((async (
+			...args: unknown[]
+		) => {
+			const result = await send(...args);
+			for (const row of result.rows ?? [])
+				if ('policy_name' in row) row.roles = '{app_user}';
+			return result;
+		}) as never);
+		try {
+			await client.query(`
+				BEGIN;
+				CREATE SCHEMA introspection_roles;
+				CREATE TABLE introspection_roles.employees (id integer);
+				CREATE POLICY readers ON introspection_roles.employees;
+			`);
+			await expect(
+				createPgAdapter(client, { borrowedClient: true }).introspect({
+					schema: 'introspection_roles',
+				}),
+			).rejects.toThrow(
+				'Cannot read the roles of policy "readers" on table "employees": the pool does not parse text[] as an array.',
+			);
+		} finally {
+			query.mockRestore();
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
 	it('describes the indexes of a schema once, not once per relation (#1952)', async () => {
 		const pool = await getTestPool();
 		const client = await pool.connect();
@@ -365,12 +463,13 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const adapter = await createPgsqlAdapterForSchema(SCHEMA);
 			const schema = await getSchemaFromDb(adapter, { schema: SCHEMA });
 
-			// authors table has: id (serial → number), name (varchar → string), bio (text), email (varchar)
-			// Note: Introspection maps to JS runtime types, so 'serial/integer' → 'number'
 			const authors = schema.definition.authors;
-			expect(authors).toBeDefined();
-			expect(authors!.id).toBe('number');
-			expect(authors!.name).toBe('string');
+			expect(authors!.id).toEqual({
+				type: 'integer',
+				primaryKey: true,
+				autoIncrement: true,
+			});
+			expect(authors!.name).toBe('text');
 		});
 
 		it('converts foreign keys to ref definitions', async () => {
@@ -381,8 +480,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const posts = schema.definition.posts;
 			expect(posts).toBeDefined();
 
-			// author_id should be a ref definition (using actual DB column name)
-			const authorIdDef = posts!.author_id;
+			const authorIdDef = posts!.authorId;
 			expect(authorIdDef !== undefined && isRef(authorIdDef)).toBe(true);
 			expect(authorIdDef).toMatchObject({
 				target: 'authors',
@@ -654,9 +752,9 @@ describe('Auto-Introspection (ARCH-006)', () => {
 
 			// The one relation left reads another foreign key than teams.assets did.
 			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
-			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
+			const model = await adapter.introspect({ schema: NAMES_SCHEMA });
 			await expect(
-				createOrm({ schema, adapter }).select('teams').include('assets').all(),
+				createOrm({ model, adapter }).select('teams').include('assets').all(),
 			).rejects.toThrow(
 				"'assets' is not a relation of table 'teams'. Its only relation is 'keeper_id_assets_id' (assets.keeper_id).",
 			);
@@ -742,8 +840,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			});
 
 			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
-			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
-			const orm = createOrm({ schema, adapter });
+			const orm = createOrm({
+				model: await adapter.introspect({ schema: NAMES_SCHEMA }),
+				adapter,
+			});
 			const byId = { tenant_id: 1, id: 2, alt: 5 };
 			const byAlt = { tenant_id: 1, id: 3, alt: 2 };
 			const swapped = { tenant_id: 2, id: 1, alt: 7 };
@@ -967,8 +1067,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				expect(await read()).toEqual({ relations: after, warnings: [] });
 
 				const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
-				const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
-				const orm = createOrm({ schema, adapter });
+				const orm = createOrm({
+					model: await adapter.introspect({ schema: NAMES_SCHEMA }),
+					adapter,
+				});
 				for (const [address, message] of Object.entries(refused)) {
 					const [table = '', name = ''] = address.split('.');
 					await expect(
@@ -991,8 +1093,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 				INSERT INTO notes VALUES (20, 1);
 			`);
 			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
-			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
-			const orm = createOrm({ schema, adapter });
+			const orm = createOrm({
+				model: await adapter.introspect({ schema: NAMES_SCHEMA }),
+				adapter,
+			});
 			const byId = { code: 2, id: 1 };
 			const byCode = { code: 1, id: 2 };
 			const post = { id: 10, writer_id: 1 };
@@ -1054,8 +1158,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const adapter = createPgAdapter(await getTestPool(), {
 				schemaName: NAMES_SCHEMA,
 			});
-			const schema = await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA });
-			const orm = createOrm({ schema, adapter });
+			const orm = createOrm({
+				model: await adapter.introspect({ schema: NAMES_SCHEMA }),
+				adapter,
+			});
 			/** What each proposed name reads for one row of the table. */
 			async function proposed(table: string, name: string, id: number) {
 				const query = orm.select(table).where(eq('id', id));
@@ -1120,7 +1226,7 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			const adapter = await createPgsqlAdapterForSchema(NAMES_SCHEMA);
 			const connect = async () =>
 				createOrm({
-					schema: await getSchemaFromDb(adapter, { schema: NAMES_SCHEMA }),
+					model: await adapter.introspect({ schema: NAMES_SCHEMA }),
 					adapter,
 				});
 			const written = [

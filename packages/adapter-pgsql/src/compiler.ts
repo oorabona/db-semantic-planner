@@ -3339,7 +3339,10 @@ export class PlanCompiler {
 	 * range core gave the decision, when there is one.
 	 */
 	private compileFieldRef(field: string, table: string | undefined): Node {
-		const ctx = this.handlerCtx();
+		const own = this.handlerCtx();
+		const fields = own.statementRanges?.fields;
+		const ctx = fields ? { ...own, statementRanges: fields } : own;
+		if (field.includes('.')) fields?.refuseSourceName(field);
 		return table === undefined || field.includes('.')
 			? expressionNamedColumnRef(field, ctx)
 			: expressionQualifiedColumnRef(field, table, ctx);

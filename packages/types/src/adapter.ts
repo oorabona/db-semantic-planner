@@ -711,6 +711,8 @@ export interface IntrospectionOptions {
 	readonly include?: readonly string[];
 	/** Tables to exclude, as names or as patterns the adapter describes. */
 	readonly exclude?: readonly string[];
+	/** Also give `catalogNames` in the result. */
+	readonly catalogNames?: boolean;
 }
 
 /**
@@ -722,6 +724,13 @@ export interface IntrospectionResult extends ModelIR {
 	readonly introspectedAt: Date;
 	/** Warnings from introspection (e.g., unsupported types) */
 	readonly warnings?: readonly string[];
+	/** Those of `warnings` that are about the relations of this model only. */
+	readonly relationWarnings?: readonly string[];
+	/**
+	 * The tables, views and sequences of the catalog schema with all their
+	 * columns, also those that the options leave out. Only when asked for.
+	 */
+	readonly catalogNames?: ReadonlyMap<string, readonly string[]>;
 	/** Hierarchy patterns detected during introspection (adjacency-list / edge-table) */
 	readonly hierarchies?: readonly HierarchyIR[];
 	/**
@@ -779,8 +788,27 @@ export interface SchemaDiff {
 export interface IntrospectingAdapter extends BaseAdapter {
 	/** Database column casing convention */
 	readonly dbCasing?: DbCasing;
-	/** Introspect the database schema and return a ModelIR. */
+	/**
+	 * Introspect the database schema and return a ModelIR. It keeps the database
+	 * names of tables and columns, and has its own relation names, which differ
+	 * from those of getSchemaFromDb() and of an exported file.
+	 */
 	introspect(options?: IntrospectionOptions): Promise<IntrospectionResult>;
+
+	/** What a schema made from the introspected model asks of this database. */
+	readonly schemaTranslation?: SchemaTranslationAnswers;
+}
+
+/** The rules of the database that a schema made from it must respect. */
+export interface SchemaTranslationAnswers {
+	/** The database name written for a name of the schema. */
+	readonly databaseName?: (name: string, casing: DbCasing) => string;
+	/** The name computed for the primary key of a table. */
+	readonly primaryKeyName?: (table: string) => string;
+	/** The name computed for the UNIQUE constraint of a `unique: true` column. */
+	readonly uniqueConstraintName?: (table: string, column: string) => string;
+	/** Why the adapter cannot create this index, or nothing. */
+	readonly indexRefusal?: (table: string, index: IndexIR) => string | undefined;
 }
 
 /**
