@@ -1779,7 +1779,7 @@ export async function executeGeneratorPlan(input: {
 								lockedAuthority.containment.closureDigest ||
 							attachedPartition !== undefined)
 					) {
-						// A new plan meets the same refusal unless the reading moved.
+						// The advice says the two closure readings of this step differ.
 						destructiveClosureReplanRequired = closureMoved(
 							containment,
 							lockedAuthority.containment,
