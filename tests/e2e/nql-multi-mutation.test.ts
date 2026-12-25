@@ -81,6 +81,30 @@ update posts set title = ${'empty binding should not update'} where id in (touch
 		expect(rows).toEqual([]);
 	});
 
+	it('reads the rows that a write added to a relation of a binding (#2140)', async () => {
+		const pool = await getTestPool();
+		await sql`
+			INSERT INTO ${sql.ref(SCHEMA)}.authors (id, name, email)
+			VALUES (${9470}, ${'Writer'}, ${'writer@example.com'})
+		`.execute(pool);
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: blogSchema, adapter }).withSchema(SCHEMA);
+
+		const rows = await orm.nql<{
+			id: number;
+			posts: { id: number; title: string }[];
+		}>`authors | where id = ${9470} | select id | bind writers
+insert into posts set id = ${9470}, title = ${'just written'}, content = ${'new'}, authorId = ${9470}, published = ${false} | select id | bind new_post
+writers | select id, posts.*`.all();
+
+		expect(
+			rows.map(({ id, posts }) => ({
+				id,
+				posts: posts.map((post) => [post.id, post.title]),
+			})),
+		).toEqual([{ id: 9470, posts: [[9470, 'just written']] }]);
+	});
+
 	it('snapshots a read binding before an intervening mutation changes matching data', async () => {
 		const pool = await getTestPool();
 		await sql`
