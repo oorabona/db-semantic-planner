@@ -7704,9 +7704,14 @@ saved | select moods`.all(),
 					name: { type: 'text', nullable: true },
 				},
 			});
-			expect(
-				await keysOf(await copyOf({ ...old, dbCasing: 'snake_case' })),
-			).toEqual([
+			const read = { ...old, dbCasing: 'snake_case' as const };
+			expect(generateDDL(physicalOf(read, 'copy'))).toEqual([
+				'CREATE TABLE "copy"."assignments" (\n  "employee_id" INTEGER NOT NULL,\n  "project_id" INTEGER NOT NULL,\n  "starts_on" DATE NOT NULL,\n  CONSTRAINT "pk_assignments" PRIMARY KEY ("employee_id", "project_id", "starts_on")\n);',
+				'CREATE TABLE "copy"."badge" (\n  "dept_id" INTEGER,\n  "label" TEXT,\n  CONSTRAINT "pk_badge" PRIMARY KEY ("dept_id")\n);',
+				'CREATE TABLE "copy"."dept" (\n  "id" INTEGER NOT NULL,\n  "name" TEXT,\n  CONSTRAINT "pk_dept" PRIMARY KEY ("id")\n);',
+				'ALTER TABLE "copy"."badge" ADD CONSTRAINT "badge_dept_id_fkey" FOREIGN KEY ("dept_id") REFERENCES "copy"."dept" ("id") ON DELETE SET NULL;',
+			]);
+			expect(await keysOf(await copyOf(read))).toEqual([
 				'assignments: pk_assignments (employee_id,project_id,starts_on)',
 				'badge: pk_badge (dept_id)',
 				'dept: pk_dept (id)',
@@ -7844,6 +7849,16 @@ saved | select moods`.all(),
 				`ALTER TABLE "${source}"."visits" ADD CONSTRAINT "declared" PRIMARY KEY ("a", "b");`,
 			]);
 			await run(source, changes.join('\n'));
+			expect(await keysOf(source)).toEqual(['visits: declared (a,b)']);
+
+			// A foreign key that uses the key stops the change before any write.
+			await run(
+				source,
+				'CREATE TABLE $S.photos (a integer, b integer, FOREIGN KEY (a, b) REFERENCES $S.visits (a, b))',
+			);
+			await expect(changesOf(visits(['b', 'a']), source)).rejects.toThrow(
+				'Refusing to remove or replace primary key on "visits" ("a", "b"): foreign key "photos"("a", "b") may depend on it.',
+			);
 			expect(await keysOf(source)).toEqual(['visits: declared (a,b)']);
 		});
 

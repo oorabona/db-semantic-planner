@@ -1016,6 +1016,7 @@ matrixDescribe(matrixSuiteName, () => {
 				});
 				expect(read.constraints).toEqual({
 					notes: {
+						primaryKey: { name: 'notes_pkey' },
 						checkConstraints: [
 							{ name: 'notes_f', expression: `(called >= ${source}.f())` },
 							{ name: 'notes_id', expression: '(id > 0)' },
@@ -1057,6 +1058,74 @@ matrixDescribe(matrixSuiteName, () => {
 					'CHECK constraint "notes_later" on table "notes" is NOT VALID in the database, which a schema cannot declare. A comparison with this schema proposes to validate it.',
 				]);
 			} finally {
+				await dropOwnedMatrixSchema(owned);
+			}
+		},
+	);
+	matrixProof(
+		'gives a copy the primary keys that were read, on each version',
+		async () => {
+			const pool = livePool();
+			const source = newMatrixSchemaName();
+			const target = newMatrixSchemaName();
+			const owned = await createOwnedMatrixSchema(pool, source);
+			const copy = await createOwnedMatrixSchema(pool, target);
+			const keysOf = async (name: string) =>
+				(
+					await pool.query(
+						`SELECT conrelid::regclass::text AS table, conname::text AS name,
+						        pg_get_constraintdef(oid) AS definition
+						   FROM pg_constraint
+						  WHERE contype = 'p' AND connamespace = $1::regnamespace
+						  ORDER BY conname`,
+						[name],
+					)
+				).rows.map((row) => ({
+					...row,
+					table: row.table.replace(`${name}.`, ''),
+				}));
+			try {
+				await pool.query(`
+					CREATE TABLE ${source}.dept (id integer PRIMARY KEY);
+					CREATE TABLE ${source}.badge (dept_id integer REFERENCES ${source}.dept (id));
+					CREATE TABLE ${source}.assignments (employee_id integer, starts_on date,
+						CONSTRAINT who_when PRIMARY KEY (starts_on, employee_id));
+					CREATE TABLE ${source}.measures (id integer);`);
+				const read = await getSchemaFromDb(createPgAdapter(pool), {
+					schema: source,
+				});
+				const rebuilt = defineSchema(
+					read.definition,
+					read.constraints,
+					undefined,
+					read.extras,
+				);
+				await pool.query(
+					generateDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							model: rebuilt.model,
+							schema: target,
+							dbCasing: 'snake_case',
+						}),
+					).join('\n'),
+				);
+				const keys = [
+					{
+						table: 'dept',
+						name: 'dept_pkey',
+						definition: 'PRIMARY KEY (id)',
+					},
+					{
+						table: 'assignments',
+						name: 'who_when',
+						definition: 'PRIMARY KEY (starts_on, employee_id)',
+					},
+				];
+				expect(await keysOf(source)).toEqual(keys);
+				expect(await keysOf(target)).toEqual(keys);
+			} finally {
+				await dropOwnedMatrixSchema(copy);
 				await dropOwnedMatrixSchema(owned);
 			}
 		},

@@ -716,6 +716,30 @@ describe('insert returning matchInput', () => {
 		}
 	});
 
+	it('accepts a UNIQUE constraint with the name dbsp computes for a key', () => {
+		const tables = new Map(model.tables);
+		tables.set('t', {
+			...(tables.get('t') as TableIR),
+			uniqueConstraints: [{ name: 'pk_t', columns: ['k', 'n'] }],
+		});
+		const dump = createOrm({
+			model: new ModelIRImpl(tables, new Map(model.relations)),
+			adapter: createPgCompileOnlyAdapter(),
+		})
+			.upsert('t')
+			.values(shortRows)
+			.onConflictConstraint('pk_t')
+			.doNothing()
+			.returning(['id', 'k'], enabled)
+			.dump();
+		expect(dump.sql).toBe(
+			expectedUpsert.replace(
+				'ON CONFLICT (k) DO NOTHING',
+				'ON CONFLICT ON CONSTRAINT pk_t DO NOTHING',
+			),
+		);
+	});
+
 	it('refuses batch and CTE sources, including after where', () => {
 		const batch = orm.batchValues([['x']], ['k'], ['text']);
 		const filter = eq('k', 'x');
