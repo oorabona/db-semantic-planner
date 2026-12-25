@@ -82,7 +82,7 @@ describe('an order over a UNIQUE constraint of several columns (#2172)', () => {
 			INSERT INTO ${SCHEMA}.depts VALUES (1), (2);
 			INSERT INTO ${SCHEMA}.badges VALUES
 				(1, 1, 1, 'a'), (1, 2, 2, 'b'), (1, 2, 1, 'c'), (2, 3, 1, 'd');
-			${nullable ? `INSERT INTO ${SCHEMA}.badges VALUES (2, 3, NULL, 'e')` : ''}`);
+			${nullable ? `INSERT INTO ${SCHEMA}.badges VALUES (2, 3, NULL, 'e'), (2, 3, 2, 'f')` : ''}`);
 		const read = await getSchemaFromDb(createPgAdapter(pool), {
 			schema: SCHEMA,
 			tables: ['depts', 'badges'],
@@ -119,7 +119,7 @@ describe('an order over a UNIQUE constraint of several columns (#2172)', () => {
 			],
 			[
 				['c', 'b', 'a'],
-				['e', 'd'],
+				['e', 'd', 'f'],
 			],
 		],
 	])(
