@@ -578,7 +578,13 @@ export {
 	NQL_SELECT_WINDOW_FUNCTIONS,
 } from './intent/select-function-allowlist.js';
 export { isSubqueryRef } from './intent/type-guards.js';
-export { isFieldRef } from './intent/where-intent.js';
+export {
+	isFieldRef,
+	namedRow,
+	type PredicateScope,
+	predicateFieldPath,
+	predicateScopes,
+} from './intent/where-intent.js';
 export type {
 	AuthorAttestedNativeDefault,
 	HierarchyIR,

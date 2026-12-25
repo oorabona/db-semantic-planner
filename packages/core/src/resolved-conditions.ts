@@ -20,6 +20,7 @@ import {
 	type ResolvedRelationPredicate,
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
+	type WhereFieldRow,
 	type WhereIntent,
 } from '@dbsp/types';
 import {
@@ -32,6 +33,7 @@ import {
 	issuedValueMark,
 	listRelationNames,
 	NQL_EXPRESSION_IDENTITY,
+	namedRow,
 	OUTER_REF_BRAND,
 	PARAM_EXPRESSION_IDENTITY,
 	PARAM_INTENT_IDENTITY,
@@ -552,6 +554,9 @@ interface MovedField {
 	};
 }
 
+/** The alias of the row a quantifier tests, by the scope it opens. */
+const predicateAliases = new WeakMap<readonly ResolvedRange[], string>();
+
 /** Resolve a condition with explicit current, visible and enclosing query ranges. */
 export function resolveConditionContext(
 	where: WhereIntent | undefined,
@@ -1012,6 +1017,40 @@ export function resolveConditionContext(
 		return outer
 			? registerOuterOperandModel(operand, modelFor(range))
 			: operand;
+	};
+	/** The row an NQL name reads, the scopes from it outwards, and what follows. */
+	const rowOf = (
+		name: string,
+		at: WhereFieldRow,
+		current: ResolvedRange,
+		ranges: readonly ResolvedRange[],
+		enclosing: readonly (readonly ResolvedRange[])[],
+	) => {
+		const scopes = [ranges, ...enclosing];
+		const range = (index: number) =>
+			index === 0 ? current : scopes[index]![0]!;
+		const { row, names, byTable } = namedRow(
+			name,
+			at,
+			scopes.map((scope, index) => ({
+				table: range(index).table,
+				alias: predicateAliases.get(scope),
+			})),
+			(table, relation) => {
+				const model = modelFor(current);
+				return (
+					model !== undefined &&
+					findDeclaredRelation(model, table, relation) !== undefined
+				);
+			},
+		);
+		return {
+			row,
+			names,
+			byTable,
+			range: range(row),
+			scopes: scopes.slice(row),
+		};
 	};
 	const pathFor = (
 		source: ResolvedRange,
@@ -1511,6 +1550,8 @@ export function resolveConditionContext(
 		}
 		const innerRanges = [target, ...includes.map((i) => i.range)];
 		writtenQualifiers.set(innerRanges, includeQualifiers);
+		if (node.kind === 'relationFilter' && node.alias !== undefined)
+			predicateAliases.set(innerRanges, node.alias);
 		if (included.length > 0)
 			relationsOf.set(
 				innerRanges,
@@ -1969,6 +2010,26 @@ export function resolveConditionContext(
 				node.where,
 			);
 		}
+		if (
+			moved === undefined &&
+			'field' in node &&
+			(node.row !== undefined || node.rowByName)
+		) {
+			const read = rowOf(node.field, node, current, ranges, enclosing);
+			const relations = read.names.slice(0, -1);
+			const field = read.names.at(-1)!;
+			return relations.length === 0
+				? visit(node, read.range, ranges, enclosing, move(field))
+				: relation(
+						{ kind: 'exists', relation: relations.join('.') },
+						read.range,
+						ranges,
+						enclosing,
+						relations,
+						undefined,
+						{ node, moved: move(field) },
+					);
+		}
 		if (moved === undefined && 'field' in node) {
 			const token = mark(node, CALLBACK_SCOPE);
 			const pathRef = (node as { readonly pathRef?: true }).pathRef === true;
@@ -2074,11 +2135,29 @@ export function resolveConditionContext(
 			if (
 				issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) === true &&
 				isFieldRef(value)
-			)
+			) {
+				if (value.row !== undefined) {
+					const { row, names, byTable, range, scopes } = rowOf(
+						value.column,
+						value,
+						at.current,
+						at.ranges,
+						at.enclosing,
+					);
+					const name = names.join('.');
+					if (names.length > 1 && (byTable || !value.rowByName))
+						throw new Error(
+							`'${escapeDiagnosticText(name)}' is a relation path, and a compared value is a column of one row. Put the path on the left side.`,
+						);
+					return row === 0
+						? column(name, range, scopes[0]!, at.enclosing)
+						: column(name, range, scopes[0]!, scopes, true);
+				}
 				return rightColumn(
 					value.alias ? `${value.alias}.${value.column}` : value.column,
 					value.scope === 'outer',
 				);
+			}
 			if (isRef(value)) return rightColumn(value.target);
 			if (isExpression(value)) return rightExpression(value.intent);
 			if (

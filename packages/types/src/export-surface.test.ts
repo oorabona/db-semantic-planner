@@ -84,6 +84,8 @@ const rootNames = [
 	'ExplainReadOptions',
 	// The declared UNIQUE constraint over several columns (#1763).
 	'UniqueConstraintIR',
+	// The row a condition's field is read from (#1874).
+	'WhereFieldRow',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -105,6 +107,12 @@ const relationNameExports = [
 ];
 // The refusal of a column name its source does not have (#1729).
 const unknownColumnExports = ['unknownColumnMessage'];
+// The tables a nested condition can name, for the readers of an intent (#1874).
+const predicateScopeExports = [
+	'namedRow',
+	'predicateFieldPath',
+	'predicateScopes',
+];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
 // Readers of include decisions find their resolved include node (#891 step 5).
@@ -158,6 +166,7 @@ const internalNames = [
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	'PredicateScope',
 	// What core asks the adapter to translate an introspected model (#1904).
 	'SchemaTranslationAnswers',
 	'TableCatalogIR',
@@ -172,6 +181,7 @@ const internalNames = [
 	...joinIncludeExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
+	...predicateScopeExports,
 	...relationPathTypes,
 	...rootNames,
 	...names(before.internal.declarations).filter(
@@ -194,6 +204,7 @@ const internalRuntime = [
 	...joinIncludeExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
+	...predicateScopeExports,
 	...rootRuntime,
 	...before.internal.runtime.filter(
 		(name) => !before.root.runtime.includes(name) && !replaced.includes(name),
