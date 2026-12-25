@@ -226,6 +226,14 @@ function splitNqlQueries(content: string): string[] {
 	}
 	if (pending) contLines.push(pending.trimEnd());
 
+	// Keep a binding with the statement on the next line, when `| bind name` ends
+	// the line. This is the only form that the guide uses in an `nql` block.
+	for (let i = contLines.length - 2; i >= 0; i--) {
+		if (/\|\s*bind\s+\w+$/.test(contLines[i]!) && contLines[i + 1]) {
+			contLines.splice(i, 2, `${contLines[i]}\n${contLines[i + 1]}`);
+		}
+	}
+
 	// Second pass: join multi-line CTE blocks into a single logical line.
 	//
 	// Multi-line CTE patterns found in NQL docs:
@@ -338,8 +346,9 @@ function isCompilableNql(nql: string): boolean {
 	// Skip raw SQL escape hatches
 	if (trimmed.startsWith('!')) return false;
 
-	// Skip bind (multi-statement context, not supported in compile-only)
-	if (trimmed.includes('| bind ')) return false;
+	// Skip a bind without the statement that reads it, and one that a write reads
+	if (/\| bind \w+(\n(insert|update|delete|upsert)\b.*)?$/i.test(trimmed))
+		return false;
 
 	// Skip EXISTS subquery (not supported in NQL)
 	if (trimmed.includes('where exists (')) return false;
@@ -384,6 +393,14 @@ function compileQuery(
 		throw new Error(
 			`NQL parse failed: ${compiled.errors.map((e) => e.message).join(', ')}`,
 		);
+	}
+
+	// Only the whole bundle carries the bindings that its last statement reads
+	if (compiled.ast?.bindings?.size) {
+		const result = createPgCompileOnlyAdapter().compile(compiled.ast, {
+			model: schemaObj.model,
+		});
+		return { sql: result.sql, params: result.parameters };
 	}
 
 	// Set operations produce ast.setOperation instead of ast.query
@@ -528,6 +545,19 @@ describe('NQL Reference Guide — Plan Validation', () => {
 			}
 		});
 	}
+
+	it('compiles a binding with the statement that reads it, and no binding alone', async () => {
+		const bound = allBlocks.filter(({ nql }) => /\| bind \w+/.test(nql));
+		const example =
+			'employees | select id, name, managerId | bind staff\nstaff | select name, allReports.name';
+		expect(bound.map(({ nql }) => nql)).toContain(example);
+		expect(
+			bound.filter(({ nql }) => /\| bind \w+$/.test(nql)).map(({ nql }) => nql),
+		).toEqual([]);
+		const { sql } = compileQuery(example, await loadExampleSchema('hierarchy'));
+		expect(sql).toMatch(/^WITH staff AS \(/);
+		expect(sql).toMatch(/ AS "allReports\.name" FROM staff$/);
+	});
 
 	it('extracted a reasonable number of queries', () => {
 		const total = allBlocks.length;

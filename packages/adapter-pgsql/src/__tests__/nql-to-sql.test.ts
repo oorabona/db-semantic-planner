@@ -3298,6 +3298,77 @@ describe('NQL → SQL bind + CTE E2E', () => {
 		expect(sql).not.toMatch(/__n\."parentcatid" = __rc_1\.id/i);
 	});
 
+	it('follows after a bind the hierarchy that a role names, to the depth written', () => {
+		const employees = schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: {
+						parent: 'manager',
+						children: 'reports',
+						descendants: 'all_reports',
+					},
+				}),
+				mentor_id: ref('employees', {
+					nullable: true,
+					roles: {
+						parent: 'mentor',
+						children: 'mentees',
+						ancestors: 'mentor_chain',
+						descendants: 'all_mentees',
+					},
+				}),
+			},
+		});
+		const { sql } = boundBundleToSQL(
+			'employees | select id, mentor_id | bind e\ne | select all_mentees[2].id',
+			employees.model,
+		);
+		expect(sql).toEqual(
+			'with e as (select employees.id, employees.mentor_id from employees) select (with recursive __rc_0 as (select __n.*, 1 as __depth, array[__n.id] as __visited from employees as __n where __n.mentor_id = e.id union all select __n.*, __rc_0.__depth + 1 as __depth, __rc_0.__visited || __n.id as __visited from __rc_0 join employees as __n on __n.mentor_id = __rc_0.id where __rc_0.__depth < 2 and __n.id <> all (__rc_0.__visited)) select coalesce(json_agg(__rc_0.id order by __rc_0.__depth), \'[]\'::json) from __rc_0) as "all_mentees.id" from e',
+		);
+	});
+
+	it('reads the name of a role after a bind, whatever another table calls it', () => {
+		const model = schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				descendant: 'text',
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: {
+						parent: 'manager',
+						children: 'reports',
+						ancestors: 'chain',
+						descendants: 'allReports',
+					},
+				}),
+			},
+			teams: {
+				id: { type: 'integer', primaryKey: true },
+				parent_id: ref('teams', {
+					nullable: true,
+					roles: { parent: 'chain', children: 'allReports' },
+				}),
+			},
+		}).model;
+		const read = (column: string) =>
+			boundBundleToSQL(
+				`employees | select id, manager_id | bind e\ne | select ${column}`,
+				model,
+			).sql;
+		expect(read('chain[100].descendant')).toEqual(
+			'with e as (select employees.id, employees.manager_id from employees) select (with recursive __rc_0 as (select __n.*, 1 as __depth, array[__n.id] as __visited from employees as __n where __n.id = e.manager_id union all select __n.*, __rc_0.__depth + 1 as __depth, __rc_0.__visited || __n.id as __visited from __rc_0 join employees as __n on __n.id = __rc_0.manager_id where __rc_0.__depth < 100 and __n.id <> all (__rc_0.__visited)) select coalesce(json_agg(__rc_0.descendant order by __rc_0.__depth), \'[]\'::json) from __rc_0) as "chain.descendant" from e',
+		);
+		expect(read('allReports[1].id')).toContain('__rc_0.__depth < 1 and');
+		for (const depth of [0, 101]) {
+			expect(() => read(`chain[${depth}].id`)).toThrow(
+				`Invalid depth hint [${depth}]: must be an integer between 1 and 100.`,
+			);
+		}
+	});
+
 	it('schema-scoped WHERE IN bound CTE keeps CTE FROM unqualified', () => {
 		const { sql } = boundBundleToSQL(
 			'posts | where published = false | select id | bind to_delete\ndelete from comments where postId in (to_delete)',

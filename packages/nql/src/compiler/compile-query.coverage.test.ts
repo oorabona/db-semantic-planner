@@ -2388,6 +2388,17 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 		});
 	});
 
+	it.each([
+		'categories | select descendant[0].name',
+		'categories | select descendant[101].name',
+		'categories | select id, parentId | bind c\nc | select descendant[0].name',
+		'categories | select id, parentId | bind c\nc | select descendant[101].name',
+	])('gives a depth out of range the code of a syntax error: %s', (nql) => {
+		expect(compile(nql, schema).errors.map(({ code }) => code)).toEqual([
+			'ERR-SEM-007',
+		]);
+	});
+
 	it('allows recursive relation columns from a bind source when the proven seed columns are projected', () => {
 		const result = compile(
 			'categories | select id, parentId | bind c\nc | select id, ascendant.name, descendant.name',
@@ -2434,6 +2445,158 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 				selfRefColumn: 'parentId',
 				targetKeyColumn: 'id',
 			},
+		});
+	});
+
+	describe('generic words that a model gives to each hierarchy', () => {
+		// 'walk' goes down one hierarchy and up the other.
+		const words = {
+			managerId: ['above', 'walk'],
+			mentorId: ['walk', 'below'],
+			leadId: ['led_by', 'leads'],
+		} as const;
+		const relations = Object.keys(words).flatMap((foreignKey) => {
+			const role = foreignKey.replace('Id', '');
+			const ends = { source: 'staff', target: 'staff', foreignKey };
+			return [
+				{
+					...ends,
+					name: `${role}_ancestors`,
+					type: 'belongsTo' as const,
+					recursive: { direction: 'up' },
+				},
+				{
+					...ends,
+					name: `${role}_descendants`,
+					type: 'hasMany' as const,
+					recursive: { direction: 'down' },
+				},
+			];
+		});
+		// `mentor` replaces what the model says of the mentor's words.
+		const staff = (mentor: object = {}) => {
+			return {
+				getTable: (name: string) =>
+					name !== 'staff'
+						? undefined
+						: {
+								columns: ['id', 'name', ...Object.keys(words)].map(
+									(column) => ({
+										name: column,
+									}),
+								),
+								pseudoColumns: Object.entries(words).map(
+									([
+										foreignKeyColumn,
+										[ascendantKeyword, descendantKeyword],
+									]) => ({
+										table: 'staff',
+										foreignKeyColumn,
+										targetColumn: 'id',
+										parentRole: `${foreignKeyColumn}_parent`,
+										childRole: `${foreignKeyColumn}_children`,
+										ascendantKeyword,
+										descendantKeyword,
+										...(foreignKeyColumn === 'mentorId' && mentor),
+									}),
+								),
+							},
+				getRelationsFrom: (source: string) =>
+					source === 'staff' ? relations : [],
+				getRelation: (qualifiedName: string) =>
+					relations.find(({ name }) => `staff.${name}` === qualifiedName),
+			};
+		};
+		const keywords = Object.values(words).flat();
+		const read = (
+			columns: string,
+			column: string,
+			model: NonNullable<Parameters<typeof compile>[1]> = staff(),
+		) =>
+			compile(
+				`staff | select ${columns} | bind s\ns | select ${column}`,
+				model,
+				undefined,
+				{ pseudoColumnKeywords: keywords, recursiveKeywords: keywords },
+			);
+
+		it('keeps the other relations of a table that refuses a word', () => {
+			const team = {
+				name: 'team',
+				type: 'belongsTo' as const,
+				source: 'staff',
+				target: 'teams',
+				foreignKey: 'leadId',
+			};
+			const model = staff();
+			const result = read('id, leadId', 'team.name', {
+				getTable: (name: string) =>
+					name === 'teams'
+						? { columns: [{ name: 'id' }, { name: 'name' }] }
+						: model.getTable(name),
+				getRelationsFrom: (source: string) => [
+					...model.getRelationsFrom(source),
+					...(source === 'staff' ? [team] : []),
+				],
+				getRelation: (name: string) =>
+					name === 'staff.team' ? team : model.getRelation(name),
+			});
+			expect(result.errors).toEqual([]);
+			const select = result.ast?.query?.select;
+			expect(
+				select?.type === 'expressions' &&
+					getTrustedNqlRelationFilterFields(select.columns[0]),
+			).toMatchObject({
+				relation: 'team',
+				sourceColumn: ['leadId'],
+				targetColumn: ['id'],
+				targetTable: 'teams',
+				selectedColumn: 'name',
+			});
+		});
+
+		it.each([
+			['above', 'up', 'managerId'],
+			['below', 'down', 'mentorId'],
+		])('follows the one hierarchy that %s means', (word, direction, column) => {
+			const select = read('id, managerId, mentorId', `${word}.name`).ast?.query
+				?.select;
+			expect(
+				select?.type === 'expressions' &&
+					getTrustedNqlRelationFilterFields(select.columns[0]),
+			).toMatchObject({
+				relation: word,
+				selectedColumn: 'name',
+				recursive: {
+					direction,
+					selfRefColumn: column,
+					targetKeyColumn: 'id',
+				},
+			});
+		});
+
+		it.each([
+			['above', 'id', "self-ref FK column 'managerId'"],
+			['below', 'mentorId', "target key column 'id'"],
+		])('names the column that %s lacks', (word, columns, missing) => {
+			expect(read(columns, `${word}.name`).errors[0]?.message).toContain(
+				`recursive traversal '${word}' ${missing} is not projected`,
+			);
+		});
+
+		it.each([
+			['as declared', {}],
+			['with the word in upper case', { ascendantKeyword: 'WALK' }],
+			['with the key in snake case', { foreignKeyColumn: 'mentor_id' }],
+		])('refuses a word with the roles that share it, %s', (_, mentor) => {
+			for (const column of ['walk.name', 'walk.*']) {
+				expect(
+					read('id, managerId, mentorId, leadId', column, staff(mentor))
+						.errors[0]?.message,
+				).toMatch(
+					/'walk' may mean several roles of table 'staff'\. Read a column of one of them by its name: 'manager_descendants', 'mentor_ancestors'\.$/,
+				);
+			}
 		});
 	});
 
