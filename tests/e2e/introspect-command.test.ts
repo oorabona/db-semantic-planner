@@ -5911,7 +5911,7 @@ void dbSchema.tables.parents.child;
 				CREATE TABLE $S.parent (ref integer, code integer, gone integer, CONSTRAINT p_id PRIMARY KEY (ref) INCLUDE (gone)) PARTITION BY RANGE (ref);
 				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10);
 				ALTER TABLE $S.part ADD CONSTRAINT part_one UNIQUE (code) INCLUDE (gone), ADD CONSTRAINT part_two UNIQUE (code, ref) INCLUDE (gone);
-				CREATE TABLE $S.other (code integer, gone integer, note text, CONSTRAINT other_one UNIQUE (code) INCLUDE (note, gone))`);
+				CREATE TABLE $S.other (code integer, gone integer, note text, CONSTRAINT other_one UNIQUE (code) INCLUDE (note, gone), CONSTRAINT other_two UNIQUE (code, note) INCLUDE (gone))`);
 			const adapter = createPgAdapter(await getTestPool(), {
 				schemaName: source,
 			});
@@ -5944,6 +5944,7 @@ void dbSchema.tables.parents.child;
 				'-- WARNING: Cannot reverse drop_primary_key "part"."part_pkey" -- this migration also removes "gone"',
 				'-- WARNING: Cannot reverse drop_unique_constraint "part"."part_two" -- this migration also removes "gone"',
 				`ALTER TABLE "${source}"."other" ADD CONSTRAINT "other_one" UNIQUE ("code") INCLUDE ("note", "gone");`,
+				`ALTER TABLE "${source}"."other" ADD CONSTRAINT "other_two" UNIQUE ("code", "note") INCLUDE ("gone");`,
 			]);
 		});
 
