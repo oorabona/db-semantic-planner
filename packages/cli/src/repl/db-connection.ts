@@ -13,9 +13,6 @@ import pg from 'pg';
 
 const { Pool } = pg;
 
-/** Maximum rows to return from a query */
-const MAX_ROWS = 100;
-
 export interface DbConnection {
 	/** Execute a raw SQL query */
 	executeRaw(
@@ -46,11 +43,34 @@ export interface DbConnection {
 
 export interface ExecutionResult {
 	rows: Record<string, unknown>[];
+	/** The text that PostgreSQL sent for each value of `rows`. */
+	texts?: Record<string, string | null>[];
 	columns: string[];
 	rowCount: number;
 	executionTimeMs: number;
 	error?: string;
-	truncated?: boolean;
+}
+
+/** Read the rows as the driver does, from the text of their values. */
+function parseRows(
+	texts: Record<string, string | null>[],
+	fields: readonly pg.FieldDef[],
+): Record<string, unknown>[] {
+	// Like the driver, keep the last of the columns that have the same name.
+	const parsers = new Map(
+		fields.map(({ name, dataTypeID }) => [
+			name,
+			pg.types.getTypeParser(dataTypeID),
+		]),
+	);
+	return texts.map((row) =>
+		Object.fromEntries(
+			Object.entries(row).map(([name, text]) => [
+				name,
+				text === null ? null : (parsers.get(name)?.(text) ?? null),
+			]),
+		),
+	);
 }
 
 /**
@@ -134,24 +154,21 @@ export async function createDbConnection(
 
 		try {
 			const poolResult = await queryPgCheckout(target, () =>
-				target.query(query, [...params]),
+				target.query({
+					text: query,
+					values: [...params],
+					types: { getTypeParser: () => String },
+				}),
 			);
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
 
-			const rows = (poolResult.rows ?? []) as Record<string, unknown>[];
+			const texts = (poolResult.rows ?? []) as Record<string, string | null>[];
+			const rows = parseRows(texts, poolResult.fields ?? []);
 			const columns = poolResult.fields?.map((f) => f.name) ?? [];
 			const rowCount = poolResult.rowCount ?? rows?.length ?? 0;
-			const truncated = rows.length > MAX_ROWS;
-			const limitedRows = truncated ? rows.slice(0, MAX_ROWS) : rows;
 
-			return {
-				rows: limitedRows,
-				columns,
-				rowCount,
-				executionTimeMs,
-				truncated,
-			};
+			return { rows, texts, columns, rowCount, executionTimeMs };
 		} catch (error) {
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);

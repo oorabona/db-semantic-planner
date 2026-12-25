@@ -173,7 +173,7 @@ export function mapEventsToBatchResult(
 					...outputLines,
 					'',
 					`Rows: ${er.rowCount}`,
-					formatOutput(er.rows, er.columns, outputMode),
+					formatOutput(er.rows, er.columns, outputMode, er.texts),
 				].join('\n');
 			}
 		}

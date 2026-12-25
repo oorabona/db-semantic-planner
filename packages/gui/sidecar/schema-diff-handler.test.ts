@@ -364,6 +364,13 @@ describe('handleSchemaDiff', () => {
 					destructive: true,
 					details: 'Drop table legacy',
 				},
+				{
+					kind: 'add_foreign_key' as const,
+					table: 'orders_2026',
+					destructive: false,
+					details: 'Add a key whose name an excluded removal frees',
+					meta: { followsDestructiveChange: true },
+				},
 			],
 		} satisfies SchemaDiff;
 		vi.mocked(generateMigrationSQL).mockReturnValue([

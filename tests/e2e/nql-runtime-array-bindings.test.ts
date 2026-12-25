@@ -1879,7 +1879,6 @@ insert into copied from saved | select id`,
 
 	it('keeps private array cells by output position and submits one producer statement', async () => {
 		const selected = vi.fn();
-		const numericImages: string[] = [];
 		const parser = vi.fn((text: string) =>
 			text === '[0:0]={first}' ? null : ['decoded by application'],
 		);
@@ -1889,13 +1888,6 @@ insert into copied from saved | select id`,
 			types: {
 				getTypeParser(oid, format) {
 					selected(oid, format);
-					if (Number(oid) === 1231 && format === 'text') {
-						const decode = types.getTypeParser(oid, format);
-						return (value: string) => {
-							numericImages.push(value);
-							return decode(value);
-						};
-					}
 					return Number(oid) === 1009 && format === 'text'
 						? parser
 						: types.getTypeParser(oid, format);
@@ -2042,13 +2034,65 @@ source | select id`.all();
 				await db.nql`source | select distinct amounts | bind saved
 update source set label = 'distinct' where id = 1 | select id | bind touched
 insert into distinct_copy from saved | select amounts`.all();
-			expect(distinctRows).toStrictEqual([{ amounts: [1] }]);
+			// DISTINCT keeps the text of one of the two equal values.
+			expect([[{ amounts: ['1.0'] }], [{ amounts: ['1.00'] }]]).toContainEqual(
+				distinctRows,
+			);
+			const { amounts } = distinctRows[0] as { amounts: string[] };
 			const distinctStored = (
 				await pool.query(`SELECT amounts::text FROM ${scope}.distinct_copy`)
 			).rows;
-			expect(numericImages).toHaveLength(2);
-			expect(['{1.0}', '{1.00}']).toContain(numericImages[0]);
-			expect(distinctStored).toStrictEqual([{ amounts: numericImages[0] }]);
+			expect(distinctStored).toStrictEqual([{ amounts: `{${amounts[0]}}` }]);
+		} finally {
+			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
+			await pool.end();
+		}
+	});
+
+	it('returns the exact elements of a binding and copies the arrays with their bounds', async () => {
+		const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+		const scope = 'array_binding_exact';
+		try {
+			await pool.query(`CREATE SCHEMA ${scope};
+				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, ids bigint[], rates numeric[]);
+				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, ids bigint[], rates numeric[]);
+				INSERT INTO ${scope}.source VALUES
+					(1, '[0:1]={9007199254740993,NULL}', '[0:0]={1234567890.123456789010}')`);
+			const cells = {
+				id: { type: 'integer', primaryKey: true },
+				ids: { type: 'bigint', dbType: 'int8[]' },
+				rates: { type: 'decimal', dbType: 'numeric[]' },
+			} as const;
+			const model = schema({ source: cells, copied: cells });
+			const db = createOrm({
+				schema: model,
+				adapter: createPgAdapter(pool, {
+					model: model.model,
+					schemaName: scope,
+				}),
+			}).withSchema(scope);
+			const row = {
+				id: 1,
+				ids: [9_007_199_254_740_993n, null],
+				rates: ['1234567890.123456789010'],
+			};
+			expect(
+				await db.nql`source | where id = 1 | select id, ids, rates | bind saved
+insert into copied from saved | select id, ids, rates | bind written
+saved | select id, ids, rates`.all(),
+			).toStrictEqual([row]);
+			expect(
+				(
+					await pool.query(
+						`SELECT ids::text, rates::text FROM ${scope}.copied WHERE id = 1`,
+					)
+				).rows,
+			).toStrictEqual([
+				{
+					ids: '[0:1]={9007199254740993,NULL}',
+					rates: '[0:0]={1234567890.123456789010}',
+				},
+			]);
 		} finally {
 			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
 			await pool.end();

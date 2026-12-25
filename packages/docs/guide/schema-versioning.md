@@ -125,8 +125,13 @@ its statements.
 ### Changes that need a data migration
 
 PostgreSQL cannot change the partitioning of a table in place, and has no
-statement that removes a value from an enum. The comparison reports them as
-`partition_change` and `enum_value_removal`. When the diff contains one,
+statement that removes a value from an enum or moves one. The comparison reports
+them as `partition_change`, `enum_value_removal` and `enum_value_order`, the last
+when the labels that the database and the schema both hold are in another order.
+In the SQL of `generateMigrationSQL`, a new label goes after the label that the
+schema declares before it, and a first label before the first declared label the
+database has; while the labels the database has are in another order, that place
+follows their order in the database. When the diff contains one of these changes,
 `generateMigrationSQL` and `generateDownSQL` throw `DataMigrationRequiredError`,
 with the changes in `changes`. Write that migration by hand, or pass
 `includeDestructive: false` to render the rest without its removals; the other
@@ -135,6 +140,89 @@ refusals, such as that of a temporal foreign key, still apply.
 `dbsp apply` follows the directive of a table that the schema marks `adopt` or
 `replace`, and reports its outcome. `dbsp verify` reports
 them as `partition_mismatch` and `enum_value_mismatch`.
+
+### An enum whose labels are in another order
+
+An enum created before this check could have its labels in another order than the declared one: a label declared
+first was added last. The comparison reports `enum_value_order`, and the message names the type and the order of the labels
+that the database and the schema both hold, in each of them; a label added or removed by the same diff is not in
+those lists. `generateMigrationSQL` throws on it; until the repair, `includeDestructive: false` renders the rest of
+the diff. The repair is a data migration that replaces the type: create a type with every declared label in the
+declared order, convert each column that uses the old type to it, drop the old type and rename the new one. The
+example does it in one transaction, for a column with a default and an index; the index is rebuilt by the conversion,
+and the default is dropped before it and set again after it:
+
+```typescript
+// doctest: real-db-only — changes a type in the database, in a transaction it rolls back
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const client = await pool.connect();
+try {
+  await client.query('BEGIN');
+  await client.query(`
+    CREATE SCHEMA enum_repair;
+    CREATE TYPE enum_repair.level AS ENUM ('medium', 'high', 'low');
+    CREATE TABLE enum_repair.tasks (id integer, priority enum_repair.level DEFAULT 'medium');
+    CREATE INDEX tasks_priority ON enum_repair.tasks (priority);
+    INSERT INTO enum_repair.tasks VALUES (1, 'low'), (2, 'high');
+  `);
+  // The repair.
+  await client.query(`
+    CREATE TYPE enum_repair.level_ordered AS ENUM ('low', 'medium', 'high');
+    ALTER TABLE enum_repair.tasks ALTER COLUMN priority DROP DEFAULT;
+    ALTER TABLE enum_repair.tasks
+      ALTER COLUMN priority TYPE enum_repair.level_ordered USING priority::text::enum_repair.level_ordered;
+    ALTER TABLE enum_repair.tasks ALTER COLUMN priority SET DEFAULT 'medium';
+    DROP TYPE enum_repair.level;
+    ALTER TYPE enum_repair.level_ordered RENAME TO level;
+  `);
+  const { rows: [labels] } = await client.query(
+    'SELECT enum_range(NULL::enum_repair.level)::text AS labels',
+  );
+  expect(labels).toEqual({ labels: '{low,medium,high}' });
+  const { rows } = await client.query(
+    'SELECT id, priority::text AS label FROM enum_repair.tasks ORDER BY priority',
+  );
+  expect(rows).toEqual([
+    { id: 1, label: 'low' },
+    { id: 2, label: 'high' },
+  ]);
+  const { rows: [added] } = await client.query(
+    'INSERT INTO enum_repair.tasks (id) VALUES (3) RETURNING priority::text AS priority',
+  );
+  expect(added).toEqual({ priority: 'medium' });
+  const { rows: indexes } = await client.query(
+    "SELECT indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'enum_repair'",
+  );
+  expect(indexes).toEqual([
+    { indexdef: 'CREATE INDEX tasks_priority ON enum_repair.tasks USING btree (priority)' },
+  ]);
+} finally {
+  try {
+    await client.query('ROLLBACK');
+    const { rows: [left] } = await client.query(
+      "SELECT to_regnamespace('enum_repair') IS NULL AS rolled_back",
+    );
+    expect(left).toEqual({ rolled_back: true });
+  } finally {
+    client.release();
+    await pool.end();
+  }
+}
+```
+
+The example covers that case only. Each of these needs its own steps, and the list is not complete:
+
+- a new type has the default privileges: give it the owner and privileges of the old one;
+- PostgreSQL refuses the conversion while a default, a `CHECK` or the predicate of a partial index names a label of
+  the old type, and while a view reads the column;
+- a column of an array of the type needs a cast to the new array type, not to the new type;
+- a column in a partition key cannot change type in place;
+- a label that the schema no longer declares and that rows still hold has no place in the new type: decide what
+  those rows become before the conversion.
+
+The conversion rewrites the table under an `ACCESS EXCLUSIVE` lock.
 
 ### Partitions
 
@@ -270,7 +358,7 @@ DOWN does not restore everything:
 `plan` refuses a change that removes or replaces a unique index, a primary key
 or a unique constraint when a foreign key in the compared schema
 references the same columns, and so does `generateMigrationSQL` with
-`includeDestructive`. dbsp does not know which key backs that foreign key (#319):
+`includeDestructive`. dbsp does not know which key backs that foreign key (#1869):
 drop it, change the key and recreate it in a reviewed manual migration, then
 plan again. The schema comparison still reports the change, with the foreign
 keys in `meta.referencedBy`.
@@ -280,12 +368,35 @@ that `ON DELETE` changes, its match type, when it is checked, and whether it is 
 attribute that differs with both values, such as `MATCH FULL → MATCH SIMPLE`.
 
 SQL rendered from `comparePgDatabaseSchema` drops, alters, replaces or validates a
-foreign key under the name PostgreSQL holds for it at the comparison, whatever name the schema declares, and the
-comparison does not report that the names differ. Compare
+foreign key under the name PostgreSQL holds for it at the comparison, whatever name the schema declares. Compare
 again after another migration has run: the SQL carries no identity of the
 constraint. A model built from an introspection keeps that name too; without
 one, the SQL uses the declared or derived name. The database side of a
 comparison must describe the database, the names of its foreign keys included.
+
+A name declared with [`ref(…, { name })`](/guide/schema#foreign-key-attributes) counts too:
+
+- A foreign key that the database lacks is added under its declared name. Without one, the
+  name is `fk_<table>_<columns>`.
+- A foreign key that has another name in the database gives a `foreign_key_name_mismatch`
+  change. It renders no SQL. Its details, and those of `dbsp verify`, give the statement to run:
+  `ALTER TABLE … RENAME CONSTRAINT … TO …`. When another constraint of the table has the
+  declared name, or the names of the table were not read, they say what to check instead.
+- When another constraint of the table has the name of a foreign key to add, a
+  `foreign_key_name_taken` change replaces the addition and renders no SQL. Rename or remove the
+  other constraint, then compare again. `dbsp apply` and `migratePg` refuse this change. A partition
+  can give it too when its parent gets, in the same migration, another foreign key of that name.
+- Several foreign keys of a table can have the same columns and the same reference. The comparison then
+  takes an ordinary one before a temporal one, and among them the one that has the declared name.
+  When none has it, keys that are alike are interchangeable. Keys that differ give a
+  `foreign_key_ambiguous` change, which renders no SQL: its details name the keys, say what differs, and give the
+  statements that rename one of them when the declared name is free. `dbsp apply` and `migratePg` refuse this change.
+- A partition has the foreign keys of its parent, each under a name of its own. Among them, the one whose
+  definition is the declared one is compared. When the parent's is
+  replaced, a comparison made after that migration reports the name that differs on the partition.
+- A foreign key declared without a name matches whatever its name is. So does one of a schema
+  built from an introspection, whose names are not declarations. Its names only choose, as a declared
+  name does, between several foreign keys on the same columns.
 
 - Another action, column list or match type replaces the constraint in one
   statement, `ALTER TABLE … DROP CONSTRAINT …, ADD CONSTRAINT …`. If rows break

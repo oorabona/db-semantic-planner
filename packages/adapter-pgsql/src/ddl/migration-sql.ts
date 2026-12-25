@@ -396,6 +396,7 @@ function isChangeSupported(
 		case 'create_enum':
 		case 'drop_enum':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'alter_enum_add_value':
 			return caps.supportsDDLEnumTypes === true;
 		case 'create_extension':
@@ -412,6 +413,8 @@ function isChangeSupported(
 			return isValidateConstraintSupported(change, caps);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'unique_constraint_mismatch':
 		case 'drop_unique_constraint':
@@ -966,10 +969,13 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 17;
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
 			return 17;
@@ -1393,12 +1399,7 @@ function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
 function foreignKeyAddress(change: SchemaChange, fk: ForeignKeyIR): string {
 	const live = liveForeignKey(change);
 	return live === undefined
-		? quoteIdent(
-				requiredName(fk.name, `foreign key for ${change.table}`, () =>
-					pgForeignKeyName(change.table, fk.columns),
-				),
-				'alias',
-			)
+		? declaredForeignKeyAddress(change.table, fk)
 		: quoteCatalogIdentifier(live.name);
 }
 
@@ -1439,7 +1440,7 @@ function upDropForeignKey(
 	const fk = change.meta?.fk as ForeignKeyIR;
 	if (!fk) return undefined;
 	const constraintName = foreignKeyAddress(change, fk);
-	// Without a live name, the derived one can name an absent constraint (#319).
+	// Without a live name, the derived one can name an absent constraint.
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
 }
 
@@ -1561,12 +1562,19 @@ function upAlterEnumAddValue(
 	const enumDef = change.meta?.enum as EnumIR;
 	const value = change.meta?.value as string;
 	const after = change.meta?.after as string | undefined;
-	if (!enumDef || !value) return undefined;
+	const before = change.meta?.before as string | undefined;
+	if (!enumDef || value === undefined) return undefined;
 	// Enum identifiers are safely quoted; enum labels are validated against control-char injection
 	const enumName = qualifyEnumType(enumDef, schemaName);
 	validateEnumLabel(value, 'enum value');
 	if (after !== undefined) validateEnumLabel(after, 'enum AFTER position');
-	const position = after ? ` AFTER ${sqlStringLiteral(after)}` : '';
+	if (before !== undefined) validateEnumLabel(before, 'enum BEFORE position');
+	const position =
+		after !== undefined
+			? ` AFTER ${sqlStringLiteral(after)}`
+			: before !== undefined
+				? ` BEFORE ${sqlStringLiteral(before)}`
+				: '';
 	return `ALTER TYPE ${enumName} ADD VALUE IF NOT EXISTS ${sqlStringLiteral(value)}${position};`;
 }
 
@@ -1661,6 +1669,7 @@ function changeToUpSQL(
 			return `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)};`;
 		case 'partition_change':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 			throw new DataMigrationRequiredError([change]);
 		case 'undeclared_partition':
 			return undefined;
@@ -1711,6 +1720,8 @@ function changeToUpSQL(
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
@@ -1828,6 +1839,7 @@ function changeToDownSQL(
 
 		case 'partition_change':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 			throw new DataMigrationRequiredError([change]);
 		case 'undeclared_partition':
 			return { sql: undefined, destructive: false };
@@ -2384,6 +2396,8 @@ function changeToDownSQL(
 
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':

@@ -4,6 +4,8 @@ import {
 	canonicalJsonDigest,
 	mintDurablyLoadedRun,
 	projectLedgerChain,
+	readForeignKeyName,
+	recordForeignKeyName,
 	validateDeclarationModel,
 	validateNormalizedManagedStepManifest,
 } from '@dbsp/core/internal';
@@ -37,6 +39,7 @@ import {
 	modelForDeclaredAdoption,
 	type PgAdoptionCatalogRead,
 	pgsqlSurfaceKey,
+	planPgDeclaredAdoptionSchema,
 	resolvePgsqlDeclaredIndexName,
 } from '../ddl/live-diff.js';
 import {
@@ -1010,9 +1013,15 @@ async function compareConvergeMaskedSchema(input: {
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 	readonly catalogRead?: PgAdoptionCatalogRead;
+	/** Set for the plan of the whole model only: nothing else is grouped. */
+	readonly planning?: true;
 }) {
+	const compare =
+		input.planning === true
+			? planPgDeclaredAdoptionSchema
+			: comparePgDeclaredAdoptionSchema;
 	try {
-		return await comparePgDeclaredAdoptionSchema({
+		return await compare({
 			executor: input.executor,
 			model: input.model ?? input.physical.model,
 			schema: input.physical.schema,
@@ -2957,6 +2966,7 @@ export async function convergePgPhysical(
 			tolerateAdoptedLookups: toleratedLookups,
 			withdrawnIndexNames: withdrawnIndexes,
 			catalogRead: plannedCatalogRead,
+			planning: true,
 			...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 		});
 		const diff = compared;
@@ -3156,7 +3166,8 @@ export async function convergePgPhysical(
 			const isDiagnostic = (change: SchemaChange) =>
 				change.kind === 'alter_foreign_key' ||
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'foreign_key_name_taken' ||
+				change.kind === 'foreign_key_ambiguous' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
 				change.kind === 'drop_unique_constraint' ||
@@ -3412,7 +3423,13 @@ export async function convergePgPhysical(
 				return [change];
 			const addition: SchemaChange = {
 				...change,
-				meta: { ...change.meta, fk: { ...fk, notValid: true } },
+				meta: {
+					...change.meta,
+					fk: recordForeignKeyName(
+						{ ...fk, notValid: true },
+						readForeignKeyName(fk),
+					),
+				},
 			};
 			const validation: SchemaChange = {
 				kind: 'validate_constraint',

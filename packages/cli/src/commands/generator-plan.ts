@@ -33,7 +33,7 @@ import {
 	generateMigrationSQL as generateMigrationSQLForPhysicalDiff,
 	getPhase,
 	managedSchemaDiff,
-	modelForDeclaredAdoption,
+	modelForRecordedAdoption,
 	needsDataMigration,
 	pgDeclaredAdoptionDeclaration,
 } from '@dbsp/adapter-pgsql/internal';
@@ -621,10 +621,15 @@ export async function runGeneratorPlan(input: {
 			adoptionPhysicalNames.set(table.name, physicalName);
 			const compared = await comparePgDeclaredAdoptionSchema({
 				executor: pool,
-				model: modelForDeclaredAdoption(table),
+				model: modelForRecordedAdoption(table),
 				schema,
 				dbCasing,
 			});
+			const ambiguous = compared.changes.find(
+				({ kind }) => kind === 'foreign_key_ambiguous',
+			);
+			if (ambiguous)
+				throw new Error(`generator planning refuses ${ambiguous.details}`);
 			if (compared.changes.length > 0) adoptionMismatches.add(physicalName);
 		}
 		const database = await databaseId(pool);
@@ -705,7 +710,8 @@ export async function runGeneratorPlan(input: {
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'foreign_key_name_taken' ||
+				change.kind === 'foreign_key_ambiguous' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
 				needsDataMigration(change),
