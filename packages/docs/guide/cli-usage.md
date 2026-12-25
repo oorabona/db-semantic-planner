@@ -98,7 +98,14 @@ columns, the CHECK constraints, the enums and the sequences that no column owns.
 warning names each of them that
 [the schema does not declare](/guide/schema#names-in-an-introspected-schema).
 Read the warnings before `apply`: some say that a comparison with the file proposes to
-remove an object that is left out.
+remove an object that is left out. Others name what the file cannot say, such as triggers,
+policies, partitions, generated columns or a view. `generate ddl` creates an ordinary
+table for each view that the file declares: [the whole list](/guide/schema#names-in-an-introspected-schema).
+
+The file is a starting point to complete. Its first lines repeat all the warnings of the
+export. `verify` can report what the file does not declare, and `apply` can change or
+remove it, so run `verify` before `apply`. Export with a role that can read all the facts,
+such as the owner: a warning does not name a table on which the role has no privilege.
 
 You can create the tables in another PostgreSQL schema from this file, with their enums and
 sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a
@@ -160,8 +167,10 @@ it does not move to another foreign key. In the rare case where no name is left,
 writes no file and lists the names that it tried.
 [`getSchemaFromDb()`](/guide/schema#names-in-an-introspected-schema) gives the same names.
 
-A file written by `introspect --db-casing preserve` keeps the database's column
-names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
+An exported file says its casing: `export const dbCasing = 'preserve'` when you exported with
+`--db-casing preserve`. The commands use it. For a file without this line, `generate ddl` takes
+`snake_case` and the other commands take the names as they are. If you exported such a file with
+`--db-casing preserve`, add the line, or pass `--casing none` to `generate ddl`.
 
 ## Which schema the commands use
 

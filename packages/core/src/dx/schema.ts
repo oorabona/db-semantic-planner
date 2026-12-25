@@ -516,8 +516,10 @@ export interface Schema<T extends SchemaDefinition> {
 	 */
 	readonly introspectedAt?: Date;
 	/**
-	 * What getSchemaFromDb() could not take from the database, or changed.
-	 * Absent when there is nothing to say.
+	 * What getSchemaFromDb() could not take from the database, or changed, in
+	 * the declaration: `schema(definition, constraints, undefined, extras)`.
+	 * `model` has some of these facts, such as row-level security, and the DDL of
+	 * a physical model made from it creates them. Absent when there is nothing to say.
 	 */
 	readonly warnings?: readonly string[];
 	/**

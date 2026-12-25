@@ -610,7 +610,7 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 			expect(result).toContain(
 				"import { createPgAdapter } from '@dbsp/adapter-pgsql'",
 			);
-			expect(result).toContain("export const dbCasing = 'camelCase' as const");
+			expect(result).toContain("export const dbCasing = 'camelCase';");
 			// Column names stay as-is (no conversion needed)
 			expect(result).toContain('firstName:');
 		});
