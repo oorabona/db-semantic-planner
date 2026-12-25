@@ -29,6 +29,7 @@ import {
 	findDeclaredRelation,
 	getTrustedNqlRelationFilterFields,
 	isFieldRef,
+	isNqlOneRowCondition,
 	isSubqueryRef,
 	issuedValueMark,
 	listRelationNames,
@@ -1414,7 +1415,7 @@ export function resolveConditionContext(
 		enclosing: readonly (readonly ResolvedRange[])[],
 		segments: readonly string[],
 		nested?: WhereIntent,
-		dotted?: { node: WhereIntent & { field: string }; moved: MovedField },
+		dotted?: { node: WhereIntent; field: string; moved: MovedField },
 	): ResolvedCondition => {
 		const model = modelFor(source);
 		if (mode?.unreadableRange && source.id === mode.unreadableRange.id)
@@ -1462,7 +1463,7 @@ export function resolveConditionContext(
 					segments,
 					node.kind,
 					dotted
-						? `condition '${dotted.node.field}'`
+						? `condition '${dotted.field}'`
 						: writtenPredicate(node, segments),
 				);
 		const quantifier =
@@ -1955,6 +1956,61 @@ export function resolveConditionContext(
 			field,
 			writtenOn: { current, ranges, enclosing, frame },
 		});
+		type FieldNode = Extract<WhereIntent, { readonly field: string }>;
+		// `carrier` is read on the row `lead`'s name reads: `lead` itself, or a
+		// condition whose comparisons all test that one value.
+		const onRow = (lead: FieldNode, carrier: WhereIntent) => {
+			const read = rowOf(lead.field, lead, current, ranges, enclosing);
+			const relations = read.names.slice(0, -1);
+			const field = read.names.at(-1)!;
+			return relations.length === 0
+				? visit(carrier, read.range, ranges, enclosing, move(field))
+				: relation(
+						{ kind: 'exists', relation: relations.join('.') },
+						read.range,
+						ranges,
+						enclosing,
+						relations,
+						undefined,
+						{ node: carrier, field: lead.field, moved: move(field) },
+					);
+		};
+		const alongPath = (lead: FieldNode, carrier: WhereIntent) => {
+			const parts = lead.field.split('.');
+			const qualifier = parts[0]!;
+			const found = matchQualifier(qualifier, ranges, false);
+			const source = found ?? current;
+			if (found) parts.shift();
+			if (parts.length <= 1) return undefined;
+			const field = parts.pop()!;
+			return relation(
+				{ kind: 'exists', relation: parts.join('.') },
+				source,
+				ranges,
+				enclosing,
+				parts,
+				undefined,
+				{ node: carrier, field: lead.field, moved: move(field) },
+			);
+		};
+		// The two bounds of a period test one value: where its name is reached
+		// through a relation, one related row satisfies both (#2011).
+		if (
+			moved === undefined &&
+			node.kind === 'and' &&
+			isNqlOneRowCondition(node)
+		) {
+			const lead = node.conditions[0];
+			if (lead && 'field' in lead) {
+				if (lead.row !== undefined || lead.rowByName) return onRow(lead, node);
+				const havingAlias =
+					aliasActive(ranges) && mode!.havingAliases!.has(lead.field);
+				if (!havingAlias && !mode?.include && lead.field.includes('.')) {
+					const reached = alongPath(lead, node);
+					if (reached) return reached;
+				}
+			}
+		}
 		if (
 			current === root &&
 			mode?.rootDefaultFilter &&
@@ -1965,7 +2021,7 @@ export function resolveConditionContext(
 			return {
 				kind: node.kind,
 				conditions: node.conditions.map((c) =>
-					visit(c, current, ranges, enclosing),
+					visit(c, current, ranges, enclosing, moved),
 				),
 			};
 		if (node.kind === 'not')
@@ -2014,22 +2070,8 @@ export function resolveConditionContext(
 			moved === undefined &&
 			'field' in node &&
 			(node.row !== undefined || node.rowByName)
-		) {
-			const read = rowOf(node.field, node, current, ranges, enclosing);
-			const relations = read.names.slice(0, -1);
-			const field = read.names.at(-1)!;
-			return relations.length === 0
-				? visit(node, read.range, ranges, enclosing, move(field))
-				: relation(
-						{ kind: 'exists', relation: relations.join('.') },
-						read.range,
-						ranges,
-						enclosing,
-						relations,
-						undefined,
-						{ node, moved: move(field) },
-					);
-		}
+		)
+			return onRow(node, node);
 		if (moved === undefined && 'field' in node) {
 			const token = mark(node, CALLBACK_SCOPE);
 			const pathRef = (node as { readonly pathRef?: true }).pathRef === true;
@@ -2060,7 +2102,7 @@ export function resolveConditionContext(
 					enclosing,
 					rest,
 					undefined,
-					{ node, moved: move(columnName) },
+					{ node, field: node.field, moved: move(columnName) },
 				);
 			}
 		}
@@ -2086,23 +2128,8 @@ export function resolveConditionContext(
 			'field' in node &&
 			node.field.includes('.')
 		) {
-			const parts = node.field.split('.');
-			const qualifier = parts[0]!;
-			const found = matchQualifier(qualifier, ranges, false);
-			const source = found ?? current;
-			if (found) parts.shift();
-			if (parts.length > 1) {
-				const field = parts.pop()!;
-				return relation(
-					{ kind: 'exists', relation: parts.join('.') },
-					source,
-					ranges,
-					enclosing,
-					parts,
-					undefined,
-					{ node, moved: move(field) },
-				);
-			}
+			const reached = alongPath(node, node);
+			if (reached) return reached;
 		}
 		const left = () => {
 			if (!('field' in node)) throw new Error('Condition requires a column');

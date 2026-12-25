@@ -161,7 +161,13 @@ const cursorReadExports = [
 	'supportsCursorReads',
 	'takeCursorCells',
 ];
+// The two bounds of an NQL period read one related row (#2011).
+const oneRowConditionExports = [
+	'isNqlOneRowCondition',
+	'markNqlOneRowCondition',
+];
 const internalNames = [
+	...oneRowConditionExports,
 	'CursorCell',
 	'CursorRead',
 	'CursorReadSlot',
@@ -195,6 +201,7 @@ const movedRuntime = before.root.runtime.filter((name) =>
 	names(moved).includes(name),
 );
 const internalRuntime = [
+	...oneRowConditionExports,
 	...unknownColumnExports,
 	'convertDeclaredNumericReadValue',
 	...cursorReadExports,

@@ -1476,3 +1476,99 @@ describe('every() and a condition that is NULL (#1875)', () => {
 		expect(byId(await query.all())).toEqual([{ id: 202 }, { id: 203 }]);
 	});
 });
+
+// A period is one value: through a relation, one related row holds both of its
+// bounds (#2011). The relation is named apart from its table, `purchases`. Ada has orders on 2023-12-31 and 2024-04-02, none in the
+// first quarter of 2024; Bob has one on 2024-02-01; Cy has none.
+const PERIOD = 'nql_period_one_row_e2e';
+const periodDefinition = schema({
+	departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+	employees: {
+		id: { type: 'integer', primaryKey: true },
+		name: 'text',
+		department_id: ref('departments', { as: 'department', inverse: 'staff' }),
+	},
+	orders: {
+		id: { type: 'integer', primaryKey: true },
+		employee_id: ref('employees', { as: 'employee', inverse: 'purchases' }),
+		placed_at: 'timestamp',
+	},
+});
+const PERIOD_SETUP = `
+	DROP SCHEMA IF EXISTS ${PERIOD} CASCADE;
+	CREATE SCHEMA ${PERIOD};
+	CREATE TABLE ${PERIOD}.departments (id integer PRIMARY KEY, name text);
+	CREATE TABLE ${PERIOD}.employees (
+		id integer PRIMARY KEY,
+		name text,
+		department_id integer REFERENCES ${PERIOD}.departments (id)
+	);
+	CREATE TABLE ${PERIOD}.orders (
+		id integer PRIMARY KEY,
+		employee_id integer REFERENCES ${PERIOD}.employees (id),
+		placed_at timestamptz
+	);
+	INSERT INTO ${PERIOD}.departments VALUES (1, 'd1'), (2, 'd2');
+	INSERT INTO ${PERIOD}.employees VALUES (1, 'Ada', 1), (2, 'Bob', 2), (3, 'Cy', 1);
+	INSERT INTO ${PERIOD}.orders VALUES
+		(10, 1, '2023-12-31 12:00+00'),
+		(11, 1, '2024-04-02 12:00+00'),
+		(12, 2, '2024-02-01 12:00+00');
+`;
+const inQuarter = (alias: string) =>
+	`${alias}.placed_at >= $1 AND ${alias}.placed_at < $2`;
+
+describe('a period through a relation tests one related row (#2011)', () => {
+	beforeEach(async () => {
+		await (await getTestPool()).query(PERIOD_SETUP);
+	});
+
+	it.each([
+		{
+			label: 'a period',
+			nql: "employees | where purchases.placed_at in '2024-Q1' | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')})`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+		{
+			label: 'not in a period',
+			nql: "employees | where purchases.placed_at not in '2024-Q1' | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE NOT (EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')}))`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 1 }, { id: 3 }],
+		},
+		{
+			label: 'a list of periods',
+			nql: "employees | where purchases.placed_at in ('2024-Q1', '2024-Q3') | select id",
+			sql: `SELECT employees.id FROM ${PERIOD}.employees WHERE EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_0 WHERE employees.id = orders_exists_0.employee_id AND ${inQuarter('orders_exists_0')}) OR EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees.id = orders_exists_1.employee_id AND orders_exists_1.placed_at >= $3 AND orders_exists_1.placed_at < $4)`,
+			params: ['2024-01-01', '2024-04-01', '2024-07-01', '2024-10-01'],
+			rows: [{ id: 2 }],
+		},
+		{
+			label: 'a path of two relations',
+			nql: "departments | where staff.purchases.placed_at in '2024-Q1' | select id",
+			sql: `SELECT departments.id FROM ${PERIOD}.departments WHERE EXISTS (SELECT 1 FROM ${PERIOD}.employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees_exists_0.id = orders_exists_1.employee_id AND ${inQuarter('orders_exists_1')}))`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+		{
+			label: 'a path from the alias of a quantifier',
+			nql: "departments | where some(staff as s, s.purchases.placed_at in '2024-Q1') | select id",
+			sql: `SELECT departments.id FROM ${PERIOD}.departments WHERE EXISTS (SELECT 1 FROM ${PERIOD}.employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM ${PERIOD}.orders AS orders_exists_1 WHERE employees_exists_0.id = orders_exists_1.employee_id AND ${inQuarter('orders_exists_1')}))`,
+			params: ['2024-01-01', '2024-04-01'],
+			rows: [{ id: 2 }],
+		},
+	])('$label', async (c) => {
+		const { adapter, sent } = await watchedPool();
+		const db = createOrm({ schema: periodDefinition, adapter }).withSchema(
+			PERIOD,
+		);
+		const query = db.nql([c.nql] as unknown as TemplateStringsArray);
+		const dump = query.dump();
+		expect(dump.sql).toBe(c.sql);
+		expect(dump.params).toEqual(c.params);
+		expect(byId(await query.all())).toEqual(c.rows);
+		expect(sent).toEqual([['query', c.sql, c.params]]);
+	});
+});

@@ -17,7 +17,11 @@ import type {
 	WhereRangeIntent,
 	WhereRelationFilterIntent,
 } from '@dbsp/types';
-import { isFieldRef, markNqlTrustedRelationFilter } from '@dbsp/types/internal';
+import {
+	isFieldRef,
+	markNqlOneRowCondition,
+	markNqlTrustedRelationFilter,
+} from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlAnyExpression,
@@ -755,7 +759,8 @@ function expandDateRangeList(
 ): WhereIntent {
 	const conditions = patterns.map((pattern) => {
 		const { start, end } = expandDateRange(pattern);
-		return {
+		// Both bounds test one value: through a relation, one related row.
+		return markNqlOneRowCondition({
 			kind: 'and',
 			conditions: [
 				{
@@ -771,7 +776,7 @@ function expandDateRangeList(
 					value: end,
 				} satisfies WhereComparisonIntent,
 			],
-		} as WhereIntent;
+		} as WhereIntent);
 	});
 
 	const result: WhereIntent =

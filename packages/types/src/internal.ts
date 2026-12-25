@@ -517,6 +517,30 @@ export function markNqlTrustedRelationFilter<T extends object>(
 	return value as T & NqlTrustedRelationFilterProof;
 }
 
+const NQL_ONE_ROW_CONDITION = Symbol('@dbsp/nql/oneRowCondition');
+
+/**
+ * @internal Marks a condition NQL wrote for one value it was given, such as
+ * the two bounds of a period: where its column is reached through a relation,
+ * one related row satisfies all of it.
+ */
+export function markNqlOneRowCondition<T extends object>(value: T): T {
+	Object.defineProperty(value, NQL_ONE_ROW_CONDITION, {
+		value: true,
+		enumerable: false,
+	});
+	return value;
+}
+
+/** @internal Whether {@link markNqlOneRowCondition} marked this condition. */
+export function isNqlOneRowCondition(value: unknown): boolean {
+	return (
+		value !== null &&
+		typeof value === 'object' &&
+		Object.hasOwn(value, NQL_ONE_ROW_CONDITION)
+	);
+}
+
 /** @internal */
 export function hasNqlTrustedRelationFilterProof(
 	value: unknown,

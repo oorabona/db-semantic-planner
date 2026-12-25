@@ -1181,6 +1181,10 @@ WHERE EXISTS (
 
 *(3 rows — only departments that have at least one active employee)*
 
+A period such as `'2024-Q1'` is one value, from its first day up to the first day after it. Through a relation, one
+related row holds both of its bounds: `employees | where orders.placed_at in '2024-Q1'` keeps the employees with an
+order in that quarter, and `not in` keeps those without one.
+
 `some(relation, condition)`, `none(…)` and `every(…)` write the same test with a condition of several columns or a
 nested quantifier. This keeps the departments that pay one of their employees more than their own budget:
 
