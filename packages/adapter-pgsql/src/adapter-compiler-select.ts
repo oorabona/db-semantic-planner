@@ -407,7 +407,6 @@ function compileJoinIntents(
 				relationTargetProjections: deps.relationTargetProjections,
 			}),
 			...(deps.model !== undefined && { model: deps.model }),
-			typeLookupModel: deps.typeLookupModel,
 			...(deps.dialectCapabilities !== undefined && {
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
@@ -1180,7 +1179,6 @@ export function compileSelectEnvelope<T = unknown>(
 		...(resolvedModelForCompiler != null && {
 			model: resolvedModelForCompiler,
 		}),
-		typeLookupModel: deps.typeLookupModel,
 		compileNestedSelect: nestedSelectCompiler(options, deps),
 	};
 

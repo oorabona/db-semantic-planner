@@ -121,7 +121,7 @@ export function resolveAddressedColumnMetadata(
 	state: CompilerState,
 ): import('@dbsp/types').ColumnIR | undefined {
 	if (logicalTable === undefined || columnName === '*') return undefined;
-	const model = ctx.typeLookupModel ?? ctx.model;
+	const model = ctx.model;
 	if (model === undefined) return undefined;
 	if (!state.addressedColumns) state.addressedColumns = new Map();
 	let tables = state.addressedColumns.get(model);
