@@ -233,6 +233,30 @@ describe('introspect', () => {
 		expect(users!.columns[0]!.type).toBe('integer');
 	});
 
+	it('escapes the table name of a key that the role cannot read whole', async () => {
+		const pool = createMockPool([
+			[
+				{
+					table_name: 'line\nbreak',
+					column_name: 'id',
+					data_type: 'integer',
+					udt_name: 'int4',
+					is_nullable: 'NO',
+					column_default: null,
+				},
+			],
+			[{ table_name: 'line\nbreak', column_name: 'id', visible: false }],
+			[],
+		]);
+
+		const result = await introspect(pool);
+
+		expect(result.tables.get('line\nbreak')?.primaryKey).toBeUndefined();
+		expect(result.warnings).toEqual([
+			'Table "line\\nbreak" has a primary key that this role cannot read whole, so the schema gives it none',
+		]);
+	});
+
 	it('does not synthesize bigint js read type metadata', async () => {
 		const pool = createMockPool([
 			[
