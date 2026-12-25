@@ -17,6 +17,7 @@ import {
 } from '@dbsp/adapter-pgsql';
 import {
 	applyPgTransitionRun,
+	type CreationUnverifiedReason,
 	comparePgDeclaredAdoptionSchema,
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,
@@ -52,6 +53,7 @@ import { Command } from 'commander';
 import type { Pool } from 'pg';
 import { createDbConnection } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
+import { printedError } from '../utils/printed-error.js';
 import {
 	decodeGeneratorPlanMaterial,
 	type GeneratorDurablePlan,
@@ -948,6 +950,20 @@ function stepLines(
 }
 
 export function formatApplyHuman(result: ApplyHumanResult): string {
+	const unverified =
+		'result' in result && !('assessment' in result.result)
+			? (result.result.unverified ?? [])
+			: [];
+	return [
+		formatApplyOutcomeHuman(result),
+		...unverified.map(
+			(entry) =>
+				`step ${escapeDiagnosticText(entry.stepKey)}: not compared with the creation recorded at its address (${UNVERIFIED_REASON_TEXT[entry.reason]}); its identity and catalogue checks passed`,
+		),
+	].join('\n');
+}
+
+function formatApplyOutcomeHuman(result: ApplyHumanResult): string {
 	const line = `${escapeDiagnosticText(result.outcome)}: ${escapeDiagnosticText(result.runId)}`;
 	if (result.refusal) {
 		if ('address' in result.refusal)
@@ -997,7 +1013,22 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 		const detail = result.result.assessment.reasons[0]?.detail;
 		return detail ? `${line}\n${escapeDiagnosticText(detail)}` : line;
 	}
-	const execution = result.result;
+	return formatGeneratorExecutionHuman(line, result.result, result.runId);
+}
+
+const UNVERIFIED_REASON_TEXT: Readonly<
+	Record<CreationUnverifiedReason, string>
+> = {
+	'record-without-digest': 'no comparable creation record',
+	'plan-without-digest': 'stored before creation records',
+	'format-differs': 'recorded by another dbsp release',
+};
+
+function formatGeneratorExecutionHuman(
+	line: string,
+	execution: GeneratorExecutionResult,
+	runId: string,
+): string {
 	switch (execution.outcome) {
 		case 'completed':
 			return line;
@@ -1006,13 +1037,13 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 				line,
 				`claim: ${escapeDiagnosticText(execution.claimId)}`,
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
-				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
+				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 		case 'transport-ambiguous':
 			return [
 				line,
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
-				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
+				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 		case 'partially-applied':
 			return [
@@ -1031,7 +1062,7 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 			return [
 				line,
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
-				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
+				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(runId)}`,
 			].join('\n');
 	}
 }
@@ -1079,6 +1110,8 @@ export type NoArgumentApplyResult =
 			readonly runId: string;
 			readonly planDigest: string;
 			readonly result: ApplyCommandResult;
+			/** What a completed run did not check, and what to do about it. */
+			readonly notice?: string;
 	  };
 
 function isGeneratorPlan(plan: unknown): plan is GeneratorDurablePlan {
@@ -1204,8 +1237,11 @@ export async function runNoArgumentApply(
 		plan.assessment.decision === 'blocked' &&
 		plan.assessment.reasons.length === 1 &&
 		plan.assessment.reasons[0]?.code === 'unsupported-transition';
+	// A declared re-address is proven only by generator planning: the
+	// transition planner reads the table at its new name and never checks the move.
 	const useGenerator =
 		isUnsupportedRemoval ||
+		plan.declaredReaddress === true ||
 		(plan.pendingExplicitAdoption === true && plan.proveKind === 'no-drift');
 	const effectivePlan =
 		plan.pendingExplicitAdoption === true &&
@@ -1282,13 +1318,23 @@ export async function runNoArgumentApply(
 				() => execute(runId, executeOptions),
 			)
 		: await execute(runId, executeOptions);
+	const readdressed = effectivePlan.readdressedTables ?? [];
 	return {
 		outcome: result.outcome,
 		plan: effectivePlan,
 		runId: effectivePlan.runId,
 		planDigest: effectivePlan.planDigest,
 		result,
+		...(result.outcome === 'completed' && readdressed.length > 0
+			? { notice: readdressNotice(readdressed) }
+			: {}),
 	};
+}
+
+/** A re-address handles the address only; the rest of the table waits for the next run. */
+function readdressNotice(tables: readonly string[]): string {
+	const names = tables.map((table) => `"${table}"`).join(', ');
+	return `Only the address of ${tables.length === 1 ? 'table' : 'tables'} ${names} was handled; ${tables.length === 1 ? 'its' : 'their'} other differences were not compared: remove the readdress directive and run dbsp apply again.`;
 }
 
 async function loadOnLessor(
@@ -1697,6 +1743,7 @@ export const applyCommand = new Command('apply')
 	.action(async (runId: string | undefined, options: ApplyOptions) => {
 		if (runId === undefined) {
 			let result: NoArgumentApplyResult | { readonly error: string };
+			let thrown: unknown;
 			try {
 				result = await runNoArgumentApply(
 					options,
@@ -1708,6 +1755,7 @@ export const applyCommand = new Command('apply')
 								console.log(formatPlanHuman(plan, options.dryRun === true)),
 				);
 			} catch (error) {
+				thrown = error;
 				result = {
 					error: error instanceof Error ? error.message : String(error),
 				};
@@ -1715,7 +1763,7 @@ export const applyCommand = new Command('apply')
 			if ('error' in result) {
 				if (options.format === 'json')
 					printCliJson({ outcome: 'apply-failed', ...result });
-				else console.error(`❌ ${escapeDiagnosticText(result.error)}`);
+				else console.error(`❌ ${printedError(thrown)}`);
 				process.exitCode = exitCodeForApplyOutcome('apply-failed');
 				return;
 			}
@@ -1733,6 +1781,9 @@ export const applyCommand = new Command('apply')
 						? {}
 						: { planDigest: result.planDigest }),
 					...('result' in result ? { apply: result.result } : {}),
+					...('notice' in result && result.notice !== undefined
+						? { notice: result.notice }
+						: {}),
 				});
 			} else {
 				if (result.outcome === 'dry-run' || result.outcome === 'not-executable')
@@ -1745,8 +1796,10 @@ export const applyCommand = new Command('apply')
 					console.log('confirmation-declined: persisted run was not executed');
 				else if (result.outcome === 'not-executable') {
 					// The planner already rendered the concrete no-drift/blocked reason.
-				} else if (result.outcome !== 'dry-run' && 'result' in result)
+				} else if (result.outcome !== 'dry-run' && 'result' in result) {
 					console.log(formatApplyHuman(result.result));
+					if (result.notice !== undefined) console.log(result.notice);
+				}
 			}
 			process.exitCode = exitCode;
 			return;

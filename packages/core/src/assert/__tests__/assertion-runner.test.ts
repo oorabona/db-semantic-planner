@@ -96,19 +96,23 @@ describe('runAssertions', () => {
 			expect(summary.results).toEqual([]);
 		});
 
-		it('should skip a block when query index is -1 (unresolved)', () => {
-			// Block with queryIndex=undefined and no queryMatch → resolves to -1
+		it('should fail a block when no statement ran', () => {
 			const block = makeBlock(0, [{ type: 'success', value: true }]);
-			// Intentionally pass empty results so index 0 is out of range
 			const summary = runAssertions([block], [], ['SELECT 1']);
-			expect(summary.results).toHaveLength(0);
+			expect(summary.failed).toBe(1);
+			expect(summary.results[0]?.assertions[0]?.message).toBe(
+				'Not evaluated: the statement did not run',
+			);
 		});
 
-		it('should skip a block when resolved index exceeds results array length', () => {
+		it('should fail a block when its statement did not run', () => {
 			const block = makeBlock(5, [{ type: 'success', value: true }]);
 			const results = [makeResult()]; // only index 0
 			const summary = runAssertions([block], results, ['SELECT 1']);
-			expect(summary.results).toHaveLength(0);
+			expect(summary.failed).toBe(1);
+			expect(summary.results[0]?.assertions[0]?.message).toBe(
+				'Not evaluated: the statement did not run',
+			);
 		});
 	});
 
@@ -433,14 +437,17 @@ describe('runAssertions', () => {
 			expect(summary.results[0]?.query).toBe('SELECT 2');
 		});
 
-		it('should skip block when queryMatch does not resolve', () => {
+		it('should fail a block when queryMatch does not resolve', () => {
 			const block: AssertionBlock = {
 				queryMatch: 'no match',
 				startLine: 1,
 				assertions: [{ type: 'success', value: true, line: 2 }],
 			};
 			const summary = runAssertions([block], [makeResult()], ['SELECT 1']);
-			expect(summary.results).toHaveLength(0);
+			expect(summary.failed).toBe(1);
+			expect(summary.results[0]?.assertions[0]?.message).toBe(
+				'Not evaluated: the statement did not run',
+			);
 		});
 	});
 

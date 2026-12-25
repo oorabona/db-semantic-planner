@@ -392,6 +392,11 @@ export function resolveReportIncludes(
 	options: {
 		defaultFilters?: Readonly<Record<string, WhereIntent>>;
 		skipRootDefaultFilter?: boolean;
+		/**
+		 * The root is a binding, whose name may be that of any table. The decisions
+		 * hold its relations, with the keys under the names that the binding gives.
+		 */
+		rootIsBinding?: boolean;
 		whereReservedNames?: readonly string[];
 		defaultPk?: string;
 		deriveFk?: (table: string, pk: string) => string;
@@ -664,7 +669,9 @@ export function resolveReportIncludes(
 			const context = decision?.context;
 			const name = context?.relation ?? include.via ?? include.relation;
 			const relation =
-				model && findDeclaredRelation(model, sourceRange.table, name);
+				model && !(options.rootIsBinding && sourceRange === rootRange)
+					? findDeclaredRelation(model, sourceRange.table, name)
+					: undefined;
 			const targetTable = relation?.target ?? context?.target;
 			if (!targetTable)
 				throw new Error(`Include ${intentPath} has no resolved target`);
@@ -819,20 +826,6 @@ export function resolveReportIncludes(
 							'local',
 						)
 					: targetRange);
-			// A lateral include of a target the scope classifies as local reads
-			// that CTE, which takes no default filter: refuse the pair while the
-			// declared table has one in force (#1196).
-			if (
-				!recursion &&
-				strategy === 'lateral' &&
-				targetRange.source === 'local' &&
-				getDefaultFilter(options.defaultFilters, targetTable)
-			)
-				throw new NotYetSupportedError(
-					'a default-filtered include of a CTE-shadowed target with the lateral strategy',
-					'include',
-					1196,
-				);
 			if (!recursion)
 				rangesByPath.set(relationPath, {
 					target: targetRange,
@@ -1177,6 +1170,21 @@ export function resolveReportIncludes(
 		}
 		const node = value as Record<string, unknown>;
 		if (node.kind === 'literal' || node.kind === 'param') return;
+		if (node.kind === 'relationColumn') {
+			// Over a binding, the column is a scan of its own that takes no filter.
+			const trusted = getTrustedNqlRelationFilterFields(node);
+			for (const table of trusted && rootRange.source === 'local'
+				? [
+						...(trusted.through ? [trusted.through] : []),
+						...trusted.hops.map(({ target }) => target),
+						trusted.targetTable,
+					]
+				: [])
+				if (getDefaultFilter(options.defaultFilters, table))
+					throw new Error(
+						`Default filter for table '${table}' is not supported at expression.relationColumn.`,
+					);
+		}
 		if (node.kind === 'pseudoColumn') {
 			if (getDefaultFilter(options.defaultFilters, rootRange.table))
 				throw new Error(

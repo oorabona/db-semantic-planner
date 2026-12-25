@@ -5,7 +5,10 @@
  * Used by `dbsp introspect` to create dbsp.schema.ts from a database.
  */
 
-import { getNamingPluginForDbCasing } from '@dbsp/adapter-pgsql';
+import {
+	escapeDiagnosticText,
+	getNamingPluginForDbCasing,
+} from '@dbsp/adapter-pgsql';
 import {
 	assertPgExportedForeignKeyNames,
 	pgSchemaTranslationAnswers,
@@ -42,8 +45,8 @@ export interface SchemaCodegenOptions {
 	readonly schemaName?: string;
 	/**
 	 * Database column casing convention.
-	 * When set to 'snake_case', column names are converted to camelCase
-	 * and a `dbCasing: 'snake_case'` comment is added to the generated code.
+	 * When set to 'snake_case', column names are converted to camelCase.
+	 * The generated code exports it as `dbCasing`, for the commands that load the file.
 	 * @default 'preserve'
 	 */
 	readonly dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
@@ -112,6 +115,8 @@ function blockCommentText(s: string): string {
  * letters, digits, underscores, or $.
  */
 function quoteKey(name: string): string {
+	// A plain __proto__ key would set the prototype.
+	if (name === '__proto__') return "['__proto__']";
 	if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)) {
 		return name;
 	}
@@ -132,6 +137,12 @@ function emitDefault(d: unknown): string {
 	) {
 		return `{ sql: ${singleQuoteEscape((d as { sql: string }).sql)} }`;
 	}
+	if (
+		typeof d === 'object' &&
+		'sequence' in d &&
+		typeof d.sequence === 'string'
+	)
+		return `{ sequence: ${singleQuoteEscape(d.sequence)} }`;
 	throw new Error(
 		`[schema-codegen] Unrecognized default shape: ${JSON.stringify(d)}`,
 	);
@@ -178,14 +189,35 @@ function emitRef({ target, options }: RefDefinition): string {
 		: `ref(${singleQuoteEscape(target)}, ${emitObject(options)})`;
 }
 
+/** One warning on one printable line, for the terminal and for a comment. */
+export function warningLine(warning: string): string {
+	return escapeDiagnosticText(warning);
+}
+
+const RELATION_COMMENTS = {
+	view: 'This is a view in the database.',
+	foreignTable: 'This is a foreign table in the database.',
+} as const;
+
+function relationComment(table: TableIR, { unsaid }: TranslatedSchema): string {
+	const fact = unsaid.find(
+		({ kind, relation }) =>
+			relation === table.name && (kind === 'view' || kind === 'foreignTable'),
+	);
+	return fact === undefined
+		? ''
+		: `\t// ${RELATION_COMMENTS[fact.kind as keyof typeof RELATION_COMMENTS]} \`dbsp generate ddl\` creates an ordinary table.\n`;
+}
+
 function emitTable(
 	table: TableIR,
-	{ definition }: TranslatedSchema,
+	translated: TranslatedSchema,
 	casing: DbCasing,
 	dbTypeComments: boolean,
 ): string {
 	const tableName = schemaName(table.name, casing);
-	const columns = definition[tableName] ?? {};
+	const columns = translated.definition[tableName] ?? {};
+	const comment = relationComment(table, translated);
 	const lines = table.columns.map(({ name, originalDbType }) => {
 		const columnName = schemaName(name, casing);
 		const column = columns[columnName];
@@ -197,15 +229,15 @@ function emitTable(
 				: isRef(column)
 					? emitRef(column)
 					: emitObject(column);
-		const comment =
+		const typeComment =
 			dbTypeComments && originalDbType
 				? ` /* from: ${blockCommentText(originalDbType)} */`
 				: '';
-		return `\t\t${quoteKey(columnName)}: ${code}${comment}`;
+		return `\t\t${quoteKey(columnName)}: ${code}${typeComment}`;
 	});
 	return lines.length === 0
-		? `\t${quoteKey(tableName)}: {}`
-		: `\t${quoteKey(tableName)}: {\n${lines.join(',\n')},\n\t}`;
+		? `${comment}\t${quoteKey(tableName)}: {}`
+		: `${comment}\t${quoteKey(tableName)}: {\n${lines.join(',\n')},\n\t}`;
 }
 
 function emitTableConstraints(
@@ -222,6 +254,7 @@ function emitTableConstraints(
 		['indexes', options.indexes?.map(emitObject)],
 		['uniqueConstraints', options.uniqueConstraints?.map(emitObject)],
 		['foreignKeys', options.foreignKeys?.map(emitRef)],
+		['checkConstraints', options.checkConstraints?.map(emitObject)],
 	] as const;
 	const blocks = lists.flatMap(([key, items]) =>
 		items === undefined
@@ -231,6 +264,38 @@ function emitTableConstraints(
 				],
 	);
 	return [`\t${quoteKey(tableName)}: {\n${blocks.join(',\n')}\n\t}`];
+}
+
+/** The enums and sequences, as the fourth argument of schema(). */
+function emitExtras({ extras }: TranslatedSchema): string | undefined {
+	if (extras === undefined) return undefined;
+	const lists = [extras.enums, extras.sequences].map((items) =>
+		Object.entries(items ?? {}).map(
+			([name, value]) => `\t\t${quoteKey(name)}: ${emitValue('', value)}`,
+		),
+	);
+	const blocks = ['enums', 'sequences'].flatMap((key, index) => {
+		const items = lists[index] ?? [];
+		return items.length === 0
+			? []
+			: [`\t${key}: {\n${items.join(',\n')},\n\t}`];
+	});
+	if (extras.boundTo !== undefined) {
+		const { schema, uses } = extras.boundTo;
+		blocks.push(
+			[
+				`\t// These items still use objects of the schema that was read. dbsp refuses to`,
+				`\t// create another schema from this file while the list names them.`,
+				`\tboundTo: {`,
+				`\t\tschema: ${singleQuoteEscape(schema)},`,
+				`\t\tuses: [`,
+				...uses.map((use) => `\t\t\t${emitObject(use)},`),
+				`\t\t],`,
+				`\t}`,
+			].join('\n'),
+		);
+	}
+	return `{\n${blocks.join(',\n')},\n}`;
 }
 
 /** Refuse a name that dbCasing turns into the name of something else. */
@@ -299,9 +364,12 @@ export function generateSchemaFileWithDiagnostics(
 		databaseName,
 	);
 	const warnings = [
-		...introspectionWarnings(model),
-		...translated.notExpressed.map(notExpressedMessage),
-		...casingWarnings,
+		...new Set([
+			...introspectionWarnings(model),
+			...translated.notExpressed.map(notExpressedMessage),
+			...casingWarnings,
+			...translated.unsaid.map(({ text }) => text),
+		]),
 	];
 	for (const warning of warnings) {
 		options.onWarning?.(warning);
@@ -320,7 +388,19 @@ export function generateSchemaFileWithDiagnostics(
 		lines.push(` * Generated: ${options.introspectedAt.toISOString()}`);
 	}
 	lines.push(' *');
-	lines.push(' * Review before using in production.');
+	lines.push(
+		' * This file is a starting point to complete. `dbsp verify` can report what it',
+	);
+	lines.push(
+		' * does not declare, and `dbsp apply` can change or remove it: run `dbsp verify`',
+	);
+	lines.push(' * before `dbsp apply`.');
+	if (warnings.length > 0) {
+		lines.push(' *');
+		lines.push(' * Warnings of the export:');
+		for (const warning of warnings)
+			lines.push(` * - ${warningLine(warning).replaceAll('*/', '*\\/')}`);
+	}
 	lines.push(' */');
 	lines.push('');
 
@@ -358,10 +438,17 @@ export function generateSchemaFileWithDiagnostics(
 	const constraintBlocks = tables.flatMap((table) =>
 		emitTableConstraints(table, translated, casing),
 	);
-	lines.push(
+	const constraintsCode =
 		constraintBlocks.length > 0
-			? `}, {\n${constraintBlocks.join(',\n\n')}\n});`
-			: '});',
+			? `{\n${constraintBlocks.join(',\n\n')}\n}`
+			: undefined;
+	const extrasCode = emitExtras(translated);
+	lines.push(
+		extrasCode !== undefined
+			? `}, ${constraintsCode ?? 'undefined'}, undefined, ${extrasCode});`
+			: constraintsCode !== undefined
+				? `}, ${constraintsCode});`
+				: '});',
 	);
 	lines.push('');
 
@@ -392,9 +479,11 @@ export function generateSchemaFileWithDiagnostics(
 		lines.push(' * });');
 		lines.push(' * ```');
 		lines.push(' */');
-		lines.push(`export const dbCasing = '${options.dbCasing}' as const;`);
-		lines.push('');
 	}
+	// Without it, `generate ddl` takes snake_case and the other commands preserve.
+	// No `as const`: the file can be JavaScript.
+	lines.push(`export const dbCasing = '${casing}';`);
+	lines.push('');
 
 	return {
 		code: lines.join('\n'),

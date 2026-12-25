@@ -5,6 +5,7 @@
  */
 
 import {
+	connectionParameters,
 	createPgAdapter,
 	PgAdapter,
 	PgTransactionAbortedError,
@@ -975,6 +976,202 @@ describe('Transactions', () => {
 					'8MB',
 				]),
 			});
+		});
+	});
+
+	describe('connectionParameters', () => {
+		const open = async <T>(
+			options: string,
+			read: (pool: pg.Pool) => Promise<T>,
+			max = 1,
+		) => {
+			const pool = new pg.Pool({
+				connectionString: process.env.DATABASE_URL,
+				max,
+				options,
+			});
+			try {
+				return await read(pool);
+			} finally {
+				await pool.end();
+			}
+		};
+		const show = async (on: pg.Pool | pg.PoolClient, name: string) =>
+			(
+				await on.query<{ v: string }>(
+					'SELECT pg_catalog.current_setting($1, true) AS v',
+					[name],
+				)
+			).rows[0]?.v;
+
+		it.each([
+			'a b',
+			'a\\b',
+			'a\\ b',
+			'x -c work_mem=77MB',
+			' \t\n\v\f\r ',
+			`'"`,
+			'é\u00a0\u2003',
+			'a=b',
+			'',
+			'\\',
+		])(
+			'gives the value %j back as it is, and keeps the other parameter',
+			async (value) => {
+				await open(
+					connectionParameters({ work_mem: '5MB', 'demo.tenant': value }),
+					async (pool) => {
+						expect(await show(pool, 'demo.tenant')).toBe(value);
+						expect(await show(pool, 'work_mem')).toBe('5MB');
+					},
+				);
+			},
+		);
+
+		it('escapes a name, and takes only the own properties of the object', () => {
+			expect(
+				connectionParameters(
+					Object.assign(Object.create({ work_mem: '77MB' }), {
+						'demo.a b\\c': 'x',
+					}),
+				),
+			).toBe('-c demo.a\\ b\\\\c=x');
+		});
+
+		it('accepts numbers, booleans, and a limit that ends a session', async () => {
+			await open(
+				connectionParameters({
+					enable_seqscan: false,
+					quote_all_identifiers: true,
+					max_parallel_workers_per_gather: 0,
+					random_page_cost: 1.1,
+					idle_in_transaction_session_timeout: 5000,
+				}),
+				async (pool) => {
+					expect(await show(pool, 'enable_seqscan')).toBe('off');
+					expect(await show(pool, 'quote_all_identifiers')).toBe('on');
+					expect(await show(pool, 'max_parallel_workers_per_gather')).toBe('0');
+					expect(await show(pool, 'random_page_cost')).toBe('1.1');
+					expect(await show(pool, 'idle_in_transaction_session_timeout')).toBe(
+						'5s',
+					);
+				},
+			);
+			expect(connectionParameters({})).toBe('');
+		});
+
+		it('leaves transaction_timeout to PostgreSQL, which has it from version 17', async () => {
+			const version = await open('', (pool) =>
+				show(pool, 'server_version_num'),
+			);
+			const timeout = open(
+				connectionParameters({ transaction_timeout: '7s' }),
+				(pool) => show(pool, 'transaction_timeout'),
+			);
+			if (Number(version) >= 170000) expect(await timeout).toBe('7s');
+			else await expect(timeout).rejects.toMatchObject({ code: '42704' });
+		});
+
+		it('comes back after a transaction that replaced it', async () => {
+			await open(connectionParameters({ work_mem: '5MB' }), async (pool) => {
+				const session = async () =>
+					(await pool.query('SELECT pg_catalog.pg_backend_pid() AS pid')).rows;
+				const before = await session();
+				await createOrm({
+					schema: blogSchema,
+					adapter: createPgAdapter(pool),
+				}).transaction(async (tx) => {
+					await setTransactionParameters(tx, { work_mem: '6MB' });
+					expect(await tx.sql('SHOW work_mem').all()).toEqual([
+						{ work_mem: '6MB' },
+					]);
+				});
+				expect(await show(pool, 'work_mem')).toBe('5MB');
+				expect(await session()).toEqual(before);
+			});
+		});
+
+		it('opens each connection with the role', async () => {
+			await open(
+				connectionParameters({ role: 'pg_read_all_data' }),
+				async (pool) => {
+					const first = await pool.connect();
+					try {
+						// The first connection is in use, so this opens a second one.
+						for (const on of [first, pool])
+							expect(
+								(await on.query('SELECT current_user::text AS role')).rows,
+							).toEqual([{ role: 'pg_read_all_data' }]);
+						expect(pool.totalCount).toBe(2);
+					} finally {
+						first.release();
+					}
+				},
+				2,
+			);
+		});
+
+		it.each([
+			['an unknown name', { enable_seqscn: 'off' }, '42704'],
+			['a wrong value', { enable_seqscan: 'maybe' }, '22023'],
+		])('leaves %s to PostgreSQL', async (_, parameters, code) => {
+			await expect(
+				open(
+					connectionParameters(parameters as unknown as Record<string, string>),
+					(pool) => pool.query('SELECT 1'),
+				),
+			).rejects.toMatchObject({ code });
+		});
+
+		it.each([
+			[
+				{ Client_Encoding: 'LATIN1' },
+				'connectionParameters() cannot change "Client_Encoding": the driver always writes UTF-8.',
+			],
+			[
+				{ client_encoding: 'UTF8' },
+				'connectionParameters() cannot change "client_encoding": the driver always writes UTF-8.',
+			],
+			[
+				{ 'work-mem': '6MB' },
+				'connectionParameters() cannot set "work-mem": PostgreSQL has no parameter name with "=" or "-".',
+			],
+			[
+				{ 'demo.x': null },
+				'connectionParameters() needs a string, number or boolean for "demo.x".',
+			],
+			[
+				{ 'demo.x': undefined },
+				'connectionParameters() needs a string, number or boolean for "demo.x".',
+			],
+			[
+				{ 'demo.x': { secret: 's3cret' } },
+				'connectionParameters() needs a string, number or boolean for "demo.x".',
+			],
+			[
+				{ 'demo.x=y': 'z' },
+				'connectionParameters() cannot set "demo.x=y": PostgreSQL has no parameter name with "=" or "-".',
+			],
+			[
+				{ 'client-encoding': 'LATIN1' },
+				'connectionParameters() cannot set "client-encoding": PostgreSQL has no parameter name with "=" or "-".',
+			],
+			[
+				{ 'demo.x': 'a\0work_mem\x0077MB' },
+				'connectionParameters() cannot set "demo.x": PostgreSQL text has no NUL character.',
+			],
+			[
+				{ 'demo.\0x': 'a' },
+				'connectionParameters() cannot set "demo.\\u0000x": PostgreSQL text has no NUL character.',
+			],
+		])('refuses %j', (refused, message) => {
+			const refuse = () =>
+				connectionParameters({
+					work_mem: '5MB',
+					...(refused as unknown as Record<string, string>),
+				});
+			expect(refuse).toThrow(PgTransactionOptionsError);
+			expect(refuse).toThrow(new PgTransactionOptionsError(message));
 		});
 	});
 });

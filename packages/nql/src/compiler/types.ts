@@ -60,6 +60,8 @@ export interface ColumnValidatorSchema {
 		| {
 				readonly columns: readonly ColumnValidatorTableColumn[];
 				readonly pseudoColumns?: readonly ColumnValidatorPseudoColumn[];
+				/** The declared primary key: the key that a foreign key refers to when a relation names none, unless the relation is recursive. */
+				readonly primaryKey?: string | readonly string[];
 		  }
 		| undefined;
 	getRelationsFrom(sourceTable: string): readonly ColumnValidatorRelation[];
@@ -145,6 +147,8 @@ export interface CompilerContext {
 	readonly pseudoColumnKeywords: ReadonlySet<string>;
 	readonly recursiveKeywords: ReadonlySet<string>;
 	readonly validator: ColumnValidator | null;
+	/** The queries a condition can read by name: bound by `bind` or by `with`. */
+	namedQueries: ReadonlyMap<string, QueryIntent>;
 	readonly bindingOutputColumns: Map<string, readonly string[] | undefined>;
 	readonly bindingRelationFilters: Map<
 		string,

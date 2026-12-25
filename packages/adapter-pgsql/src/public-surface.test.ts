@@ -28,6 +28,9 @@ it('exports the PostgreSQL index method union and option types', () => {
 });
 
 it('types the values of transaction parameters', () => {
+	expectTypeOf(root.connectionParameters).toEqualTypeOf<
+		(parameters: Readonly<Record<string, string | number | boolean>>) => string
+	>();
 	expectTypeOf(root.setTransactionParameters)
 		.parameter(1)
 		.toEqualTypeOf<Readonly<Record<string, string | number | boolean>>>();

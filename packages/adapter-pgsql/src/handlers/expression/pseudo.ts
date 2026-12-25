@@ -242,6 +242,34 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 				),
 	};
 
+	// A referenced UNIQUE key can be null: that row has no descendant, and is one.
+	const keyMayBeNull =
+		!isAncestors &&
+		ctx.model?.getTable(table)?.columns.find(({ name }) => name === pkColumn)
+			?.nullable === true;
+	const notVisited: Node = {
+		A_Expr: {
+			kind: 'AEXPR_OP_ALL',
+			name: [{ String: { sval: '<>' } }],
+			lexpr: {
+				ColumnRef: {
+					fields: [
+						{ String: { sval: innerAlias } },
+						{ String: { sval: dbPk } },
+					],
+				},
+			},
+			rexpr: {
+				ColumnRef: {
+					fields: [
+						{ String: { sval: cteAlias } },
+						{ String: { sval: '__visited' } },
+					],
+				},
+			},
+		},
+	};
+
 	// Build recursive SELECT
 	const recursiveSelect: SelectStmt = {
 		targetList: [
@@ -376,28 +404,29 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 						integerNode(maxDepth),
 					),
 					// pk <> ALL(__visited) - cycle detection
-					{
-						A_Expr: {
-							kind: 'AEXPR_OP_ALL',
-							name: [{ String: { sval: '<>' } }],
-							lexpr: {
-								ColumnRef: {
-									fields: [
-										{ String: { sval: innerAlias } },
-										{ String: { sval: dbPk } },
+					keyMayBeNull
+						? {
+								BoolExpr: {
+									boolop: 'OR_EXPR',
+									args: [
+										{
+											NullTest: {
+												arg: {
+													ColumnRef: {
+														fields: [
+															{ String: { sval: innerAlias } },
+															{ String: { sval: dbPk } },
+														],
+													},
+												},
+												nulltesttype: 'IS_NULL',
+											},
+										},
+										notVisited,
 									],
 								},
-							},
-							rexpr: {
-								ColumnRef: {
-									fields: [
-										{ String: { sval: cteAlias } },
-										{ String: { sval: '__visited' } },
-									],
-								},
-							},
-						},
-					},
+							}
+						: notVisited,
 				],
 			},
 		},

@@ -17,6 +17,7 @@ export {
 	type ComparePgDeclaredAdoptionSchemaInput,
 	comparePgDatabaseSchema,
 	comparePgDeclaredAdoptionSchema,
+	lookupIndexHistory,
 	modelForDeclaredAdoption,
 	modelForRecordedAdoption,
 	type PgAdoptionComparisonExecutor,
@@ -42,7 +43,7 @@ export {
 	managedSchemaDiff,
 	needsDataMigration,
 } from './ddl/schema-diff.js';
-export { showIncludedValues } from './included-values.js';
+export { includedValueShapes, showIncludedValues } from './included-values.js';
 export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {
@@ -72,6 +73,8 @@ export {
 } from './transition/converge.js';
 export { readStaleIndexCandidates } from './transition/converge-index-plan.js';
 export {
+	type CreationUnverifiedEntry,
+	type CreationUnverifiedReason,
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,
 } from './transition/generator-execution.js';

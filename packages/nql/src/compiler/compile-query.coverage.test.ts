@@ -255,6 +255,7 @@ function compilerContextForValidator(
 		pseudoColumnKeywords: new Set(),
 		recursiveKeywords: new Set(),
 		validator,
+		namedQueries: new Map(),
 		bindingOutputColumns: new Map(),
 		bindingRelationFilters: new Map(),
 		params: {},
@@ -742,6 +743,12 @@ describe('binding-final query sources', () => {
 		expect(() =>
 			compileWithReusableCompiler(compiler, 'projected_users | select id'),
 		).toThrow(/Table 'projected_users' does not exist/);
+		expect(() =>
+			compileWithReusableCompiler(
+				compiler,
+				'users | where id in (projected_users)',
+			),
+		).toThrow(/Column 'projected_users' does not exist on table 'users'/);
 	});
 
 	it('clears virtual binding tables when a reused compiler compile throws', () => {
@@ -758,6 +765,12 @@ describe('binding-final query sources', () => {
 		expect(() =>
 			compileWithReusableCompiler(compiler, 'projected_users | select id'),
 		).toThrow(/Table 'projected_users' does not exist/);
+		expect(() =>
+			compileWithReusableCompiler(
+				compiler,
+				'users | where id in (projected_users)',
+			),
+		).toThrow(/Column 'projected_users' does not exist on table 'users'/);
 	});
 
 	it('accepts a final query FROM that references a declared bind name with schema validation enabled', () => {
@@ -2386,6 +2399,17 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 			cardinality: 'many',
 			relationType: 'hasMany',
 		});
+	});
+
+	it.each([
+		'categories | select descendant[0].name',
+		'categories | select descendant[101].name',
+		'categories | select id, parentId | bind c\nc | select descendant[0].name',
+		'categories | select id, parentId | bind c\nc | select descendant[101].name',
+	])('gives a depth out of range the code of a syntax error: %s', (nql) => {
+		expect(compile(nql, schema).errors.map(({ code }) => code)).toEqual([
+			'ERR-SEM-007',
+		]);
 	});
 
 	it('allows recursive relation columns from a bind source when the proven seed columns are projected', () => {

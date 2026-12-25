@@ -5,8 +5,9 @@ import React from 'react';
  * Shows inline completion suggestions as the user types.
  */
 
-import { Box, Text } from 'ink';
+import { Box } from 'ink';
 import type { CompletionSuggestion } from '../completion.js';
+import { Text } from './Text.js';
 
 interface CompletionDisplayProps {
 	suggestions: CompletionSuggestion[];

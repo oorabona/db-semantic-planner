@@ -1,49 +1,105 @@
 /**
  * Internal helpers for batch mode. Not part of the public API surface.
  *
- * Imported via relative path from batch.ts and from test files. NOT re-exported
- * from the package barrel — the package's public API does not include these
- * helpers, and they may be removed or refactored without notice.
+ * Imported via relative path from the REPL engine, batch.ts and test files. NOT
+ * re-exported from the package barrel.
  */
+
+/** One statement of a batch, as it is submitted to the engine. */
+export interface BatchStatement {
+	text: string;
+	/** Why the statement cannot be read. */
+	error?: string;
+}
+
+/** What follows a statement cut by a blank line or by the end of its text. */
+export const NO_LINE = 'a blank line or the end of the text follows';
+
+/** Error for a statement whose last line announces a line that does not follow. */
+export function unfinishedStatementError(followedBy: string): string {
+	return `Unfinished statement: its last line ends with "\\", then ${followedBy}.`;
+}
 
 /**
- * Coalesce backslash-continuation lines into single logical query strings,
- * mirroring ReplEngine.submit() semantics:
- *   - Lines ending in '\' are joined with '\n' to the next non-continuation line
- *   - Blank lines and comment lines (starting with '#') flush the continuation
- *     buffer and are dropped from the output
- *   - Trailing pending text at EOF is emitted as a final entry (so malformed
- *     input ending on a continuation is still observable to validators)
+ * Join a line to the text that a backslash left open before it.
  *
- * Used by batch mode to count distinct executable queries before passing them
- * to engine.submit() so that assertion validation counts match what the
- * engine actually executes.
+ * A query keeps the line break. A dot command reads as one line: it keeps the
+ * spaces typed before the backslash, which can belong to a file path, and gets
+ * one space when there are none.
  */
-export function coalesceContinuations(lines: string[]): string[] {
-	const result: string[] = [];
-	let pending = '';
-	for (const q of lines) {
-		const trimmed = q.trim();
+function joinContinuation(pending: string, line: string): string {
+	if (!pending.startsWith('.')) return `${pending}\n${line}`;
+	return /\s$/.test(pending) ? pending + line : `${pending} ${line}`;
+}
 
-		// Blank or comment — flush continuation buffer (separator) and skip
-		if (!trimmed || trimmed.startsWith('#')) {
-			pending = '';
+/**
+ * Remove the blank lines and the `#` lines that precede a statement.
+ * The result is empty when the text holds nothing else.
+ */
+export function dropLeadingComments(text: string): string {
+	const lines = text.trim().split('\n');
+	const first = lines.findIndex((line) => {
+		const trimmed = line.trim();
+		return trimmed !== '' && !trimmed.startsWith('#');
+	});
+	return first === -1 ? '' : lines.slice(first).join('\n').trim();
+}
+
+/** Whether the statement ends the batch. */
+function isExitCommand(text: string): boolean {
+	return /^\.(exit|quit)(\s|$)/i.test(text.trim());
+}
+
+/**
+ * Split the input of a batch into statements.
+ *
+ * Each entry is a line of a file, or a whole text such as the value of `--eval`.
+ *   - an entry ending in `\` continues on the next one
+ *   - blank entries and comments (starting with `#`) separate statements; one that
+ *     cuts a started statement, like the end of the input, makes it unfinished
+ *   - what follows `.exit` never runs, so it is not checked
+ */
+export function readStatements(entries: readonly string[]): BatchStatement[] {
+	const statements: BatchStatement[] = [];
+	let started: string | undefined;
+	let exited = false;
+
+	const cut = (followedBy: string): void => {
+		if (started === undefined) return;
+		statements.push({
+			text: started.trim(),
+			...(!exited && { error: unfinishedStatementError(followedBy) }),
+		});
+		started = undefined;
+	};
+
+	for (const entry of entries) {
+		const text = dropLeadingComments(entry);
+		if (!text) {
+			cut(entry.trim() ? 'a comment follows' : NO_LINE);
 			continue;
 		}
-
-		// Backslash continuation — accumulate and wait for next line
-		if (trimmed.endsWith('\\')) {
-			pending += (pending ? '\n' : '') + trimmed.slice(0, -1).trimEnd();
+		const merged =
+			started === undefined ? text : joinContinuation(started, text);
+		if (text.endsWith('\\')) {
+			started = merged.slice(0, -1);
 			continue;
 		}
-
-		// Merge pending + current
-		result.push(pending ? `${pending}\n${trimmed}` : trimmed);
-		pending = '';
+		started = undefined;
+		statements.push({ text: merged });
+		exited ||= isExitCommand(merged);
 	}
-	// EOF flush — only emit if there's accumulated text (matches engine: dangling
-	// continuation buffer at end-of-input has nothing to merge with, but we keep
-	// its content available so callers can detect malformed input.)
-	if (pending) result.push(pending);
-	return result;
+	cut(NO_LINE);
+	return statements;
+}
+
+/**
+ * Split a pasted text into the statements to submit.
+ * One that is cut is submitted alone, with its `\`, for the engine to refuse it:
+ * submitting the others could execute its second half on its own.
+ */
+export function readPastedStatements(text: string): string[] {
+	const statements = readStatements(text.split(/\r\n|\r|\n/));
+	const cut = statements.find(({ error }) => error !== undefined);
+	return cut ? [`${cut.text} \\`] : statements.map(({ text }) => text);
 }

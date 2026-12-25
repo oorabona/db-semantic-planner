@@ -21,7 +21,9 @@ import { recoverCommand } from './commands/recover.js';
 import { releaseCommand } from './commands/release.js';
 import { replCommand } from './commands/repl.js';
 import { verifyCommand } from './commands/verify.js';
-import { printCliJson } from './utils/output.js';
+import { printCliJson, protectTerminal } from './utils/output.js';
+
+protectTerminal();
 
 const program = new Command();
 const packageJson = createRequire(import.meta.url)('../package.json') as {

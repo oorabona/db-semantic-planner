@@ -1,5 +1,4 @@
 import {
-	copyDefaultFilters,
 	planInScope,
 	requireServerBoolean,
 	resolveFromlessExpression,
@@ -8,6 +7,7 @@ import {
 } from '@dbsp/core/internal';
 import {
 	connectPgCheckout,
+	isExclusivePgCheckout,
 	lostPgCheckout,
 	notePgCheckoutError,
 	queryPgCheckout,
@@ -203,6 +203,7 @@ import {
 import {
 	dbTypeCastTarget,
 	fixedWidthArrayCastTarget,
+	isDeclaredEnumType,
 	renderColumnDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -1027,9 +1028,8 @@ export class PgAdvisoryLockOptionsError extends Error {
  * not the cause: `55P03` is also raised by `FOR UPDATE NOWAIT`, and `57014` is also
  * raised by an external cancel (e.g. `pg_cancel_backend`). There is no locale-stable
  * structured field that separates the timeout from the other cause, so the message
- * text is deliberately NOT parsed. dbsp never emits `NOWAIT` itself, so a `55P03`
- * here is the configured `lock_timeout` unless the caller's own raw SQL used
- * `NOWAIT`; a `57014` is the configured `statement_timeout` unless the backend was
+ * text is deliberately NOT parsed. A `55P03` here is the configured `lock_timeout`
+ * unless the statement used `NOWAIT` (the `noWait()` of a query, or raw SQL); a `57014` is the configured `statement_timeout` unless the backend was
  * cancelled from outside. Inspect `cause` when that distinction matters.
  */
 export class PgTransactionTimeoutError extends Error {
@@ -1111,6 +1111,18 @@ function poolClientTransactionOpen(client: PoolClient): boolean | undefined {
 	if (status === 'T' || status === 'E') return true;
 	if (status === 'I') return false;
 	return undefined;
+}
+
+/**
+ * Whether a savepoint could only be refused, as no transaction is open. The
+ * status is the one of the last answer, so a `BEGIN` still without answer does
+ * not show: the operation that keeps the client awaits its own, and a client
+ * lent by a caller never qualifies.
+ */
+function isOutsideTransaction(client: PoolClient): boolean {
+	return (
+		isExclusivePgCheckout(client) && poolClientTransactionOpen(client) === false
+	);
 }
 
 function isPgErrorWithCode(error: unknown, code: string): boolean {
@@ -1768,6 +1780,17 @@ function transactionTimeoutErrorOrOriginal(
 	options: ResolvedPgsqlTransactionBeginOptions | undefined,
 ): unknown {
 	return classifyPgsqlTransactionTimeout(error, options) ?? error;
+}
+
+/** Reads a setting as PostgreSQL sent it, whatever parsers the application set. */
+const SERVER_TEXT = { positional: true, serverText: true } as const;
+
+function shownSetting(result: QueryResult): string {
+	const row = result.rows[0] as unknown as readonly unknown[] | undefined;
+	const value = row?.[0];
+	if (typeof value !== 'string')
+		throw new Error('SHOW did not return a string value');
+	return value;
 }
 
 const transactionTimeoutSupport = new WeakMap<PoolClient, boolean>();
@@ -3554,9 +3577,10 @@ function nqlArrayCaptureQuery(
 function declaredNativeArray(column: {
 	readonly originalDbType?: string;
 	readonly originalDbTypeSchema?: string;
+	readonly originalDbTypeSchemaScope?: 'target' | 'absolute';
 }): boolean {
 	const type = column.originalDbType?.trim();
-	if (type === undefined) return false;
+	if (type === undefined || isDeclaredEnumType(column)) return false;
 	return (
 		isKnownNativeArrayType(type) ||
 		(column.originalDbTypeSchema === 'pg_catalog' &&
@@ -5066,17 +5090,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			const queryFromBinding = hasBindingName(bindingNames, bundle.query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
-			const scanFilters = options?.defaultFilters
-				? copyDefaultFilters(
-						options.defaultFilters,
-						(table) => !hasBindingName(bindingNames, table),
-					)
-				: undefined;
 			const issued = issuedReadPlan(
 				bundle.query,
 				bindingNames,
 				deps.scope,
-				scanFilters,
+				options?.defaultFilters,
 			);
 			const suppliedPlan =
 				getRelationalReadPolicy(bundle.query) === undefined
@@ -6828,6 +6846,54 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/**
 	 * Internal: Stream with an existing client using cursors.
 	 */
+	/** Runs one cursor statement under the stream's own limits, if it has any. */
+	private async executeStreamStatement(
+		limits: ResolvedPgsqlTransactionBeginOptions | undefined,
+		client: PoolClient,
+		sql: string,
+		parameters: readonly unknown[] | undefined,
+		options: StatementExecutionOptions,
+	): Promise<QueryResult> {
+		const scopeToken = options.allowedScopeToken ?? this.scopeToken;
+		const scope = this.findClientScope(client, scopeToken);
+		if (limits === undefined || limits.timeoutStatements.length === 0 || !scope)
+			return this.executeConnectionStatement(client, sql, parameters, options);
+
+		this.assertCanUseClient(client, scopeToken);
+		const run = (
+			text: string,
+			values?: readonly unknown[],
+			statementOptions: StatementExecutionOptions = {},
+		) =>
+			this.executeConnectionStatementUnlocked(
+				client,
+				text,
+				values,
+				{ ...statementOptions, allowClosingScope: true },
+				scopeToken,
+			);
+		// One lock for the group: no other query of dbsp runs under these limits.
+		return this.runWithScopeStatementLock(scope.state, async () => {
+			const previous: string[] = [];
+			for (const { parameter } of limits.timeoutStatements) {
+				const shown = await run(`SHOW ${parameter}`, undefined, SERVER_TEXT);
+				// statement_timeout is set last and restored first.
+				previous.unshift(
+					setLocalTransactionTimeoutSql(parameter, shownSetting(shown)),
+				);
+			}
+			try {
+				for (const limit of limits.timeoutStatements) await run(limit.sql);
+				const result = await run(sql, parameters, options);
+				for (const statement of previous) await run(statement);
+				return result;
+			} catch (error) {
+				// The rollback that must follow also restores the limits.
+				throw transactionTimeoutErrorOrOriginal(error, limits);
+			}
+		});
+	}
+
 	private async *streamWithClient<T>(
 		client: PoolClient,
 		sql: string,
@@ -6836,6 +6902,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		mapRows: StreamRowMapper<T>,
 		allowedScopeToken?: DbspScopeToken,
 		recoverFromFetchFailure?: () => Promise<void>,
+		limits?: ResolvedPgsqlTransactionBeginOptions,
 	): AsyncIterableIterator<T> {
 		// Generate unique cursor name
 		const cursorName = generateCursorName();
@@ -6851,7 +6918,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			parameters,
 			declaration.length,
 		);
-		await this.executeConnectionStatement(
+		await this.executeStreamStatement(
+			limits,
 			client,
 			declaration + sql,
 			parameters as unknown[],
@@ -6867,7 +6935,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			// Fetch in batches
 			while (true) {
 				fetching = true;
-				const result = await this.executeConnectionStatement(
+				const result = await this.executeStreamStatement(
+					limits,
 					client,
 					`FETCH FORWARD ${chunkSize} FROM ${cursorName}`,
 					undefined,
@@ -6967,21 +7036,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		if (this.adapterManagedTransaction) {
 			this.assertCanUseClient(client, this.scopeToken);
-			if (
-				options.isolationLevel !== undefined ||
-				options.readOnly !== undefined ||
-				options.timeoutStatements.length > 0
-			) {
-				yield* this.streamWithManagedClientSavepointScope<T>(
-					client,
-					sql,
-					parameters,
-					chunkSize,
-					mapRows,
-					options,
-				);
-				return;
+			for (const option of ['isolationLevel', 'readOnly'] as const) {
+				if (options[option] !== undefined)
+					throw new PgTransactionOptionsError(
+						`The stream option ${option} applies to a whole transaction, and this stream runs inside transaction(). Set ${option} on the top-level transaction.`,
+					);
 			}
+			// No savepoint: the caller can use the transaction between two rows.
 			yield* this.streamWithClient<T>(
 				client,
 				sql,
@@ -6990,6 +7051,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				mapRows,
 				this.scopeToken,
 				this.scopeState?.streamFailureRecovery,
+				options,
 			);
 			return;
 		}
@@ -8056,6 +8118,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		successAction: SavepointTransactionSuccessAction = 'release',
 		options?: ResolvedPgsqlTransactionOptions,
 	): Promise<T> {
+		if (isOutsideTransaction(client))
+			return this.transactionWithClientTransaction(
+				client,
+				fn,
+				childObserver,
+				successAction === 'rollback' ? 'rollback' : 'commit',
+				options,
+			);
 		return this.transactionWithManagedClientSavepointScope(
 			client,
 			fn,
@@ -8375,14 +8445,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				scopeToken,
 				scopeState,
 				`SHOW ${statement.parameter}`,
+				SERVER_TEXT,
 			);
-			const value = result.rows[0]?.[statement.parameter];
-			if (typeof value !== 'string') {
-				throw new Error(
-					`SHOW ${statement.parameter} did not return a string value`,
-				);
-			}
-			snapshot.push({ parameter: statement.parameter, value });
+			snapshot.push({
+				parameter: statement.parameter,
+				value: shownSetting(result),
+			});
 		}
 
 		await this.applyTransactionTimeouts(
@@ -9529,7 +9597,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return (
 			this.client !== undefined &&
 			!this.adapterManagedTransaction &&
-			!this.adapterManagedPinnedConnection
+			!this.adapterManagedPinnedConnection &&
+			!isOutsideTransaction(this.client)
 		);
 	}
 

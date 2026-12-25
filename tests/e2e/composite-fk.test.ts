@@ -1,4 +1,4 @@
-import { createOrm, eq, exists } from '@dbsp/core';
+import { createOrm, eq, exists, nqlRaw } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -104,4 +104,49 @@ projected_items | select id, sku, order.status`,
 		expect(statusByItem.get(3)).toBe('tenant-2-open');
 		expect(statusByItem.get(4)).toBe('tenant-1-review');
 	});
+
+	it.each(['order_items', 'orders', 'b'])(
+		'includes the relation of a binding by both keys that it renames: %s',
+		async (name) => {
+			const orm = createOrm({
+				model: compositeFkModel,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			// Orders 100 of the two tenants differ only by the second key.
+			if (name !== 'orders') {
+				const items =
+					(await orm.nql`${nqlRaw(`order_items | select id, orderId as ownOrder, tenantId as ownTenant | bind ${name}
+${name} | select id, order.* | order by id`)}`.all()) as Array<{
+						id: number;
+						order: { status: string };
+					}>;
+				expect(items.map((item) => [item.id, item.order.status])).toEqual([
+					[1, 'tenant-1-open'],
+					[2, 'tenant-1-open'],
+					[3, 'tenant-2-open'],
+					[4, 'tenant-1-review'],
+				]);
+			}
+			if (name !== 'order_items') {
+				const orders =
+					(await orm.nql`${nqlRaw(`orders | select orderId as ownOrder, tenantId as ownTenant | bind ${name}
+${name} | select ownOrder, ownTenant, items.* | order by ownTenant, ownOrder`)}`.all()) as Array<{
+						ownOrder: number;
+						ownTenant: number;
+						items: Array<{ sku: string }>;
+					}>;
+				expect(
+					orders.map((order) => [
+						order.ownTenant,
+						order.ownOrder,
+						order.items.map((item) => item.sku).sort(),
+					]),
+				).toEqual([
+					[1, 100, ['sku-a', 'sku-b']],
+					[1, 101, ['sku-a']],
+					[2, 100, ['sku-c']],
+				]);
+			}
+		},
+	);
 });
