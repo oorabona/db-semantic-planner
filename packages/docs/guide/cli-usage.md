@@ -106,12 +106,12 @@ schema file if it is in the same PostgreSQL schema, without `replace: true`, the
 stops there, and the changes already made stay. Do not attach partitions while `apply` runs: one
 that is attached after that last read goes with the table.
 
-A column removed from a table also goes from its partitions. `apply` refuses the removal, and
-names the object, when a partition has on that column its own index, its own constraint other than
-`NOT NULL`, or a generated column, or when a view reads the column by its name from the partition.
-Remove that object first. `apply` also refuses when the column is in the partition key of a
-partition. It reads these objects just before it removes the column: one that is added after that
-goes with the column.
+A column removed from a table also goes from its partitions, and from a table that has the column
+only because it inherits it. `apply` refuses the removal, and names the object, when such a table
+has on that column its own index or its own constraint other than `NOT NULL`, or when a view reads
+the column by its name from that table. Remove that object first. `apply` also refuses the removal
+when the column is in a partition key, or when a generated column reads it. It reads all this just
+before it removes the column: do not change these tables while `apply` runs.
 
 By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
 gives `user_name` back. Some database names do not come back: `"userName"` also

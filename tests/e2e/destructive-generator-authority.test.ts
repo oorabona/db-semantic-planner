@@ -1072,6 +1072,46 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				read: 'SELECT id, gone FROM $S.leaf',
 				left: [{ id: 1, gone: 3 }],
 			})),
+			{
+				name: 'a column stays when a generated column of its table reads it',
+				ddl: [
+					'CREATE TABLE $S.kept (id integer NOT NULL, gone integer, derived integer GENERATED ALWAYS AS (gone + 1) STORED)',
+					'INSERT INTO $S.kept VALUES (1, 2)',
+				],
+				managed: [
+					['table', 'kept'],
+					['column', 'gone', 'kept'],
+				] as const,
+				tables: [table('kept', { derived: { type: 'integer' } })],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/the generated column "derived" of "[^"]+"\."kept" reads the column; change or remove that generated column first/,
+					),
+				},
+				read: 'SELECT * FROM $S.kept',
+				left: [{ id: 1, gone: 2, derived: 3 }],
+			},
+			{
+				name: 'a column stays when it is the partition key of a partition',
+				ddl: [
+					'CREATE TABLE $S.parent (id integer NOT NULL, gone integer NOT NULL) PARTITION BY RANGE (id)',
+					'CREATE TABLE $S.leaf PARTITION OF $S.parent FOR VALUES FROM (0) TO (5) PARTITION BY RANGE (gone)',
+				],
+				managed: [
+					['table', 'parent'],
+					['column', 'gone', 'parent'],
+				] as const,
+				tables: [table('parent', {}, byId)],
+				outcome: {
+					...undecidable(),
+					detail: expect.stringMatching(
+						/the column is in the partition key of "[^"]+"\."leaf", so PostgreSQL cannot remove it/,
+					),
+				},
+				read: 'SELECT count(gone)::int AS gone FROM $S.leaf',
+				left: [{ gone: 0 }],
+			},
 		])('$name', async ({ ddl, managed, tables, outcome, read, left }) => {
 			const { result, rows } = await run({
 				ddl,
@@ -2025,7 +2065,19 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			],
 			closure: {
 				kind: 'undecidable',
-				reason: itsObject('default value for column derived of table $O.leaf'),
+				reason:
+					'the generated column "derived" of "$O"."leaf" reads the column; change or remove that generated column first',
+			},
+		},
+		{
+			name: 'the partition key of the table itself counts',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer) PARTITION BY RANGE (gone)',
+			],
+			closure: {
+				kind: 'undecidable',
+				reason:
+					'the column is in the partition key of "$S"."parent", so PostgreSQL cannot remove it',
 			},
 		},
 		...['gone', '(gone + 1)'].map((key) => ({
@@ -2041,6 +2093,24 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			},
 		})),
 		{
+			name: 'an index of a table that inherits the column counts',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer)',
+				'CREATE TABLE $O.leaf () INHERITS ($S.parent)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'undecidable', reason: itsObject('index $O.own') },
+		},
+		{
+			name: 'an index of a table that declares the column too does not count',
+			ddl: [
+				'CREATE TABLE $S.parent (id integer, gone integer)',
+				'CREATE TABLE $O.leaf (gone integer) INHERITS ($S.parent)',
+				'CREATE INDEX own ON $O.leaf (gone)',
+			],
+			closure: { kind: 'all-contained-or-managed' },
+		},
+		{
 			name: 'an index of a table that keeps the column from another parent does not count',
 			ddl: [
 				'CREATE TABLE $S.parent (id integer, gone integer)',
@@ -2053,7 +2123,8 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 	])('for the removal of a column, $name', async (item) => {
 		const { ddl, closure } = item;
 		const { schema, database } = await fixture();
-		const { schema: other } = await fixture();
+		const other = `other_${randomUUID().replaceAll('-', '')}`;
+		schemas.push(other);
 		const pool = await getTestPool();
 		const at = (sql: string) =>
 			sql.replaceAll('$S', quote(schema)).replaceAll('$O', quote(other));
@@ -2061,7 +2132,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 			"SELECT current_setting('server_version_num')::int AS version",
 		);
 		if ('since' in item && server[0].version < item.since) return;
-		for (const sql of ddl) await pool.query(at(sql));
+		for (const sql of ['CREATE SCHEMA $O', ...ddl]) await pool.query(at(sql));
 		const address = tableAddress(schema, database, 'parent');
 		const read = await readPgRemovalEffectsClosure({
 			executor: pool,
@@ -2075,7 +2146,7 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 		});
 		expect(
 			JSON.parse(
-				JSON.stringify(read).replaceAll(quote(other).slice(1, -1), '$O'),
+				JSON.stringify(read).replaceAll(other, '$O').replaceAll(schema, '$S'),
 			),
 		).toMatchObject(closure);
 	});
