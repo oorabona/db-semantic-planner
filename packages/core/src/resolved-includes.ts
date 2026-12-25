@@ -392,6 +392,11 @@ export function resolveReportIncludes(
 	options: {
 		defaultFilters?: Readonly<Record<string, WhereIntent>>;
 		skipRootDefaultFilter?: boolean;
+		/**
+		 * The root is a binding, whose name may be that of any table. The decisions
+		 * hold its relations, with the keys under the names that the binding gives.
+		 */
+		rootIsBinding?: boolean;
 		whereReservedNames?: readonly string[];
 		defaultPk?: string;
 		deriveFk?: (table: string, pk: string) => string;
@@ -664,7 +669,9 @@ export function resolveReportIncludes(
 			const context = decision?.context;
 			const name = context?.relation ?? include.via ?? include.relation;
 			const relation =
-				model && findDeclaredRelation(model, sourceRange.table, name);
+				model && !(options.rootIsBinding && sourceRange === rootRange)
+					? findDeclaredRelation(model, sourceRange.table, name)
+					: undefined;
 			const targetTable = relation?.target ?? context?.target;
 			if (!targetTable)
 				throw new Error(`Include ${intentPath} has no resolved target`);

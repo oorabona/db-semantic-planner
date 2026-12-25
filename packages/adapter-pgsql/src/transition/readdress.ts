@@ -20,6 +20,7 @@ import type {
 	LedgerReservationRow,
 	ScopedApprovalSet,
 } from '@dbsp/types/internal';
+import { recordedPgCreationDigest } from '../ddl/creation-digest.js';
 import {
 	decodeGeneratedPostconditionPayload,
 	type GeneratedPostconditionBindingAddress,
@@ -242,6 +243,18 @@ function generatedDeclaration(
 		digest,
 		payloadKind: 'generated-declaration',
 	};
+}
+
+/**
+ * The source declaration a re-address carries to its target. A creation record
+ * (the digest of a creation's intent) is no declaration, so it is not carried.
+ */
+function transferableDeclaration(
+	declaration: LedgerPayload | undefined,
+): LedgerPayload | undefined {
+	return recordedPgCreationDigest(declaration) === undefined
+		? declaration
+		: undefined;
 }
 
 export function rekeyDeclaration(
@@ -666,7 +679,7 @@ async function verifyPgTargetOnlyReaddressNoOp(
 						`readdress:${target.kind}:${target.name}`,
 					);
 					const recordedSourceTransfer = rekeyDeclaration(
-						sourceProjection.declaration,
+						transferableDeclaration(sourceProjection.declaration),
 						target,
 					);
 					if (
@@ -967,10 +980,11 @@ export async function executePgPersistedTableReaddress(
 						: {}),
 				};
 			const sourceProjection = projectLedgerChain(member.sourceChain);
-			const sourceDeclared =
+			const sourceDeclared = transferableDeclaration(
 				sourceProjection.kind === 'projected-ledger-chain'
 					? sourceProjection.declaration
-					: undefined;
+					: undefined,
+			);
 			const sourceIsRoot = sameLedgerAddress(member.source, source);
 			// A tracked member's declaration, root included, follows one rule: decoded
 			// once when it claims a postcondition version, otherwise used for no proof.

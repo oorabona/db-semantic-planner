@@ -2978,7 +2978,12 @@ export function checkValidatedManifest(input: {
 }
 
 /** The object as SQL names it, with its parent when it has one. */
-function objectLabel({ kind, schema, name, parent }: LedgerAddress): string {
+export function objectLabel({
+	kind,
+	schema,
+	name,
+	parent,
+}: LedgerAddress): string {
 	const quoted = (...parts: readonly (string | undefined)[]) =>
 		parts
 			.filter((part) => part !== undefined)

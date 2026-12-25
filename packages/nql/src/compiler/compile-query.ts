@@ -398,7 +398,7 @@ function findDirectSourceProjection(
 	return directProjectionLineage.find(
 		(projection) =>
 			projection.sourceTable === sourceTable &&
-			columnsMatch(projection.sourceColumn, sourceColumn),
+			projection.sourceColumn === sourceColumn,
 	);
 }
 
