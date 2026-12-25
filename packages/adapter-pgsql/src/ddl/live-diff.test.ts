@@ -288,7 +288,7 @@ class FakeLiveDiffClient {
 			};
 		}
 
-		if (normalized.includes('information_schema.columns')) {
+		if (normalized.includes('is_generated_sequence_default')) {
 			return {
 				rows: this.adoptionColumns ?? [
 					{
@@ -397,7 +397,7 @@ class FakeEnumValueLiveDiffClient implements FakeQueryableClient {
 			};
 		}
 
-		if (normalized.includes('information_schema.columns')) {
+		if (normalized.includes('is_generated_sequence_default')) {
 			return {
 				rows: [
 					{

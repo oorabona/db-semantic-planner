@@ -653,20 +653,62 @@ async function queryAllCatalogs(
 	const catalogQueries = [
 		() =>
 			// 1. Relations and visible columns (including identity, collation and SERIAL ownership)
+			// The columns are those of information_schema.columns, with its rules for
+			// privileges and type names. The view is slower: it also joins what is not
+			// read here, and shows no OID, so that the owned sequence is found by names.
 			pool.query<RawRelationColumn>(
-				`SELECT table_relation.relname AS table_name, columns.column_name, columns.data_type, columns.udt_name,
-			        columns.udt_schema, columns.domain_name, columns.domain_schema,
-			        columns.is_nullable, columns.column_default, columns.collation_name,
-			        columns.is_identity, columns.identity_generation,
+				`SELECT table_relation.relname AS table_name, attribute.attname AS column_name,
+			        CASE
+			          WHEN COALESCE(base_type.typelem, column_type.typelem) <> 0
+			           AND COALESCE(base_type.typlen, column_type.typlen) = -1 THEN 'ARRAY'
+			          WHEN COALESCE(base_namespace.nspname, type_namespace.nspname) = 'pg_catalog'
+			            THEN pg_catalog.format_type(COALESCE(base_type.oid, column_type.oid), NULL)
+			          WHEN column_type.oid IS NOT NULL THEN 'USER-DEFINED'
+			        END AS data_type,
+			        COALESCE(base_type.typname, column_type.typname) AS udt_name,
+			        COALESCE(base_namespace.nspname, type_namespace.nspname) AS udt_schema,
+			        CASE WHEN column_type.typtype = 'd' THEN column_type.typname END AS domain_name,
+			        CASE WHEN column_type.typtype = 'd' THEN type_namespace.nspname END AS domain_schema,
+			        CASE
+			          WHEN attribute.attnotnull
+			            OR (column_type.typtype = 'd' AND column_type.typnotnull) THEN 'NO'
+			          WHEN attribute.attnum IS NOT NULL THEN 'YES'
+			        END AS is_nullable,
+			        CASE WHEN attribute.attgenerated = ''
+			          THEN pg_catalog.pg_get_expr(default_value.adbin, default_value.adrelid)
+			        END AS column_default,
+			        (
+			          SELECT collation_row.collname
+			          FROM pg_catalog.pg_collation collation_row
+			          JOIN pg_catalog.pg_namespace collation_namespace
+			            ON collation_namespace.oid = collation_row.collnamespace
+			          WHERE collation_row.oid = attribute.attcollation
+			            AND (collation_namespace.nspname <> 'pg_catalog' OR collation_row.collname <> 'default')
+			        ) AS collation_name,
+			        CASE
+			          WHEN attribute.attidentity IN ('a', 'd') THEN 'YES'
+			          WHEN attribute.attnum IS NOT NULL THEN 'NO'
+			        END AS is_identity,
+			        CASE attribute.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' END AS identity_generation,
 			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
 			        owned_sequence.regenerable_name AS regenerable_sequence_name,
 			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches
 			 FROM pg_catalog.pg_class table_relation
 			 JOIN pg_catalog.pg_namespace table_namespace
 			   ON table_namespace.oid = table_relation.relnamespace
-			 LEFT JOIN information_schema.columns columns
-			   ON columns.table_schema = table_namespace.nspname
-			  AND columns.table_name = table_relation.relname
+			 LEFT JOIN pg_catalog.pg_attribute attribute
+			   ON attribute.attrelid = table_relation.oid
+			  AND attribute.attnum > 0
+			  AND NOT attribute.attisdropped
+			  AND (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
+			   OR pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum, 'SELECT, INSERT, UPDATE, REFERENCES'))
+			 LEFT JOIN pg_catalog.pg_type column_type ON column_type.oid = attribute.atttypid
+			 LEFT JOIN pg_catalog.pg_namespace type_namespace ON type_namespace.oid = column_type.typnamespace
+			 LEFT JOIN pg_catalog.pg_type base_type
+			   ON column_type.typtype = 'd' AND base_type.oid = column_type.typbasetype
+			 LEFT JOIN pg_catalog.pg_namespace base_namespace ON base_namespace.oid = base_type.typnamespace
+			 LEFT JOIN pg_catalog.pg_attrdef default_value
+			   ON default_value.adrelid = attribute.attrelid AND default_value.adnum = attribute.attnum
 			 LEFT JOIN LATERAL (
 			          SELECT owned.oid, CASE WHEN
 			            owned.relpersistence = 'p'
@@ -697,47 +739,34 @@ async function queryAllCatalogs(
 			              pg_catalog.to_regclass(pg_catalog.quote_ident(owned.relname))::pg_catalog.oid = owned.oid,
 			              true
 			            ) AS unqualified_name_matches
-			          FROM pg_catalog.pg_namespace namespace
-			          JOIN pg_catalog.pg_class relation
-			            ON relation.relnamespace = namespace.oid
-			          JOIN pg_catalog.pg_attribute attribute
-			            ON attribute.attrelid = relation.oid
-			           AND attribute.attnum > 0
-			           AND NOT attribute.attisdropped
-			          JOIN pg_catalog.pg_attrdef default_value
-			            ON default_value.adrelid = attribute.attrelid
-			           AND default_value.adnum = attribute.attnum
-			          CROSS JOIN LATERAL (${generatedSequenceDefaultQuery({
-									relation: 'relation',
+			          FROM (${generatedSequenceDefaultQuery({
+									relation: 'table_relation',
 									attribute: 'attribute',
 									attrdef: 'default_value',
 								})}) owned
 			          JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = owned.oid
-			          WHERE namespace.nspname = columns.table_schema
-			            AND relation.relname = columns.table_name
-			            AND attribute.attname = columns.column_name
-			            AND attribute.atttypid IN ('pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)
+			          WHERE attribute.atttypid IN ('pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)
 			        ) owned_sequence ON true
 			 WHERE table_namespace.nspname = $1
 			   AND table_relation.relkind IN ('r', 'p', 'v', 'f')
 			   AND NOT pg_catalog.pg_is_other_temp_schema(table_namespace.oid)
 			   AND (
-			     columns.column_name IS NOT NULL
+			     attribute.attnum IS NOT NULL
 			     OR (
 			       -- Only tables are admitted without a column descriptor.
 			       table_relation.relkind IN ('r', 'p')
 			       AND (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
 			        OR pg_catalog.has_table_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
-			       -- A relation may have user columns hidden by the column view.
+			       -- A relation may have user columns that the role cannot see.
 			       AND NOT EXISTS (
-			         SELECT 1 FROM pg_catalog.pg_attribute attribute
-			         WHERE attribute.attrelid = table_relation.oid
-			           AND attribute.attnum > 0
-			           AND NOT attribute.attisdropped
+			         SELECT 1 FROM pg_catalog.pg_attribute hidden
+			         WHERE hidden.attrelid = table_relation.oid
+			           AND hidden.attnum > 0
+			           AND NOT hidden.attisdropped
 			       )
 			     )
 			   )
-			 ORDER BY table_relation.relname, columns.ordinal_position`,
+			 ORDER BY table_relation.relname, attribute.attnum`,
 				[schema],
 			),
 		() =>
@@ -839,7 +868,9 @@ async function queryAllCatalogs(
 			//   - Expression index entries: attnum = 0 in indkey → pg_get_expr(indexprs)
 			//   - Per-column operator classes: pg_opclass join on indclass, non-default only
 			// MATERIALIZED: PostgreSQL would otherwise inline the description and
-			// compute it again for each relation of the outer join.
+			// compute it again for each relation of the outer join. FULL, though every
+			// described index is an occupant: PostgreSQL cannot run it as a nested loop,
+			// which reads all the descriptions again for each relation.
 			pool.query<RawIndexCatalogueRow>(
 				`WITH described AS MATERIALIZED (
 			 SELECT
@@ -898,7 +929,7 @@ async function queryAllCatalogs(
 			 )
 			 SELECT described.*, pg_catalog.to_jsonb(namespace) AS namespace_occupant
 			 FROM (${indexInventoryQuery()}) namespace
-			 LEFT JOIN described ON described.index_oid = namespace.oid
+			 FULL JOIN described ON described.index_oid = namespace.oid
 			 ORDER BY described.table_name, described.index_name`,
 				[schema],
 			),
