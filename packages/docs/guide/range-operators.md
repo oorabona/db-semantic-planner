@@ -79,8 +79,9 @@ compiles to the column's range constructor with its bounds as the third argument
 - The constructor is named after the column's declared SQL type: a built-in range column (`'daterange'`, …),
   or the `dbType` it was declared with, a custom range type included (`{ type: 'string', dbType: 'ipspan' }`
   gives `ipspan($1, $2, '[)')`). A CTE column that forwards such a column has its type, and a `batchValues()` column
-  has the type the batch gives it. A column with no declared type, a built-in non-range type, a multirange, an array
-  or a modified type is refused by name; use the tuple form with a `rangeType` there. Any other declared type is
+  has the type the batch gives it. In a recursive CTE, the base and the step must forward the same column. A column
+  with no declared type, a built-in non-range type, a type whose name ends in `multirange`, an array or a modified
+  type is refused by name; use the tuple form with a `rangeType` there. Any other declared type is
   used as the constructor name, so a custom type that is not a range is rejected by PostgreSQL ("function … does
   not exist").
 - In a schema default filter, a bound may only read the filtered table: a subquery or another table's column is

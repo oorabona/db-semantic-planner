@@ -987,10 +987,13 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 			sql: "SELECT v.* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS int4range[])) AS span) AS v WHERE v.span && int4range($3, $4, '[)')",
 			params: [[1], ['[1,2)'], 1, 3],
 		});
+		expect(() => batch('pg_catalog._int4range')).toThrow(
+			"A range value { lower, upper } needs a column declared with a range type; 'span' is declared 'pg_catalog._int4range'.",
+		);
 		expect(() => batch('text')).toThrow(
 			"A range value { lower, upper } needs a column declared with a range type; 'span' is declared 'text'.",
 		);
-		// An expression has no declared type.
+		// The result of lower() has no declared type.
 		expect(() =>
 			orm
 				.withCte('periods')
@@ -1009,6 +1012,82 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		).toThrow(
 			"A range value { lower, upper } needs a column declared with a range type; 'start' has no declared type.",
 		);
+	});
+
+	it('keeps the range type of a column through each way to forward it (#2061)', () => {
+		const model = schema({
+			notes: {
+				id: { type: 'integer', primaryKey: true },
+				span: 'int8range',
+				spans: { type: 'string', dbType: 'int4range[]' },
+			},
+		});
+		const adapter = createPgCompileOnlyAdapter();
+		const orm = createOrm({ schema: model, adapter });
+		const untyped = createOrm({ model: model.model, adapter });
+		const value = { lower: 1, upper: 3 };
+		expect(
+			orm
+				.withCte('a')
+				.as(orm.select('notes').columns(['id', exprRef('span').as('s')]))
+				.withCte('b')
+				.as((db) => db.select('a').columns(['id', 's']))
+				.query((db) =>
+					db.select('b').columns(['id']).where(rangeOverlaps('s', value)),
+				)
+				.dump(),
+		).toMatchObject({
+			sql: "WITH a AS (SELECT notes.id, span AS s FROM notes), b AS (SELECT a.id, a.s FROM a) SELECT b.id FROM b WHERE b.s && int8range($1, $2, '[)')",
+			params: [1, 3],
+		});
+		expect(() =>
+			orm
+				.withCte('a')
+				.as(orm.select('notes').columns(['id', 'spans']))
+				.query((db) =>
+					db.select('a').columns(['id']).where(rangeOverlaps('spans', value)),
+				)
+				.dump(),
+		).toThrow("'spans' is declared 'int4range[]'.");
+		expect(
+			untyped
+				.recursive('tree', {
+					base: untyped.select('notes').columns(['id', 'span']),
+					step: untyped
+						.select('tree')
+						.columns(['id', 'span'])
+						.where(rangeOverlaps('span', value)),
+				})
+				.where(rangeContains('span', { lower: 5, upper: 6 }))
+				.dump(),
+		).toMatchObject({
+			sql: "WITH RECURSIVE tree AS (SELECT notes.id, notes.span FROM notes UNION ALL SELECT tree.id, tree.span FROM tree WHERE tree.span && int8range($1, $2, '[)')) SELECT tree.* FROM tree WHERE tree.span @> int8range($3, $4, '[)')",
+			params: [1, 3, 5, 6],
+		});
+		expect(
+			orm
+				.withCte('v')
+				.fromUnnest({ span: ['[1,2)'] }, { span: 'daterange' })
+				.query((db) => db.select('v').where(rangeOverlaps('span', value)))
+				.dump(),
+		).toMatchObject({
+			sql: "WITH v AS (SELECT t.span AS span FROM (SELECT pg_catalog.unnest(CAST($1 AS daterange[])) AS span) AS t) SELECT v.* FROM v WHERE v.span && daterange($2, $3, '[)')",
+			params: [['[1,2)'], 1, 3],
+		});
+		expect(
+			orm
+				.select('notes')
+				.join(
+					batchValues([['[1,2)']], ['span'], ['app.floats[]'], { alias: 'v' }),
+					{ on: rangeOverlaps('v.span', value), as: 'v' },
+				)
+				.columns(['id'])
+				.where(rangeContains('v.span', { lower: 5, upper: 6 }))
+				.dump(),
+		).toMatchObject({
+			sql: "SELECT notes.id FROM notes JOIN (SELECT pg_catalog.unnest(CAST($3 AS app.floats[])) AS span) AS v ON v.span && app.floats($4, $5, '[)') WHERE v.span @> app.floats($1, $2, '[)')",
+			params: [5, 6, ['[1,2)'], 1, 3],
+		});
 	});
 
 	it('RF6 column refused by the range-type rule: a non-range type, a multirange, arrays and modifiers', () => {

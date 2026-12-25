@@ -689,7 +689,7 @@ function rangeConstructorName(
 				? isPgBuiltInTypeName(base)
 				: isPgBuiltInTypeName(rendered);
 		if (
-			split.isArray ||
+			isKnownNativeArrayType(rendered) ||
 			split.modifier !== undefined ||
 			base.toLowerCase().endsWith('multirange') ||
 			(builtIn && !BUILT_IN_RANGE_TYPES.has(base.toLowerCase()))
