@@ -929,14 +929,41 @@ type ApplyHumanResult =
 			readonly refusal?: PreAppendRefusal | RecordedPlanRefusal;
 	  };
 
+/** The keys are those the printed plan gives to its statements. */
+function stepLines(
+	result:
+		| ApplyResult
+		| Extract<
+				GeneratorExecutionResult,
+				{ readonly outcome: 'partially-applied' }
+		  >,
+): string[] {
+	if (!('completedStepKeys' in result)) return [];
+	const stepKeys = (keys: readonly string[]) =>
+		keys.map(escapeDiagnosticText).join(', ') || 'none';
+	return [
+		`completed: ${stepKeys(result.completedStepKeys)}`,
+		`not started: ${stepKeys(result.notStartedStepKeys)}`,
+	];
+}
+
 export function formatApplyHuman(result: ApplyHumanResult): string {
 	const line = `${escapeDiagnosticText(result.outcome)}: ${escapeDiagnosticText(result.runId)}`;
 	if (result.refusal) {
 		if ('address' in result.refusal)
 			return [
-				formatPreAppendRefusalHuman(line, result.refusal),
+				formatPreAppendRefusalHuman(
+					[
+						line,
+						...('result' in result && result.outcome === 'partially-applied'
+							? stepLines(result.result)
+							: []),
+					].join('\n'),
+					result.refusal,
+				),
 				...('result' in result &&
-				result.outcome === 'destructive-authority-refused' &&
+				(result.outcome === 'destructive-authority-refused' ||
+					result.outcome === 'partially-applied') &&
 				'detail' in result.result
 					? [`detail: ${escapeDiagnosticText(String(result.result.detail))}`]
 					: []),
@@ -987,16 +1014,12 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
 				`resolving command: dbsp reconcile --db <database> ${escapeDiagnosticText(result.runId)}`,
 			].join('\n');
-		case 'partially-applied': {
-			const stepKeys = (keys: readonly string[]) =>
-				keys.map(escapeDiagnosticText).join(', ') || 'none';
+		case 'partially-applied':
 			return [
 				line,
-				`completed: ${stepKeys(execution.completedStepKeys)}`,
-				`not started: ${stepKeys(execution.notStartedStepKeys)}`,
+				...stepLines(execution),
 				`detail: ${escapeDiagnosticText(execution.detail)}`,
 			].join('\n');
-		}
 		case 'selection-incomplete':
 		case 'adoption-refused':
 		case 'readdress-unsupported':
@@ -1070,12 +1093,16 @@ function isGeneratorPlan(plan: unknown): plan is GeneratorDurablePlan {
 }
 
 /** Every mapped command refusal needs a real plan address; never invent one. */
-function firstPlanAddress(plan: unknown): LedgerAddress | undefined {
+function firstPlanAddress(
+	plan: unknown,
+	fromStepKey?: string,
+): LedgerAddress | undefined {
 	if (plan === null || typeof plan !== 'object' || !('steps' in plan))
 		return undefined;
 	const steps = (plan as { readonly steps?: unknown }).steps;
 	if (!Array.isArray(steps)) return undefined;
-	for (const step of steps) {
+	const from = steps.findIndex((step) => step?.stepKey === fromStepKey);
+	for (const step of steps.slice(Math.max(from, 0))) {
 		if (step === null || typeof step !== 'object') continue;
 		const candidate = step as {
 			readonly managedClaim?: { readonly address?: LedgerAddress };
@@ -1095,8 +1122,9 @@ function applyPreAppendRefusal(
 	outcome: ApplyOutcome,
 	plan: unknown,
 	result?: ApplyResult,
+	fromStepKey?: string,
 ): PreAppendRefusal | undefined {
-	const address = firstPlanAddress(plan);
+	const address = firstPlanAddress(plan, fromStepKey);
 	if (!address) return undefined;
 	if (outcome === 'transactional-only-refusal')
 		return preAppendRefusalFor('ERR-01', { address, state: 'unknown' });
@@ -1481,12 +1509,22 @@ async function runApplyInternal(
 			if (locked.kind === 'busy') result = { outcome: 'run-busy', runId };
 			else {
 				const execution = locked.value;
+				// A removal refused after other steps is the same refusal, and its
+				// address is not the first one of the plan.
+				const stoppedByRefusal =
+					execution.outcome === 'partially-applied' &&
+					execution.refusal !== undefined;
 				const defaultRefusal = applyPreAppendRefusal(
-					execution.outcome as ApplyOutcome,
+					stoppedByRefusal
+						? 'destructive-authority-refused'
+						: (execution.outcome as ApplyOutcome),
 					persisted.plan,
+					undefined,
+					stoppedByRefusal ? execution.notStartedStepKeys[0] : undefined,
 				);
 				const withheldAuthority =
-					execution.outcome === 'destructive-authority-refused'
+					execution.outcome === 'destructive-authority-refused' ||
+					stoppedByRefusal
 						? (execution.refusal?.withheldAuthority ??
 							(execution.detail.includes('operator acceptance')
 								? 'destructive operator acceptance authority'
@@ -1499,7 +1537,8 @@ async function runApplyInternal(
 						? defaultRefusal
 						: {
 								...defaultRefusal,
-								...(execution.outcome === 'destructive-authority-refused' &&
+								...((execution.outcome === 'destructive-authority-refused' ||
+									execution.outcome === 'partially-applied') &&
 								execution.refusal?.address !== undefined
 									? { address: execution.refusal.address }
 									: {}),

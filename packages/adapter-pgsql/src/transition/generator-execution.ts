@@ -151,7 +151,7 @@ function matchesReviewedReplacementSelector(
 type DestructiveRefusal = {
 	/** The exact live authority that remained withheld at admission. */
 	readonly withheldAuthority: string;
-	/** The refused object, when it is not the first one of the plan. */
+	/** The object that the refusal names, when it names one. */
 	readonly address?: LedgerAddress;
 };
 
@@ -162,7 +162,10 @@ export type GeneratorExecutionResult =
 			readonly detail: string;
 			readonly completedStepKeys: readonly string[];
 			readonly notStartedStepKeys: readonly string[];
-			/** Set when a live authority refused the step that stopped the run. */
+			/**
+			 * The authority that refused the removal that stopped the run. The removal
+			 * of an index in a transaction gives its reason in `detail` only.
+			 */
 			readonly refusal?: DestructiveRefusal;
 	  }
 	| { readonly outcome: 'selection-incomplete'; readonly detail: string }
