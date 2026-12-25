@@ -961,7 +961,9 @@ async function queryAllCatalogs(
 			   c.connoinherit AS no_inherit,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
 			   ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a
-			          WHERE a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+			          WHERE a.attrelid = c.conrelid AND a.attnum > 0 AND NOT a.attisdropped
+			            -- 0 stands for the whole row.
+			            AND (a.attnum = ANY (c.conkey) OR 0 = ANY (c.conkey))
 			          ORDER BY a.attnum) AS columns,
 			   r.relname AS raw_table
 			 FROM pg_constraint c

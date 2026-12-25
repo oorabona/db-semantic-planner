@@ -631,17 +631,17 @@ try {
 `schema(db.definition, db.constraints, undefined, db.extras)`. `extras` has the enums and the sequences that no column owns.
 
 - A column has a `dbType` when its `type` alone would create another type: `{ type: 'integer', dbType: 'int2' }`. A type
-  that PostgreSQL does not define is written with its schema, such as `"hr".mood`, so the declaration creates its tables
-  only in a schema of the same name.
+  that PostgreSQL does not define is written with its schema, such as `"hr".mood`. The DDL creates the enums in the schema
+  of the tables, so a copy with its enums needs a schema of the same name.
 - The DDL creates the enums of `extras`. A domain, a composite type, or a type of another schema must exist first, and
   `warnings` names it. So must a function that a CHECK constraint or a default calls.
 - A CHECK constraint has the expression that PostgreSQL gives. One that is `NO INHERIT` or `NOT ENFORCED` is left out. One
-  that is `NOT VALID` is declared as an ordinary constraint.
+  that is only `NOT VALID` is declared as an ordinary constraint, and a comparison proposes to validate it.
 - A sequence has its start, increment, bounds and cycle, not its data type or its `CACHE`.
 
 **Warnings.** The declaration leaves out what a schema cannot express. `warnings` on the result names the indexes, UNIQUE
 constraints, foreign keys, CHECK constraints, defaults of foreign key columns, enums and sequences left out. A comparison
-with the declaration proposes to remove such an object from the database: declare it, or do not apply that change. `model`
+with the declaration proposes to remove an object that is left out: declare it, or do not apply that change. `model`
 still has the CHECK constraints, all the indexes and the temporal keys. The function prints nothing, and `warnings` is
 absent when there is nothing to say.
 

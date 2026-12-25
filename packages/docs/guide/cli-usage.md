@@ -73,12 +73,14 @@ one and none has its name.
 
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
-temporal one, which it leaves out with a warning. It also writes the exact type of each
-column, the CHECK constraints, the enums and the sequences that no column owns, and
-warns about [what a schema cannot declare](/guide/schema#names-in-an-introspected-schema).
-Read each warning before `apply`: a comparison with the file proposes to remove an object
-that the file leaves out. The types of the PostgreSQL schema keep its name, so `generate ddl`
-creates the tables of the file only in a schema of the same name when a column has such a type.
+temporal one, which it leaves out with a warning. It also writes the exact type of the
+columns, the CHECK constraints, the enums and the sequences that no column owns. A
+warning names each of them that
+[the schema does not declare](/guide/schema#names-in-an-introspected-schema).
+Read the warnings before `apply`: when one says that an object is left out, a comparison
+with the file proposes to remove it. An enum of the PostgreSQL schema keeps the name of
+that schema in the types of the columns: to copy the tables with their enums, give
+`generate ddl` a schema of the same name.
 
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and

@@ -4,11 +4,12 @@ import {
 	dbTypesEqual,
 	enumReferenceKind,
 	renderColumnDbType,
+	splitDbType,
 	stripDbTypeSchema,
 } from './db-type.js';
 import { generateCreateIndex } from './ddl/ddl-generator.js';
 import { createEnumSQL } from './ddl/phases/enum-types.js';
-import { formatSqlDefault } from './ddl/phases/utils.js';
+import { formatSqlDefault, quoteIdent } from './ddl/phases/utils.js';
 import { mapColumnType } from './ddl/type-mapping.js';
 import {
 	pgDatabaseName,
@@ -38,17 +39,12 @@ function columnType(column: ColumnIR, enums: readonly EnumIR[]) {
 			column.default === undefined && { autoIncrement: true }),
 	};
 	const dbType = renderColumnDbType(column);
-	const refusal = refusalOf(() =>
-		mapColumnType({ ...short, originalDbType: dbType }),
-	);
+	let rendered = '';
+	const refusal = refusalOf(() => {
+		rendered = mapColumnType({ ...short, originalDbType: dbType });
+	});
 	if (refusal !== undefined) return { refusal };
-	if (
-		dbTypesEqual(
-			mapColumnType({ ...short, originalDbType: dbType }),
-			mapColumnType(short),
-		)
-	)
-		return {};
+	if (dbTypesEqual(rendered, mapColumnType(short))) return {};
 	const { originalDbType } = column;
 	const created =
 		originalDbTypeSchema === undefined ||
@@ -64,7 +60,7 @@ function columnType(column: ColumnIR, enums: readonly EnumIR[]) {
 	return {
 		dbType,
 		...(!created && {
-			missing: `${originalDbTypeSchema}.${stripDbTypeSchema(originalDbType).replace(/\[\]$/, '')}`,
+			missing: `${originalDbTypeSchema}.${splitDbType(stripDbTypeSchema(originalDbType)).base}`,
 		}),
 	};
 }
@@ -77,6 +73,7 @@ export const pgSchemaTranslationAnswers: SchemaTranslationAnswers = {
 	indexRefusal: (table, index) =>
 		refusalOf(() => generateCreateIndex(table, index, undefined)),
 	columnType,
+	sequenceRefusal: (name) => refusalOf(() => quoteIdent(name, 'table')),
 	enumRefusal: (value) => refusalOf(() => createEnumSQL(value)),
 	// The text of a declaration is validated; the one read from PostgreSQL is not.
 	defaultRefusal: (value) =>

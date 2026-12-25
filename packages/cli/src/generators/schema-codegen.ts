@@ -112,6 +112,8 @@ function blockCommentText(s: string): string {
  * letters, digits, underscores, or $.
  */
 function quoteKey(name: string): string {
+	// A plain __proto__ key would set the prototype.
+	if (name === '__proto__') return "['__proto__']";
 	if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)) {
 		return name;
 	}
@@ -239,9 +241,7 @@ function emitExtras({ extras }: TranslatedSchema): string | undefined {
 	if (extras === undefined) return undefined;
 	const lists = [extras.enums, extras.sequences].map((items) =>
 		Object.entries(items ?? {}).map(
-			([name, value]) =>
-				// A plain __proto__ key would set the prototype.
-				`\t\t${name === '__proto__' ? "['__proto__']" : quoteKey(name)}: ${emitValue('', value)}`,
+			([name, value]) => `\t\t${quoteKey(name)}: ${emitValue('', value)}`,
 		),
 	);
 	const blocks = ['enums', 'sequences'].flatMap((key, index) => {

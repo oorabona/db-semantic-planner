@@ -746,6 +746,8 @@ function translateChecks(
 	answers: SchemaTranslationAnswers,
 	notExpressed: NotExpressed[],
 ): { name: string; expression: string }[] {
+	const { checkRefusal } = answers;
+	if (checkRefusal === undefined) return [];
 	const written = (name: string) =>
 		answers.databaseName?.(name, casing) ??
 		getNamingPluginForDbCasing(casing).toDatabase(name);
@@ -763,7 +765,7 @@ function translateChecks(
 		const renamed = check.columns.find(
 			(column) => written(schemaName(column, casing)) !== column,
 		);
-		const refusal = answers.checkRefusal?.(name, expression);
+		const refusal = checkRefusal(name, expression);
 		const cause = check.notEnforced
 			? 'it is NOT ENFORCED, which a schema cannot declare'
 			: check.noInherit
@@ -818,11 +820,18 @@ function translateSequences(
 	return Object.fromEntries(
 		[...(model.sequences?.values() ?? [])].flatMap((sequence) => {
 			const name = schemaName(sequence.name, casing);
-			if (written(name) !== sequence.name) {
+			const refusal = answers.sequenceRefusal?.(sequence.name);
+			const cause =
+				written(name) !== sequence.name
+					? `dbCasing ${JSON.stringify(casing)} does not give back its name`
+					: refusal === undefined
+						? undefined
+						: `the DDL emitter rejected it: ${refusal}`;
+			if (cause !== undefined) {
 				notExpressed.push({
 					kind: 'Sequence',
 					name: sequence.name,
-					reason: `is left out of the schema: dbCasing ${JSON.stringify(casing)} does not give back its name. ${REMOVED}`,
+					reason: `is left out of the schema: ${cause}. ${REMOVED}`,
 				});
 				return [];
 			}
@@ -835,7 +844,7 @@ function translateSequences(
 						...(incrementBy !== undefined && { incrementBy }),
 						...(minValue !== undefined && { minValue }),
 						...(maxValue !== undefined && { maxValue }),
-						...(cycle && { cycle }),
+						...(cycle !== undefined && { cycle }),
 					},
 				],
 			];

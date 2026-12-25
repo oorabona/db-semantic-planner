@@ -324,10 +324,18 @@ type DeclaredReadOr<Declared, Default> = Declared extends 'decimal'
 		? MapColumnTypeToTS<Declared>
 		: Default;
 
-/** The read type that a `dbType` gives to a ref; `Default` without one. */
-type RefStorageReadType<Options, Type, Default> = [Type] extends ['decimal']
-	? DecimalStorageReadType<Options>
-	: StorageReadType<Options, Default>;
+/**
+ * With a `dbType`, a ref is read as a plain column of its type. `Default` when
+ * the `dbType` may be absent, or the type is not known.
+ */
+type RefStorageReadType<Options, Type, Default> =
+	Held<Options, 'dbType'> extends infer D
+		? D extends string
+			? Type extends 'json' | 'jsonb' | 'missing' | 'unresolved' | undefined
+				? DbTypeReadType<D, Default>
+				: ColumnReadOfType<Type, { readonly dbType: D }>
+			: Default
+		: never;
 
 /** The read type of a ref whose schema is not known. */
 export type InferRefOptionsReadType<Options> = Options extends unknown
@@ -439,13 +447,23 @@ type ColumnSqlOfType<Type, C> = Type extends 'decimal'
 			| WritableReadType<StorageReadType<C, never>>
 			| NullOf<C>;
 
+/** With a `dbType`, a ref is compared as a plain column of its type. */
+type RefSqlOfChoice<
+	S extends SchemaDefinition,
+	Target extends string,
+	Options,
+> = Options extends RefDefinition['options']
+	?
+			| (undefined extends Held<Options, 'dbType'>
+					? InferRefSqlTypeFromSchema<S, RefDefinition<Target, Options>>
+					: never)
+			| ([Held<Options, 'dbType'>] extends [undefined]
+					? never
+					: ColumnSqlOfType<ResolveRef<S, Target, Options, []>, Options>)
+	: never;
+
 type InferColumnSqlType<S extends SchemaDefinition, C> = C extends RefDefinition
-	? [Held<C['options'], 'dbType'>] extends [undefined]
-		? InferRefSqlTypeFromSchema<S, C>
-		: ColumnSqlOfType<
-				ResolveRef<S, C['target'], C['options'], []>,
-				C['options']
-			>
+	? RefSqlOfChoice<S, C['target'], C['options']>
 	: C extends ColumnDef
 		? ColumnSqlOfType<ExtractColumnType<C>, C>
 		: never;

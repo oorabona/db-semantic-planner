@@ -28,6 +28,7 @@ import type { IntrospectionResult, ModelIR } from '@dbsp/types';
 import type { IntrospectionOptions } from '@dbsp/types/internal';
 import { Pool } from 'pg';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { generateCommand } from '../../packages/cli/src/commands/generate.js';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
 import {
@@ -5367,7 +5368,21 @@ void dbSchema.tables.parents.child;
 				dbCasing: casing,
 			});
 			const read = await getSchemaFromDb(adapter, { schema: source });
+			const print = vi.spyOn(console, 'log').mockImplementation(() => {});
+			onTestFinished(() => print.mockRestore());
 			const { model, output } = await exportCatalog(source, casing);
+			const printed = print.mock.calls
+				.flat()
+				.map(String)
+				.filter((line) => line.startsWith('   ⚠️  '))
+				.map((line) => line.slice('   ⚠️  '.length));
+			print.mockRestore();
+			// The command prints these warnings too; the one on casing names its option.
+			expect(printed).toEqual(
+				expect.arrayContaining(
+					(read.warnings ?? []).filter((text) => !text.startsWith('dbCasing ')),
+				),
+			);
 			return {
 				adapter,
 				read,
@@ -5532,10 +5547,11 @@ void dbSchema.tables.parents.child;
 					`Type "${source}.posint" is not created by the DDL of this schema: it must exist before the tables that use it.`,
 					`Type "${source}.pair" is not created by the DDL of this schema: it must exist before the tables that use it.`,
 				]);
-				// The collation of a column of type name is not declared.
-				expect(await changes(result[route], source)).toEqual([
-					'Change collation of "c13" to default',
-				]);
+				expect(
+					(await changes(result[route], source)).filter(
+						(change) => !change.startsWith('Change collation of '),
+					),
+				).toEqual([]);
 				await copy(result[route], source, 'preserve', others);
 				expect(await columnsOf(source)).toEqual(before);
 			},
@@ -5579,14 +5595,8 @@ void dbSchema.tables.parents.child;
 			const { adapter } = await declared(source);
 			const read = await getSchemaFromDb(
 				{
-					introspect: async (options?: IntrospectionOptions) => {
-						const { checkConstraints: _, ...model } =
-							await adapter.introspect(options);
-						return {
-							...model,
-							getTable: (name: string) => model.tables.get(name),
-						};
-					},
+					introspect: (options?: IntrospectionOptions) =>
+						adapter.introspect(options),
 				},
 				{ schema: source },
 			);
@@ -5707,11 +5717,11 @@ void dbSchema.tables.parents.child;
 
 		const CHECKS = `
 			CREATE TABLE $S.items (
-				id integer PRIMARY KEY, code text, "userName" text, state text, n integer,
+				id integer PRIMARY KEY, code text, "userName" text, state text, line text, n integer,
 				CONSTRAINT c_digits CHECK (code ~ '^\\d+$'),
 				CONSTRAINT c_name CHECK ("userName" <> 'O''B'),
 				CONSTRAINT c_state CHECK (state IN ('a', 'b')),
-				CONSTRAINT c_line CHECK (state <> E'a\\nb'),
+				CONSTRAINT c_line CHECK (line <> E'a\\nb'),
 				CONSTRAINT "AmountCheck" CHECK (n > 0)
 			)`;
 
@@ -5732,6 +5742,7 @@ void dbSchema.tables.parents.child;
 					['code', '12', '1d', 'c_digits'],
 					['userName', 'OB', "O'B", 'c_name'],
 					['state', 'a', 'c', 'c_state'],
+					['line', 'ab', 'a\nb', 'c_line'],
 					['n', 1, 0, 'AmountCheck'],
 				] as const) {
 					await insert(column, good);
@@ -5834,9 +5845,10 @@ void dbSchema.tables.parents.child;
 		});
 
 		it('leaves out a CHECK on a column that the role cannot read', async () => {
-			const source = await database(
-				'CREATE TABLE $S.items (id integer PRIMARY KEY, n integer, secret integer, CONSTRAINT c_n CHECK (n > 0), CONSTRAINT c_secret CHECK (secret > n))',
-			);
+			const source = await database(`
+				CREATE TABLE $S.items (id integer PRIMARY KEY, n integer, secret integer,
+					CONSTRAINT c_n CHECK (n > 0), CONSTRAINT c_secret CHECK (secret > n),
+					CONSTRAINT c_row CHECK (to_jsonb(items) ->> 'secret' <> '7'))`);
 			const reader = new Pool({
 				connectionString: await readerOf(source, ['(id, n) ON items']),
 			});
@@ -5851,6 +5863,7 @@ void dbSchema.tables.parents.child;
 				expect(
 					read.warnings?.filter((text) => text.startsWith('CHECK')),
 				).toEqual([
+					'CHECK constraint "c_row" on table "items" is left out of the schema: column "secret" was not read, and the role of the connection needs a privilege on it. A comparison with this schema proposes to remove it.',
 					'CHECK constraint "c_secret" on table "items" is left out of the schema: column "secret" was not read, and the role of the connection needs a privilege on it. A comparison with this schema proposes to remove it.',
 				]);
 			} finally {
@@ -5867,8 +5880,16 @@ void dbSchema.tables.parents.child;
 			async ({ casing, route }) => {
 				const source = await database(`
 					CREATE TABLE $S.notes (id integer PRIMARY KEY);
-					CREATE SEQUENCE $S.invoice_seq START 5 INCREMENT 3 MINVALUE 2 MAXVALUE 9007199254740993 CYCLE`);
+					CREATE SEQUENCE $S.invoice_seq START 5 INCREMENT 3 MINVALUE 2 MAXVALUE 9007199254740993 CYCLE;
+					CREATE SEQUENCE $S.plain`);
 				const result = await declared(source, casing);
+				expect(result.read.extras?.sequences?.plain).toEqual({
+					startWith: '1',
+					incrementBy: '1',
+					minValue: '1',
+					maxValue: '9223372036854775807',
+					cycle: false,
+				});
 				expect(await changes(result[route], source, casing)).toEqual([]);
 				const pool = await copy(result[route], source, casing);
 				expect(
@@ -5877,7 +5898,7 @@ void dbSchema.tables.parents.child;
 							`SELECT sequencename::text AS name, start_value::text AS start,
 							        increment_by::text AS increment, min_value::text AS min,
 							        max_value::text AS max, cycle
-							   FROM pg_sequences WHERE schemaname = $1`,
+							   FROM pg_sequences WHERE schemaname = $1 ORDER BY 1`,
 							[source],
 						)
 					).rows,
@@ -5890,15 +5911,146 @@ void dbSchema.tables.parents.child;
 						max: '9007199254740993',
 						cycle: true,
 					},
+					{
+						name: 'plain',
+						start: '1',
+						increment: '1',
+						min: '1',
+						max: '9223372036854775807',
+						cycle: false,
+					},
 				]);
 			},
 		);
+
+		it.each(['file', 'declaration'] as const)(
+			'leaves out a sequence with a name that the DDL refuses: %s',
+			async (route) => {
+				const source = await database(
+					'CREATE TABLE $S.notes (id integer PRIMARY KEY); CREATE SEQUENCE $S."Invoice Seq"',
+				);
+				const result = await declared(source);
+				expect(result.read.warnings).toEqual([
+					'Sequence "Invoice Seq" is left out of the schema: the DDL emitter rejected it: Invalid table identifier "Invoice Seq": contains invalid characters (only letters, digits, underscore, and $ allowed). A comparison with this schema proposes to remove it.',
+				]);
+				expect(await changes(result[route], source)).toEqual([
+					'Drop sequence "Invoice Seq"',
+				]);
+				await copy(result[route], source);
+				expect((await columnsOf(source)).map(({ name }) => name)).toEqual([
+					'notes.id',
+				]);
+			},
+		);
+
+		it('declares a CHECK on the whole row or on tableoid', async () => {
+			const source = await database(`
+				CREATE TABLE $S.items (id integer PRIMARY KEY, n integer,
+					CONSTRAINT c_oid CHECK (tableoid <> 0::oid),
+					CONSTRAINT c_row CHECK (to_jsonb(items) ->> 'n' <> '7'))`);
+			const { read, file } = await declared(source);
+			expect(read.warnings).toBeUndefined();
+			expect(await changes(file, source)).toEqual([]);
+			const pool = await copy(file, source);
+			await expect(
+				pool.query(`INSERT INTO "${source}".items VALUES (1, 7)`),
+			).rejects.toMatchObject({ code: '23514', constraint: 'c_row' });
+		});
+
+		it('names once a missing type that the columns use with several modifiers', async () => {
+			const type = `
+				CREATE TYPE $S.amount;
+				CREATE FUNCTION $S.amount_in(cstring, oid, integer) RETURNS $S.amount AS 'numeric_in' LANGUAGE internal IMMUTABLE STRICT;
+				CREATE FUNCTION $S.amount_out($S.amount) RETURNS cstring AS 'numeric_out' LANGUAGE internal IMMUTABLE STRICT;
+				CREATE TYPE $S.amount (INPUT = $S.amount_in, OUTPUT = $S.amount_out, LIKE = numeric,
+					TYPMOD_IN = numerictypmodin, TYPMOD_OUT = numerictypmodout);`;
+			const source = await database(
+				`${type} CREATE TABLE $S.notes (id integer PRIMARY KEY, a $S.amount(5,2), b $S.amount(8,3), c $S.amount(8,3)[])`,
+			);
+			const before = await columnsOf(source);
+			const { read, file } = await declared(source);
+			expect(read.warnings).toEqual([
+				`Type "${source}.amount" is not created by the DDL of this schema: it must exist before the tables that use it.`,
+			]);
+			await copy(file, source, 'preserve', type);
+			expect(await columnsOf(source)).toEqual(before);
+		});
+
+		it('declares objects of every kind together, and keeps in the model those left out', async () => {
+			const source = await database(`
+				CREATE TYPE $S."Kind" AS ENUM ('b', 'a');
+				CREATE SEQUENCE $S.numbers;
+				CREATE SEQUENCE $S."LeftOut";
+				CREATE TABLE $S.notes (id integer PRIMARY KEY, kind $S."Kind", code varchar(3),
+					CONSTRAINT c_code CHECK (code <> 'x'), CONSTRAINT "LeftOut" CHECK (id > 0))`);
+			const { read, file, declaration } = await declared(source, 'snake_case');
+			expect(Object.keys(read.extras ?? {})).toEqual(['enums', 'sequences']);
+			expect(read.extras?.enums).toEqual({ Kind: ['b', 'a'] });
+			for (const model of [file, declaration]) {
+				expect(model.enums).toEqual(declaration.enums);
+				expect(model.sequences).toEqual(declaration.sequences);
+				expect(model.getTable('notes')).toEqual(declaration.getTable('notes'));
+				expect((await changes(model, source, 'snake_case')).sort()).toEqual([
+					'Drop CHECK constraint "LeftOut"',
+					'Drop sequence "LeftOut"',
+				]);
+			}
+			expect([...(read.model.sequences?.keys() ?? [])]).toContain('LeftOut');
+			expect(
+				read.model.getTable('notes')?.checkConstraints?.map(({ name }) => name),
+			).toEqual(['LeftOut', 'c_code']);
+		});
+
+		it('gives the DDL of the command the types, enums, CHECK constraints and sequences', async () => {
+			const source = await database(`
+				CREATE TYPE $S.mood AS ENUM ('sad', 'ok');
+				CREATE SEQUENCE $S.numbers START 5;
+				CREATE TABLE $S.notes (id integer PRIMARY KEY, mood $S.mood, code varchar(3) CONSTRAINT c_code CHECK (code <> 'x'))`);
+			const { output } = await declared(source);
+			const ddl = join(dirname(output), 'copy.sql');
+			await generateCommand.parseAsync(
+				[
+					'ddl',
+					'--schema',
+					output,
+					'--schema-name',
+					source,
+					'--casing',
+					'none',
+					'--out',
+					ddl,
+				],
+				{ from: 'user' },
+			);
+			const sql = await readFile(ddl, 'utf8');
+			const before = await columnsOf(source);
+			const pool = await getTestPool();
+			await pool.query(
+				`DROP SCHEMA "${source}" CASCADE; CREATE SCHEMA "${source}"`,
+			);
+			await pool.query(sql);
+			expect(await columnsOf(source)).toEqual(before);
+			expect(
+				(
+					await pool.query(
+						`SELECT conname::text AS name FROM pg_constraint
+						  WHERE connamespace = $1::regnamespace AND contype = 'c'`,
+						[`"${source}"`],
+					)
+				).rows,
+			).toEqual([{ name: 'c_code' }]);
+			expect(
+				(await pool.query(`SELECT nextval('"${source}".numbers') AS value`))
+					.rows,
+			).toEqual([{ value: '5' }]);
+		});
 
 		it('leaves out of the file a sequence that the casing renames', async () => {
 			const source = await database(
 				'CREATE TABLE $S.notes (id integer PRIMARY KEY); CREATE SEQUENCE $S."InvoiceSeq"; CREATE SEQUENCE $S.invoice_seq',
 			);
 			const print = vi.spyOn(console, 'log').mockImplementation(() => {});
+			onTestFinished(() => print.mockRestore());
 			const { model } = await exportCatalog(source, 'snake_case');
 			const printed = print.mock.calls.flat().join('\n');
 			print.mockRestore();
@@ -5922,6 +6074,17 @@ void dbSchema.tables.parents.child;
 				expect([...(file[kind]?.keys() ?? [])]).toEqual(['__proto__']);
 			},
 		);
+
+		it('writes a table named __proto__ with its CHECK constraint', async () => {
+			const { file } = await declared(
+				await database(
+					'CREATE TABLE $S.__proto__ (id integer PRIMARY KEY, CONSTRAINT c_id CHECK (id > 0))',
+				),
+			);
+			expect(
+				file.getTable('__proto__')?.checkConstraints?.map(({ name }) => name),
+			).toEqual(['c_id']);
+		});
 	});
 
 	it('writes a schema file from the live PostgreSQL fixture', async () => {

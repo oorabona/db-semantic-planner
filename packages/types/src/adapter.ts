@@ -840,6 +840,8 @@ export interface SchemaTranslationAnswers {
 	};
 	/** Why the adapter cannot create this enum, or nothing. */
 	readonly enumRefusal?: (value: EnumIR) => string | undefined;
+	/** Why the adapter cannot create a sequence of this name, or nothing. */
+	readonly sequenceRefusal?: (name: string) => string | undefined;
 	/** Why the adapter cannot write this default from a declaration, or nothing. */
 	readonly defaultRefusal?: (value: unknown) => string | undefined;
 	/** Why the adapter cannot create this CHECK constraint, or nothing. */

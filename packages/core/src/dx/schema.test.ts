@@ -4167,6 +4167,89 @@ describe('ref() with the default and the type of the database', () => {
 		expectTypeOf<Input['value']>().toEqualTypeOf<string | number>();
 		expectTypeOf<Input['always']>().toEqualTypeOf<number>();
 	});
+
+	it('types a ref with a dbType as a plain column of the same type', () => {
+		const either = (Date.now() > 0 ? 'decimal' : 'boolean') as
+			| 'decimal'
+			| 'boolean';
+		const db = schema({
+			codes: { id: { type: 'string', dbType: 'varchar(10)' } },
+			flags: { id: 'boolean' },
+			pairs: {
+				code: { type: 'string', dbType: 'varchar(10)' },
+				codeRef: ref('codes', { as: 'a', dbType: 'varchar(10)' }),
+				mood: { type: 'string', dbType: 'hr.mood' },
+				moodRef: ref('codes', { as: 'b', dbType: 'hr.mood' }),
+				either: { type: either, dbType: 'app.my_domain' },
+				eitherRef: ref('codes', {
+					as: 'c',
+					type: either,
+					dbType: 'app.my_domain',
+				}),
+				two: {
+					type: 'integer',
+					dbType: 'int2' as 'int2' | 'int8',
+				},
+				twoRef: ref('codes', {
+					as: 'd',
+					type: 'integer',
+					dbType: 'int2' as 'int2' | 'int8',
+				}),
+			},
+		});
+		type Row = InferDB<typeof db.definition>['pairs'];
+		type Input = InferDBInput<typeof db.definition>['pairs'];
+		expectTypeOf<Row['codeRef']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['codeRef']>().toEqualTypeOf<Row['code']>();
+		expectTypeOf<Row['moodRef']>().toEqualTypeOf<Row['mood']>();
+		expectTypeOf<Row['eitherRef']>().toEqualTypeOf<Row['either']>();
+		expectTypeOf<Row['twoRef']>().toEqualTypeOf<Row['two']>();
+		expectTypeOf<Input['codeRef']>().toEqualTypeOf<Input['code']>();
+		expectTypeOf<Input['moodRef']>().toEqualTypeOf<Input['mood']>();
+		expectTypeOf<Input['eitherRef']>().toEqualTypeOf<Input['either']>();
+		expectTypeOf<Input['twoRef']>().toEqualTypeOf<Input['two']>();
+	});
+
+	it('compares with the values of every dbType chosen at run time', () => {
+		const db = schema({
+			flags: { id: 'boolean' },
+			entries: {
+				without: ref('flags', { as: 'a' }),
+				chosen: ref(
+					'flags',
+					Date.now() > 0 ? { as: 'b', dbType: 'boolean' } : { as: 'b' },
+				),
+				always: ref('flags', { as: 'c', dbType: 'boolean' }),
+			},
+		});
+		const { entries } = db.tables;
+		eq(entries.without, 'true');
+		eq(entries.chosen, 'true');
+		eq(entries.chosen, true);
+		eq(entries.always, true);
+		// @ts-expect-error a plain boolean column takes no text either
+		eq(entries.always, 'true');
+		type Row = InferDB<typeof db.definition>['entries'];
+		expectTypeOf<Row['chosen']>().toEqualTypeOf<boolean>();
+	});
+
+	it('reads and writes such a ref through the ORM', async () => {
+		const db = schema({
+			targets: { id: 'integer' },
+			sources: {
+				id: 'integer',
+				rate: ref('targets', { as: 'a', type: 'decimal', dbType: 'real' }),
+			},
+		});
+		const orm = createOrm({ adapter: createMockAdapter(), schema: db });
+		const rows = () => orm.select('sources').columns(['rate']).all();
+		expectTypeOf<
+			Awaited<ReturnType<typeof rows>>[number]['rate']
+		>().toEqualTypeOf<number>();
+		orm.insert('sources').values({ id: 1, rate: 1.5 });
+		// @ts-expect-error a real is written as a number
+		orm.insert('sources').values({ id: 1, rate: '1.5' });
+	});
 });
 
 describe('schema() with enums', () => {
