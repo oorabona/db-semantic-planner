@@ -638,7 +638,7 @@ function cursorTransport(
 			keepsDistinctness?: true;
 	  }
 	| undefined {
-	// Only the name of an enum can be the one of a type of PostgreSQL.
+	// A declared enum can share its name with a built-in type.
 	if (isDeclaredEnumType(declaration)) return undefined;
 	const physical = renderColumnDbType(declaration);
 	const { base, isArray } = splitDbType(physical);

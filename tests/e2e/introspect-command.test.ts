@@ -6428,17 +6428,16 @@ saved | select moods`.all(),
 
 		it('does not use what the database said of a default that was changed', async () => {
 			const source = await database(people('badgeNo'));
+			const { file } = await exported(source);
 			const adapter = await createPgsqlAdapterForSchema(source);
 			const model = await adapter.introspect({ schema: source });
-			const without = (value: object | undefined) => {
+			const changed = (name: string, value: object | undefined) => {
 				const tables = new Map(model.tables);
 				const table = model.getTable('people')!;
 				tables.set('people', {
 					...table,
-					columns: table.columns.map(({ default: former, ...column }) =>
-						column.name === 'badgeNo'
-							? { ...column, ...(value && { default: value }) }
-							: { ...column, ...(former !== undefined && { default: former }) },
+					columns: table.columns.map((column) =>
+						column.name === name ? { ...column, default: value } : column,
 					),
 				});
 				return Object.assign(
@@ -6447,16 +6446,19 @@ saved | select moods`.all(),
 					{ tables },
 				);
 			};
-			const kinds = (changed: ModelIR) =>
+			const kinds = (declared: ModelIR, live: ModelIR) =>
 				compareSchemata(
-					physical(changed, source, 'preserve'),
-					physical(model, source, 'preserve'),
+					physical(declared, source, 'preserve'),
+					physical(live, source, 'preserve'),
 				).changes.map(({ kind, column }) => ({ kind, column }));
-			expect(kinds(model)).toEqual([]);
-			for (const value of [undefined, { sql: '7' }])
-				expect(kinds(without(value))).toEqual([
-					{ kind: 'alter_column_default', column: 'badgeNo' },
-				]);
+			expect(kinds(file, model)).toEqual([]);
+			expect(kinds(model, model)).toEqual([]);
+			for (const column of ['badgeNo', 'first'])
+				for (const value of [undefined, { sql: '7' }])
+					for (const declared of [file, model])
+						expect(kinds(declared, changed(column, value))).toEqual([
+							{ kind: 'alter_column_default', column },
+						]);
 		});
 
 		it('sees that a kept link and the sequence of the copy are two sequences', async () => {
@@ -6473,6 +6475,40 @@ saved | select moods`.all(),
 				compareSchemata(await read(source), await read(target)).changes.map(
 					({ kind, column }) => ({ kind, column }),
 				),
+			).toEqual([{ kind: 'alter_column_default', column: 'badge' }]);
+		});
+
+		it('tells apart two sequences that PostgreSQL prints with one name', async () => {
+			const source = await database(
+				'CREATE TABLE $S.people (id integer PRIMARY KEY, badge bigint)',
+			);
+			const seen: ModelIR[] = [];
+			for (let index = 0; index < 2; index++) {
+				const library = await database('CREATE SEQUENCE $S.badge');
+				await run(
+					`ALTER TABLE "${source}".people ALTER badge SET DEFAULT nextval('"${library}".badge')`,
+				);
+				const pool = new Pool({
+					connectionString: url(),
+					options: `-c search_path=${library}`,
+				});
+				onTestFinished(() => pool.end());
+				const { boundTo: _handled, ...model } = await createPgAdapter(pool, {
+					schemaName: source,
+				}).introspect({ schema: source });
+				seen.push(model as never);
+			}
+			expect(
+				seen.map((model) => model.tables.get('people')?.columns[1]?.default),
+			).toEqual([
+				{ sql: "nextval('badge'::regclass)" },
+				{ sql: "nextval('badge'::regclass)" },
+			]);
+			expect(
+				compareSchemata(
+					physical(seen[0]!, source, 'preserve'),
+					physical(seen[1]!, source, 'preserve'),
+				).changes.map(({ kind, column }) => ({ kind, column })),
 			).toEqual([{ kind: 'alter_column_default', column: 'badge' }]);
 		});
 
@@ -6494,13 +6530,19 @@ saved | select moods`.all(),
 		it('lists a default that names its own table, and no domain that the SQL does not name', async () => {
 			const source = await database(
 				`CREATE DOMAIN $S.rating AS text;
+				CREATE DOMAIN $S.kind AS regtype;
 				CREATE TABLE $S.notes (id integer PRIMARY KEY, r $S.rating DEFAULT 'rating', own regclass,
+					k $S.kind DEFAULT '$S.kind'::regtype, c $S.rating DEFAULT lower('a'::$S.rating),
 					CONSTRAINT c_row CHECK (notes IS DISTINCT FROM NULL));
 				ALTER TABLE $S.notes ALTER own SET DEFAULT '$S.notes'::regclass`,
 			);
 			const { read } = await exported(source);
 			expect(read.extras?.boundTo?.uses).toEqual([
+				{ table: 'notes', default: 'c', objects: [`type ${source}.rating`] },
+				{ table: 'notes', default: 'k', objects: [`type ${source}.kind`] },
 				{ table: 'notes', default: 'own', objects: [`table ${source}.notes`] },
+				{ table: 'notes', type: 'c', objects: [`type ${source}.rating`] },
+				{ table: 'notes', type: 'k', objects: [`type ${source}.kind`] },
 				{ table: 'notes', type: 'r', objects: [`type ${source}.rating`] },
 			]);
 		});

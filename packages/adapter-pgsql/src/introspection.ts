@@ -706,7 +706,7 @@ const schemaUsesQuery = `WITH item AS (
 			           AND (item.kind <> 'default' OR dependency.refobjsubid <> 0)
 			         )
 			     -- PostgreSQL converts a default to the domain of its column without
-			     -- a word in the SQL: without the cast, that SQL does not use the type.
+			     -- a word in the SQL: without a cast or a regtype of it, that SQL does not use the type.
 			     AND NOT (
 			           dependency.refclassid = 'pg_catalog.pg_type'::pg_catalog.regclass
 			           AND dependency.refobjid = item.type
@@ -714,6 +714,7 @@ const schemaUsesQuery = `WITH item AS (
 			             SELECT 1 FROM pg_catalog.pg_type own
 			             WHERE own.oid = item.type AND own.typtype = 'd'
 			               AND pg_catalog.strpos(item.sql, '::' || pg_catalog.format_type(own.oid, NULL)) = 0
+			               AND pg_catalog.strpos(item.sql, pg_catalog.quote_literal(pg_catalog.format_type(own.oid, NULL)) || '::regtype') = 0
 			           )
 			         )
 			 ), described AS (

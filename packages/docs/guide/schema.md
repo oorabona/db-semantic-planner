@@ -687,8 +687,8 @@ try {
 **Copying to another schema.** The enums and the sequences that the file declares are created in the schema that you name, and
 the columns use those. Everything else that comes from the source schema keeps its link to it: a default or a CHECK constraint that
 calls a function of that schema, a column with a domain. `extras.boundTo`, or `boundTo` in the file, lists these items with the objects
-that they use. Dropping the source schema with `CASCADE` removes them from the copy, except `nextval` of a text: that default stays,
-and an insert then fails or takes its number from another sequence. While the list names an item that you
+that they use. Dropping the source schema with `CASCADE` removes them from the copy. `nextval` of a text is different: each insert
+looks the name up, so the insert can fail, or take its number from another sequence, when the name no longer gives the same one. While the list names an item that you
 declare, `generate ddl`, `verify`, `plan`, `apply`, `migrate` and `createPgPhysicalModel()` refuse another schema and print the list.
 Queries do not refuse. For each item, do one of these, then remove its entry:
 

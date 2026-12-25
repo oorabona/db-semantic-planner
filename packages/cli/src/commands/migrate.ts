@@ -350,10 +350,19 @@ function redactDiagnostic(value: string, db: string): string {
 		const match = /:\/\/[^/:]+:([^@]+)@/.exec(db);
 		if (match?.[1]) sensitive.add(match[1]);
 	}
-	return [...sensitive]
-		.filter((entry) => entry.length > 0)
-		.sort((left, right) => right.length - left.length)
-		.reduce((text, entry) => text.replaceAll(entry, '<redacted>'), value);
+	return (
+		[...sensitive]
+			.filter((entry) => entry.length > 0)
+			// A message can hold a name as JSON or as an SQL identifier, escaped for a terminal.
+			.flatMap((entry) => [
+				entry,
+				escapeDiagnosticText(entry),
+				escapeDiagnosticText(JSON.stringify(entry).slice(1, -1)),
+				escapeDiagnosticText(entry.replaceAll('"', '""')),
+			])
+			.sort((left, right) => right.length - left.length)
+			.reduce((text, entry) => text.replaceAll(entry, '<redacted>'), value)
+	);
 }
 
 function redactedMaintenance(

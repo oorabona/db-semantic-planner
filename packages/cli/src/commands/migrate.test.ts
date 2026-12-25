@@ -645,6 +645,44 @@ describe('dbsp migrate outcomes', () => {
 		);
 	});
 
+	it.each(['blue"bird', 'blue\\bird'])(
+		'redacts the password %s in the names of a refusal',
+		async (password) => {
+			const url = `postgres://user:${encodeURIComponent(password)}@host/db`;
+			const boundTo = {
+				schema: 'hr',
+				uses: [
+					{
+						table: password,
+						default: 'n',
+						objects: [`function hr."${password.replaceAll('"', '""')}"()`],
+					},
+				],
+			};
+			const value = await runMigrate(
+				'schema.ts',
+				{ db: url },
+				dependencies({
+					createDbConnection: vi
+						.fn()
+						.mockResolvedValue({ pool: new pg.Pool() }),
+					migrate: vi
+						.fn()
+						.mockRejectedValue(
+							new PgSchemaBindingError(boundTo, boundTo.uses, 'hr2'),
+						),
+				}),
+			);
+			for (const rendered of [
+				formatMigrateHuman(value, url),
+				formatMigrateJson(value, url).error ?? '',
+			]) {
+				expect(rendered).not.toMatch(/blue|bird/);
+				expect(rendered).toContain('of table "<redacted>"');
+			}
+		},
+	);
+
 	it('redacts decoded and raw password query values from diagnostics only', async () => {
 		const queryDb =
 			'postgres://user@host/db?password=query%20secret&password=second';

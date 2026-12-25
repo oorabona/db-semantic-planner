@@ -74,7 +74,6 @@ export function sameDefaultByFact(
 	};
 	const leftSequence = sequence(left);
 	const rightSequence = sequence(right);
-	// Two models that were read can come from two schemas: their SQL names each.
 	if (leftSequence?.declared || rightSequence?.declared)
 		return (
 			leftSequence !== undefined &&
@@ -82,6 +81,14 @@ export function sameDefaultByFact(
 			leftSequence.sequence === rightSequence.sequence &&
 			leftSequence.schema === rightSequence.schema
 		);
+	if (leftSequence !== undefined && rightSequence !== undefined) {
+		if (leftSequence.sequence !== rightSequence.sequence) return false;
+		// Without a schema, each is in the schema of its own model, and only the SQL compares them.
+		return leftSequence.schema === undefined ||
+			rightSequence.schema === undefined
+			? undefined
+			: leftSequence.schema === rightSequence.schema;
+	}
 	const leftType = left.column.originalDbType;
 	const rightType = right.column.originalDbType;
 	if (
