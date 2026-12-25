@@ -42,7 +42,7 @@ export {
 	managedSchemaDiff,
 	needsDataMigration,
 } from './ddl/schema-diff.js';
-export { showIncludedValues } from './included-values.js';
+export { includedValueShapes, showIncludedValues } from './included-values.js';
 export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {

@@ -462,6 +462,10 @@ export interface PartitionIR {
 export interface TableCatalogIR {
 	/** Schema the table was read from. */
 	readonly schema: string;
+	/** What the relation is: a view or a foreign table is read as a table without being one; absent when not read. */
+	readonly relation?: 'table' | 'view' | 'foreign-table';
+	/** Whether the relation inherits from another one, as a partition or through `INHERITS`; absent when not read. */
+	readonly inherits?: boolean;
 	/** Whether the table is partitioned, by columns or by expressions. */
 	readonly partitioned: boolean;
 	/** Tables this one is a partition of, from its parent to the root. */
