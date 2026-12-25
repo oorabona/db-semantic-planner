@@ -10,14 +10,17 @@ import {
 	score,
 } from '@dbsp/adapter-pgsql';
 import {
+	type AnyQueryBuilder,
 	createOrm,
 	type ExpressionRef,
+	eq,
 	exprRef,
 	fn,
 	fullTextSearch,
 	literal,
 	op,
 	param,
+	ref,
 	schema,
 	textScore,
 	type WhereIntent,
@@ -39,6 +42,14 @@ import {
 } from './testkit/extension-features.seed.js';
 
 const SCHEMA = 'extension_features_e2e';
+const searchedSchema = schema({
+	vectors: { id: ref('documents', { as: 'document' }), label: 'text' },
+	documents: {
+		id: { type: 'integer', primaryKey: true },
+		title: 'text',
+		body: 'text',
+	},
+});
 // A plain number[]: the helpers bind it as pgvector's text form (#1120).
 const QUERY_VECTOR = [1, 0, 0];
 
@@ -445,6 +456,40 @@ upsert into sink on id from sourceRows where id in (seed_rows | where id < ${9} 
 			const bound = await titles('turbo');
 			expect(bound.length).toBeGreaterThan(0);
 			expect(await titles(literal('turbo'))).toEqual(bound);
+		});
+
+		it('searches the whole row of the table read and of a joined one, by its name (#1729)', async () => {
+			requirePgSearch(capabilities);
+			requireVector(capabilities);
+			const adapter = await getTestAdapter();
+			const orm = createOrm({ schema: searchedSchema, adapter }).withSchema(
+				SCHEMA,
+			);
+			const turbo = booleanSearch([boost(3, parse('title', 'turbo'))]);
+			const ids = async (query: AnyQueryBuilder<{ id: number | string }>) =>
+				(await query.all()).map((row) => row.id);
+			const vectors = orm.select('vectors').columns(['id']).orderBy('id');
+			const on = eq('s.id', exprRef('vectors.id'));
+
+			const found = await ids(
+				orm
+					.select('documents')
+					.columns(['id'])
+					.where(op('@@@', exprRef('documents'), turbo))
+					.orderBy('id'),
+			);
+			expect(found).toEqual([5, 6]);
+			const joined = [
+				vectors
+					.join('document', { as: 's' })
+					.where(op('@@@', exprRef('s'), turbo)),
+				vectors
+					.join('documents', { as: 's', on })
+					.where(op('@@@', exprRef('s'), turbo)),
+				vectors.join('document').where(op('@@@', exprRef('document'), turbo)),
+				vectors.join('document').where(op('@@@', exprRef('document.*'), turbo)),
+			];
+			for (const query of joined) expect(await ids(query)).toEqual([5]);
 		});
 
 		it('a qualified column on the left of @@@ searches that field only (#1084)', async () => {

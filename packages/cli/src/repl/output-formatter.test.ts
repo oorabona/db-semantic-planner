@@ -6,6 +6,30 @@ import { describe, expect, it } from 'vitest';
 import { formatOutput } from './output-formatter.js';
 
 describe('formatOutput', () => {
+	it('formats more rows than a function call can take as arguments', () => {
+		const rows = Array.from({ length: 200_000 }, () => ({ id: 1 }));
+		expect(formatOutput(rows, ['id'], 'table').split('\n')).toHaveLength(
+			200_002,
+		);
+	});
+
+	it('aligns a table on the longest header or value of each column', () => {
+		const rows = [
+			{ identifier: 1, name: 'Al' },
+			{ identifier: 2, name: 'Alexandra' },
+		];
+		expect(
+			formatOutput(rows, ['identifier', 'name'], 'table')
+				.split('\n')
+				.map((line) => line.trimEnd()),
+		).toEqual([
+			'identifier | name',
+			'-----------+----------',
+			'1          | Al',
+			'2          | Alexandra',
+		]);
+	});
+
 	describe('json mode', () => {
 		it('should format rows as nested JSON', () => {
 			// Arrange

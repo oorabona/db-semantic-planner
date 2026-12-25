@@ -1,5 +1,6 @@
 import { EXPRESSION_BRAND } from '@dbsp/types';
 import { brandIssuedValue } from '@dbsp/types/internal';
+import type { LeafBare, LeafQualified, Uses } from './column-names.js';
 /**
  * @module window-functions
  * Fluent builders for SQL window functions (ROW_NUMBER, RANK, SUM OVER, etc.).
@@ -72,7 +73,7 @@ type WindowFunctionKind =
  * rank().partitionBy('dept').partitionBy('team').orderBy('salary', 'desc').as('rank')
  * ```
  */
-export class WindowBuilder {
+export class WindowBuilder<C extends string = never, Q = never> {
 	private constructor(
 		private readonly fnKind: WindowFunctionKind,
 		private readonly partitions: readonly string[] = [],
@@ -125,9 +126,11 @@ export class WindowBuilder {
 	 * @example DX-040 with ColumnRef
 	 * rank().partitionBy(users.dept).orderBy(users.salary, 'desc')
 	 */
-	partitionBy(
-		...fields: (string | ColumnRef<string, string, unknown>)[]
-	): WindowBuilder {
+	partitionBy<
+		const F extends readonly (string | ColumnRef<string, string, unknown>)[],
+	>(
+		...fields: F
+	): WindowBuilder<C | LeafBare<F[number]>, Q | LeafQualified<F[number]>> {
 		const fieldNames = fields.map((f) =>
 			coerceColumnName(f, 'partitionBy', 'window partition'),
 		);
@@ -153,10 +156,10 @@ export class WindowBuilder {
 	 * @example DX-040 with ColumnRef
 	 * rank().partitionBy(users.dept).orderBy(users.salary, 'desc')
 	 */
-	orderBy(
-		field: string | ColumnRef<string, string, unknown>,
+	orderBy<const F extends string | ColumnRef<string, string, unknown>>(
+		field: F,
 		direction: 'asc' | 'desc' = 'asc',
-	): WindowBuilder {
+	): WindowBuilder<C | LeafBare<F>, Q | LeafQualified<F>> {
 		const fieldName = coerceColumnName(field, 'orderBy', 'window order');
 		return new WindowBuilder(this.fnKind, this.partitions, [
 			...this.orders,
@@ -177,7 +180,7 @@ export class WindowBuilder {
 	as<const TAlias extends string>(
 		alias: TAlias,
 		options?: ExpressionReadOptions,
-	): AliasedExprColumn<TAlias> {
+	): AliasedExprColumn<TAlias> & Uses<NoInfer<C>, NoInfer<Q>> {
 		const { js } = outputNameFields('as', alias, options);
 		return brandIssuedValue(
 			{
@@ -188,7 +191,7 @@ export class WindowBuilder {
 			},
 			EXPRESSION_BRAND,
 			true as const,
-		) as unknown as AliasedExprColumn<TAlias>;
+		) as unknown as AliasedExprColumn<TAlias> & Uses<C, Q>;
 	}
 
 	/**
@@ -283,9 +286,13 @@ export function denseRank(): WindowBuilder {
  * wSum('amount').partitionBy('user_id').orderBy('date').as('running_total')
  * // → SUM("amount") OVER (PARTITION BY "user_id" ORDER BY "date" ASC) AS "running_total"
  */
-export function wSum(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
+export function wSum<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
 	return WindowBuilder.aggregate(
 		'sum',
 		coerceColumnName(field, 'wSum', 'window field'),
@@ -301,9 +308,13 @@ export function wSum(
  * wAvg('price').partitionBy('category').as('avg_price')
  * // → AVG("price") OVER (PARTITION BY "category") AS "avg_price"
  */
-export function wAvg(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
+export function wAvg<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
 	return WindowBuilder.aggregate(
 		'avg',
 		coerceColumnName(field, 'wAvg', 'window field'),
@@ -324,9 +335,13 @@ export function wAvg(
  * wCount('id').partitionBy('category').as('items_in_category')
  * // → COUNT("id") OVER (PARTITION BY "category") AS "items_in_category"
  */
-export function wCount(
-	field?: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
+export function wCount<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field?: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
 	return WindowBuilder.aggregate(
 		'count',
 		field === undefined
@@ -344,9 +359,13 @@ export function wCount(
  * wMin('price').partitionBy('category').as('min_price')
  * // → MIN("price") OVER (PARTITION BY "category") AS "min_price"
  */
-export function wMin(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
+export function wMin<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
 	return WindowBuilder.aggregate(
 		'min',
 		coerceColumnName(field, 'wMin', 'window field'),
@@ -362,9 +381,13 @@ export function wMin(
  * wMax('price').partitionBy('category').as('max_price')
  * // → MAX("price") OVER (PARTITION BY "category") AS "max_price"
  */
-export function wMax(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
+export function wMax<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
 	return WindowBuilder.aggregate(
 		'max',
 		coerceColumnName(field, 'wMax', 'window field'),
@@ -380,9 +403,13 @@ export function wMax(
  * lag('amount').orderBy('date').as('prev_amount')
  * // → LAG("amount") OVER (ORDER BY "date" ASC) AS "prev_amount"
  */
-export function lag(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
+export function lag<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
 	return WindowBuilder.offset(
 		'lag',
 		coerceColumnName(field, 'lag', 'window field'),
@@ -398,9 +425,13 @@ export function lag(
  * lead('amount').orderBy('date').as('next_amount')
  * // → LEAD("amount") OVER (ORDER BY "date" ASC) AS "next_amount"
  */
-export function lead(
-	field: string | ColumnRef<string, string, unknown>,
-): WindowBuilder {
+export function lead<
+	const F extends string | ColumnRef<string, string, unknown> = ColumnRef<
+		string,
+		string,
+		unknown
+	>,
+>(field: F): WindowBuilder<LeafBare<F>, LeafQualified<F>> {
 	return WindowBuilder.offset(
 		'lead',
 		coerceColumnName(field, 'lead', 'window field'),

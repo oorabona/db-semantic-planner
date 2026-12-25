@@ -171,6 +171,7 @@ export {
 	type AggregateField,
 	type AggregateOptions,
 	type AlterColumnOptions,
+	type AnyQueryBuilder,
 	aggOrderBy,
 	and,
 	any,
@@ -197,6 +198,7 @@ export {
 	cast,
 	coalesce,
 	col,
+	columnName,
 	count,
 	createHookManager,
 	createOrm,
@@ -364,3 +366,60 @@ export {
 } from './assert/index.js';
 
 export { InvalidJsonAggPayloadError } from './dx/include-payload-hydration.js';
+
+// ============================================================================
+// Types named by inferred declarations
+// ============================================================================
+
+// A project that emits declarations must be able to name the type of what it
+// exports without writing it: a query, a condition, a helper of its own.
+// `export-surface.test.ts` says which types that takes. Those marked
+// `@internal` where they are declared may change shape in any release.
+export type { NqlCompilerOptions } from '@dbsp/nql';
+export type {
+	AggOrderByArg,
+	RecursivePlanReport,
+	WhereAnyIntent,
+	WhereExistsIntent,
+	WhereExistsSubqueryIntent,
+	WhereExpressionIntent,
+	WhereNotExistsIntent,
+	WhereNotExistsSubqueryIntent,
+	WhereRelationFilterIntent,
+} from '@dbsp/types';
+export type { ValueExpression } from './dx/coerce.js';
+export type {
+	BareOf,
+	BodyOf,
+	LeafBare,
+	LeafQualified,
+	LeafUses,
+	OuterOf,
+	QualifiedOf,
+	SameUses,
+	Uses,
+} from './dx/column-names.js';
+export type {
+	ExpressionPredicateRef,
+	WhereOnlyPredicateRef,
+} from './dx/expressions.js';
+export type { NamedAnd, NamedComparison, NamedOr } from './dx/filters.js';
+export type { NqlRawFragment } from './dx/nql.js';
+export type {
+	RawReadOptions,
+	RawSqlStatement,
+	SelectExpressionResult,
+} from './dx/orm-instance-types.js';
+export type { InferDB, InferDBInput, RefDefinition } from './dx/schema.js';
+export type {
+	AllColumns,
+	ColumnRefBase,
+	TableRefBase,
+} from './dx/table-ref.js';
+export type {
+	AliasedExprColumn,
+	ListHierarchyOptions,
+	RowSource,
+} from './dx/types.js';
+export type { WindowBuilder } from './dx/window-functions.js';
+export type { StagedTransitionOrchestrator } from './transition/index.js';

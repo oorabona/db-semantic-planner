@@ -112,11 +112,9 @@ describe('createDbConnection', () => {
 			expect(result.error).toBe('raw string error');
 		});
 
-		it('truncates when rows exceed MAX_ROWS (100)', async () => {
+		it('returns every row of a large result', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			const manyRows = Array.from({ length: 150 }, (_, i) => ({
-				id: i,
-			}));
+			const manyRows = Array.from({ length: 150 }, (_, i) => ({ id: i }));
 			mockQuery.mockResolvedValueOnce({
 				rows: manyRows,
 				fields: [{ name: 'id' }],
@@ -124,20 +122,7 @@ describe('createDbConnection', () => {
 			});
 
 			const result = await conn.executeRaw('SELECT * FROM big_table');
-			expect(result.truncated).toBe(true);
-			expect(result.rows).toHaveLength(100);
-		});
-
-		it('does not truncate when rows <= MAX_ROWS', async () => {
-			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockResolvedValueOnce({
-				rows: [{ id: 1 }],
-				fields: [{ name: 'id' }],
-				rowCount: 1,
-			});
-
-			const result = await conn.executeRaw('SELECT 1');
-			expect(result.truncated).toBe(false);
+			expect(result.rows).toHaveLength(150);
 		});
 
 		it('handles null/undefined fields gracefully', async () => {

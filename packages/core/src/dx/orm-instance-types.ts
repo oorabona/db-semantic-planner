@@ -1,3 +1,4 @@
+import type { BareNames, RootRanges } from './column-names.js';
 import type { RowSource } from './types.js';
 /**
  * @fileoverview ORM instance and configuration type definitions.
@@ -398,21 +399,24 @@ export interface OrmInstance<
 	 * @since DX-040-SURFACE
 	 */
 	readonly tables: {
-		[K in keyof DB & string]: TSchema extends SchemaDefinition
-			? WithTableDDL<
-					TableRef<
+		// biome-ignore lint/suspicious/noExplicitAny: a helper typed `OrmInstance<any>` takes every ORM.
+		[K in keyof DB & string]: 0 extends 1 & DB
+			? any
+			: TSchema extends SchemaDefinition
+				? WithTableDDL<
+						TableRef<
+							K,
+							RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
+							OrmTableRelations<DB, Inputs, K, TSchema>
+						>
+					>
+				: TableRef<
 						K,
 						RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
-						OrmTableRelations<DB, Inputs, K, TSchema>
-					>
-				>
-			: TableRef<
-					K,
-					RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
-					// biome-ignore lint/suspicious/noExplicitAny: Model-only ORMs retain the untyped relation map.
-					any
-				> &
-					TableDDL;
+						// biome-ignore lint/suspicious/noExplicitAny: Model-only ORMs retain the untyped relation map.
+						any
+					> &
+						TableDDL;
 	};
 
 	/**
@@ -430,7 +434,23 @@ export interface OrmInstance<
 	 */
 	select<K extends keyof DB & string, TResult = DB[K]>(
 		from: K,
-	): QueryBuilder<TResult, InputFor<DB, Inputs, K>, RowSource<K, TResult>>;
+	): QueryBuilder<
+		TResult,
+		InputFor<DB, Inputs, K>,
+		RowSource<
+			K,
+			TResult,
+			BareNames<DB[K]>,
+			RootRanges<K, DB[K]>,
+			DB,
+			'all',
+			never,
+			never,
+			K,
+			never,
+			never
+		>
+	>;
 
 	/** Start a type-safe INSERT operation from a schema table name. */
 	insert<K extends keyof DB & string>(
@@ -440,15 +460,24 @@ export interface OrmInstance<
 	/** Start a type-safe UPDATE operation from a schema table name. */
 	update<K extends keyof DB & string>(
 		table: K,
-	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>>;
+	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>, K, DB>;
 
 	/** Start a type-safe DELETE operation from a schema table name. */
-	delete<K extends keyof DB & string>(table: K): DeleteBuilder<DB[K]>;
+	delete<K extends keyof DB & string>(
+		table: K,
+	): DeleteBuilder<DB[K], void, K, DB>;
 
 	/** Start a type-safe UPSERT operation from a schema table name. */
 	upsert<K extends keyof DB & string>(
 		table: K,
-	): UpsertBuilder<DB[K], void, never, InputFor<DB, Inputs, K>>;
+	): UpsertBuilder<
+		DB[K],
+		void,
+		never,
+		InputFor<DB, Inputs, K>,
+		BareNames<DB[K]>,
+		DB
+	>;
 
 	/**
 	 * Start building a SELECT query from a typed TableRef.
@@ -476,7 +505,19 @@ export interface OrmInstance<
 	): QueryBuilder<
 		InferTableRow<TTable>,
 		InputRowForRef<TTable, Inputs>,
-		RowSource<TableNameOf<TTable>, InferTableRow<TTable>>
+		RowSource<
+			TableNameOf<TTable>,
+			InferTableRow<TTable>,
+			BareNames<InferTableRow<TTable>>,
+			RootRanges<TableNameOf<TTable>, InferTableRow<TTable>>,
+			DB,
+			'all',
+			never,
+			never,
+			TableNameOf<TTable>,
+			never,
+			never
+		>
 	>;
 
 	/**
@@ -496,7 +537,13 @@ export interface OrmInstance<
 	 * const rows = await orm.from(requested).orderBy('requested.ord').all();
 	 * ```
 	 */
-	from(batchRef: BatchValuesRef): QueryBuilder<Record<string, unknown>>;
+	from(
+		batchRef: BatchValuesRef,
+	): QueryBuilder<
+		Record<string, unknown>,
+		Record<string, unknown>,
+		RowSource<string, Record<string, unknown>>
+	>;
 
 	/**
 	 * Start a type-safe INSERT operation from a TableRef.
@@ -541,7 +588,13 @@ export interface OrmInstance<
 	// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this overload signature
 	modify<TTable extends TableRef<any, any, any>>(
 		table: TTable,
-	): UpdateBuilder<InferTableRow<TTable>, void, InputRowForRef<TTable, Inputs>>;
+	): UpdateBuilder<
+		InferTableRow<TTable>,
+		void,
+		InputRowForRef<TTable, Inputs>,
+		TableNameOf<TTable>,
+		DB
+	>;
 
 	/**
 	 * Start a type-safe DELETE operation from a TableRef.
@@ -561,7 +614,7 @@ export interface OrmInstance<
 	// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this overload signature
 	removeFrom<TTable extends TableRef<any, any, any>>(
 		table: TTable,
-	): DeleteBuilder<InferTableRow<TTable>>;
+	): DeleteBuilder<InferTableRow<TTable>, void, TableNameOf<TTable>, DB>;
 
 	/**
 	 * Start a type-safe UPSERT (INSERT ... ON CONFLICT) operation from a TableRef.
@@ -589,7 +642,9 @@ export interface OrmInstance<
 		InferTableRow<TTable>,
 		void,
 		never,
-		InputRowForRef<TTable, Inputs>
+		InputRowForRef<TTable, Inputs>,
+		BareNames<InferTableRow<TTable>>,
+		DB
 	>;
 
 	/**
@@ -711,7 +766,7 @@ export interface OrmInstance<
 	 */
 	updateAll<K extends keyof DB & string>(
 		table: K,
-	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>>;
+	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>, K, DB>;
 
 	/**
 	 * Start building a DELETE operation that affects all rows.
@@ -725,7 +780,9 @@ export interface OrmInstance<
 	 * await orm.deleteAll('tempData').execute();
 	 * ```
 	 */
-	deleteAll<K extends keyof DB & string>(table: K): DeleteBuilder<DB[K]>;
+	deleteAll<K extends keyof DB & string>(
+		table: K,
+	): DeleteBuilder<DB[K], void, K, DB>;
 
 	// =========================================================================
 	// Transaction Methods (DX-025)
@@ -965,5 +1022,21 @@ export interface OrmInstanceInternal<DB = Record<string, unknown>>
 	 */
 	select<K extends keyof DB & string, TResult = DB[K]>(
 		from: K,
-	): QueryBuilder<TResult, DB[K], RowSource<K, TResult>>;
+	): QueryBuilder<
+		TResult,
+		InputFor<DB, DB, K>,
+		RowSource<
+			K,
+			TResult,
+			BareNames<DB[K]>,
+			RootRanges<K, DB[K]>,
+			DB,
+			'all',
+			never,
+			never,
+			K,
+			never,
+			never
+		>
+	>;
 }

@@ -34,6 +34,10 @@ const db = schema({
 
 const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 
+type Combine = (
+	...conditions: readonly (WhereIntent | readonly WhereIntent[])[]
+) => WhereIntent;
+
 describe('predicate-branded expression primitives', () => {
 	it.each([
 		'=',
@@ -200,7 +204,7 @@ describe('predicate-branded expression primitives', () => {
 	it.each([
 		['and', and],
 		['or', or],
-	] as const)(
+	] as readonly (readonly ['and' | 'or', Combine])[])(
 		'rejects a hole in %s before compiling a mutation',
 		(name, group) => {
 			expect(() =>
@@ -217,7 +221,7 @@ describe('predicate-branded expression primitives', () => {
 	it.each([
 		['and', and],
 		['or', or],
-	] as const)(
+	] as readonly (readonly ['and' | 'or', Combine])[])(
 		'reports an absent operand after a valid child in %s',
 		(name, group) => {
 			const operands: WhereIntent[] = [eq('id', 1)];
@@ -283,12 +287,16 @@ describe('predicate-branded expression primitives', () => {
 					step: recursiveOrm.select('tree'),
 				})
 				.where(value);
-		for (const [operation, entryPoint] of [
+		const entryPoints: readonly (readonly [
+			string,
+			(value: never) => unknown,
+		])[] = [
 			['and', and],
 			['or', or],
 			['not', not],
 			['recursive where', recursiveWhere],
-		] as const) {
+		];
+		for (const [operation, entryPoint] of entryPoints) {
 			expect(() => entryPoint(ref('a') as never)).toThrowError(
 				expect.objectContaining({
 					name: 'InvalidOperationError',

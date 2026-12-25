@@ -33,6 +33,7 @@ import {
 	batchValues,
 	caseWhen,
 	cast,
+	count,
 	createHookManager,
 	createOrm,
 	eq,
@@ -1298,10 +1299,10 @@ it('aggregates the join that the alias names, and refuses the name of a table jo
 				dbCasing: 'snake_case',
 			}),
 		});
-		const sum = (field: string) =>
+		const sum = (field: 'caller.weight' | 'callee.weight' | 'symbols.weight') =>
 			orm.select('calls').join('caller').join('callee').sum(field, 's').all();
 		const totals = [];
-		for (const field of ['caller.weight', 'callee.weight'])
+		for (const field of ['caller.weight', 'callee.weight'] as const)
 			totals.push(await sum(field));
 		expect(totals).toEqual([[{ s: 20n }], [{ s: 3200n }]]);
 		await expect((async () => sum('symbols.weight'))()).rejects.toThrow(
@@ -1624,7 +1625,7 @@ it('reads the range that a name finds, by its table, its CTE or its relation pat
 			join: 'left',
 			select: { type: 'fields', fields: ['id'] },
 		} as const;
-		const ids = async (path: string) =>
+		const ids = async (path: `${string}.${string}`) =>
 			(
 				(await orm
 					.select('employees')
@@ -2006,7 +2007,7 @@ it('reads the rows of the batch or the CTE a FROM names, beside a table of that 
 						.all(),
 					alias,
 				).resolves.toEqual([{ id: 5 }]);
-		const branches = (column: string) =>
+		const branches = <const C extends `${string}.${string}`>(column: C) =>
 			[
 				caseWhen(eq('staff.id', 5), param([1, null]))
 					.else(exprRef(column))
@@ -2672,4 +2673,259 @@ describe('a typed ref inside a body reads its origin range on real rows (#1014)'
 		// Commenters (Case 9 seed: Alice, Bob, Dave, Eve) with a published post (Case 1: Alice, Bob, Carol).
 		expect(sortedNames(rows)).toEqual(['Alice', 'Bob']);
 	});
+});
+
+// ---------------------------------------------------------------------------
+// #1990 — a relation path on the left moves only the left side
+// ---------------------------------------------------------------------------
+it('the right side beside a relation path reads the row the condition is written on (#1990)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query('BEGIN');
+		await client.query(`
+			CREATE SCHEMA condition_row_e2e;
+			SET LOCAL search_path TO condition_row_e2e;
+			CREATE TABLE departments (id integer PRIMARY KEY, name text NOT NULL);
+			CREATE TABLE employees (
+				id integer PRIMARY KEY, name text NOT NULL,
+				department_id integer NOT NULL REFERENCES departments(id),
+				manager_id integer REFERENCES employees(id)
+			);
+			CREATE TABLE badges (id integer PRIMARY KEY, name text NOT NULL, employee_id integer NOT NULL REFERENCES employees(id));
+			INSERT INTO departments VALUES (1, 'ada'), (2, 'south');
+			INSERT INTO employees VALUES (1, 'ada', 1, NULL), (2, 'bob', 1, 1), (3, 'south', 1, 2), (4, 'bob', 2, 2), (5, 'ada', 2, 2);
+			INSERT INTO badges VALUES (10, 'ada', 2), (11, 'bob', 2), (12, 'x', 1), (13, 'south', 3), (14, 'zed', 4);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const orm = createOrm({
+			schema: schema({
+				departments: { id, name: 'text' },
+				employees: {
+					id,
+					name: 'text',
+					department_id: ref('departments', {
+						as: 'department',
+						inverse: { name: 'staff', many: true },
+					}),
+					manager_id: ref('employees', {
+						nullable: true,
+						roles: {
+							parent: 'manager',
+							children: 'reports',
+							ancestors: 'allManagers',
+							descendants: 'allReports',
+						},
+					}),
+				},
+				badges: {
+					id,
+					name: 'text',
+					employee_id: ref('employees', { as: 'owner', inverse: 'badges' }),
+				},
+			}),
+			adapter: createPgAdapter(client, { borrowedClient: true }),
+		});
+		const { departments, employees } = orm.tables;
+		const ids = async (query: { all(): Promise<unknown> }) =>
+			((await query.all()) as { id: number }[]).map((row) => row.id).sort();
+		const found = (
+			table: 'departments' | 'employees' | 'badges',
+			where: WhereIntent,
+		) => ids(orm.select(table).columns(['id']).where(where));
+
+		// The department has the name of the employee.
+		const named = eq('department.name', ref('name'));
+		const forms = [named, eq('department.name', exprRef('name'))];
+		for (const form of forms)
+			expect(await found('employees', form)).toEqual([1]);
+		// A manager, at any level, has the name of the employee.
+		expect(
+			await found('employees', eq('allManagers.name', ref('name'))),
+		).toEqual([4, 5]);
+
+		// In a body, the row is the badge, and outerRef() the employee.
+		expect(
+			await found(
+				'employees',
+				exists('badges', { where: eq('owner.name', ref('name')) }),
+			),
+		).toEqual([2, 3]);
+		expect(
+			await found(
+				'employees',
+				exists('badges', {
+					where: eq('owner.department.name', outerRef('name')),
+				}),
+			),
+		).toEqual([1]);
+		// The same where the body is reached through the other end of a relation.
+		expect(
+			await found(
+				'badges',
+				exists('owner', {
+					where: eq('manager.department.name', outerRef('name')),
+				}),
+			),
+		).toEqual([10]);
+		// The relations of a filter are not queries: outerRef() is the badge.
+		expect(
+			await found('badges', {
+				kind: 'relationFilter',
+				relation: ['owner', 'department'],
+				mode: 'some',
+				where: eq('name', outerRef('name')),
+			}),
+		).toEqual([10]);
+
+		// A typed left side from a row around the body leaves the right one there.
+		expect(
+			await found(
+				'employees',
+				exists('badges', { where: eq(employees.department.name, ref('name')) }),
+			),
+		).toEqual([2]);
+		expect(
+			await found(
+				'departments',
+				some(departments.staff, (e) =>
+					exists('badges', { where: eq(e.name, ref('name')) }),
+				),
+			),
+		).toEqual([1]);
+
+		// The badges of the employee, not those of the department's number.
+		expect(
+			await found(
+				'employees',
+				inSubquery(
+					'department.name',
+					subquery('badges')
+						.select('name')
+						.where(eq('employee_id', outerRef('id'))),
+				),
+			),
+		).toEqual([2]);
+
+		// In an ON, ref() is the first table and outerRef() the joined one.
+		const joined = (on: WhereIntent) =>
+			ids(
+				orm
+					.select('badges')
+					.columns(['id'])
+					.join('departments', { as: 'd', on }),
+			);
+		for (const right of [ref('name'), exprRef('name')])
+			expect(await joined(eq('owner.name', right))).toEqual([11, 11, 13, 13]);
+		expect(await joined(eq('owner.name', outerRef('name')))).toEqual([12, 13]);
+		// The same with a list of values: the employee, or the joined value.
+		const listed = (on: WhereIntent) =>
+			ids(
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join(
+						batchValues([['ada', 'bob']], ['name'], ['text'], { alias: 'v' }),
+						{ on },
+					),
+			);
+		for (const form of forms) expect(await listed(form)).toEqual([1, 1]);
+		expect(await listed(eq('department.name', outerRef('name')))).toEqual([
+			1, 2, 3,
+		]);
+		// A joined row is named beside a path as beside a column.
+		expect(
+			await ids(
+				orm
+					.select('employees')
+					.columns(['id'])
+					.join('manager')
+					.where(eq('department.name', exprRef('manager.name'))),
+			),
+		).toEqual([2]);
+
+		expect(
+			await orm
+				.select('employees')
+				.columns(['name'])
+				.groupBy(['department_id', 'name'])
+				.having(named)
+				.all(),
+		).toEqual([{ name: 'ada' }]);
+		// The department has the number of its employees: the count is the group's.
+		expect(
+			await orm
+				.select('employees')
+				.columns(['department_id'])
+				.groupBy(['department_id'])
+				.count('id', 'total')
+				.having(eq('department.id', exprRef('total')))
+				.all(),
+		).toMatchObject([{ department_id: 2 }]);
+
+		// Writes change the same rows, the guard of an upsert included.
+		const names = async () =>
+			(
+				await client.query('SELECT id, name FROM employees ORDER BY id')
+			).rows.map((row) => `${row.id} ${row.name}`);
+		// A filter() on a column of the group keeps the count there: one ada in each.
+		expect(
+			await orm
+				.select('employees')
+				.columns([
+					'department_id',
+					count().filter(eq('name', 'ada')).as('total'),
+				])
+				.groupBy(['department_id'])
+				.having(eq('department.id', exprRef('total')))
+				.all(),
+		).toMatchObject([{ department_id: 1 }]);
+		await client.query('SAVEPOINT seeded');
+		// PostgreSQL takes a count(*) for one of the EXISTS.
+		await expect(
+			orm
+				.select('employees')
+				.columns(['department_id'])
+				.groupBy(['department_id'])
+				.count('*', 'total')
+				.having(eq('department.id', exprRef('total')))
+				.all(),
+		).rejects.toThrow('aggregate functions are not allowed in WHERE');
+		await client.query('ROLLBACK TO seeded');
+		for (const form of forms) {
+			await orm.update('employees').set({ name: 'hit' }).where(form).execute();
+			expect(await names()).toEqual([
+				'1 hit',
+				'2 bob',
+				'3 south',
+				'4 bob',
+				'5 ada',
+			]);
+			await client.query('ROLLBACK TO seeded');
+			await orm
+				.upsert('employees')
+				.values([
+					{ id: 1, name: 'new', department_id: 1 },
+					{ id: 2, name: 'new', department_id: 1 },
+				])
+				.onConflict(['id'])
+				.doUpdate({ name: 'hit' }, form)
+				.execute();
+			expect(await names()).toEqual([
+				'1 hit',
+				'2 bob',
+				'3 south',
+				'4 bob',
+				'5 ada',
+			]);
+			await client.query('ROLLBACK TO seeded');
+		}
+		for (const right of [ref('name'), exprRef('name')]) {
+			await orm.delete('badges').where(eq('owner.name', right)).execute();
+			expect(await found('badges', isNotNull('id'))).toEqual([10, 12, 14]);
+			await client.query('ROLLBACK TO seeded');
+		}
+	} finally {
+		await client.query('ROLLBACK').catch(() => undefined);
+		client.release(true);
+	}
 });
