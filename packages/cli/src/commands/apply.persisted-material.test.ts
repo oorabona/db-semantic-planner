@@ -604,6 +604,7 @@ describe('creations a replay skipped without comparing them (#1998)', () => {
 				'state: recorded-plan',
 				'withheld authority: destructive declaration authority',
 				'resolving command: dbsp apply --accept <id>',
+				'detail: refused',
 				'step generator:0: not compared with the creation recorded at its address (recorded by another dbsp release); its identity and catalogue checks passed',
 			].join('\n'),
 		);
