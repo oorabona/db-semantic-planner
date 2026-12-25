@@ -73,7 +73,17 @@ one and none has its name.
 
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
-temporal one, which it leaves out with a warning.
+temporal one, which it leaves out with a warning. It also writes the exact type of the
+columns, the CHECK constraints, the enums and the sequences that no column owns. A
+warning names each of them that
+[the schema does not declare](/guide/schema#names-in-an-introspected-schema).
+Read the warnings before `apply`: some say that a comparison with the file proposes to
+remove an object that is left out.
+
+You can create the tables in another PostgreSQL schema from this file, with their enums and
+sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a
+function of it. The file lists them in `boundTo`, and the commands refuse another schema until
+[you have handled each one](/guide/schema#names-in-an-introspected-schema).
 
 `introspect` reads columns and keys from the PostgreSQL catalogue, so a role with privileges on
 some columns of a table gets every column of it, its whole primary key and its foreign keys. It
@@ -203,6 +213,18 @@ In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant,
 `2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
+
+The reports write a number inside a JSON value or a `numeric[]` with the digits that PostgreSQL sent,
+also when JavaScript cannot hold it, unless the value is nested thousands of levels deep.
+In `db.value.equals` and the `rows` of `--format json`, such a number can be rounded, or `null` in
+`rows` when it is too large. The rest of such a value can change in a report: `NaN`
+can be `null`, a key written twice can have one value, and an array can lose its bounds. Cast the
+column to text to get exactly what PostgreSQL holds.
+
+When columns of a result have the same name, the CSV and table reports write each of them, in the
+order of the query, if the result has rows. The JSON report and the assertions `db.value.equals` and
+`db.output` read a value by its name, and get the last one. Give each column its own name with `AS`
+to read them all.
 
 ## `.dump` and `.load` do not copy a table
 

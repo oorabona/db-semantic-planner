@@ -35,36 +35,52 @@ export interface DbConnection {
 	readonly inTransaction: boolean;
 }
 
+/**
+ * The values of every column, by position. `rows` cannot hold them all when
+ * columns have the same name.
+ */
+export interface RepeatedColumns {
+	rows: unknown[][];
+	texts: (string | null)[][];
+}
+
 export interface ExecutionResult {
+	/** The rows by column name. A repeated name holds the last of its columns. */
 	rows: Record<string, unknown>[];
 	/** The text that PostgreSQL sent for each value of `rows`. */
 	texts?: Record<string, string | null>[];
+	/** Present when columns have the same name. */
+	repeated?: RepeatedColumns;
 	columns: string[];
+	/** The PostgreSQL type (OID) of each of `columns`. */
+	types?: number[];
 	rowCount: number;
 	executionTimeMs: number;
 	error?: string;
 }
 
 /** Read the rows as the driver does, from the text of their values. */
-function parseRows(
-	texts: Record<string, string | null>[],
+function readRows(
+	texts: (string | null)[][],
 	fields: readonly pg.FieldDef[],
-): Record<string, unknown>[] {
-	// Like the driver, keep the last of the columns that have the same name.
-	const parsers = new Map(
-		fields.map(({ name, dataTypeID }) => [
-			name,
-			pg.types.getTypeParser(dataTypeID),
-		]),
+): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated'> {
+	const parsers = fields.map(({ dataTypeID }) =>
+		pg.types.getTypeParser(dataTypeID),
 	);
-	return texts.map((row) =>
-		Object.fromEntries(
-			Object.entries(row).map(([name, text]) => [
-				name,
-				text === null ? null : (parsers.get(name)?.(text) ?? null),
-			]),
-		),
+	const rows = texts.map((row) =>
+		row.map((text, i) => (text === null ? null : parsers[i]?.(text))),
 	);
+	// Like the driver, put the last value of a name where the name comes first.
+	const named = [...new Map(fields.map(({ name }, i) => [name, i]))];
+	const byName = <V>(values: V[][]): Record<string, V>[] =>
+		values.map((row) =>
+			Object.fromEntries(named.map(([name, i]) => [name, row[i] as V])),
+		);
+	return {
+		rows: byName(rows),
+		texts: byName(texts),
+		...(named.length < fields.length && { repeated: { rows, texts } }),
+	};
 }
 
 /**
@@ -145,18 +161,19 @@ export async function createDbConnection(
 				target.query({
 					text: query,
 					values: [...params],
+					rowMode: 'array',
 					types: { getTypeParser: () => String },
 				}),
 			);
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
 
-			const texts = (poolResult.rows ?? []) as Record<string, string | null>[];
-			const rows = parseRows(texts, poolResult.fields ?? []);
+			const result = readRows(poolResult.rows ?? [], poolResult.fields ?? []);
 			const columns = poolResult.fields?.map((f) => f.name) ?? [];
-			const rowCount = poolResult.rowCount ?? rows?.length ?? 0;
+			const types = poolResult.fields?.map((f) => f.dataTypeID) ?? [];
+			const rowCount = poolResult.rowCount ?? result.rows.length;
 
-			return { rows, texts, columns, rowCount, executionTimeMs };
+			return { ...result, columns, types, rowCount, executionTimeMs };
 		} catch (error) {
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);

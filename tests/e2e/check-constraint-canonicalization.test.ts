@@ -2071,8 +2071,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 						together: [one, two, twelve],
 					}).toEqual(
 						rows.length === 0
-							? { alone: [46, 94, 304], together: [51, 76, 116] }
-							: { alone: [48, 101, 331], together: [53, 78, 118] },
+							? { alone: [48, 96, 306], together: [53, 78, 118] }
+							: { alone: [50, 103, 333], together: [55, 80, 120] },
 					);
 					expect(two).toBeLessThan(twoAlone);
 					expect(twelve).toBeLessThan(twelveAlone);
