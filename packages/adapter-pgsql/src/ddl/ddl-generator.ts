@@ -68,7 +68,7 @@ import {
 	collectModelScopeEvidence,
 	MODEL_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
-import { mapColumnType } from './type-mapping.js';
+import { impliesNotNull, mapColumnType } from './type-mapping.js';
 import { uniqueConstraintIndexSpec } from './unique-constraint.js';
 
 // ============================================================================
@@ -500,8 +500,8 @@ export function generateColumnDef(
 	const type = mapColumnType(col, targetSchema);
 	parts.push(type);
 
-	// NOT NULL constraint (SERIAL/BIGSERIAL imply NOT NULL)
-	if (!col.nullable && type !== 'SERIAL' && type !== 'BIGSERIAL') {
+	// NOT NULL constraint (SMALLSERIAL/SERIAL/BIGSERIAL imply NOT NULL)
+	if (!col.nullable && !impliesNotNull(type)) {
 		parts.push('NOT NULL');
 	}
 
