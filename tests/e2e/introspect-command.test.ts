@@ -3348,22 +3348,22 @@ void dbSchema.tables.parents.child;
 			]);
 		});
 
-		it('leaves out a foreign key with a column that the role cannot read', async () => {
+		it('keeps a foreign key with a column that the role cannot select, and names the column', async () => {
 			const { source } = await database(`
 				CREATE TABLE $S.areas (region integer, area integer, name text, PRIMARY KEY (region, area));
 				CREATE TABLE $S.sites (id integer PRIMARY KEY, region integer, area integer, name text,
 					CONSTRAINT site_area FOREIGN KEY (region, area) REFERENCES $S.areas);
 				CREATE TABLE $S.visits (id integer PRIMARY KEY, region integer, area integer,
-					CONSTRAINT pk_visits FOREIGN KEY (region, area) REFERENCES $S.areas);
+					CONSTRAINT visit_area FOREIGN KEY (region, area) REFERENCES $S.areas);
 				INSERT INTO $S.sites VALUES (1, NULL, NULL, 'North');`);
 			const url = await readerOf(source, [
 				'(region, name) ON areas',
 				'(id, region, name) ON sites',
 				'(id, region, area) ON visits',
 			]);
-			const left = [
-				'Foreign key "site_area" on table "sites" is left out of the schema: column "area" of table "sites" was not read. The role of the connection needs a privilege on it.',
-				'Foreign key "pk_visits" on table "visits" is left out of the schema: column "area" of table "areas" was not read. The role of the connection needs a privilege on it.',
+			const unselectable = [
+				'Table "areas" has columns this role cannot select: "area"',
+				'Table "sites" has columns this role cannot select: "area"',
 			];
 			const reader = new Pool({ connectionString: url });
 			try {
@@ -3371,10 +3371,36 @@ void dbSchema.tables.parents.child;
 				const { model, warnings } = await getSchemaFromDb(adapter, {
 					schema: source,
 				});
-				expect(warnings).toEqual(expect.arrayContaining(left));
-				expect(relations(model)).toEqual([]);
-				for (const table of ['sites', 'visits'])
-					expect(model.getTable(table)?.foreignKeys).toEqual([]);
+				expect(warnings).toEqual(unselectable);
+				expect(relations(model)).toEqual([
+					'areas.region_sites',
+					'areas.region_visits',
+					'sites.region_ref',
+					'visits.region_ref',
+				]);
+				expect(
+					['sites', 'visits'].map((table) =>
+						model
+							.getTable(table)
+							?.foreignKeys.map(({ columns, references }) => ({
+								columns,
+								references,
+							})),
+					),
+				).toEqual([
+					[
+						{
+							columns: ['region', 'area'],
+							references: { table: 'areas', columns: ['region', 'area'] },
+						},
+					],
+					[
+						{
+							columns: ['region', 'area'],
+							references: { table: 'areas', columns: ['region', 'area'] },
+						},
+					],
+				]);
 				expect(
 					await createOrm({ model, adapter })
 						.withSchema(source)
@@ -3386,11 +3412,17 @@ void dbSchema.tables.parents.child;
 				await reader.end();
 			}
 			const exported = await introspectInto(source, [], url);
-			for (const text of left) expect(exported.result.stdout).toContain(text);
-			expect(relations((await loadSchema(exported.output)).model)).toEqual([]);
+			for (const text of unselectable)
+				expect(exported.result.stdout).toContain(text);
+			expect(relations((await loadSchema(exported.output)).model)).toEqual([
+				'areas.region_sites',
+				'areas.region_visits',
+				'sites.region_ref',
+				'visits.region_ref',
+			]);
 		});
 
-		it('takes no other column for one that the role cannot read', async () => {
+		it('keeps a foreign key on its own column when the role cannot select it', async () => {
 			const { source } = await database(
 				`
 				CREATE TABLE $S.areas (id integer PRIMARY KEY);
@@ -3402,16 +3434,29 @@ void dbSchema.tables.parents.child;
 				'(id) ON areas',
 				'(id, "areaId") ON sites',
 			]);
-			const left =
-				'Foreign key "site_area" on table "sites" is left out of the schema: column "area_id" of table "sites" was not read. The role of the connection needs a privilege on it.';
+			const unselectable =
+				'Table "sites" has columns this role cannot select: "area_id"';
 			const reader = new Pool({ connectionString: url });
 			try {
 				const { model, warnings } = await getSchemaFromDb(
 					createPgAdapter(reader, { schemaName: source }),
 					{ schema: source },
 				);
-				expect(warnings).toContain(left);
-				expect(relations(model)).toEqual([]);
+				expect(warnings).toEqual([unselectable]);
+				expect(relations(model)).toEqual(['areas.area_sites', 'sites.area']);
+				expect(
+					model
+						.getTable('sites')
+						?.foreignKeys.map(({ columns, references }) => ({
+							columns,
+							references,
+						})),
+				).toEqual([
+					{
+						columns: ['area_id'],
+						references: { table: 'areas', columns: ['id'] },
+					},
+				]);
 			} finally {
 				await reader.end();
 			}
@@ -3420,8 +3465,11 @@ void dbSchema.tables.parents.child;
 				['--db-casing', 'preserve'],
 				url,
 			);
-			expect(exported.result.stdout).toContain(left);
-			expect(relations((await loadSchema(exported.output)).model)).toEqual([]);
+			expect(exported.result.stdout).toContain(unselectable);
+			expect(relations((await loadSchema(exported.output)).model)).toEqual([
+				'areas.area_sites',
+				'sites.area',
+			]);
 		});
 
 		it('names a table and a sequence that the casing does not give back', async () => {

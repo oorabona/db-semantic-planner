@@ -153,6 +153,8 @@ interface RawColumn {
 	unqualified_sequence_name_matches: boolean | null;
 	/** Whether the introspecting role may select the column. */
 	selectable: boolean;
+	/** Whether information_schema.columns shows the column to the role. */
+	visible: boolean;
 }
 
 type RawRelationColumn = RawColumn | { table_name: string; column_name: null };
@@ -184,6 +186,8 @@ interface RawPrimaryKey {
 	constraint_name: string;
 	table_name: string;
 	column_name: string;
+	/** Whether information_schema.key_column_usage shows the member to the role. */
+	visible: boolean;
 }
 
 interface RawForeignKey {
@@ -665,7 +669,7 @@ async function queryAllCatalogs(
 			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
 			        owned_sequence.regenerable_name AS regenerable_sequence_name,
 			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches,
-			        columns.selectable
+			        columns.selectable, columns.visible
 			 FROM pg_catalog.pg_class table_relation
 			 JOIN pg_catalog.pg_namespace table_namespace
 			   ON table_namespace.oid = table_relation.relnamespace
@@ -695,7 +699,10 @@ async function queryAllCatalogs(
 			            CASE WHEN a.attidentity IN ('a', 'd') THEN 'YES' ELSE 'NO' END AS is_identity,
 			            CASE a.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' END
 			              AS identity_generation,
-			            pg_catalog.has_column_privilege(table_relation.oid, a.attnum, 'SELECT') AS selectable
+			            pg_catalog.has_column_privilege(table_relation.oid, a.attnum, 'SELECT') AS selectable,
+			            pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
+			              OR pg_catalog.has_column_privilege(table_relation.oid, a.attnum,
+			                'SELECT, INSERT, UPDATE, REFERENCES') AS visible
 			          FROM pg_catalog.pg_attribute a
 			          JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 			          JOIN pg_catalog.pg_namespace nt ON nt.oid = t.typnamespace
@@ -776,7 +783,13 @@ async function queryAllCatalogs(
 			// hides a key, or some of its columns, from a role with partial privileges.
 			pool.query<RawPrimaryKey>(
 				`SELECT relation.relname AS table_name, attribute.attname AS column_name,
-			        pk.conname AS constraint_name
+			        pk.conname AS constraint_name,
+			        pg_catalog.pg_has_role(relation.relowner, 'USAGE')
+			          OR ((pg_catalog.has_table_privilege(relation.oid,
+			                'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+			              OR pg_catalog.has_any_column_privilege(relation.oid, 'INSERT, UPDATE, REFERENCES'))
+			            AND pg_catalog.has_column_privilege(relation.oid, member.attnum,
+			              'SELECT, INSERT, UPDATE, REFERENCES')) AS visible
 			 FROM pg_catalog.pg_constraint pk
 			 JOIN pg_catalog.pg_class relation ON relation.oid = pk.conrelid
 			 JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
@@ -2321,10 +2334,79 @@ async function readIntrospectionCatalog(
 	schema: string,
 	options?: IntrospectionOptions,
 ): Promise<IntrospectedModelIR> {
-	const warnings: string[] = [];
-
 	const raw = await queryAllCatalogs(pool, schema);
 	const logicalIdentities = await queryLogicalIdentityCatalog(pool, schema);
+	const catalogNames = options?.catalogNames
+		? await queryCatalogNames(pool, schema)
+		: undefined;
+	const model = buildIntrospectedModel(
+		raw,
+		logicalIdentities,
+		schema,
+		options,
+		catalogNames,
+		true,
+	);
+	const visible = informationSchemaRows(raw);
+	return visible === undefined
+		? model
+		: Object.assign(model, {
+				[pgInformationSchemaModel]: buildIntrospectedModel(
+					visible,
+					logicalIdentities,
+					schema,
+					options,
+					catalogNames,
+					false,
+				),
+			});
+}
+
+/**
+ * The model of what information_schema shows the role: only the columns it holds a
+ * privilege on, and the key members key_column_usage gives. Built from the same read,
+ * and only when it differs from the model.
+ */
+export const pgInformationSchemaModel = Symbol(
+	'PostgreSQL information_schema model',
+);
+
+/** The model information_schema shows the role, or the model itself when it shows every column. */
+export function informationSchemaModelOf(
+	model: IntrospectedModelIR,
+): IntrospectedModelIR {
+	return (
+		(model as { [pgInformationSchemaModel]?: IntrospectedModelIR })[
+			pgInformationSchemaModel
+		] ?? model
+	);
+}
+
+/** The rows information_schema shows the role, or undefined when they are all of them. */
+function informationSchemaRows(
+	raw: CatalogResults,
+): CatalogResults | undefined {
+	if (
+		raw.columns.every((row) => row.visible) &&
+		raw.pks.every((row) => row.visible)
+	)
+		return undefined;
+	return {
+		...raw,
+		columns: raw.columns.filter((row) => row.visible),
+		pks: raw.pks.filter((row) => row.visible),
+	};
+}
+
+function buildIntrospectedModel(
+	raw: CatalogResults,
+	logicalIdentities: Awaited<ReturnType<typeof queryLogicalIdentityCatalog>>,
+	schema: string,
+	options: IntrospectionOptions | undefined,
+	catalogNames: Awaited<ReturnType<typeof queryCatalogNames>> | undefined,
+	warnUnselectable: boolean,
+): IntrospectedModelIR {
+	const warnings: string[] = [];
 
 	const tablePartitions = buildPartitionMap(raw.partitions);
 	const tableCatalogs = buildTableCatalogMap(
@@ -2398,7 +2480,7 @@ async function readIntrospectionCatalog(
 				? [`"${escapeDiagnosticText(column.column_name)}"`]
 				: [],
 		);
-		if (unselectable.length > 0)
+		if (warnUnselectable && unselectable.length > 0)
 			warnings.push(
 				`Table "${escapeDiagnosticText(tableName)}" has columns this role cannot select: ${unselectable.join(', ')}`,
 			);
@@ -2483,9 +2565,7 @@ async function readIntrospectionCatalog(
 	return Object.assign(model, {
 		uniqueConstraints: observedPgUniqueConstraintsByTable(model),
 		relationWarnings,
-		...(options?.catalogNames && {
-			catalogNames: await queryCatalogNames(pool, schema),
-		}),
+		...(catalogNames && { catalogNames }),
 	}) as IntrospectedModelIR;
 }
 

@@ -75,6 +75,13 @@ one and none has its name.
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
 temporal one, which it leaves out with a warning.
 
+`introspect` reads columns and keys from the PostgreSQL catalogue, so a role with privileges on
+some columns of a table gets every column of it, its whole primary key and its foreign keys. It
+warns for each table with columns that the role cannot select, and names them. A table stays out
+when the role neither owns it nor holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it or on
+one of its columns. When the server refuses a catalogue, `introspect` stops
+with PostgreSQL's message, which names it (`permission denied for table pg_attribute`).
+
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and
 the target schema. The resulting physical names are used for declarations and
