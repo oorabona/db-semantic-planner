@@ -9,6 +9,7 @@
 
 import {
 	assertDeclaredEnumMapIdentity,
+	comparablePolicy,
 	readForeignKeyName,
 	recordForeignKeyName,
 	validateSchemaIndexOptions,
@@ -4184,16 +4185,6 @@ function compareSequences(
 // RLS Policy Comparison
 // ============================================================================
 
-/**
- * The roles of a policy as one text. Their order has no meaning, and PostgreSQL
- * keeps no other role beside PUBLIC.
- */
-function policyRoles({ roles = [] }: PolicyIR): string {
-	return JSON.stringify(
-		roles.includes('public') ? [] : [...new Set(roles)].sort(),
-	);
-}
-
 function comparePolicies(
 	schema: TableIR,
 	db: TableIR,
@@ -4249,7 +4240,10 @@ function comparePolicies(
 			// Policy exists in both — compare all fields; if changed → drop + recreate
 			const dbPolicy = dbMap.get(name)!;
 			// A schema without roles says nothing about them.
-			if (!policy.roles?.length && policyRoles(dbPolicy) !== '[]') {
+			if (
+				!policy.roles?.length &&
+				comparablePolicy(dbPolicy).roles.length > 0
+			) {
 				const roles = `[${dbPolicy.roles!.map((role) => JSON.stringify(role)).join(', ')}]`;
 				changes.push({
 					kind: 'policy_roles_undeclared',
@@ -4260,12 +4254,14 @@ function comparePolicies(
 				});
 				continue;
 			}
+			const declared = comparablePolicy(policy);
+			const live = comparablePolicy(dbPolicy);
 			const changed =
-				(policy.command ?? 'ALL') !== (dbPolicy.command ?? 'ALL') ||
-				policy.using !== dbPolicy.using ||
-				policy.withCheck !== dbPolicy.withCheck ||
-				(policy.permissive ?? true) !== (dbPolicy.permissive ?? true) ||
-				policyRoles(policy) !== policyRoles(dbPolicy);
+				declared.command !== live.command ||
+				declared.using !== live.using ||
+				declared.withCheck !== live.withCheck ||
+				declared.permissive !== live.permissive ||
+				JSON.stringify(declared.roles) !== JSON.stringify(live.roles);
 			if (changed) {
 				changes.push({
 					kind: 'drop_policy',

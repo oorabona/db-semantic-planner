@@ -34,6 +34,7 @@ import {
 	indexDelta,
 	normalizedIndex,
 } from './index-delta.js';
+import { comparablePolicy } from './policy-comparison.js';
 import type { PackRegistry } from './registry.js';
 import { stableJson } from './stable-json.js';
 
@@ -516,7 +517,9 @@ function tableForComparison(
 		comment: table.comment,
 		partition: table.partition,
 		rlsEnabled: table.rlsEnabled,
-		policies: table.policies,
+		policies: table.policies
+			?.map(comparablePolicy)
+			.sort((left, right) => left.name.localeCompare(right.name)),
 	};
 }
 

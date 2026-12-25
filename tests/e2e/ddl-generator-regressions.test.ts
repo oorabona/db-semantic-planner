@@ -33,6 +33,7 @@ import type {
 	EnumIR,
 	ForeignKeyIR,
 	ModelIR,
+	PolicyIR,
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
@@ -263,6 +264,76 @@ describe('#484 generated DROP guards', () => {
 				`ALTER TABLE ${namespace}."employees" ALTER COLUMN "id" DROP DEFAULT;`,
 			]);
 		});
+
+		it('plans no change for policies that do the same (#2150)', async () => {
+			const { databaseUrl, directory, pool, schema } =
+				await cliFixtures.prepared('');
+			await pool.query(`
+				CREATE TABLE ${schema}.employees (id integer PRIMARY KEY);
+				ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY a ON ${schema}.employees FOR SELECT USING (id > 1);
+				CREATE POLICY p ON ${schema}.employees TO ${reader}, ${writer} USING (id > 0)`);
+			const plan = async (policies: readonly PolicyIR[]) => {
+				const file = join(directory, 'policies.ts');
+				await writeFile(
+					file,
+					`import { schema } from '@dbsp/core';
+const db = schema({ employees: { id: { type: 'integer', dbType: 'int4', primaryKey: true } } });
+const { tables } = db.model;
+tables.set('employees', { ...tables.get('employees'), rlsEnabled: true, policies: ${JSON.stringify(policies)} });
+export default db;
+`,
+				);
+				const { stdout } = executeCli(directory, [
+					'plan',
+					file,
+					'--db',
+					databaseUrl,
+					'--schema',
+					schema,
+					'--dry-run',
+					'--format',
+					'json',
+				]);
+				return JSON.parse(stdout).compareKind;
+			};
+			const a: PolicyIR = { name: 'a', command: 'SELECT', using: '(id > 1)' };
+			const p: PolicyIR = {
+				name: 'p',
+				roles: [reader, writer],
+				using: '(id > 0)',
+			};
+			const outcomes: Record<string, unknown> = {};
+			for (const [label, policies] of Object.entries({
+				'as in the database': [a, { ...p, command: 'ALL' as const }],
+				'roles in the other order': [a, { ...p, roles: [writer, reader] }],
+				'a role twice': [a, { ...p, roles: [reader, writer, reader] }],
+				'policies in the other order': [p, a],
+				'permissive written': [{ ...a, permissive: true }, p],
+				'public written': [{ ...a, roles: ['public'] }, p],
+				'a role removed': [a, { ...p, roles: [reader] }],
+				'a role added': [{ ...a, roles: [reader] }, p],
+				'roles not declared': [a, { name: 'p', using: '(id > 0)' }],
+				'opened to all': [a, { ...p, roles: ['public'] }],
+				restrictive: [{ ...a, permissive: false }, p],
+				'another predicate': [{ ...a, using: '(id > 2)' }, p],
+			}))
+				outcomes[label] = await plan(policies);
+			expect(outcomes).toEqual({
+				'as in the database': 'no-drift',
+				'roles in the other order': 'no-drift',
+				'a role twice': 'no-drift',
+				'policies in the other order': 'no-drift',
+				'permissive written': 'no-drift',
+				'public written': 'no-drift',
+				'a role removed': 'unsupported',
+				'a role added': 'unsupported',
+				'roles not declared': 'unsupported',
+				'opened to all': 'unsupported',
+				restrictive: 'unsupported',
+				'another predicate': 'unsupported',
+			});
+		}, 120_000);
 
 		it('leaves the policy as it is in verify, apply and migratePg', async () => {
 			const { databaseUrl, directory, pool, schema, schemaFile } =
