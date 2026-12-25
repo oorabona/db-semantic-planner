@@ -934,7 +934,14 @@ export function formatApplyHuman(result: ApplyHumanResult): string {
 	const line = `${escapeDiagnosticText(result.outcome)}: ${escapeDiagnosticText(result.runId)}`;
 	if (result.refusal) {
 		if ('address' in result.refusal)
-			return formatPreAppendRefusalHuman(line, result.refusal);
+			return [
+				formatPreAppendRefusalHuman(line, result.refusal),
+				...('result' in result &&
+				result.outcome === 'destructive-authority-refused' &&
+				'detail' in result.result
+					? [`detail: ${escapeDiagnosticText(String(result.result.detail))}`]
+					: []),
+			].join('\n');
 		return [
 			line,
 			`refusal: ${escapeDiagnosticText(result.refusal.cause)}`,
@@ -1484,9 +1491,16 @@ async function runApplyInternal(
 						? defaultRefusal
 						: {
 								...defaultRefusal,
+								...(execution.outcome === 'destructive-authority-refused' &&
+								execution.refusal?.address !== undefined
+									? { address: execution.refusal.address }
+									: {}),
 								refusal: {
 									...defaultRefusal.refusal,
 									withheldAuthority,
+									...(withheldAuthority === 'destructive ownership authority'
+										? { state: 'unknown' as const }
+										: {}),
 								},
 							};
 				result = generatorApplyCommandResult(

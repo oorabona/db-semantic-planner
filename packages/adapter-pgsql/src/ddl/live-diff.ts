@@ -1721,6 +1721,7 @@ function hasEmittedPredicateBearingCreateIndex(
 				change.kind !== 'alter_foreign_key' &&
 				change.kind !== 'add_foreign_key' &&
 				!needsDataMigration(change) &&
+				change.kind !== 'policy_roles_undeclared' &&
 				change.meta?.protectedIndexRemoval !== true &&
 				change.meta?.unsafePartitionIndexCreation !== true &&
 				change.meta?.lookupDependentColumnRemoval === undefined &&
