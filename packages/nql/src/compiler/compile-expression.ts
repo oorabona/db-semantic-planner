@@ -195,9 +195,7 @@ function compileComparison(
 				);
 			}
 			/* v8 ignore stop -- @preserve */
-			// Each path argument after the first is a JSON key: must be a string literal
-			// or a single identifier. String(resolveFilterValue(...)) would silently emit
-			// '[object Object]' for path expressions — use coerceToStringKey instead.
+			// Each argument after the first is a JSON key.
 			const keys = comp.left.args
 				.slice(1)
 				.map((a) => coerceToStringKey(a, `${fn}() path argument`, ctx));
@@ -240,8 +238,7 @@ function compileComparison(
 	}
 	/* v8 ignore stop -- @preserve */
 
-	// Handle LIKE specially: RHS must be a string literal or single-segment identifier path.
-	// Dotted paths and expression nodes are rejected by coerceToStringKey().
+	// A LIKE pattern is a text: a name or an expression is refused.
 	// String(resolveFilterValue(...)) would silently yield '[object Object]' for path refs.
 	if (comp.operator === 'like') {
 		const pattern = coerceToStringKey(comp.right, 'LIKE pattern', ctx);
@@ -619,9 +616,6 @@ function compileJson(
 				);
 			}
 			/* v8 ignore stop -- @preserve */
-			// Route through coerceToStringKey: handles single-segment path identifiers
-			// (e.g. json_exists(data, email) → key='email') and rejects dotted paths
-			// and non-string values that would silently yield '[object Object]'.
 			const key = coerceToStringKey(expr.args[1]!, `${fn}() key`, ctx);
 			return {
 				kind: 'jsonExists',
@@ -649,8 +643,6 @@ function compileJson(
 	/* v8 ignore stop -- @preserve */
 
 	if (jsonComp.operator === '?') {
-		// S-3: String(resolveFilterValue(...)) would silently yield '[object Object]'
-		// for path expressions — use coerceToStringKey to reject non-string RHS.
 		const key = coerceToStringKey(jsonComp.right, '? operator key', ctx);
 		return {
 			kind: 'jsonExists',

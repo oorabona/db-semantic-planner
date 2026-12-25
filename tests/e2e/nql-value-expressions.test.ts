@@ -1089,6 +1089,8 @@ describe('a column compared with or assigned from a column of its row (#1844)', 
 		['salary > "bonus"', 'employees.salary > employees.bonus', [], [1]],
 		['name = nickname', 'employees.name = employees.nickname', [], [1]],
 		["name = 'nickname'", 'employees.name = $1', ['nickname'], [4]],
+		["name like 'nickname'", 'employees.name LIKE $1', ['nickname'], [4]],
+		["data ? 'nick'", 'employees.data ? $1', ['nick'], [1, 2]],
 		[
 			'salary in (bonus, 7)',
 			'employees.salary = ANY ($1) OR employees.salary = employees.bonus',
@@ -1189,6 +1191,14 @@ employees | where id in (bonus) | select id | order by id`,
 		[
 			'employees | select id, lag(salary, 1, bonus) over (order by id) as x',
 			"NQL compilation failed: The column 'bonus' cannot be used as a value here: this position binds its value as data. Use a literal or a named parameter.",
+		],
+		[
+			'employees | where name like nickname | select id',
+			"NQL compilation failed: LIKE pattern must be a string literal, and a word without single quotes is a name. Write 'nickname'.",
+		],
+		[
+			'employees | where data ? nickname | select id',
+			"NQL compilation failed: ? operator key must be a string literal, and a word without single quotes is a name. Write 'nickname'.",
 		],
 		[
 			'employees | where salary > wage | select id',

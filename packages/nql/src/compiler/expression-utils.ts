@@ -33,7 +33,6 @@ import type {
 	NqlExpression,
 	NqlLimitCount,
 	NqlNamedParamExpr,
-	NqlPathExpression,
 	NqlRangeLiteral,
 	NqlUnaryExpression,
 } from '../parser/ast.js';
@@ -997,44 +996,17 @@ export function validateWhereField(ctx: CompilerContext, field: string): void {
 }
 
 /**
- * Coerce an NQL expression to a string key for use in JSON paths, LIKE patterns,
- * and similar positions that require a string literal.
+ * The text of a position that takes nothing else, such as a LIKE pattern or a
+ * JSON key: a text in single quotes, or a named parameter that holds one. A
+ * name is refused, since everywhere else it is a column.
  *
- * Dispatch rules:
- *   - string literal → use `.value` directly
- *   - named parameter → resolve through the shared param resolver and require a string value
- *   - single-segment path -> treat the identifier name as the key (prevents `String(brandedRef)` -> `'[object Object]'`)
- *   - multi-segment dotted path → throw SEM_INVALID_SYNTAX (ambiguous — caller cannot know which segment to use)
- *   - anything else → throw SEM_INVALID_SYNTAX
- *
- * @param expr - The NQL expression to coerce.
- * @param contextLabel - Human-readable label for the position (e.g. `"LIKE pattern"`, `"json_extract() path argument"`) used in error messages.
- * @param ctx - Compiler context used to resolve named params through the shared resolver.
+ * @param contextLabel - The position, as the error names it (`"LIKE pattern"`).
  */
 export function coerceToStringKey(
 	expr: NqlExpression,
 	contextLabel: string,
 	ctx: CompilerContext,
 ): string | ParamIntent {
-	if (expr.type === 'path') {
-		const segments = (expr as NqlPathExpression).segments;
-		if (segments.length > 1) {
-			throw new NqlSemanticException(
-				NqlErrorCodes.SEM_INVALID_SYNTAX,
-				`${contextLabel} must be a string literal or a single identifier, not a dotted path`,
-			);
-		}
-		// Single-segment path: treat the identifier as the string key value.
-		const key = expressionToField(expr);
-		/* v8 ignore next — defensive: single-segment path always resolves to non-null */
-		if (!key) {
-			throw new NqlSemanticException(
-				NqlErrorCodes.SEM_INVALID_SYNTAX,
-				`${contextLabel} must be a string literal or a single identifier`,
-			);
-		}
-		return key;
-	}
 	if (expr.type === 'string') {
 		return (expr as { type: 'string'; value: string }).value;
 	}
@@ -1051,6 +1023,10 @@ export function coerceToStringKey(
 	}
 	throw new NqlSemanticException(
 		NqlErrorCodes.SEM_INVALID_SYNTAX,
-		`${contextLabel} must be a string literal`,
+		`${contextLabel} must be a string literal${
+			expr.type === 'path'
+				? `, and a word without single quotes is a name. Write '${expr.segments.join('.')}'.`
+				: ''
+		}`,
 	);
 }

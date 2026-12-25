@@ -264,6 +264,8 @@ A word without quotes, or in double quotes, is a name. A text is in single quote
 
 A list reads a named query only when it holds nothing else and stands in the `where` itself, not in `some(…)` or in a `case`. Everywhere else, write `id in (vip | select id)`.
 
+Some positions take only a text: the pattern of `like`, the key of `?` and `json_exists()`, and the keys of `json_extract()`, `json_extract_text()`, `json_path()` and `json_path_text()`. A name is refused there: write `data ? 'email'`, not `data ? email`.
+
 `insert` and `upsert` refuse a column as a value: the new row has none to read. A bound of `between`, the value of `@>`, `<@`, `json_contains()` and `json_contained_by()`, and the default of `lag()` and `lead()` are sent as data, so a column is refused there too. Write `salary >= bonus and salary <= 9` instead of `salary between bonus and 9`.
 
 ## Filtering (WHERE)

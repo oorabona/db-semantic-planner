@@ -1120,9 +1120,6 @@ function compileJsonFunction(
 
 	if (fn === 'json_extract' || fn === 'json_extract_text') {
 		// json_extract(col, 'key') → JsonExtractIntent
-		// M-1: String(expressionToValue(a)) → '[object Object]' for path expressions.
-		// coerceToStringKey prevents silent coercion: single-segment identifiers are
-		// treated as string keys; dotted paths and non-string args throw SEM_INVALID_SYNTAX.
 		const keys = args
 			.slice(1)
 			.map((a) => coerceToStringKey(a, `${fn}() path argument`, ctx));

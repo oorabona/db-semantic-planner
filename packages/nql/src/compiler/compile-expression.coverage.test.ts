@@ -833,19 +833,7 @@ describe('compile-expression: none() relation filter', () => {
 // P0-2: json_exists with identifier key (not string literal)
 // ===========================================================================
 
-describe('compile-expression: json_exists identifier key (P0-2)', () => {
-	it('json_exists with identifier key extracts field name as string', () => {
-		// Previously: resolveFilterValue returned an NqlPathExpression object
-		// which coerced to '[object Object]' via String(key).
-		// Fix: detect path expression and use expressionToField to extract name.
-		const where = getWhere(
-			compileNql('users | where json_exists(data, email)'),
-		) as WhereJsonExistsIntent;
-
-		expect(where.kind).toBe('jsonExists');
-		expect(where.key).toBe('email');
-	});
-
+describe('compile-expression: json_exists key', () => {
 	it('json_exists with string literal key still works', () => {
 		const where = getWhere(
 			compileNql("users | where json_exists(data, 'email')"),
@@ -853,17 +841,6 @@ describe('compile-expression: json_exists identifier key (P0-2)', () => {
 
 		expect(where.kind).toBe('jsonExists');
 		expect(where.key).toBe('email');
-	});
-
-	it('throws when json_exists key is a dotted path (multi-segment identifier)', () => {
-		// json_exists(data, profile.email) would silently produce key='profile.email'
-		// (a single dotted JSON key), which is semantically wrong.
-		// The compiler must reject dotted paths and require a string literal or single identifier.
-		expect(() =>
-			compileNql('users | where json_exists(data, profile.email)'),
-		).toThrow(
-			/key must be a string literal or a single identifier, not a dotted path/,
-		);
 	});
 });
 
@@ -885,23 +862,8 @@ describe('compile-expression: caseExpr in WHERE (P1-4)', () => {
 });
 
 // ===========================================================================
-// Observable Success: String-coercion class (S-1, S-2, S-3)
-// and error code preservation (M-4).
-//
-// The original bug: String(resolveFilterValue(...)) emitted '[object Object]'
-// when the RHS was a path expression (resolveFilterValue returns a branded ref)
-// for bare fields, or FieldRef for alias-context paths — both non-string).
-//
-// The fix: coerceToStringKey() dispatches on expression type:
-//   - string literal → use value directly
-//   - single-segment path → use the field name as the string key
-//   - multi-segment dotted path → throw SEM_INVALID_SYNTAX (ambiguous)
-//   - anything else → throw SEM_INVALID_SYNTAX
-//
-// Tests verify:
-//   - Single-segment bare paths are treated as string keys (no '[object Object]')
-//   - Dotted paths (multi-segment) throw SEM_INVALID_SYNTAX
-//   - M-4: compile() catch-all preserves the typed error code
+// A position that takes a text: a word without single quotes is a name, so it
+// is refused.
 // ===========================================================================
 
 /**
@@ -913,27 +875,30 @@ function compileRaw(input: string) {
 	return compile(input, null);
 }
 
-describe('compile-expression: S-1 — LIKE pattern coercion (no [object Object])', () => {
-	it('LIKE with bare identifier treats it as pattern string (not [object Object])', () => {
-		// Before fix: String(resolveFilterValue(...)) → '[object Object]' in pattern.
-		// After fix: coerceToStringKey returns the field name as the pattern string.
-		const result = getWhere(
-			compileNql('users | where name like otherName'),
-		) as import('@dbsp/types').WhereLikeIntent;
-		expect(result.kind).toBe('like');
-		expect(result.field).toBe('name');
-		// Must be 'otherName', never '[object Object]'
-		expect(result.pattern).toBe('otherName');
-		expect(result.pattern).not.toBe('[object Object]');
-	});
-
-	it('LIKE with dotted path throws SEM_INVALID_SYNTAX', () => {
-		// Multi-segment paths are ambiguous as LIKE patterns — reject them.
-		const result = compileRaw('users | where name like a.b');
+describe('compile-expression: a text in single quotes', () => {
+	it.each([
+		['name like otherName', 'LIKE pattern', 'otherName'],
+		['name like "%ann%"', 'LIKE pattern', '%ann%'],
+		['name like a.b', 'LIKE pattern', 'a.b'],
+		['data ? otherKey', '? operator key', 'otherKey'],
+		['data ? a.b', '? operator key', 'a.b'],
+		['json_exists(data, email)', 'json_exists() key', 'email'],
+		[
+			"json_extract(data, someKey) = 'x'",
+			'json_extract() path argument',
+			'someKey',
+		],
+		[
+			"json_extract_text(data, 'a', b.c) = 'x'",
+			'json_extract_text() path argument',
+			'b.c',
+		],
+	])('refuses a name in %s', (where, position, name) => {
+		const result = compileRaw(`users | where ${where}`);
 		expect(result.success).toBe(false);
 		expect(result.errors[0]?.code).toBe(NqlErrorCodes.SEM_INVALID_SYNTAX);
-		expect(result.errors[0]?.message).toMatch(
-			/LIKE pattern must be a string literal/,
+		expect(result.errors[0]?.message).toBe(
+			`${position} must be a string literal, and a word without single quotes is a name. Write '${name}'.`,
 		);
 	});
 
@@ -945,27 +910,6 @@ describe('compile-expression: S-1 — LIKE pattern coercion (no [object Object])
 			pattern: '%alice%',
 		});
 	});
-});
-
-describe('compile-expression: S-2 — json_extract path arg coercion (no [object Object])', () => {
-	it('json_extract with bare identifier treats it as key string (not [object Object])', () => {
-		// Before fix: String(resolveFilterValue(a, ...)) → '[object Object]' as JSON key.
-		// After fix: coerceToStringKey returns the field name as the key string.
-		const result = getWhere(
-			compileNql("users | where json_extract(data, someKey) = 'x'"),
-		) as WhereComparisonIntent;
-		expect(result.kind).toBe('comparison');
-		// Must be ['someKey'], never ['[object Object]']
-		expect(result.jsonPath).toEqual(['someKey']);
-	});
-
-	it('json_extract with dotted path arg throws SEM_INVALID_SYNTAX', () => {
-		// Multi-segment paths are ambiguous as JSON keys — reject them.
-		const result = compileRaw("users | where json_extract(data, a.b) = 'x'");
-		expect(result.success).toBe(false);
-		expect(result.errors[0]?.code).toBe(NqlErrorCodes.SEM_INVALID_SYNTAX);
-		expect(result.errors[0]?.message).toMatch(/json_extract\(\) path argument/);
-	});
 
 	it('json_extract with string literal key still works (regression)', () => {
 		const result = getWhere(
@@ -973,28 +917,6 @@ describe('compile-expression: S-2 — json_extract path arg coercion (no [object
 		) as WhereComparisonIntent;
 		expect(result.kind).toBe('comparison');
 		expect(result.jsonPath).toEqual(['key']);
-	});
-});
-
-describe('compile-expression: S-3 — ? operator key coercion (no [object Object])', () => {
-	it('? with bare identifier treats it as key string (not [object Object])', () => {
-		// Before fix: String(resolveFilterValue(...)) → '[object Object]' as key.
-		// After fix: coerceToStringKey returns the field name as the key string.
-		const result = getWhere(
-			compileNql('users | where data ? otherKey'),
-		) as WhereJsonExistsIntent;
-		expect(result.kind).toBe('jsonExists');
-		// Must be 'otherKey', never '[object Object]'
-		expect(result.key).toBe('otherKey');
-		expect(result.key).not.toBe('[object Object]');
-	});
-
-	it('? with dotted path throws SEM_INVALID_SYNTAX', () => {
-		// Multi-segment paths are ambiguous as JSON keys — reject them.
-		const result = compileRaw('users | where data ? a.b');
-		expect(result.success).toBe(false);
-		expect(result.errors[0]?.code).toBe(NqlErrorCodes.SEM_INVALID_SYNTAX);
-		expect(result.errors[0]?.message).toMatch(/\? operator key/);
 	});
 
 	it('? with string literal key still works (regression)', () => {
