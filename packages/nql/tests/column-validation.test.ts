@@ -580,10 +580,31 @@ describe('Column Validation', () => {
 				compile(
 					`users | group by id | where ${where} | select id, count(*) as status`,
 					schema,
-				).errors.map((e) => e.message);
-			expect(grouped("some(orders, status = 'x')")).toEqual([]);
-			expect(grouped('some(orders, status is null)')).toEqual([]);
-			expect(grouped("some(orders, status = 'x') and status > 1")).toEqual([
+				);
+			const inOrders = (where: object) => ({
+				kind: 'relationFilter',
+				relation: ['orders'],
+				where,
+				mode: 'some',
+			});
+			expect(grouped("some(orders, status = 'x')").ast?.query?.having).toEqual(
+				inOrders({
+					kind: 'comparison',
+					field: 'status',
+					operator: 'eq',
+					value: 'x',
+				}),
+			);
+			expect(
+				grouped('some(orders, status is null)').ast?.query?.having,
+			).toEqual(
+				inOrders({ kind: 'null', field: 'status', operator: 'isNull' }),
+			);
+			expect(
+				grouped("some(orders, status = 'x') and status > 1").errors.map(
+					(e) => e.message,
+				),
+			).toEqual([
 				"HAVING cannot reference SELECT alias 'status'. PostgreSQL does not allow SELECT aliases in HAVING; repeat the aggregate expression or filter the result in an outer query.",
 			]);
 		});

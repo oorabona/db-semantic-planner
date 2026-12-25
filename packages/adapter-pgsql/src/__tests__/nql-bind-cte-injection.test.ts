@@ -18,6 +18,7 @@ import type {
 	CompiledNqlQuery,
 	InsertFromIntent,
 	InsertIntent,
+	ModelIR,
 	OutputDescriptor,
 	QueryIntent,
 	UpdateIntent,
@@ -1227,13 +1228,14 @@ describe('NQL bind CTE identifier injection defense', () => {
 				`departments.id = ANY (SELECT teams_subq_0.department_id FROM teams AS teams_subq_0 WHERE EXISTS (SELECT 1 FROM members AS members_exists_1 WHERE teams_subq_0.id = members_exists_1.team_id AND ${staff('employees_exists_2')}))`,
 			],
 		])('keeps the binding %s', (_, where, condition) => {
-			const compiled = compile(
-				`employees | select id, name, department_id | bind employees
+			const program = (known: ModelIR | null) =>
+				compile(
+					`employees | select id, name, department_id | bind employees
 insert into archive from departments where ${where} | select id | bind written
 written | select id`,
-				model,
-			).ast!;
-			const { query, ...bundle } = compiled;
+					known,
+				).ast!;
+			const { query, ...bundle } = program(model);
 			const cteQuery = {
 				kind: 'cteQuery' as const,
 				ctes: [
@@ -1249,20 +1251,27 @@ written | select id`,
 				],
 				query: query!,
 			};
-			// A bundle written by hand says neither of these.
-			const byHand = new Map(
-				[...bundle.mutationBindings!].map(([name, mutation]) => {
-					const { sourceKind, requiredBindings, ...rest } =
-						mutation as InsertFromIntent;
-					return [name, rest] as const;
-				}),
-			);
+			// A bundle written by hand says neither of these. Compiled without a model,
+			// its condition still has the name as it was written.
+			const byHand = (known: ModelIR | null) =>
+				new Map(
+					[...program(known).mutationBindings!].map(([name, mutation]) => {
+						const { sourceKind, requiredBindings, ...rest } =
+							mutation as InsertFromIntent;
+						return [name, rest] as const;
+					}),
+				);
 			const expected = `WITH __dbsp_write_source_1 AS (SELECT employees.id, employees.name, employees.department_id FROM employees), written AS (INSERT INTO archive (id, name) SELECT id AS id, name AS name FROM departments WHERE ${condition} RETURNING archive.id AS id), employees AS (SELECT teams.id FROM teams) SELECT written.id FROM written`;
 			const adapter = createPgCompileOnlyAdapter({ model });
 			expect(adapter.compile({ ...bundle, cteQuery }).sql).toBe(expected);
-			expect(
-				adapter.compile({ ...bundle, mutationBindings: byHand, cteQuery }).sql,
-			).toBe(expected);
+			for (const known of [model, null])
+				expect(
+					adapter.compile({
+						...bundle,
+						mutationBindings: byHand(known),
+						cteQuery,
+					}).sql,
+				).toBe(expected);
 		});
 	});
 

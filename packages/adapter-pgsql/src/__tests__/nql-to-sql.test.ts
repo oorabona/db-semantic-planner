@@ -5222,18 +5222,19 @@ describe('the row a name reads in an NQL quantifier (#1874)', () => {
 		schema: model,
 		adapter: createPgCompileOnlyAdapter(),
 	});
-	const sqlOf = (where: string) =>
-		orm
-			.nql([
-				`departments | where ${where} | select id`,
-			] as unknown as TemplateStringsArray)
-			.dump().sql;
 	/** The SQL when the text is compiled before a model is known. */
 	const lateSql = (text: string, late: ModelIR, params = {}) =>
 		createPgCompileOnlyAdapter().compile(
 			compile(text, null, undefined, { params }).ast!,
 			{ model: late },
 		).sql;
+	/** The SQL of a condition, the same with the model known first or last. */
+	const sqlOf = (where: string) => {
+		const text = `departments | where ${where} | select id`;
+		const { sql } = orm.nql([text] as unknown as TemplateStringsArray).dump();
+		expect(lateSql(text, model.model)).toBe(sql);
+		return sql;
+	};
 
 	const D = 'departments';
 	const E = 'employees_exists_0';
@@ -5290,20 +5291,30 @@ describe('the row a name reads in an NQL quantifier (#1874)', () => {
 		for (const [name, table] of Object.entries(rows))
 			it(`reads ${name}column from ${table} in ${body('…')}`, () => {
 				for (const [condition, sql] of forms) {
-					const where = body(condition.replace('N', name));
 					const expected = `SELECT departments.id FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND EXISTS (SELECT 1 FROM badges AS badges_exists_1 WHERE employees_exists_0.id = badges_exists_1.employee_id AND ${sql.replaceAll('T.', `${table}.`)}))`;
-					expect(sqlOf(where)).toBe(expected);
-					expect(
-						lateSql(`departments | where ${where} | select id`, model.model),
-					).toBe(expected);
+					expect(sqlOf(body(condition.replace('N', name)))).toBe(expected);
 				}
 			});
 
-	it('opens a relation on the left, also when the query joins it', () => {
-		const text =
-			"employees | where some(department as d, badges.name = 'x') | select id, badges.name | flat";
-		const expected =
-			'SELECT employees.id, badges.name AS "badges.name" FROM employees LEFT JOIN badges AS badges ON employees.id = badges.employee_id WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees.department_id = departments_exists_1.id AND EXISTS (SELECT 1 FROM badges AS badges_exists_2 WHERE employees.id = badges_exists_2.employee_id AND badges_exists_2.name = $1))';
+	it.each([
+		[
+			'opens a relation on the left, also when the query joins it',
+			"badges.name = 'x'",
+			'EXISTS (SELECT 1 FROM badges AS badges_exists_2 WHERE employees.id = badges_exists_2.employee_id AND badges_exists_2.name = $1)',
+		],
+		[
+			'reads a joined column on the right of a column',
+			'd.name = badges.name',
+			'departments_exists_1.name = badges.name',
+		],
+		[
+			'reads a joined column on the right of a path',
+			'd.staff.name = badges.name',
+			'EXISTS (SELECT 1 FROM employees AS employees_exists_2 WHERE departments_exists_1.id = employees_exists_2.department_id AND employees_exists_2.name = badges.name)',
+		],
+	])('%s', (_, condition, sql) => {
+		const text = `employees | where some(department as d, ${condition}) | select id, badges.name | flat`;
+		const expected = `SELECT employees.id, badges.name AS "badges.name" FROM employees LEFT JOIN badges AS badges ON employees.id = badges.employee_id WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_1 WHERE employees.department_id = departments_exists_1.id AND ${sql})`;
 		expect(orm.nql([text] as unknown as TemplateStringsArray).dump().sql).toBe(
 			expected,
 		);
@@ -5613,6 +5624,13 @@ insert into logs from chosen | select id`,
 				),
 			],
 			[
+				'the same on the right',
+				'departments | where id in (employees | where some(reports as r, r.name = departments.name) | select department_id)',
+				inStaff(
+					'EXISTS (SELECT 1 FROM employees AS employees_exists_1 WHERE employees_exists_0.id = employees_exists_1.manager_id AND employees_exists_1.name = departments.name)',
+				),
+			],
+			[
 				'in a subquery, the alias of a quantifier around it',
 				'departments | where some(staff as s, s.manager_id in (employees | where some(department as d, d.name = s.name) | select id))',
 				inStaff(
@@ -5623,6 +5641,32 @@ insert into logs from chosen | select id`,
 			expect(dump(`${query} | select id`)).toBe(sql);
 			expect(dumpLate(`${query} | select id`)).toBe(sql);
 		});
+
+		it('reads the row around a selected subquery', () => {
+			const query =
+				'employees | select id, (departments | where some(staff as s, s.name = employees.name) | select count(*)) as n';
+			const sql =
+				'SELECT employees.id, (SELECT count(*) FROM departments WHERE EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE departments.id = employees_exists_0.department_id AND employees_exists_0.name = employees.name)) AS n FROM employees';
+			expect(dump(query)).toBe(sql);
+			expect(dumpLate(query)).toBe(sql);
+		});
+
+		it.each(["employees.name = 'x'", 't.name = employees.name'])(
+			'refuses the name of two aliased rows, one on each side of a subquery: %s',
+			(condition) => {
+				const query = `departments | where some(staff as s, s.department_id in (departments | where some(staff as t, ${condition}) | select id)) | select id`;
+				const message =
+					"'employees.name' can be read from 2 rows of 'employees', and each of them has an alias. Write the one you mean: 't.name' or 's.name'.";
+				expect(() => dump(query)).toThrow(
+					expect.objectContaining({
+						message: `NQL compilation failed: ${message}`,
+					}),
+				);
+				expect(() => dumpLate(query)).toThrow(
+					expect.objectContaining({ message }),
+				);
+			},
+		);
 
 		it.each(['m.name = d.name', 'd.name = m.name'])(
 			'reads the binding a quantifier starts from: %s',

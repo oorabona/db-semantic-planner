@@ -2134,7 +2134,7 @@ export function resolveConditionContext(
 				issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) === true &&
 				isFieldRef(value)
 			) {
-				if (value.row !== undefined || value.rowByName) {
+				if (value.row !== undefined) {
 					const { row, names, byTable, range, scopes } = rowOf(
 						value.column,
 						value,
