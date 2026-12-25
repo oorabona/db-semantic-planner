@@ -327,9 +327,48 @@ function tableBindingAddress(
 }
 
 /** The decode-and-dispatch definition for root admission, no-op and table proofs. */
+type ColumnPosition = { readonly name: string; readonly position: number };
+
+/**
+ * The column positions a move may record at its target: those the source
+ * table's own observation already proved, still at the same attribute number,
+ * for columns with no ledger history of their own in the read the move admits
+ * (a column released before that read keeps its refusal).
+ */
+function transferableColumnPositions(
+	rootChain: ClosureMember['sourceChain'],
+	members: readonly ClosureMember[],
+): readonly ColumnPosition[] {
+	const projection = projectLedgerChain(rootChain);
+	const recorded =
+		projection.kind === 'projected-ledger-chain'
+			? (projection.observation?.value as
+					| { readonly verifiedColumnPositions?: unknown }
+					| undefined)
+			: undefined;
+	const positions = recorded?.verifiedColumnPositions;
+	if (!Array.isArray(positions)) return [];
+	const withHistory = new Set(
+		members
+			.filter(
+				(member) =>
+					member.source.kind === 'column' &&
+					member.sourceChain.events.length > 0,
+			)
+			.map((member) => member.source.name),
+	);
+	return positions.filter(
+		(item): item is ColumnPosition =>
+			typeof item?.name === 'string' &&
+			typeof item.position === 'number' &&
+			!withHistory.has(item.name),
+	);
+}
+
 function generatedPostconditionProof(
 	declaration: LedgerPayload | undefined,
 	address: LedgerAddress,
+	transferable: readonly ColumnPosition[] = [],
 ): GeneratedProof {
 	if (!declaration)
 		throw new Error(
@@ -359,7 +398,16 @@ function generatedPostconditionProof(
 						postcondition,
 						address: tableBindingAddress(address),
 					});
+					// The shape creation records, so a later drop finds the positions the source proved.
 					return observe({
+						kind: verified.kind,
+						verifiedColumnPositions: verified.projection.columnPositions.filter(
+							(live) =>
+								transferable.some(
+									(item) =>
+										item.name === live.name && item.position === live.position,
+								),
+						),
 						columns: verified.projection.columns.map((column) => ({
 							name: column.name,
 							type: column.type,
@@ -397,6 +445,7 @@ function generatedPostconditionProof(
 function readdressMemberReadBack(
 	declaration: LedgerPayload | undefined,
 	address: LedgerAddress,
+	transferable: readonly ColumnPosition[] = [],
 ): GeneratedProof | undefined {
 	if (!declaration) return undefined;
 	const postcondition = decodeGeneratedPostconditionPayload(
@@ -404,7 +453,7 @@ function readdressMemberReadBack(
 		`readdress:${address.kind}:${address.name}`,
 	);
 	if (postcondition.declaration.kind !== 'table') return undefined;
-	return generatedPostconditionProof(declaration, address);
+	return generatedPostconditionProof(declaration, address, transferable);
 }
 
 function endpointAddress(
@@ -869,6 +918,19 @@ export async function executePgPersistedTableReaddress(
 	const pairId = outcomeClaimId(executionId, plannedClaimKey, source);
 	const closureKey = (member: ClosureMember) =>
 		JSON.stringify([member.source, member.target]);
+	// The ledger accepts pair events only from a managed source; any other
+	// member gets none, keeps any history it has at its old address, and is
+	// checked by identity alone.
+	const tracksMember = (member: ClosureMember) => {
+		const projection = projectLedgerChain(member.sourceChain);
+		return (
+			projection.kind === 'projected-ledger-chain' &&
+			projection.stableState === 'managed'
+		);
+	};
+	const tracked = new Set(
+		members.filter(tracksMember).map((member) => closureKey(member)),
+	);
 	let operationMembers: PgPairedReaddressOperation['request']['members'];
 	try {
 		operationMembers = members.map((member) => {
@@ -876,6 +938,22 @@ export async function executePgPersistedTableReaddress(
 				? pairId
 				: claimId(pairId, 'source', member.source);
 			const targetClaimId = claimId(pairId, 'target', member.target);
+			if (!tracked.has(closureKey(member)))
+				return {
+					source: member.source,
+					target: member.target,
+					sourceClaimId,
+					targetClaimId,
+					targetDeclared: rekeyDeclaration(undefined, member.target),
+					targetObserved: observed(member.target),
+					untracked: true,
+					...(member.target.kind === 'sequence'
+						? {
+								postDdlVerify: (session: TransitionJournalQueryable) =>
+									verifyPgOwnedSequenceTarget(session, member.target),
+							}
+						: {}),
+				};
 			const sourceProjection = projectLedgerChain(member.sourceChain);
 			const sourceDeclared = transferableDeclaration(
 				sourceProjection.kind === 'projected-ledger-chain'
@@ -887,6 +965,9 @@ export async function executePgPersistedTableReaddress(
 			const postDdlProof = readdressMemberReadBack(
 				sourceIsRoot ? input.step.expectedDeclaration : sourceDeclared,
 				member.target,
+				sourceIsRoot
+					? transferableColumnPositions(member.sourceChain, members)
+					: [],
 			);
 			return {
 				source: member.source,
@@ -943,20 +1024,24 @@ export async function executePgPersistedTableReaddress(
 				pairId,
 				executionId: request.executionId,
 				members: operationMembers,
-				reservations: operationMembers.flatMap((member) => [
-					reservation(
-						member.source,
-						request.executionId,
-						pairId,
-						member.sourceClaimId,
-					),
-					reservation(
-						member.target,
-						request.executionId,
-						pairId,
-						member.targetClaimId,
-					),
-				]),
+				reservations: operationMembers.flatMap((member) =>
+					member.untracked
+						? []
+						: [
+								reservation(
+									member.source,
+									request.executionId,
+									pairId,
+									member.sourceClaimId,
+								),
+								reservation(
+									member.target,
+									request.executionId,
+									pairId,
+									member.targetClaimId,
+								),
+							],
+				),
 				statements,
 				manifestPlan,
 				verifyLiveAdmission: async (session, currentController) => {
@@ -1003,17 +1088,13 @@ export async function executePgPersistedTableReaddress(
 								kind: 'outcome-protocol-refused',
 								reason: `source ${member.source.kind} ${member.source.name} has no managed chain`,
 							};
-						// Closure members (constraints, indexes and owned sequences) do
-						// not require a pre-existing chain. An empty chain receives its
-						// first source-side pair event; an existing chain must be closable.
-						if (
-							!sourceIsRoot &&
-							member.sourceChain.events.length > 0 &&
-							!['managed', 'unknown'].includes(sourceProjection.stableState)
-						)
+						// A member tracked when the move was prepared must still be, and
+						// an untracked one still untracked: the pair writes events only
+						// for the members it prepared as tracked.
+						if (tracksMember(member) !== tracked.has(closureKey(member)))
 							return {
 								kind: 'outcome-protocol-refused',
-								reason: `source ${member.source.kind} ${member.source.name} has no closable chain`,
+								reason: `source ${member.source.kind} ${member.source.name} changed its ledger state while member ledger homes were locked`,
 							};
 						const recorded = member.sourceChain.terminalMember;
 						if (

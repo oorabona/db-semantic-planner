@@ -1078,6 +1078,8 @@ export type NoArgumentApplyResult =
 			readonly runId: string;
 			readonly planDigest: string;
 			readonly result: ApplyCommandResult;
+			/** What a completed run did not check, and what to do about it. */
+			readonly notice?: string;
 	  };
 
 function isGeneratorPlan(plan: unknown): plan is GeneratorDurablePlan {
@@ -1196,8 +1198,11 @@ export async function runNoArgumentApply(
 		plan.assessment.decision === 'blocked' &&
 		plan.assessment.reasons.length === 1 &&
 		plan.assessment.reasons[0]?.code === 'unsupported-transition';
+	// A declared re-address is proven only by generator planning: the
+	// transition planner reads the table at its new name and never checks the move.
 	const useGenerator =
 		isUnsupportedRemoval ||
+		plan.declaredReaddress === true ||
 		(plan.pendingExplicitAdoption === true && plan.proveKind === 'no-drift');
 	const effectivePlan =
 		plan.pendingExplicitAdoption === true &&
@@ -1274,13 +1279,23 @@ export async function runNoArgumentApply(
 				() => execute(runId, executeOptions),
 			)
 		: await execute(runId, executeOptions);
+	const readdressed = effectivePlan.readdressedTables ?? [];
 	return {
 		outcome: result.outcome,
 		plan: effectivePlan,
 		runId: effectivePlan.runId,
 		planDigest: effectivePlan.planDigest,
 		result,
+		...(result.outcome === 'completed' && readdressed.length > 0
+			? { notice: readdressNotice(readdressed) }
+			: {}),
 	};
+}
+
+/** A re-address handles the address only; the rest of the table waits for the next run. */
+function readdressNotice(tables: readonly string[]): string {
+	const names = tables.map((table) => `"${table}"`).join(', ');
+	return `Only the address of ${tables.length === 1 ? 'table' : 'tables'} ${names} was handled; ${tables.length === 1 ? 'its' : 'their'} other differences were not compared: remove the readdress directive and run dbsp apply again.`;
 }
 
 async function loadOnLessor(
@@ -1712,6 +1727,9 @@ export const applyCommand = new Command('apply')
 						? {}
 						: { planDigest: result.planDigest }),
 					...('result' in result ? { apply: result.result } : {}),
+					...('notice' in result && result.notice !== undefined
+						? { notice: result.notice }
+						: {}),
 				});
 			} else {
 				if (result.outcome === 'dry-run' || result.outcome === 'not-executable')
@@ -1724,8 +1742,10 @@ export const applyCommand = new Command('apply')
 					console.log('confirmation-declined: persisted run was not executed');
 				else if (result.outcome === 'not-executable') {
 					// The planner already rendered the concrete no-drift/blocked reason.
-				} else if (result.outcome !== 'dry-run' && 'result' in result)
+				} else if (result.outcome !== 'dry-run' && 'result' in result) {
 					console.log(formatApplyHuman(result.result));
+					if (result.notice !== undefined) console.log(result.notice);
+				}
 			}
 			process.exitCode = exitCode;
 			return;

@@ -79,7 +79,7 @@ import { recursionForm, testsNothing } from './recursive-predicates.js';
 import { type RelationRange, RelationRanges } from './relation-ranges.js';
 import {
 	getRelationalReadPolicy,
-	registerOuterOperandModel,
+	registerDeclaringModel,
 	retainRelationalReadPolicy,
 } from './relational-read-plans.js';
 import { assertScalarBodyConstructs } from './scalar-body.js';
@@ -663,6 +663,8 @@ export function resolveConditionContext(
 		}
 		return model;
 	};
+	/** The model that the adapter compiles the current query with. */
+	let compiledModel = model;
 	const callFrame = (): OriginFrame => ({
 		parent: frame,
 		kind: 'call',
@@ -1016,9 +1018,11 @@ export function resolveConditionContext(
 			range,
 			column: parts.join('.'),
 		};
-		return outer
-			? registerOuterOperandModel(operand, modelFor(range))
-			: operand;
+		// A captured relation keeps its model without changing the compiled one.
+		const declaring = modelFor(range);
+		if (declaring && declaring !== compiledModel)
+			registerDeclaringModel(operand, declaring);
+		return operand;
 	};
 	/** The row an NQL name reads, the scopes from it outwards, and what follows. */
 	const rowOf = (
@@ -1152,6 +1156,11 @@ export function resolveConditionContext(
 			(scope) => writtenQualifiers.get(scope) ?? new Map(),
 		);
 		const relations = scopes.map((scope) => relationsOf.get(scope));
+		for (const range of scopes.flat()) {
+			const declaring = modelFor(range);
+			if (declaring && declaring !== bodyModel)
+				registerDeclaringModel(range, declaring);
+		}
 		const select = planNestedSelect(
 			query,
 			bodyModel,
@@ -1248,6 +1257,8 @@ export function resolveConditionContext(
 		activeNames.add(range.alias);
 		const innerEnclosing = [enclosingScope(ranges), ...enclosing];
 		const previousFrame = frame;
+		const previousModel = compiledModel;
+		compiledModel = bodyModel;
 		frame = {
 			parent: frame,
 			kind: 'query',
@@ -1308,6 +1319,7 @@ export function resolveConditionContext(
 		activeNames.delete(range.alias);
 		if (isExpressionBody) expressionNext.set(query.from, expressionPrior);
 		frame = previousFrame;
+		compiledModel = previousModel;
 		const defaultFilter = resolveScanDefaultFilter(
 			activeFilters,
 			range,
@@ -1583,6 +1595,8 @@ export function resolveConditionContext(
 						hops: hopRanges.map((hop) => hop.to),
 						...(typeof token === 'object' && token !== null && { token }),
 					};
+		const previousModel = compiledModel;
+		compiledModel = model ?? previousModel;
 		const predicate =
 			vacuous || !(nested || dotted)
 				? undefined
@@ -1592,6 +1606,7 @@ export function resolveConditionContext(
 							? visit(dotted.node, target, innerRanges, outer, dotted.moved)
 							: visit(nested!, target, innerRanges, outer);
 					});
+		compiledModel = previousModel;
 		const resolved: ResolvedRelationPredicate = {
 			kind: 'relation',
 			path,
@@ -1646,6 +1661,8 @@ export function resolveConditionContext(
 			joins: includes,
 			...(predicate && { predicate }),
 		};
+		if (model && model !== compiledModel)
+			registerDeclaringModel(resolved, model);
 		// A vacuous `every` is the constant true: it reads no role.
 		if (
 			!vacuous &&
@@ -2215,7 +2232,7 @@ export function resolveConditionContext(
 				issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) === true &&
 				isFieldRef(value)
 			) {
-				if (value.row !== undefined) {
+				if (value.row !== undefined || value.rowByName) {
 					const { row, names, byTable, range, scopes } = rowOf(
 						value.column,
 						value,

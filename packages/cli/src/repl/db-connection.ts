@@ -33,6 +33,12 @@ export interface DbConnection {
 	rollbackTransaction(): Promise<void>;
 	/** Whether a transaction is currently active */
 	readonly inTransaction: boolean;
+	/**
+	 * Whether the session is in a transaction that may hold writes, which closing
+	 * it would roll back. PostgreSQL also counts a transaction that locked rows,
+	 * or that went back to a savepoint set before its writes.
+	 */
+	mayHoldUncommittedWrites(): Promise<boolean>;
 }
 
 /**
@@ -52,6 +58,8 @@ export interface ExecutionResult {
 	/** Present when columns have the same name. */
 	repeated?: RepeatedColumns;
 	columns: string[];
+	/** The PostgreSQL type (OID) of each of `columns`. */
+	types?: number[];
 	rowCount: number;
 	executionTimeMs: number;
 	error?: string;
@@ -137,7 +145,13 @@ export async function createDbConnection(
 		}
 		try {
 			const client = txClient;
-			await queryPgCheckout(client, () => client.query(sql));
+			const result = await queryPgCheckout(client, () => client.query(sql));
+			// PostgreSQL answers COMMIT with ROLLBACK when a statement has failed.
+			if (sql === 'COMMIT' && result.command === 'ROLLBACK') {
+				throw new Error(
+					'PostgreSQL rolled the transaction back because one of its statements failed',
+				);
+			}
 		} finally {
 			releasePgCheckout(txClient);
 			txClient = null;
@@ -168,9 +182,10 @@ export async function createDbConnection(
 
 			const result = readRows(poolResult.rows ?? [], poolResult.fields ?? []);
 			const columns = poolResult.fields?.map((f) => f.name) ?? [];
+			const types = poolResult.fields?.map((f) => f.dataTypeID) ?? [];
 			const rowCount = poolResult.rowCount ?? result.rows.length;
 
-			return { ...result, columns, rowCount, executionTimeMs };
+			return { ...result, columns, types, rowCount, executionTimeMs };
 		} catch (error) {
 			const endTime = performance.now();
 			const executionTimeMs = Math.round(endTime - startTime);
@@ -244,6 +259,16 @@ export async function createDbConnection(
 
 		get inTransaction(): boolean {
 			return txClient !== null;
+		},
+
+		async mayHoldUncommittedWrites(): Promise<boolean> {
+			// A statement that runs on its own gets no transaction id for a read.
+			const result = await executeRaw(
+				'SELECT pg_catalog.txid_current_if_assigned() IS NOT NULL AS open',
+			);
+			// A transaction in which a statement failed refuses the question.
+			if (result.error !== undefined) return txClient !== null;
+			return result.rows[0]?.open === true;
 		},
 	};
 }

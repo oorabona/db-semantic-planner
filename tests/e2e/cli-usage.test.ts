@@ -203,6 +203,78 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		}
 	}, 120_000);
 
+	it('reports the values of an included row as PostgreSQL wrote them (#2075)', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${quoteIdent(schema)}.departments (id integer PRIMARY KEY, attributes jsonb, opened date);
+			CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY, "departmentId" integer, amounts numeric[], department_json numeric[]);
+			INSERT INTO ${quoteIdent(schema)}.departments VALUES (1, '{"n":9007199254740993}', '2025-01-02');
+			INSERT INTO ${quoteIdent(schema)}.employees VALUES (7, 1, '{9007199254740993,1.50}', '{5}');
+		`);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			`import { ref, schema } from '@dbsp/core';
+export default schema({
+	departments: { id: { type: 'integer', primaryKey: true }, attributes: 'jsonb', opened: 'date' },
+	employees: { id: { type: 'integer', primaryKey: true }, departmentId: ref('departments', { inverse: 'employees' }), amounts: 'numeric[]' },
+});
+`,
+		);
+		const read =
+			'employees | select id, department.opened, department.attributes';
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			[
+				`.use ${schema}`,
+				'.output csv',
+				read,
+				// This column has the name that an included relation would have.
+				'employees | select id, amounts as department_json, department.opened | flat',
+				'.output table',
+				read,
+				'.output json',
+				read,
+				// The table has a column of this name, which the schema does not declare.
+				'employees | select *, department.opened, department.attributes',
+				'.output csv',
+				'employees | select *, department.opened, department.attributes',
+			].join('\n'),
+		);
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--input',
+			'input.dbsp',
+		]);
+		expect(result.status, result.stderr).toBe(0);
+		expect(result.stdout).toContain(
+			'\nid,department_json\n7,"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
+		);
+		expect(result.stdout).toContain(
+			'\nid,department_json,department.opened\n7,"[9007199254740993,1.50]",2025-01-02\n',
+		);
+		expect(result.stdout).toContain(
+			'\n7  | [{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]\n',
+		);
+		expect(result.stdout.replace(/\s/g, '')).toContain(
+			'[{"id":7,"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
+		);
+		expect(result.stdout.replace(/\s/g, '')).toContain(
+			'"amounts":[9007199254740993,1.50],"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
+		);
+		expect(result.stdout).toContain(
+			'\nid,departmentId,amounts,department_json,department_json\n7,1,"[9007199254740993,1.50]",[5],"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
+		);
+	}, 60_000);
+
 	describe.each(['Europe/Paris', 'America/New_York'])(
 		'the values of PostgreSQL, with the time zone %s',
 		(timeZone) => {
@@ -399,6 +471,60 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				expect(report).not.toMatch(/^nothing/m);
 			}, 60_000);
 
+			it('keep the numbers inside a JSON value or an array (#2075)', async () => {
+				const read = `!SELECT '{"n":9007199254740993,"list":[1.50,{"x":-1e400}]}'::json AS a, '0.1234567890123456789'::jsonb AS b, ARRAY[[9007199254740993, NULL], [0.1234567890123456789, 2.50]] AS amounts, ARRAY['{"n": 9007199254740993}', NULL]::jsonb[] AS items, 1.5::float8 AS ratio`;
+				const report = await run([
+					'.output csv',
+					read,
+					'!SELECT 9007199254740993::numeric AS id, \'{"x":9007199254740993}\'::json AS id',
+					"!SELECT ARRAY['NaN', 9007199254740993]::numeric[] AS unknown",
+					"!SELECT i AS id, CASE WHEN i < 3 THEN ARRAY[9007199254740992 + i, 0.5] END AS amounts, ARRAY[json_build_object('n', 9007199254740992 + i)] AS items FROM generate_series(1, 3) AS i ORDER BY i",
+					'.output table',
+					read,
+					"!SELECT ARRAY['Infinity', 9007199254740993]::numeric[] AS unknown",
+					'.output json',
+					'!SELECT \'{"x":1}\'::json AS id, 5 AS id',
+					"!SELECT i AS id, ARRAY[json_build_object('n', 9007199254740992 + i, 's', '00123')] AS items, CASE WHEN i = 1 THEN ARRAY[]::numeric[] END AS amounts FROM generate_series(1, 2) AS i ORDER BY i",
+					'!SELECT 5 AS id, \'{"x":9007199254740993}\'::json AS id',
+					read,
+				]);
+				expect(report).toContain(
+					`\n${[
+						'id,amounts,items',
+						'1,"[9007199254740993,0.5]","[{""n"":9007199254740993}]"',
+						'2,"[9007199254740994,0.5]","[{""n"":9007199254740994}]"',
+						'3,null,"[{""n"":9007199254740995}]"',
+					].join('\n')}\n`,
+				);
+				expect(report).toMatch(
+					/\nunknown +\n-+\n\{Infinity,9007199254740993\}\n/,
+				);
+				expect(report).toContain('[\n  {\n    "id": 5\n  }\n]');
+				expect(report).toContain(
+					'[\n  {\n    "id": {\n      "x": 9007199254740993\n    }\n  }\n]',
+				);
+				expect(report).toContain(
+					`\n${[
+						'b,amounts,items,ratio,a_n,a_list',
+						'0.1234567890123456789,"[[9007199254740993,null],[0.1234567890123456789,2.50]]","[{""n"":9007199254740993},null]",1.5,9007199254740993,"[1.50,{""x"":-1e400}]"',
+					].join('\n')}\n`,
+				);
+				expect(report).toContain(
+					'\nid,id_x\n9007199254740993,9007199254740993\n',
+				);
+				expect(report).toContain('\nunknown\n"{NaN,9007199254740993}"\n');
+				expect(report).toContain(
+					'\n0.1234567890123456789 | [[9007199254740993,null],[0.1234567890123456789,2.50]] | [{"n":9007199254740993},null] | 1.5   | 9007199254740993 | [1.50,{"x":-1e400}]\n',
+				);
+				expect(report.replace(/\s/g, '')).toContain(
+					'[{"id":1,"items":[{"n":9007199254740993,"s":"00123"}],"amounts":[]},{"id":2,"items":[{"n":9007199254740994,"s":"00123"}],"amounts":null}]',
+				);
+				const json = report.slice(report.lastIndexOf('[\n  {\n    "a"'));
+				expect(json.slice(0, json.indexOf('\n]') + 2).replace(/\s/g, '')).toBe(
+					'[{"a":{"n":9007199254740993,"list":[1.50,{"x":-1e400}]},"b":0.1234567890123456789,"amounts":[[9007199254740993,null],[0.1234567890123456789,2.50]],"items":[{"n":9007199254740993},null],"ratio":1.5}]',
+				);
+			}, 60_000);
+
 			it('are all in the reports after the first 100 rows (#2055)', async () => {
 				const report = await run([
 					'.begin',
@@ -439,7 +565,8 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 						dates,
 						'.rollback',
 						"!SET DateStyle TO 'SQL, DMY'",
-						"!SELECT DATE '2026-01-02' AS british",
+						"!SET TIME ZONE 'UTC'",
+						"!SELECT DATE '2026-01-02' AS british, ARRAY[DATE '2026-01-02'] AS list, ARRAY[TIMESTAMP '2026-01-02 03:04'] AS local, ARRAY[TIMESTAMPTZ '2026-01-02 03:04Z'] AS instant, ARRAY[NULL::date] AS unset",
 					])
 				).split('\n');
 				const start = lines.indexOf('day,days');
@@ -448,7 +575,11 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 					'2026-01-01,{}',
 				]);
 				expect(lines[start + 102]).toBe('2025-09-23,{2026-01-02}');
-				expect(lines[lines.indexOf('british') + 1]).toBe('02/01/2026');
+				expect(
+					lines[lines.indexOf('british,list,local,instant,unset') + 1],
+				).toBe(
+					'02/01/2026,{02/01/2026},"{""02/01/2026 03:04:00""}","{""02/01/2026 03:04:00 UTC""}",{NULL}',
+				);
 			}, 60_000);
 		},
 	);
@@ -970,4 +1101,493 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 			});
 		});
 	});
+});
+
+describe('dbsp repl batch: the outcome of every statement', () => {
+	const write = 'insert into final_rows set id = 1!';
+	const unfinished = (followedBy: string) =>
+		`Unfinished statement: its last line ends with "\\", then ${followedBy}.`;
+	const uncommitted =
+		'The input ended in an open transaction: PostgreSQL rolled back any write it held. End it with .commit or .rollback, or with !COMMIT or !ROLLBACK if !BEGIN opened it.';
+
+	type Row = {
+		name: string;
+		/** The lines of the --input file. */
+		input?: string;
+		/** The text of --eval. */
+		evaluated?: string;
+		/** `status: statement`, in order. */
+		outcomes: string[];
+		exit: 0 | 1;
+		/** The ids PostgreSQL holds once the command has ended. */
+		stored: number[];
+		error?: string;
+		/** The note of the only row stored. */
+		note?: string;
+		/** Error of the first failed statement. */
+		failure?: string;
+	};
+
+	const rows: Row[] = [
+		{
+			name: 'a complete write',
+			input: write,
+			outcomes: [`executed: ${write}`],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a continued write',
+			input: 'insert into final_rows \\\nset id = 1!\n',
+			outcomes: ['executed: insert into final_rows \nset id = 1!'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a continued write with CRLF line ends',
+			input: 'insert into final_rows \\\r\nset id = 1!\r\n',
+			outcomes: ['executed: insert into final_rows \nset id = 1!'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a last line ending with a backslash',
+			input: `${write}\ninsert into final_rows set id = 2! \\`,
+			outcomes: [
+				`not-run: ${write}`,
+				'failed: insert into final_rows set id = 2!',
+			],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a backslash, a newline and the end of the file',
+			input: 'insert into final_rows set id = 2! \\\n',
+			outcomes: ['failed: insert into final_rows set id = 2!'],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a continuation cut by a blank line',
+			input: `insert into final_rows set id = 2!\ndelete from final_rows \\\n\n${write}`,
+			outcomes: [
+				'not-run: insert into final_rows set id = 2!',
+				'failed: delete from final_rows',
+				`not-run: ${write}`,
+			],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a continuation cut by a comment',
+			input: `delete from final_rows \\\n# all of them\n${write}`,
+			outcomes: ['failed: delete from final_rows', `not-run: ${write}`],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a comment follows'),
+		},
+		{
+			name: '--eval ending with a backslash',
+			evaluated: `${write} \\`,
+			outcomes: [`failed: ${write}`],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: '--eval with a comment first',
+			evaluated: `# copy\n\n${write}`,
+			outcomes: [`executed: ${write}`],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: '--eval with a comment before raw SQL',
+			evaluated: '# copy\n!INSERT INTO final_rows VALUES (1)',
+			outcomes: ['executed: !INSERT INTO final_rows VALUES (1)'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: '--eval with a comment only',
+			evaluated: '# nothing',
+			outcomes: [],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a write that is not confirmed',
+			input: 'insert into final_rows set id = 1',
+			outcomes: ['compiled: insert into final_rows set id = 1'],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a bang inside a comment',
+			input: 'insert into final_rows set id = 1 # go!',
+			outcomes: ['compiled: insert into final_rows set id = 1 # go!'],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'an apostrophe in a comment before the bang',
+			evaluated: "insert into final_rows # it's one\nset id = 1!",
+			outcomes: ["executed: insert into final_rows # it's one\nset id = 1!"],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'an apostrophe in the comment of a continued write',
+			input: "insert into final_rows set id = 1 # don't skip \\\n| select id!",
+			outcomes: [
+				"executed: insert into final_rows set id = 1 # don't skip \n| select id!",
+			],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a bang and a doubled quote inside a string',
+			input: "insert into final_rows set id = 1, note = 'it''s!'!",
+			outcomes: [
+				"executed: insert into final_rows set id = 1, note = 'it''s!'!",
+			],
+			exit: 0,
+			stored: [1],
+			note: "it's!",
+		},
+		{
+			name: 'a dollar-quoted body on one line',
+			input: '!DO $tag$ BEGIN INSERT INTO final_rows VALUES (1); END $tag$;',
+			outcomes: [
+				'executed: !DO $tag$ BEGIN INSERT INTO final_rows VALUES (1); END $tag$;',
+			],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a dollar-quoted body cut by a blank line',
+			input: `!DO $tag$ BEGIN \\\n\nEND $tag$;\n${write}`,
+			outcomes: [
+				'failed: !DO $tag$ BEGIN',
+				'not-run: END $tag$;',
+				`not-run: ${write}`,
+			],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a statement after .exit',
+			input: `.exit\n${write}`,
+			outcomes: ['executed: .exit', `not-run: ${write}`],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'an unfinished text after .quit',
+			input: `${write}\n.QUIT\nnotes \\\n`,
+			outcomes: [`executed: ${write}`, 'executed: .QUIT', 'not-run: notes'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'an empty line continued by .exit, then an unfinished text',
+			input: `${write}\n\\\n.exit\nnotes \\\n# end`,
+			outcomes: [`executed: ${write}`, 'executed: \n.exit', 'not-run: notes'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'an empty --eval',
+			evaluated: '',
+			outcomes: [],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: '--eval, then --input',
+			evaluated: write,
+			input: 'insert into final_rows set id = 2!',
+			outcomes: [
+				`executed: ${write}`,
+				'executed: insert into final_rows set id = 2!',
+			],
+			exit: 0,
+			stored: [1, 2],
+		},
+		{
+			name: 'an unfinished --eval, then --input',
+			evaluated: 'delete from final_rows \\',
+			input: write,
+			outcomes: ['failed: delete from final_rows', `not-run: ${write}`],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a write after a database error',
+			input: `!SELECT nope\n${write}`,
+			outcomes: ['failed: !SELECT nope', `executed: ${write}`],
+			exit: 1,
+			stored: [1],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a transaction left open',
+			input: `.begin\n${write}`,
+			outcomes: ['executed: .begin', `executed: ${write}`],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+		},
+		{
+			name: 'a transaction left open by .exit',
+			input: `.begin\n${write}\n.exit`,
+			outcomes: ['executed: .begin', `executed: ${write}`, 'executed: .exit'],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+		},
+		{
+			name: 'a raw transaction left open',
+			input: '!BEGIN; INSERT INTO final_rows VALUES (1)',
+			outcomes: ['executed: !BEGIN; INSERT INTO final_rows VALUES (1)'],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+		},
+		{
+			name: 'a raw transaction committed',
+			input: '!BEGIN; INSERT INTO final_rows VALUES (1)\n!COMMIT',
+			outcomes: [
+				'executed: !BEGIN; INSERT INTO final_rows VALUES (1)',
+				'executed: !COMMIT',
+			],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'an open transaction that wrote nothing',
+			input: '.begin\nfinal_rows | select id',
+			outcomes: ['executed: .begin', 'executed: final_rows | select id'],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a committed transaction',
+			input: `.begin\n${write}\n.commit`,
+			outcomes: ['executed: .begin', `executed: ${write}`, 'executed: .commit'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a transaction rolled back on purpose',
+			input: `.begin\n${write}\n.rollback`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: .rollback',
+			],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a commit after an error, then a new transaction',
+			input: `.begin\n${write}\n!SELECT nope\n.commit\n.begin\ninsert into final_rows set id = 2!\n.commit`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+				'failed: .commit',
+				'executed: .begin',
+				'executed: insert into final_rows set id = 2!',
+				'executed: .commit',
+			],
+			exit: 1,
+			stored: [2],
+			failure: 'Database error: column "nope" does not exist',
+		},
+	];
+
+	async function prepare(): Promise<{
+		directory: string;
+		schema: string;
+		databaseUrl: string;
+	}> {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${quoteIdent(schema)}.final_rows (id integer PRIMARY KEY, note text)`,
+		);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ final_rows: { id: { type: 'integer', primaryKey: true }, note: { type: 'text', nullable: true } } });\n",
+		);
+		const url = new URL(databaseUrl);
+		url.searchParams.set('options', `-c search_path=${schema}`);
+		return { directory, schema, databaseUrl: url.toString() };
+	}
+
+	async function storedIds(schema: string): Promise<number[]> {
+		const pool = await getTestPool();
+		const { rows } = await pool.query<{ id: number }>(
+			`SELECT id FROM ${quoteIdent(schema)}.final_rows ORDER BY id`,
+		);
+		return rows.map(({ id }) => id);
+	}
+
+	it.each(rows)(
+		'$name',
+		async (row) => {
+			const { directory, schema, databaseUrl } = await prepare();
+			await writeFile(join(directory, 'input.dbsp'), row.input ?? '');
+			const result = execute(directory, [
+				'repl',
+				'--db',
+				databaseUrl,
+				'--format',
+				'json',
+				...(row.evaluated === undefined ? [] : ['--eval', row.evaluated]),
+				...(row.input === undefined ? [] : ['--input', 'input.dbsp']),
+			]);
+			const report = JSON.parse(result.stdout) as {
+				queries: { query: string; status: string; error?: string }[];
+				summary: Record<string, number>;
+				error?: string;
+			};
+			expect(
+				report.queries.map(({ query, status }) => `${status}: ${query}`),
+			).toEqual(row.outcomes);
+			const count = (status: string) =>
+				row.outcomes.filter((outcome) => outcome.startsWith(`${status}:`))
+					.length;
+			expect(report.summary).toEqual({
+				executed: count('executed'),
+				compiled: count('compiled'),
+				failed: count('failed'),
+				notRun: count('not-run'),
+			});
+			expect(report.error).toBe(row.error);
+			expect(
+				report.queries.find(({ status }) => status === 'failed')?.error,
+			).toBe(row.failure);
+			expect(result.status).toBe(row.exit);
+			expect(await storedIds(schema)).toEqual(row.stored);
+			if (row.note !== undefined) {
+				const pool = await getTestPool();
+				const { rows } = await pool.query<{ note: string }>(
+					`SELECT note FROM ${quoteIdent(schema)}.final_rows`,
+				);
+				expect(rows).toEqual([{ note: row.note }]);
+			}
+		},
+		60_000,
+	);
+
+	it('names the open transaction in the text report', async () => {
+		const { directory, databaseUrl } = await prepare();
+		await writeFile(join(directory, 'input.dbsp'), `.begin\n${write}`);
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--input',
+			'input.dbsp',
+		]);
+		expect(result.status).toBe(1);
+		expect(result.stderr.trim()).toBe(`❌ ${uncommitted}`);
+	}, 60_000);
+
+	it('reads a pipe and ends the text report with the counts', async () => {
+		const { directory, schema, databaseUrl } = await prepare();
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			`${write}\ninsert into final_rows set id = 2\n!SELECT nope\n.exit\ninsert into final_rows set id = 3!\n`,
+		);
+		const cliPath = fileURLToPath(
+			new URL('../../packages/cli/src/index.ts', import.meta.url),
+		);
+		const result = spawnSync(
+			'sh',
+			[
+				'-c',
+				'cat input.dbsp | "$0" --import tsx "$1" repl --db "$2" --input /dev/stdin',
+				process.execPath,
+				cliPath,
+				databaseUrl,
+			],
+			{ cwd: directory, encoding: 'utf8' },
+		);
+		const lines = result.stdout.trimEnd().split('\n');
+		expect(lines.at(-1)).toBe(
+			'Statements: 2 executed, 1 compiled only, 1 failed, 1 not run',
+		);
+		expect(lines).toContain('Compiled only: not sent to the database.');
+		expect(
+			lines.slice(lines.indexOf('> insert into final_rows set id = 3!')),
+		).toEqual([
+			'> insert into final_rows set id = 3!',
+			'Not run: the batch ended before this statement.',
+			'',
+			'Statements: 2 executed, 1 compiled only, 1 failed, 1 not run',
+		]);
+		expect(result.status).toBe(1);
+		expect(await storedIds(schema)).toEqual([1]);
+	}, 60_000);
+
+	it('compiles without a database and executes nothing', async () => {
+		const { directory } = await prepare();
+		const result = execute(directory, ['repl', '--eval', write]);
+		expect(result.status, result.stderr).toBe(0);
+		expect(result.stdout.trimEnd().split('\n').at(-1)).toBe(
+			'Statements: 0 executed, 1 compiled only, 0 failed, 0 not run',
+		);
+	}, 60_000);
+
+	it('fails an assertion whose statement did not run', async () => {
+		const { directory } = await prepare();
+		await writeFile(join(directory, 'input.dbsp'), '.exit\n!SELECT 1\n');
+		await writeFile(
+			join(directory, 'input.assert.dbsp'),
+			'--- query: 1\nsuccess: false\n',
+		);
+		const args = [
+			'repl',
+			'--input',
+			'input.dbsp',
+			'--assert',
+			'input.assert.dbsp',
+		];
+		const text = execute(directory, args);
+		expect(text.status).toBe(1);
+		expect(text.stdout).toContain('Summary: 0/1 passed');
+		expect(text.stdout).toContain('Not evaluated: the statement did not run');
+		const json = execute(directory, [...args, '--format', 'json']);
+		expect(json.status).toBe(1);
+		expect(JSON.parse(json.stdout).assertions).toMatchObject({
+			total: 1,
+			passed: 0,
+			failed: 1,
+			results: [
+				{
+					assertions: [
+						{
+							type: 'success',
+							passed: false,
+							message: 'Not evaluated: the statement did not run',
+						},
+					],
+				},
+			],
+		});
+	}, 60_000);
 });
