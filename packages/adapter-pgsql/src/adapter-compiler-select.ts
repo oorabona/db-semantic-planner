@@ -6,7 +6,10 @@ import { lowerResolvedIncludes } from './resolved-include-decisions.js';
  * @internal
  */
 
-import { countDistinctRelationPathsByName } from '@dbsp/core/internal';
+import {
+	countDistinctRelationPathsByName,
+	getDeclaringModel,
+} from '@dbsp/core/internal';
 import type {
 	BatchValuesJoinPayload,
 	CompiledQuery,
@@ -408,7 +411,6 @@ function compileJoinIntents(
 				relationTargetProjections: deps.relationTargetProjections,
 			}),
 			...(deps.model !== undefined && { model: deps.model }),
-			typeLookupModel: deps.typeLookupModel,
 			...(deps.dialectCapabilities !== undefined && {
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
@@ -1181,7 +1183,6 @@ export function compileSelectEnvelope<T = unknown>(
 		...(resolvedModelForCompiler != null && {
 			model: resolvedModelForCompiler,
 		}),
-		typeLookupModel: deps.typeLookupModel,
 		compileNestedSelect: nestedSelectCompiler(options, deps),
 	};
 
@@ -1571,6 +1572,7 @@ export function nestedSelectCompiler(
 							...named.get(enclosing.alias),
 							binding,
 							emittedAs: enclosing.alias,
+							model: getDeclaringModel(enclosing),
 						};
 					}),
 				),
