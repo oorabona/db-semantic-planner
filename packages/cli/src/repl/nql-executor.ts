@@ -192,6 +192,14 @@ const MUTATION_TYPES = {
 	upsert_select: 'upsert',
 } as const satisfies Record<MutationIntent['type'], IntentSummary['type']>;
 
+/** A write that copies a table or a bind runs here only as a step of a program. */
+function refuseWriteFrom(mutation: MutationIntent | undefined): void {
+	if (mutation?.type === 'insert_from')
+		throw new NqlCompileError('Use orm.nql to execute INSERT FROM.');
+	if (mutation?.type === 'upsert_from')
+		throw new NqlCompileError('Use orm.nql to execute UPSERT FROM.');
+}
+
 /**
  * Compile NQL to SQL without executing
  *
@@ -248,6 +256,8 @@ export async function compileNqlToSql(
 			writes && hasBindings
 				? createNqlProgram(nql, model, adapter, options?.schemaName).dump()
 				: undefined;
+		if (program !== undefined && program.sequence === undefined)
+			refuseWriteFrom(compiled.mutation);
 		const read =
 			compiled.query && program === undefined
 				? compileNqlRead(
@@ -369,11 +379,8 @@ export async function compileNqlToSql(
 					intent: extractIntentSummary(compiled, 'upsert'),
 				};
 			}
-			case 'insert_from':
-				throw new NqlCompileError('Use orm.nql to execute INSERT FROM.');
-			case 'upsert_from':
-				throw new NqlCompileError('Use orm.nql to execute UPSERT FROM.');
 			default:
+				refuseWriteFrom(mutation);
 				throw new NqlCompileError(
 					`Unknown mutation type: ${JSON.stringify(mutation)}`,
 				);

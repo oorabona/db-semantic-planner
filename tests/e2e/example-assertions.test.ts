@@ -776,6 +776,18 @@ describe('REPL terminal NQL mutations', () => {
 			'NQL compile error: Use orm.nql to execute UPSERT FROM.',
 			seededFinal,
 		],
+		[
+			'an insert-from of a read binding',
+			'source_rows | select id, score | bind picked\ninsert into final_rows from picked | select id, score',
+			'NQL compile error: Use orm.nql to execute INSERT FROM.',
+			[],
+		],
+		[
+			'an upsert-from of a read binding',
+			'source_rows | select id, score | bind picked\nupsert into final_rows on id from picked | select id, score',
+			'NQL compile error: Use orm.nql to execute UPSERT FROM.',
+			seededFinal,
+		],
 	])('refuses %s before SQL', async (_name, input, diagnostic, initialRows) => {
 		if (initialRows.length === 0) {
 			await (await getTestPool()).query(

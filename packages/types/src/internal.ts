@@ -141,8 +141,8 @@ export type ServerTextAnswer = {
 		readonly name: string;
 		readonly dataTypeID: number;
 	}[];
-	/** The text of each cell, by position. */
-	readonly rows: readonly (readonly (string | null)[])[];
+	/** The text of each cell, by position. The receiver may change them. */
+	readonly rows: (string | null)[][];
 	readonly rowCount: number;
 };
 export type ServerTextReceiver = (answer: ServerTextAnswer) => void;

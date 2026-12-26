@@ -304,14 +304,16 @@ employees | select id, name | order by id!
 ```
 
 In an `--input` file, end each line but the last with ` \`. The `!` at the end confirms the run; without it, the program
-is only shown. A program whose only write is its last statement is sent as one SQL statement, and has no `sequence`.
+is only shown. When only the last statement writes, and has no bind of its own, the program is sent as one SQL statement
+and has no `sequence`. One statement that is an `insert into ... from` or an `upsert into ... from` is refused: use
+`orm.nql`.
 
 - **Transaction.** The program runs in one transaction: when a statement fails, nothing that the program wrote stays. After
   `.begin` or `!BEGIN`, it runs in your transaction, and you commit it. The result of a program without your
   transaction is shown after PostgreSQL has confirmed the commit. If the connection is lost during the commit, the error
   is shown, but the commit may have succeeded: look at your data before you run the program again.
 - **Result.** The rows shown are those of the last statement. When it is a write that returns no
-  rows, a session shows how many rows all the writes changed.
+  columns, a session shows how many rows all the writes changed.
 - **SQL.** The reports and the views show each statement of the program, with its bind. The JSON report has them in
   `sequence`; its `sql` and `params`, and the assertions on them, are those of the last statement. A read that is bound and
   not kept from before a write is in the list too, but PostgreSQL receives it as a `WITH` clause of the statements after
@@ -330,7 +332,13 @@ kept from before a write:
   `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its connection closes,
   after an error or a pause of 30 seconds;
 - an array that contains NULL, after `SET array_nulls = off`;
-- an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind.
+- an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
+- more than about 536 million characters in one bind, the longest text of Node.js: bind fewer columns or rows.
+
+Some settings of the session can also change a value of such a bind without an error: a floating-point number when
+`extra_float_digits` is 0 or less, a NULL in a domain over an array when `array_nulls` is off, and a `regclass`, an
+`interval` or a `money` when the program changes `search_path`, `IntervalStyle` or `lc_monetary`. The default settings
+keep every value. See [the rows of a binding](../nql/index.md#typescript-tag-mutations).
 
 ## `.dump` and `.load` do not copy a table
 

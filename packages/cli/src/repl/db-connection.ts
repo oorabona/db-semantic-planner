@@ -181,6 +181,7 @@ export async function createDbConnection(
 	// every statement is refused until the user ends the transaction.
 	let txClient: pg.PoolClient | null = null;
 	let closing = false;
+	let programInTransaction: Promise<void> | undefined;
 
 	/**
 	 * Keep the client while its transaction is open, or give it back. A driver
@@ -347,6 +348,11 @@ export async function createDbConnection(
 				...(dbCasing !== undefined && { dbCasing }),
 			});
 			let failure: unknown;
+			let ended = (): void => {};
+			if (held)
+				programInTransaction = new Promise((resolve) => {
+					ended = resolve;
+				});
 			try {
 				await createNqlProgram(nql, model, adapter, schemaName, {
 					beforeStatement: assertNotClosing,
@@ -355,10 +361,7 @@ export async function createDbConnection(
 					},
 					answer({ fields, rows, rowCount }, includes) {
 						shown = {
-							...readRows(
-								rows.map((row) => [...row]),
-								fields,
-							),
+							...readRows(rows, fields),
 							rowCount,
 						};
 						showIncluded({ ...shown, executionTimeMs: 0 }, includes);
@@ -368,6 +371,7 @@ export async function createDbConnection(
 				failure = error;
 				throw describeLoss(client, error);
 			} finally {
+				ended();
 				if (!held) releasePgCheckout(client, failure);
 			}
 			if (shown === undefined)
@@ -398,6 +402,8 @@ export async function createDbConnection(
 		async close(): Promise<void> {
 			// A statement in progress gives its client back itself.
 			closing = true;
+			// A program ends its savepoint before the transaction is rolled back.
+			await programInTransaction;
 			const client = txClient;
 			if (client) {
 				try {
