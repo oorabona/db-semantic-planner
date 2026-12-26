@@ -22,6 +22,7 @@ import {
 import { parsePostgresUrl } from '../../packages/gui/sidecar/profile-resolver.js';
 import {
 	handleExecuteNQL,
+	handleExecuteSQL,
 	handleFetchMore,
 } from '../../packages/gui/sidecar/query-executor.js';
 import { handleSchemaDiff } from '../../packages/gui/sidecar/schema-diff-handler.js';
@@ -169,6 +170,42 @@ describe('#420 GUI live comparator', () => {
 		expect(
 			result.upSQL.filter((statement) => statement.includes('"job_runs"')),
 		).toEqual([]);
+	});
+});
+
+describe('GUI result pages', () => {
+	const descending = Array.from({ length: 6500 }, (_, i) => 6500 - i);
+	it.each([
+		{
+			name: 'a descending id',
+			sql: 'SELECT i AS id FROM generate_series(1, 6500) AS i ORDER BY i DESC',
+			params: [],
+			expected: descending,
+		},
+		{
+			name: 'another column, with a parameter',
+			// The even ids come first, each half in descending order.
+			sql: 'SELECT i AS id, i % 2 AS odd FROM generate_series(1, $1::int) AS i ORDER BY odd, i DESC',
+			params: [6500],
+			expected: [
+				...descending.filter((id) => id % 2 === 0),
+				...descending.filter((id) => id % 2 === 1),
+			],
+		},
+	])('reads 6500 rows ordered by $name', async ({ sql, params, expected }) => {
+		let page = await handleExecuteSQL(
+			{ connectionId: connectionId!, sql, params, maxRows: 1000 },
+			getPool,
+		);
+		const ids = page.rows.map(({ id }) => id);
+		while (page.cursorId !== undefined) {
+			// The editor offers the next page only on a truncated result.
+			expect(page.truncated).toBe(true);
+			page = await handleFetchMore({ cursorId: page.cursorId }, getPool);
+			ids.push(...page.rows.map(({ id }) => id));
+		}
+		expect(page.truncated).toBe(false);
+		expect(ids).toEqual(expected);
 	});
 });
 
