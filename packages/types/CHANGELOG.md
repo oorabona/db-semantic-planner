@@ -1,5 +1,17 @@
 # Changelog
 
+## [11.1.1](https://github.com/oorabona/db-semantic-planner/compare/types-v11.1.0...types-v11.1.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cli:** Run the statements of a program that writes one after the other ([#2218](https://github.com/oorabona/db-semantic-planner/issues/2218)) ([110dff7](https://github.com/oorabona/db-semantic-planner/commit/110dff72a0d209f1b961dd00e775af82caa0a14b))
+* **core,adapter-pgsql:** Order an include by a UNIQUE constraint of several columns ([#2196](https://github.com/oorabona/db-semantic-planner/issues/2196)) ([5e4705d](https://github.com/oorabona/db-semantic-planner/commit/5e4705d2d870ecd0e14a1f70071d73f63fd592bc)), closes [#2172](https://github.com/oorabona/db-semantic-planner/issues/2172)
+* **core,types,cli:** Announce no CTE that the statement lacks ([#2189](https://github.com/oorabona/db-semantic-planner/issues/2189)) ([97dc809](https://github.com/oorabona/db-semantic-planner/commit/97dc8094f3d8482cc016e43c8611059c85ffb92c)), closes [#2182](https://github.com/oorabona/db-semantic-planner/issues/2182)
+* **nql:** Compile or refuse by name the expressions and columns NQL misread ([#2210](https://github.com/oorabona/db-semantic-planner/issues/2210)) ([22e3f31](https://github.com/oorabona/db-semantic-planner/commit/22e3f31891bc17fc313fa25db4c95cc50c028117)), closes [#2009](https://github.com/oorabona/db-semantic-planner/issues/2009) [#1109](https://github.com/oorabona/db-semantic-planner/issues/1109) [#2045](https://github.com/oorabona/db-semantic-planner/issues/2045) [#1858](https://github.com/oorabona/db-semantic-planner/issues/1858) [#2000](https://github.com/oorabona/db-semantic-planner/issues/2000) [#1876](https://github.com/oorabona/db-semantic-planner/issues/1876) [#1845](https://github.com/oorabona/db-semantic-planner/issues/1845)
+* **types,adapter-pgsql:** Keep the exact rows of a bind between statements ([#2213](https://github.com/oorabona/db-semantic-planner/issues/2213)) ([8f505cc](https://github.com/oorabona/db-semantic-planner/commit/8f505ccc6b0e2855fc6b8adc852b5e002aeeafb8)), closes [#2181](https://github.com/oorabona/db-semantic-planner/issues/2181) [#2183](https://github.com/oorabona/db-semantic-planner/issues/2183) [#1645](https://github.com/oorabona/db-semantic-planner/issues/1645)
+* **types,nql,core,docs:** Run a final with or set operation after a write ([#2215](https://github.com/oorabona/db-semantic-planner/issues/2215)) ([158b000](https://github.com/oorabona/db-semantic-planner/commit/158b000c01b40cfccb8f434e46ee85bd364353a8))
+
 ## [11.1.0](https://github.com/oorabona/db-semantic-planner/compare/types-v11.0.0...types-v11.1.0) (2026-12-25)
 
 
