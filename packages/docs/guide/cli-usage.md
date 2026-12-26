@@ -316,8 +316,8 @@ and has no `sequence`. One statement that is an `insert into ... from` or an `up
   columns, a session shows how many rows all the writes changed.
 - **SQL.** The reports and the views show each statement of the program, with its bind. The JSON report has them in
   `sequence`; its `sql` and `params`, and the assertions on them, are those of the last statement. A read that is bound and
-  not kept from before a write is in the list too, but PostgreSQL receives it as a `WITH` clause of the statements after
-  it. The rows of a write, and of a read kept from before a write, are not known before the run, so the SQL shown reads
+  not kept from before a write is in the list too, but it is not sent alone: a later statement can hold it as a `WITH`
+  clause. The rows of a write, and of a read kept from before a write, are not known before the run, so the SQL shown reads
   them from an empty list, also after the run.
 - **Plan.** With `.explain on`, a program that writes and ends with a read is refused, because it has no single plan. On
   PostgreSQL 16 or later, turn explain mode off, enter the program without `!`, and send `EXPLAIN (GENERIC_PLAN)` with
@@ -333,7 +333,10 @@ kept from before a write:
   after an error or a pause of 30 seconds;
 - an array that contains NULL, after `SET array_nulls = off`;
 - an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
-- more than about 536 million characters in one bind, the longest text of Node.js: bind fewer columns or rows.
+- a bind of more than about 536 million UTF-16 code units once written as JSON, the longest string of Node.js: bind
+  fewer columns or rows;
+- an array in a bind that is read before a write with both `order by` and a row lock such as `for update`: leave the
+  array, the order or the lock out of the bind.
 
 Some settings of the session can also change a value of such a bind without an error: a floating-point number when
 `extra_float_digits` is 0 or less, a NULL in a domain over an array when `array_nulls` is off, and a `regclass`, an

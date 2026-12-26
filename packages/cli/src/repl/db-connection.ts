@@ -339,14 +339,6 @@ export async function createDbConnection(
 			// pool goes back at its end, the client of an open transaction stays.
 			const held = txClient !== null;
 			const client = txClient ?? (await connectPgCheckout(pool));
-			keepPgCheckoutExclusive(client);
-			const adapter = createPgAdapter(client, {
-				borrowedClient: true,
-				managedTransactions: true,
-				model,
-				...(schemaName !== undefined && { schemaName }),
-				...(dbCasing !== undefined && { dbCasing }),
-			});
 			let failure: unknown;
 			let ended = (): void => {};
 			if (held)
@@ -354,12 +346,22 @@ export async function createDbConnection(
 					ended = resolve;
 				});
 			try {
+				keepPgCheckoutExclusive(client);
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					managedTransactions: true,
+					model,
+					...(schemaName !== undefined && { schemaName }),
+					...(dbCasing !== undefined && { dbCasing }),
+				});
 				await createNqlProgram(nql, model, adapter, schemaName, {
 					beforeStatement: assertNotClosing,
 					written(rowCount) {
 						affectedRows += rowCount;
 					},
 					answer({ fields, rows, rowCount }, includes) {
+						// Closed during the last statement: nothing is committed.
+						assertNotClosing();
 						shown = {
 							...readRows(rows, fields),
 							rowCount,

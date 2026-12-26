@@ -93,7 +93,7 @@ describe('the SQL of a program that writes', () => {
 				kind: 'mutation',
 				bindName: 'w',
 				sql: 'DELETE FROM employees RETURNING employees.id AS id',
-				params: [],
+				params: [3],
 			},
 			{
 				kind: 'query',
@@ -110,6 +110,38 @@ describe('the SQL of a program that writes', () => {
 			outputLayout,
 			planVerbosity: 'normal',
 		} as never);
+	it.each(['full', 'compact'] as const)(
+		'counts the rows of all its writes in the %s layout',
+		(outputLayout) => {
+			const text = renderToString(
+				createElement(ConversationView, {
+					entries: [
+						{
+							id: 1,
+							input: '',
+							events: [
+								{
+									type: 'execution-result',
+									result: {
+										rows: [],
+										columns: [],
+										rowCount: 3,
+										affectedRows: 5,
+										executionTimeMs: 5,
+									},
+									query,
+								},
+							],
+						},
+					],
+					outputLayout,
+					planVerbosity: 'normal',
+				} as never),
+			);
+			expect(text).toContain('5 rows affected');
+		},
+	);
+
 	it.each([
 		['the full layout', conversation('full')],
 		['the sql layout', conversation('sql')],
@@ -118,7 +150,7 @@ describe('the SQL of a program that writes', () => {
 			.replaceAll(/[│┌┐└┘─]/g, ' ')
 			.replaceAll(/\s+/g, ' ');
 		expect(text).toContain(
-			'Statement 1 of 2, bind w: DELETE FROM employees RETURNING employees.id AS id Statement 2 of 2: SELECT w.id FROM w WHERE w.id = $1 Parameters: [7] The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.',
+			'Statement 1 of 2, bind w: DELETE FROM employees RETURNING employees.id AS id Parameters: [3] Statement 2 of 2: SELECT w.id FROM w WHERE w.id = $1 Parameters: [7] The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.',
 		);
 	});
 });

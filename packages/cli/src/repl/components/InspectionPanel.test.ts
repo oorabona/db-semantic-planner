@@ -26,7 +26,7 @@ it.each(['sql', 'dump'] as const)(
 							kind: 'query',
 							bindName: 'old',
 							sql: 'SELECT employees.id FROM employees',
-							params: [],
+							params: [3],
 						},
 						{ kind: 'mutation', sql: 'DELETE FROM employees', params: [] },
 						{ kind: 'query', ...last },
@@ -40,7 +40,7 @@ it.each(['sql', 'dump'] as const)(
 			.replaceAll(/[│┌┐└┘─]/g, ' ')
 			.replaceAll(/\s+/g, ' ');
 		expect(text).toContain(
-			'Statement 1 of 3, bind old: SELECT employees.id FROM employees Statement 2 of 3: DELETE FROM employees Statement 3 of 3: SELECT old.id FROM old WHERE old.id = $1 Parameters: [7] The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.',
+			'Statement 1 of 3, bind old: SELECT employees.id FROM employees Parameters: [3] Statement 2 of 3: DELETE FROM employees Statement 3 of 3: SELECT old.id FROM old WHERE old.id = $1 Parameters: [7] The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.',
 		);
 	},
 );

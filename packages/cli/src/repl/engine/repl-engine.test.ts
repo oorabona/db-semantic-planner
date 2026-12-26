@@ -403,16 +403,19 @@ describe('ReplEngine', () => {
 							}),
 						},
 					]);
-					events.length = 0;
-					await engine.submit(
-						`${write.split('\n')[0]}\ntarget_rows | select id | union (copied | select id)!`,
-					);
-					expect(events).toEqual([
-						{
-							type: 'query-result',
-							result: expect.objectContaining({ error: noPlan }),
-						},
-					]);
+					for (const last of [
+						'target_rows | select id | union (copied | select id)',
+						'with t as (target_rows | select id) t | select id',
+					]) {
+						events.length = 0;
+						await engine.submit(`${write.split('\n')[0]}\n${last}!`);
+						expect(events).toEqual([
+							{
+								type: 'query-result',
+								result: expect.objectContaining({ error: noPlan }),
+							},
+						]);
+					}
 					const single = 'insert into target_rows set id = 1!';
 					const [bindingLine] = write.split('\n');
 					await engine.submit(single);
