@@ -8744,16 +8744,19 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					query.mock.calls.flatMap(([body, values]: readonly unknown[]) =>
 						submittedSql(body)?.startsWith(`WITH written(${column})`)
 							? [
-									JSON.parse(
-										((body as { values?: unknown[] }).values ??
-											(values as unknown[]))[0] as string,
-									) as { c0: string }[],
+									[
+										submittedSql(body),
+										(body as { values?: unknown[] }).values ?? values,
+									] as [string, unknown[]],
 								]
 							: [],
 					),
 				);
 			expect(boundRows('doc')).toStrictEqual([
-				ids.map(() => ({ c0: escaped })),
+				[
+					'WITH written(doc) AS (SELECT NULL::jsonb AS doc WHERE false UNION ALL SELECT CAST(nql_binding_input.c0 AS jsonb) AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 pg_catalog.text)) SELECT written.doc FROM written',
+					[JSON.stringify(ids.map(() => ({ c0: escaped })))],
+				],
 			]);
 			expect((await client.query(`SELECT 1 FROM ${scope}.docs`)).rowCount).toBe(
 				0,
@@ -8775,10 +8778,13 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					),
 			);
 			expect(materializedIds).toHaveLength(2);
-			for (const rows of boundRows('id'))
+			for (const [, values] of boundRows('id')) {
+				expect(values).toHaveLength(1);
+				const rows: { c0: string }[] = JSON.parse(values[0] as string);
 				expect(rows.map(({ c0 }) => c0).sort()).toStrictEqual(
 					ids.map(String).sort(),
 				);
+			}
 			for (const sql of materializedIds) {
 				expect(sql).toMatch(/nql_binding_input\(c0 (?:int4|integer)\)/);
 			}

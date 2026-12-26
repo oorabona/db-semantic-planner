@@ -446,14 +446,17 @@ insert into copied from saved | select id`.all();
 						(SELECT count(*)::integer FROM ${scope}.copied) AS copied`)
 				).rows,
 			).toStrictEqual([{ zone: 'old', copied: 0 }]);
-			await pool.query("SET TimeZone = 'UTC'");
-			expect(await copy('UTC')).toStrictEqual([{ id: 1 }]);
-			expect(
-				(
-					await pool.query(`SELECT pg_catalog.array_send(s.dates) = pg_catalog.array_send(c.dates) AS equal
-						FROM ${scope}.source s JOIN ${scope}.copied c USING (id)`)
-				).rows,
-			).toStrictEqual([{ equal: true }]);
+			// The same abbreviation, read back in the zone that wrote it.
+			for (const zone of ['America/Chicago', 'UTC']) {
+				await pool.query(`SET TimeZone = '${zone}'; TRUNCATE ${scope}.copied`);
+				expect(await copy(zone)).toStrictEqual([{ id: 1 }]);
+				expect(
+					(
+						await pool.query(`SELECT pg_catalog.array_send(s.dates) = pg_catalog.array_send(c.dates) AS equal
+							FROM ${scope}.source s JOIN ${scope}.copied c USING (id)`)
+					).rows,
+				).toStrictEqual([{ equal: true }]);
+			}
 		} finally {
 			await pool.query(
 				`RESET datestyle; RESET TimeZone; DROP SCHEMA IF EXISTS ${scope} CASCADE`,

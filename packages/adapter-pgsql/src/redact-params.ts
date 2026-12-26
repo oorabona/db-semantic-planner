@@ -7,7 +7,7 @@
  * placeholder. Non-string values are passed through unchanged.
  *
  * The rows of an NQL bind are one JSON parameter. It is replaced as a whole
- * when one of its cells matches. A document or a number is also compared as
+ * when one of its cells matches. A JSON text is also compared as
  * `JSON.stringify` writes it, without the spaces that PostgreSQL keeps or adds.
  */
 
@@ -75,10 +75,9 @@ function boundCells(value: unknown): string[] {
 		for (const [index, [key, cell]] of entries.entries()) {
 			if (key !== `c${index}`) return [];
 			if (typeof cell === 'string') cells.push(cell, ...compactJson(cell));
-			else if (Array.isArray(cell) && cell.length === 3) {
-				// An array travels as its text, its binary form and the encoding.
+			else if (isArrayCell(cell)) {
 				cells.push(JSON.stringify(cell));
-				if (typeof cell[0] === 'string')
+				if (cell[0] !== null)
 					cells.push(Buffer.from(cell[0], 'base64').toString());
 			} else if (cell !== null) return [];
 		}
@@ -86,8 +85,19 @@ function boundCells(value: unknown): string[] {
 	return cells;
 }
 
+/** An array travels as its text, its binary form and the encoding. */
+function isArrayCell(cell: unknown): cell is [string | null, string, string] {
+	return (
+		Array.isArray(cell) &&
+		cell.length === 3 &&
+		(cell[0] === null || typeof cell[0] === 'string') &&
+		typeof cell[1] === 'string' &&
+		typeof cell[2] === 'string'
+	);
+}
+
 function compactJson(text: string): string[] {
-	if (!/^\s*[[{"\d-]/.test(text)) return [];
+	if (!/^\s*(?:[[{"\d-]|(?:true|false)\s*$)/.test(text)) return [];
 	try {
 		return [JSON.stringify(JSON.parse(text))];
 	} catch {

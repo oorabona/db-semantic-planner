@@ -10,7 +10,7 @@ import {
 	redactParams,
 } from '@dbsp/adapter-pgsql';
 import { createHookManager, createOrm, eq, schema } from '@dbsp/core';
-import pg from 'pg';
+import pg, { type Connection, type PoolClient } from 'pg';
 import {
 	afterAll,
 	beforeAll,
@@ -1210,7 +1210,7 @@ describe('rows of a bind in a later statement (#2181, #2183)', () => {
 			).rejects.toMatchObject({
 				name: 'InvalidOperationError',
 				message:
-					'Invalid NQL binding w: its rows are longer than one JavaScript string, about 512 MB. Bind fewer columns or rows, or copy rows with one insert ... from statement',
+					'Invalid NQL binding w: its rows are longer than one JavaScript string, about 536 million characters. Bind fewer columns or rows, or copy rows with one insert ... from statement',
 			});
 		} finally {
 			spy.mockRestore();
@@ -1466,16 +1466,53 @@ insert into old_events from w | select id`.all(),
 		'accepts infinity and SQL NULL dates of a %s outside the ISO style',
 		async (source) => {
 			await pool.query("SET datestyle = 'SQL, MDY'");
-			await pool.query(`UPDATE ${SCOPE}.events SET at = NULL`);
-			await run(
-				boundOrm(),
-				`${produce(source, 'id, at, at_infinity, day_infinity')}insert into old_events from w | select id`,
-			);
-			expect(
-				await texts('old_events', ['at', 'at_infinity', 'day_infinity']),
-			).toStrictEqual([
-				{ id: 1, at: null, at_infinity: 'infinity', day_infinity: '-infinity' },
-			]);
+			for (const value of ['infinity', '-infinity', null]) {
+				await pool.query(
+					`UPDATE ${SCOPE}.events SET day = $1::text::date, at_bc = $1::text::timestamp, at = $1::text::timestamptz, at_domain = $1::text::timestamptz`,
+					[value],
+				);
+				await run(
+					boundOrm(),
+					`${produce(source, 'id, day, at_bc, at, at_domain')}insert into old_events from w | select id`,
+				);
+				expect(
+					await texts('old_events', ['day', 'at_bc', 'at', 'at_domain']),
+				).toStrictEqual([
+					{ id: 1, day: value, at_bc: value, at: value, at_domain: value },
+				]);
+				await pool.query(`TRUNCATE ${SCOPE}.old_events`);
+			}
+		},
+	);
+
+	it.each(SOURCES)(
+		'refuses a row of a %s whose text is missing and writes nothing',
+		async (source) => {
+			const client = await pool.connect();
+			const { connection } = client as PoolClient & { connection: Connection };
+			const removed = vi.fn();
+			const removeText = (row: { fields: (string | null | undefined)[] }) => {
+				if (row.fields[1] !== stored.note) return;
+				row.fields[1] = undefined;
+				removed();
+			};
+			connection.prependListener('dataRow', removeText);
+			client.release();
+			try {
+				await expect(
+					run(
+						boundOrm(),
+						`${produce(source, 'id, note')}insert into old_events from w | select id`,
+					),
+				).rejects.toThrow(
+					'Invalid NQL binding w.note: the text that PostgreSQL returned is missing',
+				);
+			} finally {
+				connection.off('dataRow', removeText);
+			}
+			expect(removed).toHaveBeenCalledTimes(1);
+			expect(await labels()).toStrictEqual([{ id: 1, label: 'old' }]);
+			expect(await texts('old_events', [])).toStrictEqual([]);
 		},
 	);
 
