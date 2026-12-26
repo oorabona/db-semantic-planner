@@ -3662,18 +3662,22 @@ type ReturnedColumn = {
 	readonly array?: ReturnedArrayCell;
 };
 
-/** The text of every row of a bind, or nothing when one row carries none. */
+const MISSING_ROW_TEXT = 'the text that PostgreSQL returned is missing';
+
+/** The text of every row of a bind, or nothing when no row carries any. */
 function returnedRowTexts(
+	name: string,
 	binding: NqlRuntimeBinding,
 ): readonly ReturnedRowText[] | undefined {
-	const texts: ReturnedRowText[] = [];
-	for (const row of binding.rows) {
-		const text = issuedValueMark(row, NQL_BINDING_ROW_TEXT) as
-			| ReturnedRowText
-			| undefined;
-		if (text === undefined) return undefined;
-		texts.push(text);
-	}
+	const texts = binding.rows.flatMap(
+		(row) =>
+			(issuedValueMark(row, NQL_BINDING_ROW_TEXT) as
+				| ReturnedRowText
+				| undefined) ?? [],
+	);
+	if (texts.length === 0) return undefined;
+	if (texts.length < binding.rows.length)
+		throw new InvalidOperationError(`NQL binding ${name}`, MISSING_ROW_TEXT);
 	return texts;
 }
 
@@ -3690,10 +3694,7 @@ function returnedCell(
 	const position = columns.get(column);
 	const text = position === undefined ? undefined : cells[position.index];
 	if (position === undefined || (text !== null && typeof text !== 'string'))
-		throw new InvalidOperationError(
-			label,
-			'the text that PostgreSQL returned is missing',
-		);
+		throw new InvalidOperationError(label, MISSING_ROW_TEXT);
 	if (
 		text !== null &&
 		DATE_TYPE_OIDS.has(position.typeOid) &&
@@ -3823,7 +3824,7 @@ function boundRowsText(name: string, rows: readonly object[]): string {
 		if (!(error instanceof RangeError)) throw error;
 		throw new InvalidOperationError(
 			`NQL binding ${name}`,
-			'its rows are longer than one JavaScript string, about 512 MB. Bind fewer columns or rows, or copy rows with one insert ... from statement',
+			'its rows are longer than one JavaScript string, about 536 million UTF-16 code units. Bind fewer columns or rows, or copy rows with one insert ... from statement',
 		);
 	}
 }
@@ -3954,7 +3955,7 @@ function runtimeBindingCteNode(
 	}
 	const hasProducer =
 		issuedValueMark(binding, NQL_BINDING_PRODUCER) !== undefined;
-	const texts = hasProducer ? returnedRowTexts(binding) : undefined;
+	const texts = hasProducer ? returnedRowTexts(name, binding) : undefined;
 	const { relation, parameters } =
 		texts === undefined
 			? callerRowsRelation(
