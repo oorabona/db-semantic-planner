@@ -1733,9 +1733,20 @@ with q as (old | where n = 2 | select id), now as (numbers | where id in (q | se
 			finalOrm(),
 			`${before}${left} | ${operation.split(',')[0]}`,
 		).all();
+		expect(rows.sort((a, b) => Number(a.n) - Number(b.n))).toStrictEqual(
+			values.map((n) => ({ n })),
+		);
+	});
+
+	it('reads a kept bind, not the column of its name', async () => {
 		expect(
-			rows.map((row) => row.n).sort((a, b) => Number(a) - Number(b)),
-		).toStrictEqual(values);
+			await program(
+				finalOrm(),
+				`numbers | where id = 2 | select n | bind n
+update numbers set n = 9 where id = 2 | select id | bind w
+with q as (numbers | where id in (n) | select id, n) q | select id, n`,
+			).all(),
+		).toStrictEqual([{ id: 2, n: 9 }]);
 	});
 
 	it('returns the relation of a read kept before the write', async () => {
@@ -1851,6 +1862,17 @@ with q as (numbers | where n = ${9} | select id) q | select id`,
 			[3, 9],
 		],
 		[
+			'a with that reads the bind through another one',
+			(
+				orm: Orm,
+			) => orm.nql<unknown>`update numbers set n = ${9} where id = ${2} | select id | bind w
+w | where id = ${2} | select id | bind derived
+with q as (derived | select id) q | select id`,
+			[{ id: 2 }],
+			`${EMPTY_OR_ROWS}, derived AS (SELECT w.id FROM w WHERE w.id = $2), q AS (SELECT derived.id FROM derived) SELECT q.id FROM q`,
+			['[{"c0":"2"}]', 2],
+		],
+		[
 			'a set operation',
 			(
 				orm: Orm,
@@ -1863,7 +1885,18 @@ numbers | where n = ${1} | select id | union (w | where id = ${2} | select id)`,
 	])(
 		'sends the filter, the schema and the values of %s at their places',
 		async (_, finalProgram, rows, sql, values) => {
-			const orm = finalOrm(undefined, filtered);
+			const seen: unknown[] = [];
+			const orm = finalOrm(
+				createHookManager().observeAfterQuery((context) => {
+					seen.push([
+						context.sql,
+						context.parameters,
+						context.fixed,
+						context.inTransaction,
+					]);
+				}),
+				filtered,
+			);
 			const sent: unknown[] = [];
 			const onAcquire = (client: PoolClient) => {
 				const query = client.query.bind(client);
@@ -1898,6 +1931,7 @@ numbers | where n = ${1} | select id | union (w | where id = ${2} | select id)`,
 				[sql, values],
 				['COMMIT', undefined],
 			]);
+			expect(seen).toStrictEqual([[sql, values, true, true]]);
 		},
 	);
 });

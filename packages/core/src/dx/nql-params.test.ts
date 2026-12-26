@@ -1428,6 +1428,25 @@ found | select id`,
 				'beforeQuery cannot replace intent on a fixed',
 			);
 		expect(explain).not.toHaveBeenCalled();
+
+		const execute = vi.fn();
+		Object.assign(adapter, { execute });
+		const { nql } = createOrm({ schema: db, adapter });
+		await nql`with found as (users | select id, name) found | select id`.explain();
+		await nql`users | select id | union (users | where id = ${2} | select id)`.explain();
+		expect(
+			explain.mock.calls.map(([query]) => [query.sql, query.parameters]),
+		).toEqual([
+			[
+				'WITH found AS (SELECT users.id, users.name FROM users) SELECT found.id FROM found',
+				[],
+			],
+			[
+				'SELECT users.id FROM users UNION SELECT users.id FROM users WHERE users.id = $1',
+				[2],
+			],
+		]);
+		expect(execute).not.toHaveBeenCalled();
 	});
 
 	it('explain() refuses an NQL tag without an adapter', async () => {
@@ -1586,6 +1605,16 @@ with q as (users | where name = ${'Eve'} and id not in (w | select id) | select 
 			'WITH w(id) AS (SELECT NULL::integer AS id WHERE false), q AS (SELECT users.id FROM tenant.users WHERE users.active = $1 AND users.name = $2 AND NOT (users.id = ANY (SELECT w_subq_0.id FROM w AS w_subq_0))) SELECT q.id FROM q WHERE q.id = $3',
 			[true, 'Eve', 7],
 		]);
+
+		const union = expectUnplannedReadDump(
+			orm.nql<unknown>`update users set name = ${'Ada'} where id = ${3} | select id | bind w
+users | where name = ${'Eve'} | select id | union (w | where id = ${7} | select id)`.dump(),
+		);
+
+		expect([union.sql, union.params]).toEqual([
+			'WITH w(id) AS (SELECT NULL::integer AS id WHERE false) SELECT users.id FROM tenant.users WHERE users.active = $1 AND users.name = $2 UNION SELECT w.id FROM w WHERE w.id = $3',
+			[true, 'Eve', 7],
+		]);
 	});
 
 	it.each([
@@ -1606,7 +1635,7 @@ with q as (users | where name = ${'Eve'} and id not in (w | select id) | select 
 			'INSERT INTO "archivedUsers" (name) VALUES ($1) RETURNING "archivedUsers".id AS id',
 		],
 	])(
-		'leaves the binds that read a kept bind out of %s that reads none of them (#2174)',
+		'leaves the binds that read a kept bind out of %s that reads none of them (#1976)',
 		(_, final, sql) => {
 			const db = createMutationPipelineTestSchema();
 			const orm = createOrm({
@@ -1630,6 +1659,26 @@ ${final}`;
 			}
 		},
 	);
+
+	it('keeps an unused bind that also reads as a table (#1976)', () => {
+		const dump = createOrm({
+			schema: createMutationPipelineTestSchema(),
+			adapter: createPgCompileOnlyAdapter(),
+		})
+			.nql<unknown>`update users set name = ${'Ada'} where id = ${2} | select id | bind archivedUsers
+archivedUsers | where id = ${17} | select id | bind picked
+users | select id`.dump() as Dump;
+
+		expect([dump.sql, dump.params]).toEqual([
+			'WITH picked AS (SELECT "archivedUsers".id FROM "archivedUsers" WHERE "archivedUsers".id = $1) SELECT users.id FROM users',
+			[17],
+		]);
+		expect(dump.sequence?.at(-1)).toEqual({
+			kind: 'query',
+			sql: dump.sql,
+			params: dump.params,
+		});
+	});
 
 	it('reads a write whose columns the compiler does not know by its bare name (#2174)', () => {
 		const db = createMutationPipelineTestSchema();

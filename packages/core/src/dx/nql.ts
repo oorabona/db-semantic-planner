@@ -819,7 +819,11 @@ export function createBindingFinalPlan(
 	/** The bindings the statement depends on; the plan sees what it emits. */
 	bindingDependencies?: readonly string[],
 ): PlanReport {
-	const bundle = statementVisibleBundle(programBundle, bindingDependencies);
+	const bundle = statementVisibleBundle(
+		programBundle,
+		model,
+		bindingDependencies,
+	);
 	assertBindingFinalQueryCanUseSyntheticPlan(intent, bundle);
 	const decisions = createBindingIncludeDecisions(
 		intent,
@@ -876,12 +880,14 @@ function createNqlStatementBundle(
 	bindings: ReadonlyMap<string, QueryIntent>,
 	runtimeBindings: ReadonlyMap<string, NqlRuntimeBinding>,
 	sourceBundle: CompiledNqlQuery,
+	model: ModelIR,
 	bindingDependencies?: readonly string[],
 	planReport?: PlanReport,
 ): CompiledNqlQuery {
 	const statementBindings = visibleBindings(
 		bindings,
 		sourceBundle,
+		model,
 		bindingDependencies,
 	);
 	const statementRuntimeBindings = filterMapByBindingDependencies(
@@ -923,10 +929,16 @@ function createNqlStatementBundle(
  */
 function statementVisibleBundle(
 	bundle: CompiledNqlQuery,
+	model: ModelIR,
 	bindingDependencies: readonly string[] | undefined,
 ): CompiledNqlQuery {
 	if (bundle.bindings === undefined) return bundle;
-	const visible = visibleBindings(bundle.bindings, bundle, bindingDependencies);
+	const visible = visibleBindings(
+		bundle.bindings,
+		bundle,
+		model,
+		bindingDependencies,
+	);
 	return visible.size === bundle.bindings.size
 		? bundle
 		: { ...bundle, bindings: visible };
@@ -988,6 +1000,7 @@ export function compileNqlRead<T = unknown>(
 		bundle.bindings ?? new Map(),
 		bundle.runtimeBindings ?? new Map(),
 		bundle,
+		model,
 		finalStep?.bindingDependencies,
 		!bindingFinalQuery || bindingFinalPlanHasIncludes(planReport)
 			? planReport
@@ -1580,10 +1593,11 @@ function runtimeSourceBindingNames(
 
 // Inline read bindings are cheap SQL CTEs. A binding materialized into runtime
 // rows is left out of a statement that does not depend on it, and so is every
-// inline read binding that reads it.
+// inline read binding that reads it, unless a table of that name is there.
 function visibleBindings(
 	source: ReadonlyMap<string, QueryIntent>,
 	sourceBundle: CompiledNqlQuery,
+	model: ModelIR,
 	bindingDependencies: readonly string[] | undefined,
 ): Map<string, QueryIntent> {
 	const runtimeSourceBindings = runtimeSourceBindingNames(sourceBundle);
@@ -1598,11 +1612,13 @@ function visibleBindings(
 	const dependencies = new Set(bindingDependencies);
 	const isHidden = (name: string) =>
 		runtimeSourceBindings.has(name) && !dependencies.has(name);
+	const isUnknown = (name: string) =>
+		isHidden(name) && model.getTable(name) === undefined;
 	const hidden = new Set([...runtimeSourceBindings].filter(isHidden));
 	for (const step of sourceBundle.nqlProgramSequence ?? []) {
 		const reads = (step as NqlProgramSequenceStepWithDependencies)
 			.bindingDependencies;
-		if (step.bindName !== undefined && reads?.some(isHidden))
+		if (step.bindName !== undefined && reads?.some(isUnknown))
 			hidden.add(step.bindName);
 	}
 	return new Map([...source].filter(([bindName]) => !hidden.has(bindName)));
@@ -2033,6 +2049,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				compiledIntent.bundle.bindings ?? new Map(),
 				compiledIntent.bundle.runtimeBindings ?? new Map(),
 				compiledIntent.bundle,
+				this.model,
 				finalStep?.bindingDependencies,
 				planReport,
 			);
@@ -2042,6 +2059,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			compiledIntent.bundle.bindings ?? new Map(),
 			compiledIntent.bundle.runtimeBindings ?? new Map(),
 			compiledIntent.bundle,
+			this.model,
 			finalStep?.bindingDependencies,
 			planReport,
 		);
@@ -2180,6 +2198,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						priorBindings,
 						runtimeBindings,
 						sourceBundle,
+						this.model,
 						step.bindingDependencies,
 					);
 					const rows = await this.runMutationStatement(
@@ -2212,6 +2231,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 							priorBindings,
 							runtimeBindings,
 							sourceBundle,
+							this.model,
 							step.bindingDependencies,
 						),
 						txAdapter as Adapter<unknown>,
@@ -2236,6 +2256,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 									priorBindings,
 									runtimeBindings,
 									sourceBundle,
+									this.model,
 									step.bindingDependencies,
 								),
 								this.nqlBundleCompileOptions(),
@@ -2308,6 +2329,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 									priorBindings,
 									runtimeBindings,
 									sourceBundle,
+									this.model,
 									step.bindingDependencies,
 									planReport !== undefined &&
 										bindingFinalPlanHasIncludes(planReport)
@@ -2379,6 +2401,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					priorBindings,
 					runtimeBindings,
 					sourceBundle,
+					this.model,
 					step.bindingDependencies,
 				);
 				const compiled = adapter.compile(
@@ -2404,6 +2427,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						priorBindings,
 						runtimeBindings,
 						sourceBundle,
+						this.model,
 						step.bindingDependencies,
 					),
 					this.nqlBundleCompileOptions(),
@@ -2432,6 +2456,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					priorBindings,
 					runtimeBindings,
 					sourceBundle,
+					this.model,
 					step.bindingDependencies,
 					planReport !== undefined && bindingFinalPlanHasIncludes(planReport)
 						? planReport
@@ -2644,7 +2669,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 
 	/**
 	 * Execute a `with` or a set operation. Hooks see its outer read and the
-	 * whole statement, and `beforeQuery` must return these two objects.
+	 * whole statement, and `beforeQuery` cannot replace either of the two.
 	 */
 	private runUnplannedNqlRead(
 		statement: UnplannedNqlRead,

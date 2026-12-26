@@ -1459,7 +1459,7 @@ function getExplicitColumnCount(
 	switch (q.select.type) {
 		case 'all':
 			return undefined;
-		/* v8 ignore next — NQL compiler never produces 'fields' in set operations (always expressions or all) -- @preserve */
+		// The kept bind that a bare name reads.
 		case 'fields':
 			return q.select.fields.length;
 		/* v8 ignore next — NQL compiler never produces 'aggregate' SelectIntent directly -- @preserve */
