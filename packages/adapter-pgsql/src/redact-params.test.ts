@@ -154,4 +154,69 @@ describe('redactParams', () => {
 		});
 		expect(result).toEqual([sha]); // NOT redacted
 	});
+
+	test.each([
+		['a text cell', '[{"c0":"1","c1":null},{"c0":"2","c1":"Bearer abc"}]'],
+		// The base64 text is {Bearer abc}.
+		['an array cell', '[{"c0":["e0JlYXJlciBhYmN9","AAAA","UTF8"]}]'],
+		['a document', '[{"c0":"{\\"token\\": \\"abc\\"}"}]'],
+		['a number with spaces', '[{"c0":" 4111111111111111 "}]'],
+		['true with spaces', '[{"c0":" true "}]'],
+		['false with spaces', '[{"c0":" false "}]'],
+		['a JSON null with spaces', '[{"c0":" null "}]'],
+		[
+			'a text cell beside an array that is NULL',
+			'[{"c0":[null,"AAAA","UTF8"],"c1":"Bearer abc"}]',
+		],
+		['a number with a decimal point', '[{"c0":"1234567890123.0"}]'],
+		[
+			'the text and the binary form of an array',
+			'[{"c0":["e30=","AAAA","UTF8"]}]',
+		],
+		[
+			'a text of another form that matches itself',
+			'[{"c0":"Bearer abc","name":"Ada"}]',
+		],
+	])('replaces the rows of a bind as a whole for %s (#2183)', (_, rows) => {
+		const sent = [rows, 'kept', 3];
+		const patterns = [
+			...DEFAULT_REDACTION_PATTERNS,
+			/^\{Bearer /,
+			/^\{"token":"abc"\}$/,
+			/^\["e30=",/,
+			/"name":"Ada"\}\]$/,
+			/^(?:true|false|null)$/,
+		];
+		expect(redactParams(sent, { patterns })).toEqual(['[REDACTED]', 'kept', 3]);
+		expect(sent).toEqual([rows, 'kept', 3]);
+	});
+
+	test.each([
+		['the rows of a bind', '[{"c0":"1","c1":null},{"c0":"2","c1":"abc"}]'],
+		['another key', '[{"c0":"Bearer abc","name":"Bearer abc"}]'],
+		['another value', '[{"c0":"Bearer abc","c1":{"a":1}}]'],
+		['a list of texts', '["Bearer abc"]'],
+		// The base64 text is Bearer abc.
+		['a list in a cell', '[{"c0":["QmVhcmVyIGFiYw=="]}]'],
+		['a list of other values', '[{"c0":"Bearer abc","c1":[null,42,false]}]'],
+		[
+			'a list that starts with a number',
+			'[{"c0":"Bearer abc","c1":[42,"AAAA","UTF8"]}]',
+		],
+		[
+			'a list with a number as its binary form',
+			'[{"c0":"Bearer abc","c1":["e30=",42,"UTF8"]}]',
+		],
+		[
+			'a list without its encoding',
+			'[{"c0":"Bearer abc","c1":["e30=","AAAA",null]}]',
+		],
+		['rows of two widths', '[{"c0":"Bearer abc"},{"c0":"a","c1":"b"}]'],
+		['a document', '{"c0":"Bearer abc"}'],
+		['a text that is not JSON', '[{"c0":"Bearer abc"'],
+	])('keeps %s in which no whole value matches (#2183)', (_, value) => {
+		expect(
+			redactParams([value], { patterns: DEFAULT_REDACTION_PATTERNS }),
+		).toEqual([value]);
+	});
 });

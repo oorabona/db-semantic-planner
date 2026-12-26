@@ -30,7 +30,8 @@ import type {
 } from '@dbsp/types';
 import {
 	issueValue,
-	NQL_BINDING_JSON_NULLS,
+	NQL_BINDING_PRODUCER,
+	NQL_BINDING_ROW_TEXT,
 	PARAM_INTENT_IDENTITY,
 } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
@@ -1476,14 +1477,13 @@ written | select id`,
 			throw new Error('NQL compilation failed');
 		// Such a row keeps its private evidence; only the caller's cells count.
 		const returnedByAnEarlierProgram = (row: Record<string, unknown>) =>
-			issueValue(
-				row,
-				NQL_BINDING_JSON_NULLS,
-				new Map([
-					['jb', 'null'],
-					['j', 'null'],
+			issueValue(row, NQL_BINDING_ROW_TEXT, {
+				columns: new Map([
+					['jb', { index: 0, typeOid: 3802 }],
+					['j', { index: 1, typeOid: 114 }],
 				]),
-			);
+				cells: ['"stale"', '"stale"'],
+			});
 		const bundle: CompiledNqlQuery = {
 			...compiled.ast,
 			runtimeBindings: new Map([
@@ -1515,6 +1515,53 @@ written | select id`,
 			'5',
 			null,
 		]);
+	});
+
+	it('refuses a returned binding in which one row has no text (#2183)', () => {
+		const docs = schema({
+			docs: { id: { type: 'integer', primaryKey: true }, note: 'text' },
+		}).model;
+		const compiled = compile(
+			"insert into docs set id = 1, note = 'a' | select note | bind ins\nins | select note",
+			docs,
+		);
+		if (!compiled.success || !compiled.ast)
+			throw new Error('NQL compilation failed');
+		const { ast } = compiled;
+		const output = ast.bindingOutputSchemas?.get('ins');
+		if (output === undefined) throw new Error('missing output schema');
+		const returned = (note: string) =>
+			issueValue({ note }, NQL_BINDING_ROW_TEXT, {
+				columns: new Map([['note', { index: 0, typeOid: 25 }]]),
+				cells: [note],
+			});
+		const compileRows = (rows: object[]) =>
+			createPgCompileOnlyAdapter().compile(
+				{
+					...ast,
+					runtimeBindings: new Map([
+						[
+							'ins',
+							issueValue({ ...output, rows }, NQL_BINDING_PRODUCER, {
+								name: 'ins',
+								schema: output,
+							}),
+						],
+					]),
+				} as CompiledNqlQuery,
+				{ model: docs },
+			).parameters;
+		expect(compileRows([returned('a'), returned('b')])).toEqual([
+			'[{"c0":"a"},{"c0":"b"}]',
+		]);
+		expect(compileRows([{ note: 'a' }, { note: 'b' }])).toEqual(['a', 'b']);
+		for (const rows of [
+			[returned('a'), { note: 'b' }],
+			[{ note: 'a' }, returned('b')],
+		])
+			expect(() => compileRows(rows)).toThrow(
+				'Invalid NQL binding ins: the text that PostgreSQL returned is missing',
+			);
 	});
 
 	describe('returned JSON of a runtime binding (#1181)', () => {

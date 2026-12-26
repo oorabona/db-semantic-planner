@@ -5,6 +5,10 @@
  * literal parameter values (e.g. an email in a WHERE clause), this replaces
  * any string value matching a configured pattern with the `replacement`
  * placeholder. Non-string values are passed through unchanged.
+ *
+ * The rows of an NQL bind are one JSON parameter. It is replaced as a whole
+ * when one of its cells matches. A JSON text is also compared as
+ * `JSON.stringify` writes it, without the spaces that PostgreSQL keeps or adds.
  */
 
 export type RedactionPattern = string | RegExp;
@@ -45,8 +49,60 @@ export function redactParams(
 ): readonly unknown[] {
 	const replacement = config.replacement ?? DEFAULT_REPLACEMENT;
 	return params.map((value) =>
-		matchesAnyPattern(value, config.patterns) ? replacement : value,
+		matchesAnyPattern(value, config.patterns) ||
+		boundCells(value).some((cell) => matchesAnyPattern(cell, config.patterns))
+			? replacement
+			: value,
 	);
+}
+
+/** The cells of a parameter that has the form of the rows of an NQL bind. */
+function boundCells(value: unknown): string[] {
+	if (typeof value !== 'string' || !value.startsWith('[{"c0":')) return [];
+	let rows: unknown;
+	try {
+		rows = JSON.parse(value);
+	} catch {
+		return [];
+	}
+	const cells: string[] = [];
+	let width: number | undefined;
+	for (const row of rows as unknown[]) {
+		if (row === null || typeof row !== 'object') return [];
+		const entries = Object.entries(row);
+		width ??= entries.length;
+		if (entries.length !== width) return [];
+		for (const [index, [key, cell]] of entries.entries()) {
+			if (key !== `c${index}`) return [];
+			if (typeof cell === 'string') cells.push(cell, ...compactJson(cell));
+			else if (isArrayCell(cell)) {
+				cells.push(JSON.stringify(cell));
+				if (cell[0] !== null)
+					cells.push(Buffer.from(cell[0], 'base64').toString());
+			} else if (cell !== null) return [];
+		}
+	}
+	return cells;
+}
+
+/** An array travels as its text, its binary form and the encoding. */
+function isArrayCell(cell: unknown): cell is [string | null, string, string] {
+	return (
+		Array.isArray(cell) &&
+		cell.length === 3 &&
+		(cell[0] === null || typeof cell[0] === 'string') &&
+		typeof cell[1] === 'string' &&
+		typeof cell[2] === 'string'
+	);
+}
+
+function compactJson(text: string): string[] {
+	if (!/^\s*(?:[[{"\d-]|(?:true|false|null)\s*$)/.test(text)) return [];
+	try {
+		return [JSON.stringify(JSON.parse(text))];
+	} catch {
+		return [];
+	}
 }
 
 function matchesAnyPattern(

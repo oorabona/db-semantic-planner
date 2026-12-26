@@ -2377,8 +2377,8 @@ insert into probe_destination from snapshot | select id`;
 			expect
 				.soft(statementCalls(send.mock.calls))
 				.toContainEqual([
-					'WITH __dbsp_write_source_1(id, amount) AS (SELECT NULL::integer AS id, NULL::pg_catalog.numeric AS amount WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS pg_catalog.numeric))) INSERT INTO probe_destination (id, amount) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.amount AS amount FROM __dbsp_write_source_1 RETURNING probe_destination.id AS id',
-					[2, '0.10000000000000000001'],
+					'WITH __dbsp_write_source_1(id, amount) AS (SELECT NULL::integer AS id, NULL::pg_catalog.numeric AS amount WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0, nql_binding_input.c1 AS c1 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer, c1 pg_catalog.numeric)) INSERT INTO probe_destination (id, amount) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.amount AS amount FROM __dbsp_write_source_1 RETURNING probe_destination.id AS id',
+					['[{"c0":"2","c1":"0.10000000000000000001"}]'],
 				]);
 			expect(
 				(await client.query('SELECT id, amount::text FROM probe_destination'))
@@ -8733,10 +8733,32 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					statementCalls(query.mock.calls).some(
 						([body]) =>
 							typeof body === 'string' &&
-							/WITH written\(doc\).*CAST\(\$1 AS jsonb\)/.test(body),
+							/WITH written\(doc\).*CAST\(nql_binding_input\.c0 AS jsonb\)/.test(
+								body,
+							),
 					),
 				),
 			).toBe(true);
+			const boundRows = (column: 'id' | 'doc') =>
+				[...observers.values()].flatMap((query) =>
+					query.mock.calls.flatMap(([body, values]: readonly unknown[]) =>
+						submittedSql(body)?.startsWith(`WITH written(${column})`)
+							? [
+									[
+										submittedSql(body),
+										(body as { values?: unknown[] }).values ?? values,
+									] as [string, unknown[]],
+								]
+							: [],
+					),
+				);
+			const ONE_ROW = String.raw`{"c0":" { \"escape\": \"\\u0000\" } "}`;
+			expect(boundRows('doc')).toStrictEqual([
+				[
+					'WITH written(doc) AS (SELECT NULL::jsonb AS doc WHERE false UNION ALL SELECT CAST(nql_binding_input.c0 AS jsonb) AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 pg_catalog.text)) SELECT written.doc FROM written',
+					[`[${ids.map(() => ONE_ROW).join()}]`],
+				],
+			]);
 			expect((await client.query(`SELECT 1 FROM ${scope}.docs`)).rowCount).toBe(
 				0,
 			);
@@ -8748,17 +8770,17 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					expect.arrayContaining(ids.map((id) => ({ id }))),
 				);
 			}
-			const materializedIds = [...observers.values()].flatMap((query) =>
-				query.mock.calls
-					.map(([body]) => submittedSql(body))
-					.filter(
-						(sql): sql is string =>
-							sql?.startsWith('WITH written(id)') === true,
-					),
-			);
+			const materializedIds = boundRows('id');
 			expect(materializedIds).toHaveLength(2);
-			for (const sql of materializedIds) {
-				expect(sql).toMatch(/CAST\(\$1 AS (?:int4|integer)\)/);
+			for (const [sql, values] of materializedIds) {
+				expect(sql).toBe(
+					'WITH written(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer)) SELECT written.id FROM written',
+				);
+				expect(values).toHaveLength(1);
+				const rows: { c0: string }[] = JSON.parse(values[0] as string);
+				expect(rows.sort((a, b) => Number(a.c0) - Number(b.c0))).toStrictEqual(
+					[...ids].sort((a, b) => a - b).map((id) => ({ c0: `${id}` })),
+				);
 			}
 			const taggedWrites = [...observers.values()].flatMap((query) =>
 				statementCalls(query.mock.calls)
@@ -22922,8 +22944,8 @@ insert into narrow from written | select id`.all(),
 							[1],
 						],
 						[
-							'WITH picked AS (SELECT posts.id, posts.score FROM posts), __dbsp_write_source_1(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id',
-							[2, 1],
+							'WITH picked AS (SELECT posts.id, posts.score FROM posts), __dbsp_write_source_1(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0, nql_binding_input.c1 AS c1 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer, c1 integer)) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id',
+							['[{"c0":"2","c1":"1"}]'],
 						],
 						['COMMIT'],
 					]);
@@ -24359,8 +24381,11 @@ insert into archive from src where key = ${key1} | select id`.all(),
 							[key9, 1],
 						],
 						[
-							'WITH __dbsp_write_source_1(id, score, key, uid) AS (SELECT NULL::integer AS id, NULL::integer AS score, NULL::uuid AS key, NULL::integer AS uid WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer), CAST($3 AS uuid), CAST($4 AS integer)), (CAST($5 AS integer), CAST($6 AS integer), CAST($7 AS uuid), CAST($8 AS integer))) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = $9 RETURNING archive.id AS id',
-							[1, 0, key1, 1, 2, 0, key2, 2, key1],
+							'WITH __dbsp_write_source_1(id, score, key, uid) AS (SELECT NULL::integer AS id, NULL::integer AS score, NULL::uuid AS key, NULL::integer AS uid WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0, nql_binding_input.c1 AS c1, nql_binding_input.c2 AS c2, nql_binding_input.c3 AS c3 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer, c1 integer, c2 uuid, c3 integer)) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = $2 RETURNING archive.id AS id',
+							[
+								`[{"c0":"1","c1":"0","c2":"${key1}","c3":"1"},{"c0":"2","c1":"0","c2":"${key2}","c3":"2"}]`,
+								key1,
+							],
 						],
 						['COMMIT'],
 					]);
@@ -25595,8 +25620,8 @@ insert into destination from snapshot where key = ANY(${[uuid]}) | select id`;
 				expect
 					.soft(statementCalls(sent.mock.calls))
 					.toContainEqual([
-						'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::integer AS id, NULL::pg_catalog.uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS pg_catalog.uuid))) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($3 AS pg_catalog.uuid[])) RETURNING destination.id AS id',
-						[1, uuid, [uuid]],
+						'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::integer AS id, NULL::pg_catalog.uuid AS key WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0, nql_binding_input.c1 AS c1 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer, c1 pg_catalog.uuid)) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($2 AS pg_catalog.uuid[])) RETURNING destination.id AS id',
+						[`[{"c0":"1","c1":"${uuid}"}]`, [uuid]],
 					]);
 				expect.soft(await destination()).toStrictEqual([{ id: 1, key: uuid }]);
 
@@ -25606,7 +25631,7 @@ insert into destination from snapshot where key = ANY(${[uuid]}) | select id`;
 update items set key = ${previous} where id = 1 | select id | bind updated
 insert into snapshot_out from snapshot where key = ANY(${[uuid]}) | select id`,
 						capture:
-							'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS int4), CAST($2 AS uuid))) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($3) RETURNING snapshot_out.id AS id',
+							'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0, nql_binding_input.c1 AS c1 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 int4, c1 uuid)) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($2) RETURNING snapshot_out.id AS id',
 						table: 'snapshot_out',
 						row: { id: 1, key: uuid },
 					},
@@ -25616,7 +25641,7 @@ update items set key = ${previous} where id = 1 | select id | bind updated
 snapshot | select id, key as forwarded_key | bind forwarded
 insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) | select id`,
 						capture:
-							'WITH snapshot(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS int4), CAST($2 AS uuid))), __dbsp_write_source_1 AS (SELECT snapshot.id, snapshot.key AS forwarded_key FROM snapshot) INSERT INTO nql_write_uuid_data.forwarded_text (id, forwarded_key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.forwarded_key AS forwarded_key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.forwarded_key = ANY ($3) RETURNING forwarded_text.id AS id',
+							'WITH snapshot(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0, nql_binding_input.c1 AS c1 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 int4, c1 uuid)), __dbsp_write_source_1 AS (SELECT snapshot.id, snapshot.key AS forwarded_key FROM snapshot) INSERT INTO nql_write_uuid_data.forwarded_text (id, forwarded_key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.forwarded_key AS forwarded_key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.forwarded_key = ANY ($2) RETURNING forwarded_text.id AS id',
 						table: 'forwarded_text',
 						row: { id: 1, forwarded_key: uuid },
 					},
@@ -25639,7 +25664,10 @@ insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) |
 							.resolves.toStrictEqual([{ id: 1 }]);
 						expect
 							.soft(statementCalls(sent.mock.calls))
-							.toContainEqual([entry.capture, [1, uuid, [uuid]]]);
+							.toContainEqual([
+								entry.capture,
+								[`[{"c0":"1","c1":"${uuid}"}]`, [uuid]],
+							]);
 						expect
 							.soft(
 								(
