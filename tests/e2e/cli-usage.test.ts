@@ -2767,22 +2767,34 @@ The rows of a write, and of a bind kept from before a write, are not known befor
 		});
 	});
 
-	it('stops a program when the session is closed', async () => {
-		const { engine, send, ids, calls, hold } = await session();
-		const statement = await hold('statement');
-		const run = send(
-			`${WRITE}\ninsert into employees set id = 10, dept_id = 1!`,
-		);
-		await statement.waiting();
-		const closed = engine.destroy();
-		await statement.release();
-		await closed;
-		expect((await run)[1]).toMatchObject({
-			result: { error: 'The connection is closed' },
-		});
-		expect(await calls()).toBe(1);
-		expect(await ids()).toEqual([1, 2]);
-	});
+	it.each([
+		['in its own transaction', [], 'The connection is closed'],
+		[
+			'in the transaction of the user',
+			['.begin'],
+			// The rollback of the closed session comes before that of the program.
+			'PostgreSQL transaction cleanup failed: savepoint cleanup failed after the transaction body failed; the caller transaction may now be in an unknown state: Connection terminated. The original failure is available as cause.',
+		],
+	])(
+		'stops a program %s when the session is closed',
+		async (_name, before, error) => {
+			const { engine, send, ids, calls, hold } = await session();
+			for (const input of before) await send(input);
+			const statement = await hold('statement');
+			const run = send(
+				`${WRITE}\ninsert into employees set id = 10, dept_id = 1!`,
+			);
+			await statement.waiting();
+			const closed = engine.destroy();
+			await statement.release();
+			await closed;
+			expect((await run)[1]).toMatchObject({
+				result: { error },
+			});
+			expect(await calls()).toBe(1);
+			expect(await ids()).toEqual([1, 2]);
+		},
+	);
 
 	it('gives the plan of one statement as its refusal says', async () => {
 		const { send, run, calls } = await session();

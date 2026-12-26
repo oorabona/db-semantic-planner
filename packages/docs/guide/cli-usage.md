@@ -295,8 +295,8 @@ and a narrow table can cut it in two.
 ## NQL programs that write
 
 In `dbsp repl`, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
-one of them writes, the statements run one after the other, as with `orm.nql`, and each sees what the earlier ones
-wrote:
+a statement comes after one that writes, the statements run one after the other, as with `orm.nql`, and each sees what
+the earlier ones wrote:
 
 ```text
 insert into employees set id = 9, name = 'Eve' | select id | bind added
@@ -304,7 +304,7 @@ employees | select id, name | order by id!
 ```
 
 In an `--input` file, end each line but the last with ` \`. The `!` at the end confirms the run; without it, the program
-is only shown.
+is only shown. A program whose only write is its last statement is sent as one SQL statement, and has no `sequence`.
 
 - **Transaction.** The program runs in one transaction: when a statement fails, nothing that the program wrote stays. After
   `.begin` or `!BEGIN`, it runs in your transaction, and you commit it. The result of a program without your
@@ -315,8 +315,8 @@ is only shown.
 - **SQL.** The reports and the views show each statement of the program, with its bind. The JSON report has them in
   `sequence`; its `sql` and `params`, and the assertions on them, are those of the last statement. A read that is bound and
   not kept from before a write is in the list too, but PostgreSQL receives it as a `WITH` clause of the statements after
-  it. The rows of a write are not known before the run, so the SQL shown reads them from an empty list, also after the
-  run.
+  it. The rows of a write, and of a read kept from before a write, are not known before the run, so the SQL shown reads
+  them from an empty list, also after the run.
 - **Plan.** With `.explain on`, a program that writes and ends with a read is refused, because it has no single plan. On
   PostgreSQL 16 or later, turn explain mode off, enter the program without `!`, and send `EXPLAIN (GENERIC_PLAN)` with
   the SQL of one statement, after `!` or in `.sql` mode. For a statement that reads the rows of a write, this is the plan
@@ -325,7 +325,8 @@ is only shown.
 A program is refused and rolled back when a later statement reads one of these from the rows of a write, or of a read
 kept from before a write:
 
-- a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO; add
+- a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO (NULL and `infinity`
+  are accepted); add
   `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its connection closes,
   after an error or a pause of 30 seconds;
 - an array that contains NULL, after `SET array_nulls = off`;

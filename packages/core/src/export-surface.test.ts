@@ -155,6 +155,7 @@ const internalAdditions = [
 	'compileNqlRead',
 	'createBindingFinalPlan',
 	'createBindingIncludeDecisions',
+	'createNqlProgram',
 	'getRelationalReadPlan',
 	// The issued read policy and its planIn, read by the adapter.
 	'getRelationalReadPolicy',
@@ -196,6 +197,8 @@ const internalTypeAdditions = [
 	// The answers and the result of that translation.
 	'NotExpressed',
 	'TranslatedSchema',
+	// How the CLI follows the run of a program (#2174).
+	'NqlProgramWatch',
 ];
 const rootNames = [
 	'NotYetSupportedError',
