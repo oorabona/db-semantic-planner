@@ -2325,7 +2325,7 @@ export default schema({
 						? text
 						: (text as { text: string }).text;
 				})
-				.filter((sql) => /\.employees|json_to_recordset/.test(sql));
+				.filter((sql) => /\.employees|json_to_recordset|^WITH /.test(sql));
 		} finally {
 			query.mockRestore();
 		}
@@ -2652,8 +2652,17 @@ export default schema({
 		expect(report.queries[2]).toMatchObject({
 			status: 'compiled',
 			sequence: [
-				{ kind: 'mutation', bindName: 'w', params: [9, 'new', 1] },
-				{ kind: 'query', params: [] },
+				{
+					kind: 'mutation',
+					bindName: 'w',
+					sql: `INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id`,
+					params: [9, 'new', 1],
+				},
+				{
+					kind: 'query',
+					sql: `SELECT employees.id FROM ${scope}.employees ORDER BY employees.id ASC`,
+					params: [],
+				},
 			],
 		});
 		expect(report.queries[2]).not.toHaveProperty('rows');
@@ -2668,6 +2677,7 @@ export default schema({
 		const { scope, result } = await commandLine('text', (scope) => [
 			`!UPDATE ${scope}.employees SET doc = '{"n": 9007199254740993}' WHERE id = 1`,
 			PROGRAM.replace('\n', ' \\\n'),
+			KEPT.replaceAll('\n', ' \\\n'),
 			'.output csv',
 			"update employees set name = 'Ann' where id = 1 | select id, doc | bind w \\\nw | select id, doc!",
 		]);
@@ -2683,6 +2693,21 @@ Statement 2 of 2:
 SELECT employees.id FROM ${scope}.employees ORDER BY employees.id ASC
 
 The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.`,
+		);
+		expect(result.stdout).toContain(
+			`SQL:
+Statement 1 of 3, bind e:
+SELECT employees.id, employees.name FROM ${scope}.employees WHERE employees.id < $1
+
+Parameters: [3]
+
+Statement 2 of 3, bind w:
+INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id
+
+Parameters: [9, "new", 1]
+
+Statement 3 of 3:
+`,
 		);
 		expect(result.stdout).toContain(
 			`SQL:
@@ -2742,8 +2767,8 @@ id,doc_n
 			[],
 		);
 		const copied = one.ran.rows
-			.map(({ id }) => Number(id))
-			.sort((a, b) => a - b);
+			.map(({ id }) => id)
+			.sort((a, b) => Number(a) - Number(b));
 		expect(copied.findIndex((id, index) => id !== index + 1)).toBe(-1);
 		await read(`UPDATE ${scope}.many SET id = id + 20000`);
 		const two = await run(
@@ -2751,7 +2776,9 @@ id,doc_n
 		);
 		expect(two.ran.error).toBeUndefined();
 		expect(two.ran.rows).toHaveLength(40_000);
-		const seen = two.ran.rows.map(({ id }) => Number(id)).sort((a, b) => a - b);
+		const seen = two.ran.rows
+			.map(({ id }) => id)
+			.sort((a, b) => Number(a) - Number(b));
 		expect(seen.findIndex((id, index) => id !== index + 1)).toBe(-1);
 	});
 
@@ -2778,16 +2805,22 @@ id,doc_n
 		expect(sent).toEqual([insert, last]);
 	});
 
-	it('lists a read bind that nothing reads', async () => {
-		const { run } = await session();
-		const { shown, ran } = await run(
-			`${WRITE}\nemployees | select id | bind e\ndepartments | select id | order by id!`,
-		);
-		expect(ran.rows).toEqual([{ id: 1 }, { id: 2 }]);
-		expect(shown.sequence?.map(({ bindName }) => bindName)).toEqual([
-			'w',
-			'e',
-			undefined,
+	it('lists a read bind that nothing reads, and does not send it', async () => {
+		const { run, scope } = await session();
+		const sent = await sentDuring(async () => {
+			const { shown, ran } = await run(
+				`${WRITE}\nemployees | select id | bind e\ndepartments | select id | order by id!`,
+			);
+			expect(ran.rows).toEqual([{ id: 1 }, { id: 2 }]);
+			expect(shown.sequence?.map(({ bindName }) => bindName)).toEqual([
+				'w',
+				'e',
+				undefined,
+			]);
+		});
+		expect(sent).toEqual([
+			`INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id`,
+			`WITH e AS (SELECT employees.id FROM ${scope}.employees) SELECT departments.id FROM ${scope}.departments ORDER BY departments.id ASC`,
 		]);
 	});
 
@@ -2845,18 +2878,21 @@ id,doc_n
 			'write',
 			REFUSED,
 			'duplicate key value violates unique constraint "employees_pkey"',
+			2,
 		],
 		[
 			'read',
 			`${WRITE}\nemployees | select id / (id - id) as ratio`,
 			'division by zero',
+			1,
 		],
 	])(
 		'undoes a program whose last %s fails, and runs the next',
-		async (_name, nql, error) => {
-			const { run, ids } = await session();
+		async (_name, nql, error, writes) => {
+			const { run, ids, calls } = await session();
 			const { ran } = await run(`${nql}!`);
 			expect(ran).toMatchObject({ error, rows: [] });
+			expect(await calls()).toBe(writes);
 			expect(await ids()).toEqual([1, 2]);
 			expect((await run(`${PROGRAM}!`)).ran.rows).toEqual([
 				{ id: 1 },
@@ -3015,6 +3051,47 @@ id,doc_n
 		},
 	);
 
+	it.each([
+		[
+			'before the write',
+			`arrivals | select id | bind a\n${WRITE}\na | select id`,
+			0,
+		],
+		['after the write', `${WRITE}\narrivals | select id`, 1],
+	])(
+		'keeps nothing when the session is closed during a read %s',
+		async (_name, program, writes) => {
+			const { engine, send, read, ids, calls, scope } = await session();
+			const other = await (await getTestPool()).connect();
+			try {
+				await other.query(`BEGIN; LOCK TABLE ${scope}.arrivals`);
+				const sent = await sentDuring(async () => {
+					const run = send(`${program}!`);
+					await vi.waitFor(
+						async () =>
+							expect(
+								await read(
+									`SELECT 1 FROM pg_locks WHERE NOT granted AND relation = '${scope}.arrivals'::regclass`,
+								),
+							).toHaveLength(1),
+						10_000,
+					);
+					const closed = engine.destroy();
+					await other.query('ROLLBACK');
+					await closed;
+					expect((await run)[1]).toMatchObject({
+						result: { error: 'The connection is closed' },
+					});
+				});
+				expect(sent).toHaveLength(writes);
+				expect(await calls()).toBe(writes);
+				expect(await ids()).toEqual([1, 2]);
+			} finally {
+				other.release();
+			}
+		},
+	);
+
 	it('gives the plan of one statement as its refusal says', async () => {
 		const { send, run, calls } = await session();
 		await send('.explain on');
@@ -3049,9 +3126,9 @@ id,doc_n
 				"Invalid NQL binding w.hired: the DateStyle of the session is not ISO, so a later statement can read another date. Run SET datestyle = 'ISO', or leave this column out of the bind",
 		},
 		{
-			name: 'an array read before the write with an order and a lock',
+			name: 'an array read before a write with an order and a lock',
 			settings: '',
-			nql: "employees | select id, tags | order by id | limit 1 | for update | bind e\nupdate employees set name = 'x' where id = 1 | select id | bind w\ne | select id, tags!",
+			nql: "update employees set name = 'x' where id = 1 | select id | bind w\nemployees | select id, tags | order by id | limit 1 | for update | bind e\nupdate employees set name = 'y' where id = 2 | select id | bind x\ne | select id, tags!",
 			error:
 				'Invalid NQL binding e.tags: cannot preserve the result order of a row-locking producer',
 		},

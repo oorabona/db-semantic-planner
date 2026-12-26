@@ -315,23 +315,23 @@ and has no `sequence`. One statement that is an `insert into ... from` or an `up
 - **Result.** The rows shown are those of the last statement. When it is a write that returns no
   columns, a session shows how many rows all the writes changed.
 - **SQL.** The reports and the views show each statement of the program, with its bind. The JSON report has them in
-  `sequence`; its `sql` and `params`, and the assertions on them, are those of the last statement. A read that is bound and
-  not kept from before a write is in the list too, but it is not sent alone: a later statement can hold it as a `WITH`
-  clause. The rows of a write, and of a read kept from before a write, are not known before the run, so the SQL shown reads
+  `sequence`; its `sql` and `params`, and the assertions on them, are those of the last statement. A bound read that is
+  neither the last statement nor kept from before a write is in the list too, but it is not sent alone: a later
+  statement can hold it as a `WITH` clause. The rows of a write, and of a read kept from before a write, are not known before the run, so the SQL shown reads
   them from an empty list, also after the run.
 - **Plan.** With `.explain on`, a program that writes and ends with a read is refused, because it has no single plan. On
   PostgreSQL 16 or later, turn explain mode off, enter the program without `!`, and send `EXPLAIN (GENERIC_PLAN)` with
   the SQL of one statement, after `!` or in `.sql` mode. For a statement that reads the rows of a write, this is the plan
   for an empty list.
 
-A program is refused and rolled back when a later statement reads one of these from the rows of a write, or of a read
-kept from before a write:
+A program is refused and rolled back when a later statement reads the rows of a write, or of a read kept from before a
+write, and these rows have one of the following, even in a column that the statement does not use:
 
 - a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO (NULL and `infinity`
   are accepted); add
   `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its connection closes,
   after an error or a pause of 30 seconds;
-- an array that contains NULL, after `SET array_nulls = off`;
+- an array that contains NULL, after `SET array_nulls = off`, but only when the statement uses it;
 - an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
 - a bind of more than about 536 million UTF-16 code units once written as JSON, the longest string of Node.js: bind
   fewer columns or rows;

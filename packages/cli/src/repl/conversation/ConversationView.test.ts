@@ -102,55 +102,59 @@ describe('the SQL of a program that writes', () => {
 			},
 		],
 	};
-	const conversation = (outputLayout: OutputLayout) =>
-		createElement(ConversationView, {
-			entries: [
-				{ id: 1, input: '', events: [{ type: 'query-result', result: query }] },
-			],
-			outputLayout,
-			planVerbosity: 'normal',
-		} as never);
-	it.each(['full', 'compact'] as const)(
+	const ran = {
+		type: 'execution-result',
+		result: {
+			rows: [],
+			columns: [],
+			rowCount: 3,
+			affectedRows: 5,
+			executionTimeMs: 5,
+		},
+		query,
+	};
+	const conversation = (outputLayout: OutputLayout, after: unknown[]) =>
+		renderToString(
+			createElement(ConversationView, {
+				entries: [
+					{
+						id: 1,
+						input: '',
+						events: [{ type: 'query-result', result: query }, ...after],
+					},
+				],
+				outputLayout,
+				planVerbosity: 'normal',
+			} as never),
+		);
+
+	it.each([
+		['full', '5 rows affected (5ms)'],
+		['compact', '✓ 5 rows affected · 5ms'],
+	] as const)(
 		'counts the rows of all its writes in the %s layout',
-		(outputLayout) => {
-			const text = renderToString(
-				createElement(ConversationView, {
-					entries: [
-						{
-							id: 1,
-							input: '',
-							events: [
-								{
-									type: 'execution-result',
-									result: {
-										rows: [],
-										columns: [],
-										rowCount: 3,
-										affectedRows: 5,
-										executionTimeMs: 5,
-									},
-									query,
-								},
-							],
-						},
-					],
-					outputLayout,
-					planVerbosity: 'normal',
-				} as never),
-			);
-			expect(text).toContain('5 rows affected');
+		(outputLayout, count) => {
+			const lines = conversation(outputLayout, [ran])
+				.split('\n')
+				.map((line) => line.trim());
+			expect(lines).toContain(count);
 		},
 	);
 
 	it.each([
-		['the full layout', conversation('full')],
-		['the sql layout', conversation('sql')],
-	])('shows every statement in %s', (_name, element) => {
-		const text = renderToString(element)
-			.replaceAll(/[│┌┐└┘─]/g, ' ')
-			.replaceAll(/\s+/g, ' ');
-		expect(text).toContain(
-			'Statement 1 of 2, bind w: DELETE FROM employees RETURNING employees.id AS id Parameters: [3] Statement 2 of 2: SELECT w.id FROM w WHERE w.id = $1 Parameters: [7] The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.',
-		);
-	});
+		['full', 'before', []],
+		['full', 'after', [ran]],
+		['sql', 'before', []],
+		['sql', 'after', [ran]],
+	] as const)(
+		'shows every statement in the %s layout, %s the run',
+		(outputLayout, _when, after) => {
+			const text = conversation(outputLayout, [...after])
+				.replaceAll(/[│┌┐└┘─]/g, ' ')
+				.replaceAll(/\s+/g, ' ');
+			expect(text).toContain(
+				'Statement 1 of 2, bind w: DELETE FROM employees RETURNING employees.id AS id Parameters: [3] Statement 2 of 2: SELECT w.id FROM w WHERE w.id = $1 Parameters: [7] The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.',
+			);
+		},
+	);
 });

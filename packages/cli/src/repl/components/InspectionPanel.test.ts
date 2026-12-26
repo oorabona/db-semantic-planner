@@ -8,9 +8,21 @@ import { InspectionPanel } from './InspectionPanel.js';
 beforeAll(() => vi.stubGlobal('console', nodeConsole));
 afterAll(() => vi.unstubAllGlobals());
 
-it.each(['sql', 'dump'] as const)(
-	'shows every statement of a program that writes in the %s view',
-	(view) => {
+const ran = {
+	rows: [{ id: 7 }],
+	columns: ['id'],
+	rowCount: 1,
+	executionTimeMs: 5,
+};
+
+it.each([
+	['sql', 'before', null],
+	['sql', 'after', ran],
+	['dump', 'before', null],
+	['dump', 'after', ran],
+] as const)(
+	'shows every statement of a program that writes in the %s view, %s the run',
+	(view, _when, executionResult) => {
 		const last = {
 			sql: 'SELECT old.id FROM old WHERE old.id = $1',
 			params: [7],
@@ -32,8 +44,8 @@ it.each(['sql', 'dump'] as const)(
 						{ kind: 'query', ...last },
 					],
 				},
-				executionResult: null,
-				execMode: false,
+				executionResult,
+				execMode: executionResult !== null,
 				onViewChange: () => {},
 			}),
 		)

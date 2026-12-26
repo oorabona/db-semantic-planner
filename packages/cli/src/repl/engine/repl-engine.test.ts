@@ -403,12 +403,13 @@ describe('ReplEngine', () => {
 							}),
 						},
 					]);
-					for (const last of [
-						'target_rows | select id | union (copied | select id)',
-						'with t as (target_rows | select id) t | select id',
+					for (const refused of [
+						write,
+						`${write.split('\n')[0]}\ntarget_rows | select id | union (copied | select id)!`,
+						`${write.split('\n')[0]}\nwith t as (target_rows | select id) t | select id!`,
 					]) {
 						events.length = 0;
-						await engine.submit(`${write.split('\n')[0]}\n${last}!`);
+						await engine.submit(refused);
 						expect(events).toEqual([
 							{
 								type: 'query-result',
