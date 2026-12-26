@@ -257,7 +257,7 @@ function compilerContextForValidator(
 		validator,
 		namedQueries: new Map(),
 		bindingOutputColumns: new Map(),
-		keptBindingColumns: new Map(),
+		keptBinding: () => false,
 		bindingRelationFilters: new Map(),
 		params: {},
 		maxAnyItems: 10_000,

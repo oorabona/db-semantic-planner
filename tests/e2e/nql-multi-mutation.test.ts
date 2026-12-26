@@ -10,7 +10,7 @@ import {
 	redactParams,
 } from '@dbsp/adapter-pgsql';
 import { createHookManager, createOrm, eq, not, ref, schema } from '@dbsp/core';
-import pg from 'pg';
+import pg, { type Connection, type PoolClient } from 'pg';
 import {
 	afterAll,
 	beforeAll,
@@ -1210,7 +1210,7 @@ describe('rows of a bind in a later statement (#2181, #2183)', () => {
 			).rejects.toMatchObject({
 				name: 'InvalidOperationError',
 				message:
-					'Invalid NQL binding w: its rows are longer than one JavaScript string, about 512 MB. Bind fewer columns or rows, or copy rows with one insert ... from statement',
+					'Invalid NQL binding w: its rows are longer than one JavaScript string, about 536 million UTF-16 code units. Bind fewer columns or rows, or copy rows with one insert ... from statement',
 			});
 		} finally {
 			spy.mockRestore();
@@ -1466,16 +1466,53 @@ insert into old_events from w | select id`.all(),
 		'accepts infinity and SQL NULL dates of a %s outside the ISO style',
 		async (source) => {
 			await pool.query("SET datestyle = 'SQL, MDY'");
-			await pool.query(`UPDATE ${SCOPE}.events SET at = NULL`);
-			await run(
-				boundOrm(),
-				`${produce(source, 'id, at, at_infinity, day_infinity')}insert into old_events from w | select id`,
-			);
-			expect(
-				await texts('old_events', ['at', 'at_infinity', 'day_infinity']),
-			).toStrictEqual([
-				{ id: 1, at: null, at_infinity: 'infinity', day_infinity: '-infinity' },
-			]);
+			for (const value of ['infinity', '-infinity', null]) {
+				await pool.query(
+					`UPDATE ${SCOPE}.events SET day = $1::text::date, at_bc = $1::text::timestamp, at = $1::text::timestamptz, at_domain = $1::text::timestamptz`,
+					[value],
+				);
+				await run(
+					boundOrm(),
+					`${produce(source, 'id, day, at_bc, at, at_domain')}insert into old_events from w | select id`,
+				);
+				expect(
+					await texts('old_events', ['day', 'at_bc', 'at', 'at_domain']),
+				).toStrictEqual([
+					{ id: 1, day: value, at_bc: value, at: value, at_domain: value },
+				]);
+				await pool.query(`TRUNCATE ${SCOPE}.old_events`);
+			}
+		},
+	);
+
+	it.each(SOURCES)(
+		'refuses a row of a %s whose text is missing and writes nothing',
+		async (source) => {
+			const client = await pool.connect();
+			const { connection } = client as PoolClient & { connection: Connection };
+			const removed = vi.fn();
+			const removeText = (row: { fields: (string | null | undefined)[] }) => {
+				if (row.fields[1] !== stored.note) return;
+				row.fields[1] = undefined;
+				removed();
+			};
+			connection.prependListener('dataRow', removeText);
+			client.release();
+			try {
+				await expect(
+					run(
+						boundOrm(),
+						`${produce(source, 'id, note')}insert into old_events from w | select id`,
+					),
+				).rejects.toThrow(
+					'Invalid NQL binding w.note: the text that PostgreSQL returned is missing',
+				);
+			} finally {
+				connection.off('dataRow', removeText);
+			}
+			expect(removed).toHaveBeenCalledTimes(1);
+			expect(await labels()).toStrictEqual([{ id: 1, label: 'old' }]);
+			expect(await texts('old_events', [])).toStrictEqual([]);
 		},
 	);
 
@@ -1576,6 +1613,8 @@ describe('a final with or set operation after a write (#2174)', () => {
 			CREATE SCHEMA ${SCOPE};
 			CREATE TABLE ${SCOPE}.teams(id integer PRIMARY KEY, label text);
 			CREATE TABLE ${SCOPE}.numbers(id integer PRIMARY KEY, n integer, at timestamptz, team_id integer REFERENCES ${SCOPE}.teams);
+			CREATE SEQUENCE ${SCOPE}.ticks;
+			ALTER TABLE ${SCOPE}.numbers ADD COLUMN tick bigint DEFAULT nextval('${SCOPE}.ticks');
 			INSERT INTO ${SCOPE}.teams VALUES (1, 'red'), (2, 'blue')`);
 	});
 
@@ -1656,16 +1695,19 @@ with q as (old | where n = 2 | select id), now as (numbers | where id in (q | se
 	const TWO_NINES =
 		'update numbers set n = 9 where id > 1 | select n | bind w\n';
 	const NINE_N = `${NINE} | select n | bind w\n`;
+	const ONE_AND_NINE = `${NINE} | select id | bind v\nupdate numbers set n = 1 where id = 1 | select n | bind w\n`;
+	const NEW_NINE =
+		'insert into numbers set id = 4, n = 9, team_id = 1 | select n | bind w\n';
 	const KEPT = `numbers | where id = 2 | select n | bind old\n${NINE} | select id | bind w\n`;
 	it.each([
 		['union (w | select id)', WRITTEN, 'numbers | select n', [1, 2, 9]],
 		['union all (w | select id)', WRITTEN, 'numbers | select n', [1, 1, 2, 9]],
 		['intersect (w | select n)', TWO_NINES, 'numbers | select n', [9]],
 		['intersect all (w | select n)', TWO_NINES, 'numbers | select n', [9, 9]],
-		['except (w | select id)', WRITTEN, 'numbers | select n', [1, 9]],
-		['except all (w | select id)', WRITTEN, 'numbers | select n', [1, 1, 9]],
+		['except (w | select n)', ONE_AND_NINE, 'numbers | select n', [9]],
+		['except all (w | select n)', ONE_AND_NINE, 'numbers | select n', [1, 9]],
 		['except w', NINE_N, 'numbers | select n', [1]],
-		['union w', NINE_N, 'numbers | where id = 1 | select n', [1, 9]],
+		['union w', NEW_NINE, 'numbers | where id = 1 | select n', [1, 9]],
 		[
 			'except w, its column renamed',
 			`${NINE} | select n as returned_n | bind w\n`,
@@ -1691,9 +1733,20 @@ with q as (old | where n = 2 | select id), now as (numbers | where id in (q | se
 			finalOrm(),
 			`${before}${left} | ${operation.split(',')[0]}`,
 		).all();
+		expect(rows.sort((a, b) => Number(a.n) - Number(b.n))).toStrictEqual(
+			values.map((n) => ({ n })),
+		);
+	});
+
+	it('reads a kept bind, not the column of its name', async () => {
 		expect(
-			rows.map((row) => row.n).sort((a, b) => Number(a) - Number(b)),
-		).toStrictEqual(values);
+			await program(
+				finalOrm(),
+				`numbers | where id = 2 | select n | bind n
+update numbers set n = 9 where id = 2 | select id | bind w
+with q as (numbers | where id in (n) | select id, n) q | select id, n`,
+			).all(),
+		).toStrictEqual([{ id: 2, n: 9 }]);
 	});
 
 	it('returns the relation of a read kept before the write', async () => {
@@ -1725,58 +1778,160 @@ with q as (w | select id) old | where id in (q | select id) | select id, team.*`
 		expect(await table()).toStrictEqual(SEEDED);
 	});
 
-	it('lets the outer transaction commit what it wrote before a refused program', async () => {
-		const orm = finalOrm(
-			createHookManager().afterQuery(() => {
-				throw new Error('stopped by the hook');
+	it.each([
+		[
+			'a replaced intent',
+			createHookManager().beforeQuery((context) =>
+				context.statement
+					? { ...context, intent: { ...context.intent, limit: 1 } }
+					: context,
+			),
+			'beforeQuery cannot replace intent on a fixed set-operation read.',
+		],
+		[
+			'a replaced statement',
+			createHookManager().beforeQuery((context) =>
+				context.statement
+					? { ...context, statement: { ...context.statement } }
+					: context,
+			),
+			'beforeQuery cannot replace statement on a fixed set-operation read.',
+		],
+		[
+			'an afterQuery that throws',
+			createHookManager().afterQuery((context, rows) => {
+				if (context.statement) throw new Error('stopped by the hook');
+				return rows;
 			}),
-		);
+			'stopped by the hook',
+		],
+	])('undoes only the program that %s stops', async (_, hooks, message) => {
+		const orm = finalOrm(hooks);
+		const ticks = async () =>
+			(await pool.query(`SELECT last_value::int AS n FROM ${SCOPE}.ticks`))
+				.rows[0].n;
+		const stopped = (db: Pick<typeof orm, 'nql'>) =>
+			expect(
+				db.nql`insert into numbers set id = 6, n = 9, team_id = 1 | select id | bind w
+numbers | select id | union w`.all(),
+			).rejects.toThrow(message);
+		const before = await ticks();
+		await stopped(orm);
+		expect(await table()).toStrictEqual(SEEDED);
+		expect(await ticks()).toBe(before + 1);
 		await orm.transaction(async (tx) => {
 			await tx.nql`insert into numbers set id = 5, n = 5, team_id = 1`.run();
-			await expect(
-				tx.nql`update numbers set n = 9 where id = 2 | select id | bind w
-numbers | select id | union w`.all(),
-			).rejects.toThrow('stopped by the hook');
+			await stopped(tx);
 		});
 		expect(await table()).toStrictEqual([...SEEDED, { id: 5, n: 5 }]);
+		expect(await ticks()).toBe(before + 3);
 	});
 
-	it('sends the filter, the schema and the rows of the bind at their places', async () => {
-		const orm = finalOrm(undefined, filtered);
-		const sent: unknown[] = [];
-		pool.once('acquire', (client) => {
-			const query = client.query.bind(client);
-			vi.spyOn(client, 'query').mockImplementation(((
-				...args: Parameters<typeof query>
-			) => {
-				const first = args[0] as string | { text: string; values?: unknown[] };
-				sent.push(
-					typeof first === 'string'
-						? [first, args[1]]
-						: [first.text, first.values ?? args[1]],
-				);
-				return query(...args);
-			}) as never);
-		});
-		try {
-			expect(
-				await orm.nql`update numbers set n = ${9} where id = ${2} | select id | bind w
-with q as (numbers | where n in (${9}, ${1}) and id not in (w | select id) | select id, n) q | where n = ${1} | select id, n`.all(),
-			).toStrictEqual([{ id: 1, n: 1 }]);
-		} finally {
-			vi.restoreAllMocks();
-		}
-		expect(sent).toStrictEqual([
-			['BEGIN', undefined],
-			[
-				'UPDATE final_read.numbers SET n = $1 WHERE numbers.id = $2 RETURNING numbers.id AS id',
-				[9, 2],
-			],
-			[
-				'WITH w(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer)), q AS (SELECT numbers.id, numbers.n FROM final_read.numbers WHERE NOT (numbers.id = $2) AND numbers.n = ANY ($3) AND NOT (numbers.id = ANY (SELECT w_subq_0.id FROM w AS w_subq_0))) SELECT q.id, q.n FROM q WHERE q.n = $4',
-				['[{"c0":"2"}]', 3, [9, 1], 1],
-			],
-			['COMMIT', undefined],
-		]);
+	it('returns the flat columns of a relation in both operands', async () => {
+		expect(
+			await program(
+				finalOrm(),
+				`${NINE} | select id | bind w
+numbers | where n = 9 | select id, team.* | flat | union (numbers | where id = 99 | select id, team.* | flat)`,
+			).all(),
+		).toStrictEqual([{ id: 2, 'team.id': 2, 'team.label': 'blue' }]);
 	});
+
+	const EMPTY_OR_ROWS =
+		'WITH w(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer))';
+	type Orm = ReturnType<typeof finalOrm>;
+	it.each([
+		[
+			'a with that reads the bind',
+			(
+				orm: Orm,
+			) => orm.nql<unknown>`update numbers set n = ${9} where id = ${2} | select id | bind w
+with q as (numbers | where n in (${9}, ${1}) and id not in (w | select id) | select id, n) q | where n = ${1} | select id, n`,
+			[{ id: 1, n: 1 }],
+			`${EMPTY_OR_ROWS}, q AS (SELECT numbers.id, numbers.n FROM final_read.numbers WHERE NOT (numbers.id = $2) AND numbers.n = ANY ($3) AND NOT (numbers.id = ANY (SELECT w_subq_0.id FROM w AS w_subq_0))) SELECT q.id, q.n FROM q WHERE q.n = $4`,
+			['[{"c0":"2"}]', 3, [9, 1], 1],
+		],
+		[
+			'a with that does not read the bind',
+			(
+				orm: Orm,
+			) => orm.nql<unknown>`update numbers set n = ${9} where id = ${2} | select id | bind w
+with q as (numbers | where n = ${9} | select id) q | select id`,
+			[{ id: 2 }],
+			'WITH q AS (SELECT numbers.id FROM final_read.numbers WHERE NOT (numbers.id = $1) AND numbers.n = $2) SELECT q.id FROM q',
+			[3, 9],
+		],
+		[
+			'a with that reads the bind through another one',
+			(
+				orm: Orm,
+			) => orm.nql<unknown>`update numbers set n = ${9} where id = ${2} | select id | bind w
+w | where id = ${2} | select id | bind derived
+with q as (derived | select id) q | select id`,
+			[{ id: 2 }],
+			`${EMPTY_OR_ROWS}, derived AS (SELECT w.id FROM w WHERE w.id = $2), q AS (SELECT derived.id FROM derived) SELECT q.id FROM q`,
+			['[{"c0":"2"}]', 2],
+		],
+		[
+			'a set operation',
+			(
+				orm: Orm,
+			) => orm.nql<unknown>`update numbers set n = ${9} where id = ${2} | select id | bind w
+numbers | where n = ${1} | select id | union (w | where id = ${2} | select id)`,
+			[{ id: 1 }, { id: 2 }],
+			`${EMPTY_OR_ROWS} SELECT numbers.id FROM final_read.numbers WHERE NOT (numbers.id = $2) AND numbers.n = $3 UNION SELECT w.id FROM w WHERE w.id = $4`,
+			['[{"c0":"2"}]', 3, 1, 2],
+		],
+	])(
+		'sends the filter, the schema and the values of %s at their places',
+		async (_, finalProgram, rows, sql, values) => {
+			const seen: unknown[] = [];
+			const orm = finalOrm(
+				createHookManager().observeAfterQuery((context) => {
+					seen.push([
+						context.sql,
+						context.parameters,
+						context.fixed,
+						context.inTransaction,
+					]);
+				}),
+				filtered,
+			);
+			const sent: unknown[] = [];
+			const onAcquire = (client: PoolClient) => {
+				const query = client.query.bind(client);
+				vi.spyOn(client, 'query').mockImplementation(((
+					...args: Parameters<typeof query>
+				) => {
+					const first = args[0] as
+						| string
+						| { text: string; values?: unknown[] };
+					sent.push(
+						typeof first === 'string'
+							? [first, args[1]]
+							: [first.text, first.values ?? args[1]],
+					);
+					return query(...args);
+				}) as never);
+			};
+			pool.once('acquire', onAcquire);
+			try {
+				const returned = (await finalProgram(orm).all()) as { id: number }[];
+				expect(returned.sort((a, b) => a.id - b.id)).toStrictEqual(rows);
+			} finally {
+				pool.off('acquire', onAcquire);
+				vi.restoreAllMocks();
+			}
+			expect(sent).toStrictEqual([
+				['BEGIN', undefined],
+				[
+					'UPDATE final_read.numbers SET n = $1 WHERE numbers.id = $2 RETURNING numbers.id AS id',
+					[9, 2],
+				],
+				[sql, values],
+				['COMMIT', undefined],
+			]);
+			expect(seen).toStrictEqual([[sql, values, true, true]]);
+		},
+	);
 });

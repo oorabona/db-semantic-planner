@@ -785,6 +785,18 @@ describe('F17: read binding references across mutations', () => {
 			'aliased/computed/aggregate columns',
 			'users | select sum(id) as total | bind sums\nupdate users set active = false where id = 1 | select id | bind changed\nwith a as (users | select id) users | where id in (sums) | select id',
 		],
+		[
+			'computed column read by a set operand',
+			'computed',
+			'computed-expression column',
+			'users | select id + 1 as id | bind computed\nupdate users set active = false where id = 1 | select id | bind changed\nusers | select id | union (computed | select id)',
+		],
+		[
+			'computed column of a bare set operand',
+			'computed',
+			'computed-expression column',
+			'users | select id + 1 as id | bind computed\nupdate users set active = false where id = 1 | select id | bind changed\nusers | select id | union computed',
+		],
 	])(
 		'rejects unsupported read-binding snapshot shape: %s (#186)',
 		(_label, bindName, reason, input) => {

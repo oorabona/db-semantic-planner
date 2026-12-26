@@ -528,7 +528,7 @@ export class NqlCompiler {
 			validator,
 			namedQueries: new Map(),
 			bindingOutputColumns: new Map(),
-			keptBindingColumns: new Map(),
+			keptBinding: () => false,
 			bindingRelationFilters: new Map(),
 			params: {},
 			maxAnyItems: maxAnyItemsRaw ?? MAX_ANY_ITEMS,
@@ -560,7 +560,7 @@ export class NqlCompiler {
 			this.ctx.params = {};
 			this.ctx.namedQueries = new Map();
 			this.ctx.bindingOutputColumns.clear();
-			this.ctx.keptBindingColumns.clear();
+			this.ctx.keptBinding = () => false;
 			this.ctx.bindingRelationFilters.clear();
 			this.ctx.lastMutationReturningItems = undefined;
 			this.ctx.validator?.clearVirtualBindingTables();
@@ -605,6 +605,8 @@ export class NqlCompiler {
 			ReadBindingSnapshotShape
 		>();
 		const snapshotReadBindings = new Set<string>();
+		this.ctx.keptBinding = (name) =>
+			mutationBindings.has(name) || snapshotReadBindings.has(name);
 		const definedBindingNames = new Set<string>();
 		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
@@ -656,15 +658,6 @@ export class NqlCompiler {
 				snapshotReadBindings,
 				readBindingSnapshotShapes,
 			);
-
-			for (const name of [
-				...mutationBindings.keys(),
-				...snapshotReadBindings,
-			]) {
-				const columns = bindingOutputSchemas.get(name)?.columns;
-				if (columns !== undefined)
-					this.ctx.keptBindingColumns.set(name, columns);
-			}
 
 			lastResult = this.compileSingleStatement(stmt, bindings, {
 				mutationBindings,
