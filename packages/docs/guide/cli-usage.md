@@ -335,13 +335,40 @@ write, and these rows have one of the following, even in a column that the state
 - an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
 - a bind of more than about 536 million UTF-16 code units once written as JSON, the longest string of Node.js: bind
   fewer columns or rows;
-- an array in a bind that is read before a write with both `order by` and a row lock such as `for update`: leave the
-  array, the order or the lock out of the bind.
+- an array in a bind that is read before a write with both `order by` and a row lock such as `for update`: see below.
 
 Some settings of the session can also change a value of such a bind without an error: a floating-point number when
 `extra_float_digits` is 0 or less, a NULL in a domain over an array when `array_nulls` is off, and a `regclass`, an
 `interval` or a `money` when the program changes `search_path`, `IntervalStyle` or `lc_monetary`. The default settings
 keep every value. See [the rows of a binding](../nql/index.md#typescript-tag-mutations).
+
+### An array in an ordered and locked bind
+
+The last case above needs no special setting. `dbsp repl` ran such a program up to `@dbsp/cli` 9.0.0; it now refuses it,
+as `orm.nql` does. Here `skills` is a `text[]`:
+
+```text
+employees | where status = 'waiting' | select id, skills | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+picked | select id, skills
+```
+
+```text
+Invalid NQL binding picked.skills: cannot preserve the result order of a row-locking producer
+```
+
+Nothing is written. The program is refused even if its last statement is `picked | select id`. Bind only the key, with
+the same order and lock, and read the array from the table afterwards:
+
+```text
+employees | where status = 'waiting' | select id | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+employees | where id in (picked | select id) | select id, skills
+```
+
+The same row is locked and updated, and its `skills` are shown. The last statement reads the table after the write, so
+it shows the new value of a column that the program changes. When several rows are bound, give the last statement its
+own `order by`. If you do not need the order or the lock, remove it from the bind instead.
 
 ## `.dump` and `.load` do not copy a table
 
