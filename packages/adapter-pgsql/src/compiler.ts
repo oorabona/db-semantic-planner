@@ -3803,6 +3803,60 @@ export class PlanCompiler {
 		}
 	}
 
+	/**
+	 * A relation of a binding is read through the binding's column that keys
+	 * it. Under a group by, PostgreSQL refuses that column unless it is
+	 * grouped, and a binding has no key that decides it; the reader did not
+	 * write it, so the refusal names it (#2178).
+	 */
+	private refuseUngroupedBindingRelations(
+		plan: SimplifiedPlanReport,
+		decisions: readonly PlanDecision[],
+		groupBy: readonly Node[],
+	): void {
+		if (groupBy.length === 0 || !this.isNqlBindingRoot(plan)) return;
+		for (const decision of decisions) {
+			let relation: string | undefined;
+			let columns: readonly string[] = [];
+			if (decision.type === 'selectRelationColumn') {
+				const trusted = getTrustedNqlRelationFilterFields(decision);
+				if (trusted?.selectedColumn === undefined) continue;
+				relation = Array.isArray(trusted.relation)
+					? trusted.relation[0]
+					: (trusted.relation as string);
+				columns = trusted.sourceColumn;
+			} else if (
+				decision.type === 'includeStrategy' &&
+				decision.choice !== 'join' &&
+				decision.sourceTable === plan.rootTable
+			) {
+				// A join reads the key in its ON clause, not in a subquery.
+				relation = decision.relationName;
+				const key = decision.sourceColumn ?? [];
+				columns = typeof key === 'string' ? [key] : key;
+			} else continue;
+			for (const column of columns) {
+				// The correlation reads this exact column of the binding's range.
+				const grouped = groupBy.some((group) => {
+					const address = columnAddress(group);
+					return (
+						address.length === 2 &&
+						address[0] === plan.rootTable &&
+						address[1] === column
+					);
+				});
+				if (grouped) continue;
+				// A group by reads a dot as a path, so a dotted name needs a new one.
+				const advice = column.includes('.')
+					? 'Bind it under a name without a dot, and add that name to the group by.'
+					: `Add ${/^[A-Za-z_][A-Za-z0-9_]*$/.test(column) ? column : `"${column.replaceAll('"', '""')}"`} to the group by.`;
+				throw new Error(
+					`'${relation}' of the binding '${plan.rootTable}' is read by '${column}', which is not in the group by. ${advice}`,
+				);
+			}
+		}
+	}
+
 	private compileSelect(plan: SimplifiedPlanReport): Node {
 		const decisions = mergeDuplicateJoinIncludeDecisions(
 			plan.decisions,
@@ -3953,6 +4007,7 @@ export class PlanCompiler {
 		}
 
 		flushRootWhere();
+		this.refuseUngroupedBindingRelations(plan, decisions, groupBy);
 		if (distinct === true) this.compareRelatedLists(targetList);
 
 		const having = plan.rawHaving

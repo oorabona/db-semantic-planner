@@ -36,6 +36,7 @@ import {
 	pgPrimaryKeyName,
 	pgUniqueConstraintName,
 } from '../physical-model/index.js';
+import type { PgObservedKeyOptions } from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import { sqlStringLiteral } from '../sql-string-literal.js';
 import {
@@ -45,7 +46,7 @@ import {
 	validateCheckExpression,
 	validateDbTypeName,
 	validateIdentifier,
-	validateSqlExpression,
+	validateSchemaExpression,
 } from '../validate.js';
 import { assertPartitionStrategy } from './ddl-generator.js';
 import {
@@ -78,7 +79,7 @@ import {
 	validateEnumLabel,
 } from './phases/utils.js';
 import { renderPolicyClauses } from './policy-clauses.js';
-import { escapeCanonicalSqlLiterals } from './rendered-sql.js';
+import { escapeCanonicalSqlLiterals, writableSql } from './rendered-sql.js';
 import {
 	collectReferencedKeyRemovalConflicts,
 	DataMigrationRequiredError,
@@ -99,7 +100,7 @@ import {
 	createSchemaScopeAccumulator,
 	MIGRATION_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
-import { mapColumnType } from './type-mapping.js';
+import { impliesNotNull, mapColumnType } from './type-mapping.js';
 import {
 	addUniqueConstraintSQL,
 	dropUniqueConstraintSQL,
@@ -257,7 +258,7 @@ function buildPolicySQL(
 				`RLS policy USING: expression must be a plain string, got ${typeof usingExpr}.`,
 			);
 		}
-		validateSqlExpression(usingExpr, 'USING expression');
+		validateSchemaExpression(usingExpr, 'USING expression');
 	}
 	const withCheckExpr = policy.withCheck;
 	if (
@@ -270,7 +271,7 @@ function buildPolicySQL(
 				`RLS policy WITH CHECK: expression must be a plain string, got ${typeof withCheckExpr}.`,
 			);
 		}
-		validateSqlExpression(withCheckExpr, 'WITH CHECK expression');
+		validateSchemaExpression(withCheckExpr, 'WITH CHECK expression');
 	}
 	const usingClause = usingExpr ? ` USING (${usingExpr})` : '';
 	const withCheckClause = withCheckExpr ? ` WITH CHECK (${withCheckExpr})` : '';
@@ -418,6 +419,7 @@ function isChangeSupported(
 		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 		case 'drop_unique_constraint':
 			return true;
 		case 'extension_schema_mismatch':
@@ -1012,6 +1014,7 @@ export function getPhase(kind: SchemaChange['kind']): number {
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 		case 'policy_roles_undeclared':
 			return 17;
 		case 'enable_rls':
@@ -1312,10 +1315,7 @@ function upAddColumn(
 	const col = change.meta?.column as ColumnIR | undefined;
 	if (!col) return undefined;
 	const typeName = mapColumnType(col, schemaName);
-	const notNull =
-		!col.nullable && typeName !== 'SERIAL' && typeName !== 'BIGSERIAL'
-			? ' NOT NULL'
-			: '';
+	const notNull = !col.nullable && !impliesNotNull(typeName) ? ' NOT NULL' : '';
 	const def =
 		col.default !== undefined
 			? ` DEFAULT ${formatDefault(col.default, schemaName)}`
@@ -1357,11 +1357,58 @@ function upAlterColumnDefault(
 	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def, schemaName)};`;
 }
 
+/**
+ * The definition of a key, with the NULLS NOT DISTINCT, WITHOUT OVERLAPS, INCLUDE and
+ * DEFERRABLE that a removed one had in the database.
+ */
+function keyClause(
+	kind: 'PRIMARY KEY' | 'UNIQUE',
+	columns: readonly string[],
+	live?: PgObservedKeyOptions,
+): string {
+	const options = new Set(live?.options.split(', '));
+	const nulls = options.delete('NULLS NOT DISTINCT')
+		? ' NULLS NOT DISTINCT'
+		: '';
+	const overlaps = options.delete('WITHOUT OVERLAPS')
+		? ' WITHOUT OVERLAPS'
+		: '';
+	const include = options.delete('INCLUDE')
+		? ` INCLUDE (${(live?.include ?? []).map(quoteCatalogIdentifier).join(', ')})`
+		: '';
+	// What is left is the deferrability, which PostgreSQL reads last.
+	const rest = [...options]
+		.map((option) => {
+			if (!/^DEFERRABLE( INITIALLY DEFERRED)?$/.test(option))
+				throw new Error(`Unknown option of a removed key: ${option}`);
+			return ` ${option}`;
+		})
+		.join('');
+	return `${kind}${nulls} (${columns.map((column) => quoteIdent(column, 'alias')).join(', ')}${overlaps})${include}${rest}`;
+}
+
+function removedKeyOptions(
+	change: SchemaChange,
+): PgObservedKeyOptions | undefined {
+	return change.meta?.keyOptions as PgObservedKeyOptions | undefined;
+}
+
+/** A key cannot be added back once the migration also removes a column of its INCLUDE. */
+function irreversibleKey(change: SchemaChange): DownChangeSQL | undefined {
+	const lost = change.meta?.droppedColumns;
+	if (!Array.isArray(lost)) return undefined;
+	return {
+		sql: `-- WARNING: Cannot reverse ${change.kind} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(removedKeyOptions(change)?.name)}" -- this migration also removes ${lost.map((column) => `"${sanitizeCommentText(String(column))}"`).join(', ')}`,
+		destructive: true,
+	};
+}
+
 function addColumnUniqueSQL(
 	table: string,
 	column: string,
 	schemaName?: string,
 	constraintName?: string,
+	live?: PgObservedKeyOptions,
 ): string {
 	const name = requiredName(
 		constraintName,
@@ -1370,7 +1417,7 @@ function addColumnUniqueSQL(
 	);
 	validateIdentifier(name, 'alias');
 	const quotedConstraintName = quoteIdent(name, 'alias');
-	return `ALTER TABLE ${qualifyTable(table, schemaName)} ADD CONSTRAINT ${quotedConstraintName} UNIQUE (${quoteIdent(column, 'alias')});`;
+	return `ALTER TABLE ${qualifyTable(table, schemaName)} ADD CONSTRAINT ${quotedConstraintName} ${keyClause('UNIQUE', [column], live)};`;
 }
 
 function dropColumnUniqueSQL(
@@ -1762,6 +1809,7 @@ function changeToUpSQL(
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 			// Diagnostic only: the repair is the operator's, no SQL is rendered.
 			return undefined;
 		case 'drop_check_constraint': {
@@ -1980,6 +2028,8 @@ function changeToDownSQL(
 					destructive: true,
 				};
 			}
+			const irreversible = irreversibleKey(change);
+			if (irreversible) return irreversible;
 			const constraintName = change.meta?.constraintName as string | undefined;
 			return {
 				sql: unique
@@ -1994,6 +2044,7 @@ function changeToDownSQL(
 							change.column,
 							schemaName,
 							constraintName,
+							removedKeyOptions(change),
 						),
 				destructive: unique === true,
 			};
@@ -2010,9 +2061,10 @@ function changeToDownSQL(
 		case 'drop_primary_key': {
 			const columns = change.meta?.columns as readonly string[] | undefined;
 			if (Array.isArray(columns) && columns.length > 0) {
-				const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
+				const irreversible = irreversibleKey(change);
+				if (irreversible) return irreversible;
 				return {
-					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)} PRIMARY KEY (${pkCols});`,
+					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)} ${keyClause('PRIMARY KEY', columns, removedKeyOptions(change))};`,
 					// Allowlisted: re-adds the dropped primary-key constraint from metadata.
 					destructive: false,
 				};
@@ -2171,9 +2223,8 @@ function changeToDownSQL(
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR | undefined;
 			if (!check) return { sql: undefined, destructive: true };
-			const canonicalCheck = isEngineCanonicalCheck(check);
-			const expression = renderCheckConstraintClause(check);
-			if (!canonicalCheck) {
+			const expression = writableSql(renderCheckConstraintClause(check));
+			if (!isEngineCanonicalCheck(check)) {
 				validateCheckExpression(
 					expression,
 					'migration check constraint (down)',
@@ -2186,9 +2237,7 @@ function changeToDownSQL(
 						' ADD CONSTRAINT ' +
 						quoteIdent(check.name, 'alias') +
 						' ' +
-						(canonicalCheck
-							? escapeCanonicalSqlLiterals(expression)
-							: expression) +
+						expression +
 						'; EXCEPTION WHEN duplicate_object THEN NULL; END',
 				),
 				// Allowlisted: re-adds the dropped CHECK constraint from metadata.
@@ -2440,6 +2489,7 @@ function changeToDownSQL(
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 			return { sql: undefined, destructive: false };
 		case 'validate_constraint':
 			// DOWN: VALIDATE CONSTRAINT cannot be reversed in PostgreSQL
@@ -2591,8 +2641,7 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 	for (const col of table.columns) {
 		const typeName = mapColumnType(col, schemaName);
 		const parts: string[] = [quoteIdent(col.name, 'alias'), typeName];
-		if (!col.nullable && typeName !== 'SERIAL' && typeName !== 'BIGSERIAL')
-			parts.push('NOT NULL');
+		if (!col.nullable && !impliesNotNull(typeName)) parts.push('NOT NULL');
 		if (col.default !== undefined)
 			parts.push(`DEFAULT ${formatDefault(col.default, schemaName)}`);
 		if (col.unique) parts.push('UNIQUE');

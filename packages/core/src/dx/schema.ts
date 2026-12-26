@@ -1254,12 +1254,41 @@ function validateRefs(
 }
 
 /**
- * PostgreSQL UNIQUE constraints only support btree and hash index methods.
- * Other methods (gin, gist, brin, spgist, hnsw, bm25, etc.) cannot enforce
- * uniqueness and therefore cannot back a foreign key target column.
- * Treat undefined as 'btree' (the PostgreSQL default).
+ * PostgreSQL declares unique indexes with the btree method only ("access method
+ * "hash" does not support unique indexes"), so no other method can back a
+ * foreign key target column. Treat undefined as 'btree' (the PostgreSQL default).
  */
-const UNIQUE_CAPABLE_INDEX_METHODS = new Set(['btree', 'hash']);
+const UNIQUE_CAPABLE_INDEX_METHODS = new Set(['btree']);
+
+/**
+ * Whether a single-column foreign key may reference `column` of `target`: it is the
+ * table's singleton resolved primary key (explicit, table-level, or inferred from the
+ * id convention), it has `unique: true`, or it is the sole column of a non-partial,
+ * non-expression single-column UNIQUE index (PostgreSQL refuses the others, 42830).
+ * Members of a composite primary key alone do not qualify.
+ */
+export function isReferenceableColumn(
+	target: Pick<TableIR, 'columns' | 'indexes'>,
+	primaryKey: TableIR['primaryKey'] | undefined,
+	column: string,
+): boolean {
+	if (typeof primaryKey === 'string' && primaryKey === column) return true;
+	if (target.columns.find((c) => c.name === column)?.unique === true)
+		return true;
+	// PostgreSQL makes only btree indexes unique; any other method cannot
+	// enforce uniqueness even when `unique: true` is declared.
+	return (
+		target.indexes?.some(
+			(idx) =>
+				idx.unique === true &&
+				idx.columns.length === 1 &&
+				idx.columns[0] === column &&
+				idx.where === undefined &&
+				(idx.expressions === undefined || idx.expressions.length === 0) &&
+				UNIQUE_CAPABLE_INDEX_METHODS.has(idx.method ?? 'btree'),
+		) ?? false
+	);
+}
 
 /**
  * Validates FK target columns exist and are referenceable.
@@ -1276,7 +1305,7 @@ const UNIQUE_CAPABLE_INDEX_METHODS = new Set(['btree', 'hash']);
  *     column-level `unique: true`, or a single-column UNIQUE index declared
  *     via SchemaConstraints covering exactly the referenced column with no
  *     partial-index `WHERE` clause, no expression columns, and using a
- *     uniqueness-capable index method (btree or hash).
+ *     the btree index method, the only one PostgreSQL makes unique.
  *   - Mirrors PostgreSQL error 42830 ("there is no unique constraint matching
  *     given keys for referenced table") at schema()-time instead of at DDL
  *     apply time.
@@ -1357,36 +1386,7 @@ function validateFkTargets(tables: readonly TableIR[]): void {
 				continue;
 
 			for (const refCol of fk.references.columns) {
-				// Existence already validated by R6-3b above for all FKs — targetCol is guaranteed defined here.
-				const targetCol = target.columns.find((c) => c.name === refCol);
-				if (!targetCol) continue; // defensive
-				// Uniqueness — a column is referenceable when any of the following holds:
-				//   1. It is the table's singleton resolved primaryKey (covers explicit column-level PK,
-				//      table-level singleton PK, and the implicit-id convention resolved by inferPrimaryKey).
-				//   2. It has explicit `unique: true`.
-				//   3. It is the sole column of a non-partial, non-expression single-column UNIQUE index
-				//      declared via SchemaConstraints (partial indexes with a WHERE clause, or expression
-				//      indexes, do NOT make a column referenceable — PG error 42830).
-				// Members of a composite PK alone do not qualify (matches PG strict semantics).
-				const isSingletonPk =
-					typeof target.primaryKey === 'string' && target.primaryKey === refCol;
-				const isUnique = targetCol.unique === true;
-				// R2-F2: PG only allows UNIQUE constraints on btree/hash indexes —
-				// gin/gist/brin/spgist/hnsw/bm25 cannot enforce uniqueness even when
-				// `unique: true` is declared. Fail at schema() time instead of DDL apply.
-				const isUniqueIndex =
-					target.indexes?.some((idx) => {
-						const method = idx.method ?? 'btree';
-						return (
-							idx.unique === true &&
-							idx.columns.length === 1 &&
-							idx.columns[0] === refCol &&
-							idx.where === undefined &&
-							(idx.expressions === undefined || idx.expressions.length === 0) &&
-							UNIQUE_CAPABLE_INDEX_METHODS.has(method)
-						);
-					}) ?? false;
-				if (!isSingletonPk && !isUnique && !isUniqueIndex) {
+				if (!isReferenceableColumn(target, target.primaryKey, refCol)) {
 					// R2-F1: tailor the remediation hint based on the target's PK shape.
 					// - composite PK (string[]): no single PK column to target; suggest
 					//   marking unique or using a table-level composite FK.

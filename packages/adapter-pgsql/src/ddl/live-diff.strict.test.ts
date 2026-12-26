@@ -221,7 +221,7 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		);
 	});
 
-	it('keeps non-convergence identities in structured fields', () => {
+	it('names the column of a non-convergent default, escaped', () => {
 		const error = new NonConvergentSchemaDiffError(
 			{
 				kind: 'column_default',
@@ -231,16 +231,38 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 			'desired-hash',
 			'database-hash',
 		);
-		expect(error.message).not.toContain('users');
+		expect(error.message).toBe(
+			'Non-convergent diff for the default of column "state\\u001b[2J" on table "users\\nwarning": the same expression drift was reported after applying the previous diff. Desired expression SHA-256: desired-hash. Database expression SHA-256: database-hash.',
+		);
 		expect(error.surface).toEqual({
 			kind: 'column_default',
 			table: 'users\nwarning',
 			column: 'state\u001b[2J',
 		});
-		expect(error.message).not.toContain('\n');
 	});
 
-	it('keeps strict surfaces structured when identities contain delimiters', async () => {
+	it('names each declared predicate that PostgreSQL refused, with its own reason', () => {
+		const error = new IndexPredicateCanonicalizationError([
+			{
+				side: 'desired',
+				table: 'users',
+				index: 'users_a',
+				reason: new Error('function first(integer) does not exist'),
+			},
+			{ side: 'database', table: 'users', index: 'users_live' },
+			{
+				side: 'desired',
+				table: 'jobs',
+				index: 'jobs_b',
+				reason: new Error('function second(integer) does not exist'),
+			},
+		]);
+		expect(error.message).toMatch(
+			/^PostgreSQL rejected 2 partial-index predicate\(s\); .* Rejected: the declared predicate of index "users_a" on table "users" \(function first\(integer\) does not exist\), the declared predicate of index "jobs_b" on table "jobs" \(function second\(integer\) does not exist\)\.$/u,
+		);
+	});
+
+	it('names the strict surfaces, escaped', async () => {
 		const desired = makeModel([makeTable({ name: 'jobs\nforged' })]);
 		const dbModel = makeModel([
 			makeTable({
@@ -274,7 +296,9 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		expect((caught as Error).message).toContain(
 			'1 raw SQL expression surfaces',
 		);
-		expect((caught as Error).message).not.toContain('jobs');
+		expect((caught as Error).message).toMatch(
+			/ Surfaces: database\.jobs\\nforged\.state\\u001b\.DEFAULT\.$/u,
+		);
 		expect(
 			(caught as ExpressionCanonicalizationUnavailableError).surfaces,
 		).toEqual(['database.jobs\nforged.state\u001b.DEFAULT']);
@@ -282,14 +306,15 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		expect((caught as Error).message).not.toContain('\u001b');
 	});
 
-	it('keeps enum-refusal identities structured when they contain message delimiters', () => {
+	it('names the CHECK constraint and the enum values of a refusal, escaped', () => {
 		const error = new CheckConstraintNewEnumValueError(
 			'a"."trusted',
 			'state, forged',
 			[{ enumName: 'status', value: 'x" (enum "trusted")' }],
 		);
-		expect(error.message).not.toContain('trusted');
-		expect(error.message).not.toContain('state, forged');
+		expect(error.message).toContain(
+			'could not canonicalise CHECK constraint "state, forged" on table "a"".""trusted", and this migration also adds enum values: "x"" (enum ""trusted"")" of enum "status". ',
+		);
 		expect(error.table).toBe('a"."trusted');
 		expect(error.constraint).toBe('state, forged');
 		expect(error.addedEnumValues).toEqual([
@@ -605,6 +630,9 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		expect(caught).toMatchObject({
 			addedEnumValues: [{ enumName: 'status', value: 'pending' }],
 		});
+		expect((caught as Error).message).toMatch(
+			/ Rejected: the declared predicate of index "idx_users_missing" on table "users" \(column missing does not exist\)\. This migration also adds enum values: "pending" of enum "status"\.$/u,
+		);
 	});
 
 	it.each([
@@ -654,7 +682,12 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 				canonicalizeExpressions: false,
 				requireExpressionCanonicalization: true,
 			}),
-		).rejects.toThrow(ExpressionCanonicalizationUnavailableError);
+		).rejects.toMatchObject({
+			name: ExpressionCanonicalizationUnavailableError.name,
+			message: expect.stringMatching(
+				/ Surfaces: schema\.users\.state\.DEFAULT, database\.users\.state\.DEFAULT\.$/u,
+			),
+		});
 	});
 
 	it('refuses strict live diffs when database-only defaults or CHECKs stay raw', async () => {
@@ -825,7 +858,12 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 				},
 				onWarning: vi.fn(),
 			}),
-		).rejects.toThrow(NonConvergentSchemaDiffError);
+		).rejects.toMatchObject({
+			name: NonConvergentSchemaDiffError.name,
+			message: expect.stringContaining(
+				'Non-convergent diff for the default of column "state" on table "users": ',
+			),
+		});
 		expect(mockCanonicalizeExpressionSurfaces).not.toHaveBeenCalled();
 	});
 
@@ -963,7 +1001,7 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 					],
 				}),
 			],
-			[{ name: 'status', values: ['active', 'pending'] }],
+			[{ name: 'status', values: ['active', 'pending', 'on "hold"'] }],
 		);
 		const dbModel = makeModel(
 			[
@@ -1010,12 +1048,18 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 		expect(caught).toBeInstanceOf(CheckConstraintNewEnumValueError);
 		expect(caught).toBeInstanceOf(RootCheckConstraintNewEnumValueError);
 		expect((caught as Error).message).toContain(
+			'could not canonicalise CHECK constraint "jobs_status_check" on table "jobs", and this migration also adds enum values: "pending" of enum "status", "on ""hold""" of enum "status". ',
+		);
+		expect((caught as Error).message).toContain(
 			'Apply the enum change on its own first',
 		);
 		expect((caught as CheckConstraintNewEnumValueErrorType).table).toBe('jobs');
 		expect(
 			(caught as CheckConstraintNewEnumValueErrorType).addedEnumValues,
-		).toEqual([{ enumName: 'status', value: 'pending' }]);
+		).toEqual([
+			{ enumName: 'status', value: 'pending' },
+			{ enumName: 'status', value: 'on "hold"' },
+		]);
 	});
 
 	it('does not infer an enum-transition refusal from a raw default fallback', async () => {
@@ -1127,6 +1171,9 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 			}),
 		).rejects.toMatchObject({
 			name: PartialIndexPredicateNewEnumValueError.name,
+			message: expect.stringContaining(
+				'also adds enum values: "pending" of enum "status". ',
+			),
 			addedEnumValues: [{ enumName: 'status', value: 'pending' }],
 		});
 		expect(mockCanonicalizeExpressionSurfaces).not.toHaveBeenCalled();
@@ -1347,7 +1394,12 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 				),
 				onWarning: vi.fn(),
 			}),
-		).rejects.toThrow(NonConvergentSchemaDiffError);
+		).rejects.toMatchObject({
+			name: NonConvergentSchemaDiffError.name,
+			message: expect.stringContaining(
+				'Non-convergent diff for CHECK constraint "jobs_status_check" on table "jobs": ',
+			),
+		});
 	});
 
 	it('refuses raw unnamed predicates with index replacements under database casing without pair matching', async () => {
@@ -1644,9 +1696,11 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 				dbCasing: 'snake_case',
 				onWarning: vi.fn(),
 			}),
-		).rejects.toBeInstanceOf(
-			ExpressionKeyedIndexPredicateCanonicalizationUnsupportedError,
-		);
+		).rejects.toMatchObject({
+			name: ExpressionKeyedIndexPredicateCanonicalizationUnsupportedError.name,
+			message:
+				'Partial-index predicates on indexes with expression keys cannot be canonicalized: the declared predicate of index "idx_audit_log_" on table "audit_log". Use a column-keyed partial index instead.',
+		});
 	});
 
 	it('refuses raw unnamed predicates when index changes are on different normalized tables', async () => {

@@ -88,6 +88,9 @@ describe('mapColumnType', () => {
 		});
 
 		it.each([
+			['smallint', 'SMALLSERIAL'],
+			['pg_catalog.int2', 'SMALLSERIAL'],
+			['"int2"', 'SMALLSERIAL'],
 			['integer', 'SERIAL'],
 			['bigint', 'BIGSERIAL'],
 			['pg_catalog.int4', 'SERIAL'],
@@ -127,6 +130,25 @@ describe('mapColumnType', () => {
 					}),
 				),
 			).toThrow(AutoIncrementColumnTypeError);
+			expect(() =>
+				mapColumnType(
+					col({
+						type: 'integer',
+						originalDbType: 'tenant.int2',
+						autoIncrement: true,
+					}),
+				),
+			).toThrow('is not a smallint, integer or bigint column type');
+			expect(() =>
+				mapColumnType(
+					col({
+						type: 'integer',
+						originalDbType: 'smallint',
+						nullable: true,
+						autoIncrement: true,
+					}),
+				),
+			).toThrow(AutoIncrementNullableColumnError);
 			expect(() =>
 				mapColumnType(
 					col({ type: 'integer', nullable: true, autoIncrement: true }),

@@ -275,6 +275,7 @@ export {
 	consumeClaimToken,
 	mintClaimToken,
 } from './transition/outcome-protocol.js';
+export { comparablePolicy } from './transition/policy-comparison.js';
 export {
 	markTransitionClientCompromised,
 	transitionPhysicalSessionIsCompromised,

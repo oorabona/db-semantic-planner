@@ -123,6 +123,35 @@ its statements.
 - `generateDDL({ includeDropStatements: true })` drops the tables it is about to
   create, with their partitions.
 
+### What a schema file cannot declare
+
+`dbsp apply` tells two kinds of absence apart:
+
+- **A column that the file no longer declares** is a removal, because the file could declare it. The
+  plan asks for your acceptance before it destroys something.
+- **An identity**, which the file has no way to declare, is left alone. `dbsp apply` applies the rest
+  of the plan. One warning, printed after the plan or after the report that nothing else differs,
+  names each column that the file declares and whose identity stays. `dbsp verify` reports each one
+  as the warning `identity_mismatch`.
+
+To remove an identity, run `ALTER TABLE … ALTER COLUMN … DROP IDENTITY` on the table that carries it.
+When a partition inherits its identity, that is the partitioned table at the root. The next
+comparison no longer reports the identity.
+
+A change that an identity column cannot take, such as a default, still fails: remove the identity
+first.
+
+A directive on the table decides otherwise: `replace` plans to drop the table with its identity, once
+you authorize it, while `adopt` and `readdress` refuse a table that has one.
+
+Other entry points treat such an identity in their own way:
+
+- `dbsp plan` makes no plan: preview it with
+  `dbsp apply --db <url> --schema-file <file> --schema <name> --dry-run`.
+- `migratePg` refuses with `unsupported-change`.
+- `comparePgDatabaseSchema` returns the change `alter_column_identity`, and `generateMigrationSQL`
+  renders `DROP IDENTITY` for it. Leave the change out of the diff to keep the identity.
+
 ### Changes that need a data migration
 
 PostgreSQL cannot change the partitioning of a table in place, and has no
@@ -351,6 +380,12 @@ DOWN does not restore everything:
   changes the type of such a column explicitly (#1817).
 - A policy that reads a removed column cannot be created again, because DOWN does
   not restore the column.
+- When a migration removes a primary key or a UNIQUE constraint, and also a column that
+  its `INCLUDE` lists, the key cannot be created again either. DOWN gives a
+  `-- WARNING: Cannot reverse …` line in its place. When the schema keeps the key,
+  PostgreSQL removes it with the column, and DOWN can have a line for the column only.
+- A primary key or a UNIQUE constraint on one column comes back without its storage
+  parameters, such as `fillfactor`, and without its tablespace.
 - DOWN refuses to remove a table that has partitions the same DOWN does not remove,
   or that is itself a partition of a table that stays.
 
@@ -433,5 +468,9 @@ A name declared with [`ref(…, { name })`](/guide/schema#foreign-key-attributes
   `cannot drop table … because other objects depend on it` or
   `cannot drop column … of table … because other objects depend on it`. When a declaration matches it and no
   ordinary foreign key, both renderers throw.
+- A primary key, or a UNIQUE constraint on one column, can have options that a schema cannot declare
+  (`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT`, `WITHOUT OVERLAPS`). When both sides have the key, the comparison
+  reports the options that differ as `key_option_mismatch`. That change renders no SQL, and `dbsp apply` and
+  `migratePg` ignore it.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.

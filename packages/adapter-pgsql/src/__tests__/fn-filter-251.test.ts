@@ -130,7 +130,7 @@ describe('#251 fn().filter() in expression positions', () => {
 			.dump();
 
 		expect(dump.sql).toBe(
-			'SELECT "coalesce"(count(id) FILTER (WHERE tool_metrics.total > $1), $2) AS count_or_zero FROM tool_metrics',
+			'SELECT COALESCE(count(id) FILTER (WHERE tool_metrics.total > $1), $2) AS count_or_zero FROM tool_metrics',
 		);
 		expect(dump.params).toEqual([100, 0]);
 	});

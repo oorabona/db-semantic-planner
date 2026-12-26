@@ -141,6 +141,26 @@ describe('NQL text surface dialect capability gates', () => {
 		).toThrow(new Error('JSON operators are not supported by this adapter'));
 	});
 
+	it('matches like along a JSON path, and throws before emitting it when unsupported (#2000)', () => {
+		const likeIntent: QueryIntent = {
+			type: 'select',
+			from: 'audit_log',
+			where: {
+				kind: 'like',
+				field: 'details',
+				pattern: '10.%',
+				jsonPath: ['net', 'ip'],
+			},
+		};
+		expect(compileResult(likeIntent, caps({}))).toEqual({
+			sql: 'SELECT audit_log.* FROM audit_log WHERE (audit_log.details -> $1) ->> $2 LIKE $3',
+			params: ['net', 'ip', '10.%'],
+		});
+		expect(() =>
+			compileResult(likeIntent, caps({ supportsJsonOperators: false })),
+		).toThrow(new Error('JSON operators are not supported by this adapter'));
+	});
+
 	it('throws before emitting SELECT JSON extraction operators when unsupported', () => {
 		expect(() =>
 			compileResult(selectJsonIntent, caps({ supportsJsonOperators: false })),
