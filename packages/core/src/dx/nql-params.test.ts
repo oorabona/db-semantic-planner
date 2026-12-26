@@ -1661,11 +1661,21 @@ ${final}`;
 	);
 
 	it('keeps an unused bind that also reads as a table (#1976)', () => {
-		const dump = createOrm({
+		const orm = createOrm({
 			schema: createMutationPipelineTestSchema(),
 			adapter: createPgCompileOnlyAdapter(),
-		})
-			.nql<unknown>`update users set name = ${'Ada'} where id = ${2} | select id | bind archivedUsers
+		});
+		const write =
+			orm.nql<unknown>`update users set name = ${'Ada'} where id = ${2} | select id | bind archivedUsers
+archivedUsers | where id = ${17} | select id | bind picked
+insert into users set name = ${'Eve'} | select id`.dump();
+		expect([write.sql, write.params]).toEqual([
+			'WITH picked AS (SELECT "archivedUsers".id FROM "archivedUsers" WHERE "archivedUsers".id = $1) INSERT INTO users (name) VALUES ($2) RETURNING users.id AS id',
+			[17, 'Eve'],
+		]);
+
+		const dump =
+			orm.nql<unknown>`update users set name = ${'Ada'} where id = ${2} | select id | bind archivedUsers
 archivedUsers | where id = ${17} | select id | bind picked
 users | select id`.dump() as Dump;
 
@@ -1679,6 +1689,41 @@ users | select id`.dump() as Dump;
 			params: dump.params,
 		});
 	});
+
+	it.each([
+		[
+			'with q as (users | select id) q | select id',
+			'WITH q AS (SELECT users.id FROM users) SELECT q.id FROM q',
+		],
+		[
+			'users | select id | union (users | select id)',
+			'SELECT users.id FROM users UNION SELECT users.id FROM users',
+		],
+	])(
+		'leaves out an unused bind that no table can answer before %s (#2174)',
+		(final, sql) => {
+			const text = `update users set name = 'Ada' where id = 2 | select id as made | bind archivedUsers
+archivedUsers | select made | bind picked
+update users set name = 'Eve' where id = 5 | select id | bind added
+${final}`;
+			const dump = createOrm({
+				schema: createMutationPipelineTestSchema(),
+				adapter: createPgCompileOnlyAdapter(),
+			})
+				.nql<unknown>(
+					Object.assign([text], { raw: [text] }) as TemplateStringsArray,
+				)
+				.dump() as Dump;
+
+			expect([dump.sql, dump.params]).toEqual([sql, []]);
+			expect(dump.sequence?.map((step) => step.sql)).toEqual([
+				'UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS made',
+				'WITH "archivedUsers"(made) AS (SELECT NULL::integer AS made WHERE false) SELECT "archivedUsers".made FROM "archivedUsers"',
+				'UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS id',
+				sql,
+			]);
+		},
+	);
 
 	it('reads a write whose columns the compiler does not know by its bare name (#2174)', () => {
 		const db = createMutationPipelineTestSchema();
@@ -2275,6 +2320,7 @@ active_users | select id, name`.all();
 		})) as never;
 		const contexts: QueryHookContext[] = [];
 		const received: unknown[] = [];
+		const transformed: unknown[] = [];
 		const compiled = vi.spyOn(adapter, 'compile');
 		const watched = createOrm({
 			schema: db,
@@ -2286,6 +2332,16 @@ active_users | select id, name`.all();
 				})
 				.observeAfterQuery((ctx) => {
 					received.push([ctx.sql, ctx.parameters, ctx.statement]);
+				})
+				.afterQuery((ctx, rows) => {
+					transformed.push([
+						ctx.sql,
+						ctx.parameters,
+						ctx.statement,
+						ctx.fixed,
+						ctx.inTransaction,
+					]);
+					return rows;
 				}),
 		});
 		const programs = (orm: typeof watched) => [
@@ -2333,6 +2389,7 @@ old | where id = ${7} | select id | except added`,
 				[() => program!.run(), 'all', undefined],
 			] as const) {
 				log.length = executed.length = contexts.length = received.length = 0;
+				transformed.length = 0;
 				expect(await run()).toEqual(result);
 				const { cteQuery, setOperation } = compiled.mock.lastCall![0] as {
 					cteQuery?: unknown;
@@ -2356,6 +2413,7 @@ old | where id = ${7} | select id | except added`,
 				});
 				expect(contexts[1]?.statement).toBe(statement);
 				expect(received[1]).toEqual([sql, params, statement]);
+				expect(transformed[1]).toEqual([sql, params, statement, true, true]);
 			}
 		}
 

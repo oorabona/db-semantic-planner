@@ -47,6 +47,20 @@ const schema = {
 // ============================================================================
 
 describe('set operation column count validation (F-001)', () => {
+	it.each(['w', '(w | select id)'])(
+		'compares the columns of a write kept before EXCEPT %s',
+		(operand) => {
+			const result = compile(
+				`update users set name = 'Ada' where id = 2 | select id | bind w
+users | select id, name | except ${operand}`,
+				schema,
+			);
+			expect(result.errors.map((e) => e.message)).toEqual([
+				'EXCEPT requires both sides to have the same number of columns (left: 2, right: 1)',
+			]);
+		},
+	);
+
 	it('throws when UNION sides have different explicit column counts', () => {
 		// left: 2 columns, right: 3 columns
 		const result = compile(
