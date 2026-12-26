@@ -5,7 +5,11 @@ import { sidecarApi } from '@/lib/ipc';
 import { useConnectionStore } from '@/stores/connection-store';
 import { getActiveTab, useEditorStore } from '@/stores/editor-store';
 import { useHistoryStore } from '@/stores/history-store';
-import { type QueryResult, useResultsStore } from '@/stores/results-store';
+import {
+	countRows,
+	type QueryResult,
+	useResultsStore,
+} from '@/stores/results-store';
 import { useUserSettingsStore } from '@/stores/user-settings-store';
 import { EditorToolbar } from './EditorToolbar';
 import { MonacoWrapper } from './MonacoWrapper';
@@ -75,7 +79,7 @@ export function SqlEditor() {
 					database: active.database,
 					timestamp: startTime,
 					durationMs,
-					rowCount: rows.length,
+					rowCount: countRows(result) ?? null,
 					success: true,
 				});
 			} catch (err) {
