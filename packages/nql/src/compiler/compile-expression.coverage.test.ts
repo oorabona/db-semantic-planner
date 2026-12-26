@@ -1039,7 +1039,7 @@ function compileAnyExpressionWithParams(params: Record<string, unknown>) {
 		validator: null,
 		namedQueries: new Map(),
 		bindingOutputColumns: new Map(),
-		keptBindingColumns: new Map(),
+		keptBinding: () => false,
 		bindingRelationFilters: new Map(),
 		params,
 		maxAnyItems: MAX_ANY_ITEMS,

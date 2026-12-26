@@ -4,7 +4,7 @@
 
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 import { type NqlCompilerOptions, compile as nqlCompile } from '@dbsp/nql';
-import type { CompiledNqlQuery } from '@dbsp/types';
+import type { CompiledNqlQuery, NqlProgramSequenceStep } from '@dbsp/types';
 import { NQL_INTERNAL_COMPILER_OPTIONS } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import type {
@@ -1299,19 +1299,23 @@ a | select id | union (users | where name = ${'Ada'} | select id)`.dump({
 	});
 
 	it.each([
-		['CTE', cteSource],
-		['set operation', setOperationSource],
-	])('%s refuses semantic planning and IntentIR', (shape) => {
+		['CTE', cteSource, ''],
+		['set operation', setOperationSource, ''],
+		['CTE after a write', cteSource, 'write'],
+		['set operation after a write', setOperationSource, 'write'],
+	])('%s refuses semantic planning and IntentIR', (_, source, write) => {
 		const db = createParamTestSchema();
 		const orm = createOrm({
 			schema: db,
 			adapter: createPgCompileOnlyAdapter(),
 		});
-		const builder =
-			shape === 'CTE'
-				? orm.nql<unknown>`with active_users as (users | where active = ${true} | select id, name)
-active_users | where name = ${'Ada'} | select id, name`
-				: orm.nql<unknown>`users | where active = ${true} | select id, name | union (users | where name = ${'Ada'} | select id, name)`;
+		const text =
+			(write &&
+				"update users set name = 'Eve' where id = 1 | select id | bind w\n") +
+			source.replace(':__p0', 'true').replace(':__p1', "'Ada'");
+		const builder = orm.nql<unknown>(
+			Object.assign([text], { raw: [text] }) as TemplateStringsArray,
+		);
 
 		expect(() => builder.plan()).toThrow(
 			'NQL CTE and set-operation queries do not have execution plans.',
@@ -1519,12 +1523,27 @@ old | where name = ${'Eve'} | select id | except added`,
 		'dumps every statement of a program that writes before a final %s (#2174)',
 		(_, program, sql, params) => {
 			const db = createMutationPipelineTestSchema();
-			const orm = createOrm({
-				schema: db,
-				adapter: createPgCompileOnlyAdapter(),
+			const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
+			const calls = {
+				execute: vi.fn(),
+				executeWithMeta: vi.fn(),
+				transaction: vi.fn(),
+			};
+			Object.assign(adapter, calls);
+			Object.defineProperty(adapter, 'capabilities', {
+				value: { ...adapter.capabilities, supportsTransactions: true },
 			});
+			markExecutionAvailable(adapter);
+			const orm = createOrm({ schema: db, adapter });
 
 			const dump = expectUnplannedReadDump(program(orm as never).dump());
+
+			for (const call of Object.values(calls))
+				expect(call).not.toHaveBeenCalled();
+			const alone = createNqlTag(db.definition, db.model);
+			expect(() => program({ nql: alone } as never).dump()).toThrow(
+				'Cannot execute dump: Adapter not configured',
+			);
 
 			expect(dump.sequence).toEqual([
 				{
@@ -1569,6 +1588,67 @@ with q as (users | where name = ${'Eve'} and id not in (w | select id) | select 
 		]);
 	});
 
+	it.each([
+		['a plain read', 'users | select id', 'SELECT users.id FROM users'],
+		[
+			'a with',
+			'with q as (users | select id) q | select id',
+			'WITH q AS (SELECT users.id FROM users) SELECT q.id FROM q',
+		],
+		[
+			'a set operation',
+			"users | select id | union (users | where name = 'Ada' | select id)",
+			'SELECT users.id FROM users UNION SELECT users.id FROM users WHERE users.name = $1',
+		],
+		[
+			'a second write',
+			"insert into archivedUsers set name = 'Eve' | select id",
+			'INSERT INTO "archivedUsers" (name) VALUES ($1) RETURNING "archivedUsers".id AS id',
+		],
+	])(
+		'leaves the binds that read a kept bind out of %s that reads none of them (#2174)',
+		(_, final, sql) => {
+			const db = createMutationPipelineTestSchema();
+			const orm = createOrm({
+				schema: db,
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			for (const [source, before] of [
+				['old', 'users | select id | bind old\n'],
+				['added', ''],
+			]) {
+				const text = `${before}insert into archivedUsers set name = 'Ada' | select id | bind added
+${source} | select id | bind derived
+derived | select id | bind again
+${final}`;
+				const dump = orm
+					.nql<unknown>(
+						Object.assign([text], { raw: [text] }) as TemplateStringsArray,
+					)
+					.dump() as Dump;
+				expect(dump.sequence?.at(-1)?.sql).toBe(sql);
+			}
+		},
+	);
+
+	it('reads a write whose columns the compiler does not know by its bare name (#2174)', () => {
+		const db = createMutationPipelineTestSchema();
+		for (const operand of ['added', '(added | select *)'])
+			expect(
+				createPgCompileOnlyAdapter().compile(
+					compileNqlBundle(
+						`insert into archivedUsers set name = 'Ada' | select * | bind added
+archivedUsers | select * | except ${operand}`,
+						undefined as never,
+						{},
+					),
+					{ model: db.model },
+				).sql,
+			).toBe(
+				'WITH added AS (INSERT INTO "archivedUsers" (name) VALUES ($1) RETURNING *) SELECT "archivedUsers".* FROM "archivedUsers" EXCEPT SELECT added.* FROM added',
+			);
+	});
+
 	it('gives a kept bind by its bare name to a set operation, and no public sequence (#2174)', () => {
 		const db = createMutationPipelineTestSchema();
 		const bundle = compileNqlBundle(
@@ -1579,6 +1659,15 @@ users | select id | except added`,
 		);
 
 		expect('nqlProgramSequence' in bundle).toBe(false);
+		expect(
+			'nqlProgramSequence' in
+				compileNqlBundle(
+					`insert into archivedUsers set name = 'Ada' | select id as made | bind added
+with q as (added | select made) q | select made`,
+					db.model,
+					{},
+				),
+		).toBe(false);
 		expect(bundle.setOperation?.right).toEqual({
 			type: 'select',
 			from: 'added',
@@ -1589,6 +1678,31 @@ users | select id | except added`,
 		).toBe(
 			'WITH added AS (INSERT INTO "archivedUsers" (name) VALUES ($1) RETURNING "archivedUsers".id AS made) SELECT users.id FROM users EXCEPT SELECT added.made FROM added',
 		);
+	});
+
+	it('keeps the two kinds of a public program step (#2174)', () => {
+		const target = (step: NqlProgramSequenceStep): string => {
+			switch (step.kind) {
+				case 'query':
+					return step.query.from;
+				case 'mutation':
+					return step.mutation.table;
+				default: {
+					const none: never = step;
+					return none;
+				}
+			}
+		};
+		const bundle = compileNqlBundle(
+			`insert into archivedUsers set name = 'Ada' | select id | bind added
+added | select id`,
+			createMutationPipelineTestSchema().model,
+			{},
+		);
+		expect(bundle.nqlProgramSequence?.map(target)).toEqual([
+			'archivedUsers',
+			'added',
+		]);
 	});
 
 	it('keeps the limits of a set operation after a write (#2174)', () => {
@@ -2112,6 +2226,7 @@ active_users | select id, name`.all();
 		})) as never;
 		const contexts: QueryHookContext[] = [];
 		const received: unknown[] = [];
+		const compiled = vi.spyOn(adapter, 'compile');
 		const watched = createOrm({
 			schema: db,
 			adapter,
@@ -2121,7 +2236,7 @@ active_users | select id, name`.all();
 					return ctx;
 				})
 				.observeAfterQuery((ctx) => {
-					received.push([ctx.sql, ctx.parameters]);
+					received.push([ctx.sql, ctx.parameters, ctx.statement]);
 				}),
 		});
 		const programs = (orm: typeof watched) => [
@@ -2170,6 +2285,12 @@ old | where id = ${7} | select id | except added`,
 			] as const) {
 				log.length = executed.length = contexts.length = received.length = 0;
 				expect(await run()).toEqual(result);
+				const { cteQuery, setOperation } = compiled.mock.lastCall![0] as {
+					cteQuery?: unknown;
+					setOperation?: unknown;
+				};
+				const statement = cteQuery ?? setOperation;
+				expect(statement).toMatchObject({ kind });
 				expect(log).toEqual(lines(table, kind, type));
 				expect(executed.map((query) => [query.sql, query.parameters])).toEqual([
 					['SELECT users.id FROM users WHERE users.active = $1', [true]],
@@ -2183,9 +2304,9 @@ old | where id = ${7} | select id | except added`,
 					fixed: true,
 					inTransaction: true,
 					resultType: type,
-					statement: { kind },
 				});
-				expect(received[1]).toEqual([sql, params]);
+				expect(contexts[1]?.statement).toBe(statement);
+				expect(received[1]).toEqual([sql, params, statement]);
 			}
 		}
 
@@ -2213,18 +2334,21 @@ old | where id = ${7} | select id | except added`,
 			}
 		}
 
+		const onHookError = vi.fn(() => 'abort' as const);
 		const throwing = createOrm({
 			schema: db,
 			adapter,
-			onHookError: () => 'throw',
+			onHookError,
 			hooks: createHookManager().afterQuery((ctx, rows) => {
 				if (ctx.statement) throw new Error('stopped');
 				return rows;
 			}),
-		} as never) as typeof watched;
+		});
 		for (const program of programs(throwing)) {
 			log.length = executed.length = 0;
+			onHookError.mockClear();
 			await expect(program.all()).rejects.toThrow('stopped');
+			expect(onHookError).toHaveBeenCalledTimes(1);
 			expect(log).toEqual([
 				'begin',
 				'execute',

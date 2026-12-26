@@ -879,9 +879,9 @@ function createNqlStatementBundle(
 	bindingDependencies?: readonly string[],
 	planReport?: PlanReport,
 ): CompiledNqlQuery {
-	const statementBindings = filterMapByRuntimeBindingDependencies(
+	const statementBindings = visibleBindings(
 		bindings,
-		runtimeSourceBindingNames(sourceBundle),
+		sourceBundle,
 		bindingDependencies,
 	);
 	const statementRuntimeBindings = filterMapByBindingDependencies(
@@ -926,11 +926,7 @@ function statementVisibleBundle(
 	bindingDependencies: readonly string[] | undefined,
 ): CompiledNqlQuery {
 	if (bundle.bindings === undefined) return bundle;
-	const visible = filterMapByRuntimeBindingDependencies(
-		bundle.bindings,
-		runtimeSourceBindingNames(bundle),
-		bindingDependencies,
-	);
+	const visible = visibleBindings(bundle.bindings, bundle, bindingDependencies);
 	return visible.size === bundle.bindings.size
 		? bundle
 		: { ...bundle, bindings: visible };
@@ -1582,14 +1578,15 @@ function runtimeSourceBindingNames(
 	return names.size > 0 ? names : undefined;
 }
 
-// Inline read bindings are cheap SQL CTEs and remain always-emitted; bindings
-// materialized into runtime VALUES rows are dependency-filtered.
-function filterMapByRuntimeBindingDependencies<T>(
-	source: ReadonlyMap<string, T> | undefined,
-	runtimeSourceBindings: ReadonlySet<string> | undefined,
+// Inline read bindings are cheap SQL CTEs. A binding materialized into runtime
+// rows is left out of a statement that does not depend on it, and so is every
+// inline read binding that reads it.
+function visibleBindings(
+	source: ReadonlyMap<string, QueryIntent>,
+	sourceBundle: CompiledNqlQuery,
 	bindingDependencies: readonly string[] | undefined,
-): Map<string, T> {
-	if (source === undefined) return new Map();
+): Map<string, QueryIntent> {
+	const runtimeSourceBindings = runtimeSourceBindingNames(sourceBundle);
 	if (
 		bindingDependencies === undefined ||
 		runtimeSourceBindings === undefined ||
@@ -1599,13 +1596,16 @@ function filterMapByRuntimeBindingDependencies<T>(
 	}
 
 	const dependencies = new Set(bindingDependencies);
-	const filtered = new Map<string, T>();
-	for (const [bindName, value] of source) {
-		if (!runtimeSourceBindings.has(bindName) || dependencies.has(bindName)) {
-			filtered.set(bindName, value);
-		}
+	const isHidden = (name: string) =>
+		runtimeSourceBindings.has(name) && !dependencies.has(name);
+	const hidden = new Set([...runtimeSourceBindings].filter(isHidden));
+	for (const step of sourceBundle.nqlProgramSequence ?? []) {
+		const reads = (step as NqlProgramSequenceStepWithDependencies)
+			.bindingDependencies;
+		if (step.bindName !== undefined && reads?.some(isHidden))
+			hidden.add(step.bindName);
 	}
-	return filtered;
+	return new Map([...source].filter(([bindName]) => !hidden.has(bindName)));
 }
 
 function filterOptionalMapByNames<T>(
@@ -2643,8 +2643,8 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 	}
 
 	/**
-	 * Execute a `with` or a set operation. Hooks see its outer read, and the
-	 * whole statement, which they cannot change.
+	 * Execute a `with` or a set operation. Hooks see its outer read and the
+	 * whole statement, and `beforeQuery` must return these two objects.
 	 */
 	private runUnplannedNqlRead(
 		statement: UnplannedNqlRead,
