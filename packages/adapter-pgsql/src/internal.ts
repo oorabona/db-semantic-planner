@@ -44,11 +44,13 @@ export {
 	needsDataMigration,
 } from './ddl/schema-diff.js';
 export { includedValueShapes, showIncludedValues } from './included-values.js';
+export { poolClientTransactionOpen } from './pgsql-adapter.js';
 export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {
 	connectPgCheckout,
 	keepPgCheckoutExclusive,
+	lostPgCheckout,
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
@@ -59,6 +61,7 @@ export type {
 	PgMigrateAssertStep,
 	PgMigrateOnceStep,
 } from './transition/application-step.js';
+export { readSqlKeyword } from './transition/application-step.js';
 export {
 	type MigratePgInternalBaseOptions,
 	type MigratePgInternalCheckOptions,

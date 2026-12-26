@@ -38,9 +38,20 @@ export interface RawUnsaidFact {
 }
 
 /**
- * `to_jsonb` reads the attributes of the catalogue that older versions of
- * PostgreSQL do not have.
+ * The options of a key that a schema cannot declare, from its constraint `k` and
+ * its index `i`. `to_jsonb` reads the attributes of the catalogue that older
+ * versions of PostgreSQL do not have.
  */
+export const keyOptionsSql = `pg_catalog.concat_ws(', ',
+		         CASE WHEN i.indnatts > i.indnkeyatts THEN 'INCLUDE' END,
+		         CASE WHEN (pg_catalog.to_jsonb(i) ->> 'indnullsnotdistinct')::boolean
+		              THEN 'NULLS NOT DISTINCT' END,
+		         CASE WHEN (pg_catalog.to_jsonb(k) ->> 'conperiod')::boolean
+		              THEN 'WITHOUT OVERLAPS' END,
+		         CASE WHEN k.condeferred THEN 'DEFERRABLE INITIALLY DEFERRED'
+		              WHEN k.condeferrable THEN 'DEFERRABLE' END
+		       )`;
+
 export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 	SELECT c.oid, c.relname::text AS name, c.relkind::text AS relkind, c.relrowsecurity,
 	       c.relforcerowsecurity, c.relpersistence, c.reloptions, c.reltoastrelid, c.relispartition
@@ -84,15 +95,7 @@ export const unsaidFactsQuery = `WITH relation AS MATERIALIZED (
 	SELECT 'key', keys.oid, keys.name, keys.options, NULL, NULL
 	FROM (
 		SELECT relation.oid, k.conname::text AS name,
-		       pg_catalog.concat_ws(', ',
-		         CASE WHEN i.indnatts > i.indnkeyatts THEN 'INCLUDE' END,
-		         CASE WHEN (pg_catalog.to_jsonb(i) ->> 'indnullsnotdistinct')::boolean
-		              THEN 'NULLS NOT DISTINCT' END,
-		         CASE WHEN (pg_catalog.to_jsonb(k) ->> 'conperiod')::boolean
-		              THEN 'WITHOUT OVERLAPS' END,
-		         CASE WHEN k.condeferred THEN 'DEFERRABLE INITIALLY DEFERRED'
-		              WHEN k.condeferrable THEN 'DEFERRABLE' END
-		       ) AS options
+		       ${keyOptionsSql} AS options
 		FROM relation
 		JOIN pg_catalog.pg_constraint k ON k.conrelid = relation.oid
 		JOIN pg_catalog.pg_index i ON i.indexrelid = k.conindid

@@ -14,6 +14,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { renderCreateIndex } from '../ddl/index-render.js';
 import { generateDownSQL, generateMigrationSQL } from '../ddl/migration-sql.js';
 import { generateCommentsPhase } from '../ddl/phases/comments.js';
 import { generateEnumTypesPhase } from '../ddl/phases/enum-types.js';
@@ -24,6 +25,7 @@ import {
 	quoteRoleName,
 } from '../ddl/phases/utils.js';
 import type { SchemaChange, SchemaDiff } from '../ddl/schema-diff.js';
+import { generateAlterColumnSQL } from '../ddl/table-operations.js';
 import { identityNaming } from '../naming-plugin.js';
 import {
 	InvalidIdentifierError,
@@ -391,7 +393,7 @@ describe('SEC-002: generateCreatePolicy USING/WITH CHECK injection', () => {
 		]);
 		expect(() =>
 			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/forbidden characters/);
+		).toThrow(/forbidden token/);
 	});
 
 	it('rejects policy.withCheck with -- comment injection', async () => {
@@ -405,7 +407,7 @@ describe('SEC-002: generateCreatePolicy USING/WITH CHECK injection', () => {
 		]);
 		expect(() =>
 			generateDDL(model, { dialectCapabilities: buildCaps() }),
-		).toThrow(/forbidden characters/);
+		).toThrow(/forbidden token/);
 	});
 
 	it('allows safe USING expression', async () => {
@@ -1341,7 +1343,10 @@ type PolicySpec = {
 	withCheck?: string;
 };
 
-function buildMinimalModel(policies: PolicySpec[]): any {
+function buildMinimalModel(
+	policies: PolicySpec[],
+	checkConstraints: { name: string; expression: string }[] = [],
+): any {
 	const table = {
 		name: 'users',
 		columns: [
@@ -1360,6 +1365,7 @@ function buildMinimalModel(policies: PolicySpec[]): any {
 			using: p.using,
 			withCheck: p.withCheck,
 		})),
+		checkConstraints,
 	};
 	return {
 		tables: new Map([['users', table]]),
@@ -1439,6 +1445,16 @@ describe('M-1 quoteRoleName — defense-in-depth (NUL, control chars, NAMEDATALE
 		const longName = 'a'.repeat(64);
 		expect(() => quoteRoleName(longName)).toThrow(/NAMEDATALEN/);
 	});
+
+	it.each([';', '--', '/*', '*/', '$$', '\\'])(
+		'rejects a role name containing %s, also between quotes',
+		(token) => {
+			expect(() => quoteRoleName(`a${token}b`)).toThrow(/forbidden characters/);
+			expect(() => quoteRoleName(`'a${token}b'`)).toThrow(
+				/forbidden characters/,
+			);
+		},
+	);
 
 	it('accepts a role name of exactly 63 bytes', () => {
 		const exactName = 'a'.repeat(63);
@@ -1577,22 +1593,19 @@ describe('formatSqlDefault — bare function-call path injection (M-5)', () => {
 		);
 	});
 
-	it('rejects punctuation inside an authored raw default literal', () => {
-		expect(() => formatSqlDefault({ sql: "'a;b'::text" })).toThrow(
-			/forbidden characters/,
-		);
-	});
-
-	it('rejects an authored raw default containing a backslash', () => {
+	it('asks for an escape string when an authored raw default holds a backslash', () => {
 		expect(() =>
 			formatSqlDefault({ sql: String.raw`'back\slash'::text` }),
-		).toThrow(/forbidden characters/);
+		).toThrow(/use E'\.\.\.' for a setting-independent string literal/);
+		expect(formatSqlDefault({ sql: String.raw`E'back\\slash'::text` })).toBe(
+			String.raw`E'back\\slash'::text`,
+		);
 	});
 
 	it('rejects the escape-string differential payload as authored SQL', () => {
 		expect(() =>
 			formatSqlDefault({ sql: String.raw`E'foo\''; SELECT pg_sleep(10); --'` }),
-		).toThrow(/forbidden characters/);
+		).toThrow(/forbidden token ";" outside string literal/);
 	});
 
 	// Negative: injection attempts that end with `()` and thus trigger the
@@ -1616,5 +1629,176 @@ describe('formatSqlDefault — bare function-call path injection (M-5)', () => {
 		expect(() =>
 			formatSqlDefault(String.raw`E'foo\''; SELECT pg_sleep(10); --'()`),
 		).toThrow(/forbidden/);
+	});
+});
+
+describe('SQL tokens inside a literal of a schema expression (#2092)', () => {
+	async function policySQL(policy: Omit<PolicySpec, 'name'>): Promise<string> {
+		const { generateDDL } = await import('../ddl/ddl-generator.js');
+		return generateDDL(buildMinimalModel([{ name: 'p', ...policy }]), {
+			dialectCapabilities: buildCaps(),
+		}).join('\n');
+	}
+	const migratedPolicySQL = async (policy: object): Promise<string> =>
+		generateMigrationSQL({
+			changes: [
+				{
+					kind: 'create_policy',
+					table: 'users',
+					destructive: false,
+					details: '',
+					meta: { policy: { name: 'p', permissive: true, ...policy } },
+				},
+			],
+			hasDestructive: false,
+			summary: {
+				tables: { added: 0, dropped: 0 },
+				columns: { added: 0, dropped: 0, altered: 0 },
+				indexes: { added: 0, dropped: 0 },
+				constraints: { added: 0, dropped: 0, altered: 0 },
+			},
+		}).join('\n');
+	const sites: Record<string, (sql: string) => Promise<string>> = {
+		default: async (sql) => `DEFAULT ${formatSqlDefault({ sql })}`,
+		'policy USING': (using) => policySQL({ command: 'SELECT', using }),
+		'policy WITH CHECK': (withCheck) =>
+			policySQL({ command: 'INSERT', withCheck }),
+		'migrated policy USING': (using) => migratedPolicySQL({ using }),
+		'migrated policy WITH CHECK': (withCheck) =>
+			migratedPolicySQL({ withCheck }),
+		'ALTER COLUMN USING': async (using) =>
+			generateAlterColumnSQL('users', 'public', 'name', {
+				type: 'text',
+				using,
+			}),
+		'index expression': async (expression) =>
+			renderCreateIndex({
+				name: 'i',
+				table: 'users',
+				keys: [{ expression }],
+				unique: false,
+			}),
+	};
+	const written: Record<string, (sql: string) => string> = {
+		default: (sql) => `DEFAULT ${sql}`,
+		'policy USING': (sql) => ` USING (${sql})`,
+		'policy WITH CHECK': (sql) => ` WITH CHECK (${sql})`,
+		'migrated policy USING': (sql) => ` USING (${sql})`,
+		'migrated policy WITH CHECK': (sql) => ` WITH CHECK (${sql})`,
+		'ALTER COLUMN USING': (sql) => ` TYPE text USING ${sql}`,
+		'index expression': (sql) => `(${sql})`,
+	};
+
+	describe.each(Object.keys(sites))('%s', (site) => {
+		it.each([
+			"(name || '; ')",
+			"(name || ' -- ')",
+			"(name || ' /* */ ')",
+			"(name || '$$')",
+			String.raw`(name || E'\\')`,
+			'(name || $x$;$x$)',
+			'(name || $$;$$)',
+			'(name || $é1$;$é1$)',
+			'("a;b")',
+		])('writes %s as it is', async (sql) => {
+			expect(await sites[site]!(sql)).toContain(written[site]!(sql));
+		});
+
+		it.each([
+			["'a'; DROP TABLE x", 'forbidden token ";" outside string literal'],
+			['now() -- x', 'forbidden token "--" outside string literal'],
+			['now() /* x', 'forbidden token "/*" outside string literal'],
+			['now() */ x', 'forbidden token "*/" outside string literal'],
+			[String.raw`value\n`, 'forbidden token "\\" outside string literal'],
+			[
+				String.raw`E'\'; DROP TABLE x; --`,
+				'unterminated single-quoted string literal',
+			],
+			[
+				String.raw`E'\\'; DROP TABLE x; --'`,
+				'forbidden token ";" outside string literal',
+			],
+			// PostgreSQL reads the second line as a part of the escape string.
+			[
+				"E'a'\n'\\'' ; DROP TABLE x; --'",
+				'contains a backslash in an ordinary single-quoted string literal',
+			],
+			['$x$a$x$; DROP TABLE x', 'forbidden token ";" outside string literal'],
+			// PostgreSQL accepts any letter in the tag, so the quote is text here.
+			[
+				"$é$ ' $é$; DROP TABLE x; --'",
+				'forbidden token ";" outside string literal',
+			],
+		])('refuses %j', async (sql, message) => {
+			await expect(sites[site]!(sql)).rejects.toThrow(message);
+		});
+	});
+
+	it('checks a default that is a string and ends in ()', () => {
+		expect(formatSqlDefault("concat(';', now())||f()")).toBe(
+			"concat(';', now())||f()",
+		);
+		expect(() => formatSqlDefault('f(); DROP TABLE x; SELECT f()')).toThrow(
+			'forbidden token ";" outside string literal',
+		);
+	});
+
+	it('writes in DOWN the dollar-quoted text of a model as it is', async () => {
+		const { compareSchemata } = await import('../ddl/schema-diff.js');
+		const using = String.raw`(name <> $q$'a\b'$q$)`;
+		const expression = String.raw`name <> $q$'c\d'$q$`;
+		const down = generateDownSQL(
+			compareSchemata(
+				buildMinimalModel([]),
+				buildMinimalModel([{ name: 'p', using }], [{ name: 'c', expression }]),
+			),
+			{ includeDestructive: true },
+		).join('\n');
+		expect(down).toContain(` USING (${using});`);
+		expect(down).toContain(`CHECK (${expression})`);
+	});
+
+	it('writes a new column and a new default with their text', () => {
+		const sql = String.raw`E'C:\\in; --'::text`;
+		const change = { table: 'users', column: 'note', destructive: false };
+		expect(
+			generateMigrationSQL({
+				changes: [
+					{
+						...change,
+						kind: 'add_column',
+						details: '',
+						meta: {
+							column: {
+								name: 'note',
+								type: 'text',
+								nullable: true,
+								default: { sql },
+							},
+						},
+					},
+					{
+						...change,
+						kind: 'alter_column_default',
+						details: '',
+						meta: { default: { sql } },
+					},
+				],
+				hasDestructive: false,
+				summary: {
+					tables: { added: 0, dropped: 0 },
+					columns: { added: 1, dropped: 0, altered: 1 },
+					indexes: { added: 0, dropped: 0 },
+					constraints: { added: 0, dropped: 0, altered: 0 },
+				},
+			}),
+		).toEqual([
+			`ALTER TABLE "users" ALTER COLUMN "note" SET DEFAULT ${sql};`,
+			`ALTER TABLE "users" ADD COLUMN "note" TEXT DEFAULT ${sql};`,
+		]);
+	});
+
+	it('still writes a Unicode-escape literal without a backslash', () => {
+		expect(formatSqlDefault({ sql: "U&'abc'" })).toBe("U&'abc'");
 	});
 });

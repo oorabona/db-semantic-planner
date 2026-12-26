@@ -74,6 +74,7 @@ import {
 	ambiguousQualifierMessage,
 	invisibleQualifierMessage,
 	PATH_IN_CASE_TEST,
+	quotedNames,
 } from './range-refusals.js';
 import { recursionForm, testsNothing } from './recursive-predicates.js';
 import { type RelationRange, RelationRanges } from './relation-ranges.js';
@@ -578,6 +579,8 @@ export function resolveConditionContext(
 		readonly include?: boolean;
 		/** The ranges that relations join in this query. */
 		readonly relations?: RelationRanges;
+		/** In an ON, the ranges that relations have joined so far. */
+		readonly joinedSoFar?: () => RelationRanges;
 		/** The include that holds the condition: its key, its range, then its sources. */
 		readonly includeOf?: {
 			readonly publicKey: string;
@@ -616,6 +619,7 @@ export function resolveConditionContext(
 	refuseTypedFunctionObjects(where, false);
 	const label = mode?.label ?? 'WHERE';
 	const labels = [label];
+	let joinedRelations: RelationRanges | undefined;
 	const currentLabel = (): string => labels[labels.length - 1]!;
 	let filterDepth = 0;
 	const within = <T>(position: 'CASE WHEN' | 'FILTER', run: () => T): T => {
@@ -750,7 +754,11 @@ export function resolveConditionContext(
 			candidates = [];
 		}
 		throw new Error(
-			`${written} starts at table '${table}', which no query in scope reads.`,
+			`${written} starts at table '${table}', which no query in scope reads.${
+				atTopLevel()
+					? ` The query reads ${quotedNames(rootScope.map(({ alias }) => alias))}.`
+					: ''
+			}`,
 		);
 	};
 	/** O2: the target of the enclosing quantifier occurrence that issued the token. */
@@ -2076,6 +2084,40 @@ export function resolveConditionContext(
 				{ node: carrier, field: lead.field, moved: move(field) },
 			);
 		};
+		/** A query without a readable row gives its own refusal, from `current`. */
+		const ownOrigin = (table: string, written: string): ResolvedRange =>
+			mode?.unreadableRange ? current : tableOrigin(table, written);
+		/** A typed path of the query itself: a range its relation joins, else a test. */
+		const alongTypedPath = (
+			lead: FieldNode & WhereIntent,
+			table: string,
+		): ResolvedCondition => {
+			const names = lead.field.split('.');
+			const columnName = names.pop()!;
+			joinedRelations ??= mode?.joinedSoFar?.() ?? mode?.relations;
+			const joined = joinedRelations?.readBy(
+				{
+					written: lead.field,
+					relation: names[0]!,
+					table,
+					label: mode?.joinedSoFar ? 'JOIN ON' : currentLabel(),
+				},
+				visible,
+				label === 'CASE WHEN',
+			);
+			if (joined) names.shift();
+			if (joined && names.length === 0)
+				return visit(lead, joined, ranges, enclosing, move(columnName));
+			return relation(
+				{ kind: 'exists', relation: names.join('.') },
+				joined ?? ownOrigin(table, `ColumnRef '${lead.field}'`),
+				ranges,
+				enclosing,
+				names,
+				undefined,
+				{ node: lead, field: lead.field, moved: move(columnName) },
+			);
+		};
 		if (moved === undefined && node.kind === 'and' && node.oneRow) {
 			const reached = oneRowPath(node);
 			if (reached) return reached;
@@ -2124,6 +2166,17 @@ export function resolveConditionContext(
 					const { anchor, rest } = followChain(origin, names, true);
 					assertAnchorInCallQuery(anchor, written);
 					return relation(node, anchor, ranges, enclosing, rest, node.where);
+				}
+				if (table !== undefined && !mode?.include) {
+					const segments = typeof name === 'string' ? name.split('.') : name;
+					return relation(
+						node,
+						ownOrigin(table, `RelationRef '${segments.join('.')}'`),
+						ranges,
+						enclosing,
+						segments,
+						node.where,
+					);
 				}
 			}
 			return relation(
@@ -2179,6 +2232,14 @@ export function resolveConditionContext(
 			moved === undefined && 'field' in node && aliasActive(ranges)
 				? mode!.havingAliases!.get(node.field)
 				: undefined;
+		if (!alias && moved === undefined && 'field' in node && !mode?.include) {
+			const { pathRef, pathTable } = node as {
+				readonly pathRef?: true;
+				readonly pathTable?: string;
+			};
+			if (pathRef && pathTable !== undefined)
+				return alongTypedPath(node, pathTable);
+		}
 		if (
 			alias &&
 			(node.kind === 'like' ||
@@ -2281,6 +2342,9 @@ export function resolveConditionContext(
 				return {
 					kind: 'like',
 					left: left(),
+					...(node.jsonPath && {
+						jsonPath: node.jsonPath.map((v) => parameter(v)),
+					}),
 					pattern: parameter(node.pattern),
 					caseInsensitive: node.caseInsensitive === true,
 					...(node.escape !== undefined && { escape: parameter(node.escape) }),

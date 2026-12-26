@@ -74,6 +74,10 @@ describe('SQL Injection Checks — migration-sql formatDefault({ sql }) via upAd
 		);
 	});
 
+	it('writes a default whose text holds a semicolon (#2092)', () => {
+		expect(addColumnWithDefault({ sql: "'ready; go'::text" })).not.toThrow();
+	});
+
 	it('throws on line-comment injection (--)', () => {
 		expect(addColumnWithDefault({ sql: 'NOW() -- injected' })).toThrow(
 			/Unsafe SQL expression/,

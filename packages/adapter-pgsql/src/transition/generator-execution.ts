@@ -162,6 +162,8 @@ type DestructiveRefusal = {
 	readonly withheldAuthority: string;
 	/** The object that the refusal names, when it names one. */
 	readonly address?: LedgerAddress;
+	/** `managed` when the ledger records that dbsp manages the object, else `unknown`. */
+	readonly state?: 'managed' | 'unknown';
 };
 
 export type GeneratorExecutionResult = (
@@ -178,7 +180,12 @@ export type GeneratorExecutionResult = (
 			readonly refusal?: DestructiveRefusal;
 	  }
 	| { readonly outcome: 'selection-incomplete'; readonly detail: string }
-	| { readonly outcome: 'adoption-refused'; readonly detail: string }
+	| {
+			readonly outcome: 'adoption-refused';
+			readonly detail: string;
+			/** The object whose adoption was refused. */
+			readonly refusal?: { readonly address: LedgerAddress };
+	  }
 	| { readonly outcome: 'readdress-unsupported'; readonly detail: string }
 	| { readonly outcome: 'readdress-refused'; readonly detail: string }
 	| {
@@ -1495,6 +1502,9 @@ async function executeGeneratorPlanSteps(
 				return {
 					outcome: 'adoption-refused',
 					detail: `declared adoption for ${step.address?.name ?? step.stepKey} refuses live shape mismatch`,
+					...(step.address === undefined
+						? {}
+						: { refusal: { address: step.address } }),
 				};
 			const lifecycle = step.lifecycle;
 			if (
@@ -1535,6 +1545,7 @@ async function executeGeneratorPlanSteps(
 				return {
 					outcome: 'adoption-refused',
 					detail: `sequence adoption step ${step.stepKey} has a non-canonical declared sequence`,
+					refusal: { address },
 				};
 			const preflight = await preflightPgDeclaredAdoption({
 				executor: input.pool,
@@ -1561,20 +1572,37 @@ async function executeGeneratorPlanSteps(
 			});
 			if (preflight.outcome !== 'ready' && preflight.outcome !== 'no-op')
 				return preflight.outcome === 'adoption-refused'
-					? { outcome: 'adoption-refused', detail: preflight.detail }
+					? {
+							outcome: 'adoption-refused',
+							detail: preflight.detail,
+							refusal: { address },
+						}
 					: { outcome: 'execution-failed', detail: preflight.detail };
 		}
-		const replacementSelectors = steps
-			.filter((step) => step.selection?.kind === 'replacement')
+		const replacementSteps = steps.filter(
+			(step) => step.selection?.kind === 'replacement',
+		);
+		const replacementSelectors = replacementSteps
 			.map((step) => step.selection?.selector)
 			.filter((selector): selector is string => selector !== undefined);
-		if (replacementSelectors.length > 0 && !input.replaces?.length)
+		if (replacementSelectors.length > 0 && !input.replaces?.length) {
+			const address = replacementSteps[0]?.address;
+			// The refusal stands whether or not the ledger can be read.
+			const isManaged =
+				address !== undefined &&
+				(await managed(input.pool, address).catch(() => false));
 			return {
 				outcome: 'destructive-authority-refused',
 				detail:
 					'replacement requires a named --replace selector from the reviewed plan',
-				refusal: { withheldAuthority: 'destructive declaration authority' },
+				refusal: {
+					withheldAuthority: 'destructive declaration authority',
+					...(address === undefined
+						? {}
+						: { address, state: isManaged ? 'managed' : 'unknown' }),
+				},
 			};
+		}
 		for (const selector of input.replaces ?? [])
 			if (
 				!replacementSelectors.some((reviewed) =>
@@ -1724,7 +1752,11 @@ async function executeGeneratorPlanSteps(
 				if (input.reportAdoptionPartial && completedStepKeys.length > 0)
 					return partial(adopted.detail);
 				if (adopted.outcome === 'adoption-refused')
-					return { outcome: 'adoption-refused', detail: adopted.detail };
+					return {
+						outcome: 'adoption-refused',
+						detail: adopted.detail,
+						refusal: { address },
+					};
 				return { outcome: 'execution-failed', detail: adopted.detail };
 			}
 			if (step.lifecycle?.kind === 'index-adoption') {
@@ -1741,7 +1773,13 @@ async function executeGeneratorPlanSteps(
 				if (adopted.kind === 'ambiguous')
 					return { outcome: 'transport-ambiguous', detail: adopted.detail };
 				if (adopted.kind === 'refused' && completedStepKeys.length === 0)
-					return { outcome: 'adoption-refused', detail: adopted.detail };
+					return {
+						outcome: 'adoption-refused',
+						detail: adopted.detail,
+						...(step.address === undefined
+							? {}
+							: { refusal: { address: step.address } }),
+					};
 				return partial(adopted.detail);
 			}
 			if (step.lifecycle?.kind === 'readdress') {

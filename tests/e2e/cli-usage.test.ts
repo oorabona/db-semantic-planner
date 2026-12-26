@@ -9,7 +9,10 @@ import { ref, schema } from '@dbsp/core';
 import pg, { Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { executeBatch } from '../../packages/cli/src/repl/batch.js';
-import { createDbConnection } from '../../packages/cli/src/repl/db-connection.js';
+import {
+	createDbConnection,
+	type ExecutionResult,
+} from '../../packages/cli/src/repl/db-connection.js';
 import type { EngineEvent } from '../../packages/cli/src/repl/engine/engine-types.js';
 import { ReplEngine } from '../../packages/cli/src/repl/engine/repl-engine.js';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
@@ -242,6 +245,187 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 			`✅ Imported: table.sql (schema: ${schema})`,
 		]);
 	}, 60_000);
+
+	describe('a transaction opened by a raw BEGIN (#2184)', () => {
+		async function open(setting?: string) {
+			if (!process.env.DATABASE_URL)
+				throw new Error('DATABASE_URL is required for CLI E2E');
+			const databaseUrl = new URL(process.env.DATABASE_URL);
+			if (setting) databaseUrl.searchParams.set('query_timeout', setting);
+			const scope = testSchema();
+			schemas.push(scope);
+			await createSchema(scope);
+			const observer = await getTestPool();
+			const table = `${quoteIdent(scope)}.employees`;
+			await observer.query(`CREATE TABLE ${table} (id integer PRIMARY KEY)`);
+
+			const model = schema({
+				employees: { id: { type: 'integer', primaryKey: true } },
+			});
+			const engine = new ReplEngine({
+				schema: { definition: model, model: model.model } as never,
+				schemaPath: 'dbsp.schema.ts',
+				databaseUrl: databaseUrl.href,
+				initialExecMode: true,
+			});
+			const results: ExecutionResult[] = [];
+			const messages: string[] = [];
+			engine.on((event) => {
+				if (event.type === 'execution-result') results.push(event.result);
+				if (event.type === 'error' || event.type === 'info')
+					messages.push(event.message);
+			});
+			await engine.init();
+			return {
+				engine,
+				table,
+				insert: `!INSERT INTO ${table} VALUES (1)`,
+				submit: async (input: string) => {
+					const before = results.length;
+					await engine.submit(input);
+					expect(results).toHaveLength(before + 1);
+					return results[before] as ExecutionResult;
+				},
+				command: async (input: string) => {
+					const before = messages.length;
+					await engine.submit(input);
+					expect(messages).toHaveLength(before + 1);
+					return messages[before];
+				},
+				stored: async () =>
+					(await observer.query(`SELECT id FROM ${table}`)).rows,
+				observer,
+			};
+		}
+
+		it.each([
+			['!COMMIT', [{ id: 1 }]],
+			['!ROLLBACK', []],
+		])('holds its write over a pause, until %s', async (end, kept) => {
+			const { engine, insert, submit, stored } = await open();
+			try {
+				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+				try {
+					await submit('!BEGIN');
+					await vi.advanceTimersByTimeAsync(3_600_000);
+					expect((await submit(insert)).affectedRows).toBe(1);
+					await vi.advanceTimersByTimeAsync(3_600_000);
+				} finally {
+					vi.useRealTimers();
+				}
+				expect(await stored()).toEqual([]);
+				expect((await submit(end)).error).toBeUndefined();
+				expect(await stored()).toEqual(kept);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('says that a COMMIT after an error rolled the transaction back (#2188)', async () => {
+			const { engine, insert, submit, stored } = await open();
+			const reason =
+				'PostgreSQL rolled the transaction back because one of its statements failed';
+			try {
+				for (const [end, error] of [
+					['!COMMIT', reason],
+					[
+						`!COMMIT; ${insert.slice(1)}`,
+						`${reason}. The statements after it in the same text ran`,
+					],
+				] as const) {
+					await submit('!BEGIN');
+					await submit(insert);
+					expect((await submit('!SELECT nope')).error).toBe(
+						'column "nope" does not exist',
+					);
+					expect((await submit(end)).error).toBe(error);
+				}
+				expect(await stored()).toEqual([{ id: 1 }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('refuses every statement once its connection is lost, until .rollback', async () => {
+			const { engine, insert, submit, stored, observer } = await open();
+			try {
+				await submit('!BEGIN');
+				const { rows } = await submit('!SELECT pg_backend_pid() AS pid');
+				await observer.query('SELECT pg_terminate_backend($1::integer, 5000)', [
+					rows[0]?.pid,
+				]);
+				// The loss is seen before the first statement or by it. The second
+				// one is refused without being sent.
+				expect((await submit(insert)).error).toMatch(
+					/terminating connection due to administrator command\. The transaction is lost: no statement runs before \.rollback\.$/,
+				);
+				expect((await submit(insert)).error).toBe(
+					'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command. The transaction is lost: no statement runs before .rollback.',
+				);
+				expect(await stored()).toEqual([]);
+				await engine.submit('.rollback');
+				expect((await submit(insert)).affectedRows).toBe(1);
+				expect(await stored()).toEqual([{ id: 1 }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it.each([
+			['its first statement', []],
+			['a later statement', ['!BEGIN']],
+		])(
+			'closes while %s runs, and refuses the one that waits',
+			async (_, before) => {
+				const { engine, table, submit, stored, observer, insert } =
+					await open();
+				const lock = 2184;
+				let running: Promise<unknown> | undefined;
+				const holder = await observer.connect();
+				await holder.query('SELECT pg_advisory_lock($1)', [lock]);
+				try {
+					for (const text of before) await submit(text);
+					const text = `${before.length ? '' : 'BEGIN; '}INSERT INTO ${table} VALUES (2); SELECT pg_advisory_lock(${lock})`;
+					running = submit(`!${text}`).then(() => submit(insert));
+					await vi.waitFor(async () => {
+						const { rows } = await observer.query(
+							"SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query = $1",
+							[text],
+						);
+						expect(rows).toHaveLength(1);
+					});
+				} finally {
+					const closed = engine.destroy();
+					await holder.query('SELECT pg_advisory_unlock($1)', [lock]);
+					holder.release();
+					await closed;
+					await running;
+				}
+				expect(await stored()).toEqual([]);
+			},
+			10_000,
+		);
+
+		it('ends the transaction when .commit gets no answer in time', async () => {
+			const { engine, table, submit, command, stored, observer } =
+				await open('300');
+			const refusal = table.replace('employees', 'refusal');
+			try {
+				await observer.query(`
+					CREATE FUNCTION ${refusal}() RETURNS trigger LANGUAGE plpgsql AS
+						$$ BEGIN PERFORM pg_sleep(1); RAISE EXCEPTION 'refused'; END $$;
+					CREATE CONSTRAINT TRIGGER slow_refusal AFTER INSERT ON ${table}
+						DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${refusal}()`);
+				await submit('!BEGIN');
+				await submit(`!INSERT INTO ${table} VALUES (1)`);
+				expect(await command('.commit')).toMatch(/Query read timeout/);
+				expect(await command('.commit')).toMatch(/No active transaction/);
+				expect(await stored()).toEqual([]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+	});
 
 	it('exports and reports every row of a table larger than the interactive display', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
@@ -1604,6 +1788,130 @@ describe('dbsp repl batch: the outcome of every statement', () => {
 			error: uncommitted,
 		},
 		{
+			name: 'a raw transaction in which a statement failed',
+			input: `!BEGIN\n!SELECT nope\n${write}\n!ROLLBACK`,
+			outcomes: [
+				'executed: !BEGIN',
+				'failed: !SELECT nope',
+				`failed: ${write}`,
+				'executed: !ROLLBACK',
+			],
+			exit: 1,
+			stored: [],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction that goes back to a savepoint',
+			input: `!BEGIN\n${write}\n!SAVEPOINT s\n!SELECT nope\n!ROLLBACK TO SAVEPOINT s\n!COMMIT`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: !SAVEPOINT s',
+				'failed: !SELECT nope',
+				'executed: !ROLLBACK TO SAVEPOINT s',
+				'executed: !COMMIT',
+			],
+			exit: 1,
+			stored: [1],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		...['COMMIT', '/* COMMIT is refused */ end'].map(
+			(end): Row => ({
+				name: `a raw ${end} after an error`,
+				input: `!BEGIN\n${write}\n!SELECT nope\n!${end}`,
+				outcomes: [
+					'executed: !BEGIN',
+					`executed: ${write}`,
+					'failed: !SELECT nope',
+					`failed: !${end}`,
+				],
+				exit: 1,
+				stored: [],
+				failure: 'Database error: column "nope" does not exist',
+			}),
+		),
+		{
+			name: 'a raw COMMIT after an error, then a write in the same text',
+			input: `.begin\n${write}\n!SELECT nope\n!COMMIT; INSERT INTO final_rows VALUES (2)`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+				'failed: !COMMIT; INSERT INTO final_rows VALUES (2)',
+			],
+			exit: 1,
+			stored: [2],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw ROLLBACK after a comment, in a transaction without an error',
+			input: `!BEGIN\n${write}\n!/* COMMIT is refused */ rollback`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: !/* COMMIT is refused */ rollback',
+			],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a raw transaction whose first text fails',
+			input: `!BEGIN; SELECT nope\n${write}\n!ROLLBACK`,
+			outcomes: [
+				'failed: !BEGIN; SELECT nope',
+				`failed: ${write}`,
+				'executed: !ROLLBACK',
+			],
+			exit: 1,
+			stored: [],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction left open after an error',
+			input: `!BEGIN\n${write}\n!SELECT nope`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+			],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction committed by a dot command',
+			input: `!BEGIN\n${write}\n.commit`,
+			outcomes: ['executed: !BEGIN', `executed: ${write}`, 'executed: .commit'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a raw transaction rolled back by a dot command',
+			input: `!BEGIN\n${write}\n.rollback`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: .rollback',
+			],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'two transactions, the first ended by a raw ROLLBACK',
+			input: `.begin\n${write}\n!ROLLBACK\n.begin\n${write}\n.commit`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: !ROLLBACK',
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: .commit',
+			],
+			exit: 0,
+			stored: [1],
+		},
+		{
 			name: 'a raw transaction committed',
 			input: '!BEGIN; INSERT INTO final_rows VALUES (1)\n!COMMIT',
 			outcomes: [
@@ -1851,6 +2159,9 @@ describe('dbsp repl: a program that writes (#2174)', () => {
 			id: { type: 'integer', primaryKey: true },
 			name: 'text',
 			dept_id: 'integer',
+			tags: { type: 'text', dbType: 'text[]', nullable: true },
+			hired: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
+			doc: { type: 'json', dbType: 'jsonb', nullable: true },
 		},
 		many: { id: { type: 'integer', primaryKey: true }, name: 'text' },
 		copies: { id: { type: 'integer', primaryKey: true }, name: 'text' },
@@ -1900,7 +2211,7 @@ export default schema({
 			);
 			INSERT INTO ${scope}.departments VALUES (1, 'sales'), (2, 'research');
 			INSERT INTO ${scope}.employees (id, name, dept_id, tags) VALUES (1, 'Ada', 1, '{a}'), (2, 'Bob', 1, '{b}');
-			CREATE TABLE ${scope}.arrivals (id integer PRIMARY KEY, name text, dept_id integer);
+			CREATE TABLE ${scope}.arrivals (id integer PRIMARY KEY, name text, dept_id integer, tags text[], hired timestamptz, doc jsonb);
 			INSERT INTO ${scope}.arrivals VALUES (7, 'Eve', 2);
 			CREATE TABLE ${scope}.many (id integer PRIMARY KEY, name text);
 			CREATE TABLE ${scope}.copies (id integer PRIMARY KEY, name text);
@@ -1952,13 +2263,13 @@ export default schema({
 			/** The one result of an input that runs. */
 			async run(input: string) {
 				const seen = await send(input);
-				expect(seen.map(({ type }) => type)).toEqual([
-					'query-result',
-					'execution-result',
-				]);
 				const [shown, ran] = seen;
-				if (shown?.type !== 'query-result' || ran?.type !== 'execution-result')
-					throw new Error('Expected one result');
+				if (
+					seen.length !== 2 ||
+					shown?.type !== 'query-result' ||
+					ran?.type !== 'execution-result'
+				)
+					throw new Error(`Expected one result: ${JSON.stringify(seen)}`);
 				return { shown: shown.result, ran: ran.result };
 			},
 			read,
@@ -2196,7 +2507,7 @@ export default schema({
 			`${PROGRAM.replace('\n', ' \\\n')}!`,
 		]);
 		expect(result.status, result.stderr).toBe(0);
-		const [query] = JSON.parse(result.stdout).queries;
+		const query = JSON.parse(result.stdout).queries[1];
 		expect(query).toMatchObject({
 			status: 'executed',
 			sequence: [
@@ -2237,11 +2548,13 @@ The rows of a write, and of a bind kept from before a write, are not known befor
 	}, 60_000);
 
 	it('counts the rows of every write of the program', async () => {
-		const { run } = await session();
+		const { run, read, scope } = await session();
+		await read(`INSERT INTO ${scope}.many VALUES (1, 'a'), (2, 'b'), (3, 'c')`);
 		const { ran } = await run(
-			"update employees set name = 'x' where id < 3 | select id, tags | bind w\ninsert into copies from w | select id | bind c\ninsert into employees values (id = 11, tags = {'c'}), (id = 12, tags = {'d'}), (id = 13, tags = {'e'})!",
+			"update employees set name = 'x' where id < 3 | select id, tags | bind w\nmany | select id, name | where id = 3 or id in (w | select id) | bind s\ninsert into copies from s!",
 		);
-		expect(ran).toMatchObject({ columns: [], rowCount: 3, affectedRows: 7 });
+		expect(ran.error).toBeUndefined();
+		expect(ran).toMatchObject({ columns: [], rowCount: 3, affectedRows: 5 });
 	});
 
 	it('reads more than 32 000 values of one bind, or of two', async () => {
@@ -2292,7 +2605,7 @@ The rows of a write, and of a bind kept from before a write, are not known befor
 		const assertFile = join(directory, 'program.assert.dbsp');
 		await writeFile(
 			assertFile,
-			'--- query: 0\ndb.success: true\n--- query: 1\ndb.success: true\nsql.matches: ^SELECT departments.id\n',
+			'--- query: 1\ndb.success: true\n--- query: 2\ndb.success: true\nsql.matches: ^SELECT departments.id\n',
 		);
 		const batch = await executeBatch({
 			schema: {
@@ -2302,13 +2615,16 @@ The rows of a write, and of a bind kept from before a write, are not known befor
 			},
 			schemaPath: 'dbsp.schema.ts',
 			databaseUrl,
-			schemaName: scope,
-			queries: [`${PROGRAM}!`, 'departments | select id | order by id'],
+			queries: [
+				`.use ${scope}`,
+				`${PROGRAM}!`,
+				'departments | select id | order by id',
+			],
 			format: 'json',
 			assertFile,
 		});
-		expect(batch.results).toHaveLength(2);
-		expect(batch.results[1]?.rows).toEqual([{ id: 1 }, { id: 2 }]);
+		expect(batch.results).toHaveLength(3);
+		expect(batch.results[2]?.rows).toEqual([{ id: 1 }, { id: 2 }]);
 		expect(batch.assertionSummary).toMatchObject({ passed: 3, failed: 0 });
 	});
 
@@ -2413,7 +2729,9 @@ The rows of a write, and of a bind kept from before a write, are not known befor
 		await read(`SELECT pg_terminate_backend(${ran.rows[0]?.pid})`);
 		await run('!SELECT 1');
 		const refused = await run(`${PROGRAM}!`);
-		expect(refused.ran.error).toBe('LOST');
+		expect(refused.ran.error).toBe(
+			'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command. The transaction is lost: no statement runs before .rollback.',
+		);
 		expect(await calls()).toBe(0);
 		await send('.rollback');
 		expect((await run(`${PROGRAM}!`)).ran.rows).toHaveLength(3);
@@ -2442,7 +2760,10 @@ The rows of a write, and of a bind kept from before a write, are not known befor
 		await read(`SELECT pg_terminate_backend(${await commit.waiting()})`);
 		expect((await run)[1]).toMatchObject({
 			type: 'execution-result',
-			result: { error: 'COMMIT-LOST', rows: [] },
+			result: {
+				error: 'terminating connection due to administrator command',
+				rows: [],
+			},
 		});
 	});
 
@@ -2457,7 +2778,7 @@ The rows of a write, and of a bind kept from before a write, are not known befor
 		await statement.release();
 		await closed;
 		expect((await run)[1]).toMatchObject({
-			result: { error: 'The session was closed.' },
+			result: { error: 'The connection is closed' },
 		});
 		expect(await calls()).toBe(1);
 		expect(await ids()).toEqual([1, 2]);
@@ -2486,19 +2807,22 @@ The rows of a write, and of a bind kept from before a write, are not known befor
 			name: 'an array with a NULL under array_nulls = off',
 			settings: '-c array_nulls=off',
 			nql: "update employees set name = 'x' where id = 1 | select id, tags | bind w\nw | select id, tags!",
-			error: 'ARRAY',
+			error:
+				'invalid input syntax for type integer: "NQL binding w.tags: PostgreSQL did not replay the returned native array; array_nulls=off; bytes=8"',
 		},
 		{
 			name: 'a date in another style than ISO',
 			settings: '-c DateStyle=SQL',
 			nql: "update employees set name = 'x' where id = 1 | select id, hired | bind w\nw | select id, hired!",
-			error: 'DATE',
+			error:
+				"Invalid NQL binding w.hired: the DateStyle of the session is not ISO, so a later statement can read another date. Run SET datestyle = 'ISO', or leave this column out of the bind",
 		},
 		{
 			name: 'an array without a binary form',
 			settings: '',
 			nql: "update employees set name = 'x' where id = 1 | select id | bind n\nupdate rights set id = 2 where id = 1 | select id, acl | bind w\nw | select id, acl!",
-			error: 'ACL',
+			error:
+				'Invalid NQL binding w.acl: the PostgreSQL array element type lacks a binary send function',
 		},
 	])(
 		'refuses $name and undoes the program',

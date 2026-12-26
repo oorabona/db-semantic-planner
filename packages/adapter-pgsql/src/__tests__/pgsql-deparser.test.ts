@@ -369,8 +369,15 @@ describe('FuncCall', () => {
 		compare(funcCall('json_agg', [columnRef('x')]));
 	});
 
+	// The reference deparser quotes the name, which calls no function in
+	// PostgreSQL (#1109): an unqualified coalesce call is the COALESCE expression.
 	it('coalesce(a, b)', () => {
-		compare(funcCall('coalesce', [columnRef('a'), columnRef('b')]));
+		expect(
+			deparse(funcCall('coalesce', [columnRef('a'), columnRef('b')])),
+		).toBe('COALESCE(a, b)');
+		expect(
+			deparse(funcCall(['s', 'coalesce'], [columnRef('a'), columnRef('b')])),
+		).toBe('s."coalesce"(a, b)');
 	});
 
 	it('to_jsonb(x)', () => {

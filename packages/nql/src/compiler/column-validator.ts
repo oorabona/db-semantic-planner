@@ -669,10 +669,18 @@ export class ColumnValidator {
 			return;
 		}
 		if (this.knownCteTables.has(table)) return;
+		this.validatePhysicalColumn(table, column);
+	}
+
+	/**
+	 * Check a column of the table that a write writes: a binding or a CTE of
+	 * its name does not replace that table in the statement.
+	 */
+	validatePhysicalColumn(table: string, column: string): void {
 		const tableInfo = this.schema.getTable(table);
 		/* v8 ignore next — graceful degradation: unknown tables skip validation -- @preserve */
 		if (!tableInfo) return; // Unknown table → graceful degradation
-		const resolvedColumn = this.resolveColumnName(table, column);
+		const resolvedColumn = this.resolvePhysicalColumnName(table, column);
 		if (resolvedColumn === undefined) {
 			const available = tableInfo.columns.map((c) => c.name).join(', ');
 			throw new NqlSemanticException(

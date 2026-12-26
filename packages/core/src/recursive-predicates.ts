@@ -89,10 +89,13 @@ function perRowReason(
 		case 'not':
 			return perRowReason(condition.condition, opened);
 		case 'comparison':
-			return condition.jsonPath
+			return condition.jsonPath?.length
 				? 'the condition reads inside a JSON value'
 				: (left(condition.left) ?? right(condition.right));
 		case 'like':
+			return condition.jsonPath?.length
+				? 'the condition reads inside a JSON value'
+				: left(condition.left);
 		case 'any':
 		case 'null':
 			return left(condition.left);

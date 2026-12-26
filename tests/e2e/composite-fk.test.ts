@@ -149,4 +149,39 @@ ${name} | select ownOrder, ownTenant, items.* | order by ownTenant, ownOrder`)}`
 			}
 		},
 	);
+
+	it('reads a relation of a grouped binding only when its whole key is grouped (#2178)', async () => {
+		const orm = createOrm({
+			model: compositeFkModel,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const bind =
+			'order_items | select id, orderId as ownOrder, tenantId as ownTenant | bind b\n';
+		for (const read of ['order.status', 'order.*']) {
+			expect(() =>
+				orm.nql`${nqlRaw(`${bind}b | group by ownOrder | select ownOrder, count(*) as n, ${read}`)}`.dump(),
+			).toThrow(
+				"'order' of the binding 'b' is read by 'ownTenant', which is not in the group by. Add ownTenant to the group by.",
+			);
+		}
+		const rows =
+			(await orm.nql`${nqlRaw(`${bind}b | group by ownOrder, ownTenant | select ownOrder, ownTenant, count(*) as n, order.status | order by ownTenant, ownOrder`)}`.all()) as Array<{
+				ownOrder: number;
+				ownTenant: number;
+				n: bigint;
+				'order.status': string;
+			}>;
+		expect(
+			rows.map((row) => [
+				row.ownTenant,
+				row.ownOrder,
+				row.n,
+				row['order.status'],
+			]),
+		).toEqual([
+			[1, 100, 2n, 'tenant-1-open'],
+			[1, 101, 1n, 'tenant-1-review'],
+			[2, 100, 1n, 'tenant-2-open'],
+		]);
+	});
 });

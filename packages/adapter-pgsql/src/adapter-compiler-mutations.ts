@@ -571,10 +571,16 @@ function mutationBinding(
 	deps: AdapterCompilerDeps,
 	table: string,
 	source?: WriteFromSource,
+	/**
+	 * `table` is the table the statement writes: PostgreSQL resolves the target
+	 * of INSERT, UPDATE and DELETE, and its name in the statement, to the table
+	 * even when a CTE of the WITH has that name.
+	 */
+	written = false,
 ) {
 	if (
 		source === undefined
-			? hasBindingName(deps.bindingNames, table) ||
+			? (!written && hasBindingName(deps.bindingNames, table)) ||
 				(deps.declaredNames !== undefined &&
 					deps.declaredNames.table(table) === undefined)
 			: source.kind !== 'declared'
@@ -627,12 +633,20 @@ function mutationContext(
 	deps: AdapterCompilerDeps,
 	rootTable: string,
 	maxRecursiveDepth: number,
+	written = true,
 ): CompilerContext {
-	const binding = mutationBinding(deps, rootTable);
+	const binding = mutationBinding(deps, rootTable, undefined, written);
 	return {
 		...deps,
 		rootTable,
-		scope: deps.scope ?? queryScope([binding]),
+		// The written table hides a source of its name from the statement's own
+		// ranges; a FROM in a subquery still reads that source.
+		scope:
+			deps.scope === undefined
+				? queryScope([binding])
+				: written && binding.kind === 'declared-table'
+					? withRanges(deps.scope, [binding])
+					: deps.scope,
 		statementRanges: StatementRanges.of([binding]),
 		...(deps.schemaName !== undefined && { schema: deps.schemaName }),
 		maxRecursiveDepth,
@@ -869,6 +883,7 @@ function mutationValuePreparer(
 	const { write: writeJsonAssignment, validate: validateJsonAssignments } =
 		jsonAssignmentWriter(deps, table, operation);
 	let jsonArrayInValues = false;
+	let valueContext: CompilerContext | undefined;
 	const valueScope = () => {
 		const allocator = new RangeAllocator();
 		const root = allocator.bind(table, table);
@@ -932,10 +947,12 @@ function mutationValuePreparer(
 				...(position === 'VALUES' && { unreadableRoot: refuseRead }),
 			},
 		);
-		const ctx = {
+		// One context for every cell: it depends on the statement only.
+		valueContext ??= {
 			...mutationContext(deps, table, MAX_DEPTH_LIMIT),
 			currentAlias: declaredMutationTable(deps, table),
 		};
+		const ctx = valueContext;
 		return issueValue(
 			{
 				[COMPILED_MUTATION_VALUE]: true,
@@ -1468,7 +1485,12 @@ export function compileInsertFrom(
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
 	const { bindingNames } = sourceDeps;
 
-	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
+	const ctx = mutationContext(
+		sourceDeps,
+		intent.source,
+		MAX_DEPTH_LIMIT,
+		false,
+	);
 	const state = createCompilerState();
 	const sourceBinding = mutationBinding(sourceDeps, intent.source, source);
 	const bindingColumns =
@@ -2387,7 +2409,12 @@ export function compileUpsertFrom(
 			: undefined;
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
 
-	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
+	const ctx = mutationContext(
+		sourceDeps,
+		intent.source,
+		MAX_DEPTH_LIMIT,
+		false,
+	);
 	const state = createCompilerState();
 	const sourceBinding = mutationBinding(sourceDeps, intent.source, source);
 	// The source CTE is a local source of the WHERE, as in its compile context.

@@ -138,6 +138,11 @@ export interface ConditionRow {
 
 export interface CompilerContext {
 	currentFromTable: string | undefined;
+	/**
+	 * The row of `currentFromTable` is the table an update, a delete or an
+	 * upsert writes, which a binding of the same name does not replace.
+	 */
+	currentFromWritten?: boolean | undefined;
 	currentRelationTarget: string | undefined;
 	/** The quantifiers around the current position, innermost last. */
 	quantifiers?: readonly QuantifierScope[] | undefined;

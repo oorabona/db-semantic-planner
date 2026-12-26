@@ -835,6 +835,32 @@ describe('ReplEngine', () => {
 		expect(engine.getState().planVerbosity).toBe('verbose');
 	});
 
+	it('names each table on the relation paths of the main where (#2182)', async () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const { model } = schema({
+			companies: { id, active: 'boolean' },
+			departments: { id, companyId: ref('companies', { as: 'company' }) },
+			authors: { id, departmentId: ref('departments', { as: 'department' }) },
+			articles: { id, authorId: ref('authors', { as: 'author' }) },
+		});
+		const engine = createEngine({
+			schema: { ...createTestSchema(), model, tableNames: ['articles'] },
+		});
+		const events = collectEvents(engine);
+		await engine.submit(
+			'articles | where all author.department.company.active = true and all author.department.company.id = 1',
+		);
+		const event = events.find((e) => e.type === 'query-result');
+		if (event?.type !== 'query-result') throw new Error('no result');
+		expect([...(event.result.plan?.tables ?? [])].sort()).toEqual([
+			'articles',
+			'authors',
+			'companies',
+			'departments',
+		]);
+		expect(event.result.plan?.cteCount).toBe(0);
+	});
+
 	it('handleNql produces plan with strategy and structure', async () => {
 		const engine = createEngine();
 		const events = collectEvents(engine);
