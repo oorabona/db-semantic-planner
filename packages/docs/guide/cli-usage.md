@@ -292,6 +292,45 @@ The reports of `--input` and the other commands do not change the characters tha
 or a pipe in this way. The interactive session always uses this form, except in the line that you type,
 and a narrow table can cut it in two.
 
+## NQL programs that write
+
+In `dbsp repl`, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
+one of them writes, the statements run one after the other, as with `orm.nql`, and each sees what the earlier ones
+wrote:
+
+```text
+insert into employees set id = 9, name = 'Eve' | select id | bind added
+employees | select id, name | order by id!
+```
+
+In an `--input` file, end each line but the last with ` \`. The `!` at the end confirms the run; without it, the program
+is only shown.
+
+- **Transaction.** The program runs in one transaction: when a statement fails, nothing that the program wrote stays. After
+  `.begin` or `!BEGIN`, it runs in your transaction, and you commit it. The result of a program without your
+  transaction is shown after PostgreSQL has confirmed the commit. If the connection is lost during the commit, the error
+  is shown, but the commit may have succeeded: look at your data before you run the program again.
+- **Result.** The rows shown are those of the last statement. When it is a write that returns no
+  rows, a session shows how many rows all the writes changed.
+- **SQL.** The reports and the views show each statement of the program, with its bind. The JSON report has them in
+  `sequence`; its `sql` and `params`, and the assertions on them, are those of the last statement. A read that is bound and
+  not kept from before a write is in the list too, but PostgreSQL receives it as a `WITH` clause of the statements after
+  it. The rows of a write are not known before the run, so the SQL shown reads them from an empty list, also after the
+  run.
+- **Plan.** With `.explain on`, a program that writes and ends with a read is refused, because it has no single plan. On
+  PostgreSQL 16 or later, turn explain mode off, enter the program without `!`, and send `EXPLAIN (GENERIC_PLAN)` with
+  the SQL of one statement, after `!` or in `.sql` mode. For a statement that reads the rows of a write, this is the plan
+  for an empty list.
+
+A program is refused and rolled back when a later statement reads one of these from the rows of a write, or of a read
+kept from before a write:
+
+- a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO; add
+  `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its connection closes,
+  after an error or a pause of 30 seconds;
+- an array that contains NULL, after `SET array_nulls = off`;
+- an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind.
+
 ## `.dump` and `.load` do not copy a table
 
 In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of a

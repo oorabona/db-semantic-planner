@@ -170,9 +170,17 @@ describe('ReplEngine', () => {
 				rowCount: 1,
 				executionTimeMs: 1,
 			});
+			const executeProgram = vi
+				.fn<DbConnection['executeProgram']>()
+				.mockResolvedValue({
+					rows: [{ id: 1 }],
+					columns: ['id'],
+					rowCount: 1,
+					executionTimeMs: 1,
+				});
 			vi.mocked(createDbConnection).mockResolvedValue({
 				executeRaw,
-				executeProgram: vi.fn(),
+				executeProgram,
 				ping: vi.fn().mockResolvedValue(true),
 				close: vi.fn().mockResolvedValue(undefined),
 				mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
@@ -190,7 +198,7 @@ describe('ReplEngine', () => {
 			const write =
 				'insert into target_rows from source_rows | select id | bind copied\ncopied | select id';
 			const writeSql =
-				'WITH copied AS (INSERT INTO target_rows (id) SELECT id AS id FROM source_rows RETURNING target_rows.id AS id) SELECT copied.id FROM copied';
+				'WITH copied(id) AS (SELECT NULL::integer AS id WHERE false) SELECT copied.id FROM copied';
 			const read = 'source_rows | select id';
 			const readSql = 'SELECT source_rows.id FROM source_rows';
 			const shadowedWrite =
@@ -198,14 +206,15 @@ describe('ReplEngine', () => {
 			const renamedWrite =
 				'insert into target_rows from source_rows | select id | bind copied\nwith kept as (copied | select id) kept | select id';
 			const renamedWriteSql =
-				'WITH copied AS (INSERT INTO target_rows (id) SELECT id AS id FROM source_rows RETURNING target_rows.id AS id), kept AS (SELECT copied.id FROM copied) SELECT kept.id FROM kept';
+				'WITH copied(id) AS (SELECT NULL::integer AS id WHERE false), kept AS (SELECT copied.id FROM copied) SELECT kept.id FROM kept';
 			const withRead =
 				'source_rows | select id | bind picked\nwith kept as (picked | select id) kept | select id';
 			const withReadSql =
 				'WITH picked AS (SELECT source_rows.id FROM source_rows), kept AS (SELECT picked.id FROM picked) SELECT kept.id FROM kept';
 			const nameError =
 				"NQL name 'copied' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them, and every use of it: '| bind <other name>' or 'with <other name> as (...)'.";
-			const explainedWriteSql = `EXPLAIN ${writeSql}`;
+			const noPlan =
+				'The statements of this program run one after the other, so there is no single plan for them. For the plan of one of them, on PostgreSQL 16 or later: turn explain mode off with .explain off, enter the program without ! to see its SQL, then send EXPLAIN (GENERIC_PLAN) and the SQL of that statement as raw SQL, after ! or in .sql mode.';
 			const commentBang = `${write} # confirm later!`;
 
 			if (mode === 'batch') {
@@ -253,21 +262,18 @@ describe('ReplEngine', () => {
 					},
 					{ success: true, type: 'query', sql: withReadSql, dbSuccess: true },
 					{ success: true, type: 'command' },
-					{
-						success: true,
-						type: 'mutation',
-						sql: explainedWriteSql,
-						dbSuccess: true,
-					},
+					{ success: false, error: noPlan },
 				]);
 				expect.soft(executeRaw.mock.calls).toStrictEqual([
-					[writeSql, []],
 					[readSql, []],
-					[renamedWriteSql, []],
 					[withReadSql, []],
-					[explainedWriteSql, []],
+				]);
+				expect.soft(executeProgram.mock.calls).toStrictEqual([
+					[write, loaded.model, {}],
+					[renamedWrite, loaded.model, {}],
 				]);
 				executeRaw.mockClear();
+				executeProgram.mockClear();
 				const preview = await executeBatch({
 					schema: loaded,
 					schemaPath: options.schemaPath,
@@ -278,6 +284,7 @@ describe('ReplEngine', () => {
 					.soft(preview.results[0]?.output)
 					.toContain('[MUTATION - COMPILE-ONLY]');
 				expect.soft(executeRaw).not.toHaveBeenCalled();
+				expect.soft(executeProgram).not.toHaveBeenCalled();
 
 				const directory = await mkdtemp(
 					join(tmpdir(), 'dbsp-repl-confirmation-'),
@@ -315,9 +322,9 @@ describe('ReplEngine', () => {
 							},
 						],
 					});
-					expect(executeRaw.mock.calls).toStrictEqual([
-						[writeSql, []],
-						[readSql, []],
+					expect(executeRaw.mock.calls).toStrictEqual([[readSql, []]]);
+					expect(executeProgram.mock.calls).toStrictEqual([
+						[write, loaded.model, {}],
 					]);
 					executeRaw.mockClear();
 
@@ -358,6 +365,7 @@ describe('ReplEngine', () => {
 					);
 					await engine.submit(commentBang);
 					expect.soft(executeRaw).not.toHaveBeenCalled();
+					expect.soft(executeProgram).not.toHaveBeenCalled();
 					await engine.submit(`${write}!`);
 					await engine.submit(read);
 					const sent = executeRaw.mock.calls.length;
@@ -381,19 +389,42 @@ describe('ReplEngine', () => {
 						}),
 					);
 					expect.soft(executeRaw).toHaveBeenCalledTimes(sent);
+					expect.soft(executeProgram).toHaveBeenCalledTimes(1);
 					await engine.submit(`${renamedWrite}!`);
 					await engine.submit(withRead);
 					await engine.submit('.explain on');
+					events.length = 0;
 					await engine.submit(`${write}!`);
+					expect(events).toEqual([
+						{
+							type: 'query-result',
+							result: expect.objectContaining({
+								error: noPlan,
+							}),
+						},
+					]);
+					const single = 'insert into target_rows set id = 1!';
+					const [bindingLine] = write.split('\n');
+					await engine.submit(single);
+					await engine.submit(`${bindingLine}\n${single}`);
+					await engine.submit(read);
 				} finally {
 					await engine.destroy();
 				}
 				expect(executeRaw.mock.calls).toStrictEqual([
-					[writeSql, []],
 					[readSql, []],
-					[renamedWriteSql, []],
 					[withReadSql, []],
-					[explainedWriteSql, []],
+					['INSERT INTO target_rows (id) VALUES ($1)', [1]],
+					[`EXPLAIN ${readSql}`, []],
+				]);
+				expect(executeProgram.mock.calls).toStrictEqual([
+					[write, loaded.model, {}],
+					[renamedWrite, loaded.model, {}],
+					[
+						'insert into target_rows from source_rows | select id | bind copied\ninsert into target_rows set id = 1',
+						loaded.model,
+						{},
+					],
 				]);
 			}
 		},

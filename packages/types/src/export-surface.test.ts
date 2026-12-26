@@ -150,6 +150,7 @@ const internalRuntimeBrands = [
 	'OUTER_REF_BRAND',
 	'PARAM_EXPRESSION_IDENTITY',
 	'PARAM_INTENT_IDENTITY',
+	'SERVER_TEXT_ANSWER',
 	'SQL_RAW_MARKER',
 	'SUBQUERY_EXPRESSION_BRAND',
 	'brandIssuedValue',
@@ -171,6 +172,9 @@ const cursorReadExports = [
 	'takeCursorCells',
 ];
 const internalNames = [
+	// The answer of a program as PostgreSQL sent it (#2174).
+	'ServerTextAnswer',
+	'ServerTextReceiver',
 	// What the database says of a default (#2104).
 	'ColumnDefaultFact',
 	'ColumnDefaultFacts',

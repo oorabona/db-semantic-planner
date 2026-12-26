@@ -3,7 +3,7 @@ import { renderToString } from 'ink';
 import { createElement } from 'react';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { OutputLayout } from '../engine/engine-types.js';
-import type { ExecutionResult } from '../types.js';
+import type { ExecutionResult, QueryResult } from '../types.js';
 import { ConversationView } from './ConversationView.js';
 
 // Ink builds its own console, which the console of the test runner does not allow.
@@ -42,6 +42,7 @@ const cases: [name: string, result: Partial<ExecutionResult>, text: string][] =
 	[
 		['a write', { rowCount: 1, affectedRows: 3 }, '3 rows affected'],
 		['a write of one row', { rowCount: 1, affectedRows: 1 }, '1 row affected'],
+		['a program', { rowCount: 3, affectedRows: 5 }, '5 rows affected'],
 		['a write of no row', { affectedRows: 0 }, '0 rows affected'],
 		['a read without rows', { columns: ['id'] }, '0 rows'],
 		['a statement that counts no rows', {}, 'Done'],
@@ -79,5 +80,45 @@ describe('the result of a statement', () => {
 		],
 	])('compact layout: counts the rows %s', (_name, result) => {
 		expect(show('compact', result).trim()).toBe('✓ 2 rows · 5ms');
+	});
+});
+
+describe('the SQL of a program that writes', () => {
+	const query: QueryResult = {
+		sql: 'SELECT w.id FROM w WHERE w.id = $1',
+		params: [7],
+		hasWrites: true,
+		sequence: [
+			{
+				kind: 'mutation',
+				bindName: 'w',
+				sql: 'DELETE FROM employees RETURNING employees.id AS id',
+				params: [],
+			},
+			{
+				kind: 'query',
+				sql: 'SELECT w.id FROM w WHERE w.id = $1',
+				params: [7],
+			},
+		],
+	};
+	const conversation = (outputLayout: OutputLayout) =>
+		createElement(ConversationView, {
+			entries: [
+				{ id: 1, input: '', events: [{ type: 'query-result', result: query }] },
+			],
+			outputLayout,
+			planVerbosity: 'normal',
+		} as never);
+	it.each([
+		['the full layout', conversation('full')],
+		['the sql layout', conversation('sql')],
+	])('shows every statement in %s', (_name, element) => {
+		const text = renderToString(element)
+			.replaceAll(/[│┌┐└┘─]/g, ' ')
+			.replaceAll(/\s+/g, ' ');
+		expect(text).toContain(
+			'Statement 1 of 2, bind w: DELETE FROM employees RETURNING employees.id AS id Statement 2 of 2: SELECT w.id FROM w WHERE w.id = $1 Parameters: [7] The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.',
+		);
 	});
 });

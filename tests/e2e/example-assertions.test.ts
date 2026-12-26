@@ -761,23 +761,9 @@ describe('REPL terminal NQL mutations', () => {
 		};
 	}
 
-	const bindingError =
-		'NQL compile error: Use orm.nql to execute a final mutation preceded by bindings.';
 	const seededFinal = [{ id: 1, score: 5 }];
 
 	it.each([
-		[
-			'a final mutation after a bound write',
-			'insert into first_rows set id = 11 | select id | bind written\ninsert into final_rows set id = 22 | select id',
-			bindingError,
-			[],
-		],
-		[
-			'a final mutation after a read binding',
-			'source_rows | select id | bind picked\nupdate final_rows set score = 17 where id = 1 | select id, score',
-			bindingError,
-			seededFinal,
-		],
 		[
 			'a standalone insert-from',
 			'insert into final_rows from source_rows where id = 2 | select id, score',
@@ -807,6 +793,44 @@ describe('REPL terminal NQL mutations', () => {
 			first: [],
 			final: initialRows,
 			attempted: false,
+		});
+	});
+
+	it.each([
+		{
+			name: 'a bound write',
+			input:
+				'insert into first_rows set id = 11 | select id | bind written\ninsert into final_rows set id = 22 | select id',
+			rows: [{ id: 22 }],
+			first: [{ id: 11 }],
+			final: [
+				{ id: 1, score: 5 },
+				{ id: 22, score: null },
+			],
+		},
+		{
+			name: 'a read binding',
+			input:
+				'source_rows | select id | bind picked\nupdate final_rows set score = 17 where id = 1 | select id, score',
+			rows: [{ id: 1, score: 17 }],
+			first: [],
+			final: [{ id: 1, score: 17 }],
+		},
+	])('previews and executes a final mutation after $name', async (program) => {
+		const [preview] = await submit([program.input]);
+		expect(preview).toMatchObject({ success: true, type: 'mutation' });
+		expect(preview).not.toHaveProperty('dbSuccess');
+		expect(await observeWrites()).toStrictEqual({
+			first: [],
+			final: seededFinal,
+			attempted: false,
+		});
+		const [confirmed] = await submit([`${program.input}!`]);
+		expect(confirmed).toMatchObject({ dbSuccess: true, rows: program.rows });
+		expect(await observeWrites()).toStrictEqual({
+			first: program.first,
+			final: program.final,
+			attempted: true,
 		});
 	});
 
