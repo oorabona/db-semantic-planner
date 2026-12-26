@@ -48,6 +48,7 @@ export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {
 	connectPgCheckout,
+	keepPgCheckoutExclusive,
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';

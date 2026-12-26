@@ -54,6 +54,12 @@ const DIALECT_STRATEGIES: Record<string, readonly string[]> = {
 	duckdb: ['auto', 'join', 'cte', 'json_agg'],
 };
 
+const NO_PLAN_OF_A_PROGRAM =
+	'The statements of this program run one after the other, so there is no single plan for them. ' +
+	'For the plan of one of them, on PostgreSQL 16 or later: turn explain mode off with .explain off, ' +
+	'enter the program without ! to see its SQL, then send EXPLAIN (GENERIC_PLAN) and the SQL of that statement ' +
+	'as raw SQL, after ! or in .sql mode.';
+
 type TableConfigKey = keyof typeof TABLE_OPTIONS;
 
 type TableOptionHandler = {
@@ -684,10 +690,11 @@ export class ReplEngine {
 				);
 			const nqlContent = hasBangSuffix ? trimmed.slice(0, -1).trim() : content;
 
-			const result = await compileNqlToSql(nqlContent, this.model, {
+			const options = {
 				...(this.state.schemaName ? { schemaName: this.state.schemaName } : {}),
 				...(this.state.dbCasing ? { dbCasing: this.state.dbCasing } : {}),
-			});
+			};
+			const result = await compileNqlToSql(nqlContent, this.model, options);
 
 			const endsWithRead =
 				result.intentType === 'query' || result.intentType === 'setOperation';
@@ -695,6 +702,8 @@ export class ReplEngine {
 			const isDryRun = isMutation && !hasBangSuffix;
 
 			const explain = endsWithRead && this.state.explainMode;
+			if (explain && result.sequence !== undefined)
+				throw new Error(NO_PLAN_OF_A_PROGRAM);
 			const finalSql = explain ? `EXPLAIN ${result.sql}` : result.sql;
 
 			let planInfo = '';
@@ -719,11 +728,16 @@ export class ReplEngine {
 			this.emit({ type: 'query-result', result: queryResult });
 
 			if (this.shouldExecuteQuery(isMutation, isDryRun) && this.dbConnection) {
-				const execResult = await this.dbConnection.executeRaw(
-					finalSql,
-					result.params,
-				);
-				showIncluded(execResult, result.includePayloads);
+				const execResult =
+					result.sequence === undefined
+						? await this.dbConnection.executeRaw(finalSql, result.params)
+						: await this.dbConnection.executeProgram(
+								nqlContent,
+								this.model,
+								options,
+							);
+				if (result.sequence === undefined)
+					showIncluded(execResult, result.includePayloads);
 				this.emit({
 					type: 'execution-result',
 					result: execResult,
@@ -768,6 +782,7 @@ export class ReplEngine {
 			intent: nqlResult.intent,
 			...(nqlResult.hasWrites && {
 				hasWrites: nqlResult.hasWrites,
+				...(nqlResult.sequence && { sequence: nqlResult.sequence }),
 				...(isDryRun && { requiresConfirmation: true }),
 			}),
 			plan: {

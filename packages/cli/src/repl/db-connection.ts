@@ -6,10 +6,15 @@
 
 import {
 	connectPgCheckout,
+	keepPgCheckoutExclusive,
 	queryPgCheckout,
 	releasePgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
+import type { ModelIR } from '@dbsp/core';
+import { createNqlProgram } from '@dbsp/core/internal';
 import pg from 'pg';
+import { showIncluded } from './exact-values.js';
+import type { NqlCompileOptions } from './nql-executor.js';
 
 const { Pool } = pg;
 
@@ -21,6 +26,16 @@ export interface DbConnection {
 	executeRaw(
 		query: string,
 		params?: readonly unknown[],
+	): Promise<ExecutionResult>;
+	/**
+	 * Run the statements of an NQL program that writes one after the other, as
+	 * `orm.nql` does: in a transaction of its own, or in the open one. The
+	 * result is the answer of the last statement.
+	 */
+	executeProgram(
+		nql: string,
+		model: ModelIR,
+		options?: NqlCompileOptions,
 	): Promise<ExecutionResult>;
 	/** Test the connection */
 	ping(): Promise<boolean>;
@@ -74,11 +89,13 @@ export interface ExecutionResult {
 	error?: string;
 }
 
+type ColumnDescription = Pick<pg.FieldDef, 'name' | 'dataTypeID'>;
+
 /** Read the rows as the driver does, from the text of their values. */
 function readRows(
 	texts: (string | null)[][],
-	fields: readonly pg.FieldDef[],
-): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated'> {
+	fields: readonly ColumnDescription[],
+): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated' | 'columns' | 'types'> {
 	const parsers = fields.map(({ dataTypeID }) =>
 		pg.types.getTypeParser(dataTypeID),
 	);
@@ -95,6 +112,18 @@ function readRows(
 		rows: byName(rows),
 		texts: byName(texts),
 		...(named.length < fields.length && { repeated: { rows, texts } }),
+		columns: fields.map(({ name }) => name),
+		types: fields.map(({ dataTypeID }) => dataTypeID),
+	};
+}
+
+function failedExecution(startTime: number, error: unknown): ExecutionResult {
+	return {
+		rows: [],
+		columns: [],
+		rowCount: 0,
+		executionTimeMs: Math.round(performance.now() - startTime),
+		error: error instanceof Error ? error.message : String(error),
 	};
 }
 
@@ -141,6 +170,7 @@ export async function createDbConnection(
 
 	// Transaction state: dedicated client held for the duration of .begin → .commit/.rollback
 	let txClient: pg.PoolClient | null = null;
+	let closed = false;
 
 	/**
 	 * Execute COMMIT or ROLLBACK on the active transaction client, then release it.
@@ -198,14 +228,10 @@ export async function createDbConnection(
 			const executionTimeMs = Math.round(endTime - startTime);
 
 			const result = readRows(poolResult.rows ?? [], poolResult.fields ?? []);
-			const columns = poolResult.fields?.map((f) => f.name) ?? [];
-			const types = poolResult.fields?.map((f) => f.dataTypeID) ?? [];
 			const rowCount = poolResult.rowCount ?? result.rows.length;
 
 			return {
 				...result,
-				columns,
-				types,
 				rowCount,
 				...(writes.length > 0 && {
 					affectedRows: writes.reduce(
@@ -216,22 +242,77 @@ export async function createDbConnection(
 				executionTimeMs,
 			};
 		} catch (error) {
-			const endTime = performance.now();
-			const executionTimeMs = Math.round(endTime - startTime);
-			const message = error instanceof Error ? error.message : String(error);
+			return failedExecution(startTime, error);
+		}
+	}
 
-			return {
-				rows: [],
-				columns: [],
-				rowCount: 0,
-				executionTimeMs,
-				error: message,
+	async function executeProgram(
+		nql: string,
+		model: ModelIR,
+		{ schemaName, dbCasing }: NqlCompileOptions = {},
+	): Promise<ExecutionResult> {
+		const startTime = performance.now();
+		let shown: Omit<ExecutionResult, 'executionTimeMs'> | undefined;
+		let affectedRows = 0;
+		try {
+			const { createPgAdapter } = await import('@dbsp/adapter-pgsql');
+			const run = async (client: pg.PoolClient): Promise<void> => {
+				keepPgCheckoutExclusive(client);
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					managedTransactions: true,
+					model,
+					...(schemaName !== undefined && { schemaName }),
+					...(dbCasing !== undefined && { dbCasing }),
+				});
+				await createNqlProgram(nql, model, adapter, schemaName, {
+					beforeStatement() {
+						if (closed) throw new Error('The session was closed.');
+					},
+					written(rowCount) {
+						affectedRows += rowCount;
+					},
+					answer({ fields, rows, rowCount }, includes) {
+						shown = {
+							...readRows(
+								rows.map((row) => [...row]),
+								fields,
+							),
+							rowCount,
+						};
+						showIncluded({ ...shown, executionTimeMs: 0 }, includes);
+					},
+				}).run();
 			};
+			if (txClient) await run(txClient);
+			else {
+				const client = await connectPgCheckout(pool);
+				let unusable: unknown;
+				try {
+					await run(client);
+				} catch (error) {
+					// Set when the transaction of the program could not be ended.
+					unusable = (error as { cleanupError?: unknown } | null)?.cleanupError;
+					throw error;
+				} finally {
+					releasePgCheckout(client, unusable);
+				}
+			}
+			if (shown === undefined)
+				throw new Error('The program ended without an answer.');
+			return {
+				...shown,
+				affectedRows,
+				executionTimeMs: Math.round(performance.now() - startTime),
+			};
+		} catch (error) {
+			return failedExecution(startTime, error);
 		}
 	}
 
 	return {
 		executeRaw,
+		executeProgram,
 
 		async ping(): Promise<boolean> {
 			try {
@@ -243,6 +324,7 @@ export async function createDbConnection(
 		},
 
 		async close(): Promise<void> {
+			closed = true;
 			if (txClient) {
 				const client = txClient;
 				try {

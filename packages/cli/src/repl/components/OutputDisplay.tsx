@@ -5,6 +5,7 @@ import React from 'react';
 
 import { Box } from 'ink';
 import type { PlanVerbosity } from '../engine/engine-types.js';
+import { describeStep, SEQUENCE_NOTE } from '../program-statements.js';
 import type { QueryResult, SeparateQueryResult } from '../types.js';
 import { Text } from './Text.js';
 
@@ -36,6 +37,31 @@ export function SqlOutput({
 					<Text color="cyan">{JSON.stringify(params)}</Text>
 				</Text>
 			)}
+		</Box>
+	);
+}
+
+/** The SQL of a result: its statement, or every statement of its program. */
+export function MainSqlOutput({
+	result: { sql, params, sequence },
+	label,
+}: {
+	result: QueryResult;
+	label: string;
+}) {
+	if (sequence === undefined)
+		return <SqlOutput sql={sql} params={params} label={label} />;
+	return (
+		<Box flexDirection="column">
+			{sequence.map((step, index) => (
+				<SqlOutput
+					key={describeStep(sequence, index)}
+					sql={step.sql}
+					params={step.params}
+					label={`${describeStep(sequence, index)}:`}
+				/>
+			))}
+			<Text color="gray">{SEQUENCE_NOTE}</Text>
 		</Box>
 	);
 }
@@ -313,7 +339,7 @@ export function OutputDisplay({ result, planVerbosity }: OutputDisplayProps) {
 			{result.parsedQuery !== undefined && (
 				<ParseTreeOutput parsed={result.parsedQuery} />
 			)}
-			<SqlOutput sql={result.sql} params={result.params} label="📝 Main SQL:" />
+			<MainSqlOutput result={result} label="📝 Main SQL:" />
 			{result.separateQueries && result.separateQueries.length > 0 && (
 				<SeparateQueriesOutput queries={result.separateQueries} />
 			)}
