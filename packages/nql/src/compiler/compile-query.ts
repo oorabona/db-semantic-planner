@@ -2046,7 +2046,15 @@ function compileSetOperation(
 				`Set operation references unbound name '${setClause.boundName}'. Use | bind ${setClause.boundName} in a preceding statement.`,
 			);
 		}
-		right = bound;
+		const kept = ctx.keptBindingColumns.get(setClause.boundName);
+		right =
+			kept === undefined
+				? bound
+				: {
+						type: 'select',
+						from: setClause.boundName,
+						select: { type: 'fields', fields: [...kept] },
+					};
 	} /* v8 ignore start — defensive: parser guarantees right or boundName -- @preserve */ else {
 		throw new Error('Set operation missing right operand');
 	}

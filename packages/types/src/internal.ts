@@ -12,6 +12,7 @@ import type {
 	CompiledQuery,
 	CompileOptions,
 	NqlBindingOutputSchema,
+	NqlProgramSequenceStep,
 } from './adapter.js';
 import { toColumnList } from './column-list.js';
 
@@ -100,6 +101,21 @@ export function takeCursorCells(row: unknown): readonly unknown[] | undefined {
 	privateCursorCells.delete(row);
 	return cells;
 }
+
+/**
+ * The statements of an NQL program that writes, in their order, on the compiled
+ * result of a program whose last statement is a `with` or a set operation.
+ */
+export const NQL_PROGRAM_STATEMENTS = Symbol.for(
+	'dbsp:brand:nql-program-statements:v1',
+);
+export type NqlProgramStatements = {
+	readonly before: readonly (NqlProgramSequenceStep & {
+		readonly bindingDependencies: readonly string[];
+	})[];
+	/** The binds that the last statement reads. */
+	readonly bindingDependencies: readonly string[];
+};
 
 /** Private request and result evidence for a consumed NQL runtime binding. */
 export const NQL_BINDING_PRODUCER = Symbol.for(

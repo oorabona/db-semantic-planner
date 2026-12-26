@@ -27,7 +27,7 @@ import {
 import type { MutationDump } from './mutation-builders.js';
 import { createNqlTag, nqlRaw } from './nql.js';
 import { createOrm } from './orm.js';
-import { schema } from './schema.js';
+import { ref, schema } from './schema.js';
 import { subquery } from './subquery-builder.js';
 
 function createParamTestTag() {
@@ -1372,25 +1372,6 @@ active_users | select id, name | union (users | where name = ${'Ada'} | select i
 		expect('plan' in dump).toBe(false);
 	});
 
-	it('refuses a CTE after a mutation binding before execution', async () => {
-		const db = createMutationPipelineTestSchema();
-		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
-		const execute = vi.fn<NonNullable<Adapter['execute']>>(
-			async <T>() => [] as T[],
-		);
-		adapter.execute = execute as unknown as NonNullable<Adapter['execute']>;
-		markExecutionAvailable(adapter);
-		const orm = createOrm({ schema: db, adapter });
-
-		await expect(
-			orm.nql<unknown>`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
-with active_users as (users | select id, name) active_users | select id, name`.all(),
-		).rejects.toThrow(
-			'NQL CTE and set-operation queries are not supported after mutation or snapshot bindings.',
-		);
-		expect(execute).not.toHaveBeenCalled();
-	});
-
 	it('refuses a CTE that takes the name of a bind before execution (#2096)', async () => {
 		const db = createMutationPipelineTestSchema();
 		const adapter = createPgCompileOnlyAdapter() as unknown as Adapter;
@@ -1492,6 +1473,8 @@ found | select id`,
 inserted | select id`,
 			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
 with active_users as (users | select id, name) active_users | select id, name`,
+			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
+users | select id | except inserted`,
 			orm.nql`users | select id, name | bind source
 insert into archivedUsers from source | select id, name`,
 		];
@@ -1513,19 +1496,132 @@ insert into archivedUsers from source | select id, name`,
 			expect(call).not.toHaveBeenCalled();
 	});
 
-	it('refuses a CTE after a mutation binding in dump()', () => {
+	it.each([
+		[
+			'with',
+			(orm: ReturnType<typeof createOrm>) =>
+				orm.nql<unknown>`users | where active = ${true} | select id, name | bind old
+insert into archivedUsers set name = ${'Ada'} | select id as made | bind added
+with q as (old | where name = ${'Eve'} | select id) q | where id not in (added | select made) and id = ${7} | select id`,
+			'WITH old(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), added(made) AS (SELECT NULL::integer AS made WHERE false), q AS (SELECT old.id FROM old WHERE old.name = $1) SELECT q.id FROM q WHERE NOT (q.id = ANY (SELECT added_subq_0.made FROM added AS added_subq_0)) AND q.id = $2',
+			['Eve', 7],
+		],
+		[
+			'set operation',
+			(orm: ReturnType<typeof createOrm>) =>
+				orm.nql<unknown>`users | where active = ${true} | select id, name | bind old
+insert into archivedUsers set name = ${'Ada'} | select id as made | bind added
+old | where name = ${'Eve'} | select id | except added`,
+			'WITH old(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false), added(made) AS (SELECT NULL::integer AS made WHERE false) SELECT old.id FROM old WHERE old.name = $1 EXCEPT SELECT added.made FROM added',
+			['Eve'],
+		],
+	])(
+		'dumps every statement of a program that writes before a final %s (#2174)',
+		(_, program, sql, params) => {
+			const db = createMutationPipelineTestSchema();
+			const orm = createOrm({
+				schema: db,
+				adapter: createPgCompileOnlyAdapter(),
+			});
+
+			const dump = expectUnplannedReadDump(program(orm as never).dump());
+
+			expect(dump.sequence).toEqual([
+				{
+					kind: 'query',
+					bindName: 'old',
+					sql: 'SELECT users.id, users.name FROM users WHERE users.active = $1',
+					params: [true],
+				},
+				{
+					kind: 'mutation',
+					bindName: 'added',
+					sql: 'INSERT INTO "archivedUsers" (name) VALUES ($1) RETURNING "archivedUsers".id AS made',
+					params: ['Ada'],
+				},
+				{ kind: 'query', sql, params },
+			]);
+			expect(dump.sql).toBe(sql);
+			expect(dump.params).toEqual(params);
+			expect('plan' in dump).toBe(false);
+		},
+	);
+
+	it('dumps the schema and the default filter of a final with after a write (#2174)', () => {
+		const db = schema(
+			{ users: { id: 'integer', name: 'string', active: 'boolean' } } as const,
+			undefined,
+			{ defaultFilters: { users: eq('active', true) } },
+		);
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter(),
+		}).withSchema('tenant');
+
+		const dump = expectUnplannedReadDump(
+			orm.nql<unknown>`update users set name = ${'Ada'} where id = ${3} | select id | bind w
+with q as (users | where name = ${'Eve'} and id not in (w | select id) | select id) q | where id = ${7} | select id`.dump(),
+		);
+
+		expect([dump.sql, dump.params]).toEqual([
+			'WITH w(id) AS (SELECT NULL::integer AS id WHERE false), q AS (SELECT users.id FROM tenant.users WHERE users.active = $1 AND users.name = $2 AND NOT (users.id = ANY (SELECT w_subq_0.id FROM w AS w_subq_0))) SELECT q.id FROM q WHERE q.id = $3',
+			[true, 'Eve', 7],
+		]);
+	});
+
+	it('gives a kept bind by its bare name to a set operation, and no public sequence (#2174)', () => {
 		const db = createMutationPipelineTestSchema();
+		const bundle = compileNqlBundle(
+			`insert into archivedUsers set name = 'Ada' | select id as made | bind added
+users | select id | except added`,
+			db.model,
+			{},
+		);
+
+		expect('nqlProgramSequence' in bundle).toBe(false);
+		expect(bundle.setOperation?.right).toEqual({
+			type: 'select',
+			from: 'added',
+			select: { type: 'fields', fields: ['made'] },
+		});
+		expect(
+			createPgCompileOnlyAdapter().compile(bundle, { model: db.model }).sql,
+		).toBe(
+			'WITH added AS (INSERT INTO "archivedUsers" (name) VALUES ($1) RETURNING "archivedUsers".id AS made) SELECT users.id FROM users EXCEPT SELECT added.made FROM added',
+		);
+	});
+
+	it('keeps the limits of a set operation after a write (#2174)', () => {
+		const db = schema({
+			teams: { id: 'integer', label: 'string' },
+			users: {
+				id: 'integer',
+				team_id: ref('teams', { as: 'team', inverse: 'users' }),
+			},
+		} as const);
 		const orm = createOrm({
 			schema: db,
 			adapter: createPgCompileOnlyAdapter(),
 		});
 
 		expect(() =>
-			orm.nql<unknown>`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
-with active_users as (users | select id, name) active_users | select id, name`.dump(),
+			orm.nql<unknown>`update users set id = ${2} where id = ${1} | select id | bind w
+users | select id, team.* | union (users | select id, team.*)`.dump(),
 		).toThrow(
-			'NQL CTE and set-operation queries are not supported after mutation or snapshot bindings.',
+			'Set operations with nested relation output are not supported; use | flat in every branch.',
 		);
+		expect(
+			orm.nql<unknown>`update users set id = ${2} where id = ${1} | select id | bind w
+users | select id, team.* | flat | union (users | select id, team.* | flat)`.dump()
+				.sql,
+		).toBe(
+			'SELECT users.id, team.id AS "team.id", team.label AS "team.label" FROM users JOIN teams AS team ON users.team_id = team.id UNION SELECT users.id, team.id AS "team.id", team.label AS "team.label" FROM users JOIN teams AS team ON users.team_id = team.id',
+		);
+		expect(() =>
+			orm.nql<unknown>`users | bind old
+update users set id = ${2} where id = ${1} | select id | bind w
+with q as (old | select id, extra) q | select id`.dump(),
+		).toThrow("CTE 'old' does not project column 'extra'.");
 	});
 });
 
@@ -1989,6 +2085,156 @@ active_users | select id, name`.all();
 		expect(setBundle?.setOperation).toBe(statements[1]);
 	});
 
+	it('runs a final with or set operation after the writes (#2174)', async () => {
+		const db = createMutationPipelineTestSchema();
+		const { adapter, log, executed } = recorder(() =>
+			executed.length < 3 ? [] : [{ id: 1 }, { id: 2 }],
+		);
+		(adapter as unknown as { transaction: unknown }).transaction = async (
+			fn: (tx: Adapter) => Promise<unknown>,
+		) => {
+			log.push('begin');
+			try {
+				const result = await fn(adapter);
+				log.push('commit');
+				return result;
+			} catch (error) {
+				log.push('rollback');
+				throw error;
+			}
+		};
+		Object.defineProperty(adapter, 'capabilities', {
+			value: { ...adapter.capabilities, supportsTransactions: true },
+			configurable: true,
+		});
+		adapter.executeWithMeta = (async (query: CompiledQuery) => ({
+			rows: await adapter.execute(query),
+		})) as never;
+		const contexts: QueryHookContext[] = [];
+		const received: unknown[] = [];
+		const watched = createOrm({
+			schema: db,
+			adapter,
+			hooks: recordingHooks(log)
+				.beforeQuery((ctx) => {
+					contexts.push(ctx);
+					return ctx;
+				})
+				.observeAfterQuery((ctx) => {
+					received.push([ctx.sql, ctx.parameters]);
+				}),
+		});
+		const programs = (orm: typeof watched) => [
+			orm.nql<unknown>`users | where active = ${true} | select id | bind old
+insert into archivedUsers set name = ${'Ada'} | select id | bind added
+users | where name = ${'Eve'} | select id | bind plain
+with q as (users | where id in (old | select id) or id in (plain | select id) | select id) q | where id = ${7} | select id`,
+			orm.nql<unknown>`users | where active = ${true} | select id | bind old
+insert into archivedUsers set name = ${'Ada'} | select id | bind added
+old | where id = ${7} | select id | except added`,
+		];
+		const lines = (table: string, kind: string, type: string) => [
+			'begin',
+			'before:users:all:fixed',
+			'execute',
+			'observe:users',
+			'after:users:all',
+			'execute',
+			`before:${table}:${type}:fixed:${kind}`,
+			'execute',
+			`observe:${table}`,
+			`after:${table}:${type}`,
+			'commit',
+		];
+		const [withRead, setRead] = programs(watched);
+		for (const [program, table, kind, sql, params] of [
+			[
+				withRead,
+				'q',
+				'cteQuery',
+				'WITH old(id) AS (SELECT NULL::integer AS id WHERE false), plain AS (SELECT users.id FROM users WHERE users.name = $1), q AS (SELECT users.id FROM users WHERE users.id = ANY (SELECT old_subq_0.id FROM old AS old_subq_0) OR users.id = ANY (SELECT plain_subq_1.id FROM plain AS plain_subq_1)) SELECT q.id FROM q WHERE q.id = $2',
+				['Eve', 7],
+			],
+			[
+				setRead,
+				'old',
+				'setOperation',
+				'WITH old(id) AS (SELECT NULL::integer AS id WHERE false), added(id) AS (SELECT NULL::integer AS id WHERE false) SELECT old.id FROM old WHERE old.id = $1 EXCEPT SELECT added.id FROM added',
+				[7],
+			],
+		] as const) {
+			for (const [run, type, result] of [
+				[() => program!.all(), 'all', [{ id: 1 }, { id: 2 }]],
+				[() => program!.first(), 'first', { id: 1 }],
+				[() => program!.run(), 'all', undefined],
+			] as const) {
+				log.length = executed.length = contexts.length = received.length = 0;
+				expect(await run()).toEqual(result);
+				expect(log).toEqual(lines(table, kind, type));
+				expect(executed.map((query) => [query.sql, query.parameters])).toEqual([
+					['SELECT users.id FROM users WHERE users.active = $1', [true]],
+					[
+						'INSERT INTO "archivedUsers" (name) VALUES ($1) RETURNING "archivedUsers".id AS id',
+						['Ada'],
+					],
+					[sql, params],
+				]);
+				expect(contexts[1]).toMatchObject({
+					fixed: true,
+					inTransaction: true,
+					resultType: type,
+					statement: { kind },
+				});
+				expect(received[1]).toEqual([sql, params]);
+			}
+		}
+
+		for (const [key, changed] of [
+			['intent', { intent: { type: 'select', from: 'users' } }],
+			['statement', { statement: { kind: 'cteQuery', ctes: [], query: {} } }],
+		] as const) {
+			const changing = createOrm({
+				schema: db,
+				adapter,
+				hooks: createHookManager().beforeQuery((ctx) =>
+					ctx.statement ? ({ ...ctx, ...changed } as never) : ctx,
+				),
+			});
+			const [withFinal, setFinal] = programs(changing);
+			for (const [program, kind] of [
+				[withFinal, 'CTE'],
+				[setFinal, 'set-operation'],
+			] as const) {
+				log.length = executed.length = 0;
+				await expect(program!.all()).rejects.toThrow(
+					`beforeQuery cannot replace ${key} on a fixed ${kind} read.`,
+				);
+				expect(log).toEqual(['begin', 'execute', 'execute', 'rollback']);
+			}
+		}
+
+		const throwing = createOrm({
+			schema: db,
+			adapter,
+			onHookError: () => 'throw',
+			hooks: createHookManager().afterQuery((ctx, rows) => {
+				if (ctx.statement) throw new Error('stopped');
+				return rows;
+			}),
+		} as never) as typeof watched;
+		for (const program of programs(throwing)) {
+			log.length = executed.length = 0;
+			await expect(program.all()).rejects.toThrow('stopped');
+			expect(log).toEqual([
+				'begin',
+				'execute',
+				'execute',
+				'execute',
+				'rollback',
+			]);
+		}
+	});
+
 	it('compiles a CTE or set-operation read after beforeQuery', async () => {
 		const db = createParamTestSchema();
 		const { adapter } = recorder();
@@ -2429,14 +2675,19 @@ a | select id`.all();
 				return rows;
 			});
 		const orm = createOrm({ schema: db, adapter, hooks });
-		await expect(
+		for (const program of [
 			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
 users | select id | bind src
 update users set active = ${false} where id in (src | select id) | select id | bind u
-src | select id`.all(),
-		).rejects.toThrow(
-			'NQL programs with mutation bindings require adapter transaction support',
-		);
+src | select id`,
+			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
+with q as (inserted | select id) q | select id`,
+			orm.nql`insert into archivedUsers set name = ${'Ada'} | select id | bind inserted
+users | select id | except inserted`,
+		])
+			await expect(program.all()).rejects.toThrow(
+				'NQL programs with mutation bindings require adapter transaction support',
+			);
 		expect(hookCalls).toEqual([]);
 		expect(log).toEqual([]);
 	});
