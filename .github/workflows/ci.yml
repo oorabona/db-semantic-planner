@@ -67,7 +67,15 @@ jobs:
           overwrite: true
 
   rust-check:
-    runs-on: ubuntu-latest
+    # Branch protection requires the check named `rust-check`.
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: rust-check, os: ubuntu-latest }
+          - { name: rust-check-windows, os: windows-latest }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (stable)
@@ -79,6 +87,7 @@ jobs:
         with:
           workspaces: packages/gui/src-tauri
       - name: Install Linux dependencies
+        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -87,9 +96,18 @@ jobs:
             libdbus-1-dev \
             librsvg2-dev \
             patchelf
-      - name: Check Rust dependencies
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      # The Rust test starts the sidecar from the source tree, and the sidecar
+      # imports the built packages.
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @dbsp/adapter-pgsql... build
+      - name: Test the Rust side
         working-directory: packages/gui/src-tauri
-        run: cargo check --locked
+        run: cargo test --locked
 
   # The E2E files run one after another inside a job, and converge.test.ts
   # alone takes as long as half of the others: on main on 2026-12-24 it took
