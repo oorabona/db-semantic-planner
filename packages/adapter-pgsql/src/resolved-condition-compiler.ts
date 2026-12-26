@@ -1285,7 +1285,21 @@ function compileResolvedConditionUnchecked(
 			);
 		}
 		case 'like': {
-			const left = col(tree.left);
+			let left = col(tree.left);
+			if (tree.jsonPath?.length) {
+				assertDialectCapability(
+					ctx.dialectCapabilities,
+					'supportsJsonOperators',
+					'JSON operators are',
+				);
+				tree.jsonPath.forEach((p, i) => {
+					left = compileJsonOperator(
+						left,
+						parameter(p, ctx, state),
+						i === tree.jsonPath!.length - 1 ? '->>' : '->',
+					);
+				});
+			}
 			if (!tree.pattern.bound) {
 				const n = compileLiteralNullComparison(
 					tree.caseInsensitive ? 'ilike' : 'like',

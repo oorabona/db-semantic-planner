@@ -5,7 +5,7 @@ import {
 	formatStorageParameterValue,
 	validateCheckExpression,
 	validateIdentifier,
-	validateSqlExpression,
+	validateSchemaExpression,
 } from '../validate.js';
 import {
 	INDEX_INCLUDE_CAPABILITY,
@@ -248,7 +248,7 @@ function renderKey(key: IndexRenderKey): string {
 		);
 	}
 	const expression = key.expression!;
-	validateSqlExpression(expression, 'index expression');
+	validateSchemaExpression(expression, 'index expression');
 	if (key.opclass !== undefined) {
 		validateIdentifier(key.opclass, 'alias');
 	}

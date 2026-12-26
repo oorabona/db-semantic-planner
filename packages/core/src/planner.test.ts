@@ -555,85 +555,44 @@ describe('Semantic Planner', () => {
 	});
 
 	// ============================================================================
-	// Q2: CTE Extraction Tests
+	// Q2: One relation read several times
 	// ============================================================================
 
-	describe('Q2: CTE extraction for ratio calculations', () => {
-		it('should extract CTE when same relation accessed multiple times', () => {
-			const intent: QueryIntent = {
-				type: 'select',
-				from: 'categories',
-				select: { type: 'fields', fields: ['name'] },
-				include: [
+	describe('Q2: one relation read several times', () => {
+		// #2182: the SQL reads the relation each time, so the plan names no CTE,
+		// also when the options that have no effect ask for one.
+		it.each([{}, { enableCTEs: true, cteThreshold: 1 }])(
+			'announces no CTE with %o',
+			(options) => {
+				const active = {
+					kind: 'comparison',
+					field: 'active',
+					operator: 'eq',
+					value: true,
+				} as const;
+				const report = plan(
 					{
-						strategy: 'flat',
-						relation: 'products',
+						type: 'select',
+						from: 'categories',
 						where: {
-							kind: 'comparison',
-							field: 'active',
-							operator: 'eq',
-							value: true,
+							kind: 'and',
+							conditions: [
+								{ kind: 'exists', relation: 'products', where: active },
+								{ kind: 'exists', relation: 'products' },
+							],
 						},
+						include: [{ strategy: 'flat', relation: 'products' }],
 					},
-					{ strategy: 'flat', relation: 'products' },
-				],
-			};
+					q2Schema,
+					options,
+				);
 
-			const report = plan(intent, q2Schema, { enableCTEs: true });
-
-			expect(report.ctes.length).toBeGreaterThanOrEqual(1);
-			expect(report.ctes[0]?.name).toContain('products');
-			expect(report.ctes[0]?.referencedBy.length).toBe(2);
-		});
-
-		it('should not extract CTE when below threshold', () => {
-			const intent: QueryIntent = {
-				type: 'select',
-				from: 'categories',
-				include: [{ strategy: 'flat', relation: 'products' }],
-			};
-
-			const report = plan(intent, q2Schema, {
-				enableCTEs: true,
-				cteThreshold: 2,
-			});
-
-			expect(report.ctes).toHaveLength(0);
-		});
-
-		it('should not extract CTE when disabled', () => {
-			const intent: QueryIntent = {
-				type: 'select',
-				from: 'categories',
-				include: [
-					{ strategy: 'flat', relation: 'products' },
-					{ strategy: 'flat', relation: 'products' },
-				],
-			};
-
-			const report = plan(intent, q2Schema, { enableCTEs: false });
-
-			expect(report.ctes).toHaveLength(0);
-		});
-
-		it('should create CTE extraction decision', () => {
-			const intent: QueryIntent = {
-				type: 'select',
-				from: 'categories',
-				include: [
-					{ strategy: 'flat', relation: 'products' },
-					{ strategy: 'flat', relation: 'products' },
-				],
-			};
-
-			const report = plan(intent, q2Schema, { enableCTEs: true });
-
-			const cteDecision = report.decisions.find(
-				(d) => d.type === 'cte-extraction',
-			);
-			expect(cteDecision).toBeDefined();
-			expect(cteDecision?.reasoning).toContain('accessed 2 times');
-		});
+				expect(report.ctes).toEqual([]);
+				expect(report.decisions.map(({ type }) => type)).not.toContain(
+					'cte-extraction',
+				);
+			},
+		);
 	});
 
 	// ============================================================================
@@ -641,6 +600,27 @@ describe('Semantic Planner', () => {
 	// ============================================================================
 
 	describe('Q3: Ambiguity detection', () => {
+		it('decides each of two relations to one table, in the order written', () => {
+			const intent: QueryIntent = {
+				type: 'select',
+				from: 'posts',
+				include: [{ relation: 'editor' }, { relation: 'creator' }],
+			};
+			for (const report of [plan(intent, q3Schema), plan(intent, q3Schema)]) {
+				expect(
+					report.decisions
+						.filter(({ type }) => type === 'include-strategy')
+						.map(({ context, choice }) => [context.intentPath, choice]),
+				).toEqual([
+					['include[0]', 'join'],
+					['include[1]', 'join'],
+				]);
+				expect(
+					report.execution?.includes.map(({ relationPath }) => relationPath),
+				).toEqual(['editor', 'creator']);
+			}
+		});
+
 		it('should resolve with via hint', () => {
 			const intent: QueryIntent = {
 				type: 'select',

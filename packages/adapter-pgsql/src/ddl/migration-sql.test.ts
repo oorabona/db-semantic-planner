@@ -534,6 +534,40 @@ describe('generateMigrationSQL', () => {
 				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "pk_users";',
 			);
 		});
+
+		it.each([
+			[
+				'DEFERRABLE',
+				'ALTER TABLE "users" ADD CONSTRAINT "users_id" PRIMARY KEY ("id") DEFERRABLE;',
+			],
+			['DEFERRABLE; DROP TABLE users', undefined],
+		])('reads the option %s of a removed key in DOWN', (options, expected) => {
+			const down = () =>
+				generateDownSQL(
+					makeDiff([
+						{
+							kind: 'drop_primary_key',
+							table: 'users',
+							destructive: true,
+							details: '',
+							meta: {
+								columns: ['id'],
+								name: 'users_id',
+								keyOptions: {
+									table: 'users',
+									name: 'users_id',
+									options,
+									include: [],
+								},
+							},
+						},
+					]),
+					{ includeDestructive: true },
+				);
+			if (expected === undefined)
+				expect(down).toThrow(`Unknown option of a removed key: ${options}`);
+			else expect(down()).toEqual([expected]);
+		});
 	});
 
 	describe('FOREIGN KEY', () => {

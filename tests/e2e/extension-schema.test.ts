@@ -326,7 +326,7 @@ describe('installation schema of an extension (#1681)', () => {
 			undefined,
 			"encode(managed.digest('x', 'sha256'), 'hex')",
 			'ColumnDefaultCanonicalizationError',
-			'Could not canonicalize one column default',
+			'Could not canonicalize the default of column ',
 			'alter_column_default',
 		],
 	])(

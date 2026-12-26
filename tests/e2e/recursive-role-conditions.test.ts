@@ -345,6 +345,11 @@ describe('every level of the hierarchy is tested', () => {
 		] as Any);
 		expect(forms(query)).toEqual(['recursive-per-row']);
 		expect(await ids(query)).toEqual([1, 2]);
+		const like = orm.nql([
+			"employees | where some(allReports, data->>'a' like '2%')",
+		] as Any);
+		expect(forms(like)).toEqual(['recursive-per-row']);
+		expect(await ids(like)).toEqual([1, 2]);
 	});
 
 	it('A4, A5: every() and none() see a row two levels below', async () => {
@@ -377,13 +382,13 @@ describe('every level of the hierarchy is tested', () => {
 				.columns(['id'])
 				.join('reports', { as: 'allReports' })
 				.where(where) as Any;
-		for (const where of [
-			eq('allReports.id', 3),
-			eq((orm.tables.employees as Any).allReports.id, 3),
-		]) {
-			expect(forms(joined(where))).toEqual([]);
-			expect(await ids(joined(where))).toEqual([2]);
-		}
+		const named = joined(eq('allReports.id', 3));
+		expect(forms(named)).toEqual([]);
+		expect(await ids(named)).toEqual([2]);
+		// A typed reference names the role, and the join follows another one.
+		const typed = joined(eq((orm.tables.employees as Any).allReports.id, 3));
+		expect(forms(typed)).toEqual(['recursive-set']);
+		expect(await ids(typed)).toEqual([1, 2]);
 	});
 
 	it('A7: an NQL condition, also when it selects the rows an insert copies', async () => {

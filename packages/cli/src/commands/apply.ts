@@ -979,6 +979,7 @@ function formatApplyOutcomeHuman(result: ApplyHumanResult): string {
 				),
 				...('result' in result &&
 				(result.outcome === 'destructive-authority-refused' ||
+					result.outcome === 'adoption-refused' ||
 					result.outcome === 'partially-applied') &&
 				'detail' in result.result
 					? [`detail: ${escapeDiagnosticText(String(result.result.detail))}`]
@@ -1157,9 +1158,9 @@ function applyPreAppendRefusal(
 	outcome: ApplyOutcome,
 	plan: unknown,
 	result?: ApplyResult,
-	fromStepKey?: string,
+	refused?: LedgerAddress,
 ): PreAppendRefusal | undefined {
-	const address = firstPlanAddress(plan, fromStepKey);
+	const address = refused ?? firstPlanAddress(plan);
 	if (!address) return undefined;
 	if (outcome === 'transactional-only-refusal')
 		return preAppendRefusalFor('ERR-01', { address, state: 'unknown' });
@@ -1557,8 +1558,7 @@ async function runApplyInternal(
 			if (locked.kind === 'busy') result = { outcome: 'run-busy', runId };
 			else {
 				const execution = locked.value;
-				// A removal refused after other steps is the same refusal, and its
-				// address is not the first one of the plan.
+				// A removal refused after other steps is the same refusal.
 				const stoppedByRefusal =
 					execution.outcome === 'partially-applied' &&
 					execution.refusal !== undefined;
@@ -1568,11 +1568,15 @@ async function runApplyInternal(
 						: (execution.outcome as ApplyOutcome),
 					persisted.plan,
 					undefined,
-					stoppedByRefusal
-						? execution.notStartedStepKeys[0]
-						: execution.outcome === 'destructive-authority-refused'
-							? execution.refusedStepKey
-							: undefined,
+					('refusal' in execution ? execution.refusal?.address : undefined) ??
+						firstPlanAddress(
+							persisted.plan,
+							stoppedByRefusal
+								? execution.notStartedStepKeys[0]
+								: execution.outcome === 'destructive-authority-refused'
+									? execution.refusedStepKey
+									: undefined,
+						),
 				);
 				const withheldAuthority =
 					execution.outcome === 'destructive-authority-refused' ||
@@ -1584,21 +1588,24 @@ async function runApplyInternal(
 									? 'destructive ledger lineage authority'
 									: undefined))
 						: undefined;
+				const recordedState =
+					execution.outcome === 'destructive-authority-refused'
+						? execution.refusal?.state
+						: undefined;
 				const preAppendRefusal =
 					defaultRefusal === undefined || withheldAuthority === undefined
 						? defaultRefusal
 						: {
 								...defaultRefusal,
-								...((execution.outcome === 'destructive-authority-refused' ||
-									execution.outcome === 'partially-applied') &&
-								execution.refusal?.address !== undefined
-									? { address: execution.refusal.address }
-									: {}),
 								refusal: {
 									...defaultRefusal.refusal,
 									withheldAuthority,
-									...(withheldAuthority === 'destructive ownership authority'
-										? { state: 'unknown' as const }
+									// Neither refusal rests on a recorded management of the object.
+									...(withheldAuthority === 'destructive ownership authority' ||
+									withheldAuthority === 'destructive declaration authority'
+										? {
+												state: recordedState ?? ('unknown' as const),
+											}
 										: {}),
 								},
 							};

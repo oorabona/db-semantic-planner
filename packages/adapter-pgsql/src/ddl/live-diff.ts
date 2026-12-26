@@ -22,9 +22,12 @@ import {
 	type CheckConstraintCanonicalizationWarning,
 	canonicalizeExpressionSurfaces,
 	type ExpressionCanonicalizationWarning,
+	errorMessage,
 	fallbackToRawExpressionComparison,
 	isExpressionCanonicalizationInfrastructureUnavailableError,
+	namedOnTable,
 	PlannedSchemaStagingError,
+	quotedInText,
 } from '../expression-canonicalizer.js';
 import { groupsAreOff } from '../expression-groups.js';
 import { isEngineCanonicalIndex } from '../expression-provenance.js';
@@ -50,7 +53,10 @@ import {
 	PgPhysicalModelInputError,
 	recordedIndexSpellings,
 } from '../physical-model/index.js';
-import { observedPgConstraints } from '../physical-model/observed-constraints.js';
+import {
+	observedPgConstraints,
+	observedPgKeyOptions,
+} from '../physical-model/observed-constraints.js';
 import { assertModelTarget } from '../schema-binding.js';
 import {
 	declaredSequenceNamesFromInventory,
@@ -694,14 +700,14 @@ export class NonConvergentSchemaDiffError extends Error {
 		public readonly desiredExpressionHash: string,
 		public readonly databaseExpressionHash: string,
 	) {
-		const surfaceKind =
-			surface.kind === 'column_default' ? 'column default' : 'CHECK constraint';
-		const identityField =
-			surface.kind === 'column_default' ? 'column' : 'constraint';
+		const named =
+			surface.kind === 'column_default'
+				? namedOnTable('the default of column', surface.column, surface.table)
+				: namedOnTable('CHECK constraint', surface.constraint, surface.table);
 		super(
-			`Non-convergent ${surfaceKind} diff: the same expression drift was reported after applying the previous diff. ` +
+			`Non-convergent diff for ${named}: the same expression drift was reported after applying the previous diff. ` +
 				`Desired expression SHA-256: ${desiredExpressionHash}. ` +
-				`Database expression SHA-256: ${databaseExpressionHash}. Inspect the table and ${identityField} fields for the identity.`,
+				`Database expression SHA-256: ${databaseExpressionHash}.`,
 		);
 		this.name = 'NonConvergentSchemaDiffError';
 	}
@@ -713,6 +719,15 @@ export interface AddedEnumValue {
 	readonly value: string;
 }
 
+function namedEnumValues(values: readonly AddedEnumValue[]): string {
+	return values
+		.map(
+			({ enumName, value }) =>
+				`${quotedInText(value)} of enum ${quotedInText(enumName)}`,
+		)
+		.join(', ');
+}
+
 export class CheckConstraintNewEnumValueError extends Error {
 	constructor(
 		public readonly table: string,
@@ -720,13 +735,12 @@ export class CheckConstraintNewEnumValueError extends Error {
 		public readonly addedEnumValues: readonly AddedEnumValue[],
 	) {
 		super(
-			'PostgreSQL could not canonicalise one CHECK constraint, ' +
-				`and this migration also adds ${addedEnumValues.length} enum value(s). PostgreSQL ` +
+			`PostgreSQL could not canonicalise ${namedOnTable('CHECK constraint', constraint, table)}, ` +
+				`and this migration also adds enum values: ${namedEnumValues(addedEnumValues)}. PostgreSQL ` +
 				'cannot use an enum value in the transaction that adds it, and dbsp applies ' +
 				'each migration in one transaction, so this schema change cannot be proven ' +
 				'applicable. Apply the enum change on its own first, then apply the ' +
-				'dependent schema change. Inspect addedEnumValues for candidate labels.' +
-				' Inspect the table and constraint fields for the affected CHECK.',
+				'dependent schema change.',
 		);
 		this.name = 'CheckConstraintNewEnumValueError';
 	}
@@ -737,14 +751,26 @@ export class PartialIndexPredicateNewEnumValueError extends Error {
 	constructor(public readonly addedEnumValues: readonly AddedEnumValue[]) {
 		super(
 			'PostgreSQL could not canonicalise at least one partial-index predicate, ' +
-				`and this migration also adds ${addedEnumValues.length} enum value(s). PostgreSQL ` +
+				`and this migration also adds enum values: ${namedEnumValues(addedEnumValues)}. PostgreSQL ` +
 				'cannot use an enum value in the transaction that adds it, and dbsp applies ' +
 				'each migration in one transaction, so this schema change cannot be proven ' +
 				'applicable. Apply the enum change on its own first, then apply the ' +
-				'dependent index migration. Inspect addedEnumValues for candidate labels.',
+				'dependent index migration.',
 		);
 		this.name = 'PartialIndexPredicateNewEnumValueError';
 	}
+}
+
+function namedPredicate(predicate: {
+	readonly side: 'desired' | 'database';
+	readonly table: string;
+	readonly index: string;
+}): string {
+	return namedOnTable(
+		`the ${predicate.side === 'desired' ? 'declared' : 'live'} predicate of index`,
+		predicate.index,
+		predicate.table,
+	);
 }
 
 /** #454: Predicate canonicalization is not implemented for indexes with expression keys. */
@@ -757,7 +783,8 @@ export class ExpressionKeyedIndexPredicateCanonicalizationUnsupportedError exten
 		}[],
 	) {
 		super(
-			'Partial-index predicates on indexes with expression keys cannot be canonicalized. Use a column-keyed partial index instead.',
+			'Partial-index predicates on indexes with expression keys cannot be canonicalized: ' +
+				`${predicates.map(namedPredicate).join(', ')}. Use a column-keyed partial index instead.`,
 		);
 		this.name = 'ExpressionKeyedIndexPredicateCanonicalizationUnsupportedError';
 	}
@@ -784,12 +811,6 @@ export class RawIndexPredicateFallbackError extends Error {
 	}
 }
 
-function errorMessage(error: unknown): string {
-	return escapeDiagnosticText(
-		error instanceof Error ? error.message : String(error),
-	);
-}
-
 export class IndexPredicateCanonicalizationError extends Error {
 	constructor(
 		public readonly rejectedPredicates: readonly {
@@ -804,13 +825,23 @@ export class IndexPredicateCanonicalizationError extends Error {
 		 */
 		public readonly addedEnumValues: readonly AddedEnumValue[] = [],
 	) {
+		// The predicate of a live index is not read once a declared one is refused.
+		const refused = rejectedPredicates.filter(({ side }) => side === 'desired');
 		super(
-			`PostgreSQL rejected ${rejectedPredicates.length} partial-index predicate(s); ` +
+			`PostgreSQL rejected ${refused.length} partial-index predicate(s); ` +
 				'no migration was emitted. If the predicate uses a function from an extension added by this migration, add that extension in a separate migration before the predicate. ' +
-				'Inspect rejectedPredicates for identities and causes.' +
+				`Rejected: ${refused
+					.map(
+						(rejected) =>
+							namedPredicate(rejected) +
+							(rejected.reason === undefined
+								? ''
+								: ` (${errorMessage(rejected.reason)})`),
+					)
+					.join(', ')}.` +
 				(addedEnumValues.length === 0
 					? ''
-					: ' Inspect addedEnumValues for same-migration enum candidate labels.'),
+					: ` This migration also adds enum values: ${namedEnumValues(addedEnumValues)}.`),
 		);
 		this.name = 'IndexPredicateCanonicalizationError';
 	}
@@ -1053,6 +1084,8 @@ async function compareLiveSchema(
 				observedPgConstraints(rawDatabaseModel)?.unique ?? [],
 			desiredUniqueConstraints:
 				observedPgConstraints(desiredModel)?.unique ?? [],
+			liveKeyOptions: observedPgKeyOptions(rawDatabaseModel),
+			desiredKeyOptions: observedPgKeyOptions(desiredModel),
 			...(options?.skipExistingFkIndexCreates === undefined
 				? {}
 				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),
