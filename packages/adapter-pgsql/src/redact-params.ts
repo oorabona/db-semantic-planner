@@ -7,7 +7,8 @@
  * placeholder. Non-string values are passed through unchanged.
  *
  * The rows of an NQL bind are one JSON parameter. It is replaced as a whole
- * when one of its cells matches.
+ * when one of its cells matches. A document or a number is also compared as
+ * `JSON.stringify` writes it, without the spaces that PostgreSQL keeps or adds.
  */
 
 export type RedactionPattern = string | RegExp;
@@ -65,17 +66,33 @@ function boundCells(value: unknown): string[] {
 		return [];
 	}
 	const cells: string[] = [];
+	let width: number | undefined;
 	for (const row of rows as unknown[]) {
 		if (row === null || typeof row !== 'object') return [];
-		for (const [index, [key, cell]] of Object.entries(row).entries()) {
+		const entries = Object.entries(row);
+		width ??= entries.length;
+		if (entries.length !== width) return [];
+		for (const [index, [key, cell]] of entries.entries()) {
 			if (key !== `c${index}`) return [];
-			if (typeof cell === 'string') cells.push(cell);
-			else if (Array.isArray(cell) && typeof cell[0] === 'string')
-				cells.push(Buffer.from(cell[0], 'base64').toString());
-			else if (cell !== null) return [];
+			if (typeof cell === 'string') cells.push(cell, ...compactJson(cell));
+			else if (Array.isArray(cell) && cell.length === 3) {
+				// An array travels as its text, its binary form and the encoding.
+				cells.push(JSON.stringify(cell));
+				if (typeof cell[0] === 'string')
+					cells.push(Buffer.from(cell[0], 'base64').toString());
+			} else if (cell !== null) return [];
 		}
 	}
 	return cells;
+}
+
+function compactJson(text: string): string[] {
+	if (!/^\s*[[{"\d-]/.test(text)) return [];
+	try {
+		return [JSON.stringify(JSON.parse(text))];
+	} catch {
+		return [];
+	}
 }
 
 function matchesAnyPattern(

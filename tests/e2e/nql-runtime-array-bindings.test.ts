@@ -645,6 +645,7 @@ insert into copied from saved | select id`.all(),
 				const receipts: unknown[] = [];
 				const mutationIntents: unknown[] = [];
 				const mutationCounts: unknown[] = [];
+				const consumed: unknown[] = [];
 				const hooks = createHookManager()
 					.observeAfterQuery((context, rows) => {
 						if (context.table === 'source')
@@ -662,6 +663,8 @@ insert into copied from saved | select id`.all(),
 						}
 					})
 					.afterMutation((context, rows) => {
+						if (context.table === 'copied')
+							consumed.push([context.sql, context.parameters]);
 						if (context.table === 'source') {
 							receipts.push(['after', context.sql, context.parameters, rows]);
 							mutationIntents.push(context.intent);
@@ -714,6 +717,21 @@ insert into copied from saved | select id`;
 					expect(receipts).toStrictEqual([
 						['observe', submitted[0], parameters, expected],
 						['after', submitted[0], parameters, expected],
+					]);
+					const copies = (sent.mock.calls as readonly unknown[][])
+						.map(([query]) => query as { text: string; values: unknown[] })
+						.filter(
+							(query) =>
+								submittedSql(query)?.includes(`INSERT INTO ${scope}.copied`) ===
+								true,
+						);
+					expect(consumed).toStrictEqual(
+						copies.map(({ text, values }) => [text, values]),
+					);
+					expect(copies).toHaveLength(1);
+					expect(copies[0]?.values).toHaveLength(1);
+					expect(boundRows(copies[0]?.values[0])).toMatchObject([
+						{ c0: '1', c1: producer === 'snapshot' ? 'old' : 'touched' },
 					]);
 					expect(completed.filter((tag) => tag === 'SELECT 1')).toStrictEqual([
 						'SELECT 1',
@@ -2050,6 +2068,9 @@ saved | select id`.all();
 						'WITH saved(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer)) SELECT saved.id FROM saved',
 					],
 				);
+				expect(
+					bind.mock.calls.map(([message]) => message?.values),
+				).toStrictEqual([['touched', 1], ['[{"c0":"1"}]']]);
 				expect(parser).not.toHaveBeenCalled();
 				expect(
 					submitted.mock.calls.some(
@@ -2660,6 +2681,11 @@ insert into copied from saved | select id`.all();
 			const twoRows = configFor();
 			expect(twoRows.values).toHaveLength(1);
 			expect(await arrayDecoders(twoRows)).toBe(1);
+			await pool.query(`TRUNCATE ${scope}.copied`);
+			sent.mockClear();
+			// 32 000 values, then more.
+			await copy(16000);
+			expect(await arrayDecoders(configFor())).toBe(1);
 			await pool.query(`TRUNCATE ${scope}.copied`);
 			sent.mockClear();
 			await copy(20000);

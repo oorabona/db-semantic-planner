@@ -1195,6 +1195,29 @@ describe('rows of a bind in a later statement (#2181, #2183)', () => {
 		},
 	);
 
+	it('names the bind whose rows are longer than one JavaScript string', async () => {
+		const { stringify } = JSON;
+		const spy = vi
+			.spyOn(JSON, 'stringify')
+			.mockImplementation((value: unknown, ...rest: unknown[]) => {
+				if (Array.isArray(value) && Object.hasOwn(Object(value[0]), 'c0'))
+					throw new RangeError('Invalid string length');
+				return Reflect.apply(stringify, JSON, [value, ...rest]);
+			});
+		try {
+			await expect(
+				run(boundOrm(), `${produce('write', 'id, note')}w | select id`),
+			).rejects.toMatchObject({
+				name: 'InvalidOperationError',
+				message:
+					'Invalid NQL binding w: its rows are longer than one JavaScript string, about 512 MB. Bind fewer columns or rows, or copy rows with one insert ... from statement',
+			});
+		} finally {
+			spy.mockRestore();
+		}
+		expect(await labels()).toStrictEqual([{ id: 1, label: 'old' }]);
+	});
+
 	it.each(
 		SOURCES.flatMap((source) =>
 			(['on', 'off'] as const).map((nulls) => ({ source, nulls })),
@@ -1203,20 +1226,25 @@ describe('rows of a bind in a later statement (#2181, #2183)', () => {
 		'stores every value of a $source as PostgreSQL returned it, array_nulls $nulls',
 		async ({ source, nulls }) => {
 			await pool.query(`SET array_nulls = ${nulls}`);
+			// With row 1, one column holds NULL, an empty text and the text NULL.
+			await pool.query(
+				`INSERT INTO ${SCOPE}.events(id, word) VALUES (2, NULL), (3, '')`,
+			);
 			// A NULL in an array becomes a text when the server reads it back in
 			// this mode, so these columns are refused or have another test.
 			const names =
 				nulls === 'on'
 					? NAMES
 					: NAMES.filter((name) => name !== 'tags' && name !== 'tags_domain');
-			expect(
-				await run(
-					boundOrm(),
-					`${produce(source, `id, ${names.join(', ')}`)}insert into old_events from w | select id`,
-				),
-			).toStrictEqual([{ id: 1 }]);
+			await run(
+				boundOrm(),
+				`${produce(source, `id, ${names.join(', ')}`)}insert into old_events from w | select id`,
+			);
+			const none = Object.fromEntries(names.map((name) => [name, null]));
 			const expected = [
 				{ id: 1, ...Object.fromEntries(names.map((n) => [n, stored[n]])) },
+				{ id: 2, ...none },
+				{ id: 3, ...none, word: '' },
 			];
 			expect(await texts('events', names)).toStrictEqual(expected);
 			expect(await texts('old_events', names)).toStrictEqual(expected);
@@ -1243,12 +1271,12 @@ describe('rows of a bind in a later statement (#2181, #2183)', () => {
 		const seen: unknown[] = [];
 		const orm = boundOrm(
 			createHookManager()
-				.afterMutation((_, rows) => {
-					seen.push(rows);
+				.afterMutation((context, rows) => {
+					seen.push(['write', context.table, rows]);
 					return rows;
 				})
-				.afterQuery((_, rows) => {
-					seen.push(rows);
+				.afterQuery((context, rows) => {
+					seen.push(['read', context.table, rows]);
 					return rows;
 				}),
 		);
@@ -1267,18 +1295,31 @@ describe('rows of a bind in a later statement (#2181, #2183)', () => {
 					`${produce(source, 'id, at, doc')}w | select id, at, doc`,
 				),
 			).toStrictEqual(decoded);
-			expect(seen[0]).toStrictEqual(decoded);
-			expect(seen.at(-1)).toStrictEqual(decoded);
+			expect(seen).toStrictEqual(
+				source === 'write'
+					? [
+							['write', 'events', decoded],
+							['read', 'w', decoded],
+						]
+					: [
+							['read', 'events', decoded],
+							['write', 'events', [{ id: 1 }]],
+							['read', 'w', decoded],
+						],
+			);
 		}
 	});
 
 	it.each(SOURCES)(
 		'stores the bytes that PostgreSQL returned when a hook changes the rows of a %s',
 		async (source) => {
+			const changes: unknown[] = [];
 			const change = (rows: unknown) => {
 				for (const row of rows as { bytes?: Buffer; note?: string }[]) {
-					row.bytes?.fill(0);
-					if (row.note !== undefined) row.note = 'changed';
+					if (row.bytes === undefined) continue;
+					const before = row.bytes.toString('hex');
+					changes.push([before, row.bytes.fill(0).toString('hex')]);
+					row.note = 'changed';
 				}
 			};
 			const orm = boundOrm(
@@ -1296,6 +1337,7 @@ describe('rows of a bind in a later statement (#2181, #2183)', () => {
 				orm,
 				`${produce(source, 'id, bytes, note')}insert into old_events from w | select id`,
 			);
+			expect(changes).toStrictEqual([['00ff5c27', '00000000']]);
 			expect(await texts('old_events', ['bytes', 'note'])).toStrictEqual([
 				{ id: 1, bytes: stored.bytes, note: stored.note },
 			]);
@@ -1472,12 +1514,37 @@ insert into old_events from w | select id`,
 				`update numbers set id = id where id >= ${first} | select id, label | bind w
 w | where id = 2 | select id`,
 			);
-		expect(await program(1)).toStrictEqual([{ id: 2 }]);
-		expect(await program(2)).toStrictEqual([{ id: 2 }]);
-		expect(received).toStrictEqual([
-			['[{"c0":"1","c1":"Bearer abc"},{"c0":"2","c1":"two"}]', 2],
-			['[{"c0":"2","c1":"two"}]', 2],
+		const query = vi.spyOn(pg.Client.prototype, 'query');
+		let sent: unknown[];
+		try {
+			expect(await program(1)).toStrictEqual([{ id: 2 }]);
+			expect(await program(2)).toStrictEqual([{ id: 2 }]);
+			sent = (query.mock.calls as readonly unknown[][]).flatMap(
+				([statement, values]) => {
+					const config =
+						typeof statement === 'string'
+							? { text: statement, values }
+							: (statement as { text: string; values?: unknown });
+					return config.text.startsWith('WITH w(')
+						? [config.values ?? values]
+						: [];
+				},
+			);
+		} finally {
+			query.mockRestore();
+		}
+		expect(sent).toStrictEqual(received);
+		const [[both, first], second] = received as [[string, number], unknown];
+		expect(first).toBe(2);
+		expect(
+			(JSON.parse(both) as { c0: string }[]).sort((a, b) =>
+				a.c0.localeCompare(b.c0),
+			),
+		).toStrictEqual([
+			{ c0: '1', c1: 'Bearer abc' },
+			{ c0: '2', c1: 'two' },
 		]);
+		expect(second).toStrictEqual(['[{"c0":"2","c1":"two"}]', 2]);
 		expect(logged).toStrictEqual([
 			['[REDACTED]', 2],
 			['[{"c0":"2","c1":"two"}]', 2],
