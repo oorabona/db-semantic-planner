@@ -1,5 +1,30 @@
 # Changelog
 
+## [14.1.1](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v14.1.0...adapter-pgsql-v14.1.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,cli:** Name the object that dbsp apply refuses ([#2211](https://github.com/oorabona/db-semantic-planner/issues/2211)) ([43fe9cc](https://github.com/oorabona/db-semantic-planner/commit/43fe9cc5d0de5e847919d4360eb70a7817687f33)), closes [#1782](https://github.com/oorabona/db-semantic-planner/issues/1782)
+* **adapter-pgsql:** Compare a respelled index through PostgreSQL ([#2193](https://github.com/oorabona/db-semantic-planner/issues/2193)) ([b9b47d2](https://github.com/oorabona/db-semantic-planner/commit/b9b47d25e8f6d3b7680560170cda6900853cf3c4)), closes [#1276](https://github.com/oorabona/db-semantic-planner/issues/1276)
+* **adapter-pgsql:** Create a smallserial column again from an export ([#2203](https://github.com/oorabona/db-semantic-planner/issues/2203)) ([491f0c7](https://github.com/oorabona/db-semantic-planner/commit/491f0c75ac62b8e2ccdce337daf7e53e525d7f2a)), closes [#2087](https://github.com/oorabona/db-semantic-planner/issues/2087)
+* **adapter-pgsql:** Refuse a relation of a grouped binding that its key cannot reach ([#2214](https://github.com/oorabona/db-semantic-planner/issues/2214)) ([30003ce](https://github.com/oorabona/db-semantic-planner/commit/30003ceccb80b1cada2f124423f684578ccb67e2)), closes [#2178](https://github.com/oorabona/db-semantic-planner/issues/2178)
+* **cli:** Hold the connection of a transaction opened by a raw BEGIN ([#2185](https://github.com/oorabona/db-semantic-planner/issues/2185)) ([40e0a62](https://github.com/oorabona/db-semantic-planner/commit/40e0a620ad485e52b00d64e6337d096dc71e55e1)), closes [#2184](https://github.com/oorabona/db-semantic-planner/issues/2184) [#2188](https://github.com/oorabona/db-semantic-planner/issues/2188)
+* **cli:** Run the statements of a program that writes one after the other ([#2218](https://github.com/oorabona/db-semantic-planner/issues/2218)) ([110dff7](https://github.com/oorabona/db-semantic-planner/commit/110dff72a0d209f1b961dd00e775af82caa0a14b))
+* **core,adapter-pgsql,cli:** Correct what a schema comparison answers ([#2195](https://github.com/oorabona/db-semantic-planner/issues/2195)) ([916e9f0](https://github.com/oorabona/db-semantic-planner/commit/916e9f0cd74f64e32b0b38bdea6df61220b1e3a8)), closes [#2165](https://github.com/oorabona/db-semantic-planner/issues/2165) [#2171](https://github.com/oorabona/db-semantic-planner/issues/2171) [#1970](https://github.com/oorabona/db-semantic-planner/issues/1970) [#2150](https://github.com/oorabona/db-semantic-planner/issues/2150) [#2092](https://github.com/oorabona/db-semantic-planner/issues/2092) [#2076](https://github.com/oorabona/db-semantic-planner/issues/2076) [#2017](https://github.com/oorabona/db-semantic-planner/issues/2017)
+* **core,adapter-pgsql:** Order an include by a UNIQUE constraint of several columns ([#2196](https://github.com/oorabona/db-semantic-planner/issues/2196)) ([5e4705d](https://github.com/oorabona/db-semantic-planner/commit/5e4705d2d870ecd0e14a1f70071d73f63fd592bc)), closes [#2172](https://github.com/oorabona/db-semantic-planner/issues/2172)
+* **core:** Read the relation a typed reference names in conditions ([#2198](https://github.com/oorabona/db-semantic-planner/issues/2198)) ([24ca5e8](https://github.com/oorabona/db-semantic-planner/commit/24ca5e827942b2c8418626dbcf67c771bbfae7b1))
+* **nql:** Compile or refuse by name the expressions and columns NQL misread ([#2210](https://github.com/oorabona/db-semantic-planner/issues/2210)) ([22e3f31](https://github.com/oorabona/db-semantic-planner/commit/22e3f31891bc17fc313fa25db4c95cc50c028117)), closes [#2009](https://github.com/oorabona/db-semantic-planner/issues/2009) [#1109](https://github.com/oorabona/db-semantic-planner/issues/1109) [#2045](https://github.com/oorabona/db-semantic-planner/issues/2045) [#1858](https://github.com/oorabona/db-semantic-planner/issues/1858) [#2000](https://github.com/oorabona/db-semantic-planner/issues/2000) [#1876](https://github.com/oorabona/db-semantic-planner/issues/1876) [#1845](https://github.com/oorabona/db-semantic-planner/issues/1845)
+* **types,adapter-pgsql:** Keep the exact rows of a bind between statements ([#2213](https://github.com/oorabona/db-semantic-planner/issues/2213)) ([8f505cc](https://github.com/oorabona/db-semantic-planner/commit/8f505ccc6b0e2855fc6b8adc852b5e002aeeafb8)), closes [#2181](https://github.com/oorabona/db-semantic-planner/issues/2181) [#2183](https://github.com/oorabona/db-semantic-planner/issues/2183) [#1645](https://github.com/oorabona/db-semantic-planner/issues/1645)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 12.1.1
+    * @dbsp/types bumped to 11.1.1
+
 ## [14.1.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v14.0.0...adapter-pgsql-v14.1.0) (2026-12-25)
 
 
