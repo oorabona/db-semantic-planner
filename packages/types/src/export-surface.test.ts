@@ -146,6 +146,7 @@ const internalRuntimeBrands = [
 	'NQL_BINDING_ROW_TEXT',
 	'NQL_BINDING_SUBMITTED_SQL',
 	'NQL_EXPRESSION_IDENTITY',
+	'NQL_PROGRAM_STATEMENTS',
 	'OUTER_REF_BRAND',
 	'PARAM_EXPRESSION_IDENTITY',
 	'PARAM_INTENT_IDENTITY',
@@ -177,6 +178,7 @@ const internalNames = [
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	'NqlProgramStatements',
 	'PredicateScope',
 	// What core asks the adapter to translate an introspected model (#1904).
 	'IntrospectedCheckConstraint',

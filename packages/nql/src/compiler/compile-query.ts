@@ -1462,7 +1462,6 @@ function getExplicitColumnCount(
 	switch (q.select.type) {
 		case 'all':
 			return undefined;
-		/* v8 ignore next — NQL compiler never produces 'fields' in set operations (always expressions or all) -- @preserve */
 		case 'fields':
 			return q.select.fields.length;
 		/* v8 ignore next — NQL compiler never produces 'aggregate' SelectIntent directly -- @preserve */
@@ -2049,7 +2048,16 @@ function compileSetOperation(
 				`Set operation references unbound name '${setClause.boundName}'. Use | bind ${setClause.boundName} in a preceding statement.`,
 			);
 		}
-		right = bound;
+		const columns = ctx.bindingOutputColumns.get(setClause.boundName);
+		right = ctx.keptBinding(setClause.boundName)
+			? {
+					type: 'select',
+					from: setClause.boundName,
+					select: columns
+						? { type: 'fields', fields: [...columns] }
+						: { type: 'all' },
+				}
+			: bound;
 	} /* v8 ignore start — defensive: parser guarantees right or boundName -- @preserve */ else {
 		throw new Error('Set operation missing right operand');
 	}

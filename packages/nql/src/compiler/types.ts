@@ -155,6 +155,8 @@ export interface CompilerContext {
 	/** The queries a condition can read by name: bound by `bind` or by `with`. */
 	namedQueries: ReadonlyMap<string, QueryIntent>;
 	readonly bindingOutputColumns: Map<string, readonly string[] | undefined>;
+	/** Whether the rows of a bind are kept: a write, or a read before one. */
+	keptBinding: (name: string) => boolean;
 	readonly bindingRelationFilters: Map<
 		string,
 		NqlBindingRelationFilterMetadata
