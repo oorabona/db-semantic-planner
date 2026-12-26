@@ -1555,9 +1555,13 @@ written | select id`,
 			'[{"c0":"a"},{"c0":"b"}]',
 		]);
 		expect(compileRows([{ note: 'a' }, { note: 'b' }])).toEqual(['a', 'b']);
-		expect(() => compileRows([returned('a'), { note: 'b' }])).toThrow(
-			'Invalid NQL binding ins: the text that PostgreSQL returned is missing',
-		);
+		for (const rows of [
+			[returned('a'), { note: 'b' }],
+			[{ note: 'a' }, returned('b')],
+		])
+			expect(() => compileRows(rows)).toThrow(
+				'Invalid NQL binding ins: the text that PostgreSQL returned is missing',
+			);
 	});
 
 	describe('returned JSON of a runtime binding (#1181)', () => {

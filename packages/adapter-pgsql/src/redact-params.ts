@@ -97,7 +97,7 @@ function isArrayCell(cell: unknown): cell is [string | null, string, string] {
 }
 
 function compactJson(text: string): string[] {
-	if (!/^\s*(?:[[{"\d-]|(?:true|false)\s*$)/.test(text)) return [];
+	if (!/^\s*(?:[[{"\d-]|(?:true|false|null)\s*$)/.test(text)) return [];
 	try {
 		return [JSON.stringify(JSON.parse(text))];
 	} catch {

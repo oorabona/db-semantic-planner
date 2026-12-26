@@ -1210,7 +1210,7 @@ describe('rows of a bind in a later statement (#2181, #2183)', () => {
 			).rejects.toMatchObject({
 				name: 'InvalidOperationError',
 				message:
-					'Invalid NQL binding w: its rows are longer than one JavaScript string, about 536 million characters. Bind fewer columns or rows, or copy rows with one insert ... from statement',
+					'Invalid NQL binding w: its rows are longer than one JavaScript string, about 536 million UTF-16 code units. Bind fewer columns or rows, or copy rows with one insert ... from statement',
 			});
 		} finally {
 			spy.mockRestore();

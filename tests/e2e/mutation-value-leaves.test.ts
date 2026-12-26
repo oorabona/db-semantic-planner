@@ -8752,10 +8752,11 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 							: [],
 					),
 				);
+			const ONE_ROW = String.raw`{"c0":" { \"escape\": \"\\u0000\" } "}`;
 			expect(boundRows('doc')).toStrictEqual([
 				[
 					'WITH written(doc) AS (SELECT NULL::jsonb AS doc WHERE false UNION ALL SELECT CAST(nql_binding_input.c0 AS jsonb) AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 pg_catalog.text)) SELECT written.doc FROM written',
-					[JSON.stringify(ids.map(() => ({ c0: escaped })))],
+					[`[${ids.map(() => ONE_ROW).join()}]`],
 				],
 			]);
 			expect((await client.query(`SELECT 1 FROM ${scope}.docs`)).rowCount).toBe(
@@ -8769,24 +8770,17 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					expect.arrayContaining(ids.map((id) => ({ id }))),
 				);
 			}
-			const materializedIds = [...observers.values()].flatMap((query) =>
-				query.mock.calls
-					.map(([body]) => submittedSql(body))
-					.filter(
-						(sql): sql is string =>
-							sql?.startsWith('WITH written(id)') === true,
-					),
-			);
+			const materializedIds = boundRows('id');
 			expect(materializedIds).toHaveLength(2);
-			for (const [, values] of boundRows('id')) {
+			for (const [sql, values] of materializedIds) {
+				expect(sql).toBe(
+					'WITH written(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 integer)) SELECT written.id FROM written',
+				);
 				expect(values).toHaveLength(1);
 				const rows: { c0: string }[] = JSON.parse(values[0] as string);
-				expect(rows.map(({ c0 }) => c0).sort()).toStrictEqual(
-					ids.map(String).sort(),
+				expect(rows.sort((a, b) => Number(a.c0) - Number(b.c0))).toStrictEqual(
+					[...ids].sort((a, b) => a - b).map((id) => ({ c0: `${id}` })),
 				);
-			}
-			for (const sql of materializedIds) {
-				expect(sql).toMatch(/nql_binding_input\(c0 (?:int4|integer)\)/);
 			}
 			const taggedWrites = [...observers.values()].flatMap((query) =>
 				statementCalls(query.mock.calls)

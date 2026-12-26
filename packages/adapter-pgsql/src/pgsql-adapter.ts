@@ -3824,7 +3824,7 @@ function boundRowsText(name: string, rows: readonly object[]): string {
 		if (!(error instanceof RangeError)) throw error;
 		throw new InvalidOperationError(
 			`NQL binding ${name}`,
-			'its rows are longer than one JavaScript string, about 536 million characters. Bind fewer columns or rows, or copy rows with one insert ... from statement',
+			'its rows are longer than one JavaScript string, about 536 million UTF-16 code units. Bind fewer columns or rows, or copy rows with one insert ... from statement',
 		);
 	}
 }

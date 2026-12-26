@@ -161,7 +161,13 @@ describe('redactParams', () => {
 		['an array cell', '[{"c0":["e0JlYXJlciBhYmN9","AAAA","UTF8"]}]'],
 		['a document', '[{"c0":"{\\"token\\": \\"abc\\"}"}]'],
 		['a number with spaces', '[{"c0":" 4111111111111111 "}]'],
-		['a boolean with spaces', '[{"c0":" true "}]'],
+		['true with spaces', '[{"c0":" true "}]'],
+		['false with spaces', '[{"c0":" false "}]'],
+		['a JSON null with spaces', '[{"c0":" null "}]'],
+		[
+			'a text cell beside an array that is NULL',
+			'[{"c0":[null,"AAAA","UTF8"],"c1":"Bearer abc"}]',
+		],
 		['a number with a decimal point', '[{"c0":"1234567890123.0"}]'],
 		[
 			'the text and the binary form of an array',
@@ -179,7 +185,7 @@ describe('redactParams', () => {
 			/^\{"token":"abc"\}$/,
 			/^\["e30=",/,
 			/"name":"Ada"\}\]$/,
-			/^true$/,
+			/^(?:true|false|null)$/,
 		];
 		expect(redactParams(sent, { patterns })).toEqual(['[REDACTED]', 'kept', 3]);
 		expect(sent).toEqual([rows, 'kept', 3]);
@@ -193,6 +199,14 @@ describe('redactParams', () => {
 		// The base64 text is Bearer abc.
 		['a list in a cell', '[{"c0":["QmVhcmVyIGFiYw=="]}]'],
 		['a list of other values', '[{"c0":"Bearer abc","c1":[null,42,false]}]'],
+		[
+			'a list that starts with a number',
+			'[{"c0":"Bearer abc","c1":[42,"AAAA","UTF8"]}]',
+		],
+		[
+			'a list with a number as its binary form',
+			'[{"c0":"Bearer abc","c1":["e30=",42,"UTF8"]}]',
+		],
 		[
 			'a list without its encoding',
 			'[{"c0":"Bearer abc","c1":["e30=","AAAA",null]}]',

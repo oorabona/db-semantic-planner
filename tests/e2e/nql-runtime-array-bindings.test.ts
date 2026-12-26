@@ -1274,8 +1274,13 @@ saved | select id`.all(),
 				source: { id, tags, side },
 				copied: { id, tags },
 			});
+			const writes: unknown[] = [];
+			const hooks = createHookManager().observeAfterMutation(({ sql }) => {
+				writes.push(sql);
+			});
 			const db = createOrm({
 				schema: model,
+				hooks,
 				adapter: createPgAdapter(pool, {
 					model: model.model,
 					schemaName: scope,
@@ -1304,6 +1309,9 @@ insert into copied from saved | select id`.all();
 						),
 						expect.stringContaining(`INSERT INTO ${scope}.copied`),
 					],
+				);
+				expect(writes).toStrictEqual(
+					[2, 3].map((index) => parse.mock.calls[index]?.[0].text),
 				);
 				expect(
 					(await pool.query(`SELECT side::text FROM ${scope}.source`)).rows,
