@@ -129,6 +129,24 @@ export type NqlBindingProducer = {
 	readonly schema: NqlBindingOutputSchema;
 };
 
+/**
+ * On a compiled statement: who receives its answer as PostgreSQL sent it. The
+ * adapter then makes no value of it, and returns no row.
+ */
+export const SERVER_TEXT_ANSWER = Symbol.for(
+	'dbsp:brand:server-text-answer:v1',
+);
+export type ServerTextAnswer = {
+	readonly fields: readonly {
+		readonly name: string;
+		readonly dataTypeID: number;
+	}[];
+	/** The text of each cell, by position. The receiver may change them. */
+	readonly rows: (string | null)[][];
+	readonly rowCount: number;
+};
+export type ServerTextReceiver = (answer: ServerTextAnswer) => void;
+
 export { convertDeclaredNumericReadValue } from './decimal-js-read.js';
 
 import type { NqlBindingRelationType } from './model-ir.js';

@@ -15,8 +15,13 @@ import {
 	plan,
 	type QueryIntent,
 } from '@dbsp/core';
-import { compileNqlRead, createBindingFinalPlan } from '@dbsp/core/internal';
+import {
+	compileNqlRead,
+	createBindingFinalPlan,
+	createNqlProgram,
+} from '@dbsp/core/internal';
 import { type CompileResult, compile as compileNql } from '@dbsp/nql';
+import type { DumpSequenceStep } from '@dbsp/types';
 
 /**
  * Extract IntentSummary from NQL compilation result
@@ -153,8 +158,10 @@ export interface NqlCompileOnlyResult {
 		| 'delete'
 		| 'upsert'
 		| 'setOperation';
-	/** The composed statement writes even when its final intent reads rows. */
+	/** The program writes, and has several statements. */
 	hasWrites?: true;
+	/** Its statements, in order: `sql` and `params` are those of the last one. */
+	sequence?: readonly DumpSequenceStep[];
 	/** Intent summary for assertions */
 	intent: IntentSummary;
 	/** Full plan report (only for queries — mutations don't have one) */
@@ -171,6 +178,26 @@ export interface NqlCompileOptions {
 	schemaName?: string;
 	/** DB column casing — describes what casing the database uses (default: 'preserve') */
 	dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
+}
+
+const MUTATION_TYPES = {
+	insert: 'insert',
+	insert_from: 'insert',
+	insert_select: 'insert',
+	update: 'update',
+	batchUpdate: 'update',
+	delete: 'delete',
+	upsert: 'upsert',
+	upsert_from: 'upsert',
+	upsert_select: 'upsert',
+} as const satisfies Record<MutationIntent['type'], IntentSummary['type']>;
+
+/** A write that copies a table or a bind runs here only as a step of a program. */
+function refuseWriteFrom(mutation: MutationIntent | undefined): void {
+	if (mutation?.type === 'insert_from')
+		throw new NqlCompileError('Use orm.nql to execute INSERT FROM.');
+	if (mutation?.type === 'upsert_from')
+		throw new NqlCompileError('Use orm.nql to execute UPSERT FROM.');
 }
 
 /**
@@ -217,25 +244,22 @@ export async function compileNqlToSql(
 	// 1. Parse and compile NQL to IntentAST
 	const compiled = compileNqlToIntent(nql, model);
 
-	if (compiled.mutation && compiled.bindings?.size) {
-		throw new NqlCompileError(
-			'Use orm.nql to execute a final mutation preceded by bindings.',
-		);
-	}
+	const hasBindings = (compiled.bindings?.size ?? 0) > 0;
+	const writes =
+		compiled.mutation !== undefined ||
+		(compiled.mutationBindings?.size ?? 0) > 0;
 
 	// 2. Compile IntentAST to SQL using adapter
-	if (
-		compiled.cteQuery ||
-		((compiled.bindings?.size ?? 0) > 0 && !compiled.mutation)
-	) {
-		const executableSequence =
-			(compiled.mutationBindings?.size ?? 0) > 0 ||
-			(compiled.nqlProgramSequence?.some(
-				(step) => step.kind === 'query' && step.snapshot === true,
-			) ??
-				false);
+	if (compiled.cteQuery || hasBindings) {
+		// A program that writes is shown and run by the path of orm.nql.
+		const program =
+			writes && hasBindings
+				? createNqlProgram(nql, model, adapter, options?.schemaName).dump()
+				: undefined;
+		if (program !== undefined && program.sequence === undefined)
+			refuseWriteFrom(compiled.mutation);
 		const read =
-			compiled.query && !executableSequence
+			compiled.query && program === undefined
 				? compileNqlRead(
 						{ ...compiled, query: compiled.query },
 						model,
@@ -243,12 +267,15 @@ export async function compileNqlToSql(
 						options,
 					)
 				: undefined;
-		const result =
-			read?.compiled ?? adapter.compile(compiled, { ...options, model });
-		const hasWrites =
-			compiled.mutation !== undefined ||
-			(compiled.mutationBindings?.size ?? 0) > 0;
-		const intentType = compiled.setOperation ? 'setOperation' : 'query';
+		const single =
+			program === undefined
+				? (read?.compiled ?? adapter.compile(compiled, { ...options, model }))
+				: undefined;
+		const intentType = compiled.mutation
+			? MUTATION_TYPES[compiled.mutation.type]
+			: compiled.setOperation
+				? 'setOperation'
+				: 'query';
 		const summary = extractIntentSummary(
 			compiled.cteQuery
 				? { ...compiled, query: compiled.cteQuery.query }
@@ -259,11 +286,14 @@ export async function compileNqlToSql(
 			...(compiled.bindings?.keys() ?? []),
 		];
 		return {
-			sql: result.sql,
-			params: result.parameters,
+			sql: program?.sql ?? single?.sql ?? '',
+			params: program?.params ?? single?.parameters ?? [],
 			intentType,
-			...(hasWrites && { hasWrites }),
-			includePayloads: result.hydrationPlan?.includePayloads,
+			...(program?.sequence !== undefined && {
+				hasWrites: true as const,
+				sequence: program.sequence,
+			}),
+			includePayloads: single?.hydrationPlan?.includePayloads,
 			intent: summary,
 			...(read
 				? { planReport: read.planReport }
@@ -349,11 +379,8 @@ export async function compileNqlToSql(
 					intent: extractIntentSummary(compiled, 'upsert'),
 				};
 			}
-			case 'insert_from':
-				throw new NqlCompileError('Use orm.nql to execute INSERT FROM.');
-			case 'upsert_from':
-				throw new NqlCompileError('Use orm.nql to execute UPSERT FROM.');
 			default:
+				refuseWriteFrom(mutation);
 				throw new NqlCompileError(
 					`Unknown mutation type: ${JSON.stringify(mutation)}`,
 				);

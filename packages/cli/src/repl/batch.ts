@@ -17,6 +17,8 @@ import { type BatchStatement, readStatements } from './batch-internals.js';
 import type { EngineEvent } from './engine/engine-types.js';
 import { ReplEngine } from './engine/repl-engine.js';
 import { formatOutput } from './output-formatter.js';
+import { describeStep, SEQUENCE_NOTE } from './program-statements.js';
+import type { QueryResult } from './types.js';
 
 export interface BatchModeOptions {
 	queries: string[];
@@ -49,9 +51,11 @@ export interface BatchResult {
 	output?: string;
 	sql?: string;
 	params?: readonly unknown[];
+	/** Every statement of a program that writes: `sql` is the last one. */
+	sequence?: QueryResult['sequence'];
 	error?: string;
 	type: 'command' | 'query' | 'mutation';
-	/** Execution of the composed NQL statement is awaiting a trailing bang. */
+	/** Execution of the NQL program is awaiting a trailing bang. */
 	requiresConfirmation?: true;
 	/** Row count from DB execution (for db.* assertions) */
 	rowCount?: number;
@@ -120,7 +124,7 @@ export function mapEventsToBatchResult(
 			};
 		}
 
-		// A composed statement can write while its final intent reads rows.
+		// A program can write while its last statement reads rows.
 		const resultType: 'query' | 'mutation' =
 			qr.hasWrites ||
 			(qr.intent &&
@@ -131,12 +135,27 @@ export function mapEventsToBatchResult(
 
 		// Build output text (compile-only display)
 		const opLabel = qr.plan?.strategy ?? 'QUERY';
-		const outputLines = [`[${opLabel}]`, '', 'SQL:', qr.sql];
-		if (qr.params.length > 0) {
-			outputLines.push(
-				'',
-				`Parameters: [${qr.params.map((p) => JSON.stringify(p)).join(', ')}]`,
-			);
+		const outputLines = [`[${opLabel}]`, '', 'SQL:'];
+		const showStatement = ({
+			sql,
+			params,
+		}: Pick<QueryResult, 'sql' | 'params'>) => {
+			outputLines.push(sql);
+			if (params.length > 0)
+				outputLines.push(
+					'',
+					`Parameters: [${params.map((p) => JSON.stringify(p)).join(', ')}]`,
+				);
+		};
+		const { sequence } = qr;
+		if (sequence === undefined) showStatement(qr);
+		else {
+			for (const [index, step] of sequence.entries()) {
+				outputLines.push(`${describeStep(sequence, index)}:`);
+				showStatement(step);
+				outputLines.push('');
+			}
+			outputLines.push(SEQUENCE_NOTE);
 		}
 
 		const base: BatchResult = {
@@ -146,6 +165,7 @@ export function mapEventsToBatchResult(
 			output: outputLines.join('\n'),
 			sql: qr.sql,
 			params: qr.params,
+			...(sequence && { sequence }),
 			type: resultType,
 			...(qr.requiresConfirmation && {
 				requiresConfirmation: qr.requiresConfirmation,

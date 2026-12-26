@@ -14,6 +14,7 @@ published together: `@dbsp/types` 11.0.0, `@dbsp/nql` 6.0.0, `@dbsp/core` 12.0.0
 3. [What stops with an error or no longer compiles](#what-stops-with-an-error-or-no-longer-compiles): the compiler, a
    test or the first run tells you.
 4. [The order to follow](#the-order-to-follow).
+5. [What later releases changed](#what-later-releases-changed), if you install a newer version than those above.
 
 Each change below names the pull request that made it; its description has the full detail.
 
@@ -1610,8 +1611,6 @@ try {
 | Pools with `binary: true` ([#1865](https://github.com/oorabona/db-semantic-planner/pull/1865)) | binary results | text results for compiled queries and `orm.sql()` | `binary: true` |
 | The bare name of a relation that several includes join, in `orderBy()`, `groupBy()` and `distinctOn()` ([#1895](https://github.com/oorabona/db-semantic-planner/pull/1895)) | `orderBy('author.name')` read the first include | refused: `Qualifier 'author' is joined by several includes. Write the path of one: 'post.author', 'review.author'.` | dotted names in these three calls, in a query with two joined includes whose last relation has the same name |
 | A row-level security policy that the database limits to roles, declared without `roles` | SQL was generated for it | `PolicyRolesUndeclaredError`, the change `policy_roles_undeclared`: the message gives the roles to write in `roles`, or `roles: ['public']` for all roles; `includeDestructive: false` leaves the policy as it is | tables with `policies` in the model |
-| A `date`, `timestamp` or `timestamptz` in a binding that a later statement of an NQL program reads, when PostgreSQL returned it in another form than ISO, the default `DateStyle`; NULL and `infinity` are accepted ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | stored or compared as NULL, without an error | refused, and the program is rolled back; run `SET datestyle = 'ISO'`, or leave the column out of the binding | `datestyle` in the role, the database or the connection string |
-| The rows of a binding in the parameters that hooks receive ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | one parameter for each value | one JSON text for each binding that has rows; `redactParams()` hides it as a whole when one cell matches | hooks that read `parameters` by position |
 
 ### `@dbsp/cli`
 
@@ -1636,3 +1635,23 @@ try {
 To go back, `@dbsp/adapter-pgsql` 13.2 can check, migrate and adopt on a database that this version has used, with a
 model written for 13.2. Finish any interrupted migration or stored plan first. It does not see the attributes of
 foreign keys that it cannot declare, such as `MATCH FULL` or `DEFERRABLE`: it reports no drift on them.
+
+## What later releases changed
+
+### `@dbsp/adapter-pgsql` 14.1.1
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| A `date`, `timestamp` or `timestamptz` in a binding that a later statement of an NQL program reads, when PostgreSQL returned it in another form than ISO, the default `DateStyle`; NULL and `infinity` are accepted ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | stored or compared as NULL, without an error | refused, and the program is rolled back; run `SET datestyle = 'ISO'`, or leave the column out of the binding | `datestyle` in the role, the database or the connection string |
+| The rows of a binding in the parameters that hooks receive ([#2213](https://github.com/oorabona/db-semantic-planner/pull/2213)) | one parameter for each value | one JSON text for each binding that has rows; `redactParams()` hides it as a whole when one cell matches | hooks that read `parameters` by position |
+
+### `@dbsp/cli` 9.1.1
+
+"Before" is what the versions up to 9.1.0 do.
+
+| Change | Before | Now | Find it |
+|---|---|---|---|
+| An NQL program that writes and then reads, in `dbsp repl` ([#2174](https://github.com/oorabona/db-semantic-planner/issues/2174)) | one `WITH`, and the read showed the rows from before the write | the statements run one after the other, and the read shows what the program wrote; `sql` and `params` are those of the last statement, and `sequence` in the JSON report has them all | assertion files with `sql.equals`, `sql.matches` or `params` on such a program |
+| The same program with `.explain on`, when it ends with a read | the plan of the one `WITH` | refused; the message says how to get the plan of one statement | `.explain on` in `--input` files |
+| The same program, when a later statement reads a bind that has an `aclitem[]`, an array that contains NULL under `array_nulls = off`, a date in a `DateStyle` other than ISO, or more than about 536 million UTF-16 code units | ran | refused, and the program is rolled back | programs with such a column in a bind |
+| The same program, when a later statement reads a bind that is read before the write with an array column, `order by` and a row lock such as `for update` together, also with the default settings | ran | refused with `cannot preserve the result order of a row-locking producer`, and rolled back; bind only the key and read the array from the table afterwards, as in [this example](./cli-usage.md#an-array-in-an-ordered-and-locked-bind) | programs with `for update` and `order by` in a bind |

@@ -4,6 +4,7 @@ import type React from 'react';
  */
 
 import type { IntentSummary } from '@dbsp/core';
+import type { DumpSequenceStep } from '@dbsp/types';
 import type { LoadedSchema } from '../utils/schema-loader.js';
 import type { RepeatedColumns } from './db-connection.js';
 
@@ -114,9 +115,14 @@ export interface SeparateQueryResult {
 export interface QueryResult {
 	sql: string;
 	params: readonly unknown[];
-	/** The composed NQL statement contains a write. */
+	/** The NQL program writes, and has several statements. */
 	hasWrites?: true;
-	/** Execution of the composed NQL statement is awaiting a trailing bang. */
+	/**
+	 * The statements of such a program, in order. `sql` and `params` are those
+	 * of the last one.
+	 */
+	sequence?: readonly DumpSequenceStep[];
+	/** Execution of the NQL program is awaiting a trailing bang. */
 	requiresConfirmation?: true;
 	/** Additional queries for SEPARATE strategy relations (manyToMany, hasMany) */
 	separateQueries?: SeparateQueryResult[];

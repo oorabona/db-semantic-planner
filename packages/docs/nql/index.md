@@ -1454,7 +1454,7 @@ recent_users | select username, createdAt
   with src as (added | select id) src | select id
   ```
 
-  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it when it gets the three lines as one program: in one `--eval`, or in an `--input` file with ` \` at the end of the first two lines. With `--db`, add `!` at the end to run the write. `orm.nql` runs the program one statement after the other in one transaction, so a last `with` or set operation sees what the program wrote.
+  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it when it gets the three lines as one program: in one `--eval`, or in an `--input` file with ` \` at the end of the first two lines. With `--db`, add `!` at the end to run the write. Both `orm.nql` and `dbsp repl` run the program one statement after the other in one transaction, so a last `with` or set operation sees what the program wrote.
 - A set operation (`| union`, `| intersect`, `| except`) as a CTE body or as the outer query of a `with` is not supported yet (#1080): `compile()` reports it with the code `ERR-NOTYET-001` and the fields `construct`, `position` and `issue`, and `orm.nql` throws `NotYetSupportedError`
 - `with` is now a **reserved keyword** — identifiers named `with` require quoting
 
@@ -2089,6 +2089,7 @@ Constraints to rely on:
 - PostgreSQL reads the text of a cell with the settings of the session. A program that changes `search_path`, `IntervalStyle` or `lc_monetary` between two statements, or a session with `extra_float_digits` at 0 or less, can change a `regclass`, an `interval`, a `money` or a floating-point value. When the style is not ISO, a range or a composite that contains dates can also change, because several time zones share one abbreviation. With `array_nulls` off, a NULL in a domain over an array becomes the text `NULL`.
 - Where-less NQL `update` and `delete` fail unless the compiler is explicitly configured with `allowUnfilteredMutations`.
 - A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows.
+- A read that is bound before a mutation and read after it cannot have, together, an array column, an `order by` and a row lock: see [below](#an-array-in-an-ordered-and-locked-binding).
 
 #### Snapshot semantics across an intervening mutation
 
@@ -2137,6 +2138,30 @@ if (!unsupportedSnapshotShape.includes('unsupported snapshot shape (#186)')) {
   throw new Error(unsupportedSnapshotShape || 'expected the sum snapshot to fail loud');
 }
 ```
+
+#### An array in an ordered and locked binding
+
+A program is refused and rolled back when a statement after a mutation reads a binding whose read comes before that mutation and has these three things together: an array column, an `order by`, and a row lock such as `for update`. This holds in `orm.nql` and in `dbsp repl`, even when the later statement does not read the array. Here `skills` is a `text[]`:
+
+```text
+employees | where status = 'waiting' | select id, skills | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+picked | select id, skills
+```
+
+```text
+Invalid NQL binding picked.skills: cannot preserve the result order of a row-locking producer
+```
+
+Bind only the key, under the same order and lock, and read the array from the table afterwards:
+
+```text
+employees | where status = 'waiting' | select id | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+employees | where id in (picked | select id) | select id, skills
+```
+
+The same row is locked and updated, and its `skills` are returned. The last statement reads the table after the mutation, so it returns the new value of a column that the program changes. When several rows are bound, give the last statement its own `order by`. If you do not need the order or the lock, remove it from the binding instead.
 
 ---
 

@@ -248,29 +248,39 @@ it.each([
 it.each([
 	[
 		'with q as (w | select id) q | select id',
-		'WITH w AS (UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS id), q AS (SELECT w.id FROM w) SELECT q.id FROM q',
+		'WITH w(id) AS (SELECT NULL::integer AS id WHERE false), q AS (SELECT w.id FROM w) SELECT q.id FROM q',
 	],
 	[
 		'users | select id | except w',
-		'WITH w AS (UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS id) SELECT users.id FROM users EXCEPT SELECT w.id FROM w',
+		'WITH w(id) AS (SELECT NULL::integer AS id WHERE false) SELECT users.id FROM users EXCEPT SELECT w.id FROM w',
 	],
 ])('compiles a write followed by %s', async (final, sql) => {
 	const cli = await compileNqlToSql(
 		`update users set name = 'Ada' where id = 2 | select id | bind w\n${final}`,
 		bindingDb.model,
 	);
-	expect([cli.sql, cli.params]).toEqual([sql, ['Ada', 2]]);
+	expect([cli.sql, cli.params]).toEqual([sql, []]);
+	expect(cli.sequence).toEqual([
+		{
+			kind: 'mutation',
+			bindName: 'w',
+			sql: 'UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS id',
+			params: ['Ada', 2],
+		},
+		{ kind: 'query', sql, params: [] },
+	]);
 });
 
-it('refuses the relation of a binding after a write in the same statement', async () => {
-	await expect(
-		compileNqlToSql(
-			"users | select id | bind u\ninsert into posts set id = 9, title = 'x' | select id | bind w\nu | select id, posts.*",
-			bindingDb.model,
-		),
-	).rejects.toThrow(
-		"'posts' of the binding 'u' would be read as it was before the write",
+it('reads the relation of a binding after a write', async () => {
+	const cli = await compileNqlToSql(
+		"users | select id | bind u\ninsert into posts set id = 9, title = 'x' | select id | bind w\nu | select id, posts.*",
+		bindingDb.model,
 	);
+	expect(cli.sequence?.map(({ sql }) => sql)).toEqual([
+		'SELECT users.id FROM users',
+		'INSERT INTO posts (id, title) VALUES ($1, $2) RETURNING posts.id AS id',
+		`WITH u(id) AS (SELECT NULL::integer AS id WHERE false) SELECT u.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'title', __t__.title, 'authorId', __t__."authorId") ORDER BY __t__.id ASC NULLS LAST) FROM posts AS __t__ WHERE __t__."authorId" = u.id), '[]'::json) AS posts_json FROM u`,
+	]);
 });
 
 it('reads a relation of a binding after a with', async () => {

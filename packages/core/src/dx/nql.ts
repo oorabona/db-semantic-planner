@@ -61,6 +61,9 @@ import {
 	type NqlBindingIncludeRelationShape,
 	type NqlBindingProducer,
 	type NqlProgramStatements,
+	SERVER_TEXT_ANSWER,
+	type ServerTextAnswer,
+	type ServerTextReceiver,
 } from '@dbsp/types/internal';
 import {
 	type Adapter,
@@ -1698,6 +1701,47 @@ export function createNqlTag(
 }
 
 /**
+ * Follows the run of a program of several statements whose last answer is shown
+ * as PostgreSQL sent it.
+ */
+export interface NqlProgramWatch {
+	/** Called before each statement. A throw stops the program and undoes it. */
+	beforeStatement(): void;
+	/** Called after each write with the number of rows it wrote. */
+	written(rowCount: number): void;
+	/** The answer of the last statement, and how it returns included rows. */
+	answer(
+		answer: ServerTextAnswer,
+		includes: NonNullable<CompiledQuery['hydrationPlan']>['includePayloads'],
+	): void;
+}
+
+/** The program that `dbsp repl` shows with `dump()` and runs with `run()`. */
+export function createNqlProgram(
+	text: string,
+	model: ModelIR,
+	adapter: Adapter<unknown>,
+	schemaName?: string,
+	watch?: NqlProgramWatch,
+): Pick<NqlBuilder<unknown>, 'dump' | 'run'> {
+	return new NqlBuilderImpl<unknown>(
+		text,
+		{},
+		false,
+		findInternalParamSourceError(text, []),
+		model,
+		adapter,
+		schemaName,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		watch,
+	);
+}
+
+/**
  * NQL builder implementation.
  * @internal
  */
@@ -1728,6 +1772,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		onObserverError: ObserverErrorHandler | undefined,
 		inTransaction: boolean | undefined,
 		private readonly defaultFilters?: import('./schema.js').DefaultFilters,
+		private readonly watch?: NqlProgramWatch,
 	) {
 		this.query = query;
 		this.params = params;
@@ -2070,12 +2115,22 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		);
 	}
 
+	/** Gives the answer of the last statement to the watch of the program. */
+	private showAnswer(compiled: CompiledQuery): void {
+		const { watch } = this;
+		if (watch === undefined) return;
+		const receive: ServerTextReceiver = (answer) =>
+			watch.answer(answer, compiled.hydrationPlan?.includePayloads);
+		issueValue(compiled, SERVER_TEXT_ANSWER, receive);
+	}
+
 	private runMutationStatement(
 		adapter: Adapter<unknown>,
 		bundle: CompiledNqlQuery,
 		intent: MutationIntent,
 		inTransaction: boolean | undefined,
 		producer?: NqlBindingProducer,
+		finalOfProgram = false,
 	): Promise<NqlMutationStatementResult> {
 		const hasReturning = (intent.returning?.length ?? 0) > 0;
 		return runMutationWithHooks<NqlMutationStatementExecution, MutationIntent>({
@@ -2096,6 +2151,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				);
 				if (producer !== undefined)
 					issueValue(compiled, NQL_BINDING_PRODUCER, producer);
+				if (finalOfProgram) this.showAnswer(compiled);
 				return {
 					get sql() {
 						const submitted =
@@ -2106,12 +2162,14 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					},
 					parameters: compiled.parameters,
 					execute: async () => {
+						this.watch?.beforeStatement();
 						if (typeof adapter.executeWithMeta === 'function') {
 							const metadata = await executeCompiledQueryWithMeta(
 								adapter,
 								compiled,
 								'nql().all()',
 							);
+							this.watch?.written(metadata.rowCount);
 							const hookRows = metadata.rows as unknown[];
 							const rawRows = snapshotMutationRows(hookRows);
 							return {
@@ -2212,6 +2270,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						step.intent,
 						true,
 						producer,
+						step.final,
 					);
 					if (step.bindName) {
 						runtimeBindings.set(
@@ -2285,6 +2344,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 									// executeWithMeta() also reports which columns were decoded
 									// from JSON; an adapter without it leaves the binding
 									// without that answer.
+									this.watch?.beforeStatement();
 									const snapshot: {
 										readonly rows: readonly unknown[];
 										readonly decodedJsonColumns?: DecodedJsonColumns;
@@ -2343,12 +2403,16 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 								),
 								this.nqlBundleCompileOptions(),
 							);
+							this.showAnswer(compiled);
 							return {
 								intent,
 								compiled,
 								sql: compiled.sql,
 								parameters: compiled.parameters,
-								execute: () => txAdapter.execute(compiled),
+								execute: async () => {
+									this.watch?.beforeStatement();
+									return txAdapter.execute(compiled);
+								},
 								finish: (rows) => {
 									if (hydrateRows && compiled.hydrationPlan !== undefined) {
 										this.hydrateReadRows(
@@ -2698,12 +2762,16 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					bundle,
 					this.nqlBundleCompileOptions(),
 				);
+				this.showAnswer(compiled);
 				return {
 					intent: outer,
 					compiled,
 					sql: compiled.sql,
 					parameters: compiled.parameters,
-					execute: () => executeCompiledQuery(adapter, compiled, 'nql().all()'),
+					execute: async () => {
+						this.watch?.beforeStatement();
+						return executeCompiledQuery(adapter, compiled, 'nql().all()');
+					},
 					finish: (rows) => {
 						if (hydrateRows && compiled.hydrationPlan !== undefined) {
 							this.hydrateReadRows(rows, compiled.hydrationPlan, compiled);

@@ -94,6 +94,8 @@ export {
 	compileNqlRead,
 	createBindingFinalPlan,
 	createBindingIncludeDecisions,
+	createNqlProgram,
+	type NqlProgramWatch,
 } from './dx/nql.js';
 export { type RefDefinition, validateSchemaIndexOptions } from './dx/schema.js';
 export { copyDeclaredExtensions } from './extension-declaration.js';

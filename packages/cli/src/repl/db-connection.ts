@@ -6,13 +6,18 @@
 
 import {
 	connectPgCheckout,
+	keepPgCheckoutExclusive,
 	lostPgCheckout,
 	poolClientTransactionOpen,
 	queryPgCheckout,
 	readSqlKeyword,
 	releasePgCheckout,
 } from '@dbsp/adapter-pgsql/internal';
+import type { ModelIR } from '@dbsp/core';
+import { createNqlProgram } from '@dbsp/core/internal';
 import pg from 'pg';
+import { showIncluded } from './exact-values.js';
+import type { NqlCompileOptions } from './nql-executor.js';
 
 const { Pool } = pg;
 
@@ -27,6 +32,16 @@ export interface DbConnection {
 	executeRaw(
 		query: string,
 		params?: readonly unknown[],
+	): Promise<ExecutionResult>;
+	/**
+	 * Run the statements of an NQL program that writes one after the other, as
+	 * `orm.nql` does: in a transaction of its own, or in the open one. The
+	 * result is the answer of the last statement.
+	 */
+	executeProgram(
+		nql: string,
+		model: ModelIR,
+		options?: NqlCompileOptions,
 	): Promise<ExecutionResult>;
 	/** Test the connection */
 	ping(): Promise<boolean>;
@@ -80,11 +95,13 @@ export interface ExecutionResult {
 	error?: string;
 }
 
+type ColumnDescription = Pick<pg.FieldDef, 'name' | 'dataTypeID'>;
+
 /** Read the rows as the driver does, from the text of their values. */
 function readRows(
 	texts: (string | null)[][],
-	fields: readonly pg.FieldDef[],
-): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated'> {
+	fields: readonly ColumnDescription[],
+): Pick<ExecutionResult, 'rows' | 'texts' | 'repeated' | 'columns' | 'types'> {
 	const parsers = fields.map(({ dataTypeID }) =>
 		pg.types.getTypeParser(dataTypeID),
 	);
@@ -101,6 +118,18 @@ function readRows(
 		rows: byName(rows),
 		texts: byName(texts),
 		...(named.length < fields.length && { repeated: { rows, texts } }),
+		columns: fields.map(({ name }) => name),
+		types: fields.map(({ dataTypeID }) => dataTypeID),
+	};
+}
+
+function failedExecution(startTime: number, error: unknown): ExecutionResult {
+	return {
+		rows: [],
+		columns: [],
+		rowCount: 0,
+		executionTimeMs: Math.round(performance.now() - startTime),
+		error: error instanceof Error ? error.message : String(error),
 	};
 }
 
@@ -152,6 +181,7 @@ export async function createDbConnection(
 	// every statement is refused until the user ends the transaction.
 	let txClient: pg.PoolClient | null = null;
 	let closing = false;
+	let programInTransaction: Promise<void> | undefined;
 
 	/**
 	 * Keep the client while its transaction is open, or give it back. A driver
@@ -204,13 +234,26 @@ export async function createDbConnection(
 		}
 	}
 
+	/** Say so when the open transaction was lost with its connection. */
+	function describeLoss(client: pg.PoolClient, error: unknown): unknown {
+		if (txClient === null || !lostPgCheckout(client)) return error;
+		const reason = error instanceof Error ? error.message : String(error);
+		return new Error(
+			`${reason}. The transaction is lost: no statement runs before .rollback.`,
+		);
+	}
+
+	/** Refuse what would run after the rollback of close(). */
+	function assertNotClosing(): void {
+		if (closing) throw new Error('The connection is closed');
+	}
+
 	/** Send a query on the client of the open transaction, or on one of the pool. */
 	async function send(
 		query: pg.QueryArrayConfig,
 	): Promise<pg.QueryArrayResult | pg.QueryArrayResult[]> {
-		// A statement that waits for the one in progress must not run after the
-		// rollback of close().
-		if (closing) throw new Error('The connection is closed');
+		// This statement may have waited for the one in progress.
+		assertNotClosing();
 		const held = txClient !== null;
 		const client = txClient ?? (await connectPgCheckout(pool));
 		try {
@@ -219,11 +262,7 @@ export async function createDbConnection(
 			return answer;
 		} catch (error) {
 			settle(client, held, error);
-			if (txClient === null || !lostPgCheckout(client)) throw error;
-			const reason = error instanceof Error ? error.message : String(error);
-			throw new Error(
-				`${reason}. The transaction is lost: no statement runs before .rollback.`,
-			);
+			throw describeLoss(client, error);
 		}
 	}
 
@@ -267,14 +306,10 @@ export async function createDbConnection(
 			const executionTimeMs = Math.round(endTime - startTime);
 
 			const result = readRows(poolResult.rows ?? [], poolResult.fields ?? []);
-			const columns = poolResult.fields?.map((f) => f.name) ?? [];
-			const types = poolResult.fields?.map((f) => f.dataTypeID) ?? [];
 			const rowCount = poolResult.rowCount ?? result.rows.length;
 
 			return {
 				...result,
-				columns,
-				types,
 				rowCount,
 				...(writes.length > 0 && {
 					affectedRows: writes.reduce(
@@ -285,22 +320,77 @@ export async function createDbConnection(
 				executionTimeMs,
 			};
 		} catch (error) {
-			const endTime = performance.now();
-			const executionTimeMs = Math.round(endTime - startTime);
-			const message = error instanceof Error ? error.message : String(error);
+			return failedExecution(startTime, error);
+		}
+	}
 
+	async function executeProgram(
+		nql: string,
+		model: ModelIR,
+		{ schemaName, dbCasing }: NqlCompileOptions = {},
+	): Promise<ExecutionResult> {
+		const startTime = performance.now();
+		let shown: Omit<ExecutionResult, 'executionTimeMs'> | undefined;
+		let affectedRows = 0;
+		try {
+			const { createPgAdapter } = await import('@dbsp/adapter-pgsql');
+			assertNotClosing();
+			// The program opens no transaction that outlives it: a client of the
+			// pool goes back at its end, the client of an open transaction stays.
+			const held = txClient !== null;
+			const client = txClient ?? (await connectPgCheckout(pool));
+			let failure: unknown;
+			let ended = (): void => {};
+			if (held)
+				programInTransaction = new Promise((resolve) => {
+					ended = resolve;
+				});
+			try {
+				keepPgCheckoutExclusive(client);
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					managedTransactions: true,
+					model,
+					...(schemaName !== undefined && { schemaName }),
+					...(dbCasing !== undefined && { dbCasing }),
+				});
+				await createNqlProgram(nql, model, adapter, schemaName, {
+					beforeStatement: assertNotClosing,
+					written(rowCount) {
+						affectedRows += rowCount;
+					},
+					answer({ fields, rows, rowCount }, includes) {
+						// Closed during the last statement: nothing is committed.
+						assertNotClosing();
+						shown = {
+							...readRows(rows, fields),
+							rowCount,
+						};
+						showIncluded({ ...shown, executionTimeMs: 0 }, includes);
+					},
+				}).run();
+			} catch (error) {
+				failure = error;
+				throw describeLoss(client, error);
+			} finally {
+				ended();
+				if (!held) releasePgCheckout(client, failure);
+			}
+			if (shown === undefined)
+				throw new Error('The program ended without an answer.');
 			return {
-				rows: [],
-				columns: [],
-				rowCount: 0,
-				executionTimeMs,
-				error: message,
+				...shown,
+				affectedRows,
+				executionTimeMs: Math.round(performance.now() - startTime),
 			};
+		} catch (error) {
+			return failedExecution(startTime, error);
 		}
 	}
 
 	return {
 		executeRaw,
+		executeProgram,
 
 		async ping(): Promise<boolean> {
 			try {
@@ -314,6 +404,8 @@ export async function createDbConnection(
 		async close(): Promise<void> {
 			// A statement in progress gives its client back itself.
 			closing = true;
+			// A program ends its savepoint before the transaction is rolled back.
+			await programInTransaction;
 			const client = txClient;
 			if (client) {
 				try {

@@ -108,6 +108,8 @@ import {
 	predicateScopes,
 	recordCursorCells,
 	resolveDeclaredRelationPath,
+	SERVER_TEXT_ANSWER,
+	type ServerTextReceiver,
 	unknownColumnMessage,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
@@ -6560,6 +6562,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				: nqlArrayCapture.arrayInput,
 			parameters ?? [],
 		);
+		const receiveText = issuedValueMark(guardedQuery, SERVER_TEXT_ANSWER) as
+			| ServerTextReceiver
+			| undefined;
+		if (receiveText !== undefined) {
+			const answer = await this.executeQueryProtectingOpenTransaction<
+				(string | null)[]
+			>(guardedQuery.sql, parameters, {
+				positional: true,
+				serverText: true,
+				...(arrayInput !== undefined && { arrayInput }),
+				prepareEligible: !requiresUnnamedCompiledQuery(guardedQuery),
+			});
+			const { rowCount, command } = queryResultMetadata(answer);
+			const { fields, rows } = answer;
+			receiveText({ fields, rows, rowCount: rowCount ?? rows.length });
+			return {
+				rows: [],
+				rowCount: rowCount ?? rows.length,
+				...(command !== undefined && { command }),
+			};
+		}
 		const result = await this.executeQueryProtectingOpenTransaction<unknown[]>(
 			nqlArrayCapture?.sql ?? guardedQuery.sql,
 			parameters,
