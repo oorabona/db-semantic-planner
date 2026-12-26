@@ -317,14 +317,19 @@ describe('#1624 GUI NQL programs', () => {
 		expect(await stored('first_rows')).toEqual([]);
 	});
 
-	it('refuses a union after a bound write, and stores nothing', async () => {
-		await expect(
-			run(
-				`${boundWrite}\nsource_rows | select id | union (final_rows | select id)`,
-			),
-		).rejects.toThrow();
+	it.each([
+		['union', 'source_rows | select id | union (w | select id)'],
+		['with', 'with q as (w | select id) q | select id'],
+	])('shows the rows of a last %s after a bound write', async (kind, read) => {
+		const result = await run(`${boundWrite}\n${read}`);
 
-		expect(await stored('first_rows')).toEqual([]);
+		const ids = result.rows.map(({ id }) => Number(id));
+		expect(ids.sort((a, b) => a - b)).toEqual(
+			kind === 'with' ? [11] : [1, 2, 3, 11],
+		);
+		expect(result.columns).toEqual(['id']);
+		expect(result.params).toHaveLength(2);
+		expect(await stored('first_rows')).toEqual([11]);
 	});
 
 	it('does not mark a result of exactly the row limit', async () => {
