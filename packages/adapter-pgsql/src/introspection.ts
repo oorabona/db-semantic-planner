@@ -53,7 +53,10 @@ import {
 } from './db-type.js';
 import { generatedSequenceDefaultQuery } from './ddl/generated-sequence-default.js';
 import { normalizeSequenceInteger } from './ddl/generated-source-normalizers.js';
-import { escapeCanonicalSqlLiterals } from './ddl/rendered-sql.js';
+import {
+	escapeCanonicalSqlLiterals,
+	readConformingSql,
+} from './ddl/rendered-sql.js';
 import {
 	type PgIndexFact,
 	type PgIndexInventory,
@@ -64,6 +67,7 @@ import { makeObjectName } from './physical-model/index.js';
 import {
 	observedPgUniqueConstraintsByTable,
 	type PgObservedConstraints,
+	type PgObservedKeyOptions,
 	pgObservedConstraints,
 } from './physical-model/observed-constraints.js';
 import {
@@ -81,6 +85,7 @@ import {
 } from './transition/logical-identity-carrier-shape.js';
 import {
 	buildUnsaidFacts,
+	keyOptionsSql,
 	type RawUnsaidFact,
 	unsaidFactsQuery,
 } from './unsaid-facts.js';
@@ -175,6 +180,8 @@ interface RawColumn {
 	domain_schema: string | null;
 	is_nullable: string;
 	column_default: string | null;
+	/** `standard_conforming_strings` when PostgreSQL wrote `column_default`. */
+	conforming_strings?: string;
 	collation_name: string | null;
 	is_identity: string;
 	identity_generation: string | null;
@@ -383,6 +390,9 @@ interface RawUniqueColumn {
 	table_name: string;
 	column_name: string;
 	constraint_name: string;
+	is_primary?: boolean;
+	options?: string;
+	include?: string[];
 }
 
 type RawIndexOccupant = {
@@ -680,6 +690,8 @@ interface CatalogResults {
 		permissive: boolean;
 		using_expr: string | null;
 		with_check_expr: string | null;
+		/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
+		conforming_strings?: string;
 	}>;
 	formattedColumnTypes: RawFormattedColumnType[];
 	schemaUses: RawSchemaUse[];
@@ -875,7 +887,8 @@ async function queryAllCatalogs(
 			        pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum, 'SELECT') AS selectable,
 			        (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
 			          OR pg_catalog.has_column_privilege(table_relation.oid, attribute.attnum,
-			            'SELECT, INSERT, UPDATE, REFERENCES')) AS visible
+			            'SELECT, INSERT, UPDATE, REFERENCES')) AS visible,
+			        pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings
 			 FROM pg_catalog.pg_class table_relation
 			 JOIN pg_catalog.pg_namespace table_namespace
 			   ON table_namespace.oid = table_relation.relnamespace
@@ -1114,15 +1127,25 @@ async function queryAllCatalogs(
 				[schema],
 			),
 		() =>
-			// 5. Single-column UNIQUE constraints tracked as ColumnIR.unique
+			// 5. Single-column UNIQUE constraints tracked as ColumnIR.unique, and the
+			// options of these constraints and of the primary keys
 			pool.query<RawUniqueColumn>(
-				`SELECT rel.relname AS table_name, att.attname AS column_name, c.conname AS constraint_name
-				 FROM pg_constraint c
-				 JOIN pg_class rel ON rel.oid = c.conrelid
-				 JOIN pg_namespace ns ON ns.oid = rel.relnamespace
-				 JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = c.conkey[1]
-				 WHERE c.contype = 'u'
-				   AND array_length(c.conkey, 1) = 1
+				`SELECT rel.relname AS table_name, att.attname AS column_name, k.conname AS constraint_name,
+				        k.contype = 'p' AS is_primary, ${keyOptionsSql} AS options,
+				        ARRAY(
+				          SELECT included.attname::text
+				          FROM pg_catalog.unnest(i.indkey::smallint[]) WITH ORDINALITY AS part(attnum, position)
+				          JOIN pg_catalog.pg_attribute included
+				            ON included.attrelid = i.indrelid AND included.attnum = part.attnum
+				          WHERE part.position > i.indnkeyatts
+				          ORDER BY part.position
+				        ) AS include
+				 FROM pg_catalog.pg_constraint k
+				 JOIN pg_catalog.pg_index i ON i.indexrelid = k.conindid
+				 JOIN pg_catalog.pg_class rel ON rel.oid = k.conrelid
+				 JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
+				 JOIN pg_catalog.pg_attribute att ON att.attrelid = k.conrelid AND att.attnum = k.conkey[1]
+				 WHERE (k.contype = 'p' OR (k.contype = 'u' AND pg_catalog.array_length(k.conkey, 1) = 1))
 				   AND ns.nspname = $1`,
 				[schema],
 			),
@@ -1169,6 +1192,7 @@ async function queryAllCatalogs(
 			   pg_get_constraintdef(c.oid, false) AS expression,
 			   NOT c.convalidated AS not_valid,
 			   pg_catalog.pg_get_expr(c.conbin, c.conrelid) AS predicate,
+			   pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings,
 			   c.connoinherit AS no_inherit,
 			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced,
 			   ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a
@@ -1304,6 +1328,8 @@ async function queryAllCatalogs(
 				permissive: boolean;
 				using_expr: string | null;
 				with_check_expr: string | null;
+				/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
+				conforming_strings?: string;
 			}>(
 				`SELECT
 			   c.relname AS table_name,
@@ -1313,7 +1339,8 @@ async function queryAllCatalogs(
 			          WHERE oid = ANY(p.polroles) ORDER BY rolname) AS roles,
 			   p.polpermissive AS permissive,
 			   pg_get_expr(p.polqual, p.polrelid) AS using_expr,
-			   pg_get_expr(p.polwithcheck, p.polrelid) AS with_check_expr
+			   pg_get_expr(p.polwithcheck, p.polrelid) AS with_check_expr,
+			   pg_catalog.current_setting('standard_conforming_strings') AS conforming_strings
 			 FROM pg_policy p
 			 JOIN pg_class c ON c.oid = p.polrelid
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -1455,6 +1482,8 @@ async function queryAllCatalogs(
 			permissive: boolean;
 			using_expr: string | null;
 			with_check_expr: string | null;
+			/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
+			conforming_strings?: string;
 		}>,
 		QueryResult<RawFormattedColumnType>,
 		QueryResult<RawCompositeUnique>,
@@ -1582,6 +1611,8 @@ interface RawCheck {
 	not_valid: boolean;
 	raw_table: string;
 	predicate: string;
+	/** `standard_conforming_strings` when PostgreSQL wrote `predicate`. */
+	conforming_strings?: string;
 	no_inherit: boolean;
 	enforced: boolean;
 	columns: string[];
@@ -1600,7 +1631,10 @@ function buildCheckMap(
 		// compared as if it were part of the predicate, and re-emitted into the DDL.
 		const checkIR: CheckConstraintIR = {
 			name: ck.name,
-			expression: stripNotValidSuffix(ck.expression),
+			expression: readConformingSql(
+				stripNotValidSuffix(ck.expression),
+				ck.conforming_strings,
+			),
 			...(ck.not_valid ? { notValid: true } : {}),
 		};
 		const existing = result.get(tableName);
@@ -1613,6 +1647,12 @@ function buildCheckMap(
 	return result;
 }
 
+/** An expression of the catalog, with the same value in a session of either setting. */
+const declarableSql = (
+	sql: string,
+	read: { readonly conforming_strings?: string },
+): string => escapeCanonicalSqlLiterals(sql, read.conforming_strings === 'off');
+
 /** The CHECK constraints as a schema can declare them, by table. */
 function buildDeclarableChecks(
 	rows: readonly RawCheck[],
@@ -1623,7 +1663,7 @@ function buildDeclarableChecks(
 		result.set(row.raw_table, checks);
 		checks.push({
 			name: row.name,
-			expression: escapeCanonicalSqlLiterals(row.predicate),
+			expression: declarableSql(row.predicate, row),
 			columns: row.columns,
 			...(row.whole_row && { wholeRow: true }),
 			...(row.not_valid && { notValid: true }),
@@ -1702,12 +1742,33 @@ function buildIndexMap(rows: RawIndex[]): Map<string, IndexIR[]> {
 	return result;
 }
 
+/** The keys with options, in the order of their names. */
+function buildKeyOptions(rows: RawUniqueColumn[]): PgObservedKeyOptions[] {
+	const byName = [...rows].sort((left, right) =>
+		left.constraint_name < right.constraint_name ? -1 : 1,
+	);
+	return byName.flatMap((row) =>
+		row.options
+			? [
+					{
+						table: row.table_name,
+						name: row.constraint_name,
+						...(!row.is_primary && { column: row.column_name }),
+						options: row.options,
+						include: row.include ?? [],
+					},
+				]
+			: [],
+	);
+}
+
 /** Build a Map<tableName, Map<columnName, constraintName>> from raw unique constraint rows. */
 function buildUniqueColumnMap(
 	rows: RawUniqueColumn[],
 ): Map<string, Map<string, string>> {
 	const result = new Map<string, Map<string, string>>();
 	for (const row of rows) {
+		if (row.is_primary) continue;
 		const existing = result.get(row.table_name);
 		if (existing) {
 			existing.set(row.column_name, row.constraint_name);
@@ -1907,6 +1968,8 @@ function buildRLSMaps(
 		permissive: boolean;
 		using_expr: string | null;
 		with_check_expr: string | null;
+		/** `standard_conforming_strings` when PostgreSQL wrote the two expressions. */
+		conforming_strings?: string;
 	}>,
 ): {
 	tableRlsEnabled: Map<string, boolean>;
@@ -1936,8 +1999,17 @@ function buildRLSMaps(
 			command,
 			...(row.roles.length > 0 ? { roles: row.roles } : {}),
 			...(!row.permissive ? { permissive: false } : {}),
-			...(row.using_expr ? { using: row.using_expr } : {}),
-			...(row.with_check_expr ? { withCheck: row.with_check_expr } : {}),
+			...(row.using_expr
+				? { using: readConformingSql(row.using_expr, row.conforming_strings) }
+				: {}),
+			...(row.with_check_expr
+				? {
+						withCheck: readConformingSql(
+							row.with_check_expr,
+							row.conforming_strings,
+						),
+					}
+				: {}),
 		};
 		const existing = tablePolicies.get(row.table_name);
 		if (existing) {
@@ -2084,7 +2156,7 @@ interface TableIRContext {
 
 /** PostgreSQL's one form for `nextval` of a text, whose name each insert looks up. */
 const literalNextval =
-	/^(?:pg_catalog\.)?nextval\(\('((?:[^']|'')*)'::text\)::regclass\)$/;
+	/^(?:pg_catalog\.)?nextval\(\(E?'((?:[^']|'')*)'::text\)::regclass\)$/;
 
 /** What PostgreSQL recognised in the defaults, and what the items still use of the schema. */
 function buildSchemaUses(
@@ -2141,7 +2213,7 @@ function buildSchemaUses(
 			}
 			// SERIAL creates its own sequence again.
 			if (column.default === undefined) continue;
-			const text = literalNextval.exec(sql)?.[1];
+			const text = literalNextval.exec(sql)?.[1]?.replaceAll('\\\\', '\\');
 			const all =
 				text === undefined
 					? objects
@@ -2251,7 +2323,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			// SERIAL can recreate an unshared, ordinary sequence under its default
 			// name. Preserve the observed SQL for other defaults.
 			...(col.column_default != null && !generatedBySerial
-				? { default: { sql: col.column_default } }
+				? { default: { sql: declarableSql(col.column_default, col) } }
 				: {}),
 			...(col.is_generated_sequence_default ? { autoIncrement: true } : {}),
 			// format_type preserves typmod/array fidelity; any schema qualification it
@@ -2886,6 +2958,7 @@ function buildIntrospectedModel(
 		...buildSchemaUses(raw, tables, schema),
 		[pgIndexInventory]: raw.indexInventory,
 		[pgObservedConstraints]: {
+			keyOptions: buildKeyOptions(raw.uniqueColumns),
 			unique: raw.compositeUniques
 				.filter((row) => !row.period)
 				.map((row) => ({

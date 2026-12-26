@@ -16,6 +16,7 @@ import {
 	PgPhysicalModelInputError,
 	PgPhysicalNameCollisionError,
 } from './index.js';
+import { pgObservedConstraints } from './observed-constraints.js';
 
 function model(tables: readonly TableIR[]): ModelIR {
 	const tableMap = new Map(tables.map((table) => [table.name, table]));
@@ -1320,5 +1321,166 @@ describe('foreign key attributes of a hand-built model', () => {
 				'UNIQUE constraint "k" on table "badges" has the name of another table or index in the generated DDL',
 			);
 		});
+	});
+});
+
+describe('the options of the keys of an introspected model (#2165)', () => {
+	const physical = (source: ModelIR) =>
+		createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'app',
+			dbCasing: 'snake_case',
+			model: source,
+		});
+
+	it('follow the names of the tables and columns to their physical names', () => {
+		const table = (names: readonly [string, string, string]): TableIR => ({
+			name: names[0],
+			columns: [
+				{ name: names[1], type: 'integer', nullable: false, unique: true },
+				{ name: names[2], type: 'integer', nullable: false },
+			],
+			foreignKeys: [],
+			indexes: [],
+		});
+		const observed = Object.assign(
+			model([table(['orderItems', 'partNo', 'listPrice'])]),
+			{
+				[pgObservedConstraints]: {
+					unique: [],
+					keyOptions: [
+						{
+							table: 'orderItems',
+							name: 'part_key',
+							column: 'partNo',
+							options: 'INCLUDE, DEFERRABLE',
+							include: ['listPrice'],
+						},
+					],
+				},
+			},
+		);
+		expect(
+			compareSchemata(
+				physical(model([table(['orderItems', 'partNo', 'listPrice'])])),
+				physical(observed),
+			).changes,
+		).toEqual([
+			{
+				kind: 'key_option_mismatch',
+				table: 'order_items',
+				destructive: false,
+				details:
+					'The database has INCLUDE ("list_price"), DEFERRABLE on the UNIQUE constraint "part_key" of "order_items", which the schema does not declare',
+				meta: {
+					keyOptions: {
+						table: 'order_items',
+						name: 'part_key',
+						column: 'part_no',
+						options: 'INCLUDE, DEFERRABLE',
+						include: ['list_price'],
+					},
+				},
+			},
+		]);
+	});
+
+	const employees: TableIR = {
+		name: 'employees',
+		columns: [
+			{ name: 'id', type: 'integer', nullable: false },
+			{ name: 'code', type: 'integer', nullable: true, unique: true },
+			{ name: 'badge', type: 'integer', nullable: true, unique: true },
+		],
+		primaryKey: 'id',
+		foreignKeys: [],
+		indexes: [],
+		uniqueConstraints: [{ name: 'pair', columns: ['code', 'badge'] }],
+	};
+	const key = (
+		name: string,
+		column: string | undefined,
+		options = 'DEFERRABLE',
+		include: readonly string[] = [],
+	) => ({
+		table: 'employees',
+		name,
+		...(column !== undefined && { column }),
+		options,
+		include,
+	});
+	const withKeys = (
+		keyOptions: readonly ReturnType<typeof key>[],
+		table = employees,
+	) =>
+		Object.assign(model([table]), {
+			[pgObservedConstraints]: { unique: [], keyOptions },
+		});
+	const compared = (desired: ModelIR, live: ModelIR) =>
+		compareSchemata(physical(desired), physical(live)).changes.map(
+			({ details }) => details,
+		);
+	const live = (text: string) =>
+		`The database has ${text}, which the schema does not declare`;
+	const wanted = (text: string) =>
+		`The schema has ${text}, which the database does not have`;
+
+	it.each([
+		['the same keys', [key('a', 'code')], [key('a', 'code')], []],
+		['a renamed key', [key('a', 'code')], [key('b', 'code')], []],
+		[
+			'a second key with the options of the first',
+			[key('b', 'code')],
+			[key('a', 'code'), key('b', 'code')],
+			[live('DEFERRABLE on the UNIQUE constraint "a" of "employees"')],
+		],
+		[
+			'the same options on another column',
+			[key('a', 'code')],
+			[key('a', 'badge')],
+			[
+				live('DEFERRABLE on the UNIQUE constraint "a" of "employees"'),
+				wanted('DEFERRABLE on the UNIQUE constraint "a" of "employees"'),
+			],
+		],
+		[
+			'another order of the columns of INCLUDE',
+			[key('p', undefined, 'INCLUDE', ['code', 'badge'])],
+			[key('p', undefined, 'INCLUDE', ['badge', 'code'])],
+			[
+				live('INCLUDE ("badge", "code") on the primary key "p" of "employees"'),
+				wanted(
+					'INCLUDE ("code", "badge") on the primary key "p" of "employees"',
+				),
+			],
+		],
+		[
+			'a primary key with options in the schema only',
+			[key('p', undefined)],
+			[],
+			[wanted('DEFERRABLE on the primary key "p" of "employees"')],
+		],
+	] as const)('compares %s', (_, desired, database, expected) => {
+		expect(compared(withKeys(desired), withKeys(database))).toEqual(expected);
+	});
+
+	it('says nothing about a primary key that neither model shows', () => {
+		const { primaryKey: _, ...hidden } = employees;
+		expect(
+			compared(model([hidden]), withKeys([key('p', undefined)], hidden)),
+		).toEqual([]);
+	});
+
+	it('reports the options when the model does not show a column of INCLUDE', () => {
+		expect(
+			compared(
+				model([employees]),
+				withKeys([key('a', 'code', 'INCLUDE, DEFERRABLE', ['hidden'])]),
+			),
+		).toEqual([
+			live(
+				'INCLUDE ("hidden"), DEFERRABLE on the UNIQUE constraint "a" of "employees"',
+			),
+		]);
 	});
 });

@@ -380,6 +380,12 @@ DOWN does not restore everything:
   changes the type of such a column explicitly (#1817).
 - A policy that reads a removed column cannot be created again, because DOWN does
   not restore the column.
+- When a migration removes a primary key or a UNIQUE constraint, and also a column that
+  its `INCLUDE` lists, the key cannot be created again either. DOWN gives a
+  `-- WARNING: Cannot reverse …` line in its place. When the schema keeps the key,
+  PostgreSQL removes it with the column, and DOWN can have a line for the column only.
+- A primary key or a UNIQUE constraint on one column comes back without its storage
+  parameters, such as `fillfactor`, and without its tablespace.
 - DOWN refuses to remove a table that has partitions the same DOWN does not remove,
   or that is itself a partition of a table that stays.
 
@@ -462,5 +468,9 @@ A name declared with [`ref(…, { name })`](/guide/schema#foreign-key-attributes
   `cannot drop table … because other objects depend on it` or
   `cannot drop column … of table … because other objects depend on it`. When a declaration matches it and no
   ordinary foreign key, both renderers throw.
+- A primary key, or a UNIQUE constraint on one column, can have options that a schema cannot declare
+  (`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT`, `WITHOUT OVERLAPS`). When both sides have the key, the comparison
+  reports the options that differ as `key_option_mismatch`. That change renders no SQL, and `dbsp apply` and
+  `migratePg` ignore it.
 - `dbsp apply` refuses to remove or replace a foreign key and names it: run a
   reviewed manual migration for it.

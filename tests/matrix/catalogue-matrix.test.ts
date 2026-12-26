@@ -538,6 +538,7 @@ matrixDescribe(matrixSuiteName, () => {
 							...sequences.map(([name, type]) => [name, type, -1]),
 							['selectable', 16, -1],
 							['visible', 16, -1],
+							['conforming_strings', 25, -1],
 						]);
 						const withoutSequence = {
 							is_generated_sequence_default: false,
@@ -572,12 +573,15 @@ matrixDescribe(matrixSuiteName, () => {
 						// The read has every column of a table the role may use; the
 						// rows it marks visible are the ones the view shows.
 						const flagged = read.rows.map(
-							({ selectable, visible, ...row }) => ({
+							({ selectable, visible, conforming_strings, ...row }) => ({
 								row,
 								selectable,
 								visible,
+								conforming_strings,
 							}),
 						);
+						for (const { conforming_strings } of flagged)
+							expect(conforming_strings, label).toBe('on');
 						expect(every(read.rows), label).toEqual(
 							as === 'reader'
 								? [...ordersColumns, ...readerSelects.slice(1)]

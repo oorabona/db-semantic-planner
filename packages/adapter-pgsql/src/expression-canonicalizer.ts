@@ -433,8 +433,13 @@ export class CheckConstraintCanonicalizationError extends Error {
 		override readonly cause: unknown,
 	) {
 		super(
-			`Could not canonicalize ${constraints.length} CHECK constraint expression(s). ` +
-				'Inspect the table and constraints fields for their identities.',
+			`Could not canonicalize ${
+				constraints.length === 0
+					? `the CHECK constraints of table ${quotedInText(table)}`
+					: constraints
+							.map((name) => namedOnTable('CHECK constraint', name, table))
+							.join(', ')
+			} with PostgreSQL. Reason: ${errorMessage(cause)}`,
 		);
 		this.name = 'CheckConstraintCanonicalizationError';
 	}
@@ -447,7 +452,7 @@ export class ColumnDefaultCanonicalizationError extends Error {
 		override readonly cause: unknown,
 	) {
 		super(
-			'Could not canonicalize one column default. Inspect the table and column fields for its identity.',
+			`Could not canonicalize ${namedOnTable('the default of column', column, table)} with PostgreSQL. Reason: ${errorMessage(cause)}`,
 		);
 		this.name = 'ColumnDefaultCanonicalizationError';
 	}
@@ -3038,8 +3043,11 @@ async function createProjectedScratchRelation(
 			const collation = desiredColumn.collation
 				? ` COLLATE ${quoteCollation(desiredColumn.collation)}`
 				: '';
+			// `SERIAL` is no type for ALTER COLUMN. The copy has no rows: without
+			// `USING`, PostgreSQL still refuses a type that it does not convert to
+			// by itself.
 			changes.push(
-				`ALTER COLUMN ${quoteIdent(databaseName, 'column')} TYPE ${mapColumnType(desiredColumn, request.options?.schemaName)}${collation}`,
+				`ALTER COLUMN ${quoteIdent(databaseName, 'column')} TYPE ${mapColumnType({ ...desiredColumn, autoIncrement: false }, request.options?.schemaName)}${collation} USING NULL`,
 			);
 		}
 		if (desiredColumn.nullable !== databaseColumn.nullable) {
@@ -3264,11 +3272,17 @@ function createCheckCanonicalizationNameScope(): CheckCanonicalizationNameScope 
 	};
 }
 
-/** Name one object for a reader who only gets the text of a warning. */
-function namedOnTable(kind: string, name: string, table: string): string {
-	const quoted = (text: string) =>
-		`"${escapeDiagnosticText(text).replaceAll('"', '""')}"`;
-	return `${kind} ${quoted(name)} on table ${quoted(table)}`;
+export function quotedInText(name: string): string {
+	return `"${escapeDiagnosticText(name).replaceAll('"', '""')}"`;
+}
+
+/** Name one object for a reader who only gets the text of a warning or an error. */
+export function namedOnTable(
+	kind: string,
+	name: string,
+	table: string,
+): string {
+	return `${kind} ${quotedInText(name)} on table ${quotedInText(table)}`;
 }
 
 function reportCanonicalizationFailure(
@@ -3415,7 +3429,8 @@ function reportIndexPredicateCanonicalizationFailure(
 	}
 }
 
-function errorMessage(error: unknown): string {
+/** The text of an error, without the wrappers that the canonicalizer adds. */
+export function errorMessage(error: unknown): string {
 	if (error instanceof TaggedExpressionRejection) {
 		return errorMessage(error.cause);
 	}

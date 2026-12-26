@@ -18,9 +18,21 @@ export interface PgObservedUniqueConstraint {
 	};
 }
 
+/** The options of a primary key, or of a UNIQUE constraint on one column, that a schema cannot declare. */
+export interface PgObservedKeyOptions {
+	readonly table: string;
+	readonly name: string;
+	/** The column of the UNIQUE constraint; absent for the primary key. */
+	readonly column?: string;
+	readonly options: string;
+	/** The columns of `INCLUDE`, which `options` only names. */
+	readonly include: readonly string[];
+}
+
 /** Catalogue constraints that a snapshot carries beside its tables. */
 export interface PgObservedConstraints {
 	readonly unique: readonly PgObservedUniqueConstraint[];
+	readonly keyOptions?: readonly PgObservedKeyOptions[];
 }
 
 /** The constraints that a table declares, in the form the catalogue's are read in. */
@@ -93,22 +105,47 @@ export function groupPgUniqueConstraintsByTable(
 	return byTable;
 }
 
-/** The observed constraints whose table and columns are still in the model. */
-export function observedPgConstraints(
+function recordedConstraints(
 	model: ModelIR,
 ): PgObservedConstraints | undefined {
-	const observed = (
+	return (
 		model as ModelIR & { [pgObservedConstraints]?: PgObservedConstraints }
 	)[pgObservedConstraints];
-	if (observed === undefined || observed.unique.length === 0) {
-		return undefined;
-	}
-	const columnsOf = new Map(
+}
+
+function columnNames(model: ModelIR): ReadonlyMap<string, ReadonlySet<string>> {
+	return new Map(
 		[...model.tables.values()].map((table) => [
 			table.name,
 			new Set(table.columns.map((column) => column.name)),
 		]),
 	);
+}
+
+/** The options of the keys whose table and column are still in the model. */
+export function observedPgKeyOptions(
+	model: ModelIR,
+): readonly PgObservedKeyOptions[] {
+	const keyOptions = recordedConstraints(model)?.keyOptions;
+	if (!keyOptions?.length) return [];
+	const columnsOf = columnNames(model);
+	return keyOptions.filter(({ table, column }) => {
+		const columns = columnsOf.get(table);
+		return (
+			columns !== undefined && (column === undefined || columns.has(column))
+		);
+	});
+}
+
+/** The observed UNIQUE constraints whose table and columns are still in the model. */
+export function observedPgConstraints(
+	model: ModelIR,
+): Pick<PgObservedConstraints, 'unique'> | undefined {
+	const observed = recordedConstraints(model);
+	if (observed === undefined || observed.unique.length === 0) {
+		return undefined;
+	}
+	const columnsOf = columnNames(model);
 	return {
 		unique: observed.unique.filter((constraint) => {
 			const columns = columnsOf.get(constraint.table);
@@ -128,10 +165,21 @@ export function physicalizeObservedPgConstraints(
 	map: (name: string) => string,
 ): PgObservedConstraints | undefined {
 	const observed = observedPgConstraints(model);
-	if (observed === undefined) return undefined;
+	const keyOptions = observedPgKeyOptions(model);
+	if (observed === undefined && keyOptions.length === 0) return undefined;
 	return Object.freeze({
+		keyOptions: Object.freeze(
+			keyOptions.map((key) =>
+				Object.freeze({
+					...key,
+					table: map(key.table),
+					...(key.column !== undefined && { column: map(key.column) }),
+					include: Object.freeze(key.include.map(map)),
+				}),
+			),
+		),
 		unique: Object.freeze(
-			observed.unique.map((constraint) =>
+			(observed?.unique ?? []).map((constraint) =>
 				Object.freeze({
 					...constraint,
 					table: map(constraint.table),

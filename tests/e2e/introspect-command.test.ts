@@ -15,6 +15,7 @@ import {
 	generateMigrationSQL,
 	readPgLedgerAddressChain,
 } from '@dbsp/adapter-pgsql';
+import { managedSchemaDiff } from '@dbsp/adapter-pgsql/internal';
 import {
 	createOrm,
 	eq,
@@ -33,6 +34,7 @@ import { generateCommand } from '../../packages/cli/src/commands/generate.js';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
 import { verifyCommand } from '../../packages/cli/src/commands/verify.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
+import { verifyFromDiff } from '../../packages/cli/src/verifier.js';
 import {
 	RELATION_META,
 	RELATION_PATH,
@@ -3983,6 +3985,12 @@ void dbSchema.tables.parents.child;
 					table: 'bookings',
 					details: expect.stringContaining('stay\nfk'),
 				},
+				{
+					kind: 'key_option_mismatch',
+					table: 'rooms',
+					details:
+						'The database has WITHOUT OVERLAPS on the primary key "rooms_pkey" of "rooms", which the schema does not declare',
+				},
 			]);
 			expect(generateMigrationSQL(diff, { includeDestructive: true })).toEqual(
 				[],
@@ -4824,6 +4832,52 @@ void dbSchema.tables.parents.child;
 				issues: [],
 			});
 		});
+
+		it('warns in verify about the options of a key, which plan and apply ignore (#2165)', async () => {
+			const fixture = await managed();
+			const planned = await run(fixture, 'plan', employees(''));
+			const key = async () =>
+				(
+					await fixture.pool.query(
+						`SELECT oid, condeferrable FROM pg_constraint WHERE conrelid = '"${fixture.schema}".employees'::regclass AND contype = 'p'`,
+					)
+				).rows;
+			await fixture.pool.query(
+				`ALTER TABLE "${fixture.schema}".employees DROP CONSTRAINT pk_employees, ADD CONSTRAINT pk_employees PRIMARY KEY (id) DEFERRABLE`,
+			);
+			const before = await key();
+			expect(before).toMatchObject([{ condeferrable: true }]);
+			const verified = await run(fixture, 'verify', employees(''), '--json');
+			expect([verified.status, JSON.parse(verified.stdout).issues]).toEqual([
+				0,
+				[
+					{
+						severity: 'warning',
+						type: 'key_option_mismatch',
+						table: 'employees',
+						message:
+							'The database has DEFERRABLE on the primary key "pk_employees" of "employees", which the schema does not declare',
+					},
+				],
+			]);
+			expect(await run(fixture, 'plan', employees(''))).toEqual(planned);
+			const applied = await run(fixture, 'apply', employees(''));
+			expect([applied.status, applied.output]).toEqual([
+				0,
+				expect.not.stringContaining('pk_employees'),
+			]);
+			// Another change is applied, and the key stays the same object.
+			const more = await run(fixture, 'apply', employees(constraint()));
+			expect([more.status, more.output]).toEqual([
+				0,
+				expect.stringContaining('completed'),
+			]);
+			const { rows } = await fixture.pool.query(
+				`SELECT 1 FROM pg_constraint WHERE conrelid = '"${fixture.schema}".employees'::regclass AND conname = 'employees_pair'`,
+			);
+			expect(rows).toHaveLength(1);
+			expect(await key()).toEqual(before);
+		}, 120_000);
 
 		it('reports a missing and a different constraint as errors of verify', async () => {
 			const fixture = await managed();
@@ -5832,6 +5886,285 @@ void dbSchema.tables.parents.child;
 			},
 		);
 
+		it('reports the options of a key that a schema cannot declare, and leaves the key (#2165)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.plain (id integer PRIMARY KEY, code text UNIQUE);
+				CREATE TABLE $S.keyed (id integer CONSTRAINT k_id PRIMARY KEY DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE $S.covered (id integer, extra integer, CONSTRAINT c_id PRIMARY KEY (id) INCLUDE (extra));
+				CREATE TABLE $S.badges (id integer PRIMARY KEY, code integer CONSTRAINT b_code UNIQUE DEFERRABLE);
+				CREATE TABLE $S.twice (id integer PRIMARY KEY, code integer CONSTRAINT t_plain UNIQUE);
+				ALTER TABLE $S.twice ADD CONSTRAINT t_later UNIQUE (code) DEFERRABLE;
+				CREATE TABLE $S.nulls (id integer PRIMARY KEY, code integer, note text, CONSTRAINT n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note, id));`);
+			const { adapter, declaration } = await declared(source);
+			const said = [
+				'The database has DEFERRABLE on the UNIQUE constraint "b_code" of "badges", which the schema does not declare',
+				'The database has INCLUDE ("extra") on the primary key "c_id" of "covered", which the schema does not declare',
+				'The database has INCLUDE ("note", "id"), NULLS NOT DISTINCT on the UNIQUE constraint "n_code" of "nulls", which the schema does not declare',
+				'The database has DEFERRABLE on the UNIQUE constraint "t_later" of "twice", which the schema does not declare',
+				'The database has DEFERRABLE INITIALLY DEFERRED on the primary key "k_id" of "keyed", which the schema does not declare',
+			];
+			const target = physical(declaration, source, 'preserve');
+			const diff = await comparePgDatabaseSchema(adapter, target, {
+				ignoreUnmanagedExtensions: true,
+			});
+			expect(
+				diff.changes
+					.map(({ kind, details }) => ({ kind, details }))
+					.sort((left, right) => (left.details < right.details ? -1 : 1)),
+			).toEqual(
+				[...said]
+					.sort()
+					.map((details) => ({ kind: 'key_option_mismatch', details })),
+			);
+			expect(generateMigrationSQL(diff)).toEqual([]);
+			expect(generateDownSQL(diff)).toEqual([]);
+			expect(managedSchemaDiff(diff).changes).toEqual([]);
+			// The model of introspect() has these options.
+			const observed = await adapter.introspect({ schema: source });
+			expect(await changes(observed, source)).toEqual([]);
+			const pool = await getTestPool();
+			await pool.query(`
+				ALTER TABLE "${source}".badges DROP CONSTRAINT b_code, ADD CONSTRAINT b_code UNIQUE (code);
+				ALTER TABLE "${source}".keyed RENAME CONSTRAINT k_id TO renamed;
+				ALTER TABLE "${source}".nulls DROP CONSTRAINT n_code, ADD CONSTRAINT n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (id);
+				ALTER TABLE "${source}".covered DROP CONSTRAINT c_id`);
+			const nullsOptions = [
+				'The database has INCLUDE ("id"), NULLS NOT DISTINCT on the UNIQUE constraint "n_code" of "nulls", which the schema does not declare',
+				'The schema has INCLUDE ("note", "id"), NULLS NOT DISTINCT on the UNIQUE constraint "n_code" of "nulls", which the database does not have',
+			];
+			const later = [
+				'The schema has DEFERRABLE on the UNIQUE constraint "b_code" of "badges", which the database does not have',
+				'Add primary key (id)',
+				...nullsOptions,
+			];
+			expect((await changes(observed, source)).sort()).toEqual(
+				[...later].sort(),
+			);
+			const offline = compareSchemata(
+				physical(observed, source, 'preserve'),
+				physical(
+					await adapter.introspect({ schema: source }),
+					source,
+					'preserve',
+				),
+			);
+			expect(offline.changes.map(({ details }) => details).sort()).toEqual(
+				[...later].sort(),
+			);
+			const result = verifyFromDiff(diff, [], []);
+			expect(result.valid).toBe(true);
+			expect(
+				result.issues.map(({ severity, type }) => [severity, type]),
+			).toEqual(said.map(() => ['warning', 'key_option_mismatch']));
+		});
+
+		it('restores a removed key with its options (#2171)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.nulls (ref integer, code integer, note text, CONSTRAINT n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note, ref) DEFERRABLE);
+				CREATE TABLE $S.keyed (ref integer, area integer, extra integer, CONSTRAINT k_id PRIMARY KEY (ref, area) INCLUDE (extra) DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE $S.replaced (ref integer CONSTRAINT r_id PRIMARY KEY DEFERRABLE, code integer NOT NULL);
+				CREATE TABLE $S.ordinary (ref integer CONSTRAINT o_id PRIMARY KEY, code integer CONSTRAINT o_code UNIQUE);
+				CREATE TABLE $S.lost (ref integer CONSTRAINT l_id PRIMARY KEY, code integer, gone integer, CONSTRAINT l_code UNIQUE (code) INCLUDE (gone));
+				CREATE TABLE $S.keyless (ref integer, gone integer, CONSTRAINT kl_id PRIMARY KEY (ref) INCLUDE (gone));
+				CREATE TABLE $S.rooms (room int4range, held daterange, CONSTRAINT t_id PRIMARY KEY (room, held WITHOUT OVERLAPS));
+				CREATE TABLE $S.two (ref integer CONSTRAINT w_id PRIMARY KEY, code integer, "select" integer, gone integer, more integer, CONSTRAINT w_code UNIQUE (code) INCLUDE ("select") DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE $S.several (ref integer, kept integer, gone integer, more integer, CONSTRAINT s_id PRIMARY KEY (ref) INCLUDE (gone, kept, more))`);
+			const pool = await getTestPool();
+			const adapter = createPgAdapter(pool, { schemaName: source });
+			const nullable = { type: 'integer', nullable: true } as const;
+			const model = schema({
+				nulls: {
+					ref: nullable,
+					code: nullable,
+					note: { type: 'text', nullable: true },
+				},
+				keyed: { ref: 'integer', area: 'integer', extra: nullable },
+				replaced: {
+					ref: 'integer',
+					code: { type: 'integer', primaryKey: true },
+				},
+				ordinary: { ref: 'integer', code: nullable },
+				lost: { ref: { type: 'integer', primaryKey: true }, code: nullable },
+				keyless: { ref: 'integer' },
+				rooms: {
+					room: { type: 'string', dbType: 'int4range' },
+					held: { type: 'string', dbType: 'daterange' },
+				},
+				two: { ref: 'integer', code: nullable, select: nullable },
+				several: { ref: 'integer', kept: nullable },
+			}).model;
+			const keys = async () =>
+				(
+					await pool.query<{ key: string }>(
+						`SELECT conname || ' ' || pg_get_constraintdef(oid) AS key FROM pg_constraint
+						 WHERE connamespace = $1::regnamespace AND contype IN ('p', 'u') ORDER BY conname`,
+						[`"${source}"`],
+					)
+				).rows.map(({ key }) => key);
+			const before = await keys();
+			const diff = await comparePgDatabaseSchema(
+				adapter,
+				createPgPhysicalModel({ mode: 'logical', model, schema: source }),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			const options = { includeDestructive: true };
+			const down = generateDownSQL(diff, options);
+			expect(down.filter((line) => line.startsWith('--')).sort()).toEqual([
+				'-- WARNING: Cannot reverse alter_column_unique "lost"."l_code" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_column "keyless"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "lost"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "several"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "several"."more" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "two"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_column "two"."more" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_primary_key "keyless"."kl_id" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_primary_key "several"."s_id" -- this migration also removes "gone", "more"',
+			]);
+			for (const statement of generateMigrationSQL(diff, options))
+				await pool.query(statement);
+			expect(await keys()).toEqual([
+				'l_id PRIMARY KEY (ref)',
+				'pk_replaced PRIMARY KEY (code)',
+			]);
+			for (const statement of down) await pool.query(statement);
+			expect(await keys()).toEqual(
+				before.filter((key) => !/^(l_code|kl_id|s_id) /.test(key)),
+			);
+			expect(before).toEqual([
+				'k_id PRIMARY KEY (ref, area) INCLUDE (extra) DEFERRABLE INITIALLY DEFERRED',
+				'kl_id PRIMARY KEY (ref) INCLUDE (gone)',
+				'l_code UNIQUE (code) INCLUDE (gone)',
+				'l_id PRIMARY KEY (ref)',
+				'n_code UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note, ref) DEFERRABLE',
+				'o_code UNIQUE (code)',
+				'o_id PRIMARY KEY (ref)',
+				'r_id PRIMARY KEY (ref) DEFERRABLE',
+				's_id PRIMARY KEY (ref) INCLUDE (gone, kept, more)',
+				't_id PRIMARY KEY (room, held WITHOUT OVERLAPS)',
+				'w_code UNIQUE (code) INCLUDE ("select") DEFERRABLE INITIALLY DEFERRED',
+				'w_id PRIMARY KEY (ref)',
+			]);
+		});
+
+		it('does not give a partition back a key on a column that its parent lost (#2171)', async () => {
+			const source = await database(`
+				CREATE TABLE $S.parent (ref integer, code integer, gone integer, CONSTRAINT p_id PRIMARY KEY (ref) INCLUDE (gone)) PARTITION BY RANGE (ref);
+				CREATE TABLE $S.part PARTITION OF $S.parent FOR VALUES FROM (0) TO (10);
+				ALTER TABLE $S.part ADD CONSTRAINT part_one UNIQUE (code) INCLUDE (gone), ADD CONSTRAINT part_two UNIQUE (code, ref) INCLUDE (gone);
+				CREATE TABLE $S.other (code integer, gone integer, note text, CONSTRAINT other_one UNIQUE (code) INCLUDE (note, gone), CONSTRAINT other_two UNIQUE (code, note) INCLUDE (gone))`);
+			const adapter = createPgAdapter(await getTestPool(), {
+				schemaName: source,
+			});
+			const live = await adapter.introspect({ schema: source });
+			const tables = new Map(
+				[...live.tables].map(([name, { primaryKey: _key, ...table }]) => [
+					name,
+					{
+						...table,
+						columns: table.columns.flatMap(({ unique: _unique, ...column }) =>
+							column.name === 'gone' && name !== 'other' ? [] : [column],
+						),
+					},
+				]),
+			);
+			const diff = await comparePgDatabaseSchema(
+				adapter,
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: new ModelIRImpl(tables, new Map()),
+					schema: source,
+				}),
+				{ ignoreUnmanagedExtensions: true },
+			);
+			const down = generateDownSQL(diff, { includeDestructive: true });
+			expect([...down].sort()).toEqual([
+				'-- WARNING: Cannot reverse alter_column_unique "part"."part_one" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_column "parent"."gone" -- column data was lost',
+				'-- WARNING: Cannot reverse drop_primary_key "parent"."p_id" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_primary_key "part"."part_pkey" -- this migration also removes "gone"',
+				'-- WARNING: Cannot reverse drop_unique_constraint "part"."part_two" -- this migration also removes "gone"',
+				`ALTER TABLE "${source}"."other" ADD CONSTRAINT "other_one" UNIQUE ("code") INCLUDE ("note", "gone");`,
+				`ALTER TABLE "${source}"."other" ADD CONSTRAINT "other_two" UNIQUE ("code", "note") INCLUDE ("gone");`,
+			]);
+		});
+
+		it.each(
+			(['on', 'off'] as const).flatMap((read) =>
+				(['on', 'off'] as const).map((write) => ({ read, write })),
+			),
+		)(
+			'keeps a default whose text holds SQL tokens, standard_conforming_strings $read then $write (#2092)',
+			async ({ read, write }) => {
+				const source = await database(`
+					CREATE TABLE $S.notes (
+						id integer PRIMARY KEY,
+						slash text DEFAULT 'C:\\temp',
+						quoted text DEFAULT 'it''s \\ here',
+						semi text DEFAULT 'a; b',
+						dash text DEFAULT 'a -- b',
+						comment text DEFAULT 'a /* b */',
+						dollar text DEFAULT '$$',
+						called text DEFAULT concat('a;', 'b'),
+						two text DEFAULT concat('C:\\in', 'D:\\out'),
+						CONSTRAINT notes_slash CHECK (slash <> 'x\\y')
+					)`);
+				const connect = (setting: string) => {
+					const pool = new Pool({
+						connectionString: process.env.DATABASE_URL,
+						max: 1,
+						options: `-c standard_conforming_strings=${setting}`,
+					});
+					onTestFinished(() => pool.end());
+					return pool;
+				};
+				const exported = await getSchemaFromDb(
+					createPgAdapter(connect(read), { schemaName: source }),
+					{ schema: source },
+				);
+				expect(exported.warnings ?? []).toEqual([]);
+				const { model } = schema(
+					exported.definition,
+					exported.constraints,
+					undefined,
+					exported.extras,
+				);
+				expect(await changes(model, source)).toEqual([]);
+				const statements = schemaStatements(
+					generateDDL(physical(model, source, 'preserve')),
+				);
+				const target = connect(write);
+				await target.query(
+					`DROP SCHEMA "${source}" CASCADE; CREATE SCHEMA "${source}"`,
+				);
+				for (const statement of statements) await target.query(statement);
+				expect(
+					(await target.query('SHOW standard_conforming_strings')).rows,
+				).toEqual([{ standard_conforming_strings: write }]);
+				const pool = await getTestPool();
+				await pool.query(`INSERT INTO "${source}".notes (id) VALUES (1)`);
+				expect(
+					(await pool.query(`SELECT * FROM "${source}".notes`)).rows,
+				).toEqual([
+					{
+						id: 1,
+						slash: 'C:\\temp',
+						quoted: "it's \\ here",
+						semi: 'a; b',
+						dash: 'a -- b',
+						comment: 'a /* b */',
+						dollar: '$$',
+						called: 'a;b',
+						two: 'C:\\inD:\\out',
+					},
+				]);
+				await expect(
+					pool.query(
+						`INSERT INTO "${source}".notes (id, slash) VALUES (2, 'x\\y')`,
+					),
+				).rejects.toMatchObject({ constraint: 'notes_slash' });
+			},
+		);
+
 		it('writes no dbType for a type that the DDL gives without it', async () => {
 			const source = await database(
 				'CREATE TABLE $S.notes (id integer PRIMARY KEY, body text NOT NULL, ref uuid NOT NULL, data jsonb NOT NULL)',
@@ -5921,29 +6254,16 @@ void dbSchema.tables.parents.child;
 					CREATE TABLE $S.uses (id integer PRIMARY KEY, word_id text DEFAULT 'a\\b' REFERENCES $S.words)`);
 				const before = await columnsOf(source);
 				const result = await declared(source);
-				expect(
-					result.read.warnings?.filter((text) => text.includes('default')),
-				).toEqual([
-					`Column "other_code" of table "nodes" has a default that is left out of the schema, because the DDL emitter rejected it: Unsafe SQL expression in column default: contains forbidden characters (;, --, /*, */, "$$" (dollar-quoted strings), \\). Value: "'a\\b'::character varying". A comparison with this schema proposes to remove it.`,
-					`Column "word_id" of table "uses" has a default that is left out of the schema, because the DDL emitter rejected it: Unsafe SQL expression in column default: contains forbidden characters (;, --, /*, */, "$$" (dollar-quoted strings), \\). Value: "'a\\b'::text". A comparison with this schema proposes to remove it.`,
-				]);
-				expect(await changes(result[route], source)).toEqual([
-					`Change default of "other_code" from 'a\\b'::character varying to none`,
-					`Change default of "word_id" from 'a\\b'::text to none`,
-				]);
+				expect(result.read.warnings ?? []).toEqual([]);
+				expect(await changes(result[route], source)).toEqual([]);
 				expect(
 					result.read.model
 						.getTable('uses')
 						?.columns.find(({ name }) => name === 'word_id')?.default,
-				).toEqual({ sql: "'a\\b'::text" });
+				).toEqual({ sql: "E'a\\\\b'::text" });
 				const pool = await copy(result[route], source);
-				expect(await columnsOf(source)).toEqual(
-					before.map((column) =>
-						['nodes.other_code', 'uses.word_id'].includes(column.name)
-							? { ...column, value: null }
-							: column,
-					),
-				);
+				expect(await columnsOf(source)).toEqual(before);
+				await pool.query(`INSERT INTO "${source}".areas VALUES ('a\\b')`);
 				await pool.query(
 					`INSERT INTO "${source}".nodes (id, up_id) VALUES (0, NULL), (1, NULL), (2, 1)`,
 				);
@@ -7439,7 +7759,14 @@ saved | select moods`.all(),
 					default: 'roleNo',
 					objects: [`function ${source}.f()`],
 				};
-				expect(read.extras?.boundTo?.uses).toEqual([use]);
+				const child = {
+					table: 'children',
+					default: 'parentCode',
+					objects: [`function ${source}.t(text)`],
+				};
+				expect(read.extras?.boundTo?.uses).toEqual(
+					name === 'EmployeeRoles' ? [use, child] : [child, use],
+				);
 				expect(
 					read.model.boundTo?.uses.map((item) => [item.table, item.objects]),
 				).toEqual(
@@ -7467,10 +7794,11 @@ saved | select moods`.all(),
 				).toThrow(
 					`- default of column "role_no" of table "employee_roles": function ${source}.f()`,
 				);
-				const { [table]: roles, ...others } = read.definition as Record<
-					string,
-					object
-				>;
+				const {
+					[table]: roles,
+					children: _child,
+					...others
+				} = read.definition as Record<string, object>;
 				const { roleNo: _, ...kept } = roles as Record<string, object>;
 				const without = schema(
 					{ ...others, [table]: kept } as never,
@@ -7658,9 +7986,9 @@ saved | select moods`.all(),
 						'For each item',
 					].join('\n'),
 				);
-			expect(() => generateDDL(physical(model, source, 'preserve'))).toThrow(
-				'Unsafe SQL expression in ddl-generator default',
-			);
+			expect(
+				generateDDL(physical(model, source, 'preserve')).join('\n'),
+			).toContain(`DEFAULT E'a\\\\b'::${source}.mood`);
 		});
 	});
 
@@ -8961,21 +9289,16 @@ n | select code, ascendant.code as above`.all(),
 			});
 		});
 
-		it('names the sequence of a default that is left out', async () => {
+		it('names the sequence of a default when the export has no copy of it', async () => {
 			const source = await database(`
 				CREATE TABLE $S.target (n integer PRIMARY KEY);
 				CREATE TABLE $S.owner (n integer PRIMARY KEY);
 				CREATE SEQUENCE $S.numbers OWNED BY $S.owner.n;
 				CREATE TABLE $S.items (n integer PRIMARY KEY, target_n integer NOT NULL
 					DEFAULT (nextval('$S.numbers') + length('a\\b')) REFERENCES $S.target);`);
-			const said = await warnings(source, { tables: ['items', 'target'] });
-			expect(said).toHaveLength(2);
-			expect(said[0]).toContain(
-				'Column "target_n" of table "items" has a default that is left out of the schema',
-			);
-			expect(said[1]).toBe(
+			expect(await warnings(source, { tables: ['items', 'target'] })).toEqual([
 				'A copy does not have the sequence "numbers", which belongs to column "n" of table "owner". A default that takes its numbers from it needs it.',
-			);
+			]);
 		});
 
 		it('names the order of the index of an EXCLUDE constraint', async () => {

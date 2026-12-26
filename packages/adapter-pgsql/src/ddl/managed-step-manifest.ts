@@ -930,6 +930,7 @@ export function assertDeclarableChangeKind(
 	| 'enum_value_order'
 	| 'extension_schema_mismatch'
 	| 'unique_constraint_mismatch'
+	| 'key_option_mismatch'
 	| 'policy_roles_undeclared'
 > {
 	switch (kind) {
@@ -944,6 +945,7 @@ export function assertDeclarableChangeKind(
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 		case 'policy_roles_undeclared':
 			throw new Error(
 				`generator planning refuses ${kind}: it is diagnostic-only and non-declarable`,
@@ -1193,6 +1195,7 @@ export function addressForChange(input: {
 		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 		case 'policy_roles_undeclared':
 			throw new Error(
 				`generator planning refuses ${change.kind}: it is diagnostic-only and non-declarable`,
