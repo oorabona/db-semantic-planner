@@ -265,7 +265,7 @@ describe('#1624 GUI NQL programs', () => {
 	it('shows the values a statement took from an earlier one', async () => {
 		const result = await run(`${boundWrite}\nw | select id`);
 
-		expect(result.params).toEqual([[11], [11]]);
+		expect(result.params).toEqual([[11], ['[{"c0":"11"}]']]);
 	});
 
 	it('counts the rows of a last write that returns none', async () => {

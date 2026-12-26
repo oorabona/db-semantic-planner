@@ -160,12 +160,19 @@ describe('redactParams', () => {
 		// The base64 text is {Bearer abc}.
 		['an array cell', '[{"c0":["e0JlYXJlciBhYmN9","AAAA","UTF8"]}]'],
 		['a document', '[{"c0":"{\\"token\\": \\"abc\\"}"}]'],
+		['a number with spaces', '[{"c0":" 4111111111111111 "}]'],
+		['a number with a decimal point', '[{"c0":"1234567890123.0"}]'],
+		[
+			'the text and the binary form of an array',
+			'[{"c0":["e30=","AAAA","UTF8"]}]',
+		],
 	])('replaces the rows of a bind as a whole for %s (#2183)', (_, rows) => {
 		const sent = [rows, 'kept', 3];
 		const patterns = [
 			...DEFAULT_REDACTION_PATTERNS,
 			/^\{Bearer /,
 			/^\{"token":"abc"\}$/,
+			/^\["e30=",/,
 		];
 		expect(redactParams(sent, { patterns })).toEqual(['[REDACTED]', 'kept', 3]);
 		expect(sent).toEqual([rows, 'kept', 3]);
@@ -176,6 +183,9 @@ describe('redactParams', () => {
 		['another key', '[{"c0":"Bearer abc","name":"Bearer abc"}]'],
 		['another value', '[{"c0":"Bearer abc","c1":{"a":1}}]'],
 		['a list of texts', '["Bearer abc"]'],
+		// The base64 text is Bearer abc.
+		['a list in a cell', '[{"c0":["QmVhcmVyIGFiYw=="]}]'],
+		['rows of two widths', '[{"c0":"Bearer abc"},{"c0":"a","c1":"b"}]'],
 		['a document', '{"c0":"Bearer abc"}'],
 		['a text that is not JSON', '[{"c0":"Bearer abc"'],
 	])('keeps %s in which no whole value matches (#2183)', (_, value) => {

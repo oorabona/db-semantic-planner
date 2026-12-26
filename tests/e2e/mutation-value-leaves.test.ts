@@ -8739,6 +8739,22 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					),
 				),
 			).toBe(true);
+			const boundRows = (column: 'id' | 'doc') =>
+				[...observers.values()].flatMap((query) =>
+					query.mock.calls.flatMap(([body, values]: readonly unknown[]) =>
+						submittedSql(body)?.startsWith(`WITH written(${column})`)
+							? [
+									JSON.parse(
+										((body as { values?: unknown[] }).values ??
+											(values as unknown[]))[0] as string,
+									) as { c0: string }[],
+								]
+							: [],
+					),
+				);
+			expect(boundRows('doc')).toStrictEqual([
+				ids.map(() => ({ c0: escaped })),
+			]);
 			expect((await client.query(`SELECT 1 FROM ${scope}.docs`)).rowCount).toBe(
 				0,
 			);
@@ -8759,6 +8775,10 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					),
 			);
 			expect(materializedIds).toHaveLength(2);
+			for (const rows of boundRows('id'))
+				expect(rows.map(({ c0 }) => c0).sort()).toStrictEqual(
+					ids.map(String).sort(),
+				);
 			for (const sql of materializedIds) {
 				expect(sql).toMatch(/nql_binding_input\(c0 (?:int4|integer)\)/);
 			}

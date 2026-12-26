@@ -3811,8 +3811,21 @@ function returnedRowsRelation(
 						from: [source],
 					})
 				: verifiedArrayRows(source, cells, labels),
-		parameters: [JSON.stringify(rows)],
+		parameters: [boundRowsText(name, rows)],
 	};
+}
+
+function boundRowsText(name: string, rows: readonly object[]): string {
+	try {
+		return JSON.stringify(rows);
+	} catch (error) {
+		// The only failure on plain texts: the longest string of the engine.
+		if (!(error instanceof RangeError)) throw error;
+		throw new InvalidOperationError(
+			`NQL binding ${name}`,
+			'its rows are longer than one JavaScript string, about 512 MB. Bind fewer columns or rows, or copy rows with one insert ... from statement',
+		);
+	}
 }
 
 function returnedArrayCell(
