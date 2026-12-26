@@ -245,6 +245,23 @@ it.each([
 	expect(tag.plan).toBeUndefined();
 });
 
+it.each([
+	[
+		'with q as (w | select id) q | select id',
+		'WITH w AS (UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS id), q AS (SELECT w.id FROM w) SELECT q.id FROM q',
+	],
+	[
+		'users | select id | except w',
+		'WITH w AS (UPDATE users SET name = $1 WHERE users.id = $2 RETURNING users.id AS id) SELECT users.id FROM users EXCEPT SELECT w.id FROM w',
+	],
+])('compiles a write followed by %s', async (final, sql) => {
+	const cli = await compileNqlToSql(
+		`update users set name = 'Ada' where id = 2 | select id | bind w\n${final}`,
+		bindingDb.model,
+	);
+	expect([cli.sql, cli.params]).toEqual([sql, ['Ada', 2]]);
+});
+
 it('refuses the relation of a binding after a write in the same statement', async () => {
 	await expect(
 		compileNqlToSql(

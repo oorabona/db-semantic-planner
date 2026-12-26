@@ -1596,7 +1596,9 @@ function runtimeSourceBindingNames(
 
 // Inline read bindings are cheap SQL CTEs. A binding materialized into runtime
 // rows is left out of a statement that does not depend on it, and so is every
-// inline read binding that reads it, unless a table of that name is there.
+// inline read binding that reads it. With a last statement that is not a `with`
+// or a set operation, such a binding stays when it can read a table of that name:
+// the program ran before, and its SQL does not change.
 function visibleBindings(
 	source: ReadonlyMap<string, QueryIntent>,
 	sourceBundle: CompiledNqlQuery,
@@ -1615,8 +1617,11 @@ function visibleBindings(
 	const dependencies = new Set(bindingDependencies);
 	const isHidden = (name: string) =>
 		runtimeSourceBindings.has(name) && !dependencies.has(name);
+	const ranBefore =
+		sourceBundle.cteQuery === undefined &&
+		sourceBundle.setOperation === undefined;
 	const isUnknown = (name: string) =>
-		isHidden(name) && model.getTable(name) === undefined;
+		isHidden(name) && !(ranBefore && model.getTable(name) !== undefined);
 	const hidden = new Set([...runtimeSourceBindings].filter(isHidden));
 	for (const step of sourceBundle.nqlProgramSequence ?? []) {
 		const reads = (step as NqlProgramSequenceStepWithDependencies)

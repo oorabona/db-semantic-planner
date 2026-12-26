@@ -1695,7 +1695,6 @@ with q as (old | where n = 2 | select id), now as (numbers | where id in (q | se
 	const TWO_NINES =
 		'update numbers set n = 9 where id > 1 | select n | bind w\n';
 	const NINE_N = `${NINE} | select n | bind w\n`;
-	const ONE_AND_NINE = `${NINE} | select id | bind v\nupdate numbers set n = 1 where id = 1 | select n | bind w\n`;
 	const NEW_NINE =
 		'insert into numbers set id = 4, n = 9, team_id = 1 | select n | bind w\n';
 	const KEPT = `numbers | where id = 2 | select n | bind old\n${NINE} | select id | bind w\n`;
@@ -1704,8 +1703,8 @@ with q as (old | where n = 2 | select id), now as (numbers | where id in (q | se
 		['union all (w | select id)', WRITTEN, 'numbers | select n', [1, 1, 2, 9]],
 		['intersect (w | select n)', TWO_NINES, 'numbers | select n', [9]],
 		['intersect all (w | select n)', TWO_NINES, 'numbers | select n', [9, 9]],
-		['except (w | select n)', ONE_AND_NINE, 'numbers | select n', [9]],
-		['except all (w | select n)', ONE_AND_NINE, 'numbers | select n', [1, 9]],
+		['except (w | select id)', WRITTEN, 'numbers | select n', [1, 9]],
+		['except all (w | select id)', WRITTEN, 'numbers | select n', [1, 1, 9]],
 		['except w', NINE_N, 'numbers | select n', [1]],
 		['union w', NEW_NINE, 'numbers | where id = 1 | select n', [1, 9]],
 		[
