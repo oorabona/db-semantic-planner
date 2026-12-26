@@ -344,7 +344,7 @@ keep every value. See [the rows of a binding](../nql/index.md#typescript-tag-mut
 
 ### An array in an ordered and locked bind
 
-The last case above needs no special setting. `dbsp repl` ran such a program up to `@dbsp/cli` 9.0.0; it now refuses it,
+The last case above needs no special setting. `dbsp repl` ran such a program up to `@dbsp/cli` 9.1.0; it now refuses it,
 as `orm.nql` does. Here `skills` is a `text[]`:
 
 ```text
