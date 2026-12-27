@@ -37,6 +37,7 @@ jobs:
       - run: pnpm -C packages/nql build
       - run: pnpm -C packages/core build
       - run: pnpm -C packages/adapter-pgsql build
+      - run: pnpm -C packages/adapter-sqlite build
       - run: pnpm biome check
       - run: pnpm typecheck
       # Workspace-wide, never a hand-written list of packages: this step used to
@@ -164,6 +165,7 @@ jobs:
       - run: pnpm -C packages/nql build
       - run: pnpm -C packages/core build
       - run: pnpm -C packages/adapter-pgsql build
+      - run: pnpm -C packages/adapter-sqlite build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: coverage-unit
@@ -207,6 +209,7 @@ jobs:
       - run: pnpm -C packages/nql build
       - run: pnpm -C packages/core build
       - run: pnpm -C packages/adapter-pgsql build
+      - run: pnpm -C packages/adapter-sqlite build
       - name: Run the unit suites with cache verification
         run: |
           export DBSP_COMPILE_CACHE_RECEIPTS="$RUNNER_TEMP/receipts"

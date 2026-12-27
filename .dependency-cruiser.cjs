@@ -47,6 +47,7 @@ const allowed = {
 	nql: ['types'],
 	core: ['types', 'nql'],
 	'adapter-pgsql': ['types', 'core'],
+	'adapter-sqlite': ['types', 'core', 'adapter-pgsql'],
 };
 const forbidden = [];
 for (const source of packages) {
@@ -56,7 +57,8 @@ for (const source of packages) {
 		if (
 			(Object.hasOwn(allowed, source.name) &&
 				!allowed[source.name].includes(target.name)) ||
-			(source.name === 'mcp-server' && target.name === 'adapter-pgsql')
+			(source.name === 'mcp-server' && target.name === 'adapter-pgsql') ||
+			target.name === 'adapter-sqlite'
 		) {
 			const name = edge;
 			forbidden.push({
@@ -98,6 +100,24 @@ for (const source of packages) {
 	}
 }
 forbidden.push(
+	{
+		name: 'adapter-sqlite-pgsql-internal-only',
+		severity: 'error',
+		from: { path: '^packages/adapter-sqlite/' },
+		to: {
+			path: '^(packages/adapter-pgsql/|@dbsp/adapter-pgsql(?:/|$))',
+			pathNot: '^packages/adapter-pgsql/src/internal\\.ts$',
+		},
+	},
+	{
+		name: 'adapter-sqlite-no-relative-pgsql-internal',
+		severity: 'error',
+		from: { path: '^packages/adapter-sqlite/' },
+		to: {
+			path: '^packages/adapter-pgsql/src/internal\\.ts$',
+			dependencyTypesNot: ['aliased-tsconfig-paths'],
+		},
+	},
 	{
 		name: 'workspace-no-non-package-json',
 		severity: 'error',

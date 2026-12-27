@@ -1,0 +1,33 @@
+{
+	"name": "@dbsp/adapter-sqlite",
+	"version": "0.0.0",
+	"description": "SQLite adapter for db-semantic-planner",
+	"private": true,
+	"license": "MIT",
+	"type": "module",
+	"engines": {
+		"node": "^22.16.0 || >=24"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"scripts": {
+		"build": "tsup",
+		"test": "vitest run",
+		"typecheck": "tsc --noEmit"
+	},
+	"dependencies": {
+		"@dbsp/adapter-pgsql": "workspace:*",
+		"@dbsp/core": "workspace:*",
+		"@dbsp/types": "workspace:*"
+	},
+	"devDependencies": {
+		"@types/node": "catalog:",
+		"tsup": "catalog:",
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	}
+}

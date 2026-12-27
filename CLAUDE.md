@@ -72,9 +72,10 @@ const usersFromRef = await orm
 | Package | May Import | Must NOT Import |
 |---------|------------|-----------------|
 | `packages/types` | — | everything else |
-| `packages/nql` | `types` | `core`, `adapter-pgsql` |
-| `packages/core` | `types`, `nql` | `adapter-pgsql` |
-| `packages/adapter-pgsql` | `types`, `core` | — |
+| `packages/nql` | `types` | `core`, either adapter |
+| `packages/core` | `types`, `nql` | either adapter |
+| `packages/adapter-pgsql` | `types`, `core` | `adapter-sqlite` |
+| `packages/adapter-sqlite` | `types`, `core`, `@dbsp/adapter-pgsql/internal` | other workspace entry points |
 
 The rule that matters is the last column: **core must not reach for an adapter.** Core is not
 dependency-free — `core/src/dx/nql.ts` imports `@dbsp/nql`, and both it and `nql` import `@dbsp/types`
@@ -114,6 +115,7 @@ dependency-free — `core/src/dx/nql.ts` imports `@dbsp/nql`, and both it and `n
 |-------|---------|-------------|--------|
 | `core` | `packages/core` | Schema, Query AST, Planner, DX layer, Adapter interface | Complete |
 | `adapter` | `packages/adapter-pgsql` | SQL compiler, PgAdapter, PostgreSQL-native | Complete |
+| `adapter-sqlite` | `packages/adapter-sqlite` | Private SQLite workspace package | Database opening |
 
 ## Tech Stack
 
@@ -181,6 +183,21 @@ The adapter compiles `PlanReport` into parameterized SQL strings using an intern
 | Parameterized queries | All user values use `$N` positional parameters |
 | Identifier quoting | All table/column/schema names double-quoted |
 | No raw SQL in compiler | The compiler builds SQL strings from the plan AST |
+
+### SQLite Adapter (`packages/adapter-sqlite`)
+
+The private package uses Node's built-in `node:sqlite` driver and requires Node 22.16 on the 22 line or Node 24 and later. No other workspace package imports it. `openSqliteDatabase(path)` returns a `DatabaseSync` that the caller owns and closes. It defaults to an in-memory database. Schema code uses `DatabaseSync` from `node:sqlite` and runs statements with `database.prepare(sql)`.
+
+```typescript
+import { openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  console.log(database.prepare('SELECT ? AS name').get('Ada')); // { name: 'Ada' }
+} finally {
+  database.close();
+}
+```
 
 ### Database Decisions
 
@@ -297,7 +314,7 @@ type Dump = {
 ## Build Order
 
 ```
-packages/types → packages/nql → packages/core → packages/adapter-pgsql
+packages/types → packages/nql → packages/core → packages/adapter-pgsql → packages/adapter-sqlite
 ```
 
 Each step consumes the previous one's `dist/`, so building out of order fails with errors that read
@@ -314,6 +331,7 @@ pnpm -C packages/types build
 pnpm -C packages/nql build
 pnpm -C packages/core build
 pnpm -C packages/adapter-pgsql build
+pnpm -C packages/adapter-sqlite build
 ```
 
 Run tests:
