@@ -36,7 +36,7 @@ interface Token {
 	readonly depth: number;
 }
 
-function trimSqliteWhitespace(sql: string): string {
+export function trimSqliteWhitespace(sql: string): string {
 	return sql.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
 }
 
@@ -182,12 +182,11 @@ export function readTableSql(sql: string) {
 	const tokens = tokenize(sql);
 	const checks: ObservedCheck[] = [];
 	const unread: { object?: string; reason: string }[] = [];
+	const conflictPolicies: { object: string; policy: string }[] = [];
 	const collatedColumns = new Set<string>();
 	const unreadForeignKeys = new Map<string, string>();
-	const unreadUniqueKeys = new Set<string>();
 	let autoincrement = false;
 	let uniqueClauses = 0;
-	let unreadPrimaryKey = false;
 	let start =
 		tokens.findIndex((token) => token.depth === 0 && punctuation(token, '(')) +
 		1;
@@ -312,16 +311,14 @@ export function readTableSql(sql: string) {
 				}
 				break;
 			case 'on':
-				if (word(next, 'conflict') && !word(tokens[index + 2], 'abort')) {
-					if (key?.kind === 'PRIMARY KEY') unreadPrimaryKey = true;
-					if (key?.kind === 'UNIQUE')
-						unreadUniqueKeys.add(keySignature(key.columns));
-					unread.push({
-						...(key === undefined
-							? {}
-							: { object: `${key.kind} (${key.columns.join(', ')})` }),
-						reason:
-							'has an ON CONFLICT policy the SQLite adapter does not read',
+				if (
+					word(next, 'conflict') &&
+					!word(tokens[index + 2], 'abort') &&
+					key
+				) {
+					conflictPolicies.push({
+						object: `${key.kind} (${key.columns.join(', ')})`,
+						policy: tokens[index + 2]?.value.toUpperCase() ?? '',
 					});
 				}
 				break;
@@ -332,10 +329,9 @@ export function readTableSql(sql: string) {
 		autoincrement,
 		uniqueClauses,
 		unread,
+		conflictPolicies,
 		collatedColumns,
 		unreadForeignKeys,
-		unreadUniqueKeys,
-		unreadPrimaryKey,
 	};
 }
 

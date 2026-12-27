@@ -14,6 +14,7 @@ export {
 	type GenerateDDLOptions,
 	generateDDL,
 } from './ddl/ddl-generator.js';
+export { shouldEmitAutoFkIndex } from './ddl/fk-index-coverage.js';
 export { foreignKeyDifference } from './ddl/foreign-key-definition.js';
 export { provePgIndexDefinition } from './ddl/index-definition-proof.js';
 export {
