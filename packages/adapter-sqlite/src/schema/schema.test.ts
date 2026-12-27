@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { constants, DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ref, schema } from '@dbsp/core';
 import { describe, expect, it, vi } from 'vitest';
@@ -861,11 +861,14 @@ describe('SQLite schema', () => {
 	});
 
 	it('reads the same catalogue on a caller connection configured for bigint rows and arrays', (test) => {
-		const database = new DatabaseSync(':memory:', {
-			readBigInts: true,
-			returnArrays: true,
+		const database = open(test);
+		const prepare = database.prepare.bind(database);
+		vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+			const statement = prepare(sql);
+			statement.setReadBigInts(true);
+			statement.setReturnArrays(true);
+			return statement;
 		});
-		test.onTestFinished(() => database.close());
 		database.exec(`
 			CREATE TABLE departments (id INT NOT NULL PRIMARY KEY);
 			CREATE TABLE employees (id INT REFERENCES departments(id));
@@ -907,14 +910,13 @@ describe('SQLite schema', () => {
 		database.exec(
 			'CREATE TABLE parent (id INT); PRAGMA defer_foreign_keys = ON',
 		);
-		database.setAuthorizer((action, name, value) =>
-			action === constants.SQLITE_PRAGMA &&
-			name === 'defer_foreign_keys' &&
-			value !== null
-				? constants.SQLITE_DENY
-				: constants.SQLITE_OK,
-		);
-		expect(() => introspect(database)).toThrow('not authorized');
+		const exec = database.exec.bind(database);
+		const denied = new Error('Deferred foreign-key setting is read-only');
+		vi.spyOn(database, 'exec').mockImplementation((statement) => {
+			if (/^PRAGMA defer_foreign_keys = ON$/i.test(statement)) throw denied;
+			exec(statement);
+		});
+		expect(() => introspect(database)).toThrow(denied);
 		expect(
 			database.prepare('PRAGMA defer_foreign_keys').get()?.defer_foreign_keys,
 		).toBe(1);
