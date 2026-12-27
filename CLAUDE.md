@@ -186,7 +186,7 @@ The adapter compiles `PlanReport` into parameterized SQL strings using an intern
 
 ### SQLite Adapter (`packages/adapter-sqlite`)
 
-The private package uses Node's built-in `node:sqlite` driver and requires Node 22.16 on the 22 line or Node 24 and later. ARCH-001 keeps its entry point private to `packages/adapter-sqlite` among the packages under `packages/`. `openSqliteDatabase(path)` returns a `DatabaseSync` that the caller owns and closes. It defaults to an in-memory database. The connection's methods follow the running Node version. Schema code uses `DatabaseSync` from `node:sqlite` and runs statements with `database.prepare(sql)`.
+The private package uses Node's built-in `node:sqlite` driver and requires Node 24 or later. ARCH-001 keeps its entry point private to `packages/adapter-sqlite` among the packages under `packages/`. `openSqliteDatabase(path)` returns a `DatabaseSync` that the caller owns and closes. It defaults to an in-memory database. The connection's methods follow the running Node version. Schema code uses `DatabaseSync` from `node:sqlite` and runs statements with `database.prepare(sql)`.
 
 Run the following from `packages/adapter-sqlite` after building the package.
 

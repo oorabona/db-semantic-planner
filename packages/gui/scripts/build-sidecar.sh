@@ -69,7 +69,7 @@ echo "→ Bundling sidecar with esbuild..."
 npx esbuild "$SIDECAR_DIR/index.ts" \
   --bundle \
   --platform=node \
-  --target=node22 \
+  --target=node26 \
   --format=cjs \
   --outfile="$BUNDLE_DIR/sidecar.cjs" \
   --external:pg-native \

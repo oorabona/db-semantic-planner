@@ -1,8 +1,7 @@
 # SQLite adapter
 
-This private workspace package requires Node.js 22.16 or newer on the 22 line,
-or Node.js 24 or newer. The caller owns the database returned by
-`openSqliteDatabase()` and closes it.
+This private workspace package requires Node.js 24 or newer. The caller owns the
+database returned by `openSqliteDatabase()` and closes it.
 
 ## Create and inspect a schema
 
