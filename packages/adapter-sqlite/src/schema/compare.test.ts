@@ -1649,14 +1649,18 @@ describe('SQLite schema comparison', () => {
 				reason: 'Only ascending BINARY column index keys are supported',
 			},
 		]);
-		database.exec(
-			'DROP INDEX parent_expr; ALTER TABLE parent ADD COLUMN amount DECIMAL',
-		);
+		database.exec(`
+			DROP INDEX parent_expr;
+			ALTER TABLE parent RENAME TO provisional_parent;
+			ALTER TABLE provisional_parent RENAME TO "Parent";
+			ALTER TABLE "Parent" RENAME COLUMN id TO "Id";
+			ALTER TABLE "Parent" ADD COLUMN amount DECIMAL;
+		`);
 		const partiallyKnown = compareSchemata(model, introspect(database));
 		expect(partiallyKnown.changes).toStrictEqual(existing.changes);
 		expect(partiallyKnown.refusals).toStrictEqual([
 			{
-				table: 'parent',
+				table: 'Parent',
 				object: 'amount',
 				reason: 'Unsupported declared SQLite type "DECIMAL"',
 			},
@@ -1678,14 +1682,14 @@ describe('SQLite schema comparison', () => {
 		]);
 		expect(changed.refusals).toStrictEqual([
 			{
-				table: 'parent',
+				table: 'Parent',
 				object: 'amount',
 				reason: 'Unsupported declared SQLite type "DECIMAL"',
 			},
 			{
 				table: 'child',
 				object: 'foreign key (parent_id)',
-				reason: 'The referenced SQLite table "parent" is refused',
+				reason: 'The referenced SQLite table "Parent" is refused',
 			},
 		]);
 		database.exec(

@@ -91,7 +91,10 @@ export function compareSchemata(
 		]),
 	);
 	const addresses = new Map(
-		[...live].map(([key, table]) => [key, tableAddress(table)]),
+		[...observed.sqlite].map(([name, facts]) => [
+			sqliteName(name),
+			{ name, columns: namesOf(facts.columns.keys()) },
+		]),
 	);
 	for (const [key, table] of authored) {
 		const previous = addresses.get(key);
