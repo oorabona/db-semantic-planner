@@ -7,20 +7,24 @@ import { closeTestDb, getTestPool } from './testkit/index.js';
 afterAll(closeTestDb);
 
 it('preserves PostgreSQL literal defaults when assigned as bound values in SQLite', async () => {
+	const bytes = Uint8Array.of(87, 0, 255, 42);
 	const definition = schema({
 		values: {
 			amount: { type: 'decimal', dbType: 'numeric(4,2)', default: '1.235' },
+			credit: { type: 'decimal', dbType: 'numeric(4,2)', default: '-1.235' },
+			padded: { type: 'decimal', dbType: 'numeric(4,2)', default: '1.2' },
 			label: { type: 'string', dbType: 'varchar(3)', default: '😀ab ' },
 			bytes: {
 				type: 'string',
 				dbType: 'bytea',
-				default: Uint8Array.of(0, 255),
+				default: new DataView(bytes.buffer, 1, 2),
 			},
 			doc: {
 				type: 'jsonb',
 				default: '{"name":"early","n":9007199254740993,"name":"last"}',
 			},
 			whole: { type: 'bigint', default: '-9223372036854775808' },
+			ceiling: { type: 'bigint', default: '9223372036854775807' },
 			list: {
 				type: 'bigint',
 				dbType: 'int8[]',
@@ -34,52 +38,70 @@ it('preserves PostgreSQL literal defaults when assigned as bound values in SQLit
 	try {
 		await pg.query(`
 			CREATE TEMP TABLE assignments (
-				amount numeric(4,2) DEFAULT 1.235, label varchar(3) DEFAULT '😀ab ',
+				amount numeric(4,2) DEFAULT 1.235, credit numeric(4,2) DEFAULT -1.235,
+				padded numeric(4,2) DEFAULT 1.2, label varchar(3) DEFAULT '😀ab ',
 				bytes bytea DEFAULT '\\x00ff',
 				doc jsonb DEFAULT '{"name":"early","n":9007199254740993,"name":"last"}',
 				whole bigint DEFAULT -9223372036854775808,
+				ceiling bigint DEFAULT 9223372036854775807,
 				list bigint[] DEFAULT ARRAY['-9223372036854775808'::bigint, NULL, '9223372036854775807'::bigint]
 			);
 			INSERT INTO assignments DEFAULT VALUES;
 		`);
 		const pgValues = await pg.query(`
-			SELECT amount::text, label, encode(bytes, 'hex') AS bytes, doc, whole::text,
+			SELECT amount::text, credit::text, padded::text, label, encode(bytes, 'hex') AS bytes,
+			       doc, doc->>'n' AS exact_number, whole::text, ceiling::text,
 			       to_json(list::text[]) AS list
 			FROM assignments
 		`);
 
 		sqlite.exec(`
 			CREATE TABLE assignments (
-				amount decimal_text(4,2), label TEXT, bytes BLOB,
-				doc jsonb_text, whole INTEGER, list list_int8_text
+				amount decimal_text(4,2), credit decimal_text(4,2), padded decimal_text(4,2),
+				label TEXT, bytes BLOB, doc jsonb_text, whole INTEGER, ceiling INTEGER,
+				list list_int8_text
 			)
 		`);
+		const parameters = columns.map((col) =>
+			encodeSqliteValue(col, col.default),
+		);
+		bytes.fill(0);
 		sqlite
-			.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?, ?, ?)')
-			.run(...columns.map((col) => encodeSqliteValue(col, col.default)));
+			.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+			.run(...parameters);
 		const sqliteValues = sqlite
 			.prepare(`
-			SELECT amount, label, lower(hex(bytes)) AS bytes, doc, CAST(whole AS TEXT) AS whole, list
+			SELECT amount, credit, padded, label, lower(hex(bytes)) AS bytes, doc,
+			       CAST(json_extract(doc, '$.n') AS TEXT) AS exact_number, CAST(whole AS TEXT) AS whole,
+			       CAST(ceiling AS TEXT) AS ceiling, list
 			FROM assignments
 		`)
 			.all();
 		expect(sqliteValues.map((row) => ({ ...row }))).toStrictEqual([
 			{
 				amount: '1.24',
+				credit: '-1.24',
+				padded: '1.20',
 				label: '😀ab',
 				bytes: '00ff',
 				doc: '{"name":"early","n":9007199254740993,"name":"last"}',
+				exact_number: '9007199254740993',
 				whole: '-9223372036854775808',
+				ceiling: '9223372036854775807',
 				list: '["-9223372036854775808",null,"9223372036854775807"]',
 			},
 		]);
 		const expected = [
 			{
 				amount: '1.24',
+				credit: '-1.24',
+				padded: '1.20',
 				label: '😀ab',
 				bytes: '00ff',
 				doc: { n: 9007199254740992, name: 'last' },
+				exact_number: '9007199254740993',
 				whole: '-9223372036854775808',
+				ceiling: '9223372036854775807',
 				list: ['-9223372036854775808', null, '9223372036854775807'],
 			},
 		];
@@ -91,6 +113,14 @@ it('preserves PostgreSQL literal defaults when assigned as bound values in SQLit
 				list: JSON.parse(String(row.list)),
 			})),
 		).toStrictEqual(expected);
+		const amount = columns.find((col) => col.name === 'amount');
+		if (!amount) throw new Error('Missing fixture column amount');
+		await expect(
+			pg.query('INSERT INTO assignments (amount) VALUES ($1)', ['99.995']),
+		).rejects.toMatchObject({ code: '22003' });
+		expect(() => encodeSqliteValue(amount, '99.995')).toThrow(
+			'amount: expected a valid',
+		);
 	} finally {
 		sqlite.close();
 		pg.release(true);

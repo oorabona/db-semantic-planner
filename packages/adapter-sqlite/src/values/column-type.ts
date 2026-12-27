@@ -7,6 +7,8 @@ type ListElement = IntegerType | { kind: 'text' } | UuidType;
 type DecimalType =
 	| { kind: 'decimal'; precision?: never; scale?: never }
 	| { kind: 'decimal'; precision: number; scale: number };
+type TemporalKind = 'time' | 'timestamp' | 'timestamptz';
+type PlainKind = 'boolean' | 'float' | 'bytes' | 'date' | 'json' | 'jsonb';
 
 export type SqliteColumnType =
 	| IntegerType
@@ -14,8 +16,8 @@ export type SqliteColumnType =
 	| UuidType
 	| DecimalType
 	| { kind: 'list'; element: ListElement }
-	| { kind: 'time' | 'timestamp' | 'timestamptz'; precision: 6 }
-	| { kind: 'boolean' | 'float' | 'bytes' | 'date' | 'json' | 'jsonb' };
+	| { [Kind in TemporalKind]: { kind: Kind; precision: 6 } }[TemporalKind]
+	| { [Kind in PlainKind]: { kind: Kind } }[PlainKind];
 
 // SQL aliases can be used unquoted; quoted and qualified spellings name
 // actual catalog types, such as "int4" rather than "integer".
@@ -59,7 +61,7 @@ const fallbackDeclarations: Partial<Record<ColumnIR['type'], string>> = {
 
 function classifyBuiltin(spelling: string): SqliteColumnType | undefined {
 	const declaration =
-		/^(?:(pg_catalog|"pg_catalog")\s*\.\s*)?("[a-z][a-z0-9]*"|[a-z][a-z0-9]*(?:\s+(?:precision|varying))?)\s*(?:\(\s*(\d+)(?:\s*,\s*(-?\d+))?\s*\))?(?:\s+((?:with|without)\s+time\s+zone))?$/i.exec(
+		/^(?:(pg_catalog|"pg_catalog")\s*\.\s*)?("[a-z][a-z0-9]*"|[a-z][a-z0-9]*(?:\s+(?:precision|varying))?)\s*(?:\(\s*(\d+)(?:\s*,\s*((?:-\s*)?\d+))?\s*\))?(?:\s+((?:with|without)\s+time\s+zone))?$/i.exec(
 			spelling,
 		);
 	if (!declaration) return;
@@ -75,7 +77,7 @@ function classifyBuiltin(spelling: string): SqliteColumnType | undefined {
 	if (base === 'numeric' || base === 'decimal') {
 		if (zone) return;
 		if (modifier === undefined) return { kind: 'decimal' };
-		const scale = second === undefined ? 0 : Number(second);
+		const scale = second === undefined ? 0 : Number(second.replace(/\s+/g, ''));
 		if (modifier >= 1 && modifier <= 1000 && scale >= -1000 && scale <= 1000) {
 			return { kind: 'decimal', precision: modifier, scale };
 		}

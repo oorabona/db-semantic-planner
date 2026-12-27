@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 const dayPattern = /^(\d{4})-(\d{2})-(\d{2})$/;
 const timePattern =
 	/^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(Z|([+-])(\d{2})(?::?(\d{2}))?)?$/;
@@ -86,8 +88,8 @@ export function encodeTemporal(
 	kind: 'date' | 'time' | 'timestamp' | 'timestamptz',
 	value: unknown,
 ): string | undefined {
-	if (value instanceof Date && kind !== 'time') {
-		const text = dateObjectText(value, kind !== 'timestamptz');
+	if (kind !== 'time' && types.isDate(value)) {
+		const text = dateObjectText(new Date(value), kind !== 'timestamptz');
 		if (text === undefined) return;
 		if (kind === 'date') return text.slice(0, 10);
 		return kind === 'timestamptz' ? `${text}Z` : text;

@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import type { ColumnIR } from '@dbsp/types';
 import { classifySqliteColumn, type SqliteColumnType } from './column-type.js';
 import { encodeDecimal } from './decimal.js';
@@ -13,7 +14,7 @@ function encodeInteger(value: unknown, bits: 16 | 32 | 64): bigint | undefined {
 	} else if (typeof value === 'number' && Number.isSafeInteger(value)) {
 		integer = BigInt(value);
 	} else if (typeof value === 'string') {
-		const match = /^([+-]?)0*(\d{1,19})$/.exec(value);
+		const match = /^[\t-\r ]*([+-]?)0*(\d{1,19})[\t-\r ]*$/.exec(value);
 		if (!match) return;
 		const [, sign = '', digits = ''] = match;
 		integer = BigInt(sign + digits);
@@ -49,6 +50,25 @@ function encodeUuid(value: unknown): string | undefined {
 		/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(value)
 	) {
 		return value.toLowerCase();
+	}
+}
+
+const typedArrayPrototype: object = Object.getPrototypeOf(Uint8Array.prototype);
+
+function snapshotBytes(value: unknown): Uint8Array | undefined {
+	if (!ArrayBuffer.isView(value)) return;
+	try {
+		const isDataView = types.isDataView(value);
+		// Native accessors report zero for an out-of-bounds typed array. The
+		// iterator validates its bounds without reading or copying elements.
+		if (!isDataView) Uint8Array.prototype.values.call(value);
+		const prototype = isDataView ? DataView.prototype : typedArrayPrototype;
+		const buffer: ArrayBufferLike = Reflect.get(prototype, 'buffer', value);
+		const offset: number = Reflect.get(prototype, 'byteOffset', value);
+		const length: number = Reflect.get(prototype, 'byteLength', value);
+		return Uint8Array.from(new Uint8Array(buffer, offset, length));
+	} catch {
+		return;
 	}
 }
 
@@ -98,12 +118,7 @@ function encodeNonNull(
 			if (typeof value === 'number' && Number.isFinite(value)) return value;
 			return;
 		case 'bytes':
-			if (ArrayBuffer.isView(value)) {
-				return Uint8Array.from(
-					new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
-				);
-			}
-			return;
+			return snapshotBytes(value);
 		case 'json':
 		case 'jsonb':
 			return encodeJson(value, type.kind === 'jsonb');
@@ -118,6 +133,25 @@ function encodeNonNull(
 			return encodeTemporal(type.kind, value);
 	}
 }
+
+const assignmentShapes = {
+	integer: 'a safe integer, bigint or decimal integer text within range',
+	text: 'well-formed text without NUL and within the declared length',
+	uuid: 'canonical hyphenated UUID text',
+	boolean: 'a JavaScript boolean',
+	float: 'a finite JavaScript number',
+	bytes: 'a valid ArrayBuffer view',
+	json: 'valid JSON document text or plain JSON data',
+	jsonb: 'valid JSONB document text or plain JSON data',
+	list: 'a dense array of declared elements or null elements',
+	decimal: 'finite decimal text, bigint or a finite number within range',
+	date: 'a valid Date or YYYY-MM-DD text',
+	time: 'valid ISO clock text with up to six fractional digits',
+	timestamp:
+		'a valid Date or ISO timestamp text with up to six fractional digits',
+	timestamptz:
+		'a valid Date or ISO timestamp text with up to six fractional digits',
+} satisfies Record<SqliteColumnType['kind'], string>;
 
 /** Encode a bound assignment or a literal default from its logical column. */
 export function encodeSqliteValue(
@@ -137,6 +171,6 @@ export function encodeSqliteValue(
 	if (result !== undefined) return result;
 	const declaration = column.originalDbType ?? column.type;
 	throw new TypeError(
-		`${column.name}: expected a valid ${declaration} assignment`,
+		`${column.name}: expected a valid ${declaration} assignment using ${assignmentShapes[type.kind]}`,
 	);
 }

@@ -5,9 +5,10 @@ interface DecimalParts {
 }
 
 function parseDecimal(input: string): DecimalParts | undefined {
-	const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i.exec(
-		input,
-	);
+	const match =
+		/^[\t-\r ]*([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?[\t-\r ]*$/i.exec(
+			input,
+		);
 	if (!match) return;
 	const [, sign, whole = '', fractionalTail, fractionalOnly, exponent = '0'] =
 		match;
@@ -45,7 +46,7 @@ export function encodeDecimal(
 		typeof value !== 'number'
 	)
 		return;
-	const parts = parseDecimal(String(value).trim());
+	const parts = parseDecimal(String(value));
 	if (!parts) return;
 	let { digits } = parts;
 	const targetScale = scale ?? Math.max(0, parts.scale);

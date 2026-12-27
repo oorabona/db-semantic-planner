@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { schema } from '@dbsp/core';
 import { expect, it } from 'vitest';
 import { classifySqliteColumn } from './column-type.js';
@@ -13,7 +14,7 @@ const authored = schema({
 		flag: 'boolean',
 		generated: { type: 'integer', autoIncrement: true },
 		price: { type: 'decimal', dbType: 'numeric (4, 2)' },
-		thousands: { type: 'decimal', dbType: 'decimal(3,-3)' },
+		thousands: { type: 'decimal', dbType: 'decimal(3, - 3)' },
 		fraction: { type: 'decimal', dbType: 'numeric(3,5)' },
 		unbounded: 'decimal',
 		label: { type: 'string', dbType: 'VARCHAR (3)' },
@@ -52,11 +53,19 @@ it('classifies declarations and modifiers before accepting any value', () => {
 		[
 			'short',
 			'ordinary',
+			'large',
+			'ratio',
+			'flag',
 			'defaultWidth',
 			'price',
 			'thousands',
 			'unbounded',
 			'names',
+			'uuids',
+			'counts',
+			'largeCounts',
+			'bytes',
+			'day',
 			'civil',
 			'instant',
 			'clock',
@@ -66,11 +75,19 @@ it('classifies declarations and modifiers before accepting any value', () => {
 	).toStrictEqual([
 		{ kind: 'integer', bits: 16 },
 		{ kind: 'integer', bits: 32 },
+		{ kind: 'integer', bits: 64 },
+		{ kind: 'float' },
+		{ kind: 'boolean' },
 		{ kind: 'text', maxLength: 255 },
 		{ kind: 'decimal', precision: 4, scale: 2 },
 		{ kind: 'decimal', precision: 3, scale: -3 },
 		{ kind: 'decimal' },
 		{ kind: 'list', element: { kind: 'text' } },
+		{ kind: 'list', element: { kind: 'uuid' } },
+		{ kind: 'list', element: { kind: 'integer', bits: 32 } },
+		{ kind: 'list', element: { kind: 'integer', bits: 64 } },
+		{ kind: 'bytes' },
+		{ kind: 'date' },
 		{ kind: 'timestamp', precision: 6 },
 		{ kind: 'timestamptz', precision: 6 },
 		{ kind: 'time', precision: 6 },
@@ -87,6 +104,26 @@ it('classifies declarations and modifiers before accepting any value', () => {
 	expect(() => encodeSqliteValue(declaredEnum, null)).toThrow(
 		'Unsupported SQLite type "text" for column "tag"',
 	);
+	expect(() =>
+		encodeSqliteValue(
+			{
+				...column('label'),
+				originalDbType: 'text',
+				originalDbTypeKind: 'composite',
+			},
+			null,
+		),
+	).toThrow('Unsupported SQLite type text for column "label"');
+	expect(() =>
+		encodeSqliteValue(
+			{
+				...column('label'),
+				originalDbType: 'text',
+				originalDbTypeSchema: 'extras',
+			},
+			undefined,
+		),
+	).toThrow('Unsupported SQLite type extras.text for column "label"');
 	for (const name of ['extension', 'single', 'matrix', 'coarse']) {
 		expect(() => encode(name, null)).toThrow('Unsupported SQLite type');
 	}
@@ -95,7 +132,10 @@ it('classifies declarations and modifiers before accepting any value', () => {
 it('preserves integer widths and reserves generated keys for omitted values', () => {
 	expect([
 		encode('short', '-32768'),
+		encode('short', 32767),
+		encode('ordinary', -2147483648),
 		encode('ordinary', 2147483647),
+		encode('ordinary', ' 42 '),
 		encode('large', '-9223372036854775808'),
 		encode('large', 9223372036854775807n),
 		encode('ratio', Number.MIN_VALUE),
@@ -105,7 +145,10 @@ it('preserves integer widths and reserves generated keys for omitted values', ()
 		encode('short', null),
 	]).toStrictEqual([
 		-32768n,
+		32767n,
+		-2147483648n,
 		2147483647n,
+		42n,
 		-9223372036854775808n,
 		9223372036854775807n,
 		5e-324,
@@ -115,11 +158,23 @@ it('preserves integer widths and reserves generated keys for omitted values', ()
 		null,
 	]);
 	expect(() => encode('short', 32768)).toThrow('short: expected a valid');
+	expect(() => encode('short', '-32769')).toThrow('short: expected a valid');
+	expect(() => encode('ordinary', '-2147483649')).toThrow(
+		'ordinary: expected a valid',
+	);
 	expect(() => encode('ordinary', 2147483648)).toThrow(
 		'ordinary: expected a valid',
 	);
 	expect(() => encode('large', '9223372036854775808')).toThrow(
 		'large: expected a valid',
+	);
+	expect(() => encode('large', '-9223372036854775809')).toThrow(
+		'large: expected a valid',
+	);
+	expect(() => encode('ordinary', 'private payload')).toThrow(
+		new TypeError(
+			'ordinary: expected a valid number assignment using a safe integer, bigint or decimal integer text within range',
+		),
 	);
 	expect(() => encode('large', 9007199254740992)).toThrow(
 		'large: expected a valid',
@@ -128,6 +183,11 @@ it('preserves integer widths and reserves generated keys for omitted values', ()
 	expect(() => encode('flag', 1)).toThrow('flag: expected a valid');
 	expect(() => encode('flag', undefined)).toThrow('flag: expected a valid');
 	expect(() => encode('generated', null)).toThrow('omit the generated column');
+	for (const identity of ['always', 'byDefault'] as const) {
+		expect(() =>
+			encodeSqliteValue({ ...column('ordinary'), identity }, null),
+		).toThrow('ordinary: omit the generated column to allocate a key');
+	}
 });
 
 it('rounds decimal digits exactly and tests precision after rounding', () => {
@@ -164,6 +224,11 @@ it('rounds decimal digits exactly and tests precision after rounding', () => {
 		'unbounded: expected a valid',
 	);
 	expect(() => encode('price', '1e-16384')).toThrow('price: expected a valid');
+	expect(encode('unbounded', '1e131071')).toBe(`1${'0'.repeat(131071)}`);
+	expect(encode('unbounded', '1e-16383')).toBe(`0.${'0'.repeat(16382)}1`);
+	expect(() => encode('unbounded', '1e131072')).toThrow(
+		'unbounded: expected a valid',
+	);
 });
 
 it('counts text characters and snapshots the byte slice', () => {
@@ -179,11 +244,28 @@ it('counts text characters and snapshots the byte slice', () => {
 	expect(() => encode('label', 'a\0b')).toThrow('label: expected a valid');
 });
 
+it('distinguishes empty byte views from invalid native views', () => {
+	const invalidView: unknown = runInNewContext(`
+		const buffer = new ArrayBuffer(4, { maxByteLength: 4 });
+		const view = new Uint8Array(buffer, 2, 2);
+		buffer.resize(1);
+		view;
+	`);
+	const detached = Uint8Array.of(1);
+	structuredClone(detached.buffer, { transfer: [detached.buffer] });
+	expect(encode('bytes', new Uint8Array(0))).toStrictEqual(new Uint8Array(0));
+	for (const view of [invalidView, detached]) {
+		expect(() => encode('bytes', view)).toThrow(
+			'bytes: expected a valid bytea assignment using a valid ArrayBuffer view',
+		);
+	}
+});
+
 it('writes dense lists using the declared element representation', () => {
 	expect({
 		names: encode('names', ['Ada', null, '']),
 		uuids: encode('uuids', ['A0A0A0A0-0000-0000-0000-000000000001', null]),
-		counts: encode('counts', [1, null, '-2']),
+		counts: encode('counts', [' 1 ', null, '-2']),
 		largeCounts: encode('largeCounts', [
 			-9223372036854775808n,
 			null,
@@ -199,6 +281,9 @@ it('writes dense lists using the declared element representation', () => {
 		'names: expected a valid',
 	);
 	expect(() => encode('names', [['Ada']])).toThrow('names: expected a valid');
+	expect(() => encode('largeCounts', ['9223372036854775808'])).toThrow(
+		'largeCounts: expected a valid',
+	);
 });
 
 it('validates JSONB without collapsing JSON text or confusing SQL NULL with JSON null', () => {
@@ -207,6 +292,7 @@ it('validates JSONB without collapsing JSON text or confusing SQL NULL with JSON
 		duplicate: encode('binary', duplicate),
 		data: encode('binary', { k: 'Ada', n: null }),
 		quoted: encode('binary', '"01"'),
+		largeNumber: encode('binary', '1e400'),
 		sqlNull: encode('binary', null),
 		jsonNull: encode('binary', 'null'),
 		plain: encode('document', '[1e200000,"\\uD800","\\u0000"]'),
@@ -214,6 +300,7 @@ it('validates JSONB without collapsing JSON text or confusing SQL NULL with JSON
 		duplicate: '{"name":"early","n":9007199254740993,"name":"last"}',
 		data: '{"k":"Ada","n":null}',
 		quoted: '"01"',
+		largeNumber: '1e400',
 		sqlNull: null,
 		jsonNull: 'null',
 		plain: '[1e200000,"\\uD800","\\u0000"]',
@@ -226,16 +313,40 @@ it('validates JSONB without collapsing JSON text or confusing SQL NULL with JSON
 	for (const invalid of [
 		'Ada',
 		'[1e200000]',
+		'{"k":1e200000,"k":0}',
+		'1e-16384',
 		'"\\uD800"',
 		'{"\\u0000":1}',
 		{ n: Number.POSITIVE_INFINITY },
 		{ n: undefined },
+		{ n: '\uD800' },
 		new Array(1),
 		cycle,
 		annotated,
 	]) {
 		expect(() => encode('binary', invalid)).toThrow('binary: expected a valid');
 	}
+});
+
+it('accepts native dates and plain JSON from another JavaScript context', () => {
+	const other: { date: unknown; doc: unknown; custom: unknown } =
+		runInNewContext(`
+		({
+			date: new Date('2026-03-08T02:00:00Z'),
+			doc: JSON.parse('{"nested":[{"name":"Ada"},null]}'),
+			custom: new (class Record {})(),
+		})
+	`);
+	expect({
+		instant: encode('instant', other.date),
+		document: encode('binary', other.doc),
+	}).toStrictEqual({
+		instant: '2026-03-08T02:00:00.000000Z',
+		document: '{"nested":[{"name":"Ada"},null]}',
+	});
+	expect(() => encode('binary', other.custom)).toThrow(
+		'binary: expected a valid',
+	);
 });
 
 it('stores civil dates and times, and shifts instants through UTC without losing microseconds', () => {

@@ -7,8 +7,8 @@ or Node.js 24 or newer. The caller owns the database returned by
 ## Assignment values
 
 The internal assignment codec takes a logical column from `schema()`. The
-explicit `dbType` sets the storage format. The same codec serves bound write
-parameters and literal defaults.
+explicit `dbType` sets the storage format. Call the codec before binding
+an assignment or rendering a literal default.
 
 Run this example from within the package's source tree.
 

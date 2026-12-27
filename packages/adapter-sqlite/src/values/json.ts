@@ -29,43 +29,75 @@ type JsonData =
 	| JsonData[]
 	| { [key: string]: JsonData };
 
-function snapshotJson(value: unknown, ancestors: Set<object>): JsonData {
-	if (value === null || typeof value === 'boolean' || typeof value === 'string')
+const objectConstructorSource = Function.prototype.toString.call(Object);
+
+function isPlainObjectPrototype(prototype: object | null): boolean {
+	if (prototype === null || prototype === Object.prototype) return true;
+	if (Object.getPrototypeOf(prototype) !== null) return false;
+	const prototypeConstructor: unknown = Object.getOwnPropertyDescriptor(
+		prototype,
+		'constructor',
+	)?.value;
+	return (
+		typeof prototypeConstructor === 'function' &&
+		Function.prototype.toString.call(prototypeConstructor) ===
+			objectConstructorSource
+	);
+}
+
+function hasCustomSerializer(value: object): boolean {
+	for (
+		let source: object | null = value;
+		source !== null;
+		source = Object.getPrototypeOf(source)
+	) {
+		const property = Object.getOwnPropertyDescriptor(source, 'toJSON');
+		if (property)
+			return !('value' in property) || typeof property.value === 'function';
+	}
+	return false;
+}
+
+function snapshotJson(
+	value: unknown,
+	binary: boolean,
+	ancestors: Set<object>,
+): JsonData {
+	if (value === null || typeof value === 'boolean') return value;
+	if (typeof value === 'string') {
+		if (binary && !isWellFormedText(value))
+			throw new TypeError('Expected JSONB text');
 		return value;
+	}
 	if (typeof value === 'number' && Number.isFinite(value)) return value;
 	if (typeof value !== 'object' || value === null || ancestors.has(value)) {
 		throw new TypeError('Expected JSON data');
 	}
-	const serializer = Object.getOwnPropertyDescriptor(value, 'toJSON');
-	if (
-		serializer &&
-		(!('value' in serializer) || typeof serializer.value === 'function')
-	) {
+	if (hasCustomSerializer(value)) {
 		throw new TypeError('Expected JSON data without a custom serializer');
 	}
 	ancestors.add(value);
 	let result: JsonData;
-	const prototype: unknown = Object.getPrototypeOf(value);
 	if (Array.isArray(value)) {
-		if (prototype !== Array.prototype)
-			throw new TypeError('Expected a plain JSON array');
 		const items: JsonData[] = [];
 		for (let index = 0; index < value.length; index += 1) {
 			const item = Object.getOwnPropertyDescriptor(value, index);
 			if (!item || !('value' in item))
 				throw new TypeError('Expected a dense JSON array');
-			items.push(snapshotJson(item.value, ancestors));
+			items.push(snapshotJson(item.value, binary, ancestors));
 		}
 		result = items;
 	} else {
-		if (prototype !== Object.prototype && prototype !== null)
+		if (!isPlainObjectPrototype(Object.getPrototypeOf(value)))
 			throw new TypeError('Expected a plain JSON object');
 		const fields: Record<string, JsonData> = Object.create(null);
 		for (const key of Object.keys(value)) {
 			const property = Object.getOwnPropertyDescriptor(value, key);
 			if (!property || !('value' in property))
 				throw new TypeError('Expected a JSON data property');
-			fields[key] = snapshotJson(property.value, ancestors);
+			if (binary && !isWellFormedText(key))
+				throw new TypeError('Expected a valid JSONB key');
+			fields[key] = snapshotJson(property.value, binary, ancestors);
 		}
 		result = fields;
 	}
@@ -79,8 +111,7 @@ export function encodeJson(
 ): string | undefined {
 	try {
 		if (typeof value !== 'string') {
-			const text = JSON.stringify(snapshotJson(value, new Set()));
-			return !binary || isValidJsonb(text) ? text : undefined;
+			return JSON.stringify(snapshotJson(value, binary, new Set()));
 		}
 		if (!isWellFormedText(value)) return;
 		JSON.parse(value);
