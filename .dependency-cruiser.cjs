@@ -131,7 +131,14 @@ forbidden.push(
 		name: 'workspace-not-unresolvable',
 		severity: 'error',
 		from: { path: '^packages/' },
-		to: { path: '^@dbsp/', couldNotResolve: true },
+		to: {
+			path: [
+				'^@dbsp/',
+				'^\\.\\.?/adapter-(pgsql|sqlite)/(?:dist|dist-types)/',
+				'^\\.\\.?/.+/adapter-(pgsql|sqlite)/(?:dist|dist-types)/',
+			],
+			couldNotResolve: true,
+		},
 	},
 );
 
@@ -141,9 +148,9 @@ module.exports = {
 		tsConfig: { fileName: 'tsconfig.arch.json' },
 		tsPreCompilationDeps: true,
 		combinedDependencies: false,
-		doNotFollow: { path: 'node_modules' },
+		doNotFollow: { path: 'node_modules|^packages/[^/]+/(dist|dist-types)/' },
 		exclude: {
-			path: '(^|/)node_modules/|^packages/[^/]+/(dist|dist-types)/|^packages/gui/src-tauri/target/',
+			path: '(^|/)node_modules/|^packages/gui/src-tauri/target/',
 		},
 	},
 };

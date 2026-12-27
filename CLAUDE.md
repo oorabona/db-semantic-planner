@@ -186,14 +186,16 @@ The adapter compiles `PlanReport` into parameterized SQL strings using an intern
 
 ### SQLite Adapter (`packages/adapter-sqlite`)
 
-The private package uses Node's built-in `node:sqlite` driver and requires Node 22.16 on the 22 line or Node 24 and later. No other workspace package imports it. `openSqliteDatabase(path)` returns a `DatabaseSync` that the caller owns and closes. It defaults to an in-memory database. Schema code uses `DatabaseSync` from `node:sqlite` and runs statements with `database.prepare(sql)`.
+The private package uses Node's built-in `node:sqlite` driver and requires Node 22.16 on the 22 line or Node 24 and later. ARCH-001 keeps its entry point private to `packages/adapter-sqlite` among the packages under `packages/`. `openSqliteDatabase(path)` returns a `DatabaseSync` that the caller owns and closes. It defaults to an in-memory database. The connection's methods follow the running Node version. Schema code uses `DatabaseSync` from `node:sqlite` and runs statements with `database.prepare(sql)`.
+
+Run the following from `packages/adapter-sqlite` after building the package.
 
 ```typescript
 import { openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const database = openSqliteDatabase();
 try {
-  console.log(database.prepare('SELECT ? AS name').get('Ada')); // { name: 'Ada' }
+  console.log(database.prepare('SELECT ? AS name').get('Ada')?.name); // Ada
 } finally {
   database.close();
 }
@@ -317,9 +319,10 @@ type Dump = {
 packages/types → packages/nql → packages/core → packages/adapter-pgsql → packages/adapter-sqlite
 ```
 
-Each step consumes the previous one's `dist/`, so building out of order fails with errors that read
+Each step from `nql` through `adapter-pgsql` consumes an earlier package's `dist/`, so building out of order fails with errors that read
 like missing exports in the *sources* — `Module './intent-ast.js' has no exported member …`, or
 `Cannot find module '@dbsp/nql'` from `core/src/dx/nql.ts`. The cause is the order, not the code.
+The SQLite database-opening entry point currently builds on its own.
 
 ## Getting Started
 
