@@ -8,6 +8,7 @@ import { renderDefault } from './defaults.js';
 import { hasUniqueKey, primaryColumns } from './introspect.js';
 import {
 	expressionSql,
+	keySignature,
 	quoteIdentifier,
 	renderCheck,
 	requireMain,
@@ -109,7 +110,7 @@ export function generateDDL(
 			`CREATE TABLE "main".${name} (\n  ${parts.join(',\n  ')}\n);`,
 		);
 		for (const index of [...table.indexes, ...automaticIndexes(table)]) {
-			createIndexes.push(renderIndex(table, index, names));
+			createIndexes.push(renderIndex(table, types, index, names));
 		}
 	}
 	return [...createTables, ...createIndexes];
@@ -126,13 +127,15 @@ function readTypes(table: TableIR): TableTypes {
 		} catch (error) {
 			const declaration = column.originalDbType?.trim() ?? '';
 			const precision =
-				/^(?:pg_catalog\s*\.\s*)?(?:timestamptz|timestamp|time)\s*\(\s*(\d+)\s*\)/i.exec(
+				/^(?:(?:pg_catalog|"pg_catalog")\s*\.\s*)?(?:timestamptz|timestamp|time|"timestamptz"|"timestamp"|"time")\s*\(\s*(\d+)\s*\)/i.exec(
 					declaration,
 				);
 			const hint =
 				precision && Number(precision[1]) !== 6
 					? '. Use the default precision'
-					: /^(?:pg_catalog\s*\.\s*)?(?:real|float4)$/i.test(declaration)
+					: /^(?:(?:pg_catalog|"pg_catalog")\s*\.\s*)?(?:real|float4|"float4")$/i.test(
+								declaration,
+							)
 						? '. Use double precision'
 						: '';
 			fail(table.name, column.name, `${errorText(error)}${hint}`);
@@ -177,15 +180,13 @@ function renderColumns(
 	primary: readonly string[],
 ): string[] {
 	const shapes = new Set<string>();
-	const keyShape = (columns: readonly string[]) =>
-		JSON.stringify(columns.map(sqliteName).sort());
 	if (primary.length !== 0) {
-		validateKeys(table, primary, 'primary key');
-		shapes.add(keyShape(primary));
+		validateKeys(table, types, primary, 'primary key');
+		shapes.add(keySignature(primary));
 	}
 	const addUnique = (name: string, columns: readonly string[]) => {
-		validateKeys(table, columns, name);
-		const shape = keyShape(columns);
+		validateKeys(table, types, columns, name);
+		const shape = keySignature(columns);
 		if (shapes.has(shape))
 			fail(table.name, name, 'UNIQUE duplicates another UNIQUE or primary key');
 		shapes.add(shape);
@@ -335,8 +336,8 @@ function renderForeignKey(
 			`referenced SQLite table ${JSON.stringify(fk.references.table)} needs a complete declared unique key`,
 		);
 	}
-	validateKeys(table, fk.columns, label);
-	validateKeys(target.definition, fk.references.columns, label);
+	validateKeys(table, types, fk.columns, label);
+	validateKeys(target.definition, target.types, fk.references.columns, label);
 	for (const [index, referenced] of fk.references.columns.entries()) {
 		const column = fk.columns[index];
 		if (column === undefined)
@@ -425,6 +426,7 @@ function automaticIndexes(table: TableIR): IndexIR[] {
 
 function renderIndex(
 	table: TableIR,
+	types: TableTypes,
 	index: IndexIR,
 	names: Map<string, string>,
 ): string {
@@ -443,7 +445,7 @@ function renderIndex(
 			'SQLite supports ordinary column indexes without NULLS NOT DISTINCT, INCLUDE, operator classes or storage options',
 		);
 	}
-	validateKeys(table, index.columns, name);
+	validateKeys(table, types, index.columns, name);
 	registerObject(
 		names,
 		name,
@@ -476,17 +478,15 @@ function registerObject(
 
 function validateKeys(
 	table: TableIR,
+	types: TableTypes,
 	columns: readonly string[],
 	label: string,
 ): void {
 	const wanted = columns.map(sqliteName);
-	const present = new Set(
-		table.columns.map((column) => sqliteName(column.name)),
-	);
 	if (
 		wanted.length === 0 ||
 		wanted.length !== new Set(wanted).size ||
-		wanted.some((column) => !present.has(column))
+		wanted.some((column) => !types.has(column))
 	) {
 		fail(table.name, label, 'key needs distinct existing columns');
 	}

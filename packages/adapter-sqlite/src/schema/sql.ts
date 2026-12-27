@@ -36,6 +36,10 @@ interface Token {
 	readonly depth: number;
 }
 
+function trimSqliteWhitespace(sql: string): string {
+	return sql.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+}
+
 function isWordCharacter(character: string): boolean {
 	return /[a-zA-Z0-9_$\u0080-\u{10ffff}]/u.test(character);
 }
@@ -47,7 +51,7 @@ function tokenize(sql: string): Token[] {
 	while (offset < sql.length) {
 		const start = offset;
 		const character = sql.charAt(offset);
-		if (/\s/u.test(character)) {
+		if (/[\t\n\f\r ]/.test(character)) {
 			offset++;
 			continue;
 		}
@@ -135,21 +139,85 @@ export interface ObservedCheck {
 	readonly expression: string;
 }
 
+export function keySignature(columns: readonly string[]): string {
+	return JSON.stringify(columns.map(sqliteName));
+}
+
+function keyColumns(
+	tokens: readonly Token[],
+	opening: number,
+	column: string | undefined,
+): string[] {
+	if (column !== undefined) return [column];
+	if (!punctuation(tokens[opening], '(')) return [];
+	const columns: string[] = [];
+	let nextColumn = true;
+	for (let index = opening + 1; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (
+			!token ||
+			token.depth < 2 ||
+			(token.depth === 2 && punctuation(token, ')'))
+		)
+			break;
+		if (token.depth !== 2) continue;
+		if (punctuation(token, ',')) nextColumn = true;
+		else if (nextColumn) {
+			columns.push(token.value);
+			nextColumn = false;
+		}
+	}
+	return columns;
+}
+
+const TABLE_CONSTRAINTS = new Set([
+	'check',
+	'constraint',
+	'foreign',
+	'primary',
+	'unique',
+]);
+
 export function readTableSql(sql: string) {
 	const tokens = tokenize(sql);
 	const checks: ObservedCheck[] = [];
+	const unread: { object?: string; reason: string }[] = [];
+	const collatedColumns = new Set<string>();
+	const unreadForeignKeys = new Map<string, string>();
+	const unreadUniqueKeys = new Set<string>();
 	let autoincrement = false;
 	let uniqueClauses = 0;
+	let unreadPrimaryKey = false;
+	let start =
+		tokens.findIndex((token) => token.depth === 0 && punctuation(token, '(')) +
+		1;
+	let column: string | undefined;
 	let referenceTarget: number | undefined;
-	const unsupported = new Set<string>();
+	let foreignColumns: string[] = [];
+	let key:
+		| { kind: 'PRIMARY KEY' | 'UNIQUE' | 'NOT NULL'; columns: string[] }
+		| undefined;
 	for (const [index, token] of tokens.entries()) {
 		if (token.depth !== 1) continue;
-		if (punctuation(token, ',')) referenceTarget = undefined;
+		if (punctuation(token, ',')) {
+			start = index + 1;
+			referenceTarget = undefined;
+			foreignColumns = [];
+			key = undefined;
+			continue;
+		}
+		if (index === start) {
+			column =
+				token.kind === 'word' && TABLE_CONSTRAINTS.has(sqliteName(token.value))
+					? undefined
+					: token.value;
+		}
 		if (token.kind !== 'word') continue;
 		const next = tokens[index + 1];
 		switch (sqliteName(token.value)) {
 			case 'check': {
 				referenceTarget = undefined;
+				key = undefined;
 				if (next === undefined || !punctuation(next, '(')) {
 					throw new Error('Unread SQLite CHECK expression');
 				}
@@ -180,26 +248,52 @@ export function readTableSql(sql: string) {
 			case 'unique':
 				referenceTarget = undefined;
 				uniqueClauses++;
+				key = {
+					kind: 'UNIQUE',
+					columns: keyColumns(tokens, index + 1, column),
+				};
 				break;
 			case 'collate':
 				referenceTarget = undefined;
-				unsupported.add(
-					'may have a collation the SQLite adapter does not read',
-				);
+				if (next !== undefined && sqliteName(next.value) === 'binary') break;
+				if (column !== undefined) collatedColumns.add(sqliteName(column));
+				unread.push({
+					...(column === undefined ? {} : { object: column }),
+					reason: 'may have a collation the SQLite adapter does not read',
+				});
 				break;
 			case 'deferrable':
-				if (!word(tokens[index - 1], 'not')) {
-					unsupported.add(
-						'has a deferrable constraint the SQLite adapter does not read',
+				if (referenceTarget !== undefined && !word(tokens[index - 1], 'not')) {
+					unreadForeignKeys.set(
+						keySignature(foreignColumns),
+						'Deferrable SQLite foreign keys are unsupported',
 					);
 				}
 				break;
+			case 'foreign':
+				if (word(next, 'key'))
+					foreignColumns = keyColumns(tokens, index + 2, column);
+				break;
 			case 'references':
 				referenceTarget = index + 1;
+				if (column !== undefined) foreignColumns = [column];
 				break;
 			case 'constraint':
+				referenceTarget = undefined;
+				key = undefined;
+				break;
 			case 'primary':
 				referenceTarget = undefined;
+				key = {
+					kind: 'PRIMARY KEY',
+					columns: keyColumns(tokens, index + 2, column),
+				};
+				break;
+			case 'not':
+				if (word(next, 'null') && column !== undefined) {
+					referenceTarget = undefined;
+					key = { kind: 'NOT NULL', columns: [column] };
+				}
 				break;
 			case 'default':
 				if (!word(tokens[index - 1], 'set')) referenceTarget = undefined;
@@ -211,21 +305,38 @@ export function readTableSql(sql: string) {
 					next?.depth === 1 &&
 					next.kind !== 'punctuation'
 				) {
-					unsupported.add(
-						'has a foreign-key MATCH clause the SQLite adapter does not read',
+					unreadForeignKeys.set(
+						keySignature(foreignColumns),
+						'SQLite foreign-key MATCH clauses are unsupported',
 					);
 				}
 				break;
 			case 'on':
 				if (word(next, 'conflict') && !word(tokens[index + 2], 'abort')) {
-					unsupported.add(
-						'has an ON CONFLICT policy the SQLite adapter does not read',
-					);
+					if (key?.kind === 'PRIMARY KEY') unreadPrimaryKey = true;
+					if (key?.kind === 'UNIQUE')
+						unreadUniqueKeys.add(keySignature(key.columns));
+					unread.push({
+						...(key === undefined
+							? {}
+							: { object: `${key.kind} (${key.columns.join(', ')})` }),
+						reason:
+							'has an ON CONFLICT policy the SQLite adapter does not read',
+					});
 				}
 				break;
 		}
 	}
-	return { checks, autoincrement, uniqueClauses, unsupported };
+	return {
+		checks,
+		autoincrement,
+		uniqueClauses,
+		unread,
+		collatedColumns,
+		unreadForeignKeys,
+		unreadUniqueKeys,
+		unreadPrimaryKey,
+	};
 }
 
 export function readPartialIndex(sql: string): string {
@@ -234,7 +345,22 @@ export function readPartialIndex(sql: string): string {
 	);
 	if (predicate === undefined)
 		throw new Error('Unread SQLite partial-index predicate');
-	return sql.slice(predicate.end).trim();
+	return trimSqliteWhitespace(sql.slice(predicate.end));
+}
+
+export function portableDefault(sql: string): string | undefined {
+	const tokens = tokenize(sql);
+	const [name, opening, closing] = tokens;
+	if (name?.kind !== 'word') return undefined;
+	if (tokens.length === 1 && word(name, 'current_timestamp'))
+		return 'current_timestamp';
+	if (
+		tokens.length === 3 &&
+		punctuation(opening, '(') &&
+		punctuation(closing, ')')
+	)
+		return `${sqliteName(name.value)}()`;
+	return undefined;
 }
 
 /** Limit an authored fragment to one expression without interpreting its SQL. */
@@ -248,7 +374,7 @@ export function expressionSql(sql: string): string {
 	) {
 		throw new Error('Expected one SQLite expression');
 	}
-	const trimmed = sql.trim();
+	const trimmed = trimSqliteWhitespace(sql);
 	return sql.slice(last.end).includes('--') ? `${trimmed}\n` : trimmed;
 }
 

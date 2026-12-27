@@ -11,6 +11,7 @@ import type {
 import { classifySqliteColumn } from '../values/column-type.js';
 import { readDefault } from './defaults.js';
 import {
+	keySignature,
 	quoteText,
 	readPartialIndex,
 	readTableSql,
@@ -97,24 +98,37 @@ export function introspect(
 		!database.isTransaction &&
 		catalogueStatement(database, 'PRAGMA defer_foreign_keys').get()
 			?.defer_foreign_keys === 1;
+	// Refuse before entering a transaction if the caller's authorizer would
+	// prevent re-enabling a setting that the outermost RELEASE resets.
+	if (restoreDeferred) database.exec('PRAGMA defer_foreign_keys = ON');
 	database.exec(`SAVEPOINT ${SAVEPOINT}`);
+	let result: SqliteIntrospectedModel;
 	try {
-		const result = readCatalogue(database);
+		result = readCatalogue(database);
 		database.exec(`RELEASE ${SAVEPOINT}`);
-		return result;
 	} catch (error) {
+		const errors = [error];
 		try {
 			database.exec(`ROLLBACK TO ${SAVEPOINT}; RELEASE ${SAVEPOINT}`);
 		} catch (cleanup) {
-			throw new AggregateError(
-				[error, cleanup],
-				'SQLite catalogue savepoint cleanup failed',
-			);
+			errors.push(cleanup);
 		}
+		if (restoreDeferred) {
+			try {
+				database.exec('PRAGMA defer_foreign_keys = ON');
+			} catch (restoration) {
+				errors.push(restoration);
+			}
+		}
+		if (errors.length > 1)
+			throw new AggregateError(
+				errors,
+				'SQLite catalogue read and cleanup failed',
+			);
 		throw error;
-	} finally {
-		if (restoreDeferred) database.exec('PRAGMA defer_foreign_keys = ON');
 	}
+	if (restoreDeferred) database.exec('PRAGMA defer_foreign_keys = ON');
+	return result;
 }
 
 type CataloguePragma =
@@ -162,7 +176,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 	const tables = new Map<string, TableIR>();
 	const sqlite = new Map<string, SqliteTableFacts>();
 	const warnings: SqliteSchemaWarning[] = [];
-	const deferredTables = new Set<string>();
+	const keyFacts = new Map<string, TableKeyFacts>();
 	for (const table of nativeTables.sort((left, right) =>
 		left.name < right.name ? -1 : Number(left.name > right.name),
 	)) {
@@ -212,8 +226,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			warn(error instanceof Error ? error.message : String(error));
 			continue;
 		}
-		for (const reason of clauses.unsupported) warn(reason);
-		if (clauses.unsupported.size > 0) deferredTables.add(table.name);
+		for (const { reason, object } of clauses.unread) warn(reason, object);
 		const allIndexes = pragma<IndexRow>(database, 'index_list', table.name);
 		const primaryKey = nativeColumns
 			.filter((column) => column.pk > 0)
@@ -233,7 +246,15 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 		} else if (clauses.autoincrement) {
 			warn('AUTOINCREMENT does not match an observed INTEGER rowid key');
 		}
-		const result = readIndexes(database, allIndexes, sql, warn);
+		const result = readIndexes(
+			database,
+			allIndexes,
+			sql,
+			clauses.unreadUniqueKeys,
+			warn,
+		);
+		const comparablePrimaryKey =
+			result.unreadPrimaryKey || clauses.unreadPrimaryKey ? [] : primaryKey;
 		if (
 			clauses.uniqueClauses >
 			allIndexes.filter((index) => index.origin === 'u').length
@@ -257,46 +278,56 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 				complete = false;
 				continue;
 			}
-			const generated = rowid && column.pk === 1 && clauses.autoincrement;
+			const generated =
+				comparablePrimaryKey.length > 0 &&
+				rowid &&
+				column.pk === 1 &&
+				clauses.autoincrement;
 			const definition: ColumnIR = {
 				name: column.name,
 				...read,
 				nullable: column.notnull === 0 && !(rowid && column.pk === 1),
 				...(generated && { autoIncrement: true }),
 				...(result.uniqueColumns.has(column.name) && { unique: true }),
-				...(column.dflt_value === null
-					? {}
-					: { default: readDefault(column.dflt_value) }),
 			};
 			try {
-				const guard = columnStorage(
-					classifySqliteColumn(definition),
-					column.name,
-				).guard;
+				const type = classifySqliteColumn(definition);
+				const guard = columnStorage(type, column.name).guard;
 				if (guard !== undefined)
 					expectedGuards.set(guardName(column.name), `CHECK (${guard})`);
+				columns.push(
+					column.dflt_value === null
+						? definition
+						: { ...definition, default: readDefault(column.dflt_value, type) },
+				);
 			} catch (error) {
 				warn(
 					error instanceof Error ? error.message : String(error),
 					column.name,
 				);
 				complete = false;
-				continue;
 			}
-			columns.push(definition);
 		}
-		if (!complete) continue;
 		const checkConstraints = readChecks(
 			clauses.checks,
 			expectedGuards,
 			storageChecks,
 			warn,
 		);
+		if (!complete) continue;
+		keyFacts.set(table.name, {
+			columns: new Map(columns.map(({ name }) => [sqliteName(name), name])),
+			collatedColumns: clauses.collatedColumns,
+			unreadForeignKeys: clauses.unreadForeignKeys,
+		});
 		tables.set(table.name, {
 			name: table.name,
 			columns,
-			...(primaryKey.length !== 0 && {
-				primaryKey: primaryKey.length === 1 ? primaryKey[0] : primaryKey,
+			...(comparablePrimaryKey.length !== 0 && {
+				primaryKey:
+					comparablePrimaryKey.length === 1
+						? comparablePrimaryKey[0]
+						: comparablePrimaryKey,
 			}),
 			foreignKeys: [],
 			indexes: result.indexes,
@@ -315,7 +346,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			table,
 			tables,
 			names,
-			deferredTables,
+			keyFacts,
 			warnings,
 		);
 		tables.set(name, { ...table, foreignKeys });
@@ -328,15 +359,23 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 
 type Warn = (reason: string, object?: string) => void;
 
+interface TableKeyFacts {
+	readonly columns: ReadonlyMap<string, string>;
+	readonly collatedColumns: ReadonlySet<string>;
+	readonly unreadForeignKeys: ReadonlyMap<string, string>;
+}
+
 function readIndexes(
 	database: DatabaseSync,
 	nativeIndexes: readonly IndexRow[],
 	sql: ReadonlyMap<string, string>,
+	unreadUniqueKeys: ReadonlySet<string>,
 	warn: Warn,
 ) {
 	const indexes: IndexIR[] = [];
 	const uniqueColumns = new Set<string>();
 	const uniqueConstraints: { name: string; columns: string[] }[] = [];
+	let unreadPrimaryKey = false;
 	for (const index of nativeIndexes) {
 		const terms = pragma<IndexTerm>(database, 'index_xinfo', index.name)
 			.filter((term) => term.key === 1)
@@ -352,11 +391,13 @@ function readIndexes(
 			)
 		) {
 			warn('Only ascending BINARY column index keys are supported', index.name);
+			if (index.origin === 'pk') unreadPrimaryKey = true;
 			continue;
 		}
 		if (index.origin === 'pk') continue;
 		const columns = terms.map((term) => term.name);
 		if (index.origin === 'u') {
+			if (unreadUniqueKeys.has(keySignature(columns))) continue;
 			const [first] = columns;
 			if (columns.length === 1 && first !== undefined) uniqueColumns.add(first);
 			else uniqueConstraints.push({ name: index.name, columns });
@@ -381,7 +422,7 @@ function readIndexes(
 			...(where === undefined ? {} : { where }),
 		});
 	}
-	return { indexes, uniqueColumns, uniqueConstraints };
+	return { indexes, uniqueColumns, uniqueConstraints, unreadPrimaryKey };
 }
 
 function readChecks(
@@ -428,9 +469,11 @@ function readForeignKeys(
 	table: TableIR,
 	tables: ReadonlyMap<string, TableIR>,
 	names: ReadonlyMap<string, string>,
-	deferredTables: ReadonlySet<string>,
+	keyFacts: ReadonlyMap<string, TableKeyFacts>,
 	warnings: SqliteSchemaWarning[],
 ): ForeignKeyIR[] {
+	const childFacts = keyFacts.get(table.name);
+	if (childFacts === undefined) return [];
 	const grouped = new Map<number, [ForeignKeyRow, ...ForeignKeyRow[]]>();
 	for (const row of pragma<ForeignKeyRow>(
 		database,
@@ -453,36 +496,41 @@ function readForeignKeys(
 		rows.sort((left, right) => left.seq - right.seq);
 		const [first] = rows;
 		const parent = tables.get(names.get(sqliteName(first.table)) ?? '');
-		const columns = canonicalColumns(
-			table,
-			rows.map((row) => row.from),
-		);
-		const target =
-			parent !== undefined &&
-			(rows.every((row) => row.to === null)
-				? typeof parent.primaryKey === 'string'
-					? [parent.primaryKey]
-					: parent.primaryKey
-				: canonicalColumns(
-						parent,
-						rows.map((row) => row.to ?? ''),
-					));
+		const parentFacts =
+			parent === undefined ? undefined : keyFacts.get(parent.name);
+		const source = rows.map((row) => row.from);
 		const warn = (reason: string) =>
 			warnings.push({
 				table: table.name,
-				object: `foreign key ${id} (${rows.map((row) => row.from).join(', ')})`,
+				object: `foreign key ${id} (${source.join(', ')})`,
 				reason,
 			});
+		const unread =
+			childFacts.unreadForeignKeys.get(keySignature(source)) ??
+			childFacts.unreadForeignKeys.get(keySignature([]));
+		if (unread !== undefined) {
+			warn(unread);
+			continue;
+		}
 		if (
-			deferredTables.has(table.name) ||
-			rows.some((row) => (occurrences.get(sqliteName(row.from)) ?? 0) > 1)
+			source.some((column) => (occurrences.get(sqliteName(column)) ?? 0) > 1)
 		) {
 			warn('Unsupported or ambiguous native foreign-key clauses');
 			continue;
 		}
+		const columns = canonicalColumns(childFacts.columns, source);
+		const target =
+			parent !== undefined &&
+			parentFacts !== undefined &&
+			(rows.every((row) => row.to === null)
+				? primaryColumns(parent)
+				: canonicalColumns(
+						parentFacts.columns,
+						rows.map((row) => row.to ?? ''),
+					));
 		if (
 			parent === undefined ||
-			deferredTables.has(parent.name) ||
+			parentFacts === undefined ||
 			!target ||
 			columns === undefined ||
 			target.length !== columns.length ||
@@ -491,6 +539,15 @@ function readForeignKeys(
 			warn(
 				`Cannot resolve the referenced key on SQLite table ${JSON.stringify(first.table)}`,
 			);
+			continue;
+		}
+		if (
+			columns.some((name) =>
+				childFacts.collatedColumns.has(sqliteName(name)),
+			) ||
+			target.some((name) => parentFacts.collatedColumns.has(sqliteName(name)))
+		) {
+			warn('SQLite foreign-key columns need an observed BINARY collation');
 			continue;
 		}
 		result.push({
@@ -504,12 +561,9 @@ function readForeignKeys(
 }
 
 function canonicalColumns(
-	table: TableIR,
+	names: ReadonlyMap<string, string>,
 	columns: readonly string[],
 ): string[] | undefined {
-	const names = new Map(
-		table.columns.map((column) => [sqliteName(column.name), column.name]),
-	);
 	const result: string[] = [];
 	for (const name of columns) {
 		const actual = names.get(sqliteName(name));

@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { constants, DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ref, schema } from '@dbsp/core';
 import { describe, expect, it, vi } from 'vitest';
@@ -104,7 +104,8 @@ describe('SQLite schema', () => {
 		).toStrictEqual([]);
 		const read = introspect(database);
 		expect(read.warnings).toStrictEqual([]);
-		expect(read.tables.get('employees')).toMatchObject({
+		const observed = read.tables.get('employees');
+		expect(observed).toMatchObject({
 			columns: [
 				{ name: 'id', type: 'integer', nullable: false },
 				{ name: 'department_id', type: 'integer', nullable: false },
@@ -122,20 +123,30 @@ describe('SQLite schema', () => {
 					onUpdate: 'NO ACTION',
 				},
 			],
-			indexes: [
-				{
-					name: 'idx_employees_department_id',
-					columns: ['department_id'],
-					unique: false,
-				},
-				{
-					name: 'active_names',
-					columns: ['name'],
-					unique: false,
-					where: "name <> 'Hidden'",
-				},
-			],
 		});
+		expect(
+			new Map(observed?.indexes.map((index) => [index.name, index])),
+		).toStrictEqual(
+			new Map([
+				[
+					'idx_employees_department_id',
+					{
+						name: 'idx_employees_department_id',
+						columns: ['department_id'],
+						unique: false,
+					},
+				],
+				[
+					'active_names',
+					{
+						name: 'active_names',
+						columns: ['name'],
+						unique: false,
+						where: "name <> 'Hidden'",
+					},
+				],
+			]),
+		);
 		expect([
 			...read.sqlite.get('employees')!.storageChecks.keys(),
 		]).toStrictEqual(['dbsp_id_type', 'dbsp_department_id_type']);
@@ -154,6 +165,7 @@ describe('SQLite schema', () => {
 				},
 				rounded: { type: 'decimal', dbType: 'numeric(4,-2)', default: '1250' },
 				payload: { type: 'json', dbType: 'json', default: '1.0' },
+				metadata: { type: 'jsonb', default: '{}' },
 				tags: { type: 'string', dbType: 'text[]', default: ['Ada', null] },
 				totals: {
 					type: 'bigint',
@@ -168,13 +180,17 @@ describe('SQLite schema', () => {
 					dbType: 'bytea',
 					default: new Uint8Array([0, 255]),
 				},
-				created_at: { type: 'timestamp', default: 'now()' },
+				created_at: {
+					type: 'timestamp',
+					default: { sql: 'now /* clock */ ( )' },
+				},
 				local_time: {
 					type: 'timestamp',
 					dbType: 'timestamp',
 					default: { sql: 'CURRENT_TIMESTAMP' },
 				},
-				external_id: { type: 'uuid', default: 'gen_random_uuid()' },
+				external_id: { type: 'uuid', default: { sql: 'gen_random_uuid ()' } },
+				native_clock: { type: 'text', default: { sql: 'CURRENT_TIMESTAMP' } },
 			},
 		});
 		for (const statement of generateDDL(model)) database.exec(statement);
@@ -192,6 +208,7 @@ describe('SQLite schema', () => {
 			price: '12345678901234567890.1200',
 			rounded: '1300',
 			payload: '1.0',
+			metadata: '{}',
 			tags: '["Ada",null]',
 			totals: '["9223372036854775807"]',
 			rank: -32768n,
@@ -205,6 +222,9 @@ describe('SQLite schema', () => {
 				/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}$/,
 			),
 			external_id: uuid,
+			native_clock: expect.stringMatching(
+				/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/,
+			),
 		};
 		expect({ ...first }).toStrictEqual({ ...common, id: 1n });
 		expect({ ...second }).toStrictEqual({ ...common, id: 2n });
@@ -241,6 +261,17 @@ describe('SQLite schema', () => {
 		expect(() =>
 			database.exec("INSERT INTO employees(id, payload) VALUES (10, 'raw')"),
 		).toThrow('CHECK constraint failed: dbsp_payload_type');
+		for (const [column, value] of [
+			['payload', 'true\0suffix'],
+			['metadata', '{}\0suffix'],
+			['tags', '[]\0suffix'],
+		] as const) {
+			expect(() =>
+				database
+					.prepare(`INSERT INTO employees(id, ${column}) VALUES (10, ?)`)
+					.run(value),
+			).toThrow(`CHECK constraint failed: dbsp_${column}_type`);
+		}
 		expect(() =>
 			database.exec("INSERT INTO employees(id, price) VALUES (10, X'31')"),
 		).toThrow('CHECK constraint failed: dbsp_price_type');
@@ -251,6 +282,11 @@ describe('SQLite schema', () => {
 		database.exec(
 			'CREATE TABLE native_items (id INT PRIMARY KEY); INSERT INTO native_items DEFAULT VALUES',
 		);
+		database.exec(`
+			CREATE TABLE native_defaults (
+				stamp TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z','now'))
+			);
+		`);
 		expect({
 			...database.prepare('SELECT * FROM native_items').get(),
 		}).toStrictEqual({
@@ -285,7 +321,8 @@ describe('SQLite schema', () => {
 			json_null: 'null',
 			missing: null,
 		});
-		expect(introspect(database).sqlite.get('items')?.columns).toStrictEqual(
+		const read = introspect(database);
+		expect(read.sqlite.get('items')?.columns).toStrictEqual(
 			new Map([
 				['id', { declaredType: 'INT', defaultSql: null }],
 				['sql_null', { declaredType: 'json_text', defaultSql: 'NULL' }],
@@ -293,6 +330,15 @@ describe('SQLite schema', () => {
 				['missing', { declaredType: 'json_text', defaultSql: null }],
 			]),
 		);
+		expect(read.tables.get('native_defaults')?.columns).toStrictEqual([
+			{
+				name: 'stamp',
+				type: 'text',
+				originalDbType: 'text',
+				nullable: true,
+				default: { sql: "strftime('%Y-%m-%dT%H:%M:%f000Z','now')" },
+			},
+		]);
 	});
 
 	it('applies a whole-key delete action and refuses a partial one', (test) => {
@@ -365,7 +411,8 @@ describe('SQLite schema', () => {
 			CREATE TABLE regular (id INTEGER PRIMARY KEY);
 			CREATE TABLE generated (id INTEGER PRIMARY KEY AUTOINCREMENT);
 			CREATE TABLE nullable (id INT PRIMARY KEY);
-			CREATE TABLE sized (name varchar   ( 40 ), price decimal_text ( 7 , -2 ));
+			CREATE TABLE sized (name varchar   ( +40 ), price decimal_text ( 7 , - 2 ),
+				balance decimal_text(/*precision*/8,/*scale*/+2));
 			CREATE TABLE strict_known (name TEXT) STRICT;
 		`);
 		const read = introspect(database);
@@ -398,6 +445,9 @@ describe('SQLite schema', () => {
 		expect(read.tables.get('regular')?.columns[0]).toMatchObject({
 			nullable: false,
 		});
+		expect(
+			read.tables.get('regular')?.columns[0]?.autoIncrement,
+		).toBeUndefined();
 		expect(read.tables.get('generated')?.columns[0]).toMatchObject({
 			nullable: false,
 			autoIncrement: true,
@@ -418,17 +468,24 @@ describe('SQLite schema', () => {
 				originalDbType: 'numeric(7,-2)',
 				nullable: true,
 			},
+			{
+				name: 'balance',
+				type: 'decimal',
+				originalDbType: 'numeric(8,2)',
+				nullable: true,
+			},
 		]);
 	});
 
 	it('resolves an implicit composite key and reports ambiguous native clauses', (test) => {
 		const database = open(test);
 		database.exec(`
-			CREATE TABLE departments (region TEXT NOT NULL, id INT NOT NULL,
+			CREATE TABLE departments (region TEXT COLLATE BINARY NOT NULL, id INT NOT NULL, label TEXT COLLATE NOCASE,
 				PRIMARY KEY (region, id));
 			CREATE TABLE employees (region TEXT, department_id INT,
 				FOREIGN KEY (region, department_id) REFERENCES DEPARTMENTS NOT DEFERRABLE);
-			CREATE TABLE temporary_staff (region TEXT, department_id INT,
+			CREATE TABLE jobs (id INT NOT NULL PRIMARY KEY);
+			CREATE TABLE temporary_staff (region TEXT, department_id INT, job_id INT REFERENCES jobs(id),
 				FOREIGN KEY (region, department_id) REFERENCES departments DEFERRABLE INITIALLY DEFERRED);
 			CREATE TABLE incomplete_reference (id INT REFERENCES departments);
 			CREATE TABLE custom_match (region TEXT, department_id INT,
@@ -451,7 +508,14 @@ describe('SQLite schema', () => {
 				onUpdate: 'NO ACTION',
 			},
 		]);
-		expect(read.tables.get('temporary_staff')?.foreignKeys).toStrictEqual([]);
+		expect(read.tables.get('temporary_staff')?.foreignKeys).toStrictEqual([
+			{
+				columns: ['job_id'],
+				references: { table: 'jobs', columns: ['id'] },
+				onDelete: 'NO ACTION',
+				onUpdate: 'NO ACTION',
+			},
+		]);
 		expect(read.tables.get('custom_match')?.foreignKeys).toStrictEqual([]);
 		expect(read.tables.get('literal_match')?.foreignKeys).toStrictEqual([
 			{
@@ -479,18 +543,14 @@ describe('SQLite schema', () => {
 				reason: 'Ambiguous CHECK constraint: CHECK (id <> 1)',
 			},
 			{
-				table: 'custom_match',
-				reason:
-					'has a foreign-key MATCH clause the SQLite adapter does not read',
-			},
-			{
-				table: 'temporary_staff',
-				reason: 'has a deferrable constraint the SQLite adapter does not read',
+				table: 'departments',
+				object: 'label',
+				reason: 'may have a collation the SQLite adapter does not read',
 			},
 			{
 				table: 'custom_match',
 				object: 'foreign key 0 (region, department_id)',
-				reason: 'Unsupported or ambiguous native foreign-key clauses',
+				reason: 'SQLite foreign-key MATCH clauses are unsupported',
 			},
 			{
 				table: 'incomplete_reference',
@@ -501,9 +561,179 @@ describe('SQLite schema', () => {
 			{
 				table: 'temporary_staff',
 				object: 'foreign key 0 (region, department_id)',
-				reason: 'Unsupported or ambiguous native foreign-key clauses',
+				reason: 'Deferrable SQLite foreign keys are unsupported',
 			},
 		]);
+	});
+
+	it('preserves distinct key order and reads the native unique index identity', (test) => {
+		const database = open(test);
+		const { model } = schema(
+			{
+				pair: {
+					b: { type: 'integer', primaryKey: true },
+					a: { type: 'integer', primaryKey: true },
+				},
+			},
+			{
+				pair: {
+					primaryKey: { columns: ['a', 'b'] },
+					uniqueConstraints: [{ name: 'reverse_pair', columns: ['b', 'a'] }],
+				},
+			},
+		);
+		const sql = generateDDL(model);
+		expect(sql).toStrictEqual([
+			'CREATE TABLE "main"."pair" (\n  "b" INT NOT NULL,\n  "a" INT NOT NULL,\n  PRIMARY KEY ("a", "b"),\n  CONSTRAINT "reverse_pair" UNIQUE ("b", "a"),\n  CONSTRAINT "dbsp_b_type" CHECK ("b" IS NULL OR (typeof("b") = \'integer\' AND "b" BETWEEN -2147483648 AND 2147483647)),\n  CONSTRAINT "dbsp_a_type" CHECK ("a" IS NULL OR (typeof("a") = \'integer\' AND "a" BETWEEN -2147483648 AND 2147483647))\n);',
+		]);
+		for (const statement of sql) database.exec(statement);
+		const read = introspect(database);
+		expect(read.warnings).toStrictEqual([]);
+		expect(read.tables.get('pair')?.primaryKey).toStrictEqual(['a', 'b']);
+		expect(read.tables.get('pair')?.uniqueConstraints).toStrictEqual([
+			{ name: 'sqlite_autoindex_pair_2', columns: ['b', 'a'] },
+		]);
+	});
+
+	it('omits unsupported key policies and leaves the other keys readable', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE bad_parent (key TEXT, PRIMARY KEY (key COLLATE NOCASE));
+			CREATE TABLE bad_child (key TEXT REFERENCES bad_parent(key));
+			CREATE TABLE conflicts (
+				id INT NOT NULL PRIMARY KEY ON CONFLICT REPLACE,
+				code TEXT UNIQUE ON CONFLICT IGNORE,
+				unaffected TEXT UNIQUE ON CONFLICT ABORT,
+				required INT NOT NULL ON CONFLICT FAIL,
+				UNIQUE (id, code) ON CONFLICT REPLACE,
+				UNIQUE (code, id)
+			);
+			INSERT INTO bad_parent VALUES ('abc');
+		`);
+		expect(() => database.exec("INSERT INTO bad_child VALUES ('abc')")).toThrow(
+			'foreign key mismatch',
+		);
+		const read = introspect(database);
+		expect(read.tables.get('bad_parent')?.primaryKey).toBeUndefined();
+		expect(read.tables.get('bad_child')?.foreignKeys).toStrictEqual([]);
+		const conflicts = read.tables.get('conflicts');
+		expect(conflicts?.primaryKey).toBeUndefined();
+		expect(conflicts?.columns).toStrictEqual([
+			{
+				name: 'id',
+				type: 'integer',
+				originalDbType: 'integer',
+				nullable: false,
+			},
+			{ name: 'code', type: 'text', originalDbType: 'text', nullable: true },
+			{
+				name: 'unaffected',
+				type: 'text',
+				originalDbType: 'text',
+				nullable: true,
+				unique: true,
+			},
+			{
+				name: 'required',
+				type: 'integer',
+				originalDbType: 'integer',
+				nullable: false,
+			},
+		]);
+		expect(conflicts?.uniqueConstraints).toStrictEqual([
+			{ name: 'sqlite_autoindex_conflicts_5', columns: ['code', 'id'] },
+		]);
+		expect(read.warnings).toStrictEqual([
+			{
+				table: 'bad_parent',
+				object: 'sqlite_autoindex_bad_parent_1',
+				reason: 'Only ascending BINARY column index keys are supported',
+			},
+			...[
+				'PRIMARY KEY (id)',
+				'UNIQUE (code)',
+				'NOT NULL (required)',
+				'UNIQUE (id, code)',
+			].map((object) => ({
+				table: 'conflicts',
+				object,
+				reason: 'has an ON CONFLICT policy the SQLite adapter does not read',
+			})),
+			{
+				table: 'bad_child',
+				object: 'foreign key 0 (key)',
+				reason:
+					'Cannot resolve the referenced key on SQLite table "bad_parent"',
+			},
+		]);
+	});
+
+	it('preserves Unicode identifiers that begin with a nonbreaking space', (test) => {
+		const database = open(test);
+		const flag = '\u00a0flag';
+		const { model } = schema(
+			{ items: { id: 'integer', [flag]: 'integer' } },
+			{
+				items: {
+					indexes: [{ name: 'flagged', columns: [flag], where: `${flag} > 0` }],
+				},
+			},
+		);
+		const sql = generateDDL(model);
+		expect(sql).toStrictEqual([
+			'CREATE TABLE "main"."items" (\n  "id" INT NOT NULL,\n  "\u00a0flag" INT NOT NULL,\n  PRIMARY KEY ("id"),\n  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = \'integer\' AND "id" BETWEEN -2147483648 AND 2147483647)),\n  CONSTRAINT "dbsp_\u00a0flag_type" CHECK ("\u00a0flag" IS NULL OR (typeof("\u00a0flag") = \'integer\' AND "\u00a0flag" BETWEEN -2147483648 AND 2147483647))\n);',
+			'CREATE INDEX "main"."flagged" ON "items" ("\u00a0flag") WHERE \u00a0flag > 0;',
+		]);
+		for (const statement of sql) database.exec(statement);
+		database.exec(`
+			CREATE INDEX \u00a0WHERE ON items (\u00a0flag) WHERE \u00a0flag <> 0;
+			CREATE TABLE native (id INTEGER PRIMARY KEY, \u00a0autoincrement INT, \u00a0check TEXT);
+		`);
+		const read = introspect(database);
+		expect(read.warnings).toStrictEqual([]);
+		expect(read.sqlite.get('native')?.rowidGeneration).toBe('rowid');
+		expect(
+			read.tables.get('native')?.columns[0]?.autoIncrement,
+		).toBeUndefined();
+		expect(
+			new Map(
+				read.tables
+					.get('items')
+					?.indexes.map(({ name, where }) => [name, where]),
+			),
+		).toStrictEqual(
+			new Map([
+				['flagged', '\u00a0flag > 0'],
+				['\u00a0WHERE', '\u00a0flag <> 0'],
+			]),
+		);
+	});
+
+	it('keeps recognized storage checks beside an unread column', (test) => {
+		const database = open(test);
+		for (const statement of generateDDL(
+			schema({ items: { id: 'integer' } }).model,
+		)) {
+			database.exec(statement);
+		}
+		database.exec('ALTER TABLE items ADD COLUMN amount NUMERIC');
+		const read = introspect(database);
+		expect(read.tables.has('items')).toBe(false);
+		expect(read.warnings).toStrictEqual([
+			{
+				table: 'items',
+				object: 'amount',
+				reason: 'Unsupported declared SQLite type "NUMERIC"',
+			},
+		]);
+		expect(read.sqlite.get('items')?.storageChecks).toStrictEqual(
+			new Map([
+				[
+					'dbsp_id_type',
+					'CHECK ("id" IS NULL OR (typeof("id") = \'integer\' AND "id" BETWEEN -2147483648 AND 2147483647))',
+				],
+			]),
+		);
 	});
 
 	it('warns about unread facts and reads other tables despite PRAGMA homonyms', (test) => {
@@ -512,7 +742,7 @@ describe('SQLite schema', () => {
 			CREATE TABLE employees (id INT, name TEXT);
 			CREATE TEMP TABLE employees (temporary INT);
 			CREATE TABLE pragma_table_xinfo(marker TEXT);
-			CREATE TABLE outside_scope (exact DECIMAL(20,4));
+			CREATE TABLE outside_scope (exact DECIMAL(20,4), misleading decimal_text(/*INT*/8,2));
 			CREATE INDEX main.employee_expr ON employees(lower(name));
 			CREATE TABLE collated (name TEXT COLLATE NOCASE);
 			CREATE TABLE descending (id INTEGER PRIMARY KEY DESC);
@@ -529,6 +759,7 @@ describe('SQLite schema', () => {
 			read.tables.get('pragma_table_xinfo')?.columns.map(({ name }) => name),
 		).toStrictEqual(['marker']);
 		expect(read.tables.has('outside_scope')).toBe(false);
+		expect(read.tables.get('employees')?.indexes).toStrictEqual([]);
 		expect(
 			read.sqlite.get('outside_scope')?.columns.get('exact')?.declaredType,
 		).toBe('DECIMAL(20,4)');
@@ -545,12 +776,18 @@ describe('SQLite schema', () => {
 					reason: 'Unsupported declared SQLite type "DECIMAL(20,4)"',
 				},
 				{
+					table: 'outside_scope',
+					object: 'misleading',
+					reason: 'Unsupported declared SQLite type "decimal_text(/*INT*/8,2)"',
+				},
+				{
 					table: 'employees',
 					object: 'employee_expr',
 					reason: 'Only ascending BINARY column index keys are supported',
 				},
 				{
 					table: 'collated',
+					object: 'name',
 					reason: 'may have a collation the SQLite adapter does not read',
 				},
 				{
@@ -663,6 +900,36 @@ describe('SQLite schema', () => {
 		expect(database.prepare('PRAGMA defer_foreign_keys').get()).toStrictEqual([
 			1n,
 		]);
+	});
+
+	it('preserves deferred checks when the caller prohibits resetting the flag', (test) => {
+		const database = open(test);
+		database.exec(
+			'CREATE TABLE parent (id INT); PRAGMA defer_foreign_keys = ON',
+		);
+		database.setAuthorizer((action, name, value) =>
+			action === constants.SQLITE_PRAGMA &&
+			name === 'defer_foreign_keys' &&
+			value !== null
+				? constants.SQLITE_DENY
+				: constants.SQLITE_OK,
+		);
+		expect(() => introspect(database)).toThrow('not authorized');
+		expect(
+			database.prepare('PRAGMA defer_foreign_keys').get()?.defer_foreign_keys,
+		).toBe(1);
+	});
+
+	it.each([
+		['"pg_catalog"."timestamptz"(3)', 'Use the default precision'],
+		['pg_catalog."float4"', 'Use double precision'],
+	])('suggests a supported SQLite variant for %s', (dbType, hint) => {
+		const { model } = schema({
+			employees: { id: 'integer', measurement: { type: 'string', dbType } },
+		});
+		expect(() => generateDDL(model)).toThrow(
+			`SQLite table "employees", "measurement": Unsupported SQLite type ${dbType} for column "measurement". ${hint}`,
+		);
 	});
 
 	it('rejects SQLite-incompatible declarations before returning any SQL', () => {

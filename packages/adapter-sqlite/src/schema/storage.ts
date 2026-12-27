@@ -19,6 +19,8 @@ export function columnStorage(type: SqliteColumnType, name: string): Storage {
 		guard: `${column} IS NULL OR (${condition})`,
 	});
 	const text = (declaration: string) => guarded(declaration, is('text'));
+	const validJson = () =>
+		`${is('text')} AND instr(${column}, char(0)) = 0 AND json_valid(${column})`;
 	switch (type.kind) {
 		case 'integer':
 			if (type.bits === 64) return guarded('BIGINT', is('integer'));
@@ -53,17 +55,14 @@ export function columnStorage(type: SqliteColumnType, name: string): Storage {
 			);
 		case 'json':
 		case 'jsonb':
-			return guarded(
-				`${type.kind}_text`,
-				`${is('text')} AND json_valid(${column})`,
-			);
+			return guarded(`${type.kind}_text`, validJson());
 		case 'list': {
 			const element = type.element;
 			const elementName =
 				element.kind === 'integer' ? `i${element.bits / 8}` : element.kind;
 			return guarded(
 				`list_text_${elementName}`,
-				`${is('text')} AND json_valid(${column}) AND json_type(${column}) = 'array'`,
+				`${validJson()} AND json_type(${column}) = 'array'`,
 			);
 		}
 		case 'date':
@@ -106,16 +105,21 @@ export function readColumnType(declared: string): ReadType | undefined {
 	const name = sqliteName(declared).trim();
 	const known = READ_TYPES.get(name);
 	if (known !== undefined) return known;
-	const varchar = /^varchar\s*\(\s*(\d+)\s*\)$/.exec(name);
+	// SQLite gives INT precedence over TEXT affinity, even when INT appears
+	// inside a comment retained in the declared type of these encodings.
+	if (name.includes('int')) return undefined;
+	const modifiers = name.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, ' ');
+	const varchar = /^varchar\s*\(\s*(?:\+\s*)?(\d+)\s*\)$/.exec(modifiers);
 	if (varchar)
 		return { type: 'string', originalDbType: `varchar(${varchar[1]})` };
-	const decimal = /^decimal_text\s*\(\s*(\d+)(?:\s*,\s*(-?\d+))?\s*\)$/.exec(
-		name,
-	);
+	const decimal =
+		/^decimal_text\s*\(\s*(?:\+\s*)?(\d+)(?:\s*,\s*([+-]?)\s*(\d+))?\s*\)$/.exec(
+			modifiers,
+		);
 	if (decimal) {
 		return {
 			type: 'decimal',
-			originalDbType: `numeric(${decimal[1]},${decimal[2] ?? '0'})`,
+			originalDbType: `numeric(${decimal[1]},${decimal[2] === '-' ? '-' : ''}${decimal[3] ?? '0'})`,
 		};
 	}
 	return undefined;

@@ -9,6 +9,8 @@ or Node.js 24 or newer. The caller owns the database returned by
 From a built workspace, pass the model from `schema()` to `generateDDL` and
 execute the returned statements on a SQLite connection you own. `introspect`
 reads that connection's `main` catalogue.
+Finish any active write statement on the connection before calling
+`introspect`.
 
 ```js
 import { schema } from '@dbsp/core';
