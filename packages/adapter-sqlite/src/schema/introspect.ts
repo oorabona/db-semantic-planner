@@ -208,6 +208,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 	}
 	const foreignKeyReferences = new Map<string, readonly string[] | null>();
 	const foreignKeyRows = new Map<string, ForeignKeyRow[]>();
+	const warnings: SqliteSchemaWarning[] = [];
 	for (const object of objects) {
 		if (
 			object.type !== 'table' ||
@@ -221,6 +222,10 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 		);
 		if (rows === undefined) {
 			foreignKeyReferences.set(object.name, null);
+			warnings.push({
+				table: object.name,
+				reason: 'SQLite did not expose the foreign-key inventory',
+			});
 			continue;
 		}
 		foreignKeyRows.set(object.name, rows);
@@ -230,8 +235,8 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 	}
 	const nativeTables = pragma<TableRow>(database, 'table_list');
 	const tables = new Map<string, TableIR>();
+	const keyTables = new Map<string, TableIR>();
 	const sqlite = new Map<string, SqliteTableFacts>();
-	const warnings: SqliteSchemaWarning[] = [];
 	if (nativeTables === undefined) {
 		for (const { name, type } of objects) {
 			if (type === 'table' && !sqliteName(name).startsWith('sqlite_'))
@@ -311,14 +316,14 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 		for (const { reason, object } of clauses.unread) warn(reason, object);
 		for (const { object, policy, ignored } of clauses.conflictPolicies)
 			warn(
-				ignored
+				ignored === 'CHECK'
 					? `This CHECK declares ON CONFLICT ${policy}. SQLite ignores it on CHECK constraints.`
-					: `This constraint uses ON CONFLICT ${policy}. dbsp leaves the policy in place.`,
+					: ignored === 'NULL'
+						? `This NULL clause declares ON CONFLICT ${policy}. SQLite ignores it on NULL clauses.`
+						: `This constraint uses ON CONFLICT ${policy}. dbsp leaves the policy in place.`,
 				object,
 				true,
 			);
-		if (!foreignKeyRows.has(table.name))
-			warn('SQLite did not expose the foreign-key inventory');
 		const indexList = pragma<IndexRow>(database, 'index_list', table.name);
 		if (indexList === undefined)
 			warn('SQLite did not expose the index inventory');
@@ -415,13 +420,12 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			anonymousChecks,
 			warn,
 		);
-		if (!complete) continue;
 		keyFacts.set(table.name, {
 			columns: new Map(columns.map(({ name }) => [sqliteName(name), name])),
 			collatedColumns: clauses.collatedColumns,
 			unreadForeignKeys: clauses.unreadForeignKeys,
 		});
-		tables.set(table.name, {
+		const definition: TableIR = {
 			name: table.name,
 			columns,
 			...(comparablePrimaryKey.length !== 0 && {
@@ -436,28 +440,43 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 				uniqueConstraints: result.uniqueConstraints,
 			}),
 			...(checkConstraints.length !== 0 && { checkConstraints }),
-		});
+		};
+		keyTables.set(table.name, definition);
+		if (complete) tables.set(table.name, definition);
 	}
 	const names = new Map(
-		[...tables.keys()].map((name) => [sqliteName(name), name]),
+		[...keyTables.keys()].map((name) => [sqliteName(name), name]),
 	);
+	const external = new Set<string>();
 	for (const [name, table] of tables) {
 		const foreignKeys = readForeignKeys(
 			foreignKeyRows.get(name) ?? [],
 			table,
-			tables,
+			keyTables,
 			names,
 			keyFacts,
 			warnings,
 		);
+		for (const { references } of foreignKeys)
+			if (!tables.has(references.table)) external.add(references.table);
 		tables.set(name, { ...table, foreignKeys });
 	}
-	return Object.assign(new ModelIRImpl(tables, new Map()), {
-		sqlite,
-		warnings,
-		objects,
-		foreignKeyReferences,
-	});
+	return Object.assign(
+		new ModelIRImpl(
+			tables,
+			new Map(),
+			undefined,
+			undefined,
+			undefined,
+			external,
+		),
+		{
+			sqlite,
+			warnings,
+			objects,
+			foreignKeyReferences,
+		},
+	);
 }
 
 type Warn = (reason: string, object?: string) => void;
@@ -479,7 +498,13 @@ function readIndexes(
 	const uniqueConstraints: { name: string; columns: string[] }[] = [];
 	let unreadPrimaryKey = false;
 	for (const index of nativeIndexes) {
-		const terms = (pragma<IndexTerm>(database, 'index_xinfo', index.name) ?? [])
+		const read = pragma<IndexTerm>(database, 'index_xinfo', index.name);
+		if (read === undefined) {
+			warn('SQLite did not expose the index terms', index.name);
+			if (index.origin === 'pk') unreadPrimaryKey = true;
+			continue;
+		}
+		const terms = read
 			.filter((term) => term.key === 1)
 			.sort((left, right) => left.seqno - right.seqno);
 		if (
@@ -633,6 +658,7 @@ function readForeignKeys(
 			!target ||
 			columns === undefined ||
 			target.length !== columns.length ||
+			target.some((name) => !parentFacts.columns.has(sqliteName(name))) ||
 			!hasUniqueKey(parent, target)
 		) {
 			warn(

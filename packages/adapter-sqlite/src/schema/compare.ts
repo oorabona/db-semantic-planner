@@ -128,9 +128,15 @@ export function compareSchemata(
 	const current = new Map<string, TableIR>();
 	for (const table of live.values()) {
 		const facts = observed.sqlite.get(table.name);
+		const declaration = authored.get(sqliteName(table.name));
 		current.set(
 			table.name,
-			projectObserved(table, facts, authored.get(sqliteName(table.name))),
+			projectObserved(
+				table,
+				facts,
+				declaration,
+				declaration ? (indexes.get(declaration.name) ?? []) : [],
+			),
 		);
 	}
 	for (const [key, table] of authored) {
@@ -157,11 +163,14 @@ export function compareSchemata(
 			);
 			continue;
 		}
-		const regularNames = namesOf(
-			found?.checkConstraints
-				?.filter(({ name }) => !facts?.anonymousChecks.has(name))
-				.map(({ name }) => name) ?? [],
-		);
+		const regularNames = new Map([
+			...liveGuards,
+			...namesOf(
+				found?.checkConstraints
+					?.filter(({ name }) => !facts?.anonymousChecks.has(name))
+					.map(({ name }) => name) ?? [],
+			),
+		]);
 		wanted.set(
 			address.name,
 			projectDesired(
@@ -186,12 +195,21 @@ export function compareSchemata(
 	const external = [...(desired.externalTables ?? [])].map(
 		(name) => addressOf(addresses, name).name,
 	);
-	const compare = () =>
-		compareStructure(
-			comparableModel(wanted, blocked, external),
-			comparableModel(current, blocked),
+	const compare = () => {
+		const active = new Map(
+			[...wanted].filter(([name]) => !blocked.has(sqliteName(name))),
+		);
+		const retained = [...current.keys()].filter((name) =>
+			blocked.has(sqliteName(name)),
+		);
+		// The common comparison needs the observed FKs of refused tables to
+		// annotate key removals elsewhere. External addresses keep them out of scope.
+		return compareStructure(
+			comparableModel(active, [...external, ...retained]),
+			comparableModel(current),
 			STRUCTURE_OPTIONS,
 		);
+	};
 	const initial = compare();
 	const before = blocked.size;
 	refuseDependentChanges(
@@ -214,21 +232,16 @@ export function compareSchemata(
 
 function comparableModel(
 	tables: ReadonlyMap<string, TableIR>,
-	blocked: ReadonlySet<string>,
 	external: readonly string[] = [],
 ): ModelIR {
-	const active = new Map(
-		[...tables].filter(([name]) => !blocked.has(sqliteName(name))),
-	);
 	// A refused target can still be the target of an observed FK. Keep the
 	// reference structurally comparable without asking the IR to validate its key.
 	const targets = new Set(external);
-	for (const { foreignKeys } of active.values())
+	for (const { foreignKeys } of tables.values())
 		for (const { references } of foreignKeys)
-			if (blocked.has(sqliteName(references.table)))
-				targets.add(references.table);
+			if (!tables.has(references.table)) targets.add(references.table);
 	return new ModelIRImpl(
-		active,
+		new Map(tables),
 		new Map(),
 		undefined,
 		undefined,
@@ -477,9 +490,13 @@ function projectObserved(
 	table: TableIR,
 	facts: SqliteTableFacts | undefined,
 	desired: TableIR | undefined,
+	requestedIndexes: readonly (IndexIR & { name: string })[],
 ): TableIR {
 	const desiredColumns = new Map(
 		desired?.columns.map((column) => [sqliteName(column.name), column]),
+	);
+	const requestedNames = new Set(
+		requestedIndexes.map(({ name }) => sqliteName(name)),
 	);
 	return {
 		...table,
@@ -499,14 +516,14 @@ function projectObserved(
 			)
 				return index;
 			const next = desiredColumns.get(sqliteName(column));
-			if (
-				next === undefined ||
-				next.unique === true ||
-				!table.columns.some(({ name, unique }) => name === column && unique)
-			)
+			const removesColumnUnique =
+				next?.unique !== true &&
+				next !== undefined &&
+				table.columns.some(({ name, unique }) => name === column && unique);
+			if (!removesColumnUnique && !requestedNames.has(sqliteName(index.name)))
 				return index;
-			// A SQLite explicit index still enforces uniqueness after the column
-			// constraint is removed. Report the two removals separately.
+			// A SQLite explicit index occupies its own address and still
+			// enforces uniqueness if the column constraint is removed.
 			return { ...index, name: INTERNAL_NAME + index.name };
 		}),
 		columns: table.columns.map((column) =>
@@ -559,7 +576,7 @@ function describeChange(change: SchemaChange): SchemaChange {
 			...change,
 			details: change.details.replace(
 				`"${unique.name.replaceAll('"', '""')}"`,
-				quoteIdentifier(name),
+				() => quoteIdentifier(name),
 			),
 			meta: { ...meta, uniqueConstraint: { ...unique, name } },
 		};
@@ -569,8 +586,7 @@ function describeChange(change: SchemaChange): SchemaChange {
 		const name = physicalName(index.name);
 		return {
 			...change,
-			details: change.details.replace(
-				escapeDiagnosticText(index.name),
+			details: change.details.replace(escapeDiagnosticText(index.name), () =>
 				escapeDiagnosticText(name),
 			),
 			meta: { ...meta, index: { ...index, name } },
@@ -598,11 +614,15 @@ function refuseDependentChanges(
 	refuse: Refuse,
 ): void {
 	const queue = [...blocked, ...external.map(sqliteName)];
+	const reasons = new Set<string>();
 	const reject = ({ table, object, reason }: SqliteSchemaRefusal) => {
 		const key = sqliteName(table);
-		if (blocked.has(key)) return;
+		const alreadyBlocked = blocked.has(key);
+		const identity = JSON.stringify([key, object, reason]);
+		if (reasons.has(identity)) return;
+		reasons.add(identity);
 		refuse(table, reason, object);
-		queue.push(key);
+		if (!alreadyBlocked) queue.push(key);
 	};
 	const dependents = new Map<string, SqliteSchemaRefusal[]>();
 	const depend = (table: string, refusal: SqliteSchemaRefusal) => {

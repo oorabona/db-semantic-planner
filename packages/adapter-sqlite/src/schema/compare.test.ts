@@ -216,11 +216,122 @@ function nativeFixture(database: DatabaseSync, options: Fixture): void {
 		);
 }
 
+type Change = SqliteSchemaDiff['changes'][number];
+
+function expected(
+	kind: Change['kind'],
+	details: string,
+	options: Partial<Omit<Change, 'kind' | 'details'>> = {},
+): Change {
+	return { kind, details, table: 'employees', destructive: false, ...options };
+}
+
+const noteColumn = {
+	type: 'text',
+	originalDbType: 'text',
+	name: 'note',
+	nullable: true,
+};
+const hoursColumn = {
+	type: 'integer',
+	originalDbType: 'integer',
+	name: 'hours',
+	nullable: true,
+};
+const idGuard = {
+	name: 'dbsp_id_type',
+	expression:
+		'CHECK ("id" IS NULL OR (typeof("id") = \'integer\' AND "id" BETWEEN -2147483648 AND 2147483647))',
+};
+const hoursGuard = {
+	name: 'dbsp_hours_type',
+	expression:
+		'CHECK ("hours" IS NULL OR (typeof("hours") = \'integer\' AND "hours" BETWEEN -2147483648 AND 2147483647))',
+};
+const departmentGuard = {
+	name: 'dbsp_department_id_type',
+	expression:
+		'CHECK ("department_id" IS NULL OR (typeof("department_id") = \'integer\' AND "department_id" BETWEEN -2147483648 AND 2147483647))',
+};
+const guards = [idGuard, hoursGuard, departmentGuard];
+const cascade = {
+	columns: ['department_id'],
+	references: { table: 'departments', columns: ['id'] },
+	onDelete: 'CASCADE',
+};
+const observedCascade = { ...cascade, onUpdate: 'NO ACTION' };
+const restrict = { ...cascade, onDelete: 'RESTRICT' };
+const lookup = {
+	name: 'idx_employees_department_id',
+	columns: ['department_id'],
+};
+const addLookup = expected('create_index', 'Create index on (department_id)', {
+	meta: { index: lookup },
+});
+const addFk = expected(
+	'add_foreign_key',
+	'Add FK (department_id) → departments(id)',
+	{ meta: { fk: cascade } },
+);
+const dropEmployees = expected('drop_table', 'Drop table "employees"', {
+	destructive: true,
+});
+const addNote = expected('add_column', 'Add column "note" (text)', {
+	column: 'note',
+	meta: { column: noteColumn },
+});
+const originalCheck = { name: 'hours_check', expression: 'CHECK (hours >= 0)' };
+const changedCheck = { name: 'hours_check', expression: 'CHECK (hours >= 2)' };
+const originalIndex = {
+	name: 'employees_hours',
+	columns: ['hours'],
+	unique: false,
+	where: 'hours > 0',
+};
+const addPartial = expected('create_index', 'Create index on (hours)', {
+	meta: { index: originalIndex },
+});
+const dropPartial = expected('drop_index', 'Drop index employees_hours', {
+	meta: { index: originalIndex },
+});
+
+function addGuard(
+	table: string,
+	check: { name: string; expression: string },
+): Change {
+	return expected(
+		'add_check_constraint',
+		`Add CHECK constraint "${check.name}" ${check.expression}`,
+		{
+			table,
+			meta: { check },
+		},
+	);
+}
+
+const newEmployees = {
+	name: 'employees',
+	columns: [
+		{ type: 'integer', originalDbType: 'integer', name: 'id', nullable: false },
+		hoursColumn,
+		{ type: 'text', originalDbType: 'text', name: 'code', nullable: true },
+		{
+			type: 'integer',
+			originalDbType: 'integer',
+			name: 'department_id',
+			nullable: true,
+		},
+	],
+	foreignKeys: [],
+	indexes: [],
+	checkConstraints: guards,
+};
+
 const cases: readonly (readonly [
 	label: string,
 	want: Fixture,
 	read: Fixture,
-	expected: readonly string[],
+	changes: readonly Change[],
 	refused?: string,
 ])[] = [
 	['same plain schema', {}, {}, []],
@@ -229,10 +340,10 @@ const cases: readonly (readonly [
 		{ pk: 'id' },
 		{ noEmployees: true },
 		[
-			'create_table employees',
-			'add_check_constraint employees',
-			'add_check_constraint employees',
-			'add_check_constraint employees',
+			expected('create_table', 'Create table "employees" with 4 columns', {
+				meta: { table: { ...newEmployees, primaryKey: ['id'] } },
+			}),
+			...guards.map((check) => addGuard('employees', check)),
 		],
 	],
 	[
@@ -240,40 +351,59 @@ const cases: readonly (readonly [
 		{ pk: 'id', fk: 'CASCADE' },
 		{ noEmployees: true },
 		[
-			'create_table employees',
-			'add_foreign_key employees',
-			'create_index employees',
-			'add_check_constraint employees',
-			'add_check_constraint employees',
-			'add_check_constraint employees',
+			expected('create_table', 'Create table "employees" with 4 columns', {
+				meta: {
+					table: {
+						...newEmployees,
+						primaryKey: ['id'],
+						foreignKeys: [cascade],
+						indexes: [lookup],
+					},
+				},
+			}),
+			addFk,
+			addLookup,
+			...guards.map((check) => addGuard('employees', check)),
 		],
 	],
-	[
-		'table removal',
-		{ noEmployees: true },
-		{ pk: 'id' },
-		['drop_table employees'],
-	],
+	['table removal', { noEmployees: true }, { pk: 'id' }, [dropEmployees]],
 	[
 		'table rename is add and drop',
 		{ name: 'staff' },
 		{},
 		[
-			'create_table staff',
-			'add_check_constraint staff',
-			'add_check_constraint staff',
-			'add_check_constraint staff',
-			'drop_table employees',
+			expected('create_table', 'Create table "staff" with 4 columns', {
+				table: 'staff',
+				meta: { table: { ...newEmployees, name: 'staff' } },
+			}),
+			...guards.map((check) => addGuard('staff', check)),
+			dropEmployees,
 		],
 	],
 	['same table spelling by SQLite identity', {}, { name: 'Employees' }, []],
-	['column addition', { extra: 'note' }, {}, ['add_column employees.note']],
-	['column removal', {}, { extra: 'note' }, ['drop_column employees.note']],
+	['column addition', { extra: 'note' }, {}, [addNote]],
+	[
+		'column removal',
+		{},
+		{ extra: 'note' },
+		[
+			expected('drop_column', 'Drop column "note"', {
+				column: 'note',
+				destructive: true,
+			}),
+		],
+	],
 	[
 		'column rename is add and drop',
 		{ extra: 'note' },
 		{ extra: 'memo' },
-		['add_column employees.note', 'drop_column employees.memo'],
+		[
+			addNote,
+			expected('drop_column', 'Drop column "memo"', {
+				column: 'memo',
+				destructive: true,
+			}),
+		],
 	],
 	[
 		'untyped observed column receives a refusal',
@@ -287,34 +417,126 @@ const cases: readonly (readonly [
 		{ hoursType: 'string', hoursDbType: 'bytea' },
 		{},
 		[
-			'alter_column_type employees.hours',
-			'drop_check_constraint employees',
-			'add_check_constraint employees',
+			expected(
+				'alter_column_type',
+				'Change type of "hours" from integer to bytea',
+				{
+					column: 'hours',
+					destructive: true,
+					meta: {
+						fromType: 'integer',
+						toType: 'bytea',
+						fromColumn: hoursColumn,
+						column: {
+							type: 'string',
+							originalDbType: 'bytea',
+							name: 'hours',
+							nullable: true,
+						},
+					},
+				},
+			),
+			expected(
+				'drop_check_constraint',
+				'Drop CHECK constraint "dbsp_hours_type" (expression changed)',
+				{ destructive: true, meta: { check: hoursGuard } },
+			),
+			expected(
+				'add_check_constraint',
+				'Add CHECK constraint "dbsp_hours_type" CHECK ("hours" IS NULL OR (typeof("hours") = \'blob\'))',
+				{
+					destructive: true,
+					meta: {
+						check: {
+							name: 'dbsp_hours_type',
+							expression:
+								'CHECK ("hours" IS NULL OR (typeof("hours") = \'blob\'))',
+						},
+					},
+				},
+			),
 		],
 	],
 	[
 		'TEXT and varchar bounds differ',
 		{ codeType: 'string' },
 		{},
-		['alter_column_type employees.code', 'add_check_constraint employees'],
+		[
+			expected(
+				'alter_column_type',
+				'Change type of "code" from text to varchar(255)',
+				{
+					column: 'code',
+					destructive: true,
+					meta: {
+						fromType: 'text',
+						toType: 'varchar(255)',
+						fromColumn: {
+							type: 'text',
+							originalDbType: 'text',
+							name: 'code',
+							nullable: true,
+						},
+						column: {
+							type: 'string',
+							originalDbType: 'varchar(255)',
+							name: 'code',
+							nullable: true,
+						},
+					},
+				},
+			),
+			addGuard('employees', {
+				name: 'dbsp_code_type',
+				expression:
+					'CHECK ("code" IS NULL OR (typeof("code") = \'text\' AND instr("code", char(0)) = 0 AND length("code") <= 255))',
+			}),
+		],
 	],
 	[
 		'default addition',
 		{ hoursDefault: 1 },
 		{},
-		['alter_column_default employees.hours'],
+		[
+			expected(
+				'alter_column_default',
+				'Change default of "hours" from none to 1',
+				{
+					column: 'hours',
+					meta: { default: { sql: '1' }, oldDefault: undefined },
+				},
+			),
+		],
 	],
 	[
 		'default removal',
 		{},
 		{ hoursDefaultSql: '1' },
-		['alter_column_default employees.hours'],
+		[
+			expected(
+				'alter_column_default',
+				'Change default of "hours" from 1 to none',
+				{
+					column: 'hours',
+					meta: { default: undefined, oldDefault: { sql: '1' } },
+				},
+			),
+		],
 	],
 	[
 		'default change',
 		{ hoursDefault: 0 },
 		{ hoursDefaultSql: '1' },
-		['alter_column_default employees.hours'],
+		[
+			expected(
+				'alter_column_default',
+				'Change default of "hours" from 1 to 0',
+				{
+					column: 'hours',
+					meta: { default: { sql: '0' }, oldDefault: { sql: '1' } },
+				},
+			),
+		],
 	],
 	[
 		'same integer affinity default',
@@ -327,7 +549,16 @@ const cases: readonly (readonly [
 		'boolean default change',
 		{ active: '0' },
 		{ active: '1' },
-		['alter_column_default employees.active'],
+		[
+			expected(
+				'alter_column_default',
+				'Change default of "active" from 1 to 0',
+				{
+					column: 'active',
+					meta: { default: { sql: '0' }, oldDefault: { sql: '1' } },
+				},
+			),
+		],
 	],
 	['same JSON storage', { json: true }, { json: true }, []],
 	['same exact decimal storage', { decimal: true }, { decimal: true }, []],
@@ -342,50 +573,118 @@ const cases: readonly (readonly [
 		'NOT NULL addition',
 		{ hoursRequired: true },
 		{},
-		['alter_column_nullable employees.hours'],
+		[
+			expected(
+				'alter_column_nullable',
+				'Change nullable of "hours" from true to false',
+				{ column: 'hours', meta: { nullable: false, oldNullable: true } },
+			),
+		],
 	],
 	[
 		'NOT NULL removal',
 		{},
 		{ hoursRequired: true },
-		['alter_column_nullable employees.hours'],
+		[
+			expected(
+				'alter_column_nullable',
+				'Change nullable of "hours" from false to true',
+				{ column: 'hours', meta: { nullable: true, oldNullable: false } },
+			),
+		],
 	],
 	[
 		'NOT NULL moves',
 		{ codeRequired: true },
 		{ hoursRequired: true },
 		[
-			'alter_column_nullable employees.hours',
-			'alter_column_nullable employees.code',
+			expected(
+				'alter_column_nullable',
+				'Change nullable of "hours" from false to true',
+				{ column: 'hours', meta: { nullable: true, oldNullable: false } },
+			),
+			expected(
+				'alter_column_nullable',
+				'Change nullable of "code" from true to false',
+				{ column: 'code', meta: { nullable: false, oldNullable: true } },
+			),
 		],
 	],
-	['primary key addition', { pk: 'id' }, {}, ['add_primary_key employees']],
-	['primary key removal', {}, { pk: 'id' }, ['drop_primary_key employees']],
+	[
+		'primary key addition',
+		{ pk: 'id' },
+		{},
+		[
+			expected('add_primary_key', 'Add primary key (id)', {
+				meta: { columns: ['id'], name: undefined },
+			}),
+		],
+	],
+	[
+		'primary key removal',
+		{},
+		{ pk: 'id' },
+		[
+			expected('drop_primary_key', 'Drop primary key (id)', {
+				destructive: true,
+				meta: { columns: ['id'], name: undefined },
+			}),
+		],
+	],
 	[
 		'primary key change',
 		{ pk: 'hours', hoursRequired: true },
 		{ pk: 'id', hoursRequired: true },
-		['drop_primary_key employees', 'add_primary_key employees'],
+		[
+			expected('drop_primary_key', 'Drop primary key (id)', {
+				destructive: true,
+				meta: { columns: ['id'], name: undefined },
+			}),
+			expected('add_primary_key', 'Add primary key (hours)', {
+				destructive: true,
+				meta: { columns: ['hours'], name: undefined },
+			}),
+		],
 	],
 	[
 		'single UNIQUE addition',
 		{ unique: 'code' },
 		{},
-		['alter_column_unique employees.code'],
+		[
+			expected(
+				'alter_column_unique',
+				'Change unique of "code" from false to true',
+				{ column: 'code', meta: { unique: true } },
+			),
+		],
 	],
 	[
 		'single UNIQUE removal',
 		{},
 		{ unique: 'code' },
-		['alter_column_unique employees.code'],
+		[
+			expected(
+				'alter_column_unique',
+				'Change unique of "code" from true to false',
+				{ column: 'code', destructive: true, meta: { unique: false } },
+			),
+		],
 	],
 	[
 		'single UNIQUE moves',
 		{ unique: 'hours' },
 		{ unique: 'code' },
 		[
-			'alter_column_unique employees.hours',
-			'alter_column_unique employees.code',
+			expected(
+				'alter_column_unique',
+				'Change unique of "hours" from false to true',
+				{ column: 'hours', meta: { unique: true } },
+			),
+			expected(
+				'alter_column_unique',
+				'Change unique of "code" from true to false',
+				{ column: 'code', destructive: true, meta: { unique: false } },
+			),
 		],
 	],
 	[
@@ -398,38 +697,69 @@ const cases: readonly (readonly [
 		'CHECK addition',
 		{ check: 'hours >= 0' },
 		{},
-		['add_check_constraint employees'],
+		[addGuard('employees', originalCheck)],
 	],
 	[
 		'CHECK removal',
 		{},
 		{ check: 'hours >= 0' },
-		['drop_check_constraint employees'],
+		[
+			expected('drop_check_constraint', 'Drop CHECK constraint "hours_check"', {
+				destructive: true,
+				meta: { check: originalCheck },
+			}),
+		],
 	],
 	[
 		'CHECK change',
 		{ check: 'hours >= 2' },
 		{ check: 'hours >= 0' },
-		['drop_check_constraint employees', 'add_check_constraint employees'],
+		[
+			expected(
+				'drop_check_constraint',
+				'Drop CHECK constraint "hours_check" (expression changed)',
+				{ destructive: true, meta: { check: originalCheck } },
+			),
+			{ ...addGuard('employees', changedCheck), destructive: true },
+		],
 	],
+	['FK and lookup addition', { fk: 'CASCADE' }, {}, [addFk, addLookup]],
 	[
-		'FK and lookup addition',
-		{ fk: 'CASCADE' },
+		'FK removal',
 		{},
-		['add_foreign_key employees', 'create_index employees'],
+		{ fk: 'CASCADE' },
+		[
+			expected(
+				'drop_foreign_key',
+				'Drop FK (department_id) → departments(id)',
+				{ destructive: true, meta: { fk: observedCascade } },
+			),
+		],
 	],
-	['FK removal', {}, { fk: 'CASCADE' }, ['drop_foreign_key employees']],
 	[
 		'FK action change and missing lookup',
 		{ fk: 'RESTRICT' },
 		{ fk: 'CASCADE' },
-		['alter_foreign_key employees', 'create_index employees'],
+		[
+			expected(
+				'alter_foreign_key',
+				'Alter FK (department_id) — ON DELETE CASCADE → ON DELETE RESTRICT',
+				{
+					meta: {
+						fk: restrict,
+						previousOnDelete: 'CASCADE',
+						oldFk: observedCascade,
+					},
+				},
+			),
+			addLookup,
+		],
 	],
 	[
 		'same FK with missing lookup',
 		{ fk: 'CASCADE' },
 		{ fk: 'CASCADE' },
-		['create_index employees'],
+		[addLookup],
 	],
 	[
 		'same FK with existing covering index',
@@ -437,23 +767,18 @@ const cases: readonly (readonly [
 		{ fk: 'CASCADE', cover: true },
 		[],
 	],
-	[
-		'partial index addition',
-		{ index: 'hours > 0' },
-		{},
-		['create_index employees'],
-	],
-	[
-		'partial index removal',
-		{},
-		{ index: 'hours > 0' },
-		['drop_index employees'],
-	],
+	['partial index addition', { index: 'hours > 0' }, {}, [addPartial]],
+	['partial index removal', {}, { index: 'hours > 0' }, [dropPartial]],
 	[
 		'partial index predicate change',
 		{ index: 'hours > 2' },
 		{ index: 'hours > 0' },
-		['create_index employees', 'drop_index employees'],
+		[
+			expected('create_index', 'Create index on (hours)', {
+				meta: { index: { ...originalIndex, where: 'hours > 2' } },
+			}),
+			dropPartial,
+		],
 	],
 	['same partial index', { index: 'hours > 0' }, { index: 'hours > 0' }, []],
 	[
@@ -463,68 +788,25 @@ const cases: readonly (readonly [
 		[],
 	],
 ];
-
 describe('SQLite schema comparison', () => {
-	it.for(cases)('%s', ([label, want, read, expected, refused], test) => {
-		const database = open(test);
-		nativeFixture(database, read);
-		const model = authored(want);
-		const diff = compareSchemata(model, introspect(database));
-		expect(changes(diff)).toStrictEqual(expected);
-		expect(diff.refusals.map(({ object }) => object)).toStrictEqual(
-			refused ? [refused] : [],
-		);
-		if (
-			label === 'CHECK addition' ||
-			label === 'CHECK change' ||
-			label === 'CHECK removal'
-		) {
-			const oldCheck = {
-				name: 'hours_check',
-				expression: 'CHECK (hours >= 0)',
-			};
-			const newCheck = {
-				name: 'hours_check',
-				expression: 'CHECK (hours >= 2)',
-			};
-			expect(diff.changes).toStrictEqual([
-				...(label === 'CHECK addition'
-					? []
-					: [
-							{
-								kind: 'drop_check_constraint',
-								table: 'employees',
-								destructive: true,
-								details:
-									label === 'CHECK change'
-										? 'Drop CHECK constraint "hours_check" (expression changed)'
-										: 'Drop CHECK constraint "hours_check"',
-								meta: { check: oldCheck },
-							},
-						]),
-				...(label === 'CHECK removal'
-					? []
-					: [
-							{
-								kind: 'add_check_constraint',
-								table: 'employees',
-								destructive: label === 'CHECK change',
-								details:
-									label === 'CHECK change'
-										? 'Add CHECK constraint "hours_check" CHECK (hours >= 2)'
-										: 'Add CHECK constraint "hours_check" CHECK (hours >= 0)',
-								meta: { check: label === 'CHECK change' ? newCheck : oldCheck },
-							},
-						]),
-			]);
-		}
-		const generated = open(test);
-		provision(generated, model);
-		const aligned = compareSchemata(model, introspect(generated));
-		expect(aligned.changes).toStrictEqual([]);
-		expect(aligned.refusals).toStrictEqual([]);
-	});
-
+	it.for(cases)(
+		'%s',
+		([_label, want, read, expectedChanges, refused], test) => {
+			const database = open(test);
+			nativeFixture(database, read);
+			const model = authored(want);
+			const diff = compareSchemata(model, introspect(database));
+			expect(diff.changes).toStrictEqual(expectedChanges);
+			expect(diff.refusals.map(({ object }) => object)).toStrictEqual(
+				refused ? [refused] : [],
+			);
+			const generated = open(test);
+			provision(generated, model);
+			const aligned = compareSchemata(model, introspect(generated));
+			expect(aligned.changes).toStrictEqual([]);
+			expect(aligned.refusals).toStrictEqual([]);
+		},
+	);
 	it('reports actual differences in bounded type modifiers and ignores equivalent spellings', (test) => {
 		const database = open(test);
 		const model = schema(
@@ -545,6 +827,12 @@ describe('SQLite schema comparison', () => {
 			);
 		}
 		const read = introspect(database);
+		expect(read.sqlite.get('items')?.columns.get('label')?.declaredType).toBe(
+			'varchar(0255)',
+		);
+		expect(read.sqlite.get('items')?.columns.get('price')?.declaredType).toBe(
+			'decimal_text(006,+02)',
+		);
 		expect(changes(compareSchemata(model, read))).toStrictEqual([]);
 		const changed = schema(
 			{
@@ -630,7 +918,14 @@ describe('SQLite schema comparison', () => {
 					.replace('1 /* new */ + 2', '1 /* old */ + 2'),
 			);
 		}
-		const diff = compareSchemata(model, introspect(database));
+		const read = introspect(database);
+		expect(read.sqlite.get('items')?.columns.get('canonical')?.defaultSql).toBe(
+			'+ 001',
+		);
+		expect(read.sqlite.get('items')?.columns.get('padded')?.defaultSql).toBe(
+			"' 001 '",
+		);
+		const diff = compareSchemata(model, read);
 		expect(changes(diff)).toStrictEqual([
 			'alter_column_default items.exact',
 			'alter_column_default items.code',
@@ -841,7 +1136,7 @@ describe('SQLite schema comparison', () => {
 		database.exec(`
 			CREATE TABLE guarded (Id INT NOT NULL, ${intGuard('Id').replace('dbsp_Id_type', 'DBSP_ID_TYPE')});
 			CREATE TABLE missing (id INT NOT NULL);
-			CREATE TABLE collision (id INT NOT NULL, CONSTRAINT DbSp_Id_TyPe CHECK (id > 0));
+			CREATE TABLE collision (id INT NOT NULL, ${intGuard('id').replace('dbsp_id_type', 'DbSp_Id_TyPe').replace("'integer'", "'INTEGER'")});
 		`);
 		const model = schema(
 			{
@@ -873,7 +1168,11 @@ describe('SQLite schema comparison', () => {
 		});
 		const observed = introspect(database);
 		expect(observed.tables.get('collision')?.checkConstraints).toStrictEqual([
-			{ name: 'DbSp_Id_TyPe', expression: 'CHECK (id > 0)' },
+			{
+				name: 'DbSp_Id_TyPe',
+				expression:
+					'CHECK ("id" IS NULL OR (typeof("id") = \'INTEGER\' AND "id" BETWEEN -2147483648 AND 2147483647))',
+			},
 		]);
 		const text = schema(
 			{ collision: { id: 'text' } },
@@ -885,6 +1184,25 @@ describe('SQLite schema comparison', () => {
 			'drop_table missing',
 		]);
 		expect(withNoGuard.refusals).toStrictEqual(diff.refusals);
+		const explicit = schema(
+			{ guarded: { id: 'text' } },
+			{
+				guarded: {
+					primaryKey: false,
+					checkConstraints: [
+						{
+							name: 'dbsp_id_type',
+							expression:
+								'"Id" IS NULL OR (typeof("Id") = \'integer\' AND "Id" BETWEEN -2147483648 AND 2147483647)',
+						},
+					],
+				},
+			},
+		).model;
+		const retained = compareSchemata(explicit, observed);
+		expect(
+			changes(retained).filter((tag) => tag.includes('guarded')),
+		).toStrictEqual(['alter_column_type guarded.Id']);
 	});
 
 	it('keeps native physical modes and conflict policies readable alongside drift', (test) => {
@@ -1256,6 +1574,49 @@ describe('SQLite schema comparison', () => {
 		]);
 	});
 
+	it('names independent missing catalogue inventories and unavailable index terms', (test) => {
+		const database = open(test);
+		database.exec(
+			'CREATE TABLE items (id TEXT); CREATE INDEX by_id ON items(id)',
+		);
+		const model = schema(
+			{ items: { id: 'text' } },
+			{ items: { primaryKey: false } },
+		).model;
+		database.setAuthorizer((action, pragma, object) =>
+			action === constants.SQLITE_PRAGMA &&
+			object === 'items' &&
+			(pragma === 'table_xinfo' || pragma === 'foreign_key_list')
+				? constants.SQLITE_IGNORE
+				: constants.SQLITE_OK,
+		);
+		const hidden = compareSchemata(model, introspect(database));
+		expect(hidden.changes).toStrictEqual([]);
+		expect(hidden.refusals).toStrictEqual([
+			{
+				table: 'items',
+				reason: 'SQLite did not expose the foreign-key inventory',
+			},
+			{ table: 'items', reason: 'SQLite did not expose the column inventory' },
+		]);
+		database.setAuthorizer((action, pragma, object) =>
+			action === constants.SQLITE_PRAGMA &&
+			pragma === 'index_xinfo' &&
+			object === 'by_id'
+				? constants.SQLITE_IGNORE
+				: constants.SQLITE_OK,
+		);
+		const terms = compareSchemata(model, introspect(database));
+		expect(terms.changes).toStrictEqual([]);
+		expect(terms.refusals).toStrictEqual([
+			{
+				table: 'items',
+				object: 'by_id',
+				reason: 'SQLite did not expose the index terms',
+			},
+		]);
+	});
+
 	it('keeps child drift readable when the existing parent has an unread index, and refuses a new FK to a blocked target', (test) => {
 		const database = open(test);
 		database.exec(`
@@ -1286,6 +1647,45 @@ describe('SQLite schema comparison', () => {
 				table: 'parent',
 				object: 'parent_expr',
 				reason: 'Only ascending BINARY column index keys are supported',
+			},
+		]);
+		database.exec(
+			'DROP INDEX parent_expr; ALTER TABLE parent ADD COLUMN amount DECIMAL',
+		);
+		const partiallyKnown = compareSchemata(model, introspect(database));
+		expect(partiallyKnown.changes).toStrictEqual(existing.changes);
+		expect(partiallyKnown.refusals).toStrictEqual([
+			{
+				table: 'parent',
+				object: 'amount',
+				reason: 'Unsupported declared SQLite type "DECIMAL"',
+			},
+		]);
+		const child = model.tables.get('child')!;
+		const changedFk: TableIR = {
+			...child,
+			foreignKeys: child.foreignKeys.map((fk) => ({
+				...fk,
+				onDelete: 'RESTRICT',
+			})),
+		};
+		const changed = compareSchemata(
+			new ModelIRImpl(new Map(model.tables).set('child', changedFk), new Map()),
+			introspect(database),
+		);
+		expect(changes(changed)).toStrictEqual([
+			'alter_column_nullable independent.label',
+		]);
+		expect(changed.refusals).toStrictEqual([
+			{
+				table: 'parent',
+				object: 'amount',
+				reason: 'Unsupported declared SQLite type "DECIMAL"',
+			},
+			{
+				table: 'child',
+				object: 'foreign key (parent_id)',
+				reason: 'The referenced SQLite table "parent" is refused',
 			},
 		]);
 		database.exec(
@@ -1366,6 +1766,107 @@ describe('SQLite schema comparison', () => {
 		});
 	});
 
+	it('transfers a released index name between tables until its original owner is refused', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE owner (label TEXT NOT NULL);
+			CREATE TABLE receiver (label TEXT NOT NULL);
+			CREATE INDEX moving ON owner(label);
+		`);
+		const model = schema(
+			{
+				owner: { label: 'text' },
+				receiver: { label: 'text' },
+			},
+			{
+				owner: {
+					primaryKey: false,
+					indexes: [{ name: 'busy', columns: ['label'], where: "label <> ''" }],
+				},
+				receiver: {
+					primaryKey: false,
+					indexes: [
+						{ name: 'moving', columns: ['label'], where: "label <> ''" },
+					],
+				},
+			},
+		).model;
+		const available = compareSchemata(model, introspect(database));
+		expect(changes(available)).toStrictEqual([
+			'create_index owner',
+			'drop_index owner',
+			'create_index receiver',
+		]);
+		expect(available.refusals).toStrictEqual([]);
+		expect(available.summary.indexes).toStrictEqual({ added: 2, dropped: 1 });
+		database.exec('CREATE VIEW busy AS SELECT 1');
+		const refused = compareSchemata(model, introspect(database));
+		expect(refused.changes).toStrictEqual([]);
+		expect(refused.refusals).toStrictEqual([
+			{
+				table: 'owner',
+				object: 'busy',
+				reason: 'SQLite name "busy" is occupied by view "busy" on "busy"',
+			},
+			{
+				table: 'receiver',
+				object: 'moving',
+				reason: 'SQLite name "moving" is occupied by index "moving" on "owner"',
+			},
+		]);
+		expect(refused.summary.indexes).toStrictEqual({ added: 0, dropped: 0 });
+	});
+
+	it('keeps the physical key name and still-observed FK when a refused child references a removed key', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE "parent$&" (code TEXT NOT NULL, region TEXT NOT NULL, UNIQUE (code, region));
+			CREATE TABLE child (code TEXT, region TEXT, FOREIGN KEY(code, region) REFERENCES "parent$&"(code, region));
+			CREATE INDEX child_expr ON child(lower(code));
+		`);
+		const table: TableIR = {
+			name: 'parent$&',
+			columns: [
+				{ name: 'code', type: 'text', nullable: false },
+				{ name: 'region', type: 'text', nullable: false },
+			],
+			foreignKeys: [],
+			indexes: [],
+		};
+		const model = new ModelIRImpl(new Map([[table.name, table]]), new Map());
+		const result = compareSchemata(model, introspect(database));
+		expect(result.changes).toStrictEqual([
+			{
+				kind: 'drop_unique_constraint',
+				table: 'parent$&',
+				destructive: true,
+				details:
+					'Drop UNIQUE constraint "sqlite_autoindex_parent$&_1": UNIQUE ("code", "region")',
+				meta: {
+					uniqueConstraint: {
+						table: 'parent$&',
+						name: 'sqlite_autoindex_parent$&_1',
+						columns: ['code', 'region'],
+						include: [],
+						nullsNotDistinct: false,
+						deferrable: false,
+						initiallyDeferred: false,
+					},
+					referencedBy: [
+						{
+							keyKind: 'unique_constraint',
+							table: 'parent$&',
+							keyName: 'sqlite_autoindex_parent$&_1',
+							keyColumns: ['code', 'region'],
+							referencingTable: 'child',
+							foreignKeyColumns: ['code', 'region'],
+						},
+					],
+				},
+			},
+		]);
+	});
+
 	it('refuses a parent drop after an occupied index name blocks the child and preserves external children', (test) => {
 		const database = open(test);
 		database.exec(`
@@ -1429,10 +1930,10 @@ describe('SQLite schema comparison', () => {
 	it('removes an explicit SQLite index that would preserve a withdrawn uniqueness constraint', (test) => {
 		const database = open(test);
 		database.exec(
-			'CREATE TABLE items (x TEXT NOT NULL UNIQUE); CREATE UNIQUE INDEX items_x_key ON items(x)',
+			'CREATE TABLE items (x TEXT NOT NULL UNIQUE, y TEXT NOT NULL); CREATE UNIQUE INDEX items_x_key ON items(x)',
 		);
 		const model = schema(
-			{ items: { x: 'text' } },
+			{ items: { x: 'text', y: 'text' } },
 			{ items: { primaryKey: false } },
 		).model;
 		const snapshot = introspect(database);
@@ -1449,10 +1950,41 @@ describe('SQLite schema comparison', () => {
 			meta: { index: { name: 'items_x_key', columns: ['x'], unique: true } },
 		});
 		const stillUnique = schema(
-			{ items: { x: { type: 'text', unique: true } } },
+			{ items: { x: { type: 'text', unique: true }, y: 'text' } },
 			{ items: { primaryKey: false } },
 		).model;
 		expect(changes(compareSchemata(stillUnique, snapshot))).toStrictEqual([]);
+		const retained = schema(
+			{ items: { x: 'text', y: 'text' } },
+			{
+				items: {
+					primaryKey: false,
+					indexes: [{ name: 'items_x_key', columns: ['x'], unique: true }],
+				},
+			},
+		).model;
+		const explicit = compareSchemata(retained, snapshot);
+		expect(changes(explicit)).toStrictEqual(['alter_column_unique items.x']);
+		expect(explicit.refusals).toStrictEqual([]);
+		const moves = schema(
+			{ items: { x: { type: 'text', unique: true }, y: 'text' } },
+			{
+				items: {
+					primaryKey: false,
+					indexes: [{ name: 'ITEMS_X_KEY', columns: ['y'], unique: true }],
+				},
+			},
+		).model;
+		const replacement = compareSchemata(moves, snapshot);
+		expect(changes(replacement)).toStrictEqual([
+			'create_index items',
+			'drop_index items',
+		]);
+		expect(replacement.changes.map(({ meta }) => meta?.index)).toStrictEqual([
+			{ name: 'items_x_key', columns: ['y'], unique: true },
+			{ name: 'items_x_key', columns: ['x'], unique: true },
+		]);
+		expect(replacement.refusals).toStrictEqual([]);
 	});
 
 	it('matches FK lookups by definition and retains at most one old lookup beside a new covering index', (test) => {
@@ -1559,11 +2091,22 @@ describe('SQLite schema comparison', () => {
 		database.exec(`
 			CREATE TABLE items (
 				x TEXT NOT NULL ON CONFLICT ABORT, y TEXT NOT NULL UNIQUE ON CONFLICT IGNORE,
+				z TEXT UNIQUE NULL ON CONFLICT REPLACE,
 				CONSTRAINT meaningful CHECK (x <> '') ON CONFLICT REPLACE
 			);
+			INSERT INTO items VALUES ('x', 'y', 'z');
 		`);
+		expect(() =>
+			database.exec("INSERT INTO items VALUES ('a', 'b', 'z')"),
+		).toThrow('UNIQUE constraint failed: items.z');
 		const model = schema(
-			{ items: { x: 'text', y: { type: 'text', unique: true } } },
+			{
+				items: {
+					x: 'text',
+					y: { type: 'text', unique: true },
+					z: { type: 'text', unique: true, nullable: true },
+				},
+			},
 			{
 				items: {
 					primaryKey: false,
@@ -1591,6 +2134,13 @@ describe('SQLite schema comparison', () => {
 			},
 			{
 				table: 'items',
+				object: 'NULL (z)',
+				reason:
+					'This NULL clause declares ON CONFLICT REPLACE. SQLite ignores it on NULL clauses.',
+				advisory: true,
+			},
+			{
+				table: 'items',
 				object: 'CHECK "meaningful"',
 				reason:
 					'This CHECK declares ON CONFLICT REPLACE. SQLite ignores it on CHECK constraints.',
@@ -1603,6 +2153,7 @@ describe('SQLite schema comparison', () => {
 		const database = open(test);
 		database.exec(`
 			CREATE VIEW Items AS SELECT 1;
+			CREATE VIEW occupied_two AS SELECT 1;
 			CREATE VIEW available_check AS SELECT 1;
 			CREATE TABLE outside_scope (exact DECIMAL);
 			CREATE INDEX occupied ON outside_scope (exact);
@@ -1618,7 +2169,10 @@ describe('SQLite schema comparison', () => {
 				items: { primaryKey: false },
 				blocked_index: {
 					primaryKey: false,
-					indexes: [{ name: 'Occupied', columns: ['label'] }],
+					indexes: [
+						{ name: 'Occupied', columns: ['label'] },
+						{ name: 'occupied_two', columns: ['label'] },
+					],
 				},
 				independent: {
 					primaryKey: false,
@@ -1642,6 +2196,12 @@ describe('SQLite schema comparison', () => {
 				reason:
 					'SQLite name "Occupied" is occupied by index "occupied" on "outside_scope"',
 			},
+			{
+				table: 'blocked_index',
+				object: 'occupied_two',
+				reason:
+					'SQLite name "occupied_two" is occupied by view "occupied_two" on "occupied_two"',
+			},
 		]);
 	});
 
@@ -1654,5 +2214,23 @@ describe('SQLite schema comparison', () => {
 			'SQLite table "items", "quantity": Unsupported SQLite type real for column "quantity". Use double precision';
 		expect(() => generateDDL(model)).toThrow(message);
 		expect(() => compareSchemata(model, introspect(database))).toThrow(message);
+		const valid = schema(
+			{ items: { x: 'text' } },
+			{ items: { primaryKey: false } },
+		).model;
+		const contradictory = new ModelIRImpl(
+			new Map(valid.tables),
+			new Map(),
+			undefined,
+			undefined,
+			undefined,
+			['Items'],
+		);
+		const collision =
+			'SQLite table "items": conflicts with external SQLite table "Items"';
+		expect(() => generateDDL(contradictory)).toThrow(collision);
+		expect(() => compareSchemata(contradictory, introspect(database))).toThrow(
+			collision,
+		);
 	});
 });

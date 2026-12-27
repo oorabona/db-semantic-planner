@@ -185,7 +185,7 @@ export function readTableSql(sql: string) {
 	const conflictPolicies: {
 		object: string;
 		policy: string;
-		ignored: boolean;
+		ignored?: 'CHECK' | 'NULL';
 	}[] = [];
 	const collatedColumns = new Set<string>();
 	const unreadForeignKeys = new Map<string, string>();
@@ -198,7 +198,10 @@ export function readTableSql(sql: string) {
 	let referenceTarget: number | undefined;
 	let foreignColumns: string[] = [];
 	let key:
-		| { kind: 'PRIMARY KEY' | 'UNIQUE' | 'NOT NULL'; columns: string[] }
+		| {
+				kind: 'PRIMARY KEY' | 'UNIQUE' | 'NOT NULL' | 'NULL';
+				columns: string[];
+		  }
 		| { kind: 'CHECK'; label: string }
 		| undefined;
 	for (const [index, token] of tokens.entries()) {
@@ -304,6 +307,15 @@ export function readTableSql(sql: string) {
 					key = { kind: 'NOT NULL', columns: [column] };
 				}
 				break;
+			case 'null':
+				if (
+					column !== undefined &&
+					!word(tokens[index - 1], 'not') &&
+					!word(tokens[index - 1], 'set') &&
+					!word(tokens[index - 1], 'default')
+				)
+					key = { kind: 'NULL', columns: [column] };
+				break;
 			case 'default':
 				if (!word(tokens[index - 1], 'set')) referenceTarget = undefined;
 				break;
@@ -328,7 +340,9 @@ export function readTableSql(sql: string) {
 								? key.label
 								: `${key.kind} (${key.columns.join(', ')})`,
 						policy: tokens[index + 2]?.value.toUpperCase() ?? '',
-						ignored: key.kind === 'CHECK',
+						...(key.kind === 'CHECK' || key.kind === 'NULL'
+							? { ignored: key.kind }
+							: {}),
 					});
 				}
 				break;

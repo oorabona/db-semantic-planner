@@ -42,6 +42,18 @@ export function generateDDL(
 		);
 	}
 
+	const external = new Map(
+		[...(model.externalTables ?? [])].map((name) => [sqliteName(name), name]),
+	);
+	for (const { name } of model.tables.values()) {
+		const alias = external.get(sqliteName(name));
+		if (alias !== undefined)
+			fail(
+				name,
+				undefined,
+				`conflicts with external SQLite table ${JSON.stringify(alias)}`,
+			);
+	}
 	const indexes = schemaIndexes(model);
 	const tables = new Map<string, TypedTable>();
 	for (const table of model.tables.values()) {
