@@ -120,3 +120,18 @@ export function encodeJson(
 		return;
 	}
 }
+
+export function decodeSqliteJson(text: string, binary: boolean): unknown {
+	if (!binary) return JSON.parse(text);
+	const value: unknown = JSON.parse(
+		text,
+		(_key, parsed: unknown, context?: { source: string }) =>
+			Object.is(parsed, -0) &&
+			context &&
+			/^-0(?:\.0+)?(?:e[+-]?\d+)?$/i.test(context.source)
+				? 0
+				: parsed,
+	);
+	if (!isValidJsonb(text)) throw new TypeError('Expected JSONB document text');
+	return value;
+}

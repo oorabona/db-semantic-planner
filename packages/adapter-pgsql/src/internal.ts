@@ -6,6 +6,10 @@
  * facades.
  */
 
+export type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+export { compileInsert } from './adapter-compiler-mutations.js';
+export { compileSelect } from './adapter-compiler-select.js';
+export { defaultFkDerivation } from './assert-field.js';
 export {
 	type GenerateDDLOptions,
 	generateDDL,
@@ -43,7 +47,12 @@ export {
 	managedSchemaDiff,
 	needsDataMigration,
 } from './ddl/schema-diff.js';
+export {
+	createDeclaredNameResolver,
+	getCachedPgPhysicalModel,
+} from './declared-name-resolver.js';
 export { includedValueShapes, showIncludedValues } from './included-values.js';
+export { unwrapIssuedParamIntent } from './param-intent.js';
 export { poolClientTransactionOpen } from './pgsql-adapter.js';
 export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';

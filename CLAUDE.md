@@ -115,7 +115,7 @@ dependency-free — `core/src/dx/nql.ts` imports `@dbsp/nql`, and both it and `n
 |-------|---------|-------------|--------|
 | `core` | `packages/core` | Schema, Query AST, Planner, DX layer, Adapter interface | Complete |
 | `adapter` | `packages/adapter-pgsql` | SQL compiler, PgAdapter, PostgreSQL-native | Complete |
-| `adapter-sqlite` | `packages/adapter-sqlite` | Private SQLite workspace package | Database opening |
+| `adapter-sqlite` | `packages/adapter-sqlite` | Private SQLite workspace package | Database opening, borrowed connections, portable reads and single-row assignments |
 
 ## Tech Stack
 

@@ -174,3 +174,18 @@ export function encodeSqliteValue(
 		`${column.name}: expected a valid ${declaration} assignment using ${assignmentShapes[type.kind]}`,
 	);
 }
+
+/** A comparison preserves its operand even when assignment would truncate it. */
+export function encodeSqliteOperand(
+	column: ColumnIR,
+	value: unknown,
+): SqliteValue {
+	if (value === null) return null;
+	const type = classifySqliteColumn(column);
+	if (type.kind !== 'text') return encodeSqliteValue(column, value);
+	const text = encodeText(value, undefined);
+	if (text !== undefined) return text;
+	throw new TypeError(
+		`${column.name}: expected well-formed SQLite comparison text without NUL`,
+	);
+}

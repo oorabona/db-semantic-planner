@@ -1,0 +1,564 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setImmediate, setTimeout } from 'node:timers/promises';
+import { createHookManager, createOrm, eq, schema } from '@dbsp/core';
+import { expect, test, vi } from 'vitest';
+import { createSqliteAdapter, openSqliteDatabase } from './index.js';
+
+const employees = schema({
+	employees: {
+		id: { type: 'integer', primaryKey: true },
+		name: 'text',
+	},
+});
+
+function createTable(database: DatabaseSync) {
+	database.exec(
+		"CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT DEFAULT 'New')",
+	);
+}
+
+function latch() {
+	let release: () => void = () => {
+		throw new Error('Uninitialized latch');
+	};
+	const ready = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	return { ready, release };
+}
+
+test('orders root transactions and standalone statements across adapters for one handle', async () => {
+	const database = new DatabaseSync(':memory:');
+	const release = latch();
+	try {
+		createTable(database);
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const other = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const entered = latch();
+		const events: string[] = [];
+		const first = orm.transaction(async (tx) => {
+			await tx
+				.insert('employees')
+				.values({ id: 1, name: 'Rolled back' })
+				.execute();
+			events.push('first');
+			entered.release();
+			await release.ready;
+			throw new Error('Cancel first');
+		});
+		await Promise.race([entered.ready, first]);
+		const second = other.transaction(async (tx) => {
+			events.push('second');
+			await tx
+				.insert('employees')
+				.values({ id: 2, name: 'Committed' })
+				.execute();
+		});
+		const standalone = orm
+			.select('employees')
+			.all()
+			.then((rows) => {
+				events.push('standalone');
+				return rows;
+			});
+		await setImmediate();
+		const beforeRelease = [...events];
+		release.release();
+		await expect(first).rejects.toThrow('Cancel first');
+		await second;
+		expect(await standalone).toStrictEqual([{ id: 2, name: 'Committed' }]);
+		expect(beforeRelease).toStrictEqual(['first']);
+		expect(events).toStrictEqual(['first', 'second', 'standalone']);
+		expect(database.prepare('SELECT id, name FROM employees').all()).toEqual([
+			{ id: 2, name: 'Committed' },
+		]);
+	} finally {
+		release.release();
+		database.close();
+	}
+});
+
+test('serializes sibling savepoints, retaining parent work when one child rolls back', async () => {
+	const database = openSqliteDatabase();
+	const release = latch();
+	try {
+		createTable(database);
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const childStarted = latch();
+		const events: string[] = [];
+		await orm.transaction(async (tx) => {
+			const parentWrite = tx
+				.insert('employees')
+				.values({ id: 1, name: 'Parent' })
+				.execute();
+			const first = tx.transaction(async (child) => {
+				expect(await child.select('employees').all()).toStrictEqual([
+					{ id: 1, name: 'Parent' },
+				]);
+				await child
+					.insert('employees')
+					.values({ id: 2, name: 'Child rollback' })
+					.execute();
+				events.push('first');
+				childStarted.release();
+				await release.ready;
+				throw new Error('Cancel child');
+			});
+			await Promise.race([childStarted.ready, first]);
+			const second = tx.transaction(async (child) => {
+				events.push('second');
+				await child
+					.insert('employees')
+					.values({ id: 3, name: 'Child commit' })
+					.execute();
+			});
+			const parentAfter = tx
+				.insert('employees')
+				.values({ id: 4, name: 'Parent after' })
+				.execute();
+			await setImmediate();
+			const beforeRelease = [...events];
+			release.release();
+			await expect(first).rejects.toThrow('Cancel child');
+			await Promise.all([parentWrite, second, parentAfter]);
+			expect(beforeRelease).toStrictEqual(['first']);
+		});
+		expect(events).toStrictEqual(['first', 'second']);
+		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+			{ id: 1, name: 'Parent' },
+			{ id: 3, name: 'Child commit' },
+			{ id: 4, name: 'Parent after' },
+		]);
+	} finally {
+		release.release();
+		database.close();
+	}
+});
+
+test('invalidates queued savepoints when a constraint rolls back the native transaction', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE employees (id INTEGER PRIMARY KEY ON CONFLICT ROLLBACK, name TEXT)',
+		);
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const exec = vi.spyOn(database, 'exec');
+		let enteredSibling = false;
+		await expect(
+			orm.transaction(async (tx) => {
+				await tx
+					.insert('employees')
+					.values({ id: 1, name: 'Parent' })
+					.execute();
+				const first = tx.transaction(async (child) => {
+					await expect(
+						child
+							.insert('employees')
+							.values({ id: 1, name: 'Conflict' })
+							.execute(),
+					).rejects.toThrow('UNIQUE constraint failed');
+				});
+				const pending = tx.transaction(async (child) => {
+					enteredSibling = true;
+					await child
+						.insert('employees')
+						.values({ id: 2, name: 'Must not run' })
+						.execute();
+				});
+				const results = await Promise.allSettled([first, pending]);
+				expect(results.map((result) => result.status)).toStrictEqual([
+					'rejected',
+					'rejected',
+				]);
+			}),
+		).rejects.toThrow('SQLite ended this transaction');
+		expect(enteredSibling).toBe(false);
+		expect(
+			exec.mock.calls.filter(([sql]) => sql.startsWith('SAVEPOINT')),
+		).toStrictEqual([['SAVEPOINT dbsp_1']]);
+		expect(await orm.select('employees').all()).toStrictEqual([]);
+		await orm.transaction(async (tx) => {
+			await tx
+				.insert('employees')
+				.values({ id: 3, name: 'New transaction' })
+				.execute();
+		});
+		expect(await orm.select('employees').all()).toStrictEqual([
+			{ id: 3, name: 'New transaction' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('rejects native transactions from the owner and expired ORM submissions', async () => {
+	const database = openSqliteDatabase();
+	try {
+		createTable(database);
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const other = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		database.exec('BEGIN');
+		await expect(
+			orm.insert('employees').values({ id: 1, name: 'Foreign' }).execute(),
+		).rejects.toThrow('End the caller’s SQLite transaction');
+		await expect(orm.transaction(async () => {})).rejects.toThrow(
+			'End the caller’s SQLite transaction',
+		);
+		database.exec('ROLLBACK');
+		const expired = await orm.transaction(async (tx) => {
+			await expect(other.select('employees').all()).rejects.toThrow(
+				'Use the SQLite transaction callback’s tx',
+			);
+			return tx;
+		});
+		await expect(expired.select('employees').all()).rejects.toThrow(
+			'This SQLite transaction has ended',
+		);
+		expect(await orm.select('employees').all()).toStrictEqual([]);
+	} finally {
+		database.close();
+	}
+});
+
+test('drains admitted child work and rolls back if the enclosing callback did not await it', async () => {
+	const database = openSqliteDatabase();
+	const releaseChild = latch();
+	try {
+		createTable(database);
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const childStarted = latch();
+		const root = orm.transaction(async (tx) => {
+			void tx.transaction(async (child) => {
+				childStarted.release();
+				await releaseChild.ready;
+				await child
+					.insert('employees')
+					.values({ id: 1, name: 'Pending' })
+					.execute();
+			});
+			await childStarted.ready;
+		});
+		await Promise.race([childStarted.ready, root]);
+		await setImmediate();
+		releaseChild.release();
+		await expect(root).rejects.toThrow('Await SQLite transaction work');
+		expect(await orm.select('employees').all()).toStrictEqual([]);
+	} finally {
+		releaseChild.release();
+		database.close();
+	}
+});
+
+test('allows an async hook to finish but rejects its SQL once the scope has expired', async () => {
+	const database = openSqliteDatabase();
+	const releaseHook = latch();
+	try {
+		createTable(database);
+		const enteredHook = latch();
+		const hook = vi.fn();
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+			hooks: createHookManager().beforeMutation(async (context) => {
+				hook();
+				enteredHook.release();
+				await releaseHook.ready;
+				return context;
+			}),
+		});
+		const late = await orm.transaction(async (tx) => {
+			const rejected = tx
+				.insert('employees')
+				.values({ id: 1, name: 'Late' })
+				.execute()
+				.catch((error: unknown) => error);
+			await enteredHook.ready;
+			return { rejected };
+		});
+		releaseHook.release();
+		expect(await late.rejected).toBeInstanceOf(Error);
+		expect(await late.rejected).toHaveProperty(
+			'message',
+			'This SQLite transaction has ended.',
+		);
+		expect(hook).toHaveBeenCalledTimes(1);
+		expect(await orm.select('employees').all()).toStrictEqual([]);
+	} finally {
+		releaseHook.release();
+		database.close();
+	}
+});
+
+test('rejects unsupported options and restores a borrowed connection after read-only and failed commits', async () => {
+	const database = openSqliteDatabase();
+	try {
+		createTable(database);
+		database.exec(
+			'CREATE TABLE jobs (employee INTEGER REFERENCES employees(id) DEFERRABLE INITIALLY DEFERRED)',
+		);
+		const definition = schema({
+			...employees.definition,
+			jobs: { employee: 'integer' },
+		});
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const callback = vi.fn(async () => {});
+		await expect(
+			orm.transaction(callback, { signal: AbortSignal.abort() }),
+		).rejects.toThrow('signal');
+		await expect(
+			orm.transaction(callback, { readOnly: true, lockTimeoutMs: 0 }),
+		).rejects.toThrow('lockTimeoutMs');
+		expect(callback).not.toHaveBeenCalled();
+		await orm.transaction(
+			async (tx) => {
+				await expect(
+					tx.insert('employees').values({ id: 1, name: 'Read only' }).execute(),
+				).rejects.toThrow(/readonly/i);
+				expect(await tx.select('employees').all()).toStrictEqual([]);
+			},
+			{ readOnly: true, isolationLevel: 'repeatable read' },
+		);
+		expect(database.prepare('PRAGMA query_only').get()?.query_only).toBe(0);
+		await expect(
+			orm.transaction(async (tx) => {
+				await tx.insert('jobs').values({ employee: 99 }).execute();
+			}),
+		).rejects.toThrow('FOREIGN KEY constraint failed');
+		expect(database.isTransaction).toBe(false);
+		await orm.transaction(
+			async (tx) => {
+				await tx
+					.insert('employees')
+					.values({ id: 2, name: 'Writable' })
+					.execute();
+			},
+			{ readOnly: false, isolationLevel: 'read committed' },
+		);
+		expect(await orm.select('employees').all()).toStrictEqual([
+			{ id: 2, name: 'Writable' },
+		]);
+		expect(await orm.select('jobs').all()).toStrictEqual([]);
+	} finally {
+		database.close();
+	}
+});
+
+test('waits asynchronously for another connection and restores its native busy timeout', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-writer-'));
+	const path = join(directory, 'employees.sqlite');
+	const first = openSqliteDatabase(path);
+	const second = openSqliteDatabase(path);
+	const release = latch();
+	try {
+		createTable(first);
+		second.exec('PRAGMA busy_timeout = 750');
+		const one = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(first),
+		});
+		const two = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(second),
+		});
+		const began = latch();
+		const held = one.transaction(async (tx) => {
+			await tx.insert('employees').values({ id: 1, name: 'First' }).execute();
+			began.release();
+			await release.ready;
+		});
+		await Promise.race([began.ready, held]);
+		const timeoutCallback = vi.fn(async () => {});
+		await expect(
+			two.transaction(timeoutCallback, { lockTimeoutMs: 0 }),
+		).rejects.toThrow('lockTimeoutMs (0)');
+		expect(timeoutCallback).not.toHaveBeenCalled();
+		expect(second.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(750);
+		const releasing = setTimeout(20).then(release.release);
+		await two.transaction(
+			async (tx) => {
+				await tx
+					.insert('employees')
+					.values({ id: 2, name: 'Second' })
+					.execute();
+			},
+			{ lockTimeoutMs: 500 },
+		);
+		await Promise.all([held, releasing]);
+		expect(second.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(750);
+		expect(
+			await two.select('employees').where(eq('id', 2)).all(),
+		).toStrictEqual([{ id: 2, name: 'Second' }]);
+	} finally {
+		release.release();
+		second.close();
+		first.close();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test('does not retry writer acquisition after the deadline even if the lock has cleared', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-expiry-'));
+	const path = join(directory, 'employees.sqlite');
+	const first = openSqliteDatabase(path);
+	const second = openSqliteDatabase(path);
+	const release = latch();
+	let clock = 0;
+	const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+	try {
+		createTable(first);
+		second.exec('PRAGMA busy_timeout = 37');
+		const one = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(first),
+		});
+		const two = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(second),
+		});
+		const began = latch();
+		const held = one.transaction(async () => {
+			began.release();
+			await release.ready;
+		});
+		await Promise.race([began.ready, held]);
+		const firstBusy = latch();
+		const exec = second.exec.bind(second);
+		vi.spyOn(second, 'exec').mockImplementation((sql) => {
+			try {
+				exec(sql);
+			} catch (error) {
+				if (sql === 'BEGIN IMMEDIATE') firstBusy.release();
+				throw error;
+			}
+		});
+		const callback = vi.fn(async () => {});
+		const contender = two.transaction(callback, { lockTimeoutMs: 100 });
+		await Promise.race([firstBusy.ready, contender]);
+		clock = 101;
+		release.release();
+		await held;
+		await expect(contender).rejects.toThrow('lockTimeoutMs (100)');
+		expect(callback).not.toHaveBeenCalled();
+		expect(second.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(37);
+	} finally {
+		now.mockRestore();
+		release.release();
+		second.close();
+		first.close();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test('refuses to wait for an occupied second connection from a transaction callback', async () => {
+	const first = openSqliteDatabase();
+	const second = openSqliteDatabase();
+	const release = latch();
+	try {
+		createTable(first);
+		createTable(second);
+		const one = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(first),
+		});
+		const two = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(second),
+		});
+		const began = latch();
+		const held = two.transaction(async () => {
+			began.release();
+			await release.ready;
+		});
+		await Promise.race([began.ready, held]);
+		let attempted: Promise<unknown> | undefined;
+		const observed = await one.transaction(async () => {
+			attempted = two
+				.select('employees')
+				.all()
+				.catch((error: unknown) => error);
+			return Promise.race([attempted, setImmediate('queued')]);
+		});
+		release.release();
+		await held;
+		await attempted;
+		expect(observed).toHaveProperty(
+			'message',
+			'Finish the current SQLite transaction before waiting for another connection.',
+		);
+	} finally {
+		release.release();
+		second.close();
+		first.close();
+	}
+});
+
+test('preserves both failures and stops using a handle after rollback cannot confirm cleanup', async () => {
+	const database = openSqliteDatabase();
+	try {
+		createTable(database);
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const other = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const original = database.exec.bind(database);
+		const cleanupFailure = new Error('Rollback failed');
+		const databaseExec = vi
+			.spyOn(database, 'exec')
+			.mockImplementation((sql) => {
+				if (sql === 'ROLLBACK') throw cleanupFailure;
+				original(sql);
+			});
+		const originalFailure = new Error('Callback failed');
+		await expect(
+			orm.transaction(async (tx) => {
+				await tx
+					.insert('employees')
+					.values({ id: 1, name: 'Pending rollback' })
+					.execute();
+				throw originalFailure;
+			}),
+		).rejects.toMatchObject({ errors: [originalFailure, cleanupFailure] });
+		databaseExec.mockRestore();
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(other.select('employees').all()).rejects.toThrow(
+			'Close this connection and create a new DatabaseSync',
+		);
+		expect(() => createSqliteAdapter(database)).toThrow(
+			'Close this connection and create a new DatabaseSync',
+		);
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
