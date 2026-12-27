@@ -192,9 +192,9 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD' }}
 
   # The compile cache check runs every unit and E2E suite again with each cache
-  # hit compared with a fresh statement, on the lowest Node major the packages
-  # support; the other jobs use .nvmrc. The unit suites and the E2E shards run
-  # apart, and the last job checks their receipts together.
+  # hit compared with a fresh statement, on Node.js 24, the lowest major that the
+  # next major release supports; the other jobs use .nvmrc. The unit suites and
+  # the E2E shards run apart, and the last job checks their receipts together.
   compile-cache-unit:
     runs-on: ubuntu-latest
     steps:
@@ -202,7 +202,7 @@ jobs:
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm -C packages/types build
@@ -239,7 +239,7 @@ jobs:
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm -C packages/types build
