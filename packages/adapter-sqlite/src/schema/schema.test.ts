@@ -1,0 +1,760 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { ref, schema } from '@dbsp/core';
+import { describe, expect, it, vi } from 'vitest';
+import { generateDDL, introspect, openSqliteDatabase } from '../index.js';
+
+function open(test: {
+	onTestFinished: (callback: () => void) => void;
+}): DatabaseSync {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	return database;
+}
+
+describe('SQLite schema', () => {
+	it('runs the README example using the package exports', () => {
+		const readme = readFileSync(
+			new URL('../../README.md', import.meta.url),
+			'utf8',
+		);
+		const example = /^\x60{3}js\n([\s\S]*?)^\x60{3}/m.exec(readme)?.[1];
+		expect(example).toBeDefined();
+		const result = spawnSync(
+			process.execPath,
+			['--input-type=module', '--eval', example!],
+			{
+				cwd: fileURLToPath(new URL('../../', import.meta.url)),
+				encoding: 'utf8',
+			},
+		);
+		expect(result.status, result.stderr).toBe(0);
+		expect(JSON.parse(result.stdout)).toStrictEqual({
+			columns: ['id', 'name'],
+			row: { id: 1, name: 'Ada' },
+			warnings: [],
+		});
+	});
+
+	it('creates only in main and reads constraints and a partial index back', (test) => {
+		const database = open(test);
+		database.exec('CREATE TEMP TABLE employees (name TEXT, department_id INT)');
+		const { model } = schema(
+			{
+				departments: { id: 'bigint' },
+				employees: {
+					id: 'integer',
+					department_id: ref('departments', {
+						type: 'integer',
+						nullable: false,
+					}),
+					name: { type: 'text', unique: true },
+				},
+			},
+			{
+				employees: {
+					checkConstraints: [
+						{ name: 'name not empty', expression: 'length(name) > 0' },
+					],
+					indexes: [
+						{
+							name: 'active_names',
+							columns: ['name'],
+							where: "name <> 'Hidden'",
+						},
+					],
+				},
+			},
+		);
+		const sql = generateDDL(model);
+		expect(sql).toStrictEqual([
+			'CREATE TABLE "main"."departments" (\n  "id" BIGINT NOT NULL,\n  PRIMARY KEY ("id"),\n  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = \'integer\'))\n);',
+			'CREATE TABLE "main"."employees" (\n  "id" INT NOT NULL,\n  "department_id" INT NOT NULL,\n  "name" TEXT NOT NULL UNIQUE,\n  PRIMARY KEY ("id"),\n  FOREIGN KEY ("department_id") REFERENCES "departments" ("id"),\n  CONSTRAINT "name not empty" CHECK (length(name) > 0),\n  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = \'integer\' AND "id" BETWEEN -2147483648 AND 2147483647)),\n  CONSTRAINT "dbsp_department_id_type" CHECK ("department_id" IS NULL OR (typeof("department_id") = \'integer\' AND "department_id" BETWEEN -2147483648 AND 2147483647))\n);',
+			'CREATE INDEX "main"."active_names" ON "employees" ("name") WHERE name <> \'Hidden\';',
+			'CREATE INDEX "main"."idx_employees_department_id" ON "employees" ("department_id");',
+		]);
+		for (const statement of sql.slice(0, -1)) database.exec(statement);
+		const plan = () =>
+			database
+				.prepare('EXPLAIN QUERY PLAN DELETE FROM main.departments WHERE id = 1')
+				.all()
+				.map((row) => row.detail);
+		expect(plan()).toContain('SCAN employees');
+		database.exec(sql.at(-1)!);
+		expect(plan()).toContain(
+			'SEARCH employees USING COVERING INDEX idx_employees_department_id (department_id=?)',
+		);
+		database.exec(
+			"INSERT INTO main.departments VALUES (1); INSERT INTO main.employees VALUES (2, 1, 'Ada')",
+		);
+		expect(
+			database.prepare('SELECT * FROM main.employees').all(),
+		).toStrictEqual([
+			expect.objectContaining({ id: 2, department_id: 1, name: 'Ada' }),
+		]);
+		expect(() =>
+			database.exec("INSERT INTO main.employees VALUES (3, 5, 'Missing')"),
+		).toThrow('FOREIGN KEY constraint failed');
+		expect(
+			database.prepare("PRAGMA temp.index_list('employees')").all(),
+		).toStrictEqual([]);
+		const read = introspect(database);
+		expect(read.warnings).toStrictEqual([]);
+		expect(read.tables.get('employees')).toMatchObject({
+			columns: [
+				{ name: 'id', type: 'integer', nullable: false },
+				{ name: 'department_id', type: 'integer', nullable: false },
+				{ name: 'name', type: 'text', nullable: false, unique: true },
+			],
+			primaryKey: 'id',
+			checkConstraints: [
+				{ name: 'name not empty', expression: 'CHECK (length(name) > 0)' },
+			],
+			foreignKeys: [
+				{
+					columns: ['department_id'],
+					references: { table: 'departments', columns: ['id'] },
+					onDelete: 'NO ACTION',
+					onUpdate: 'NO ACTION',
+				},
+			],
+			indexes: [
+				{
+					name: 'idx_employees_department_id',
+					columns: ['department_id'],
+					unique: false,
+				},
+				{
+					name: 'active_names',
+					columns: ['name'],
+					unique: false,
+					where: "name <> 'Hidden'",
+				},
+			],
+		});
+		expect([
+			...read.sqlite.get('employees')!.storageChecks.keys(),
+		]).toStrictEqual(['dbsp_id_type', 'dbsp_department_id_type']);
+	});
+
+	it('uses the assignment encoding for defaults and constrains generated IDs', (test) => {
+		const database = open(test);
+		const { model } = schema({
+			employees: {
+				id: { type: 'integer', autoIncrement: true },
+				active: { type: 'boolean', default: false },
+				price: {
+					type: 'decimal',
+					dbType: 'numeric(24,4)',
+					default: '12345678901234567890.1200',
+				},
+				rounded: { type: 'decimal', dbType: 'numeric(4,-2)', default: '1250' },
+				payload: { type: 'json', dbType: 'json', default: '1.0' },
+				tags: { type: 'string', dbType: 'text[]', default: ['Ada', null] },
+				totals: {
+					type: 'bigint',
+					dbType: 'int8[]',
+					default: [9223372036854775807n],
+				},
+				rank: { type: 'integer', dbType: 'smallint', default: -32768 },
+				balance: { type: 'bigint', default: -9223372036854775808n },
+				name: { type: 'string', default: "O'Brien" },
+				data: {
+					type: 'string',
+					dbType: 'bytea',
+					default: new Uint8Array([0, 255]),
+				},
+				created_at: { type: 'timestamp', default: 'now()' },
+				local_time: {
+					type: 'timestamp',
+					dbType: 'timestamp',
+					default: { sql: 'CURRENT_TIMESTAMP' },
+				},
+				external_id: { type: 'uuid', default: 'gen_random_uuid()' },
+			},
+		});
+		for (const statement of generateDDL(model)) database.exec(statement);
+		database.exec(
+			'INSERT INTO employees DEFAULT VALUES; INSERT INTO employees DEFAULT VALUES',
+		);
+		const query = database.prepare('SELECT * FROM employees ORDER BY id');
+		query.setReadBigInts(true);
+		const [first, second] = query.all();
+		const uuid = expect.stringMatching(
+			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+		);
+		const common = {
+			active: 0n,
+			price: '12345678901234567890.1200',
+			rounded: '1300',
+			payload: '1.0',
+			tags: '["Ada",null]',
+			totals: '["9223372036854775807"]',
+			rank: -32768n,
+			balance: -9223372036854775808n,
+			name: "O'Brien",
+			data: new Uint8Array([0, 255]),
+			created_at: expect.stringMatching(
+				/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/,
+			),
+			local_time: expect.stringMatching(
+				/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}$/,
+			),
+			external_id: uuid,
+		};
+		expect({ ...first }).toStrictEqual({ ...common, id: 1n });
+		expect({ ...second }).toStrictEqual({ ...common, id: 2n });
+		expect(first?.external_id).not.toBe(second?.external_id);
+		const read = introspect(database);
+		expect(read.warnings).toStrictEqual([]);
+		expect(read.sqlite.get('employees')?.rowidGeneration).toBe('autoincrement');
+		expect(read.sqlite.get('employees')?.columns.get('rounded')).toStrictEqual({
+			declaredType: 'decimal_text(4,-2)',
+			defaultSql: "'1300'",
+		});
+		expect(read.tables.get('employees')?.columns).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ name: 'created_at', default: 'now()' }),
+				expect.objectContaining({ name: 'local_time', default: 'now()' }),
+				expect.objectContaining({
+					name: 'external_id',
+					default: 'gen_random_uuid()',
+				}),
+			]),
+		);
+		database.exec(
+			"UPDATE sqlite_sequence SET seq=2147483647 WHERE name='employees'",
+		);
+		expect(() => database.exec('INSERT INTO employees DEFAULT VALUES')).toThrow(
+			'CHECK constraint failed: dbsp_id_type',
+		);
+		expect(() =>
+			database.exec('INSERT INTO employees(id, active) VALUES (10, 2)'),
+		).toThrow('CHECK constraint failed: dbsp_active_type');
+		expect(() =>
+			database.exec("INSERT INTO employees(id, tags) VALUES (10, '{}')"),
+		).toThrow('CHECK constraint failed: dbsp_tags_type');
+		expect(() =>
+			database.exec("INSERT INTO employees(id, payload) VALUES (10, 'raw')"),
+		).toThrow('CHECK constraint failed: dbsp_payload_type');
+		expect(() =>
+			database.exec("INSERT INTO employees(id, price) VALUES (10, X'31')"),
+		).toThrow('CHECK constraint failed: dbsp_price_type');
+	});
+
+	it('distinguishes defaults and prevents NULL in an ordinary primary key', (test) => {
+		const database = open(test);
+		database.exec(
+			'CREATE TABLE native_items (id INT PRIMARY KEY); INSERT INTO native_items DEFAULT VALUES',
+		);
+		expect({
+			...database.prepare('SELECT * FROM native_items').get(),
+		}).toStrictEqual({
+			id: null,
+		});
+		const { model } = schema({
+			items: {
+				id: { type: 'integer', nullable: true },
+				sql_null: {
+					type: 'json',
+					dbType: 'json',
+					nullable: true,
+					default: null,
+				},
+				json_null: {
+					type: 'json',
+					dbType: 'json',
+					nullable: true,
+					default: 'null',
+				},
+				missing: { type: 'json', dbType: 'json', nullable: true },
+			},
+		});
+		for (const statement of generateDDL(model)) database.exec(statement);
+		expect(() => database.exec('INSERT INTO items DEFAULT VALUES')).toThrow(
+			'NOT NULL constraint failed: items.id',
+		);
+		database.exec('INSERT INTO items(id) VALUES (1)');
+		expect({ ...database.prepare('SELECT * FROM items').get() }).toStrictEqual({
+			id: 1,
+			sql_null: null,
+			json_null: 'null',
+			missing: null,
+		});
+		expect(introspect(database).sqlite.get('items')?.columns).toStrictEqual(
+			new Map([
+				['id', { declaredType: 'INT', defaultSql: null }],
+				['sql_null', { declaredType: 'json_text', defaultSql: 'NULL' }],
+				['json_null', { declaredType: 'json_text', defaultSql: "'null'" }],
+				['missing', { declaredType: 'json_text', defaultSql: null }],
+			]),
+		);
+	});
+
+	it('applies a whole-key delete action and refuses a partial one', (test) => {
+		const database = open(test);
+		const modelWithAction = (onDeleteColumns: string[]) =>
+			schema(
+				{
+					parents: {
+						a: { type: 'integer', primaryKey: true },
+						b: { type: 'integer', primaryKey: true },
+					},
+					children: {
+						a: { type: 'integer', nullable: true },
+						b: { type: 'integer', nullable: true },
+					},
+				},
+				{
+					children: {
+						foreignKeys: [
+							ref('parents', {
+								columns: ['a', 'b'],
+								references: ['a', 'b'],
+								onDelete: 'SET NULL',
+								onDeleteColumns,
+							}),
+						],
+					},
+				},
+			).model;
+		for (const statement of generateDDL(modelWithAction(['b', 'a']))) {
+			database.exec(statement);
+		}
+		database.exec(
+			'INSERT INTO parents VALUES (1, 2); INSERT INTO children VALUES (1, 2); DELETE FROM parents',
+		);
+		expect({
+			...database.prepare('SELECT * FROM children').get(),
+		}).toStrictEqual({
+			a: null,
+			b: null,
+		});
+		expect(
+			introspect(database).tables.get('children')?.foreignKeys,
+		).toStrictEqual([
+			{
+				columns: ['a', 'b'],
+				references: { table: 'parents', columns: ['a', 'b'] },
+				onDelete: 'SET NULL',
+				onUpdate: 'NO ACTION',
+			},
+		]);
+		expect(() => generateDDL(modelWithAction(['a']))).toThrow(
+			'SQLite ON DELETE SET NULL or SET DEFAULT must change the entire foreign key',
+		);
+	});
+
+	it('preserves lexical CHECK boundaries and current SQL after native ALTER', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE "odd'name" (
+				id INT NOT NULL,
+				label TEXT DEFAULT 'check (literal)',
+				CONSTRAINT foo CONSTRAINT "bar name" CHECK (
+					id > (0 /* check (comment) */) AND label <> 'CHECK(ignored)'
+				)
+			);
+			CREATE INDEX "odd index" ON "odd'name" (id) WHERE id <> 0;
+			ALTER TABLE "odd'name" ADD COLUMN other TEXT;
+			ALTER TABLE "odd'name" RENAME COLUMN id TO employee_id;
+			CREATE TABLE regular (id INTEGER PRIMARY KEY);
+			CREATE TABLE generated (id INTEGER PRIMARY KEY AUTOINCREMENT);
+			CREATE TABLE nullable (id INT PRIMARY KEY);
+			CREATE TABLE sized (name varchar   ( 40 ), price decimal_text ( 7 , -2 ));
+			CREATE TABLE strict_known (name TEXT) STRICT;
+		`);
+		const read = introspect(database);
+		expect(read.warnings).toStrictEqual([]);
+		expect(read.tables.get("odd'name")).toMatchObject({
+			columns: [
+				{ name: 'employee_id' },
+				{ name: 'label', default: { sql: "'check (literal)'" } },
+				{ name: 'other' },
+			],
+			checkConstraints: [
+				{
+					name: 'bar name',
+					expression:
+						"CHECK (\n\t\t\t\t\temployee_id > (0 /* check (comment) */) AND label <> 'CHECK(ignored)'\n\t\t\t\t)",
+				},
+			],
+			indexes: [
+				{
+					name: 'odd index',
+					columns: ['employee_id'],
+					where: 'employee_id <> 0',
+				},
+			],
+		});
+		expect(read.sqlite.get('regular')?.rowidGeneration).toBe('rowid');
+		expect(read.sqlite.get('generated')?.rowidGeneration).toBe('autoincrement');
+		expect(read.sqlite.get('sized')?.strict).toBe(false);
+		expect(read.sqlite.get('strict_known')?.strict).toBe(true);
+		expect(read.tables.get('regular')?.columns[0]).toMatchObject({
+			nullable: false,
+		});
+		expect(read.tables.get('generated')?.columns[0]).toMatchObject({
+			nullable: false,
+			autoIncrement: true,
+		});
+		expect(read.tables.get('nullable')?.columns[0]).toMatchObject({
+			nullable: true,
+		});
+		expect(read.tables.get('sized')?.columns).toStrictEqual([
+			{
+				name: 'name',
+				type: 'string',
+				originalDbType: 'varchar(40)',
+				nullable: true,
+			},
+			{
+				name: 'price',
+				type: 'decimal',
+				originalDbType: 'numeric(7,-2)',
+				nullable: true,
+			},
+		]);
+	});
+
+	it('resolves an implicit composite key and reports ambiguous native clauses', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE departments (region TEXT NOT NULL, id INT NOT NULL,
+				PRIMARY KEY (region, id));
+			CREATE TABLE employees (region TEXT, department_id INT,
+				FOREIGN KEY (region, department_id) REFERENCES DEPARTMENTS NOT DEFERRABLE);
+			CREATE TABLE temporary_staff (region TEXT, department_id INT,
+				FOREIGN KEY (region, department_id) REFERENCES departments DEFERRABLE INITIALLY DEFERRED);
+			CREATE TABLE incomplete_reference (id INT REFERENCES departments);
+			CREATE TABLE custom_match (region TEXT, department_id INT,
+				FOREIGN KEY (region, department_id) REFERENCES departments
+					ON DELETE SET DEFAULT MATCH "regional key");
+			CREATE TABLE match (id INT NOT NULL PRIMARY KEY);
+			CREATE TABLE literal_match (id INT REFERENCES match DEFAULT match CHECK (id > 0)
+				CONSTRAINT match CHECK (id < 100));
+			CREATE TABLE checks (id INT,
+				CONSTRAINT Name CHECK (id >= 0),
+				CONSTRAINT name CHECK (id <> 1),
+				CHECK (id <> 100));
+		`);
+		const read = introspect(database);
+		expect(read.tables.get('employees')?.foreignKeys).toStrictEqual([
+			{
+				columns: ['region', 'department_id'],
+				references: { table: 'departments', columns: ['region', 'id'] },
+				onDelete: 'NO ACTION',
+				onUpdate: 'NO ACTION',
+			},
+		]);
+		expect(read.tables.get('temporary_staff')?.foreignKeys).toStrictEqual([]);
+		expect(read.tables.get('custom_match')?.foreignKeys).toStrictEqual([]);
+		expect(read.tables.get('literal_match')?.foreignKeys).toStrictEqual([
+			{
+				columns: ['id'],
+				references: { table: 'match', columns: ['id'] },
+				onDelete: 'NO ACTION',
+				onUpdate: 'NO ACTION',
+			},
+		]);
+		expect(read.tables.get('incomplete_reference')?.foreignKeys).toStrictEqual(
+			[],
+		);
+		expect(read.tables.get('checks')?.checkConstraints).toStrictEqual([
+			{ name: 'sqlite_check_1', expression: 'CHECK (id <> 100)' },
+		]);
+		expect(read.warnings).toStrictEqual([
+			{
+				table: 'checks',
+				object: 'Name',
+				reason: 'Ambiguous CHECK constraint: CHECK (id >= 0)',
+			},
+			{
+				table: 'checks',
+				object: 'name',
+				reason: 'Ambiguous CHECK constraint: CHECK (id <> 1)',
+			},
+			{
+				table: 'custom_match',
+				reason:
+					'has a foreign-key MATCH clause the SQLite adapter does not read',
+			},
+			{
+				table: 'temporary_staff',
+				reason: 'has a deferrable constraint the SQLite adapter does not read',
+			},
+			{
+				table: 'custom_match',
+				object: 'foreign key 0 (region, department_id)',
+				reason: 'Unsupported or ambiguous native foreign-key clauses',
+			},
+			{
+				table: 'incomplete_reference',
+				object: 'foreign key 0 (id)',
+				reason:
+					'Cannot resolve the referenced key on SQLite table "departments"',
+			},
+			{
+				table: 'temporary_staff',
+				object: 'foreign key 0 (region, department_id)',
+				reason: 'Unsupported or ambiguous native foreign-key clauses',
+			},
+		]);
+	});
+
+	it('warns about unread facts and reads other tables despite PRAGMA homonyms', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE employees (id INT, name TEXT);
+			CREATE TEMP TABLE employees (temporary INT);
+			CREATE TABLE pragma_table_xinfo(marker TEXT);
+			CREATE TABLE outside_scope (exact DECIMAL(20,4));
+			CREATE INDEX main.employee_expr ON employees(lower(name));
+			CREATE TABLE collated (name TEXT COLLATE NOCASE);
+			CREATE TABLE descending (id INTEGER PRIMARY KEY DESC);
+			CREATE TABLE custom_guard (
+				id INT,
+				CONSTRAINT dbsp_id_type CHECK (typeof(id) = 'integer')
+			);
+		`);
+		const read = introspect(database);
+		expect(
+			read.tables.get('employees')?.columns.map(({ name }) => name),
+		).toStrictEqual(['id', 'name']);
+		expect(
+			read.tables.get('pragma_table_xinfo')?.columns.map(({ name }) => name),
+		).toStrictEqual(['marker']);
+		expect(read.tables.has('outside_scope')).toBe(false);
+		expect(
+			read.sqlite.get('outside_scope')?.columns.get('exact')?.declaredType,
+		).toBe('DECIMAL(20,4)');
+		expect(read.sqlite.get('descending')?.rowidGeneration).toBeUndefined();
+		expect(read.sqlite.get('custom_guard')?.storageChecks.size).toBe(0);
+		expect(read.tables.get('custom_guard')?.checkConstraints).toEqual([
+			{ name: 'dbsp_id_type', expression: "CHECK (typeof(id) = 'integer')" },
+		]);
+		expect(read.warnings).toEqual(
+			expect.arrayContaining([
+				{
+					table: 'outside_scope',
+					object: 'exact',
+					reason: 'Unsupported declared SQLite type "DECIMAL(20,4)"',
+				},
+				{
+					table: 'employees',
+					object: 'employee_expr',
+					reason: 'Only ascending BINARY column index keys are supported',
+				},
+				{
+					table: 'collated',
+					reason: 'may have a collation the SQLite adapter does not read',
+				},
+				{
+					table: 'descending',
+					object: 'sqlite_autoindex_descending_1',
+					reason: 'Only ascending BINARY column index keys are supported',
+				},
+			]),
+		);
+	});
+
+	it('uses one catalogue snapshot across a committed schema change', (test) => {
+		const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-catalogue-'));
+		const path = join(directory, 'database.sqlite');
+		const writer = openSqliteDatabase(path);
+		const reader = openSqliteDatabase(path);
+		test.onTestFinished(() => {
+			reader.close();
+			writer.close();
+			rmSync(directory, { recursive: true, force: true });
+		});
+		writer.exec('PRAGMA journal_mode = WAL; CREATE TABLE items (id INT)');
+		const prepare = reader.prepare.bind(reader);
+		let changed = false;
+		vi.spyOn(reader, 'prepare').mockImplementation((statement) => {
+			if (statement.startsWith('PRAGMA main.table_xinfo') && !changed) {
+				writer.exec('ALTER TABLE items ADD COLUMN note TEXT');
+				changed = true;
+			}
+			return prepare(statement);
+		});
+		expect(
+			introspect(reader)
+				.tables.get('items')
+				?.columns.map(({ name }) => name),
+		).toStrictEqual(['id']);
+		expect(changed).toBe(true);
+		expect(
+			introspect(reader)
+				.tables.get('items')
+				?.columns.map(({ name }) => name),
+		).toStrictEqual(['id', 'note']);
+	});
+
+	it('preserves the caller’s deferred check setting and pending violation', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE parent(id INT PRIMARY KEY);
+			CREATE TABLE child(id INT REFERENCES parent(id));
+			PRAGMA defer_foreign_keys = ON;
+		`);
+		introspect(database);
+		database.exec(
+			'BEGIN; INSERT INTO child VALUES (1); INSERT INTO parent VALUES (1); COMMIT',
+		);
+		database.exec(
+			'BEGIN; PRAGMA defer_foreign_keys = ON; INSERT INTO child VALUES (2)',
+		);
+		introspect(database);
+		expect(() => database.exec('COMMIT')).toThrow(
+			'FOREIGN KEY constraint failed',
+		);
+		database.exec('ROLLBACK');
+		expect(database.prepare('SELECT * FROM child').all()).toEqual([
+			expect.objectContaining({ id: 1 }),
+		]);
+		database.exec('BEGIN; CREATE TABLE pending (id INT)');
+		expect(introspect(database).tables.has('pending')).toBe(true);
+		database.exec('ROLLBACK');
+		expect(introspect(database).tables.has('pending')).toBe(false);
+	});
+
+	it('reads the same catalogue on a caller connection configured for bigint rows and arrays', (test) => {
+		const database = new DatabaseSync(':memory:', {
+			readBigInts: true,
+			returnArrays: true,
+		});
+		test.onTestFinished(() => database.close());
+		database.exec(`
+			CREATE TABLE departments (id INT NOT NULL PRIMARY KEY);
+			CREATE TABLE employees (id INT REFERENCES departments(id));
+			CREATE INDEX employees_id ON employees(id);
+			PRAGMA defer_foreign_keys = ON;
+		`);
+		expect(database.prepare('PRAGMA defer_foreign_keys').get()).toStrictEqual([
+			1n,
+		]);
+		const read = introspect(database);
+		expect(read.warnings).toStrictEqual([]);
+		expect(read.tables.get('employees')).toStrictEqual({
+			name: 'employees',
+			columns: [
+				{
+					name: 'id',
+					type: 'integer',
+					originalDbType: 'integer',
+					nullable: true,
+				},
+			],
+			foreignKeys: [
+				{
+					columns: ['id'],
+					references: { table: 'departments', columns: ['id'] },
+					onDelete: 'NO ACTION',
+					onUpdate: 'NO ACTION',
+				},
+			],
+			indexes: [{ name: 'employees_id', columns: ['id'], unique: false }],
+		});
+		expect(database.prepare('PRAGMA defer_foreign_keys').get()).toStrictEqual([
+			1n,
+		]);
+	});
+
+	it('rejects SQLite-incompatible declarations before returning any SQL', () => {
+		const partialParent = schema(
+			{
+				parent: { a: 'integer', b: 'integer' },
+				child: { a: 'integer', b: 'integer' },
+			},
+			{
+				parent: {
+					indexes: [{ columns: ['a', 'b'], unique: true, where: 'a > 0' }],
+				},
+				child: {
+					foreignKeys: [
+						ref('parent', { columns: ['a', 'b'], references: ['a', 'b'] }),
+					],
+				},
+			},
+		);
+		expect(() => generateDDL(partialParent.model)).toThrow(
+			'needs a complete declared unique key',
+		);
+		const distinct = schema(
+			{
+				employees: { name: { type: 'string', nullable: true } },
+			},
+			{
+				employees: {
+					indexes: [
+						{
+							name: 'unique_name',
+							columns: ['name'],
+							unique: true,
+							nullsNotDistinct: true,
+						},
+					],
+				},
+			},
+		);
+		expect(() => generateDDL(distinct.model)).toThrow('NULLS NOT DISTINCT');
+		expect(() =>
+			generateDDL(schema({ sqlite_internal: { id: 'integer' } }).model),
+		).toThrow('uses a reserved name');
+		expect(() =>
+			generateDDL(
+				schema({
+					departments: { id: 'integer' },
+					employees: {
+						id: 'integer',
+						department_id: ref('departments', { type: 'text' }),
+					},
+				}).model,
+			),
+		).toThrow('foreign-key columns need compatible SQLite storage encodings');
+		expect(() =>
+			generateDDL(
+				schema(
+					{ departments: { id: 'integer' }, employees: { id: 'integer' } },
+					{
+						employees: {
+							indexes: [{ name: 'Departments', columns: ['id'] }],
+						},
+					},
+				).model,
+			),
+		).toThrow(
+			'index "Departments" on "employees" conflicts with table "departments"',
+		);
+		expect(() =>
+			generateDDL(
+				schema(
+					{ employees: { id: 'integer' } },
+					{
+						employees: {
+							checkConstraints: [
+								{ name: 'DbSp_Id_TyPe', expression: 'id > 0' },
+							],
+						},
+					},
+				).model,
+			),
+		).toThrow(
+			'generated CHECK "dbsp_id_type" conflicts with a declared constraint',
+		);
+		expect(() =>
+			generateDDL(
+				schema({
+					employees: {
+						started_at: { type: 'timestamp', dbType: 'timestamptz(3)' },
+					},
+				}).model,
+			),
+		).toThrow(/started_at.*default precision/i);
+	});
+});

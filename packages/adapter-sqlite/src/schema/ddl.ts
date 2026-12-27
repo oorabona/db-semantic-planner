@@ -1,0 +1,515 @@
+import { readForeignKeyName } from '@dbsp/core/internal';
+import type { ForeignKeyIR, IndexIR, ModelIR, TableIR } from '@dbsp/types';
+import {
+	classifySqliteColumn,
+	type SqliteColumnType,
+} from '../values/column-type.js';
+import { renderDefault } from './defaults.js';
+import { hasUniqueKey, primaryColumns } from './introspect.js';
+import {
+	expressionSql,
+	quoteIdentifier,
+	renderCheck,
+	requireMain,
+	type SqliteSchemaOptions,
+	sqliteName,
+} from './sql.js';
+import { columnStorage, guardName } from './storage.js';
+
+type TableTypes = ReadonlyMap<string, SqliteColumnType>;
+
+interface TypedTable {
+	readonly definition: TableIR;
+	readonly types: TableTypes;
+}
+
+/** Render SQLite schema creation statements from an authored model. */
+export function generateDDL(
+	model: ModelIR,
+	options: SqliteSchemaOptions = {},
+): string[] {
+	requireMain(options);
+	if ('sqlite' in model) {
+		throw new Error(
+			'Use an authored model to generate SQLite DDL. The snapshot can contain unread catalogue facts',
+		);
+	}
+	if (model.enums?.size || model.sequences?.size || model.extensions?.length) {
+		throw new Error(
+			'SQLite schema DDL does not support enums, sequences or extensions',
+		);
+	}
+
+	const names = new Map<string, string>();
+	const tables = new Map<string, TypedTable>();
+	for (const table of model.tables.values()) {
+		registerObject(names, table.name, `table ${JSON.stringify(table.name)}`);
+		tables.set(sqliteName(table.name), {
+			definition: table,
+			types: readTypes(table),
+		});
+	}
+
+	const createTables: string[] = [];
+	const createIndexes: string[] = [];
+	for (const { definition: table, types } of tables.values()) {
+		const name = quoteIdentifier(table.name);
+		checkTableFeatures(table);
+		const primary = primaryColumns(table);
+		const parts = renderColumns(table, types, primary);
+		const constraints = constraintNames(table);
+		if (
+			primary.length !== 0 &&
+			!table.columns.some((column) => column.autoIncrement === true)
+		) {
+			parts.push(
+				`${named(table.primaryKeyName)}PRIMARY KEY (${keys(primary)})`,
+			);
+		}
+		for (const unique of table.uniqueConstraints ?? []) {
+			parts.push(`${named(unique.name)}UNIQUE (${keys(unique.columns)})`);
+		}
+		const participating = new Set<string>();
+		for (const foreignKey of table.foreignKeys) {
+			parts.push(
+				renderForeignKey(table, foreignKey, tables, types, participating),
+			);
+		}
+		for (const check of table.checkConstraints ?? []) {
+			try {
+				if (check.notValid || check.requiresEnumLabels?.length) {
+					throw new Error('SQLite does not support this CHECK option');
+				}
+				parts.push(`${named(check.name)}${renderCheck(check.expression)}`);
+			} catch (error) {
+				throw new Error(
+					`SQLite table ${name}, CHECK ${JSON.stringify(check.name)}: ${errorText(error)}`,
+					{ cause: error },
+				);
+			}
+		}
+		for (const column of table.columns) {
+			const guard = columnStorage(
+				columnType(table, types, column.name),
+				column.name,
+			).guard;
+			if (guard !== undefined) {
+				const constraint = guardName(column.name);
+				if (constraints.has(sqliteName(constraint))) {
+					fail(
+						table.name,
+						column.name,
+						`generated CHECK ${JSON.stringify(constraint)} conflicts with a declared constraint`,
+					);
+				}
+				parts.push(`${named(constraint)}CHECK (${guard})`);
+			}
+		}
+		createTables.push(
+			`CREATE TABLE "main".${name} (\n  ${parts.join(',\n  ')}\n);`,
+		);
+		for (const index of [...table.indexes, ...automaticIndexes(table)]) {
+			createIndexes.push(renderIndex(table, index, names));
+		}
+	}
+	return [...createTables, ...createIndexes];
+}
+
+function readTypes(table: TableIR): TableTypes {
+	const types = new Map<string, SqliteColumnType>();
+	for (const column of table.columns) {
+		const key = sqliteName(column.name);
+		if (types.has(key)) fail(table.name, column.name, 'duplicate column name');
+		try {
+			quoteIdentifier(column.name);
+			types.set(key, classifySqliteColumn(column));
+		} catch (error) {
+			const declaration = column.originalDbType?.trim() ?? '';
+			const precision =
+				/^(?:pg_catalog\s*\.\s*)?(?:timestamptz|timestamp|time)\s*\(\s*(\d+)\s*\)/i.exec(
+					declaration,
+				);
+			const hint =
+				precision && Number(precision[1]) !== 6
+					? '. Use the default precision'
+					: /^(?:pg_catalog\s*\.\s*)?(?:real|float4)$/i.test(declaration)
+						? '. Use double precision'
+						: '';
+			fail(table.name, column.name, `${errorText(error)}${hint}`);
+		}
+	}
+	if (types.size === 0) fail(table.name, undefined, 'a table needs a column');
+	return types;
+}
+
+function columnType(
+	table: TableIR,
+	types: TableTypes,
+	name: string,
+): SqliteColumnType {
+	const type = types.get(sqliteName(name));
+	if (type === undefined) fail(table.name, name, 'missing column');
+	return type;
+}
+
+function checkTableFeatures(table: TableIR): void {
+	if (
+		table.partition ||
+		table.catalog ||
+		table.comment !== undefined ||
+		table.rlsEnabled === true ||
+		table.policies?.length ||
+		table.adopt ||
+		table.replace ||
+		table.readdress
+	) {
+		fail(
+			table.name,
+			undefined,
+			'unsupported partition, catalogue, comment, RLS or table lifecycle declaration',
+		);
+	}
+}
+
+function renderColumns(
+	table: TableIR,
+	types: TableTypes,
+	primary: readonly string[],
+): string[] {
+	const shapes = new Set<string>();
+	const keyShape = (columns: readonly string[]) =>
+		JSON.stringify(columns.map(sqliteName).sort());
+	if (primary.length !== 0) {
+		validateKeys(table, primary, 'primary key');
+		shapes.add(keyShape(primary));
+	}
+	const addUnique = (name: string, columns: readonly string[]) => {
+		validateKeys(table, columns, name);
+		const shape = keyShape(columns);
+		if (shapes.has(shape))
+			fail(table.name, name, 'UNIQUE duplicates another UNIQUE or primary key');
+		shapes.add(shape);
+	};
+	for (const unique of table.uniqueConstraints ?? []) {
+		if (
+			unique.nullsNotDistinct ||
+			unique.include?.length ||
+			unique.deferrable ||
+			unique.initiallyDeferred
+		) {
+			fail(
+				table.name,
+				unique.name,
+				'SQLite UNIQUE does not support NULLS NOT DISTINCT, INCLUDE or deferrability',
+			);
+		}
+		addUnique(unique.name, unique.columns);
+	}
+	return table.columns.map((column) => {
+		const type = columnType(table, types, column.name);
+		const primaryColumn = primary.some(
+			(item) => sqliteName(item) === sqliteName(column.name),
+		);
+		const name = quoteIdentifier(column.name);
+		if (
+			column.comment !== undefined ||
+			column.identity !== undefined ||
+			(column.collation !== undefined &&
+				sqliteName(column.collation) !== 'binary')
+		) {
+			fail(
+				table.name,
+				column.name,
+				'unsupported column comment, identity or collation. Use BINARY collation',
+			);
+		}
+		if (column.unique) addUnique(column.name, [column.name]);
+		if (
+			column.autoIncrement &&
+			(primary.length !== 1 ||
+				!primaryColumn ||
+				column.nullable ||
+				type.kind !== 'integer' ||
+				type.bits !== 32 ||
+				column.default !== undefined)
+		) {
+			fail(
+				table.name,
+				column.name,
+				'AUTOINCREMENT requires one non-null int4 primary-key column without a default',
+			);
+		}
+		if (column.autoIncrement) {
+			return `${name} INTEGER NOT NULL ${named(table.primaryKeyName)}PRIMARY KEY AUTOINCREMENT`;
+		}
+		const storage = columnStorage(type, column.name);
+		let result = `${name} ${storage.declaration}`;
+		if (!column.nullable || primaryColumn) result += ' NOT NULL';
+		if (column.unique) result += ` ${named(column.uniqueConstraintName)}UNIQUE`;
+		if (column.default !== undefined) {
+			try {
+				result += ` DEFAULT ${renderDefault(column)}`;
+			} catch (error) {
+				throw new Error(
+					`SQLite table ${JSON.stringify(table.name)}, column ${JSON.stringify(column.name)}: ${errorText(error)}`,
+					{ cause: error },
+				);
+			}
+		}
+		return result;
+	});
+}
+
+function constraintNames(table: TableIR): Set<string> {
+	const names = new Set<string>();
+	const all = [
+		table.primaryKeyName,
+		...table.columns.map((column) => column.uniqueConstraintName),
+		...(table.uniqueConstraints ?? []).map((unique) => unique.name),
+		...(table.checkConstraints ?? []).map((check) => check.name),
+		...table.foreignKeys.map(foreignKeyName),
+	];
+	for (const name of all) {
+		if (name === undefined) continue;
+		const key = sqliteName(name);
+		if (names.has(key)) {
+			fail(table.name, name, 'duplicate constraint name');
+		}
+		quoteIdentifier(name);
+		names.add(key);
+	}
+	return names;
+}
+
+function foreignKeyName(foreignKey: ForeignKeyIR): string | undefined {
+	return readForeignKeyName(foreignKey)?.name ?? foreignKey.name;
+}
+
+function renderForeignKey(
+	table: TableIR,
+	fk: ForeignKeyIR,
+	tables: ReadonlyMap<string, TypedTable>,
+	types: TableTypes,
+	participating: Set<string>,
+): string {
+	const label = foreignKeyName(fk) ?? fk.columns.join(', ');
+	const target = tables.get(sqliteName(fk.references.table));
+	if (
+		fk.references.schema !== undefined &&
+		sqliteName(fk.references.schema) !== 'main'
+	) {
+		fail(table.name, label, 'SQLite foreign keys must reference main');
+	}
+	if (
+		fk.match ||
+		fk.deferrable ||
+		fk.deferred ||
+		fk.notEnforced ||
+		fk.notValid ||
+		fk.period
+	) {
+		fail(table.name, label, 'unsupported SQLite foreign-key option');
+	}
+	if (fk.onDeleteColumns !== undefined) {
+		const changed = new Set(fk.onDeleteColumns.map(sqliteName));
+		if (
+			(fk.onDelete !== 'SET NULL' && fk.onDelete !== 'SET DEFAULT') ||
+			fk.onDeleteColumns.length !== fk.columns.length ||
+			fk.columns.some((column) => !changed.has(sqliteName(column)))
+		) {
+			fail(
+				table.name,
+				label,
+				'SQLite ON DELETE SET NULL or SET DEFAULT must change the entire foreign key',
+			);
+		}
+	}
+	if (
+		target === undefined ||
+		!hasUniqueKey(target.definition, fk.references.columns) ||
+		fk.columns.length !== fk.references.columns.length
+	) {
+		fail(
+			table.name,
+			label,
+			`referenced SQLite table ${JSON.stringify(fk.references.table)} needs a complete declared unique key`,
+		);
+	}
+	validateKeys(table, fk.columns, label);
+	validateKeys(target.definition, fk.references.columns, label);
+	for (const [index, referenced] of fk.references.columns.entries()) {
+		const column = fk.columns[index];
+		if (column === undefined)
+			fail(table.name, label, 'missing foreign-key column');
+		const source = sqliteName(column);
+		if (participating.has(source))
+			fail(table.name, label, 'overlapping foreign keys are unsupported');
+		participating.add(source);
+		const left = columnType(table, types, column);
+		const right = columnType(target.definition, target.types, referenced);
+		if (!equivalentKeys(left, right))
+			fail(
+				table.name,
+				label,
+				'foreign-key columns need compatible SQLite storage encodings',
+			);
+	}
+	const onDelete = foreignKeyAction(fk.onDelete, table.name, label);
+	const onUpdate = foreignKeyAction(fk.onUpdate, table.name, label);
+	return `${named(foreignKeyName(fk))}FOREIGN KEY (${keys(fk.columns)}) REFERENCES ${quoteIdentifier(target.definition.name)} (${keys(fk.references.columns)})${onDelete === undefined ? '' : ` ON DELETE ${onDelete}`}${onUpdate === undefined ? '' : ` ON UPDATE ${onUpdate}`}`;
+}
+
+function equivalentKeys(
+	source: SqliteColumnType,
+	target: SqliteColumnType,
+): boolean {
+	return (
+		(source.kind === 'integer' && target.kind === 'integer') ||
+		(source.kind === 'text' && target.kind === 'text') ||
+		(source.kind === 'uuid' && target.kind === 'uuid') ||
+		(source.kind === 'decimal' &&
+			target.kind === 'decimal' &&
+			source.scale !== undefined &&
+			source.scale === target.scale)
+	);
+}
+
+function foreignKeyAction(
+	action: string | undefined,
+	table: string,
+	name: string,
+) {
+	if (
+		action !== undefined &&
+		!['NO ACTION', 'RESTRICT', 'CASCADE', 'SET NULL', 'SET DEFAULT'].includes(
+			action,
+		)
+	) {
+		fail(
+			table,
+			name,
+			`unsupported SQLite foreign-key action ${JSON.stringify(action)}`,
+		);
+	}
+	return action;
+}
+
+function automaticIndexes(table: TableIR): IndexIR[] {
+	const covered = new Set(
+		[
+			primaryColumns(table)[0],
+			...table.columns
+				.filter((column) => column.unique)
+				.map((column) => column.name),
+			...(table.uniqueConstraints ?? []).map(
+				(constraint) => constraint.columns[0],
+			),
+			...table.indexes
+				.filter((index) => index.where === undefined)
+				.map((index) => index.columns[0]),
+		]
+			.filter((column) => column !== undefined)
+			.map(sqliteName),
+	);
+	return table.foreignKeys.flatMap((foreignKey) => {
+		const column = foreignKey.columns[0];
+		if (
+			foreignKey.columns.length !== 1 ||
+			column === undefined ||
+			covered.has(sqliteName(column))
+		)
+			return [];
+		return [{ name: `idx_${table.name}_${column}`, columns: [column] }];
+	});
+}
+
+function renderIndex(
+	table: TableIR,
+	index: IndexIR,
+	names: Map<string, string>,
+): string {
+	const name = index.name ?? `idx_${table.name}_${index.columns.join('_')}`;
+	if (
+		index.expressions?.length ||
+		index.nullsNotDistinct ||
+		index.include?.length ||
+		Object.keys(index.opclass ?? {}).length ||
+		Object.keys(index.with ?? {}).length ||
+		(index.method !== undefined && sqliteName(index.method) !== 'btree')
+	) {
+		fail(
+			table.name,
+			name,
+			'SQLite supports ordinary column indexes without NULLS NOT DISTINCT, INCLUDE, operator classes or storage options',
+		);
+	}
+	validateKeys(table, index.columns, name);
+	registerObject(
+		names,
+		name,
+		`index ${JSON.stringify(name)} on ${JSON.stringify(table.name)}`,
+	);
+	try {
+		return `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX "main".${quoteIdentifier(name)} ON ${quoteIdentifier(table.name)} (${keys(index.columns)})${index.where === undefined ? '' : ` WHERE ${expressionSql(index.where)}`};`;
+	} catch (error) {
+		throw new Error(
+			`SQLite table ${JSON.stringify(table.name)}, index ${JSON.stringify(name)}: ${errorText(error)}`,
+			{ cause: error },
+		);
+	}
+}
+
+function registerObject(
+	names: Map<string, string>,
+	name: string,
+	object: string,
+): void {
+	quoteIdentifier(name);
+	const key = sqliteName(name);
+	if (key.startsWith('sqlite_'))
+		throw new Error(`SQLite ${object} uses a reserved name`);
+	const existing = names.get(key);
+	if (existing !== undefined)
+		throw new Error(`SQLite ${object} conflicts with ${existing}`);
+	names.set(key, object);
+}
+
+function validateKeys(
+	table: TableIR,
+	columns: readonly string[],
+	label: string,
+): void {
+	const wanted = columns.map(sqliteName);
+	const present = new Set(
+		table.columns.map((column) => sqliteName(column.name)),
+	);
+	if (
+		wanted.length === 0 ||
+		wanted.length !== new Set(wanted).size ||
+		wanted.some((column) => !present.has(column))
+	) {
+		fail(table.name, label, 'key needs distinct existing columns');
+	}
+}
+
+function keys(columns: readonly string[]): string {
+	return columns.map(quoteIdentifier).join(', ');
+}
+
+function named(name: string | undefined): string {
+	return name === undefined ? '' : `CONSTRAINT ${quoteIdentifier(name)} `;
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function fail(
+	table: string,
+	object: string | undefined,
+	reason: string,
+): never {
+	throw new Error(
+		`SQLite table ${JSON.stringify(table)}${object === undefined ? '' : `, ${JSON.stringify(object)}`}: ${reason}`,
+	);
+}
