@@ -14,6 +14,7 @@ const counts = (changes = {}) => ({
 	nql: { lines: { covered: 90, total: 100 }, branches: { covered: 40, total: 50 } },
 	core: { lines: { covered: 90, total: 100 }, branches: { covered: 40, total: 50 } },
 	'adapter-pgsql': { lines: { covered: 90001, total: 100000 }, branches: { covered: 40, total: 50 } },
+	'adapter-sqlite': { lines: { covered: 7, total: 7 }, branches: { covered: 1, total: 1 } },
 	...changes,
 });
 
@@ -64,6 +65,7 @@ test('passes on equal fractions, whatever the totals', () => {
 | \`nql\` | 90.00% (90/100) | 90.00% (90/100) | 80.00% (40/50) | 80.00% (40/50) |
 | \`core\` | 90.00% (180/200) | 90.00% (90/100) | 80.00% (4/5) | 80.00% (40/50) |
 | \`adapter-pgsql\` | 90.00% (90001/100000) | 90.00% (90001/100000) | 80.00% (40/50) | 80.00% (40/50) |
+| \`adapter-sqlite\` | 100.00% (7/7) | 100.00% (7/7) | 100.00% (1/1) | 100.00% (1/1) |
 
 `,
 	);
@@ -116,4 +118,23 @@ test('refuses a measurement without one of the packages', () => {
 	const result = check({ measured: partial });
 	assert.notEqual(result.status, 0);
 	assert.match(result.stderr, /coverage\/measured\.json has no valid lines count for core/);
+});
+
+test('reports new SQLite coverage before it has a baseline', () => {
+	const { 'adapter-sqlite': _, ...main } = counts();
+	const result = check({ main, measured: counts() });
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.summary, /^\| `adapter-sqlite` \| 100\.00% \(7\/7\) \| — \| 100\.00% \(1\/1\) \| — \|$/m);
+	const empty = check({ main, measured: counts({
+		'adapter-sqlite': { lines: { covered: 0, total: 0 }, branches: { covered: 0, total: 0 } },
+	}) });
+	assert.equal(empty.status, 1);
+	assert.match(empty.stderr, /coverage\/measured\.json has no valid lines count for adapter-sqlite/);
+});
+
+test('refuses to remove an existing SQLite baseline', () => {
+	const { 'adapter-sqlite': _, ...own } = counts();
+	const result = check({ own, measured: counts() });
+	assert.equal(result.status, 1);
+	assert.match(result.summary, /adapter-sqlite: .+ removes the lines baseline/);
 });

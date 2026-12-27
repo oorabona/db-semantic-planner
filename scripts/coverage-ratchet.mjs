@@ -15,7 +15,8 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 
 const BASELINE = '.github/coverage/monocart-baseline.json';
-const packages = ['types', 'nql', 'core', 'adapter-pgsql'];
+const requiredBaselinePackages = ['types', 'nql', 'core', 'adapter-pgsql'];
+const packages = [...requiredBaselinePackages, 'adapter-sqlite'];
 const metrics = ['lines', 'branches'];
 
 const revision = process.argv[2];
@@ -23,9 +24,10 @@ if (!revision) throw new Error('Name the revision of main that holds the baselin
 
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
 
-function read(text, origin) {
+function read(text, origin, requiredPackages = packages) {
 	const counts = JSON.parse(text);
 	for (const name of packages) {
+		if (!Object.hasOwn(counts, name) && !requiredPackages.includes(name)) continue;
 		for (const metric of metrics) {
 			const { covered, total } = counts[name]?.[metric] ?? {};
 			if (!Number.isInteger(covered) || !Number.isInteger(total) || covered < 0 || total < 1 || covered > total) {
@@ -41,19 +43,24 @@ const below = (a, b) => a.covered * b.total < b.covered * a.total;
 const percent = ({ covered, total }) => `${((100 * covered) / total).toFixed(2)}% (${covered}/${total})`;
 
 const measured = read(readFileSync('coverage/measured.json', 'utf8'), 'coverage/measured.json');
-const own = read(readFileSync(BASELINE, 'utf8'), BASELINE);
+const own = read(readFileSync(BASELINE, 'utf8'), BASELINE, requiredBaselinePackages);
 const onMain = git('ls-tree', '--name-only', revision, '--', BASELINE) !== '';
-const floor = onMain ? read(git('show', `${revision}:${BASELINE}`), `${revision}:${BASELINE}`) : own;
+const floor = onMain
+	? read(git('show', `${revision}:${BASELINE}`), `${revision}:${BASELINE}`, requiredBaselinePackages)
+	: own;
 
 const failures = [];
 const rows = packages.map((name) => {
 	const cells = metrics.flatMap((metric) => {
-		const [now, main, next] = [measured, floor, own].map((counts) => counts[name][metric]);
-		const lost = below(now, main);
+		const now = measured[name][metric];
+		const main = floor[name]?.[metric];
+		const next = own[name]?.[metric];
+		const lost = main !== undefined && below(now, main);
 		if (lost) failures.push(`${name}: ${metric} fell from ${percent(main)} to ${percent(now)}`);
-		if (below(next, main)) failures.push(`${name}: ${BASELINE} lowers ${metric} from ${percent(main)} to ${percent(next)}`);
-		else if (!lost && below(now, next)) failures.push(`${name}: ${BASELINE} claims ${metric} ${percent(next)}, measured ${percent(now)}`);
-		return [`${percent(now)}${lost ? ' ❌' : ''}`, percent(main)];
+		if (main && !next) failures.push(`${name}: ${BASELINE} removes the ${metric} baseline`);
+		else if (main && next && below(next, main)) failures.push(`${name}: ${BASELINE} lowers ${metric} from ${percent(main)} to ${percent(next)}`);
+		else if (!lost && next && below(now, next)) failures.push(`${name}: ${BASELINE} claims ${metric} ${percent(next)}, measured ${percent(now)}`);
+		return [`${percent(now)}${lost ? ' ❌' : ''}`, main ? percent(main) : '—'];
 	});
 	return `| \`${name}\` | ${cells.join(' | ')} |`;
 });

@@ -22,7 +22,7 @@ const SOURCE = `export function pick(choice: number): string {
 }
 `;
 
-test('adds up every run for each of two packages that ship the same text', () => {
+test('adds up every run while keeping packages with identical source text separate', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'coverage-merge-'));
 	const write = (path, text) => {
 		mkdirSync(join(dir, path, '..'), { recursive: true });
@@ -48,7 +48,7 @@ test('adds up every run for each of two packages that ship the same text', () =>
 		}
 		symlinkSync(join(repository, 'node_modules'), join(dir, 'node_modules'), 'junction');
 		for (const name of ['types', 'nql']) mkdirSync(join(dir, 'packages', name, 'dist'), { recursive: true });
-		for (const name of ['core', 'adapter-pgsql']) {
+		for (const name of ['core', 'adapter-pgsql', 'adapter-sqlite']) {
 			write(`packages/${name}/src/same.ts`, SOURCE);
 			write(`packages/${name}/dist/index.js.map`, JSON.stringify({ sources: ['../src/same.ts'] }));
 		}
@@ -71,6 +71,13 @@ test('runs', () => { expect(pick(1)).toBe('one'); });
 `,
 		);
 		write(
+			'packages/adapter-sqlite/src/same.test.ts',
+			`import { expect, test } from 'vitest';
+import { pick } from './same.js';
+test('runs', () => { expect(pick(2)).toBe('two'); });
+`,
+		);
+		write(
 			'tests/e2e/three.test.ts',
 			`import { expect, test } from 'vitest';
 import { pick } from '../../packages/adapter-pgsql/src/same.js';
@@ -86,6 +93,7 @@ test('runs', () => { expect(pick(4)).toBe('other'); });
 		);
 		collect('packages/core');
 		collect('packages/adapter-pgsql');
+		collect('packages/adapter-sqlite');
 		collect('.', ['tests/e2e/three'], { DBSP_COVERAGE_RUN: 'e2e-a' });
 		collect('.', ['tests/e2e/other'], { DBSP_COVERAGE_RUN: 'e2e-b' });
 		// The merge requires these runs; a copy of core's adds nothing.
@@ -98,6 +106,10 @@ test('runs', () => { expect(pick(4)).toBe('other'); });
 		assert.deepEqual(measured.core, {
 			lines: { covered: 5, total: 12 },
 			branches: { covered: 1, total: 6 },
+		});
+		assert.deepEqual(measured['adapter-sqlite'], {
+			lines: { covered: 5, total: 12 },
+			branches: { covered: 2, total: 6 },
 		});
 		// Each shard adds the case only it runs.
 		assert.deepEqual(measured['adapter-pgsql'], {
