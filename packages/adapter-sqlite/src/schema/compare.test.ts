@@ -465,7 +465,7 @@ const cases: readonly (readonly [
 ];
 
 describe('SQLite schema comparison', () => {
-	it.for(cases)('%s', ([_label, want, read, expected, refused], test) => {
+	it.for(cases)('%s', ([label, want, read, expected, refused], test) => {
 		const database = open(test);
 		nativeFixture(database, read);
 		const model = authored(want);
@@ -474,6 +474,50 @@ describe('SQLite schema comparison', () => {
 		expect(diff.refusals.map(({ object }) => object)).toStrictEqual(
 			refused ? [refused] : [],
 		);
+		if (
+			label === 'CHECK addition' ||
+			label === 'CHECK change' ||
+			label === 'CHECK removal'
+		) {
+			const oldCheck = {
+				name: 'hours_check',
+				expression: 'CHECK (hours >= 0)',
+			};
+			const newCheck = {
+				name: 'hours_check',
+				expression: 'CHECK (hours >= 2)',
+			};
+			expect(diff.changes).toStrictEqual([
+				...(label === 'CHECK addition'
+					? []
+					: [
+							{
+								kind: 'drop_check_constraint',
+								table: 'employees',
+								destructive: true,
+								details:
+									label === 'CHECK change'
+										? 'Drop CHECK constraint "hours_check" (expression changed)'
+										: 'Drop CHECK constraint "hours_check"',
+								meta: { check: oldCheck },
+							},
+						]),
+				...(label === 'CHECK removal'
+					? []
+					: [
+							{
+								kind: 'add_check_constraint',
+								table: 'employees',
+								destructive: label === 'CHECK change',
+								details:
+									label === 'CHECK change'
+										? 'Add CHECK constraint "hours_check" CHECK (hours >= 2)'
+										: 'Add CHECK constraint "hours_check" CHECK (hours >= 0)',
+								meta: { check: label === 'CHECK change' ? newCheck : oldCheck },
+							},
+						]),
+			]);
+		}
 		const generated = open(test);
 		provision(generated, model);
 		const aligned = compareSchemata(model, introspect(generated));
@@ -488,6 +532,7 @@ describe('SQLite schema comparison', () => {
 				items: {
 					label: { type: 'string', dbType: 'varchar(255)' },
 					price: { type: 'decimal', dbType: 'numeric(6,2)' },
+					cost: { type: 'decimal', dbType: 'numeric(6,2)' },
 				},
 			},
 			{ items: { primaryKey: false } },
@@ -506,6 +551,7 @@ describe('SQLite schema comparison', () => {
 				items: {
 					label: { type: 'string', dbType: 'varchar(250)' },
 					price: { type: 'decimal', dbType: 'numeric(6,3)' },
+					cost: { type: 'decimal', dbType: 'numeric(7,2)' },
 				},
 			},
 			{ items: { primaryKey: false } },
@@ -513,6 +559,7 @@ describe('SQLite schema comparison', () => {
 		expect(changes(compareSchemata(changed, read))).toStrictEqual([
 			'alter_column_type items.label',
 			'alter_column_type items.price',
+			'alter_column_type items.cost',
 			'drop_check_constraint items',
 			'add_check_constraint items',
 		]);
@@ -542,6 +589,9 @@ describe('SQLite schema comparison', () => {
 						default: 'null',
 					},
 					nested: { type: 'integer', default: { sql: ' (1 + 2) ' } },
+					flat: { type: 'integer', default: { sql: '1 + 2' } },
+					literal: { type: 'text', default: { sql: "lower('MiXeD') || 'X'" } },
+					commented: { type: 'integer', default: { sql: '1 /* new */ + 2' } },
 				},
 			},
 			{ items: { primaryKey: false } },
@@ -571,7 +621,13 @@ describe('SQLite schema comparison', () => {
 					.replace(
 						'"json_null" json_text DEFAULT \'null\'',
 						'"json_null" json_text DEFAULT NULL',
-					),
+					)
+					.replace(
+						'"flat" INT NOT NULL DEFAULT (1 + 2)',
+						'"flat" INT NOT NULL DEFAULT ((1 + 2))',
+					)
+					.replace("lower('MiXeD') || 'X'", "lower('mixed') || 'x'")
+					.replace('1 /* new */ + 2', '1 /* old */ + 2'),
 			);
 		}
 		const diff = compareSchemata(model, introspect(database));
@@ -582,6 +638,9 @@ describe('SQLite schema comparison', () => {
 			'alter_column_default items.sql_null',
 			'alter_column_default items.no_default',
 			'alter_column_default items.json_null',
+			'alter_column_default items.flat',
+			'alter_column_default items.literal',
+			'alter_column_default items.commented',
 		]);
 		expect(diff.changes.map(({ meta }) => meta)).toStrictEqual([
 			{
@@ -593,6 +652,15 @@ describe('SQLite schema comparison', () => {
 			{ default: { sql: 'NULL' }, oldDefault: undefined },
 			{ default: undefined, oldDefault: { sql: 'NULL' } },
 			{ default: { sql: "'null'" }, oldDefault: { sql: 'NULL' } },
+			{ default: { sql: '1 + 2' }, oldDefault: { sql: '(1 + 2)' } },
+			{
+				default: { sql: "lower('MiXeD') || 'X'" },
+				oldDefault: { sql: "lower('mixed') || 'x'" },
+			},
+			{
+				default: { sql: '1 /* new */ + 2' },
+				oldDefault: { sql: '1 /* old */ + 2' },
+			},
 		]);
 	});
 
@@ -645,6 +713,31 @@ describe('SQLite schema comparison', () => {
 			autoIncrement: true,
 			previousAutoIncrement: false,
 			transition: 'enable',
+		});
+		const autoDatabase = open(test);
+		provision(autoDatabase, generated);
+		const disabled = compareSchemata(ordinary, introspect(autoDatabase));
+		expect(changes(disabled)).toStrictEqual([
+			'alter_column_auto_increment items.id',
+		]);
+		expect(disabled.changes[0]?.meta).toStrictEqual({
+			column: {
+				name: 'id',
+				type: 'integer',
+				originalDbType: 'integer',
+				nullable: false,
+				default: { sql: '8' },
+			},
+			fromColumn: {
+				name: 'id',
+				type: 'integer',
+				originalDbType: 'integer',
+				nullable: false,
+				autoIncrement: true,
+			},
+			autoIncrement: false,
+			previousAutoIncrement: true,
+			transition: 'disable',
 		});
 	});
 
@@ -778,6 +871,20 @@ describe('SQLite schema comparison', () => {
 			indexes: { added: 0, dropped: 0 },
 			constraints: { added: 1, dropped: 0, altered: 0 },
 		});
+		const observed = introspect(database);
+		expect(observed.tables.get('collision')?.checkConstraints).toStrictEqual([
+			{ name: 'DbSp_Id_TyPe', expression: 'CHECK (id > 0)' },
+		]);
+		const text = schema(
+			{ collision: { id: 'text' } },
+			{ collision: { primaryKey: false } },
+		).model;
+		const withNoGuard = compareSchemata(text, observed);
+		expect(changes(withNoGuard)).toStrictEqual([
+			'drop_table guarded',
+			'drop_table missing',
+		]);
+		expect(withNoGuard.refusals).toStrictEqual(diff.refusals);
 	});
 
 	it('keeps native physical modes and conflict policies readable alongside drift', (test) => {
@@ -886,6 +993,7 @@ describe('SQLite schema comparison', () => {
 		const model = schema(
 			{
 				departments: { id: 'integer' },
+				IDX_EMPLOYEES_DEPARTMENT_ID: { label: 'text' },
 				employees: {
 					id: 'integer',
 					department_id: ref('departments'),
@@ -893,30 +1001,44 @@ describe('SQLite schema comparison', () => {
 				},
 			},
 			{
+				IDX_EMPLOYEES_DEPARTMENT_ID: { primaryKey: false },
 				employees: {
 					uniqueConstraints: [
 						{ name: 'department_name', columns: ['department_id', 'name'] },
 					],
-					indexes: [{ name: 'IDX_EMPLOYEES_DEPARTMENT_ID', columns: ['name'] }],
+					indexes: [
+						{ name: 'IDX_EMPLOYEES_DEPARTMENT_ID_1', columns: ['name'] },
+					],
 				},
 			},
 		).model;
 		const sql = generateDDL(model);
 		expect(sql.slice(-2)).toStrictEqual([
-			'CREATE INDEX "main"."IDX_EMPLOYEES_DEPARTMENT_ID" ON "employees" ("name");',
-			'CREATE INDEX "main"."idx_employees_department_id_1" ON "employees" ("department_id");',
+			'CREATE INDEX "main"."IDX_EMPLOYEES_DEPARTMENT_ID_1" ON "employees" ("name");',
+			'CREATE INDEX "main"."idx_employees_department_id_2" ON "employees" ("department_id");',
 		]);
 		for (const statement of sql.slice(0, -1)) database.exec(statement);
 		const diff = compareSchemata(model, introspect(database));
 		expect(changes(diff)).toStrictEqual(['create_index employees']);
 		expect(diff.changes[0]?.meta?.index).toStrictEqual({
-			name: 'idx_employees_department_id_1',
+			name: 'idx_employees_department_id_2',
 			columns: ['department_id'],
 		});
 		database.exec(sql.at(-1)!);
-		expect(changes(compareSchemata(model, introspect(database)))).toStrictEqual(
-			[],
-		);
+		const snapshot = introspect(database);
+		expect(snapshot.tables.get('employees')?.indexes).toStrictEqual([
+			{
+				name: 'idx_employees_department_id_2',
+				columns: ['department_id'],
+				unique: false,
+			},
+			{
+				name: 'IDX_EMPLOYEES_DEPARTMENT_ID_1',
+				columns: ['name'],
+				unique: false,
+			},
+		]);
+		expect(changes(compareSchemata(model, snapshot))).toStrictEqual([]);
 	});
 
 	it('retains the full SQLite lookup name after a covering BTREE index is declared', (test) => {
@@ -1060,35 +1182,419 @@ describe('SQLite schema comparison', () => {
 		).toStrictEqual([{ exact: 4.25, middle_id: 'm' }]);
 	});
 
-	it('distinguishes an empty FK inventory from a PRAGMA ignored by the connection authorizer', (test) => {
+	it.for([constants.SQLITE_IGNORE, constants.SQLITE_DENY])(
+		'keeps an unavailable FK inventory distinct from an empty result (%s)',
+		(decision, test) => {
+			const database = open(test);
+			database.exec(
+				'CREATE TABLE parent (id TEXT); CREATE TABLE unread (exact DECIMAL);',
+			);
+			const model = schema(
+				{ items: { label: 'text' } },
+				{ items: { primaryKey: false } },
+			).model;
+			const complete = compareSchemata(model, introspect(database));
+			expect(changes(complete)).toStrictEqual([
+				'create_table items',
+				'drop_table parent',
+			]);
+			database.setAuthorizer((action, pragma, object) =>
+				action === constants.SQLITE_PRAGMA &&
+				pragma === 'foreign_key_list' &&
+				object === 'unread'
+					? decision
+					: constants.SQLITE_OK,
+			);
+			const indeterminate = compareSchemata(model, introspect(database));
+			expect(changes(indeterminate)).toStrictEqual(['create_table items']);
+			expect(indeterminate.refusals).toStrictEqual([
+				{
+					table: 'parent',
+					object: 'unread',
+					reason:
+						'Cannot drop this table while the foreign-key inventory of retained table "unread" is unread',
+				},
+			]);
+		},
+	);
+
+	it('names unread tables when the table-list PRAGMA provides no catalogue', (test) => {
 		const database = open(test);
-		database.exec(
-			'CREATE TABLE parent (id TEXT); CREATE TABLE unread (exact DECIMAL);',
+		database.exec('CREATE TABLE unread (exact DECIMAL)');
+		database.setAuthorizer((action, pragma) =>
+			action === constants.SQLITE_PRAGMA && pragma === 'table_list'
+				? constants.SQLITE_IGNORE
+				: constants.SQLITE_OK,
 		);
 		const model = schema(
 			{ items: { label: 'text' } },
 			{ items: { primaryKey: false } },
 		).model;
-		const complete = compareSchemata(model, introspect(database));
-		expect(changes(complete)).toStrictEqual([
-			'create_table items',
-			'drop_table parent',
+		const result = compareSchemata(model, introspect(database));
+		expect(changes(result)).toStrictEqual(['create_table items']);
+		expect(result.warnings).toStrictEqual([
+			{ table: 'unread', reason: 'SQLite did not expose the table inventory' },
 		]);
+		expect(result.refusals).toStrictEqual([]);
+	});
+
+	it('does not infer rowid generation when an index inventory is unread', (test) => {
+		const database = open(test);
+		database.exec('CREATE TABLE items (id INTEGER PRIMARY KEY DESC)');
 		database.setAuthorizer((action, pragma, object) =>
 			action === constants.SQLITE_PRAGMA &&
-			pragma === 'foreign_key_list' &&
-			object === 'unread'
-				? constants.SQLITE_IGNORE
+			pragma === 'index_list' &&
+			object === 'items'
+				? constants.SQLITE_DENY
 				: constants.SQLITE_OK,
 		);
-		const indeterminate = compareSchemata(model, introspect(database));
-		expect(changes(indeterminate)).toStrictEqual(['create_table items']);
-		expect(indeterminate.refusals).toStrictEqual([
+		const snapshot = introspect(database);
+		expect(snapshot.sqlite.get('items')?.rowidGeneration).toBeUndefined();
+		expect(snapshot.tables.get('items')?.primaryKey).toBeUndefined();
+		expect(snapshot.warnings).toStrictEqual([
+			{ table: 'items', reason: 'SQLite did not expose the index inventory' },
+		]);
+	});
+
+	it('keeps child drift readable when the existing parent has an unread index, and refuses a new FK to a blocked target', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE parent (id TEXT PRIMARY KEY NOT NULL);
+			CREATE INDEX parent_expr ON parent(lower(id));
+			CREATE TABLE child (parent_id TEXT NOT NULL REFERENCES parent(id));
+			CREATE INDEX idx_child_parent_id ON child(parent_id);
+			CREATE TABLE independent (label TEXT NOT NULL);
+		`);
+		const model = schema(
+			{
+				parent: { id: { type: 'text', primaryKey: true } },
+				child: {
+					parent_id: ref('parent', { nullable: false }),
+					note: { type: 'text', nullable: true },
+				},
+				independent: { label: { type: 'text', nullable: true } },
+			},
+			{ child: { primaryKey: false }, independent: { primaryKey: false } },
+		).model;
+		const existing = compareSchemata(model, introspect(database));
+		expect(changes(existing)).toStrictEqual([
+			'add_column child.note',
+			'alter_column_nullable independent.label',
+		]);
+		expect(existing.refusals).toStrictEqual([
+			{
+				table: 'parent',
+				object: 'parent_expr',
+				reason: 'Only ascending BINARY column index keys are supported',
+			},
+		]);
+		database.exec(
+			"DROP TABLE child; DROP TABLE parent; CREATE VIEW Parent AS SELECT 'x' AS id",
+		);
+		const missing = compareSchemata(model, introspect(database));
+		expect(changes(missing)).toStrictEqual([
+			'alter_column_nullable independent.label',
+		]);
+		expect(missing.refusals).toStrictEqual([
+			{
+				table: 'parent',
+				object: 'parent',
+				reason: 'SQLite name "parent" is occupied by view "Parent" on "Parent"',
+			},
+			{
+				table: 'child',
+				object: 'foreign key (parent_id)',
+				reason: 'The referenced SQLite table "parent" is refused',
+			},
+		]);
+	});
+
+	it('releases names only when the drop that owns them survives dependency refusals', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE parent (id TEXT PRIMARY KEY NOT NULL);
+			CREATE INDEX busy ON parent(id);
+			CREATE TABLE independent (label TEXT NOT NULL);
+		`);
+		const model = schema(
+			{
+				busy: { label: 'text' },
+				independent: { label: 'text', note: { type: 'text', nullable: true } },
+			},
+			{ busy: { primaryKey: false }, independent: { primaryKey: false } },
+		).model;
+		const available = compareSchemata(model, introspect(database));
+		expect(changes(available)).toStrictEqual([
+			'create_table busy',
+			'add_column independent.note',
+			'drop_table parent',
+		]);
+		expect(available.refusals).toStrictEqual([]);
+		expect(available.hasDestructive).toBe(true);
+
+		database.exec(
+			'CREATE TABLE unread (amount DECIMAL, id TEXT REFERENCES parent ON DELETE CASCADE)',
+		);
+		const retained = compareSchemata(model, introspect(database));
+		expect(changes(retained)).toStrictEqual(['add_column independent.note']);
+		expect(retained.refusals).toStrictEqual([
 			{
 				table: 'parent',
 				object: 'unread',
 				reason:
-					'Cannot drop this table while the foreign-key inventory of retained table "unread" is unread',
+					'Cannot drop this table while retained table "unread" references it',
+			},
+			{
+				table: 'busy',
+				object: 'busy',
+				reason: 'SQLite name "busy" is occupied by index "busy" on "parent"',
+			},
+		]);
+		expect(retained.warnings).toStrictEqual([
+			{
+				table: 'unread',
+				object: 'amount',
+				reason: 'Unsupported declared SQLite type "DECIMAL"',
+			},
+		]);
+		expect(retained.hasDestructive).toBe(false);
+		expect(retained.summary).toStrictEqual({
+			tables: { added: 0, dropped: 0 },
+			columns: { added: 1, dropped: 0, altered: 0 },
+			indexes: { added: 0, dropped: 0 },
+			constraints: { added: 0, dropped: 0, altered: 0 },
+		});
+	});
+
+	it('refuses a parent drop after an occupied index name blocks the child and preserves external children', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE parent (id TEXT PRIMARY KEY NOT NULL);
+			CREATE TABLE child (parent_id TEXT REFERENCES parent ON DELETE CASCADE);
+			CREATE VIEW busy AS SELECT 1;
+		`);
+		const desired = schema(
+			{
+				child: { parent_id: { type: 'text', nullable: true } },
+			},
+			{
+				child: {
+					primaryKey: false,
+					indexes: [
+						{
+							name: 'busy',
+							columns: ['parent_id'],
+							where: 'parent_id IS NOT NULL',
+						},
+					],
+				},
+			},
+		).model;
+		const snapshot = introspect(database);
+		const blocked = compareSchemata(desired, snapshot);
+		expect(changes(blocked)).toStrictEqual([]);
+		expect(blocked.refusals).toStrictEqual([
+			{
+				table: 'child',
+				object: 'busy',
+				reason: 'SQLite name "busy" is occupied by view "busy" on "busy"',
+			},
+			{
+				table: 'parent',
+				object: 'child',
+				reason:
+					'Cannot drop this table while retained table "child" references it',
+			},
+		]);
+		const external = new ModelIRImpl(
+			new Map(),
+			new Map(),
+			undefined,
+			undefined,
+			undefined,
+			['Child'],
+		);
+		const retained = compareSchemata(external, snapshot);
+		expect(changes(retained)).toStrictEqual([]);
+		expect(retained.refusals).toStrictEqual([
+			{
+				table: 'parent',
+				object: 'child',
+				reason:
+					'Cannot drop this table while retained table "child" references it',
+			},
+		]);
+	});
+
+	it('removes an explicit SQLite index that would preserve a withdrawn uniqueness constraint', (test) => {
+		const database = open(test);
+		database.exec(
+			'CREATE TABLE items (x TEXT NOT NULL UNIQUE); CREATE UNIQUE INDEX items_x_key ON items(x)',
+		);
+		const model = schema(
+			{ items: { x: 'text' } },
+			{ items: { primaryKey: false } },
+		).model;
+		const snapshot = introspect(database);
+		const result = compareSchemata(model, snapshot);
+		expect(changes(result)).toStrictEqual([
+			'alter_column_unique items.x',
+			'drop_index items',
+		]);
+		expect(result.changes[1]).toStrictEqual({
+			kind: 'drop_index',
+			table: 'items',
+			destructive: true,
+			details: 'Drop index items_x_key',
+			meta: { index: { name: 'items_x_key', columns: ['x'], unique: true } },
+		});
+		const stillUnique = schema(
+			{ items: { x: { type: 'text', unique: true } } },
+			{ items: { primaryKey: false } },
+		).model;
+		expect(changes(compareSchemata(stillUnique, snapshot))).toStrictEqual([]);
+	});
+
+	it('matches FK lookups by definition and retains at most one old lookup beside a new covering index', (test) => {
+		const database = open(test);
+		nativeFixture(database, { fk: 'CASCADE' });
+		const required = authored({ fk: 'CASCADE' });
+		database.exec(
+			'CREATE INDEX idx_employees_department_id_fk ON employees(department_id)',
+		);
+		expect(
+			changes(compareSchemata(required, introspect(database))),
+		).toStrictEqual([]);
+
+		database.exec(`
+			DROP INDEX idx_employees_department_id_fk;
+			CREATE INDEX idx_employees_department_id_1 ON employees(department_id);
+		`);
+		const table = required.tables.get('employees')!;
+		const withIndex = (index: TableIR['indexes'][number]) =>
+			new ModelIRImpl(
+				new Map(required.tables).set('employees', {
+					...table,
+					indexes: [index],
+				}),
+				new Map(),
+			);
+		const direct = withIndex({ name: 'lookup', columns: ['department_id'] });
+		expect(
+			changes(compareSchemata(direct, introspect(database))),
+		).toStrictEqual([]);
+
+		database.exec(`
+			CREATE INDEX idx_employees_department_id_3 ON employees(department_id);
+			CREATE INDEX idx_employees_department_id_7 ON employees(department_id);
+		`);
+		const covered = withIndex({
+			name: 'covering',
+			columns: ['department_id', 'code'],
+			method: 'BtReE',
+		});
+		const result = compareSchemata(covered, introspect(database));
+		expect(changes(result)).toStrictEqual([
+			'create_index employees',
+			'drop_index employees',
+			'drop_index employees',
+		]);
+		expect(result.changes.map(({ meta }) => meta?.index)).toStrictEqual([
+			{ name: 'covering', columns: ['department_id', 'code'] },
+			{
+				name: 'idx_employees_department_id_7',
+				columns: ['department_id'],
+				unique: false,
+			},
+			{
+				name: 'idx_employees_department_id_3',
+				columns: ['department_id'],
+				unique: false,
+			},
+		]);
+	});
+
+	it('keeps logical compound UNIQUE names distinct from SQLite autoindex identities', (test) => {
+		const database = open(test);
+		database.exec(
+			'CREATE TABLE items (x TEXT NOT NULL, y TEXT NOT NULL, z TEXT NOT NULL, UNIQUE(x,y))',
+		);
+		const model = schema(
+			{ items: { x: 'text', y: 'text', z: 'text' } },
+			{
+				items: {
+					primaryKey: false,
+					uniqueConstraints: [
+						{ name: 'real_x_y', columns: ['x', 'y'] },
+						{ name: 'sqlite_autoindex_items_1', columns: ['y', 'z'] },
+					],
+				},
+			},
+		).model;
+		const result = compareSchemata(model, introspect(database));
+		expect(result.changes).toStrictEqual([
+			{
+				kind: 'add_unique_constraint',
+				table: 'items',
+				destructive: false,
+				details:
+					'Add UNIQUE constraint "sqlite_autoindex_items_1": UNIQUE ("y", "z")',
+				meta: {
+					uniqueConstraint: {
+						table: 'items',
+						name: 'sqlite_autoindex_items_1',
+						columns: ['y', 'z'],
+						include: [],
+						nullsNotDistinct: false,
+						deferrable: false,
+						initiallyDeferred: false,
+					},
+				},
+			},
+		]);
+	});
+
+	it('reads explicit ABORT and a native CHECK conflict clause as advisory observations', (test) => {
+		const database = open(test);
+		database.exec(`
+			CREATE TABLE items (
+				x TEXT NOT NULL ON CONFLICT ABORT, y TEXT NOT NULL UNIQUE ON CONFLICT IGNORE,
+				CONSTRAINT meaningful CHECK (x <> '') ON CONFLICT REPLACE
+			);
+		`);
+		const model = schema(
+			{ items: { x: 'text', y: { type: 'text', unique: true } } },
+			{
+				items: {
+					primaryKey: false,
+					checkConstraints: [{ name: 'meaningful', expression: "x <> ''" }],
+				},
+			},
+		).model;
+		const result = compareSchemata(model, introspect(database));
+		expect(result.changes).toStrictEqual([]);
+		expect(result.refusals).toStrictEqual([]);
+		expect(result.warnings).toStrictEqual([
+			{
+				table: 'items',
+				object: 'NOT NULL (x)',
+				reason:
+					'This constraint uses ON CONFLICT ABORT. dbsp leaves the policy in place.',
+				advisory: true,
+			},
+			{
+				table: 'items',
+				object: 'UNIQUE (y)',
+				reason:
+					'This constraint uses ON CONFLICT IGNORE. dbsp leaves the policy in place.',
+				advisory: true,
+			},
+			{
+				table: 'items',
+				object: 'CHECK "meaningful"',
+				reason:
+					'This CHECK declares ON CONFLICT REPLACE. SQLite ignores it on CHECK constraints.',
+				advisory: true,
 			},
 		]);
 	});

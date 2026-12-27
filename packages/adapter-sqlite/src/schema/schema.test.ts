@@ -681,6 +681,7 @@ describe('SQLite schema', () => {
 			...[
 				['PRIMARY KEY (id)', 'REPLACE'],
 				['UNIQUE (code)', 'IGNORE'],
+				['UNIQUE (unaffected)', 'ABORT'],
 				['NOT NULL (required)', 'FAIL'],
 				['UNIQUE (id, code)', 'REPLACE'],
 			].map(([object, policy]) => ({

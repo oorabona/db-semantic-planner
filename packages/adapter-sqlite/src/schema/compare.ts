@@ -3,7 +3,7 @@ import {
 	shouldEmitAutoFkIndex,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl } from '@dbsp/core';
-import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
+import { escapeDiagnosticText, SQLITE_CAPABILITIES } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	ColumnIR,
@@ -11,6 +11,7 @@ import type {
 	IndexIR,
 	ModelIR,
 	TableIR,
+	UniqueConstraintIR,
 } from '@dbsp/types';
 import { classifySqliteColumn } from '../values/column-type.js';
 import { generateDDL, lookupIndexBase, schemaIndexes } from './ddl.js';
@@ -24,6 +25,7 @@ import {
 import {
 	expressionSql,
 	keySignature,
+	quoteIdentifier,
 	renderCheck,
 	sqliteName,
 	trimSqliteWhitespace,
@@ -46,7 +48,26 @@ interface TableAddress {
 	readonly columns: ReadonlyMap<string, string>;
 }
 
-const ANONYMOUS = '\0';
+// SQLite addresses cannot contain NUL. The comparison uses this prefix for
+// observations whose physical and PostgreSQL-derived identities must differ.
+const INTERNAL_NAME = '\0';
+
+const STRUCTURE_OPTIONS = {
+	schema: 'main',
+	dialectCapabilities: {
+		...SQLITE_CAPABILITIES,
+		supportsDDLCheckConstraints: true,
+	},
+	// SQLite supplies its own lookup indexes. No snapshot index is a PostgreSQL
+	// automatic lookup, even when its spelling happens to match.
+	observedIndexInventory: {
+		schema: 'main',
+		names: new Set<string>(),
+		indexes: new Map<never, never>(),
+		partitionLookupKeys: new Set<string>(),
+	},
+	skipExistingFkIndexCreates: true,
+};
 
 /** Compare an authored model with the main catalogue captured by introspect(). */
 export function compareSchemata(
@@ -107,7 +128,10 @@ export function compareSchemata(
 	const current = new Map<string, TableIR>();
 	for (const table of live.values()) {
 		const facts = observed.sqlite.get(table.name);
-		current.set(table.name, projectObserved(table, facts));
+		current.set(
+			table.name,
+			projectObserved(table, facts, authored.get(sqliteName(table.name))),
+		);
 	}
 	for (const [key, table] of authored) {
 		if (blocked.has(key)) continue;
@@ -116,7 +140,11 @@ export function compareSchemata(
 		const address = addressOf(addresses, table.name);
 		const checks = storageChecks(table, address);
 		const liveGuards = namesOf(facts?.storageChecks.keys() ?? []);
-		const guardNames = namesOf(checks.map(({ name }) => name));
+		const guardNames = namesOf(
+			[...checks, ...(found ? storageChecks(found, address) : [])].map(
+				({ name }) => name,
+			),
+		);
 		const collision = found?.checkConstraints?.find(
 			({ name }) =>
 				!facts?.anonymousChecks.has(name) && guardNames.has(sqliteName(name)),
@@ -136,61 +164,77 @@ export function compareSchemata(
 		);
 		wanted.set(
 			address.name,
-			projectDesired(table, addresses, indexes.get(table.name) ?? [], found, [
-				...(table.checkConstraints ?? []).map((check) => ({
-					...check,
-					name: regularNames.get(sqliteName(check.name)) ?? check.name,
-					expression: renderCheck(check.expression),
-				})),
-				...checks.map((check) => ({
-					...check,
-					name: liveGuards.get(sqliteName(check.name)) ?? check.name,
-				})),
-			]),
+			projectDesired(
+				table,
+				addresses,
+				indexes.get(table.name) ?? [],
+				current.get(address.name),
+				[
+					...(table.checkConstraints ?? []).map((check) => ({
+						...check,
+						name: regularNames.get(sqliteName(check.name)) ?? check.name,
+						expression: renderCheck(check.expression),
+					})),
+					...checks.map((check) => ({
+						...check,
+						name: liveGuards.get(sqliteName(check.name)) ?? check.name,
+					})),
+				],
+			),
 		);
 	}
-	const external = new Set([...(desired.externalTables ?? [])].map(sqliteName));
+	const external = [...(desired.externalTables ?? [])].map(
+		(name) => addressOf(addresses, name).name,
+	);
+	const compare = () =>
+		compareStructure(
+			comparableModel(wanted, blocked, external),
+			comparableModel(current, blocked),
+			STRUCTURE_OPTIONS,
+		);
+	const initial = compare();
+	const before = blocked.size;
+	refuseDependentChanges(
+		initial.changes.map(describeChange),
+		observed,
+		objects,
+		external.filter((name) => !authored.has(sqliteName(name))),
+		blocked,
+		refuse,
+	);
+	const diff = blocked.size === before ? initial : compare();
+	return {
+		changes: diff.changes.map(describeChange),
+		summary: diff.summary,
+		hasDestructive: diff.hasDestructive,
+		warnings: observed.warnings,
+		refusals,
+	};
+}
 
-	for (;;) {
-		protectRetainedDependencies(
-			observed,
-			authored,
-			live,
-			external,
-			blocked,
-			refuse,
-		);
-		const active = (tables: ReadonlyMap<string, TableIR>) =>
-			new Map([...tables].filter(([name]) => !blocked.has(sqliteName(name))));
-		const left = new ModelIRImpl(
-			active(wanted),
-			new Map(),
-			undefined,
-			undefined,
-			undefined,
-			[...external].map((name) => addresses.get(name)?.name ?? name),
-		);
-		const right = new ModelIRImpl(active(current), new Map());
-		const diff = compareStructure(left, right, {
-			schema: 'main',
-			dialectCapabilities: {
-				...SQLITE_CAPABILITIES,
-				supportsDDLCheckConstraints: true,
-			},
-		});
-		const occupied = occupiedCreations(diff.changes, objects);
-		if (occupied.length === 0) {
-			return {
-				changes: diff.changes.map(describeAnonymousCheck),
-				summary: diff.summary,
-				hasDestructive: diff.hasDestructive,
-				warnings: observed.warnings,
-				refusals,
-			};
-		}
-		for (const { table, object, reason } of occupied)
-			refuse(table, reason, object);
-	}
+function comparableModel(
+	tables: ReadonlyMap<string, TableIR>,
+	blocked: ReadonlySet<string>,
+	external: readonly string[] = [],
+): ModelIR {
+	const active = new Map(
+		[...tables].filter(([name]) => !blocked.has(sqliteName(name))),
+	);
+	// A refused target can still be the target of an observed FK. Keep the
+	// reference structurally comparable without asking the IR to validate its key.
+	const targets = new Set(external);
+	for (const { foreignKeys } of active.values())
+		for (const { references } of foreignKeys)
+			if (blocked.has(sqliteName(references.table)))
+				targets.add(references.table);
+	return new ModelIRImpl(
+		active,
+		new Map(),
+		undefined,
+		undefined,
+		undefined,
+		targets,
+	);
 }
 
 function namesOf(names: Iterable<string>): ReadonlyMap<string, string> {
@@ -296,9 +340,12 @@ function projectDesired(
 	const columns = (names: readonly string[]) =>
 		names.map((name) => columnName(address, name));
 	const primary = columns(primaryColumns(table));
-	const liveIndexes = namesOf(
-		live?.indexes.flatMap(({ name }) => (name === undefined ? [] : [name])) ??
-			[],
+	const liveIndexes = new Map(
+		live?.indexes.flatMap(({ name }) =>
+			name === undefined
+				? []
+				: [[sqliteName(physicalName(name)), name] as const],
+		),
 	);
 	const liveUniques = new Map(
 		live?.uniqueConstraints?.map((key) => [
@@ -372,6 +419,13 @@ function retainedLookups(
 	const names = namesOf(
 		desired.indexes.flatMap(({ name }) => (name === undefined ? [] : [name])),
 	);
+	const sameDefinition = new Set(
+		desired.indexes.flatMap((index) =>
+			index.columns.length === 1 && !index.unique && index.where === undefined
+				? index.columns
+				: [],
+		),
+	);
 	const lookups = new Set(
 		desired.foreignKeys.flatMap(({ columns: [column, ...rest] }) =>
 			column !== undefined &&
@@ -384,7 +438,8 @@ function retainedLookups(
 				: [],
 		),
 	);
-	return live.indexes.filter((index) => {
+	const selected = new Map<string, { index: IndexIR; ordinal: string }>();
+	for (const index of live.indexes) {
 		const [column] = index.columns;
 		if (
 			!index.name ||
@@ -393,25 +448,67 @@ function retainedLookups(
 			index.unique ||
 			index.where !== undefined ||
 			!lookups.has(column) ||
-			names.has(sqliteName(index.name))
+			names.has(sqliteName(index.name)) ||
+			sameDefinition.has(column)
 		)
-			return false;
+			continue;
 		const base = sqliteName(lookupIndexBase(live.name, column));
 		const name = sqliteName(index.name);
-		return (
-			name === base ||
-			(name.startsWith(`${base}_`) &&
-				/^[1-9]\d*$/.test(name.slice(base.length + 1)))
-		);
-	});
+		const suffix = name.slice(base.length + 1);
+		const ordinal =
+			name === base
+				? ''
+				: name.startsWith(`${base}_`) && /^[1-9]\d*$/.test(suffix)
+					? suffix
+					: undefined;
+		if (ordinal === undefined) continue;
+		const incumbent = selected.get(column)?.ordinal;
+		if (
+			incumbent === undefined ||
+			ordinal.length < incumbent.length ||
+			(ordinal.length === incumbent.length && ordinal < incumbent)
+		)
+			selected.set(column, { index, ordinal });
+	}
+	return [...selected.values()].map(({ index }) => index);
 }
 
 function projectObserved(
 	table: TableIR,
 	facts: SqliteTableFacts | undefined,
+	desired: TableIR | undefined,
 ): TableIR {
+	const desiredColumns = new Map(
+		desired?.columns.map((column) => [sqliteName(column.name), column]),
+	);
 	return {
 		...table,
+		...(table.uniqueConstraints && {
+			uniqueConstraints: table.uniqueConstraints.map((key) => ({
+				...key,
+				name: INTERNAL_NAME + key.name,
+			})),
+		}),
+		indexes: table.indexes.map((index) => {
+			const [column] = index.columns;
+			if (
+				column === undefined ||
+				index.columns.length !== 1 ||
+				index.unique !== true ||
+				index.name !== `${table.name}_${column}_key`
+			)
+				return index;
+			const next = desiredColumns.get(sqliteName(column));
+			if (
+				next === undefined ||
+				next.unique === true ||
+				!table.columns.some(({ name, unique }) => name === column && unique)
+			)
+				return index;
+			// A SQLite explicit index still enforces uniqueness after the column
+			// constraint is removed. Report the two removals separately.
+			return { ...index, name: INTERNAL_NAME + index.name };
+		}),
 		columns: table.columns.map((column) =>
 			projectColumn(
 				column,
@@ -423,7 +520,7 @@ function projectObserved(
 		checkConstraints: [
 			...(table.checkConstraints ?? []).map((check) =>
 				facts?.anonymousChecks.has(check.name)
-					? { ...check, name: ANONYMOUS + check.name }
+					? { ...check, name: INTERNAL_NAME + check.name }
 					: check,
 			),
 			...[...(facts?.storageChecks ?? [])].map(([name, expression]) => ({
@@ -434,11 +531,55 @@ function projectObserved(
 	};
 }
 
-function describeAnonymousCheck(change: SchemaChange): SchemaChange {
+function physicalName(name: string): string {
+	return name.startsWith(INTERNAL_NAME)
+		? name.slice(INTERNAL_NAME.length)
+		: name;
+}
+
+function describeChange(change: SchemaChange): SchemaChange {
+	const referencedBy = change.meta?.referencedBy as
+		| readonly { keyName?: string }[]
+		| undefined;
+	const references = referencedBy?.map((key) =>
+		key.keyName?.startsWith(INTERNAL_NAME)
+			? { ...key, keyName: physicalName(key.keyName) }
+			: key,
+	);
+	const meta =
+		references === undefined
+			? change.meta
+			: { ...change.meta, referencedBy: references };
+	const unique = change.meta?.uniqueConstraint as
+		| UniqueConstraintIR
+		| undefined;
+	if (unique?.name.startsWith(INTERNAL_NAME)) {
+		const name = physicalName(unique.name);
+		return {
+			...change,
+			details: change.details.replace(
+				`"${unique.name.replaceAll('"', '""')}"`,
+				quoteIdentifier(name),
+			),
+			meta: { ...meta, uniqueConstraint: { ...unique, name } },
+		};
+	}
+	const index = change.meta?.index as IndexIR | undefined;
+	if (index?.name?.startsWith(INTERNAL_NAME)) {
+		const name = physicalName(index.name);
+		return {
+			...change,
+			details: change.details.replace(
+				escapeDiagnosticText(index.name),
+				escapeDiagnosticText(name),
+			),
+			meta: { ...meta, index: { ...index, name } },
+		};
+	}
 	if (change.kind !== 'drop_check_constraint') return change;
 	const check = change.meta?.check as CheckConstraintIR | undefined;
-	if (!check?.name.startsWith(ANONYMOUS)) return change;
-	const name = check.name.slice(ANONYMOUS.length);
+	if (!check?.name.startsWith(INTERNAL_NAME)) return change;
+	const name = physicalName(check.name);
 	return {
 		...change,
 		details: `Drop anonymous ${check.expression} (catalogue observation ${name})`,
@@ -448,82 +589,98 @@ function describeAnonymousCheck(change: SchemaChange): SchemaChange {
 
 type Refuse = (table: string, reason: string, object?: string) => void;
 
-function protectRetainedDependencies(
+function refuseDependentChanges(
+	changes: readonly SchemaChange[],
 	observed: SqliteIntrospectedModel,
-	authored: ReadonlyMap<string, TableIR>,
-	live: ReadonlyMap<string, TableIR>,
-	external: ReadonlySet<string>,
-	blocked: Set<string>,
+	objects: ReadonlyMap<string, SqliteIntrospectedModel['objects'][number]>,
+	external: readonly string[],
+	blocked: ReadonlySet<string>,
 	refuse: Refuse,
 ): void {
-	const references = new Map(
-		[...observed.foreignKeyReferences].map(([name, parents]) => [
-			sqliteName(name),
-			{ name, parents },
-		]),
-	);
-	const queue = [...blocked];
-	for (const key of queue) {
-		const source = references.get(key);
-		if (source === undefined) continue;
-		for (const parent of source.parents ?? live.keys()) {
-			const address = sqliteName(parent);
-			const table = live.get(address);
-			if (
-				!table ||
-				authored.has(address) ||
-				external.has(address) ||
-				blocked.has(address)
-			)
-				continue;
-			refuse(
-				table.name,
-				source.parents === null
-					? `Cannot drop this table while the foreign-key inventory of retained table "${source.name}" is unread`
-					: `Cannot drop this table while retained table "${source.name}" references it`,
-				source.name,
-			);
-			queue.push(address);
-		}
-	}
-}
-
-function occupiedCreations(
-	changes: readonly SchemaChange[],
-	objects: ReadonlyMap<string, SqliteIntrospectedModel['objects'][number]>,
-): SqliteSchemaRefusal[] {
-	const drops = new Set<string>();
-	const removedOwners = new Set<string>();
+	const queue = [...blocked, ...external.map(sqliteName)];
+	const reject = ({ table, object, reason }: SqliteSchemaRefusal) => {
+		const key = sqliteName(table);
+		if (blocked.has(key)) return;
+		refuse(table, reason, object);
+		queue.push(key);
+	};
+	const dependents = new Map<string, SqliteSchemaRefusal[]>();
+	const depend = (table: string, refusal: SqliteSchemaRefusal) => {
+		const key = sqliteName(table);
+		const assigned = dependents.get(key);
+		if (assigned) assigned.push(refusal);
+		else dependents.set(key, [refusal]);
+	};
+	const drops = new Map<string, string>();
+	const removedOwners = new Map<string, string>();
 	for (const change of changes) {
 		if (change.kind === 'drop_table')
-			removedOwners.add(sqliteName(change.table));
+			removedOwners.set(sqliteName(change.table), change.table);
 		if (change.kind === 'drop_index') {
 			const index = change.meta?.index as IndexIR | undefined;
-			if (index?.name !== undefined) drops.add(sqliteName(index.name));
+			if (index?.name !== undefined)
+				drops.set(sqliteName(index.name), change.table);
 		}
 	}
-	return changes.flatMap((change) => {
+	for (const change of changes) {
+		if (
+			change.kind === 'add_foreign_key' ||
+			change.kind === 'alter_foreign_key'
+		) {
+			const fk = change.meta?.fk as ForeignKeyIR | undefined;
+			if (fk)
+				depend(fk.references.table, {
+					table: change.table,
+					object: `foreign key (${fk.columns.join(', ')})`,
+					reason: `The referenced SQLite table "${fk.references.table}" is refused`,
+				});
+		}
 		const name =
 			change.kind === 'create_table'
 				? change.table
 				: change.kind === 'create_index'
 					? (change.meta?.index as IndexIR | undefined)?.name
 					: undefined;
-		if (name === undefined) return [];
+		if (name === undefined) continue;
 		const key = sqliteName(name);
 		const occupant = objects.get(key);
-		if (
-			!occupant ||
-			drops.has(key) ||
-			removedOwners.has(sqliteName(occupant.table))
-		)
-			return [];
-		return [
-			{
-				table: change.table,
-				object: name,
-				reason: `SQLite name "${name}" is occupied by ${occupant.type} "${occupant.name}" on "${occupant.table}"`,
-			},
-		];
-	});
+		if (!occupant) continue;
+		const refusal = {
+			table: change.table,
+			object: name,
+			reason: `SQLite name "${name}" is occupied by ${occupant.type} "${occupant.name}" on "${occupant.table}"`,
+		};
+		const release =
+			drops.get(key) ?? removedOwners.get(sqliteName(occupant.table));
+		if (release === undefined) reject(refusal);
+		else depend(release, refusal);
+	}
+	const references = new Map(
+		[...observed.foreignKeyReferences].map(([name, parents]) => [
+			sqliteName(name),
+			{ name, parents },
+		]),
+	);
+	let unknownInventory = false;
+	for (const key of queue) {
+		for (const refusal of dependents.get(key) ?? []) reject(refusal);
+		const source = references.get(key);
+		if (!source) continue;
+		if (source.parents === null) {
+			if (unknownInventory) continue;
+			unknownInventory = true;
+		}
+		for (const parent of source.parents ?? removedOwners.keys()) {
+			const table = removedOwners.get(sqliteName(parent));
+			if (table === undefined) continue;
+			reject({
+				table,
+				object: source.name,
+				reason:
+					source.parents === null
+						? `Cannot drop this table while the foreign-key inventory of retained table "${source.name}" is unread`
+						: `Cannot drop this table while retained table "${source.name}" references it`,
+			});
+		}
+	}
 }

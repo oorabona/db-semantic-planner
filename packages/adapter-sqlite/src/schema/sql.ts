@@ -182,7 +182,11 @@ export function readTableSql(sql: string) {
 	const tokens = tokenize(sql);
 	const checks: ObservedCheck[] = [];
 	const unread: { object?: string; reason: string }[] = [];
-	const conflictPolicies: { object: string; policy: string }[] = [];
+	const conflictPolicies: {
+		object: string;
+		policy: string;
+		ignored: boolean;
+	}[] = [];
 	const collatedColumns = new Set<string>();
 	const unreadForeignKeys = new Map<string, string>();
 	let autoincrement = false;
@@ -195,6 +199,7 @@ export function readTableSql(sql: string) {
 	let foreignColumns: string[] = [];
 	let key:
 		| { kind: 'PRIMARY KEY' | 'UNIQUE' | 'NOT NULL'; columns: string[] }
+		| { kind: 'CHECK'; label: string }
 		| undefined;
 	for (const [index, token] of tokens.entries()) {
 		if (token.depth !== 1) continue;
@@ -216,7 +221,6 @@ export function readTableSql(sql: string) {
 		switch (sqliteName(token.value)) {
 			case 'check': {
 				referenceTarget = undefined;
-				key = undefined;
 				if (next === undefined || !punctuation(next, '(')) {
 					throw new Error('Unread SQLite CHECK expression');
 				}
@@ -235,10 +239,16 @@ export function readTableSql(sql: string) {
 				const name = word(tokens[index - 2], 'constraint')
 					? tokens[index - 1]?.value
 					: undefined;
+				const expression = `CHECK (${sql.slice(next.end, end.start)})`;
 				checks.push({
 					...(name === undefined ? {} : { name }),
-					expression: `CHECK (${sql.slice(next.end, end.start)})`,
+					expression,
 				});
+				key = {
+					kind: 'CHECK',
+					label:
+						name === undefined ? expression : `CHECK ${JSON.stringify(name)}`,
+				};
 				break;
 			}
 			case 'autoincrement':
@@ -311,14 +321,14 @@ export function readTableSql(sql: string) {
 				}
 				break;
 			case 'on':
-				if (
-					word(next, 'conflict') &&
-					!word(tokens[index + 2], 'abort') &&
-					key
-				) {
+				if (word(next, 'conflict') && key) {
 					conflictPolicies.push({
-						object: `${key.kind} (${key.columns.join(', ')})`,
+						object:
+							key.kind === 'CHECK'
+								? key.label
+								: `${key.kind} (${key.columns.join(', ')})`,
 						policy: tokens[index + 2]?.value.toUpperCase() ?? '',
+						ignored: key.kind === 'CHECK',
 					});
 				}
 				break;

@@ -142,11 +142,7 @@ export function introspect(
 	return result;
 }
 
-type CataloguePragma =
-	| 'table_xinfo'
-	| 'index_list'
-	| 'index_xinfo'
-	| 'foreign_key_list';
+const SQLITE_AUTH = 23;
 
 function catalogueStatement(
 	database: DatabaseSync,
@@ -160,15 +156,35 @@ function catalogueStatement(
 
 function pragma<Row>(
 	database: DatabaseSync,
-	name: CataloguePragma,
-	object: string,
-): Row[] {
+	name:
+		| 'table_list'
+		| 'table_xinfo'
+		| 'index_list'
+		| 'index_xinfo'
+		| 'foreign_key_list',
+	object?: string,
+): Row[] | undefined {
 	// SQLite PRAGMA syntax takes a literal rather than a parameter. A table
 	// named pragma_table_xinfo can shadow the table-valued alternative.
-	return catalogueStatement(
-		database,
-		`PRAGMA main.${name}(${quoteText(object)})`,
-	).all() as unknown as Row[];
+	const argument = object === undefined ? '' : `(${quoteText(object)})`;
+	try {
+		const statement = catalogueStatement(
+			database,
+			`PRAGMA main.${name}${argument}`,
+		);
+		if (statement.columns().length !== 0)
+			return statement.all() as unknown as Row[];
+	} catch (error) {
+		if (
+			!(
+				error instanceof Error &&
+				'errcode' in error &&
+				error.errcode === SQLITE_AUTH
+			)
+		)
+			throw error;
+	}
+	return undefined;
 }
 
 function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
@@ -198,29 +214,35 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			sqliteName(object.name).startsWith('sqlite_')
 		)
 			continue;
-		const statement = catalogueStatement(
+		const rows = pragma<ForeignKeyRow>(
 			database,
-			`PRAGMA main.foreign_key_list(${quoteText(object.name)})`,
+			'foreign_key_list',
+			object.name,
 		);
-		if (statement.columns().length === 0) {
+		if (rows === undefined) {
 			foreignKeyReferences.set(object.name, null);
 			continue;
 		}
-		const rows = statement.all() as unknown as ForeignKeyRow[];
 		foreignKeyRows.set(object.name, rows);
 		foreignKeyReferences.set(object.name, [
 			...new Set(rows.map((row) => row.table)),
 		]);
 	}
-	const nativeTables = catalogueStatement(
-		database,
-		'PRAGMA main.table_list',
-	).all() as unknown as TableRow[];
+	const nativeTables = pragma<TableRow>(database, 'table_list');
 	const tables = new Map<string, TableIR>();
 	const sqlite = new Map<string, SqliteTableFacts>();
 	const warnings: SqliteSchemaWarning[] = [];
+	if (nativeTables === undefined) {
+		for (const { name, type } of objects) {
+			if (type === 'table' && !sqliteName(name).startsWith('sqlite_'))
+				warnings.push({
+					table: name,
+					reason: 'SQLite did not expose the table inventory',
+				});
+		}
+	}
 	const keyFacts = new Map<string, TableKeyFacts>();
-	for (const table of nativeTables.sort((left, right) =>
+	for (const table of (nativeTables ?? []).sort((left, right) =>
 		left.name < right.name ? -1 : Number(left.name > right.name),
 	)) {
 		if (
@@ -245,6 +267,10 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			'table_xinfo',
 			table.name,
 		);
+		if (nativeColumns === undefined) {
+			warn('SQLite did not expose the column inventory');
+			continue;
+		}
 		const facts: SqliteTableFacts = {
 			strict: table.strict === 1,
 			withoutRowid: table.wr === 1,
@@ -283,26 +309,26 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			continue;
 		}
 		for (const { reason, object } of clauses.unread) warn(reason, object);
-		for (const { object, policy } of clauses.conflictPolicies)
+		for (const { object, policy, ignored } of clauses.conflictPolicies)
 			warn(
-				`This constraint uses ON CONFLICT ${policy}. dbsp leaves the policy in place.`,
+				ignored
+					? `This CHECK declares ON CONFLICT ${policy}. SQLite ignores it on CHECK constraints.`
+					: `This constraint uses ON CONFLICT ${policy}. dbsp leaves the policy in place.`,
 				object,
 				true,
 			);
 		if (!foreignKeyRows.has(table.name))
 			warn('SQLite did not expose the foreign-key inventory');
-		const indexList = catalogueStatement(
-			database,
-			`PRAGMA main.index_list(${quoteText(table.name)})`,
-		);
-		if (indexList.columns().length === 0)
+		const indexList = pragma<IndexRow>(database, 'index_list', table.name);
+		if (indexList === undefined)
 			warn('SQLite did not expose the index inventory');
-		const allIndexes = indexList.all() as unknown as IndexRow[];
+		const allIndexes = indexList ?? [];
 		const primaryKey = nativeColumns
 			.filter((column) => column.pk > 0)
 			.sort((left, right) => left.pk - right.pk)
 			.map((column) => column.name);
 		const rowid =
+			indexList !== undefined &&
 			!facts.withoutRowid &&
 			primaryKey.length === 1 &&
 			nativeColumns.some(
@@ -320,11 +346,12 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 					primaryKey[0],
 					true,
 				);
-		} else if (clauses.autoincrement) {
+		} else if (indexList !== undefined && clauses.autoincrement) {
 			warn('AUTOINCREMENT does not match an observed INTEGER rowid key');
 		}
 		const result = readIndexes(database, allIndexes, sql, warn);
-		const comparablePrimaryKey = result.unreadPrimaryKey ? [] : primaryKey;
+		const comparablePrimaryKey =
+			indexList === undefined || result.unreadPrimaryKey ? [] : primaryKey;
 		if (
 			clauses.uniqueClauses >
 			allIndexes.filter((index) => index.origin === 'u').length
@@ -452,7 +479,7 @@ function readIndexes(
 	const uniqueConstraints: { name: string; columns: string[] }[] = [];
 	let unreadPrimaryKey = false;
 	for (const index of nativeIndexes) {
-		const terms = pragma<IndexTerm>(database, 'index_xinfo', index.name)
+		const terms = (pragma<IndexTerm>(database, 'index_xinfo', index.name) ?? [])
 			.filter((term) => term.key === 1)
 			.sort((left, right) => left.seqno - right.seqno);
 		if (
