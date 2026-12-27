@@ -1,0 +1,294 @@
+import {
+	type AdapterCompilerDeps,
+	compileInsert,
+	compileSelect,
+	createDeclaredNameResolver,
+	defaultFkDerivation,
+	getCachedPgPhysicalModel,
+	unwrapIssuedParamIntent,
+} from '@dbsp/adapter-pgsql/internal';
+import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
+import {
+	type ColumnIR,
+	type CompiledQuery,
+	type CompileOptions,
+	type InsertIntent,
+	NotYetSupportedError,
+	type PlanReport,
+	type ResolvedCondition,
+	type TableIR,
+} from '@dbsp/types';
+import { isIssuedValue } from '@dbsp/types/internal';
+import { classifySqliteColumn } from './values/column-type.js';
+import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
+
+export function deferredRead(construct: string): never {
+	throw new NotYetSupportedError(construct, 'SQLite read', 2222);
+}
+
+export function deferredWrite(construct: string): never {
+	throw new NotYetSupportedError(construct, 'SQLite operation', 2223);
+}
+
+function compilerInput(options: CompileOptions | undefined, tableName: string) {
+	const model = options?.model;
+	const table = model?.getTable(tableName);
+	if (!model || !table)
+		throw new Error(
+			'Compile SQLite queries through an ORM with a declared table.',
+		);
+	if (options?.schemaName !== undefined && options.schemaName !== 'main') {
+		deferredRead('Schema selection');
+	}
+	const physicalModel = getCachedPgPhysicalModel(model, 'main', 'preserve');
+	const declaredNames = createDeclaredNameResolver(physicalModel);
+	if (declaredNames.table(tableName) !== tableName) {
+		throw new Error(
+			`The shared compiler cannot preserve SQLite table "${tableName}".`,
+		);
+	}
+
+	const column = (field: string, projectedColumn?: ColumnIR): ColumnIR => {
+		const prefix = `${tableName}.`;
+		const declaration =
+			table.columns.find((entry) => entry.name === field) ??
+			(field.startsWith(prefix)
+				? table.columns.find(
+						(entry) => entry.name === field.slice(prefix.length),
+					)
+				: undefined) ??
+			projectedColumn;
+		if (!declaration)
+			return deferredRead(
+				`Reference to "${field}" outside the declared root columns`,
+			);
+		if (
+			declaredNames.column(tableName, declaration.name) !== declaration.name
+		) {
+			throw new Error(
+				`The shared compiler cannot preserve SQLite column "${tableName}.${declaration.name}".`,
+			);
+		}
+		return declaration;
+	};
+	const deps: AdapterCompilerDeps = {
+		model,
+		physicalModel,
+		declaredNames,
+		schemaName: 'main',
+		dbCasing: 'preserve',
+		defaultPk: 'id',
+		deriveFk: defaultFkDerivation,
+		dialectCapabilities: SQLITE_CAPABILITIES,
+		encodeComparison: encodeSqliteOperand,
+	};
+	return { table, column, deps };
+}
+
+type ColumnLookup = (field: string) => ColumnIR;
+
+function foldSqliteIdentifier(name: string): string {
+	return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+function checkComparison(column: ColumnIR, ordered: boolean): void {
+	const { kind } = classifySqliteColumn(column);
+	if (
+		kind === 'decimal' ||
+		kind === 'json' ||
+		kind === 'jsonb' ||
+		kind === 'list'
+	) {
+		deferredRead(`Comparison or ordering of ${kind} column "${column.name}"`);
+	}
+	if (ordered && (kind === 'bytes' || kind === 'boolean' || kind === 'uuid')) {
+		deferredRead(`Ordering of ${kind} column "${column.name}"`);
+	}
+}
+
+function checkCondition(
+	condition: ResolvedCondition,
+	column: ColumnLookup,
+	rootId: string,
+): void {
+	switch (condition.kind) {
+		case 'and':
+		case 'or':
+			for (const item of condition.conditions)
+				checkCondition(item, column, rootId);
+			return;
+		case 'not':
+			checkCondition(condition.condition, column, rootId);
+			return;
+		case 'null':
+		case 'comparison': {
+			const { left } = condition;
+			if (left.kind !== 'column' || left.range.id !== rootId)
+				deferredRead('Condition outside the root table');
+			const declaration = column(left.column);
+			if (condition.kind === 'null') return;
+			const { operator, right } = condition;
+			if (condition.jsonPath || right.kind !== 'parameter') {
+				deferredRead('Expression in a comparison');
+			}
+			if (
+				'bound' in right &&
+				!right.bound &&
+				right.value === null &&
+				(operator === 'eq' || operator === 'neq')
+			)
+				return;
+			checkComparison(
+				declaration,
+				operator !== 'eq' &&
+					operator !== 'neq' &&
+					operator !== 'isDistinctFrom',
+			);
+			return;
+		}
+		default:
+			deferredRead(`${condition.kind} condition`);
+	}
+}
+
+function columnsForQuery(
+	plan: PlanReport,
+	table: TableIR,
+	column: ColumnLookup,
+) {
+	const select = plan.intent.select;
+	if (!select || select.type === 'all')
+		return table.columns.map((entry) => ({
+			column: column(entry.name),
+			output: entry.name,
+		}));
+	if (select.type === 'fields')
+		return select.fields.map((field) => {
+			const declaration = column(field);
+			return { column: declaration, output: declaration.name };
+		});
+	if (select.type !== 'expressions')
+		return deferredRead('Aggregate projection');
+	return select.columns.map((expression) => {
+		switch (expression.kind) {
+			case 'columnAlias':
+				return { column: column(expression.column), output: expression.alias };
+			case 'column':
+			case 'ref': {
+				const declaration = column(expression.column);
+				const output =
+					'as' in expression && typeof expression.as === 'string'
+						? expression.as
+						: declaration.name;
+				return { column: declaration, output };
+			}
+			default:
+				return deferredRead('Computed projection');
+		}
+	});
+}
+
+export function compileSqliteRead<T>(
+	plan: PlanReport,
+	options?: CompileOptions,
+): {
+	query: CompiledQuery<T>;
+	table: TableIR;
+} {
+	const { table, column, deps } = compilerInput(options, plan.rootTable);
+	const { intent, execution } = plan;
+	if ((execution?.joins.length ?? 0) || (execution?.includes.length ?? 0))
+		deferredRead('Relation read');
+	if (
+		intent.groupBy?.length ||
+		intent.having ||
+		intent.existsWrap ||
+		intent.countWrap ||
+		intent.batchValuesSource
+	) {
+		deferredRead('Derived read');
+	}
+	if (intent.where && !execution?.where) deferredRead('Unresolved condition');
+	if (execution?.where)
+		checkCondition(execution.where, column, execution.rootRange.id);
+	for (const value of [intent.limit, intent.offset]) {
+		if (
+			value !== undefined &&
+			(typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+		) {
+			deferredRead('Pagination without a nonnegative integer literal');
+		}
+	}
+	const outputs = columnsForQuery(plan, table, column);
+	for (const item of outputs) {
+		const { kind } = classifySqliteColumn(item.column);
+		if (
+			intent.distinct &&
+			(kind === 'decimal' ||
+				kind === 'json' ||
+				kind === 'jsonb' ||
+				kind === 'list')
+		) {
+			deferredRead(`DISTINCT on ${kind} output "${item.output}"`);
+		}
+	}
+	for (const order of intent.orderBy ?? []) {
+		if (!order.field) deferredRead('Expression ordering');
+		const projected = outputs.find((item) => item.output === order.field);
+		const declaration = column(order.field, projected?.column);
+		const name = foldSqliteIdentifier(projected?.output ?? declaration.name);
+		if (
+			outputs.some(
+				(item) =>
+					foldSqliteIdentifier(item.output) === name &&
+					item.column !== declaration,
+			)
+		) {
+			deferredRead(`Ordering with an ambiguous alias "${order.field}"`);
+		}
+		if (declaration.nullable && order.nulls === undefined)
+			deferredRead('Implicit NULL ordering');
+		if (
+			intent.distinct &&
+			!outputs.some((item) => item.column === declaration)
+		) {
+			throw new Error(
+				'Include the ORDER BY column in the SELECT DISTINCT projection.',
+			);
+		}
+		checkComparison(declaration, true);
+	}
+	return { query: compileSelect<T>(plan, options, deps), table };
+}
+
+export function compileSqliteInsert(
+	intent: InsertIntent,
+	options?: CompileOptions,
+): CompiledQuery {
+	const { column, deps } = compilerInput(options, intent.table);
+	const row = intent.values[0];
+	if (
+		!row ||
+		intent.values.length !== 1 ||
+		intent.matchInput ||
+		intent.returning?.length
+	) {
+		return deferredWrite('Insert beyond one row of scalar assignments');
+	}
+	const fields = Object.entries(row);
+	if (fields.length === 0)
+		return deferredWrite('An insert with no explicit assignments');
+	const encoded = Object.fromEntries(
+		fields.map(([field, value]) => {
+			const input = unwrapIssuedParamIntent(value);
+			if (input === value && isIssuedValue(input))
+				return deferredWrite('An insert expression');
+			return [field, encodeSqliteValue(column(field), input)];
+		}),
+	);
+	return compileInsert(
+		{ ...intent, values: [encoded] },
+		{ ...options, batchThreshold: 1 },
+		deps,
+	);
+}

@@ -43,6 +43,7 @@ import {
 	PARAM_INTENT_IDENTITY,
 } from '@dbsp/types/internal';
 import type { Node, RangeVar } from '@pgsql/types';
+import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
 	DEFAULT_PK_COLUMN,
 	defaultFkDerivation,
@@ -822,6 +823,7 @@ function maxParamRefNumber(value: unknown): number {
 const CURSOR_PAGE = queryLocal('__dbsp_page');
 
 export interface CompilerOptions {
+	readonly encodeComparison?: AdapterCompilerDeps['encodeComparison'];
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly dbCasing?: import('@dbsp/types').DbCasing;
 	readonly schema?: string;
@@ -841,6 +843,7 @@ export interface CompilerOptions {
 }
 
 export class PlanCompiler {
+	private readonly encodeComparison: AdapterCompilerDeps['encodeComparison'];
 	private readonly declaredNames: DeclaredNameResolver | undefined;
 	private readonly dbCasing: import('@dbsp/types').DbCasing;
 	private readonly schema: string | undefined;
@@ -914,6 +917,7 @@ export class PlanCompiler {
 	private targetRecordByNode = new WeakMap<object, CompiledTargetRecord>();
 
 	constructor(options: CompilerOptions = {}) {
+		this.encodeComparison = options.encodeComparison;
 		this.declaredNames = options.declaredNames;
 		this.dbCasing = options.dbCasing ?? 'preserve';
 		this.schema = options.schema ?? undefined;
@@ -1321,6 +1325,7 @@ export class PlanCompiler {
 			...(this.declaredNames !== undefined && {
 				declaredNames: this.declaredNames,
 			}),
+			...(this.encodeComparison && { encodeComparison: this.encodeComparison }),
 			rootTable: plan.rootTable,
 			dbCasing: this.dbCasing,
 			...(plan.enclosingRanges && {

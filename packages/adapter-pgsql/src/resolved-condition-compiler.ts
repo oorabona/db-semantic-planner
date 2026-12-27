@@ -737,7 +737,7 @@ function leftType(
 	);
 }
 function parameter(
-	p: ResolvedParameter,
+	p: Pick<ResolvedParameter, 'value' | 'bound'>,
 	ctx: CompilerContext,
 	state: CompilerState,
 	left?: ResolvedLeftOperand,
@@ -748,6 +748,12 @@ function parameter(
 		return nullConstNode();
 	const index = ++state.paramIndex;
 	recordTemplateParameter(p.value, state.parameters.length);
+	if (ctx.encodeComparison && left?.kind === 'column') {
+		const { col } = operandDeclaration(left, ctx, state);
+		if (!col) throw new Error('A typed comparison requires a declared column.');
+		state.parameters.push(ctx.encodeComparison(col, p.value));
+		return createParamRef(index);
+	}
 	state.parameters.push(p.value);
 	return comparisonParamRef(createParamRef(index), p.value, left, ctx, state);
 }
@@ -760,6 +766,12 @@ function rhs(
 	if ('range' in value && 'column' in value) return column(value, ctx);
 	if (value.kind === 'parameter' && 'cast' in value)
 		return parameter(value, ctx, state, left);
+	if (
+		value.kind === 'parameter' &&
+		ctx.encodeComparison &&
+		left?.kind === 'column'
+	)
+		return parameter({ value: value.value, bound: true }, ctx, state, left);
 	const compiled = compileResolvedExpressionUnchecked(value, ctx, state);
 	return value.kind === 'parameter'
 		? comparisonParamRef(compiled, value.value, left, ctx, state)

@@ -87,3 +87,44 @@ JSON document text keeps its original bytes. Use `'null'` for a JSON null and
 `null` for SQL NULL. Lists keep null elements and store 64-bit integer elements
 as decimal strings. The codec refuses unsupported declarations, including
 custom types and single-precision floats, with the column and type in the error.
+
+## Borrow a connection
+
+Build the package, then run this example from within the workspace.
+
+```ts
+import { createOrm, eq, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec('CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT)');
+  const definition = schema({
+    employees: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+  });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  await orm.transaction(async (tx) => {
+    await tx.insert('employees').values({ id: 1, name: 'Ada' }).execute();
+    console.log(await tx.select('employees').where(eq('id', 1)).all());
+  });
+} finally {
+  database.close();
+}
+```
+
+Use the `main` database with UTF-8 encoding, binary text columns and foreign
+keys enabled. Give the adapter exclusive use of the borrowed handle while its
+operations are in progress. Use the callback's `tx` and await its operations.
+Two transactions on the same connection run one at a time, and nested
+transactions use savepoints.
+
+A writable transaction obtains the SQLite writer before entering its callback.
+Set `lockTimeoutMs` to allow a bounded wait for another writer, or use
+`readOnly: true` for a read-only transaction. Isolation requests use SQLite's
+serializable isolation.
+
+The ORM supports direct root projections, scalar filters and explicit NULL
+ordering, and a single literal row insert. For the same page across engines,
+order by a total key such as a primary key. Decimals, JSON and lists support
+projection, assignment and null tests in this version. Use the native
+connection for schema setup before starting ORM work.

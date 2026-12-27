@@ -72,6 +72,8 @@ export interface AdapterLogger {
  * Used for feature detection and graceful degradation.
  */
 export interface AdapterCapabilities {
+	/** Withhold this adapter's NQL path before planning. */
+	readonly nqlRefusal?: { readonly position: string; readonly issue: number };
 	readonly supportsReturning: boolean;
 	readonly supportsSchemas: boolean;
 	readonly supportsStreaming: boolean;

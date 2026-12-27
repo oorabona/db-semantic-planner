@@ -16,3 +16,5 @@ export function openSqliteDatabase(path = ':memory:'): DatabaseSync {
 		enableDoubleQuotedStringLiterals: false,
 	});
 }
+
+export { createSqliteAdapter } from './adapter.js';

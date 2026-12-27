@@ -115,7 +115,8 @@ function encodeNonNull(
 			if (typeof value === 'boolean') return value ? 1n : 0n;
 			return;
 		case 'float':
-			if (typeof value === 'number' && Number.isFinite(value)) return value;
+			if (typeof value === 'number' && Number.isFinite(value))
+				return value === 0 ? 0 : value;
 			return;
 		case 'bytes':
 			return snapshotBytes(value);
@@ -172,5 +173,20 @@ export function encodeSqliteValue(
 	const declaration = column.originalDbType ?? column.type;
 	throw new TypeError(
 		`${column.name}: expected a valid ${declaration} assignment using ${assignmentShapes[type.kind]}`,
+	);
+}
+
+/** A comparison preserves its operand even when assignment would truncate it. */
+export function encodeSqliteOperand(
+	column: ColumnIR,
+	value: unknown,
+): SqliteValue {
+	if (value === null) return null;
+	const type = classifySqliteColumn(column);
+	if (type.kind !== 'text') return encodeSqliteValue(column, value);
+	const text = encodeText(value, undefined);
+	if (text !== undefined) return text;
+	throw new TypeError(
+		`${column.name}: expected well-formed SQLite comparison text without NUL`,
 	);
 }
