@@ -1,5 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 
+export { generateDDL } from './schema/ddl.js';
+export {
+	introspect,
+	type SqliteIntrospectedModel,
+	type SqliteSchemaWarning,
+	type SqliteTableFacts,
+} from './schema/introspect.js';
+export type { SqliteSchemaOptions } from './schema/sql.js';
+
 /** Open a database that the caller owns and closes. */
 export function openSqliteDatabase(path = ':memory:'): DatabaseSync {
 	return new DatabaseSync(path, {
