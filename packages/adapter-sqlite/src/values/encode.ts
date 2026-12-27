@@ -115,7 +115,8 @@ function encodeNonNull(
 			if (typeof value === 'boolean') return value ? 1n : 0n;
 			return;
 		case 'float':
-			if (typeof value === 'number' && Number.isFinite(value)) return value;
+			if (typeof value === 'number' && Number.isFinite(value))
+				return value === 0 ? 0 : value;
 			return;
 		case 'bytes':
 			return snapshotBytes(value);

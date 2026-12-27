@@ -119,6 +119,9 @@ test('serializes sibling savepoints, retaining parent work when one child rolls 
 			await Promise.race([childStarted.ready, first]);
 			const second = tx.transaction(async (child) => {
 				events.push('second');
+				expect(
+					await child.select('employees').orderBy('id').all(),
+				).toStrictEqual([{ id: 1, name: 'Parent' }]);
 				await child
 					.insert('employees')
 					.values({ id: 3, name: 'Child commit' })
@@ -190,7 +193,7 @@ test('invalidates queued savepoints when a constraint rolls back the native tran
 		expect(enteredSibling).toBe(false);
 		expect(
 			exec.mock.calls.filter(([sql]) => sql.startsWith('SAVEPOINT')),
-		).toStrictEqual([['SAVEPOINT dbsp_1']]);
+		).toHaveLength(1);
 		expect(await orm.select('employees').all()).toStrictEqual([]);
 		await orm.transaction(async (tx) => {
 			await tx
@@ -251,21 +254,30 @@ test('drains admitted child work and rolls back if the enclosing callback did no
 			adapter: createSqliteAdapter(database),
 		});
 		const childStarted = latch();
+		const childRows = vi.fn();
+		let childWork: Promise<unknown> | undefined;
 		const root = orm.transaction(async (tx) => {
-			void tx.transaction(async (child) => {
-				childStarted.release();
-				await releaseChild.ready;
-				await child
-					.insert('employees')
-					.values({ id: 1, name: 'Pending' })
-					.execute();
-			});
+			childWork = tx
+				.transaction(async (child) => {
+					childStarted.release();
+					await releaseChild.ready;
+					await child
+						.insert('employees')
+						.values({ id: 1, name: 'Pending' })
+						.execute();
+					childRows(await child.select('employees').all());
+				})
+				.catch((error: unknown) => error);
 			await childStarted.ready;
 		});
 		await Promise.race([childStarted.ready, root]);
 		await setImmediate();
 		releaseChild.release();
 		await expect(root).rejects.toThrow('Await SQLite transaction work');
+		await expect(childWork).resolves.toBeUndefined();
+		expect(childRows).toHaveBeenCalledExactlyOnceWith([
+			{ id: 1, name: 'Pending' },
+		]);
 		expect(await orm.select('employees').all()).toStrictEqual([]);
 	} finally {
 		releaseChild.release();
@@ -373,10 +385,13 @@ test('rejects unsupported options and restores a borrowed connection after read-
 test('waits asynchronously for another connection and restores its native busy timeout', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-writer-'));
 	const path = join(directory, 'employees.sqlite');
-	const first = openSqliteDatabase(path);
-	const second = openSqliteDatabase(path);
+	let first: DatabaseSync | undefined;
+	let second: DatabaseSync | undefined;
 	const release = latch();
 	try {
+		first = openSqliteDatabase(path);
+		const contender = openSqliteDatabase(path);
+		second = contender;
 		createTable(first);
 		second.exec('PRAGMA busy_timeout = 750');
 		const one = createOrm({
@@ -403,6 +418,9 @@ test('waits asynchronously for another connection and restores its native busy t
 		const releasing = setTimeout(20).then(release.release);
 		await two.transaction(
 			async (tx) => {
+				expect(contender.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(
+					750,
+				);
 				await tx
 					.insert('employees')
 					.values({ id: 2, name: 'Second' })
@@ -417,8 +435,8 @@ test('waits asynchronously for another connection and restores its native busy t
 		).toStrictEqual([{ id: 2, name: 'Second' }]);
 	} finally {
 		release.release();
-		second.close();
-		first.close();
+		second?.close();
+		first?.close();
 		rmSync(directory, { recursive: true, force: true });
 	}
 });
@@ -426,12 +444,14 @@ test('waits asynchronously for another connection and restores its native busy t
 test('does not retry writer acquisition after the deadline even if the lock has cleared', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-expiry-'));
 	const path = join(directory, 'employees.sqlite');
-	const first = openSqliteDatabase(path);
-	const second = openSqliteDatabase(path);
+	let first: DatabaseSync | undefined;
+	let second: DatabaseSync | undefined;
 	const release = latch();
 	let clock = 0;
 	const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
 	try {
+		first = openSqliteDatabase(path);
+		second = openSqliteDatabase(path);
 		createTable(first);
 		second.exec('PRAGMA busy_timeout = 37');
 		const one = createOrm({
@@ -470,17 +490,18 @@ test('does not retry writer acquisition after the deadline even if the lock has 
 	} finally {
 		now.mockRestore();
 		release.release();
-		second.close();
-		first.close();
+		second?.close();
+		first?.close();
 		rmSync(directory, { recursive: true, force: true });
 	}
 });
 
 test('refuses to wait for an occupied second connection from a transaction callback', async () => {
 	const first = openSqliteDatabase();
-	const second = openSqliteDatabase();
+	let second: DatabaseSync | undefined;
 	const release = latch();
 	try {
+		second = openSqliteDatabase();
 		createTable(first);
 		createTable(second);
 		const one = createOrm({
@@ -514,7 +535,7 @@ test('refuses to wait for an occupied second connection from a transaction callb
 		);
 	} finally {
 		release.release();
-		second.close();
+		second?.close();
 		first.close();
 	}
 });

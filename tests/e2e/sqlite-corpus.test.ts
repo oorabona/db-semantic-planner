@@ -13,7 +13,7 @@ import {
 	schema,
 } from '@dbsp/core';
 import type { Adapter } from '@dbsp/types';
-import { afterAll, expect, it, vi } from 'vitest';
+import { afterAll, expect, it, onTestFinished, vi } from 'vitest';
 import {
 	createSqliteAdapter,
 	openSqliteDatabase,
@@ -181,6 +181,7 @@ const baseline = {
 
 it('runs the portable frontier reads and a single insert through both public ORM adapters', async () => {
 	const sqlite = openSqliteDatabase();
+	onTestFinished(() => sqlite.close());
 	const client = await (await getTestPool()).connect();
 	try {
 		await client.query(`
@@ -263,28 +264,54 @@ it('runs the portable frontier reads and a single insert through both public ORM
 				.columns([db.tables.employees.name.as('employee')])
 				.all();
 			expect(projection).toStrictEqual([{ employee: 'Bob' }]);
+			const byAlias = db
+				.select('employees')
+				.columns([db.tables.employees.name.as('display')])
+				.orderBy('display', 'desc');
+			expect(byAlias.dump().sql).toBe(
+				`SELECT employees.name AS display FROM ${qualifier}.employees ORDER BY display DESC`,
+			);
+			expect(byAlias.dump().params).toStrictEqual([]);
+			expect(await byAlias.all()).toStrictEqual([
+				{ display: 'Cid' },
+				{ display: 'Bob' },
+				{ display: 'Ann' },
+			]);
 		}
 		expect(
 			lite.select('employees').where(eq('name', 'Ann ')).dump().params,
 		).toStrictEqual(['Ann ']);
-		await expect(
-			lite.select('employees').where(like('name', 'a%')).all(),
-		).rejects.toMatchObject({ issue: 2222 });
-		await expect(
-			lite.select('employees').orderBy('managerId').all(),
-		).rejects.toMatchObject({ issue: 2222 });
-		await expect(lite.nql` employees | select id `.all()).rejects.toMatchObject(
-			{ issue: 2223 },
-		);
 		const filtered = createOrm({
 			schema: schema(frontier.definition, undefined, {
 				defaultFilters: { employees: like('name', 'a%') },
 			}),
 			adapter: createSqliteAdapter(sqlite),
 		});
-		await expect(filtered.select('employees').all()).rejects.toMatchObject({
-			issue: 2222,
-		});
+		const prepare = vi.spyOn(sqlite, 'prepare');
+		const refusals = [
+			[
+				'LIKE',
+				2222,
+				() => lite.select('employees').where(like('name', 'a%')).all(),
+			],
+			[
+				'Implicit NULL order',
+				2222,
+				() => lite.select('employees').orderBy('managerId').all(),
+			],
+			['Default LIKE', 2222, () => filtered.select('employees').all()],
+			[
+				'Default LIKE combined with a filter',
+				2222,
+				() => filtered.select('employees').where(eq('id', 1)).all(),
+			],
+			['NQL', 2223, () => lite.nql` employees | select id `.all()],
+		] as const;
+		for (const [label, issue, run] of refusals) {
+			await expect(run(), label).rejects.toMatchObject({ issue });
+		}
+		expect(prepare).not.toHaveBeenCalled();
+		prepare.mockRestore();
 		const postgresVersion = (await client.query('SHOW server_version')).rows[0]
 			?.server_version;
 		const sqliteVersion = sqlite
@@ -294,14 +321,13 @@ it('runs the portable frontier reads and a single insert through both public ORM
 			`SQLite corpus at Node ${process.versions.node}: ${Object.keys(baseline).length} baseline reads and 1 insert. PostgreSQL ${postgresVersion}, SQLite ${sqliteVersion}.\n`,
 		);
 	} finally {
-		sqlite.close();
 		client.release(true);
 	}
 });
 
 it('preserves declared values and microsecond comparisons through typed writes and reads', async () => {
-	vi.stubEnv('TZ', 'America/New_York');
 	const definition = schema({
+		measurements: { reading: { type: 'number', dbType: 'double precision' } },
 		payments: {
 			id: { type: 'integer', primaryKey: true },
 			active: 'boolean',
@@ -311,7 +337,7 @@ it('preserves declared values and microsecond comparisons through typed writes a
 			clock: 'time',
 			lowest: 'bigint',
 			highest: { type: 'bigint', js: 'string' },
-			amount: { type: 'decimal', dbType: 'numeric(24,4)' },
+			amount: { type: 'decimal', dbType: 'numeric(24,4)', nullable: true },
 			bytes: { type: 'string', dbType: 'bytea' },
 			uuid: 'uuid',
 			tags: { type: 'text', dbType: 'text[]' },
@@ -322,10 +348,13 @@ it('preserves declared values and microsecond comparisons through typed writes a
 		},
 	});
 	const sqlite = openSqliteDatabase();
+	onTestFinished(() => sqlite.close());
 	const client = await (await getTestPool()).connect();
 	try {
+		vi.stubEnv('TZ', 'America/New_York');
 		await client.query(`
 			SET TIME ZONE 'UTC';
+			CREATE TEMP TABLE measurements (reading double precision);
 			CREATE TEMP TABLE payments (
 				id integer PRIMARY KEY, active boolean, day date, civil timestamp, instant timestamptz,
 				clock time, lowest bigint, highest bigint, amount numeric(24,4), bytes bytea, uuid uuid,
@@ -333,6 +362,7 @@ it('preserves declared values and microsecond comparisons through typed writes a
 			);
 		`);
 		sqlite.exec(`
+			CREATE TABLE measurements (reading REAL);
 			CREATE TABLE payments (
 				id INTEGER PRIMARY KEY, active boolean_integer, day date_text, civil timestamp_text,
 				instant timestamptz_text, clock time_text, lowest BIGINT, highest BIGINT, amount decimal_text(24,4),
@@ -350,6 +380,18 @@ it('preserves declared values and microsecond comparisons through typed writes a
 			schema: definition,
 			adapter: createSqliteAdapter(sqlite),
 		});
+		const insertZero = lite.insert('measurements').values({ reading: -0 });
+		expect(insertZero.dump().sql).toBe(
+			'INSERT INTO main.measurements (reading) VALUES ($1)',
+		);
+		expect(insertZero.dump().params).toStrictEqual([0]);
+		await insertZero.execute();
+		await pg.insert('measurements').values({ reading: -0 }).execute();
+		for (const db of [pg, lite]) {
+			expect(await db.select('measurements').all()).toStrictEqual([
+				{ reading: 0 },
+			]);
+		}
 		const values = {
 			id: 1,
 			active: false,
@@ -451,13 +493,25 @@ it('preserves declared values and microsecond comparisons through typed writes a
 				clock: '24:00:00.000000',
 			},
 		]);
-		expect(
-			await lite
+		for (const [db, qualifier] of [
+			[pg, 'pg_temp'],
+			[lite, 'main'],
+		] as const) {
+			await db
+				.insert('payments')
+				.values({ ...values, id: 2, amount: null })
+				.execute();
+			const missingAmount = db
 				.select('payments')
 				.columns(['id'])
 				.where(eq('amount', null))
-				.all(),
-		).toStrictEqual([]);
+				.orderBy('id');
+			expect(missingAmount.dump().sql).toBe(
+				`SELECT payments.id FROM ${qualifier}.payments WHERE payments.amount IS NULL ORDER BY payments.id ASC`,
+			);
+			expect(missingAmount.dump().params).toStrictEqual([]);
+			expect(await missingAmount.all()).toStrictEqual([{ id: 2 }]);
+		}
 		await expect(
 			lite
 				.select('payments')
@@ -470,7 +524,6 @@ it('preserves declared values and microsecond comparisons through typed writes a
 		).rejects.toMatchObject({ issue: 2222 });
 	} finally {
 		vi.unstubAllEnvs();
-		sqlite.close();
 		client.release(true);
 	}
 });

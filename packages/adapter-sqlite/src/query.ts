@@ -48,7 +48,7 @@ function compilerInput(options: CompileOptions | undefined, tableName: string) {
 		);
 	}
 
-	const column = (field: string): ColumnIR => {
+	const column = (field: string, projectedColumn?: ColumnIR): ColumnIR => {
 		const prefix = `${tableName}.`;
 		const declaration =
 			table.columns.find((entry) => entry.name === field) ??
@@ -56,7 +56,8 @@ function compilerInput(options: CompileOptions | undefined, tableName: string) {
 				? table.columns.find(
 						(entry) => entry.name === field.slice(prefix.length),
 					)
-				: undefined);
+				: undefined) ??
+			projectedColumn;
 		if (!declaration)
 			return deferredRead(
 				`Reference to "${field}" outside the declared root columns`,
@@ -233,8 +234,9 @@ export function compileSqliteRead<T>(
 	}
 	for (const order of intent.orderBy ?? []) {
 		if (!order.field) deferredRead('Expression ordering');
-		const declaration = column(order.field);
-		const name = foldSqliteIdentifier(declaration.name);
+		const projected = outputs.find((item) => item.output === order.field);
+		const declaration = column(order.field, projected?.column);
+		const name = foldSqliteIdentifier(projected?.output ?? declaration.name);
 		if (
 			outputs.some(
 				(item) =>
