@@ -36,7 +36,7 @@ interface Token {
 	readonly depth: number;
 }
 
-function trimSqliteWhitespace(sql: string): string {
+export function trimSqliteWhitespace(sql: string): string {
 	return sql.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
 }
 
@@ -182,12 +182,15 @@ export function readTableSql(sql: string) {
 	const tokens = tokenize(sql);
 	const checks: ObservedCheck[] = [];
 	const unread: { object?: string; reason: string }[] = [];
+	const conflictPolicies: {
+		object: string;
+		policy: string;
+		ignored?: 'CHECK' | 'NULL';
+	}[] = [];
 	const collatedColumns = new Set<string>();
 	const unreadForeignKeys = new Map<string, string>();
-	const unreadUniqueKeys = new Set<string>();
 	let autoincrement = false;
 	let uniqueClauses = 0;
-	let unreadPrimaryKey = false;
 	let start =
 		tokens.findIndex((token) => token.depth === 0 && punctuation(token, '(')) +
 		1;
@@ -195,7 +198,11 @@ export function readTableSql(sql: string) {
 	let referenceTarget: number | undefined;
 	let foreignColumns: string[] = [];
 	let key:
-		| { kind: 'PRIMARY KEY' | 'UNIQUE' | 'NOT NULL'; columns: string[] }
+		| {
+				kind: 'PRIMARY KEY' | 'UNIQUE' | 'NOT NULL' | 'NULL';
+				columns: string[];
+		  }
+		| { kind: 'CHECK'; label: string }
 		| undefined;
 	for (const [index, token] of tokens.entries()) {
 		if (token.depth !== 1) continue;
@@ -217,7 +224,6 @@ export function readTableSql(sql: string) {
 		switch (sqliteName(token.value)) {
 			case 'check': {
 				referenceTarget = undefined;
-				key = undefined;
 				if (next === undefined || !punctuation(next, '(')) {
 					throw new Error('Unread SQLite CHECK expression');
 				}
@@ -236,10 +242,16 @@ export function readTableSql(sql: string) {
 				const name = word(tokens[index - 2], 'constraint')
 					? tokens[index - 1]?.value
 					: undefined;
+				const expression = `CHECK (${sql.slice(next.end, end.start)})`;
 				checks.push({
 					...(name === undefined ? {} : { name }),
-					expression: `CHECK (${sql.slice(next.end, end.start)})`,
+					expression,
 				});
+				key = {
+					kind: 'CHECK',
+					label:
+						name === undefined ? expression : `CHECK ${JSON.stringify(name)}`,
+				};
 				break;
 			}
 			case 'autoincrement':
@@ -295,6 +307,15 @@ export function readTableSql(sql: string) {
 					key = { kind: 'NOT NULL', columns: [column] };
 				}
 				break;
+			case 'null':
+				if (
+					column !== undefined &&
+					!word(tokens[index - 1], 'not') &&
+					!word(tokens[index - 1], 'set') &&
+					!word(tokens[index - 1], 'default')
+				)
+					key = { kind: 'NULL', columns: [column] };
+				break;
 			case 'default':
 				if (!word(tokens[index - 1], 'set')) referenceTarget = undefined;
 				break;
@@ -312,16 +333,16 @@ export function readTableSql(sql: string) {
 				}
 				break;
 			case 'on':
-				if (word(next, 'conflict') && !word(tokens[index + 2], 'abort')) {
-					if (key?.kind === 'PRIMARY KEY') unreadPrimaryKey = true;
-					if (key?.kind === 'UNIQUE')
-						unreadUniqueKeys.add(keySignature(key.columns));
-					unread.push({
-						...(key === undefined
-							? {}
-							: { object: `${key.kind} (${key.columns.join(', ')})` }),
-						reason:
-							'has an ON CONFLICT policy the SQLite adapter does not read',
+				if (word(next, 'conflict') && key) {
+					conflictPolicies.push({
+						object:
+							key.kind === 'CHECK'
+								? key.label
+								: `${key.kind} (${key.columns.join(', ')})`,
+						policy: tokens[index + 2]?.value.toUpperCase() ?? '',
+						...(key.kind === 'CHECK' || key.kind === 'NULL'
+							? { ignored: key.kind }
+							: {}),
 					});
 				}
 				break;
@@ -332,10 +353,9 @@ export function readTableSql(sql: string) {
 		autoincrement,
 		uniqueClauses,
 		unread,
+		conflictPolicies,
 		collatedColumns,
 		unreadForeignKeys,
-		unreadUniqueKeys,
-		unreadPrimaryKey,
 	};
 }
 

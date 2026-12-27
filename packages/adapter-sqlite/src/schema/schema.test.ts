@@ -6,7 +6,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ref, schema } from '@dbsp/core';
 import { describe, expect, it, vi } from 'vitest';
-import { generateDDL, introspect, openSqliteDatabase } from '../index.js';
+import {
+	compareSchemata,
+	generateDDL,
+	introspect,
+	openSqliteDatabase,
+} from '../index.js';
 
 function open(test: {
 	onTestFinished: (callback: () => void) => void;
@@ -37,6 +42,8 @@ describe('SQLite schema', () => {
 			columns: ['id', 'name'],
 			row: { id: 1, name: 'Ada' },
 			warnings: [],
+			changes: [],
+			refusals: [],
 		});
 	});
 
@@ -232,6 +239,9 @@ describe('SQLite schema', () => {
 		const read = introspect(database);
 		expect(read.warnings).toStrictEqual([]);
 		expect(read.sqlite.get('employees')?.rowidGeneration).toBe('autoincrement');
+		const { changes, refusals } = compareSchemata(model, read);
+		expect(changes).toStrictEqual([]);
+		expect(refusals).toStrictEqual([]);
 		expect(read.sqlite.get('employees')?.columns.get('rounded')).toStrictEqual({
 			declaredType: 'decimal_text(4,-2)',
 			defaultSql: "'1300'",
@@ -416,7 +426,19 @@ describe('SQLite schema', () => {
 			CREATE TABLE strict_known (name TEXT) STRICT;
 		`);
 		const read = introspect(database);
-		expect(read.warnings).toStrictEqual([]);
+		expect(read.warnings).toStrictEqual([
+			{
+				table: 'regular',
+				object: 'id',
+				reason: 'This INTEGER PRIMARY KEY uses native rowid generation.',
+				advisory: true,
+			},
+			{
+				table: 'strict_known',
+				reason: 'This table is STRICT. dbsp leaves it STRICT.',
+				advisory: true,
+			},
+		]);
 		expect(read.tables.get("odd'name")).toMatchObject({
 			columns: [
 				{ name: 'employee_id' },
@@ -595,7 +617,7 @@ describe('SQLite schema', () => {
 		]);
 	});
 
-	it('omits unsupported key policies and leaves the other keys readable', (test) => {
+	it('reports native conflict policies and keeps their keys readable', (test) => {
 		const database = open(test);
 		database.exec(`
 			CREATE TABLE bad_parent (key TEXT, PRIMARY KEY (key COLLATE NOCASE));
@@ -617,7 +639,7 @@ describe('SQLite schema', () => {
 		expect(read.tables.get('bad_parent')?.primaryKey).toBeUndefined();
 		expect(read.tables.get('bad_child')?.foreignKeys).toStrictEqual([]);
 		const conflicts = read.tables.get('conflicts');
-		expect(conflicts?.primaryKey).toBeUndefined();
+		expect(conflicts?.primaryKey).toBe('id');
 		expect(conflicts?.columns).toStrictEqual([
 			{
 				name: 'id',
@@ -625,7 +647,13 @@ describe('SQLite schema', () => {
 				originalDbType: 'integer',
 				nullable: false,
 			},
-			{ name: 'code', type: 'text', originalDbType: 'text', nullable: true },
+			{
+				name: 'code',
+				type: 'text',
+				originalDbType: 'text',
+				nullable: true,
+				unique: true,
+			},
 			{
 				name: 'unaffected',
 				type: 'text',
@@ -642,6 +670,7 @@ describe('SQLite schema', () => {
 		]);
 		expect(conflicts?.uniqueConstraints).toStrictEqual([
 			{ name: 'sqlite_autoindex_conflicts_5', columns: ['code', 'id'] },
+			{ name: 'sqlite_autoindex_conflicts_4', columns: ['id', 'code'] },
 		]);
 		expect(read.warnings).toStrictEqual([
 			{
@@ -650,14 +679,16 @@ describe('SQLite schema', () => {
 				reason: 'Only ascending BINARY column index keys are supported',
 			},
 			...[
-				'PRIMARY KEY (id)',
-				'UNIQUE (code)',
-				'NOT NULL (required)',
-				'UNIQUE (id, code)',
-			].map((object) => ({
+				['PRIMARY KEY (id)', 'REPLACE'],
+				['UNIQUE (code)', 'IGNORE'],
+				['UNIQUE (unaffected)', 'ABORT'],
+				['NOT NULL (required)', 'FAIL'],
+				['UNIQUE (id, code)', 'REPLACE'],
+			].map(([object, policy]) => ({
 				table: 'conflicts',
 				object,
-				reason: 'has an ON CONFLICT policy the SQLite adapter does not read',
+				reason: `This constraint uses ON CONFLICT ${policy}. dbsp leaves the policy in place.`,
+				advisory: true,
 			})),
 			{
 				table: 'bad_child',
@@ -690,7 +721,14 @@ describe('SQLite schema', () => {
 			CREATE TABLE native (id INTEGER PRIMARY KEY, \u00a0autoincrement INT, \u00a0check TEXT);
 		`);
 		const read = introspect(database);
-		expect(read.warnings).toStrictEqual([]);
+		expect(read.warnings).toStrictEqual([
+			{
+				table: 'native',
+				object: 'id',
+				reason: 'This INTEGER PRIMARY KEY uses native rowid generation.',
+				advisory: true,
+			},
+		]);
 		expect(read.sqlite.get('native')?.rowidGeneration).toBe('rowid');
 		expect(
 			read.tables.get('native')?.columns[0]?.autoIncrement,

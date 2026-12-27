@@ -1,5 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 
+export {
+	compareSchemata,
+	type SqliteSchemaDiff,
+	type SqliteSchemaRefusal,
+} from './schema/compare.js';
 export { generateDDL } from './schema/ddl.js';
 export {
 	introspect,

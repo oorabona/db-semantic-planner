@@ -13,7 +13,7 @@ Finish any active write statement on the connection before calling
 
 ```js
 import { schema } from '@dbsp/core';
-import { generateDDL, introspect, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+import { compareSchemata, generateDDL, introspect, openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const employees = schema({
   employees: {
@@ -26,10 +26,14 @@ try {
   for (const statement of generateDDL(employees.model)) database.exec(statement);
   database.prepare('INSERT INTO employees (name) VALUES (?)').run('Ada');
   const observed = introspect(database);
+  const { changes, refusals } = compareSchemata(employees.model, observed);
+  if (changes.length || refusals.length) throw new Error('The schema differs');
   console.log(JSON.stringify({
     columns: observed.tables.get('employees').columns.map(({ name }) => name),
     row: database.prepare('SELECT id, name FROM employees').get(),
     warnings: observed.warnings,
+    changes,
+    refusals,
   }));
 } finally {
   database.close();
@@ -42,6 +46,13 @@ storage encodings. `introspect` reports observations it cannot represent in
 declarations, raw default text and generated storage CHECKs remain in
 `sqlite` alongside the ordinary model. A table with an unread column is
 present in those facts even when it is absent from the model's `tables`.
+
+`compareSchemata` reports structural changes from an authored model and a
+snapshot produced by `introspect`. Check both `changes` and `refusals` before
+treating a schema as aligned. A refusal names the table affected by an unread
+fact or an occupied SQLite name. Advisory warnings identify native table modes,
+rowid generation and conflict policies the snapshot observed. The comparison
+uses the captured data and can run after closing the connection.
 
 A translated `now()` uses SQLite's statement clock, so two writes in one
 transaction can receive different times. Generated clock values use six

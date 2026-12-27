@@ -1,3 +1,4 @@
+import { shouldEmitAutoFkIndex } from '@dbsp/adapter-pgsql/internal';
 import { readForeignKeyName } from '@dbsp/core/internal';
 import type { ForeignKeyIR, IndexIR, ModelIR, TableIR } from '@dbsp/types';
 import {
@@ -41,10 +42,21 @@ export function generateDDL(
 		);
 	}
 
-	const names = new Map<string, string>();
+	const external = new Map(
+		[...(model.externalTables ?? [])].map((name) => [sqliteName(name), name]),
+	);
+	for (const { name } of model.tables.values()) {
+		const alias = external.get(sqliteName(name));
+		if (alias !== undefined)
+			fail(
+				name,
+				undefined,
+				`conflicts with external SQLite table ${JSON.stringify(alias)}`,
+			);
+	}
+	const indexes = schemaIndexes(model);
 	const tables = new Map<string, TypedTable>();
 	for (const table of model.tables.values()) {
-		registerObject(names, table.name, `table ${JSON.stringify(table.name)}`);
 		tables.set(sqliteName(table.name), {
 			definition: table,
 			types: readTypes(table),
@@ -109,8 +121,8 @@ export function generateDDL(
 		createTables.push(
 			`CREATE TABLE "main".${name} (\n  ${parts.join(',\n  ')}\n);`,
 		);
-		for (const index of [...table.indexes, ...automaticIndexes(table)]) {
-			createIndexes.push(renderIndex(table, types, index, names));
+		for (const index of indexes.get(table.name) ?? []) {
+			createIndexes.push(renderIndex(table, types, index));
 		}
 	}
 	return [...createTables, ...createIndexes];
@@ -395,42 +407,82 @@ function foreignKeyAction(
 	return action;
 }
 
-function automaticIndexes(table: TableIR): IndexIR[] {
-	const covered = new Set(
-		[
-			primaryColumns(table)[0],
-			...table.columns
-				.filter((column) => column.unique)
-				.map((column) => column.name),
-			...(table.uniqueConstraints ?? []).map(
-				(constraint) => constraint.columns[0],
-			),
-			...table.indexes
-				.filter((index) => index.where === undefined)
-				.map((index) => index.columns[0]),
-		]
-			.filter((column) => column !== undefined)
-			.map(sqliteName),
-	);
-	return table.foreignKeys.flatMap((foreignKey) => {
-		const column = foreignKey.columns[0];
-		if (
-			foreignKey.columns.length !== 1 ||
-			column === undefined ||
-			covered.has(sqliteName(column))
-		)
-			return [];
-		return [{ name: `idx_${table.name}_${column}`, columns: [column] }];
-	});
+export function lookupIndexBase(table: string, column: string): string {
+	return `idx_${table}_${column}`;
+}
+
+export function schemaIndexes(
+	model: ModelIR,
+): ReadonlyMap<string, readonly (IndexIR & { name: string })[]> {
+	const names = new Map<string, string>();
+	const indexes = new Map<string, (IndexIR & { name: string })[]>();
+	for (const table of model.tables.values()) {
+		registerObject(names, table.name, `table ${JSON.stringify(table.name)}`);
+	}
+	for (const table of model.tables.values()) {
+		indexes.set(
+			table.name,
+			table.indexes.map((index) => {
+				const name =
+					index.name ?? lookupIndexBase(table.name, index.columns.join('_'));
+				registerObject(
+					names,
+					name,
+					`index ${JSON.stringify(name)} on ${JSON.stringify(table.name)}`,
+				);
+				return { ...index, name };
+			}),
+		);
+	}
+	for (const table of model.tables.values()) {
+		const coverage = {
+			...table,
+			primaryKey: primaryColumns(table).map(sqliteName),
+			columns: table.columns.map((column) => ({
+				...column,
+				name: sqliteName(column.name),
+			})),
+			indexes: table.indexes.map((index) => ({
+				...index,
+				columns: index.columns.map(sqliteName),
+				...(index.method === undefined
+					? {}
+					: { method: sqliteName(index.method) }),
+			})),
+		};
+		const allocated = indexes.get(table.name);
+		for (const foreignKey of table.foreignKeys) {
+			const [column] = foreignKey.columns;
+			if (
+				foreignKey.columns.length !== 1 ||
+				column === undefined ||
+				!shouldEmitAutoFkIndex(coverage, sqliteName(column))
+			)
+				continue;
+			const physical = table.columns.find(
+				({ name }) => sqliteName(name) === sqliteName(column),
+			);
+			const base = lookupIndexBase(table.name, physical?.name ?? column);
+			let name = base;
+			for (let suffix = 1; names.has(sqliteName(name)); suffix++)
+				name = `${base}_${suffix}`;
+			registerObject(
+				names,
+				name,
+				`automatic index ${JSON.stringify(name)} on ${JSON.stringify(table.name)}`,
+			);
+			allocated?.push({ name, columns: [column] });
+		}
+	}
+	return indexes;
 }
 
 function renderIndex(
 	table: TableIR,
 	types: TableTypes,
-	index: IndexIR,
-	names: Map<string, string>,
+	index: IndexIR & { name: string },
 ): string {
-	const name = index.name ?? `idx_${table.name}_${index.columns.join('_')}`;
+	const { name } = index;
 	if (
 		index.expressions?.length ||
 		index.nullsNotDistinct ||
@@ -446,11 +498,6 @@ function renderIndex(
 		);
 	}
 	validateKeys(table, types, index.columns, name);
-	registerObject(
-		names,
-		name,
-		`index ${JSON.stringify(name)} on ${JSON.stringify(table.name)}`,
-	);
 	try {
 		return `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX "main".${quoteIdentifier(name)} ON ${quoteIdentifier(table.name)} (${keys(index.columns)})${index.where === undefined ? '' : ` WHERE ${expressionSql(index.where)}`};`;
 	} catch (error) {
