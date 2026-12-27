@@ -111,19 +111,25 @@ export function withCapturedCompiler<DB>(
 			? { ...options, schemaName }
 			: options;
 	};
-	const capabilities = new Proxy(
-		compiler.compileCapabilities as Adapter['capabilities'],
-		{
-			get(captured, key) {
-				return Object.hasOwn(captured, key) ||
-					key === 'supportsBatchDuplicateMatchCheck' ||
-					key === 'supportsSetOperationTail' ||
-					key === 'supportsInsertMatchInput'
-					? Reflect.get(captured, key)
-					: Reflect.get(adapter.capabilities, key);
-			},
+	const captured = compiler.compileCapabilities;
+	// Captured flags may be frozen. The view must be able to return live values.
+	const capabilities = new Proxy({ ...captured } as Adapter['capabilities'], {
+		get(_view, key) {
+			if (
+				key === 'supportsReturning' ||
+				key === 'supportsSchemas' ||
+				key === 'supportsWindowFunctions' ||
+				key === 'supportsArrayType'
+			)
+				return adapter.capabilities?.[key];
+			return Object.hasOwn(captured, key) ||
+				key === 'supportsBatchDuplicateMatchCheck' ||
+				key === 'supportsSetOperationTail' ||
+				key === 'supportsInsertMatchInput'
+				? Reflect.get(captured, key)
+				: Reflect.get(adapter.capabilities, key);
 		},
-	);
+	});
 	const overrides: Partial<Adapter<DB>> = {
 		dbCasing: compiler.dbCasing,
 		dialectCapabilities: compiler.dialectCapabilities,

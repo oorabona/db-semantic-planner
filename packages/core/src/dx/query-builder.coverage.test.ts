@@ -20,13 +20,14 @@ import { enableCountReads } from '@dbsp/types/internal';
 import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, Dump } from '../adapter.js';
 import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
-import { ref as exprRef, fn } from './expressions.js';
+import { array, cast, ref as exprRef, fn, literal, op } from './expressions.js';
 import { and, distinct, eq, inArray } from './filters.js';
 import { createHookManager, type ErrorHookContext } from './hooks.js';
 import { emitWarning, resetLogger, setLogger, silentLogger } from './logger.js';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
+import { rowNumber } from './window-functions.js';
 
 // ============================================================================
 // Test Schema
@@ -141,6 +142,190 @@ function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 	enableCountReads(adapter);
 	return adapter;
 }
+
+describe('public adapter declarations', () => {
+	it('checks window support on the execution adapter, including a captured compiler', () => {
+		for (const allowed of [false, true]) {
+			const { adapter, cacheCompile } = createSpyAdapter([], true);
+			adapter.capabilities.supportsWindowFunctions = allowed;
+			const capture = adapter.captureCompiler;
+			adapter.captureCompiler = () => {
+				const compiler = capture();
+				return {
+					...compiler,
+					compileCapabilities: Object.freeze({
+						...compiler.compileCapabilities,
+						supportsWindowFunctions: !allowed,
+					}),
+				};
+			};
+			const orm = createOrm({ adapter, schema: testSchema });
+			const dump = () =>
+				orm
+					.select('users')
+					.columns([rowNumber().as('position')])
+					.dump();
+			if (allowed) {
+				dump();
+				expect(cacheCompile).toHaveBeenCalledTimes(1);
+			} else {
+				expect(dump).toThrow(
+					'Window expressions are not supported by this adapter.',
+				);
+				expect(cacheCompile).not.toHaveBeenCalled();
+			}
+		}
+	});
+
+	it('checks native array support on projections and standalone expressions, preserving omitted declarations', () => {
+		const adapter = createSpyAdapter();
+		adapter.capabilities.supportsArrayType = false;
+		adapter.compileSelectExpression = vi.fn(() => ({
+			sql: 'SELECT 1',
+			parameters: [],
+		}));
+		const orm = createOrm({ adapter, schema: testSchema });
+		const expr = array(literal(1));
+		expect(() =>
+			orm
+				.select('users')
+				.columns([expr.as('ids')])
+				.dump(),
+		).toThrow('Native array expressions are not supported by this adapter.');
+		expect(() => orm.selectExpression(expr)).toThrow(
+			'Native array expressions are not supported by this adapter.',
+		);
+		expect(() => orm.selectExpression(cast(literal('{a}'), 'text[]'))).toThrow(
+			'Native array expressions are not supported by this adapter.',
+		);
+		expect(() =>
+			orm
+				.select('users')
+				.columns([fn('pg_catalog.array_agg', 'id').as('ids')])
+				.dump(),
+		).toThrow('Native array expressions are not supported by this adapter.');
+		expect(adapter.compile).not.toHaveBeenCalled();
+		expect(adapter.compileSelectExpression).not.toHaveBeenCalled();
+
+		delete adapter.capabilities.supportsArrayType;
+		orm
+			.select('users')
+			.columns([expr.as('ids')])
+			.dump();
+		orm.selectExpression(expr);
+		expect(adapter.compile).toHaveBeenCalledTimes(1);
+		expect(adapter.compileSelectExpression).toHaveBeenCalledTimes(1);
+	});
+
+	it('checks the read intent delivered by a before-query hook', async () => {
+		const adapter = createSpyAdapter();
+		adapter.capabilities.supportsArrayType = false;
+		const receipt = vi.fn();
+		const replacement = createOrm({ adapter, schema: testSchema })
+			.select('users')
+			.columns([array(literal(1)).as('ids')])
+			.buildIntent();
+		const hooks = createHookManager().beforeQuery((context) => {
+			receipt(context.intent.from);
+			return { ...context, intent: replacement };
+		});
+		const orm = createOrm({ adapter, schema: testSchema, hooks });
+		await expect(orm.select('users').all()).rejects.toThrow(
+			'Native array expressions are not supported by this adapter.',
+		);
+		expect(receipt).toHaveBeenCalledExactlyOnceWith('users');
+		expect(adapter.compile).not.toHaveBeenCalled();
+	});
+
+	it('checks TableRef reads and both parts of a recursive CTE', async () => {
+		const adapter = createSpyAdapter();
+		adapter.capabilities.supportsArrayType = false;
+		adapter.compileCteQuery = vi.fn();
+		const orm = createOrm({ adapter, schema: testSchema });
+		const ids = array(literal(1));
+		const predicate = op('=', ids, ids);
+		const error = 'Native array expressions are not supported by this adapter.';
+		await expect(
+			orm.from(orm.tables.users).where(predicate).all(),
+		).rejects.toThrow(error);
+		expect(adapter.compile).not.toHaveBeenCalled();
+
+		const base = orm.select('users').columns(['id']);
+		const step = orm.select('tree').columns(['id']);
+		expect(() =>
+			orm.recursive('tree', { base: base.where(predicate), step }).dump(),
+		).toThrow(error);
+		await expect(
+			orm.recursive('tree', { base, step }).where(predicate).all(),
+		).rejects.toThrow(error);
+		expect(adapter.compileCteQuery).not.toHaveBeenCalled();
+	});
+
+	it('checks RETURNING before compiling and preserves omitted declarations', () => {
+		const adapter = createSpyAdapter();
+		adapter.capabilities.supportsReturning = false;
+		adapter.compileInsert = vi.fn(() => ({
+			sql: 'INSERT INTO users VALUES (1) RETURNING id',
+			parameters: [],
+		}));
+		const orm = createOrm({ adapter, schema: testSchema });
+		const dump = () =>
+			orm.insert('users').values({ id: 1 }).returning(['id']).dump();
+		expect(dump).toThrow('RETURNING is not supported by this adapter.');
+		expect(adapter.compileInsert).not.toHaveBeenCalled();
+		delete adapter.capabilities.supportsReturning;
+		expect(dump().sql).toBe('INSERT INTO users VALUES (1) RETURNING id');
+		expect(adapter.compileInsert).toHaveBeenCalledTimes(1);
+	});
+
+	it('checks authored native arrays in mutation values and keeps arrays used as data', () => {
+		const adapter = createSpyAdapter();
+		adapter.capabilities.supportsArrayType = false;
+		adapter.compileInsert = vi.fn(() => ({
+			sql: 'INSERT INTO notes (data) VALUES ($1)',
+			parameters: [[1, 2]],
+		}));
+		const noteSchema = schema({
+			notes: { data: { type: 'integer', dbType: 'integer[]' } },
+		});
+		const orm = createOrm({ adapter, schema: noteSchema });
+
+		expect(() =>
+			orm
+				.insert('notes')
+				.values({ data: array(literal(1), literal(2)) })
+				.dump(),
+		).toThrow('Native array expressions are not supported by this adapter.');
+		expect(adapter.compileInsert).not.toHaveBeenCalled();
+		const dump = orm
+			.insert('notes')
+			.values({ data: [1, 2] })
+			.dump();
+		expect({ sql: dump.sql, params: dump.params }).toEqual({
+			sql: 'INSERT INTO notes (data) VALUES ($1)',
+			params: [[1, 2]],
+		});
+		expect(adapter.compileInsert).toHaveBeenCalledTimes(1);
+	});
+
+	it('checks NQL windows and returned columns before dispatching to the adapter', async () => {
+		const adapter = createSpyAdapter();
+		adapter.capabilities.supportsWindowFunctions = false;
+		adapter.capabilities.supportsReturning = false;
+		const orm = createOrm({ adapter, schema: testSchema });
+		const read = orm.nql`users | select row_number() over (order by id) as rn`;
+		const write = orm.nql`insert into users set name = ${'Ada'} | select id`;
+
+		expect(() => read.dump()).toThrow(
+			'Window expressions are not supported by this adapter.',
+		);
+		await expect(write.all()).rejects.toThrow(
+			'RETURNING is not supported by this adapter.',
+		);
+		expect(adapter.compile).not.toHaveBeenCalled();
+		expect(adapter.execute).not.toHaveBeenCalled();
+	});
+});
 
 describe('fluent compile cache', () => {
 	const point = (orm, value) =>

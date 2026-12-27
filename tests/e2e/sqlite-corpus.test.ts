@@ -1,9 +1,15 @@
+import { EventEmitter, once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
+	any,
 	createOrm,
 	eq,
 	gt,
+	inArray,
 	isNull,
 	like,
 	not,
@@ -60,12 +66,34 @@ function portableReads(db: ReturnType<typeof frontierOrm>) {
 		'select *': read().orderBy('id'),
 		columns: read().columns(['id', 'name']).orderBy('id'),
 		'where eq': read().where(eq('name', 'Ann')),
+		like: read().where(like('name', 'A%')),
+		'legacy like': read().where({
+			kind: 'comparison',
+			field: 'name',
+			operator: 'like',
+			value: 'a%',
+		} as Parameters<ReturnType<typeof read>['where']>[0]),
+		ilike: read().where(like('name', 'a%', true)),
+		'in list': read()
+			.where(inArray('id', [1, 3]))
+			.orderBy('id'),
+		'any list': read()
+			.where(any('id', [1, 3]))
+			.orderBy('id'),
+		'bound list': read()
+			.where(inArray('id', [param([1, 3])]))
+			.orderBy('id'),
 		'where boolean': read().where(eq('active', true)).orderBy('id'),
 		'and/or/not': read()
 			.where(and(gt('salary', 5), or(eq('name', 'Ann'), not(eq('id', 2)))))
 			.orderBy('id'),
 		isNull: read().where(isNull('managerId')),
 		'order/limit/offset': read().orderBy('name', 'desc').limit(2).offset(1),
+		'standalone offset': read().orderBy('id').offset(2),
+		'implicit nulls ascending': read().orderBy('managerId').orderBy('id'),
+		'implicit nulls descending': read()
+			.orderBy('managerId', 'desc')
+			.orderBy('id'),
 		distinct: read()
 			.columns(['departmentId'])
 			.distinct()
@@ -111,12 +139,16 @@ const baseline = {
 	'select *': {
 		fields: 'employees.*',
 		tail: ' ORDER BY employees.id ASC',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
 		parameters: [],
 		rows: [ann, bob, cid],
 	},
 	columns: {
 		fields: 'employees.id, employees.name',
 		tail: ' ORDER BY employees.id ASC',
+		sqliteSql:
+			'SELECT "employees"."id", "employees"."name" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
 		parameters: [],
 		rows: [
 			{ id: 1, name: 'Ann' },
@@ -127,12 +159,70 @@ const baseline = {
 	'where eq': {
 		fields: 'employees.*',
 		tail: ' WHERE employees.name = $1',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "employees"."name" = $1',
 		parameters: ['Ann'],
 		rows: [ann],
+	},
+	like: {
+		fields: 'employees.*',
+		tail: ' WHERE employees.name LIKE $1',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "glob"($1, "employees"."name")',
+		parameters: ['A%'],
+		sqliteParameters: ['A*'],
+		rows: [ann],
+	},
+	'legacy like': {
+		fields: 'employees.*',
+		tail: ' WHERE employees.name LIKE $1',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "glob"($1, "employees"."name")',
+		parameters: ['a%'],
+		sqliteParameters: ['a*'],
+		rows: [],
+	},
+	ilike: {
+		fields: 'employees.*',
+		tail: ' WHERE employees.name ILIKE $1',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "glob"($1, "dbsp_unicode_lower"("employees"."name"))',
+		parameters: ['a%'],
+		sqliteParameters: ['a*'],
+		rows: [ann],
+	},
+	'in list': {
+		fields: 'employees.*',
+		tail: ' WHERE employees.id = ANY ($1) ORDER BY employees.id ASC',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "employees"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) ORDER BY "employees"."id" ASC NULLS LAST',
+		parameters: [[1, 3]],
+		sqliteParameters: ['["1","3"]'],
+		rows: [ann, cid],
+	},
+	'any list': {
+		fields: 'employees.*',
+		tail: ' WHERE employees.id = ANY ($1) ORDER BY employees.id ASC',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "employees"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) ORDER BY "employees"."id" ASC NULLS LAST',
+		parameters: [[1, 3]],
+		sqliteParameters: ['["1","3"]'],
+		rows: [ann, cid],
+	},
+	'bound list': {
+		fields: 'employees.*',
+		tail: ' WHERE employees.id = ANY ($1) ORDER BY employees.id ASC',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "employees"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) ORDER BY "employees"."id" ASC NULLS LAST',
+		parameters: [[1, 3]],
+		sqliteParameters: ['["1","3"]'],
+		rows: [ann, cid],
 	},
 	'where boolean': {
 		fields: 'employees.*',
 		tail: ' WHERE employees.active = $1 ORDER BY employees.id ASC',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "employees"."active" = $1 ORDER BY "employees"."id" ASC NULLS LAST',
 		parameters: [true],
 		sqliteParameters: [1n],
 		rows: [ann, cid],
@@ -140,6 +230,8 @@ const baseline = {
 	'and/or/not': {
 		fields: 'employees.*',
 		tail: ' WHERE employees.salary > $1 AND (employees.name = $2 OR NOT (employees.id = $3)) ORDER BY employees.id ASC',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "employees"."salary" > $1 AND ("employees"."name" = $2 OR NOT ("employees"."id" = $3)) ORDER BY "employees"."id" ASC NULLS LAST',
 		parameters: [5, 'Ann', 2],
 		sqliteParameters: [5n, 'Ann', 2n],
 		rows: [ann, cid],
@@ -147,24 +239,56 @@ const baseline = {
 	isNull: {
 		fields: 'employees.*',
 		tail: ' WHERE employees."managerId" IS NULL',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" WHERE "employees"."managerId" IS NULL',
 		parameters: [],
 		rows: [ann],
 	},
 	'order/limit/offset': {
 		fields: 'employees.*',
 		tail: ' ORDER BY employees.name DESC LIMIT 2 OFFSET 1',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" ORDER BY "employees"."name" DESC NULLS FIRST LIMIT 2 OFFSET 1',
 		parameters: [],
 		rows: [bob, ann],
+	},
+	'standalone offset': {
+		fields: 'employees.*',
+		tail: ' ORDER BY employees.id ASC OFFSET 2',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST LIMIT -1 OFFSET 2',
+		parameters: [],
+		rows: [cid],
+	},
+	'implicit nulls ascending': {
+		fields: 'employees.*',
+		tail: ' ORDER BY employees."managerId" ASC, employees.id ASC',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" ORDER BY "employees"."managerId" ASC NULLS LAST, "employees"."id" ASC NULLS LAST',
+		parameters: [],
+		rows: [bob, cid, ann],
+	},
+	'implicit nulls descending': {
+		fields: 'employees.*',
+		tail: ' ORDER BY employees."managerId" DESC, employees.id ASC',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" ORDER BY "employees"."managerId" DESC NULLS FIRST, "employees"."id" ASC NULLS LAST',
+		parameters: [],
+		rows: [ann, bob, cid],
 	},
 	distinct: {
 		fields: 'DISTINCT employees."departmentId"',
 		tail: ' ORDER BY employees."departmentId" ASC',
+		sqliteSql:
+			'SELECT DISTINCT "employees"."departmentId" FROM "main"."employees" ORDER BY "employees"."departmentId" ASC NULLS LAST',
 		parameters: [],
 		rows: [{ departmentId: 1 }, { departmentId: 2 }],
 	},
 	'orderBy nulls': {
 		fields: 'employees.*',
 		tail: ' ORDER BY employees."managerId" ASC NULLS LAST, employees.id ASC',
+		sqliteSql:
+			'SELECT "employees".* FROM "main"."employees" ORDER BY "employees"."managerId" ASC NULLS LAST, "employees"."id" ASC NULLS LAST',
 		parameters: [],
 		rows: [bob, cid, ann],
 	},
@@ -173,6 +297,7 @@ const baseline = {
 	{
 		fields: string;
 		tail: string;
+		sqliteSql: string;
 		parameters: readonly unknown[];
 		sqliteParameters?: readonly unknown[];
 		rows: readonly unknown[];
@@ -223,15 +348,13 @@ it('runs the portable frontier reads and a single insert through both public ORM
 		const pgReads = portableReads(pg);
 		const liteReads = portableReads(lite);
 		for (const name of Object.keys(baseline) as (keyof typeof baseline)[]) {
-			const { fields, tail, parameters, rows } = baseline[name];
+			const { fields, tail, sqliteSql, parameters, rows } = baseline[name];
 			const pgQuery = pgReads[name];
 			const liteQuery = liteReads[name];
 			expect(pgQuery.dump().sql, name).toBe(
 				`SELECT ${fields} FROM pg_temp.employees${tail}`,
 			);
-			expect(liteQuery.dump().sql, name).toBe(
-				`SELECT ${fields} FROM main.employees${tail}`,
-			);
+			expect(liteQuery.dump().sql, name).toBe(sqliteSql);
 			expect(pgQuery.dump().params, name).toStrictEqual(parameters);
 			expect(liteQuery.dump().params, name).toStrictEqual(
 				'sqliteParameters' in baseline[name]
@@ -242,14 +365,34 @@ it('runs the portable frontier reads and a single insert through both public ORM
 			expect(pgRows, name).toStrictEqual(rows);
 			expect(await liteQuery.all(), name).toStrictEqual(pgRows);
 		}
-		for (const [db, qualifier, id] of [
-			[pg, 'pg_temp', 9],
-			[lite, 'main', 9n],
+		const sparse = Array<number | null | undefined>(4);
+		sparse[0] = 1;
+		sparse[2] = undefined;
+		sparse[3] = null;
+		for (const db of [pg, lite]) {
+			expect(
+				await db
+					.select('employees')
+					.where(not(inArray('id', sparse)))
+					.all(),
+			).toStrictEqual([]);
+		}
+		for (const [db, insertSql, orderSql, id] of [
+			[
+				pg,
+				'INSERT INTO pg_temp.departments (id) VALUES ($1)',
+				'SELECT employees.name AS display FROM pg_temp.employees ORDER BY display DESC',
+				9,
+			],
+			[
+				lite,
+				'INSERT INTO "main"."departments" ("id") VALUES ($1)',
+				'SELECT "employees"."name" AS "display" FROM "main"."employees" ORDER BY "display" DESC NULLS FIRST',
+				9n,
+			],
 		] as const) {
 			const insert = db.insert('departments').values({ id: param(9) });
-			expect(insert.dump().sql).toBe(
-				`INSERT INTO ${qualifier}.departments (id) VALUES ($1)`,
-			);
+			expect(insert.dump().sql).toBe(insertSql);
 			expect(insert.dump().params).toStrictEqual([id]);
 			await insert.execute();
 			expect(
@@ -268,9 +411,7 @@ it('runs the portable frontier reads and a single insert through both public ORM
 				.select('employees')
 				.columns([db.tables.employees.name.as('display')])
 				.orderBy('display', 'desc');
-			expect(byAlias.dump().sql).toBe(
-				`SELECT employees.name AS display FROM ${qualifier}.employees ORDER BY display DESC`,
-			);
+			expect(byAlias.dump().sql).toBe(orderSql);
 			expect(byAlias.dump().params).toStrictEqual([]);
 			expect(await byAlias.all()).toStrictEqual([
 				{ display: 'Cid' },
@@ -287,29 +428,18 @@ it('runs the portable frontier reads and a single insert through both public ORM
 			}),
 			adapter: createSqliteAdapter(sqlite),
 		});
+		const combined = filtered.select('employees').where(eq('id', 1));
+		expect(combined.dump().sql).toBe(
+			'SELECT "employees".* FROM "main"."employees" WHERE "glob"($1, "employees"."name") AND "employees"."id" = $2',
+		);
+		expect(combined.dump().params).toStrictEqual(['a*', 1n]);
+		expect(await combined.all()).toStrictEqual([]);
 		const prepare = vi.spyOn(sqlite, 'prepare');
-		const refusals = [
-			[
-				'LIKE',
-				2222,
-				() => lite.select('employees').where(like('name', 'a%')).all(),
-			],
-			[
-				'Implicit NULL order',
-				2222,
-				() => lite.select('employees').orderBy('managerId').all(),
-			],
-			['Default LIKE', 2222, () => filtered.select('employees').all()],
-			[
-				'Default LIKE combined with a filter',
-				2222,
-				() => filtered.select('employees').where(eq('id', 1)).all(),
-			],
-			['NQL', 2223, () => lite.nql` employees | select id `.all()],
-		] as const;
-		for (const [label, issue, run] of refusals) {
-			await expect(run(), label).rejects.toMatchObject({ issue });
-		}
+		await expect(lite.nql` employees | select id `.all()).rejects.toMatchObject(
+			{
+				issue: 2223,
+			},
+		);
 		expect(prepare).not.toHaveBeenCalled();
 		prepare.mockRestore();
 		const postgresVersion = (await client.query('SHOW server_version')).rows[0]
@@ -323,6 +453,235 @@ it('runs the portable frontier reads and a single insert through both public ORM
 	} finally {
 		client.release(true);
 	}
+});
+
+it('matches accents, code points and escaped LIKE patterns on both databases', async () => {
+	const definition = schema({ labels: { id: 'integer', name: 'text' } });
+	const lite = openSqliteDatabase();
+	onTestFinished(() => lite.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	await client.query(
+		'CREATE TEMP TABLE labels (id integer primary key, name text COLLATE pg_unicode_fast)',
+	);
+	lite.exec('CREATE TABLE labels (id INTEGER PRIMARY KEY, name TEXT)');
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(lite),
+	});
+	const labels = [
+		'École',
+		'ΟΣ',
+		'İ',
+		'🦊',
+		'Straße',
+		'A_Fox',
+		'Aq_Fox',
+		'[?]*',
+		'a\\fox',
+	];
+	for (const db of [postgres, sqlite]) {
+		for (const [index, name] of labels.entries())
+			await db
+				.insert('labels')
+				.values({ id: index + 1, name })
+				.execute();
+	}
+	const inputs = [
+		{ id: 1, pattern: 'é%', ci: true, glob: 'é*', found: true },
+		{ id: 2, pattern: 'ος', ci: true, glob: 'ος', found: true },
+		{ id: 2, pattern: 'οσ', ci: true, glob: 'οσ', found: false },
+		{ id: 3, pattern: '_', ci: true, glob: '?', found: false },
+		{ id: 4, pattern: '_', ci: true, glob: '?', found: true },
+		{ id: 4, pattern: '_', ci: false, glob: '?', found: true },
+		{ id: 5, pattern: 'STRASSE', ci: true, glob: 'strasse', found: false },
+		{ id: 6, pattern: 'A\\_%', ci: true, glob: 'a_*', found: true },
+		{
+			id: 6,
+			pattern: 'AQ_%',
+			ci: false,
+			escape: 'Q',
+			glob: 'A_*',
+			found: true,
+		},
+		{ id: 6, pattern: 'AQ_%', ci: true, escape: 'Q', glob: 'a_*', found: true },
+		{
+			id: 7,
+			pattern: 'AQ_%',
+			ci: true,
+			escape: 'Q',
+			glob: 'a_*',
+			found: false,
+		},
+		{ id: 8, pattern: '[?]*', ci: false, glob: '[[][?]][*]', found: true },
+		{
+			id: 9,
+			pattern: 'a\\%',
+			ci: false,
+			escape: '',
+			glob: 'a\\*',
+			found: true,
+		},
+	];
+	for (const {
+		id,
+		pattern,
+		ci,
+		escape: escapeCharacter,
+		glob,
+		found,
+	} of inputs) {
+		const predicate = like('name', pattern, {
+			caseInsensitive: ci,
+			...(escapeCharacter !== undefined && { escape: escapeCharacter }),
+		});
+		const pgRead = postgres
+			.select('labels')
+			.where(eq('id', id))
+			.where(predicate);
+		const liteRead = sqlite
+			.select('labels')
+			.where(eq('id', id))
+			.where(predicate);
+		const hasEscape = escapeCharacter !== undefined;
+		const pgSql = `SELECT labels.* FROM pg_temp.labels WHERE labels.id = $1 AND labels.name ${ci ? 'ILIKE' : 'LIKE'} $2${hasEscape ? ' ESCAPE $3' : ''}`;
+		const pgParams = hasEscape ? [id, pattern, escapeCharacter] : [id, pattern];
+		// #1245 tracks the PostgreSQL compiler's explicit ILIKE escape.
+		const nativeEscapeControl = ci && hasEscape;
+		if (!nativeEscapeControl) {
+			expect(pgRead.dump().sql).toBe(pgSql);
+			expect(pgRead.dump().params).toStrictEqual(pgParams);
+		}
+		expect(liteRead.dump().sql).toBe(
+			ci
+				? 'SELECT "labels".* FROM "main"."labels" WHERE "labels"."id" = $1 AND "glob"($2, "dbsp_unicode_lower"("labels"."name"))'
+				: 'SELECT "labels".* FROM "main"."labels" WHERE "labels"."id" = $1 AND "glob"($2, "labels"."name")',
+		);
+		expect(liteRead.dump().params).toStrictEqual([BigInt(id), glob]);
+		const rows = found ? [{ id, name: labels[id - 1] }] : [];
+		const pgRows = nativeEscapeControl
+			? (await client.query(pgSql, pgParams)).rows
+			: await pgRead.all();
+		expect(pgRows).toStrictEqual(rows);
+		expect(await liteRead.all()).toStrictEqual(rows);
+	}
+	lite.exec(
+		'CREATE VIEW folded_labels AS SELECT dbsp_unicode_lower(name) AS name FROM labels',
+	);
+	expect(() => lite.prepare('SELECT name FROM folded_labels').all()).toThrow(
+		'unsafe use of dbsp_unicode_lower()',
+	);
+});
+
+it('serializes queue claims across SQLite connections and matches serial PostgreSQL claims', async () => {
+	const definition = schema({
+		jobs: { id: { type: 'integer', primaryKey: true } },
+		claims: { jobId: { type: 'integer', primaryKey: true } },
+	});
+	const pool = await getTestPool();
+	await pool.query('CREATE SCHEMA sqlite_queue_corpus');
+	onTestFinished(async () => {
+		await pool.query('DROP SCHEMA sqlite_queue_corpus CASCADE');
+	});
+	await pool.query(
+		'CREATE TABLE sqlite_queue_corpus.jobs (id integer PRIMARY KEY); ' +
+			'CREATE TABLE sqlite_queue_corpus.claims ("jobId" integer PRIMARY KEY); ' +
+			'INSERT INTO sqlite_queue_corpus.jobs VALUES (1), (2);',
+	);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(pool, { schemaName: 'sqlite_queue_corpus' }),
+	});
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-corpus-queue-'));
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+	const path = join(directory, 'queue.sqlite');
+	const first = openSqliteDatabase(path);
+	onTestFinished(() => first.close());
+	first.exec(
+		'CREATE TABLE jobs (id INTEGER PRIMARY KEY); CREATE TABLE claims ("jobId" INTEGER PRIMARY KEY); INSERT INTO jobs VALUES (1), (2)',
+	);
+	const second = openSqliteDatabase(path);
+	onTestFinished(() => second.close());
+	const one = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(first),
+	});
+	const two = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(second),
+	});
+	async function claim(tx: typeof one) {
+		const taken = await tx.select('claims').columns(['jobId']).all();
+		const [job] = await tx
+			.select('jobs')
+			.where(
+				not(
+					inArray(
+						'id',
+						taken.map(({ jobId }) => jobId),
+					),
+				),
+			)
+			.orderBy('id')
+			.limit(1)
+			.forUpdate()
+			.skipLocked()
+			.all();
+		if (!job) throw new Error('Expected an unclaimed job.');
+		await tx.insert('claims').values({ jobId: job.id }).execute();
+		return job;
+	}
+	const pgRows = [
+		await postgres.transaction(claim),
+		await postgres.transaction(claim),
+	];
+	expect(pgRows).toStrictEqual([{ id: 1 }, { id: 2 }]);
+	const transactions = new EventEmitter();
+	const firstClaimed = once(transactions, 'claimed');
+	const release = once(transactions, 'release');
+	const firstTransaction = one.transaction(async (tx) => {
+		const job = await claim(tx);
+		transactions.emit('claimed');
+		await release;
+		return job;
+	});
+	onTestFinished(async () => {
+		transactions.emit('release');
+		await Promise.allSettled([firstTransaction]);
+	});
+	await Promise.race([firstClaimed, firstTransaction]);
+
+	const secondTried = once(transactions, 'writerAdmission');
+	const exec = second.exec.bind(second);
+	vi.spyOn(second, 'exec').mockImplementation((sql) => {
+		if (sql === 'BEGIN IMMEDIATE') transactions.emit('writerAdmission');
+		exec(sql);
+	});
+	const secondStarted = vi.fn(claim);
+	const secondTransaction = two.transaction(secondStarted, {
+		lockTimeoutMs: 2000,
+	});
+	onTestFinished(async () => {
+		transactions.emit('release');
+		await Promise.allSettled([secondTransaction]);
+	});
+	await Promise.race([secondTried, secondTransaction]);
+	expect(secondStarted).not.toHaveBeenCalled();
+	transactions.emit('release');
+	expect(
+		await Promise.all([firstTransaction, secondTransaction]),
+	).toStrictEqual(pgRows);
+	expect(await one.select('claims').orderBy('jobId').all()).toStrictEqual([
+		{ jobId: 1 },
+		{ jobId: 2 },
+	]);
 });
 
 it('preserves declared values and microsecond comparisons through typed writes and reads', async () => {
@@ -382,7 +741,7 @@ it('preserves declared values and microsecond comparisons through typed writes a
 		});
 		const insertZero = lite.insert('measurements').values({ reading: -0 });
 		expect(insertZero.dump().sql).toBe(
-			'INSERT INTO main.measurements (reading) VALUES ($1)',
+			'INSERT INTO "main"."measurements" ("reading") VALUES ($1)',
 		);
 		expect(insertZero.dump().params).toStrictEqual([0]);
 		await insertZero.execute();
@@ -430,7 +789,7 @@ it('preserves declared values and microsecond comparisons through typed writes a
 		};
 		const sqliteInsert = lite.insert('payments').values(values);
 		expect(sqliteInsert.dump().sql).toBe(
-			'INSERT INTO main.payments (id, active, day, civil, instant, clock, lowest, highest, amount, bytes, uuid, tags, counts, doc, raw, remark) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULL)',
+			'INSERT INTO "main"."payments" ("id", "active", "day", "civil", "instant", "clock", "lowest", "highest", "amount", "bytes", "uuid", "tags", "counts", "doc", "raw", "remark") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULL)',
 		);
 		expect(sqliteInsert.dump().params).toStrictEqual([
 			1n,
@@ -451,6 +810,21 @@ it('preserves declared values and microsecond comparisons through typed writes a
 		]);
 		await sqliteInsert.execute();
 		await pg.insert('payments').values(values).execute();
+		const typedMembership = (db: typeof pg) =>
+			db
+				.select('payments')
+				.where(inArray('lowest', [values.lowest]))
+				.where(inArray('bytes', [values.bytes]));
+		const sqliteMembership = typedMembership(lite);
+		expect(sqliteMembership.dump().sql).toBe(
+			'SELECT "payments".* FROM "main"."payments" WHERE "payments"."lowest" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) AND "payments"."bytes" IN (SELECT "unhex"("value") FROM "temp"."json_each"($2))',
+		);
+		expect(sqliteMembership.dump().params).toStrictEqual([
+			'["-9223372036854775808"]',
+			'["00ff"]',
+		]);
+		expect(await typedMembership(pg).all()).toStrictEqual([row]);
+		expect(await sqliteMembership.all()).toStrictEqual([row]);
 		for (const db of [pg, lite]) {
 			expect(
 				await db
@@ -493,9 +867,15 @@ it('preserves declared values and microsecond comparisons through typed writes a
 				clock: '24:00:00.000000',
 			},
 		]);
-		for (const [db, qualifier] of [
-			[pg, 'pg_temp'],
-			[lite, 'main'],
+		for (const [db, missingAmountSql] of [
+			[
+				pg,
+				'SELECT payments.id FROM pg_temp.payments WHERE payments.amount IS NULL ORDER BY payments.id ASC',
+			],
+			[
+				lite,
+				'SELECT "payments"."id" FROM "main"."payments" WHERE "payments"."amount" IS NULL ORDER BY "payments"."id" ASC NULLS LAST',
+			],
 		] as const) {
 			await db
 				.insert('payments')
@@ -506,9 +886,7 @@ it('preserves declared values and microsecond comparisons through typed writes a
 				.columns(['id'])
 				.where(eq('amount', null))
 				.orderBy('id');
-			expect(missingAmount.dump().sql).toBe(
-				`SELECT payments.id FROM ${qualifier}.payments WHERE payments.amount IS NULL ORDER BY payments.id ASC`,
-			);
+			expect(missingAmount.dump().sql).toBe(missingAmountSql);
 			expect(missingAmount.dump().params).toStrictEqual([]);
 			expect(await missingAmount.all()).toStrictEqual([{ id: 2 }]);
 		}

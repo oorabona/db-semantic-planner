@@ -1,0 +1,28 @@
+import type { ColumnIR } from '@dbsp/types';
+import type { Node } from '@pgsql/types';
+import { deparseQuoted } from './deparse.js';
+
+type BindValue = (value: unknown) => Node;
+
+export interface CompilerDialect {
+	readonly render: (statement: Node) => string;
+	readonly encodeComparison?: (column: ColumnIR, value: unknown) => unknown;
+	readonly compileLike?: (
+		left: Node,
+		pattern: unknown,
+		options: { readonly caseInsensitive: boolean; readonly escape?: unknown },
+		bind: BindValue,
+	) => Node;
+	readonly compileMembership?: (
+		left: Node,
+		column: ColumnIR,
+		values: readonly unknown[],
+		negated: boolean,
+		bind: BindValue,
+	) => Node;
+	readonly emitRowLocks?: false;
+}
+
+export const POSTGRES_COMPILER_DIALECT: CompilerDialect = {
+	render: deparseQuoted,
+};

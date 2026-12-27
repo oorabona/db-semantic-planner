@@ -89,6 +89,7 @@ import {
 } from './column-array-null-guard.js';
 import { buildResultTargets, physicalResultRange } from './column-metadata.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
+import { POSTGRES_COMPILER_DIALECT } from './compiler-dialect.js';
 import {
 	inferPgArrayType,
 	parseRawExpression,
@@ -386,7 +387,7 @@ function compileMutationEnvelope(
 	returning?: readonly string[],
 	returningItems?: readonly MutationReturningItem[],
 ): ProjectionEnvelope {
-	const sql = deparseQuoted(ast);
+	const sql = (deps.compilerDialect ?? POSTGRES_COMPILER_DIALECT).render(ast);
 	const starOutputs = returning?.includes('*')
 		? new Map(
 				(deps.model.getTable(rootTable)?.columns ?? []).map((column) => [
@@ -3069,7 +3070,7 @@ function compileMatchInput(
 		const constraint = config.conflictTarget.constraint;
 		if (constraint !== undefined) {
 			const physicalTable =
-				deps.declaredNames?.physicalModel.model.getTable(tableName);
+				deps.declaredNames?.physicalModel?.model.getTable(tableName);
 			if (
 				('constraint' in target &&
 					deps.declaredNames?.isPrimaryKey(table, target.constraint)) ||

@@ -6,6 +6,12 @@ title: Queries
 
 `@dbsp/core` provides a fluent, immutable query builder that compiles your intent into optimized PostgreSQL SQL. Every method returns a new builder instance — you can safely branch and reuse partial queries.
 
+When the execution adapter explicitly disables schemas, returned mutation
+columns, window functions, or native array expressions, the ORM checks the
+declaration before compiling the corresponding operation. An ORM with a
+captured compiler still checks the execution adapter. Scalar membership
+filters use the adapter's own representation for lists of values.
+
 ---
 
 ## Basic Select

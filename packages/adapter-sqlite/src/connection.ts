@@ -2,6 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TransactionOptions } from '@dbsp/types';
+import { registerSqliteReadFunctions } from './dialect.js';
+import { quoteIdentifier } from './schema/sql.js';
 
 class Queue {
 	private tail = Promise.resolve();
@@ -23,6 +25,7 @@ class Queue {
 }
 
 interface TransactionRoot {
+	readonly readOnly: boolean;
 	failure?: Error;
 	nextSavepoint: number;
 }
@@ -35,6 +38,8 @@ export class SqliteScope {
 }
 
 const connections = new WeakMap<DatabaseSync, SqliteConnection>();
+const readOnlyLockMessage =
+	'This SQLite connection is read-only. Use a writable SQLite connection for forUpdate().';
 const activeScopes = new AsyncLocalStorage<
 	ReadonlyMap<SqliteConnection, SqliteScope>
 >();
@@ -66,12 +71,12 @@ function transactionSettings(
 	return { readOnly, lockTimeoutMs };
 }
 
-function sqliteBusy(error: unknown): boolean {
+function hasSqliteCode(error: unknown, code: number): boolean {
 	return (
 		error instanceof Error &&
 		'errcode' in error &&
 		typeof error.errcode === 'number' &&
-		(error.errcode & 255) === 5
+		(error.errcode & 255) === code
 	);
 }
 
@@ -86,6 +91,7 @@ export function borrowSqliteConnection(
 		);
 	}
 	if (!connection) {
+		registerSqliteReadFunctions(database);
 		connection = new SqliteConnection(database);
 		connections.set(database, connection);
 	}
@@ -94,6 +100,9 @@ export function borrowSqliteConnection(
 
 export class SqliteConnection {
 	private readonly queue = new Queue();
+	private readonly checkedLockTables = new Set<string>();
+	private checkedLockSchemaVersion: number | undefined;
+	private lockReadOnly = false;
 	private unusable?: Error;
 
 	constructor(readonly database: DatabaseSync) {}
@@ -159,6 +168,60 @@ export class SqliteConnection {
 			else this.checkRootConnection();
 			return statement();
 		});
+	}
+
+	async executeWithWriter<T>(
+		scope: SqliteScope | undefined,
+		table: string,
+		statement: () => T,
+	): Promise<T> {
+		const lockedStatement = () => {
+			this.checkLockTable(table);
+			return statement();
+		};
+		if (scope) {
+			return this.execute(scope, () => {
+				if (scope.root.readOnly)
+					throw new Error('Use a writable SQLite transaction for forUpdate().');
+				return lockedStatement();
+			});
+		}
+		return this.admission(undefined).add(() =>
+			this.rootTransaction(
+				{ readOnly: false, lockTimeoutMs: 0 },
+				async () => lockedStatement(),
+				true,
+			),
+		);
+	}
+
+	private checkLockTable(table: string): void {
+		if (this.lockReadOnly) throw new Error(readOnlyLockMessage);
+		const { schema_version: version } =
+			this.database.prepare('PRAGMA main.schema_version').get() ?? {};
+		if (typeof version !== 'number')
+			throw new Error('SQLite did not return the main schema version.');
+		if (version !== this.checkedLockSchemaVersion) {
+			this.checkedLockTables.clear();
+			this.checkedLockSchemaVersion = version;
+		}
+		if (this.checkedLockTables.has(table)) return;
+		try {
+			// A read-only WAL handle can accept BEGIN IMMEDIATE without a writer.
+			this.database
+				.prepare(`DELETE FROM "main".${quoteIdentifier(table)} WHERE 0`)
+				.run();
+		} catch (error) {
+			if (hasSqliteCode(error, 8)) {
+				this.lockReadOnly = true;
+				throw new Error(readOnlyLockMessage, { cause: error });
+			}
+			throw new Error(
+				`SQLite cannot lock table ${JSON.stringify(table)} with forUpdate().`,
+				{ cause: error },
+			);
+		}
+		this.checkedLockTables.add(table);
 	}
 
 	async transaction<T>(
@@ -230,7 +293,7 @@ export class SqliteConnection {
 				this.database.exec('BEGIN IMMEDIATE');
 				return;
 			} catch (error) {
-				if (!sqliteBusy(error)) throw error;
+				if (!hasSqliteCode(error, 5)) throw error;
 				lastBusy = error;
 			}
 			const remaining = deadline - performance.now();
@@ -245,8 +308,14 @@ export class SqliteConnection {
 	private async rootTransaction<T>(
 		settings: { readOnly: boolean; lockTimeoutMs: number },
 		callback: (scope: SqliteScope) => Promise<T>,
+		requiresWritableHandle = false,
 	): Promise<T> {
 		this.checkRootConnection();
+		if (
+			requiresWritableHandle &&
+			this.database.prepare('PRAGMA query_only').get()?.query_only === 1
+		)
+			throw new Error('Use a writable SQLite connection for forUpdate().');
 		const cleanupFailures: unknown[] = [];
 		let outcome: { result: T } | { error: unknown };
 		let queryOnly: number | undefined;
@@ -261,7 +330,10 @@ export class SqliteConnection {
 			} else {
 				await this.beginWriter(settings.lockTimeoutMs);
 			}
-			const root: TransactionRoot = { nextSavepoint: 0 };
+			const root: TransactionRoot = {
+				readOnly: settings.readOnly,
+				nextSavepoint: 0,
+			};
 			const result = await this.runScope(root, callback);
 			this.checkTransaction(root);
 			this.database.exec('COMMIT');

@@ -50,6 +50,7 @@ import type {
 } from './orm-instance-types.js';
 import { isQueryBuilderSource, QueryBuilderImpl } from './query-builder.js';
 import type { QueryBuilderContext } from './query-builder-context.js';
+import { assertExpressionSupport } from './query-capabilities.js';
 import {
 	createRawCteBuilder,
 	type RawCteQueryBuilder,
@@ -637,6 +638,11 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		withSchema(schemaName: string): OrmInstanceInternal<DB> {
 			// Always validate schema name — even without an adapter — to prevent injection
 			validateAdapterIdentifier(adapter, schemaName, 'schema');
+			if (adapter?.capabilities?.supportsSchemas === false)
+				throw new InvalidOperationError(
+					'withSchema()',
+					'Schema selection is not supported by this adapter. Use its default schema.',
+				);
 			// Create a schema-scoped adapter if we have one
 			const scopedAdapter = adapter?.withSchema(schemaName);
 			return createOrmInstance(
@@ -1116,13 +1122,12 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 						'Pass an adapter when creating the ORM.',
 				);
 			}
-			const compiled = adapter.compileSelectExpression(
-				coerceReference(expr, 'selectExpression'),
-				{
-					model,
-					...(defaultFilters !== undefined && { defaultFilters }),
-				},
-			);
+			const expression = coerceReference(expr, 'selectExpression');
+			assertExpressionSupport(adapter, expression, false);
+			const compiled = adapter.compileSelectExpression(expression, {
+				model,
+				...(defaultFilters !== undefined && { defaultFilters }),
+			});
 			return {
 				sql: compiled.sql,
 				parameters: compiled.parameters,

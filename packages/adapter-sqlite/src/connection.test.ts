@@ -583,3 +583,117 @@ test('preserves both failures and stops using a handle after rollback cannot con
 		database.close();
 	}
 });
+
+test('keeps a compiled lock out of read-only scopes and releases the standalone writer', async () => {
+	const database = openSqliteDatabase();
+	const warning = vi.spyOn(console, 'warn');
+	try {
+		createTable(database);
+		database.exec("INSERT INTO employees VALUES (1, 'Ready')");
+		const adapter = createSqliteAdapter(database);
+		const orm = createOrm({ schema: employees, adapter });
+		const read = orm
+			.select('employees')
+			.orderBy('id')
+			.limit(1)
+			.forUpdate()
+			.noWait();
+		const compiled = adapter.compile(read.plan(), { model: employees.model });
+		expect(compiled.sql).toBe(
+			'SELECT "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST LIMIT 1',
+		);
+		expect(compiled.parameters).toStrictEqual([]);
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(
+			adapter.transaction(
+				(tx) => tx.transaction((child) => child.execute(compiled)),
+				{ readOnly: true },
+			),
+		).rejects.toThrow('Use a writable SQLite transaction for forUpdate()');
+		expect(prepare).not.toHaveBeenCalledWith(compiled.sql);
+
+		database.exec('PRAGMA query_only = ON');
+		await expect(read.all()).rejects.toThrow(
+			'Use a writable SQLite connection for forUpdate()',
+		);
+		expect(prepare).not.toHaveBeenCalledWith(compiled.sql);
+		database.exec('PRAGMA query_only = OFF');
+
+		const exec = vi.spyOn(database, 'exec');
+		expect(await read.all()).toStrictEqual([{ id: 1, name: 'Ready' }]);
+		expect(exec.mock.calls.map(([sql]) => sql)).toContain('BEGIN IMMEDIATE');
+		expect(exec.mock.calls.at(-1)).toStrictEqual(['COMMIT']);
+		expect(database.isTransaction).toBe(false);
+		expect(await read.all()).toStrictEqual([{ id: 1, name: 'Ready' }]);
+		expect(
+			prepare.mock.calls.filter(
+				([sql]) => sql === 'DELETE FROM "main"."employees" WHERE 0',
+			),
+		).toStrictEqual([['DELETE FROM "main"."employees" WHERE 0']]);
+		expect(warning).not.toHaveBeenCalled();
+		await expect(
+			orm.select('employees').distinct().forUpdate().all(),
+		).rejects.toThrow('Use forUpdate() without DISTINCT or DISTINCT ON');
+		database.exec(
+			"DROP TABLE employees; CREATE VIEW employees AS SELECT 1 id, 'Ready' name",
+		);
+		prepare.mockClear();
+		await expect(read.all()).rejects.toThrow(
+			'SQLite cannot lock table "employees" with forUpdate().',
+		);
+		expect(prepare).not.toHaveBeenCalledWith(compiled.sql);
+	} finally {
+		warning.mockRestore();
+		database.close();
+	}
+});
+
+test('refuses locking reads on a read-only WAL handle before preparing the SELECT', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-lock-'));
+	const path = join(directory, 'employees.sqlite');
+	const writer = openSqliteDatabase(path);
+	let database: DatabaseSync | undefined;
+	try {
+		writer.exec('PRAGMA journal_mode = WAL');
+		createTable(writer);
+		writer.exec("INSERT INTO employees VALUES (1, 'Ready')");
+		database = new DatabaseSync(path, { readOnly: true });
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const unlocked = orm.select('employees').orderBy('id');
+		const read = unlocked.forUpdate();
+		const { sql } = read.dump();
+		expect(sql).toBe(
+			'SELECT "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(await unlocked.all()).toStrictEqual([{ id: 1, name: 'Ready' }]);
+
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(read.all()).rejects.toThrow(
+			'Use a writable SQLite connection for forUpdate()',
+		);
+		await expect(
+			orm.transaction((tx) =>
+				tx.select('employees').orderBy('id').forUpdate().all(),
+			),
+		).rejects.toThrow('Use a writable SQLite connection for forUpdate()');
+		expect(prepare).not.toHaveBeenCalledWith(sql);
+		expect(
+			prepare.mock.calls.filter(([statement]) =>
+				statement.startsWith('DELETE'),
+			),
+		).toStrictEqual([['DELETE FROM "main"."employees" WHERE 0']]);
+		expect(database.isTransaction).toBe(false);
+		writer.exec("INSERT INTO employees VALUES (2, 'Claimable')");
+		expect(await unlocked.all()).toStrictEqual([
+			{ id: 1, name: 'Ready' },
+			{ id: 2, name: 'Claimable' },
+		]);
+	} finally {
+		database?.close();
+		writer.close();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});

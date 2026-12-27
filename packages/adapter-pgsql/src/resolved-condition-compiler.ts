@@ -748,10 +748,10 @@ function parameter(
 		return nullConstNode();
 	const index = ++state.paramIndex;
 	recordTemplateParameter(p.value, state.parameters.length);
-	if (ctx.encodeComparison && left?.kind === 'column') {
+	if (ctx.compilerDialect?.encodeComparison && left?.kind === 'column') {
 		const { col } = operandDeclaration(left, ctx, state);
 		if (!col) throw new Error('A typed comparison requires a declared column.');
-		state.parameters.push(ctx.encodeComparison(col, p.value));
+		state.parameters.push(ctx.compilerDialect.encodeComparison(col, p.value));
 		return createParamRef(index);
 	}
 	state.parameters.push(p.value);
@@ -768,7 +768,7 @@ function rhs(
 		return parameter(value, ctx, state, left);
 	if (
 		value.kind === 'parameter' &&
-		ctx.encodeComparison &&
+		ctx.compilerDialect?.encodeComparison &&
 		left?.kind === 'column'
 	)
 		return parameter({ value: value.value, bound: true }, ctx, state, left);
@@ -799,8 +799,17 @@ function comparison(
 		);
 		if (nullResult) return nullResult;
 	}
-	if (operator === 'like' || operator === 'ilike')
+	if (operator === 'like' || operator === 'ilike') {
+		if (ctx.compilerDialect?.compileLike && right.kind === 'parameter') {
+			return ctx.compilerDialect.compileLike(
+				left,
+				right.value,
+				{ caseInsensitive: operator === 'ilike' },
+				(value) => parameter({ value, bound: true }, ctx, state),
+			);
+		}
 		return compileLike(left, rhs(right, ctx, state), operator === 'ilike');
+	}
 	const rightNode = rhs(right, ctx, state, operand);
 	const result = compileComparison(
 		op(operator),
@@ -1245,6 +1254,24 @@ function compileResolvedConditionUnchecked(
 					...(c.distinct && { distinct: true }),
 					...(c.filter && { filter: visit(c.filter) }),
 				});
+	const dialectMembership = (
+		operand: ResolvedLeftOperand,
+		values: readonly unknown[],
+		negated: boolean,
+	): Node => {
+		if (values.length === 0) return booleanConstNode(negated);
+		if (operand.kind !== 'column')
+			throw new Error('Membership requires a declared column.');
+		const { col: declaration } = operandDeclaration(operand, ctx, state);
+		if (!declaration) throw new Error('Membership requires a declared column.');
+		return ctx.compilerDialect!.compileMembership!(
+			left(operand),
+			declaration,
+			values,
+			negated,
+			(value) => parameter({ value, bound: true }, ctx, state),
+		);
+	};
 	switch (tree.kind) {
 		case 'and':
 		case 'or': {
@@ -1320,6 +1347,17 @@ function compileResolvedConditionUnchecked(
 				);
 				if (n) return n;
 			}
+			if (ctx.compilerDialect?.compileLike) {
+				return ctx.compilerDialect.compileLike(
+					left,
+					tree.pattern.value,
+					{
+						caseInsensitive: tree.caseInsensitive,
+						...(tree.escape && { escape: tree.escape.value }),
+					},
+					(value) => parameter({ value, bound: true }, ctx, state),
+				);
+			}
 			return compileLike(
 				left,
 				parameter(tree.pattern, ctx, state, undefined, true),
@@ -1330,6 +1368,11 @@ function compileResolvedConditionUnchecked(
 		case 'any': {
 			if (tree.values.cast !== 'any-array')
 				throw new Error('Resolved ANY requires any-array cast authority');
+			if (
+				ctx.compilerDialect?.compileMembership &&
+				Array.isArray(tree.values.value)
+			)
+				return dialectMembership(tree.left, tree.values.value, false);
 			assertDialectCapability(
 				ctx.dialectCapabilities,
 				'supportsArrayType',
@@ -1393,6 +1436,8 @@ function compileResolvedConditionUnchecked(
 				throw new Error(
 					`[in handler] Received a non-array value for operator '${tree.negated ? 'notIn' : 'in'}' on column '${tree.left.kind === 'aggregate' ? tree.left.function : tree.left.column}'. This is a compiler bug: expected a scalar array but received ${values == null ? String(values) : typeof values}. File a bug report.`,
 				);
+			if (ctx.compilerDialect?.compileMembership)
+				return dialectMembership(tree.left, values, tree.negated);
 			const type = comparisonType(tree.left, ctx, state);
 			return compileInValues(
 				left(tree.left),

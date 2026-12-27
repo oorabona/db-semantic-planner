@@ -1,4 +1,5 @@
-import { createOrm, eq, schema } from '@dbsp/core';
+import { DatabaseSync } from 'node:sqlite';
+import { createOrm, eq, inArray, like, not, schema } from '@dbsp/core';
 import { expect, test, vi } from 'vitest';
 import { createSqliteAdapter, openSqliteDatabase } from './index.js';
 
@@ -28,7 +29,7 @@ test('refuses a borrowed handle with foreign keys disabled and a later UTF-16 se
 	}
 });
 
-test('refuses an identifier the shared compiler would truncate', async () => {
+test('preserves a SQLite name past the PostgreSQL identifier length', async () => {
 	const database = openSqliteDatabase();
 	try {
 		const short = 'x'.repeat(63);
@@ -43,9 +44,32 @@ test('refuses an identifier the shared compiler would truncate', async () => {
 			schema: schema({ [long]: { id: 'integer' } }),
 			adapter: createSqliteAdapter(database),
 		});
+		const query = orm.select(long);
+		expect(query.dump().sql).toBe(`SELECT "${long}".* FROM "main"."${long}"`);
+		expect(await query.all()).toStrictEqual([{ id: 64 }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses folded table and column collisions before compiling a partial projection', () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const tables = createOrm({
+			schema: schema({ Staff: { id: 'integer' }, staff: { id: 'integer' } }),
+			adapter,
+		});
+		const columns = createOrm({
+			schema: schema({ staff: { Rank: 'integer', rank: 'integer' } }),
+			adapter,
+		});
 		const prepare = vi.spyOn(database, 'prepare');
-		await expect(orm.select(long).all()).rejects.toThrow(
-			'The shared compiler cannot preserve SQLite table',
+		expect(() => tables.select('Staff').columns(['id']).dump()).toThrow(
+			'SQLite names "Staff" and "staff" collide in main.',
+		);
+		expect(() => columns.select('staff').columns(['Rank']).dump()).toThrow(
+			'SQLite names "Rank" and "rank" collide in staff.',
 		);
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {
@@ -95,29 +119,113 @@ test('refuses ambiguous sort origins and DISTINCT ordering outside its projectio
 	}
 });
 
-test('records the native SQLite error for an identifier that needs dialect quoting', async () => {
+test('quotes a SQLite keyword identifier for reading and writing', async () => {
 	const database = openSqliteDatabase();
 	try {
-		database.exec(
-			'CREATE TABLE employees ("autoincrement" INTEGER); INSERT INTO employees VALUES (1)',
-		);
+		database.exec('CREATE TABLE "autoincrement" ("select" TEXT)');
 		const orm = createOrm({
-			schema: schema({ employees: { autoincrement: 'integer' } }),
+			schema: schema({ autoincrement: { select: 'text' } }),
 			adapter: createSqliteAdapter(database),
 		});
-		const query = orm
-			.select('employees')
-			.columns(['autoincrement'])
-			.where(eq('autoincrement', 1));
-		expect(query.dump().sql).toBe(
-			'SELECT employees.autoincrement FROM main.employees WHERE employees.autoincrement = $1',
+		const value = "cost $1 ' and \\";
+		const insert = orm.insert('autoincrement').values({ select: value });
+		expect(insert.dump().sql).toBe(
+			'INSERT INTO "main"."autoincrement" ("select") VALUES ($1)',
 		);
-		expect(query.dump().params).toStrictEqual([1n]);
-		// #2222 supplies the SQLite identifier renderer.
-		await expect(query.all()).rejects.toMatchObject({
-			errcode: 1,
-			message: expect.stringContaining('syntax error'),
+		expect(insert.dump().params).toStrictEqual([value]);
+		await insert.execute();
+		const query = orm
+			.select('autoincrement')
+			.columns(['select'])
+			.where(eq('select', value));
+		expect(query.dump().sql).toBe(
+			'SELECT "autoincrement"."select" FROM "main"."autoincrement" WHERE "autoincrement"."select" = $1',
+		);
+		expect(query.dump().params).toStrictEqual([value]);
+		expect(await query.all()).toStrictEqual([{ select: value }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('binds a whole membership list on a handle with one SQL variable', async () => {
+	const database = new DatabaseSync(':memory:', {
+		limits: { variableNumber: 1 },
+	});
+	try {
+		database.exec(
+			'CREATE TABLE jobs (id INTEGER); INSERT INTO jobs VALUES (1), (2), (3)',
+		);
+		const orm = createOrm({
+			schema: schema({ jobs: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
 		});
+		const read = () => orm.select('jobs').orderBy('id');
+		const query = read().where(inArray('id', [1, 3]));
+		expect(query.dump().sql).toBe(
+			'SELECT "jobs".* FROM "main"."jobs" WHERE "jobs"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) ORDER BY "jobs"."id" ASC NULLS LAST',
+		);
+		expect(query.dump().params).toStrictEqual(['["1","3"]']);
+		expect(await query.all()).toStrictEqual([{ id: 1 }, { id: 3 }]);
+		const withNulls = Array<number | null | undefined>(4);
+		withNulls[0] = 1;
+		withNulls[2] = undefined;
+		withNulls[3] = null;
+		const excludes = read().where(not(inArray('id', withNulls)));
+		expect(excludes.dump().sql).toBe(
+			'SELECT "jobs".* FROM "main"."jobs" WHERE NOT ("jobs"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1))) ORDER BY "jobs"."id" ASC NULLS LAST',
+		);
+		expect(excludes.dump().params).toStrictEqual(['["1",null,null,null]']);
+		expect(await excludes.all()).toStrictEqual([]);
+		expect(
+			await read()
+				.where(not(inArray('id', [])))
+				.all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('keeps SQLite helpers distinct from declared names and other function signatures', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE "pragma_function_list" (id INTEGER);
+			CREATE TABLE "json_each" (id INTEGER, name TEXT, "false" INTEGER);
+			INSERT INTO "json_each" VALUES (1, 'Éric', 1);
+		`);
+		database.function(
+			'dbsp_unicode_lower',
+			(left, right) => `${left}:${right}`,
+		);
+		const orm = createOrm({
+			schema: schema({
+				json_each: { id: 'integer', name: 'text', false: 'integer' },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('json_each').columns(['id']);
+		const empty = read.where(inArray('id', []));
+		expect(empty.dump().sql).toBe(
+			'SELECT "json_each"."id" FROM "main"."json_each" WHERE 0',
+		);
+		expect(empty.dump().params).toStrictEqual([]);
+		expect(await empty.all()).toStrictEqual([]);
+
+		const members = read.where(inArray('id', [1]));
+		expect(members.dump().sql).toBe(
+			'SELECT "json_each"."id" FROM "main"."json_each" WHERE "json_each"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1))',
+		);
+		expect(members.dump().params).toStrictEqual(['["1"]']);
+		expect(await members.all()).toStrictEqual([{ id: 1 }]);
+		expect(
+			await read.where(like('name', 'é%', { caseInsensitive: true })).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(
+			database.prepare("SELECT dbsp_unicode_lower('A', 'B') AS value").get()
+				?.value,
+		).toBe('A:B');
 	} finally {
 		database.close();
 	}

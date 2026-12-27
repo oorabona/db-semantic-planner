@@ -5,14 +5,10 @@
  * @internal
  */
 
-import type {
-	ColumnIR,
-	DbCasing,
-	DialectCapabilities,
-	ModelIR,
-} from '@dbsp/types';
+import type { DbCasing, DialectCapabilities, ModelIR } from '@dbsp/types';
 import type { FkColumnDerivation } from './assert-field.js';
 import type { BindingNameRegistry, QueryScope } from './binding-registry.js';
+import type { CompilerDialect } from './compiler-dialect.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
 import type { RelationTargetProjectionRegistry } from './relation-target-projection.js';
@@ -23,8 +19,7 @@ import type { RelationTargetProjectionRegistry } from './relation-target-project
  */
 export interface AdapterCompilerDeps {
 	readonly defaultFilters?: import('@dbsp/types').PlanOptions['defaultFilters'];
-	/** Bind a scalar comparison using another adapter's declared storage. */
-	readonly encodeComparison?: (column: ColumnIR, value: unknown) => unknown;
+	readonly compilerDialect?: CompilerDialect;
 	readonly dbCasing?: DbCasing;
 	readonly schemaName: string | undefined;
 	readonly model: ModelIR;

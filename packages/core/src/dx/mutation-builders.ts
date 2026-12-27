@@ -90,6 +90,7 @@ import {
 	observedMutationRow,
 } from './mutation-capture.js';
 import type { WhereFilter } from './object-filter.js';
+import { assertMutationSupport } from './query-capabilities.js';
 import { readCondition } from './read-condition.js';
 import type { RefDefinition } from './schema.js';
 import type { SubqueryExpression } from './subquery-builder.js';
@@ -347,6 +348,7 @@ export function compileMutationIntent(
 	intent: MutationIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
+	assertMutationSupport(adapter, intent);
 	if (
 		(intent.type === 'insert' || intent.type === 'upsert') &&
 		intent.matchInput === true &&

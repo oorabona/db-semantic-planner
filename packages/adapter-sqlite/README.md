@@ -104,7 +104,7 @@ custom types and single-precision floats, with the column and type in the error.
 Build the package, then run this example from within the workspace.
 
 ```ts
-import { createOrm, eq, schema } from '@dbsp/core';
+import { createOrm, like, schema } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const database = openSqliteDatabase();
@@ -116,7 +116,7 @@ try {
   const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
   await orm.transaction(async (tx) => {
     await tx.insert('employees').values({ id: 1, name: 'Ada' }).execute();
-    console.log(await tx.select('employees').where(eq('id', 1)).all());
+    console.log(await tx.select('employees').where(like('name', 'A%')).forUpdate().all());
   });
 } finally {
   database.close();
@@ -134,8 +134,28 @@ Set `lockTimeoutMs` to allow a bounded wait for another writer, or use
 `readOnly: true` for a read-only transaction. Isolation requests use SQLite's
 serializable isolation.
 
-The ORM supports direct root projections, scalar filters and explicit NULL
-ordering, and a single literal row insert. For the same page across engines,
+The ORM supports direct root projections, scalar filters and a single literal
+row insert. For the same page across engines,
 order by a total key such as a primary key. Decimals, JSON and lists support
 projection, assignment and null tests in this version. Use the native
 connection for schema setup before starting ORM work.
+
+SQLite quotes declared names and aliases and uses the model's exact logical
+names. Text compares and sorts with binary collation. For matching text order
+in PostgreSQL, use a binary collation there too. SQLite places NULLs as
+PostgreSQL does by default, last for ascending order and first for descending
+order. Use explicit NULL placement when the query needs a different order.
+Membership filters use SQLite's `json_each` table function. Keep that name
+available in the connection's temporary schema.
+
+Case-sensitive LIKE uses binary matching. Case-insensitive LIKE lowercases both
+sides, with letters following the Unicode version of Node. The lowercase
+operation runs per row, so an ordinary index cannot serve it.
+
+Use forUpdate() in a writable transaction. SQLite uses writer admission for
+skipLocked() and noWait(), so a second connection waits according to
+lockTimeoutMs, which defaults to zero. A standalone forUpdate() read releases
+the writer when its statement finishes. The adapter verifies lock eligibility
+with a zero-row write before the first locking read of a table on a connection.
+Use a writable connection and a table that accepts that check. A queue must
+change a selected job's eligibility before committing the claim.
