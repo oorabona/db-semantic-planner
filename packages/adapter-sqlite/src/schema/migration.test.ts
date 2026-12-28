@@ -171,6 +171,42 @@ describe('SQLite migration', () => {
 	});
 
 	it.each([
+		{ stored: "'1.00'", authored: "((/* price */ '1.00'))" },
+		{ stored: 'NULL', authored: '((NULL))' },
+	])(
+		'keeps an equivalent wrapped decimal key default $stored aligned',
+		async ({ stored, authored }) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const definition = (sql: string) =>
+				schema({
+					prices: {
+						id,
+						amount: {
+							type: 'decimal',
+							dbType: 'numeric(4,2)',
+							nullable: true,
+							unique: true,
+							default: { sql },
+						},
+					},
+				});
+			for (const sql of generateDDL(definition(stored).model))
+				database.exec(sql);
+			database.exec(
+				'CREATE TEMP TRIGGER price_audit AFTER UPDATE ON main.prices BEGIN SELECT 1; END;',
+			);
+			const before = catalogue(database);
+			const result = await migrateSqlite(
+				database,
+				{ schema: definition(authored) },
+				{ mode: 'check' },
+			);
+			expect(result.kind).toBe('no-drift');
+			expect(catalogue(database)).toStrictEqual(before);
+		},
+	);
+
+	it.each([
 		{
 			name: 'unscaled decimal key',
 			declaration: 'decimal_text NOT NULL',

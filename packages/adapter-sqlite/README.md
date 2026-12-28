@@ -156,9 +156,10 @@ plan shows a `rebuild_table` step. Apply creates a replacement, copies the
 rows, and checks their SQLite values and storage classes before releasing the
 original. It preserves compatible indexes, triggers, and views. A named
 `SqliteMigrateRefusalError` identifies a dependency whose behavior cannot
-be verified. For a type conversion that changes stored values, stage those
-values in a separate application migration. If the same table needs an early
-replacement and another replacement to retire a column, use two migrations.
+be verified. For conversions that change stored values, the rebuild handles
+adding a decimal scale as described above. Stage other value conversions in a
+separate application migration. If the same table needs an early replacement
+and another replacement to retire a column, use two migrations.
 
 A step needs an `id`, a `digest`, and a `phase` of `before-generated-ddl`
 or `after-generated-ddl`. The `after-generated-ddl` phase runs before the

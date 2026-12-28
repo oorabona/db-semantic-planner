@@ -27,8 +27,10 @@ import {
 	expressionSql,
 	keySignature,
 	quoteIdentifier,
+	quoteText,
 	renderCheck,
 	sqliteName,
+	textOrNullDefault,
 	trimSqliteWhitespace,
 } from './sql.js';
 import { columnStorage, guardName, readColumnType } from './storage.js';
@@ -306,6 +308,11 @@ function defaultSql(
 	const text = trimSqliteWhitespace(sql);
 	if (sqliteName(text) === 'null') return { sql: 'NULL' };
 	const type = classifySqliteColumn(column);
+	if (type.kind === 'decimal' && type.scale !== undefined) {
+		const literal = textOrNullDefault(text);
+		if (literal !== undefined)
+			return { sql: literal === null ? 'NULL' : quoteText(literal) };
+	}
 	if (type.kind === 'integer' || type.kind === 'boolean') {
 		const integer =
 			/^([+-]?)[\t\n\f\r ]*(\d+)$/.exec(text) ??
