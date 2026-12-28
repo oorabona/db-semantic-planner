@@ -225,6 +225,7 @@ describe('SQLite migration', () => {
 		{
 			before: { type: 'bigint' },
 			after: { type: 'integer' },
+			control: '12',
 			input: '2147483648',
 			stored: '2147483648',
 			error: 'CHECK constraint failed: dbsp_val_type',
@@ -232,6 +233,7 @@ describe('SQLite migration', () => {
 		{
 			before: { type: 'string', dbType: 'varchar(20)' },
 			after: { type: 'string', dbType: 'varchar(3)' },
+			control: "'abc'",
 			input: "'abcdef'",
 			stored: "'abcdef'",
 			error: 'CHECK constraint failed: dbsp_val_type',
@@ -239,6 +241,7 @@ describe('SQLite migration', () => {
 		{
 			before: { type: 'integer', dbType: 'int4[]' },
 			after: { type: 'integer', dbType: 'int2[]' },
+			control: "'[12,null]'",
 			input: "'[32768]'",
 			stored: "'[32768]'",
 			error: 'Invalid SQLite list storage for "items.val".',
@@ -246,26 +249,42 @@ describe('SQLite migration', () => {
 		{
 			before: { type: 'bigint', dbType: 'int8[]' },
 			after: { type: 'integer', dbType: 'int4[]' },
+			control: `'["12",null]'`,
 			input: `'["2147483648"]'`,
 			stored: `'["2147483648"]'`,
 			error: 'Invalid SQLite list storage for "items.val".',
 		},
 	] as const)(
 		'rolls back narrowing $before to $after if a copied value does not fit',
-		async ({ before, after, input, stored, error }) => {
+		async ({ before, after, control, input, stored, error }) => {
 			const database = fixture({ onTestFinished }, { empty: true });
 			const previous = schema({ items: { id, val: before } });
 			for (const sql of generateDDL(previous.model)) database.exec(sql);
-			database.exec(`INSERT INTO items VALUES (1, ${input})`);
+			database.exec(`INSERT INTO items VALUES (1, ${control}), (2, ${input})`);
 			const original = catalogue(database);
 			const wanted = schema({ items: { id, val: after } });
+			const preview = await migrateSqlite(
+				database,
+				{ schema: wanted },
+				{ mode: 'check' },
+			);
+			expect(preview).toMatchObject({
+				kind: 'would-apply',
+				steps: [{ kind: 'rebuild_table', table: 'items' }],
+			});
+			expect(catalogue(database)).toStrictEqual(original);
 			await expect(migrateSqlite(database, { schema: wanted })).rejects.toThrow(
 				error,
 			);
 			expect(catalogue(database)).toStrictEqual(original);
 			expect(
-				database.prepare('SELECT id, quote(val) AS val FROM items').all(),
-			).toEqual([{ id: 1, val: stored }]);
+				database
+					.prepare('SELECT id, quote(val) AS val FROM items ORDER BY id')
+					.all(),
+			).toEqual([
+				{ id: 1, val: control },
+				{ id: 2, val: stored },
+			]);
 		},
 	);
 
@@ -414,6 +433,53 @@ describe('SQLite migration', () => {
 			{ id: 1, ratio: 0.5 },
 		]);
 	});
+
+	it.each(['authored', 'observed'] as const)(
+		'keeps an exact signed float key with a comment after the sign when %s',
+		async (source) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const sql = '- /* sign */ 0.5';
+			const schemaAt = (value: number | { sql: string }) =>
+				schema({
+					items: {
+						id,
+						ratio: {
+							type: 'number',
+							dbType: 'double precision',
+							unique: true,
+							nullable: true,
+							default: value,
+						},
+					},
+				});
+			if (source === 'authored') {
+				for (const statement of generateDDL(schemaAt({ sql }).model))
+					database.exec(statement);
+			} else {
+				database.exec(`CREATE TABLE items (
+					id INT NOT NULL PRIMARY KEY,
+					ratio REAL UNIQUE DEFAULT (${sql}),
+					CONSTRAINT dbsp_id_type CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
+					CONSTRAINT dbsp_ratio_type CHECK ("ratio" IS NULL OR (typeof("ratio") = 'real' AND abs("ratio") <= 1.7976931348623157e308))
+				)`);
+			}
+			const desired = schemaAt(-0.5);
+			const diff = compareSchemata(desired.model, introspect(database));
+			expect(diff.refusals).toStrictEqual([]);
+			expect(diff.changes).toStrictEqual([]);
+			const orm = createOrm({
+				schema: desired,
+				adapter: createSqliteAdapter(database),
+			});
+			await orm.insert('items').values({ id: 1 }).execute();
+			await expect(
+				orm.insert('items').values({ id: 2, ratio: -0.5 }).execute(),
+			).rejects.toThrow('UNIQUE constraint failed: items.ratio');
+			expect(await orm.select('items').all()).toStrictEqual([
+				{ id: 1, ratio: -0.5 },
+			]);
+		},
+	);
 
 	it('preserves a line comment after an equivalent UUID default during rebuild', async (test) => {
 		const database = fixture(test, { empty: true });

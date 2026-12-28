@@ -1850,10 +1850,21 @@ test('requires a complete and safely encoded conflict target before preparing SQ
 					},
 				},
 				pending: { id, badge: 'integer' },
+				documents: {
+					id,
+					tags: { type: 'string', dbType: 'text[]', unique: true },
+					owner: 'integer',
+					note: 'text',
+				},
 			},
 			{
 				pending: {
 					indexes: [{ columns: ['badge'], unique: true, where: 'id > 0' }],
+				},
+				documents: {
+					uniqueConstraints: [
+						{ name: 'documents_owner_note', columns: ['owner', 'note'] },
+					],
 				},
 			},
 		);
@@ -1863,6 +1874,8 @@ test('requires a complete and safely encoded conflict target before preparing SQ
 			CREATE TABLE pending(id INT PRIMARY KEY, badge INT);
 			CREATE UNIQUE INDEX pending_badge ON pending(badge) WHERE id > 0;
 			INSERT INTO pending VALUES (1, 5);
+			CREATE TABLE documents(id INT PRIMARY KEY, tags TEXT UNIQUE, owner INT, note TEXT, UNIQUE(owner, note));
+			INSERT INTO documents VALUES (1, '["a",null]', 1, 'Original');
 		`);
 		const orm = createOrm({
 			schema: definition,
@@ -1891,6 +1904,29 @@ test('requires a complete and safely encoded conflict target before preparing SQ
 			).rejects.toThrow(
 				'Invalid upsert: Use onConflict() with the columns of one declared primary key or complete unique key.',
 			);
+			await expect(
+				orm
+					.upsert('documents')
+					.values({ id: 2, tags: ['b'], owner: 1, note: 'Second' })
+					.onConflict(['owner'])
+					.doNothing()
+					.execute(),
+			).rejects.toThrow(
+				'Use onConflict() with the columns of one declared primary key or complete unique key.',
+			);
+			await expect(
+				orm
+					.upsert('documents')
+					.values([
+						{ id: 1, tags: ['a', null], owner: 1, note: 'Updated' },
+						{ id: 2, tags: ['b'], owner: 1, note: 'Second' },
+					])
+					.onConflict(['tags'])
+					.doUpdate({ note: 'Updated' })
+					.execute(),
+			).rejects.toThrow(
+				'Multiple DO UPDATE rows require integer, text or UUID conflict keys.',
+			);
 			expect(prepare).not.toHaveBeenCalled();
 		} finally {
 			prepare.mockRestore();
@@ -1900,6 +1936,9 @@ test('requires a complete and safely encoded conflict target before preparing SQ
 		]);
 		expect(await orm.select('pending').all()).toStrictEqual([
 			{ id: 1, badge: 5 },
+		]);
+		expect(await orm.select('documents').orderBy('id').all()).toStrictEqual([
+			{ id: 1, tags: ['a', null], owner: 1, note: 'Original' },
 		]);
 	} finally {
 		database.close();

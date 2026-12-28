@@ -47,9 +47,11 @@ declarations, raw default text and generated storage CHECKs remain in
 `sqlite` alongside the ordinary model. A table with an unread column is
 present in those facts even when it is absent from the model's `tables`.
 
-Primary keys, unique constraints, unique indexes and foreign keys use the
-same value encoding as a bound assignment. Use the typed default, or a SQL
-literal that already has the stored representation. A UUID literal uses
+For primary keys, unique constraints, unique indexes and foreign keys, DBSP
+encodes bound assignments and verifies that defaults use the same encoding.
+When writing through native SQLite or retaining historical rows, preserve
+that encoding in the stored values. Use the typed default, or a SQL literal
+that already has the stored representation. A UUID literal uses
 lowercase text, and an integer uses plain decimal digits with an optional sign.
 Declare a scale for a decimal key and match it in SQL literals,
 such as `'1.00'` for `numeric(12,2)`. Use a scalar column as the key when

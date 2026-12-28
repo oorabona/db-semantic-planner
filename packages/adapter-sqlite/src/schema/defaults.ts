@@ -15,6 +15,7 @@ import {
 	keyDefaultLiteral,
 	portableDefault,
 	quoteText,
+	signedDefaultExpression,
 } from './sql.js';
 
 const UTC_NOW = "strftime('%Y-%m-%dT%H:%M:%f000Z','now')";
@@ -112,7 +113,7 @@ export function canonicalKeyDefault(
 		case 'float':
 			if (typeof literal === 'bigint' && Number.isSafeInteger(Number(literal)))
 				return String(literal);
-			return shortExactRealLiteral(expression);
+			return shortExactRealLiteral(signedDefaultExpression(sql));
 		case 'bytes':
 			if (literal instanceof Uint8Array)
 				return `X'${Buffer.from(literal).toString('hex')}'`;
