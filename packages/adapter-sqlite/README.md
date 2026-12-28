@@ -335,7 +335,7 @@ Use a declared relation to join its target and alias any related columns you
 want in the flat result. A left join keeps root rows with no matching target.
 
 ```js
-import { createOrm, exprRef, ref, schema } from '@dbsp/core';
+import { createOrm, eq, existsSubquery, exprRef, outerRef, ref, schema, subquery } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const database = openSqliteDatabase();
@@ -360,6 +360,12 @@ try {
     .orderBy('id')
     .all();
   console.log(rows); // [{ id: 1, departmentName: 'Sales' }, { id: 2, departmentName: null }]
+
+  const staffed = await orm.select('departments')
+    .where(existsSubquery(subquery('employees').where(eq('departmentId', outerRef('id')))))
+    .columns(['id', 'name'])
+    .all();
+  console.log(staffed); // [{ id: 1, name: 'Sales' }]
 } finally {
   database.close();
 }
@@ -375,6 +381,14 @@ SQLite sorts projected aliases by their qualified sources. With
 Use `.as('total', { js: 'number' })` to request a number for a named bigint or
 decimal output. The adapter refuses values that conversion would change. To
 sort exact decimals, select the values and sort them in your application.
+
+Use `existsSubquery()` for presence and `inSubquery()` for membership in `WHERE`.
+You can nest up to three predicate bodies. Select one declared column for
+membership and keep ordering and pagination out of its body. A NULL in the
+body can make negated membership unknown for a row with no match. Build issued
+bodies from the same ORM. SQLite takes the first row when a scalar subquery's
+body returns several. The adapter refuses nonaggregate scalar subqueries. Run
+a separate read when you need that scalar.
 
 ## Unsupported SQL constructs
 

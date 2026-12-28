@@ -10,9 +10,11 @@ import {
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
 	exprRef,
 	gt,
 	inArray,
+	inSubquery,
 	isDistinctFrom,
 	isNull,
 	like,
@@ -21,10 +23,12 @@ import {
 	not,
 	op,
 	or,
+	outerRef,
 	param,
 	ref,
 	relationColumn,
 	schema,
+	subquery,
 } from '@dbsp/core';
 import type { Adapter } from '@dbsp/types';
 import { afterAll, expect, it, onTestFinished, vi } from 'vitest';
@@ -758,6 +762,144 @@ it('matches declared flat joins and direct relation filters on both databases', 
 	for (const query of [pgExists, liteExists]) {
 		expect(await query.all()).toEqual([{ id: 1 }]);
 	}
+});
+
+it('matches nested membership and correlated presence on both databases', async () => {
+	const definition = schema(
+		{
+			departments: { id: { type: 'integer', primaryKey: true } },
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				departmentId: ref('departments', {
+					inverse: 'employees',
+					nullable: true,
+				}),
+			},
+			tasks: {
+				id: { type: 'integer', primaryKey: true },
+				employeeId: { type: 'integer', nullable: true },
+				score: 'integer',
+			},
+			labels: { id: { type: 'integer', primaryKey: true }, active: 'boolean' },
+		},
+		undefined,
+		{ defaultFilters: { employees: gt('id', 1) } },
+	);
+	const lite = openSqliteDatabase();
+	onTestFinished(() => lite.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const setup = `
+		CREATE TEMP TABLE departments(id INTEGER PRIMARY KEY);
+		CREATE TEMP TABLE employees(id INTEGER PRIMARY KEY, "departmentId" INTEGER REFERENCES departments);
+		CREATE TEMP TABLE tasks(id INTEGER PRIMARY KEY, "employeeId" INTEGER, score INTEGER);
+		CREATE TEMP TABLE labels(id INTEGER PRIMARY KEY, active BOOLEAN);
+		INSERT INTO departments VALUES (1), (2), (3);
+		INSERT INTO employees VALUES (1, 1), (2, 2), (3, 3), (4, NULL);
+		INSERT INTO tasks VALUES (1, 1, 1), (2, 2, 2), (3, NULL, 1), (4, 4, 1);
+		INSERT INTO labels VALUES (1, TRUE), (2, FALSE);`;
+	await client.query(setup);
+	lite.exec(setup.replaceAll('TEMP ', ''));
+	lite.exec(`CREATE TEMP TABLE employees(id INTEGER PRIMARY KEY, "departmentId" INTEGER);
+		INSERT INTO temp.employees VALUES(55, 1);`);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(lite),
+	});
+	const root = (orm: typeof sqlite) =>
+		orm.select('departments').columns(['id']).orderBy('id');
+	const labels = subquery('labels').select('id').where(eq('active', true));
+	const tasks = subquery('tasks')
+		.select('employeeId')
+		.where(inSubquery('score', labels));
+	const departments = subquery('employees')
+		.select('departmentId')
+		.where(inSubquery('id', tasks));
+	const membership = inSubquery('id', departments);
+	const correlation = eq('departmentId', outerRef('id'));
+	const compare = async (
+		build: (orm: typeof sqlite) => ReturnType<typeof root>,
+		pgExpected: [string, readonly unknown[]],
+		liteExpected: [string, readonly unknown[]],
+		rows: { id: number }[],
+	) => {
+		for (const [orm, expected] of [
+			[postgres, pgExpected],
+			[sqlite, liteExpected],
+		] as const) {
+			const query = build(orm);
+			const { sql, params } = query.dump();
+			expect(await query.all()).toEqual(rows);
+			expect([sql, params]).toEqual(expected);
+		}
+	};
+	await compare(
+		(orm) =>
+			root(orm.withoutDefaultFilters()).where(and(gt('id', 0), membership)),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id > $1 AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_exists_0 WHERE departments.id = employees_exists_0."departmentId" AND employees_exists_0.id = ANY (SELECT tasks_subq_1."employeeId" FROM pg_temp.tasks AS tasks_subq_1 WHERE tasks_subq_1.score = ANY (SELECT labels_subq_2.id FROM pg_temp.labels AS labels_subq_2 WHERE labels_subq_2.active = $2))) ORDER BY departments.id ASC',
+			[0, true],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_exists_0" WHERE "departments"."id" = "employees_exists_0"."departmentId" AND "employees_exists_0"."id" IN (SELECT "tasks_subq_1"."employeeId" FROM "main"."tasks" AS "tasks_subq_1" WHERE "tasks_subq_1"."score" IN (SELECT "labels_subq_2"."id" FROM "main"."labels" AS "labels_subq_2" WHERE "labels_subq_2"."active" = $2))) ORDER BY "departments"."id" ASC NULLS LAST',
+			[0n, 1n],
+		],
+		[{ id: 1 }],
+	);
+	await compare(
+		(orm) =>
+			root(orm.withoutDefaultFilters()).where(
+				and(gt('id', 0), not(membership)),
+			),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id > $1 AND NOT (departments.id = ANY (SELECT employees_subq_0."departmentId" FROM pg_temp.employees AS employees_subq_0 WHERE employees_subq_0.id = ANY (SELECT tasks_subq_1."employeeId" FROM pg_temp.tasks AS tasks_subq_1 WHERE tasks_subq_1.score = ANY (SELECT labels_subq_2.id FROM pg_temp.labels AS labels_subq_2 WHERE labels_subq_2.active = $2)))) ORDER BY departments.id ASC',
+			[0, true],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND NOT ("departments"."id" IN (SELECT "employees_subq_0"."departmentId" FROM "main"."employees" AS "employees_subq_0" WHERE "employees_subq_0"."id" IN (SELECT "tasks_subq_1"."employeeId" FROM "main"."tasks" AS "tasks_subq_1" WHERE "tasks_subq_1"."score" IN (SELECT "labels_subq_2"."id" FROM "main"."labels" AS "labels_subq_2" WHERE "labels_subq_2"."active" = $2)))) ORDER BY "departments"."id" ASC NULLS LAST',
+			[0n, 1n],
+		],
+		[],
+	);
+	await compare(
+		(orm) =>
+			root(orm).where(
+				not(existsSubquery(subquery('employees').where(correlation))),
+			),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE NOT (EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = departments.id AND employees_sq.id > $1)) ORDER BY departments.id ASC',
+			[1],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE NOT (EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "departments"."id" AND "employees_sq"."id" > $1)) ORDER BY "departments"."id" ASC NULLS LAST',
+			[1n],
+		],
+		[{ id: 1 }],
+	);
+	await compare(
+		(orm) =>
+			root(orm).where(
+				existsSubquery(
+					orm.withoutDefaultFilters().select('employees').where(correlation),
+				),
+			),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = departments.id) ORDER BY departments.id ASC',
+			[],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "departments"."id") ORDER BY "departments"."id" ASC NULLS LAST',
+			[],
+		],
+		[{ id: 1 }, { id: 2 }, { id: 3 }],
+	);
 });
 
 it('matches accents, code points and escaped LIKE patterns on both databases', async () => {
