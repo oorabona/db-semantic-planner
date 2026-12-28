@@ -1742,6 +1742,7 @@ it('matches aggregates over joined columns on both databases', async () => {
 				sum('department.units').as('total'),
 				avg('department.units').as('mean'),
 				count('department.units').as('n'),
+				cast(count(), 'int').as('rowCount'),
 			])
 			.orderBy('team');
 	const filtered = (orm: typeof sqlite) =>
@@ -1755,11 +1756,11 @@ it('matches aggregates over joined columns on both databases', async () => {
 	const pgGroup = grouped(postgres);
 	const sqliteGroup = grouped(sqlite);
 	expect([pgGroup.dump().sql, pgGroup.dump().params]).toStrictEqual([
-		'SELECT department.label AS team, sum(department.units) AS total, avg(department.units) AS mean, count(department.units) AS n FROM pg_temp.employees LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id GROUP BY department.label ORDER BY team ASC',
+		'SELECT department.label AS team, sum(department.units) AS total, avg(department.units) AS mean, count(department.units) AS n, CAST(count(*) AS int) AS "rowCount" FROM pg_temp.employees LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id GROUP BY department.label ORDER BY team ASC',
 		[],
 	]);
 	expect([sqliteGroup.dump().sql, sqliteGroup.dump().params]).toStrictEqual([
-		'SELECT "department"."label" AS "team", "dbsp_integer_sum"("department"."units") AS "total", "dbsp_integer_avg"("department"."units") AS "mean", "count"("department"."units") AS "n" FROM "main"."employees" LEFT JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" GROUP BY "department"."label" ORDER BY "department"."label" ASC NULLS LAST',
+		'SELECT "department"."label" AS "team", "dbsp_integer_sum"("department"."units") AS "total", "dbsp_integer_avg"("department"."units") AS "mean", "count"("department"."units") AS "n", CAST("count"(*) AS int) AS "rowCount" FROM "main"."employees" LEFT JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" GROUP BY "department"."label" ORDER BY "department"."label" ASC NULLS LAST',
 		[],
 	]);
 	for (const query of [pgGroup, sqliteGroup]) {
@@ -1769,9 +1770,16 @@ it('matches aggregates over joined columns on both databases', async () => {
 				total: '18446744073709551614',
 				mean: '9223372036854775807',
 				n: 2n,
+				rowCount: 2,
 			},
-			{ team: 'Sales', total: '2', mean: '2.0000000000000000', n: 1n },
-			{ team: null, total: null, mean: null, n: 0n },
+			{
+				team: 'Sales',
+				total: '2',
+				mean: '2.0000000000000000',
+				n: 1n,
+				rowCount: 1,
+			},
+			{ team: null, total: null, mean: null, n: 0n, rowCount: 1 },
 		]);
 	}
 	const pgFilter = filtered(postgres);
@@ -1915,6 +1923,16 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				.orderBy('id')
 				.orderBy('employee')
 				.limit(1),
+			caseSubquerySort: read
+				.columns(['id'])
+				.where(
+					inSubquery(
+						'id',
+						subquery('employees').select('id').where(gt('units', 0)),
+					),
+				)
+				.orderBy(priority)
+				.orderBy('id'),
 			span: read
 				.columns(['id', span.as('span')])
 				.where(span.gte(2))
@@ -1988,6 +2006,17 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				['A'],
 			],
 			rows: [{ employee: 3, id: 0 }],
+		},
+		caseSubquerySort: {
+			pg: [
+				'SELECT employees.id FROM pg_temp.employees WHERE employees.id = ANY (SELECT employees_subq_0.id FROM pg_temp.employees AS employees_subq_0 WHERE employees_subq_0.units > $1) ORDER BY CASE WHEN employees.team = $2 THEN 1 ELSE 0 END ASC, employees.id ASC',
+				[0, 'A'],
+			],
+			sqlite: [
+				'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" IN (SELECT "employees_subq_0"."id" FROM "main"."employees" AS "employees_subq_0" WHERE "employees_subq_0"."units" > $1) ORDER BY CASE WHEN "employees"."team" = $2 THEN 1 ELSE 0 END ASC NULLS LAST, "employees"."id" ASC NULLS LAST',
+				[0n, 'A'],
+			],
+			rows: [{ id: 4 }, { id: 1 }],
 		},
 		span: {
 			pg: [

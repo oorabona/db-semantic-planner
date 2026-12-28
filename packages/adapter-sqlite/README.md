@@ -434,6 +434,44 @@ try {
 }
 ```
 
+## Compute labels and integer values
+
+Use `caseWhen()` in a projection, filter or sort. Its results can be int32
+or text, with NULL allowed in either family. CASE uses the first matching
+WHEN. For a DISTINCT read with a computed sort, sort the selected rows
+in your application before applying pagination.
+
+Use `op('+', ...)` and `op('-', ...)` with int32 operands, and
+`fn('mod', value, divisor)` with a nonzero int32 literal divisor.
+`cast(count(), 'int')` returns a JavaScript number for each explicit or
+implicit group. SQLite can carry an arithmetic intermediate past the point
+where PostgreSQL raises an int32 overflow error, and the adapter checks
+declared int32 outputs when decoding.
+
+```js
+import { caseWhen, createOrm, eq, exprRef, literal, op, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec("CREATE TABLE employees (id INTEGER, team TEXT, starting INTEGER, ending INTEGER); INSERT INTO employees VALUES (1, 'sales', 2, 5), (2, 'support', 3, 3)");
+  const definition = schema({
+    employees: { id: 'integer', team: 'text', starting: 'integer', ending: 'integer' },
+  });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const span = op('+', op('-', exprRef('ending'), exprRef('starting')), 1);
+  const label = caseWhen(eq('team', 'sales'), literal('client')).else(literal('internal'));
+  const rows = await orm.select('employees')
+    .columns(['id', label.as('label'), span.as('span')])
+    .where(span.gt(1))
+    .orderBy('span', 'desc')
+    .all();
+  console.log(JSON.stringify(rows)); // [{"id":1,"label":"client","span":4}]
+} finally {
+  database.close();
+}
+```
+
 ## Unsupported SQL constructs
 
 Use the default `main` schema. The SQLite adapter refuses `withSchema()`
