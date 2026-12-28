@@ -344,6 +344,47 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 			expect(await query.all()).toStrictEqual(rows);
 		}
 	}
+	const decimalTotal = wSum('amount')
+		.partitionBy('team')
+		.orderBy('id')
+		.as('total');
+	const postgresDecimal = pg
+		.select('employees')
+		.columns(['id', decimalTotal])
+		.orderBy('id');
+	const { sql, params } = postgresDecimal.dump();
+	expect([sql, params]).toStrictEqual([
+		'SELECT employees.id, sum(employees.amount) OVER (PARTITION BY employees.team ORDER BY employees.id ASC) AS total FROM pg_temp.employees ORDER BY employees.id ASC',
+		[],
+	]);
+	await expect(postgresDecimal.all()).resolves.toStrictEqual([
+		{ id: 1, total: '9.00' },
+		{ id: 2, total: '19.00' },
+		{ id: 3, total: '19.00' },
+		{ id: 4, total: '100000000000019.01' },
+		{ id: 5, total: null },
+	]);
+	const nativeDecimal = database
+		.prepare(
+			'SELECT id, sum(amount) OVER (PARTITION BY team ORDER BY id) AS total FROM employees ORDER BY id',
+		)
+		.all();
+	expect(nativeDecimal).toEqual([
+		{ id: 1, total: 9 },
+		{ id: 2, total: 19 },
+		{ id: 3, total: 19 },
+		{ id: 4, total: 100000000000019.02 },
+		{ id: 5, total: null },
+	]);
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		sqlite
+			.select('employees')
+			.columns(['id', decimalTotal])
+			.orderBy('id')
+			.all(),
+	).rejects.toThrow('Use an integer column for SUM or AVG.');
+	expect(prepare).not.toHaveBeenCalled();
 });
 
 it('matches typed scalar functions, date extrema, and computed predicate subqueries', async () => {

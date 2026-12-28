@@ -1209,7 +1209,8 @@ function lowerReadOrdering(
 		const output = outputs[aliasIndex];
 		if (output?.kind === 'value' && output.computed === 'window') {
 			checkComparison(output.column, true);
-			return node;
+			// A wildcard can expose a physical column that shadows the alias.
+			return hasStar ? { SortBy: { ...sort, node: sourceNode } } : node;
 		}
 		const scalar =
 			output?.kind === 'value' && output.computed === 'expression'

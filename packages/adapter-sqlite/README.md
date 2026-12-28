@@ -480,7 +480,9 @@ try {
 
 Project `rowNumber()`, `rank()`, `denseRank()`, `lag()`, `lead()` and the window
 aggregates with `.as('name')`. Window arguments, partitions and sort keys name
-declared columns. Use `.orderBy()` with row numbers and neighbours, with a tie
+declared columns. Partition keys may use canonical fixed-scale decimals.
+Choose a different partition key for JSON documents, lists and decimals without
+a declared scale. Use `.orderBy()` with row numbers and neighbours, with a tie
 breaker when individual positions matter. Rank and dense rank keep tied rows
 as peers. With no window order, each partition has one peer group. SQLite uses
 PostgreSQL's default NULL order. Text order follows SQLite's binary collation
@@ -496,10 +498,10 @@ and `lead()` read a single previous or following value of the declared type,
 with NULL at the edge. Numeric window outputs accept the existing `.as()` read
 options.
 
-Use a named CTE to filter a window output. Exact decimal window outputs support
-projection and NULL tests. Use application comparisons or a different sort key
-for other predicates and orderings on those outputs. Use a separate SELECT for
-`distinctOn()` or `forUpdate()`.
+Use a named CTE to filter a window output. Project exact decimal window outputs
+or filter them with `isNull()` and `isNotNull()`. Use application comparisons or
+a different sort key for other predicates and orderings on those outputs. Run
+`distinctOn()` and locking reads separately.
 
 ```js
 import { createOrm, eq, rank, schema } from '@dbsp/core';

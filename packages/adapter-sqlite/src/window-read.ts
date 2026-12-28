@@ -44,10 +44,11 @@ function checkWindow(window: WindowIntent): void {
 			(key) => key !== 'partitionBy' && key !== 'orderBy',
 		) ||
 		(over.partitionBy !== undefined &&
-			(!Array.isArray(over.partitionBy) || !over.partitionBy.every(isName))) ||
+			(!Array.isArray(over.partitionBy) ||
+				!Array.from(over.partitionBy).every(isName))) ||
 		(over.orderBy !== undefined &&
 			(!Array.isArray(over.orderBy) ||
-				!over.orderBy.every(
+				!Array.from(over.orderBy).every(
 					(order) =>
 						order &&
 						isName(order.field) &&

@@ -355,6 +355,32 @@ test('ranks declared rows with peer groups and PostgreSQL NULL placement', async
 	]);
 });
 
+test('orders a window output when a wildcard exposes a similarly named physical column', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE employees (id INTEGER, Position INTEGER);
+		INSERT INTO employees VALUES (1, 20), (2, 10);`);
+	const orm = createOrm({
+		schema: schema({ employees: { id: 'integer' } }),
+		adapter: createSqliteAdapter(database),
+	});
+	const windowSql =
+		'"row_number"() OVER (ORDER BY "employees"."id" ASC NULLS LAST)';
+	const read = orm
+		.select('employees')
+		.columns(['*', rowNumber().orderBy('id').as('position')])
+		.orderBy('position');
+	const dump = read.dump();
+	expect([dump.sql, dump.params]).toStrictEqual([
+		`SELECT "employees".*, ${windowSql} AS "position" FROM "main"."employees" ORDER BY ${windowSql} ASC NULLS LAST`,
+		[],
+	]);
+	await expect(read.all()).resolves.toStrictEqual([
+		{ id: 1, Position: 20n, position: 1n },
+		{ id: 2, Position: 10n, position: 2n },
+	]);
+});
+
 test('preserves window types through named and compound reads and grouped inputs', async (test) => {
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
@@ -619,6 +645,34 @@ test('validates the final window intent supplied by a query hook', async (test) 
 	).rejects.toThrow(
 		'Use a named window builder with declared columns and its default frame and offset.',
 	);
+	for (const over of [
+		{ orderBy: Array(1) },
+		{ orderBy: [{ field: 'id' }], partitionBy: Array(1) },
+	]) {
+		const hooks = createHookManager().beforeQuery((context) => {
+			receipt(over);
+			return {
+				...context,
+				intent: {
+					...context.intent,
+					select: {
+						type: 'expressions',
+						columns: [
+							{ kind: 'window', function: 'row_number', alias: 'ranked', over },
+						],
+					},
+				},
+			};
+		});
+		await expect(
+			createOrm({ schema: definition, adapter, hooks })
+				.select('employees')
+				.all(),
+		).rejects.toThrow(
+			'Use a named window builder with declared columns and its default frame and offset.',
+		);
+		expect(receipt).toHaveBeenLastCalledWith(over);
+	}
 	expect(prepare).not.toHaveBeenCalled();
 });
 
@@ -737,6 +791,25 @@ test('returns stored REAL values and decodes time and UTC extrema with offset ou
 			previous: null,
 			next: 0,
 		},
+	]);
+	const extrema = orm
+		.select('employees')
+		.columns(['id', wMax('instant').as('latest')]);
+	const latest = orm
+		.withCte('extrema')
+		.as(extrema)
+		.query((from) =>
+			from
+				.select('extrema')
+				.columns(['id'])
+				.where(eq('latest', '2024-01-01T10:00:00.123900Z'))
+				.orderBy('id'),
+		);
+	await expect(latest.all()).resolves.toStrictEqual([{ id: 1 }, { id: 2 }]);
+	const dump = latest.dump();
+	expect([dump.sql, dump.params]).toStrictEqual([
+		'WITH "extrema" AS (SELECT "employees"."id", "max"("employees"."instant") OVER () AS "latest" FROM "main"."employees") SELECT "extrema"."id" FROM "extrema" WHERE "extrema"."latest" = $1 ORDER BY "extrema"."id" ASC NULLS LAST',
+		['2024-01-01T10:00:00.123900Z'],
 	]);
 });
 
