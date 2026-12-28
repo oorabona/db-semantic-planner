@@ -17,6 +17,7 @@ export interface CompilerDialect {
 		targets: readonly Node[],
 	) => Node | undefined;
 	readonly encodeComparison?: (column: ColumnIR, value: unknown) => unknown;
+	readonly encodeAggregateComparison?: (call: Node, value: unknown) => unknown;
 	readonly compileLike?: (
 		left: Node,
 		pattern: unknown,

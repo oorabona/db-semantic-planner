@@ -813,7 +813,15 @@ function comparison(
 		}
 		return compileLike(left, rhs(right, ctx, state), operator === 'ilike');
 	}
-	const rightNode = rhs(right, ctx, state, operand);
+	const encoded =
+		(right.kind === 'parameter' || right.kind === 'literal') &&
+		'FuncCall' in left
+			? ctx.compilerDialect?.encodeAggregateComparison?.(left, right.value)
+			: undefined;
+	const rightNode =
+		encoded === undefined
+			? rhs(right, ctx, state, operand)
+			: parameter({ value: encoded, bound: true }, ctx, state);
 	const result = compileComparison(
 		op(operator),
 		left,

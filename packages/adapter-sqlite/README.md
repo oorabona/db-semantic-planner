@@ -390,6 +390,47 @@ bodies from the same ORM. SQLite takes the first row when a scalar subquery's
 body returns several. The adapter refuses nonaggregate scalar subqueries. Run
 a separate read when you need that scalar.
 
+## Group rows and compute aggregates
+
+Use `groupBy()` with named columns and `count`, `sum`, `avg`, `min` or
+`max`. You can group or aggregate columns from a flat join. A projected
+column outside an aggregate must appear in `groupBy()`. Grouping and aggregate
+`DISTINCT` accept integers, booleans, binary text and canonical fixed-scale
+decimals.
+
+`sum` and `avg` accept integer inputs. `min` and `max` accept integers or binary
+text. Counts are bigint by default. Integer averages and sums of bigint
+columns are exact decimal text. Use count or a sum over a smallint or integer
+column to order groups numerically.
+
+Use `having()` with a typed aggregate alias or a direct aggregate expression.
+`filter()` restricts the rows an aggregate reads. `fn()` supports count, sum,
+min and max with declared columns, and `fn('count', star())` counts rows.
+
+```js
+import { count, createOrm, gt, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE employees (team TEXT);
+    INSERT INTO employees VALUES ('sales'), ('ops'), ('sales');
+  `);
+  const definition = schema({ employees: { team: 'text' } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.select('employees')
+    .columns(['team', count().as('members', { js: 'number' })])
+    .groupBy(['team'])
+    .having(gt('members', 1))
+    .orderBy('members', 'desc')
+    .all();
+  console.log(JSON.stringify(rows)); // [{"team":"sales","members":2}]
+} finally {
+  database.close();
+}
+```
+
 ## Unsupported SQL constructs
 
 Use the default `main` schema. The SQLite adapter refuses `withSchema()`

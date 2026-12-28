@@ -12,6 +12,10 @@ import {
 } from '@dbsp/adapter-pgsql/internal';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeSqliteOperand } from './values/encode.js';
+import {
+	registerSqliteIntegerAggregates,
+	sqliteIntegerAggregates,
+} from './values/integer-aggregates.js';
 import { encodeJson, isWellFormedText } from './values/json.js';
 import {
 	containsSqliteJsonb,
@@ -40,13 +44,19 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 		[sqliteJsonbFunctions.contains]: containsSqliteJsonb,
 	};
 	const registered = database.prepare('PRAGMA function_list').all();
-	for (const [functionName, callback] of Object.entries(functions)) {
+	const signatures = [
+		...Object.entries(functions).map(
+			([functionName, callback]) => [functionName, callback.length] as const,
+		),
+		...Object.values(sqliteIntegerAggregates).map((name) => [name, 1] as const),
+	];
+	for (const [functionName, arity] of signatures) {
 		if (
 			registered.some(
 				({ name, narg }) =>
 					typeof name === 'string' &&
 					name.toLowerCase() === functionName &&
-					(narg === callback.length || narg === -1),
+					(narg === arity || narg === -1),
 			)
 		) {
 			throw new Error(
@@ -61,6 +71,7 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 			callback,
 		);
 	}
+	registerSqliteIntegerAggregates(database);
 }
 
 export function sqliteJsonbKey(value: unknown): string | null {

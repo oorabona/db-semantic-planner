@@ -1,22 +1,27 @@
 import { DatabaseSync } from 'node:sqlite';
 import {
 	array,
+	avg,
 	batchValues,
 	cast,
 	col,
+	count,
 	createHookManager,
 	createOrm,
+	distinct,
 	eq,
 	exists,
 	existsSubquery,
 	exprRef,
 	fn,
+	gt,
 	InvalidOperationError,
 	inArray,
 	inSubquery,
 	isDistinctFrom,
 	like,
 	literal,
+	min,
 	not,
 	op,
 	outerRef,
@@ -26,6 +31,7 @@ import {
 	rowNumber,
 	schema,
 	subquery,
+	sum,
 } from '@dbsp/core';
 import { expect, test, vi } from 'vitest';
 import { createSqliteAdapter, openSqliteDatabase } from './index.js';
@@ -34,6 +40,91 @@ const nativeArrayRefusal = expect.objectContaining({
 	constructor: InvalidOperationError,
 	message:
 		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
+});
+
+test('refuses unsupported grouped reads before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: 'integer',
+					team: 'text',
+					label: 'text',
+					units: 'integer',
+					pay: 'decimal',
+					details: 'jsonb',
+				},
+			}),
+			adapter,
+		});
+		const read = orm.select('employees');
+		const grouped = read.columns(['team', count().as('n')]).groupBy(['team']);
+		const cases = [
+			[
+				read.columns(['team', 'id', count().as('n')]).groupBy(['team']),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.having(gt('id', 1)),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.having(eq('team', exprRef('label'))),
+				'Include "label" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.orderBy('id'),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[grouped.having(gt('n', '0.5')), 'expected a valid bigint assignment'],
+			[
+				read.columns(['details', count().as('n')]).groupBy(['details']),
+				'Use a column with a supported SQLite equality in place of "details".',
+			],
+			[
+				read.columns([count(distinct('pay')).as('n')]),
+				'Use a column with a supported SQLite equality in place of "pay".',
+			],
+			[
+				read.columns([sum('pay').as('total')]),
+				'Use an integer column, or use MIN and MAX with a text column.',
+			],
+			[
+				read.columns([avg('units').as('mean')]).having(gt('mean', 2)),
+				'Comparison or ordering of decimal column "avg"',
+			],
+			[
+				read.columns([avg('units').as('mean')]).orderBy('mean'),
+				'Comparison or ordering of decimal column "mean"',
+			],
+			[
+				read
+					.where(eq('id', 0))
+					.columns([min('label').as('low', { js: 'number' })]),
+				'Invalid numeric read option for SQLite aggregate output "low".',
+			],
+			[
+				read
+					.where(eq('id', 0))
+					.columns([avg('units').as('mean', { js: 'bigint' })]),
+				'Invalid numeric read option for SQLite aggregate output "mean".',
+			],
+			[
+				read.count().forUpdate(),
+				'Use forUpdate() without grouping or aggregates.',
+			],
+		] as const;
+		for (const [query, message] of cases) {
+			expect(() => query.dump()).toThrow(message);
+			await expect(query.all()).rejects.toThrow(message);
+		}
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
 });
 
 test('refuses unsupported joins and orders before preparing SQL', async () => {
@@ -1938,3 +2029,55 @@ test.each([false, true])(
 		}
 	},
 );
+
+test('preserves aggregate helper signatures on a borrowed connection', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE employees (units INTEGER); INSERT INTO employees VALUES (2), (3)',
+		);
+		database.function('dbsp_integer_avg', (left, right) => `${left}:${right}`);
+		const orm = createOrm({
+			schema: schema({ employees: { units: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const query = orm.select('employees').avg('units', 'mean');
+		expect(query.dump().sql).toBe(
+			'SELECT "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees"',
+		);
+		expect(query.dump().params).toStrictEqual([]);
+		expect(await query.all()).toStrictEqual([{ mean: '2.5000000000000000' }]);
+		expect({
+			...database.prepare('SELECT dbsp_integer_avg(2, 3) AS v').get(),
+		}).toStrictEqual({ v: '2:3' });
+		database.exec(
+			'CREATE VIEW hidden_mean AS SELECT dbsp_integer_avg(units) AS v FROM employees',
+		);
+		expect(() => database.prepare('SELECT v FROM hidden_mean')).toThrow(
+			'unsafe use',
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses a conflicting variadic integer aggregate before installing read helpers', () => {
+	const database = openSqliteDatabase();
+	try {
+		database.function('dbsp_integer_sum', { varargs: true }, () => 'borrowed');
+		expect(() => createSqliteAdapter(database)).toThrow(
+			'already defines dbsp_integer_sum()',
+		);
+		expect({
+			...database.prepare('SELECT dbsp_integer_sum(2, 3) AS v').get(),
+		}).toStrictEqual({ v: 'borrowed' });
+		expect(
+			database
+				.prepare('PRAGMA function_list')
+				.all()
+				.some(({ name }) => name === 'dbsp_integer_avg'),
+		).toBe(false);
+	} finally {
+		database.close();
+	}
+});

@@ -19,6 +19,7 @@ export type SqliteReadOutput =
 			readonly output: string;
 			readonly sourceTable?: string;
 			readonly computed?: true;
+			readonly aggregate?: true;
 	  };
 
 export interface SqliteReadProjection {
@@ -48,6 +49,16 @@ export function withSqliteReadOptions(
 				throw new Error('Missing SQLite column read options.');
 			if (!target.requestedRead) return output;
 			const type = classifySqliteColumn(output.column);
+			if (output.aggregate && target.requestedRead.option === 'written') {
+				if (
+					(type.kind !== 'decimal' &&
+						(type.kind !== 'integer' || type.bits !== 64)) ||
+					(type.kind === 'decimal' && target.requestedRead.decimal === 'bigint')
+				)
+					throw new TypeError(
+						`Invalid numeric read option for SQLite aggregate output "${output.output}".`,
+					);
+			}
 			const js =
 				type.kind === 'decimal'
 					? (target.requestedRead.decimal ?? 'string')
