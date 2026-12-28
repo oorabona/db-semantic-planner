@@ -7,7 +7,8 @@ export type SplitDbType = {
 	schemaQualified: boolean;
 };
 
-const TEMPORAL_TZ_SUFFIX = /\s+with(?:out)?\s+time\s+zone$/i;
+// Try each run of whitespace once, including inside non-temporal modifiers.
+const TEMPORAL_TZ_SUFFIX = /(?<!\s)\s+with(?:out)?\s+time\s+zone$/i;
 const SAFE_LOWERCASE_IDENTIFIER_RE = /^[a-z_][a-z0-9_]*$/;
 
 const MULTIWORD_BASE_TYPES = new Set([

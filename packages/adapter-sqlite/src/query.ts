@@ -1894,7 +1894,6 @@ function readBinding(
 	name: string,
 	projection: SqliteReadProjection,
 	statement: SqlNode,
-	wildcardHint?: (name: string) => string | undefined,
 ): ReadBinding {
 	const outputs = new Map<string, NamedReadOutput>();
 	const names = new Set<string>();
@@ -1904,7 +1903,7 @@ function readBinding(
 		if (output.kind === 'star')
 			deferredRead(
 				'Wildcard in a named read producer',
-				wildcardHint?.(name) ?? 'Select its named columns explicitly.',
+				'Select its named columns explicitly.',
 			);
 		const target = targets?.[index];
 		if (!target || !('ResTarget' in target))
@@ -1996,6 +1995,18 @@ export function prepareSqliteNamedReads(
 				'Choose a distinct name for each CTE.',
 			);
 		names.add(folded);
+		const select = cte.query.select;
+		if (
+			!select ||
+			select.type === 'all' ||
+			(select.type === 'fields' &&
+				select.fields.some((field) => field === '*' || field.endsWith('.*'))) ||
+			(select.type === 'expressions' &&
+				select.columns.some(({ kind }) => kind === 'star'))
+		) {
+			const hint = wildcardHint?.(cte.name);
+			if (hint) deferredRead('Wildcard in a named read producer', hint);
+		}
 		checkSqliteReadWindows(cte.query, true);
 	}
 	const bindings = new Map<string, ReadBinding>();
@@ -2014,10 +2025,7 @@ export function prepareSqliteNamedReads(
 					(result, statement) => {
 						const name = producers.get(read);
 						if (name !== undefined)
-							bindings.set(
-								name,
-								readBinding(name, result, statement, wildcardHint),
-							);
+							bindings.set(name, readBinding(name, result, statement));
 						if (read === receiver) {
 							if (
 								read.execution?.rootRange.source === 'local' &&

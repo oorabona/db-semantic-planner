@@ -4062,12 +4062,16 @@ test('checks named upsert proposals using every component of the conflict key', 
 test('uses source types and the issuer default filter when inserting a batch', async (test) => {
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
-	database.exec(`CREATE TABLE employees(id INT PRIMARY KEY, label TEXT);
+	database.exec(`CREATE TABLE employees(id INT PRIMARY KEY, label TEXT, document JSONB_TEXT);
 		CREATE TABLE eligibility(id INT PRIMARY KEY, enabled INT);
 		INSERT INTO eligibility VALUES (1, 1), (2, 0);`);
 	const definition = schema(
 		{
-			employees: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				label: 'text',
+				document: { type: 'jsonb', nullable: true },
+			},
 			eligibility: { id: 'integer', enabled: 'boolean' },
 		},
 		undefined,
@@ -4126,15 +4130,23 @@ test('uses source types and the issuer default filter when inserting a batch', a
 	expect(() => named.dump({ maxBatchSize: 2 })).toThrow(
 		'a CTE source has no row count when compiled',
 	);
-	const namedWildcard = orm
-		.withCte('picked')
-		.as(orm.select('employees'))
-		.query((db) =>
-			db.insert('employees').from('picked', { columns: ['id', 'label'] }),
-		);
-	expect(() => namedWildcard.dump()).toThrow(
-		'Select these target columns explicitly: "id" (integer), "label" (text).',
-	);
+	for (const source of [
+		orm.select('employees'),
+		orm.select('employees').groupBy(['id', 'label']),
+		orm.select('employees').distinct(),
+	]) {
+		const namedWildcard = orm
+			.withCte('picked')
+			.as(source)
+			.query((db) =>
+				db.insert('employees').from('picked', { columns: ['id', 'label'] }),
+			);
+		expect
+			.soft(() => namedWildcard.dump())
+			.toThrow(
+				'Select these target columns explicitly: "id" (integer), "label" (text).',
+			);
+	}
 	const namedProducer = orm.select('employees').columns(['id', 'label']);
 	const collidingNamedReads = orm
 		.withCte('picked')
