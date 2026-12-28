@@ -197,49 +197,79 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 	expect(await liteJoin.all()).toStrictEqual(expected);
 });
 
-it('matches precision-qualified temporal and decimal batch declarations', async () => {
-	const client = await (await getTestPool()).connect();
-	onTestFinished(() => client.release(true));
-	const database = openSqliteDatabase();
-	onTestFinished(() => database.close());
-	const definition = schema({ employees: { id: 'integer' } });
-	const pg = createOrm({
-		schema: definition,
-		adapter: createPgAdapter(client, { borrowedClient: true }),
-	});
-	const lite = createOrm({
-		schema: definition,
-		adapter: createSqliteAdapter(database),
-	});
-	const source = batchValues(
-		[['2026-01-02T10:00:00Z'], ['04:05:06.123456'], ['1250']],
-		['instant', 'clock', 'amount'],
-		[
+it.each([
+	{
+		spelling: 'compact',
+		declarations: [
 			'timestamp(6) with time zone',
 			'time(6) without time zone',
 			'numeric(6,-2)',
 		],
-	);
-	const postgres = pg.from(source);
-	const sqlite = lite.from(source);
-	expect([postgres.dump().sql, postgres.dump().params]).toStrictEqual([
-		'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS timestamp(6) with time zone[])) AS instant, pg_catalog.unnest(CAST($2 AS time(6) without time zone[])) AS clock, pg_catalog.unnest(CAST($3 AS numeric(6,-2)[])) AS amount) AS batch',
-		[['2026-01-02T10:00:00Z'], ['04:05:06.123456'], ['1250']],
-	]);
-	expect([sqlite.dump().sql, sqlite.dump().params]).toStrictEqual([
-		'SELECT "batch".* FROM (SELECT "__dbsp_batch_rows"."value" ->> 0 AS "instant", "__dbsp_batch_rows"."value" ->> 1 AS "clock", "__dbsp_batch_rows"."value" ->> 2 AS "amount" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "batch"',
-		['[["2026-01-02T10:00:00.000000Z","04:05:06.123456","1300"]]'],
-	]);
-	const expected = [
-		{
-			instant: new Date('2026-01-02T10:00:00Z'),
-			clock: '04:05:06.123456',
-			amount: '1300',
-		},
-	];
-	expect(await postgres.all()).toStrictEqual(expected);
-	expect(await sqlite.all()).toStrictEqual(expected);
-});
+		postgresSql:
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS timestamp(6) with time zone[])) AS instant, pg_catalog.unnest(CAST($2 AS time(6) without time zone[])) AS clock, pg_catalog.unnest(CAST($3 AS numeric(6,-2)[])) AS amount) AS batch',
+	},
+	{
+		spelling: 'spaced time-zone suffixes',
+		declarations: [
+			'timestamp(6) with  time zone',
+			'time(6) without time  zone',
+			'numeric(6,-2)',
+		],
+		postgresSql:
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS timestamp(6) with  time zone[])) AS instant, pg_catalog.unnest(CAST($2 AS time(6) without time  zone[])) AS clock, pg_catalog.unnest(CAST($3 AS numeric(6,-2)[])) AS amount) AS batch',
+	},
+	{
+		spelling: 'spaced modifiers',
+		declarations: [
+			'timestamp( 6 ) with time zone',
+			'time(6) without time zone',
+			'numeric(6, -2)',
+		],
+		postgresSql:
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS timestamp( 6 ) with time zone[])) AS instant, pg_catalog.unnest(CAST($2 AS time(6) without time zone[])) AS clock, pg_catalog.unnest(CAST($3 AS numeric(6, -2)[])) AS amount) AS batch',
+	},
+] as const)(
+	'matches $spelling precision-qualified temporal and decimal batch declarations',
+	async ({ declarations, postgresSql }) => {
+		const client = await (await getTestPool()).connect();
+		onTestFinished(() => client.release(true));
+		const database = openSqliteDatabase();
+		onTestFinished(() => database.close());
+		const definition = schema({ employees: { id: 'integer' } });
+		const pg = createOrm({
+			schema: definition,
+			adapter: createPgAdapter(client, { borrowedClient: true }),
+		});
+		const lite = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const source = batchValues(
+			[['2026-01-02T10:00:00Z'], ['04:05:06.123456'], ['1250']],
+			['instant', 'clock', 'amount'],
+			declarations,
+		);
+		const postgres = pg.from(source);
+		const sqlite = lite.from(source);
+		expect([postgres.dump().sql, postgres.dump().params]).toStrictEqual([
+			postgresSql,
+			[['2026-01-02T10:00:00Z'], ['04:05:06.123456'], ['1250']],
+		]);
+		expect([sqlite.dump().sql, sqlite.dump().params]).toStrictEqual([
+			'SELECT "batch".* FROM (SELECT "__dbsp_batch_rows"."value" ->> 0 AS "instant", "__dbsp_batch_rows"."value" ->> 1 AS "clock", "__dbsp_batch_rows"."value" ->> 2 AS "amount" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "batch"',
+			['[["2026-01-02T10:00:00.000000Z","04:05:06.123456","1300"]]'],
+		]);
+		const expected = [
+			{
+				instant: new Date('2026-01-02T10:00:00Z'),
+				clock: '04:05:06.123456',
+				amount: '1300',
+			},
+		];
+		expect(await postgres.all()).toStrictEqual(expected);
+		expect(await sqlite.all()).toStrictEqual(expected);
+	},
+);
 
 it('matches exact assignments from a named read to a different target type', async () => {
 	const client = await (await getTestPool()).connect();
@@ -249,21 +279,25 @@ it('matches exact assignments from a named read to a different target type', asy
 	const definition = schema({
 		incoming: {
 			amount: 'integer',
+			units: { type: 'integer', dbType: 'smallint' },
 			hired: 'date',
 			document: { type: 'json', dbType: 'json' },
 		},
 		archive: {
 			amount: { type: 'number', dbType: 'double precision' },
+			units: { type: 'number', dbType: 'double precision' },
 			hired: { type: 'datetime', dbType: 'timestamp without time zone' },
 			document: { type: 'json', dbType: 'jsonb' },
 		},
+		wide_input: { amount: 'bigint' },
+		wide_output: { amount: { type: 'number', dbType: 'double precision' } },
 	});
-	await client.query(`CREATE TEMP TABLE incoming (amount INTEGER, hired DATE, document JSON);
-		CREATE TEMP TABLE archive (amount DOUBLE PRECISION, hired TIMESTAMP WITHOUT TIME ZONE, document JSONB);
-		INSERT INTO incoming VALUES (25, '2026-01-02', '{"label":"Ada"}');`);
+	await client.query(`CREATE TEMP TABLE incoming (amount INTEGER, units SMALLINT, hired DATE, document JSON);
+		CREATE TEMP TABLE archive (amount DOUBLE PRECISION, units DOUBLE PRECISION, hired TIMESTAMP WITHOUT TIME ZONE, document JSONB);
+		INSERT INTO incoming (amount, units, hired, document) VALUES (25, 3, '2026-01-02', '{"label":"Ada"}');`);
 	for (const sql of generateDDL(definition.model)) database.exec(sql);
 	database.exec(
-		`INSERT INTO incoming VALUES (25, '2026-01-02', '{"label":"Ada"}');`,
+		`INSERT INTO incoming (amount, units, hired, document) VALUES (25, 3, '2026-01-02', '{"label":"Ada"}');`,
 	);
 	const pg = createOrm({
 		schema: definition,
@@ -273,7 +307,15 @@ it('matches exact assignments from a named read to a different target type', asy
 		schema: definition,
 		adapter: createSqliteAdapter(database),
 	});
-	const columns = ['amount', 'hired', 'document'] as const;
+	const columns = ['amount', 'units', 'hired', 'document'] as const;
+	const expected = [
+		{
+			amount: 25,
+			units: 3,
+			hired: new Date(2026, 0, 2),
+			document: { label: 'Ada' },
+		},
+	];
 	for (const orm of [pg, lite]) {
 		const moved = orm
 			.withCte('picked')
@@ -281,12 +323,31 @@ it('matches exact assignments from a named read to a different target type', asy
 			.query((db) =>
 				db.insert('archive').from('picked', { columns }).returning(columns),
 			);
-		const expected = [
-			{ amount: 25, hired: new Date(2026, 0, 2), document: { label: 'Ada' } },
-		];
 		expect(await moved.execute()).toStrictEqual(expected);
 		expect(await orm.select('archive').all()).toStrictEqual(expected);
 	}
+	const jsonOnly = '{"label":"\\u0000"}';
+	await client.query('UPDATE incoming SET document = $1::json', [jsonOnly]);
+	database.prepare('UPDATE incoming SET document = ?').run(jsonOnly);
+	for (const [orm, failure] of [
+		[pg, /unsupported Unicode escape sequence/],
+		[lite, /expected a valid .*JSONB document/],
+	] as const) {
+		const moved = orm
+			.withCte('picked')
+			.as(orm.select('incoming').columns(columns))
+			.query((db) => db.insert('archive').from('picked', { columns }));
+		await expect(moved.execute()).rejects.toThrow(failure);
+		expect(await orm.select('archive').all()).toStrictEqual(expected);
+	}
+	database.exec('INSERT INTO wide_input VALUES (9007199254740993)');
+	const wide = lite
+		.withCte('picked')
+		.as(lite.select('wide_input').columns(['amount']))
+		.query((db) =>
+			db.insert('wide_output').from('picked', { columns: ['amount'] }),
+		);
+	expect(() => wide.dump()).toThrow('Column "amount" expects double precision');
 });
 
 it('matches typed batch writes, source predicates and retained rows on PostgreSQL and SQLite', async () => {

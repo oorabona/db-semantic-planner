@@ -7,7 +7,7 @@ export type SplitDbType = {
 	schemaQualified: boolean;
 };
 
-const TEMPORAL_TZ_SUFFIXES = [' without time zone', ' with time zone'] as const;
+const TEMPORAL_TZ_SUFFIX = /\s+with(?:out)?\s+time\s+zone$/i;
 const SAFE_LOWERCASE_IDENTIFIER_RE = /^[a-z_][a-z0-9_]*$/;
 
 const MULTIWORD_BASE_TYPES = new Set([
@@ -176,16 +176,14 @@ export function splitDbType(input: string): SplitDbType {
 		rest = rest.slice(0, -2).trimEnd();
 	}
 
-	const lowerRest = rest.toLowerCase();
-	for (const suffix of TEMPORAL_TZ_SUFFIXES) {
-		if (!lowerRest.endsWith(suffix)) continue;
-
-		const beforeSuffix = rest.slice(0, -suffix.length).trimEnd();
+	const suffix = TEMPORAL_TZ_SUFFIX.exec(rest);
+	if (suffix) {
+		const beforeSuffix = rest.slice(0, suffix.index);
 		const temporal = splitTrailingModifier(beforeSuffix);
 		const temporalBase = normalizeBase(temporal.base).toLowerCase();
 
 		if (temporalBase === 'timestamp' || temporalBase === 'time') {
-			const base = normalizeBase(`${temporal.base}${suffix}`);
+			const base = normalizeBase(`${temporal.base}${suffix[0].toLowerCase()}`);
 			return {
 				base,
 				modifier: temporal.modifier,

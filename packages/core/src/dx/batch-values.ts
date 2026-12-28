@@ -77,7 +77,7 @@ export function validateTypeName(typeName: string): void {
 	}
 
 	if (
-		/^(?:time|timestamp)\s*\(\d+\)\s+(?:with|without)\s+time\s+zone$/i.test(
+		/^(?:time|timestamp)\s*\(\s*\d+\s*\)\s+(?:with|without)\s+time\s+zone$/i.test(
 			rest,
 		)
 	) {
@@ -89,13 +89,13 @@ export function validateTypeName(typeName: string): void {
 	if (modifierMatch) {
 		const inner = modifierMatch[1] ?? '';
 		const base = rest.slice(0, rest.length - modifierMatch[0].length).trimEnd();
-		const signedScale =
+		const numericModifier =
 			/^(?:(?:pg_catalog\.)?numeric|decimal)$/i.test(base) &&
-			/^\d+,-\d+$/.test(inner);
-		if (!/^\d+(?:,\d+)?$/.test(inner) && !signedScale) {
+			/^ *\d+(?: *, *-?\d+)? *$/.test(inner);
+		if (!/^\d+(?:,\d+)?$/.test(inner) && !numericModifier) {
 			throw new Error(
 				`batchValues: invalid type name '${typeName}'. ` +
-					`Type modifier must be "(N)" or "(N,M)" with digits only; got "(${inner})".`,
+					`Type modifier must be "(N)" or "(N,M)" with integer arguments. Only a numeric scale can be negative; got "(${inner})".`,
 			);
 		}
 		rest = base;

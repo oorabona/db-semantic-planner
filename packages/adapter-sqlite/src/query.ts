@@ -1894,6 +1894,7 @@ function readBinding(
 	name: string,
 	projection: SqliteReadProjection,
 	statement: SqlNode,
+	wildcardHint?: (name: string) => string | undefined,
 ): ReadBinding {
 	const outputs = new Map<string, NamedReadOutput>();
 	const names = new Set<string>();
@@ -1903,7 +1904,7 @@ function readBinding(
 		if (output.kind === 'star')
 			deferredRead(
 				'Wildcard in a named read producer',
-				'Select its named columns explicitly.',
+				wildcardHint?.(name) ?? 'Select its named columns explicitly.',
 			);
 		const target = targets?.[index];
 		if (!target || !('ResTarget' in target))
@@ -1975,17 +1976,26 @@ export function prepareSqliteNamedReads(
 	deps: AdapterCompilerDeps,
 	ctes: CteQueryIntent['ctes'],
 	allowJoinedProducers: boolean,
+	wildcardHint?: (name: string) => string | undefined,
 ): {
 	deps: AdapterCompilerDeps;
 	checkPlan: (report: PlanReport, name: string | undefined) => void;
 	projection: () => SqliteReadProjection;
 } {
+	const names = new Set<string>();
 	for (const cte of ctes) {
 		if (cte.kind !== 'simpleCte' || cte.materialized !== undefined)
 			deferredRead(
 				'Common table expression',
 				'Use an ordinary named SELECT without a materialization option.',
 			);
+		const folded = foldSqliteIdentifier(cte.name);
+		if (names.has(folded))
+			deferredRead(
+				`Named read "${cte.name}" collides after folding`,
+				'Choose a distinct name for each CTE.',
+			);
+		names.add(folded);
 		checkSqliteReadWindows(cte.query, true);
 	}
 	const bindings = new Map<string, ReadBinding>();
@@ -2004,7 +2014,10 @@ export function prepareSqliteNamedReads(
 					(result, statement) => {
 						const name = producers.get(read);
 						if (name !== undefined)
-							bindings.set(name, readBinding(name, result, statement));
+							bindings.set(
+								name,
+								readBinding(name, result, statement, wildcardHint),
+							);
 						if (read === receiver) {
 							if (
 								read.execution?.rootRange.source === 'local' &&

@@ -4126,6 +4126,27 @@ test('uses source types and the issuer default filter when inserting a batch', a
 	expect(() => named.dump({ maxBatchSize: 2 })).toThrow(
 		'a CTE source has no row count when compiled',
 	);
+	const namedWildcard = orm
+		.withCte('picked')
+		.as(orm.select('employees'))
+		.query((db) =>
+			db.insert('employees').from('picked', { columns: ['id', 'label'] }),
+		);
+	expect(() => namedWildcard.dump()).toThrow(
+		'Select these target columns explicitly: "id" (integer), "label" (text).',
+	);
+	const namedProducer = orm.select('employees').columns(['id', 'label']);
+	const collidingNamedReads = orm
+		.withCte('picked')
+		.as(namedProducer)
+		.withCte('PICKED')
+		.as(namedProducer)
+		.query((db) =>
+			db.insert('employees').from('picked', { columns: ['id', 'label'] }),
+		);
+	expect(() => collidingNamedReads.dump()).toThrow(
+		'Named read "PICKED" collides after folding',
+	);
 	const unnest = orm
 		.withCte('legacy')
 		.fromUnnest({ id: [2], label: ['Bea'] }, { id: 'integer', label: 'text' })

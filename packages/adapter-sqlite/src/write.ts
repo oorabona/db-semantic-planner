@@ -44,7 +44,10 @@ import { renderDefault } from './schema/defaults.js';
 import { unsupportedCollation } from './schema/feature-admission.js';
 import { hasUniqueKey } from './schema/introspect.js';
 import { keyColumnProblem } from './schema/keys.js';
-import { classifySqliteColumn } from './values/column-type.js';
+import {
+	classifySqliteColumn,
+	sqliteColumnDeclaration,
+} from './values/column-type.js';
 import { encodeSqliteValue } from './values/encode.js';
 
 type ScalarWriteIntent =
@@ -277,7 +280,16 @@ function compileSqliteSelectWrite(
 			operation,
 			'A fromUnnest() CTE is not supported on SQLite. Use from(batchValues(...)) for a large typed write.',
 		);
-	const named = intent.ctes && prepareSqliteNamedReads(deps, intent.ctes, true);
+	const named =
+		intent.ctes &&
+		prepareSqliteNamedReads(deps, intent.ctes, true, (name) => {
+			if (name !== intent.select.from) return;
+			const fields = intent.columns.map((field) => {
+				const column = writeColumn(table, field, operation);
+				return `"${column.name}" (${sqliteColumnDeclaration(column)})`;
+			});
+			return `Select these target columns explicitly: ${fields.join(', ')}.`;
+		});
 	const prepared = prepareBatchSelect(
 		operation,
 		intent,
