@@ -529,6 +529,7 @@ test('waits asynchronously for another connection and restores its native busy t
 	const path = join(directory, 'employees.sqlite');
 	let first: DatabaseSync | undefined;
 	let second: DatabaseSync | undefined;
+	let held: Promise<void> | undefined;
 	const release = latch();
 	try {
 		first = openSqliteDatabase(path);
@@ -545,7 +546,7 @@ test('waits asynchronously for another connection and restores its native busy t
 			adapter: createSqliteAdapter(second),
 		});
 		const began = latch();
-		const held = one.transaction(async (tx) => {
+		held = one.transaction(async (tx) => {
 			await tx.insert('employees').values({ id: 1, name: 'First' }).execute();
 			began.release();
 			await release.ready;
@@ -586,6 +587,7 @@ test('waits asynchronously for another connection and restores its native busy t
 		).toStrictEqual([{ id: 2, name: 'Second' }]);
 	} finally {
 		release.release();
+		await held?.catch(() => {});
 		second?.close();
 		first?.close();
 		rmSync(directory, { recursive: true, force: true });
@@ -804,19 +806,22 @@ test('rejects the root commit when cleanup of a failed returning write fails', a
 				cleanupFailure,
 			],
 		};
-		await expect(
-			orm.transaction(async (tx) => {
-				await tx.insert('employees').values({ id: 1, amount: 5n }).execute();
-				await expect(
-					tx
-						.insert('employees')
-						.values({ id: 2, amount: 9223372036854775807n })
-						.returning(['amount'])
-						.execute(),
-				).rejects.toMatchObject(failure);
-			}),
-		).rejects.toMatchObject(failure);
-		exec.mockRestore();
+		try {
+			await expect(
+				orm.transaction(async (tx) => {
+					await tx.insert('employees').values({ id: 1, amount: 5n }).execute();
+					await expect(
+						tx
+							.insert('employees')
+							.values({ id: 2, amount: 9223372036854775807n })
+							.returning(['amount'])
+							.execute(),
+					).rejects.toMatchObject(failure);
+				}),
+			).rejects.toMatchObject(failure);
+		} finally {
+			exec.mockRestore();
+		}
 		expect(await orm.select('employees').all()).toStrictEqual([]);
 	} finally {
 		database.close();

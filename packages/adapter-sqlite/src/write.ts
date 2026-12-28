@@ -133,7 +133,8 @@ function validateConflictTarget(
 	for (const column of columns) {
 		const { kind } = classifySqliteColumn(column);
 		if (
-			column.collation ||
+			(column.collation !== undefined &&
+				foldSqliteIdentifier(column.collation) !== 'binary') ||
 			kind === 'json' ||
 			kind === 'jsonb' ||
 			kind === 'list'

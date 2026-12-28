@@ -1117,13 +1117,13 @@ it('matches ordinary writes, returned rows and stored rows on both databases', a
 					{ id: 3, team: 10, label: 'C', wide: '9223372036854775807' },
 					{ id: 4, team: 20, label: 'D', wide: '4' },
 				])
-				.returning(['id', 'wide']),
+				.returning(['wide', 'id']),
 		[
-			'INSERT INTO pg_temp.employees (id, team, label, wide) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) RETURNING employees.id AS id, employees.wide AS wide',
+			'INSERT INTO pg_temp.employees (id, team, label, wide) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) RETURNING employees.wide AS wide, employees.id AS id',
 			[3, 10, 'C', '9223372036854775807', 4, 20, 'D', '4'],
 		],
 		[
-			'INSERT INTO "main"."employees" ("id", "team", "label", "wide") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) RETURNING "employees"."id" AS "id", "employees"."wide" AS "wide"',
+			'INSERT INTO "main"."employees" ("id", "team", "label", "wide") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) RETURNING "employees"."wide" AS "wide", "employees"."id" AS "id"',
 			[3n, 10n, 'C', 9223372036854775807n, 4n, 20n, 'D', 4n],
 		],
 		[

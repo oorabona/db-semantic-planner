@@ -25,6 +25,7 @@ import {
 	like,
 	literal,
 	lt,
+	ModelIRImpl,
 	max,
 	min,
 	not,
@@ -1490,6 +1491,124 @@ test('refuses target reads in multi-row conflict predicates before preparing SQL
 	}
 });
 
+test('uses binary equality for a declared BINARY conflict key', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema({
+			choices: {
+				id: { type: 'integer', primaryKey: true },
+				label: { type: 'text', unique: true },
+				note: 'text',
+			},
+		});
+		const table = definition.model.tables.get('choices')!;
+		const model = new ModelIRImpl(
+			new Map([
+				[
+					'choices',
+					{
+						...table,
+						columns: table.columns.map((column) =>
+							column.name === 'label'
+								? { ...column, collation: 'BiNaRy' }
+								: column,
+						),
+					},
+				],
+			]),
+			new Map(),
+		);
+		for (const statement of generateDDL(model)) database.exec(statement);
+		database.exec(
+			"INSERT INTO choices VALUES (1, 'a', 'Old'), (2, 'A', 'Upper')",
+		);
+		const orm = createOrm({
+			model,
+			adapter: createSqliteAdapter(database),
+			unsupportedFeatures: 'ignore',
+		});
+		const write = orm
+			.upsert('choices')
+			.values({ id: 3, label: 'a', note: 'New' })
+			.onConflict(['label'])
+			.doUpdate({ note: 'Updated' })
+			.returning(['id', 'note']);
+		const { sql, params } = write.dump();
+		expect([sql, params]).toStrictEqual([
+			'INSERT INTO "main"."choices" ("id", "label", "note") VALUES ($1, $2, $3) ON CONFLICT ("label") DO UPDATE SET "note" = $4 RETURNING "choices"."id" AS "id", "choices"."note" AS "note"',
+			[3n, 'a', 'New', 'Updated'],
+		]);
+		expect(await write.execute()).toStrictEqual([{ id: 1, note: 'Updated' }]);
+		expect(await orm.select('choices').orderBy('id').all()).toStrictEqual([
+			{ id: 1, label: 'a', note: 'Updated' },
+			{ id: 2, label: 'A', note: 'Upper' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('applies the subquery scan policy in multi-row conflict predicates', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const definition = schema(
+			{ employees: { id, label: 'text' }, assignments: { id } },
+			undefined,
+			{ defaultFilters: { assignments: eq('id', 99) } },
+		);
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec(`
+			INSERT INTO employees VALUES (2, 'Old');
+			INSERT INTO assignments VALUES (1);
+		`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const writes = orm
+			.upsert('employees')
+			.values([
+				{ id: 1, label: 'New' },
+				{ id: 2, label: 'Candidate' },
+			])
+			.onConflict(['id']);
+		const hidden = writes
+			.doUpdate({ label: 'Updated' }, existsSubquery(orm.select('assignments')))
+			.returning(['id', 'label']);
+		const visible = writes
+			.doUpdate(
+				{ label: 'Visible' },
+				existsSubquery(
+					orm.withoutDefaultFilters().select('assignments').where(eq('id', 1)),
+				),
+			)
+			.returning(['id', 'label']);
+		const expectedSql =
+			'INSERT INTO "main"."employees" ("id", "label") VALUES ($1, $2), ($3, $4) ON CONFLICT ("id") DO UPDATE SET "label" = $5 WHERE EXISTS (SELECT 1 FROM "main"."assignments" AS "assignments_sq" WHERE "assignments_sq"."id" = $6) RETURNING "employees"."id" AS "id", "employees"."label" AS "label"';
+		const hiddenStatement = hidden.dump();
+		expect([hiddenStatement.sql, hiddenStatement.params]).toStrictEqual([
+			expectedSql,
+			[1n, 'New', 2n, 'Candidate', 'Updated', 99n],
+		]);
+		expect(await hidden.execute()).toStrictEqual([{ id: 1, label: 'New' }]);
+		const visibleStatement = visible.dump();
+		expect([visibleStatement.sql, visibleStatement.params]).toStrictEqual([
+			expectedSql,
+			[1n, 'New', 2n, 'Candidate', 'Visible', 1n],
+		]);
+		expect((await visible.execute()).sort((a, b) => a.id - b.id)).toStrictEqual(
+			[
+				{ id: 1, label: 'Visible' },
+				{ id: 2, label: 'Visible' },
+			],
+		);
+	} finally {
+		database.close();
+	}
+});
+
 test('stores the same statement clock for defaults and explicit now assignments', async () => {
 	const database = openSqliteDatabase();
 	try {
@@ -1533,6 +1652,14 @@ test('stores the same statement clock for defaults and explicit now assignments'
 			expect(
 				(await insert(tx).execute()).sort((a, b) => a.id - b.id),
 			).toStrictEqual([{ id: 1 }, { id: 2 }]);
+			const [first, second] = database
+				.prepare('SELECT id, instant, instantDefault FROM times ORDER BY id')
+				.all();
+			expect(second).toEqual({
+				id: 2,
+				instant: first?.instant,
+				instantDefault: first?.instant,
+			});
 			await setTimeout(20);
 			await tx
 				.update('times')
