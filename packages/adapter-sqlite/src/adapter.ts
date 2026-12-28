@@ -223,3 +223,11 @@ export function createSqliteAdapter<DB = unknown>(
 ): Adapter<DB> {
 	return new SqliteAdapter<DB>(borrowSqliteConnection(database));
 }
+
+/** Use the ordinary ORM adapter within an already admitted SQLite transaction. */
+export function createScopedSqliteAdapter<DB = unknown>(
+	connection: SqliteConnection,
+	scope: SqliteScope,
+): Adapter<DB> {
+	return new SqliteAdapter<DB>(connection, scope);
+}

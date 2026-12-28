@@ -1,6 +1,12 @@
 import { shouldEmitAutoFkIndex } from '@dbsp/adapter-pgsql/internal';
 import { readForeignKeyName } from '@dbsp/core/internal';
-import type { ForeignKeyIR, IndexIR, ModelIR, TableIR } from '@dbsp/types';
+import type {
+	ColumnIR,
+	ForeignKeyIR,
+	IndexIR,
+	ModelIR,
+	TableIR,
+} from '@dbsp/types';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
@@ -31,6 +37,11 @@ export function generateDDL(
 	options: SqliteSchemaOptions = {},
 ): string[] {
 	requireMain(options);
+	const { tables, indexes } = schemaStatements(model);
+	return [...tables.values(), ...indexes.values()];
+}
+
+export function schemaStatements(model: ModelIR) {
 	if ('sqlite' in model) {
 		throw new Error(
 			'Use an authored model to generate SQLite DDL. The snapshot can contain unread catalogue facts',
@@ -63,8 +74,8 @@ export function generateDDL(
 		});
 	}
 
-	const createTables: string[] = [];
-	const createIndexes: string[] = [];
+	const createTables = new Map<string, string>();
+	const createIndexes = new Map<string, string>();
 	for (const { definition: table, types } of tables.values()) {
 		const name = quoteIdentifier(table.name);
 		checkTableFeatures(table);
@@ -118,14 +129,18 @@ export function generateDDL(
 				parts.push(`${named(constraint)}CHECK (${guard})`);
 			}
 		}
-		createTables.push(
+		createTables.set(
+			sqliteName(table.name),
 			`CREATE TABLE "main".${name} (\n  ${parts.join(',\n  ')}\n);`,
 		);
 		for (const index of indexes.get(table.name) ?? []) {
-			createIndexes.push(renderIndex(table, types, index));
+			createIndexes.set(
+				sqliteName(index.name),
+				renderIndex(table, types, index),
+			);
 		}
 	}
-	return [...createTables, ...createIndexes];
+	return { tables: createTables, indexes: createIndexes };
 }
 
 function readTypes(table: TableIR): TableTypes {
@@ -255,22 +270,52 @@ function renderColumns(
 		if (column.autoIncrement) {
 			return `${name} INTEGER NOT NULL ${named(table.primaryKeyName)}PRIMARY KEY AUTOINCREMENT`;
 		}
-		const storage = columnStorage(type, column.name);
-		let result = `${name} ${storage.declaration}`;
-		if (!column.nullable || primaryColumn) result += ' NOT NULL';
-		if (column.unique) result += ` ${named(column.uniqueConstraintName)}UNIQUE`;
-		if (column.default !== undefined) {
-			try {
-				result += ` DEFAULT ${renderDefault(column)}`;
-			} catch (error) {
-				throw new Error(
-					`SQLite table ${JSON.stringify(table.name)}, column ${JSON.stringify(column.name)}: ${errorText(error)}`,
-					{ cause: error },
-				);
-			}
-		}
-		return result;
+		return renderColumn(table.name, column, type, primaryColumn);
 	});
+}
+
+function renderColumn(
+	table: string,
+	column: ColumnIR,
+	type: SqliteColumnType,
+	primary: boolean,
+	defaultSql?: string,
+): string {
+	const storage = columnStorage(type, column.name);
+	let result = `${quoteIdentifier(column.name)} ${storage.declaration}`;
+	if (!column.nullable || primary) result += ' NOT NULL';
+	if (column.unique) result += ` ${named(column.uniqueConstraintName)}UNIQUE`;
+	if (column.default !== undefined) {
+		try {
+			result += ` DEFAULT ${defaultSql ?? renderDefault(column)}`;
+		} catch (error) {
+			throw new Error(
+				`SQLite table ${JSON.stringify(table)}, column ${JSON.stringify(column.name)}: ${errorText(error)}`,
+				{ cause: error },
+			);
+		}
+	}
+	return result;
+}
+
+/** Use the same column spelling as CREATE TABLE, with the type guard inline. */
+export function addColumnDefinition(table: string, column: ColumnIR) {
+	const type = classifySqliteColumn(column);
+	const { declaration, guard } = columnStorage(type, column.name);
+	const defaultSql =
+		column.default === undefined ? undefined : renderDefault(column);
+	const ownGuard = guard === undefined ? undefined : guardName(column.name);
+	const inline =
+		ownGuard === undefined ? '' : ` ${named(ownGuard)}CHECK (${guard})`;
+	return {
+		sql: renderColumn(table, column, type, false, defaultSql) + inline,
+		declaration,
+		guard: ownGuard,
+		needsEmptyTable:
+			(!column.nullable &&
+				(defaultSql === undefined || defaultSql === 'NULL')) ||
+			defaultSql?.startsWith('(') === true,
+	};
 }
 
 function constraintNames(table: TableIR): Set<string> {

@@ -51,7 +51,7 @@ function tokenize(sql: string): Token[] {
 	while (offset < sql.length) {
 		const start = offset;
 		const character = sql.charAt(offset);
-		if (/[\t\n\f\r ]/.test(character)) {
+		if (character === '\uFEFF' || /[\t\n\f\r ]/.test(character)) {
 			offset++;
 			continue;
 		}
@@ -177,6 +177,91 @@ const TABLE_CONSTRAINTS = new Set([
 	'primary',
 	'unique',
 ]);
+
+/** Definitions can use SQLite's legacy single-quoted spelling for names. */
+export function sqlMentionsName(sql: string, name: string): boolean {
+	const key = sqliteName(name);
+	return tokenize(sql).some(
+		(token) => token.kind !== 'punctuation' && sqliteName(token.value) === key,
+	);
+}
+
+export function sqlMentionsColumn(expression: string, name: string): boolean {
+	const tokens = tokenize(expression);
+	const key = sqliteName(name);
+	return tokens.some(
+		(token, index) =>
+			token.kind !== 'punctuation' &&
+			// A single-quoted token after a qualifier can name a column.
+			(token.kind !== 'string' || punctuation(tokens[index - 1], '.')) &&
+			sqliteName(token.value) === key,
+	);
+}
+
+export function sqlUsesIndex(sql: string, name: string): boolean {
+	const tokens = tokenize(sql);
+	const key = sqliteName(name);
+	return tokens.some((token, index) => {
+		const identifier = tokens[index + 2];
+		return (
+			word(token, 'indexed') &&
+			word(tokens[index + 1], 'by') &&
+			identifier !== undefined &&
+			identifier.kind !== 'punctuation' &&
+			sqliteName(identifier.value) === key
+		);
+	});
+}
+
+/** Prove an explicitly qualified trigger owner and isolate its WHEN/body SQL. */
+export function qualifiedTriggerOwner(sql: string, table: string) {
+	const tokens = tokenize(sql);
+	const key = sqliteName(table);
+	for (let index = 0; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (word(token, 'when') || word(token, 'begin')) break;
+		if (!word(token, 'on') || !punctuation(tokens[index + 2], '.')) continue;
+		const schema = tokens[index + 1];
+		const target = tokens[index + 3];
+		if (schema && target && sqliteName(target.value) === key)
+			return {
+				schema: sqliteName(schema.value),
+				suffix: sql.slice(target.end),
+			};
+	}
+}
+
+export function tableColumnDefinitions(
+	sql: string,
+): ReadonlyMap<string, string> {
+	const tokens = tokenize(sql);
+	const definitions = new Map<string, string>();
+	let start =
+		tokens.findIndex((token) => token.depth === 0 && punctuation(token, '(')) +
+		1;
+	if (start === 0) return definitions;
+	for (let index = start; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (
+			token?.depth !== 1 ||
+			(!punctuation(token, ',') && !punctuation(token, ')'))
+		)
+			continue;
+		const name = tokens[start];
+		if (
+			name &&
+			(name.kind !== 'word' || !TABLE_CONSTRAINTS.has(sqliteName(name.value)))
+		) {
+			definitions.set(
+				sqliteName(name.value),
+				trimSqliteWhitespace(sql.slice(name.start, token.start)),
+			);
+		}
+		start = index + 1;
+		if (punctuation(token, ')')) break;
+	}
+	return definitions;
+}
 
 export function readTableSql(sql: string) {
 	const tokens = tokenize(sql);
