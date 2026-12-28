@@ -2201,6 +2201,117 @@ test('uses binary equality for a declared BINARY conflict key', async () => {
 	}
 });
 
+test('requires a complete and safely encoded conflict target before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const uuid = '01234567-89ab-cdef-0123-456789abcdef';
+		const definition = schema(
+			{
+				legacy: {
+					id,
+					token: {
+						type: 'uuid',
+						unique: true,
+						default: { sql: "'01234567-89AB-CDEF-0123-456789ABCDEF'" },
+					},
+				},
+				pending: { id, badge: 'integer' },
+				documents: {
+					id,
+					tags: { type: 'string', dbType: 'text[]', unique: true },
+					owner: 'integer',
+					note: 'text',
+				},
+			},
+			{
+				pending: {
+					indexes: [{ columns: ['badge'], unique: true, where: 'id > 0' }],
+				},
+				documents: {
+					uniqueConstraints: [
+						{ name: 'documents_owner_note', columns: ['owner', 'note'] },
+					],
+				},
+			},
+		);
+		database.exec(`
+			CREATE TABLE legacy(id INT PRIMARY KEY, token uuid_text UNIQUE DEFAULT '01234567-89AB-CDEF-0123-456789ABCDEF');
+			INSERT INTO legacy(id) VALUES (1);
+			CREATE TABLE pending(id INT PRIMARY KEY, badge INT);
+			CREATE UNIQUE INDEX pending_badge ON pending(badge) WHERE id > 0;
+			INSERT INTO pending VALUES (1, 5);
+			CREATE TABLE documents(id INT PRIMARY KEY, tags TEXT UNIQUE, owner INT, note TEXT, UNIQUE(owner, note));
+			INSERT INTO documents VALUES (1, '["a",null]', 1, 'Original');
+		`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+			unsupportedFeatures: 'ignore',
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		try {
+			await expect(
+				orm
+					.upsert('legacy')
+					.values({ id: 2, token: uuid })
+					.onConflict(['token'])
+					.doNothing()
+					.execute(),
+			).rejects.toThrow(
+				'Invalid upsert: A key SQL default must use the same storage representation as a bound value.',
+			);
+			await expect(
+				orm
+					.upsert('pending')
+					.values({ id: 2, badge: 5 })
+					.onConflict(['badge'])
+					.doNothing()
+					.execute(),
+			).rejects.toThrow(
+				'Invalid upsert: Use onConflict() with the columns of one declared primary key or complete unique key.',
+			);
+			await expect(
+				orm
+					.upsert('documents')
+					.values({ id: 2, tags: ['b'], owner: 1, note: 'Second' })
+					.onConflict(['owner'])
+					.doNothing()
+					.execute(),
+			).rejects.toThrow(
+				'Use onConflict() with the columns of one declared primary key or complete unique key.',
+			);
+			await expect(
+				orm
+					.upsert('documents')
+					.values([
+						{ id: 1, tags: ['a', null], owner: 1, note: 'Updated' },
+						{ id: 2, tags: ['b'], owner: 1, note: 'Second' },
+					])
+					.onConflict(['tags'])
+					.doUpdate({ note: 'Updated' })
+					.execute(),
+			).rejects.toThrow(
+				'Multiple DO UPDATE rows require integer, text or UUID conflict keys.',
+			);
+			expect(prepare).not.toHaveBeenCalled();
+		} finally {
+			prepare.mockRestore();
+		}
+		expect(database.prepare('SELECT * FROM legacy ORDER BY id').all()).toEqual([
+			{ id: 1, token: '01234567-89AB-CDEF-0123-456789ABCDEF' },
+		]);
+		expect(await orm.select('pending').all()).toStrictEqual([
+			{ id: 1, badge: 5 },
+		]);
+		expect(await orm.select('documents').orderBy('id').all()).toStrictEqual([
+			{ id: 1, tags: ['a', null], owner: 1, note: 'Original' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
 test('applies the subquery scan policy in multi-row conflict predicates', async () => {
 	const database = openSqliteDatabase();
 	try {

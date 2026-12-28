@@ -153,6 +153,15 @@ function readValue(
 	}
 }
 
+export function verifySqliteStorage(
+	table: string,
+	column: ColumnIR,
+	type: SqliteColumnType,
+	value: SQLOutputValue,
+): void {
+	readValue(table, column, type, column.name, undefined, value);
+}
+
 function disambiguatedBase(name: string): string | undefined {
 	return name.match(/^(.*):\d+$/s)?.[1];
 }

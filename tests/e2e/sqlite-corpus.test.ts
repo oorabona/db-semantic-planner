@@ -46,6 +46,7 @@ import type { Adapter } from '@dbsp/types';
 import { afterAll, expect, it, onTestFinished, vi } from 'vitest';
 import {
 	createSqliteAdapter,
+	generateDDL,
 	openSqliteDatabase,
 } from '../../packages/adapter-sqlite/src/index.js';
 import { closeTestDb, getTestPool } from './testkit/index.js';
@@ -2147,6 +2148,85 @@ it('matches ordinary writes, returned rows and stored rows on both databases', a
 			{ id: 5, team: 20, label: 'H', wide: '7' },
 			{ id: 6, team: 10, label: 'I', wide: '8' },
 			{ id: 7, team: 10, label: 'TOP', wide: '10' },
+		]);
+	}
+});
+
+it('matches conflict actions on a canonical list key on both databases', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const definition = schema({
+		documents: {
+			id: { type: 'integer', primaryKey: true },
+			tags: { type: 'string', dbType: 'text[]', unique: true },
+			note: 'text',
+		},
+	});
+	await client.query(
+		'CREATE TEMP TABLE documents (id INT PRIMARY KEY, tags text[] UNIQUE, note TEXT)',
+	);
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+	}).withSchema('pg_temp');
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const pgInsert =
+		"INSERT INTO pg_temp.documents (id, tags, note) VALUES ($1, (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.documents).tags, $2)) SELECT CASE WHEN CASE WHEN NOT (($2)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($2)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $2 ELSE NULL END), $3) ON CONFLICT (tags)";
+	const sqliteInsert =
+		'INSERT INTO "main"."documents" ("id", "tags", "note") VALUES ($1, $2, $3) ON CONFLICT ("tags")';
+	for (const [orm, insert, params, update] of [
+		[
+			pg,
+			pgInsert,
+			[3, ['a', null], 'Candidate'],
+			'DO UPDATE SET note = $4 RETURNING documents.id AS id, documents.tags AS tags, documents.note AS note',
+		],
+		[
+			sqlite,
+			sqliteInsert,
+			[3n, '["a",null]', 'Candidate'],
+			'DO UPDATE SET "note" = $4 RETURNING "documents"."id" AS "id", "documents"."tags" AS "tags", "documents"."note" AS "note"',
+		],
+	] as const) {
+		await orm
+			.insert('documents')
+			.values({ id: 1, tags: ['a', null], note: 'Old' })
+			.execute();
+		await orm
+			.insert('documents')
+			.values({ id: 2, tags: ['a'], note: 'Short' })
+			.execute();
+		const write = orm
+			.upsert('documents')
+			.values({ id: 3, tags: ['a', null], note: 'Candidate' })
+			.onConflict(['tags']);
+		const ignored = write.doNothing();
+		const ignoredSql = ignored.dump();
+		expect([ignoredSql.sql, ignoredSql.params]).toStrictEqual([
+			`${insert} DO NOTHING`,
+			params,
+		]);
+		expect(await ignored.affectedRows()).toBe(0);
+		const updated = write
+			.doUpdate({ note: 'Updated' })
+			.returning(['id', 'tags', 'note']);
+		const updatedSql = updated.dump();
+		expect([updatedSql.sql, updatedSql.params]).toStrictEqual([
+			`${insert} ${update}`,
+			[...params, 'Updated'],
+		]);
+		expect(await updated.execute()).toStrictEqual([
+			{ id: 1, tags: ['a', null], note: 'Updated' },
+		]);
+		expect(await orm.select('documents').orderBy('id').all()).toStrictEqual([
+			{ id: 1, tags: ['a', null], note: 'Updated' },
+			{ id: 2, tags: ['a'], note: 'Short' },
 		]);
 	}
 });

@@ -18,13 +18,13 @@ import { compareSchemata, generateDDL, introspect, openSqliteDatabase } from '@d
 const employees = schema({
   employees: {
     id: { type: 'integer', autoIncrement: true },
-    name: 'string',
+    name: { type: 'string', unique: true, default: 'Ada' },
   },
 });
 const database = openSqliteDatabase();
 try {
   for (const statement of generateDDL(employees.model)) database.exec(statement);
-  database.prepare('INSERT INTO employees (name) VALUES (?)').run('Ada');
+  database.exec('INSERT INTO employees DEFAULT VALUES');
   const observed = introspect(database);
   const { changes, refusals } = compareSchemata(employees.model, observed);
   if (changes.length || refusals.length) throw new Error('The schema differs');
@@ -47,15 +47,30 @@ declarations, raw default text and generated storage CHECKs remain in
 `sqlite` alongside the ordinary model. A table with an unread column is
 present in those facts even when it is absent from the model's `tables`.
 
-Decimal columns in primary keys, unique constraints, unique indexes and
-foreign keys require a declared scale such as `numeric(12,2)`. The adapter
-encodes writes and literal defaults as fixed-scale text. When a migration adds
-a scale to an unscaled decimal column, the rebuild encodes the copied values
-at the declared scale and rolls back if the new key would contain duplicates.
-For a SQL default on a decimal key, use a canonical text literal such as
-`'1.00'` for `numeric(12,2)`. Schema generation and migration refuse unscaled
-decimal keys and SQL defaults whose representation cannot be verified. Check
-mode also reports these in existing managed tables.
+For primary keys, unique constraints, unique indexes and foreign keys, DBSP
+encodes bound assignments and verifies that defaults use the same encoding.
+When writing through native SQLite or retaining historical rows, preserve
+that encoding in the stored values. Use the typed default, or a SQL literal
+that already has the stored representation. A UUID literal uses
+lowercase text, and an integer uses plain decimal digits with an optional sign.
+Declare a scale for a decimal key and match it in SQL literals,
+such as `'1.00'` for `numeric(12,2)`. Use a scalar column as the key when
+storing a JSON or JSONB document.
+A partial-index predicate runs in SQLite as written, so compare a UUID, date
+or decimal with the text DBSP stores.
+
+When a decimal declaration changes, a rebuild encodes retained values for the
+destination precision and scale. The migration rolls back if a value falls
+outside the new range, a unique key would contain duplicates, or a retained
+value does not fit another changed column type.
+
+For a different key encoding, remove the key first. Use the native SQLite
+connection in a separate transaction to normalize stored values and resolve
+duplicates. Then change the type without the key and install the new key. Use
+a replacement column if the existing type cannot hold the target encoding.
+Use the same repair sequence for a noncanonical default and replace that
+default when removing the key. Keep a primary key during the repair if the
+table uses `WITHOUT ROWID`.
 
 `compareSchemata` reports structural changes from an authored model and a
 snapshot produced by `introspect`. Check both `changes` and `refusals` before
