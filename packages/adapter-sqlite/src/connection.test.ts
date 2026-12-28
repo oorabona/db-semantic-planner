@@ -505,6 +505,8 @@ test.each(['direct', 'worker'] as const)(
 	async (mode) => {
 		const fixture = await connectionFixture(mode, createTable);
 		const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+		const transport =
+			mode === 'worker' ? vi.spyOn(Worker.prototype, 'postMessage') : undefined;
 		try {
 			for (const sql of ['BEGIN IMMEDIATE', 'SAVEPOINT manual']) {
 				await expect(orm.sql(sql).execute()).rejects.toThrow(
@@ -520,19 +522,54 @@ test.each(['direct', 'worker'] as const)(
 					await tx.sql('COMMIT').execute();
 				}),
 			).rejects.toThrow('The raw statement ended this SQLite transaction');
-			expect(
-				await orm
-					.sql('SELECT id, name, ? AS blob FROM employees', [
-						Uint8Array.of(0, 1, 255),
-					])
-					.all(),
-			).toEqual([{ id: 1n, name: 'Ada', blob: Uint8Array.of(0, 1, 255) }]);
+			transport?.mockClear();
+			const sql =
+				'SELECT id, name, ? AS blob, 9007199254740993 AS large, 1.25 AS decimal, NULL AS absent FROM employees';
+			expect(await orm.sql(sql, [Uint8Array.of(0, 1, 255)]).all()).toEqual([
+				{
+					id: 1n,
+					name: 'Ada',
+					blob: Uint8Array.of(0, 1, 255),
+					large: 9007199254740993n,
+					decimal: 1.25,
+					absent: null,
+				},
+			]);
+			if (transport) {
+				expect(transport).toHaveBeenCalledTimes(1);
+				expect(transport.mock.calls[0]?.[0]).toMatchObject({
+					command: 'statement',
+					args: [false, { kind: 'raw', sql }],
+				});
+				transport.mockClear();
+			}
 			const query = orm.select('employees').where(eq('id', 1));
-			expect(await query.explain()).toBe(
-				'SEARCH main.employees USING INTEGER PRIMARY KEY (rowid=?)',
-			);
+			const detail =
+				'SEARCH main.employees USING INTEGER PRIMARY KEY (rowid=?)';
+			expect(await query.explain()).toBe(detail);
+			expect(await query.explain({ format: 'json' })).toEqual([
+				{ id: 2, parent: 0, notused: 33, detail },
+			]);
+			if (transport) {
+				expect(transport).toHaveBeenCalledTimes(2);
+				for (const [message] of transport.mock.calls) {
+					expect(message).toMatchObject({
+						command: 'statement',
+						args: [false, { kind: 'plan', parameters: { $1: 1n } }],
+					});
+				}
+				transport.mockClear();
+			}
 			expect(await query.all()).toStrictEqual([{ id: 1, name: 'Ada' }]);
+			if (transport) {
+				expect(transport).toHaveBeenCalledTimes(1);
+				expect(transport.mock.calls[0]?.[0]).toMatchObject({
+					command: 'statement',
+					args: [false, { kind: 'compiled' }],
+				});
+			}
 		} finally {
+			transport?.mockRestore();
 			await fixture.dispose();
 		}
 	},
@@ -678,33 +715,46 @@ test('uses the caller’s foreign-key setting and restores the original read-onl
 	]);
 });
 
-test('returns the affected rows of each queued write with or without a projection', async (test) => {
-	const database = openSqliteDatabase();
-	test.onTestFinished(() => database.close());
-	createTable(database);
-	const orm = createOrm({
-		schema: employees,
-		adapter: createSqliteAdapter(database),
-	});
-	const projected = orm
-		.insert('employees')
-		.values([
-			{ id: 1, name: 'A' },
-			{ id: 2, name: 'B' },
-		])
-		.returning(['id']);
-	const plain = orm.insert('employees').values({ id: 3, name: 'C' });
-	await expect(
-		Promise.all([projected.affectedRows(), plain.affectedRows()]),
-	).resolves.toStrictEqual([2, 1]);
-	await expect(
-		orm.select('employees').orderBy('id').all(),
-	).resolves.toStrictEqual([
-		{ id: 1, name: 'A' },
-		{ id: 2, name: 'B' },
-		{ id: 3, name: 'C' },
-	]);
-});
+test.each(['direct', 'worker'] as const)(
+	'returns the affected rows of each queued write on a %s connection',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, createTable);
+		try {
+			const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+			const projected = orm
+				.insert('employees')
+				.values([
+					{ id: 1, name: 'A' },
+					{ id: 2, name: 'B' },
+				])
+				.returning(['id']);
+			const plain = orm.insert('employees').values({ id: 3, name: 'C' });
+			await expect(
+				Promise.all([projected.affectedRows(), plain.affectedRows()]),
+			).resolves.toStrictEqual([2, 1]);
+			await expect(
+				orm.select('employees').orderBy('id').all(),
+			).resolves.toStrictEqual([
+				{ id: 1, name: 'A' },
+				{ id: 2, name: 'B' },
+				{ id: 3, name: 'C' },
+			]);
+			const purged = orm.delete('employees').where(eq('name', 'missing'));
+			await expect(purged.affectedRows()).resolves.toBe(0);
+			const updated = orm.updateAll('employees').set({ name: 'B' });
+			await expect(updated.affectedRows()).resolves.toBe(3);
+			await expect(
+				orm.select('employees').orderBy('id').all(),
+			).resolves.toStrictEqual([
+				{ id: 1, name: 'B' },
+				{ id: 2, name: 'B' },
+				{ id: 3, name: 'B' },
+			]);
+		} finally {
+			await fixture.dispose();
+		}
+	},
+);
 
 test('consumes the native transaction receipt without reading the handle again', async (test) => {
 	const database = openSqliteDatabase();
@@ -987,62 +1037,78 @@ test('allows an async hook to finish but rejects its SQL once the scope has expi
 	}
 });
 
-test('rejects unsupported options and restores a borrowed connection after read-only and failed commits', async () => {
-	const database = openSqliteDatabase();
-	try {
-		createTable(database);
-		database.exec(
-			'CREATE TABLE jobs (employee INTEGER REFERENCES employees(id) DEFERRABLE INITIALLY DEFERRED)',
-		);
-		const definition = schema({
-			...employees.definition,
-			jobs: { employee: 'integer' },
+test.each(['direct', 'worker'] as const)(
+	'rejects unsupported options and restores a %s connection after read-only and failed commits',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) => {
+			createTable(database);
+			database.exec(
+				'CREATE TABLE jobs (employee INTEGER REFERENCES employees(id) DEFERRABLE INITIALLY DEFERRED)',
+			);
 		});
-		const orm = createOrm({
-			schema: definition,
-			adapter: createSqliteAdapter(database),
-		});
-		const callback = vi.fn(async () => {});
-		await expect(
-			orm.transaction(callback, { signal: AbortSignal.abort() }),
-		).rejects.toThrow('signal');
-		await expect(
-			orm.transaction(callback, { readOnly: true, lockTimeoutMs: 0 }),
-		).rejects.toThrow('lockTimeoutMs');
-		expect(callback).not.toHaveBeenCalled();
-		await orm.transaction(
-			async (tx) => {
-				await expect(
-					tx.insert('employees').values({ id: 1, name: 'Read only' }).execute(),
-				).rejects.toThrow(/readonly/i);
-				expect(await tx.select('employees').all()).toStrictEqual([]);
-			},
-			{ readOnly: true, isolationLevel: 'repeatable read' },
-		);
-		expect(database.prepare('PRAGMA query_only').get()?.query_only).toBe(0);
-		await expect(
-			orm.transaction(async (tx) => {
-				await tx.insert('jobs').values({ employee: 99 }).execute();
-			}),
-		).rejects.toThrow('FOREIGN KEY constraint failed');
-		expect(database.isTransaction).toBe(false);
-		await orm.transaction(
-			async (tx) => {
-				await tx
-					.insert('employees')
-					.values({ id: 2, name: 'Writable' })
-					.execute();
-			},
-			{ readOnly: false, isolationLevel: 'read committed' },
-		);
-		expect(await orm.select('employees').all()).toStrictEqual([
-			{ id: 2, name: 'Writable' },
-		]);
-		expect(await orm.select('jobs').all()).toStrictEqual([]);
-	} finally {
-		database.close();
-	}
-});
+		try {
+			const definition = schema({
+				...employees.definition,
+				jobs: { employee: 'integer' },
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: fixture.adapter,
+			});
+			const callback = vi.fn(async () => {});
+			for (const options of [
+				{ signal: AbortSignal.abort() },
+				{ statementTimeoutMs: 1 },
+				{ transactionTimeoutMs: 1 },
+				{ idleInTransactionTimeoutMs: 1 },
+			]) {
+				await expect(orm.transaction(callback, options)).rejects.toThrow(
+					Object.keys(options)[0]!,
+				);
+			}
+			await expect(
+				orm.transaction(callback, { readOnly: true, lockTimeoutMs: 0 }),
+			).rejects.toThrow('lockTimeoutMs');
+			expect(callback).not.toHaveBeenCalled();
+			await orm.transaction(
+				async (tx) => {
+					await expect(
+						tx
+							.insert('employees')
+							.values({ id: 1, name: 'Read only' })
+							.execute(),
+					).rejects.toThrow(/readonly/i);
+					expect(await tx.select('employees').all()).toStrictEqual([]);
+				},
+				{ readOnly: true, isolationLevel: 'repeatable read' },
+			);
+			expect(await orm.sql('PRAGMA query_only').all()).toEqual([
+				{ query_only: 0n },
+			]);
+			await expect(
+				orm.transaction(async (tx) => {
+					await tx.insert('jobs').values({ employee: 99 }).execute();
+				}),
+			).rejects.toThrow('FOREIGN KEY constraint failed');
+			if (mode === 'direct') expect(fixture.database.isTransaction).toBe(false);
+			await orm.transaction(
+				async (tx) => {
+					await tx
+						.insert('employees')
+						.values({ id: 2, name: 'Writable' })
+						.execute();
+				},
+				{ readOnly: false, isolationLevel: 'read committed' },
+			);
+			expect(await orm.select('employees').all()).toStrictEqual([
+				{ id: 2, name: 'Writable' },
+			]);
+			expect(await orm.select('jobs').all()).toStrictEqual([]);
+		} finally {
+			await fixture.dispose();
+		}
+	},
+);
 
 test('decodes the result shape after SQLite reprepares a read for new schema', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-output-schema-'));
@@ -1477,9 +1543,21 @@ test('drains accepted SQLite work when closing an owned adapter', async () => {
 			);
 			started.release();
 			await release.ready;
-			await tx.insert('employees').values({ id: 1, name: 'Ada' }).execute();
+			await expect(
+				Promise.race([owned.close(), setTimeout(1000, 'pending')]),
+			).rejects.toThrow('Use the SQLite transaction callback');
+			await tx.transaction((child) =>
+				child.insert('employees').values({ id: 1, name: 'Ada' }).execute(),
+			);
 		});
 		await Promise.race([started.ready, first]);
+		const second = orm.transaction(async (tx) => {
+			await tx.insert('employees').values({ id: 2, name: 'Bo' }).execute();
+		});
+		expect(owned.executionAvailable?.()).toBe(true);
+		expect(owned.connectionAvailability).toEqual({ status: 'available' });
+		const closed = owned.close();
+		expect(owned.close()).toBe(closed);
 		const other = createOrm({
 			schema: employees,
 			adapter: createBuiltAdapter(database),
@@ -1498,16 +1576,13 @@ test('drains accepted SQLite work when closing an owned adapter', async () => {
 		]);
 		if (!finished)
 			throw new Error('Closing a busy worker blocked another transaction.');
-		const second = orm.transaction(async (tx) => {
-			await tx.insert('employees').values({ id: 2, name: 'Bo' }).execute();
-		});
-		const closed = owned.close();
-		expect(owned.close()).toBe(closed);
 		await expect(orm.select('employees').all()).rejects.toThrow(
 			'closing or closed',
 		);
 		release.release();
 		await Promise.all([first, second, closed]);
+		expect(owned.executionAvailable?.()).toBe(true);
+		expect(owned.connectionAvailability).toEqual({ status: 'available' });
 		expect(
 			database.prepare('SELECT id, name FROM employees ORDER BY id').all(),
 		).toEqual([
@@ -1517,6 +1592,28 @@ test('drains accepted SQLite work when closing an owned adapter', async () => {
 	} finally {
 		release.release();
 		await fixture.dispose();
+	}
+});
+
+test('shares the close of an idle worker from another connection transaction', async () => {
+	const { createSqliteAdapter: openOwned } = await import(
+		'@dbsp/adapter-sqlite'
+	);
+	const first = openOwned(':memory:');
+	const second = openOwned(':memory:');
+	try {
+		const orm = createOrm({ schema: employees, adapter: first });
+		const other = createOrm({ schema: employees, adapter: second });
+		await orm.sql('CREATE TABLE employees (id INTEGER PRIMARY KEY)').execute();
+		expect(await other.sql('SELECT name FROM sqlite_schema').all()).toEqual([]);
+		await orm.transaction(async () => {
+			const closed = second.close();
+			const repeated = second.close();
+			await Promise.all([closed, repeated]);
+			expect(repeated).toBe(closed);
+		});
+	} finally {
+		await Promise.all([first.close(), second.close()]);
 	}
 });
 
@@ -1690,6 +1787,7 @@ test('rejects accepted and future SQLite operations after the worker exits durin
 	const release = latch();
 	const callbackFinished = latch();
 	let resumedOutcome: unknown;
+	let resumedInTransaction: boolean | undefined;
 	const send = Worker.prototype.postMessage;
 	let worker: Worker | undefined;
 	const transport = vi
@@ -1703,6 +1801,7 @@ test('rejects accepted and future SQLite operations after the worker exits durin
 			await tx.insert('employees').values({ id: 1, name: 'Pending' }).execute();
 			started.release();
 			await release.ready;
+			resumedInTransaction = tx.inTransaction;
 			resumedOutcome = await tx
 				.select('employees')
 				.all()
@@ -1738,12 +1837,15 @@ test('rejects accepted and future SQLite operations after the worker exits durin
 		expect(queued.reason).toBe(reason);
 		expect(closing.reason).toBe(reason);
 		expect(queuedMigration.reason).toBe(reason);
+		expect(owned.executionAvailable?.()).toBe(true);
+		expect(owned.connectionAvailability).toEqual({ status: 'available' });
 		await expect(orm.select('employees').all()).rejects.toBe(reason);
 		await expect(migrateSqlite(owned, { schema: employees })).rejects.toBe(
 			reason,
 		);
 		release.release();
 		await callbackFinished.ready;
+		expect(resumedInTransaction).toBe(false);
 		expect(resumedOutcome).toBe(reason);
 		expect(
 			fixture.database.prepare('SELECT id, name FROM employees').all(),

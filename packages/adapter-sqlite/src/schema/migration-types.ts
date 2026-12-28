@@ -104,6 +104,7 @@ export class SqliteMigrateRefusalError extends Error {
 			| 'application-step-changed'
 			| 'application-step-failed'
 			| 'receipt-conflict'
+			| 'migration-committed-cleanup-failed'
 			| 'migration-failed',
 		message: string,
 		readonly address?: {

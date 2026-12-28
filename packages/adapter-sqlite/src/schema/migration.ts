@@ -472,8 +472,14 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 			},
 		);
 	} catch (cause) {
-		if (activePort?.failure && !(cause instanceof SqliteMigrationCommitted))
-			throw activePort.failure;
+		if (cause instanceof SqliteMigrationCommitted)
+			throw new SqliteMigrateRefusalError(
+				'migration-committed-cleanup-failed',
+				cause.message,
+				undefined,
+				{ cause },
+			);
+		if (activePort?.failure) throw activePort.failure;
 		if (cause instanceof SqliteMigrateRefusalError) throw cause;
 		throw new SqliteMigrateRefusalError(
 			'migration-failed',

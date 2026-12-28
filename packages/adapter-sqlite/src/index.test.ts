@@ -167,6 +167,11 @@ test('the exported compile-only factory does not construct DatabaseSync', () => 
 		orm.update('employees').set({ name: 'Bea' }).where(eq('id', 1)).dump();
 		orm.delete('employees').where(eq('id', 1)).dump();
 		orm.upsert('employees').values({ id: 1, name: 'Bo' }).onConflict(['id']).doNothing().dump();
+		const unavailable = /created without a connection/;
+		await assert.rejects(() => read.all(), unavailable);
+		await assert.rejects(() => orm.sql('SELECT 1').all(), unavailable);
+		await assert.rejects(() => read.explain(), unavailable);
+		await assert.rejects(() => orm.transaction(() => { throw new Error('transaction callback ran'); }), unavailable);
 		assert.deepEqual([databaseAttempts, workerAttempts], [1, 1]);
 	`,
 		],
@@ -177,10 +182,11 @@ test('the exported compile-only factory does not construct DatabaseSync', () => 
 
 const packagePath = fileURLToPath(new URL('../', import.meta.url));
 
-function nodeOutput(args: string[]): string {
+function nodeOutput(args: string[], env?: NodeJS.ProcessEnv): string {
 	return execFileSync(process.execPath, args, {
 		cwd: packagePath,
 		encoding: 'utf8',
+		env,
 		timeout: 10_000,
 	}).trim();
 }
@@ -273,8 +279,10 @@ test('reports the native opening failure before pending SQLite writes can run', 
 		message: 'SQLite worker failed: unable to open database file',
 		cause: { code: 'ERR_SQLITE_ERROR', errcode: 14 },
 	});
-	expect(read).toEqual({ status: 'rejected', reason: write.reason });
-	expect(closing).toEqual({ status: 'rejected', reason: write.reason });
+	if (read.status !== 'rejected' || closing.status !== 'rejected')
+		throw new Error('Expected the queued read and close to fail.');
+	expect(read.reason).toBe(write.reason);
+	expect(closing.reason).toBe(write.reason);
 	await expect(orm.sql('SELECT 1').all()).rejects.toBe(write.reason);
 });
 
@@ -293,9 +301,20 @@ test('loads the built worker from ESM and an idle adapter lets the process exit'
 });
 
 test('loads the built worker with require and closes it from CommonJS', () => {
-	const output = nodeOutput([
-		'--eval',
-		`
+	// The native worker runs outside the Vitest coverage session.
+	const env = process.env.DBSP_COVERAGE
+		? {
+				...process.env,
+				NODE_V8_COVERAGE: join(
+					packagePath,
+					'../../coverage/profiles/adapter-sqlite/native',
+				),
+			}
+		: undefined;
+	const output = nodeOutput(
+		[
+			'--eval',
+			`
 		const { createSqliteAdapter, introspect } = require('@dbsp/adapter-sqlite');
 		(async () => {
 			const adapter = createSqliteAdapter(':memory:');
@@ -304,8 +323,46 @@ test('loads the built worker with require and closes it from CommonJS', () => {
 			console.log('closed');
 		})().catch(error => { console.error(error); process.exitCode = 1; });
 	`,
-	]);
+		],
+		env,
+	);
 	expect(output).toBe('0\nclosed');
+});
+
+test('opens a temporary database and keeps the configured file journal', async (test) => {
+	const { createSqliteAdapter: openOwned } = await import(
+		'@dbsp/adapter-sqlite'
+	);
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-journal-'));
+	test.onTestFinished(() =>
+		rmSync(directory, { recursive: true, force: true }),
+	);
+	const path = join(directory, 'owned.sqlite');
+	const database = openSqliteDatabase(path);
+	try {
+		expect(database.prepare('PRAGMA journal_mode=wal').all()).toEqual([
+			{ journal_mode: 'wal' },
+		]);
+	} finally {
+		database.close();
+	}
+	const temporary = openOwned('');
+	const file = openOwned(path);
+	try {
+		const tempOrm = createOrm({ schema: employees, adapter: temporary });
+		const fileOrm = createOrm({ schema: employees, adapter: file });
+		expect(await tempOrm.sql('PRAGMA database_list').all()).toEqual([
+			{ seq: 0n, name: 'main', file: '' },
+		]);
+		expect(await tempOrm.sql('PRAGMA journal_mode').all()).toEqual([
+			{ journal_mode: 'delete' },
+		]);
+		expect(await fileOrm.sql('PRAGMA journal_mode').all()).toEqual([
+			{ journal_mode: 'wal' },
+		]);
+	} finally {
+		await Promise.all([temporary.close(), file.close()]);
+	}
 });
 
 test('keeps a built worker referenced between messages in migration and transaction callbacks', () => {

@@ -119,6 +119,25 @@ it.each(['direct', 'worker'] as const)(
 		const definition = schema({
 			employees: { id, name: { type: 'text', default: defaultName } },
 		});
+		const preview = migrate(target, { schema: definition }, { mode: 'check' });
+		defaultName.sql = "'Changed before preview finished'";
+		await expect(preview).resolves.toMatchObject({
+			kind: 'would-apply',
+			steps: [
+				{
+					kind: 'create_table',
+					table: 'employees',
+					sql: `CREATE TABLE "main"."employees" (
+  "id" INT NOT NULL,
+  "name" TEXT NOT NULL DEFAULT ('Ada'),
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+);`,
+				},
+			],
+		});
+		expect(catalogue(database)).toEqual([]);
+		defaultName.sql = "'Ada'";
 		const pending = migrate(target, { schema: definition });
 		defaultName.sql = "'Changed after submission'";
 		await expect(pending).resolves.toStrictEqual({
@@ -1847,10 +1866,11 @@ describe('SQLite migration', () => {
 	it.each(['direct', 'worker'] as const)(
 		'blocks writes in inspections on a %s connection and leaves a healthy assert without storage',
 		async (using) => {
-			const { database, target, migrate } = await migrationFixture(
+			const { database, target, migrate, adapter } = await migrationFixture(
 				{ onTestFinished },
 				using,
 			);
+			const orm = createOrm({ schema: initialSchema, adapter: adapter() });
 			const before = catalogue(database);
 			const assert: SqliteMigrateProgram<typeof initialSchema.definition> = {
 				schema: initialSchema,
@@ -1879,7 +1899,9 @@ describe('SQLite migration', () => {
 					address: { stepId: 'read' },
 					message: expect.stringContaining('readonly'),
 				});
-				expect(database.prepare('PRAGMA query_only').get()?.query_only).toBe(0);
+				expect(await orm.sql('PRAGMA query_only').all()).toEqual([
+					{ query_only: 0n },
+				]);
 			}
 			const healthy = {
 				...assert,
@@ -1953,12 +1975,21 @@ describe('SQLite migration', () => {
 		},
 	);
 
-	it.each([false, true])(
-		'refuses raw SQL before prepare in migration callbacks (savepoint: %s)',
-		async (nested) => {
-			const database = fixture({ onTestFinished });
+	it.each([
+		['direct', false],
+		['direct', true],
+		['worker', false],
+		['worker', true],
+	] as const)(
+		'refuses raw SQL in %s migration callbacks (savepoint: %s)',
+		async (mode, nested) => {
+			const { database, target, migrate } = await migrationFixture(
+				{ onTestFinished },
+				mode,
+			);
 			const before = catalogue(database);
-			const prepare = vi.spyOn(database, 'prepare');
+			const prepare =
+				mode === 'direct' ? vi.spyOn(database, 'prepare') : undefined;
 			const definition = schema({
 				employees: {
 					id,
@@ -1967,8 +1998,8 @@ describe('SQLite migration', () => {
 				},
 			});
 			await expect(
-				migrateSqlite(
-					database,
+				migrate(
+					target,
 					{
 						schema: definition,
 						steps: [
@@ -1997,11 +2028,12 @@ describe('SQLite migration', () => {
 				address: { stepId: 'inspect' },
 				message: expect.stringContaining('Native SQL'),
 			});
-			expect(prepare).not.toHaveBeenCalledWith('PRAGMA query_only=OFF');
+			if (prepare)
+				expect(prepare).not.toHaveBeenCalledWith('PRAGMA query_only=OFF');
 			expect(catalogue(database)).toStrictEqual(before);
 			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
 			await expect(
-				migrateSqlite(database, {
+				migrate(target, {
 					schema: definition,
 					steps: [
 						{
@@ -2031,7 +2063,7 @@ describe('SQLite migration', () => {
 				address: { stepId: 'write' },
 				message: expect.stringContaining('Native SQL'),
 			});
-			expect(prepare).not.toHaveBeenCalledWith('COMMIT');
+			if (prepare) expect(prepare).not.toHaveBeenCalledWith('COMMIT');
 			expect(catalogue(database)).toStrictEqual(before);
 			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
 		},
@@ -3818,7 +3850,7 @@ describe('SQLite table replacement', () => {
 			await expect(
 				built.migrateSqlite(owned, { schema: replacement }),
 			).rejects.toMatchObject({
-				code: 'migration-failed',
+				code: 'migration-committed-cleanup-failed',
 				message: expect.stringContaining(
 					'SQLite migration committed and connection settings could not be restored.',
 				),
@@ -4308,7 +4340,7 @@ describe('SQLite table replacement', () => {
 		});
 		try {
 			await expect(migrateSqlite(database, target)).rejects.toMatchObject({
-				code: 'migration-failed',
+				code: 'migration-committed-cleanup-failed',
 				message: expect.stringContaining('migration committed'),
 			});
 		} finally {

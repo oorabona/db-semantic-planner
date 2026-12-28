@@ -41,6 +41,9 @@ const inRepository = (path) => path.slice(Math.max(0, path.search(/packages\/[^/
 const results = await new CoverageReport({
 	baseDir: root,
 	inputDir: profiles,
+	dataDir: resolve(profileRoot, 'adapter-sqlite/native'),
+	// The native profile also includes dependencies measured by the existing raw profiles.
+	entryFilter: ({ url }) => url.endsWith('/packages/adapter-sqlite/dist/worker-entry.js'),
 	outputDir: resolve(root, 'coverage/report'),
 	reports: ['v8-json'],
 	sourceFilter: (path) => shipped.has(inRepository(path)),

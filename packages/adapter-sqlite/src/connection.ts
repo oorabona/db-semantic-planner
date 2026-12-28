@@ -123,7 +123,6 @@ export class SqliteConnection {
 	private readonly queue = new Queue();
 	private unusable?: Error;
 	private rebuilding = false;
-	private closed = false;
 	private closing?: Promise<void>;
 
 	constructor(
@@ -174,7 +173,7 @@ export class SqliteConnection {
 				'Use the SQLite transaction callback’s tx for this connection.',
 			);
 		if (
-			(this.queue.pending || (this.closing && !this.closed)) &&
+			this.queue.pending &&
 			context &&
 			[...context.values()].some((item) => item.hasOpenScope())
 		) {
@@ -190,9 +189,7 @@ export class SqliteConnection {
 		} catch (error) {
 			return Promise.reject(error);
 		}
-		this.closing ??= this.port.close(this.queue.drain()).finally(() => {
-			this.closed = true;
-		});
+		this.closing ??= this.port.close(this.queue.drain());
 		return this.closing;
 	}
 

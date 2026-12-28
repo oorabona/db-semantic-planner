@@ -38,6 +38,8 @@ or CommonJS `require`.
 
 A worker failure ends the adapter. The error indicates when a commit or a
 raw SQL statement may have run before the worker lost its acknowledgement.
+`close()` refuses new root work, and the availability checks still describe the
+adapter as configured for execution.
 
 In a driver probe on Node 24 and 26, 10,000 individually awaited inserts in
 one transaction took about 0.08 ms per write on the worker and 0.01 ms direct.
@@ -169,6 +171,9 @@ The owned worker uses SQLite's native lock wait. A borrowed connection uses
 cooperative retries on the caller's event loop. `no-drift` means the schema
 and steps have no pending work. Use
 `PRAGMA foreign_key_check` to inspect existing rows for foreign key violations.
+`migration-committed-cleanup-failed` means the changes committed and the
+connection settings could not be restored. Open a new connection before
+running more work.
 
 ```js
 import { schema } from '@dbsp/core';
