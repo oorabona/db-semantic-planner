@@ -3871,7 +3871,7 @@ test('stores the same statement clock for defaults and explicit now assignments'
 	}
 });
 
-test('keeps returned columns, schema selection, and unavailable batch sources at adapter entry points', async () => {
+test('compiles returned columns, schema selection and batch sources at adapter entry points', async () => {
 	const database = openSqliteDatabase();
 	try {
 		const adapter = createSqliteAdapter(database);
@@ -3935,28 +3935,554 @@ test('keeps returned columns, schema selection, and unavailable batch sources at
 				schemaName: 'archive',
 			}),
 		).toThrow(schemaRefusal);
-		expect(() => fromBatch.dump()).toThrow(
-			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
-		);
+		const batchRange =
+			'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "batch"';
+		const batchDump = fromBatch.dump();
+		expect([batchDump.sql, batchDump.params]).toStrictEqual([
+			`SELECT "batch".* FROM ${batchRange}`,
+			['[["1"]]'],
+		]);
 		const joined = orm
 			.select('employees')
-			.join(batch, { on: eq('employees.id', exprRef('batch.id')) });
-		expect(() => joined.dump()).toThrow(
-			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
-		);
+			.join(batch, { on: eq('employees.id', exprRef('batch.id')) })
+			.columns([exprRef('employees.id').as('id')]);
+		const joinDump = joined.dump();
+		expect([joinDump.sql, joinDump.params]).toStrictEqual([
+			`SELECT "employees"."id" AS "id" FROM "main"."employees" JOIN ${batchRange} ON "employees"."id" = "batch"."id"`,
+			['[["1"]]'],
+		]);
 		const bound = orm
 			.withCte('picked')
 			.as(joined)
 			.query((from) => from.select('picked'));
-		expect(() => bound.dump()).toThrow(
-			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
-		);
+		expect(() => bound.dump()).toThrow('Join in a named read producer');
 		expect(prepare).not.toHaveBeenCalled();
-		database.exec('CREATE TABLE employees(id INT PRIMARY KEY)');
+		database.exec(`CREATE TABLE employees(id INT PRIMARY KEY);
+			CREATE TABLE json_each(id INT PRIMARY KEY);`);
 		expect(await adapter.execute(aliased)).toStrictEqual([{ employeeId: 1 }]);
+		expect(await fromBatch.all()).toStrictEqual([{ id: 1 }]);
+		expect(await joined.all()).toStrictEqual([{ id: 1 }]);
 	} finally {
 		database.close();
 	}
+});
+
+test('checks named upsert proposals using every component of the conflict key', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const fields = {
+		team: 'text',
+		code: { type: 'integer', nullable: true },
+		label: 'text',
+	} as const;
+	const definition = schema(
+		{ incoming: fields, archive: fields },
+		{
+			archive: {
+				uniqueConstraints: [{ name: 'archive_key', columns: ['team', 'code'] }],
+			},
+		},
+	);
+	database.exec(`CREATE TABLE incoming(team TEXT, code INT, label TEXT);
+		CREATE TABLE archive(team TEXT, code INT, label TEXT, UNIQUE(team, code));
+		INSERT INTO incoming VALUES ('A', 1, 'a1'), ('A', 2, 'a2'), ('B', 1, 'b1'), ('A', NULL, 'null1'), ('A', NULL, 'null2');`);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const fieldsToWrite = ['team', 'code', 'label'] as const;
+	const named = () =>
+		orm.withCte('picked').as(orm.select('incoming').columns(fieldsToWrite));
+	const query = () =>
+		named().query((db) =>
+			db
+				.upsert('archive')
+				.from('picked', { columns: fieldsToWrite })
+				.onConflict(['team', 'code'])
+				.doUpdate()
+				.returning(fieldsToWrite),
+		);
+	const expected = [
+		{ team: 'A', code: 1, label: 'a1' },
+		{ team: 'A', code: 2, label: 'a2' },
+		{ team: 'B', code: 1, label: 'b1' },
+		{ team: 'A', code: null, label: 'null1' },
+		{ team: 'A', code: null, label: 'null2' },
+	];
+	expect(
+		(await query().execute()).sort((left, right) =>
+			left.label.localeCompare(right.label),
+		),
+	).toStrictEqual(expected);
+	database.exec("INSERT INTO incoming VALUES ('B', 1, 'later')");
+	await expect(query().execute()).rejects.toThrow(
+		'SQLite upsert source repeats a conflict key (team, code)',
+	);
+	expect(await orm.select('archive').orderBy('label').all()).toStrictEqual(
+		expected,
+	);
+	const missing = () =>
+		named().query((db) =>
+			db
+				.upsert('archive')
+				.from('picked', { columns: ['team', 'label'] })
+				.onConflict(['team', 'code'])
+				.doUpdate(),
+		);
+	expect(() => missing().dump()).toThrow(
+		'The source omits conflict column "code". Select that column in the source.',
+	);
+	const withoutKey = named().query((db) =>
+		db
+			.upsert('archive')
+			.from('picked', { columns: ['team', 'label'] })
+			.where(eq('label', 'later'))
+			.onConflict(['team', 'code'])
+			.doNothing()
+			.returning(fieldsToWrite),
+	);
+	expect(await withoutKey.execute()).toStrictEqual([
+		{ team: 'B', code: null, label: 'later' },
+	]);
+});
+
+test('uses source types and the issuer default filter when inserting a batch', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE employees(id INT PRIMARY KEY, label TEXT, document JSONB_TEXT);
+		CREATE TABLE eligibility(id INT PRIMARY KEY, enabled INT);
+		INSERT INTO eligibility VALUES (1, 1), (2, 0);`);
+	const definition = schema(
+		{
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				label: 'text',
+				document: { type: 'jsonb', nullable: true },
+			},
+			eligibility: { id: 'integer', enabled: 'boolean' },
+		},
+		undefined,
+		{ defaultFilters: { eligibility: eq('enabled', true) } },
+	);
+	const beforeRead = vi.fn();
+	const beforeWrite = vi.fn();
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+		hooks: createHookManager()
+			.beforeQuery(() => {
+				beforeRead();
+			})
+			.beforeMutation(({ intent }) => {
+				beforeWrite(intent?.type);
+			}),
+	});
+	const batch = batchValues(
+		[
+			[1, 2],
+			['Ada', 'Bea'],
+		],
+		['id', 'label'],
+		['int4', 'text'],
+		{ alias: 'incoming' },
+	);
+	const candidate = orm
+		.select('eligibility')
+		.where(eq('eligibility.id', outerRef('incoming.id')));
+	const write = orm
+		.insert('employees')
+		.from(batch)
+		.where(existsSubquery(candidate))
+		.returning(['id', 'label']);
+	expect(await write.execute()).toStrictEqual([{ id: 1, label: 'Ada' }]);
+	expect(beforeWrite).toHaveBeenCalledExactlyOnceWith('insert_select');
+	expect(beforeRead).not.toHaveBeenCalled();
+	expect(() => write.dump({ maxBatchSize: 1 })).toThrow(
+		'Batch size 2 exceeds maxBatchSize 1',
+	);
+	const malformed = batchValues(
+		[['invalid'], ['unreachable']],
+		['id', 'label'],
+		['int4', 'text'],
+	);
+	expect(() =>
+		orm.insert('employees').from(malformed).where(eq('id', 42)).dump(),
+	).toThrow('expected a valid int4 assignment');
+	const named = orm
+		.withCte('picked')
+		.as(orm.select('employees').columns(['id', 'label']))
+		.query((db) =>
+			db.insert('employees').from('picked', { columns: ['id', 'label'] }),
+		);
+	expect(() => named.dump({ maxBatchSize: 2 })).toThrow(
+		'a CTE source has no row count when compiled',
+	);
+	for (const source of [
+		orm.select('employees'),
+		orm.select('employees').groupBy(['id', 'label']),
+		orm.select('employees').distinct(),
+	]) {
+		const namedWildcard = orm
+			.withCte('picked')
+			.as(source)
+			.query((db) =>
+				db.insert('employees').from('picked', { columns: ['id', 'label'] }),
+			);
+		expect
+			.soft(() => namedWildcard.dump())
+			.toThrow(
+				'Select these target columns explicitly: "id" (integer), "label" (text).',
+			);
+	}
+	const namedProducer = orm.select('employees').columns(['id', 'label']);
+	const collidingNamedReads = orm
+		.withCte('picked')
+		.as(namedProducer)
+		.withCte('PICKED')
+		.as(namedProducer)
+		.query((db) =>
+			db.insert('employees').from('picked', { columns: ['id', 'label'] }),
+		);
+	expect(() => collidingNamedReads.dump()).toThrow(
+		'Named read "PICKED" collides after folding',
+	);
+	const unnest = orm
+		.withCte('legacy')
+		.fromUnnest({ id: [2], label: ['Bea'] }, { id: 'integer', label: 'text' })
+		.query((db) =>
+			db.insert('employees').from('legacy', { columns: ['id', 'label'] }),
+		);
+	expect(() => unnest.dump()).toThrow(
+		'Use from(batchValues(...)) for a large typed write',
+	);
+	const update = orm.update('employees').batchSet('id', [
+		{ id: 1, label: 'A' },
+		{ id: 2, label: 'B' },
+	]);
+	expect(update.dump({ maxBatchSize: 1 }).params).toStrictEqual([
+		'[["1","A"],["2","B"]]',
+	]);
+	expect(() =>
+		orm
+			.update('employees')
+			.batchSet('id', [{ id: 1, label: 'A' }], { duplicateMatchCheck: true })
+			.dump(),
+	).toThrow('batchSet duplicateMatchCheck is not supported by this adapter');
+});
+
+test('applies target conversions to proposals and refuses a generated key supplied as NULL', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const definition = schema({
+		incoming: {
+			amount: { type: 'decimal', dbType: 'numeric(12,3)' },
+			label: 'text',
+		},
+		archive: {
+			amount: { type: 'decimal', dbType: 'numeric(12,2)', unique: true },
+			label: 'text',
+		},
+		wide_input: { amount: 'bigint' },
+		wide_output: { amount: { type: 'decimal', dbType: 'numeric(20,0)' } },
+		employees: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			label: { type: 'string', dbType: 'varchar(3)' },
+		},
+	});
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	database.exec(
+		"INSERT INTO incoming VALUES ('1.001', 'source'), ('1.004', 'source')",
+	);
+	database.exec('INSERT INTO wide_input VALUES (9223372036854775807)');
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const amountFields = ['amount', 'label'] as const;
+	const narrowSource = orm
+		.withCte('picked')
+		.as(orm.select('incoming').columns(amountFields));
+	const narrowed = narrowSource.query((db) =>
+		db
+			.upsert('archive')
+			.from('picked', { columns: amountFields })
+			.onConflict(['amount'])
+			.doNothing()
+			.returning(['amount']),
+	);
+	expect(await narrowed.execute()).toStrictEqual([{ amount: '1.00' }]);
+	const repeatedKey = narrowSource.query((db) =>
+		db
+			.upsert('archive')
+			.from('picked', { columns: amountFields })
+			.onConflict(['amount'])
+			.doUpdate({ label: 'changed' }),
+	);
+	await expect(repeatedKey.execute()).rejects.toMatchObject({
+		message:
+			'SQLite upsert source repeats a conflict key (amount). Supply one row per key.',
+	});
+	expect(await orm.select('archive').all()).toStrictEqual([
+		{ amount: '1.00', label: 'source' },
+	]);
+	const exact = orm
+		.withCte('wide')
+		.as(orm.select('wide_input').columns(['amount']))
+		.query((db) =>
+			db
+				.insert('wide_output')
+				.from('wide', { columns: ['amount'] })
+				.returning(['amount']),
+		);
+	expect(await exact.execute()).toStrictEqual([
+		{ amount: '9223372036854775807' },
+	]);
+	const nullKey = batchValues(
+		[
+			[null, 1],
+			['abc', 'xyz'],
+		],
+		['id', 'label'],
+		['integer', 'varchar'],
+	);
+	await expect(
+		orm
+			.upsert('employees')
+			.from(nullKey)
+			.onConflict(['id'])
+			.doUpdate()
+			.execute(),
+	).rejects.toThrow('id: omit the generated column to allocate a key');
+	expect(await orm.select('employees').all()).toStrictEqual([]);
+	const label = batchValues(
+		[
+			[1, 2],
+			['abc ', 'unassignable'],
+		],
+		['id', 'label'],
+		['integer', 'varchar'],
+	);
+	expect(
+		await orm
+			.insert('employees')
+			.from(label)
+			.where(eq('id', 1))
+			.returning(['id', 'label'])
+			.execute(),
+	).toStrictEqual([{ id: 1, label: 'abc' }]);
+	expect(
+		await orm
+			.update('employees')
+			.batchSet('label', [{ label: 'abc ', id: 2 }])
+			.affectedRows(),
+	).toBe(0);
+	expect(await orm.select('employees').all()).toStrictEqual([
+		{ id: 1, label: 'abc' },
+	]);
+});
+
+test('rejects folded batch column collisions and repeated encoded update keys', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		"CREATE TABLE employees(id INT PRIMARY KEY, label TEXT); INSERT INTO employees VALUES (1, 'Original')",
+	);
+	const definition = schema({
+		employees: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const ordinalCollision = batchValues([[1]], ['ORD'], ['integer'], {
+		ordinality: true,
+	});
+	expect(() => orm.from(ordinalCollision).dump()).toThrow(
+		'Column "ORD" collides',
+	);
+	const empty = batchValues([[], []], ['id', 'label'], ['integer', 'text']);
+	expect(await orm.from(empty).all()).toStrictEqual([]);
+	const uneven = batchValues(
+		[[1], ['A', 'B']],
+		['id', 'label'],
+		['int4[] ', 'text'],
+		{ ordinality: true },
+	);
+	expect(await orm.from(uneven).orderBy('ord').all()).toStrictEqual([
+		{ id: 1, label: 'A', ord: 1n },
+		{ id: null, label: 'B', ord: 2n },
+	]);
+	const updates = [
+		{ id: 1, label: 'First' },
+		{ id: '+1', label: 'Second' },
+	];
+	await expect(
+		orm
+			.update('employees')
+			// @ts-expect-error Exercise the runtime encoding of an equivalent integer spelling.
+			.batchSet('id', updates)
+			.execute(),
+	).rejects.toThrow('Rows 0 and 1 have the same match key (id)');
+	expect(await orm.select('employees').all()).toStrictEqual([
+		{ id: 1, label: 'Original' },
+	]);
+});
+
+test('requires a target value before SQLite can replace NULL with an arbiter default', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE incoming(code TEXT, label TEXT);
+		CREATE TABLE archive(code TEXT NOT NULL ON CONFLICT REPLACE DEFAULT 'fixed' UNIQUE, label TEXT);
+		INSERT INTO incoming VALUES (NULL, 'first'), (NULL, 'second');
+		INSERT INTO archive VALUES ('fixed', 'original');`);
+	const definition = schema({
+		incoming: { code: { type: 'text', nullable: true }, label: 'text' },
+		archive: {
+			code: { type: 'text', unique: true, default: 'fixed' },
+			label: 'text',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const fields = ['code', 'label'] as const;
+	const named = orm
+		.withCte('picked')
+		.as(orm.select('incoming').columns(fields))
+		.query((db) =>
+			db
+				.upsert('archive')
+				.from('picked', { columns: fields })
+				.onConflict(['code'])
+				.doUpdate()
+				.returning(fields),
+		);
+	await expect(named.execute()).rejects.toThrow(
+		'code: a required batch assignment cannot be NULL',
+	);
+	expect(await orm.select('archive').all()).toStrictEqual([
+		{ code: 'fixed', label: 'original' },
+	]);
+});
+
+test('keeps the target and batch source aliases distinct under SQLite identifier folding', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		`CREATE TABLE "T"(id INT PRIMARY KEY, label TEXT); INSERT INTO "T" VALUES(1,'old');`,
+	);
+	const definition = schema({
+		T: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const update = orm
+		.update('T')
+		.batchSet('id', [{ id: 1, label: 'new' }])
+		.returning(['id', 'label']);
+	const { sql, params } = update.dump();
+	expect([sql, params]).toStrictEqual([
+		'UPDATE "main"."T" SET "label" = "t1"."label" FROM (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "t1" WHERE "T"."id" = "t1"."id" RETURNING "T"."id" AS "id", "T"."label" AS "label"',
+		['[["1","new"]]'],
+	]);
+	expect(await update.execute()).toStrictEqual([{ id: 1, label: 'new' }]);
+	expect(await orm.select('T').all()).toStrictEqual([{ id: 1, label: 'new' }]);
+});
+
+test('validates correlated and computed filters on a batch write source', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE employees(id INT PRIMARY KEY, label TEXT);
+		CREATE TABLE candidates(id INT, threshold INT);
+		INSERT INTO candidates VALUES (1,1), (2,3);`);
+	const definition = schema({
+		employees: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+		candidates: { id: 'integer', threshold: 'integer' },
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const batch = batchValues(
+		[
+			[1, 2],
+			['first', 'second'],
+		],
+		['id', 'label'],
+		['int4', 'text'],
+		{ alias: 'incoming' },
+	);
+	const incompatible = eq(
+		fn('coalesce', exprRef('incoming.id'), literal('different type')),
+		2,
+	);
+	const write = orm.insert('employees').from(batch);
+	expect(() => orm.from(batch).where(incompatible).dump()).toThrow(
+		'Use one type, int32, text or Boolean',
+	);
+	expect(() => write.where(incompatible).dump()).toThrow(
+		'Use one type, int32, text or Boolean',
+	);
+	expect(await orm.select('employees').all()).toStrictEqual([]);
+	const eligible = subquery('candidates')
+		.where(eq('candidates.id', outerRef('incoming.id')))
+		.max('threshold');
+	expect(
+		await write
+			.where(eq('incoming.id', eligible))
+			.returning(['id', 'label'])
+			.execute(),
+	).toStrictEqual([{ id: 1, label: 'first' }]);
+	expect(await orm.select('employees').all()).toStrictEqual([
+		{ id: 1, label: 'first' },
+	]);
+});
+
+test('uses JSONB text extracted from a batch source in a write filter', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const definition = schema({
+		employees: { id: { type: 'integer', primaryKey: true }, data: 'jsonb' },
+	});
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const batch = batchValues(
+		[
+			[1, 2],
+			[{ label: 'Ada' }, { label: 'Bea' }],
+		],
+		['id', 'data'],
+		['integer', 'jsonb'],
+		{ alias: 'incoming' },
+	);
+	const label = fn(
+		'upper',
+		op('->>', exprRef('incoming.data'), literal('label')),
+	);
+	expect(
+		await orm
+			.from(batch)
+			.columns([label.as('label')])
+			.orderBy('id')
+			.all(),
+	).toStrictEqual([{ label: 'ADA' }, { label: 'BEA' }]);
+	expect(
+		await orm
+			.insert('employees')
+			.from(batch)
+			.where(eq(label, 'ADA'))
+			.returning(['id', 'data'])
+			.execute(),
+	).toStrictEqual([{ id: 1, data: { label: 'Ada' } }]);
+	expect(await orm.select('employees').all()).toStrictEqual([
+		{ id: 1, data: { label: 'Ada' } },
+	]);
 });
 
 test('keeps bound JSON with expression-shaped keys and list cells opaque', async () => {

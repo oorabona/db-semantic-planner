@@ -1,4 +1,5 @@
-import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
+import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite';
+import { SqliteConnectionCleanupError } from './driver-errors.js';
 import { prepareSqliteMetadata } from './metadata-statement.js';
 import {
 	readSqliteRows,
@@ -14,6 +15,7 @@ export type SqliteStatement = { readonly sql: string } & (
 			readonly kind: 'compiled';
 			readonly parameters: Record<string, SqliteValue>;
 			readonly rows: boolean;
+			readonly savepoint?: true;
 			readonly wildcardGuard?: SqliteWildcardGuard;
 	  }
 );
@@ -58,6 +60,50 @@ function stepStatement(
 	return { kind: 'positional', data };
 }
 
+const writeSavepoints = new WeakMap<
+	DatabaseSync,
+	{
+		readonly begin: StatementSync;
+		readonly release: StatementSync;
+		readonly rollback: StatementSync;
+	}
+>();
+
+export function forgetSqliteWriteSavepoints(database: DatabaseSync): void {
+	writeSavepoints.delete(database);
+}
+
+function stepProtectedWrite(
+	database: DatabaseSync,
+	request: SqliteStatement,
+): NativeResult {
+	let savepoint = writeSavepoints.get(database);
+	if (!savepoint) {
+		savepoint = {
+			begin: database.prepare('SAVEPOINT __dbsp_statement'),
+			release: database.prepare('RELEASE __dbsp_statement'),
+			rollback: database.prepare('ROLLBACK TO __dbsp_statement'),
+		};
+		writeSavepoints.set(database, savepoint);
+	}
+	savepoint.begin.run();
+	try {
+		const result = stepStatement(database, request);
+		savepoint.release.run();
+		return result;
+	} catch (error) {
+		if (database.isTransaction) {
+			try {
+				savepoint.rollback.run();
+				savepoint.release.run();
+			} catch (cleanup) {
+				throw new SqliteConnectionCleanupError([error, cleanup]);
+			}
+		}
+		throw error;
+	}
+}
+
 /** Step the native statement and record the same handle's transaction state. */
 export function executeSqliteStatement(
 	database: DatabaseSync,
@@ -65,7 +111,11 @@ export function executeSqliteStatement(
 ): StatementOutcome {
 	let outcome: { result: NativeResult } | { error: unknown };
 	try {
-		outcome = { result: stepStatement(database, request) };
+		const result =
+			request.kind === 'compiled' && request.savepoint
+				? stepProtectedWrite(database, request)
+				: stepStatement(database, request);
+		outcome = { result };
 	} catch (error) {
 		outcome = { error };
 	}

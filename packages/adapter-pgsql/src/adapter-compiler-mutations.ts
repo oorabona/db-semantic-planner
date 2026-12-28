@@ -1830,6 +1830,13 @@ export function compileBatchUpdate(
 	intent: BatchUpdateIntent,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	compileRange?: (
+		columns: readonly string[],
+		matches: readonly string[],
+		cells: readonly (readonly unknown[])[],
+		alias: string,
+		parameter: number,
+	) => { readonly rangeFunction: Node; readonly params: readonly unknown[] },
 ): CompiledQuery {
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
@@ -1937,7 +1944,9 @@ export function compileBatchUpdate(
 		assertDistinctMatchKeys(allColumns, matchColumns, values);
 
 	// Transpose to column-major arrays
-	const columnArrays = transposeToColumnArrays(allColumns, values);
+	const columnArrays = compileRange
+		? []
+		: transposeToColumnArrays(allColumns, values);
 
 	// Build scalar SET entries from scalarSet
 	const scalarSet = intent.scalarSet
@@ -1973,6 +1982,20 @@ export function compileBatchUpdate(
 			declaredMutationColumn(deps, intent.table, column),
 		),
 		columnArrays,
+		...(compileRange && {
+			compileRange: (alias, state) => {
+				const { rangeFunction, params } = compileRange(
+					allColumns,
+					matchColumns,
+					values,
+					alias,
+					state.parameters.length + 1,
+				);
+				state.parameters.push(...params);
+				state.paramIndex = state.parameters.length;
+				return rangeFunction;
+			},
+		}),
 		...(serializedArrays.size > 0 && { serializedArrays }),
 		...(intent.duplicateMatchCheck === true && { duplicateMatchCheck: true }),
 		...(scalarSet && {
@@ -3353,11 +3376,12 @@ export function prepareBatchSelect(
 	intent: SelectMutationIntent,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	checkCtePlan?: (report: PlanReport, name: string | undefined) => void,
 ): PreparedBatchSelect {
 	const label = intent.type;
 	const fail = (text: string) => new InvalidOperationError(operation, text);
 	if (intent.ctes !== undefined)
-		return prepareCteSelect(operation, intent, options, deps);
+		return prepareCteSelect(operation, intent, options, deps, checkCtePlan);
 	const readDeps = withIssuedReadDeps(intent.select, deps);
 	const issued = issuedReadPlan(intent.select, readDeps, deps.defaultFilters);
 	const report =
@@ -3585,6 +3609,9 @@ function prepareCteSelect(
 	intent: SelectMutationIntent,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	checkCtePlan:
+		| ((report: PlanReport, name: string | undefined) => void)
+		| undefined,
 ): PreparedBatchSelect {
 	const label = intent.type;
 	const fail = (text: string) => new InvalidOperationError(operation, text);
@@ -3669,6 +3696,7 @@ function prepareCteSelect(
 		deps,
 		undefined,
 		(report, cteName) => {
+			checkCtePlan?.(report, cteName);
 			// The checks run on the plans that are compiled.
 			const read = report.executableIntent ?? report.intent;
 			if (cteName !== undefined) {
@@ -3757,6 +3785,7 @@ function compileSelectMutation(
 	prepared: PreparedBatchSelect,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	lowerSource: ((ast: Node) => Node) | undefined,
 ): CompiledQuery {
 	const operation = intent.type === 'insert_select' ? 'insert' : 'upsert';
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
@@ -3839,7 +3868,7 @@ function compileSelectMutation(
 	const ast: Node = {
 		InsertStmt: {
 			...shifted.InsertStmt,
-			selectStmt: selectAst,
+			selectStmt: lowerSource?.(selectAst) ?? selectAst,
 		},
 	} as Node;
 	state.parameters.splice(0, 0, ...source.parameters);
@@ -3861,8 +3890,9 @@ export function compileInsertSelect(
 	prepared: PreparedBatchSelect,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	lowerSource?: (ast: Node) => Node,
 ): CompiledQuery {
-	return compileSelectMutation(intent, prepared, options, deps);
+	return compileSelectMutation(intent, prepared, options, deps, lowerSource);
 }
 
 /** Compile an upsert-select intent (Extracted body of PgAdapter.compileUpsertSelect()). */
@@ -3871,6 +3901,7 @@ export function compileUpsertSelect(
 	prepared: PreparedBatchSelect,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	lowerSource?: (ast: Node) => Node,
 ): CompiledQuery {
-	return compileSelectMutation(intent, prepared, options, deps);
+	return compileSelectMutation(intent, prepared, options, deps, lowerSource);
 }

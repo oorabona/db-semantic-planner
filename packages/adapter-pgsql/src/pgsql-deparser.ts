@@ -28,6 +28,7 @@ import type {
 	CaseWhen,
 	ClosePortalStmt,
 	CoalesceExpr,
+	CollateClause,
 	ColumnDef,
 	ColumnRef,
 	CommonTableExpr,
@@ -155,6 +156,12 @@ function deparseNode(node: Node, printer: SqlPrinter): string {
 			return deparseTypeCast(inner as TypeCast, printer);
 		case 'TypeName':
 			return deparseTypeName(inner as TypeName, printer);
+		case 'CollateClause': {
+			const { arg, collname } = inner as CollateClause;
+			if (!arg || !collname?.length)
+				throw new Error('deparse: missing COLLATE expression or name');
+			return `${printer.node(arg)} COLLATE ${collname.map(printer.node).join('.')}`;
+		}
 		case 'NullTest':
 			return deparseNullTest(inner as NullTest, printer);
 		case 'BooleanTest':

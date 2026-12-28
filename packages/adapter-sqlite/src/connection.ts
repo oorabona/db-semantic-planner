@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { TransactionOptions } from '@dbsp/types';
 import { registerSqliteReadFunctions } from './dialect.js';
 import { directSqlitePort, type SqlitePort } from './driver.js';
@@ -10,7 +10,11 @@ import {
 import { endedTransactionMessage, SqliteNative } from './native.js';
 import { decodeSqliteRows, type SqliteReadProjection } from './read.js';
 import { SqliteMigrateRefusalError } from './schema/migration-types.js';
-import type { SqliteStatement, SqliteStatementResult } from './statement.js';
+import {
+	forgetSqliteWriteSavepoints,
+	type SqliteStatement,
+	type SqliteStatementResult,
+} from './statement.js';
 
 class Queue {
 	private tail = Promise.resolve();
@@ -60,7 +64,10 @@ export class SqliteScope {
 
 export class SqliteMigrationCommitted extends AggregateError {}
 
-const connections = new WeakMap<DatabaseSync, SqliteConnection>();
+const connections = new WeakMap<
+	DatabaseSync,
+	{ readonly connection: SqliteConnection; readonly encoding: StatementSync }
+>();
 const rawTransactionEnded =
 	'Transaction control through raw SQL inside a scope dbsp is managing is unsupported. ' +
 	'The raw statement ended this SQLite transaction, and the data is already whatever your statement made it. ' +
@@ -103,10 +110,26 @@ export function borrowSqliteConnection(
 ): SqliteConnection {
 	const cached = connections.get(database);
 	if (cached) {
-		cached.assertLendable();
-		return cached;
+		try {
+			// The native handle finalizes its statements when the caller closes it.
+			void cached.encoding.sourceSQL;
+			cached.connection.assertLendable();
+			return cached.connection;
+		} catch (error) {
+			if (
+				!(error instanceof Error) ||
+				!('code' in error) ||
+				error.code !== 'ERR_INVALID_STATE' ||
+				error.message !== 'statement has been finalized'
+			)
+				throw error;
+			cached.connection.retireBorrow();
+			connections.delete(database);
+			forgetSqliteWriteSavepoints(database);
+		}
 	}
-	if (Array.isArray(database.prepare('PRAGMA encoding').get())) {
+	const encoding = database.prepare('PRAGMA encoding');
+	if (Array.isArray(encoding.get())) {
 		throw new Error(
 			'Use returnArrays: false before lending this SQLite connection.',
 		);
@@ -115,7 +138,7 @@ export function borrowSqliteConnection(
 	const connection = new SqliteConnection(directSqlitePort(native), native);
 	connection.assertLendable();
 	registerSqliteReadFunctions(database);
-	connections.set(database, connection);
+	connections.set(database, { connection, encoding });
 	return connection;
 }
 
@@ -145,6 +168,12 @@ export class SqliteConnection {
 			throw new Error(
 				'Run PRAGMA foreign_keys = ON before lending this SQLite connection.',
 			);
+	}
+
+	retireBorrow(): void {
+		this.unusable ??= new Error(
+			'This borrowed SQLite connection was closed. Use the adapter for the reopened database.',
+		);
 	}
 
 	private admission(scope: SqliteScope | undefined): Queue {
@@ -258,6 +287,11 @@ export class SqliteConnection {
 			const cause =
 				failure &&
 				('wire' in failure ? readDriverError(failure.wire) : failure.local);
+			if (cause instanceof SqliteConnectionCleanupError) {
+				const unusable = this.markUnusable(cause.errors);
+				if (root) root.failure = unusable;
+				throw unusable;
+			}
 			if (request.kind === 'raw') {
 				if (root && !outcome.inTransaction) {
 					root.failure = new Error(rawTransactionEnded, failure && { cause });

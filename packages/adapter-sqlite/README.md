@@ -803,6 +803,10 @@ Use the insert, update, delete and upsert builders with scalar assignments.
 Ask for declared columns with `.returning(...)`, or use `.affectedRows()`
 to count the rows changed by the statement. Returned rows have no guaranteed
 order. If the adapter cannot decode returned values, it rolls back that statement.
+Counted writes run in a statement savepoint on the connection that executes
+them. A one-row `.values()` insert without `RETURNING` uses SQLite's native
+statement rollback behavior. In a borrowed schema, an AFTER INSERT trigger
+that raises `FAIL` can leave that row stored.
 
 ```js
 import { createOrm, eq, schema } from '@dbsp/core';
@@ -847,6 +851,57 @@ statements in a transaction. PostgreSQL uses the transaction start time.
 | --- | --- |
 | Multiple upsert rows with a conflict predicate that rereads the target table | Refused. Use one statement per row if later rows should see earlier changes. |
 | Upsert into a table named `excluded` | Refused. Use a different table name. |
+
+### Write a batch
+
+Pass a typed `batchValues()` ref to `.insert().from()` or `.upsert().from()`.
+The adapter sends the rows in one JSON parameter, so the number of row binds
+stays constant as the batch grows. The serialized rows must fit in Node and
+SQLite. Give every batch column the same nonzero number of values for a write.
+For `orm.from(batch)` reads, shorter columns are padded with SQL NULL. Use
+`ordinality: true` and order by `ord` to read rows in input order.
+Use the declared spelling of each batch column and range alias in the query.
+
+```js
+import { batchValues, createOrm, eq, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec('CREATE TABLE employees (id INT PRIMARY KEY, label TEXT NOT NULL)');
+  const definition = schema({ employees: {
+    id: { type: 'integer', primaryKey: true },
+    label: 'text',
+  } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const incoming = batchValues([[1, 2], ['Ada', 'Bea']], ['id', 'label'], ['integer', 'text']);
+  await orm.insert('employees').from(incoming).execute();
+  await orm.update('employees')
+    .batchSet('id', [{ id: 1, label: 'A. Lovelace' }, { id: 2, label: 'B. Jones' }])
+    .where(eq('id', 1)).execute();
+  console.log(await orm.select('employees').orderBy('id').all());
+} finally {
+  database.close();
+}
+```
+
+A typed, explicitly projected `withCte().as(select)` can supply a named
+insert or upsert. For `doUpdate()`, select the conflict columns and supply
+one proposal per non-null conflict key. SQLite checks the proposals after the
+source `where()` and refuses repeated keys even when PostgreSQL would leave
+both proposed updates out because of the conflict predicate. `doNothing()`
+can omit the conflict columns. Named sources can also assign 16- or 32-bit
+integers to double precision, dates to timestamps without a time zone at
+midnight, and portable JSON documents to JSONB.
+
+`batchSet()` accepts plain row values and distinct non-null match keys. A
+fixed-scale decimal match compares the exact bound value. For `numeric(5,2)`,
+`'2.000'` matches `'2.00'` and `'1.004'` matches no stored value. Use a scalar
+with supported equality to match rows with unscaled decimals. Scalar `.set()` and `.where()` apply
+to the target rows. For a large scalar filter on `.update()` or `.delete()`, use
+`any()` or `inArray()`. The optional `duplicateMatchCheck` is a PostgreSQL
+operation. A SQLite statement error rolls back the batch's changes, including
+when you catch that error inside a transaction.
 
 ## Run raw SQL, inspect plans and compile offline
 
@@ -1012,15 +1067,16 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.returning()` and typed conversions | Top-level `RETURNING` with target names, expressions and row images | Declared columns with typed decoding. SQLite returns the row image before AFTER triggers | Available for declared columns |
 | `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | `DO NOTHING` can yield no row and raw RETURNING order is arbitrary. Prove input identity or run bounded writes inside one transaction | Refused |
 | `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |
-| `insert(table).from(...)` | INSERT from a typed SELECT, with projection and assignment checks | Native `INSERT … SELECT`, retaining positional codecs and bind order | Refused |
+| `insert(table).from(...)` | INSERT from a typed SELECT, with projection and assignment checks | `INSERT … SELECT` with typed JSON rows or named SELECT outputs | Available for admitted sources |
 | `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE plus the admitted filters and unrestricted-write protection | Available for admitted assignments and filters |
-| `.batchSet()`, UPDATE from values or a query | `UPDATE … FROM` and duplicate-match checks | Staged or VALUES-backed source and explicit ambiguity check under a writer transaction | Refused |
+| `.batchSet()` | `UPDATE … FROM` and optional duplicate-match checks | One JSON source in `UPDATE … FROM`, with distinct portable match keys | Available for ordinary `batchSet()` |
 | `.delete()` and related-row guards | DELETE with checked filters and relation predicates | Native DELETE with the admitted WHERE/EXISTS compiler and write guards | Available for admitted filters |
 | `.upsert().values(...)`, DO NOTHING/DO UPDATE, update-side filter | `ON CONFLICT (…) DO NOTHING` or `DO UPDATE … WHERE …` | Native `ON CONFLICT` on a declared primary or complete unique key with the admitted assignments and predicates | Available by input shape |
 | Composite and partial-index conflict targets | Key list and optional predicate in `ON CONFLICT` | Composite targets can name a complete primary or unique key | Partial-index targets refused |
 | `ON CONSTRAINT name` conflict targeting | `ON CONFLICT ON CONSTRAINT name` | Resolve declared identity to a SQLite conflict key where unambiguous. SQLite lacks the PostgreSQL name syntax | Refused |
-| `.upsert().from(...)` with a query or batch source | INSERT from a query or batch with conflict clause | Native SELECT-backed conflict handling plus an unambiguous SELECT/ON parse and compatible positions | Refused |
-| `batchValues()` root, joined source, membership | Typed batch source using `unnest`. Supports ordinality | Typed VALUES CTE or checked `json_each` records with an explicit ordinal | Refused |
+| `.upsert().from(...)` with a named SELECT or batch source | INSERT from a query or batch with conflict clause | Typed assignment and a duplicate-key check for `DO UPDATE` proposals | Available for admitted sources |
+| `batchValues()` root and joined source | Typed batch source using `unnest` and ordinality | Typed `json_each` rows and bigint ordinality | Available for portable scalar types |
+| `withCte().fromUnnest()` | A CTE from typed arrays, with optional indexed staging | Use `batchValues()` for large writes | Not yet |
 
 ### Transactions and connections
 

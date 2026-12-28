@@ -433,7 +433,11 @@ function operandDeclaration(
 	const source = output?.source;
 	const col =
 		(operand.range.source === 'local'
-			? ctx.compilerDialect?.localColumn?.(operand.range.table, operand.column)
+			? ctx.compilerDialect?.localColumn?.(
+					operand.range.table,
+					operand.column,
+					operand.range,
+				)
 			: undefined) ??
 		(source?.kind === 'modelColumn'
 			? (output?.producerColumn ??

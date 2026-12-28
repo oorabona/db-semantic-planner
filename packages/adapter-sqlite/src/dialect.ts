@@ -33,6 +33,8 @@ import {
 
 const unicodeLowerName = 'dbsp_unicode_lower';
 export const sqliteDecimalAtScale = 'dbsp_decimal_at_scale';
+export const sqliteBatchAssignment = 'dbsp_batch_assignment';
+export const sqliteUniqueBatchKeys = 'dbsp_unique_batch_keys';
 export const sqliteJsonbFunctions = {
 	extract: 'dbsp_jsonb_extract',
 	text: 'dbsp_jsonb_text',
@@ -52,6 +54,42 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 		[sqliteJsonbFunctions.text]: (value: unknown, key: unknown) =>
 			extractSqliteJsonb(value, key, true),
 		[sqliteJsonbFunctions.contains]: containsSqliteJsonb,
+		[sqliteBatchAssignment]: (
+			value: unknown,
+			name: unknown,
+			declaration: unknown,
+			nullPolicy: unknown,
+		) => {
+			if (typeof name !== 'string' || typeof declaration !== 'string')
+				throw new TypeError(
+					'A SQLite batch assignment needs a column and type.',
+				);
+			if (nullPolicy === 'required' && value === null)
+				throw new TypeError(
+					`${name}: a required batch assignment cannot be NULL`,
+				);
+			return encodeSqliteValue(
+				{
+					name,
+					type: 'string',
+					originalDbType: declaration,
+					nullable: true,
+					...(nullPolicy === 'generated' && { autoIncrement: true }),
+				},
+				value,
+			);
+		},
+		[sqliteUniqueBatchKeys]: (count: unknown, keys: unknown) => {
+			if (typeof count !== 'number' || typeof keys !== 'string')
+				throw new TypeError(
+					'The SQLite batch guard requires a count and conflict columns.',
+				);
+			if (count > 1)
+				throw new Error(
+					`SQLite upsert source repeats a conflict key (${keys}). Supply one row per key.`,
+				);
+			return 1;
+		},
 		[sqliteDecimalAtScale]: (value: unknown, declaration: unknown) => {
 			if (typeof declaration !== 'string')
 				throw new TypeError('A retained decimal needs a target declaration.');
@@ -94,7 +132,13 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 	for (const [functionName, callback] of Object.entries(functions)) {
 		database.function(
 			functionName,
-			{ deterministic: true, directOnly: true },
+			{
+				deterministic: true,
+				directOnly: true,
+				...(functionName === sqliteBatchAssignment && {
+					useBigIntArguments: true,
+				}),
+			},
 			callback,
 		);
 	}
