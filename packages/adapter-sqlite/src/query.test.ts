@@ -3,6 +3,7 @@ import {
 	array,
 	avg,
 	batchValues,
+	caseWhen,
 	cast,
 	col,
 	count,
@@ -43,6 +44,110 @@ const nativeArrayRefusal = expect.objectContaining({
 	constructor: InvalidOperationError,
 	message:
 		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
+});
+
+test('refuses unsupported computed reads before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: 'integer',
+					team: 'text',
+					units: 'integer',
+					pay: 'decimal',
+					hired: 'date',
+				},
+				departments: { id: 'integer' },
+			}),
+			adapter,
+		});
+		const read = orm.select('employees');
+		const span = op('+', exprRef('units'), 1);
+		const grouped = read.columns(['team', count().as('n')]).groupBy(['team']);
+		const cases = [
+			[
+				read.columns([
+					caseWhen(eq('id', 0), 1).else(literal('other')).as('value'),
+				]),
+				'Use one result type',
+			],
+			[
+				read.columns([caseWhen(eq('id', 0), null).as('value')]),
+				'Give at least one CASE branch a non-NULL int32 or text result.',
+			],
+			[
+				read.columns([caseWhen(gt('pay', 2), 1).as('value')]),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.columns([
+					caseWhen(existsSubquery(subquery('departments')), 1).as('value'),
+				]),
+				/predicate subquery/i,
+			],
+			[
+				read.columns(['id']).distinct().orderBy(span),
+				'Computed ordering with DISTINCT',
+			],
+			[
+				read.columns(['team', span.as('value')]).groupBy(['team']),
+				'Include "units" in groupBy()',
+			],
+			[grouped.having(span.gt(2)), 'Include "units" in groupBy()'],
+			[
+				read.where(span.eq('2')),
+				'Compare an int32 expression with an int32 value',
+			],
+			[read.where(span.eq(1.5)), /signed 32-bit integer/],
+			[
+				read.columns([fn('mod', exprRef('units'), 0).as('value')]),
+				'nonzero signed 32-bit integer literal divisor',
+			],
+			[
+				read.columns([fn('mod', exprRef('units'), param(2)).as('value')]),
+				'nonzero signed 32-bit integer literal divisor',
+			],
+			[
+				read.columns(['id', cast(count(), 'int').as('n')]),
+				'Include "id" in groupBy()',
+			],
+			[
+				read.columns([cast(count().filter(gt('units', 1)), 'int').as('n')]),
+				'Cast COUNT(*) or COUNT(1) without modifiers to int.',
+			],
+			[
+				read.columns([fn('count', literal(1)).as('n')]),
+				'Use one declared column, or COUNT(*) for a row count.',
+			],
+			[
+				read.columns([cast(exprRef('hired'), 'text').as('value')]),
+				'Use a separate revision for an exact temporal version.',
+			],
+			...[
+				fn('coalesce', exprRef('team'), literal('all')).as('value'),
+				fn('nullif', exprRef('team'), literal('all')).as('value'),
+				fn('lower', exprRef('team')).as('value'),
+				fn('upper', exprRef('team')).as('value'),
+				op('*', exprRef('units'), 2).as('value'),
+			].map(
+				(expression) =>
+					[
+						read.columns([expression]),
+						'Read the input columns and compute this expression in your application.',
+					] as const,
+			),
+		] as const;
+		for (const [query, message] of cases) {
+			expect(() => query.dump()).toThrow(message);
+			await expect(query.all()).rejects.toThrow(message);
+		}
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
 });
 
 test('refuses unsupported grouped reads before preparing SQL', async () => {

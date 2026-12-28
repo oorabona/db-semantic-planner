@@ -123,7 +123,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	compileUpsertFrom = () => deferredWrite('UPSERT from a query');
 	compileRecursive = () => deferredRead('Recursive query');
 	compileCteQuery = () => deferredRead('Common table expression');
-	compileSetOperation = () => deferredRead('Set operation');
+	compileSetOperation = () =>
+		deferredRead(
+			'Set operation',
+			'Run the reads separately and compare or deduplicate the rows in your application.',
+		);
 	compileSelectExpression = () => deferredRead('Standalone SQL expression');
 
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {

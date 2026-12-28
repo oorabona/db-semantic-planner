@@ -7,6 +7,7 @@ import {
 	and,
 	any,
 	avg,
+	caseWhen,
 	cast,
 	count,
 	createOrm,
@@ -1857,6 +1858,348 @@ it('matches aggregates over joined columns on both databases', async () => {
 			{ team: null, reviewer: 'Sales', n: 1n },
 		]);
 	}
+});
+
+it('matches computed CASE, int32 and count outputs on both databases', async () => {
+	const definition = schema({
+		employees: {
+			id: 'integer',
+			team: 'text',
+			starting: { type: 'integer', nullable: true },
+			ending: 'integer',
+			units: 'integer',
+		},
+	});
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const insert =
+		"INSERT INTO employees VALUES (1,'A',1,5,3),(2,'A',0,2,-3),(3,'B',NULL,4,-2),(4,'B',2,3,2)";
+	await client.query(
+		'CREATE TEMP TABLE employees(id INT, team TEXT COLLATE "C", starting INT, ending INT, units INT)',
+	);
+	await client.query(insert);
+	database.exec(
+		'CREATE TABLE employees(id INTEGER, team TEXT, starting INTEGER, ending INTEGER, units INTEGER)',
+	);
+	database.exec(insert);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const span = op(
+		'+',
+		op('-', exprRef('ending'), exprRef('starting')),
+		param(1),
+	);
+	const stage = caseWhen(eq('team', 'A'), literal("Ada's \\ team"))
+		.when(gt('units', 0), literal('positive'))
+		.toExpr();
+	const priority = caseWhen(eq('team', 'A'), 1).else(0);
+	const remainder = fn('mod', exprRef('units'), 2);
+	const cases = (orm: typeof sqlite) => {
+		const read = orm.select('employees');
+		return {
+			caseProjection: read.columns(['id', stage.as('stage')]).orderBy('id'),
+			caseWhere: read.columns(['id']).where(priority.eq(1)).orderBy('id'),
+			caseAliasSort: read
+				.columns([exprRef('id').as('employee'), priority.as('id')])
+				.orderBy('id')
+				.orderBy('employee')
+				.limit(1),
+			span: read
+				.columns(['id', span.as('span')])
+				.where(span.gte(2))
+				.orderBy(span, 'desc'),
+			spanBoolean: read
+				.columns(['id'])
+				.where(op('>=', span, param(3)).eq(true))
+				.orderBy('id'),
+			spanHaving: read
+				.columns(['starting', 'ending', count().as('n')])
+				.groupBy(['starting', 'ending'])
+				.having(span.gte(3))
+				.orderBy('starting'),
+			remainder: read.columns(['id', remainder.as('remainder')]).orderBy('id'),
+			remainderWhere: read
+				.columns(['id'])
+				.where(op('=', remainder, 0))
+				.orderBy('id'),
+			countGroup: read
+				.columns([
+					'team',
+					cast(count(), 'int').as('n'),
+					cast(fn('count', literal(1)), 'int').as('nOne'),
+				])
+				.groupBy(['team'])
+				.orderBy('team'),
+			countImplicit: read.columns([cast(count(), 'int')]),
+			implicitLabels: read
+				.columns([stage, span, remainder])
+				.orderBy('id')
+				.limit(1),
+		};
+	};
+	const pgCases = cases(postgres);
+	const sqliteCases = cases(sqlite);
+	const expected = {
+		caseProjection: {
+			pg: [
+				"SELECT employees.id, CASE WHEN employees.team = $1 THEN E'Ada''s \\\\ team' WHEN employees.units > $2 THEN 'positive' END AS stage FROM pg_temp.employees ORDER BY employees.id ASC",
+				['A', 0],
+			],
+			sqlite: [
+				'SELECT "employees"."id", CASE WHEN "employees"."team" = $1 THEN \'Ada\'\'s \\ team\' WHEN "employees"."units" > $2 THEN \'positive\' END AS "stage" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+				['A', 0n],
+			],
+			rows: [
+				{ id: 1, stage: "Ada's \\ team" },
+				{ id: 2, stage: "Ada's \\ team" },
+				{ id: 3, stage: null },
+				{ id: 4, stage: 'positive' },
+			],
+		},
+		caseWhere: {
+			pg: [
+				'SELECT employees.id FROM pg_temp.employees WHERE CASE WHEN employees.team = $1 THEN 1 ELSE 0 END = $2 ORDER BY employees.id ASC',
+				['A', 1],
+			],
+			sqlite: [
+				'SELECT "employees"."id" FROM "main"."employees" WHERE CASE WHEN "employees"."team" = $1 THEN 1 ELSE 0 END = $2 ORDER BY "employees"."id" ASC NULLS LAST',
+				['A', 1n],
+			],
+			rows: [{ id: 1 }, { id: 2 }],
+		},
+		caseAliasSort: {
+			pg: [
+				'SELECT id AS employee, CASE WHEN employees.team = $1 THEN 1 ELSE 0 END AS id FROM pg_temp.employees ORDER BY id ASC, employee ASC LIMIT 1',
+				['A'],
+			],
+			sqlite: [
+				'SELECT "id" AS "employee", CASE WHEN "employees"."team" = $1 THEN 1 ELSE 0 END AS "id" FROM "main"."employees" ORDER BY CASE WHEN "employees"."team" = $1 THEN 1 ELSE 0 END ASC NULLS LAST, "employees"."id" ASC NULLS LAST LIMIT 1',
+				['A'],
+			],
+			rows: [{ employee: 3, id: 0 }],
+		},
+		span: {
+			pg: [
+				'SELECT employees.id, (ending - starting) + $1 AS span FROM pg_temp.employees WHERE ((employees.ending - employees.starting) + $2) >= $3 ORDER BY (ending - starting) + $4 DESC',
+				[1, 1, 2, 1],
+			],
+			sqlite: [
+				'SELECT "employees"."id", ("employees"."ending" - "employees"."starting") + $1 AS "span" FROM "main"."employees" WHERE (("employees"."ending" - "employees"."starting") + $2) >= $3 ORDER BY ("employees"."ending" - "employees"."starting") + $4 DESC NULLS FIRST',
+				[1n, 1n, 2n, 1n],
+			],
+			rows: [
+				{ id: 1, span: 5 },
+				{ id: 2, span: 3 },
+				{ id: 4, span: 2 },
+			],
+		},
+		spanBoolean: {
+			pg: [
+				'SELECT employees.id FROM pg_temp.employees WHERE (((employees.ending - employees.starting) + $1) >= $2) = $3 ORDER BY employees.id ASC',
+				[1, 3, true],
+			],
+			sqlite: [
+				'SELECT "employees"."id" FROM "main"."employees" WHERE ((("employees"."ending" - "employees"."starting") + $1) >= $2) = $3 ORDER BY "employees"."id" ASC NULLS LAST',
+				[1n, 3n, 1n],
+			],
+			rows: [{ id: 1 }, { id: 2 }],
+		},
+		spanHaving: {
+			pg: [
+				'SELECT employees.starting, employees.ending, count(*) AS n FROM pg_temp.employees GROUP BY employees.starting, employees.ending HAVING ((employees.ending - employees.starting) + $1) >= $2 ORDER BY employees.starting ASC',
+				[1, 3],
+			],
+			sqlite: [
+				'SELECT "employees"."starting", "employees"."ending", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."starting", "employees"."ending" HAVING (("employees"."ending" - "employees"."starting") + $1) >= $2 ORDER BY "employees"."starting" ASC NULLS LAST',
+				[1n, 3n],
+			],
+			rows: [
+				{ starting: 0, ending: 2, n: 1n },
+				{ starting: 1, ending: 5, n: 1n },
+			],
+		},
+		remainder: {
+			pg: [
+				'SELECT employees.id, mod(units, 2) AS remainder FROM pg_temp.employees ORDER BY employees.id ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."id", "employees"."units" % 2 AS "remainder" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{ id: 1, remainder: 1 },
+				{ id: 2, remainder: -1 },
+				{ id: 3, remainder: 0 },
+				{ id: 4, remainder: 0 },
+			],
+		},
+		remainderWhere: {
+			pg: [
+				'SELECT employees.id FROM pg_temp.employees WHERE mod(employees.units, 2) = 0 ORDER BY employees.id ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."id" FROM "main"."employees" WHERE ("employees"."units" % 2) = 0 ORDER BY "employees"."id" ASC NULLS LAST',
+				[],
+			],
+			rows: [{ id: 3 }, { id: 4 }],
+		},
+		countGroup: {
+			pg: [
+				'SELECT employees.team, CAST(count(*) AS int) AS n, CAST(count(1) AS int) AS "nOne" FROM pg_temp.employees GROUP BY employees.team ORDER BY employees.team ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."team", CAST("count"(*) AS int) AS "n", CAST("count"(1) AS int) AS "nOne" FROM "main"."employees" GROUP BY "employees"."team" ORDER BY "employees"."team" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{ team: 'A', n: 2, nOne: 2 },
+				{ team: 'B', n: 2, nOne: 2 },
+			],
+		},
+		countImplicit: {
+			pg: ['SELECT CAST(count(*) AS int) FROM pg_temp.employees', []],
+			sqlite: ['SELECT CAST("count"(*) AS int) FROM "main"."employees"', []],
+			rows: [{ count: 4 }],
+		},
+		implicitLabels: {
+			pg: [
+				"SELECT CASE WHEN employees.team = $1 THEN E'Ada''s \\\\ team' WHEN employees.units > $2 THEN 'positive' END, (ending - starting) + $3, mod(units, 2) FROM pg_temp.employees ORDER BY employees.id ASC LIMIT 1",
+				['A', 0, 1],
+			],
+			sqlite: [
+				'SELECT CASE WHEN "employees"."team" = $1 THEN \'Ada\'\'s \\ team\' WHEN "employees"."units" > $2 THEN \'positive\' END, ("employees"."ending" - "employees"."starting") + $3, "employees"."units" % 2 FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST LIMIT 1',
+				['A', 0n, 1n],
+			],
+			rows: [{ case: "Ada's \\ team", '?column?': 5, mod: 1 }],
+		},
+	};
+	for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
+		for (const [engine, query] of [
+			['pg', pgCases[key]],
+			['sqlite', sqliteCases[key]],
+		] as const) {
+			const { sql, params } = query.dump();
+			expect([sql, params], key + ' ' + engine).toStrictEqual(
+				expected[key][engine],
+			);
+			expect(await query.all(), key + ' ' + engine).toStrictEqual(
+				expected[key].rows,
+			);
+		}
+	}
+	const maximum =
+		"INSERT INTO employees VALUES (5,'C',0,2147483647,2147483647)";
+	await client.query(maximum);
+	database.exec(maximum);
+	const oneMore = op('+', exprRef('units'), 1);
+	const boundary = (orm: typeof sqlite) => {
+		const read = orm.select('employees');
+		return {
+			filter: read.columns(['id']).where(oneMore.gt(2147483647)).orderBy('id'),
+			sort: read
+				.columns(['id'])
+				.where(eq('team', 'C'))
+				.orderBy(oneMore, 'desc')
+				.limit(1),
+			intermediate: read
+				.columns([op('-', oneMore, 1).as('units')])
+				.where(eq('id', 5)),
+			output: read.columns([oneMore.as('units')]).where(eq('id', 5)),
+		};
+	};
+	const pgBoundary = boundary(postgres);
+	for (const [query, sql, params] of [
+		[
+			pgBoundary.filter,
+			'SELECT employees.id FROM pg_temp.employees WHERE (employees.units + 1) > $1 ORDER BY employees.id ASC',
+			[2147483647],
+		],
+		[
+			pgBoundary.sort,
+			'SELECT employees.id FROM pg_temp.employees WHERE employees.team = $1 ORDER BY units + 1 DESC LIMIT 1',
+			['C'],
+		],
+		[
+			pgBoundary.intermediate,
+			'SELECT (units + 1) - 1 AS units FROM pg_temp.employees WHERE employees.id = $1',
+			[5],
+		],
+		[
+			pgBoundary.output,
+			'SELECT units + 1 AS units FROM pg_temp.employees WHERE employees.id = $1',
+			[5],
+		],
+	] as const) {
+		expect([query.dump().sql, query.dump().params]).toStrictEqual([
+			sql,
+			params,
+		]);
+		await expect(query.all()).rejects.toMatchObject({ code: '22003' });
+	}
+	database.exec("INSERT INTO employees VALUES (6,'D',0.5,3.5,3)");
+	await sqlite.transaction(async (tx) => {
+		const reads = boundary(tx);
+		expect([reads.output.dump().sql, reads.output.dump().params]).toStrictEqual(
+			[
+				'SELECT "employees"."units" + 1 AS "units" FROM "main"."employees" WHERE "employees"."id" = $1',
+				[5n],
+			],
+		);
+		await expect(reads.output.all()).rejects.toThrow(
+			'Invalid SQLite integer storage for "employees.units".',
+		);
+		const real = tx
+			.select('employees')
+			.columns([span.as('span')])
+			.where(eq('id', 6));
+		expect([real.dump().sql, real.dump().params]).toStrictEqual([
+			'SELECT ("employees"."ending" - "employees"."starting") + $1 AS "span" FROM "main"."employees" WHERE "employees"."id" = $2',
+			[1n, 6n],
+		]);
+		await expect(real.all()).rejects.toThrow(
+			'Invalid SQLite integer storage for "employees.span".',
+		);
+		for (const [query, sql, params, rows] of [
+			[
+				reads.filter,
+				'SELECT "employees"."id" FROM "main"."employees" WHERE ("employees"."units" + 1) > $1 ORDER BY "employees"."id" ASC NULLS LAST',
+				[2147483647n],
+				[{ id: 5 }],
+			],
+			[
+				reads.sort,
+				'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."team" = $1 ORDER BY "employees"."units" + 1 DESC NULLS FIRST LIMIT 1',
+				['C'],
+				[{ id: 5 }],
+			],
+			[
+				reads.intermediate,
+				'SELECT ("employees"."units" + 1) - 1 AS "units" FROM "main"."employees" WHERE "employees"."id" = $1',
+				[5n],
+				[{ units: 2147483647 }],
+			],
+		] as const) {
+			expect([query.dump().sql, query.dump().params]).toStrictEqual([
+				sql,
+				params,
+			]);
+			expect(await query.all()).toStrictEqual(rows);
+		}
+	});
 });
 
 it('matches signed average rounding and UTF-8 extrema on both databases', async () => {

@@ -29,6 +29,7 @@ import {
 	type ResolvedExpression,
 	type ResolvedProjection,
 	type ResolvedRange,
+	type ResolvedRhs,
 	type ResolvedSubqueryBody,
 	type SelectExecution,
 } from '@dbsp/types';
@@ -43,6 +44,12 @@ import {
 	sqliteAggregate,
 	sqliteAggregateName,
 } from './aggregate-read.js';
+import {
+	hasResolvedComputedValue,
+	isComputedReadIntent,
+	isInt32CountCast,
+	sqliteComputedRead,
+} from './computed-read.js';
 import {
 	sqliteCompilerDialect,
 	sqliteJsonbFunctions,
@@ -290,6 +297,7 @@ function checkCondition(
 	rootId: string,
 	allowRelation = true,
 	subqueries?: SubqueryScope,
+	allowComputed = false,
 ): void {
 	switch (condition.kind) {
 		case 'and':
@@ -302,6 +310,7 @@ function checkCondition(
 					rootId,
 					allowRelation,
 					subqueries,
+					allowComputed,
 				);
 			return;
 		case 'not':
@@ -312,6 +321,7 @@ function checkCondition(
 				rootId,
 				allowRelation,
 				subqueries,
+				allowComputed,
 			);
 			return;
 		case 'expression': {
@@ -324,6 +334,37 @@ function checkCondition(
 				return;
 			const { comparison, expression } = condition;
 			if (expression.kind === 'subquery') refuseScalarExpression(expression);
+			if (
+				allowComputed &&
+				(hasResolvedComputedValue(expression) ||
+					hasResolvedComputedValue(comparison?.right))
+			) {
+				if (
+					comparison
+						? ![
+								'eq',
+								'neq',
+								'gt',
+								'gte',
+								'lt',
+								'lte',
+								'isDistinctFrom',
+							].includes(comparison.operator)
+						: expression.kind !== 'operator' ||
+							!['=', '<>', '!=', '>', '>=', '<', '<='].includes(
+								expression.operator,
+							)
+				)
+					deferredRead(
+						'Computed predicate',
+						'Compare the computed value with a scalar value.',
+					);
+				const checkWhen = (predicate: ResolvedCondition) =>
+					checkCondition(predicate, resolveColumn, ranges, rootId, false);
+				checkComputedWhen(expression, checkWhen);
+				checkComputedWhen(comparison?.right, checkWhen);
+				return;
+			}
 			if (
 				!comparison ||
 				expression.kind !== 'ref' ||
@@ -338,6 +379,7 @@ function checkCondition(
 				rootId,
 				allowRelation,
 				subqueries,
+				allowComputed,
 			);
 			return;
 		}
@@ -398,6 +440,25 @@ function checkCondition(
 			if (condition.kind === 'null') return;
 			const { right } = condition;
 			if (right.kind === 'subquery') refuseScalarExpression(right);
+			if (
+				allowComputed &&
+				!condition.jsonPath &&
+				hasResolvedComputedValue(right)
+			) {
+				if (
+					!['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'isDistinctFrom'].includes(
+						condition.operator,
+					)
+				)
+					deferredRead(
+						'Computed predicate',
+						'Compare the computed value with a scalar value.',
+					);
+				checkComputedWhen(right, (predicate) =>
+					checkCondition(predicate, resolveColumn, ranges, rootId, false),
+				);
+				return;
+			}
 			const operator = condition.operator as string;
 			if (condition.jsonPath?.length) {
 				if (left.range.id !== rootId)
@@ -526,6 +587,24 @@ function checkCondition(
 	deferredRead(`${condition.kind} condition`);
 }
 
+function checkComputedWhen(
+	expression: ResolvedRhs | undefined,
+	check: (condition: ResolvedCondition) => void,
+): void {
+	if (expression?.kind === 'case') {
+		for (const { condition, result } of expression.branches) {
+			check(condition);
+			checkComputedWhen(result, check);
+		}
+		checkComputedWhen(expression.fallback, check);
+	} else if (expression?.kind === 'operator') {
+		for (const operand of expression.operands)
+			checkComputedWhen(operand, check);
+	} else if (expression?.kind === 'call' && expression.name === 'mod') {
+		for (const argument of expression.args) checkComputedWhen(argument, check);
+	}
+}
+
 function checkReadConditions(
 	execution: SelectExecution | undefined,
 	resolveColumn: ResolveColumn,
@@ -552,10 +631,18 @@ function checkReadConditions(
 			checkCondition(join.defaultFilter, resolveColumn, ranges, rootId);
 	}
 	if (execution.where)
-		checkCondition(execution.where, resolveColumn, ranges, rootId, true, {
-			model,
-			depth: 0,
-		});
+		checkCondition(
+			execution.where,
+			resolveColumn,
+			ranges,
+			rootId,
+			true,
+			{
+				model,
+				depth: 0,
+			},
+			true,
+		);
 	return ranges;
 }
 
@@ -628,7 +715,10 @@ function checkHaving(
 					: [];
 	if (
 		operands.some(
-			(operand) => operand?.kind === 'aggregate' || operand?.kind === 'call',
+			(operand) =>
+				operand?.kind === 'aggregate' ||
+				(operand?.kind === 'call' &&
+					sqliteAggregateName(operand.name) !== undefined),
 		)
 	) {
 		if (condition.kind === 'expression' && !condition.comparison)
@@ -669,6 +759,8 @@ function checkHaving(
 		ranges,
 		rootId,
 		false,
+		undefined,
+		true,
 	);
 }
 
@@ -691,6 +783,7 @@ function prepareReadTargets(
 	column: ColumnLookup,
 	rootQualifier: string,
 	joined: boolean,
+	computed: ReturnType<typeof sqliteComputedRead>,
 	checkGrouped?: CheckGrouped,
 ) {
 	const outputs: SqliteReadOutput[] = [];
@@ -719,6 +812,17 @@ function prepareReadTargets(
 				computed: 'json',
 			});
 			return target;
+		}
+		const scalar = computed.output(item.val);
+		if (scalar) {
+			const output = item.name || scalar.name;
+			outputs.push({
+				kind: 'value',
+				output,
+				column: { name: output, type: scalar.type, nullable: true },
+				computed: 'scalar',
+			});
+			return { ResTarget: { ...item, val: scalar.node } };
 		}
 		const fields = referenceFields(item.val);
 		const qualifier = outputName(fields?.at(-2));
@@ -796,6 +900,7 @@ function lowerReadOrdering(
 	column: ColumnLookup,
 	rootQualifier: string,
 	distinct: boolean,
+	computed: ReturnType<typeof sqliteComputedRead>,
 	checkGrouped?: CheckGrouped,
 ): SelectStatement {
 	const knownOutputs = outputs.flatMap((item) =>
@@ -834,8 +939,20 @@ function lowerReadOrdering(
 		const sourceNode =
 			target && 'ResTarget' in target ? target.ResTarget.val : sort.node;
 		if (!sourceNode) return deferredRead('Expression ordering');
+		const output = outputs[aliasIndex];
+		const scalar =
+			output?.kind === 'value' && output.computed === 'scalar'
+				? { node: sourceNode }
+				: computed.output(sourceNode, false);
+		if (scalar) {
+			if (distinct || statement.distinctClause?.length)
+				deferredRead(
+					'Computed ordering with DISTINCT',
+					'Sort the output rows in your application.',
+				);
+			return { SortBy: { ...sort, node: scalar.node } };
+		}
 		if (checkGrouped) {
-			const output = outputs[aliasIndex];
 			const aggregate =
 				output?.kind === 'value' && output.computed === 'aggregate'
 					? { result: output.column, node: sourceNode }
@@ -974,6 +1091,7 @@ export function compileSqliteRead<T>(
 			intent.select.columns.some(
 				(expression) =>
 					expression.kind === 'aggregate' ||
+					isInt32CountCast(expression) ||
 					(expression.kind === 'customFn' &&
 						sqliteAggregateName(expression.name) !== undefined),
 			));
@@ -1046,6 +1164,7 @@ export function compileSqliteRead<T>(
 				expression.kind !== 'ref' &&
 				expression.kind !== 'relationColumn' &&
 				expression.kind !== 'aggregate' &&
+				!isComputedReadIntent(expression) &&
 				!(
 					expression.kind === 'customFn' &&
 					expression.name !== 'avg' &&
@@ -1093,7 +1212,7 @@ export function compileSqliteRead<T>(
 					parameters,
 				);
 			},
-			render(node) {
+			render(node, parameters = []) {
 				if (!('SelectStmt' in node)) return deferredRead('Derived read');
 				const statement = node.SelectStmt;
 				const checkGrouped = aggregateRead
@@ -1103,12 +1222,12 @@ export function compileSqliteRead<T>(
 							rootQualifier,
 						)
 					: undefined;
-				if (checkGrouped && execution) {
+				if (execution) {
 					for (const {
 						intentPath,
 						condition,
 					} of execution.expressionConditions ?? []) {
-						if (intentPath === 'having')
+						if (intentPath === 'having' && checkGrouped)
 							checkHaving(
 								condition,
 								resolveColumn,
@@ -1116,21 +1235,39 @@ export function compileSqliteRead<T>(
 								execution.rootRange.id,
 								checkGrouped,
 							);
-						else if (intentPath.endsWith('.filter'))
+						else if (
+							intentPath.endsWith('.filter') ||
+							/\.when\[\d+\]\.condition$/.test(intentPath)
+						)
 							checkCondition(
 								condition,
-								resolveColumn,
+								intentPath.endsWith('.filter')
+									? resolveColumn
+									: (operand) => {
+											checkGrouped?.(operand.column, operand.range.alias);
+											return resolveColumn(operand);
+										},
 								ranges,
 								execution.rootRange.id,
 								false,
 							);
 					}
 				}
+				const computed = sqliteComputedRead(
+					outputColumn,
+					rootQualifier,
+					parameters,
+					checkGrouped,
+				);
+				const whereComputed = checkGrouped
+					? sqliteComputedRead(outputColumn, rootQualifier, parameters)
+					: computed;
 				const { outputs, targetList } = prepareReadTargets(
 					statement,
 					outputColumn,
 					rootQualifier,
 					ranges.size > 1,
+					computed,
 					checkGrouped,
 				);
 				projection = { table, outputs };
@@ -1138,10 +1275,13 @@ export function compileSqliteRead<T>(
 					{
 						...statement,
 						targetList,
+						...(statement.whereClause && {
+							whereClause: whereComputed.predicate(statement.whereClause),
+						}),
 						...(checkGrouped &&
 							statement.havingClause && {
 								havingClause: lowerSqliteAggregateCondition(
-									statement.havingClause,
+									computed.predicate(statement.havingClause),
 									outputColumn,
 								),
 							}),
@@ -1150,8 +1290,11 @@ export function compileSqliteRead<T>(
 					outputColumn,
 					rootQualifier,
 					intent.distinct === true && !distinctOn,
+					computed,
 					checkGrouped,
 				);
+				computed.bind();
+				if (whereComputed !== computed) whereComputed.bind();
 				if (!distinctOn)
 					return sqliteCompilerDialect.render({ SelectStmt: ordered });
 				const partition = distinctOnPartitions(

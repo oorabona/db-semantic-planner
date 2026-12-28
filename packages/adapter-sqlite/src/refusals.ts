@@ -42,6 +42,27 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 		}
 		const name = read('name');
 		const typeName = read('typeName');
+		if (isQuery) {
+			const deferredFunction =
+				(kind === 'customFn' || kind === 'call') &&
+				typeof name === 'string' &&
+				['coalesce', 'nullif', 'lower', 'upper'].includes(name.toLowerCase());
+			const multiplication =
+				(kind === 'customOp' || kind === 'arithmetic' || kind === 'operator') &&
+				read('operator') === '*';
+			if (kind === 'coalesce' || deferredFunction || multiplication) {
+				throw new InvalidOperationError(
+					'SQLite computed read',
+					'Read the input columns and compute this expression in your application.',
+				);
+			}
+			if (kind === 'cast' && typeName === 'text') {
+				throw new InvalidOperationError(
+					'SQLite computed read',
+					'Select the typed value and format it in the application. Use a separate revision for an exact temporal version.',
+				);
+			}
+		}
 		if (
 			kind === 'array' ||
 			kind === 'unnestCte' ||

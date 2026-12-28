@@ -1265,7 +1265,7 @@ export class PlanCompiler {
 			ast = this.wrapSelectInCount(ast);
 		}
 
-		const sql = this.compilerDialect.render(ast);
+		const sql = this.compilerDialect.render(ast, this.state.parameters);
 
 		return {
 			sql,
