@@ -18,6 +18,7 @@ type IncludeCompiler = Pick<Adapter, 'resolveIncludeStrategy'>;
 
 interface IssuingReadContext {
 	readonly model: ModelIR;
+	readonly adapter: Adapter | undefined;
 	readonly schemaName: string | undefined;
 	readonly dbCasing: DbCasing | undefined;
 }
@@ -36,6 +37,7 @@ export function issuingReadContext(
 	const readAdapter = adapter as AdapterReadContext | undefined;
 	return {
 		model,
+		adapter,
 		schemaName: schemaName ?? readAdapter?.getSchemaName?.(),
 		dbCasing: readAdapter?.dbCasing,
 	};

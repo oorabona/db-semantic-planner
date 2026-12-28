@@ -38,6 +38,7 @@ import {
 	subquery,
 	sum,
 } from '@dbsp/core';
+import type { QueryIntent } from '@dbsp/types';
 import { expect, test, vi } from 'vitest';
 import { createSqliteAdapter, openSqliteDatabase } from './index.js';
 import {
@@ -49,6 +50,285 @@ const nativeArrayRefusal = expect.objectContaining({
 	constructor: InvalidOperationError,
 	message:
 		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
+});
+
+test('checks UNION ALL arm shape, issued scope and positional decoding before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`CREATE TABLE employees (id INTEGER, small INTEGER, total BIGINT, textTotal BIGINT,
+			amount TEXT, wideAmount TEXT, scaledAmount TEXT, note TEXT, data BLOB);
+			INSERT INTO employees VALUES (1, 1, 9007199254740993, 9007199254740993, '2.50', '2.50', '2.500', 'Ada', X'0102');`);
+		const definition = schema({
+			employees: {
+				id: 'integer',
+				small: { type: 'integer', dbType: 'smallint' },
+				total: 'bigint',
+				textTotal: { type: 'bigint', js: 'string' },
+				amount: { type: 'decimal', dbType: 'numeric(5,2)' },
+				wideAmount: { type: 'decimal', dbType: 'numeric(6,2)' },
+				scaledAmount: { type: 'decimal', dbType: 'numeric(5,3)' },
+				note: 'text',
+				data: { type: 'string', dbType: 'bytea' },
+			},
+		});
+		const adapter = createSqliteAdapter(database);
+		const orm = createOrm({ schema: definition, adapter });
+		const foreign = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const otherModel = createOrm({
+			schema: schema(definition.definition),
+			adapter,
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		const read = orm.select('employees');
+		const ids = read.columns(['id']);
+		const total = read.columns([exprRef('total').as('value')]);
+		const asBigint = read.columns([
+			exprRef('total').as('other', { js: 'bigint' }),
+		]);
+		const asText = read.columns([
+			exprRef('total').as('other', { js: 'string' }),
+		]);
+		const ordinary = ids.unionAll(ids);
+		const scopeRefusal = 'Build all arms from the same ORM scope';
+		const shapeRefusal = 'Remove the modifier or run that read separately.';
+		const tailRefusal =
+			'Sort or page the result of .all() in your application.';
+		const codecRefusal = 'Select matching types and numeric read options';
+		const arityRefusal = 'Select the same number of named outputs';
+		const operationRefusal =
+			'Run the reads separately and deduplicate, intersect or subtract the rows in your application.';
+		const cases = [
+			[ids.unionAll(foreign.select('employees').columns(['id'])), scopeRefusal],
+			[
+				ids.unionAll(otherModel.select('employees').columns(['id'])),
+				scopeRefusal,
+			],
+			[ids.unionAll(read.columns(['id', 'note'])), arityRefusal],
+			[read.columns(['id', 'note']).unionAll(ids), arityRefusal],
+			[
+				ids.unionAll(read),
+				'Select named columns and give expressions an alias',
+			],
+			[
+				ids.unionAll(read.columns([op('+', exprRef('id'), 1)])),
+				'Select named columns and give expressions an alias',
+			],
+			[
+				ids.unionAll(
+					read.columns([exprRef('id').as('same'), exprRef('total').as('same')]),
+				),
+				"conflicting public key 'same'",
+			],
+			[total.unionAll(asText), codecRefusal],
+			[
+				read.columns(['total']).unionAll(read.columns(['textTotal'])),
+				codecRefusal,
+			],
+			[ids.unionAll(read.columns(['note'])), codecRefusal],
+			[ids.unionAll(read.columns(['small'])), codecRefusal],
+			[
+				read.columns(['amount']).unionAll(read.columns(['wideAmount'])),
+				codecRefusal,
+			],
+			[
+				read
+					.columns(['id', 'amount'])
+					.unionAll(read.columns(['id', 'scaledAmount'])),
+				'incompatible storage or read options at output 2',
+			],
+			[
+				read
+					.columns(['amount'])
+					.unionAll(
+						read.columns([exprRef('amount').as('a', { js: 'number' })]),
+					),
+				codecRefusal,
+			],
+			[ids.union(ids), operationRefusal],
+			[ids.union(ids).unionAll(ids), operationRefusal],
+			[ids.intersect(ids), operationRefusal],
+			[ids.intersectAll(ids), operationRefusal],
+			[ids.except(ids), operationRefusal],
+			[ids.exceptAll(ids), operationRefusal],
+		] as const;
+		for (const [query, message] of cases)
+			expect(() => query.dump(), message).toThrow(message);
+		for (const arm of [
+			ids.orderBy('id'),
+			ids.limit(0),
+			ids.offset(0),
+			ids.forUpdate(),
+			ids.distinctOn('id'),
+		]) {
+			expect(() => ids.unionAll(arm).dump()).toThrow(shapeRefusal);
+			expect(() => arm.unionAll(ids).dump()).toThrow(shapeRefusal);
+		}
+		for (const addTail of [
+			() => ordinary.orderBy('id'),
+			() => ordinary.limit(0),
+			() => ordinary.offset(0),
+		])
+			expect(addTail).toThrow('does not declare supportsSetOperationTail');
+		for (const tail of [
+			{ orderBy: [{ field: 'id', direction: 'asc' }] },
+			{ limit: 0 },
+			{ offset: 0 },
+		] as const) {
+			const issued = { ...ordinary.intent, ...tail };
+			expect(() =>
+				adapter.compileSetOperation(issued, definition.model),
+			).toThrow(tailRefusal);
+			for (const side of ['left', 'right'] as const)
+				expect(() =>
+					adapter.compileSetOperation(
+						{ ...ordinary.intent, [side]: issued },
+						definition.model,
+					),
+				).toThrow(tailRefusal);
+		}
+		const scalar = ids.asExpr('unplanned').intent;
+		if (scalar.kind !== 'subquery')
+			throw new Error('Expected the query body of a scalar expression.');
+		const namedScope = (
+			ids as typeof ids & {
+				buildRelationalReadIntent(
+					path: string,
+					names: readonly string[],
+				): QueryIntent;
+			}
+		).buildRelationalReadIntent('set operation', ['named']);
+		for (const right of [
+			{ ...ordinary.intent.right },
+			scalar.query,
+			namedScope,
+		])
+			expect(() =>
+				adapter.compileSetOperation(
+					{ ...ordinary.intent, right },
+					definition.model,
+				),
+			).toThrow(scopeRefusal);
+		expect(prepare).not.toHaveBeenCalled();
+		await orm.transaction(async (tx) => {
+			const txRead = tx.select('employees').columns(['id']);
+			expect(() => ids.unionAll(txRead).dump()).toThrow(scopeRefusal);
+			await tx.transaction(async (savepoint) => {
+				const nested = savepoint.select('employees').columns(['id']);
+				expect(() => txRead.unionAll(nested).dump()).toThrow(scopeRefusal);
+				expect(await nested.unionAll(nested).all()).toStrictEqual([
+					{ id: 1 },
+					{ id: 1 },
+				]);
+			});
+		});
+		const equivalent = total.unionAll(asBigint);
+		expect([equivalent.dump().sql, equivalent.dump().params]).toStrictEqual([
+			'SELECT "total" AS "value" FROM "main"."employees" UNION ALL SELECT "total" AS "other" FROM "main"."employees"',
+			[],
+		]);
+		expect(await equivalent.all()).toStrictEqual([
+			{ value: 9007199254740993n },
+			{ value: 9007199254740993n },
+		]);
+		const repeated = read.columns(['id', 'id']).unionAll(ids);
+		expect([repeated.dump().sql, repeated.dump().params]).toStrictEqual([
+			'SELECT "employees"."id" FROM "main"."employees" UNION ALL SELECT "employees"."id" FROM "main"."employees"',
+			[],
+		]);
+		expect(await repeated.all()).toStrictEqual([{ id: 1 }, { id: 1 }]);
+		const decimal = read
+			.columns(['amount'])
+			.unionAll(read.columns([exprRef('amount').as('a', { js: 'string' })]));
+		expect([decimal.dump().sql, decimal.dump().params]).toStrictEqual([
+			'SELECT "employees"."amount" FROM "main"."employees" UNION ALL SELECT "amount" AS "a" FROM "main"."employees"',
+			[],
+		]);
+		expect(await decimal.all()).toStrictEqual([
+			{ amount: '2.50' },
+			{ amount: '2.50' },
+		]);
+		const caseDistinct = read
+			.columns([exprRef('id').as('name'), exprRef('total').as('Name')])
+			.unionAll(read.columns(['id', 'total']));
+		expect([caseDistinct.dump().sql, caseDistinct.dump().params]).toStrictEqual(
+			[
+				'SELECT "id" AS "name", "total" AS "Name" FROM "main"."employees" UNION ALL SELECT "employees"."id", "employees"."total" FROM "main"."employees"',
+				[],
+			],
+		);
+		expect(await caseDistinct.all()).toStrictEqual([
+			{ name: 1, Name: 9007199254740993n },
+			{ name: 1, Name: 9007199254740993n },
+		]);
+		const membership = ids.unionAll(
+			ids.where(inSubquery('id', foreign.select('employees').columns(['id']))),
+		);
+		expect([membership.dump().sql, membership.dump().params]).toStrictEqual([
+			'SELECT "employees"."id" FROM "main"."employees" UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" IN (SELECT "employees_subq_0"."id" FROM "main"."employees" AS "employees_subq_0")',
+			[],
+		]);
+		expect(await membership.all()).toStrictEqual([{ id: 1 }, { id: 1 }]);
+		const binary = ids.where(eq('data', param(Uint8Array.from([1, 2]))));
+		const right = binary.unionAll(ids.where(eq('id', 1)));
+		const captured = adapter.compileSetOperation(
+			{ ...ordinary.intent, right: right.intent },
+			definition.model,
+		);
+		expect([captured.sql, captured.parameters]).toStrictEqual([
+			'SELECT "employees"."id" FROM "main"."employees" UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."data" = $1 UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $2',
+			[Uint8Array.from([1, 2]), 1n],
+		]);
+		const bytes = captured.parameters[0];
+		if (!(bytes instanceof Uint8Array))
+			throw new Error('Expected the published byte binding.');
+		bytes.fill(0);
+		expect(await adapter.execute(captured)).toStrictEqual([
+			{ id: 1 },
+			{ id: 1 },
+			{ id: 1 },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('lets SQLite enforce its compound SELECT term limit', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE employees(id INTEGER); INSERT INTO employees VALUES (1)',
+		);
+		const nativeLimit = database
+			.prepare('PRAGMA compile_options')
+			.all()
+			.map(({ compile_options }) => String(compile_options))
+			.find((option) => option.startsWith('MAX_COMPOUND_SELECT='));
+		const limit = Number(nativeLimit?.split('=')[1] ?? 0);
+		if (limit < 2)
+			throw new Error(
+				'Expected the finite compound SELECT limit of the test SQLite build.',
+			);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const arm = orm.select('employees').columns(['id']).where(eq('id', 1));
+		let combined = arm.unionAll(arm);
+		for (let size = 2; size < limit; size++) combined = combined.unionAll(arm);
+		const rows = await combined.all();
+		expect(rows).toHaveLength(limit);
+		for (const row of rows) expect(row).toStrictEqual({ id: 1 });
+		const aboveLimit = combined.unionAll(arm);
+		expect(aboveLimit.dump().params).toHaveLength(limit + 1);
+		await expect(aboveLimit.all()).rejects.toThrow(
+			'too many terms in compound SELECT',
+		);
+	} finally {
+		database.close();
+	}
 });
 
 test('refuses unsupported computed reads before preparing SQL', async () => {
@@ -1102,10 +1382,8 @@ test('refuses a native array from a nested default filter and a before-query hoo
 		const combined = orm
 			.select('departments')
 			.columns(['id'])
-			.union(nested.columns(['id']));
-		await expect(combined.all()).rejects.toThrow(
-			'Set operation in a SQLite read is not supported yet (#2222).',
-		);
+			.unionAll(nested.columns(['id']));
+		await expect(combined.all()).rejects.toThrow(nativeArrayRefusal);
 		const replacement = orm
 			.select('departments')
 			.columns([ids.as('ids')])

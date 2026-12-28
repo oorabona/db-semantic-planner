@@ -80,6 +80,8 @@ The deparser change is part of this decision.
   associativity optimisation. Re-associating would change semantics: `A UNION ALL (B UNION C)` keeps duplicates that
   `A UNION ALL B UNION C` removes, and type resolution differs (PostgreSQL docs §7.4 and §10.5). The emitted SQL
   parses back to the same tree, with each clause on its own operand.
+  The SQLite printer renders chains of plain `UNION ALL` as a flat compound because SQLite rejects parenthesised compound operands.
+  The SQLite adapter checks positional storage and decoding before composition and refuses mixed operations, operand modifiers and compound tails.
 - **`WITH` on every root.** It emits `withClause` on set-operation roots and on INSERT, UPDATE and DELETE.
 
 ### The public text-composition entry is replaced

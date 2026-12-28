@@ -533,6 +533,40 @@ try {
 }
 ```
 
+## Combine reads
+
+Use `unionAll()` to concatenate two or more reads from the same ORM scope,
+including the same transaction or savepoint. Each arm selects named outputs
+with the same number of columns and matching types and numeric read options
+at each position. The result uses the first arm's output names and includes
+duplicates and NULLs. A named arm can use `distinct()` for its own rows.
+
+Remove ordering, pagination, locks and `distinctOn()` from an arm or run that
+read separately. Sort or page the combined result of `.all()` in your
+application. For `union()`, `intersect()` or `except()`, run the reads separately
+and combine their rows in the application.
+
+```js
+import { createOrm, eq, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE employees (name TEXT, team TEXT);
+    INSERT INTO employees VALUES ('Ada', 'sales'), ('Ada', 'ops'), ('Bo', 'ops');
+  `);
+  const definition = schema({ employees: { name: 'text', team: 'text' } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const names = orm.select('employees').columns(['name']);
+  const rows = await names.where(eq('team', 'sales'))
+    .unionAll(names.where(eq('team', 'ops'))).all();
+  console.log(rows.map(({ name }) => name).sort()); // ['Ada', 'Ada', 'Bo']
+} finally {
+  database.close();
+}
+```
+
 ## Unsupported SQL constructs
 
 Use the default `main` schema. The SQLite adapter refuses `withSchema()`
@@ -557,3 +591,191 @@ try {
   database.close();
 }
 ```
+
+## PostgreSQL and SQLite API reference
+
+The SQLite column shows the available behavior or the native mechanism that
+could support an unavailable feature. The state applies to the SQLite adapter.
+
+### Reads
+
+| DBSP API | PostgreSQL | SQLite | State |
+| --- | --- | --- | --- |
+| `select()`, `from(orm.tables.x)`, `.columns()` | `SELECT employees.id, employees.name FROM pg_temp.employees` | `SELECT "employees"."id", "employees"."name" FROM "main"."employees"` | Available |
+| `exprRef().as()`, `col()`, root `*` | Selected column aliases and `employees.*` | Same projection. The SQLite decoder uses the positions and actual wildcard columns returned by the driver | Available |
+| `.all()`, `.first()`, `executeOne()`, `executeOneOrThrow()` | Typed execution of compiled `SELECT`. `.first()` can request one row | SQLite runs `UNION ALL` without an added `LIMIT`. `.first()` takes the first row after query hooks or returns `undefined`. Compound row order is unspecified | Available for compiled reads |
+| `eq`, `gt`, `lt`, `isDistinctFrom`, `isNull`, `and`, `or`, `not` | SQL scalar comparisons, `IS DISTINCT FROM`, NULL tests and Boolean predicates | Same operators for admitted scalar types and storage | Available by type |
+| `defaultFilters`, `.withoutDefaultFilters()` | Adds the issuing read's predicates to WHERE and relation scope | Same plan and predicate injection on admitted reads | Available by query shape |
+| `like`, case-insensitive `like` | `LIKE`, `ILIKE` with PostgreSQL collation rules | `GLOB` translation for binary matching and an adapter case-insensitive function. Locale rules can differ | Available with documented boundaries |
+| `inArray`, `notInArray`, scalar `any` | `IN`, `NOT IN`, `= ANY` | Typed membership with `json_each` and preserved SQL NULL semantics | Available by operand shape |
+| `.orderBy()`, `.limit()`, `.offset()` | `ORDER BY employees.name DESC LIMIT 2 OFFSET 1` | SQLite ORDER/LIMIT/OFFSET with explicit NULL placement. An offset without a limit uses `LIMIT -1` | Available for admitted order expressions |
+| `.paginate({ withCount: false })` | Limited read with one extra row | Same limited read strategy | Available |
+| `.paginate()` with a total | Count the logical row source with `COUNT(*)` | The automatic page total is unavailable. Use `.paginate({ withCount: false })` | Counted shape refused |
+| `.cursorPaginate()` | Typed keyset predicate plus stable sort/limit | Capture typed ordering values and keep their storage semantics and NULL order through a keyset comparison | Refused |
+| `.distinct()` | `SELECT DISTINCT employees."departmentId"` | `SELECT DISTINCT "employees"."departmentId"` for comparable declared outputs | Available by type |
+| `.distinctOn()` | `DISTINCT ON (team)` with order selecting the representative | `row_number() OVER (PARTITION BY … ORDER BY …)` followed by a filter on the private rank | Available for one root and admitted grouping/sort columns |
+| Joined, grouped or computed `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the resolved source before reducing. Today, sort candidate rows and select the first per key in the application | Refused |
+| `caseWhen()` text and int32 | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available |
+| Boolean and wider CASE families | CASE with PostgreSQL common-type resolution | Require matching SQLite storage and decoding and a compatible common SQL type | Refused |
+| `op('+')`, `op('-')`, `fn('mod')`, `cast(count(), 'int')` | Integer operators, `mod(units, 2)`, `CAST(count(*) AS int)` | INTEGER operations, `%`, `CAST("count"(*) AS int)`. Int32 projected bounds are checked. Intermediate overflow can differ | Available for int32 |
+| `op('*')` and further arithmetic | Native arithmetic, including width and integer division behavior | INTEGER multiplication with the same int32 admission. Division requires its own zero and overflow rules | Refused |
+| `coalesce()`, `nullif()`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | Native forms after checking common codec, SQL NULL behavior and short-circuit evaluation | Refused |
+| `lower()`, `upper()` | `lower(text)`, `upper(text)` under selected collation | Use the Unicode adapter path or a declared comparable collation. SQLite's built-ins alone have a narrower case mapping | Refused |
+| Arbitrary `fn`, `op`, `unary`, `namedArg` | PostgreSQL built-ins, registered calls and named arguments | Admitted scalar subset. Additional SQLite calls need a known signature and value contract; PostgreSQL-only names have no automatic equivalent | Partial |
+| `.selectExpression()` | FROM-less `SELECT expression` | FROM-less named projection using the existing adapter decoder | Refused |
+| `fn('generate_series', …)` / series source | `generate_series` set-returning function | Integer recursive CTE with bounded exhaustion and verified step, or a separately admitted extension | Refused |
+| Builder `.count()`, `count`, filtered count, `count(distinct(...))` | `count(*) FILTER (WHERE …)`, `count(DISTINCT …)` | Native COUNT variants with exact bigint decoding | Available by predicate and input |
+| `sum`, `avg` on integers | SUM and AVG with PostgreSQL numeric widths and rounding | Native safe cases and exact adapter callbacks `dbsp_integer_sum` / `dbsp_integer_avg` for wider results | Available by input |
+| `min`, `max` | Native extrema, using type and collation | Native integer and binary text extrema. Comparable temporal extrema need a typed ordered representation | Partial |
+| `.groupBy()`, `.having()`, aggregate read options | `GROUP BY`, `HAVING`, aggregate output projection | Same clauses with typed restrictions, including computed integer predicates and width-aware parameter admission | Available by type |
+| Exact decimal comparison, sorting and index keys | `numeric` comparisons and ordering | Decimal text storage. An exact comparator with a sortable representation or collation for indexed operations | Read comparison/sort refused |
+| Exact decimal SUM/AVG and arithmetic | `sum(numeric)`, `avg(numeric)`, numeric operators | Native SQLite SUM coerces text and loses digits in the probe. Arbitrary-precision arithmetic with specified precision and rounding | Refused |
+| `.join()`, relation-column references, self-join aliases | `LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id` | Corresponding `LEFT JOIN "main"."departments" AS "department" ON …` using declared origins | INNER/LEFT portable shapes available |
+| Relations `exists`, `some`, `none`, `every` | Correlated `EXISTS` / `NOT EXISTS` | Same witness and SQL NULL rules for the admitted direct relations | Direct forms available |
+| `existsSubquery`, `inSubquery`, `outerRef` | `EXISTS (SELECT …)` / `IN (SELECT …)` | Same forms over declared ranges with scope and typed parameter checks | Available by body |
+| Computed filters inside membership/presence queries | Computed predicates in correlated or detached subqueries | Use typed lowering with the body's own ranges and parameters | Refused |
+| Scalar subqueries | Scalar aggregate or named `SELECT`. Multi-row scalar input can raise | Scoped aggregate reads. SQLite takes the first row of a general scalar query, so admitting one requires a cardinality proof or explicit enforcement | Aggregate scalar subset available |
+| `withCte()` and derived joins | `WITH name AS (SELECT …)` with CTE output names | One ordinary named SELECT and a receiver with named outputs. Joins may read named outputs in admitted positions | Single binding available |
+| Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite supports hints, whose forcing/evaluation semantics require a separate check | Refused |
+| Recursive queries, paths, cycles, depth | `WITH RECURSIVE`, `CYCLE`, path tracking | Recursive CTE with a represented visited path and proven NULL/cycle behavior | Refused |
+| `.include()` to-one | Join plus negotiated typed hydration | Reuse declared joins and positional result shape for hydration | Refused |
+| `.include()` to-many, nested, ordered/limited, recursive | PostgreSQL aggregate, subquery and LATERAL include strategies | Per-parent correlated query or ranking with lossless encoded values and explicit ordering | Refused |
+| `rowNumber`, rank and dense rank | `row_number()`, `rank()`, `dense_rank()` over a named partition/order | Native windows with consistent types, ties and PostgreSQL default NULL positions | Authored windows refused |
+| Window `wCount`, SUM, AVG and extrema | Window aggregates with frame and expression semantics | Native windows for admitted storage. Exact wider aggregation may need window callbacks and frame tests | Refused |
+| Window `lag`, `lead` | Native offset functions | Native functions with typed defaults and explicit NULL order | Refused |
+| `.unionAll()` | `SELECT … UNION ALL SELECT …`, preserving nested grouping | Flat SQLite UNION ALL with matching positional storage and decoding and the first arm's keys | Available for named reads from one scope |
+| `.union()`, `.intersect()`, `.except()` | Native compound operators, including NULL equality at output positions | Native equivalents for shapes with matching SQLite equality, collation, decimal normalization and JSON/list rules | Refused |
+| `.intersectAll()`, `.exceptAll()` | Native ALL variants | Position-based multiplicity matching using occurrence ranks and NULL-safe checks | Refused |
+| Compound `.orderBy()`, `.limit()`, `.offset()` | Compound-tail clauses on visible left output names | Explicit PostgreSQL NULL order and compound pagination. #2236 covers the shared capability boundary | Refused |
+| JSONB whole-document `eq` | JSONB equality ignores object key order, compares exact numeric values and preserves array order and multiplicity | Exact parsed comparison. SQLite JSON text and mutual containment have different equality rules | Refused |
+| JSONB `op('->')`, `op('->>')`, `op('@>')` | Native path operators and containment | `dbsp_jsonb_extract`, `dbsp_jsonb_text`, `dbsp_jsonb_contains` with exact parsing | Available on admitted root shapes |
+| Joined JSON paths, key existence, constructors and aggregates | Qualified JSONB operators, `jsonb_build_object`, `jsonb_agg` | Source-aware adapter paths and native JSON functions where storage and precision match | Refused |
+| List assignment, read and NULL test | PostgreSQL one-dimensional array value | JSON text using a declared element codec | Available for supported element types |
+| List containment, contained-by and overlap | `@>`, `<@`, `&&` on arrays | Typed `json_each` with PostgreSQL NULL/duplicate semantics, observed in the native probe | Refused |
+| `.array()`, `unnest()`, array aggregation | Native ARRAY, `unnest`, `array_agg` | JSON lists and `json_each` with checked element types and ordinals. General multidimensional arrays have no direct representation | Refused |
+| `cast(temporal, 'text')` | Session-dependent formatting for timestamp with time zone | No portable equivalent to arbitrary PostgreSQL session formatting. Use a typed temporal value with explicit application formatting or a numeric revision | Refused |
+
+### Writes and batching
+
+| DBSP API | PostgreSQL | SQLite | State |
+| --- | --- | --- | --- |
+| `.insert().values()` for one row | `INSERT INTO pg_temp.employees (…) VALUES (…)` | `INSERT INTO "main"."employees" (…) VALUES (…)` with typed assignments | Available for one explicit row |
+| All defaults, generated and optional fields | `DEFAULT VALUES` or omitted target fields | Omit columns from explicit assignments. Native `DEFAULT VALUES` for an entirely defaulted row | Partial |
+| Insert SQL expressions | Expressions in VALUES with target coercion | Only expressions with proven assignment semantics for the target codec | Refused |
+| Multi-row insert | Multi-row VALUES or typed array batching | Multi-row VALUES with an explicit omission contract and bounded native parameter count under one transaction | Refused |
+| `.returning()` named/default/wildcard and typed conversions | Top-level `RETURNING` with target names, expressions and row images | SQLite supports top-level rows. The native probe rejected a qualified UPDATE alias and observed a pre-AFTER-trigger row image. Supported positions and row-image contract | Refused |
+| `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | `DO NOTHING` can yield no row and raw RETURNING order is arbitrary. Prove input identity or run bounded writes inside one transaction | Refused |
+| `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |
+| `insert(table).from(...)` | INSERT from a typed SELECT, with projection and assignment checks | Native `INSERT … SELECT`, retaining positional codecs and bind order | Refused |
+| `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE plus the existing admitted filters and unrestricted-write protection | Refused |
+| `.batchSet()`, UPDATE from values or a query | `UPDATE … FROM` and duplicate-match checks | Staged or VALUES-backed source and explicit ambiguity check under a writer transaction | Refused |
+| `.delete()` and related-row guards | DELETE with checked filters and relation predicates | Native DELETE with the admitted WHERE/EXISTS compiler and write guards | Refused |
+| `.upsert()`, DO NOTHING/DO UPDATE, update-side filter | `ON CONFLICT (…) DO NOTHING` or `DO UPDATE … WHERE …` | Native `ON CONFLICT` with proven target, assignments and translation of update-side predicates | Refused |
+| Composite and partial-index conflict targets | Key list and optional predicate in `ON CONFLICT` | Reuse SQLite index key and partial predicate evidence | Refused |
+| `ON CONSTRAINT name` conflict targeting | `ON CONFLICT ON CONSTRAINT name` | Resolve declared identity to a SQLite conflict key where unambiguous. SQLite lacks the PostgreSQL name syntax | Refused |
+| Select-backed and batched upsert | INSERT from a query or batch with conflict clause | Native SELECT-backed conflict handling plus an unambiguous SELECT/ON parse and compatible positions | Refused |
+| `batchValues()` root, joined source, membership | Typed batch source using `unnest`. Supports ordinality | Typed VALUES CTE or checked `json_each` records with an explicit ordinal | Refused |
+
+### Transactions and connections
+
+| DBSP API | PostgreSQL | SQLite | State |
+| --- | --- | --- | --- |
+| `createPgAdapter`, `createSqliteAdapter`, `openSqliteDatabase` | Owned pool checkout, borrowed `PoolClient` and managed connection lifecycle | Borrow one caller-owned `DatabaseSync`, holding a queue and connection-local functions during ORM work | Available with embedded ownership |
+| Borrowed integer read mode | pg result parser and declared typed output conversions | `StatementSync.setReadBigInts()` and positional decoding isolate the caller's connection default | Available |
+| Borrowed connection-wide array mode | Driver array rows have their own result handling | SQLite `StatementSync.setReturnArrays(true)` works for caller statements. Connection-wide mode is refused on borrow | Per-statement alternative available |
+| `transaction()` / savepoints | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and rollback to savepoint | Read-write `BEGIN IMMEDIATE`, native commit/rollback and savepoints | Available |
+| `transaction({ readOnly: true })` | PostgreSQL read-only transaction | SQLite `PRAGMA query_only` with managed restoration | Available |
+| `transaction({ isolationLevel })` | PostgreSQL isolation-level clauses and guarantees | Serializable scope accepted. Other PostgreSQL snapshot/freshness promises need explicit SQLite file and connection semantics | Partial |
+| `lockTimeoutMs` | PostgreSQL lock wait limit | Bounds attempts to acquire the writer lock after admission to the transaction queue | Available for writer locking |
+| `forUpdate`, NOWAIT, SKIP LOCKED | Native per-row lock modes, immediate failure or skipped locked rows | SQLite can serialize a writer transaction. The writer lock covers the database, and SQLite has no equivalent per-row skip contract | Available for admitted writer-based claims |
+| `statementTimeoutMs` | Server-side statement execution deadline | SQLite `busy_timeout` only bounds lock waits. The native probe could not run a JS timer while the synchronous statement was active. Verified progress/interrupt or isolated worker | Refused |
+| `transactionTimeoutMs`, `idleInTransactionTimeoutMs`, `signal` | Server/session timeouts and managed checkout cancellation | The adapter refuses these options before the transaction callback runs | Refused |
+| `connectionParameters`, `setTransactionParameters()` | PostgreSQL connection variables and transaction-scoped settings | Allowlisted PRAGMAs with verified ownership, restoration and scope, separately from PG-only variables | Refused for the PG configuration surface |
+| `withPinnedConnection()` | An exclusive physical `PoolClient` for a callback | A borrowed `DatabaseSync` is already physical. Bounded callback access with the same queue and validity checks | No distinct SQLite helper |
+| Root ORM during an active transaction | Unpinned work can use another checkout | Use the callback's `tx` on its connection. A root call outside an active SQLite transaction waits in the connection queue. Finish an active transaction before waiting on another busy connection. A separate WAL reader sees committed data | SQLite scopes available |
+
+### Schema and migrations
+
+| DBSP API | PostgreSQL | SQLite | State |
+| --- | --- | --- | --- |
+| `schema()`, `generateDDL()` | Portable and PostgreSQL-specific CREATE TABLE definitions | SQLite affinity, CHECK constraints and logical type declarations. DDL currently generates ordinary tables | Available for portable shapes |
+| Column casing, naming and validation | PostgreSQL physical-name resolver, identifier limits and quoting | Quoted identifiers over declared names, with SQLite catalogue case handling | Available with SQLite naming rules |
+| Types, column defaults and `now()` | Native declared types, default expressions and transaction time | SQLite type/codec declarations, verified defaults and statement clock for translated `now()` | Available for admitted shapes |
+| Enums, enum label order and evolution | Native ENUM declaration, PostgreSQL label order and updates | Declared enums are refused. A text column with CHECK can validate labels. Use an explicit sort key when label order matters | Portable CHECK alternative |
+| Generated identity, rowid and sequence defaults | PostgreSQL identity options, independent sequences and `nextval()` | SQLite `INTEGER PRIMARY KEY` and AUTOINCREMENT. Managed rebuild carries sequence high-water. A general sequence needs a separate allocation policy | Rowid counterpart available |
+| UNIQUE, CHECK, FK and lookup indexes | Named constraints, FK actions and generated lookup indexes | SQLite constraints and existing shared FK lookup logic. Fixed-scale text is required for decimal keys | Available for admitted constraints |
+| Index keys, predicates, expressions, collations, operator classes | PostgreSQL key/partial/expression indexes and operator classes | Managed portable indexes and proof of observed identity. Additional expressions/predicates need a SQLite contract; PostgreSQL operator classes are database-specific | Partial |
+| Generated columns and expression defaults | Generated stored expressions and server defaults | SQLite STORED/VIRTUAL and dialect-specific defaults are candidates. Portable defaults and the observed catalogue subset are available | Partial |
+| Views, triggers and dependencies | PostgreSQL objects and dependency catalogue | SQLite rebuild preserves supported existing dependencies. Declared creation/evolution needs dedicated SQLite definitions and proof | Preservation available |
+| `introspect()`, `IntrospectionOptions` | PostgreSQL catalogue queries with hierarchy and metadata | SQLite catalogue + PRAGMA snapshot with warnings and physical facts available even when a fact is unread | Available for declared SQLite contract |
+| `compareSchemata()` and drift summary | Shared comparison with PostgreSQL type, default and name rules | Shared comparison with SQLite rules and separate physical observations | Available |
+| Expression/canonicalization proof helpers | PostgreSQL server-derived canonical expression proof | Bounded SQLite catalogue and affinity checks. Dialect-specific evidence for remaining expression shapes | Partial |
+| Migration plan, destructive approval and migration SQL | `migratePg` and PostgreSQL generation/check paths | `migrateSqlite` performs an ordered check/apply plan with destructive approval and native or rebuild steps | Available for admitted transitions |
+| `generateDownSQL()` or reversal | Generated PostgreSQL reversal with data constraints | SQLite rolls back the active attempt atomically. Reversing a committed operation needs an explicit inverse plan or backup | No down-SQL facade |
+| `migratePg` / `migrateSqlite` startup, check and apply | PostgreSQL managed transition and catalogue proof | SQLite rechecks under the writer and applies changes and application steps in one transaction | Available for SQLite lifecycle |
+| Application once/assert step APIs | Transaction-owned operations and PostgreSQL lifecycle receipts | SQLite application steps and an atomic same-transaction outcome | Available for admitted steps |
+| Adopt an existing aligned schema | PostgreSQL named-object and historical ledger adoption | Check the physical SQLite snapshot. A historical identity receipt needs a separate proven case | Aligned catalogue check available |
+| Transition classification, postconditions and re-read | PostgreSQL transition commands, guarantees and owned recovery | SQLite comparison, equivalence, atomic rebuild and re-read. Export common checked outcomes where a caller needs them | Available through SQLite migration |
+
+### ORM table helpers
+
+| DBSP API | PostgreSQL | SQLite | State |
+| --- | --- | --- | --- |
+| `orm.tables.x.truncate()` | `TRUNCATE`, identity and cascade options | `DELETE FROM` under a writer transaction. Sequence reset and cascading require an explicit policy | Helper refused |
+| `orm.tables.x.vacuum()` | `VACUUM` / `VACUUM FULL`, optionally `ANALYZE` | Native `VACUUM` is file-scoped. `ANALYZE` or `PRAGMA optimize` covers planning statistics | File-level alternative, helper refused |
+| `orm.tables.x.storageSize()` | PostgreSQL relation size functions | `dbstat` when available and explicit page/index accounting | Helper unavailable |
+| `orm.tables.x.alterColumn()` | `ALTER TABLE … ALTER COLUMN` | `migrateSqlite` handles admitted changes by native support or rebuild. Native SET/DROP NOT NULL starts at 3.53 | Migration alternative, helper unavailable |
+| `orm.tables.x.indexes.create()` | `CREATE INDEX`, including PostgreSQL-only options | Managed SQLite index DDL. Reuse authorization and validation for the direct helper | Migration alternative, helper unavailable |
+| `orm.tables.x.indexes.drop()` and `orm.ddl.dropIndex()` | `DROP INDEX` and PostgreSQL concurrency options | Managed SQLite drops eligible indexes. A direct helper needs SQLite catalogue identity and appropriate approval | Migration alternative, helper unavailable |
+| `orm.tables.x.indexes.list()` | PostgreSQL index catalogue | SQLite `PRAGMA index_list`, `PRAGMA index_xinfo` and definition evidence already used by introspection | Helper unavailable |
+| `orm.tables.x.indexes.exists()` | PostgreSQL index catalogue existence check | Same SQLite identity rule as `.list()` | Helper unavailable |
+| ORM `executeDDL`, manual DDL | Direct guarded PostgreSQL DDL | Run native provisioning before borrowing the handle or use `migrateSqlite`. Direct helper would need the writer queue | Helper unavailable |
+
+### NQL
+
+| DBSP API | PostgreSQL | SQLite | State |
+| --- | --- | --- | --- |
+| NQL parse, plan, compile and execute | Shared NQL grammar and planner, PostgreSQL SQL renderer | Parser and planner exist in the workspace. The SQLite execution port refuses NQL. Connect only forms whose read/write semantics are proved | Refused by adapter |
+| NQL named results, binding writes and multi-statement execution | Separate statements and composition through PostgreSQL AST, including data-changing sources | Typed statement staging under one writer transaction. Visible results, order and failure effects need a separate contract | Refused |
+
+### Observability and execution
+
+| DBSP API | PostgreSQL | SQLite | State |
+| --- | --- | --- | --- |
+| `.dump()`, `createDump()`, SQL and bind inspection | Compiled SQL and parameters, plan metadata and warnings | Compiled SQLite SQL and parameters through the normal dump path. Scoped metadata depends on the operation | Available for compiled queries |
+| `.explain({ format })` | PostgreSQL `EXPLAIN`, text or structured formats | Native `EXPLAIN QUERY PLAN` text/records. SQLite has a different plan schema | Adapter refuses |
+| `.explain({ analyze: true })` | `EXPLAIN ANALYZE` executes and reports runtime details | Actual timing/counters under a checked execution contract. Planning alone cannot report execution | Adapter refuses |
+| Query and mutation hooks, observers and correlation | Shared ORM lifecycle, plus PostgreSQL-specific adapter diagnostics | Shared hooks on admitted paths. Hook receipts and metadata are verified by operation. Raw or unsupported paths keep their documented behavior | Partial |
+| Statement preparation and stale-plan replay | Driver-managed prepared statements and reprepare/guard paths | SQLite prepares each request and can reprepare at native step. Bounded statement reuse with schema/invalidation and bind/row mode ownership | No separate cache |
+| Compiled template and parameter-bind caches | PostgreSQL cached compile/capture APIs | Reuse the capture contract after proving SQLite rendering, parameters and scope | No SQLite capture port |
+| Proxy/compile-only adapter | PostgreSQL compile-only and proxy surfaces | Compile-only access without assuming a real SQLite connection or runtime scope | No SQLite equivalent today |
+| `orm.sql()` raw SQL | Native PostgreSQL SQL, parameters and explicit outputs | SQLite adapter refuses raw ORM SQL. Use caller-owned `DatabaseSync` before borrowing, or add a scoped native SQL lifecycle | Refused at ORM port |
+| Typed `.stream()` | PostgreSQL cursor/FETCH and checked transaction cleanup | Statement iterator with positional decoding, stale-scope checks and native synchronous scheduling | Refused |
+| Raw SQL streaming | PostgreSQL raw cursor/stream path | Iterator ownership and cancellation on the managed SQLite handle | Refused |
+
+### Command line
+
+| DBSP API | PostgreSQL | SQLite | State |
+| --- | --- | --- | --- |
+| CLI generation, drift checks and migration commands | PostgreSQL-oriented dbsp CLI using public adapter/schema APIs | SQLite equivalents are available as package APIs for owned handles. Dedicated CLI admission, configuration and format support | CLI integration unavailable |
+| CLI export/import and REPL `COPY` | PostgreSQL `COPY`, CLI export and REPL execution | Validated file export/import using typed SQLite statements and a format parser. No PostgreSQL server `COPY` transport | Separate tool |
+
+### PostgreSQL features and SQLite alternatives
+
+| DBSP API | PostgreSQL | SQLite | State |
+| --- | --- | --- | --- |
+| `rlsEnabled`, `policies`, and row-security capability | `ALTER TABLE … ENABLE ROW LEVEL SECURITY`, `CREATE POLICY`, database roles | SQLite has no server-side row policy. Give SQLite a model without these fields and use a default filter for query selection or a file per tenant for isolation | PostgreSQL-specific |
+| Roles, GRANT/REVOKE and session-role operators | PostgreSQL role and privilege statements | SQLite relies on application authorization and file access, with separate files where isolation is needed | PostgreSQL-specific |
+| `withSchema()`, qualified names and cross-schema defaults | PostgreSQL named schemas and search path | SQLite adapter targets `main`. ATTACH is a separate multi-file capability with cross-file atomicity and constraint rules | One database per bound adapter |
+| `withAdvisoryLock()` | `pg_advisory_*` via session or transaction scope | Serialize a writer transaction for SQLite writes. A lease spanning transactions needs its own contract | No matching native lock |
+| Concurrent index create/drop/reindex | PostgreSQL concurrent index operations | SQLite uses one writer for DDL. Reader visibility under WAL is a separate behavior | PostgreSQL-specific |
+| Partitions, inheritance, foreign tables and materialized views | Native PostgreSQL catalogue/DDL features | Candidate alternatives include application routing, SQLite virtual tables or explicitly maintained derived tables. Their guarantees differ | PostgreSQL-specific |
+| PostgreSQL range types and exclusion constraints | Native range operators and exclusion constraints | Explicit interval fields and a writer-guarded overlap check with stated NULL/unbounded policy | No direct equivalent |
+| General `nextval()` / sequences | Nontransactional PostgreSQL sequences | A rowid identity covers one key. An application counter can offer a transactional allocation with a different rollback contract | PostgreSQL-specific |
+| ParadeDB Boolean search, fields, ranking and BM25 indexes | ParadeDB operators, tokenizer and index-backed scoring | Native FTS5 search and `bm25()` on an enabled build. SQLite scoring and query grammar differ | SQLite has a search counterpart |
+| pgvector distance and approximate HNSW/IVFFlat | PostgreSQL extension operators and index classes | Canonical values and exact distance callback or independently proven SQLite extension. Approximate indexes are provider-specific | No matching native contract |
+| Server driver parser registration, binary formats and notifications | PostgreSQL wire types, parser registration, LISTEN/NOTIFY | Embedded typed statements and application notifications where needed. No server transport | PostgreSQL-specific |
+| PostgreSQL extensions and configuration | Server extension ABI, raw operators and connection/pool health options | SQLite functions, aggregates and virtual tables have a separate ABI and ownership contract. Embedded diagnostics can report handle/database readiness | Engine-specific |
+| Transition claims, observations, authorization journal, persistent run IDs and recovery | PostgreSQL exported ledger and managed recovery APIs | Native SQLite migration is one writer transaction with rollback on failure. No separate journal is needed for the delivered operation | PostgreSQL-specific |
+| Transition reservations, release, readdress, guarded replay, reinitialization | PostgreSQL identity and ledger contracts | SQLite can re-read the catalogue after rollback or use checked atomic replacement; PostgreSQL object identity does not transfer | PostgreSQL-specific |
+| `normalizeSQL` and AST/diagnostic export families | PostgreSQL `normalizeSQL`, compiler helpers and diagnostics | Shared internal AST helpers; SQLite-specific diagnostics and native SQL have separate public contracts | Engine-specific exports |
