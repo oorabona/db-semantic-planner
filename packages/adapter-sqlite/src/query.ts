@@ -707,6 +707,7 @@ export function compileSqliteRead<T>(
 				expression.kind !== 'column' &&
 				expression.kind !== 'columnAlias' &&
 				expression.kind !== 'ref' &&
+				expression.kind !== 'relationColumn' &&
 				jsonExpressionType(expression) === undefined,
 		)
 	) {
