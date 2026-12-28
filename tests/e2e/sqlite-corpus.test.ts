@@ -7326,6 +7326,14 @@ it('enforces an inferred foreign primary key and its SET NULL actions on both en
 		await client.query(statement);
 	for (const statement of generateDDL(definition.model))
 		database.exec(statement);
+	expect(
+		database
+			.prepare(
+				"SELECT name FROM pragma_table_info('memos') WHERE pk > 0 ORDER BY pk",
+			)
+			.all()
+			.map(({ name }) => name),
+	).toStrictEqual(['employee_id']);
 	const fixture = `INSERT INTO employees VALUES (1); INSERT INTO memos VALUES (1);`;
 	await client.query(fixture);
 	database.exec(fixture);
