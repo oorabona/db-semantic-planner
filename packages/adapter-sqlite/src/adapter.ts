@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { isUint8Array } from 'node:util/types';
 import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
 import type {
 	Adapter,
@@ -71,7 +72,7 @@ function snapshotBinding(value: unknown, raw = false): SqliteValue {
 		(typeof value === 'number' && Number.isFinite(value))
 	)
 		return value;
-	if (value instanceof Uint8Array) return Uint8Array.from(value);
+	if (isUint8Array(value)) return new Uint8Array(value);
 	throw new TypeError(
 		raw
 			? 'SQLite raw SQL parameters must be null, strings, finite numbers, bigint or Uint8Array values.'

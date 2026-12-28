@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { constants, DatabaseSync } from 'node:sqlite';
 import { setImmediate, setTimeout } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
 import { createHookManager, createOrm, eq, schema } from '@dbsp/core';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { createSqliteAdapter, openSqliteDatabase } from './index.js';
@@ -72,6 +73,21 @@ test('prepares raw SQL verbatim and returns native SQLite values', async (test) 
 	expect(await adapter.executeRaw('SELECT ? AS missing, 1 AS flag')).toEqual([
 		{ missing: null, flag: 1n },
 	]);
+	const foreignBytes: unknown = runInNewContext('Uint8Array.of(65, 66)');
+	const customIterator = Uint8Array.of(67, 68);
+	Object.defineProperty(customIterator, Symbol.iterator, {
+		value: function* () {
+			yield 100;
+		},
+	});
+	expect(
+		await orm
+			.sql('SELECT hex(?) AS first, hex(?) AS second', [
+				foreignBytes,
+				customIterator,
+			])
+			.all(),
+	).toEqual([{ first: '4142', second: '4344' }]);
 	prepare.mockClear();
 	for (const value of [true, new Date('2026-12-28'), undefined, Infinity]) {
 		await expect(orm.sql('SELECT ?', [value]).all()).rejects.toThrow(
@@ -119,6 +135,7 @@ test.each([
 		});
 		const prepare = vi.spyOn(database, 'prepare');
 		let lost: unknown;
+		let readAfterScope: (() => Promise<unknown>) | undefined;
 		const outer = await orm
 			.transaction(async (tx) => {
 				expect(tx.inTransaction).toBe(true);
@@ -128,6 +145,7 @@ test.each([
 				const end = tx
 					.transaction(async (child) => {
 						expect(child.inTransaction).toBe(true);
+						readAfterScope = () => child.select('employees').all();
 						const ended = child
 							.sql(sql)
 							.execute()
@@ -159,6 +177,7 @@ test.each([
 			})
 			.catch((error: unknown) => error);
 		expect(outer).toBe(lost);
+		await expect(readAfterScope?.()).rejects.toBe(lost);
 		expect(prepare.mock.calls).not.toContainEqual(['SELECT 5 AS queued']);
 		expect(prepare.mock.calls).not.toContainEqual(['SELECT 6 AS sibling']);
 		expect(await orm.sql('SELECT id FROM employees').all()).toEqual(rows);
@@ -257,6 +276,15 @@ test('keeps callback failures and leaves root native transactions and settings w
 	expect(await orm.select('employees').all()).toStrictEqual([
 		{ id: 2, name: 'Allowed' },
 	]);
+	await orm.transaction(async (tx) => {
+		const locked = tx.select('employees').forUpdate();
+		await tx.sql('PRAGMA query_only=ON').execute();
+		await expect(locked.all()).rejects.toThrow(
+			'SQLite connection is read-only',
+		);
+		await tx.sql('PRAGMA query_only=OFF').execute();
+		expect(await locked.all()).toStrictEqual([{ id: 2, name: 'Allowed' }]);
+	});
 
 	const authorizer = vi.fn((action: number) =>
 		action === constants.SQLITE_DELETE

@@ -160,7 +160,10 @@ export class SqliteConnection {
 		const context = activeScopes.getStore();
 		const current = context?.get(this);
 		if (scope) {
-			if (!scope.open) throw new Error('This SQLite transaction has ended.');
+			if (!scope.open)
+				throw (
+					scope.root.failure ?? new Error('This SQLite transaction has ended.')
+				);
 			if (current !== scope)
 				throw new Error('Use the current SQLite transaction callback’s tx.');
 			return scope.queue;
@@ -284,7 +287,11 @@ export class SqliteConnection {
 				.run();
 		} catch (error) {
 			if (hasSqliteCode(error, 8)) {
-				this.lockReadOnly = true;
+				try {
+					this.lockReadOnly = readFlag(this.database, 'query_only') === 0;
+				} catch {
+					// An unreadable flag cannot establish that the refusal is permanent.
+				}
 				throw new Error(readOnlyLockMessage, { cause: error });
 			}
 			throw new Error(
