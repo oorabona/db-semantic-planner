@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { ref, schema } from '@dbsp/core';
-import { describe, expect, it, vi } from 'vitest';
+import { createOrm, ref, schema } from '@dbsp/core';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
 	compareSchemata,
+	createSqliteAdapter,
 	generateDDL,
 	introspect,
 	openSqliteDatabase,
@@ -49,6 +50,134 @@ it('runs the JSONB and DISTINCT ON README example using the package exports', ()
 });
 
 describe('SQLite schema', () => {
+	const decimal = { type: 'decimal' } as const;
+	const scaled = { type: 'decimal', dbType: 'numeric(4,2)' } as const;
+	const priceId = { type: 'integer', primaryKey: true } as const;
+	const decimalKeyError =
+		'A decimal key needs a declared scale. Declare a scale such as numeric(12,2).';
+
+	it.each([
+		[
+			'a primary key',
+			schema({ prices: { amount: { ...decimal, primaryKey: true } } }).model,
+		],
+		[
+			'an inline unique key',
+			schema({ prices: { id: priceId, amount: { ...decimal, unique: true } } })
+				.model,
+		],
+		[
+			'a composite unique key',
+			schema(
+				{ prices: { id: priceId, region: 'text', amount: decimal } },
+				{
+					prices: {
+						uniqueConstraints: [
+							{ name: 'price_per_region', columns: ['region', 'amount'] },
+						],
+					},
+				},
+			).model,
+		],
+		[
+			'a unique index',
+			schema(
+				{ prices: { id: priceId, amount: decimal } },
+				{
+					prices: {
+						indexes: [
+							{ name: 'unique_price', columns: ['amount'], unique: true },
+						],
+					},
+				},
+			).model,
+		],
+		[
+			'a foreign key',
+			schema(
+				{
+					prices: { id: priceId, amount: decimal },
+					rates: { amount: { ...scaled, primaryKey: true } },
+				},
+				{
+					prices: {
+						foreignKeys: [
+							ref('rates', { columns: ['amount'], references: ['amount'] }),
+						],
+					},
+				},
+			).model,
+		],
+	] as const)('refuses an unscaled decimal in %s', (_key, model) => {
+		expect(() => generateDDL(model)).toThrow(
+			`SQLite table "prices", "amount": ${decimalKeyError}`,
+		);
+	});
+
+	it('refuses a noncanonical SQL default on a decimal key', () => {
+		const { model } = schema({
+			prices: {
+				id: priceId,
+				amount: { ...scaled, unique: true, default: { sql: "'1.0'" } },
+			},
+		});
+		expect(() => generateDDL(model)).toThrow(
+			'SQLite table "prices", "amount": A decimal key SQL default must be canonical fixed-scale text. Use a decimal value as the default.',
+		);
+	});
+
+	it.each([
+		{ source: 'typed', value: '1.0' },
+		{ source: 'canonical SQL', value: { sql: "'1.00'" } },
+	])(
+		'uses the same fixed scale for an explicit unique value and its $source default',
+		async ({ value }) => {
+			const database = open({ onTestFinished });
+			const definition = schema({
+				prices: {
+					id: priceId,
+					amount: { ...scaled, unique: true, default: value },
+				},
+			});
+			for (const statement of generateDDL(definition.model))
+				database.exec(statement);
+			const orm = createOrm({
+				schema: definition,
+				adapter: createSqliteAdapter(database),
+			});
+			await orm.insert('prices').values({ id: 1 }).execute();
+			await expect(
+				orm.insert('prices').values({ id: 2, amount: '1.004' }).execute(),
+			).rejects.toThrow('UNIQUE constraint failed: prices.amount');
+			await orm.insert('prices').values({ id: 3, amount: '1.015' }).execute();
+			expect(
+				await orm
+					.select('prices')
+					.columns(['id', 'amount'])
+					.orderBy('id')
+					.all(),
+			).toStrictEqual([
+				{ id: 1, amount: '1.00' },
+				{ id: 3, amount: '1.02' },
+			]);
+			expect(
+				compareSchemata(definition.model, introspect(database)).refusals,
+			).toStrictEqual([]);
+		},
+	);
+
+	it('accepts a nonunique index on an unscaled decimal', (test) => {
+		const database = open(test);
+		const { model } = schema(
+			{ prices: { id: priceId, amount: decimal } },
+			{ prices: { indexes: [{ name: 'price_amount', columns: ['amount'] }] } },
+		);
+		for (const statement of generateDDL(model)) database.exec(statement);
+		const observed = introspect(database);
+		expect(observed.warnings).toStrictEqual([]);
+		expect(compareSchemata(model, observed).changes).toStrictEqual([]);
+	});
+
 	it('runs the schema README example using the package exports', () => {
 		expect(runReadmeExample('Create and inspect a schema')).toStrictEqual({
 			columns: ['id', 'name'],

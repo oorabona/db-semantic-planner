@@ -78,6 +78,52 @@ async function preview(
 }
 
 describe('SQLite migration', () => {
+	it.each([
+		{
+			name: 'unscaled decimal key',
+			declaration: 'decimal_text NOT NULL',
+			reason:
+				'A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
+		},
+		{
+			name: 'decimal key with a noncanonical SQL default',
+			declaration: "decimal_text(4,2) NOT NULL DEFAULT '1.0'",
+			reason:
+				'A decimal key SQL default must be canonical fixed-scale text. Use a decimal value as the default.',
+		},
+	])(
+		'reports an existing $name during check',
+		async ({ declaration, reason }) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			database.exec(`CREATE TABLE prices (id INT NOT NULL PRIMARY KEY, amount ${declaration});
+			CREATE UNIQUE INDEX unique_price ON prices (amount);
+			INSERT INTO prices VALUES (1, '1.0'), (2, '1.00');`);
+			const before = catalogue(database);
+			const program = {
+				schema: schema(
+					{
+						prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } },
+					},
+					{
+						prices: {
+							indexes: [
+								{ name: 'unique_price', columns: ['amount'], unique: true },
+							],
+						},
+					},
+				),
+			};
+			await expect(
+				migrateSqlite(database, program, { mode: 'check' }),
+			).rejects.toThrow(reason);
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database, 'prices')).toStrictEqual([
+				{ id: 1, amount: '1.0' },
+				{ id: 2, amount: '1.00' },
+			]);
+		},
+	);
+
 	it('checks and installs the native additions as planned, with data intact', async (test) => {
 		const database = fixture(test, { file: true });
 		database.exec(

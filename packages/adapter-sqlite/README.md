@@ -47,12 +47,21 @@ declarations, raw default text and generated storage CHECKs remain in
 `sqlite` alongside the ordinary model. A table with an unread column is
 present in those facts even when it is absent from the model's `tables`.
 
+Decimal columns in primary keys, unique constraints, unique indexes and
+foreign keys require a declared scale such as `numeric(12,2)`. The adapter
+encodes values and literal defaults as fixed-scale text, so equal decimals
+have equal keys. For a SQL default on a decimal key, use a canonical text
+literal such as `'1.00'` for `numeric(12,2)`. Schema generation and migration
+refuse unscaled decimal keys and SQL defaults whose representation cannot be
+verified. Check mode also reports these in existing managed tables.
+
 `compareSchemata` reports structural changes from an authored model and a
 snapshot produced by `introspect`. Check both `changes` and `refusals` before
 treating a schema as aligned. A refusal names the table affected by an unread
-fact or an occupied SQLite name. Advisory warnings identify native table modes,
-rowid generation and conflict policies the snapshot observed. The comparison
-uses the captured data and can run after closing the connection.
+fact, an unsupported declaration or an occupied SQLite name. Advisory warnings
+identify native table modes, rowid generation and conflict policies the snapshot
+observed. The comparison uses the captured data and can run after closing the
+connection.
 
 A translated `now()` uses SQLite's statement clock, so two writes in one
 transaction can receive different times. Generated clock values use six
