@@ -4,7 +4,7 @@
  *
  * What is measured: every source that the measured packages build, read from the
  * source maps of their builds. Type-only modules and test helpers emit nothing
- * into a bundle, so there is no exclusion list to maintain.
+ * into a bundle.
  */
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { posix, resolve } from 'node:path';
@@ -27,7 +27,13 @@ for (const name of packages) {
 	const dist = `packages/${name}/dist`;
 	for (const file of readdirSync(resolve(root, dist)).filter((file) => file.endsWith('.js.map'))) {
 		const { sources } = JSON.parse(readFileSync(resolve(root, dist, file), 'utf8'));
-		for (const source of sources) if (source.endsWith('.ts')) shipped.add(posix.join(dist, source));
+		for (const source of sources) {
+			if (!source.endsWith('.ts')) continue;
+			const path = posix.join(dist, source);
+			// The built-worker ESM and CommonJS tests in adapter-sqlite/src/index.test.ts
+			// execute this bootstrap outside Vitest's coverage session.
+			if (path !== 'packages/adapter-sqlite/src/worker-entry.ts') shipped.add(path);
+		}
 	}
 }
 

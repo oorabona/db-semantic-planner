@@ -1,6 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { prepareSqliteMetadata } from './metadata-statement.js';
-import { readSqliteRows, type SqliteReadProjection } from './read.js';
+import {
+	readSqliteRows,
+	type SqlitePositionalRows,
+	type SqliteWildcardGuard,
+} from './read.js';
 import type { SqliteValue } from './values/encode.js';
 
 export type SqliteStatement = { readonly sql: string } & (
@@ -9,55 +13,59 @@ export type SqliteStatement = { readonly sql: string } & (
 	| {
 			readonly kind: 'compiled';
 			readonly parameters: Record<string, SqliteValue>;
-			readonly projection: SqliteReadProjection | undefined;
+			readonly rows: boolean;
+			readonly wildcardGuard?: SqliteWildcardGuard;
 	  }
 );
 
 export type SqliteStatementResult<T> = { rows: T[]; rowCount: number };
 
-type StatementOutcome<T> = { readonly inTransaction: boolean } & (
-	| { readonly result: SqliteStatementResult<T> }
+type NativeResult =
+	| { readonly kind: 'rows'; readonly rows: Record<string, SQLOutputValue>[] }
+	| { readonly kind: 'positional'; readonly data: SqlitePositionalRows }
+	| { readonly kind: 'count'; readonly count: number };
+
+type StatementOutcome = { readonly inTransaction: boolean } & (
+	| { readonly result: NativeResult }
 	| { readonly error: unknown }
 );
 
-function stepStatement<T>(
+function stepStatement(
 	database: DatabaseSync,
 	request: SqliteStatement,
-): SqliteStatementResult<T> {
+): NativeResult {
 	if (request.kind === 'plan') {
 		const statement = prepareSqliteMetadata(database, request.sql);
-		const rows = statement.all(request.parameters) as T[];
-		return { rows, rowCount: rows.length };
+		return { kind: 'rows', rows: statement.all(request.parameters) };
 	}
 	const statement = database.prepare(request.sql);
 	if (request.kind === 'raw') {
 		statement.setReadBigInts(true);
 		statement.setReturnArrays(false);
-		const rows = statement.all(...request.parameters) as T[];
-		return { rows, rowCount: rows.length };
+		return { kind: 'rows', rows: statement.all(...request.parameters) };
 	}
-	if (!request.projection) {
+	if (!request.rows) {
 		const { changes } = statement.run(request.parameters);
-		return { rows: [], rowCount: Number(changes) };
+		return { kind: 'count', count: Number(changes) };
 	}
 	statement.setReadBigInts(true);
 	statement.setReturnArrays(true);
-	const rows = readSqliteRows<T>(
+	const data = readSqliteRows(
 		statement,
-		request.projection,
+		request.wildcardGuard,
 		request.parameters,
 	);
-	return { rows, rowCount: rows.length };
+	return { kind: 'positional', data };
 }
 
 /** Step the native statement and record the same handle's transaction state. */
-export function executeSqliteStatement<T>(
+export function executeSqliteStatement(
 	database: DatabaseSync,
 	request: SqliteStatement,
-): StatementOutcome<T> {
-	let outcome: { result: SqliteStatementResult<T> } | { error: unknown };
+): StatementOutcome {
+	let outcome: { result: NativeResult } | { error: unknown };
 	try {
-		outcome = { result: stepStatement<T>(database, request) };
+		outcome = { result: stepStatement(database, request) };
 	} catch (error) {
 		outcome = { error };
 	}

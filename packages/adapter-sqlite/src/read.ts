@@ -1,4 +1,8 @@
-import type { SQLOutputValue, StatementSync } from 'node:sqlite';
+import type {
+	SQLOutputValue,
+	StatementColumnMetadata,
+	StatementSync,
+} from 'node:sqlite';
 import type { resultProjectionFor } from '@dbsp/adapter-pgsql/internal';
 import type { ColumnIR, TableIR } from '@dbsp/types';
 import { convertDeclaredNumericReadValue } from '@dbsp/types/internal';
@@ -26,10 +30,50 @@ export type SqliteReadOutput =
 				| 'window';
 	  };
 
-export interface SqliteReadProjection {
-	readonly table: Pick<TableIR, 'name' | 'columns'>;
-	readonly outputs: readonly SqliteReadOutput[];
+type NamedOutput = { readonly kind: 'value'; readonly output: string };
+
+interface SqliteOutputLayout<
+	Column extends Pick<ColumnIR, 'name'>,
+	Named extends NamedOutput,
+> {
+	readonly table: {
+		readonly name: TableIR['name'];
+		readonly columns: readonly Column[];
+	};
+	readonly outputs: readonly ({ readonly kind: 'star' } | Named)[];
 	readonly privatePrefix?: number;
+}
+
+export type SqliteReadProjection = SqliteOutputLayout<
+	ColumnIR,
+	Extract<SqliteReadOutput, NamedOutput>
+>;
+export type SqliteWildcardGuard = SqliteOutputLayout<
+	Pick<ColumnIR, 'name'>,
+	NamedOutput
+>;
+
+export function sqliteWildcardGuard(
+	projection: SqliteReadProjection,
+): SqliteWildcardGuard | undefined {
+	if (
+		!projection.outputs.some(({ kind }) => kind === 'star') ||
+		(projection.outputs.length === 1 && !projection.privatePrefix)
+	)
+		return;
+	const { table, outputs, privatePrefix } = projection;
+	return {
+		table: {
+			name: table.name,
+			columns: table.columns.map(({ name }) => ({ name })),
+		},
+		outputs: outputs.map((item) =>
+			item.kind === 'star'
+				? { kind: 'star' }
+				: { kind: 'value', output: item.output },
+		),
+		...(privatePrefix === undefined ? {} : { privatePrefix }),
+	};
 }
 
 export function withSqliteReadOptions(
@@ -185,11 +229,17 @@ function disambiguatedBase(name: string): string | undefined {
 	return name.match(/^(.*):\d+$/s)?.[1];
 }
 
-function sqliteDecoders(
-	statement: StatementSync,
-	{ table, outputs: projection, privatePrefix = 0 }: SqliteReadProjection,
+function sqliteOutputs<
+	Column extends Pick<ColumnIR, 'name'>,
+	Named extends NamedOutput,
+>(
+	physical: readonly StatementColumnMetadata[],
+	{
+		table,
+		outputs: projection,
+		privatePrefix = 0,
+	}: SqliteOutputLayout<Column, Named>,
 ) {
-	const physical = statement.columns();
 	const origins = physical.slice(privatePrefix);
 	// Each named output occupies one position. The normalized root has at most one star.
 	const starWidth = origins.length - projection.length + 1;
@@ -198,16 +248,9 @@ function sqliteDecoders(
 		table.columns.map((column) => [foldSqliteIdentifier(column.name), column]),
 	);
 	let offset = 0;
-	const outputs = projection.flatMap<{
-		readonly column?: ColumnIR;
-		readonly computed?: Extract<
-			SqliteReadOutput,
-			{ kind: 'value' }
-		>['computed'];
-		readonly js?: ColumnIR['js'];
-		readonly output: string;
-		readonly sourceTable?: string;
-	}>((item) => {
+	const outputs = projection.flatMap<
+		Named | { readonly column?: Column; readonly output: string }
+	>((item) => {
 		if (item.kind === 'value') {
 			offset++;
 			return [item];
@@ -248,37 +291,47 @@ function sqliteDecoders(
 	if (starWidth < 1 || offset !== origins.length)
 		throw new Error('SQLite returned an unexpected positional row.');
 	const names = new Set<string>();
-	return outputs.map(({ column, computed, js, output, sourceTable }) => {
+	for (const { output } of outputs) {
 		if (names.has(output))
 			throw new Error(
 				`Duplicate SQLite output "${output}". Use a different column alias.`,
 			);
 		names.add(output);
-		return {
-			output,
-			column,
-			js: js ?? column?.js,
-			sourceTable,
-			type: column && classifySqliteColumn(column),
-			windowOutput: computed === 'window',
-		};
-	});
+	}
+	return outputs;
 }
 
-export function readSqliteRows<T>(
+export function readSqliteRows(
 	statement: StatementSync,
-	projection: SqliteReadProjection,
+	wildcardGuard: SqliteWildcardGuard | undefined,
 	parameters: Record<string, SqliteValue>,
+): SqlitePositionalRows {
+	// A wildcard beside named outputs may already have conflicting public keys.
+	if (wildcardGuard) sqliteOutputs(statement.columns(), wildcardGuard);
+	const rows = statement.all(parameters);
+	// SQLite can reprepare at the first step if another connection changed the schema.
+	return { rows, columns: statement.columns() };
+}
+
+export interface SqlitePositionalRows {
+	readonly columns: readonly StatementColumnMetadata[];
+	readonly rows: readonly unknown[];
+}
+
+export function decodeSqliteRows<T>(
+	{ rows, columns }: SqlitePositionalRows,
+	projection: SqliteReadProjection,
 ): T[] {
 	const hasWildcard = projection.outputs.some(({ kind }) => kind === 'star');
 	const prefix = projection.privatePrefix ?? 0;
-	// A wildcard beside named outputs may already have conflicting public keys.
-	if (hasWildcard && (projection.outputs.length > 1 || prefix !== 0)) {
-		sqliteDecoders(statement, projection);
-	}
-	const rows = statement.all(parameters);
-	// SQLite can reprepare at the first step if another connection changed the schema.
-	const decoders = sqliteDecoders(statement, projection);
+	const decoders = sqliteOutputs(columns, projection).map((item) => ({
+		output: item.output,
+		column: item.column,
+		js: ('js' in item ? item.js : undefined) ?? item.column?.js,
+		sourceTable: 'sourceTable' in item ? item.sourceTable : undefined,
+		type: item.column && classifySqliteColumn(item.column),
+		windowOutput: 'computed' in item && item.computed === 'window',
+	}));
 	return rows.map((row) => {
 		if (!Array.isArray(row))
 			throw new Error('SQLite returned an unexpected positional row.');
