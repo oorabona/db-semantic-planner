@@ -313,6 +313,39 @@ describe('SQLite schema feature admission', () => {
 		expect(() => generateDDL(definition.model)).toThrow(reason);
 	});
 
+	it('keeps strict admission for a single-column MATCH FULL key on an existing table', async (test) => {
+		const database = open(test);
+		const definition = schema({
+			parents: { id },
+			children: {
+				id,
+				parent_id: ref('parents', { nullable: true, match: 'FULL' }),
+			},
+		});
+		database.exec(`CREATE TABLE parents (id INT PRIMARY KEY);
+			CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INT REFERENCES parents(id) MATCH FULL);
+			INSERT INTO parents VALUES (10);`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+			unsupportedFeatures: 'error',
+		});
+		await orm
+			.insert('children')
+			.values([
+				{ id: 1, parent_id: null },
+				{ id: 2, parent_id: 10 },
+			])
+			.execute();
+		await expect(
+			orm.insert('children').values({ id: 3, parent_id: 99 }).execute(),
+		).rejects.toThrow('FOREIGN KEY constraint failed');
+		expect(await orm.select('children').orderBy('id').all()).toStrictEqual([
+			{ id: 1, parent_id: null },
+			{ id: 2, parent_id: 10 },
+		]);
+	});
+
 	it('admits native constraint and index forms and enforces them on SQLite', async (test) => {
 		const database = open(test);
 		const model = modelWithEmployee({
@@ -395,7 +428,7 @@ describe('SQLite schema feature admission', () => {
 		],
 		[
 			'onUpdateFK',
-			'employees FK → departments (SQLite treats MATCH FULL as MATCH SIMPLE)',
+			'employees FK → departments',
 			{ foreignKeys: [{ ...cascade, match: 'FULL' as const }] },
 		],
 	] as const)(

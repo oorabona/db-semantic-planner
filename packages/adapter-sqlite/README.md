@@ -96,9 +96,11 @@ feature diagnostic from the adapter. `generateDDL` also checks DDL declarations
 and expression shape. SQLite validates the generated SQL when it executes.
 SQLite accepts ordinary table
 CHECK constraints, explicit BINARY collations, ordinary BTREE and partial
-indexes, and native foreign-key update actions. Strict mode refuses `MATCH FULL`
-because SQLite treats it as `MATCH SIMPLE`. This example opens an ORM with a
-partial unique index that applies to employees with a positive ID.
+indexes, and native foreign-key update actions. Strict mode refuses a composite
+foreign key declared with `MATCH FULL` in the supplied model because SQLite
+treats it as `MATCH SIMPLE`. Introspection reports omitted native foreign keys
+in its warnings. This example opens an ORM with a partial unique index that
+applies to employees with a positive ID.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';

@@ -86,7 +86,7 @@ function* unsupportedDeclarations(
 				break;
 			case 'onUpdateFK':
 				for (const fk of table.foreignKeys) {
-					if (fk.match === 'FULL') {
+					if (fk.match === 'FULL' && fk.columns.length > 1) {
 						yield `${tableName} FK → ${fk.references.table} (${matchFullProblem})`;
 					} else if (
 						fk.onUpdate &&
