@@ -18,6 +18,7 @@ import {
 	op,
 	param,
 	plan,
+	ref,
 	rowNumber,
 	schema,
 	subquery,
@@ -29,6 +30,102 @@ const nativeArrayRefusal = expect.objectContaining({
 	constructor: InvalidOperationError,
 	message:
 		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
+});
+
+test('refuses unsupported joins and orders before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const execute = vi.spyOn(adapter, 'execute');
+		const definition = schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				departmentId: ref('departments', { as: 'department' }),
+			},
+			departments: {
+				id: { type: 'integer', primaryKey: true },
+				name: 'text',
+				amount: { type: 'decimal', dbType: 'numeric(8,2)' },
+			},
+		});
+		const orm = createOrm({ schema: definition, adapter });
+		const aliases = orm
+			.select('employees')
+			.join('departments', { as: 'D', on: eq('departmentId', exprRef('D.id')) })
+			.join('departments', {
+				as: 'd',
+				on: eq('departmentId', exprRef('d.id')),
+			});
+		const aliasError = new InvalidOperationError(
+			'SQLite qualifier',
+			'Qualifiers "D" and "d" compare equal. Choose a different join alias.',
+		);
+		expect(() => aliases.dump()).toThrow(aliasError);
+		await expect(aliases.all()).rejects.toThrow(aliasError);
+		const compared = orm.select('employees').join('departments', {
+			as: 'department',
+			on: eq('departmentId', exprRef('department.name')),
+		});
+		const comparisonError = new InvalidOperationError(
+			'SQLite comparison',
+			'Columns "departmentId" and "name" use different SQLite value types. Compare columns of the same declared type.',
+		);
+		expect(() => compared.dump()).toThrow(comparisonError);
+		await expect(compared.all()).rejects.toThrow(comparisonError);
+		const ordered = orm
+			.select('employees')
+			.join('department', { type: 'left' })
+			.orderBy('department.amount')
+			.columns(['id'])
+			.limit(1);
+		const orderingError = expect.objectContaining({
+			name: 'NotYetSupportedError',
+			issue: 2222,
+			message:
+				'Comparison or ordering of decimal column "amount" in a SQLite read is not supported yet (#2222). Project the decimal values and sort them in your application, or order by a different column.',
+		});
+		expect(() => ordered.dump()).toThrow(orderingError);
+		await expect(ordered.all()).rejects.toThrow(orderingError);
+		const distinct = orm
+			.select('employees')
+			.join('employees', {
+				as: 'colleague',
+				on: eq('departmentId', exprRef('colleague.departmentId')),
+			})
+			.columns(['id'])
+			.distinct()
+			.orderBy('colleague.id');
+		const distinctError =
+			'Include the ORDER BY column in the SELECT DISTINCT projection.';
+		expect(() => distinct.dump()).toThrow(distinctError);
+		await expect(distinct.all()).rejects.toThrow(distinctError);
+		const joined = orm.select('employees').join('department');
+		const allRanges = joined.columns([]);
+		const wildcardError =
+			'Select the root wildcard explicitly with columns(["*"]).';
+		expect(() => allRanges.dump()).toThrow(wildcardError);
+		await expect(allRanges.all()).rejects.toThrow(wildcardError);
+		const ambiguous = joined.columns([exprRef('id').as('rootId')]);
+		const ambiguityError = 'Qualify the column with its table or join alias.';
+		expect(() => ambiguous.dump()).toThrow(ambiguityError);
+		await expect(ambiguous.all()).rejects.toThrow(ambiguityError);
+		const replacement = ordered.plan().intent;
+		const receipt = vi.fn();
+		const hooks = createHookManager().beforeQuery((context) => {
+			receipt(context.intent.from);
+			return { ...context, intent: replacement };
+		});
+		const hooked = createOrm({ schema: definition, adapter, hooks });
+		await expect(hooked.select('employees').all()).rejects.toThrow(
+			orderingError,
+		);
+		expect(receipt).toHaveBeenCalledExactlyOnceWith('employees');
+		expect(execute).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
 });
 
 test('refuses SQL expression syntax in the adapter compiler and through the ORM', async () => {
@@ -755,7 +852,7 @@ test('refuses folded table and column collisions before compiling a partial proj
 	}
 });
 
-test('refuses ambiguous sort origins and DISTINCT ordering outside its projection', async () => {
+test('orders by the source column and refuses DISTINCT ordering outside its projection', async () => {
 	const database = openSqliteDatabase();
 	try {
 		database.exec(`
@@ -769,15 +866,17 @@ test('refuses ambiguous sort origins and DISTINCT ordering outside its projectio
 			adapter: createSqliteAdapter(database),
 		});
 		const { id, rank } = orm.tables.employees;
+		const ordered = orm
+			.select('employees')
+			.columns([id.as('Rank'), rank])
+			.orderBy('rank')
+			.limit(1);
+		expect(ordered.dump().sql).toBe(
+			'SELECT "employees"."id" AS "Rank", "employees"."rank" FROM "main"."employees" ORDER BY "employees"."rank" ASC NULLS LAST LIMIT 1',
+		);
+		expect(ordered.dump().params).toEqual([]);
+		expect(await ordered.all()).toEqual([{ Rank: 2, rank: 1 }]);
 		const prepare = vi.spyOn(database, 'prepare');
-		await expect(
-			orm
-				.select('employees')
-				.columns([id.as('Rank'), rank])
-				.orderBy('rank')
-				.limit(1)
-				.all(),
-		).rejects.toThrow('Ordering with an ambiguous alias');
 		await expect(
 			orm.select('employees').columns(['name']).distinct().orderBy('id').all(),
 		).rejects.toThrow(
