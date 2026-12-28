@@ -21,7 +21,12 @@ import {
 	unsupportedIndexMethod,
 } from './feature-admission.js';
 import { hasUniqueKey, primaryColumns } from './introspect.js';
-import { decimalDefaultProblem, keyColumnProblem, keyColumns } from './keys.js';
+import {
+	decimalDefaultProblem,
+	keyColumnProblem,
+	keyColumns,
+	withoutImpliedColumnUnique,
+} from './keys.js';
 import {
 	expressionSql,
 	keySignature,
@@ -274,7 +279,8 @@ function renderColumns(
 		}
 		addUnique(unique.name, unique.columns);
 	}
-	return table.columns.map((column) => {
+	return table.columns.map((declared) => {
+		const column = withoutImpliedColumnUnique(declared, primary);
 		const type = columnType(table, types, column.name);
 		const primaryColumn = primary.some(
 			(item) => sqliteName(item) === sqliteName(column.name),

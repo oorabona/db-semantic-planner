@@ -23,6 +23,46 @@ function open(test: {
 	return database;
 }
 
+it('round trips a unique foreign key inferred as the primary key', async (test) => {
+	const definition = schema({
+		employees: { id: { type: 'integer', primaryKey: true } },
+		memos: { employeeId: ref('employees', { inverse: 'memo', unique: true }) },
+	});
+	const statements = generateDDL(definition.model);
+	expect(statements).toStrictEqual([
+		`CREATE TABLE "main"."employees" (
+  "id" INT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+);`,
+		`CREATE TABLE "main"."memos" (
+  "employeeId" INT NOT NULL,
+  PRIMARY KEY ("employeeId"),
+  FOREIGN KEY ("employeeId") REFERENCES "employees" ("id"),
+  CONSTRAINT "dbsp_employeeId_type" CHECK ("employeeId" IS NULL OR (typeof("employeeId") = 'integer' AND "employeeId" BETWEEN -2147483648 AND 2147483647))
+);`,
+	]);
+	const database = open(test);
+	for (const statement of statements) database.exec(statement);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	await orm.insert('employees').values({ id: 1 }).execute();
+	await orm.insert('memos').values({ employeeId: 1 }).execute();
+	await expect(
+		orm.insert('memos').values({ employeeId: 1 }).execute(),
+	).rejects.toThrow('UNIQUE constraint failed: memos.employeeId');
+	await expect(
+		orm.insert('memos').values({ employeeId: 2 }).execute(),
+	).rejects.toThrow('FOREIGN KEY constraint failed');
+	expect(await orm.select('memos').all()).toStrictEqual([{ employeeId: 1 }]);
+	const observed = introspect(database);
+	expect(observed.getTable('memos')?.primaryKey).toBe('employeeId');
+	const { changes, refusals } = compareSchemata(definition.model, observed);
+	expect([changes, refusals]).toStrictEqual([[], []]);
+});
+
 function runReadmeExample(heading: string): unknown {
 	const readme = readFileSync(
 		new URL('../../README.md', import.meta.url),
