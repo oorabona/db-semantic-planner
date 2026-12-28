@@ -22,7 +22,7 @@ import type {
 } from '@dbsp/types';
 import {
 	borrowSqliteConnection,
-	type SqliteConnection,
+	SqliteConnection,
 	type SqliteScope,
 } from './connection.js';
 import {
@@ -31,10 +31,11 @@ import {
 	deferredRead,
 	deferredWrite,
 } from './query.js';
-import type { SqliteReadProjection } from './read.js';
+import { type SqliteReadProjection, sqliteWildcardGuard } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
 import { compileSqliteUnionAll } from './union-all.js';
 import type { SqliteValue } from './values/encode.js';
+import { SqliteWorkerPort } from './worker-port.js';
 import { compileSqliteWrite } from './write.js';
 
 type BoundStatement = {
@@ -62,7 +63,7 @@ const available = { status: 'available' } as const;
 const compileOnly = {
 	status: 'unavailable',
 	reason: 'this SQLite adapter was created without a connection',
-	fix: 'Use createSqliteAdapter(database) to execute database operations.',
+	fix: 'Use createSqliteAdapter with a database path or an open connection.',
 } as const;
 
 function snapshotBinding(value: unknown, raw = false): SqliteValue {
@@ -218,13 +219,16 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			return connection.execute(this.scope, () =>
 				deferredWrite('Execution of SQL compiled outside this adapter'),
 			);
+		const wildcardGuard =
+			prepared.projection && sqliteWildcardGuard(prepared.projection);
 		return connection.runStatement<T>(
 			this.scope,
 			{
 				kind: 'compiled',
 				sql: query.sql,
 				parameters: prepared.parameters,
-				projection: prepared.projection,
+				rows: prepared.projection !== undefined,
+				...(wildcardGuard && { wildcardGuard }),
 			},
 			prepared,
 		);
@@ -341,11 +345,39 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	}
 }
 
+export interface OwnedSqliteAdapter<DB = unknown> extends Adapter<DB> {
+	close(): Promise<void>;
+}
+
+const ownedConnections = new WeakMap<object, SqliteConnection>();
+
+export function ownedSqliteConnection<DB>(
+	adapter: OwnedSqliteAdapter<DB>,
+): SqliteConnection {
+	const connection = ownedConnections.get(adapter);
+	if (!connection) throw new TypeError('Expected an owned SQLite adapter.');
+	return connection;
+}
+
+/** Create an adapter with a connection owned by a SQLite worker. */
+export function createSqliteAdapter<DB = unknown>(
+	path: string,
+): OwnedSqliteAdapter<DB>;
 /** Create an adapter that borrows an open database from its caller. */
 export function createSqliteAdapter<DB = unknown>(
 	database: DatabaseSync,
-): Adapter<DB> {
-	return new SqliteAdapter<DB>(borrowSqliteConnection(database));
+): Adapter<DB>;
+export function createSqliteAdapter<DB = unknown>(
+	database: DatabaseSync | string,
+): Adapter<DB> | OwnedSqliteAdapter<DB> {
+	if (typeof database !== 'string')
+		return new SqliteAdapter<DB>(borrowSqliteConnection(database));
+	const connection = new SqliteConnection(new SqliteWorkerPort(database));
+	const adapter = Object.assign(new SqliteAdapter<DB>(connection), {
+		close: () => connection.close(),
+	});
+	ownedConnections.set(adapter, connection);
+	return adapter;
 }
 
 /** Create a SQLite compiler without borrowing or opening a database. */
