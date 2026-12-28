@@ -1,9 +1,11 @@
 import {
 	type AdapterCompilerDeps,
+	type CompilerDialect,
 	compileInsert,
 	compileSelect,
-	deduplicateRootProjection,
 	defaultFkDerivation,
+	queryLocal,
+	sqlColumnRef,
 	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
@@ -161,43 +163,102 @@ function checkCondition(
 	}
 }
 
-function outputsForQuery(
-	select: PlanReport['intent']['select'],
+type SqlNode = Parameters<CompilerDialect['render']>[0];
+type SelectStatement = Extract<SqlNode, { SelectStmt: unknown }>['SelectStmt'];
+
+function referenceFields(node: SqlNode | undefined) {
+	return node && 'ColumnRef' in node ? node.ColumnRef.fields : undefined;
+}
+
+function outputName(node: SqlNode | undefined): string | undefined {
+	return node && 'String' in node ? node.String.sval : undefined;
+}
+
+function describeOutputs(
+	statement: SelectStatement,
 	column: ColumnLookup,
 ): readonly SqliteReadOutput[] {
-	const rootOutput = (field: string, alias?: string): SqliteReadOutput => {
-		if (field === '*' && alias === undefined) return { kind: 'star' };
-		const declaration = column(field);
+	return (statement.targetList ?? []).map((target) => {
+		const item = 'ResTarget' in target ? target.ResTarget : undefined;
+		const field = referenceFields(item?.val)?.at(-1);
+		if (field && 'A_Star' in field) return { kind: 'star' };
+		const name = outputName(field);
+		if (name === undefined) return deferredRead('Computed projection');
+		const declaration = column(name);
 		return {
 			kind: 'value',
 			column: declaration,
-			output: alias ?? declaration.name,
+			output: item?.name || declaration.name,
 		};
-	};
-	if (!select || select.type === 'all') return [{ kind: 'star' }];
-	if (select.type === 'fields') {
-		return select.fields.length > 0
-			? select.fields.map((field) => rootOutput(field))
-			: [{ kind: 'star' }];
-	}
-	if (select.type !== 'expressions')
-		return deferredRead('Aggregate projection');
-	return select.columns.map((expression) => {
-		switch (expression.kind) {
-			case 'columnAlias':
-				return rootOutput(expression.column, expression.alias);
-			case 'column':
-			case 'ref':
-				return rootOutput(
-					expression.column,
-					'as' in expression && typeof expression.as === 'string'
-						? expression.as
-						: undefined,
-				);
-			default:
-				return deferredRead('Computed projection');
-		}
 	});
+}
+
+function lowerReadOrdering(
+	statement: SelectStatement,
+	{ table, outputs }: SqliteReadProjection,
+	column: ColumnLookup,
+	distinct: boolean,
+): SelectStatement {
+	const knownOutputs = outputs.flatMap((item) =>
+		item.kind === 'star'
+			? table.columns.map((column) => ({ column, output: column.name }))
+			: [item],
+	);
+	for (const item of knownOutputs) {
+		const { kind } = classifySqliteColumn(item.column);
+		if (
+			distinct &&
+			(kind === 'decimal' ||
+				kind === 'json' ||
+				kind === 'jsonb' ||
+				kind === 'list')
+		) {
+			deferredRead(`DISTINCT on ${kind} output "${item.output}"`);
+		}
+	}
+	if (!statement.sortClause?.length) return statement;
+	const hasStar = outputs.some(({ kind }) => kind === 'star');
+	const sortClause = statement.sortClause.map((node) => {
+		if (!('SortBy' in node)) return deferredRead('Expression ordering');
+		const sort = node.SortBy;
+		const fields = referenceFields(sort.node);
+		const name = outputName(fields?.at(-1));
+		if (name === undefined) return deferredRead('Expression ordering');
+		const alias =
+			fields?.length === 1
+				? outputs.find((item) => item.kind === 'value' && item.output === name)
+				: undefined;
+		const declaration = alias?.kind === 'value' ? alias.column : column(name);
+		const folded = foldSqliteIdentifier(name);
+		if (
+			knownOutputs.some(
+				(item) =>
+					foldSqliteIdentifier(item.output) === folded &&
+					item.column !== declaration,
+			)
+		) {
+			deferredRead(`Ordering with an ambiguous alias "${name}"`);
+		}
+		if (distinct && !knownOutputs.some((item) => item.column === declaration)) {
+			throw new Error(
+				'Include the ORDER BY column in the SELECT DISTINCT projection.',
+			);
+		}
+		checkComparison(declaration, true);
+		// In SQLite, a physical wildcard column can shadow an alias of different case.
+		return hasStar && alias
+			? {
+					SortBy: {
+						...sort,
+						node: sqlColumnRef(
+							queryLocal(declaration.name),
+							queryLocal(table.name),
+						),
+					},
+				}
+			: node;
+	});
+	return { ...statement, sortClause };
 }
 
 export function compileSqliteRead<T>(
@@ -240,56 +301,40 @@ export function compileSqliteRead<T>(
 			deferredRead('Pagination without a nonnegative integer literal');
 		}
 	}
-	const select = deduplicateRootProjection(
-		plan.executableIntent ?? intent,
-	)?.select;
-	const outputs = outputsForQuery(select, column);
-	const knownOutputs = outputs.flatMap((item) =>
-		item.kind === 'star'
-			? table.columns.map((column) => ({ column, output: column.name }))
-			: [item],
-	);
-	for (const item of knownOutputs) {
-		const { kind } = classifySqliteColumn(item.column);
-		if (
-			intent.distinct &&
-			(kind === 'decimal' ||
-				kind === 'json' ||
-				kind === 'jsonb' ||
-				kind === 'list')
-		) {
-			deferredRead(`DISTINCT on ${kind} output "${item.output}"`);
-		}
+	if (intent.select?.type === 'aggregate') deferredRead('Aggregate projection');
+	if (
+		intent.select?.type === 'expressions' &&
+		intent.select.columns.some(
+			({ kind }) =>
+				kind !== 'column' && kind !== 'columnAlias' && kind !== 'ref',
+		)
+	) {
+		deferredRead('Computed projection');
 	}
-	for (const order of intent.orderBy ?? []) {
-		if (!order.field) deferredRead('Expression ordering');
-		const projected = knownOutputs.find((item) => item.output === order.field);
-		const declaration = column(order.field, projected?.column);
-		const name = foldSqliteIdentifier(projected?.output ?? declaration.name);
-		if (
-			knownOutputs.some(
-				(item) =>
-					foldSqliteIdentifier(item.output) === name &&
-					item.column !== declaration,
-			)
-		) {
-			deferredRead(`Ordering with an ambiguous alias "${order.field}"`);
-		}
-		if (
-			intent.distinct &&
-			!knownOutputs.some((item) => item.column === declaration)
-		) {
-			throw new Error(
-				'Include the ORDER BY column in the SELECT DISTINCT projection.',
-			);
-		}
-		checkComparison(declaration, true);
-	}
-	return {
-		query: compileSelect<T>(plan, options, deps),
-		projection: { table, outputs },
-		requiresWriter,
-	};
+	if (intent.orderBy?.some(({ field }) => !field))
+		deferredRead('Expression ordering');
+	let projection: SqliteReadProjection | undefined;
+	const query = compileSelect<T>(plan, options, {
+		...deps,
+		compilerDialect: {
+			...sqliteCompilerDialect,
+			render(node) {
+				if (!('SelectStmt' in node)) return deferredRead('Derived read');
+				const statement = node.SelectStmt;
+				projection = { table, outputs: describeOutputs(statement, column) };
+				return sqliteCompilerDialect.render({
+					SelectStmt: lowerReadOrdering(
+						statement,
+						projection,
+						column,
+						intent.distinct === true,
+					),
+				});
+			},
+		},
+	});
+	if (!projection) throw new Error('Missing compiled SQLite read projection.');
+	return { query, projection, requiresWriter };
 }
 
 export function compileSqliteInsert(

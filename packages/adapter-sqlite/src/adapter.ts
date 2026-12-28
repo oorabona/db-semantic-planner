@@ -148,7 +148,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			const rows = readSqliteRows<T>(
 				statement,
 				prepared.projection,
-				statement.all(prepared.parameters),
+				prepared.parameters,
 			);
 			return { rows, rowCount: rows.length };
 		};

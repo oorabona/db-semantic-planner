@@ -60,9 +60,11 @@ fractional places with SQLite's millisecond precision.
 
 ## Read rows
 
-A wildcard returns the actual columns in SQLite order. Fields absent from the
-ORM schema keep their native SQLite values, including `bigint` for integers.
-Use `columns(['id', 'name'])` to return only the named fields.
+A wildcard reads the columns present in SQLite. The adapter matches values to
+columns by SQLite position, and JavaScript determines the enumeration order
+of the returned object's keys. Fields absent from the ORM schema keep their
+native SQLite values, including `bigint` for integers. Use
+`columns(['id', 'name'])` to return only the named fields.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';

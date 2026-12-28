@@ -6,7 +6,7 @@ import {
 	classifySqliteColumn,
 	type SqliteColumnType,
 } from './values/column-type.js';
-import { encodeSqliteValue } from './values/encode.js';
+import { encodeSqliteValue, type SqliteValue } from './values/encode.js';
 import { decodeSqliteJson, isWellFormedText } from './values/json.js';
 
 export type SqliteReadOutput =
@@ -104,11 +104,10 @@ function readValue(
 	}
 }
 
-export function readSqliteRows<T>(
+function sqliteDecoders(
 	statement: StatementSync,
 	{ table, outputs: projection }: SqliteReadProjection,
-	rows: readonly unknown[],
-): T[] {
+) {
 	const origins = statement.columns();
 	// Each named output occupies one position. The normalized root has at most one star.
 	const starWidth = origins.length - projection.length + 1;
@@ -141,7 +140,7 @@ export function readSqliteRows<T>(
 	if (starWidth < 1 || offset !== origins.length)
 		throw new Error('SQLite returned an unexpected positional row.');
 	const names = new Set<string>();
-	const decoders = outputs.map(({ column, output }) => {
+	return outputs.map(({ column, output }) => {
 		if (names.has(output))
 			throw new Error(
 				`Duplicate SQLite output "${output}". Use a different column alias.`,
@@ -149,6 +148,23 @@ export function readSqliteRows<T>(
 		names.add(output);
 		return { output, column, type: column && classifySqliteColumn(column) };
 	});
+}
+
+export function readSqliteRows<T>(
+	statement: StatementSync,
+	projection: SqliteReadProjection,
+	parameters: Record<string, SqliteValue>,
+): T[] {
+	// A wildcard beside named outputs may already have conflicting public keys.
+	if (
+		projection.outputs.length > 1 &&
+		projection.outputs.some(({ kind }) => kind === 'star')
+	) {
+		sqliteDecoders(statement, projection);
+	}
+	const rows = statement.all(parameters);
+	// SQLite can reprepare at the first step if another connection changed the schema.
+	const decoders = sqliteDecoders(statement, projection);
 	return rows.map((row) => {
 		if (!Array.isArray(row) || row.length !== decoders.length)
 			throw new Error('SQLite returned an unexpected positional row.');
@@ -156,7 +172,14 @@ export function readSqliteRows<T>(
 			decoders.map(({ column, type, output }, index) => [
 				output,
 				column && type
-					? readValue(table.name, column, type, output, column.js, row[index])
+					? readValue(
+							projection.table.name,
+							column,
+							type,
+							output,
+							column.js,
+							row[index],
+						)
 					: row[index],
 			]),
 		) as T;

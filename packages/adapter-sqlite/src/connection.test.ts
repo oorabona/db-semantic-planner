@@ -382,6 +382,67 @@ test('rejects unsupported options and restores a borrowed connection after read-
 	}
 });
 
+test('decodes the result shape after SQLite reprepares a read for new schema', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-output-schema-'));
+	const path = join(directory, 'employees.sqlite');
+	let reader: DatabaseSync | undefined;
+	let writer: DatabaseSync | undefined;
+	try {
+		reader = openSqliteDatabase(path);
+		const other = openSqliteDatabase(path);
+		writer = other;
+		createTable(reader);
+		reader.exec("INSERT INTO employees VALUES (1, 'Ada')");
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(reader),
+		});
+		const read = orm
+			.select('employees')
+			.columns(['*', orm.tables.employees.id.as('employeeId')]);
+		const sql =
+			'SELECT "employees".*, "employees"."id" AS "employeeId" FROM "main"."employees"';
+		expect(read.dump().sql).toBe(sql);
+		expect(read.dump().params).toStrictEqual([]);
+		const prepare = reader.prepare.bind(reader);
+		const replace = vi.fn(() => {
+			other.exec(`
+				BEGIN;
+				CREATE TABLE replacement (name TEXT, id INTEGER PRIMARY KEY);
+				INSERT INTO replacement SELECT name, id FROM employees;
+				DROP TABLE employees;
+				ALTER TABLE replacement RENAME TO employees;
+				COMMIT;
+			`);
+		});
+		vi.spyOn(reader, 'prepare').mockImplementation((text) => {
+			const statement = prepare(text);
+			if (text === sql) {
+				const columns = statement.columns.bind(statement);
+				vi.spyOn(statement, 'columns').mockImplementationOnce(() => {
+					const before = columns();
+					expect(before.map(({ name }) => name)).toStrictEqual([
+						'id',
+						'name',
+						'employeeId',
+					]);
+					replace();
+					return before;
+				});
+			}
+			return statement;
+		});
+		expect(await read.all()).toStrictEqual([
+			{ name: 'Ada', id: 1, employeeId: 1 },
+		]);
+		expect(replace).toHaveBeenCalledTimes(1);
+	} finally {
+		writer?.close();
+		reader?.close();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
 test('waits asynchronously for another connection and restores its native busy timeout', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-writer-'));
 	const path = join(directory, 'employees.sqlite');
