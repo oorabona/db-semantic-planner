@@ -1514,9 +1514,15 @@ function compileResolvedConditionUnchecked(
 				};
 				const arrayType = columnType(tree.left, ctx, state);
 				const checkedBound = (authored: unknown): Node => {
-					state.parameters.push(
-						jsonDocument(unwrapIssuedParamIntent(authored), jsonOf(tree.left)),
-					);
+					const value = unwrapIssuedParamIntent(authored);
+					if (ctx.compilerDialect?.encodeComparison)
+						return parameter(
+							{ value: value ?? null, bound: true },
+							ctx,
+							state,
+							tree.left,
+						);
+					state.parameters.push(jsonDocument(value, jsonOf(tree.left)));
 					const node = createParamRef(++state.paramIndex);
 					return arrayType !== undefined &&
 						isKnownNativeArrayType(arrayType) &&
