@@ -294,14 +294,16 @@ export class SqliteConnection {
 		const run = async (active: SqliteScope | undefined) => {
 			if (lifetime.stopped) return lifetime.finished;
 			const root = active?.root;
-			if (root) await this.checkTransaction(root);
-			if (lockTable !== undefined && root) {
-				if (root.readOnly)
-					throw new Error('Use a writable SQLite transaction for forUpdate().');
-				await this.port.call('checkLockTable', lockTable);
-			}
-			if (lifetime.stopped) return lifetime.finished;
 			try {
+				if (root) await this.checkTransaction(root);
+				if (lockTable !== undefined && root) {
+					if (root.readOnly)
+						throw new Error(
+							'Use a writable SQLite transaction for forUpdate().',
+						);
+					await this.port.call('checkLockTable', lockTable);
+				}
+				if (lifetime.stopped) return lifetime.finished;
 				await this.port.call('openReadStream', root !== undefined, request);
 			} catch (error) {
 				if (error instanceof SqliteConnectionCleanupError) {
@@ -309,7 +311,8 @@ export class SqliteConnection {
 					if (root) root.failure = unusable;
 					throw unusable;
 				}
-				if (lifetime.stopped && !this.port.failure) return lifetime.finished;
+				if (lifetime.stopped && !this.unusable && !this.port.failure)
+					return lifetime.finished;
 				throw error;
 			}
 			lifetime.ready();

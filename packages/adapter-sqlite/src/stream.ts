@@ -187,11 +187,11 @@ export function streamSqliteRows<T>(
 			return { done: true, value: undefined };
 		},
 		async return(value?: T) {
-			finish({ done: true });
+			finish(signal?.aborted ? { error: signal.reason } : { done: true });
 			return closeIterator(value);
 		},
 		async throw(error?: unknown) {
-			finish({ error });
+			finish({ error: signal?.aborted ? signal.reason : error });
 			await closeIterator();
 			throw error;
 		},

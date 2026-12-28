@@ -984,7 +984,7 @@ test('streams typed worker projections with the issued SQL and hook-filtered bin
 	}
 });
 
-test('skips native preparation when a sent stream request is already canceled', async () => {
+test('skips preparing the SELECT when a sent stream request is already canceled', async () => {
 	const fixture = await connectionFixture('worker', (database) =>
 		database.exec(
 			'CREATE VIEW employees AS SELECT id, name FROM missing_employees',
@@ -1304,6 +1304,135 @@ test('reports a rejected stream commit after rolling back the transaction', asyn
 		{ id: 1, name: 'Ada' },
 		{ id: 2, name: 'Bea' },
 	]);
+});
+
+test('waits for a rejected commit before settling a buffered public stream read', async () => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	createTable(database);
+	database.exec("INSERT INTO employees VALUES (1, 'Ada')");
+	database.setAuthorizer((action, command) =>
+		action === constants.SQLITE_TRANSACTION && command === 'COMMIT'
+			? constants.SQLITE_DENY
+			: constants.SQLITE_OK,
+	);
+	const adapter = createSqliteAdapter(database);
+	const orm = createOrm({ schema: employees, adapter });
+	const nativeStream = adapter.stream.bind(adapter);
+	const buffered = latch();
+	const deliver = latch();
+	const close = latch();
+	vi.spyOn(adapter, 'stream').mockImplementation((query, options) => {
+		const iterator = nativeStream(query, options);
+		const next = iterator.next.bind(iterator);
+		const finish = iterator.return?.bind(iterator);
+		vi.spyOn(iterator, 'next').mockImplementationOnce(async () => {
+			const row = await next();
+			buffered.release();
+			await deliver.ready;
+			return row;
+		});
+		vi.spyOn(iterator, 'return').mockImplementation(async (value) => {
+			await close.ready;
+			return (await finish?.(value)) ?? { done: true, value: undefined };
+		});
+		return iterator;
+	});
+	const query = orm.select('employees');
+	const cursor = query.stream({ chunkSize: 1, readOnly: false });
+	const pending = cursor.next().catch((error: unknown) => error);
+	await buffered.ready;
+	const closing = cursor.return?.().catch((error: unknown) => error);
+	deliver.release();
+	try {
+		expect(await Promise.race([pending, setImmediate('still closing')])).toBe(
+			'still closing',
+		);
+	} finally {
+		close.release();
+		await closing;
+	}
+	const failure = await closing;
+	expect(failure).toHaveProperty('message', 'not authorized');
+	expect(await pending).toBe(failure);
+	expect(database.isTransaction).toBe(false);
+	expect(await query.all()).toStrictEqual([{ id: 1, name: 'Ada' }]);
+});
+
+test.each(['return', 'throw'] as const)(
+	'rolls back with the abort reason when an earlier abort listener calls %s',
+	async (action) => {
+		const database = openSqliteDatabase();
+		onTestFinished(() => database.close());
+		const controller = new AbortController();
+		const reason = new Error('Cancel during SQLite step');
+		const thrown = new Error('Explicit iterator throw');
+		database.function('cancel_during_step', () => {
+			controller.abort(reason);
+			return 'Ada';
+		});
+		database.exec(
+			'CREATE VIEW employees AS SELECT 1 AS id, cancel_during_step() AS name',
+		);
+		const transactions: (string | null)[] = [];
+		database.setAuthorizer((operation, command) => {
+			if (operation === constants.SQLITE_TRANSACTION) {
+				transactions.push(command);
+				if (command === 'COMMIT') return constants.SQLITE_DENY;
+			}
+			return constants.SQLITE_OK;
+		});
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const cursor = orm.select('employees').columns(['id', 'name']).stream({
+			chunkSize: 1,
+			readOnly: false,
+			signal: controller.signal,
+		});
+		let closing: Promise<unknown> | undefined;
+		controller.signal.addEventListener('abort', () => {
+			closing = (
+				action === 'return' ? cursor.return?.() : cursor.throw?.(thrown)
+			)?.catch((error: unknown) => error);
+		});
+		await expect(cursor.next()).rejects.toBe(reason);
+		if (action === 'return')
+			expect(await closing).toStrictEqual({ done: true, value: undefined });
+		else expect(await closing).toBe(thrown);
+		expect(transactions).toStrictEqual(['BEGIN', 'ROLLBACK']);
+		expect(database.isTransaction).toBe(false);
+	},
+);
+
+test('preserves cancellation during the table check and rolls back a locking stream', async () => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	createTable(database);
+	database.exec("INSERT INTO employees VALUES (1, 'Ada')");
+	const controller = new AbortController();
+	const reason = new Error('Cancel during SQLite lock check');
+	const transactions: (string | null)[] = [];
+	database.setAuthorizer((operation, name) => {
+		if (operation === constants.SQLITE_TRANSACTION) transactions.push(name);
+		if (operation === constants.SQLITE_DELETE && name === 'employees') {
+			controller.abort(reason);
+			return constants.SQLITE_DENY;
+		}
+		return constants.SQLITE_OK;
+	});
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(database),
+	});
+	const query = orm.select('employees');
+	await expect(
+		query.forUpdate().stream({ signal: controller.signal }).next(),
+	).rejects.toBe(reason);
+	expect(transactions).toStrictEqual(['BEGIN', 'ROLLBACK']);
+	expect(database.isTransaction).toBe(false);
+	expect(await query.all()).toStrictEqual([{ id: 1, name: 'Ada' }]);
 });
 
 test.each(['opening', 'paused'] as const)(

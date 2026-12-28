@@ -1670,7 +1670,7 @@ export interface QueryBuilder<
 	 *
 	 * @param options - Stream options, validated by the adapter
 	 * @returns AsyncIterableIterator for row-by-row iteration
-	 * @throws {ExecutionError} If the adapter connection is unavailable
+	 * @throws {ExecutionError} If the adapter declares that no connection is available
 	 * @throws {UnsupportedOperationError} If streaming not supported by dialect
 	 *
 	 * @example

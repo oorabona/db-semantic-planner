@@ -156,6 +156,7 @@ export function stream<TResult>(
 	let onStartCalled = false;
 	let returned = false;
 	let returnWon = false;
+	let closing: Promise<IteratorResult<TResult>> | undefined;
 	const closed = handlesCancellation ? new AbortController() : undefined;
 	const interruption = closed && { signal, closed: closed.signal };
 
@@ -319,7 +320,10 @@ export function stream<TResult>(
 			if (returned && returnWon) return { done: true, value: undefined };
 			if (!handlesCancellation) return adapterIterator.next();
 			const result = await adapterIterator.next();
-			if (returned && returnWon) return { done: true, value: undefined };
+			if (returned && returnWon) {
+				await closing;
+				return { done: true, value: undefined };
+			}
 			if ((!result.done || returned) && signal?.aborted) {
 				await adapterIterator.return?.();
 				throw signal.reason;
@@ -329,7 +333,9 @@ export function stream<TResult>(
 		async return(value?: TResult) {
 			markReturned();
 			if (adapterIterator?.return) {
-				return adapterIterator.return(value);
+				const operation = adapterIterator.return(value);
+				if (handlesCancellation) closing ??= operation;
+				return operation;
 			}
 			return { done: true as const, value: undefined };
 		},
