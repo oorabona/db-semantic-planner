@@ -3,8 +3,15 @@ import {
 	classifySqliteColumn,
 	type SqliteColumnType,
 } from '../values/column-type.js';
-import { encodeSqliteValue } from '../values/encode.js';
-import { expressionSql, portableDefault, quoteText } from './sql.js';
+import { encodeInteger, encodeSqliteValue } from '../values/encode.js';
+import { exactRealDefault, readExactRealDefault } from './real-default.js';
+import {
+	defaultExpression,
+	expressionSql,
+	keyDefaultLiteral,
+	portableDefault,
+	quoteText,
+} from './sql.js';
 
 const UTC_NOW = "strftime('%Y-%m-%dT%H:%M:%f000Z','now')";
 const LOCAL_NOW = "strftime('%Y-%m-%dT%H:%M:%f000','now','localtime')";
@@ -14,13 +21,17 @@ const UUID_V4 =
 export function readDefault(
 	sql: string,
 	type: SqliteColumnType,
-): string | { sql: string } {
+): string | number | { sql: string } {
 	if (
 		(sql === UTC_NOW && type.kind === 'timestamptz') ||
 		(sql === LOCAL_NOW && type.kind === 'timestamp')
 	)
 		return 'now()';
 	if (sql === UUID_V4 && type.kind === 'uuid') return 'gen_random_uuid()';
+	if (type.kind === 'float') {
+		const value = readExactRealDefault(sql);
+		if (value !== undefined) return value;
+	}
 	return { sql };
 }
 
@@ -62,5 +73,54 @@ export function renderDefault(column: ColumnIR): string {
 	if (typeof encoded === 'string') return quoteText(encoded);
 	if (encoded instanceof Uint8Array)
 		return `X'${Buffer.from(encoded).toString('hex')}'`;
+	if (typeof encoded === 'number' && !Number.isSafeInteger(encoded))
+		return `(${exactRealDefault(encoded)})`;
 	return String(encoded);
+}
+
+/** Prove the stored default without running the authored SQL. */
+export function canonicalKeyDefault(
+	column: ColumnIR,
+	sql: string,
+): string | undefined {
+	const type = classifySqliteColumn(column);
+	const expression = defaultExpression(sql);
+	const known = readDefault(expression, type);
+	if (typeof known !== 'object') return expression;
+	const literal = keyDefaultLiteral(sql);
+	if (literal === null) return 'NULL';
+	switch (type.kind) {
+		case 'integer': {
+			const encoded =
+				typeof literal === 'bigint'
+					? encodeInteger(literal, type.bits)
+					: undefined;
+			return encoded === undefined ? undefined : String(encoded);
+		}
+		case 'boolean':
+			if (literal === false || literal === 0n) return '0';
+			if (literal === true || literal === 1n) return '1';
+			return;
+		case 'float':
+			if (typeof literal === 'bigint' && Number.isSafeInteger(Number(literal)))
+				return String(literal);
+			return;
+		case 'bytes':
+			if (literal instanceof Uint8Array)
+				return `X'${Buffer.from(literal).toString('hex')}'`;
+			return;
+		case 'json':
+		case 'jsonb':
+			return;
+		default:
+			if (typeof literal !== 'string') return;
+			try {
+				const value: unknown =
+					type.kind === 'list' ? JSON.parse(literal) : literal;
+				if (encodeSqliteValue(column, value) === literal)
+					return quoteText(literal);
+			} catch {
+				return;
+			}
+	}
 }

@@ -1,0 +1,80 @@
+import type { ColumnIR, TableIR } from '@dbsp/types';
+import {
+	classifySqliteColumn,
+	type SqliteColumnType,
+} from '../values/column-type.js';
+import { canonicalKeyDefault, renderDefault } from './defaults.js';
+import { primaryColumns } from './introspect.js';
+import { sqliteName } from './sql.js';
+
+export function keyColumns(table: TableIR): ReadonlySet<string> {
+	return new Set(
+		[
+			...primaryColumns(table),
+			...table.columns.filter(({ unique }) => unique).map(({ name }) => name),
+			...(table.uniqueConstraints ?? []).flatMap(({ columns }) => columns),
+			...table.indexes
+				.filter(({ unique }) => unique)
+				.flatMap(({ columns }) => columns),
+			...table.foreignKeys.flatMap(({ columns }) => columns),
+		].map(sqliteName),
+	);
+}
+
+export function keyColumnProblem(
+	column: ColumnIR,
+	observedSql?: string | null,
+): string | undefined {
+	const type = classifySqliteColumn(column);
+	if (type.kind === 'json' || type.kind === 'jsonb')
+		return 'A JSON or JSONB column does not have portable key equality. Use a scalar column as the key.';
+	if (type.kind === 'decimal' && type.scale === undefined)
+		return 'A decimal key needs a declared scale. Declare a scale such as numeric(12,2).';
+	try {
+		const sql =
+			observedSql === undefined && column.default !== undefined
+				? renderDefault(column)
+				: observedSql;
+		if (
+			sql === undefined ||
+			sql === null ||
+			canonicalKeyDefault(column, sql) !== undefined
+		)
+			return;
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+	if (type.kind === 'decimal')
+		return 'A decimal key SQL default must be canonical fixed-scale text. Use a decimal value as the default.';
+	return 'A key SQL default must use the same storage representation as a bound value. Use a typed default or a canonical literal.';
+}
+
+export function changesDecimalScale(
+	source: SqliteColumnType,
+	target: SqliteColumnType,
+): boolean {
+	return (
+		source.kind === 'decimal' &&
+		target.kind === 'decimal' &&
+		target.scale !== undefined &&
+		source.scale !== target.scale
+	);
+}
+
+export function sameKeyEncoding(
+	source: SqliteColumnType,
+	target: SqliteColumnType,
+): boolean {
+	if (source.kind === 'decimal' && target.kind === 'decimal')
+		return source.scale === target.scale;
+	if (source.kind === 'list' && target.kind === 'list') {
+		const left = source.element;
+		const right = target.element;
+		if (left.kind === 'integer' && right.kind === 'integer')
+			return (
+				left.bits === right.bits || (left.bits === 16 && right.bits === 32)
+			);
+		return left.kind === right.kind;
+	}
+	return source.kind === target.kind;
+}

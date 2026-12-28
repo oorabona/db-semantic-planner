@@ -105,6 +105,17 @@ describe('SQLite schema', () => {
 			).model,
 		],
 		[
+			'a partial unique index',
+			schema(
+				{ prices: { id: priceId, amount: decimal } },
+				{
+					prices: {
+						indexes: [{ columns: ['amount'], unique: true, where: 'id > 0' }],
+					},
+				},
+			).model,
+		],
+		[
 			'a foreign key',
 			schema(
 				{
@@ -136,6 +147,173 @@ describe('SQLite schema', () => {
 		expect(() => generateDDL(model)).toThrow(
 			'SQLite table "prices", "amount": A decimal key SQL default must be canonical fixed-scale text. Use a decimal value as the default.',
 		);
+	});
+
+	it.each(['json', 'jsonb'] as const)(
+		'refuses a %s key but retains the original JSON as a non-key value',
+		async (type) => {
+			const database = open({ onTestFinished });
+			const keyed = schema({
+				documents: { id: priceId, payload: { type, unique: true } },
+			});
+			expect(() => generateDDL(keyed.model)).toThrow(
+				'SQLite table "documents", "payload": A JSON or JSONB column does not have portable key equality.',
+			);
+			const plain = schema({ documents: { id: priceId, payload: { type } } });
+			for (const sql of generateDDL(plain.model)) database.exec(sql);
+			const orm = createOrm({
+				schema: plain,
+				adapter: createSqliteAdapter(database),
+			});
+			for (const [id, payload] of [
+				[1, '{"x":1.0}'],
+				[2, '{"x":1.00}'],
+			] as const)
+				await orm.insert('documents').values({ id, payload }).execute();
+			expect(
+				database.prepare('SELECT * FROM documents ORDER BY id').all(),
+			).toEqual([
+				{ id: 1, payload: '{"x":1.0}' },
+				{ id: 2, payload: '{"x":1.00}' },
+			]);
+		},
+	);
+
+	it.each([
+		{
+			type: 'uuid',
+			dbType: 'uuid',
+			sql: "'01234567-89AB-CDEF-0123-456789ABCDEF'",
+		},
+		{ type: 'date', dbType: 'date', sql: 'CURRENT_TIMESTAMP' },
+		{ type: 'string', dbType: 'time', sql: "'09:00:00.1'" },
+		{ type: 'string', dbType: 'text[]', sql: `'["a", null]'` },
+		{ type: 'bigint', dbType: 'int8[]', sql: `'["9223372036854775808"]'` },
+		{ type: 'bigint', dbType: 'bigint', sql: '9223372036854775808' },
+		{ type: 'bigint', dbType: 'bigint', sql: '9007199254740993 + 0.0' },
+		{ type: 'string', dbType: 'varchar(12)', sql: '1.00' },
+		{ type: 'string', dbType: 'varchar(2)', sql: "'a  '" },
+		{ type: 'text', dbType: 'text', sql: "'a' || 'b'" },
+		{
+			type: 'number',
+			dbType: 'double precision',
+			sql: '4503599627370496.500000000000000001',
+		},
+	] as const)(
+		'refuses SQL key default $sql for $dbType',
+		({ type, dbType, sql }) => {
+			const { model } = schema({
+				prices: {
+					id: priceId,
+					amount: { type, dbType, default: { sql }, unique: true },
+				},
+			});
+			expect(() => generateDDL(model)).toThrow(
+				'SQLite table "prices", "amount": A key SQL default must use the same storage representation as a bound value.',
+			);
+		},
+	);
+
+	it('checks the default on a foreign key child independently of its canonical parent', () => {
+		const definition = schema(
+			{
+				parents: { id: { type: 'uuid', primaryKey: true } },
+				children: {
+					id: priceId,
+					parent_id: {
+						type: 'uuid',
+						default: { sql: "'01234567-89AB-CDEF-0123-456789ABCDEF'" },
+					},
+				},
+			},
+			{
+				children: {
+					foreignKeys: [
+						ref('parents', { columns: ['parent_id'], references: ['id'] }),
+					],
+				},
+			},
+		);
+		expect(() => generateDDL(definition.model)).toThrow(
+			'SQLite table "children", "parent_id": A key SQL default must use the same storage representation as a bound value.',
+		);
+	});
+
+	it.each(['-9223372036854775808', '9223372036854775807'])(
+		'keeps the exact signed bigint default %s on a unique column',
+		async (value) => {
+			const database = open({ onTestFinished });
+			const definition = schema({
+				items: {
+					id: priceId,
+					amount: {
+						type: 'bigint',
+						js: 'string',
+						unique: true,
+						default: { sql: value },
+					},
+				},
+			});
+			for (const sql of generateDDL(definition.model)) database.exec(sql);
+			const orm = createOrm({
+				schema: definition,
+				adapter: createSqliteAdapter(database),
+			});
+			await orm.insert('items').values({ id: 1 }).execute();
+			await expect(
+				orm.insert('items').values({ id: 2, amount: value }).execute(),
+			).rejects.toThrow('UNIQUE constraint failed: items.amount');
+			expect(await orm.select('items').all()).toStrictEqual([
+				{ id: 1, amount: value },
+			]);
+		},
+	);
+
+	it('uses the encoded float default for both keyed and ordinary columns', async (test) => {
+		const database = open(test);
+		const value = 1.6305031405698478e303;
+		const float = {
+			type: 'number',
+			dbType: 'double precision',
+			default: value,
+		} as const;
+		const definition = schema({
+			measurements: {
+				id: priceId,
+				keyed: { ...float, unique: true },
+				ordinary: float,
+			},
+		});
+		for (const sql of generateDDL(definition.model)) database.exec(sql);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const write = orm.insert('measurements').values({ id: 1 });
+		const { sql, params } = write.dump();
+		expect([sql, params]).toStrictEqual([
+			'INSERT INTO "main"."measurements" ("id") VALUES ($1)',
+			[1n],
+		]);
+		await write.execute();
+		expect(await orm.select('measurements').all()).toStrictEqual([
+			{ id: 1, keyed: value, ordinary: value },
+		]);
+		await expect(
+			orm.insert('measurements').values({ id: 2, keyed: value }).execute(),
+		).rejects.toThrow('UNIQUE constraint failed: measurements.keyed');
+		const observed = introspect(database);
+		expect(
+			observed.tables
+				.get('measurements')
+				?.columns.map(({ name, default: fallback }) => [name, fallback]),
+		).toStrictEqual([
+			['id', undefined],
+			['keyed', value],
+			['ordinary', value],
+		]);
+		const diff = compareSchemata(definition.model, observed);
+		expect([diff.changes, diff.refusals]).toStrictEqual([[], []]);
 	});
 
 	it.each([

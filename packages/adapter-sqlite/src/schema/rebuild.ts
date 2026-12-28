@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { CheckConstraintIR, ForeignKeyIR, TableIR } from '@dbsp/types';
 import { sqliteDecimalAtScale } from '../dialect.js';
 import { prepareSqliteMetadata } from '../metadata-statement.js';
+import { classifySqliteColumn } from '../values/column-type.js';
 import type { SqliteSchemaDiff } from './compare.js';
 import {
 	type ColumnRow,
@@ -11,6 +12,7 @@ import {
 	type SqliteTableFacts,
 	type TableRow,
 } from './introspect.js';
+import { changesDecimalScale } from './keys.js';
 import type { CatalogObject } from './migration-plan.js';
 import { SqliteMigrateRefusalError } from './migration-types.js';
 import {
@@ -515,19 +517,26 @@ function rescaledColumns(
 	source: readonly ColumnRow[],
 	target: readonly ColumnRow[],
 ): ReadonlyMap<string, string> {
-	const unscaled = new Set(
-		source
-			.filter(({ type }) => readColumnType(type)?.originalDbType === 'numeric')
-			.map(({ name }) => name),
+	const originals = new Map(
+		source.map(({ name, type }) => [name, readColumnType(type)]),
 	);
 	const columns = new Map<string, string>();
 	for (const { name, type } of target) {
-		const declaration = readColumnType(type)?.originalDbType;
-		if (!unscaled.has(name) || !declaration?.startsWith('numeric(')) continue;
+		const before = originals.get(name);
+		const after = readColumnType(type);
+		if (before?.type !== 'decimal' || after?.type !== 'decimal') continue;
+		const sourceType = classifySqliteColumn({
+			...before,
+			name,
+			nullable: true,
+		});
+		const targetType = classifySqliteColumn({ ...after, name, nullable: true });
+		if (!changesDecimalScale(sourceType, targetType) || !after.originalDbType)
+			continue;
 		const field = quoteIdentifier(name);
 		columns.set(
 			field,
-			`${sqliteDecimalAtScale}(${field}, ${quoteText(declaration)}) AS ${field}`,
+			`${sqliteDecimalAtScale}(${field}, ${quoteText(after.originalDbType)}) AS ${field}`,
 		);
 	}
 	return columns;

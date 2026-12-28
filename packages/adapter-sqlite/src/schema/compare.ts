@@ -15,14 +15,19 @@ import type {
 } from '@dbsp/types';
 import { classifySqliteColumn } from '../values/column-type.js';
 import { generateDDL, lookupIndexBase, schemaIndexes } from './ddl.js';
-import { renderDefault } from './defaults.js';
+import { canonicalKeyDefault, renderDefault } from './defaults.js';
 import {
-	decimalKeyWarning,
 	primaryColumns,
 	type SqliteIntrospectedModel,
 	type SqliteSchemaWarning,
 	type SqliteTableFacts,
 } from './introspect.js';
+import {
+	changesDecimalScale,
+	keyColumnProblem,
+	keyColumns,
+	sameKeyEncoding,
+} from './keys.js';
 import {
 	expressionSql,
 	keySignature,
@@ -157,12 +162,12 @@ export function compareSqliteCatalogue(
 	for (const [key, table] of authored) {
 		if (blocked.has(key)) continue;
 		const found = live.get(key);
-		const decimalKey = found && decimalKeyWarning(found);
-		if (decimalKey) {
-			refuse(decimalKey.table, decimalKey.reason, decimalKey.object);
+		const facts = found && observed.sqlite.get(found.name);
+		const keyProblem = found && retainedKeyProblem(found, table, facts);
+		if (keyProblem) {
+			refuse(found.name, keyProblem.reason, keyProblem.column);
 			continue;
 		}
-		const facts = found && observed.sqlite.get(found.name);
 		const address = addressOf(addresses, table.name);
 		const checks = storageChecks(table, address);
 		const liveGuards = namesOf(facts?.storageChecks.keys() ?? []);
@@ -300,11 +305,47 @@ function columnName(address: TableAddress, column: string): string {
 	return address.columns.get(sqliteName(column)) ?? column;
 }
 
+function retainedKeyProblem(
+	live: TableIR,
+	desired: TableIR,
+	facts: SqliteTableFacts | undefined,
+): { column: string; reason: string } | undefined {
+	const keys = keyColumns(desired);
+	const observed = new Map(
+		live.columns.map((column) => [sqliteName(column.name), column]),
+	);
+	for (const column of desired.columns) {
+		const name = sqliteName(column.name);
+		const previous = observed.get(name);
+		if (!previous || !keys.has(name)) continue;
+		const source = classifySqliteColumn(previous);
+		const target = classifySqliteColumn(column);
+		if (changesDecimalScale(source, target)) continue;
+		if (!sameKeyEncoding(source, target)) {
+			return {
+				column: previous.name,
+				reason:
+					'The existing values may use a different key representation. Change the column without the key, normalize its values, then add the key.',
+			};
+		}
+		const reason = keyColumnProblem(
+			previous,
+			facts?.columns.get(previous.name)?.defaultSql ?? null,
+		);
+		if (reason) return { column: previous.name, reason };
+	}
+}
+
 function defaultSql(
 	sql: string | null | undefined,
 	column: ColumnIR,
+	keyed: boolean,
 ): ColumnIR['default'] {
 	if (sql === undefined || sql === null) return undefined;
+	if (keyed) {
+		const canonical = canonicalKeyDefault(column, sql);
+		if (canonical !== undefined) return { sql: canonical };
+	}
 	const text = trimSqliteWhitespace(sql);
 	if (sqliteName(text) === 'null') return { sql: 'NULL' };
 	const type = classifySqliteColumn(column);
@@ -331,12 +372,13 @@ function projectColumn(
 	name: string,
 	sql: string | null | undefined,
 	nullable: boolean,
+	keyed: boolean,
 ): ColumnIR {
 	const declaration = columnStorage(
 		classifySqliteColumn(column),
 		name,
 	).declaration;
-	const defaultValue = defaultSql(sql, column);
+	const defaultValue = defaultSql(sql, column, keyed);
 	return {
 		type: column.type,
 		...readColumnType(declaration),
@@ -378,6 +420,7 @@ function projectDesired(
 	const columns = (names: readonly string[]) =>
 		names.map((name) => columnName(address, name));
 	const primary = columns(primaryColumns(table));
+	const keyed = keyColumns(table);
 	const liveIndexes = new Map(
 		live?.indexes.flatMap(({ name }) =>
 			name === undefined
@@ -412,6 +455,7 @@ function projectDesired(
 				name,
 				authoredDefault(column),
 				column.nullable && !primary.includes(name),
+				keyed.has(sqliteName(column.name)),
 			);
 		}),
 		...(primary.length === 0 ? {} : { primaryKey: primary }),
@@ -520,6 +564,7 @@ function projectObserved(
 	const desiredColumns = new Map(
 		desired?.columns.map((column) => [sqliteName(column.name), column]),
 	);
+	const keyed = desired && keyColumns(desired);
 	const requestedNames = new Set(
 		requestedIndexes.map(({ name }) => sqliteName(name)),
 	);
@@ -557,6 +602,7 @@ function projectObserved(
 				column.name,
 				facts?.columns.get(column.name)?.defaultSql,
 				column.nullable,
+				keyed?.has(sqliteName(column.name)) ?? false,
 			),
 		),
 		checkConstraints: [
