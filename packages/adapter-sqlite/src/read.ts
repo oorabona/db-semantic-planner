@@ -98,11 +98,19 @@ function readValue(
 		case 'integer':
 			if (typeof value !== 'bigint') return fail();
 			if (type.bits === 64) {
-				return convertDeclaredNumericReadValue(
-					String(value),
-					{ js: js ?? 'bigint' },
-					context,
-				);
+				const target = js ?? 'bigint';
+				try {
+					return convertDeclaredNumericReadValue(
+						String(value),
+						{ js: target },
+						context,
+					);
+				} catch (cause) {
+					throw new RangeError(
+						`Cannot convert SQLite bigint output "${outputKey}" to ${target}.`,
+						{ cause },
+					);
+				}
 			}
 			if (
 				value < (type.bits === 16 ? -32768n : -2147483648n) ||

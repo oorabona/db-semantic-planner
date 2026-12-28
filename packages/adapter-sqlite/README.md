@@ -244,7 +244,8 @@ try {
 
 For exact integers, use `bigint` or integer text if the value is outside
 JavaScript's safe integer range. Decimals round to the declared scale before
-being stored as text. SQLite does not keep the sign of a floating-point zero.
+being stored as text. Typed assignments normalize a floating-point zero to
+positive zero. Typed reads return the sign already stored by SQLite.
 Dates use `YYYY-MM-DD`. An explicit `timestamp` stores
 civil time. The `timestamp` shorthand and explicit `timestamptz` store UTC
 instants. The codec preserves fractional seconds up to six digits in text.
@@ -479,8 +480,11 @@ try {
 ## Rank rows and calculate windows
 
 Project `rowNumber()`, `rank()`, `denseRank()`, `lag()`, `lead()` and the window
-aggregates with `.as('name')`. Window arguments, partitions and sort keys name
-declared columns. Partition keys may use canonical fixed-scale decimals.
+aggregates with `.as('name')`. A wildcard can accompany a window, and a live
+column with the same output name raises a duplicate-output error.
+Window arguments, partitions and sort keys name declared columns. Qualify an
+output name containing a dot with its CTE name inside a window. Partition keys
+may use canonical fixed-scale decimals.
 Choose a different partition key for JSON documents, lists and decimals without
 a declared scale. Use `.orderBy()` with row numbers and neighbours, with a tie
 breaker when individual positions matter. Rank and dense rank keep tied rows

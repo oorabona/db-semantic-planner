@@ -86,6 +86,7 @@ import {
 	type SqliteColumnType,
 } from './values/column-type.js';
 import { encodeSqliteOperand } from './values/encode.js';
+import { isWellFormedText } from './values/json.js';
 import { checkSqliteReadWindows, lowerSqliteWindow } from './window-read.js';
 
 export function deferredRead(construct: string, rewrite?: string): never {
@@ -1115,6 +1116,26 @@ function prepareReadTargets(
 			},
 		};
 	});
+	if (windows.size) {
+		const names = new Map<string, boolean>();
+		for (const item of outputs) {
+			if (item.kind === 'star') continue;
+			if (!isWellFormedText(item.output))
+				throw new InvalidOperationError(
+					'SQLite window',
+					'Use well-formed Unicode output names without NUL.',
+				);
+			const name = foldSqliteIdentifier(item.output);
+			const window = item.computed === 'window';
+			const previous = names.get(name);
+			if (previous !== undefined && (previous || window))
+				throw new InvalidOperationError(
+					'SQLite window',
+					`Choose a distinct output name in place of "${item.output}".`,
+				);
+			names.set(name, window);
+		}
+	}
 	if (checkGrouped || scalars.size) {
 		const names = new Set<string>();
 		for (const item of outputs) {
@@ -1163,18 +1184,6 @@ function lowerReadOrdering(
 			? table.columns.map((column) => ({ column, output: column.name }))
 			: [item],
 	);
-	for (const item of outputs) {
-		if (item.kind !== 'value' || item.computed !== 'window') continue;
-		const name = foldSqliteIdentifier(item.output);
-		if (
-			knownOutputs.filter(({ output }) => foldSqliteIdentifier(output) === name)
-				.length > 1
-		)
-			throw new InvalidOperationError(
-				'SQLite window',
-				`Choose a distinct output name in place of "${item.output}".`,
-			);
-	}
 	for (const item of knownOutputs) {
 		const { kind } = classifySqliteColumn(item.column);
 		if (
@@ -1209,7 +1218,7 @@ function lowerReadOrdering(
 		const output = outputs[aliasIndex];
 		if (output?.kind === 'value' && output.computed === 'window') {
 			checkComparison(output.column, true);
-			// A wildcard can expose a physical column that shadows the alias.
+			// A wildcard can expose a case-equivalent physical column before the alias.
 			return hasStar ? { SortBy: { ...sort, node: sourceNode } } : node;
 		}
 		const scalar =

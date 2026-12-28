@@ -120,11 +120,13 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 			team: 'text',
 			units: { type: 'integer', nullable: true },
 			wide: { type: 'bigint', nullable: true },
+			narrow: { type: 'integer', dbType: 'smallint', nullable: true },
+			floating: { type: 'number', dbType: 'double precision', nullable: true },
 			hired: { type: 'date', nullable: true },
 			startedAt: { type: 'date', dbType: 'timestamp' },
 			endedAt: { type: 'date', dbType: 'timestamp', nullable: true },
 			name: { type: 'text', nullable: true },
-			amount: { type: 'decimal', nullable: true },
+			amount: { type: 'decimal', dbType: 'numeric(17,2)', nullable: true },
 		},
 	});
 	const client = await (await getTestPool()).connect();
@@ -132,21 +134,21 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 	const database = openSqliteDatabase();
 	onTestFinished(() => database.close());
 	await client.query(`CREATE TEMP TABLE employees (id INTEGER PRIMARY KEY, team TEXT COLLATE "C", units INTEGER, wide BIGINT,
-		hired DATE, "startedAt" TIMESTAMP, "endedAt" TIMESTAMP, name TEXT COLLATE "C", amount NUMERIC);
+		hired DATE, "startedAt" TIMESTAMP, "endedAt" TIMESTAMP, name TEXT COLLATE "C", amount NUMERIC(17,2), narrow SMALLINT, floating DOUBLE PRECISION);
 		INSERT INTO employees VALUES
-		(1, 'east', 2, 9223372036854775807, '2000-01-02', '2024-01-01 09:00:00', '2024-01-01 11:00:00.123456', 'Ada', 9.00),
-		(2, 'east', 2, 2, '1999-12-31', '2024-01-01 12:00:00', '2024-01-01 13:15:00', 'Bea', 10.00),
-		(3, 'east', NULL, NULL, NULL, '2024-01-01 14:00:00', NULL, NULL, NULL),
-		(4, 'east', -3, -3, '2020-01-01', '2024-01-01 15:00:00', '2024-01-01 16:00:00', 'Bo', 100000000000000.01),
-		(5, 'west', NULL, NULL, NULL, '2024-01-01 12:00:00', NULL, NULL, NULL);`);
+		(1, 'east', 2, 9223372036854775807, '2000-01-02', '2024-01-01 09:00:00', '2024-01-01 11:00:00.123456', 'Ada', 9.00, 2, 0.1),
+		(2, 'east', 2, 2, '1999-12-31', '2024-01-01 12:00:00', '2024-01-01 13:15:00', 'Bea', 10.00, 2, 0.2),
+		(3, 'east', NULL, NULL, NULL, '2024-01-01 14:00:00', NULL, NULL, NULL, NULL, NULL),
+		(4, 'east', -3, -3, '2020-01-01', '2024-01-01 15:00:00', '2024-01-01 16:00:00', 'Bo', 100000000000000.01, -3, -0.05),
+		(5, 'west', NULL, NULL, NULL, '2024-01-01 12:00:00', NULL, NULL, NULL, NULL, NULL);`);
 	database.exec(`CREATE TABLE employees (id INTEGER PRIMARY KEY, team TEXT COLLATE BINARY, units INTEGER, wide INTEGER,
-		hired TEXT, "startedAt" TEXT, "endedAt" TEXT, name TEXT COLLATE BINARY, amount TEXT);
+		hired TEXT, "startedAt" TEXT, "endedAt" TEXT, name TEXT COLLATE BINARY, amount TEXT, narrow INTEGER, floating REAL);
 		INSERT INTO employees VALUES
-		(1, 'east', 2, 9223372036854775807, '2000-01-02', '2024-01-01T09:00:00.000000', '2024-01-01T11:00:00.123456', 'Ada', '9.00'),
-		(2, 'east', 2, 2, '1999-12-31', '2024-01-01T12:00:00.000000', '2024-01-01T13:15:00.000000', 'Bea', '10.00'),
-		(3, 'east', NULL, NULL, NULL, '2024-01-01T14:00:00.000000', NULL, NULL, NULL),
-		(4, 'east', -3, -3, '2020-01-01', '2024-01-01T15:00:00.000000', '2024-01-01T16:00:00.000000', 'Bo', '100000000000000.01'),
-		(5, 'west', NULL, NULL, NULL, '2024-01-01T12:00:00.000000', NULL, NULL, NULL);`);
+		(1, 'east', 2, 9223372036854775807, '2000-01-02', '2024-01-01T09:00:00.000000', '2024-01-01T11:00:00.123456', 'Ada', '9.00', 2, 0.1),
+		(2, 'east', 2, 2, '1999-12-31', '2024-01-01T12:00:00.000000', '2024-01-01T13:15:00.000000', 'Bea', '10.00', 2, 0.2),
+		(3, 'east', NULL, NULL, NULL, '2024-01-01T14:00:00.000000', NULL, NULL, NULL, NULL, NULL),
+		(4, 'east', -3, -3, '2020-01-01', '2024-01-01T15:00:00.000000', '2024-01-01T16:00:00.000000', 'Bo', '100000000000000.01', -3, -0.05),
+		(5, 'west', NULL, NULL, NULL, '2024-01-01T12:00:00.000000', NULL, NULL, NULL, NULL, NULL);`);
 	const pg = createOrm({
 		schema: definition,
 		adapter: createPgAdapter(client, {
@@ -154,9 +156,11 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 			schemaName: 'pg_temp',
 		}),
 	});
+	const sqliteAdapter = createSqliteAdapter(database);
+	expect(sqliteAdapter.capabilities.supportsWindowFunctions).toBe(true);
 	const sqlite = createOrm({
 		schema: definition,
-		adapter: createSqliteAdapter(database),
+		adapter: sqliteAdapter,
 	});
 	const rankingRows = [
 		{
@@ -257,11 +261,37 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 			previousWide: null,
 		},
 	];
-	for (const [orm, rankingSql, extremaSql, cteSql, cteParams] of [
+	const eastPartition = {
+		widen: 1n,
+		meanSmall: '0.33333333333333333333',
+		meanWide: '3074457345618258602',
+		low: -3,
+		latest: new Date('2024-01-01T15:00:00'),
+		peers: 1n,
+		groups: 1n,
+	};
+	const partitionRows = [
+		{ id: 1, ...eastPartition },
+		{ id: 2, ...eastPartition },
+		{ id: 3, ...eastPartition },
+		{ id: 4, ...eastPartition },
+		{
+			id: 5,
+			widen: null,
+			meanSmall: null,
+			meanWide: null,
+			low: null,
+			latest: new Date('2024-01-01T12:00:00'),
+			peers: 1n,
+			groups: 1n,
+		},
+	];
+	for (const [orm, rankingSql, extremaSql, partitionSql, cteSql, cteParams] of [
 		[
 			pg,
 			'SELECT employees.id, row_number() OVER (PARTITION BY employees.team ORDER BY employees.units ASC, employees.id ASC) AS rn, rank() OVER (PARTITION BY employees.team ORDER BY employees.units DESC) AS r, dense_rank() OVER (PARTITION BY employees.team ORDER BY employees.units DESC) AS d, count(*) OVER (PARTITION BY employees.team) AS rows, count(employees.units) OVER (PARTITION BY employees.team ORDER BY employees.units ASC) AS populated, sum(employees.units) OVER (PARTITION BY employees.team ORDER BY employees.units ASC) AS running, avg(employees.units) OVER (PARTITION BY employees.team ORDER BY employees.units ASC) AS mean, sum(employees.wide) OVER (PARTITION BY employees.team ORDER BY employees.id ASC) AS wide FROM pg_temp.employees ORDER BY employees.id ASC',
 			'SELECT employees.id, min(employees.hired) OVER (PARTITION BY employees.team) AS low, max(employees.name) OVER (PARTITION BY employees.team) AS high, lag(employees."endedAt") OVER (PARTITION BY employees.team ORDER BY employees."startedAt" ASC) AS previous, lead(employees.amount) OVER (PARTITION BY employees.team ORDER BY employees."startedAt" ASC) AS next, lag(employees.wide) OVER (PARTITION BY employees.team ORDER BY employees."startedAt" ASC) AS "previousWide" FROM pg_temp.employees ORDER BY employees.id ASC',
+			'SELECT employees.id, sum(employees.narrow) OVER (PARTITION BY employees.team) AS widen, avg(employees.narrow) OVER (PARTITION BY employees.team) AS "meanSmall", avg(employees.wide) OVER (PARTITION BY employees.team) AS "meanWide", min(employees.units) OVER (PARTITION BY employees.team) AS low, max(employees."startedAt") OVER (PARTITION BY employees.team) AS latest, rank() OVER (PARTITION BY employees.team) AS peers, dense_rank() OVER (PARTITION BY employees.team) AS groups FROM pg_temp.employees ORDER BY employees.id ASC',
 			'WITH ranked AS (SELECT employees.id, row_number() OVER (PARTITION BY employees.team ORDER BY employees.id ASC) AS rn FROM pg_temp.employees) SELECT ranked.id, ranked.rn FROM ranked WHERE ranked.rn > $1 ORDER BY ranked.id ASC',
 			[1],
 		],
@@ -269,6 +299,7 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 			sqlite,
 			'SELECT "employees"."id", "row_number"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" ASC NULLS LAST, "employees"."id" ASC NULLS LAST) AS "rn", "rank"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" DESC NULLS FIRST) AS "r", "dense_rank"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" DESC NULLS FIRST) AS "d", "count"(*) OVER (PARTITION BY "employees"."team") AS "rows", "count"("employees"."units") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" ASC NULLS LAST) AS "populated", "sum"("employees"."units") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" ASC NULLS LAST) AS "running", "dbsp_integer_avg"("employees"."units") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" ASC NULLS LAST) AS "mean", "dbsp_integer_sum"("employees"."wide") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."id" ASC NULLS LAST) AS "wide" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
 			'SELECT "employees"."id", "min"("employees"."hired") OVER (PARTITION BY "employees"."team") AS "low", "max"("employees"."name") OVER (PARTITION BY "employees"."team") AS "high", "lag"("employees"."endedAt") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."startedAt" ASC NULLS LAST) AS "previous", "lead"("employees"."amount") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."startedAt" ASC NULLS LAST) AS "next", "lag"("employees"."wide") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."startedAt" ASC NULLS LAST) AS "previousWide" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+			'SELECT "employees"."id", "sum"("employees"."narrow") OVER (PARTITION BY "employees"."team") AS "widen", "dbsp_integer_avg"("employees"."narrow") OVER (PARTITION BY "employees"."team") AS "meanSmall", "dbsp_integer_avg"("employees"."wide") OVER (PARTITION BY "employees"."team") AS "meanWide", "min"("employees"."units") OVER (PARTITION BY "employees"."team") AS "low", "max"("employees"."startedAt") OVER (PARTITION BY "employees"."team") AS "latest", "rank"() OVER (PARTITION BY "employees"."team") AS "peers", "dense_rank"() OVER (PARTITION BY "employees"."team") AS "groups" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
 			'WITH "ranked" AS (SELECT "employees"."id", "row_number"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."id" ASC NULLS LAST) AS "rn" FROM "main"."employees") SELECT "ranked"."id", "ranked"."rn" FROM "ranked" WHERE "ranked"."rn" > $1 ORDER BY "ranked"."id" ASC NULLS LAST',
 			[1n],
 		],
@@ -325,9 +356,22 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 					.where(gt('rn', 1))
 					.orderBy('id'),
 			);
+		const partition = read
+			.columns([
+				'id',
+				wSum('narrow').partitionBy('team').as('widen'),
+				wAvg('narrow').partitionBy('team').as('meanSmall'),
+				wAvg('wide').partitionBy('team').as('meanWide'),
+				wMin('units').partitionBy('team').as('low'),
+				wMax('startedAt').partitionBy('team').as('latest'),
+				rank().partitionBy('team').as('peers'),
+				denseRank().partitionBy('team').as('groups'),
+			])
+			.orderBy('id');
 		for (const [query, expectedSql, params, rows] of [
 			[rankings, rankingSql, [], rankingRows],
 			[extrema, extremaSql, [], extremaRows],
+			[partition, partitionSql, [], partitionRows],
 			[
 				ranked,
 				cteSql,
@@ -376,15 +420,157 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 		{ id: 4, total: 100000000000019.02 },
 		{ id: 5, total: null },
 	]);
-	const prepare = vi.spyOn(database, 'prepare');
-	await expect(
-		sqlite
-			.select('employees')
-			.columns(['id', decimalTotal])
-			.orderBy('id')
+	const decimalMean = wAvg('amount').as('mean');
+	const postgresMean = pg
+		.select('employees')
+		.columns(['id', decimalMean])
+		.where(eq('id', 4));
+	const meanDump = postgresMean.dump();
+	expect([meanDump.sql, meanDump.params]).toStrictEqual([
+		'SELECT employees.id, avg(employees.amount) OVER () AS mean FROM pg_temp.employees WHERE employees.id = $1',
+		[4],
+	]);
+	await expect(postgresMean.all()).resolves.toStrictEqual([
+		{ id: 4, mean: '100000000000000.0100' },
+	]);
+	expect(
+		database
+			.prepare(
+				'SELECT id, avg(amount) OVER () AS mean FROM employees WHERE id = 4',
+			)
 			.all(),
-	).rejects.toThrow('Use an integer column for SUM or AVG.');
+	).toEqual([{ id: 4, mean: 100000000000000.02 }]);
+	const floatTotal = wSum('floating').partitionBy('team').as('total');
+	const floatMean = wAvg('floating').partitionBy('team').as('mean');
+	const amountRank = rank()
+		.partitionBy('team')
+		.orderBy('amount')
+		.as('position');
+	const postgresOrder = pg
+		.select('employees')
+		.columns(['id', floatTotal, floatMean, amountRank])
+		.orderBy('id');
+	const orderDump = postgresOrder.dump();
+	expect([orderDump.sql, orderDump.params]).toStrictEqual([
+		'SELECT employees.id, sum(employees.floating) OVER (PARTITION BY employees.team) AS total, avg(employees.floating) OVER (PARTITION BY employees.team) AS mean, rank() OVER (PARTITION BY employees.team ORDER BY employees.amount ASC) AS position FROM pg_temp.employees ORDER BY employees.id ASC',
+		[],
+	]);
+	await expect(postgresOrder.all()).resolves.toStrictEqual([
+		{
+			id: 1,
+			total: 0.25000000000000006,
+			mean: 0.08333333333333336,
+			position: 1n,
+		},
+		{
+			id: 2,
+			total: 0.25000000000000006,
+			mean: 0.08333333333333336,
+			position: 2n,
+		},
+		{
+			id: 3,
+			total: 0.25000000000000006,
+			mean: 0.08333333333333336,
+			position: 4n,
+		},
+		{
+			id: 4,
+			total: 0.25000000000000006,
+			mean: 0.08333333333333336,
+			position: 3n,
+		},
+		{ id: 5, total: null, mean: null, position: 1n },
+	]);
+	expect(
+		database
+			.prepare(`SELECT id, sum(floating) OVER (PARTITION BY team) AS total,
+		avg(floating) OVER (PARTITION BY team) AS mean, rank() OVER (PARTITION BY team ORDER BY amount ASC NULLS LAST) AS position
+		FROM employees ORDER BY id`)
+			.all(),
+	).toEqual([
+		{ id: 1, total: 0.25, mean: 0.08333333333333333, position: 3 },
+		{ id: 2, total: 0.25, mean: 0.08333333333333333, position: 1 },
+		{ id: 3, total: 0.25, mean: 0.08333333333333333, position: 4 },
+		{ id: 4, total: 0.25, mean: 0.08333333333333333, position: 2 },
+		{ id: 5, total: null, mean: null, position: 1 },
+	]);
+	const prepare = vi.spyOn(database, 'prepare');
+	const liteDecimal = sqlite.select('employees');
+	for (const query of [
+		liteDecimal.columns(['id', decimalTotal]).orderBy('id'),
+		liteDecimal.columns(['id', decimalMean]).where(eq('id', 4)),
+		liteDecimal.columns(['id', floatTotal]).orderBy('id'),
+		liteDecimal.columns(['id', floatMean]).orderBy('id'),
+	])
+		await expect(query.all()).rejects.toThrow(
+			'Use an integer column for SUM or AVG.',
+		);
+	await expect(
+		liteDecimal.columns(['id', amountRank]).orderBy('id').all(),
+	).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 	expect(prepare).not.toHaveBeenCalled();
+});
+
+it('matches declared wildcard column collisions and case-distinct window aliases', async () => {
+	const definition = schema({
+		employees: { id: 'integer', Position: 'integer' },
+	});
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const seed = 'INSERT INTO employees VALUES (1, 20), (2, 10);';
+	await client.query(
+		`CREATE TEMP TABLE employees (id INTEGER, "Position" INTEGER); ${seed}`,
+	);
+	database.exec(
+		`CREATE TABLE employees (id INTEGER, "Position" INTEGER); ${seed}`,
+	);
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const pgExecute = vi.spyOn(client, 'query');
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const orm of [pg, sqlite]) {
+		const duplicate = orm
+			.select('employees')
+			.columns(['*', rowNumber().orderBy('id').as('Position')]);
+		await expect(duplicate.all()).rejects.toThrow(
+			"conflicting public key 'Position'",
+		);
+	}
+	expect(pgExecute).not.toHaveBeenCalled();
+	expect(prepare).not.toHaveBeenCalled();
+	for (const [orm, sql] of [
+		[
+			pg,
+			'SELECT employees.*, row_number() OVER (ORDER BY employees.id ASC) AS position FROM pg_temp.employees ORDER BY position ASC',
+		],
+		[
+			sqlite,
+			'SELECT "employees".*, "row_number"() OVER (ORDER BY "employees"."id" ASC NULLS LAST) AS "position" FROM "main"."employees" ORDER BY "row_number"() OVER (ORDER BY "employees"."id" ASC NULLS LAST) ASC NULLS LAST',
+		],
+	] as const) {
+		const query = orm
+			.select('employees')
+			.columns(['*', rowNumber().orderBy('id').as('position')])
+			.orderBy('position');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([sql, []]);
+		await expect(query.all()).resolves.toStrictEqual([
+			{ id: 1, Position: 20, position: 1n },
+			{ id: 2, Position: 10, position: 2n },
+		]);
+	}
 });
 
 it('matches typed scalar functions, date extrema, and computed predicate subqueries', async () => {

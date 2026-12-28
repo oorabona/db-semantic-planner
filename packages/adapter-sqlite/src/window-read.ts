@@ -10,6 +10,7 @@ import {
 } from './aggregate-read.js';
 import { checkSqliteExpressions } from './refusals.js';
 import { classifySqliteColumn } from './values/column-type.js';
+import { isWellFormedText } from './values/json.js';
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
 
@@ -18,25 +19,51 @@ function invalidWindow(message: string): never {
 }
 
 function isName(value: unknown): value is string {
-	return typeof value === 'string' && value.length > 0 && !value.includes('\0');
+	return (
+		typeof value === 'string' && value.length > 0 && isWellFormedText(value)
+	);
 }
 
 function isRanking(name: string) {
 	return name === 'row_number' || name === 'rank' || name === 'dense_rank';
 }
 
+const windowKeys = new Set([
+	'kind',
+	'function',
+	'alias',
+	'field',
+	'over',
+	'offset',
+	'defaultValue',
+	'js',
+]);
+
 function checkWindow(window: WindowIntent): void {
-	const { function: name, alias, field, over, offset, defaultValue } = window;
+	const {
+		function: name,
+		alias,
+		field,
+		over,
+		offset,
+		defaultValue,
+		js,
+	} = window;
 	const ranking = isRanking(name);
 	const neighbour = name === 'lag' || name === 'lead';
 	if (
 		(!ranking && !neighbour && sqliteAggregateName(name) === undefined) ||
+		Object.keys(window).some((key) => !windowKeys.has(key)) ||
 		!isName(alias) ||
 		(ranking
 			? field !== undefined
 			: !(name === 'count' && field === undefined) && !isName(field)) ||
 		offset !== undefined ||
 		defaultValue !== undefined ||
+		(js !== undefined &&
+			js !== 'bigint' &&
+			js !== 'number' &&
+			js !== 'string') ||
 		!over ||
 		typeof over !== 'object' ||
 		Array.isArray(over) ||
@@ -51,6 +78,9 @@ function checkWindow(window: WindowIntent): void {
 				!Array.from(over.orderBy).every(
 					(order) =>
 						order &&
+						Object.keys(order).every(
+							(key) => key === 'field' || key === 'direction',
+						) &&
 						isName(order.field) &&
 						(order.direction === undefined ||
 							order.direction === 'asc' ||
