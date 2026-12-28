@@ -23,6 +23,7 @@ import {
 	type CompiledQuery,
 	type CompileOptions,
 	type CteQueryIntent,
+	type IncludePayloadShape,
 	type ModelIR,
 	NotYetSupportedError,
 	type PlanReport,
@@ -38,7 +39,10 @@ import {
 	type SelectExecution,
 	type WindowIntent,
 } from '@dbsp/types';
-import type { ResolvedRelationPath } from '@dbsp/types/internal';
+import type {
+	ResolvedIncludeNode,
+	ResolvedRelationPath,
+} from '@dbsp/types/internal';
 import {
 	type ColumnLookup,
 	lowerSqliteAggregateCondition,
@@ -84,6 +88,7 @@ import { materializeSqliteOrdering, rankSqliteSelect } from './ranked-read.js';
 import {
 	type SqliteReadOutput,
 	type SqliteReadProjection,
+	sqliteIncludedRows,
 	withSqliteReadOptions,
 } from './read.js';
 import {
@@ -898,6 +903,73 @@ function checkComputedWhen(
 	}
 }
 
+function lowerSqliteIncludes(
+	plan: PlanReport,
+	execution: SelectExecution,
+): Pick<PlanReport, 'execution' | 'decisions'> | undefined {
+	const lowered = new Set<string>();
+	const visit = (
+		include: ResolvedIncludeNode,
+		parentRange?: ResolvedRange,
+	): ResolvedIncludeNode => {
+		if (include.recursion) deferredRead('Recursive include');
+		if (include.strategy !== 'lateral')
+			return {
+				...include,
+				children: include.children.map((child) => visit(child)),
+			};
+		if (include.cardinality !== 'one' || include.outputMode !== 'nested')
+			deferredRead(
+				`LATERAL include "${include.relationPath}"`,
+				'Use a to-one include or a strategy with equivalent output.',
+			);
+		lowered.add(include.intentPath);
+		const sourceRange = parentRange ?? include.sourceRange;
+		const defaultFilter =
+			include.limit === 0
+				? {
+						kind: 'and' as const,
+						conditions: [
+							{ kind: 'or' as const, conditions: [] },
+							...(include.defaultFilter ? [include.defaultFilter] : []),
+						],
+					}
+				: include.defaultFilter;
+		return {
+			...include,
+			strategy: 'join',
+			joinType: 'left',
+			sourceRange,
+			hopRanges: include.hopRanges.map((hop, index) =>
+				index === 0 ? { ...hop, from: sourceRange } : hop,
+			),
+			outputRange: include.targetRange,
+			...(defaultFilter && { defaultFilter }),
+			children: include.children.map((child) =>
+				visit(child, include.targetRange),
+			),
+		};
+	};
+	const includes = execution.includes.map((include) => visit(include));
+	if (!lowered.size) return;
+	return {
+		execution: { ...execution, includes },
+		decisions: plan.decisions.map((decision) =>
+			decision.type === 'include-strategy' &&
+			decision.context.intentPath !== undefined &&
+			lowered.has(decision.context.intentPath)
+				? {
+						...decision,
+						choice: 'join',
+						joinType: 'left',
+						reasoning:
+							'SQLite LEFT JOIN preserves this to-one LATERAL include.',
+					}
+				: decision,
+		),
+	};
+}
+
 function checkReadConditions(
 	execution: SelectExecution | undefined,
 	resolveColumn: ResolveColumn,
@@ -909,6 +981,13 @@ function checkReadConditions(
 	if (!execution) return ranges;
 	addQualifier(ranges, execution.rootRange);
 	const rootId = execution.rootRange.id;
+	const subqueries: SubqueryScope = {
+		model,
+		depth: 0,
+		scalar: true,
+		recordComputedRange,
+		decimalReads,
+	};
 	for (const join of execution.joins) {
 		if (join.range.source !== 'declared' && join.kind !== 'values')
 			deferredRead('Join on a query-local range');
@@ -925,6 +1004,69 @@ function checkReadConditions(
 		if (join.defaultFilter)
 			checkCondition(join.defaultFilter, resolveColumn, ranges, rootId);
 	}
+	const addJoinedIncludes = (includes: readonly ResolvedIncludeNode[]) => {
+		for (const include of includes) {
+			if (include.strategy !== 'join') continue;
+			addQualifier(ranges, include.targetRange);
+			addJoinedIncludes(include.children);
+		}
+	};
+	addJoinedIncludes(execution.includes);
+	const checkIncludes = (
+		includes: readonly ResolvedIncludeNode[],
+		visible: Map<string, ResolvedRange>,
+	) => {
+		for (const include of includes) {
+			const scope =
+				include.strategy === 'json_agg' ? new Map(visible) : visible;
+			addQualifier(scope, include.targetRange);
+			for (const [index, { pairs }] of include.path.hops.entries()) {
+				const hop = include.hopRanges[index];
+				if (hop) checkRelationKeys(pairs, hop.from, hop.to, resolveColumn);
+			}
+			if (include.strategy === 'json_agg' || include.limit !== undefined) {
+				const sort = new Set([
+					...(include.ordering.authored ?? []).map(({ field }) => field),
+					...include.ordering.fallback,
+				]);
+				for (const column of sort) {
+					const declaration = resolveColumn({
+						column,
+						range: include.targetRange,
+						kind: 'column',
+					});
+					if (
+						decimalReads &&
+						classifySqliteColumn(declaration).kind === 'decimal'
+					)
+						checkDecimalCollation(declaration);
+					else checkComparison(declaration, true);
+				}
+			}
+			if (include.defaultFilter)
+				checkCondition(
+					include.defaultFilter,
+					resolveColumn,
+					scope,
+					include.targetRange.id,
+					true,
+					{ ...subqueries, computedRange: include.targetRange },
+					true,
+				);
+			if (include.predicate)
+				checkCondition(
+					include.predicate.condition,
+					resolveColumn,
+					scope,
+					include.targetRange.id,
+					true,
+					subqueries,
+					true,
+				);
+			checkIncludes(include.children, scope);
+		}
+	};
+	checkIncludes(execution.includes, ranges);
 	if (execution.where)
 		checkCondition(
 			execution.where,
@@ -932,13 +1074,7 @@ function checkReadConditions(
 			ranges,
 			rootId,
 			true,
-			{
-				model,
-				depth: 0,
-				scalar: true,
-				decimalReads,
-				recordComputedRange,
-			},
+			subqueries,
 			true,
 		);
 	return ranges;
@@ -1140,11 +1276,17 @@ function prepareReadTargets(
 	windows: ReadonlyMap<string, WindowIntent>,
 	decimalReads: boolean,
 	checkGrouped?: CheckGrouped,
+	includeOutputs?: ReadonlyMap<string, NamedReadOutput>,
 ) {
 	const outputs: SqliteReadOutput[] = [];
 	const targetList = (statement.targetList ?? []).map((target) => {
 		if (!('ResTarget' in target)) return deferredRead('Computed projection');
 		const item = target.ResTarget;
+		const includeOutput = item.name && includeOutputs?.get(item.name);
+		if (includeOutput) {
+			outputs.push(includeOutput);
+			return target;
+		}
 		if (item.val && 'FuncCall' in item.val && item.val.FuncCall.over) {
 			// The shared SELECT compiler can coalesce identical earlier targets.
 			const window = item.name && windows.get(item.name);
@@ -1612,6 +1754,7 @@ function prepareSqliteRead(
 	onProjection: (projection: SqliteReadProjection, statement: SqlNode) => void,
 	enclosingDialect?: CompilerDialect,
 	decimalReads = true,
+	ordinaryIncludes = false,
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
 	const { intent, execution } = plan;
 	const authoredWindows = checkSqliteReadWindows(intent, statementRead);
@@ -1680,8 +1823,19 @@ function prepareSqliteRead(
 		throw new Error('Use forUpdate() without DISTINCT or DISTINCT ON.');
 	if (requiresWriter && aggregateRead)
 		throw new Error('Use forUpdate() without grouping or aggregates.');
-	if (execution?.includes.length || (requiresWriter && execution?.joins.length))
-		deferredRead('Relation read');
+	if (requiresWriter && execution?.joins.length) deferredRead('Relation read');
+	if (execution?.includes.length) {
+		if (!ordinaryIncludes || local)
+			deferredRead(
+				bindings ? 'Include in a named read' : 'Include in a composed read',
+				'Read the relation in a separate typed SELECT.',
+			);
+		if (intent.distinct || intent.distinctOn?.length)
+			deferredRead(
+				'DISTINCT with an include',
+				'Read the relation without DISTINCT.',
+			);
+	}
 	if (distinctOn && execution?.joins.length)
 		deferredRead(
 			'DISTINCT ON over joined ranges',
@@ -1707,9 +1861,12 @@ function prepareSqliteRead(
 		if (!source) return deferredRead('Reference to a query-local range');
 		return columnFromTable(name, source);
 	};
+	const includePlan = execution?.includes.length
+		? lowerSqliteIncludes(plan, execution)
+		: undefined;
 	const computedRanges = new Set<ResolvedRange['id']>();
 	const ranges = checkReadConditions(
-		execution,
+		includePlan?.execution ?? execution,
 		resolveColumn,
 		deps.model,
 		(range) => computedRanges.add(range.id),
@@ -1803,7 +1960,48 @@ function prepareSqliteRead(
 	let lowered: SqlNode | undefined;
 	const jsonText = new WeakSet<SqlNode>();
 	const jsonTextOperand = { isJsonText: (node: SqlNode) => jsonText.has(node) };
+	const includeOutputs = new Map<string, NamedReadOutput>();
+	const collectInclude = (shape: IncludePayloadShape) => {
+		if (shape.strategy === 'json_agg') {
+			includeOutputs.set(shape.outputLabel, {
+				kind: 'value',
+				output: shape.outputLabel,
+				column: { name: shape.outputLabel, type: 'json', nullable: false },
+				included: sqliteIncludedRows(shape, deps.model),
+			});
+			return;
+		}
+		const includeTable = deps.model.getTable(shape.table);
+		if (!includeTable)
+			deferredRead(`Include of undeclared table "${shape.table}"`);
+		for (const column of shape.columns) {
+			includeOutputs.set(column.outputLabel, {
+				kind: 'value',
+				output: column.outputLabel,
+				column: columnFromTable(column.logicalName, includeTable),
+				sourceTable: shape.table,
+			});
+		}
+		if (shape.presence) {
+			const { outputLabel, physicalName } = shape.presence;
+			const declaration: ColumnIR = physicalName
+				? columnFromTable(physicalName, includeTable)
+				: { name: outputLabel, type: 'integer', nullable: true };
+			const { js: _js, ...column } = declaration;
+			includeOutputs.set(outputLabel, {
+				kind: 'value',
+				output: outputLabel,
+				column,
+				sourceTable: shape.table,
+			});
+		}
+		shape.children.forEach(collectInclude);
+	};
 	return {
+		...(includePlan && { includePlan }),
+		includePayloads(shapes) {
+			shapes.forEach(collectInclude);
+		},
 		dialect: {
 			...sqliteCompilerDialect,
 			...(decimalReads && { encodeComparison: sqliteDecimalReadComparison }),
@@ -1898,6 +2096,26 @@ function prepareSqliteRead(
 							rootQualifier,
 						)
 					: undefined;
+				if (checkGrouped && execution?.includes.length) {
+					const declaredKey = deps.model.getTable(plan.rootTable)?.primaryKey;
+					const primary =
+						typeof declaredKey === 'string' ? [declaredKey] : declaredKey;
+					const rootKeys = new Set(
+						(statement.groupClause ?? []).flatMap((key) => {
+							const fields = referenceFields(key);
+							const qualifier = outputName(fields?.at(-2));
+							const name = outputName(fields?.at(-1));
+							return name !== undefined &&
+								(qualifier === undefined || qualifier === rootQualifier)
+								? [name]
+								: [];
+						}),
+					);
+					if (!primary?.length || !primary.every((key) => rootKeys.has(key)))
+						for (const include of execution.includes)
+							for (const { fromColumn } of include.path.hops[0]?.pairs ?? [])
+								checkGrouped(fromColumn, include.sourceRange.alias);
+				}
 				if (execution) {
 					for (const {
 						intentPath,
@@ -1973,6 +2191,7 @@ function prepareSqliteRead(
 					windows,
 					decimalReads,
 					checkGrouped,
+					includeOutputs,
 				);
 				projection = { table, outputs };
 				const { ordered, partition, privatePrefix } = lowerReadOrdering(
@@ -2041,6 +2260,7 @@ function prepareSqliteRead(
 export function compileSqliteRead<T>(
 	plan: PlanReport,
 	options?: CompileOptions,
+	ordinaryIncludes = false,
 ): {
 	query: CompiledQuery<T>;
 	projection: SqliteReadProjection;
@@ -2065,6 +2285,8 @@ export function compileSqliteRead<T>(
 						lowered = { projection, ast };
 				},
 				enclosingDialect,
+				true,
+				ordinaryIncludes && read === plan,
 			),
 	});
 	if (!lowered) throw new Error('Missing compiled SQLite read projection.');

@@ -8,8 +8,24 @@ import { deparseQuoted } from './deparse.js';
 
 type BindValue = (value: unknown) => Node;
 
+export interface IncludeJsonDialect {
+	readonly object: (pairs: Node[]) => Node;
+	readonly embed: (value: Node) => Node;
+	readonly aggregate: string;
+	readonly emptyArray: () => Node;
+	readonly encodeValue: (value: Node, column: ColumnIR) => Node;
+	readonly compileFilterOperator: NonNullable<
+		CompilerDialect['compileJsonOperator']
+	>;
+	readonly order: (
+		sort: Extract<Node, { SortBy: unknown }>,
+		column: ColumnIR,
+	) => Node[];
+}
+
 export interface CompilerDialect {
 	readonly render: (statement: Node, parameters?: unknown[]) => string;
+	readonly foldIdentifier?: (identifier: string) => string;
 	readonly compileBatchRange?: (
 		batch: BatchValuesJoinPayload,
 		alias: string,
@@ -21,6 +37,7 @@ export interface CompilerDialect {
 		right: Node,
 		parameters: unknown[],
 	) => Node | undefined;
+	readonly includeJson?: IncludeJsonDialect;
 	readonly compileDistinctOnAlias?: (
 		column: string,
 		targets: readonly Node[],

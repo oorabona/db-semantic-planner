@@ -1087,7 +1087,10 @@ export class PlanCompiler {
 			this.defaultPk,
 			this.deriveFk,
 		);
-		if (handlerDecision.strategy === 'json_agg') {
+		if (
+			handlerDecision.strategy === 'json_agg' &&
+			!this.compilerDialect.includeJson
+		) {
 			assertDialectCapability(
 				this.dialectCapabilities,
 				'supportsJsonAgg',
@@ -1178,6 +1181,9 @@ export class PlanCompiler {
 
 		const ctx = {
 			...this.handlerCtx(),
+			...(this.compilerDialect.includeJson && {
+				compilerDialect: this.compilerDialect,
+			}),
 			currentAlias: sourceAlias,
 		} as HandlerCompilerContext;
 
@@ -1234,6 +1240,14 @@ export class PlanCompiler {
 	 * Compile a simplified plan report to SQL
 	 */
 	compile(plan: SimplifiedPlanReport): CompiledResult {
+		const result = this.compileAst(plan);
+		return {
+			sql: this.compilerDialect.render(result.ast, this.state.parameters),
+			...result,
+		};
+	}
+
+	compileAst(plan: SimplifiedPlanReport): Omit<CompiledResult, 'sql'> {
 		this.state = {
 			parameters: [],
 			paramIndex: 0,
@@ -1265,10 +1279,7 @@ export class PlanCompiler {
 			ast = this.wrapSelectInCount(ast);
 		}
 
-		const sql = this.compilerDialect.render(ast, this.state.parameters);
-
 		return {
-			sql,
 			parameters: this.state.parameters,
 			ast,
 			targetRecords:
@@ -3206,6 +3217,9 @@ export class PlanCompiler {
 				predicate.condition,
 				{
 					...this.handlerCtx(),
+					...(this.compilerDialect.includeJson && {
+						compilerDialect: this.compilerDialect,
+					}),
 					currentAlias: this.selectWhereQualifier(plan),
 				},
 				this.state,

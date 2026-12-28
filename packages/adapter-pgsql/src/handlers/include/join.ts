@@ -1,6 +1,9 @@
 import { andExpr } from '../../ast-helpers.js';
-import { compileResolvedCondition } from '../../resolved-condition-compiler.js';
-import { includeRequestsWildcard, wildcardAliasColumns } from './shared.js';
+import {
+	compileIncludeDefaultFilter,
+	includeRequestsWildcard,
+	wildcardAliasColumns,
+} from './shared.js';
 /**
  * JOIN Include Strategy Handler
  *
@@ -174,12 +177,13 @@ export const joinIncludeHandler: IncludeHandler = {
 			decision.joinType ?? 'left',
 		);
 
-		const defaultFilter = decision.resolvedInclude?.defaultFilter;
+		const defaultFilter = compileIncludeDefaultFilter(
+			decision.resolvedInclude,
+			scopedCtx,
+			state,
+		);
 		if (defaultFilter)
-			join.JoinExpr.quals = andExpr(
-				join.JoinExpr.quals!,
-				compileResolvedCondition(defaultFilter, scopedCtx, state),
-			);
+			join.JoinExpr.quals = andExpr(join.JoinExpr.quals!, defaultFilter);
 
 		// Build column targets with output aliases for hydration.
 		// Prefer user-supplied alias from columnAliases; fall back to

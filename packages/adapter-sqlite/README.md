@@ -504,6 +504,72 @@ distinct under SQLite's ASCII case-insensitive identifier matching. An explicit
 SQLite sorts projected column aliases by their qualified sources. With
 `columns(['*'])`, `orderBy(exprRef('id'))` sorts by the root `id`.
 
+## Include related records
+
+Use `.include()` to put related records under their public relation keys.
+An absent to-one relation is `null`, and an empty collection is `[]`. For a
+JSON include, SQLite reads the selected roots and their related records in a
+single statement. Each parent gets its own target default filter, order and
+limit. Root `first()`, `limit()`, `offset()` and pagination with `withCount: false`
+select roots. The generated schema adds an index on an ordinary foreign key
+such as `employees.departmentId`. Declare a composite index if a query also
+needs to satisfy frequent child filtering and ordering from that index.
+
+```js
+import { createOrm, eq, ref, schema } from '@dbsp/core';
+import { createSqliteAdapter, generateDDL, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  const definition = schema({
+    departments: { id: { type: 'integer', primaryKey: true } },
+    employees: {
+      id: { type: 'integer', primaryKey: true },
+      departmentId: ref('departments', { inverse: 'employees' }),
+      name: 'text',
+      active: 'boolean',
+    },
+  }, undefined, { defaultFilters: { employees: eq('active', true) } });
+  for (const statement of generateDDL(definition.model)) database.exec(statement);
+  database.exec(`
+    INSERT INTO departments VALUES (1), (2);
+    INSERT INTO employees VALUES (1, 1, 'Ada', 1), (2, 1, 'Bea', 1), (3, 1, 'Cid', 0);
+  `);
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.select('departments').orderBy('id')
+    .include('employees', {
+      select: { type: 'fields', fields: ['name'] },
+      orderBy: [{ field: 'id', direction: 'desc' }],
+      limit: 1,
+    })
+    .all();
+  console.log(JSON.stringify(rows)); // [{"id":1,"employees":[{"name":"Bea"}]},{"id":2,"employees":[]}]
+} finally {
+  database.close();
+}
+```
+
+An explicit to-one `join: 'left'` or `join: 'inner'` controls root visibility.
+An authored `where` on that JOIN filters the root result. A target default
+filter stays in the JOIN condition. A to-one `lateral` hint with equivalent
+output uses a LEFT JOIN and preserves the root even when the target is hidden.
+`.dump().plan` reports the executed strategy.
+
+Streaming yields typed transport rows. JSON includes use an array under the
+`*_json` key for a to-one as well as a collection. JOINs yield dotted field
+names and a presence column. Each JSON include value must fit in one SQLite
+JSON string and one JavaScript string. SQLite's `MAX_LENGTH` is 1,000,000,000
+bytes, and Node's `MAX_STRING_LENGTH` is 536,870,888 UTF-16 code units in the
+supported builds. A stream still reads the complete include value for each
+root, so limit large collections per parent. SQLite's JSON parser allows up
+to 1,000 nesting levels. Stored documents travel as text and retain their
+own validation and depth limits when decoded. SQLite can reach its separate
+SQL expression depth limit before a deeply nested include reaches the JSON
+limit. Split a read across relation levels if SQLite reports that the expression
+tree is too large.
+
+## Compare and order exact decimals
+
 Use `.as('total', { js: 'number' })` to request a number for a named bigint or
 decimal output. The adapter refuses values that conversion would change.
 
@@ -1100,8 +1166,12 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite supports hints, whose forcing/evaluation semantics require a separate check | Refused |
 | Recursive queries, paths, cycles, depth | `WITH RECURSIVE`, `CYCLE`, path tracking | Recursive CTE with a represented visited path and proven NULL/cycle behavior | Refused |
-| `.include()` to-one | Join plus negotiated typed hydration | Reuse declared joins and positional result shape for hydration | Refused |
-| `.include()` to-many, nested, ordered/limited, recursive | PostgreSQL aggregate, subquery and LATERAL include strategies | Per-parent correlated query or ranking with lossless encoded values and explicit ordering | Refused |
+| Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads |
+| To-one LATERAL hint with equivalent JOIN output | LEFT JOIN LATERAL with dotted fields | LEFT JOIN preserves the root and dotted fields. A zero limit produces a null child | Available for equivalent to-one requests |
+| Many-to-many, authored `where` inside a JSON include, or recursive include | Shape-specific relation contracts and diagnostics | Many-to-many and authored JSON predicates use the shared refusals. Recursive include requires recursive path compilation | Not yet |
+| DISTINCT or DISTINCT ON with an include | PostgreSQL applies its own strategy and projection rules | `DISTINCT with an include` | Not yet |
+| Include in a set-operation arm | PostgreSQL applies its own arm projection rules | `Include in a set-operation arm` | Not yet |
+| Include in a named read producer or receiver | PostgreSQL applies its own binding and projection rules | `Include in a named read` | Not yet |
 | `rowNumber`, `rank`, `denseRank` | `row_number()`, `rank()`, `dense_rank()` over column partitions and sorts | Native bigint results, peer groups and PostgreSQL default NULL placement | Available in named read projections |
 | `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input. Floating SUM/AVG and decimal window extrema are refused |
 | `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |

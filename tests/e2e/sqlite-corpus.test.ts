@@ -67,6 +67,574 @@ import { closeTestDb, getTestPool } from './testkit/index.js';
 
 afterAll(closeTestDb);
 
+it('matches nested includes, root pagination and explicit to-one joins on both engines', async (test) => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema(
+		{
+			departments: { id },
+			employees: {
+				id,
+				departmentId: ref('departments', {
+					as: 'department',
+					inverse: 'employees',
+					nullable: true,
+				}),
+			},
+			profiles: {
+				id,
+				employeeId: ref('employees', {
+					as: 'employee',
+					inverse: 'profile',
+					unique: true,
+				}),
+				note: { type: 'text', nullable: true },
+				visible: 'boolean',
+			},
+			assignments: {
+				id,
+				profileId: ref('profiles', { as: 'profile' }),
+			},
+			memos: {
+				employeeId: ref('employees', {
+					inverse: 'memo',
+					nullable: true,
+					unique: true,
+				}),
+				document: { type: 'jsonb', nullable: true },
+			},
+			tasks: {
+				id: { type: 'bigint', primaryKey: true },
+				employeeId: ref('employees', { as: 'employee', inverse: 'tasks' }),
+				score: { type: 'integer', nullable: true },
+				amount: { type: 'decimal', dbType: 'numeric(24,8)', nullable: true },
+				counter: { type: 'bigint', js: 'number' },
+				bytes: { type: 'string', dbType: 'bytea', nullable: true },
+				due: 'date',
+				visible: 'boolean',
+			},
+		},
+		{ memos: { primaryKey: false } },
+		{
+			defaultFilters: {
+				profiles: eq('visible', true),
+				tasks: eq('visible', true),
+			},
+		},
+	);
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	await client.query(`CREATE TEMP TABLE departments(id integer PRIMARY KEY);
+		CREATE TEMP TABLE employees(id integer PRIMARY KEY, "departmentId" integer REFERENCES departments);
+		CREATE TEMP TABLE profiles(id integer PRIMARY KEY, "employeeId" integer UNIQUE REFERENCES employees, note text, visible boolean);
+		CREATE TEMP TABLE assignments(id integer PRIMARY KEY, "profileId" integer NOT NULL REFERENCES profiles);
+		CREATE TEMP TABLE memos("employeeId" integer UNIQUE REFERENCES employees, document jsonb);
+		CREATE TEMP TABLE tasks(id bigint PRIMARY KEY, "employeeId" integer REFERENCES employees,
+			score integer, amount numeric(24,8), counter bigint, bytes bytea, due date, visible boolean)`);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const fixture = `INSERT INTO departments VALUES (10), (20), (30);
+		INSERT INTO employees VALUES (1, 10), (2, 10), (3, 20), (4, NULL);
+		INSERT INTO profiles VALUES (9, 1, NULL, true), (11, 3, 'hidden', false);
+		INSERT INTO assignments VALUES (1, 9), (2, 11);
+		INSERT INTO memos VALUES (1, NULL)`;
+	await client.query(fixture);
+	database.exec(fixture);
+	const insert = database.prepare(
+		'INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+	);
+	for (const [task, employee, score, amount, counter, bytes, due, visible] of [
+		[9007199254740991n, 1, null, '9.00000000', 8, null, '2026-01-02', true],
+		[
+			9007199254740992n,
+			1,
+			7,
+			'1234567890123456.12345677',
+			9,
+			Buffer.alloc(0),
+			'2026-01-02',
+			true,
+		],
+		[
+			9007199254740993n,
+			1,
+			7,
+			'1234567890123456.12345678',
+			10,
+			Buffer.from([0, 255, 1]),
+			'2026-01-03',
+			true,
+		],
+		[
+			9007199254740994n,
+			1,
+			8,
+			'1234567890123456.12345680',
+			11,
+			null,
+			'2026-01-04',
+			false,
+		],
+		[20n, 3, 7, '0.00000001', 12, null, '2026-01-05', true],
+	] as const) {
+		await client.query(
+			'INSERT INTO tasks VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+			[task, employee, score, amount, counter, bytes, due, visible],
+		);
+		insert.run(
+			task,
+			employee,
+			score,
+			amount,
+			counter,
+			bytes,
+			due,
+			Number(visible),
+		);
+	}
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			managedTransactions: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const fields = (...names: string[]) =>
+		({ type: 'fields', fields: names }) as const;
+	const root = (orm: typeof pg | typeof sqlite) =>
+		orm.select('employees').columns(['id']).orderBy('id');
+	const joined = [
+		{ id: 1, profile: { note: null } },
+		{ id: 2, profile: null },
+		{ id: 3, profile: null },
+		{ id: 4, profile: null },
+	];
+	const emptySelection = [
+		{ id: 1, profile: {} },
+		{ id: 2, profile: null },
+		{ id: 3, profile: null },
+		{ id: 4, profile: null },
+	];
+	const nested = [
+		{
+			id: 10,
+			employees: [
+				{
+					id: 1,
+					tasks: [
+						{
+							id: 9007199254740993n,
+							amount: '1234567890123456.12345678',
+							counter: 10,
+							bytes: Buffer.from([0, 255, 1]),
+							due: new Date('2026-01-03T00:00:00Z'),
+						},
+						{
+							id: 9007199254740992n,
+							amount: '1234567890123456.12345677',
+							counter: 9,
+							bytes: Buffer.alloc(0),
+							due: new Date('2026-01-02T00:00:00Z'),
+						},
+					],
+				},
+				{ id: 2, tasks: [] },
+			],
+		},
+		{
+			id: 20,
+			employees: [
+				{
+					id: 3,
+					tasks: [
+						{
+							id: 20n,
+							amount: '0.00000001',
+							counter: 12,
+							bytes: null,
+							due: new Date('2026-01-05T00:00:00Z'),
+						},
+					],
+				},
+			],
+		},
+		{ id: 30, employees: [] },
+	];
+	for (const [engine, orm] of [
+		['PostgreSQL', pg],
+		['SQLite', sqlite],
+	] as const) {
+		const borrowedSql = engine === 'SQLite';
+		const query = root(orm);
+		const shape = query.include('profile', { select: fields() });
+		expect(shape.dump().sql).toBe(
+			borrowedSql
+				? `SELECT "employees"."id", COALESCE((SELECT "json_group_array"("json_object"() ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."profiles" AS "__t__" WHERE "__t__"."employeeId" = "employees"."id" AND "__t__"."visible" = $1), '[]') AS "profile_json" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`
+				: `SELECT employees.id, COALESCE((SELECT json_agg(jsonb_build_object() ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.profiles AS __t__ WHERE __t__."employeeId" = employees.id AND __t__.visible = $1), '[]'::json) AS profile_json FROM pg_temp.employees ORDER BY employees.id ASC`,
+		);
+		expect(shape.dump().params).toStrictEqual(borrowedSql ? [1n] : [true]);
+		expect(
+			shape
+				.dump()
+				.plan?.decisions.find(
+					(decision) => decision.type === 'include-strategy',
+				)?.choice,
+		).toBe('json_agg');
+		expect(await shape.all()).toStrictEqual(emptySelection);
+		const streamRows = [];
+		for await (const row of shape.stream({ chunkSize: 1 }))
+			streamRows.push(row);
+		expect(streamRows).toStrictEqual([
+			{ id: 1, profile_json: [{}] },
+			{ id: 2, profile_json: [] },
+			{ id: 3, profile_json: [] },
+			{ id: 4, profile_json: [] },
+		]);
+		expect(
+			await query.include('department', { select: fields('id') }).all(),
+		).toStrictEqual([
+			{ id: 1, department: { id: 10 } },
+			{ id: 2, department: { id: 10 } },
+			{ id: 3, department: { id: 20 } },
+			{ id: 4, department: null },
+		]);
+		const left = query.include('profile', {
+			join: 'left',
+			select: fields('note'),
+		});
+		const leftSql = borrowedSql
+			? `SELECT "employees"."id", "profile"."note" AS "profile.note", "profile"."id" AS "__dbsp_presence_profile" FROM "main"."employees" LEFT JOIN "main"."profiles" AS "profile" ON "employees"."id" = "profile"."employeeId" AND "profile"."visible" = $1`
+			: `SELECT employees.id, profile.note AS "profile.note", profile.id AS __dbsp_presence_profile FROM pg_temp.employees LEFT JOIN pg_temp.profiles AS profile ON employees.id = profile."employeeId" AND profile.visible = $1`;
+		const rootOrder = borrowedSql
+			? ' ORDER BY "employees"."id" ASC NULLS LAST'
+			: ' ORDER BY employees.id ASC';
+		expect(left.dump().sql).toBe(leftSql + rootOrder);
+		expect(left.dump().params).toStrictEqual(borrowedSql ? [1n] : [true]);
+		expect(await left.all()).toStrictEqual(joined);
+		expect(
+			await query
+				.include('memo', { join: 'left', select: fields('document') })
+				.all(),
+		).toStrictEqual([
+			{ id: 1, memo: { document: null } },
+			{ id: 2, memo: null },
+			{ id: 3, memo: null },
+			{ id: 4, memo: null },
+		]);
+		expect(
+			await query
+				.include('profile', { join: 'inner', select: fields('note') })
+				.all(),
+		).toStrictEqual([{ id: 1, profile: { note: null } }]);
+		const predicate = query.include('profile', {
+			join: 'left',
+			select: fields('note'),
+			where: eq('note', 'absent'),
+		});
+		const filterSql = borrowedSql
+			? ' WHERE "profile"."note" = $2'
+			: ' WHERE profile.note = $2';
+		expect(predicate.dump().sql).toBe(leftSql + filterSql + rootOrder);
+		expect(predicate.dump().params).toStrictEqual(
+			borrowedSql ? [1n, 'absent'] : [true, 'absent'],
+		);
+		expect(await predicate.all()).toStrictEqual([]);
+		expect(
+			await left
+				.include('department', { select: fields('id') })
+				.where(eq('employees.id', 1))
+				.all(),
+		).toStrictEqual([
+			{ id: 1, profile: { note: null }, department: { id: 10 } },
+		]);
+		const lateral = query
+			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+			.include('profile');
+		expect(
+			lateral
+				.dump()
+				.plan?.decisions.find(
+					(decision) => decision.type === 'include-strategy',
+				)?.choice,
+		).toBe(borrowedSql ? 'join' : 'lateral');
+		expect(await lateral.all()).toStrictEqual([
+			{ id: 1, profile: { id: 9, employeeId: 1, note: null, visible: true } },
+			{ id: 2, profile: null },
+			{ id: 3, profile: null },
+			{ id: 4, profile: null },
+		]);
+		const required = orm
+			.select('assignments')
+			.columns(['id'])
+			.orderBy('id')
+			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+			.include('profile', { select: fields('*') });
+		expect(await required.all()).toStrictEqual([
+			{ id: 1, profile: { id: 9, employeeId: 1, note: null, visible: true } },
+			{ id: 2, profile: null },
+		]);
+		const repeated = orm
+			.select('assignments')
+			.columns(['id'])
+			.orderBy('id')
+			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+			.include('profile.employee');
+		expect(await repeated.all()).toStrictEqual([
+			{
+				id: 1,
+				profile: {
+					id: 9,
+					employeeId: 1,
+					note: null,
+					visible: true,
+					employee: { id: 1, departmentId: 10 },
+				},
+			},
+			{ id: 2, profile: null },
+		]);
+		const mixed = orm
+			.select('assignments')
+			.columns(['id'])
+			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+			.include('profile', {
+				include: [{ relation: 'employee', join: 'left' }],
+			});
+		await expect(mixed.all()).rejects.toThrow(
+			'mixed strategies and includes under cte are refused',
+		);
+		expect(
+			await query
+				.include('profiles', { via: 'profile', select: fields('note') })
+				.all(),
+		).toStrictEqual(joined);
+		const zero = query
+			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+			.include('profile', { limit: 0 });
+		expect(await zero.all()).toStrictEqual([
+			{ id: 1, profile: null },
+			{ id: 2, profile: null },
+			{ id: 3, profile: null },
+			{ id: 4, profile: null },
+		]);
+		const departments = orm
+			.select('departments')
+			.orderBy('id')
+			.include('employees', {
+				select: fields('id'),
+				include: [
+					{
+						relation: 'tasks',
+						select: fields('id', 'amount', 'counter', 'bytes', 'due'),
+						orderBy: [
+							{ field: 'score', direction: 'desc', nulls: 'last' },
+							{ field: 'id', direction: 'desc' },
+						],
+						limit: 2,
+					},
+				],
+			});
+		expect(await departments.all()).toStrictEqual(nested);
+		expect(departments.dump().sql).toBe(
+			borrowedSql
+				? `SELECT "departments".*, COALESCE((SELECT "json_group_array"("json_object"('id', CASE "typeof"("__t__"."id") WHEN 'null' THEN "__t__"."id" WHEN 'integer' THEN "__t__"."id" ELSE "json_array"() END, 'tasks', "json"(COALESCE((SELECT "json_group_array"("json"("__lim"."__row") ORDER BY "__lim"."__key0" DESC NULLS LAST, "__lim"."__key1" DESC NULLS FIRST) FROM (SELECT "json_object"('id', CASE "typeof"("__t1__"."id") WHEN 'null' THEN "__t1__"."id" WHEN 'integer' THEN CAST("__t1__"."id" AS text) ELSE "json_array"() END, 'amount', "__t1__"."amount", 'counter', CASE "typeof"("__t1__"."counter") WHEN 'null' THEN "__t1__"."counter" WHEN 'integer' THEN CAST("__t1__"."counter" AS text) ELSE "json_array"() END, 'bytes', CASE "typeof"("__t1__"."bytes") WHEN 'null' THEN "__t1__"."bytes" WHEN 'blob' THEN "hex"("__t1__"."bytes") ELSE "json_array"() END, 'due', "__t1__"."due") AS "__row", "__t1__"."score" AS "__key0", "__t1__"."id" AS "__key1" FROM "main"."tasks" AS "__t1__" WHERE "__t1__"."employeeId" = "__t__"."id" AND "__t1__"."visible" = $1 ORDER BY "__t1__"."score" DESC NULLS LAST, "__t1__"."id" DESC NULLS FIRST LIMIT 2) AS "__lim"), '[]'))) ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."employees" AS "__t__" WHERE "__t__"."departmentId" = "departments"."id"), '[]') AS "employees_json" FROM "main"."departments" ORDER BY "departments"."id" ASC NULLS LAST`
+				: `SELECT departments.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) || jsonb_build_object('tasks', COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC NULLS LAST, __lim.__key1 DESC) FROM (SELECT jsonb_build_object('id', CAST(__t1__.id AS text), 'amount', CAST(__t1__.amount AS text), 'counter', CAST(__t1__.counter AS text), 'bytes', CAST(ROW(CAST(pg_typeof(COALESCE(__t1__.bytes, NULL)) AS oid), __t1__.bytes) AS text), 'due', CAST(ROW(CAST(pg_typeof(COALESCE(__t1__.due, NULL)) AS oid), __t1__.due) AS text)) AS __row, __t1__.score AS __key0, __t1__.id AS __key1 FROM pg_temp.tasks AS __t1__ WHERE __t1__."employeeId" = __t__.id AND __t1__.visible = $1 ORDER BY __t1__.score DESC NULLS LAST, __t1__.id DESC LIMIT 2) AS __lim), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.employees AS __t__ WHERE __t__."departmentId" = departments.id), '[]'::json) AS employees_json FROM pg_temp.departments ORDER BY departments.id ASC`,
+		);
+		expect(departments.dump().params).toStrictEqual(
+			borrowedSql ? [1n] : [true],
+		);
+		expect(await departments.first()).toStrictEqual(nested[0]);
+		expect(await departments.limit(2).offset(1).all()).toStrictEqual([
+			nested[1],
+			nested[2],
+		]);
+		expect(
+			await departments.paginate({ page: 2, perPage: 1, withCount: false }),
+		).toStrictEqual({
+			data: [nested[1]],
+			pagination: { page: 2, perPage: 1, hasNextPage: true, hasPrevPage: true },
+		});
+		const noTasks = query.include('tasks', { select: fields('id'), limit: 0 });
+		expect(await noTasks.all()).toStrictEqual([
+			{ id: 1, tasks: [] },
+			{ id: 2, tasks: [] },
+			{ id: 3, tasks: [] },
+			{ id: 4, tasks: [] },
+		]);
+		const smallestAmount = query.include('tasks', {
+			select: fields('id'),
+			orderBy: [{ field: 'amount', direction: 'asc' }],
+			limit: 1,
+		});
+		expect(await smallestAmount.all()).toStrictEqual([
+			{ id: 1, tasks: [{ id: 9007199254740991n }] },
+			{ id: 2, tasks: [] },
+			{ id: 3, tasks: [{ id: 20n }] },
+			{ id: 4, tasks: [] },
+		]);
+	}
+});
+
+it('matches include predicates and reserves presence markers without changing selected values', async (test) => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const tables = {
+		employees: { id, team: 'text' },
+		profiles: {
+			id,
+			employeeId: ref('employees', { inverse: 'profile', unique: true }),
+			name: 'text',
+			amount: { type: 'decimal', dbType: 'numeric(12,2)' },
+			visible: 'boolean',
+			score: 'integer',
+			data: 'jsonb',
+		},
+		memos: {
+			employeeId: ref('employees', {
+				inverse: 'memo',
+				nullable: true,
+				unique: true,
+			}),
+			__DBSP_PRESENCE_MEMO: { type: 'text', nullable: true },
+		},
+		wide: {
+			id: { type: 'bigint', primaryKey: true, js: 'number' },
+			employeeId: ref('employees', { inverse: 'wide', unique: true }),
+			note: 'text',
+		},
+	} as const;
+	const constraints = { memos: { primaryKey: false } } as const;
+	const definition = schema(tables, constraints);
+	const filtered = schema(tables, constraints, {
+		defaultFilters: {
+			profiles: eq(op('->>', exprRef('data'), literal('state')), 'visible'),
+		},
+	});
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	await client.query(`CREATE TEMP TABLE employees(id integer PRIMARY KEY, team text);
+		CREATE TEMP TABLE profiles(id integer PRIMARY KEY, "employeeId" integer UNIQUE REFERENCES employees,
+			name text, amount numeric(12,2), visible boolean, score integer, data jsonb);
+		CREATE TEMP TABLE memos("employeeId" integer UNIQUE REFERENCES employees, "__DBSP_PRESENCE_MEMO" text);
+		CREATE TEMP TABLE wide(id bigint PRIMARY KEY, "employeeId" integer UNIQUE REFERENCES employees, note text);`);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const fixture = `INSERT INTO employees VALUES (1, 'a'), (2, 'a'), (3, 'a');
+		INSERT INTO profiles VALUES (1, 1, 'Ada', '10.00', true, 4, '{"state":"visible"}'),
+			(2, 2, 'ada', '2.00', false, 3, '{"state":"hidden"}'),
+			(3, 3, 'Éclair', '1.00', false, 1, '{"state":"hidden"}');
+		INSERT INTO memos VALUES (1, NULL);
+		INSERT INTO wide VALUES (9007199254740993, 1, 'example');`;
+	await client.query(fixture);
+	database.exec(fixture);
+	const pg = createPgAdapter(client, {
+		borrowedClient: true,
+		managedTransactions: true,
+		schemaName: 'pg_temp',
+	});
+	const sqlite = createSqliteAdapter(database);
+	for (const [engine, adapter] of [
+		['PostgreSQL', pg],
+		['SQLite', sqlite],
+	] as const) {
+		const orm = createOrm({ schema: definition, adapter });
+		const root = orm.select('employees').columns(['id']).orderBy('id');
+		for (const [where, expected] of [
+			[gt('amount', '9.00'), [{ id: 1, profile: { name: 'Ada' } }]],
+			[like('name', 'a%'), [{ id: 2, profile: { name: 'ada' } }]],
+			[eq('visible', true), [{ id: 1, profile: { name: 'Ada' } }]],
+			[like('name', 'écl%', true), [{ id: 3, profile: { name: 'Éclair' } }]],
+			[
+				fn('mod', exprRef('score'), 2).eq(0),
+				[{ id: 1, profile: { name: 'Ada' } }],
+			],
+		] as const) {
+			const query = root.include('profile', {
+				join: 'left',
+				select: { type: 'fields', fields: ['name'] },
+				where,
+			});
+			expect(await query.all()).toStrictEqual(expected);
+		}
+		const memo = root.include('memo', {
+			join: 'left',
+			select: { type: 'fields', fields: ['__DBSP_PRESENCE_MEMO'] },
+		});
+		expect(await memo.all()).toStrictEqual([
+			{ id: 1, memo: { __DBSP_PRESENCE_MEMO: null } },
+			{ id: 2, memo: null },
+			{ id: 3, memo: null },
+		]);
+		const marker =
+			engine === 'SQLite' ? '__dbsp_presence_memo_1' : '__dbsp_presence_memo';
+		const memoRows = [];
+		for await (const row of memo.stream({ chunkSize: 1 })) memoRows.push(row);
+		expect(memoRows).toStrictEqual([
+			{ id: 1, 'memo.__DBSP_PRESENCE_MEMO': null, [marker]: 1 },
+			{ id: 2, 'memo.__DBSP_PRESENCE_MEMO': null, [marker]: null },
+			{ id: 3, 'memo.__DBSP_PRESENCE_MEMO': null, [marker]: null },
+		]);
+		const wide = root.include('wide', {
+			join: 'left',
+			select: { type: 'fields', fields: ['note'] },
+		});
+		expect(await wide.all()).toStrictEqual([
+			{ id: 1, wide: { note: 'example' } },
+			{ id: 2, wide: null },
+			{ id: 3, wide: null },
+		]);
+		const wideRows = [];
+		for await (const row of wide.stream({ chunkSize: 1 })) wideRows.push(row);
+		expect(wideRows).toStrictEqual([
+			{
+				id: 1,
+				'wide.note': 'example',
+				__dbsp_presence_wide: 9007199254740993n,
+			},
+			{ id: 2, 'wide.note': null, __dbsp_presence_wide: null },
+			{ id: 3, 'wide.note': null, __dbsp_presence_wide: null },
+		]);
+		const json = createOrm({ schema: filtered, adapter })
+			.select('employees')
+			.columns(['id'])
+			.orderBy('id')
+			.include('profile', { select: { type: 'fields', fields: ['name'] } });
+		expect(json.dump().params).toStrictEqual(['visible']);
+		expect(await json.all()).toStrictEqual([
+			{ id: 1, profile: { name: 'Ada' } },
+			{ id: 2, profile: null },
+			{ id: 3, profile: null },
+		]);
+		const ungrouped = orm
+			.select('employees')
+			.columns(['team', count().as('total')])
+			.groupBy(['team'])
+			.include('profile', { select: { type: 'fields', fields: ['name'] } });
+		await expect(ungrouped.all()).rejects.toThrow(
+			engine === 'SQLite'
+				? 'Include "id" in groupBy() or select it through an aggregate.'
+				: 'subquery uses ungrouped column "employees.id" from outer query',
+		);
+		const grouped = orm
+			.select('employees')
+			.columns(['id', count().as('total')])
+			.groupBy(['id'])
+			.orderBy('id')
+			.include('profile', { select: { type: 'fields', fields: ['name'] } });
+		expect(await grouped.all()).toStrictEqual([
+			{ id: 1, total: 1n, profile: { name: 'Ada' } },
+			{ id: 2, total: 1n, profile: { name: 'ada' } },
+			{ id: 3, total: 1n, profile: { name: 'Éclair' } },
+		]);
+	}
+});
+
 it('preserves exact decimal predicates, ordering and aggregate results on both engines', async (test) => {
 	const definition = schema(
 		{

@@ -14,14 +14,24 @@ import {
 	exprRef,
 	gt,
 	gte,
+	inSubquery,
+	manyToMany,
 	max,
 	min,
+	NotYetSupportedError,
+	outerRef,
 	type QueryHookContext,
+	ref,
 	schema,
+	subquery,
 	sum,
 } from '@dbsp/core';
 import { expect, onTestFinished, test, vi } from 'vitest';
-import { createSqliteAdapter, openSqliteDatabase } from './index.js';
+import {
+	createSqliteAdapter,
+	generateDDL,
+	openSqliteDatabase,
+} from './index.js';
 import { assertNativeStreamClose } from './native-stream.js';
 import * as statementExecutor from './statement.js';
 
@@ -516,6 +526,323 @@ async function connectionFixture(
 		throw error;
 	}
 }
+
+test.each(['direct', 'worker'] as const)(
+	'decodes wide, deeply nested and nullable include values on a %s connection',
+	async (mode) => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const wide = Object.fromEntries(
+			Array.from({ length: 510 }, (_, index) => [
+				`field${index}`,
+				{ type: 'text', nullable: true } as const,
+			]),
+		);
+		const definition = schema({
+			parents: { id },
+			children: {
+				id: { type: 'bigint', primaryKey: true },
+				parentId: ref('parents', { inverse: 'children', unique: true }),
+				count: { type: 'bigint', js: 'number' },
+				amount: { type: 'decimal', dbType: 'numeric(24,8)' },
+				bytes: { type: 'string', dbType: 'bytea', nullable: true },
+				document: 'jsonb',
+				...wide,
+			},
+		});
+		const document = `${'['.repeat(995)}null${']'.repeat(995)}`;
+		const fixture = await connectionFixture(mode, (database) => {
+			for (const statement of generateDDL(definition.model))
+				database.exec(statement);
+			database.exec('INSERT INTO parents VALUES (1), (2), (3)');
+			const insert = database.prepare(
+				'INSERT INTO children (id, parentId, count, amount, bytes, document) VALUES (?, ?, ?, ?, ?, ?)',
+			);
+			insert.run(
+				9007199254740992n,
+				1,
+				41n,
+				'1234567890123456.12345677',
+				null,
+				document,
+			);
+			insert.run(
+				9007199254740993n,
+				2,
+				42n,
+				'1234567890123456.12345678',
+				Buffer.alloc(0),
+				'null',
+			);
+		});
+		onTestFinished(() => fixture.dispose());
+		const orm = createOrm({ schema: definition, adapter: fixture.adapter });
+		const query = orm.select('parents').orderBy('id').include('children');
+		const nullable = Object.fromEntries(
+			Object.keys(wide).map((name) => [name, null]),
+		);
+		const first = {
+			id: 9007199254740992n,
+			parentId: 1,
+			count: 41,
+			amount: '1234567890123456.12345677',
+			bytes: null,
+			document: JSON.parse(document),
+			...nullable,
+		};
+		const second = {
+			id: 9007199254740993n,
+			parentId: 2,
+			count: 42,
+			amount: '1234567890123456.12345678',
+			bytes: Buffer.alloc(0),
+			document: null,
+			...nullable,
+		};
+		expect(await query.all()).toStrictEqual([
+			{ id: 1, children: first },
+			{ id: 2, children: second },
+			{ id: 3, children: null },
+		]);
+		const streamed = [];
+		for await (const row of query.stream({ chunkSize: 1 })) streamed.push(row);
+		expect(streamed).toStrictEqual([
+			{ id: 1, children_json: [first] },
+			{ id: 2, children_json: [second] },
+			{ id: 3, children_json: [] },
+		]);
+	},
+);
+
+test.each(['direct', 'worker'] as const)(
+	'refuses unsupported %s includes before opening a statement',
+	async (mode) => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const definition = schema(
+			{
+				employees: { id, profileId: ref('profiles', { as: 'profile' }) },
+				profiles: { id, note: 'text' },
+				audit: { id, profileId: 'integer' },
+				tags: { id },
+				employeeTags: { employeeId: ref('employees'), tagId: ref('tags') },
+			},
+			undefined,
+			{
+				relations: {
+					employees: {
+						tags: manyToMany('tags', {
+							through: 'employeeTags',
+							sourceForeignKey: ['employeeId'],
+							targetForeignKey: ['tagId'],
+							inverse: 'employees',
+						}),
+					},
+				},
+			},
+		);
+		const fixture = await connectionFixture(mode, (database) => {
+			for (const statement of generateDDL(definition.model))
+				database.exec(statement);
+			database.exec(
+				"INSERT INTO profiles VALUES (9, 'example'); INSERT INTO employees VALUES (1, 9); INSERT INTO audit VALUES (1, 9)",
+			);
+		});
+		onTestFinished(() => fixture.dispose());
+		const orm = createOrm({ schema: definition, adapter: fixture.adapter });
+		const prepare =
+			mode === 'direct' ? vi.spyOn(fixture.database, 'prepare') : undefined;
+		const worker =
+			mode === 'worker' ? vi.spyOn(Worker.prototype, 'postMessage') : undefined;
+		const root = orm.select('employees').columns(['id']);
+		for (const [query, expected] of [
+			[
+				root.include('tags'),
+				{
+					constructor: NotYetSupportedError,
+					issue: 787,
+					construct: "many-to-many traversal 'employees.tags'",
+					position: 'include',
+				},
+			],
+			[
+				root.include('profile', { where: eq('note', 'example') }),
+				{
+					constructor: NotYetSupportedError,
+					issue: 892,
+					construct: 'include where',
+					position: 'json_agg include at include[0](profile)',
+				},
+			],
+			[
+				root.include('profile', {
+					join: 'left',
+					where: inSubquery(
+						'id',
+						subquery('audit')
+							.select('profileId')
+							.where(eq('profileId', outerRef('profiles.id'))),
+					),
+				}),
+				{
+					constructor: NotYetSupportedError,
+					issue: 1079,
+					construct: 'a correlated IN subquery body',
+					position: 'include where',
+				},
+			],
+			[
+				root.distinct().include('profile'),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2222,
+					construct: 'DISTINCT with an include',
+				},
+			],
+		] as const) {
+			await expect(query.all()).rejects.toMatchObject(expected);
+			await expect(query.stream().next()).rejects.toMatchObject(expected);
+		}
+		const typed = root.include('profile');
+		await expect(typed.paginate()).rejects.toThrow(
+			'This adapter does not count the rows of a read',
+		);
+		await expect(typed.orderBy('id').cursorPaginate()).rejects.toThrow(
+			'This adapter does not return the database values that order the page',
+		);
+		await expect(typed.unionAll(typed).all()).rejects.toMatchObject({
+			construct: 'Include in a set-operation arm',
+			issue: 2222,
+		});
+		await expect(
+			orm
+				.withCte('selected')
+				.as(typed)
+				.query((from) => from.select('selected').columns(['id']))
+				.all(),
+		).rejects.toMatchObject({
+			construct: 'Include in a named read',
+			issue: 2222,
+		});
+		await expect(
+			orm
+				.withCte('selected')
+				.as(root)
+				.query((from) =>
+					from.select('employees').columns(['id']).include('profile'),
+				)
+				.all(),
+		).rejects.toMatchObject({
+			construct: 'Include in a named read',
+			issue: 2222,
+		});
+		const lateral = root.withPlanOptions({ defaultIncludeStrategy: 'lateral' });
+		await expect(
+			lateral
+				.include('profile', { select: { type: 'fields', fields: ['note'] } })
+				.all(),
+		).rejects.toThrow("select must select all columns with 'lateral' strategy");
+		await expect(
+			lateral
+				.include('profile', { orderBy: [{ field: 'id', direction: 'asc' }] })
+				.all(),
+		).rejects.toThrow("orderBy requires limit with 'lateral' strategy");
+		await expect(
+			lateral.include('profile', { where: eq('note', 'example') }).all(),
+		).rejects.toMatchObject({
+			construct: 'include where',
+			position: 'lateral include at include[0](profile)',
+			issue: 892,
+		});
+		const folded = root
+			.join('audit', { as: 'PROFILE', on: eq('PROFILE.id', 1) })
+			.include('profile', { join: 'left' });
+		await expect(folded.all()).rejects.toThrow(
+			'compare equal. Choose a different join alias.',
+		);
+		await expect(folded.stream().next()).rejects.toThrow(
+			'compare equal. Choose a different join alias.',
+		);
+		expect(prepare?.mock.calls ?? []).toStrictEqual([]);
+		expect(worker?.mock.calls ?? []).toStrictEqual([]);
+		const control = root.include('profile', {
+			join: 'left',
+			where: inSubquery(
+				'id',
+				subquery('audit').select('profileId').where(eq('id', 1)),
+			),
+		});
+		expect(await control.all()).toStrictEqual([
+			{ id: 1, profile: { id: 9, note: 'example' } },
+		]);
+		const rows = [];
+		for await (const row of control.stream()) rows.push(row);
+		expect(rows).toStrictEqual([
+			{
+				id: 1,
+				'profile.id': 9,
+				'profile.note': 'example',
+				__dbsp_presence_profile: 9,
+			},
+		]);
+		if (prepare) expect(prepare).toHaveBeenCalled();
+		if (worker)
+			expect(worker.mock.calls.map(([message]) => message.command)).toContain(
+				'openReadStream',
+			);
+	},
+);
+
+test.each(['direct', 'worker'] as const)(
+	'distinguishes duplicate include transport from a hydration destination on a %s connection',
+	async (mode) => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const definition = schema({
+			employees: { id, profileId: ref('profiles', { as: 'profile' }) },
+			drivers: { id, profileId: ref('profiles', { as: 'profile' }) },
+			profiles: { id, note: 'text' },
+		});
+		const fixture = await connectionFixture(mode, (database) => {
+			for (const statement of generateDDL(definition.model))
+				database.exec(statement);
+			database.exec(`ALTER TABLE employees RENAME TO physical_employees;
+				CREATE VIEW employees AS SELECT id, profileId,
+					json_extract('invalid JSON', '$.name') AS profile_json FROM physical_employees;
+				ALTER TABLE drivers ADD COLUMN profile TEXT;
+				INSERT INTO profiles VALUES (9, 'example');
+				INSERT INTO physical_employees VALUES (1, 9);
+				INSERT INTO drivers VALUES (1, 9, 'physical wildcard');`);
+		});
+		onTestFinished(() => fixture.dispose());
+		expect(() =>
+			fixture.database.prepare('SELECT profile_json FROM employees').all(),
+		).toThrow('malformed JSON');
+		const orm = createOrm({ schema: definition, adapter: fixture.adapter });
+		const ordinary = orm.select('employees');
+		const duplicate = ordinary.include('profile');
+		await expect(duplicate.all()).rejects.toThrow(
+			'Duplicate SQLite output "profile_json".',
+		);
+		await expect(duplicate.stream().next()).rejects.toThrow(
+			'Duplicate SQLite output "profile_json".',
+		);
+		await expect(duplicate.where(eq('id', 99)).all()).rejects.toThrow(
+			'Duplicate SQLite output "profile_json".',
+		);
+		const destination = orm.select('drivers').include('profile');
+		await expect(destination.all()).rejects.toThrow(
+			'Include hydration would overwrite public key "profile".',
+		);
+		const rows = [];
+		for await (const row of destination.stream()) rows.push(row);
+		expect(rows).toStrictEqual([
+			{
+				id: 1,
+				profileId: 9,
+				profile: 'physical wildcard',
+				profile_json: [{ id: 9, note: 'example' }],
+			},
+		]);
+	},
+);
 
 test.each(['direct', 'worker'] as const)(
 	'closes a %s stream on break or abort and releases its native reader lock',
