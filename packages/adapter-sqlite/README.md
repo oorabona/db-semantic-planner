@@ -603,14 +603,14 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | --- | --- | --- | --- |
 | `select()`, `from(orm.tables.x)`, `.columns()` | `SELECT employees.id, employees.name FROM pg_temp.employees` | `SELECT "employees"."id", "employees"."name" FROM "main"."employees"` | Available |
 | `exprRef().as()`, `col()`, root `*` | Selected column aliases and `employees.*` | Same projection. The SQLite decoder uses the positions and actual wildcard columns returned by the driver | Available |
-| `.all()`, `.first()`, `executeOne()`, `executeOneOrThrow()` | Typed execution of compiled `SELECT`; `.first()` can request one row | Typed statement execution with the same row contract. `UNION ALL` has its own `.first()` behavior below | Available for compiled reads |
+| `.all()`, `.first()`, `executeOne()`, `executeOneOrThrow()` | Typed execution of compiled `SELECT`. `.first()` can request one row | Typed statement execution. `.first()` on `UNION ALL` runs the whole compound and returns its first row, with unspecified row order | Available for compiled reads |
 | `eq`, `gt`, `lt`, `isDistinctFrom`, `isNull`, `and`, `or`, `not` | SQL scalar comparisons, `IS DISTINCT FROM`, NULL tests and Boolean predicates | Same operators for admitted scalar types and storage | Available by type |
 | `defaultFilters`, `.withoutDefaultFilters()` | Adds the issuing read's predicates to WHERE and relation scope | Same plan and predicate injection on admitted reads | Available by query shape |
 | `like`, case-insensitive `like` | `LIKE`, `ILIKE` with PostgreSQL collation rules | `GLOB` translation for binary matching and an adapter case-insensitive function. Locale rules can differ | Available with documented boundaries |
 | `inArray`, `notInArray`, scalar `any` | `IN`, `NOT IN`, `= ANY` | Typed membership with `json_each` and preserved SQL NULL semantics | Available by operand shape |
 | `.orderBy()`, `.limit()`, `.offset()` | `ORDER BY employees.name DESC LIMIT 2 OFFSET 1` | SQLite ORDER/LIMIT/OFFSET with explicit NULL placement. An offset without a limit uses `LIMIT -1` | Available for admitted order expressions |
 | `.paginate({ withCount: false })` | Limited read with one extra row | Same limited read strategy | Available |
-| `.paginate()`, builder `.count()` | Count the logical row source with `COUNT(*)` | Compile the actual read as the count source. Standalone aggregate `count()` is already available | Counted shape refused |
+| `.paginate()` with a total | Count the logical row source with `COUNT(*)` | The automatic page total is unavailable. Use `.paginate({ withCount: false })` | Counted shape refused |
 | `.cursorPaginate()` | Typed keyset predicate plus stable sort/limit | Capture typed ordering values and keep their storage semantics and NULL order through a keyset comparison | Refused |
 | `.distinct()` | `SELECT DISTINCT employees."departmentId"` | `SELECT DISTINCT "employees"."departmentId"` for comparable declared outputs | Available by type |
 | `.distinctOn()` | `DISTINCT ON (team)` with order selecting the representative | `row_number() OVER (PARTITION BY … ORDER BY …)` followed by a filter on the private rank | Available for one root and admitted grouping/sort columns |
@@ -624,7 +624,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Arbitrary `fn`, `op`, `unary`, `namedArg` | PostgreSQL built-ins, registered calls and named arguments | Admitted scalar subset. Additional SQLite calls need a known signature and value contract; PostgreSQL-only names have no automatic equivalent | Partial |
 | `.selectExpression()` | FROM-less `SELECT expression` | FROM-less named projection using the existing adapter decoder | Refused |
 | `fn('generate_series', …)` / series source | `generate_series` set-returning function | Integer recursive CTE with bounded exhaustion and verified step, or a separately admitted extension | Refused |
-| `count`, filtered count, `count(distinct(...))` | `count(*) FILTER (WHERE …)`, `count(DISTINCT …)` | Native COUNT variants with exact bigint decoding | Available by predicate and input |
+| Builder `.count()`, `count`, filtered count, `count(distinct(...))` | `count(*) FILTER (WHERE …)`, `count(DISTINCT …)` | Native COUNT variants with exact bigint decoding | Available by predicate and input |
 | `sum`, `avg` on integers | SUM and AVG with PostgreSQL numeric widths and rounding | Native safe cases and exact adapter callbacks `dbsp_integer_sum` / `dbsp_integer_avg` for wider results | Available by input |
 | `min`, `max` | Native extrema, using type and collation | Native integer and binary text extrema. Comparable temporal extrema need a typed ordered representation | Partial |
 | `.groupBy()`, `.having()`, aggregate read options | `GROUP BY`, `HAVING`, aggregate output projection | Same clauses with typed restrictions, including computed integer predicates and width-aware parameter admission | Available by type |
@@ -686,13 +686,13 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `transaction()` / savepoints | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and rollback to savepoint | Read-write `BEGIN IMMEDIATE`, native commit/rollback and savepoints | Available |
 | `transaction({ readOnly: true })` | PostgreSQL read-only transaction | SQLite `PRAGMA query_only` with managed restoration | Available |
 | `transaction({ isolationLevel })` | PostgreSQL isolation-level clauses and guarantees | Serializable scope accepted. Other PostgreSQL snapshot/freshness promises need explicit SQLite file and connection semantics | Partial |
-| `lockTimeoutMs` | PostgreSQL lock wait limit | Uses SQLite `busy_timeout` for lock acquisition and the owned queue for admissions | Available for writer locking |
+| `lockTimeoutMs` | PostgreSQL lock wait limit | Bounds attempts to acquire the writer lock after admission to the transaction queue | Available for writer locking |
 | `forUpdate`, NOWAIT, SKIP LOCKED | Native per-row lock modes, immediate failure or skipped locked rows | SQLite can serialize a writer transaction. The writer lock covers the database, and SQLite has no equivalent per-row skip contract | Available for admitted writer-based claims |
 | `statementTimeoutMs` | Server-side statement execution deadline | SQLite `busy_timeout` only bounds lock waits. The native probe could not run a JS timer while the synchronous statement was active. Verified progress/interrupt or isolated worker | Refused |
-| Transaction lifetime/idle timeouts and `AbortSignal` | Server/session timeouts and managed checkout cancellation | Queue and callback deadlines while under application control. Active native work shares the statement cancellation gap | Partial |
+| `transactionTimeoutMs`, `idleInTransactionTimeoutMs`, `signal` | Server/session timeouts and managed checkout cancellation | The adapter refuses these options before the transaction callback runs | Refused |
 | `connectionParameters`, `setTransactionParameters()` | PostgreSQL connection variables and transaction-scoped settings | Allowlisted PRAGMAs with verified ownership, restoration and scope, separately from PG-only variables | Refused for the PG configuration surface |
 | `withPinnedConnection()` | An exclusive physical `PoolClient` for a callback | A borrowed `DatabaseSync` is already physical. Bounded callback access with the same queue and validity checks | No distinct SQLite helper |
-| Root ORM during an active transaction | Unpinned work can use another checkout | Same-handle root calls are refused. Use `tx` for uncommitted writes. A separate WAL reader sees the earlier committed snapshot | SQLite scopes available |
+| Root ORM during an active transaction | Unpinned work can use another checkout | Inside the callback, use `tx` on that connection. A root call from outside the callback waits in the connection queue. A separate WAL reader sees committed data | SQLite scopes available |
 
 ### Schema and migrations
 

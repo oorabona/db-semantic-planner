@@ -546,6 +546,7 @@ it('preserves positional names, duplicates and issuer filters in UNION ALL', asy
 				active: 'boolean',
 				detail: 'jsonb',
 				note: { type: 'text', nullable: true },
+				given: 'text',
 			},
 			departments: {
 				id: { type: 'integer', primaryKey: true },
@@ -561,13 +562,13 @@ it('preserves positional names, duplicates and issuer filters in UNION ALL', asy
 	const client = await (await getTestPool()).connect();
 	onTestFinished(() => client.release(true));
 	const seed = `INSERT INTO departments VALUES (1,'A',NULL),(2,'B','blue');
-		INSERT INTO employees VALUES (1,1,TRUE,'{}',NULL),(2,1,TRUE,'{}',NULL),
-			(3,2,TRUE,'{}','blue'),(4,1,FALSE,'{"$1":null,"$3":"wrong"}',NULL),
-			(5,2,FALSE,'{"$1":"membership missed"}',NULL);`;
+		INSERT INTO employees VALUES (1,1,TRUE,'{}',NULL,'Ada'),(2,1,TRUE,'{}',NULL,'Ada'),
+			(3,2,TRUE,'{}','blue','Bob'),(4,1,FALSE,'{"$1":null,"$3":"wrong"}',NULL,'Dan'),
+			(5,2,FALSE,'{"$1":"membership missed"}',NULL,'Eve');`;
 	await client.query(`CREATE TEMP TABLE departments(id INTEGER, team TEXT, label TEXT);
-		CREATE TEMP TABLE employees(id INTEGER, "departmentId" INTEGER, active BOOLEAN, detail JSONB, note TEXT); ${seed}`);
+		CREATE TEMP TABLE employees(id INTEGER, "departmentId" INTEGER, active BOOLEAN, detail JSONB, note TEXT, given TEXT); ${seed}`);
 	database.exec(`CREATE TABLE departments(id INTEGER, team TEXT, label TEXT);
-		CREATE TABLE employees(id INTEGER, "departmentId" INTEGER, active INTEGER, detail jsonb_text, note TEXT); ${seed}`);
+		CREATE TABLE employees(id INTEGER, "departmentId" INTEGER, active INTEGER, detail jsonb_text, note TEXT, given TEXT); ${seed}`);
 	const postgres = createOrm({
 		schema: definition,
 		adapter: createPgAdapter(client, {
@@ -616,6 +617,7 @@ it('preserves positional names, duplicates and issuer filters in UNION ALL', asy
 		`SELECT DISTINCT "department"."label" AS "label" FROM "main"."employees" LEFT JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" WHERE "employees"."active" = $1 AND "employees"."id" < $2 UNION ALL SELECT "dbsp_jsonb_text"("detail", '$1') AS "rightLabel" FROM "main"."employees" WHERE "employees"."departmentId" IN (SELECT "departments_subq_0"."id" FROM "main"."departments" AS "departments_subq_0" WHERE "departments_subq_0"."team" = $3) AND "employees"."active" = $4 UNION ALL SELECT "note" AS "lastLabel" FROM "main"."employees" WHERE "employees"."active" = $5 AND "employees"."id" = $6`,
 		[1n, 4n, 'A', 0n, 1n, 3n],
 	]);
+	const prepare = vi.spyOn(database, 'prepare');
 	for (const query of [pg, lite]) {
 		const rows = await query.all();
 		expect(
@@ -629,11 +631,51 @@ it('preserves positional names, duplicates and issuer filters in UNION ALL', asy
 			{ label: null },
 		]);
 	}
+	expect(
+		prepare.mock.calls.filter(([sql]) => !sql.startsWith('PRAGMA ')),
+	).toStrictEqual([[lite.dump().sql]]);
+	prepare.mockRestore();
 	expect(hookReceipt).toHaveBeenCalledExactlyOnceWith(
 		'employees',
 		'setOperation',
 		true,
 	);
+	const reordered = (orm: typeof sqlite) => {
+		const read = orm.select('employees');
+		return read
+			.columns(['given', 'note'])
+			.where(eq('id', 3))
+			.unionAll(
+				read.columns(['note', 'given']).where(eq('given', 'Ada')).distinct(),
+			);
+	};
+	for (const [orm, sql, params] of [
+		[
+			postgres,
+			'SELECT employees.given, employees.note FROM pg_temp.employees WHERE employees.active = $1 AND employees.id = $2 UNION ALL SELECT DISTINCT employees.note, employees.given FROM pg_temp.employees WHERE employees.active = $3 AND employees.given = $4',
+			[true, 3, true, 'Ada'],
+		],
+		[
+			sqlite,
+			'SELECT "employees"."given", "employees"."note" FROM "main"."employees" WHERE "employees"."active" = $1 AND "employees"."id" = $2 UNION ALL SELECT DISTINCT "employees"."note", "employees"."given" FROM "main"."employees" WHERE "employees"."active" = $3 AND "employees"."given" = $4',
+			[1n, 3n, 1n, 'Ada'],
+		],
+	] as const) {
+		const query = reordered(orm);
+		expect([query.dump().sql, query.dump().params]).toStrictEqual([
+			sql,
+			params,
+		]);
+		const rows = await query.all();
+		expect(
+			rows.sort((left, right) =>
+				String(left.given).localeCompare(String(right.given)),
+			),
+		).toStrictEqual([
+			{ given: 'Bob', note: 'blue' },
+			{ given: null, note: 'Ada' },
+		]);
+	}
 	await sqlite.transaction(async (tx) => {
 		const arm = tx.select('employees').columns(['id']).where(eq('id', 1));
 		const query = arm.unionAll(arm);
