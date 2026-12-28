@@ -20,7 +20,7 @@ export interface CompilerDialect {
 	readonly encodeAggregateComparison?: (
 		call: Node,
 		value: unknown,
-		literal: boolean,
+		options: { readonly literal: boolean; readonly operator: string },
 	) => unknown;
 	readonly compileLike?: (
 		left: Node,

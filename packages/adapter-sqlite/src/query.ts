@@ -37,6 +37,7 @@ import {
 	type ColumnLookup,
 	lowerSqliteAggregateCondition,
 	outputName,
+	qualifySqliteAggregateArgument,
 	referenceFields,
 	requireSqliteGrouping,
 	sqliteAggregate,
@@ -617,42 +618,45 @@ function checkHaving(
 		);
 		return;
 	}
-	const aggregate =
-		(condition.kind === 'comparison' || condition.kind === 'null') &&
-		condition.left.kind === 'aggregate'
-			? condition.left
-			: condition.kind === 'expression' && condition.expression.kind === 'call'
-				? condition.expression
-				: undefined;
-	if (aggregate) {
+	const operands =
+		condition.kind === 'comparison'
+			? [condition.left, condition.right]
+			: condition.kind === 'null'
+				? [condition.left]
+				: condition.kind === 'expression'
+					? [condition.expression, condition.comparison?.right]
+					: [];
+	if (
+		operands.some(
+			(operand) => operand?.kind === 'aggregate' || operand?.kind === 'call',
+		)
+	) {
 		if (condition.kind === 'expression' && !condition.comparison)
 			deferredRead('Aggregate without a comparison in HAVING');
-		const name = sqliteAggregateName(
-			'function' in aggregate ? aggregate.function : aggregate.name,
-		);
-		if (
-			!name ||
-			(name === 'avg' && 'args' in aggregate && !aggregate.aggregate)
-		)
-			deferredRead('Function in HAVING');
-		if (aggregate.filter)
-			checkCondition(aggregate.filter, resolveColumn, ranges, rootId, false);
-		const comparison =
-			condition.kind === 'expression'
-				? condition.comparison
-				: condition.kind === 'comparison'
-					? condition
-					: undefined;
-		const right = comparison?.right;
-		if (right?.kind === 'call' && sqliteAggregateName(right.name)) {
-			if (right.filter)
-				checkCondition(right.filter, resolveColumn, ranges, rootId, false);
-		} else if (
-			right &&
-			right.kind !== 'parameter' &&
-			right.kind !== 'literal'
-		) {
-			deferredRead('Comparison of an aggregate with an expression');
+		for (const operand of operands) {
+			if (
+				!operand ||
+				operand.kind === 'parameter' ||
+				operand.kind === 'literal'
+			)
+				continue;
+			if (operand.kind === 'call' || operand.kind === 'aggregate') {
+				const name = sqliteAggregateName(
+					operand.kind === 'aggregate' ? operand.function : operand.name,
+				);
+				if (
+					!name ||
+					(name === 'avg' && operand.kind === 'call' && !operand.aggregate)
+				)
+					deferredRead('Function in HAVING');
+				if (operand.filter)
+					checkCondition(operand.filter, resolveColumn, ranges, rootId, false);
+				continue;
+			}
+			const column = operand.kind === 'ref' ? operand.operand : operand;
+			if (column.kind !== 'column' && column.kind !== 'outerRef')
+				deferredRead('Comparison of an aggregate with an expression');
+			checkGrouped(column.column, column.range.alias);
 		}
 		return;
 	}
@@ -752,6 +756,17 @@ function prepareReadTargets(
 			},
 		};
 	});
+	if (checkGrouped) {
+		const names = new Set<string>();
+		for (const item of outputs) {
+			if (item.kind !== 'value') continue;
+			if (names.has(item.output))
+				throw new Error(
+					`Duplicate SQLite output "${item.output}". Use a different column alias.`,
+				);
+			names.add(item.output);
+		}
+	}
 	return { outputs, targetList };
 }
 
@@ -832,7 +847,14 @@ function lowerReadOrdering(
 					!statement.targetList?.some(
 						(target) =>
 							'ResTarget' in target &&
-							isDeepStrictEqual(target.ResTarget.val, aggregate.node),
+							target.ResTarget.val !== undefined &&
+							isDeepStrictEqual(
+								qualifySqliteAggregateArgument(
+									target.ResTarget.val,
+									rootQualifier,
+								),
+								qualifySqliteAggregateArgument(aggregate.node, rootQualifier),
+							),
 					)
 				)
 					throw new Error(
@@ -1039,10 +1061,10 @@ export function compileSqliteRead<T>(
 		...deps,
 		compilerDialect: {
 			...sqliteCompilerDialect,
-			encodeAggregateComparison(call, value, literal) {
+			encodeAggregateComparison(call, value, { literal, operator }) {
 				const aggregate = sqliteAggregate(call, outputColumn);
 				if (!aggregate) return;
-				if (value === null) return null;
+				if (value === null && operator === 'isDistinctFrom') return null;
 				const kind = checkComparison(aggregate.result, false);
 				// Explicit numeric literals have their own width in PostgreSQL.
 				if (literal && kind === 'integer' && typeof value === 'number')

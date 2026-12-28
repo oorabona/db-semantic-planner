@@ -404,8 +404,11 @@ columns are exact decimal text. Use count or a sum over a smallint or integer
 column to order groups numerically.
 
 Use `having()` with a typed aggregate alias or a direct aggregate expression.
+Use safe JavaScript integers as numeric literals. Bind a bigint or integer
+text for exact thresholds beyond that range.
 `filter()` restricts the rows an aggregate reads. `fn()` supports count, sum,
 min and max with declared columns, and `fn('count', star())` counts rows.
+For a filtered aggregate in a `DISTINCT` projection, order by its projected alias.
 
 ```js
 import { count, createOrm, gt, schema } from '@dbsp/core';

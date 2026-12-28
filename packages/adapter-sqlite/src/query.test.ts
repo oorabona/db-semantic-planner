@@ -21,6 +21,7 @@ import {
 	isDistinctFrom,
 	like,
 	literal,
+	lt,
 	max,
 	min,
 	not,
@@ -31,6 +32,7 @@ import {
 	ref,
 	rowNumber,
 	schema,
+	star,
 	subquery,
 	sum,
 } from '@dbsp/core';
@@ -48,6 +50,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 	try {
 		const adapter = createSqliteAdapter(database);
 		const prepare = vi.spyOn(database, 'prepare');
+		const exec = vi.spyOn(database, 'exec');
 		const orm = createOrm({
 			schema: schema({
 				employees: {
@@ -55,9 +58,13 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 					team: 'text',
 					label: 'text',
 					units: 'integer',
+					rate: { type: 'number', dbType: 'double precision' },
 					pay: 'decimal',
 					details: 'jsonb',
+					tags: { type: 'text', dbType: 'text[]' },
+					departmentId: ref('departments', { as: 'department' }),
 				},
+				departments: { id: 'integer', label: 'text' },
 			}),
 			adapter,
 		});
@@ -81,6 +88,18 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				'Include "label" in groupBy() or select it through an aggregate.',
 			],
 			[
+				grouped.having(gt('n', exprRef('id'))),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.having(lt('id', exprRef('n'))),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.having(gt('n', exprRef('team'))),
+				'Compare two integer values or two text values.',
+			],
+			[
 				grouped.orderBy('id'),
 				'Include "id" in groupBy() or select it through an aggregate.',
 			],
@@ -94,11 +113,63 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				'Use a column with a supported SQLite equality in place of "pay".',
 			],
 			[
+				read.columns([count(distinct('tags')).as('n')]),
+				'Use a column with a supported SQLite equality in place of "tags".',
+			],
+			...(['tags', 'pay'] as const).map(
+				(field) =>
+					[
+						read.columns([field, count().as('n')]).groupBy([field]),
+						`Use a column with a supported SQLite equality in place of "${field}".`,
+					] as const,
+			),
+			[
+				read.columns([fn('count', literal(1)).as('n')]),
+				'Use one declared column, or COUNT(*) for a row count.',
+			],
+			[
+				read.columns([fn('count', star()).as('n')]).having(gt('n', 1)),
+				/["']n["']/,
+			],
+			[
+				read.columns([fn('count', star()), fn('count', exprRef('units'))]),
+				'Duplicate SQLite output "count".',
+			],
+			[
+				read.columns([count().filter(eq('department.label', 'Ops')).as('n')]),
+				/relation filter/i,
+			],
+			[
+				read.columns([
+					count()
+						.filter(existsSubquery(subquery('departments')))
+						.as('n'),
+				]),
+				/subquery/i,
+			],
+			[
 				read.columns([sum('pay').as('total')]),
 				'Use an integer column, or use MIN and MAX with a text column.',
 			],
+			...[
+				avg('pay').as('value'),
+				min('pay').as('value'),
+				max('pay').as('value'),
+				sum('rate').as('value'),
+				avg('rate').as('value'),
+			].map(
+				(fold) =>
+					[
+						read.columns([fold]),
+						'Use an integer column, or use MIN and MAX with a text column.',
+					] as const,
+			),
 			[
 				read.columns([avg('units').as('mean')]).having(gt('mean', 2)),
+				'Comparison or ordering of decimal column "avg"',
+			],
+			[
+				read.columns([avg('units').as('mean')]).having(gt('mean', param(null))),
 				'Comparison or ordering of decimal column "avg"',
 			],
 			[
@@ -127,6 +198,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			await expect(query.all()).rejects.toThrow(message);
 		}
 		expect(prepare).not.toHaveBeenCalled();
+		expect(exec).not.toHaveBeenCalled();
 	} finally {
 		database.close();
 	}
@@ -164,6 +236,12 @@ test('preserves narrow extrema and uses the type of an explicit integer literal'
 		expect(() => aggregate.having(gt('high', 40000)).dump()).toThrow(
 			'expected a valid smallint assignment',
 		);
+		expect(() =>
+			read
+				.columns([min('units').as('low')])
+				.having(gt('low', 40000))
+				.dump(),
+		).toThrow('expected a valid smallint assignment');
 		const exactOne = read.avg('units', 'mean').where(eq('id', 2));
 		expect(exactOne.dump().sql).toBe(
 			'SELECT "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees" WHERE "employees"."id" = $1',
@@ -2111,23 +2189,30 @@ test('preserves aggregate helper signatures on a borrowed connection', async () 
 	}
 });
 
-test('refuses a conflicting variadic integer aggregate before installing read helpers', () => {
-	const database = openSqliteDatabase();
-	try {
-		database.function('dbsp_integer_sum', { varargs: true }, () => 'borrowed');
-		expect(() => createSqliteAdapter(database)).toThrow(
-			'already defines dbsp_integer_sum()',
-		);
-		expect({
-			...database.prepare('SELECT dbsp_integer_sum(2, 3) AS v').get(),
-		}).toStrictEqual({ v: 'borrowed' });
-		expect(
-			database
-				.prepare('PRAGMA function_list')
-				.all()
-				.some(({ name }) => name === 'dbsp_integer_avg'),
-		).toBe(false);
-	} finally {
-		database.close();
-	}
-});
+test.each([false, true])(
+	'refuses a conflicting integer aggregate with varargs = %s',
+	(varargs) => {
+		const database = openSqliteDatabase();
+		try {
+			database.function(
+				'dbsp_integer_sum',
+				{ varargs },
+				(_value) => 'borrowed',
+			);
+			expect(() => createSqliteAdapter(database)).toThrow(
+				'already defines dbsp_integer_sum()',
+			);
+			expect({
+				...database.prepare('SELECT dbsp_integer_sum(2) AS v').get(),
+			}).toStrictEqual({ v: 'borrowed' });
+			expect(
+				database
+					.prepare('PRAGMA function_list')
+					.all()
+					.some(({ name }) => name === 'dbsp_integer_avg'),
+			).toBe(false);
+		} finally {
+			database.close();
+		}
+	},
+);
