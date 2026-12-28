@@ -986,6 +986,7 @@ function compileNqlStatement<T>(
 		adapter,
 		statement.query ?? statement.cteQuery ?? statement.setOperation,
 		true,
+		statement.plan?.execution,
 	);
 	if (statement.mutation) assertMutationSupport(adapter, statement.mutation);
 	for (const read of statement.bindings?.values() ?? [])

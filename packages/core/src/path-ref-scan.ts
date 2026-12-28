@@ -75,7 +75,7 @@ function walk(
 		return;
 	}
 	const kind = own(value, 'kind');
-	if (kind === 'literal' || kind === 'param') {
+	if (kind === 'literal' || kind === 'param' || kind === 'parameter') {
 		path.delete(value);
 		return;
 	}
@@ -219,7 +219,7 @@ export function forEachTypedFunctionArgs(
 	else walk(value, true, new Set(), matches, onHit, true);
 }
 
-/** Visit public window and native array expressions, excluding bound data. */
+/** Visit authored and resolved capability expressions, excluding bound data. */
 export function forEachCapabilityExpression(
 	value: unknown,
 	isQuery: boolean,
@@ -236,7 +236,7 @@ export function forEachCapabilityExpression(
 			(kind === 'cast' &&
 				typeof typeName === 'string' &&
 				typeName.endsWith('[]')) ||
-			(kind === 'customFn' &&
+			((kind === 'customFn' || kind === 'call') &&
 				typeof name === 'string' &&
 				['array_agg', 'pg_catalog.array_agg'].includes(name.toLowerCase()))
 		)

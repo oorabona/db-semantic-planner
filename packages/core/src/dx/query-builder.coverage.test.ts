@@ -237,6 +237,25 @@ describe('public adapter declarations', () => {
 		expect(adapter.compile).not.toHaveBeenCalled();
 	});
 
+	it('checks array expressions introduced by an included table default filter', () => {
+		const adapter = createSpyAdapter();
+		adapter.capabilities.supportsArrayType = false;
+		const ids = array(literal(1));
+		const filtered = schema(testSchema.definition, undefined, {
+			defaultFilters: {
+				posts: { kind: 'expression', expr: op('=', ids, ids).intent },
+			},
+		});
+		const orm = createOrm({ adapter, schema: filtered });
+
+		expect(() => orm.select('users').include('posts').dump()).toThrow(
+			'Native array expressions are not supported by this adapter.',
+		);
+		expect(adapter.compile).not.toHaveBeenCalled();
+		orm.select('users').dump();
+		expect(adapter.compile).toHaveBeenCalledTimes(1);
+	});
+
 	it('checks TableRef reads and both parts of a recursive CTE', async () => {
 		const adapter = createSpyAdapter();
 		adapter.capabilities.supportsArrayType = false;

@@ -15,12 +15,13 @@ export function assertExpressionSupport(
 	adapter: BaseAdapter,
 	intent: unknown,
 	isQuery: boolean,
+	resolved?: PlanReport['execution'],
 ): void {
 	const capabilities = adapter.capabilities;
 	const arrays = capabilities?.supportsArrayType !== false;
 	const windows = capabilities?.supportsWindowFunctions !== false;
 	if (arrays && windows) return;
-	forEachCapabilityExpression(intent, isQuery, (kind) => {
+	const visit = (kind: 'array' | 'window') => {
 		if (kind === 'array' && !arrays)
 			throw new InvalidOperationError(
 				'array()',
@@ -31,7 +32,10 @@ export function assertExpressionSupport(
 				'window expression',
 				'Window expressions are not supported by this adapter. Use an ordinary projection or GROUP BY.',
 			);
-	});
+	};
+	forEachCapabilityExpression(intent, isQuery, visit);
+	// Planning adds table default filters to the resolved conditions.
+	if (resolved) forEachCapabilityExpression(resolved, false, visit);
 }
 
 export function assertMutationSupport(
@@ -86,6 +90,6 @@ export function compileReadIntent<T>(
 	report: PlanReport,
 	options?: CompileOptions,
 ): CompiledQuery<T> {
-	assertExpressionSupport(adapter, report.intent, true);
+	assertExpressionSupport(adapter, report.intent, true, report.execution);
 	return adapter.compile<T>(report, options);
 }

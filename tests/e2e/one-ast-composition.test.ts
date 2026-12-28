@@ -3766,7 +3766,10 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				const portable = createOrm({
 					schema: model,
 					adapter: createMockAdapter({
-						dialectCapabilities: SQLITE_CAPABILITIES,
+						dialectCapabilities: {
+							...SQLITE_CAPABILITIES,
+							supportsSchemas: true,
+						},
 					}),
 				}).withSchema(SCHEMA);
 				const body = (issuer: typeof source) =>

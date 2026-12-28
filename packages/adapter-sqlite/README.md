@@ -129,7 +129,8 @@ operations are in progress. Use the callback's `tx` and await its operations.
 Two transactions on the same connection run one at a time, and nested
 transactions use savepoints.
 
-A writable transaction obtains the SQLite writer before entering its callback.
+A read-write transaction on a writable connection obtains the SQLite writer
+before entering its callback.
 Set `lockTimeoutMs` to allow a bounded wait for another writer, or use
 `readOnly: true` for a read-only transaction. Isolation requests use SQLite's
 serializable isolation.
