@@ -263,17 +263,23 @@ function requireCompatibleTriggers(
 		);
 }
 
-export async function guardApplicationWrites(
+export interface ApplicationWriteGuard {
+	readonly recursion: 0 | 1;
+	readonly installed: readonly string[];
+}
+
+function readRecursion(database: DatabaseSync) {
+	return prepareSqliteMetadata(database, 'PRAGMA recursive_triggers').get()
+		?.recursive_triggers;
+}
+
+export function installApplicationWriteGuard(
 	database: DatabaseSync,
 	writable: ReadonlySet<string>,
-	apply: () => Promise<void>,
-): Promise<void> {
+): ApplicationWriteGuard | undefined {
 	const statements = guardStatements(database);
-	if (statements.length === 0) return apply();
-	const readRecursion = () =>
-		prepareSqliteMetadata(database, 'PRAGMA recursive_triggers').get()
-			?.recursive_triggers;
-	const recursion = readRecursion();
+	if (statements.length === 0) return;
+	const recursion = readRecursion(database);
 	if (recursion !== 0 && recursion !== 1)
 		cannotGuard(
 			'main',
@@ -289,10 +295,9 @@ export async function guardApplicationWrites(
 	);
 	const installed: string[] = [];
 	let ordinal = 1;
-	let result: { error: unknown } | undefined;
 	try {
 		if (recursion === 0) database.exec('PRAGMA recursive_triggers = ON');
-		if (readRecursion() !== 1)
+		if (readRecursion(database) !== 1)
 			cannotGuard(
 				'main',
 				'recursive_triggers',
@@ -312,10 +317,24 @@ export async function guardApplicationWrites(
 			)
 				cannotGuard('main', name, 'the temporary guard was not created');
 		}
-		await apply();
 	} catch (error) {
-		result = { error };
+		try {
+			removeApplicationWriteGuard(database, { recursion, installed });
+		} catch (cleanup) {
+			throw new AggregateError(
+				[error, cleanup],
+				'SQLite foreign-key guard cleanup failed.',
+			);
+		}
+		throw error;
 	}
+	return { recursion, installed };
+}
+
+export function removeApplicationWriteGuard(
+	database: DatabaseSync,
+	{ recursion, installed }: ApplicationWriteGuard,
+): void {
 	const cleanup: unknown[] = [];
 	try {
 		if (database.isTransaction) {
@@ -338,15 +357,14 @@ export async function guardApplicationWrites(
 	}
 	try {
 		if (recursion === 0) database.exec('PRAGMA recursive_triggers = OFF');
-		if (readRecursion() !== recursion)
+		if (readRecursion(database) !== recursion)
 			throw new Error('SQLite did not restore recursive_triggers.');
 	} catch (error) {
 		cleanup.push(error);
 	}
 	if (cleanup.length > 0)
 		throw new AggregateError(
-			result ? [result.error, ...cleanup] : cleanup,
+			cleanup,
 			'SQLite foreign-key guard cleanup failed.',
 		);
-	if (result) throw result.error;
 }

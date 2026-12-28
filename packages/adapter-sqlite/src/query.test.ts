@@ -59,10 +59,7 @@ import {
 	generateDDL,
 	openSqliteDatabase,
 } from './index.js';
-import {
-	borrowedIntegerReadModes,
-	supportsConnectionReadModes,
-} from './test-support.js';
+import { borrowedIntegerReadModes } from './test-support.js';
 
 const nativeArrayRefusal = expect.objectContaining({
 	constructor: InvalidOperationError,
@@ -5146,7 +5143,7 @@ test.each([false, true])(
 	},
 );
 
-test.skipIf(!supportsConnectionReadModes).each([false, true])(
+test.each(borrowedIntegerReadModes)(
 	'preserves a borrowed BigInt connection’s read-only setting from query_only = %s',
 	async (queryOnly) => {
 		const database = new DatabaseSync(':memory:', {
@@ -5222,7 +5219,7 @@ test.skipIf(!supportsConnectionReadModes).each([false, true])(
 	},
 );
 
-test.skipIf(!supportsConnectionReadModes).each([false, true])(
+test.each(borrowedIntegerReadModes)(
 	'refuses to borrow returnArrays with readBigInts = %s',
 	(readBigInts) => {
 		const database = new DatabaseSync(':memory:', {

@@ -1,9 +1,16 @@
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createOrm, eq, schema } from '@dbsp/core';
 import { expect, expectTypeOf, test } from 'vitest';
 import {
@@ -95,7 +102,7 @@ test('compiles the same read, named CTE, compound and write without a database',
 		model: employees.model,
 	});
 	const refusal =
-		'Use createSqliteAdapter(database) to execute database operations.';
+		'Use createSqliteAdapter with a database path or an open connection.';
 	await expect(read.all()).rejects.toThrow(refusal);
 	await expect(read.explain()).rejects.toThrow(refusal);
 	await expect(cte.all()).rejects.toThrow(refusal);
@@ -106,6 +113,9 @@ test('compiles the same read, named CTE, compound and write without a database',
 	).rejects.toThrow(refusal);
 	await expect(raw.all()).rejects.toThrow(refusal);
 	await expect(raw.execute()).rejects.toThrow(refusal);
+	await expect(
+		orm.insert('employees').values({ id: 3, name: 'Ba' }).execute(),
+	).rejects.toThrow(refusal);
 	await expect(
 		orm.transaction(() => {
 			throw new Error('transaction callback ran');
@@ -157,6 +167,11 @@ test('the exported compile-only factory does not construct DatabaseSync', () => 
 		orm.update('employees').set({ name: 'Bea' }).where(eq('id', 1)).dump();
 		orm.delete('employees').where(eq('id', 1)).dump();
 		orm.upsert('employees').values({ id: 1, name: 'Bo' }).onConflict(['id']).doNothing().dump();
+		const unavailable = /created without a connection/;
+		await assert.rejects(() => read.all(), unavailable);
+		await assert.rejects(() => orm.sql('SELECT 1').all(), unavailable);
+		await assert.rejects(() => read.explain(), unavailable);
+		await assert.rejects(() => orm.transaction(() => { throw new Error('transaction callback ran'); }), unavailable);
 		assert.deepEqual([databaseAttempts, workerAttempts], [1, 1]);
 	`,
 		],
@@ -164,6 +179,16 @@ test('the exported compile-only factory does not construct DatabaseSync', () => 
 	);
 	expect(child.status, child.stderr).toBe(0);
 });
+
+const packagePath = fileURLToPath(new URL('../', import.meta.url));
+
+function nodeOutput(args: string[]): string {
+	return execFileSync(process.execPath, args, {
+		cwd: packagePath,
+		encoding: 'utf8',
+		timeout: 10_000,
+	}).trim();
+}
 
 test('opens a fresh in-memory database for each call without a path', () => {
 	const first = openSqliteDatabase();
@@ -230,6 +255,323 @@ test('reports an unavailable file path', () => {
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
+});
+
+test('reports the native opening failure before pending SQLite writes can run', async (test) => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-'));
+	test.onTestFinished(() =>
+		rmSync(directory, { recursive: true, force: true }),
+	);
+	const { createSqliteAdapter: openOwned } = await import(
+		'@dbsp/adapter-sqlite'
+	);
+	const adapter = openOwned(join(directory, 'missing', 'employees.sqlite'));
+	const orm = createOrm({ schema: employees, adapter });
+	const [write, read, closing] = await Promise.allSettled([
+		orm.insert('employees').values({ id: 1, name: 'Ada' }).execute(),
+		orm.sql('SELECT 1').all(),
+		adapter.close(),
+	] as const);
+	if (write.status !== 'rejected')
+		throw new Error('Expected native opening refusal.');
+	expect(write.reason).toMatchObject({
+		message: 'SQLite worker failed: unable to open database file',
+		cause: { code: 'ERR_SQLITE_ERROR', errcode: 14 },
+	});
+	if (read.status !== 'rejected' || closing.status !== 'rejected')
+		throw new Error('Expected the queued read and close to fail.');
+	expect(read.reason).toBe(write.reason);
+	expect(closing.reason).toBe(write.reason);
+	await expect(orm.sql('SELECT 1').all()).rejects.toBe(write.reason);
+});
+
+test('loads the built worker from ESM and an idle adapter lets the process exit', () => {
+	const output = nodeOutput([
+		'--input-type=module',
+		'--eval',
+		`
+		import { createSqliteAdapter, introspect } from '@dbsp/adapter-sqlite';
+		const adapter = createSqliteAdapter(':memory:');
+		const catalogue = await introspect(adapter);
+		console.log(typeof catalogue.getTable, catalogue.tables.size);
+	`,
+	]);
+	expect(output).toBe('function 0');
+});
+
+test('loads the built worker with require and closes it from CommonJS', () => {
+	const output = nodeOutput([
+		'--eval',
+		`
+		const { createSqliteAdapter, introspect } = require('@dbsp/adapter-sqlite');
+		(async () => {
+			const adapter = createSqliteAdapter(':memory:');
+			console.log((await introspect(adapter)).tables.size);
+			await adapter.close();
+			console.log('closed');
+		})().catch(error => { console.error(error); process.exitCode = 1; });
+	`,
+	]);
+	expect(output).toBe('0\nclosed');
+});
+
+test('opens a temporary database and keeps the configured file journal', async (test) => {
+	const { createSqliteAdapter: openOwned } = await import(
+		'@dbsp/adapter-sqlite'
+	);
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-journal-'));
+	test.onTestFinished(() =>
+		rmSync(directory, { recursive: true, force: true }),
+	);
+	const path = join(directory, 'owned.sqlite');
+	const database = openSqliteDatabase(path);
+	try {
+		expect(database.prepare('PRAGMA journal_mode=wal').all()).toEqual([
+			{ journal_mode: 'wal' },
+		]);
+	} finally {
+		database.close();
+	}
+	const temporary = openOwned('');
+	const file = openOwned(path);
+	try {
+		const tempOrm = createOrm({ schema: employees, adapter: temporary });
+		const fileOrm = createOrm({ schema: employees, adapter: file });
+		expect(await tempOrm.sql('PRAGMA database_list').all()).toEqual([
+			{ seq: 0n, name: 'main', file: '' },
+		]);
+		expect(await tempOrm.sql('PRAGMA journal_mode').all()).toEqual([
+			{ journal_mode: 'delete' },
+		]);
+		expect(await fileOrm.sql('PRAGMA journal_mode').all()).toEqual([
+			{ journal_mode: 'wal' },
+		]);
+	} finally {
+		await Promise.all([temporary.close(), file.close()]);
+	}
+});
+
+test('keeps a built worker referenced between messages in migration and transaction callbacks', () => {
+	const output = nodeOutput([
+		'--input-type=module',
+		'--eval',
+		`
+		import assert from 'node:assert/strict';
+		import { createOrm, schema } from '@dbsp/core';
+		import { createSqliteAdapter, introspect, migrateSqlite } from '@dbsp/adapter-sqlite';
+		const adapter = createSqliteAdapter(':memory:');
+		const definition = schema({ employees: { id: { type: 'integer', primaryKey: true } } });
+		const later = () => new Promise(resolve => setTimeout(resolve, 25).unref());
+		try {
+			await migrateSqlite(adapter, { schema: definition, steps: [{
+				kind: 'once', phase: 'after-generated-ddl', id: 'seed', digest: 'first',
+				apply: async tx => {
+					await later();
+					await tx.insert('employees').values({ id: 1 }).execute();
+				},
+			}] });
+			const orm = createOrm({ schema: definition, adapter });
+			await orm.transaction(async tx => {
+				await later();
+				await tx.insert('employees').values({ id: 2 }).execute();
+			});
+			assert.equal((await introspect(adapter)).getTable('employees').name, 'employees');
+			assert.deepEqual(await orm.select('employees').orderBy('id').all(), [{ id: 1 }, { id: 2 }]);
+		} finally {
+			await adapter.close();
+		}
+		console.log('closed after both callbacks');
+		`,
+	]);
+	expect(output).toBe('closed after both callbacks');
+});
+
+test('explains how to bundle the adapter when the adjacent worker file is absent', () => {
+	const directory = mkdtempSync(
+		join(packagePath, 'node_modules', '.dbsp-sidecar-'),
+	);
+	try {
+		const dist = join(packagePath, 'dist');
+		for (const file of readdirSync(dist)) {
+			if (file.endsWith('.js') && file !== 'worker-entry.js')
+				copyFileSync(join(dist, file), join(directory, file));
+		}
+		copyFileSync(
+			join(packagePath, 'package.json'),
+			join(directory, 'package.json'),
+		);
+		const output = nodeOutput([
+			'--input-type=module',
+			'--eval',
+			`
+			const { createSqliteAdapter } = await import(process.argv[1]);
+			const adapter = createSqliteAdapter(':memory:');
+			try { await adapter.executeRaw('BEGIN'); }
+			catch (error) { console.log(error.message); }
+		`,
+			pathToFileURL(join(directory, 'index.js')).href,
+		]);
+		expect(output).toContain(
+			'keep @dbsp/adapter-sqlite external in your bundler',
+		);
+		expect(output).not.toContain('unknown');
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test('captures a relative database path before the worker opens it', () => {
+	const first = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-path-'));
+	const second = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-path-'));
+	try {
+		for (const [directory, table] of [
+			[first, 'expected'],
+			[second, 'unexpected'],
+		] as const) {
+			const database = openSqliteDatabase(join(directory, 'owned.sqlite'));
+			try {
+				database.exec(`CREATE TABLE ${table} (id INTEGER)`);
+			} finally {
+				database.close();
+			}
+		}
+		const output = nodeOutput([
+			'--eval',
+			`
+			const threads = require('node:worker_threads');
+			threads.Worker = class extends threads.Worker {
+				constructor(...args) {
+					process.chdir(process.argv[2]);
+					super(...args);
+				}
+			};
+			require('node:module').syncBuiltinESMExports();
+			const { createSqliteAdapter, introspect } = require('@dbsp/adapter-sqlite');
+			(async () => {
+				process.chdir(process.argv[1]);
+				const adapter = createSqliteAdapter('owned.sqlite');
+				try { console.log([...((await introspect(adapter)).tables.keys())].join(',')); }
+				finally { await adapter.close(); }
+			})().catch(error => { console.error(error); process.exitCode = 1; });
+		`,
+			first,
+			second,
+		]);
+		expect(output).toBe('expected');
+	} finally {
+		rmSync(first, { recursive: true, force: true });
+		rmSync(second, { recursive: true, force: true });
+	}
+});
+
+test('directs SQLite URI options to the caller-opened connection', async () => {
+	const { createSqliteAdapter } = await import('@dbsp/adapter-sqlite');
+	const uri = 'file::memory:?cache=shared';
+	expect(() => createSqliteAdapter(uri)).toThrow(
+		'pass an open SQLite connection for a file: URI',
+	);
+	const database = openSqliteDatabase(uri);
+	try {
+		expect(database.location()).toBeNull();
+		expect(createSqliteAdapter(database).executionAvailable?.()).toBe(true);
+	} finally {
+		database.close();
+	}
+});
+
+test.skipIf(process.platform === 'win32')(
+	'lets SQLite resolve a parent segment after a symlink',
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-symlink-'));
+		const first = join(directory, 'first');
+		const second = join(directory, 'second');
+		mkdirSync(first);
+		mkdirSync(join(second, 'child'), { recursive: true });
+		symlinkSync(join(second, 'child'), join(first, 'link'));
+		try {
+			for (const [location, table] of [
+				[first, 'lexical'],
+				[second, 'native'],
+			] as const) {
+				const database = openSqliteDatabase(join(location, 'owned.sqlite'));
+				try {
+					database.exec(`CREATE TABLE ${table} (id INTEGER)`);
+				} finally {
+					database.close();
+				}
+			}
+			const { createSqliteAdapter, introspect } = await import(
+				'@dbsp/adapter-sqlite'
+			);
+			const adapter = createSqliteAdapter(`${first}/link/../owned.sqlite`);
+			try {
+				expect([...(await introspect(adapter)).tables.keys()]).toStrictEqual([
+					'native',
+				]);
+			} finally {
+				await adapter.close();
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+test('reports synchronous worker construction failure through its operations', () => {
+	const output = nodeOutput([
+		'--eval',
+		`
+		const assert = require('node:assert/strict');
+		const threads = require('node:worker_threads');
+		threads.Worker = class extends threads.Worker {
+			constructor() { throw new Error('injected construction failure'); }
+		};
+		require('node:module').syncBuiltinESMExports();
+		const { createSqliteAdapter, introspect } = require('@dbsp/adapter-sqlite');
+		(async () => {
+			const adapter = createSqliteAdapter(':memory:');
+			const error = await introspect(adapter).catch(error => error);
+			assert.match(error.message, /injected construction failure/);
+			assert.equal(await adapter.close().catch(error => error), error);
+			console.log('closed');
+		})().catch(error => { console.error(error); process.exitCode = 1; });
+	`,
+	]);
+	expect(output).toBe('closed');
+});
+
+test('close awaits worker exit after a startup refusal', () => {
+	const output = nodeOutput([
+		'--eval',
+		`
+		const assert = require('node:assert/strict');
+		const threads = require('node:worker_threads');
+		const state = new SharedArrayBuffer(4);
+		threads.Worker = class extends threads.Worker {
+			constructor() {
+				super(
+					"const { parentPort, workerData } = require('node:worker_threads');" +
+					"parentPort.postMessage({kind:'startup-error',error:{name:'Error',message:'injected startup refusal'}});" +
+					"setTimeout(() => {Atomics.store(new Int32Array(workerData),0,1);parentPort.close();},100);",
+					{ eval: true, workerData: state },
+				);
+			}
+		};
+		require('node:module').syncBuiltinESMExports();
+		const { createSqliteAdapter, introspect } = require('@dbsp/adapter-sqlite');
+		(async () => {
+			const adapter = createSqliteAdapter(':memory:');
+			const operation = introspect(adapter).catch(error => error);
+			const closed = adapter.close().catch(error => error);
+			const error = await operation;
+			assert.match(error.message, /injected startup refusal/);
+			assert.equal(await closed, error);
+			assert.equal(Atomics.load(new Int32Array(state), 0), 1);
+			console.log('exited');
+		})().catch(error => { console.error(error); process.exitCode = 1; });
+	`,
+	]);
+	expect(output).toBe('exited');
 });
 
 test.each(['memory', 'file'])(

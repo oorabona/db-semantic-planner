@@ -1,4 +1,5 @@
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { openNativeDatabase } from './native-open.js';
 
 export {
 	compareSchemata,
@@ -6,12 +7,12 @@ export {
 	type SqliteSchemaRefusal,
 } from './schema/compare.js';
 export { generateDDL } from './schema/ddl.js';
-export {
-	introspect,
-	type SqliteIntrospectedModel,
-	type SqliteSchemaWarning,
-	type SqliteTableFacts,
+export type {
+	SqliteIntrospectedModel,
+	SqliteSchemaWarning,
+	SqliteTableFacts,
 } from './schema/introspect.js';
+export { introspect } from './schema/introspect-adapter.js';
 export { migrateSqlite } from './schema/migration.js';
 export {
 	type SqliteMigrateApplicationStep,
@@ -28,13 +29,11 @@ export type { SqliteSchemaOptions } from './schema/sql.js';
 
 /** Open a database that the caller owns and closes. */
 export function openSqliteDatabase(path = ':memory:'): DatabaseSync {
-	return new DatabaseSync(path, {
-		enableForeignKeyConstraints: true,
-		enableDoubleQuotedStringLiterals: false,
-	});
+	return openNativeDatabase(path);
 }
 
 export {
 	createSqliteAdapter,
 	createSqliteCompileOnlyAdapter,
+	type OwnedSqliteAdapter,
 } from './adapter.js';

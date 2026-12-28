@@ -1,31 +1,32 @@
 import { createHash } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import {
 	createOrm,
-	ModelIRImpl,
 	type OrmOf,
 	type Schema,
 	type SchemaDefinition,
 } from '@dbsp/core';
-import {
-	copyDefaultFilters,
-	readForeignKeyName,
-	recordForeignKeyName,
-} from '@dbsp/core/internal';
+import { copyDefaultFilters } from '@dbsp/core/internal';
 import type { ModelIR } from '@dbsp/types';
-import { createScopedSqliteAdapter } from '../adapter.js';
-import { borrowSqliteConnection, type SqliteScope } from '../connection.js';
+import {
+	createScopedSqliteAdapter,
+	type OwnedSqliteAdapter,
+	ownedSqliteConnection,
+} from '../adapter.js';
+import {
+	borrowSqliteConnection,
+	SqliteMigrationCommitted,
+	type SqliteScope,
+} from '../connection.js';
+import type { SqlitePort } from '../driver.js';
 import { schemaStatements } from './ddl.js';
 import {
-	executeNativeStep,
 	type NativePlan,
-	planNativeMigration,
 	publicDdlStep,
 	RECEIPT_TABLE,
 } from './migration-plan.js';
 import {
 	applyApplicationSteps,
-	migrationReceipts,
 	planApplicationSteps,
 } from './migration-steps.js';
 import {
@@ -36,7 +37,7 @@ import {
 	SqliteMigrateRefusalError,
 	type SqliteMigrateResult,
 } from './migration-types.js';
-import { guardApplicationWrites } from './rebuild-foreign-keys.js';
+import { captureModelData, restoreModelData } from './model-transfer.js';
 import { quoteIdentifier, sqliteName } from './sql.js';
 
 const OPTION_KEYS = new Set([
@@ -184,29 +185,9 @@ function admitSteps<T extends SchemaDefinition>(
 	});
 }
 
-function captureModel(model: ModelIR): ModelIR {
-	const tables = new Map(
-		Array.from(model.tables, ([name, { foreignKeys, ...table }]) => {
-			const copy = foreignKeys.map((key) =>
-				recordForeignKeyName(structuredClone(key), readForeignKeyName(key)),
-			);
-			return [name, { ...structuredClone(table), foreignKeys: copy }];
-		}),
-	);
-	return new ModelIRImpl(
-		tables,
-		structuredClone(new Map(model.relations)),
-		model.enums && structuredClone(new Map(model.enums)),
-		structuredClone(model.extensions),
-		model.sequences && structuredClone(new Map(model.sequences)),
-		model.externalTables,
-		structuredClone(model.boundTo),
-	);
-}
-
 function planDigest<T extends SchemaDefinition>(
 	ddl: ReturnType<typeof schemaStatements>,
-	plan: NativePlan,
+	plan: Pick<NativePlan, 'ordinary' | 'removals'>,
 	steps: readonly SqliteMigrateApplicationStep<T>[],
 ): string {
 	const target = [...ddl.tables.values(), ...ddl.indexes.values()].sort();
@@ -222,77 +203,52 @@ function planDigest<T extends SchemaDefinition>(
 		.digest('hex');
 }
 
-function assertSafeWrite(database: DatabaseSync, rebuilding: boolean): void {
-	const foreignKeys = database
-		.prepare('PRAGMA foreign_keys')
-		.get()?.foreign_keys;
-	const ignoreChecks = database
-		.prepare('PRAGMA ignore_check_constraints')
-		.get()?.ignore_check_constraints;
-	const journal = database
-		.prepare('PRAGMA main.journal_mode')
-		.get()?.journal_mode;
-	if (
-		(foreignKeys !== (rebuilding ? 0 : 1) &&
-			foreignKeys !== (rebuilding ? 0n : 1n)) ||
-		(ignoreChecks !== 0 && ignoreChecks !== 0n) ||
-		typeof journal !== 'string' ||
-		journal.toLowerCase() === 'off'
-	)
-		throw new SqliteMigrateRefusalError(
-			'unsafe-connection',
-			'Run SQLite migrations with foreign keys, CHECK constraints and journaling enabled.',
-		);
+async function guardApplicationWrites(
+	port: SqlitePort,
+	writable: ReadonlySet<string>,
+	apply: () => Promise<void>,
+): Promise<void> {
+	const guard = await port.call('installMigrationGuard', writable);
+	if (!guard) return apply();
+	let failure: { error: unknown } | undefined;
+	try {
+		await apply();
+	} catch (error) {
+		failure = { error };
+	}
+	if (port.failure) throw port.failure;
+	try {
+		await port.call('removeMigrationGuard', guard);
+	} catch (cleanup) {
+		if (failure)
+			throw new AggregateError(
+				[failure.error, cleanup],
+				'SQLite foreign-key guard cleanup failed.',
+			);
+		throw cleanup;
+	}
+	if (failure) throw failure.error;
 }
 
-function verifyForeignKeys(database: DatabaseSync, rebuilding: boolean): void {
-	const statement = database.prepare('PRAGMA main.foreign_key_check');
-	const names = statement
-		.columns()
-		.map(({ name }) => name)
-		.join(',');
-	if (names !== 'table,rowid,parent,fkid')
-		throw new SqliteMigrateRefusalError(
-			'migration-failed',
-			'Could not verify SQLite foreign keys before commit.',
-		);
-	statement.setReadBigInts(true);
-	const violation = statement.get();
-	if (typeof violation?.table === 'string') {
-		const key =
-			rebuilding &&
-			typeof violation.parent === 'string' &&
-			typeof violation.fkid === 'bigint'
-				? `foreign key ${violation.fkid} referencing ${quoteIdentifier(violation.parent)}`
-				: undefined;
-		const remedy = rebuilding
-			? ' Write the child effects explicitly before commit.'
-			: ' Correct the referenced rows and retry.';
-		throw new SqliteMigrateRefusalError(
-			'migration-failed',
-			`Foreign-key check failed on SQLite table ${quoteIdentifier(violation.table)}${key ? ` (${key})` : ''}.${remedy}`,
-			{ table: violation.table, ...(key && { object: key }) },
-		);
-	}
-}
+type MigrationDatabase = DatabaseSync | OwnedSqliteAdapter;
 
 export function migrateSqlite<T extends SchemaDefinition>(
-	database: DatabaseSync,
+	database: MigrationDatabase,
 	program: SqliteMigrateProgram<T>,
 	options: SqliteMigrateOptions & { readonly mode: 'check' },
 ): Promise<SqliteMigrateCheckResult>;
 export function migrateSqlite<T extends SchemaDefinition>(
-	database: DatabaseSync,
+	database: MigrationDatabase,
 	program: SqliteMigrateProgram<T>,
 	options?: SqliteMigrateOptions & { readonly mode?: 'apply' },
 ): Promise<SqliteMigrateResult>;
 export function migrateSqlite<T extends SchemaDefinition>(
-	database: DatabaseSync,
+	database: MigrationDatabase,
 	program: SqliteMigrateProgram<T>,
 	options?: SqliteMigrateOptions,
 ): Promise<SqliteMigrateCheckResult | SqliteMigrateResult>;
 export async function migrateSqlite<T extends SchemaDefinition>(
-	database: DatabaseSync,
+	database: MigrationDatabase,
 	program: SqliteMigrateProgram<T>,
 	options: SqliteMigrateOptions = {},
 ): Promise<SqliteMigrateCheckResult | SqliteMigrateResult> {
@@ -301,7 +257,8 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 	const steps = admitSteps(program.steps);
 	if (!program.schema?.model || 'sqlite' in program.schema.model)
 		invalid('SQLite migration program requires a schema() definition.');
-	const model = captureModel(program.schema.model);
+	const modelData = captureModelData(program.schema.model);
+	const model: ModelIR = restoreModelData(modelData);
 	if (
 		[...model.tables.values()].some(
 			({ name }) => sqliteName(name) === RECEIPT_TABLE,
@@ -328,6 +285,8 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 		);
 	const before = steps.filter(({ phase }) => phase === 'before-generated-ddl');
 	const after = steps.filter(({ phase }) => phase === 'after-generated-ddl');
+	const declarations = steps.map(({ id, digest }) => ({ id, digest }));
+	const writableTables = new Set(Array.from(model.tables.keys(), sqliteName));
 	const check = admitted.mode === 'check';
 	const {
 		tables: _liveTableReferences,
@@ -342,8 +301,14 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 			defaultFilters: copyDefaultFilters(defaultFilters),
 		}),
 	} as Schema<T>;
+	let activePort: SqlitePort | undefined;
 	try {
-		const connection = borrowSqliteConnection(database);
+		const connection =
+			database instanceof DatabaseSync
+				? borrowSqliteConnection(database)
+				: ownedSqliteConnection(database);
+		const { port } = connection;
+		activePort = port;
 		const switchMode = Symbol();
 		const run = async (
 			scope: SqliteScope,
@@ -356,131 +321,137 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 				adapter: createScopedSqliteAdapter(connection, scope),
 				unsupportedFeatures: 'ignore',
 			}) as OrmOf<T>;
-			const execute = <Result>(statement: () => Result) =>
+			const execute = <Result>(statement: () => Promise<Result>) =>
 				connection.execute(scope, statement);
 			const readPlan = () =>
-				execute(() => planNativeMigration(database, model, ddl, admitted));
-			const plan = await readPlan();
-			if (!check && plan.needsRebuild !== rebuilding) return switchMode;
-			const { unmanagedTables, ordinary, removals } = plan;
-			const receipts = await execute(() => migrationReceipts(database, steps));
-			if (check) {
-				const early = await planApplicationSteps(
-					database,
+				execute(() =>
+					port.call('migrationPlan', modelData, ddl, admitted, rebuilding),
+				);
+			try {
+				const plan = await readPlan();
+				if (!check && plan.needsRebuild !== rebuilding) return switchMode;
+				const { unmanagedTables, ordinary, removals } = plan;
+				const receipts = new Set(
+					await execute(() =>
+						port.call('startMigrationReceipts', declarations),
+					),
+				);
+				if (check) {
+					const early = await planApplicationSteps(
+						port,
+						tx,
+						receipts,
+						before,
+						false,
+					);
+					const late = await planApplicationSteps(
+						port,
+						tx,
+						receipts,
+						after,
+						early.length > 0 || ordinary.length > 0,
+					);
+					const pending = [
+						...early,
+						...ordinary.map(publicDdlStep),
+						...late,
+						...removals.map(publicDdlStep),
+					];
+					return pending.length === 0
+						? { kind: 'no-drift', unmanagedTables }
+						: {
+								kind: 'would-apply',
+								unmanagedTables,
+								steps: pending,
+								planDigest: planDigest(ddl, plan, [...before, ...after]),
+							};
+				}
+				if (
+					removals.length &&
+					admitted.acceptedPlanDigest !==
+						planDigest(ddl, plan, [...before, ...after])
+				)
+					throw new SqliteMigrateRefusalError(
+						'destructive-plan-not-accepted',
+						'This SQLite migration removes data. Run in check mode and pass its current planDigest as acceptedPlanDigest.',
+					);
+				let writeAdmitted = false;
+				const beforeWrite = async () => {
+					if (writeAdmitted) return;
+					await execute(() => port.call('checkMigrationWrite', rebuilding));
+					writeAdmitted = true;
+				};
+				const writeReceipt = async ({
+					id,
+					digest,
+				}: SqliteMigrateApplicationStep<T>) => {
+					await execute(() =>
+						port.call('writeMigrationReceipt', { id, digest }),
+					);
+					receipts.add(id);
+				};
+				const writeOptions = {
+					beforeWrite,
+					writeReceipt,
+					...(rebuilding && {
+						guardWrites: (apply: () => Promise<void>) =>
+							guardApplicationWrites(port, writableTables, apply),
+					}),
+				};
+				const applied = await applyApplicationSteps(
+					port,
 					tx,
 					receipts,
 					before,
-					false,
-				);
-				const late = await planApplicationSteps(
-					database,
-					tx,
-					receipts,
-					after,
-					early.length > 0 || ordinary.length > 0,
-				);
-				const pending = [
-					...early,
-					...ordinary.map(publicDdlStep),
-					...late,
-					...removals.map(publicDdlStep),
-				];
-				return pending.length === 0
-					? { kind: 'no-drift', unmanagedTables }
-					: {
-							kind: 'would-apply',
-							unmanagedTables,
-							steps: pending,
-							planDigest: planDigest(ddl, plan, [...before, ...after]),
-						};
-			}
-			if (
-				removals.length &&
-				admitted.acceptedPlanDigest !==
-					planDigest(ddl, plan, [...before, ...after])
-			)
-				throw new SqliteMigrateRefusalError(
-					'destructive-plan-not-accepted',
-					'This SQLite migration removes data. Run in check mode and pass its current planDigest as acceptedPlanDigest.',
-				);
-			let writeAdmitted = false;
-			const beforeWrite = async () => {
-				if (writeAdmitted) return;
-				await execute(() => assertSafeWrite(database, rebuilding));
-				writeAdmitted = true;
-			};
-			const writeReceipt = (step: SqliteMigrateApplicationStep<T>) =>
-				execute(() => receipts.write(step));
-			const writeOptions = {
-				beforeWrite,
-				writeReceipt,
-				...(rebuilding && {
-					guardWrites: (apply: () => Promise<void>) =>
-						guardApplicationWrites(
-							database,
-							new Set(
-								[...model.tables.values()].map(({ name }) => sqliteName(name)),
-							),
-							apply,
-						),
-				}),
-			};
-			const applied = await applyApplicationSteps(
-				database,
-				tx,
-				receipts,
-				before,
-				writeOptions,
-			);
-			const apply = async (changes: NativePlan['ordinary']) => {
-				for (const step of changes) {
-					await beforeWrite();
-					await execute(() =>
-						executeNativeStep(database, step, plan.plannedNames),
-					);
-					const names = [
-						step.table,
-						...[step.column ?? step.object].filter(
-							(name) => name !== undefined,
-						),
-					];
-					const address = names
-						.map((name) =>
-							/^[\w]+$/.test(name) ? name : quoteIdentifier(name),
-						)
-						.join('.');
-					applied.push(`${step.kind}:${address}`);
-				}
-			};
-			await apply(ordinary);
-			applied.push(
-				...(await applyApplicationSteps(
-					database,
-					tx,
-					receipts,
-					after,
 					writeOptions,
-				)),
-			);
-			await apply(removals);
-			if (applied.length === 0)
-				return { kind: 'no-drift', unmanagedTables, applied };
-			const remaining = await readPlan();
-			const unverified = remaining.ordinary[0] ?? remaining.removals[0];
-			if (unverified)
-				throw new SqliteMigrateRefusalError(
-					'migration-failed',
-					`Could not verify SQLite ${unverified.kind} on ${quoteIdentifier(unverified.table)} before commit.`,
-					{
-						table: unverified.table,
-						object: unverified.column ?? unverified.object,
-					},
 				);
-			await execute(() => {
-				receipts.verify();
-				verifyForeignKeys(database, rebuilding);
-			});
-			return { kind: 'applied', unmanagedTables, applied };
+				const apply = async (changes: NativePlan['ordinary']) => {
+					for (const step of changes) {
+						await beforeWrite();
+						await execute(() => port.call('applyMigrationStep', step));
+						const names = [
+							step.table,
+							...[step.column ?? step.object].filter(
+								(name) => name !== undefined,
+							),
+						];
+						const address = names
+							.map((name) =>
+								/^[\w]+$/.test(name) ? name : quoteIdentifier(name),
+							)
+							.join('.');
+						applied.push(`${step.kind}:${address}`);
+					}
+				};
+				await apply(ordinary);
+				applied.push(
+					...(await applyApplicationSteps(
+						port,
+						tx,
+						receipts,
+						after,
+						writeOptions,
+					)),
+				);
+				await apply(removals);
+				if (applied.length === 0)
+					return { kind: 'no-drift', unmanagedTables, applied };
+				const remaining = await readPlan();
+				const unverified = remaining.ordinary[0] ?? remaining.removals[0];
+				if (unverified)
+					throw new SqliteMigrateRefusalError(
+						'migration-failed',
+						`Could not verify SQLite ${unverified.kind} on ${quoteIdentifier(unverified.table)} before commit.`,
+						{
+							table: unverified.table,
+							object: unverified.column ?? unverified.object,
+						},
+					);
+				await execute(() => port.call('verifyMigration', rebuilding));
+				return { kind: 'applied', unmanagedTables, applied };
+			} finally {
+				if (!port.failure) await port.call('clearMigration');
+			}
 		};
 		if (check)
 			return await connection.transaction(
@@ -501,6 +472,14 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 			},
 		);
 	} catch (cause) {
+		if (cause instanceof SqliteMigrationCommitted)
+			throw new SqliteMigrateRefusalError(
+				'migration-committed-cleanup-failed',
+				cause.message,
+				undefined,
+				{ cause },
+			);
+		if (activePort?.failure) throw activePort.failure;
 		if (cause instanceof SqliteMigrateRefusalError) throw cause;
 		throw new SqliteMigrateRefusalError(
 			'migration-failed',

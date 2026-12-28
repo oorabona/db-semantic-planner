@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { OrmOf, SchemaDefinition } from '@dbsp/core';
+import type { SqlitePort } from '../driver.js';
 import {
 	migrationObjects,
 	RECEIPT_TABLE,
@@ -18,6 +19,7 @@ const DEFINITION =
 const STORED_SQL = `CREATE TABLE ${quoteIdentifier(RECEIPT_TABLE)} ${DEFINITION}`;
 
 type Step<T extends SchemaDefinition> = SqliteMigrateApplicationStep<T>;
+export type ReceiptDeclaration = Pick<Step<SchemaDefinition>, 'id' | 'digest'>;
 
 function conflict(message: string): never {
 	throw new SqliteMigrateRefusalError('receipt-conflict', message, {
@@ -58,9 +60,9 @@ function readReceipts(database: DatabaseSync): Map<string, string> | undefined {
 	return receipts;
 }
 
-export function migrationReceipts<T extends SchemaDefinition>(
+export function migrationReceipts(
 	database: DatabaseSync,
-	steps: readonly Step<T>[],
+	steps: readonly ReceiptDeclaration[],
 ) {
 	const existing = readReceipts(database);
 	const expected = existing ?? new Map<string, string>();
@@ -75,10 +77,10 @@ export function migrationReceipts<T extends SchemaDefinition>(
 			);
 	}
 	return {
-		has(id: string) {
-			return expected.has(id);
+		ids() {
+			return [...expected.keys()];
 		},
-		write({ id, digest }: Step<T>) {
+		write({ id, digest }: ReceiptDeclaration) {
 			if (!created) {
 				database.exec(`CREATE TABLE ${TABLE} ${DEFINITION}`);
 				created = true;
@@ -122,18 +124,16 @@ function failed(id: string, cause: unknown): SqliteMigrateRefusalError {
 }
 
 async function inspectStep<T extends SchemaDefinition>(
-	database: DatabaseSync,
+	port: SqlitePort,
 	tx: OrmOf<T>,
 	step: Extract<Step<T>, { kind: 'assert' }>,
 ): Promise<'healthy' | 'unhealthy'> {
-	const previous = database.prepare('PRAGMA query_only').get()?.query_only;
+	const previous = await port.call('getFlag', 'query_only');
 	const errors: unknown[] = [];
 	let health: unknown;
 	try {
-		if (previous !== 1 && previous !== 1n)
-			database.exec('PRAGMA query_only = ON');
-		const readOnly = database.prepare('PRAGMA query_only').get()?.query_only;
-		if (readOnly !== 1 && readOnly !== 1n)
+		if (previous !== 1) await port.call('exec', 'PRAGMA query_only = ON');
+		if ((await port.call('getFlag', 'query_only')) !== 1)
 			throw new Error('Could not establish SQLite read-only inspection.');
 		health = await tx.transaction(async (scoped) =>
 			step.inspect(scoped as OrmOf<T>),
@@ -143,11 +143,10 @@ async function inspectStep<T extends SchemaDefinition>(
 	} catch (error) {
 		errors.push(error);
 	}
-	if (previous === 0 || previous === 0n) {
+	if (previous === 0 && !port.failure) {
 		try {
-			database.exec('PRAGMA query_only = OFF');
-			const restored = database.prepare('PRAGMA query_only').get()?.query_only;
-			if (restored !== 0 && restored !== 0n)
+			await port.call('exec', 'PRAGMA query_only = OFF');
+			if ((await port.call('getFlag', 'query_only')) !== 0)
 				throw new Error(
 					'Could not restore SQLite query_only after inspection.',
 				);
@@ -166,9 +165,9 @@ async function inspectStep<T extends SchemaDefinition>(
 }
 
 export async function planApplicationSteps<T extends SchemaDefinition>(
-	database: DatabaseSync,
+	port: SqlitePort,
 	tx: OrmOf<T>,
-	receipts: ReturnType<typeof migrationReceipts<T>>,
+	receipts: ReadonlySet<string>,
 	steps: readonly Step<T>[],
 	precedingWork: boolean,
 ): Promise<SqliteMigratePlannedStep[]> {
@@ -180,7 +179,7 @@ export async function planApplicationSteps<T extends SchemaDefinition>(
 				plan.push({ kind: 'application-step', step: 'once', id });
 		} else {
 			const inspected = !precedingWork && plan.length === 0;
-			if (!inspected || (await inspectStep(database, tx, step)) === 'unhealthy')
+			if (!inspected || (await inspectStep(port, tx, step)) === 'unhealthy')
 				plan.push({ kind: 'application-step', step: 'assert', id, inspected });
 		}
 	}
@@ -188,9 +187,9 @@ export async function planApplicationSteps<T extends SchemaDefinition>(
 }
 
 export async function applyApplicationSteps<T extends SchemaDefinition>(
-	database: DatabaseSync,
+	port: SqlitePort,
 	tx: OrmOf<T>,
-	receipts: ReturnType<typeof migrationReceipts<T>>,
+	receipts: ReadonlySet<string>,
 	steps: readonly Step<T>[],
 	writes: {
 		beforeWrite: () => Promise<void>;
@@ -203,7 +202,7 @@ export async function applyApplicationSteps<T extends SchemaDefinition>(
 		if (
 			step.kind === 'once'
 				? receipts.has(step.id)
-				: (await inspectStep(database, tx, step)) === 'healthy'
+				: (await inspectStep(port, tx, step)) === 'healthy'
 		)
 			continue;
 		await writes.beforeWrite();
@@ -217,7 +216,7 @@ export async function applyApplicationSteps<T extends SchemaDefinition>(
 		}
 		if (
 			step.kind === 'assert' &&
-			(await inspectStep(database, tx, step)) !== 'healthy'
+			(await inspectStep(port, tx, step)) !== 'healthy'
 		)
 			throw failed(
 				step.id,

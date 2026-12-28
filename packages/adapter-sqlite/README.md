@@ -1,7 +1,49 @@
 # SQLite adapter
 
-This private workspace package requires Node.js 24 or newer. The caller owns the
-database returned by `openSqliteDatabase()` and closes it.
+This private workspace package requires Node.js 24.22.3 or newer.
+
+## Open a database
+
+Pass a database path to `createSqliteAdapter` to give the adapter its own
+SQLite connection on a worker thread. Use `':memory:'` for an in-memory
+database. The adapter opens the database and runs its SQLite statements on
+the worker. Call `close()` to drain accepted work and release the connection.
+Pass an already-open connection to use SQLite's `file:` URI options.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, introspect, migrateSqlite } from '@dbsp/adapter-sqlite';
+
+const definition = schema({
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    name: 'text',
+  },
+});
+const adapter = createSqliteAdapter(':memory:');
+try {
+  await migrateSqlite(adapter, { schema: definition });
+  const orm = createOrm({ schema: definition, adapter });
+  await orm.insert('employees').values({ id: 1, name: 'Ada' }).execute();
+  console.log(await orm.select('employees').all());
+  console.log((await introspect(adapter)).getTable('employees').name);
+} finally {
+  await adapter.close();
+}
+```
+
+Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
+file stays alongside the package. Node applications can use ESM `import`
+or CommonJS `require`.
+
+A worker failure ends the adapter. The error indicates when a commit or a
+raw SQL statement may have run before the worker lost its acknowledgement.
+`close()` refuses new root work, and the availability checks still describe the
+adapter as configured for execution.
+
+In a driver probe on Node 24 and 26, 10,000 individually awaited inserts in
+one transaction took about 0.08 ms per write on the worker and 0.01 ms direct.
+A single multi-row insert shares its worker round trip across all rows.
 
 ## Create and inspect a schema
 
@@ -150,13 +192,20 @@ try {
 
 ## Migrate a database
 
-Use `migrateSqlite` with the definition you pass to `createOrm`. Check reads
+Use `migrateSqlite` with the definition you pass to `createOrm`. Pass the
+adapter when it owns the connection, or pass your native database when you
+borrow one. Check reads
 the live schema and returns `no-drift` or `would-apply` with the ordered plan.
 Apply, the default, rereads after acquiring the SQLite writer. It commits
 the schema changes and application steps together. Set `lockTimeoutMs`
 to control the writer wait, which defaults to 5,000 milliseconds.
-`no-drift` means the schema and steps have no pending work. Use
+The owned worker uses SQLite's native lock wait. A borrowed connection uses
+cooperative retries on the caller's event loop. `no-drift` means the schema
+and steps have no pending work. Use
 `PRAGMA foreign_key_check` to inspect existing rows for foreign key violations.
+`migration-committed-cleanup-failed` means the changes committed and the
+connection settings could not be restored. Open a new connection before
+running more work.
 
 ```js
 import { schema } from '@dbsp/core';
@@ -289,8 +338,11 @@ custom types and single-precision floats, with the column and type in the error.
 
 ## Borrow a connection
 
-Build the package, then run this example from within the workspace. Node 24.4
-or later supports the connection-level `readBigInts` option used here.
+Pass an already-open `DatabaseSync` to run SQLite in the caller's thread.
+Use this mode for a small local tool, tests, or custom functions on the
+connection. The caller opens and closes this handle.
+
+Build the package, then run this example from within the workspace.
 
 ```ts
 import { DatabaseSync } from 'node:sqlite';
@@ -772,9 +824,10 @@ discards its returned rows.
 Use `transaction()` for ORM transactions and savepoints. A raw statement that
 ends a managed transaction invalidates its scope and rejects queued work. The
 statement may already have committed changes. SQLite can discover raw changes
-to savepoints at a later scope boundary. A raw `BEGIN` outside a managed scope
-starts a caller-owned transaction. Finish it on the borrowed `DatabaseSync`
-before calling the ORM again. Connection settings changed through raw SQL are
+to savepoints at a later scope boundary. SQLite rolls back a transaction opened
+by a root raw statement, and the ORM reports the error. Finish any transaction
+you opened directly on a borrowed `DatabaseSync` before calling the ORM again.
+Connection settings changed through raw SQL are
 the caller's responsibility, including `PRAGMA foreign_keys=OFF` outside a
 transaction, which lets writes proceed without foreign-key checks.
 `PRAGMA query_only=OFF` lifts the `query_only` restriction. Writes still require
@@ -787,8 +840,8 @@ Call `.explain()` on a SELECT or `UNION ALL` to get the `detail` lines from
 SQLite's `EXPLAIN QUERY PLAN`. `{ format: 'json' }` gives the native plan records
 with numeric IDs. Field values and plan details can vary with SQLite releases.
 SQLite refuses `{ analyze: true }`. `createSqliteCompileOnlyAdapter()` gives
-the same SQLite `.dump()` results offline. To execute, use
-`createSqliteAdapter(database)` with an open connection.
+the same SQLite `.dump()` results offline. To execute, pass a database path or
+an open connection to `createSqliteAdapter`.
 
 ```js
 import { createOrm, eq, schema } from '@dbsp/core';
@@ -935,9 +988,9 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `transaction()` / savepoints | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and rollback to savepoint | Read-write `BEGIN IMMEDIATE`, native commit/rollback and savepoints | Available |
 | `transaction(callback, { readOnly: true })` | PostgreSQL read-only transaction | Enables `PRAGMA query_only` at entry and restores its previous value when the transaction ends. Native SQL can change the flag during the transaction | Available for top-level transactions |
 | `transaction({ isolationLevel })` | PostgreSQL isolation-level clauses and guarantees | Serializable scope accepted. Other PostgreSQL snapshot/freshness promises need explicit SQLite file and connection semantics | Partial |
-| `lockTimeoutMs` | PostgreSQL lock wait limit | Bounds attempts to acquire the writer lock after admission to the transaction queue | Available for writer locking |
+| `lockTimeoutMs` | PostgreSQL lock wait limit | Bounds writer admission using native SQLite waiting on a worker or cooperative retries on a borrowed connection | Available for writer locking |
 | `forUpdate`, NOWAIT, SKIP LOCKED | Native per-row lock modes, immediate failure or skipped locked rows | SQLite can serialize a writer transaction. The writer lock covers the database, and SQLite has no equivalent per-row skip contract | Available for admitted writer-based claims |
-| `statementTimeoutMs` | Server-side statement execution deadline | SQLite `busy_timeout` only bounds lock waits. The native probe could not run a JS timer while the synchronous statement was active. Verified progress/interrupt or isolated worker | Refused |
+| `statementTimeoutMs` | Server-side statement execution deadline | Requires native SQLite statement interruption or progress callbacks in the driver | Refused |
 | `transactionTimeoutMs`, `idleInTransactionTimeoutMs`, `signal` | Server/session timeouts and managed checkout cancellation | The adapter refuses these options before the transaction callback runs | Refused |
 | `connectionParameters`, `setTransactionParameters()` | PostgreSQL connection variables and transaction-scoped settings | Allowlisted PRAGMAs with verified ownership, restoration and scope, separately from PG-only variables | Refused for the PG configuration surface |
 | `withPinnedConnection()` | An exclusive physical `PoolClient` for a callback | A borrowed `DatabaseSync` is already physical. Bounded callback access with the same queue and validity checks | No distinct SQLite helper |
