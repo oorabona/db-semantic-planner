@@ -91,7 +91,7 @@ export function jsonOperandType(
 		return reference.kind;
 	if (jsonbBoundCast(value)) return 'jsonb';
 	return value.kind === 'operator'
-		? jsonExpressionType(value, root)
+		? jsonExpressionType(value, root, typeOf)
 		: undefined;
 }
 
@@ -149,13 +149,19 @@ export function refuseJsonDocumentComparison(): never {
 	);
 }
 
-function requireDocument(expression: JsonExpression, root?: string): void {
+function requireDocument(
+	expression: JsonExpression,
+	root?: string,
+	declaredType?: DeclaredType,
+): void {
 	if (
 		expression.kind === 'ref' &&
-		(!('operand' in expression) || expression.operand.range.id === root)
+		(!('operand' in expression) ||
+			(expression.operand.range.id === root &&
+				(!declaredType || declaredType(expression.operand)?.kind === 'jsonb')))
 	)
 		return;
-	if (jsonExpressionType(expression, root) === 'jsonb') return;
+	if (jsonExpressionType(expression, root, declaredType) === 'jsonb') return;
 	refuse('Use a declared root JSONB column or a -> extraction.');
 }
 
@@ -202,6 +208,7 @@ function checkContainmentOperand(expression: JsonExpression): void {
 export function jsonExpressionType(
 	expression: JsonExpression,
 	root?: string,
+	declaredType?: DeclaredType,
 ): JsonResult | undefined {
 	if (expression.kind !== 'customOp' && expression.kind !== 'operator') return;
 	const { operator } = expression;
@@ -216,7 +223,7 @@ export function jsonExpressionType(
 			? [expression.left, expression.right]
 			: expression.operands;
 	if (!left || !right) return refuse('Give the JSONB operator two operands.');
-	requireDocument(left, root);
+	requireDocument(left, root, declaredType);
 	if (operator === '@>') {
 		checkContainmentOperand(right);
 		return 'boolean';

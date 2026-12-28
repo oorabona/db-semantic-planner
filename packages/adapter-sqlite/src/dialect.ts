@@ -186,7 +186,7 @@ export function sqliteJsonbOperand(value: unknown): string | null {
 	const document = encodeJson(value, true);
 	if (document === undefined)
 		throw new TypeError(
-			'Use valid JSONB data or JSON document text for SQLite containment.',
+			'Use valid JSONB data or JSON document text for this SQLite operand.',
 		);
 	return document;
 }

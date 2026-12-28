@@ -100,6 +100,41 @@ export function sqliteJsonbKeyPredicate(
 	keys: Node,
 	root?: string,
 ): Node {
+	if (operator !== '?' && 'FuncCall' in document) {
+		// Evaluate an admitted JSONB extraction once before iterating the keys.
+		const source = itemName('document_source', root);
+		const extracted = sqlColumnRef(queryLocal('document'), queryLocal(source));
+		return {
+			SubLink: {
+				subLinkType: 'EXPR_SUBLINK',
+				subselect: {
+					SelectStmt: {
+						withClause: {
+							ctes: [
+								{
+									CommonTableExpr: {
+										ctename: source,
+										ctematerialized: 'CTEMaterializeAlways',
+										ctequery: selectStmt({
+											targetList: [
+												sqlResTarget(document, queryLocal('document')),
+											],
+										}),
+									},
+								},
+							],
+						},
+						targetList: [
+							sqlResTarget(
+								sqliteJsonbKeyPredicate(operator, extracted, keys, root),
+							),
+						],
+						fromClause: [{ RangeVar: { relname: source } }],
+					},
+				},
+			},
+		};
+	}
 	const item = itemName('document_item', root);
 	const isObject = eqExpr(funcCall('json_type', [document]), text('object'));
 	const matches = (key: Node) =>

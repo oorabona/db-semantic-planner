@@ -188,7 +188,7 @@ export function lowerSqliteJsonAssembly(
 		const declaredType = cast?.typeName?.names?.map(outputName).join('.');
 		if (cast && (position === undefined || !declaredType))
 			refused('Use a bound value inside a JSON assembly cast.');
-		if (raw === null) return { node: bound, type: { kind: 'null' } };
+		if (raw === null && !cast) return { node: bound, type: { kind: 'null' } };
 		const inferred =
 			typeof raw === 'boolean'
 				? 'boolean'
@@ -207,8 +207,10 @@ export function lowerSqliteJsonAssembly(
 			nullable: true,
 		} as const;
 		const type = classifySqliteColumn(declaration);
+		if (raw === null) return { node: bound, type: { kind: 'null' } };
 		if (position !== undefined)
 			parameters[position - 1] = encodeSqliteOperand(declaration, raw);
+		else if (typeof raw === 'string') encodeSqliteOperand(declaration, raw);
 		return { node: bound, type };
 	};
 	const rendered = args.map((arg, index) => {

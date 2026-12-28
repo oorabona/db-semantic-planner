@@ -1220,6 +1220,7 @@ function prepareReadTargets(
 				column: {
 					name: output,
 					type: assembly.result,
+					originalDbType: assembly.result,
 					nullable: assembly.aggregate,
 				},
 				computed: assembly.aggregate ? 'aggregate' : 'json',

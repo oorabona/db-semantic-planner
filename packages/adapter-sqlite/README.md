@@ -458,7 +458,9 @@ try {
 
 Use `boolFn('jsonb_exists', exprRef('details'), param('label'))` to test a
 top-level key or a top-level string member. `jsonb_exists_any` and
-`jsonb_exists_all` take a text list and skip its NULL members. Compare two
+`jsonb_exists_all` take a text list and skip its NULL members. For the
+dedicated `jsonExists` condition, pass a string or use `param()` for its key.
+Compare two
 declared JSONB values with `eq` or `neq`. Use `cast(param(value), 'jsonb')`
 for a bound document. Equality compares exact numbers and the final values
 of object keys. Arrays preserve order and multiplicity. Plain `json` has no
@@ -481,7 +483,8 @@ try {
   database.exec(`
     CREATE TABLE documents (id INTEGER, details jsonb_text, tags list_text_text);
     INSERT INTO documents VALUES (1, '{"label":"Draft"}', '["draft"]'),
-      (2, '{"label":"Guide"}', '["published","reference"]');
+      (2, '{"label":"Guide"}', '["published","reference"]'),
+      (3, '{}', '["published"]');
   `);
   const definition = schema({ documents: {
     id: 'integer', details: 'jsonb', tags: { type: 'text', dbType: 'text[]' },
@@ -1108,6 +1111,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | JSONB whole-document `eq` and `neq` | JSONB equality ignores object key order, compares exact numeric values and preserves array order and multiplicity | Exact parsed comparison for typed JSONB operands | Available for reads and ordinary UPDATE and DELETE |
 | JSONB `op('->')`, `op('->>')`, `op('@>')` | Native path operators and containment | `dbsp_jsonb_extract`, `dbsp_jsonb_text`, `dbsp_jsonb_contains` with exact parsing | Available on admitted root shapes |
 | JSONB key existence | `?`, `?\|`, `?&` and the corresponding `jsonb_exists` functions | Native `json_each` over the top-level object or strings | Available for declared inputs in reads and ordinary UPDATE and DELETE |
+| Typed key, list and JSONB filters inside `EXISTS` and `IN` bodies | Predicates use the declarations of the inner range | Filter an ordinary read or a supported named producer directly | Not yet |
 | JSON and JSONB constructors and aggregates | `json_build_object`, `jsonb_build_array`, `json_agg` and related functions | Native JSON assembly with typed tokens, aggregate order and JSONB normalization | Available for typed projections |
 | Joined JSON paths and JSONB grouping, sorting and set equality | Qualified JSONB operators and JSONB comparison | Read one root document or use a scalar key | Refused |
 | List assignment, read and NULL test | PostgreSQL one-dimensional array value | JSON text using a declared element codec | Available for supported element types |

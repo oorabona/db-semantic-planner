@@ -758,10 +758,21 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		.columns([sum('value').as('total', { js: 'number' })]);
 	await expect(impreciseTotal.all()).rejects.toThrow(/JavaScript number/i);
 	for (const orm of [pg, sqlite]) {
-		const source = orm
+		const candidates = orm
 			.select('prices')
 			.columns(['id', 'amount'])
-			.where(and(eq('id', 8), gt('amount', param('999.989'))));
+			.where(inArray('id', [5, 7, 8]));
+		const source = candidates.where(gt('wide', param('0.001')));
+		expect(await source.orderBy('id').all()).toStrictEqual([
+			{ id: 5, amount: '1.00' },
+			{ id: 8, amount: '999.99' },
+		]);
+		expect(
+			await candidates.where(eq('amount', '999.9900')).orderBy('id').all(),
+		).toStrictEqual([
+			{ id: 7, amount: '999.99' },
+			{ id: 8, amount: '999.99' },
+		]);
 		const insert = orm
 			.withCte('picked')
 			.as(source)
@@ -789,6 +800,19 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 	await expect(write.execute()).rejects.toThrow(
 		'Decimal window in a mutation read',
 	);
+	const orderedSource = sqlite
+		.select('prices')
+		.columns(['id', 'amount'])
+		.orderBy('amount');
+	await expect(
+		sqlite
+			.withCte('picked')
+			.as(orderedSource)
+			.query((from) =>
+				from.insert('peers').from('picked', { columns: ['id', 'amount'] }),
+			)
+			.execute(),
+	).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 	for (const [condition, message] of [
 		[
 			any('amount', ['1.00']),
@@ -1228,24 +1252,37 @@ it('matches typed batch writes, source predicates and retained rows on PostgreSQ
 					],
 		);
 		expect(await matched.execute()).toStrictEqual([{ id: 1, fee: '1.01' }]);
-		expect(
-			await orm
-				.delete('quotes')
-				.where(eq('amount', param(null)))
-				.returning(['id'])
-				.execute(),
-		).toStrictEqual([]);
+		const amountIsBoundNull = eq('amount', param(null));
+		for (const condition of [amountIsBoundNull, not(amountIsBoundNull)]) {
+			expect(
+				await orm.delete('quotes').where(condition).returning(['id']).execute(),
+			).toStrictEqual([]);
+		}
 		const removed = orm
 			.delete('quotes')
 			.where(isNull('amount'))
 			.returning(['id']);
 		expect(await removed.execute()).toStrictEqual([{ id: 3 }]);
+		const member = orm
+			.delete('quotes')
+			.where(inArray('amount', ['2.000', '1.004']))
+			.returning(['id']);
+		const memberDump = member.dump();
+		expect([memberDump.sql, memberDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						'DELETE FROM quotes WHERE quotes.amount = ANY ($1) RETURNING quotes.id AS id',
+						[['2.000', '1.004']],
+					]
+				: [
+						'DELETE FROM "main"."quotes" WHERE "quotes"."amount" IN (SELECT "value" FROM "temp"."json_each"($1)) RETURNING "quotes"."id" AS "id"',
+						['["2.00","1.004"]'],
+					],
+		);
+		expect(await member.execute()).toStrictEqual([{ id: 2 }]);
 		expect(
 			await orm.select('quotes').columns(['id', 'label']).orderBy('id').all(),
-		).toStrictEqual([
-			{ id: 1, label: 'Original' },
-			{ id: 2, label: 'Updated' },
-		]);
+		).toStrictEqual([{ id: 1, label: 'Original' }]);
 	}
 	const prepareDecimal = vi.spyOn(database, 'prepare');
 	try {
@@ -1531,6 +1568,10 @@ it('executes typed writes and membership above the SQLite host parameter limit',
 it('preserves typed JSONB and list predicates across both engines', async (test) => {
 	const definition = schema({
 		document_archive: { id: 'integer', document: 'jsonb' },
+		plain_archive: {
+			id: 'integer',
+			document: { type: 'json', dbType: 'json' },
+		},
 		documents: {
 			id: { type: 'integer', primaryKey: true },
 			document: { type: 'jsonb', nullable: true },
@@ -1544,6 +1585,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			key: { type: 'text', nullable: true },
 			active: 'boolean',
 			amount: { type: 'decimal', dbType: 'numeric(30,4)' },
+			candidate: { type: 'jsonb', nullable: true },
 		},
 	});
 	const client = await (await getTestPool()).connect();
@@ -1551,10 +1593,11 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
 	await client.query(`CREATE TEMP TABLE document_archive (id integer, document jsonb);
+	CREATE TEMP TABLE plain_archive (id integer, document json);
 	CREATE TEMP TABLE documents (
 		id integer PRIMARY KEY, document jsonb, raw json, items text[], desired text[],
 		counts bigint[], numbers integer[], small smallint[], uuids uuid[],
-		key text, active boolean, amount numeric(30,4)
+		key text, active boolean, amount numeric(30,4), candidate jsonb
 	)`);
 	for (const sql of generateDDL(definition.model)) database.exec(sql);
 	const storedUuid = 'a0a0a0a0-0000-0000-0000-000000000001';
@@ -1639,10 +1682,10 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		[15, '{"escaped\\"key":"value"}'],
 	] as const;
 	const seed = database.prepare(
-		'INSERT INTO documents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+		'INSERT INTO documents (id, document, raw, items, desired, counts, numbers, small, uuids, key, active, amount) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
 	);
 	const pgSeed =
-		'INSERT INTO documents VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)';
+		'INSERT INTO documents (id, document, raw, items, desired, counts, numbers, small, uuids, key, active, amount) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)';
 	const stored = (list: readonly unknown[] | null) =>
 		list === null ? null : JSON.stringify(list);
 	for (const [
@@ -1721,6 +1764,25 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			'0.0000',
 		);
 	}
+	for (const [id, value] of [
+		[7, '{"a.b":"inside","n":900719925474099300002.001,"extra":true}'],
+		[10, '[1.0,1.00]'],
+		[11, '[1,1]'],
+	] as const) {
+		await client.query('UPDATE documents SET candidate = $1 WHERE id = $2', [
+			value,
+			id,
+		]);
+		database
+			.prepare('UPDATE documents SET candidate = ? WHERE id = ?')
+			.run(value, id);
+	}
+	await client.query(
+		"UPDATE documents SET key = CASE id WHEN 9 THEN '2' ELSE 'A.B' END WHERE id IN (7,9)",
+	);
+	database.exec(
+		"UPDATE documents SET key = CASE id WHEN 9 THEN '2' ELSE 'A.B' END WHERE id IN (7,9)",
+	);
 	const pg = createOrm({
 		schema: definition,
 		adapter: createPgAdapter(client, {
@@ -1910,8 +1972,21 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 				rows(1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
 			],
 			[not(boolFn('jsonb_exists_all', doc, param([]))), []],
+			[
+				boolFn('jsonb_exists_all', doc, param([])),
+				rows(1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+			],
+			[not(boolFn('jsonb_exists_any', doc, param(null))), []],
+			[boolFn('jsonb_exists_any', doc, param(null)), []],
+			[boolFn('jsonb_exists', doc, exprRef('key')), rows(15)],
+			[doc.eq(exprRef('candidate')), rows(10)],
+			[exprRef('candidate').eq(doc), rows(10)],
+			[not(doc.eq(cast(param(null), 'jsonb'))), []],
+			[doc.eq(cast(param(null), 'jsonb')), []],
 			[rangeContains('items', exprRef('desired')), rows(1, 3, 5, 6)],
+			[rangeContainedBy('items', param(['A'])), rows(3, 5)],
 			[rangeContains('items', param([null])), []],
+			[rangeContains('items', cast(param(null), 'text[]')), []],
 			[not(rangeContains('items', cast(param(null), 'text[]'))), []],
 			[rangeOverlaps('counts', param([9007199254740993n])), rows(1)],
 			[rangeContains('numbers', param([-2147483648])), rows(2)],
@@ -1919,7 +1994,105 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			[rangeOverlaps('uuids', param([storedUuid.toUpperCase()])), rows(1)],
 		] as const)
 			expect(await ids.where(condition).all()).toStrictEqual(expected);
+		const extractedKeys = ids.where(
+			boolFn(
+				'jsonb_exists_all',
+				op('->', doc, literal('child')),
+				param(['a.b', null]),
+			),
+		);
+		const staged = '"__dbsp_document_source"."document"';
+		const membership = `${keyRequest} NOT (${documentMatch(staged, keyValue)}))`;
+		const selected = nullable(staged, '$1', `NOT (${membership})`);
+		const keyDump = extractedKeys.dump();
+		expect([keyDump.sql, keyDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						"SELECT documents.id FROM pg_temp.documents WHERE jsonb_exists_all(documents.document -> 'child', $1) ORDER BY documents.id ASC",
+						[['a.b', null]],
+					]
+				: [
+						`SELECT "documents"."id" FROM "main"."documents" WHERE (WITH "__dbsp_document_source" AS MATERIALIZED (SELECT ${extracted} AS "document") SELECT ${selected} FROM "__dbsp_document_source") ORDER BY "documents"."id" ASC NULLS LAST`,
+						['["a.b",null]'],
+					],
+		);
+		expect(await extractedKeys.all()).toStrictEqual(rows(5));
 		const read = orm.select('documents');
+		const oneDocument = read.where(eq('id', 1));
+		expect(
+			await oneDocument
+				.columns([
+					fn(
+						'json_build_object',
+						literal('item'),
+						cast(param('{"v":1}'), 'json'),
+					).as('value'),
+				])
+				.all(),
+		).toStrictEqual([{ value: { item: { v: 1 } } }]);
+		const duplicate = oneDocument
+			.columns([
+				fn(
+					'jsonb_build_object',
+					literal('k'),
+					literal(1),
+					literal('k'),
+					literal(2),
+				).as('value'),
+			])
+			.dump();
+		const duplicateText =
+			orm === pg
+				? (
+						await client.query(
+							`SELECT value::text AS value FROM (${duplicate.sql}) AS assembled`,
+							[...duplicate.params],
+						)
+					).rows[0]?.value
+				: database
+						.prepare(duplicate.sql)
+						.get({ $1: duplicate.params[0] as SQLInputValue })?.value;
+		expect(duplicateText).toBe('{"k": 2}');
+		await expect(
+			oneDocument
+				.columns([
+					fn('json_build_object', cast(param(null), 'text'), literal(2)).as(
+						'value',
+					),
+				])
+				.all(),
+		).rejects.toThrow(
+			orm === pg
+				? 'null value not allowed for object key'
+				: 'labels must be TEXT',
+		);
+		const plainValue = fn(
+			'json_build_array',
+			cast(param('"\\u0000"'), 'json'),
+		).as('document');
+		const plainSource = read.where(eq('id', 1)).columns(['id', plainValue]);
+		expect(await plainSource.all()).toStrictEqual([
+			{ id: 1, document: ['\u0000'] },
+		]);
+		const plainNamed = orm.withCte('plain_item').as(plainSource);
+		const savePlain = plainNamed.query((from) =>
+			from
+				.insert('plain_archive')
+				.from('plain_item', { columns: ['id', 'document'] })
+				.returning(['id']),
+		);
+		expect(await savePlain.execute()).toStrictEqual(rows(1));
+		expect(await orm.select('plain_archive').all()).toStrictEqual([
+			{ id: 1, document: ['\u0000'] },
+		]);
+		const saveAsJsonb = plainNamed.query((from) =>
+			from
+				.insert('document_archive')
+				.from('plain_item', { columns: ['id', 'document'] })
+				.returning(['id']),
+		);
+		await expect(saveAsJsonb.execute()).rejects.toThrow();
+		expect(await orm.select('document_archive').all()).toStrictEqual([]);
 		const scalars = read
 			.where(eq('id', 1))
 			.columns([
@@ -1955,7 +2128,9 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 							[...wrap.params],
 						)
 					).rows[0]?.value
-				: database.prepare(wrap.sql).get({ $1: 8n })?.value;
+				: database
+						.prepare(wrap.sql)
+						.get({ $1: wrap.params[0] as SQLInputValue })?.value;
 		expect(wrappedDocument).toBe(
 			orm === pg
 				? '[{"n": 900719925474099300001.001, "a.b": "inside"}]'
@@ -2087,6 +2262,14 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.where(eq('id', 99))
 			.columns([object.as('object'), fn('json_agg', doc).as('array')]);
 		expect(await empties.all()).toStrictEqual([{ object: null, array: null }]);
+		const single = read
+			.where(eq('id', 4))
+			.columns([fn('json_agg', doc).as('array')]);
+		expect(await single.all()).toStrictEqual([{ array: [null] }]);
+		const filteredEmpty = read.columns([
+			object.filter(eq('id', 99)).as('object'),
+		]);
+		expect(await filteredEmpty.all()).toStrictEqual([{ object: null }]);
 		const orderedArray = read
 			.where(eq('key', 'same'))
 			.columns([
@@ -2102,6 +2285,17 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		await expect(nullKey.columns([object.as('value')]).all()).rejects.toThrow(
 			orm === pg ? /field name must not be null/ : /labels must be TEXT/,
 		);
+		await expect(
+			nullKey
+				.columns([
+					fn('json_object_agg', exprRef('key'), exprRef('amount')).as('value'),
+				])
+				.all(),
+		).rejects.toThrow(
+			orm === pg
+				? 'null value not allowed for object key'
+				: 'labels must be TEXT',
+		);
 		const archived = orm
 			.withCte('picked')
 			.as(
@@ -2115,9 +2309,51 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 					.from('picked', { columns: ['id', 'document'] })
 					.returning(['id']),
 			);
+		const archiveDump = archived.dump();
+		const listWhere = (binding: string) =>
+			nullable(
+				itemsSql,
+				binding,
+				`NOT (${listRequest(binding, `NOT (${listMatch(itemsSql)})`)})`,
+			);
+		const idMembership = (binding: string) =>
+			`"documents"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"(${binding}))`;
+		expect([archiveDump.sql, archiveDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						'INSERT INTO pg_temp.document_archive (id, document) WITH picked AS (SELECT documents.id, documents.document FROM pg_temp.documents WHERE documents.document = CAST($1 AS jsonb) AND documents.items @> $2) SELECT picked.id, picked.document FROM picked RETURNING document_archive.id AS id',
+						[exact, ['A']],
+					]
+				: [
+						`INSERT INTO "main"."document_archive" ("id", "document") SELECT "__dbsp_input"."id" AS "id", CASE WHEN "__dbsp_input"."document" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."document", 'document', 'jsonb', 'required') ELSE "__dbsp_input"."document" END AS "document" FROM (WITH "picked" AS (SELECT "documents"."id", ${docSql} FROM "main"."documents" WHERE "dbsp_jsonb_equal"(${docSql}, $1) AND ${listWhere('$2')}) SELECT "picked"."id", "picked"."document" FROM "picked") AS "__dbsp_input" RETURNING "document_archive"."id" AS "id"`,
+						[exact, '["A"]'],
+					],
+		);
 		expect(
 			(await archived.execute()).sort((left, right) => left.id - right.id),
 		).toStrictEqual(rows(1, 6));
+		const convertible = read
+			.where(eq('id', 5))
+			.columns([
+				'id',
+				fn(
+					'json_build_object',
+					literal('child'),
+					cast(param('{"a.b":2}'), 'json'),
+				).as('document'),
+			]);
+		const copyPlain = orm
+			.withCte('convertible')
+			.as(convertible)
+			.query((from) =>
+				from
+					.insert('document_archive')
+					.from('convertible', { columns: ['id', 'document'] })
+					.returning(['id', 'document']),
+			);
+		expect(await copyPlain.execute()).toStrictEqual([
+			{ id: 5, document: { child: { 'a.b': 2 } } },
+		]);
 		const joined = read
 			.join('document_archive', {
 				as: 'copy',
@@ -2135,18 +2371,45 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.set({ key: 'updated' })
 			.where(
 				and(
-					eq('id', 1),
+					inArray('id', [1, 2, 5]),
 					rangeContains('items', param(['A'])),
 					boolFn('jsonb_exists', doc, literal('a.b')),
 				),
 			)
 			.returning(['id', 'key']);
+		const updateDump = update.dump();
+		expect([updateDump.sql, updateDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						"UPDATE pg_temp.documents SET key = $1 WHERE documents.id = ANY ($2) AND documents.items @> $3 AND jsonb_exists(documents.document, 'a.b') RETURNING documents.id AS id, documents.key AS key",
+						['updated', [1, 2, 5], ['A']],
+					]
+				: [
+						`UPDATE "main"."documents" SET "key" = $1 WHERE ${idMembership('$2')} AND ${listWhere('$3')} AND ${nullable(docSql, "'a.b'", documentMatch(docSql, "'a.b'"))} RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
+						['updated', '["1","2","5"]', '["A"]'],
+					],
+		);
 		expect(await update.execute()).toStrictEqual([{ id: 1, key: 'updated' }]);
 		const remove = orm
 			.delete('documents')
-			.where(and(eq('id', 6), same))
+			.where(and(inArray('id', [6, 7]), same))
 			.returning(['id']);
+		const removeDump = remove.dump();
+		expect([removeDump.sql, removeDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						'DELETE FROM pg_temp.documents WHERE documents.id = ANY ($1) AND documents.document = CAST($2 AS jsonb) RETURNING documents.id AS id',
+						[[6, 7], exact],
+					]
+				: [
+						`DELETE FROM "main"."documents" WHERE ${idMembership('$1')} AND "dbsp_jsonb_equal"(${docSql}, $2) RETURNING "documents"."id" AS "id"`,
+						['["6","7"]', exact],
+					],
+		);
 		expect(await remove.execute()).toStrictEqual([{ id: 6 }]);
+		expect(await ids.where(inArray('id', [2, 5, 6, 7])).all()).toStrictEqual(
+			rows(2, 5, 7),
+		);
 	}
 	const depth = `${'['.repeat(1000)}0${']'.repeat(1000)}`;
 	await expect(
@@ -2156,7 +2419,92 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.columns([fn('json_build_array', cast(param(depth), 'json')).as('value')])
 			.all(),
 	).rejects.toThrow('malformed JSON');
+	await expect(
+		sqlite
+			.select('documents')
+			.where(eq('id', 1))
+			.columns([fn('json_agg', cast(param(depth), 'json')).as('value')])
+			.all(),
+	).rejects.toThrow('malformed JSON');
+	database.exec(`UPDATE documents SET key = '{"a":{"b":1}}' WHERE id = 5`);
 	const prepare = vi.spyOn(database, 'prepare');
+	const sqliteRead = sqlite.select('documents');
+	const asPlain = sqlite
+		.withCte('plain_item')
+		.as(
+			sqliteRead.columns([
+				'id',
+				fn('json_build_object', literal('k'), literal(2)).as('document'),
+			]),
+		);
+	await expect(
+		asPlain
+			.query((from) =>
+				from
+					.select('plain_item')
+					.where(exprRef('document').eq(typed('{"k":2}'))),
+			)
+			.all(),
+	).rejects.toThrow('Use ->>');
+	const invalidSource = op('->', exprRef('key'), literal('a'));
+	for (const query of [
+		sqlite
+			.update('documents')
+			.set({ key: 'Unexpected' })
+			.where(
+				and(eq('id', 5), boolFn('jsonb_exists', invalidSource, param('b'))),
+			),
+		sqlite
+			.delete('documents')
+			.where(and(eq('id', 5), invalidSource.eq(typed('{"b":1}')))),
+	])
+		await expect(query.execute()).rejects.toThrow('declared root JSONB column');
+	await expect(
+		sqliteRead
+			.columns([fn('json_build_array', cast(param(null), 'bogus')).as('value')])
+			.all(),
+	).rejects.toThrow('Unsupported SQLite type bogus');
+	await expect(
+		sqliteRead
+			.columns([fn('json_build_array', literal('bad\u0000text')).as('value')])
+			.all(),
+	).rejects.toThrow(/text/i);
+	await expect(
+		sqliteRead
+			.columns([fn('jsonb_build_array', exprRef('raw')).as('value')])
+			.all(),
+	).rejects.toThrow(/json/i);
+	await expect(
+		sqliteRead.columns(['id', fn('jsonb_agg', doc).as('value')]).all(),
+	).rejects.toThrow(/group/i);
+	await expect(
+		sqliteRead
+			.where(rangeContains('numbers', cast(param([1]), 'smallint[]')))
+			.all(),
+	).rejects.toThrow('Use a related table');
+	await expect(
+		sqliteRead
+			.where(boolFn('jsonb_exists', exprRef('raw'), param('a.b')))
+			.all(),
+	).rejects.toThrow('declared JSONB document');
+	await expect(
+		sqliteRead.where(boolFn('jsonb_exists_any', doc, exprRef('numbers'))).all(),
+	).rejects.toThrow(/text.*list/i);
+	await expect(sqliteRead.orderBy('document').all()).rejects.toThrow('Use ->>');
+	await expect(
+		sqliteRead.where(isDistinctFrom('document', typed('{}'))).all(),
+	).rejects.toThrow('Use ->>');
+	await expect(
+		sqliteRead
+			.where(
+				existsSubquery(
+					sqlite
+						.select('documents')
+						.where(boolFn('jsonb_exists', exprRef('document'), param('a.b'))),
+				),
+			)
+			.all(),
+	).rejects.toThrow('Use a declared JSONB document');
 	await expect(
 		sqlite
 			.select('documents')
