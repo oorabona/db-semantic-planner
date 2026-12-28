@@ -88,7 +88,9 @@ function readValue(
 	windowOutput = false,
 ): unknown {
 	if (value === null) return null;
-	const context = { table, column: column.name, outputKey };
+	const context = windowOutput
+		? { outputKey }
+		: { table, column: column.name, outputKey };
 	const fail = (cause?: unknown): never => {
 		throw new TypeError(
 			`Invalid SQLite ${type.kind} storage for "${table}.${column.name}".`,

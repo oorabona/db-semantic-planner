@@ -499,8 +499,9 @@ With a window order, a running aggregate includes the current row's peers.
 Without it, the frame is the whole partition. `wMin()` and `wMax()` accept
 integer, finite double, binary text, date, time and timestamp columns. `lag()`
 and `lead()` read a single previous or following value of the declared type,
-with NULL at the edge. Numeric window outputs accept the existing `.as()` read
-options.
+with NULL at the edge. Bigint and exact decimal window outputs accept the
+existing numeric read options in `.as()`. Other results use the declared
+conversion.
 
 Use a named CTE to filter a window output. Project exact decimal window outputs
 or filter them with `isNull()` and `isNotNull()`. Use application comparisons or
@@ -771,10 +772,10 @@ try {
 ## Unsupported SQL constructs
 
 Use the default `main` schema. The SQLite adapter refuses `withSchema()`
-when you select a schema. Compilation refuses authored window expressions and
-native array expressions. For a window, project the input columns and compute
-the result in your application. For membership, use a scalar membership
-filter. List columns and JSON documents support assignments and projections.
+when you select a schema. See [Rank rows and calculate windows](#rank-rows-and-calculate-windows)
+for supported window projections. Compilation refuses native array expressions.
+For membership, use a scalar membership filter. List columns and JSON documents
+support assignments and projections.
 
 ```js
 import { createOrm, inArray, schema } from '@dbsp/core';

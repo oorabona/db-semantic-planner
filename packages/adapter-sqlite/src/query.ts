@@ -1007,17 +1007,17 @@ function prepareReadTargets(
 	joined: boolean,
 	computed: ReturnType<typeof sqliteComputedRead>,
 	scalars: ReadonlyMap<string, ColumnIR>,
-	windows: ReadonlyMap<number, WindowIntent>,
+	windows: ReadonlyMap<string, WindowIntent>,
 	checkGrouped?: CheckGrouped,
 ) {
 	const outputs: SqliteReadOutput[] = [];
-	const targetList = (statement.targetList ?? []).map((target, index) => {
+	const targetList = (statement.targetList ?? []).map((target) => {
 		if (!('ResTarget' in target)) return deferredRead('Computed projection');
 		const item = target.ResTarget;
-		const window = windows.get(index);
-		if (window) {
-			if (item.name !== window.alias)
-				throw new Error('Missing SQLite window output alias.');
+		if (item.val && 'FuncCall' in item.val && item.val.FuncCall.over) {
+			// The shared SELECT compiler can coalesce identical earlier targets.
+			const window = item.name && windows.get(item.name);
+			if (!window) throw new Error('Missing SQLite window output alias.');
 			const lowered = lowerSqliteWindow(
 				item.val,
 				window,

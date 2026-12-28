@@ -99,17 +99,17 @@ function checkWindow(window: WindowIntent): void {
 export function checkSqliteReadWindows(
 	intent: QueryIntent,
 	allowWindows: boolean,
-): ReadonlyMap<number, WindowIntent> {
-	const windows = new Map<number, WindowIntent>();
+): ReadonlyMap<string, WindowIntent> {
+	const windows = new Map<string, WindowIntent>();
 	const { select } = intent;
 	if (!allowWindows || select?.type !== 'expressions') {
 		checkSqliteExpressions(intent, true);
 		return windows;
 	}
-	const columns = select.columns.filter((expression, index) => {
+	const columns = select.columns.filter((expression) => {
 		if (expression.kind !== 'window') return true;
 		checkWindow(expression);
-		windows.set(index, expression);
+		windows.set(expression.alias, expression);
 		return false;
 	});
 	// Remove only the admitted targets. A window reused in another clause is still refused.

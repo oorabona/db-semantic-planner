@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import {
 	aggOrderBy,
+	and,
 	array,
 	avg,
 	batchValues,
@@ -371,7 +372,17 @@ test('preserves wildcard rows and names the collision with an undeclared physica
 		{ id: 1, Position: 20n },
 		{ id: 2, Position: 10n },
 	]);
-	const prepare = vi.spyOn(database, 'prepare');
+	const step = vi.fn();
+	const nativePrepare = database.prepare.bind(database);
+	const prepare = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+		const statement = nativePrepare(sql);
+		const all = statement.all.bind(statement);
+		vi.spyOn(statement, 'all').mockImplementation((...params) => {
+			step(sql);
+			return all(...params);
+		});
+		return statement;
+	});
 	const declared = createOrm({
 		schema: schema({ employees: { id: 'integer', Position: 'integer' } }),
 		adapter,
@@ -391,6 +402,7 @@ test('preserves wildcard rows and names the collision with an undeclared physica
 	await expect(collision.all()).rejects.toThrow(
 		'Duplicate SQLite output "Position".',
 	);
+	expect(step).not.toHaveBeenCalled();
 	expect(
 		prepare.mock.calls.filter(([text]) => text !== 'PRAGMA encoding'),
 	).toStrictEqual([[sql]]);
@@ -406,6 +418,7 @@ test('preserves wildcard rows and names the collision with an undeclared physica
 		{ id: 1, Position: 20n, position: 1n },
 		{ id: 2, Position: 10n, position: 2n },
 	]);
+	expect(step).toHaveBeenCalledExactlyOnceWith(dump.sql);
 });
 
 test('preserves window types through named and compound reads and grouped inputs', async (test) => {
@@ -501,6 +514,34 @@ test('preserves window types through named and compound reads and grouped inputs
 		'id',
 		wAvg('units').partitionBy('amount').as('mean'),
 	]);
+	const numberMeans = read
+		.where(lt('id', 3))
+		.columns([
+			wAvg('units').partitionBy('amount').as('mean', { js: 'number' }),
+		]);
+	await expect(numberMeans.all()).resolves.toStrictEqual([
+		{ mean: 9.5 },
+		{ mean: 9.5 },
+	]);
+	await expect(
+		orm
+			.withCte('means')
+			.as(numberMeans)
+			.query((from) => from.select('means').columns(['mean']))
+			.all(),
+	).resolves.toStrictEqual([{ mean: 9.5 }, { mean: 9.5 }]);
+	await expect(numberMeans.unionAll(numberMeans).all()).resolves.toStrictEqual([
+		{ mean: 9.5 },
+		{ mean: 9.5 },
+		{ mean: 9.5 },
+		{ mean: 9.5 },
+	]);
+	const stringMeans = read.columns([
+		wAvg('units').partitionBy('amount').as('mean', { js: 'string' }),
+	]);
+	await expect(numberMeans.unionAll(stringMeans).all()).rejects.toThrow(
+		'Select matching types and numeric read options',
+	);
 	await expect(
 		orm
 			.withCte('means')
@@ -590,9 +631,14 @@ test('resolves a joined window column from its range when a root column has the 
 					.as('previous', { js: 'number' }),
 			])
 			.all(),
-	).rejects.toThrow(
-		'Cannot convert SQLite bigint output "previous" to number.',
-	);
+	).rejects.toMatchObject({
+		constructor: RangeError,
+		message: 'Cannot convert SQLite bigint output "previous" to number.',
+		cause: {
+			constructor: RangeError,
+			message: expect.stringContaining('outside Number.MAX_SAFE_INTEGER'),
+		},
+	});
 });
 
 test('refuses unsupported window inputs and query clauses before prepare', async (test) => {
@@ -626,6 +672,8 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 		rowNumber().orderBy('id').as('N'),
 		rowNumber().orderBy('id', 'desc').as('n'),
 	]);
+	const namedValue = exprRef('units').as('N');
+	const namedWindow = rowNumber().orderBy('id').as('n');
 	const cases = [
 		[read.columns([lag('units').as('previous')]), 'Add .orderBy() to lag()'],
 		[read.columns([lead('units').as('following')]), 'Add .orderBy() to lead()'],
@@ -665,6 +713,10 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 			read.columns([rank().orderBy('fixed').as('n')]),
 			'ordering of decimal column',
 		],
+		[
+			read.columns([rank().orderBy('active').as('n')]),
+			'Ordering of boolean column',
+		],
 		[numbers.orderBy('mean'), 'ordering of decimal column'],
 		[means.orderBy('mean'), 'ordering of decimal column'],
 		[
@@ -687,6 +739,14 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 		],
 		[sameName, 'Choose a distinct output name'],
 		[sameName.orderBy('n'), 'Choose a distinct output name'],
+		[
+			read.columns([namedValue, namedWindow]).orderBy('n'),
+			'Choose a distinct output name',
+		],
+		[
+			read.columns([namedWindow, namedValue]).orderBy('n'),
+			'Choose a distinct output name',
+		],
 		[
 			read.columns([
 				rowNumber().orderBy('id').as('x\uD800'),
@@ -792,6 +852,16 @@ test('validates the final window intent supplied by a query hook', async (test) 
 		{ ...earlier, frame: { mode: 'rows' } },
 		{ ...earlier, over: { orderBy: [{ field: 'id', nulls: 'first' }] } },
 		{ ...earlier, js: 'object' as 'number' },
+		{
+			kind: 'window',
+			function: 'rank',
+			alias: 'ranked',
+			over: [] as unknown as typeof earlier.over,
+		} as const,
+		{
+			...earlier,
+			over: { orderBy: [{ field: 'id', direction: 'middle' as 'asc' }] },
+		},
 		{ ...earlier, over: { orderBy: Array(1) } },
 		{ ...earlier, over: { ...earlier.over, partitionBy: Array(1) } },
 	]) {
@@ -877,15 +947,23 @@ test('returns stored REAL values and decodes time and UTC extrema with offset ou
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
 	database.exec(
-		'CREATE TABLE employees (id INTEGER, instant TEXT, clock TEXT, units REAL, note TEXT)',
+		'CREATE TABLE employees (id INTEGER, instant TEXT, civil TEXT, clock TEXT, units REAL, note TEXT)',
 	);
 	const insert = database.prepare(
-		'INSERT INTO employees VALUES (?, ?, ?, ?, ?)',
+		'INSERT INTO employees VALUES (?, ?, ?, ?, ?, ?)',
 	);
-	insert.run(1, '2024-01-01T10:00:00.123900Z', '10:00:00.123900', -0, 'late');
+	insert.run(
+		1,
+		'2024-01-01T10:00:00.123900Z',
+		'2024-01-01T10:00:00.123900',
+		'10:00:00.123900',
+		-0,
+		'late',
+	);
 	insert.run(
 		2,
 		'2024-01-01T10:00:00.123100Z',
+		'2024-01-01T10:00:00.123100',
 		'10:00:00.123100',
 		-0.05,
 		'early',
@@ -895,6 +973,7 @@ test('returns stored REAL values and decodes time and UTC extrema with offset ou
 			employees: {
 				id: 'integer',
 				instant: 'timestamp',
+				civil: { type: 'date', dbType: 'timestamp' },
 				clock: { type: 'string', dbType: 'time' },
 				units: { type: 'number', dbType: 'double precision' },
 				note: 'text',
@@ -939,7 +1018,11 @@ test('returns stored REAL values and decodes time and UTC extrema with offset ou
 	]);
 	const extrema = orm
 		.select('employees')
-		.columns(['id', wMax('instant').as('latest')]);
+		.columns([
+			'id',
+			wMax('instant').as('latest'),
+			wMax('civil').as('localLatest'),
+		]);
 	const latest = orm
 		.withCte('extrema')
 		.as(extrema)
@@ -947,14 +1030,19 @@ test('returns stored REAL values and decodes time and UTC extrema with offset ou
 			from
 				.select('extrema')
 				.columns(['id'])
-				.where(eq('latest', '2024-01-01T10:00:00.123900Z'))
+				.where(
+					and(
+						eq('latest', '2024-01-01T10:00:00.123900Z'),
+						eq('localLatest', '2024-01-01T10:00:00.123900'),
+					),
+				)
 				.orderBy('id'),
 		);
 	await expect(latest.all()).resolves.toStrictEqual([{ id: 1 }, { id: 2 }]);
 	const dump = latest.dump();
 	expect([dump.sql, dump.params]).toStrictEqual([
-		'WITH "extrema" AS (SELECT "employees"."id", "max"("employees"."instant") OVER () AS "latest" FROM "main"."employees") SELECT "extrema"."id" FROM "extrema" WHERE "extrema"."latest" = $1 ORDER BY "extrema"."id" ASC NULLS LAST',
-		['2024-01-01T10:00:00.123900Z'],
+		'WITH "extrema" AS (SELECT "employees"."id", "max"("employees"."instant") OVER () AS "latest", "max"("employees"."civil") OVER () AS "localLatest" FROM "main"."employees") SELECT "extrema"."id" FROM "extrema" WHERE "extrema"."latest" = $1 AND "extrema"."localLatest" = $2 ORDER BY "extrema"."id" ASC NULLS LAST',
+		['2024-01-01T10:00:00.123900Z', '2024-01-01T10:00:00.123900'],
 	]);
 });
 

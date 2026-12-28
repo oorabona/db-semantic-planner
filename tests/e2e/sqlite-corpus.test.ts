@@ -440,8 +440,14 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 			)
 			.all(),
 	).toEqual([{ id: 4, mean: 100000000000000.02 }]);
-	const floatTotal = wSum('floating').partitionBy('team').as('total');
-	const floatMean = wAvg('floating').partitionBy('team').as('mean');
+	const floatTotal = wSum('floating')
+		.partitionBy('team')
+		.orderBy('id')
+		.as('total');
+	const floatMean = wAvg('floating')
+		.partitionBy('team')
+		.orderBy('id')
+		.as('mean');
 	const amountRank = rank()
 		.partitionBy('team')
 		.orderBy('amount')
@@ -452,26 +458,26 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 		.orderBy('id');
 	const orderDump = postgresOrder.dump();
 	expect([orderDump.sql, orderDump.params]).toStrictEqual([
-		'SELECT employees.id, sum(employees.floating) OVER (PARTITION BY employees.team) AS total, avg(employees.floating) OVER (PARTITION BY employees.team) AS mean, rank() OVER (PARTITION BY employees.team ORDER BY employees.amount ASC) AS position FROM pg_temp.employees ORDER BY employees.id ASC',
+		'SELECT employees.id, sum(employees.floating) OVER (PARTITION BY employees.team ORDER BY employees.id ASC) AS total, avg(employees.floating) OVER (PARTITION BY employees.team ORDER BY employees.id ASC) AS mean, rank() OVER (PARTITION BY employees.team ORDER BY employees.amount ASC) AS position FROM pg_temp.employees ORDER BY employees.id ASC',
 		[],
 	]);
 	await expect(postgresOrder.all()).resolves.toStrictEqual([
 		{
 			id: 1,
-			total: 0.25000000000000006,
-			mean: 0.08333333333333336,
+			total: 0.1,
+			mean: 0.1,
 			position: 1n,
 		},
 		{
 			id: 2,
-			total: 0.25000000000000006,
-			mean: 0.08333333333333336,
+			total: 0.30000000000000004,
+			mean: 0.15000000000000002,
 			position: 2n,
 		},
 		{
 			id: 3,
-			total: 0.25000000000000006,
-			mean: 0.08333333333333336,
+			total: 0.30000000000000004,
+			mean: 0.15000000000000002,
 			position: 4n,
 		},
 		{
@@ -484,14 +490,24 @@ it('matches window rankings, exact aggregation, extrema and neighbour values', a
 	]);
 	expect(
 		database
-			.prepare(`SELECT id, sum(floating) OVER (PARTITION BY team) AS total,
-		avg(floating) OVER (PARTITION BY team) AS mean, rank() OVER (PARTITION BY team ORDER BY amount ASC NULLS LAST) AS position
+			.prepare(`SELECT id, sum(floating) OVER (PARTITION BY team ORDER BY id) AS total,
+		avg(floating) OVER (PARTITION BY team ORDER BY id) AS mean, rank() OVER (PARTITION BY team ORDER BY amount ASC NULLS LAST) AS position
 		FROM employees ORDER BY id`)
 			.all(),
 	).toEqual([
-		{ id: 1, total: 0.25, mean: 0.08333333333333333, position: 3 },
-		{ id: 2, total: 0.25, mean: 0.08333333333333333, position: 1 },
-		{ id: 3, total: 0.25, mean: 0.08333333333333333, position: 4 },
+		{ id: 1, total: 0.1, mean: 0.1, position: 3 },
+		{
+			id: 2,
+			total: 0.30000000000000004,
+			mean: 0.15000000000000002,
+			position: 1,
+		},
+		{
+			id: 3,
+			total: 0.30000000000000004,
+			mean: 0.15000000000000002,
+			position: 4,
+		},
 		{ id: 4, total: 0.25, mean: 0.08333333333333333, position: 2 },
 		{ id: 5, total: null, mean: null, position: 1 },
 	]);
@@ -550,14 +566,16 @@ it('matches declared wildcard column collisions and case-distinct window aliases
 	}
 	expect(pgExecute).not.toHaveBeenCalled();
 	expect(prepare).not.toHaveBeenCalled();
-	for (const [orm, sql] of [
+	for (const [orm, sql, repeatedSql] of [
 		[
 			pg,
 			'SELECT employees.*, row_number() OVER (ORDER BY employees.id ASC) AS position FROM pg_temp.employees ORDER BY position ASC',
+			'SELECT employees.id, row_number() OVER (ORDER BY employees.id ASC) AS position FROM pg_temp.employees ORDER BY employees.id ASC',
 		],
 		[
 			sqlite,
 			'SELECT "employees".*, "row_number"() OVER (ORDER BY "employees"."id" ASC NULLS LAST) AS "position" FROM "main"."employees" ORDER BY "row_number"() OVER (ORDER BY "employees"."id" ASC NULLS LAST) ASC NULLS LAST',
+			'SELECT "employees"."id", "row_number"() OVER (ORDER BY "employees"."id" ASC NULLS LAST) AS "position" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
 		],
 	] as const) {
 		const query = orm
@@ -569,6 +587,19 @@ it('matches declared wildcard column collisions and case-distinct window aliases
 		await expect(query.all()).resolves.toStrictEqual([
 			{ id: 1, Position: 20, position: 1n },
 			{ id: 2, Position: 10, position: 2n },
+		]);
+		const repeated = orm
+			.select('employees')
+			.columns(['id', 'id', rowNumber().orderBy('id').as('position')])
+			.orderBy('id');
+		const repeatedDump = repeated.dump();
+		expect([repeatedDump.sql, repeatedDump.params]).toStrictEqual([
+			repeatedSql,
+			[],
+		]);
+		await expect(repeated.all()).resolves.toStrictEqual([
+			{ id: 1, position: 1n },
+			{ id: 2, position: 2n },
 		]);
 	}
 });
