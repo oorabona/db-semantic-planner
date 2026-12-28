@@ -1057,7 +1057,7 @@ test('preserves stored decimal extrema and drops a departed scale from a moving 
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
 	database.exec(`CREATE TABLE prices (id INTEGER, value TEXT);
-		INSERT INTO prices VALUES (1, '1.000'), (2, '2.00'), (3, '10'), (4, NULL), (5, '0.0'),
+		INSERT INTO prices VALUES (1, '1.000'), (2, '2.000'), (3, '10'), (4, NULL), (5, '0.0'),
 			(6, '1.0'), (7, '1.00'), (8, '0');`);
 	database
 		.prepare('INSERT INTO prices VALUES (9, ?)')
@@ -1077,7 +1077,7 @@ test('preserves stored decimal extrema and drops a departed scale from a moving 
 	expect(await moving.all()).toStrictEqual([
 		{ id: 1, total: '1.000', mean: '1.00000000000000000000' },
 		{ id: 2, total: '3.000', mean: '1.5000000000000000' },
-		{ id: 3, total: '12.00', mean: '6.0000000000000000' },
+		{ id: 3, total: '12.000', mean: '6.0000000000000000' },
 		{ id: 4, total: '10', mean: '10.0000000000000000' },
 		{ id: 5, total: '0.0', mean: '0.00000000000000000000' },
 	]);
@@ -5546,16 +5546,56 @@ test.each(
 	},
 );
 
-test('preserves a borrowed decimal aggregate signature and refuses before registration', (test) => {
-	const database = new DatabaseSync(':memory:');
+test.each(['sum', 'avg', 'min', 'max'])(
+	'preserves borrowed decimal %s and refuses before registration',
+	(name) => {
+		const database = new DatabaseSync(':memory:');
+		try {
+			const signature = `dbsp_decimal_${name}`;
+			database.function(signature, { varargs: true }, () => 'borrowed');
+			const functions = database.prepare('PRAGMA function_list');
+			const before = functions.all();
+			expect(() => createSqliteAdapter(database)).toThrow(
+				`already defines ${signature}()`,
+			);
+			expect(functions.all()).toStrictEqual(before);
+			expect({
+				...database.prepare(`SELECT ${signature}('1.00') AS value`).get(),
+			}).toStrictEqual({ value: 'borrowed' });
+		} finally {
+			database.close();
+		}
+	},
+);
+
+test('refuses implicit decimal relation key comparisons before preparing SQLite', async (test) => {
+	const definition = schema({
+		quotes: {
+			amount: { type: 'decimal', dbType: 'numeric(5,2)', primaryKey: true },
+		},
+		entries: {
+			amount: ref('quotes', {
+				as: 'quote',
+				references: ['amount'],
+				type: 'decimal',
+				dbType: 'numeric(5,2)',
+			}),
+		},
+	});
+	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
-	database.function('dbsp_decimal_avg', { varargs: true }, () => 'borrowed');
-	const register = vi.spyOn(database, 'aggregate');
-	expect(() => createSqliteAdapter(database)).toThrow(
-		'already defines dbsp_decimal_avg()',
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	database.exec(
+		"INSERT INTO quotes VALUES ('1.00'); INSERT INTO entries VALUES ('1.00')",
 	);
-	expect(register).not.toHaveBeenCalled();
-	expect({
-		...database.prepare("SELECT dbsp_decimal_avg('1.00') AS value").get(),
-	}).toStrictEqual({ value: 'borrowed' });
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		orm.select('entries').where(exists('quote')).all(),
+	).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+	expect(prepare).not.toHaveBeenCalled();
 });

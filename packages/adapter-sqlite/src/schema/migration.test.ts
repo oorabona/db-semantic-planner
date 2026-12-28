@@ -861,6 +861,11 @@ describe('SQLite migration', () => {
 				["'1'", "'10'", `Write '1.00' to keep the value.`],
 				["'1.00'", "'1e1'", `Write '10' to keep the value.`],
 				[
+					"'1.00'",
+					"'1' || '0'",
+					'A decimal SQL default must use canonical decimal text.',
+				],
+				[
 					"'999.995'",
 					"'10'",
 					'Applying the declared scale would round the value.',
@@ -899,6 +904,13 @@ describe('SQLite migration', () => {
 			exec.mockRestore();
 		}
 		const source = { schema: definition("'1.00'", "'10'") };
+		const before = catalogue(database);
+		expect(
+			await migrateSqlite(database, source, { mode: 'check' }),
+		).toMatchObject({
+			kind: 'would-apply',
+		});
+		expect(catalogue(database)).toStrictEqual(before);
 		await migrateSqlite(database, source, { mode: 'apply' });
 		database.exec('INSERT INTO prices (id) VALUES (1)');
 		expect(

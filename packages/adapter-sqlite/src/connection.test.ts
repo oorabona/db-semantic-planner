@@ -5,7 +5,16 @@ import { constants, DatabaseSync } from 'node:sqlite';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { Worker } from 'node:worker_threads';
-import { createHookManager, createOrm, eq, schema } from '@dbsp/core';
+import {
+	avg,
+	createHookManager,
+	createOrm,
+	eq,
+	max,
+	min,
+	schema,
+	sum,
+} from '@dbsp/core';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { createSqliteAdapter, openSqliteDatabase } from './index.js';
 import * as statementExecutor from './statement.js';
@@ -499,6 +508,41 @@ async function connectionFixture(
 		throw error;
 	}
 }
+
+test.each(['direct', 'worker'] as const)(
+	'registers all decimal aggregate functions on a %s connection',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) => {
+			database.exec(`CREATE TABLE prices (amount decimal_text(5,2));
+				INSERT INTO prices VALUES ('2.00'), ('10.00'), (NULL)`);
+		});
+		onTestFinished(() => fixture.dispose());
+		const orm = createOrm({
+			schema: schema({
+				prices: {
+					amount: { type: 'decimal', dbType: 'numeric(5,2)', nullable: true },
+				},
+			}),
+			adapter: fixture.adapter,
+		});
+		const read = orm
+			.select('prices')
+			.columns([
+				sum('amount').as('total'),
+				avg('amount').as('mean'),
+				min('amount').as('low'),
+				max('amount').as('high'),
+			]);
+		expect(await read.all()).toStrictEqual([
+			{
+				total: '12.00',
+				mean: '6.0000000000000000',
+				low: '2.00',
+				high: '10.00',
+			},
+		]);
+	},
+);
 
 test.each(['direct', 'worker'] as const)(
 	'runs raw SQL and plans through the %s connection queue',

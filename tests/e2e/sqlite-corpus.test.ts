@@ -82,6 +82,7 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 				id: { type: 'integer', primaryKey: true },
 				amount: { type: 'decimal', dbType: 'numeric(5,2)' },
 			},
+			decimal_samples: { name: 'text', value: 'decimal' },
 		},
 		{ prices: { indexes: [{ columns: ['amount'] }] } },
 	);
@@ -90,6 +91,7 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
 	await client.query(`CREATE TEMP TABLE peers (id integer PRIMARY KEY, amount numeric(5,2));
+		CREATE TEMP TABLE decimal_samples (name text, value numeric);
 		CREATE TEMP TABLE prices (
 		id integer PRIMARY KEY, band numeric(5,2), amount numeric(5,2),
 		wide numeric, bucket numeric(2,-3), active boolean, mirror numeric(6,3),
@@ -97,9 +99,17 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 	)`);
 	for (const statement of generateDDL(definition.model))
 		database.exec(statement);
-	const peers = "INSERT INTO peers VALUES (1, '5.00'), (2, '500.00')";
+	const peers = "INSERT INTO peers VALUES (1, '9.00'), (2, '500.00')";
 	await client.query(peers);
 	database.exec(peers);
+	const samples = `INSERT INTO decimal_samples VALUES
+		('third','1'),('third','0'),('third','0'),
+		('positive half','100000000000000000000'),('positive half','100000000000000000001'),
+		('negative half','-100000000000000000000'),('negative half','-100000000000000000001'),
+		('mixed zero','900719925474099300001.0010'),('mixed zero','-900719925474099300001.001'),
+		('mixed wide','900719925474099300001.0010'),('mixed wide','0.009')`;
+	await client.query(samples);
+	database.exec(samples);
 	const insert = database.prepare(
 		'INSERT INTO prices VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
 	);
@@ -120,8 +130,8 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		[4, '2.00', '7.99', '-9007199254740993.00000000000000002', '-1000', false],
 		[5, '2.00', '1.00', '1.0', '0', true],
 		[6, '2.00', '-12.00', '1.00', '-2000', false],
-		[7, '3.00', '999.99', '-0.01', '10000', true],
-		[8, '3.00', '999.99', '10', '10000', false],
+		[7, '10.00', '999.99', '-0.01', '10000', true],
+		[8, '10.00', '999.99', '10', '10000', false],
 	] as const) {
 		const [id, band, amount, wide, bucket, active] = row;
 		const mirror = mirrored[id - 1] ?? null;
@@ -156,6 +166,14 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		}) as const;
 	const rows = (...ids: number[]) => ids.map((id) => ({ id }));
 	const nullRange = not(between('amount', '1.005', null));
+	const inclusiveRange = between('amount', '1.000', '1.010');
+	const bandSign = `"substr"("prices"."band", 1, 1) <> '-'`;
+	const bandNegative = `"iif"(NOT ("substr"("prices"."band", 1, 1) <> '-'), "printf"('%06d', "instr"("ltrim"("prices"."band", '-') || '.', '.')) || "rtrim"("replace"("ltrim"("prices"."band", '-'), '.', ''), '0'), NULL)`;
+	const bandPositive = `"iif"("substr"("prices"."band", 1, 1) <> '-', "printf"('%06d', "instr"("ltrim"("prices"."band", '-') || '.', '.')) || "rtrim"("replace"("ltrim"("prices"."band", '-'), '.', ''), '0'), NULL)`;
+	const wideSign = `"substr"("prices"."wide", 1, 1) <> '-'`;
+	const wideNegative = `"iif"(NOT ("substr"("prices"."wide", 1, 1) <> '-'), "printf"('%06d', "instr"("ltrim"("prices"."wide", '-') || '.', '.')) || "rtrim"("replace"("ltrim"("prices"."wide", '-'), '.', ''), '0'), NULL)`;
+	const widePositive = `"iif"("substr"("prices"."wide", 1, 1) <> '-', "printf"('%06d', "instr"("ltrim"("prices"."wide", '-') || '.', '.')) || "rtrim"("replace"("ltrim"("prices"."wide", '-'), '.', ''), '0'), NULL)`;
+	const wideOrder = `${wideSign} ASC NULLS LAST, ${wideNegative} DESC NULLS FIRST, ${widePositive} ASC NULLS LAST`;
 	for (const orm of [pg, sqlite]) {
 		const read = orm.select('prices');
 		const ids = read.columns(['id']).orderBy('id');
@@ -163,6 +181,7 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			[eq('amount', '1.000'), rows(1, 5)],
 			[eq('amount', param('1.004')), []],
 			[neq('amount', '1.004'), rows(1, 2, 4, 5, 6, 7, 8)],
+			[neq('amount', '1.000'), rows(2, 4, 6, 7, 8)],
 			[gt('amount', param('1.005')), rows(2, 4, 7, 8)],
 			[exprRef('amount').gt(param('1.005')), rows(2, 4, 7, 8)],
 			[gte('amount', '1.01'), rows(2, 4, 7, 8)],
@@ -172,11 +191,17 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 				rows(1, 4, 5, 6, 7, 8),
 			],
 			[between('bucket', '999.999', '1999.999'), rows(1)],
+			[inclusiveRange, rows(1, 2, 5)],
 			[nullRange, rows(1, 5, 6)],
 			[eq('amount', exprRef('wide')), rows(5)],
 			[eq('amount', exprRef('mirror')), rows(1, 2, 7)],
+			[lt('amount', exprRef('mirror')), rows(5)],
 			[inArray('amount', ['1.000', '1.004']), rows(1, 5)],
 			[inArray('amount', ['1.004']), []],
+			[
+				{ ...inArray('amount', ['1.000', '1.004']), not: true },
+				rows(2, 4, 6, 7, 8),
+			],
 			[not(inArray('amount', ['1.000', '1.004', null])), []],
 			[isDistinctFrom('amount', param(null)), rows(1, 2, 4, 5, 6, 7, 8)],
 		] as const) {
@@ -192,15 +217,31 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		expect(
 			await read.columns(['id']).orderBy('wide', 'desc').orderBy('id').all(),
 		).toStrictEqual(rows(3, 2, 1, 8, 5, 6, 7, 4));
-		expect(
-			await read
-				.columns(['id'])
-				.distinctOn('band')
-				.orderBy('band')
-				.orderBy('wide', 'desc', { nulls: 'last' })
-				.orderBy('id')
-				.all(),
-		).toStrictEqual(rows(2, 5, 8));
+		const representative = read
+			.columns(['id'])
+			.distinctOn('band')
+			.orderBy('band')
+			.orderBy('wide', 'desc', { nulls: 'last' })
+			.orderBy('id');
+		const representativeDump = representative.dump();
+		expect([representativeDump.sql, representativeDump.params]).toStrictEqual([
+			orm === pg
+				? 'SELECT DISTINCT ON (band) prices.id FROM pg_temp.prices ORDER BY prices.band ASC, prices.wide DESC NULLS LAST, prices.id ASC'
+				: [
+						'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "prices"."band" ORDER BY',
+						`${bandSign} ASC NULLS LAST, ${bandNegative} DESC NULLS FIRST, ${bandPositive} ASC NULLS LAST,`,
+						`${wideSign} DESC NULLS LAST, ${wideNegative} ASC NULLS LAST, ${widePositive} DESC NULLS LAST,`,
+						'"prices"."id" ASC NULLS LAST) AS "__dbsp_rank",',
+						`${bandSign} AS "__dbsp_order_0", ${bandNegative} AS "__dbsp_order_1", ${bandPositive} AS "__dbsp_order_2",`,
+						`${wideSign} AS "__dbsp_order_3", ${wideNegative} AS "__dbsp_order_4", ${widePositive} AS "__dbsp_order_5",`,
+						'"prices"."id" AS "__dbsp_order_6", "prices"."id" FROM "main"."prices") AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1',
+						'ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST,',
+						'"__dbsp_ranked"."__dbsp_order_2" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_3" DESC NULLS LAST,',
+						'"__dbsp_ranked"."__dbsp_order_4" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_5" DESC NULLS LAST, "__dbsp_ranked"."__dbsp_order_6" ASC NULLS LAST',
+					].join(' '),
+			[],
+		]);
+		expect(await representative.all()).toStrictEqual(rows(2, 5, 8));
 		const sorted = read
 			.columns([exprRef('wide').as('true'), 'id'])
 			.where(lte('id', 4))
@@ -213,6 +254,26 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			.orderBy('id', 'desc')
 			.limit(4)
 			.offset(1);
+		const sortedDump = sorted.dump();
+		expect([sortedDump.sql, sortedDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						'SELECT wide AS "true", prices.id FROM pg_temp.prices WHERE prices.id <= $1 UNION ALL SELECT wide AS other, id AS "true" FROM pg_temp.prices WHERE prices.id > $2 ORDER BY "true" ASC NULLS FIRST, id DESC LIMIT 4 OFFSET 1',
+						[4, 4],
+					]
+				: [
+						[
+							'WITH "__dbsp_set_order"("__dbsp_set_value_0", "__dbsp_set_value_1") AS (SELECT "wide" AS "true", "prices"."id" FROM "main"."prices" WHERE "prices"."id" <= $1',
+							'UNION ALL SELECT "wide" AS "other", "id" AS "true" FROM "main"."prices" WHERE "prices"."id" > $2)',
+							'SELECT "__dbsp_set_value_0" AS "true", "__dbsp_set_value_1" AS "id" FROM "__dbsp_set_order"',
+							`ORDER BY "substr"("__dbsp_set_value_0", 1, 1) <> '-' ASC NULLS FIRST,`,
+							`"iif"(NOT ("substr"("__dbsp_set_value_0", 1, 1) <> '-'), "printf"('%06d', "instr"("ltrim"("__dbsp_set_value_0", '-') || '.', '.')) || "rtrim"("replace"("ltrim"("__dbsp_set_value_0", '-'), '.', ''), '0'), NULL) DESC NULLS FIRST,`,
+							`"iif"("substr"("__dbsp_set_value_0", 1, 1) <> '-', "printf"('%06d', "instr"("ltrim"("__dbsp_set_value_0", '-') || '.', '.')) || "rtrim"("replace"("ltrim"("__dbsp_set_value_0", '-'), '.', ''), '0'), NULL) ASC NULLS FIRST,`,
+							'2 DESC NULLS FIRST LIMIT 4 OFFSET 1',
+						].join(' '),
+						[4n, 4n],
+					],
+		);
 		expect(await sorted.all()).toStrictEqual([
 			{ true: '-9007199254740993.00000000000000002', id: 4 },
 			{ true: '-0.01', id: 7 },
@@ -255,7 +316,7 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 				unique: '-3.01',
 			},
 			{
-				band: '3.00',
+				band: '10.00',
 				total: '1999.98',
 				mean: '999.9900000000000000',
 				low: '999.99',
@@ -275,15 +336,24 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		]) {
 			expect(await totals.having(and(having, gt('n', 1))).all()).toStrictEqual([
 				{ band: '1.00', total: '2.01', n: 2n },
-				{ band: '3.00', total: '1999.98', n: 2n },
+				{ band: '10.00', total: '1999.98', n: 2n },
 			]);
 		}
+		expect(
+			await totals.having(and(gt('total', '2'), gt('n', 2))).all(),
+		).toStrictEqual([]);
+		expect(
+			await totals
+				.where(eq('id', 3))
+				.having(isDistinctFrom('total', param(null)))
+				.all(),
+		).toStrictEqual([]);
 		expect(
 			await totals.having(isDistinctFrom('total', param(null))).all(),
 		).toStrictEqual([
 			{ band: '1.00', total: '2.01', n: 2n },
 			{ band: '2.00', total: '-3.01', n: 3n },
-			{ band: '3.00', total: '1999.98', n: 2n },
+			{ band: '10.00', total: '1999.98', n: 2n },
 		]);
 		const named = orm
 			.withCte('totals')
@@ -292,11 +362,12 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 				from
 					.select('totals')
 					.columns(['band', 'total'])
-					.where(gt('total', '1000'))
+					.where(gt('total', '2'))
 					.orderBy('total'),
 			);
 		expect(await named.all()).toStrictEqual([
-			{ band: '3.00', total: '1999.98' },
+			{ band: '1.00', total: '2.01' },
+			{ band: '10.00', total: '1999.98' },
 		]);
 		const scalar = read
 			.where(eq('active', true))
@@ -314,8 +385,32 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			await read.columns([sum('amount').filter(positive).as('large')]).all(),
 		).toStrictEqual([{ large: '1999.98' }]);
 		expect(
+			await read.columns([sum('amount').filter(gt('id', 8)).as('empty')]).all(),
+		).toStrictEqual([{ empty: null }]);
+		expect(
+			await read
+				.where(eq('id', 1))
+				.columns([sum('amount').as('total', { js: 'number' })])
+				.all(),
+		).toStrictEqual([{ total: 1 }]);
+		expect(
 			await ids.where(exists('peer', { where: positive })).all(),
 		).toStrictEqual(rows(7, 8));
+		const peerTotal = orm
+			.select('peers')
+			.where(eq('id', outerRef('peer_id')))
+			.sum('amount')
+			.asExpr('total');
+		expect(
+			await read
+				.columns(['id', peerTotal])
+				.where(inArray('id', [1, 8]))
+				.orderBy('total', 'desc')
+				.all(),
+		).toStrictEqual([
+			{ id: 8, total: '500.00' },
+			{ id: 1, total: '9.00' },
+		]);
 		const windows = read
 			.columns([
 				'id',
@@ -324,6 +419,13 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 				wAvg('amount').orderBy('wide').as('mean'),
 			])
 			.orderBy('id');
+		const windowDump = windows.dump();
+		expect([windowDump.sql, windowDump.params]).toStrictEqual([
+			orm === pg
+				? 'SELECT prices.id, rank() OVER (ORDER BY prices.wide ASC) AS position, sum(prices.amount) OVER (ORDER BY prices.wide ASC) AS total, avg(prices.amount) OVER (ORDER BY prices.wide ASC) AS mean FROM pg_temp.prices ORDER BY prices.id ASC'
+				: `SELECT "prices"."id", "rank"() OVER (ORDER BY ${wideOrder}) AS "position", "dbsp_decimal_sum"("prices"."amount") OVER (ORDER BY ${wideOrder}) AS "total", "dbsp_decimal_avg"("prices"."amount") OVER (ORDER BY ${wideOrder}) AS "mean" FROM "main"."prices" ORDER BY "prices"."id" ASC NULLS LAST`,
+			[],
+		]);
 		expect(await windows.all()).toStrictEqual([
 			{ id: 1, position: 6n, total: '1997.97', mean: '332.9950000000000000' },
 			{ id: 2, position: 7n, total: '1998.98', mean: '285.5685714285714286' },
@@ -333,6 +435,22 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			{ id: 6, position: 3n, total: '996.98', mean: '249.2450000000000000' },
 			{ id: 7, position: 2n, total: '1007.98', mean: '503.9900000000000000' },
 			{ id: 8, position: 5n, total: '1996.97', mean: '399.3940000000000000' },
+		]);
+		expect(
+			await read
+				.columns(['id', wSum('amount').orderBy('wide').as('total')])
+				.orderBy('total')
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([
+			{ id: 4, total: '7.99' },
+			{ id: 5, total: '996.98' },
+			{ id: 6, total: '996.98' },
+			{ id: 7, total: '1007.98' },
+			{ id: 8, total: '1996.97' },
+			{ id: 1, total: '1997.97' },
+			{ id: 2, total: '1998.98' },
+			{ id: 3, total: '1998.98' },
 		]);
 		const afterWindow = orm
 			.withCte('running')
@@ -345,6 +463,37 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			);
 		expect(await afterWindow.all()).toStrictEqual([
 			{ id: 8, total: '1998.98' },
+		]);
+		expect(
+			await read
+				.columns([sum('bucket').as('total'), avg('bucket').as('mean')])
+				.all(),
+		).toStrictEqual([{ total: '20000', mean: '2857.1428571428571429' }]);
+		expect(
+			await orm
+				.select('decimal_samples')
+				.columns(['name', sum('value').as('total'), avg('value').as('mean')])
+				.groupBy(['name'])
+				.orderBy('name')
+				.all(),
+		).toStrictEqual([
+			{
+				name: 'mixed wide',
+				total: '900719925474099300001.0100',
+				mean: '450359962737049650000.5050',
+			},
+			{ name: 'mixed zero', total: '0.0000', mean: '0.00000000000000000000' },
+			{
+				name: 'negative half',
+				total: '-200000000000000000001',
+				mean: '-100000000000000000001',
+			},
+			{
+				name: 'positive half',
+				total: '200000000000000000001',
+				mean: '100000000000000000001',
+			},
+			{ name: 'third', total: '1', mean: '0.33333333333333333333' },
 		]);
 	}
 	const lookup = sqlite
@@ -402,6 +551,15 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		`${fromPrices} WHERE NOT (${expectedComparison('>=', '$1')} AND ${expectedComparison('<=', '$2')})`,
 		['1.005', null],
 	]);
+	const inclusive = sqlite
+		.select('prices')
+		.columns(['id'])
+		.where(inclusiveRange)
+		.dump();
+	expect([inclusive.sql, inclusive.params]).toStrictEqual([
+		`${fromPrices} WHERE ${expectedComparison('>=', '$1')} AND ${expectedComparison('<=', '$2')}`,
+		['1.000', '1.010'],
+	]);
 	const wide = '"prices"."wide"';
 	const ordered = order.dump();
 	expect([ordered.sql, ordered.params]).toStrictEqual([
@@ -446,6 +604,11 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			.orderBy('amount')
 			.all(),
 	).rejects.toThrow(/JavaScript number/i);
+	const impreciseTotal = sqlite
+		.select('decimal_samples')
+		.where(eq('name', 'mixed wide'))
+		.columns([sum('value').as('total', { js: 'number' })]);
+	await expect(impreciseTotal.all()).rejects.toThrow(/JavaScript number/i);
 	const prepare = vi.spyOn(database, 'prepare');
 	const read = sqlite.select('prices').columns(['id']);
 	for (const [condition, message] of [
@@ -469,6 +632,10 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		[
 			gt('amount', param('not a decimal')),
 			'Expected a finite SQLite decimal comparison value.',
+		],
+		[
+			gt('amount', exprRef('id')),
+			'Comparison or ordering of decimal column "amount"',
 		],
 	] as const)
 		await expect(read.where(condition).all()).rejects.toThrow(message);

@@ -946,7 +946,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `eq`, `gt`, `lt`, `isDistinctFrom`, `isNull`, `and`, `or`, `not` | SQL scalar comparisons, `IS DISTINCT FROM`, NULL tests and Boolean predicates | Same operators for admitted scalar types and storage | Available by type |
 | `defaultFilters`, `.withoutDefaultFilters()` | Adds the issuing read's predicates to WHERE and relation scope | Same plan and predicate injection on admitted reads | Available by query shape |
 | `like`, case-insensitive `like` | `LIKE`, `ILIKE` with PostgreSQL collation rules | `GLOB` translation for binary matching and an adapter case-insensitive function. Locale rules can differ | Available with documented boundaries |
-| `inArray`, `notInArray`, scalar `any` | `IN`, `NOT IN`, `= ANY` | Typed membership with `json_each` and preserved SQL NULL semantics | Available by operand shape |
+| `inArray`, `not(inArray(...))`, scalar `any` | `IN`, negated membership, `= ANY` | Typed membership with `json_each` and preserved SQL NULL semantics | Available by operand shape |
 | `.orderBy()`, `.limit()`, `.offset()` | `ORDER BY employees.name DESC LIMIT 2 OFFSET 1` | SQLite ORDER/LIMIT/OFFSET with explicit NULL placement. An offset without a limit uses `LIMIT -1` | Available for admitted order expressions |
 | `.paginate({ withCount: false })` | Limited read with one extra row | Same limited read strategy | Available |
 | `.paginate()` with a total | Count the logical row source with `COUNT(*)` | The automatic page total is unavailable. Use `.paginate({ withCount: false })` | Counted shape refused |
