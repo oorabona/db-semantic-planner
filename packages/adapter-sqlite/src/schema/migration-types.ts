@@ -38,19 +38,25 @@ export interface SqliteMigrateOptions {
 }
 
 export interface SqliteMigrationLoss {
-	readonly type: 'table' | 'column' | 'index' | 'trigger';
+	readonly type: 'table' | 'column' | 'index' | 'trigger' | 'constraint';
 	readonly table: string;
 	readonly name: string;
 	readonly definition: string | null;
 }
 
 export interface SqliteMigrateDdlStep {
-	readonly kind: SqliteSchemaDiff['changes'][number]['kind'];
+	readonly kind: SqliteSchemaDiff['changes'][number]['kind'] | 'rebuild_table';
 	readonly table: string;
 	readonly column?: string;
 	readonly object?: string;
 	readonly sql: string;
 	readonly losses?: readonly SqliteMigrationLoss[];
+	readonly changes?: readonly Pick<
+		SqliteSchemaDiff['changes'][number],
+		'kind' | 'column' | 'details'
+	>[];
+	readonly foreignKeyActions?: 'guarded-until-commit';
+	readonly foreignKeyChecks?: 'before-commit';
 }
 
 export type SqliteMigratePlannedStep =

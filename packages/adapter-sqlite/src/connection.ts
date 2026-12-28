@@ -80,21 +80,36 @@ function hasSqliteCode(error: unknown, code: number): boolean {
 	);
 }
 
+type RebuildPragma =
+	| 'foreign_keys'
+	| 'legacy_alter_table'
+	| 'recursive_triggers';
+
+function readFlag(database: DatabaseSync, pragma: RebuildPragma): 0 | 1 {
+	const value = database.prepare(`PRAGMA ${pragma}`).get()?.[pragma];
+	if (value === 0 || value === 1) return value;
+	throw new Error(`SQLite did not return PRAGMA ${pragma}.`);
+}
+
+function setFlag(database: DatabaseSync, pragma: RebuildPragma, value: 0 | 1) {
+	if (readFlag(database, pragma) === value) return;
+	database.exec(`PRAGMA ${pragma} = ${value}`);
+	if (readFlag(database, pragma) !== value)
+		throw new Error(`SQLite did not set PRAGMA ${pragma} to ${value}.`);
+}
+
 export function borrowSqliteConnection(
 	database: DatabaseSync,
 ): SqliteConnection {
-	let connection = connections.get(database);
-	connection?.assertUsable();
-	if (database.prepare('PRAGMA foreign_keys').get()?.foreign_keys !== 1) {
-		throw new Error(
-			'Run PRAGMA foreign_keys = ON before lending this SQLite connection.',
-		);
+	const cached = connections.get(database);
+	if (cached) {
+		cached.assertLendable();
+		return cached;
 	}
-	if (!connection) {
-		registerSqliteReadFunctions(database);
-		connection = new SqliteConnection(database);
-		connections.set(database, connection);
-	}
+	const connection = new SqliteConnection(database);
+	connection.assertLendable();
+	registerSqliteReadFunctions(database);
+	connections.set(database, connection);
 	return connection;
 }
 
@@ -104,11 +119,20 @@ export class SqliteConnection {
 	private checkedLockSchemaVersion: number | undefined;
 	private lockReadOnly = false;
 	private unusable?: Error;
+	private rebuilding = false;
 
 	constructor(readonly database: DatabaseSync) {}
 
 	assertUsable(): void {
 		if (this.unusable) throw this.unusable;
+	}
+
+	assertLendable(): void {
+		this.assertUsable();
+		if (!this.rebuilding && readFlag(this.database, 'foreign_keys') !== 1)
+			throw new Error(
+				'Run PRAGMA foreign_keys = ON before lending this SQLite connection.',
+			);
 	}
 
 	private admission(scope: SqliteScope | undefined): Queue {
@@ -235,6 +259,94 @@ export class SqliteConnection {
 				? this.savepoint(parent.root, callback)
 				: this.rootTransaction(settings, callback),
 		);
+	}
+
+	async migrationWriter<T>(
+		lockTimeoutMs: number,
+		callback: (
+			scope: SqliteScope,
+			rebuild: boolean,
+		) => Promise<{ result: T } | { switchMode: true }>,
+	): Promise<T> {
+		return this.admission(undefined).add(async () => {
+			const deadline = performance.now() + lockTimeoutMs;
+			const switchMode = Symbol();
+			let rebuild = false;
+			for (let attempt = 0; ; attempt++) {
+				const wait =
+					attempt === 0
+						? lockTimeoutMs
+						: Math.max(0, Math.floor(deadline - performance.now()));
+				const run = async (scope: SqliteScope) => {
+					const outcome = await callback(scope, rebuild);
+					if ('switchMode' in outcome) throw switchMode;
+					return outcome.result;
+				};
+				try {
+					return await (rebuild
+						? this.rebuildWriter(wait, run)
+						: this.rootTransaction(
+								{ readOnly: false, lockTimeoutMs: wait },
+								run,
+							));
+				} catch (error) {
+					if (error !== switchMode) throw error;
+				}
+				if (attempt >= 2 && performance.now() >= deadline)
+					throw new Error(
+						`SQLite migration could not select a stable writer mode within lockTimeoutMs (${lockTimeoutMs}).`,
+					);
+				rebuild = !rebuild;
+			}
+		});
+	}
+
+	private async rebuildWriter<T>(
+		lockTimeoutMs: number,
+		callback: (scope: SqliteScope) => Promise<T>,
+	): Promise<T> {
+		this.checkRootConnection();
+		this.assertLendable();
+		const previous = {
+			foreign_keys: readFlag(this.database, 'foreign_keys'),
+			legacy_alter_table: readFlag(this.database, 'legacy_alter_table'),
+			recursive_triggers: readFlag(this.database, 'recursive_triggers'),
+		} as const;
+		this.rebuilding = true;
+		let outcome: { result: T } | { error: unknown };
+		try {
+			setFlag(this.database, 'foreign_keys', 0);
+			setFlag(this.database, 'legacy_alter_table', 1);
+			outcome = {
+				result: await this.rootTransaction(
+					{ readOnly: false, lockTimeoutMs },
+					callback,
+				),
+			};
+		} catch (error) {
+			outcome = { error };
+		}
+		const failures: unknown[] = [];
+		for (const pragma of Object.keys(previous) as (keyof typeof previous)[]) {
+			try {
+				setFlag(this.database, pragma, previous[pragma]);
+			} catch (error) {
+				failures.push(error);
+			}
+		}
+		this.rebuilding = false;
+		if (failures.length > 0) {
+			if ('error' in outcome)
+				throw this.markUnusable([outcome.error, ...failures]);
+			const failure = new AggregateError(
+				failures,
+				'SQLite migration committed and connection settings could not be restored. Close this connection and create a new DatabaseSync and adapter.',
+			);
+			this.unusable = failure;
+			throw failure;
+		}
+		if ('error' in outcome) throw outcome.error;
+		return outcome.result;
 	}
 
 	private async runScope<T>(

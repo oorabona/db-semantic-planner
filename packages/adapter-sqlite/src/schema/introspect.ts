@@ -21,14 +21,14 @@ import {
 } from './sql.js';
 import { columnStorage, guardName, readColumnType } from './storage.js';
 
-interface TableRow {
+export interface TableRow {
 	readonly name: string;
 	readonly type: string;
 	readonly wr: number;
 	readonly strict: number;
 }
 
-interface ColumnRow {
+export interface ColumnRow {
 	readonly name: string;
 	readonly type: string;
 	readonly notnull: number;
@@ -37,14 +37,14 @@ interface ColumnRow {
 	readonly hidden: number;
 }
 
-interface IndexRow {
+export interface IndexRow {
 	readonly name: string;
 	readonly origin: 'c' | 'pk' | 'u';
 	readonly unique: number;
 	readonly partial: number;
 }
 
-interface IndexTerm {
+export interface IndexTerm {
 	readonly name: string | null;
 	readonly cid: number;
 	readonly seqno: number;
@@ -53,7 +53,7 @@ interface IndexTerm {
 	readonly key: number;
 }
 
-interface ForeignKeyRow {
+export interface ForeignKeyRow {
 	readonly id: number;
 	readonly seq: number;
 	readonly table: string;
@@ -154,7 +154,7 @@ function catalogueStatement(
 	return statement;
 }
 
-function pragma<Row>(
+export function pragma<Row>(
 	database: DatabaseSync,
 	name:
 		| 'table_list'

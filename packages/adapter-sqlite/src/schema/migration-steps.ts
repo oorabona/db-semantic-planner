@@ -195,6 +195,7 @@ export async function applyApplicationSteps<T extends SchemaDefinition>(
 	writes: {
 		beforeWrite: () => Promise<void>;
 		writeReceipt: (step: Step<T>) => Promise<void>;
+		guardWrites?: (apply: () => Promise<void>) => Promise<void>;
 	},
 ): Promise<string[]> {
 	const applied: string[] = [];
@@ -207,7 +208,10 @@ export async function applyApplicationSteps<T extends SchemaDefinition>(
 			continue;
 		await writes.beforeWrite();
 		try {
-			await tx.transaction(async (scoped) => step.apply(scoped as OrmOf<T>));
+			const apply = () =>
+				tx.transaction(async (scoped) => step.apply(scoped as OrmOf<T>));
+			if (writes.guardWrites) await writes.guardWrites(apply);
+			else await apply();
 		} catch (cause) {
 			throw failed(step.id, cause);
 		}
