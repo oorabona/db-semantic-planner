@@ -56,6 +56,7 @@ export interface SqliteMigrateDdlStep {
 		'kind' | 'column' | 'details'
 	>[];
 	readonly foreignKeyActions?: 'guarded-until-commit';
+	readonly foreignKeyChecks?: 'before-commit';
 }
 
 export type SqliteMigratePlannedStep =

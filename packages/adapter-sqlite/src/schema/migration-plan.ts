@@ -861,6 +861,7 @@ export function planNativeMigration(
 				details,
 			})),
 			foreignKeyActions: 'guarded-until-commit',
+			foreignKeyChecks: 'before-commit',
 			...(losses.length && { losses }),
 			rebuild: replacement,
 		};

@@ -138,9 +138,11 @@ column retirement selects its retained columns explicitly.
 Automatic `CASCADE`, `SET NULL`, and `SET DEFAULT` actions are suspended
 during application steps in a rebuild. A guard refuses to modify a referenced
 parent key while a child still needs one of those actions or `RESTRICT`.
-Write the child effects first. A step that depends on immediate foreign-key
-behavior can run in a preceding migration. The migration checks all
-references before committing the rebuild.
+Write the child effects first. `NO ACTION` and child-side reference checks
+wait until the end of the rebuild. An INSERT can create the child before
+its parent during an application step. A step that depends on immediate
+foreign-key behavior can run in a preceding migration. The migration checks
+all references before committing the rebuild.
 Foreign-key actions across different child tables of the same parent can run
 in a different order after a rebuild.
 

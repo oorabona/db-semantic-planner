@@ -1425,6 +1425,7 @@ describe('SQLite migration', () => {
 					kind: 'rebuild_table',
 					table: 'employees',
 					foreignKeyActions: 'guarded-until-commit',
+					foreignKeyChecks: 'before-commit',
 					changes: [{ kind: 'add_column', column: 'alias' }],
 				},
 			],
@@ -2342,10 +2343,21 @@ describe('SQLite table replacement', () => {
 		['delete', 'DELETE FROM employees WHERE id = 1', false],
 		['aliased update', 'UPDATE employees SET rowid = 2 WHERE id = 1', false],
 		['replacement', "INSERT OR REPLACE INTO employees VALUES (1,'Bea')", false],
-		['same-value update', 'UPDATE employees SET rowid = 1 WHERE id = 1', true],
+		[
+			'same-value update',
+			'UPDATE employees SET rowid = 1 WHERE id = 1',
+			true,
+			'temp',
+		],
+		[
+			'main-owned temporary trigger',
+			'UPDATE employees SET rowid = 1 WHERE id = 1',
+			false,
+			'main',
+		],
 	] as const)(
 		'guards SQLite FK actions during an application %s',
-		async (_name, update, allowed) => {
+		async (_name, update, allowed, tempOwner?: 'main' | 'temp') => {
 			const database = fixture({ onTestFinished }, { empty: true });
 			for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
 			database.exec(`
@@ -2355,6 +2367,14 @@ describe('SQLite table replacement', () => {
 			INSERT INTO badges VALUES (1,1);
 			CREATE TRIGGER apply_event AFTER INSERT ON events BEGIN ${update}; END;
 		`);
+			if (tempOwner)
+				database.exec(`
+					CREATE TEMP TABLE events(id INT);
+					CREATE TEMP TABLE observations(id INT);
+					CREATE TEMP TRIGGER observe_temp AFTER INSERT ON ${tempOwner}.events BEGIN
+						INSERT INTO observations VALUES(NEW.id);
+					END;
+				`);
 			const before = catalogue(database);
 			const program: SqliteMigrateProgram<typeof guardProgram.definition> = {
 				schema: guardProgram,
@@ -2381,11 +2401,18 @@ describe('SQLite table replacement', () => {
 					],
 				});
 				expect(rows(database, 'events')).toStrictEqual([{ id: 1 }]);
+				expect(
+					database.prepare('SELECT * FROM temp.observations').all(),
+				).toStrictEqual([]);
 			} else {
 				await expect(operation).rejects.toMatchObject({
 					code: 'application-step-failed',
 					address: { stepId: 'guarded-write' },
-					message: expect.stringContaining('Write the child effects first.'),
+					message: expect.stringContaining(
+						tempOwner === 'main'
+							? 'a temporary trigger may write outside the checked schema'
+							: 'Write the child effects first.',
+					),
 				});
 				expect(catalogue(database)).toStrictEqual(before);
 				expect(rows(database, 'events')).toStrictEqual([]);
@@ -2406,8 +2433,9 @@ describe('SQLite table replacement', () => {
 			expect(
 				database
 					.prepare("SELECT name FROM temp.sqlite_schema WHERE type = 'trigger'")
-					.all(),
-			).toStrictEqual([]);
+					.all()
+					.map((row) => ({ ...row })),
+			).toStrictEqual(tempOwner ? [{ name: 'observe_temp' }] : []);
 		},
 	);
 
@@ -2731,29 +2759,33 @@ describe('SQLite table replacement', () => {
 				},
 			],
 		});
-		await Promise.race([entered, migrating]);
 		let observed = false;
 		let settingReads = 0;
-		database.setAuthorizer((action, name, value) => {
-			if (
-				action === constants.SQLITE_PRAGMA &&
-				name === 'foreign_keys' &&
-				value === null
-			)
-				settingReads++;
-			return constants.SQLITE_OK;
-		});
-		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(0);
-		expect(settingReads).toBe(1);
-		const queued = migrateSqlite(
-			database,
-			{ schema: target },
-			{ mode: 'check' },
-		).finally(() => {
-			observed = true;
-		});
-		const completed = Promise.all([migrating, queued]);
+		const pending: Promise<unknown>[] = [migrating];
+		let completed = Promise.allSettled(pending);
 		try {
+			await Promise.race([entered, migrating]);
+			database.setAuthorizer((action, name, value) => {
+				if (
+					action === constants.SQLITE_PRAGMA &&
+					name === 'foreign_keys' &&
+					value === null
+				)
+					settingReads++;
+				return constants.SQLITE_OK;
+			});
+			expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
+				0,
+			);
+			expect(settingReads).toBe(1);
+			pending.push(
+				migrateSqlite(database, { schema: target }, { mode: 'check' }).finally(
+					() => {
+						observed = true;
+					},
+				),
+			);
+			completed = Promise.allSettled(pending);
 			await new Promise<void>((resolve) => setImmediate(resolve));
 			expect(observed).toBe(false);
 			expect(settingReads).toBe(1);
@@ -2765,7 +2797,7 @@ describe('SQLite table replacement', () => {
 				database.setAuthorizer(null);
 			}
 		}
-		expect(await completed).toStrictEqual([
+		expect(await Promise.all(pending)).toStrictEqual([
 			{
 				kind: 'applied',
 				applied: [

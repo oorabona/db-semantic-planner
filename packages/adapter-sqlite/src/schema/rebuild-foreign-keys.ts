@@ -244,13 +244,14 @@ function requireCompatibleTriggers(
 		)
 		.all()
 		.find(({ tbl_name, sql }) => {
+			const owner =
+				typeof sql === 'string' && typeof tbl_name === 'string'
+					? qualifiedTriggerOwner(sql, tbl_name)
+					: undefined;
+			if (owner?.schema === 'temp') return false;
 			if (main.length > 0) return true;
 			if (typeof tbl_name !== 'string' || !writable.has(sqliteName(tbl_name)))
 				return false;
-			const owner =
-				typeof sql === 'string'
-					? qualifiedTriggerOwner(sql, tbl_name)
-					: undefined;
 			return owner === undefined || owner.schema === 'main';
 		});
 	if (temp)
