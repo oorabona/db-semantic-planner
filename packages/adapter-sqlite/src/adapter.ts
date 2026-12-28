@@ -31,6 +31,7 @@ import {
 } from './query.js';
 import { readSqliteRows, type SqliteReadProjection } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
+import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { compileSqliteUnionAll } from './union-all.js';
 import type { SqliteValue } from './values/encode.js';
 import { compileSqliteWrite } from './write.js';
@@ -70,6 +71,13 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	readonly dbCasing = 'preserve';
 	readonly capabilities = capabilities;
 	readonly dialectCapabilities = SQLITE_CAPABILITIES;
+
+	schemaFeatureAdmission(model: ModelIR) {
+		return {
+			adapter: this.dialectCapabilities.name,
+			unsupported: unsupportedSqliteSchemaFeatures(model),
+		};
+	}
 
 	constructor(
 		private readonly connection: SqliteConnection,

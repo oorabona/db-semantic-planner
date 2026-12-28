@@ -21,7 +21,10 @@ import {
 	type ObserverErrorHandler,
 } from './hooks.js';
 import { stageModelSnapshots } from './model-snapshot.js';
-import { negotiateFeatures } from './negotiate-features.js';
+import {
+	applySchemaFeaturePolicy,
+	negotiateFeatures,
+} from './negotiate-features.js';
 import { createOrmInstance } from './orm-instance.js';
 import type {
 	DefaultFilters,
@@ -297,16 +300,17 @@ export function createOrm<T extends SchemaDefinition>(
 			}
 		}
 
-		// CAPS-003: Feature negotiation — cross-check ModelIR against adapter capabilities
-		if (executionAdapter?.dialectCapabilities) {
-			const result = negotiateFeatures(
-				model,
-				executionAdapter.dialectCapabilities,
-				unsupportedFeatures ?? 'warning',
-			);
-			for (const w of result.warnings) {
-				console.warn(`[dbsp] ${w.message}`);
-			}
+		const profile = executionAdapter?.dialectCapabilities;
+		const behavior = unsupportedFeatures ?? 'warning';
+		const admission = executionAdapter?.schemaFeatureAdmission?.(
+			model,
+			profile ?? (compiler ? adapter?.dialectCapabilities : undefined),
+		);
+		const negotiation = admission
+			? applySchemaFeaturePolicy(admission, behavior)
+			: profile && negotiateFeatures(model, profile, behavior);
+		for (const warning of negotiation?.warnings ?? []) {
+			console.warn(`[dbsp] ${warning.message}`);
 		}
 
 		// E17b: Freeze hook manager on ORM creation — no hooks can be added after

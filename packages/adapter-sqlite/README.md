@@ -89,6 +89,33 @@ A translated `now()` uses SQLite's statement clock, so two writes in one
 transaction can receive different times. Generated clock values use six
 fractional places with SQLite's millisecond precision.
 
+## Check schema features in strict mode
+
+Pass `unsupportedFeatures: 'error'` to `createOrm` to stop on the first
+unsupported declaration. SQLite accepts ordinary table CHECK constraints,
+explicit BINARY collations, ordinary BTREE and partial indexes, and native
+foreign-key update actions. For example, open an ORM with a partial unique
+index that applies to employees with a positive ID.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, generateDDL, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const employees = schema(
+  { employees: { id: { type: 'integer', primaryKey: true }, label: 'text' } },
+  { employees: { indexes: [{ name: 'active_label', columns: ['label'], unique: true, where: 'id > 0' }] } },
+);
+const database = openSqliteDatabase();
+try {
+  for (const statement of generateDDL(employees.model)) database.exec(statement);
+  const orm = createOrm({ schema: employees, adapter: createSqliteAdapter(database), unsupportedFeatures: 'error' });
+  await orm.insert('employees').values({ id: 1, label: 'Ada' }).execute();
+  console.log(JSON.stringify(await orm.select('employees').all()));
+} finally {
+  database.close();
+}
+```
+
 ## Read rows
 
 A wildcard returns the columns SQLite includes in `SELECT *`. The adapter

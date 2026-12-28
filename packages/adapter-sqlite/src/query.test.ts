@@ -2051,7 +2051,7 @@ test('uses binary equality for a declared BINARY conflict key', async () => {
 		const orm = createOrm({
 			model,
 			adapter: createSqliteAdapter(database),
-			unsupportedFeatures: 'ignore',
+			unsupportedFeatures: 'error',
 		});
 		const write = orm
 			.upsert('choices')

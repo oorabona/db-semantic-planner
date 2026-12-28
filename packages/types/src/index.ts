@@ -53,6 +53,7 @@ export type {
 	RawSqlAdapter,
 	SchemaChange,
 	SchemaDiff,
+	SchemaFeatureAdmission,
 	StreamingAdapter,
 	TableDDLGeneratorAdapter,
 	TransactionalAdapter,
@@ -61,6 +62,7 @@ export type {
 	TranslationContext,
 	TruncateOptions,
 	UnsupportedFeatureBehavior,
+	UnsupportedSchemaFeature,
 	VacuumOptions,
 } from './adapter.js';
 // Bigint read-side conversion helper

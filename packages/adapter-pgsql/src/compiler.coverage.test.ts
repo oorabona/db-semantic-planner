@@ -32,7 +32,7 @@ import {
 	subquery,
 	wCount,
 } from '@dbsp/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from './pgsql-adapter.js';
 
 function createCompileOrm(
@@ -55,6 +55,72 @@ function withDialect(adapter, capabilities) {
 	});
 	return wrapped;
 }
+
+it.each(['live', 'captured', 'live without a captured'])(
+	'uses the %s PostgreSQL profile for schema admission',
+	(mode) => {
+		const definition = schema(
+			{ employees: { id: 'integer' } },
+			undefined,
+			undefined,
+			{
+				enums: { mood: ['ok'] },
+				extensions: [{ name: 'hstore', schema: 'public' }],
+			},
+		);
+		const original = createPgCompileOnlyAdapter({ model: definition.model });
+		const restricted = {
+			supportsDDLEnumTypes: false,
+			supportsDDLExtensions: false,
+		};
+		const adapter =
+			mode === 'captured'
+				? Object.create(original)
+				: withDialect(original, restricted);
+		if (mode !== 'live') {
+			Object.assign(adapter, {
+				captureCompiler(captureModel) {
+					const compiler = original.captureCompiler(captureModel);
+					if (!compiler)
+						throw new Error(
+							'Expected the stock PostgreSQL compiler to capture.',
+						);
+					return Object.create(compiler, {
+						dialectCapabilities: {
+							value:
+								mode === 'captured'
+									? { ...compiler.dialectCapabilities, ...restricted }
+									: undefined,
+						},
+					});
+				},
+				schemaFeatureAdmission(model, profile) {
+					return original.schemaFeatureAdmission(model, profile);
+				},
+			});
+		}
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		onTestFinished(() => warn.mockRestore());
+		expect(() =>
+			createOrm({ schema: definition, adapter, unsupportedFeatures: 'error' }),
+		).toThrow(
+			expect.objectContaining({
+				name: 'UnsupportedFeatureError',
+				adapter: 'postgresql',
+				feature: 'enum',
+				element: 'mood',
+			}),
+		);
+		expect(warn).not.toHaveBeenCalled();
+		createOrm({ schema: definition, adapter });
+		expect(warn.mock.calls).toStrictEqual([
+			['[dbsp] Unsupported feature "enum" on adapter "postgresql" for "mood"'],
+			[
+				'[dbsp] Unsupported feature "extension" on adapter "postgresql" for "hstore"',
+			],
+		]);
+	},
+);
 
 const coverageDb = schema({
 	jobs: { id: 'integer' },

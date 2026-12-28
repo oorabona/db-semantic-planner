@@ -195,6 +195,88 @@ describe('dialectCapabilities', () => {
 				createOrm({ model, adapter, unsupportedFeatures: 'error' }),
 			).toThrow(expect.objectContaining({ name: 'UnsupportedFeatureError' }));
 		});
+
+		it('accepts an empty adapter admission even when the profile would refuse', () => {
+			const admission = vi.fn(() => ({ adapter: 'custom', unsupported: [] }));
+			const custom = Object.assign(createMockAdapter(), {
+				dialectCapabilities: adapter.dialectCapabilities,
+				schemaFeatureAdmission: admission,
+			});
+			expect(
+				createOrm({ model, adapter: custom, unsupportedFeatures: 'error' }),
+			).toBeDefined();
+			expect(admission).toHaveBeenCalledWith(
+				model,
+				adapter.dialectCapabilities,
+			);
+		});
+
+		it('applies overrides lazily and publishes warnings after successful admission', (test) => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			test.onTestFinished(() => warn.mockRestore());
+			const pulled: string[] = [];
+			const readElements: string[] = [];
+			const custom = Object.assign(createMockAdapter(), {
+				dialectCapabilities: undefined,
+				schemaFeatureAdmission: () => ({
+					adapter: 'custom',
+					unsupported: {
+						*[Symbol.iterator]() {
+							pulled.push('extension');
+							yield { feature: 'extension', element: 'vector' };
+							pulled.push('collation');
+							yield {
+								feature: 'collation',
+								get element() {
+									readElements.push('users.name');
+									return 'users.name';
+								},
+							};
+							pulled.push('sequence');
+							yield { feature: 'sequence', element: 'user_ids' };
+						},
+					},
+				}),
+			});
+			expect(() =>
+				createOrm({
+					model,
+					adapter: custom,
+					unsupportedFeatures: {
+						default: 'warning',
+						overrides: { collation: 'error' },
+					},
+				}),
+			).toThrow(
+				expect.objectContaining({
+					name: 'UnsupportedFeatureError',
+					feature: 'collation',
+					adapter: 'custom',
+					element: 'users.name',
+				}),
+			);
+			expect(pulled).toStrictEqual(['extension', 'collation']);
+			expect(warn).not.toHaveBeenCalled();
+			pulled.length = 0;
+			createOrm({
+				model,
+				adapter: custom,
+				unsupportedFeatures: {
+					default: 'warning',
+					overrides: { collation: 'ignore' },
+				},
+			});
+			expect(pulled).toStrictEqual(['extension', 'collation', 'sequence']);
+			expect(readElements).toStrictEqual(['users.name']);
+			expect(warn.mock.calls).toStrictEqual([
+				[
+					'[dbsp] Unsupported feature "extension" on adapter "custom" for "vector"',
+				],
+				[
+					'[dbsp] Unsupported feature "sequence" on adapter "custom" for "user_ids"',
+				],
+			]);
+		});
 	});
 
 	it('should use adapter dialectCapabilities when available', () => {

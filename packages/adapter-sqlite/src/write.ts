@@ -27,6 +27,7 @@ import { deferredWrite, sqliteMutationCompiler } from './query.js';
 import type { SqliteReadProjection } from './read.js';
 import { checkSqliteAssignment, checkSqliteExpressions } from './refusals.js';
 import { renderDefault } from './schema/defaults.js';
+import { unsupportedCollation } from './schema/feature-admission.js';
 import { hasUniqueKey } from './schema/introspect.js';
 import { keyColumnProblem } from './schema/keys.js';
 import { classifySqliteColumn } from './values/column-type.js';
@@ -129,10 +130,7 @@ function validateConflictTarget(
 		writeColumn(table, name, 'upsert'),
 	);
 	for (const column of columns) {
-		if (
-			column.collation !== undefined &&
-			foldSqliteIdentifier(column.collation) !== 'binary'
-		)
+		if (unsupportedCollation(column.collation))
 			throw new InvalidOperationError(
 				'upsert',
 				'Use a conflict key whose columns have the same equality rules on SQLite and PostgreSQL.',

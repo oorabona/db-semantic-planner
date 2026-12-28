@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { createOrm, ref, schema } from '@dbsp/core';
+import { createOrm, eq, ModelIRImpl, ref, schema } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
 	compareSchemata,
@@ -59,6 +59,257 @@ it('runs the computed reads README example using the package exports', () => {
 	expect(runReadmeExample('Compute labels and integer values')).toStrictEqual([
 		{ id: 1, label: 'client', span: 6 },
 	]);
+});
+
+it('runs the strict schema admission README example', () => {
+	expect(
+		runReadmeExample('Check schema features in strict mode'),
+	).toStrictEqual([{ id: 1, label: 'Ada' }]);
+});
+
+describe('SQLite schema feature admission', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema({
+		departments: { id },
+		employees: { id, department_id: 'integer', label: 'text' },
+	});
+	const department = definition.model.tables.get('departments')!;
+	const employee = definition.model.tables.get('employees')!;
+	const cascade = {
+		columns: ['department_id'],
+		references: { table: 'departments', columns: ['id'] },
+		onUpdate: 'CASCADE',
+	} as const;
+	const partial = {
+		name: 'active_label',
+		columns: ['label'],
+		unique: true,
+		method: 'BTREE',
+		where: 'id > 0',
+	};
+	const check = {
+		name: 'label_nonempty',
+		expression: 'CHECK (length(label) > 0)',
+	};
+	const modelWithEmployee = (table: typeof employee) =>
+		new ModelIRImpl(
+			new Map([
+				['departments', department],
+				['employees', table],
+			]),
+			new Map(),
+		);
+
+	it('admits native constraint and index forms and enforces them on SQLite', async (test) => {
+		const database = open(test);
+		const model = modelWithEmployee({
+			...employee,
+			foreignKeys: [cascade],
+			checkConstraints: [{ ...check, notValid: false, requiresEnumLabels: [] }],
+			indexes: [partial],
+		});
+		for (const statement of generateDDL(model)) database.exec(statement);
+		const orm = createOrm({
+			model,
+			adapter: createSqliteAdapter(database),
+			unsupportedFeatures: 'error',
+		});
+		await orm.insert('departments').values({ id: 1 }).execute();
+		await orm
+			.insert('employees')
+			.values({ id: 1, department_id: 1, label: 'Ada' })
+			.execute();
+		await expect(
+			orm
+				.insert('employees')
+				.values({ id: 2, department_id: 1, label: '' })
+				.execute(),
+		).rejects.toThrow('CHECK constraint failed: label_nonempty');
+		await expect(
+			orm
+				.insert('employees')
+				.values({ id: 3, department_id: 1, label: 'Ada' })
+				.execute(),
+		).rejects.toThrow('UNIQUE constraint failed: employees.label');
+		await orm
+			.insert('employees')
+			.values([
+				{ id: -2, department_id: 1, label: 'Ada' },
+				{ id: -1, department_id: 1, label: 'Ada' },
+			])
+			.execute();
+		await orm.update('departments').set({ id: 2 }).where(eq('id', 1)).execute();
+		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+			{ id: -2, department_id: 2, label: 'Ada' },
+			{ id: -1, department_id: 2, label: 'Ada' },
+			{ id: 1, department_id: 2, label: 'Ada' },
+		]);
+	});
+
+	it.each([
+		[
+			'collation',
+			'employees.label',
+			{
+				columns: employee.columns.map((column) =>
+					column.name === 'label' ? { ...column, collation: 'NOCASE' } : column,
+				),
+			},
+		],
+		[
+			'checkConstraint',
+			'employees.label_nonempty',
+			{ checkConstraints: [{ ...check, notValid: true }] },
+		],
+		[
+			'checkConstraint',
+			'employees.label_nonempty',
+			{
+				checkConstraints: [
+					{ ...check, expression: 'CHECK (length(label) > 0) NOT VALID' },
+				],
+			},
+		],
+		[
+			'checkConstraint',
+			'employees.label_nonempty',
+			{
+				checkConstraints: [
+					{ ...check, requiresEnumLabels: [{ type: 'mood', label: 'ok' }] },
+				],
+			},
+		],
+		[
+			'indexMethod',
+			'active_label',
+			{ indexes: [{ ...partial, method: 'GIN' }] },
+		],
+		[
+			'indexMethod',
+			'active_label',
+			{ indexes: [{ ...partial, with: { fillfactor: '70' } }] },
+		],
+		[
+			'onUpdateFK',
+			'employees FK → departments',
+			{ foreignKeys: [{ ...cascade, match: 'FULL' as const }] },
+		],
+	] as const)(
+		'reports unsupported %s on %s at ORM construction',
+		(feature, element, overrides) => {
+			const adapter = createSqliteAdapter(open({ onTestFinished }));
+			const model = modelWithEmployee({ ...employee, ...overrides });
+			expect(() =>
+				createOrm({ model, adapter, unsupportedFeatures: 'error' }),
+			).toThrow(
+				expect.objectContaining({
+					name: 'UnsupportedFeatureError',
+					adapter: 'sqlite',
+					feature,
+					element,
+				}),
+			);
+		},
+	);
+
+	it('reports unsupported SQLite feature uses in family and model order', (test) => {
+		const adapter = createSqliteAdapter(open(test));
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		test.onTestFinished(() => warn.mockRestore());
+		const model = new ModelIRImpl(
+			new Map([
+				[
+					'departments',
+					{
+						...department,
+						columns: [{ ...department.columns[0]!, collation: 'NOCASE' }],
+					},
+				],
+				[
+					'employees',
+					{
+						...employee,
+						comment: 'employee notes',
+						partition: { strategy: 'RANGE', columns: ['id'] },
+						columns: employee.columns.map((column) =>
+							column.name === 'id'
+								? { ...column, identity: 'always' as const }
+								: column,
+						),
+						foreignKeys: [{ ...cascade, deferrable: true }],
+						checkConstraints: [{ ...check, notValid: true }],
+						indexes: [
+							{
+								...partial,
+								include: ['department_id'],
+								expressions: ['lower(label)'],
+								nullsNotDistinct: true,
+								opclass: { label: 'text_pattern_ops' },
+								with: { fillfactor: '70' },
+							},
+						],
+						rlsEnabled: true,
+					},
+				],
+			]),
+			new Map(),
+			new Map([['mood', { name: 'mood', values: ['ok'] }]]),
+			[{ name: 'hstore', schema: 'public' }],
+			new Map([['employee_ids', { name: 'employee_ids' }]]),
+		);
+		createOrm({ model, adapter });
+		expect(warn.mock.calls).toStrictEqual([
+			['[dbsp] Unsupported feature "enum" on adapter "sqlite" for "mood"'],
+			[
+				'[dbsp] Unsupported feature "sequence" on adapter "sqlite" for "employee_ids"',
+			],
+			[
+				'[dbsp] Unsupported feature "extension" on adapter "sqlite" for "hstore"',
+			],
+			[
+				'[dbsp] Unsupported feature "partition" on adapter "sqlite" for "employees"',
+			],
+			[
+				'[dbsp] Unsupported feature "comment" on adapter "sqlite" for "employees (table)"',
+			],
+			[
+				'[dbsp] Unsupported feature "checkConstraint" on adapter "sqlite" for "employees.label_nonempty"',
+			],
+			[
+				'[dbsp] Unsupported feature "onUpdateFK" on adapter "sqlite" for "employees FK → departments"',
+			],
+			[
+				'[dbsp] Unsupported feature "deferredFK" on adapter "sqlite" for "employees FK → departments"',
+			],
+			[
+				'[dbsp] Unsupported feature "identity" on adapter "sqlite" for "employees.id"',
+			],
+			[
+				'[dbsp] Unsupported feature "collation" on adapter "sqlite" for "departments.id"',
+			],
+			[
+				'[dbsp] Unsupported feature "indexMethod" on adapter "sqlite" for "active_label"',
+			],
+			[
+				'[dbsp] Unsupported feature "indexOpclass" on adapter "sqlite" for "active_label"',
+			],
+			[
+				'[dbsp] Unsupported feature "indexInclude" on adapter "sqlite" for "active_label"',
+			],
+			[
+				'[dbsp] Unsupported feature "partialIndex" on adapter "sqlite" for "active_label"',
+			],
+			[
+				'[dbsp] Unsupported feature "expressionIndex" on adapter "sqlite" for "active_label"',
+			],
+			[
+				'[dbsp] Unsupported feature "indexNullsNotDistinct" on adapter "sqlite" for "active_label"',
+			],
+			[
+				'[dbsp] Unsupported feature "rowLevelSecurity" on adapter "sqlite" for "employees"',
+			],
+		]);
+	});
 });
 
 describe('SQLite schema', () => {

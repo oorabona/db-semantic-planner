@@ -4,7 +4,9 @@ import type {
 	FeatureBehaviorConfig,
 	FeatureWarning,
 	ModelIR,
+	SchemaFeatureAdmission,
 	UnsupportedFeatureBehavior,
+	UnsupportedSchemaFeature,
 } from '@dbsp/types';
 
 /** Error thrown when behavior = 'error' and unsupported feature detected */
@@ -59,33 +61,49 @@ export function negotiateFeatures(
 	behavior: UnsupportedFeatureBehavior | FeatureBehaviorConfig = 'warning',
 	checkers: readonly FeatureChecker[] = DEFAULT_FEATURE_CHECKERS,
 ): NegotiationResult {
-	const warnings: FeatureWarning[] = [];
-	const adapterName = capabilities.name;
+	return applySchemaFeaturePolicy(
+		{
+			adapter: capabilities.name,
+			unsupported: unsupportedSchemaFeatures(model, capabilities, checkers),
+		},
+		behavior,
+	);
+}
 
+export function* unsupportedSchemaFeatures(
+	model: ModelIR,
+	capabilities: DialectCapabilities,
+	checkers: readonly FeatureChecker[] = DEFAULT_FEATURE_CHECKERS,
+): Iterable<UnsupportedSchemaFeature> {
 	for (const checker of checkers) {
-		if (capabilities[checker.capability]) continue; // supported
-		const usages = checker.detectUsage(model);
-		if (usages.length === 0) continue; // not used
-		const effectiveBehavior = resolveBehavior(checker.feature, behavior);
-		if (effectiveBehavior === 'ignore') continue;
-		for (const usage of usages) {
-			if (effectiveBehavior === 'error') {
-				throw new UnsupportedFeatureError(
-					checker.feature,
-					adapterName,
-					usage.detail,
-				);
-			}
-			// warning mode
-			const message = `Unsupported feature "${checker.feature}" on adapter "${adapterName}" for "${usage.detail}"`;
-			warnings.push({
+		if (capabilities[checker.capability]) continue;
+		for (const usage of checker.detectUsage(model)) {
+			yield {
 				feature: checker.feature,
-				adapter: adapterName,
-				element: usage.detail,
-				message,
-			});
+				get element() {
+					return usage.detail;
+				},
+			};
 		}
 	}
+}
 
+export function applySchemaFeaturePolicy(
+	admission: SchemaFeatureAdmission,
+	behavior: UnsupportedFeatureBehavior | FeatureBehaviorConfig,
+): NegotiationResult {
+	const warnings: FeatureWarning[] = [];
+	const { adapter, unsupported } = admission;
+	for (const usage of unsupported) {
+		const { feature } = usage;
+		const effectiveBehavior = resolveBehavior(feature, behavior);
+		if (effectiveBehavior === 'ignore') continue;
+		const { element } = usage;
+		if (effectiveBehavior === 'error') {
+			throw new UnsupportedFeatureError(feature, adapter, element);
+		}
+		const message = `Unsupported feature "${feature}" on adapter "${adapter}" for "${element}"`;
+		warnings.push({ feature, adapter, element, message });
+	}
 	return { warnings };
 }
