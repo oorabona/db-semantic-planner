@@ -73,7 +73,10 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 	const definition = schema({ employees: { id: 'integer' } });
 	const pg = createOrm({
 		schema: definition,
-		adapter: createPgAdapter(client, { borrowedClient: true }),
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			managedTransactions: true,
+		}),
 	});
 	const lite = createOrm({
 		schema: definition,
@@ -149,7 +152,7 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 		const query = orm.from(batch).orderBy('requested.ord');
 		const dump = query.dump();
 		expect([dump.sql, dump.params]).toStrictEqual([sql, parameters]);
-		expect(await query.all()).toStrictEqual([
+		const expected = [
 			{
 				id: 1,
 				wide: 9223372036854775807n,
@@ -177,7 +180,16 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 				hired: null,
 				ord: 3n,
 			},
-		]);
+		];
+		expect(await query.all()).toStrictEqual(expected);
+		const streamed = [];
+		const onStart = vi.fn();
+		for await (const row of query.stream({ chunkSize: 2, onStart }))
+			streamed.push(row);
+		expect(streamed).toStrictEqual(expected);
+		expect(onStart).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ sql, params: parameters }),
+		);
 	}
 	const pgJoin = lookup(pg);
 	const liteJoin = lookup(lite);
@@ -193,8 +205,15 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 		{ id: 1, wideId: 1n, label: 'Ada', ord: 1n },
 		{ id: 3, wideId: 3n, label: 'Cid', ord: 3n },
 	];
-	expect(await pgJoin.all()).toStrictEqual(expected);
-	expect(await liteJoin.all()).toStrictEqual(expected);
+	for (const joined of [pgJoin, liteJoin]) {
+		expect(await joined.all()).toStrictEqual(expected);
+		const streamed = [];
+		for await (const row of joined.stream({ chunkSize: 1 })) streamed.push(row);
+		expect(streamed).toStrictEqual(expected);
+	}
+	await expect(
+		pgJoin.stream({ signal: AbortSignal.abort() }).next(),
+	).rejects.toThrow('stream() does not support signal');
 });
 
 it.each([

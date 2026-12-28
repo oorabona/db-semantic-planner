@@ -13,6 +13,7 @@ export type {
 	AdapterCapabilities,
 	AdapterLogger,
 	AdapterStreamOptions,
+	AdapterTypedStreamOptions,
 	AlterColumnOptions,
 	BaseAdapter,
 	CompiledNqlQuery,

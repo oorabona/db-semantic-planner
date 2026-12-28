@@ -2893,7 +2893,7 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 	}
 });
 
-test('refuses unavailable streaming and NQL before compiling their queries', async () => {
+test('still refuses NQL when typed streaming is available', async () => {
 	const database = openSqliteDatabase();
 	try {
 		const adapter = createSqliteAdapter(database);
@@ -2902,15 +2902,20 @@ test('refuses unavailable streaming and NQL before compiling their queries', asy
 			schema: schema({ employees: { id: 'integer' } }),
 			adapter,
 		});
-		const stream = orm
-			.select('employees')
-			.columns([rowNumber().as('position')])
-			.stream();
-		await expect(stream.next()).rejects.toThrow('Cannot execute stream()');
 		expect(() => orm.nql`employees | select id`.dump()).toThrow(
 			'NQL in a SQLite query or write is not supported yet (#2223).',
 		);
 		expect(compile).not.toHaveBeenCalled();
+		database.exec(
+			'CREATE TABLE employees(id INT); INSERT INTO employees VALUES (1)',
+		);
+		const stream = orm.select('employees').columns(['id']).stream();
+		expect(await stream.next()).toStrictEqual({
+			done: false,
+			value: { id: 1 },
+		});
+		expect(await stream.next()).toStrictEqual({ done: true, value: undefined });
+		expect(compile).toHaveBeenCalledOnce();
 	} finally {
 		database.close();
 	}
