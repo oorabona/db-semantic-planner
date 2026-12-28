@@ -3,7 +3,9 @@ import {
 	array,
 	avg,
 	batchValues,
+	caseWhen,
 	cast,
+	coalesce,
 	col,
 	count,
 	createHookManager,
@@ -47,6 +49,206 @@ const nativeArrayRefusal = expect.objectContaining({
 	constructor: InvalidOperationError,
 	message:
 		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
+});
+
+test('refuses unsupported computed reads before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: 'integer',
+					team: 'text',
+					units: 'integer',
+					pay: 'decimal',
+					hired: 'date',
+					departmentId: ref('departments', { as: 'department' }),
+				},
+				departments: { id: 'integer' },
+			}),
+			adapter,
+		});
+		const read = orm.select('employees');
+		const span = op('+', exprRef('units'), 1);
+		const invalidCase = caseWhen(gt('pay', 2), 1).else(0);
+		const grouped = read.columns(['team', count().as('n')]).groupBy(['team']);
+		const cases = [
+			[
+				read.columns([
+					caseWhen(eq('id', 0), literal(1))
+						.when(eq('id', 0), literal('other'))
+						.else(literal(0))
+						.as('value'),
+				]),
+				'Use one result type',
+			],
+			[
+				read.columns([caseWhen(eq('id', 0), null).as('value')]),
+				'Give at least one CASE branch a non-NULL int32 or text result.',
+			],
+			[
+				read.columns([
+					caseWhen(eq('id', 0), param(2)).else(param(10)).as('value'),
+				]),
+				'Give a numeric CASE one branch with an int32 column or literal.',
+			],
+			[
+				read.columns([op('+', param(1), param(2)).as('value')]),
+				'Use an int32 column or literal when adding or subtracting bound values.',
+			],
+			[
+				read.where(
+					op('=', op('>', param(10), param(2)), op('>', exprRef('units'), 0)),
+				),
+				'Use a typed integer expression or literal in a numeric comparison.',
+			],
+			[
+				read.columns([caseWhen(gt('pay', 2), 1).as('value')]),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(invalidCase.eq(1)),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.orderBy(invalidCase),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(fn('mod', invalidCase, 2).eq(1)),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.columns([
+					caseWhen(existsSubquery(subquery('departments')), 1).as('value'),
+				]),
+				/predicate subquery/i,
+			],
+			[
+				read.columns([
+					caseWhen(exists('department'), literal(1))
+						.else(literal(0))
+						.as('value'),
+				]),
+				'Use a direct relation predicate or filter explicitly joined columns.',
+			],
+			[
+				read.columns(['id']).distinct().orderBy(span),
+				'Computed ordering with DISTINCT',
+			],
+			[
+				read
+					.columns([span.as('value')])
+					.distinct()
+					.orderBy('value'),
+				'Computed ordering with DISTINCT',
+			],
+			[
+				read
+					.columns(['team', 'id'])
+					.distinctOn('team')
+					.orderBy('team')
+					.orderBy(span),
+				'Read the candidate rows and sort them in your application, then keep the first row for each group before applying pagination.',
+			],
+			[
+				read.columns(['team', op('+', span, 1).as('value')]).groupBy(['team']),
+				'Include "units" in groupBy()',
+			],
+			[grouped.having(span.gt(2)), 'Include "units" in groupBy()'],
+			[
+				grouped.having(op('+', count(), 1).gt(2)),
+				'Use int32 operands with addition and subtraction.',
+			],
+			[
+				read
+					.columns(['team', caseWhen(gt('units', 2), literal(1)).as('value')])
+					.groupBy(['team']),
+				'Include "units" in groupBy()',
+			],
+			[
+				read.where(
+					inSubquery(
+						'id',
+						subquery('employees').select('id').where(span.gt(2)),
+					),
+				),
+				'Use a declared-column predicate in the subquery',
+			],
+			[
+				read.where(
+					existsSubquery(subquery('employees').where(lt('units', span))),
+				),
+				'Use a declared-column predicate in the subquery',
+			],
+			[read.where(span.eq('2')), 'Compare integer values with integers'],
+			[read.where(span.eq(1.5)), /signed 32-bit integer/],
+			[
+				read.where(op('>=', exprRef('units'), param(1.5)).eq(null)),
+				/signed 32-bit integer/,
+			],
+			[
+				read.where(op('>=', exprRef('units'), literal(1.5))),
+				/signed 32-bit integer/,
+			],
+			[
+				read.columns([fn('mod', exprRef('units'), 0).as('value')]),
+				'nonzero signed 32-bit integer literal divisor',
+			],
+			[
+				read.columns([fn('mod', exprRef('units'), param(2)).as('value')]),
+				'nonzero signed 32-bit integer literal divisor',
+			],
+			[
+				read.columns(['id', cast(count(), 'int').as('n')]),
+				'Include "id" in groupBy()',
+			],
+			[
+				read.columns(['id', cast(fn('count', literal(1)), 'int').as('n')]),
+				'Include "id" in groupBy()',
+			],
+			[
+				read.columns([cast(count().filter(gt('units', 1)), 'int').as('n')]),
+				'Cast COUNT(*) or COUNT(1) without modifiers to int.',
+			],
+			[
+				read.columns([cast(count('units'), 'int').as('n')]),
+				'Cast COUNT(*) or COUNT(1) without modifiers to int.',
+			],
+			[
+				read.columns([fn('count', literal(1)).as('n')]),
+				'Use one declared column, or COUNT(*) for a row count.',
+			],
+			[
+				read.columns([cast(exprRef('hired'), 'TEXT').as('value')]),
+				'Use a separate revision for an exact temporal version.',
+			],
+			...[
+				coalesce(['team'], 'value'),
+				fn('coalesce', exprRef('team'), literal('all')).as('value'),
+				fn('nullif', exprRef('team'), literal('all')).as('value'),
+				fn('lower', exprRef('team')).as('value'),
+				fn('pg_catalog.lower', exprRef('team')).as('value'),
+				fn('upper', exprRef('team')).as('value'),
+				op('*', exprRef('units'), 2).as('value'),
+			].map(
+				(expression) =>
+					[
+						read.columns([expression]),
+						'Apply any resulting filters or sorting before pagination.',
+					] as const,
+			),
+		] as const;
+		for (const [query, message] of cases) {
+			expect(() => query.dump(), String(message)).toThrow(message);
+			await expect(query.all(), String(message)).rejects.toThrow(message);
+		}
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
 });
 
 test('refuses ambiguous aggregate scalars and named reads before preparing SQL', async () => {

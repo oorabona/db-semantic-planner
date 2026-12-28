@@ -131,7 +131,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		const { query, projection } = compileSqliteCteRead<T>(intent, options);
 		return this.capture(query, projection);
 	}
-	compileSetOperation = () => deferredRead('Set operation');
+	compileSetOperation = () =>
+		deferredRead(
+			'Set operation',
+			'Run the reads separately and compare or deduplicate the rows in your application.',
+		);
 	compileSelectExpression = () => deferredRead('Standalone SQL expression');
 
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {

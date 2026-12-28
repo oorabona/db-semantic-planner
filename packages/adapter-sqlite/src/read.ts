@@ -18,7 +18,7 @@ export type SqliteReadOutput =
 			readonly js?: ColumnIR['js'];
 			readonly output: string;
 			readonly sourceTable?: string;
-			readonly computed?: 'json' | 'aggregate' | 'scalar';
+			readonly computed?: 'json' | 'aggregate' | 'scalar' | 'expression';
 	  };
 
 export interface SqliteReadProjection {

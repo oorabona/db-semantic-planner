@@ -15,6 +15,7 @@ export { compileCteQueryEnvelope } from './adapter-compiler-recursive.js';
 export { compileSelect } from './adapter-compiler-select.js';
 export { defaultFkDerivation } from './assert-field.js';
 export {
+	binaryExpr,
 	booleanConstNode,
 	eqExpr,
 	funcCall,

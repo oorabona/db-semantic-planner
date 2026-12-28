@@ -5,7 +5,7 @@ import { deparseQuoted } from './deparse.js';
 type BindValue = (value: unknown) => Node;
 
 export interface CompilerDialect {
-	readonly render: (statement: Node) => string;
+	readonly render: (statement: Node, parameters?: unknown[]) => string;
 	readonly compileJsonOperator?: (
 		operator: string,
 		left: Node,
