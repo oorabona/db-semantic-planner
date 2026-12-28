@@ -10,7 +10,6 @@ import type {
 	DumpMeta,
 	InsertIntent,
 	PlanReport,
-	TableIR,
 	TransactionOptions,
 } from '@dbsp/types';
 import {
@@ -24,13 +23,13 @@ import {
 	deferredRead,
 	deferredWrite,
 } from './query.js';
-import { readSqliteRows } from './read.js';
+import { readSqliteRows, type SqliteReadProjection } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
 import type { SqliteValue } from './values/encode.js';
 
 type BoundStatement = {
 	readonly parameters: Record<string, SqliteValue>;
-	readonly table?: TableIR;
+	readonly projection?: SqliteReadProjection;
 	readonly lockTable?: string;
 };
 
@@ -75,7 +74,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 
 	private capture<T>(
 		query: CompiledQuery<T>,
-		table?: TableIR,
+		projection?: SqliteReadProjection,
 		lockTable?: string,
 	): CompiledQuery<T> {
 		const parameters = Object.fromEntries(
@@ -87,7 +86,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		this.statements.set(query, {
 			parameters,
 			...(lockTable !== undefined && { lockTable }),
-			...(table && { table }),
+			...(projection && { projection }),
 		});
 		return query;
 	}
@@ -97,11 +96,15 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery<T> {
 		if (!('rootTable' in plan)) return deferredWrite('NQL');
-		const { query, table, requiresWriter } = compileSqliteRead<T>(
+		const { query, projection, requiresWriter } = compileSqliteRead<T>(
 			plan,
 			options,
 		);
-		return this.capture(query, table, requiresWriter ? table.name : undefined);
+		return this.capture(
+			query,
+			projection,
+			requiresWriter ? projection.table.name : undefined,
+		);
 	}
 
 	compileInsert(intent: InsertIntent, options?: CompileOptions): CompiledQuery {
@@ -136,16 +139,15 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			if (!prepared)
 				return deferredWrite('Execution of SQL compiled outside this adapter');
 			const statement = this.connection.database.prepare(query.sql);
-			if (!prepared.table) {
+			if (!prepared.projection) {
 				const result = statement.run(prepared.parameters);
 				return { rows: [], rowCount: Number(result.changes) };
 			}
 			statement.setReadBigInts(true);
 			statement.setReturnArrays(true);
-			const rows = readSqliteRows(
+			const rows = readSqliteRows<T>(
 				statement,
-				query,
-				prepared.table,
+				prepared.projection,
 				statement.all(prepared.parameters),
 			);
 			return { rows, rowCount: rows.length };

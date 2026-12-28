@@ -11,7 +11,10 @@ export {
 	compileInsert,
 	declaresPostgresArray,
 } from './adapter-compiler-mutations.js';
-export { compileSelect } from './adapter-compiler-select.js';
+export {
+	compileSelect,
+	deduplicateRootProjection,
+} from './adapter-compiler-select.js';
 export { defaultFkDerivation } from './assert-field.js';
 export {
 	booleanConstNode,

@@ -1,5 +1,5 @@
 import type { SQLOutputValue, StatementSync } from 'node:sqlite';
-import type { ColumnIR, CompiledQuery, TableIR } from '@dbsp/types';
+import type { ColumnIR, TableIR } from '@dbsp/types';
 import { convertDeclaredNumericReadValue } from '@dbsp/types/internal';
 import { foldSqliteIdentifier } from './names.js';
 import {
@@ -8,6 +8,19 @@ import {
 } from './values/column-type.js';
 import { encodeSqliteValue } from './values/encode.js';
 import { decodeSqliteJson, isWellFormedText } from './values/json.js';
+
+export type SqliteReadOutput =
+	| { readonly kind: 'star' }
+	| {
+			readonly kind: 'value';
+			readonly column: ColumnIR;
+			readonly output: string;
+	  };
+
+export interface SqliteReadProjection {
+	readonly table: TableIR;
+	readonly outputs: readonly SqliteReadOutput[];
+}
 
 function readValue(
 	table: string,
@@ -93,43 +106,58 @@ function readValue(
 
 export function readSqliteRows<T>(
 	statement: StatementSync,
-	query: CompiledQuery<T>,
-	table: TableIR,
+	{ table, outputs: projection }: SqliteReadProjection,
 	rows: readonly unknown[],
 ): T[] {
+	const origins = statement.columns();
+	// Each named output occupies one position. The normalized root has at most one star.
+	const starWidth = origins.length - projection.length + 1;
 	const tableIdentity = foldSqliteIdentifier(table.name);
 	const columns = new Map(
 		table.columns.map((column) => [foldSqliteIdentifier(column.name), column]),
 	);
-	const outputs = statement.columns().map((origin) => {
-		const column =
-			origin.database === 'main' &&
-			origin.table !== null &&
-			foldSqliteIdentifier(origin.table) === tableIdentity &&
-			origin.column !== null
-				? columns.get(foldSqliteIdentifier(origin.column))
-				: undefined;
-		if (!column)
+	let offset = 0;
+	const outputs = projection.flatMap<{
+		readonly column?: ColumnIR;
+		readonly output: string;
+	}>((item) => {
+		if (item.kind === 'value') {
+			offset++;
+			return [item];
+		}
+		const from = offset;
+		offset += starWidth;
+		return origins.slice(from, offset).map((origin) => {
+			const name =
+				origin.database === 'main' &&
+				origin.table !== null &&
+				foldSqliteIdentifier(origin.table) === tableIdentity
+					? (origin.column ?? origin.name)
+					: origin.name;
+			const column = columns.get(foldSqliteIdentifier(name));
+			return { output: column?.name ?? name, ...(column && { column }) };
+		});
+	});
+	if (starWidth < 1 || offset !== origins.length)
+		throw new Error('SQLite returned an unexpected positional row.');
+	const names = new Set<string>();
+	const decoders = outputs.map(({ column, output }) => {
+		if (names.has(output))
 			throw new Error(
-				`SQLite did not identify a declared origin for "${origin.name}".`,
+				`Duplicate SQLite output "${output}". Use a different column alias.`,
 			);
-		const outputKey =
-			query.outputKeyMap?.get(origin.name) ??
-			(origin.name === origin.column ? column.name : origin.name);
-		return {
-			column,
-			type: classifySqliteColumn(column),
-			outputKey,
-			js: column.js,
-		};
+		names.add(output);
+		return { output, column, type: column && classifySqliteColumn(column) };
 	});
 	return rows.map((row) => {
-		if (!Array.isArray(row) || row.length !== outputs.length)
+		if (!Array.isArray(row) || row.length !== decoders.length)
 			throw new Error('SQLite returned an unexpected positional row.');
 		return Object.fromEntries(
-			outputs.map(({ column, type, outputKey, js }, index) => [
-				outputKey,
-				readValue(table.name, column, type, outputKey, js, row[index]),
+			decoders.map(({ column, type, output }, index) => [
+				output,
+				column && type
+					? readValue(table.name, column, type, output, column.js, row[index])
+					: row[index],
 			]),
 		) as T;
 	});

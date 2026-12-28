@@ -2,6 +2,7 @@ import {
 	type AdapterCompilerDeps,
 	compileInsert,
 	compileSelect,
+	deduplicateRootProjection,
 	defaultFkDerivation,
 	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
@@ -15,11 +16,11 @@ import {
 	NotYetSupportedError,
 	type PlanReport,
 	type ResolvedCondition,
-	type TableIR,
 } from '@dbsp/types';
 import { isIssuedValue } from '@dbsp/types/internal';
 import { sqliteCompilerDialect } from './dialect.js';
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
+import type { SqliteReadOutput, SqliteReadProjection } from './read.js';
 import {
 	checkSqliteAssignment,
 	checkSqliteCompileSchema,
@@ -160,37 +161,39 @@ function checkCondition(
 	}
 }
 
-function columnsForQuery(
-	plan: PlanReport,
-	table: TableIR,
+function outputsForQuery(
+	select: PlanReport['intent']['select'],
 	column: ColumnLookup,
-) {
-	const select = plan.intent.select;
-	if (!select || select.type === 'all')
-		return table.columns.map((entry) => ({
-			column: column(entry.name),
-			output: entry.name,
-		}));
-	if (select.type === 'fields')
-		return select.fields.map((field) => {
-			const declaration = column(field);
-			return { column: declaration, output: declaration.name };
-		});
+): readonly SqliteReadOutput[] {
+	const rootOutput = (field: string, alias?: string): SqliteReadOutput => {
+		if (field === '*' && alias === undefined) return { kind: 'star' };
+		const declaration = column(field);
+		return {
+			kind: 'value',
+			column: declaration,
+			output: alias ?? declaration.name,
+		};
+	};
+	if (!select || select.type === 'all') return [{ kind: 'star' }];
+	if (select.type === 'fields') {
+		return select.fields.length > 0
+			? select.fields.map((field) => rootOutput(field))
+			: [{ kind: 'star' }];
+	}
 	if (select.type !== 'expressions')
 		return deferredRead('Aggregate projection');
 	return select.columns.map((expression) => {
 		switch (expression.kind) {
 			case 'columnAlias':
-				return { column: column(expression.column), output: expression.alias };
+				return rootOutput(expression.column, expression.alias);
 			case 'column':
-			case 'ref': {
-				const declaration = column(expression.column);
-				const output =
+			case 'ref':
+				return rootOutput(
+					expression.column,
 					'as' in expression && typeof expression.as === 'string'
 						? expression.as
-						: declaration.name;
-				return { column: declaration, output };
-			}
+						: undefined,
+				);
 			default:
 				return deferredRead('Computed projection');
 		}
@@ -202,7 +205,7 @@ export function compileSqliteRead<T>(
 	options?: CompileOptions,
 ): {
 	query: CompiledQuery<T>;
-	table: TableIR;
+	projection: SqliteReadProjection;
 	requiresWriter: boolean;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
@@ -237,8 +240,16 @@ export function compileSqliteRead<T>(
 			deferredRead('Pagination without a nonnegative integer literal');
 		}
 	}
-	const outputs = columnsForQuery(plan, table, column);
-	for (const item of outputs) {
+	const select = deduplicateRootProjection(
+		plan.executableIntent ?? intent,
+	)?.select;
+	const outputs = outputsForQuery(select, column);
+	const knownOutputs = outputs.flatMap((item) =>
+		item.kind === 'star'
+			? table.columns.map((column) => ({ column, output: column.name }))
+			: [item],
+	);
+	for (const item of knownOutputs) {
 		const { kind } = classifySqliteColumn(item.column);
 		if (
 			intent.distinct &&
@@ -252,11 +263,11 @@ export function compileSqliteRead<T>(
 	}
 	for (const order of intent.orderBy ?? []) {
 		if (!order.field) deferredRead('Expression ordering');
-		const projected = outputs.find((item) => item.output === order.field);
+		const projected = knownOutputs.find((item) => item.output === order.field);
 		const declaration = column(order.field, projected?.column);
 		const name = foldSqliteIdentifier(projected?.output ?? declaration.name);
 		if (
-			outputs.some(
+			knownOutputs.some(
 				(item) =>
 					foldSqliteIdentifier(item.output) === name &&
 					item.column !== declaration,
@@ -266,7 +277,7 @@ export function compileSqliteRead<T>(
 		}
 		if (
 			intent.distinct &&
-			!outputs.some((item) => item.column === declaration)
+			!knownOutputs.some((item) => item.column === declaration)
 		) {
 			throw new Error(
 				'Include the ORDER BY column in the SELECT DISTINCT projection.',
@@ -276,7 +287,7 @@ export function compileSqliteRead<T>(
 	}
 	return {
 		query: compileSelect<T>(plan, options, deps),
-		table,
+		projection: { table, outputs },
 		requiresWriter,
 	};
 }

@@ -369,6 +369,107 @@ test('refuses a borrowed handle with foreign keys disabled and a later UTF-16 se
 	}
 });
 
+test('reads actual star columns and keeps adjacent named outputs aligned', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (note TEXT, ticket INTEGER, id INTEGER, name TEXT);
+			INSERT INTO employees VALUES ('extra', 9007199254740993, 1, 'Ada');
+		`);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer', name: 'text' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const { id } = orm.tables.employees;
+		const row = {
+			note: 'extra',
+			ticket: 9007199254740993n,
+			id: 1,
+			name: 'Ada',
+		};
+		const empty = read.columns([]);
+		const before = read.columns([id.as('employeeId'), '*']);
+		const after = read.columns(['*', id.as('employeeId')]);
+		expect(read.dump().sql).toBe(
+			'SELECT "employees".* FROM "main"."employees"',
+		);
+		expect(empty.dump().sql).toBe('SELECT * FROM "main"."employees"');
+		expect(before.dump().sql).toBe(
+			'SELECT "employees"."id" AS "employeeId", "employees".* FROM "main"."employees"',
+		);
+		expect(after.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "employeeId" FROM "main"."employees"',
+		);
+		for (const query of [read, empty, before, after]) {
+			expect(query.dump().params).toStrictEqual([]);
+		}
+		expect(await read.all()).toStrictEqual([row]);
+		expect(await empty.all()).toStrictEqual([row]);
+		const beforeRows = await before.all();
+		const afterRows = await after.all();
+		expect(beforeRows).toStrictEqual([{ employeeId: 1, ...row }]);
+		expect(afterRows).toStrictEqual([{ ...row, employeeId: 1 }]);
+		expect(Object.keys(beforeRows[0]!)).toStrictEqual([
+			'employeeId',
+			'note',
+			'ticket',
+			'id',
+			'name',
+		]);
+		expect(Object.keys(afterRows[0]!)).toStrictEqual([
+			'note',
+			'ticket',
+			'id',
+			'name',
+			'employeeId',
+		]);
+		await expect(read.columns(['*', id.as('note')]).all()).rejects.toThrow(
+			'Duplicate SQLite output "note". Use a different column alias.',
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('decodes named view outputs by position without a declared SQLite origin', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE VIEW employee_summary AS
+			SELECT CAST(9007199254740993 AS INTEGER) AS id, (2 > 1) AS active, '2026-12-28' AS hired;
+		`);
+		const orm = createOrm({
+			schema: schema({
+				employee_summary: { id: 'bigint', active: 'boolean', hired: 'date' },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const { id, hired } = orm.tables.employee_summary;
+		const read = orm
+			.select('employee_summary')
+			.columns([
+				hired.as('startDate'),
+				'active',
+				id.as('employeeId'),
+				id.as('employeeId'),
+			]);
+		expect(read.dump().sql).toBe(
+			'SELECT "employee_summary"."hired" AS "startDate", "employee_summary"."active", "employee_summary"."id" AS "employeeId" FROM "main"."employee_summary"',
+		);
+		expect(read.dump().params).toStrictEqual([]);
+		expect(await read.all()).toStrictEqual([
+			{
+				startDate: new Date(2026, 11, 28),
+				active: true,
+				employeeId: 9007199254740993n,
+			},
+		]);
+	} finally {
+		database.close();
+	}
+});
+
 test('preserves a SQLite name past the PostgreSQL identifier length', async () => {
 	const database = openSqliteDatabase();
 	try {
