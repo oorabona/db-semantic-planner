@@ -1,12 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import {
+	aggOrderBy,
 	array,
 	avg,
 	batchValues,
 	caseWhen,
 	cast,
-	coalesce,
 	col,
 	count,
 	createHookManager,
@@ -120,6 +120,10 @@ test('checks UNION ALL arm shape, issued scope and positional decoding before pr
 			],
 			[
 				ids.unionAll(read.columns([op('+', exprRef('id'), 1)])),
+				'Select named columns and give expressions an alias',
+			],
+			[
+				ids.unionAll(read.columns([fn('coalesce', exprRef('id'))])),
 				'Select named columns and give expressions an alias',
 			],
 			[
@@ -348,17 +352,33 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 					id: 'integer',
 					team: 'text',
 					units: 'integer',
+					detail: 'jsonb',
+					bytes: { type: 'string', dbType: 'bytea' },
+					active: 'boolean',
+					wide: 'bigint',
+					tags: { type: 'string', dbType: 'text[]' },
 					pay: 'decimal',
 					hired: 'date',
+					joinedAt: { type: 'date', dbType: 'timestamp' },
 					departmentId: ref('departments', { as: 'department' }),
 				},
-				departments: { id: 'integer' },
+				departments: { id: 'integer', units: 'integer' },
 			}),
 			adapter,
 		});
 		const read = orm.select('employees');
 		const span = op('+', exprRef('units'), 1);
 		const invalidCase = caseWhen(gt('pay', 2), 1).else(0);
+		const invalidLabel = caseWhen(gt('pay', 2), literal('large')).else(
+			literal('small'),
+		);
+		const innermost = existsSubquery(subquery('employees').where(span.gt(2)));
+		const depthTwo = existsSubquery(subquery('employees').where(innermost));
+		const depthThree = existsSubquery(subquery('employees').where(depthTwo));
+		const depthFour = existsSubquery(subquery('employees').where(depthThree));
+		const extraction = (
+			key: ReturnType<typeof exprRef> | ReturnType<typeof literal>,
+		) => op('->>', exprRef('detail'), key);
 		const grouped = read.columns(['team', count().as('n')]).groupBy(['team']);
 		const cases = [
 			[
@@ -372,7 +392,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([caseWhen(eq('id', 0), null).as('value')]),
-				'Give at least one CASE branch a non-NULL int32 or text result.',
+				'Give at least one CASE branch a non-NULL int32, text or Boolean result.',
 			],
 			[
 				read.columns([
@@ -382,7 +402,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([op('+', param(1), param(2)).as('value')]),
-				'Use an int32 column or literal when adding or subtracting bound values.',
+				'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
 			],
 			[
 				read.where(
@@ -405,6 +425,32 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			[
 				read.where(fn('mod', invalidCase, 2).eq(1)),
 				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(fn('coalesce', fn('nullif', invalidCase, 1), 0).eq(1)),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(
+					fn('upper', fn('coalesce', literal('label'), invalidLabel)).eq(
+						'LABEL',
+					),
+				),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.columns([fn('upper', invalidLabel).as('value')]),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(eq('team', fn('upper', invalidLabel))),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.columns([
+					caseWhen(eq('id', 0), literal(false)).else(literal(1)).as('value'),
+				]),
+				'Use one result type',
 			],
 			[
 				read.columns([
@@ -446,7 +492,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			[grouped.having(span.gt(2)), 'Include "units" in groupBy()'],
 			[
 				grouped.having(op('+', count(), 1).gt(2)),
-				'Use int32 operands with addition and subtraction.',
+				'Use int32 operands with addition, subtraction or multiplication.',
 			],
 			[
 				read
@@ -455,19 +501,26 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Include "units" in groupBy()',
 			],
 			[
-				read.where(
-					inSubquery(
-						'id',
-						subquery('employees').select('id').where(span.gt(2)),
-					),
-				),
-				'Use a declared-column predicate in the subquery',
+				read.columns([
+					subquery('employees').where(span.gt(2)).count().asExpr('n'),
+				]),
+				'Use a declared-column predicate here',
+			],
+			[
+				read.where(exists('department', { where: lt('units', span) })),
+				'Use a declared-column predicate here',
 			],
 			[
 				read.where(
-					existsSubquery(subquery('employees').where(lt('units', span))),
+					existsSubquery(
+						subquery('employees').where(
+							fn('lower', op('->>', exprRef('detail'), literal('label'))).eq(
+								'here',
+							),
+						),
+					),
 				),
-				'Use a declared-column predicate in the subquery',
+				'Apply any resulting filters or sorting before pagination.',
 			],
 			[read.where(span.eq('2')), 'Compare integer values with integers'],
 			[read.where(span.eq(1.5)), /signed 32-bit integer/],
@@ -511,21 +564,140 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				read.columns([cast(exprRef('hired'), 'TEXT').as('value')]),
 				'Use a separate revision for an exact temporal version.',
 			],
-			...[
-				coalesce(['team'], 'value'),
-				fn('coalesce', exprRef('team'), literal('all')).as('value'),
-				fn('nullif', exprRef('team'), literal('all')).as('value'),
-				fn('lower', exprRef('team')).as('value'),
-				fn('pg_catalog.lower', exprRef('team')).as('value'),
-				fn('upper', exprRef('team')).as('value'),
-				op('*', exprRef('units'), 2).as('value'),
-			].map(
-				(expression) =>
+			[
+				read.columns([fn('coalesce').as('value')]),
+				'Give coalesce() at least one argument.',
+			],
+			[
+				read.columns(['id']).coalesce([], 'value'),
+				'COALESCE requires at least one argument',
+			],
+			[
+				read.columns([
+					fn('coalesce', exprRef('units'), literal('all')).as('value'),
+				]),
+				'Use one type',
+			],
+			[
+				read.columns([fn('coalesce', param(1), param(2)).as('value')]),
+				'to type its numeric arguments.',
+			],
+			[
+				read.columns([fn('nullif', exprRef('team')).as('value')]),
+				'Give nullif() exactly two arguments.',
+			],
+			[
+				read.columns([
+					fn('nullif', exprRef('team'), literal('a'), literal('b')).as('value'),
+				]),
+				'Give nullif() exactly two arguments.',
+			],
+			...(['hired', 'wide', 'pay', 'detail', 'tags'] as const).map(
+				(field) =>
 					[
-						read.columns([expression]),
+						read.columns([
+							fn('coalesce', exprRef(field), literal(null)).as('value'),
+						]),
+						'Use a declared int32, text or Boolean column in this expression.',
+					] as const,
+			),
+			[
+				read.columns([
+					fn('coalesce', exprRef('active'), literal(1)).as('value'),
+				]),
+				'Use one type',
+			],
+			[
+				read.columns([
+					fn('nullif', exprRef('active'), literal('true')).as('value'),
+				]),
+				'Use one type',
+			],
+			[
+				read.columns([max('joinedAt').as('latest')]),
+				'Use an integer column, or use MIN and MAX with a text or date column.',
+			],
+			[
+				read.columns([op('*', param(1), param(2)).as('value')]),
+				'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
+			],
+			[
+				read.columns([op('*', exprRef('wide'), literal(2)).as('value')]),
+				'Use a declared int32, text or Boolean column in this expression.',
+			],
+			[
+				read.columns([fn('nullif', param(true), param(false)).as('value')]),
+				'to type its Boolean arguments.',
+			],
+			[
+				read.columns([fn('upper', exprRef('units')).as('value')]),
+				'Use one text argument with upper().',
+			],
+			[
+				read.columns([fn('lower').as('value')]),
+				'Use one text argument with lower().',
+			],
+			[
+				read.columns([
+					fn('lower', exprRef('team'), literal('all')).as('value'),
+				]),
+				'Use one text argument with lower().',
+			],
+			[
+				read.columns([fn('lower', distinct('team')).as('value')]),
+				'Use lower() without aggregate or window modifiers.',
+			],
+			[
+				read.columns([
+					fn('lower', exprRef('team')).filter(gt('units', 0)).as('value'),
+				]),
+				'Use lower() without aggregate or window modifiers.',
+			],
+			[
+				read.columns([
+					fn('lower', exprRef('team'), aggOrderBy('id')).as('value'),
+				]),
+				'Use lower() without aggregate or window modifiers.',
+			],
+			[
+				read.columns([fn('pg_catalog.lower', exprRef('team')).as('value')]),
+				'Computed projection in a SQLite read is not supported yet',
+			],
+			...[
+				fn('dbsp_jsonb_text', exprRef('detail'), literal('label')),
+				extraction(literal(false)),
+				extraction(exprRef('bytes')),
+				op('->>', op('->', exprRef('detail'), literal('x')), literal('label')),
+				op(
+					'->>',
+					fn(
+						'dbsp_jsonb_extract',
+						literal('{"x":{"label":"forged"}}'),
+						literal('x'),
+					),
+					literal('label'),
+				),
+			].map(
+				(argument) =>
+					[
+						read.columns([fn('upper', argument).as('value')]),
 						'Apply any resulting filters or sorting before pagination.',
 					] as const,
 			),
+			[
+				orm
+					.withCte('labels')
+					.as(read.columns(['id', fn('coalesce', exprRef('team'))]))
+					.query((db) => db.select('labels').columns(['id'])),
+				'Give the expression a column alias.',
+			],
+			[read.where(depthFour), 'More than three nested predicate subqueries'],
+			[
+				read.columns([
+					caseWhen(eq('id', 0), param(true)).else(param(false)).as('value'),
+				]),
+				'Give a Boolean CASE one branch with a Boolean column or SQL literal.',
+			],
 		] as const;
 		for (const [query, message] of cases) {
 			expect(() => query.dump(), String(message)).toThrow(message);
@@ -536,6 +708,55 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 		database.close();
 	}
 });
+
+test.each(['bound Boolean key', 'CTE document'] as const)(
+	'refuses a scalar JSONB extraction from a %s before preparing SQL',
+	async (input) => {
+		const database = openSqliteDatabase();
+		try {
+			database.exec(`
+				CREATE TABLE employees (detail jsonb_text);
+				INSERT INTO employees VALUES ('{"true":"Bound","nested":{"name":"Local"}}');
+			`);
+			const orm = createOrm({
+				schema: schema({ employees: { detail: 'jsonb' } }),
+				adapter: createSqliteAdapter(database),
+			});
+			const read = orm.select('employees');
+			const bound = op('->>', exprRef('detail'), param(true));
+			const named = orm
+				.withCte('picked')
+				.as(
+					read.columns([
+						op('->', exprRef('detail'), literal('nested')).as('item'),
+					]),
+				);
+			const local = op('->>', exprRef('item'), literal('name'));
+			const query =
+				input === 'bound Boolean key'
+					? read.columns([fn('lower', bound).as('name')])
+					: named.query((from) =>
+							from.select('picked').columns([fn('lower', local).as('name')]),
+						);
+			const prepare = vi.spyOn(database, 'prepare');
+			const refusal =
+				'Apply any resulting filters or sorting before pagination.';
+			expect(() => query.dump()).toThrow(refusal);
+			await expect(query.all()).rejects.toThrow(refusal);
+			expect(prepare).not.toHaveBeenCalled();
+			expect(await read.columns([bound.as('name')]).all()).toStrictEqual([
+				{ name: 'Bound' },
+			]);
+			expect(
+				await named
+					.query((from) => from.select('picked').columns([local.as('name')]))
+					.all(),
+			).toStrictEqual([{ name: 'Local' }]);
+		} finally {
+			database.close();
+		}
+	},
+);
 
 test('refuses ambiguous aggregate scalars and named reads before preparing SQL', async () => {
 	const database = openSqliteDatabase();
@@ -884,7 +1105,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([sum('pay').as('total')]),
-				'Use an integer column, or use MIN and MAX with a text column.',
+				'Use an integer column, or use MIN and MAX with a text or date column.',
 			],
 			...[
 				avg('pay').as('value'),
@@ -896,7 +1117,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				(fold) =>
 					[
 						read.columns([fold]),
-						'Use an integer column, or use MIN and MAX with a text column.',
+						'Use an integer column, or use MIN and MAX with a text or date column.',
 					] as const,
 			),
 			[
@@ -1623,10 +1844,12 @@ test('validates the predicates of mutations and conflict actions before preparin
 				amount: { type: 'decimal', dbType: 'numeric(4,2)' },
 				label: 'text',
 			},
+			approvals: { label: 'text' },
 		});
 		for (const statement of generateDDL(definition.model))
 			database.exec(statement);
 		database.exec("INSERT INTO invoices VALUES (1, '10.00', 'Original')");
+		database.exec("INSERT INTO approvals VALUES ('Open')");
 		const orm = createOrm({
 			schema: definition,
 			adapter: createSqliteAdapter(database),
@@ -1651,6 +1874,19 @@ test('validates the predicates of mutations and conflict actions before preparin
 				.doUpdate({ label: 'Changed' }, orderedDecimal)
 				.execute(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+		const computed = existsSubquery(
+			subquery('approvals').where(
+				fn('coalesce', exprRef('label'), 55).eq('Open'),
+			),
+		);
+		const update = orm
+			.update('invoices')
+			.set({ label: 'Changed' })
+			.where(computed);
+		expect(() => update.dump()).toThrow('Use a declared-column predicate here');
+		await expect(update.execute()).rejects.toThrow(
+			'Use a declared-column predicate here',
+		);
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await orm.select('invoices').all()).toStrictEqual([
 			{ id: 1, amount: '10.00', label: 'Original' },
@@ -1713,6 +1949,18 @@ test('refuses target reads in multi-row conflict predicates before preparing SQL
 					.execute(),
 			).rejects.toThrow(refusal);
 		}
+		const computed = writes.doUpdate(
+			{ label: 'Changed' },
+			existsSubquery(
+				subquery('assignments').where(fn('coalesce', exprRef('id'), 0).gt(0)),
+			),
+		);
+		expect(() => computed.dump()).toThrow(
+			'Use a declared-column predicate here',
+		);
+		await expect(computed.execute()).rejects.toThrow(
+			'Use a declared-column predicate here',
+		);
 		await expect(
 			orm
 				.upsert('excluded')
@@ -2138,6 +2386,14 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 		const text = (key: string) => op('->>', data, literal(key));
 		const doc = (key: string) => op('->', data, literal(key));
 		const contains = (rhs: string) => op('@>', data, cast(param(rhs), 'jsonb'));
+		const scalarIndex = read
+			.columns([fn('upper', op('->>', data, literal(0))).as('first')])
+			.where(eq('id', 4));
+		expect(scalarIndex.dump()).toMatchObject({
+			sql: 'SELECT "upper"("dbsp_jsonb_text"("data", 0)) AS "first" FROM "main"."profiles" WHERE "profiles"."id" = $1',
+			params: [4n],
+		});
+		expect(await scalarIndex.all()).toStrictEqual([{ first: '1' }]);
 		const projection = read
 			.columns([
 				'id',

@@ -57,7 +57,7 @@ it('runs the aggregate README example using the package exports', () => {
 
 it('runs the computed reads README example using the package exports', () => {
 	expect(runReadmeExample('Compute labels and integer values')).toStrictEqual([
-		{ id: 1, label: 'client', span: 4 },
+		{ id: 1, label: 'client', span: 6 },
 	]);
 });
 

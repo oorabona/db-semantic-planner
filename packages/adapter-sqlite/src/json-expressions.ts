@@ -38,25 +38,26 @@ function requireDocument(expression: JsonExpression, root?: string): void {
 	refuse('Use a declared root JSONB column or a -> extraction.');
 }
 
+export function admitJsonbLiteralKey(value: unknown): boolean {
+	if (typeof value === 'string' || value === null) {
+		sqliteJsonbKey(value);
+		return true;
+	}
+	return (
+		typeof value === 'number' &&
+		Number.isInteger(value) &&
+		value >= -2147483648 &&
+		value <= 2147483647
+	);
+}
+
 function checkKey(expression: JsonExpression): void {
 	if (expression.kind === 'param' || expression.kind === 'parameter') {
 		sqliteJsonbKey(expression.value);
 		return;
 	}
-	if (expression.kind === 'literal') {
-		const { value } = expression;
-		if (typeof value === 'string' || value === null) {
-			sqliteJsonbKey(value);
-			return;
-		}
-		if (
-			typeof value === 'number' &&
-			Number.isInteger(value) &&
-			value >= -2147483648 &&
-			value <= 2147483647
-		)
-			return;
-	}
+	if (expression.kind === 'literal' && admitJsonbLiteralKey(expression.value))
+		return;
 	refuse('Use a text key or a signed integer literal as the JSONB selector.');
 }
 

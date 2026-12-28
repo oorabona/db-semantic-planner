@@ -2,8 +2,16 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { constants, DatabaseSync } from 'node:sqlite';
-import { createOrm, eq, ref, schema } from '@dbsp/core';
-import { describe, expect, it, onTestFinished, type TestContext } from 'vitest';
+import { createOrm, eq, ModelIRImpl, ref, schema } from '@dbsp/core';
+import type { TableIR } from '@dbsp/types';
+import {
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	type TestContext,
+	vi,
+} from 'vitest';
 import {
 	compareSchemata,
 	createSqliteAdapter,
@@ -89,6 +97,164 @@ async function preview(
 }
 
 describe('SQLite migration', () => {
+	it('names unsupported table metadata before accessing the catalogue', async (test) => {
+		const database = fixture(test);
+		const observed = introspect(database);
+		const before = catalogue(database);
+		const employees = initialSchema.model.getTable('employees');
+		if (!employees) throw new Error('Expected the employees fixture.');
+		const authored = (metadata: Partial<TableIR>) => ({
+			...initialSchema,
+			model: new ModelIRImpl(
+				new Map([['employees', { ...employees, ...metadata }]]),
+				new Map(initialSchema.model.relations),
+			),
+		});
+		const rowSecurity =
+			'Row-level security is a PostgreSQL feature. Remove the field from the SQLite model. Use a default filter for query selection or one database file per tenant for isolation.';
+		const cases = [
+			[
+				{ partition: { strategy: 'RANGE', columns: ['id'] } },
+				'partition',
+				'Declare an ordinary table in the SQLite model.',
+			],
+			[
+				{
+					catalog: {
+						schema: 'public',
+						relation: 'table',
+						partitioned: false,
+						ancestors: [],
+					},
+				},
+				'catalog',
+				'Generate DDL from the authored SQLite model.',
+			],
+			[
+				{ comment: '' },
+				'comment',
+				'Keep table comments in the application schema documentation.',
+			],
+			[{ rlsEnabled: true }, 'rlsEnabled', rowSecurity],
+			[
+				{ policies: [{ name: 'visible', command: 'SELECT', using: 'id > 0' }] },
+				'policies',
+				rowSecurity,
+			],
+			[
+				{ adopt: true },
+				'adopt',
+				'Check the existing SQLite catalogue against the authored model.',
+			],
+			[
+				{ replace: true },
+				'replace',
+				'Describe the desired table and the data changes in an explicit SQLite migration.',
+			],
+			[
+				{
+					readdress: {
+						from: { name: 'old_employees' },
+						to: { name: 'employees' },
+					},
+				},
+				'readdress',
+				'Declare the destination table and plan an explicit SQLite migration that preserves its rows.',
+			],
+			[
+				{ comment: 'Managed employees' },
+				'comment',
+				'Keep table comments in the application schema documentation.',
+			],
+		] as const satisfies readonly (readonly [
+			Partial<TableIR>,
+			string,
+			string,
+		])[];
+		const prepare = vi.spyOn(database, 'prepare');
+		const exec = vi.spyOn(database, 'exec');
+		for (const [metadata, field, guidance] of cases) {
+			const definition = authored(metadata);
+			const message = `SQLite table "employees": unsupported "${field}" field. ${guidance}`;
+			expect(() => generateDDL(definition.model)).toThrow(new Error(message));
+			expect(() => compareSchemata(definition.model, observed)).toThrow(
+				new Error(message),
+			);
+			for (const mode of ['check', 'apply'] as const) {
+				await expect(
+					migrateSqlite(database, { schema: definition }, { mode }),
+				).rejects.toMatchObject({
+					constructor: SqliteMigrateRefusalError,
+					code: 'unsupported-change',
+					message,
+				});
+				expect(prepare).not.toHaveBeenCalled();
+				expect(exec).not.toHaveBeenCalled();
+				expect(catalogue(database)).toStrictEqual(before);
+				expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+				prepare.mockClear();
+			}
+		}
+		prepare.mockRestore();
+		exec.mockRestore();
+		const [
+			partition,
+			catalog,
+			comment,
+			rlsEnabled,
+			policies,
+			adopt,
+			replace,
+			readdress,
+		] = cases;
+		for (const [[metadata, field, guidance], [lowerPriority]] of [
+			[partition, catalog],
+			[catalog, comment],
+			[comment, rlsEnabled],
+			[rlsEnabled, policies],
+			[policies, adopt],
+			[adopt, replace],
+			[replace, readdress],
+		] as const) {
+			const definition = authored({ ...lowerPriority, ...metadata });
+			expect(() => generateDDL(definition.model)).toThrow(
+				new Error(
+					`SQLite table "employees": unsupported "${field}" field. ${guidance}`,
+				),
+			);
+		}
+		const priority = authored({ ...catalog[0], ...partition[0] });
+		const [, field, guidance] = partition;
+		for (const mode of ['check', 'apply'] as const) {
+			await expect(
+				migrateSqlite(database, { schema: priority }, { mode }),
+			).rejects.toMatchObject({
+				code: 'unsupported-change',
+				message: `SQLite table "employees": unsupported "${field}" field. ${guidance}`,
+			});
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		}
+		const admitted = authored({ rlsEnabled: false, policies: [] });
+		expect(generateDDL(admitted.model)).toStrictEqual([
+			`CREATE TABLE "main"."employees" (
+  "id" INT NOT NULL,
+  "name" TEXT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+);`,
+		]);
+		expect(compareSchemata(admitted.model, observed)).toMatchObject({
+			changes: [],
+			refusals: [],
+		});
+		for (const mode of ['check', 'apply'] as const)
+			await expect(
+				migrateSqlite(database, { schema: admitted }, { mode }),
+			).resolves.toMatchObject({ kind: 'no-drift' });
+		expect(catalogue(database)).toStrictEqual(before);
+	});
+
 	it('keeps an omitted table with an unscaled decimal key visible for removal', async (test) => {
 		const database = fixture(test);
 		database.exec(
