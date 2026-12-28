@@ -124,7 +124,10 @@ export function lowerSqliteWindow(
 	node: SqlNode | undefined,
 	window: WindowIntent,
 	lookup: ColumnLookup,
-	checkOrder: (column: ColumnIR) => void,
+	orderKeys: (
+		sort: Extract<SqlNode, { SortBy: unknown }>['SortBy'],
+		column: ColumnIR,
+	) => SqlNode[],
 	checkGrouped?: (field: string, qualifier?: string) => void,
 ): { node: SqlNode; result: ColumnIR; js?: ColumnIR['js'] } {
 	const name = window.function;
@@ -160,17 +163,26 @@ export function lowerSqliteWindow(
 				`Partition by a scalar column with supported equality in place of "${column.name}".`,
 			);
 	}
-	for (const order of over.orderClause ?? []) {
+	const orderClause = over.orderClause?.flatMap((order) => {
 		if (!('SortBy' in order))
 			return invalidWindow('Use declared columns for window ordering.');
-		checkOrder(getColumn(order.SortBy.node).column);
-	}
+		return orderKeys(order.SortBy, getColumn(order.SortBy.node).column);
+	});
+	const scope = orderClause ? { ...over, orderClause } : over;
+	const windowNode: SqlNode = { FuncCall: { ...call, over: scope } };
 	const input =
 		window.field === undefined ? undefined : getColumn(call.args?.[0]);
 	if (isRanking(name))
-		return { node, result: { name, type: 'bigint', nullable: false } };
+		return {
+			node: windowNode,
+			result: { name, type: 'bigint', nullable: false },
+		};
 	if ((name === 'lag' || name === 'lead') && input)
-		return { node, result: { ...input.column, nullable: true }, js: input.js };
+		return {
+			node: windowNode,
+			result: { ...input.column, nullable: true },
+			js: input.js,
+		};
 	if ((name === 'min' || name === 'max') && input) {
 		const { kind } = classifySqliteColumn(input.column);
 		if (
@@ -183,7 +195,7 @@ export function lowerSqliteWindow(
 			kind === 'time'
 		)
 			return {
-				node,
+				node: windowNode,
 				result: { ...input.column, nullable: true },
 				js: input.js,
 			};
@@ -191,18 +203,16 @@ export function lowerSqliteWindow(
 			'Use an integer, finite double, binary text, date, time or timestamp column for MIN or MAX.',
 		);
 	}
-	if (
-		(name === 'sum' || name === 'avg') &&
-		(!input || classifySqliteColumn(input.column).kind !== 'integer')
-	)
-		return invalidWindow(
-			'Use an integer column for SUM or AVG. Compute a decimal or floating result outside the SQLite query.',
-		);
+	if (name === 'sum' || name === 'avg') {
+		const kind = input && classifySqliteColumn(input.column).kind;
+		if (kind !== 'integer' && kind !== 'decimal')
+			return invalidWindow('Use an integer or decimal column for SUM or AVG.');
+	}
 	const lowered = sqliteAggregate({ FuncCall: call }, lookup);
 	if (!lowered || !('FuncCall' in lowered.node))
 		return invalidWindow('Select an admitted window function.');
 	return {
 		result: lowered.result,
-		node: { FuncCall: { ...lowered.node.FuncCall, over } },
+		node: { FuncCall: { ...lowered.node.FuncCall, over: scope } },
 	};
 }

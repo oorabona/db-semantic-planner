@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
 	type CompilerDialect,
 	eqExpr,
@@ -7,9 +8,124 @@ import {
 	sqlColumnRefStar,
 	sqlResTarget,
 } from '@dbsp/adapter-pgsql/internal';
+import { orderSqliteDecimal } from './decimal-read.js';
+import { foldSqliteIdentifier } from './names.js';
+import type { SqliteReadProjection } from './read.js';
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
 type SelectStatement = Extract<SqlNode, { SelectStmt: unknown }>['SelectStmt'];
+
+/** Evaluate a selected decimal window or scalar once before expanding its sort key. */
+export function materializeSqliteOrdering(
+	statement: SelectStatement,
+	projection: SqliteReadProjection,
+	decimalKeys: ReadonlyMap<SqlNode, readonly SqlNode[]>,
+	outputPositions: readonly number[],
+	partition: readonly SqlNode[] | undefined,
+	visibleNames: Iterable<string>,
+): {
+	ordered: SelectStatement;
+	partition: SqlNode[] | undefined;
+	privatePrefix: number;
+} {
+	const {
+		distinctClause,
+		limitCount,
+		limitOffset,
+		limitOption,
+		sortClause,
+		targetList = [],
+		...body
+	} = statement;
+	const visible = new Set([...visibleNames].map(foldSqliteIdentifier));
+	let materializedName = '__dbsp_order_values';
+	while (visible.has(materializedName)) materializedName += '_';
+	const materialized = queryLocal(materializedName);
+	const publicNames = [
+		...projection.table.columns.map(({ name }) => name),
+		...projection.outputs.flatMap((output) =>
+			output.kind === 'value' ? [output.output] : [],
+		),
+	].map(foldSqliteIdentifier);
+	let prefix = '__dbsp_order_value_';
+	while (publicNames.some((name) => name.startsWith(prefix))) prefix += '_';
+	const names = projection.outputs.map((output, index) =>
+		output.kind === 'value' ? queryLocal(`${prefix}${index}`) : undefined,
+	);
+	const hiddenTargets: SqlNode[] = [];
+	const staged = (node: SqlNode): SqlNode => {
+		const position = targetList.findIndex(
+			(target, index) =>
+				names[index] !== undefined &&
+				'ResTarget' in target &&
+				isDeepStrictEqual(target.ResTarget.val, node),
+		);
+		const name = names[position];
+		if (name) return sqlColumnRef(name, materialized);
+		const hidden = queryLocal(
+			`${prefix}${names.length + hiddenTargets.length}`,
+		);
+		hiddenTargets.push(sqlResTarget(node, hidden));
+		return sqlColumnRef(hidden, materialized);
+	};
+	const order = (sortClause ?? []).flatMap((node, index): SqlNode[] => {
+		if (!('SortBy' in node) || !node.SortBy.node)
+			throw new Error('Missing SQLite sort expression.');
+		const selected = names[outputPositions[index] ?? -1];
+		const value = selected
+			? sqlColumnRef(selected, materialized)
+			: staged(node.SortBy.node);
+		return decimalKeys.has(node)
+			? orderSqliteDecimal(node.SortBy, value)
+			: [{ SortBy: { ...node.SortBy, node: value } }];
+	});
+	const stagedPartition = partition?.map(staged);
+	const hasStar = names.some((name) => name === undefined);
+	const selected = targetList.map((target, index) => {
+		if (!('ResTarget' in target))
+			throw new Error('Missing SQLite read target.');
+		const name = names[index];
+		return name ? { ResTarget: { ...target.ResTarget, name } } : target;
+	});
+	const candidates: SqlNode = {
+		SelectStmt: { ...body, targetList: [...hiddenTargets, ...selected] },
+	};
+	const ordered: SelectStatement = {
+		targetList: hasStar
+			? [sqlResTarget(sqlColumnRefStar(materialized))]
+			: projection.outputs.map((output, index) => {
+					const name = names[index];
+					if (output.kind !== 'value' || !name)
+						throw new Error('Missing named SQLite read target.');
+					return sqlResTarget(
+						sqlColumnRef(name, materialized),
+						queryLocal(output.output),
+					);
+				}),
+		fromClause: [{ RangeVar: { relname: materializedName } }],
+		withClause: {
+			ctes: [
+				{
+					CommonTableExpr: {
+						ctename: materializedName,
+						ctematerialized: 'CTEMaterializeAlways',
+						ctequery: candidates,
+					},
+				},
+			],
+		},
+		sortClause: order,
+		...(distinctClause && { distinctClause }),
+		...(limitCount && { limitCount }),
+		...(limitOffset && { limitOffset }),
+		...(limitOption && { limitOption }),
+	};
+	return {
+		ordered,
+		partition: stagedPartition,
+		privatePrefix: hasStar ? hiddenTargets.length : 0,
+	};
+}
 
 export function rankSqliteSelect(
 	statement: SelectStatement,
