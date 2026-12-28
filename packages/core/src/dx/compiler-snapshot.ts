@@ -1,6 +1,7 @@
 import { isProxy } from 'node:util/types';
 import type { Adapter, CompileOptions } from '@dbsp/types';
 import type { ModelIR } from '../model-ir.js';
+import { includeStrategyOf } from '../planner.js';
 import type { CapturedCompiler } from './compile-cache.js';
 import { cacheCounters } from './compile-cache-observation.js';
 
@@ -92,7 +93,10 @@ export function captureAdapter(
 				(original && !('value' in original)) ||
 				(captured && !('value' in captured)) ||
 				(typeof original?.value === 'function') !==
-					(typeof captured?.value === 'function')
+					(typeof captured?.value === 'function') ||
+				(name === 'resolveIncludeStrategy' &&
+					typeof captured?.value === 'function' &&
+					isProxy(captured.value))
 			)
 				return;
 		}
@@ -165,7 +169,7 @@ export function withCapturedCompiler<DB>(
 			withCapturedCompiler(adapter.withSchema(name), compiler, name),
 	};
 	Object.defineProperty(overrides, 'resolveIncludeStrategy', {
-		value: compiler.resolveIncludeStrategy?.bind(compiler),
+		value: includeStrategyOf(compiler),
 	});
 	const insertSelect = compiler.compileInsertSelect;
 	const upsertSelect = compiler.compileUpsertSelect;

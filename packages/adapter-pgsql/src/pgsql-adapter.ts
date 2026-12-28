@@ -1,4 +1,5 @@
 import {
+	includeStrategyOf,
 	planInScope,
 	requireServerBoolean,
 	resolveFromlessExpression,
@@ -128,7 +129,7 @@ import pg from 'pg';
 
 import {
 	type AdapterCompilerDeps,
-	includeStrategyForCompile,
+	includePlanningScope,
 } from './adapter-compiler-deps.js';
 import {
 	compileBatchUpdate as compileBatchUpdateImpl,
@@ -4994,8 +4995,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				relationTargetProjections,
 				pendingNames,
 			);
-		const compiler: Adapter<DB> = this;
-		const resolveIncludeStrategy = compiler.resolveIncludeStrategy?.bind(this);
+		const resolveIncludeStrategy = includeStrategyOf(this);
+		const dialectCapabilitiesOverride = options?.dialectCapabilities;
 		return {
 			...(options?.defaultFilters && {
 				defaultFilters: options.defaultFilters,
@@ -5007,9 +5008,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			physicalModel,
 			declaredNames,
 			dialectCapabilities:
-				options?.dialectCapabilities ?? this.dialectCapabilities,
-			...(options?.dialectCapabilities !== undefined && {
-				dialectCapabilitiesOverride: options.dialectCapabilities,
+				dialectCapabilitiesOverride ?? this.dialectCapabilities,
+			...(dialectCapabilitiesOverride !== undefined && {
+				dialectCapabilitiesOverride,
 			}),
 			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
 			defaultPk: this.defaultPk,
@@ -5275,7 +5276,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									},
 									{
 										classifySource,
-										resolveIncludeStrategy: includeStrategyForCompile(deps),
+										...includePlanningScope(deps),
 									},
 								)));
 			const compiled = compileSelectEnvelope<T>(planReport, options, deps);
@@ -6459,7 +6460,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								},
 								{
 									classifySource,
-									resolveIncludeStrategy: includeStrategyForCompile(deps),
+									...includePlanningScope(deps),
 								},
 							);
 			const compiled = compileSelectEnvelope(planReport, options, deps);

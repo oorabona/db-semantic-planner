@@ -138,14 +138,57 @@ describe('ordinary include strategy authority', () => {
 			.include('author', { join: 'inner' })
 			.where(eq('id', 10));
 		expect(() => query.dump()).toThrow(
-			"Include at include[0](author) requires strategy 'join' selected by explicit join, but the adapter chose 'json_agg'.",
+			expect.objectContaining({
+				name: 'UnsupportedStrategyError',
+				message:
+					"Include at include[0](author) requires strategy 'join' selected by explicit join, but the adapter chose 'json_agg'.",
+			}),
 		);
 		expect(choose.mock.calls.map(([request]) => request.requested)).toEqual([
 			{ strategy: 'join', reason: 'explicit join' },
 		]);
-		choose.mockRestore();
+		choose.mockReturnValue({
+			strategy: 'join',
+			reason: 'compiler preference',
+			alternatives: [],
+		});
 		const dump = query.dump();
 		expect([dump.sql, dump.params]).toEqual([joinSql, [10]]);
+		expect(
+			dump.plan?.decisions.find((entry) => entry.type === 'include-strategy')
+				?.reasoning,
+		).toBe(
+			'Relation posts.author (belongsTo, cardinality: one) - using join selected by explicit join',
+		);
+	});
+
+	it('refuses a free lateral strategy that would repeat a nested parent', () => {
+		const schemaWithMany = schema({
+			users: { id: { type: 'integer', primaryKey: true } },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+			},
+		});
+		const live = createPgCompileOnlyAdapter({ model: schemaWithMany.model });
+		const choose = vi.spyOn(live, 'resolveIncludeStrategy').mockReturnValue({
+			strategy: 'lateral',
+			reason: 'compiler preference',
+			alternatives: [],
+		});
+		const emit = vi.spyOn(live, 'compile');
+		const query = createOrm({ schema: schemaWithMany, adapter: live })
+			.select('users')
+			.include('posts');
+		expect(() => query.dump()).toThrow(
+			expect.objectContaining({
+				name: 'InvalidOperationError',
+				message:
+					"Invalid include: Include include[0](posts) cannot use 'lateral' for a nested to-many relation. Use NQL | flat or choose a strategy that returns one array per parent.",
+			}),
+		);
+		expect(choose).toHaveBeenCalledTimes(1);
+		expect(emit).not.toHaveBeenCalled();
 	});
 });
 

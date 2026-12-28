@@ -92,7 +92,7 @@ import type {
 } from '../intent-ast.js';
 import type { ModelIR, RelationIR } from '../model-ir.js';
 import type { PlanDecision, PlanReport } from '../planner.js';
-import { planInScope } from '../planner.js';
+import { includeStrategyOf, planInScope } from '../planner.js';
 import { ExecutionError, InvalidOperationError } from './errors.js';
 import { and } from './filters.js';
 import {
@@ -996,7 +996,12 @@ export function compileNqlRead<T = unknown>(
 					}),
 					...(adapter && { dialectCapabilities: adapter.dialectCapabilities }),
 				},
-				{ classifySource: localSources(bundle) },
+				{
+					classifySource: localSources(bundle),
+					...(!hasNqlBindings(bundle) && {
+						resolveIncludeStrategy: includeStrategyOf(adapter),
+					}),
+				},
 			);
 	const finalBundle = createNqlStatementBundle(
 		{ query: bundle.query },
@@ -1943,7 +1948,12 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					dialectCapabilities: this.adapter.dialectCapabilities,
 				}),
 			},
-			{ classifySource: localSources(compiled.bundle) },
+			{
+				classifySource: localSources(compiled.bundle),
+				...(!hasNqlBindings(compiled.bundle) && {
+					resolveIncludeStrategy: includeStrategyOf(this.adapter),
+				}),
+			},
 		);
 	}
 

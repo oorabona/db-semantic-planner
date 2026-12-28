@@ -9,7 +9,6 @@ import type {
 	CompilingAdapter,
 	DbCasing,
 	DialectCapabilities,
-	IncludeStrategyRequest,
 	ModelIR,
 } from '@dbsp/types';
 import type { FkColumnDerivation } from './assert-field.js';
@@ -51,11 +50,9 @@ export interface AdapterCompilerDeps {
 }
 
 /** Use this compiler and any explicit override for a read planned during compilation. */
-export function includeStrategyForCompile(deps: AdapterCompilerDeps) {
-	const choose = deps.resolveIncludeStrategy;
-	return (
-		choose &&
-		((request: IncludeStrategyRequest) =>
-			choose(request, deps.dialectCapabilitiesOverride))
-	);
+export function includePlanningScope(deps: AdapterCompilerDeps) {
+	return {
+		resolveIncludeStrategy: deps.resolveIncludeStrategy,
+		dialectCapabilitiesOverride: deps.dialectCapabilitiesOverride,
+	};
 }

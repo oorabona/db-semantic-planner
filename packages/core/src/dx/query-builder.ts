@@ -36,7 +36,7 @@ import {
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions, PlanReport } from '../planner.js';
 import {
-	type PlanScope,
+	includeStrategyOf,
 	planInScope,
 	validateIncludeStrategy,
 } from '../planner.js';
@@ -820,24 +820,10 @@ export class QueryBuilderImpl<TResult = unknown>
 
 		return planInScope(intentWithHints, this.ctx.model, planOptions, {
 			classifySource,
-			resolveIncludeStrategy: this.includeStrategyInScope(compiler),
+			resolveIncludeStrategy: includeStrategyOf(compiler ?? this.ctx.adapter),
+			dialectCapabilitiesOverride:
+				this.ctx.planOptionsOverride?.dialectCapabilities,
 		});
-	}
-
-	private includeStrategyInScope(
-		compiler: Pick<Adapter, 'resolveIncludeStrategy'> | undefined = this.ctx
-			.adapter,
-	): PlanScope['resolveIncludeStrategy'] {
-		const resolve = compiler?.resolveIncludeStrategy;
-		return (
-			resolve &&
-			((request) =>
-				resolve.call(
-					compiler,
-					request,
-					this.ctx.planOptionsOverride?.dialectCapabilities,
-				))
-		);
 	}
 
 	private cacheBypass():
@@ -1755,7 +1741,9 @@ export class QueryBuilderImpl<TResult = unknown>
 	planBuiltIntent(intent: QueryIntent, planOptions: PlanOptions): PlanReport {
 		planOptions = this.withDefaultFilterPlanOptions(planOptions);
 		return planInScope(intent, this.ctx.model, planOptions, {
-			resolveIncludeStrategy: this.includeStrategyInScope(),
+			resolveIncludeStrategy: includeStrategyOf(this.ctx.adapter),
+			dialectCapabilitiesOverride:
+				this.ctx.planOptionsOverride?.dialectCapabilities,
 		});
 	}
 

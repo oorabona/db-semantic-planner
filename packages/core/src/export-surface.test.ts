@@ -161,6 +161,7 @@ const internalAdditions = [
 	'getRelationalReadPolicy',
 	'getDeclaringModel',
 	'planInScope',
+	'includeStrategyOf',
 	'selectDeclaredIncludeStrategy',
 	// Adapter compilation visits syntax without entering bound values (#2236).
 	'forEachIntentNode',

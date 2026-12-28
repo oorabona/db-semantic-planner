@@ -64,7 +64,7 @@ import { isParamIntent, RangeAllocator } from '@dbsp/types';
 import type { Node, OnConflictClause } from '@pgsql/types';
 import {
 	type AdapterCompilerDeps,
-	includeStrategyForCompile,
+	includePlanningScope,
 } from './adapter-compiler-deps.js';
 import {
 	compileCteQueryEnvelope,
@@ -357,7 +357,7 @@ function compileSourceQueryCte(
 					},
 					{
 						...(issuedBody && { classifySource }),
-						resolveIncludeStrategy: includeStrategyForCompile(readDeps),
+						...includePlanningScope(readDeps),
 					},
 				);
 	const source = compileSelectEnvelope(sourcePlan, options, readDeps);

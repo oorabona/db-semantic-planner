@@ -41,7 +41,7 @@ import type {
 import type { Node, SelectStmt } from '@pgsql/types';
 import {
 	type AdapterCompilerDeps,
-	includeStrategyForCompile,
+	includePlanningScope,
 } from './adapter-compiler-deps.js';
 import {
 	compileSelectEnvelope,
@@ -324,7 +324,7 @@ export function createPlanReportForCteQuery(
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
 		},
-		{ classifySource, resolveIncludeStrategy: includeStrategyForCompile(deps) },
+		{ classifySource, ...includePlanningScope(deps) },
 	);
 }
 

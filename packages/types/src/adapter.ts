@@ -24,6 +24,7 @@ import type {
 	UpsertFromIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
+	WhereIntent,
 } from './intent-ast.js';
 import type {
 	CheckConstraintIR,
@@ -567,6 +568,12 @@ export interface IncludeStrategyRequest {
 	readonly relation: RelationIR;
 	/** Selection, filter, order and limits, including those of descendant includes. */
 	readonly include: IncludeIntent;
+	/** The requested output after inheriting a flat parent. */
+	readonly output: 'flat' | 'nested';
+	/** This include or one of its descendants limits rows per parent. */
+	readonly hasPerParentLimit: boolean;
+	/** The active default filter on the target table. */
+	readonly defaultFilter: WhereIntent | undefined;
 	readonly intentPath: string;
 	readonly relationPath: string;
 	readonly parent:
@@ -593,7 +600,11 @@ export interface IncludeStrategyDecision {
  * Compiling adapter - can compile plans to SQL queries.
  */
 export interface CompilingAdapter extends BaseAdapter {
-	/** Choose how to realize an ordinary include. Returning a choice commits the compiler to that strategy. */
+	/**
+	 * Choose how to realize an ordinary include. The compiler emits the chosen
+	 * strategy. A free choice for nested output must preserve root cardinality.
+	 * An explicit author choice retains its semantics.
+	 */
 	resolveIncludeStrategy?(
 		request: IncludeStrategyRequest,
 		dialectCapabilitiesOverride?: DialectCapabilities,

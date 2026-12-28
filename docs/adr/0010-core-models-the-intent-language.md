@@ -63,7 +63,9 @@ by the same resolver, not a reduced shape that drops clauses.
 For an ordinary include, core resolves the relation and passes the compiler the requested output, the include options,
 and the choice required by the author's explicit join, relation hint, or applicable default. The compiler chooses a
 strategy and supplies its reason and candidates, or refuses. Core checks that the choice can preserve the requested
-result and filters candidates against adjacent includes. The plan records the answer used to emit SQL. A captured
+result and filters candidates against adjacent includes. A free strategy for a nested include preserves the root rows,
+including when a default filter hides a required target. An explicit author choice retains its semantics. The plan
+records the answer used to emit SQL. Fluent reads and ordinary NQL reads without bindings use this route. A captured
 compiler supplies its own answer. A stored plan can be reused in its scope. A replan uses the receiving compiler and
 the issuer's authored options.
 
@@ -73,8 +75,8 @@ The issuing compiler supplies its effective casing when it registers a builder r
 
 The published safeguards for set-operation tails and duplicate batch matches, row-lock warnings, `matchInput`, and
 the availability of whole operations such as streaming and transactions still apply. Schema feature negotiation is
-part of the schema API. Recursive include selection and the NQL binding's JSON strategy still use their existing
-paths. The next major release can remove declarations that no longer have callers.
+part of the schema API. Recursive include selection and NQL reads with bindings still use their existing paths.
+The next major release can remove declarations that no longer have callers.
 
 ### Refusals of query constructs are of exactly three kinds
 

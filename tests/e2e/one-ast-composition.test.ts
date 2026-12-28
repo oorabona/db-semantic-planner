@@ -139,6 +139,186 @@ describe('compiler choices for ordinary relation reads', () => {
 		'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1';
 	const authoredRow = [{ id: 10, authorId: 1, author: { id: 1 } }];
 
+	it('keeps the root when an automatically joined author is filtered out', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const orm = createOrm({
+			schema: schema(model.definition, undefined, {
+				defaultFilters: { users: eq('id', 2) },
+			}),
+			adapter: pg,
+		});
+		const query = orm
+			.select('posts')
+			.include('author', {
+				select: { type: 'fields', fields: ['id'] },
+			})
+			.orderBy('id');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts LEFT JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+		expect(answer).toHaveBeenCalledTimes(1);
+		expect(answer.mock.calls[0]?.[0]).toMatchObject({
+			relation: {
+				source: 'posts',
+				target: 'users',
+				type: 'belongsTo',
+				cardinality: 'one',
+				foreignKey: 'authorId',
+				targetKey: ['id'],
+			},
+			include: {
+				relation: 'author',
+				select: { type: 'fields', fields: ['id'] },
+			},
+			output: 'nested',
+			defaultFilter: {
+				kind: 'comparison',
+				field: 'id',
+				operator: 'eq',
+				value: 2,
+			},
+		});
+		expect(await query.all()).toEqual([
+			{ id: 10, authorId: 1, author: null },
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+		const imposed = query.withPlanOptions({ defaultIncludeStrategy: 'join' });
+		const authored = imposed.dump();
+		expect([authored.sql, authored.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+		expect(await imposed.all()).toEqual([
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+
+		answer.mockClear();
+		answer.mockImplementation(({ hasPerParentLimit }) => ({
+			strategy: hasPerParentLimit ? 'json_agg' : 'join',
+			reason: 'limited read',
+			alternatives: [],
+		}));
+		const limited = orm
+			.select('posts')
+			.include('author', {
+				select: { type: 'fields', fields: ['id'] },
+				include: [
+					{
+						relation: 'posts',
+						limit: 1,
+						orderBy: [{ field: 'id', direction: 'desc' }],
+						select: { type: 'fields', fields: ['id'] },
+					},
+				],
+			})
+			.orderBy('id');
+		const limitedDump = limited.dump();
+		expect([limitedDump.sql, limitedDump.params]).toEqual([
+			`SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) || jsonb_build_object('posts', COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object('id', __t1__.id) AS __row, __t1__.id AS __key0 FROM pg_temp.posts AS __t1__ WHERE __t1__."authorId" = __t__.id ORDER BY __t1__.id DESC LIMIT 1) AS __lim), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.users AS __t__ WHERE __t__.id = posts."authorId" AND __t__.id = $1), '[]'::json) AS author_json FROM pg_temp.posts ORDER BY posts.id ASC`,
+			[2],
+		]);
+		expect(
+			answer.mock.calls.map(([request]) => ({
+				path: request.relationPath,
+				limited: request.hasPerParentLimit,
+				limit: request.include.limit,
+				orderBy: request.include.orderBy,
+			})),
+		).toEqual([
+			{ path: 'author', limited: true, limit: undefined, orderBy: undefined },
+			{
+				path: 'author.posts',
+				limited: true,
+				limit: 1,
+				orderBy: [{ field: 'id', direction: 'desc' }],
+			},
+		]);
+		expect(await limited.all()).toEqual([
+			{ id: 10, authorId: 1, author: null },
+			{ id: 11, authorId: 2, author: { id: 2, posts: { id: 11 } } },
+		]);
+	});
+
+	it('keeps inherited flat output through three includes', async () => {
+		const pg = adapter();
+		const answer = vi
+			.spyOn(pg, 'resolveIncludeStrategy')
+			.mockImplementation(({ output }) => ({
+				strategy: output === 'flat' ? 'join' : 'json_agg',
+				reason: 'requested output',
+				alternatives: [],
+			}));
+		const query: QueryIntent = {
+			type: 'select',
+			from: 'users',
+			orderBy: [{ field: 'id', direction: 'asc' }],
+			include: [
+				{
+					relation: 'posts',
+					strategy: 'flat',
+					include: [{ relation: 'comments', include: [{ relation: 'post' }] }],
+				},
+			],
+		};
+		const read = pg.compile({ query }, { model: model.model });
+		expect([read.sql, read.parameters]).toEqual([
+			'SELECT users.*, posts.id AS "posts.id", comments.id AS "posts.comments.id", post.id AS "posts.comments.post.id" FROM pg_temp.users LEFT JOIN pg_temp.posts AS posts ON users.id = posts."authorId" LEFT JOIN pg_temp.comments AS comments ON posts.id = comments."postId" LEFT JOIN pg_temp.posts AS post ON comments."postId" = post.id ORDER BY users.id ASC',
+			[],
+		]);
+		expect((await client.query(read.sql)).rows).toEqual([
+			{
+				id: 1,
+				'posts.id': 10,
+				'posts.comments.id': 20,
+				'posts.comments.post.id': 10,
+			},
+			{
+				id: 2,
+				'posts.id': 11,
+				'posts.comments.id': null,
+				'posts.comments.post.id': null,
+			},
+		]);
+		expect(
+			answer.mock.calls.map(([request]) => [
+				request.output,
+				request.parent?.output,
+			]),
+		).toEqual([
+			['flat', undefined],
+			['flat', 'flat'],
+			['flat', 'flat'],
+		]);
+	});
+
+	it('uses the strategy in an ordinary NQL plan, dump and execution', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const orm = createOrm({ schema: model, adapter: pg });
+		const query = orm.nql`posts | select *, author.* | order by id`;
+		expect(
+			query.plan().decisions.find((entry) => entry.type === 'include-strategy')
+				?.choice,
+		).toBe('join');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id ORDER BY posts.id ASC',
+			[],
+		]);
+		expect(await query.all()).toEqual([
+			{ id: 10, authorId: 1, author: { id: 1 } },
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+		expect(answer.mock.calls.map(([request]) => request.relationPath)).toEqual([
+			'author',
+			'author',
+			'author',
+		]);
+	});
+
 	it('uses the strategy once per nested include in a dump and a hooked read', async () => {
 		const pg = adapter();
 		const answer = preferJoin(pg);
@@ -228,7 +408,9 @@ describe('compiler choices for ordinary relation reads', () => {
 		expect(() =>
 			receiver.compile(plan, { model: model.model, dialectCapabilities }),
 		).toThrow(
-			'JSON aggregation for relation includes not supported by this adapter',
+			new Error(
+				'JSON aggregation for relation includes not supported by this adapter',
+			),
 		);
 		expect(answer).not.toHaveBeenCalled();
 		expect(await read.all()).toEqual(authoredRow);
@@ -275,6 +457,11 @@ describe('compiler choices for ordinary relation reads', () => {
 	it('asks for strategies in flat set operands and a write source compiled from an intent', async () => {
 		const pg = adapter();
 		const answer = preferJoin(pg);
+		answer.mockReturnValueOnce({
+			strategy: 'lateral',
+			reason: 'compiler preference',
+			alternatives: [],
+		});
 		const flat = (id: number): QueryIntent => ({
 			type: 'select',
 			from: 'posts',
@@ -294,7 +481,7 @@ describe('compiler choices for ordinary relation reads', () => {
 			model.model,
 		);
 		expect([set.sql, set.parameters]).toEqual([
-			'SELECT posts.id, posts."authorId", author.id AS "author.id" FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1 UNION ALL SELECT posts.id, posts."authorId", author.id AS "author.id" FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $2 ORDER BY id ASC',
+			'SELECT posts.id, posts."authorId", users_lat_0.id AS "author.id" FROM pg_temp.posts LEFT JOIN LATERAL (SELECT users_inner_0.id FROM pg_temp.users AS users_inner_0 WHERE users_inner_0.id = posts."authorId") AS users_lat_0 ON true WHERE posts.id = $1 UNION ALL SELECT posts.id, posts."authorId", author.id AS "author.id" FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $2 ORDER BY id ASC',
 			[10, 11],
 		]);
 		expect((await client.query(set.sql, [...set.parameters])).rows).toEqual([
@@ -355,7 +542,11 @@ describe('compiler choices for ordinary relation reads', () => {
 		]);
 		expect(await query.all()).toEqual([{ id: 1 }, { id: 2 }]);
 		expect(() => read(receiver).dump()).toThrow(
-			'Invalid query composition: the issued builder adapter casing must match the statement adapter casing',
+			expect.objectContaining({
+				name: 'InvalidOperationError',
+				message:
+					'Invalid query composition: the issued builder adapter casing must match the statement adapter casing',
+			}),
 		);
 	});
 });
