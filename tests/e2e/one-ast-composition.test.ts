@@ -4038,9 +4038,10 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					schema: model,
 					adapter: createPgAdapter(client, { borrowedClient: true }),
 				}).withSchema(SCHEMA);
-				const portable = createOrm({
+				const otherDialect = createOrm({
 					schema: model,
 					adapter: createMockAdapter({
+						dbCasing: 'snake_case',
 						dialectCapabilities: {
 							...SQLITE_CAPABILITIES,
 							supportsSchemas: true,
@@ -4064,7 +4065,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					params: [1, 1],
 				});
 				expect(await scalar.all()).toStrictEqual([{ copy: 'snake value' }]);
-				expect(await select(compatible, portable).all()).toStrictEqual([
+				expect(await select(compatible, otherDialect).all()).toStrictEqual([
 					{ copy: 'snake value' },
 				]);
 
