@@ -49,11 +49,13 @@ present in those facts even when it is absent from the model's `tables`.
 
 Decimal columns in primary keys, unique constraints, unique indexes and
 foreign keys require a declared scale such as `numeric(12,2)`. The adapter
-encodes values and literal defaults as fixed-scale text, so equal decimals
-have equal keys. For a SQL default on a decimal key, use a canonical text
-literal such as `'1.00'` for `numeric(12,2)`. Schema generation and migration
-refuse unscaled decimal keys and SQL defaults whose representation cannot be
-verified. Check mode also reports these in existing managed tables.
+encodes writes and literal defaults as fixed-scale text. When a migration adds
+a scale to an unscaled decimal column, the rebuild encodes the copied values
+at the declared scale and rolls back if the new key would contain duplicates.
+For a SQL default on a decimal key, use a canonical text literal such as
+`'1.00'` for `numeric(12,2)`. Schema generation and migration refuse unscaled
+decimal keys and SQL defaults whose representation cannot be verified. Check
+mode also reports these in existing managed tables.
 
 `compareSchemata` reports structural changes from an authored model and a
 snapshot produced by `introspect`. Check both `changes` and `refusals` before

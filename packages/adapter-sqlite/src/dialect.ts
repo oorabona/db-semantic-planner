@@ -11,7 +11,7 @@ import {
 	typeCast,
 } from '@dbsp/adapter-pgsql/internal';
 import { classifySqliteColumn } from './values/column-type.js';
-import { encodeSqliteOperand } from './values/encode.js';
+import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
 import {
 	registerSqliteIntegerAggregates,
 	sqliteIntegerAggregates,
@@ -23,6 +23,7 @@ import {
 } from './values/jsonb-read.js';
 
 const unicodeLowerName = 'dbsp_unicode_lower';
+export const sqliteDecimalAtScale = 'dbsp_decimal_at_scale';
 export const sqliteJsonbFunctions = {
 	extract: 'dbsp_jsonb_extract',
 	text: 'dbsp_jsonb_text',
@@ -42,6 +43,19 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 		[sqliteJsonbFunctions.text]: (value: unknown, key: unknown) =>
 			extractSqliteJsonb(value, key, true),
 		[sqliteJsonbFunctions.contains]: containsSqliteJsonb,
+		[sqliteDecimalAtScale]: (value: unknown, declaration: unknown) => {
+			if (typeof declaration !== 'string')
+				throw new TypeError('A retained decimal needs a target declaration.');
+			return encodeSqliteValue(
+				{
+					name: 'retained decimal',
+					type: 'decimal',
+					originalDbType: declaration,
+					nullable: true,
+				},
+				value,
+			);
+		},
 	};
 	const registered = database.prepare('PRAGMA function_list').all();
 	const signatures = [

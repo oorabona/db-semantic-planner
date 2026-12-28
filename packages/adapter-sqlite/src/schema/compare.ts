@@ -17,6 +17,7 @@ import { classifySqliteColumn } from '../values/column-type.js';
 import { generateDDL, lookupIndexBase, schemaIndexes } from './ddl.js';
 import { renderDefault } from './defaults.js';
 import {
+	decimalKeyWarning,
 	primaryColumns,
 	type SqliteIntrospectedModel,
 	type SqliteSchemaWarning,
@@ -154,6 +155,11 @@ export function compareSqliteCatalogue(
 	for (const [key, table] of authored) {
 		if (blocked.has(key)) continue;
 		const found = live.get(key);
+		const decimalKey = found && decimalKeyWarning(found);
+		if (decimalKey) {
+			refuse(decimalKey.table, decimalKey.reason, decimalKey.object);
+			continue;
+		}
 		const facts = found && observed.sqlite.get(found.name);
 		const address = addressOf(addresses, table.name);
 		const checks = storageChecks(table, address);

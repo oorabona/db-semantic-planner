@@ -5,8 +5,10 @@ import { constants, type DatabaseSync } from 'node:sqlite';
 import { createOrm, eq, ref, schema } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, type TestContext } from 'vitest';
 import {
+	compareSchemata,
 	createSqliteAdapter,
 	generateDDL,
+	introspect,
 	migrateSqlite,
 	openSqliteDatabase,
 	type SqliteMigrateApplicationStep,
@@ -78,6 +80,96 @@ async function preview(
 }
 
 describe('SQLite migration', () => {
+	it('keeps an omitted table with an unscaled decimal key visible for removal', async (test) => {
+		const database = fixture(test);
+		database.exec(
+			"CREATE TABLE retired (value decimal_text PRIMARY KEY NOT NULL); INSERT INTO retired VALUES ('1.0');",
+		);
+		const before = catalogue(database);
+		const comparison = compareSchemata(
+			initialSchema.model,
+			introspect(database),
+		);
+		expect(comparison.refusals).toStrictEqual([]);
+		expect(
+			comparison.changes.map(({ kind, table }) => [kind, table]),
+		).toStrictEqual([['drop_table', 'retired']]);
+		const plan = await migrateSqlite(database, initial, {
+			mode: 'check',
+			allowDropTables: ['retired'],
+		});
+		if (plan.kind !== 'would-apply')
+			throw new Error('Expected a removal plan.');
+		expect(plan.steps).toMatchObject([
+			{
+				kind: 'drop_table',
+				table: 'retired',
+				sql: 'DROP TABLE "main"."retired";',
+			},
+		]);
+		expect(catalogue(database)).toStrictEqual(before);
+	});
+
+	it('encodes retained decimals at the new scale before creating a unique index', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({ prices: { id, amount: 'decimal' } });
+		for (const sql of generateDDL(previous.model)) database.exec(sql);
+		const orm = createOrm({
+			schema: previous,
+			adapter: createSqliteAdapter(database),
+		});
+		await orm.insert('prices').values({ id: 1, amount: '1.004' }).execute();
+		await orm.insert('prices').values({ id: 2, amount: '1.015' }).execute();
+		const target = schema(
+			{ prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } } },
+			{
+				prices: {
+					indexes: [
+						{ name: 'price_amount', columns: ['amount'], unique: true },
+					],
+				},
+			},
+		);
+		expect((await migrateSqlite(database, { schema: target })).kind).toBe(
+			'applied',
+		);
+		expect(rows(database, 'prices')).toStrictEqual([
+			{ id: 1, amount: '1.00' },
+			{ id: 2, amount: '1.02' },
+		]);
+	});
+
+	it('rolls back a decimal scale change when two values collide in the new key', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({ prices: { id, amount: 'decimal' } });
+		for (const sql of generateDDL(previous.model)) database.exec(sql);
+		const orm = createOrm({
+			schema: previous,
+			adapter: createSqliteAdapter(database),
+		});
+		await orm.insert('prices').values({ id: 1, amount: '1.0' }).execute();
+		await orm.insert('prices').values({ id: 2, amount: '1.00' }).execute();
+		const before = catalogue(database);
+		const target = schema(
+			{ prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } } },
+			{
+				prices: {
+					indexes: [
+						{ name: 'price_amount', columns: ['amount'], unique: true },
+					],
+				},
+			},
+		);
+		await expect(migrateSqlite(database, { schema: target })).rejects.toThrow(
+			'UNIQUE constraint failed',
+		);
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(rows(database, 'prices')).toStrictEqual([
+			{ id: 1, amount: '1.0' },
+			{ id: 2, amount: '1.00' },
+		]);
+	});
+
 	it.each([
 		{
 			name: 'unscaled decimal key',

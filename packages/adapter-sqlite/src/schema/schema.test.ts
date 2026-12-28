@@ -134,7 +134,7 @@ describe('SQLite schema', () => {
 
 	it.each([
 		{ source: 'typed', value: '1.0' },
-		{ source: 'canonical SQL', value: { sql: "'1.00'" } },
+		{ source: 'canonical SQL', value: { sql: "((/* key default */ '1.00'))" } },
 	])(
 		'uses the same fixed scale for an explicit unique value and its $source default',
 		async ({ value }) => {

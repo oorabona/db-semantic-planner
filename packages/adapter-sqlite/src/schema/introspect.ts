@@ -19,7 +19,7 @@ import {
 	requireMain,
 	type SqliteSchemaOptions,
 	sqliteName,
-	trimSqliteWhitespace,
+	textOrNullDefault,
 } from './sql.js';
 import { columnStorage, guardName, readColumnType } from './storage.js';
 
@@ -461,10 +461,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 		);
 		for (const { references } of foreignKeys)
 			if (!tables.has(references.table)) external.add(references.table);
-		const definition = { ...table, foreignKeys };
-		const decimalKey = decimalKeyWarning(definition);
-		if (decimalKey) warnings.push(decimalKey);
-		tables.set(name, definition);
+		tables.set(name, { ...table, foreignKeys });
 	}
 	return Object.assign(
 		new ModelIRImpl(
@@ -737,10 +734,11 @@ function decimalKeyProblem(column: ColumnIR): string | undefined {
 	const fallback = column.default;
 	if (fallback === null || typeof fallback !== 'object' || !('sql' in fallback))
 		return;
-	const sql =
-		typeof fallback.sql === 'string' ? trimSqliteWhitespace(fallback.sql) : '';
-	if (sqliteName(sql) === 'null') return;
-	const literal = /^'([^']*)'$/.exec(sql)?.[1];
+	const literal =
+		typeof fallback.sql === 'string'
+			? textOrNullDefault(fallback.sql)
+			: undefined;
+	if (literal === null) return;
 	if (
 		literal === undefined ||
 		encodeDecimal(literal, type.precision, type.scale) !== literal
