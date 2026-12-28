@@ -154,7 +154,7 @@ function computedPredicateValue(
 	});
 }
 
-function checkComparison(
+export function checkComparison(
 	column: ColumnIR,
 	ordered: boolean,
 ): SqliteColumnType['kind'] {
@@ -168,9 +168,6 @@ function checkComparison(
 				? 'Project the decimal values and sort them in your application, or order by a different column.'
 				: 'Project the decimal values and compare them in your application, or compare a different column.',
 		);
-	}
-	if (ordered && (kind === 'bytes' || kind === 'boolean' || kind === 'uuid')) {
-		deferredRead(`Ordering of ${kind} column "${column.name}"`);
 	}
 	return kind;
 }
@@ -764,6 +761,10 @@ function checkCondition(
 			sqliteJsonbOperand(condition.value.value);
 			return;
 		case 'range':
+			if (condition.operator === 'between') {
+				checkComparison(resolveColumn(condition.left), true);
+				return;
+			}
 			if (
 				condition.left.range.id === rootId &&
 				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
@@ -1323,8 +1324,7 @@ function lowerReadOrdering(
 				'Include the ORDER BY column in the SELECT DISTINCT projection.',
 			);
 		}
-		if (!checkGrouped || classifySqliteColumn(declaration).kind !== 'boolean')
-			checkComparison(declaration, true);
+		checkComparison(declaration, true);
 		return {
 			SortBy: {
 				...sort,
