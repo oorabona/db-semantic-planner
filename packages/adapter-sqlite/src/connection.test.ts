@@ -10,7 +10,10 @@ import {
 	createHookManager,
 	createOrm,
 	eq,
+	exprRef,
 	gt,
+	gte,
+	type QueryHookContext,
 	schema,
 } from '@dbsp/core';
 import { expect, onTestFinished, test, vi } from 'vitest';
@@ -636,9 +639,13 @@ test.each(['direct', 'worker'] as const)(
 	},
 );
 
-test.each(['return', 'abort'] as const)(
-	'%s closes before native stream admission when a query hook is still pending',
-	async (action) => {
+test.each([
+	['return', 'resolves'],
+	['return', 'rejects'],
+	['abort', 'resolves'],
+] as const)(
+	'%s closes before native admission when the pending stream hook later %s',
+	async (action, outcome) => {
 		const database = openSqliteDatabase();
 		onTestFinished(() => database.close());
 		createTable(database);
@@ -648,10 +655,11 @@ test.each(['return', 'abort'] as const)(
 		const prepare = vi.spyOn(database, 'prepare');
 		const started = latch();
 		const resume = latch();
-		const before = vi.fn(async () => {
+		const before = vi.fn(async (context: QueryHookContext) => {
 			started.release();
 			await resume.ready;
-			throw new Error('Pending query hook failed');
+			if (outcome === 'rejects') throw new Error('Pending query hook failed');
+			return context;
 		});
 		const onError = vi.fn();
 		const orm = createOrm({
@@ -676,6 +684,11 @@ test.each(['return', 'abort'] as const)(
 		});
 		expect(before).not.toHaveBeenCalled();
 		const controller = new AbortController();
+		controller.signal.addEventListener(
+			'abort',
+			(event) => event.stopImmediatePropagation(),
+			{ once: true },
+		);
 		const stream = query.stream({
 			onStart,
 			...(action === 'abort' && { signal: controller.signal }),
@@ -705,6 +718,7 @@ test.each(['return', 'abort'] as const)(
 		} finally {
 			resume.release();
 			await pending;
+			await setImmediate();
 		}
 		expect(before).toHaveBeenCalledOnce();
 		expect(onError).not.toHaveBeenCalled();
@@ -800,8 +814,8 @@ test('caps worker stream pulls without stepping the next block in advance', asyn
 	const fixture = await connectionFixture('worker', (database) =>
 		database.exec(`
 		CREATE TABLE records(id INTEGER PRIMARY KEY, source TEXT);
-		WITH RECURSIVE seq(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM seq WHERE id < 513)
-		INSERT INTO records SELECT id, CASE WHEN id = 513 THEN 'bad JSON' ELSE '{"name":"Ada"}' END FROM seq;
+		WITH RECURSIVE seq(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM seq WHERE id < 514)
+		INSERT INTO records SELECT id, CASE WHEN id = 514 THEN 'bad JSON' ELSE '{"name":"Ada"}' END FROM seq;
 		CREATE VIEW employees AS SELECT id, json_extract(source, '$.name') AS name FROM records;
 	`),
 	);
@@ -835,14 +849,111 @@ test('caps worker stream pulls without stepping the next block in advance', asyn
 		expect(await query.where(eq('id', 1)).all()).toStrictEqual([
 			{ id: 1, name: 'Ada' },
 		]);
-		const singleRow = query.where(gt('id', 511)).stream({ chunkSize: 1 });
+		const singleRow = query.where(gt('id', 512)).stream({ chunkSize: 1 });
 		expect(await singleRow.next()).toStrictEqual({
 			done: false,
-			value: { id: 512, name: 'Ada' },
+			value: { id: 513, name: 'Ada' },
 		});
 		await expect(singleRow.next()).rejects.toThrow('malformed JSON');
 	} finally {
 		messages.mockRestore();
+		await fixture.dispose();
+	}
+});
+
+test('streams typed worker projections with the issued SQL and hook-filtered bindings', async () => {
+	const definition = schema(
+		{
+			employees: {
+				id: 'integer',
+				wide: 'bigint',
+				amount: { type: 'decimal', dbType: 'numeric(24,8)' },
+				bytes: { type: 'string', dbType: 'bytea' },
+				hired: 'date',
+				active: 'boolean',
+			},
+		},
+		undefined,
+		{ defaultFilters: { employees: eq('active', true) } },
+	);
+	const fixture = await connectionFixture('worker', (database) =>
+		database.exec(`
+			CREATE TABLE employees(id INT, wide BIGINT, amount TEXT, bytes BLOB, hired TEXT, active INT);
+			INSERT INTO employees VALUES
+				(1, 9007199254740993, '1234567890123456.12345678', X'00FF', '2026-01-02', 1),
+				(2, 1, '1.00000000', X'00', '2026-01-02', 0);
+		`),
+	);
+	const sent = vi.spyOn(Worker.prototype, 'postMessage');
+	try {
+		const before = vi.fn();
+		const after = vi.fn();
+		const onStart = vi.fn();
+		const orm = createOrm({
+			schema: definition,
+			adapter: fixture.adapter,
+			hooks: createHookManager()
+				.beforeQuery((context) => {
+					before(context.isStreaming);
+					return {
+						...context,
+						intent: { ...context.intent, where: gte('id', 1) },
+					};
+				})
+				.afterQuery(after),
+		});
+		const records = orm
+			.select('employees')
+			.columns([
+				'id',
+				'wide',
+				'amount',
+				'bytes',
+				'hired',
+				'active',
+				exprRef('id').as('echo'),
+			])
+			.where(eq('id', 2));
+		const expected = {
+			id: 1,
+			wide: 9007199254740993n,
+			amount: '1234567890123456.12345678',
+			bytes: Buffer.from([0, 255]),
+			hired: new Date('2026-01-02T00:00:00.000Z'),
+			active: true,
+		};
+		const rows = [];
+		for await (const row of records.stream({ chunkSize: 1, onStart }))
+			rows.push(row);
+		expect(rows).toStrictEqual([{ ...expected, echo: 1 }]);
+		expect(before).toHaveBeenCalledExactlyOnceWith(true);
+		expect(after).not.toHaveBeenCalled();
+		const sql =
+			'SELECT "employees"."id", "employees"."wide", "employees"."amount", "employees"."bytes", "employees"."hired", "employees"."active", "id" AS "echo" FROM "main"."employees" WHERE "employees"."active" = $1 AND "employees"."id" >= $2';
+		expect(onStart).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ sql, params: [1n, 1n] }),
+		);
+		expect(sent.mock.calls.map(([message]) => message)).toContainEqual(
+			expect.objectContaining({
+				command: 'openReadStream',
+				args: [
+					false,
+					expect.objectContaining({ sql, parameters: { $1: 1n, $2: 1n } }),
+				],
+			}),
+		);
+		const plain = createOrm({ schema: definition, adapter: fixture.adapter });
+		const wildcard = plain.select('employees').stream();
+		expect(await wildcard.next()).toStrictEqual({
+			done: false,
+			value: expected,
+		});
+		expect(await wildcard.next()).toStrictEqual({
+			done: true,
+			value: undefined,
+		});
+	} finally {
+		sent.mockRestore();
 		await fixture.dispose();
 	}
 });
@@ -1175,10 +1286,12 @@ test.each(['close', 'worker exit'] as const)(
 			if (!observed.worker)
 				throw new Error('Expected a worker holding a stream.');
 			if (outcome === 'worker exit') await observed.worker.terminate();
+			const timedOut = Symbol('worker stream close timed out');
 			const failure = await Promise.race([
 				owned.close().catch((error: unknown) => error),
-				setTimeout(1000, undefined),
+				setTimeout(1000, timedOut),
 			]);
+			expect(failure).not.toBe(timedOut);
 			if (outcome === 'worker exit') {
 				expect(failure).toMatchObject({
 					message: expect.stringContaining('SQLite worker failed'),

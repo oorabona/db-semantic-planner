@@ -2236,12 +2236,16 @@ describe('re-entrancy guard per async chain', () => {
 		});
 		const stream = orm.select('users').stream();
 		const pending = stream.next().catch((error: unknown) => error);
-		expect(before).toHaveBeenCalledOnce();
-		expect(await stream.return?.()).toStrictEqual({
-			done: true,
-			value: undefined,
-		});
-		rejectHook(new Error('Pending query hook failed'));
+		try {
+			expect(before).toHaveBeenCalledOnce();
+			expect(await stream.return?.()).toStrictEqual({
+				done: true,
+				value: undefined,
+			});
+		} finally {
+			rejectHook(new Error('Pending query hook failed'));
+			await pending;
+		}
 		expect(await pending).toMatchObject({
 			message: 'Pending query hook failed',
 		});

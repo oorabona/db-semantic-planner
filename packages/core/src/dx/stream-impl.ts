@@ -8,7 +8,6 @@
  * @internal
  */
 
-import { addAbortListener } from 'node:events';
 import type { AdapterTypedStreamOptions } from '@dbsp/types';
 import {
 	assertConnectionAvailable,
@@ -90,12 +89,20 @@ function observeInitialization(
 ): Promise<void> {
 	const initialization = initialize();
 	if (!signal) return initialization;
-	let listener: ReturnType<typeof addAbortListener> | undefined;
+	let removeListener: (() => void) | undefined;
 	const aborted = new Promise<never>((_, reject) => {
-		listener = addAbortListener(signal, () => reject(signal.reason));
+		// A listener on the caller's signal can stop propagation on that signal.
+		const observed = AbortSignal.any([signal]);
+		const onAbort = () => reject(observed.reason);
+		if (observed.aborted) {
+			onAbort();
+			return;
+		}
+		observed.addEventListener('abort', onAbort, { once: true });
+		removeListener = () => observed.removeEventListener('abort', onAbort);
 	});
 	return Promise.race([initialization, aborted]).finally(() =>
-		listener?.[Symbol.dispose](),
+		removeListener?.(),
 	);
 }
 

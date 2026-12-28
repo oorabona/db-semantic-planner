@@ -44,6 +44,8 @@ const brandExports = [
 	'brandValue',
 ];
 const rootNames = [
+	// Typed streaming options include an adapter-validated signal (#2223).
+	'AdapterTypedStreamOptions',
 	// An adapter's schema admission result (#2257).
 	'SchemaFeatureAdmission',
 	'UnsupportedSchemaFeature',
