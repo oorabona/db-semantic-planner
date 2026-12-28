@@ -321,8 +321,10 @@ try {
 
 Use a direct relation predicate such as `exists('department', { where: ... })`
 to filter root rows without projecting related columns. Join aliases must be
-distinct under SQLite's ASCII case-insensitive identifier matching. To sort
-exact decimals, select the values and sort them in your application.
+distinct under SQLite's ASCII case-insensitive identifier matching. Use
+`.as('total', { js: 'number' })` to request a number for a named bigint or decimal
+output. The adapter refuses values that conversion would change. To sort exact
+decimals, select the values and sort them in your application.
 
 ## Unsupported SQL constructs
 

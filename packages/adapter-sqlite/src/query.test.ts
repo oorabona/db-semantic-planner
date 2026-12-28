@@ -37,6 +37,7 @@ test('refuses unsupported joins and orders before preparing SQL', async () => {
 	try {
 		const adapter = createSqliteAdapter(database);
 		const prepare = vi.spyOn(database, 'prepare');
+		const execute = vi.spyOn(adapter, 'execute');
 		const definition = schema({
 			employees: {
 				id: { type: 'integer', primaryKey: true },
@@ -99,6 +100,16 @@ test('refuses unsupported joins and orders before preparing SQL', async () => {
 			'Include the ORDER BY column in the SELECT DISTINCT projection.';
 		expect(() => distinct.dump()).toThrow(distinctError);
 		await expect(distinct.all()).rejects.toThrow(distinctError);
+		const joined = orm.select('employees').join('department');
+		const allRanges = joined.columns([]);
+		const wildcardError =
+			'Select the root wildcard explicitly with columns(["*"]).';
+		expect(() => allRanges.dump()).toThrow(wildcardError);
+		await expect(allRanges.all()).rejects.toThrow(wildcardError);
+		const ambiguous = joined.columns([exprRef('id').as('rootId')]);
+		const ambiguityError = 'Qualify the column with its table or join alias.';
+		expect(() => ambiguous.dump()).toThrow(ambiguityError);
+		await expect(ambiguous.all()).rejects.toThrow(ambiguityError);
 		const replacement = ordered.plan().intent;
 		const receipt = vi.fn();
 		const hooks = createHookManager().beforeQuery((context) => {
@@ -110,6 +121,7 @@ test('refuses unsupported joins and orders before preparing SQL', async () => {
 			orderingError,
 		);
 		expect(receipt).toHaveBeenCalledExactlyOnceWith('employees');
+		expect(execute).not.toHaveBeenCalled();
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {
 		database.close();
@@ -840,7 +852,7 @@ test('refuses folded table and column collisions before compiling a partial proj
 	}
 });
 
-test('refuses ambiguous sort origins and DISTINCT ordering outside its projection', async () => {
+test('orders by the source column and refuses DISTINCT ordering outside its projection', async () => {
 	const database = openSqliteDatabase();
 	try {
 		database.exec(`
@@ -854,15 +866,17 @@ test('refuses ambiguous sort origins and DISTINCT ordering outside its projectio
 			adapter: createSqliteAdapter(database),
 		});
 		const { id, rank } = orm.tables.employees;
+		const ordered = orm
+			.select('employees')
+			.columns([id.as('Rank'), rank])
+			.orderBy('rank')
+			.limit(1);
+		expect(ordered.dump().sql).toBe(
+			'SELECT "employees"."id" AS "Rank", "employees"."rank" FROM "main"."employees" ORDER BY "employees"."rank" ASC NULLS LAST LIMIT 1',
+		);
+		expect(ordered.dump().params).toEqual([]);
+		expect(await ordered.all()).toEqual([{ Rank: 2, rank: 1 }]);
 		const prepare = vi.spyOn(database, 'prepare');
-		await expect(
-			orm
-				.select('employees')
-				.columns([id.as('Rank'), rank])
-				.orderBy('rank')
-				.limit(1)
-				.all(),
-		).rejects.toThrow('Ordering with an ambiguous alias');
 		await expect(
 			orm.select('employees').columns(['name']).distinct().orderBy('id').all(),
 		).rejects.toThrow(

@@ -1,5 +1,6 @@
 import type { SQLOutputValue, StatementSync } from 'node:sqlite';
-import type { ColumnIR, TableIR } from '@dbsp/types';
+import { resultProjectionFor } from '@dbsp/adapter-pgsql/internal';
+import type { ColumnIR, CompiledQuery, TableIR } from '@dbsp/types';
 import { convertDeclaredNumericReadValue } from '@dbsp/types/internal';
 import { foldSqliteIdentifier } from './names.js';
 import {
@@ -14,6 +15,7 @@ export type SqliteReadOutput =
 	| {
 			readonly kind: 'value';
 			readonly column: ColumnIR;
+			readonly js?: ColumnIR['js'];
 			readonly output: string;
 			readonly sourceTable?: string;
 	  };
@@ -21,6 +23,38 @@ export type SqliteReadOutput =
 export interface SqliteReadProjection {
 	readonly table: TableIR;
 	readonly outputs: readonly SqliteReadOutput[];
+}
+
+export function withSqliteReadOptions(
+	query: CompiledQuery,
+	projection: SqliteReadProjection,
+): SqliteReadProjection {
+	const result = resultProjectionFor(query);
+	if (
+		!result ||
+		!('targets' in result) ||
+		result.targets.length !== projection.outputs.length
+	) {
+		throw new Error('Missing positional SQLite read options.');
+	}
+	return {
+		...projection,
+		outputs: projection.outputs.map((output, index) => {
+			if (output.kind === 'star') return output;
+			const target = result.targets[index];
+			if (!target || 'range' in target)
+				throw new Error('Missing SQLite column read options.');
+			if (!target.requestedRead) return output;
+			const type = classifySqliteColumn(output.column);
+			const js =
+				type.kind === 'decimal'
+					? (target.requestedRead.decimal ?? 'string')
+					: type.kind === 'integer' && type.bits === 64
+						? (target.requestedRead.bigint ?? 'bigint')
+						: undefined;
+			return js === undefined ? output : { ...output, js };
+		}),
+	};
 }
 
 function readValue(
@@ -119,6 +153,7 @@ function sqliteDecoders(
 	let offset = 0;
 	const outputs = projection.flatMap<{
 		readonly column?: ColumnIR;
+		readonly js?: ColumnIR['js'];
 		readonly output: string;
 		readonly sourceTable?: string;
 	}>((item) => {
@@ -142,7 +177,7 @@ function sqliteDecoders(
 	if (starWidth < 1 || offset !== origins.length)
 		throw new Error('SQLite returned an unexpected positional row.');
 	const names = new Set<string>();
-	return outputs.map(({ column, output, sourceTable }) => {
+	return outputs.map(({ column, js, output, sourceTable }) => {
 		if (names.has(output))
 			throw new Error(
 				`Duplicate SQLite output "${output}". Use a different column alias.`,
@@ -151,6 +186,7 @@ function sqliteDecoders(
 		return {
 			output,
 			column,
+			js: js ?? column?.js,
 			sourceTable,
 			type: column && classifySqliteColumn(column),
 		};
@@ -181,7 +217,7 @@ export function readSqliteRows<T>(
 			);
 		}
 		return Object.fromEntries(
-			decoders.map(({ column, type, output, sourceTable }, index) => [
+			decoders.map(({ column, js, type, output, sourceTable }, index) => [
 				output,
 				column && type
 					? readValue(
@@ -189,7 +225,7 @@ export function readSqliteRows<T>(
 							column,
 							type,
 							output,
-							column.js,
+							js,
 							row[index],
 						)
 					: row[index],

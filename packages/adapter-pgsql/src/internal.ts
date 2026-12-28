@@ -79,6 +79,7 @@ export {
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
+export { resultProjectionFor } from './result-projection.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
 export { queryLocal } from './sql-identifier.js';
 export type {

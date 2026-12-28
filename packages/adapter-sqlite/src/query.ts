@@ -25,7 +25,11 @@ import {
 import { isIssuedValue, type ResolvedRelationPath } from '@dbsp/types/internal';
 import { sqliteCompilerDialect } from './dialect.js';
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
-import type { SqliteReadOutput, SqliteReadProjection } from './read.js';
+import {
+	type SqliteReadOutput,
+	type SqliteReadProjection,
+	withSqliteReadOptions,
+} from './read.js';
 import {
 	checkSqliteAssignment,
 	checkSqliteCompileSchema,
@@ -294,34 +298,47 @@ function outputName(node: SqlNode | undefined): string | undefined {
 	return node && 'String' in node ? node.String.sval : undefined;
 }
 
-function describeOutputs(
+function prepareReadTargets(
 	statement: SelectStatement,
 	column: ColumnLookup,
 	rootQualifier: string,
-): readonly SqliteReadOutput[] {
-	let hasWildcard = false;
-	return (statement.targetList ?? []).map((target) => {
-		const item = 'ResTarget' in target ? target.ResTarget : undefined;
-		const fields = referenceFields(item?.val);
+	joined: boolean,
+) {
+	const outputs: SqliteReadOutput[] = [];
+	const targetList = (statement.targetList ?? []).map((target) => {
+		if (!('ResTarget' in target)) return deferredRead('Computed projection');
+		const item = target.ResTarget;
+		const fields = referenceFields(item.val);
 		const qualifier = outputName(fields?.at(-2));
 		const field = fields?.at(-1);
 		if (field && 'A_Star' in field) {
-			if (qualifier !== undefined && qualifier !== rootQualifier)
-				deferredRead('Joined wildcard projection');
-			if (hasWildcard)
+			if (qualifier !== rootQualifier && (joined || qualifier !== undefined))
+				deferredRead(
+					'Wildcard across joined ranges',
+					'Select the root wildcard explicitly with columns(["*"]).',
+				);
+			if (outputs.some(({ kind }) => kind === 'star'))
 				throw new Error('More than one SQLite wildcard target. Select * once.');
-			hasWildcard = true;
-			return { kind: 'star' };
+			outputs.push({ kind: 'star' });
+			return target;
 		}
 		const name = outputName(field);
 		if (name === undefined) return deferredRead('Computed projection');
 		const source = column(name, qualifier);
-		return {
+		outputs.push({
 			kind: 'value',
 			...source,
-			output: item?.name || source.column.name,
+			output: item.name || source.column.name,
+		});
+		if (!joined || qualifier !== undefined) return target;
+		return {
+			ResTarget: {
+				...item,
+				val: sqlColumnRef(queryLocal(name), queryLocal(rootQualifier)),
+			},
 		};
 	});
+	return { outputs, targetList };
 }
 
 function lowerReadOrdering(
@@ -354,30 +371,24 @@ function lowerReadOrdering(
 		if (!('SortBy' in node)) return deferredRead('Expression ordering');
 		const sort = node.SortBy;
 		const fields = referenceFields(sort.node);
-		const name = outputName(fields?.at(-1));
-		if (name === undefined) return deferredRead('Expression ordering');
-		const qualifier = outputName(fields?.at(-2)) ?? rootQualifier;
+		const label = outputName(fields?.at(-1));
 		const aliasIndex =
 			fields?.length === 1
 				? outputs.findIndex(
-						(item) => item.kind === 'value' && item.output === name,
+						(item) => item.kind === 'value' && item.output === label,
 					)
 				: -1;
-		const alias = outputs[aliasIndex];
-		const declaration =
-			alias?.kind === 'value' ? alias.column : column(name, qualifier).column;
-		const folded = foldSqliteIdentifier(name);
-		if (
-			!hasStar &&
-			qualifier === rootQualifier &&
-			knownOutputs.some(
-				(item) =>
-					foldSqliteIdentifier(item.output) === folded &&
-					item.column !== declaration,
-			)
-		) {
-			deferredRead(`Ordering with an ambiguous alias "${name}"`);
-		}
+		// Only a bare sort name can refer to an output. The target's AST retains
+		// the specific range even when two ranges read the same declared table.
+		const target = statement.targetList?.[aliasIndex];
+		const source = referenceFields(
+			target && 'ResTarget' in target ? target.ResTarget.val : sort.node,
+		);
+		const name = outputName(source?.at(-1));
+		if (name === undefined) return deferredRead('Expression ordering');
+		const sourceQualifier = outputName(source?.at(-2));
+		const qualifier = sourceQualifier ?? rootQualifier;
+		const { column: declaration } = column(name, sourceQualifier);
 		if (
 			distinct &&
 			aliasIndex === -1 &&
@@ -397,19 +408,10 @@ function lowerReadOrdering(
 			);
 		}
 		checkComparison(declaration, true);
-		// In SQLite, a physical wildcard column can shadow an alias of different case.
-		if (!hasStar || aliasIndex === -1) return node;
-		const target = statement.targetList?.[aliasIndex];
-		const selected = referenceFields(
-			target && 'ResTarget' in target ? target.ResTarget.val : undefined,
-		);
 		return {
 			SortBy: {
 				...sort,
-				node: sqlColumnRef(
-					queryLocal(declaration.name),
-					queryLocal(outputName(selected?.at(-2)) ?? rootQualifier),
-				),
+				node: sqlColumnRef(queryLocal(declaration.name), queryLocal(qualifier)),
 			},
 		};
 	});
@@ -455,6 +457,17 @@ export function compileSqliteRead<T>(
 	const ranges = checkReadConditions(execution, resolveColumn);
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
 	const outputColumn: ColumnLookup = (field, qualifier) => {
+		if (
+			qualifier === undefined &&
+			execution?.joins.some(
+				({ range }) =>
+					deps.declaredNames?.column(range.table, field) !== undefined,
+			)
+		)
+			deferredRead(
+				`Ambiguous column reference "${field}"`,
+				'Qualify the column with its table or join alias.',
+			);
 		if (qualifier === undefined || qualifier === rootQualifier)
 			return { column: column(field) };
 		const range = ranges.get(foldSqliteIdentifier(qualifier));
@@ -474,17 +487,6 @@ export function compileSqliteRead<T>(
 		}
 	}
 	if (intent.select?.type === 'aggregate') deferredRead('Aggregate projection');
-	if (
-		intent.select?.type === 'expressions' &&
-		intent.select.columns.some(
-			({ kind }) =>
-				kind !== 'column' && kind !== 'columnAlias' && kind !== 'ref',
-		)
-	) {
-		deferredRead('Computed projection');
-	}
-	if (intent.orderBy?.some(({ field }) => !field))
-		deferredRead('Expression ordering');
 	let projection: SqliteReadProjection | undefined;
 	const query = compileSelect<T>(plan, options, {
 		...deps,
@@ -492,14 +494,16 @@ export function compileSqliteRead<T>(
 			...sqliteCompilerDialect,
 			render(node) {
 				if (!('SelectStmt' in node)) return deferredRead('Derived read');
-				const statement = node.SelectStmt;
-				projection = {
-					table,
-					outputs: describeOutputs(statement, outputColumn, rootQualifier),
-				};
+				const { outputs, targetList } = prepareReadTargets(
+					node.SelectStmt,
+					outputColumn,
+					rootQualifier,
+					ranges.size > 1,
+				);
+				projection = { table, outputs };
 				return sqliteCompilerDialect.render({
 					SelectStmt: lowerReadOrdering(
-						statement,
+						{ ...node.SelectStmt, targetList },
 						projection,
 						outputColumn,
 						rootQualifier,
@@ -510,6 +514,14 @@ export function compileSqliteRead<T>(
 		},
 	});
 	if (!projection) throw new Error('Missing compiled SQLite read projection.');
+	if (
+		intent.select?.type === 'expressions' &&
+		intent.select.columns.some(
+			(column) => 'js' in column && column.js !== undefined,
+		)
+	) {
+		projection = withSqliteReadOptions(query, projection);
+	}
 	return { query, projection, requiresWriter };
 }
 
