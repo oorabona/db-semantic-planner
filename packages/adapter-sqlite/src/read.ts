@@ -14,23 +14,26 @@ import {
 import { encodeSqliteValue, type SqliteValue } from './values/encode.js';
 import { decodeSqliteJson, isWellFormedText } from './values/json.js';
 
+type NamedOutput = {
+	readonly kind: 'value';
+	readonly output: string;
+	readonly fallbackOutput?: '?column?';
+};
+
 export type SqliteReadOutput =
 	| { readonly kind: 'star' }
-	| {
-			readonly kind: 'value';
+	| (NamedOutput & {
 			readonly column: ColumnIR;
 			readonly js?: ColumnIR['js'];
-			readonly output: string;
 			readonly sourceTable?: string;
+			readonly inlineJsonb?: true;
 			readonly computed?:
 				| 'json'
 				| 'aggregate'
 				| 'scalar'
 				| 'expression'
 				| 'window';
-	  };
-
-type NamedOutput = { readonly kind: 'value'; readonly output: string };
+	  });
 
 interface SqliteOutputLayout<
 	Column extends Pick<ColumnIR, 'name'>,
@@ -70,7 +73,11 @@ export function sqliteWildcardGuard(
 		outputs: outputs.map((item) =>
 			item.kind === 'star'
 				? { kind: 'star' }
-				: { kind: 'value', output: item.output },
+				: {
+						kind: 'value',
+						output: item.output,
+						...(item.fallbackOutput && { fallbackOutput: item.fallbackOutput }),
+					},
 		),
 		...(privatePrefix === undefined ? {} : { privatePrefix }),
 	};
@@ -229,6 +236,23 @@ function disambiguatedBase(name: string): string | undefined {
 	return name.match(/^(.*):\d+$/s)?.[1];
 }
 
+export function resolveSqliteImplicitOutputs<
+	Output extends Omit<NamedOutput, 'kind'> | { readonly kind: 'star' },
+>(outputs: readonly Output[]): readonly Output[] {
+	if (!outputs.some((item) => 'output' in item && item.fallbackOutput))
+		return outputs;
+	const reserved = new Set(
+		outputs.flatMap((item) =>
+			'output' in item && !item.fallbackOutput ? [item.output] : [],
+		),
+	);
+	return outputs.map((item) =>
+		'output' in item && item.fallbackOutput && reserved.has(item.output)
+			? { ...item, output: item.fallbackOutput }
+			: item,
+	);
+}
+
 function sqliteOutputs<
 	Column extends Pick<ColumnIR, 'name'>,
 	Named extends NamedOutput,
@@ -290,15 +314,16 @@ function sqliteOutputs<
 	});
 	if (starWidth < 1 || offset !== origins.length)
 		throw new Error('SQLite returned an unexpected positional row.');
+	const resolved = resolveSqliteImplicitOutputs(outputs);
 	const names = new Set<string>();
-	for (const { output } of outputs) {
+	for (const { output } of resolved) {
 		if (names.has(output))
 			throw new Error(
 				`Duplicate SQLite output "${output}". Use a different column alias.`,
 			);
 		names.add(output);
 	}
-	return outputs;
+	return resolved;
 }
 
 export function readSqliteRows(

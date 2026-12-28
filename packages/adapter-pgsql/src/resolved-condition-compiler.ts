@@ -871,6 +871,13 @@ function comparison(
 		});
 		if (lowered) return lowered;
 	}
+	const json = ctx.compilerDialect?.compileJsonOperator?.(
+		op(operator),
+		left,
+		rightNode,
+		state.parameters,
+	);
+	if (json) return json;
 	const result = compileComparison(
 		op(operator),
 		left,
@@ -1209,6 +1216,15 @@ function compileResolvedExpressionUnchecked(
 		}
 		case 'call': {
 			const args = expr.args.map(compile);
+			const json =
+				!expr.distinct && !expr.filter && !expr.orderBy?.length
+					? ctx.compilerDialect?.compileJsonFunction?.(
+							expr.name,
+							args,
+							state.parameters,
+						)
+					: undefined;
+			if (json) return json;
 			const nativeType =
 				expr.name.toLowerCase() === 'coalesce'
 					? commonKnownArrayType(
@@ -1587,12 +1603,31 @@ function compileResolvedConditionUnchecked(
 					},
 				};
 			}
+			const rangeValue = tree.value;
+			const listPredicate =
+				ctx.compilerDialect?.encodeComparison?.listPredicate;
+			if (
+				listPredicate &&
+				tree.operandRole === 'array' &&
+				rangeValue.kind === 'parameter'
+			) {
+				const { col: declaration } = operandDeclaration(tree.left, ctx, state);
+				const lowered =
+					declaration &&
+					listPredicate(
+						rangeOperator,
+						col(tree.left),
+						declaration,
+						rangeValue.value,
+						(value) => parameter({ value, bound: true }, ctx, state),
+					);
+				if (lowered) return lowered;
+			}
 			assertDialectCapability(
 				ctx.dialectCapabilities,
 				'supportsRangeTypes',
 				'Range operators are',
 			);
-			const rangeValue = tree.value;
 			if (rangeValue.kind === 'rangeConstructor') {
 				const name = rangeConstructorName(
 					tree.left,
@@ -1637,7 +1672,7 @@ function compileResolvedConditionUnchecked(
 		case 'jsonExists': {
 			const operator =
 				tree.kind === 'jsonExists' ? '?' : tree.reversed ? '<@' : '@>';
-			if (!jsonDialect || operator !== '@>')
+			if (!jsonDialect || (operator !== '@>' && operator !== '?'))
 				assertDialectCapability(
 					ctx.dialectCapabilities,
 					'supportsJsonOperators',

@@ -3301,29 +3301,19 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 		});
 		const prepare = vi.spyOn(database, 'prepare');
 		const orderedDecimal = gt('amount', '9.00');
+		const distinctDecimal = isDistinctFrom('amount', param('10.00'));
 		await expect(
-			orm
-				.select('invoices')
-				.columns(['id'])
-				.where(isDistinctFrom('amount', param('10.00')))
-				.all(),
+			orm.select('invoices').columns(['id']).where(distinctDecimal).all(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 		await expect(
 			orm
 				.update('invoices')
 				.set({ label: 'Update' })
-				.where(orderedDecimal)
+				.where(distinctDecimal)
 				.execute(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 		await expect(
-			orm.delete('invoices').where(orderedDecimal).execute(),
-		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
-		await expect(
-			orm
-				.update('invoices')
-				.set({ label: 'Update' })
-				.where(existsSubquery(subquery('approvals').where(orderedDecimal)))
-				.execute(),
+			orm.delete('invoices').where(distinctDecimal).execute(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 		await expect(
 			orm
@@ -3349,6 +3339,24 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await orm.select('invoices').all()).toStrictEqual([
 			{ id: 1, amount: '10.00', label: 'Original' },
+		]);
+		const approved = orm
+			.update('invoices')
+			.set({ label: 'Changed' })
+			.where(existsSubquery(subquery('approvals').where(orderedDecimal)))
+			.returning(['id', 'amount', 'label']);
+		const amount = '"approvals_sq"."amount"';
+		const amountSign = `"substr"(${amount}, 1, 1) <> '-'`;
+		const boundSign = `"substr"($2, 1, 1) <> '-'`;
+		const amountMagnitude = `"printf"('%06d', "instr"("ltrim"(${amount}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${amount}, '-'), '.', ''), '0')`;
+		const boundMagnitude = `"printf"('%06d', "instr"("ltrim"($2, '-') || '.', '.')) || "rtrim"("replace"("ltrim"($2, '-'), '.', ''), '0')`;
+		const dumped = approved.dump();
+		expect([dumped.sql, dumped.params]).toStrictEqual([
+			`UPDATE "main"."invoices" SET "label" = $1 WHERE EXISTS (SELECT 1 FROM "main"."approvals" AS "approvals_sq" WHERE "iif"((${amountSign}) <> (${boundSign}), (${amountSign}) > (${boundSign}), "iif"(${amountSign}, (${amountMagnitude}) > (${boundMagnitude}), (${boundMagnitude}) > (${amountMagnitude})))) RETURNING "invoices"."id" AS "id", "invoices"."amount" AS "amount", "invoices"."label" AS "label"`,
+			['Changed', '9.00'],
+		]);
+		expect(await approved.execute()).toStrictEqual([
+			{ id: 1, amount: '10.00', label: 'Changed' },
 		]);
 	} finally {
 		database.close();
@@ -4801,8 +4809,10 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 			ids.where(op('<@', data, cast(param('{}'), 'jsonb'))).all(),
 		).rejects.toThrow('Put the JSONB column on the left of @>');
 		await expect(
-			ids.where(op('=', data, cast(param('{}'), 'jsonb'))).all(),
-		).rejects.toThrow('Use ->> to extract and compare');
+			ids.where(op('<', data, cast(param('{}'), 'jsonb'))).all(),
+		).rejects.toThrow(
+			'Use ->> on a declared JSONB value to extract and compare a scalar field.',
+		);
 		await expect(
 			ids.where(op('&&', exprRef('tags'), param(['x']))).all(),
 		).rejects.toThrow('Use a related table');
@@ -4821,7 +4831,7 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 			).rejects.toThrow(/signed integer literal|well-formed SQLite JSONB key/);
 		}
 		expect(() => ids.where(eq('data', '{"flag":true}')).dump()).toThrow(
-			'Use ->> to extract and compare a scalar field',
+			"Cast a bound document to JSONB with cast(param(value), 'jsonb').",
 		);
 		expect(() =>
 			ids
@@ -4841,6 +4851,48 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await filtered.all()).toStrictEqual([{ id: 1 }]);
 		expect(prepare).toHaveBeenCalledWith(filtered.dump().sql);
+	} finally {
+		database.close();
+	}
+});
+
+test('preserves selected columns that match an implicit JSON assembly name', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE profiles (json_build_array INTEGER, json_agg INTEGER, data jsonb_text);
+			INSERT INTO profiles VALUES (7, 8, '{"label":"Ada"}');
+		`);
+		const orm = createOrm({
+			schema: schema({
+				profiles: {
+					json_build_array: 'integer',
+					json_agg: 'integer',
+					data: 'jsonb',
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('profiles');
+		const data = exprRef('data');
+		const array = fn('json_build_array', data);
+		expect(await read.columns(['*', array]).all()).toStrictEqual([
+			{
+				json_build_array: 7,
+				json_agg: 8,
+				data: { label: 'Ada' },
+				'?column?': [{ label: 'Ada' }],
+			},
+		]);
+		expect(await read.columns([array, 'json_build_array']).all()).toStrictEqual(
+			[{ json_build_array: 7, '?column?': [{ label: 'Ada' }] }],
+		);
+		expect(
+			await read
+				.columns(['json_agg', fn('json_agg', data)])
+				.groupBy(['json_agg'])
+				.all(),
+		).toStrictEqual([{ json_agg: 8, '?column?': [{ label: 'Ada' }] }]);
 	} finally {
 		database.close();
 	}

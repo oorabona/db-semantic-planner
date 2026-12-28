@@ -19,7 +19,12 @@ type SqlNode = Parameters<CompilerDialect['render']>[0];
 export type ColumnLookup = (
 	field: string,
 	qualifier?: string,
-) => { column: ColumnIR; sourceTable?: string; js?: ColumnIR['js'] };
+) => {
+	column: ColumnIR;
+	sourceTable?: string;
+	js?: ColumnIR['js'];
+	inlineJsonb?: true;
+};
 
 export function referenceFields(
 	node: SqlNode | undefined,

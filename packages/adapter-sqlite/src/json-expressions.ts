@@ -6,10 +6,128 @@ import type {
 	ResolvedExpression,
 	ResolvedRhs,
 } from '@dbsp/types';
-import { sqliteJsonbKey, sqliteJsonbOperand } from './dialect.js';
+import {
+	sqliteJsonbKey,
+	sqliteJsonbOperand,
+	sqliteJsonbTextKey,
+} from './dialect.js';
+import { isSqliteListOperator } from './json-predicates.js';
+import {
+	classifySqliteColumn,
+	type SqliteColumnType,
+} from './values/column-type.js';
 
 type JsonExpression = ExpressionIntent | ResolvedExpression;
 type JsonResult = 'jsonb' | 'text' | 'boolean';
+type DeclaredType = (
+	operand: ResolvedColumnOperand,
+) => SqliteColumnType | undefined;
+
+export const textListColumn = {
+	name: 'keys',
+	type: 'text',
+	originalDbType: 'text[]',
+	nullable: true,
+} as const;
+
+export function jsonbKeyOperator(name: string): '?' | '?|' | '?&' | undefined {
+	switch (name.toLowerCase().replace(/^pg_catalog\./, '')) {
+		case 'jsonb_exists':
+			return '?';
+		case 'jsonb_exists_any':
+			return '?|';
+		case 'jsonb_exists_all':
+			return '?&';
+	}
+}
+
+export function listCast(typeName: string): SqliteColumnType | undefined {
+	if (!/\[\s*\]$/.test(typeName)) return;
+	try {
+		return classifySqliteColumn({
+			...textListColumn,
+			originalDbType: typeName,
+		});
+	} catch {
+		return;
+	}
+}
+
+export function matchingLists(
+	left: SqliteColumnType | undefined,
+	right: SqliteColumnType | undefined,
+): boolean {
+	return (
+		left?.kind === 'list' &&
+		right?.kind === 'list' &&
+		left.element.kind === right.element.kind &&
+		(left.element.kind !== 'integer' ||
+			(right.element.kind === 'integer' &&
+				left.element.bits === right.element.bits))
+	);
+}
+
+function referencedType(value: ResolvedRhs, typeOf: DeclaredType) {
+	if (value.kind === 'ref') return typeOf(value.operand);
+	if (value.kind === 'column' || value.kind === 'outerRef')
+		return typeOf(value);
+}
+
+function boundCastType(value: ResolvedRhs) {
+	if (value.kind === 'cast' && value.expression.kind === 'parameter')
+		return value.typeName.toLowerCase().replace(/^pg_catalog\./, '');
+}
+
+export function jsonOperandType(
+	value: ResolvedRhs,
+	root: string,
+	typeOf: DeclaredType,
+) {
+	const reference = referencedType(value, typeOf);
+	if (reference?.kind === 'json' || reference?.kind === 'jsonb')
+		return reference.kind;
+	if (boundCastType(value) === 'jsonb') return 'jsonb';
+	return value.kind === 'operator'
+		? jsonExpressionType(value, root, typeOf)
+		: undefined;
+}
+
+function checkKeyCall(
+	expression: Extract<ResolvedExpression, { kind: 'call' }>,
+	root: string,
+	typeOf: DeclaredType,
+) {
+	const operator = jsonbKeyOperator(expression.name);
+	if (!operator) return false;
+	const [document, keys] = expression.args;
+	if (
+		expression.args.length !== 2 ||
+		!document ||
+		!keys ||
+		expression.distinct ||
+		expression.filter ||
+		expression.orderBy?.length
+	)
+		refuse('Supply one JSONB document and one text key argument.');
+	if (jsonOperandType(document, root, typeOf) !== 'jsonb')
+		refuse('Use a declared JSONB document for key existence.');
+	const reference = referencedType(keys, typeOf);
+	if (keys.kind === 'parameter' || keys.kind === 'literal') {
+		if (operator === '?') sqliteJsonbTextKey(keys.value);
+		else if (keys.value != null && !Array.isArray(keys.value))
+			refuse('Use a text list for multiple JSONB keys.');
+		return true;
+	}
+	if (
+		operator === '?'
+			? reference?.kind === 'text'
+			: reference?.kind === 'list' && reference.element.kind === 'text'
+	)
+		return true;
+	return refuse(
+		'Use a matching declared text column or text list for JSONB keys.',
+	);
+}
 
 function refuse(message: string): never {
 	throw new InvalidOperationError('SQLite JSONB read', message);
@@ -24,17 +142,46 @@ export function refuseListPredicate(): never {
 
 export function refuseJsonDocumentComparison(): never {
 	return refuse(
-		'Use ->> to extract and compare a scalar field of the JSON document.',
+		'Use ->> on a declared JSONB value to extract and compare a scalar field.',
 	);
 }
 
-function requireDocument(expression: JsonExpression, root?: string): void {
+function refuseJsonEquality(
+	left: ResolvedRhs,
+	leftType: string | undefined,
+	right: ResolvedRhs,
+	rightType: string | undefined,
+): never {
+	if (
+		leftType === 'json' ||
+		rightType === 'json' ||
+		boundCastType(left) === 'json' ||
+		boundCastType(right) === 'json'
+	)
+		return refuse('Plain JSON has no document equality operator.');
+	if (
+		(leftType === 'jsonb' && right.kind === 'parameter') ||
+		(rightType === 'jsonb' && left.kind === 'parameter')
+	)
+		return refuse(
+			"Cast a bound document to JSONB with cast(param(value), 'jsonb').",
+		);
+	return refuseJsonDocumentComparison();
+}
+
+function requireDocument(
+	expression: JsonExpression,
+	root?: string,
+	declaredType?: DeclaredType,
+): void {
 	if (
 		expression.kind === 'ref' &&
-		(!('operand' in expression) || expression.operand.range.id === root)
+		(!('operand' in expression) ||
+			(expression.operand.range.id === root &&
+				(!declaredType || declaredType(expression.operand)?.kind === 'jsonb')))
 	)
 		return;
-	if (jsonExpressionType(expression, root) === 'jsonb') return;
+	if (jsonExpressionType(expression, root, declaredType) === 'jsonb') return;
 	refuse('Use a declared root JSONB column or a -> extraction.');
 }
 
@@ -81,6 +228,7 @@ function checkContainmentOperand(expression: JsonExpression): void {
 export function jsonExpressionType(
 	expression: JsonExpression,
 	root?: string,
+	declaredType?: DeclaredType,
 ): JsonResult | undefined {
 	if (expression.kind !== 'customOp' && expression.kind !== 'operator') return;
 	const { operator } = expression;
@@ -95,7 +243,7 @@ export function jsonExpressionType(
 			? [expression.left, expression.right]
 			: expression.operands;
 	if (!left || !right) return refuse('Give the JSONB operator two operands.');
-	requireDocument(left, root);
+	requireDocument(left, root, declaredType);
 	if (operator === '@>') {
 		checkContainmentOperand(right);
 		return 'boolean';
@@ -128,16 +276,36 @@ export function isJsonSqlNullTest(
 export function checkJsonExpressionCondition(
 	condition: Extract<ResolvedCondition, { kind: 'expression' }>,
 	root: string,
-	columnKind: (operand: ResolvedColumnOperand) => string | undefined,
+	columnType: DeclaredType,
+	typedPredicates = true,
 ): boolean {
 	const { comparison, expression } = condition;
-	const isList = (value: ResolvedRhs) => {
-		if (value.kind === 'ref') return columnKind(value.operand) === 'list';
-		return (
-			(value.kind === 'column' || value.kind === 'outerRef') &&
-			columnKind(value) === 'list'
-		);
-	};
+	if (
+		typedPredicates &&
+		!comparison &&
+		expression.kind === 'call' &&
+		checkKeyCall(expression, root, columnType)
+	)
+		return true;
+	const isList = (value: ResolvedRhs) =>
+		referencedType(value, columnType)?.kind === 'list';
+	if (
+		typedPredicates &&
+		!comparison &&
+		expression.kind === 'operator' &&
+		isSqliteListOperator(expression.operator)
+	) {
+		const [left, right] = expression.operands;
+		if (left && right && (isList(left) || isList(right))) {
+			const rightType =
+				right.kind === 'cast' && right.expression.kind === 'parameter'
+					? listCast(right.typeName)
+					: referencedType(right, columnType);
+			if (matchingLists(referencedType(left, columnType), rightType))
+				return true;
+			return refuseListPredicate();
+		}
+	}
 	if (
 		(expression.kind === 'operator' && expression.operands.some(isList)) ||
 		(comparison &&
@@ -145,16 +313,22 @@ export function checkJsonExpressionCondition(
 			!isJsonSqlNullTest(comparison.operator, comparison.right))
 	)
 		return refuseListPredicate();
-	const typeOf = (value: ResolvedExpression) => {
-		if (value.kind !== 'ref') return jsonExpressionType(value, root);
-		const kind = columnKind(value.operand);
-		return kind === 'json' || kind === 'jsonb' ? 'jsonb' : undefined;
-	};
+	const typeOf = (value: ResolvedRhs) =>
+		jsonOperandType(value, root, columnType);
+	const document = (type: string | undefined) =>
+		type === 'json' || type === 'jsonb';
 	const result = typeOf(expression);
-	if (comparison && result) {
+	if (comparison) {
 		const { right, operator } = comparison;
-		if (isJsonSqlNullTest(operator, right)) return true;
-		if (result === 'jsonb') return refuseJsonDocumentComparison();
+		const rightType = typeOf(right);
+		if (document(result) || document(rightType)) {
+			if (isJsonSqlNullTest(operator, right)) return true;
+			if (typedPredicates && (operator === 'eq' || operator === 'neq')) {
+				if (result === 'jsonb' && rightType === 'jsonb') return true;
+				return refuseJsonEquality(expression, result, right, rightType);
+			}
+			return refuseJsonDocumentComparison();
+		}
 		if (
 			result === 'text' &&
 			(right.kind === 'parameter' || right.kind === 'literal')
@@ -174,8 +348,14 @@ export function checkJsonExpressionCondition(
 	const [left, right] = expression.operands;
 	if (!left || !right) return false;
 	const leftType = typeOf(left);
-	if (leftType === 'jsonb' || typeOf(right) === 'jsonb')
+	const rightType = typeOf(right);
+	if (document(leftType) || document(rightType)) {
+		if (typedPredicates && ['=', '<>', '!='].includes(expression.operator)) {
+			if (leftType === 'jsonb' && rightType === 'jsonb') return true;
+			return refuseJsonEquality(left, leftType, right, rightType);
+		}
 		return refuseJsonDocumentComparison();
+	}
 	if (
 		leftType !== 'text' ||
 		(right.kind !== 'parameter' && right.kind !== 'literal')

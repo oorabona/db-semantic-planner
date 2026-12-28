@@ -416,8 +416,7 @@ On a declared JSONB column, `->` extracts JSON and `->>` extracts text.
 A text selector addresses one key, and an integer literal selects an array
 element. Use `@>` with a bound JSONB value to test containment. Compare `->>`
 with a literal or bound text value. JSONB operators use SQLite's limit of
-1,000 nested containers. Store list elements in a related table to filter on
-them.
+1,000 nested containers.
 
 `distinctOn()` keeps the first row in each group after filtering. Use supported
 root columns or their projected aliases for grouping and ordering. Start the
@@ -450,6 +449,51 @@ try {
     .orderBy('department').orderBy('points', 'desc').orderBy('id')
     .all();
   console.log(JSON.stringify(rows)); // [{"id":1,"label":"Ada"}]
+} finally {
+  database.close();
+}
+```
+
+## Filter typed JSONB and lists
+
+Use `boolFn('jsonb_exists', exprRef('details'), param('label'))` to test a
+top-level key or a top-level string member. `jsonb_exists_any` and
+`jsonb_exists_all` take a text list and skip its NULL members. For the dedicated
+`jsonExists` condition, pass a string or use `param()` for its key.
+Compare two declared JSONB values with `eq` or `neq`. Use `cast(param(value), 'jsonb')`
+for a bound document. Equality compares exact numbers and the final values
+of object keys. Arrays preserve order and multiplicity. Plain `json` has no
+document equality operator.
+
+Use `rangeContains`, `rangeContainedBy` or `rangeOverlaps` for supported
+list columns. Supply a bound list or a declared list expression of the same
+element type. A matching cast can identify a bound value, including
+`cast(param(null), 'text[]')` for a SQL NULL list. A NULL list gives SQL NULL,
+and NULL elements never match. These list predicates and the JSONB key and
+equality predicates scan stored JSON. Use them in reads and ordinary UPDATE
+and DELETE filters.
+
+```js
+import { boolFn, createOrm, exprRef, param, rangeContains, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE documents (id INTEGER, details jsonb_text, tags list_text_text);
+    INSERT INTO documents VALUES (1, '{"label":"Draft"}', '["draft"]'),
+      (2, '{"label":"Guide"}', '["published","reference"]'),
+      (3, '{}', '["published"]');
+  `);
+  const definition = schema({ documents: {
+    id: 'integer', details: 'jsonb', tags: { type: 'text', dbType: 'text[]' },
+  } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.select('documents').columns(['id'])
+    .where(boolFn('jsonb_exists', exprRef('details'), param('label')))
+    .where(rangeContains('tags', param(['published'])))
+    .all();
+  console.log(JSON.stringify(rows)); // [{"id":2}]
 } finally {
   database.close();
 }
@@ -508,6 +552,9 @@ Use `.as('total', { js: 'number' })` to request a number for a named bigint or
 decimal output. The adapter refuses values that conversion would change.
 
 Use ordinary values or `param()` to compare declared decimals in a read.
+The same decimal `WHERE` predicates work in ordinary UPDATE and DELETE and
+in supported source reads inside a write. Assignment uses the target scale
+independently from the comparison bound.
 Pass strings for values beyond JavaScript number precision. Equality,
 inequality, ordering and inclusive `BETWEEN` compare the numeric values.
 Fixed-scale equality can use a declared index. Decimal range predicates and
@@ -574,6 +621,21 @@ aggregate outputs.
 `filter()` restricts the rows an aggregate reads. `fn()` supports count, sum,
 min and max with declared columns, and `fn('count', star())` counts rows.
 For a filtered aggregate in a `DISTINCT` projection, order by its projected alias.
+
+Use `fn('json_build_array', ...)`, `fn('json_build_object', ...)` and their
+`jsonb_` forms with typed values and text object keys. An ordinary text value
+stays a JSON string. Cast bound nested documents to `jsonb` for JSONB
+constructors and aggregates. Plain JSON assembly accepts nested documents
+cast to `json` or `jsonb`. Use `json_agg`, `jsonb_agg`, `json_object_agg` and
+`jsonb_object_agg` for row assembly. These aggregates support `filter()` and
+`aggOrderBy()` on declared columns. Use ordinary reads to order a JSON
+aggregate by a decimal. They return SQL NULL on zero input rows
+and refuse an included NULL object key. Plain JSON can retain repeated members.
+A JSONB object retains the final input for each key. Use a total aggregate
+order when the duplicate winner matters. Aggregate `DISTINCT` and aggregates
+inside constructors remain unavailable.
+Use `.as()` to give an assembled value a stable column name in a named read,
+a compound query or the metadata of the emitted SQLite statement.
 
 ```js
 import { count, createOrm, gt, schema } from '@dbsp/core';
@@ -1031,9 +1093,9 @@ try {
 
 Use the default `main` schema. The SQLite adapter refuses `withSchema()`
 when you select a schema. See [Rank rows and calculate windows](#rank-rows-and-calculate-windows)
-for supported window projections. Compilation refuses native array expressions.
-For membership, use a scalar membership filter. List columns and JSON documents
-support assignments and projections.
+for supported window projections. Use a scalar membership filter for `IN` over
+bound values. See [Filter typed JSONB and lists](#filter-typed-jsonb-and-lists)
+for typed list predicates. General native array expressions remain unavailable.
 
 ```js
 import { createOrm, inArray, schema } from '@dbsp/core';
@@ -1111,11 +1173,14 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.union()`, `.intersect()`, `.except()` | Native compound operators, including NULL equality at output positions | Native equivalents for integers, booleans, binary text and canonical fixed-scale decimals | Available by input type |
 | `.intersectAll()`, `.exceptAll()` | Native ALL variants | Counted occurrences in one native statement with the same typed equality | Available by input type |
 | Compound `.orderBy()`, `.limit()`, `.offset()` | Compound-tail clauses on visible left output names | Whole-result tail with explicit PostgreSQL NULL ordering. Nested compounds retain their own tail | Available for named output sorts and pagination |
-| JSONB whole-document `eq` | JSONB equality ignores object key order, compares exact numeric values and preserves array order and multiplicity | Exact parsed comparison. SQLite JSON text and mutual containment have different equality rules | Refused |
+| JSONB whole-document `eq` and `neq` | JSONB equality ignores object key order, compares exact numeric values and preserves array order and multiplicity | Exact parsed comparison for typed JSONB operands | Available for reads and ordinary UPDATE and DELETE |
 | JSONB `op('->')`, `op('->>')`, `op('@>')` | Native path operators and containment | `dbsp_jsonb_extract`, `dbsp_jsonb_text`, `dbsp_jsonb_contains` with exact parsing | Available on admitted root shapes |
-| Joined JSON paths, key existence, constructors and aggregates | Qualified JSONB operators, `jsonb_build_object`, `jsonb_agg` | Source-aware adapter paths and native JSON functions where storage and precision match | Refused |
+| JSONB key existence | `?`, `?\|`, `?&` and the corresponding `jsonb_exists` functions | Native `json_each` over the top-level object or strings | Available for declared inputs in reads and ordinary UPDATE and DELETE |
+| Typed key, list and JSONB filters inside `EXISTS` and `IN` bodies | Predicates use the declarations of the inner range | Filter an ordinary read or a supported named producer directly | Not yet |
+| JSON and JSONB constructors and aggregates | `json_build_object`, `jsonb_build_array`, `json_agg` and related functions | Native JSON assembly with typed tokens, aggregate order and JSONB normalization | Available for typed projections |
+| Joined JSON paths and JSONB grouping, sorting and set equality | Qualified JSONB operators and JSONB comparison | Read one root document or use a scalar key | Refused |
 | List assignment, read and NULL test | PostgreSQL one-dimensional array value | JSON text using a declared element codec | Available for supported element types |
-| List containment, contained-by and overlap | `@>`, `<@`, `&&` on arrays | Typed `json_each` with PostgreSQL NULL/duplicate semantics, observed in the native probe | Refused |
+| List containment, contained-by and overlap | `@>`, `<@`, `&&` on arrays | Typed `json_each` preserves SQL NULL and compares matching element types | Available for reads and ordinary UPDATE and DELETE |
 | `.array()`, `unnest()`, array aggregation | Native ARRAY, `unnest`, `array_agg` | JSON lists and `json_each` with checked element types and ordinals. General multidimensional arrays have no direct representation | Refused |
 | `cast(temporal, 'text')` | Session-dependent formatting for timestamp with time zone | No portable equivalent to arbitrary PostgreSQL session formatting. Use a typed temporal value with explicit application formatting or a numeric revision | Refused |
 

@@ -103,6 +103,35 @@ function contains(
 		: equalsScalar(value, wanted);
 }
 
+function equal(value: JsonbValue, wanted: JsonbValue): boolean {
+	if (Array.isArray(wanted)) {
+		return (
+			Array.isArray(value) &&
+			value.length === wanted.length &&
+			wanted.every((member, index) => {
+				const candidate = value[index];
+				return candidate !== undefined && equal(candidate, member);
+			})
+		);
+	}
+	if (isObject(wanted)) {
+		const members = Object.entries(wanted);
+		return (
+			isObject(value) &&
+			Object.keys(value).length === members.length &&
+			members.every(([key, member]) => {
+				const candidate = value[key];
+				return (
+					Object.hasOwn(value, key) &&
+					candidate !== undefined &&
+					equal(candidate, member)
+				);
+			})
+		);
+	}
+	return equalsScalar(value, wanted);
+}
+
 function format(value: JsonbValue): string {
 	if (isNumeric(value)) return value[numeric];
 	if (Array.isArray(value)) return `[${value.map(format).join(', ')}]`;
@@ -145,19 +174,46 @@ export function extractSqliteJsonb(
 	return text && typeof value === 'string' ? value : format(value);
 }
 
-let lastOperand:
-	| { readonly text: string; readonly decoded: JsonbValue }
-	| undefined;
+interface ParsedOperand {
+	readonly text: string;
+	readonly decoded: JsonbValue;
+}
+
+let lastOperand: ParsedOperand | undefined;
+let previousOperand: ParsedOperand | undefined;
+
+function comparisonOperand(operand: unknown): JsonbValue {
+	if (typeof operand !== 'string')
+		throw new TypeError('Expected SQLite JSONB document text.');
+	if (lastOperand?.text === operand) return lastOperand.decoded;
+	// Two predicates over the same row can alternate their bound documents.
+	const parsed =
+		previousOperand?.text === operand
+			? previousOperand
+			: { text: operand, decoded: document(operand) };
+	previousOperand = lastOperand;
+	lastOperand = parsed;
+	return lastOperand.decoded;
+}
 
 export function containsSqliteJsonb(
 	source: unknown,
 	operand: unknown,
 ): 0n | 1n | null {
 	if (source === null || operand === null) return null;
-	if (typeof operand !== 'string')
-		throw new TypeError('Expected SQLite JSONB document text.');
-	if (lastOperand?.text !== operand) {
-		lastOperand = { text: operand, decoded: document(operand) };
-	}
-	return contains(document(source), lastOperand.decoded, true) ? 1n : 0n;
+	const wanted = comparisonOperand(operand);
+	return contains(document(source), wanted, true) ? 1n : 0n;
+}
+
+export function equalSqliteJsonb(
+	source: unknown,
+	operand: unknown,
+): 0n | 1n | null {
+	if (source === null || operand === null) return null;
+	const wanted = comparisonOperand(operand);
+	return equal(document(source), wanted) ? 1n : 0n;
+}
+
+export function normalizeSqliteJsonb(value: unknown): string | null {
+	return value === null ? null : format(document(value));
 }
