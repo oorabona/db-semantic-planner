@@ -9,10 +9,11 @@ title: Queries
 The ORM checks the execution adapter before selecting a schema or compiling
 returned mutation columns, window functions, and explicit native array
 syntax. The array check covers `array()`, casts to array types, array
-aggregation, and CTEs that use native arrays. The database resolves the
-result types of generic `fn()` calls. An ORM with a captured compiler still
-checks the execution adapter. Scalar membership filters use the adapter's
-own representation for lists of values.
+aggregation, and CTE sources that unnest native arrays. For ordinary
+`select()` and `from()` reads, the check also covers filters in the resolved
+plan. The database resolves the result types of generic `fn()` calls. An ORM
+with a captured compiler still checks the execution adapter. Scalar
+membership filters use the adapter's own representation for lists of values.
 
 ---
 

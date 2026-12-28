@@ -79,6 +79,13 @@ function walk(
 		path.delete(value);
 		return;
 	}
+	const nestedExecution = own(value, 'execution');
+	if (isObject(nestedExecution) && Array.isArray(own(value, 'enclosing'))) {
+		// A resolved subselect also retains its authored intent.
+		walk(nestedExecution, inBody, path, matches, onHit, opaqueDataArgs);
+		path.delete(value);
+		return;
+	}
 	if (inBody && matches(value)) onHit(value);
 	const relationBody = RELATION_BODIES.has(String(kind));
 	const dotted = hasDottedField(value);
