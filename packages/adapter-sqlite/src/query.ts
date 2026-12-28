@@ -131,6 +131,25 @@ function compilerInput(options: CompileOptions | undefined, tableName: string) {
 
 type ResolveColumn = (operand: ResolvedColumnOperand) => ColumnIR;
 
+function computedPredicateValue(
+	expression: ResolvedRhs | undefined,
+	resolveColumn: ResolveColumn,
+): boolean {
+	return hasResolvedComputedValue(expression, (value) => {
+		const operand = value.kind === 'ref' ? value.operand : value;
+		if (operand.kind !== 'column' && operand.kind !== 'outerRef') return false;
+		const type = classifySqliteColumn(resolveColumn(operand));
+		return type.kind === 'integer' && type.bits === 32;
+	});
+}
+
+function refuseComputedSubquery(): never {
+	return deferredRead(
+		'Computed predicate in a subquery body',
+		'Use a declared-column predicate in the subquery, or compute the predicate in a separate read.',
+	);
+}
+
 function checkComparison(
 	column: ColumnIR,
 	ordered: boolean,
@@ -334,11 +353,12 @@ function checkCondition(
 				return;
 			const { comparison, expression } = condition;
 			if (expression.kind === 'subquery') refuseScalarExpression(expression);
-			if (
-				allowComputed &&
-				(hasResolvedComputedValue(expression) ||
-					hasResolvedComputedValue(comparison?.right))
-			) {
+			const computed =
+				computedPredicateValue(expression, resolveColumn) ||
+				computedPredicateValue(comparison?.right, resolveColumn);
+			if (computed && subqueries && subqueries.depth > 0)
+				refuseComputedSubquery();
+			if (allowComputed && computed) {
 				if (
 					comparison
 						? ![
@@ -360,7 +380,15 @@ function checkCondition(
 						'Compare the computed value with a scalar value.',
 					);
 				const checkWhen = (predicate: ResolvedCondition) =>
-					checkCondition(predicate, resolveColumn, ranges, rootId, false);
+					checkCondition(
+						predicate,
+						resolveColumn,
+						ranges,
+						rootId,
+						false,
+						undefined,
+						true,
+					);
 				checkComputedWhen(expression, checkWhen);
 				checkComputedWhen(comparison?.right, checkWhen);
 				return;
@@ -440,11 +468,11 @@ function checkCondition(
 			if (condition.kind === 'null') return;
 			const { right } = condition;
 			if (right.kind === 'subquery') refuseScalarExpression(right);
-			if (
-				allowComputed &&
-				!condition.jsonPath &&
-				hasResolvedComputedValue(right)
-			) {
+			const computed =
+				!condition.jsonPath && computedPredicateValue(right, resolveColumn);
+			if (computed && subqueries && subqueries.depth > 0)
+				refuseComputedSubquery();
+			if (allowComputed && computed) {
 				if (
 					!['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'isDistinctFrom'].includes(
 						condition.operator,
@@ -455,7 +483,15 @@ function checkCondition(
 						'Compare the computed value with a scalar value.',
 					);
 				checkComputedWhen(right, (predicate) =>
-					checkCondition(predicate, resolveColumn, ranges, rootId, false),
+					checkCondition(
+						predicate,
+						resolveColumn,
+						ranges,
+						rootId,
+						false,
+						undefined,
+						true,
+					),
 				);
 				return;
 			}
@@ -713,6 +749,10 @@ function checkHaving(
 				: condition.kind === 'expression'
 					? [condition.expression, condition.comparison?.right]
 					: [];
+	const resolveGroupedColumn: ResolveColumn = (operand) => {
+		checkGrouped(operand.column, operand.range.alias);
+		return resolveColumn(operand);
+	};
 	if (
 		operands.some(
 			(operand) =>
@@ -730,6 +770,23 @@ function checkHaving(
 				operand.kind === 'literal'
 			)
 				continue;
+			if (
+				operand.kind !== 'aggregate' &&
+				computedPredicateValue(operand, resolveColumn)
+			) {
+				checkComputedWhen(operand, (predicate) =>
+					checkCondition(
+						predicate,
+						resolveGroupedColumn,
+						ranges,
+						rootId,
+						false,
+						undefined,
+						true,
+					),
+				);
+				continue;
+			}
 			if (operand.kind === 'call' || operand.kind === 'aggregate') {
 				const name = sqliteAggregateName(
 					operand.kind === 'aggregate' ? operand.function : operand.name,
@@ -752,10 +809,7 @@ function checkHaving(
 	}
 	checkCondition(
 		condition,
-		(operand) => {
-			checkGrouped(operand.column, operand.range.alias);
-			return resolveColumn(operand);
-		},
+		resolveGroupedColumn,
 		ranges,
 		rootId,
 		false,
@@ -1250,6 +1304,8 @@ export function compileSqliteRead<T>(
 								ranges,
 								execution.rootRange.id,
 								false,
+								undefined,
+								!intentPath.endsWith('.filter'),
 							);
 					}
 				}
@@ -1262,6 +1318,16 @@ export function compileSqliteRead<T>(
 				const whereComputed = checkGrouped
 					? sqliteComputedRead(outputColumn, rootQualifier, parameters)
 					: computed;
+				const havingComputed =
+					checkGrouped && statement.havingClause
+						? sqliteComputedRead(
+								outputColumn,
+								rootQualifier,
+								parameters,
+								checkGrouped,
+								true,
+							)
+						: undefined;
 				const { outputs, targetList } = prepareReadTargets(
 					statement,
 					outputColumn,
@@ -1278,10 +1344,10 @@ export function compileSqliteRead<T>(
 						...(statement.whereClause && {
 							whereClause: whereComputed.predicate(statement.whereClause),
 						}),
-						...(checkGrouped &&
+						...(havingComputed &&
 							statement.havingClause && {
 								havingClause: lowerSqliteAggregateCondition(
-									computed.predicate(statement.havingClause),
+									havingComputed.predicate(statement.havingClause),
 									outputColumn,
 								),
 							}),
@@ -1295,6 +1361,7 @@ export function compileSqliteRead<T>(
 				);
 				computed.bind();
 				if (whereComputed !== computed) whereComputed.bind();
+				havingComputed?.bind();
 				if (!distinctOn)
 					return sqliteCompilerDialect.render({ SelectStmt: ordered });
 				const partition = distinctOnPartitions(

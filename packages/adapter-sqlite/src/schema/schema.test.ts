@@ -55,6 +55,12 @@ it('runs the aggregate README example using the package exports', () => {
 	]);
 });
 
+it('runs the computed reads README example using the package exports', () => {
+	expect(runReadmeExample('Compute labels and integer values')).toStrictEqual([
+		{ id: 1, label: 'client', span: 4 },
+	]);
+});
+
 describe('SQLite schema', () => {
 	const decimal = { type: 'decimal' } as const;
 	const scaled = { type: 'decimal', dbType: 'numeric(4,2)' } as const;

@@ -457,9 +457,14 @@ Use `caseWhen()` in a projection, filter or sort. Its results can be int32
 or text, with NULL allowed in either family. CASE uses the first matching
 WHEN. For a DISTINCT read with a computed sort, sort the selected rows
 in your application before applying pagination.
+Give a numeric CASE at least one branch with a typed int32 result, such as
+an int32 column or literal, to establish its result type on both databases.
 
 Use `op('+', ...)` and `op('-', ...)` with int32 operands, and
 `fn('mod', value, divisor)` with a nonzero int32 literal divisor.
+Use an int32 column or literal when adding or subtracting bound values.
+Use computed predicates in the outer query.
+Use an ordinary column predicate in a membership or presence subquery.
 `cast(count(), 'int')` returns a JavaScript number for each explicit or
 implicit group. SQLite can carry an arithmetic intermediate past the point
 where PostgreSQL raises an int32 overflow error, and the adapter checks

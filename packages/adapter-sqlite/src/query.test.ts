@@ -70,6 +70,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 		});
 		const read = orm.select('employees');
 		const span = op('+', exprRef('units'), 1);
+		const invalidCase = caseWhen(gt('pay', 2), 1).else(0);
 		const grouped = read.columns(['team', count().as('n')]).groupBy(['team']);
 		const cases = [
 			[
@@ -83,7 +84,25 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Give at least one CASE branch a non-NULL int32 or text result.',
 			],
 			[
+				read.columns([
+					caseWhen(eq('id', 0), param(2)).else(param(10)).as('value'),
+				]),
+				'Give a numeric CASE one branch with an int32 column or literal.',
+			],
+			[
+				read.columns([op('+', param(1), param(2)).as('value')]),
+				'Use an int32 column or literal when adding or subtracting bound values.',
+			],
+			[
 				read.columns([caseWhen(gt('pay', 2), 1).as('value')]),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(invalidCase.eq(1)),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.orderBy(invalidCase),
 				'Comparison or ordering of decimal column "pay"',
 			],
 			[
@@ -97,15 +116,41 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Computed ordering with DISTINCT',
 			],
 			[
+				read
+					.columns([span.as('value')])
+					.distinct()
+					.orderBy('value'),
+				'Computed ordering with DISTINCT',
+			],
+			[
 				read.columns(['team', span.as('value')]).groupBy(['team']),
 				'Include "units" in groupBy()',
 			],
 			[grouped.having(span.gt(2)), 'Include "units" in groupBy()'],
 			[
+				read
+					.columns(['team', caseWhen(gt('units', 2), literal(1)).as('value')])
+					.groupBy(['team']),
+				'Include "units" in groupBy()',
+			],
+			[
+				read.where(
+					inSubquery(
+						'id',
+						subquery('employees').select('id').where(span.gt(2)),
+					),
+				),
+				'Use a declared-column predicate in the subquery',
+			],
+			[
 				read.where(span.eq('2')),
 				'Compare an int32 expression with an int32 value',
 			],
 			[read.where(span.eq(1.5)), /signed 32-bit integer/],
+			[
+				read.where(op('>=', exprRef('units'), literal(1.5))),
+				/signed 32-bit integer/,
+			],
 			[
 				read.columns([fn('mod', exprRef('units'), 0).as('value')]),
 				'nonzero signed 32-bit integer literal divisor',
@@ -123,17 +168,22 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Cast COUNT(*) or COUNT(1) without modifiers to int.',
 			],
 			[
+				read.columns([cast(count('units'), 'int').as('n')]),
+				'Cast COUNT(*) or COUNT(1) without modifiers to int.',
+			],
+			[
 				read.columns([fn('count', literal(1)).as('n')]),
 				'Use one declared column, or COUNT(*) for a row count.',
 			],
 			[
-				read.columns([cast(exprRef('hired'), 'text').as('value')]),
+				read.columns([cast(exprRef('hired'), 'TEXT').as('value')]),
 				'Use a separate revision for an exact temporal version.',
 			],
 			...[
 				fn('coalesce', exprRef('team'), literal('all')).as('value'),
 				fn('nullif', exprRef('team'), literal('all')).as('value'),
 				fn('lower', exprRef('team')).as('value'),
+				fn('pg_catalog.lower', exprRef('team')).as('value'),
 				fn('upper', exprRef('team')).as('value'),
 				op('*', exprRef('units'), 2).as('value'),
 			].map(
@@ -145,8 +195,8 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			),
 		] as const;
 		for (const [query, message] of cases) {
-			expect(() => query.dump()).toThrow(message);
-			await expect(query.all()).rejects.toThrow(message);
+			expect(() => query.dump(), String(message)).toThrow(message);
+			await expect(query.all(), String(message)).rejects.toThrow(message);
 		}
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {
