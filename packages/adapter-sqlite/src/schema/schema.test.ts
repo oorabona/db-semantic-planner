@@ -101,6 +101,42 @@ describe('SQLite schema feature admission', () => {
 			new Map(),
 		);
 
+	it('admits a CHECK on an existing table independently of DDL rendering', async (test) => {
+		const database = open(test);
+		const definition = schema(
+			{ employees: { id, label: 'text' } },
+			{
+				employees: {
+					checkConstraints: [
+						{
+							name: 'label_nonempty',
+							expression: 'length(label) > 0 -- require nonempty',
+						},
+					],
+				},
+			},
+		);
+		database.exec(`CREATE TABLE employees (
+			id INTEGER PRIMARY KEY, label TEXT NOT NULL,
+			CONSTRAINT label_nonempty CHECK (length(label) > 0 -- require nonempty
+		));`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+			unsupportedFeatures: 'error',
+		});
+		await orm.insert('employees').values({ id: 1, label: 'Ada' }).execute();
+		await expect(
+			orm.insert('employees').values({ id: 2, label: '' }).execute(),
+		).rejects.toThrow('CHECK constraint failed: label_nonempty');
+		expect(await orm.select('employees').all()).toStrictEqual([
+			{ id: 1, label: 'Ada' },
+		]);
+		expect(() => generateDDL(definition.model)).toThrow(
+			'SQLite table "employees", CHECK "label_nonempty": Unbalanced SQLite parentheses',
+		);
+	});
+
 	it('names its schema diagnostics when a decorator omits the SQLite profile', (test) => {
 		const adapter = Object.create(createSqliteAdapter(open(test)), {
 			dialectCapabilities: { value: undefined },
@@ -121,7 +157,7 @@ describe('SQLite schema feature admission', () => {
 		);
 	});
 
-	it('preserves a CHECK expression provider failure during admission', (test) => {
+	it('reads a CHECK expression provider during DDL generation', (test) => {
 		const adapter = createSqliteAdapter(open(test));
 		const failure = new RangeError('Schema provider unavailable.');
 		const model = modelWithEmployee({
@@ -139,12 +175,12 @@ describe('SQLite schema feature admission', () => {
 			createOrm({
 				model,
 				adapter,
-				unsupportedFeatures: {
-					default: 'error',
-					overrides: { checkConstraint: 'ignore' },
-				},
+				unsupportedFeatures: 'error',
 			}),
-		).toThrow(failure);
+		).not.toThrow();
+		expect(() => generateDDL(model)).toThrow(
+			'SQLite table "employees", CHECK "unavailable_check": Schema provider unavailable.',
+		);
 	});
 
 	it.each([
@@ -169,6 +205,9 @@ describe('SQLite schema feature admission', () => {
 				unsupportedFeatures: 'error',
 			});
 			expect(orm).toBeDefined();
+			expect(
+				database.prepare('PRAGMA main.index_info(employee_labels)').all(),
+			).toEqual([{ seqno: 0, cid: 2, name: 'label' }]);
 		},
 	);
 
@@ -203,6 +242,20 @@ describe('SQLite schema feature admission', () => {
 			);
 			for (const statement of generateDDL(definition.model))
 				database.exec(statement);
+			expect(
+				database.prepare('PRAGMA main.foreign_key_list(employees)').all(),
+			).toEqual([
+				{
+					id: 0,
+					seq: 0,
+					table: 'departments',
+					from: 'department_id',
+					to: 'id',
+					on_update: onUpdate,
+					on_delete: 'NO ACTION',
+					match: 'NONE',
+				},
+			]);
 			database.exec(
 				'INSERT INTO departments VALUES (1), (3); INSERT INTO employees VALUES (1, 1)',
 			);
@@ -224,6 +277,41 @@ describe('SQLite schema feature admission', () => {
 			]);
 		},
 	);
+
+	it('refuses MATCH FULL with the default update action before SQL', (test) => {
+		const database = open(test);
+		const adapter = createSqliteAdapter(database);
+		const definition = schema(
+			{
+				parents: { a: id, b: id },
+				children: {
+					id,
+					a: { type: 'integer', nullable: true },
+					b: { type: 'integer', nullable: true },
+				},
+			},
+			{
+				children: {
+					foreignKeys: [
+						ref('parents', {
+							columns: ['a', 'b'],
+							references: ['a', 'b'],
+							match: 'FULL',
+						}),
+					],
+				},
+			},
+		);
+		const prepare = vi.spyOn(database, 'prepare');
+		const exec = vi.spyOn(database, 'exec');
+		const reason = 'SQLite treats MATCH FULL as MATCH SIMPLE';
+		expect(() =>
+			createOrm({ schema: definition, adapter, unsupportedFeatures: 'error' }),
+		).toThrow(reason);
+		expect(prepare).not.toHaveBeenCalled();
+		expect(exec).not.toHaveBeenCalled();
+		expect(() => generateDDL(definition.model)).toThrow(reason);
+	});
 
 	it('admits native constraint and index forms and enforces them on SQLite', async (test) => {
 		const database = open(test);
@@ -291,15 +379,6 @@ describe('SQLite schema feature admission', () => {
 			'employees.label_nonempty',
 			{
 				checkConstraints: [
-					{ ...check, expression: 'CHECK (length(label) > 0) NOT VALID' },
-				],
-			},
-		],
-		[
-			'checkConstraint',
-			'employees.label_nonempty',
-			{
-				checkConstraints: [
 					{ ...check, requiresEnumLabels: [{ type: 'mood', label: 'ok' }] },
 				],
 			},
@@ -316,7 +395,7 @@ describe('SQLite schema feature admission', () => {
 		],
 		[
 			'onUpdateFK',
-			'employees FK → departments',
+			'employees FK → departments (SQLite treats MATCH FULL as MATCH SIMPLE)',
 			{ foreignKeys: [{ ...cascade, match: 'FULL' as const }] },
 		],
 	] as const)(
@@ -374,6 +453,7 @@ describe('SQLite schema feature admission', () => {
 
 	it.each([
 		['deferred', { deferred: true }],
+		['period', { period: true }],
 		['not valid', { notValid: true }],
 		['not enforced', { notEnforced: true }],
 		[
@@ -417,6 +497,25 @@ describe('SQLite schema feature admission', () => {
 		const model = modelWithEmployee({ ...employee, indexes: [index] });
 		const message =
 			'SQLite table "employees", "active_label": SQLite supports ordinary column indexes without NULLS NOT DISTINCT, INCLUDE, operator classes or storage options';
+		const ordinaryIndex = modelWithEmployee({
+			...employee,
+			indexes: [
+				{
+					name: 'active_label',
+					columns: ['label'],
+					method: 'btree',
+					with: { fillfactor: '70' },
+				},
+			],
+		});
+		expect(
+			createOrm({
+				model: ordinaryIndex,
+				adapter: createSqliteAdapter(database),
+				unsupportedFeatures: 'error',
+			}),
+		).toBeDefined();
+		expect(() => generateDDL(ordinaryIndex)).toThrow(message);
 		expect(() => generateDDL(model)).toThrow(message);
 		expect(() => compareSchemata(model, introspect(database))).toThrow(message);
 		for (const mode of ['check', 'apply'] as const) {

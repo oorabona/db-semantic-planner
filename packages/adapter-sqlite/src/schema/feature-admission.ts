@@ -6,7 +6,7 @@ import type {
 	ModelIR,
 	UnsupportedSchemaFeature,
 } from '@dbsp/types';
-import { renderCheck, sqliteName } from './sql.js';
+import { sqliteName } from './sql.js';
 
 export function unsupportedCollation(collation: string | undefined): boolean {
 	return collation !== undefined && sqliteName(collation) !== 'binary';
@@ -35,7 +35,10 @@ export function unsupportedForeignKeyAction(
 	);
 }
 
+const matchFullProblem = 'SQLite treats MATCH FULL as MATCH SIMPLE';
+
 export function foreignKeyOptionProblem(fk: ForeignKeyIR): string | undefined {
+	if (fk.match === 'FULL') return matchFullProblem;
 	if (
 		fk.references.schema !== undefined &&
 		sqliteName(fk.references.schema) !== 'main'
@@ -77,21 +80,15 @@ function* unsupportedDeclarations(
 		switch (feature) {
 			case 'checkConstraint':
 				for (const check of table.checkConstraints ?? []) {
-					if (unsupportedCheckOptions(check)) {
+					if (unsupportedCheckOptions(check))
 						yield `${tableName}.${check.name}`;
-						continue;
-					}
-					const expression = check.expression;
-					try {
-						renderCheck(expression);
-					} catch {
-						yield `${tableName}.${check.name}`;
-					}
 				}
 				break;
 			case 'onUpdateFK':
 				for (const fk of table.foreignKeys) {
-					if (
+					if (fk.match === 'FULL') {
+						yield `${tableName} FK → ${fk.references.table} (${matchFullProblem})`;
+					} else if (
 						fk.onUpdate &&
 						fk.onUpdate !== 'NO ACTION' &&
 						(unsupportedForeignKeyAction(fk.onUpdate) ||

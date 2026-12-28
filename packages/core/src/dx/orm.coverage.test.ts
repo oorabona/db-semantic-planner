@@ -374,6 +374,42 @@ describe('dialectCapabilities', () => {
 					'[dbsp] Unsupported feature "sequence" on adapter "custom" for "user_ids"',
 				],
 			]);
+			warn.mockClear();
+			pulled.length = 0;
+			createOrm({
+				model,
+				adapter: custom,
+				unsupportedFeatures: {
+					default: 'ignore',
+					overrides: { extension: 'warning' },
+				},
+			});
+			expect(pulled).toStrictEqual(['extension', 'collation', 'sequence']);
+			expect(readElements).toStrictEqual(['users.name']);
+			expect(warn.mock.calls).toStrictEqual([
+				[
+					'[dbsp] Unsupported feature "extension" on adapter "custom" for "vector"',
+				],
+			]);
+			pulled.length = 0;
+			expect(() =>
+				createOrm({
+					model,
+					adapter: custom,
+					unsupportedFeatures: {
+						default: 'ignore',
+						overrides: { sequence: 'error' },
+					},
+				}),
+			).toThrow(
+				expect.objectContaining({
+					name: 'UnsupportedFeatureError',
+					feature: 'sequence',
+					adapter: 'custom',
+					element: 'user_ids',
+				}),
+			);
+			expect(pulled).toStrictEqual(['extension', 'collation', 'sequence']);
 		});
 	});
 
