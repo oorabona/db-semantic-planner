@@ -82,12 +82,12 @@ it('matches aggregate scalars and named reads on PostgreSQL and SQLite', async (
 		CREATE TEMP TABLE departments(id INTEGER PRIMARY KEY);
 		CREATE TEMP TABLE employees(id INTEGER PRIMARY KEY, "departmentId" INTEGER NOT NULL, salary INTEGER);
 		CREATE TEMP TABLE quotas(id INTEGER PRIMARY KEY, "departmentId" INTEGER NOT NULL, amount BIGINT NOT NULL);
-		CREATE TEMP TABLE totals("departmentId" INTEGER NOT NULL, n BIGINT);
+		CREATE TEMP TABLE totals("departmentId" INTEGER NOT NULL, n BIGINT, missing INTEGER);
 		CREATE TEMP TABLE assignments(id INTEGER PRIMARY KEY, "departmentId" INTEGER NOT NULL, slot INTEGER NOT NULL, approved INTEGER NOT NULL);
 		INSERT INTO departments VALUES (1), (2), (3);
 		INSERT INTO employees VALUES (1,1,10), (2,1,NULL), (3,1,30), (4,2,20);
 		INSERT INTO quotas VALUES (1,1,9223372036854775807), (2,1,1), (3,2,2);
-		INSERT INTO totals VALUES (99,99);
+		INSERT INTO totals VALUES (99,99,456);
 		INSERT INTO assignments VALUES (1,1,1,0), (2,1,2,1), (3,2,1,1), (4,2,2,0);`;
 	await client.query(setup);
 	database.exec(setup.replaceAll('TEMP ', ''));
@@ -451,7 +451,12 @@ it('matches aggregate scalars and named reads on PostgreSQL and SQLite', async (
 					eq(
 						'slot',
 						subquery('assignments')
-							.where(eq('departmentId', outerRef('departmentId')))
+							.where(
+								and(
+									eq('departmentId', outerRef('departmentId')),
+									gt('slot', 0),
+								),
+							)
 							.max('slot'),
 					),
 					eq('approved', 1),
@@ -459,7 +464,7 @@ it('matches aggregate scalars and named reads on PostgreSQL and SQLite', async (
 			);
 			return unfiltered
 				.withCte('totals')
-				.as(grouped(orm))
+				.as(grouped(orm).where(lt('id', 5)))
 				.query((db) =>
 					db
 						.select('totals')
@@ -474,15 +479,60 @@ it('matches aggregate scalars and named reads on PostgreSQL and SQLite', async (
 				);
 		},
 		[
-			'WITH totals AS (SELECT employees."departmentId", count(*) AS n FROM pg_temp.employees GROUP BY employees."departmentId") SELECT (SELECT count(*) FROM pg_temp.employees WHERE employees.salary IS NULL) AS missing, sum(n) AS approved FROM totals WHERE EXISTS (SELECT 1 FROM pg_temp.assignments AS assignments_sq WHERE assignments_sq."departmentId" = totals."departmentId" AND assignments_sq.slot = (SELECT max(assignments.slot) FROM pg_temp.assignments WHERE assignments."departmentId" = assignments_sq."departmentId") AND assignments_sq.approved = $1)',
-			[1],
+			'WITH totals AS (SELECT employees."departmentId", count(*) AS n FROM pg_temp.employees WHERE employees.id < $1 GROUP BY employees."departmentId") SELECT (SELECT count(*) FROM pg_temp.employees WHERE employees.salary IS NULL) AS missing, sum(n) AS approved FROM totals WHERE EXISTS (SELECT 1 FROM pg_temp.assignments AS assignments_sq WHERE assignments_sq."departmentId" = totals."departmentId" AND assignments_sq.slot = (SELECT max(assignments.slot) FROM pg_temp.assignments WHERE assignments."departmentId" = assignments_sq."departmentId" AND assignments.slot > $2) AND assignments_sq.approved = $3)',
+			[5, 0, 1],
 		],
 		[
-			'WITH "totals" AS (SELECT "employees"."departmentId", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."departmentId") SELECT (SELECT "count"(*) FROM "main"."employees" WHERE "employees"."salary" IS NULL) AS "missing", "dbsp_integer_sum"("n") AS "approved" FROM "totals" WHERE EXISTS (SELECT 1 FROM "main"."assignments" AS "assignments_sq" WHERE "assignments_sq"."departmentId" = "totals"."departmentId" AND "assignments_sq"."slot" = (SELECT "max"("assignments"."slot") FROM "main"."assignments" WHERE "assignments"."departmentId" = "assignments_sq"."departmentId") AND "assignments_sq"."approved" = $1)',
-			[1n],
+			'WITH "totals" AS (SELECT "employees"."departmentId", "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."id" < $1 GROUP BY "employees"."departmentId") SELECT (SELECT "count"(*) FROM "main"."employees" WHERE "employees"."salary" IS NULL) AS "missing", "dbsp_integer_sum"("n") AS "approved" FROM "totals" WHERE EXISTS (SELECT 1 FROM "main"."assignments" AS "assignments_sq" WHERE "assignments_sq"."departmentId" = "totals"."departmentId" AND "assignments_sq"."slot" = (SELECT "max"("assignments"."slot") FROM "main"."assignments" WHERE "assignments"."departmentId" = "assignments_sq"."departmentId" AND "assignments"."slot" > $2) AND "assignments_sq"."approved" = $3)',
+			[5n, 0n, 1n],
 		],
 		[{ missing: 1n, approved: '3' }],
 	);
+	const maximum = eq('id', subquery('employees').max('id'));
+	const inner = existsSubquery(subquery('employees').where(maximum));
+	const depthThree = existsSubquery(subquery('employees').where(inner));
+	await compare(
+		(orm) =>
+			orm
+				.withoutDefaultFilters()
+				.select('departments')
+				.columns(['id'])
+				.where(depthThree)
+				.orderBy('id'),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq_1 WHERE employees_sq_1.id = (SELECT max(employees.id) FROM pg_temp.employees))) ORDER BY departments.id ASC',
+			[],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq_1" WHERE "employees_sq_1"."id" = (SELECT "max"("employees"."id") FROM "main"."employees"))) ORDER BY "departments"."id" ASC NULLS LAST',
+			[],
+		],
+		[{ id: 1 }, { id: 2 }, { id: 3 }],
+	);
+	const prepare = vi.spyOn(database, 'prepare');
+	const depthFour = existsSubquery(subquery('employees').where(depthThree));
+	await expect(
+		sqlite
+			.withoutDefaultFilters()
+			.select('departments')
+			.columns(['id'])
+			.where(depthFour)
+			.all(),
+	).rejects.toThrow('More than three nested read bodies');
+	const missingBindingColumn = sqlite
+		.withCte('totals')
+		.as(grouped(sqlite))
+		.query((db) =>
+			db
+				.select('totals')
+				.columns(['n'])
+				// @ts-expect-error Exercise runtime validation of an undeclared named output.
+				.where(eq('n', subquery('totals').max('missing'))),
+		);
+	await expect(missingBindingColumn.all()).rejects.toThrow(
+		'Reference to "missing" outside the named outputs of "totals"',
+	);
+	expect(prepare).not.toHaveBeenCalled();
 });
 
 const frontier = schema({
