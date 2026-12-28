@@ -634,6 +634,8 @@ and refuse an included NULL object key. Plain JSON can retain repeated members.
 A JSONB object retains the final input for each key. Use a total aggregate
 order when the duplicate winner matters. Aggregate `DISTINCT` and aggregates
 inside constructors remain unavailable.
+Use `.as()` to give an assembled value a stable column name in a named read,
+a compound query or the metadata of the emitted SQLite statement.
 
 ```js
 import { count, createOrm, gt, schema } from '@dbsp/core';

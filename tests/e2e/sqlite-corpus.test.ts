@@ -802,8 +802,14 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		);
 		expect(await insert.execute()).toStrictEqual([{ id: 8, amount: '999.99' }]);
 	}
-	const prepare = vi.spyOn(database, 'prepare');
 	const read = sqlite.select('prices').columns(['id']);
+	const groupedSource = read
+		.groupBy(['id'])
+		.having(fn('sum', exprRef('amount')).gt(param('1.00')));
+	expect(await groupedSource.orderBy('id').all()).toStrictEqual(
+		rows(2, 4, 7, 8),
+	);
+	const prepare = vi.spyOn(database, 'prepare');
 	const running = sqlite
 		.select('prices')
 		.where(eq('id', 7))
@@ -830,29 +836,22 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			)
 			.execute(),
 	).rejects.toThrow('Comparison or ordering of decimal column "amount"');
-	for (const [source, message] of [
-		[
-			read.columns(['id', 'amount']).where(inArray('wide', ['1.00'])),
-			'Comparison or ordering of decimal column "wide"',
-		],
-		[
-			sqlite
-				.select('prices')
-				.columns(['id', sum('amount').as('amount')])
-				.groupBy(['id'])
-				.having(gt('amount', param('1.00'))),
-			/decimal/i,
-		],
-	] as const)
-		await expect(
-			sqlite
-				.withCte('picked')
-				.as(source)
-				.query((from) =>
-					from.insert('peers').from('picked', { columns: ['id', 'amount'] }),
-				)
-				.execute(),
-		).rejects.toThrow(message);
+	await expect(
+		sqlite
+			.withCte('picked')
+			.as(read.columns(['id', 'amount']).where(inArray('wide', ['1.00'])))
+			.query((from) =>
+				from.insert('peers').from('picked', { columns: ['id', 'amount'] }),
+			)
+			.execute(),
+	).rejects.toThrow('Comparison or ordering of decimal column "wide"');
+	await expect(
+		sqlite
+			.withCte('picked')
+			.as(groupedSource)
+			.query((from) => from.insert('peers').from('picked', { columns: ['id'] }))
+			.execute(),
+	).rejects.toThrow('Comparison or ordering of decimal column "sum"');
 	for (const [condition, message] of [
 		[
 			any('amount', ['1.00']),
@@ -2042,7 +2041,6 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			expect(await query.all()).toStrictEqual(expected);
 		}
 		for (const [condition, expected] of [
-			[or(same, doc.eq(typed('["a.b",2]'))), rows(1, 2, 6, 8)],
 			[doc.eq(typed('["a.b",2]')), rows(2)],
 			[doc.eq(typed('[1]')), rows(11)],
 			[doc.eq(typed('1')), rows(13)],
@@ -2096,6 +2094,30 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			[rangeOverlaps('uuids', param([storedUuid.toUpperCase()])), rows(1)],
 		] as const)
 			expect(await ids.where(condition).all()).toStrictEqual(expected);
+		const firstDocument = '{ "n":900719925474099300001.001, "a.b":"inside" }';
+		const secondDocument = '[ "a.b" , 2 ]';
+		const alternating = ids.where(
+			or(doc.eq(typed(firstDocument)), doc.eq(typed(secondDocument))),
+		);
+		if (orm === sqlite) {
+			const parse = vi.spyOn(JSON, 'parse');
+			try {
+				expect(await alternating.all()).toStrictEqual(rows(1, 2, 6, 8));
+				expect(
+					parse.mock.calls
+						.filter(
+							([value, reviver]) =>
+								typeof reviver === 'function' &&
+								(value === firstDocument || value === secondDocument),
+						)
+						.map(([value]) => value),
+				).toStrictEqual([firstDocument, secondDocument]);
+			} finally {
+				parse.mockRestore();
+			}
+		} else {
+			expect(await alternating.all()).toStrictEqual(rows(1, 2, 6, 8));
+		}
 		const extractedKeys = ids.where(
 			boolFn(
 				'jsonb_exists_all',
@@ -2120,46 +2142,76 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		);
 		expect(await extractedKeys.all()).toStrictEqual(rows(5));
 		const read = orm.select('documents');
+		const assertOneFunction = (
+			dump: { sql: string; params: readonly unknown[] },
+			functionSignature: string,
+		) => {
+			const plan = database
+				.prepare(`EXPLAIN ${dump.sql}`)
+				.all(
+					Object.fromEntries(
+						dump.params.map((value, index) => [
+							`$${index + 1}`,
+							value as SQLInputValue,
+						]),
+					),
+				);
+			expect(
+				plan.filter(
+					({ p4, opcode }) => opcode === 'Function' && p4 === functionSignature,
+				),
+			).toHaveLength(1);
+		};
 		const namedExtraction = orm
 			.withCte('selected')
 			.as(read.columns(['id', op('->', doc, literal('child')).as('payload')]));
 		for (const condition of [
 			{ kind: 'jsonExists', field: 'payload', key: 'a.b' } as const,
+			boolFn('jsonb_exists', exprRef('payload'), param('a.b')),
 			boolFn('jsonb_exists_all', exprRef('payload'), param(['a.b', null])),
 		]) {
 			const query = namedExtraction.query((from) =>
 				from.select('selected').columns(['id']).where(condition).orderBy('id'),
 			);
 			expect(await query.all()).toStrictEqual(rows(5));
-			if (orm === sqlite) {
-				const dump = query.dump();
-				const plan = database
-					.prepare(`EXPLAIN ${dump.sql}`)
-					.all({ $1: dump.params[0] as SQLInputValue });
-				expect(
-					plan.filter(
-						({ p4, opcode }) =>
-							opcode === 'Function' && p4 === 'dbsp_jsonb_extract(2)',
-					),
-				).toHaveLength(1);
-			}
+			if (orm === sqlite)
+				assertOneFunction(query.dump(), 'dbsp_jsonb_extract(2)');
 		}
 		const oneDocument = read.where(eq('id', 1));
+		const namedAssembly = orm
+			.withCte('selected')
+			.as(
+				oneDocument.columns([
+					'id',
+					fn('jsonb_build_object', literal('item'), doc).as('payload'),
+				]),
+			)
+			.query((from) =>
+				from
+					.select('selected')
+					.columns(['id'])
+					.where(boolFn('jsonb_exists', exprRef('payload'), param('item'))),
+			);
+		expect(await namedAssembly.all()).toStrictEqual(rows(1));
+		if (orm === sqlite)
+			assertOneFunction(namedAssembly.dump(), 'dbsp_jsonb_normalize(1)');
 		expect(
 			await oneDocument
 				.columns([
 					fn('json_build_array', doc),
 					fn(
-						'jsonb_build_array',
+						'pg_catalog.jsonb_build_array',
 						literal('{"v":1}'),
 						cast(param('{"v":1}'), 'jsonb'),
+						cast(param(null), 'jsonb'),
+						cast(param(null), 'numeric'),
 					),
 				])
 				.all(),
 		).toStrictEqual([
 			{
 				json_build_array: [{ 'a.b': 'inside', n: 900719925474099300000 }],
-				jsonb_build_array: ['{"v":1}', { v: 1 }],
+				jsonb_build_array: ['{"v":1}', { v: 1 }, null, null],
 			},
 		]);
 		expect(
@@ -2442,13 +2494,13 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		}
 		const preciseArray = read
 			.where(inArray('id', [1, 4, 9]))
-			.columns([fn('json_agg', doc, aggOrderBy('id')).as('value')]);
+			.columns([fn('json_agg', doc, aggOrderBy('id', 'desc'))]);
 		expect(await preciseArray.all()).toStrictEqual([
 			{
-				value: [
-					{ 'a.b': 'inside', n: 900719925474099300000 },
-					null,
+				json_agg: [
 					[2, 'a.b'],
+					null,
+					{ 'a.b': 'inside', n: 900719925474099300000 },
 				],
 			},
 		]);
@@ -2457,17 +2509,19 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			orm === pg
 				? (
 						await client.query(
-							`SELECT value::text AS value FROM (${preciseArrayDump.sql}) AS assembled`,
+							`SELECT json_agg::text AS value FROM (${preciseArrayDump.sql}) AS assembled`,
 							[...preciseArrayDump.params],
 						)
 					).rows[0]?.value
-				: database
-						.prepare(preciseArrayDump.sql)
-						.get({ $1: preciseArrayDump.params[0] as SQLInputValue })?.value;
+				: Object.values(
+						database
+							.prepare(preciseArrayDump.sql)
+							.get({ $1: preciseArrayDump.params[0] as SQLInputValue }) ?? {},
+					)[0];
 		expect(preciseArrayText).toBe(
 			orm === pg
-				? '[{"n": 900719925474099300001.0010, "a.b": "inside"}, null, [2, "a.b"]]'
-				: '[{"n":900719925474099300001.0010,"a.b":"inside"},null,[2,"a.b"]]',
+				? '[[2, "a.b"], null, {"n": 900719925474099300001.0010, "a.b": "inside"}]'
+				: '[[2,"a.b"],null,{"n":900719925474099300001.0010,"a.b":"inside"}]',
 		);
 		const orderedArray = read
 			.where(eq('key', 'same'))
@@ -2731,6 +2785,13 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		'Cast a bound document to JSONB',
 	);
 	await expect(
+		sqliteRead.where(op('=', doc, param('{}'))).all(),
+	).rejects.toThrow('Cast a bound document to JSONB');
+	for (const plain of [exprRef('raw'), cast(param('{}'), 'json')])
+		await expect(sqliteRead.where(op('=', doc, plain)).all()).rejects.toThrow(
+			'Plain JSON has no document equality operator.',
+		);
+	await expect(
 		sqliteRead
 			.where(boolFn('jsonb_exists', exprRef('raw'), param('a.b')))
 			.all(),
@@ -2765,14 +2826,15 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.where(rangeContains('numbers', exprRef('small')))
 			.all(),
 	).rejects.toThrow('Use a related table');
-	await expect(
-		sqlite
-			.select('documents')
-			.columns([
-				fn('jsonb_build_array', cast(param('{a:1}'), 'jsonb')).as('value'),
-			])
-			.all(),
-	).rejects.toThrow('valid JSON');
+	for (const [name, type] of [
+		['json_build_array', 'json'],
+		['jsonb_build_array', 'jsonb'],
+	] as const)
+		await expect(
+			sqliteRead
+				.columns([fn(name, cast(param('{a:1}'), type)).as('value')])
+				.all(),
+		).rejects.toThrow('valid JSON');
 	await expect(
 		sqlite
 			.select('documents')

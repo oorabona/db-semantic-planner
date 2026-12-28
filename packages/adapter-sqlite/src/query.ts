@@ -85,6 +85,7 @@ import {
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
 import { materializeSqliteOrdering, rankSqliteSelect } from './ranked-read.js';
 import {
+	resolveSqliteImplicitOutputs,
 	type SqliteReadOutput,
 	type SqliteReadProjection,
 	withSqliteReadOptions,
@@ -1217,6 +1218,7 @@ function prepareReadTargets(
 			outputs.push({
 				kind: 'value',
 				output,
+				...(!item.name && { fallbackOutput: '?column?' }),
 				column: {
 					name: output,
 					type: assembly.result,
@@ -1357,9 +1359,10 @@ function prepareReadTargets(
 			},
 		};
 	});
+	const resolvedOutputs = resolveSqliteImplicitOutputs(outputs);
 	if (windows.size) {
 		const names = new Map<string, boolean>();
-		for (const item of outputs) {
+		for (const item of resolvedOutputs) {
 			if (item.kind === 'star') continue;
 			if (!isWellFormedText(item.output))
 				throw new InvalidOperationError(
@@ -1379,7 +1382,7 @@ function prepareReadTargets(
 	}
 	if (checkGrouped || scalars.size) {
 		const names = new Set<string>();
-		for (const item of outputs) {
+		for (const item of resolvedOutputs) {
 			if (item.kind !== 'value') continue;
 			if (names.has(item.output))
 				throw new Error(
@@ -1388,7 +1391,7 @@ function prepareReadTargets(
 			names.add(item.output);
 		}
 	}
-	return { outputs, targetList };
+	return { outputs: resolvedOutputs, targetList };
 }
 
 function resolveDistinctOnColumn(

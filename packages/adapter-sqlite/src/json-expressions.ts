@@ -73,12 +73,9 @@ function referencedType(value: ResolvedRhs, typeOf: DeclaredType) {
 		return typeOf(value);
 }
 
-function jsonbBoundCast(value: ResolvedRhs) {
-	return (
-		value.kind === 'cast' &&
-		value.typeName.toLowerCase().replace(/^pg_catalog\./, '') === 'jsonb' &&
-		value.expression.kind === 'parameter'
-	);
+function boundCastType(value: ResolvedRhs) {
+	if (value.kind === 'cast' && value.expression.kind === 'parameter')
+		return value.typeName.toLowerCase().replace(/^pg_catalog\./, '');
 }
 
 export function jsonOperandType(
@@ -89,7 +86,7 @@ export function jsonOperandType(
 	const reference = referencedType(value, typeOf);
 	if (reference?.kind === 'json' || reference?.kind === 'jsonb')
 		return reference.kind;
-	if (jsonbBoundCast(value)) return 'jsonb';
+	if (boundCastType(value) === 'jsonb') return 'jsonb';
 	return value.kind === 'operator'
 		? jsonExpressionType(value, root, typeOf)
 		: undefined;
@@ -155,7 +152,12 @@ function refuseJsonEquality(
 	right: ResolvedRhs,
 	rightType: string | undefined,
 ): never {
-	if (leftType === 'json' || rightType === 'json')
+	if (
+		leftType === 'json' ||
+		rightType === 'json' ||
+		boundCastType(left) === 'json' ||
+		boundCastType(right) === 'json'
+	)
 		return refuse('Plain JSON has no document equality operator.');
 	if (
 		(leftType === 'jsonb' && right.kind === 'parameter') ||

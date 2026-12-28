@@ -4810,7 +4810,9 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 		).rejects.toThrow('Put the JSONB column on the left of @>');
 		await expect(
 			ids.where(op('<', data, cast(param('{}'), 'jsonb'))).all(),
-		).rejects.toThrow('Use ->> to extract and compare');
+		).rejects.toThrow(
+			'Use ->> on a declared JSONB value to extract and compare a scalar field.',
+		);
 		await expect(
 			ids.where(op('&&', exprRef('tags'), param(['x']))).all(),
 		).rejects.toThrow('Use a related table');
@@ -4829,7 +4831,7 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 			).rejects.toThrow(/signed integer literal|well-formed SQLite JSONB key/);
 		}
 		expect(() => ids.where(eq('data', '{"flag":true}')).dump()).toThrow(
-			'Use ->> to extract and compare a scalar field',
+			"Cast a bound document to JSONB with cast(param(value), 'jsonb').",
 		);
 		expect(() =>
 			ids
@@ -4849,6 +4851,48 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await filtered.all()).toStrictEqual([{ id: 1 }]);
 		expect(prepare).toHaveBeenCalledWith(filtered.dump().sql);
+	} finally {
+		database.close();
+	}
+});
+
+test('preserves selected columns that match an implicit JSON assembly name', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE profiles (json_build_array INTEGER, json_agg INTEGER, data jsonb_text);
+			INSERT INTO profiles VALUES (7, 8, '{"label":"Ada"}');
+		`);
+		const orm = createOrm({
+			schema: schema({
+				profiles: {
+					json_build_array: 'integer',
+					json_agg: 'integer',
+					data: 'jsonb',
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('profiles');
+		const data = exprRef('data');
+		const array = fn('json_build_array', data);
+		expect(await read.columns(['*', array]).all()).toStrictEqual([
+			{
+				json_build_array: 7,
+				json_agg: 8,
+				data: { label: 'Ada' },
+				'?column?': [{ label: 'Ada' }],
+			},
+		]);
+		expect(await read.columns([array, 'json_build_array']).all()).toStrictEqual(
+			[{ json_build_array: 7, '?column?': [{ label: 'Ada' }] }],
+		);
+		expect(
+			await read
+				.columns(['json_agg', fn('json_agg', data)])
+				.groupBy(['json_agg'])
+				.all(),
+		).toStrictEqual([{ json_agg: 8, '?column?': [{ label: 'Ada' }] }]);
 	} finally {
 		database.close();
 	}
