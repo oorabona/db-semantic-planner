@@ -3,7 +3,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SQLInputValue } from 'node:sqlite';
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import {
+	createPgAdapter,
+	createPgPhysicalModel,
+	generateDDL as generatePgDDL,
+} from '@dbsp/adapter-pgsql';
 import {
 	and,
 	any,
@@ -7294,6 +7298,63 @@ it('serializes queue claims across SQLite connections and matches serial Postgre
 		{ jobId: 1 },
 		{ jobId: 2 },
 	]);
+});
+
+it('enforces an inferred foreign primary key and its SET NULL actions on both engines', async (test) => {
+	const definition = schema({
+		employees: { id: { type: 'integer', primaryKey: true } },
+		memos: {
+			employee_id: ref('employees', {
+				inverse: 'memo',
+				unique: true,
+				nullable: true,
+				onDelete: 'SET NULL',
+				onUpdate: 'SET NULL',
+			}),
+		},
+	});
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const physical = createPgPhysicalModel({
+		mode: 'logical',
+		schema: 'pg_temp',
+		model: definition.model,
+	});
+	for (const statement of generatePgDDL(physical))
+		await client.query(statement);
+	for (const statement of generateDDL(definition.model))
+		database.exec(statement);
+	const fixture = `INSERT INTO employees VALUES (1); INSERT INTO memos VALUES (1);`;
+	await client.query(fixture);
+	database.exec(fixture);
+	for (const statement of [
+		'INSERT INTO memos VALUES (NULL)',
+		'DELETE FROM employees WHERE id = 1',
+		'UPDATE employees SET id = 2 WHERE id = 1',
+	]) {
+		await expect(client.query(statement)).rejects.toMatchObject({
+			code: '23502',
+			table: 'memos',
+			column: 'employee_id',
+		});
+		expect(() => database.exec(statement)).toThrow(
+			'NOT NULL constraint failed: memos.employee_id',
+		);
+	}
+	for (const [select, expected] of [
+		['SELECT id FROM employees', [{ id: 1 }]],
+		['SELECT employee_id FROM memos', [{ employee_id: 1 }]],
+	] as const) {
+		expect((await client.query(select)).rows).toStrictEqual(expected);
+		expect(
+			database
+				.prepare(select)
+				.all()
+				.map((row) => ({ ...row })),
+		).toStrictEqual(expected);
+	}
 });
 
 it('preserves declared values and microsecond comparisons through typed writes and reads', async () => {

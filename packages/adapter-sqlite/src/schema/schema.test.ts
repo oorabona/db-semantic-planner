@@ -82,6 +82,31 @@ it('keeps an independent UNIQUE on one column of a composite primary key', (test
 	expect([changes, refusals]).toStrictEqual([[], []]);
 });
 
+it('detects a missing independent UNIQUE on one column of a composite primary key', (test) => {
+	const primaryKey = { type: 'integer', primaryKey: true } as const;
+	const observed = schema({ pairs: { a: primaryKey, b: primaryKey } });
+	const desired = schema({
+		pairs: { a: { ...primaryKey, unique: true }, b: primaryKey },
+	});
+	const database = open(test);
+	for (const statement of generateDDL(observed.model)) database.exec(statement);
+	const { changes, refusals } = compareSchemata(
+		desired.model,
+		introspect(database),
+	);
+	expect(changes).toStrictEqual([
+		{
+			kind: 'alter_column_unique',
+			table: 'pairs',
+			column: 'a',
+			destructive: false,
+			details: 'Change unique of "a" from false to true',
+			meta: { unique: true },
+		},
+	]);
+	expect(refusals).toStrictEqual([]);
+});
+
 it.each([
 	{ composite: true, names: ['repeated_primary'], refused: 'repeated_primary' },
 	{
