@@ -1758,6 +1758,280 @@ it('runs the portable frontier reads and a single insert through both public ORM
 	}
 });
 
+it('matches ordinary writes, returned rows and stored rows on both databases', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `
+		CREATE TEMP TABLE departments(id INTEGER PRIMARY KEY, label TEXT DEFAULT 'Seed');
+		CREATE TEMP TABLE employees(id INTEGER PRIMARY KEY, team INTEGER NOT NULL, label TEXT, wide BIGINT NOT NULL);
+		CREATE TEMP TABLE assignments(id INTEGER PRIMARY KEY, employee INTEGER NOT NULL);
+		INSERT INTO departments(id, label) VALUES (10, 'Sales'), (20, 'Ops');
+		INSERT INTO employees VALUES (1, 10, 'A', 1), (2, 20, 'B', 2);
+		INSERT INTO assignments VALUES (1, 2);
+	`;
+	await client.query(setup);
+	database.exec(setup.replaceAll('TEMP ', ''));
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema({
+		departments: {
+			id,
+			label: { type: 'text', nullable: true, default: 'Seed' },
+		},
+		employees: {
+			id,
+			team: 'integer',
+			label: { type: 'text', nullable: true },
+			wide: { type: 'bigint', js: 'string' },
+		},
+		assignments: { id, employee: 'integer' },
+	});
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			dbCasing: 'preserve',
+		}),
+	}).withSchema('pg_temp');
+	const lite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	type ExpectedStatement = readonly [sql: string, params: readonly unknown[]];
+	async function compareRows(
+		build: (orm: typeof pg) => {
+			dump(): { sql: string; params: readonly unknown[] };
+			execute(): Promise<readonly { id: number }[]>;
+		},
+		postgres: ExpectedStatement,
+		sqlite: ExpectedStatement,
+		rows: readonly ({ id: number } & Record<string, unknown>)[],
+	) {
+		for (const [orm, statement] of [
+			[pg, postgres],
+			[lite, sqlite],
+		] as const) {
+			const write = build(orm);
+			const { sql, params } = write.dump();
+			expect([sql, params]).toStrictEqual(statement);
+			const returned = await write.execute();
+			expect([...returned].sort((a, b) => a.id - b.id)).toStrictEqual(rows);
+		}
+	}
+
+	await compareRows(
+		(orm) =>
+			orm.insert('departments').values({ id: 11 }).returning(['id', 'label']),
+		[
+			'INSERT INTO pg_temp.departments (id) VALUES ($1) RETURNING departments.id AS id, departments.label AS label',
+			[11],
+		],
+		[
+			'INSERT INTO "main"."departments" ("id") VALUES ($1) RETURNING "departments"."id" AS "id", "departments"."label" AS "label"',
+			[11n],
+		],
+		[{ id: 11, label: 'Seed' }],
+	);
+	await compareRows(
+		(orm) =>
+			orm
+				.insert('departments')
+				.values([
+					{ id: 12, label: undefined },
+					{ id: 13, label: null },
+				])
+				.returning(['id', 'label']),
+		[
+			'INSERT INTO pg_temp.departments (id, label) VALUES ($1, NULL), ($2, NULL) RETURNING departments.id AS id, departments.label AS label',
+			[12, 13],
+		],
+		[
+			'INSERT INTO "main"."departments" ("id", "label") VALUES ($1, NULL), ($2, NULL) RETURNING "departments"."id" AS "id", "departments"."label" AS "label"',
+			[12n, 13n],
+		],
+		[
+			{ id: 12, label: null },
+			{ id: 13, label: null },
+		],
+	);
+	await compareRows(
+		(orm) =>
+			orm
+				.insert('employees')
+				.values([
+					{ id: 3, team: 10, label: 'C', wide: '9223372036854775807' },
+					{ id: 4, team: 20, label: 'D', wide: '4' },
+				])
+				.returning(['wide', 'id']),
+		[
+			'INSERT INTO pg_temp.employees (id, team, label, wide) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) RETURNING employees.wide AS wide, employees.id AS id',
+			[3, 10, 'C', '9223372036854775807', 4, 20, 'D', '4'],
+		],
+		[
+			'INSERT INTO "main"."employees" ("id", "team", "label", "wide") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) RETURNING "employees"."wide" AS "wide", "employees"."id" AS "id"',
+			[3n, 10n, 'C', 9223372036854775807n, 4n, 20n, 'D', 4n],
+		],
+		[
+			{ id: 3, wide: '9223372036854775807' },
+			{ id: 4, wide: '4' },
+		],
+	);
+	await compareRows(
+		(orm) =>
+			orm
+				.update('employees')
+				.set({ label: 'M' })
+				.where(
+					inSubquery(
+						'team',
+						subquery('departments').select('id').where(eq('label', 'Sales')),
+					),
+				)
+				.returning(['id', 'label']),
+		[
+			'UPDATE pg_temp.employees SET label = $1 WHERE employees.team = ANY (SELECT departments_subq_0.id FROM pg_temp.departments AS departments_subq_0 WHERE departments_subq_0.label = $2) RETURNING employees.id AS id, employees.label AS label',
+			['M', 'Sales'],
+		],
+		[
+			'UPDATE "main"."employees" SET "label" = $1 WHERE "employees"."team" IN (SELECT "departments_subq_0"."id" FROM "main"."departments" AS "departments_subq_0" WHERE "departments_subq_0"."label" = $2) RETURNING "employees"."id" AS "id", "employees"."label" AS "label"',
+			['M', 'Sales'],
+		],
+		[
+			{ id: 1, label: 'M' },
+			{ id: 3, label: 'M' },
+		],
+	);
+	await compareRows(
+		(orm) =>
+			orm
+				.upsert('employees')
+				.values([
+					{ id: 1, team: 20, label: 'E', wide: '4' },
+					{ id: 2, team: 10, label: 'F', wide: '5' },
+				])
+				.onConflict(['id'])
+				.doUpdate({ label: 'U' }, eq('team', 10))
+				.returning(['id', 'team', 'label']),
+		[
+			'INSERT INTO pg_temp.employees (id, team, label, wide) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) ON CONFLICT (id) DO UPDATE SET label = $9 WHERE employees.team = $10 RETURNING employees.id AS id, employees.team AS team, employees.label AS label',
+			[1, 20, 'E', '4', 2, 10, 'F', '5', 'U', 10],
+		],
+		[
+			'INSERT INTO "main"."employees" ("id", "team", "label", "wide") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) ON CONFLICT ("id") DO UPDATE SET "label" = $9 WHERE "employees"."team" = $10 RETURNING "employees"."id" AS "id", "employees"."team" AS "team", "employees"."label" AS "label"',
+			[1n, 20n, 'E', 4n, 2n, 10n, 'F', 5n, 'U', 10n],
+		],
+		[{ id: 1, team: 10, label: 'U' }],
+	);
+	await compareRows(
+		(orm) =>
+			orm
+				.upsert('employees')
+				.values([
+					{ id: 1, team: 10, label: 'G', wide: '6' },
+					{ id: 5, team: 20, label: 'H', wide: '7' },
+				])
+				.onConflict(['id'])
+				.doUpdate()
+				.returning(['id', 'team', 'label']),
+		[
+			'INSERT INTO pg_temp.employees (id, team, label, wide) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) ON CONFLICT (id) DO UPDATE SET team = excluded.team, label = excluded.label, wide = excluded.wide RETURNING employees.id AS id, employees.team AS team, employees.label AS label',
+			[1, 10, 'G', '6', 5, 20, 'H', '7'],
+		],
+		[
+			'INSERT INTO "main"."employees" ("id", "team", "label", "wide") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) ON CONFLICT ("id") DO UPDATE SET "team" = "excluded"."team", "label" = "excluded"."label", "wide" = "excluded"."wide" RETURNING "employees"."id" AS "id", "employees"."team" AS "team", "employees"."label" AS "label"',
+			[1n, 10n, 'G', 6n, 5n, 20n, 'H', 7n],
+		],
+		[
+			{ id: 1, team: 10, label: 'G' },
+			{ id: 5, team: 20, label: 'H' },
+		],
+	);
+	for (const [orm, expected] of [
+		[
+			pg,
+			[
+				'INSERT INTO pg_temp.employees (id, team, label, wide) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8), ($9, $10, $11, $12) ON CONFLICT (id) DO NOTHING',
+				[6, 10, 'I', '8', 6, 20, 'J', '9', 7, 10, 'K', '10'],
+			],
+		],
+		[
+			lite,
+			[
+				'INSERT INTO "main"."employees" ("id", "team", "label", "wide") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8), ($9, $10, $11, $12) ON CONFLICT ("id") DO NOTHING',
+				[6n, 10n, 'I', 8n, 6n, 20n, 'J', 9n, 7n, 10n, 'K', 10n],
+			],
+		],
+	] as const) {
+		const write = orm
+			.upsert('employees')
+			.values([
+				{ id: 6, team: 10, label: 'I', wide: '8' },
+				{ id: 6, team: 20, label: 'J', wide: '9' },
+				{ id: 7, team: 10, label: 'K', wide: '10' },
+			])
+			.onConflict(['id'])
+			.doNothing();
+		const { sql, params } = write.dump();
+		expect([sql, params]).toStrictEqual(expected);
+		expect(await write.affectedRows()).toBe(2);
+	}
+	await compareRows(
+		(orm) =>
+			orm
+				.delete('employees')
+				.where(
+					existsSubquery(
+						subquery('assignments').where(eq('employee', outerRef('id'))),
+					),
+				)
+				.returning(['id', 'label']),
+		[
+			'DELETE FROM pg_temp.employees WHERE EXISTS (SELECT 1 FROM pg_temp.assignments AS assignments_sq WHERE assignments_sq.employee = employees.id) RETURNING employees.id AS id, employees.label AS label',
+			[],
+		],
+		[
+			'DELETE FROM "main"."employees" WHERE EXISTS (SELECT 1 FROM "main"."assignments" AS "assignments_sq" WHERE "assignments_sq"."employee" = "employees"."id") RETURNING "employees"."id" AS "id", "employees"."label" AS "label"',
+			[],
+		],
+		[{ id: 2, label: 'B' }],
+	);
+	await compareRows(
+		(orm) =>
+			orm
+				.update('employees')
+				.set({ label: 'TOP' })
+				.where(eq('id', subquery('employees').max('id')))
+				.returning(['id', 'label']),
+		[
+			'UPDATE pg_temp.employees SET label = $1 WHERE employees.id = (SELECT max(employees_1.id) FROM pg_temp.employees AS employees_1) RETURNING employees.id AS id, employees.label AS label',
+			['TOP'],
+		],
+		[
+			'UPDATE "main"."employees" SET "label" = $1 WHERE "employees"."id" = (SELECT "max"("employees_1"."id") FROM "main"."employees" AS "employees_1") RETURNING "employees"."id" AS "id", "employees"."label" AS "label"',
+			['TOP'],
+		],
+		[{ id: 7, label: 'TOP' }],
+	);
+	for (const orm of [pg, lite]) {
+		expect(await orm.select('departments').orderBy('id').all()).toStrictEqual([
+			{ id: 10, label: 'Sales' },
+			{ id: 11, label: 'Seed' },
+			{ id: 12, label: null },
+			{ id: 13, label: null },
+			{ id: 20, label: 'Ops' },
+		]);
+		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+			{ id: 1, team: 10, label: 'G', wide: '6' },
+			{ id: 3, team: 10, label: 'M', wide: '9223372036854775807' },
+			{ id: 4, team: 20, label: 'D', wide: '4' },
+			{ id: 5, team: 20, label: 'H', wide: '7' },
+			{ id: 6, team: 10, label: 'I', wide: '8' },
+			{ id: 7, team: 10, label: 'TOP', wide: '10' },
+		]);
+	}
+});
+
 it('matches declared flat joins and direct relation filters on both databases', async () => {
 	const definition = schema(
 		{

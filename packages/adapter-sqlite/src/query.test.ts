@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout } from 'node:timers/promises';
 import {
 	array,
 	avg,
@@ -23,6 +24,7 @@ import {
 	like,
 	literal,
 	lt,
+	ModelIRImpl,
 	max,
 	min,
 	not,
@@ -39,7 +41,11 @@ import {
 } from '@dbsp/core';
 import type { QueryIntent } from '@dbsp/types';
 import { expect, test, vi } from 'vitest';
-import { createSqliteAdapter, openSqliteDatabase } from './index.js';
+import {
+	createSqliteAdapter,
+	generateDDL,
+	openSqliteDatabase,
+} from './index.js';
 import {
 	borrowedIntegerReadModes,
 	supportsConnectionReadModes,
@@ -1328,10 +1334,8 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 					{ id: 2, tags: [] },
 				])
 				.dump(),
-		).toThrow(
-			'Insert beyond one row of scalar assignments in a SQLite operation is not supported yet (#2223).',
-		);
-		expect(readTags).not.toHaveBeenCalled();
+		).toThrow(nativeArrayRefusal);
+		expect(readTags).toHaveBeenCalledTimes(1);
 		const window = orm
 			.select('employees')
 			.columns([rowNumber().as('position')]);
@@ -1550,6 +1554,568 @@ test('refuses a native array from a nested default filter and a before-query hoo
 	}
 });
 
+test('validates the final multi-row conflict keys before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema({
+			employees: {
+				id: { type: 'integer', autoIncrement: true, primaryKey: true },
+				label: 'text',
+			},
+		});
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec("INSERT INTO employees VALUES (1, 'Original')");
+		const adapter = createSqliteAdapter(database);
+		const orm = createOrm({ schema: definition, adapter });
+		const hook = vi.fn();
+		const hooked = createOrm({
+			schema: definition,
+			adapter,
+			hooks: createHookManager().beforeMutation((context) => {
+				hook(context.data);
+				if (!Array.isArray(context.data)) return;
+				return {
+					...context,
+					data: context.data.map((row, index) =>
+						index === 0 ? row : { ...row, id: '1' },
+					),
+				};
+			}),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(
+			hooked
+				.upsert('employees')
+				.values([
+					{ id: 1, label: 'First' },
+					{ id: 2, label: 'Second' },
+				])
+				.onConflict(['id'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow('repeat a conflict key');
+		expect(hook).toHaveBeenCalledExactlyOnceWith([
+			{ id: 1, label: 'First' },
+			{ id: 2, label: 'Second' },
+		]);
+		await expect(
+			orm
+				.upsert('employees')
+				.values([{ label: 'First' }, { label: 'Second' }])
+				.onConflict(['id'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow('explicit non-null value');
+		await expect(
+			orm
+				.upsert('employees')
+				.values([
+					{ id: 1, label: 'First' },
+					{ id: 2, label: 'Second' },
+				])
+				.onConflict(['id'])
+				.doUpdate({ id: 3 })
+				.execute(),
+		).rejects.toThrow('cannot assign a conflict key column');
+		await expect(
+			orm
+				.upsert('employees')
+				.values({ id: 1 })
+				.onConflict(['id'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow('DO UPDATE has nothing to assign');
+		const readLabel = vi.fn(() => 'Mixed');
+		const capped = [
+			{ id: 2, label: 'First' },
+			{
+				id: 3,
+				get label() {
+					return readLabel();
+				},
+			},
+		];
+		expect(() =>
+			orm.insert('employees').values(capped).dump({ maxBatchSize: 1 }),
+		).toThrow('Batch size 2 exceeds maxBatchSize 1');
+		expect(() =>
+			orm
+				.upsert('employees')
+				.values(capped)
+				.onConflict(['id'])
+				.doNothing()
+				.dump({ maxBatchSize: 1 }),
+		).toThrow('Batch size 2 exceeds maxBatchSize 1');
+		await expect(
+			orm
+				.insert('employees')
+				.values([
+					{
+						id: 2,
+						get label() {
+							return readLabel();
+						},
+					},
+					{ id: 3 },
+				])
+				.execute(),
+		).rejects.toThrow('Use the same fields in each row');
+		expect(readLabel).not.toHaveBeenCalled();
+		await expect(
+			orm
+				.insert('employees')
+				// @ts-expect-error Exercise a JavaScript caller passing explicit undefined.
+				.values({ id: undefined, label: 'No allocation' })
+				.execute(),
+		).rejects.toThrow('omit the generated column');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(await orm.select('employees').all()).toStrictEqual([
+			{ id: 1, label: 'Original' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses a multi-row conflict update whose assignment can cascade through another table', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema(
+			{
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					team: { type: 'integer', nullable: true },
+					code: { type: 'integer', unique: true },
+				},
+				assignments: { code: 'integer', team: 'integer' },
+			},
+			{
+				employees: {
+					foreignKeys: [
+						ref('assignments', {
+							columns: ['id', 'team'],
+							references: ['code', 'team'],
+							onUpdate: 'CASCADE',
+						}),
+					],
+				},
+				assignments: {
+					uniqueConstraints: [
+						{ name: 'assignment_key', columns: ['code', 'team'] },
+					],
+					foreignKeys: [
+						ref('employees', {
+							columns: ['code'],
+							references: ['code'],
+							onUpdate: 'CASCADE',
+						}),
+					],
+				},
+			},
+		);
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec(`
+			INSERT INTO employees VALUES (1, NULL, 2), (2, NULL, 4);
+			INSERT INTO assignments VALUES (2, 1);
+			UPDATE employees SET team = 1 WHERE id = 2;
+		`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(
+			orm
+				.upsert('employees')
+				.values([
+					{ id: 1, code: 3 },
+					{ id: 3, code: 5 },
+				])
+				.onConflict(['id'])
+				.doUpdate()
+				.returning(['id', 'team', 'code'])
+				.execute(),
+		).rejects.toThrow('referenced by a value-changing ON UPDATE action');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+			{ id: 1, team: null, code: 2 },
+			{ id: 2, team: 1, code: 4 },
+		]);
+		expect(await orm.select('assignments').all()).toStrictEqual([
+			{ code: 2, team: 1 },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('validates the predicates of mutations and conflict actions before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema({
+			invoices: {
+				id: { type: 'integer', primaryKey: true },
+				amount: { type: 'decimal', dbType: 'numeric(4,2)' },
+				label: 'text',
+			},
+		});
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec("INSERT INTO invoices VALUES (1, '10.00', 'Original')");
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		const orderedDecimal = gt('amount', '9.00');
+		await expect(
+			orm
+				.update('invoices')
+				.set({ label: 'Update' })
+				.where(orderedDecimal)
+				.execute(),
+		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+		await expect(
+			orm.delete('invoices').where(orderedDecimal).execute(),
+		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+		await expect(
+			orm
+				.upsert('invoices')
+				.values({ id: 1, amount: '10.00', label: 'Conflict' })
+				.onConflict(['id'])
+				.doUpdate({ label: 'Changed' }, orderedDecimal)
+				.execute(),
+		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(await orm.select('invoices').all()).toStrictEqual([
+			{ id: 1, amount: '10.00', label: 'Original' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses target reads in multi-row conflict predicates before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const definition = schema({
+			employees: {
+				id,
+				label: 'text',
+				manager: ref('employees', {
+					roles: { parent: 'supervisor', children: 'reports' },
+					nullable: true,
+				}),
+			},
+			assignments: { id },
+			excluded: { id, label: 'text' },
+		});
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec(`
+			INSERT INTO employees(id, label) VALUES (2, 'Old');
+			INSERT INTO assignments VALUES (1);
+			INSERT INTO excluded VALUES (1, 'Old');
+		`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		const writes = orm
+			.upsert('employees')
+			.values([
+				{ id: 1, label: 'New' },
+				{ id: 2, label: 'Candidate' },
+			])
+			.onConflict(['id']);
+		const targetExists = existsSubquery(
+			subquery('employees').where(eq('id', 1)),
+		);
+		const refusal =
+			'Use one statement per row if later rows should see earlier changes';
+		for (const predicate of [
+			targetExists,
+			existsSubquery(subquery('assignments').where(targetExists)),
+			eq('id', subquery('employees').max('id')),
+			exists('reports'),
+		]) {
+			await expect(
+				writes
+					.doUpdate({ label: 'Updated' }, predicate)
+					.returning(['id'])
+					.execute(),
+			).rejects.toThrow(refusal);
+		}
+		await expect(
+			orm
+				.upsert('excluded')
+				.values({ id: 1, label: 'New' })
+				.onConflict(['id'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow('excluded also names the proposed row');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(
+			await orm.select('employees').columns(['id', 'label']).all(),
+		).toStrictEqual([{ id: 2, label: 'Old' }]);
+		const eligible = writes
+			.doUpdate(
+				{ label: 'External' },
+				existsSubquery(subquery('assignments').where(eq('id', 1))),
+			)
+			.returning(['id', 'label']);
+		const { sql, params } = eligible.dump();
+		expect([sql, params]).toStrictEqual([
+			'INSERT INTO "main"."employees" ("id", "label") VALUES ($1, $2), ($3, $4) ON CONFLICT ("id") DO UPDATE SET "label" = $5 WHERE EXISTS (SELECT 1 FROM "main"."assignments" AS "assignments_sq" WHERE "assignments_sq"."id" = $6) RETURNING "employees"."id" AS "id", "employees"."label" AS "label"',
+			[1n, 'New', 2n, 'Candidate', 'External', 1n],
+		]);
+		expect(
+			(await eligible.execute()).sort((a, b) => a.id - b.id),
+		).toStrictEqual([
+			{ id: 1, label: 'New' },
+			{ id: 2, label: 'External' },
+		]);
+		expect(
+			await orm
+				.upsert('employees')
+				.values({ id: 2, label: 'Candidate' })
+				.onConflict(['id'])
+				.doUpdate({ label: 'Later' }, targetExists)
+				.returning(['id', 'label'])
+				.execute(),
+		).toStrictEqual([{ id: 2, label: 'Later' }]);
+		expect(
+			await orm
+				.select('employees')
+				.columns(['id', 'label'])
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([
+			{ id: 1, label: 'New' },
+			{ id: 2, label: 'Later' },
+		]);
+		expect(await orm.select('excluded').all()).toStrictEqual([
+			{ id: 1, label: 'Old' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('uses binary equality for a declared BINARY conflict key', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema({
+			choices: {
+				id: { type: 'integer', primaryKey: true },
+				label: { type: 'text', unique: true },
+				note: 'text',
+			},
+		});
+		const table = definition.model.tables.get('choices')!;
+		const model = new ModelIRImpl(
+			new Map([
+				[
+					'choices',
+					{
+						...table,
+						columns: table.columns.map((column) =>
+							column.name === 'label'
+								? { ...column, collation: 'BiNaRy' }
+								: column,
+						),
+					},
+				],
+			]),
+			new Map(),
+		);
+		for (const statement of generateDDL(model)) database.exec(statement);
+		database.exec(
+			"INSERT INTO choices VALUES (1, 'a', 'Old'), (2, 'A', 'Upper')",
+		);
+		const orm = createOrm({
+			model,
+			adapter: createSqliteAdapter(database),
+			unsupportedFeatures: 'ignore',
+		});
+		const write = orm
+			.upsert('choices')
+			.values([
+				{ id: 3, label: 'a', note: 'Lower candidate' },
+				{ id: 4, label: 'A', note: 'Upper candidate' },
+			])
+			.onConflict(['label'])
+			.doUpdate({ note: 'Batch update' })
+			.returning(['id', 'note']);
+		const { sql, params } = write.dump();
+		expect([sql, params]).toStrictEqual([
+			'INSERT INTO "main"."choices" ("id", "label", "note") VALUES ($1, $2, $3), ($4, $5, $6) ON CONFLICT ("label") DO UPDATE SET "note" = $7 RETURNING "choices"."id" AS "id", "choices"."note" AS "note"',
+			[3n, 'a', 'Lower candidate', 4n, 'A', 'Upper candidate', 'Batch update'],
+		]);
+		expect(
+			(await write.execute()).sort((a, b) => Number(a.id) - Number(b.id)),
+		).toStrictEqual([
+			{ id: 1, note: 'Batch update' },
+			{ id: 2, note: 'Batch update' },
+		]);
+		expect(await orm.select('choices').orderBy('id').all()).toStrictEqual([
+			{ id: 1, label: 'a', note: 'Batch update' },
+			{ id: 2, label: 'A', note: 'Batch update' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('applies the subquery scan policy in multi-row conflict predicates', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const definition = schema(
+			{ employees: { id, label: 'text' }, assignments: { id } },
+			undefined,
+			{ defaultFilters: { assignments: eq('id', 99) } },
+		);
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec(`
+			INSERT INTO employees VALUES (2, 'Old');
+			INSERT INTO assignments VALUES (1);
+		`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const writes = orm
+			.upsert('employees')
+			.values([
+				{ id: 1, label: 'New' },
+				{ id: 2, label: 'Candidate' },
+			])
+			.onConflict(['id']);
+		const hidden = writes
+			.doUpdate({ label: 'Updated' }, existsSubquery(orm.select('assignments')))
+			.returning(['id', 'label']);
+		const visible = writes
+			.doUpdate(
+				{ label: 'Visible' },
+				existsSubquery(
+					orm.withoutDefaultFilters().select('assignments').where(eq('id', 1)),
+				),
+			)
+			.returning(['id', 'label']);
+		const expectedSql =
+			'INSERT INTO "main"."employees" ("id", "label") VALUES ($1, $2), ($3, $4) ON CONFLICT ("id") DO UPDATE SET "label" = $5 WHERE EXISTS (SELECT 1 FROM "main"."assignments" AS "assignments_sq" WHERE "assignments_sq"."id" = $6) RETURNING "employees"."id" AS "id", "employees"."label" AS "label"';
+		const hiddenStatement = hidden.dump();
+		expect([hiddenStatement.sql, hiddenStatement.params]).toStrictEqual([
+			expectedSql,
+			[1n, 'New', 2n, 'Candidate', 'Updated', 99n],
+		]);
+		expect(await hidden.execute()).toStrictEqual([{ id: 1, label: 'New' }]);
+		const visibleStatement = visible.dump();
+		expect([visibleStatement.sql, visibleStatement.params]).toStrictEqual([
+			expectedSql,
+			[1n, 'New', 2n, 'Candidate', 'Visible', 1n],
+		]);
+		expect((await visible.execute()).sort((a, b) => a.id - b.id)).toStrictEqual(
+			[
+				{ id: 1, label: 'Visible' },
+				{ id: 2, label: 'Visible' },
+			],
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('stores the same statement clock for defaults and explicit now assignments', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema({
+			times: {
+				id: { type: 'integer', primaryKey: true },
+				civil: { type: 'timestamp', dbType: 'timestamp' },
+				instant: { type: 'timestamp', dbType: 'timestamptz' },
+				civilDefault: {
+					type: 'timestamp',
+					dbType: 'timestamp',
+					default: 'now()',
+				},
+				instantDefault: {
+					type: 'timestamp',
+					dbType: 'timestamptz',
+					default: 'now()',
+				},
+			},
+		});
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const insert = (db: typeof orm) =>
+			db
+				.insert('times')
+				.values([
+					{ id: 1, civil: fn('now'), instant: fn('now') },
+					{ id: 2, civil: fn('now'), instant: fn('now') },
+				])
+				.returning(['id']);
+		const { sql, params } = insert(orm).dump();
+		expect([sql, params]).toStrictEqual([
+			`INSERT INTO "main"."times" ("id", "civil", "instant") VALUES ($1, "strftime"('%Y-%m-%dT%H:%M:%f000', 'now', 'localtime'), "strftime"('%Y-%m-%dT%H:%M:%f000Z', 'now')), ($2, "strftime"('%Y-%m-%dT%H:%M:%f000', 'now', 'localtime'), "strftime"('%Y-%m-%dT%H:%M:%f000Z', 'now')) RETURNING "times"."id" AS "id"`,
+			[1n, 2n],
+		]);
+		await orm.transaction(async (tx) => {
+			expect(
+				(await insert(tx).execute()).sort((a, b) => a.id - b.id),
+			).toStrictEqual([{ id: 1 }, { id: 2 }]);
+			const [first, second] = database
+				.prepare('SELECT id, instant, instantDefault FROM times ORDER BY id')
+				.all();
+			expect(second).toEqual({
+				id: 2,
+				instant: first?.instant,
+				instantDefault: first?.instant,
+			});
+			await setTimeout(20);
+			await tx
+				.update('times')
+				.where(eq('id', 2))
+				.set({ instant: fn('now') })
+				.execute();
+		});
+		const [one, two] = database
+			.prepare('SELECT * FROM times ORDER BY id')
+			.all();
+		const utc = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/;
+		expect(one).toEqual({
+			id: 1,
+			civil: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}$/),
+			instant: expect.stringMatching(utc),
+			civilDefault: one?.civil,
+			instantDefault: one?.instant,
+		});
+		expect(two).toEqual({
+			id: 2,
+			civil: one?.civil,
+			instant: expect.stringMatching(utc),
+			civilDefault: one?.civil,
+			instantDefault: one?.instant,
+		});
+		expect(Date.parse(String(two?.instant))).toBeGreaterThan(
+			Date.parse(String(one?.instant)),
+		);
+	} finally {
+		database.close();
+	}
+});
+
 test('keeps returned columns, schema selection, and unavailable batch sources at adapter entry points', async () => {
 	const database = openSqliteDatabase();
 	try {
@@ -1559,29 +2125,24 @@ test('keeps returned columns, schema selection, and unavailable batch sources at
 			employees: { id: { type: 'integer', primaryKey: true } },
 		});
 		const orm = createOrm({ schema: definition, adapter });
-		const returning = expect.objectContaining({
-			constructor: InvalidOperationError,
-			message:
-				'Invalid insert: RETURNING is not supported by this adapter. Run the mutation without requesting returned columns.',
-		});
 		const insert = orm.insert('employees').values({ id: 1 });
-		expect(() => insert.returning(['id']).dump()).toThrow(returning);
-		await expect(insert.returning(['id']).execute()).rejects.toThrow(returning);
 		expect(() => insert.returning(['id'], { matchInput: true }).dump()).toThrow(
 			'Invalid insert: returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput',
 		);
-		expect(() =>
-			adapter.compileInsert(
-				{
-					type: 'insert',
-					table: 'employees',
-					values: [{ id: 1 }],
-					returning: ['employeeId'],
-					returningItems: [{ source: 'id', output: 'employeeId' }],
-				},
-				{ model: definition.model },
-			),
-		).toThrow(returning);
+		const aliased = adapter.compileInsert(
+			{
+				type: 'insert',
+				table: 'employees',
+				values: [{ id: 1 }],
+				returning: ['employeeId'],
+				returningItems: [{ source: 'id', output: 'employeeId' }],
+			},
+			{ model: definition.model },
+		);
+		expect([aliased.sql, aliased.parameters]).toStrictEqual([
+			'INSERT INTO "main"."employees" ("id") VALUES ($1) RETURNING "employees"."id" AS "employeeId"',
+			[1n],
+		]);
 		const schemaRefusal = expect.objectContaining({
 			constructor: InvalidOperationError,
 			message:
@@ -1636,6 +2197,8 @@ test('keeps returned columns, schema selection, and unavailable batch sources at
 			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
 		);
 		expect(prepare).not.toHaveBeenCalled();
+		database.exec('CREATE TABLE employees(id INT PRIMARY KEY)');
+		expect(await adapter.execute(aliased)).toStrictEqual([{ employeeId: 1 }]);
 	} finally {
 		database.close();
 	}

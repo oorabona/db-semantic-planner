@@ -8,8 +8,12 @@
 
 export type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 export {
+	compileDelete,
 	compileInsert,
+	compileUpdate,
+	compileUpsert,
 	declaresPostgresArray,
+	validateMutationRowCount,
 } from './adapter-compiler-mutations.js';
 export { compileCteQueryEnvelope } from './adapter-compiler-recursive.js';
 export { compileSelect } from './adapter-compiler-select.js';

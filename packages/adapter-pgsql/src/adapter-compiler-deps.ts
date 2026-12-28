@@ -11,6 +11,8 @@ import type {
 	DialectCapabilities,
 	ModelIR,
 	PlanReport,
+	ResolvedCondition,
+	ResolvedRange,
 } from '@dbsp/types';
 import type { FkColumnDerivation } from './assert-field.js';
 import type { BindingNameRegistry, QueryScope } from './binding-registry.js';
@@ -32,6 +34,10 @@ export interface AdapterCompilerDeps {
 		readonly dialect: CompilerDialect;
 		complete<T>(envelope: ProjectionEnvelope<T>): ProjectionEnvelope<T>;
 	};
+	readonly validateMutationWhere?: (
+		condition: ResolvedCondition,
+		root: ResolvedRange,
+	) => void;
 	readonly dbCasing?: DbCasing;
 	readonly schemaName: string | undefined;
 	readonly model: ModelIR;

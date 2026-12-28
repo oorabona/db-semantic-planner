@@ -7,6 +7,7 @@ import type {
 	CompiledQuery,
 	CompileOptions,
 	CteQueryIntent,
+	DeleteIntent,
 	Dump,
 	DumpMeta,
 	InsertIntent,
@@ -14,6 +15,8 @@ import type {
 	PlanReport,
 	SetOperationIntent,
 	TransactionOptions,
+	UpdateIntent,
+	UpsertIntent,
 } from '@dbsp/types';
 import {
 	borrowSqliteConnection,
@@ -22,7 +25,6 @@ import {
 } from './connection.js';
 import {
 	compileSqliteCteRead,
-	compileSqliteInsert,
 	compileSqliteRead,
 	deferredRead,
 	deferredWrite,
@@ -31,15 +33,17 @@ import { readSqliteRows, type SqliteReadProjection } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
 import { compileSqliteUnionAll } from './union-all.js';
 import type { SqliteValue } from './values/encode.js';
+import { compileSqliteWrite } from './write.js';
 
 type BoundStatement = {
 	readonly parameters: Record<string, SqliteValue>;
 	readonly projection?: SqliteReadProjection;
 	readonly lockTable?: string;
+	readonly atomicWrite?: true;
 };
 
 const capabilities: AdapterCapabilities = {
-	supportsReturning: false,
+	supportsReturning: true,
 	supportsSchemas: false,
 	supportsStreaming: false,
 	supportsTransactions: true,
@@ -83,8 +87,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 
 	private capture<T>(
 		query: CompiledQuery<T>,
-		projection?: SqliteReadProjection,
-		lockTable?: string,
+		statement: Omit<BoundStatement, 'parameters'> = {},
 	): CompiledQuery<T> {
 		const parameters = Object.fromEntries(
 			query.parameters.map((value, index) => [
@@ -92,11 +95,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				snapshotBinding(value),
 			]),
 		);
-		this.statements.set(query, {
-			parameters,
-			...(lockTable !== undefined && { lockTable }),
-			...(projection && { projection }),
-		});
+		this.statements.set(query, { ...statement, parameters });
 		return query;
 	}
 
@@ -109,22 +108,34 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			plan,
 			options,
 		);
-		return this.capture(
-			query,
+		return this.capture(query, {
 			projection,
-			requiresWriter ? projection.table.name : undefined,
-		);
+			...(requiresWriter && { lockTable: projection.table.name }),
+		});
+	}
+
+	private compileWrite(
+		intent: Parameters<typeof compileSqliteWrite>[0],
+		options?: CompileOptions,
+	): CompiledQuery {
+		const { query, projection } = compileSqliteWrite(intent, options);
+		return this.capture(query, projection && { projection, atomicWrite: true });
 	}
 
 	compileInsert(intent: InsertIntent, options?: CompileOptions): CompiledQuery {
-		return this.capture(compileSqliteInsert(intent, options));
+		return this.compileWrite(intent, options);
 	}
-
+	compileUpdate(intent: UpdateIntent, options?: CompileOptions): CompiledQuery {
+		return this.compileWrite(intent, options);
+	}
+	compileDelete(intent: DeleteIntent, options?: CompileOptions): CompiledQuery {
+		return this.compileWrite(intent, options);
+	}
+	compileUpsert(intent: UpsertIntent, options?: CompileOptions): CompiledQuery {
+		return this.compileWrite(intent, options);
+	}
 	compileInsertFrom = () => deferredWrite('INSERT from a query');
-	compileUpdate = () => deferredWrite('UPDATE');
 	compileBatchUpdate = () => deferredWrite('Batch UPDATE');
-	compileDelete = () => deferredWrite('DELETE');
-	compileUpsert = () => deferredWrite('UPSERT');
 	compileUpsertFrom = () => deferredWrite('UPSERT from a query');
 	compileRecursive = () => deferredRead('Recursive query');
 	compileCteQuery<T>(
@@ -132,7 +143,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery<T> {
 		const { query, projection } = compileSqliteCteRead<T>(intent, options);
-		return this.capture(query, projection);
+		return this.capture(query, { projection });
 	}
 	compileSetOperation<T>(
 		intent: SetOperationIntent,
@@ -145,7 +156,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			this,
 			options,
 		);
-		return this.capture(query, projection);
+		return this.capture(query, { projection });
 	}
 	compileSelectExpression = () => deferredRead('Standalone SQL expression');
 
@@ -179,6 +190,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			);
 			return { rows, rowCount: rows.length };
 		};
+		if (prepared?.atomicWrite)
+			return this.connection.transaction(this.scope, undefined, async () =>
+				statementWork(),
+			);
 		return prepared?.lockTable !== undefined
 			? this.connection.executeWithWriter(
 					this.scope,
