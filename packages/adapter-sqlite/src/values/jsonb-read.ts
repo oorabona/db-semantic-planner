@@ -9,10 +9,26 @@ type JsonbObject = {
 };
 type JsonbScalar = null | boolean | string | JsonbNumber;
 type JsonbValue = JsonbScalar | JsonbObject | JsonbValue[];
+const sqliteJsonDepthLimit = 1000;
+
+function assertSqliteJsonDepth(text: string): void {
+	if (text.length <= sqliteJsonDepthLimit * 2) return;
+	let depth = 0;
+	for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"|[[\]{}]/gs)) {
+		if (token === '[' || token === '{') depth++;
+		else if (token === ']' || token === '}') depth--;
+		if (depth > sqliteJsonDepthLimit) {
+			throw new RangeError(
+				`SQLite JSON supports up to ${sqliteJsonDepthLimit} nested containers. Use a shallower JSONB document.`,
+			);
+		}
+	}
+}
 
 function document(value: unknown): JsonbValue {
 	if (typeof value !== 'string')
 		throw new TypeError('Expected SQLite JSONB document text.');
+	assertSqliteJsonDepth(value);
 	const parsed = JSON.parse(
 		value,
 		(_key, item: unknown, context?: { source: string }) => {
@@ -42,7 +58,11 @@ function isObject(value: JsonbValue): value is JsonbObject {
 }
 
 function exactNumber(value: string): string {
-	return value.includes('.') ? value.replace(/\.?0+$/, '') : value;
+	const point = value.indexOf('.');
+	if (point === -1) return value;
+	let end = value.length;
+	while (value[end - 1] === '0') end--;
+	return value.slice(0, end === point + 1 ? point : end);
 }
 
 function equalsScalar(value: JsonbValue, wanted: JsonbScalar): boolean {
@@ -125,10 +145,19 @@ export function extractSqliteJsonb(
 	return text && typeof value === 'string' ? value : format(value);
 }
 
+let lastOperand:
+	| { readonly text: string; readonly decoded: JsonbValue }
+	| undefined;
+
 export function containsSqliteJsonb(
 	source: unknown,
 	operand: unknown,
-): 0 | 1 | null {
+): 0n | 1n | null {
 	if (source === null || operand === null) return null;
-	return contains(document(source), document(operand), true) ? 1 : 0;
+	if (typeof operand !== 'string')
+		throw new TypeError('Expected SQLite JSONB document text.');
+	if (lastOperand?.text !== operand) {
+		lastOperand = { text: operand, decoded: document(operand) };
+	}
+	return contains(document(source), lastOperand.decoded, true) ? 1n : 0n;
 }

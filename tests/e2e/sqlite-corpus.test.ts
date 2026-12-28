@@ -13,9 +13,11 @@ import {
 	exprRef,
 	gt,
 	inArray,
+	isDistinctFrom,
 	isNull,
 	like,
 	literal,
+	lte,
 	not,
 	op,
 	or,
@@ -91,8 +93,16 @@ function portableReads(db: ReturnType<typeof frontierOrm>) {
 			.orderBy('id'),
 		'where boolean': read().where(eq('active', true)).orderBy('id'),
 		'jsonb extraction': read()
-			.columns(['id', op('->>', exprRef('meta'), literal('a')).as('value')])
-			.where(eq('id', 1)),
+			.columns([
+				'id',
+				op('->>', exprRef('meta'), param('wide')).as('value'),
+				op('@>', exprRef('meta'), cast(param('{"a":1}'), 'jsonb')).as(
+					'matches',
+				),
+			])
+			.where(
+				isDistinctFrom(op('->', exprRef('meta'), literal('marker')), null),
+			),
 		'jsonb containment': read()
 			.columns(['id'])
 			.where(op('@>', exprRef('meta'), cast(param('{"a":1}'), 'jsonb')))
@@ -112,10 +122,13 @@ function portableReads(db: ReturnType<typeof frontierOrm>) {
 			.distinct()
 			.orderBy('departmentId'),
 		'distinct on': read()
-			.columns(['id', 'departmentId'])
-			.distinctOn('departmentId')
-			.orderBy('departmentId')
-			.orderBy('salary', 'desc'),
+			.columns(['id', 'managerId'])
+			.distinctOn('managerId')
+			.where(lte('id', 2))
+			.orderBy('managerId')
+			.orderBy('id', 'desc')
+			.limit(1)
+			.offset(1),
 		'orderBy nulls': read()
 			.orderBy('managerId', 'asc', { nulls: 'last' })
 			.orderBy('id'),
@@ -128,7 +141,7 @@ const ann = {
 	salary: 10,
 	active: true,
 	hiredAt: new Date('2026-01-01T00:00:00.000Z'),
-	meta: { a: 1 },
+	meta: { a: 1, wide: 9007199254740992, marker: null },
 	departmentId: 1,
 	managerId: null,
 };
@@ -246,13 +259,13 @@ const baseline = {
 		rows: [ann, cid],
 	},
 	'jsonb extraction': {
-		fields: "employees.id, meta ->> 'a' AS value",
-		tail: ' WHERE employees.id = $1',
+		fields:
+			'employees.id, meta ->> $1 AS value, meta @> CAST($2 AS jsonb) AS matches',
+		tail: " WHERE (employees.meta -> 'marker') IS DISTINCT FROM NULL",
 		sqliteSql:
-			'SELECT "employees"."id", "dbsp_jsonb_text"("meta", \'a\') AS "value" FROM "main"."employees" WHERE "employees"."id" = $1',
-		parameters: [1],
-		sqliteParameters: [1n],
-		rows: [{ id: 1, value: '1' }],
+			'SELECT "employees"."id", "dbsp_jsonb_text"("meta", $1) AS "value", "dbsp_jsonb_contains"("meta", $2) AS "matches" FROM "main"."employees" WHERE "dbsp_jsonb_extract"("employees"."meta", \'marker\') IS DISTINCT FROM NULL',
+		parameters: ['wide', '{"a":1}'],
+		rows: [{ id: 1, value: '9007199254740993', matches: true }],
 	},
 	'jsonb containment': {
 		fields: 'employees.id',
@@ -320,16 +333,13 @@ const baseline = {
 		rows: [{ departmentId: 1 }, { departmentId: 2 }],
 	},
 	'distinct on': {
-		fields:
-			'DISTINCT ON ("departmentId") employees.id, employees."departmentId"',
-		tail: ' ORDER BY employees."departmentId" ASC, employees.salary DESC',
+		fields: 'DISTINCT ON ("managerId") employees.id, employees."managerId"',
+		tail: ' WHERE employees.id <= $1 ORDER BY employees."managerId" ASC, employees.id DESC LIMIT 1 OFFSET 1',
 		sqliteSql:
-			'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "employees"."departmentId" ORDER BY "employees"."departmentId" ASC NULLS LAST, "employees"."salary" DESC NULLS FIRST) AS "__dbsp_rank", "employees"."departmentId" AS "__dbsp_order_0", "employees"."salary" AS "__dbsp_order_1", "employees"."id", "employees"."departmentId" FROM "main"."employees") AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST',
-		parameters: [],
-		rows: [
-			{ id: 2, departmentId: 1 },
-			{ id: 3, departmentId: 2 },
-		],
+			'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "employees"."managerId" ORDER BY "employees"."managerId" ASC NULLS LAST, "employees"."id" DESC NULLS FIRST) AS "__dbsp_rank", "employees"."managerId" AS "__dbsp_order_0", "employees"."id" AS "__dbsp_order_1", "employees"."id", "employees"."managerId" FROM "main"."employees" WHERE "employees"."id" <= $1) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST LIMIT 1 OFFSET 1',
+		parameters: [2],
+		sqliteParameters: [2n],
+		rows: [{ id: 1, managerId: null }],
 	},
 	'orderBy nulls': {
 		fields: 'employees.*',
@@ -366,7 +376,7 @@ it('runs the portable frontier reads and a single insert through both public ORM
 			CREATE TEMP TABLE tasks (id integer PRIMARY KEY, title text, "employeeId" integer REFERENCES employees(id));
 			INSERT INTO departments VALUES (1,'Sales'),(2,'Ops');
 			INSERT INTO employees VALUES
-				(1,'Ann',10,true,'2026-01-01T00:00:00Z','{"a":1}',1,null),
+				(1,'Ann',10,true,'2026-01-01T00:00:00Z','{"a":1,"wide":9007199254740993,"marker":null}',1,null),
 				(2,'Bob',20,false,'2026-01-02T00:00:00Z',null,1,1),
 				(3,'Cid',30,true,'2026-01-03T00:00:00Z',null,2,1);
 			INSERT INTO tasks VALUES (1,'t1',1),(2,'t2',1),(3,'t3',2);
@@ -381,7 +391,7 @@ it('runs the portable frontier reads and a single insert through both public ORM
 			CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT, "employeeId" INTEGER REFERENCES employees(id));
 			INSERT INTO departments VALUES (1,'Sales'),(2,'Ops');
 			INSERT INTO employees VALUES
-				(1,'Ann',10,1,'2026-01-01T00:00:00.000000Z','{"a":1}',1,null),
+				(1,'Ann',10,1,'2026-01-01T00:00:00.000000Z','{"a":1,"wide":9007199254740993,"marker":null}',1,null),
 				(2,'Bob',20,0,'2026-01-02T00:00:00.000000Z',null,1,1),
 				(3,'Cid',30,1,'2026-01-03T00:00:00.000000Z',null,2,1);
 			INSERT INTO tasks VALUES (1,'t1',1),(2,'t2',1),(3,'t3',2);

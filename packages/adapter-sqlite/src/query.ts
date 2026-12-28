@@ -32,8 +32,10 @@ import {
 import {
 	checkJsonExpressionCondition,
 	checkJsonTextOperand,
+	isJsonSqlNullTest,
 	jsonExpressionType,
 	refuseJsonDocumentComparison,
+	refuseListPredicate,
 } from './json-expressions.js';
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
 import { rankSqliteSelect } from './ranked-read.js';
@@ -170,13 +172,6 @@ function checkRelationKeys(
 	}
 }
 
-function refuseListPredicate(): never {
-	throw new InvalidOperationError(
-		'SQLite list predicate',
-		'Use a related table for predicates on stored lists.',
-	);
-}
-
 function requireJsonbColumn(column: ColumnIR | undefined): void {
 	const kind = column && classifySqliteColumn(column).kind;
 	if (kind === 'jsonb') return;
@@ -212,9 +207,8 @@ function checkCondition(
 		case 'expression': {
 			if (
 				checkJsonExpressionCondition(condition, rootId, (operand) => {
-					if (operand.range.id !== rootId) return false;
-					const { kind } = classifySqliteColumn(resolveColumn(operand));
-					return kind === 'json' || kind === 'jsonb';
+					if (operand.range.id !== rootId) return;
+					return classifySqliteColumn(resolveColumn(operand)).kind;
 				})
 			)
 				return;
@@ -273,14 +267,7 @@ function checkCondition(
 				if (right.kind !== 'parameter' && right.kind !== 'literal')
 					deferredRead('Expression in a JSONB path comparison');
 				if (condition.jsonMode === 'json') {
-					if (
-						right.kind === 'parameter' &&
-						'bound' in right &&
-						!right.bound &&
-						(right.value === null || right.value === undefined) &&
-						(operator === 'eq' || operator === 'neq')
-					)
-						return;
+					if (isJsonSqlNullTest(operator, right)) return;
 					refuseJsonDocumentComparison();
 				}
 				checkJsonTextOperand(right.value);
@@ -350,15 +337,15 @@ function checkCondition(
 			return;
 		}
 		case 'jsonContains':
+			if (condition.left.range.id !== rootId)
+				deferredRead('JSONB containment outside the root table');
+			requireJsonbColumn(resolveColumn(condition.left));
 			if (condition.reversed) {
 				throw new InvalidOperationError(
 					'SQLite JSONB read',
 					'Put the JSONB column on the left of @> and bind the document on the right.',
 				);
 			}
-			if (condition.left.range.id !== rootId)
-				deferredRead('JSONB containment outside the root table');
-			requireJsonbColumn(resolveColumn(condition.left));
 			sqliteJsonbOperand(condition.value.value);
 			return;
 		case 'range':
@@ -370,6 +357,11 @@ function checkCondition(
 			}
 			break;
 		case 'jsonExists':
+			if (
+				condition.left.range.id === rootId &&
+				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
+			)
+				refuseListPredicate();
 			throw new InvalidOperationError(
 				'SQLite JSONB read',
 				'For an object key, test the result of -> for SQL NULL.',

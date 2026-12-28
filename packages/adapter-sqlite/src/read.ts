@@ -222,7 +222,7 @@ export function readSqliteRows<T>(
 	const hasWildcard = projection.outputs.some(({ kind }) => kind === 'star');
 	const prefix = projection.privatePrefix ?? 0;
 	// A wildcard beside named outputs may already have conflicting public keys.
-	if (hasWildcard && projection.outputs.length > 1) {
+	if (hasWildcard && (projection.outputs.length > 1 || prefix !== 0)) {
 		sqliteDecoders(statement, projection);
 	}
 	const rows = statement.all(parameters);

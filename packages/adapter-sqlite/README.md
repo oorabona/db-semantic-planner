@@ -275,21 +275,32 @@ Case-sensitive LIKE uses binary matching. Case-insensitive LIKE lowercases both
 sides, with letters following the Unicode version of Node. The lowercase
 operation runs per row, so an ordinary index cannot serve it.
 
-### JSONB filters and one row per group
+Use forUpdate() in a writable transaction. SQLite uses writer admission for
+skipLocked() and noWait(), so a second connection waits according to
+lockTimeoutMs, which defaults to zero. A standalone forUpdate() read releases
+the writer when its statement finishes. The adapter verifies lock eligibility
+with a zero-row write before the first locking read of a table on a connection.
+Use a writable connection and a table that accepts that check. A queue must
+change a selected job's eligibility before committing the claim.
+
+## JSONB filters and one row per group
 
 On a declared JSONB column, `->` extracts JSON and `->>` extracts text.
 A text selector addresses one key, and an integer literal selects an array
-element. Use `@>` with a bound JSONB value to test containment. For scalar
-comparisons, extract text with `->>`. For filtering elements of a list column,
-store the elements in a related table.
+element. Use `@>` with a bound JSONB value to test containment. Compare `->>`
+with a literal or bound text value. JSONB operators use SQLite's limit of
+1,000 nested containers. Store list elements in a related table to filter on
+them.
 
-`distinctOn()` keeps the first row in each group after filtering. Group and
-order by root columns or their projected aliases. Start the order with the
-grouping columns, and add a tie breaker when the selected row must be
-predictable. Limit and offset apply to the selected rows. Grouping by decimals
-requires a declared scale, and external writes must use the adapter's
-canonical fixed-scale text. JSON, JSONB and list columns cannot serve as group
-keys.
+`distinctOn()` keeps the first row in each group after filtering. Use supported
+root columns or their projected aliases for grouping and ordering. Start the
+order with the grouping columns, and add a tie breaker when the selected row
+must be predictable. Limit and offset apply to the selected rows. Grouping by
+decimals requires a declared scale, and external writes must use the adapter's
+canonical fixed-scale text. JSON, JSONB and lists cannot serve as group keys.
+For ordering, use a sortable scalar such as an integer or text column.
+Booleans, UUIDs, binary values, decimals, documents and lists cannot serve as
+sort keys.
 
 ```js
 import { cast, createOrm, exprRef, literal, op, param, schema } from '@dbsp/core';
@@ -312,19 +323,11 @@ try {
     .distinctOn('department')
     .orderBy('department').orderBy('points', 'desc').orderBy('id')
     .all();
-  console.log(rows); // [{ id: 1, label: 'Ada' }]
+  console.log(JSON.stringify(rows)); // [{"id":1,"label":"Ada"}]
 } finally {
   database.close();
 }
 ```
-
-Use forUpdate() in a writable transaction. SQLite uses writer admission for
-skipLocked() and noWait(), so a second connection waits according to
-lockTimeoutMs, which defaults to zero. A standalone forUpdate() read releases
-the writer when its statement finishes. The adapter verifies lock eligibility
-with a zero-row write before the first locking read of a table on a connection.
-Use a writable connection and a table that accepts that check. A queue must
-change a selected job's eligibility before committing the claim.
 
 ## Join related rows
 

@@ -4,6 +4,7 @@ import type {
 	ResolvedColumnOperand,
 	ResolvedCondition,
 	ResolvedExpression,
+	ResolvedRhs,
 } from '@dbsp/types';
 import { sqliteJsonbKey, sqliteJsonbOperand } from './dialect.js';
 
@@ -12,6 +13,13 @@ type JsonResult = 'jsonb' | 'text' | 'boolean';
 
 function refuse(message: string): never {
 	throw new InvalidOperationError('SQLite JSONB read', message);
+}
+
+export function refuseListPredicate(): never {
+	throw new InvalidOperationError(
+		'SQLite list predicate',
+		'Use a related table for predicates on stored lists.',
+	);
 }
 
 export function refuseJsonDocumentComparison(): never {
@@ -103,27 +111,48 @@ export function checkJsonTextOperand(value: unknown): void {
 	refuse('Compare the extracted JSONB text with a text value.');
 }
 
+export function isJsonSqlNullTest(
+	operator: string,
+	right: ResolvedRhs,
+): boolean {
+	return (
+		right.kind === 'parameter' &&
+		'bound' in right &&
+		right.bound === false &&
+		(right.value === null || right.value === undefined) &&
+		(operator === 'eq' || operator === 'neq' || operator === 'isDistinctFrom')
+	);
+}
+
 export function checkJsonExpressionCondition(
 	condition: Extract<ResolvedCondition, { kind: 'expression' }>,
 	root: string,
-	isDocument: (operand: ResolvedColumnOperand) => boolean,
+	columnKind: (operand: ResolvedColumnOperand) => string | undefined,
 ): boolean {
 	const { comparison, expression } = condition;
-	const typeOf = (value: ResolvedExpression) =>
-		value.kind === 'ref' && isDocument(value.operand)
-			? 'jsonb'
-			: jsonExpressionType(value, root);
+	const isList = (value: ResolvedRhs) => {
+		if (value.kind === 'ref') return columnKind(value.operand) === 'list';
+		return (
+			(value.kind === 'column' || value.kind === 'outerRef') &&
+			columnKind(value) === 'list'
+		);
+	};
+	if (
+		(expression.kind === 'operator' && expression.operands.some(isList)) ||
+		(comparison &&
+			(isList(expression) || isList(comparison.right)) &&
+			!isJsonSqlNullTest(comparison.operator, comparison.right))
+	)
+		return refuseListPredicate();
+	const typeOf = (value: ResolvedExpression) => {
+		if (value.kind !== 'ref') return jsonExpressionType(value, root);
+		const kind = columnKind(value.operand);
+		return kind === 'json' || kind === 'jsonb' ? 'jsonb' : undefined;
+	};
 	const result = typeOf(expression);
 	if (comparison && result) {
 		const { right, operator } = comparison;
-		if (
-			(right.kind === 'parameter' || right.kind === 'literal') &&
-			(right.value === null || right.value === undefined) &&
-			'bound' in right &&
-			!right.bound &&
-			(operator === 'eq' || operator === 'neq')
-		)
-			return true;
+		if (isJsonSqlNullTest(operator, right)) return true;
 		if (result === 'jsonb') return refuseJsonDocumentComparison();
 		if (
 			result === 'text' &&

@@ -1256,9 +1256,18 @@ function compileResolvedConditionUnchecked(
 		() =>
 			jsonOperand(c, ctx, state, inList);
 	const jsonDialect = ctx.compilerDialect?.compileJsonOperator;
-	const jsonOperator = (left: Node, right: Node, operator: string): Node =>
-		jsonDialect?.(operator, left, right, state.parameters) ??
-		compileJsonOperator(left, right, operator);
+	const jsonOperator = (left: Node, right: Node, operator: string): Node => {
+		if (jsonDialect) {
+			const lowered = jsonDialect(operator, left, right, state.parameters);
+			if (lowered) return lowered;
+			assertDialectCapability(
+				ctx.dialectCapabilities,
+				'supportsJsonOperators',
+				'JSON operators are',
+			);
+		}
+		return compileJsonOperator(left, right, operator);
+	};
 	const jsonPath = (
 		root: Node,
 		path: readonly ResolvedParameter[],

@@ -42,6 +42,12 @@ function runReadmeExample(heading: string): unknown {
 	return JSON.parse(result.stdout);
 }
 
+it('runs the JSONB and DISTINCT ON README example using the package exports', () => {
+	expect(runReadmeExample('JSONB filters and one row per group')).toStrictEqual(
+		[{ id: 1, label: 'Ada' }],
+	);
+});
+
 describe('SQLite schema', () => {
 	it('runs the schema README example using the package exports', () => {
 		expect(runReadmeExample('Create and inspect a schema')).toStrictEqual({
