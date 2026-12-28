@@ -1529,19 +1529,27 @@ test('uses binary equality for a declared BINARY conflict key', async () => {
 		});
 		const write = orm
 			.upsert('choices')
-			.values({ id: 3, label: 'a', note: 'New' })
+			.values([
+				{ id: 3, label: 'a', note: 'Lower candidate' },
+				{ id: 4, label: 'A', note: 'Upper candidate' },
+			])
 			.onConflict(['label'])
-			.doUpdate({ note: 'Updated' })
+			.doUpdate({ note: 'Batch update' })
 			.returning(['id', 'note']);
 		const { sql, params } = write.dump();
 		expect([sql, params]).toStrictEqual([
-			'INSERT INTO "main"."choices" ("id", "label", "note") VALUES ($1, $2, $3) ON CONFLICT ("label") DO UPDATE SET "note" = $4 RETURNING "choices"."id" AS "id", "choices"."note" AS "note"',
-			[3n, 'a', 'New', 'Updated'],
+			'INSERT INTO "main"."choices" ("id", "label", "note") VALUES ($1, $2, $3), ($4, $5, $6) ON CONFLICT ("label") DO UPDATE SET "note" = $7 RETURNING "choices"."id" AS "id", "choices"."note" AS "note"',
+			[3n, 'a', 'Lower candidate', 4n, 'A', 'Upper candidate', 'Batch update'],
 		]);
-		expect(await write.execute()).toStrictEqual([{ id: 1, note: 'Updated' }]);
+		expect(
+			(await write.execute()).sort((a, b) => Number(a.id) - Number(b.id)),
+		).toStrictEqual([
+			{ id: 1, note: 'Batch update' },
+			{ id: 2, note: 'Batch update' },
+		]);
 		expect(await orm.select('choices').orderBy('id').all()).toStrictEqual([
-			{ id: 1, label: 'a', note: 'Updated' },
-			{ id: 2, label: 'A', note: 'Upper' },
+			{ id: 1, label: 'a', note: 'Batch update' },
+			{ id: 2, label: 'A', note: 'Batch update' },
 		]);
 	} finally {
 		database.close();
