@@ -554,6 +554,17 @@ describe('SQLite schema feature admission', () => {
 	});
 });
 
+it('runs the native SQL, plan and offline README example using the package exports', () => {
+	expect(
+		runReadmeExample('Run raw SQL, inspect plans and compile offline'),
+	).toStrictEqual({
+		inserted: [{ id: 1 }],
+		plan: expect.stringMatching(/\S/),
+		sql: 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1',
+		params: ['1'],
+	});
+});
+
 describe('SQLite schema', () => {
 	const decimal = { type: 'decimal' } as const;
 	const scaled = { type: 'decimal', dbType: 'numeric(4,2)' } as const;

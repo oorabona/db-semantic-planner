@@ -235,9 +235,11 @@ all references before committing the rebuild.
 Foreign-key actions across different child tables of the same parent can run
 in a different order after a rebuild.
 
-Use the callback's `tx` for all database work during a migration. The caller
-owns the database and closes it when finished. A check or migration ends the effect of
-`defer_foreign_keys` at commit or rollback, as any SQLite transaction does.
+Use the callback's `tx` and typed builders during a migration. Inspections and
+application steps, including their nested transactions, refuse native SQL.
+The caller owns the database and closes it when finished. A check or migration
+ends the effect of `defer_foreign_keys` at commit or rollback, as any SQLite
+transaction does.
 
 ## Assignment values
 
@@ -320,8 +322,9 @@ transactions use savepoints.
 A read-write transaction on a writable connection obtains the SQLite writer
 before entering its callback.
 Set `lockTimeoutMs` to allow a bounded wait for another writer, or use
-`readOnly: true` for a read-only transaction. Isolation requests use SQLite's
-serializable isolation.
+`readOnly: true` on the top-level transaction to enable SQLite's `query_only`
+flag. Native SQL can change this flag inside the transaction. Isolation
+requests use SQLite's serializable isolation.
 
 The ORM supports column projections, scalar filters, flat joins and ordinary
 inserts, updates, deletes and upserts. For the same page across engines,
@@ -679,6 +682,66 @@ statements in a transaction. PostgreSQL uses the transaction start time.
 | Multiple upsert rows with a conflict predicate that rereads the target table | Refused. Use one statement per row if later rows should see earlier changes. |
 | Upsert into a table named `excluded` | Refused. Use a different table name. |
 
+## Run raw SQL, inspect plans and compile offline
+
+`orm.sql(sql, params)` gives trusted, caller-authored SQL to SQLite's native
+prepare interface. Give each statement its own call: SQLite prepares the first
+statement in the text. Use `?` or `?NNN` placeholders and bind `null`, strings,
+finite numbers, bigint or `Uint8Array` values. Omitted trailing binds are SQL
+NULL. Use an explicit `null` for an unused position before another value.
+`.dump()` returns the original SQL and parameters. `.all()` returns column
+names and values from `node:sqlite`, including rows from `RETURNING`. SQLite
+INTEGER values are bigint, REAL values are numbers, BLOB values are `Uint8Array`,
+and dates and JSON stored as text remain text. Use
+`bigintReads: { key: 'number' }` for a safe conversion or `CAST(value AS TEXT)`
+for decimal digits. Conversion runs after the statement executes, so a failed
+conversion can follow a persisted write. `.execute()` runs the statement and
+discards its returned rows.
+
+Use `transaction()` for ORM transactions and savepoints. A raw statement that
+ends a managed transaction invalidates its scope and rejects queued work. The
+statement may already have committed changes. SQLite can discover raw changes
+to savepoints at a later scope boundary. A raw `BEGIN` outside a managed scope
+starts a caller-owned transaction. Finish it on the borrowed `DatabaseSync`
+before calling the ORM again. Connection settings changed through raw SQL are
+the caller's responsibility, including `PRAGMA foreign_keys=OFF` outside a
+transaction, which lets writes proceed without foreign-key checks.
+`PRAGMA query_only=OFF` lifts the `query_only` restriction. Writes still require
+a writable connection. A setting changed inside a savepoint remains visible
+after the savepoint is released. A top-level transaction requested with
+`readOnly: true` restores the original flag when it ends. Writes made on a
+writable connection persist if the transaction commits.
+
+Call `.explain()` on a SELECT or `UNION ALL` to get the `detail` lines from
+SQLite's `EXPLAIN QUERY PLAN`. `{ format: 'json' }` gives the native plan records
+with numeric IDs. Field values and plan details can vary with SQLite releases.
+SQLite refuses `{ analyze: true }`. `createSqliteCompileOnlyAdapter()` gives
+the same SQLite `.dump()` results offline. To execute, use
+`createSqliteAdapter(database)` with an open connection.
+
+```js
+import { createOrm, eq, schema } from '@dbsp/core';
+import {
+  createSqliteAdapter, createSqliteCompileOnlyAdapter, openSqliteDatabase,
+} from '@dbsp/adapter-sqlite';
+
+const definition = schema({ employees: { id: { type: 'integer', primaryKey: true } } });
+const database = openSqliteDatabase();
+try {
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  await orm.sql('CREATE TABLE employees (id INTEGER PRIMARY KEY)').execute();
+  const inserted = await orm.sql('INSERT INTO employees VALUES (?) RETURNING id', [1], {
+    bigintReads: { id: 'number' },
+  }).all();
+  const read = orm.select('employees').columns(['id']).where(eq('id', 1));
+  const offline = createOrm({ schema: definition, adapter: createSqliteCompileOnlyAdapter() });
+  const dump = offline.select('employees').columns(['id']).where(eq('id', 1)).dump();
+  console.log(JSON.stringify({ inserted, plan: await read.explain(), sql: dump.sql, params: dump.params.map(String) }));
+} finally {
+  database.close();
+}
+```
+
 ## Unsupported SQL constructs
 
 Use the default `main` schema. The SQLite adapter refuses `withSchema()`
@@ -774,19 +837,19 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | --- | --- | --- | --- |
 | `.insert().values()` for one row | `INSERT INTO pg_temp.employees (…) VALUES (…)` | `INSERT INTO "main"."employees" (…) VALUES (…)` with typed assignments | Available for one explicit row |
 | All defaults, generated and optional fields | `DEFAULT VALUES` or omitted target fields | Omit columns from explicit assignments. Native `DEFAULT VALUES` for an entirely defaulted row | Partial |
-| Insert SQL expressions | Expressions in VALUES with target coercion | Only expressions with proven assignment semantics for the target codec | Refused |
-| Multi-row insert | Multi-row VALUES or typed array batching | Multi-row VALUES with an explicit omission contract and bounded native parameter count under one transaction | Refused |
-| `.returning()` named/default/wildcard and typed conversions | Top-level `RETURNING` with target names, expressions and row images | SQLite supports top-level rows. The native probe rejected a qualified UPDATE alias and observed a pre-AFTER-trigger row image. Supported positions and row-image contract | Refused |
+| Insert SQL expressions | Expressions in VALUES with target coercion | `fn('now')` evaluates statement time for a timestamp assignment | Available for admitted expressions |
+| Multi-row insert | Multi-row VALUES or typed array batching | One native VALUES statement for rows that specify the same fields | Available |
+| `.returning()` and typed conversions | Top-level `RETURNING` with target names, expressions and row images | Declared columns with typed decoding. SQLite returns the row image before AFTER triggers | Available for declared columns |
 | `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | `DO NOTHING` can yield no row and raw RETURNING order is arbitrary. Prove input identity or run bounded writes inside one transaction | Refused |
 | `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |
 | `insert(table).from(...)` | INSERT from a typed SELECT, with projection and assignment checks | Native `INSERT … SELECT`, retaining positional codecs and bind order | Refused |
-| `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE plus the existing admitted filters and unrestricted-write protection | Refused |
+| `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE plus the admitted filters and unrestricted-write protection | Available for admitted assignments and filters |
 | `.batchSet()`, UPDATE from values or a query | `UPDATE … FROM` and duplicate-match checks | Staged or VALUES-backed source and explicit ambiguity check under a writer transaction | Refused |
-| `.delete()` and related-row guards | DELETE with checked filters and relation predicates | Native DELETE with the admitted WHERE/EXISTS compiler and write guards | Refused |
-| `.upsert()`, DO NOTHING/DO UPDATE, update-side filter | `ON CONFLICT (…) DO NOTHING` or `DO UPDATE … WHERE …` | Native `ON CONFLICT` with proven target, assignments and translation of update-side predicates | Refused |
-| Composite and partial-index conflict targets | Key list and optional predicate in `ON CONFLICT` | Reuse SQLite index key and partial predicate evidence | Refused |
+| `.delete()` and related-row guards | DELETE with checked filters and relation predicates | Native DELETE with the admitted WHERE/EXISTS compiler and write guards | Available for admitted filters |
+| `.upsert().values(...)`, DO NOTHING/DO UPDATE, update-side filter | `ON CONFLICT (…) DO NOTHING` or `DO UPDATE … WHERE …` | Native `ON CONFLICT` on a declared primary or complete unique key with the admitted assignments and predicates | Available by input shape |
+| Composite and partial-index conflict targets | Key list and optional predicate in `ON CONFLICT` | Composite targets can name a complete primary or unique key | Partial-index targets refused |
 | `ON CONSTRAINT name` conflict targeting | `ON CONFLICT ON CONSTRAINT name` | Resolve declared identity to a SQLite conflict key where unambiguous. SQLite lacks the PostgreSQL name syntax | Refused |
-| Select-backed and batched upsert | INSERT from a query or batch with conflict clause | Native SELECT-backed conflict handling plus an unambiguous SELECT/ON parse and compatible positions | Refused |
+| `.upsert().from(...)` with a query or batch source | INSERT from a query or batch with conflict clause | Native SELECT-backed conflict handling plus an unambiguous SELECT/ON parse and compatible positions | Refused |
 | `batchValues()` root, joined source, membership | Typed batch source using `unnest`. Supports ordinality | Typed VALUES CTE or checked `json_each` records with an explicit ordinal | Refused |
 
 ### Transactions and connections
@@ -797,7 +860,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Borrowed integer read mode | pg result parser and declared typed output conversions | `StatementSync.setReadBigInts()` and positional decoding isolate the caller's connection default | Available |
 | Borrowed connection-wide array mode | Driver array rows have their own result handling | SQLite `StatementSync.setReturnArrays(true)` works for caller statements. Connection-wide mode is refused on borrow | Per-statement alternative available |
 | `transaction()` / savepoints | `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and rollback to savepoint | Read-write `BEGIN IMMEDIATE`, native commit/rollback and savepoints | Available |
-| `transaction({ readOnly: true })` | PostgreSQL read-only transaction | SQLite `PRAGMA query_only` with managed restoration | Available |
+| `transaction(callback, { readOnly: true })` | PostgreSQL read-only transaction | Enables `PRAGMA query_only` at entry and restores its previous value when the transaction ends. Native SQL can change the flag during the transaction | Available for top-level transactions |
 | `transaction({ isolationLevel })` | PostgreSQL isolation-level clauses and guarantees | Serializable scope accepted. Other PostgreSQL snapshot/freshness promises need explicit SQLite file and connection semantics | Partial |
 | `lockTimeoutMs` | PostgreSQL lock wait limit | Bounds attempts to acquire the writer lock after admission to the transaction queue | Available for writer locking |
 | `forUpdate`, NOWAIT, SKIP LOCKED | Native per-row lock modes, immediate failure or skipped locked rows | SQLite can serialize a writer transaction. The writer lock covers the database, and SQLite has no equivalent per-row skip contract | Available for admitted writer-based claims |
@@ -827,6 +890,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `generateDownSQL()` or reversal | Generated PostgreSQL reversal with data constraints | SQLite rolls back the active attempt atomically. Reversing a committed operation needs an explicit inverse plan or backup | No down-SQL facade |
 | `migratePg` / `migrateSqlite` startup, check and apply | PostgreSQL managed transition and catalogue proof | SQLite rechecks under the writer and applies changes and application steps in one transaction | Available for SQLite lifecycle |
 | Application once/assert step APIs | Transaction-owned operations and PostgreSQL lifecycle receipts | SQLite application steps and an atomic same-transaction outcome | Available for admitted steps |
+| Native SQL in application steps | `migratePg` application steps can use `tx.query()` | `migrateSqlite` permits typed builders and refuses native SQL in checks and application steps | PostgreSQL only |
 | Adopt an existing aligned schema | PostgreSQL named-object and historical ledger adoption | Check the physical SQLite snapshot. A historical identity receipt needs a separate proven case | Aligned catalogue check available |
 | Transition classification, postconditions and re-read | PostgreSQL transition commands, guarantees and owned recovery | SQLite comparison, equivalence, atomic rebuild and re-read. Export common checked outcomes where a caller needs them | Available through SQLite migration |
 
@@ -856,13 +920,13 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
 | `.dump()`, `createDump()`, SQL and bind inspection | Compiled SQL and parameters, plan metadata and warnings | Compiled SQLite SQL and parameters through the normal dump path. Scoped metadata depends on the operation | Available for compiled queries |
-| `.explain({ format })` | PostgreSQL `EXPLAIN`, text or structured formats | Native `EXPLAIN QUERY PLAN` text/records. SQLite has a different plan schema | Adapter refuses |
-| `.explain({ analyze: true })` | `EXPLAIN ANALYZE` executes and reports runtime details | Actual timing/counters under a checked execution contract. Planning alone cannot report execution | Adapter refuses |
+| `.explain({ format })` | PostgreSQL `EXPLAIN`, text or structured formats | Native `EXPLAIN QUERY PLAN` detail lines or records | Available for compiled reads |
+| `.explain({ analyze: true })` | `EXPLAIN ANALYZE` executes and reports runtime details | SQLite supplies plan details through `.explain()` | Execution analysis refused |
 | Query and mutation hooks, observers and correlation | Shared ORM lifecycle, plus PostgreSQL-specific adapter diagnostics | Shared hooks on admitted paths. Hook receipts and metadata are verified by operation. Raw or unsupported paths keep their documented behavior | Partial |
 | Statement preparation and stale-plan replay | Driver-managed prepared statements and reprepare/guard paths | SQLite prepares each request and can reprepare at native step. Bounded statement reuse with schema/invalidation and bind/row mode ownership | No separate cache |
 | Compiled template and parameter-bind caches | PostgreSQL cached compile/capture APIs | Reuse the capture contract after proving SQLite rendering, parameters and scope | No SQLite capture port |
-| Proxy/compile-only adapter | PostgreSQL compile-only and proxy surfaces | Compile-only access without assuming a real SQLite connection or runtime scope | No SQLite equivalent today |
-| `orm.sql()` raw SQL | Native PostgreSQL SQL, parameters and explicit outputs | SQLite adapter refuses raw ORM SQL. Use caller-owned `DatabaseSync` before borrowing, or add a scoped native SQL lifecycle | Refused at ORM port |
+| Proxy/compile-only adapter | PostgreSQL compile-only and proxy surfaces | `createSqliteCompileOnlyAdapter()` generates SQL and binds offline | Compile-only available |
+| `orm.sql()` raw SQL | Native PostgreSQL SQL, parameters and explicit outputs | Native SQLite SQL with `?` or `?NNN` binds, native rows and the ORM transaction queue | Available outside managed migrations |
 | Typed `.stream()` | PostgreSQL cursor/FETCH and checked transaction cleanup | Statement iterator with positional decoding, stale-scope checks and native synchronous scheduling | Refused |
 | Raw SQL streaming | PostgreSQL raw cursor/stream path | Iterator ownership and cancellation on the managed SQLite handle | Refused |
 

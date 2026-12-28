@@ -58,6 +58,213 @@ const nativeArrayRefusal = expect.objectContaining({
 		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
 });
 
+test('plans issued reads through SQLite with their captured binding values', async (test) => {
+	const database = new DatabaseSync(':memory:', { readBigInts: true });
+	test.onTestFinished(() => database.close());
+	database.exec('CREATE TABLE employees (id INTEGER PRIMARY KEY, data BLOB)');
+	const definition = schema({
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			data: { type: 'string', dbType: 'bytea' },
+		},
+	});
+	const adapter = createSqliteAdapter(database);
+	const orm = createOrm({ schema: definition, adapter });
+	const first = orm.select('employees').columns(['id']).where(eq('id', 1));
+	const other = orm.select('employees').columns(['id']).where(eq('id', 2));
+	const sql =
+		'EXPLAIN QUERY PLAN SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1';
+	const compoundSql = `${sql} UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $2`;
+	const cteSql = `EXPLAIN QUERY PLAN WITH "picked" AS (${sql.slice('EXPLAIN QUERY PLAN '.length)}) SELECT "picked"."id" FROM "picked"`;
+	const blobSql =
+		'EXPLAIN QUERY PLAN SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."data" = $1';
+	const bindings: unknown[] = [];
+	const nativePrepare = database.prepare.bind(database);
+	const prepare = vi.spyOn(database, 'prepare').mockImplementation((text) => {
+		const native = nativePrepare(text);
+		if (text.startsWith('EXPLAIN QUERY PLAN ')) {
+			const all = native.all.bind(native);
+			vi.spyOn(native, 'all').mockImplementation((...params) => {
+				bindings.push([text, ...params]);
+				return all(...params);
+			});
+		}
+		return native;
+	});
+	function nativePlan(
+		text: string,
+		params: Record<string, bigint | Uint8Array>,
+	) {
+		const statement = nativePrepare(text);
+		statement.setReadBigInts(false);
+		return statement.all(params);
+	}
+	const lookup = nativePlan(sql, { $1: 1n });
+	expect(await first.explain({ format: 'json' })).toEqual(lookup);
+	const compound = first.unionAll(other);
+	const compoundPlan = nativePlan(compoundSql, { $1: 1n, $2: 2n });
+	expect(await compound.explain()).toBe(
+		compoundPlan.map(({ detail }) => detail).join('\n'),
+	);
+	expect(await compound.explain({ format: 'json' })).toEqual(compoundPlan);
+	const cte = orm
+		.withCte('picked')
+		.as(first)
+		.query((from) => from.select('picked').columns(['id']));
+	const compiledCte = adapter.compileCteQuery(cte.buildIntent(), {
+		model: definition.model,
+	});
+	expect(await adapter.explain?.(compiledCte, { format: 'json' })).toEqual(
+		nativePlan(cteSql, { $1: 1n }),
+	);
+	const binary = orm
+		.select('employees')
+		.columns(['id'])
+		.where(eq('data', param(Uint8Array.of(1, 2))));
+	const compiled = adapter.compile(binary.plan(), { model: definition.model });
+	const publicBytes = compiled.parameters[0];
+	if (!(publicBytes instanceof Uint8Array))
+		throw new Error('Expected published bytes.');
+	publicBytes.fill(9);
+	expect(await adapter.explain?.(compiled)).toBe(
+		nativePlan(blobSql, { $1: Uint8Array.of(1, 2) })
+			.map(({ detail }) => detail)
+			.join('\n'),
+	);
+	expect(
+		prepare.mock.calls.filter(([text]) => text !== 'PRAGMA encoding'),
+	).toStrictEqual([[sql], [compoundSql], [compoundSql], [cteSql], [blobSql]]);
+	expect(bindings).toStrictEqual([
+		[sql, { $1: 1n }],
+		[compoundSql, { $1: 1n, $2: 2n }],
+		[compoundSql, { $1: 1n, $2: 2n }],
+		[cteSql, { $1: 1n }],
+		[blobSql, { $1: Uint8Array.of(1, 2) }],
+	]);
+
+	const foreign = createSqliteAdapter(database).compile(first.plan(), {
+		model: definition.model,
+	});
+	const write = adapter.compileInsert(
+		{
+			type: 'insert',
+			table: 'employees',
+			values: [{ id: 1 }],
+			returning: ['id'],
+		},
+		{ model: definition.model },
+	);
+	const writeWithoutRows = adapter.compileInsert(
+		{ type: 'insert', table: 'employees', values: [{ id: 2 }] },
+		{ model: definition.model },
+	);
+	prepare.mockClear();
+	await expect(first.explain({ analyze: true })).rejects.toThrow(
+		'Omit analyze: true',
+	);
+	await expect(
+		adapter.explain?.(compiled, { format: 'yaml' as 'text' }),
+	).rejects.toThrow("format 'text' or 'json'");
+	for (const query of [foreign, write, writeWithoutRows]) {
+		await expect(adapter.explain?.(query)).rejects.toThrow(
+			'a read compiled by this adapter',
+		);
+	}
+	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('runs the beforeQuery hook for a plan and steps the read only for execution', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const step = vi.fn(() => 'Ada');
+	database.function('plan_receipt', step);
+	database.exec('CREATE VIEW employees AS SELECT plan_receipt() AS name');
+	const before = vi.fn();
+	const after = vi.fn();
+	const hooks = createHookManager()
+		.beforeQuery((context) => {
+			before(context.intent.from);
+			return context;
+		})
+		.afterQuery((context, result) => {
+			after(context.intent.from);
+			return result;
+		});
+	const orm = createOrm({
+		schema: schema({ employees: { name: 'text' } }),
+		adapter: createSqliteAdapter(database),
+		hooks,
+	});
+	const read = orm.select('employees').columns(['name']);
+	const nativePlan = database
+		.prepare(
+			'EXPLAIN QUERY PLAN SELECT "employees"."name" FROM "main"."employees"',
+		)
+		.all();
+	expect(nativePlan.length).toBeGreaterThan(0);
+	expect(await read.explain()).toBe(
+		nativePlan.map(({ detail }) => detail).join('\n'),
+	);
+	expect(before.mock.calls).toStrictEqual([['employees']]);
+	expect(after).not.toHaveBeenCalled();
+	expect(step).not.toHaveBeenCalled();
+	expect(await read.all()).toStrictEqual([{ name: 'Ada' }]);
+	expect(step).toHaveBeenCalledTimes(1);
+	expect(after.mock.calls).toStrictEqual([['employees']]);
+	before.mockClear();
+	after.mockClear();
+	step.mockClear();
+	await expect(
+		read.unionAll(read).explain({ format: 'json' }),
+	).resolves.toBeInstanceOf(Array);
+	expect(before.mock.calls).toStrictEqual([['employees']]);
+	expect(after).not.toHaveBeenCalled();
+	expect(step).not.toHaveBeenCalled();
+});
+
+test('only the issuing adapter can explain a read within a shared transaction', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		'CREATE TABLE employees (id INTEGER PRIMARY KEY); INSERT INTO employees VALUES (1)',
+	);
+	const definition = schema({ employees: { id: 'integer' } });
+	const adapter = createSqliteAdapter(database);
+	const orm = createOrm({ schema: definition, adapter });
+	const plan = orm.select('employees').columns(['id']).plan();
+	const rootRead = adapter.compile(plan, { model: definition.model });
+	const prepare = vi.spyOn(database, 'prepare');
+	const scopedRead = await adapter.transaction(async (scoped) => {
+		const read = scoped.compile(plan, { model: definition.model });
+		await expect(scoped.explain?.(read)).resolves.toEqual(
+			expect.stringMatching(/\S/),
+		);
+		prepare.mockClear();
+		await expect(scoped.explain?.(rootRead)).rejects.toThrow(
+			'a read compiled by this adapter',
+		);
+		expect(prepare).not.toHaveBeenCalled();
+		await expect(scoped.execute(rootRead)).resolves.toStrictEqual([{ id: 1 }]);
+		await scoped.transaction(async (child) => {
+			const local = child.compile(plan, { model: definition.model });
+			await expect(child.explain?.(local)).resolves.toEqual(
+				expect.stringMatching(/\S/),
+			);
+			prepare.mockClear();
+			await expect(child.explain?.(read)).rejects.toThrow(
+				'a read compiled by this adapter',
+			);
+			expect(prepare).not.toHaveBeenCalled();
+		});
+		return read;
+	});
+	prepare.mockClear();
+	await expect(adapter.explain?.(scopedRead)).rejects.toThrow(
+		'a read compiled by this adapter',
+	);
+	expect(prepare).not.toHaveBeenCalled();
+});
+
 test('checks UNION ALL arm shape, issued scope and positional decoding before preparing SQL', async () => {
 	const database = openSqliteDatabase();
 	try {
