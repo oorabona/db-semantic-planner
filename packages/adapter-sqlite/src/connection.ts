@@ -112,6 +112,11 @@ export function borrowSqliteConnection(
 		cached.assertLendable();
 		return cached;
 	}
+	if (Array.isArray(database.prepare('PRAGMA encoding').get())) {
+		throw new Error(
+			'Use returnArrays: false before lending this SQLite connection.',
+		);
+	}
 	const connection = new SqliteConnection(database);
 	connection.assertLendable();
 	registerSqliteReadFunctions(database);

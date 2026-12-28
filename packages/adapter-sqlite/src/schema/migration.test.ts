@@ -16,6 +16,10 @@ import {
 	type SqliteMigrateProgram,
 	SqliteMigrateRefusalError,
 } from '../index.js';
+import {
+	borrowedIntegerReadModes,
+	supportsConnectionReadModes,
+} from '../test-support.js';
 
 const id = { type: 'integer', primaryKey: true } as const;
 const initialSchema = schema({ employees: { id, name: 'text' } });
@@ -115,34 +119,40 @@ describe('SQLite migration', () => {
 		expect(catalogue(database)).toStrictEqual(before);
 	});
 
-	it('encodes retained decimals at the new scale before creating a unique index', async (test) => {
-		const database = fixture(test, { empty: true });
-		const previous = schema({ prices: { id, amount: 'decimal' } });
-		for (const sql of generateDDL(previous.model)) database.exec(sql);
-		const orm = createOrm({
-			schema: previous,
-			adapter: createSqliteAdapter(database),
-		});
-		await orm.insert('prices').values({ id: 1, amount: '1.004' }).execute();
-		await orm.insert('prices').values({ id: 2, amount: '1.015' }).execute();
-		const target = schema(
-			{ prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } } },
-			{
-				prices: {
-					indexes: [
-						{ name: 'price_amount', columns: ['amount'], unique: true },
-					],
+	it.each(borrowedIntegerReadModes)(
+		'encodes retained decimals at the new scale with readBigInts = %s',
+		async (readBigInts) => {
+			const database = fixture(
+				{ onTestFinished },
+				{ empty: true, readBigInts },
+			);
+			const previous = schema({ prices: { id, amount: 'decimal' } });
+			for (const sql of generateDDL(previous.model)) database.exec(sql);
+			const orm = createOrm({
+				schema: previous,
+				adapter: createSqliteAdapter(database),
+			});
+			await orm.insert('prices').values({ id: 1, amount: '1.004' }).execute();
+			await orm.insert('prices').values({ id: 2, amount: '1.015' }).execute();
+			const target = schema(
+				{ prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } } },
+				{
+					prices: {
+						indexes: [
+							{ name: 'price_amount', columns: ['amount'], unique: true },
+						],
+					},
 				},
-			},
-		);
-		expect((await migrateSqlite(database, { schema: target })).kind).toBe(
-			'applied',
-		);
-		expect(rows(database, 'prices')).toStrictEqual([
-			{ id: 1, amount: '1.00' },
-			{ id: 2, amount: '1.02' },
-		]);
-	});
+			);
+			expect((await migrateSqlite(database, { schema: target })).kind).toBe(
+				'applied',
+			);
+			expect(rows(database, 'prices')).toStrictEqual([
+				{ id: readBigInts ? 1n : 1, amount: '1.00' },
+				{ id: readBigInts ? 2n : 2, amount: '1.02' },
+			]);
+		},
+	);
 
 	it('rolls back a decimal scale change when two values collide in the new key', async (test) => {
 		const database = fixture(test, { empty: true });
@@ -842,10 +852,11 @@ describe('SQLite migration', () => {
 	});
 
 	it.each([
-		['unknown', false],
-		['name', false],
-		['unknown', true],
-	] as const)(
+		['name', false] as const,
+		...borrowedIntegerReadModes.map(
+			(readBigInts) => ['unknown', readBigInts] as const,
+		),
+	])(
 		'names an unresolved inbound FK to %s with readBigInts = %s',
 		async (parentColumn, readBigInts) => {
 			const database = fixture({ onTestFinished }, { readBigInts });
@@ -862,6 +873,43 @@ describe('SQLite migration', () => {
 				address: { table: 'employees', object: 'child' },
 				message: expect.stringContaining(`("${parentColumn}")`),
 			});
+			expect(rows(database)).toStrictEqual([
+				{ id: readBigInts ? 1n : 1, name: 'Ada', obsolete: null },
+			]);
+		},
+	);
+
+	it.each(borrowedIntegerReadModes)(
+		'plans a column drop with an inbound FK to a kept column and readBigInts = %s',
+		async (readBigInts) => {
+			const database = fixture({ onTestFinished }, { readBigInts });
+			database.exec(`
+			ALTER TABLE employees ADD COLUMN obsolete TEXT;
+			CREATE TABLE child(value INTEGER REFERENCES employees(id));
+			INSERT INTO child VALUES(1);
+		`);
+			const before = catalogue(database);
+			const result = await preview(database, {
+				allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+			});
+			expect(result.steps).toStrictEqual([
+				{
+					kind: 'drop_column',
+					table: 'employees',
+					column: 'obsolete',
+					sql: 'ALTER TABLE "main"."employees" DROP COLUMN "obsolete";',
+					losses: [
+						{
+							type: 'column',
+							table: 'employees',
+							name: 'obsolete',
+							definition: 'obsolete TEXT',
+						},
+					],
+				},
+			]);
+			expect(result.unmanagedTables).toStrictEqual(['child']);
+			expect(catalogue(database)).toStrictEqual(before);
 			expect(rows(database)).toStrictEqual([
 				{ id: readBigInts ? 1n : 1, name: 'Ada', obsolete: null },
 			]);
@@ -2004,23 +2052,33 @@ describe('SQLite table replacement', () => {
 		).toStrictEqual([]);
 	});
 
-	it('rolls back when a copy would coerce a retained value', async (test) => {
-		const database = fixture(test, { empty: true });
-		for (const sql of generateDDL(initialSchema.model)) database.exec(sql);
-		database.exec("INSERT INTO employees VALUES (1,'001')");
-		const before = catalogue(database);
-		const target = { schema: schema({ employees: { id, name: 'integer' } }) };
-		await expect(migrateSqlite(database, target)).rejects.toMatchObject({
-			code: 'unsupported-change',
-			address: { table: 'employees' },
-			message: expect.stringContaining(
-				'copying would change a retained SQLite value',
-			),
-		});
-		expect(catalogue(database)).toStrictEqual(before);
-		expect(rows(database)).toStrictEqual([{ id: 1, name: '001' }]);
-		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(1);
-	});
+	it.each(borrowedIntegerReadModes)(
+		'rolls back when a copy would coerce a retained value with readBigInts = %s',
+		async (readBigInts) => {
+			const database = fixture(
+				{ onTestFinished },
+				{ empty: true, readBigInts },
+			);
+			for (const sql of generateDDL(initialSchema.model)) database.exec(sql);
+			database.exec("INSERT INTO employees VALUES (1,'001')");
+			const before = catalogue(database);
+			const target = { schema: schema({ employees: { id, name: 'integer' } }) };
+			await expect(migrateSqlite(database, target)).rejects.toMatchObject({
+				code: 'unsupported-change',
+				address: { table: 'employees' },
+				message: expect.stringContaining(
+					'copying would change a retained SQLite value',
+				),
+			});
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database)).toStrictEqual([
+				{ id: readBigInts ? 1n : 1, name: '001' },
+			]);
+			expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
+				readBigInts ? 1n : 1,
+			);
+		},
+	);
 
 	it('compares exact retained rows when changing a WITHOUT ROWID primary key', async (test) => {
 		const database = fixture(test, { empty: true });
@@ -2493,49 +2551,56 @@ describe('SQLite table replacement', () => {
 		events: { id },
 	});
 
-	it('rebuilds with a borrowed BigInt handle and restores its foreign-key settings', async (test) => {
-		const database = fixture(test, { empty: true, readBigInts: true });
-		for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
-		database.exec(`
+	it.skipIf(!supportsConnectionReadModes).each([false, true])(
+		'rebuilds with a borrowed BigInt handle from recursive_triggers = %s',
+		async (recursiveTriggers) => {
+			const database = fixture(
+				{ onTestFinished },
+				{ empty: true, readBigInts: true },
+			);
+			if (recursiveTriggers) database.exec('PRAGMA recursive_triggers = ON');
+			for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
+			database.exec(`
 			INSERT INTO employees VALUES(1,'Ada');
 			CREATE TABLE badges(id INT, employee_id INT REFERENCES employees(id) ON DELETE CASCADE);
 			INSERT INTO badges VALUES(1,1);
 		`);
-		await expect(
-			migrateSqlite(database, {
-				schema: guardProgram,
-				steps: [
-					{
-						kind: 'once',
-						phase: 'before-generated-ddl',
-						id: 'record-event',
-						digest: 'v1',
-						apply: async (tx) => {
-							await tx.insert('events').values({ id: 2 }).execute();
+			await expect(
+				migrateSqlite(database, {
+					schema: guardProgram,
+					steps: [
+						{
+							kind: 'once',
+							phase: 'before-generated-ddl',
+							id: 'record-event',
+							digest: 'v1',
+							apply: async (tx) => {
+								await tx.insert('events').values({ id: 2 }).execute();
+							},
 						},
-					},
-				],
-			}),
-		).resolves.toStrictEqual({
-			kind: 'applied',
-			applied: ['application-step:record-event', 'rebuild_table:employees'],
-			unmanagedTables: ['badges'],
-		});
-		expect(rows(database)).toStrictEqual([{ id: 1n, name: 'Ada' }]);
-		expect(rows(database, 'badges')).toStrictEqual([
-			{ id: 1n, employee_id: 1n },
-		]);
-		expect(rows(database, 'events')).toStrictEqual([{ id: 2n }]);
-		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
-			1n,
-		);
-		expect(
-			database.prepare('PRAGMA recursive_triggers').get()?.recursive_triggers,
-		).toBe(0n);
-		expect(
-			database.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table,
-		).toBe(0n);
-	});
+					],
+				}),
+			).resolves.toStrictEqual({
+				kind: 'applied',
+				applied: ['application-step:record-event', 'rebuild_table:employees'],
+				unmanagedTables: ['badges'],
+			});
+			expect(rows(database)).toStrictEqual([{ id: 1n, name: 'Ada' }]);
+			expect(rows(database, 'badges')).toStrictEqual([
+				{ id: 1n, employee_id: 1n },
+			]);
+			expect(rows(database, 'events')).toStrictEqual([{ id: 2n }]);
+			expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
+				1n,
+			);
+			expect(
+				database.prepare('PRAGMA recursive_triggers').get()?.recursive_triggers,
+			).toBe(recursiveTriggers ? 1n : 0n);
+			expect(
+				database.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table,
+			).toBe(0n);
+		},
+	);
 
 	it.each([null, 9007199254740993n] as const)(
 		'preserves AUTOINCREMENT high water %s exactly',
@@ -2569,7 +2634,18 @@ describe('SQLite table replacement', () => {
 	it.each([
 		['delete', 'DELETE FROM employees WHERE id = 1', false],
 		['aliased update', 'UPDATE employees SET rowid = 2 WHERE id = 1', false],
-		['replacement', "INSERT OR REPLACE INTO employees VALUES (1,'Bea')", false],
+		...borrowedIntegerReadModes.map(
+			(readBigInts) =>
+				[
+					readBigInts
+						? 'replacement on a borrowed BigInt handle'
+						: 'replacement',
+					"INSERT OR REPLACE INTO employees VALUES (1,'Bea')",
+					false,
+					undefined,
+					readBigInts,
+				] as const,
+		),
 		[
 			'same-value update',
 			'UPDATE employees SET rowid = 1 WHERE id = 1',
@@ -2584,8 +2660,13 @@ describe('SQLite table replacement', () => {
 		],
 	] as const)(
 		'guards SQLite FK actions during an application %s',
-		async (_name, update, allowed, tempOwner?: 'main' | 'temp') => {
-			const database = fixture({ onTestFinished }, { empty: true });
+		async (_name, update, allowed, tempOwner?:
+			| 'main'
+			| 'temp', readBigInts = false) => {
+			const database = fixture(
+				{ onTestFinished },
+				{ empty: true, readBigInts },
+			);
 			for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
 			database.exec(`
 			PRAGMA recursive_triggers = ON;
@@ -2644,19 +2725,20 @@ describe('SQLite table replacement', () => {
 				expect(catalogue(database)).toStrictEqual(before);
 				expect(rows(database, 'events')).toStrictEqual([]);
 			}
-			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+			const one = readBigInts ? 1n : 1;
+			expect(rows(database)).toStrictEqual([{ id: one, name: 'Ada' }]);
 			expect(rows(database, 'badges')).toStrictEqual([
-				{ id: 1, employee_id: 1 },
+				{ id: one, employee_id: one },
 			]);
 			expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
-				1,
+				one,
 			);
 			expect(
 				database.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table,
-			).toBe(0);
+			).toBe(readBigInts ? 0n : 0);
 			expect(
 				database.prepare('PRAGMA recursive_triggers').get()?.recursive_triggers,
-			).toBe(1);
+			).toBe(one);
 			expect(
 				database
 					.prepare("SELECT name FROM temp.sqlite_schema WHERE type = 'trigger'")

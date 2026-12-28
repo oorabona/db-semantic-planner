@@ -233,7 +233,8 @@ custom types and single-precision floats, with the column and type in the error.
 
 ## Borrow a connection
 
-Build the package, then run this example from within the workspace.
+Build the package, then run this example from within the workspace. Node 24.4
+or later supports the connection-level `readBigInts` option used here.
 
 ```ts
 import { DatabaseSync } from 'node:sqlite';
@@ -257,8 +258,9 @@ try {
 ```
 
 Use the `main` database with UTF-8 encoding, binary text columns and foreign
-keys enabled. Give the adapter exclusive use of the borrowed handle while its
-operations are in progress. Use the callback's `tx` and await its operations.
+keys enabled. Keep the connection's `returnArrays` option at `false`. Give the
+adapter exclusive use of the borrowed handle while its operations are in
+progress. Use the callback's `tx` and await its operations.
 The adapter reads its own metadata independently of the connection's
 `readBigInts` default. Your statements retain the mode you chose.
 An authorizer installed on that handle must allow the adapter's transaction
