@@ -295,6 +295,7 @@ function compileSqliteSelectWrite(
 				return `Select these target columns explicitly: ${fields.join(', ')}.`;
 			},
 			false,
+			true,
 		);
 	const prepared = prepareBatchSelect(
 		operation,

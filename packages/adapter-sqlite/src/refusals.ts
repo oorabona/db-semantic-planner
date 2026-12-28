@@ -6,10 +6,27 @@ import {
 	issuedValueMark,
 	SUBQUERY_EXPRESSION_BRAND,
 } from '@dbsp/types/internal';
+import { jsonAssembly } from './json-assembly.js';
 import { isSqliteListOperator } from './json-predicates.js';
+
+function registerBoundCast(node: unknown, casts: WeakSet<object>): void {
+	if (
+		!node ||
+		typeof node !== 'object' ||
+		Object.getOwnPropertyDescriptor(node, 'kind')?.value !== 'cast'
+	)
+		return;
+	const argument =
+		Object.getOwnPropertyDescriptor(node, 'expression')?.value ??
+		Object.getOwnPropertyDescriptor(node, 'expr')?.value;
+	const kind =
+		argument && Object.getOwnPropertyDescriptor(argument, 'kind')?.value;
+	if (kind === 'param' || kind === 'parameter') casts.add(node);
+}
 
 export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 	const listCasts = new WeakSet<object>();
+	const jsonCasts = new WeakSet<object>();
 	forEachIntentNode(intent, isQuery, (node) => {
 		const read = (key: string): unknown =>
 			Object.getOwnPropertyDescriptor(node, key)?.value;
@@ -30,19 +47,7 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 					: kind === 'operator' && Array.isArray(operands)
 						? operands[1]
 						: undefined;
-			if (
-				right &&
-				typeof right === 'object' &&
-				Object.getOwnPropertyDescriptor(right, 'kind')?.value === 'cast'
-			) {
-				const argument =
-					Object.getOwnPropertyDescriptor(right, 'expression')?.value ??
-					Object.getOwnPropertyDescriptor(right, 'expr')?.value;
-				const argumentKind =
-					argument && Object.getOwnPropertyDescriptor(argument, 'kind')?.value;
-				if (argumentKind === 'param' || argumentKind === 'parameter')
-					listCasts.add(right);
-			}
+			registerBoundCast(right, listCasts);
 		}
 		if (kind === 'window') {
 			throw new InvalidOperationError(
@@ -52,11 +57,21 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 		}
 		const name = read('name');
 		const typeName = read('typeName');
+		if (
+			(kind === 'customFn' || kind === 'call') &&
+			typeof name === 'string' &&
+			jsonAssembly(name)
+		) {
+			const args = read('args');
+			if (Array.isArray(args))
+				for (const arg of args) registerBoundCast(arg, jsonCasts);
+		}
 		if (isQuery) {
 			if (
 				kind === 'cast' &&
 				typeof typeName === 'string' &&
-				typeName.toLowerCase().replace(/^pg_catalog\./, '') === 'text'
+				typeName.toLowerCase().replace(/^pg_catalog\./, '') === 'text' &&
+				!jsonCasts.has(node)
 			) {
 				throw new InvalidOperationError(
 					'SQLite computed read',

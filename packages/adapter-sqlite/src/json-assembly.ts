@@ -17,6 +17,7 @@ import {
 	classifySqliteColumn,
 	type SqliteColumnType,
 } from './values/column-type.js';
+import { encodeDecimal } from './values/decimal.js';
 import { encodeSqliteOperand } from './values/encode.js';
 
 type Node = Parameters<CompilerDialect['render']>[0];
@@ -104,6 +105,7 @@ export function lowerSqliteJsonAssembly(
 	root: string,
 	parameters: unknown[],
 	orderKeys: (sort: Sort, declaration: ColumnIR) => Node[],
+	extractionType: (node: Node) => 'jsonb' | 'text' | undefined,
 	checkGrouped?: (name: string, qualifier?: string) => void,
 ): { node: Node; result: 'json' | 'jsonb'; aggregate: boolean } | undefined {
 	if (!node || !('FuncCall' in node)) return;
@@ -146,21 +148,37 @@ export function lowerSqliteJsonAssembly(
 		const declared = reference(arg, !assembly.aggregate);
 		if (declared) return declared;
 		if ('FuncCall' in arg) {
-			if (
-				outputName(arg.FuncCall.funcname?.[0]) === sqliteJsonbFunctions.extract
-			)
-				return { node: arg, type: { kind: 'jsonb' } };
+			const extracted = extractionType(arg);
+			if (extracted) {
+				let source = arg.FuncCall.args?.[0];
+				while (source && 'FuncCall' in source && extractionType(source))
+					source = source.FuncCall.args?.[0];
+				if (source) reference(source, !assembly.aggregate);
+				return { node: arg, type: { kind: extracted } };
+			}
 			const nested = lowerSqliteJsonAssembly(
 				arg,
 				lookup,
 				root,
 				parameters,
 				orderKeys,
+				extractionType,
 				assembly.aggregate ? undefined : checkGrouped,
 			);
 			if (nested?.aggregate)
 				refused('Select a JSON aggregate in its own output.');
 			if (nested) return { node: nested.node, type: { kind: nested.result } };
+		}
+		const numericLiteral =
+			'Float' in arg
+				? arg.Float.fval
+				: 'A_Const' in arg
+					? arg.A_Const.fval?.fval
+					: undefined;
+		if (numericLiteral !== undefined) {
+			const decimal = encodeDecimal(numericLiteral, undefined, undefined);
+			if (decimal === undefined) refused('Use a finite decimal value.');
+			return { node: text(decimal), type: { kind: 'decimal' } };
 		}
 		const cast = 'TypeCast' in arg ? arg.TypeCast : undefined;
 		const bound = cast?.arg ?? arg;
@@ -218,6 +236,10 @@ export function lowerSqliteJsonAssembly(
 				]),
 			]);
 		}
+		if (kind === 'jsonb' && assembly.result === 'json')
+			return funcCall('json', [
+				funcCall(sqliteJsonbFunctions.normalize, [item.node]),
+			]);
 		if (
 			kind === 'decimal' ||
 			kind === 'jsonb' ||

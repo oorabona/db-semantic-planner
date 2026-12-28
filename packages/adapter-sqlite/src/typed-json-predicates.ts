@@ -111,7 +111,11 @@ export function typedJsonPredicates(
 			if (!source) return;
 			const operand = document(right, parameters);
 			if (!operand) return;
-			const equal = funcCall(sqliteJsonbFunctions.equal, [source, operand]);
+			const argumentsByCache =
+				'ParamRef' in source && !('ParamRef' in operand)
+					? [operand, source]
+					: [source, operand];
+			const equal = funcCall(sqliteJsonbFunctions.equal, argumentsByCache);
 			return operator === '=' ? equal : notExpr(equal);
 		},
 		compileJsonFunction(name, args, parameters) {

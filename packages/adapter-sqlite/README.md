@@ -550,6 +550,9 @@ Use `.as('total', { js: 'number' })` to request a number for a named bigint or
 decimal output. The adapter refuses values that conversion would change.
 
 Use ordinary values or `param()` to compare declared decimals in a read.
+The same decimal `WHERE` predicates work in ordinary UPDATE and DELETE and
+in supported source reads inside a write. Assignment uses the target scale
+independently from the comparison bound.
 Pass strings for values beyond JavaScript number precision. Equality,
 inequality, ordering and inclusive `BETWEEN` compare the numeric values.
 Fixed-scale equality can use a declared index. Decimal range predicates and
@@ -622,7 +625,8 @@ Use `fn('json_build_array', ...)`, `fn('json_build_object', ...)` and their
 stays a JSON string. Cast a bound document to `json` or `jsonb` to insert it
 as a nested value. Use `json_agg`, `jsonb_agg`, `json_object_agg` and
 `jsonb_object_agg` for row assembly. These aggregates support `filter()` and
-`aggOrderBy()` on declared columns. They return SQL NULL on zero input rows
+`aggOrderBy()` on declared columns. Use ordinary reads to order a JSON
+aggregate by a decimal. They return SQL NULL on zero input rows
 and refuse an included NULL object key. Plain JSON can retain repeated members.
 A JSONB object retains the final input for each key. Use a total aggregate
 order when the duplicate winner matters. Aggregate `DISTINCT` and aggregates
