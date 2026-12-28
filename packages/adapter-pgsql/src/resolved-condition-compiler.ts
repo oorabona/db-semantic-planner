@@ -814,13 +814,20 @@ function comparison(
 		}
 		return compileLike(left, rhs(right, ctx, state), operator === 'ilike');
 	}
-	const encodeAggregateThreshold = (call: Node, threshold: ResolvedRhs | undefined) =>
+	const encodeAggregateThreshold = (
+		call: Node,
+		threshold: ResolvedRhs | undefined,
+	) =>
 		(threshold?.kind === 'parameter' || threshold?.kind === 'literal') &&
 		'FuncCall' in call
-			? ctx.compilerDialect?.encodeAggregateComparison?.(call, threshold.value, {
-					literal: threshold.kind === 'literal',
-					operator,
-				})
+			? ctx.compilerDialect?.encodeAggregateComparison?.(
+					call,
+					threshold.value,
+					{
+						literal: threshold.kind === 'literal',
+						operator,
+					},
+				)
 			: undefined;
 	const encoded = encodeAggregateThreshold(left, right);
 	const rightNode =
@@ -832,8 +839,7 @@ function comparison(
 		// A resolved parameter on the left already owns its binding slot.
 		if ('ParamRef' in left && left.ParamRef.number !== undefined)
 			state.parameters[left.ParamRef.number - 1] = encodedLeft;
-		else
-			left = parameter({ value: encodedLeft, bound: true }, ctx, state);
+		else left = parameter({ value: encodedLeft, bound: true }, ctx, state);
 	}
 	const result = compileComparison(
 		op(operator),

@@ -58,6 +58,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 					team: 'text',
 					label: 'text',
 					units: 'integer',
+					quota: 'bigint',
 					rate: { type: 'number', dbType: 'double precision' },
 					pay: 'decimal',
 					details: 'jsonb',
@@ -116,6 +117,10 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				read.columns([count(distinct('tags')).as('n')]),
 				'Use a column with a supported SQLite equality in place of "tags".',
 			],
+			[
+				read.columns([count(distinct('details')).as('n')]),
+				'Use a column with a supported SQLite equality in place of "details".',
+			],
 			...(['tags', 'pay'] as const).map(
 				(field) =>
 					[
@@ -123,10 +128,24 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 						`Use a column with a supported SQLite equality in place of "${field}".`,
 					] as const,
 			),
+			...[
+				fn('count', literal(1)).as('n'),
+				fn('count').as('n'),
+				fn('count', 'units', 'id').as('n'),
+				fn('sum', star()).as('n'),
+			].map(
+				(fold) =>
+					[
+						read.columns([fold]),
+						'Use one declared column, or COUNT(*) for a row count.',
+					] as const,
+			),
 			[
-				read.columns([fn('count', literal(1)).as('n')]),
-				'Use one declared column, or COUNT(*) for a row count.',
+				read.columns([fn('avg', 'units').as('n')]),
+				'Computed projection in a SQLite read is not supported yet',
 			],
+			[grouped.having(count().gt(literal(1.5))), /integer/i],
+			[grouped.having(literal(1.5).lt(count())), /integer/i],
 			[
 				read.columns([fn('count', star()).as('n')]).having(gt('n', 1)),
 				/["']n["']/,
@@ -177,6 +196,20 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				'Comparison or ordering of decimal column "mean"',
 			],
 			[
+				grouped.having(literal(10).lt(avg('units'))),
+				'Comparison or ordering of decimal column "avg"',
+			],
+			[
+				read.columns([sum('quota').as('total')]).having(gt('total', 2)),
+				'Comparison or ordering of decimal column "sum"',
+			],
+			[
+				read.columns([sum('quota').as('total')]).orderBy('total'),
+				'Comparison or ordering of decimal column "total"',
+			],
+			[grouped.having(eq('department.label', 'Ops')), /relation filter/i],
+			[grouped.having(existsSubquery(subquery('departments'))), /subquery/i],
+			[
 				read
 					.where(eq('id', 0))
 					.columns([min('label').as('low', { js: 'number' })]),
@@ -192,6 +225,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				read.count().forUpdate(),
 				'Use forUpdate() without grouping or aggregates.',
 			],
+			[grouped.forUpdate(), 'FOR UPDATE/SHARE is incompatible with GROUP BY'],
 		] as const;
 		for (const [query, message] of cases) {
 			expect(() => query.dump()).toThrow(message);
@@ -208,13 +242,13 @@ test('preserves narrow extrema and uses the type of an explicit integer literal'
 	const database = openSqliteDatabase();
 	try {
 		database.exec(
-			'CREATE TABLE employees (id INTEGER, units INTEGER); INSERT INTO employees VALUES (1,-32768), (2,1), (3,32767)',
+			'CREATE TABLE employees (id INTEGER, units INTEGER); INSERT INTO employees VALUES (1,-32768), (2,1), (3,32767), (4,NULL), (5,1)',
 		);
 		const orm = createOrm({
 			schema: schema({
 				employees: {
 					id: 'integer',
-					units: { type: 'integer', dbType: 'smallint' },
+					units: { type: 'integer', dbType: 'smallint', nullable: true },
 				},
 			}),
 			adapter: createSqliteAdapter(database),
@@ -249,6 +283,20 @@ test('preserves narrow extrema and uses the type of an explicit integer literal'
 		expect(exactOne.dump().params).toStrictEqual([2n]);
 		expect(await exactOne.all()).toStrictEqual([
 			{ mean: '1.00000000000000000000' },
+		]);
+		const wideSum = read
+			.columns([
+				sum('units').as('total'),
+				fn('sum', distinct('units')).as('uniqueTotal'),
+				avg('units').as('mean'),
+			])
+			.where(gt('id', 1));
+		expect(wideSum.dump().sql).toBe(
+			'SELECT "sum"("employees"."units") AS "total", "sum"(DISTINCT "units") AS "uniqueTotal", "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees" WHERE "employees"."id" > $1',
+		);
+		expect(wideSum.dump().params).toStrictEqual([1n]);
+		expect(await wideSum.all()).toStrictEqual([
+			{ total: 32769n, uniqueTotal: 32768n, mean: '10923.0000000000000000' },
 		]);
 	} finally {
 		database.close();
