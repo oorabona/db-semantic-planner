@@ -73,6 +73,7 @@ interface SqlPrinter {
 	readonly offsetWithoutLimit?: string;
 	readonly membershipSubquery?: true;
 	readonly numericBooleans?: true;
+	readonly flatUnionAll?: true;
 }
 
 const postgresPrinter: SqlPrinter = {
@@ -89,6 +90,7 @@ const sqlitePrinter: SqlPrinter = {
 	offsetWithoutLimit: 'LIMIT -1',
 	membershipSubquery: true,
 	numericBooleans: true,
+	flatUnionAll: true,
 };
 
 export function deparse(node: Node): string {
@@ -1093,7 +1095,12 @@ function deparseCTECycleClause(
 function setOperandNeedsParentheses(node: SelectStmt): boolean {
 	const op = (node as { op?: string }).op;
 	return (
-		(op !== undefined && op !== 'SETOP_NONE') ||
+		(op !== undefined && op !== 'SETOP_NONE') || setOperandHasLocalClauses(node)
+	);
+}
+
+function setOperandHasLocalClauses(node: SelectStmt): boolean {
+	return (
 		(node.sortClause?.length ?? 0) > 0 ||
 		Boolean(node.limitCount) ||
 		Boolean(node.limitOffset) ||
@@ -1102,8 +1109,21 @@ function setOperandNeedsParentheses(node: SelectStmt): boolean {
 	);
 }
 
-function deparseSetOperand(node: SelectStmt, printer: SqlPrinter): string {
+function isPlainUnionAll(node: SelectStmt): boolean {
+	return (
+		node.op === 'SETOP_UNION' &&
+		node.all === true &&
+		!setOperandHasLocalClauses(node)
+	);
+}
+
+function deparseSetOperand(
+	node: SelectStmt,
+	printer: SqlPrinter,
+	flattenUnionAll: boolean,
+): string {
 	const sql = deparseSelectStmt(node, printer);
+	if (flattenUnionAll && isPlainUnionAll(node)) return sql;
 	return setOperandNeedsParentheses(node) ? `(${sql})` : sql;
 }
 
@@ -1116,8 +1136,10 @@ function deparseSelectStmt(node: SelectStmt, printer: SqlPrinter): string {
 		const larg = rec.larg as SelectStmt | undefined;
 		const rarg = rec.rarg as SelectStmt | undefined;
 		const all = rec.all as boolean | undefined;
-		const left = larg ? deparseSetOperand(larg, printer) : '';
-		const right = rarg ? deparseSetOperand(rarg, printer) : '';
+		const flattenUnionAll =
+			printer.flatUnionAll === true && isPlainUnionAll(node);
+		const left = larg ? deparseSetOperand(larg, printer, flattenUnionAll) : '';
+		const right = rarg ? deparseSetOperand(rarg, printer, flattenUnionAll) : '';
 		let setOp: string;
 		switch (op) {
 			case 'SETOP_UNION':

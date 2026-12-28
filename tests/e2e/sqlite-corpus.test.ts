@@ -10,6 +10,7 @@ import {
 	caseWhen,
 	cast,
 	count,
+	createHookManager,
 	createOrm,
 	distinct,
 	eq,
@@ -534,6 +535,157 @@ it('matches aggregate scalars and named reads on PostgreSQL and SQLite', async (
 		'Reference to "missing" outside the named outputs of "totals"',
 	);
 	expect(prepare).not.toHaveBeenCalled();
+});
+
+it('preserves positional names, duplicates and issuer filters in UNION ALL', async () => {
+	const definition = schema(
+		{
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				departmentId: ref('departments', { as: 'department' }),
+				active: 'boolean',
+				detail: 'jsonb',
+				note: { type: 'text', nullable: true },
+				given: 'text',
+			},
+			departments: {
+				id: { type: 'integer', primaryKey: true },
+				team: 'text',
+				label: { type: 'text', nullable: true },
+			},
+		},
+		undefined,
+		{ defaultFilters: { employees: eq('active', true) } },
+	);
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const seed = `INSERT INTO departments VALUES (1,'A',NULL),(2,'B','blue');
+		INSERT INTO employees VALUES (1,1,TRUE,'{}',NULL,'Ada'),(2,1,TRUE,'{}',NULL,'Ada'),
+			(3,2,TRUE,'{}','blue','Bob'),(4,1,FALSE,'{"$1":null,"$3":"wrong"}',NULL,'Dan'),
+			(5,2,FALSE,'{"$1":"membership missed"}',NULL,'Eve');`;
+	await client.query(`CREATE TEMP TABLE departments(id INTEGER, team TEXT, label TEXT);
+		CREATE TEMP TABLE employees(id INTEGER, "departmentId" INTEGER, active BOOLEAN, detail JSONB, note TEXT, given TEXT); ${seed}`);
+	database.exec(`CREATE TABLE departments(id INTEGER, team TEXT, label TEXT);
+		CREATE TABLE employees(id INTEGER, "departmentId" INTEGER, active INTEGER, detail jsonb_text, note TEXT, given TEXT); ${seed}`);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const hookReceipt = vi.fn();
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+		hooks: createHookManager().beforeQuery(({ intent, statement, fixed }) => {
+			hookReceipt(intent.from, statement?.kind, fixed);
+		}),
+	});
+	const combined = (orm: typeof sqlite) => {
+		const read = orm.select('employees');
+		const left = read
+			.join('department', { type: 'left' })
+			.columns([exprRef('department.label').as('label')])
+			.where(lt('employees.id', 4))
+			.distinct();
+		const middle = orm
+			.withoutDefaultFilters()
+			.select('employees')
+			.columns([op('->>', exprRef('detail'), literal('$1')).as('rightLabel')])
+			.where(
+				inSubquery(
+					'departmentId',
+					subquery('departments').select('id').where(eq('team', 'A')),
+				),
+			)
+			.where(eq('active', false));
+		const right = read
+			.columns([exprRef('note').as('lastLabel')])
+			.where(eq('id', 3));
+		return left.unionAll(middle).unionAll(right);
+	};
+	const pg = combined(postgres);
+	const lite = combined(sqlite);
+	expect([pg.dump().sql, pg.dump().params]).toStrictEqual([
+		`(SELECT DISTINCT department.label AS label FROM pg_temp.employees LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id WHERE employees.active = $1 AND employees.id < $2 UNION ALL SELECT detail ->> '$1' AS "rightLabel" FROM pg_temp.employees WHERE employees."departmentId" = ANY (SELECT departments_subq_0.id FROM pg_temp.departments AS departments_subq_0 WHERE departments_subq_0.team = $3) AND employees.active = $4) UNION ALL SELECT note AS "lastLabel" FROM pg_temp.employees WHERE employees.active = $5 AND employees.id = $6`,
+		[true, 4, 'A', false, true, 3],
+	]);
+	expect([lite.dump().sql, lite.dump().params]).toStrictEqual([
+		`SELECT DISTINCT "department"."label" AS "label" FROM "main"."employees" LEFT JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" WHERE "employees"."active" = $1 AND "employees"."id" < $2 UNION ALL SELECT "dbsp_jsonb_text"("detail", '$1') AS "rightLabel" FROM "main"."employees" WHERE "employees"."departmentId" IN (SELECT "departments_subq_0"."id" FROM "main"."departments" AS "departments_subq_0" WHERE "departments_subq_0"."team" = $3) AND "employees"."active" = $4 UNION ALL SELECT "note" AS "lastLabel" FROM "main"."employees" WHERE "employees"."active" = $5 AND "employees"."id" = $6`,
+		[1n, 4n, 'A', 0n, 1n, 3n],
+	]);
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const query of [pg, lite]) {
+		const rows = await query.all();
+		expect(
+			rows.sort((left, right) =>
+				String(left.label).localeCompare(String(right.label)),
+			),
+		).toStrictEqual([
+			{ label: 'blue' },
+			{ label: 'blue' },
+			{ label: null },
+			{ label: null },
+		]);
+	}
+	expect(
+		prepare.mock.calls.filter(([sql]) => !sql.startsWith('PRAGMA ')),
+	).toStrictEqual([[lite.dump().sql]]);
+	prepare.mockRestore();
+	expect(hookReceipt).toHaveBeenCalledExactlyOnceWith(
+		'employees',
+		'setOperation',
+		true,
+	);
+	const reordered = (orm: typeof sqlite) => {
+		const read = orm.select('employees');
+		return read
+			.columns(['given', 'note'])
+			.where(eq('id', 3))
+			.unionAll(
+				read.columns(['note', 'given']).where(eq('given', 'Ada')).distinct(),
+			);
+	};
+	for (const [orm, sql, params] of [
+		[
+			postgres,
+			'SELECT employees.given, employees.note FROM pg_temp.employees WHERE employees.active = $1 AND employees.id = $2 UNION ALL SELECT DISTINCT employees.note, employees.given FROM pg_temp.employees WHERE employees.active = $3 AND employees.given = $4',
+			[true, 3, true, 'Ada'],
+		],
+		[
+			sqlite,
+			'SELECT "employees"."given", "employees"."note" FROM "main"."employees" WHERE "employees"."active" = $1 AND "employees"."id" = $2 UNION ALL SELECT DISTINCT "employees"."note", "employees"."given" FROM "main"."employees" WHERE "employees"."active" = $3 AND "employees"."given" = $4',
+			[1n, 3n, 1n, 'Ada'],
+		],
+	] as const) {
+		const query = reordered(orm);
+		expect([query.dump().sql, query.dump().params]).toStrictEqual([
+			sql,
+			params,
+		]);
+		const rows = await query.all();
+		expect(
+			rows.sort((left, right) =>
+				String(left.given).localeCompare(String(right.given)),
+			),
+		).toStrictEqual([
+			{ given: 'Bob', note: 'blue' },
+			{ given: null, note: 'Ada' },
+		]);
+	}
+	await sqlite.transaction(async (tx) => {
+		const arm = tx.select('employees').columns(['id']).where(eq('id', 1));
+		const query = arm.unionAll(arm);
+		expect([query.dump().sql, query.dump().params]).toStrictEqual([
+			'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."active" = $1 AND "employees"."id" = $2 UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."active" = $3 AND "employees"."id" = $4',
+			[1n, 1n, 1n, 1n],
+		]);
+		expect(await query.all()).toStrictEqual([{ id: 1 }, { id: 1 }]);
+		expect(await query.first()).toStrictEqual({ id: 1 });
+	});
 });
 
 const frontier = schema({
