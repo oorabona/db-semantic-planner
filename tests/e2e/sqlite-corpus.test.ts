@@ -93,6 +93,7 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 			assignments: {
 				id,
 				profileId: ref('profiles', { as: 'profile' }),
+				backupProfileId: ref('profiles', { as: 'backupProfile' }),
 			},
 			memos: {
 				employeeId: ref('employees', {
@@ -111,6 +112,7 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 				bytes: { type: 'string', dbType: 'bytea', nullable: true },
 				due: 'date',
 				visible: 'boolean',
+				document: { type: 'jsonb', nullable: true },
 			},
 		},
 		{ memos: { primaryKey: false } },
@@ -128,21 +130,22 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 	await client.query(`CREATE TEMP TABLE departments(id integer PRIMARY KEY);
 		CREATE TEMP TABLE employees(id integer PRIMARY KEY, "departmentId" integer REFERENCES departments);
 		CREATE TEMP TABLE profiles(id integer PRIMARY KEY, "employeeId" integer UNIQUE REFERENCES employees, note text, visible boolean);
-		CREATE TEMP TABLE assignments(id integer PRIMARY KEY, "profileId" integer NOT NULL REFERENCES profiles);
+		CREATE TEMP TABLE assignments(id integer PRIMARY KEY, "profileId" integer NOT NULL REFERENCES profiles,
+			"backupProfileId" integer NOT NULL REFERENCES profiles);
 		CREATE TEMP TABLE memos("employeeId" integer UNIQUE REFERENCES employees, document jsonb);
 		CREATE TEMP TABLE tasks(id bigint PRIMARY KEY, "employeeId" integer REFERENCES employees,
-			score integer, amount numeric(24,8), counter bigint, bytes bytea, due date, visible boolean)`);
+			score integer, amount numeric(24,8), counter bigint, bytes bytea, due date, visible boolean, document jsonb)`);
 	for (const statement of generateDDL(definition.model))
 		database.exec(statement);
 	const fixture = `INSERT INTO departments VALUES (10), (20), (30);
 		INSERT INTO employees VALUES (1, 10), (2, 10), (3, 20), (4, NULL);
 		INSERT INTO profiles VALUES (9, 1, NULL, true), (11, 3, 'hidden', false);
-		INSERT INTO assignments VALUES (1, 9), (2, 11);
+		INSERT INTO assignments VALUES (1, 9, 11), (2, 11, 9);
 		INSERT INTO memos VALUES (1, NULL)`;
 	await client.query(fixture);
 	database.exec(fixture);
 	const insert = database.prepare(
-		'INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+		'INSERT INTO tasks (id, "employeeId", score, amount, counter, bytes, due, visible) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
 	);
 	for (const [task, employee, score, amount, counter, bytes, due, visible] of [
 		[9007199254740991n, 1, null, '9.00000000', 8, null, '2026-01-02', true],
@@ -179,7 +182,7 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 		[20n, 3, 7, '0.00000001', 12, null, '2026-01-05', true],
 	] as const) {
 		await client.query(
-			'INSERT INTO tasks VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+			'INSERT INTO tasks (id, "employeeId", score, amount, counter, bytes, due, visible) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
 			[task, employee, score, amount, counter, bytes, due, visible],
 		);
 		insert.run(
@@ -296,9 +299,14 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 			{ id: 3, profile_json: [] },
 			{ id: 4, profile_json: [] },
 		]);
-		expect(
-			await query.include('department', { select: fields('id') }).all(),
-		).toStrictEqual([
+		const belongsTo = query.include('department', { select: fields('id') });
+		expect(belongsTo.dump().sql).toBe(
+			borrowedSql
+				? `SELECT "employees"."id", COALESCE((SELECT "json_group_array"("json_object"('id', CASE "typeof"("__t__"."id") WHEN 'null' THEN "__t__"."id" WHEN 'integer' THEN "__t__"."id" ELSE "json_array"() END) ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."departments" AS "__t__" WHERE "__t__"."id" = "employees"."departmentId"), '[]') AS "department_json" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`
+				: `SELECT employees.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.departments AS __t__ WHERE __t__.id = employees."departmentId"), '[]'::json) AS department_json FROM pg_temp.employees ORDER BY employees.id ASC`,
+		);
+		expect(belongsTo.dump().params).toStrictEqual([]);
+		expect(await belongsTo.all()).toStrictEqual([
 			{ id: 1, department: { id: 10 } },
 			{ id: 2, department: { id: 10 } },
 			{ id: 3, department: { id: 20 } },
@@ -317,6 +325,14 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 		expect(left.dump().sql).toBe(leftSql + rootOrder);
 		expect(left.dump().params).toStrictEqual(borrowedSql ? [1n] : [true]);
 		expect(await left.all()).toStrictEqual(joined);
+		const defaultJoin = query
+			.withPlanOptions({ defaultIncludeStrategy: 'join' })
+			.include('profile', { select: fields('note') });
+		expect(defaultJoin.dump().sql).toBe(leftSql + rootOrder);
+		expect(defaultJoin.dump().params).toStrictEqual(
+			borrowedSql ? [1n] : [true],
+		);
+		expect(await defaultJoin.all()).toStrictEqual(joined);
 		expect(
 			await query
 				.include('memo', { join: 'left', select: fields('document') })
@@ -355,14 +371,10 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 		]);
 		const lateral = query
 			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
-			.include('profile');
-		expect(
-			lateral
-				.dump()
-				.plan?.decisions.find(
-					(decision) => decision.type === 'include-strategy',
-				)?.choice,
-		).toBe(borrowedSql ? 'join' : 'lateral');
+			.include('profile', {
+				orderBy: [{ field: 'id', direction: 'asc' }],
+				limit: 1,
+			});
 		expect(await lateral.all()).toStrictEqual([
 			{ id: 1, profile: { id: 9, employeeId: 1, note: null, visible: true } },
 			{ id: 2, profile: null },
@@ -379,6 +391,62 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 			{ id: 1, profile: { id: 9, employeeId: 1, note: null, visible: true } },
 			{ id: 2, profile: null },
 		]);
+		const transport = [];
+		for await (const row of required.stream({ chunkSize: 1 }))
+			transport.push(row);
+		expect(transport).toStrictEqual([
+			{
+				id: 1,
+				'profile.id': 9,
+				'profile.employeeId': 1,
+				'profile.note': null,
+				'profile.visible': true,
+				__dbsp_presence_profile: 9,
+			},
+			{
+				id: 2,
+				'profile.id': null,
+				'profile.employeeId': null,
+				'profile.note': null,
+				'profile.visible': null,
+				__dbsp_presence_profile: null,
+			},
+		]);
+		const siblings = required.include('backupProfile');
+		expect(await siblings.all()).toStrictEqual([
+			{
+				id: 1,
+				profile: { id: 9, employeeId: 1, note: null, visible: true },
+				backupProfile: null,
+			},
+			{
+				id: 2,
+				profile: null,
+				backupProfile: { id: 9, employeeId: 1, note: null, visible: true },
+			},
+		]);
+		const unfiltered = orm.withoutDefaultFilters();
+		const manual = unfiltered
+			.select('assignments')
+			.columns(['id'])
+			.join('profiles', {
+				as: 'profiles',
+				on: eq('assignments.backupProfileId', exprRef('profiles.id')),
+			});
+		const qualified = manual.include('profile', {
+			join: 'left',
+			select: fields('id'),
+			where: eq('profiles.id', 11),
+		});
+		const typed = manual.include('profile', {
+			join: 'left',
+			select: fields('id'),
+			where: eq(unfiltered.tables.assignments.profile.id, 11),
+		});
+		expect(await qualified.all()).toStrictEqual([
+			{ id: 1, profile: { id: 9 } },
+		]);
+		expect(await typed.all()).toStrictEqual([{ id: 2, profile: { id: 11 } }]);
 		const repeated = orm
 			.select('assignments')
 			.columns(['id'])
@@ -416,29 +484,52 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 		const zero = query
 			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
 			.include('profile', { limit: 0 });
+		for (const read of [lateral, required, zero]) {
+			const strategy = read
+				.dump()
+				.plan?.decisions.find(({ type }) => type === 'include-strategy');
+			expect(strategy?.choice).toBe(borrowedSql ? 'join' : 'lateral');
+			expect(strategy?.alternatives).not.toContain(strategy?.choice);
+		}
 		expect(await zero.all()).toStrictEqual([
 			{ id: 1, profile: null },
 			{ id: 2, profile: null },
 			{ id: 3, profile: null },
 			{ id: 4, profile: null },
 		]);
-		const departments = orm
-			.select('departments')
-			.orderBy('id')
-			.include('employees', {
-				select: fields('id'),
-				include: [
-					{
-						relation: 'tasks',
-						select: fields('id', 'amount', 'counter', 'bytes', 'due'),
-						orderBy: [
-							{ field: 'score', direction: 'desc', nulls: 'last' },
-							{ field: 'id', direction: 'desc' },
-						],
-						limit: 2,
-					},
-				],
-			});
+		if (borrowedSql) {
+			const childPages = database
+				.prepare(
+					"SELECT rootpage FROM main.sqlite_schema WHERE tbl_name = 'profiles'",
+				)
+				.all()
+				.map(({ rootpage }) => rootpage);
+			expect(childPages.length).toBeGreaterThan(0);
+			const childReads = database
+				.prepare(`EXPLAIN ${zero.dump().sql}`)
+				.all()
+				.filter(
+					({ opcode, p2, p3 }) =>
+						opcode === 'OpenRead' && p3 === 0 && childPages.includes(p2),
+				);
+			expect(childReads).toStrictEqual([]);
+		}
+		const departmentRoot = orm.select('departments').orderBy('id');
+		const employeesInclude = {
+			select: fields('id'),
+			include: [
+				{
+					relation: 'tasks',
+					select: fields('id', 'amount', 'counter', 'bytes', 'due'),
+					orderBy: [
+						{ field: 'score', direction: 'desc', nulls: 'last' },
+						{ field: 'id', direction: 'desc' },
+					],
+					limit: 2,
+				},
+			],
+		} as const;
+		const departments = departmentRoot.include('employees', employeesInclude);
 		expect(await departments.all()).toStrictEqual(nested);
 		expect(departments.dump().sql).toBe(
 			borrowedSql
@@ -448,10 +539,42 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 		expect(departments.dump().params).toStrictEqual(
 			borrowedSql ? [1n] : [true],
 		);
-		expect(await departments.first()).toStrictEqual(nested[0]);
-		expect(await departments.limit(2).offset(1).all()).toStrictEqual([
+		expect(
+			await departmentRoot
+				.include('employees', { ...employeesInclude, limit: 1 })
+				.all(),
+		).toStrictEqual([
+			{ id: 10, employees: [nested[0]!.employees[0]] },
 			nested[1],
 			nested[2],
+		]);
+		if (borrowedSql) {
+			await expect(
+				departmentRoot
+					.include('employees', {
+						include: [
+							{
+								relation: 'tasks',
+								orderBy: [{ field: 'document', direction: 'asc' }],
+								limit: 1,
+							},
+						],
+					})
+					.all(),
+			).rejects.toThrow('Invalid SQLite JSONB read');
+		}
+		const groupedForeignKey = orm
+			.select('profiles')
+			.columns(['employeeId', count().as('total')])
+			.groupBy(['employeeId'])
+			.orderBy('employeeId')
+			.include('employee', { select: fields('id') });
+		expect(await groupedForeignKey.all()).toStrictEqual([
+			{ employeeId: 1, total: 1n, employee: { id: 1 } },
+		]);
+		expect(await departments.first()).toStrictEqual(nested[0]);
+		expect(await departments.limit(1).offset(1).all()).toStrictEqual([
+			nested[1],
 		]);
 		expect(
 			await departments.paginate({ page: 2, perPage: 1, withCount: false }),
@@ -528,7 +651,7 @@ it('matches include predicates and reserves presence markers without changing se
 	const fixture = `INSERT INTO employees VALUES (1, 'a'), (2, 'a'), (3, 'a');
 		INSERT INTO profiles VALUES (1, 1, 'Ada', '10.00', true, 4, '{"state":"visible"}'),
 			(2, 2, 'ada', '2.00', false, 3, '{"state":"hidden"}'),
-			(3, 3, 'Éclair', '1.00', false, 1, '{"state":"hidden"}');
+			(31, 3, 'Éclair', '1.00', false, 1, '{"state":"hidden"}');
 		INSERT INTO memos VALUES (1, NULL);
 		INSERT INTO wide VALUES (9007199254740993, 1, 'example');`;
 	await client.query(fixture);
@@ -551,6 +674,10 @@ it('matches include predicates and reserves presence markers without changing se
 			[eq('visible', true), [{ id: 1, profile: { name: 'Ada' } }]],
 			[like('name', 'écl%', true), [{ id: 3, profile: { name: 'Éclair' } }]],
 			[
+				eq(op('->>', exprRef('data'), literal('state')), 'visible'),
+				[{ id: 1, profile: { name: 'Ada' } }],
+			],
+			[
 				fn('mod', exprRef('score'), 2).eq(0),
 				[{ id: 1, profile: { name: 'Ada' } }],
 			],
@@ -562,6 +689,15 @@ it('matches include predicates and reserves presence markers without changing se
 			});
 			expect(await query.all()).toStrictEqual(expected);
 		}
+		const comparedToRoot = root.include('profile', {
+			join: 'inner',
+			select: { type: 'fields', fields: ['name'] },
+			where: eq('id', outerRef('id')),
+		});
+		expect(await comparedToRoot.all()).toStrictEqual([
+			{ id: 1, profile: { name: 'Ada' } },
+			{ id: 2, profile: { name: 'ada' } },
+		]);
 		const memo = root.include('memo', {
 			join: 'left',
 			select: { type: 'fields', fields: ['__DBSP_PRESENCE_MEMO'] },
@@ -632,6 +768,17 @@ it('matches include predicates and reserves presence markers without changing se
 			{ id: 2, total: 1n, profile: { name: 'ada' } },
 			{ id: 3, total: 1n, profile: { name: 'Éclair' } },
 		]);
+		if (engine === 'SQLite') {
+			await expect(
+				orm
+					.select('employees')
+					.columns(['id'])
+					.groupBy(['id'])
+					.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+					.include('profile')
+					.all(),
+			).rejects.toThrow('LATERAL include "profile" in a grouped read');
+		}
 	}
 });
 

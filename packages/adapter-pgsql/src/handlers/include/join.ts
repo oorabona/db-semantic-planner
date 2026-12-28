@@ -24,6 +24,9 @@ import type {
 	SelectStmt,
 } from '@pgsql/types';
 import {
+	booleanConstNode,
+	nullConstNode,
+	selectStmt,
 	sqlColumnRef,
 	sqlColumnRefStar,
 	sqlRangeVar,
@@ -177,13 +180,37 @@ export const joinIncludeHandler: IncludeHandler = {
 			decision.joinType ?? 'left',
 		);
 
-		const defaultFilter = compileIncludeDefaultFilter(
-			decision.resolvedInclude,
-			scopedCtx,
-			state,
-		);
-		if (defaultFilter)
-			join.JoinExpr.quals = andExpr(join.JoinExpr.quals!, defaultFilter);
+		const include = decision.resolvedInclude;
+		if (include?.executionStrategy === 'join' && include.limit === 0) {
+			const table = ctx.model?.getTable(targetTable);
+			if (!table) throw new Error('Empty JOIN include requires a model table');
+			join.JoinExpr.rarg = {
+				RangeSubselect: {
+					subquery: selectStmt({
+						targetList: table.columns.map((column) =>
+							sqlResTarget(
+								nullConstNode(),
+								resolveDeclaredIdentifier(
+									ctx.declaredNames,
+									ctx.dbCasing ?? 'preserve',
+									{ kind: 'column', table: targetTable, column: column.name },
+								),
+							),
+						),
+						where: booleanConstNode(false),
+					}),
+					alias: { aliasname: targetAlias },
+				},
+			};
+		} else {
+			const defaultFilter = compileIncludeDefaultFilter(
+				include,
+				scopedCtx,
+				state,
+			);
+			if (defaultFilter)
+				join.JoinExpr.quals = andExpr(join.JoinExpr.quals!, defaultFilter);
+		}
 
 		// Build column targets with output aliases for hydration.
 		// Prefer user-supplied alias from columnAliases; fall back to

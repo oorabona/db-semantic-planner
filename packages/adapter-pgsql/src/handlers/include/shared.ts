@@ -5,6 +5,7 @@
  */
 
 import {
+	type ResolvedCondition,
 	type ResolvedIncludeNode,
 	resolveJsonAggOrderKey,
 	toColumnList,
@@ -13,12 +14,11 @@ import { isUniqueOrder } from '@dbsp/types/internal';
 import { compileResolvedCondition } from '../../resolved-condition-compiler.js';
 import type { CompilerContext, CompilerState, Decision } from '../types.js';
 
-export function compileIncludeDefaultFilter(
-	include: ResolvedIncludeNode | undefined,
+export function compileIncludeCondition(
+	condition: ResolvedCondition,
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
-	if (!include?.defaultFilter) return;
 	const dialect = ctx.compilerDialect;
 	const operator = dialect?.includeJson?.compileFilterOperator;
 	const scoped =
@@ -28,13 +28,18 @@ export function compileIncludeDefaultFilter(
 					compilerDialect: { ...dialect, compileJsonOperator: operator },
 				}
 			: ctx;
-	const condition = compileResolvedCondition(
-		include.defaultFilter,
-		scoped,
-		state,
-	);
+	return compileResolvedCondition(condition, scoped, state);
+}
+
+export function compileIncludeDefaultFilter(
+	include: ResolvedIncludeNode | undefined,
+	ctx: CompilerContext,
+	state: CompilerState,
+) {
+	if (!include?.defaultFilter) return;
+	const condition = compileIncludeCondition(include.defaultFilter, ctx, state);
 	return (
-		dialect?.lowerPredicateBody?.(
+		ctx.compilerDialect?.lowerPredicateBody?.(
 			include.targetRange,
 			condition,
 			state.parameters,

@@ -553,7 +553,8 @@ An explicit to-one `join: 'left'` or `join: 'inner'` controls root visibility.
 An authored `where` on that JOIN filters the root result. A target default
 filter stays in the JOIN condition. A to-one `lateral` hint with equivalent
 output uses a LEFT JOIN and preserves the root even when the target is hidden.
-`.dump().plan` reports the executed strategy.
+With a zero limit SQLite joins an empty row source and returns a null relation
+for each root. `.dump().plan` reports the executed strategy.
 
 Streaming yields typed transport rows. JSON includes use an array under the
 `*_json` key for a to-one as well as a collection. JOINs yield dotted field

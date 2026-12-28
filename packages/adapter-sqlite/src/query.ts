@@ -906,6 +906,7 @@ function checkComputedWhen(
 function lowerSqliteIncludes(
 	plan: PlanReport,
 	execution: SelectExecution,
+	grouped: boolean,
 ): Pick<PlanReport, 'execution' | 'decisions'> | undefined {
 	const lowered = new Set<string>();
 	const visit = (
@@ -918,23 +919,18 @@ function lowerSqliteIncludes(
 				...include,
 				children: include.children.map((child) => visit(child)),
 			};
-		if (include.cardinality !== 'one' || include.outputMode !== 'nested')
+		if (include.executionStrategy !== 'join')
 			deferredRead(
 				`LATERAL include "${include.relationPath}"`,
 				'Use a to-one include or a strategy with equivalent output.',
 			);
+		if (grouped)
+			deferredRead(
+				`LATERAL include "${include.relationPath}" in a grouped read`,
+				'Use a JSON include with grouped correlation columns.',
+			);
 		lowered.add(include.intentPath);
 		const sourceRange = parentRange ?? include.sourceRange;
-		const defaultFilter =
-			include.limit === 0
-				? {
-						kind: 'and' as const,
-						conditions: [
-							{ kind: 'or' as const, conditions: [] },
-							...(include.defaultFilter ? [include.defaultFilter] : []),
-						],
-					}
-				: include.defaultFilter;
 		return {
 			...include,
 			strategy: 'join',
@@ -944,7 +940,6 @@ function lowerSqliteIncludes(
 				index === 0 ? { ...hop, from: sourceRange } : hop,
 			),
 			outputRange: include.targetRange,
-			...(defaultFilter && { defaultFilter }),
 			children: include.children.map((child) =>
 				visit(child, include.targetRange),
 			),
@@ -960,7 +955,6 @@ function lowerSqliteIncludes(
 			lowered.has(decision.context.intentPath)
 				? {
 						...decision,
-						choice: 'join',
 						joinType: 'left',
 						reasoning:
 							'SQLite LEFT JOIN preserves this to-one LATERAL include.',
@@ -1862,7 +1856,7 @@ function prepareSqliteRead(
 		return columnFromTable(name, source);
 	};
 	const includePlan = execution?.includes.length
-		? lowerSqliteIncludes(plan, execution)
+		? lowerSqliteIncludes(plan, execution, aggregateRead)
 		: undefined;
 	const computedRanges = new Set<ResolvedRange['id']>();
 	const ranges = checkReadConditions(

@@ -11,6 +11,8 @@ import {
 	createHookManager,
 	createOrm,
 	eq,
+	exists,
+	existsSubquery,
 	exprRef,
 	gt,
 	gte,
@@ -24,6 +26,7 @@ import {
 	ref,
 	schema,
 	subquery,
+	SubqueryExpression,
 	sum,
 } from '@dbsp/core';
 import { expect, onTestFinished, test, vi } from 'vitest';
@@ -532,7 +535,7 @@ test.each(['direct', 'worker'] as const)(
 	async (mode) => {
 		const id = { type: 'integer', primaryKey: true } as const;
 		const wide = Object.fromEntries(
-			Array.from({ length: 510 }, (_, index) => [
+			Array.from({ length: 1010 }, (_, index) => [
 				`field${index}`,
 				{ type: 'text', nullable: true } as const,
 			]),
@@ -548,8 +551,13 @@ test.each(['direct', 'worker'] as const)(
 				document: 'jsonb',
 				...wide,
 			},
+			details: {
+				id,
+				childId: ref('children', { inverse: 'detail', unique: true }),
+				due: 'date',
+			},
 		});
-		const document = `${'['.repeat(995)}null${']'.repeat(995)}`;
+		const document = `${'['.repeat(1000)}null${']'.repeat(1000)}`;
 		const fixture = await connectionFixture(mode, (database) => {
 			for (const statement of generateDDL(definition.model))
 				database.exec(statement);
@@ -573,10 +581,16 @@ test.each(['direct', 'worker'] as const)(
 				Buffer.alloc(0),
 				'null',
 			);
+			database.exec(
+				"INSERT INTO details VALUES (7, 9007199254740992, '2026-01-03')",
+			);
 		});
 		onTestFinished(() => fixture.dispose());
 		const orm = createOrm({ schema: definition, adapter: fixture.adapter });
-		const query = orm.select('parents').orderBy('id').include('children');
+		const query = orm
+			.select('parents')
+			.orderBy('id')
+			.include('children.detail');
 		const nullable = Object.fromEntries(
 			Object.keys(wide).map((name) => [name, null]),
 		);
@@ -598,16 +612,21 @@ test.each(['direct', 'worker'] as const)(
 			document: null,
 			...nullable,
 		};
+		const detail = {
+			id: 7,
+			childId: 9007199254740992n,
+			due: new Date('2026-01-03T00:00:00Z'),
+		};
 		expect(await query.all()).toStrictEqual([
-			{ id: 1, children: first },
-			{ id: 2, children: second },
+			{ id: 1, children: { ...first, detail } },
+			{ id: 2, children: { ...second, detail: null } },
 			{ id: 3, children: null },
 		]);
 		const streamed = [];
 		for await (const row of query.stream({ chunkSize: 1 })) streamed.push(row);
 		expect(streamed).toStrictEqual([
-			{ id: 1, children_json: [first] },
-			{ id: 2, children_json: [second] },
+			{ id: 1, children_json: [{ ...first, detail: [detail] }] },
+			{ id: 2, children_json: [{ ...second, detail: [] }] },
 			{ id: 3, children_json: [] },
 		]);
 	},
@@ -619,7 +638,10 @@ test.each(['direct', 'worker'] as const)(
 		const id = { type: 'integer', primaryKey: true } as const;
 		const definition = schema(
 			{
-				employees: { id, profileId: ref('profiles', { as: 'profile' }) },
+				employees: {
+					id,
+					profileId: ref('profiles', { as: 'profile', inverse: 'employees' }),
+				},
 				profiles: { id, note: 'text' },
 				audit: { id, profileId: 'integer' },
 				tags: { id },
@@ -652,7 +674,20 @@ test.each(['direct', 'worker'] as const)(
 			mode === 'direct' ? vi.spyOn(fixture.database, 'prepare') : undefined;
 		const worker =
 			mode === 'worker' ? vi.spyOn(Worker.prototype, 'postMessage') : undefined;
+		onTestFinished(() => {
+			prepare?.mockRestore();
+			worker?.mockRestore();
+		});
 		const root = orm.select('employees').columns(['id']);
+		const correlatedWhere = eq('profileId', outerRef('profiles.id'));
+		const correlatedExists = new SubqueryExpression({
+			type: 'select',
+			from: 'audit',
+			where: correlatedWhere,
+		});
+		const correlatedBody = subquery('audit')
+			.select('profileId')
+			.where(correlatedWhere);
 		for (const [query, expected] of [
 			[
 				root.include('tags'),
@@ -661,6 +696,33 @@ test.each(['direct', 'worker'] as const)(
 					issue: 787,
 					construct: "many-to-many traversal 'employees.tags'",
 					position: 'include',
+				},
+			],
+			[
+				root.include('profile', { join: 'left', where: exists('employees') }),
+				{
+					constructor: NotYetSupportedError,
+					issue: 892,
+					construct: 'relation predicate exists()',
+					position: 'include where at include[0](profile)',
+				},
+			],
+			[
+				root.include('profile', {
+					join: 'left',
+					where: existsSubquery(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'profiles',
+							where: exists('employees'),
+						}),
+					),
+				}),
+				{
+					constructor: NotYetSupportedError,
+					issue: 892,
+					construct: 'relation predicate exists()',
+					position: 'include where at include[0](profile)',
 				},
 			],
 			[
@@ -675,18 +737,65 @@ test.each(['direct', 'worker'] as const)(
 			[
 				root.include('profile', {
 					join: 'left',
-					where: inSubquery(
-						'id',
-						subquery('audit')
-							.select('profileId')
-							.where(eq('profileId', outerRef('profiles.id'))),
-					),
+					where: inSubquery('id', correlatedBody),
 				}),
 				{
 					constructor: NotYetSupportedError,
 					issue: 1079,
 					construct: 'a correlated IN subquery body',
 					position: 'include where',
+				},
+			],
+			[
+				root.include('profile', {
+					join: 'left',
+					where: existsSubquery(correlatedExists),
+				}),
+				{
+					constructor: NotYetSupportedError,
+					issue: 1079,
+					construct: 'a correlated existsSubquery() body',
+					position: 'include where',
+				},
+			],
+			[
+				root.include('profile', {
+					join: 'left',
+					where: {
+						kind: 'notExistsSubquery',
+						subquery: correlatedExists.toIntent(),
+					},
+				}),
+				{
+					constructor: NotYetSupportedError,
+					issue: 1079,
+					construct: 'a correlated notExistsSubquery() body',
+					position: 'include where',
+				},
+			],
+			[
+				root.include('profile', {
+					join: 'left',
+					where: {
+						kind: 'subquery',
+						field: 'id',
+						operator: 'eq',
+						subquery: correlatedBody.build().toIntent(),
+					},
+				}),
+				{
+					constructor: NotYetSupportedError,
+					issue: 1079,
+					construct: 'a correlated scalar subquery body',
+					position: 'include where',
+				},
+			],
+			[
+				root.distinctOn('id').include('profile'),
+				{
+					constructor: NotYetSupportedError,
+					issue: 2222,
+					construct: 'DISTINCT with an include',
 				},
 			],
 			[
@@ -708,10 +817,11 @@ test.each(['direct', 'worker'] as const)(
 		await expect(typed.orderBy('id').cursorPaginate()).rejects.toThrow(
 			'This adapter does not return the database values that order the page',
 		);
-		await expect(typed.unionAll(typed).all()).rejects.toMatchObject({
-			construct: 'Include in a set-operation arm',
-			issue: 2222,
-		});
+		for (const query of [typed.unionAll(root), root.unionAll(typed)])
+			await expect(query.all()).rejects.toMatchObject({
+				construct: 'Include in a set-operation arm',
+				issue: 2222,
+			});
 		await expect(
 			orm
 				.withCte('selected')
@@ -746,11 +856,26 @@ test.each(['direct', 'worker'] as const)(
 				.all(),
 		).rejects.toThrow("orderBy requires limit with 'lateral' strategy");
 		await expect(
-			lateral.include('profile', { where: eq('note', 'example') }).all(),
+			lateral
+				.include('profile', { where: eq('note', 'example') })
+				.stream()
+				.next(),
 		).rejects.toMatchObject({
+			constructor: NotYetSupportedError,
 			construct: 'include where',
 			position: 'lateral include at include[0](profile)',
 			issue: 892,
+		});
+		await expect(
+			orm
+				.select('profiles')
+				.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+				.include('employees')
+				.all(),
+		).rejects.toMatchObject({
+			constructor: NotYetSupportedError,
+			issue: 2222,
+			construct: 'LATERAL include "employees"',
 		});
 		const folded = root
 			.join('audit', { as: 'PROFILE', on: eq('PROFILE.id', 1) })
@@ -825,6 +950,9 @@ test.each(['direct', 'worker'] as const)(
 			'Duplicate SQLite output "profile_json".',
 		);
 		await expect(duplicate.where(eq('id', 99)).all()).rejects.toThrow(
+			'Duplicate SQLite output "profile_json".',
+		);
+		await expect(duplicate.where(eq('id', 99)).stream().next()).rejects.toThrow(
 			'Duplicate SQLite output "profile_json".',
 		);
 		const destination = orm.select('drivers').include('profile');

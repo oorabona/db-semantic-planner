@@ -123,7 +123,10 @@ import {
 	completeKeylessJoinProjection,
 	completeKeylessJoinProjections,
 } from './handlers/include/join.js';
-import { wildcardAliasColumns } from './handlers/include/shared.js';
+import {
+	compileIncludeCondition,
+	wildcardAliasColumns,
+} from './handlers/include/shared.js';
 import {
 	ensureExpressionHandlersRegistered,
 	ensureIncludeHandlersRegistered,
@@ -3213,7 +3216,7 @@ export class PlanCompiler {
 	): Node | undefined {
 		if (decision.includePredicate) {
 			const predicate = decision.includePredicate;
-			const condition = compileResolvedCondition(
+			const condition = compileIncludeCondition(
 				predicate.condition,
 				{
 					...this.handlerCtx(),

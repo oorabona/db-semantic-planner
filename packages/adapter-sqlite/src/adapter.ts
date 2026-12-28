@@ -143,8 +143,13 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			request.requested?.strategy ??
 			request.parent?.strategy ??
 			(request.output === 'flat' ? 'join' : 'json_agg');
+		const equivalentJoin =
+			strategy === 'lateral' &&
+			request.output === 'nested' &&
+			request.relation.cardinality === 'one';
 		return {
-			strategy,
+			strategy: equivalentJoin ? 'join' : strategy,
+			...(equivalentJoin && { equivalentTo: 'lateral' as const }),
 			reason: request.requested?.reason ?? 'compiler preference',
 			alternatives:
 				request.relation.cardinality === 'one'

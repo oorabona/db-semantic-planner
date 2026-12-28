@@ -231,7 +231,8 @@ function likePattern(
 }
 
 function includeJsonObject(pairs: Node[]): Node {
-	const batchSize = 100;
+	// json_set takes the previous object plus these key/value arguments.
+	const batchSize = 998;
 	let result = funcCall('json_object', pairs.slice(0, batchSize));
 	for (let offset = batchSize; offset < pairs.length; offset += batchSize) {
 		const paths = pairs
