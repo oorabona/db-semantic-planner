@@ -15,15 +15,18 @@ import {
 	exprRef,
 	fn,
 	gt,
+	gte,
 	literal,
 	max,
 	min,
 	param,
+	type QueryHookContext,
 	schema,
 	sum,
 } from '@dbsp/core';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { createSqliteAdapter, openSqliteDatabase } from './index.js';
+import { assertNativeStreamClose } from './native-stream.js';
 import * as statementExecutor from './statement.js';
 
 const employees = schema({
@@ -483,9 +486,10 @@ test('keeps callback failures and leaves root native transactions and settings w
 async function connectionFixture(
 	mode: 'direct' | 'worker',
 	initialize: (database: DatabaseSync) => void,
+	options?: { readonly file?: true },
 ) {
 	const directory =
-		mode === 'worker'
+		mode === 'worker' || options?.file
 			? mkdtempSync(join(tmpdir(), 'dbsp-owned-sqlite-'))
 			: undefined;
 	const path = directory ? join(directory, 'owned.sqlite') : ':memory:';
@@ -498,6 +502,7 @@ async function connectionFixture(
 				: undefined;
 		return {
 			database,
+			path,
 			owned,
 			adapter: owned ?? createSqliteAdapter(database),
 			async dispose() {
@@ -515,6 +520,1145 @@ async function connectionFixture(
 		throw error;
 	}
 }
+
+test.each(['direct', 'worker'] as const)(
+	'closes a %s stream on break or abort and releases its native reader lock',
+	async (mode) => {
+		const fixture = await connectionFixture(
+			mode,
+			(database) =>
+				database.exec(`
+			CREATE TABLE employees(id INTEGER PRIMARY KEY, name TEXT);
+			INSERT INTO employees VALUES (1, 'Ada'), (2, 'Bea'), (3, 'Cid');
+		`),
+			{ file: true },
+		);
+		const other = openSqliteDatabase(fixture.path);
+		const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+		const query = orm.select('employees').columns(['id', 'name']).orderBy('id');
+		const update = other.prepare(
+			"UPDATE employees SET name = 'Bird' WHERE id = 2",
+		);
+		const expectedSql =
+			'SELECT "employees"."id", "employees"."name" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST';
+		const onStart = vi.fn();
+		try {
+			const received = [];
+			for await (const row of query.stream({ chunkSize: 1, onStart })) {
+				received.push(row);
+				expect(() => update.run()).toThrow('database is locked');
+				await expect(query.all()).rejects.toThrow(
+					'Finish or close the active SQLite stream',
+				);
+				break;
+			}
+			expect(received).toStrictEqual([{ id: 1, name: 'Ada' }]);
+			expect(onStart).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ sql: expectedSql, params: [] }),
+			);
+			expect(update.run().changes).toBe(1);
+
+			const controller = new AbortController();
+			controller.signal.addEventListener('abort', (event) =>
+				event.stopImmediatePropagation(),
+			);
+			const aborted = query.stream({ chunkSize: 1, signal: controller.signal });
+			expect(await aborted.next()).toStrictEqual({
+				done: false,
+				value: { id: 1, name: 'Ada' },
+			});
+			expect(() => update.run()).toThrow('database is locked');
+			const reason = new Error('stop paused stream');
+			controller.abort(reason);
+			await vi.waitFor(() => expect(update.run().changes).toBe(1));
+			await expect(aborted.next()).rejects.toBe(reason);
+
+			const finalBlock = new AbortController();
+			const buffered = query.stream({ signal: finalBlock.signal });
+			expect(await buffered.next()).toStrictEqual({
+				done: false,
+				value: { id: 1, name: 'Ada' },
+			});
+			expect(update.run().changes).toBe(1);
+			finalBlock.abort(reason);
+			await expect(buffered.next()).rejects.toBe(reason);
+			expect(await query.all()).toStrictEqual([
+				{ id: 1, name: 'Ada' },
+				{ id: 2, name: 'Bird' },
+				{ id: 3, name: 'Cid' },
+			]);
+		} finally {
+			other.close();
+			await fixture.dispose();
+		}
+	},
+);
+
+test.each(['direct', 'worker'] as const)(
+	'keeps %s streams within the transaction scope and closes an admitted leak',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, createTable);
+		const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+		const query = orm.select('employees').orderBy('id');
+		try {
+			await orm.transaction(async (tx) => {
+				await tx.insert('employees').values({ id: 1, name: 'Ada' }).execute();
+				const stream = tx.select('employees').stream({ chunkSize: 1 });
+				expect(await stream.next()).toStrictEqual({
+					done: false,
+					value: { id: 1, name: 'Ada' },
+				});
+				await expect(tx.select('employees').all()).rejects.toThrow(
+					'Finish or close the active SQLite stream',
+				);
+				if (fixture.owned)
+					await expect(fixture.owned.close()).rejects.toThrow(
+						'Use the SQLite transaction callback’s tx',
+					);
+				expect(await stream.return?.()).toStrictEqual({
+					done: true,
+					value: undefined,
+				});
+				await tx.insert('employees').values({ id: 2, name: 'Bea' }).execute();
+			});
+			let leaked: ReturnType<typeof query.stream> | undefined;
+			await expect(
+				orm.transaction(async (tx) => {
+					await tx.insert('employees').values({ id: 3, name: 'Cid' }).execute();
+					leaked = tx
+						.select('employees')
+						.orderBy('id')
+						.stream({ chunkSize: 1 });
+					await leaked.next();
+				}),
+			).rejects.toThrow(
+				'Await SQLite transaction work before returning from its callback',
+			);
+			await expect(leaked?.next()).rejects.toThrow(
+				'This SQLite transaction has ended',
+			);
+			expect(await query.all()).toStrictEqual([
+				{ id: 1, name: 'Ada' },
+				{ id: 2, name: 'Bea' },
+			]);
+		} finally {
+			await fixture.dispose();
+		}
+	},
+);
+
+test.each([
+	['return', 'resolves'],
+	['return', 'rejects'],
+	['abort', 'resolves'],
+	['abort then return', 'resolves'],
+] as const)(
+	'%s closes before native admission when the pending stream hook later %s',
+	async (action, outcome) => {
+		const database = openSqliteDatabase();
+		onTestFinished(() => database.close());
+		createTable(database);
+		database.exec("INSERT INTO employees VALUES (1, 'Ada')");
+		const adapter = createSqliteAdapter(database);
+		const compile = vi.spyOn(adapter, 'compile');
+		const prepare = vi.spyOn(database, 'prepare');
+		const started = latch();
+		const resume = latch();
+		const before = vi.fn(async (context: QueryHookContext) => {
+			started.release();
+			await resume.ready;
+			if (outcome === 'rejects') throw new Error('Pending query hook failed');
+			return context;
+		});
+		const onError = vi.fn();
+		const orm = createOrm({
+			schema: employees,
+			adapter,
+			hooks: createHookManager().beforeQuery(before).onError(onError),
+		});
+		const query = orm.select('employees');
+		const stopped = query.stream();
+		const onStart = vi.fn();
+		const reason = new Error('Already stopped');
+		await expect(
+			query.stream({ signal: AbortSignal.abort(reason), onStart }).next(),
+		).rejects.toBe(reason);
+		await expect(
+			query.stream({ statementTimeoutMs: 1 }).next(),
+		).rejects.toThrow('statementTimeoutMs');
+		await stopped.return?.();
+		expect(await stopped.next()).toStrictEqual({
+			done: true,
+			value: undefined,
+		});
+		expect(before).not.toHaveBeenCalled();
+		const controller = new AbortController();
+		controller.signal.addEventListener(
+			'abort',
+			(event) => event.stopImmediatePropagation(),
+			{ once: true },
+		);
+		const stream = query.stream({
+			onStart,
+			...(action !== 'return' && { signal: controller.signal }),
+		});
+		const pending = stream.next().catch((error: unknown) => error);
+		try {
+			await started.ready;
+			if (action === 'return') {
+				expect(await stream.return?.()).toStrictEqual({
+					done: true,
+					value: undefined,
+				});
+				expect(
+					await Promise.race([
+						pending,
+						setTimeout(1000, 'hook is still pending'),
+					]),
+				).toStrictEqual({ done: true, value: undefined });
+				resume.release();
+				expect(await stream.next()).toStrictEqual({
+					done: true,
+					value: undefined,
+				});
+			} else {
+				controller.abort(reason);
+				if (action === 'abort then return') await stream.return?.();
+				expect(await Promise.race([pending, setTimeout(1000, undefined)])).toBe(
+					reason,
+				);
+				resume.release();
+				if (action === 'abort')
+					await expect(stream.next()).rejects.toBe(reason);
+			}
+		} finally {
+			resume.release();
+			await pending;
+			await setImmediate();
+		}
+		expect(before).toHaveBeenCalledOnce();
+		expect(onError).not.toHaveBeenCalled();
+		expect(onStart).not.toHaveBeenCalled();
+		expect(compile).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+	},
+);
+
+test('cancels a queued stream while the previous transaction still owns the handle', async () => {
+	const fixture = await connectionFixture('worker', createTable);
+	const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+	const hold = latch();
+	const entered = latch();
+	const messages = vi.spyOn(Worker.prototype, 'postMessage');
+	const owner = orm.transaction(async (tx) => {
+		await tx.insert('employees').values({ id: 1, name: 'Ada' }).execute();
+		entered.release();
+		await hold.ready;
+	});
+	try {
+		await Promise.race([entered.ready, owner]);
+		const reason = new Error('Cancel before admission');
+		const controller = new AbortController();
+		const pending = orm
+			.select('employees')
+			.stream({ signal: controller.signal })
+			.next()
+			.catch((error: unknown) => error);
+		await setImmediate();
+		controller.abort(reason);
+		expect(await Promise.race([pending, setTimeout(1000, undefined)])).toBe(
+			reason,
+		);
+		hold.release();
+		await owner;
+		expect(await orm.select('employees').all()).toStrictEqual([
+			{ id: 1, name: 'Ada' },
+		]);
+		expect(
+			messages.mock.calls.some(
+				([message]) => message.command === 'openReadStream',
+			),
+		).toBe(false);
+	} finally {
+		hold.release();
+		await owner.catch(() => undefined);
+		messages.mockRestore();
+		await fixture.dispose();
+	}
+});
+
+test.each(['return', 'abort'] as const)(
+	'does not deliver a buffered row when %s wins before public next resolves',
+	async (action) => {
+		const database = openSqliteDatabase();
+		onTestFinished(() => database.close());
+		createTable(database);
+		database.exec("INSERT INTO employees VALUES (1, 'Ada'), (2, 'Bea')");
+		const adapter = createSqliteAdapter(database);
+		const nativeStream = adapter.stream.bind(adapter);
+		const orm = createOrm({ schema: employees, adapter });
+		const query = orm.select('employees').orderBy('id');
+		const controller = new AbortController();
+		const reason = new Error('Cancel before delivering the buffered row');
+		const cursor = query.stream({ signal: controller.signal });
+		const buffered = latch();
+		const deliver = latch();
+		vi.spyOn(adapter, 'stream').mockImplementation((query, options) => {
+			const iterator = nativeStream(query, options);
+			const next = iterator.next.bind(iterator);
+			vi.spyOn(iterator, 'next')
+				.mockImplementationOnce(next)
+				.mockImplementationOnce(async () => {
+					const row = await next();
+					buffered.release();
+					await deliver.ready;
+					return row;
+				});
+			return iterator;
+		});
+		expect(await cursor.next()).toStrictEqual({
+			done: false,
+			value: { id: 1, name: 'Ada' },
+		});
+		const pending = cursor.next().catch((error: unknown) => error);
+		await buffered.ready;
+		try {
+			if (action === 'return') await cursor.return?.();
+			else controller.abort(reason);
+		} finally {
+			deliver.release();
+		}
+		if (action === 'return') {
+			expect(await pending).toStrictEqual({ done: true, value: undefined });
+		} else {
+			expect(await pending).toBe(reason);
+		}
+		expect(await query.all()).toStrictEqual([
+			{ id: 1, name: 'Ada' },
+			{ id: 2, name: 'Bea' },
+		]);
+	},
+);
+
+test('caps worker stream pulls without stepping the next block in advance', async () => {
+	const fixture = await connectionFixture('worker', (database) =>
+		database.exec(`
+		CREATE TABLE records(id INTEGER PRIMARY KEY, source TEXT);
+		WITH RECURSIVE seq(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM seq WHERE id < 514)
+		INSERT INTO records SELECT id, CASE WHEN id = 514 THEN 'bad JSON' ELSE '{"name":"Ada"}' END FROM seq;
+		CREATE VIEW employees AS SELECT id, json_extract(source, '$.name') AS name FROM records;
+	`),
+	);
+	const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+	const messages = vi.spyOn(Worker.prototype, 'postMessage');
+	const commands = () =>
+		messages.mock.calls.map(([message]) => [message.command, ...message.args]);
+	const query = orm.select('employees').columns(['id', 'name']).orderBy('id');
+	const iterator = query.stream({ chunkSize: 4096 });
+	try {
+		expect(await iterator.next()).toStrictEqual({
+			done: false,
+			value: { id: 1, name: 'Ada' },
+		});
+		await setImmediate();
+		expect(
+			commands().filter(([command]) => command === 'pullReadStream'),
+		).toStrictEqual([['pullReadStream', 512]]);
+		for (let id = 2; id <= 512; id++)
+			expect(await iterator.next()).toStrictEqual({
+				done: false,
+				value: { id, name: 'Ada' },
+			});
+		await expect(iterator.next()).rejects.toThrow('malformed JSON');
+		expect(commands().map(([command]) => command)).toEqual([
+			'openReadStream',
+			'pullReadStream',
+			'pullReadStream',
+			'closeReadStream',
+		]);
+		expect(await query.where(eq('id', 1)).all()).toStrictEqual([
+			{ id: 1, name: 'Ada' },
+		]);
+		const singleRow = query.where(gt('id', 512)).stream({ chunkSize: 1 });
+		expect(await singleRow.next()).toStrictEqual({
+			done: false,
+			value: { id: 513, name: 'Ada' },
+		});
+		await expect(singleRow.next()).rejects.toThrow('malformed JSON');
+	} finally {
+		messages.mockRestore();
+		await fixture.dispose();
+	}
+});
+
+test('streams typed worker projections with the issued SQL and hook-filtered bindings', async () => {
+	const definition = schema(
+		{
+			employees: {
+				id: 'integer',
+				wide: 'bigint',
+				amount: { type: 'decimal', dbType: 'numeric(24,8)' },
+				bytes: { type: 'string', dbType: 'bytea' },
+				hired: 'date',
+				active: 'boolean',
+			},
+		},
+		undefined,
+		{ defaultFilters: { employees: eq('active', true) } },
+	);
+	const fixture = await connectionFixture('worker', (database) =>
+		database.exec(`
+			CREATE TABLE employees(id INT, wide BIGINT, amount TEXT, bytes BLOB, hired TEXT, active INT);
+			INSERT INTO employees VALUES
+				(1, 9007199254740993, '1234567890123456.12345678', X'00FF', '2026-01-02', 1),
+				(2, 1, '1.00000000', X'00', '2026-01-02', 0);
+		`),
+	);
+	const sent = vi.spyOn(Worker.prototype, 'postMessage');
+	try {
+		const before = vi.fn();
+		const after = vi.fn();
+		const onStart = vi.fn();
+		const orm = createOrm({
+			schema: definition,
+			adapter: fixture.adapter,
+			hooks: createHookManager()
+				.beforeQuery((context) => {
+					before(context.isStreaming);
+					return {
+						...context,
+						intent: { ...context.intent, where: gte('id', 0) },
+					};
+				})
+				.afterQuery(after),
+		});
+		const records = orm
+			.select('employees')
+			.columns([
+				'id',
+				'wide',
+				'amount',
+				'bytes',
+				'hired',
+				'active',
+				exprRef('id').as('echo'),
+			])
+			.where(eq('id', 2));
+		const expected = {
+			id: 1,
+			wide: 9007199254740993n,
+			amount: '1234567890123456.12345678',
+			bytes: Buffer.from([0, 255]),
+			hired: new Date('2026-01-02T00:00:00.000Z'),
+			active: true,
+		};
+		const rows = [];
+		for await (const row of records.stream({ chunkSize: 1, onStart }))
+			rows.push(row);
+		expect(rows).toStrictEqual([{ ...expected, echo: 1 }]);
+		expect(before).toHaveBeenCalledExactlyOnceWith(true);
+		expect(after).not.toHaveBeenCalled();
+		const sql =
+			'SELECT "employees"."id", "employees"."wide", "employees"."amount", "employees"."bytes", "employees"."hired", "employees"."active", "id" AS "echo" FROM "main"."employees" WHERE "employees"."active" = $1 AND "employees"."id" >= $2';
+		expect(onStart).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ sql, params: [1n, 0n] }),
+		);
+		expect(sent.mock.calls.map(([message]) => message)).toContainEqual(
+			expect.objectContaining({
+				command: 'openReadStream',
+				args: [
+					false,
+					expect.objectContaining({ sql, parameters: { $1: 1n, $2: 0n } }),
+				],
+			}),
+		);
+		const plain = createOrm({ schema: definition, adapter: fixture.adapter });
+		const wildcard = plain.select('employees').stream();
+		expect(await wildcard.next()).toStrictEqual({
+			done: false,
+			value: expected,
+		});
+		expect(await wildcard.next()).toStrictEqual({
+			done: true,
+			value: undefined,
+		});
+	} finally {
+		sent.mockRestore();
+		await fixture.dispose();
+	}
+});
+
+test('skips preparing the SELECT when a sent stream request is already canceled', async () => {
+	const fixture = await connectionFixture('worker', (database) =>
+		database.exec(
+			'CREATE VIEW employees AS SELECT id, name FROM missing_employees',
+		),
+	);
+	const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+	const controller = new AbortController();
+	const reason = new Error('Cancel before the worker opens the stream');
+	let callbackId: number | undefined;
+	let response: unknown;
+	const send = Worker.prototype.postMessage;
+	const emit = Worker.prototype.emit;
+	const sent = vi
+		.spyOn(Worker.prototype, 'postMessage')
+		.mockImplementation(function (this: Worker, message, ...args) {
+			if (message.command === 'openReadStream') {
+				callbackId = message.id;
+				controller.abort(reason);
+			}
+			return send.call(this, message, ...args);
+		});
+	const received = vi
+		.spyOn(Worker.prototype, 'emit')
+		.mockImplementation(function (this: Worker, event, ...args) {
+			if (
+				callbackId !== undefined &&
+				event === 'message' &&
+				args[0]?.id === callbackId
+			)
+				response = args[0];
+			return emit.call(this, event, ...args);
+		});
+	try {
+		const stream = orm.select('employees').columns(['id', 'name']).stream({
+			signal: controller.signal,
+		});
+		await expect(stream.next()).rejects.toBe(reason);
+		expect(response).toMatchObject({ kind: 'result' });
+		expect(sent.mock.calls.map(([message]) => message.command)).not.toContain(
+			'pullReadStream',
+		);
+	} finally {
+		sent.mockRestore();
+		received.mockRestore();
+		await fixture.dispose();
+	}
+});
+
+test('shares the cancellation state with the worker before a native pull', async () => {
+	const fixture = await connectionFixture('worker', (database) =>
+		database.exec(`
+		CREATE TABLE records(id INTEGER PRIMARY KEY);
+		INSERT INTO records VALUES (1), (2);
+		CREATE VIEW employees AS SELECT id, json_extract('bad JSON', '$.name') AS name FROM records;
+	`),
+	);
+	const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+	const send = Worker.prototype.postMessage;
+	const emit = Worker.prototype.emit;
+	let pullId: number | undefined;
+	let nativeReply: unknown;
+	const controller = new AbortController();
+	const reason = new Error('Cancel before the worker steps');
+	const sent = vi
+		.spyOn(Worker.prototype, 'postMessage')
+		.mockImplementation(function (this: Worker, message, ...args) {
+			if (message.command === 'pullReadStream') {
+				pullId = message.id;
+				controller.abort(reason);
+			}
+			return send.call(this, message, ...args);
+		});
+	const received = vi
+		.spyOn(Worker.prototype, 'emit')
+		.mockImplementation(function (this: Worker, event, ...args) {
+			if (event === 'message' && args[0]?.id === pullId && pullId !== undefined)
+				nativeReply = args[0];
+			return emit.call(this, event, ...args);
+		});
+	try {
+		const iterator = orm
+			.select('employees')
+			.orderBy('id')
+			.stream({ signal: controller.signal });
+		await expect(iterator.next()).rejects.toBe(reason);
+		expect(nativeReply).toMatchObject({
+			kind: 'result',
+			value: { rows: [] },
+		});
+	} finally {
+		sent.mockRestore();
+		received.mockRestore();
+		await fixture.dispose();
+	}
+});
+
+test('does not step a second borrowed row after a native callback fires the signal', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const controller = new AbortController();
+	const reason = new Error('Cancel during SQLite step');
+	const seen = vi.fn((id: unknown) => {
+		if (id === 1) controller.abort(reason);
+		return 'Ada';
+	});
+	database.function('read_employee', seen);
+	database.exec(`CREATE TABLE records(id INTEGER PRIMARY KEY);
+		INSERT INTO records VALUES (1), (2);
+		CREATE VIEW employees AS SELECT id, read_employee(id) AS name FROM records;`);
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(database),
+	});
+	await expect(
+		orm
+			.select('employees')
+			.orderBy('id')
+			.stream({ signal: controller.signal })
+			.next(),
+	).rejects.toBe(reason);
+	expect(seen).toHaveBeenCalledExactlyOnceWith(1);
+});
+
+test.each(['times out', 'acquires the lock'] as const)(
+	'cancels a worker stream before SELECT when writer admission %s',
+	async (outcome) => {
+		const fixture = await connectionFixture('worker', createTable);
+		const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+		const nativeSend = Worker.prototype.postMessage;
+		const controller = new AbortController();
+		const reason = new Error('Cancel blocked writer');
+		let release: ReturnType<typeof globalThis.setTimeout> | undefined;
+		const calls = vi
+			.spyOn(Worker.prototype, 'postMessage')
+			.mockImplementation(function (this: Worker, message, ...args) {
+				if (message.command === 'beginWriter') {
+					controller.abort(reason);
+					if (outcome === 'acquires the lock')
+						release = globalThis.setTimeout(
+							() => fixture.database.exec('ROLLBACK'),
+							10,
+						);
+				}
+				return nativeSend.call(this, message, ...args);
+			});
+		fixture.database.exec('BEGIN IMMEDIATE');
+		try {
+			await expect(
+				orm
+					.select('employees')
+					.forUpdate()
+					.stream({ signal: controller.signal, lockTimeoutMs: 40 })
+					.next(),
+			).rejects.toBe(reason);
+			expect(calls.mock.calls.map(([message]) => message.command)).toContain(
+				'beginWriter',
+			);
+			expect(
+				calls.mock.calls.map(([message]) => message.command),
+			).not.toContain('openReadStream');
+			if (outcome === 'times out') fixture.database.exec('ROLLBACK');
+			else expect(fixture.database.isTransaction).toBe(false);
+			expect(await orm.select('employees').all()).toStrictEqual([]);
+		} finally {
+			globalThis.clearTimeout(release);
+			if (fixture.database.isTransaction) fixture.database.exec('ROLLBACK');
+			calls.mockRestore();
+			await fixture.dispose();
+		}
+	},
+);
+
+test('does not request a writer lock after cancellation during the root preflight', async () => {
+	const fixture = await connectionFixture('worker', createTable);
+	const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+	const controller = new AbortController();
+	const reason = new Error('Cancel before writer admission');
+	const send = Worker.prototype.postMessage;
+	const emit = Worker.prototype.emit;
+	let checkId: number | undefined;
+	const sent = vi
+		.spyOn(Worker.prototype, 'postMessage')
+		.mockImplementation(function (this: Worker, message, ...args) {
+			if (message.command === 'checkRoot') checkId = message.id;
+			return send.call(this, message, ...args);
+		});
+	const received = vi
+		.spyOn(Worker.prototype, 'emit')
+		.mockImplementation(function (this: Worker, event, ...args) {
+			if (
+				checkId !== undefined &&
+				event === 'message' &&
+				args[0]?.id === checkId
+			)
+				controller.abort(reason);
+			return emit.call(this, event, ...args);
+		});
+	try {
+		await expect(
+			orm
+				.select('employees')
+				.forUpdate()
+				.stream({ signal: controller.signal, lockTimeoutMs: 200 })
+				.next(),
+		).rejects.toBe(reason);
+		const commands = sent.mock.calls.map(([message]) => message.command);
+		expect(commands).toContain('checkRoot');
+		expect(commands).not.toContain('beginWriter');
+		expect(commands).not.toContain('openReadStream');
+	} finally {
+		sent.mockRestore();
+		received.mockRestore();
+		await fixture.dispose();
+	}
+});
+
+test('finalizes the borrowed statement once when abort and return overlap', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	createTable(database);
+	database.exec("INSERT INTO employees VALUES (1, 'Ada'), (2, 'Bea')");
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(database),
+	});
+	const query = orm.select('employees').orderBy('id');
+	const sql = query.dump().sql;
+	const shutdown = vi.fn();
+	const nativePrepare = database.prepare.bind(database);
+	vi.spyOn(database, 'prepare').mockImplementation((text) => {
+		const statement = nativePrepare(text);
+		if (text === sql) {
+			assertNativeStreamClose(statement);
+			const close = statement.close.bind(statement);
+			vi.spyOn(statement, 'close').mockImplementation(() => {
+				shutdown();
+				close();
+			});
+		}
+		return statement;
+	});
+	const controller = new AbortController();
+	const reason = new Error('Cancel read');
+	const stream = query.stream({ chunkSize: 1, signal: controller.signal });
+	expect(await stream.next()).toStrictEqual({
+		done: false,
+		value: { id: 1, name: 'Ada' },
+	});
+	controller.abort(reason);
+	await stream.return?.();
+	await stream.return?.();
+	expect(shutdown).toHaveBeenCalledOnce();
+	expect(await query.all()).toStrictEqual([
+		{ id: 1, name: 'Ada' },
+		{ id: 2, name: 'Bea' },
+	]);
+});
+
+test('reports the same cleanup failure to an in-flight next and return', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		'CREATE VIEW employees AS SELECT 1 AS id, close_during_step() AS name',
+	);
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(database),
+	});
+	const query = orm.select('employees').columns(['id', 'name']);
+	const sql = query.dump().sql;
+	const stream = query.stream({ chunkSize: 1 });
+	let closing: Promise<unknown> | undefined;
+	database.function('close_during_step', () => {
+		closing = stream.return?.().catch((error: unknown) => error);
+		return 'Ada';
+	});
+	const closeError = new Error('Native close failed during a return');
+	const nativePrepare = database.prepare.bind(database);
+	vi.spyOn(database, 'prepare').mockImplementation((text) => {
+		const statement = nativePrepare(text);
+		if (text === sql) {
+			assertNativeStreamClose(statement);
+			vi.spyOn(statement, 'close').mockImplementation(() => {
+				throw closeError;
+			});
+		}
+		return statement;
+	});
+	const failure = await stream.next().catch((error: unknown) => error);
+	expect(failure).toMatchObject({ errors: [closeError] });
+	expect(await closing).toBe(failure);
+});
+
+test('reports a rejected stream commit after rolling back the transaction', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	createTable(database);
+	database.exec("INSERT INTO employees VALUES (1, 'Ada'), (2, 'Bea')");
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(database),
+	});
+	database.setAuthorizer((action, command) =>
+		action === constants.SQLITE_TRANSACTION && command === 'COMMIT'
+			? constants.SQLITE_DENY
+			: constants.SQLITE_OK,
+	);
+	const query = orm.select('employees').orderBy('id');
+	const stream = query.stream({ chunkSize: 1, readOnly: false });
+	expect(await stream.next()).toStrictEqual({
+		done: false,
+		value: { id: 1, name: 'Ada' },
+	});
+	await expect(stream.return?.()).rejects.toThrow('not authorized');
+	expect(database.isTransaction).toBe(false);
+	expect(await query.all()).toStrictEqual([
+		{ id: 1, name: 'Ada' },
+		{ id: 2, name: 'Bea' },
+	]);
+});
+
+test('waits for a rejected commit before settling a buffered public stream read', async () => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	createTable(database);
+	database.exec("INSERT INTO employees VALUES (1, 'Ada')");
+	database.setAuthorizer((action, command) =>
+		action === constants.SQLITE_TRANSACTION && command === 'COMMIT'
+			? constants.SQLITE_DENY
+			: constants.SQLITE_OK,
+	);
+	const adapter = createSqliteAdapter(database);
+	const orm = createOrm({ schema: employees, adapter });
+	const nativeStream = adapter.stream.bind(adapter);
+	const buffered = latch();
+	const deliver = latch();
+	const close = latch();
+	vi.spyOn(adapter, 'stream').mockImplementation((query, options) => {
+		const iterator = nativeStream(query, options);
+		const next = iterator.next.bind(iterator);
+		const finish = iterator.return?.bind(iterator);
+		vi.spyOn(iterator, 'next').mockImplementationOnce(async () => {
+			const row = await next();
+			buffered.release();
+			await deliver.ready;
+			return row;
+		});
+		vi.spyOn(iterator, 'return').mockImplementation(async (value) => {
+			await close.ready;
+			return (await finish?.(value)) ?? { done: true, value: undefined };
+		});
+		return iterator;
+	});
+	const query = orm.select('employees');
+	const cursor = query.stream({ chunkSize: 1, readOnly: false });
+	const pending = cursor.next().catch((error: unknown) => error);
+	await buffered.ready;
+	const closing = cursor.return?.().catch((error: unknown) => error);
+	deliver.release();
+	try {
+		expect(await Promise.race([pending, setImmediate('still closing')])).toBe(
+			'still closing',
+		);
+	} finally {
+		close.release();
+		await closing;
+	}
+	const failure = await closing;
+	expect(failure).toHaveProperty('message', 'not authorized');
+	expect(await pending).toBe(failure);
+	expect(database.isTransaction).toBe(false);
+	expect(await query.all()).toStrictEqual([{ id: 1, name: 'Ada' }]);
+});
+
+test.each(['return', 'throw'] as const)(
+	'rolls back with the abort reason when an earlier abort listener calls %s',
+	async (action) => {
+		const database = openSqliteDatabase();
+		onTestFinished(() => database.close());
+		const controller = new AbortController();
+		const reason = new Error('Cancel during SQLite step');
+		const thrown = new Error('Explicit iterator throw');
+		database.function('cancel_during_step', () => {
+			controller.abort(reason);
+			return 'Ada';
+		});
+		database.exec(
+			'CREATE VIEW employees AS SELECT 1 AS id, cancel_during_step() AS name',
+		);
+		const transactions: (string | null)[] = [];
+		database.setAuthorizer((operation, command) => {
+			if (operation === constants.SQLITE_TRANSACTION) {
+				transactions.push(command);
+				if (command === 'COMMIT') return constants.SQLITE_DENY;
+			}
+			return constants.SQLITE_OK;
+		});
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const cursor = orm.select('employees').columns(['id', 'name']).stream({
+			chunkSize: 1,
+			readOnly: false,
+			signal: controller.signal,
+		});
+		let closing: Promise<unknown> | undefined;
+		controller.signal.addEventListener('abort', () => {
+			closing = (
+				action === 'return' ? cursor.return?.() : cursor.throw?.(thrown)
+			)?.catch((error: unknown) => error);
+		});
+		await expect(cursor.next()).rejects.toBe(reason);
+		if (action === 'return')
+			expect(await closing).toStrictEqual({ done: true, value: undefined });
+		else expect(await closing).toBe(thrown);
+		expect(transactions).toStrictEqual(['BEGIN', 'ROLLBACK']);
+		expect(database.isTransaction).toBe(false);
+	},
+);
+
+test('preserves cancellation during the table check and rolls back a locking stream', async () => {
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	createTable(database);
+	database.exec("INSERT INTO employees VALUES (1, 'Ada')");
+	const controller = new AbortController();
+	const reason = new Error('Cancel during SQLite lock check');
+	const transactions: (string | null)[] = [];
+	database.setAuthorizer((operation, name) => {
+		if (operation === constants.SQLITE_TRANSACTION) transactions.push(name);
+		if (operation === constants.SQLITE_DELETE && name === 'employees') {
+			controller.abort(reason);
+			return constants.SQLITE_DENY;
+		}
+		return constants.SQLITE_OK;
+	});
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(database),
+	});
+	const query = orm.select('employees');
+	await expect(
+		query.forUpdate().stream({ signal: controller.signal }).next(),
+	).rejects.toBe(reason);
+	expect(transactions).toStrictEqual(['BEGIN', 'ROLLBACK']);
+	expect(database.isTransaction).toBe(false);
+	expect(await query.all()).toStrictEqual([{ id: 1, name: 'Ada' }]);
+});
+
+test.each(['opening', 'paused'] as const)(
+	'invalidates a %s borrowed stream handle when native finalization fails',
+	async (phase) => {
+		const database = openSqliteDatabase();
+		onTestFinished(() => database.close());
+		createTable(database);
+		database.exec("INSERT INTO employees VALUES (1, 'Ada'), (2, 'Bea')");
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		const query = orm.select('employees').orderBy('id');
+		const sql = query.dump().sql;
+		const nativePrepare = database.prepare.bind(database);
+		const closeError = new Error('Native close failed');
+		const openError = new Error('Could not open cursor');
+		const controller = new AbortController();
+		const cancelled = new Error('Cancel read');
+		vi.spyOn(database, 'prepare').mockImplementation((text) => {
+			const statement = nativePrepare(text);
+			if (text === sql) {
+				assertNativeStreamClose(statement);
+				vi.spyOn(statement, 'close').mockImplementation(() => {
+					throw closeError;
+				});
+				if (phase === 'opening')
+					vi.spyOn(statement, 'iterate').mockImplementation(() => {
+						controller.abort(cancelled);
+						throw openError;
+					});
+			}
+			return statement;
+		});
+		const stream = query.stream({ chunkSize: 1, signal: controller.signal });
+		if (phase === 'paused') {
+			await stream.next();
+			controller.abort(cancelled);
+			const cleanup = await stream.return?.().catch((error: unknown) => error);
+			expect(cleanup).toMatchObject({ errors: [cancelled, closeError] });
+			await expect(query.all()).rejects.toBe(cleanup);
+		} else {
+			await expect(stream.next()).rejects.toMatchObject({
+				errors: [
+					cancelled,
+					expect.objectContaining({ errors: [openError, closeError] }),
+				],
+			});
+			await expect(query.all()).rejects.toMatchObject({
+				errors: [openError, closeError],
+			});
+		}
+	},
+);
+
+test('a concurrent return can close a borrowed cursor before a pending step fails', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	createTable(database);
+	database.exec("INSERT INTO employees VALUES (1, 'Ada')");
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(database),
+	});
+	const query = orm.select('employees');
+	const sql = query.dump().sql;
+	const cursor = query.stream();
+	const nativePrepare = database.prepare.bind(database);
+	let closing: ReturnType<NonNullable<typeof cursor.return>> | undefined;
+	vi.spyOn(database, 'prepare').mockImplementation((text) => {
+		const statement = nativePrepare(text);
+		if (text === sql) {
+			const iterate = statement.iterate.bind(statement);
+			vi.spyOn(statement, 'iterate').mockImplementation((...parameters) => {
+				const rows = iterate(...parameters);
+				vi.spyOn(rows, 'next').mockImplementation(() => {
+					closing = cursor.return?.();
+					throw new Error('Pending SQLite step failed');
+				});
+				return rows;
+			});
+		}
+		return statement;
+	});
+	expect(await cursor.next()).toStrictEqual({ done: true, value: undefined });
+	expect(await closing).toStrictEqual({ done: true, value: undefined });
+	expect(await query.all()).toStrictEqual([{ id: 1, name: 'Ada' }]);
+});
+
+test.each(['close', 'worker exit'] as const)(
+	'drains a connection during a paused stream after %s',
+	async (outcome) => {
+		const fixture = await connectionFixture('worker', (database) => {
+			createTable(database);
+			database.exec("INSERT INTO employees VALUES (1, 'Ada'), (2, 'Bea')");
+		});
+		const { owned } = fixture;
+		if (!owned) throw new Error('Expected an owned adapter.');
+		const orm = createOrm({ schema: employees, adapter: owned });
+		const nativeSend = Worker.prototype.postMessage;
+		const observed: { worker?: Worker } = {};
+		const transport = vi
+			.spyOn(Worker.prototype, 'postMessage')
+			.mockImplementation(function (this: Worker, ...args) {
+				observed.worker = this;
+				return nativeSend.apply(this, args);
+			});
+		try {
+			const stream = orm
+				.select('employees')
+				.orderBy('id')
+				.stream({ chunkSize: 1 });
+			expect(await stream.next()).toStrictEqual({
+				done: false,
+				value: { id: 1, name: 'Ada' },
+			});
+			if (!observed.worker)
+				throw new Error('Expected a worker holding a stream.');
+			if (outcome === 'worker exit') await observed.worker.terminate();
+			const timedOut = Symbol('worker stream close timed out');
+			const failure = await Promise.race([
+				owned.close().catch((error: unknown) => error),
+				setTimeout(1000, timedOut),
+			]);
+			expect(failure).not.toBe(timedOut);
+			if (outcome === 'worker exit') {
+				expect(failure).toMatchObject({
+					message: expect.stringContaining('SQLite worker failed'),
+				});
+				await expect(stream.next()).rejects.toBe(failure);
+			} else {
+				expect(failure).toBeUndefined();
+				await expect(stream.next()).rejects.toThrow(
+					'This SQLite adapter is closing or closed',
+				);
+			}
+		} finally {
+			transport.mockRestore();
+			await fixture.dispose().catch(() => undefined);
+		}
+	},
+);
+
+test('keeps the cancellation reason if the worker exits before acknowledging close', async () => {
+	const fixture = await connectionFixture('worker', (database) => {
+		createTable(database);
+		database.exec("INSERT INTO employees VALUES (1, 'Ada'), (2, 'Bea')");
+	});
+	const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+	const send = Worker.prototype.postMessage;
+	const transport = vi
+		.spyOn(Worker.prototype, 'postMessage')
+		.mockImplementation(function (this: Worker, message, ...args) {
+			if (message.command === 'closeReadStream') {
+				void this.terminate();
+				return;
+			}
+			return send.call(this, message, ...args);
+		});
+	try {
+		const controller = new AbortController();
+		const reason = new Error('Cancel read before worker exit');
+		const stream = orm
+			.select('employees')
+			.orderBy('id')
+			.stream({ chunkSize: 1, signal: controller.signal });
+		expect(await stream.next()).toStrictEqual({
+			done: false,
+			value: { id: 1, name: 'Ada' },
+		});
+		controller.abort(reason);
+		await expect(stream.next()).rejects.toMatchObject({
+			errors: [
+				reason,
+				expect.objectContaining({
+					message: expect.stringContaining('SQLite worker failed'),
+				}),
+			],
+		});
+	} finally {
+		transport.mockRestore();
+		await fixture.dispose().catch(() => undefined);
+	}
+});
+
+test.each(['direct', 'worker'] as const)(
+	'delivers the earlier row of a %s block before a typed conversion fails',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) =>
+			database.exec(`
+			CREATE TABLE employees(id INTEGER PRIMARY KEY, amount INTEGER);
+			INSERT INTO employees VALUES (1, 7), (2, 9007199254740993);
+		`),
+		);
+		const definition = schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				amount: { type: 'bigint', js: 'number' },
+			},
+		});
+		const orm = createOrm({ schema: definition, adapter: fixture.adapter });
+		try {
+			await orm.transaction(async (tx) => {
+				const query = tx.select('employees').orderBy('id');
+				const iterator = query.stream();
+				expect(await iterator.next()).toStrictEqual({
+					done: false,
+					value: { id: 1, amount: 7 },
+				});
+				await expect(iterator.next()).rejects.toThrow(
+					'outside Number.MAX_SAFE_INTEGER',
+				);
+				expect(await query.where(eq('id', 1)).all()).toStrictEqual([
+					{ id: 1, amount: 7 },
+				]);
+			});
+		} finally {
+			await fixture.dispose();
+		}
+	},
+);
 
 test.each(['direct', 'worker'] as const)(
 	'registers all decimal aggregate functions on a %s connection',

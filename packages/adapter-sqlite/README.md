@@ -963,6 +963,69 @@ to the target rows. For a large scalar filter on `.update()` or `.delete()`, use
 operation. A SQLite statement error rolls back the batch's changes, including
 when you catch that error inside a transaction.
 
+## Stream typed rows
+
+Use `.stream()` on a typed read to process rows as they arrive. The adapter
+buffers one block of at most 512 rows. Pass a smaller `chunkSize` for smaller
+blocks. SQLite can allocate additional memory for a large row, a sort or
+another query operation.
+The stream holds its adapter connection until iteration ends or you close
+it. Finish the stream before issuing another command on the same connection.
+Other connections follow SQLite's locking rules while the native read steps.
+`readOnly`, `lockTimeoutMs` and `forUpdate()` follow the SQLite transaction
+rules. SQLite refuses `statementTimeoutMs` because native steps are synchronous.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter } from '@dbsp/adapter-sqlite';
+
+const adapter = createSqliteAdapter(':memory:');
+try {
+  const orm = createOrm({ adapter, schema: schema({ employees: { id: 'integer', name: 'text' } }) });
+  await orm.sql("CREATE TABLE employees (id INT, name TEXT)").all();
+  await orm.insert('employees').values([{ id: 1, name: 'Ada' }, { id: 2, name: 'Bea' }]).execute();
+  const query = orm.select('employees').orderBy('id');
+  for await (const employee of query.stream({ chunkSize: 1 })) {
+    console.log(employee);
+    break;
+  }
+
+  const controller = new AbortController();
+  const stream = query.stream({ chunkSize: 1, signal: controller.signal });
+  await stream.next();
+  controller.abort(new Error('Read canceled'));
+  try {
+    await stream.next();
+    throw new Error('Expected the stream to reject after cancellation');
+  } catch (error) {
+    if (error !== controller.signal.reason) throw error;
+    console.log(error.message);
+  }
+} finally {
+  await adapter.close();
+}
+```
+
+Breaking out of the loop closes the statement before the loop returns. An
+abort closes a stream even when the consumer is paused and rejects iteration
+with the signal's reason. A canceled stream waiting for a hook or connection
+opens no SQLite statement. SQLite finishes a synchronous step already in
+progress first. Borrowed streams yield back to Node between blocks.
+Streaming uses `StatementSync.close()`, available on Node
+24.22.3 and 26.15.1. Use `.all()` to collect the complete result in memory.
+
+On 2026-12-28, a read of 100,000 ordered IDs and 256-byte labels gave the
+medians below across five runs after discarding the first run in each
+configuration. Each cell shows `.all()` / `.stream()` with 512-row blocks.
+Memory is the sampled peak RSS increase during the read.
+
+| Node | Connection | Total time (ms) | First row (ms) | Added peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| 24.22.3 | Borrowed | 227 / 238 | 192 / 14 | 104.5 / 12.9 |
+| 24.22.3 | Worker | 267 / 270 | 227 / 15 | 125.3 / 11.5 |
+| 26.15.1 | Borrowed | 222 / 258 | 174 / 14 | 105.1 / 13.1 |
+| 26.15.1 | Worker | 275 / 310 | 211 / 15 | 134.0 / 17.5 |
+
 ## Run raw SQL, inspect plans and compile offline
 
 `orm.sql(sql, params)` gives trusted, caller-authored SQL to SQLite's native
@@ -1216,7 +1279,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Compiled template and parameter-bind caches | PostgreSQL cached compile/capture APIs | Reuse the capture contract after proving SQLite rendering, parameters and scope | No SQLite capture port |
 | Proxy/compile-only adapter | PostgreSQL compile-only and proxy surfaces | `createSqliteCompileOnlyAdapter()` generates SQL and binds offline | Compile-only available |
 | `orm.sql()` raw SQL | Native PostgreSQL SQL, parameters and explicit outputs | Native SQLite SQL with `?` or `?NNN` binds, native rows and the ORM transaction queue | Available outside managed migrations |
-| Typed `.stream()` | PostgreSQL cursor/FETCH and checked transaction cleanup | Statement iterator with positional decoding, stale-scope checks and native synchronous scheduling | Refused |
+| Typed `.stream()` | PostgreSQL cursor/FETCH and checked transaction cleanup | Statement iterator with bounded pulls, positional decoding and cancellation between native steps | Available for admitted reads |
 | Raw SQL streaming | PostgreSQL raw cursor/stream path | Iterator ownership and cancellation on the managed SQLite handle | Refused |
 
 ### Command line

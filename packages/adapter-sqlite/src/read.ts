@@ -306,11 +306,18 @@ export function readSqliteRows(
 	wildcardGuard: SqliteWildcardGuard | undefined,
 	parameters: Record<string, SqliteValue>,
 ): SqlitePositionalRows {
-	// A wildcard beside named outputs may already have conflicting public keys.
-	if (wildcardGuard) sqliteOutputs(statement.columns(), wildcardGuard);
+	checkSqliteWildcard(statement, wildcardGuard);
 	const rows = statement.all(parameters);
 	// SQLite can reprepare at the first step if another connection changed the schema.
 	return { rows, columns: statement.columns() };
+}
+
+export function checkSqliteWildcard(
+	statement: StatementSync,
+	wildcardGuard: SqliteWildcardGuard | undefined,
+): void {
+	// A wildcard beside named outputs may already have conflicting public keys.
+	if (wildcardGuard) sqliteOutputs(statement.columns(), wildcardGuard);
 }
 
 export interface SqlitePositionalRows {
@@ -322,6 +329,13 @@ export function decodeSqliteRows<T>(
 	{ rows, columns }: SqlitePositionalRows,
 	projection: SqliteReadProjection,
 ): T[] {
+	return rows.map(sqliteRowDecoder<T>(columns, projection));
+}
+
+export function sqliteRowDecoder<T>(
+	columns: readonly StatementColumnMetadata[],
+	projection: SqliteReadProjection,
+): (row: unknown) => T {
 	const hasWildcard = projection.outputs.some(({ kind }) => kind === 'star');
 	const prefix = projection.privatePrefix ?? 0;
 	const decoders = sqliteOutputs(columns, projection).map((item) => ({
@@ -332,7 +346,7 @@ export function decodeSqliteRows<T>(
 		type: item.column && classifySqliteColumn(item.column),
 		windowOutput: 'computed' in item && item.computed === 'window',
 	}));
-	return rows.map((row) => {
+	return (row: unknown) => {
 		if (!Array.isArray(row))
 			throw new Error('SQLite returned an unexpected positional row.');
 		if (row.length !== decoders.length + prefix) {
@@ -360,5 +374,5 @@ export function decodeSqliteRows<T>(
 				],
 			),
 		) as T;
-	});
+	};
 }

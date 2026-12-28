@@ -5,6 +5,10 @@ import {
 	writeDriverError,
 } from './driver-errors.js';
 import { prepareSqliteMetadata } from './metadata-statement.js';
+import {
+	prepareNativeStream,
+	type SqliteStreamRequest,
+} from './native-stream.js';
 import { introspect } from './schema/introspect.js';
 import {
 	assertSafeMigrationWrite,
@@ -57,6 +61,7 @@ export function hasSqliteCode(error: unknown, code: number): boolean {
 }
 
 export class SqliteNative {
+	private readStream: ReturnType<typeof prepareNativeStream> | undefined;
 	private readonly checkedLockTables = new Set<string>();
 	private checkedLockSchemaVersion: number | undefined;
 	private lockReadOnly = false;
@@ -177,6 +182,29 @@ export class SqliteNative {
 
 	commit(): boolean {
 		return this.execInTransaction('COMMIT');
+	}
+
+	openReadStream(inTransaction: boolean, request: SqliteStreamRequest): void {
+		if (this.readStream)
+			throw new Error('A SQLite read stream is already open.');
+		if (inTransaction) {
+			if (!this.isTransaction()) throw new Error(endedTransactionMessage);
+		} else {
+			this.checkRoot();
+		}
+		if (Atomics.load(request.cancellation, 0) !== 0) return;
+		this.readStream = prepareNativeStream(this.database, request);
+	}
+
+	pullReadStream(size: number) {
+		if (!this.readStream) throw new Error('The SQLite read stream is closed.');
+		return this.readStream.pull(size);
+	}
+
+	closeReadStream(): void {
+		const stream = this.readStream;
+		this.readStream = undefined;
+		stream?.close();
 	}
 
 	statement(inTransaction: boolean, request: SqliteStatement) {
