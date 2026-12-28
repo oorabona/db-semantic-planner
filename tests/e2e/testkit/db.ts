@@ -117,6 +117,44 @@ export async function closeTestDb(): Promise<void> {
 	}
 }
 
+function isDatabaseInUseError(error: unknown): boolean {
+	if (typeof error !== 'object' || error === null) return false;
+	const { code, message } = error as { code?: unknown; message?: unknown };
+	return (
+		code === '55006' ||
+		(typeof message === 'string' &&
+			message.includes('is being accessed by other users'))
+	);
+}
+
+/** Drop a disposable database after its client pools have drained. */
+export async function dropTestDatabase(
+	pool: pg.Pool,
+	database: string,
+): Promise<void> {
+	// PostgreSQL can still see closing backends after pool.end(). Give them time
+	// to exit before sending a termination signal that can surface as 57P01.
+	const drop = sql`DROP DATABASE IF EXISTS ${sql.ref(database)}`;
+	for (let attempt = 1; attempt <= 20; attempt++) {
+		try {
+			await drop.execute(pool);
+			return;
+		} catch (error) {
+			if (!isDatabaseInUseError(error)) throw error;
+			if (attempt === 20) break;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+	}
+	await pool.query(
+		`SELECT pg_terminate_backend(pid)
+		   FROM pg_stat_activity
+		  WHERE datname = $1
+		    AND pid <> pg_backend_pid()`,
+		[database],
+	);
+	await drop.execute(pool);
+}
+
 // ============================================================================
 // Schema Management
 // ============================================================================
