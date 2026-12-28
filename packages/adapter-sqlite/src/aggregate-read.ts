@@ -6,10 +6,12 @@ import {
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
+import { compareSqliteDecimals } from './decimal-read.js';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
 } from './values/column-type.js';
+import { sqliteDecimalAggregates } from './values/decimal-aggregates.js';
 import { sqliteIntegerAggregates } from './values/integer-aggregates.js';
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
@@ -64,6 +66,14 @@ export function sqliteAggregateName(name: string | undefined) {
 	}
 }
 
+export function sqliteDecimalAggregateName(node: SqlNode): string | undefined {
+	if (!('FuncCall' in node)) return;
+	const name = outputName(node.FuncCall.funcname?.[0]);
+	return Object.values<string>(sqliteDecimalAggregates).find(
+		(candidate) => candidate === name,
+	);
+}
+
 export function hasSqliteGroupingEquality(type: SqliteColumnType): boolean {
 	return (
 		type.kind === 'integer' ||
@@ -113,7 +123,7 @@ export function sqliteAggregate(
 	const column = star ? undefined : referencedColumn(args[0], lookup);
 	if (call.agg_distinct && column) requireSqliteGrouping(column);
 	let resultType: ColumnIR['type'] = 'bigint';
-	let originalDbType: 'smallint' | undefined;
+	let originalDbType: string | undefined;
 	let sqlName: string = name;
 	if (name !== 'count') {
 		const type = column && classifySqliteColumn(column);
@@ -121,13 +131,18 @@ export function sqliteAggregate(
 		if (
 			!type ||
 			(type.kind !== 'integer' &&
+				type.kind !== 'decimal' &&
 				!(extrema && (type.kind === 'text' || type.kind === 'date')))
 		)
 			throw new InvalidOperationError(
 				'SQLite aggregate',
-				'Use an integer column, or use MIN and MAX with a text or date column.',
+				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
 			);
-		if (extrema) {
+		if (type.kind === 'decimal') {
+			resultType = 'decimal';
+			sqlName = sqliteDecimalAggregates[name];
+			if (extrema) originalDbType = column?.originalDbType;
+		} else if (extrema) {
 			resultType =
 				type.kind === 'integer'
 					? type.bits === 64
@@ -162,10 +177,24 @@ export function sqliteAggregate(
 export function lowerSqliteAggregateCondition(
 	node: SqlNode,
 	lookup: ColumnLookup,
+	decimalReads: boolean,
 ): SqlNode {
+	const admit = (value: SqlNode | undefined) => {
+		const aggregate = sqliteAggregate(value, lookup);
+		if (
+			!decimalReads &&
+			aggregate &&
+			sqliteDecimalAggregateName(aggregate.node)
+		)
+			throw new InvalidOperationError(
+				'SQLite aggregate',
+				'Calculate a decimal aggregate in a separate read before writing.',
+			);
+		return aggregate;
+	};
 	if ('A_Expr' in node && node.A_Expr.lexpr) {
-		const left = sqliteAggregate(node.A_Expr.lexpr, lookup);
-		const right = sqliteAggregate(node.A_Expr.rexpr, lookup);
+		const left = admit(node.A_Expr.lexpr);
+		const right = admit(node.A_Expr.rexpr);
 		if (!left && !right) return node;
 		const leftColumn =
 			left?.result ?? referencedColumn(node.A_Expr.lexpr, lookup);
@@ -182,6 +211,24 @@ export function lowerSqliteAggregateCondition(
 					'Compare two integer values or two text values.',
 				);
 		}
+		const { kind, name, lexpr, rexpr } = node.A_Expr;
+		const operator = outputName(name?.[0]);
+		if (kind === 'AEXPR_OP' && operator && lexpr && rexpr) {
+			const sum = sqliteDecimalAggregates.sum;
+			const comparison =
+				((left &&
+					sqliteDecimalAggregateName(left.node) === sum &&
+					'ParamRef' in rexpr) ||
+					(right &&
+						sqliteDecimalAggregateName(right.node) === sum &&
+						'ParamRef' in lexpr)) &&
+				compareSqliteDecimals(
+					operator,
+					left?.node ?? lexpr,
+					right?.node ?? rexpr,
+				);
+			if (comparison) return comparison;
+		}
 		return {
 			A_Expr: {
 				...node.A_Expr,
@@ -191,7 +238,7 @@ export function lowerSqliteAggregateCondition(
 		};
 	}
 	if ('NullTest' in node && node.NullTest.arg) {
-		const aggregate = sqliteAggregate(node.NullTest.arg, lookup);
+		const aggregate = admit(node.NullTest.arg);
 		if (aggregate)
 			return { NullTest: { ...node.NullTest, arg: aggregate.node } };
 	}
@@ -200,7 +247,7 @@ export function lowerSqliteAggregateCondition(
 			BoolExpr: {
 				...node.BoolExpr,
 				args: node.BoolExpr.args.map((arg) =>
-					lowerSqliteAggregateCondition(arg, lookup),
+					lowerSqliteAggregateCondition(arg, lookup, decimalReads),
 				),
 			},
 		};

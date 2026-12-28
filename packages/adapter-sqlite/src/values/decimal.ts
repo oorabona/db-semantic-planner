@@ -4,6 +4,9 @@ interface DecimalParts {
 	scale: number;
 }
 
+const maxIntegerDigits = 131072;
+const maxFractionDigits = 16383;
+
 function parseDecimal(input: string): DecimalParts | undefined {
 	const match =
 		/^[\t-\r ]*([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?[\t-\r ]*$/i.exec(
@@ -18,7 +21,10 @@ function parseDecimal(input: string): DecimalParts | undefined {
 	if (Math.abs(shift) > 1073741823) return;
 	const scale = fraction.length - shift;
 	const digits = (whole + fraction).replace(/^0+/, '') || '0';
-	if (scale > 16383 || (digits !== '0' && digits.length - scale > 131072))
+	if (
+		scale > maxFractionDigits ||
+		(digits !== '0' && digits.length - scale > maxIntegerDigits)
+	)
 		return;
 	return { negative: sign === '-', digits, scale };
 }
@@ -66,4 +72,70 @@ export function encodeDecimal(
 	}
 	const sign = parts.negative && digits !== '0' ? '-' : '';
 	return sign + formatDecimal(digits, targetScale);
+}
+
+/** Compare canonical spellings without imposing an output scale. */
+export function sameDecimalValue(left: string, right: string): boolean {
+	const trimFraction = (value: string) => {
+		const point = value.indexOf('.');
+		if (point === -1) return value;
+		let end = value.length;
+		while (end > point + 1 && value[end - 1] === '0') end--;
+		return value.slice(0, end === point + 1 ? point : end);
+	};
+	return trimFraction(left) === trimFraction(right);
+}
+
+/** Read a value already in the canonical text format. */
+export function readDecimalCoefficient(
+	text: string,
+): { coefficient: bigint; scale: number } | undefined {
+	const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?$/.exec(text);
+	if (!match || match[0] !== text) return;
+	const [, sign = '', whole = '', fraction = ''] = match;
+	if (whole.length > maxIntegerDigits || fraction.length > maxFractionDigits)
+		return;
+	const coefficient = BigInt(sign + whole + fraction);
+	if (coefficient === 0n && sign) return;
+	return { coefficient, scale: fraction.length };
+}
+
+export function formatDecimalCoefficient(
+	coefficient: bigint,
+	scale: number,
+): string {
+	const sign = coefficient < 0n ? '-' : '';
+	return (
+		sign +
+		formatDecimal(String(coefficient < 0n ? -coefficient : coefficient), scale)
+	);
+}
+
+function leadingGroup(value: bigint, scale: number) {
+	if (value === 0n) return { weight: 0, digit: 0 };
+	const digits = String(value);
+	const weight = Math.floor((digits.length - scale - 1) / 4);
+	const width = digits.length - scale - 4 * weight;
+	return { weight, digit: Number(digits.slice(0, width).padEnd(width, '0')) };
+}
+
+export function averageDecimal(
+	sum: bigint,
+	count: bigint,
+	scale: number,
+): string | null {
+	if (count === 0n) return null;
+	const magnitude = sum < 0n ? -sum : sum;
+	// PostgreSQL chooses the division scale from the leading base-10000 digits.
+	const numerator = leadingGroup(magnitude, scale);
+	const denominator = leadingGroup(count, 0);
+	const weight =
+		numerator.weight -
+		denominator.weight -
+		Number(numerator.digit <= denominator.digit);
+	const resultScale = Math.min(1000, Math.max(scale, 16 - 4 * weight));
+	const dividend = magnitude * 10n ** BigInt(Math.max(0, resultScale - scale));
+	const divisor = count * 10n ** BigInt(Math.max(0, scale - resultScale));
+	const rounded = (2n * dividend + divisor) / (2n * divisor);
+	return formatDecimalCoefficient(sum < 0n ? -rounded : rounded, resultScale);
 }

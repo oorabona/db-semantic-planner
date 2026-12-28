@@ -10,8 +10,16 @@ import {
 	sqlResTarget,
 	typeCast,
 } from '@dbsp/adapter-pgsql/internal';
+import {
+	exactDecimalOperand,
+	fixedDecimalEqualityOperand,
+} from './decimal-read.js';
 import { prepareSqliteMetadata } from './metadata-statement.js';
 import { classifySqliteColumn } from './values/column-type.js';
+import {
+	registerSqliteDecimalAggregates,
+	sqliteDecimalAggregates,
+} from './values/decimal-aggregates.js';
 import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
 import {
 	registerSqliteIntegerAggregates,
@@ -105,6 +113,7 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 			([functionName, callback]) => [functionName, callback.length] as const,
 		),
 		...Object.values(sqliteIntegerAggregates).map((name) => [name, 1] as const),
+		...Object.values(sqliteDecimalAggregates).map((name) => [name, 1] as const),
 	];
 	for (const [functionName, arity] of signatures) {
 		if (
@@ -134,6 +143,7 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 		);
 	}
 	registerSqliteIntegerAggregates(database);
+	registerSqliteDecimalAggregates(database);
 }
 
 export function sqliteJsonbKey(value: unknown): string | null {
@@ -216,7 +226,7 @@ function likePattern(
 
 export const sqliteCompilerDialect: CompilerDialect = {
 	render: deparseSqlite,
-	encodeComparison: encodeSqliteOperand,
+	encodeComparison: { parameter: encodeSqliteOperand },
 	emitRowLocks: false,
 	compileDistinctOnAlias(column, targets) {
 		if (
@@ -265,8 +275,15 @@ export const sqliteCompilerDialect: CompilerDialect = {
 		]);
 	},
 	compileMembership(left, column, values, negated, bind) {
+		const type = classifySqliteColumn(column);
 		const json = JSON.stringify(
 			Array.from(values, (value) => {
+				if (type.kind === 'decimal' && type.scale !== undefined) {
+					const decimal = exactDecimalOperand(value ?? null);
+					return decimal === null
+						? null
+						: fixedDecimalEqualityOperand(decimal, type.scale);
+				}
 				const encoded = encodeSqliteOperand(column, value ?? null);
 				if (typeof encoded === 'bigint') return String(encoded);
 				if (encoded instanceof Uint8Array)
@@ -275,7 +292,7 @@ export const sqliteCompilerDialect: CompilerDialect = {
 			}),
 		);
 		const sqlValue = sqlColumnRef(queryLocal('value'));
-		const { kind } = classifySqliteColumn(column);
+		const { kind } = type;
 		let projectedValue = sqlValue;
 		if (kind === 'integer' || kind === 'boolean')
 			projectedValue = typeCast(sqlValue, 'integer');

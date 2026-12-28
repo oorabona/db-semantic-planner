@@ -13,6 +13,10 @@ import {
 import { InvalidOperationError, isSqlRaw } from '@dbsp/core';
 import type { BatchValuesJoinPayload, ColumnIR } from '@dbsp/types';
 import { isIssuedValue } from '@dbsp/types/internal';
+import {
+	exactDecimalOperand,
+	fixedDecimalEqualityOperand,
+} from './decimal-read.js';
 import { foldSqliteIdentifier } from './names.js';
 import { unsupportedCollation } from './schema/feature-admission.js';
 import {
@@ -210,7 +214,7 @@ export function compileSqliteUpdateRange(
 			if (!matchNames.has(column.name)) return [];
 			if (
 				unsupportedCollation(column.collation) ||
-				type.kind === 'decimal' ||
+				(type.kind === 'decimal' && type.scale === undefined) ||
 				type.kind === 'json' ||
 				type.kind === 'jsonb' ||
 				type.kind === 'list'
@@ -225,11 +229,18 @@ export function compileSqliteUpdateRange(
 	);
 	const seen = new Map<string, number>();
 	const rows = values.map((value, row) => {
-		const cells = fields.map(({ column, type }, index) =>
-			matchNames.has(column.name)
-				? encodeSqliteOperand(column, value[index])
-				: encodeSqliteValue(column, value[index], type),
-		);
+		const cells = fields.map(({ column, type }, index) => {
+			const input = value[index];
+			if (!matchPositions.has(index))
+				return encodeSqliteValue(column, input, type);
+			if (type.kind === 'decimal' && type.scale !== undefined) {
+				const decimal = exactDecimalOperand(input ?? null);
+				return decimal === null
+					? null
+					: fixedDecimalEqualityOperand(decimal, type.scale);
+			}
+			return encodeSqliteOperand(column, input);
+		});
 		const key = JSON.stringify(
 			cells.filter((_, index) => matchPositions.has(index)).map(transportCell),
 		);
