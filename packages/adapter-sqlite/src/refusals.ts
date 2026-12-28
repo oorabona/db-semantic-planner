@@ -6,8 +6,10 @@ import {
 	issuedValueMark,
 	SUBQUERY_EXPRESSION_BRAND,
 } from '@dbsp/types/internal';
+import { isSqliteListOperator } from './json-predicates.js';
 
 export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
+	const listCasts = new WeakSet<object>();
 	forEachIntentNode(intent, isQuery, (node) => {
 		const read = (key: string): unknown =>
 			Object.getOwnPropertyDescriptor(node, key)?.value;
@@ -19,6 +21,29 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 				);
 		}
 		const kind = read('kind');
+		const operator = read('operator');
+		if (typeof operator === 'string' && isSqliteListOperator(operator)) {
+			const operands = read('operands');
+			const right =
+				kind === 'customOp'
+					? read('right')
+					: kind === 'operator' && Array.isArray(operands)
+						? operands[1]
+						: undefined;
+			if (
+				right &&
+				typeof right === 'object' &&
+				Object.getOwnPropertyDescriptor(right, 'kind')?.value === 'cast'
+			) {
+				const argument =
+					Object.getOwnPropertyDescriptor(right, 'expression')?.value ??
+					Object.getOwnPropertyDescriptor(right, 'expr')?.value;
+				const argumentKind =
+					argument && Object.getOwnPropertyDescriptor(argument, 'kind')?.value;
+				if (argumentKind === 'param' || argumentKind === 'parameter')
+					listCasts.add(right);
+			}
+		}
 		if (kind === 'window') {
 			throw new InvalidOperationError(
 				'window expression',
@@ -44,7 +69,8 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 			kind === 'unnestCte' ||
 			(kind === 'cast' &&
 				typeof typeName === 'string' &&
-				declaresPostgresArray(typeName)) ||
+				declaresPostgresArray(typeName) &&
+				!listCasts.has(node)) ||
 			(read('function') === 'array_agg' &&
 				(kind === 'aggregate' || typeof read('field') === 'string')) ||
 			((kind === 'customFn' || kind === 'call') &&

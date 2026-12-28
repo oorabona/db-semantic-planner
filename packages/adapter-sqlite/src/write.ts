@@ -373,7 +373,12 @@ export function compileSqliteWrite(
 		intent.type === 'upsert' && intent.values.length > 1
 			? intent.table
 			: undefined;
-	const deps = sqliteMutationCompiler(options, upsertTarget);
+	const deps = sqliteMutationCompiler(
+		options,
+		upsertTarget,
+		undefined,
+		intent.type === 'update' || intent.type === 'delete',
+	);
 	const table = deps.model.getTable(intent.table);
 	if (!table)
 		throw new InvalidOperationError(

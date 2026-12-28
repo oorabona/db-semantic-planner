@@ -14,6 +14,11 @@ import {
 	exactDecimalOperand,
 	fixedDecimalEqualityOperand,
 } from './decimal-read.js';
+import {
+	isSqliteListOperator,
+	sqliteJsonbKeyPredicate,
+	sqliteListPredicate,
+} from './json-predicates.js';
 import { prepareSqliteMetadata } from './metadata-statement.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import {
@@ -28,7 +33,9 @@ import {
 import { encodeJson, isWellFormedText } from './values/json.js';
 import {
 	containsSqliteJsonb,
+	equalSqliteJsonb,
 	extractSqliteJsonb,
+	normalizeSqliteJsonb,
 } from './values/jsonb-read.js';
 
 const unicodeLowerName = 'dbsp_unicode_lower';
@@ -39,6 +46,8 @@ export const sqliteJsonbFunctions = {
 	extract: 'dbsp_jsonb_extract',
 	text: 'dbsp_jsonb_text',
 	contains: 'dbsp_jsonb_contains',
+	equal: 'dbsp_jsonb_equal',
+	normalize: 'dbsp_jsonb_normalize',
 } as const;
 
 export function registerSqliteReadFunctions(database: DatabaseSync): void {
@@ -90,6 +99,8 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 				);
 			return 1;
 		},
+		[sqliteJsonbFunctions.equal]: equalSqliteJsonb,
+		[sqliteJsonbFunctions.normalize]: normalizeSqliteJsonb,
 		[sqliteDecimalAtScale]: (value: unknown, declaration: unknown) => {
 			if (typeof declaration !== 'string')
 				throw new TypeError('A retained decimal needs a target declaration.');
@@ -164,6 +175,12 @@ export function sqliteJsonbKey(value: unknown): string | null {
 	return key;
 }
 
+export function sqliteJsonbTextKey(value: unknown): string | null {
+	if (value !== null && value !== undefined && typeof value !== 'string')
+		throw new TypeError('Use a text argument for SQLite JSONB key existence.');
+	return sqliteJsonbKey(value);
+}
+
 export function sqliteJsonbOperand(value: unknown): string | null {
 	if (value === null || value === undefined) return null;
 	const document = encodeJson(value, true);
@@ -226,7 +243,24 @@ function likePattern(
 
 export const sqliteCompilerDialect: CompilerDialect = {
 	render: deparseSqlite,
-	encodeComparison: { parameter: encodeSqliteOperand },
+	encodeComparison: {
+		parameter: encodeSqliteOperand,
+		listPredicate(operator, left, column, value, bind) {
+			if (
+				!isSqliteListOperator(operator) ||
+				classifySqliteColumn(column).kind !== 'list'
+			)
+				return;
+			const qualifier =
+				'ColumnRef' in left ? left.ColumnRef.fields?.at(-2) : undefined;
+			return sqliteListPredicate(
+				operator,
+				left,
+				bind(encodeSqliteOperand(column, value)),
+				qualifier && 'String' in qualifier ? qualifier.String.sval : undefined,
+			);
+		},
+	},
 	emitRowLocks: false,
 	compileDistinctOnAlias(column, targets) {
 		if (
@@ -239,6 +273,19 @@ export const sqliteCompilerDialect: CompilerDialect = {
 		}
 	},
 	compileJsonOperator(operator, left, right, parameters) {
+		if (operator === '?') {
+			const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
+			if (bound !== undefined)
+				parameters[bound - 1] = sqliteJsonbTextKey(parameters[bound - 1]);
+			const qualifier =
+				'ColumnRef' in left ? left.ColumnRef.fields?.at(-2) : undefined;
+			return sqliteJsonbKeyPredicate(
+				operator,
+				left,
+				right,
+				qualifier && 'String' in qualifier ? qualifier.String.sval : undefined,
+			);
+		}
 		if (operator === '->' || operator === '->>') {
 			const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
 			if (bound !== undefined) {

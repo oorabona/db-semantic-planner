@@ -4796,7 +4796,7 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 			ids.where(op('<@', data, cast(param('{}'), 'jsonb'))).all(),
 		).rejects.toThrow('Put the JSONB column on the left of @>');
 		await expect(
-			ids.where(op('=', data, cast(param('{}'), 'jsonb'))).all(),
+			ids.where(op('<', data, cast(param('{}'), 'jsonb'))).all(),
 		).rejects.toThrow('Use ->> to extract and compare');
 		await expect(
 			ids.where(op('&&', exprRef('tags'), param(['x']))).all(),
