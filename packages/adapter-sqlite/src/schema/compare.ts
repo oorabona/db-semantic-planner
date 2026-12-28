@@ -17,6 +17,7 @@ import { classifySqliteColumn } from '../values/column-type.js';
 import { generateDDL, lookupIndexBase, schemaIndexes } from './ddl.js';
 import { renderDefault } from './defaults.js';
 import {
+	decimalKeyWarning,
 	primaryColumns,
 	type SqliteIntrospectedModel,
 	type SqliteSchemaWarning,
@@ -26,8 +27,10 @@ import {
 	expressionSql,
 	keySignature,
 	quoteIdentifier,
+	quoteText,
 	renderCheck,
 	sqliteName,
+	textOrNullDefault,
 	trimSqliteWhitespace,
 } from './sql.js';
 import { columnStorage, guardName, readColumnType } from './storage.js';
@@ -154,6 +157,11 @@ export function compareSqliteCatalogue(
 	for (const [key, table] of authored) {
 		if (blocked.has(key)) continue;
 		const found = live.get(key);
+		const decimalKey = found && decimalKeyWarning(found);
+		if (decimalKey) {
+			refuse(decimalKey.table, decimalKey.reason, decimalKey.object);
+			continue;
+		}
 		const facts = found && observed.sqlite.get(found.name);
 		const address = addressOf(addresses, table.name);
 		const checks = storageChecks(table, address);
@@ -300,6 +308,11 @@ function defaultSql(
 	const text = trimSqliteWhitespace(sql);
 	if (sqliteName(text) === 'null') return { sql: 'NULL' };
 	const type = classifySqliteColumn(column);
+	if (type.kind === 'decimal' && type.scale !== undefined) {
+		const literal = textOrNullDefault(text);
+		if (literal !== undefined)
+			return { sql: literal === null ? 'NULL' : quoteText(literal) };
+	}
 	if (type.kind === 'integer' || type.kind === 'boolean') {
 		const integer =
 			/^([+-]?)[\t\n\f\r ]*(\d+)$/.exec(text) ??

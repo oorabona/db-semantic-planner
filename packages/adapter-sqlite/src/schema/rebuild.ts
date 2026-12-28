@@ -1,5 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CheckConstraintIR, ForeignKeyIR, TableIR } from '@dbsp/types';
+import { sqliteDecimalAtScale } from '../dialect.js';
+import { prepareSqliteMetadata } from '../metadata-statement.js';
 import type { SqliteSchemaDiff } from './compare.js';
 import {
 	type ColumnRow,
@@ -20,6 +22,7 @@ import {
 	keySignature,
 	qualifySchemaDefinition,
 	quoteIdentifier,
+	quoteText,
 	readTableSql,
 	sqliteAffinity,
 	sqliteName,
@@ -27,6 +30,7 @@ import {
 	tableClause,
 	tableDefinitions,
 } from './sql.js';
+import { readColumnType } from './storage.js';
 
 type Change = SqliteSchemaDiff['changes'][number];
 
@@ -504,7 +508,29 @@ function multiset(table: string, columns: readonly string[]) {
 		const name = quoteIdentifier(column);
 		return [`typeof(${name})`, `${name} COLLATE BINARY`];
 	});
-	return `SELECT ${terms.join(', ')}, count(*) FROM ${mainAddress(table)} GROUP BY ${terms.join(', ')}`;
+	return `SELECT ${terms.join(', ')}, count(*) FROM ${table} GROUP BY ${terms.join(', ')}`;
+}
+
+function rescaledColumns(
+	source: readonly ColumnRow[],
+	target: readonly ColumnRow[],
+): ReadonlyMap<string, string> {
+	const unscaled = new Set(
+		source
+			.filter(({ type }) => readColumnType(type)?.originalDbType === 'numeric')
+			.map(({ name }) => name),
+	);
+	const columns = new Map<string, string>();
+	for (const { name, type } of target) {
+		const declaration = readColumnType(type)?.originalDbType;
+		if (!unscaled.has(name) || !declaration?.startsWith('numeric(')) continue;
+		const field = quoteIdentifier(name);
+		columns.set(
+			field,
+			`${sqliteDecimalAtScale}(${field}, ${quoteText(declaration)}) AS ${field}`,
+		);
+	}
+	return columns;
 }
 
 function copyAndVerify(
@@ -548,24 +574,30 @@ function copyAndVerify(
 			plan.table,
 			'there is no retained row address or value to copy',
 		);
+	const rescaled = rescaledColumns(source.fields, copy.fields);
+	const original = mainAddress(plan.table);
+	const sourceRows = rescaled.size
+		? `(SELECT ${input.map((field) => rescaled.get(field) ?? `${field} AS ${field}`).join(', ')} FROM ${original})`
+		: original;
 	database.exec(
-		`INSERT OR ABORT INTO ${mainAddress(scratch)} (${output.join(', ')}) SELECT ${input.join(', ')} FROM ${mainAddress(plan.table)}`,
+		`INSERT OR ABORT INTO ${mainAddress(scratch)} (${output.join(', ')}) SELECT ${input.join(', ')} FROM ${sourceRows}`,
 	);
 	let mismatch: string;
 	if (key.length) {
 		const match = [...key, ...plan.retained.map(valueMatch)].join(' AND ');
-		mismatch = `SELECT 1 FROM ${mainAddress(plan.table)} AS source WHERE NOT EXISTS (SELECT 1 FROM ${mainAddress(scratch)} AS copy WHERE ${match})`;
+		mismatch = `SELECT 1 FROM ${sourceRows} AS source WHERE NOT EXISTS (SELECT 1 FROM ${mainAddress(scratch)} AS copy WHERE ${match})`;
 	} else {
-		const before = multiset(plan.table, plan.retained);
-		const after = multiset(scratch, plan.retained);
+		const before = multiset(sourceRows, plan.retained);
+		const after = multiset(mainAddress(scratch), plan.retained);
 		mismatch = `SELECT 1 WHERE EXISTS (${before} EXCEPT ${after}) OR EXISTS (${after} EXCEPT ${before})`;
 	}
-	const proof = database
-		.prepare(`
+	const proof = prepareSqliteMetadata(
+		database,
+		`
 		SELECT (SELECT count(*) FROM ${mainAddress(plan.table)}) =
 			(SELECT count(*) FROM ${mainAddress(scratch)}) AND NOT EXISTS (${mismatch}) AS identical
-	`)
-		.get();
+	`,
+	).get();
 	if (proof?.identical !== 1)
 		refuse(
 			plan.table,

@@ -1,4 +1,4 @@
-import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { ModelIRImpl } from '@dbsp/core';
 import type {
 	ColumnIR,
@@ -8,7 +8,9 @@ import type {
 	OnDeleteAction,
 	TableIR,
 } from '@dbsp/types';
+import { prepareSqliteMetadata } from '../metadata-statement.js';
 import { classifySqliteColumn } from '../values/column-type.js';
+import { encodeDecimal } from '../values/decimal.js';
 import { readDefault } from './defaults.js';
 import {
 	keySignature,
@@ -18,6 +20,7 @@ import {
 	requireMain,
 	type SqliteSchemaOptions,
 	sqliteName,
+	textOrNullDefault,
 } from './sql.js';
 import { columnStorage, guardName, readColumnType } from './storage.js';
 
@@ -107,7 +110,7 @@ export function introspect(
 	requireMain(options);
 	const restoreDeferred =
 		!database.isTransaction &&
-		catalogueStatement(database, 'PRAGMA defer_foreign_keys').get()
+		prepareSqliteMetadata(database, 'PRAGMA defer_foreign_keys').get()
 			?.defer_foreign_keys === 1;
 	// Refuse before entering a transaction if the caller's authorizer would
 	// prevent re-enabling a setting that the outermost RELEASE resets.
@@ -144,16 +147,6 @@ export function introspect(
 
 const SQLITE_AUTH = 23;
 
-function catalogueStatement(
-	database: DatabaseSync,
-	sql: string,
-): StatementSync {
-	const statement = database.prepare(sql);
-	statement.setReturnArrays(false);
-	statement.setReadBigInts(false);
-	return statement;
-}
-
 export function pragma<Row>(
 	database: DatabaseSync,
 	name:
@@ -168,7 +161,7 @@ export function pragma<Row>(
 	// named pragma_table_xinfo can shadow the table-valued alternative.
 	const argument = object === undefined ? '' : `(${quoteText(object)})`;
 	try {
-		const statement = catalogueStatement(
+		const statement = prepareSqliteMetadata(
 			database,
 			`PRAGMA main.${name}${argument}`,
 		);
@@ -190,7 +183,7 @@ export function pragma<Row>(
 function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 	const objects: SqliteCatalogueObject[] = [];
 	const sql = new Map<string, string>();
-	for (const { type, name, tbl_name, sql: definition } of catalogueStatement(
+	for (const { type, name, tbl_name, sql: definition } of prepareSqliteMetadata(
 		database,
 		"SELECT type, name, tbl_name, sql FROM main.sqlite_schema WHERE type IN ('table', 'view', 'index') ORDER BY name",
 	).all()) {
@@ -702,6 +695,46 @@ export function primaryColumns(table: TableIR): readonly string[] {
 	return typeof table.primaryKey === 'string'
 		? [table.primaryKey]
 		: (table.primaryKey ?? []);
+}
+
+export function decimalKeyWarning(
+	table: TableIR,
+): SqliteSchemaWarning | undefined {
+	const keys = new Set(
+		[
+			...primaryColumns(table),
+			...(table.uniqueConstraints ?? []).flatMap(({ columns }) => columns),
+			...table.indexes
+				.filter(({ unique }) => unique)
+				.flatMap(({ columns }) => columns),
+			...table.foreignKeys.flatMap(({ columns }) => columns),
+		].map(sqliteName),
+	);
+	for (const column of table.columns) {
+		if (!column.unique && !keys.has(sqliteName(column.name))) continue;
+		const reason = decimalKeyProblem(column);
+		if (reason) return { table: table.name, object: column.name, reason };
+	}
+}
+
+function decimalKeyProblem(column: ColumnIR): string | undefined {
+	const type = classifySqliteColumn(column);
+	if (type.kind !== 'decimal') return;
+	if (type.scale === undefined)
+		return 'A decimal key needs a declared scale. Declare a scale such as numeric(12,2).';
+	const fallback = column.default;
+	if (fallback === null || typeof fallback !== 'object' || !('sql' in fallback))
+		return;
+	const literal =
+		typeof fallback.sql === 'string'
+			? textOrNullDefault(fallback.sql)
+			: undefined;
+	if (literal === null) return;
+	if (
+		literal === undefined ||
+		encodeDecimal(literal, type.precision, type.scale) !== literal
+	)
+		return 'A decimal key SQL default must be canonical fixed-scale text. Use a decimal value as the default.';
 }
 
 export function hasUniqueKey(

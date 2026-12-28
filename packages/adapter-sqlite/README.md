@@ -47,12 +47,23 @@ declarations, raw default text and generated storage CHECKs remain in
 `sqlite` alongside the ordinary model. A table with an unread column is
 present in those facts even when it is absent from the model's `tables`.
 
+Decimal columns in primary keys, unique constraints, unique indexes and
+foreign keys require a declared scale such as `numeric(12,2)`. The adapter
+encodes writes and literal defaults as fixed-scale text. When a migration adds
+a scale to an unscaled decimal column, the rebuild encodes the copied values
+at the declared scale and rolls back if the new key would contain duplicates.
+For a SQL default on a decimal key, use a canonical text literal such as
+`'1.00'` for `numeric(12,2)`. Schema generation and migration refuse unscaled
+decimal keys and SQL defaults whose representation cannot be verified. Check
+mode also reports these in existing managed tables.
+
 `compareSchemata` reports structural changes from an authored model and a
 snapshot produced by `introspect`. Check both `changes` and `refusals` before
 treating a schema as aligned. A refusal names the table affected by an unread
-fact or an occupied SQLite name. Advisory warnings identify native table modes,
-rowid generation and conflict policies the snapshot observed. The comparison
-uses the captured data and can run after closing the connection.
+fact, an unsupported declaration or an occupied SQLite name. Advisory warnings
+identify native table modes, rowid generation and conflict policies the snapshot
+observed. The comparison uses the captured data and can run after closing the
+connection.
 
 A translated `now()` uses SQLite's statement clock, so two writes in one
 transaction can receive different times. Generated clock values use six
@@ -145,9 +156,10 @@ plan shows a `rebuild_table` step. Apply creates a replacement, copies the
 rows, and checks their SQLite values and storage classes before releasing the
 original. It preserves compatible indexes, triggers, and views. A named
 `SqliteMigrateRefusalError` identifies a dependency whose behavior cannot
-be verified. For a type conversion that changes stored values, stage those
-values in a separate application migration. If the same table needs an early
-replacement and another replacement to retire a column, use two migrations.
+be verified. For conversions that change stored values, the rebuild handles
+adding a decimal scale as described above. Stage other value conversions in a
+separate application migration. If the same table needs an early replacement
+and another replacement to retire a column, use two migrations.
 
 A step needs an `id`, a `digest`, and a `phase` of `before-generated-ddl`
 or `after-generated-ddl`. The `after-generated-ddl` phase runs before the
@@ -221,13 +233,15 @@ custom types and single-precision floats, with the column and type in the error.
 
 ## Borrow a connection
 
-Build the package, then run this example from within the workspace.
+Build the package, then run this example from within the workspace. Node 24.4
+or later supports the connection-level `readBigInts` option used here.
 
 ```ts
+import { DatabaseSync } from 'node:sqlite';
 import { createOrm, like, schema } from '@dbsp/core';
-import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+import { createSqliteAdapter } from '@dbsp/adapter-sqlite';
 
-const database = openSqliteDatabase();
+const database = new DatabaseSync(':memory:', { readBigInts: true });
 try {
   database.exec('CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT)');
   const definition = schema({
@@ -244,8 +258,11 @@ try {
 ```
 
 Use the `main` database with UTF-8 encoding, binary text columns and foreign
-keys enabled. Give the adapter exclusive use of the borrowed handle while its
-operations are in progress. Use the callback's `tx` and await its operations.
+keys enabled. Keep the connection's `returnArrays` option at `false`. Give the
+adapter exclusive use of the borrowed handle while its operations are in
+progress. Use the callback's `tx` and await its operations.
+The adapter reads its own metadata independently of the connection's
+`readBigInts` default. Your statements retain the mode you chose.
 An authorizer installed on that handle must allow the adapter's transaction
 statements and PRAGMAs.
 Two transactions on the same connection run one at a time, and nested

@@ -688,6 +688,24 @@ export function portableDefault(sql: string): string | undefined {
 	return undefined;
 }
 
+export function textOrNullDefault(sql: string): string | null | undefined {
+	const tokens = tokenize(sql);
+	let start = 0;
+	let end = tokens.length - 1;
+	while (
+		start < end &&
+		punctuation(tokens[start], '(') &&
+		punctuation(tokens[end], ')')
+	) {
+		start++;
+		end--;
+	}
+	if (start !== end) return;
+	const literal = tokens[start];
+	if (literal?.kind === 'string') return literal.value;
+	if (word(literal, 'null')) return null;
+}
+
 /** Limit an authored fragment to one expression without interpreting its SQL. */
 export function expressionSql(sql: string): string {
 	const tokens = tokenize(sql);
