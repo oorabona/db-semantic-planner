@@ -14,6 +14,19 @@ interface IntegerState {
 	count: bigint;
 }
 
+function changeIntegerState(
+	state: IntegerState,
+	value: SQLOutputValue,
+	delta: bigint,
+): IntegerState {
+	if (value === null) return state;
+	if (typeof value !== 'bigint')
+		throw new TypeError('SQLite integer aggregates require integer storage.');
+	state.sum += value * delta;
+	state.count += delta;
+	return state;
+}
+
 function leadingGroup(value: bigint) {
 	const digits = String(value);
 	const weight = Math.floor((digits.length - 1) / 4);
@@ -44,14 +57,10 @@ export function registerSqliteIntegerAggregates(database: DatabaseSync): void {
 	const accumulator = {
 		start: (): IntegerState => ({ sum: 0n, count: 0n }),
 		step(state: IntegerState, value: SQLOutputValue): IntegerState {
-			if (value === null) return state;
-			if (typeof value !== 'bigint')
-				throw new TypeError(
-					'SQLite integer aggregates require integer storage.',
-				);
-			state.sum += value;
-			state.count += 1n;
-			return state;
+			return changeIntegerState(state, value, 1n);
+		},
+		inverse(state: IntegerState, value: SQLOutputValue): IntegerState {
+			return changeIntegerState(state, value, -1n);
 		},
 		useBigIntArguments: true,
 		directOnly: true,

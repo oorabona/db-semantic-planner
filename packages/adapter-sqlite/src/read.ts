@@ -22,7 +22,12 @@ export type SqliteReadOutput =
 			readonly js?: ColumnIR['js'];
 			readonly output: string;
 			readonly sourceTable?: string;
-			readonly computed?: 'json' | 'aggregate' | 'scalar' | 'expression';
+			readonly computed?:
+				| 'json'
+				| 'aggregate'
+				| 'scalar'
+				| 'expression'
+				| 'window';
 	  };
 
 type NamedOutput = { readonly kind: 'value'; readonly output: string };
@@ -92,7 +97,9 @@ export function withSqliteReadOptions(
 			if (!target.requestedRead) return output;
 			const type = classifySqliteColumn(output.column);
 			if (
-				(output.computed === 'aggregate' || output.computed === 'scalar') &&
+				(output.computed === 'aggregate' ||
+					output.computed === 'scalar' ||
+					output.computed === 'window') &&
 				target.requestedRead.option === 'written'
 			) {
 				if (
@@ -101,7 +108,7 @@ export function withSqliteReadOptions(
 					(type.kind === 'decimal' && target.requestedRead.decimal === 'bigint')
 				)
 					throw new TypeError(
-						`Invalid numeric read option for SQLite aggregate output "${output.output}".`,
+						`Invalid numeric read option for SQLite ${output.computed === 'window' ? 'window' : 'aggregate'} output "${output.output}".`,
 					);
 			}
 			const js =
@@ -122,9 +129,12 @@ function readValue(
 	outputKey: string,
 	js: ColumnIR['js'],
 	value: SQLOutputValue,
+	windowOutput = false,
 ): unknown {
 	if (value === null) return null;
-	const context = { table, column: column.name, outputKey };
+	const context = windowOutput
+		? { outputKey }
+		: { table, column: column.name, outputKey };
 	const fail = (cause?: unknown): never => {
 		throw new TypeError(
 			`Invalid SQLite ${type.kind} storage for "${table}.${column.name}".`,
@@ -135,11 +145,20 @@ function readValue(
 		case 'integer':
 			if (typeof value !== 'bigint') return fail();
 			if (type.bits === 64) {
-				return convertDeclaredNumericReadValue(
-					String(value),
-					{ js: js ?? 'bigint' },
-					context,
-				);
+				const target = js ?? 'bigint';
+				try {
+					return convertDeclaredNumericReadValue(
+						String(value),
+						{ js: target },
+						context,
+					);
+				} catch (cause) {
+					if (!windowOutput) throw cause;
+					throw new RangeError(
+						`Cannot convert SQLite bigint output "${outputKey}" to ${target}.`,
+						{ cause },
+					);
+				}
 			}
 			if (
 				value < (type.bits === 16 ? -32768n : -2147483648n) ||
@@ -311,6 +330,7 @@ export function decodeSqliteRows<T>(
 		js: ('js' in item ? item.js : undefined) ?? item.column?.js,
 		sourceTable: 'sourceTable' in item ? item.sourceTable : undefined,
 		type: item.column && classifySqliteColumn(item.column),
+		windowOutput: 'computed' in item && item.computed === 'window',
 	}));
 	return rows.map((row) => {
 		if (!Array.isArray(row))
@@ -323,19 +343,22 @@ export function decodeSqliteRows<T>(
 			);
 		}
 		return Object.fromEntries(
-			decoders.map(({ column, js, type, output, sourceTable }, index) => [
-				output,
-				column && type
-					? readValue(
-							sourceTable ?? projection.table.name,
-							column,
-							type,
-							output,
-							js,
-							row[index + prefix],
-						)
-					: row[index + prefix],
-			]),
+			decoders.map(
+				({ column, js, type, output, sourceTable, windowOutput }, index) => [
+					output,
+					column && type
+						? readValue(
+								sourceTable ?? projection.table.name,
+								column,
+								type,
+								output,
+								js,
+								row[index + prefix],
+								windowOutput,
+							)
+						: row[index + prefix],
+				],
+			),
 		) as T;
 	});
 }
