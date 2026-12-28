@@ -141,6 +141,10 @@ function readValue(
 	}
 }
 
+function disambiguatedBase(name: string): string | undefined {
+	return name.match(/^(.*):\d+$/s)?.[1];
+}
+
 function sqliteDecoders(
 	statement: StatementSync,
 	{ table, outputs: projection, privatePrefix = 0 }: SqliteReadProjection,
@@ -170,7 +174,9 @@ function sqliteDecoders(
 			? new Set(
 					physical
 						.slice(0, privatePrefix + from)
-						.map(({ name }) => foldSqliteIdentifier(name)),
+						.map(({ name }) =>
+							foldSqliteIdentifier(disambiguatedBase(name) ?? name),
+						),
 				)
 			: undefined;
 		return origins.slice(from, offset).map((origin) => {
@@ -180,7 +186,7 @@ function sqliteDecoders(
 				foldSqliteIdentifier(origin.table) === tableIdentity
 					? origin.column
 					: null;
-			const base = origin.name.match(/^(.*):\d+$/s)?.[1];
+			const base = preceding && disambiguatedBase(origin.name);
 			if (
 				rootColumn === null &&
 				base !== undefined &&

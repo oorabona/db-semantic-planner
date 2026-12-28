@@ -146,8 +146,7 @@ describe('NQL text surface dialect capability gates', () => {
 		).toThrow(new Error('JSON operators are not supported by this adapter'));
 	});
 
-	it('keeps the native JSON gate when a compiler dialect declines containment', () => {
-		const report = planQuery(jsonIntent, db.model);
+	it('keeps the native JSON gate when a compiler dialect declines containment or extraction', () => {
 		const declaredNames = createDeclaredNameResolver(
 			createPgPhysicalModel({
 				mode: 'logical',
@@ -156,8 +155,8 @@ describe('NQL text surface dialect capability gates', () => {
 				dbCasing: 'preserve',
 			}),
 		);
-		const compile = (supportsJsonOperators: boolean) =>
-			compileSelect(report, undefined, {
+		const compile = (intent: QueryIntent, supportsJsonOperators: boolean) =>
+			compileSelect(planQuery(intent, db.model), undefined, {
 				model: db.model,
 				declaredNames,
 				schemaName: undefined,
@@ -169,14 +168,32 @@ describe('NQL text surface dialect capability gates', () => {
 					compileJsonOperator: () => undefined,
 				},
 			});
-		expect(() => compile(false)).toThrow(
+		expect(() => compile(jsonIntent, false)).toThrow(
 			'JSON operators are not supported by this adapter',
 		);
-		const result = compile(true);
+		const result = compile(jsonIntent, true);
 		expect(result.sql).toBe(
 			'SELECT audit_log.* FROM audit_log WHERE audit_log.details @> $1',
 		);
 		expect(result.parameters).toStrictEqual([{ ip: '10.0.0.1' }]);
+		const path: QueryIntent = {
+			type: 'select',
+			from: 'audit_log',
+			where: {
+				kind: 'like',
+				field: 'details',
+				pattern: '10.%',
+				jsonPath: ['net', 'ip'],
+			},
+		};
+		expect(() => compile(path, false)).toThrow(
+			'JSON operators are not supported by this adapter',
+		);
+		const extraction = compile(path, true);
+		expect(extraction.sql).toBe(
+			'SELECT audit_log.* FROM audit_log WHERE (audit_log.details -> $1) ->> $2 LIKE $3',
+		);
+		expect(extraction.parameters).toStrictEqual(['net', 'ip', '10.%']);
 	});
 
 	it('matches like along a JSON path, and throws before emitting it when unsupported (#2000)', () => {

@@ -800,7 +800,10 @@ function comparison(
 		if (nullResult) return nullResult;
 	}
 	if (operator === 'like' || operator === 'ilike') {
-		if (ctx.compilerDialect?.compileLike && right.kind === 'parameter') {
+		if (
+			ctx.compilerDialect?.compileLike &&
+			(right.kind === 'parameter' || right.kind === 'literal')
+		) {
 			return ctx.compilerDialect.compileLike(
 				left,
 				right.value,
