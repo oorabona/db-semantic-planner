@@ -18,11 +18,13 @@ export type SqliteReadOutput =
 			readonly js?: ColumnIR['js'];
 			readonly output: string;
 			readonly sourceTable?: string;
+			readonly computed?: true;
 	  };
 
 export interface SqliteReadProjection {
 	readonly table: TableIR;
 	readonly outputs: readonly SqliteReadOutput[];
+	readonly privatePrefix?: number;
 }
 
 export function withSqliteReadOptions(
@@ -141,9 +143,10 @@ function readValue(
 
 function sqliteDecoders(
 	statement: StatementSync,
-	{ table, outputs: projection }: SqliteReadProjection,
+	{ table, outputs: projection, privatePrefix = 0 }: SqliteReadProjection,
 ) {
-	const origins = statement.columns();
+	const physical = statement.columns();
+	const origins = physical.slice(privatePrefix);
 	// Each named output occupies one position. The normalized root has at most one star.
 	const starWidth = origins.length - projection.length + 1;
 	const tableIdentity = foldSqliteIdentifier(table.name);
@@ -163,13 +166,31 @@ function sqliteDecoders(
 		}
 		const from = offset;
 		offset += starWidth;
+		const preceding = privatePrefix
+			? new Set(
+					physical
+						.slice(0, privatePrefix + from)
+						.map(({ name }) => foldSqliteIdentifier(name)),
+				)
+			: undefined;
 		return origins.slice(from, offset).map((origin) => {
-			const name =
+			const rootColumn =
 				origin.database === 'main' &&
 				origin.table !== null &&
 				foldSqliteIdentifier(origin.table) === tableIdentity
-					? (origin.column ?? origin.name)
-					: origin.name;
+					? origin.column
+					: null;
+			const base = origin.name.match(/^(.*):\d+$/s)?.[1];
+			if (
+				rootColumn === null &&
+				base !== undefined &&
+				preceding?.has(foldSqliteIdentifier(base))
+			) {
+				throw new Error(
+					'SQLite DISTINCT ON could not identify a wildcard output. Select named columns with .columns(...).',
+				);
+			}
+			const name = rootColumn ?? origin.name;
 			const column = columns.get(foldSqliteIdentifier(name));
 			return { output: column?.name ?? name, ...(column && { column }) };
 		});
@@ -199,6 +220,7 @@ export function readSqliteRows<T>(
 	parameters: Record<string, SqliteValue>,
 ): T[] {
 	const hasWildcard = projection.outputs.some(({ kind }) => kind === 'star');
+	const prefix = projection.privatePrefix ?? 0;
 	// A wildcard beside named outputs may already have conflicting public keys.
 	if (hasWildcard && projection.outputs.length > 1) {
 		sqliteDecoders(statement, projection);
@@ -209,7 +231,7 @@ export function readSqliteRows<T>(
 	return rows.map((row) => {
 		if (!Array.isArray(row))
 			throw new Error('SQLite returned an unexpected positional row.');
-		if (row.length !== decoders.length) {
+		if (row.length !== decoders.length + prefix) {
 			throw new Error(
 				hasWildcard
 					? 'The SQLite table changed while the read was starting. Run the read again.'
@@ -226,9 +248,9 @@ export function readSqliteRows<T>(
 							type,
 							output,
 							js,
-							row[index],
+							row[index + prefix],
 						)
-					: row[index],
+					: row[index + prefix],
 			]),
 		) as T;
 	});

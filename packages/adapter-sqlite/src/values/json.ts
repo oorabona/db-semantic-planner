@@ -6,7 +6,7 @@ export function isWellFormedText(value: string): boolean {
 	return !value.includes('\0') && !unpairedSurrogate.test(value);
 }
 
-function isValidJsonb(input: string): boolean {
+export function isValidJsonb(input: string): boolean {
 	// Syntax has already been checked. Match strings as complete tokens so a
 	// number inside a key or string value is never treated as a numeric token.
 	const tokens = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi;

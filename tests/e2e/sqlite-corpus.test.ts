@@ -6,6 +6,7 @@ import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
 	any,
+	cast,
 	createOrm,
 	eq,
 	exists,
@@ -14,7 +15,9 @@ import {
 	inArray,
 	isNull,
 	like,
+	literal,
 	not,
+	op,
 	or,
 	param,
 	ref,
@@ -87,6 +90,13 @@ function portableReads(db: ReturnType<typeof frontierOrm>) {
 			.where(inArray('id', [param([1, 3])]))
 			.orderBy('id'),
 		'where boolean': read().where(eq('active', true)).orderBy('id'),
+		'jsonb extraction': read()
+			.columns(['id', op('->>', exprRef('meta'), literal('a')).as('value')])
+			.where(eq('id', 1)),
+		'jsonb containment': read()
+			.columns(['id'])
+			.where(op('@>', exprRef('meta'), cast(param('{"a":1}'), 'jsonb')))
+			.orderBy('id'),
 		'and/or/not': read()
 			.where(and(gt('salary', 5), or(eq('name', 'Ann'), not(eq('id', 2)))))
 			.orderBy('id'),
@@ -101,6 +111,11 @@ function portableReads(db: ReturnType<typeof frontierOrm>) {
 			.columns(['departmentId'])
 			.distinct()
 			.orderBy('departmentId'),
+		'distinct on': read()
+			.columns(['id', 'departmentId'])
+			.distinctOn('departmentId')
+			.orderBy('departmentId')
+			.orderBy('salary', 'desc'),
 		'orderBy nulls': read()
 			.orderBy('managerId', 'asc', { nulls: 'last' })
 			.orderBy('id'),
@@ -230,6 +245,23 @@ const baseline = {
 		sqliteParameters: [1n],
 		rows: [ann, cid],
 	},
+	'jsonb extraction': {
+		fields: "employees.id, meta ->> 'a' AS value",
+		tail: ' WHERE employees.id = $1',
+		sqliteSql:
+			'SELECT "employees"."id", "dbsp_jsonb_text"("meta", \'a\') AS "value" FROM "main"."employees" WHERE "employees"."id" = $1',
+		parameters: [1],
+		sqliteParameters: [1n],
+		rows: [{ id: 1, value: '1' }],
+	},
+	'jsonb containment': {
+		fields: 'employees.id',
+		tail: ' WHERE employees.meta @> CAST($1 AS jsonb) ORDER BY employees.id ASC',
+		sqliteSql:
+			'SELECT "employees"."id" FROM "main"."employees" WHERE "dbsp_jsonb_contains"("employees"."meta", $1) ORDER BY "employees"."id" ASC NULLS LAST',
+		parameters: ['{"a":1}'],
+		rows: [{ id: 1 }],
+	},
 	'and/or/not': {
 		fields: 'employees.*',
 		tail: ' WHERE employees.salary > $1 AND (employees.name = $2 OR NOT (employees.id = $3)) ORDER BY employees.id ASC',
@@ -286,6 +318,18 @@ const baseline = {
 			'SELECT DISTINCT "employees"."departmentId" FROM "main"."employees" ORDER BY "employees"."departmentId" ASC NULLS LAST',
 		parameters: [],
 		rows: [{ departmentId: 1 }, { departmentId: 2 }],
+	},
+	'distinct on': {
+		fields:
+			'DISTINCT ON ("departmentId") employees.id, employees."departmentId"',
+		tail: ' ORDER BY employees."departmentId" ASC, employees.salary DESC',
+		sqliteSql:
+			'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "employees"."departmentId" ORDER BY "employees"."departmentId" ASC NULLS LAST, "employees"."salary" DESC NULLS FIRST) AS "__dbsp_rank", "employees"."departmentId" AS "__dbsp_order_0", "employees"."salary" AS "__dbsp_order_1", "employees"."id", "employees"."departmentId" FROM "main"."employees") AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST',
+		parameters: [],
+		rows: [
+			{ id: 2, departmentId: 1 },
+			{ id: 3, departmentId: 2 },
+		],
 	},
 	'orderBy nulls': {
 		fields: 'employees.*',

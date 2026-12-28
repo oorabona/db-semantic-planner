@@ -15,10 +15,12 @@ export { compileSelect } from './adapter-compiler-select.js';
 export { defaultFkDerivation } from './assert-field.js';
 export {
 	booleanConstNode,
+	eqExpr,
 	funcCall,
 	notExpr,
 	selectStmt,
 	sqlColumnRef,
+	sqlColumnRefStar,
 	sqlResTarget,
 	typeCast,
 } from './ast-helpers.js';

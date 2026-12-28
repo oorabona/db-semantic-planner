@@ -191,6 +191,13 @@ export function compileSelectedExpression(
 						? expressionWholeRowRef(leftColumn.slice(0, -2), ctx, true)
 						: compileExpressionIntent(i.left, ctx, state);
 			const rightNode = compileExpressionIntent(i.right, ctx, state);
+			const json = ctx.compilerDialect?.compileJsonOperator?.(
+				operator,
+				leftNode,
+				rightNode,
+				state.parameters,
+			);
+			if (json) return json;
 			const wholeRow =
 				leftColumn !== undefined &&
 				(!leftColumn.includes('.') || leftColumn.endsWith('.*'));

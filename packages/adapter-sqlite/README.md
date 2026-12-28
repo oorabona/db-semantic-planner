@@ -275,6 +275,49 @@ Case-sensitive LIKE uses binary matching. Case-insensitive LIKE lowercases both
 sides, with letters following the Unicode version of Node. The lowercase
 operation runs per row, so an ordinary index cannot serve it.
 
+### JSONB filters and one row per group
+
+On a declared JSONB column, `->` extracts JSON and `->>` extracts text.
+A text selector addresses one key, and an integer literal selects an array
+element. Use `@>` with a bound JSONB value to test containment. For scalar
+comparisons, extract text with `->>`. For filtering elements of a list column,
+store the elements in a related table.
+
+`distinctOn()` keeps the first row in each group after filtering. Group and
+order by root columns or their projected aliases. Start the order with the
+grouping columns, and add a tie breaker when the selected row must be
+predictable. Limit and offset apply to the selected rows. Grouping by decimals
+requires a declared scale, and external writes must use the adapter's
+canonical fixed-scale text. JSON, JSONB and list columns cannot serve as group
+keys.
+
+```js
+import { cast, createOrm, exprRef, literal, op, param, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE employees (id INTEGER PRIMARY KEY, department TEXT, points INTEGER, details jsonb_text);
+    INSERT INTO employees VALUES (1, 'sales', 9, '{"active":true,"label":"Ada"}'),
+      (2, 'sales', 5, '{"active":true,"label":"Bo"}');
+  `);
+  const definition = schema({ employees: {
+    id: 'integer', department: 'text', points: 'integer', details: 'jsonb',
+  } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.select('employees')
+    .columns(['id', op('->>', exprRef('details'), literal('label')).as('label')])
+    .where(op('@>', exprRef('details'), cast(param('{"active":true}'), 'jsonb')))
+    .distinctOn('department')
+    .orderBy('department').orderBy('points', 'desc').orderBy('id')
+    .all();
+  console.log(rows); // [{ id: 1, label: 'Ada' }]
+} finally {
+  database.close();
+}
+```
+
 Use forUpdate() in a writable transaction. SQLite uses writer admission for
 skipLocked() and noWait(), so a second connection waits according to
 lockTimeoutMs, which defaults to zero. A standalone forUpdate() read releases
