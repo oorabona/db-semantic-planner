@@ -21,6 +21,7 @@ import {
 	isDistinctFrom,
 	like,
 	literal,
+	max,
 	min,
 	not,
 	op,
@@ -122,6 +123,51 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			await expect(query.all()).rejects.toThrow(message);
 		}
 		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('preserves narrow extrema and uses the type of an explicit integer literal', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE employees (id INTEGER, units INTEGER); INSERT INTO employees VALUES (1,-32768), (2,1), (3,32767)',
+		);
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: 'integer',
+					units: { type: 'integer', dbType: 'smallint' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const aggregate = read.columns([max('units').as('high')]);
+		const signedText = aggregate.having(gt('high', '+32766'));
+		const literalBoundary = aggregate.having(max('units').gt(literal(40000)));
+		for (const [query, parameters, rows] of [
+			[signedText, [32766n], [{ high: 32767 }]],
+			[literalBoundary, [40000n], []],
+		] as const) {
+			expect(query.dump().sql).toBe(
+				'SELECT "max"("employees"."units") AS "high" FROM "main"."employees" HAVING "max"("employees"."units") > $1',
+			);
+			expect(query.dump().params).toStrictEqual(parameters);
+			expect(await query.all()).toStrictEqual(rows);
+		}
+		expect(() => aggregate.having(gt('high', 40000)).dump()).toThrow(
+			'expected a valid smallint assignment',
+		);
+		const exactOne = read.avg('units', 'mean').where(eq('id', 2));
+		expect(exactOne.dump().sql).toBe(
+			'SELECT "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees" WHERE "employees"."id" = $1',
+		);
+		expect(exactOne.dump().params).toStrictEqual([2n]);
+		expect(await exactOne.all()).toStrictEqual([
+			{ mean: '1.00000000000000000000' },
+		]);
 	} finally {
 		database.close();
 	}

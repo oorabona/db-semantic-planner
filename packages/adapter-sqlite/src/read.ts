@@ -18,8 +18,7 @@ export type SqliteReadOutput =
 			readonly js?: ColumnIR['js'];
 			readonly output: string;
 			readonly sourceTable?: string;
-			readonly computed?: true;
-			readonly aggregate?: true;
+			readonly computed?: 'json' | 'aggregate';
 	  };
 
 export interface SqliteReadProjection {
@@ -49,7 +48,10 @@ export function withSqliteReadOptions(
 				throw new Error('Missing SQLite column read options.');
 			if (!target.requestedRead) return output;
 			const type = classifySqliteColumn(output.column);
-			if (output.aggregate && target.requestedRead.option === 'written') {
+			if (
+				output.computed === 'aggregate' &&
+				target.requestedRead.option === 'written'
+			) {
 				if (
 					(type.kind !== 'decimal' &&
 						(type.kind !== 'integer' || type.bits !== 64)) ||

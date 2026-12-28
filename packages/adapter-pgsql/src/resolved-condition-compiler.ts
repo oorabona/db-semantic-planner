@@ -816,7 +816,11 @@ function comparison(
 	const encoded =
 		(right.kind === 'parameter' || right.kind === 'literal') &&
 		'FuncCall' in left
-			? ctx.compilerDialect?.encodeAggregateComparison?.(left, right.value)
+			? ctx.compilerDialect?.encodeAggregateComparison?.(
+					left,
+					right.value,
+					right.kind === 'literal',
+				)
 			: undefined;
 	const rightNode =
 		encoded === undefined

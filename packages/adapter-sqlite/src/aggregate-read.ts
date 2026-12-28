@@ -82,6 +82,7 @@ export function sqliteAggregate(
 			: lookup(columnName, outputName(fields?.at(-2))).column;
 	if (call.agg_distinct && column) requireSqliteGrouping(column);
 	let resultType: ColumnIR['type'] = 'bigint';
+	let originalDbType: 'smallint' | undefined;
 	let sqlName: string = name;
 	if (name !== 'count') {
 		const type = column && classifySqliteColumn(column);
@@ -96,13 +97,9 @@ export function sqliteAggregate(
 			);
 		if (name === 'min' || name === 'max') {
 			resultType =
-				type.kind === 'text'
-					? 'text'
-					: type.bits === 64
-						? 'bigint'
-						: type.bits === 32
-							? 'integer'
-							: 'smallint';
+				type.kind === 'text' ? 'text' : type.bits === 64 ? 'bigint' : 'integer';
+			if (type.kind === 'integer' && type.bits === 16)
+				originalDbType = 'smallint';
 		} else if (
 			name === 'avg' ||
 			(type.kind === 'integer' && type.bits === 64)
@@ -112,7 +109,12 @@ export function sqliteAggregate(
 		}
 	}
 	return {
-		result: { name, type: resultType, nullable: name !== 'count' },
+		result: {
+			name,
+			type: resultType,
+			...(originalDbType && { originalDbType }),
+			nullable: name !== 'count',
+		},
 		node: funcCall(sqlName, star ? [] : args, {
 			...(star && { star: true }),
 			...(call.agg_distinct && { distinct: true }),

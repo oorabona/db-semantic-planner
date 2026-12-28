@@ -575,10 +575,10 @@ function groupedColumns(
 		const qualifier = outputName(fields?.at(-2));
 		const { column: declaration } = column(field, qualifier);
 		requireSqliteGrouping(declaration);
-		const range = qualifier ?? rootQualifier;
-		const grouped = byRange.get(foldSqliteIdentifier(range)) ?? new Set();
+		const range = foldSqliteIdentifier(qualifier ?? rootQualifier);
+		const grouped = byRange.get(range) ?? new Set();
 		grouped.add(declaration);
-		byRange.set(foldSqliteIdentifier(range), grouped);
+		byRange.set(range, grouped);
 	}
 	return (field, qualifier) => {
 		const { column: declaration } = column(field, qualifier);
@@ -624,6 +624,8 @@ function checkHaving(
 				? condition.expression
 				: undefined;
 	if (aggregate) {
+		if (condition.kind === 'expression' && !condition.comparison)
+			deferredRead('Aggregate without a comparison in HAVING');
 		const name = sqliteAggregateName(
 			'function' in aggregate ? aggregate.function : aggregate.name,
 		);
@@ -642,10 +644,8 @@ function checkHaving(
 					: undefined;
 		if (
 			comparison &&
-			((comparison.right.kind !== 'parameter' &&
-				comparison.right.kind !== 'literal') ||
-				comparison.operator === 'like' ||
-				comparison.operator === 'ilike')
+			comparison.right.kind !== 'parameter' &&
+			comparison.right.kind !== 'literal'
 		)
 			deferredRead('Comparison of an aggregate with an expression');
 		return;
@@ -694,8 +694,7 @@ function prepareReadTargets(
 				kind: 'value',
 				output,
 				column: { ...aggregate.result, name: output },
-				computed: true,
-				aggregate: true,
+				computed: 'aggregate',
 			});
 			return { ResTarget: { ...item, val: aggregate.node } };
 		}
@@ -707,7 +706,7 @@ function prepareReadTargets(
 				kind: 'value',
 				output,
 				column: { name: output, type: jsonType, nullable: true },
-				computed: true,
+				computed: 'json',
 			});
 			return target;
 		}
@@ -809,10 +808,11 @@ function lowerReadOrdering(
 		const target = statement.targetList?.[aliasIndex];
 		const sourceNode =
 			target && 'ResTarget' in target ? target.ResTarget.val : sort.node;
+		if (!sourceNode) return deferredRead('Expression ordering');
 		if (checkGrouped) {
 			const output = outputs[aliasIndex];
 			const aggregate =
-				output?.kind === 'value' && output.aggregate
+				output?.kind === 'value' && output.computed === 'aggregate'
 					? { result: output.column, node: sourceNode }
 					: sqliteAggregate(sourceNode, column);
 			if (aggregate) {
@@ -1020,10 +1020,16 @@ export function compileSqliteRead<T>(
 		...deps,
 		compilerDialect: {
 			...sqliteCompilerDialect,
-			encodeAggregateComparison(call, value) {
+			encodeAggregateComparison(call, value, literal) {
 				const aggregate = sqliteAggregate(call, outputColumn);
 				if (!aggregate) return;
-				checkComparison(aggregate.result, false);
+				const kind = checkComparison(aggregate.result, false);
+				// Explicit numeric literals have their own width in PostgreSQL.
+				if (literal && kind === 'integer' && typeof value === 'number')
+					return encodeSqliteOperand(
+						{ ...aggregate.result, type: 'bigint', originalDbType: 'bigint' },
+						value,
+					);
 				return encodeSqliteOperand(aggregate.result, value);
 			},
 			compileJsonOperator(operator, left, right, parameters) {
