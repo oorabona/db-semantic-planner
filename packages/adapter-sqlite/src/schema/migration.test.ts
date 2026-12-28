@@ -4348,13 +4348,24 @@ describe('SQLite table replacement', () => {
 		}
 		expect(denied).toBe(true);
 		expect(database.isTransaction).toBe(false);
+		const later = {
+			schema: schema({
+				employees: { id, name: { type: 'text', default: 'Later' } },
+			}),
+		};
+		for (const mode of ['check', 'apply'] as const) {
+			await expect(
+				migrateSqlite(database, later, { mode }),
+			).rejects.toMatchObject({
+				code: 'migration-failed',
+				message:
+					'SQLite migration failed: SQLite transaction cleanup failed. Close this connection and create a new DatabaseSync and adapter.',
+			});
+		}
 		database.exec('INSERT INTO employees(id) VALUES (2)');
 		expect(rows(database)).toStrictEqual([
 			{ id: 1, name: 'Ada' },
 			{ id: 2, name: 'New' },
 		]);
-		await expect(
-			migrateSqlite(database, target, { mode: 'check' }),
-		).rejects.toThrow('Close this connection');
 	});
 });

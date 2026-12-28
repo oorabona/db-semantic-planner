@@ -413,12 +413,11 @@ export class SqliteConnection {
 		if (failures.length > 0) {
 			if ('error' in outcome)
 				throw this.markUnusable([outcome.error, ...failures]);
-			const failure = new SqliteMigrationCommitted(
+			this.markUnusable(failures);
+			throw new SqliteMigrationCommitted(
 				failures,
 				`SQLite migration committed and connection settings could not be restored. ${this.recoveryAdvice()}`,
 			);
-			this.unusable = failure;
-			throw failure;
 		}
 		if ('error' in outcome) throw outcome.error;
 		return outcome.result;

@@ -182,11 +182,10 @@ test('the exported compile-only factory does not construct DatabaseSync', () => 
 
 const packagePath = fileURLToPath(new URL('../', import.meta.url));
 
-function nodeOutput(args: string[], env?: NodeJS.ProcessEnv): string {
+function nodeOutput(args: string[]): string {
 	return execFileSync(process.execPath, args, {
 		cwd: packagePath,
 		encoding: 'utf8',
-		env,
 		timeout: 10_000,
 	}).trim();
 }
@@ -301,20 +300,9 @@ test('loads the built worker from ESM and an idle adapter lets the process exit'
 });
 
 test('loads the built worker with require and closes it from CommonJS', () => {
-	// The native worker runs outside the Vitest coverage session.
-	const env = process.env.DBSP_COVERAGE
-		? {
-				...process.env,
-				NODE_V8_COVERAGE: join(
-					packagePath,
-					'../../coverage/profiles/adapter-sqlite/native',
-				),
-			}
-		: undefined;
-	const output = nodeOutput(
-		[
-			'--eval',
-			`
+	const output = nodeOutput([
+		'--eval',
+		`
 		const { createSqliteAdapter, introspect } = require('@dbsp/adapter-sqlite');
 		(async () => {
 			const adapter = createSqliteAdapter(':memory:');
@@ -323,9 +311,7 @@ test('loads the built worker with require and closes it from CommonJS', () => {
 			console.log('closed');
 		})().catch(error => { console.error(error); process.exitCode = 1; });
 	`,
-		],
-		env,
-	);
+	]);
 	expect(output).toBe('0\nclosed');
 });
 
