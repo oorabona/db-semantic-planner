@@ -306,16 +306,17 @@ test('limits the whole first read while after-query hooks can transform the full
 	prepare.mockClear();
 	const beforeTransform = vi.fn();
 	const observed = vi.fn();
-	const hooks = createHookManager()
-		.afterQuery(({ resultType }, rows) => {
-			beforeTransform(resultType, rows);
-			const reversed = structuredClone(rows);
-			if (Array.isArray(reversed)) reversed.reverse();
-			return reversed;
-		})
-		.afterQuery(({ resultType }, rows) => {
+	const observers = createHookManager().observeAfterQuery(
+		({ resultType }, rows) => {
 			observed(resultType, rows);
-		});
+		},
+	);
+	const hooks = observers.afterQuery(({ resultType }, rows) => {
+		beforeTransform(resultType, rows);
+		const reversed = structuredClone(rows);
+		if (Array.isArray(reversed)) reversed.reverse();
+		return reversed;
+	});
 	const hooked = createOrm({ schema: definition, adapter, hooks });
 	await expect(ranked(hooked).first()).resolves.toStrictEqual({ id: 3 });
 	expect(beforeTransform).toHaveBeenCalledExactlyOnceWith('first', [
@@ -323,6 +324,20 @@ test('limits the whole first read while after-query hooks can transform the full
 		{ id: 2 },
 		{ id: 3 },
 	]);
+	expect(observed).toHaveBeenCalledExactlyOnceWith('first', [
+		{ id: 1 },
+		{ id: 2 },
+		{ id: 3 },
+	]);
+	expect(prepared()).toStrictEqual([[sql]]);
+	prepare.mockClear();
+	observed.mockClear();
+	const observedOrm = createOrm({
+		schema: definition,
+		adapter,
+		hooks: observers,
+	});
+	await expect(ranked(observedOrm).first()).resolves.toStrictEqual({ id: 1 });
 	expect(observed).toHaveBeenCalledExactlyOnceWith('first', [
 		{ id: 1 },
 		{ id: 2 },
@@ -395,6 +410,13 @@ test('executes and explains a three-leaf multiset with its original bindings in 
 	await expect(query.all()).rejects.toThrow('no such table: main.contractors');
 	expect(prepared()).toStrictEqual([[sql]]);
 	expect(bindings).not.toHaveBeenCalled();
+	prepare.mockClear();
+	database.exec(
+		'CREATE VIEW contractors AS SELECT abs(-9223372036854775808) AS id',
+	);
+	await expect(query.all()).rejects.toThrow('integer overflow');
+	expect(prepared()).toStrictEqual([[sql]]);
+	expect(bindings).toHaveBeenCalledExactlyOnceWith(sql, params);
 });
 
 test('ranks declared rows with peer groups and PostgreSQL NULL placement', async (test) => {
@@ -1280,7 +1302,19 @@ test('checks UNION ALL arm shape, issued scope and positional decoding before pr
 		for (const [tail, error] of [
 			[{ limit: -1 }, 'nonnegative safe integer'],
 			[{ offset: -1 }, 'nonnegative safe integer'],
+			[{ limit: 1.5 }, 'nonnegative safe integer'],
+			[{ offset: 1.5 }, 'nonnegative safe integer'],
+			[{ limit: Number.MAX_SAFE_INTEGER + 1 }, 'nonnegative safe integer'],
+			[{ offset: Number.MAX_SAFE_INTEGER + 1 }, 'nonnegative safe integer'],
 			[{ orderBy: [] }, 'nonempty list'],
+			[
+				{ orderBy: { field: 'id', direction: 'asc' } as never },
+				'nonempty list',
+			],
+			[
+				{ orderBy: [{ field: 'id', direction: 'up' as 'asc' }] },
+				'Use asc or desc',
+			],
 			[
 				{ orderBy: Array<{ field: string; direction: 'asc' }>(1) },
 				'Use asc or desc',
@@ -1311,6 +1345,10 @@ test('checks UNION ALL arm shape, issued scope and positional decoding before pr
 				"Cannot order a set operation by '1'",
 			],
 			[
+				{ orderBy: [{ field: '1', direction: 'asc' }] },
+				"Cannot order a set operation by '1'",
+			],
+			[
 				{ orderBy: [{ field: 'ID', direction: 'asc' }] },
 				"Cannot order a set operation by 'ID'",
 			],
@@ -1326,6 +1364,20 @@ test('checks UNION ALL arm shape, issued scope and positional decoding before pr
 						definition.model,
 					),
 				).toThrow(error);
+		}
+		for (const [tail, expected] of [
+			[{ offset: 0 }, 'LIMIT -1 OFFSET 0'],
+			[{ limit: Number.MAX_SAFE_INTEGER }, 'LIMIT 9007199254740991'],
+			[{ offset: Number.MAX_SAFE_INTEGER }, 'LIMIT -1 OFFSET 9007199254740991'],
+		] as const) {
+			const compiled = adapter.compileSetOperation(
+				{ ...ordinary.intent, ...tail },
+				definition.model,
+			);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				`SELECT "employees"."id" FROM "main"."employees" UNION ALL SELECT "employees"."id" FROM "main"."employees" ${expected}`,
+				[],
+			]);
 		}
 		const scalar = ids.asExpr('unplanned').intent;
 		if (scalar.kind !== 'subquery')
@@ -1540,10 +1592,114 @@ test('orders exact left-arm names and applies equality rules only when rows are 
 	await expect(first.union(second).orderBy('otherId').all()).rejects.toThrow(
 		"Cannot order a set operation by 'otherId'",
 	);
-	await expect(
-		rawDocuments.union(rawDocuments).orderBy('id').all(),
-	).rejects.toThrow('Use unionAll() or compare the values');
+	for (const query of [
+		rawDocuments.union(rawDocuments),
+		rawDocuments.intersect(rawDocuments),
+		rawDocuments.except(rawDocuments),
+		rawDocuments.intersectAll(rawDocuments),
+		rawDocuments.exceptAll(rawDocuments),
+	])
+		await expect(query.all()).rejects.toThrow(
+			'Use unionAll() or compare the values',
+		);
+	const malformed = read.columns([
+		exprRef('id').as('\uD800'),
+		exprRef('score').as('\uFFFD'),
+	]);
+	for (const [arm, message] of [
+		[folded, 'collides after folding'],
+		[malformed, 'Use well-formed Unicode output names without NUL'],
+	] as const) {
+		await expect(arm.exceptAll(second).all()).rejects.toThrow(message);
+		await expect(first.intersectAll(arm).all()).rejects.toThrow(message);
+		expect(() =>
+			adapter.compileSetOperation(
+				{ ...first.union(second).intent, right: arm.union(second).intent },
+				definition.model,
+			),
+		).toThrow(message);
+	}
 	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('validates equality types and both written BETWEEN bounds before preparing', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		'CREATE TABLE employees (id INTEGER); INSERT INTO employees VALUES (1), (2)',
+	);
+	const orm = createOrm({
+		schema: schema({
+			employees: {
+				id: 'integer',
+				json: { type: 'json', dbType: 'json' },
+				jsonb: 'jsonb',
+				labels: { type: 'text', dbType: 'text[]' },
+				unscaled: 'decimal',
+				floating: { type: 'number', dbType: 'double precision' },
+				address: 'uuid',
+				payload: { type: 'string', dbType: 'bytea' },
+				day: 'date',
+				clock: 'time',
+				civil: { type: 'timestamp', dbType: 'timestamp without time zone' },
+				instant: { type: 'timestamp', dbType: 'timestamptz' },
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const read = orm.select('employees');
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const field of [
+		'json',
+		'jsonb',
+		'labels',
+		'unscaled',
+		'floating',
+		'address',
+		'payload',
+		'day',
+		'clock',
+		'civil',
+		'instant',
+	] as const) {
+		const arm = read.columns([field]);
+		await expect(arm.union(arm).all()).rejects.toThrow(
+			`Set operation equality of "${field}"`,
+		);
+	}
+	const amounts = read.columns(['unscaled']);
+	await expect(
+		amounts.unionAll(amounts).orderBy('unscaled').all(),
+	).rejects.toThrow('Comparison or ordering of decimal column "unscaled"');
+	const range = { kind: 'range', operator: 'between' } as const;
+	for (const [field, value, message] of [
+		['id', 2, 'Supply both lower and upper bounds'],
+		['id', { lower: 1 }, 'Supply both lower and upper bounds'],
+		['id', { upper: 2 }, 'Supply both lower and upper bounds'],
+		[
+			'unscaled',
+			{ lower: '1.0', upper: '2.0' },
+			'compare them in your application',
+		],
+		['json', { lower: '1', upper: '2' }, 'JSON'],
+		['jsonb', { lower: '1', upper: '2' }, 'JSON'],
+		['labels', { lower: 'a', upper: 'b' }, 'list'],
+	] as const)
+		await expect(
+			read
+				.columns(['id'])
+				.where({ ...range, field, value })
+				.all(),
+		).rejects.toThrow(message);
+	expect(prepare).not.toHaveBeenCalled();
+	const explicitNull = read
+		.columns(['id'])
+		.where({ ...range, field: 'id', value: { lower: null, upper: 2 } });
+	expect([explicitNull.dump().sql, explicitNull.dump().params]).toStrictEqual([
+		'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" BETWEEN $1 AND $2',
+		[null, 2n],
+	]);
+	await expect(explicitNull.all()).resolves.toStrictEqual([]);
 });
 
 test('lets SQLite enforce its compound SELECT term limit', async () => {
@@ -3309,6 +3465,52 @@ function collatedChoiceModel(collation: string) {
 		new Map(),
 	);
 }
+
+test('refuses declared non-binary collation only where the new compound and range paths compare it', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE choices (id INTEGER PRIMARY KEY, label TEXT COLLATE NOCASE UNIQUE, note TEXT);
+		INSERT INTO choices VALUES (1,'ada','Ada');`);
+	const orm = createOrm({
+		model: collatedChoiceModel('NOCASE'),
+		adapter: createSqliteAdapter(database),
+		unsupportedFeatures: 'ignore',
+	});
+	const read = orm.select('choices');
+	const collated = read.columns(['label']);
+	const binary = read.columns(['note']);
+	const combined = binary.unionAll(collated);
+	expect([combined.dump().sql, combined.dump().params]).toStrictEqual([
+		'SELECT "choices"."note" FROM "main"."choices" UNION ALL SELECT "choices"."label" FROM "main"."choices"',
+		[],
+	]);
+	await expect(combined.all()).resolves.toStrictEqual([
+		{ note: 'Ada' },
+		{ note: 'ada' },
+	]);
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const query of [
+		collated.union(binary),
+		binary.intersect(collated),
+		binary.exceptAll(collated),
+		combined.union(binary),
+		combined.orderBy('note'),
+		collated.unionAll(binary).orderBy('label'),
+	])
+		await expect(query.all()).rejects.toThrow('with a non-binary collation');
+	await expect(
+		read
+			.columns(['id'])
+			.where({
+				kind: 'range',
+				operator: 'between',
+				field: 'label',
+				value: { lower: 'A', upper: 'B' },
+			})
+			.all(),
+	).rejects.toThrow('BETWEEN on "label" with a non-binary collation');
+	expect(prepare).not.toHaveBeenCalled();
+});
 
 test('uses binary equality for a declared BINARY conflict key', async () => {
 	const database = openSqliteDatabase();

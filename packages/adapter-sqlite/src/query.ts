@@ -81,6 +81,7 @@ import {
 	checkSqliteCompileSchema,
 	checkSqliteExpressions,
 } from './refusals.js';
+import { unsupportedCollation } from './schema/feature-admission.js';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
@@ -156,7 +157,7 @@ function computedPredicateValue(
 
 export function checkComparison(
 	column: ColumnIR,
-	ordered: boolean,
+	sorting: boolean,
 ): SqliteColumnType['kind'] {
 	const { kind } = classifySqliteColumn(column);
 	if (kind === 'json' || kind === 'jsonb') refuseJsonDocumentComparison();
@@ -164,7 +165,7 @@ export function checkComparison(
 	if (kind === 'decimal') {
 		deferredRead(
 			`Comparison or ordering of decimal column "${column.name}"`,
-			ordered
+			sorting
 				? 'Project the decimal values and sort them in your application, or order by a different column.'
 				: 'Project the decimal values and compare them in your application, or compare a different column.',
 		);
@@ -762,7 +763,28 @@ function checkCondition(
 			return;
 		case 'range':
 			if (condition.operator === 'between') {
-				checkComparison(resolveColumn(condition.left), true);
+				const value =
+					condition.value.kind === 'parameter' && condition.value.value;
+				if (
+					!value ||
+					typeof value !== 'object' ||
+					!('lower' in value) ||
+					value.lower === undefined ||
+					!('upper' in value) ||
+					value.upper === undefined
+				) {
+					throw new InvalidOperationError(
+						'SQLite BETWEEN',
+						'Supply both lower and upper bounds.',
+					);
+				}
+				const declaration = resolveColumn(condition.left);
+				if (unsupportedCollation(declaration.collation))
+					deferredRead(
+						`BETWEEN on "${declaration.name}" with a non-binary collation`,
+						'Compare a binary-collated column or filter the values in your application.',
+					);
+				checkComparison(declaration, false);
 				return;
 			}
 			if (

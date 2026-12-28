@@ -24,7 +24,9 @@ import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
 import { hasSqliteGroupingEquality } from './aggregate-read.js';
 import { foldSqliteIdentifier } from './names.js';
 import { checkComparison, compileSqliteRead, deferredRead } from './query.js';
+import { unsupportedCollation } from './schema/feature-admission.js';
 import { classifySqliteColumn } from './values/column-type.js';
+import { isWellFormedText } from './values/json.js';
 
 type Arm<T> = ReturnType<typeof compileSqliteRead<T>>;
 type SqlNode = Parameters<CompilerDialect['render']>[0];
@@ -58,7 +60,12 @@ function outputContracts({ ast, projection }: Arm<unknown>) {
 				: type.kind === 'integer' && type.bits === 64
 					? (js ?? 'bigint')
 					: undefined;
-		return { output, type, read };
+		return {
+			output,
+			type,
+			read,
+			nonBinary: unsupportedCollation(output.column.collation),
+		};
 	});
 }
 
@@ -73,6 +80,11 @@ type Operand = {
 function distinctNames(outputs: Outputs): void {
 	const names = new Set<string>();
 	for (const { output } of outputs) {
+		if (!isWellFormedText(output.output))
+			deferredRead(
+				'Compound output with an invalid SQLite name',
+				'Use well-formed Unicode output names without NUL.',
+			);
 		const name = foldSqliteIdentifier(output.output);
 		if (names.has(name))
 			deferredRead(
@@ -146,12 +158,17 @@ function withTail(
 		const position = outputs.findIndex(
 			({ output }) => output.output === key.field,
 		);
-		const column = outputs[position]?.output.column;
-		if (!column)
+		const selected = outputs[position];
+		if (!selected)
 			throw new Error(
 				`Cannot order a set operation by '${key.field}': select it there by name or give it an alias.`,
 			);
-		checkComparison(column, true);
+		if (selected.nonBinary)
+			deferredRead(
+				`Compound ordering of "${key.field}" with a non-binary collation`,
+				'Use a binary-collated output or sort the rows in your application.',
+			);
+		checkComparison(selected.output.column, true);
 		return {
 			SortBy: {
 				// Use the checked first-arm position. SQLite also searches later
@@ -326,13 +343,18 @@ export function compileSqliteSetOperation<T>(
 				'Select matching types and numeric read options in each position.',
 			);
 		const unionAll = op === 'union' && all;
+		const outputs = left.outputs.map((output, index) =>
+			!output.nonBinary && right.outputs[index]?.nonBinary
+				? { ...output, nonBinary: true }
+				: output,
+		);
 		if (!unionAll) {
-			const unsupported = left.outputs.find(
-				({ type }) => !hasSqliteGroupingEquality(type),
+			const unsupported = outputs.find(
+				({ nonBinary, type }) => nonBinary || !hasSqliteGroupingEquality(type),
 			);
 			if (unsupported)
 				deferredRead(
-					`Set operation equality of "${unsupported.output.output}"`,
+					`Set operation equality of "${unsupported.output.output}"${unsupported.nonBinary ? ' with a non-binary collation' : ''}`,
 					'Use unionAll() or compare the values in your application.',
 				);
 		}
@@ -354,8 +376,8 @@ export function compileSqliteSetOperation<T>(
 							: right.ast,
 					);
 		return {
-			ast: withTail(ast, left.outputs, operand),
-			outputs: left.outputs,
+			ast: withTail(ast, outputs, operand),
+			outputs,
 			flatUnionAll:
 				unionAll && !hasTail && left.flatUnionAll && right.flatUnionAll,
 			hasTail,

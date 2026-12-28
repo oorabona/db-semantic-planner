@@ -722,14 +722,19 @@ of the two counts for a row. `exceptAll()` subtracts its right count from
 its left count. SQL NULLs match each other during row comparison. Comparing
 rows uses integers, booleans, binary text and canonical fixed-scale decimals.
 Use `unionAll()` to combine other supported projected types, including JSON.
+`intersectAll()` and `exceptAll()` need three additional internal positions
+within the SQLite build's result-column limit.
 
 Use `.orderBy()` with a visible first-arm name, and `.limit()` or `.offset()`
-on the whole compound. A nested compound keeps its own tail. An ordinary
+on the whole compound. When sorting or when SQLite needs a derived projection,
+use well-formed output names without NUL that differ after SQLite folds case.
+A nested compound keeps its own tail. An ordinary
 arm uses its own filters and projection. Run it separately to use arm-local
 ordering, pagination, a lock or `distinctOn()`. Compound sorts, other read
 sorts and scalar comparisons accept Boolean, canonical UUID and BLOB values.
-BLOBs compare their bytes in unsigned order. The inclusive `BETWEEN` condition
-accepts the same declared types as `>=` and `<=`. Exact decimals require an
+BLOBs compare their bytes in unsigned order. Use binary collations for
+compound equality, compound sort keys and inclusive `BETWEEN`.
+Supply both `BETWEEN` bounds. Exact decimals require an
 application comparison or sort. `.first()` limits the native statement
 when it can, and gives after-query hooks the full result when such hooks apply.
 

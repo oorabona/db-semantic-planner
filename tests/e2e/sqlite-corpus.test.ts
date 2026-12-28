@@ -325,27 +325,109 @@ it('matches Boolean, UUID and BLOB ordering and bounds', async () => {
 			{ id: 1, enabled: null, address: null, payload: null },
 		]);
 	}
+	for (const [field, ordinal, positions, winner, ids] of [
+		['enabled', 2, [1n, 5n, 4n, 2n, 3n], 3, [3, 2, 1, 4, 5]],
+		['address', 3, [1n, 5n, 4n, 3n, 2n], 4, [4, 3, 2, 1, 5]],
+		['payload', 4, [1n, 5n, 4n, 3n, 2n], 5, [5, 4, 3, 2, 1]],
+	] as const) {
+		for (const [orm, sqlite] of [
+			[pg, false],
+			[lite, true],
+		] as const) {
+			const read = orm.select('employees');
+			const window = read
+				.columns([
+					'id',
+					rowNumber().orderBy(field, 'desc').orderBy('id').as('position'),
+				])
+				.orderBy('id');
+			const pick = read
+				.columns(['team', 'id'])
+				.distinctOn('team')
+				.orderBy('team')
+				.orderBy(field, 'desc', { nulls: 'last' })
+				.orderBy('id');
+			const columns = read.columns(['id', 'enabled', 'address', 'payload']);
+			const combined = columns
+				.where(lte('id', 3))
+				.unionAll(columns.where(gt('id', 3)))
+				.orderBy([
+					{ column: field, direction: 'desc', nulls: 'last' },
+					{ column: 'id' },
+				]);
+			const compoundSql = sqlite
+				? 'SELECT "employees"."id", "employees"."enabled", "employees"."address", "employees"."payload" FROM "main"."employees"'
+				: 'SELECT employees.id, employees.enabled, employees.address, employees.payload FROM pg_temp.employees';
+			const key = sqlite ? `"employees"."${field}"` : `employees.${field}`;
+			expect([window.dump().sql, window.dump().params]).toStrictEqual([
+				sqlite
+					? `SELECT "employees"."id", "row_number"() OVER (ORDER BY ${key} DESC NULLS FIRST, "employees"."id" ASC NULLS LAST) AS "position" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`
+					: `SELECT employees.id, row_number() OVER (ORDER BY ${key} DESC, employees.id ASC) AS position FROM pg_temp.employees ORDER BY employees.id ASC`,
+				[],
+			]);
+			expect([pick.dump().sql, pick.dump().params]).toStrictEqual([
+				sqlite
+					? `SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."team" ASC NULLS LAST, ${key} DESC NULLS LAST, "employees"."id" ASC NULLS LAST) AS "__dbsp_rank", "employees"."team" AS "__dbsp_order_0", ${key} AS "__dbsp_order_1", "employees"."id" AS "__dbsp_order_2", "employees"."team", "employees"."id" FROM "main"."employees") AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS LAST, "__dbsp_ranked"."__dbsp_order_2" ASC NULLS LAST`
+					: `SELECT DISTINCT ON (team) employees.team, employees.id FROM pg_temp.employees ORDER BY employees.team ASC, ${key} DESC NULLS LAST, employees.id ASC`,
+				[],
+			]);
+			expect([combined.dump().sql, combined.dump().params]).toStrictEqual(
+				sqlite
+					? [
+							`${compoundSql} WHERE "employees"."id" <= $1 UNION ALL ${compoundSql} WHERE "employees"."id" > $2 ORDER BY ${ordinal} DESC NULLS LAST, 1 ASC NULLS LAST`,
+							[3n, 3n],
+						]
+					: [
+							`${compoundSql} WHERE employees.id <= $1 UNION ALL ${compoundSql} WHERE employees.id > $2 ORDER BY ${field} DESC NULLS LAST, id ASC`,
+							[3, 3],
+						],
+			);
+			await expect(window.all()).resolves.toStrictEqual(
+				positions.map((position, index) => ({ id: index + 1, position })),
+			);
+			await expect(pick.all()).resolves.toStrictEqual([
+				{ team: 'a', id: winner },
+			]);
+			expect((await combined.all()).map(({ id }) => id)).toStrictEqual(ids);
+		}
+	}
 });
 
-it('binds integer and Date BETWEEN bounds inclusively and preserves NULL under negation', async () => {
+it('binds ordered scalar BETWEEN bounds inclusively and preserves NULL under negation', async () => {
 	const definition = schema({
 		employees: {
 			id: 'integer',
 			score: { type: 'integer', nullable: true },
 			hired: { type: 'date', nullable: true },
+			amount: { type: 'number', dbType: 'double precision', nullable: true },
+			name: { type: 'text', nullable: true },
+			wall: { type: 'time', nullable: true },
+			civil: {
+				type: 'timestamp',
+				dbType: 'timestamp without time zone',
+				nullable: true,
+			},
+			instant: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
 		},
 	});
 	const client = await (await getTestPool()).connect();
 	onTestFinished(() => client.release(true));
 	const database = openSqliteDatabase();
 	onTestFinished(() => database.close());
-	const seed = `INSERT INTO employees VALUES (1,9,'2026-01-01'),(2,10,'2026-01-02'),
+	const seed = `INSERT INTO employees (id,score,hired) VALUES (1,9,'2026-01-01'),(2,10,'2026-01-02'),
 		(3,15,'2026-01-03'),(4,20,'2026-01-04'),(5,21,'2026-01-05'),(6,NULL,NULL);`;
+	const scalarSeed = `
+		UPDATE employees SET (amount,name,wall,civil,instant) = (0.5,'A','08:59:59.999999','2026-01-02T08:59:59.999999','2026-01-02T08:59:59.999999Z') WHERE id = 1;
+		UPDATE employees SET (amount,name,wall,civil,instant) = (1.5,'Ada','09:00:00.001000','2026-01-02T09:00:00.001000','2026-01-02T09:00:00.001000Z') WHERE id = 2;
+		UPDATE employees SET (amount,name,wall,civil,instant) = (2.25,'Bo','10:00:00.000000','2026-01-02T10:00:00.000000','2026-01-02T10:00:00.000000Z') WHERE id = 3;
+		UPDATE employees SET (amount,name,wall,civil,instant) = (3.75,'bo','10:00:00.000001','2026-01-02T10:00:00.000001','2026-01-02T10:00:00.000001Z') WHERE id = 4;`;
 	await client.query(
-		`CREATE TEMP TABLE employees (id INTEGER, score INTEGER, hired DATE); ${seed}`,
+		`CREATE TEMP TABLE employees (id INTEGER, score INTEGER, hired DATE, amount DOUBLE PRECISION,
+			name TEXT COLLATE "C", wall TIME, civil TIMESTAMP WITHOUT TIME ZONE, instant TIMESTAMPTZ); ${seed} ${scalarSeed}`,
 	);
 	database.exec(
-		`CREATE TABLE employees (id INTEGER, score INTEGER, hired TEXT); ${seed}`,
+		`CREATE TABLE employees (id INTEGER, score INTEGER, hired TEXT, amount REAL,
+			name TEXT COLLATE BINARY, wall TEXT, civil TEXT, instant TEXT); ${seed} ${scalarSeed}`,
 	);
 	const pg = createOrm({
 		schema: definition,
@@ -360,9 +442,42 @@ it('binds integer and Date BETWEEN bounds inclusively and preserves NULL under n
 	});
 	const lowerDate = new Date(2026, 0, 2);
 	const upperDate = new Date(2026, 0, 4);
-	for (const [field, lower, upper, sqliteBounds] of [
-		['score', 10, 20, [10n, 20n]],
-		['hired', lowerDate, upperDate, ['2026-01-02', '2026-01-04']],
+	for (const [field, lower, upper, sqliteBounds, matching, excluded] of [
+		['score', 10, 20, [10n, 20n], [2, 3, 4], [1, 5]],
+		[
+			'hired',
+			lowerDate,
+			upperDate,
+			['2026-01-02', '2026-01-04'],
+			[2, 3, 4],
+			[1, 5],
+		],
+		['amount', 1.5, 2.25, [1.5, 2.25], [2, 3], [1, 4]],
+		['name', 'Ada', 'Bo', ['Ada', 'Bo'], [2, 3], [1, 4]],
+		[
+			'wall',
+			'09:00:00.001',
+			'10:00',
+			['09:00:00.001000', '10:00:00.000000'],
+			[2, 3],
+			[1, 4],
+		],
+		[
+			'civil',
+			'2026-01-02 09:00:00.001',
+			'2026-01-02 10:00',
+			['2026-01-02T09:00:00.001000', '2026-01-02T10:00:00.000000'],
+			[2, 3],
+			[1, 4],
+		],
+		[
+			'instant',
+			'2026-01-02 00:00:00.001-09',
+			'2026-01-02 12:00+02',
+			['2026-01-02T09:00:00.001000Z', '2026-01-02T10:00:00.000000Z'],
+			[2, 3],
+			[1, 4],
+		],
 	] as const) {
 		const range = {
 			kind: 'range',
@@ -397,8 +512,8 @@ it('binds integer and Date BETWEEN bounds inclusively and preserves NULL under n
 				.where(not(range))
 				.orderBy('id');
 			for (const [query, where, rows] of [
-				[inside, predicate, [{ id: 2 }, { id: 3 }, { id: 4 }]],
-				[outside, `NOT (${predicate})`, [{ id: 1 }, { id: 5 }]],
+				[inside, predicate, matching.map((id) => ({ id }))],
+				[outside, `NOT (${predicate})`, excluded.map((id) => ({ id }))],
 			] as const) {
 				const dump = query.dump();
 				expect([dump.sql, dump.params]).toStrictEqual([
@@ -2092,7 +2207,9 @@ it('matches native and emulated set operators with multiplicities and a whole-re
 			.select('contractors')
 			.columns([exprRef('value').as('renamed')]);
 		const tagged = `SELECT "__dbsp_operand"."value" AS "__dbsp_set_value_0", 0 AS "__dbsp_set_side" FROM (${liteLeft}) AS "__dbsp_operand" UNION ALL SELECT "__dbsp_operand"."renamed" AS "__dbsp_set_value_0", 1 AS "__dbsp_set_side" FROM (${liteRight}) AS "__dbsp_operand"`;
-		const numbered = `SELECT "__dbsp_set_value_0", "__dbsp_set_side", "row_number"() OVER (PARTITION BY "__dbsp_set_value_0", "__dbsp_set_side") AS "__dbsp_set_occurrence", "count"(*) FILTER (WHERE "__dbsp_set_side" = 1) OVER (PARTITION BY "__dbsp_set_value_0") AS "__dbsp_set_right_count" FROM (${tagged}) AS "__dbsp_tagged"`;
+		const numberedColumns =
+			'SELECT "__dbsp_set_value_0", "__dbsp_set_side", "row_number"() OVER (PARTITION BY "__dbsp_set_value_0", "__dbsp_set_side") AS "__dbsp_set_occurrence", "count"(*) FILTER (WHERE "__dbsp_set_side" = 1) OVER (PARTITION BY "__dbsp_set_value_0") AS "__dbsp_set_right_count"';
+		const numbered = `${numberedColumns} FROM (${tagged}) AS "__dbsp_tagged"`;
 		const numberedLeft = `SELECT "__dbsp_set_value_0" AS "value" FROM (${numbered}) AS "__dbsp_numbered" WHERE "__dbsp_set_side" = 0 AND "__dbsp_set_occurrence"`;
 		for (const [query, operator, values, emulated] of [
 			[left.union(right), 'UNION', [1, 2, 3, null]],
@@ -2123,16 +2240,42 @@ it('matches native and emulated set operators with multiplicities and a whole-re
 			expect([dump.sql, dump.params]).toStrictEqual([`${body} ${order}`, []]);
 			await expect(sorted.all()).resolves.toStrictEqual(rowsFor(values));
 		}
-		await expect(
-			right.intersectAll(left).orderBy('renamed').all(),
-		).resolves.toStrictEqual([
-			{ renamed: 1 },
-			{ renamed: 1 },
-			{ renamed: null },
-		]);
-		await expect(
-			right.exceptAll(left).orderBy('renamed').all(),
-		).resolves.toStrictEqual([{ renamed: 3 }]);
+		const taggedReverse = `SELECT "__dbsp_operand"."renamed" AS "__dbsp_set_value_0", 0 AS "__dbsp_set_side" FROM (${liteRight}) AS "__dbsp_operand" UNION ALL SELECT "__dbsp_operand"."value" AS "__dbsp_set_value_0", 1 AS "__dbsp_set_side" FROM (${liteLeft}) AS "__dbsp_operand"`;
+		const reversed = `SELECT "__dbsp_set_value_0" AS "renamed" FROM (${numberedColumns} FROM (${taggedReverse}) AS "__dbsp_tagged") AS "__dbsp_numbered" WHERE "__dbsp_set_side" = 0 AND "__dbsp_set_occurrence"`;
+		for (const [query, operator, values, emulated] of [
+			[right.union(left), 'UNION', [1, 2, 3, null]],
+			[
+				right.unionAll(left),
+				'UNION ALL',
+				[1, 1, 1, 1, 1, 2, 3, null, null, null],
+			],
+			[right.intersect(left), 'INTERSECT', [1, null]],
+			[right.except(left), 'EXCEPT', [3]],
+			[
+				right.intersectAll(left),
+				'INTERSECT ALL',
+				[1, 1, null],
+				`${reversed} <= "__dbsp_set_right_count"`,
+			],
+			[
+				right.exceptAll(left),
+				'EXCEPT ALL',
+				[3],
+				`${reversed} > "__dbsp_set_right_count"`,
+			],
+		] as const) {
+			const sorted = query.orderBy('renamed');
+			const dump = sorted.dump();
+			const body =
+				native && emulated ? emulated : `${rightSql} ${operator} ${leftSql}`;
+			expect([dump.sql, dump.params]).toStrictEqual([
+				`${body} ${native ? order : 'ORDER BY renamed ASC'}`,
+				[],
+			]);
+			await expect(sorted.all()).resolves.toStrictEqual(
+				values.map((renamed) => ({ renamed })),
+			);
+		}
 		const union = left.union(right);
 		const body = `${leftSql} UNION ${rightSql}`;
 		for (const [query, tail, values] of [
@@ -2199,6 +2342,27 @@ it('matches native and emulated set operators with multiplicities and a whole-re
 			'SELECT contractors.value FROM pg_temp.contractors WHERE contractors.value =';
 		const liteContractors =
 			'SELECT "contractors"."value" FROM "main"."contractors" WHERE "contractors"."value" =';
+		const groupedRight = adapter.compileSetOperation(
+			{
+				...fromEmployees(1).intersect(fromEmployees(1)).orderBy('value').intent,
+				right: fromEmployees(1).union(fromEmployees(2)).intent,
+			},
+			definition.model,
+		);
+		expect([groupedRight.sql, groupedRight.parameters]).toStrictEqual(
+			native
+				? [
+						`${liteEmployees} $1 INTERSECT SELECT "__dbsp_operand".* FROM (${liteEmployees} $2 UNION ${liteEmployees} $3) AS "__dbsp_operand" ${order}`,
+						[1n, 1n, 2n],
+					]
+				: [
+						`${pgEmployees} $1 INTERSECT (${pgEmployees} $2 UNION ${pgEmployees} $3) ${order}`,
+						[1, 1, 2],
+					],
+		);
+		await expect(adapter.execute(groupedRight)).resolves.toStrictEqual([
+			{ value: 1 },
+		]);
 		const leftDump = leftLimited.dump();
 		expect([leftDump.sql, leftDump.params]).toStrictEqual(
 			native
@@ -2251,12 +2415,12 @@ it('matches compound equality for all positions, including Boolean and fixed-sca
 	onTestFinished(() => database.close());
 	await client.query(`CREATE TEMP TABLE employees (id INTEGER, enabled BOOLEAN, name TEXT COLLATE "C", amount NUMERIC(5,2));
 		CREATE TEMP TABLE contractors (LIKE employees);
-		INSERT INTO employees VALUES (1,TRUE,'Ada',9.00),(1,TRUE,'Ada',10.00);
-		INSERT INTO contractors VALUES (1,TRUE,'Ada',9.00),(1,TRUE,'Ada',9.00);`);
+		INSERT INTO employees VALUES (1,TRUE,'Ada',9.00),(1,TRUE,'Ada',10.00),(1,FALSE,'Ada',9.00),(1,TRUE,'ada',9.00);
+		INSERT INTO contractors VALUES (1,TRUE,'Ada',9.00),(1,TRUE,'Ada',9.00),(1,TRUE,'Ada',9.00),(1,TRUE,'Ada',9.00);`);
 	database.exec(`CREATE TABLE employees (id INTEGER, enabled INTEGER, name TEXT COLLATE BINARY, amount TEXT);
 		CREATE TABLE contractors (id INTEGER, enabled INTEGER, name TEXT COLLATE BINARY, amount TEXT);
-		INSERT INTO employees VALUES (1,1,'Ada','9.00'),(1,1,'Ada','10.00');
-		INSERT INTO contractors VALUES (1,1,'Ada','9.00'),(1,1,'Ada','9.00');`);
+		INSERT INTO employees VALUES (1,1,'Ada','9.00'),(1,1,'Ada','10.00'),(1,0,'Ada','9.00'),(1,1,'ada','9.00');
+		INSERT INTO contractors VALUES (1,1,'Ada','9.00'),(1,1,'Ada','9.00'),(1,1,'Ada','9.00'),(1,1,'Ada','9.00');`);
 	const pg = createOrm({
 		schema: definition,
 		adapter: createPgAdapter(client, {
@@ -2268,16 +2432,56 @@ it('matches compound equality for all positions, including Boolean and fixed-sca
 		schema: definition,
 		adapter: createSqliteAdapter(database),
 	});
-	for (const orm of [pg, sqlite]) {
+	for (const [orm, native] of [
+		[pg, false],
+		[sqlite, true],
+	] as const) {
 		const columns = ['id', 'enabled', 'name', 'amount'] as const;
 		const left = orm.select('employees').columns(columns);
 		const right = orm.select('contractors').columns(columns);
-		await expect(left.intersectAll(right).all()).resolves.toStrictEqual([
-			{ id: 1, enabled: true, name: 'Ada', amount: '9.00' },
-		]);
-		await expect(left.exceptAll(right).all()).resolves.toStrictEqual([
-			{ id: 1, enabled: true, name: 'Ada', amount: '10.00' },
-		]);
+		const pgLeft =
+			'SELECT employees.id, employees.enabled, employees.name, employees.amount FROM pg_temp.employees';
+		const pgRight =
+			'SELECT contractors.id, contractors.enabled, contractors.name, contractors.amount FROM pg_temp.contractors';
+		const liteLeft =
+			'SELECT "employees"."id", "employees"."enabled", "employees"."name", "employees"."amount" FROM "main"."employees"';
+		const liteRight =
+			'SELECT "contractors"."id", "contractors"."enabled", "contractors"."name", "contractors"."amount" FROM "main"."contractors"';
+		const taggedColumns =
+			'SELECT "__dbsp_operand"."id" AS "__dbsp_set_value_0", "__dbsp_operand"."enabled" AS "__dbsp_set_value_1", "__dbsp_operand"."name" AS "__dbsp_set_value_2", "__dbsp_operand"."amount" AS "__dbsp_set_value_3"';
+		const tagged = `${taggedColumns}, 0 AS "__dbsp_set_side" FROM (${liteLeft}) AS "__dbsp_operand" UNION ALL ${taggedColumns}, 1 AS "__dbsp_set_side" FROM (${liteRight}) AS "__dbsp_operand"`;
+		const partition =
+			'"__dbsp_set_value_0", "__dbsp_set_value_1", "__dbsp_set_value_2", "__dbsp_set_value_3"';
+		const numbered = `SELECT ${partition}, "__dbsp_set_side", "row_number"() OVER (PARTITION BY ${partition}, "__dbsp_set_side") AS "__dbsp_set_occurrence", "count"(*) FILTER (WHERE "__dbsp_set_side" = 1) OVER (PARTITION BY ${partition}) AS "__dbsp_set_right_count" FROM (${tagged}) AS "__dbsp_tagged"`;
+		const projected = `SELECT "__dbsp_set_value_0" AS "id", "__dbsp_set_value_1" AS "enabled", "__dbsp_set_value_2" AS "name", "__dbsp_set_value_3" AS "amount" FROM (${numbered}) AS "__dbsp_numbered" WHERE "__dbsp_set_side" = 0 AND "__dbsp_set_occurrence"`;
+		for (const [query, operator, comparison, rows] of [
+			[
+				left.intersectAll(right),
+				'INTERSECT ALL',
+				'<=',
+				[{ id: 1, enabled: true, name: 'Ada', amount: '9.00' }],
+			],
+			[
+				left.exceptAll(right),
+				'EXCEPT ALL',
+				'>',
+				[
+					{ id: 1, enabled: false, name: 'Ada', amount: '9.00' },
+					{ id: 1, enabled: true, name: 'Ada', amount: '10.00' },
+					{ id: 1, enabled: true, name: 'ada', amount: '9.00' },
+				],
+			],
+		] as const) {
+			const sorted = query.orderBy('enabled').orderBy('name');
+			const dump = sorted.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([
+				native
+					? `${projected} ${comparison} "__dbsp_set_right_count" ORDER BY 2 ASC NULLS LAST, 3 ASC NULLS LAST`
+					: `${pgLeft} ${operator} ${pgRight} ORDER BY enabled ASC, name ASC`,
+				[],
+			]);
+			await expect(sorted.all()).resolves.toStrictEqual(rows);
+		}
 	}
 });
 
