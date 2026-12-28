@@ -2,6 +2,7 @@ import { EventEmitter, once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { SQLInputValue } from 'node:sqlite';
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
@@ -165,6 +166,24 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			value: { lower, upper },
 		}) as const;
 	const rows = (...ids: number[]) => ids.map((id) => ({ id }));
+	const decimalSteps = (query: { sql: string; params: readonly unknown[] }) =>
+		database
+			.prepare(`EXPLAIN ${query.sql}`)
+			.all(
+				Object.fromEntries(
+					query.params.map((value, index) => [
+						`$${index + 1}`,
+						value as SQLInputValue,
+					]),
+				),
+			)
+			.filter(
+				({ p4, opcode }) =>
+					typeof p4 === 'string' &&
+					p4.startsWith('dbsp_decimal_sum(') &&
+					['AggStep', 'AggFinal', 'AggValue'].includes(String(opcode)),
+			)
+			.map(({ opcode }) => opcode);
 	const nullRange = not(between('amount', '1.005', null));
 	const inclusiveRange = between('amount', '1.000', '1.010');
 	const bandSign = `"substr"("prices"."band", 1, 1) <> '-'`;
@@ -329,6 +348,22 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			.columns(['band', sum('amount').as('total'), count('amount').as('n')])
 			.groupBy(['band'])
 			.orderBy('band');
+		const emptyTotal = totals.where(eq('id', 3)).having(isNull('total'));
+		const emptyTotalDump = emptyTotal.dump();
+		expect([emptyTotalDump.sql, emptyTotalDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						'SELECT prices.band, sum(prices.amount) AS total, count(prices.amount) AS n FROM pg_temp.prices WHERE prices.id = $1 GROUP BY prices.band HAVING sum(prices.amount) IS NULL ORDER BY prices.band ASC',
+						[3],
+					]
+				: [
+						`SELECT "prices"."band", "dbsp_decimal_sum"("prices"."amount") AS "total", "count"("prices"."amount") AS "n" FROM "main"."prices" WHERE "prices"."id" = $1 GROUP BY "prices"."band" HAVING "dbsp_decimal_sum"("prices"."amount") IS NULL ORDER BY ${bandSign} ASC NULLS LAST, ${bandNegative} DESC NULLS FIRST, ${bandPositive} ASC NULLS LAST`,
+						[3n],
+					],
+		);
+		expect(await emptyTotal.all()).toStrictEqual([
+			{ band: '1.00', total: null, n: 0n },
+		]);
 		for (const having of [
 			gt('total', '2'),
 			gt(sum('amount'), param('2')),
@@ -401,16 +436,19 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			.where(eq('id', outerRef('peer_id')))
 			.sum('amount')
 			.asExpr('total');
-		expect(
-			await read
-				.columns(['id', peerTotal])
-				.where(inArray('id', [1, 8]))
-				.orderBy('total', 'desc')
-				.all(),
-		).toStrictEqual([
+		const orderedScalar = read
+			.columns(['id', peerTotal])
+			.where(inArray('id', [1, 8]))
+			.orderBy('total', 'desc');
+		expect(await orderedScalar.all()).toStrictEqual([
 			{ id: 8, total: '500.00' },
 			{ id: 1, total: '9.00' },
 		]);
+		if (orm === sqlite)
+			expect(decimalSteps(orderedScalar.dump())).toStrictEqual([
+				'AggStep',
+				'AggFinal',
+			]);
 		const windows = read
 			.columns([
 				'id',
@@ -436,13 +474,37 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			{ id: 7, position: 2n, total: '1007.98', mean: '503.9900000000000000' },
 			{ id: 8, position: 5n, total: '1996.97', mean: '399.3940000000000000' },
 		]);
-		expect(
-			await read
-				.columns(['id', wSum('amount').orderBy('wide').as('total')])
-				.orderBy('total')
-				.orderBy('id')
-				.all(),
-		).toStrictEqual([
+		const descendingWindow = read
+			.columns([
+				'id',
+				rowNumber()
+					.orderBy('wide', 'desc')
+					.orderBy('id', 'desc')
+					.as('position'),
+			])
+			.orderBy('id');
+		const descendingDump = descendingWindow.dump();
+		expect([descendingDump.sql, descendingDump.params]).toStrictEqual([
+			orm === pg
+				? 'SELECT prices.id, row_number() OVER (ORDER BY prices.wide DESC, prices.id DESC) AS position FROM pg_temp.prices ORDER BY prices.id ASC'
+				: `SELECT "prices"."id", "row_number"() OVER (ORDER BY ${wideSign} DESC NULLS FIRST, ${wideNegative} ASC NULLS LAST, ${widePositive} DESC NULLS FIRST, "prices"."id" DESC NULLS FIRST) AS "position" FROM "main"."prices" ORDER BY "prices"."id" ASC NULLS LAST`,
+			[],
+		]);
+		expect(await descendingWindow.all()).toStrictEqual([
+			{ id: 1, position: 3n },
+			{ id: 2, position: 2n },
+			{ id: 3, position: 1n },
+			{ id: 4, position: 8n },
+			{ id: 5, position: 6n },
+			{ id: 6, position: 5n },
+			{ id: 7, position: 7n },
+			{ id: 8, position: 4n },
+		]);
+		const orderedWindow = read
+			.columns(['id', wSum('amount').orderBy('wide').as('total')])
+			.orderBy('total')
+			.orderBy('id');
+		expect(await orderedWindow.all()).toStrictEqual([
 			{ id: 4, total: '7.99' },
 			{ id: 5, total: '996.98' },
 			{ id: 6, total: '996.98' },
@@ -452,6 +514,23 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			{ id: 2, total: '1998.98' },
 			{ id: 3, total: '1998.98' },
 		]);
+		if (orm === sqlite)
+			expect(decimalSteps(orderedWindow.dump())).toStrictEqual([
+				'AggStep',
+				'AggValue',
+				'AggStep',
+				'AggValue',
+			]);
+		expect(
+			await orm
+				.select('peers')
+				.columns(['*', wSum('amount').orderBy('id').as('total')])
+				.orderBy('total', 'desc')
+				.orderBy('id')
+				.limit(1)
+				.offset(1)
+				.all(),
+		).toStrictEqual([{ id: 1, amount: '9.00', total: '9.00' }]);
 		const afterWindow = orm
 			.withCte('running')
 			.as(read.columns(['id', wSum('amount').orderBy('id').as('total')]))
@@ -469,6 +548,24 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 				.columns([sum('bucket').as('total'), avg('bucket').as('mean')])
 				.all(),
 		).toStrictEqual([{ total: '20000', mean: '2857.1428571428571429' }]);
+		const distinctAverage = read
+			.columns([avg(distinct('amount')).as('mean')])
+			.where(inArray('id', [1, 2, 5]));
+		const distinctAverageDump = distinctAverage.dump();
+		expect([distinctAverageDump.sql, distinctAverageDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						'SELECT avg(DISTINCT prices.amount) AS mean FROM pg_temp.prices WHERE prices.id = ANY ($1)',
+						[[1, 2, 5]],
+					]
+				: [
+						'SELECT "dbsp_decimal_avg"(DISTINCT "prices"."amount") AS "mean" FROM "main"."prices" WHERE "prices"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1))',
+						['["1","2","5"]'],
+					],
+		);
+		expect(await distinctAverage.all()).toStrictEqual([
+			{ mean: '1.00500000000000000000' },
+		]);
 		expect(
 			await orm
 				.select('decimal_samples')

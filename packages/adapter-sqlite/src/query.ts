@@ -78,7 +78,7 @@ import {
 	refuseListPredicate,
 } from './json-expressions.js';
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
-import { rankSqliteSelect } from './ranked-read.js';
+import { materializeSqliteOrdering, rankSqliteSelect } from './ranked-read.js';
 import {
 	type SqliteReadOutput,
 	type SqliteReadProjection,
@@ -1321,15 +1321,17 @@ function resolveDistinctOnColumn(
 
 function lowerReadOrdering(
 	statement: SelectStatement,
-	{ table, outputs }: SqliteReadProjection,
+	projection: SqliteReadProjection,
 	column: ColumnLookup,
 	rootQualifier: string,
 	distinct: boolean,
 	distinctOn: boolean,
 	computed: ReturnType<typeof sqliteComputedRead>,
 	decimalReads: boolean,
+	visibleNames: Iterable<string>,
 	checkGrouped?: CheckGrouped,
 ) {
+	const { table, outputs } = projection;
 	const knownOutputs = outputs.flatMap((item) =>
 		item.kind === 'star'
 			? table.columns.map((column) => ({ column, output: column.name }))
@@ -1348,6 +1350,7 @@ function lowerReadOrdering(
 		}
 	}
 	const hasStar = outputs.some(({ kind }) => kind === 'star');
+	let materialize = false;
 	const expanded = new Map<SqlNode, SqlNode[]>();
 	const order = (sort: Sort, declaration: ColumnIR): SqlNode => {
 		const keys = readOrderKeys(sort, declaration, decimalReads);
@@ -1376,6 +1379,7 @@ function lowerReadOrdering(
 		if (output?.kind === 'value' && output.computed === 'window') {
 			// A wildcard can expose a case-equivalent physical column before the alias.
 			const expand = classifySqliteColumn(output.column).kind === 'decimal';
+			materialize ||= expand && decimalReads;
 			return order(
 				hasStar || expand ? { ...sort, node: sourceNode } : sort,
 				output.column,
@@ -1421,6 +1425,7 @@ function lowerReadOrdering(
 				).length > 1;
 			const ranked = !distinct && statement.distinctClause?.length;
 			const expand = classifySqliteColumn(output.column).kind === 'decimal';
+			materialize ||= expand && decimalReads;
 			return order(
 				hasStar || ambiguous || ranked || expand
 					? { ...sort, node: sourceNode }
@@ -1497,6 +1502,14 @@ function lowerReadOrdering(
 	const partition = distinctOn
 		? distinctOnPartitions(logical, { table, outputs }, column, rootQualifier)
 		: undefined;
+	if (materialize)
+		return materializeSqliteOrdering(
+			logical,
+			projection,
+			expanded,
+			partition,
+			visibleNames,
+		);
 	return {
 		ordered:
 			expanded.size && sortClause
@@ -1508,6 +1521,7 @@ function lowerReadOrdering(
 					}
 				: logical,
 		partition,
+		privatePrefix: 0,
 	};
 }
 
@@ -1905,7 +1919,7 @@ function prepareSqliteRead(
 					checkGrouped,
 				);
 				projection = { table, outputs };
-				const { ordered, partition } = lowerReadOrdering(
+				const { ordered, partition, privatePrefix } = lowerReadOrdering(
 					{
 						...statement,
 						targetList,
@@ -1929,16 +1943,21 @@ function prepareSqliteRead(
 					distinctOn,
 					computed,
 					decimalReads,
+					bindings?.keys() ?? [],
 					checkGrouped,
 				);
 				computed.bind();
 				if (whereComputed !== computed) whereComputed?.bind();
 				havingComputed?.bind();
 				lowered = { SelectStmt: ordered };
+				if (privatePrefix) projection = { ...projection, privatePrefix };
 				if (partition) {
-					const { ast, privatePrefix } = rankSqliteSelect(ordered, partition);
-					projection = { ...projection, privatePrefix };
-					lowered = ast;
+					const ranked = rankSqliteSelect(ordered, partition);
+					projection = {
+						...projection,
+						privatePrefix: privatePrefix + ranked.privatePrefix,
+					};
+					lowered = ranked.ast;
 				}
 				return sqliteCompilerDialect.render(lowered);
 			},

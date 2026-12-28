@@ -840,7 +840,7 @@ describe('SQLite migration', () => {
 
 	it('checks non-key decimal defaults before preparing SQLite statements', async (test) => {
 		const database = fixture(test, { empty: true });
-		const definition = (fixed: string, flexible: string) =>
+		const definition = (fixed: string, flexible: string, negative: string) =>
 			schema({
 				prices: {
 					id,
@@ -850,24 +850,48 @@ describe('SQLite migration', () => {
 						default: { sql: fixed },
 					},
 					flexible: { type: 'decimal', default: { sql: flexible } },
+					negative: {
+						type: 'decimal',
+						dbType: 'numeric(2,-3)',
+						default: { sql: negative },
+					},
 					typed: { type: 'decimal', dbType: 'numeric(5,2)', default: '2' },
 				},
 			});
 		const prepare = vi.spyOn(database, 'prepare');
 		const exec = vi.spyOn(database, 'exec');
+		const inspect = vi.fn(async () => 'healthy' as const);
 		const apply = vi.fn(async () => {});
+		const steps = [
+			{
+				kind: 'assert',
+				phase: 'before-generated-ddl',
+				id: 'inspect-prices',
+				digest: 'first-inspection',
+				inspect,
+				apply,
+			},
+		] as const;
 		try {
-			for (const [fixed, flexible, guidance] of [
-				["'1'", "'10'", `Write '1.00' to keep the value.`],
-				["'1.00'", "'1e1'", `Write '10' to keep the value.`],
+			for (const [fixed, flexible, negative, guidance] of [
+				["'1'", "'10'", "'2000'", `Write '1.00' to keep the value.`],
+				["'1.00'", "'1e1'", "'2000'", `Write '10' to keep the value.`],
 				[
 					"'1.00'",
 					"'1' || '0'",
+					"'2000'",
 					'A decimal SQL default must use canonical decimal text.',
 				],
 				[
 					"'999.995'",
 					"'10'",
+					"'2000'",
+					'Applying the declared scale would round the value.',
+				],
+				[
+					"'1.00'",
+					"'10'",
+					"'1500'",
 					'Applying the declared scale would round the value.',
 				],
 			] as const) {
@@ -876,16 +900,8 @@ describe('SQLite migration', () => {
 						migrateSqlite(
 							database,
 							{
-								schema: definition(fixed, flexible),
-								steps: [
-									{
-										kind: 'once',
-										phase: 'before-generated-ddl',
-										id: 'seed-prices',
-										digest: 'first-seed',
-										apply,
-									},
-								],
+								schema: definition(fixed, flexible, negative),
+								steps,
 							},
 							{ mode },
 						),
@@ -898,26 +914,32 @@ describe('SQLite migration', () => {
 			}
 			expect(prepare).not.toHaveBeenCalled();
 			expect(exec).not.toHaveBeenCalled();
+			expect(inspect).not.toHaveBeenCalled();
 			expect(apply).not.toHaveBeenCalled();
 		} finally {
 			prepare.mockRestore();
 			exec.mockRestore();
 		}
-		const source = { schema: definition("'1.00'", "'10'") };
+		const source = { schema: definition("'1.00'", "'10'", "'2000'"), steps };
 		const before = catalogue(database);
 		expect(
 			await migrateSqlite(database, source, { mode: 'check' }),
 		).toMatchObject({
 			kind: 'would-apply',
 		});
+		expect(inspect).toHaveBeenCalledOnce();
+		expect(apply).not.toHaveBeenCalled();
 		expect(catalogue(database)).toStrictEqual(before);
 		await migrateSqlite(database, source, { mode: 'apply' });
 		database.exec('INSERT INTO prices (id) VALUES (1)');
 		expect(
-			database.prepare('SELECT fixed, flexible, typed FROM prices').get(),
+			database
+				.prepare('SELECT fixed, flexible, negative, typed FROM prices')
+				.get(),
 		).toEqual({
 			fixed: '1.00',
 			flexible: '10',
+			negative: '2000',
 			typed: '2.00',
 		});
 	});

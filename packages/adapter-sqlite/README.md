@@ -513,6 +513,8 @@ inequality, ordering and inclusive `BETWEEN` compare the numeric values.
 Fixed-scale equality can use a declared index. Decimal range predicates and
 numeric sort keys use expressions over the stored text. Without another
 indexable filter, a full decimal range count or numeric sort scans the input.
+Ordering by a selected decimal window or scalar result materializes the
+selected rows so SQLite computes each result once before sorting and pagination.
 Use `inArray()` with a fixed-scale decimal column. For a nullable decimal
 use `isNull()` or `isNotNull()`.
 
