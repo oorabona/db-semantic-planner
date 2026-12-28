@@ -134,10 +134,11 @@ export async function dropTestDatabase(
 ): Promise<void> {
 	// PostgreSQL can still see closing backends after pool.end(). Give them time
 	// to exit before sending a termination signal that can surface as 57P01.
-	const drop = sql`DROP DATABASE IF EXISTS ${sql.ref(database)}`;
+	const quotedName = `"${database.replaceAll('"', '""')}"`;
+	const drop = `DROP DATABASE IF EXISTS ${quotedName}`;
 	for (let attempt = 1; attempt <= 20; attempt++) {
 		try {
-			await drop.execute(pool);
+			await pool.query(drop);
 			return;
 		} catch (error) {
 			if (!isDatabaseInUseError(error)) throw error;
@@ -152,7 +153,7 @@ export async function dropTestDatabase(
 		    AND pid <> pg_backend_pid()`,
 		[database],
 	);
-	await drop.execute(pool);
+	await pool.query(drop);
 }
 
 // ============================================================================
