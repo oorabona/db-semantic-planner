@@ -63,6 +63,7 @@ export {
 	observeCompileCache,
 } from './dx/compile-cache-observation.js';
 export { assertNoOperandReadType } from './dx/expression-read-options.js';
+export { DEFAULT_FEATURE_CHECKERS } from './dx/feature-checkers.js';
 export {
 	countDistinctRelationPathsByName,
 	deriveRelationPathFromIntentPath,
@@ -88,6 +89,7 @@ export {
 	readMutationCell,
 	requiresScalarDocumentTransport,
 } from './dx/mutation-capture.js';
+export { unsupportedSchemaFeatures } from './dx/negotiate-features.js';
 export {
 	compileNqlRead,
 	createBindingFinalPlan,

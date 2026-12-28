@@ -44,6 +44,9 @@ const brandExports = [
 	'brandValue',
 ];
 const rootNames = [
+	// An adapter's schema admission result (#2257).
+	'SchemaFeatureAdmission',
+	'UnsupportedSchemaFeature',
 	// The items of a model that use the schema that was read (#2104).
 	'SchemaBinding',
 	'SchemaUse',

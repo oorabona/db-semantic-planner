@@ -9,6 +9,7 @@ import type {
 	CompileOptions,
 	CteQueryIntent,
 	DeleteIntent,
+	DialectCapabilities,
 	Dump,
 	DumpMeta,
 	ExplainReadOptions,
@@ -33,6 +34,7 @@ import {
 } from './query.js';
 import type { SqliteReadProjection } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
+import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { compileSqliteUnionAll } from './union-all.js';
 import type { SqliteValue } from './values/encode.js';
 import { compileSqliteWrite } from './write.js';
@@ -86,6 +88,13 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	readonly capabilities = capabilities;
 	readonly dialectCapabilities = SQLITE_CAPABILITIES;
 	private readonly issuer = Symbol();
+
+	schemaFeatureAdmission(model: ModelIR, profile?: DialectCapabilities) {
+		return {
+			adapter: profile?.name ?? SQLITE_CAPABILITIES.name,
+			unsupported: unsupportedSqliteSchemaFeatures(model),
+		};
+	}
 
 	constructor(
 		private readonly connection?: SqliteConnection,

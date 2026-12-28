@@ -12,6 +12,14 @@ import {
 	type SqliteColumnType,
 } from '../values/column-type.js';
 import { renderDefault } from './defaults.js';
+import {
+	foreignKeyOptionProblem,
+	hasIndexStorageOptions,
+	unsupportedCheckOptions,
+	unsupportedCollation,
+	unsupportedForeignKeyAction,
+	unsupportedIndexMethod,
+} from './feature-admission.js';
 import { hasUniqueKey, primaryColumns } from './introspect.js';
 import { keyColumnProblem, keyColumns } from './keys.js';
 import {
@@ -108,7 +116,7 @@ export function schemaStatements(model: ModelIR) {
 		}
 		for (const check of table.checkConstraints ?? []) {
 			try {
-				if (check.notValid || check.requiresEnumLabels?.length) {
+				if (unsupportedCheckOptions(check)) {
 					throw new Error('SQLite does not support this CHECK option');
 				}
 				parts.push(`${named(check.name)}${renderCheck(check.expression)}`);
@@ -270,8 +278,7 @@ function renderColumns(
 		if (
 			column.comment !== undefined ||
 			column.identity !== undefined ||
-			(column.collation !== undefined &&
-				sqliteName(column.collation) !== 'binary')
+			unsupportedCollation(column.collation)
 		) {
 			fail(
 				table.name,
@@ -380,36 +387,8 @@ function renderForeignKey(
 ): string {
 	const label = foreignKeyName(fk) ?? fk.columns.join(', ');
 	const target = tables.get(sqliteName(fk.references.table));
-	if (
-		fk.references.schema !== undefined &&
-		sqliteName(fk.references.schema) !== 'main'
-	) {
-		fail(table.name, label, 'SQLite foreign keys must reference main');
-	}
-	if (
-		fk.match ||
-		fk.deferrable ||
-		fk.deferred ||
-		fk.notEnforced ||
-		fk.notValid ||
-		fk.period
-	) {
-		fail(table.name, label, 'unsupported SQLite foreign-key option');
-	}
-	if (fk.onDeleteColumns !== undefined) {
-		const changed = new Set(fk.onDeleteColumns.map(sqliteName));
-		if (
-			(fk.onDelete !== 'SET NULL' && fk.onDelete !== 'SET DEFAULT') ||
-			fk.onDeleteColumns.length !== fk.columns.length ||
-			fk.columns.some((column) => !changed.has(sqliteName(column)))
-		) {
-			fail(
-				table.name,
-				label,
-				'SQLite ON DELETE SET NULL or SET DEFAULT must change the entire foreign key',
-			);
-		}
-	}
+	const optionProblem = foreignKeyOptionProblem(fk);
+	if (optionProblem) fail(table.name, label, optionProblem);
 	if (
 		target === undefined ||
 		!hasUniqueKey(target.definition, fk.references.columns) ||
@@ -465,12 +444,7 @@ function foreignKeyAction(
 	table: string,
 	name: string,
 ) {
-	if (
-		action !== undefined &&
-		!['NO ACTION', 'RESTRICT', 'CASCADE', 'SET NULL', 'SET DEFAULT'].includes(
-			action,
-		)
-	) {
+	if (unsupportedForeignKeyAction(action)) {
 		fail(
 			table,
 			name,
@@ -561,8 +535,8 @@ function renderIndex(
 		index.nullsNotDistinct ||
 		index.include?.length ||
 		Object.keys(index.opclass ?? {}).length ||
-		Object.keys(index.with ?? {}).length ||
-		(index.method !== undefined && sqliteName(index.method) !== 'btree')
+		hasIndexStorageOptions(index) ||
+		unsupportedIndexMethod(index.method)
 	) {
 		fail(
 			table.name,

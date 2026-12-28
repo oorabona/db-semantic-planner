@@ -4,6 +4,7 @@ import {
 	requireServerBoolean,
 	resolveFromlessExpression,
 	selectDeclaredIncludeStrategy,
+	unsupportedSchemaFeatures,
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
 import {
@@ -5931,6 +5932,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/** PostgreSQL dialect capabilities for planner strategy selection */
 	get dialectCapabilities(): DialectCapabilities {
 		return POSTGRESQL_CAPABILITIES;
+	}
+
+	schemaFeatureAdmission(model: ModelIR, profile = this.dialectCapabilities) {
+		if (!profile)
+			return { adapter: POSTGRESQL_CAPABILITIES.name, unsupported: [] };
+		return {
+			adapter: profile.name,
+			unsupported: unsupportedSchemaFeatures(model, profile),
+		};
 	}
 
 	/** What a schema made from the introspected model asks of PostgreSQL. */

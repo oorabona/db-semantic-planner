@@ -2826,7 +2826,7 @@ describe('first() with hooks coverage', () => {
 // ============================================================================
 
 describe('getConfiguredAdapter without adapter', () => {
-	it('should throw when createOrm called without adapter and adapter.dialectCapabilities accessed', () => {
+	it('refuses createOrm without an adapter', () => {
 		const db = schema({
 			users: {
 				id: { type: 'integer', primaryKey: true },
@@ -2834,9 +2834,9 @@ describe('getConfiguredAdapter without adapter', () => {
 			},
 		});
 
-		// createOrm() accesses adapter.dialectCapabilities unconditionally (line 250)
-		// so passing no adapter causes TypeError before the ORM is even created
-		expect(() => createOrm({ schema: db })).toThrow();
+		expect(() => createOrm({ schema: db })).toThrow(
+			'createOrm requires an adapter.',
+		);
 	});
 
 	it('should throw when createOrm called without schema or model', () => {

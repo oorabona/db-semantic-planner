@@ -1204,6 +1204,12 @@ export interface Adapter<DB = unknown>
 		captureModel: (source: ModelIR) => ModelIR | undefined,
 	): CapturedCompiler | undefined;
 
+	/** Report unsupported uses of DDL features for a new ORM. */
+	schemaFeatureAdmission?(
+		model: ModelIR,
+		profile?: DialectCapabilities,
+	): SchemaFeatureAdmission;
+
 	/**
 	 * Execute a DDL statement directly (e.g. TRUNCATE, VACUUM, ALTER TABLE, CREATE INDEX).
 	 * Optional — adapters that do not provide DDL execution omit this method.
@@ -1301,6 +1307,18 @@ export type DDLFeature =
 	| 'expressionIndex'
 	| 'indexNullsNotDistinct'
 	| 'rowLevelSecurity';
+
+/** A declared schema feature that an adapter cannot support. */
+export interface UnsupportedSchemaFeature {
+	readonly feature: DDLFeature;
+	readonly element: string;
+}
+
+/** Ordered adapter diagnostics before ORM warning and error policy is applied. */
+export interface SchemaFeatureAdmission {
+	readonly adapter: string;
+	readonly unsupported: Iterable<UnsupportedSchemaFeature>;
+}
 
 /** Version range for a DDL feature — resolved at createDialectCapabilities() time */
 export interface DDLFeatureVersionRange {

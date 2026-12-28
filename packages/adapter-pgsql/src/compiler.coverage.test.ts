@@ -32,7 +32,7 @@ import {
 	subquery,
 	wCount,
 } from '@dbsp/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from './pgsql-adapter.js';
 
 function createCompileOrm(
@@ -55,6 +55,112 @@ function withDialect(adapter, capabilities) {
 	});
 	return wrapped;
 }
+
+it.each(['live', 'captured', 'live without a captured'])(
+	'uses the %s PostgreSQL profile for schema admission',
+	(mode) => {
+		const definition = schema(
+			{ employees: { id: 'integer' } },
+			undefined,
+			undefined,
+			{
+				enums: { mood: ['ok'] },
+				extensions: [{ name: 'hstore', schema: 'public' }],
+			},
+		);
+		const original = createPgCompileOnlyAdapter({ model: definition.model });
+		const restricted = {
+			supportsDDLEnumTypes: false,
+			supportsDDLExtensions: false,
+			name: 'RestrictedPg',
+		};
+		const adapter =
+			mode === 'captured'
+				? Object.create(original)
+				: withDialect(original, restricted);
+		if (mode !== 'live') {
+			Object.assign(adapter, {
+				captureCompiler(captureModel) {
+					const compiler = original.captureCompiler(captureModel);
+					if (!compiler)
+						throw new Error(
+							'Expected the stock PostgreSQL compiler to capture.',
+						);
+					return Object.create(compiler, {
+						dialectCapabilities: {
+							value:
+								mode === 'captured'
+									? { ...compiler.dialectCapabilities, ...restricted }
+									: undefined,
+						},
+					});
+				},
+				schemaFeatureAdmission(model, profile) {
+					return original.schemaFeatureAdmission(model, profile);
+				},
+			});
+		}
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		onTestFinished(() => warn.mockRestore());
+		expect(() =>
+			createOrm({ schema: definition, adapter, unsupportedFeatures: 'error' }),
+		).toThrow(
+			expect.objectContaining({
+				name: 'UnsupportedFeatureError',
+				adapter: 'RestrictedPg',
+				feature: 'enum',
+				element: 'mood',
+			}),
+		);
+		expect(warn).not.toHaveBeenCalled();
+		const orm = createOrm({ schema: definition, adapter });
+		expect(warn.mock.calls).toStrictEqual([
+			[
+				'[dbsp] Unsupported feature "enum" on adapter "RestrictedPg" for "mood"',
+			],
+			[
+				'[dbsp] Unsupported feature "extension" on adapter "RestrictedPg" for "hstore"',
+			],
+		]);
+		const { sql, params } = orm.select('employees').where(eq('id', 11)).dump();
+		expect([sql, params]).toStrictEqual([
+			'SELECT employees.* FROM employees WHERE employees.id = $1',
+			[11],
+		]);
+	},
+);
+
+it('uses a permissive captured PostgreSQL profile over a restrictive live one', () => {
+	const definition = schema(
+		{ employees: { id: 'integer' } },
+		undefined,
+		undefined,
+		{
+			enums: { mood: ['ok'] },
+			extensions: [{ name: 'hstore', schema: 'public' }],
+		},
+	);
+	const original = createPgCompileOnlyAdapter({ model: definition.model });
+	const adapter = Object.assign(
+		withDialect(original, {
+			supportsDDLEnumTypes: false,
+			supportsDDLExtensions: false,
+		}),
+		{
+			captureCompiler: (captureModel) => original.captureCompiler(captureModel),
+		},
+	);
+	const orm = createOrm({
+		schema: definition,
+		adapter,
+		unsupportedFeatures: 'error',
+	});
+	const { sql, params } = orm.select('employees').where(eq('id', 11)).dump();
+	expect([sql, params]).toStrictEqual([
+		'SELECT employees.* FROM employees WHERE employees.id = $1',
+		[11],
+	]);
+});
 
 const coverageDb = schema({
 	jobs: { id: 'integer' },

@@ -100,6 +100,29 @@ export const open = (adapter: core.Adapter) =>
 	createOrm({ schema: db, adapter });
 declare const adapter: core.Adapter;
 export const orm = createOrm({ schema: db, adapter });
+declare const adapterOperations: Omit<
+	core.Adapter,
+	'dialectCapabilities' | 'captureCompiler'
+>;
+declare const compilerOperations: Omit<
+	NonNullable<ReturnType<NonNullable<core.Adapter['captureCompiler']>>>,
+	'dialectCapabilities'
+>;
+export const ormWithoutProfile = createOrm({
+	schema: db,
+	adapter: {
+		...adapterOperations,
+		schemaFeatureAdmission: () => ({ adapter: 'custom', unsupported: [] }),
+	},
+});
+export const ormWithProfilelessCapture = createOrm({
+	schema: db,
+	adapter: {
+		...adapterOperations,
+		dialectCapabilities: adapter.dialectCapabilities,
+		captureCompiler: () => compilerOperations,
+	},
+});
 export const declaredTables = db.tables;
 export const { employees, departments } = orm.tables;
 export const allTables = orm.tables;

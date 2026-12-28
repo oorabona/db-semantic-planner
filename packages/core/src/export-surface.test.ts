@@ -196,6 +196,9 @@ const internalAdditions = [
 	'exportedPrimaryKey',
 	'translateIntrospectedModel',
 	'withoutTemporalForeignKeys',
+	// Adapter schema admission shares the legacy feature detectors (#2257).
+	'DEFAULT_FEATURE_CHECKERS',
+	'unsupportedSchemaFeatures',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = [
