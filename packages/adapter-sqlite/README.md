@@ -298,9 +298,8 @@ order with the grouping columns, and add a tie breaker when the selected row
 must be predictable. Limit and offset apply to the selected rows. Grouping by
 decimals requires a declared scale, and external writes must use the adapter's
 canonical fixed-scale text. JSON, JSONB and lists cannot serve as group keys.
-For ordering, use a sortable scalar such as an integer or text column.
-Booleans, UUIDs, binary values, decimals, documents and lists cannot serve as
-sort keys.
+For `distinctOn()` ordering, use integer, floating-point, text or temporal
+columns.
 
 ```js
 import { cast, createOrm, exprRef, literal, op, param, schema } from '@dbsp/core';
@@ -389,6 +388,51 @@ body can make negated membership unknown for a row with no match. Build issued
 bodies from the same ORM. SQLite takes the first row when a scalar subquery's
 body returns several. The adapter refuses nonaggregate scalar subqueries. Run
 a separate read when you need that scalar.
+
+## Group rows and compute aggregates
+
+Use `groupBy()` with named columns and `count`, `sum`, `avg`, `min` or
+`max`. You can group or aggregate columns from a flat join. A projected
+column outside an aggregate must appear in `groupBy()`. List the grouped
+outputs in `.columns(...)`. Grouping and aggregate
+`DISTINCT` accept integers, booleans, binary text and canonical fixed-scale
+decimals.
+
+`sum` and `avg` accept integer inputs. `min` and `max` accept integers or binary
+text. Counts are bigint by default. Integer averages and sums of bigint
+columns are exact decimal text. Use count or a sum over a smallint or integer
+column to order groups numerically.
+
+Use `having()` with a typed aggregate alias or a direct aggregate expression.
+Use safe JavaScript integers as numeric literals. Bind a bigint or integer
+text for exact thresholds beyond that range.
+`filter()` restricts the rows an aggregate reads. `fn()` supports count, sum,
+min and max with declared columns, and `fn('count', star())` counts rows.
+For a filtered aggregate in a `DISTINCT` projection, order by its projected alias.
+
+```js
+import { count, createOrm, gt, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE employees (team TEXT);
+    INSERT INTO employees VALUES ('sales'), ('ops'), ('sales');
+  `);
+  const definition = schema({ employees: { team: 'text' } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.select('employees')
+    .columns(['team', count().as('members', { js: 'number' })])
+    .groupBy(['team'])
+    .having(gt('members', 1))
+    .orderBy('members', 'desc')
+    .all();
+  console.log(JSON.stringify(rows)); // [{"team":"sales","members":2}]
+} finally {
+  database.close();
+}
+```
 
 ## Unsupported SQL constructs
 

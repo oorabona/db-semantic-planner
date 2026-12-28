@@ -6,12 +6,16 @@ import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
 	any,
+	avg,
 	cast,
+	count,
 	createOrm,
+	distinct,
 	eq,
 	exists,
 	existsSubquery,
 	exprRef,
+	fn,
 	gt,
 	inArray,
 	inSubquery,
@@ -21,6 +25,8 @@ import {
 	literal,
 	lt,
 	lte,
+	max,
+	min,
 	not,
 	op,
 	or,
@@ -29,7 +35,9 @@ import {
 	ref,
 	relationColumn,
 	schema,
+	star,
 	subquery,
+	sum,
 } from '@dbsp/core';
 import type { Adapter } from '@dbsp/types';
 import { afterAll, expect, it, onTestFinished, vi } from 'vitest';
@@ -930,6 +938,994 @@ it('matches nested membership and correlated presence on both databases', async 
 		],
 		[{ id: 1 }, { id: 2 }, { id: 3 }],
 	);
+});
+
+it('matches grouped and implicit aggregates on both databases', async () => {
+	const definition = schema({
+		employees: {
+			id: 'integer',
+			team: 'text',
+			units: { type: 'integer', nullable: true },
+			quota: { type: 'bigint', js: 'string', nullable: true },
+			active: 'boolean',
+			label: 'text',
+			pay: { type: 'decimal', dbType: 'numeric(8,2)' },
+			details: { type: 'jsonb', nullable: true },
+			tags: { type: 'text', dbType: 'text[]', nullable: true },
+		},
+	});
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const insert = `INSERT INTO employees VALUES
+		(1, 'Zulu', 9999, 9223372036854775807, TRUE, 'Zulu', '0.30', '{"score":1}'),
+		(2, 'Zulu', 10000, 9223372036854775806, TRUE, 'alpha', '0.30', NULL),
+		(3, 'alpha', 1, 1, TRUE, 'Ada', '0.20', '{}'),
+		(4, 'alpha', 0, 0, FALSE, 'Al', '0.20', NULL),
+		(5, 'alpha', 0, 0, TRUE, 'Bo', '0.30', NULL),
+		(6, 'empty', NULL, NULL, FALSE, 'Be', '0.30', '{"flag":false}')`;
+	await client.query(
+		'CREATE TEMP TABLE employees (id INTEGER, team TEXT COLLATE "C", units INTEGER, quota BIGINT, active BOOLEAN, label TEXT COLLATE "C", pay NUMERIC(8,2), details JSONB)',
+	);
+	await client.query(insert);
+	database.exec(
+		'CREATE TABLE employees (id INTEGER, team TEXT, units INTEGER, quota INTEGER, active INTEGER, label TEXT, pay TEXT, details jsonb_text)',
+	);
+	database.exec(insert);
+	await client.query(
+		"ALTER TABLE employees ADD COLUMN tags TEXT[]; UPDATE employees SET tags = ARRAY['tag'] WHERE id IN (1,5)",
+	);
+	database.exec(
+		`ALTER TABLE employees ADD COLUMN tags TEXT; UPDATE employees SET tags = '["tag"]' WHERE id IN (1,5)`,
+	);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const cases = (orm: typeof sqlite) => {
+		const read = orm.select('employees');
+		const empty = read.where(eq('id', 0));
+		return {
+			group: read
+				.columns([
+					'team',
+					count().as('n'),
+					sum('units').as('total'),
+					avg('units').as('mean'),
+					min('label').as('low'),
+					max('label').as('high'),
+					sum('quota').as('wide'),
+					min('quota').as('minQuota'),
+				])
+				.groupBy(['team'])
+				.orderBy('team'),
+			filtered: read
+				.columns([
+					'team',
+					count(distinct('units'))
+						.filter(and(eq('active', true), like('label', 'A%')))
+						.as('n'),
+				])
+				.groupBy(['team'])
+				.having(gt('n', '0'))
+				.orderBy('n')
+				.limit(1)
+				.offset(0),
+			direct: read
+				.columns([
+					'team',
+					fn('count', star()).as('n', { js: 'number' }),
+					fn('sum', 'units').as('total'),
+					fn('min', exprRef('units')).as('low'),
+					fn('max', exprRef('label')).as('high'),
+				])
+				.groupBy(['team'])
+				.having(fn('count', star()).gte('2'))
+				.orderBy(fn('count', star()), 'desc')
+				.limit(1),
+			collision: read
+				.columns([exprRef('team').as('label'), count().as('team')])
+				.groupBy(['team'])
+				.orderBy('team', 'desc')
+				.limit(1)
+				.offset(1),
+			directLiteral: read
+				.columns(['team', count().as('n')])
+				.groupBy(['team'])
+				.having(fn('count', star()).gt(literal('2'))),
+			boolOrder: read
+				.columns(['active', count().as('n')])
+				.groupBy(['active'])
+				.orderBy('active'),
+			aggregateRight: read
+				.columns(['team', count().as('n'), sum('units').as('s')])
+				.groupBy(['team'])
+				.having(gt('n', exprRef('s'))),
+			boundLeft: read
+				.columns(['team', count().as('n')])
+				.groupBy(['team'])
+				.having(param('+1').lt(count().filter(eq('active', true))))
+				.orderBy('team'),
+			bigLeft: read
+				.columns(['team', max('quota').as('largest')])
+				.groupBy(['team'])
+				.having(param('9223372036854775807').lte(max('quota')))
+				.orderBy('team'),
+			literalLeft: read
+				.columns(['team', count().as('n')])
+				.groupBy(['team'])
+				.having(literal(2).lt(count()))
+				.orderBy('team'),
+			nonProjectedSort: read
+				.columns(['team'])
+				.groupBy(['team'])
+				.orderBy(count(), 'desc'),
+			nullArgument: read
+				.columns(['team', sum('quota').as('total')])
+				.groupBy(['team'])
+				.having(isDistinctFrom('total', param(null)))
+				.orderBy('team'),
+			distinctOrder: read
+				.columns(['team', count().as('n')])
+				.groupBy(['team'])
+				.distinct()
+				.orderBy(count(), 'desc'),
+			empty: empty.columns([
+				count().as('n'),
+				sum('units').as('total'),
+				avg('units').as('mean'),
+				min('units').as('low'),
+				max('quota').as('high'),
+			]),
+			explicitEmpty: empty.columns(['team', count().as('n')]).groupBy(['team']),
+			filteredEmpty: empty.columns([count().as('n')]).having(gt('n', '0')),
+			trueEmpty: empty.columns([count().as('n')]).having(eq('n', '0')),
+			limitZero: empty
+				.columns([count().as('n')])
+				.having(eq('n', '0'))
+				.limit(0),
+			pagedEmpty: empty.columns([count().as('n')]).offset(1),
+			nullMean: read
+				.columns(['team', avg('units').as('mean')])
+				.groupBy(['team'])
+				.having(eq('mean', null)),
+			decimalGroups: read
+				.columns(['pay', count().as('n')])
+				.groupBy(['pay'])
+				.orderBy('n', 'desc'),
+			readTypes: read
+				.columns([
+					count().as('n', { js: 'number' }),
+					sum('units').as('total', { js: 'string' }),
+					avg('units').as('mean', { js: 'number' }),
+					min('quota').as('wide'),
+					min('quota').as('asText', { js: 'string' }),
+				])
+				.where(eq('team', 'Zulu'))
+				.having(gt('total', '-1')),
+			builder: read.count().sum('units').min('units').max('units'),
+			groupedBuilder: read
+				.groupBy(['team'])
+				.count()
+				.sum('units')
+				.avg('units')
+				.min('units')
+				.max('quota')
+				.orderBy('team'),
+			implicitNames: read.columns([
+				fn('sum', 'quota'),
+				fn('count', distinct('units')),
+			]),
+			countTypes: read.columns([
+				count('details').as('docs'),
+				count(distinct('pay')).as('prices'),
+				count(distinct('active')).as('flags'),
+				count(distinct('label')).as('labels'),
+			]),
+			genericCounts: read.columns([
+				fn('count', 'tags').as('tagged'),
+				fn('sum', exprRef('units')).as('total'),
+				fn('min', 'units').as('low'),
+				fn('max', 'units').as('high'),
+				fn('min', distinct('units')).as('uniqueLow'),
+				fn('max', distinct('units')).as('uniqueHigh'),
+			]),
+			genericFilter: read.columns([
+				fn('count', star())
+					.filter(and(eq('active', true), like('label', 'A%')))
+					.as('n'),
+			]),
+			scalarHaving: read
+				.columns(['team', count().as('n')])
+				.groupBy(['team'])
+				.having(eq('team', 'alpha')),
+			havingAggregateLeft: read
+				.columns(['units', count().as('n')])
+				.groupBy(['units'])
+				.having(gt('n', exprRef('units')))
+				.orderBy('units'),
+			havingAggregateRight: read
+				.columns(['units', count().as('n')])
+				.groupBy(['units'])
+				.having(lt('units', exprRef('n')))
+				.orderBy('units'),
+			distinctQualifiedOrder: read
+				.columns(['team', sum('units').as('n')])
+				.groupBy(['team'])
+				.distinct()
+				.orderBy(fn('sum', 'units')),
+		};
+	};
+	const pgCases = cases(postgres);
+	const sqliteCases = cases(sqlite);
+	const expected = {
+		group: {
+			pg: [
+				'SELECT employees.team, count(*) AS n, sum(employees.units) AS total, avg(employees.units) AS mean, min(employees.label) AS low, max(employees.label) AS high, sum(employees.quota) AS wide, min(employees.quota) AS "minQuota" FROM pg_temp.employees GROUP BY employees.team ORDER BY employees.team ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n", "sum"("employees"."units") AS "total", "dbsp_integer_avg"("employees"."units") AS "mean", "min"("employees"."label") AS "low", "max"("employees"."label") AS "high", "dbsp_integer_sum"("employees"."quota") AS "wide", "min"("employees"."quota") AS "minQuota" FROM "main"."employees" GROUP BY "employees"."team" ORDER BY "employees"."team" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{
+					team: 'Zulu',
+					n: 2n,
+					total: 19999n,
+					mean: '9999.5000000000000000',
+					low: 'Zulu',
+					high: 'alpha',
+					wide: '18446744073709551613',
+					minQuota: 9223372036854775806n,
+				},
+				{
+					team: 'alpha',
+					n: 3n,
+					total: 1n,
+					mean: '0.33333333333333333333',
+					low: 'Ada',
+					high: 'Bo',
+					wide: '1',
+					minQuota: 0n,
+				},
+				{
+					team: 'empty',
+					n: 1n,
+					total: null,
+					mean: null,
+					low: 'Be',
+					high: 'Be',
+					wide: null,
+					minQuota: null,
+				},
+			],
+		},
+		filtered: {
+			pg: [
+				'SELECT employees.team, count(DISTINCT employees.units) FILTER (WHERE employees.active = $1 AND employees.label LIKE $2) AS n FROM pg_temp.employees GROUP BY employees.team HAVING count(DISTINCT employees.units) FILTER (WHERE employees.active = $3 AND employees.label LIKE $4) > $5 ORDER BY n ASC LIMIT 1 OFFSET 0',
+				[true, 'A%', true, 'A%', '0'],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(DISTINCT "employees"."units") FILTER (WHERE "employees"."active" = $1 AND "glob"($2, "employees"."label")) AS "n" FROM "main"."employees" GROUP BY "employees"."team" HAVING "count"(DISTINCT "employees"."units") FILTER (WHERE "employees"."active" = $3 AND "glob"($4, "employees"."label")) > $5 ORDER BY "count"(DISTINCT "employees"."units") FILTER (WHERE "employees"."active" = $1 AND "glob"($2, "employees"."label")) ASC NULLS LAST LIMIT 1 OFFSET 0',
+				[1n, 'A*', 1n, 'A*', 0n],
+			],
+			rows: [{ team: 'alpha', n: 1n }],
+		},
+		direct: {
+			pg: [
+				'SELECT employees.team, count(*) AS n, sum(units) AS total, min(units) AS low, max(label) AS high FROM pg_temp.employees GROUP BY employees.team HAVING count(*) >= $1 ORDER BY count(*) DESC LIMIT 1',
+				['2'],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n", "sum"("units") AS "total", "min"("units") AS "low", "max"("label") AS "high" FROM "main"."employees" GROUP BY "employees"."team" HAVING "count"(*) >= $1 ORDER BY "count"(*) DESC NULLS FIRST LIMIT 1',
+				[2n],
+			],
+			rows: [{ team: 'alpha', n: 3, total: 1n, low: 0, high: 'Bo' }],
+		},
+		collision: {
+			pg: [
+				'SELECT team AS label, count(*) AS team FROM pg_temp.employees GROUP BY employees.team ORDER BY team DESC LIMIT 1 OFFSET 1',
+				[],
+			],
+			sqlite: [
+				'SELECT "team" AS "label", "count"(*) AS "team" FROM "main"."employees" GROUP BY "employees"."team" ORDER BY "count"(*) DESC NULLS FIRST LIMIT 1 OFFSET 1',
+				[],
+			],
+			rows: [{ label: 'Zulu', team: 2n }],
+		},
+		directLiteral: {
+			pg: [
+				"SELECT employees.team, count(*) AS n FROM pg_temp.employees GROUP BY employees.team HAVING count(*) > '2'",
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."team" HAVING "count"(*) > $1',
+				[2n],
+			],
+			rows: [{ team: 'alpha', n: 3n }],
+		},
+		boolOrder: {
+			pg: [
+				'SELECT employees.active, count(*) AS n FROM pg_temp.employees GROUP BY employees.active ORDER BY employees.active ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."active", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."active" ORDER BY "employees"."active" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{ active: false, n: 2n },
+				{ active: true, n: 4n },
+			],
+		},
+		aggregateRight: {
+			pg: [
+				'SELECT employees.team, count(*) AS n, sum(employees.units) AS s FROM pg_temp.employees GROUP BY employees.team HAVING count(*) > sum(employees.units)',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n", "sum"("employees"."units") AS "s" FROM "main"."employees" GROUP BY "employees"."team" HAVING "count"(*) > "sum"("employees"."units")',
+				[],
+			],
+			rows: [{ team: 'alpha', n: 3n, s: 1n }],
+		},
+		boundLeft: {
+			pg: [
+				'SELECT employees.team, count(*) AS n FROM pg_temp.employees GROUP BY employees.team HAVING $1 < count(*) FILTER (WHERE employees.active = $2) ORDER BY employees.team ASC',
+				['+1', true],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."team" HAVING $1 < "count"(*) FILTER (WHERE "employees"."active" = $2) ORDER BY "employees"."team" ASC NULLS LAST',
+				[1n, 1n],
+			],
+			rows: [
+				{ team: 'Zulu', n: 2n },
+				{ team: 'alpha', n: 3n },
+			],
+		},
+		bigLeft: {
+			pg: [
+				'SELECT employees.team, max(employees.quota) AS largest FROM pg_temp.employees GROUP BY employees.team HAVING $1 <= max(employees.quota) ORDER BY employees.team ASC',
+				['9223372036854775807'],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "max"("employees"."quota") AS "largest" FROM "main"."employees" GROUP BY "employees"."team" HAVING $1 <= "max"("employees"."quota") ORDER BY "employees"."team" ASC NULLS LAST',
+				[9223372036854775807n],
+			],
+			rows: [{ team: 'Zulu', largest: 9223372036854775807n }],
+		},
+		literalLeft: {
+			pg: [
+				'SELECT employees.team, count(*) AS n FROM pg_temp.employees GROUP BY employees.team HAVING 2 < count(*) ORDER BY employees.team ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."team" HAVING $1 < "count"(*) ORDER BY "employees"."team" ASC NULLS LAST',
+				[2n],
+			],
+			rows: [{ team: 'alpha', n: 3n }],
+		},
+		nonProjectedSort: {
+			pg: [
+				'SELECT employees.team FROM pg_temp.employees GROUP BY employees.team ORDER BY count(*) DESC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."team" FROM "main"."employees" GROUP BY "employees"."team" ORDER BY "count"(*) DESC NULLS FIRST',
+				[],
+			],
+			rows: [{ team: 'alpha' }, { team: 'Zulu' }, { team: 'empty' }],
+		},
+		nullArgument: {
+			pg: [
+				'SELECT employees.team, sum(employees.quota) AS total FROM pg_temp.employees GROUP BY employees.team HAVING sum(employees.quota) IS DISTINCT FROM $1 ORDER BY employees.team ASC',
+				[null],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "dbsp_integer_sum"("employees"."quota") AS "total" FROM "main"."employees" GROUP BY "employees"."team" HAVING "dbsp_integer_sum"("employees"."quota") IS DISTINCT FROM $1 ORDER BY "employees"."team" ASC NULLS LAST',
+				[null],
+			],
+			rows: [
+				{ team: 'Zulu', total: '18446744073709551613' },
+				{ team: 'alpha', total: '1' },
+			],
+		},
+		distinctOrder: {
+			pg: [
+				'SELECT DISTINCT employees.team, count(*) AS n FROM pg_temp.employees GROUP BY employees.team ORDER BY count(*) DESC',
+				[],
+			],
+			sqlite: [
+				'SELECT DISTINCT "employees"."team", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."team" ORDER BY "count"(*) DESC NULLS FIRST',
+				[],
+			],
+			rows: [
+				{ team: 'alpha', n: 3n },
+				{ team: 'Zulu', n: 2n },
+				{ team: 'empty', n: 1n },
+			],
+		},
+		empty: {
+			pg: [
+				'SELECT count(*) AS n, sum(employees.units) AS total, avg(employees.units) AS mean, min(employees.units) AS low, max(employees.quota) AS high FROM pg_temp.employees WHERE employees.id = $1',
+				[0],
+			],
+			sqlite: [
+				'SELECT "count"(*) AS "n", "sum"("employees"."units") AS "total", "dbsp_integer_avg"("employees"."units") AS "mean", "min"("employees"."units") AS "low", "max"("employees"."quota") AS "high" FROM "main"."employees" WHERE "employees"."id" = $1',
+				[0n],
+			],
+			rows: [{ n: 0n, total: null, mean: null, low: null, high: null }],
+		},
+		explicitEmpty: {
+			pg: [
+				'SELECT employees.team, count(*) AS n FROM pg_temp.employees WHERE employees.id = $1 GROUP BY employees.team',
+				[0],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."id" = $1 GROUP BY "employees"."team"',
+				[0n],
+			],
+			rows: [],
+		},
+		filteredEmpty: {
+			pg: [
+				'SELECT count(*) AS n FROM pg_temp.employees WHERE employees.id = $1 HAVING count(*) > $2',
+				[0, '0'],
+			],
+			sqlite: [
+				'SELECT "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."id" = $1 HAVING "count"(*) > $2',
+				[0n, 0n],
+			],
+			rows: [],
+		},
+		trueEmpty: {
+			pg: [
+				'SELECT count(*) AS n FROM pg_temp.employees WHERE employees.id = $1 HAVING count(*) = $2',
+				[0, '0'],
+			],
+			sqlite: [
+				'SELECT "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."id" = $1 HAVING "count"(*) = $2',
+				[0n, 0n],
+			],
+			rows: [{ n: 0n }],
+		},
+		limitZero: {
+			pg: [
+				'SELECT count(*) AS n FROM pg_temp.employees WHERE employees.id = $1 HAVING count(*) = $2 LIMIT 0',
+				[0, '0'],
+			],
+			sqlite: [
+				'SELECT "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."id" = $1 HAVING "count"(*) = $2 LIMIT 0',
+				[0n, 0n],
+			],
+			rows: [],
+		},
+		pagedEmpty: {
+			pg: [
+				'SELECT count(*) AS n FROM pg_temp.employees WHERE employees.id = $1 OFFSET 1',
+				[0],
+			],
+			sqlite: [
+				'SELECT "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."id" = $1 LIMIT -1 OFFSET 1',
+				[0n],
+			],
+			rows: [],
+		},
+		nullMean: {
+			pg: [
+				'SELECT employees.team, avg(employees.units) AS mean FROM pg_temp.employees GROUP BY employees.team HAVING avg(employees.units) IS NULL',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees" GROUP BY "employees"."team" HAVING "dbsp_integer_avg"("employees"."units") IS NULL',
+				[],
+			],
+			rows: [{ team: 'empty', mean: null }],
+		},
+		decimalGroups: {
+			pg: [
+				'SELECT employees.pay, count(*) AS n FROM pg_temp.employees GROUP BY employees.pay ORDER BY n DESC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."pay", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."pay" ORDER BY "count"(*) DESC NULLS FIRST',
+				[],
+			],
+			rows: [
+				{ pay: '0.30', n: 4n },
+				{ pay: '0.20', n: 2n },
+			],
+		},
+		readTypes: {
+			pg: [
+				'SELECT count(*) AS n, sum(employees.units) AS total, avg(employees.units) AS mean, min(employees.quota) AS wide, min(employees.quota) AS "asText" FROM pg_temp.employees WHERE employees.team = $1 HAVING sum(employees.units) > $2',
+				['Zulu', '-1'],
+			],
+			sqlite: [
+				'SELECT "count"(*) AS "n", "sum"("employees"."units") AS "total", "dbsp_integer_avg"("employees"."units") AS "mean", "min"("employees"."quota") AS "wide", "min"("employees"."quota") AS "asText" FROM "main"."employees" WHERE "employees"."team" = $1 HAVING "sum"("employees"."units") > $2',
+				['Zulu', -1n],
+			],
+			rows: [
+				{
+					n: 2,
+					total: '19999',
+					mean: 9999.5,
+					wide: 9223372036854775806n,
+					asText: '9223372036854775806',
+				},
+			],
+		},
+		builder: {
+			pg: [
+				'SELECT count(*), sum(employees.units), min(employees.units), max(employees.units) FROM pg_temp.employees',
+				[],
+			],
+			sqlite: [
+				'SELECT "count"(*), "sum"("employees"."units"), "min"("employees"."units"), "max"("employees"."units") FROM "main"."employees"',
+				[],
+			],
+			rows: [{ count: 6n, sum: 20000n, min: 0, max: 10000 }],
+		},
+		groupedBuilder: {
+			pg: [
+				'SELECT employees.team, count(*), sum(employees.units), avg(employees.units), min(employees.units), max(employees.quota) FROM pg_temp.employees GROUP BY employees.team ORDER BY employees.team ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*), "sum"("employees"."units"), "dbsp_integer_avg"("employees"."units"), "min"("employees"."units"), "max"("employees"."quota") FROM "main"."employees" GROUP BY "employees"."team" ORDER BY "employees"."team" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{
+					team: 'Zulu',
+					count: 2n,
+					sum: 19999n,
+					avg: '9999.5000000000000000',
+					min: 9999,
+					max: 9223372036854775807n,
+				},
+				{
+					team: 'alpha',
+					count: 3n,
+					sum: 1n,
+					avg: '0.33333333333333333333',
+					min: 0,
+					max: 1n,
+				},
+				{
+					team: 'empty',
+					count: 1n,
+					sum: null,
+					avg: null,
+					min: null,
+					max: null,
+				},
+			],
+		},
+		implicitNames: {
+			pg: [
+				'SELECT sum(quota), count(DISTINCT units) FROM pg_temp.employees',
+				[],
+			],
+			sqlite: [
+				'SELECT "dbsp_integer_sum"("quota"), "count"(DISTINCT "units") FROM "main"."employees"',
+				[],
+			],
+			rows: [{ sum: '18446744073709551614', count: 4n }],
+		},
+		countTypes: {
+			pg: [
+				'SELECT count(employees.details) AS docs, count(DISTINCT employees.pay) AS prices, count(DISTINCT employees.active) AS flags, count(DISTINCT employees.label) AS labels FROM pg_temp.employees',
+				[],
+			],
+			sqlite: [
+				'SELECT "count"("employees"."details") AS "docs", "count"(DISTINCT "employees"."pay") AS "prices", "count"(DISTINCT "employees"."active") AS "flags", "count"(DISTINCT "employees"."label") AS "labels" FROM "main"."employees"',
+				[],
+			],
+			rows: [{ docs: 3n, prices: 2n, flags: 2n, labels: 6n }],
+		},
+		genericCounts: {
+			pg: [
+				'SELECT count(tags) AS tagged, sum(units) AS total, min(units) AS low, max(units) AS high, min(DISTINCT units) AS "uniqueLow", max(DISTINCT units) AS "uniqueHigh" FROM pg_temp.employees',
+				[],
+			],
+			sqlite: [
+				'SELECT "count"("tags") AS "tagged", "sum"("units") AS "total", "min"("units") AS "low", "max"("units") AS "high", "min"(DISTINCT "units") AS "uniqueLow", "max"(DISTINCT "units") AS "uniqueHigh" FROM "main"."employees"',
+				[],
+			],
+			rows: [
+				{
+					tagged: 2n,
+					total: 20000n,
+					low: 0,
+					high: 10000,
+					uniqueLow: 0,
+					uniqueHigh: 10000,
+				},
+			],
+		},
+		genericFilter: {
+			pg: [
+				'SELECT count(*) FILTER (WHERE employees.active = $1 AND employees.label LIKE $2) AS n FROM pg_temp.employees',
+				[true, 'A%'],
+			],
+			sqlite: [
+				'SELECT "count"(*) FILTER (WHERE "employees"."active" = $1 AND "glob"($2, "employees"."label")) AS "n" FROM "main"."employees"',
+				[1n, 'A*'],
+			],
+			rows: [{ n: 1n }],
+		},
+		scalarHaving: {
+			pg: [
+				'SELECT employees.team, count(*) AS n FROM pg_temp.employees GROUP BY employees.team HAVING employees.team = $1',
+				['alpha'],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."team" HAVING "employees"."team" = $1',
+				['alpha'],
+			],
+			rows: [{ team: 'alpha', n: 3n }],
+		},
+		havingAggregateLeft: {
+			pg: [
+				'SELECT employees.units, count(*) AS n FROM pg_temp.employees GROUP BY employees.units HAVING count(*) > employees.units ORDER BY employees.units ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."units", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."units" HAVING "count"(*) > "employees"."units" ORDER BY "employees"."units" ASC NULLS LAST',
+				[],
+			],
+			rows: [{ units: 0, n: 2n }],
+		},
+		havingAggregateRight: {
+			pg: [
+				'SELECT employees.units, count(*) AS n FROM pg_temp.employees GROUP BY employees.units HAVING employees.units < count(*) ORDER BY employees.units ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."units", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."units" HAVING "employees"."units" < "count"(*) ORDER BY "employees"."units" ASC NULLS LAST',
+				[],
+			],
+			rows: [{ units: 0, n: 2n }],
+		},
+		distinctQualifiedOrder: {
+			pg: [
+				'SELECT DISTINCT employees.team, sum(employees.units) AS n FROM pg_temp.employees GROUP BY employees.team ORDER BY sum(units) ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT DISTINCT "employees"."team", "sum"("employees"."units") AS "n" FROM "main"."employees" GROUP BY "employees"."team" ORDER BY "sum"("units") ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{ team: 'alpha', n: 1n },
+				{ team: 'Zulu', n: 19999n },
+				{ team: 'empty', n: null },
+			],
+		},
+	} satisfies Record<
+		keyof typeof pgCases,
+		{
+			pg: [string, unknown[]];
+			sqlite: [string, unknown[]];
+			rows: readonly unknown[];
+		}
+	>;
+	for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
+		for (const [engine, query] of [
+			['pg', pgCases[key]],
+			['sqlite', sqliteCases[key]],
+		] as const) {
+			const { sql, params } = query.dump();
+			expect([sql, params], `${engine} ${key}`).toStrictEqual(
+				expected[key][engine],
+			);
+			expect(await query.all(), `${engine} ${key}`).toStrictEqual(
+				expected[key].rows,
+			);
+		}
+	}
+	const inexact = (orm: typeof sqlite) =>
+		orm
+			.select('employees')
+			.columns([sum('quota').as('total', { js: 'number' })]);
+	const pgInexact = inexact(postgres);
+	const sqliteInexact = inexact(sqlite);
+	expect([pgInexact.dump().sql, pgInexact.dump().params]).toStrictEqual([
+		'SELECT sum(employees.quota) AS total FROM pg_temp.employees',
+		[],
+	]);
+	expect([sqliteInexact.dump().sql, sqliteInexact.dump().params]).toStrictEqual(
+		[
+			'SELECT "dbsp_integer_sum"("employees"."quota") AS "total" FROM "main"."employees"',
+			[],
+		],
+	);
+	for (const query of [pgInexact, sqliteInexact]) {
+		await expect(query.all()).rejects.toThrow(
+			'value is not exactly representable as a JavaScript number',
+		);
+	}
+	const projected = count().filter(eq('active', true)).as('n');
+	const filteredDistinct = (orm: typeof sqlite) =>
+		orm
+			.select('employees')
+			.columns(['team', projected])
+			.groupBy(['team'])
+			.distinct();
+	const pgDirectSort = filteredDistinct(postgres).orderBy(projected);
+	expect([pgDirectSort.dump().sql, pgDirectSort.dump().params]).toStrictEqual([
+		'SELECT DISTINCT employees.team, count(*) FILTER (WHERE employees.active = $1) AS n FROM pg_temp.employees GROUP BY employees.team ORDER BY count(*) FILTER (WHERE employees.active = $2) ASC',
+		[true, true],
+	]);
+	await expect(pgDirectSort.all()).rejects.toMatchObject({
+		code: '42P10',
+	});
+	expect(() => filteredDistinct(sqlite).orderBy(projected).dump()).toThrow(
+		'Include the ORDER BY aggregate in the SELECT DISTINCT projection.',
+	);
+	const pgAliasSort = filteredDistinct(postgres).orderBy('n').orderBy('team');
+	const sqliteAliasSort = filteredDistinct(sqlite).orderBy('n').orderBy('team');
+	expect([pgAliasSort.dump().sql, pgAliasSort.dump().params]).toStrictEqual([
+		'SELECT DISTINCT employees.team, count(*) FILTER (WHERE employees.active = $1) AS n FROM pg_temp.employees GROUP BY employees.team ORDER BY n ASC, employees.team ASC',
+		[true],
+	]);
+	expect([
+		sqliteAliasSort.dump().sql,
+		sqliteAliasSort.dump().params,
+	]).toStrictEqual([
+		'SELECT DISTINCT "employees"."team", "count"(*) FILTER (WHERE "employees"."active" = $1) AS "n" FROM "main"."employees" GROUP BY "employees"."team" ORDER BY "count"(*) FILTER (WHERE "employees"."active" = $1) ASC NULLS LAST, "employees"."team" ASC NULLS LAST',
+		[1n],
+	]);
+	for (const query of [pgAliasSort, sqliteAliasSort]) {
+		expect(await query.all()).toStrictEqual([
+			{ team: 'empty', n: 0n },
+			{ team: 'Zulu', n: 2n },
+			{ team: 'alpha', n: 2n },
+		]);
+	}
+});
+
+it('matches aggregates over joined columns on both databases', async () => {
+	const definition = schema({
+		employees: {
+			id: 'integer',
+			departmentId: ref('departments', { as: 'department', nullable: true }),
+			reviewerDepartmentId: ref('departments', { as: 'reviewerDepartment' }),
+			label: 'text',
+			units: 'integer',
+		},
+		departments: { id: 'bigint', label: 'text', units: 'bigint' },
+	});
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const setup = `
+		CREATE TEMP TABLE departments (id BIGINT PRIMARY KEY, label TEXT, units BIGINT);
+		CREATE TEMP TABLE employees (id INTEGER PRIMARY KEY, "departmentId" BIGINT, label TEXT, units INTEGER, "reviewerDepartmentId" BIGINT);
+		INSERT INTO departments VALUES (1, 'Ops', 9223372036854775807), (2, 'Sales', 2);
+		INSERT INTO employees VALUES (1, 1, 'root', 4, 2), (2, 1, 'root', 5, 1), (3, 2, 'root', 6, 1), (4, NULL, 'root', 7, 2);
+	`;
+	await client.query(setup);
+	database.exec(setup.replaceAll('TEMP ', ''));
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const joined = (orm: typeof sqlite) =>
+		orm
+			.select('employees')
+			.join('department', { type: 'left' })
+			.groupBy(['department.label']);
+	const grouped = (orm: typeof sqlite) =>
+		joined(orm)
+			.columns([
+				exprRef('department.label').as('team'),
+				sum('department.units').as('total'),
+				avg('department.units').as('mean'),
+				count('department.units').as('n'),
+			])
+			.orderBy('team');
+	const filtered = (orm: typeof sqlite) =>
+		joined(orm)
+			.columns([
+				exprRef('department.label').as('team'),
+				count().filter(gt('department.units', 9223372036854775806n)).as('n'),
+			])
+			.having(gt('n', '0'))
+			.orderBy('n');
+	const pgGroup = grouped(postgres);
+	const sqliteGroup = grouped(sqlite);
+	expect([pgGroup.dump().sql, pgGroup.dump().params]).toStrictEqual([
+		'SELECT department.label AS team, sum(department.units) AS total, avg(department.units) AS mean, count(department.units) AS n FROM pg_temp.employees LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id GROUP BY department.label ORDER BY team ASC',
+		[],
+	]);
+	expect([sqliteGroup.dump().sql, sqliteGroup.dump().params]).toStrictEqual([
+		'SELECT "department"."label" AS "team", "dbsp_integer_sum"("department"."units") AS "total", "dbsp_integer_avg"("department"."units") AS "mean", "count"("department"."units") AS "n" FROM "main"."employees" LEFT JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" GROUP BY "department"."label" ORDER BY "department"."label" ASC NULLS LAST',
+		[],
+	]);
+	for (const query of [pgGroup, sqliteGroup]) {
+		expect(await query.all()).toStrictEqual([
+			{
+				team: 'Ops',
+				total: '18446744073709551614',
+				mean: '9223372036854775807',
+				n: 2n,
+			},
+			{ team: 'Sales', total: '2', mean: '2.0000000000000000', n: 1n },
+			{ team: null, total: null, mean: null, n: 0n },
+		]);
+	}
+	const pgFilter = filtered(postgres);
+	const sqliteFilter = filtered(sqlite);
+	expect([pgFilter.dump().sql, pgFilter.dump().params]).toStrictEqual([
+		'SELECT department.label AS team, count(*) FILTER (WHERE department.units > $1) AS n FROM pg_temp.employees LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id GROUP BY department.label HAVING count(*) FILTER (WHERE department.units > $2) > $3 ORDER BY n ASC',
+		[9223372036854775806n, 9223372036854775806n, '0'],
+	]);
+	expect([sqliteFilter.dump().sql, sqliteFilter.dump().params]).toStrictEqual([
+		'SELECT "department"."label" AS "team", "count"(*) FILTER (WHERE "department"."units" > $1) AS "n" FROM "main"."employees" LEFT JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" GROUP BY "department"."label" HAVING "count"(*) FILTER (WHERE "department"."units" > $2) > $3 ORDER BY "count"(*) FILTER (WHERE "department"."units" > $1) ASC NULLS LAST',
+		[9223372036854775806n, 9223372036854775806n, 0n],
+	]);
+	for (const query of [pgFilter, sqliteFilter]) {
+		expect(await query.all()).toStrictEqual([{ team: 'Ops', n: 2n }]);
+	}
+	const direct = (orm: typeof sqlite) =>
+		joined(orm)
+			.columns([
+				exprRef('department.label').as('team'),
+				fn('sum', exprRef('department.units')).as('total'),
+			])
+			.having(fn('count', exprRef('department.units')).gt(0n))
+			.orderBy('team');
+	const pgDirect = direct(postgres);
+	const sqliteDirect = direct(sqlite);
+	expect([pgDirect.dump().sql, pgDirect.dump().params]).toStrictEqual([
+		'SELECT department.label AS team, sum(department.units) AS total FROM pg_temp.employees LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id GROUP BY department.label HAVING count(department.units) > $1 ORDER BY team ASC',
+		[0n],
+	]);
+	expect([sqliteDirect.dump().sql, sqliteDirect.dump().params]).toStrictEqual([
+		'SELECT "department"."label" AS "team", "dbsp_integer_sum"("department"."units") AS "total" FROM "main"."employees" LEFT JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" GROUP BY "department"."label" HAVING "count"("department"."units") > $1 ORDER BY "department"."label" ASC NULLS LAST',
+		[0n],
+	]);
+	for (const query of [pgDirect, sqliteDirect]) {
+		expect(await query.all()).toStrictEqual([
+			{ team: 'Ops', total: '18446744073709551614' },
+			{ team: 'Sales', total: '2' },
+		]);
+	}
+	const sameTable = (orm: typeof sqlite) =>
+		joined(orm)
+			.join('reviewerDepartment', { type: 'left' })
+			.columns([
+				exprRef('reviewerDepartment.label').as('reviewer'),
+				count().as('n'),
+			]);
+	await expect(sameTable(postgres).all()).rejects.toMatchObject({
+		code: '42803',
+	});
+	expect(() => sameTable(sqlite).dump()).toThrow(
+		'Include "label" in groupBy() or select it through an aggregate.',
+	);
+	const twoRanges = (orm: typeof sqlite) =>
+		orm
+			.select('employees')
+			.join('department', { type: 'left' })
+			.join('reviewerDepartment', { type: 'left' })
+			.columns([
+				exprRef('department.label').as('team'),
+				exprRef('reviewerDepartment.label').as('reviewer'),
+				count().as('n'),
+			])
+			.groupBy(['department.label', 'reviewerDepartment.label'])
+			.orderBy('team')
+			.orderBy('reviewer');
+	const pgTwoRanges = twoRanges(postgres);
+	const sqliteTwoRanges = twoRanges(sqlite);
+	expect([pgTwoRanges.dump().sql, pgTwoRanges.dump().params]).toStrictEqual([
+		'SELECT department.label AS team, "reviewerDepartment".label AS reviewer, count(*) AS n FROM pg_temp.employees LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id LEFT JOIN pg_temp.departments AS "reviewerDepartment" ON employees."reviewerDepartmentId" = "reviewerDepartment".id GROUP BY department.label, "reviewerDepartment".label ORDER BY team ASC, reviewer ASC',
+		[],
+	]);
+	expect([
+		sqliteTwoRanges.dump().sql,
+		sqliteTwoRanges.dump().params,
+	]).toStrictEqual([
+		'SELECT "department"."label" AS "team", "reviewerDepartment"."label" AS "reviewer", "count"(*) AS "n" FROM "main"."employees" LEFT JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" LEFT JOIN "main"."departments" AS "reviewerDepartment" ON "employees"."reviewerDepartmentId" = "reviewerDepartment"."id" GROUP BY "department"."label", "reviewerDepartment"."label" ORDER BY "department"."label" ASC NULLS LAST, "reviewerDepartment"."label" ASC NULLS LAST',
+		[],
+	]);
+	for (const query of [pgTwoRanges, sqliteTwoRanges]) {
+		expect(await query.all()).toStrictEqual([
+			{ team: 'Ops', reviewer: 'Ops', n: 1n },
+			{ team: 'Ops', reviewer: 'Sales', n: 1n },
+			{ team: 'Sales', reviewer: 'Ops', n: 1n },
+			{ team: null, reviewer: 'Sales', n: 1n },
+		]);
+	}
+});
+
+it('matches signed average rounding and UTF-8 extrema on both databases', async () => {
+	const definition = schema({
+		samples: { team: 'text', units: 'integer', label: 'text' },
+	});
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const insert = `
+		INSERT INTO samples VALUES
+		('negative',0,'𐀀'), ('negative',-1,''), ('negative',-1,'𐀀'),
+		('positive',0,''), ('positive',1,'𐀀'), ('positive',1,'')
+	`;
+	await client.query(
+		'CREATE TEMP TABLE samples (team TEXT COLLATE "C", units INTEGER, label TEXT COLLATE "C")',
+	);
+	await client.query(insert);
+	database.exec('CREATE TABLE samples (team TEXT, units INTEGER, label TEXT)');
+	database.exec(insert);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const build = (orm: typeof sqlite) =>
+		orm
+			.select('samples')
+			.columns([
+				'team',
+				avg('units').as('mean'),
+				min('label').as('low'),
+				max('label').as('high'),
+			])
+			.groupBy(['team'])
+			.orderBy('team');
+	const pg = build(postgres);
+	const lite = build(sqlite);
+	expect([pg.dump().sql, pg.dump().params]).toStrictEqual([
+		'SELECT samples.team, avg(samples.units) AS mean, min(samples.label) AS low, max(samples.label) AS high FROM pg_temp.samples GROUP BY samples.team ORDER BY samples.team ASC',
+		[],
+	]);
+	expect([lite.dump().sql, lite.dump().params]).toStrictEqual([
+		'SELECT "samples"."team", "dbsp_integer_avg"("samples"."units") AS "mean", "min"("samples"."label") AS "low", "max"("samples"."label") AS "high" FROM "main"."samples" GROUP BY "samples"."team" ORDER BY "samples"."team" ASC NULLS LAST',
+		[],
+	]);
+	for (const query of [pg, lite]) {
+		expect(await query.all()).toStrictEqual([
+			{
+				team: 'negative',
+				mean: '-0.66666666666666666667',
+				low: '\uE000',
+				high: '\u{10000}',
+			},
+			{
+				team: 'positive',
+				mean: '0.66666666666666666667',
+				low: '\uE000',
+				high: '\u{10000}',
+			},
+		]);
+	}
 });
 
 it('matches accents, code points and escaped LIKE patterns on both databases', async () => {

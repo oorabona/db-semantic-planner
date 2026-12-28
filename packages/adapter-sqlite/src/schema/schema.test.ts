@@ -48,6 +48,12 @@ it('runs the JSONB and DISTINCT ON README example using the package exports', ()
 	);
 });
 
+it('runs the aggregate README example using the package exports', () => {
+	expect(runReadmeExample('Group rows and compute aggregates')).toStrictEqual([
+		{ team: 'sales', members: 2 },
+	]);
+});
+
 describe('SQLite schema', () => {
 	it('runs the schema README example using the package exports', () => {
 		expect(runReadmeExample('Create and inspect a schema')).toStrictEqual({
