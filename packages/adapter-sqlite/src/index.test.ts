@@ -1,9 +1,169 @@
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { createOrm, eq, schema } from '@dbsp/core';
 import { expect, expectTypeOf, test } from 'vitest';
-import { openSqliteDatabase } from './index.js';
+import {
+	createSqliteAdapter,
+	createSqliteCompileOnlyAdapter,
+	openSqliteDatabase,
+} from './index.js';
+
+const employees = schema({
+	employees: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+});
+
+test('compiles the same read, named CTE, compound and write without a database', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const compileOnly = createSqliteCompileOnlyAdapter();
+	const readSql =
+		'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1';
+	for (const adapter of [createSqliteAdapter(database), compileOnly]) {
+		const orm = createOrm({ schema: employees, adapter });
+		const read = orm.select('employees').columns(['id']).where(eq('id', 1));
+		const other = orm.select('employees').columns(['id']).where(eq('id', 2));
+		const cte = orm
+			.withCte('picked')
+			.as(read)
+			.query((from) => from.select('picked').columns(['id']));
+		const insert = orm
+			.insert('employees')
+			.values({ id: 3, name: 'Ba' })
+			.returning(['id']);
+		const update = orm
+			.update('employees')
+			.set({ name: 'Be' })
+			.where(eq('id', 3));
+		const remove = orm.delete('employees').where(eq('id', 3));
+		const upsert = orm
+			.upsert('employees')
+			.values({ id: 3, name: 'Bo' })
+			.onConflict(['id'])
+			.doNothing();
+		const dumps = [
+			read.dump(),
+			cte.dump(),
+			read.unionAll(other).dump(),
+			insert.dump(),
+			update.dump(),
+			remove.dump(),
+			upsert.dump(),
+		];
+		expect(dumps.map(({ sql, params }) => [sql, params])).toStrictEqual([
+			[readSql, [1n]],
+			[
+				`WITH "picked" AS (${readSql}) SELECT "picked"."id" FROM "picked"`,
+				[1n],
+			],
+			[
+				`${readSql} UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $2`,
+				[1n, 2n],
+			],
+			[
+				'INSERT INTO "main"."employees" ("id", "name") VALUES ($1, $2) RETURNING "employees"."id" AS "id"',
+				[3n, 'Ba'],
+			],
+			[
+				'UPDATE "main"."employees" SET "name" = $1 WHERE "employees"."id" = $2',
+				['Be', 3n],
+			],
+			['DELETE FROM "main"."employees" WHERE "employees"."id" = $1', [3n]],
+			[
+				'INSERT INTO "main"."employees" ("id", "name") VALUES ($1, $2) ON CONFLICT ("id") DO NOTHING',
+				[3n, 'Bo'],
+			],
+		]);
+	}
+	const orm = createOrm({ schema: employees, adapter: compileOnly });
+	const read = orm.select('employees').columns(['id']).where(eq('id', 1));
+	const cte = orm
+		.withCte('picked')
+		.as(read)
+		.query((from) => from.select('picked').columns(['id']));
+	const compound = read.unionAll(read);
+	const raw = orm.sql(' SELECT ?; ', [2n]);
+	expect(raw.dump()).toStrictEqual({ sql: ' SELECT ?; ', params: [2n] });
+	expect(compileOnly.connectionAvailability).toMatchObject({
+		status: 'unavailable',
+	});
+	expect(compileOnly.executionAvailable?.()).toBe(false);
+	const operation = compileOnly.compile(read.plan(), {
+		model: employees.model,
+	});
+	const refusal =
+		'Use createSqliteAdapter(database) to execute database operations.';
+	await expect(read.all()).rejects.toThrow(refusal);
+	await expect(read.explain()).rejects.toThrow(refusal);
+	await expect(cte.all()).rejects.toThrow(refusal);
+	await expect(compound.all()).rejects.toThrow(refusal);
+	await expect(compound.explain()).rejects.toThrow(refusal);
+	await expect(
+		orm.insert('employees').values({ id: 1, name: 'A' }).execute(),
+	).rejects.toThrow(refusal);
+	await expect(raw.all()).rejects.toThrow(refusal);
+	await expect(raw.execute()).rejects.toThrow(refusal);
+	await expect(
+		orm.transaction(() => {
+			throw new Error('transaction callback ran');
+		}),
+	).rejects.toThrow(refusal);
+	await expect(
+		compileOnly.transaction(() => {
+			throw new Error('transaction callback ran');
+		}),
+	).rejects.toThrow(refusal);
+	await expect(compileOnly.execute(operation)).rejects.toThrow(refusal);
+	await expect(compileOnly.executeWithMeta?.(operation)).rejects.toThrow(
+		refusal,
+	);
+	await expect(compileOnly.explain?.(operation)).rejects.toThrow(refusal);
+});
+
+test('the exported compile-only factory does not construct DatabaseSync', () => {
+	const child = spawnSync(
+		process.execPath,
+		[
+			'--input-type=module',
+			'--eval',
+			`
+		import assert from 'node:assert/strict';
+		import { createRequire, syncBuiltinESMExports } from 'node:module';
+		const require = createRequire(import.meta.url);
+		const sqlite = require('node:sqlite');
+		const threads = require('node:worker_threads');
+		let databaseAttempts = 0;
+		let workerAttempts = 0;
+		sqlite.DatabaseSync = class { constructor() { databaseAttempts++; throw new Error('DatabaseSync constructor probe'); } };
+		threads.Worker = class { constructor() { workerAttempts++; throw new Error('Worker constructor probe'); } };
+		syncBuiltinESMExports();
+		const { Worker } = await import('node:worker_threads');
+		assert.throws(() => new Worker(''), /Worker constructor probe/);
+		const { createSqliteCompileOnlyAdapter, openSqliteDatabase } = await import('@dbsp/adapter-sqlite');
+		const { createOrm, eq, schema } = await import('@dbsp/core');
+		assert.throws(() => openSqliteDatabase(), /DatabaseSync constructor probe/);
+		assert.deepEqual([databaseAttempts, workerAttempts], [1, 1]);
+		const orm = createOrm({ schema: schema({ employees: { id: { type: 'integer', primaryKey: true }, name: 'text' } }), adapter: createSqliteCompileOnlyAdapter() });
+		const read = orm.select('employees').columns(['id']).where(eq('id', 1));
+		const { sql, params } = read.dump();
+		assert.equal(sql, 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1');
+		assert.deepEqual(params, [1n]);
+		orm.withCte('picked').as(read).query((from) => from.select('picked').columns(['id'])).dump();
+		read.unionAll(read).dump();
+		orm.insert('employees').values({ id: 1, name: 'Ada' }).dump();
+		orm.update('employees').set({ name: 'Bea' }).where(eq('id', 1)).dump();
+		orm.delete('employees').where(eq('id', 1)).dump();
+		orm.upsert('employees').values({ id: 1, name: 'Bo' }).onConflict(['id']).doNothing().dump();
+		assert.deepEqual([databaseAttempts, workerAttempts], [1, 1]);
+	`,
+		],
+		{ cwd: fileURLToPath(new URL('../', import.meta.url)), encoding: 'utf8' },
+	);
+	expect(child.status, child.stderr).toBe(0);
+});
 
 test('opens a fresh in-memory database for each call without a path', () => {
 	const first = openSqliteDatabase();

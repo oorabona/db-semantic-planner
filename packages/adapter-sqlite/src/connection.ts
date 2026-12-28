@@ -5,6 +5,11 @@ import type { TransactionOptions } from '@dbsp/types';
 import { registerSqliteReadFunctions } from './dialect.js';
 import { prepareSqliteMetadata } from './metadata-statement.js';
 import { quoteIdentifier } from './schema/sql.js';
+import {
+	executeSqliteStatement,
+	type SqliteStatement,
+	type SqliteStatementResult,
+} from './statement.js';
 
 class Queue {
 	private tail = Promise.resolve();
@@ -41,6 +46,12 @@ export class SqliteScope {
 const connections = new WeakMap<DatabaseSync, SqliteConnection>();
 const readOnlyLockMessage =
 	'This SQLite connection is read-only. Use a writable SQLite connection for forUpdate().';
+const transactionEnded =
+	'SQLite ended this transaction before it could finish.';
+const rawTransactionEnded =
+	'Transaction control through raw SQL inside a scope dbsp is managing is unsupported. ' +
+	'The raw statement ended this SQLite transaction, and the data is already whatever your statement made it. ' +
+	'Use transaction() to manage the ORM transaction and its savepoints.';
 const activeScopes = new AsyncLocalStorage<
 	ReadonlyMap<SqliteConnection, SqliteScope>
 >();
@@ -151,7 +162,10 @@ export class SqliteConnection {
 		const context = activeScopes.getStore();
 		const current = context?.get(this);
 		if (scope) {
-			if (!scope.open) throw new Error('This SQLite transaction has ended.');
+			if (!scope.open)
+				throw (
+					scope.root.failure ?? new Error('This SQLite transaction has ended.')
+				);
 			if (current !== scope)
 				throw new Error('Use the current SQLite transaction callback’s tx.');
 			return scope.queue;
@@ -187,9 +201,7 @@ export class SqliteConnection {
 	private checkTransaction(root: TransactionRoot): void {
 		if (root.failure) throw root.failure;
 		if (!this.database.isTransaction) {
-			root.failure = new Error(
-				'SQLite ended this transaction before it could finish.',
-			);
+			root.failure = new Error(transactionEnded);
 			throw root.failure;
 		}
 	}
@@ -203,6 +215,33 @@ export class SqliteConnection {
 			else this.checkRootConnection();
 			return statement();
 		});
+	}
+
+	runStatement<T>(
+		scope: SqliteScope | undefined,
+		request: SqliteStatement,
+		options?: { readonly atomicWrite?: true; readonly lockTable?: string },
+	): Promise<SqliteStatementResult<T>> {
+		const work = (activeScope: SqliteScope | undefined) => {
+			const outcome = executeSqliteStatement<T>(this.database, request);
+			if (activeScope && !outcome.inTransaction) {
+				activeScope.root.failure = new Error(
+					request.kind === 'raw' ? rawTransactionEnded : transactionEnded,
+					'error' in outcome ? { cause: outcome.error } : undefined,
+				);
+				if (request.kind === 'raw' || !('error' in outcome))
+					throw activeScope.root.failure;
+			}
+			if ('error' in outcome) throw outcome.error;
+			return outcome.result;
+		};
+		if (options?.atomicWrite)
+			return this.transaction(scope, undefined, async (child) => work(child));
+		if (options?.lockTable !== undefined)
+			return this.executeWithWriter(scope, options.lockTable, () =>
+				work(scope),
+			);
+		return this.execute(scope, () => work(scope));
 	}
 
 	async executeWithWriter<T>(
@@ -243,7 +282,11 @@ export class SqliteConnection {
 			this.checkedLockTables.clear();
 			this.checkedLockSchemaVersion = version;
 		}
-		if (this.checkedLockTables.has(table)) return;
+		if (this.checkedLockTables.has(table)) {
+			if (readFlag(this.database, 'query_only') === 1)
+				throw new Error(readOnlyLockMessage);
+			return;
+		}
 		try {
 			// A read-only WAL handle can accept BEGIN IMMEDIATE without a writer.
 			this.database
@@ -251,7 +294,11 @@ export class SqliteConnection {
 				.run();
 		} catch (error) {
 			if (hasSqliteCode(error, 8)) {
-				this.lockReadOnly = true;
+				try {
+					this.lockReadOnly = readFlag(this.database, 'query_only') === 0;
+				} catch {
+					// An unreadable flag cannot establish that the refusal is permanent.
+				}
 				throw new Error(readOnlyLockMessage, { cause: error });
 			}
 			throw new Error(
@@ -370,17 +417,22 @@ export class SqliteConnection {
 		const scope = new SqliteScope(root);
 		const context = new Map(activeScopes.getStore());
 		context.set(this, scope);
+		let value: T;
+		let pending: boolean;
 		try {
-			const value = await activeScopes.run(context, () => callback(scope));
-			if (scope.queue.pending)
-				throw new Error(
-					'Await SQLite transaction work before returning from its callback.',
-				);
-			return value;
+			value = await activeScopes.run(context, () => callback(scope));
+			pending = scope.queue.pending > 0;
 		} finally {
 			scope.open = false;
 			await scope.queue.drain();
 		}
+		if (pending) {
+			if (root.failure) throw root.failure;
+			throw new Error(
+				'Await SQLite transaction work before returning from its callback.',
+			);
+		}
+		return value;
 	}
 
 	private markUnusable(errors: unknown[]): AggregateError {

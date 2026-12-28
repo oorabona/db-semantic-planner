@@ -34,4 +34,7 @@ export function openSqliteDatabase(path = ':memory:'): DatabaseSync {
 	});
 }
 
-export { createSqliteAdapter } from './adapter.js';
+export {
+	createSqliteAdapter,
+	createSqliteCompileOnlyAdapter,
+} from './adapter.js';

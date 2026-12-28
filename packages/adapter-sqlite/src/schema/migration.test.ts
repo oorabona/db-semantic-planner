@@ -1860,6 +1860,90 @@ describe('SQLite migration', () => {
 		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
 	});
 
+	it.each([false, true])(
+		'refuses raw SQL before prepare in migration callbacks (savepoint: %s)',
+		async (nested) => {
+			const database = fixture({ onTestFinished });
+			const before = catalogue(database);
+			const prepare = vi.spyOn(database, 'prepare');
+			const definition = schema({
+				employees: {
+					id,
+					name: 'text',
+					label: { type: 'text', nullable: true },
+				},
+			});
+			await expect(
+				migrateSqlite(
+					database,
+					{
+						schema: definition,
+						steps: [
+							{
+								kind: 'assert',
+								phase: 'before-generated-ddl',
+								id: 'inspect',
+								digest: 'inspect-v1',
+								apply: () => {
+									throw new Error('repair should not run');
+								},
+								inspect: async (tx) => {
+									const sql = 'PRAGMA query_only=OFF';
+									if (nested)
+										await tx.transaction((child) => child.sql(sql).execute());
+									else await tx.sql(sql).execute();
+									return 'healthy' as const;
+								},
+							},
+						],
+					},
+					{ mode: 'check' },
+				),
+			).rejects.toMatchObject({
+				code: 'application-step-failed',
+				address: { stepId: 'inspect' },
+				message: expect.stringContaining('Native SQL'),
+			});
+			expect(prepare).not.toHaveBeenCalledWith('PRAGMA query_only=OFF');
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+			await expect(
+				migrateSqlite(database, {
+					schema: definition,
+					steps: [
+						{
+							kind: 'once',
+							phase: 'after-generated-ddl',
+							id: 'write',
+							digest: 'write-v1',
+							apply: async (tx) => {
+								await tx
+									.insert('employees')
+									.values({ id: 2, name: 'Bea', label: 'New' })
+									.execute();
+								expect(
+									await tx.select('employees').where(eq('id', 2)).first(),
+								).toStrictEqual({ id: 2, name: 'Bea', label: 'New' });
+								if (nested)
+									await tx.transaction((child) =>
+										child.sql('COMMIT').execute(),
+									);
+								else await tx.sql('COMMIT').execute();
+							},
+						},
+					],
+				}),
+			).rejects.toMatchObject({
+				code: 'application-step-failed',
+				address: { stepId: 'write' },
+				message: expect.stringContaining('Native SQL'),
+			});
+			expect(prepare).not.toHaveBeenCalledWith('COMMIT');
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		},
+	);
+
 	it('rolls back application work if a trigger fabricates another receipt', async (test) => {
 		const database = fixture(test);
 		const program: SqliteMigrateProgram<typeof initialSchema.definition> = {
@@ -2518,7 +2602,10 @@ describe('SQLite migration', () => {
 			address: { stepId: 'new-event' },
 			message: expect.stringContaining('event rejected'),
 		});
-		await expect(reuse?.()).rejects.toThrow('SQLite transaction has ended');
+		await expect(reuse?.()).rejects.toMatchObject({
+			message: 'SQLite ended this transaction before it could finish.',
+			cause: expect.objectContaining({ message: 'event rejected' }),
+		});
 		expect(database.isTransaction).toBe(false);
 		expect(catalogue(database)).toStrictEqual(before);
 		expect(rows(database, 'events')).toStrictEqual([]);
