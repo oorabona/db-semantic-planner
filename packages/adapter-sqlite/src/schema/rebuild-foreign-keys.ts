@@ -1,11 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { prepareSqliteMetadata } from '../metadata-statement.js';
 import {
 	type ForeignKeyRow,
 	type IndexTerm,
 	pragma,
 	type TableRow,
 } from './introspect.js';
-import { prepareSqliteMetadata } from '../metadata-statement.js';
 import { SqliteMigrateRefusalError } from './migration-types.js';
 import { mainAddress, tableShape } from './rebuild.js';
 import {
