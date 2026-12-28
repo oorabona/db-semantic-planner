@@ -11,6 +11,7 @@ import {
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	getRelationalReadPolicy,
+	isRewrittenSubqueryPredicate,
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import {
@@ -21,9 +22,11 @@ import {
 	type ModelIR,
 	NotYetSupportedError,
 	type PlanReport,
+	type QueryIntent,
 	type ResolvedColumnOperand,
 	type ResolvedCondition,
 	type ResolvedExpression,
+	type ResolvedProjection,
 	type ResolvedRange,
 	type ResolvedSubqueryBody,
 	type SelectExecution,
@@ -190,9 +193,19 @@ function requireJsonbColumn(column: ColumnIR | undefined): void {
 
 type SubqueryScope = { readonly model: ModelIR; readonly depth: number };
 
-function refuseScalarSubquery(aggregate: boolean): never {
-	if (aggregate)
+function refuseScalarSubquery(
+	kind:
+		| NonNullable<QueryIntent['select']>['type']
+		| ResolvedProjection['kind']
+		| undefined,
+): never {
+	if (kind === 'aggregate')
 		deferredRead('Aggregate scalar subquery', 'Run the aggregate separately.');
+	if (kind === 'expressions' || kind === 'expression')
+		deferredRead(
+			'Scalar subquery with an expression projection',
+			'Run the inner query separately.',
+		);
 	deferredRead(
 		'Scalar subquery without a declared aggregate',
 		'SQLite takes the first row if the body returns several. Run a separate read or compute the minimum or maximum of the matching rows.',
@@ -204,8 +217,8 @@ function refuseScalarExpression(
 ): never {
 	return refuseScalarSubquery(
 		'select' in expression
-			? expression.select.intent.select?.type === 'aggregate'
-			: expression.body.select.kind === 'aggregate',
+			? expression.select.intent.select?.type
+			: expression.body.select.kind,
 	);
 }
 
@@ -236,6 +249,11 @@ function checkPredicateSubquery(
 		deferredRead(
 			'Predicate subquery over a query-local range',
 			'Read a declared table.',
+		);
+	if (!scope.model.getTable(body.range.table))
+		deferredRead(
+			`Predicate subquery over undeclared table "${body.range.table}"`,
+			'Declare the table in the ORM schema.',
 		);
 	if (body.use === 'in' && (body.orderBy.length || body.limit !== undefined))
 		deferredRead(
@@ -356,7 +374,7 @@ function checkCondition(
 		}
 		case 'subquery':
 			if (condition.use === 'scalar')
-				refuseScalarSubquery(condition.body.select.kind === 'aggregate');
+				refuseScalarSubquery(condition.body.select.kind);
 			checkPredicateSubquery(
 				condition.body,
 				resolveColumn,
@@ -440,10 +458,13 @@ function checkCondition(
 			const inner = new Map(ranges);
 			addQualifier(inner, hop.to);
 			// An inverse-FK IN may already be a direct relation filter in this plan.
-			const nested = subqueries && {
-				...subqueries,
-				depth: subqueries.depth + 1,
-			};
+			const nested =
+				subqueries && isRewrittenSubqueryPredicate(condition)
+					? {
+							...subqueries,
+							depth: subqueries.depth + 1,
+						}
+					: undefined;
 			if (hop.defaultFilter)
 				checkCondition(
 					hop.defaultFilter,
@@ -794,7 +815,7 @@ export function compileSqliteRead<T>(
 	}
 	if (intent.where && !execution?.where) deferredRead('Unresolved condition');
 	const scalar = execution?.expressionSubqueries?.[0]?.select;
-	if (scalar) refuseScalarSubquery(scalar.intent.select?.type === 'aggregate');
+	if (scalar) refuseScalarSubquery(scalar.intent.select?.type);
 	const resolveColumn: ResolveColumn = ({ column: name, range }) => {
 		const source =
 			range.source === 'declared' && deps.model.getTable(range.table);

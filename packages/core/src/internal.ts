@@ -1,7 +1,5 @@
 /**
- * Package-internal managed-outcome authority. This subpath exists solely for
- * the PostgreSQL adapter and CLI orchestration; it is not part of the
- * documented @dbsp/core API.
+ * Package-internal implementation surface for adapters and CLI orchestration.
  */
 
 export {
@@ -163,6 +161,7 @@ export {
 	getRelationalReadPolicy,
 } from './relational-read-plans.js';
 export {
+	isRewrittenSubqueryPredicate,
 	resolveFromlessExpression,
 	resolveSelectWhere,
 	resolveValueExpression,

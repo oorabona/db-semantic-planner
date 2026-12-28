@@ -517,6 +517,12 @@ function mark(node: object, key: symbol): unknown {
 	return (node as { readonly [k: symbol]: unknown })[key];
 }
 
+export function isRewrittenSubqueryPredicate(
+	predicate: ResolvedRelationPredicate,
+): boolean {
+	return mark(predicate, REWRITTEN_SUBQUERY) !== undefined;
+}
+
 /**
  * One frame of the position a condition is resolved at (#1014): a query (the
  * statement or a subquery body, with its root and its ranges), a relation
@@ -1583,8 +1589,9 @@ export function resolveConditionContext(
 			);
 		// A predicate rewritten from an inSubquery keeps the body's query root.
 		const token = mark(node, QUANTIFIER_SCOPE);
+		const rewritten = mark(node, REWRITTEN_SUBQUERY);
 		const relationFrame: OriginFrame =
-			mark(node, REWRITTEN_SUBQUERY) !== undefined
+			rewritten !== undefined
 				? {
 						parent: frame,
 						kind: 'query',
@@ -1669,6 +1676,8 @@ export function resolveConditionContext(
 			joins: includes,
 			...(predicate && { predicate }),
 		};
+		if (rewritten !== undefined)
+			Object.defineProperty(resolved, REWRITTEN_SUBQUERY, { value: rewritten });
 		if (model && model !== compiledModel)
 			registerDeclaringModel(resolved, model);
 		// A vacuous `every` is the constant true: it reads no role.

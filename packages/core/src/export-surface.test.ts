@@ -160,6 +160,8 @@ const internalAdditions = [
 	// The issued read policy and its planIn, read by the adapter.
 	'getRelationalReadPolicy',
 	'getDeclaringModel',
+	// Adapter admission follows the scope of optimized membership (#2222).
+	'isRewrittenSubqueryPredicate',
 	'planInScope',
 	'includeStrategyOf',
 	'selectDeclaredIncludeStrategy',

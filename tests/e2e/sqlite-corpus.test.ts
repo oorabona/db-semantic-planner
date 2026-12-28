@@ -19,6 +19,7 @@ import {
 	isNull,
 	like,
 	literal,
+	lt,
 	lte,
 	not,
 	op,
@@ -824,6 +825,7 @@ it('matches nested membership and correlated presence on both databases', async 
 		.where(inSubquery('id', tasks));
 	const membership = inSubquery('id', departments);
 	const correlation = eq('departmentId', outerRef('id'));
+	const firstEmployee = and(correlation, lt('id', 2));
 	const compare = async (
 		build: (orm: typeof sqlite) => ReturnType<typeof root>,
 		pgExpected: [string, readonly unknown[]],
@@ -871,17 +873,45 @@ it('matches nested membership and correlated presence on both databases', async 
 	await compare(
 		(orm) =>
 			root(orm).where(
-				not(existsSubquery(subquery('employees').where(correlation))),
+				and(
+					lt('id', 3),
+					not(existsSubquery(subquery('employees').where(firstEmployee))),
+				),
 			),
 		[
-			'SELECT departments.id FROM pg_temp.departments WHERE NOT (EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = departments.id AND employees_sq.id > $1)) ORDER BY departments.id ASC',
-			[1],
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id < $1 AND NOT (EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = departments.id AND employees_sq.id < $2 AND employees_sq.id > $3)) ORDER BY departments.id ASC',
+			[3, 2, 1],
 		],
 		[
-			'SELECT "departments"."id" FROM "main"."departments" WHERE NOT (EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "departments"."id" AND "employees_sq"."id" > $1)) ORDER BY "departments"."id" ASC NULLS LAST',
-			[1n],
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" < $1 AND NOT (EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "departments"."id" AND "employees_sq"."id" < $2 AND "employees_sq"."id" > $3)) ORDER BY "departments"."id" ASC NULLS LAST',
+			[3n, 2n, 1n],
 		],
-		[{ id: 1 }],
+		[{ id: 1 }, { id: 2 }],
+	);
+	await compare(
+		(orm) =>
+			root(orm).where(
+				and(
+					lt('id', 3),
+					not(
+						existsSubquery(
+							orm
+								.withoutDefaultFilters()
+								.select('employees')
+								.where(firstEmployee),
+						),
+					),
+				),
+			),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id < $1 AND NOT (EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = departments.id AND employees_sq.id < $2)) ORDER BY departments.id ASC',
+			[3, 2],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" < $1 AND NOT (EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "departments"."id" AND "employees_sq"."id" < $2)) ORDER BY "departments"."id" ASC NULLS LAST',
+			[3n, 2n],
+		],
+		[{ id: 2 }],
 	);
 	await compare(
 		(orm) =>
