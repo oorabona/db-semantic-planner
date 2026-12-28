@@ -6,7 +6,10 @@ import {
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
-import { classifySqliteColumn } from './values/column-type.js';
+import {
+	classifySqliteColumn,
+	type SqliteColumnType,
+} from './values/column-type.js';
 import { sqliteIntegerAggregates } from './values/integer-aggregates.js';
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
@@ -61,15 +64,17 @@ export function sqliteAggregateName(name: string | undefined) {
 	}
 }
 
-export function requireSqliteGrouping(column: ColumnIR): void {
-	const type = classifySqliteColumn(column);
-	if (
+export function hasSqliteGroupingEquality(type: SqliteColumnType): boolean {
+	return (
 		type.kind === 'integer' ||
 		type.kind === 'boolean' ||
 		type.kind === 'text' ||
 		(type.kind === 'decimal' && type.scale !== undefined)
-	)
-		return;
+	);
+}
+
+export function requireSqliteGrouping(column: ColumnIR): void {
+	if (hasSqliteGroupingEquality(classifySqliteColumn(column))) return;
 	throw new InvalidOperationError(
 		'SQLite grouping',
 		`Use a column with a supported SQLite equality in place of "${column.name}".`,

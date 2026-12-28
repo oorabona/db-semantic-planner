@@ -38,7 +38,7 @@ import {
 import { type SqliteReadProjection, sqliteWildcardGuard } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
-import { compileSqliteUnionAll } from './union-all.js';
+import { compileSqliteSetOperation } from './set-operations.js';
 import type { SqliteValue } from './values/encode.js';
 import { SqliteWorkerPort } from './worker-port.js';
 import { compileSqliteWrite } from './write.js';
@@ -61,6 +61,7 @@ const capabilities: AdapterCapabilities = {
 	supportsTransactionOptions: true,
 	supportsRecursiveCTE: false,
 	supportsWindowFunctions: true,
+	supportsSetOperationTail: true,
 	supportsArrayType: false,
 	nqlRefusal: { position: 'SQLite query or write', issue: 2223 },
 };
@@ -223,7 +224,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
-		const { query, projection } = compileSqliteUnionAll<T>(
+		const { query, projection } = compileSqliteSetOperation<T>(
 			intent,
 			model,
 			this,

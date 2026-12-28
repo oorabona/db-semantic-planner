@@ -424,8 +424,8 @@ order with the grouping columns, and add a tie breaker when the selected row
 must be predictable. Limit and offset apply to the selected rows. Grouping by
 decimals requires a declared scale, and external writes must use the adapter's
 canonical fixed-scale text. JSON, JSONB and lists cannot serve as group keys.
-For `distinctOn()` ordering, use integer, floating-point, text or temporal
-columns.
+For `distinctOn()` ordering, use integer, floating-point, Boolean, UUID, BLOB,
+text or temporal columns.
 
 ```js
 import { cast, createOrm, exprRef, literal, op, param, schema } from '@dbsp/core';
@@ -710,16 +710,35 @@ try {
 
 ## Combine reads
 
-Use `unionAll()` to concatenate two or more reads from the same ORM scope,
-including the same transaction or savepoint. Each arm selects named outputs
-with the same number of columns and matching types and numeric read options
-at each position. The result uses the first arm's output names and includes
-duplicates and NULLs. A named arm can use `distinct()` for its own rows.
+Combine reads issued in the same ORM scope, including the same transaction
+or savepoint. Each arm selects named outputs with matching positional storage
+and numeric read options. The result takes its names from the first arm.
+An arm can use `distinct()` for its own rows.
 
-Remove ordering, pagination, locks and `distinctOn()` from an arm or run that
-read separately. Sort or page the combined result of `.all()` in your
-application. For `union()`, `intersect()` or `except()`, run the reads separately
-and combine their rows in the application.
+`unionAll()` keeps every row. `union()` keeps one copy of each row.
+`intersect()` keeps distinct rows present on both sides. `except()` keeps
+distinct rows present only on the left. `intersectAll()` keeps the smaller
+of the two counts for a row. `exceptAll()` subtracts its right count from
+its left count. SQL NULLs match each other during row comparison. Comparing
+rows uses integers, booleans, binary text and canonical fixed-scale decimals.
+Use `unionAll()` to combine other supported projected types, including JSON.
+`intersectAll()` and `exceptAll()` need three additional internal positions
+within the SQLite build's result-column limit. Nesting these operations also
+uses SQLite's native query-depth budget.
+
+Use `.orderBy()` with a visible first-arm name, and `.limit()` or `.offset()`
+on the whole compound. When sorting or when SQLite needs a derived projection,
+use well-formed output names without NUL that differ after SQLite folds case.
+A nested compound keeps its own tail. An ordinary
+arm uses its own filters and projection. Run it separately to use arm-local
+ordering, pagination, a lock or `distinctOn()`. Compound sorts, other read
+sorts and scalar comparisons accept Boolean, canonical UUID and BLOB values.
+BLOBs compare their bytes in unsigned order. Use binary collations for
+compound equality, compound sort keys and inclusive `BETWEEN`.
+Supply both `BETWEEN` bounds. Use SQL NULL tests on exact decimals. Compare
+their values or sort them in the application. `.first()` limits the native
+statement when it can, and gives after-query hooks the full result when such
+hooks apply.
 
 ```js
 import { createOrm, eq, schema } from '@dbsp/core';
@@ -735,8 +754,8 @@ try {
   const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
   const names = orm.select('employees').columns(['name']);
   const rows = await names.where(eq('team', 'sales'))
-    .unionAll(names.where(eq('team', 'ops'))).all();
-  console.log(rows.map(({ name }) => name).sort()); // ['Ada', 'Ada', 'Bo']
+    .unionAll(names.where(eq('team', 'ops'))).orderBy('name').limit(3).all();
+  console.log(rows.map(({ name }) => name)); // ['Ada', 'Ada', 'Bo']
 } finally {
   database.close();
 }
@@ -940,7 +959,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | --- | --- | --- | --- |
 | `select()`, `from(orm.tables.x)`, `.columns()` | `SELECT employees.id, employees.name FROM pg_temp.employees` | `SELECT "employees"."id", "employees"."name" FROM "main"."employees"` | Available |
 | `exprRef().as()`, `col()`, root `*` | Selected column aliases and `employees.*` | Same projection. The SQLite decoder uses the positions and actual wildcard columns returned by the driver | Available |
-| `.all()`, `.first()`, `executeOne()`, `executeOneOrThrow()` | Typed execution of compiled `SELECT`. `.first()` can request one row | SQLite runs `UNION ALL` without an added `LIMIT`. `.first()` takes the first row after query hooks or returns `undefined`. Compound row order is unspecified | Available for compiled reads |
+| `.all()`, `.first()`, `executeOne()`, `executeOneOrThrow()` | Typed execution of compiled `SELECT`. `.first()` can request one row | `.first()` uses a terminal limit when after-query hooks do not require the complete result. Compound order follows its explicit sort keys | Available for compiled reads |
 | `eq`, `gt`, `lt`, `isDistinctFrom`, `isNull`, `and`, `or`, `not` | SQL scalar comparisons, `IS DISTINCT FROM`, NULL tests and Boolean predicates | Same operators for admitted scalar types and storage | Available by type |
 | `defaultFilters`, `.withoutDefaultFilters()` | Adds the issuing read's predicates to WHERE and relation scope | Same plan and predicate injection on admitted reads | Available by query shape |
 | `like`, case-insensitive `like` | `LIKE`, `ILIKE` with PostgreSQL collation rules | `GLOB` translation for binary matching and an adapter case-insensitive function. Locale rules can differ | Available with documented boundaries |
@@ -984,10 +1003,10 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |
 | Ordering or predicates on exact decimal window outputs | Numeric ordering and predicates | Exact decimal outputs are stored as text. Project them or test SQL NULL | Order and comparison refused |
 | Named window and `.distinctOn()` in one SELECT | The window is evaluated before rows are reduced by DISTINCT ON | Use a separate SELECT for the window | Refused |
-| `.unionAll()` | `SELECT … UNION ALL SELECT …`, preserving nested grouping | Flat SQLite UNION ALL with matching positional storage and decoding and the first arm's keys | Available for named reads from one scope |
-| `.union()`, `.intersect()`, `.except()` | Native compound operators, including NULL equality at output positions | Native equivalents for shapes with matching SQLite equality, collation, decimal normalization and JSON/list rules | Refused |
-| `.intersectAll()`, `.exceptAll()` | Native ALL variants | Position-based multiplicity matching using occurrence ranks and NULL-safe checks | Refused |
-| Compound `.orderBy()`, `.limit()`, `.offset()` | Compound-tail clauses on visible left output names | Explicit PostgreSQL NULL order and compound pagination. #2236 covers the shared capability boundary | Refused |
+| `.unionAll()` | `SELECT … UNION ALL SELECT …`, preserving nested grouping | Native UNION ALL with matching positional storage and decoding and the first arm's keys | Available for named reads from one scope |
+| `.union()`, `.intersect()`, `.except()` | Native compound operators, including NULL equality at output positions | Native equivalents for integers, booleans, binary text and canonical fixed-scale decimals | Available by input type |
+| `.intersectAll()`, `.exceptAll()` | Native ALL variants | Counted occurrences in one native statement with the same typed equality | Available by input type |
+| Compound `.orderBy()`, `.limit()`, `.offset()` | Compound-tail clauses on visible left output names | Whole-result tail with explicit PostgreSQL NULL ordering. Nested compounds retain their own tail | Available for named output sorts and pagination |
 | JSONB whole-document `eq` | JSONB equality ignores object key order, compares exact numeric values and preserves array order and multiplicity | Exact parsed comparison. SQLite JSON text and mutual containment have different equality rules | Refused |
 | JSONB `op('->')`, `op('->>')`, `op('@>')` | Native path operators and containment | `dbsp_jsonb_extract`, `dbsp_jsonb_text`, `dbsp_jsonb_contains` with exact parsing | Available on admitted root shapes |
 | Joined JSON paths, key existence, constructors and aggregates | Qualified JSONB operators, `jsonb_build_object`, `jsonb_agg` | Source-aware adapter paths and native JSON functions where storage and precision match | Refused |

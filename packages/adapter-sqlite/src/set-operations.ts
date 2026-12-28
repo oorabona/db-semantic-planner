@@ -1,0 +1,411 @@
+import { isDeepStrictEqual } from 'node:util';
+import {
+	binaryExpr,
+	type CompilerDialect,
+	deparseSqlite,
+	eqExpr,
+	queryLocal,
+	selectStmt,
+	setOperationStatement,
+	shiftParameters,
+	sqlColumnRef,
+	sqlColumnRefStar,
+	sqlResTarget,
+} from '@dbsp/adapter-pgsql/internal';
+import { getRelationalReadPolicy } from '@dbsp/core/internal';
+import type {
+	Adapter,
+	CompileOptions,
+	ModelIR,
+	QueryIntent,
+	SetOperationIntent,
+} from '@dbsp/types';
+import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
+import { hasSqliteGroupingEquality } from './aggregate-read.js';
+import { foldSqliteIdentifier } from './names.js';
+import { checkComparison, compileSqliteRead, deferredRead } from './query.js';
+import { unsupportedCollation } from './schema/feature-admission.js';
+import { classifySqliteColumn } from './values/column-type.js';
+import { isWellFormedText } from './values/json.js';
+
+type Arm<T> = ReturnType<typeof compileSqliteRead<T>>;
+type SqlNode = Parameters<CompilerDialect['render']>[0];
+
+function outputContracts({ ast, projection }: Arm<unknown>) {
+	const names = new Set<string>();
+	return projection.outputs.map((output, index) => {
+		const target = ast.SelectStmt.targetList?.[index];
+		if (
+			output.kind === 'star' ||
+			(output.computed !== undefined &&
+				!(target && 'ResTarget' in target && target.ResTarget.name))
+		) {
+			return deferredRead(
+				'Set operation with wildcard or unnamed outputs',
+				'Select named columns and give expressions an alias in each arm.',
+			);
+		}
+		if (names.has(output.output)) {
+			return deferredRead(
+				`Set operation arm with duplicate output "${output.output}"`,
+				'Use a different alias for each output.',
+			);
+		}
+		names.add(output.output);
+		const type = classifySqliteColumn(output.column);
+		const js = output.js ?? output.column.js;
+		const read =
+			type.kind === 'decimal'
+				? (js ?? 'string')
+				: type.kind === 'integer' && type.bits === 64
+					? (js ?? 'bigint')
+					: undefined;
+		return {
+			output,
+			type,
+			read,
+			nonBinary: unsupportedCollation(output.column.collation),
+		};
+	});
+}
+
+type Outputs = ReturnType<typeof outputContracts>;
+type Operand = {
+	ast: SqlNode;
+	outputs: Outputs;
+	flatUnionAll: boolean;
+	hasTail: boolean;
+};
+
+function distinctNames(outputs: Outputs): void {
+	const names = new Set<string>();
+	for (const { output } of outputs) {
+		if (!isWellFormedText(output.output))
+			deferredRead(
+				'Compound output with an invalid SQLite name',
+				'Use well-formed Unicode output names without NUL.',
+			);
+		const name = foldSqliteIdentifier(output.output);
+		if (names.has(name))
+			deferredRead(
+				`Compound output "${output.output}" collides after folding`,
+				'Choose distinctly spelled column aliases.',
+			);
+		names.add(name);
+	}
+}
+
+function derived(ast: SqlNode, alias: string): SqlNode {
+	return { RangeSubselect: { subquery: ast, alias: { aliasname: alias } } };
+}
+
+function wrap(operand: Operand): SqlNode {
+	distinctNames(operand.outputs);
+	const alias = '__dbsp_operand';
+	return selectStmt({
+		targetList: [sqlResTarget(sqlColumnRefStar(queryLocal(alias)))],
+		from: [derived(operand.ast, alias)],
+	});
+}
+
+function integer(value: number): SqlNode {
+	return {
+		A_Const:
+			value <= 2147483647
+				? { ival: { ival: value } }
+				: { fval: { fval: String(value) } },
+	};
+}
+
+function withTail(
+	ast: SqlNode,
+	outputs: Outputs,
+	{ orderBy, limit, offset }: SetOperationIntent,
+): SqlNode {
+	if (orderBy === undefined && limit === undefined && offset === undefined)
+		return ast;
+	if (!('SelectStmt' in ast))
+		throw new Error('Missing SQLite compound SELECT.');
+	for (const [name, value] of [
+		['limit', limit],
+		['offset', offset],
+	] as const) {
+		if (value !== undefined && (!Number.isSafeInteger(value) || value < 0))
+			throw new RangeError(
+				`SQLite set operation ${name} must be a nonnegative safe integer.`,
+			);
+	}
+	if (orderBy !== undefined) {
+		if (!Array.isArray(orderBy) || !orderBy.length)
+			throw new Error(
+				'Order a SQLite set operation by a nonempty list of named outputs.',
+			);
+		distinctNames(outputs);
+	}
+	const sortClause: SqlNode[] = Array.from(orderBy ?? [], (key) => {
+		if ((key as { expression?: unknown } | undefined)?.expression !== undefined)
+			throw new Error(
+				'Order a SQLite set operation by a named output, not an expression.',
+			);
+		if (
+			!key ||
+			(key.direction !== 'asc' && key.direction !== 'desc') ||
+			(key.nulls !== undefined && key.nulls !== 'first' && key.nulls !== 'last')
+		)
+			throw new Error(
+				'Use asc or desc and first or last for a SQLite compound order key.',
+			);
+		const position = outputs.findIndex(
+			({ output }) => output.output === key.field,
+		);
+		const selected = outputs[position];
+		if (!selected)
+			throw new Error(
+				`Cannot order a set operation by '${key.field}': select it there by name or give it an alias.`,
+			);
+		if (selected.nonBinary)
+			deferredRead(
+				`Compound ordering of "${key.field}" with a non-binary collation`,
+				'Use a binary-collated output or sort the rows in your application.',
+			);
+		checkComparison(selected.output.column, true);
+		return {
+			SortBy: {
+				// Use the checked first-arm position. SQLite also searches later
+				// arms and may bind a name to a different position there.
+				node: integer(position + 1),
+				sortby_dir: key.direction === 'desc' ? 'SORTBY_DESC' : 'SORTBY_ASC',
+				sortby_nulls:
+					key.nulls === 'first'
+						? 'SORTBY_NULLS_FIRST'
+						: key.nulls === 'last'
+							? 'SORTBY_NULLS_LAST'
+							: 'SORTBY_NULLS_DEFAULT',
+			},
+		};
+	});
+	return {
+		SelectStmt: {
+			...ast.SelectStmt,
+			...(sortClause.length && { sortClause }),
+			...(limit !== undefined && {
+				limitCount: integer(limit),
+				limitOption: 'LIMIT_OPTION_COUNT',
+			}),
+			...(offset !== undefined && { limitOffset: integer(offset) }),
+		},
+	};
+}
+
+function multiset(
+	left: Operand,
+	right: Operand,
+	op: 'intersect' | 'except',
+): SqlNode {
+	distinctNames(left.outputs);
+	distinctNames(right.outputs);
+	const columns = left.outputs.map(({ output }, index) => ({
+		visible: queryLocal(output.output),
+		keyName: `__dbsp_set_value_${index}`,
+	}));
+	const keys = columns.map(({ keyName }) => sqlColumnRef(queryLocal(keyName)));
+	const sideName = queryLocal('__dbsp_set_side');
+	const occurrence = queryLocal('__dbsp_set_occurrence');
+	const rightCount = queryLocal('__dbsp_set_right_count');
+	const side = sqlColumnRef(sideName);
+	const leftName = '__dbsp_set_left';
+	const rightName = '__dbsp_set_right';
+	// SQLite can rename valid output names such as "true" in derived queries.
+	// Name the operand columns explicitly before reading them by position.
+	const operandCte = (name: string, operand: Operand): SqlNode => ({
+		CommonTableExpr: {
+			ctename: name,
+			aliascolnames: columns.map(({ keyName }) => ({
+				String: { sval: keyName },
+			})),
+			ctequery: operand.ast,
+		},
+	});
+	const tag = (source: string, value: number): SqlNode =>
+		selectStmt({
+			targetList: [
+				...keys.map((key) => sqlResTarget(key)),
+				sqlResTarget(integer(value), sideName),
+			],
+			from: [{ RangeVar: { relname: source } }],
+		});
+	const tagged = setOperationStatement(
+		'union',
+		true,
+		tag(leftName, 0),
+		tag(rightName, 1),
+	);
+	const numbered = selectStmt({
+		targetList: [
+			...keys.map((key) => sqlResTarget(key)),
+			sqlResTarget(side),
+			sqlResTarget(
+				{
+					FuncCall: {
+						funcname: [{ String: { sval: 'row_number' } }],
+						over: { partitionClause: [...keys, side] },
+					},
+				},
+				occurrence,
+			),
+			sqlResTarget(
+				{
+					FuncCall: {
+						funcname: [{ String: { sval: 'count' } }],
+						agg_star: true,
+						agg_filter: eqExpr(side, integer(1)),
+						over: { partitionClause: keys },
+					},
+				},
+				rightCount,
+			),
+		],
+		from: [derived(tagged, '__dbsp_tagged')],
+		withClause: {
+			ctes: [operandCte(leftName, left), operandCte(rightName, right)],
+		},
+	});
+	return selectStmt({
+		targetList: columns.map(({ keyName, visible }) =>
+			sqlResTarget(sqlColumnRef(queryLocal(keyName)), visible),
+		),
+		from: [derived(numbered, '__dbsp_numbered')],
+		where: {
+			BoolExpr: {
+				boolop: 'AND_EXPR',
+				args: [
+					eqExpr(side, integer(0)),
+					binaryExpr(
+						op === 'intersect' ? '<=' : '>',
+						sqlColumnRef(occurrence),
+						sqlColumnRef(rightCount),
+					),
+				],
+			},
+		},
+	});
+}
+
+export function compileSqliteSetOperation<T>(
+	intent: SetOperationIntent,
+	model: ModelIR,
+	adapter: Adapter,
+	options?: CompileOptions,
+) {
+	const parameters: unknown[] = [];
+	let first: Arm<T> | undefined;
+	const compileArm = (read: QueryIntent) => {
+		const issuer = getRelationalReadPolicy(read);
+		if (
+			!issuer?.report ||
+			issuer.adapter !== adapter ||
+			issuer.model !== model ||
+			issuer.localNames?.length
+		) {
+			return deferredRead(
+				'Set operation arm without a read plan from this adapter and model',
+				'Build all arms from the same ORM scope, including the same transaction or savepoint.',
+			);
+		}
+		if (
+			read.orderBy?.length ||
+			read.limit !== undefined ||
+			read.offset !== undefined ||
+			read.lock ||
+			read.distinctOn?.length
+		) {
+			return deferredRead(
+				'Set operation with ordering, pagination, a lock or DISTINCT ON in an arm',
+				'Remove the modifier or run that read separately.',
+			);
+		}
+		const arm = compileSqliteRead<T>(issuer.report, { ...options, model });
+		const outputs = outputContracts(arm);
+		first ??= arm;
+		const ast = shiftParameters(arm.ast, parameters.length);
+		for (const value of arm.query.parameters) parameters.push(value);
+		return { ast, outputs, flatUnionAll: true, hasTail: false };
+	};
+	const compile = (operand: QueryIntent | SetOperationIntent): Operand => {
+		if (!('kind' in operand)) return compileArm(operand);
+		const { op, all } = operand;
+		if (op !== 'union' && op !== 'intersect' && op !== 'except')
+			return deferredRead('Unknown SQLite set operation');
+		const left = compile(operand.left);
+		const right = compile(operand.right);
+		if (left.outputs.length !== right.outputs.length)
+			return deferredRead(
+				'Set-operation arms with different numbers of outputs',
+				'Select the same number of named outputs in each arm.',
+			);
+		const mismatch = left.outputs.findIndex(({ type, read }, index) => {
+			const other = right.outputs[index];
+			return (
+				!other || !isDeepStrictEqual(type, other.type) || read !== other.read
+			);
+		});
+		if (mismatch !== -1)
+			return deferredRead(
+				`Set operation with incompatible storage or read options at output ${mismatch + 1}`,
+				'Select matching types and numeric read options in each position.',
+			);
+		const unionAll = op === 'union' && all;
+		const outputs = left.outputs.map((output, index) =>
+			!output.nonBinary && right.outputs[index]?.nonBinary
+				? { ...output, nonBinary: true }
+				: output,
+		);
+		if (!unionAll) {
+			const unsupported = outputs.find(
+				({ nonBinary, type }) => nonBinary || !hasSqliteGroupingEquality(type),
+			);
+			if (unsupported)
+				deferredRead(
+					`Set operation equality of "${unsupported.output.output}"${unsupported.nonBinary ? ' with a non-binary collation' : ''}`,
+					'Use unionAll() or compare the values in your application.',
+				);
+		}
+		const hasTail =
+			operand.orderBy !== undefined ||
+			operand.limit !== undefined ||
+			operand.offset !== undefined;
+		const ast =
+			op !== 'union' && all
+				? multiset(left, right, op)
+				: setOperationStatement(
+						op,
+						all,
+						// SQLite associates left-to-right. Isolate a local tail or
+						// a right group whose operators do not form one UNION ALL.
+						left.hasTail ? wrap(left) : left.ast,
+						'kind' in operand.right && !(unionAll && right.flatUnionAll)
+							? wrap(right)
+							: right.ast,
+					);
+		return {
+			ast: withTail(ast, outputs, operand),
+			outputs,
+			flatUnionAll:
+				unionAll && !hasTail && left.flatUnionAll && right.flatUnionAll,
+			hasTail,
+		};
+	};
+
+	const { ast } = compile(intent);
+	if (!first) throw new Error('Missing first SQLite compound arm.');
+	const { columnMetadata, outputKeyMap } = first.query;
+	return {
+		query: compiledQueryFromProjection<T>({
+			sql: deparseSqlite(ast),
+			parameters,
+			columnMetadata: columnMetadata ?? new Map(),
+			...(outputKeyMap && { outputKeyMap }),
+		}),
+		projection: first.projection,
+	};
+}

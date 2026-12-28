@@ -74,7 +74,7 @@ interface SqlPrinter {
 	readonly offsetWithoutLimit?: string;
 	readonly membershipSubquery?: true;
 	readonly numericBooleans?: true;
-	readonly flatUnionAll?: true;
+	readonly leftAssociatedSets?: true;
 }
 
 const postgresPrinter: SqlPrinter = {
@@ -91,7 +91,7 @@ const sqlitePrinter: SqlPrinter = {
 	offsetWithoutLimit: 'LIMIT -1',
 	membershipSubquery: true,
 	numericBooleans: true,
-	flatUnionAll: true,
+	leftAssociatedSets: true,
 };
 
 export function deparse(node: Node): string {
@@ -1127,11 +1127,10 @@ function isPlainUnionAll(node: SelectStmt): boolean {
 function deparseSetOperand(
 	node: SelectStmt,
 	printer: SqlPrinter,
-	flattenUnionAll: boolean,
+	flatten: boolean,
 ): string {
 	const sql = deparseSelectStmt(node, printer);
-	if (flattenUnionAll && isPlainUnionAll(node)) return sql;
-	return setOperandNeedsParentheses(node) ? `(${sql})` : sql;
+	return !flatten && setOperandNeedsParentheses(node) ? `(${sql})` : sql;
 }
 
 function deparseSelectStmt(node: SelectStmt, printer: SqlPrinter): string {
@@ -1143,10 +1142,24 @@ function deparseSelectStmt(node: SelectStmt, printer: SqlPrinter): string {
 		const larg = rec.larg as SelectStmt | undefined;
 		const rarg = rec.rarg as SelectStmt | undefined;
 		const all = rec.all as boolean | undefined;
-		const flattenUnionAll =
-			printer.flatUnionAll === true && isPlainUnionAll(node);
-		const left = larg ? deparseSetOperand(larg, printer, flattenUnionAll) : '';
-		const right = rarg ? deparseSetOperand(rarg, printer, flattenUnionAll) : '';
+		const left = larg
+			? deparseSetOperand(
+					larg,
+					printer,
+					printer.leftAssociatedSets === true &&
+						!setOperandHasLocalClauses(larg),
+				)
+			: '';
+		const right = rarg
+			? deparseSetOperand(
+					rarg,
+					printer,
+					printer.leftAssociatedSets === true &&
+						op === 'SETOP_UNION' &&
+						all === true &&
+						isPlainUnionAll(rarg),
+				)
+			: '';
 		let setOp: string;
 		switch (op) {
 			case 'SETOP_UNION':

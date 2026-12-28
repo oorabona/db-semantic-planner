@@ -9,6 +9,7 @@ import {
 	funcCall,
 	queryLocal,
 	sqlColumnRef,
+	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import {
@@ -83,6 +84,7 @@ import {
 	checkSqliteCompileSchema,
 	checkSqliteExpressions,
 } from './refusals.js';
+import { unsupportedCollation } from './schema/feature-admission.js';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
@@ -156,9 +158,9 @@ function computedPredicateValue(
 	});
 }
 
-function checkComparison(
+export function checkComparison(
 	column: ColumnIR,
-	ordered: boolean,
+	sorting: boolean,
 ): SqliteColumnType['kind'] {
 	const { kind } = classifySqliteColumn(column);
 	if (kind === 'json' || kind === 'jsonb') refuseJsonDocumentComparison();
@@ -166,13 +168,10 @@ function checkComparison(
 	if (kind === 'decimal') {
 		deferredRead(
 			`Comparison or ordering of decimal column "${column.name}"`,
-			ordered
+			sorting
 				? 'Project the decimal values and sort them in your application, or order by a different column.'
 				: 'Project the decimal values and compare them in your application, or compare a different column.',
 		);
-	}
-	if (ordered && (kind === 'bytes' || kind === 'boolean' || kind === 'uuid')) {
-		deferredRead(`Ordering of ${kind} column "${column.name}"`);
 	}
 	return kind;
 }
@@ -766,6 +765,31 @@ function checkCondition(
 			sqliteJsonbOperand(condition.value.value);
 			return;
 		case 'range':
+			if (condition.operator === 'between') {
+				const value =
+					condition.value.kind === 'parameter' && condition.value.value;
+				if (
+					!value ||
+					typeof value !== 'object' ||
+					!('lower' in value) ||
+					unwrapIssuedParamIntent(value.lower) === undefined ||
+					!('upper' in value) ||
+					unwrapIssuedParamIntent(value.upper) === undefined
+				) {
+					throw new InvalidOperationError(
+						'SQLite BETWEEN',
+						'Supply both lower and upper bounds.',
+					);
+				}
+				const declaration = resolveColumn(condition.left);
+				if (unsupportedCollation(declaration.collation))
+					deferredRead(
+						`BETWEEN on "${declaration.name}" with a non-binary collation`,
+						'Compare a binary-collated column or filter the values in your application.',
+					);
+				checkComparison(declaration, false);
+				return;
+			}
 			if (
 				condition.left.range.id === rootId &&
 				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
@@ -1074,10 +1098,21 @@ function prepareReadTargets(
 		const scalar = computed.output(item.val);
 		if (scalar) {
 			const output = item.name || scalar.name;
+			const fields = referenceFields(scalar.node);
+			const field = outputName(fields?.at(-1));
+			const collation =
+				field === undefined
+					? undefined
+					: column(field, outputName(fields?.at(-2))).column.collation;
 			outputs.push({
 				kind: 'value',
 				output,
-				column: { name: output, type: scalar.type, nullable: true },
+				column: {
+					name: output,
+					type: scalar.type,
+					nullable: true,
+					...(collation !== undefined && { collation }),
+				},
 				computed: 'expression',
 			});
 			return { ResTarget: { ...item, val: scalar.node } };
@@ -1325,8 +1360,7 @@ function lowerReadOrdering(
 				'Include the ORDER BY column in the SELECT DISTINCT projection.',
 			);
 		}
-		if (!checkGrouped || classifySqliteColumn(declaration).kind !== 'boolean')
-			checkComparison(declaration, true);
+		checkComparison(declaration, true);
 		return {
 			SortBy: {
 				...sort,
