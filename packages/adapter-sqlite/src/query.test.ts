@@ -7,16 +7,19 @@ import {
 	createHookManager,
 	createOrm,
 	eq,
+	exists,
 	existsSubquery,
 	exprRef,
 	fn,
 	InvalidOperationError,
 	inArray,
+	inSubquery,
 	isDistinctFrom,
 	like,
 	literal,
 	not,
 	op,
+	outerRef,
 	param,
 	plan,
 	ref,
@@ -251,6 +254,120 @@ test('refuses unavailable streaming and NQL before compiling their queries', asy
 			'NQL in a SQLite query or write is not supported yet (#2223).',
 		);
 		expect(compile).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses unsupported predicate and scalar subqueries before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`CREATE TABLE departments (id INTEGER PRIMARY KEY);
+			CREATE TABLE employees (id INTEGER, "departmentId" INTEGER REFERENCES departments);
+			CREATE TABLE labels (name TEXT);
+			INSERT INTO departments VALUES (1);
+			INSERT INTO employees VALUES (1, 1), (2, 1);
+			INSERT INTO labels VALUES ('1');`);
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const execute = vi.spyOn(adapter, 'execute');
+		const definition = schema({
+			departments: { id: { type: 'integer', primaryKey: true } },
+			employees: {
+				id: 'integer',
+				departmentId: ref('departments', { inverse: 'employees' }),
+			},
+			labels: { name: 'text' },
+		});
+		const orm = createOrm({ schema: definition, adapter });
+		const foreign = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter,
+		});
+		const otherModel = orm
+			.select('departments')
+			.where(existsSubquery(foreign.select('employees')));
+		await expect(otherModel.all()).rejects.toThrow(
+			'Predicate subquery from a different declaring model in a SQLite read is not supported yet (#2222). Build the body with the same ORM or use a detached subquery().',
+		);
+		const folded = orm
+			.select('departments')
+			.join('employees', {
+				as: 'EMPLOYEES_SQ',
+				on: eq('id', exprRef('EMPLOYEES_SQ.id')),
+			})
+			.where(
+				existsSubquery(
+					subquery('employees').where(eq('id', outerRef('EMPLOYEES_SQ.id'))),
+				),
+			);
+		await expect(folded.all()).rejects.toThrow(
+			'Invalid SQLite qualifier: Qualifiers "EMPLOYEES_SQ" and "employees_sq" compare equal. Choose a different join alias.',
+		);
+
+		const wrongType = orm.select('departments').where(
+			inSubquery(
+				'id',
+				subquery('employees')
+					.select('id')
+					.where(inSubquery('id', subquery('labels').select('name'))),
+			),
+		);
+		await expect(wrongType.all()).rejects.toThrow(
+			'use different SQLite value types',
+		);
+
+		const projection = orm
+			.select('departments')
+			.columns(['id', subquery('employees').select('id').asExpr('firstId')]);
+		const scalarRefusal =
+			'Scalar subquery without a declared aggregate in a SQLite read is not supported yet (#2222). SQLite takes the first row if the body returns several. Run a separate read or compute the minimum or maximum of the matching rows.';
+		expect(() => projection.dump()).toThrow(scalarRefusal);
+		const membership = inSubquery(
+			'id',
+			subquery('employees').select('departmentId'),
+		);
+		if (!membership.subquery) throw new Error('Missing membership body.');
+		const wrapped = {
+			...orm.select('departments').plan().intent,
+			where: {
+				...membership,
+				subquery: { ...membership.subquery, countWrap: true },
+			},
+		};
+		for (const [replacement, refusal] of [
+			[projection.plan().intent, scalarRefusal],
+			[
+				wrapped,
+				'Invalid SQLite predicate subquery: A count-wrapped query cannot be a subquery body. Count the rows from a separate read.',
+			],
+		] as const) {
+			const receipt = vi.fn();
+			const failed = vi.fn();
+			const hooks = createHookManager()
+				.beforeQuery((context) => {
+					receipt(context.intent.from);
+					return { ...context, intent: replacement };
+				})
+				.onError(({ error, phase }) => failed(error, phase));
+			const hooked = createOrm({ schema: definition, adapter, hooks });
+			await expect(hooked.select('departments').all()).rejects.toThrow(refusal);
+			expect(receipt).toHaveBeenCalledExactlyOnceWith('departments');
+			expect(failed).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ message: refusal }),
+				'prepare',
+			);
+		}
+		const explicit = orm.select('departments').where(
+			exists('employees', {
+				where: inSubquery('id', subquery('employees').select('id')),
+			}),
+		);
+		await expect(explicit.all()).rejects.toThrow(
+			'Predicate subquery in this filter in a SQLite read is not supported yet (#2222). Use the root WHERE, an IN or EXISTS body, or a separate read.',
+		);
+		expect(execute).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
 	} finally {
 		database.close();
 	}

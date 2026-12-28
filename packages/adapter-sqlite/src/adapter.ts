@@ -72,6 +72,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return this.scope?.open === true;
 	}
 
+	getSchemaName(): string {
+		return 'main';
+	}
+
 	private capture<T>(
 		query: CompiledQuery<T>,
 		projection?: SqliteReadProjection,

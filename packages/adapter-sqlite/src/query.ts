@@ -9,17 +9,26 @@ import {
 	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
-import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
+import {
+	getRelationalReadPolicy,
+	isRewrittenSubqueryPredicate,
+	SQLITE_CAPABILITIES,
+} from '@dbsp/core/internal';
 import {
 	type ColumnIR,
 	type CompiledQuery,
 	type CompileOptions,
 	type InsertIntent,
+	type ModelIR,
 	NotYetSupportedError,
 	type PlanReport,
+	type QueryIntent,
 	type ResolvedColumnOperand,
 	type ResolvedCondition,
+	type ResolvedExpression,
+	type ResolvedProjection,
 	type ResolvedRange,
+	type ResolvedSubqueryBody,
 	type SelectExecution,
 } from '@dbsp/types';
 import { isIssuedValue, type ResolvedRelationPath } from '@dbsp/types/internal';
@@ -182,18 +191,111 @@ function requireJsonbColumn(column: ColumnIR | undefined): void {
 	);
 }
 
+type SubqueryScope = { readonly model: ModelIR; readonly depth: number };
+
+function refuseScalarSubquery(
+	kind:
+		| NonNullable<QueryIntent['select']>['type']
+		| ResolvedProjection['kind']
+		| undefined,
+): never {
+	if (kind === 'aggregate')
+		deferredRead('Aggregate scalar subquery', 'Run the aggregate separately.');
+	if (kind === 'expressions' || kind === 'expression')
+		deferredRead(
+			'Scalar subquery with an expression projection',
+			'Run the inner query separately.',
+		);
+	deferredRead(
+		'Scalar subquery without a declared aggregate',
+		'SQLite takes the first row if the body returns several. Run a separate read or compute the minimum or maximum of the matching rows.',
+	);
+}
+
+function refuseScalarExpression(
+	expression: Extract<ResolvedExpression, { kind: 'subquery' }>,
+): never {
+	return refuseScalarSubquery(
+		'select' in expression
+			? expression.select.intent.select?.type
+			: expression.body.select.kind,
+	);
+}
+
+function checkPredicateSubquery(
+	body: Extract<ResolvedSubqueryBody, { use: 'exists' | 'in' }>,
+	resolveColumn: ResolveColumn,
+	ranges: ReadonlyMap<string, ResolvedRange>,
+	rootId: string,
+	scope: SubqueryScope | undefined,
+): void {
+	if (!scope)
+		deferredRead(
+			'Predicate subquery in this filter',
+			'Use the root WHERE, an IN or EXISTS body, or a separate read.',
+		);
+	if (scope.depth >= 3)
+		deferredRead(
+			'More than three nested predicate subqueries',
+			'Run an inner query separately.',
+		);
+	const issued = getRelationalReadPolicy(body);
+	if (issued && issued.model !== scope.model)
+		deferredRead(
+			'Predicate subquery from a different declaring model',
+			'Build the body with the same ORM or use a detached subquery().',
+		);
+	if (body.range.source !== 'declared')
+		deferredRead(
+			'Predicate subquery over a query-local range',
+			'Read a declared table.',
+		);
+	if (!scope.model.getTable(body.range.table))
+		deferredRead(
+			`Predicate subquery over undeclared table "${body.range.table}"`,
+			'Declare the table in the ORM schema.',
+		);
+	if (body.use === 'in' && (body.orderBy.length || body.limit !== undefined))
+		deferredRead(
+			'Ordering or pagination in a membership subquery',
+			'Remove the order and limit, or run the inner query separately.',
+		);
+	const inner = new Map(ranges);
+	addQualifier(inner, body.range);
+	const nested = { model: scope.model, depth: scope.depth + 1 };
+	if (body.where)
+		checkCondition(body.where, resolveColumn, inner, rootId, true, nested);
+	if (body.defaultFilter)
+		checkCondition(
+			body.defaultFilter,
+			resolveColumn,
+			inner,
+			rootId,
+			true,
+			nested,
+		);
+}
+
 function checkCondition(
 	condition: ResolvedCondition,
 	resolveColumn: ResolveColumn,
 	ranges: ReadonlyMap<string, ResolvedRange>,
 	rootId: string,
 	allowRelation = true,
+	subqueries?: SubqueryScope,
 ): void {
 	switch (condition.kind) {
 		case 'and':
 		case 'or':
 			for (const item of condition.conditions)
-				checkCondition(item, resolveColumn, ranges, rootId, allowRelation);
+				checkCondition(
+					item,
+					resolveColumn,
+					ranges,
+					rootId,
+					allowRelation,
+					subqueries,
+				);
 			return;
 		case 'not':
 			checkCondition(
@@ -202,6 +304,7 @@ function checkCondition(
 				ranges,
 				rootId,
 				allowRelation,
+				subqueries,
 			);
 			return;
 		case 'expression': {
@@ -213,6 +316,7 @@ function checkCondition(
 			)
 				return;
 			const { comparison, expression } = condition;
+			if (expression.kind === 'subquery') refuseScalarExpression(expression);
 			if (
 				!comparison ||
 				expression.kind !== 'ref' ||
@@ -226,6 +330,7 @@ function checkCondition(
 				ranges,
 				rootId,
 				allowRelation,
+				subqueries,
 			);
 			return;
 		}
@@ -246,11 +351,38 @@ function checkCondition(
 		case 'in': {
 			const { left } = condition;
 			if (left.kind === 'aggregate') deferredRead('Membership of an aggregate');
-			if (condition.kind === 'in' && condition.operand.kind === 'subquery')
-				deferredRead('Membership in a subquery');
+			if (condition.kind === 'in' && condition.operand.kind === 'subquery') {
+				const { body } = condition.operand;
+				checkPredicateSubquery(body, resolveColumn, ranges, rootId, subqueries);
+				if (
+					body.select.range.id !== body.range.id ||
+					body.select.column === '*'
+				)
+					deferredRead(
+						'Membership subquery projection',
+						'Select one declared column of the inner table.',
+					);
+				checkColumnComparison(
+					resolveColumn(left),
+					resolveColumn(body.select),
+					false,
+				);
+				return;
+			}
 			checkComparison(resolveColumn(left), false);
 			return;
 		}
+		case 'subquery':
+			if (condition.use === 'scalar')
+				refuseScalarSubquery(condition.body.select.kind);
+			checkPredicateSubquery(
+				condition.body,
+				resolveColumn,
+				ranges,
+				rootId,
+				subqueries,
+			);
+			return;
 		case 'null':
 		case 'comparison': {
 			const { left } = condition;
@@ -258,6 +390,7 @@ function checkCondition(
 			const declaration = resolveColumn(left);
 			if (condition.kind === 'null') return;
 			const { right } = condition;
+			if (right.kind === 'subquery') refuseScalarExpression(right);
 			const operator = condition.operator as string;
 			if (condition.jsonPath?.length) {
 				if (left.range.id !== rootId)
@@ -324,8 +457,23 @@ function checkCondition(
 			checkRelationKeys(path.pairs, hop.from, hop.to, resolveColumn);
 			const inner = new Map(ranges);
 			addQualifier(inner, hop.to);
+			// An inverse-FK IN may already be a direct relation filter in this plan.
+			const nested =
+				subqueries && isRewrittenSubqueryPredicate(condition)
+					? {
+							...subqueries,
+							depth: subqueries.depth + 1,
+						}
+					: undefined;
 			if (hop.defaultFilter)
-				checkCondition(hop.defaultFilter, resolveColumn, inner, rootId, false);
+				checkCondition(
+					hop.defaultFilter,
+					resolveColumn,
+					inner,
+					rootId,
+					false,
+					nested,
+				);
 			if (condition.predicate)
 				checkCondition(
 					condition.predicate,
@@ -333,6 +481,7 @@ function checkCondition(
 					inner,
 					rootId,
 					false,
+					nested,
 				);
 			return;
 		}
@@ -373,6 +522,7 @@ function checkCondition(
 function checkReadConditions(
 	execution: SelectExecution | undefined,
 	resolveColumn: ResolveColumn,
+	model: ModelIR,
 ): ReadonlyMap<string, ResolvedRange> {
 	const ranges = new Map<string, ResolvedRange>();
 	if (!execution) return ranges;
@@ -395,7 +545,10 @@ function checkReadConditions(
 			checkCondition(join.defaultFilter, resolveColumn, ranges, rootId);
 	}
 	if (execution.where)
-		checkCondition(execution.where, resolveColumn, ranges, rootId);
+		checkCondition(execution.where, resolveColumn, ranges, rootId, true, {
+			model,
+			depth: 0,
+		});
 	return ranges;
 }
 
@@ -661,13 +814,15 @@ export function compileSqliteRead<T>(
 		deferredRead('Derived read');
 	}
 	if (intent.where && !execution?.where) deferredRead('Unresolved condition');
+	const scalar = execution?.expressionSubqueries?.[0]?.select;
+	if (scalar) refuseScalarSubquery(scalar.intent.select?.type);
 	const resolveColumn: ResolveColumn = ({ column: name, range }) => {
 		const source =
 			range.source === 'declared' && deps.model.getTable(range.table);
 		if (!source) return deferredRead('Reference to a query-local range');
 		return column(name, source);
 	};
-	const ranges = checkReadConditions(execution, resolveColumn);
+	const ranges = checkReadConditions(execution, resolveColumn, deps.model);
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
 	const outputColumn: ColumnLookup = (field, qualifier) => {
 		if (

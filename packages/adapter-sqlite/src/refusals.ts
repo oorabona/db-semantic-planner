@@ -12,6 +12,11 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 		const read = (key: string): unknown =>
 			Object.getOwnPropertyDescriptor(node, key)?.value;
 		if (read('type') === 'select') {
+			if (node !== intent && read('countWrap') === true)
+				throw new InvalidOperationError(
+					'SQLite predicate subquery',
+					'A count-wrapped query cannot be a subquery body. Count the rows from a separate read.',
+				);
 			const joins = read('joins');
 			if (
 				read('batchValuesSource') ||
