@@ -192,6 +192,7 @@ export class SqliteNative {
 		} else {
 			this.checkRoot();
 		}
+		if (Atomics.load(request.cancellation, 0) !== 0) return;
 		this.readStream = prepareNativeStream(this.database, request);
 	}
 

@@ -1668,11 +1668,9 @@ export interface QueryBuilder<
 	 * Requires an adapter and connection that support streaming.
 	 * Breaking out of the loop early releases the connection.
 	 *
-	 * Requires `db` to be configured in createOrm() options.
-	 *
 	 * @param options - Stream options, validated by the adapter
 	 * @returns AsyncIterableIterator for row-by-row iteration
-	 * @throws {ExecutionError} If db is not configured
+	 * @throws {ExecutionError} If the adapter connection is unavailable
 	 * @throws {UnsupportedOperationError} If streaming not supported by dialect
 	 *
 	 * @example

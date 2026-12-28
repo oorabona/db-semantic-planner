@@ -83,17 +83,25 @@ function createAdapterStreamOptions(
 	};
 }
 
+const STREAM_RETURNED = Symbol();
+
 function observeInitialization(
-	signal: AbortSignal | undefined,
+	interruption:
+		| { signal: AbortSignal | undefined; closed: AbortSignal }
+		| undefined,
 	initialize: () => Promise<void>,
 ): Promise<void> {
 	const initialization = initialize();
-	if (!signal) return initialization;
+	if (!interruption) return initialization;
+	const { signal, closed } = interruption;
 	let removeListener: (() => void) | undefined;
-	const aborted = new Promise<never>((_, reject) => {
+	const interrupted = new Promise<void>((resolve, reject) => {
 		// A listener on the caller's signal can stop propagation on that signal.
-		const observed = AbortSignal.any([signal]);
-		const onAbort = () => reject(observed.reason);
+		const observed = signal ? AbortSignal.any([signal, closed]) : closed;
+		const onAbort = () => {
+			if (observed.reason === STREAM_RETURNED) resolve();
+			else reject(observed.reason);
+		};
 		if (observed.aborted) {
 			onAbort();
 			return;
@@ -101,7 +109,7 @@ function observeInitialization(
 		observed.addEventListener('abort', onAbort, { once: true });
 		removeListener = () => observed.removeEventListener('abort', onAbort);
 	});
-	return Promise.race([initialization, aborted]).finally(() =>
+	return Promise.race([initialization, interrupted]).finally(() =>
 		removeListener?.(),
 	);
 }
@@ -147,6 +155,16 @@ export function stream<TResult>(
 	let adapterIterator: AsyncIterableIterator<TResult> | null = null;
 	let onStartCalled = false;
 	let returned = false;
+	let returnWon = false;
+	const closed = handlesCancellation ? new AbortController() : undefined;
+	const interruption = closed && { signal, closed: closed.signal };
+
+	function markReturned(): void {
+		if (returned) return;
+		returned = true;
+		returnWon = !signal?.aborted;
+		if (returnWon) closed?.abort(STREAM_RETURNED);
+	}
 	// The initialisation (beforeQuery hooks, planning, compilation) runs once:
 	// every next() awaits it, so a second next() neither skips nor repeats it,
 	// and its rejection is replayed by every next().
@@ -178,7 +196,7 @@ export function stream<TResult>(
 
 			// E17b: Fire beforeQuery on first iteration (lazy), then compile with
 			// the hook-modified intent.
-			initialization ??= observeInitialization(signal, async () => {
+			initialization ??= observeInitialization(interruption, async () => {
 				adapter.validateStreamOptions?.(adapterOptions);
 				if (hookStore && hasHooks(hookStore)) {
 					// Build raw intent (without defaultFilters) — hooks see raw intent
@@ -274,12 +292,11 @@ export function stream<TResult>(
 					}
 				}
 			});
-			try {
-				await initialization;
-			} catch (error) {
-				if (!handlesCancellation || !returned) throw error;
+			await initialization;
+			if (returned) {
+				if (!returnWon) signal?.throwIfAborted();
+				return { done: true, value: undefined };
 			}
-			if (returned) return { done: true, value: undefined };
 
 			// Initialize adapter iterator lazily (compiledQuery is now set)
 			if (!adapterIterator) {
@@ -299,20 +316,25 @@ export function stream<TResult>(
 				onStartCallback(capturedDump);
 			}
 
-			if (returned) return { done: true, value: undefined };
+			if (returned && returnWon) return { done: true, value: undefined };
 			if (!handlesCancellation) return adapterIterator.next();
 			const result = await adapterIterator.next();
-			return returned ? { done: true, value: undefined } : result;
+			if (returned && returnWon) return { done: true, value: undefined };
+			if ((!result.done || returned) && signal?.aborted) {
+				await adapterIterator.return?.();
+				throw signal.reason;
+			}
+			return result;
 		},
 		async return(value?: TResult) {
-			returned = true;
+			markReturned();
 			if (adapterIterator?.return) {
 				return adapterIterator.return(value);
 			}
 			return { done: true as const, value: undefined };
 		},
 		async throw(error?: unknown) {
-			returned = true;
+			markReturned();
 			// E17b: Fire onError for stream errors
 			if (
 				hookStore &&

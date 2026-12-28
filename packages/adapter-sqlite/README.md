@@ -868,8 +868,10 @@ when you catch that error inside a transaction.
 
 ## Stream typed rows
 
-Use `.stream()` on a typed read to process rows as they arrive. SQLite keeps
-one block of at most 512 rows. Pass a smaller `chunkSize` for smaller blocks.
+Use `.stream()` on a typed read to process rows as they arrive. The adapter
+buffers one block of at most 512 rows. Pass a smaller `chunkSize` for smaller
+blocks. SQLite can allocate additional memory for a large row, a sort or
+another query operation.
 The stream holds its adapter connection until iteration ends or you close
 it. Finish the stream before issuing another command on the same connection.
 Other connections follow SQLite's locking rules while the native read steps.
@@ -885,12 +887,22 @@ try {
   const orm = createOrm({ adapter, schema: schema({ employees: { id: 'integer', name: 'text' } }) });
   await orm.sql("CREATE TABLE employees (id INT, name TEXT)").all();
   await orm.insert('employees').values([{ id: 1, name: 'Ada' }, { id: 2, name: 'Bea' }]).execute();
-  for await (const employee of orm.select('employees').orderBy('id').stream({
-    chunkSize: 1,
-    signal: AbortSignal.timeout(1000),
-  })) {
+  const query = orm.select('employees').orderBy('id');
+  for await (const employee of query.stream({ chunkSize: 1 })) {
     console.log(employee);
     break;
+  }
+
+  const controller = new AbortController();
+  const stream = query.stream({ chunkSize: 1, signal: controller.signal });
+  await stream.next();
+  controller.abort(new Error('Read canceled'));
+  try {
+    await stream.next();
+    throw new Error('Expected the stream to reject after cancellation');
+  } catch (error) {
+    if (error !== controller.signal.reason) throw error;
+    console.log(error.message);
   }
 } finally {
   await adapter.close();

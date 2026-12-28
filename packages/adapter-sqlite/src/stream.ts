@@ -83,7 +83,10 @@ export function streamSqliteRows<T>(
 	}
 
 	function closeIterator(value?: T): Promise<IteratorResult<T>> {
-		close ??= cursor.return(value);
+		close ??= cursor.return(value).then(async (result) => {
+			await waitForConnection();
+			return result;
+		});
 		return close;
 	}
 
