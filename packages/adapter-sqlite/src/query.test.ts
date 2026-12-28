@@ -11,6 +11,7 @@ import {
 	count,
 	createHookManager,
 	createOrm,
+	denseRank,
 	distinct,
 	eq,
 	exists,
@@ -22,6 +23,9 @@ import {
 	inArray,
 	inSubquery,
 	isDistinctFrom,
+	isNull,
+	lag,
+	lead,
 	like,
 	literal,
 	lt,
@@ -33,12 +37,18 @@ import {
 	outerRef,
 	param,
 	plan,
+	rank,
 	ref,
 	rowNumber,
 	schema,
 	star,
 	subquery,
 	sum,
+	wAvg,
+	wCount,
+	wMax,
+	wMin,
+	wSum,
 } from '@dbsp/core';
 import type { QueryIntent } from '@dbsp/types';
 import { expect, test, vi } from 'vitest';
@@ -263,6 +273,471 @@ test('only the issuing adapter can explain a read within a shared transaction', 
 		'a read compiled by this adapter',
 	);
 	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('ranks declared rows with peer groups and PostgreSQL NULL placement', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE employees (id INTEGER, team TEXT, band TEXT, units INTEGER);
+		INSERT INTO employees VALUES (1, 'a', 'x', NULL), (2, 'a', 'x', 7), (3, 'a', 'x', 7), (4, 'a', 'x', 6),
+		(5, 'a', 'y', 1), (6, 'b', 'x', 1);`);
+	const orm = createOrm({
+		schema: schema({
+			employees: {
+				id: 'integer',
+				team: 'text',
+				band: 'text',
+				units: { type: 'integer', nullable: true },
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const { employees } = orm.tables;
+	const ranked = orm
+		.select('employees')
+		.columns([
+			'id',
+			rowNumber()
+				.partitionBy('team')
+				.partitionBy(employees.band)
+				.orderBy('units')
+				.orderBy(employees.id)
+				.as('line'),
+			rank()
+				.partitionBy('team', 'band')
+				.orderBy('units', 'desc')
+				.as('position'),
+			denseRank()
+				.partitionBy('team', 'band')
+				.orderBy('units', 'desc')
+				.as('peer', { js: 'number' }),
+			wCount().as('total'),
+		])
+		.orderBy('id');
+	const { sql, params } = ranked.dump();
+	expect([sql, params]).toStrictEqual([
+		'SELECT "employees"."id", "row_number"() OVER (PARTITION BY "employees"."team", "employees"."band" ORDER BY "employees"."units" ASC NULLS LAST, "employees"."id" ASC NULLS LAST) AS "line", "rank"() OVER (PARTITION BY "employees"."team", "employees"."band" ORDER BY "employees"."units" DESC NULLS FIRST) AS "position", "dense_rank"() OVER (PARTITION BY "employees"."team", "employees"."band" ORDER BY "employees"."units" DESC NULLS FIRST) AS "peer", "count"(*) OVER () AS "total" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		[],
+	]);
+	expect(await ranked.all()).toStrictEqual([
+		{ id: 1, line: 4n, position: 1n, peer: 1, total: 6n },
+		{ id: 2, line: 2n, position: 2n, peer: 2, total: 6n },
+		{ id: 3, line: 3n, position: 2n, peer: 2, total: 6n },
+		{ id: 4, line: 1n, position: 4n, peer: 3, total: 6n },
+		{ id: 5, line: 1n, position: 1n, peer: 1, total: 6n },
+		{ id: 6, line: 1n, position: 1n, peer: 1, total: 6n },
+	]);
+	expect(await ranked.first()).toStrictEqual({
+		id: 1,
+		line: 4n,
+		position: 1n,
+		peer: 1,
+		total: 6n,
+	});
+	const byPosition = orm
+		.select('employees')
+		.columns([
+			'id',
+			rank()
+				.partitionBy('team', 'band')
+				.orderBy('units', 'desc')
+				.as('position'),
+		])
+		.orderBy('position', 'desc')
+		.orderBy('id');
+	await expect(byPosition.all()).resolves.toStrictEqual([
+		{ id: 4, position: 4n },
+		{ id: 2, position: 2n },
+		{ id: 3, position: 2n },
+		{ id: 1, position: 1n },
+		{ id: 5, position: 1n },
+		{ id: 6, position: 1n },
+	]);
+});
+
+test('preserves window types through named and compound reads and grouped inputs', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE employees (id INTEGER, team TEXT, units INTEGER, amount TEXT);
+		INSERT INTO employees VALUES (1, 'a', 9, '9.00'), (2, 'a', 10, '9.00'), (3, 'b', NULL, '10.00');`);
+	const orm = createOrm({
+		schema: schema({
+			employees: {
+				id: 'integer',
+				team: 'text',
+				units: { type: 'integer', nullable: true },
+				amount: { type: 'decimal', dbType: 'numeric(5,2)' },
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const read = orm.select('employees');
+	const numbered = read.columns([
+		'id',
+		rowNumber().orderBy('id').as('row"number', { js: 'number' }),
+	]);
+	const named = orm
+		.withCte('numbered')
+		.as(numbered)
+		.query((from) =>
+			from
+				.select('numbered')
+				.columns(['id', 'row"number'])
+				.where(gt('row"number', 1))
+				.orderBy('row"number'),
+		);
+	const { sql, params } = named.dump();
+	expect([sql, params]).toStrictEqual([
+		'WITH "numbered" AS (SELECT "employees"."id", "row_number"() OVER (ORDER BY "employees"."id" ASC NULLS LAST) AS "row""number" FROM "main"."employees") SELECT "numbered"."id", "numbered"."row""number" FROM "numbered" WHERE "numbered"."row""number" > $1 ORDER BY "numbered"."row""number" ASC NULLS LAST',
+		[1n],
+	]);
+	await expect(named.all()).resolves.toStrictEqual([
+		{ id: 2, 'row"number': 2 },
+		{ id: 3, 'row"number': 3 },
+	]);
+	const one = read
+		.where(eq('id', 1))
+		.columns([rowNumber().orderBy('id').as('first', { js: 'string' })]);
+	const two = read
+		.where(eq('id', 2))
+		.columns([wCount().as('second', { js: 'string' })]);
+	await expect(one.unionAll(two).all()).resolves.toStrictEqual([
+		{ first: '1' },
+		{ first: '1' },
+	]);
+	await expect(
+		one.unionAll(read.columns([wCount().as('native')])).all(),
+	).rejects.toThrow('Select matching types and numeric read options');
+	await expect(
+		read
+			.columns([
+				'team',
+				rank().as('r'),
+				denseRank().as('d'),
+				wCount('team').as('groups'),
+			])
+			.groupBy(['team'])
+			.orderBy('team')
+			.all(),
+	).resolves.toStrictEqual([
+		{ team: 'a', r: 1n, d: 1n, groups: 2n },
+		{ team: 'b', r: 1n, d: 1n, groups: 2n },
+	]);
+	const totals = read
+		.columns(['team', sum('units').as('total')])
+		.groupBy(['team']);
+	await expect(
+		orm
+			.withCte('totals')
+			.as(totals)
+			.query((from) =>
+				from
+					.select('totals')
+					.columns(['team', rowNumber().orderBy('total', 'desc').as('rank')])
+					.orderBy('team'),
+			)
+			.all(),
+	).resolves.toStrictEqual([
+		{ team: 'a', rank: 2n },
+		{ team: 'b', rank: 1n },
+	]);
+	const means = read.columns([
+		'id',
+		wAvg('units').partitionBy('amount').as('mean'),
+	]);
+	await expect(
+		orm
+			.withCte('means')
+			.as(means)
+			.query((from) =>
+				from.select('means').columns(['id', 'mean']).where(isNull('mean')),
+			)
+			.all(),
+	).resolves.toStrictEqual([{ id: 3, mean: null }]);
+});
+
+test('refuses unsupported window inputs and query clauses before prepare', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		'CREATE TABLE employees (id INTEGER, team TEXT, units INTEGER, amount TEXT, price REAL, doc TEXT)',
+	);
+	const orm = createOrm({
+		schema: schema({
+			employees: {
+				id: 'integer',
+				team: 'text',
+				units: 'integer',
+				amount: 'decimal',
+				price: { type: 'number', dbType: 'double precision' },
+				doc: 'jsonb',
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const prepare = vi.spyOn(database, 'prepare');
+	const read = orm.select('employees');
+	const ranked = read.columns(['team', rowNumber().orderBy('id').as('line')]);
+	const means = read.columns([wAvg('units').as('mean', { js: 'number' })]);
+	const cases = [
+		[read.columns([lag('units').as('previous')]), 'Add .orderBy() to lag()'],
+		[read.columns([lead('units').as('following')]), 'Add .orderBy() to lead()'],
+		[
+			read.columns([wAvg('price').as('mean')]),
+			'Use an integer column for SUM or AVG',
+		],
+		[
+			read.columns([wSum('amount').as('total')]),
+			'Use an integer column for SUM or AVG',
+		],
+		[
+			read.columns([wMax('amount').as('highest')]),
+			'Use an integer, finite double, binary text, date, time or timestamp',
+		],
+		[
+			read.columns([rank().partitionBy('amount').as('n')]),
+			'Partition by a scalar column with supported equality',
+		],
+		[
+			read.columns([rank().partitionBy('doc').as('n')]),
+			'Partition by a scalar column with supported equality',
+		],
+		[
+			read.columns([rank().orderBy('amount').as('n')]),
+			'ordering of decimal column',
+		],
+		[means.orderBy('mean'), 'ordering of decimal column'],
+		[
+			orm
+				.withCte('means')
+				.as(means)
+				.query((from) =>
+					from.select('means').columns(['mean']).where(gt('mean', 2)),
+				),
+			'Comparison or ordering of decimal column',
+		],
+		[
+			read
+				.columns([
+					rowNumber().orderBy('id').as('N'),
+					rowNumber().orderBy('id', 'desc').as('n'),
+				])
+				.orderBy('n'),
+			'Choose a distinct output name',
+		],
+		[
+			ranked.distinctOn('team').orderBy('team'),
+			'A window with DISTINCT ON in the same SELECT',
+		],
+		[ranked.forUpdate(), 'Use forUpdate() without window outputs'],
+		[
+			read.columns([wCount('units').as('c')]).groupBy(['team']),
+			'Include "units" in groupBy()',
+		],
+		[
+			read.columns([rank().partitionBy('units').as('c')]).groupBy(['team']),
+			'Include "units" in groupBy()',
+		],
+		[
+			read.columns([rank().orderBy('units').as('c')]).groupBy(['team']),
+			'Include "units" in groupBy()',
+		],
+		[
+			read.columns([wAvg('units').as('mean', { js: 'bigint' })]),
+			'Invalid numeric read option for SQLite window output',
+		],
+		[
+			read.columns([
+				lag('team').orderBy('id').as('previous', { js: 'number' }),
+			]),
+			'Invalid numeric read option for SQLite window output',
+		],
+	] as const;
+	for (const [query, refusal] of cases)
+		await expect(query.all()).rejects.toThrow(refusal);
+	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('validates the final window intent supplied by a query hook', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		'CREATE TABLE employees (id INTEGER, units INTEGER); INSERT INTO employees VALUES (1, 4), (2, 9)',
+	);
+	const definition = schema({ employees: { id: 'integer', units: 'integer' } });
+	const adapter = createSqliteAdapter(database);
+	const receipt = vi.fn();
+	const allowed = createHookManager().beforeQuery((context) => {
+		receipt(context.intent.from);
+		return {
+			...context,
+			intent: {
+				...context.intent,
+				select: {
+					type: 'expressions',
+					columns: [
+						{
+							kind: 'window',
+							function: 'dense_rank',
+							alias: 'ranked',
+							over: { orderBy: [{ field: 'units', direction: 'desc' }] },
+						},
+					],
+				},
+			},
+		};
+	});
+	const ranked = createOrm({ schema: definition, adapter, hooks: allowed })
+		.select('employees')
+		.orderBy('id');
+	expect(await ranked.all()).toStrictEqual([{ ranked: 2n }, { ranked: 1n }]);
+	expect(receipt.mock.calls).toStrictEqual([['employees']]);
+	const prepare = vi.spyOn(database, 'prepare');
+	const unsupported = createHookManager().beforeQuery((context) => ({
+		...context,
+		intent: {
+			...context.intent,
+			select: {
+				type: 'expressions',
+				columns: [
+					{
+						kind: 'window',
+						function: 'lag',
+						alias: 'earlier',
+						field: 'units',
+						offset: 2,
+						over: { orderBy: [{ field: 'id' }] },
+					},
+				],
+			},
+		},
+	}));
+	await expect(
+		createOrm({ schema: definition, adapter, hooks: unsupported })
+			.select('employees')
+			.all(),
+	).rejects.toThrow(
+		'Use a named window builder with declared columns and its default frame and offset.',
+	);
+	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('reuses the exact callbacks across windows, grouped reads and borrowed handles', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE employees (id INTEGER, units);
+		INSERT INTO employees VALUES (1, 9), (2, 10), (3, NULL), (4, NULL), (5, 'bad storage');`);
+	const aggregate = vi.spyOn(database, 'aggregate');
+	const definition = schema({
+		employees: { id: 'integer', units: { type: 'bigint', nullable: true } },
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const other = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	expect(
+		aggregate.mock.calls.map(([name, options]) => [name, options.directOnly]),
+	).toStrictEqual([
+		['dbsp_integer_sum', true],
+		['dbsp_integer_avg', true],
+	]);
+	const native = database.prepare(`SELECT id,
+		dbsp_integer_sum(units) OVER step AS total, dbsp_integer_avg(units) OVER step AS mean
+		FROM employees WHERE id < 5 WINDOW step AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id`);
+	expect(native.all().map((row) => ({ ...row }))).toStrictEqual([
+		{ id: 1, total: '9', mean: '9.0000000000000000' },
+		{ id: 2, total: '19', mean: '9.5000000000000000' },
+		{ id: 3, total: '10', mean: '10.0000000000000000' },
+		{ id: 4, total: null, mean: null },
+	]);
+	const read = orm.select('employees').columns([wSum('units').as('total')]);
+	await expect(read.all()).rejects.toThrow();
+	await expect(read.where(eq('id', 2)).all()).resolves.toStrictEqual([
+		{ total: '10' },
+	]);
+	await expect(
+		other
+			.select('employees')
+			.columns([avg('units').as('mean')])
+			.where(lt('id', 5))
+			.all(),
+	).resolves.toStrictEqual([{ mean: '9.5000000000000000' }]);
+	database.exec(
+		'CREATE VIEW unsafe_sum AS SELECT dbsp_integer_sum(units) AS total FROM employees',
+	);
+	expect(() => database.prepare('SELECT total FROM unsafe_sum')).toThrow(
+		'unsafe use of dbsp_integer_sum()',
+	);
+});
+
+test('returns stored REAL values and decodes time and UTC extrema with offset outputs', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		'CREATE TABLE employees (id INTEGER, instant TEXT, clock TEXT, units REAL, note TEXT)',
+	);
+	const insert = database.prepare(
+		'INSERT INTO employees VALUES (?, ?, ?, ?, ?)',
+	);
+	insert.run(1, '2024-01-01T10:00:00.123900Z', '10:00:00.123900', -0, 'late');
+	insert.run(
+		2,
+		'2024-01-01T10:00:00.123100Z',
+		'10:00:00.123100',
+		-0.05,
+		'early',
+	);
+	const orm = createOrm({
+		schema: schema({
+			employees: {
+				id: 'integer',
+				instant: 'timestamp',
+				clock: { type: 'string', dbType: 'time' },
+				units: { type: 'number', dbType: 'double precision' },
+				note: 'text',
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const read = orm
+		.select('employees')
+		.columns([
+			'id',
+			'units',
+			wMin('clock').as('clock'),
+			wMax('instant').as('latest'),
+			wMin('units').as('low'),
+			wMax('units').as('high'),
+			lag('note').orderBy('instant').as('previous'),
+			lead('units').orderBy('instant').as('next'),
+		])
+		.orderBy('id');
+	await expect(read.all()).resolves.toStrictEqual([
+		{
+			id: 1,
+			units: 0,
+			clock: '10:00:00.1231',
+			latest: new Date('2024-01-01T10:00:00.123Z'),
+			low: -0.05,
+			high: 0,
+			previous: 'early',
+			next: null,
+		},
+		{
+			id: 2,
+			units: -0.05,
+			clock: '10:00:00.1231',
+			latest: new Date('2024-01-01T10:00:00.123Z'),
+			low: -0.05,
+			high: 0,
+			previous: null,
+			next: 0,
+		},
+	]);
 });
 
 test('checks UNION ALL arm shape, issued scope and positional decoding before preparing SQL', async () => {
@@ -1633,7 +2108,7 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 		const windowRefusal = expect.objectContaining({
 			constructor: InvalidOperationError,
 			message:
-				'Invalid window expression: Window expressions are not supported by this adapter. Project the input columns and compute the result in your application.',
+				'Invalid SQLite window: Add .orderBy() to row_number(). Include a tie breaker when the row position matters.',
 		});
 		expect(() =>
 			adapter.compile(window.plan(), { model: definition.model }),

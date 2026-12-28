@@ -53,7 +53,7 @@ const capabilities: AdapterCapabilities = {
 	supportsTransactions: true,
 	supportsTransactionOptions: true,
 	supportsRecursiveCTE: false,
-	supportsWindowFunctions: false,
+	supportsWindowFunctions: true,
 	supportsArrayType: false,
 	nqlRefusal: { position: 'SQLite query or write', issue: 2223 },
 };

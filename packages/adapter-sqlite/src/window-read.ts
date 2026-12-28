@@ -1,0 +1,177 @@
+import type { CompilerDialect } from '@dbsp/adapter-pgsql/internal';
+import { InvalidOperationError } from '@dbsp/core';
+import type { ColumnIR, QueryIntent, WindowIntent } from '@dbsp/types';
+import {
+	type ColumnLookup,
+	outputName,
+	referenceFields,
+	sqliteAggregate,
+	sqliteAggregateName,
+} from './aggregate-read.js';
+import { checkSqliteExpressions } from './refusals.js';
+import { classifySqliteColumn } from './values/column-type.js';
+
+type SqlNode = Parameters<CompilerDialect['render']>[0];
+
+function invalidWindow(message: string): never {
+	throw new InvalidOperationError('SQLite window', message);
+}
+
+function isName(value: unknown): value is string {
+	return typeof value === 'string' && value.length > 0 && !value.includes('\0');
+}
+
+function isRanking(name: string) {
+	return name === 'row_number' || name === 'rank' || name === 'dense_rank';
+}
+
+function checkWindow(window: WindowIntent): void {
+	const { function: name, alias, field, over, offset, defaultValue } = window;
+	const ranking = isRanking(name);
+	const neighbour = name === 'lag' || name === 'lead';
+	if (
+		(!ranking && !neighbour && sqliteAggregateName(name) === undefined) ||
+		!isName(alias) ||
+		(ranking
+			? field !== undefined
+			: !(name === 'count' && field === undefined) && !isName(field)) ||
+		offset !== undefined ||
+		defaultValue !== undefined ||
+		!over ||
+		typeof over !== 'object' ||
+		Array.isArray(over) ||
+		Object.keys(over).some(
+			(key) => key !== 'partitionBy' && key !== 'orderBy',
+		) ||
+		(over.partitionBy !== undefined &&
+			(!Array.isArray(over.partitionBy) || !over.partitionBy.every(isName))) ||
+		(over.orderBy !== undefined &&
+			(!Array.isArray(over.orderBy) ||
+				!over.orderBy.every(
+					(order) =>
+						order &&
+						isName(order.field) &&
+						(order.direction === undefined ||
+							order.direction === 'asc' ||
+							order.direction === 'desc'),
+				)))
+	)
+		invalidWindow(
+			'Use a named window builder with declared columns and its default frame and offset.',
+		);
+	if ((neighbour || name === 'row_number') && !over.orderBy?.length)
+		invalidWindow(
+			`Add .orderBy() to ${name}(). Include a tie breaker when the row position matters.`,
+		);
+}
+
+export function checkSqliteReadWindows(
+	intent: QueryIntent,
+	allowWindows: boolean,
+): ReadonlyMap<number, WindowIntent> {
+	const windows = new Map<number, WindowIntent>();
+	const { select } = intent;
+	if (!allowWindows || select?.type !== 'expressions') {
+		checkSqliteExpressions(intent, true);
+		return windows;
+	}
+	const columns = select.columns.filter((expression, index) => {
+		if (expression.kind !== 'window') return true;
+		checkWindow(expression);
+		windows.set(index, expression);
+		return false;
+	});
+	// Remove only the admitted targets. A window reused in another clause is still refused.
+	checkSqliteExpressions(
+		windows.size ? { ...intent, select: { ...select, columns } } : intent,
+		true,
+	);
+	return windows;
+}
+
+export function lowerSqliteWindow(
+	node: SqlNode | undefined,
+	window: WindowIntent,
+	lookup: ColumnLookup,
+	checkOrder: (column: ColumnIR) => void,
+	checkGrouped?: (field: string, qualifier?: string) => void,
+): { node: SqlNode; result: ColumnIR; js?: ColumnIR['js'] } {
+	const name = window.function;
+	if (
+		!node ||
+		!('FuncCall' in node) ||
+		!node.FuncCall.over ||
+		outputName(node.FuncCall.funcname?.[0]) !== name
+	)
+		return invalidWindow('Compile the named window as a SELECT output.');
+	const { over, ...call } = node.FuncCall;
+	const getColumn = (value: SqlNode | undefined) => {
+		const fields = referenceFields(value);
+		const field = outputName(fields?.at(-1));
+		if (!field || !fields || fields.length > 2)
+			return invalidWindow(
+				'Use declared columns in the window argument, partition and order.',
+			);
+		const qualifier = outputName(fields.at(-2));
+		checkGrouped?.(field, qualifier);
+		return lookup(field, qualifier);
+	};
+	for (const key of over.partitionClause ?? []) {
+		const { column } = getColumn(key);
+		const type = classifySqliteColumn(column);
+		if (
+			type.kind === 'json' ||
+			type.kind === 'jsonb' ||
+			type.kind === 'list' ||
+			(type.kind === 'decimal' && type.scale === undefined)
+		)
+			invalidWindow(
+				`Partition by a scalar column with supported equality in place of "${column.name}".`,
+			);
+	}
+	for (const order of over.orderClause ?? []) {
+		if (!('SortBy' in order))
+			return invalidWindow('Use declared columns for window ordering.');
+		checkOrder(getColumn(order.SortBy.node).column);
+	}
+	const input =
+		window.field === undefined ? undefined : getColumn(call.args?.[0]);
+	if (isRanking(name))
+		return { node, result: { name, type: 'bigint', nullable: false } };
+	if ((name === 'lag' || name === 'lead') && input)
+		return { node, result: { ...input.column, nullable: true }, js: input.js };
+	if ((name === 'min' || name === 'max') && input) {
+		const { kind } = classifySqliteColumn(input.column);
+		if (
+			kind === 'integer' ||
+			kind === 'text' ||
+			kind === 'date' ||
+			kind === 'float' ||
+			kind === 'timestamp' ||
+			kind === 'timestamptz' ||
+			kind === 'time'
+		)
+			return {
+				node,
+				result: { ...input.column, nullable: true },
+				js: input.js,
+			};
+		return invalidWindow(
+			'Use an integer, finite double, binary text, date, time or timestamp column for MIN or MAX.',
+		);
+	}
+	if (
+		(name === 'sum' || name === 'avg') &&
+		(!input || classifySqliteColumn(input.column).kind !== 'integer')
+	)
+		return invalidWindow(
+			'Use an integer column for SUM or AVG. Compute a decimal or floating result outside the SQLite query.',
+		);
+	const lowered = sqliteAggregate({ FuncCall: call }, lookup);
+	if (!lowered || !('FuncCall' in lowered.node))
+		return invalidWindow('Select an admitted window function.');
+	return {
+		result: lowered.result,
+		node: { FuncCall: { ...lowered.node.FuncCall, over } },
+	};
+}

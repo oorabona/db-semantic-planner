@@ -13,6 +13,7 @@ import {
 	count,
 	createHookManager,
 	createOrm,
+	denseRank,
 	distinct,
 	eq,
 	exists,
@@ -24,6 +25,8 @@ import {
 	inSubquery,
 	isDistinctFrom,
 	isNull,
+	lag,
+	lead,
 	like,
 	literal,
 	lt,
@@ -35,12 +38,19 @@ import {
 	or,
 	outerRef,
 	param,
+	rank,
 	ref,
 	relationColumn,
+	rowNumber,
 	schema,
 	star,
 	subquery,
 	sum,
+	wAvg,
+	wCount,
+	wMax,
+	wMin,
+	wSum,
 } from '@dbsp/core';
 import type { Adapter } from '@dbsp/types';
 import { afterAll, expect, it, onTestFinished, vi } from 'vitest';
@@ -101,6 +111,239 @@ it('uses each engine’s native SQL parameters and raw result types', async () =
 			json: '{"ok":true}',
 		},
 	]);
+});
+
+it('matches window rankings, exact aggregation, extrema and neighbour values', async () => {
+	const definition = schema({
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			team: 'text',
+			units: { type: 'integer', nullable: true },
+			wide: { type: 'bigint', nullable: true },
+			hired: { type: 'date', nullable: true },
+			startedAt: { type: 'date', dbType: 'timestamp' },
+			endedAt: { type: 'date', dbType: 'timestamp', nullable: true },
+			name: { type: 'text', nullable: true },
+			amount: { type: 'decimal', nullable: true },
+		},
+	});
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	await client.query(`CREATE TEMP TABLE employees (id INTEGER PRIMARY KEY, team TEXT COLLATE "C", units INTEGER, wide BIGINT,
+		hired DATE, "startedAt" TIMESTAMP, "endedAt" TIMESTAMP, name TEXT COLLATE "C", amount NUMERIC);
+		INSERT INTO employees VALUES
+		(1, 'east', 2, 9223372036854775807, '2000-01-02', '2024-01-01 09:00:00', '2024-01-01 11:00:00.123456', 'Ada', 9.00),
+		(2, 'east', 2, 2, '1999-12-31', '2024-01-01 12:00:00', '2024-01-01 13:15:00', 'Bea', 10.00),
+		(3, 'east', NULL, NULL, NULL, '2024-01-01 14:00:00', NULL, NULL, NULL),
+		(4, 'east', -3, -3, '2020-01-01', '2024-01-01 15:00:00', '2024-01-01 16:00:00', 'Bo', 100000000000000.01),
+		(5, 'west', NULL, NULL, NULL, '2024-01-01 12:00:00', NULL, NULL, NULL);`);
+	database.exec(`CREATE TABLE employees (id INTEGER PRIMARY KEY, team TEXT COLLATE BINARY, units INTEGER, wide INTEGER,
+		hired TEXT, "startedAt" TEXT, "endedAt" TEXT, name TEXT COLLATE BINARY, amount TEXT);
+		INSERT INTO employees VALUES
+		(1, 'east', 2, 9223372036854775807, '2000-01-02', '2024-01-01T09:00:00.000000', '2024-01-01T11:00:00.123456', 'Ada', '9.00'),
+		(2, 'east', 2, 2, '1999-12-31', '2024-01-01T12:00:00.000000', '2024-01-01T13:15:00.000000', 'Bea', '10.00'),
+		(3, 'east', NULL, NULL, NULL, '2024-01-01T14:00:00.000000', NULL, NULL, NULL),
+		(4, 'east', -3, -3, '2020-01-01', '2024-01-01T15:00:00.000000', '2024-01-01T16:00:00.000000', 'Bo', '100000000000000.01'),
+		(5, 'west', NULL, NULL, NULL, '2024-01-01T12:00:00.000000', NULL, NULL, NULL);`);
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const rankingRows = [
+		{
+			id: 1,
+			rn: 2n,
+			r: 2n,
+			d: 2,
+			rows: 4n,
+			populated: 3n,
+			running: 1n,
+			mean: '0.33333333333333333333',
+			wide: '9223372036854775807',
+		},
+		{
+			id: 2,
+			rn: 3n,
+			r: 2n,
+			d: 2,
+			rows: 4n,
+			populated: 3n,
+			running: 1n,
+			mean: '0.33333333333333333333',
+			wide: '9223372036854775809',
+		},
+		{
+			id: 3,
+			rn: 4n,
+			r: 1n,
+			d: 1,
+			rows: 4n,
+			populated: 3n,
+			running: 1n,
+			mean: '0.33333333333333333333',
+			wide: '9223372036854775809',
+		},
+		{
+			id: 4,
+			rn: 1n,
+			r: 4n,
+			d: 3,
+			rows: 4n,
+			populated: 1n,
+			running: -3n,
+			mean: '-3.0000000000000000',
+			wide: '9223372036854775806',
+		},
+		{
+			id: 5,
+			rn: 1n,
+			r: 1n,
+			d: 1,
+			rows: 1n,
+			populated: 0n,
+			running: null,
+			mean: null,
+			wide: null,
+		},
+	];
+	const extremaRows = [
+		{
+			id: 1,
+			low: new Date('1999-12-31T00:00:00'),
+			high: 'Bo',
+			previous: null,
+			next: '10.00',
+			previousWide: null,
+		},
+		{
+			id: 2,
+			low: new Date('1999-12-31T00:00:00'),
+			high: 'Bo',
+			previous: new Date('2024-01-01T11:00:00.123'),
+			next: null,
+			previousWide: 9223372036854775807n,
+		},
+		{
+			id: 3,
+			low: new Date('1999-12-31T00:00:00'),
+			high: 'Bo',
+			previous: new Date('2024-01-01T13:15:00.000'),
+			next: '100000000000000.01',
+			previousWide: 2n,
+		},
+		{
+			id: 4,
+			low: new Date('1999-12-31T00:00:00'),
+			high: 'Bo',
+			previous: null,
+			next: null,
+			previousWide: null,
+		},
+		{
+			id: 5,
+			low: null,
+			high: null,
+			previous: null,
+			next: null,
+			previousWide: null,
+		},
+	];
+	for (const [orm, rankingSql, extremaSql, cteSql, cteParams] of [
+		[
+			pg,
+			'SELECT employees.id, row_number() OVER (PARTITION BY employees.team ORDER BY employees.units ASC, employees.id ASC) AS rn, rank() OVER (PARTITION BY employees.team ORDER BY employees.units DESC) AS r, dense_rank() OVER (PARTITION BY employees.team ORDER BY employees.units DESC) AS d, count(*) OVER (PARTITION BY employees.team) AS rows, count(employees.units) OVER (PARTITION BY employees.team ORDER BY employees.units ASC) AS populated, sum(employees.units) OVER (PARTITION BY employees.team ORDER BY employees.units ASC) AS running, avg(employees.units) OVER (PARTITION BY employees.team ORDER BY employees.units ASC) AS mean, sum(employees.wide) OVER (PARTITION BY employees.team ORDER BY employees.id ASC) AS wide FROM pg_temp.employees ORDER BY employees.id ASC',
+			'SELECT employees.id, min(employees.hired) OVER (PARTITION BY employees.team) AS low, max(employees.name) OVER (PARTITION BY employees.team) AS high, lag(employees."endedAt") OVER (PARTITION BY employees.team ORDER BY employees."startedAt" ASC) AS previous, lead(employees.amount) OVER (PARTITION BY employees.team ORDER BY employees."startedAt" ASC) AS next, lag(employees.wide) OVER (PARTITION BY employees.team ORDER BY employees."startedAt" ASC) AS "previousWide" FROM pg_temp.employees ORDER BY employees.id ASC',
+			'WITH ranked AS (SELECT employees.id, row_number() OVER (PARTITION BY employees.team ORDER BY employees.id ASC) AS rn FROM pg_temp.employees) SELECT ranked.id, ranked.rn FROM ranked WHERE ranked.rn > $1 ORDER BY ranked.id ASC',
+			[1],
+		],
+		[
+			sqlite,
+			'SELECT "employees"."id", "row_number"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" ASC NULLS LAST, "employees"."id" ASC NULLS LAST) AS "rn", "rank"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" DESC NULLS FIRST) AS "r", "dense_rank"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" DESC NULLS FIRST) AS "d", "count"(*) OVER (PARTITION BY "employees"."team") AS "rows", "count"("employees"."units") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" ASC NULLS LAST) AS "populated", "sum"("employees"."units") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" ASC NULLS LAST) AS "running", "dbsp_integer_avg"("employees"."units") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."units" ASC NULLS LAST) AS "mean", "dbsp_integer_sum"("employees"."wide") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."id" ASC NULLS LAST) AS "wide" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+			'SELECT "employees"."id", "min"("employees"."hired") OVER (PARTITION BY "employees"."team") AS "low", "max"("employees"."name") OVER (PARTITION BY "employees"."team") AS "high", "lag"("employees"."endedAt") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."startedAt" ASC NULLS LAST) AS "previous", "lead"("employees"."amount") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."startedAt" ASC NULLS LAST) AS "next", "lag"("employees"."wide") OVER (PARTITION BY "employees"."team" ORDER BY "employees"."startedAt" ASC NULLS LAST) AS "previousWide" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+			'WITH "ranked" AS (SELECT "employees"."id", "row_number"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."id" ASC NULLS LAST) AS "rn" FROM "main"."employees") SELECT "ranked"."id", "ranked"."rn" FROM "ranked" WHERE "ranked"."rn" > $1 ORDER BY "ranked"."id" ASC NULLS LAST',
+			[1n],
+		],
+	] as const) {
+		const read = orm.select('employees');
+		const { employees } = orm.tables;
+		const rankings = read
+			.columns([
+				'id',
+				rowNumber().partitionBy('team').orderBy('units').orderBy('id').as('rn'),
+				rank().partitionBy('team').orderBy('units', 'desc').as('r'),
+				denseRank()
+					.partitionBy('team')
+					.orderBy('units', 'desc')
+					.as('d', { js: 'number' }),
+				wCount().partitionBy('team').as('rows'),
+				wCount('units').partitionBy('team').orderBy('units').as('populated'),
+				wSum('units').partitionBy('team').orderBy('units').as('running'),
+				wAvg('units').partitionBy('team').orderBy('units').as('mean'),
+				wSum('wide').partitionBy('team').orderBy('id').as('wide'),
+			])
+			.orderBy('id');
+		const extrema = read
+			.columns([
+				'id',
+				wMin(employees.hired).partitionBy(employees.team).as('low'),
+				wMax(employees.name).partitionBy(employees.team).as('high'),
+				lag(employees.endedAt)
+					.partitionBy(employees.team)
+					.orderBy(employees.startedAt)
+					.as('previous'),
+				lead(employees.amount)
+					.partitionBy(employees.team)
+					.orderBy(employees.startedAt)
+					.as('next'),
+				lag(employees.wide)
+					.partitionBy(employees.team)
+					.orderBy(employees.startedAt)
+					.as('previousWide'),
+			])
+			.orderBy('id');
+		const ranked = orm
+			.withCte('ranked')
+			.as(
+				read.columns([
+					'id',
+					rowNumber().partitionBy('team').orderBy('id').as('rn'),
+				]),
+			)
+			.query((from) =>
+				from
+					.select('ranked')
+					.columns(['id', 'rn'])
+					.where(gt('rn', 1))
+					.orderBy('id'),
+			);
+		for (const [query, expectedSql, params, rows] of [
+			[rankings, rankingSql, [], rankingRows],
+			[extrema, extremaSql, [], extremaRows],
+			[
+				ranked,
+				cteSql,
+				cteParams,
+				[
+					{ id: 2, rn: 2n },
+					{ id: 3, rn: 3n },
+					{ id: 4, rn: 4n },
+				],
+			],
+		] as const) {
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([expectedSql, params]);
+			expect(await query.all()).toStrictEqual(rows);
+		}
+	}
 });
 
 it('matches typed scalar functions, date extrema, and computed predicate subqueries', async () => {

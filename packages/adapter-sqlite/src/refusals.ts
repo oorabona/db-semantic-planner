@@ -37,7 +37,7 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 		if (kind === 'window') {
 			throw new InvalidOperationError(
 				'window expression',
-				'Window expressions are not supported by this adapter. Project the input columns and compute the result in your application.',
+				'Select named windows in a SQLite read projection. Filter a window output from a named CTE.',
 			);
 		}
 		const name = read('name');

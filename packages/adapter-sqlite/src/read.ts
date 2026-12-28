@@ -18,7 +18,12 @@ export type SqliteReadOutput =
 			readonly js?: ColumnIR['js'];
 			readonly output: string;
 			readonly sourceTable?: string;
-			readonly computed?: 'json' | 'aggregate' | 'scalar' | 'expression';
+			readonly computed?:
+				| 'json'
+				| 'aggregate'
+				| 'scalar'
+				| 'expression'
+				| 'window';
 	  };
 
 export interface SqliteReadProjection {
@@ -48,7 +53,9 @@ export function withSqliteReadOptions(
 			if (!target.requestedRead) return output;
 			const type = classifySqliteColumn(output.column);
 			if (
-				(output.computed === 'aggregate' || output.computed === 'scalar') &&
+				(output.computed === 'aggregate' ||
+					output.computed === 'scalar' ||
+					output.computed === 'window') &&
 				target.requestedRead.option === 'written'
 			) {
 				if (
@@ -57,7 +64,7 @@ export function withSqliteReadOptions(
 					(type.kind === 'decimal' && target.requestedRead.decimal === 'bigint')
 				)
 					throw new TypeError(
-						`Invalid numeric read option for SQLite aggregate output "${output.output}".`,
+						`Invalid numeric read option for SQLite ${output.computed === 'window' ? 'window' : 'aggregate'} output "${output.output}".`,
 					);
 			}
 			const js =
