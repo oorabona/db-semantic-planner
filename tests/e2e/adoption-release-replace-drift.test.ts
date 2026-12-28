@@ -25,6 +25,7 @@ import { REFUSAL_VOCABULARY } from '@dbsp/types/internal';
 import pg from 'pg';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	formatApplyHuman,
 	runApply,
 	runNoArgumentApply,
 } from '../../packages/cli/src/commands/apply.js';
@@ -632,6 +633,12 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			outcome: 'adoption-refused',
 			detail:
 				'declared adoption for shape_mismatch refuses live shape mismatch',
+			refusal: {
+				address: expect.objectContaining({
+					kind: 'table',
+					name: 'shape_mismatch',
+				}),
+			},
 		});
 		await pool.query(`DROP TABLE ${quote(schema)}.shape_mismatch`);
 		await pool.query(
@@ -650,6 +657,12 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			outcome: 'adoption-refused',
 			detail:
 				'declared adoption for identity_mismatch refuses live identity mismatch',
+			refusal: {
+				address: expect.objectContaining({
+					kind: 'table',
+					name: 'identity_mismatch',
+				}),
+			},
 		});
 		await expect(
 			pool.query(
@@ -864,7 +877,20 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				pool,
 			),
 		);
-		expect(applied.result).toMatchObject({ outcome: 'adoption-refused' });
+		const orders = expect.objectContaining({ kind: 'table', name: 'orders' });
+		expect(applied.result).toMatchObject({
+			outcome: 'adoption-refused',
+			result: {
+				detail: 'declared adoption for orders refuses live shape mismatch',
+				refusal: { address: orders },
+			},
+			refusal: { address: orders },
+		});
+		const printed = formatApplyHuman(applied.result).split('\n');
+		expect(printed[2]).toMatch(/^address: \{.*"name":"orders"/);
+		expect(printed.at(-1)).toBe(
+			'detail: declared adoption for orders refuses live shape mismatch',
+		);
 		expect(applied.reads).toBe(1);
 		await expect(
 			pool.query(
@@ -2180,6 +2206,8 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				'replacement requires a named --replace selector from the reviewed plan',
 			refusal: {
 				withheldAuthority: 'destructive declaration authority',
+				address: expect.objectContaining({ kind: 'table', name: 'replace_me' }),
+				state: 'managed',
 			},
 		});
 		await expect(
@@ -2262,6 +2290,68 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			'observed',
 		]);
 	});
+
+	it.each(['managed', 'unknown'] as const)(
+		'names the first table to replace in a refusal, not the first object of the plan, with the state %s (#1782)',
+		async (state) => {
+			const { pool, database: databaseId, schemas: names } = await fixture();
+			const schema = names[0]!;
+			const file = `${process.cwd()}/.unit13-${unique('replace-second')}.mjs`;
+			schemaFiles.push(file);
+			const declare = (text: string) =>
+				writeFile(
+					file,
+					`import { schema } from '@dbsp/core';\nexport default schema(${text});\n`,
+				);
+			const apply = () =>
+				runNoArgumentApply(
+					{
+						db: process.env.DATABASE_URL!,
+						schemaFile: file,
+						schema,
+						yes: true,
+					},
+					async () => true,
+					(runId, options) => runApply(runId, options, pool),
+				);
+			const tables =
+				"replace_me: { id: 'integer' }, replace_too: { id: 'integer' }";
+			for (const name of ['replace_me', 'replace_too']) {
+				await pool.query(`CREATE TABLE ${quote(schema)}.${name} (id integer)`);
+				// Only one of the two is managed.
+				if ((state === 'managed') === (name === 'replace_me'))
+					await adopt(address(schema, databaseId, name));
+			}
+			await declare(
+				`{ added: { id: 'integer' }, ${tables} }, { replace_me: { replace: true }, replace_too: { replace: true } }`,
+			);
+			const planned = await runGeneratorPlan({
+				db: process.env.DATABASE_URL!,
+				schema,
+				schemaFile: file,
+			});
+			generatorSchemaFiles.set(planned, file);
+			const reviewed = generatorPlan(planned);
+			expect(
+				(reviewed.plan.steps[0] as { address?: LedgerAddress }).address?.name,
+			).toBe('added');
+			const result = await apply();
+			if (!('result' in result)) throw new Error(result.outcome);
+			expect(result.result).toMatchObject({
+				outcome: 'destructive-authority-refused',
+				refusal: {
+					address: { kind: 'table', schema, name: 'replace_me' },
+					refusal: {
+						state,
+						withheldAuthority: 'destructive declaration authority',
+					},
+				},
+			});
+			const printed = formatApplyHuman(result.result).split('\n');
+			expect(printed[2]).toMatch(/^address: \{.*"name":"replace_me"/);
+			expect(printed).toContain(`state: ${state}`);
+		},
+	);
 
 	it('creates a replaced table again with a default that takes its numbers from the declared sequence', async () => {
 		const { pool, database: databaseId, schemas: names } = await fixture();

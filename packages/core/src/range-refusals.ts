@@ -11,7 +11,7 @@ import { escapeDiagnosticText } from './transition/diagnostic-text.js';
 const quoted = (name: string): string => `'${escapeDiagnosticText(name)}'`;
 
 /** `'a', 'b'`, in one order whatever the order of the joins. */
-function quotedNames(names: readonly string[]): string {
+export function quotedNames(names: readonly string[]): string {
 	return [...names].sort().map(quoted).join(', ');
 }
 

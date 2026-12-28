@@ -414,6 +414,7 @@ function compileJoinIntents(
 			...(deps.dialectCapabilities !== undefined && {
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
+			...(deps.compilerDialect && { compilerDialect: deps.compilerDialect }),
 			maxRecursiveDepth: MAX_DEPTH_LIMIT,
 		};
 		const resolved = join;
@@ -1162,8 +1163,11 @@ export function compileSelectEnvelope<T = unknown>(
 		batchBindings.length === 0
 			? deps.scope
 			: withRanges(deps.scope, batchBindings);
+	const prepared = deps.prepareRead?.(plan);
+	const compilerDialect = prepared?.dialect ?? deps.compilerDialect;
 	const compilerOptions: CompilerOptions = {
 		dbCasing: deps.dbCasing ?? 'preserve',
+		...(compilerDialect && { compilerDialect }),
 		...(deps.declaredNames !== undefined && {
 			declaredNames: deps.declaredNames,
 		}),
@@ -1433,8 +1437,8 @@ export function compileSelectEnvelope<T = unknown>(
 	});
 	// A count read returns its own `_count` only: no output of the inner read
 	// describes it, whatever its name.
-	if (simplifiedPlan.countWrap) return baseEnv;
-	return supplementOutputDescriptors(baseEnv, [
+	if (simplifiedPlan.countWrap) return prepared?.complete(baseEnv) ?? baseEnv;
+	const envelope = supplementOutputDescriptors(baseEnv, [
 		...buildJsonAggOutputDescriptors(
 			simplifiedPlan.decisions,
 			resolvedModelForCompiler,
@@ -1452,6 +1456,7 @@ export function compileSelectEnvelope<T = unknown>(
 			deps,
 		),
 	]);
+	return prepared?.complete(envelope) ?? envelope;
 }
 
 export function compileSelect<T = unknown>(

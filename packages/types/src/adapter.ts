@@ -13,6 +13,7 @@ import type {
 	CteQueryIntent,
 	DeleteIntent,
 	ExpressionIntent,
+	IncludeIntent,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -23,6 +24,7 @@ import type {
 	UpsertFromIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
+	WhereIntent,
 } from './intent-ast.js';
 import type {
 	CheckConstraintIR,
@@ -38,13 +40,18 @@ import type {
 	ModelIR,
 	NqlBindingRelationType,
 	PartitionIR,
+	RelationIR,
 	SchemaBinding,
 	SequenceIR,
 	TableIR,
 	UniqueConstraintIR,
 } from './model-ir.js';
 import type { OutputDescriptor } from './output-provenance.js';
-import type { PlanReport, RecursivePlanReport } from './planner.js';
+import type {
+	PlanReport,
+	RecursivePlanReport,
+	ResolvedIncludeStrategy,
+} from './planner.js';
 
 declare const compiledQueryBrand: unique symbol;
 
@@ -72,7 +79,11 @@ export interface AdapterLogger {
  * Used for feature detection and graceful degradation.
  */
 export interface AdapterCapabilities {
+	/** Withhold this adapter's NQL path before planning. */
+	readonly nqlRefusal?: { readonly position: string; readonly issue: number };
+	/** Describes support for returned mutation columns. The mutation compiler decides. */
 	readonly supportsReturning: boolean;
+	/** Describes schema support. The adapter's `withSchema()` method decides. */
 	readonly supportsSchemas: boolean;
 	readonly supportsStreaming: boolean;
 	readonly supportsTransactions: boolean;
@@ -105,7 +116,9 @@ export interface AdapterCapabilities {
 	 */
 	readonly supportsSetOperationTail?: boolean;
 	readonly supportsRecursiveCTE: boolean;
+	/** Describes window support. The SQL compiler decides which expressions it accepts. */
 	readonly supportsWindowFunctions: boolean;
+	/** Describes native array support. The SQL compiler decides which syntax it accepts. */
 	readonly supportsArrayType: boolean;
 }
 
@@ -550,10 +563,55 @@ export interface BaseAdapter {
 	validateIdentifier(value: string, type: string): void;
 }
 
+/** A resolved relation and its authored result shape, before the compiler chooses SQL. */
+export interface IncludeStrategyRequest {
+	readonly relation: RelationIR;
+	/** Selection, filter, order and limits, including those of descendant includes. */
+	readonly include: IncludeIntent;
+	/** The requested output after inheriting a flat parent. */
+	readonly output: 'flat' | 'nested';
+	/** This include or one of its descendants limits rows per parent. */
+	readonly hasPerParentLimit: boolean;
+	/** The active default filter on the target table. */
+	readonly defaultFilter: WhereIntent | undefined;
+	readonly intentPath: string;
+	readonly relationPath: string;
+	readonly parent:
+		| {
+				readonly strategy: ResolvedIncludeStrategy;
+				readonly output: 'flat' | 'nested';
+		  }
+		| undefined;
+	readonly joinDropsData: boolean;
+	/** Binding choice from the explicit join, relation hint or applicable planner default. */
+	readonly requested:
+		| Pick<IncludeStrategyDecision, 'strategy' | 'reason'>
+		| undefined;
+}
+
+/** The chosen SQL strategy, its cause and other candidates in preference order. */
+export interface IncludeStrategyDecision {
+	readonly strategy: ResolvedIncludeStrategy;
+	readonly reason: string;
+	readonly alternatives: readonly ResolvedIncludeStrategy[];
+	/** The author's capability override changed which strategy the compiler chose. */
+	readonly chosenByCapabilityOverride?: true;
+}
+
 /**
  * Compiling adapter - can compile plans to SQL queries.
  */
 export interface CompilingAdapter extends BaseAdapter {
+	/**
+	 * Choose how to realize an ordinary include. The compiler emits the chosen
+	 * strategy. A free choice for nested output must preserve root cardinality.
+	 * An explicit author choice retains its semantics.
+	 */
+	resolveIncludeStrategy?(
+		request: IncludeStrategyRequest,
+		dialectCapabilitiesOverride?: DialectCapabilities,
+	): IncludeStrategyDecision;
+
 	/** Compile a plan to executable SQL. */
 	compile<T = unknown>(
 		plan: PlanReport | CompiledNqlQuery,
@@ -715,6 +773,45 @@ export interface IntrospectionOptions {
 	readonly exclude?: readonly string[];
 	/** Also give `catalogNames` in the result. */
 	readonly catalogNames?: boolean;
+	/** Also give `unsaid` in the result. */
+	readonly unsaid?: boolean;
+}
+
+/**
+ * What a fact is about. The order of the warnings depends on it. `rowSecurity`
+ * says that row-level security is enabled: for a table of the model, one warning
+ * with its policies replaces the text of the fact.
+ */
+export type UnsaidFactKind =
+	| 'rowSecurity'
+	| 'forcedRowSecurity'
+	| 'trigger'
+	| 'rule'
+	| 'exclusion'
+	| 'keyOption'
+	| 'primaryKey'
+	| 'partitioning'
+	| 'inheritance'
+	| 'materializedView'
+	| 'view'
+	| 'foreignTable'
+	| 'sequence'
+	| 'enum'
+	| 'generated'
+	| 'identity'
+	| 'indexOrder'
+	| 'collation'
+	| 'storage'
+	| 'notNull'
+	| 'comment';
+
+/** Something that the database has and that a declared schema does not say. */
+export interface UnsaidFact {
+	/** The whole warning, with the names of the database. */
+	readonly text: string;
+	readonly kind?: UnsaidFactKind;
+	/** The table, or the relation of another kind, that has it. */
+	readonly relation?: string;
 }
 
 /**
@@ -733,6 +830,11 @@ export interface IntrospectionResult extends ModelIR {
 	 * columns, also those that the options leave out. Only when asked for.
 	 */
 	readonly catalogNames?: ReadonlyMap<string, readonly string[]>;
+	/**
+	 * The tables whose primary key the role of the connection cannot read whole, so
+	 * that the model gives them none. Absent when there is no such table.
+	 */
+	readonly unreadPrimaryKeys?: readonly string[];
 	/** Hierarchy patterns detected during introspection (adjacency-list / edge-table) */
 	readonly hierarchies?: readonly HierarchyIR[];
 	/**
@@ -752,6 +854,11 @@ export interface IntrospectionResult extends ModelIR {
 	readonly defaultFacts?: ColumnDefaultFacts;
 	/** The columns whose type is an object of the schema that was read. */
 	readonly schemaTypes?: SchemaBinding;
+	/**
+	 * What the database has and the model does not say. An empty list says that
+	 * there is none. Without a list, the adapter does not read them, or was not asked.
+	 */
+	readonly unsaid?: readonly UnsaidFact[];
 }
 
 /** A CHECK constraint of the database. */

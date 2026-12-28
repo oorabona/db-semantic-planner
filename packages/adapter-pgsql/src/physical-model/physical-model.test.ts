@@ -1,3 +1,4 @@
+import { schema } from '@dbsp/core';
 import {
 	declarationSetFromModel,
 	recordForeignKeyName,
@@ -15,6 +16,7 @@ import {
 	PgPhysicalModelInputError,
 	PgPhysicalNameCollisionError,
 } from './index.js';
+import { pgObservedConstraints } from './observed-constraints.js';
 
 function model(tables: readonly TableIR[]): ModelIR {
 	const tableMap = new Map(tables.map((table) => [table.name, table]));
@@ -1234,5 +1236,251 @@ describe('foreign key attributes of a hand-built model', () => {
 		expect(() => generateDownSQL(replaced)).toThrow(
 			'it uses PERIOD, which dbsp cannot render',
 		);
+	});
+
+	describe('a declared name of a primary key (#1742)', () => {
+		const named = (name: string, area: string = 'area') =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'app',
+				dbCasing: 'snake_case',
+				model: schema(
+					{ staffBadges: { id: 'integer', [area]: 'integer' } },
+					{ staffBadges: { primaryKey: { name } } },
+				).model,
+			});
+
+		it('writes the name as it is and resolves it', () => {
+			for (const [name, quoted] of [
+				['staffKey', '"staffKey"'],
+				['Key of "staff"', '"Key of ""staff"""'],
+				['€'.repeat(21), '"€€€€€€€€€€€€€€€€€€€€€"'],
+			] as const) {
+				const physical = named(name);
+				expect(physical.model.getTable('staff_badges')?.primaryKeyName).toBe(
+					name,
+				);
+				expect(
+					physical.inventory.get({
+						kind: 'constraint',
+						schema: 'app',
+						table: 'staffBadges',
+						name,
+					}),
+				).toBe(name);
+				expect(generateDDL(physical)).toEqual([
+					`CREATE TABLE "app"."staff_badges" (\n  "id" INTEGER NOT NULL,\n  "area" INTEGER NOT NULL,\n  CONSTRAINT ${quoted} PRIMARY KEY ("id")\n);`,
+				]);
+			}
+		});
+
+		it.each([
+			[`${'é'.repeat(40)}`, 'has a name longer than 63 bytes'],
+			['a'.repeat(64), 'has a name longer than 63 bytes'],
+			['a\0b', 'has a name that PostgreSQL cannot store'],
+		])('refuses the name %j', (name, reason) => {
+			expect(() => named(name)).toThrow(
+				`PRIMARY KEY constraint ${JSON.stringify(name)} on table "staffBadges" ${reason}`,
+			);
+		});
+
+		it('refuses two keys with one name, which would be the name of two indexes', () => {
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: 'app',
+					model: schema(
+						{ areas: { id: 'integer' }, badges: { id: 'integer' } },
+						{
+							areas: { primaryKey: { name: 'k' } },
+							badges: { primaryKey: { name: 'k' } },
+						},
+					).model,
+				}),
+			).toThrow(PgPhysicalNameCollisionError);
+		});
+
+		it('refuses a key with the name of a UNIQUE constraint of another table', () => {
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'app',
+				model: schema(
+					{
+						areas: { id: 'integer' },
+						badges: { area: 'integer', code: 'integer' },
+					},
+					{
+						areas: { primaryKey: { name: 'k' } },
+						badges: {
+							uniqueConstraints: [{ name: 'k', columns: ['area', 'code'] }],
+						},
+					},
+				).model,
+			});
+			expect(() => generateDDL(physical)).toThrow(
+				'UNIQUE constraint "k" on table "badges" has the name of another table or index in the generated DDL',
+			);
+		});
+	});
+});
+
+describe('the options of the keys of an introspected model (#2165)', () => {
+	const physical = (source: ModelIR) =>
+		createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'app',
+			dbCasing: 'snake_case',
+			model: source,
+		});
+
+	it('follow the names of the tables and columns to their physical names', () => {
+		const table = (names: readonly [string, string, string]): TableIR => ({
+			name: names[0],
+			columns: [
+				{ name: names[1], type: 'integer', nullable: false, unique: true },
+				{ name: names[2], type: 'integer', nullable: false },
+			],
+			foreignKeys: [],
+			indexes: [],
+		});
+		const observed = Object.assign(
+			model([table(['orderItems', 'partNo', 'listPrice'])]),
+			{
+				[pgObservedConstraints]: {
+					unique: [],
+					keyOptions: [
+						{
+							table: 'orderItems',
+							name: 'part_key',
+							column: 'partNo',
+							options: 'INCLUDE, DEFERRABLE',
+							include: ['listPrice'],
+						},
+					],
+				},
+			},
+		);
+		expect(
+			compareSchemata(
+				physical(model([table(['orderItems', 'partNo', 'listPrice'])])),
+				physical(observed),
+			).changes,
+		).toEqual([
+			{
+				kind: 'key_option_mismatch',
+				table: 'order_items',
+				destructive: false,
+				details:
+					'The database has INCLUDE ("list_price"), DEFERRABLE on the UNIQUE constraint "part_key" of "order_items", which the schema does not declare',
+				meta: {
+					keyOptions: {
+						table: 'order_items',
+						name: 'part_key',
+						column: 'part_no',
+						options: 'INCLUDE, DEFERRABLE',
+						include: ['list_price'],
+					},
+				},
+			},
+		]);
+	});
+
+	const employees: TableIR = {
+		name: 'employees',
+		columns: [
+			{ name: 'id', type: 'integer', nullable: false },
+			{ name: 'code', type: 'integer', nullable: true, unique: true },
+			{ name: 'badge', type: 'integer', nullable: true, unique: true },
+		],
+		primaryKey: 'id',
+		foreignKeys: [],
+		indexes: [],
+		uniqueConstraints: [{ name: 'pair', columns: ['code', 'badge'] }],
+	};
+	const key = (
+		name: string,
+		column: string | undefined,
+		options = 'DEFERRABLE',
+		include: readonly string[] = [],
+	) => ({
+		table: 'employees',
+		name,
+		...(column !== undefined && { column }),
+		options,
+		include,
+	});
+	const withKeys = (
+		keyOptions: readonly ReturnType<typeof key>[],
+		table = employees,
+	) =>
+		Object.assign(model([table]), {
+			[pgObservedConstraints]: { unique: [], keyOptions },
+		});
+	const compared = (desired: ModelIR, live: ModelIR) =>
+		compareSchemata(physical(desired), physical(live)).changes.map(
+			({ details }) => details,
+		);
+	const live = (text: string) =>
+		`The database has ${text}, which the schema does not declare`;
+	const wanted = (text: string) =>
+		`The schema has ${text}, which the database does not have`;
+
+	it.each([
+		['the same keys', [key('a', 'code')], [key('a', 'code')], []],
+		['a renamed key', [key('a', 'code')], [key('b', 'code')], []],
+		[
+			'a second key with the options of the first',
+			[key('b', 'code')],
+			[key('a', 'code'), key('b', 'code')],
+			[live('DEFERRABLE on the UNIQUE constraint "a" of "employees"')],
+		],
+		[
+			'the same options on another column',
+			[key('a', 'code')],
+			[key('a', 'badge')],
+			[
+				live('DEFERRABLE on the UNIQUE constraint "a" of "employees"'),
+				wanted('DEFERRABLE on the UNIQUE constraint "a" of "employees"'),
+			],
+		],
+		[
+			'another order of the columns of INCLUDE',
+			[key('p', undefined, 'INCLUDE', ['code', 'badge'])],
+			[key('p', undefined, 'INCLUDE', ['badge', 'code'])],
+			[
+				live('INCLUDE ("badge", "code") on the primary key "p" of "employees"'),
+				wanted(
+					'INCLUDE ("code", "badge") on the primary key "p" of "employees"',
+				),
+			],
+		],
+		[
+			'a primary key with options in the schema only',
+			[key('p', undefined)],
+			[],
+			[wanted('DEFERRABLE on the primary key "p" of "employees"')],
+		],
+	] as const)('compares %s', (_, desired, database, expected) => {
+		expect(compared(withKeys(desired), withKeys(database))).toEqual(expected);
+	});
+
+	it('says nothing about a primary key that neither model shows', () => {
+		const { primaryKey: _, ...hidden } = employees;
+		expect(
+			compared(model([hidden]), withKeys([key('p', undefined)], hidden)),
+		).toEqual([]);
+	});
+
+	it('reports the options when the model does not show a column of INCLUDE', () => {
+		expect(
+			compared(
+				model([employees]),
+				withKeys([key('a', 'code', 'INCLUDE, DEFERRABLE', ['hidden'])]),
+			),
+		).toEqual([
+			live(
+				'INCLUDE ("hidden"), DEFERRABLE on the UNIQUE constraint "a" of "employees"',
+			),
+		]);
 	});
 });

@@ -615,7 +615,7 @@ function coerceUncarriedValue(
 
 /**
  * Check one element of an `inArray`, `any` or `$in` list (ADR 0011, value
- * position). The list is bound as one array, so it cannot carry an expression
+ * position). Its elements are bound as data, so it cannot carry an expression
  * yet (#1064). `param(v)` elements are kept; plain values, `null` and
  * `undefined` are kept.
  *

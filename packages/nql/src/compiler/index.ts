@@ -57,7 +57,12 @@ import type {
 	QueryIntent,
 	SetOperationIntent,
 } from '@dbsp/types';
-import { NQL_INTERNAL_COMPILER_OPTIONS } from '@dbsp/types/internal';
+import {
+	issueValue,
+	NQL_INTERNAL_COMPILER_OPTIONS,
+	NQL_PROGRAM_STATEMENTS,
+	type NqlProgramStatements,
+} from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlMutationPipeline,
@@ -523,6 +528,7 @@ export class NqlCompiler {
 			validator,
 			namedQueries: new Map(),
 			bindingOutputColumns: new Map(),
+			keptBinding: () => false,
 			bindingRelationFilters: new Map(),
 			params: {},
 			maxAnyItems: maxAnyItemsRaw ?? MAX_ANY_ITEMS,
@@ -554,6 +560,7 @@ export class NqlCompiler {
 			this.ctx.params = {};
 			this.ctx.namedQueries = new Map();
 			this.ctx.bindingOutputColumns.clear();
+			this.ctx.keptBinding = () => false;
 			this.ctx.bindingRelationFilters.clear();
 			this.ctx.lastMutationReturningItems = undefined;
 			this.ctx.validator?.clearVirtualBindingTables();
@@ -598,6 +605,8 @@ export class NqlCompiler {
 			ReadBindingSnapshotShape
 		>();
 		const snapshotReadBindings = new Set<string>();
+		this.ctx.keptBinding = (name) =>
+			mutationBindings.has(name) || snapshotReadBindings.has(name);
 		const definedBindingNames = new Set<string>();
 		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
@@ -609,6 +618,7 @@ export class NqlCompiler {
 		);
 		let lastMutationStatement = -1;
 		let lastResult: CompileResult = {};
+		let finalBindingDependencies: readonly string[] = [];
 
 		for (let i = 0; i < program.statements.length; i++) {
 			const stmt = program.statements[i]!;
@@ -787,6 +797,7 @@ export class NqlCompiler {
 			if (sequenceStep !== undefined) {
 				nqlProgramSequence.push(sequenceStep);
 			}
+			finalBindingDependencies = statementBindingDependencies;
 		}
 
 		const hasMutationBindings = mutationBindings.size > 0;
@@ -801,7 +812,7 @@ export class NqlCompiler {
 		const hasNqlProgramSequence =
 			taggedNqlProgramSequence.length === program.statements.length;
 		if (bindings.size > 0) {
-			return {
+			const compiled: CompileResult = {
 				...lastResult,
 				bindings,
 				...(hasBindingOutputSchemas && { bindingOutputSchemas }),
@@ -810,6 +821,16 @@ export class NqlCompiler {
 					nqlProgramSequence: taggedNqlProgramSequence,
 				}),
 			};
+			// The public sequence cannot hold a `with` or a set operation.
+			return hasMutationBindings &&
+				taggedNqlProgramSequence.length === program.statements.length - 1 &&
+				(lastResult.cteQuery !== undefined ||
+					lastResult.setOperation !== undefined)
+				? issueValue(compiled, NQL_PROGRAM_STATEMENTS, {
+						before: taggedNqlProgramSequence,
+						bindingDependencies: finalBindingDependencies,
+					} satisfies NqlProgramStatements)
+				: compiled;
 		}
 		return lastResult;
 	}

@@ -33,9 +33,11 @@ import type {
 	EnumIR,
 	ForeignKeyIR,
 	ModelIR,
+	PolicyIR,
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
+import pg from 'pg';
 import {
 	afterAll,
 	afterEach,
@@ -44,6 +46,7 @@ import {
 	describe,
 	expect,
 	it,
+	onTestFinished,
 } from 'vitest';
 import { guardedDrop } from '../../packages/adapter-pgsql/src/__tests__/helpers/guarded-drop.js';
 import { CliFixtures, executeCli } from './testkit/cli.js';
@@ -97,6 +100,7 @@ describe('#484 generated DROP guards', () => {
 		enums?: Map<string, EnumIR>,
 		extensions?: ModelIR['extensions'],
 		sequences?: Map<string, SequenceIR>,
+		pool?: pg.Pool,
 	) {
 		const physical = createPgPhysicalModel({
 			mode: 'logical',
@@ -110,7 +114,7 @@ describe('#484 generated DROP guards', () => {
 			),
 		});
 		return comparePgDatabaseSchema(
-			createPgAdapter(await getTestPool()),
+			createPgAdapter(pool ?? (await getTestPool())),
 			physical,
 		);
 	}
@@ -263,6 +267,138 @@ describe('#484 generated DROP guards', () => {
 				`ALTER TABLE ${namespace}."employees" ALTER COLUMN "id" DROP DEFAULT;`,
 			]);
 		});
+
+		it('plans no change for another writing of the same policies (#2150)', async () => {
+			const { databaseUrl, directory, pool, schema } =
+				await cliFixtures.prepared('');
+			await pool.query(`
+				CREATE TABLE ${schema}.employees (id integer PRIMARY KEY);
+				ALTER TABLE ${schema}.employees ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY a ON ${schema}.employees FOR SELECT USING (id > 1);
+				CREATE POLICY p ON ${schema}.employees TO ${reader}, ${writer} USING (id > 0) WITH CHECK (id > 5);
+				CREATE POLICY c ON ${schema}.employees`);
+			const plan = async (
+				policies: readonly PolicyIR[] | undefined,
+				rlsEnabled: 'true' | 'false' | 'undefined' = 'true',
+			) => {
+				const file = join(directory, 'policies.ts');
+				await writeFile(
+					file,
+					`import { schema } from '@dbsp/core';
+const db = schema({ employees: { id: { type: 'integer', dbType: 'int4', primaryKey: true } } });
+const { tables } = db.model;
+tables.set('employees', { ...tables.get('employees'), rlsEnabled: ${rlsEnabled}, policies: ${JSON.stringify(policies)} });
+export default db;
+`,
+				);
+				const { stdout } = executeCli(directory, [
+					'plan',
+					file,
+					'--db',
+					databaseUrl,
+					'--schema',
+					schema,
+					'--dry-run',
+					'--format',
+					'json',
+				]);
+				return JSON.parse(stdout).compareKind;
+			};
+			const a: PolicyIR = { name: 'a', command: 'SELECT', using: '(id > 1)' };
+			const p: PolicyIR = {
+				name: 'p',
+				roles: [reader, writer],
+				using: '(id > 0)',
+				withCheck: '(id > 5)',
+			};
+			const c: PolicyIR = { name: 'c' };
+			const { withCheck: _check, ...unchecked } = p;
+			const { using: _using, ...unfiltered } = a;
+			const outcomes: Record<string, unknown> = {};
+			for (const [label, policies] of Object.entries({
+				'as in the database': [a, { ...p, command: 'ALL' as const }],
+				'roles in the other order': [a, { ...p, roles: [writer, reader] }],
+				'a role twice': [a, { ...p, roles: [reader, writer, reader] }],
+				'policies in the other order': [p, c, a],
+				'permissive written': [{ ...a, permissive: true }, p],
+				'public written': [{ ...a, roles: ['public'] }, p],
+				'no role written': [{ ...a, roles: [] }, p],
+				'public beside a role': [{ ...a, roles: [reader, 'public'] }, p],
+				'a role removed': [a, { ...p, roles: [reader] }],
+				'a role added': [{ ...a, roles: [reader] }, p],
+				'roles not declared': [a, { name: 'p', using: '(id > 0)' }],
+				'opened to all': [a, { ...p, roles: ['public'] }],
+				restrictive: [{ ...a, permissive: false }, p],
+				'another predicate': [{ ...a, using: '(id > 2)' }, p],
+				'another role': [a, { ...p, roles: [reader, 'public_reader'] }],
+				'one role more': [
+					a,
+					{ ...p, roles: [reader, writer, 'public_reader'] },
+				],
+				'another command': [{ ...a, command: 'DELETE' as const }, p],
+				'a check more': [{ ...a, withCheck: '(id > 5)' }, p],
+				'another check': [a, { ...p, withCheck: '(id > 6)' }],
+				'a check less': [a, unchecked],
+				'a predicate more': [a, p, { ...c, using: '(id > 2)' }],
+				'a predicate less': [unfiltered, p],
+				'another name': [{ ...a, name: 'b' }, p],
+				'a policy more': [a, p, { ...a, name: 'b' }],
+				'a policy less': [a, c],
+			}))
+				outcomes[label] = await plan(
+					policies.some(({ name }) => name === 'c')
+						? policies
+						: [...policies, c],
+				);
+			expect(outcomes).toEqual({
+				'as in the database': 'no-drift',
+				'roles in the other order': 'no-drift',
+				'a role twice': 'no-drift',
+				'policies in the other order': 'no-drift',
+				'permissive written': 'no-drift',
+				'public written': 'no-drift',
+				'no role written': 'no-drift',
+				'public beside a role': 'no-drift',
+				'a role removed': 'unsupported',
+				'a role added': 'unsupported',
+				'roles not declared': 'unsupported',
+				'opened to all': 'unsupported',
+				restrictive: 'unsupported',
+				'another predicate': 'unsupported',
+				'another role': 'unsupported',
+				'one role more': 'unsupported',
+				'another command': 'unsupported',
+				'a check more': 'unsupported',
+				'another check': 'unsupported',
+				'a check less': 'unsupported',
+				'a predicate more': 'unsupported',
+				'a predicate less': 'unsupported',
+				'another name': 'unsupported',
+				'a policy more': 'unsupported',
+				'a policy less': 'unsupported',
+			});
+			// What the schema leaves out is not compared (#2150).
+			expect(await plan(undefined, 'undefined')).toBe('no-drift');
+			expect(await plan(undefined, 'true')).toBe('no-drift');
+			expect(await plan(undefined, 'false')).toBe('unsupported');
+			const live = [a, p, c];
+			expect(await plan(live, 'undefined')).toBe('no-drift');
+			expect(await plan(live, 'false')).toBe('unsupported');
+			expect(await plan([a, c], 'undefined')).toBe('unsupported');
+			expect(await plan([], 'undefined')).toBe('unsupported');
+			await pool.query(
+				`ALTER TABLE ${schema}.employees DISABLE ROW LEVEL SECURITY`,
+			);
+			expect(await plan(live, 'false')).toBe('no-drift');
+			expect(await plan([a, c], 'false')).toBe('unsupported');
+			await pool.query(`
+				DROP POLICY a ON ${schema}.employees;
+				DROP POLICY p ON ${schema}.employees;
+				DROP POLICY c ON ${schema}.employees`);
+			expect(await plan([], 'false')).toBe('no-drift');
+			expect(await plan([], 'true')).toBe('unsupported');
+			expect(await plan([a], 'false')).toBe('unsupported');
+		}, 120_000);
 
 		it('leaves the policy as it is in verify, apply and migratePg', async () => {
 			const { databaseUrl, directory, pool, schema, schemaFile } =
@@ -449,6 +585,78 @@ export default db;
 				expect(await livePolicy()).toEqual([{ ...live, ...expected }]);
 				await executeDdl(generatePhysicalDownSQL(diff));
 				expect(await livePolicy()).toEqual([live]);
+			},
+		);
+
+		it.each(['on', 'off'])(
+			'compares a backslash of a literal by its value, and creates its policy and CHECK again in DOWN, with standard_conforming_strings %s (#2092)',
+			async (setting) => {
+				const pool = new pg.Pool({
+					connectionString: process.env.DATABASE_URL,
+					max: 1,
+					options: `-c standard_conforming_strings=${setting}`,
+				});
+				onTestFinished(() => pool.end());
+				expect(
+					(await pool.query('SHOW standard_conforming_strings')).rows,
+				).toEqual([{ standard_conforming_strings: setting }]);
+				const run = async (statements: readonly string[]) => {
+					for (const statement of statements) await pool.query(statement);
+				};
+				const read = (tables: readonly TableIR[]) =>
+					compare(tables, undefined, undefined, undefined, pool);
+				const policy = {
+					name: 'p',
+					using: String.raw`(note <> E'C:\\temp; --'::text)`,
+					withCheck: String.raw`(note <> E'\\'::text)`,
+				};
+				const columns: TableIR['columns'] = [
+					id,
+					{ name: 'note', type: 'text', nullable: true },
+				];
+				const declared = {
+					...declare(policy, columns),
+					checkConstraints: [
+						{ name: 'digits', expression: String.raw`note ~ E'^\\d+$'` },
+					],
+				};
+				const checks = async () =>
+					(
+						await (
+							await getTestPool()
+						).query(
+							"SELECT pg_get_constraintdef(oid) AS sql FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'c'",
+							[`${namespace}.employees`],
+						)
+					).rows;
+				const digits = [{ sql: String.raw`CHECK ((note ~ '^\d+$'::text))` }];
+				await run(generatePhysicalMigrationSQL(await read([declared])));
+				const before = await livePolicy();
+				expect(before).toMatchObject([
+					{
+						qual: String.raw`(note <> 'C:\temp; --'::text)`,
+						with_check: String.raw`(note <> '\'::text)`,
+					},
+				]);
+				expect((await read([declared])).changes).toEqual([]);
+				for (const other of [
+					{ ...policy, using: String.raw`(note <> E'C:\\tmp'::text)` },
+					{ ...policy, withCheck: String.raw`(note <> E'\\\\'::text)` },
+				])
+					expect(
+						(await read([{ ...declared, policies: [other] }])).changes.map(
+							({ kind }) => kind,
+						),
+					).toEqual(['drop_policy', 'create_policy']);
+				expect(await checks()).toEqual(digits);
+				const removed = await read([
+					{ ...declared, policies: [], checkConstraints: [] },
+				]);
+				await run(generatePhysicalMigrationSQL(removed));
+				expect([await livePolicy(), await checks()]).toEqual([[], []]);
+				await run(generatePhysicalDownSQL(removed));
+				expect(await livePolicy()).toEqual(before);
+				expect(await checks()).toEqual(digits);
 			},
 		);
 

@@ -42,6 +42,7 @@ export default {
         'cli',
         'mcp-server',
         // Private packages
+        'adapter-sqlite',
         'gui',
         'docs',
         // Meta scopes

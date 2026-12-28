@@ -804,6 +804,9 @@ console.log(safeParams);
 // → ['[REDACTED]', '[REDACTED]', 42]  — email matched DEFAULT_REDACTION_PATTERNS, api key matched the inline regex, number passed through
 ```
 
+The rows of an NQL binding are one JSON parameter. `redactParams()` replaces it as a whole when one of its cells matches a
+pattern, so one address in 1,000 rows hides them all.
+
 ---
 
 ## Health Checks

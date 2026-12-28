@@ -6,10 +6,36 @@
  * facades.
  */
 
+export type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+export {
+	compileDelete,
+	compileInsert,
+	compileUpdate,
+	compileUpsert,
+	declaresPostgresArray,
+	validateMutationRowCount,
+} from './adapter-compiler-mutations.js';
+export { compileCteQueryEnvelope } from './adapter-compiler-recursive.js';
+export { compileSelect } from './adapter-compiler-select.js';
+export { defaultFkDerivation } from './assert-field.js';
+export {
+	binaryExpr,
+	booleanConstNode,
+	eqExpr,
+	funcCall,
+	notExpr,
+	selectStmt,
+	sqlColumnRef,
+	sqlColumnRefStar,
+	sqlResTarget,
+	typeCast,
+} from './ast-helpers.js';
+export type { CompilerDialect } from './compiler-dialect.js';
 export {
 	type GenerateDDLOptions,
 	generateDDL,
 } from './ddl/ddl-generator.js';
+export { shouldEmitAutoFkIndex } from './ddl/fk-index-coverage.js';
 export { foreignKeyDifference } from './ddl/foreign-key-definition.js';
 export { provePgIndexDefinition } from './ddl/index-definition-proof.js';
 export {
@@ -17,6 +43,7 @@ export {
 	type ComparePgDeclaredAdoptionSchemaInput,
 	comparePgDatabaseSchema,
 	comparePgDeclaredAdoptionSchema,
+	lookupIndexHistory,
 	modelForDeclaredAdoption,
 	modelForRecordedAdoption,
 	type PgAdoptionComparisonExecutor,
@@ -42,21 +69,36 @@ export {
 	managedSchemaDiff,
 	needsDataMigration,
 } from './ddl/schema-diff.js';
+export {
+	createDeclaredNameResolver,
+	type DeclaredNameResolver,
+	getCachedPgPhysicalModel,
+} from './declared-name-resolver.js';
 export { includedValueShapes, showIncludedValues } from './included-values.js';
+export { unwrapIssuedParamIntent } from './param-intent.js';
+export { poolClientTransactionOpen } from './pgsql-adapter.js';
+export { deparseSqlite } from './pgsql-deparser.js';
 export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {
 	connectPgCheckout,
+	keepPgCheckoutExclusive,
+	lostPgCheckout,
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
+export { finalizeEnvelope } from './projection-envelope.js';
+export { resultProjectionFor } from './result-projection.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
+export { queryLocal } from './sql-identifier.js';
+export { setOperationStatement, shiftParameters } from './statement-ast.js';
 export type {
 	PgApplicationStepTx,
 	PgMigrateApplicationStep,
 	PgMigrateAssertStep,
 	PgMigrateOnceStep,
 } from './transition/application-step.js';
+export { readSqlKeyword } from './transition/application-step.js';
 export {
 	type MigratePgInternalBaseOptions,
 	type MigratePgInternalCheckOptions,
@@ -72,6 +114,8 @@ export {
 } from './transition/converge.js';
 export { readStaleIndexCandidates } from './transition/converge-index-plan.js';
 export {
+	type CreationUnverifiedEntry,
+	type CreationUnverifiedReason,
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,
 } from './transition/generator-execution.js';

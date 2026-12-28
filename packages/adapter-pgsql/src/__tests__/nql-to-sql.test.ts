@@ -3299,6 +3299,77 @@ describe('NQL → SQL bind + CTE E2E', () => {
 		expect(sql).not.toMatch(/__n\."parentcatid" = __rc_1\.id/i);
 	});
 
+	it('follows after a bind the hierarchy that a role names, to the depth written', () => {
+		const employees = schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: {
+						parent: 'manager',
+						children: 'reports',
+						descendants: 'all_reports',
+					},
+				}),
+				mentor_id: ref('employees', {
+					nullable: true,
+					roles: {
+						parent: 'mentor',
+						children: 'mentees',
+						ancestors: 'mentor_chain',
+						descendants: 'all_mentees',
+					},
+				}),
+			},
+		});
+		const { sql } = boundBundleToSQL(
+			'employees | select id, mentor_id | bind e\ne | select all_mentees[2].id',
+			employees.model,
+		);
+		expect(sql).toEqual(
+			'with e as (select employees.id, employees.mentor_id from employees) select (with recursive __rc_0 as (select __n.*, 1 as __depth, array[__n.id] as __visited from employees as __n where __n.mentor_id = e.id union all select __n.*, __rc_0.__depth + 1 as __depth, __rc_0.__visited || __n.id as __visited from __rc_0 join employees as __n on __n.mentor_id = __rc_0.id where __rc_0.__depth < 2 and __n.id <> all (__rc_0.__visited)) select coalesce(json_agg(__rc_0.id order by __rc_0.__depth), \'[]\'::json) from __rc_0) as "all_mentees.id" from e',
+		);
+	});
+
+	it('reads the name of a role after a bind, whatever another table calls it', () => {
+		const model = schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				descendant: 'text',
+				manager_id: ref('employees', {
+					nullable: true,
+					roles: {
+						parent: 'manager',
+						children: 'reports',
+						ancestors: 'chain',
+						descendants: 'allReports',
+					},
+				}),
+			},
+			teams: {
+				id: { type: 'integer', primaryKey: true },
+				parent_id: ref('teams', {
+					nullable: true,
+					roles: { parent: 'chain', children: 'allReports' },
+				}),
+			},
+		}).model;
+		const read = (column: string) =>
+			boundBundleToSQL(
+				`employees | select id, manager_id | bind e\ne | select ${column}`,
+				model,
+			).sql;
+		expect(read('chain[100].descendant')).toEqual(
+			'with e as (select employees.id, employees.manager_id from employees) select (with recursive __rc_0 as (select __n.*, 1 as __depth, array[__n.id] as __visited from employees as __n where __n.id = e.manager_id union all select __n.*, __rc_0.__depth + 1 as __depth, __rc_0.__visited || __n.id as __visited from __rc_0 join employees as __n on __n.id = __rc_0.manager_id where __rc_0.__depth < 100 and __n.id <> all (__rc_0.__visited)) select coalesce(json_agg(__rc_0.descendant order by __rc_0.__depth), \'[]\'::json) from __rc_0) as "chain.descendant" from e',
+		);
+		expect(read('allReports[1].id')).toContain('__rc_0.__depth < 1 and');
+		for (const depth of [0, 101]) {
+			expect(() => read(`chain[${depth}].id`)).toThrow(
+				`Invalid depth hint [${depth}]: must be an integer between 1 and 100.`,
+			);
+		}
+	});
+
 	it('schema-scoped WHERE IN bound CTE keeps CTE FROM unqualified', () => {
 		const { sql } = boundBundleToSQL(
 			'posts | where published = false | select id | bind to_delete\ndelete from comments where postId in (to_delete)',
@@ -5110,26 +5181,61 @@ describe('exact number of an NQL function argument (#1628)', () => {
 	);
 
 	it.each([
-		['select sum(9007199254740993) as n', '9007199254740993'],
-		['group by id + 9007199254740993 | select id', '(id + 9007199254740993)'],
-		['order by id + 9007199254740993 | select id', '(id + 9007199254740993)'],
 		[
-			'select lag(9007199254740993) over (order by id) as n',
-			'9007199254740993',
+			'select sum(9007199254740993) as n',
+			'SELECT sum(9007199254740993) AS n FROM items',
 		],
-		[
-			'select lead(9007199254740993) over (order by id) as n',
-			'9007199254740993',
-		],
-	])('reads a column, not a number, in %s', (text, column) => {
+	])('writes the number in the expression of %s (#2009)', (text, sql) => {
+		const orm = createOrm({
+			schema: items,
+			adapter: createPgCompileOnlyAdapter({ model: items.model }),
+		});
+		expect(
+			orm.nql([`items | ${text}`] as unknown as TemplateStringsArray).dump()
+				.sql,
+		).toBe(sql);
+	});
+
+	it('refuses an expression in group by by naming it (#2009)', () => {
 		const orm = createOrm({
 			schema: items,
 			adapter: createPgCompileOnlyAdapter({ model: items.model }),
 		});
 		expect(() =>
-			orm.nql([`items | ${text}`] as unknown as TemplateStringsArray).dump(),
-		).toThrow(`Table 'items' has no column '${column}'.`);
+			orm
+				.nql([
+					'items | group by id + 9007199254740993 | select id',
+				] as unknown as TemplateStringsArray)
+				.dump(),
+		).toThrow(
+			expect.objectContaining({
+				message:
+					"NQL compilation failed: group by takes a column, and 'id + 9007199254740993' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+			}),
+		);
 	});
+
+	it.each([
+		[
+			'select lag(9007199254740993) over (order by id) as n',
+			"NQL compilation failed: The argument of lag() over (...) takes a column, and '9007199254740993' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'select lead(9007199254740993) over (order by id) as n',
+			"NQL compilation failed: The argument of lead() over (...) takes a column, and '9007199254740993' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+	])(
+		'refuses a number as the argument of a window in %s (#2009)',
+		(text, message) => {
+			const orm = createOrm({
+				schema: items,
+				adapter: createPgCompileOnlyAdapter({ model: items.model }),
+			});
+			expect(() =>
+				orm.nql([`items | ${text}`] as unknown as TemplateStringsArray).dump(),
+			).toThrow(expect.objectContaining({ message }));
+		},
+	);
 });
 
 describe('whole-table authorization of NQL mutations (#1686)', () => {

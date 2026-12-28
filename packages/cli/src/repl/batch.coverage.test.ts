@@ -1588,6 +1588,15 @@ describe('readStatements', () => {
 		).toEqual([{ text: 'from users \nwhere active = true \norder by id' }]);
 	});
 
+	it.each([
+		[['.import a \\', 'b.sql'], '.import a b.sql'],
+		[['.import a\\', 'b.sql'], '.import a b.sql'],
+		[['.import a  \\', 'b.sql'], '.import a  b.sql'],
+		[['.load \\', 'users \\', 'b.csv'], '.load users b.csv'],
+	])('reads the dot command %j as one line', (lines, command) => {
+		expect(readStatements(lines)).toEqual([{ text: command }]);
+	});
+
 	it('separates statements with blank lines and comments', () => {
 		expect(readStatements(['users', '', '  ', '# note', 'posts'])).toEqual([
 			{ text: 'users' },

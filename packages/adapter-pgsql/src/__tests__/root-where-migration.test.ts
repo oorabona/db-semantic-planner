@@ -1043,7 +1043,7 @@ describe('HAVING, CASE WHEN and aggregate FILTER resolve through the root resolv
 			])
 			.dump();
 		expect(sql(d)).toEqual({
-			sql: `SELECT "coalesce"(count(*) FILTER (WHERE ${relationExists(1)}), 0) AS v FROM users`,
+			sql: `SELECT COALESCE(count(*) FILTER (WHERE ${relationExists(1)}), 0) AS v FROM users`,
 			params: ['x'],
 		});
 	});

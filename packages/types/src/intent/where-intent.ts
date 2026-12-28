@@ -197,6 +197,11 @@ export interface WhereLikeIntent extends WhereFieldRow {
 	 */
 	readonly pathTable?: string;
 	readonly pattern: string | ParamIntent;
+	/**
+	 * Keys of a JSON value: the pattern matches the text that `->` then `->>`
+	 * extract from `field` along them (`data ->> 'x' LIKE 'a%'`).
+	 */
+	readonly jsonPath?: readonly (string | ParamIntent)[];
 	/** Case-insensitive matching */
 	readonly caseInsensitive?: boolean;
 	/** Escape character for LIKE pattern (e.g. '\\' to escape _ and %) */

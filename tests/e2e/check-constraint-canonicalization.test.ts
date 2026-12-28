@@ -38,6 +38,7 @@ import {
 	closeTestDb,
 	createSchema,
 	dropSchema,
+	dropTestDatabase,
 	getTestPool,
 } from './testkit/index.js';
 
@@ -112,6 +113,14 @@ async function runVerifyCommand(
 			stdout: stdout.join('\n'),
 			stderr: stderr.join('\n'),
 			exitCode: process.exitCode,
+		};
+	} catch (error) {
+		const exit = /^process\.exit:(\d+)$/u.exec((error as Error).message);
+		if (exit === null) throw error;
+		return {
+			stdout: stdout.join('\n'),
+			stderr: stderr.join('\n'),
+			exitCode: Number(exit[1]),
 		};
 	} finally {
 		process.exitCode = previousExitCode;
@@ -220,7 +229,7 @@ async function canCreateDatabase(
 	} catch {
 		return false;
 	} finally {
-		await dropDatabaseIfExists(pool, database).catch(() => undefined);
+		await dropTestDatabase(pool, database).catch(() => undefined);
 	}
 }
 
@@ -288,7 +297,7 @@ async function setupDedicatedNoTempRole(
 		};
 	} catch (error) {
 		await databasePool?.end().catch(() => undefined);
-		await dropDatabaseIfExists(pool, database).catch(() => undefined);
+		await dropTestDatabase(pool, database).catch(() => undefined);
 		await pool
 			.query(`DROP ROLE IF EXISTS ${quoteIdent(role)}`)
 			.catch(() => undefined);
@@ -339,7 +348,7 @@ async function cleanupNoTempRole(
 	}
 	await state.databasePool.end();
 	if (state.database !== undefined) {
-		await dropDatabaseIfExists(pool, state.database);
+		await dropTestDatabase(pool, state.database);
 	}
 	if (state.roleToDrop !== undefined) {
 		await pool.query(`DROP ROLE IF EXISTS ${quoteIdent(state.roleToDrop)}`);
@@ -354,50 +363,6 @@ async function grantNoTempRoleTableRead(
 	await databasePool.query(
 		`GRANT SELECT ON ALL TABLES IN SCHEMA ${quoteIdent(schemaName)} TO ${quoteIdent(role)}`,
 	);
-}
-
-function isDatabaseInUseError(error: unknown): boolean {
-	if (typeof error !== 'object' || error === null) return false;
-	const code = (error as { code?: unknown }).code;
-	const message = (error as { message?: unknown }).message;
-	return (
-		code === '55006' ||
-		(typeof message === 'string' &&
-			message.includes('is being accessed by other users'))
-	);
-}
-
-async function dropDatabaseIfExists(
-	pool: Awaited<ReturnType<typeof getTestPool>>,
-	database: string,
-): Promise<void> {
-	// The pools connected to this temp DB close themselves (await pool.end()), but the
-	// server-side backends can linger for a few ms after the client disconnects. Retry the
-	// DROP so those backends clear on their own, instead of issuing pg_terminate_backend
-	// eagerly — that races with the graceful close, terminates a connection mid-close, and
-	// surfaces a 57P01 that flakes CI (#357). Force-terminate only as a last resort, for a
-	// backend that is genuinely stuck.
-	const dropStatement = `DROP DATABASE IF EXISTS ${quoteIdent(database)}`;
-	for (let attempt = 1; attempt <= 20; attempt++) {
-		try {
-			await pool.query(dropStatement);
-			return;
-		} catch (error) {
-			if (!isDatabaseInUseError(error) || attempt === 20) {
-				if (!isDatabaseInUseError(error)) throw error;
-				break;
-			}
-			await new Promise((resolve) => setTimeout(resolve, 50));
-		}
-	}
-	await pool.query(
-		`SELECT pg_terminate_backend(pid)
-		   FROM pg_stat_activity
-		  WHERE datname = $1
-		    AND pid <> pg_backend_pid()`,
-		[database],
-	);
-	await pool.query(dropStatement);
 }
 
 async function connectionIdentity(pool: pg.Pool): Promise<{
@@ -1518,6 +1483,134 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 		expect(rediff.changes).toEqual([]);
 	});
 
+	it('reports a changed type that PostgreSQL does not convert by itself (#2076)', async () => {
+		const adapter = createPgAdapter(pool);
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.retyped_columns (
+				id INTEGER PRIMARY KEY,
+				active BOOLEAN DEFAULT true,
+				notes TEXT,
+				CONSTRAINT retyped_id CHECK (id > 0),
+				CONSTRAINT retyped_notes CHECK (notes <> 'x')
+			);
+			CREATE INDEX retyped_active ON ${SCHEMA}.retyped_columns (id) WHERE active;
+		`);
+		const model = schema(
+			{
+				retyped_columns: {
+					id: { type: 'integer', primaryKey: true },
+					active: { type: 'boolean', default: true, nullable: true },
+					notes: { type: 'json', dbType: 'JSONB', nullable: true },
+				},
+			},
+			{
+				retyped_columns: {
+					checkConstraints: [
+						{ name: 'retyped_id', expression: 'id > 0' },
+						{ name: 'retyped_notes', expression: "notes <> 'x'" },
+					],
+					indexes: [
+						{ name: 'retyped_active', columns: ['id'], where: 'active' },
+					],
+				},
+			},
+		).model;
+		const warnings: string[] = [];
+		const diff = await comparePgDatabaseSchema(adapter, model, {
+			schema: SCHEMA,
+			ignoreUnmanagedExtensions: true,
+			onExpressionCanonicalizationWarning: (warning) =>
+				warnings.push(`${warning.kind} ${warning.table}.${warning.name}`),
+		});
+		// PostgreSQL cannot read `notes <> 'x'` on jsonb, so its text is compared.
+		expect(diff.changes.map(({ details }) => details)).toEqual([
+			'Change type of "notes" from text to JSONB',
+			'Drop CHECK constraint "retyped_notes" (expression changed)',
+			`Add CHECK constraint "retyped_notes" CHECK (notes <> 'x')`,
+		]);
+		expect(warnings).toEqual([
+			'check_constraint retyped_columns.retyped_notes',
+		]);
+	});
+
+	it('reads each expression on the declared type of a column (#2076)', async () => {
+		const adapter = createPgAdapter(pool);
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.read_as_declared (
+				id SERIAL PRIMARY KEY,
+				notes TEXT,
+				CONSTRAINT declared_id CHECK (id <> 0::integer),
+				CONSTRAINT declared_wide CHECK (id <> 1)
+			);
+			CREATE TABLE ${SCHEMA}.read_as_narrow (
+				id BIGSERIAL PRIMARY KEY,
+				CONSTRAINT declared_narrow CHECK (id <> 1)
+			);
+			CREATE INDEX declared_key ON ${SCHEMA}.read_as_declared (id) WHERE notes IS NOT NULL;
+		`);
+		const model = schema(
+			{
+				read_as_declared: {
+					id: { type: 'bigint', primaryKey: true, autoIncrement: true },
+					notes: {
+						type: 'json',
+						dbType: 'JSONB',
+						nullable: true,
+						default: { sql: "'{}'" },
+					},
+				},
+				read_as_narrow: {
+					id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				},
+			},
+			{
+				read_as_declared: {
+					checkConstraints: [
+						{ name: 'declared_id', expression: 'id <> 0' },
+						// Out of the range of the type that the column has.
+						{ name: 'declared_wide', expression: "id <> '4294967296'" },
+					],
+					indexes: [
+						{ name: 'declared_key', columns: ['id'], where: "notes ? 'key'" },
+					],
+				},
+				read_as_narrow: {
+					checkConstraints: [
+						{ name: 'declared_narrow', expression: "id <> '0'" },
+					],
+				},
+			},
+		).model;
+		const warnings: string[] = [];
+		const diff = await comparePgDatabaseSchema(adapter, model, {
+			schema: SCHEMA,
+			ignoreUnmanagedExtensions: true,
+			onExpressionCanonicalizationWarning: ({ message }) =>
+				warnings.push(message),
+		});
+		expect(warnings).toEqual([]);
+		const read = diff.changes.map(({ kind, meta }) => [
+			kind,
+			(meta?.index as { where?: string } | undefined)?.where ??
+				(meta?.default as { sql?: string } | undefined)?.sql ??
+				(meta?.check as { expression?: string } | undefined)?.expression,
+		]);
+		expect(read).toEqual([
+			['alter_column_auto_increment', undefined],
+			['alter_column_type', undefined],
+			['alter_column_type', undefined],
+			['alter_column_default', "'{}'::jsonb"],
+			['create_index', "(notes ? 'key'::text)"],
+			['drop_index', '(notes IS NOT NULL)'],
+			['drop_check_constraint', 'CHECK ((id <> 1))'],
+			['add_check_constraint', "CHECK ((id <> '4294967296'::bigint))"],
+			['alter_column_auto_increment', undefined],
+			['alter_column_type', undefined],
+			['drop_check_constraint', 'CHECK ((id <> 1))'],
+			['add_check_constraint', 'CHECK ((id <> 0))'],
+		]);
+	});
+
 	it('canonicalizes CHECK constraints inside a mixed-case database schema under snake_case dbCasing', async () => {
 		const tenantSchema = 'tenantOne';
 		await dropSchema(tenantSchema);
@@ -2315,7 +2408,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				expect(check.error).toMatchObject({
 					name: 'CheckConstraintCanonicalizationError',
 					message:
-						'Could not canonicalize 1 CHECK constraint expression(s). Inspect the table and constraints fields for their identities.',
+						'Could not canonicalize CHECK constraint "items_check" on table "items" with PostgreSQL. Reason: function missing_check(integer) does not exist',
 					table: 'items',
 					constraints: ['items_check'],
 				});
@@ -2585,6 +2678,8 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 				);
 				expect(result.error).toMatchObject({
 					name: 'IndexPredicateCanonicalizationError',
+					message:
+						'PostgreSQL rejected 1 partial-index predicate(s); no migration was emitted. If the predicate uses a function from an extension added by this migration, add that extension in a separate migration before the predicate. Rejected: the declared predicate of index "items_index" on table "items" (function missing_function(integer) does not exist).',
 					rejected: [
 						[
 							'desired',
@@ -3155,8 +3250,9 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					});
 					expect(strict.error).toMatchObject({
 						name: 'CheckConstraintCanonicalizationError',
-						message:
-							'Could not canonicalize 1 CHECK constraint expression(s). Inspect the table and constraints fields for their identities.',
+						message: expect.stringContaining(
+							'Could not canonicalize CHECK constraint "orders_check" on table "orders" with PostgreSQL. Reason: permission denied to create temporary tables in database ',
+						),
 						table: 'orders',
 						constraints: ['orders_check'],
 					});
@@ -3296,6 +3392,7 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					['adopt_table', 'orders'],
 					['adopt_table', 'items'],
 					['adopt_index', 'orders_amount_index'],
+					['adopt_index', 'orders_index'],
 				]);
 				sent.length = 0;
 				await check();
@@ -3350,6 +3447,45 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 	});
 
 	describe('verify command', () => {
+		it('names the default that PostgreSQL refuses (#2017)', async () => {
+			await pool.query(
+				`CREATE TABLE ${SCHEMA}.refused_defaults (id integer PRIMARY KEY, state text DEFAULT 'open')`,
+			);
+			const { schemaPath, tmpDir } = writeTempSchemaFile(`
+import { schema } from '@dbsp/core';
+
+export default schema({
+	refused_defaults: {
+		id: { type: 'integer', primaryKey: true },
+		state: { type: 'text', nullable: true, default: { sql: 'missing_state()' } },
+	},
+});
+			`);
+			try {
+				const args = [
+					'--schema',
+					schemaPath,
+					'--db',
+					process.env.DATABASE_URL!,
+					'--schema-name',
+					SCHEMA,
+				];
+				const message =
+					'Could not canonicalize the default of column "state" on table "refused_defaults" with PostgreSQL. Reason: function missing_state() does not exist';
+				const result = await runVerifyCommand(args);
+				expect(result.stderr).toContain(`Error: ${message}`);
+				expect(result.exitCode).toBe(1);
+				const json = await runVerifyCommand([...args, '--json']);
+				expect(json.exitCode).toBe(1);
+				expect(JSON.parse(json.stdout)).toEqual({
+					status: 'error',
+					error: message,
+				});
+			} finally {
+				rmSync(tmpDir, { recursive: true, force: true });
+			}
+		});
+
 		it('reports no drift when a CHECK differs only by PostgreSQL rendering', async () => {
 			const desired = schema(
 				{
@@ -3630,6 +3766,59 @@ describe('#315 CHECK constraint canonicalization live diff', () => {
 					await cleanupNoTempRole(pool, roleState);
 				}
 				rmSync(tmpDir, { recursive: true, force: true });
+			}
+		});
+
+		it('compares an index expression as written when the role cannot create temp tables', async () => {
+			const desired = makeModel({
+				name: 'employees',
+				columns: [makeCol('id'), makeCol('name', 'string')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [
+					{
+						name: 'employees_name',
+						columns: [],
+						expressions: ['lower( name )'],
+					},
+				],
+			});
+			const state = await setupNoTempRole(
+				pool,
+				uniquePgName('index_no_temp'),
+				'index-no-temp',
+				uniquePgName('index_no_temp_schema'),
+			);
+			const restrictedPool = new pg.Pool({
+				connectionString: state.restrictedDatabaseUrl,
+				max: 1,
+			});
+			try {
+				await executeDdl(
+					state.databasePool,
+					generateDDL(desired, { schemaName: state.schemaName }),
+				);
+				if (state.roleToGrantTableRead !== undefined)
+					await grantNoTempRoleTableRead(
+						state.databasePool,
+						state.roleToGrantTableRead,
+						state.schemaName,
+					);
+				const compare = async (from: pg.Pool) =>
+					changeKinds(
+						await comparePgDatabaseSchema(createPgAdapter(from), desired, {
+							schema: state.schemaName,
+						}),
+					);
+				if (state.roleToDrop !== undefined)
+					expect(await compare(state.databasePool)).toEqual([]);
+				expect((await compare(restrictedPool)).sort()).toEqual([
+					'create_index',
+					'drop_index',
+				]);
+			} finally {
+				await restrictedPool.end();
+				await cleanupNoTempRole(pool, state);
 			}
 		});
 

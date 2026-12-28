@@ -5,19 +5,39 @@
  * @internal
  */
 
-import type { DbCasing, DialectCapabilities, ModelIR } from '@dbsp/types';
+import type {
+	CompilingAdapter,
+	DbCasing,
+	DialectCapabilities,
+	ModelIR,
+	PlanReport,
+	ResolvedCondition,
+	ResolvedRange,
+} from '@dbsp/types';
 import type { FkColumnDerivation } from './assert-field.js';
 import type { BindingNameRegistry, QueryScope } from './binding-registry.js';
+import type { CompilerDialect } from './compiler-dialect.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
+import type { ProjectionEnvelope } from './projection-envelope.js';
 import type { RelationTargetProjectionRegistry } from './relation-target-projection.js';
 
 /**
  * All state that compilation methods need from PgAdapter.
- * Passed by reference — constructed once in PgAdapter constructor.
+ * Carries the effective model, naming and compiler policy of a statement.
  */
 export interface AdapterCompilerDeps {
 	readonly defaultFilters?: import('@dbsp/types').PlanOptions['defaultFilters'];
+	readonly compilerDialect?: CompilerDialect;
+	/** A dialect can prepare each SELECT in its own resolved scope. */
+	readonly prepareRead?: (plan: PlanReport) => {
+		readonly dialect: CompilerDialect;
+		complete<T>(envelope: ProjectionEnvelope<T>): ProjectionEnvelope<T>;
+	};
+	readonly validateMutationWhere?: (
+		condition: ResolvedCondition,
+		root: ResolvedRange,
+	) => void;
 	readonly dbCasing?: DbCasing;
 	readonly schemaName: string | undefined;
 	readonly model: ModelIR;
@@ -26,6 +46,10 @@ export interface AdapterCompilerDeps {
 	/** Resolves declared model objects; query-local names never go through it. */
 	readonly declaredNames?: DeclaredNameResolver | undefined;
 	readonly dialectCapabilities?: DialectCapabilities;
+	readonly dialectCapabilitiesOverride?: DialectCapabilities;
+	readonly resolveIncludeStrategy?: NonNullable<
+		CompilingAdapter['resolveIncludeStrategy']
+	>;
 	readonly defaultPk: string;
 	readonly deriveFk: FkColumnDerivation;
 	/** Query-local relation authority established by the adapter boundary. */
@@ -36,4 +60,12 @@ export interface AdapterCompilerDeps {
 	readonly deferWriteSourceNaming?: boolean;
 	/** The assembled recursive WITH supplies write-source type authority. */
 	readonly deferWriteSourceTypes?: boolean;
+}
+
+/** Use this compiler and any explicit override for a read planned during compilation. */
+export function includePlanningScope(deps: AdapterCompilerDeps) {
+	return {
+		resolveIncludeStrategy: deps.resolveIncludeStrategy,
+		dialectCapabilitiesOverride: deps.dialectCapabilitiesOverride,
+	};
 }

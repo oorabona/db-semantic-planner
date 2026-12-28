@@ -1,5 +1,62 @@
 # Changelog
 
+## [9.1.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v9.1.0...cli-v9.1.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,cli:** Name the object that dbsp apply refuses ([#2211](https://github.com/oorabona/db-semantic-planner/issues/2211)) ([43fe9cc](https://github.com/oorabona/db-semantic-planner/commit/43fe9cc5d0de5e847919d4360eb70a7817687f33)), closes [#1782](https://github.com/oorabona/db-semantic-planner/issues/1782)
+* **cli:** Hold the connection of a transaction opened by a raw BEGIN ([#2185](https://github.com/oorabona/db-semantic-planner/issues/2185)) ([40e0a62](https://github.com/oorabona/db-semantic-planner/commit/40e0a620ad485e52b00d64e6337d096dc71e55e1)), closes [#2184](https://github.com/oorabona/db-semantic-planner/issues/2184) [#2188](https://github.com/oorabona/db-semantic-planner/issues/2188)
+* **cli:** Keep an identity that the schema file does not declare ([#2204](https://github.com/oorabona/db-semantic-planner/issues/2204)) ([2fd0d0f](https://github.com/oorabona/db-semantic-planner/commit/2fd0d0f339d46c220d83dae543946e0502afc7ea)), closes [#2164](https://github.com/oorabona/db-semantic-planner/issues/2164)
+* **cli:** Run the statements of a program that writes one after the other ([#2218](https://github.com/oorabona/db-semantic-planner/issues/2218)) ([110dff7](https://github.com/oorabona/db-semantic-planner/commit/110dff72a0d209f1b961dd00e775af82caa0a14b))
+* **core,adapter-pgsql,cli:** Correct what a schema comparison answers ([#2195](https://github.com/oorabona/db-semantic-planner/issues/2195)) ([916e9f0](https://github.com/oorabona/db-semantic-planner/commit/916e9f0cd74f64e32b0b38bdea6df61220b1e3a8)), closes [#2165](https://github.com/oorabona/db-semantic-planner/issues/2165) [#2171](https://github.com/oorabona/db-semantic-planner/issues/2171) [#1970](https://github.com/oorabona/db-semantic-planner/issues/1970) [#2150](https://github.com/oorabona/db-semantic-planner/issues/2150) [#2092](https://github.com/oorabona/db-semantic-planner/issues/2092) [#2076](https://github.com/oorabona/db-semantic-planner/issues/2076) [#2017](https://github.com/oorabona/db-semantic-planner/issues/2017)
+* **core,types,cli:** Announce no CTE that the statement lacks ([#2189](https://github.com/oorabona/db-semantic-planner/issues/2189)) ([97dc809](https://github.com/oorabona/db-semantic-planner/commit/97dc8094f3d8482cc016e43c8611059c85ffb92c)), closes [#2182](https://github.com/oorabona/db-semantic-planner/issues/2182)
+* **types,nql,core,docs:** Run a final with or set operation after a write ([#2215](https://github.com/oorabona/db-semantic-planner/issues/2215)) ([158b000](https://github.com/oorabona/db-semantic-planner/commit/158b000c01b40cfccb8f434e46ee85bd364353a8))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 14.1.1
+    * @dbsp/core bumped to 12.1.1
+    * @dbsp/nql bumped to 6.0.2
+    * @dbsp/types bumped to 11.1.1
+
+## [9.1.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v9.0.0...cli-v9.1.0) (2026-12-25)
+
+
+### Features
+
+* **core,adapter-pgsql,cli:** Declare the order and name of a primary key, or none ([#2176](https://github.com/oorabona/db-semantic-planner/issues/2176)) ([fb66573](https://github.com/oorabona/db-semantic-planner/commit/fb66573a886442c05b932f6951381a0458b0bd13)), closes [#1933](https://github.com/oorabona/db-semantic-planner/issues/1933) [#1742](https://github.com/oorabona/db-semantic-planner/issues/1742) [#1969](https://github.com/oorabona/db-semantic-planner/issues/1969)
+* **core,types,adapter-pgsql,cli:** Export types, enums, CHECKs and sequences ([#2102](https://github.com/oorabona/db-semantic-planner/issues/2102)) ([5662809](https://github.com/oorabona/db-semantic-planner/commit/56628092a9b007cd0dd0a1fe86082fee57befa80)), closes [#1932](https://github.com/oorabona/db-semantic-planner/issues/1932) [#2104](https://github.com/oorabona/db-semantic-planner/issues/2104)
+* **core,types,adapter-pgsql,cli:** Name what an exported schema cannot say ([#2146](https://github.com/oorabona/db-semantic-planner/issues/2146)) ([dcf38f6](https://github.com/oorabona/db-semantic-planner/commit/dcf38f62e50066ae21c63135b670b2d2863b9623)), closes [#1786](https://github.com/oorabona/db-semantic-planner/issues/1786) [#1790](https://github.com/oorabona/db-semantic-planner/issues/1790)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,cli:** Name what dbsp apply did before a removal is refused ([#2166](https://github.com/oorabona/db-semantic-planner/issues/2166)) ([89dd46a](https://github.com/oorabona/db-semantic-planner/commit/89dd46add7cb9d5189239889311a0cd3f019a889)), closes [#2144](https://github.com/oorabona/db-semantic-planner/issues/2144)
+* **adapter-pgsql,cli:** Read every column for the commands, and only what the role reads for a model ([#2160](https://github.com/oorabona/db-semantic-planner/issues/2160)) ([9ea9763](https://github.com/oorabona/db-semantic-planner/commit/9ea97633a2d1a31cb72d01018808e67c772bcdd5)), closes [#1740](https://github.com/oorabona/db-semantic-planner/issues/1740) [#2162](https://github.com/oorabona/db-semantic-planner/issues/2162)
+* **adapter-pgsql,cli:** Rename a declared re-address, alone, and say it handled only the address ([#2079](https://github.com/oorabona/db-semantic-planner/issues/2079)) ([e4f1039](https://github.com/oorabona/db-semantic-planner/commit/e4f1039a1eef118998e24f4297e9d4147a570d76)), closes [#1793](https://github.com/oorabona/db-semantic-planner/issues/1793) [#2097](https://github.com/oorabona/db-semantic-planner/issues/2097)
+* **cli:** Print control characters in a readable form on a terminal ([#2153](https://github.com/oorabona/db-semantic-planner/issues/2153)) ([43cd65c](https://github.com/oorabona/db-semantic-planner/commit/43cd65c21f424468bbbc673c2f217408490ab004))
+* **cli:** Print the numbers inside a value as PostgreSQL wrote them ([#2094](https://github.com/oorabona/db-semantic-planner/issues/2094)) ([70ca044](https://github.com/oorabona/db-semantic-planner/commit/70ca0449ed528aa6326173fd7856039af388f4da)), closes [#2075](https://github.com/oorabona/db-semantic-planner/issues/2075)
+* **cli:** Report every statement of a batch as executed, compiled, failed or not run ([#1971](https://github.com/oorabona/db-semantic-planner/issues/1971)) ([24f17b3](https://github.com/oorabona/db-semantic-planner/commit/24f17b38ef2d5bcc704c735bc7452c5dde5e1d4c)), closes [#1404](https://github.com/oorabona/db-semantic-planner/issues/1404) [#1579](https://github.com/oorabona/db-semantic-planner/issues/1579) [#1583](https://github.com/oorabona/db-semantic-planner/issues/1583) [#1625](https://github.com/oorabona/db-semantic-planner/issues/1625) [#1627](https://github.com/oorabona/db-semantic-planner/issues/1627) [#1630](https://github.com/oorabona/db-semantic-planner/issues/1630)
+* **cli:** Show each column when columns have the same name ([#2073](https://github.com/oorabona/db-semantic-planner/issues/2073)) ([d3047f6](https://github.com/oorabona/db-semantic-planner/commit/d3047f62bbfe84451b68f9122f24091a309972f7)), closes [#2055](https://github.com/oorabona/db-semantic-planner/issues/2055)
+* **cli:** Show the rows a statement writes and an error without a message ([#1983](https://github.com/oorabona/db-semantic-planner/issues/1983)) ([88b6b31](https://github.com/oorabona/db-semantic-planner/commit/88b6b312802c5d6abee1ea6368623b000d6aacc5)), closes [#1582](https://github.com/oorabona/db-semantic-planner/issues/1582) [#1631](https://github.com/oorabona/db-semantic-planner/issues/1631) [#2056](https://github.com/oorabona/db-semantic-planner/issues/2056)
+* **cli:** Use the exact file path of a REPL command ([#1980](https://github.com/oorabona/db-semantic-planner/issues/1980)) ([1bae364](https://github.com/oorabona/db-semantic-planner/commit/1bae364db59974d7816147a6664998985d6f6c73)), closes [#1584](https://github.com/oorabona/db-semantic-planner/issues/1584)
+* **core,adapter-pgsql:** Read every column of a relation from a bind after a with ([#2170](https://github.com/oorabona/db-semantic-planner/issues/2170)) ([3550890](https://github.com/oorabona/db-semantic-planner/commit/3550890f2a5324322ae93c6d4aef342aeff13cf7)), closes [#2140](https://github.com/oorabona/db-semantic-planner/issues/2140)
+* **types,core,adapter-pgsql,cli:** Compare a replayed creation with the recorded one ([#2063](https://github.com/oorabona/db-semantic-planner/issues/2063)) ([893d11c](https://github.com/oorabona/db-semantic-planner/commit/893d11c2c74b24f753e54afa08307db088edcfd6)), closes [#1998](https://github.com/oorabona/db-semantic-planner/issues/1998)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 14.1.0
+    * @dbsp/core bumped to 12.1.0
+    * @dbsp/nql bumped to 6.0.1
+    * @dbsp/types bumped to 11.1.0
+
 ## [9.0.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v8.1.0...cli-v9.0.0) (2026-12-25)
 
 

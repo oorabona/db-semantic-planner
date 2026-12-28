@@ -23,6 +23,7 @@ import {
 	renderPgTableReaddressStatements,
 	type SchemaChange,
 	type SchemaDiff,
+	withPgCreationDigests,
 } from '@dbsp/adapter-pgsql';
 import {
 	addressForChange,
@@ -48,6 +49,7 @@ import {
 } from '@dbsp/core/internal';
 import type {
 	CatalogueIdentity,
+	ColumnIR,
 	ForeignKeyIR,
 	LedgerAddress,
 	LedgerPayload,
@@ -60,6 +62,7 @@ import type {
 import type { Pool } from 'pg';
 import { createDbConnection } from '../utils/db-utils.js';
 import { loadSchema } from '../utils/schema-loader.js';
+import { isUndeclaredIdentity } from '../verifier.js';
 import type { PlanResult } from './plan.js';
 
 export interface GeneratorPlanMaterial {
@@ -483,6 +486,22 @@ async function databaseId(pool: Pool): Promise<string> {
 	return value;
 }
 
+/** A step that proves the whole column after it ran expects the identity that the plan keeps. */
+function withKeptIdentity(
+	change: SchemaChange,
+	kept: readonly SchemaChange[],
+): SchemaChange {
+	const identity = kept.find(
+		({ table, column }) => table === change.table && column === change.column,
+	)?.meta?.previousIdentity;
+	const column = change.meta?.column;
+	if (identity === undefined || column === undefined) return change;
+	return {
+		...change,
+		meta: { ...change.meta, column: { ...(column as ColumnIR), identity } },
+	};
+}
+
 /**
  * Produce and (unless previewing) persist the differ's full mutation set.
  * Every change is classified before it can reach the rendered statement list.
@@ -585,12 +604,36 @@ export async function runGeneratorPlan(input: {
 				ignoreUnmanagedExtensions: true,
 			},
 		);
+		// The adoption or the replacement of a table decides about its identities.
+		const lifecycleTables = new Set(
+			[...loaded.model.tables.values()].flatMap((table) =>
+				table.adopt === true || table.replace === true
+					? [physicalTable(table.name)]
+					: [],
+			),
+		);
+		const keptIdentities = compared.changes.filter(
+			(change) =>
+				isUndeclaredIdentity(change) && !lifecycleTables.has(change.table),
+		);
+		const warnings =
+			keptIdentities.length === 0
+				? {}
+				: {
+						warnings: [
+							`The plan leaves alone what a schema file cannot declare: the identity of ${keptIdentities.map(({ table, column }) => `"${table}"."${column}"`).join(', ')}`,
+						],
+					};
 		// An undeclared partition of a table that stays is reported, never changed.
 		const diff = managedSchemaDiff({
 			...compared,
-			changes: compared.changes.filter(
-				({ kind }) => kind !== 'undeclared_partition',
-			),
+			changes: compared.changes
+				.filter(
+					(change) =>
+						change.kind !== 'undeclared_partition' &&
+						!keptIdentities.includes(change),
+				)
+				.map((change) => withKeptIdentity(change, keptIdentities)),
 		});
 		const declaredLifecycleWork = [...loaded.model.tables.values()].some(
 			(table) =>
@@ -690,6 +733,7 @@ export async function runGeneratorPlan(input: {
 				persisted: false,
 				runId: null,
 				planDigest: null,
+				...warnings,
 			};
 		}
 		const adoptionPhysicalNames = new Map<string, string>();
@@ -1098,12 +1142,14 @@ export async function runGeneratorPlan(input: {
 		const isAdoption = (step: NormalizedManagedStep) =>
 			step.lifecycle?.kind === 'adoption' ||
 			step.lifecycle?.kind === 'adoption-refused';
-		const steps = linearizeGeneratedManagedStepDependencies(
-			[
-				...lifecycleSteps.filter(isAdoption),
-				...ordinarySteps,
-				...lifecycleSteps.filter((step) => !isAdoption(step)),
-			].map((step, order) => ({ ...step, order })),
+		const steps = withPgCreationDigests(
+			linearizeGeneratedManagedStepDependencies(
+				[
+					...lifecycleSteps.filter(isAdoption),
+					...ordinarySteps,
+					...lifecycleSteps.filter((step) => !isAdoption(step)),
+				].map((step, order) => ({ ...step, order })),
+			),
 		);
 		// Steps added after the change filter (a replacement, an adoption) are held to the same rule.
 		const readdressStep = steps.find(
@@ -1162,6 +1208,7 @@ export async function runGeneratorPlan(input: {
 			planDigest,
 			plan: plan as unknown as InProcessProvenPlan,
 			sql: render({ steps }, planDigest),
+			...warnings,
 			...(readdresses.length === 0
 				? {}
 				: { readdressedTables: readdresses.map((change) => change.table) }),

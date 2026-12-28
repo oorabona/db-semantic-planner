@@ -1034,7 +1034,7 @@ describe('a reference reads the range its FROM emits, whatever else has the same
 		[
 			'a lateral include of a CTE (#1576)',
 			() => topics('lateral'),
-			`${topicsSql}SELECT articles.*, "articleTopics_lat_0"."topicId" AS "topics.topicId", "articleTopics_lat_0"."articleId" AS "topics.articleId", "articleTopics_lat_0".__dbsp_presence_topics AS __dbsp_presence_topics FROM articles LEFT JOIN LATERAL (SELECT "articleTopics_inner_0"."topicId", "articleTopics_inner_0"."articleId", "articleTopics_inner_0"."topicId" AS __dbsp_presence_topics FROM "articleTopics" AS "articleTopics_inner_0" WHERE "articleTopics_inner_0"."articleId" = articles.id) AS "articleTopics_lat_0" ON true`,
+			`${topicsSql}SELECT articles.*, "articleTopics_lat_0"."topicId" AS "topics.topicId", "articleTopics_lat_0"."articleId" AS "topics.articleId", "articleTopics_lat_0".__dbsp_presence_topics AS __dbsp_presence_topics FROM articles LEFT JOIN LATERAL (SELECT "articleTopics_inner_0"."topicId", "articleTopics_inner_0"."articleId", "articleTopics_inner_0"."articleId" AS __dbsp_presence_topics FROM "articleTopics" AS "articleTopics_inner_0" WHERE "articleTopics_inner_0"."articleId" = articles.id) AS "articleTopics_lat_0" ON true`,
 			[[77], [4]],
 		],
 	] as const)('spells the columns of %s', (_name, build, sql, params) => {
@@ -4472,23 +4472,30 @@ describe('a relation path names the range its joins emit', () => {
 			},
 		);
 
-		it('refuses the bare name and the typed path as a field', () => {
-			for (const field of [
-				'mentor.points',
-				staff.tables.employees.mentor.points,
-			])
-				for (const [q, answers] of [
-					[through('manager')(employees()), true],
-					[both(), false],
-				] as const) {
-					const read = () => when(q, eq(field as string, 5));
-					if (answers)
-						expect(read()).toMatchObject({
-							sql: sql(MANAGER, ONE, 'mentor.points = $1'),
-							params: [5],
-						});
-					else expect(read).toThrow(new Error(SEVERAL));
-				}
+		it('refuses the bare name of a relation that two branches join', () => {
+			const read = (q: Employees) => when(q, eq('mentor.points', 5));
+			expect(read(through('manager')(employees()))).toMatchObject({
+				sql: sql(MANAGER, ONE, 'mentor.points = $1'),
+				params: [5],
+			});
+			expect(() => read(both())).toThrow(new Error(SEVERAL));
+		});
+
+		it('a typed path asks about the relation of its own table, not of an include', () => {
+			for (const [q, from, presence] of [
+				[through('manager')(employees()), MANAGER, ONE],
+				[both(), BOTH, TWO],
+			] as const)
+				expect(
+					when(q, eq(staff.tables.employees.mentor.points, 5)),
+				).toMatchObject({
+					sql: sql(
+						from,
+						presence,
+						'EXISTS (SELECT 1 FROM employees AS employees_exists_0 WHERE employees.mentor_id = employees_exists_0.id AND employees_exists_0.points = $1)',
+					),
+					params: [5],
+				});
 		});
 
 		it('a path written as a string asks whether the row exists', () => {

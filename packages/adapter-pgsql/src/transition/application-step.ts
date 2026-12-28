@@ -444,7 +444,8 @@ function skipSqlWhitespaceAndComments(text: string, offset = 0): number {
 	}
 }
 
-function readSqlKeyword(
+/** The first keyword of a text from `offset`, after its spaces and comments. */
+export function readSqlKeyword(
 	text: string,
 	offset = 0,
 ): { readonly keyword: string; readonly end: number } | undefined {

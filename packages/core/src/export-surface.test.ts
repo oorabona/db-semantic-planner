@@ -126,6 +126,7 @@ const rootTypeAdditions = [
 	// The parameter type of a helper that takes any query (#1842).
 	'AnyQueryBuilder',
 	// Declared multi-column UNIQUE constraints (#1763).
+	'SchemaPrimaryKeyOptions',
 	'SchemaUniqueConstraintOptions',
 	// The field an aggregate helper reads and the expression type (#1920).
 	'AggregateField',
@@ -153,11 +154,19 @@ const internalAdditions = [
 	'copyDeclaredExtensions',
 	'compileNqlRead',
 	'createBindingFinalPlan',
+	'createBindingIncludeDecisions',
+	'createNqlProgram',
 	'getRelationalReadPlan',
 	// The issued read policy and its planIn, read by the adapter.
 	'getRelationalReadPolicy',
 	'getDeclaringModel',
+	// Adapter admission follows the scope of optimized membership (#2222).
+	'isRewrittenSubqueryPredicate',
 	'planInScope',
+	'includeStrategyOf',
+	'selectDeclaredIncludeStrategy',
+	// Adapter compilation visits syntax without entering bound values (#2236).
+	'forEachIntentNode',
 	// The recursive emit refusal shared by planRecursive and compileRecursive (#1009).
 	'assertRecursiveEmitNotSet',
 	// Observability and differential verification for the compiled read cache.
@@ -172,6 +181,8 @@ const internalAdditions = [
 	'describeForeignKeyProblem',
 	'foreignKeyAttributeProblem',
 	'statedForeignKeyAttributes',
+	// What makes two row-level security policies the same, shared by core and the adapter (#2150).
+	'comparablePolicy',
 	// The words of a refused reference, shared by core and the adapter (#770).
 	'ambiguousQualifierMessage',
 	'elsewhereMessage',
@@ -182,7 +193,7 @@ const internalAdditions = [
 	'introspectionWarnings',
 	'notExpressedMessage',
 	'schemaName',
-	'translatedPrimaryKey',
+	'exportedPrimaryKey',
 	'translateIntrospectedModel',
 	'withoutTemporalForeignKeys',
 ];
@@ -192,6 +203,8 @@ const internalTypeAdditions = [
 	// The answers and the result of that translation.
 	'NotExpressed',
 	'TranslatedSchema',
+	// How the CLI follows the run of a program (#2174).
+	'NqlProgramWatch',
 ];
 const rootNames = [
 	'NotYetSupportedError',

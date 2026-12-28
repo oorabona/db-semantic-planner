@@ -69,6 +69,8 @@ const rootNames = [
 	...brandExports,
 	...names(before.root.declarations).filter((name) => !excluded.has(name)),
 	'IncludePayloadShape',
+	'IncludeStrategyDecision',
+	'IncludeStrategyRequest',
 	'RangeId',
 	'ResolvedRange',
 	'ResolvedIncludeNode',
@@ -89,6 +91,8 @@ const rootNames = [
 	'UniqueConstraintIR',
 	// The row a condition's field is read from (#1874).
 	'WhereFieldRow',
+	// The creation digest a managed step records (#1998).
+	'ManagedStepCreationDigest',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -101,6 +105,8 @@ const joinIncludeExports = [
 	'belongsToManyTraversalRefusal',
 	'dropsJoinIncludeData',
 ];
+// The one rule for the UNIQUE objects of a model that order rows (#2172).
+const uniqueOrderExports = ['isUniqueOrder'];
 // The one lookup of a relation name, and its refusal (#1688).
 const relationNameExports = [
 	'describeUnknownRelation',
@@ -139,11 +145,14 @@ const internalRuntimeBrands = [
 	'NQL_BINDING_ARRAY_CELLS',
 	'NQL_BINDING_JSON_NULLS',
 	'NQL_BINDING_PRODUCER',
+	'NQL_BINDING_ROW_TEXT',
 	'NQL_BINDING_SUBMITTED_SQL',
 	'NQL_EXPRESSION_IDENTITY',
+	'NQL_PROGRAM_STATEMENTS',
 	'OUTER_REF_BRAND',
 	'PARAM_EXPRESSION_IDENTITY',
 	'PARAM_INTENT_IDENTITY',
+	'SERVER_TEXT_ANSWER',
 	'SQL_RAW_MARKER',
 	'SUBQUERY_EXPRESSION_BRAND',
 	'brandIssuedValue',
@@ -165,6 +174,9 @@ const cursorReadExports = [
 	'takeCursorCells',
 ];
 const internalNames = [
+	// The answer of a program as PostgreSQL sent it (#2174).
+	'ServerTextAnswer',
+	'ServerTextReceiver',
 	// What the database says of a default (#2104).
 	'ColumnDefaultFact',
 	'ColumnDefaultFacts',
@@ -172,9 +184,12 @@ const internalNames = [
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	'NqlProgramStatements',
 	'PredicateScope',
 	// What core asks the adapter to translate an introspected model (#1904).
 	'IntrospectedCheckConstraint',
+	'UnsaidFact',
+	'UnsaidFactKind',
 	'SchemaTranslationAnswers',
 	'TableCatalogIR',
 	'ColumnSource',
@@ -186,6 +201,7 @@ const internalNames = [
 	'NamingPlugin',
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
+	...uniqueOrderExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
 	...predicateScopeExports,
@@ -209,6 +225,7 @@ const internalRuntime = [
 	...internalRuntimeBrands,
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
+	...uniqueOrderExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
 	...predicateScopeExports,

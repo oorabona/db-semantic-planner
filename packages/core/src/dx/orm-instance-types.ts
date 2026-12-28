@@ -133,7 +133,6 @@ interface OrmOptionsBase<DB = unknown> {
 	 *   adapter,
 	 *   planOptions: {
 	 *     defaultIncludeStrategy: 'json_agg',
-	 *     enableCTEs: true,
 	 *     maxIncludeDepth: 3,
 	 *   },
 	 * });

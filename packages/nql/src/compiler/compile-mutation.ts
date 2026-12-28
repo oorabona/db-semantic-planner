@@ -29,6 +29,7 @@ import type {
 	NqlInsertFrom,
 	NqlMutation,
 	NqlMutationPipeline,
+	NqlPathExpression,
 	NqlSelectClause,
 	NqlStatement,
 	NqlUpdate,
@@ -36,7 +37,7 @@ import type {
 	NqlUpsertFrom,
 } from '../parser/ast.js';
 import { expressionToOperand } from './compile-select.js';
-import { expressionToField, resolveIntegerCount } from './expression-utils.js';
+import { resolveIntegerCount } from './expression-utils.js';
 import type {
 	CompilerContext,
 	CompilerFns,
@@ -169,6 +170,7 @@ export function compileMutationPipeline(
 	},
 ): { mutation: MutationIntent; returning?: readonly string[] } {
 	ctx.currentFromTable = pipeline.mutation.table;
+	ctx.currentFromWritten = false;
 
 	let mutation = compileMutation(pipeline.mutation, ctx, fns, bindings);
 	if (mutation.type === 'insert_from' || mutation.type === 'upsert_from') {
@@ -215,6 +217,7 @@ export function compileMutationPipeline(
 	// so source validation and alias sources resolve against the emitted
 	// table (#217).
 	ctx.currentFromTable = pipeline.mutation.table;
+	ctx.currentFromWritten = true;
 
 	// Extract RETURNING from select clauses
 	let returning: readonly string[] | undefined;
@@ -300,7 +303,7 @@ function compileInsert(
 	const values = insert.rows.map((row) => {
 		const rowValues: Record<string, unknown> = {};
 		for (const assignment of row) {
-			ctx.validator?.validateColumn(insert.table, assignment.column);
+			ctx.validator?.validatePhysicalColumn(insert.table, assignment.column);
 			assignMutationValue(
 				rowValues,
 				assignment.column,
@@ -366,10 +369,11 @@ function compileUpdate(
 	fns: CompilerFns,
 ): UpdateIntent {
 	ctx.currentFromTable = update.table;
+	ctx.currentFromWritten = true;
 	ctx.validator?.validateTable(update.table);
 	const set: Record<string, unknown> = {};
 	for (const assignment of update.assignments) {
-		ctx.validator?.validateColumn(update.table, assignment.column);
+		ctx.validator?.validatePhysicalColumn(update.table, assignment.column);
 		assignMutationValue(set, assignment.column, assignment.value, ctx, fns);
 	}
 
@@ -402,6 +406,7 @@ function compileDelete(
 	fns: CompilerFns,
 ): DeleteIntent {
 	ctx.currentFromTable = del.table;
+	ctx.currentFromWritten = true;
 	ctx.validator?.validateTable(del.table);
 	if (del.where) {
 		return {
@@ -430,15 +435,16 @@ function compileUpsert(
 	fns: CompilerFns,
 ): UpsertIntent {
 	ctx.currentFromTable = upsert.table;
+	ctx.currentFromWritten = true;
 	ctx.validator?.validateTable(upsert.table);
 	const values: Record<string, unknown> = {};
 	for (const assignment of upsert.assignments) {
-		ctx.validator?.validateColumn(upsert.table, assignment.column);
+		ctx.validator?.validatePhysicalColumn(upsert.table, assignment.column);
 		assignMutationValue(values, assignment.column, assignment.value, ctx, fns);
 	}
 
 	for (const col of upsert.conflictColumns) {
-		ctx.validator?.validateColumn(upsert.table, col);
+		ctx.validator?.validatePhysicalColumn(upsert.table, col);
 	}
 
 	return {
@@ -471,7 +477,7 @@ function compileUpsertFrom(
 	}
 	// Validate conflict columns against the target table schema
 	for (const col of upsertFrom.conflictColumns) {
-		ctx.validator?.validateColumn(upsertFrom.table, col);
+		ctx.validator?.validatePhysicalColumn(upsertFrom.table, col);
 	}
 	ctx.currentFromTable = upsertFrom.source;
 
@@ -505,6 +511,42 @@ function compileUpsertFrom(
  * the ONLY producer of alias info — `extractReturningColumns` derives its
  * collapsed name list from this, never the other way around.
  */
+/**
+ * The column of the written table that a select after a mutation names: a path
+ * of that table's name and one column reads the column; a path with more
+ * segments or a depth is refused. A quoted name is one segment, so one column.
+ */
+function returnedColumn(
+	path: NqlPathExpression,
+	table: string | undefined,
+): string {
+	const { segments, depthHint } = path;
+	const [first, column] = segments;
+	if (segments.length > 1 && segments.at(-1) === '*')
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`The table '${table}' has no column '*'. Write 'select *' to return every column of the written rows.`,
+		);
+	if (segments.length === 1 && depthHint === undefined && first !== undefined)
+		return first;
+	if (
+		segments.length === 2 &&
+		depthHint === undefined &&
+		table !== undefined &&
+		first === table &&
+		column !== undefined
+	)
+		return column;
+	const written = [
+		`${first}${depthHint === undefined ? '' : `[${depthHint}]`}`,
+		...segments.slice(1),
+	].join('.');
+	throw new NqlSemanticException(
+		NqlErrorCodes.SEM_INVALID_SYNTAX,
+		`The select after a mutation can only return columns of the written table, not '${written}'. Write the bare column name, or read the other table or the relation in a separate query.`,
+	);
+}
+
 function extractReturningItems(
 	clause: NqlSelectClause,
 	ctx: CompilerContext,
@@ -538,17 +580,23 @@ function extractReturningItems(
 			return 'star';
 		}
 		if (item.type === 'expression') {
-			const field = expressionToField(item.expression);
+			// A replaced select checks only its plain column names, as before.
+			if (
+				!final &&
+				item.expression.type === 'path' &&
+				(item.expression.segments.length !== 1 ||
+					item.expression.depthHint !== undefined ||
+					item.expression.segments[0]?.includes('.'))
+			)
+				continue;
+			const field =
+				item.expression.type === 'path'
+					? returnedColumn(item.expression, ctx.currentFromTable)
+					: null;
 			if (field) {
 				const aliased = item.alias !== undefined;
-				if (aliased && field.includes('.')) {
-					throw new NqlSemanticException(
-						NqlErrorCodes.SEM_INVALID_SYNTAX,
-						`Mutation RETURNING alias cannot use dotted source '${field}'.`,
-					);
-				}
-				if (ctx.currentFromTable && !field.includes('.')) {
-					ctx.validator?.validateColumn(ctx.currentFromTable, field);
+				if (ctx.currentFromTable) {
+					ctx.validator?.validatePhysicalColumn(ctx.currentFromTable, field);
 				}
 				const output = item.alias ?? field;
 				if (outputs.has(output)) {

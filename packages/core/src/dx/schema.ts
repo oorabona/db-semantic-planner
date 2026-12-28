@@ -295,7 +295,19 @@ export interface SchemaUniqueConstraintOptions {
 	initiallyDeferred?: boolean;
 }
 
+export interface SchemaPrimaryKeyOptions {
+	/** All the columns of the key, in its order (default: the order of the declaration). */
+	columns?: readonly string[];
+	/** The name of the constraint in the database, used as written (default: `pk_<table>`). */
+	name?: string;
+}
+
 export interface SchemaTableOptions {
+	/**
+	 * Corrects the primary key that the columns give (`primaryKey: true`, `id`, or
+	 * the foreign keys): its order, its name, or `false` for a table without one.
+	 */
+	primaryKey?: false | SchemaPrimaryKeyOptions;
 	/** Indexes for this table (simple, composite, partial, GIN, HNSW, BM25, etc.) */
 	indexes?: SchemaIndexOptions[];
 	/** CHECK constraints for this table */
@@ -516,8 +528,10 @@ export interface Schema<T extends SchemaDefinition> {
 	 */
 	readonly introspectedAt?: Date;
 	/**
-	 * What getSchemaFromDb() could not take from the database, or changed.
-	 * Absent when there is nothing to say.
+	 * What getSchemaFromDb() could not take from the database, or changed, in
+	 * the declaration: `schema(definition, constraints, undefined, extras)`.
+	 * `model` has some of these facts, such as row-level security, and the DDL of
+	 * a physical model made from it creates them. Absent when there is nothing to say.
 	 */
 	readonly warnings?: readonly string[];
 	/**
@@ -1021,6 +1035,12 @@ export function schemaToModelIR(
 	const refsByTable = collectRefs(definition);
 	const constraintsByTable = readConstraintEntries(authoredConstraints);
 	validateConstraintInverseOptions(tableNames, constraintsByTable);
+	for (const [table, { primaryKey }] of constraintsByTable)
+		if (primaryKey !== undefined && !Object.hasOwn(definition, table))
+			throw new SchemaValidationError(
+				`Option primaryKey names table "${table}", which the schema does not define.`,
+				table,
+			);
 
 	// Phase 3: Build tables (columns, PKs, FKs, indexes) — inferPrimaryKey runs here
 	const tables = buildTables(
@@ -1234,12 +1254,41 @@ function validateRefs(
 }
 
 /**
- * PostgreSQL UNIQUE constraints only support btree and hash index methods.
- * Other methods (gin, gist, brin, spgist, hnsw, bm25, etc.) cannot enforce
- * uniqueness and therefore cannot back a foreign key target column.
- * Treat undefined as 'btree' (the PostgreSQL default).
+ * PostgreSQL declares unique indexes with the btree method only ("access method
+ * "hash" does not support unique indexes"), so no other method can back a
+ * foreign key target column. Treat undefined as 'btree' (the PostgreSQL default).
  */
-const UNIQUE_CAPABLE_INDEX_METHODS = new Set(['btree', 'hash']);
+const UNIQUE_CAPABLE_INDEX_METHODS = new Set(['btree']);
+
+/**
+ * Whether a single-column foreign key may reference `column` of `target`: it is the
+ * table's singleton resolved primary key (explicit, table-level, or inferred from the
+ * id convention), it has `unique: true`, or it is the sole column of a non-partial,
+ * non-expression single-column UNIQUE index (PostgreSQL refuses the others, 42830).
+ * Members of a composite primary key alone do not qualify.
+ */
+export function isReferenceableColumn(
+	target: Pick<TableIR, 'columns' | 'indexes'>,
+	primaryKey: TableIR['primaryKey'] | undefined,
+	column: string,
+): boolean {
+	if (typeof primaryKey === 'string' && primaryKey === column) return true;
+	if (target.columns.find((c) => c.name === column)?.unique === true)
+		return true;
+	// PostgreSQL makes only btree indexes unique; any other method cannot
+	// enforce uniqueness even when `unique: true` is declared.
+	return (
+		target.indexes?.some(
+			(idx) =>
+				idx.unique === true &&
+				idx.columns.length === 1 &&
+				idx.columns[0] === column &&
+				idx.where === undefined &&
+				(idx.expressions === undefined || idx.expressions.length === 0) &&
+				UNIQUE_CAPABLE_INDEX_METHODS.has(idx.method ?? 'btree'),
+		) ?? false
+	);
+}
 
 /**
  * Validates FK target columns exist and are referenceable.
@@ -1256,7 +1305,7 @@ const UNIQUE_CAPABLE_INDEX_METHODS = new Set(['btree', 'hash']);
  *     column-level `unique: true`, or a single-column UNIQUE index declared
  *     via SchemaConstraints covering exactly the referenced column with no
  *     partial-index `WHERE` clause, no expression columns, and using a
- *     uniqueness-capable index method (btree or hash).
+ *     the btree index method, the only one PostgreSQL makes unique.
  *   - Mirrors PostgreSQL error 42830 ("there is no unique constraint matching
  *     given keys for referenced table") at schema()-time instead of at DDL
  *     apply time.
@@ -1337,36 +1386,7 @@ function validateFkTargets(tables: readonly TableIR[]): void {
 				continue;
 
 			for (const refCol of fk.references.columns) {
-				// Existence already validated by R6-3b above for all FKs — targetCol is guaranteed defined here.
-				const targetCol = target.columns.find((c) => c.name === refCol);
-				if (!targetCol) continue; // defensive
-				// Uniqueness — a column is referenceable when any of the following holds:
-				//   1. It is the table's singleton resolved primaryKey (covers explicit column-level PK,
-				//      table-level singleton PK, and the implicit-id convention resolved by inferPrimaryKey).
-				//   2. It has explicit `unique: true`.
-				//   3. It is the sole column of a non-partial, non-expression single-column UNIQUE index
-				//      declared via SchemaConstraints (partial indexes with a WHERE clause, or expression
-				//      indexes, do NOT make a column referenceable — PG error 42830).
-				// Members of a composite PK alone do not qualify (matches PG strict semantics).
-				const isSingletonPk =
-					typeof target.primaryKey === 'string' && target.primaryKey === refCol;
-				const isUnique = targetCol.unique === true;
-				// R2-F2: PG only allows UNIQUE constraints on btree/hash indexes —
-				// gin/gist/brin/spgist/hnsw/bm25 cannot enforce uniqueness even when
-				// `unique: true` is declared. Fail at schema() time instead of DDL apply.
-				const isUniqueIndex =
-					target.indexes?.some((idx) => {
-						const method = idx.method ?? 'btree';
-						return (
-							idx.unique === true &&
-							idx.columns.length === 1 &&
-							idx.columns[0] === refCol &&
-							idx.where === undefined &&
-							(idx.expressions === undefined || idx.expressions.length === 0) &&
-							UNIQUE_CAPABLE_INDEX_METHODS.has(method)
-						);
-					}) ?? false;
-				if (!isSingletonPk && !isUnique && !isUniqueIndex) {
+				if (!isReferenceableColumn(target, target.primaryKey, refCol)) {
 					// R2-F1: tailor the remediation hint based on the target's PK shape.
 					// - composite PK (string[]): no single PK column to target; suggest
 					//   marking unique or using a table-level composite FK.
@@ -1882,18 +1902,65 @@ export function inferPrimaryKey(
 	return undefined;
 }
 
+/** Applies the `primaryKey` option of a table to the key that its columns give. */
+function declarePrimaryKey(
+	tableName: string,
+	option: SchemaTableOptions['primaryKey'],
+	marked: readonly string[],
+	inferred: string | readonly string[] | undefined,
+): Pick<TableIR, 'primaryKey' | 'primaryKeyName'> {
+	const refuse = (message: string): never => {
+		throw new SchemaValidationError(
+			`Option primaryKey of table "${tableName}" ${message}`,
+			tableName,
+		);
+	};
+	const list = (names: readonly string[]) =>
+		names.map((name) => `"${name}"`).join(', ');
+	if (option === undefined)
+		return inferred === undefined ? {} : { primaryKey: inferred };
+	if (option === false) {
+		if (marked.length > 0)
+			refuse(
+				`is false, and the table marks ${list(marked)} as primary key. Remove the option or the mark.`,
+			);
+		return {};
+	}
+	const { columns, name } = option;
+	if (columns === undefined && name === undefined)
+		refuse("needs 'columns' or 'name', or the value false.");
+	if (name === '') refuse('has an empty name.');
+	const key = [inferred ?? []].flat();
+	if (inferred === undefined)
+		refuse(
+			"needs a key: mark its columns with 'primaryKey: true' ('isPrimaryKey: true' in a ref()).",
+		);
+	if (
+		columns !== undefined &&
+		(columns.length !== key.length ||
+			new Set(columns).size !== key.length ||
+			columns.some((column) => !key.includes(column)))
+	)
+		refuse(
+			`has the columns (${list(columns)}), and the columns of the table give the key (${list(key)}). List the same columns, or mark the ones of the key with 'primaryKey: true' ('isPrimaryKey: true' in a ref()).`,
+		);
+	const ordered = [...(columns ?? key)];
+	return {
+		primaryKey: ordered.length === 1 ? (ordered[0] as string) : ordered,
+		...(name === undefined ? {} : { primaryKeyName: name }),
+	};
+}
+
 /**
  * Builds pseudo-columns for self-referential FKs with roles.
  */
 function buildPseudoColumns(
 	tableName: string,
 	refsByTable: Map<string, CollectedRef[]>,
-	finalPk: string | readonly string[] | undefined,
+	foreignKeys: readonly ForeignKeyIR[],
 ): PseudoColumnMetadata[] {
 	const pseudoColumns: PseudoColumnMetadata[] = [];
 	const refs = refsByTable.get(tableName) ?? [];
-	const pkColumn =
-		typeof finalPk === 'string' ? finalPk : (finalPk?.[0] ?? 'id');
 
 	for (const ref of refs) {
 		if (
@@ -1901,11 +1968,15 @@ function buildPseudoColumns(
 			ref.options.roles &&
 			ref.target === tableName
 		) {
+			const referencedColumn = foreignKeys.find(
+				(fk) => fk.columns.length === 1 && fk.columns[0] === ref.columnName,
+			)?.references.columns[0];
+			if (referencedColumn === undefined) continue;
 			pseudoColumns.push(
 				createPseudoColumnMetadata(
 					tableName,
 					ref.columnName,
-					pkColumn,
+					referencedColumn,
 					ref.options.roles.parent,
 					ref.options.roles.children,
 				),
@@ -2114,8 +2185,17 @@ function buildTables(
 			tableDef,
 			definition,
 		);
-		const finalPk = inferPrimaryKey(primaryKey, foreignKeys, columns, options);
-		const pseudoColumns = buildPseudoColumns(tableName, refsByTable, finalPk);
+		const finalPk = declarePrimaryKey(
+			tableName,
+			tableConstraints?.primaryKey,
+			primaryKey,
+			inferPrimaryKey(primaryKey, foreignKeys, columns, options),
+		);
+		const pseudoColumns = buildPseudoColumns(
+			tableName,
+			refsByTable,
+			foreignKeys,
+		);
 		const columnIndexes = buildColumnIndexes(tableName, tableDef);
 		const { extraIndexes, checkConstraints, extraForeignKeys } =
 			buildTableConstraints(tableName, tableConstraints);
@@ -2133,7 +2213,7 @@ function buildTables(
 				? { readdress: tableConstraints.readdress }
 				: {}),
 			columns,
-			...(finalPk !== undefined ? { primaryKey: finalPk } : {}),
+			...finalPk,
 			foreignKeys: [...foreignKeys, ...extraForeignKeys],
 			indexes: [...columnIndexes, ...extraIndexes],
 			...(checkConstraints.length > 0 ? { checkConstraints } : {}),

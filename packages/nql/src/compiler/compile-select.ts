@@ -51,15 +51,16 @@ import type {
 } from '../parser/ast.js';
 import { compileSubquery } from './compile-query.js';
 import {
+	assertDepthHint,
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
 	coerceToStringKey,
 	expressionToField,
-	expressionToSql,
 	expressionToValue,
 	isAggregateFunction,
 	isBindingTable,
 	negatedNumberLiteral,
+	refuseExpressionIn,
 	refuseValueExpression,
 	resolveBindingRecursiveRelationColumn,
 	resolveBindingRelationColumn,
@@ -429,7 +430,15 @@ function compileSelectExpression(
 				} else if (firstArg.type === 'namedParam') {
 					firstArgAsExtraArg = [expressionToValue(firstArg, ctx)];
 				} else {
-					field = expressionToSql(firstArg);
+					// An expression argument: the aggregate is a function of it (#2009).
+					if (expr.distinct)
+						refuseExpressionIn(`${fn}(distinct ...)`, firstArg);
+					return {
+						kind: 'function',
+						name: fn,
+						args: expr.args.map((a) => expressionToFunctionArg(a, ctx, fns)),
+						...(exprItem.alias !== undefined && { as: exprItem.alias }),
+					};
 				}
 			}
 			const extraArgs =
@@ -484,7 +493,10 @@ function compileSelectExpression(
 		if (windowExpr.args.length > 0) {
 			field =
 				expressionToValidatedField(windowExpr.args[0]!, ctx) ??
-				expressionToSql(windowExpr.args[0]!);
+				refuseExpressionIn(
+					`The argument of ${fn}() over (...)`,
+					windowExpr.args[0]!,
+				);
 		}
 
 		// Extract offset and defaultValue for lag/lead (args[1] and args[2])
@@ -507,7 +519,9 @@ function compileSelectExpression(
 		const partitionBy =
 			windowExpr.partitionBy.length > 0
 				? windowExpr.partitionBy.map((e) => {
-						const f = expressionToValidatedField(e, ctx) ?? expressionToSql(e);
+						const f =
+							expressionToValidatedField(e, ctx) ??
+							refuseExpressionIn('partition by of a window', e);
 						if (ctx.currentFromTable && !f.includes('.') && !f.includes('(')) {
 							validateColumnForTable(ctx, ctx.currentFromTable, f);
 						}
@@ -520,7 +534,7 @@ function compileSelectExpression(
 				? windowExpr.orderBy.map((o) => {
 						const f =
 							expressionToValidatedField(o.expression, ctx) ??
-							expressionToSql(o.expression);
+							refuseExpressionIn('order by of a window', o.expression);
 						if (ctx.currentFromTable && !f.includes('.') && !f.includes('(')) {
 							validateColumnForTable(ctx, ctx.currentFromTable, f);
 						}
@@ -691,6 +705,47 @@ function compileMultiSegmentPath(
 	const segments = expr.segments;
 	const firstSegmentLower = (segments[0] as string).toLowerCase();
 
+	// After a binding, the relation read decides: a keyword that another table
+	// declares takes neither its depth nor the name of its column.
+	const hierarchyColumn = segments[1]!;
+	const bindingHierarchy =
+		segments.length === 2
+			? resolveBindingRecursiveRelationColumn(
+					ctx,
+					ctx.currentFromTable,
+					segments[0]!,
+					hierarchyColumn,
+					expr.depthHint,
+				)
+			: undefined;
+	if (bindingHierarchy) {
+		const relationColumnIntent: ExpressionIntent = {
+			kind: 'relationColumn',
+			relationColumnLabelOrigin: 'nql',
+			relation: bindingHierarchy.relation,
+			column: hierarchyColumn,
+			as: item.alias ?? `${bindingHierarchy.relation}.${hierarchyColumn}`,
+			...(item.alias === undefined && { defaultRelationColumnLabel: true }),
+		};
+		return markNqlTrustedRelationFilter(relationColumnIntent, {
+			relation: bindingHierarchy.relation,
+			targetTable: bindingHierarchy.targetTable,
+			sourceColumn: bindingHierarchy.sourceColumn,
+			targetColumn: bindingHierarchy.targetColumn,
+			hops: bindingHierarchy.hops,
+			selectedColumn: hierarchyColumn,
+			...(bindingHierarchy.cardinality !== undefined && {
+				cardinality: bindingHierarchy.cardinality,
+			}),
+			...(bindingHierarchy.relationType !== undefined && {
+				relationType: bindingHierarchy.relationType,
+			}),
+			...(bindingHierarchy.recursive !== undefined && {
+				recursive: bindingHierarchy.recursive,
+			}),
+		});
+	}
+
 	// Check for pseudo-column traversal
 	if (ctx.pseudoColumnKeywords.has(firstSegmentLower)) {
 		const firstSegment: string = firstSegmentLower;
@@ -703,13 +758,7 @@ function compileMultiSegmentPath(
 						`Only recursive traversals support depth hints.`,
 				);
 			}
-			/* v8 ignore start — defensive: parser produces valid finite integers for depth hints -- @preserve */
-			if (!Number.isFinite(depthHint) || depthHint < 1 || depthHint > 100) {
-				throw new Error(
-					`Invalid depth hint [${depthHint}]: must be an integer between 1 and 100.`,
-				);
-			}
-			/* v8 ignore stop -- @preserve */
+			assertDepthHint(depthHint);
 		}
 
 		const traversals: string[] = [firstSegment];
@@ -730,43 +779,6 @@ function compileMultiSegmentPath(
 		}
 		/* v8 ignore stop -- @preserve */
 		const targetColumn = segments[i]!;
-		const bindingRelation =
-			traversals.length === 1
-				? resolveBindingRecursiveRelationColumn(
-						ctx,
-						ctx.currentFromTable,
-						firstSegment,
-						targetColumn,
-						depthHint,
-					)
-				: undefined;
-		if (bindingRelation) {
-			const relationColumnIntent: ExpressionIntent = {
-				kind: 'relationColumn',
-				relationColumnLabelOrigin: 'nql',
-				relation: bindingRelation.relation,
-				column: targetColumn,
-				as: item.alias ?? `${bindingRelation.relation}.${targetColumn}`,
-				...(item.alias === undefined && { defaultRelationColumnLabel: true }),
-			};
-			return markNqlTrustedRelationFilter(relationColumnIntent, {
-				relation: bindingRelation.relation,
-				targetTable: bindingRelation.targetTable,
-				sourceColumn: bindingRelation.sourceColumn,
-				targetColumn: bindingRelation.targetColumn,
-				hops: bindingRelation.hops,
-				selectedColumn: targetColumn,
-				...(bindingRelation.cardinality !== undefined && {
-					cardinality: bindingRelation.cardinality,
-				}),
-				...(bindingRelation.relationType !== undefined && {
-					relationType: bindingRelation.relationType,
-				}),
-				...(bindingRelation.recursive !== undefined && {
-					recursive: bindingRelation.recursive,
-				}),
-			});
-		}
 		assertNoBindingRelationConstruct(
 			ctx,
 			ctx.currentFromTable,
@@ -805,6 +817,7 @@ function compileMultiSegmentPath(
 		ctx.currentFromTable,
 		segments.slice(0, -1),
 		column,
+		expr.depthHint,
 	);
 	if (!bindingRelation) {
 		assertNoBindingRelationConstruct(
@@ -921,9 +934,10 @@ function compileCaseExpression(
 }
 
 /**
- * Compile an NqlExpression to ExpressionIntent for use in CASE results.
+ * Compile an NqlExpression to ExpressionIntent for use in CASE results and in
+ * the expression of an ORDER BY.
  */
-function compileExpressionToIntent(
+export function compileExpressionToIntent(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,

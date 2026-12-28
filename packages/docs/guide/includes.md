@@ -4,7 +4,7 @@ title: Relations & Includes
 
 # Relations and Includes
 
-Includes are the mechanism for eager-loading related records in a single round-trip. You declare which relations to load; the planner chooses the optimal SQL strategy automatically.
+Includes load related records in a single round trip. You declare which relations to load, and the adapter chooses how to read them.
 
 ---
 
@@ -314,11 +314,13 @@ To act on the latest hierarchy and keep it unchanged until the transaction ends,
 
 ---
 
-## How the Planner Chooses a Strategy
+<a id="how-the-planner-chooses-a-strategy"></a>
+
+## How PostgreSQL Chooses a Strategy
 
 Nested includes keep their parent's resolved strategy; mixed strategies and includes nested under a CTE are refused (#894).
 
-The planner picks the SQL strategy from the query shape by default:
+PostgreSQL picks the SQL strategy from the requested shape by default:
 
 | Strategy | When used | Notes |
 |----------|-----------|-------|
@@ -330,8 +332,8 @@ Inspect the chosen strategy at any time with `dump()`:
 
 ```typescript
 const dump = orm.select('users').include('posts').dump();
-console.log(dump.plan?.decisions);
-// [{ type: 'include-strategy', context: { relation: 'posts', ... }, choice: 'json_agg', reasoning: '...', ... }]
+const include = dump.plan?.decisions.find((decision) => decision.type === 'include-strategy');
+console.log(include?.choice); // json_agg
 ```
 
 If the planner emits a performance warning (e.g., potential N+1), it appears in `dump.plan?.warnings`.
@@ -341,7 +343,18 @@ If the planner emits a performance warning (e.g., potential N+1), it appears in 
 Include options are honoured or refused at every depth. Limits must be non-negative
 safe integers. `json_agg` honours field-only `orderBy` with or without a limit;
 its array follows that order, with primary-key tie-breakers last. Ordered includes
-require a provable total order. JSON aggregation limits ordered rows per parent
+require keys that say which row comes first: a primary key, or an `orderBy` that holds a
+`unique` column that is not nullable, or every key column of a UNIQUE constraint or
+unique index. The key columns are not nullable, unless the constraint or index is
+`NULLS NOT DISTINCT`; the constraint is not deferrable; the index is
+on plain columns and without a `where`, and the model does not mark it as not valid or not
+ready (a schema rebuilt from its definition has no such mark). A constraint over several columns counts in
+a schema that declares it or that `getSchemaFromDb()` read, not in the model that
+`adapter.introspect()` returns. The check reads the schema, not the rows. Two rows
+can still be equal in the order when a table inherits from the target (`INHERITS`),
+when a primary key or a constraint on one column is deferrable, when a `NOT NULL`
+is `NOT VALID`, or when an index compares its columns in another way than the
+order. JSON aggregation limits ordered rows per parent
 before aggregation, independently at each nested depth. Omitted null placement uses PostgreSQL defaults
 (ASC: NULLS LAST; DESC: NULLS FIRST); explicit `first`/`last` is preserved.
 Lateral limits order rows inside the subquery before limiting each parent;

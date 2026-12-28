@@ -5,9 +5,11 @@
  */
 
 import { makeTable } from '@oclif/table';
-import { Box, Text } from 'ink';
+import { Box, Text as InkText } from 'ink';
 import React from 'react';
 import { config } from '../config.js';
+import { terminalText } from '../utils/output.js';
+import { Text } from './components/Text.js';
 import type { ExecutionResult } from './db-connection.js';
 import { printedTable } from './printed-rows.js';
 
@@ -26,6 +28,29 @@ function formatValue(value: unknown): string {
 	return String(value);
 }
 
+/** Text of a table cell. A table that cuts its lines turns `\n` into a space, and would leave `\r` alone. */
+const cellText = (text: string): string =>
+	terminalText(text).replaceAll('\r\n', '\n');
+
+/** Text for a database error, which can come without a message. */
+export function describeError(error: string): string {
+	return error || 'PostgreSQL gave no message';
+}
+
+const countRows = (count: number): string =>
+	`${count} row${count !== 1 ? 's' : ''}`;
+
+/** What a successful statement did: rows returned, rows written, or neither. */
+export function describeOutcome(result: ExecutionResult): string {
+	// A read has columns even when it finds nothing, and `SELECT FROM t` has rows
+	// without columns. Without either, a read looks like any other statement.
+	if (result.columns.length > 0 || result.rows.length > 0)
+		return countRows(result.rowCount);
+	return result.affectedRows === undefined
+		? 'Done'
+		: `${countRows(result.affectedRows)} affected`;
+}
+
 interface ExecutionResultDisplayProps {
 	result: ExecutionResult;
 }
@@ -34,13 +59,13 @@ export function ExecutionResultDisplay({
 	result,
 }: ExecutionResultDisplayProps) {
 	// Handle error
-	if (result.error) {
+	if (result.error !== undefined) {
 		return (
 			<Box flexDirection="column" marginY={1}>
 				<Text bold color="red">
 					❌ Database Error
 				</Text>
-				<Text color="red">{result.error}</Text>
+				<Text color="red">{describeError(result.error)}</Text>
 				<Text color="gray" dimColor>
 					({result.executionTimeMs}ms)
 				</Text>
@@ -52,7 +77,9 @@ export function ExecutionResultDisplay({
 	if (result.rows.length === 0) {
 		return (
 			<Box flexDirection="column" marginY={1}>
-				<Text color="gray">0 rows ({result.executionTimeMs}ms)</Text>
+				<Text color="gray">
+					{describeOutcome(result)} ({result.executionTimeMs}ms)
+				</Text>
 			</Box>
 		);
 	}
@@ -76,14 +103,14 @@ export function ExecutionResultDisplay({
 	// Format data for @oclif/table
 	const formattedData = rows.map((row) =>
 		Object.fromEntries(
-			columns.map((_, i) => [`column${i}`, formatValue(row[i])]),
+			columns.map((_, i) => [`column${i}`, cellText(formatValue(row[i]))]),
 		),
 	);
 
 	// Build column config with configured overflow
 	const columnConfig = columns.map((name, i) => ({
 		key: `column${i}`,
-		name,
+		name: cellText(name),
 		overflow: tableConfig.overflow,
 	}));
 
@@ -106,7 +133,8 @@ export function ExecutionResultDisplay({
 
 	return (
 		<Box flexDirection="column" marginY={1}>
-			<Text>{tableOutput}</Text>
+			{/* The table has its own colors. */}
+			<InkText>{tableOutput}</InkText>
 			<Text color="green">
 				{rowCount} row{rowCount !== 1 ? 's' : ''} ({executionTimeMs}ms)
 				{rowCount > MAX_DISPLAYED_ROWS && (

@@ -433,7 +433,7 @@ WHERE employees.name LIKE $1
 
 ### IN (Value List)
 
-Check membership against a list of values. The values are bound as one array parameter, and each column in the list is compared on its own. Texts that name a period, such as `'2025-Q1'`, are the exception: each stands for its range of dates, and such a list can hold nothing else.
+Check membership against a list of values. The values are bound as one array parameter, an empty list has no parameter, and each column in the list is compared on its own. On a column that dbsp knows to be an array, each element is one parameter: see [queries](../guide/queries.md). Texts that name a period, such as `'2025-Q1'`, are the exception: each stands for its range of dates, and such a list can hold nothing else.
 
 ```nql
 employees | where departmentId in (1, 2, 3)
@@ -497,7 +497,9 @@ WHERE NOT (employees.department_id = ANY ($1))
 
 ### ORDER BY
 
-Sort results by any column. Defaults to `asc`; specify `desc` for descending order.
+Sort results by any column. Defaults to `asc`; specify `desc` for descending order. An expression there is refused,
+as in `group by`: the message shows the expression when it can print it, and its kind otherwise. Over a `bind`, the
+checks of the bind come first: a column it does not project, a JSON operator or a window function is reported instead.
 
 ```nql
 posts | order by viewCount desc
@@ -744,6 +746,11 @@ SELECT role_edges.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id
 *Schema: ecommerce*
 
 Aggregate functions combine with `group by` for per-group statistics. Here we count orders per customer.
+An aggregate also takes an expression of the row, such as `sum(price * quantity)`, except under `distinct`.
+`group by` takes columns: an expression there is refused, so compute it as a named output of a query, `| bind` it,
+and group the next query by that name. The message shows the expression when it can print it, and its kind
+otherwise. Over a `bind`, the checks of the bind come first: a column it does not project, a JSON operator or a window
+function is reported instead.
 
 ```nql
 orders | group by customerId | select count(*)
@@ -881,6 +888,8 @@ SELECT count(DISTINCT comments.author_name)
 ### RANK with PARTITION BY
 
 Rank products by price within each category. `PARTITION BY` creates independent ranking groups — NQL mirrors the SQL window function syntax exactly.
+The items of the `partition by` and `order by` of a window, and the value that a window function reads, are columns: an
+expression there is refused, as in `group by`. The offset of `lag` and `lead` is a non-negative integer, and their default a value, not a column.
 
 ```nql
 products | select *, rank() over (partition by categoryId order by price desc) as priceRank
@@ -1445,7 +1454,7 @@ recent_users | select username, createdAt
   with src as (added | select id) src | select id
   ```
 
-  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it when it gets the three lines as one program: in one `--eval`, or in an `--input` file with ` \` at the end of the first two lines. With `--db`, add `!` at the end to run the write. `orm.nql` supports no `with` after a write.
+  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it when it gets the three lines as one program: in one `--eval`, or in an `--input` file with ` \` at the end of the first two lines. With `--db`, add `!` at the end to run the write. Both `orm.nql` and `dbsp repl` run the program one statement after the other in one transaction, so a last `with` or set operation sees what the program wrote.
 - A set operation (`| union`, `| intersect`, `| except`) as a CTE body or as the outer query of a `with` is not supported yet (#1080): `compile()` reports it with the code `ERR-NOTYET-001` and the fields `construct`, `position` and `issue`, and `orm.nql` throws `NotYetSupportedError`
 - `with` is now a **reserved keyword** — identifiers named `with` require quoting
 
@@ -1520,6 +1529,11 @@ SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n
 ```
 </details>
 
+In a column of the list, a depth after the name stops the walk there: `allReports[2].name` returns the first two levels.
+It is a whole number from 1 to 100, and it replaces the relation's `maxDepth`. The star takes no depth. In a query
+that reads a table, the columns of one hierarchy are read from the same rows, so each of them writes the same depth: `allReports[2].name, allReports.title`
+is refused.
+
 Selected pseudo-column fields use the same payload resolver and private traversal keys:
 
 ```nql
@@ -1532,6 +1546,22 @@ employees | select name, allReports.name
 SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n.name AS name, __n.id AS id, __n.manager_id AS manager_id, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.manager_id = employees.id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.name AS name, __n.id AS id, __n.manager_id AS manager_id, "allReports_walk".__depth + 1 AS __depth, "allReports_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "allReports_walk" JOIN hierarchy.employees AS __n ON __n.manager_id = "allReports_walk".id WHERE "allReports_walk".__depth < 10 AND __n.id <> ALL ("allReports_walk".__visited)) SELECT json_agg(json_build_object('name', "allReports_walk".name, '__dbsp_node', "allReports_walk".__node_text, '__dbsp_parent', "allReports_walk".__parent_text, '__dbsp_depth', "allReports_walk".__depth) ORDER BY "allReports_walk".__depth, "allReports_walk".id) FROM "allReports_walk"), '[]'::json) AS "allReports_json" FROM hierarchy.employees
 ```
 </details>
+
+### A Hierarchy after `bind`
+
+A role also reads the hierarchy of each row of a binding, in a column of the `select`:
+
+```nql
+employees | select id, name, managerId | bind staff
+staff | select name, allReports.name
+```
+
+- The column holds the values alone, nearest level first and without `depth`: `{ "name": "Ada", "allReports.name": ["Grace", "Linus"] }`. `allReports[1].name` stops at the first level.
+- The values are JSON values: a `bigint` or a `decimal` in the list is a number and can lose digits. Read such a column without the `bind` to keep them.
+- The binding must select the column that the walk starts from: the foreign key (`managerId`) for `managementChain`, the key it references (`id`) for `allReports`.
+- `ascendant` and `descendant` stand for the two directions without the name of a role. When the table has several hierarchies, they follow the first one of the schema whose column the binding selects. Write the name of the role there. A hierarchy that is itself called `ascendant` or `descendant` is read under that name.
+- In a cycle, a walk that comes back to its starting row returns that row too, once. Without a binding, the starting row is left out.
+- A hierarchy is refused elsewhere in a query that reads a binding, such as `where` or `order by`. `orm.nql` also refuses it on a table where a default filter applies.
 
 ---
 
@@ -1886,7 +1916,7 @@ When composing a direct bundle with a final `WITH`, give each CTE a name that no
 
 If the source filter takes an otherwise admissible statement over PostgreSQL's 65,535 bind parameters, compilation refuses it. A statement that already exceeds that limit can retain its original SQL and parameters in `.dump()` for compatibility.
 
-A tag program can also contain ordered mutations. A non-final mutation may end with `| bind <name>` when it includes a `| select ...` returning projection. During execution, each mutation runs in source order inside one adapter transaction; each mutation fires its own `beforeMutation` and `afterMutation` hooks. Rows returned by a bound mutation feed later statements as a standard SQL CTE, for example `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false UNION ALL VALUES (...))`. Each column is cast to its type from the model schema, so the CTE stays correctly typed even when zero rows come back. This is not a PostgreSQL writable CTE; NQL executes the mutation first, then materializes its returned rows for subsequent statements.
+A tag program can also contain ordered mutations. A non-final mutation may end with `| bind <name>` when it includes a `| select ...` returning projection. During execution, each mutation runs in source order inside one adapter transaction; each mutation fires its own `beforeMutation` and `afterMutation` hooks. Rows returned by a bound mutation feed later statements as a standard SQL CTE, for example `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 uuid))`. Each column is read as its type from the model schema, so the CTE stays correctly typed even when zero rows come back. This is not a PostgreSQL writable CTE; NQL executes the mutation first, then materializes its returned rows for subsequent statements.
 
 Use `.dump()` to inspect the compile-only statement sequence. Each step in `sequence` has its own `sql` and `params`, numbered from `$1`. The top-level `sql` and `params` describe the last statement, whose result the program returns. Since `.dump()` does not execute the bound mutation, each empty runtime binding is emitted as a typed empty relation such as `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false)`:
 
@@ -2053,9 +2083,13 @@ Constraints to rely on:
 - Binding names must be unique within one NQL program, and a later `with` clause cannot reuse one.
 - A bound mutation must include `| select ...`, which becomes `RETURNING`, so that later statements have rows to read.
 - Later statements may reference only columns projected by the bound query or mutation.
-- Bound mutation rows are materialized for later statements as standard SQL CTEs: runtime rows use `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false UNION ALL VALUES (...)`, while compile-only empty bindings use only the typed `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.
+- Bound rows, those of a mutation and those of an earlier read, are materialized for later statements as standard SQL CTEs: runtime rows use a typed `SELECT ... WHERE false UNION ALL SELECT ... FROM pg_catalog.json_to_recordset(...)`, while compile-only empty bindings use only the typed `SELECT ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.
+- The rows of a binding are one parameter, whatever their number, and a binding without rows has none: a JSON text that holds, for each cell, the text that PostgreSQL returned. A later statement reads this exact text: every digit of a `numeric` inside a `jsonb`, the microseconds of a `timestamptz`. A model type `json` without `dbType` is read as `jsonb`, which keeps one of two repeated keys. What a hook or a client type parser does to the rows does not change it. This text is one JavaScript string, which Node.js limits to about 536 million UTF-16 code units: above it the statement is refused and the program is rolled back. Bind fewer columns or rows, or copy the rows with one `insert into ... from` statement.
+- A `date`, a `timestamp` or a `timestamptz` must be returned in ISO form, the default `DateStyle` of PostgreSQL. When the session had another style at that moment, a statement that reads the binding is refused and the program is rolled back. Run `SET datestyle = 'ISO'`, or leave the column out of the binding. `infinity` and NULL are accepted in every style, and an array of dates is checked by its binary form instead.
+- PostgreSQL reads the text of a cell with the settings of the session. A program that changes `search_path`, `IntervalStyle` or `lc_monetary` between two statements, or a session with `extra_float_digits` at 0 or less, can change a `regclass`, an `interval`, a `money` or a floating-point value. When the style is not ISO, a range or a composite that contains dates can also change, because several time zones share one abbreviation. With `array_nulls` off, a NULL in a domain over an array becomes the text `NULL`.
 - Where-less NQL `update` and `delete` fail unless the compiler is explicitly configured with `allowUnfilteredMutations`.
 - A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows.
+- A read that is bound before a mutation and read after it cannot have, together, an array column, an `order by` and a row lock: see [below](#an-array-in-an-ordered-and-locked-binding).
 
 #### Snapshot semantics across an intervening mutation
 
@@ -2104,6 +2138,30 @@ if (!unsupportedSnapshotShape.includes('unsupported snapshot shape (#186)')) {
   throw new Error(unsupportedSnapshotShape || 'expected the sum snapshot to fail loud');
 }
 ```
+
+#### An array in an ordered and locked binding
+
+A program is refused and rolled back when a statement after a mutation reads a binding whose read comes before that mutation and has these three things together: an array column, an `order by`, and a row lock such as `for update`. This holds in `orm.nql` and in `dbsp repl`, even when the later statement does not read the array. Here `skills` is a `text[]`:
+
+```text
+employees | where status = 'waiting' | select id, skills | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+picked | select id, skills
+```
+
+```text
+Invalid NQL binding picked.skills: cannot preserve the result order of a row-locking producer
+```
+
+Bind only the key, under the same order and lock, and read the array from the table afterwards:
+
+```text
+employees | where status = 'waiting' | select id | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+employees | where id in (picked | select id) | select id, skills
+```
+
+The same row is locked and updated, and its `skills` are returned. The last statement reads the table after the mutation, so it returns the new value of a column that the program changes. When several rows are bound, give the last statement its own `order by`. If you do not need the order or the lock, remove it from the binding instead.
 
 ---
 
