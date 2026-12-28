@@ -1,3 +1,15 @@
+import { defaultTokenText } from './sql.js';
+
+export function shortExactRealLiteral(sql: string): string | undefined {
+	const match = /^[-+]?(\d{1,9})\.(\d{1,6})$/.exec(sql);
+	if (!match) return;
+	const [, whole = '', fraction = ''] = match;
+	// An integer coefficient over 10^n is dyadic if the 5^n factor cancels.
+	// The bounded coefficient remains exactly representable as a double.
+	if (BigInt(whole + fraction) % 5n ** BigInt(fraction.length) === 0n)
+		return String(Number(sql));
+}
+
 export function exactRealDefault(value: number): string {
 	if (Number.isSafeInteger(value)) return String(value);
 	const bytes = new DataView(new ArrayBuffer(8));
@@ -23,15 +35,21 @@ export function exactRealDefault(value: number): string {
 }
 
 export function readExactRealDefault(sql: string): number | undefined {
-	const match = /^CAST\((-?\d{1,16}) AS REAL\)((?: [*/] \d{1,19}){1,18})$/.exec(
-		sql,
-	);
+	const match =
+		/^CAST \( (- )?(\d{1,16}) AS REAL \)((?: [*/] \d{1,19}){1,18})$/i.exec(
+			defaultTokenText(sql),
+		);
 	if (!match) return;
-	const [, significand = '', factors = ''] = match;
-	let value = Number(significand);
+	const [, negative, significand = '', factors = ''] = match;
+	const signed = `${negative ? '-' : ''}${significand}`;
+	let value = Number(signed);
 	for (const [, operator, factor] of factors.matchAll(/ ([*/]) (\d+)/g)) {
 		const power = Number(factor);
 		value = operator === '*' ? value * power : value / power;
 	}
-	if (Number.isFinite(value) && exactRealDefault(value) === sql) return value;
+	if (
+		Number.isFinite(value) &&
+		exactRealDefault(value) === `CAST(${signed} AS REAL)${factors}`
+	)
+		return value;
 }

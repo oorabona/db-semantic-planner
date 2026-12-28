@@ -4,7 +4,11 @@ import {
 	type SqliteColumnType,
 } from '../values/column-type.js';
 import { encodeInteger, encodeSqliteValue } from '../values/encode.js';
-import { exactRealDefault, readExactRealDefault } from './real-default.js';
+import {
+	exactRealDefault,
+	readExactRealDefault,
+	shortExactRealLiteral,
+} from './real-default.js';
 import {
 	defaultExpression,
 	expressionSql,
@@ -74,7 +78,9 @@ export function renderDefault(column: ColumnIR): string {
 	if (encoded instanceof Uint8Array)
 		return `X'${Buffer.from(encoded).toString('hex')}'`;
 	if (typeof encoded === 'number' && !Number.isSafeInteger(encoded))
-		return `(${exactRealDefault(encoded)})`;
+		return (
+			shortExactRealLiteral(String(encoded)) ?? `(${exactRealDefault(encoded)})`
+		);
 	return String(encoded);
 }
 
@@ -86,7 +92,9 @@ export function canonicalKeyDefault(
 	const type = classifySqliteColumn(column);
 	const expression = defaultExpression(sql);
 	const known = readDefault(expression, type);
-	if (typeof known !== 'object') return expression;
+	if (typeof known === 'string') return expression;
+	if (typeof known === 'number')
+		return shortExactRealLiteral(String(known)) ?? exactRealDefault(known);
 	const literal = keyDefaultLiteral(sql);
 	if (literal === null) return 'NULL';
 	switch (type.kind) {
@@ -98,13 +106,13 @@ export function canonicalKeyDefault(
 			return encoded === undefined ? undefined : String(encoded);
 		}
 		case 'boolean':
-			if (literal === false || literal === 0n) return '0';
-			if (literal === true || literal === 1n) return '1';
+			if (literal === false || literal === 0n || literal === '0') return '0';
+			if (literal === true || literal === 1n || literal === '1') return '1';
 			return;
 		case 'float':
 			if (typeof literal === 'bigint' && Number.isSafeInteger(Number(literal)))
 				return String(literal);
-			return;
+			return shortExactRealLiteral(expression);
 		case 'bytes':
 			if (literal instanceof Uint8Array)
 				return `X'${Buffer.from(literal).toString('hex')}'`;

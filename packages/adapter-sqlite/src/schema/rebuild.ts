@@ -30,6 +30,7 @@ import {
 } from './rebuild-dependencies.js';
 import {
 	columnClauses,
+	expressionSql,
 	keySignature,
 	qualifySchemaDefinition,
 	quoteIdentifier,
@@ -238,8 +239,8 @@ function renderTableParts(
 			type,
 			definition: [
 				quoteIdentifier(name),
-				type,
-				...[...original, ...extra].map(({ sql }) => sql),
+				type && expressionSql(type),
+				...[...original, ...extra].map(({ sql }) => expressionSql(sql)),
 			]
 				.filter(Boolean)
 				.join(' '),
@@ -290,7 +291,7 @@ function renderTableParts(
 		...columns.map(({ definition }) => definition),
 		...constraints.map(({ sql }) => sql),
 		...targetConstraints.filter(isNew).map(({ sql }) => sql),
-	];
+	].map(expressionSql);
 	return {
 		definition: `(\n  ${parts.join(',\n  ')}\n)${modes.length ? ` ${modes.join(', ')}` : ''};`,
 		columns,

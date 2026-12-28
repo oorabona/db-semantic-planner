@@ -269,6 +269,28 @@ describe('SQLite schema', () => {
 		},
 	);
 
+	it('accepts a quoted boolean default with exact integer affinity', async (test) => {
+		const database = open(test);
+		const definition = schema({
+			flags: {
+				id: priceId,
+				active: { type: 'boolean', unique: true, default: { sql: "'1'" } },
+			},
+		});
+		for (const sql of generateDDL(definition.model)) database.exec(sql);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		await orm.insert('flags').values({ id: 1 }).execute();
+		await expect(
+			orm.insert('flags').values({ id: 2, active: true }).execute(),
+		).rejects.toThrow('UNIQUE constraint failed: flags.active');
+		expect(await orm.select('flags').all()).toStrictEqual([
+			{ id: 1, active: true },
+		]);
+	});
+
 	it('uses the encoded float default for both keyed and ordinary columns', async (test) => {
 		const database = open(test);
 		const value = 1.6305031405698478e303;

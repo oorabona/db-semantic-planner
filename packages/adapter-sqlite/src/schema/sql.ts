@@ -709,6 +709,12 @@ export function defaultExpression(sql: string): string {
 	return first ? sql.slice(first.start, tokens.at(-1)?.end) : '';
 }
 
+export function defaultTokenText(sql: string): string {
+	return defaultTokens(sql)
+		.map(({ start, end }) => sql.slice(start, end))
+		.join(' ');
+}
+
 export function textOrNullDefault(sql: string): string | null | undefined {
 	const tokens = defaultTokens(sql);
 	if (tokens.length !== 1) return;

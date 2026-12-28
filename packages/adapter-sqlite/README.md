@@ -50,7 +50,8 @@ present in those facts even when it is absent from the model's `tables`.
 Primary keys, unique constraints, unique indexes and foreign keys use the
 same value encoding as a bound assignment. Use the typed default, or a SQL
 literal that already has the stored representation. A UUID literal uses
-lowercase text. Declare a scale for a decimal key and match it in SQL literals,
+lowercase text, and an integer uses plain decimal digits with an optional sign.
+Declare a scale for a decimal key and match it in SQL literals,
 such as `'1.00'` for `numeric(12,2)`. Use a scalar column as the key when
 storing a JSON or JSONB document.
 A partial-index predicate runs in SQLite as written, so compare a UUID, date

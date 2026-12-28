@@ -299,33 +299,153 @@ describe('SQLite migration', () => {
 		]);
 	});
 
-	it('retains compatible values when narrowing the type of a list element', async (test) => {
+	it.each([false, true])(
+		'retains compatible list elements when narrowing with a key = %s',
+		async (unique) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const schemaAt = (dbType: 'int4[]' | 'int2[]') =>
+				schema({ items: { id, val: { type: 'integer', dbType, unique } } });
+			const prior = schemaAt('int4[]');
+			for (const sql of generateDDL(prior.model)) database.exec(sql);
+			const orm = createOrm({
+				schema: prior,
+				adapter: createSqliteAdapter(database),
+			});
+			await orm
+				.insert('items')
+				.values({ id: 1, val: [12, null] })
+				.execute();
+			const desired = schemaAt('int2[]');
+			expect((await migrateSqlite(database, { schema: desired })).kind).toBe(
+				'applied',
+			);
+			const narrowed = createOrm({
+				schema: desired,
+				adapter: createSqliteAdapter(database),
+			});
+			expect(await narrowed.select('items').all()).toStrictEqual([
+				{ id: 1, val: [12, null] },
+			]);
+			if (unique)
+				await expect(
+					narrowed
+						.insert('items')
+						.values({ id: 2, val: [12, null] })
+						.execute(),
+				).rejects.toThrow('UNIQUE constraint failed: items.val');
+			expect(rows(database, 'items')).toStrictEqual([
+				{ id: 1, val: '[12,null]' },
+			]);
+		},
+	);
+
+	it('adds an exact fractional default without rebuilding rows whose rowid spellings are hidden', async (test) => {
 		const database = fixture(test, { empty: true });
-		const schemaAt = (dbType: 'int4[]' | 'int2[]') =>
-			schema({ items: { id, val: { type: 'integer', dbType } } });
-		const prior = schemaAt('int4[]');
-		for (const sql of generateDDL(prior.model)) database.exec(sql);
-		const orm = createOrm({
-			schema: prior,
-			adapter: createSqliteAdapter(database),
+		const fields = { id, rowid: 'text', _rowid_: 'text', oid: 'text' } as const;
+		const before = schema({ items: fields });
+		for (const sql of generateDDL(before.model)) database.exec(sql);
+		database.exec("INSERT INTO items VALUES (1, 'one', 'two', 'three')");
+		const wanted = schema({
+			items: {
+				...fields,
+				ratio: { type: 'number', dbType: 'double precision', default: 0.5 },
+			},
 		});
-		await orm
-			.insert('items')
-			.values({ id: 1, val: [12, null] })
-			.execute();
-		const desired = schemaAt('int2[]');
-		expect((await migrateSqlite(database, { schema: desired })).kind).toBe(
+		const preview = await migrateSqlite(
+			database,
+			{ schema: wanted },
+			{ mode: 'check' },
+		);
+		if (preview.kind !== 'would-apply')
+			throw new Error('Expected to add a column');
+		expect(preview.steps).toMatchObject([
+			{ kind: 'add_column', table: 'items' },
+		]);
+		expect((await migrateSqlite(database, { schema: wanted })).kind).toBe(
 			'applied',
 		);
-		const narrowed = createOrm({
+		expect(rows(database, 'items')).toStrictEqual([
+			{ id: 1, rowid: 'one', _rowid_: 'two', oid: 'three', ratio: 0.5 },
+		]);
+		database.exec(
+			'CREATE TEMP TRIGGER audit_items AFTER INSERT ON items BEGIN SELECT 1; END',
+		);
+		expect(
+			(await migrateSqlite(database, { schema: wanted }, { mode: 'check' }))
+				.kind,
+		).toBe('no-drift');
+	});
+
+	it('compares a commented exact REAL expression to its equivalent literal key default', async (test) => {
+		const database = fixture(test, { empty: true });
+		const key = {
+			type: 'number',
+			dbType: 'double precision',
+			unique: true,
+		} as const;
+		const prior = schema({
+			items: {
+				id,
+				ratio: {
+					...key,
+					default: {
+						sql: 'CAST(4503599627370496 AS REAL) /* half */ / 9007199254740992',
+					},
+				},
+			},
+		});
+		for (const sql of generateDDL(prior.model)) database.exec(sql);
+		database.exec(
+			'INSERT INTO items(id) VALUES(1); CREATE TEMP TRIGGER audit_items AFTER INSERT ON items BEGIN SELECT 1; END;',
+		);
+		const desired = schema({ items: { id, ratio: { ...key, default: 0.5 } } });
+		expect(
+			(await migrateSqlite(database, { schema: desired }, { mode: 'check' }))
+				.kind,
+		).toBe('no-drift');
+		const orm = createOrm({
 			schema: desired,
 			adapter: createSqliteAdapter(database),
 		});
-		expect(await narrowed.select('items').all()).toStrictEqual([
-			{ id: 1, val: [12, null] },
+		await expect(
+			orm.insert('items').values({ id: 2, ratio: 0.5 }).execute(),
+		).rejects.toThrow('UNIQUE constraint failed: items.ratio');
+		expect(await orm.select('items').all()).toStrictEqual([
+			{ id: 1, ratio: 0.5 },
 		]);
-		expect(rows(database, 'items')).toStrictEqual([
-			{ id: 1, val: '[12,null]' },
+	});
+
+	it('preserves a line comment after an equivalent UUID default during rebuild', async (test) => {
+		const database = fixture(test, { empty: true });
+		const uuid = '01234567-89ab-cdef-0123-456789abcdef';
+		database.exec(`CREATE TABLE items(id INT NOT NULL PRIMARY KEY, token uuid_text NOT NULL UNIQUE DEFAULT (('${uuid}')) -- retained
+			, note TEXT NOT NULL); INSERT INTO items(id,note) VALUES(1,'Ada');`);
+		const target = schema({
+			items: {
+				id,
+				token: { type: 'uuid', unique: true, default: uuid },
+				note: { type: 'text', unique: true },
+			},
+		});
+		expect((await migrateSqlite(database, { schema: target })).kind).toBe(
+			'applied',
+		);
+		const orm = createOrm({
+			schema: target,
+			adapter: createSqliteAdapter(database),
+		});
+		await expect(
+			orm
+				.insert('items')
+				.values({
+					id: 2,
+					token: '01234567-89ab-cdef-0123-456789abcdee',
+					note: 'Ada',
+				})
+				.execute(),
+		).rejects.toThrow('UNIQUE constraint failed: items.note');
+		expect(await orm.select('items').all()).toStrictEqual([
+			{ id: 1, token: uuid, note: 'Ada' },
 		]);
 	});
 

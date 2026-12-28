@@ -70,9 +70,7 @@ export function sameKeyEncoding(
 		const left = source.element;
 		const right = target.element;
 		if (left.kind === 'integer' && right.kind === 'integer')
-			return (
-				left.bits === right.bits || (left.bits === 16 && right.bits === 32)
-			);
+			return (left.bits === 64) === (right.bits === 64);
 		return left.kind === right.kind;
 	}
 	return source.kind === target.kind;
