@@ -1,6 +1,6 @@
 import type { SQLOutputValue, StatementSync } from 'node:sqlite';
-import { resultProjectionFor } from '@dbsp/adapter-pgsql/internal';
-import type { ColumnIR, CompiledQuery, TableIR } from '@dbsp/types';
+import type { resultProjectionFor } from '@dbsp/adapter-pgsql/internal';
+import type { ColumnIR, TableIR } from '@dbsp/types';
 import { convertDeclaredNumericReadValue } from '@dbsp/types/internal';
 import { foldSqliteIdentifier } from './names.js';
 import {
@@ -18,20 +18,19 @@ export type SqliteReadOutput =
 			readonly js?: ColumnIR['js'];
 			readonly output: string;
 			readonly sourceTable?: string;
-			readonly computed?: 'json' | 'aggregate' | 'scalar';
+			readonly computed?: 'json' | 'aggregate' | 'scalar' | 'expression';
 	  };
 
 export interface SqliteReadProjection {
-	readonly table: TableIR;
+	readonly table: Pick<TableIR, 'name' | 'columns'>;
 	readonly outputs: readonly SqliteReadOutput[];
 	readonly privatePrefix?: number;
 }
 
 export function withSqliteReadOptions(
-	query: CompiledQuery,
+	result: ReturnType<typeof resultProjectionFor>,
 	projection: SqliteReadProjection,
 ): SqliteReadProjection {
-	const result = resultProjectionFor(query);
 	if (
 		!result ||
 		!('targets' in result) ||
@@ -49,7 +48,7 @@ export function withSqliteReadOptions(
 			if (!target.requestedRead) return output;
 			const type = classifySqliteColumn(output.column);
 			if (
-				output.computed === 'aggregate' &&
+				(output.computed === 'aggregate' || output.computed === 'scalar') &&
 				target.requestedRead.option === 'written'
 			) {
 				if (
