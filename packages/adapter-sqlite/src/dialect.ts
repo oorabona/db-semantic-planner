@@ -10,6 +10,7 @@ import {
 	sqlResTarget,
 	typeCast,
 } from '@dbsp/adapter-pgsql/internal';
+import { prepareSqliteMetadata } from './metadata-statement.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
 import {
@@ -57,7 +58,10 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 			);
 		},
 	};
-	const registered = database.prepare('PRAGMA function_list').all();
+	const registered = prepareSqliteMetadata(
+		database,
+		'PRAGMA function_list',
+	).all();
 	const signatures = [
 		...Object.entries(functions).map(
 			([functionName, callback]) => [functionName, callback.length] as const,

@@ -38,6 +38,10 @@ import {
 } from '@dbsp/core';
 import { expect, test, vi } from 'vitest';
 import { createSqliteAdapter, openSqliteDatabase } from './index.js';
+import {
+	borrowedIntegerReadModes,
+	supportsConnectionReadModes,
+} from './test-support.js';
 
 const nativeArrayRefusal = expect.objectContaining({
 	constructor: InvalidOperationError,
@@ -1585,31 +1589,36 @@ test('refuses DISTINCT ON keys whose stored SQLite values cannot group as declar
 	}
 });
 
-test('refuses a borrowed handle with foreign keys disabled and a later UTF-16 setup', async () => {
-	const database = openSqliteDatabase();
-	try {
-		database.exec('PRAGMA foreign_keys = OFF');
-		expect(() => createSqliteAdapter(database)).toThrow(
-			'Run PRAGMA foreign_keys = ON',
-		);
-		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(0);
-		database.exec('PRAGMA foreign_keys = ON');
-		const orm = createOrm({
-			schema: schema({ employees: { name: 'text' } }),
-			adapter: createSqliteAdapter(database),
-		});
-		database.exec(`
+test.each(borrowedIntegerReadModes)(
+	'refuses disabled foreign keys and UTF-16 on a borrowed handle with readBigInts = %s',
+	async (readBigInts) => {
+		const database = new DatabaseSync(':memory:', { readBigInts });
+		try {
+			database.exec('PRAGMA foreign_keys = OFF');
+			expect(() => createSqliteAdapter(database)).toThrow(
+				'Run PRAGMA foreign_keys = ON',
+			);
+			expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
+				readBigInts ? 0n : 0,
+			);
+			database.exec('PRAGMA foreign_keys = ON');
+			const orm = createOrm({
+				schema: schema({ employees: { name: 'text' } }),
+				adapter: createSqliteAdapter(database),
+			});
+			database.exec(`
 			PRAGMA encoding = 'UTF-16le';
 			CREATE TABLE employees (name TEXT);
 			INSERT INTO employees VALUES ('é'), ('Ā');
 		`);
-		await expect(orm.select('employees').orderBy('name').all()).rejects.toThrow(
-			'Use a UTF-8 SQLite database',
-		);
-	} finally {
-		database.close();
-	}
-});
+			await expect(
+				orm.select('employees').orderBy('name').all(),
+			).rejects.toThrow('Use a UTF-8 SQLite database');
+		} finally {
+			database.close();
+		}
+	},
+);
 
 test('reads actual star columns and keeps adjacent named outputs aligned', async () => {
 	const database = openSqliteDatabase();
@@ -2206,41 +2215,151 @@ test.each([false, true])(
 	},
 );
 
-test('preserves aggregate helper signatures on a borrowed connection', async () => {
-	const database = openSqliteDatabase();
-	try {
-		database.exec(
-			'CREATE TABLE employees (units INTEGER); INSERT INTO employees VALUES (2), (3)',
-		);
-		database.function('dbsp_integer_avg', (left, right) => `${left}:${right}`);
-		const orm = createOrm({
-			schema: schema({ employees: { units: 'integer' } }),
-			adapter: createSqliteAdapter(database),
+test.skipIf(!supportsConnectionReadModes).each([false, true])(
+	'preserves a borrowed BigInt connection’s read-only setting from query_only = %s',
+	async (queryOnly) => {
+		const database = new DatabaseSync(':memory:', {
+			readBigInts: true,
+			timeout: 125,
 		});
-		const query = orm.select('employees').avg('units', 'mean');
-		expect(query.dump().sql).toBe(
-			'SELECT "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees"',
-		);
-		expect(query.dump().params).toStrictEqual([]);
-		expect(await query.all()).toStrictEqual([{ mean: '2.5000000000000000' }]);
-		expect({
-			...database.prepare('SELECT dbsp_integer_avg(2, 3) AS v').get(),
-		}).toStrictEqual({ v: '2:3' });
-		database.exec(
-			'CREATE VIEW hidden_mean AS SELECT dbsp_integer_avg(units) AS v FROM employees',
-		);
-		expect(() => database.prepare('SELECT v FROM hidden_mean')).toThrow(
-			'unsafe use',
-		);
-	} finally {
-		database.close();
-	}
-});
+		try {
+			database.exec(
+				"CREATE TABLE employees (id INTEGER, name TEXT); INSERT INTO employees VALUES (1, 'Ada')",
+			);
+			if (queryOnly) database.exec('PRAGMA query_only = ON');
+			const initialQueryOnly = queryOnly ? 1n : 0n;
+			const orm = createOrm({
+				schema: schema({ employees: { id: 'integer', name: 'text' } }),
+				adapter: createSqliteAdapter(database),
+			});
+			const locked = orm.select('employees').where(eq('id', 1)).forUpdate();
+			expect([locked.dump().sql, locked.dump().params]).toStrictEqual([
+				'SELECT "employees".* FROM "main"."employees" WHERE "employees"."id" = $1',
+				[1n],
+			]);
+			if (queryOnly) {
+				await expect(locked.all()).rejects.toThrow(
+					'Use a writable SQLite connection for forUpdate().',
+				);
+			}
+			await expect(
+				orm.transaction(
+					async (tx) => {
+						expect(
+							database.prepare('PRAGMA query_only').get()?.query_only,
+						).toBe(1n);
+						await expect(
+							tx.insert('employees').values({ id: 2, name: 'Bea' }).execute(),
+						).rejects.toThrow();
+						return tx.select('employees').all();
+					},
+					{ readOnly: true },
+				),
+			).resolves.toStrictEqual([{ id: 1, name: 'Ada' }]);
+			expect(database.prepare('PRAGMA query_only').get()?.query_only).toBe(
+				initialQueryOnly,
+			);
+			await expect(
+				orm.transaction(
+					async () => {
+						expect(
+							database.prepare('PRAGMA query_only').get()?.query_only,
+						).toBe(1n);
+						throw new Error('transaction body');
+					},
+					{ readOnly: true },
+				),
+			).rejects.toThrow('transaction body');
+			expect(database.prepare('PRAGMA query_only').get()?.query_only).toBe(
+				initialQueryOnly,
+			);
+			if (queryOnly) database.exec('PRAGMA query_only = OFF');
+			await expect(locked.all()).resolves.toStrictEqual([
+				{ id: 1, name: 'Ada' },
+			]);
+			await orm.insert('employees').values({ id: 2, name: 'Bea' }).execute();
+			expect(database.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(125n);
+			expect(
+				database
+					.prepare('SELECT id FROM employees ORDER BY id')
+					.all()
+					.map(({ id }) => id),
+			).toStrictEqual([1n, 2n]);
+		} finally {
+			database.close();
+		}
+	},
+);
 
-test.each([false, true])(
-	'refuses a conflicting integer aggregate with varargs = %s',
-	(varargs) => {
-		const database = openSqliteDatabase();
+test.skipIf(!supportsConnectionReadModes).each([false, true])(
+	'refuses to borrow returnArrays with readBigInts = %s',
+	(readBigInts) => {
+		const database = new DatabaseSync(':memory:', {
+			readBigInts,
+			returnArrays: true,
+		});
+		try {
+			expect(() => createSqliteAdapter(database)).toThrow(
+				'Use returnArrays: false before lending this SQLite connection.',
+			);
+			expect(database.prepare('PRAGMA foreign_keys').get()).toStrictEqual([
+				readBigInts ? 1n : 1,
+			]);
+		} finally {
+			database.close();
+		}
+	},
+);
+
+test.each(borrowedIntegerReadModes)(
+	'preserves aggregate helper signatures on a borrowed connection with readBigInts = %s',
+	async (readBigInts) => {
+		const database = new DatabaseSync(':memory:', { readBigInts });
+		try {
+			database.exec(
+				'CREATE TABLE employees (units INTEGER); INSERT INTO employees VALUES (2), (3)',
+			);
+			database.function(
+				'dbsp_integer_avg',
+				(left, right) => `${left}:${right}`,
+			);
+			const orm = createOrm({
+				schema: schema({ employees: { units: 'integer' } }),
+				adapter: createSqliteAdapter(database),
+			});
+			const query = orm.select('employees').avg('units', 'mean');
+			expect(query.dump().sql).toBe(
+				'SELECT "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees"',
+			);
+			expect(query.dump().params).toStrictEqual([]);
+			expect(await query.all()).toStrictEqual([{ mean: '2.5000000000000000' }]);
+			expect({
+				...database.prepare('SELECT dbsp_integer_avg(2, 3) AS v').get(),
+			}).toStrictEqual({ v: '2:3' });
+			database.exec(
+				'CREATE VIEW hidden_mean AS SELECT dbsp_integer_avg(units) AS v FROM employees',
+			);
+			expect(() => database.prepare('SELECT v FROM hidden_mean')).toThrow(
+				'unsafe use',
+			);
+		} finally {
+			database.close();
+		}
+	},
+);
+
+test.each(
+	borrowedIntegerReadModes.flatMap(
+		(readBigInts) =>
+			[
+				[readBigInts, false],
+				[readBigInts, true],
+			] as const,
+	),
+)(
+	'refuses a conflicting integer aggregate with readBigInts = %s and varargs = %s',
+	(readBigInts, varargs) => {
+		const database = new DatabaseSync(':memory:', { readBigInts });
 		try {
 			database.function(
 				'dbsp_integer_sum',

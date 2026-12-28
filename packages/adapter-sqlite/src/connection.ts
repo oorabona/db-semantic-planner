@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TransactionOptions } from '@dbsp/types';
 import { registerSqliteReadFunctions } from './dialect.js';
+import { prepareSqliteMetadata } from './metadata-statement.js';
 import { quoteIdentifier } from './schema/sql.js';
 
 class Queue {
@@ -85,8 +86,13 @@ type RebuildPragma =
 	| 'legacy_alter_table'
 	| 'recursive_triggers';
 
-function readFlag(database: DatabaseSync, pragma: RebuildPragma): 0 | 1 {
-	const value = database.prepare(`PRAGMA ${pragma}`).get()?.[pragma];
+function readFlag(
+	database: DatabaseSync,
+	pragma: RebuildPragma | 'query_only',
+): 0 | 1 {
+	const value = prepareSqliteMetadata(database, `PRAGMA ${pragma}`).get()?.[
+		pragma
+	];
 	if (value === 0 || value === 1) return value;
 	throw new Error(`SQLite did not return PRAGMA ${pragma}.`);
 }
@@ -105,6 +111,11 @@ export function borrowSqliteConnection(
 	if (cached) {
 		cached.assertLendable();
 		return cached;
+	}
+	if (Array.isArray(database.prepare('PRAGMA encoding').get())) {
+		throw new Error(
+			'Use returnArrays: false before lending this SQLite connection.',
+		);
 	}
 	const connection = new SqliteConnection(database);
 	connection.assertLendable();
@@ -222,7 +233,10 @@ export class SqliteConnection {
 	private checkLockTable(table: string): void {
 		if (this.lockReadOnly) throw new Error(readOnlyLockMessage);
 		const { schema_version: version } =
-			this.database.prepare('PRAGMA main.schema_version').get() ?? {};
+			prepareSqliteMetadata(
+				this.database,
+				'PRAGMA main.schema_version',
+			).get() ?? {};
 		if (typeof version !== 'number')
 			throw new Error('SQLite did not return the main schema version.');
 		if (version !== this.checkedLockSchemaVersion) {
@@ -379,9 +393,10 @@ export class SqliteConnection {
 	}
 
 	private async beginWriter(timeout: number): Promise<void> {
-		const previous = this.database
-			.prepare('PRAGMA busy_timeout')
-			.get()?.timeout;
+		const previous = prepareSqliteMetadata(
+			this.database,
+			'PRAGMA busy_timeout',
+		).get()?.timeout;
 		let failure: { error: unknown } | undefined;
 		try {
 			this.database.exec('PRAGMA busy_timeout = 0');
@@ -423,20 +438,14 @@ export class SqliteConnection {
 		requiresWritableHandle = false,
 	): Promise<T> {
 		this.checkRootConnection();
-		if (
-			requiresWritableHandle &&
-			this.database.prepare('PRAGMA query_only').get()?.query_only === 1
-		)
+		if (requiresWritableHandle && readFlag(this.database, 'query_only') === 1)
 			throw new Error('Use a writable SQLite connection for forUpdate().');
 		const cleanupFailures: unknown[] = [];
 		let outcome: { result: T } | { error: unknown };
 		let queryOnly: number | undefined;
 		try {
 			if (settings.readOnly) {
-				queryOnly =
-					this.database.prepare('PRAGMA query_only').get()?.query_only === 1
-						? 1
-						: 0;
+				queryOnly = readFlag(this.database, 'query_only');
 				this.database.exec('PRAGMA query_only = ON');
 				this.database.exec('BEGIN');
 			} else {
