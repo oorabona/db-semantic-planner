@@ -8,26 +8,36 @@
 
 export type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 export {
+	compileBatchUpdate,
 	compileDelete,
 	compileInsert,
+	compileInsertSelect,
 	compileUpdate,
 	compileUpsert,
+	compileUpsertSelect,
 	declaresPostgresArray,
+	prepareBatchSelect,
 	validateMutationRowCount,
 } from './adapter-compiler-mutations.js';
 export { compileCteQueryEnvelope } from './adapter-compiler-recursive.js';
-export { compileSelect } from './adapter-compiler-select.js';
+export {
+	batchValuesElementType,
+	compileSelect,
+} from './adapter-compiler-select.js';
 export { defaultFkDerivation } from './assert-field.js';
 export {
+	andExpr,
 	binaryExpr,
 	booleanConstNode,
 	eqExpr,
 	funcCall,
+	integerNode,
 	notExpr,
 	selectStmt,
 	sqlColumnRef,
 	sqlColumnRefStar,
 	sqlResTarget,
+	stringConstNode,
 	typeCast,
 } from './ast-helpers.js';
 export type { CompilerDialect } from './compiler-dialect.js';

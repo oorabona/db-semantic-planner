@@ -1,14 +1,19 @@
 import {
+	compileBatchUpdate,
 	compileDelete,
 	compileInsert,
+	compileInsertSelect,
 	compileUpdate,
 	compileUpsert,
+	compileUpsertSelect,
+	prepareBatchSelect,
 	unwrapIssuedParamIntent,
 	validateMutationRowCount,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError, isSqlRaw, sql } from '@dbsp/core';
 import { inspectMutationRows, readMutationCell } from '@dbsp/core/internal';
 import {
+	type BatchUpdateIntent,
 	type ColumnIR,
 	type CompiledQuery,
 	type CompileOptions,
@@ -16,14 +21,23 @@ import {
 	EXPRESSION_BRAND,
 	type ExpressionIntent,
 	type InsertIntent,
+	type InsertSelectIntent,
 	type ModelIR,
+	type PlanReport,
 	type TableIR,
 	type UpdateIntent,
 	type UpsertIntent,
+	type UpsertSelectIntent,
 } from '@dbsp/types';
 import { isIssuedValue, issuedValueMark } from '@dbsp/types/internal';
+import { compileSqliteUpdateRange } from './batch.js';
+import { lowerSqliteWriteSource } from './batch-write.js';
 import { foldSqliteIdentifier } from './names.js';
-import { deferredWrite, sqliteMutationCompiler } from './query.js';
+import {
+	deferredWrite,
+	prepareSqliteNamedReads,
+	sqliteMutationCompiler,
+} from './query.js';
 import type { SqliteReadProjection } from './read.js';
 import { checkSqliteAssignment, checkSqliteExpressions } from './refusals.js';
 import { renderDefault } from './schema/defaults.js';
@@ -33,8 +47,14 @@ import { keyColumnProblem } from './schema/keys.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeSqliteValue } from './values/encode.js';
 
-type WriteIntent = InsertIntent | UpdateIntent | DeleteIntent | UpsertIntent;
-type WriteOperation = WriteIntent['type'];
+type ScalarWriteIntent =
+	| InsertIntent
+	| UpdateIntent
+	| DeleteIntent
+	| UpsertIntent;
+type WriteOperation = ScalarWriteIntent['type'];
+type SelectWriteIntent = InsertSelectIntent | UpsertSelectIntent;
+type WriteIntent = ScalarWriteIntent | SelectWriteIntent | BatchUpdateIntent;
 type WriteRow = Readonly<Record<string, unknown>>;
 
 function writeColumn(
@@ -141,21 +161,23 @@ function validateConflictTarget(
 	return columns;
 }
 
-function validateMultipleConflictUpdates(
+function refuseConflictUpdate(problem: string): never {
+	throw new InvalidOperationError(
+		'upsert',
+		`${problem} Upsert one row at a time.`,
+	);
+}
+
+function validateConflictAssignments(
 	model: ModelIR,
 	table: TableIR,
 	key: readonly ColumnIR[],
-	values: readonly WriteRow[],
 	assigned: readonly string[],
 ): void {
-	const refuse = (problem: string): never => {
-		throw new InvalidOperationError(
-			'upsert',
-			`${problem} Upsert one row at a time.`,
-		);
-	};
 	if (key.some(({ name }) => assigned.includes(name)))
-		refuse('Multiple DO UPDATE rows cannot assign a conflict key column.');
+		refuseConflictUpdate(
+			'Multiple DO UPDATE rows cannot assign a conflict key column.',
+		);
 	const assignedNames = new Set(assigned.map(foldSqliteIdentifier));
 	for (const { foreignKeys } of model.tables.values()) {
 		for (const { onUpdate, references } of foreignKeys) {
@@ -169,15 +191,25 @@ function validateMultipleConflictUpdates(
 					assignedNames.has(foldSqliteIdentifier(column)),
 				)
 			)
-				refuse(
+				refuseConflictUpdate(
 					'Multiple DO UPDATE rows cannot assign a key referenced by a value-changing ON UPDATE action.',
 				);
 		}
 	}
+}
+
+function validateMultipleConflictUpdates(
+	model: ModelIR,
+	table: TableIR,
+	key: readonly ColumnIR[],
+	values: readonly WriteRow[],
+	assigned: readonly string[],
+): void {
+	validateConflictAssignments(model, table, key, assigned);
 	for (const column of key) {
 		const { kind } = classifySqliteColumn(column);
 		if (kind !== 'integer' && kind !== 'text' && kind !== 'uuid')
-			refuse(
+			refuseConflictUpdate(
 				'Multiple DO UPDATE rows require integer, text or UUID conflict keys.',
 			);
 	}
@@ -186,14 +218,14 @@ function validateMultipleConflictUpdates(
 		const components = key.map(({ name }) => {
 			const value = Object.getOwnPropertyDescriptor(row, name)?.value;
 			if (typeof value !== 'string' && typeof value !== 'bigint')
-				return refuse(
+				return refuseConflictUpdate(
 					'Every conflict key column must have an explicit non-null value.',
 				);
 			return String(value);
 		});
 		const tuple = JSON.stringify(components);
 		if (seen.has(tuple))
-			refuse('Multiple DO UPDATE rows repeat a conflict key.');
+			refuseConflictUpdate('Multiple DO UPDATE rows repeat a conflict key.');
 		seen.add(tuple);
 	}
 }
@@ -201,6 +233,7 @@ function validateMultipleConflictUpdates(
 function returningProjection(
 	intent: WriteIntent,
 	table: TableIR,
+	operation: WriteOperation,
 ): SqliteReadProjection | undefined {
 	if (!intent.returning?.length) return;
 	return {
@@ -210,11 +243,108 @@ function returningProjection(
 			const name = intent.returningItems?.[index]?.source ?? output;
 			return {
 				kind: 'value',
-				column: writeColumn(table, name, intent.type),
+				column: writeColumn(table, name, operation),
 				output,
 			};
 		}),
 	};
+}
+
+function compileSqliteSelectWrite(
+	intent: SelectWriteIntent,
+	table: TableIR,
+	options: CompileOptions | undefined,
+): CompiledQuery {
+	const upsert = intent.type === 'upsert_select';
+	const operation = upsert ? 'upsert' : 'insert';
+	let root: PlanReport | undefined;
+	let readProjection: SqliteReadProjection | undefined;
+	const isMulti =
+		intent.ctes !== undefined ||
+		(intent.select.batchValuesSource?.data[0]?.length ?? 0) > 1;
+	const deps = sqliteMutationCompiler(
+		options,
+		upsert && isMulti ? table.name : undefined,
+		{
+			isRoot: (plan) => plan === root,
+			accept: (projection) => {
+				readProjection = projection;
+			},
+		},
+	);
+	if (intent.ctes?.some((cte) => cte.kind === 'unnestCte'))
+		throw new InvalidOperationError(
+			operation,
+			'A fromUnnest() CTE is not supported on SQLite. Use from(batchValues(...)) for a large typed write.',
+		);
+	const named = intent.ctes && prepareSqliteNamedReads(deps, intent.ctes, true);
+	const prepared = prepareBatchSelect(
+		operation,
+		intent,
+		options,
+		named?.deps ?? deps,
+		named?.checkPlan,
+	);
+	root = prepared.report;
+	const columns = prepared.columns.map((name) =>
+		writeColumn(table, name, operation),
+	);
+	let guardKeys: readonly ColumnIR[] = [];
+	let write = intent;
+	if (upsert) {
+		if (foldSqliteIdentifier(table.name) === 'excluded')
+			throw new InvalidOperationError(
+				'upsert',
+				'Use a different table name. In an upsert, excluded also names the proposed row.',
+			);
+		const key = validateConflictTarget(table, intent.onConflict);
+		if (intent.action.type === 'doUpdate') {
+			checkSqliteExpressions(intent.action.where);
+			const { set } = intent.action;
+			const assigned = set
+				? Object.keys(set)
+				: prepared.columns.filter(
+						(name) => !key.some((column) => column.name === name),
+					);
+			if (isMulti) {
+				validateConflictAssignments(deps.model, table, key, assigned);
+				const missing = key.find(
+					({ name }) => !prepared.columns.includes(name),
+				);
+				if (missing)
+					throw new InvalidOperationError(
+						'upsert',
+						`The source omits conflict column "${missing.name}". Select that column in the source.`,
+					);
+				guardKeys = key;
+			}
+			if (set)
+				write = {
+					...intent,
+					action: {
+						...intent.action,
+						set: encodeRow('upsert', table, set, assigned),
+					},
+				};
+		}
+	}
+	const lowerSource: Parameters<typeof compileInsertSelect>[4] = (
+		statement,
+	) => {
+		const projection = named?.projection() ?? readProjection;
+		if (!projection)
+			throw new Error('Missing compiled SQLite batch write projection.');
+		return lowerSqliteWriteSource(
+			statement,
+			projection,
+			columns,
+			upsert,
+			guardKeys,
+		);
+	};
+	return write.type === 'upsert_select'
+		? compileUpsertSelect(write, prepared, options, deps, lowerSource)
+		: compileInsertSelect(write, prepared, options, deps, lowerSource);
 }
 
 export function compileSqliteWrite(
@@ -232,7 +362,15 @@ export function compileSqliteWrite(
 			intent.type,
 			'Declare the written table in the ORM schema.',
 		);
-	const projection = returningProjection(intent, table);
+	const operation =
+		intent.type === 'insert_select'
+			? 'insert'
+			: intent.type === 'upsert_select'
+				? 'upsert'
+				: intent.type === 'batchUpdate'
+					? 'update'
+					: intent.type;
+	const projection = returningProjection(intent, table, operation);
 	// Keep ordinary inserts and upserts on the shared compiler's VALUES path.
 	const valuesOptions = {
 		...options,
@@ -240,6 +378,43 @@ export function compileSqliteWrite(
 	};
 	let query: CompiledQuery;
 	switch (intent.type) {
+		case 'insert_select':
+		case 'upsert_select':
+			query = compileSqliteSelectWrite(intent, table, options);
+			break;
+		case 'batchUpdate': {
+			if (intent.duplicateMatchCheck)
+				throw new InvalidOperationError(
+					'batchSet',
+					'SQLite does not run duplicateMatchCheck. Use batchSet with distinct scalar match keys.',
+				);
+			checkSqliteExpressions(intent.where);
+			const { scalarSet } = intent;
+			query = compileBatchUpdate(
+				{
+					...intent,
+					...(scalarSet && {
+						scalarSet: encodeRow(
+							'update',
+							table,
+							scalarSet,
+							Object.keys(scalarSet),
+						),
+					}),
+				},
+				options,
+				deps,
+				(columns, matches, rows, alias, parameter) =>
+					compileSqliteUpdateRange(
+						columns.map((name) => writeColumn(table, name, 'update')),
+						matches,
+						rows,
+						alias,
+						parameter,
+					),
+			);
+			break;
+		}
 		case 'insert': {
 			const { values } = encodeRows(intent, table, options);
 			query = compileInsert({ ...intent, values }, valuesOptions, deps);

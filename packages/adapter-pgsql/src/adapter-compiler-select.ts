@@ -186,7 +186,7 @@ export function deduplicateRootProjection(
 	};
 }
 
-function batchValuesElementType(declaration: string): string {
+export function batchValuesElementType(declaration: string): string {
 	const element = stripArraySuffix(declaration).trimEnd();
 	return serialTransportType(element) ?? element;
 }
@@ -372,6 +372,7 @@ function compileJoinIntents(
 	schemaName: string | undefined,
 	deps: AdapterCompilerDeps,
 	rootBatch: BatchValuesJoinPayload | undefined,
+	compilerDialect: AdapterCompilerDeps['compilerDialect'],
 ): PlanDecision[] {
 	if (execution.joins.length === 0) return [];
 	const rootTable = execution.rootRange.table;
@@ -414,7 +415,7 @@ function compileJoinIntents(
 			...(deps.dialectCapabilities !== undefined && {
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
-			...(deps.compilerDialect && { compilerDialect: deps.compilerDialect }),
+			...(compilerDialect && { compilerDialect }),
 			maxRecursiveDepth: MAX_DEPTH_LIMIT,
 		};
 		const resolved = join;
@@ -447,11 +448,9 @@ function compileJoinIntents(
 				throw new Error(`Join ${resolved.intentPath} has no values payload`);
 			const alias = resolved.range.alias;
 
-			const { rangeFunction, params: bvParams } = buildBatchValuesRangeFn(
-				bv,
-				1,
-				alias,
-			);
+			const { rangeFunction, params: bvParams } =
+				compilerDialect?.compileBatchRange?.(bv, alias, 1) ??
+				buildBatchValuesRangeFn(bv, 1, alias);
 
 			// Compile the ON condition.
 			// We use a minimal param state with paramIndex already advanced past bvParams
@@ -1057,6 +1056,7 @@ function buildSimplifiedPlanReport(
 	plan: PlanReport,
 	allDecisions: PlanDecision[],
 	schemaName: string | undefined,
+	compilerDialect: AdapterCompilerDeps['compilerDialect'],
 	describeBatch?: () => string,
 	assignments?: AssignmentInputs,
 ): SimplifiedPlanReport {
@@ -1066,13 +1066,19 @@ function buildSimplifiedPlanReport(
 	const bvFromSource = plan.intent?.batchValuesSource;
 	const batchValuesFromFields = bvFromSource
 		? (() => {
-				const { rangeFunction, params } = buildBatchValuesRangeFn(
-					bvFromSource,
-					1,
-					undefined,
-					describeBatch,
-					assignments,
-				);
+				const { rangeFunction, params } =
+					compilerDialect?.compileBatchRange?.(
+						bvFromSource,
+						bvFromSource.alias,
+						1,
+					) ??
+					buildBatchValuesRangeFn(
+						bvFromSource,
+						1,
+						undefined,
+						describeBatch,
+						assignments,
+					);
 				return {
 					batchValuesFromNode: rangeFunction,
 					batchValuesFromParams: params,
@@ -1163,7 +1169,7 @@ export function compileSelectEnvelope<T = unknown>(
 		batchBindings.length === 0
 			? deps.scope
 			: withRanges(deps.scope, batchBindings);
-	const prepared = deps.prepareRead?.(plan);
+	const prepared = deps.prepareRead?.(plan, nested?.enclosingDialect);
 	const compilerDialect = prepared?.dialect ?? deps.compilerDialect;
 	const compilerOptions: CompilerOptions = {
 		dbCasing: deps.dbCasing ?? 'preserve',
@@ -1265,6 +1271,10 @@ export function compileSelectEnvelope<T = unknown>(
 					schemaName,
 					deps,
 					execIntent.batchValuesSource,
+					execIntent.batchValuesSource ||
+						plan.execution?.joins.some((join) => join.kind === 'values')
+						? compilerDialect
+						: deps.compilerDialect,
 				)
 			: [];
 
@@ -1374,6 +1384,7 @@ export function compileSelectEnvelope<T = unknown>(
 			planForCompilation,
 			allDecisions,
 			schemaName,
+			compilerDialect,
 			describeBatch,
 			assignments,
 		);
@@ -1511,6 +1522,7 @@ function bindExpressionSubqueries(
 
 /** How a nested select sits in its enclosing statement. */
 export interface NestedSelectScope {
+	readonly enclosingDialect?: AdapterCompilerDeps['compilerDialect'];
 	/** Set when core's alias for the body differs from its table name. */
 	readonly rootAlias?: string;
 	/** The enclosing queries' ranges, innermost first. */
@@ -1608,6 +1620,9 @@ export function nestedSelectCompiler(
 			bodyDeps,
 			{
 				...(range.alias !== range.table && { rootAlias: range.alias }),
+				...(parent.compilerDialect && {
+					enclosingDialect: parent.compilerDialect,
+				}),
 				enclosingRanges,
 				enclosingBindings,
 			},

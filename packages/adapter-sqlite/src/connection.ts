@@ -258,6 +258,11 @@ export class SqliteConnection {
 			const cause =
 				failure &&
 				('wire' in failure ? readDriverError(failure.wire) : failure.local);
+			if (cause instanceof SqliteConnectionCleanupError) {
+				const unusable = this.markUnusable(cause.errors);
+				if (root) root.failure = unusable;
+				throw unusable;
+			}
 			if (request.kind === 'raw') {
 				if (root && !outcome.inTransaction) {
 					root.failure = new Error(rawTransactionEnded, failure && { cause });

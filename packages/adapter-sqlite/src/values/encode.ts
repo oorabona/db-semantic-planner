@@ -161,8 +161,8 @@ const assignmentShapes = {
 export function encodeSqliteValue(
 	column: ColumnIR,
 	value: unknown,
+	type = classifySqliteColumn(column),
 ): SqliteValue {
-	const type = classifySqliteColumn(column);
 	if (value === null) {
 		if (column.autoIncrement || column.identity) {
 			throw new TypeError(

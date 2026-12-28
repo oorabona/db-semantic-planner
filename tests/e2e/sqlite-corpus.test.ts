@@ -7,6 +7,7 @@ import {
 	and,
 	any,
 	avg,
+	batchValues,
 	caseWhen,
 	cast,
 	coalesce,
@@ -62,6 +63,415 @@ import {
 import { closeTestDb, getTestPool } from './testkit/index.js';
 
 afterAll(closeTestDb);
+
+it('matches exact typed values and aliases from two batch ranges', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const definition = schema({ employees: { id: 'integer' } });
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+	});
+	const lite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const bytes = Buffer.from([0, 255]);
+	const batch = batchValues(
+		[
+			[1, 2, 3],
+			[9223372036854775807n],
+			['1.00'],
+			[{ note: 'Ada' }, 'null'],
+			[bytes],
+			['2026-01-02'],
+		],
+		['id', 'wide', 'amount', 'document', 'bytes', 'hired'],
+		['integer', 'bigint', 'numeric', 'jsonb', 'bytea', 'date'],
+		{ alias: 'requested', ordinality: true },
+	);
+	const other = batchValues(
+		[
+			[1, 3],
+			['Ada', 'Cid'],
+		],
+		['id', 'label'],
+		['int4', 'text'],
+		{ alias: 'matching' },
+	);
+	const lookup = (orm: typeof pg) =>
+		orm
+			.from(batch)
+			.join(other, {
+				as: 'chosen',
+				on: eq('requested.id', exprRef('chosen.id')),
+			})
+			.columns([
+				exprRef('requested.id').as('id'),
+				exprRef('chosen.label').as('label'),
+				exprRef('requested.ord').as('ord'),
+			])
+			.orderBy('requested.ord');
+	const pgSource =
+		'(SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS bigint[])) AS wide, pg_catalog.unnest(CAST($3 AS numeric[])) AS amount, pg_catalog.unnest(CAST($4 AS jsonb[])) AS document, pg_catalog.unnest(CAST($5 AS bytea[])) AS bytes, pg_catalog.unnest(CAST($6 AS date[])) AS hired, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS integer[])), pg_catalog.cardinality(CAST($2 AS bigint[])), pg_catalog.cardinality(CAST($3 AS numeric[])), pg_catalog.cardinality(CAST($4 AS jsonb[])), pg_catalog.cardinality(CAST($5 AS bytea[])), pg_catalog.cardinality(CAST($6 AS date[])))) AS g ORDER BY g)) AS ord) AS requested';
+	const sqliteSource =
+		'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "wide", "__dbsp_batch_rows"."value" ->> 2 AS "amount", "__dbsp_batch_rows"."value" ->> 3 AS "document", "unhex"("__dbsp_batch_rows"."value" ->> 4) AS "bytes", "__dbsp_batch_rows"."value" ->> 5 AS "hired", "__dbsp_batch_rows"."key" + 1 AS "ord" FROM "json_each"($1) AS "__dbsp_batch_rows") AS "requested"';
+	const pgParameters = [
+		[1, 2, 3],
+		[9223372036854775807n],
+		['1.00'],
+		[{ note: 'Ada' }, 'null'],
+		[bytes],
+		['2026-01-02'],
+	];
+	const sqliteParameters = [
+		'[["1","9223372036854775807","1.00","{\\"note\\":\\"Ada\\"}","00ff","2026-01-02"],["2",null,null,"null",null,null],["3",null,null,null,null,null]]',
+	];
+	for (const [orm, sql, parameters] of [
+		[
+			pg,
+			`SELECT requested.* FROM ${pgSource} ORDER BY requested.ord ASC`,
+			pgParameters,
+		],
+		[
+			lite,
+			`SELECT "requested".* FROM ${sqliteSource} ORDER BY "requested"."ord" ASC NULLS LAST`,
+			sqliteParameters,
+		],
+	] as const) {
+		expect(
+			await orm.from(batch).columns(['id']).where(isNull('document')).all(),
+		).toStrictEqual([{ id: 3 }]);
+		const query = orm.from(batch).orderBy('requested.ord');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toStrictEqual([sql, parameters]);
+		expect(await query.all()).toStrictEqual([
+			{
+				id: 1,
+				wide: 9223372036854775807n,
+				amount: '1.00',
+				document: { note: 'Ada' },
+				bytes,
+				hired: new Date('2026-01-02T00:00:00.000Z'),
+				ord: 1n,
+			},
+			{
+				id: 2,
+				wide: null,
+				amount: null,
+				document: null,
+				bytes: null,
+				hired: null,
+				ord: 2n,
+			},
+			{
+				id: 3,
+				wide: null,
+				amount: null,
+				document: null,
+				bytes: null,
+				hired: null,
+				ord: 3n,
+			},
+		]);
+	}
+	const pgJoin = lookup(pg);
+	const liteJoin = lookup(lite);
+	expect([pgJoin.dump().sql, pgJoin.dump().params]).toStrictEqual([
+		`SELECT requested.id AS id, chosen.label AS label, requested.ord AS ord FROM ${pgSource} JOIN (SELECT pg_catalog.unnest(CAST($7 AS int4[])) AS id, pg_catalog.unnest(CAST($8 AS text[])) AS label) AS chosen ON requested.id = chosen.id ORDER BY requested.ord ASC`,
+		[...pgParameters, [1, 3], ['Ada', 'Cid']],
+	]);
+	expect([liteJoin.dump().sql, liteJoin.dump().params]).toStrictEqual([
+		`SELECT "requested"."id" AS "id", "chosen"."label" AS "label", "requested"."ord" AS "ord" FROM ${sqliteSource} JOIN (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "json_each"($2) AS "__dbsp_batch_rows") AS "chosen" ON "requested"."id" = "chosen"."id" ORDER BY "requested"."ord" ASC NULLS LAST`,
+		[...sqliteParameters, '[["1","Ada"],["3","Cid"]]'],
+	]);
+	const expected = [
+		{ id: 1, label: 'Ada', ord: 1n },
+		{ id: 3, label: 'Cid', ord: 3n },
+	];
+	expect(await pgJoin.all()).toStrictEqual(expected);
+	expect(await liteJoin.all()).toStrictEqual(expected);
+});
+
+it('matches typed batch writes, source predicates and retained rows on PostgreSQL and SQLite', async () => {
+	const fields = {
+		id: { type: 'integer', primaryKey: true },
+		label: 'text',
+		score: { type: 'integer', default: 0 },
+	} as const;
+	const definition = schema({ employees: fields, archive: fields });
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	await client.query(`CREATE TEMP TABLE employees (id INT PRIMARY KEY, label TEXT NOT NULL, score INT NOT NULL DEFAULT 0);
+		CREATE TEMP TABLE archive (id INT PRIMARY KEY, label TEXT NOT NULL UNIQUE, score INT NOT NULL DEFAULT 0);
+		INSERT INTO employees VALUES (1,'Seed',1), (2,'Second',2);`);
+	database.exec(`CREATE TABLE employees (id INT PRIMARY KEY, label TEXT NOT NULL, score INT NOT NULL DEFAULT 0);
+		CREATE TABLE archive (id INT PRIMARY KEY, label TEXT NOT NULL UNIQUE ON CONFLICT FAIL, score INT NOT NULL DEFAULT 0);
+		INSERT INTO employees VALUES (1,'Seed',1), (2,'Second',2);`);
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+	});
+	const lite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const batch = (ids: number[], labels: string[]) =>
+		batchValues([ids, labels], ['id', 'label'], ['int4', 'text'], {
+			alias: 'incoming',
+		});
+	const names = ['id', 'label'] as const;
+	const batchQuery = (orm: typeof pg) =>
+		orm
+			.insert('employees')
+			.from(batch([3, 4], ['Third', 'Fourth']))
+			.where(gt('id', 3))
+			.returning(names);
+	const updateQuery = (orm: typeof pg) =>
+		orm
+			.update('employees')
+			.batchSet('id', [
+				{ id: 1, label: 'Fresh' },
+				{ id: 2, label: 'Next' },
+			])
+			.set({ score: 7 })
+			.where(eq('id', 1))
+			.returning(['id', 'label', 'score']);
+	const named = (orm: typeof pg) =>
+		orm
+			.withCte('picked')
+			.as(orm.select('employees').columns(names).where(gt('id', 2)));
+	const namedInsert = (orm: typeof pg) =>
+		named(orm).query((db) =>
+			db.insert('archive').from('picked', { columns: names }).returning(names),
+		);
+	const namedUpsert = (orm: typeof pg) =>
+		named(orm).query((db) =>
+			db
+				.upsert('archive')
+				.from('picked', { columns: names })
+				.onConflict(['id'])
+				.doUpdate({ score: 9 })
+				.returning(['id', 'score']),
+		);
+	const ordered = (rows: { id: number }[]) => rows.sort((a, b) => a.id - b.id);
+	const sourceRange =
+		'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "json_each"($1) AS "__dbsp_batch_rows") AS "incoming"';
+	const picked =
+		'WITH "picked" AS (SELECT "employees"."id", "employees"."label" FROM "main"."employees" WHERE "employees"."id" > $1) SELECT "picked"."id", "picked"."label" FROM "picked"';
+	const guarded =
+		'WHERE (SELECT "dbsp_unique_batch_keys"(COALESCE((SELECT "count"(*) FROM "__dbsp_proposals" WHERE "__dbsp_proposals"."id" COLLATE "BINARY" IS NOT NULL GROUP BY "__dbsp_proposals"."id" COLLATE "BINARY" HAVING "count"(*) > 1 LIMIT 1), 1), \'id\')) ORDER BY "__dbsp_proposals"."__dbsp_source_position"';
+	const steps = [
+		{
+			build: batchQuery,
+			pg: [
+				'INSERT INTO employees (id, label) SELECT incoming.id, incoming.label FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS incoming WHERE incoming.id > $3 RETURNING employees.id AS id, employees.label AS label',
+				[[3, 4], ['Third', 'Fourth'], 3],
+			],
+			lite: [
+				`INSERT INTO "main"."employees" ("id", "label") SELECT "incoming"."id", "incoming"."label" FROM ${sourceRange} WHERE "incoming"."id" > $2 RETURNING "employees"."id" AS "id", "employees"."label" AS "label"`,
+				['[["3","Third"],["4","Fourth"]]', 3n],
+			],
+			rows: [{ id: 4, label: 'Fourth' }],
+		},
+		{
+			build: updateQuery,
+			pg: [
+				'UPDATE employees SET label = t.label,score = $4 FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS label) AS t WHERE employees.id OPERATOR(pg_catalog.=) t.id AND employees.id = $1 RETURNING employees.id AS id, employees.label AS label, employees.score AS score',
+				[1, [1, 2], ['Fresh', 'Next'], 7],
+			],
+			lite: [
+				'UPDATE "main"."employees" SET "label" = "t"."label","score" = $3 FROM (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "json_each"($2) AS "__dbsp_batch_rows") AS "t" WHERE "employees"."id" = "t"."id" AND "employees"."id" = $1 RETURNING "employees"."id" AS "id", "employees"."label" AS "label", "employees"."score" AS "score"',
+				[1n, '[["1","Fresh"],["2","Next"]]', 7n],
+			],
+			rows: [{ id: 1, label: 'Fresh', score: 7 }],
+		},
+		{
+			build: namedInsert,
+			pg: [
+				'INSERT INTO archive (id, label) WITH picked AS (SELECT employees.id, employees.label FROM employees WHERE employees.id > $1) SELECT picked.id, picked.label FROM picked RETURNING archive.id AS id, archive.label AS label',
+				[2],
+			],
+			lite: [
+				`INSERT INTO "main"."archive" ("id", "label") ${picked} RETURNING "archive"."id" AS "id", "archive"."label" AS "label"`,
+				[2n],
+			],
+			rows: [{ id: 4, label: 'Fourth' }],
+		},
+		{
+			build: namedUpsert,
+			pg: [
+				'INSERT INTO archive (id, label) WITH picked AS (SELECT employees.id, employees.label FROM employees WHERE employees.id > $1) SELECT picked.id, picked.label FROM picked ON CONFLICT (id) DO UPDATE SET score = $2 RETURNING archive.id AS id, archive.score AS score',
+				[2, 9],
+			],
+			lite: [
+				`INSERT INTO "main"."archive" ("id", "label") WITH "__dbsp_proposals" AS MATERIALIZED (SELECT "__dbsp_input"."id" AS "id", "__dbsp_input"."label" AS "label", "row_number"() OVER () AS "__dbsp_source_position" FROM (${picked}) AS "__dbsp_input") SELECT "__dbsp_proposals"."id", "__dbsp_proposals"."label" FROM "__dbsp_proposals" ${guarded} ON CONFLICT ("id") DO UPDATE SET "score" = $2 RETURNING "archive"."id" AS "id", "archive"."score" AS "score"`,
+				[2n, 9n],
+			],
+			rows: [{ id: 4, score: 9 }],
+		},
+	];
+	for (const step of steps) {
+		for (const [orm, expected] of [
+			[pg, step.pg],
+			[lite, step.lite],
+		] as const) {
+			const query = step.build(orm);
+			const { sql, params } = query.dump();
+			expect([sql, params]).toStrictEqual(expected);
+			expect(ordered(await query.execute())).toStrictEqual(step.rows);
+		}
+	}
+	for (const [orm, failure] of [
+		[pg, /duplicate key value violates unique constraint/],
+		[lite, /UNIQUE constraint failed/],
+	] as const) {
+		await expect(
+			orm
+				.insert('archive')
+				.from(batch([6, 7], ['Free', 'Fourth']))
+				.execute(),
+		).rejects.toThrow(failure);
+		expect(await orm.select('archive').orderBy('id').all()).toStrictEqual([
+			{ id: 4, label: 'Fourth', score: 9 },
+		]);
+		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+			{ id: 1, label: 'Fresh', score: 7 },
+			{ id: 2, label: 'Second', score: 2 },
+			{ id: 4, label: 'Fourth', score: 0 },
+		]);
+	}
+	const orderedSetup = `INSERT INTO archive VALUES (2, 'old', 0);
+		UPDATE employees SET label = CASE WHEN id = 2 THEN 'new' ELSE 'old' END WHERE id < 3;`;
+	await client.query(orderedSetup);
+	database.exec(orderedSetup);
+	for (const orm of [pg, lite]) {
+		const source = orm
+			.withCte('picked')
+			.as(
+				orm
+					.select('employees')
+					.columns(names)
+					.where(lt('id', 3))
+					.orderBy('id', 'desc'),
+			);
+		const upsert = source.query((db) =>
+			db
+				.upsert('archive')
+				.from('picked', { columns: names })
+				.onConflict(['id'])
+				.doUpdate()
+				.returning(names),
+		);
+		expect(ordered(await upsert.execute())).toStrictEqual([
+			{ id: 1, label: 'old' },
+			{ id: 2, label: 'new' },
+		]);
+		expect(await orm.select('archive').orderBy('id').all()).toStrictEqual([
+			{ id: 1, label: 'old', score: 0 },
+			{ id: 2, label: 'new', score: 0 },
+			{ id: 4, label: 'Fourth', score: 9 },
+		]);
+		const duplicate = batch([2, 2], ['Filter me', 'Accepted']);
+		const filtered = orm
+			.upsert('employees')
+			.from(duplicate)
+			.where(eq('label', 'Accepted'))
+			.onConflict(['id'])
+			.doUpdate()
+			.returning(names);
+		expect(await filtered.execute()).toStrictEqual([
+			{ id: 2, label: 'Accepted' },
+		]);
+	}
+});
+
+it('executes typed writes and membership above the SQLite host parameter limit', async () => {
+	const definition = schema({
+		employees: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
+	});
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	await client.query(
+		'CREATE TEMP TABLE employees (id INT PRIMARY KEY, score INT NOT NULL CHECK (score >= 0))',
+	);
+	database.exec(
+		'CREATE TABLE employees (id INT PRIMARY KEY, score INT NOT NULL CHECK (score >= 0))',
+	);
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+	});
+	const lite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const ids = Array.from({ length: 33_766 }, (_, index) => index + 1);
+	const source = batchValues(
+		[ids, ids.map(() => 0)],
+		['id', 'score'],
+		['integer', 'integer'],
+	);
+	const updates = ids.map((id) => ({ id, score: id === 16_001 ? -1 : 7 }));
+	const valid = ids.map((id) => ({ id, score: 7 }));
+	for (const [orm, sourceParams] of [
+		[pg, 2],
+		[lite, 1],
+	] as const) {
+		const insert = orm.insert('employees').from(source);
+		expect(insert.dump().params).toHaveLength(sourceParams);
+		expect(await insert.affectedRows()).toBe(33_766);
+		const sums = () =>
+			orm
+				.select('employees')
+				.groupBy(['score'])
+				.columns(['score', count().as('total')])
+				.orderBy('score')
+				.all();
+		const rejected = orm.update('employees').batchSet('id', updates);
+		expect(rejected.dump().params).toHaveLength(sourceParams);
+		await expect(rejected.execute()).rejects.toThrow(/check constraint/i);
+		expect(await sums()).toStrictEqual([{ score: 0, total: 33_766n }]);
+		expect(
+			await orm.update('employees').batchSet('id', valid).affectedRows(),
+		).toBe(33_766);
+		expect(await sums()).toStrictEqual([{ score: 7, total: 33_766n }]);
+		const update = orm
+			.update('employees')
+			.set({ score: 4 })
+			.where(any('id', ids));
+		expect(update.dump().params).toHaveLength(2);
+		expect(await update.affectedRows()).toBe(33_766);
+		const remove = orm.delete('employees').where(
+			any(
+				'id',
+				Array.from({ length: 33_766 }, (_, index) => index + 2),
+			),
+		);
+		expect(remove.dump().params).toHaveLength(1);
+		expect(await remove.affectedRows()).toBe(33_765);
+		expect(await orm.select('employees').all()).toStrictEqual([
+			{ id: 1, score: 4 },
+		]);
+		const withNull = orm
+			.delete('employees')
+			.where(not(inArray('id', [2, null])));
+		expect(await withNull.affectedRows()).toBe(0);
+		expect(
+			await orm
+				.delete('employees')
+				.where(not(inArray('id', [2])))
+				.affectedRows(),
+		).toBe(1);
+		expect(await orm.select('employees').all()).toStrictEqual([]);
+	}
+}, 25_000);
 
 it('uses each engine’s native SQL parameters and raw result types', async () => {
 	const definition = schema({ employees: { id: 'integer' } });
