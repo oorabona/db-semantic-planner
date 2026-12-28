@@ -3296,29 +3296,19 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 		});
 		const prepare = vi.spyOn(database, 'prepare');
 		const orderedDecimal = gt('amount', '9.00');
+		const distinctDecimal = isDistinctFrom('amount', param('10.00'));
 		await expect(
-			orm
-				.select('invoices')
-				.columns(['id'])
-				.where(isDistinctFrom('amount', param('10.00')))
-				.all(),
+			orm.select('invoices').columns(['id']).where(distinctDecimal).all(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 		await expect(
 			orm
 				.update('invoices')
 				.set({ label: 'Update' })
-				.where(orderedDecimal)
+				.where(distinctDecimal)
 				.execute(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 		await expect(
-			orm.delete('invoices').where(orderedDecimal).execute(),
-		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
-		await expect(
-			orm
-				.update('invoices')
-				.set({ label: 'Update' })
-				.where(existsSubquery(subquery('approvals').where(orderedDecimal)))
-				.execute(),
+			orm.delete('invoices').where(distinctDecimal).execute(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 		await expect(
 			orm
@@ -3344,6 +3334,24 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await orm.select('invoices').all()).toStrictEqual([
 			{ id: 1, amount: '10.00', label: 'Original' },
+		]);
+		const approved = orm
+			.update('invoices')
+			.set({ label: 'Changed' })
+			.where(existsSubquery(subquery('approvals').where(orderedDecimal)))
+			.returning(['id', 'amount', 'label']);
+		const amount = '"approvals_sq"."amount"';
+		const amountSign = `"substr"(${amount}, 1, 1) <> '-'`;
+		const boundSign = `"substr"($2, 1, 1) <> '-'`;
+		const amountMagnitude = `"printf"('%06d', "instr"("ltrim"(${amount}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${amount}, '-'), '.', ''), '0')`;
+		const boundMagnitude = `"printf"('%06d', "instr"("ltrim"($2, '-') || '.', '.')) || "rtrim"("replace"("ltrim"($2, '-'), '.', ''), '0')`;
+		const dumped = approved.dump();
+		expect([dumped.sql, dumped.params]).toStrictEqual([
+			`UPDATE "main"."invoices" SET "label" = $1 WHERE EXISTS (SELECT 1 FROM "main"."approvals" AS "approvals_sq" WHERE "iif"((${amountSign}) <> (${boundSign}), (${amountSign}) > (${boundSign}), "iif"(${amountSign}, (${amountMagnitude}) > (${boundMagnitude}), (${boundMagnitude}) > (${amountMagnitude})))) RETURNING "invoices"."id" AS "id", "invoices"."amount" AS "amount", "invoices"."label" AS "label"`,
+			['Changed', '9.00'],
+		]);
+		expect(await approved.execute()).toStrictEqual([
+			{ id: 1, amount: '10.00', label: 'Changed' },
 		]);
 	} finally {
 		database.close();
