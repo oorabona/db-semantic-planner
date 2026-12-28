@@ -73,19 +73,23 @@ import {
 	sqliteJsonbFunctions,
 	sqliteJsonbKey,
 	sqliteJsonbOperand,
+	sqliteJsonbTextKey,
 } from './dialect.js';
+import { jsonAssembly, lowerSqliteJsonAssembly } from './json-assembly.js';
 import {
 	admitJsonbLiteralKey,
 	checkJsonExpressionCondition,
 	checkJsonTextOperand,
 	isJsonSqlNullTest,
 	jsonExpressionType,
+	jsonOperandType,
 	refuseJsonDocumentComparison,
 	refuseListPredicate,
 } from './json-expressions.js';
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
 import { materializeSqliteOrdering, rankSqliteSelect } from './ranked-read.js';
 import {
+	resolveSqliteImplicitOutputs,
 	type SqliteReadOutput,
 	type SqliteReadProjection,
 	sqliteIncludedRows,
@@ -96,6 +100,7 @@ import {
 	checkSqliteExpressions,
 } from './refusals.js';
 import { unsupportedCollation } from './schema/feature-admission.js';
+import { typedJsonPredicates } from './typed-json-predicates.js';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
@@ -104,6 +109,11 @@ import { sqliteDecimalAggregates } from './values/decimal-aggregates.js';
 import { encodeSqliteOperand } from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
 import { checkSqliteReadWindows, lowerSqliteWindow } from './window-read.js';
+
+const sqlitePredicateComparison = {
+	...sqliteCompilerDialect.encodeComparison,
+	...sqliteDecimalReadComparison,
+};
 
 export function deferredRead(construct: string, rewrite?: string): never {
 	const error = new NotYetSupportedError(construct, 'SQLite read', 2222);
@@ -242,6 +252,8 @@ function requireJsonbColumn(column: ColumnIR | undefined): void {
 }
 
 type SubqueryScope = {
+	readonly typedJsonPredicates?: boolean;
+	readonly decimalWhere?: boolean;
 	readonly model: ModelIR;
 	readonly depth: number;
 	readonly scalar: boolean;
@@ -454,7 +466,7 @@ function checkScalarRead(
 			false,
 			undefined,
 			false,
-			scope.decimalReads,
+			scope.decimalWhere ?? scope.decimalReads,
 		);
 	}
 	const star = name === '*';
@@ -488,8 +500,9 @@ function checkCondition(
 	allowRelation = true,
 	subqueries?: SubqueryScope,
 	allowComputed = false,
-	decimalReads = subqueries?.decimalReads ?? false,
+	decimalWhere = subqueries?.decimalWhere ?? subqueries?.decimalReads ?? false,
 ): void {
+	const typedPredicates = subqueries?.typedJsonPredicates !== false;
 	switch (condition.kind) {
 		case 'and':
 		case 'or':
@@ -502,7 +515,7 @@ function checkCondition(
 					allowRelation,
 					subqueries,
 					allowComputed,
-					decimalReads,
+					decimalWhere,
 				);
 			return;
 		case 'not':
@@ -514,15 +527,20 @@ function checkCondition(
 				allowRelation,
 				subqueries,
 				allowComputed,
-				decimalReads,
+				decimalWhere,
 			);
 			return;
 		case 'expression': {
 			if (
-				checkJsonExpressionCondition(condition, rootId, (operand) => {
-					if (operand.range.id !== rootId) return;
-					return classifySqliteColumn(resolveColumn(operand)).kind;
-				})
+				checkJsonExpressionCondition(
+					condition,
+					rootId,
+					(operand) => {
+						if (operand.range.id !== rootId) return;
+						return classifySqliteColumn(resolveColumn(operand));
+					},
+					typedPredicates,
+				)
 			)
 				return;
 			const { comparison, expression } = condition;
@@ -581,7 +599,7 @@ function checkCondition(
 				allowRelation,
 				subqueries,
 				allowComputed,
-				decimalReads,
+				decimalWhere,
 			);
 			return;
 		}
@@ -621,7 +639,7 @@ function checkCondition(
 				return;
 			}
 			const declaration = resolveColumn(left);
-			if (decimalReads && condition.kind === 'in') {
+			if (decimalWhere && condition.kind === 'in') {
 				const type = classifySqliteColumn(declaration);
 				if (type.kind === 'decimal' && type.scale !== undefined) {
 					checkDecimalCollation(declaration);
@@ -649,6 +667,28 @@ function checkCondition(
 			const declaration = resolveColumn(left);
 			if (condition.kind === 'null') return;
 			const { right } = condition;
+			const leftType = classifySqliteColumn(declaration).kind;
+			if (
+				!condition.jsonPath &&
+				(leftType === 'json' || leftType === 'jsonb')
+			) {
+				if (
+					checkJsonExpressionCondition(
+						{
+							kind: 'expression',
+							expression: { kind: 'ref', operand: left },
+							comparison: { operator: condition.operator, right },
+						},
+						rootId,
+						(operand) =>
+							operand.range.id === rootId
+								? classifySqliteColumn(resolveColumn(operand))
+								: undefined,
+						typedPredicates,
+					)
+				)
+					return;
+			}
 			const computed =
 				!condition.jsonPath && computedPredicateValue(right, resolveColumn);
 			if (computed) {
@@ -700,12 +740,22 @@ function checkCondition(
 					deferredRead('JSONB path outside the root table');
 				requireJsonbColumn(declaration);
 				for (const key of condition.jsonPath) sqliteJsonbKey(key.value);
-				if (right.kind !== 'parameter' && right.kind !== 'literal')
-					deferredRead('Expression in a JSONB path comparison');
 				if (condition.jsonMode === 'json') {
 					if (isJsonSqlNullTest(operator, right)) return;
+					if (
+						typedPredicates &&
+						(operator === 'eq' || operator === 'neq') &&
+						jsonOperandType(right, rootId, (operand) =>
+							operand.range.id === rootId
+								? classifySqliteColumn(resolveColumn(operand))
+								: undefined,
+						) === 'jsonb'
+					)
+						return;
 					refuseJsonDocumentComparison();
 				}
+				if (right.kind !== 'parameter' && right.kind !== 'literal')
+					deferredRead('Expression in a JSONB path comparison');
 				checkJsonTextOperand(right.value);
 				return;
 			}
@@ -721,7 +771,7 @@ function checkCondition(
 					deferredRead('Expression in a comparison');
 				const other = resolveColumn(operand);
 				if (
-					decimalReads &&
+					decimalWhere &&
 					operator !== 'isDistinctFrom' &&
 					classifySqliteColumn(declaration).kind === 'decimal' &&
 					classifySqliteColumn(other).kind === 'decimal'
@@ -746,7 +796,7 @@ function checkCondition(
 			)
 				return;
 			if (
-				decimalReads &&
+				decimalWhere &&
 				classifySqliteColumn(declaration).kind === 'decimal' &&
 				(operator !== 'isDistinctFrom' || right.value === null)
 			) {
@@ -795,7 +845,7 @@ function checkCondition(
 					false,
 					nested,
 					nested !== undefined,
-					decimalReads,
+					decimalWhere,
 				);
 			if (condition.predicate)
 				checkCondition(
@@ -806,7 +856,7 @@ function checkCondition(
 					false,
 					nested,
 					nested !== undefined,
-					decimalReads,
+					decimalWhere,
 				);
 			return;
 		}
@@ -846,7 +896,7 @@ function checkCondition(
 						'Compare a binary-collated column or filter the values in your application.',
 					);
 				if (
-					decimalReads &&
+					decimalWhere &&
 					classifySqliteColumn(declaration).kind === 'decimal'
 				)
 					return;
@@ -857,19 +907,24 @@ function checkCondition(
 				condition.left.range.id === rootId &&
 				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
 			) {
+				if (
+					typedPredicates &&
+					condition.operandRole === 'array' &&
+					condition.value.kind === 'parameter' &&
+					Array.isArray(condition.value.value)
+				)
+					return;
 				refuseListPredicate();
 			}
 			break;
 		case 'jsonExists':
-			if (
-				condition.left.range.id === rootId &&
-				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
-			)
-				refuseListPredicate();
-			throw new InvalidOperationError(
-				'SQLite JSONB read',
-				'For an object key, test the result of -> for SQL NULL.',
-			);
+			if (!typedPredicates)
+				deferredRead('JSONB key existence in this mutation');
+			if (condition.left.range.id !== rootId)
+				deferredRead('JSONB key outside the root table');
+			requireJsonbColumn(resolveColumn(condition.left));
+			sqliteJsonbTextKey(condition.key.value);
+			return;
 	}
 	deferredRead(`${condition.kind} condition`);
 }
@@ -970,6 +1025,7 @@ function checkReadConditions(
 	model: ModelIR,
 	recordComputedRange: (range: ResolvedRange) => void,
 	decimalReads: boolean,
+	decimalWhere: boolean,
 ): ReadonlyMap<string, ResolvedRange> {
 	const ranges = new Map<string, ResolvedRange>();
 	if (!execution) return ranges;
@@ -981,6 +1037,7 @@ function checkReadConditions(
 		scalar: true,
 		recordComputedRange,
 		decimalReads,
+		decimalWhere,
 	};
 	for (const join of execution.joins) {
 		if (join.range.source !== 'declared' && join.kind !== 'values')
@@ -1269,6 +1326,8 @@ function prepareReadTargets(
 	scalars: ReadonlyMap<string, ColumnIR>,
 	windows: ReadonlyMap<string, WindowIntent>,
 	decimalReads: boolean,
+	parameters: unknown[],
+	extractionType: (node: SqlNode) => 'jsonb' | 'text' | undefined,
 	checkGrouped?: CheckGrouped,
 	includeOutputs?: ReadonlyMap<string, NamedReadOutput>,
 ) {
@@ -1280,6 +1339,33 @@ function prepareReadTargets(
 		if (includeOutput) {
 			outputs.push(includeOutput);
 			return target;
+		}
+		const assembly = lowerSqliteJsonAssembly(
+			item.val,
+			column,
+			rootQualifier,
+			parameters,
+			(sort, key) => readOrderKeys(sort, key, decimalReads),
+			extractionType,
+			checkGrouped,
+		);
+		if (assembly) {
+			const output = item.name || assembly.output;
+			outputs.push({
+				kind: 'value',
+				output,
+				...(!item.name && { fallbackOutput: '?column?' }),
+				column: {
+					name: output,
+					type: assembly.result,
+					originalDbType: assembly.result,
+					nullable: assembly.aggregate,
+				},
+				computed: assembly.aggregate ? 'aggregate' : 'json',
+				...(!assembly.aggregate &&
+					assembly.result === 'jsonb' && { inlineJsonb: true }),
+			});
+			return { ResTarget: { ...item, val: assembly.node } };
 		}
 		if (item.val && 'FuncCall' in item.val && item.val.FuncCall.over) {
 			// The shared SELECT compiler can coalesce identical earlier targets.
@@ -1347,6 +1433,7 @@ function prepareReadTargets(
 				output,
 				column: { name: output, type: jsonType, nullable: true },
 				computed: 'json',
+				...(jsonType === 'jsonb' && { inlineJsonb: true }),
 			});
 			return target;
 		}
@@ -1408,9 +1495,10 @@ function prepareReadTargets(
 			},
 		};
 	});
+	const resolvedOutputs = resolveSqliteImplicitOutputs(outputs);
 	if (windows.size) {
 		const names = new Map<string, boolean>();
-		for (const item of outputs) {
+		for (const item of resolvedOutputs) {
 			if (item.kind === 'star') continue;
 			if (!isWellFormedText(item.output))
 				throw new InvalidOperationError(
@@ -1430,7 +1518,7 @@ function prepareReadTargets(
 	}
 	if (checkGrouped || scalars.size) {
 		const names = new Set<string>();
-		for (const item of outputs) {
+		for (const item of resolvedOutputs) {
 			if (item.kind !== 'value') continue;
 			if (names.has(item.output))
 				throw new Error(
@@ -1439,7 +1527,7 @@ function prepareReadTargets(
 			names.add(item.output);
 		}
 	}
-	return { outputs, targetList };
+	return { outputs: resolvedOutputs, targetList };
 }
 
 function resolveDistinctOnColumn(
@@ -1747,8 +1835,15 @@ function prepareSqliteRead(
 	statementRead: boolean,
 	onProjection: (projection: SqliteReadProjection, statement: SqlNode) => void,
 	enclosingDialect?: CompilerDialect,
-	decimalReads = true,
-	ordinaryIncludes = false,
+	{
+		decimalReads = true,
+		decimalWhere = decimalReads,
+		ordinaryIncludes = false,
+	}: {
+		readonly decimalReads?: boolean;
+		readonly decimalWhere?: boolean;
+		readonly ordinaryIncludes?: boolean;
+	} = {},
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
 	const { intent, execution } = plan;
 	const authoredWindows = checkSqliteReadWindows(intent, statementRead);
@@ -1801,7 +1896,8 @@ function prepareSqliteRead(
 					expression.kind === 'aggregate' ||
 					isInt32CountCast(expression) ||
 					(expression.kind === 'customFn' &&
-						sqliteAggregateName(expression.name) !== undefined),
+						(sqliteAggregateName(expression.name) !== undefined ||
+							jsonAssembly(expression.name)?.aggregate)),
 			));
 	const requiresWriter = intent.lock !== undefined;
 	if (windows.size && distinctOn)
@@ -1865,6 +1961,7 @@ function prepareSqliteRead(
 		deps.model,
 		(range) => computedRanges.add(range.id),
 		decimalReads,
+		decimalWhere,
 	);
 	const scalars = new Map<string, ColumnIR>();
 	const selected = targetIntent.select;
@@ -1886,6 +1983,7 @@ function prepareSqliteRead(
 					depth: 0,
 					scalar: true,
 					decimalReads,
+					decimalWhere,
 				},
 				aggregateRead,
 			),
@@ -1909,7 +2007,11 @@ function prepareSqliteRead(
 		if (qualifier === undefined || qualifier === rootQualifier) {
 			const output = binding?.outputs.get(field);
 			if (output)
-				return { column: output.column, ...(output.js && { js: output.js }) };
+				return {
+					column: output.column,
+					...(output.js && { js: output.js }),
+					...(output.inlineJsonb && { inlineJsonb: true }),
+				};
 			return { column: columnFromTable(field, table) };
 		}
 		const range = ranges.get(foldSqliteIdentifier(qualifier));
@@ -1942,8 +2044,9 @@ function prepareSqliteRead(
 				expression.kind !== 'subquery' &&
 				!(
 					expression.kind === 'customFn' &&
-					expression.name !== 'avg' &&
-					sqliteAggregateName(expression.name)
+					((expression.name !== 'avg' &&
+						sqliteAggregateName(expression.name)) ||
+						jsonAssembly(expression.name))
 				) &&
 				jsonExpressionType(expression) === undefined,
 		)
@@ -1953,6 +2056,7 @@ function prepareSqliteRead(
 	let projection: SqliteReadProjection | undefined;
 	let lowered: SqlNode | undefined;
 	const jsonText = new WeakSet<SqlNode>();
+	const jsonExtraction = new WeakMap<SqlNode, 'jsonb' | 'text'>();
 	const jsonTextOperand = { isJsonText: (node: SqlNode) => jsonText.has(node) };
 	const includeOutputs = new Map<string, NamedReadOutput>();
 	const collectInclude = (shape: IncludePayloadShape) => {
@@ -1991,6 +2095,13 @@ function prepareSqliteRead(
 		}
 		shape.children.forEach(collectInclude);
 	};
+	const jsonPredicates = typedJsonPredicates(
+		(field) =>
+			binding?.outputs.get(field)?.column ??
+			table.columns.find(({ name }) => name === field),
+		rootQualifier,
+		(field) => binding?.outputs.get(field)?.inlineJsonb === true,
+	);
 	return {
 		...(includePlan && { includePlan }),
 		includePayloads(shapes) {
@@ -1998,7 +2109,8 @@ function prepareSqliteRead(
 		},
 		dialect: {
 			...sqliteCompilerDialect,
-			...(decimalReads && { encodeComparison: sqliteDecimalReadComparison }),
+			...(decimalWhere && { encodeComparison: sqlitePredicateComparison }),
+			...jsonPredicates,
 			compileBatchRange: compileSqliteBatchRange,
 			localColumn,
 			lowerPredicateBody(range, predicate, parameters) {
@@ -2045,9 +2157,21 @@ function prepareSqliteRead(
 				return encodeSqliteOperand(aggregate.result, value);
 			},
 			compileJsonOperator(operator, left, right, parameters) {
-				if (operator !== '->' && operator !== '->>' && operator !== '@>')
+				const predicate = jsonPredicates.compileJsonOperator?.(
+					operator,
+					left,
+					right,
+					parameters,
+				);
+				if (predicate) return predicate;
+				if (
+					operator !== '->' &&
+					operator !== '->>' &&
+					operator !== '@>' &&
+					operator !== '?'
+				)
 					return;
-				if (ranges.size > 1)
+				if (operator !== '?' && ranges.size > 1)
 					deferredRead(
 						'JSONB operators over joined ranges',
 						'Select from one root table when using a JSONB operator.',
@@ -2077,6 +2201,8 @@ function prepareSqliteRead(
 					right,
 					parameters,
 				);
+				if (compiled && (operator === '->' || operator === '->>'))
+					jsonExtraction.set(compiled, operator === '->' ? 'jsonb' : 'text');
 				if (compiled && scalarText) jsonText.add(compiled);
 				return compiled;
 			},
@@ -2184,6 +2310,8 @@ function prepareSqliteRead(
 					scalars,
 					windows,
 					decimalReads,
+					parameters,
+					(node) => jsonExtraction.get(node),
 					checkGrouped,
 					includeOutputs,
 				);
@@ -2279,8 +2407,7 @@ export function compileSqliteRead<T>(
 						lowered = { projection, ast };
 				},
 				enclosingDialect,
-				true,
-				ordinaryIncludes && read === plan,
+				{ ordinaryIncludes: ordinaryIncludes && read === plan },
 			),
 	});
 	if (!lowered) throw new Error('Missing compiled SQLite read projection.');
@@ -2374,6 +2501,7 @@ export function prepareSqliteNamedReads(
 	allowJoinedProducers: boolean,
 	wildcardHint?: (name: string) => string | undefined,
 	decimalReads = true,
+	decimalWhere = decimalReads,
 ): {
 	deps: AdapterCompilerDeps;
 	checkPlan: (report: PlanReport, name: string | undefined) => void;
@@ -2437,7 +2565,7 @@ export function prepareSqliteNamedReads(
 						}
 					},
 					enclosingDialect,
-					decimalReads,
+					{ decimalReads, decimalWhere },
 				),
 		},
 		checkPlan(report: PlanReport, name: string | undefined) {
@@ -2477,9 +2605,11 @@ export function sqliteMutationCompiler(
 		isRoot: (plan: PlanReport) => boolean;
 		accept: (projection: SqliteReadProjection) => void;
 	},
+	typedPredicates = false,
 ): AdapterCompilerDeps {
 	checkSqliteCompileSchema(options?.schemaName);
 	const deps = compilerDeps(options);
+	let jsonWhere: ReturnType<typeof typedJsonPredicates> | undefined;
 	return {
 		...deps,
 		prepareRead: (read, enclosingDialect) => {
@@ -2493,10 +2623,30 @@ export function sqliteMutationCompiler(
 					if (isRoot) source?.accept(projection);
 				},
 				enclosingDialect,
-				false,
+				{ decimalReads: false, decimalWhere: true },
 			);
 		},
+		compilerDialect: {
+			...sqliteCompilerDialect,
+			...(typedPredicates && { encodeComparison: sqlitePredicateComparison }),
+			compileJsonOperator(...args) {
+				return (
+					jsonWhere?.compileJsonOperator?.(...args) ??
+					sqliteCompilerDialect.compileJsonOperator?.(...args)
+				);
+			},
+			compileJsonFunction(...args) {
+				return jsonWhere?.compileJsonFunction?.(...args);
+			},
+		},
 		validateMutationWhere(condition, root) {
+			if (typedPredicates) {
+				const table = deps.model.getTable(root.table);
+				jsonWhere = typedJsonPredicates(
+					(field) => table?.columns.find(({ name }) => name === field),
+					root.alias,
+				);
+			}
 			const ranges = new Map<string, ResolvedRange>();
 			addQualifier(ranges, root);
 			checkCondition(
@@ -2514,6 +2664,8 @@ export function sqliteMutationCompiler(
 					model: deps.model,
 					depth: 0,
 					scalar: true,
+					typedJsonPredicates: typedPredicates,
+					decimalWhere: typedPredicates,
 					...(upsertTarget !== undefined && { upsertTarget }),
 				},
 			);

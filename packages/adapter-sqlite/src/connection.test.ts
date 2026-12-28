@@ -8,25 +8,29 @@ import { Worker } from 'node:worker_threads';
 import {
 	avg,
 	batchValues,
+	cast,
 	createHookManager,
 	createOrm,
 	eq,
 	exists,
 	existsSubquery,
 	exprRef,
+	fn,
 	gt,
 	gte,
 	inSubquery,
+	literal,
 	manyToMany,
 	max,
 	min,
 	NotYetSupportedError,
 	outerRef,
+	param,
 	type QueryHookContext,
 	ref,
+	SubqueryExpression,
 	schema,
 	subquery,
-	SubqueryExpression,
 	sum,
 } from '@dbsp/core';
 import { expect, onTestFinished, test, vi } from 'vitest';
@@ -2142,6 +2146,38 @@ test.each(['direct', 'worker'] as const)(
 				low: '2.00',
 				high: '10.00',
 			},
+		]);
+	},
+);
+
+test.each(['direct', 'worker'] as const)(
+	'uses typed JSONB equality and construction on a %s connection',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) => {
+			database.exec(`CREATE TABLE documents (id INTEGER, document jsonb_text);
+				INSERT INTO documents VALUES (1, '[1,2]'), (2, '[2,1]');`);
+		});
+		onTestFinished(() => fixture.dispose());
+		const orm = createOrm({
+			schema: schema({ documents: { id: 'integer', document: 'jsonb' } }),
+			adapter: fixture.adapter,
+		});
+		const document = exprRef('document');
+		const read = orm
+			.select('documents')
+			.columns([
+				'id',
+				fn(
+					'jsonb_build_object',
+					literal('document'),
+					document,
+					literal('matched'),
+					literal(true),
+				).as('result'),
+			])
+			.where(document.eq(cast(param('[2.0,1.00]'), 'jsonb')));
+		expect(await read.all()).toStrictEqual([
+			{ id: 2, result: { document: [2, 1], matched: true } },
 		]);
 	},
 );

@@ -38,6 +38,11 @@ export interface CompilerDialect {
 		parameters: unknown[],
 	) => Node | undefined;
 	readonly includeJson?: IncludeJsonDialect;
+	readonly compileJsonFunction?: (
+		name: string,
+		args: readonly Node[],
+		parameters: unknown[],
+	) => Node | undefined;
 	readonly compileDistinctOnAlias?: (
 		column: string,
 		targets: readonly Node[],
@@ -53,6 +58,13 @@ export interface CompilerDialect {
 			readonly rightColumn?: ColumnIR;
 			readonly parameters: unknown[];
 		}) => Node | undefined;
+		readonly listPredicate?: (
+			operator: string,
+			left: Node,
+			column: ColumnIR,
+			value: unknown,
+			bind: BindValue,
+		) => Node | undefined;
 	};
 	readonly lowerPredicateBody?: (
 		range: ResolvedRange,
