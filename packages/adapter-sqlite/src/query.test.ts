@@ -49,6 +49,230 @@ const nativeArrayRefusal = expect.objectContaining({
 		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
 });
 
+test('refuses ambiguous aggregate scalars and named reads before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE departments (id INT, team INT);
+			CREATE TABLE employees (id INT, departmentId INT, label TEXT);
+			INSERT INTO departments VALUES (1, 1), (2, 1), (3, 2);
+			INSERT INTO employees VALUES (1, 1, '1'), (2, 1, '2'), (3, 2, '2');
+		`);
+		const adapter = createSqliteAdapter(database);
+		const definition = schema({
+			departments: {
+				id: { type: 'integer', primaryKey: true },
+				team: 'integer',
+			},
+			employees: {
+				id: 'integer',
+				departmentId: ref('departments', {
+					as: 'department',
+					inverse: 'employees',
+				}),
+				label: { type: 'text', nullable: true },
+			},
+		});
+		const filtered = adapter.compileCteQuery<{ id: number }>(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'simpleCte',
+						name: 'picked',
+						query: {
+							type: 'select',
+							from: 'employees',
+							select: { type: 'fields', fields: ['id'] },
+						},
+					},
+				],
+				query: {
+					type: 'select',
+					from: 'picked',
+					select: { type: 'fields', fields: ['id'] },
+				},
+			},
+			{ model: definition.model, defaultFilters: { employees: gt('id', 1) } },
+		);
+		expect([filtered.sql, filtered.parameters]).toStrictEqual([
+			'WITH "picked" AS (SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1) SELECT "picked"."id" FROM "picked"',
+			[1n],
+		]);
+		expect(
+			(await adapter.execute(filtered)).sort(
+				(left, right) => left.id - right.id,
+			),
+		).toStrictEqual([{ id: 2 }, { id: 3 }]);
+		const orm = createOrm({ schema: definition, adapter });
+		const departments = orm.select('departments');
+		const employees = orm.select('employees');
+		const receipt = vi.fn();
+		const named = (replace: boolean) => {
+			const hooks = createHookManager().beforeQuery((context) => {
+				receipt(context.intent.from, context.fixed, context.statement?.kind);
+				if (replace)
+					return {
+						...context,
+						intent: { ...context.intent, where: eq('id', 99) },
+					};
+			});
+			const hooked = createOrm({ schema: definition, adapter, hooks });
+			return hooked
+				.withCte('picked')
+				.as(hooked.select('departments').columns(['id']).where(eq('id', 1)))
+				.query((db) => db.select('picked').columns(['id']));
+		};
+		expect(await named(false).all()).toStrictEqual([{ id: 1 }]);
+		expect(receipt).toHaveBeenCalledExactlyOnceWith('picked', true, 'cteQuery');
+		receipt.mockClear();
+		const prepare = vi.spyOn(database, 'prepare');
+		const exec = vi.spyOn(database, 'exec');
+		await expect(named(true).all()).rejects.toThrow(
+			'beforeQuery cannot replace intent on a fixed CTE read.',
+		);
+		expect(receipt).toHaveBeenCalledExactlyOnceWith('picked', true, 'cteQuery');
+		const relation = eq('departmentId', outerRef('id'));
+		const correlated = subquery('employees').where(relation);
+		const scalarWhere = eq('id', subquery('employees').max('id'));
+		const rewritten = departments.where(
+			inSubquery(
+				'id',
+				subquery('employees').select('departmentId').where(scalarWhere),
+			),
+		);
+		expect(rewritten.plan().execution?.where?.kind).toBe('relation');
+		const other = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter,
+		});
+		const cases = [
+			[
+				departments.columns([employees.columns([count().as('n')]).asExpr('n')]),
+				'Scalar subquery with an expression projection',
+			],
+			[
+				departments.columns([other.select('employees').count().asExpr('n')]),
+				'Aggregate scalar subquery from a different declaring model',
+			],
+			[
+				departments
+					.where(eq('id', 3))
+					.columns([correlated.avg('id').asExpr('mean', { js: 'bigint' })]),
+				'Invalid numeric read option for SQLite aggregate output "mean".',
+			],
+			[
+				departments.columns([
+					employees.count({ as: 'n' }).count({ as: 'n' }).asExpr('n'),
+				]),
+				'Aggregate scalar subquery with read modifiers',
+			],
+			[
+				departments.columns([
+					'id',
+					subquery('employees').max('departments.id').asExpr('n'),
+				]),
+				'Aggregate scalar argument from an enclosing read',
+			],
+			[
+				departments.columns(['id', employees.count().limit(0).asExpr('n')]),
+				'Aggregate scalar subquery with read modifiers',
+			],
+			[
+				departments.columns([
+					'id',
+					employees.count({ as: 'n' }).having(gt('n', 1)).asExpr('n'),
+				]),
+				'Aggregate scalar subquery with read modifiers',
+			],
+			[
+				departments
+					.columns([
+						'team',
+						count().as('groups'),
+						correlated.count().asExpr('n'),
+					])
+					.groupBy(['team']),
+				'Correlated scalar projection in an aggregating read',
+			],
+			[
+				departments.where(eq('id', subquery('employees').max('label'))),
+				'Columns "id" and "max" use different SQLite value types',
+			],
+			[
+				employees
+					.join('departments', {
+						as: 'EMPLOYEES_1',
+						on: eq('employees.departmentId', exprRef('EMPLOYEES_1.id')),
+					})
+					.columns([
+						exprRef('employees.id').as('id'),
+						subquery('employees')
+							.where(eq('departmentId', outerRef('EMPLOYEES_1.id')))
+							.count()
+							.asExpr('n'),
+					]),
+				'Qualifiers "EMPLOYEES_1" and "employees_1" compare equal',
+			],
+			[
+				departments.where(
+					inSubquery(
+						'id',
+						subquery('employees').select('id').where(scalarWhere),
+					),
+				),
+				'Aggregate scalar subquery in this filter',
+			],
+			[rewritten, 'Aggregate scalar subquery in this filter'],
+			[
+				orm
+					.withCte('picked')
+					.as(employees.columns(['id']).forUpdate())
+					.query((db) => db.select('picked').columns(['id'])),
+				'Locking in a named read',
+			],
+			[
+				orm
+					.withCte('picked')
+					.as(employees)
+					.query((db) => db.select('picked').columns(['id'])),
+				'Wildcard in a named read producer',
+			],
+			[
+				orm
+					.withCte('totals')
+					.as(
+						employees
+							.columns(['departmentId', count()])
+							.groupBy(['departmentId']),
+					)
+					.query((db) => db.select('totals').columns(['departmentId'])),
+				'Unnamed expression in a named read producer',
+			],
+			[
+				orm
+					.withCte('picked')
+					.as(employees.columns(['id']))
+					.query((db) => db.select('picked')),
+				'Wildcard in a named read receiver',
+			],
+			[
+				orm
+					.withCte('counts')
+					.as(employees.columns([count().as('n'), count('label').as('N')]))
+					.query((db) => db.select('counts').columns(['n', 'N'])),
+				'Named read output "N" collides after folding',
+			],
+		] as const;
+		for (const [query, message] of cases)
+			await expect(query.all()).rejects.toThrow(message);
+		expect(prepare).not.toHaveBeenCalled();
+		expect(exec).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
 test('refuses unsupported grouped reads before preparing SQL', async () => {
 	const database = openSqliteDatabase();
 	try {
@@ -672,9 +896,7 @@ test('refuses a native array from a nested default filter and a before-query hoo
 			.withCte('picked')
 			.as(nested.columns(['id']))
 			.query((from) => from.select('picked'));
-		expect(() => bound.dump()).toThrow(
-			'Common table expression in a SQLite read is not supported yet (#2222).',
-		);
+		expect(() => bound.dump()).toThrow(nativeArrayRefusal);
 		const combined = orm
 			.select('departments')
 			.columns(['id'])
@@ -794,7 +1016,7 @@ test('keeps returned columns, schema selection, and unavailable batch sources at
 			.as(joined)
 			.query((from) => from.select('picked'));
 		expect(() => bound.dump()).toThrow(
-			'Common table expression in a SQLite read is not supported yet (#2222).',
+			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
 		);
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {

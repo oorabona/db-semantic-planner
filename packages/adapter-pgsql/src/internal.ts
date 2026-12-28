@@ -11,6 +11,7 @@ export {
 	compileInsert,
 	declaresPostgresArray,
 } from './adapter-compiler-mutations.js';
+export { compileCteQueryEnvelope } from './adapter-compiler-recursive.js';
 export { compileSelect } from './adapter-compiler-select.js';
 export { defaultFkDerivation } from './assert-field.js';
 export {
@@ -81,6 +82,7 @@ export {
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
+export { finalizeEnvelope } from './projection-envelope.js';
 export { resultProjectionFor } from './result-projection.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
 export { queryLocal } from './sql-identifier.js';

@@ -391,7 +391,7 @@ Use a direct relation predicate such as `exists('department', { where: ... })`
 to filter root rows without projecting related columns. Join aliases must be
 distinct under SQLite's ASCII case-insensitive identifier matching. An explicit
 `ON` condition can compare a declared column through `exprRef('alias.column')`.
-SQLite sorts projected aliases by their qualified sources. With
+SQLite sorts projected column aliases by their qualified sources. With
 `columns(['*'])`, `orderBy(exprRef('id'))` sorts by the root `id`.
 
 Use `.as('total', { js: 'number' })` to request a number for a named bigint or
@@ -399,8 +399,8 @@ decimal output. The adapter refuses values that conversion would change. To
 sort exact decimals, select the values and sort them in your application.
 
 Use `existsSubquery()` for presence and `inSubquery()` for membership in `WHERE`.
-You can nest up to three predicate bodies. Select one declared column for
-membership and keep ordering and pagination out of its body. A NULL in the
+You can nest up to three subquery levels, including aggregate scalars. Select one
+declared column for membership and keep ordering and pagination out of its body. A NULL in the
 body can make negated membership unknown for a row with no match. Build issued
 bodies from the same ORM. SQLite takes the first row when a scalar subquery's
 body returns several. The adapter refuses nonaggregate scalar subqueries. Run
@@ -446,6 +446,41 @@ try {
     .orderBy('members', 'desc')
     .all();
   console.log(JSON.stringify(rows)); // [{"team":"sales","members":2}]
+} finally {
+  database.close();
+}
+```
+
+## Compare rows with an aggregate scalar
+
+Use a single `count`, `sum`, `avg`, `min` or `max` over the scalar's own table.
+Project it with `.asExpr()` or compare a column directly to the scalar in
+`WHERE` or an `existsSubquery()` body. Keep grouping, `HAVING` and pagination
+out of the scalar body. Project an independent scalar when the enclosing read
+aggregates its rows. Count returns `0n` for an empty match. Order by the
+projected alias to sort on a count.
+
+Use `withCte()` to name one ordinary or grouped read. List the columns on both
+sides of the binding. Use a separate statement for a locking read.
+
+```js
+import { count, createOrm, eq, schema, subquery } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE employees (team TEXT);
+    INSERT INTO employees VALUES ('sales'), ('ops'), ('sales');
+  `);
+  const definition = schema({ employees: { team: 'text' } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const totals = orm.select('employees').columns(['team', count().as('members')]).groupBy(['team']);
+  const rows = await orm.withCte('totals').as(totals).query((db) =>
+    db.select('totals').columns(['team', 'members'])
+      .where(eq('members', subquery('totals').max('members'))),
+  ).all();
+  console.log(rows); // [{ team: 'sales', members: 2n }]
 } finally {
   database.close();
 }

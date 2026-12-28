@@ -6,6 +6,7 @@ import type {
 	CompiledNqlQuery,
 	CompiledQuery,
 	CompileOptions,
+	CteQueryIntent,
 	Dump,
 	DumpMeta,
 	InsertIntent,
@@ -18,6 +19,7 @@ import {
 	type SqliteScope,
 } from './connection.js';
 import {
+	compileSqliteCteRead,
 	compileSqliteInsert,
 	compileSqliteRead,
 	deferredRead,
@@ -122,7 +124,13 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	compileUpsert = () => deferredWrite('UPSERT');
 	compileUpsertFrom = () => deferredWrite('UPSERT from a query');
 	compileRecursive = () => deferredRead('Recursive query');
-	compileCteQuery = () => deferredRead('Common table expression');
+	compileCteQuery<T>(
+		intent: CteQueryIntent,
+		options?: CompileOptions,
+	): CompiledQuery<T> {
+		const { query, projection } = compileSqliteCteRead<T>(intent, options);
+		return this.capture(query, projection);
+	}
 	compileSetOperation = () => deferredRead('Set operation');
 	compileSelectExpression = () => deferredRead('Standalone SQL expression');
 
