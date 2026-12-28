@@ -331,7 +331,7 @@ export function wAvg<
  * @param field - Optional field to count. Omit for COUNT(*).
  *
  * @example COUNT(*) OVER()
- * wCount().over({ partitionBy: ['project_id'] }).as('total')
+ * wCount().partitionBy('project_id').as('total')
  * // → COUNT(*) OVER (PARTITION BY "project_id") AS "total"
  *
  * @example COUNT(field) OVER()
