@@ -1,9 +1,9 @@
 const plan = nativePlan;
 
-import { createOrm, plan as nativePlan, or, ref, schema } from '@dbsp/core';
+import { createOrm, eq, plan as nativePlan, or, ref, schema } from '@dbsp/core';
 import type { PlanReport, ResolvedIncludeStrategy } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
 const db = schema({
@@ -27,6 +27,171 @@ const adapter = createPgCompileOnlyAdapter({ model: db.model });
 const orm = createOrm({ schema: db, adapter });
 const strategies = ['join', 'json_agg', 'lateral', 'cte'] as const;
 const path = /include\[0\]\(posts\)\.include\[0\]\(comments\)/;
+
+describe('ordinary include strategy authority', () => {
+	const jsonSql = `SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.users AS __t__ WHERE __t__.id = posts."authorId"), '[]'::json) AS author_json FROM pg_temp.posts WHERE posts.id = $1`;
+	const joinSql =
+		'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1';
+
+	it.each([true, false])(
+		'uses one compiler for planning and emission (captured policy: %s)',
+		(hasCapturedPolicy) => {
+			const live = createPgCompileOnlyAdapter({
+				model: db.model,
+				schemaName: 'pg_temp',
+			});
+			const snapshot = live.captureCompiler(() => db.model);
+			if (!snapshot) throw new Error('Expected to capture the compiler');
+			const capturedChoice = vi.fn(() => ({
+				strategy: 'join' as const,
+				reason: 'compiler preference',
+				alternatives: ['json_agg', 'lateral'] as const,
+			}));
+			const liveChoice = vi.spyOn(live, 'resolveIncludeStrategy');
+			const liveCompile = vi.spyOn(live, 'compile');
+			const capturedCompile = vi.fn(snapshot.compile.bind(snapshot));
+			live.captureCompiler = () =>
+				Object.create(snapshot, {
+					compile: { value: capturedCompile },
+					resolveIncludeStrategy: {
+						value: hasCapturedPolicy ? capturedChoice : undefined,
+					},
+				});
+			const scoped = createOrm({ schema: db, adapter: live });
+			const dump = scoped
+				.select('posts')
+				.include('author')
+				.where(eq('id', 10))
+				.dump();
+			expect([dump.sql, dump.params]).toEqual([
+				hasCapturedPolicy ? joinSql : jsonSql,
+				[10],
+			]);
+			expect(
+				dump.plan?.decisions.find((entry) => entry.type === 'include-strategy'),
+			).toEqual({
+				id: 'includestrategy-001',
+				type: 'include-strategy',
+				choice: hasCapturedPolicy ? 'join' : 'json_agg',
+				reasoning: hasCapturedPolicy
+					? 'Relation posts.author (belongsTo, cardinality: one) - using join selected by compiler preference'
+					: 'Relation posts.author (belongsTo, cardinality: one) - using json_agg selected by nested output',
+				alternatives: hasCapturedPolicy
+					? ['json_agg', 'lateral']
+					: ['join', 'lateral'],
+				context: { intentPath: 'include[0]', nodeId: 'include[0]' },
+			});
+			expect([
+				capturedChoice.mock.calls.length,
+				capturedCompile.mock.calls.length,
+			]).toEqual(hasCapturedPolicy ? [1, 1] : [0, 0]);
+			expect([
+				liveChoice.mock.calls.length,
+				liveCompile.mock.calls.length,
+			]).toEqual(hasCapturedPolicy ? [0, 0] : [1, 1]);
+		},
+	);
+
+	it('uses the declarations when the adapter has no strategy method', () => {
+		const compiler = createPgCompileOnlyAdapter({
+			model: db.model,
+			schemaName: 'pg_temp',
+		});
+		const legacy = new Proxy(compiler, {
+			get(target, member, receiver) {
+				if (member === 'resolveIncludeStrategy') return undefined;
+				return Reflect.get(target, member, receiver);
+			},
+		});
+		const dump = createOrm({ schema: db, adapter: legacy })
+			.select('posts')
+			.include('author')
+			.where(eq('id', 10))
+			.dump();
+		expect([dump.sql, dump.params]).toEqual([jsonSql, [10]]);
+		expect(
+			dump.plan?.decisions.find((entry) => entry.type === 'include-strategy'),
+		).toEqual({
+			id: 'includestrategy-001',
+			type: 'include-strategy',
+			choice: 'json_agg',
+			reasoning:
+				'Relation posts.author (belongsTo, cardinality: one) - using json_agg selected by nested output',
+			alternatives: ['join', 'lateral'],
+			context: { intentPath: 'include[0]', nodeId: 'include[0]' },
+		});
+	});
+
+	it('passes an explicit join to the compiler and refuses a different strategy', () => {
+		const live = createPgCompileOnlyAdapter({
+			model: db.model,
+			schemaName: 'pg_temp',
+		});
+		const choose = vi.spyOn(live, 'resolveIncludeStrategy').mockReturnValue({
+			strategy: 'json_agg',
+			reason: 'compiler preference',
+			alternatives: ['join'],
+		});
+		const scoped = createOrm({ schema: db, adapter: live });
+		const query = scoped
+			.select('posts')
+			.include('author', { join: 'inner' })
+			.where(eq('id', 10));
+		expect(() => query.dump()).toThrow(
+			expect.objectContaining({
+				name: 'UnsupportedStrategyError',
+				message:
+					"Include at include[0](author) requires strategy 'join' selected by explicit join, but the adapter chose 'json_agg'.",
+			}),
+		);
+		expect(choose.mock.calls.map(([request]) => request.requested)).toEqual([
+			{ strategy: 'join', reason: 'explicit join' },
+		]);
+		choose.mockReturnValue({
+			strategy: 'join',
+			reason: 'compiler preference',
+			alternatives: [],
+		});
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([joinSql, [10]]);
+		expect(
+			dump.plan?.decisions.find((entry) => entry.type === 'include-strategy')
+				?.reasoning,
+		).toBe(
+			'Relation posts.author (belongsTo, cardinality: one) - using join selected by explicit join',
+		);
+	});
+
+	it('refuses a free lateral strategy that would repeat a nested parent', () => {
+		const schemaWithMany = schema({
+			users: { id: { type: 'integer', primaryKey: true } },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+			},
+		});
+		const live = createPgCompileOnlyAdapter({ model: schemaWithMany.model });
+		const choose = vi.spyOn(live, 'resolveIncludeStrategy').mockReturnValue({
+			strategy: 'lateral',
+			reason: 'compiler preference',
+			alternatives: [],
+		});
+		const emit = vi.spyOn(live, 'compile');
+		const query = createOrm({ schema: schemaWithMany, adapter: live })
+			.select('users')
+			.include('posts');
+		expect(() => query.dump()).toThrow(
+			expect.objectContaining({
+				name: 'InvalidOperationError',
+				message:
+					"Invalid include: Include include[0](posts) cannot use 'lateral' for a nested to-many relation. Use NQL | flat or choose a strategy that returns one array per parent.",
+			}),
+		);
+		expect(choose).toHaveBeenCalledTimes(1);
+		expect(emit).not.toHaveBeenCalled();
+	});
+});
+
 function refuses(compile: () => unknown, parent: string, child: string) {
 	let returned: unknown;
 	expect(() => {

@@ -62,7 +62,10 @@ import type {
 } from '@dbsp/types';
 import { isParamIntent, RangeAllocator } from '@dbsp/types';
 import type { Node, OnConflictClause } from '@pgsql/types';
-import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	type AdapterCompilerDeps,
+	includePlanningScope,
+} from './adapter-compiler-deps.js';
 import {
 	compileCteQueryEnvelope,
 	createPlanReportForQuery,
@@ -338,12 +341,7 @@ function compileSourceQueryCte(
 			};
 		}
 	}
-	const issued = issuedReadPlan(
-		sourceQuery,
-		readDeps.bindingNames,
-		readDeps.scope,
-		undefined,
-	);
+	const issued = issuedReadPlan(sourceQuery, readDeps, undefined);
 	const sourcePlan =
 		'report' in issued
 			? issued.report
@@ -357,7 +355,10 @@ function compileSourceQueryCte(
 							defaultFilters: issued.filters,
 						}),
 					},
-					issuedBody ? { classifySource } : {},
+					{
+						...(issuedBody && { classifySource }),
+						...includePlanningScope(readDeps),
+					},
 				);
 	const source = compileSelectEnvelope(sourcePlan, options, readDeps);
 	return {
@@ -3357,12 +3358,7 @@ export function prepareBatchSelect(
 	if (intent.ctes !== undefined)
 		return prepareCteSelect(operation, intent, options, deps);
 	const readDeps = withIssuedReadDeps(intent.select, deps);
-	const issued = issuedReadPlan(
-		intent.select,
-		deps.bindingNames,
-		deps.scope,
-		deps.defaultFilters,
-	);
+	const issued = issuedReadPlan(intent.select, readDeps, deps.defaultFilters);
 	const report =
 		'report' in issued
 			? issued.report

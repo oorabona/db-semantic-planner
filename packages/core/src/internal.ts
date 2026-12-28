@@ -137,10 +137,12 @@ export { inspectMutationRows } from './mutation-rows.js';
 export { forEachIntentNode } from './path-ref-scan.js';
 export {
 	assertRecursiveEmitNotSet,
+	includeStrategyOf,
 	normalizeRecursiveIncludeOptions,
 	type PlanScope,
 	planInScope,
 	type RecursivePlanReport,
+	selectDeclaredIncludeStrategy,
 	validateIncludeInput,
 	validateIncludeOptions,
 	validateIncludeOrdering,

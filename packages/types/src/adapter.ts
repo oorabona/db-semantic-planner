@@ -13,6 +13,7 @@ import type {
 	CteQueryIntent,
 	DeleteIntent,
 	ExpressionIntent,
+	IncludeIntent,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -23,6 +24,7 @@ import type {
 	UpsertFromIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
+	WhereIntent,
 } from './intent-ast.js';
 import type {
 	CheckConstraintIR,
@@ -38,13 +40,18 @@ import type {
 	ModelIR,
 	NqlBindingRelationType,
 	PartitionIR,
+	RelationIR,
 	SchemaBinding,
 	SequenceIR,
 	TableIR,
 	UniqueConstraintIR,
 } from './model-ir.js';
 import type { OutputDescriptor } from './output-provenance.js';
-import type { PlanReport, RecursivePlanReport } from './planner.js';
+import type {
+	PlanReport,
+	RecursivePlanReport,
+	ResolvedIncludeStrategy,
+} from './planner.js';
 
 declare const compiledQueryBrand: unique symbol;
 
@@ -556,10 +563,55 @@ export interface BaseAdapter {
 	validateIdentifier(value: string, type: string): void;
 }
 
+/** A resolved relation and its authored result shape, before the compiler chooses SQL. */
+export interface IncludeStrategyRequest {
+	readonly relation: RelationIR;
+	/** Selection, filter, order and limits, including those of descendant includes. */
+	readonly include: IncludeIntent;
+	/** The requested output after inheriting a flat parent. */
+	readonly output: 'flat' | 'nested';
+	/** This include or one of its descendants limits rows per parent. */
+	readonly hasPerParentLimit: boolean;
+	/** The active default filter on the target table. */
+	readonly defaultFilter: WhereIntent | undefined;
+	readonly intentPath: string;
+	readonly relationPath: string;
+	readonly parent:
+		| {
+				readonly strategy: ResolvedIncludeStrategy;
+				readonly output: 'flat' | 'nested';
+		  }
+		| undefined;
+	readonly joinDropsData: boolean;
+	/** Binding choice from the explicit join, relation hint or applicable planner default. */
+	readonly requested:
+		| Pick<IncludeStrategyDecision, 'strategy' | 'reason'>
+		| undefined;
+}
+
+/** The chosen SQL strategy, its cause and other candidates in preference order. */
+export interface IncludeStrategyDecision {
+	readonly strategy: ResolvedIncludeStrategy;
+	readonly reason: string;
+	readonly alternatives: readonly ResolvedIncludeStrategy[];
+	/** The author's capability override changed which strategy the compiler chose. */
+	readonly chosenByCapabilityOverride?: true;
+}
+
 /**
  * Compiling adapter - can compile plans to SQL queries.
  */
 export interface CompilingAdapter extends BaseAdapter {
+	/**
+	 * Choose how to realize an ordinary include. The compiler emits the chosen
+	 * strategy. A free choice for nested output must preserve root cardinality.
+	 * An explicit author choice retains its semantics.
+	 */
+	resolveIncludeStrategy?(
+		request: IncludeStrategyRequest,
+		dialectCapabilitiesOverride?: DialectCapabilities,
+	): IncludeStrategyDecision;
+
 	/** Compile a plan to executable SQL. */
 	compile<T = unknown>(
 		plan: PlanReport | CompiledNqlQuery,

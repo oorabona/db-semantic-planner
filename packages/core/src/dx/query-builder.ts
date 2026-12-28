@@ -35,7 +35,11 @@ import {
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions, PlanReport } from '../planner.js';
-import { planInScope, validateIncludeStrategy } from '../planner.js';
+import {
+	includeStrategyOf,
+	planInScope,
+	validateIncludeStrategy,
+} from '../planner.js';
 import {
 	issuingReadContext,
 	registerRelationalReadPlan,
@@ -779,6 +783,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		classifySource: SourceClassifier | undefined,
 		warnOnLock = false,
 		builtIntent?: QueryIntent,
+		compiler?: Pick<Adapter, 'resolveIncludeStrategy'>,
 	): PlanReport {
 		const localRoot =
 			!this.batchValuesSource && classifySource?.(this.from) === 'local';
@@ -815,6 +820,9 @@ export class QueryBuilderImpl<TResult = unknown>
 
 		return planInScope(intentWithHints, this.ctx.model, planOptions, {
 			classifySource,
+			resolveIncludeStrategy: includeStrategyOf(compiler ?? this.ctx.adapter),
+			dialectCapabilitiesOverride:
+				this.ctx.planOptionsOverride?.dialectCapabilities,
 		});
 	}
 
@@ -1732,7 +1740,11 @@ export class QueryBuilderImpl<TResult = unknown>
 	/** @internal — called by stream-impl */
 	planBuiltIntent(intent: QueryIntent, planOptions: PlanOptions): PlanReport {
 		planOptions = this.withDefaultFilterPlanOptions(planOptions);
-		return planInScope(intent, this.ctx.model, planOptions, {});
+		return planInScope(intent, this.ctx.model, planOptions, {
+			resolveIncludeStrategy: includeStrategyOf(this.ctx.adapter),
+			dialectCapabilitiesOverride:
+				this.ctx.planOptionsOverride?.dialectCapabilities,
+		});
 	}
 
 	/**
@@ -1829,8 +1841,10 @@ export class QueryBuilderImpl<TResult = unknown>
 			this.ctx.schemaName,
 			this.ctx.adapter,
 		);
-		const planIn = (classifySource: SourceClassifier) =>
-			this.planWith(classifySource);
+		const planIn = (
+			classifySource: SourceClassifier,
+			compiler?: Pick<Adapter, 'resolveIncludeStrategy'>,
+		) => this.planWith(classifySource, false, undefined, compiler);
 		// A root that names no model table, or a VALUES occurrence, has no plan of
 		// its own here: the compile scope that declares it plans it.
 		if (

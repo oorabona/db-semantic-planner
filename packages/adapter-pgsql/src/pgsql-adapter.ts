@@ -1,7 +1,9 @@
 import {
+	includeStrategyOf,
 	planInScope,
 	requireServerBoolean,
 	resolveFromlessExpression,
+	selectDeclaredIncludeStrategy,
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
 import {
@@ -59,6 +61,8 @@ import type {
 	ExplainReadOptions,
 	ExpressionIntent,
 	IncludePayloadShape,
+	IncludeStrategyDecision,
+	IncludeStrategyRequest,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -124,7 +128,10 @@ import type {
 } from 'pg';
 import pg from 'pg';
 
-import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	type AdapterCompilerDeps,
+	includePlanningScope,
+} from './adapter-compiler-deps.js';
 import {
 	compileBatchUpdate as compileBatchUpdateImpl,
 	compileDelete as compileDeleteImpl,
@@ -4950,6 +4957,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		};
 	}
 
+	resolveIncludeStrategy(
+		request: IncludeStrategyRequest,
+		dialectCapabilitiesOverride?: DialectCapabilities,
+	): IncludeStrategyDecision {
+		const decision = selectDeclaredIncludeStrategy(
+			request,
+			dialectCapabilitiesOverride ?? this.dialectCapabilities,
+		);
+		if (
+			dialectCapabilitiesOverride !== undefined &&
+			request.requested === undefined &&
+			request.output === 'nested' &&
+			decision.strategy === 'join' &&
+			selectDeclaredIncludeStrategy(request, this.dialectCapabilities)
+				.strategy !== 'join'
+		) {
+			return { ...decision, chosenByCapabilityOverride: true };
+		}
+		return decision;
+	}
+
 	private buildCompileDeps(
 		options: CompileOptions | undefined,
 		model: ModelIR,
@@ -4979,6 +5007,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				relationTargetProjections,
 				pendingNames,
 			);
+		const resolveIncludeStrategy = includeStrategyOf(this);
+		const dialectCapabilitiesOverride = options?.dialectCapabilities;
 		return {
 			...(options?.defaultFilters && {
 				defaultFilters: options.defaultFilters,
@@ -4990,7 +5020,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			physicalModel,
 			declaredNames,
 			dialectCapabilities:
-				options?.dialectCapabilities ?? this.dialectCapabilities,
+				dialectCapabilitiesOverride ?? this.dialectCapabilities,
+			...(dialectCapabilitiesOverride !== undefined && {
+				dialectCapabilitiesOverride,
+			}),
+			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
 			defaultPk: this.defaultPk,
 			deriveFk: this.deriveFk,
 			...(bindingNames !== undefined && { bindingNames }),
@@ -5223,8 +5257,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
 			const issued = issuedReadPlan(
 				bundle.query,
-				bindingNames,
-				deps.scope,
+				deps,
 				options?.defaultFilters,
 			);
 			const suppliedPlan =
@@ -5253,7 +5286,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 										dialectCapabilities:
 											options?.dialectCapabilities ?? this.dialectCapabilities,
 									},
-									{ classifySource },
+									{
+										classifySource,
+										...includePlanningScope(deps),
+									},
 								)));
 			const compiled = compileSelectEnvelope<T>(planReport, options, deps);
 			return compiled;
@@ -6412,12 +6448,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			const queryFromBinding = hasBindingName(bindingNames, query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
-			const issued = issuedReadPlan(
-				query,
-				bindingNames,
-				deps.scope,
-				options?.defaultFilters,
-			);
+			const issued = issuedReadPlan(query, deps, options?.defaultFilters);
 			const planReport =
 				'report' in issued
 					? issued.report
@@ -6439,7 +6470,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									dialectCapabilities:
 										options?.dialectCapabilities ?? this.dialectCapabilities,
 								},
-								{ classifySource },
+								{
+									classifySource,
+									...includePlanningScope(deps),
+								},
 							);
 			const compiled = compileSelectEnvelope(planReport, options, deps);
 			return compiled;

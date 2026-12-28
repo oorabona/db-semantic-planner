@@ -39,7 +39,10 @@ import type {
 	UnnestCteIntent,
 } from '@dbsp/types';
 import type { Node, SelectStmt } from '@pgsql/types';
-import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	type AdapterCompilerDeps,
+	includePlanningScope,
+} from './adapter-compiler-deps.js';
 import {
 	compileSelectEnvelope,
 	deduplicateRootProjection,
@@ -256,15 +259,14 @@ export function createPlanReportForQuery(
  * - The plan made when it was issued is reused only when it was planned with
  *   no query-local name and this scope has none either.
  * - Otherwise its issuer plans it here (`planIn`), with the issuer's own plan
- *   options, relation hints and default filters.
+ *   options, relation hints and default filters, and the receiving compiler's strategies.
  * - An intent with a policy and no issuer plan (a raw CTE's outer query) is
  *   planned with that policy's filters; one with no policy, with the compile
  *   options' filters.
  */
 export function issuedReadPlan(
 	query: QueryIntent,
-	bindingNames: AdapterCompilerDeps['bindingNames'],
-	scope: AdapterCompilerDeps['scope'],
+	deps: AdapterCompilerDeps,
 	fallbackFilters: CompileOptions['defaultFilters'],
 	hasRegisteredSource = false,
 ):
@@ -272,13 +274,14 @@ export function issuedReadPlan(
 	| { readonly filters: CompileOptions['defaultFilters'] } {
 	const entry = getRelationalReadPolicy(query);
 	if (entry === undefined) return { filters: fallbackFilters };
+	const { bindingNames, scope } = deps;
 	const scopeHasLocalNames =
 		hasRegisteredSource ||
 		(bindingNames?.size ?? 0) > 0 ||
 		(scope?.sources.size ?? 0) > 0;
 	const issued = scopeHasLocalNames ? undefined : getRelationalReadPlan(query);
 	const report =
-		issued ?? entry.planIn?.(sourceClassifier(bindingNames, scope));
+		issued ?? entry.planIn?.(sourceClassifier(bindingNames, scope), deps);
 	// This entry comes from a compatible builder in the shared read registry.
 	// The public direct-report entry point still checks local plan authority.
 	if (report)
@@ -298,8 +301,7 @@ export function createPlanReportForCteQuery(
 	const classifySource = sourceClassifier(deps.bindingNames, deps.scope);
 	const issued = issuedReadPlan(
 		query,
-		deps.bindingNames,
-		deps.scope,
+		deps,
 		deps.defaultFilters,
 		hasRegisteredSource,
 	);
@@ -322,7 +324,7 @@ export function createPlanReportForCteQuery(
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
 		},
-		{ classifySource },
+		{ classifySource, ...includePlanningScope(deps) },
 	);
 }
 

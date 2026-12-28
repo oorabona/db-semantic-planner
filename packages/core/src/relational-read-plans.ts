@@ -14,6 +14,8 @@ import type { Adapter } from './adapter.js';
 /** Classify the name a FROM writes in the scope a query is compiled in. */
 export type SourceClassifier = (name: string) => ResolvedRange['source'];
 
+type IncludeCompiler = Pick<Adapter, 'resolveIncludeStrategy'>;
+
 interface IssuingReadContext {
 	readonly model: ModelIR;
 	readonly schemaName: string | undefined;
@@ -35,10 +37,7 @@ export function issuingReadContext(
 	return {
 		model,
 		schemaName: schemaName ?? readAdapter?.getSchemaName?.(),
-		dbCasing:
-			readAdapter?.dialectCapabilities?.name === 'postgresql'
-				? readAdapter.dbCasing
-				: undefined,
+		dbCasing: readAdapter?.dbCasing,
 	};
 }
 
@@ -55,9 +54,12 @@ export interface RelationalReadEntry extends IssuingReadContext {
 	readonly filters: PlanOptions['defaultFilters'];
 	/**
 	 * Plan the issuer's query in a compile scope, with the issuer's own plan
-	 * options, relation hints and filters.
+	 * options, relation hints and filters, and the receiving compiler's strategies.
 	 */
-	readonly planIn?: (classifySource: SourceClassifier) => PlanReport;
+	readonly planIn?: (
+		classifySource: SourceClassifier,
+		compiler?: IncludeCompiler,
+	) => PlanReport;
 }
 
 // Retain the plan issued with each builder's policy, including opted-out leaves.
