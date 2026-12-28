@@ -5,7 +5,6 @@ import {
 	batchValues,
 	caseWhen,
 	cast,
-	coalesce,
 	col,
 	count,
 	createHookManager,
@@ -342,11 +341,12 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 					id: 'integer',
 					team: 'text',
 					units: 'integer',
+					detail: 'jsonb',
 					pay: 'decimal',
 					hired: 'date',
 					departmentId: ref('departments', { as: 'department' }),
 				},
-				departments: { id: 'integer' },
+				departments: { id: 'integer', units: 'integer' },
 			}),
 			adapter,
 		});
@@ -366,7 +366,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([caseWhen(eq('id', 0), null).as('value')]),
-				'Give at least one CASE branch a non-NULL int32 or text result.',
+				'Give at least one CASE branch a non-NULL int32, text or Boolean result.',
 			],
 			[
 				read.columns([
@@ -376,7 +376,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([op('+', param(1), param(2)).as('value')]),
-				'Use an int32 column or literal when adding or subtracting bound values.',
+				'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
 			],
 			[
 				read.where(
@@ -398,6 +398,10 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.where(fn('mod', invalidCase, 2).eq(1)),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(fn('coalesce', fn('nullif', invalidCase, 1), 0).eq(1)),
 				'Comparison or ordering of decimal column "pay"',
 			],
 			[
@@ -440,7 +444,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			[grouped.having(span.gt(2)), 'Include "units" in groupBy()'],
 			[
 				grouped.having(op('+', count(), 1).gt(2)),
-				'Use int32 operands with addition and subtraction.',
+				'Use int32 operands with addition, subtraction or multiplication.',
 			],
 			[
 				read
@@ -449,19 +453,26 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Include "units" in groupBy()',
 			],
 			[
-				read.where(
-					inSubquery(
-						'id',
-						subquery('employees').select('id').where(span.gt(2)),
-					),
-				),
-				'Use a declared-column predicate in the subquery',
+				read.columns([
+					subquery('employees').where(span.gt(2)).count().asExpr('n'),
+				]),
+				'Use a declared-column predicate here',
+			],
+			[
+				read.where(exists('department', { where: lt('units', span) })),
+				'Use a declared-column predicate here',
 			],
 			[
 				read.where(
-					existsSubquery(subquery('employees').where(lt('units', span))),
+					existsSubquery(
+						subquery('employees').where(
+							fn('lower', op('->>', exprRef('detail'), literal('label'))).eq(
+								'here',
+							),
+						),
+					),
 				),
-				'Use a declared-column predicate in the subquery',
+				'Apply any resulting filters or sorting before pagination.',
 			],
 			[read.where(span.eq('2')), 'Compare integer values with integers'],
 			[read.where(span.eq(1.5)), /signed 32-bit integer/],
@@ -505,21 +516,61 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				read.columns([cast(exprRef('hired'), 'TEXT').as('value')]),
 				'Use a separate revision for an exact temporal version.',
 			],
-			...[
-				coalesce(['team'], 'value'),
-				fn('coalesce', exprRef('team'), literal('all')).as('value'),
-				fn('nullif', exprRef('team'), literal('all')).as('value'),
-				fn('lower', exprRef('team')).as('value'),
-				fn('pg_catalog.lower', exprRef('team')).as('value'),
-				fn('upper', exprRef('team')).as('value'),
-				op('*', exprRef('units'), 2).as('value'),
-			].map(
-				(expression) =>
-					[
-						read.columns([expression]),
-						'Apply any resulting filters or sorting before pagination.',
-					] as const,
-			),
+			[
+				read.columns([fn('coalesce').as('value')]),
+				'Give coalesce() at least one argument.',
+			],
+			[
+				read.columns([
+					fn('coalesce', exprRef('units'), literal('all')).as('value'),
+				]),
+				'Use one type',
+			],
+			[
+				read.columns([fn('coalesce', param(1), param(2)).as('value')]),
+				'to type its numeric arguments.',
+			],
+			[
+				read.columns([fn('nullif', exprRef('team')).as('value')]),
+				'Give nullif() exactly two arguments.',
+			],
+			[
+				read.columns([fn('nullif', param(true), param(false)).as('value')]),
+				'to type its Boolean arguments.',
+			],
+			[
+				read.columns([fn('upper', exprRef('units')).as('value')]),
+				'Use one text argument with upper().',
+			],
+			[
+				read.columns([
+					fn('lower', exprRef('team'), literal('all')).as('value'),
+				]),
+				'Use one text argument with lower().',
+			],
+			[
+				read.columns([fn('lower', distinct('team')).as('value')]),
+				'Use lower() without aggregate or window modifiers.',
+			],
+			[
+				read.columns([fn('pg_catalog.lower', exprRef('team')).as('value')]),
+				'Computed projection in a SQLite read is not supported yet',
+			],
+			[
+				read.columns([
+					fn(
+						'lower',
+						fn('dbsp_jsonb_text', exprRef('detail'), literal('label')),
+					).as('value'),
+				]),
+				'Apply any resulting filters or sorting before pagination.',
+			],
+			[
+				read.columns([
+					caseWhen(eq('id', 0), param(true)).else(param(false)).as('value'),
+				]),
+				'Give a Boolean CASE one branch with a Boolean column or SQL literal.',
+			],
 		] as const;
 		for (const [query, message] of cases) {
 			expect(() => query.dump(), String(message)).toThrow(message);
@@ -878,7 +929,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([sum('pay').as('total')]),
-				'Use an integer column, or use MIN and MAX with a text column.',
+				'Use an integer column, or use MIN and MAX with a text or date column.',
 			],
 			...[
 				avg('pay').as('value'),
@@ -890,7 +941,7 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				(fold) =>
 					[
 						read.columns([fold]),
-						'Use an integer column, or use MIN and MAX with a text column.',
+						'Use an integer column, or use MIN and MAX with a text or date column.',
 					] as const,
 			),
 			[

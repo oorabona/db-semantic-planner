@@ -1,4 +1,4 @@
-import type { ColumnIR } from '@dbsp/types';
+import type { ColumnIR, ResolvedRange } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import { deparseQuoted } from './deparse.js';
 
@@ -17,6 +17,11 @@ export interface CompilerDialect {
 		targets: readonly Node[],
 	) => Node | undefined;
 	readonly encodeComparison?: (column: ColumnIR, value: unknown) => unknown;
+	readonly lowerPredicateBody?: (
+		range: ResolvedRange,
+		predicate: Node,
+		parameters: unknown[],
+	) => Node;
 	readonly localColumn?: (
 		source: string,
 		field: string,

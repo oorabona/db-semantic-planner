@@ -190,22 +190,43 @@ function columnType(
 }
 
 function checkTableFeatures(table: TableIR): void {
-	if (
-		table.partition ||
-		table.catalog ||
-		table.comment !== undefined ||
-		table.rlsEnabled === true ||
-		table.policies?.length ||
-		table.adopt ||
-		table.replace ||
-		table.readdress
-	) {
-		fail(
-			table.name,
-			undefined,
-			'unsupported partition, catalogue, comment, RLS or table lifecycle declaration',
+	const reject = (field: string, guidance: string) =>
+		fail(table.name, undefined, `unsupported "${field}" field. ${guidance}`);
+	if (table.partition)
+		reject('partition', 'Declare an ordinary table in the SQLite model.');
+	if (table.catalog)
+		reject('catalog', 'Generate DDL from the authored SQLite model.');
+	if (table.comment !== undefined)
+		reject(
+			'comment',
+			'Keep table comments in the application schema documentation.',
 		);
-	}
+	const rlsField =
+		table.rlsEnabled === true
+			? 'rlsEnabled'
+			: table.policies?.length
+				? 'policies'
+				: undefined;
+	if (rlsField)
+		reject(
+			rlsField,
+			'Row-level security is a PostgreSQL feature. Remove the field from the SQLite model. Use a default filter for query selection or one database file per tenant for isolation.',
+		);
+	if (table.adopt)
+		reject(
+			'adopt',
+			'Check the existing SQLite catalogue against the authored model.',
+		);
+	if (table.replace)
+		reject(
+			'replace',
+			'Describe the desired table and the data changes in an explicit SQLite migration.',
+		);
+	if (table.readdress)
+		reject(
+			'readdress',
+			'Declare the destination table and plan an explicit SQLite migration that preserves its rows.',
+		);
 }
 
 function renderColumns(

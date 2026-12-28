@@ -65,6 +65,11 @@ identify native table modes, rowid generation and conflict policies the snapshot
 observed. The comparison uses the captured data and can run after closing the
 connection.
 
+Schema generation, comparison and migration name the first unsupported table
+field. Row-level security uses PostgreSQL's `rlsEnabled` and `policies` fields.
+For SQLite, omit those fields. Use a default filter for query selection or
+one database file per tenant for isolation.
+
 A translated `now()` uses SQLite's statement clock, so two writes in one
 transaction can receive different times. Generated clock values use six
 fractional places with SQLite's millisecond precision.
@@ -415,10 +420,11 @@ outputs in `.columns(...)`. Grouping and aggregate
 `DISTINCT` accept integers, booleans, binary text and canonical fixed-scale
 decimals.
 
-`sum` and `avg` accept integer inputs. `min` and `max` accept integers or binary
-text. Counts are bigint by default. Integer averages and sums of bigint
-columns are exact decimal text. Use count or a sum over a smallint or integer
-column to order groups numerically.
+`sum` and `avg` accept integer inputs. `min` and `max` accept integers, binary
+text and SQL `date`. Date extrema decode to JavaScript `Date` using the
+runtime's local time zone. Counts are bigint by default. Integer averages and
+sums of bigint columns are exact decimal text. Use count or a sum over a
+smallint or integer column to order groups numerically.
 
 Use `having()` with a typed aggregate alias or a direct aggregate expression.
 Use safe JavaScript integers as numeric literals. Bind a bigint or integer
@@ -453,29 +459,39 @@ try {
 
 ## Compute labels and integer values
 
-Use `caseWhen()` in a projection, filter or sort. Its results can be int32
-or text, with NULL allowed in either family. CASE uses the first matching
-WHEN. For a DISTINCT read with a computed sort, sort the selected rows in your
-application before applying pagination. For DISTINCT ON, sort the candidate
-rows first, keep the first row in each group, then paginate.
-Give a numeric CASE at least one branch with a typed int32 result, such as
-an int32 column or literal, to establish its result type on both databases.
+Use `caseWhen()` in a projection, filter or sort. Its results can be int32,
+text or Boolean, with NULL allowed in each family. CASE uses the first
+matching WHEN. For a DISTINCT read with a computed sort, sort the selected
+rows in your application before applying pagination. For DISTINCT ON, sort
+the candidate rows first, keep the first row in each group, then paginate.
+Give an int32 or Boolean CASE at least one typed branch, such as a column
+or SQL literal, to establish its result type on both databases.
 
-Use `op('+', ...)` and `op('-', ...)` with int32 operands, and
+Use `coalesce()` or `fn('coalesce', …)` for the first non-NULL input, and
+`fn('nullif', a, b)` for NULL when two inputs compare equal. Use text,
+int32 or Boolean inputs of one family. A single COALESCE input returns
+that value. Numeric and Boolean bound arguments need a column or literal
+of their type. A supported root JSONB `->>` extraction can supply a text input.
+`fn('lower', text)` and `fn('upper', text)` fold ASCII letters on SQLite.
+PostgreSQL's `C` collation gives the same folding, and other collations may differ.
+
+Use `op('+', ...)`, `op('-', ...)` and `op('*', ...)` with int32 operands, and
 `fn('mod', value, divisor)` with a nonzero int32 literal divisor.
-Use an int32 column or literal when adding or subtracting bound values.
+Use an int32 column or literal when adding, subtracting or multiplying bound values.
 Each integer comparison needs at least one typed operand. A numeric parameter
 takes the width of the integer operand it is compared with, including an
 integer aggregate in `HAVING`. An integer literal keeps its own width.
-Use computed predicates in the outer query.
-Use an ordinary column predicate in a membership or presence subquery.
+Use computed predicates in the outer query or in a membership or presence
+subquery over a declared table. Compute from columns of the inner table
+and use ordinary column comparisons to correlate with the outer query.
 `cast(count(), 'int')` returns a JavaScript number for each explicit or
 implicit group. SQLite can carry an arithmetic intermediate past the point
-where PostgreSQL raises an int32 overflow error, and the adapter checks
-declared int32 outputs when decoding.
+where PostgreSQL raises an int32 overflow error. An intermediate beyond
+SQLite's integer range can become a rounded REAL, which a predicate can
+observe. The adapter requires an integer in range for a projected int32.
 
 ```js
-import { caseWhen, createOrm, eq, exprRef, literal, op, schema } from '@dbsp/core';
+import { caseWhen, createOrm, eq, exprRef, fn, literal, op, schema } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const database = openSqliteDatabase();
@@ -485,14 +501,14 @@ try {
     employees: { id: 'integer', team: 'text', starting: 'integer', ending: 'integer' },
   });
   const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
-  const span = op('+', op('-', exprRef('ending'), exprRef('starting')), 1);
-  const label = caseWhen(eq('team', 'sales'), literal('client')).else(literal('internal'));
+  const span = op('*', op('-', exprRef('ending'), exprRef('starting')), 2);
+  const label = caseWhen(eq('team', 'sales'), fn('lower', literal('CLIENT'))).else(literal('internal'));
   const rows = await orm.select('employees')
     .columns(['id', label.as('label'), span.as('span')])
     .where(span.gt(1))
     .orderBy('span', 'desc')
     .all();
-  console.log(JSON.stringify(rows)); // [{"id":1,"label":"client","span":4}]
+  console.log(JSON.stringify(rows)); // [{"id":1,"label":"client","span":6}]
 } finally {
   database.close();
 }
@@ -615,25 +631,25 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.distinct()` | `SELECT DISTINCT employees."departmentId"` | `SELECT DISTINCT "employees"."departmentId"` for comparable declared outputs | Available by type |
 | `.distinctOn()` | `DISTINCT ON (team)` with order selecting the representative | `row_number() OVER (PARTITION BY … ORDER BY …)` followed by a filter on the private rank | Available for one root and admitted grouping/sort columns |
 | Joined, grouped or computed `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the resolved source before reducing. Today, sort candidate rows and select the first per key in the application | Refused |
-| `caseWhen()` text and int32 | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available |
-| Boolean and wider CASE families | CASE with PostgreSQL common-type resolution | Require matching SQLite storage and decoding and a compatible common SQL type | Refused |
-| `op('+')`, `op('-')`, `fn('mod')`, `cast(count(), 'int')` | Integer operators, `mod(units, 2)`, `CAST(count(*) AS int)` | INTEGER operations, `%`, `CAST("count"(*) AS int)`. Int32 projected bounds are checked. Intermediate overflow can differ | Available for int32 |
-| `op('*')` and further arithmetic | Native arithmetic, including width and integer division behavior | INTEGER multiplication with the same int32 admission. Division requires its own zero and overflow rules | Refused |
-| `coalesce()`, `nullif()`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | Native forms after checking common codec, SQL NULL behavior and short-circuit evaluation | Refused |
-| `lower()`, `upper()` | `lower(text)`, `upper(text)` under selected collation | Use the Unicode adapter path or a declared comparable collation. SQLite's built-ins alone have a narrower case mapping | Refused |
+| `caseWhen()` text, int32 and Boolean | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available by type |
+| Wider CASE families | CASE with PostgreSQL common-type resolution | Require matching SQLite storage and decoding and a compatible common SQL type | Refused |
+| `op('+')`, `op('-')`, `op('*')`, `fn('mod')`, `cast(count(), 'int')` | Integer operators, `mod(units, 2)`, `CAST(count(*) AS int)` | INTEGER operations, `%`, `CAST("count"(*) AS int)`. Int32 projected bounds are checked. Intermediate overflow can differ | Available for int32 |
+| Division and further arithmetic | Native arithmetic, including width and integer division behavior | Division requires its own zero and overflow rules | Refused |
+| `coalesce()`, `fn('coalesce', …)`, `fn('nullif', …)` | `COALESCE`, `NULLIF` | Native forms with a common text, int32 or Boolean result type. A single COALESCE argument is its value | Available by type |
+| `fn('lower', …)`, `fn('upper', …)` | `lower(text)`, `upper(text)` under selected collation | Native ASCII case folding, with the same folding as PostgreSQL under the `C` collation | Available for text |
 | Arbitrary `fn`, `op`, `unary`, `namedArg` | PostgreSQL built-ins, registered calls and named arguments | Admitted scalar subset. Additional SQLite calls need a known signature and value contract; PostgreSQL-only names have no automatic equivalent | Partial |
 | `.selectExpression()` | FROM-less `SELECT expression` | FROM-less named projection using the existing adapter decoder | Refused |
 | `fn('generate_series', …)` / series source | `generate_series` set-returning function | Integer recursive CTE with bounded exhaustion and verified step, or a separately admitted extension | Refused |
 | Builder `.count()`, `count`, filtered count, `count(distinct(...))` | `count(*) FILTER (WHERE …)`, `count(DISTINCT …)` | Native COUNT variants with exact bigint decoding | Available by predicate and input |
 | `sum`, `avg` on integers | SUM and AVG with PostgreSQL numeric widths and rounding | Native safe cases and exact adapter callbacks `dbsp_integer_sum` / `dbsp_integer_avg` for wider results | Available by input |
-| `min`, `max` | Native extrema, using type and collation | Native integer and binary text extrema. Comparable temporal extrema need a typed ordered representation | Partial |
+| `min`, `max` | Native extrema, using type and collation | Native integer, binary text and SQL date extrema with typed decoding | Available by input |
 | `.groupBy()`, `.having()`, aggregate read options | `GROUP BY`, `HAVING`, aggregate output projection | Same clauses with typed restrictions, including computed integer predicates and width-aware parameter admission | Available by type |
 | Exact decimal comparison, sorting and index keys | `numeric` comparisons and ordering | Decimal text storage. An exact comparator with a sortable representation or collation for indexed operations | Read comparison/sort refused |
 | Exact decimal SUM/AVG and arithmetic | `sum(numeric)`, `avg(numeric)`, numeric operators | Native SQLite SUM coerces text and loses digits in the probe. Arbitrary-precision arithmetic with specified precision and rounding | Refused |
 | `.join()`, relation-column references, self-join aliases | `LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id` | Corresponding `LEFT JOIN "main"."departments" AS "department" ON …` using declared origins | INNER/LEFT portable shapes available |
 | Relations `exists`, `some`, `none`, `every` | Correlated `EXISTS` / `NOT EXISTS` | Same witness and SQL NULL rules for the admitted direct relations | Direct forms available |
 | `existsSubquery`, `inSubquery`, `outerRef` | `EXISTS (SELECT …)` / `IN (SELECT …)` | Same forms over declared ranges with scope and typed parameter checks | Available by body |
-| Computed filters inside membership/presence queries | Computed predicates in correlated or detached subqueries | Use typed lowering with the body's own ranges and parameters | Refused |
+| Computed filters inside membership/presence queries | Computed predicates in correlated or detached subqueries | Typed scalar predicates on the body's own declared table, with ordinary column correlations | Available by body |
 | Scalar subqueries | Scalar aggregate or named `SELECT`. Multi-row scalar input can raise | Scoped aggregate reads. SQLite takes the first row of a general scalar query, so admitting one requires a cardinality proof or explicit enforcement | Aggregate scalar subset available |
 | `withCte()` and derived joins | `WITH name AS (SELECT …)` with CTE output names | One ordinary named SELECT and a receiver with named outputs. Joins may read named outputs in admitted positions | Single binding available |
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite supports hints, whose forcing/evaluation semantics require a separate check | Refused |

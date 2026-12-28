@@ -112,18 +112,23 @@ export function sqliteAggregate(
 	let sqlName: string = name;
 	if (name !== 'count') {
 		const type = column && classifySqliteColumn(column);
+		const extrema = name === 'min' || name === 'max';
 		if (
 			!type ||
 			(type.kind !== 'integer' &&
-				!(type.kind === 'text' && (name === 'min' || name === 'max')))
+				!(extrema && (type.kind === 'text' || type.kind === 'date')))
 		)
 			throw new InvalidOperationError(
 				'SQLite aggregate',
-				'Use an integer column, or use MIN and MAX with a text column.',
+				'Use an integer column, or use MIN and MAX with a text or date column.',
 			);
-		if (name === 'min' || name === 'max') {
+		if (extrema) {
 			resultType =
-				type.kind === 'text' ? 'text' : type.bits === 64 ? 'bigint' : 'integer';
+				type.kind === 'integer'
+					? type.bits === 64
+						? 'bigint'
+						: 'integer'
+					: type.kind;
 			if (type.kind === 'integer' && type.bits === 16)
 				originalDbType = 'smallint';
 		} else if (

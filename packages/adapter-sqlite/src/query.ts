@@ -51,6 +51,7 @@ import {
 } from './aggregate-read.js';
 import {
 	hasResolvedComputedValue,
+	isComputedReadFunction,
 	isComputedReadIntent,
 	isInt32CountCast,
 	sqliteComputedRead,
@@ -152,13 +153,6 @@ function computedPredicateValue(
 	});
 }
 
-function refuseComputedSubquery(): never {
-	return deferredRead(
-		'Computed predicate in a subquery body',
-		'Use a declared-column predicate in the subquery, or compute the predicate in a separate read.',
-	);
-}
-
 function checkComparison(
 	column: ColumnIR,
 	ordered: boolean,
@@ -237,7 +231,21 @@ type SubqueryScope = {
 	readonly model: ModelIR;
 	readonly depth: number;
 	readonly scalar: boolean;
+	readonly computedRange?: ResolvedRange;
+	readonly recordComputedRange?: (range: ResolvedRange) => void;
 };
+
+function admitComputedFilter(
+	allowComputed: boolean,
+	scope?: SubqueryScope,
+): void {
+	if (!allowComputed)
+		deferredRead(
+			'Computed predicate in this filter',
+			'Use a declared-column predicate here, or compute the predicate in a separate read.',
+		);
+	if (scope?.computedRange) scope.recordComputedRange?.(scope.computedRange);
+}
 
 function refuseScalarSubquery(
 	kind:
@@ -309,12 +317,21 @@ function checkPredicateSubquery(
 	const inner = new Map(ranges);
 	addQualifier(inner, body.range);
 	const nested = {
-		model: scope.model,
+		...scope,
 		depth: scope.depth + 1,
 		scalar: scope.scalar && body.use === 'exists',
+		computedRange: body.range,
 	};
 	if (body.where)
-		checkCondition(body.where, resolveColumn, inner, rootId, true, nested);
+		checkCondition(
+			body.where,
+			resolveColumn,
+			inner,
+			rootId,
+			true,
+			nested,
+			true,
+		);
 	if (body.defaultFilter)
 		checkCondition(
 			body.defaultFilter,
@@ -323,6 +340,7 @@ function checkPredicateSubquery(
 			rootId,
 			true,
 			nested,
+			true,
 		);
 }
 
@@ -468,9 +486,8 @@ function checkCondition(
 			const computed =
 				computedPredicateValue(expression, resolveColumn) ||
 				computedPredicateValue(comparison?.right, resolveColumn);
-			if (computed && subqueries && subqueries.depth > 0)
-				refuseComputedSubquery();
-			if (allowComputed && computed) {
+			if (computed) {
+				admitComputedFilter(allowComputed, subqueries);
 				if (
 					comparison
 						? ![
@@ -581,9 +598,8 @@ function checkCondition(
 			const { right } = condition;
 			const computed =
 				!condition.jsonPath && computedPredicateValue(right, resolveColumn);
-			if (computed && subqueries && subqueries.depth > 0)
-				refuseComputedSubquery();
-			if (allowComputed && computed) {
+			if (computed) {
+				admitComputedFilter(allowComputed, subqueries);
 				if (
 					!['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'isDistinctFrom'].includes(
 						condition.operator,
@@ -694,6 +710,7 @@ function checkCondition(
 							...subqueries,
 							depth: subqueries.depth + 1,
 							scalar: false,
+							computedRange: hop.to,
 						}
 					: undefined;
 			if (hop.defaultFilter)
@@ -704,6 +721,7 @@ function checkCondition(
 					rootId,
 					false,
 					nested,
+					nested !== undefined,
 				);
 			if (condition.predicate)
 				checkCondition(
@@ -713,6 +731,7 @@ function checkCondition(
 					rootId,
 					false,
 					nested,
+					nested !== undefined,
 				);
 			return;
 		}
@@ -763,7 +782,10 @@ function checkComputedWhen(
 	} else if (expression?.kind === 'operator') {
 		for (const operand of expression.operands)
 			checkComputedWhen(operand, check);
-	} else if (expression?.kind === 'call' && expression.name === 'mod') {
+	} else if (
+		expression?.kind === 'call' &&
+		isComputedReadFunction(expression.name)
+	) {
 		for (const argument of expression.args) checkComputedWhen(argument, check);
 	}
 }
@@ -772,6 +794,7 @@ function checkReadConditions(
 	execution: SelectExecution | undefined,
 	resolveColumn: ResolveColumn,
 	model: ModelIR,
+	recordComputedRange: (range: ResolvedRange) => void,
 ): ReadonlyMap<string, ResolvedRange> {
 	const ranges = new Map<string, ResolvedRange>();
 	if (!execution) return ranges;
@@ -804,6 +827,7 @@ function checkReadConditions(
 				model,
 				depth: 0,
 				scalar: true,
+				recordComputedRange,
 			},
 			true,
 		);
@@ -1150,7 +1174,22 @@ function lowerReadOrdering(
 					'Computed ordering with DISTINCT',
 					'Sort the output rows in your application before applying pagination.',
 				);
-			return { SortBy: { ...sort, node: scalar.node } };
+			const value = scalar.node;
+			// SQLite renders Boolean literals as 0 or 1. In ORDER BY, a bare
+			// integer means an output position even when it came from an expression.
+			const ordinal =
+				'Integer' in value ||
+				('A_Const' in value &&
+					(value.A_Const.ival !== undefined ||
+						value.A_Const.boolval !== undefined));
+			return {
+				SortBy: {
+					...sort,
+					node: ordinal
+						? funcCall('coalesce', [value, { A_Const: { isnull: true } }])
+						: value,
+				},
+			};
 		}
 		if (output?.kind === 'value' && output.computed === 'scalar') {
 			checkComparison(output.column, true);
@@ -1350,7 +1389,13 @@ function prepareSqliteRead(
 		if (!source) return deferredRead('Reference to a query-local range');
 		return columnFromTable(name, source);
 	};
-	const ranges = checkReadConditions(execution, resolveColumn, deps.model);
+	const computedRanges = new Set<ResolvedRange['id']>();
+	const ranges = checkReadConditions(
+		execution,
+		resolveColumn,
+		deps.model,
+		(range) => computedRanges.add(range.id),
+	);
 	const scalars = new Map<string, ColumnIR>();
 	const selected = (plan.executableIntent ?? intent).select;
 	for (const { intentPath, select } of execution?.expressionSubqueries ?? []) {
@@ -1433,10 +1478,34 @@ function prepareSqliteRead(
 	}
 	let projection: SqliteReadProjection | undefined;
 	let lowered: SqlNode | undefined;
+	const jsonText = new WeakSet<SqlNode>();
+	const jsonTextOperand = { isJsonText: (node: SqlNode) => jsonText.has(node) };
 	return {
 		dialect: {
 			...sqliteCompilerDialect,
 			localColumn: (source, field) => bindingOutput(source, field)?.column,
+			lowerPredicateBody(range, predicate, parameters) {
+				if (!computedRanges.has(range.id)) return predicate;
+				const computed = sqliteComputedRead(
+					(field, qualifier) => {
+						if (qualifier !== undefined && qualifier !== range.alias)
+							deferredRead(
+								'Computed operand from an enclosing read',
+								'Use a column of the inner table in the computed expression and correlate using an ordinary column comparison.',
+							);
+						return {
+							column: resolveColumn({ kind: 'column', range, column: field }),
+						};
+					},
+					range.alias,
+					parameters,
+					undefined,
+					{ localPredicate: true },
+				);
+				const lowered = computed.predicate(predicate);
+				computed.bind();
+				return lowered;
+			},
 			encodeAggregateComparison(call, value, { literal, operator }) {
 				const aggregate = sqliteAggregate(call, outputColumn);
 				if (!aggregate) return;
@@ -1464,12 +1533,14 @@ function prepareSqliteRead(
 						name === undefined ? undefined : columnFromTable(name, table),
 					);
 				}
-				return sqliteCompilerDialect.compileJsonOperator?.(
+				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
 					operator,
 					left,
 					right,
 					parameters,
 				);
+				if (compiled && operator === '->>') jsonText.add(compiled);
+				return compiled;
 			},
 			render(node, parameters = []) {
 				if (!('SelectStmt' in node)) return deferredRead('Derived read');
@@ -1519,12 +1590,19 @@ function prepareSqliteRead(
 					rootQualifier,
 					parameters,
 					checkGrouped,
+					aggregateRead ? undefined : jsonTextOperand,
 				);
 				// A scalar body was checked with its enclosing ranges. Its WHERE
 				// uses ordinary predicates, whose compiled references are already scoped.
 				const whereComputed = statementRead
 					? checkGrouped
-						? sqliteComputedRead(outputColumn, rootQualifier, parameters)
+						? sqliteComputedRead(
+								outputColumn,
+								rootQualifier,
+								parameters,
+								undefined,
+								jsonTextOperand,
+							)
 						: computed
 					: undefined;
 				const havingComputed =
@@ -1534,7 +1612,7 @@ function prepareSqliteRead(
 								rootQualifier,
 								parameters,
 								checkGrouped,
-								true,
+								{ allowAggregateOperands: true },
 							)
 						: undefined;
 				const { outputs, targetList } = prepareReadTargets(

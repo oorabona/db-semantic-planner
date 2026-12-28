@@ -9,6 +9,7 @@ import {
 	avg,
 	caseWhen,
 	cast,
+	coalesce,
 	count,
 	createHookManager,
 	createOrm,
@@ -50,6 +51,485 @@ import {
 import { closeTestDb, getTestPool } from './testkit/index.js';
 
 afterAll(closeTestDb);
+
+it('matches typed scalar functions, date extrema, and computed predicate subqueries', async () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const greaterThan = (addend: number, threshold: number) =>
+		op(
+			'>',
+			op('+', fn('coalesce', exprRef('units')), param(addend)),
+			threshold,
+		);
+	const definition = schema(
+		{
+			departments: { id },
+			employees: {
+				id,
+				departmentId: ref('departments', {
+					as: 'department',
+					inverse: 'employees',
+				}),
+				units: 'integer',
+				enabled: { type: 'boolean', nullable: true },
+				title: { type: 'text', nullable: true },
+				fallback: 'text',
+				hired: { type: 'date', nullable: true },
+				detail: 'jsonb',
+			},
+		},
+		undefined,
+		{ defaultFilters: { employees: greaterThan(4, 4).eq(true) } },
+	);
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `
+		CREATE TEMP TABLE departments(id INTEGER PRIMARY KEY);
+		CREATE TEMP TABLE employees(id INTEGER PRIMARY KEY, "departmentId" INTEGER, units INTEGER,
+			enabled BOOLEAN, title TEXT COLLATE "C", fallback TEXT COLLATE "C", hired DATE, detail JSONB);
+		INSERT INTO departments VALUES (1), (2), (3);
+		INSERT INTO employees VALUES (1,1,1,TRUE,NULL,'ops','1960-06-07','{"short":""}'),
+			(2,1,3,FALSE,'ÉİStraße','sales','2024-02-29','{"short":"known"}'),
+			(3,2,2,NULL,'Ada','finance',NULL,'{}'), (4,3,-3,NULL,NULL,'support',NULL,'{}');`;
+	await client.query(setup);
+	database.exec(
+		setup
+			.replaceAll('TEMP ', '')
+			.replaceAll('COLLATE "C"', 'COLLATE BINARY')
+			.replace('hired DATE', 'hired TEXT')
+			.replace('detail JSONB', 'detail jsonb_text'),
+	);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const employees = (orm: typeof sqlite) =>
+		orm.withoutDefaultFilters().select('employees');
+	const compare = async (
+		build: (orm: typeof sqlite) => {
+			dump(): { sql: string; params: readonly unknown[] };
+			all(): Promise<readonly unknown[]>;
+		},
+		pgExpected: [string, readonly unknown[]],
+		liteExpected: [string, readonly unknown[]],
+		rows: readonly unknown[],
+		unordered = false,
+	) => {
+		for (const [orm, expected] of [
+			[postgres, pgExpected],
+			[sqlite, liteExpected],
+		] as const) {
+			const query = build(orm);
+			const { sql, params } = query.dump();
+			expect([sql, params]).toStrictEqual(expected);
+			const actual = await query.all();
+			if (unordered) {
+				expect(actual).toHaveLength(rows.length);
+				expect(actual).toEqual(expect.arrayContaining([...rows]));
+			} else expect(actual).toStrictEqual(rows);
+		}
+	};
+	const lower = fn('lower', exprRef('title'));
+	await compare(
+		(orm) =>
+			employees(orm)
+				.columns([
+					'id',
+					coalesce(['title'], 'one'),
+					fn('coalesce', lower, literal('fallback')).as('label'),
+					fn('upper', exprRef('title')).as('raised'),
+					fn(
+						'nullif',
+						op('->>', exprRef('detail'), literal('short')),
+						literal(''),
+					).as('detailText'),
+					caseWhen(eq('id', 2), param(true))
+						.else(exprRef('enabled'))
+						.as('visible'),
+					op('*', op('+', exprRef('units'), param(1)), -2).as('product'),
+				])
+				.orderBy('id'),
+		[
+			`SELECT employees.id, COALESCE(employees.title) AS one, COALESCE(lower(title), 'fallback') AS label, upper(title) AS raised, nullif(detail ->> 'short', '') AS "detailText", CASE WHEN employees.id = $1 THEN $2 ELSE enabled END AS visible, (units + $3) * -2 AS product FROM pg_temp.employees ORDER BY employees.id ASC`,
+			[2, true, 1],
+		],
+		[
+			`SELECT "employees"."id", "employees"."title" AS "one", COALESCE("lower"("employees"."title"), 'fallback') AS "label", "upper"("employees"."title") AS "raised", "nullif"("dbsp_jsonb_text"("detail", 'short'), '') AS "detailText", CASE WHEN "employees"."id" = $1 THEN $2 ELSE "employees"."enabled" END AS "visible", ("employees"."units" + $3) * -2 AS "product" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`,
+			[2n, 1n, 1n],
+		],
+		[
+			{
+				id: 1,
+				one: null,
+				label: 'fallback',
+				raised: null,
+				detailText: null,
+				visible: true,
+				product: -4,
+			},
+			{
+				id: 2,
+				one: 'ÉİStraße',
+				label: 'Éİstraße',
+				raised: 'ÉİSTRAßE',
+				detailText: 'known',
+				visible: true,
+				product: -8,
+			},
+			{
+				id: 3,
+				one: 'Ada',
+				label: 'ada',
+				raised: 'ADA',
+				detailText: null,
+				visible: null,
+				product: -6,
+			},
+			{
+				id: 4,
+				one: null,
+				label: 'fallback',
+				raised: null,
+				detailText: null,
+				visible: null,
+				product: 4,
+			},
+		],
+	);
+	for (const build of [
+		(orm: typeof sqlite) =>
+			employees(orm)
+				.columns(['id'])
+				.coalesce(['title', 'fallback'], 'label')
+				.orderBy('id'),
+		(orm: typeof sqlite) =>
+			employees(orm)
+				.columns(['id', coalesce(['title', 'fallback'], 'label')])
+				.orderBy('id'),
+	]) {
+		await compare(
+			build,
+			[
+				'SELECT employees.id, COALESCE(employees.title, employees.fallback) AS label FROM pg_temp.employees ORDER BY employees.id ASC',
+				[],
+			],
+			[
+				'SELECT "employees"."id", COALESCE("employees"."title", "employees"."fallback") AS "label" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+				[],
+			],
+			[
+				{ id: 1, label: 'ops' },
+				{ id: 2, label: 'ÉİStraße' },
+				{ id: 3, label: 'Ada' },
+				{ id: 4, label: 'support' },
+			],
+		);
+	}
+	await compare(
+		(orm) =>
+			employees(orm)
+				.columns([
+					'id',
+					fn('coalesce', exprRef('enabled'), param(true)).as('enabled'),
+					fn('coalesce', exprRef('units'), param(3)).as('effective'),
+					fn('nullif', exprRef('enabled'), param(true)).as('exceptTrue'),
+					fn('nullif', exprRef('units'), param(2)).as('exceptTwo'),
+				])
+				.orderBy('id'),
+		[
+			'SELECT employees.id, COALESCE(enabled, $1) AS enabled, COALESCE(units, $2) AS effective, nullif(enabled, $3) AS "exceptTrue", nullif(units, $4) AS "exceptTwo" FROM pg_temp.employees ORDER BY employees.id ASC',
+			[true, 3, true, 2],
+		],
+		[
+			'SELECT "employees"."id", COALESCE("employees"."enabled", $1) AS "enabled", COALESCE("employees"."units", $2) AS "effective", "nullif"("employees"."enabled", $3) AS "exceptTrue", "nullif"("employees"."units", $4) AS "exceptTwo" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+			[1n, 3n, 1n, 2n],
+		],
+		[
+			{ id: 1, enabled: true, effective: 1, exceptTrue: null, exceptTwo: 1 },
+			{ id: 2, enabled: false, effective: 3, exceptTrue: false, exceptTwo: 3 },
+			{ id: 3, enabled: true, effective: 2, exceptTrue: null, exceptTwo: null },
+			{ id: 4, enabled: true, effective: -3, exceptTrue: null, exceptTwo: -3 },
+		],
+	);
+	await compare(
+		(orm) =>
+			employees(orm)
+				.columns([
+					fn('coalesce', literal(null), literal(null)).as('first'),
+					fn('nullif', literal(null), literal(null)).as('second'),
+				])
+				.where(eq('id', 1)),
+		[
+			'SELECT COALESCE(NULL, NULL) AS first, nullif(NULL, NULL) AS second FROM pg_temp.employees WHERE employees.id = $1',
+			[1],
+		],
+		[
+			'SELECT COALESCE(NULL, NULL) AS "first", "nullif"(NULL, NULL) AS "second" FROM "main"."employees" WHERE "employees"."id" = $1',
+			[1n],
+		],
+		[{ first: null, second: null }],
+	);
+	await compare(
+		(orm) =>
+			employees(orm)
+				.columns(['id'])
+				.where(
+					or(
+						lower.eq('Éİstraße'),
+						eq('fallback', fn('lower', literal('FINANCE'))),
+					),
+				)
+				.orderBy('id'),
+		[
+			"SELECT employees.id FROM pg_temp.employees WHERE lower(employees.title) = $1 OR employees.fallback = lower('FINANCE') ORDER BY employees.id ASC",
+			['Éİstraße'],
+		],
+		[
+			`SELECT "employees"."id" FROM "main"."employees" WHERE "lower"("employees"."title") = $1 OR "employees"."fallback" = "lower"('FINANCE') ORDER BY "employees"."id" ASC NULLS LAST`,
+			['Éİstraße'],
+		],
+		[{ id: 2 }, { id: 3 }],
+	);
+	await compare(
+		(orm) =>
+			employees(orm)
+				.columns(['id', fn('coalesce', literal(1)).as('fixed')])
+				.orderBy('fixed')
+				.orderBy('id', 'desc'),
+		[
+			'SELECT employees.id, COALESCE(1) AS fixed FROM pg_temp.employees ORDER BY fixed ASC, employees.id DESC',
+			[],
+		],
+		[
+			'SELECT "employees"."id", 1 AS "fixed" FROM "main"."employees" ORDER BY COALESCE(1, NULL) ASC NULLS LAST, "employees"."id" DESC NULLS FIRST',
+			[],
+		],
+		[
+			{ id: 4, fixed: 1 },
+			{ id: 3, fixed: 1 },
+			{ id: 2, fixed: 1 },
+			{ id: 1, fixed: 1 },
+		],
+	);
+	await compare(
+		(orm) =>
+			employees(orm)
+				.columns(['id'])
+				.orderBy(fn('coalesce', literal(false)))
+				.orderBy('id', 'desc'),
+		[
+			'SELECT employees.id FROM pg_temp.employees ORDER BY COALESCE(false) ASC, employees.id DESC',
+			[],
+		],
+		[
+			'SELECT "employees"."id" FROM "main"."employees" ORDER BY COALESCE(0, NULL) ASC NULLS LAST, "employees"."id" DESC NULLS FIRST',
+			[],
+		],
+		[{ id: 4 }, { id: 3 }, { id: 2 }, { id: 1 }],
+	);
+	const firstHire = new Date(1960, 5, 7);
+	const lastHire = new Date(2024, 1, 29);
+	const threshold = new Date(1950, 0, 1);
+	await compare(
+		(orm) =>
+			employees(orm)
+				.columns([
+					'departmentId',
+					min('hired').as('earliest'),
+					max('hired').as('latest'),
+				])
+				.groupBy(['departmentId'])
+				.orderBy('departmentId'),
+		[
+			'SELECT employees."departmentId", min(employees.hired) AS earliest, max(employees.hired) AS latest FROM pg_temp.employees GROUP BY employees."departmentId" ORDER BY employees."departmentId" ASC',
+			[],
+		],
+		[
+			'SELECT "employees"."departmentId", "min"("employees"."hired") AS "earliest", "max"("employees"."hired") AS "latest" FROM "main"."employees" GROUP BY "employees"."departmentId" ORDER BY "employees"."departmentId" ASC NULLS LAST',
+			[],
+		],
+		[
+			{ departmentId: 1, earliest: firstHire, latest: lastHire },
+			{ departmentId: 2, earliest: null, latest: null },
+			{ departmentId: 3, earliest: null, latest: null },
+		],
+	);
+	await compare(
+		(orm) =>
+			employees(orm)
+				.columns([
+					'departmentId',
+					min('hired').filter(gt('id', 1)).as('earliest'),
+					max('hired').as('latest'),
+				])
+				.groupBy(['departmentId'])
+				.having(gt('earliest', threshold))
+				.orderBy('latest', 'desc'),
+		[
+			'SELECT employees."departmentId", min(employees.hired) FILTER (WHERE employees.id > $1) AS earliest, max(employees.hired) AS latest FROM pg_temp.employees GROUP BY employees."departmentId" HAVING min(employees.hired) FILTER (WHERE employees.id > $2) > $3 ORDER BY latest DESC',
+			[1, 1, threshold],
+		],
+		[
+			'SELECT "employees"."departmentId", "min"("employees"."hired") FILTER (WHERE "employees"."id" > $1) AS "earliest", "max"("employees"."hired") AS "latest" FROM "main"."employees" GROUP BY "employees"."departmentId" HAVING "min"("employees"."hired") FILTER (WHERE "employees"."id" > $2) > $3 ORDER BY "max"("employees"."hired") DESC NULLS FIRST',
+			[1n, 1n, '1950-01-01'],
+		],
+		[{ departmentId: 1, earliest: lastHire, latest: lastHire }],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.select('departments')
+				.columns([
+					'id',
+					employees(orm)
+						.where(eq('departmentId', outerRef('id')))
+						.min('hired')
+						.asExpr('earliest'),
+				])
+				.orderBy('id'),
+		[
+			'SELECT departments.id, (SELECT min(employees.hired) FROM pg_temp.employees WHERE employees."departmentId" = departments.id) AS earliest FROM pg_temp.departments ORDER BY departments.id ASC',
+			[],
+		],
+		[
+			'SELECT "departments"."id", (SELECT "min"("employees"."hired") FROM "main"."employees" WHERE "employees"."departmentId" = "departments"."id") AS "earliest" FROM "main"."departments" ORDER BY "departments"."id" ASC NULLS LAST',
+			[],
+		],
+		[
+			{ id: 1, earliest: firstHire },
+			{ id: 2, earliest: null },
+			{ id: 3, earliest: null },
+		],
+	);
+	await compare(
+		(orm) =>
+			employees(orm)
+				.where(eq('departmentId', 1))
+				.columns([min('hired').as('extremum')])
+				.unionAll(
+					employees(orm)
+						.where(eq('departmentId', 2))
+						.columns([max('hired').as('latest')]),
+				),
+		[
+			'SELECT min(employees.hired) AS extremum FROM pg_temp.employees WHERE employees."departmentId" = $1 UNION ALL SELECT max(employees.hired) AS latest FROM pg_temp.employees WHERE employees."departmentId" = $2',
+			[1, 2],
+		],
+		[
+			'SELECT "min"("employees"."hired") AS "extremum" FROM "main"."employees" WHERE "employees"."departmentId" = $1 UNION ALL SELECT "max"("employees"."hired") AS "latest" FROM "main"."employees" WHERE "employees"."departmentId" = $2',
+			[1n, 2n],
+		],
+		[{ extremum: firstHire }, { extremum: null }],
+		true,
+	);
+	await compare(
+		(orm) =>
+			employees(orm)
+				.columns(['id'])
+				.where(gt('id', 1))
+				.where(
+					existsSubquery(
+						subquery('employees')
+							.where(eq('departmentId', outerRef('departmentId')))
+							.where(greaterThan(8, 8).eq(true)),
+					),
+				)
+				.orderBy('id'),
+		[
+			'SELECT employees.id FROM pg_temp.employees WHERE employees.id > $1 AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = employees."departmentId" AND ((COALESCE(employees_sq.units) + $2) > 8) = $3) ORDER BY employees.id ASC',
+			[1, 8, true],
+		],
+		[
+			'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "employees"."departmentId" AND (("employees_sq"."units" + $2) > 8) = $3) ORDER BY "employees"."id" ASC NULLS LAST',
+			[1n, 8n, 1n],
+		],
+		[{ id: 2 }, { id: 3 }],
+	);
+	const body = greaterThan(8, 0);
+	const departments = (orm: typeof sqlite) =>
+		orm.select('departments').columns(['id']).where(gt('id', 0));
+	await compare(
+		(orm) =>
+			departments(orm)
+				.where(
+					inSubquery(
+						'id',
+						subquery('employees').select('departmentId').where(body.eq(true)),
+					),
+				)
+				.orderBy('id'),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id > $1 AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_exists_0 WHERE departments.id = employees_exists_0."departmentId" AND ((COALESCE(employees_exists_0.units) + $4) > 4) = $5 AND ((COALESCE(employees_exists_0.units) + $2) > 0) = $3) ORDER BY departments.id ASC',
+			[0, 8, true, 4, true],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_exists_0" WHERE "departments"."id" = "employees_exists_0"."departmentId" AND (("employees_exists_0"."units" + $4) > 4) = $5 AND (("employees_exists_0"."units" + $2) > 0) = $3) ORDER BY "departments"."id" ASC NULLS LAST',
+			[0n, 8n, 1n, 4n, 1n],
+		],
+		[{ id: 1 }, { id: 2 }],
+	);
+	await compare(
+		(orm) =>
+			departments(orm)
+				.where(
+					inSubquery(
+						'id',
+						orm.select('employees').columns(['departmentId']).where(body),
+					),
+				)
+				.orderBy('id'),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id > $1 AND departments.id = ANY (SELECT employees_subq_0."departmentId" FROM pg_temp.employees AS employees_subq_0 WHERE (COALESCE(employees_subq_0.units) + $2) > 0 AND ((COALESCE(employees_subq_0.units) + $3) > 4) = $4) ORDER BY departments.id ASC',
+			[0, 8, 4, true],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND "departments"."id" IN (SELECT "employees_subq_0"."departmentId" FROM "main"."employees" AS "employees_subq_0" WHERE ("employees_subq_0"."units" + $2) > 0 AND (("employees_subq_0"."units" + $3) > 4) = $4) ORDER BY "departments"."id" ASC NULLS LAST',
+			[0n, 8n, 4n, 1n],
+		],
+		[{ id: 1 }, { id: 2 }],
+	);
+	const realIntermediate = op('*', op('*', literal(2147483647), 2147483647), 3);
+	for (const [expression, sql] of [
+		[op('*', literal(2147483647), 2), '2147483647 * 2'],
+		[realIntermediate, '(2147483647 * 2147483647) * 3'],
+	] as const) {
+		const pg = employees(postgres)
+			.columns([expression.as('product')])
+			.where(eq('id', 1));
+		const lite = employees(sqlite)
+			.columns([expression.as('product')])
+			.where(eq('id', 1));
+		expect(pg.dump()).toMatchObject({
+			sql: `SELECT ${sql} AS product FROM pg_temp.employees WHERE employees.id = $1`,
+			params: [1],
+		});
+		expect(lite.dump()).toMatchObject({
+			sql: `SELECT ${sql} AS "product" FROM "main"."employees" WHERE "employees"."id" = $1`,
+			params: [1n],
+		});
+		await expect(pg.all()).rejects.toMatchObject({ code: '22003' });
+		await expect(lite.all()).rejects.toThrow(
+			'Invalid SQLite integer storage for "employees.product".',
+		);
+	}
+	const overflow = employees(sqlite)
+		.columns(['id'])
+		.where(eq('id', 1))
+		.where(realIntermediate.gt(0));
+	expect(overflow.dump()).toMatchObject({
+		sql: 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1 AND ((2147483647 * 2147483647) * 3) > $2',
+		params: [1n, 0n],
+	});
+	expect(await overflow.all()).toStrictEqual([{ id: 1 }]);
+});
 
 it('matches aggregate scalars and named reads on PostgreSQL and SQLite', async () => {
 	const id = { type: 'integer', primaryKey: true } as const;

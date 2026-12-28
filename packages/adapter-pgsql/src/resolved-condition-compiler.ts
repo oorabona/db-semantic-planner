@@ -969,6 +969,12 @@ function compileResolvedSubqueryBodyUnchecked(
 			? andExpr(stmt.whereClause, filter)
 			: filter;
 	}
+	if (stmt.whereClause && ctx.compilerDialect?.lowerPredicateBody)
+		stmt.whereClause = ctx.compilerDialect.lowerPredicateBody(
+			body.range,
+			stmt.whereClause,
+			state.parameters,
+		);
 	if (body.use !== 'exists') {
 		if (body.orderBy.length)
 			stmt.sortClause = body.orderBy.map((o) =>
@@ -1697,7 +1703,11 @@ function compileResolvedConditionUnchecked(
 				const quals = [
 					correlation(link, hop.to, ctx, hop.recursion !== undefined),
 				];
-				if (hop.defaultFilter) quals.push(visit(hop.defaultFilter));
+				const lowerBody = ctx.compilerDialect?.lowerPredicateBody;
+				if (hop.defaultFilter) {
+					const filter = visit(hop.defaultFilter);
+					quals.push(lowerBody?.(hop.to, filter, state.parameters) ?? filter);
+				}
 				if (hop.recursion) {
 					const key = referencedKey(hop.recursion.direction, link.pairs);
 					quals.push(
@@ -1708,7 +1718,10 @@ function compileResolvedConditionUnchecked(
 						),
 					);
 				}
-				if (predicate) quals.push(predicate);
+				if (predicate)
+					quals.push(
+						lowerBody?.(hop.to, predicate, state.parameters) ?? predicate,
+					);
 				predicate = exists(
 					joinRelations(from(hop.to, ctx), joins, ctx, visit),
 					quals,
