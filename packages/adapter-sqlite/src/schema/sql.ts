@@ -2,6 +2,18 @@ export function sqliteName(name: string): string {
 	return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
+export function sqliteAffinity(declaration: string, strict: boolean): string {
+	const type = declaration.toUpperCase();
+	if (type.includes('INT')) return 'INTEGER';
+	if (type.includes('CHAR') || type.includes('CLOB') || type.includes('TEXT'))
+		return 'TEXT';
+	if (type.includes('BLOB') || type === '' || (strict && type === 'ANY'))
+		return 'BLOB';
+	if (type.includes('REAL') || type.includes('FLOA') || type.includes('DOUB'))
+		return 'REAL';
+	return 'NUMERIC';
+}
+
 export function quoteIdentifier(name: string): string {
 	if (name.length === 0 || /[\0\p{Surrogate}]/u.test(name)) {
 		throw new Error(`Invalid SQLite identifier ${JSON.stringify(name)}`);
@@ -149,18 +161,20 @@ function keyColumns(
 	column: string | undefined,
 ): string[] {
 	if (column !== undefined) return [column];
-	if (!punctuation(tokens[opening], '(')) return [];
+	const start = tokens[opening];
+	if (!start || !punctuation(start, '(')) return [];
+	const depth = start.depth + 1;
 	const columns: string[] = [];
 	let nextColumn = true;
 	for (let index = opening + 1; index < tokens.length; index++) {
 		const token = tokens[index];
 		if (
 			!token ||
-			token.depth < 2 ||
-			(token.depth === 2 && punctuation(token, ')'))
+			token.depth < depth ||
+			(token.depth === depth && punctuation(token, ')'))
 		)
 			break;
-		if (token.depth !== 2) continue;
+		if (token.depth !== depth) continue;
 		if (punctuation(token, ',')) nextColumn = true;
 		else if (nextColumn) {
 			columns.push(token.value);
@@ -234,8 +248,16 @@ export function qualifiedTriggerOwner(sql: string, table: string) {
 export function tableColumnDefinitions(
 	sql: string,
 ): ReadonlyMap<string, string> {
+	return new Map(
+		tableDefinitions(sql).flatMap(({ column, definition }) =>
+			column === undefined ? [] : [[sqliteName(column), definition]],
+		),
+	);
+}
+
+export function tableDefinitions(sql: string) {
 	const tokens = tokenize(sql);
-	const definitions = new Map<string, string>();
+	const definitions: { column?: string; definition: string }[] = [];
 	let start =
 		tokens.findIndex((token) => token.depth === 0 && punctuation(token, '(')) +
 		1;
@@ -248,19 +270,213 @@ export function tableColumnDefinitions(
 		)
 			continue;
 		const name = tokens[start];
-		if (
-			name &&
-			(name.kind !== 'word' || !TABLE_CONSTRAINTS.has(sqliteName(name.value)))
-		) {
-			definitions.set(
-				sqliteName(name.value),
-				trimSqliteWhitespace(sql.slice(name.start, token.start)),
-			);
+		if (name) {
+			const tableConstraint =
+				name.kind === 'word' && TABLE_CONSTRAINTS.has(sqliteName(name.value));
+			definitions.push({
+				...(tableConstraint ? {} : { column: name.value }),
+				definition: trimSqliteWhitespace(sql.slice(name.start, token.start)),
+			});
 		}
 		start = index + 1;
 		if (punctuation(token, ')')) break;
 	}
 	return definitions;
+}
+
+type ClauseKind =
+	| 'primary'
+	| 'unique'
+	| 'foreign'
+	| 'check'
+	| 'not'
+	| 'null'
+	| 'default'
+	| 'collate'
+	| 'other';
+
+export interface TableClause {
+	readonly kind: ClauseKind;
+	readonly columns: readonly string[];
+	readonly name?: string;
+	readonly sql: string;
+	readonly hasConflictPolicy: boolean;
+}
+
+function clauseKind(tokens: readonly Token[], index: number): ClauseKind {
+	const token = tokens[index];
+	for (const kind of [
+		'primary',
+		'unique',
+		'foreign',
+		'check',
+		'null',
+		'default',
+		'collate',
+	] as const) {
+		if (word(token, kind)) return kind;
+	}
+	if (word(token, 'references')) return 'foreign';
+	return word(token, 'not') && word(tokens[index + 1], 'null')
+		? 'not'
+		: 'other';
+}
+
+export function tableClause(sql: string, column?: string): TableClause {
+	const tokens = tokenize(sql);
+	const named = word(tokens[0], 'constraint');
+	const start = named ? 2 : 0;
+	const kind = clauseKind(tokens, start);
+	const columns =
+		column !== undefined
+			? [column]
+			: kind === 'primary' || kind === 'foreign'
+				? keyColumns(tokens, start + 2, undefined)
+				: kind === 'unique'
+					? keyColumns(tokens, start + 1, undefined)
+					: [];
+	return {
+		kind,
+		columns,
+		...(named && tokens[1] && { name: tokens[1].value }),
+		sql,
+		hasConflictPolicy: tokens.some(
+			(token, index) =>
+				token.depth === 0 &&
+				word(token, 'on') &&
+				word(tokens[index + 1], 'conflict'),
+		),
+	};
+}
+
+/** Split a column's type from the inline clauses, without interpreting a CHECK or default expression. */
+export function columnClauses(definition: string, column: string) {
+	const tokens = tokenize(definition);
+	const name = tokens[0];
+	if (!name) throw new Error('Unread SQLite column definition');
+	const boundaries: number[] = [];
+	for (let index = 1; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (token?.depth !== 0 || token.kind !== 'word') continue;
+		const previous = tokens[index - 1];
+		const kind = clauseKind(tokens, index);
+		if (word(token, 'constraint') && tokens[index + 2]) {
+			boundaries.push(token.start);
+			// Skip the constraint name and the first word of its clause.
+			index += 2;
+			continue;
+		}
+		if (
+			kind === 'other' ||
+			word(previous, 'set') ||
+			(kind === 'null' && (word(previous, 'not') || word(previous, 'default')))
+		)
+			continue;
+		boundaries.push(token.start);
+	}
+	return {
+		type: trimSqliteWhitespace(definition.slice(name.end, boundaries[0])),
+		clauses: boundaries.map((start, index) =>
+			tableClause(
+				trimSqliteWhitespace(definition.slice(start, boundaries[index + 1])),
+				column,
+			),
+		),
+	};
+}
+
+export function columnCollation(definition: string, column: string): string {
+	const clause = columnClauses(definition, column).clauses.find(
+		({ kind }) => kind === 'collate',
+	);
+	if (!clause) return 'BINARY';
+	const tokens = tokenize(clause.sql);
+	return tokens[word(tokens[0], 'constraint') ? 3 : 1]?.value ?? '';
+}
+
+export function qualifySchemaDefinition(
+	sql: string,
+	kind: 'index' | 'trigger',
+): string {
+	const tokens = tokenize(sql);
+	const opening = tokens.findIndex(
+		(token) => token.depth === 0 && word(token, kind),
+	);
+	const name = tokens[opening + 1];
+	if (opening < 0 || !name || name.kind === 'punctuation')
+		throw new Error(`Unread SQLite ${kind} name`);
+	return `${sql.slice(0, name.start)}"main".${sql.slice(name.start)}`;
+}
+
+export function simpleViewProjection(sql: string, table: string): boolean {
+	const tokens = tokenize(sql);
+	const select = tokens.findIndex(
+		(token, index) =>
+			token.depth === 0 &&
+			word(token, 'select') &&
+			word(tokens[index - 1], 'as'),
+	);
+	if (select < 0) return false;
+	let index = select + 1;
+	const identifier = (at: number) => {
+		const token = tokens[at];
+		return token !== undefined && token.kind !== 'punctuation';
+	};
+	while (identifier(index)) {
+		index++;
+		if (punctuation(tokens[index], '.')) {
+			if (!identifier(index + 1)) return false;
+			index += 2;
+		}
+		if (word(tokens[index], 'as')) {
+			if (!identifier(index + 1)) return false;
+			index += 2;
+		}
+		if (!punctuation(tokens[index], ',')) break;
+		index++;
+	}
+	if (!word(tokens[index++], 'from') || !identifier(index)) return false;
+	if (punctuation(tokens[index + 1], '.')) {
+		const schema = tokens[index];
+		if (
+			!schema ||
+			sqliteName(schema.value) !== 'main' ||
+			!identifier(index + 2)
+		)
+			return false;
+		index += 2;
+	}
+	const source = tokens[index++];
+	if (!source || sqliteName(source.value) !== sqliteName(table)) return false;
+	if (word(tokens[index], 'as') && identifier(index + 1)) index += 2;
+	if (punctuation(tokens[index], ';')) index++;
+	return index === tokens.length;
+}
+
+export function readTriggerEvent(sql: string) {
+	const tokens = tokenize(sql);
+	let index =
+		tokens.findIndex((token) => token.depth === 0 && word(token, 'trigger')) +
+		1;
+	if (index === 0) return;
+	if (word(tokens[index], 'if')) index += 3;
+	index += punctuation(tokens[index + 1], '.') ? 3 : 1;
+	if (word(tokens[index], 'instead')) index += 2;
+	else if (word(tokens[index], 'before') || word(tokens[index], 'after'))
+		index++;
+	const type = tokens[index++]?.value.toLowerCase();
+	if (type !== 'insert' && type !== 'update' && type !== 'delete') return;
+	const columns: string[] = [];
+	if (type === 'update' && word(tokens[index], 'of')) {
+		do {
+			const name = tokens[++index];
+			if (!name || name.kind === 'punctuation') return;
+			columns.push(name.value);
+			index++;
+		} while (punctuation(tokens[index], ','));
+	}
+	if (!word(tokens[index], 'on')) return;
+	return { type, columns } as const;
 }
 
 export function readTableSql(sql: string) {

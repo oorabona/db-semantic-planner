@@ -55,7 +55,7 @@ describe('SQLite schema', () => {
 
 	it('runs the migration README example using the package exports', () => {
 		expect(runReadmeExample('Migrate a database')).toStrictEqual({
-			plan: 'would-apply',
+			plan: ['rebuild_table'],
 			outcome: 'applied',
 			check: 'no-drift',
 			rows: [{ id: 1, name: 'Ada', note: null }],

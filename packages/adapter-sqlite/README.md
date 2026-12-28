@@ -63,7 +63,7 @@ fractional places with SQLite's millisecond precision.
 Use `migrateSqlite` with the definition you pass to `createOrm`. Check reads
 the live schema and returns `no-drift` or `would-apply` with the ordered plan.
 Apply, the default, rereads after acquiring the SQLite writer. It commits
-the native schema changes and application steps together. Set `lockTimeoutMs`
+the schema changes and application steps together. Set `lockTimeoutMs`
 to control the writer wait, which defaults to 5,000 milliseconds.
 `no-drift` means the schema and steps have no pending work. Use
 `PRAGMA foreign_key_check` to inspect existing rows for foreign key violations.
@@ -80,14 +80,18 @@ try {
 
   const program = {
     schema: schema({
-      employees: { id, name: 'text', note: { type: 'text', nullable: true } },
+      employees: {
+        id,
+        name: { type: 'text', default: 'Unnamed' },
+        note: { type: 'text', nullable: true },
+      },
     }),
   };
   const plan = await migrateSqlite(database, program, { mode: 'check' });
   const outcome = await migrateSqlite(database, program);
   const check = await migrateSqlite(database, program, { mode: 'check' });
   console.log(JSON.stringify({
-    plan: plan.kind,
+    plan: plan.kind === 'would-apply' ? plan.steps.map(({ kind }) => kind) : [],
     outcome: outcome.kind,
     check: check.kind,
     rows: database.prepare('SELECT id, name, note FROM employees ORDER BY id').all(),
@@ -103,12 +107,19 @@ table, pass its exact physical name in `allowDropTables`. For a retired column o
 a declared table, pass its exact `table` and `column` in `allowDropColumns`.
 For operations that remove rows or column values, review the reported losses,
 then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
-Apply refuses if the plan with data losses has
-changed. Changes that require recreating a table throw a named
-`SqliteMigrateRefusalError` with the affected table or object.
+Apply refuses if the plan with data losses has changed.
 On an existing table, adding or removing a column named `rowid`, `oid`, or
 `_rowid_` is refused because it can change which field an existing definition
 reads.
+
+When native ALTER cannot make a type, default, or constraint change, the
+plan shows a `rebuild_table` step. Apply creates a replacement, copies the
+rows, and checks their SQLite values and storage classes before releasing the
+original. It preserves compatible indexes, triggers, and views. A named
+`SqliteMigrateRefusalError` identifies a dependency whose behavior cannot
+be verified. For a type conversion that changes stored values, stage those
+values in a separate application migration. If the same table needs an early
+replacement and another replacement to retire a column, use two migrations.
 
 A step needs an `id`, a `digest`, and a `phase` of `before-generated-ddl`
 or `after-generated-ddl`. The `after-generated-ddl` phase runs before the
@@ -121,7 +132,15 @@ schema. Migration captures the model, default filter map, and step descriptors
 at entry. The application owns the values inside its filters and callbacks.
 When a step needs data from a table or column being retired, transfer
 that data in a migration whose schema still declares the source, then retire
-the source in a separate migration.
+the source in a separate migration. A step reading a table with a pending
+column retirement selects its retained columns explicitly.
+
+Automatic `CASCADE`, `SET NULL`, and `SET DEFAULT` actions are suspended
+during application steps in a rebuild. A guard refuses to modify a referenced
+parent key while a child still needs one of those actions or `RESTRICT`.
+Write the child effects first. A step that depends on immediate foreign-key
+behavior can run in a preceding migration. The migration checks all
+references before committing the rebuild.
 
 Use the callback's `tx` for all database work during a migration. The caller
 owns the database and closes it when finished. A check or migration ends the effect of

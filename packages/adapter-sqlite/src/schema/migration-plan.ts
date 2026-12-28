@@ -1,5 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { CheckConstraintIR, IndexIR, ModelIR, TableIR } from '@dbsp/types';
+import type {
+	CheckConstraintIR,
+	ForeignKeyIR,
+	IndexIR,
+	ModelIR,
+	TableIR,
+	UniqueConstraintIR,
+} from '@dbsp/types';
 import { compareSqliteCatalogue, type SqliteSchemaDiff } from './compare.js';
 import { addColumnDefinition, type schemaStatements } from './ddl.js';
 import {
@@ -15,6 +22,15 @@ import {
 	type SqliteMigrationLoss,
 } from './migration-types.js';
 import {
+	executeTableRebuild,
+	prepareTableRebuild,
+	type TableRebuild,
+} from './rebuild.js';
+import {
+	proveTableDependencies,
+	verifyTableProofs,
+} from './rebuild-dependencies.js';
+import {
 	qualifiedTriggerOwner,
 	quoteIdentifier,
 	quoteText,
@@ -23,14 +39,16 @@ import {
 	sqlMentionsColumn,
 	sqlMentionsName,
 	sqlUsesIndex,
+	tableClause,
 	tableColumnDefinitions,
+	tableDefinitions,
 } from './sql.js';
 
 export const RECEIPT_TABLE = '__dbsp_migration_steps';
 const ROWID_NAMES = ['rowid', '_rowid_', 'oid'];
 
 type Change = SqliteSchemaDiff['changes'][number];
-type CatalogObject = {
+export type CatalogObject = {
 	readonly scope: 'main' | 'temp';
 	readonly type: 'table' | 'index' | 'view' | 'trigger';
 	readonly name: string;
@@ -43,17 +61,24 @@ interface ColumnRemoval {
 	readonly column: string;
 	readonly definition: string;
 	readonly checks: readonly string[];
+	readonly constraints: readonly SqliteMigrationLoss[];
+	readonly needsRebuild: boolean;
 }
 
 interface NativeStep extends SqliteMigrateDdlStep {
 	readonly needsEmptyTable?: true;
 	readonly selfRestrictions?: readonly string[];
+	readonly rebuild?: TableRebuild;
+	readonly proofs?: ReturnType<typeof proveTableDependencies>;
+	readonly verifyRetirement?: true;
 }
 
 export interface NativePlan {
 	readonly ordinary: readonly NativeStep[];
 	readonly removals: readonly NativeStep[];
 	readonly unmanagedTables: readonly string[];
+	readonly plannedNames: ReadonlySet<string>;
+	readonly needsRebuild: boolean;
 }
 
 function mainAddress(name: string): string {
@@ -212,7 +237,13 @@ function columnRemovals(
 		}
 		for (const check of retainedChecks) {
 			if (
-				sqlMentionsColumn(check.expression.slice('CHECK ('.length, -1), column)
+				sqlMentionsColumn(
+					check.expression.slice('CHECK ('.length, -1),
+					column,
+				) &&
+				declared.checkConstraints?.some(
+					({ name }) => sqliteName(name) === sqliteName(check.name ?? ''),
+				)
 			)
 				dependent(
 					table,
@@ -252,16 +283,89 @@ function columnRemovals(
 					`SQLite columns ${quoteIdentifier(column)} and ${quoteIdentifier(other)} have a dependency that cannot be preserved by this native removal. Separate the removals or rebuild the table.`,
 				);
 		}
+		const constraints = tableDefinitions(facts.sql).flatMap(
+			({ column: owner, definition }): SqliteMigrationLoss[] => {
+				if (owner !== undefined) return [];
+				const clause = tableClause(definition);
+				const depends =
+					clause.kind === 'check'
+						? sqlMentionsColumn(definition, column)
+						: clause.columns.some((field) => sqliteName(field) === columnKey);
+				return depends
+					? [
+							{
+								type: 'constraint',
+								table,
+								name: clause.name ?? clause.kind,
+								definition,
+							},
+						]
+					: [];
+			},
+		);
+		const source = observed.tables.get(table);
+		const needsRebuild =
+			constraints.length > 0 ||
+			(source !== undefined &&
+				(primaryColumns(source).some(
+					(field) => sqliteName(field) === columnKey,
+				) ||
+					source.columns.some(
+						({ name, unique }) =>
+							sqliteName(name) === columnKey && unique === true,
+					) ||
+					source.foreignKeys.some(({ columns }) =>
+						columns.some((field) => sqliteName(field) === columnKey),
+					)));
 		result.push({
 			table,
 			column,
 			definition,
+			constraints,
+			needsRebuild,
 			checks: checks.flatMap(({ name }) =>
 				name === undefined ? [] : [sqliteName(name)],
 			),
 		});
 	}
 	return result;
+}
+
+function causedByRetirement(
+	change: Change,
+	retired: readonly ColumnRemoval[],
+	current: TableIR | undefined,
+) {
+	const name = (column: string) =>
+		retired.some(
+			({ column: removed }) => sqliteName(removed) === sqliteName(column),
+		);
+	switch (change.kind) {
+		case 'drop_primary_key':
+			return current !== undefined && primaryColumns(current).some(name);
+		case 'drop_unique_constraint':
+			return (
+				(
+					change.meta?.uniqueConstraint as UniqueConstraintIR | undefined
+				)?.columns.some(name) === true
+			);
+		case 'drop_foreign_key':
+			return (
+				(change.meta?.fk as ForeignKeyIR | undefined)?.columns.some(name) ===
+				true
+			);
+		case 'drop_check_constraint': {
+			const check = change.meta?.check as CheckConstraintIR | undefined;
+			return (
+				check !== undefined &&
+				retired.some(({ column }) =>
+					sqlMentionsColumn(check.expression, column),
+				)
+			);
+		}
+		default:
+			return false;
+	}
 }
 
 function verifyTableDependencies(
@@ -512,6 +616,14 @@ export function planNativeMigration(
 	const createTables: NativeStep[] = [];
 	const additions: NativeStep[] = [];
 	const createIndexes: NativeStep[] = [];
+	const early = new Map<string, Change[]>();
+	const late = new Map<string, Change[]>();
+	const addRebuild = (plans: Map<string, Change[]>, change: Change) => {
+		const key = sqliteName(change.table);
+		const list = plans.get(key);
+		if (list) list.push(change);
+		else plans.set(key, [change]);
+	};
 	const addChecks = new Map<string, Set<string>>();
 	const dropChecks = new Map<string, Set<string>>();
 	const allowColumns = new Map(
@@ -523,7 +635,8 @@ export function planNativeMigration(
 	for (const { table, checks } of columns)
 		for (const check of checks) trackCheck(dropChecks, table, check);
 
-	for (const { kind, table, column, meta } of diff.changes) {
+	for (const change of diff.changes) {
+		const { kind, table, column, meta } = change;
 		const key = sqliteName(table);
 		if (dropping.has(key)) continue;
 		if (kind === 'create_table') {
@@ -596,12 +709,10 @@ export function planNativeMigration(
 				primaryColumns(declaration).some(
 					(name) => sqliteName(name) === sqliteName(column),
 				)
-			)
-				rebuild(
-					table,
-					`column ${quoteIdentifier(field.name)} introduces a key`,
-					field.name,
-				);
+			) {
+				addRebuild(early, change);
+				continue;
+			}
 			const definition = addColumnDefinition(table, field);
 			if (
 				observed.sqlite.get(table)?.strict &&
@@ -609,18 +720,15 @@ export function planNativeMigration(
 					sqliteName(definition.declaration),
 				)
 			)
-				rebuild(
+				unsupported(
 					table,
-					`type ${definition.declaration} cannot be added to the retained STRICT table`,
+					`SQLite STRICT table ${quoteIdentifier(table)} cannot represent type ${definition.declaration} for ${quoteIdentifier(field.name)}. Choose a STRICT storage type.`,
 					field.name,
 				);
-			if (definition.needsEmptyTable && !isEmpty(database, table))
-				rebuild(
-					table,
-					`column ${quoteIdentifier(field.name)} needs an empty table for native addition`,
-					field.name,
-				);
-			verifyTableDependencies(objects, table, dropping);
+			if (definition.needsEmptyTable && !isEmpty(database, table)) {
+				addRebuild(early, change);
+				continue;
+			}
 			if (definition.guard) trackCheck(addChecks, table, definition.guard);
 			additions.push({
 				kind,
@@ -641,6 +749,10 @@ export function planNativeMigration(
 					`To remove SQLite column ${quoteIdentifier(column)}, name it in allowDropColumns. To keep it, declare it in the target schema.`,
 					column,
 				);
+			const removed = allowColumns.get(
+				JSON.stringify([key, sqliteName(column)]),
+			);
+			if (removed?.needsRebuild) addRebuild(late, change);
 		}
 	}
 	for (const change of diff.changes) {
@@ -661,12 +773,143 @@ export function planNativeMigration(
 		)
 			continue;
 		const check = change.meta?.check as CheckConstraintIR | undefined;
-		rebuild(table, details, column ?? check?.name);
+		const canRebuild = [
+			'alter_column_type',
+			'alter_column_nullable',
+			'alter_column_default',
+			'alter_column_unique',
+			'alter_column_auto_increment',
+			'add_primary_key',
+			'drop_primary_key',
+			'add_foreign_key',
+			'drop_foreign_key',
+			'alter_foreign_key',
+			'add_check_constraint',
+			'drop_check_constraint',
+			'add_unique_constraint',
+			'drop_unique_constraint',
+		].includes(kind);
+		if (!canRebuild) rebuild(table, details, column ?? check?.name);
+		const retired = columns.filter(
+			(removed) => sqliteName(removed.table) === key,
+		);
+		addRebuild(
+			causedByRetirement(change, retired, observed.tables.get(table))
+				? late
+				: early,
+			change,
+		);
 	}
+	const droppedIndexes = new Set(
+		indexDrops.flatMap(({ object }) =>
+			object === undefined ? [] : [sqliteName(object)],
+		),
+	);
+	const rebuildStep = (
+		key: string,
+		changes: readonly Change[],
+		retirement: boolean,
+	): NativeStep => {
+		const name = changes[0]?.table ?? key;
+		const declared = wanted.get(key);
+		const current = observed.tables.get(name);
+		const facts = observed.sqlite.get(name);
+		const sql = ddl.tables.get(key);
+		if (!declared || !current || !facts || !sql)
+			unsupported(name, 'Cannot read SQLite replacement table facts.');
+		const tableColumns = columns.filter(
+			(column) => sqliteName(column.table) === key,
+		);
+		if (!retirement && late.has(key))
+			dependent(
+				name,
+				tableColumns[0]?.column ?? name,
+				`SQLite table ${quoteIdentifier(name)} needs a rebuild both before application steps and to retire ${tableColumns.map(({ column }) => quoteIdentifier(column)).join(', ')}. Use two migrations.`,
+			);
+		const delayed = new Set(
+			retirement ? [] : tableColumns.map(({ column }) => sqliteName(column)),
+		);
+		const replacement = prepareTableRebuild(
+			database,
+			facts,
+			current,
+			declared,
+			sql,
+			changes,
+			delayed,
+			objects,
+			droppedIndexes,
+		);
+		const losses: SqliteMigrationLoss[] = retirement
+			? tableColumns.flatMap((column) => [
+					{
+						type: 'column',
+						table: name,
+						name: column.column,
+						definition: column.definition,
+					},
+					...column.constraints,
+				])
+			: [];
+		return {
+			kind: 'rebuild_table',
+			table: name,
+			sql: `CREATE TABLE ${mainAddress(name)} ${replacement.definition}`,
+			changes: changes.map(({ kind, column, details }) => ({
+				kind,
+				...(column === undefined ? {} : { column }),
+				details,
+			})),
+			foreignKeyActions: 'guarded-until-commit',
+			...(losses.length && { losses }),
+			rebuild: replacement,
+		};
+	};
+	for (const change of diff.changes) {
+		const key = sqliteName(change.table);
+		if (change.kind === 'add_column' && late.has(key) && !early.has(key))
+			addRebuild(early, change);
+	}
+	const nativeAdditions = additions.filter(
+		({ table }) => !early.has(sqliteName(table)),
+	);
+	for (const { table } of nativeAdditions)
+		verifyTableDependencies(objects, table, dropping);
+	const earlyRebuilds = [...early].map(([key, changes]) =>
+		rebuildStep(
+			key,
+			[
+				...diff.changes.filter(
+					(change) =>
+						sqliteName(change.table) === key &&
+						change.kind === 'add_column' &&
+						!changes.includes(change),
+				),
+				...changes,
+			],
+			false,
+		),
+	);
+	const lateRebuilds = [...late].map(([key, changes]) =>
+		rebuildStep(
+			key,
+			[
+				...diff.changes.filter(
+					(change) =>
+						sqliteName(change.table) === key &&
+						change.kind === 'drop_column' &&
+						!changes.includes(change),
+				),
+				...changes,
+			],
+			true,
+		),
+	);
 	const ordinary = [
 		...indexDrops,
 		...createTables,
-		...additions,
+		...nativeAdditions,
+		...earlyRebuilds,
 		...createIndexes,
 	];
 	for (const step of [...createTables, ...createIndexes]) {
@@ -713,20 +956,49 @@ export function planNativeMigration(
 	}
 	for (const removed of columns) {
 		const { table, column, definition } = removed;
-		verifyTableDependencies(objects, table, dropping);
 		verifyColumnReferences(database, observed, removed, dropping);
+		if (late.has(sqliteName(table))) continue;
+		const proofs = proveTableDependencies(
+			database,
+			objects.filter(
+				(object) =>
+					object.type !== 'trigger' ||
+					!dropping.has(sqliteName(object.tbl_name)) ||
+					object.scope !== 'main',
+			),
+			table,
+			true,
+			false,
+		);
 		removals.push({
 			kind: 'drop_column',
 			table,
 			column,
 			sql: `ALTER TABLE ${mainAddress(table)} DROP COLUMN ${quoteIdentifier(column)};`,
 			losses: [{ type: 'column', table, name: column, definition }],
+			proofs,
+			...(early.has(sqliteName(table)) && { verifyRetirement: true }),
 		});
+	}
+	removals.push(...lateRebuilds);
+	const needsRebuild = earlyRebuilds.length > 0 || lateRebuilds.length > 0;
+	if (needsRebuild) {
+		const selfRestricted = removals.find(
+			({ selfRestrictions }) => selfRestrictions?.length,
+		);
+		if (selfRestricted)
+			dependent(
+				selfRestricted.table,
+				selfRestricted.table,
+				'Retire the self-referencing SQLite table in a separate migration with foreign-key actions enabled.',
+			);
 	}
 	return {
 		ordinary,
 		removals,
 		unmanagedTables: retained,
+		needsRebuild,
+		plannedNames: new Set([...ddl.tables.keys(), ...ddl.indexes.keys()]),
 	};
 }
 
@@ -740,7 +1012,12 @@ function isEmpty(database: DatabaseSync, table: string): boolean {
 export function executeNativeStep(
 	database: DatabaseSync,
 	step: NativeStep,
+	plannedNames: ReadonlySet<string>,
 ): void {
+	if (step.rebuild) {
+		executeTableRebuild(database, step.rebuild, plannedNames);
+		return;
+	}
 	if (step.needsEmptyTable && !isEmpty(database, step.table))
 		rebuild(
 			step.table,
@@ -748,8 +1025,27 @@ export function executeNativeStep(
 			step.column,
 		);
 	try {
+		if (step.verifyRetirement && step.column !== undefined) {
+			const definition = database
+				.prepare(
+					'SELECT sql FROM main.sqlite_schema WHERE type = ? AND name = ?',
+				)
+				.get('table', step.table)?.sql;
+			const current =
+				typeof definition === 'string'
+					? tableColumnDefinitions(definition).get(sqliteName(step.column))
+					: undefined;
+			if (current === undefined || current !== step.losses?.[0]?.definition)
+				dependent(
+					step.table,
+					step.column,
+					'The replacement changed the approved SQLite column retirement. Use separate migrations.',
+				);
+		}
 		database.exec(step.sql);
+		if (step.proofs) verifyTableProofs(database, step.table, step.proofs);
 	} catch (cause) {
+		if (cause instanceof SqliteMigrateRefusalError) throw cause;
 		// SQLite implements RESTRICT with an internal trigger (extended code 1811).
 		const code =
 			cause instanceof Error && 'errcode' in cause ? cause.errcode : undefined;
@@ -776,6 +1072,9 @@ export function executeNativeStep(
 export function publicDdlStep({
 	needsEmptyTable: _precondition,
 	selfRestrictions: _restrictions,
+	rebuild: _rebuild,
+	proofs: _proofs,
+	verifyRetirement: _verifyRetirement,
 	...step
 }: NativeStep): SqliteMigrateDdlStep {
 	return step;

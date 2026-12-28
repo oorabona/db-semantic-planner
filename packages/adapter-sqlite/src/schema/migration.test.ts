@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { constants, type DatabaseSync } from 'node:sqlite';
 import { createOrm, eq, ref, schema } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, type TestContext } from 'vitest';
 import {
@@ -1253,7 +1253,7 @@ describe('SQLite migration', () => {
 		await expect(
 			migrateSqlite(database, { schema: definition }, { mode: 'check' }),
 		).rejects.toMatchObject({
-			code: 'table-rebuild-required',
+			code: 'unsupported-change',
 			address: { table: 'employees', object: 'flag' },
 			message: expect.stringContaining('STRICT'),
 		});
@@ -1261,7 +1261,7 @@ describe('SQLite migration', () => {
 		expect(rows(database)).toStrictEqual([{ id: '1', name: 'Ada' }]);
 	});
 
-	it('names an existing type change before making any independent native additions', async (test) => {
+	it('rolls back a rebuild when retained values violate the new type guard', async (test) => {
 		const database = fixture(test);
 		const before = catalogue(database);
 		const definition = schema({
@@ -1274,8 +1274,8 @@ describe('SQLite migration', () => {
 		await expect(
 			migrateSqlite(database, { schema: definition }),
 		).rejects.toMatchObject({
-			code: 'table-rebuild-required',
-			address: { table: 'employees', object: 'name' },
+			code: 'migration-failed',
+			address: { table: 'employees', object: 'copy and verify rows' },
 		});
 		expect(catalogue(database)).toStrictEqual(before);
 		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
@@ -1405,7 +1405,7 @@ describe('SQLite migration', () => {
 		});
 	});
 
-	it('refuses a new unique column in check before a native operation can fail', async (test) => {
+	it('plans a replacement for a new unique column', async (test) => {
 		const database = fixture(test);
 		const program = {
 			schema: schema({
@@ -1417,14 +1417,32 @@ describe('SQLite migration', () => {
 			}),
 		};
 		const before = catalogue(database);
-		await expect(
-			migrateSqlite(database, program, { mode: 'check' }),
-		).rejects.toMatchObject({
-			code: 'table-rebuild-required',
-			address: { table: 'employees', object: 'alias' },
+		const check = await migrateSqlite(database, program, { mode: 'check' });
+		expect(check).toMatchObject({
+			kind: 'would-apply',
+			steps: [
+				{
+					kind: 'rebuild_table',
+					table: 'employees',
+					foreignKeyActions: 'guarded-until-commit',
+					changes: [{ kind: 'add_column', column: 'alias' }],
+				},
+			],
 		});
 		expect(catalogue(database)).toStrictEqual(before);
 		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		expect(await migrateSqlite(database, program)).toStrictEqual({
+			kind: 'applied',
+			applied: ['rebuild_table:employees'],
+			unmanagedTables: [],
+		});
+		expect(
+			await migrateSqlite(database, program, { mode: 'check' }),
+		).toStrictEqual({
+			kind: 'no-drift',
+			unmanagedTables: [],
+		});
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada', alias: null }]);
 	});
 
 	it('rechecks the empty-table precondition after work earlier in the writer', async (test) => {
@@ -1572,5 +1590,1072 @@ describe('SQLite migration', () => {
 		expect(catalogue(database)).toStrictEqual(before);
 		expect(rows(database, 'events')).toStrictEqual([]);
 		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+	});
+});
+
+describe('SQLite table replacement', () => {
+	const oldName = {
+		type: 'string',
+		dbType: 'varchar(50)',
+		nullable: true,
+	} as const;
+	const old = schema({
+		departments: { id },
+		employees: {
+			id,
+			name: oldName,
+			department_id: { type: 'integer', nullable: true },
+		},
+	});
+
+	it.each([
+		['type', { type: 'text', nullable: true }, 'alter_column_type'],
+		['default', { ...oldName, default: 'New' }, 'alter_column_default'],
+		['nullability', { ...oldName, nullable: false }, 'alter_column_nullable'],
+		['unique', { ...oldName, unique: true }, 'alter_column_unique'],
+	] as const)(
+		'converges a populated table after changing %s',
+		async (_label, name, kind) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			for (const sql of generateDDL(old.model)) database.exec(sql);
+			database.exec(
+				"INSERT INTO departments VALUES (1); INSERT INTO employees(rowid,id,name,department_id) VALUES (91,9,'Ada',1)",
+			);
+			const target = schema({
+				departments: { id },
+				employees: {
+					id,
+					name,
+					department_id: { type: 'integer', nullable: true },
+				},
+			});
+			const before = catalogue(database);
+			const preview = await migrateSqlite(
+				database,
+				{ schema: target },
+				{ mode: 'check' },
+			);
+			expect(preview).toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					{
+						kind: 'rebuild_table',
+						table: 'employees',
+						changes: [
+							{ kind, column: 'name' },
+							...(kind === 'alter_column_type'
+								? [
+										{
+											kind: 'drop_check_constraint',
+											details: 'Drop CHECK constraint "dbsp_name_type"',
+										},
+									]
+								: []),
+						],
+					},
+				],
+			});
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(await migrateSqlite(database, { schema: target })).toStrictEqual({
+				kind: 'applied',
+				applied: ['rebuild_table:employees'],
+				unmanagedTables: [],
+			});
+			expect(
+				await migrateSqlite(database, { schema: target }, { mode: 'check' }),
+			).toStrictEqual({ kind: 'no-drift', unmanagedTables: [] });
+			expect(
+				database
+					.prepare('SELECT rowid, id, name, department_id FROM employees')
+					.all()
+					.map((row) => ({ ...row })),
+			).toStrictEqual([{ rowid: 91, id: 9, name: 'Ada', department_id: 1 }]);
+		},
+	);
+
+	it('adds a CHECK and a foreign key through one replacement', async (test) => {
+		const database = fixture(test, { empty: true });
+		for (const sql of generateDDL(old.model)) database.exec(sql);
+		database.exec(
+			"INSERT INTO departments VALUES (1); INSERT INTO employees VALUES (9,'Ada',1)",
+		);
+		const program = {
+			schema: schema(
+				{
+					departments: { id },
+					employees: {
+						id,
+						name: oldName,
+						department_id: ref('departments', {
+							nullable: true,
+							onDelete: 'RESTRICT',
+						}),
+					},
+				},
+				{
+					employees: {
+						checkConstraints: [
+							{ name: 'not_empty', expression: 'length(name) > 0' },
+						],
+					},
+				},
+			),
+		};
+		const result = await migrateSqlite(database, program);
+		expect(result).toStrictEqual({
+			kind: 'applied',
+			applied: [
+				'rebuild_table:employees',
+				'create_index:employees.idx_employees_department_id',
+			],
+			unmanagedTables: [],
+		});
+		expect(
+			await migrateSqlite(database, program, { mode: 'check' }),
+		).toStrictEqual({ kind: 'no-drift', unmanagedTables: [] });
+		expect(rows(database)).toStrictEqual([
+			{ id: 9, name: 'Ada', department_id: 1 },
+		]);
+		expect(() =>
+			database.exec('DELETE FROM main.departments WHERE id = 1'),
+		).toThrow('FOREIGN KEY');
+		expect(() =>
+			database.exec("INSERT INTO employees VALUES(10,'',1)"),
+		).toThrow('not_empty');
+	});
+
+	it('keeps the index, trigger, transitive view and incoming foreign key on a rebuilt table', async (test) => {
+		const database = fixture(test, { empty: true });
+		const options = {
+			employees: {
+				indexes: [{ name: 'by_name', columns: ['name'], where: "name <> ''" }],
+			},
+		};
+		const current = schema({ employees: { id, name: oldName } }, options);
+		for (const sql of generateDDL(current.model)) database.exec(sql);
+		database.exec(`
+			INSERT INTO employees(rowid, id, name) VALUES (91,9,'Ada');
+			CREATE TABLE badges(id INT, employee_id INT REFERENCES employees(id) ON DELETE CASCADE);
+			INSERT INTO badges VALUES (1,9);
+			CREATE TABLE employee_log(id INT, name TEXT);
+			CREATE TRIGGER remember AFTER INSERT ON employees BEGIN
+				INSERT INTO employee_log VALUES (NEW.id, NEW.name);
+			END;
+			CREATE VIEW roster AS SELECT id AS employee_id, name FROM employees;
+			CREATE VIEW report AS SELECT * FROM roster;
+		`);
+		const kept = catalogue(database).filter(({ name }) =>
+			['by_name', 'remember', 'roster', 'report', 'badges'].includes(
+				String(name),
+			),
+		);
+		const program = {
+			schema: schema(
+				{ employees: { id, name: { type: 'text', nullable: true } } },
+				options,
+			),
+		};
+		const check = await migrateSqlite(database, program, { mode: 'check' });
+		expect(check).toMatchObject({
+			kind: 'would-apply',
+			unmanagedTables: ['badges', 'employee_log'],
+			steps: [
+				{
+					kind: 'rebuild_table',
+					table: 'employees',
+					sql: `CREATE TABLE "main"."employees" (
+  "id" INT NOT NULL,
+  "name" TEXT,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+);`,
+				},
+			],
+		});
+		expect(await migrateSqlite(database, program)).toStrictEqual({
+			kind: 'applied',
+			applied: ['rebuild_table:employees'],
+			unmanagedTables: ['badges', 'employee_log'],
+		});
+		expect(
+			catalogue(database).filter(({ name }) =>
+				['by_name', 'remember', 'roster', 'report', 'badges'].includes(
+					String(name),
+				),
+			),
+		).toStrictEqual(kept);
+		expect(rows(database, 'badges')).toStrictEqual([{ id: 1, employee_id: 9 }]);
+		expect(rows(database, 'employee_log')).toStrictEqual([]);
+		expect(
+			database
+				.prepare('SELECT * FROM report')
+				.all()
+				.map((row) => ({ ...row })),
+		).toStrictEqual([{ employee_id: 9, name: 'Ada' }]);
+		database.exec(
+			"INSERT INTO employees VALUES(10, 'Bea'); DELETE FROM employees WHERE id = 9;",
+		);
+		expect(rows(database, 'badges')).toStrictEqual([]);
+		expect(rows(database, 'employee_log')).toStrictEqual([
+			{ id: 10, name: 'Bea' },
+		]);
+		expect(
+			database
+				.prepare(
+					"SELECT id, name FROM employees INDEXED BY by_name WHERE name <> ''",
+				)
+				.all()
+				.map((row) => ({ ...row })),
+		).toStrictEqual([{ id: 10, name: 'Bea' }]);
+	});
+
+	it('rolls back when a copy would coerce a retained value', async (test) => {
+		const database = fixture(test, { empty: true });
+		for (const sql of generateDDL(initialSchema.model)) database.exec(sql);
+		database.exec("INSERT INTO employees VALUES (1,'001')");
+		const before = catalogue(database);
+		const target = { schema: schema({ employees: { id, name: 'integer' } }) };
+		await expect(migrateSqlite(database, target)).rejects.toMatchObject({
+			code: 'unsupported-change',
+			address: { table: 'employees' },
+			message: expect.stringContaining(
+				'copying would change a retained SQLite value',
+			),
+		});
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(rows(database)).toStrictEqual([{ id: 1, name: '001' }]);
+		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(1);
+	});
+
+	it('compares exact retained rows when changing a WITHOUT ROWID primary key', async (test) => {
+		const database = fixture(test, { empty: true });
+		for (const sql of generateDDL(initialSchema.model))
+			database.exec(sql.replace(/;$/, ' WITHOUT ROWID;'));
+		database.exec("INSERT INTO employees VALUES (2,'Bea'), (1,'Ada')");
+		const target = {
+			schema: schema({
+				employees: { id: 'integer', name: { type: 'text', primaryKey: true } },
+			}),
+		};
+		expect(await migrateSqlite(database, target)).toStrictEqual({
+			kind: 'applied',
+			applied: ['rebuild_table:employees'],
+			unmanagedTables: [],
+		});
+		expect(
+			await migrateSqlite(database, target, { mode: 'check' }),
+		).toStrictEqual({ kind: 'no-drift', unmanagedTables: [] });
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, name: 'Ada' },
+			{ id: 2, name: 'Bea' },
+		]);
+		expect(
+			database.prepare("PRAGMA main.table_list('employees')").get()?.wr,
+		).toBe(1);
+	});
+
+	it('keeps strict storage, conflict priority and SQLite trigger order', async (test) => {
+		const database = fixture(test, { empty: true });
+		database.exec(`
+			CREATE TABLE employees(id INT NOT NULL PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL,
+				UNIQUE(b) ON CONFLICT FAIL, UNIQUE(a) ON CONFLICT IGNORE,
+				CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))) STRICT;
+			INSERT INTO employees VALUES(1,'same','B1'),(2,'A2','same');
+			CREATE TABLE events(seq INT);
+			CREATE TRIGGER z_first AFTER INSERT ON employees BEGIN INSERT INTO events VALUES(1); END;
+			CREATE TRIGGER a_second AFTER INSERT ON employees BEGIN INSERT INTO events VALUES(2); END;
+		`);
+		const program = {
+			schema: schema({
+				employees: {
+					id,
+					a: { type: 'text', unique: true, default: 'new' },
+					b: { type: 'text', unique: true },
+				},
+			}),
+		};
+		expect(await migrateSqlite(database, program)).toStrictEqual({
+			kind: 'applied',
+			applied: ['rebuild_table:employees'],
+			unmanagedTables: ['events'],
+		});
+		expect(
+			await migrateSqlite(database, program, { mode: 'check' }),
+		).toStrictEqual({ kind: 'no-drift', unmanagedTables: ['events'] });
+		expect(
+			database.prepare("PRAGMA main.table_list('employees')").get()?.strict,
+		).toBe(1);
+		database.exec(
+			"INSERT INTO employees VALUES(3,'same','same'); INSERT INTO employees VALUES(4,'A4','B4');",
+		);
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, a: 'same', b: 'B1' },
+			{ id: 2, a: 'A2', b: 'same' },
+			{ id: 4, a: 'A4', b: 'B4' },
+		]);
+		expect(
+			database
+				.prepare('SELECT seq FROM events ORDER BY rowid')
+				.all()
+				.map((row) => ({ ...row })),
+		).toStrictEqual([{ seq: 2 }, { seq: 1 }]);
+	});
+
+	it('rejects a NATURAL JOIN whose bindings can change with the physical column list', async (test) => {
+		const database = fixture(test);
+		database.exec(
+			"CREATE TABLE departments(id INT, note TEXT); INSERT INTO departments VALUES(1, 'Internal'); CREATE VIEW roster AS SELECT employees.id FROM employees NATURAL JOIN departments;",
+		);
+		const program = {
+			schema: schema({
+				employees: {
+					id,
+					name: { type: 'text', default: 'New' },
+					note: { type: 'text', nullable: true },
+				},
+			}),
+		};
+		const before = catalogue(database);
+		await expect(
+			migrateSqlite(database, program, { mode: 'check' }),
+		).rejects.toMatchObject({
+			code: 'unsupported-dependency',
+			address: { table: 'employees', object: 'roster' },
+		});
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(
+			database
+				.prepare('SELECT * FROM roster')
+				.all()
+				.map((row) => ({ ...row })),
+		).toStrictEqual([{ id: 1 }]);
+	});
+
+	it('names the view whose filter would acquire a different affinity', async (test) => {
+		const database = fixture(test, { empty: true });
+		database.exec(`
+			CREATE TABLE employees(id INT NOT NULL PRIMARY KEY, score BLOB,
+				CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)));
+			INSERT INTO employees VALUES(1,10);
+			CREATE VIEW roster AS SELECT id FROM employees WHERE score = '10';
+			CREATE VIEW report AS SELECT id FROM roster;
+		`);
+		const program = {
+			schema: schema({
+				employees: { id, score: { type: 'integer', nullable: true } },
+			}),
+		};
+		await expect(
+			migrateSqlite(database, program, { mode: 'check' }),
+		).rejects.toMatchObject({
+			code: 'unsupported-dependency',
+			address: { table: 'employees', object: 'roster' },
+			message: expect.stringContaining('would change SQLite affinity'),
+		});
+		expect(rows(database)).toStrictEqual([{ id: 1, score: 10 }]);
+		expect(database.prepare('SELECT * FROM report').all()).toStrictEqual([]);
+	});
+
+	it('retains the old column in an early replacement and retires it natively after the step', async (test) => {
+		const database = fixture(test);
+		database.exec(
+			"ALTER TABLE employees ADD COLUMN obsolete TEXT; UPDATE employees SET obsolete = 'legacy'; CREATE VIEW roster AS SELECT id, name FROM employees;",
+		);
+		const definition = schema({
+			employees: { id, name: { type: 'text', default: 'New' } },
+		});
+		const migration: SqliteMigrateProgram<typeof definition.definition> = {
+			schema: definition,
+			steps: [
+				{
+					kind: 'once',
+					phase: 'after-generated-ddl',
+					id: 'verify-shift',
+					digest: 'v1',
+					apply: async (tx) =>
+						expect(
+							await tx.select('employees').columns(['id', 'name']).all(),
+						).toStrictEqual([{ id: 1, name: 'Ada' }]),
+				},
+			],
+		};
+		const options = {
+			allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+		};
+		const plan = await migrateSqlite(database, migration, {
+			...options,
+			mode: 'check',
+		});
+		if (plan.kind !== 'would-apply')
+			throw new Error('Expected the staged replacement.');
+		expect(plan.steps).toMatchObject([
+			{ kind: 'rebuild_table', sql: expect.stringContaining('obsolete TEXT') },
+			{ kind: 'application-step', id: 'verify-shift' },
+			{ kind: 'drop_column', table: 'employees', column: 'obsolete' },
+		]);
+		expect(
+			await migrateSqlite(database, migration, {
+				...options,
+				acceptedPlanDigest: plan.planDigest,
+			}),
+		).toStrictEqual({
+			kind: 'applied',
+			unmanagedTables: [],
+			applied: [
+				'rebuild_table:employees',
+				'application-step:verify-shift',
+				'drop_column:employees.obsolete',
+			],
+		});
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		expect(
+			database
+				.prepare('SELECT * FROM roster')
+				.all()
+				.map((row) => ({ ...row })),
+		).toStrictEqual([{ id: 1, name: 'Ada' }]);
+	});
+
+	it('requires the current digest for a late retirement that needs a replacement', async (test) => {
+		const seed = (value: string) => {
+			const database = fixture(test, { empty: true });
+			database.exec(`
+				CREATE TABLE employees(id INT NOT NULL PRIMARY KEY, name TEXT NOT NULL, obsolete TEXT UNIQUE DEFAULT '${value}',
+					CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)));
+				INSERT INTO employees VALUES(1,'Ada','legacy');
+			`);
+			return database;
+		};
+		const active = seed('first');
+		const other = seed('second');
+		const options = {
+			allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+		};
+		const oldPlan = await preview(other, options);
+		const plan = await preview(active, options);
+		expect(plan.steps).toMatchObject([
+			{
+				kind: 'rebuild_table',
+				losses: [
+					{
+						type: 'column',
+						table: 'employees',
+						name: 'obsolete',
+						definition: "obsolete TEXT UNIQUE DEFAULT 'first'",
+					},
+				],
+			},
+		]);
+		await expect(
+			migrateSqlite(active, initial, {
+				...options,
+				acceptedPlanDigest: oldPlan.planDigest,
+			}),
+		).rejects.toMatchObject({ code: 'destructive-plan-not-accepted' });
+		expect(rows(active)).toStrictEqual([
+			{ id: 1, name: 'Ada', obsolete: 'legacy' },
+		]);
+		expect(
+			await migrateSqlite(active, initial, {
+				...options,
+				acceptedPlanDigest: plan.planDigest,
+			}),
+		).toStrictEqual({
+			kind: 'applied',
+			unmanagedTables: [],
+			applied: ['rebuild_table:employees'],
+		});
+		expect(rows(active)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		expect(
+			await migrateSqlite(active, initial, { ...options, mode: 'check' }),
+		).toStrictEqual({ kind: 'no-drift', unmanagedTables: [] });
+	});
+
+	it('names the retired column when the same table needs an early and a late replacement', async (test) => {
+		const database = fixture(test, { empty: true });
+		const starting = schema({
+			employees: {
+				id,
+				name: 'text',
+				obsolete: { type: 'text', nullable: true, unique: true },
+			},
+		});
+		for (const sql of generateDDL(starting.model)) database.exec(sql);
+		database.exec("INSERT INTO employees VALUES(1,'Ada','legacy')");
+		const target = {
+			schema: schema({
+				employees: { id, name: { type: 'text', default: 'New' } },
+			}),
+		};
+		await expect(
+			migrateSqlite(database, target, {
+				mode: 'check',
+				allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+			}),
+		).rejects.toMatchObject({
+			code: 'unsupported-dependency',
+			address: { table: 'employees', object: 'obsolete' },
+			message: expect.stringContaining('Use two migrations'),
+		});
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, name: 'Ada', obsolete: 'legacy' },
+		]);
+	});
+
+	const auto = { ...id, autoIncrement: true } as const;
+	const oldGuard = schema({
+		employees: { id: auto, name: 'text' },
+		events: { id },
+	});
+	const guardProgram = schema({
+		employees: { id: auto, name: { type: 'text', default: 'New' } },
+		events: { id },
+	});
+
+	it.each([null, 9007199254740993n] as const)(
+		'preserves AUTOINCREMENT high water %s exactly',
+		async (sequence) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
+			database.exec("INSERT INTO employees VALUES(1,'Ada')");
+			if (sequence === null)
+				database.exec("DELETE FROM sqlite_sequence WHERE name='employees'");
+			else
+				database
+					.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='employees'")
+					.run(sequence);
+			const outcome = await migrateSqlite(database, { schema: guardProgram });
+			expect(outcome).toStrictEqual({
+				kind: 'applied',
+				applied: ['rebuild_table:employees'],
+				unmanagedTables: [],
+			});
+			const statement = database.prepare(
+				'SELECT name, seq FROM sqlite_sequence ORDER BY name',
+			);
+			statement.setReadBigInts(true);
+			expect(statement.all().map((row) => ({ ...row }))).toStrictEqual(
+				sequence === null ? [] : [{ name: 'employees', seq: sequence }],
+			);
+			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		},
+	);
+
+	it.each([
+		['delete', 'DELETE FROM employees WHERE id = 1', false],
+		['aliased update', 'UPDATE employees SET rowid = 2 WHERE id = 1', false],
+		['replacement', "INSERT OR REPLACE INTO employees VALUES (1,'Bea')", false],
+		['same-value update', 'UPDATE employees SET rowid = 1 WHERE id = 1', true],
+	] as const)(
+		'guards SQLite FK actions during an application %s',
+		async (_name, update, allowed) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
+			database.exec(`
+			PRAGMA recursive_triggers = ON;
+			INSERT INTO employees VALUES(1,'Ada');
+			CREATE TABLE badges(id INT, employee_id INT REFERENCES employees(id) ON DELETE SET NULL ON UPDATE CASCADE);
+			INSERT INTO badges VALUES (1,1);
+			CREATE TRIGGER apply_event AFTER INSERT ON events BEGIN ${update}; END;
+		`);
+			const before = catalogue(database);
+			const program: SqliteMigrateProgram<typeof guardProgram.definition> = {
+				schema: guardProgram,
+				steps: [
+					{
+						kind: 'once',
+						phase: 'before-generated-ddl',
+						id: 'guarded-write',
+						digest: 'v1',
+						apply: async (tx) => {
+							await tx.insert('events').values({ id: 1 }).execute();
+						},
+					},
+				],
+			};
+			const operation = migrateSqlite(database, program);
+			if (allowed) {
+				expect(await operation).toStrictEqual({
+					kind: 'applied',
+					unmanagedTables: ['badges'],
+					applied: [
+						'application-step:guarded-write',
+						'rebuild_table:employees',
+					],
+				});
+				expect(rows(database, 'events')).toStrictEqual([{ id: 1 }]);
+			} else {
+				await expect(operation).rejects.toMatchObject({
+					code: 'application-step-failed',
+					address: { stepId: 'guarded-write' },
+					message: expect.stringContaining('Write the child effects first.'),
+				});
+				expect(catalogue(database)).toStrictEqual(before);
+				expect(rows(database, 'events')).toStrictEqual([]);
+			}
+			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+			expect(rows(database, 'badges')).toStrictEqual([
+				{ id: 1, employee_id: 1 },
+			]);
+			expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
+				1,
+			);
+			expect(
+				database.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table,
+			).toBe(0);
+			expect(
+				database.prepare('PRAGMA recursive_triggers').get()?.recursive_triggers,
+			).toBe(1);
+			expect(
+				database
+					.prepare("SELECT name FROM temp.sqlite_schema WHERE type = 'trigger'")
+					.all(),
+			).toStrictEqual([]);
+		},
+	);
+
+	it.each([false, true] as const)(
+		'uses the parent collation after explicit composite child repair = %s',
+		async (repair) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
+			database.exec(`
+			PRAGMA recursive_triggers = ON;
+			INSERT INTO employees VALUES(1,'Ada');
+			CREATE TABLE projects(code TEXT COLLATE NOCASE, zone INT, PRIMARY KEY (code, zone));
+			CREATE TABLE tickets(id INT, code TEXT, zone INT, FOREIGN KEY(code, zone) REFERENCES projects(code, zone) ON DELETE SET NULL);
+			INSERT INTO projects VALUES('Alpha',1),('Alpha',2);
+			INSERT INTO tickets VALUES(1,'alpha',1),(2,'ALPHA',2);
+			CREATE TRIGGER on_event AFTER INSERT ON events BEGIN
+				${repair ? 'UPDATE tickets SET code=NULL, zone=NULL WHERE id=1;' : ''}
+				DELETE FROM projects WHERE code='Alpha' AND zone=1;
+			END;
+		`);
+			const program: SqliteMigrateProgram<typeof guardProgram.definition> = {
+				schema: guardProgram,
+				steps: [
+					{
+						kind: 'once',
+						phase: 'after-generated-ddl',
+						id: 'retire-project',
+						digest: 'v1',
+						apply: async (tx) => {
+							await tx.insert('events').values({ id: 1 }).execute();
+						},
+					},
+				],
+			};
+			const migration = migrateSqlite(database, program);
+			if (repair) {
+				expect(await migration).toStrictEqual({
+					kind: 'applied',
+					applied: [
+						'rebuild_table:employees',
+						'application-step:retire-project',
+					],
+					unmanagedTables: ['projects', 'tickets'],
+				});
+				expect(rows(database, 'tickets')).toStrictEqual([
+					{ id: 1, code: null, zone: null },
+					{ id: 2, code: 'ALPHA', zone: 2 },
+				]);
+			} else {
+				await expect(migration).rejects.toMatchObject({
+					code: 'application-step-failed',
+					message: expect.stringContaining('Write the child effects first.'),
+				});
+				expect(rows(database, 'tickets')).toStrictEqual([
+					{ id: 1, code: 'alpha', zone: 1 },
+					{ id: 2, code: 'ALPHA', zone: 2 },
+				]);
+			}
+			expect(
+				database.prepare('PRAGMA main.foreign_key_check').all(),
+			).toStrictEqual([]);
+		},
+	);
+
+	it.each([false, true] as const)(
+		'distinguishes a surviving child of a self reference = %s',
+		async (child) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
+			database.exec(`
+			PRAGMA recursive_triggers = ON;
+			INSERT INTO employees VALUES(1,'Ada');
+			CREATE TABLE hierarchy(id INTEGER PRIMARY KEY, parent INT REFERENCES hierarchy(id) ON DELETE RESTRICT);
+			INSERT INTO hierarchy VALUES(1,1);
+			${child ? 'INSERT INTO hierarchy VALUES(2,1);' : ''}
+			CREATE TRIGGER on_event AFTER INSERT ON events BEGIN DELETE FROM hierarchy WHERE id=1; END;
+		`);
+			const program: SqliteMigrateProgram<typeof guardProgram.definition> = {
+				schema: guardProgram,
+				steps: [
+					{
+						kind: 'once',
+						phase: 'before-generated-ddl',
+						id: 'retire-parent',
+						digest: 'v1',
+						apply: async (tx) => {
+							await tx.insert('events').values({ id: 1 }).execute();
+						},
+					},
+				],
+			};
+			const migration = migrateSqlite(database, program);
+			if (child) {
+				await expect(migration).rejects.toMatchObject({
+					code: 'application-step-failed',
+					message: expect.stringContaining('Write the child effects first.'),
+				});
+				expect(rows(database, 'hierarchy')).toStrictEqual([
+					{ id: 1, parent: 1 },
+					{ id: 2, parent: 1 },
+				]);
+			} else {
+				expect(await migration).toStrictEqual({
+					kind: 'applied',
+					applied: [
+						'application-step:retire-parent',
+						'rebuild_table:employees',
+					],
+					unmanagedTables: ['hierarchy'],
+				});
+				expect(rows(database, 'hierarchy')).toStrictEqual([]);
+			}
+		},
+	);
+
+	it('checks deferred child writes before committing the replacement and receipt', async (test) => {
+		const database = fixture(test, { empty: true });
+		for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
+		database.exec(`
+			INSERT INTO employees VALUES(1,'Ada');
+			CREATE TABLE badges(id INT, employee_id INT REFERENCES employees(id));
+			CREATE TRIGGER bad_event AFTER INSERT ON events BEGIN INSERT INTO badges VALUES(2,99); END;
+		`);
+		const before = catalogue(database);
+		let statementFinished = false;
+		const program: SqliteMigrateProgram<typeof guardProgram.definition> = {
+			schema: guardProgram,
+			steps: [
+				{
+					kind: 'once',
+					phase: 'after-generated-ddl',
+					id: 'orphan-badge',
+					digest: 'v1',
+					apply: async (tx) => {
+						await tx.insert('events').values({ id: 1 }).execute();
+						statementFinished = true;
+					},
+				},
+			],
+		};
+		await expect(migrateSqlite(database, program)).rejects.toMatchObject({
+			code: 'migration-failed',
+			address: {
+				table: 'badges',
+				object: 'foreign key 0 referencing "employees"',
+			},
+			message: expect.stringContaining(
+				'Write the child effects explicitly before commit.',
+			),
+		});
+		expect(statementFinished).toBe(true);
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(rows(database, 'badges')).toStrictEqual([]);
+		expect(rows(database, 'events')).toStrictEqual([]);
+	});
+
+	it.each([
+		['TEXT', true, 'different SQLite affinities'],
+		['INT', false, 'enabling recursion could change this application trigger'],
+	] as const)(
+		'refuses an unsafe guard for child type %s and recursion %s',
+		async (type, recursive, reason) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
+			database.exec(`
+			PRAGMA recursive_triggers = ${recursive ? 'ON' : 'OFF'};
+			INSERT INTO employees VALUES(1,'Ada');
+			CREATE TABLE badges(id INT, employee_id ${type} REFERENCES employees(id) ON DELETE SET NULL);
+			INSERT INTO badges VALUES(1,1);
+			CREATE TRIGGER on_event AFTER INSERT ON events BEGIN DELETE FROM employees WHERE id=1; END;
+		`);
+			let invoked = false;
+			const before = catalogue(database);
+			await expect(
+				migrateSqlite(database, {
+					schema: guardProgram,
+					steps: [
+						{
+							kind: 'once',
+							phase: 'before-generated-ddl',
+							id: 'bad-guard',
+							digest: 'v1',
+							apply: async (tx) => {
+								invoked = true;
+								await tx.insert('events').values({ id: 1 }).execute();
+							},
+						},
+					],
+				}),
+			).rejects.toMatchObject({
+				code: 'application-step-failed',
+				message: expect.stringContaining(reason),
+			});
+			expect(invoked).toBe(false);
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database, 'events')).toStrictEqual([]);
+		},
+	);
+
+	it.each([
+		[
+			'create replacement',
+			constants.SQLITE_CREATE_TABLE,
+			'__dbsp_rebuild_1',
+			false,
+		],
+		[
+			'copy and verify rows',
+			constants.SQLITE_INSERT,
+			'__dbsp_rebuild_1',
+			false,
+		],
+		['drop original', constants.SQLITE_DROP_TABLE, 'employees', false],
+		['rename replacement', constants.SQLITE_ALTER_TABLE, 'main', false],
+		['restore index "by_name"', constants.SQLITE_CREATE_INDEX, 'by_name', true],
+		[
+			'restore trigger "remember"',
+			constants.SQLITE_CREATE_TRIGGER,
+			'remember',
+			true,
+		],
+		['restore sequence', constants.SQLITE_DELETE, 'sqlite_sequence', true],
+		['verify retained view', constants.SQLITE_READ, 'roster', true],
+		['foreign_key_check', constants.SQLITE_PRAGMA, 'foreign_key_check', true],
+	] as const)(
+		'rolls back the replacement when SQLite denies %s',
+		async (step, code, name, afterRename) => {
+			const database = fixture({ onTestFinished }, { file: true, empty: true });
+			const options = {
+				employees: { indexes: [{ name: 'by_name', columns: ['name'] }] },
+			};
+			const source = schema({ employees: { id: auto, name: 'text' } }, options);
+			for (const sql of generateDDL(source.model)) database.exec(sql);
+			database.exec(`
+			PRAGMA legacy_alter_table = ON;
+			INSERT INTO employees VALUES (1,'Ada');
+			CREATE TRIGGER remember AFTER INSERT ON employees BEGIN SELECT NEW.id; END;
+				CREATE VIEW roster AS SELECT id, name FROM employees;
+		`);
+			const before = catalogue(database);
+			const target = {
+				schema: schema(
+					{ employees: { id: auto, name: { type: 'text', default: 'New' } } },
+					options,
+				),
+			};
+			let denied = 0;
+			let renaming = false;
+			database.setAuthorizer((action, object) => {
+				if (action === constants.SQLITE_ALTER_TABLE) renaming = true;
+				if (action !== code || object !== name || (afterRename && !renaming))
+					return constants.SQLITE_OK;
+				denied++;
+				return constants.SQLITE_DENY;
+			});
+			try {
+				await expect(migrateSqlite(database, target)).rejects.toMatchObject({
+					code:
+						step === 'verify retained view'
+							? 'unsupported-dependency'
+							: 'migration-failed',
+				});
+			} finally {
+				database.setAuthorizer(null);
+			}
+			expect(denied).toBeGreaterThan(0);
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+			expect(
+				database
+					.prepare('SELECT seq FROM sqlite_sequence WHERE name = ?')
+					.get('employees')?.seq,
+			).toBe(1);
+			expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
+				1,
+			);
+			expect(
+				database.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table,
+			).toBe(1);
+		},
+	);
+
+	it('queues an independent borrower while a replacement has foreign keys suspended', async (test) => {
+		const database = fixture(test);
+		const target = schema({
+			employees: { id, name: { type: 'text', default: 'New' } },
+		});
+		let enter = () => {};
+		const entered = new Promise<void>((resolve) => {
+			enter = resolve;
+		});
+		let release = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const migrating = migrateSqlite(database, {
+			schema: target,
+			steps: [
+				{
+					kind: 'once',
+					phase: 'after-generated-ddl',
+					id: 'hold-replacement',
+					digest: 'v1',
+					apply: async () => {
+						enter();
+						await held;
+						await expect(
+							migrateSqlite(database, { schema: target }, { mode: 'check' }),
+						).rejects.toThrow(
+							'Use the SQLite transaction callback’s tx for this connection.',
+						);
+					},
+				},
+			],
+		});
+		await Promise.race([entered, migrating]);
+		let observed = false;
+		const queued = migrateSqlite(
+			database,
+			{ schema: target },
+			{ mode: 'check' },
+		).finally(() => {
+			observed = true;
+		});
+		const completed = Promise.all([migrating, queued]);
+		try {
+			await Promise.resolve();
+			expect(observed).toBe(false);
+		} finally {
+			release();
+			await completed;
+		}
+		expect(await completed).toStrictEqual([
+			{
+				kind: 'applied',
+				applied: [
+					'rebuild_table:employees',
+					'application-step:hold-replacement',
+				],
+				unmanagedTables: [],
+			},
+			{ kind: 'no-drift', unmanagedTables: [] },
+		]);
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+	});
+
+	it('rereads under the writer when another connection changes the table between modes', async (test) => {
+		const database = fixture(test, { file: true });
+		const file = database
+			.prepare('PRAGMA database_list')
+			.all()
+			.find(({ name }) => name === 'main')?.file;
+		if (typeof file !== 'string') throw new Error('Expected the SQLite file.');
+		const writer = openSqliteDatabase(file);
+		test.onTestFinished(() => writer.close());
+		const target = schema({
+			employees: { id, name: { type: 'text', default: 'New' } },
+		});
+		const events: string[] = [];
+		database.setAuthorizer((action, name, value) => {
+			if (
+				action === constants.SQLITE_PRAGMA &&
+				name === 'foreign_keys' &&
+				value === '0'
+			) {
+				events.push('other writer');
+				writer.exec(
+					'BEGIN IMMEDIATE; ALTER TABLE employees RENAME TO previous_employees;',
+				);
+				for (const sql of generateDDL(target.model)) writer.exec(sql);
+				writer.exec(
+					'INSERT INTO employees SELECT * FROM previous_employees; DROP TABLE previous_employees; COMMIT;',
+				);
+			}
+			return constants.SQLITE_OK;
+		});
+		try {
+			expect(
+				await migrateSqlite(database, {
+					schema: target,
+					steps: [
+						{
+							kind: 'assert',
+							phase: 'before-generated-ddl',
+							id: 'inspect-current',
+							digest: 'v1',
+							inspect: async (tx) => {
+								events.push('inspect');
+								expect(await tx.select('employees').all()).toStrictEqual([
+									{ id: 1, name: 'Ada' },
+								]);
+								return 'healthy' as const;
+							},
+							apply: () => {
+								throw new Error('The healthy step must never run.');
+							},
+						},
+					],
+				}),
+			).toStrictEqual({ kind: 'no-drift', applied: [], unmanagedTables: [] });
+		} finally {
+			database.setAuthorizer(null);
+		}
+		expect(events).toStrictEqual(['other writer', 'inspect']);
+		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(1);
+		expect(
+			database.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table,
+		).toBe(0);
+	});
+
+	it('reports a committed replacement when restoring the connection fails', async (test) => {
+		const database = fixture(test);
+		const target = {
+			schema: schema({
+				employees: { id, name: { type: 'text', default: 'New' } },
+			}),
+		};
+		let denied = false;
+		database.setAuthorizer((action, name, value) => {
+			if (
+				action !== constants.SQLITE_PRAGMA ||
+				name !== 'foreign_keys' ||
+				value !== '1'
+			)
+				return constants.SQLITE_OK;
+			denied = true;
+			return constants.SQLITE_DENY;
+		});
+		try {
+			await expect(migrateSqlite(database, target)).rejects.toMatchObject({
+				code: 'migration-failed',
+				message: expect.stringContaining('migration committed'),
+			});
+		} finally {
+			database.setAuthorizer(null);
+		}
+		expect(denied).toBe(true);
+		expect(database.isTransaction).toBe(false);
+		database.exec('INSERT INTO employees(id) VALUES (2)');
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, name: 'Ada' },
+			{ id: 2, name: 'New' },
+		]);
+		await expect(
+			migrateSqlite(database, target, { mode: 'check' }),
+		).rejects.toThrow('Close this connection');
 	});
 });
