@@ -106,6 +106,9 @@ then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
 Apply refuses if the plan with data losses has
 changed. Changes that require recreating a table throw a named
 `SqliteMigrateRefusalError` with the affected table or object.
+On an existing table, adding or removing a column named `rowid`, `oid`, or
+`_rowid_` is refused because it can change which field an existing definition
+reads.
 
 A step needs an `id`, a `digest`, and a `phase` of `before-generated-ddl`
 or `after-generated-ddl`. The `after-generated-ddl` phase runs before the
@@ -114,7 +117,9 @@ supplies read-only `inspect(tx)`, returning `healthy` or `unhealthy`. An
 unhealthy assertion runs its repair and is inspected again before commit.
 The table `__dbsp_migration_steps` is reserved for receipts. Use a new step
 ID when changing a recorded step's digest. The step's ORM sees the supplied
-schema. When a step needs data from a table or column being retired, transfer
+schema. Migration captures the model, default filter map, and step descriptors
+at entry. The application owns the values inside its filters and callbacks.
+When a step needs data from a table or column being retired, transfer
 that data in a migration whose schema still declares the source, then retire
 the source in a separate migration.
 

@@ -429,7 +429,7 @@ describe('SQLite migration', () => {
 		});
 	});
 
-	it('captures the default filters used by an application callback', async (test) => {
+	it('captures the default filter map used by an application callback', async (test) => {
 		const database = fixture(test);
 		database.exec("INSERT INTO employees VALUES (2, 'Bea')");
 		const definition = schema({ employees: { id, name: 'text' } }, undefined, {
@@ -511,50 +511,45 @@ describe('SQLite migration', () => {
 		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
 	});
 
-	it.each(['add', 'drop'] as const)(
-		'preserves the meaning of a retained rowid CHECK on column %s',
-		async (operation) => {
+	it.each([
+		['add', 'rowid'],
+		['drop', 'rowid'],
+		['add', '_rowid_'],
+		['drop', '_rowid_'],
+		['add', 'oid'],
+		['drop', 'oid'],
+	] as const)(
+		'refuses to %s the rowid spelling %s on an existing table',
+		async (operation, alias) => {
 			const database = fixture({ onTestFinished }, { empty: true });
-			const constraints = {
+			const withAlias = schema({
 				employees: {
-					checkConstraints: [{ name: 'positive', expression: 'rowid > 0' }],
+					id,
+					name: 'text',
+					[alias]: { type: 'text', nullable: true },
 				},
-			};
-			const before = schema({ employees: { id, name: 'text' } }, constraints);
-			const withAlias = schema(
-				{
-					employees: {
-						id,
-						name: 'text',
-						rowid: { type: 'text', nullable: true },
-					},
-				},
-				constraints,
-			);
-			const old = operation === 'add' ? before : withAlias;
+			});
+			const old = operation === 'add' ? initialSchema : withAlias;
 			for (const sql of generateDDL(old.model)) database.exec(sql);
-			if (operation === 'add')
-				database.exec("INSERT INTO employees (id, name) VALUES (1, 'Ada')");
-			else
-				database.exec(
-					"INSERT INTO employees (_rowid_, id, name, rowid) VALUES (-1, 1, 'Ada', 1)",
-				);
+			database.exec("INSERT INTO employees (id, name) VALUES (1, 'Ada')");
 			const catalogueBefore = catalogue(database);
-			const check =
-				operation === 'add'
-					? migrateSqlite(database, { schema: withAlias }, { mode: 'check' })
-					: migrateSqlite(
-							database,
-							{ schema: before },
-							{
-								mode: 'check',
-								allowDropColumns: [{ table: 'employees', column: 'rowid' }],
-							},
-						);
-			await expect(check).rejects.toMatchObject({
-				address: { table: 'employees', object: 'positive' },
+			const program = operation === 'add' ? { schema: withAlias } : initial;
+			const removal =
+				operation === 'drop'
+					? { allowDropColumns: [{ table: 'employees', column: alias }] }
+					: {};
+			await expect(
+				migrateSqlite(database, program, { mode: 'check', ...removal }),
+			).rejects.toMatchObject({
+				code: 'unsupported-change',
+				address: { table: 'employees', object: alias },
 			});
 			expect(catalogue(database)).toStrictEqual(catalogueBefore);
+			expect(rows(database)).toStrictEqual([
+				operation === 'add'
+					? { id: 1, name: 'Ada' }
+					: { id: 1, name: 'Ada', [alias]: null },
+			]);
 		},
 	);
 
@@ -607,17 +602,27 @@ describe('SQLite migration', () => {
 		]);
 	});
 
-	it('reports the unmanaged virtual table without its private shadow tables', async (test) => {
+	it('reports an external FTS content table among the retained tables', async (test) => {
 		const database = fixture(test);
 		database.exec(
-			"CREATE VIRTUAL TABLE articles USING fts5(title); INSERT INTO articles VALUES('Ada'); CREATE TABLE ordinary_data(id INT);",
+			"CREATE TABLE articles_content(id INTEGER PRIMARY KEY, title TEXT NOT NULL); INSERT INTO articles_content VALUES (1, 'Ada'); CREATE VIRTUAL TABLE articles USING fts5(title, content='articles_content');",
 		);
 		expect(
 			await migrateSqlite(database, initial, { mode: 'check' }),
 		).toStrictEqual({
 			kind: 'no-drift',
-			unmanagedTables: ['articles', 'ordinary_data'],
+			unmanagedTables: [
+				'articles',
+				'articles_config',
+				'articles_content',
+				'articles_data',
+				'articles_docsize',
+				'articles_idx',
+			],
 		});
+		expect(rows(database, 'articles_content')).toStrictEqual([
+			{ id: 1, title: 'Ada' },
+		]);
 	});
 
 	it('names a kept table CHECK before proposing removal of its column', async (test) => {
@@ -657,23 +662,141 @@ describe('SQLite migration', () => {
 		]);
 	});
 
-	it('names an unresolved inbound FK before proposing a column removal', async (test) => {
-		const database = fixture(test);
-		database.exec(
-			'ALTER TABLE employees ADD COLUMN obsolete TEXT; CREATE TABLE child(value TEXT REFERENCES employees(unknown));',
-		);
+	it.each(['unknown', 'name'] as const)(
+		'names an unresolved inbound FK to %s before proposing a column removal',
+		async (parentColumn) => {
+			const database = fixture({ onTestFinished });
+			database.exec(
+				`ALTER TABLE employees ADD COLUMN obsolete TEXT; CREATE TABLE child(value TEXT REFERENCES employees(${parentColumn}));`,
+			);
+			await expect(
+				migrateSqlite(database, initial, {
+					mode: 'check',
+					allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+				}),
+			).rejects.toMatchObject({
+				code: 'unsupported-dependency',
+				address: { table: 'employees', object: 'child' },
+				message: expect.stringContaining(`("${parentColumn}")`),
+			});
+			expect(rows(database)).toStrictEqual([
+				{ id: 1, name: 'Ada', obsolete: null },
+			]);
+		},
+	);
+
+	it('allows a CHECK string literal that spells a retired column', async (test) => {
+		const database = fixture(test, { empty: true });
+		database.exec(`
+			CREATE TABLE employees(id INT NOT NULL PRIMARY KEY, name TEXT NOT NULL,
+				obsolete TEXT, CONSTRAINT current_name CHECK (name <> 'obsolete'),
+				CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)));
+			INSERT INTO employees VALUES (1, 'Ada', 'old');
+		`);
+		const program = {
+			schema: schema(
+				{ employees: { id, name: 'text' } },
+				{
+					employees: {
+						checkConstraints: [
+							{ name: 'current_name', expression: "name <> 'obsolete'" },
+						],
+					},
+				},
+			),
+		};
+		const options = {
+			allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+		};
+		const plan = await migrateSqlite(database, program, {
+			...options,
+			mode: 'check',
+		});
+		if (plan.kind !== 'would-apply')
+			throw new Error('Expected the opted-in removal.');
+		expect(
+			await migrateSqlite(database, program, {
+				...options,
+				acceptedPlanDigest: plan.planDigest,
+			}),
+		).toStrictEqual({
+			kind: 'applied',
+			applied: ['drop_column:employees.obsolete'],
+			unmanagedTables: [],
+		});
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		expect(() =>
+			database.exec("INSERT INTO employees VALUES (2, 'obsolete')"),
+		).toThrow('current_name');
+	});
+
+	it('protects the index used by a trigger until its owning table is retired', async (test) => {
+		const database = fixture(test, { empty: true });
+		database.exec(`
+			CREATE TABLE employees(id INT NOT NULL PRIMARY KEY ON CONFLICT REPLACE, name TEXT NOT NULL,
+				CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)));
+			CREATE INDEX old_idx ON employees(name);
+			CREATE TABLE retired(id INTEGER REFERENCES employees(id) ON DELETE CASCADE);
+			CREATE TRIGGER on_retirement AFTER DELETE ON retired BEGIN
+				SELECT id FROM employees INDEXED BY old_idx;
+			END;
+			INSERT INTO employees VALUES (1, 'Ada');
+			INSERT INTO retired VALUES (1);
+		`);
+		const program: SqliteMigrateProgram<typeof initialSchema.definition> = {
+			schema: initialSchema,
+			steps: [
+				{
+					kind: 'once',
+					phase: 'after-generated-ddl',
+					id: 'replace-employee',
+					digest: 'v1',
+					apply: async (tx) => {
+						await tx
+							.insert('employees')
+							.values({ id: 1, name: 'Bea' })
+							.execute();
+					},
+				},
+			],
+		};
+		const before = catalogue(database);
 		await expect(
-			migrateSqlite(database, initial, {
+			migrateSqlite(database, program, {
 				mode: 'check',
-				allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+				allowDropTables: ['retired'],
 			}),
 		).rejects.toMatchObject({
 			code: 'unsupported-dependency',
-			address: { table: 'employees', object: 'child' },
-			message: expect.stringContaining('unknown'),
+			address: { table: 'employees', object: 'on_retirement' },
 		});
-		expect(rows(database)).toStrictEqual([
-			{ id: 1, name: 'Ada', obsolete: null },
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		expect(rows(database, 'retired')).toStrictEqual([{ id: 1 }]);
+	});
+
+	it('lists candidate keys when SQLite cannot identify which self FK blocked retirement', async (test) => {
+		const database = fixture(test);
+		database.exec(`
+			CREATE TABLE retired(id INTEGER PRIMARY KEY,
+				r1 INTEGER REFERENCES retired(id) ON DELETE RESTRICT,
+				r2 INTEGER REFERENCES retired(id) ON DELETE RESTRICT);
+			INSERT INTO retired VALUES(1,NULL,NULL),(2,1,NULL);
+		`);
+		const options = { allowDropTables: ['retired'] };
+		const plan = await preview(database, options);
+		await expect(
+			migrateSqlite(database, initial, {
+				...options,
+				acceptedPlanDigest: plan.planDigest,
+			}),
+		).rejects.toMatchObject({
+			address: { table: 'retired', object: undefined },
+			message: expect.stringMatching(/candidate foreign keys: .*"r2".*"r1"/),
+		});
+		expect(rows(database, 'retired')).toStrictEqual([
+			{ id: 1, r1: null, r2: null },
+			{ id: 2, r1: 1, r2: null },
 		]);
 	});
 

@@ -3,10 +3,10 @@ import type { CheckConstraintIR, IndexIR, ModelIR, TableIR } from '@dbsp/types';
 import { compareSqliteCatalogue, type SqliteSchemaDiff } from './compare.js';
 import { addColumnDefinition, type schemaStatements } from './ddl.js';
 import {
+	hasUniqueKey,
 	introspect,
 	primaryColumns,
 	type SqliteIntrospectedModel,
-	sqliteNativeTables,
 } from './introspect.js';
 import {
 	type SqliteMigrateDdlStep,
@@ -20,12 +20,14 @@ import {
 	quoteText,
 	readTableSql,
 	sqliteName,
+	sqlMentionsColumn,
 	sqlMentionsName,
 	sqlUsesIndex,
 	tableColumnDefinitions,
 } from './sql.js';
 
 export const RECEIPT_TABLE = '__dbsp_migration_steps';
+const ROWID_NAMES = ['rowid', '_rowid_', 'oid'];
 
 type Change = SqliteSchemaDiff['changes'][number];
 type CatalogObject = {
@@ -107,6 +109,15 @@ function checkExact(expected: string, name: string, table: string): void {
 		);
 }
 
+function refuseRowidChange(table: string, column: string): void {
+	if (ROWID_NAMES.includes(sqliteName(column)))
+		unsupported(
+			table,
+			`SQLite migration cannot add or remove a rowid spelling on existing table ${quoteIdentifier(table)}: ${quoteIdentifier(column)}. Use a new table with a different column name.`,
+			column,
+		);
+}
+
 function tableRemovals(
 	options: SqliteMigrateOptions,
 	wanted: ReadonlyMap<string, TableIR>,
@@ -184,6 +195,7 @@ function columnRemovals(
 		);
 		if (!physical) continue;
 		checkExact(column, physical, table);
+		refuseRowidChange(table, column);
 		const definitions = tableColumnDefinitions(facts.sql);
 		const definition = definitions.get(columnKey);
 		if (definition === undefined)
@@ -199,7 +211,9 @@ function columnRemovals(
 			if (match !== -1) retainedChecks.splice(match, 1);
 		}
 		for (const check of retainedChecks) {
-			if (sqlMentionsName(check.expression.slice('CHECK ('.length, -1), column))
+			if (
+				sqlMentionsColumn(check.expression.slice('CHECK ('.length, -1), column)
+			)
 				dependent(
 					table,
 					check.name ?? column,
@@ -209,9 +223,10 @@ function columnRemovals(
 		for (const check of checks) {
 			const expression = check.expression.slice('CHECK ('.length, -1);
 			if (
-				!sqlMentionsName(expression, column) ||
-				['rowid', '_rowid_', 'oid'].some(
-					(alias) => alias !== columnKey && sqlMentionsName(expression, alias),
+				!sqlMentionsColumn(expression, column) ||
+				ROWID_NAMES.some(
+					(alias) =>
+						alias !== columnKey && sqlMentionsColumn(expression, alias),
 				)
 			)
 				dependent(
@@ -227,9 +242,9 @@ function columnRemovals(
 			).checks;
 			if (
 				retainedChecks.some(({ expression }) =>
-					sqlMentionsName(expression, column),
+					sqlMentionsColumn(expression, column),
 				) ||
-				checks.some(({ expression }) => sqlMentionsName(expression, other))
+				checks.some(({ expression }) => sqlMentionsColumn(expression, other))
 			)
 				dependent(
 					table,
@@ -297,16 +312,11 @@ function verifyIndexDependencies(
 	objects: readonly CatalogObject[],
 	table: string,
 	index: string,
-	dropping: ReadonlySet<string>,
 ) {
 	for (const object of objects) {
 		if (object.type !== 'view' && object.type !== 'trigger') continue;
-		if (
-			object.type === 'trigger' &&
-			object.scope === 'main' &&
-			dropping.has(sqliteName(object.tbl_name))
-		)
-			continue;
+		// Retirement runs after application steps. These triggers can still run
+		// after ordinary DDL removes an index.
 		if (object.sql === null || sqlUsesIndex(object.sql, index))
 			dependent(
 				table,
@@ -386,12 +396,6 @@ function verifyColumnReferences(
 			'Cannot verify the SQLite table definition for column removal.',
 			removed.column,
 		);
-	const primary = primaryColumns(table).some(
-		(name) => sqliteName(name) === column,
-	);
-	const parentColumns = new Set(
-		table.columns.map(({ name }) => sqliteName(name)),
-	);
 	for (const [source, targets] of observed.foreignKeyReferences) {
 		if (dropping.has(sqliteName(source))) continue;
 		if (targets && !targets.some((target) => sqliteName(target) === key))
@@ -400,22 +404,37 @@ function verifyColumnReferences(
 			const keys = database
 				.prepare(`PRAGMA main.foreign_key_list(${quoteText(source)})`)
 				.all();
-			let referenced = false;
+			const keysById = new Map<number, (string | null)[]>();
 			for (const fk of keys) {
-				if (typeof fk.table !== 'string' || sqliteName(fk.table) !== key)
+				if (
+					typeof fk.table !== 'string' ||
+					sqliteName(fk.table) !== key ||
+					typeof fk.id !== 'number' ||
+					(fk.to !== null && typeof fk.to !== 'string')
+				)
 					continue;
-				if (typeof fk.to === 'string' && !parentColumns.has(sqliteName(fk.to)))
+				const components = keysById.get(fk.id);
+				if (components) components.push(fk.to);
+				else keysById.set(fk.id, [fk.to]);
+			}
+			let referenced = false;
+			for (const components of keysById.values()) {
+				const implicit = components.every((name) => name === null);
+				const parentKey = implicit
+					? primaryColumns(table)
+					: components.filter((name) => name !== null);
+				if (
+					parentKey.length !== components.length ||
+					!hasUniqueKey(table, parentKey)
+				)
 					dependent(
 						removed.table,
 						source,
-						`SQLite table ${quoteIdentifier(source)} references unknown parent column ${quoteIdentifier(fk.to)} on ${quoteIdentifier(removed.table)}.`,
+						`SQLite table ${quoteIdentifier(source)} references an unresolved key on ${quoteIdentifier(removed.table)}${implicit ? ' (implicit primary key)' : ` (${parentKey.map(quoteIdentifier).join(', ')})`}.`,
 					);
-				referenced ||=
-					fk.to === null
-						? primary
-						: typeof fk.to === 'string' && sqliteName(fk.to) === column;
+				referenced ||= parentKey.some((name) => sqliteName(name) === column);
 			}
-			if (!referenced) continue;
+			if (keysById.size > 0 && !referenced) continue;
 		}
 		dependent(
 			removed.table,
@@ -478,11 +497,6 @@ export function planNativeMigration(
 	const retained = unmanaged
 		.filter(([key]) => !dropping.has(key))
 		.map(([, object]) => object.name);
-	const shadows = new Set(
-		(sqliteNativeTables(database) ?? [])
-			.filter(({ type }) => type === 'shadow')
-			.map(({ name }) => sqliteName(name)),
-	);
 	const diff = compareSqliteCatalogue(model, observed, [
 		...retained,
 		RECEIPT_TABLE,
@@ -540,7 +554,7 @@ export function planNativeMigration(
 						'SQLite migration could not verify the index definition for removal.',
 						object,
 					);
-				verifyIndexDependencies(objects, table, lost.name, dropping);
+				verifyIndexDependencies(objects, table, lost.name);
 				indexDrops.push({
 					kind,
 					table,
@@ -576,6 +590,7 @@ export function planNativeMigration(
 					'SQLite migration could not resolve the declared column.',
 					column,
 				);
+			refuseRowidChange(table, field.name);
 			if (
 				field.unique ||
 				primaryColumns(declaration).some(
@@ -588,22 +603,6 @@ export function planNativeMigration(
 					field.name,
 				);
 			const definition = addColumnDefinition(table, field);
-			const facts = observed.sqlite.get(table);
-			if (
-				facts?.sql &&
-				!facts.withoutRowid &&
-				['rowid', '_rowid_', 'oid'].includes(sqliteName(field.name))
-			) {
-				const check = readTableSql(facts.sql).checks.find(({ expression }) =>
-					sqlMentionsName(expression, field.name),
-				);
-				if (check)
-					dependent(
-						table,
-						check.name ?? field.name,
-						`Adding ${quoteIdentifier(field.name)} would change a retained SQLite rowid CHECK. Change the constraint before adding the column.`,
-					);
-			}
 			if (
 				observed.sqlite.get(table)?.strict &&
 				!['int', 'integer', 'real', 'text', 'blob', 'any'].includes(
@@ -727,7 +726,7 @@ export function planNativeMigration(
 	return {
 		ordinary,
 		removals,
-		unmanagedTables: retained.filter((name) => !shadows.has(sqliteName(name))),
+		unmanagedTables: retained,
 	};
 }
 
@@ -754,13 +753,20 @@ export function executeNativeStep(
 		// SQLite implements RESTRICT with an internal trigger (extended code 1811).
 		const code =
 			cause instanceof Error && 'errcode' in cause ? cause.errcode : undefined;
-		const foreignKey =
+		const candidates =
 			step.selfRestrictions && (code === 787 || code === 1811)
-				? step.selfRestrictions.join(', ')
-				: undefined;
+				? step.selfRestrictions
+				: [];
+		const foreignKey = candidates.length === 1 ? candidates[0] : undefined;
+		const diagnostic =
+			candidates.length > 1
+				? ` (candidate foreign keys: ${candidates.join(', ')})`
+				: foreignKey === undefined
+					? ''
+					: ` (${foreignKey})`;
 		throw new SqliteMigrateRefusalError(
 			'migration-failed',
-			`SQLite ${step.kind} failed on ${quoteIdentifier(step.table)}: ${cause instanceof Error ? cause.message : String(cause)}${foreignKey ? ` (${foreignKey})` : ''}`,
+			`SQLite ${step.kind} failed on ${quoteIdentifier(step.table)}: ${cause instanceof Error ? cause.message : String(cause)}${diagnostic}`,
 			{ table: step.table, object: foreignKey ?? step.column ?? step.object },
 			{ cause },
 		);

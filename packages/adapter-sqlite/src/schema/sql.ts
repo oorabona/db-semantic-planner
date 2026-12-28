@@ -186,6 +186,18 @@ export function sqlMentionsName(sql: string, name: string): boolean {
 	);
 }
 
+export function sqlMentionsColumn(expression: string, name: string): boolean {
+	const tokens = tokenize(expression);
+	const key = sqliteName(name);
+	return tokens.some(
+		(token, index) =>
+			token.kind !== 'punctuation' &&
+			// A single-quoted token after a qualifier can name a column.
+			(token.kind !== 'string' || punctuation(tokens[index - 1], '.')) &&
+			sqliteName(token.value) === key,
+	);
+}
+
 export function sqlUsesIndex(sql: string, name: string): boolean {
 	const tokens = tokenize(sql);
 	const key = sqliteName(name);
