@@ -1614,20 +1614,30 @@ export function compileSqliteRead<T>(
 ): {
 	query: CompiledQuery<T>;
 	projection: SqliteReadProjection;
+	ast: { SelectStmt: SelectStatement };
 	requiresWriter: boolean;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
 	const deps = compilerDeps(options);
-	let projection: SqliteReadProjection | undefined;
+	let lowered:
+		| { projection: SqliteReadProjection; ast: { SelectStmt: SelectStatement } }
+		| undefined;
 	const query = compileSelect<T>(plan, options, {
 		...deps,
 		prepareRead: (read) =>
-			prepareSqliteRead(read, deps, undefined, read === plan, (result) => {
-				if (read === plan) projection = result;
-			}),
+			prepareSqliteRead(
+				read,
+				deps,
+				undefined,
+				read === plan,
+				(projection, ast) => {
+					if (read === plan && 'SelectStmt' in ast)
+						lowered = { projection, ast };
+				},
+			),
 	});
-	if (!projection) throw new Error('Missing compiled SQLite read projection.');
-	return { query, projection, requiresWriter: plan.intent?.lock !== undefined };
+	if (!lowered) throw new Error('Missing compiled SQLite read projection.');
+	return { query, ...lowered, requiresWriter: plan.intent?.lock !== undefined };
 }
 
 function readBinding(

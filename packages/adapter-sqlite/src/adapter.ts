@@ -10,7 +10,9 @@ import type {
 	Dump,
 	DumpMeta,
 	InsertIntent,
+	ModelIR,
 	PlanReport,
+	SetOperationIntent,
 	TransactionOptions,
 } from '@dbsp/types';
 import {
@@ -27,6 +29,7 @@ import {
 } from './query.js';
 import { readSqliteRows, type SqliteReadProjection } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
+import { compileSqliteUnionAll } from './union-all.js';
 import type { SqliteValue } from './values/encode.js';
 
 type BoundStatement = {
@@ -131,11 +134,19 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		const { query, projection } = compileSqliteCteRead<T>(intent, options);
 		return this.capture(query, projection);
 	}
-	compileSetOperation = () =>
-		deferredRead(
-			'Set operation',
-			'Run the reads separately and compare or deduplicate the rows in your application.',
+	compileSetOperation<T>(
+		intent: SetOperationIntent,
+		model: ModelIR,
+		options?: CompileOptions,
+	): CompiledQuery<T> {
+		const { query, projection } = compileSqliteUnionAll<T>(
+			intent,
+			model,
+			this,
+			options,
 		);
+		return this.capture(query, projection);
+	}
 	compileSelectExpression = () => deferredRead('Standalone SQL expression');
 
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {
