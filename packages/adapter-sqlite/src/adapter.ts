@@ -25,6 +25,7 @@ import {
 	deferredWrite,
 } from './query.js';
 import { readSqliteRows } from './read.js';
+import { refuseSqliteSchema } from './refusals.js';
 import type { SqliteValue } from './values/encode.js';
 
 type BoundStatement = {
@@ -114,7 +115,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	compileUpsert = () => deferredWrite('UPSERT');
 	compileUpsertFrom = () => deferredWrite('UPSERT from a query');
 	compileRecursive = () => deferredRead('Recursive query');
-	compileCteQuery = () => deferredRead('Batch values used as a table');
+	compileCteQuery = () => deferredRead('Common table expression');
 	compileSetOperation = () => deferredRead('Set operation');
 	compileSelectExpression = () => deferredRead('Standalone SQL expression');
 
@@ -207,7 +208,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	}
 
 	withSchema(): never {
-		throw new Error('Use the SQLite main database without withSchema().');
+		return refuseSqliteSchema();
 	}
 
 	validateIdentifier(value: string, type: string): void {

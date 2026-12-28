@@ -137,6 +137,7 @@ function walkQuery(
 ): void {
 	if (path.has(query)) return;
 	path.add(query);
+	if (inBody && matches(query)) onHit(query);
 	const visit = (child: unknown) =>
 		walk(child, inBody, path, matches, onHit, opaqueDataArgs);
 	if (own(query, 'kind') === 'setOperation') {
@@ -175,9 +176,13 @@ function walkQuery(
 		const columns = own(select, 'columns');
 		if (Array.isArray(columns)) visit(columns);
 		const aggregates = own(select, 'aggregates');
-		if (Array.isArray(aggregates))
-			for (const aggregate of items(aggregates))
-				if (isObject(aggregate)) visit(own(aggregate, 'filter'));
+		if (Array.isArray(aggregates)) {
+			for (const aggregate of items(aggregates)) {
+				if (!isObject(aggregate)) continue;
+				if (inBody && matches(aggregate)) onHit(aggregate);
+				visit(own(aggregate, 'filter'));
+			}
+		}
 	}
 	const orderBy = own(query, 'orderBy');
 	if (Array.isArray(orderBy))
@@ -217,46 +222,26 @@ export function forEachTypedFunctionArgs(
 	isQuery: boolean,
 	visit: (args: unknown) => void,
 ): void {
-	const matches = (node: Node): boolean =>
-		own(node, 'kind') === 'function' &&
-		issuedValueMark(node, EXPRESSION_BRAND) !== true;
-	const onHit = (node: Node): void => visit(own(node, 'args'));
-	if (isQuery && isObject(value))
-		walkQuery(value, true, new Set(), matches, onHit, true);
-	else walk(value, true, new Set(), matches, onHit, true);
+	forEachIntentNode(value, isQuery, (node) => {
+		if (
+			own(node, 'kind') === 'function' &&
+			issuedValueMark(node, EXPRESSION_BRAND) !== true
+		) {
+			visit(own(node, 'args'));
+		}
+	});
 }
 
-/** Visit authored and resolved capability expressions, excluding bound data. */
-export function forEachCapabilityExpression(
+/** Visit authored or resolved syntax with bound values kept opaque. */
+export function forEachIntentNode(
 	value: unknown,
 	isQuery: boolean,
-	visit: (kind: 'array' | 'window') => void,
+	visit: OnHit,
 ): void {
-	const feature = (node: Node): 'array' | 'window' | undefined => {
-		const kind = own(node, 'kind');
-		if (kind === 'window') return 'window';
-		const name = own(node, 'name');
-		const typeName = own(node, 'typeName');
-		if (
-			kind === 'array' ||
-			kind === 'unnestCte' ||
-			(kind === 'cast' &&
-				typeof typeName === 'string' &&
-				typeName.endsWith('[]')) ||
-			((kind === 'customFn' || kind === 'call') &&
-				typeof name === 'string' &&
-				['array_agg', 'pg_catalog.array_agg'].includes(name.toLowerCase()))
-		)
-			return 'array';
-	};
-	const matches = (node: Node) => feature(node) !== undefined;
-	const onHit = (node: Node) => {
-		const kind = feature(node);
-		if (kind !== undefined) visit(kind);
-	};
+	const matches = () => true;
 	if (isQuery && isObject(value))
-		walkQuery(value, true, new Set(), matches, onHit, true);
-	else walk(value, true, new Set(), matches, onHit, true);
+		walkQuery(value, true, new Set(), matches, visit, true);
+	else walk(value, true, new Set(), matches, visit, true);
 }
 
 /** A node core resolves from its origin: a `pathRef` leaf or quantifier, or a callback node. */

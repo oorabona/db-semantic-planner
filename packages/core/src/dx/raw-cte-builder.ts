@@ -48,7 +48,6 @@ import {
 	type QueryBuilderImpl,
 } from './query-builder.js';
 import type { AnyQueryBuilder } from './query-builder-types.js';
-import { assertExpressionSupport } from './query-capabilities.js';
 import { explicitWhereCondition } from './read-condition.js';
 import { readHooksOf, runStatementRead } from './read-with-hooks.js';
 import type { DefaultFilters, RefDefinition } from './schema.js';
@@ -308,7 +307,6 @@ export class RawCteQueryBuilder<TResult = unknown> {
 						...(this.model !== undefined && { model: this.model }),
 					}
 				: undefined;
-		assertExpressionSupport(adapter, intent, true);
 		const compiled: CompiledQuery = adapter.compileCteQuery(
 			intent,
 			compileOptions,
@@ -341,10 +339,7 @@ export class RawCteQueryBuilder<TResult = unknown> {
 			rawIntent: intent.query,
 			resultType: 'all',
 			schemaName: this.schemaName,
-			compile: () => {
-				assertExpressionSupport(adapter, intent, true);
-				return adapter.compileCteQuery<TResult>(intent, compileOptions);
-			},
+			compile: () => adapter.compileCteQuery<TResult>(intent, compileOptions),
 			execute: (compiled) =>
 				executeCompiledQuery(
 					adapter,

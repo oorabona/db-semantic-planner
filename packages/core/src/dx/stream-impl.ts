@@ -27,7 +27,6 @@ import {
 	withReentrancyGuard,
 } from './hooks.js';
 import type { QueryBuilderImpl } from './query-builder.js';
-import { compileReadIntent } from './query-capabilities.js';
 import type { StreamOptions } from './types.js';
 
 function createUnsupportedStreamingError(): ExecutionError {
@@ -209,11 +208,7 @@ export function stream<TResult>(
 					if (schemaName !== undefined) {
 						compileOptions.schemaName = schemaName;
 					}
-					const compiled = compileReadIntent<TResult>(
-						adapter,
-						planReport,
-						compileOptions,
-					);
+					const compiled = adapter.compile<TResult>(planReport, compileOptions);
 					compiledQuery = compiled;
 					capturedDump = adapter.createDump(planReport, compiled);
 					if (
@@ -233,11 +228,7 @@ export function stream<TResult>(
 					if (schemaName !== undefined) {
 						compileOptions.schemaName = schemaName;
 					}
-					const compiled = compileReadIntent<TResult>(
-						adapter,
-						planReport,
-						compileOptions,
-					);
+					const compiled = adapter.compile<TResult>(planReport, compileOptions);
 					compiledQuery = compiled;
 					capturedDump = adapter.createDump(planReport, compiled);
 					if (

@@ -134,6 +134,7 @@ export type {
 	TableReaddressDeclaration,
 } from './model-ir.js';
 export { inspectMutationRows } from './mutation-rows.js';
+export { forEachIntentNode } from './path-ref-scan.js';
 export {
 	assertRecursiveEmitNotSet,
 	normalizeRecursiveIncludeOptions,

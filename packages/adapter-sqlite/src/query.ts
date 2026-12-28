@@ -5,6 +5,7 @@ import {
 	defaultFkDerivation,
 	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
+import { InvalidOperationError } from '@dbsp/core';
 import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
 import {
 	type ColumnIR,
@@ -19,6 +20,11 @@ import {
 import { isIssuedValue } from '@dbsp/types/internal';
 import { sqliteCompilerDialect } from './dialect.js';
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
+import {
+	checkSqliteAssignment,
+	checkSqliteCompileSchema,
+	checkSqliteExpressions,
+} from './refusals.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeSqliteValue } from './values/encode.js';
 
@@ -37,9 +43,6 @@ function compilerInput(options: CompileOptions | undefined, tableName: string) {
 		throw new Error(
 			'Compile SQLite queries through an ORM with a declared table.',
 		);
-	if (options?.schemaName !== undefined && options.schemaName !== 'main') {
-		deferredRead('Schema selection');
-	}
 	const declaredNames = sqliteDeclaredNames(model);
 
 	const column = (field: string, projectedColumn?: ColumnIR): ColumnIR => {
@@ -202,8 +205,12 @@ export function compileSqliteRead<T>(
 	table: TableIR;
 	requiresWriter: boolean;
 } {
-	const { table, column, deps } = compilerInput(options, plan.rootTable);
+	checkSqliteCompileSchema(options?.schemaName);
 	const { intent, execution } = plan;
+	checkSqliteExpressions(intent, true);
+	// Execution includes predicates introduced by planning, such as default filters.
+	checkSqliteExpressions(execution);
+	const { table, column, deps } = compilerInput(options, plan.rootTable);
 	const requiresWriter = intent.lock !== undefined;
 	if (intent.lock && intent.lock.strength !== 'forUpdate')
 		throw new Error('Use forUpdate() for locking reads on SQLite.');
@@ -215,8 +222,7 @@ export function compileSqliteRead<T>(
 		intent.groupBy?.length ||
 		intent.having ||
 		intent.existsWrap ||
-		intent.countWrap ||
-		intent.batchValuesSource
+		intent.countWrap
 	) {
 		deferredRead('Derived read');
 	}
@@ -279,24 +285,28 @@ export function compileSqliteInsert(
 	intent: InsertIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
-	const { column, deps } = compilerInput(options, intent.table);
 	const row = intent.values[0];
-	if (
-		!row ||
-		intent.values.length !== 1 ||
-		intent.matchInput ||
-		intent.returning?.length
-	) {
+	if (!row || intent.values.length !== 1 || intent.matchInput) {
 		return deferredWrite('Insert beyond one row of scalar assignments');
 	}
+	checkSqliteCompileSchema(options?.schemaName);
+	if (intent.returning?.length || intent.returningItems?.length) {
+		throw new InvalidOperationError(
+			'insert',
+			'RETURNING is not supported by this adapter. Run the mutation without requesting returned columns.',
+		);
+	}
+	const { column, deps } = compilerInput(options, intent.table);
 	const fields = Object.entries(row);
 	if (fields.length === 0)
 		return deferredWrite('An insert with no explicit assignments');
+	for (const [, value] of fields) checkSqliteAssignment(value);
 	const encoded = Object.fromEntries(
 		fields.map(([field, value]) => {
 			const input = unwrapIssuedParamIntent(value);
-			if (input === value && isIssuedValue(input))
+			if (input === value && isIssuedValue(input)) {
 				return deferredWrite('An insert expression');
+			}
 			return [field, encodeSqliteValue(column(field), input)];
 		}),
 	);

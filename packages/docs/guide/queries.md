@@ -6,14 +6,10 @@ title: Queries
 
 `@dbsp/core` provides a fluent, immutable query builder that compiles your intent into optimized PostgreSQL SQL. Every method returns a new builder instance — you can safely branch and reuse partial queries.
 
-The ORM checks the execution adapter before selecting a schema or compiling
-returned mutation columns, window functions, and explicit native array
-syntax. The array check covers `array()`, casts to array types, array
-aggregation, and CTE sources that unnest native arrays. For ordinary
-`select()` and `from()` reads, the check also covers filters in the resolved
-plan. The database resolves the result types of generic `fn()` calls. An ORM
-with a captured compiler still checks the execution adapter. Scalar
-membership filters use the adapter's own representation for lists of values.
+The adapter handles schema selection and decides how to compile features
+such as returned mutation columns, window functions, and native array
+expressions. Scalar membership filters use the adapter's representation
+for lists of values.
 
 ---
 

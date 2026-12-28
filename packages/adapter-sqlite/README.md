@@ -231,3 +231,28 @@ the writer when its statement finishes. The adapter verifies lock eligibility
 with a zero-row write before the first locking read of a table on a connection.
 Use a writable connection and a table that accepts that check. A queue must
 change a selected job's eligibility before committing the claim.
+
+## Unsupported SQL constructs
+
+Use the default `main` schema. The SQLite adapter refuses `withSchema()`
+when you select a schema. Compilation refuses returned mutation columns,
+authored window expressions and native array expressions. Run mutations
+without `.returning()`. For a window, project the input columns and compute
+the result in your application. For membership, use a scalar membership
+filter. List columns and JSON documents support assignments and projections.
+
+```js
+import { createOrm, inArray, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec('CREATE TABLE employees (id INTEGER PRIMARY KEY)');
+  const definition = schema({ employees: { id: { type: 'integer', primaryKey: true } } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  await orm.insert('employees').values({ id: 1 }).execute();
+  console.log(await orm.select('employees').where(inArray('id', [1, 3])).all());
+} finally {
+  database.close();
+}
+```

@@ -7,7 +7,10 @@
  */
 
 export type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
-export { compileInsert } from './adapter-compiler-mutations.js';
+export {
+	compileInsert,
+	declaresPostgresArray,
+} from './adapter-compiler-mutations.js';
 export { compileSelect } from './adapter-compiler-select.js';
 export { defaultFkDerivation } from './assert-field.js';
 export {

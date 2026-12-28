@@ -161,6 +161,8 @@ const internalAdditions = [
 	'getRelationalReadPolicy',
 	'getDeclaringModel',
 	'planInScope',
+	// Adapter compilation visits syntax without entering bound values (#2236).
+	'forEachIntentNode',
 	// The recursive emit refusal shared by planRecursive and compileRecursive (#1009).
 	'assertRecursiveEmitNotSet',
 	// Observability and differential verification for the compiled read cache.
