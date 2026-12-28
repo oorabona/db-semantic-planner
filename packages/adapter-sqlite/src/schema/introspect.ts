@@ -9,6 +9,7 @@ import type {
 	TableIR,
 } from '@dbsp/types';
 import { classifySqliteColumn } from '../values/column-type.js';
+import { encodeDecimal } from '../values/decimal.js';
 import { readDefault } from './defaults.js';
 import {
 	keySignature,
@@ -18,6 +19,7 @@ import {
 	requireMain,
 	type SqliteSchemaOptions,
 	sqliteName,
+	textOrNullDefault,
 } from './sql.js';
 import { columnStorage, guardName, readColumnType } from './storage.js';
 
@@ -702,6 +704,46 @@ export function primaryColumns(table: TableIR): readonly string[] {
 	return typeof table.primaryKey === 'string'
 		? [table.primaryKey]
 		: (table.primaryKey ?? []);
+}
+
+export function decimalKeyWarning(
+	table: TableIR,
+): SqliteSchemaWarning | undefined {
+	const keys = new Set(
+		[
+			...primaryColumns(table),
+			...(table.uniqueConstraints ?? []).flatMap(({ columns }) => columns),
+			...table.indexes
+				.filter(({ unique }) => unique)
+				.flatMap(({ columns }) => columns),
+			...table.foreignKeys.flatMap(({ columns }) => columns),
+		].map(sqliteName),
+	);
+	for (const column of table.columns) {
+		if (!column.unique && !keys.has(sqliteName(column.name))) continue;
+		const reason = decimalKeyProblem(column);
+		if (reason) return { table: table.name, object: column.name, reason };
+	}
+}
+
+function decimalKeyProblem(column: ColumnIR): string | undefined {
+	const type = classifySqliteColumn(column);
+	if (type.kind !== 'decimal') return;
+	if (type.scale === undefined)
+		return 'A decimal key needs a declared scale. Declare a scale such as numeric(12,2).';
+	const fallback = column.default;
+	if (fallback === null || typeof fallback !== 'object' || !('sql' in fallback))
+		return;
+	const literal =
+		typeof fallback.sql === 'string'
+			? textOrNullDefault(fallback.sql)
+			: undefined;
+	if (literal === null) return;
+	if (
+		literal === undefined ||
+		encodeDecimal(literal, type.precision, type.scale) !== literal
+	)
+		return 'A decimal key SQL default must be canonical fixed-scale text. Use a decimal value as the default.';
 }
 
 export function hasUniqueKey(

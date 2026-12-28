@@ -12,7 +12,11 @@ import {
 	type SqliteColumnType,
 } from '../values/column-type.js';
 import { renderDefault } from './defaults.js';
-import { hasUniqueKey, primaryColumns } from './introspect.js';
+import {
+	decimalKeyWarning,
+	hasUniqueKey,
+	primaryColumns,
+} from './introspect.js';
 import {
 	expressionSql,
 	keySignature,
@@ -79,6 +83,9 @@ export function schemaStatements(model: ModelIR) {
 	for (const { definition: table, types } of tables.values()) {
 		const name = quoteIdentifier(table.name);
 		checkTableFeatures(table);
+		const decimalKey = decimalKeyWarning(table);
+		if (decimalKey)
+			fail(decimalKey.table, decimalKey.object, decimalKey.reason);
 		const primary = primaryColumns(table);
 		const parts = renderColumns(table, types, primary);
 		const constraints = constraintNames(table);

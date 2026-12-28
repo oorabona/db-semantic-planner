@@ -5,8 +5,10 @@ import { constants, type DatabaseSync } from 'node:sqlite';
 import { createOrm, eq, ref, schema } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, type TestContext } from 'vitest';
 import {
+	compareSchemata,
 	createSqliteAdapter,
 	generateDDL,
+	introspect,
 	migrateSqlite,
 	openSqliteDatabase,
 	type SqliteMigrateApplicationStep,
@@ -78,6 +80,178 @@ async function preview(
 }
 
 describe('SQLite migration', () => {
+	it('keeps an omitted table with an unscaled decimal key visible for removal', async (test) => {
+		const database = fixture(test);
+		database.exec(
+			"CREATE TABLE retired (value decimal_text PRIMARY KEY NOT NULL); INSERT INTO retired VALUES ('1.0');",
+		);
+		const before = catalogue(database);
+		const comparison = compareSchemata(
+			initialSchema.model,
+			introspect(database),
+		);
+		expect(comparison.refusals).toStrictEqual([]);
+		expect(
+			comparison.changes.map(({ kind, table }) => [kind, table]),
+		).toStrictEqual([['drop_table', 'retired']]);
+		const plan = await migrateSqlite(database, initial, {
+			mode: 'check',
+			allowDropTables: ['retired'],
+		});
+		if (plan.kind !== 'would-apply')
+			throw new Error('Expected a removal plan.');
+		expect(plan.steps).toMatchObject([
+			{
+				kind: 'drop_table',
+				table: 'retired',
+				sql: 'DROP TABLE "main"."retired";',
+			},
+		]);
+		expect(catalogue(database)).toStrictEqual(before);
+	});
+
+	it('encodes retained decimals at the new scale before creating a unique index', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({ prices: { id, amount: 'decimal' } });
+		for (const sql of generateDDL(previous.model)) database.exec(sql);
+		const orm = createOrm({
+			schema: previous,
+			adapter: createSqliteAdapter(database),
+		});
+		await orm.insert('prices').values({ id: 1, amount: '1.004' }).execute();
+		await orm.insert('prices').values({ id: 2, amount: '1.015' }).execute();
+		const target = schema(
+			{ prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } } },
+			{
+				prices: {
+					indexes: [
+						{ name: 'price_amount', columns: ['amount'], unique: true },
+					],
+				},
+			},
+		);
+		expect((await migrateSqlite(database, { schema: target })).kind).toBe(
+			'applied',
+		);
+		expect(rows(database, 'prices')).toStrictEqual([
+			{ id: 1, amount: '1.00' },
+			{ id: 2, amount: '1.02' },
+		]);
+	});
+
+	it('rolls back a decimal scale change when two values collide in the new key', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({ prices: { id, amount: 'decimal' } });
+		for (const sql of generateDDL(previous.model)) database.exec(sql);
+		const orm = createOrm({
+			schema: previous,
+			adapter: createSqliteAdapter(database),
+		});
+		await orm.insert('prices').values({ id: 1, amount: '1.0' }).execute();
+		await orm.insert('prices').values({ id: 2, amount: '1.00' }).execute();
+		const before = catalogue(database);
+		const target = schema(
+			{ prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } } },
+			{
+				prices: {
+					indexes: [
+						{ name: 'price_amount', columns: ['amount'], unique: true },
+					],
+				},
+			},
+		);
+		await expect(migrateSqlite(database, { schema: target })).rejects.toThrow(
+			'UNIQUE constraint failed',
+		);
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(rows(database, 'prices')).toStrictEqual([
+			{ id: 1, amount: '1.0' },
+			{ id: 2, amount: '1.00' },
+		]);
+	});
+
+	it.each([
+		{ stored: "'1.00'", authored: "((/* price */ '1.00'))" },
+		{ stored: 'NULL', authored: '((NULL))' },
+	])(
+		'keeps an equivalent wrapped decimal key default $stored aligned',
+		async ({ stored, authored }) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const definition = (sql: string) =>
+				schema({
+					prices: {
+						id,
+						amount: {
+							type: 'decimal',
+							dbType: 'numeric(4,2)',
+							nullable: true,
+							unique: true,
+							default: { sql },
+						},
+					},
+				});
+			for (const sql of generateDDL(definition(stored).model))
+				database.exec(sql);
+			database.exec(
+				'CREATE TEMP TRIGGER price_audit AFTER UPDATE ON main.prices BEGIN SELECT 1; END;',
+			);
+			const before = catalogue(database);
+			const result = await migrateSqlite(
+				database,
+				{ schema: definition(authored) },
+				{ mode: 'check' },
+			);
+			expect(result.kind).toBe('no-drift');
+			expect(catalogue(database)).toStrictEqual(before);
+		},
+	);
+
+	it.each([
+		{
+			name: 'unscaled decimal key',
+			declaration: 'decimal_text NOT NULL',
+			reason:
+				'A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
+		},
+		{
+			name: 'decimal key with a noncanonical SQL default',
+			declaration: "decimal_text(4,2) NOT NULL DEFAULT '1.0'",
+			reason:
+				'A decimal key SQL default must be canonical fixed-scale text. Use a decimal value as the default.',
+		},
+	])(
+		'reports an existing $name during check',
+		async ({ declaration, reason }) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			database.exec(`CREATE TABLE prices (id INT NOT NULL PRIMARY KEY, amount ${declaration});
+			CREATE UNIQUE INDEX unique_price ON prices (amount);
+			INSERT INTO prices VALUES (1, '1.0'), (2, '1.00');`);
+			const before = catalogue(database);
+			const program = {
+				schema: schema(
+					{
+						prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } },
+					},
+					{
+						prices: {
+							indexes: [
+								{ name: 'unique_price', columns: ['amount'], unique: true },
+							],
+						},
+					},
+				),
+			};
+			await expect(
+				migrateSqlite(database, program, { mode: 'check' }),
+			).rejects.toThrow(reason);
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database, 'prices')).toStrictEqual([
+				{ id: 1, amount: '1.0' },
+				{ id: 2, amount: '1.00' },
+			]);
+		},
+	);
+
 	it('checks and installs the native additions as planned, with data intact', async (test) => {
 		const database = fixture(test, { file: true });
 		database.exec(
