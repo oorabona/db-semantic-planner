@@ -242,6 +242,73 @@ describe('compiler choices for ordinary relation reads', () => {
 		]);
 	});
 
+	it('preserves filtered roots under an override that leaves the strategy free', async () => {
+		const filtered = schema(model.definition, undefined, {
+			defaultFilters: { users: eq('id', 2) },
+		});
+		const select = (pg: ReturnType<typeof adapter>) =>
+			createOrm({ schema: filtered, adapter: pg })
+				.select('posts')
+				.include('author', { select: { type: 'fields', fields: ['id'] } })
+				.orderBy('id');
+		const stock = adapter();
+		const imposed = select(stock).withPlanOptions({
+			dialectCapabilities: {
+				...stock.dialectCapabilities,
+				supportsJsonAgg: false,
+			},
+		});
+		const authored = imposed.dump();
+		expect([authored.sql, authored.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+		expect(await imposed.all()).toEqual([
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+
+		const pg = adapter();
+		preferJoin(pg);
+		const query = select(pg).withPlanOptions({
+			dialectCapabilities: { ...pg.dialectCapabilities },
+		});
+		expect(await query.all()).toEqual([
+			{ id: 10, authorId: 1, author: null },
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+		const free = query.dump();
+		expect([free.sql, free.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts LEFT JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+	});
+
+	it('explains the LEFT JOIN cascade when a required target has a default filter', async () => {
+		const pg = adapter();
+		preferJoin(pg);
+		const orm = createOrm({
+			schema: schema(model.definition, undefined, {
+				defaultFilters: { posts: eq('id', 11) },
+			}),
+			adapter: pg,
+		});
+		const query = orm.select('comments').include('post.author').orderBy('id');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT comments.*, post.id AS "post.id", post."authorId" AS "post.authorId", post.id AS __dbsp_presence_post, author.id AS "post.author.id", author.id AS "__dbsp_presence_post.author" FROM pg_temp.comments LEFT JOIN pg_temp.posts AS post ON comments."postId" = post.id AND post.id = $1 LEFT JOIN pg_temp.users AS author ON post."authorId" = author.id ORDER BY comments.id ASC',
+			[11],
+		]);
+		expect(await query.all()).toEqual([{ id: 20, postId: 10, post: null }]);
+		expect(
+			dump.plan?.decisions
+				.filter((decision) => decision.type === 'join-type')
+				.map((decision) => decision.reasoning),
+		).toEqual([
+			'Relation comments.post has a default filter - using LEFT JOIN to preserve parent rows without matches',
+			'Relation posts.author inherits a LEFT JOIN from a default-filtered ancestor to preserve parent rows without matches',
+		]);
+	});
+
 	it('keeps inherited flat output through three includes', async () => {
 		const pg = adapter();
 		const answer = vi

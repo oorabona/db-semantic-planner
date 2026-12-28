@@ -594,6 +594,8 @@ export interface IncludeStrategyDecision {
 	readonly strategy: ResolvedIncludeStrategy;
 	readonly reason: string;
 	readonly alternatives: readonly ResolvedIncludeStrategy[];
+	/** The author's capability override changed which strategy the compiler chose. */
+	readonly chosenByCapabilityOverride?: true;
 }
 
 /**

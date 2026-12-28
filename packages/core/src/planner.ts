@@ -442,7 +442,7 @@ export function planInScope(
 					opts,
 					`include[${i}]`,
 					0,
-					false,
+					undefined,
 					'',
 					intent,
 				);
@@ -1347,7 +1347,7 @@ function processInclude(
 	opts: ResolvedPlanOptions,
 	intentPath: string,
 	depth: number,
-	ancestorIsLeftJoin = false,
+	ancestorLeftJoin?: 'left' | 'default-filter',
 	parentIncludePath = '',
 	queryIntent?: QueryIntent,
 	/** The names the caller gave the parents, for a refusal. */
@@ -1485,10 +1485,16 @@ function processInclude(
 	const autoJoinType = resolution.preserveParent
 		? 'left'
 		: determineJoinType(relation, opts, !!include.where);
-	const cascadedJoinType: 'inner' | 'left' =
-		ancestorIsLeftJoin && include.join === undefined ? 'left' : autoJoinType;
+	const inheritsLeftJoin =
+		ancestorLeftJoin !== undefined && include.join === undefined;
+	const cascadedJoinType = inheritsLeftJoin ? 'left' : autoJoinType;
 	const explicitJoinType: 'inner' | 'left' | undefined =
 		includeStrategy === 'join' ? (include.join ?? cascadedJoinType) : undefined;
+	const leftJoinCause = resolution.preserveParent
+		? 'default-filter'
+		: inheritsLeftJoin && ancestorLeftJoin === 'default-filter'
+			? 'ancestor-default-filter'
+			: undefined;
 
 	const includeDecisionId = generateDecisionId(state, 'include-strategy');
 	const parentKey =
@@ -1571,7 +1577,7 @@ function processInclude(
 			reasoning: generateJoinReasoning(
 				relation,
 				explicitJoinType,
-				!!include.where,
+				leftJoinCause,
 			),
 			alternatives: explicitJoinType === 'left' ? ['inner'] : ['left'],
 		});
@@ -1595,8 +1601,13 @@ function processInclude(
 		// - If this hop emits LEFT JOIN → children inherit the cascade
 		// - If this hop emits INNER JOIN (explicit or auto) → cascade resets
 		// When strategy is not 'join' (json_agg, lateral, cte), explicitJoinType is
-		// undefined → false → no cascade (non-join strategies don't affect the chain).
-		const nextAncestorIsLeftJoin = explicitJoinType === 'left';
+		// undefined and no cascade (non-join strategies don't affect the chain).
+		const nextAncestorLeftJoin =
+			explicitJoinType === 'left'
+				? leftJoinCause === undefined
+					? 'left'
+					: 'default-filter'
+				: undefined;
 		for (let i = 0; i < include.include.length; i++) {
 			const nestedInc = include.include[i];
 			if (nestedInc) {
@@ -1608,7 +1619,7 @@ function processInclude(
 					opts,
 					`${intentPath}.include[${i}]`,
 					depth + 1,
-					nextAncestorIsLeftJoin,
+					nextAncestorLeftJoin,
 					fullPath,
 					queryIntent,
 					[...writtenParents, include.relation],
@@ -1813,7 +1824,10 @@ function planOrdinaryInclude(
 				include.where === undefined &&
 				relation.joinDefault === 'auto' &&
 				opts.forceJoinType === undefined &&
-				state.dialectCapabilitiesOverride === undefined;
+				!(
+					state.dialectCapabilitiesOverride &&
+					decision.chosenByCapabilityOverride
+				);
 		}
 		if (include.strategy === 'flat') checkFlatStrategy(request, decision);
 	} else {
@@ -2164,7 +2178,7 @@ function generateIncludeReasoning(
 function generateJoinReasoning(
 	relation: RelationIR,
 	joinType: 'left' | 'inner',
-	_hasFilter: boolean,
+	leftJoinCause?: 'default-filter' | 'ancestor-default-filter',
 ): string {
 	if (joinType === 'inner') {
 		if (relation.optionality === 'required') {
@@ -2179,6 +2193,12 @@ function generateJoinReasoning(
 		);
 	}
 
+	if (leftJoinCause === 'default-filter') {
+		return `Relation ${relation.source}.${relation.name} has a default filter - using LEFT JOIN to preserve parent rows without matches`;
+	}
+	if (leftJoinCause === 'ancestor-default-filter') {
+		return `Relation ${relation.source}.${relation.name} inherits a LEFT JOIN from a default-filtered ancestor to preserve parent rows without matches`;
+	}
 	return (
 		`Relation ${relation.source}.${relation.name} is optional without filter - ` +
 		`using LEFT JOIN to preserve parent rows without matches`

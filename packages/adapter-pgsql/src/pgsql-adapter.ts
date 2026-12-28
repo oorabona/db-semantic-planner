@@ -61,6 +61,7 @@ import type {
 	ExplainReadOptions,
 	ExpressionIntent,
 	IncludePayloadShape,
+	IncludeStrategyDecision,
 	IncludeStrategyRequest,
 	InsertFromIntent,
 	InsertIntent,
@@ -4959,11 +4960,22 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	resolveIncludeStrategy(
 		request: IncludeStrategyRequest,
 		dialectCapabilitiesOverride?: DialectCapabilities,
-	) {
-		return selectDeclaredIncludeStrategy(
+	): IncludeStrategyDecision {
+		const decision = selectDeclaredIncludeStrategy(
 			request,
 			dialectCapabilitiesOverride ?? this.dialectCapabilities,
 		);
+		if (
+			dialectCapabilitiesOverride !== undefined &&
+			request.requested === undefined &&
+			request.output === 'nested' &&
+			decision.strategy === 'join' &&
+			selectDeclaredIncludeStrategy(request, this.dialectCapabilities)
+				.strategy !== 'join'
+		) {
+			return { ...decision, chosenByCapabilityOverride: true };
+		}
+		return decision;
 	}
 
 	private buildCompileDeps(
