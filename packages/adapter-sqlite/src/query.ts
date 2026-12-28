@@ -3,14 +3,12 @@ import {
 	type AdapterCompilerDeps,
 	type CompilerDialect,
 	compileCteQueryEnvelope,
-	compileInsert,
 	compileSelect,
 	defaultFkDerivation,
 	finalizeEnvelope,
 	funcCall,
 	queryLocal,
 	sqlColumnRef,
-	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import {
@@ -23,7 +21,6 @@ import {
 	type CompiledQuery,
 	type CompileOptions,
 	type CteQueryIntent,
-	type InsertIntent,
 	type ModelIR,
 	NotYetSupportedError,
 	type PlanReport,
@@ -38,7 +35,7 @@ import {
 	type ResolvedSubqueryBody,
 	type SelectExecution,
 } from '@dbsp/types';
-import { isIssuedValue, type ResolvedRelationPath } from '@dbsp/types/internal';
+import type { ResolvedRelationPath } from '@dbsp/types/internal';
 import {
 	type ColumnLookup,
 	lowerSqliteAggregateCondition,
@@ -77,7 +74,6 @@ import {
 	withSqliteReadOptions,
 } from './read.js';
 import {
-	checkSqliteAssignment,
 	checkSqliteCompileSchema,
 	checkSqliteExpressions,
 } from './refusals.js';
@@ -85,7 +81,7 @@ import {
 	classifySqliteColumn,
 	type SqliteColumnType,
 } from './values/column-type.js';
-import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
+import { encodeSqliteOperand } from './values/encode.js';
 
 export function deferredRead(construct: string, rewrite?: string): never {
 	const error = new NotYetSupportedError(construct, 'SQLite read', 2222);
@@ -237,7 +233,19 @@ type SubqueryScope = {
 	readonly model: ModelIR;
 	readonly depth: number;
 	readonly scalar: boolean;
+	readonly upsertTarget?: string;
 };
+
+function checkConflictRead(
+	range: ResolvedRange,
+	scope: SubqueryScope | undefined,
+): void {
+	if (range.source === 'declared' && range.table === scope?.upsertTarget)
+		throw new InvalidOperationError(
+			'upsert',
+			'SQLite reads earlier changes when a multi-row conflict predicate reads the target table. Use one statement per row if later rows should see earlier changes.',
+		);
+}
 
 function refuseScalarSubquery(
 	kind:
@@ -296,6 +304,7 @@ function checkPredicateSubquery(
 			'Predicate subquery over a query-local range',
 			'Read a declared table.',
 		);
+	checkConflictRead(body.range, scope);
 	if (!scope.model.getTable(body.range.table))
 		deferredRead(
 			`Predicate subquery over undeclared table "${body.range.table}"`,
@@ -309,7 +318,7 @@ function checkPredicateSubquery(
 	const inner = new Map(ranges);
 	addQualifier(inner, body.range);
 	const nested = {
-		model: scope.model,
+		...scope,
 		depth: scope.depth + 1,
 		scalar: scope.scalar && body.use === 'exists',
 	};
@@ -350,6 +359,7 @@ function checkScalarRead(
 			'Build the body with the same ORM or use a detached subquery().',
 		);
 	const { rootRange, where } = execution;
+	checkConflictRead(rootRange, scope);
 	if (intent.select?.type !== 'aggregate')
 		return refuseScalarSubquery(intent.select?.type);
 	const aggregate = intent.select.aggregates[0];
@@ -684,6 +694,7 @@ function checkCondition(
 					'Use a direct relation predicate or filter explicitly joined columns.',
 				);
 			}
+			checkConflictRead(hop.to, subqueries);
 			checkRelationKeys(path.pairs, hop.from, hop.to, resolveColumn);
 			const inner = new Map(ranges);
 			addQualifier(inner, hop.to);
@@ -1752,43 +1763,37 @@ export function compileSqliteCteRead<T>(
 	return { query: finalizeEnvelope<T>(envelope), projection };
 }
 
-export function compileSqliteInsert(
-	intent: InsertIntent,
-	options?: CompileOptions,
-): CompiledQuery {
-	const row = intent.values[0];
-	if (!row || intent.values.length !== 1 || intent.matchInput) {
-		return deferredWrite('Insert beyond one row of scalar assignments');
-	}
+export function sqliteMutationCompiler(
+	options: CompileOptions | undefined,
+	upsertTarget?: string,
+): AdapterCompilerDeps {
 	checkSqliteCompileSchema(options?.schemaName);
-	if (intent.returning?.length || intent.returningItems?.length) {
-		throw new InvalidOperationError(
-			'insert',
-			'RETURNING is not supported by this adapter. Run the mutation without requesting returned columns.',
-		);
-	}
 	const deps = compilerDeps(options);
-	const table = deps.model.getTable(intent.table);
-	if (!table)
-		throw new Error(
-			'Compile SQLite queries through an ORM with a declared table.',
-		);
-	const fields = Object.entries(row);
-	if (fields.length === 0)
-		return deferredWrite('An insert with no explicit assignments');
-	for (const [, value] of fields) checkSqliteAssignment(value);
-	const encoded = Object.fromEntries(
-		fields.map(([field, value]) => {
-			const input = unwrapIssuedParamIntent(value);
-			if (input === value && isIssuedValue(input)) {
-				return deferredWrite('An insert expression');
-			}
-			return [field, encodeSqliteValue(columnFromTable(field, table), input)];
-		}),
-	);
-	return compileInsert(
-		{ ...intent, values: [encoded] },
-		{ ...options, batchThreshold: 1 },
-		deps,
-	);
+	return {
+		...deps,
+		prepareRead: (read) =>
+			prepareSqliteRead(read, deps, undefined, false, () => {}),
+		validateMutationWhere(condition, root) {
+			const ranges = new Map<string, ResolvedRange>();
+			addQualifier(ranges, root);
+			checkCondition(
+				condition,
+				({ column, range }) => {
+					const table = deps.model.getTable(range.table);
+					if (range.source !== 'declared' || !table)
+						return deferredRead('Reference to an undeclared mutation range');
+					return columnFromTable(column, table);
+				},
+				ranges,
+				root.id,
+				true,
+				{
+					model: deps.model,
+					depth: 0,
+					scalar: true,
+					...(upsertTarget !== undefined && { upsertTarget }),
+				},
+			);
+		},
+	};
 }

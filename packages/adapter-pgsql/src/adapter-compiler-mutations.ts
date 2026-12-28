@@ -1629,6 +1629,7 @@ function resolvedMutationWhere(
 			`Internal error: the mutation WHERE on '${table}' resolved to nothing.`,
 		);
 	}
+	deps.validateMutationWhere?.(resolved, root);
 	return (ctx, state) =>
 		compileResolvedCondition(
 			resolved,
