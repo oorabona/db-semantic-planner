@@ -1892,6 +1892,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 		'CREATE TABLE employees(id INTEGER, team TEXT, starting INTEGER, ending INTEGER, units INTEGER)',
 	);
 	database.exec(insert);
+	database.exec('CREATE INDEX employees_units_ix ON employees(units, id)');
 	const postgres = createOrm({
 		schema: definition,
 		adapter: createPgAdapter(client, {
@@ -1937,7 +1938,12 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				.orderBy('id')
 				.limit(1),
 			computedWhen: read
-				.columns(['id', caseWhen(span.gte(3), 1).else(0).as('priority')])
+				.columns([
+					'id',
+					caseWhen(and(lt('units', span), eq('team', 'A')), 1)
+						.else(0)
+						.as('priority'),
+				])
 				.orderBy('id'),
 			caseWhere: read.columns(['id']).where(priority.eq(1)).orderBy('id'),
 			caseAliasSort: read
@@ -1965,8 +1971,37 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				.orderBy('id'),
 			directInt: read
 				.columns(['id'])
-				.where(op('>=', exprRef('units'), param(3)).eq(true))
+				.where(op('>=', exprRef('units'), param(3)).eq(true)),
+			wrappedComparisonValue: read
+				.columns(['id'])
+				.where(
+					op(
+						'=',
+						op('=', op('>=', exprRef('units'), param(3)), param(true)),
+						param(false),
+					),
+				)
 				.orderBy('id'),
+			literalComparison: read
+				.columns(['id'])
+				.where(op('>', literal(10), param(2)))
+				.where(eq('id', 1)),
+			qualifiedJoin: read
+				.join('employees', {
+					as: 'peer',
+					type: 'inner',
+					on: eq('peer.id', ref('employees.ending')),
+				})
+				.columns([
+					exprRef('employees.id').as('id'),
+					op('+', exprRef('peer.units'), 1).as('increment'),
+				])
+				.orderBy('id'),
+			groupedWhereRight: read
+				.columns(['team', count().as('n')])
+				.where(lt('units', span))
+				.groupBy(['team'])
+				.orderBy('team'),
 			spanHaving: read
 				.columns(['starting', 'ending', count().as('n')])
 				.groupBy(['starting', 'ending'])
@@ -1977,6 +2012,11 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				.groupBy(['starting'])
 				.having(lt('lo', op('+', exprRef('starting'), 3)))
 				.orderBy('starting'),
+			computedHavingAgainstCount: read
+				.columns(['units', count().as('n')])
+				.groupBy(['units'])
+				.having(lt('n', op('+', exprRef('units'), 1)))
+				.orderBy('units'),
 			remainder: read
 				.columns([
 					'id',
@@ -1997,7 +2037,7 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				.groupBy(['team'])
 				.orderBy('team'),
 			countImplicit: read.columns([
-				cast(count(), 'int'),
+				cast(count(), 'INT'),
 				cast(fn('count', literal(1)), 'int').as('nOne'),
 			]),
 			implicitLabels: read
@@ -2080,12 +2120,12 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 		},
 		computedWhen: {
 			pg: [
-				'SELECT employees.id, CASE WHEN ((employees.ending - employees.starting) + $1) >= $2 THEN 1 ELSE 0 END AS priority FROM pg_temp.employees ORDER BY employees.id ASC',
-				[1, 3],
+				'SELECT employees.id, CASE WHEN employees.units < ((employees.ending - employees.starting) + $1) AND employees.team = $2 THEN 1 ELSE 0 END AS priority FROM pg_temp.employees ORDER BY employees.id ASC',
+				[1, 'A'],
 			],
 			sqlite: [
-				'SELECT "employees"."id", CASE WHEN (("employees"."ending" - "employees"."starting") + $1) >= $2 THEN 1 ELSE 0 END AS "priority" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
-				[1n, 3n],
+				'SELECT "employees"."id", CASE WHEN "employees"."units" < (("employees"."ending" - "employees"."starting") + $1) AND "employees"."team" = $2 THEN 1 ELSE 0 END AS "priority" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+				[1n, 'A'],
 			],
 			rows: [
 				{ id: 1, priority: 1 },
@@ -2144,14 +2184,62 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 		},
 		directInt: {
 			pg: [
-				'SELECT employees.id FROM pg_temp.employees WHERE (employees.units >= $1) = $2 ORDER BY employees.id ASC',
+				'SELECT employees.id FROM pg_temp.employees WHERE (employees.units >= $1) = $2',
 				[3, true],
 			],
 			sqlite: [
-				'SELECT "employees"."id" FROM "main"."employees" WHERE ("employees"."units" >= $1) = $2 ORDER BY "employees"."id" ASC NULLS LAST',
+				'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."units" >= $1 AND $2',
 				[3n, 1n],
 			],
 			rows: [{ id: 1 }],
+		},
+		wrappedComparisonValue: {
+			pg: [
+				'SELECT employees.id FROM pg_temp.employees WHERE ((employees.units >= $1) = $2) = $3 ORDER BY employees.id ASC',
+				[3, true, false],
+			],
+			sqlite: [
+				'SELECT "employees"."id" FROM "main"."employees" WHERE (("employees"."units" >= $1) = $2) = $3 ORDER BY "employees"."id" ASC NULLS LAST',
+				[3n, 1n, 0n],
+			],
+			rows: [{ id: 2 }, { id: 3 }, { id: 4 }],
+		},
+		literalComparison: {
+			pg: [
+				'SELECT employees.id FROM pg_temp.employees WHERE 10 > $1 AND employees.id = $2',
+				[2, 1],
+			],
+			sqlite: [
+				'SELECT "employees"."id" FROM "main"."employees" WHERE 10 > $1 AND "employees"."id" = $2',
+				[2n, 1n],
+			],
+			rows: [{ id: 1 }],
+		},
+		qualifiedJoin: {
+			pg: [
+				'SELECT employees.id AS id, peer.units + 1 AS increment FROM pg_temp.employees JOIN pg_temp.employees AS peer ON peer.id = employees.ending ORDER BY id ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."id" AS "id", "peer"."units" + 1 AS "increment" FROM "main"."employees" JOIN "main"."employees" AS "peer" ON "peer"."id" = "employees"."ending" ORDER BY "employees"."id" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{ id: 2, increment: -2 },
+				{ id: 3, increment: 3 },
+				{ id: 4, increment: -1 },
+			],
+		},
+		groupedWhereRight: {
+			pg: [
+				'SELECT employees.team, count(*) AS n FROM pg_temp.employees WHERE employees.units < ((employees.ending - employees.starting) + $1) GROUP BY employees.team ORDER BY employees.team ASC',
+				[1],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."units" < (("employees"."ending" - "employees"."starting") + $1) GROUP BY "employees"."team" ORDER BY "employees"."team" ASC NULLS LAST',
+				[1n],
+			],
+			rows: [{ team: 'A', n: 2n }],
 		},
 		spanHaving: {
 			pg: [
@@ -2179,6 +2267,20 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 			rows: [
 				{ starting: 0, lo: 2 },
 				{ starting: 2, lo: 3 },
+			],
+		},
+		computedHavingAgainstCount: {
+			pg: [
+				'SELECT employees.units, count(*) AS n FROM pg_temp.employees GROUP BY employees.units HAVING count(*) < (employees.units + 1) ORDER BY employees.units ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."units", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."units" HAVING "count"(*) < ("employees"."units" + 1) ORDER BY "employees"."units" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{ units: 2, n: 1n },
+				{ units: 3, n: 1n },
 			],
 		},
 		remainder: {
@@ -2224,11 +2326,11 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 		},
 		countImplicit: {
 			pg: [
-				'SELECT CAST(count(*) AS int), CAST(count(1) AS int) AS "nOne" FROM pg_temp.employees',
+				'SELECT CAST(count(*) AS INT), CAST(count(1) AS int) AS "nOne" FROM pg_temp.employees',
 				[],
 			],
 			sqlite: [
-				'SELECT CAST("count"(*) AS int), CAST("count"(1) AS int) AS "nOne" FROM "main"."employees"',
+				'SELECT CAST("count"(*) AS INT), CAST("count"(1) AS int) AS "nOne" FROM "main"."employees"',
 				[],
 			],
 			rows: [{ count: 4, nOne: 4 }],
@@ -2245,6 +2347,13 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 			rows: [{ case: "Ada's \\ team", '?column?': 5, mod: 1 }],
 		},
 	};
+	const directPlan = database
+		.prepare(`EXPLAIN QUERY PLAN ${sqliteCases.directInt.dump().sql}`)
+		.all({ $1: 3n, $2: 1n })
+		.map(({ detail }) => detail);
+	expect(directPlan).toStrictEqual([
+		'SEARCH main.employees USING COVERING INDEX employees_units_ix (units>?)',
+	]);
 	for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
 		for (const [engine, query] of [
 			['pg', pgCases[key]],
@@ -2276,6 +2385,10 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 			intermediate: read
 				.columns([op('-', oneMore, 1).as('units')])
 				.where(eq('id', 5)),
+			having: read
+				.columns(['units', count().as('n')])
+				.groupBy(['units'])
+				.having(oneMore.gt(2147483647)),
 			output: read.columns([oneMore.as('units')]).where(eq('id', 5)),
 			underflow: read
 				.columns([op('-', exprRef('units'), 1).as('units')])
@@ -2298,6 +2411,11 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 			pgBoundary.intermediate,
 			'SELECT (units + 1) - 1 AS units FROM pg_temp.employees WHERE employees.id = $1',
 			[5],
+		],
+		[
+			pgBoundary.having,
+			'SELECT employees.units, count(*) AS n FROM pg_temp.employees GROUP BY employees.units HAVING (employees.units + 1) > $1',
+			[2147483647],
 		],
 		[
 			pgBoundary.output,
@@ -2368,6 +2486,12 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 				'SELECT ("employees"."units" + 1) - 1 AS "units" FROM "main"."employees" WHERE "employees"."id" = $1',
 				[5n],
 				[{ units: 2147483647 }],
+			],
+			[
+				reads.having,
+				'SELECT "employees"."units", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."units" HAVING ("employees"."units" + 1) > $1',
+				[2147483647n],
+				[{ units: 2147483647, n: 1n }],
 			],
 		] as const) {
 			expect([query.dump().sql, query.dump().params]).toStrictEqual([

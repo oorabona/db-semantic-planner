@@ -55,7 +55,7 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 			if (kind === 'coalesce' || deferredFunction || multiplication) {
 				throw new InvalidOperationError(
 					'SQLite computed read',
-					'Read the input columns and compute this expression in your application.',
+					'Read the input columns and compute this expression in your application. Apply any resulting filters or sorting before pagination.',
 				);
 			}
 			if (

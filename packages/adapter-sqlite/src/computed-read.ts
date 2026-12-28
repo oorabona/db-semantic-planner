@@ -20,14 +20,18 @@ type ScalarType = 'integer' | 'text' | 'boolean' | 'null';
 type Scalar = {
 	readonly node: SqlNode;
 	readonly type: ScalarType;
-	/** PostgreSQL can infer this integer type without inspecting a bound value. */
-	readonly typedInteger?: true;
+	/** Integer width established in SQL, independent of bound values. */
+	readonly integerBits?: 16 | 32 | 64;
 };
 
 const comparisons = new Set(['=', '<>', '!=', '<', '>', '<=', '>=']);
 
 export function isInt32CountCast(expression: ExpressionIntent): boolean {
-	if (expression.kind !== 'cast' || expression.typeName !== 'int') return false;
+	if (
+		expression.kind !== 'cast' ||
+		expression.typeName.trim().toLowerCase() !== 'int'
+	)
+		return false;
 	const argument = expression.expr;
 	return (
 		(argument.kind === 'aggregate' && argument.function === 'count') ||
@@ -53,7 +57,7 @@ export function isComputedReadIntent(expression: ExpressionIntent): boolean {
 
 export function hasResolvedComputedValue(
 	expression: ResolvedRhs | undefined,
-	isInt32Reference?: (value: ResolvedRhs) => boolean,
+	isInt32Reference: (value: ResolvedRhs) => boolean,
 ): boolean {
 	if (expression?.kind === 'case') return true;
 	if (expression?.kind === 'call') return expression.name === 'mod';
@@ -62,8 +66,11 @@ export function hasResolvedComputedValue(
 		(expression.operator === '+' ||
 			expression.operator === '-' ||
 			(comparisons.has(expression.operator) &&
-				isInt32Reference !== undefined &&
-				expression.operands.some(isInt32Reference) &&
+				expression.operands.some(
+					(operand) =>
+						(operand.kind === 'literal' && int32(operand.value)) ||
+						isInt32Reference(operand),
+				) &&
 				expression.operands.every(
 					(operand) =>
 						operand.kind === 'literal' ||
@@ -92,7 +99,7 @@ function countCast(node: SqlNode): boolean {
 		arg !== undefined &&
 		callName(arg) === 'count' &&
 		typeName?.names?.length === 1 &&
-		outputName(typeName.names[0]) === 'int'
+		outputName(typeName.names[0])?.toLowerCase() === 'int'
 	);
 }
 
@@ -160,11 +167,13 @@ export function sqliteComputedRead(
 		return type.kind === 'integer' && type.bits === 32;
 	}
 
-	function needsTypedComparison(node: SqlNode | undefined): boolean {
+	function isDirectInt32Comparison(node: SqlNode | undefined): boolean {
 		if (!node || !('A_Expr' in node)) return false;
 		const name = operator(node);
 		if (!name || !comparisons.has(name)) return false;
 		const { lexpr, rexpr } = node.A_Expr;
+		const typed = (operand: SqlNode | undefined) =>
+			int32(literalValue(operand)) || isInt32Reference(operand);
 		const scalar = (operand: SqlNode | undefined) =>
 			operand !== undefined &&
 			('ParamRef' in operand ||
@@ -172,12 +181,27 @@ export function sqliteComputedRead(
 				'Float' in operand ||
 				'A_Const' in operand ||
 				isInt32Reference(operand));
+		return (typed(lexpr) && scalar(rexpr)) || (typed(rexpr) && scalar(lexpr));
+	}
+
+	function needsTypedComparison(node: SqlNode | undefined): boolean {
+		if (!node || !('A_Expr' in node)) return false;
+		const name = operator(node);
+		if (!name || !comparisons.has(name)) return false;
 		return (
-			(isInt32Reference(lexpr) && scalar(rexpr)) ||
-			(isInt32Reference(rexpr) && scalar(lexpr)) ||
-			needsTypedComparison(lexpr) ||
-			needsTypedComparison(rexpr)
+			isDirectInt32Comparison(node) ||
+			needsTypedComparison(node.A_Expr.lexpr) ||
+			needsTypedComparison(node.A_Expr.rexpr)
 		);
+	}
+
+	function needsLowering(node: SqlNode): boolean {
+		return hasComputedNode(node) || needsTypedComparison(node);
+	}
+
+	function parameterOrLiteral(node: SqlNode): unknown {
+		const number = 'ParamRef' in node ? node.ParamRef.number : undefined;
+		return number === undefined ? literalValue(node) : parameters[number - 1];
 	}
 
 	function lowerPredicate(node: SqlNode): SqlNode {
@@ -191,14 +215,30 @@ export function sqliteComputedRead(
 		if (
 			'NullTest' in node &&
 			node.NullTest.arg &&
-			hasComputedNode(node.NullTest.arg)
+			needsLowering(node.NullTest.arg)
 		)
 			return {
 				NullTest: { ...node.NullTest, arg: lower(node.NullTest.arg).node },
 			};
-		return hasComputedNode(node) || needsTypedComparison(node)
-			? lower(node).node
-			: node;
+		const lowered = needsLowering(node) ? lower(node).node : node;
+		if (
+			'A_Expr' in lowered &&
+			lowered.A_Expr.kind === 'AEXPR_OP' &&
+			operator(lowered) === '='
+		) {
+			const { lexpr, rexpr } = lowered.A_Expr;
+			// Use AND only in predicate position, where its precedence is preserved.
+			if (
+				lexpr &&
+				rexpr &&
+				((isDirectInt32Comparison(lexpr) &&
+					parameterOrLiteral(rexpr) === true) ||
+					(isDirectInt32Comparison(rexpr) &&
+						parameterOrLiteral(lexpr) === true))
+			)
+				return { BoolExpr: { boolop: 'AND_EXPR', args: [lexpr, rexpr] } };
+		}
+		return lowered;
 	}
 
 	function lower(node: SqlNode): Scalar {
@@ -212,7 +252,7 @@ export function sqliteComputedRead(
 				queryLocal(qualifier ?? rootQualifier),
 			);
 			if (type.kind === 'integer' && type.bits === 32)
-				return { node: reference, type: 'integer', typedInteger: true };
+				return { node: reference, type: 'integer', integerBits: 32 };
 			if (type.kind === 'text' || type.kind === 'boolean')
 				return { node: reference, type: type.kind };
 			return refuse('Use a declared int32 or text column in this expression.');
@@ -224,14 +264,13 @@ export function sqliteComputedRead(
 			'ParamRef' in node
 		) {
 			const number = 'ParamRef' in node ? node.ParamRef.number : undefined;
-			const value =
-				number === undefined ? literalValue(node) : parameters[number - 1];
+			const value = parameterOrLiteral(node);
 			if (int32(value)) {
 				if (number !== undefined) encoded.set(number - 1, BigInt(value));
 				return {
 					node,
 					type: 'integer',
-					...(number === undefined && { typedInteger: true }),
+					...(number === undefined && { integerBits: 32 }),
 				};
 			}
 			if (typeof value === 'boolean') {
@@ -254,13 +293,14 @@ export function sqliteComputedRead(
 				if (result.type === 'null') return result.node;
 				if (
 					result.type === 'boolean' ||
+					(result.integerBits !== undefined && result.integerBits !== 32) ||
 					(family.type && result.type !== family.type)
 				)
 					return refuse(
 						'Use one result type, int32 or text, across all CASE branches.',
 					);
 				family.type = result.type;
-				family.typedInteger ||= result.typedInteger === true;
+				family.typedInteger ||= result.integerBits === 32;
 				return result.node;
 			};
 			const args = (node.CaseExpr.args ?? []).map((parameter) => {
@@ -293,7 +333,7 @@ export function sqliteComputedRead(
 					CaseExpr: { ...node.CaseExpr, args, ...(defresult && { defresult }) },
 				},
 				type: family.type,
-				...(family.typedInteger && { typedInteger: true }),
+				...(family.typedInteger && { integerBits: 32 }),
 			};
 		}
 		if ('FuncCall' in node && callName(node) === 'mod') {
@@ -314,20 +354,24 @@ export function sqliteComputedRead(
 					'Use mod(value, divisor) with a nonzero signed 32-bit integer literal divisor.',
 				);
 			const argument = lower(value);
-			if (argument.type !== 'integer')
+			if (argument.type !== 'integer' || (argument.integerBits ?? 32) !== 32)
 				return refuse('Use an int32 operand with mod().');
 			return {
 				node: binaryExpr('%', argument.node, divisor),
 				type: 'integer',
-				typedInteger: true,
+				integerBits: 32,
 			};
 		}
 		if (allowAggregateOperands) {
 			const aggregate = sqliteAggregate(node, column);
 			if (aggregate) {
 				const type = classifySqliteColumn(aggregate.result);
-				if (type.kind === 'integer' && type.bits === 32)
-					return { node: aggregate.node, type: 'integer', typedInteger: true };
+				if (type.kind === 'integer')
+					return {
+						node: aggregate.node,
+						type: 'integer',
+						integerBits: type.bits,
+					};
 				if (type.kind === 'text') return { node: aggregate.node, type: 'text' };
 				return refuse(
 					'Compare a computed value with an aggregate of the same supported type.',
@@ -335,27 +379,29 @@ export function sqliteComputedRead(
 			}
 		}
 		if ('A_Expr' in node && node.A_Expr.lexpr && node.A_Expr.rexpr) {
-			const { kind } = node.A_Expr;
+			const { kind, lexpr, rexpr } = node.A_Expr;
 			const name = operator(node);
 			if (kind !== 'AEXPR_OP' && kind !== 'AEXPR_DISTINCT')
 				return refuse('Use a scalar comparison, addition or subtraction.');
-			const left = lower(node.A_Expr.lexpr);
-			const right = lower(node.A_Expr.rexpr);
+			const left = lower(lexpr);
+			const right = lower(rexpr);
 			const type = left.type === 'null' ? right.type : left.type;
 			if (name === '+' || name === '-') {
 				if (
 					type !== 'integer' ||
-					(right.type !== 'integer' && right.type !== 'null')
+					(right.type !== 'integer' && right.type !== 'null') ||
+					(left.integerBits ?? 32) !== 32 ||
+					(right.integerBits ?? 32) !== 32
 				)
 					return refuse('Use int32 operands with addition and subtraction.');
-				if (!left.typedInteger && !right.typedInteger)
+				if (left.integerBits === undefined && right.integerBits === undefined)
 					return refuse(
 						'Use an int32 column or literal when adding or subtracting bound values.',
 					);
 				return {
 					node: binaryExpr(name, left.node, right.node),
 					type: 'integer',
-					typedInteger: true,
+					integerBits: 32,
 				};
 			}
 			if (
@@ -368,6 +414,14 @@ export function sqliteComputedRead(
 				return refuse(
 					'Compare an int32 expression with an int32 value, or a text expression with text.',
 				);
+			if (
+				type === 'integer' &&
+				left.integerBits === undefined &&
+				right.integerBits === undefined
+			)
+				return refuse(
+					'Use a typed integer expression or literal in a numeric comparison.',
+				);
 			return {
 				node: {
 					A_Expr: { ...node.A_Expr, lexpr: left.node, rexpr: right.node },
@@ -376,7 +430,7 @@ export function sqliteComputedRead(
 			};
 		}
 		return refuse(
-			'Read the input columns and compute this expression in your application.',
+			'Read the input columns and compute this expression in your application. Apply any resulting filters or sorting before pagination.',
 		);
 	}
 

@@ -5,6 +5,7 @@ import {
 	batchValues,
 	caseWhen,
 	cast,
+	coalesce,
 	col,
 	count,
 	createHookManager,
@@ -63,6 +64,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 					units: 'integer',
 					pay: 'decimal',
 					hired: 'date',
+					departmentId: ref('departments', { as: 'department' }),
 				},
 				departments: { id: 'integer' },
 			}),
@@ -75,7 +77,10 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 		const cases = [
 			[
 				read.columns([
-					caseWhen(eq('id', 0), 1).else(literal('other')).as('value'),
+					caseWhen(eq('id', 0), literal(1))
+						.when(eq('id', 0), literal('other'))
+						.else(literal(0))
+						.as('value'),
 				]),
 				'Use one result type',
 			],
@@ -94,6 +99,12 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Use an int32 column or literal when adding or subtracting bound values.',
 			],
 			[
+				read.where(
+					op('=', op('>', param(10), param(2)), op('>', exprRef('units'), 0)),
+				),
+				'Use a typed integer expression or literal in a numeric comparison.',
+			],
+			[
 				read.columns([caseWhen(gt('pay', 2), 1).as('value')]),
 				'Comparison or ordering of decimal column "pay"',
 			],
@@ -106,10 +117,22 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Comparison or ordering of decimal column "pay"',
 			],
 			[
+				read.where(fn('mod', invalidCase, 2).eq(1)),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
 				read.columns([
 					caseWhen(existsSubquery(subquery('departments')), 1).as('value'),
 				]),
 				/predicate subquery/i,
+			],
+			[
+				read.columns([
+					caseWhen(exists('department'), literal(1))
+						.else(literal(0))
+						.as('value'),
+				]),
+				'Use a direct relation predicate or filter explicitly joined columns.',
 			],
 			[
 				read.columns(['id']).distinct().orderBy(span),
@@ -123,10 +146,22 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Computed ordering with DISTINCT',
 			],
 			[
-				read.columns(['team', span.as('value')]).groupBy(['team']),
+				read
+					.columns(['team', 'id'])
+					.distinctOn('team')
+					.orderBy('team')
+					.orderBy(span),
+				'Sort the output rows in your application before applying pagination.',
+			],
+			[
+				read.columns(['team', op('+', span, 1).as('value')]).groupBy(['team']),
 				'Include "units" in groupBy()',
 			],
 			[grouped.having(span.gt(2)), 'Include "units" in groupBy()'],
+			[
+				grouped.having(op('+', count(), 1).gt(2)),
+				'Use int32 operands with addition and subtraction.',
+			],
 			[
 				read
 					.columns(['team', caseWhen(gt('units', 2), literal(1)).as('value')])
@@ -143,10 +178,20 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Use a declared-column predicate in the subquery',
 			],
 			[
+				read.where(
+					existsSubquery(subquery('employees').where(lt('units', span))),
+				),
+				'Use a declared-column predicate in the subquery',
+			],
+			[
 				read.where(span.eq('2')),
 				'Compare an int32 expression with an int32 value',
 			],
 			[read.where(span.eq(1.5)), /signed 32-bit integer/],
+			[
+				read.where(op('>=', exprRef('units'), param(1.5)).eq(null)),
+				/signed 32-bit integer/,
+			],
 			[
 				read.where(op('>=', exprRef('units'), literal(1.5))),
 				/signed 32-bit integer/,
@@ -161,6 +206,10 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns(['id', cast(count(), 'int').as('n')]),
+				'Include "id" in groupBy()',
+			],
+			[
+				read.columns(['id', cast(fn('count', literal(1)), 'int').as('n')]),
 				'Include "id" in groupBy()',
 			],
 			[
@@ -180,6 +229,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Use a separate revision for an exact temporal version.',
 			],
 			...[
+				coalesce(['team'], 'value'),
 				fn('coalesce', exprRef('team'), literal('all')).as('value'),
 				fn('nullif', exprRef('team'), literal('all')).as('value'),
 				fn('lower', exprRef('team')).as('value'),
@@ -190,7 +240,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				(expression) =>
 					[
 						read.columns([expression]),
-						'Read the input columns and compute this expression in your application.',
+						'Apply any resulting filters or sorting before pagination.',
 					] as const,
 			),
 		] as const;

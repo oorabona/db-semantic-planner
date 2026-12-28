@@ -463,6 +463,8 @@ an int32 column or literal, to establish its result type on both databases.
 Use `op('+', ...)` and `op('-', ...)` with int32 operands, and
 `fn('mod', value, divisor)` with a nonzero int32 literal divisor.
 Use an int32 column or literal when adding or subtracting bound values.
+Each int32 comparison needs at least one typed operand. In `HAVING`, an
+INTEGER aggregate can be compared with an int32 calculation on a grouping key.
 Use computed predicates in the outer query.
 Use an ordinary column predicate in a membership or presence subquery.
 `cast(count(), 'int')` returns a JavaScript number for each explicit or

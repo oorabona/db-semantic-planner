@@ -1002,7 +1002,7 @@ function lowerReadOrdering(
 			if (distinct || statement.distinctClause?.length)
 				deferredRead(
 					'Computed ordering with DISTINCT',
-					'Sort the output rows in your application.',
+					'Sort the output rows in your application before applying pagination.',
 				);
 			return { SortBy: { ...sort, node: scalar.node } };
 		}
