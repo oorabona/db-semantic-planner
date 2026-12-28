@@ -603,7 +603,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | --- | --- | --- | --- |
 | `select()`, `from(orm.tables.x)`, `.columns()` | `SELECT employees.id, employees.name FROM pg_temp.employees` | `SELECT "employees"."id", "employees"."name" FROM "main"."employees"` | Available |
 | `exprRef().as()`, `col()`, root `*` | Selected column aliases and `employees.*` | Same projection. The SQLite decoder uses the positions and actual wildcard columns returned by the driver | Available |
-| `.all()`, `.first()`, `executeOne()`, `executeOneOrThrow()` | Typed execution of compiled `SELECT`. `.first()` can request one row | Typed statement execution. `.first()` on `UNION ALL` runs the whole compound and returns its first row, with unspecified row order | Available for compiled reads |
+| `.all()`, `.first()`, `executeOne()`, `executeOneOrThrow()` | Typed execution of compiled `SELECT`. `.first()` can request one row | SQLite runs `UNION ALL` without an added `LIMIT`. `.first()` takes the first row after query hooks or returns `undefined`. Compound row order is unspecified | Available for compiled reads |
 | `eq`, `gt`, `lt`, `isDistinctFrom`, `isNull`, `and`, `or`, `not` | SQL scalar comparisons, `IS DISTINCT FROM`, NULL tests and Boolean predicates | Same operators for admitted scalar types and storage | Available by type |
 | `defaultFilters`, `.withoutDefaultFilters()` | Adds the issuing read's predicates to WHERE and relation scope | Same plan and predicate injection on admitted reads | Available by query shape |
 | `like`, case-insensitive `like` | `LIKE`, `ILIKE` with PostgreSQL collation rules | `GLOB` translation for binary matching and an adapter case-insensitive function. Locale rules can differ | Available with documented boundaries |
@@ -692,7 +692,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `transactionTimeoutMs`, `idleInTransactionTimeoutMs`, `signal` | Server/session timeouts and managed checkout cancellation | The adapter refuses these options before the transaction callback runs | Refused |
 | `connectionParameters`, `setTransactionParameters()` | PostgreSQL connection variables and transaction-scoped settings | Allowlisted PRAGMAs with verified ownership, restoration and scope, separately from PG-only variables | Refused for the PG configuration surface |
 | `withPinnedConnection()` | An exclusive physical `PoolClient` for a callback | A borrowed `DatabaseSync` is already physical. Bounded callback access with the same queue and validity checks | No distinct SQLite helper |
-| Root ORM during an active transaction | Unpinned work can use another checkout | Inside the callback, use `tx` on that connection. A root call from outside the callback waits in the connection queue. A separate WAL reader sees committed data | SQLite scopes available |
+| Root ORM during an active transaction | Unpinned work can use another checkout | Use the callback's `tx` on its connection. A root call outside an active SQLite transaction waits in the connection queue. Finish an active transaction before waiting on another busy connection. A separate WAL reader sees committed data | SQLite scopes available |
 
 ### Schema and migrations
 
