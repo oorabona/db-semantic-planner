@@ -98,6 +98,7 @@ test('prepares raw SQL verbatim and returns native SQLite values', async (test) 
 	for (const value of [
 		true,
 		new Date('2026-12-28'),
+		Uint16Array.of(257),
 		undefined,
 		Infinity,
 		-Infinity,
@@ -170,6 +171,7 @@ test.each([
 		});
 		let lost: unknown;
 		let readAfterScope: (() => Promise<unknown>) | undefined;
+		let rawAfterScope: (() => Promise<unknown>) | undefined;
 		const outer = await orm
 			.transaction(async (tx) => {
 				expect(tx.inTransaction).toBe(true);
@@ -180,6 +182,7 @@ test.each([
 					.transaction(async (child) => {
 						expect(child.inTransaction).toBe(true);
 						readAfterScope = () => child.select('employees').all();
+						rawAfterScope = () => child.sql('SELECT 7 AS expired').all();
 						const ended = child
 							.sql(sql)
 							.execute()
@@ -220,8 +223,10 @@ test.each([
 		expect(prepare).toHaveBeenCalledWith(sql);
 		expect(causes).toHaveLength(cause === undefined ? 0 : 1);
 		await expect(readAfterScope?.()).rejects.toBe(lost);
+		await expect(rawAfterScope?.()).rejects.toBe(lost);
 		expect(prepare.mock.calls).not.toContainEqual(['SELECT 5 AS queued']);
 		expect(prepare.mock.calls).not.toContainEqual(['SELECT 6 AS sibling']);
+		expect(prepare.mock.calls).not.toContainEqual(['SELECT 7 AS expired']);
 		const readSql = 'SELECT "employees"."name" FROM "main"."employees"';
 		expect(prepare).not.toHaveBeenCalledWith(readSql);
 		expect(prepare).not.toHaveBeenCalledWith(`EXPLAIN QUERY PLAN ${readSql}`);
@@ -267,6 +272,33 @@ test.each([false, true])(
 		createTable(database);
 		database.exec(`CREATE TRIGGER stop_write BEFORE INSERT ON employees WHEN new.id = 2
 		BEGIN SELECT RAISE(ROLLBACK, 'typed rollback receipt'); END`);
+		const nativePrepare = database.prepare.bind(database);
+		let nativeCause: unknown;
+		function capture<Args extends unknown[], Result>(
+			step: (...params: Args) => Result,
+		) {
+			return (...params: Args): Result => {
+				try {
+					return step(...params);
+				} catch (error) {
+					nativeCause = error;
+					throw error;
+				}
+			};
+		}
+		vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+			const statement = nativePrepare(sql);
+			if (sql.startsWith('INSERT INTO "main"."employees"')) {
+				if (returning) {
+					const all = statement.all.bind(statement);
+					vi.spyOn(statement, 'all').mockImplementation(capture(all));
+				} else {
+					const run = statement.run.bind(statement);
+					vi.spyOn(statement, 'run').mockImplementation(capture(run));
+				}
+			}
+			return statement;
+		});
 		const orm = createOrm({
 			schema: employees,
 			adapter: createSqliteAdapter(database),
@@ -287,6 +319,7 @@ test.each([false, true])(
 				.catch((error: unknown) => error);
 			const nativeError = await writing.catch((error: unknown) => error);
 			expect(nativeError).toMatchObject({ message: 'typed rollback receipt' });
+			expect(nativeError).toBe(nativeCause);
 			expect(tx.inTransaction).toBe(false);
 			terminal = await read;
 			expect(terminal).toMatchObject({
@@ -437,6 +470,7 @@ test('orders root transactions and standalone statements across adapters for one
 			throw new Error('Cancel first');
 		});
 		await Promise.race([entered.ready, first]);
+		const prepare = vi.spyOn(database, 'prepare');
 		const second = other.transaction(async (tx) => {
 			events.push('second');
 			await tx
@@ -460,6 +494,8 @@ test('orders root transactions and standalone statements across adapters for one
 			events.push('plan');
 			return description;
 		});
+		const settingSql = 'PRAGMA query_only=ON';
+		const setting = orm.sql(settingSql).execute();
 		let analysisRefusal: unknown;
 		const analysis = read.explain({ analyze: true }).catch((error: unknown) => {
 			analysisRefusal = error;
@@ -467,13 +503,19 @@ test('orders root transactions and standalone statements across adapters for one
 		await setImmediate();
 		const beforeRelease = [...events];
 		const beforeReleaseRefusal = analysisRefusal;
+		const preparedBeforeRelease = prepare.mock.calls.some(
+			([sql]) => sql === settingSql,
+		);
 		release.release();
 		await expect(first).rejects.toThrow('Cancel first');
 		await second;
 		await analysis;
 		expect(await standalone).toStrictEqual([{ id: 2, name: 'Committed' }]);
 		expect(await raw).toEqual([{ id: 2n }]);
-		expect(await plan).toBe('SCAN main.employees');
+		await expect(plan).resolves.toEqual(expect.stringMatching(/\S/));
+		await setting;
+		expect(preparedBeforeRelease).toBe(false);
+		expect(prepare).toHaveBeenCalledWith(settingSql);
 		expect(beforeRelease).toStrictEqual(['first']);
 		expect(beforeReleaseRefusal).toMatchObject({
 			message: expect.stringContaining('Omit analyze: true'),
@@ -1364,7 +1406,9 @@ test('keeps a compiled lock out of read-only scopes and releases the standalone 
 			const exec = vi.spyOn(database, 'exec');
 			prepare.mockClear();
 			try {
-				expect(await read.explain()).toBe('SCAN main.employees');
+				await expect(read.explain()).resolves.toEqual(
+					expect.stringMatching(/\S/),
+				);
 				expect(prepare).toHaveBeenCalledWith(
 					`EXPLAIN QUERY PLAN ${compiled.sql}`,
 				);

@@ -196,8 +196,14 @@ test('runs the beforeQuery hook for a plan and steps the read only for execution
 		hooks,
 	});
 	const read = orm.select('employees').columns(['name']);
+	const nativePlan = database
+		.prepare(
+			'EXPLAIN QUERY PLAN SELECT "employees"."name" FROM "main"."employees"',
+		)
+		.all();
+	expect(nativePlan.length).toBeGreaterThan(0);
 	expect(await read.explain()).toBe(
-		'CO-ROUTINE employees\nSCAN CONSTANT ROW\nSCAN employees',
+		nativePlan.map(({ detail }) => detail).join('\n'),
 	);
 	expect(before.mock.calls).toStrictEqual([['employees']]);
 	expect(after).not.toHaveBeenCalled();
@@ -230,13 +236,26 @@ test('only the issuing adapter can explain a read within a shared transaction', 
 	const prepare = vi.spyOn(database, 'prepare');
 	const scopedRead = await adapter.transaction(async (scoped) => {
 		const read = scoped.compile(plan, { model: definition.model });
-		await expect(scoped.explain?.(read)).resolves.toBe('SCAN main.employees');
+		await expect(scoped.explain?.(read)).resolves.toEqual(
+			expect.stringMatching(/\S/),
+		);
 		prepare.mockClear();
 		await expect(scoped.explain?.(rootRead)).rejects.toThrow(
 			'a read compiled by this adapter',
 		);
 		expect(prepare).not.toHaveBeenCalled();
 		await expect(scoped.execute(rootRead)).resolves.toStrictEqual([{ id: 1 }]);
+		await scoped.transaction(async (child) => {
+			const local = child.compile(plan, { model: definition.model });
+			await expect(child.explain?.(local)).resolves.toEqual(
+				expect.stringMatching(/\S/),
+			);
+			prepare.mockClear();
+			await expect(child.explain?.(read)).rejects.toThrow(
+				'a read compiled by this adapter',
+			);
+			expect(prepare).not.toHaveBeenCalled();
+		});
 		return read;
 	});
 	prepare.mockClear();

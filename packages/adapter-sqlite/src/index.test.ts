@@ -146,10 +146,17 @@ test('the exported compile-only factory does not construct DatabaseSync', () => 
 		const { createOrm, eq, schema } = await import('@dbsp/core');
 		assert.throws(() => openSqliteDatabase(), /DatabaseSync constructor probe/);
 		assert.deepEqual([databaseAttempts, workerAttempts], [1, 1]);
-		const orm = createOrm({ schema: schema({ employees: { id: 'integer' } }), adapter: createSqliteCompileOnlyAdapter() });
-		const { sql, params } = orm.select('employees').columns(['id']).where(eq('id', 1)).dump();
+		const orm = createOrm({ schema: schema({ employees: { id: { type: 'integer', primaryKey: true }, name: 'text' } }), adapter: createSqliteCompileOnlyAdapter() });
+		const read = orm.select('employees').columns(['id']).where(eq('id', 1));
+		const { sql, params } = read.dump();
 		assert.equal(sql, 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1');
 		assert.deepEqual(params, [1n]);
+		orm.withCte('picked').as(read).query((from) => from.select('picked').columns(['id'])).dump();
+		read.unionAll(read).dump();
+		orm.insert('employees').values({ id: 1, name: 'Ada' }).dump();
+		orm.update('employees').set({ name: 'Bea' }).where(eq('id', 1)).dump();
+		orm.delete('employees').where(eq('id', 1)).dump();
+		orm.upsert('employees').values({ id: 1, name: 'Bo' }).onConflict(['id']).doNothing().dump();
 		assert.deepEqual([databaseAttempts, workerAttempts], [1, 1]);
 	`,
 		],
