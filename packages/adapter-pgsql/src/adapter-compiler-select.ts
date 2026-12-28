@@ -414,6 +414,7 @@ function compileJoinIntents(
 			...(deps.dialectCapabilities !== undefined && {
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
+			...(deps.compilerDialect && { compilerDialect: deps.compilerDialect }),
 			maxRecursiveDepth: MAX_DEPTH_LIMIT,
 		};
 		const resolved = join;

@@ -15,6 +15,7 @@ export type SqliteReadOutput =
 			readonly kind: 'value';
 			readonly column: ColumnIR;
 			readonly output: string;
+			readonly sourceTable?: string;
 	  };
 
 export interface SqliteReadProjection {
@@ -119,6 +120,7 @@ function sqliteDecoders(
 	const outputs = projection.flatMap<{
 		readonly column?: ColumnIR;
 		readonly output: string;
+		readonly sourceTable?: string;
 	}>((item) => {
 		if (item.kind === 'value') {
 			offset++;
@@ -140,13 +142,18 @@ function sqliteDecoders(
 	if (starWidth < 1 || offset !== origins.length)
 		throw new Error('SQLite returned an unexpected positional row.');
 	const names = new Set<string>();
-	return outputs.map(({ column, output }) => {
+	return outputs.map(({ column, output, sourceTable }) => {
 		if (names.has(output))
 			throw new Error(
 				`Duplicate SQLite output "${output}". Use a different column alias.`,
 			);
 		names.add(output);
-		return { output, column, type: column && classifySqliteColumn(column) };
+		return {
+			output,
+			column,
+			sourceTable,
+			type: column && classifySqliteColumn(column),
+		};
 	});
 }
 
@@ -174,11 +181,11 @@ export function readSqliteRows<T>(
 			);
 		}
 		return Object.fromEntries(
-			decoders.map(({ column, type, output }, index) => [
+			decoders.map(({ column, type, output, sourceTable }, index) => [
 				output,
 				column && type
 					? readValue(
-							projection.table.name,
+							sourceTable ?? projection.table.name,
 							column,
 							type,
 							output,

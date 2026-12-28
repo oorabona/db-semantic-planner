@@ -257,8 +257,8 @@ Set `lockTimeoutMs` to allow a bounded wait for another writer, or use
 `readOnly: true` for a read-only transaction. Isolation requests use SQLite's
 serializable isolation.
 
-The ORM supports direct root projections, scalar filters and a single literal
-row insert. For the same page across engines,
+The ORM supports column projections, scalar filters, flat joins and a single
+literal row insert. For the same page across engines,
 order by a total key such as a primary key. Decimals, JSON and lists support
 projection, assignment and null tests in this version. Use the native
 connection for schema setup before starting ORM work.
@@ -282,6 +282,47 @@ the writer when its statement finishes. The adapter verifies lock eligibility
 with a zero-row write before the first locking read of a table on a connection.
 Use a writable connection and a table that accepts that check. A queue must
 change a selected job's eligibility before committing the claim.
+
+## Join related rows
+
+Use a declared relation to join its target and alias any related columns you
+want in the flat result. A left join keeps root rows with no matching target.
+
+```js
+import { createOrm, exprRef, ref, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE employees (id INTEGER PRIMARY KEY, departmentId INTEGER REFERENCES departments);
+    INSERT INTO departments VALUES (1, 'Sales');
+    INSERT INTO employees VALUES (1, 1), (2, NULL);
+  `);
+  const definition = schema({
+    departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+    employees: {
+      id: { type: 'integer', primaryKey: true },
+      departmentId: ref('departments', { as: 'department', nullable: true }),
+    },
+  });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.select('employees')
+    .join('department', { type: 'left' })
+    .columns(['id', exprRef('department.name').as('departmentName')])
+    .orderBy('id')
+    .all();
+  console.log(rows); // [{ id: 1, departmentName: 'Sales' }, { id: 2, departmentName: null }]
+} finally {
+  database.close();
+}
+```
+
+Use a direct relation predicate such as `exists('department', { where: ... })`
+to filter root rows without projecting related columns. Join aliases must be
+distinct under SQLite's ASCII case-insensitive identifier matching. To sort
+exact decimals, select the values and sort them in your application.
 
 ## Unsupported SQL constructs
 
