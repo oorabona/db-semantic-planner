@@ -152,7 +152,25 @@ describe('adapter compilation', () => {
 			.select('users')
 			.columns([rowNumber().as('position')])
 			.dump();
-		expect(cacheCompile).toHaveBeenCalledTimes(1);
+		expect(cacheCompile).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				intent: expect.objectContaining({
+					select: {
+						type: 'expressions',
+						columns: [
+							{
+								kind: 'window',
+								function: 'row_number',
+								alias: 'position',
+								over: {},
+							},
+						],
+					},
+				}),
+			}),
+			expect.anything(),
+		);
+		expect(adapter.compile).not.toHaveBeenCalled();
 	});
 
 	it('delegates returned columns to the mutation compiler', () => {
@@ -172,7 +190,15 @@ describe('adapter compilation', () => {
 			sql: 'INSERT INTO users (id) VALUES ($1) RETURNING id',
 			params: [1],
 		});
-		expect(adapter.compileInsert).toHaveBeenCalledTimes(1);
+		expect(adapter.compileInsert).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				type: 'insert',
+				table: 'users',
+				values: [{ id: 1 }],
+				returning: ['id'],
+			}),
+			expect.anything(),
+		);
 	});
 });
 

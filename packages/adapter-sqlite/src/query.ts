@@ -5,6 +5,7 @@ import {
 	defaultFkDerivation,
 	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
+import { InvalidOperationError } from '@dbsp/core';
 import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
 import {
 	type ColumnIR,
@@ -23,7 +24,6 @@ import {
 	checkSqliteAssignment,
 	checkSqliteCompileSchema,
 	checkSqliteExpressions,
-	checkSqliteMutation,
 } from './refusals.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeSqliteValue } from './values/encode.js';
@@ -285,21 +285,26 @@ export function compileSqliteInsert(
 	intent: InsertIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
-	checkSqliteCompileSchema(options?.schemaName);
-	checkSqliteMutation(intent);
-	const { column, deps } = compilerInput(options, intent.table);
 	const row = intent.values[0];
 	if (!row || intent.values.length !== 1 || intent.matchInput) {
 		return deferredWrite('Insert beyond one row of scalar assignments');
 	}
+	checkSqliteCompileSchema(options?.schemaName);
+	if (intent.returning?.length || intent.returningItems?.length) {
+		throw new InvalidOperationError(
+			'insert',
+			'RETURNING is not supported by this adapter. Run the mutation without requesting returned columns.',
+		);
+	}
+	const { column, deps } = compilerInput(options, intent.table);
 	const fields = Object.entries(row);
 	if (fields.length === 0)
 		return deferredWrite('An insert with no explicit assignments');
+	for (const [, value] of fields) checkSqliteAssignment(value);
 	const encoded = Object.fromEntries(
 		fields.map(([field, value]) => {
 			const input = unwrapIssuedParamIntent(value);
 			if (input === value && isIssuedValue(input)) {
-				checkSqliteAssignment(input);
 				return deferredWrite('An insert expression');
 			}
 			return [field, encodeSqliteValue(column(field), input)];

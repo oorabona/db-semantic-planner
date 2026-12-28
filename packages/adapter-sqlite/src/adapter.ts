@@ -6,16 +6,10 @@ import type {
 	CompiledNqlQuery,
 	CompiledQuery,
 	CompileOptions,
-	CteQueryIntent,
 	Dump,
 	DumpMeta,
-	ExpressionIntent,
 	InsertIntent,
-	ModelIR,
-	MutationIntent,
 	PlanReport,
-	RecursivePlanReport,
-	SetOperationIntent,
 	TableIR,
 	TransactionOptions,
 } from '@dbsp/types';
@@ -31,12 +25,7 @@ import {
 	deferredWrite,
 } from './query.js';
 import { readSqliteRows } from './read.js';
-import {
-	checkSqliteCompileSchema,
-	checkSqliteExpressions,
-	checkSqliteMutation,
-	refuseSqliteSchema,
-} from './refusals.js';
+import { refuseSqliteSchema } from './refusals.js';
 import type { SqliteValue } from './values/encode.js';
 
 type BoundStatement = {
@@ -119,64 +108,16 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return this.capture(compileSqliteInsert(intent, options));
 	}
 
-	private refuseMutation(
-		intent: MutationIntent,
-		operation: string,
-		options?: CompileOptions,
-	): never {
-		checkSqliteMutation(intent);
-		checkSqliteCompileSchema(options?.schemaName);
-		return deferredWrite(operation);
-	}
-
-	compileInsertFrom: Adapter<DB>['compileInsertFrom'] = (intent, options) =>
-		this.refuseMutation(intent, 'INSERT from a query', options);
-	compileUpdate: Adapter<DB>['compileUpdate'] = (intent, options) =>
-		this.refuseMutation(intent, 'UPDATE', options);
-	compileBatchUpdate: Adapter<DB>['compileBatchUpdate'] = (intent, options) =>
-		this.refuseMutation(intent, 'Batch UPDATE', options);
-	compileDelete: Adapter<DB>['compileDelete'] = (intent, options) =>
-		this.refuseMutation(intent, 'DELETE', options);
-	compileUpsert: Adapter<DB>['compileUpsert'] = (intent, options) =>
-		this.refuseMutation(intent, 'UPSERT', options);
-	compileUpsertFrom: Adapter<DB>['compileUpsertFrom'] = (intent, options) =>
-		this.refuseMutation(intent, 'UPSERT from a query', options);
-
-	compileRecursive(
-		report: RecursivePlanReport,
-		_model: ModelIR,
-		options?: CompileOptions,
-	): never {
-		checkSqliteExpressions(report.intent);
-		checkSqliteExpressions(report.recursiveFilters);
-		checkSqliteCompileSchema(options?.schemaName);
-		return deferredRead('Recursive query');
-	}
-
-	compileCteQuery(intent: CteQueryIntent, options?: CompileOptions): never {
-		checkSqliteExpressions(intent, true);
-		checkSqliteCompileSchema(options?.schemaName);
-		return deferredRead('Common table expression');
-	}
-
-	compileSetOperation(
-		intent: SetOperationIntent,
-		_model: ModelIR,
-		options?: CompileOptions,
-	): never {
-		checkSqliteExpressions(intent, true);
-		checkSqliteCompileSchema(options?.schemaName);
-		return deferredRead('Set operation');
-	}
-
-	compileSelectExpression(
-		expression: ExpressionIntent,
-		options?: CompileOptions,
-	): never {
-		checkSqliteExpressions(expression);
-		checkSqliteCompileSchema(options?.schemaName);
-		return deferredRead('Standalone SQL expression');
-	}
+	compileInsertFrom = () => deferredWrite('INSERT from a query');
+	compileUpdate = () => deferredWrite('UPDATE');
+	compileBatchUpdate = () => deferredWrite('Batch UPDATE');
+	compileDelete = () => deferredWrite('DELETE');
+	compileUpsert = () => deferredWrite('UPSERT');
+	compileUpsertFrom = () => deferredWrite('UPSERT from a query');
+	compileRecursive = () => deferredRead('Recursive query');
+	compileCteQuery = () => deferredRead('Common table expression');
+	compileSetOperation = () => deferredRead('Set operation');
+	compileSelectExpression = () => deferredRead('Standalone SQL expression');
 
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {
 		return {

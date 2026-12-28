@@ -1,22 +1,17 @@
+import { declaresPostgresArray } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
+import { forEachIntentNode } from '@dbsp/core/internal';
+import { EXPRESSION_BRAND, NotYetSupportedError } from '@dbsp/types';
 import {
-	forEachIntentNode,
-	getRelationalReadPolicy,
-} from '@dbsp/core/internal';
-import {
-	EXPRESSION_BRAND,
-	type MutationIntent,
-	NotYetSupportedError,
-	type QueryIntent,
-} from '@dbsp/types';
-import { issuedValueMark } from '@dbsp/types/internal';
+	issuedValueMark,
+	SUBQUERY_EXPRESSION_BRAND,
+} from '@dbsp/types/internal';
 
 export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 	forEachIntentNode(intent, isQuery, (node) => {
 		const read = (key: string): unknown =>
 			Object.getOwnPropertyDescriptor(node, key)?.value;
 		if (read('type') === 'select') {
-			const query = node as unknown as QueryIntent;
 			const joins = read('joins');
 			if (
 				read('batchValuesSource') ||
@@ -32,8 +27,6 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 					2223,
 				);
 			}
-			// Compound readers can carry an issued plan with resolved filters.
-			checkSqliteExpressions(getRelationalReadPolicy(query)?.report?.execution);
 		}
 		const kind = read('kind');
 		if (kind === 'window') {
@@ -49,7 +42,9 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 			kind === 'unnestCte' ||
 			(kind === 'cast' &&
 				typeof typeName === 'string' &&
-				typeName.endsWith('[]')) ||
+				declaresPostgresArray(typeName)) ||
+			(read('function') === 'array_agg' &&
+				(kind === 'aggregate' || typeof read('field') === 'string')) ||
 			((kind === 'customFn' || kind === 'call') &&
 				typeof name === 'string' &&
 				['array_agg', 'pg_catalog.array_agg'].includes(name.toLowerCase()))
@@ -63,39 +58,15 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 }
 
 export function checkSqliteAssignment(value: unknown): void {
-	if (issuedValueMark(value, EXPRESSION_BRAND) === true)
+	if (issuedValueMark(value, EXPRESSION_BRAND) === true) {
 		checkSqliteExpressions(
 			Object.getOwnPropertyDescriptor(value, 'intent')?.value,
 		);
-}
-
-export function checkSqliteMutation(intent: MutationIntent): void {
-	if (intent.returning?.length || intent.returningItems?.length) {
-		throw new InvalidOperationError(
-			intent.type,
-			'RETURNING is not supported by this adapter. Run the mutation without requesting returned columns.',
-		);
-	}
-	if ('where' in intent) checkSqliteExpressions(intent.where);
-	if ('select' in intent)
+	} else if (issuedValueMark(value, SUBQUERY_EXPRESSION_BRAND) === true) {
 		checkSqliteExpressions(
-			{ kind: 'cteQuery', query: intent.select, ctes: intent.ctes },
+			Object.getOwnPropertyDescriptor(value, 'intent')?.value,
 			true,
 		);
-	if ('sourceQuery' in intent) checkSqliteExpressions(intent.sourceQuery, true);
-	const checkRow = (row: Readonly<Record<string, unknown>>) => {
-		for (const { value } of Object.values(
-			Object.getOwnPropertyDescriptors(row),
-		)) {
-			checkSqliteAssignment(value);
-		}
-	};
-	if ('values' in intent) for (const row of intent.values) checkRow(row);
-	if ('set' in intent) checkRow(intent.set);
-	if ('scalarSet' in intent && intent.scalarSet) checkRow(intent.scalarSet);
-	if ('action' in intent && intent.action.type === 'doUpdate') {
-		checkSqliteExpressions(intent.action.where);
-		if (intent.action.set) checkRow(intent.action.set);
 	}
 }
 

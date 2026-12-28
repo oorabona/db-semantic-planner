@@ -176,9 +176,13 @@ function walkQuery(
 		const columns = own(select, 'columns');
 		if (Array.isArray(columns)) visit(columns);
 		const aggregates = own(select, 'aggregates');
-		if (Array.isArray(aggregates))
-			for (const aggregate of items(aggregates))
-				if (isObject(aggregate)) visit(own(aggregate, 'filter'));
+		if (Array.isArray(aggregates)) {
+			for (const aggregate of items(aggregates)) {
+				if (!isObject(aggregate)) continue;
+				if (inBody && matches(aggregate)) onHit(aggregate);
+				visit(own(aggregate, 'filter'));
+			}
+		}
 	}
 	const orderBy = own(query, 'orderBy');
 	if (Array.isArray(orderBy))

@@ -16,8 +16,10 @@ import {
 	not,
 	op,
 	param,
+	plan,
 	rowNumber,
 	schema,
+	subquery,
 } from '@dbsp/core';
 import { expect, test, vi } from 'vitest';
 import { createSqliteAdapter, openSqliteDatabase } from './index.js';
@@ -44,15 +46,40 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 		).toThrow(nativeArrayRefusal);
 		expect(() => read.dump()).toThrow(nativeArrayRefusal);
 		await expect(read.all()).rejects.toThrow(nativeArrayRefusal);
-		expect(() => orm.selectExpression(cast(literal('{a}'), 'text[]'))).toThrow(
-			nativeArrayRefusal,
-		);
+		for (const type of ['integer[]', '_int4']) {
+			expect(() =>
+				orm
+					.select('employees')
+					.columns([cast(literal('{1}'), type).as('ids')])
+					.dump(),
+			).toThrow(nativeArrayRefusal);
+		}
 		expect(() =>
 			orm
 				.select('employees')
 				.columns([fn('pg_catalog.array_agg', exprRef('id')).as('ids')])
 				.dump(),
 		).toThrow(nativeArrayRefusal);
+		const aggregate = plan(
+			{
+				type: 'select',
+				from: 'employees',
+				select: {
+					type: 'aggregate',
+					aggregates: [{ function: 'array_agg', field: 'id' }],
+				},
+			},
+			definition.model,
+		);
+		expect(() =>
+			adapter.compile(aggregate, { model: definition.model }),
+		).toThrow(nativeArrayRefusal);
+		const tags = subquery('employees')
+			.select(array(literal('staff')))
+			.build();
+		await expect(
+			orm.insert('employees').values({ id: 1, tags }).execute(),
+		).rejects.toThrow(nativeArrayRefusal);
 		expect(() =>
 			orm
 				.insert('employees')
@@ -71,19 +98,24 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 				.dump(),
 		).toThrow(nativeArrayRefusal);
 		expect(readTags).toHaveBeenCalledTimes(1);
-		const named = orm
-			.withCte('picked')
-			.as(read)
-			.query((from) => from.select('picked'));
-		expect(() => named.dump()).toThrow(nativeArrayRefusal);
-		await expect(named.all()).rejects.toThrow(nativeArrayRefusal);
-		const nativeSource = orm
-			.withCte('picked')
-			.fromUnnest({ id: [1] }, { id: 'int4' })
-			.query((from) => from.select('picked'));
-		expect(() => nativeSource.dump()).toThrow(nativeArrayRefusal);
-		const scalar = orm.select('employees').columns(['id']);
-		expect(() => scalar.union(read).dump()).toThrow(nativeArrayRefusal);
+		readTags.mockClear();
+		expect(() =>
+			orm
+				.insert('employees')
+				.values([
+					{
+						id: 1,
+						get tags() {
+							return readTags();
+						},
+					},
+					{ id: 2, tags: [] },
+				])
+				.dump(),
+		).toThrow(
+			'Insert beyond one row of scalar assignments in a SQLite operation is not supported yet (#2223).',
+		);
+		expect(readTags).not.toHaveBeenCalled();
 		const window = orm
 			.select('employees')
 			.columns([rowNumber().as('position')]);
@@ -102,7 +134,7 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 	}
 });
 
-test('refuses streaming before compiling its query', async () => {
+test('refuses unavailable streaming and NQL before compiling their queries', async () => {
 	const database = openSqliteDatabase();
 	try {
 		const adapter = createSqliteAdapter(database);
@@ -116,6 +148,9 @@ test('refuses streaming before compiling its query', async () => {
 			.columns([rowNumber().as('position')])
 			.stream();
 		await expect(stream.next()).rejects.toThrow('Cannot execute stream()');
+		expect(() => orm.nql`employees | select id`.dump()).toThrow(
+			'NQL in a SQLite query or write is not supported yet (#2223).',
+		);
 		expect(compile).not.toHaveBeenCalled();
 	} finally {
 		database.close();
@@ -150,33 +185,46 @@ test('refuses a native array from a nested default filter and a before-query hoo
 			.withCte('picked')
 			.as(nested.columns(['id']))
 			.query((from) => from.select('picked'));
-		expect(() => bound.dump()).toThrow(nativeArrayRefusal);
+		expect(() => bound.dump()).toThrow(
+			'Common table expression in a SQLite read is not supported yet (#2222).',
+		);
 		const combined = orm
 			.select('departments')
 			.columns(['id'])
 			.union(nested.columns(['id']));
-		await expect(combined.all()).rejects.toThrow(nativeArrayRefusal);
+		await expect(combined.all()).rejects.toThrow(
+			'Set operation in a SQLite read is not supported yet (#2222).',
+		);
 		const replacement = orm
 			.select('departments')
 			.columns([ids.as('ids')])
 			.plan().intent;
 		const receipt = vi.fn();
-		const hooks = createHookManager().beforeQuery((context) => {
-			receipt(context.intent.from);
-			return { ...context, intent: replacement };
-		});
+		const onError = vi.fn();
+		const hooks = createHookManager()
+			.beforeQuery((context) => {
+				receipt(context.intent.from);
+				return { ...context, intent: replacement };
+			})
+			.onError(({ error, phase }) => {
+				onError(error, phase);
+			});
 		const hooked = createOrm({ schema: definition, adapter, hooks });
 		await expect(hooked.select('departments').all()).rejects.toThrow(
 			nativeArrayRefusal,
 		);
 		expect(receipt).toHaveBeenCalledExactlyOnceWith('departments');
+		expect(onError).toHaveBeenCalledExactlyOnceWith(
+			nativeArrayRefusal,
+			'prepare',
+		);
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {
 		database.close();
 	}
 });
 
-test('keeps returned columns, schema selection, and unavailable batch sources at adapter entry points', () => {
+test('keeps returned columns, schema selection, and unavailable batch sources at adapter entry points', async () => {
 	const database = openSqliteDatabase();
 	try {
 		const adapter = createSqliteAdapter(database);
@@ -192,6 +240,7 @@ test('keeps returned columns, schema selection, and unavailable batch sources at
 		});
 		const insert = orm.insert('employees').values({ id: 1 });
 		expect(() => insert.returning(['id']).dump()).toThrow(returning);
+		await expect(insert.returning(['id']).execute()).rejects.toThrow(returning);
 		expect(() => insert.returning(['id'], { matchInput: true }).dump()).toThrow(
 			'Invalid insert: returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput',
 		);
@@ -215,8 +264,24 @@ test('keeps returned columns, schema selection, and unavailable batch sources at
 		expect(() => orm.withSchema('main')).toThrow(schemaRefusal);
 		expect(() => adapter.withSchema('archive')).toThrow(schemaRefusal);
 		expect(() => insert.dump({ schemaName: 'archive' })).toThrow(schemaRefusal);
+		expect(() =>
+			adapter.compile(orm.select('employees').plan(), {
+				model: definition.model,
+				schemaName: 'archive',
+			}),
+		).toThrow(schemaRefusal);
 		const { sql, params } = insert.dump({ schemaName: 'main' });
 		expect({ sql, params }).toStrictEqual({
+			sql: 'INSERT INTO "main"."employees" ("id") VALUES ($1)',
+			params: [1n],
+		});
+		const row = { id: 1 };
+		Object.defineProperty(row, 'tags', { value: array(literal('staff')) });
+		const compiled = adapter.compileInsert(
+			{ type: 'insert', table: 'employees', values: [row] },
+			{ model: definition.model },
+		);
+		expect({ sql: compiled.sql, params: compiled.parameters }).toStrictEqual({
 			sql: 'INSERT INTO "main"."employees" ("id") VALUES ($1)',
 			params: [1n],
 		});
@@ -242,7 +307,7 @@ test('keeps returned columns, schema selection, and unavailable batch sources at
 			.as(joined)
 			.query((from) => from.select('picked'));
 		expect(() => bound.dump()).toThrow(
-			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
+			'Common table expression in a SQLite read is not supported yet (#2222).',
 		);
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {

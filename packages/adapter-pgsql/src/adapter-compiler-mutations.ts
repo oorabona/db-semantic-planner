@@ -2990,7 +2990,8 @@ function matchInputCell(
 	}
 }
 
-function declaresArrayForMatchInput(declared: string): boolean {
+/** Array type syntax and the known catalog array spellings. */
+export function declaresPostgresArray(declared: string): boolean {
 	const { base, isArray } = splitDbType(declared);
 	if (isArray) return true;
 	const qualified = splitQualifiedIdentifier(base);
@@ -3119,7 +3120,7 @@ function compileMatchInput(
 			refuse(
 				`cannot carry column '${column}': ${reason}; remove matchInput to keep it`,
 			);
-		if (declaresArrayForMatchInput(declared))
+		if (declaresPostgresArray(declared))
 			return rejectColumn('it is array-typed');
 		const delimiter = nonCommaDelimiterType(declared);
 		if (delimiter !== undefined)
