@@ -27,6 +27,7 @@ import {
 	keyColumnProblem,
 	keyColumns,
 	sameKeyEncoding,
+	withoutImpliedColumnUnique,
 } from './keys.js';
 import {
 	expressionSql,
@@ -419,7 +420,8 @@ function projectDesired(
 	const address = addressOf(addresses, table.name);
 	const columns = (names: readonly string[]) =>
 		names.map((name) => columnName(address, name));
-	const primary = columns(primaryColumns(table));
+	const declaredPrimary = primaryColumns(table);
+	const primary = columns(declaredPrimary);
 	const keyed = keyColumns(table);
 	const liveIndexes = new Map(
 		live?.indexes.flatMap(({ name }) =>
@@ -451,7 +453,7 @@ function projectDesired(
 		columns: table.columns.map((column) => {
 			const name = columnName(address, column.name);
 			return projectColumn(
-				column,
+				withoutImpliedColumnUnique(column, declaredPrimary),
 				name,
 				authoredDefault(column),
 				column.nullable && !primary.includes(name),
@@ -561,8 +563,12 @@ function projectObserved(
 	desired: TableIR | undefined,
 	requestedIndexes: readonly (IndexIR & { name: string })[],
 ): TableIR {
+	const primary = desired === undefined ? [] : primaryColumns(desired);
 	const desiredColumns = new Map(
-		desired?.columns.map((column) => [sqliteName(column.name), column]),
+		desired?.columns.map((column) => [
+			sqliteName(column.name),
+			withoutImpliedColumnUnique(column, primary),
+		]),
 	);
 	const keyed = desired && keyColumns(desired);
 	const requestedNames = new Set(

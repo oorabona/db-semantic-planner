@@ -13,6 +13,22 @@ import {
 	sqliteName,
 } from './sql.js';
 
+export function withoutImpliedColumnUnique(
+	column: ColumnIR,
+	primary: readonly string[],
+): ColumnIR {
+	const [key] = primary;
+	if (
+		!column.unique ||
+		primary.length !== 1 ||
+		key === undefined ||
+		sqliteName(key) !== sqliteName(column.name)
+	)
+		return column;
+	const { unique: _unique, uniqueConstraintName: _name, ...rest } = column;
+	return rest;
+}
+
 export function keyColumns(table: TableIR): ReadonlySet<string> {
 	return new Set(
 		[
