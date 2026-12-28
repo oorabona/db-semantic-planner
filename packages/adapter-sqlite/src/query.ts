@@ -178,10 +178,16 @@ function describeOutputs(
 	statement: SelectStatement,
 	column: ColumnLookup,
 ): readonly SqliteReadOutput[] {
+	let hasWildcard = false;
 	return (statement.targetList ?? []).map((target) => {
 		const item = 'ResTarget' in target ? target.ResTarget : undefined;
 		const field = referenceFields(item?.val)?.at(-1);
-		if (field && 'A_Star' in field) return { kind: 'star' };
+		if (field && 'A_Star' in field) {
+			if (hasWildcard)
+				throw new Error('More than one SQLite wildcard target. Select * once.');
+			hasWildcard = true;
+			return { kind: 'star' };
+		}
 		const name = outputName(field);
 		if (name === undefined) return deferredRead('Computed projection');
 		const declaration = column(name);
@@ -231,6 +237,7 @@ function lowerReadOrdering(
 		const declaration = alias?.kind === 'value' ? alias.column : column(name);
 		const folded = foldSqliteIdentifier(name);
 		if (
+			!hasStar &&
 			knownOutputs.some(
 				(item) =>
 					foldSqliteIdentifier(item.output) === folded &&

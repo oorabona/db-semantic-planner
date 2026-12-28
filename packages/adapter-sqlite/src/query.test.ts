@@ -514,7 +514,7 @@ test('decodes named view outputs by position without a declared SQLite origin', 
 	}
 });
 
-test('rejects duplicate output keys before reading any rows', async () => {
+test('rejects duplicate keys visible when preparing the read', async () => {
 	const database = openSqliteDatabase();
 	try {
 		const observe = vi.fn(() => 'extra');
@@ -594,6 +594,24 @@ test('reads the implicit wildcard emitted for an empty expression list', async (
 		expect(query.sql).toBe('SELECT * FROM "main"."employees"');
 		expect(query.parameters).toStrictEqual([]);
 		expect(await adapter.execute(query)).toStrictEqual([{ id: 1 }]);
+
+		const repeated = plan(
+			{
+				type: 'select',
+				from: 'employees',
+				select: {
+					type: 'expressions',
+					columns: [
+						{ kind: 'column', column: '*' },
+						{ kind: 'column', column: '*', as: '' },
+					],
+				},
+			},
+			model,
+		);
+		expect(() => adapter.compile(repeated, { model })).toThrow(
+			'More than one SQLite wildcard target. Select * once.',
+		);
 	} finally {
 		database.close();
 	}
@@ -630,6 +648,60 @@ test('orders a projected alias by its own column on either side of a wildcard', 
 		);
 		expect(before.dump().params).toStrictEqual([]);
 		expect(after.dump().params).toStrictEqual([]);
+	} finally {
+		database.close();
+	}
+});
+
+test('orders a mixed projection by either of two differently cased declared outputs', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (note INTEGER, id INTEGER);
+			INSERT INTO employees VALUES (1, 20), (2, 10);
+		`);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer', note: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const { id, note } = orm.tables.employees;
+		const before = read.columns([id.as('Note'), '*']).orderBy('Note');
+		const after = read.columns(['*', id.as('Note')]).orderBy('Note');
+		const physical = read.columns(['*', id.as('Note')]).orderBy(note);
+		const byAlias = [
+			{ Note: 10, note: 2, id: 10 },
+			{ Note: 20, note: 1, id: 20 },
+		];
+		expect(await before.all()).toStrictEqual(byAlias);
+		expect(await after.all()).toStrictEqual(byAlias);
+		expect(await physical.all()).toStrictEqual([
+			{ note: 1, id: 20, Note: 20 },
+			{ note: 2, id: 10, Note: 10 },
+		]);
+		expect(before.dump().sql).toBe(
+			'SELECT "employees"."id" AS "Note", "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(after.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "Note" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(physical.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "Note" FROM "main"."employees" ORDER BY "employees"."note" ASC NULLS LAST',
+		);
+		for (const query of [before, after, physical]) {
+			expect(query.dump().params).toStrictEqual([]);
+		}
+		const dotted = read
+			.columns(['*', exprRef('id').as('employees.note')])
+			.orderBy(note);
+		expect(dotted.dump().sql).toBe(
+			'SELECT "employees".*, "id" AS "employees.note" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(dotted.dump().params).toStrictEqual([]);
+		expect(await dotted.all()).toStrictEqual([
+			{ note: 2, id: 10, 'employees.note': 10 },
+			{ note: 1, id: 20, 'employees.note': 20 },
+		]);
 	} finally {
 		database.close();
 	}

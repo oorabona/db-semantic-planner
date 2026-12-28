@@ -443,6 +443,87 @@ test('decodes the result shape after SQLite reprepares a read for new schema', a
 	}
 });
 
+test.each([
+	{
+		shape: 'ordinary',
+		sql: 'SELECT "employees".* FROM "main"."employees" WHERE "employees"."id" = $1',
+		width: 3,
+		row: { id: 1, name: 'Ada', note: 'new' },
+	},
+	{
+		shape: 'mixed',
+		sql: 'SELECT "employees".*, "employees"."id" AS "employeeId" FROM "main"."employees" WHERE "employees"."id" = $1',
+		width: 4,
+		row: { id: 1, name: 'Ada', note: 'new', employeeId: 1 },
+	},
+])(
+	'repeats the $shape wildcard read after its table changes width',
+	async ({ shape, sql, width, row }) => {
+		const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-output-width-'));
+		const path = join(directory, 'employees.sqlite');
+		let reader: DatabaseSync | undefined;
+		let writer: DatabaseSync | undefined;
+		try {
+			reader = openSqliteDatabase(path);
+			const other = openSqliteDatabase(path);
+			writer = other;
+			createTable(reader);
+			reader.exec("INSERT INTO employees VALUES (1, 'Ada')");
+			const orm = createOrm({
+				schema: employees,
+				adapter: createSqliteAdapter(reader),
+			});
+			const base = orm.select('employees').where(eq('id', 1));
+			const read =
+				shape === 'ordinary'
+					? base
+					: base.columns(['*', orm.tables.employees.id.as('employeeId')]);
+			expect(read.dump().sql).toBe(sql);
+			expect(read.dump().params).toStrictEqual([1n]);
+			const prepare = reader.prepare.bind(reader);
+			let nativeWidth: number | undefined;
+			const addColumn = vi.fn(() => {
+				other.exec("ALTER TABLE employees ADD COLUMN note TEXT DEFAULT 'new'");
+			});
+			vi.spyOn(reader, 'prepare').mockImplementation((text) => {
+				const statement = prepare(text);
+				if (text === sql && addColumn.mock.calls.length === 0) {
+					const all = statement.all.bind(statement);
+					vi.spyOn(statement, 'all').mockImplementationOnce((...parameters) => {
+						addColumn();
+						const rows = all(...parameters);
+						const first = rows[0];
+						if (Array.isArray(first)) nativeWidth = first.length;
+						return rows;
+					});
+				}
+				return statement;
+			});
+			const first = await read.all().then(
+				(rows) => ({ rows }),
+				(error: unknown) => ({ error }),
+			);
+			if (nativeWidth === width) {
+				expect(first).toStrictEqual({ rows: [row] });
+			} else {
+				expect(nativeWidth).toBe(width - 1);
+				expect(first).toMatchObject({
+					error: expect.objectContaining({
+						message:
+							'The SQLite table changed while the read was starting. Run the read again.',
+					}),
+				});
+			}
+			expect(await read.all()).toStrictEqual([row]);
+			expect(addColumn).toHaveBeenCalledTimes(1);
+		} finally {
+			writer?.close();
+			reader?.close();
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+
 test('waits asynchronously for another connection and restores its native busy timeout', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-writer-'));
 	const path = join(directory, 'employees.sqlite');

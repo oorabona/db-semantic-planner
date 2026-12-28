@@ -155,19 +155,24 @@ export function readSqliteRows<T>(
 	projection: SqliteReadProjection,
 	parameters: Record<string, SqliteValue>,
 ): T[] {
+	const hasWildcard = projection.outputs.some(({ kind }) => kind === 'star');
 	// A wildcard beside named outputs may already have conflicting public keys.
-	if (
-		projection.outputs.length > 1 &&
-		projection.outputs.some(({ kind }) => kind === 'star')
-	) {
+	if (hasWildcard && projection.outputs.length > 1) {
 		sqliteDecoders(statement, projection);
 	}
 	const rows = statement.all(parameters);
 	// SQLite can reprepare at the first step if another connection changed the schema.
 	const decoders = sqliteDecoders(statement, projection);
 	return rows.map((row) => {
-		if (!Array.isArray(row) || row.length !== decoders.length)
+		if (!Array.isArray(row))
 			throw new Error('SQLite returned an unexpected positional row.');
+		if (row.length !== decoders.length) {
+			throw new Error(
+				hasWildcard
+					? 'The SQLite table changed while the read was starting. Run the read again.'
+					: 'SQLite returned an unexpected positional row.',
+			);
+		}
 		return Object.fromEntries(
 			decoders.map(({ column, type, output }, index) => [
 				output,
