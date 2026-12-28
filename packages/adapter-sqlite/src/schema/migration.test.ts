@@ -1325,6 +1325,80 @@ describe('SQLite migration', () => {
 		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
 	});
 
+	it('keeps raw SQL out of migration inspections and application savepoints', async (test) => {
+		const database = fixture(test);
+		const before = catalogue(database);
+		const definition = schema({
+			employees: { id, name: 'text', label: { type: 'text', nullable: true } },
+		});
+		await expect(
+			migrateSqlite(
+				database,
+				{
+					schema: definition,
+					steps: [
+						{
+							kind: 'assert',
+							phase: 'before-generated-ddl',
+							id: 'inspect',
+							digest: 'inspect-v1',
+							apply: () => {
+								throw new Error('repair should not run');
+							},
+							inspect: async (tx) => {
+								await tx.sql('PRAGMA query_only=OFF').execute();
+								await tx.sql("UPDATE employees SET name = 'Changed'").execute();
+								return 'healthy' as const;
+							},
+						},
+					],
+				},
+				{ mode: 'check' },
+			),
+		).rejects.toMatchObject({
+			code: 'application-step-failed',
+			address: { stepId: 'inspect' },
+			message: expect.stringContaining('Native SQL'),
+		});
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		await expect(
+			migrateSqlite(database, {
+				schema: definition,
+				steps: [
+					{
+						kind: 'once',
+						phase: 'after-generated-ddl',
+						id: 'write',
+						digest: 'write-v1',
+						apply: async (tx) => {
+							await tx.transaction(async (child) => {
+								await child
+									.insert('employees')
+									.values({ id: 2, name: 'Bea', label: 'New' })
+									.execute();
+								expect(
+									await child.select('employees').where(eq('id', 2)).first(),
+								).toStrictEqual({
+									id: 2,
+									name: 'Bea',
+									label: 'New',
+								});
+								await child.sql('COMMIT').execute();
+							});
+						},
+					},
+				],
+			}),
+		).rejects.toMatchObject({
+			code: 'application-step-failed',
+			address: { stepId: 'write' },
+			message: expect.stringContaining('Native SQL'),
+		});
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+	});
+
 	it('rolls back application work if a trigger fabricates another receipt', async (test) => {
 		const database = fixture(test);
 		const program: SqliteMigrateProgram<typeof initialSchema.definition> = {

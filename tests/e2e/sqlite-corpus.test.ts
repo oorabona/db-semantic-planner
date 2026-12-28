@@ -52,6 +52,56 @@ import { closeTestDb, getTestPool } from './testkit/index.js';
 
 afterAll(closeTestDb);
 
+it('uses each engine’s native SQL parameters and raw result types', async () => {
+	const definition = schema({ employees: { id: 'integer' } });
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const postgresSql = `SELECT $1::bigint AS wide, $2::integer AS id, true AS enabled,
+		DATE '2026-12-28' AS date, '{"ok":true}'::jsonb AS json`;
+	const sqliteSql = `SELECT ?1 AS wide, ?2 AS id, 1 AS enabled,
+		'2026-12-28' AS date, '{"ok":true}' AS json`;
+	const pg = postgres.sql(postgresSql, [9007199254740993n, 7]);
+	const lite = sqlite.sql(sqliteSql, [9007199254740993n, 7n], {
+		bigintReads: { id: 'number' },
+	});
+	expect(pg.dump()).toStrictEqual({
+		sql: postgresSql,
+		params: [9007199254740993n, 7],
+	});
+	expect(lite.dump()).toStrictEqual({
+		sql: sqliteSql,
+		params: [9007199254740993n, 7n],
+	});
+	expect(await pg.all()).toStrictEqual([
+		{
+			wide: '9007199254740993',
+			id: 7,
+			enabled: true,
+			date: new Date(2026, 11, 28),
+			json: { ok: true },
+		},
+	]);
+	expect(await lite.all()).toEqual([
+		{
+			wide: 9007199254740993n,
+			id: 7,
+			enabled: 1n,
+			date: '2026-12-28',
+			json: '{"ok":true}',
+		},
+	]);
+});
+
 it('matches typed scalar functions, date extrema, and computed predicate subqueries', async () => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const greaterThan = (addend: number, threshold: number) =>

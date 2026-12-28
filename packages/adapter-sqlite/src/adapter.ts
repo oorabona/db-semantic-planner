@@ -10,6 +10,7 @@ import type {
 	DeleteIntent,
 	Dump,
 	DumpMeta,
+	ExplainReadOptions,
 	InsertIntent,
 	ModelIR,
 	PlanReport,
@@ -29,13 +30,14 @@ import {
 	deferredRead,
 	deferredWrite,
 } from './query.js';
-import { readSqliteRows, type SqliteReadProjection } from './read.js';
+import type { SqliteReadProjection } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
 import { compileSqliteUnionAll } from './union-all.js';
 import type { SqliteValue } from './values/encode.js';
 import { compileSqliteWrite } from './write.js';
 
 type BoundStatement = {
+	readonly kind: 'read' | 'write';
 	readonly parameters: Record<string, SqliteValue>;
 	readonly projection?: SqliteReadProjection;
 	readonly lockTable?: string;
@@ -54,7 +56,14 @@ const capabilities: AdapterCapabilities = {
 	nqlRefusal: { position: 'SQLite query or write', issue: 2223 },
 };
 
-function snapshotBinding(value: unknown): SqliteValue {
+const available = { status: 'available' } as const;
+const compileOnly = {
+	status: 'unavailable',
+	reason: 'this SQLite adapter was created without a connection',
+	fix: 'Use createSqliteAdapter(database) to execute database operations.',
+} as const;
+
+function snapshotBinding(value: unknown, raw = false): SqliteValue {
 	if (
 		value === null ||
 		typeof value === 'string' ||
@@ -63,7 +72,11 @@ function snapshotBinding(value: unknown): SqliteValue {
 	)
 		return value;
 	if (value instanceof Uint8Array) return Uint8Array.from(value);
-	throw new TypeError('Expected an encoded SQLite parameter.');
+	throw new TypeError(
+		raw
+			? 'SQLite raw SQL parameters must be null, strings, finite numbers, bigint or Uint8Array values.'
+			: 'Expected an encoded SQLite parameter.',
+	);
 }
 
 class SqliteAdapter<DB> implements Adapter<DB> {
@@ -72,13 +85,29 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	readonly dialectCapabilities = SQLITE_CAPABILITIES;
 
 	constructor(
-		private readonly connection: SqliteConnection,
+		private readonly connection?: SqliteConnection,
 		private readonly scope?: SqliteScope,
 		private readonly statements = new WeakMap<CompiledQuery, BoundStatement>(),
+		private readonly allowRaw = true,
 	) {}
 
+	get connectionAvailability() {
+		return this.connection ? available : compileOnly;
+	}
+
+	executionAvailable(): boolean {
+		return this.connection !== undefined;
+	}
+
+	private requireConnection(): SqliteConnection {
+		if (this.connection) return this.connection;
+		throw new Error(
+			`Cannot execute: ${compileOnly.reason}. ${compileOnly.fix}`,
+		);
+	}
+
 	get inTransaction(): boolean {
-		return this.scope?.open === true;
+		return this.scope?.open === true && this.scope.root.failure === undefined;
 	}
 
 	getSchemaName(): string {
@@ -87,7 +116,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 
 	private capture<T>(
 		query: CompiledQuery<T>,
-		statement: Omit<BoundStatement, 'parameters'> = {},
+		statement: Omit<BoundStatement, 'parameters'>,
 	): CompiledQuery<T> {
 		const parameters = Object.fromEntries(
 			query.parameters.map((value, index) => [
@@ -109,6 +138,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			options,
 		);
 		return this.capture(query, {
+			kind: 'read',
 			projection,
 			...(requiresWriter && { lockTable: projection.table.name }),
 		});
@@ -119,7 +149,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery {
 		const { query, projection } = compileSqliteWrite(intent, options);
-		return this.capture(query, projection && { projection, atomicWrite: true });
+		return this.capture(query, {
+			kind: 'write',
+			...(projection && { projection, atomicWrite: true }),
+		});
 	}
 
 	compileInsert(intent: InsertIntent, options?: CompileOptions): CompiledQuery {
@@ -143,7 +176,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery<T> {
 		const { query, projection } = compileSqliteCteRead<T>(intent, options);
-		return this.capture(query, { projection });
+		return this.capture(query, { kind: 'read', projection });
 	}
 	compileSetOperation<T>(
 		intent: SetOperationIntent,
@@ -156,7 +189,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			this,
 			options,
 		);
-		return this.capture(query, { projection });
+		return this.capture(query, { kind: 'read', projection });
 	}
 	compileSelectExpression = () => deferredRead('Standalone SQL expression');
 
@@ -169,38 +202,25 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		};
 	}
 
-	private run<T>(
+	private async run<T>(
 		query: CompiledQuery<T>,
 	): Promise<{ rows: T[]; rowCount: number }> {
+		const connection = this.requireConnection();
 		const prepared = this.statements.get(query);
-		const statementWork = () => {
-			if (!prepared)
-				return deferredWrite('Execution of SQL compiled outside this adapter');
-			const statement = this.connection.database.prepare(query.sql);
-			if (!prepared.projection) {
-				const result = statement.run(prepared.parameters);
-				return { rows: [], rowCount: Number(result.changes) };
-			}
-			statement.setReadBigInts(true);
-			statement.setReturnArrays(true);
-			const rows = readSqliteRows<T>(
-				statement,
-				prepared.projection,
-				prepared.parameters,
+		if (!prepared)
+			return connection.execute(this.scope, () =>
+				deferredWrite('Execution of SQL compiled outside this adapter'),
 			);
-			return { rows, rowCount: rows.length };
-		};
-		if (prepared?.atomicWrite)
-			return this.connection.transaction(this.scope, undefined, async () =>
-				statementWork(),
-			);
-		return prepared?.lockTable !== undefined
-			? this.connection.executeWithWriter(
-					this.scope,
-					prepared.lockTable,
-					statementWork,
-				)
-			: this.connection.execute(this.scope, statementWork);
+		return connection.runStatement<T>(
+			this.scope,
+			{
+				kind: 'compiled',
+				sql: query.sql,
+				parameters: prepared.parameters,
+				projection: prepared.projection,
+			},
+			prepared,
+		);
 	}
 
 	async execute<T>(query: CompiledQuery<T>): Promise<T[]> {
@@ -228,8 +248,49 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return deferredWrite('Streaming');
 	}
 
-	async executeRaw<T>(): Promise<T[]> {
-		return deferredWrite('Native SQL');
+	async executeRaw<T>(
+		sql: string,
+		parameters: readonly unknown[] = [],
+	): Promise<T[]> {
+		const connection = this.requireConnection();
+		if (!this.allowRaw) return deferredWrite('Native SQL');
+		const result = await connection.runStatement<T>(this.scope, {
+			kind: 'raw',
+			sql,
+			parameters: Array.from(parameters, (value) =>
+				snapshotBinding(value, true),
+			),
+		});
+		return result.rows;
+	}
+
+	async explain(
+		query: CompiledQuery,
+		{ analyze, format = 'text' }: ExplainReadOptions = {},
+	): Promise<unknown> {
+		const connection = this.requireConnection();
+		if (analyze === true)
+			throw new Error(
+				'SQLite explain() only plans the read. Omit analyze: true.',
+			);
+		if (format !== 'text' && format !== 'json')
+			throw new Error("SQLite explain() requires format 'text' or 'json'.");
+		const prepared = this.statements.get(query);
+		if (prepared?.kind !== 'read')
+			throw new Error(
+				'SQLite explain() requires a read compiled by this adapter.',
+			);
+		const { rows } = await connection.runStatement<{ detail: string }>(
+			this.scope,
+			{
+				kind: 'plan',
+				sql: `EXPLAIN QUERY PLAN ${query.sql}`,
+				parameters: prepared.parameters,
+			},
+		);
+		return format === 'json'
+			? rows
+			: rows.map(({ detail }) => detail).join('\n');
 	}
 
 	async introspect(): Promise<never> {
@@ -242,12 +303,20 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 	}
 
-	transaction<T>(
+	async transaction<T>(
 		fn: (adapter: Adapter<DB>) => Promise<T>,
 		options?: TransactionOptions,
 	): Promise<T> {
-		return this.connection.transaction(this.scope, options, (scope) =>
-			fn(new SqliteAdapter<DB>(this.connection, scope, this.statements)),
+		const connection = this.requireConnection();
+		return connection.transaction(this.scope, options, (scope) =>
+			fn(
+				new SqliteAdapter<DB>(
+					connection,
+					scope,
+					this.statements,
+					this.allowRaw,
+				),
+			),
 		);
 	}
 
@@ -269,10 +338,15 @@ export function createSqliteAdapter<DB = unknown>(
 	return new SqliteAdapter<DB>(borrowSqliteConnection(database));
 }
 
+/** Create a SQLite compiler without borrowing or opening a database. */
+export function createSqliteCompileOnlyAdapter<DB = unknown>(): Adapter<DB> {
+	return new SqliteAdapter<DB>();
+}
+
 /** Use the ordinary ORM adapter within an already admitted SQLite transaction. */
 export function createScopedSqliteAdapter<DB = unknown>(
 	connection: SqliteConnection,
 	scope: SqliteScope,
 ): Adapter<DB> {
-	return new SqliteAdapter<DB>(connection, scope);
+	return new SqliteAdapter<DB>(connection, scope, undefined, false);
 }
