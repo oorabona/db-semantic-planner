@@ -82,7 +82,7 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			},
 			peers: {
 				id: { type: 'integer', primaryKey: true },
-				amount: { type: 'decimal', dbType: 'numeric(5,2)' },
+				amount: { type: 'decimal', dbType: 'numeric(5,2)', nullable: true },
 			},
 			decimal_samples: { name: 'text', value: 'decimal' },
 		},
@@ -101,7 +101,8 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 	)`);
 	for (const statement of generateDDL(definition.model))
 		database.exec(statement);
-	const peers = "INSERT INTO peers VALUES (1, '9.00'), (2, '500.00')";
+	const peers =
+		"INSERT INTO peers VALUES (1, '9.00'), (2, '500.00'), (3, NULL)";
 	await client.query(peers);
 	database.exec(peers);
 	const samples = `INSERT INTO decimal_samples VALUES
@@ -522,16 +523,60 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 				'AggStep',
 				'AggValue',
 			]);
-		expect(
-			await orm
-				.select('peers')
-				.columns(['*', wSum('amount').orderBy('id').as('total')])
-				.orderBy('total', 'desc')
-				.orderBy('id')
-				.limit(1)
-				.offset(1)
-				.all(),
-		).toStrictEqual([{ id: 1, amount: '9.00', total: '9.00' }]);
+		const wildcardWindow = orm
+			.select('peers')
+			.columns(['*', wSum('amount').partitionBy('id').as('total')])
+			.orderBy('total', 'desc')
+			.orderBy('id')
+			.limit(1);
+		expect(await wildcardWindow.all()).toStrictEqual([
+			{ id: 3, amount: null, total: null },
+		]);
+		expect(await wildcardWindow.offset(2).all()).toStrictEqual([
+			{ id: 1, amount: '9.00', total: '9.00' },
+		]);
+		if (orm === sqlite)
+			expect(
+				decimalSteps(wildcardWindow.dump()).filter(
+					(opcode) => opcode === 'AggStep',
+				),
+			).toHaveLength(2);
+		for (const alias of ['active', 'rank_order'] as const) {
+			const tie = read
+				.where(inArray('id', [5, 6]))
+				.columns([
+					'id',
+					wSum('amount').orderBy('wide').as('total'),
+					rank().orderBy('id').as(alias),
+				])
+				.orderBy('total')
+				.orderBy(alias, 'desc')
+				.limit(1);
+			const tieDump = tie.dump();
+			const origin = '"__dbsp_order_values"';
+			const staged = `${origin}."__dbsp_order_value_1"`;
+			const sign = `"substr"(${staged}, 1, 1) <> '-'`;
+			const magnitude = `"printf"('%06d', "instr"("ltrim"(${staged}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${staged}, '-'), '.', ''), '0')`;
+			expect([tieDump.sql, tieDump.params]).toStrictEqual(
+				orm === pg
+					? [
+							`SELECT prices.id, sum(prices.amount) OVER (ORDER BY prices.wide ASC) AS total, rank() OVER (ORDER BY prices.id ASC) AS ${alias} FROM pg_temp.prices WHERE prices.id = ANY ($1) ORDER BY total ASC, ${alias} DESC LIMIT 1`,
+							[[5, 6]],
+						]
+					: [
+							[
+								`WITH ${origin} AS MATERIALIZED (SELECT "prices"."id" AS "__dbsp_order_value_0", "dbsp_decimal_sum"("prices"."amount") OVER (ORDER BY ${wideOrder}) AS "__dbsp_order_value_1",`,
+								'"rank"() OVER (ORDER BY "prices"."id" ASC NULLS LAST) AS "__dbsp_order_value_2" FROM "main"."prices" WHERE "prices"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)))',
+								`SELECT ${origin}."__dbsp_order_value_0" AS "id", ${staged} AS "total", ${origin}."__dbsp_order_value_2" AS "${alias}" FROM ${origin}`,
+								`ORDER BY ${sign} ASC NULLS LAST, "iif"(NOT (${sign}), ${magnitude}, NULL) DESC NULLS FIRST, "iif"(${sign}, ${magnitude}, NULL) ASC NULLS LAST, ${origin}."__dbsp_order_value_2" DESC NULLS FIRST LIMIT 1`,
+							].join(' '),
+							['["5","6"]'],
+						],
+			);
+			expect(await tie.all()).toStrictEqual([
+				{ id: 6, total: '-11.00', [alias]: 2n },
+			]);
+		}
 		const afterWindow = orm
 			.withCte('running')
 			.as(read.columns(['id', wSum('amount').orderBy('id').as('total')]))
@@ -709,6 +754,29 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 	await expect(impreciseTotal.all()).rejects.toThrow(/JavaScript number/i);
 	const prepare = vi.spyOn(database, 'prepare');
 	const read = sqlite.select('prices').columns(['id']);
+	const quote = sqlite.select('prices').where(eq('id', 8));
+	const source = quote.columns(['id', 'amount']);
+	const filtered = source.where(gt('amount', '4'));
+	const running = quote.columns([
+		'id',
+		wSum('amount').orderBy('id').as('amount'),
+	]);
+	for (const [producer, receiverFilter, message] of [
+		[filtered, false, 'Comparison or ordering of decimal column "amount"'],
+		[source, true, 'Comparison or ordering of decimal column "amount"'],
+		[running, false, 'Decimal window in a mutation read'],
+	] as const) {
+		const write = sqlite
+			.withCte('picked')
+			.as(producer)
+			.query((from) => {
+				const insert = from
+					.insert('peers')
+					.from('picked', { columns: ['id', 'amount'] });
+				return receiverFilter ? insert.where(gt('amount', '4')) : insert;
+			});
+		await expect(write.execute()).rejects.toThrow(message);
+	}
 	for (const [condition, message] of [
 		[
 			any('amount', ['1.00']),
@@ -838,7 +906,7 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 				amount: '1.00',
 				document: { note: 'Ada' },
 				bytes,
-				hired: new Date('2026-01-02T00:00:00.000Z'),
+				hired: new Date(2026, 0, 2),
 				ord: 1n,
 			},
 			{
@@ -1044,6 +1112,8 @@ it('matches typed batch writes, source predicates and retained rows on PostgreSQ
 		quotes: {
 			id: fields.id,
 			amount: { type: 'decimal', dbType: 'numeric(5,2)' },
+			fee: { type: 'decimal', dbType: 'numeric(5,2)' },
+			flexible: 'decimal',
 			label: 'text',
 		},
 	});
@@ -1053,13 +1123,13 @@ it('matches typed batch writes, source predicates and retained rows on PostgreSQ
 	onTestFinished(() => database.close());
 	await client.query(`CREATE TEMP TABLE employees (id INT PRIMARY KEY, label TEXT NOT NULL, score INT NOT NULL DEFAULT 0);
 		CREATE TEMP TABLE archive (id INT PRIMARY KEY, label TEXT NOT NULL UNIQUE, score INT NOT NULL DEFAULT 0);
-		CREATE TEMP TABLE quotes (id INT PRIMARY KEY, amount numeric(5,2), label TEXT);
-		INSERT INTO quotes VALUES (1,'1.00','Original'), (2,'2.00','Original');
+		CREATE TEMP TABLE quotes (id INT PRIMARY KEY, amount numeric(5,2), fee numeric(5,2), flexible numeric, label TEXT);
+		INSERT INTO quotes VALUES (1,'1.00','0.00','1','Original'), (2,'2.00','0.00','2','Original');
 		INSERT INTO employees VALUES (1,'Seed',1), (2,'Second',2);`);
 	database.exec(`CREATE TABLE employees (id INT PRIMARY KEY, label TEXT NOT NULL, score INT NOT NULL DEFAULT 0);
 		CREATE TABLE archive (id INT PRIMARY KEY, label TEXT NOT NULL UNIQUE ON CONFLICT FAIL, score INT NOT NULL DEFAULT 0);
-		CREATE TABLE quotes (id INT PRIMARY KEY, amount decimal_text(5,2), label TEXT);
-		INSERT INTO quotes VALUES (1,'1.00','Original'), (2,'2.00','Original');
+		CREATE TABLE quotes (id INT PRIMARY KEY, amount decimal_text(5,2), fee decimal_text(5,2), flexible decimal_text, label TEXT);
+		INSERT INTO quotes VALUES (1,'1.00','0.00','1','Original'), (2,'2.00','0.00','2','Original');
 		INSERT INTO employees VALUES (1,'Seed',1), (2,'Second',2);`);
 	const pg = createOrm({
 		schema: definition,
@@ -1073,32 +1143,45 @@ it('matches typed batch writes, source predicates and retained rows on PostgreSQ
 		const update = orm
 			.update('quotes')
 			.batchSet('amount', [
-				{ amount: '1.004', label: 'Unexpected' },
-				{ amount: '2.000', label: 'Updated' },
+				{ amount: '1.004', fee: '2.005', label: 'Unexpected' },
+				{ amount: '2.000', fee: '1.005', label: 'Updated' },
 			])
-			.returning(['id', 'amount', 'label']);
+			.returning(['id', 'amount', 'fee', 'label']);
 		const dump = update.dump();
 		expect([dump.sql, dump.params]).toStrictEqual(
 			orm === pg
 				? [
-						'UPDATE quotes SET label = t.label FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.numeric[])) AS amount, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS label) AS t WHERE quotes.amount OPERATOR(pg_catalog.=) t.amount RETURNING quotes.id AS id, quotes.amount AS amount, quotes.label AS label',
+						'UPDATE quotes SET fee = t.fee,label = t.label FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.numeric[])) AS amount, pg_catalog.unnest(CAST($2 AS pg_catalog.numeric[])) AS fee, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS label) AS t WHERE quotes.amount OPERATOR(pg_catalog.=) t.amount RETURNING quotes.id AS id, quotes.amount AS amount, quotes.fee AS fee, quotes.label AS label',
 						[
 							['1.004', '2.000'],
+							['2.005', '1.005'],
 							['Unexpected', 'Updated'],
 						],
 					]
 				: [
-						'UPDATE "main"."quotes" SET "label" = "t"."label" FROM (SELECT "__dbsp_batch_rows"."value" ->> 0 AS "amount", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "t" WHERE "quotes"."amount" = "t"."amount" RETURNING "quotes"."id" AS "id", "quotes"."amount" AS "amount", "quotes"."label" AS "label"',
-						['[["1.004","Unexpected"],["2.00","Updated"]]'],
+						'UPDATE "main"."quotes" SET "fee" = "t"."fee","label" = "t"."label" FROM (SELECT "__dbsp_batch_rows"."value" ->> 0 AS "amount", "__dbsp_batch_rows"."value" ->> 1 AS "fee", "__dbsp_batch_rows"."value" ->> 2 AS "label" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "t" WHERE "quotes"."amount" = "t"."amount" RETURNING "quotes"."id" AS "id", "quotes"."amount" AS "amount", "quotes"."fee" AS "fee", "quotes"."label" AS "label"',
+						['[["1.004","2.01","Unexpected"],["2.00","1.01","Updated"]]'],
 					],
 		);
 		expect(await update.execute()).toStrictEqual([
-			{ id: 2, amount: '2.00', label: 'Updated' },
+			{ id: 2, amount: '2.00', fee: '1.01', label: 'Updated' },
 		]);
 		expect(await orm.select('quotes').orderBy('id').all()).toStrictEqual([
-			{ id: 1, amount: '1.00', label: 'Original' },
-			{ id: 2, amount: '2.00', label: 'Updated' },
+			{ id: 1, amount: '1.00', fee: '0.00', flexible: '1', label: 'Original' },
+			{ id: 2, amount: '2.00', fee: '1.01', flexible: '2', label: 'Updated' },
 		]);
+	}
+	const prepareDecimal = vi.spyOn(database, 'prepare');
+	try {
+		await expect(
+			lite
+				.update('quotes')
+				.batchSet('flexible', [{ flexible: '2.0', label: 'Unscaled' }])
+				.execute(),
+		).rejects.toThrow('Column "flexible" needs portable match equality');
+		expect(prepareDecimal).not.toHaveBeenCalled();
+	} finally {
+		prepareDecimal.mockRestore();
 	}
 	const batch = (ids: number[], labels: string[]) =>
 		batchValues([ids, labels], ['id', 'label'], ['int4', 'text'], {

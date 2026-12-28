@@ -1156,6 +1156,11 @@ function prepareReadTargets(
 				(sort, key) => readOrderKeys(sort, key, decimalReads),
 				checkGrouped,
 			);
+			if (!decimalReads && sqliteDecimalAggregateName(lowered.node))
+				deferredRead(
+					'Decimal window in a mutation read',
+					'Calculate the decimal window in a separate read before writing.',
+				);
 			outputs.push({
 				kind: 'value',
 				output: window.alias,
@@ -1354,6 +1359,7 @@ function lowerReadOrdering(
 	const hasStar = outputs.some(({ kind }) => kind === 'star');
 	let materialize = false;
 	const expanded = new Map<SqlNode, SqlNode[]>();
+	const outputPositions: number[] = [];
 	const order = (sort: Sort, declaration: ColumnIR): SqlNode => {
 		const keys = readOrderKeys(sort, declaration, decimalReads);
 		const logical = { SortBy: sort };
@@ -1371,6 +1377,7 @@ function lowerReadOrdering(
 						(item) => item.kind === 'value' && item.output === label,
 					)
 				: -1;
+		outputPositions.push(aliasIndex);
 		// Only a bare sort name can refer to an output. The target's AST retains
 		// the specific range even when two ranges read the same declared table.
 		const target = statement.targetList?.[aliasIndex];
@@ -1509,6 +1516,7 @@ function lowerReadOrdering(
 			logical,
 			projection,
 			expanded,
+			outputPositions,
 			partition,
 			visibleNames,
 		);
@@ -2149,6 +2157,7 @@ export function prepareSqliteNamedReads(
 	ctes: CteQueryIntent['ctes'],
 	allowJoinedProducers: boolean,
 	wildcardHint?: (name: string) => string | undefined,
+	decimalReads = true,
 ): {
 	deps: AdapterCompilerDeps;
 	checkPlan: (report: PlanReport, name: string | undefined) => void;
@@ -2212,6 +2221,7 @@ export function prepareSqliteNamedReads(
 						}
 					},
 					enclosingDialect,
+					decimalReads,
 				),
 		},
 		checkPlan(report: PlanReport, name: string | undefined) {

@@ -860,8 +860,14 @@ describe('SQLite migration', () => {
 			});
 		const prepare = vi.spyOn(database, 'prepare');
 		const exec = vi.spyOn(database, 'exec');
-		const inspect = vi.fn(async () => 'healthy' as const);
-		const apply = vi.fn(async () => {});
+		let healthy = false;
+		const inspect = vi.fn(
+			async (): Promise<'healthy' | 'unhealthy'> =>
+				healthy ? 'healthy' : 'unhealthy',
+		);
+		const apply = vi.fn(async () => {
+			healthy = true;
+		});
 		const steps = [
 			{
 				kind: 'assert',
@@ -921,6 +927,10 @@ describe('SQLite migration', () => {
 			exec.mockRestore();
 		}
 		const source = { schema: definition("'1.00'", "'10'", "'2000'"), steps };
+		expect(() => generateDDL(source.schema.model)).not.toThrow();
+		expect(() =>
+			generateDDL(definition("'1.00'", "'10'", "'1500'").model),
+		).toThrow(/Applying the declared scale would round the value\.$/);
 		const before = catalogue(database);
 		expect(
 			await migrateSqlite(database, source, { mode: 'check' }),
@@ -931,6 +941,7 @@ describe('SQLite migration', () => {
 		expect(apply).not.toHaveBeenCalled();
 		expect(catalogue(database)).toStrictEqual(before);
 		await migrateSqlite(database, source, { mode: 'apply' });
+		expect(apply).toHaveBeenCalledOnce();
 		database.exec('INSERT INTO prices (id) VALUES (1)');
 		expect(
 			database

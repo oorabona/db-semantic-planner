@@ -20,6 +20,7 @@ export function materializeSqliteOrdering(
 	statement: SelectStatement,
 	projection: SqliteReadProjection,
 	decimalKeys: ReadonlyMap<SqlNode, readonly SqlNode[]>,
+	outputPositions: readonly number[],
 	partition: readonly SqlNode[] | undefined,
 	visibleNames: Iterable<string>,
 ): {
@@ -67,10 +68,13 @@ export function materializeSqliteOrdering(
 		hiddenTargets.push(sqlResTarget(node, hidden));
 		return sqlColumnRef(hidden, materialized);
 	};
-	const order = (sortClause ?? []).flatMap((node): SqlNode[] => {
+	const order = (sortClause ?? []).flatMap((node, index): SqlNode[] => {
 		if (!('SortBy' in node) || !node.SortBy.node)
 			throw new Error('Missing SQLite sort expression.');
-		const value = staged(node.SortBy.node);
+		const selected = names[outputPositions[index] ?? -1];
+		const value = selected
+			? sqlColumnRef(selected, materialized)
+			: staged(node.SortBy.node);
 		return decimalKeys.has(node)
 			? orderSqliteDecimal(node.SortBy, value)
 			: [{ SortBy: { ...node.SortBy, node: value } }];
