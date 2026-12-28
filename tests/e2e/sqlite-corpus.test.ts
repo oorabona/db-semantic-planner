@@ -144,7 +144,7 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 				.columns([
 					'id',
 					coalesce(['title'], 'one'),
-					fn('coalesce', lower, literal('fallback')).as('label'),
+					fn('coalesce', lower, literal(null), literal('fallback')).as('label'),
 					fn('upper', exprRef('title')).as('raised'),
 					fn(
 						'nullif',
@@ -158,11 +158,11 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 				])
 				.orderBy('id'),
 		[
-			`SELECT employees.id, COALESCE(employees.title) AS one, COALESCE(lower(title), 'fallback') AS label, upper(title) AS raised, nullif(detail ->> 'short', '') AS "detailText", CASE WHEN employees.id = $1 THEN $2 ELSE enabled END AS visible, (units + $3) * -2 AS product FROM pg_temp.employees ORDER BY employees.id ASC`,
+			`SELECT employees.id, COALESCE(employees.title) AS one, COALESCE(lower(title), NULL, 'fallback') AS label, upper(title) AS raised, nullif(detail ->> 'short', '') AS "detailText", CASE WHEN employees.id = $1 THEN $2 ELSE enabled END AS visible, (units + $3) * -2 AS product FROM pg_temp.employees ORDER BY employees.id ASC`,
 			[2, true, 1],
 		],
 		[
-			`SELECT "employees"."id", "employees"."title" AS "one", COALESCE("lower"("employees"."title"), 'fallback') AS "label", "upper"("employees"."title") AS "raised", "nullif"("dbsp_jsonb_text"("detail", 'short'), '') AS "detailText", CASE WHEN "employees"."id" = $1 THEN $2 ELSE "employees"."enabled" END AS "visible", ("employees"."units" + $3) * -2 AS "product" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`,
+			`SELECT "employees"."id", "employees"."title" AS "one", COALESCE("lower"("employees"."title"), NULL, 'fallback') AS "label", "upper"("employees"."title") AS "raised", "nullif"("dbsp_jsonb_text"("detail", 'short'), '') AS "detailText", CASE WHEN "employees"."id" = $1 THEN $2 ELSE "employees"."enabled" END AS "visible", ("employees"."units" + $3) * -2 AS "product" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`,
 			[2n, 1n, 1n],
 		],
 		[
@@ -241,41 +241,108 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 					fn('coalesce', exprRef('enabled'), param(true)).as('enabled'),
 					fn('coalesce', exprRef('units'), param(3)).as('effective'),
 					fn('nullif', exprRef('enabled'), param(true)).as('exceptTrue'),
-					fn('nullif', exprRef('units'), param(2)).as('exceptTwo'),
+					fn('nullif', param(2), exprRef('units')).as('exceptTwo'),
+					caseWhen(eq('id', 2), param(true)).else(literal(false)).as('visible'),
 				])
 				.orderBy('id'),
 		[
-			'SELECT employees.id, COALESCE(enabled, $1) AS enabled, COALESCE(units, $2) AS effective, nullif(enabled, $3) AS "exceptTrue", nullif(units, $4) AS "exceptTwo" FROM pg_temp.employees ORDER BY employees.id ASC',
-			[true, 3, true, 2],
+			'SELECT employees.id, COALESCE(enabled, $1) AS enabled, COALESCE(units, $2) AS effective, nullif(enabled, $3) AS "exceptTrue", nullif($4, units) AS "exceptTwo", CASE WHEN employees.id = $5 THEN $6 ELSE false END AS visible FROM pg_temp.employees ORDER BY employees.id ASC',
+			[true, 3, true, 2, 2, true],
 		],
 		[
-			'SELECT "employees"."id", COALESCE("employees"."enabled", $1) AS "enabled", COALESCE("employees"."units", $2) AS "effective", "nullif"("employees"."enabled", $3) AS "exceptTrue", "nullif"("employees"."units", $4) AS "exceptTwo" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
-			[1n, 3n, 1n, 2n],
+			'SELECT "employees"."id", COALESCE("employees"."enabled", $1) AS "enabled", COALESCE("employees"."units", $2) AS "effective", "nullif"("employees"."enabled", $3) AS "exceptTrue", "nullif"($4, "employees"."units") AS "exceptTwo", CASE WHEN "employees"."id" = $5 THEN $6 ELSE 0 END AS "visible" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+			[1n, 3n, 1n, 2n, 2n, 1n],
 		],
 		[
-			{ id: 1, enabled: true, effective: 1, exceptTrue: null, exceptTwo: 1 },
-			{ id: 2, enabled: false, effective: 3, exceptTrue: false, exceptTwo: 3 },
-			{ id: 3, enabled: true, effective: 2, exceptTrue: null, exceptTwo: null },
-			{ id: 4, enabled: true, effective: -3, exceptTrue: null, exceptTwo: -3 },
+			{
+				id: 1,
+				enabled: true,
+				effective: 1,
+				exceptTrue: null,
+				exceptTwo: 2,
+				visible: false,
+			},
+			{
+				id: 2,
+				enabled: false,
+				effective: 3,
+				exceptTrue: false,
+				exceptTwo: 2,
+				visible: true,
+			},
+			{
+				id: 3,
+				enabled: true,
+				effective: 2,
+				exceptTrue: null,
+				exceptTwo: null,
+				visible: false,
+			},
+			{
+				id: 4,
+				enabled: true,
+				effective: -3,
+				exceptTrue: null,
+				exceptTwo: 2,
+				visible: false,
+			},
 		],
 	);
 	await compare(
 		(orm) =>
 			employees(orm)
-				.columns([
-					fn('coalesce', literal(null), literal(null)).as('first'),
-					fn('nullif', literal(null), literal(null)).as('second'),
-				])
-				.where(eq('id', 1)),
+				.columns(['id', fn('coalesce', exprRef('title'))])
+				.coalesce(['title'], 'one')
+				.where(eq('id', 2)),
 		[
-			'SELECT COALESCE(NULL, NULL) AS first, nullif(NULL, NULL) AS second FROM pg_temp.employees WHERE employees.id = $1',
+			'SELECT employees.id, COALESCE(title), COALESCE(employees.title) AS one FROM pg_temp.employees WHERE employees.id = $1',
+			[2],
+		],
+		[
+			'SELECT "employees"."id", "employees"."title", "employees"."title" AS "one" FROM "main"."employees" WHERE "employees"."id" = $1',
+			[2n],
+		],
+		[{ id: 2, coalesce: 'ÉİStraße', one: 'ÉİStraße' }],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.withCte('na')
+				.as(
+					employees(orm)
+						.columns([
+							fn('coalesce', literal(null), literal(null)).as('lhs'),
+							fn('nullif', literal(null), literal(null)).as('rhs'),
+						])
+						.where(eq('id', 1)),
+				)
+				.query((db) =>
+					db
+						.select('na')
+						.columns([
+							fn(
+								'coalesce',
+								fn('lower', literal(null)),
+								fn('lower', exprRef('lhs')),
+								literal('left'),
+							).as('first'),
+							fn(
+								'coalesce',
+								fn('upper', literal(null)),
+								fn('upper', exprRef('rhs')),
+								literal('right'),
+							).as('second'),
+						]),
+				),
+		[
+			"WITH na AS (SELECT COALESCE(NULL, NULL) AS lhs, nullif(NULL, NULL) AS rhs FROM pg_temp.employees WHERE employees.id = $1) SELECT COALESCE(lower(NULL), lower(lhs), 'left') AS first, COALESCE(upper(NULL), upper(rhs), 'right') AS second FROM na",
 			[1],
 		],
 		[
-			'SELECT COALESCE(NULL, NULL) AS "first", "nullif"(NULL, NULL) AS "second" FROM "main"."employees" WHERE "employees"."id" = $1',
+			`WITH "na" AS (SELECT COALESCE(NULL, NULL) AS "lhs", "nullif"(NULL, NULL) AS "rhs" FROM "main"."employees" WHERE "employees"."id" = $1) SELECT COALESCE("lower"(NULL), "lower"("na"."lhs"), 'left') AS "first", COALESCE("upper"(NULL), "upper"("na"."rhs"), 'right') AS "second" FROM "na"`,
 			[1n],
 		],
-		[{ first: null, second: null }],
+		[{ first: 'left', second: 'right' }],
 	);
 	await compare(
 		(orm) =>
@@ -496,10 +563,49 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 		],
 		[{ id: 1 }, { id: 2 }],
 	);
+	for (const [kind, pgSql, liteSql] of [
+		[
+			'exists',
+			'SELECT departments.id FROM pg_temp.departments WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = departments.id AND ((COALESCE(employees_sq.units) + $1) > 4) = $2) ORDER BY departments.id ASC',
+			'SELECT "departments"."id" FROM "main"."departments" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "departments"."id" AND (("employees_sq"."units" + $1) > 4) = $2) ORDER BY "departments"."id" ASC NULLS LAST',
+		],
+		[
+			'in',
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id = ANY (SELECT employees_subq_0."departmentId" FROM pg_temp.employees AS employees_subq_0 WHERE ((COALESCE(employees_subq_0.units) + $1) > 4) = $2) ORDER BY departments.id ASC',
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" IN (SELECT "employees_subq_0"."departmentId" FROM "main"."employees" AS "employees_subq_0" WHERE (("employees_subq_0"."units" + $1) > 4) = $2) ORDER BY "departments"."id" ASC NULLS LAST',
+		],
+	] as const) {
+		await compare(
+			(orm) =>
+				orm
+					.select('departments')
+					.columns(['id'])
+					.where(
+						kind === 'exists'
+							? existsSubquery(
+									subquery('employees').where(
+										eq('departmentId', outerRef('id')),
+									),
+								)
+							: inSubquery(
+									'id',
+									orm.select('employees').columns(['departmentId']),
+								),
+					)
+					.orderBy('id'),
+			[pgSql, [4, true]],
+			[liteSql, [4n, 1n]],
+			[{ id: 1 }, { id: 2 }],
+		);
+	}
 	const realIntermediate = op('*', op('*', literal(2147483647), 2147483647), 3);
 	for (const [expression, sql] of [
 		[op('*', literal(2147483647), 2), '2147483647 * 2'],
 		[realIntermediate, '(2147483647 * 2147483647) * 3'],
+		[
+			op('-', realIntermediate, realIntermediate),
+			'((2147483647 * 2147483647) * 3) - ((2147483647 * 2147483647) * 3)',
+		],
 	] as const) {
 		const pg = employees(postgres)
 			.columns([expression.as('product')])
@@ -520,15 +626,23 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 			'Invalid SQLite integer storage for "employees.product".',
 		);
 	}
-	const overflow = employees(sqlite)
-		.columns(['id'])
-		.where(eq('id', 1))
-		.where(realIntermediate.gt(0));
-	expect(overflow.dump()).toMatchObject({
-		sql: 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1 AND ((2147483647 * 2147483647) * 3) > $2',
-		params: [1n, 0n],
+	const roundedComparison = (orm: typeof sqlite) =>
+		employees(orm)
+			.columns(['id'])
+			.where(eq('id', 1))
+			.where(op('=', realIntermediate, op('+', realIntermediate, 1)));
+	const liteOverflow = roundedComparison(sqlite);
+	const pgOverflow = roundedComparison(postgres);
+	expect(liteOverflow.dump()).toMatchObject({
+		sql: 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1 AND ((2147483647 * 2147483647) * 3) = (((2147483647 * 2147483647) * 3) + 1)',
+		params: [1n],
 	});
-	expect(await overflow.all()).toStrictEqual([{ id: 1 }]);
+	expect(pgOverflow.dump()).toMatchObject({
+		sql: 'SELECT employees.id FROM pg_temp.employees WHERE employees.id = $1 AND ((2147483647 * 2147483647) * 3) = (((2147483647 * 2147483647) * 3) + 1)',
+		params: [1],
+	});
+	expect(await liteOverflow.all()).toStrictEqual([{ id: 1 }]);
+	await expect(pgOverflow.all()).rejects.toMatchObject({ code: '22003' });
 });
 
 it('matches aggregate scalars and named reads on PostgreSQL and SQLite', async () => {

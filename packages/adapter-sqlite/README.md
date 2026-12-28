@@ -471,7 +471,8 @@ Use `coalesce()` or `fn('coalesce', …)` for the first non-NULL input, and
 `fn('nullif', a, b)` for NULL when two inputs compare equal. Use text,
 int32 or Boolean inputs of one family. A single COALESCE input returns
 that value. Numeric and Boolean bound arguments need a column or literal
-of their type. A supported root JSONB `->>` extraction can supply a text input.
+of their type. A single `->>` extraction from a declared root JSONB column
+can supply a text input.
 `fn('lower', text)` and `fn('upper', text)` fold ASCII letters on SQLite.
 PostgreSQL's `C` collation gives the same folding, and other collations may differ.
 

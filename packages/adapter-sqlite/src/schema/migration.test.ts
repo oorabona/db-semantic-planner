@@ -162,7 +162,7 @@ describe('SQLite migration', () => {
 				'Declare the destination table and plan an explicit SQLite migration that preserves its rows.',
 			],
 			[
-				{ replace: true, comment: '' },
+				{ comment: 'Managed employees' },
 				'comment',
 				'Keep table comments in the application schema documentation.',
 			],
@@ -197,10 +197,41 @@ describe('SQLite migration', () => {
 		}
 		prepare.mockRestore();
 		exec.mockRestore();
+		const [
+			partition,
+			catalog,
+			comment,
+			rlsEnabled,
+			policies,
+			adopt,
+			replace,
+			readdress,
+		] = cases;
+		for (const [[metadata, field, guidance], [lowerPriority]] of [
+			[partition, catalog],
+			[catalog, comment],
+			[comment, rlsEnabled],
+			[rlsEnabled, policies],
+			[policies, adopt],
+			[adopt, replace],
+			[replace, readdress],
+		] as const) {
+			const definition = authored({ ...lowerPriority, ...metadata });
+			expect(() => generateDDL(definition.model)).toThrow(
+				new Error(
+					`SQLite table "employees": unsupported "${field}" field. ${guidance}`,
+				),
+			);
+		}
 		const admitted = authored({ rlsEnabled: false, policies: [] });
-		expect(generateDDL(admitted.model)).toStrictEqual(
-			generateDDL(initialSchema.model),
-		);
+		expect(generateDDL(admitted.model)).toStrictEqual([
+			`CREATE TABLE "main"."employees" (
+  "id" INT NOT NULL,
+  "name" TEXT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+);`,
+		]);
 		expect(compareSchemata(admitted.model, observed)).toMatchObject({
 			changes: [],
 			refusals: [],

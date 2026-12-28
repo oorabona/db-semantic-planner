@@ -173,7 +173,7 @@ function int32(value: unknown): value is number | bigint {
 	);
 }
 
-function literalValue(node: SqlNode | undefined): unknown {
+export function literalValue(node: SqlNode | undefined): unknown {
 	if (!node) return undefined;
 	if ('Integer' in node) return node.Integer.ival ?? 0;
 	if (!('A_Const' in node)) return undefined;

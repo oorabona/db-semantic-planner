@@ -342,8 +342,13 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 					team: 'text',
 					units: 'integer',
 					detail: 'jsonb',
+					bytes: { type: 'string', dbType: 'bytea' },
+					active: 'boolean',
+					wide: 'bigint',
+					tags: { type: 'string', dbType: 'text[]' },
 					pay: 'decimal',
 					hired: 'date',
+					joinedAt: { type: 'date', dbType: 'timestamp' },
 					departmentId: ref('departments', { as: 'department' }),
 				},
 				departments: { id: 'integer', units: 'integer' },
@@ -353,6 +358,16 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 		const read = orm.select('employees');
 		const span = op('+', exprRef('units'), 1);
 		const invalidCase = caseWhen(gt('pay', 2), 1).else(0);
+		const invalidLabel = caseWhen(gt('pay', 2), literal('large')).else(
+			literal('small'),
+		);
+		const innermost = existsSubquery(subquery('employees').where(span.gt(2)));
+		const depthTwo = existsSubquery(subquery('employees').where(innermost));
+		const depthThree = existsSubquery(subquery('employees').where(depthTwo));
+		const depthFour = existsSubquery(subquery('employees').where(depthThree));
+		const extraction = (
+			key: ReturnType<typeof exprRef> | ReturnType<typeof literal>,
+		) => op('->>', exprRef('detail'), key);
 		const grouped = read.columns(['team', count().as('n')]).groupBy(['team']);
 		const cases = [
 			[
@@ -402,6 +417,14 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.where(fn('coalesce', fn('nullif', invalidCase, 1), 0).eq(1)),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(
+					fn('upper', fn('coalesce', literal('label'), invalidLabel)).eq(
+						'LABEL',
+					),
+				),
 				'Comparison or ordering of decimal column "pay"',
 			],
 			[
@@ -521,6 +544,10 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Give coalesce() at least one argument.',
 			],
 			[
+				read.columns(['id']).coalesce([], 'value'),
+				'COALESCE requires at least one argument',
+			],
+			[
 				read.columns([
 					fn('coalesce', exprRef('units'), literal('all')).as('value'),
 				]),
@@ -535,12 +562,51 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Give nullif() exactly two arguments.',
 			],
 			[
+				read.columns([
+					fn('nullif', exprRef('team'), literal('a'), literal('b')).as('value'),
+				]),
+				'Give nullif() exactly two arguments.',
+			],
+			...(['hired', 'wide', 'pay', 'detail', 'tags'] as const).map(
+				(field) =>
+					[
+						read.columns([
+							fn('coalesce', exprRef(field), literal(null)).as('value'),
+						]),
+						'Use a declared int32, text or Boolean column in this expression.',
+					] as const,
+			),
+			[
+				read.columns([
+					fn('coalesce', exprRef('active'), literal(1)).as('value'),
+				]),
+				'Use one type',
+			],
+			[
+				read.columns([
+					fn('nullif', exprRef('active'), literal('true')).as('value'),
+				]),
+				'Use one type',
+			],
+			[
+				read.columns([max('joinedAt').as('latest')]),
+				'Use an integer column, or use MIN and MAX with a text or date column.',
+			],
+			[
+				read.columns([op('*', param(1), param(2)).as('value')]),
+				'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
+			],
+			[
 				read.columns([fn('nullif', param(true), param(false)).as('value')]),
 				'to type its Boolean arguments.',
 			],
 			[
 				read.columns([fn('upper', exprRef('units')).as('value')]),
 				'Use one text argument with upper().',
+			],
+			[
+				read.columns([fn('lower').as('value')]),
+				'Use one text argument with lower().',
 			],
 			[
 				read.columns([
@@ -556,15 +622,35 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				read.columns([fn('pg_catalog.lower', exprRef('team')).as('value')]),
 				'Computed projection in a SQLite read is not supported yet',
 			],
-			[
-				read.columns([
+			...[
+				fn('dbsp_jsonb_text', exprRef('detail'), literal('label')),
+				extraction(literal(false)),
+				extraction(exprRef('bytes')),
+				op('->>', op('->', exprRef('detail'), literal('x')), literal('label')),
+				op(
+					'->>',
 					fn(
-						'lower',
-						fn('dbsp_jsonb_text', exprRef('detail'), literal('label')),
-					).as('value'),
-				]),
-				'Apply any resulting filters or sorting before pagination.',
+						'dbsp_jsonb_extract',
+						literal('{"x":{"label":"forged"}}'),
+						literal('x'),
+					),
+					literal('label'),
+				),
+			].map(
+				(argument) =>
+					[
+						read.columns([fn('upper', argument).as('value')]),
+						'Apply any resulting filters or sorting before pagination.',
+					] as const,
+			),
+			[
+				orm
+					.withCte('labels')
+					.as(read.columns(['id', fn('coalesce', exprRef('team'))]))
+					.query((db) => db.select('labels').columns(['id'])),
+				'Give the expression a column alias.',
 			],
+			[read.where(depthFour), 'More than three nested predicate subqueries'],
 			[
 				read.columns([
 					caseWhen(eq('id', 0), param(true)).else(param(false)).as('value'),
@@ -1626,6 +1712,14 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 		const text = (key: string) => op('->>', data, literal(key));
 		const doc = (key: string) => op('->', data, literal(key));
 		const contains = (rhs: string) => op('@>', data, cast(param(rhs), 'jsonb'));
+		const scalarIndex = read
+			.columns([fn('upper', op('->>', data, literal(0))).as('first')])
+			.where(eq('id', 4));
+		expect(scalarIndex.dump()).toMatchObject({
+			sql: 'SELECT "upper"("dbsp_jsonb_text"("data", 0)) AS "first" FROM "main"."profiles" WHERE "profiles"."id" = $1',
+			params: [4n],
+		});
+		expect(await scalarIndex.all()).toStrictEqual([{ first: '1' }]);
 		const projection = read
 			.columns([
 				'id',

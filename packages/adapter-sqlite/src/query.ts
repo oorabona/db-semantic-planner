@@ -54,6 +54,7 @@ import {
 	isComputedReadFunction,
 	isComputedReadIntent,
 	isInt32CountCast,
+	literalValue,
 	sqliteComputedRead,
 } from './computed-read.js';
 import {
@@ -63,6 +64,7 @@ import {
 	sqliteJsonbOperand,
 } from './dialect.js';
 import {
+	admitJsonbLiteralKey,
 	checkJsonExpressionCondition,
 	checkJsonTextOperand,
 	isJsonSqlNullTest,
@@ -1527,8 +1529,9 @@ function prepareSqliteRead(
 						'JSONB operators over joined ranges',
 						'Select from one root table when using a JSONB operator.',
 					);
+				const fields = referenceFields(left);
 				if (jsonOutputType(left) !== 'jsonb') {
-					const name = outputName(referenceFields(left)?.at(-1));
+					const name = outputName(fields?.at(-1));
 					requireJsonbColumn(
 						name === undefined ? undefined : columnFromTable(name, table),
 					);
@@ -1539,7 +1542,15 @@ function prepareSqliteRead(
 					right,
 					parameters,
 				);
-				if (compiled && operator === '->>') jsonText.add(compiled);
+				if (
+					compiled &&
+					operator === '->>' &&
+					(fields?.length === 1 ||
+						(fields?.length === 2 &&
+							outputName(fields[0]) === rootQualifier)) &&
+					('ParamRef' in right || admitJsonbLiteralKey(literalValue(right)))
+				)
+					jsonText.add(compiled);
 				return compiled;
 			},
 			render(node, parameters = []) {
@@ -1736,7 +1747,10 @@ function readBinding(
 		const target = targets?.[index];
 		if (!target || !('ResTarget' in target))
 			throw new Error('Missing SQLite named read target.');
-		if (!target.ResTarget.name && !referenceFields(target.ResTarget.val))
+		if (
+			!target.ResTarget.name &&
+			(output.computed !== undefined || !referenceFields(target.ResTarget.val))
+		)
 			deferredRead(
 				'Unnamed expression in a named read producer',
 				'Give the expression a column alias.',
