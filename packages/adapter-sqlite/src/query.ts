@@ -23,8 +23,22 @@ import {
 	type SelectExecution,
 } from '@dbsp/types';
 import { isIssuedValue, type ResolvedRelationPath } from '@dbsp/types/internal';
-import { sqliteCompilerDialect } from './dialect.js';
+import {
+	sqliteCompilerDialect,
+	sqliteJsonbFunctions,
+	sqliteJsonbKey,
+	sqliteJsonbOperand,
+} from './dialect.js';
+import {
+	checkJsonExpressionCondition,
+	checkJsonTextOperand,
+	isJsonSqlNullTest,
+	jsonExpressionType,
+	refuseJsonDocumentComparison,
+	refuseListPredicate,
+} from './json-expressions.js';
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
+import { rankSqliteSelect } from './ranked-read.js';
 import {
 	type SqliteReadOutput,
 	type SqliteReadProjection,
@@ -99,6 +113,8 @@ function checkComparison(
 	ordered: boolean,
 ): SqliteColumnType['kind'] {
 	const { kind } = classifySqliteColumn(column);
+	if (kind === 'json' || kind === 'jsonb') refuseJsonDocumentComparison();
+	if (kind === 'list') refuseListPredicate();
 	if (kind === 'decimal') {
 		deferredRead(
 			`Comparison or ordering of decimal column "${column.name}"`,
@@ -106,9 +122,6 @@ function checkComparison(
 				? 'Project the decimal values and sort them in your application, or order by a different column.'
 				: 'Project the decimal values and compare them in your application, or compare a different column.',
 		);
-	}
-	if (kind === 'json' || kind === 'jsonb' || kind === 'list') {
-		deferredRead(`Comparison or ordering of ${kind} column "${column.name}"`);
 	}
 	if (ordered && (kind === 'bytes' || kind === 'boolean' || kind === 'uuid')) {
 		deferredRead(`Ordering of ${kind} column "${column.name}"`);
@@ -159,22 +172,46 @@ function checkRelationKeys(
 	}
 }
 
+function requireJsonbColumn(column: ColumnIR | undefined): void {
+	const kind = column && classifySqliteColumn(column).kind;
+	if (kind === 'jsonb') return;
+	if (kind === 'list') refuseListPredicate();
+	throw new InvalidOperationError(
+		'SQLite JSONB read',
+		'Use a declared JSONB column or a -> extraction.',
+	);
+}
+
 function checkCondition(
 	condition: ResolvedCondition,
 	resolveColumn: ResolveColumn,
 	ranges: ReadonlyMap<string, ResolvedRange>,
+	rootId: string,
 	allowRelation = true,
 ): void {
 	switch (condition.kind) {
 		case 'and':
 		case 'or':
 			for (const item of condition.conditions)
-				checkCondition(item, resolveColumn, ranges, allowRelation);
+				checkCondition(item, resolveColumn, ranges, rootId, allowRelation);
 			return;
 		case 'not':
-			checkCondition(condition.condition, resolveColumn, ranges, allowRelation);
+			checkCondition(
+				condition.condition,
+				resolveColumn,
+				ranges,
+				rootId,
+				allowRelation,
+			);
 			return;
 		case 'expression': {
+			if (
+				checkJsonExpressionCondition(condition, rootId, (operand) => {
+					if (operand.range.id !== rootId) return;
+					return classifySqliteColumn(resolveColumn(operand)).kind;
+				})
+			)
+				return;
 			const { comparison, expression } = condition;
 			if (
 				!comparison ||
@@ -187,13 +224,20 @@ function checkCondition(
 				{ kind: 'comparison', left: expression.operand, ...comparison },
 				resolveColumn,
 				ranges,
+				rootId,
 				allowRelation,
 			);
 			return;
 		}
 		case 'like': {
 			const { left } = condition;
-			if (condition.jsonPath?.length) deferredRead('LIKE on a JSON path');
+			if (condition.jsonPath?.length) {
+				if (left.range.id !== rootId)
+					deferredRead('JSONB path outside the root table');
+				requireJsonbColumn(resolveColumn(left));
+				for (const key of condition.jsonPath) sqliteJsonbKey(key.value);
+				return;
+			}
 			if (classifySqliteColumn(resolveColumn(left)).kind !== 'text')
 				deferredRead('LIKE on a non-text column');
 			return;
@@ -215,6 +259,20 @@ function checkCondition(
 			if (condition.kind === 'null') return;
 			const { right } = condition;
 			const operator = condition.operator as string;
+			if (condition.jsonPath?.length) {
+				if (left.range.id !== rootId)
+					deferredRead('JSONB path outside the root table');
+				requireJsonbColumn(declaration);
+				for (const key of condition.jsonPath) sqliteJsonbKey(key.value);
+				if (right.kind !== 'parameter' && right.kind !== 'literal')
+					deferredRead('Expression in a JSONB path comparison');
+				if (condition.jsonMode === 'json') {
+					if (isJsonSqlNullTest(operator, right)) return;
+					refuseJsonDocumentComparison();
+				}
+				checkJsonTextOperand(right.value);
+				return;
+			}
 			if (condition.jsonPath) deferredRead('Comparison on a JSON path');
 			const ordered =
 				operator !== 'eq' &&
@@ -267,14 +325,49 @@ function checkCondition(
 			const inner = new Map(ranges);
 			addQualifier(inner, hop.to);
 			if (hop.defaultFilter)
-				checkCondition(hop.defaultFilter, resolveColumn, inner, false);
+				checkCondition(hop.defaultFilter, resolveColumn, inner, rootId, false);
 			if (condition.predicate)
-				checkCondition(condition.predicate, resolveColumn, inner, false);
+				checkCondition(
+					condition.predicate,
+					resolveColumn,
+					inner,
+					rootId,
+					false,
+				);
 			return;
 		}
-		default:
-			deferredRead(`${condition.kind} condition`);
+		case 'jsonContains':
+			if (condition.left.range.id !== rootId)
+				deferredRead('JSONB containment outside the root table');
+			requireJsonbColumn(resolveColumn(condition.left));
+			if (condition.reversed) {
+				throw new InvalidOperationError(
+					'SQLite JSONB read',
+					'Put the JSONB column on the left of @> and bind the document on the right.',
+				);
+			}
+			sqliteJsonbOperand(condition.value.value);
+			return;
+		case 'range':
+			if (
+				condition.left.range.id === rootId &&
+				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
+			) {
+				refuseListPredicate();
+			}
+			break;
+		case 'jsonExists':
+			if (
+				condition.left.range.id === rootId &&
+				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
+			)
+				refuseListPredicate();
+			throw new InvalidOperationError(
+				'SQLite JSONB read',
+				'For an object key, test the result of -> for SQL NULL.',
+			);
 	}
+	deferredRead(`${condition.kind} condition`);
 }
 
 function checkReadConditions(
@@ -284,6 +377,7 @@ function checkReadConditions(
 	const ranges = new Map<string, ResolvedRange>();
 	if (!execution) return ranges;
 	addQualifier(ranges, execution.rootRange);
+	const rootId = execution.rootRange.id;
 	for (const join of execution.joins) {
 		if (join.range.source !== 'declared')
 			deferredRead('Join on a query-local range');
@@ -296,11 +390,12 @@ function checkReadConditions(
 				join.range,
 				resolveColumn,
 			);
-		if (join.on) checkCondition(join.on, resolveColumn, ranges);
+		if (join.on) checkCondition(join.on, resolveColumn, ranges, rootId);
 		if (join.defaultFilter)
-			checkCondition(join.defaultFilter, resolveColumn, ranges);
+			checkCondition(join.defaultFilter, resolveColumn, ranges, rootId);
 	}
-	if (execution.where) checkCondition(execution.where, resolveColumn, ranges);
+	if (execution.where)
+		checkCondition(execution.where, resolveColumn, ranges, rootId);
 	return ranges;
 }
 
@@ -315,6 +410,20 @@ function outputName(node: SqlNode | undefined): string | undefined {
 	return node && 'String' in node ? node.String.sval : undefined;
 }
 
+function jsonOutputType(
+	node: SqlNode | undefined,
+): 'jsonb' | 'text' | 'boolean' | undefined {
+	if (!node || !('FuncCall' in node)) return;
+	switch (outputName(node.FuncCall.funcname?.[0])) {
+		case sqliteJsonbFunctions.extract:
+			return 'jsonb';
+		case sqliteJsonbFunctions.text:
+			return 'text';
+		case sqliteJsonbFunctions.contains:
+			return 'boolean';
+	}
+}
+
 function prepareReadTargets(
 	statement: SelectStatement,
 	column: ColumnLookup,
@@ -325,6 +434,17 @@ function prepareReadTargets(
 	const targetList = (statement.targetList ?? []).map((target) => {
 		if (!('ResTarget' in target)) return deferredRead('Computed projection');
 		const item = target.ResTarget;
+		const jsonType = jsonOutputType(item.val);
+		if (jsonType) {
+			const output = item.name || '?column?';
+			outputs.push({
+				kind: 'value',
+				output,
+				column: { name: output, type: jsonType, nullable: true },
+				computed: true,
+			});
+			return target;
+		}
 		const fields = referenceFields(item.val);
 		const qualifier = outputName(fields?.at(-2));
 		const field = fields?.at(-1);
@@ -356,6 +476,26 @@ function prepareReadTargets(
 		};
 	});
 	return { outputs, targetList };
+}
+
+function resolveDistinctOnColumn(
+	node: SqlNode | undefined,
+	{ outputs }: SqliteReadProjection,
+	column: ColumnLookup,
+) {
+	const fields = referenceFields(node);
+	const name = outputName(fields?.at(-1));
+	if (name === undefined)
+		return deferredRead('Expression ordering or grouping');
+	const alias =
+		fields?.length === 1
+			? outputs.find((item) => item.kind === 'value' && item.output === name)
+			: undefined;
+	if (alias?.kind === 'value' && alias.computed)
+		deferredRead('Expression ordering or grouping');
+	return alias?.kind === 'value'
+		? alias.column
+		: column(name, outputName(fields?.at(-2))).column;
 }
 
 function lowerReadOrdering(
@@ -439,6 +579,52 @@ function lowerReadOrdering(
 	return { ...statement, sortClause };
 }
 
+function distinctOnPartitions(
+	statement: SelectStatement,
+	projection: SqliteReadProjection,
+	column: ColumnLookup,
+	rootQualifier: string,
+): SqlNode[] {
+	const groups = new Set(
+		(statement.distinctClause ?? []).map((node) => {
+			const declaration = resolveDistinctOnColumn(node, projection, column);
+			const type = classifySqliteColumn(declaration);
+			if (
+				type.kind === 'json' ||
+				type.kind === 'jsonb' ||
+				type.kind === 'list' ||
+				(type.kind === 'decimal' && type.scale === undefined)
+			) {
+				throw new InvalidOperationError(
+					'distinctOn()',
+					`Use a scalar grouping column with a supported SQLite equality in place of "${declaration.name}".`,
+				);
+			}
+			return declaration;
+		}),
+	);
+	const remaining = new Set(groups);
+	for (const node of statement.sortClause ?? []) {
+		if (remaining.size === 0) break;
+		if (!('SortBy' in node)) return deferredRead('Expression ordering');
+		const declaration = resolveDistinctOnColumn(
+			node.SortBy.node,
+			projection,
+			column,
+		);
+		if (!groups.has(declaration)) {
+			throw new InvalidOperationError(
+				'distinctOn()',
+				'Place the DISTINCT ON columns first in ORDER BY.',
+			);
+		}
+		remaining.delete(declaration);
+	}
+	return Array.from(groups, ({ name }) =>
+		sqlColumnRef(queryLocal(name), queryLocal(rootQualifier)),
+	);
+}
+
 export function compileSqliteRead<T>(
 	plan: PlanReport,
 	options?: CompileOptions,
@@ -453,6 +639,7 @@ export function compileSqliteRead<T>(
 	// Execution includes predicates introduced by planning, such as default filters.
 	checkSqliteExpressions(execution);
 	const { table, column, deps } = compilerInput(options, plan.rootTable);
+	const distinctOn = (intent.distinctOn?.length ?? 0) > 0;
 	const requiresWriter = intent.lock !== undefined;
 	if (intent.lock && intent.lock.strength !== 'forUpdate')
 		throw new Error('Use forUpdate() for locking reads on SQLite.');
@@ -460,6 +647,11 @@ export function compileSqliteRead<T>(
 		throw new Error('Use forUpdate() without DISTINCT or DISTINCT ON.');
 	if (execution?.includes.length || (requiresWriter && execution?.joins.length))
 		deferredRead('Relation read');
+	if (distinctOn && execution?.joins.length)
+		deferredRead(
+			'DISTINCT ON over joined ranges',
+			'Select one root table when using distinctOn().',
+		);
 	if (
 		intent.groupBy?.length ||
 		intent.having ||
@@ -508,11 +700,43 @@ export function compileSqliteRead<T>(
 		}
 	}
 	if (intent.select?.type === 'aggregate') deferredRead('Aggregate projection');
+	if (
+		intent.select?.type === 'expressions' &&
+		intent.select.columns.some(
+			(expression) =>
+				expression.kind !== 'column' &&
+				expression.kind !== 'columnAlias' &&
+				expression.kind !== 'ref' &&
+				expression.kind !== 'relationColumn' &&
+				jsonExpressionType(expression) === undefined,
+		)
+	) {
+		deferredRead('Computed projection');
+	}
 	let projection: SqliteReadProjection | undefined;
 	const query = compileSelect<T>(plan, options, {
 		...deps,
 		compilerDialect: {
 			...sqliteCompilerDialect,
+			compileJsonOperator(operator, left, right, parameters) {
+				if (operator !== '->' && operator !== '->>' && operator !== '@>')
+					return;
+				if (ranges.size > 1)
+					deferredRead(
+						'JSONB operators over joined ranges',
+						'Select from one root table when using a JSONB operator.',
+					);
+				if (jsonOutputType(left) !== 'jsonb') {
+					const name = outputName(referenceFields(left)?.at(-1));
+					requireJsonbColumn(name === undefined ? undefined : column(name));
+				}
+				return sqliteCompilerDialect.compileJsonOperator?.(
+					operator,
+					left,
+					right,
+					parameters,
+				);
+			},
 			render(node) {
 				if (!('SelectStmt' in node)) return deferredRead('Derived read');
 				const { outputs, targetList } = prepareReadTargets(
@@ -522,15 +746,24 @@ export function compileSqliteRead<T>(
 					ranges.size > 1,
 				);
 				projection = { table, outputs };
-				return sqliteCompilerDialect.render({
-					SelectStmt: lowerReadOrdering(
-						{ ...node.SelectStmt, targetList },
-						projection,
-						outputColumn,
-						rootQualifier,
-						intent.distinct === true,
-					),
-				});
+				const ordered = lowerReadOrdering(
+					{ ...node.SelectStmt, targetList },
+					projection,
+					outputColumn,
+					rootQualifier,
+					intent.distinct === true && !distinctOn,
+				);
+				if (!distinctOn)
+					return sqliteCompilerDialect.render({ SelectStmt: ordered });
+				const partition = distinctOnPartitions(
+					ordered,
+					projection,
+					outputColumn,
+					rootQualifier,
+				);
+				const { ast, privatePrefix } = rankSqliteSelect(ordered, partition);
+				projection = { ...projection, privatePrefix };
+				return sqliteCompilerDialect.render(ast);
 			},
 		},
 	});

@@ -13,7 +13,12 @@ import {
 } from '@dbsp/core/internal';
 import type { DialectCapabilities, QueryIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
+import { compileSelect } from '../adapter-compiler-select.js';
+import { defaultFkDerivation } from '../assert-field.js';
+import { POSTGRES_COMPILER_DIALECT } from '../compiler-dialect.js';
+import { createDeclaredNameResolver } from '../declared-name-resolver.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
+import { createPgPhysicalModel } from '../physical-model/index.js';
 
 const db = schema({
 	audit_log: {
@@ -139,6 +144,56 @@ describe('NQL text surface dialect capability gates', () => {
 		expect(() =>
 			compileResult(jsonIntent, caps({ supportsJsonOperators: false })),
 		).toThrow(new Error('JSON operators are not supported by this adapter'));
+	});
+
+	it('keeps the native JSON gate when a compiler dialect declines containment or extraction', () => {
+		const declaredNames = createDeclaredNameResolver(
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: db.model,
+				schema: 'public',
+				dbCasing: 'preserve',
+			}),
+		);
+		const compile = (intent: QueryIntent, supportsJsonOperators: boolean) =>
+			compileSelect(planQuery(intent, db.model), undefined, {
+				model: db.model,
+				declaredNames,
+				schemaName: undefined,
+				defaultPk: 'id',
+				deriveFk: defaultFkDerivation,
+				dialectCapabilities: caps({ supportsJsonOperators }),
+				compilerDialect: {
+					...POSTGRES_COMPILER_DIALECT,
+					compileJsonOperator: () => undefined,
+				},
+			});
+		expect(() => compile(jsonIntent, false)).toThrow(
+			'JSON operators are not supported by this adapter',
+		);
+		const result = compile(jsonIntent, true);
+		expect(result.sql).toBe(
+			'SELECT audit_log.* FROM audit_log WHERE audit_log.details @> $1',
+		);
+		expect(result.parameters).toStrictEqual([{ ip: '10.0.0.1' }]);
+		const path: QueryIntent = {
+			type: 'select',
+			from: 'audit_log',
+			where: {
+				kind: 'like',
+				field: 'details',
+				pattern: '10.%',
+				jsonPath: ['net', 'ip'],
+			},
+		};
+		expect(() => compile(path, false)).toThrow(
+			'JSON operators are not supported by this adapter',
+		);
+		const extraction = compile(path, true);
+		expect(extraction.sql).toBe(
+			'SELECT audit_log.* FROM audit_log WHERE (audit_log.details -> $1) ->> $2 LIKE $3',
+		);
+		expect(extraction.parameters).toStrictEqual(['net', 'ip', '10.%']);
 	});
 
 	it('matches like along a JSON path, and throws before emitting it when unsupported (#2000)', () => {

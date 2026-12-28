@@ -12,6 +12,7 @@ import {
 	fn,
 	InvalidOperationError,
 	inArray,
+	isDistinctFrom,
 	like,
 	literal,
 	not,
@@ -439,6 +440,762 @@ test('keeps bound JSON with expression-shaped keys and list cells opaque', async
 		expect(() => orm.select('employees').distinct().dump()).toThrow(
 			'DISTINCT on jsonb output "data"',
 		);
+	} finally {
+		database.close();
+	}
+});
+
+test('reads JSONB fields and matches exact documents through SQLite queries', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE profiles (id INTEGER, data jsonb_text, tags TEXT)',
+		);
+		const insert = database.prepare(
+			'INSERT INTO profiles (id, data) VALUES (?, ?)',
+		);
+		insert.run(
+			1,
+			'{"flag":true,"a.b":3,"n":9007199254740993,"parts":[{"x":1,"y":2}],"nothing":null,"tags":["one","two"],"compound":{"bbbb":2,"aa":1,"n":1.2300e2,"é":5,"z":4}}',
+		);
+		insert.run(
+			2,
+			'{"flag":false,"n":9007199254740992,"parts":[{"x":1},{"y":2}],"nothing":"null"}',
+		);
+		insert.run(3, null);
+		insert.run(4, '[1,2]');
+		insert.run(5, '{"k":1,"k":2,"n":-0.00}');
+		insert.run(
+			6,
+			'{"selectors":{"0":"text zero","chosen":{"leaf":"Éclair"}},"label":"Ada","scalar":"visible","null":"named null"}',
+		);
+		const orm = createOrm({
+			schema: schema({
+				profiles: {
+					id: 'integer',
+					data: 'jsonb',
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('profiles');
+		const ids = read.columns(['id']).orderBy('id');
+		const data = exprRef('data');
+		const text = (key: string) => op('->>', data, literal(key));
+		const doc = (key: string) => op('->', data, literal(key));
+		const contains = (rhs: string) => op('@>', data, cast(param(rhs), 'jsonb'));
+		const projection = read
+			.columns([
+				'id',
+				text('flag').as('flag'),
+				text('n').as('exact'),
+				text('compound').as('compound'),
+				text('tags').as('arrayText'),
+				doc('a.b').as('dotted'),
+				doc('parts').as('parts'),
+				op('->', doc('tags'), literal(0)).as('first'),
+				op('->', doc('tags'), literal(2147483647)).as('beyond'),
+				op('->', doc('tags'), literal(-1)),
+			])
+			.where(eq('id', 1));
+		expect(await projection.all()).toStrictEqual([
+			{
+				id: 1,
+				flag: 'true',
+				exact: '9007199254740993',
+				compound: '{"n": 123.00, "z": 4, "aa": 1, "é": 5, "bbbb": 2}',
+				arrayText: '["one", "two"]',
+				dotted: 3,
+				parts: [{ x: 1, y: 2 }],
+				first: 'one',
+				beyond: null,
+				'?column?': 'two',
+			},
+		]);
+		const selectors = read
+			.where(eq('id', 6))
+			.columns([
+				op('->>', doc('selectors'), param(0)).as('bound'),
+				op('->>', data, literal(null)).as('literalNull'),
+				op('->>', data, param(null)).as('boundNull'),
+				op('->>', doc('scalar'), literal(0)).as('scalarZero'),
+				op('->>', doc('scalar'), literal(-1)).as('scalarLast'),
+				op('->>', doc('scalar'), literal(-2147483648)).as('scalarBeyond'),
+			]);
+		expect(selectors.dump().params).toStrictEqual(['0', null, 6n]);
+		expect(await selectors.all()).toStrictEqual([
+			{
+				bound: 'text zero',
+				literalNull: null,
+				boundNull: null,
+				scalarZero: 'visible',
+				scalarLast: 'visible',
+				scalarBeyond: null,
+			},
+		]);
+		expect(
+			await ids.where(op('=', text('flag'), param('true'))).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(await ids.where(text('flag').eq('false')).all()).toStrictEqual([
+			{ id: 2 },
+		]);
+		expect(await ids.where(doc('nothing').neq(null)).all()).toStrictEqual([
+			{ id: 1 },
+			{ id: 2 },
+		]);
+		expect(
+			await ids.where(isDistinctFrom(doc('nothing'), null)).all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		expect(
+			await ids
+				.where({
+					kind: 'comparison',
+					field: 'data',
+					operator: 'isDistinctFrom',
+					value: null,
+					jsonPath: ['nothing'],
+					jsonMode: 'json',
+				})
+				.all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		expect(await ids.where(text('nothing').neq(null)).all()).toStrictEqual([
+			{ id: 2 },
+		]);
+		expect(await ids.where(doc('nothing').eq(null)).all()).toStrictEqual([
+			{ id: 3 },
+			{ id: 4 },
+			{ id: 5 },
+			{ id: 6 },
+		]);
+		expect(await ids.where(text('nothing').eq(null)).all()).toStrictEqual([
+			{ id: 1 },
+			{ id: 3 },
+			{ id: 4 },
+			{ id: 5 },
+			{ id: 6 },
+		]);
+		const missing = (jsonMode: 'json' | 'text') =>
+			ids.where({
+				kind: 'comparison',
+				field: 'data',
+				operator: 'eq',
+				value: null,
+				jsonPath: ['nothing'],
+				jsonMode,
+			});
+		expect(await missing('json').all()).toStrictEqual([
+			{ id: 3 },
+			{ id: 4 },
+			{ id: 5 },
+			{ id: 6 },
+		]);
+		expect(await missing('text').all()).toStrictEqual([
+			{ id: 1 },
+			{ id: 3 },
+			{ id: 4 },
+			{ id: 5 },
+			{ id: 6 },
+		]);
+		const jsonLike = ids.where({
+			kind: 'like',
+			field: 'data',
+			pattern: 'écl%',
+			caseInsensitive: true,
+			jsonPath: ['selectors', 'chosen', 'leaf'],
+		});
+		expect(await jsonLike.all()).toStrictEqual([{ id: 6 }]);
+		expect(
+			await ids.where(contains('{"n":9.007199254740993e15}')).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(
+			await ids.where(contains('{"parts":[{"x":1,"y":2}]}')).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(await ids.where(contains('1')).all()).toStrictEqual([{ id: 4 }]);
+		expect(
+			await ids.where(contains('{"parts":[{"x":1}]}')).all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		expect(
+			await ids.where(contains('{"n":9007199254740992}')).all(),
+		).toStrictEqual([{ id: 2 }]);
+		expect(
+			await ids.where(contains('{"n":9007199254740993}')).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(await ids.where(contains('{"k":2,"n":0e5}')).all()).toStrictEqual([
+			{ id: 5 },
+		]);
+		expect(
+			await ids
+				.where({
+					kind: 'jsonContains',
+					field: 'data',
+					reversed: false,
+					value: '{"flag":true}',
+				})
+				.all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(
+			await ids
+				.where({
+					kind: 'comparison',
+					field: 'data',
+					operator: 'eq',
+					value: 'true',
+					jsonPath: ['flag'],
+					jsonMode: 'text',
+				})
+				.all(),
+		).toStrictEqual([{ id: 1 }]);
+		for (const [operator, value] of [
+			['eq', 'Éclair'],
+			['like', 'Écl%'],
+			['ilike', 'écl%'],
+		] as const) {
+			const path = ids.where({
+				kind: 'comparison',
+				field: 'data',
+				operator,
+				value,
+				jsonPath: ['selectors', 'chosen', 'leaf'],
+				jsonMode: 'text',
+			});
+			expect(path.dump().params).toStrictEqual([
+				'selectors',
+				'chosen',
+				'leaf',
+				operator === 'like' ? 'Écl*' : operator === 'ilike' ? 'écl*' : 'Éclair',
+			]);
+			expect(await path.all()).toStrictEqual([{ id: 6 }]);
+		}
+		for (const [operator, rows] of [
+			['like', []],
+			['ilike', [{ id: 6 }]],
+		] as const) {
+			const pattern = literal('a%');
+			const path = ids.where({
+				kind: 'comparison',
+				field: 'data',
+				operator,
+				value: pattern,
+				jsonPath: ['label'],
+				jsonMode: 'text',
+			});
+			const expression = ids.where({
+				kind: 'expression',
+				expr: text('label').intent,
+				operator,
+				value: pattern,
+			});
+			expect(await path.all()).toStrictEqual(rows);
+			expect(await expression.all()).toStrictEqual(rows);
+		}
+		const filtered = ids.where(contains('{"n":9007199254740993}'));
+		expect(filtered.dump().params).toStrictEqual(['{"n":9007199254740993}']);
+		expect(filtered.dump().sql).toBe(
+			'SELECT "profiles"."id" FROM "main"."profiles" WHERE "dbsp_jsonb_contains"("profiles"."data", $1) ORDER BY "profiles"."id" ASC NULLS LAST',
+		);
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(
+			read.columns([op('->>', data, param({ key: 'flag' })).as('value')]).all(),
+		).rejects.toThrow('Use a text key or a literal integer');
+		await expect(
+			ids.where(op('@>', data, cast(param({ n: Infinity }), 'jsonb'))).all(),
+		).rejects.toThrow('Use valid JSONB data');
+		await expect(
+			ids.where(op('&&', data, exprRef('tags'))).all(),
+		).rejects.toThrow('Use a related table');
+		await expect(ids.where(contains('{')).all()).rejects.toThrow(
+			'Use valid JSONB data',
+		);
+		await expect(ids.where(contains('1e131072')).all()).rejects.toThrow(
+			'Use valid JSONB data',
+		);
+		await expect(ids.where(op('@>', data, param('{}'))).all()).rejects.toThrow(
+			'Use cast(param(value)',
+		);
+		await expect(
+			ids.where(op('<@', data, cast(param('{}'), 'jsonb'))).all(),
+		).rejects.toThrow('Put the JSONB column on the left of @>');
+		await expect(
+			ids.where(op('=', data, cast(param('{}'), 'jsonb'))).all(),
+		).rejects.toThrow('Use ->> to extract and compare');
+		await expect(
+			ids.where(op('&&', exprRef('tags'), param(['x']))).all(),
+		).rejects.toThrow('Use a related table');
+		await expect(
+			ids.where(op('<@', exprRef('tags'), param(['x']))).all(),
+		).rejects.toThrow('Use a related table');
+		await expect(
+			read.columns([op('->>', exprRef('id'), literal('x')).as('value')]).all(),
+		).rejects.toThrow('Use a declared JSONB column');
+		await expect(
+			ids.where(text('flag').eq(param(false))).all(),
+		).rejects.toThrow('Compare the extracted JSONB text with a text value');
+		for (const value of [literal(-2147483649), literal(0.5), param('\uD800')]) {
+			await expect(
+				read.columns([op('->>', data, value).as('value')]).all(),
+			).rejects.toThrow(/signed integer literal|well-formed SQLite JSONB key/);
+		}
+		expect(() => ids.where(eq('data', '{"flag":true}')).dump()).toThrow(
+			'Use ->> to extract and compare a scalar field',
+		);
+		expect(() =>
+			ids
+				.where({
+					kind: 'jsonContains',
+					field: 'data',
+					value: '{}',
+					reversed: true,
+				})
+				.dump(),
+		).toThrow('Put the JSONB column on the left of @>');
+		expect(() =>
+			ids
+				.where(op('=', op('->>', data, param('bad\0key')), param('true')))
+				.dump(),
+		).toThrow('Use a well-formed SQLite JSONB key without NUL');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(await filtered.all()).toStrictEqual([{ id: 1 }]);
+		expect(prepare).toHaveBeenCalledWith(filtered.dump().sql);
+	} finally {
+		database.close();
+	}
+});
+
+test('projects JSONB containment as a Boolean and preserves SQL NULL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE profiles (id INTEGER, data jsonb_text);
+			INSERT INTO profiles VALUES (1, '[1,2]'), (2, '{"items":[1,2]}'), (3, NULL), (4, 'null');
+		`);
+		const orm = createOrm({
+			schema: schema({ profiles: { id: 'integer', data: 'jsonb' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const contains = (rhs: unknown) =>
+			op('@>', exprRef('data'), cast(param(rhs), 'jsonb'));
+		const query = orm
+			.select('profiles')
+			.columns([
+				'id',
+				contains([2, 1, 2]).as('reordered'),
+				contains({ items: 1 }).as('nestedScalar'),
+				contains(null).as('absent'),
+				contains('null').as('jsonNull'),
+			])
+			.orderBy('id');
+		expect(await query.all()).toStrictEqual([
+			{
+				id: 1,
+				reordered: true,
+				nestedScalar: false,
+				absent: null,
+				jsonNull: false,
+			},
+			{
+				id: 2,
+				reordered: false,
+				nestedScalar: false,
+				absent: null,
+				jsonNull: false,
+			},
+			{
+				id: 3,
+				reordered: null,
+				nestedScalar: null,
+				absent: null,
+				jsonNull: null,
+			},
+			{
+				id: 4,
+				reordered: false,
+				nestedScalar: false,
+				absent: null,
+				jsonNull: true,
+			},
+		]);
+		const ranked = orm
+			.select('profiles')
+			.columns(['*', contains('null').as('matches')])
+			.distinctOn('id')
+			.orderBy('id');
+		expect(await ranked.all()).toStrictEqual([
+			{ id: 1, data: [1, 2], matches: false },
+			{ id: 2, data: { items: [1, 2] }, matches: false },
+			{ id: 3, data: null, matches: null },
+			{ id: 4, data: null, matches: true },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('uses SQLite’s JSON depth limit for stored and bound operator documents', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec('CREATE TABLE profiles (id INTEGER, data jsonb_text)');
+		const maximum = `{"items":${'['.repeat(999)}"["${']'.repeat(999)}}`;
+		const tooDeep = `[${maximum}]`;
+		const insert = database.prepare('INSERT INTO profiles VALUES (?, ?)');
+		insert.run(1, maximum);
+		insert.run(2, tooDeep);
+		const orm = createOrm({
+			schema: schema({ profiles: { id: 'integer', data: 'jsonb' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const ids = orm.select('profiles').columns(['id']);
+		const contains = (document: string) =>
+			op('@>', exprRef('data'), cast(param(document), 'jsonb'));
+		expect(
+			await ids.where(eq('id', 1)).where(contains(maximum)).all(),
+		).toStrictEqual([{ id: 1 }]);
+		const limit =
+			'SQLite JSON supports up to 1000 nested containers. Use a shallower JSONB document.';
+		await expect(
+			ids.where(eq('id', 1)).where(contains(tooDeep)).all(),
+		).rejects.toThrow(limit);
+		await expect(
+			ids.where(eq('id', 2)).where(contains(maximum)).all(),
+		).rejects.toThrow(limit);
+		for (const operator of ['->', '->>'] as const) {
+			await expect(
+				ids
+					.where(eq('id', 2))
+					.columns([op(operator, exprRef('data'), literal(0)).as('result')])
+					.all(),
+			).rejects.toThrow(limit);
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test('ranks filtered DISTINCT ON candidates before ordering and paging the winners', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE bids (
+				id INTEGER, department TEXT, value INTEGER, active INTEGER,
+				pay decimal_text(18,2), "__dbsp_rank" TEXT, "__dbsp_order_0" TEXT, "__dbsp_rank:1" TEXT
+			);
+			INSERT INTO bids VALUES
+				(1, 'A', 4, 1, '9007199254740992.00', 'A first', null, null),
+				(2, 'A', 7, 1, '9007199254740992.00', 'A winner', 'order field', 'suffixed field'),
+				(3, 'B', 5, 1, '9007199254740992.00', 'B first', null, null),
+				(4, 'B', 5, 1, '9007199254740993.00', 'B winner', null, null),
+				(5, NULL, 6, 1, '9007199254740993.00', 'No department', null, null),
+				(6, NULL, NULL, 1, '9007199254740993.00', 'No score', null, null),
+				(7, 'A', 100, 0, '9007199254740993.00', 'Inactive', null, null);
+		`);
+		const definition = schema({
+			bids: {
+				id: 'integer',
+				department: 'text',
+				value: 'integer',
+				active: 'boolean',
+				pay: { type: 'decimal', dbType: 'numeric(18,2)' },
+			},
+		});
+		const adapter = createSqliteAdapter(database);
+		const orm = createOrm({ schema: definition, adapter });
+		const read = orm.select('bids').where(eq('active', true));
+		const ranked = read
+			.distinct()
+			.distinctOn('department')
+			.orderBy('department')
+			.orderBy('value', 'desc', { nulls: 'last' })
+			.orderBy('id', 'desc');
+		const paged = ranked.columns(['id', 'value']).limit(2).offset(1);
+		expect(await paged.all()).toStrictEqual([
+			{ id: 4, value: 5 },
+			{ id: 5, value: 6 },
+		]);
+		expect(paged.dump().params).toStrictEqual([1n]);
+		expect(paged.dump().sql).toBe(
+			'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "bids"."department" ORDER BY "bids"."department" ASC NULLS LAST, "bids"."value" DESC NULLS LAST, "bids"."id" DESC NULLS FIRST) AS "__dbsp_rank", "bids"."department" AS "__dbsp_order_0", "bids"."value" AS "__dbsp_order_1", "bids"."id" AS "__dbsp_order_2", "bids"."id", "bids"."value" FROM "main"."bids" WHERE "bids"."active" = $1) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS LAST, "__dbsp_ranked"."__dbsp_order_2" DESC NULLS FIRST LIMIT 2 OFFSET 1',
+		);
+		const { department, id } = orm.tables.bids;
+		const star = ranked.columns(['*', id.as('selected')]).limit(1);
+		expect(await star.all()).toStrictEqual([
+			{
+				id: 2,
+				department: 'A',
+				value: 7,
+				active: true,
+				pay: '9007199254740992.00',
+				__dbsp_rank: 'A winner',
+				__dbsp_order_0: 'order field',
+				'__dbsp_rank:1': 'suffixed field',
+				selected: 2,
+			},
+		]);
+		const aliased = read
+			.columns([department.as('team'), 'id'])
+			.distinctOn('department')
+			.orderBy('team')
+			.orderBy('id', 'desc');
+		expect(await aliased.all()).toStrictEqual([
+			{ team: 'A', id: 2 },
+			{ team: 'B', id: 4 },
+			{ team: null, id: 6 },
+		]);
+		const aliasReport = plan(
+			{
+				type: 'select',
+				from: 'bids',
+				select: {
+					type: 'expressions',
+					columns: [
+						{ kind: 'columnAlias', column: 'department', alias: 'team' },
+						{ kind: 'column', column: 'id' },
+					],
+				},
+				where: eq('active', true),
+				distinctOn: ['team'],
+				orderBy: [
+					{ field: 'team', direction: 'asc' },
+					{ field: 'id', direction: 'desc' },
+				],
+			},
+			definition.model,
+		);
+		const aliasQuery = adapter.compile(aliasReport, {
+			model: definition.model,
+		});
+		const aliasSql =
+			'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "bids"."department" ORDER BY "bids"."department" ASC NULLS LAST, "bids"."id" DESC NULLS FIRST) AS "__dbsp_rank", "bids"."department" AS "__dbsp_order_0", "bids"."id" AS "__dbsp_order_1", "bids"."department" AS "team", "bids"."id" FROM "main"."bids" WHERE "bids"."active" = $1) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST';
+		expect(aliasQuery.sql).toBe(aliasSql);
+		expect(aliased.dump().sql).toBe(aliasSql);
+		expect(aliasQuery.parameters).toStrictEqual([1n]);
+		expect(await adapter.execute(aliasQuery)).toStrictEqual([
+			{ team: 'A', id: 2 },
+			{ team: 'B', id: 4 },
+			{ team: null, id: 6 },
+		]);
+		const salaries = await read.columns(['pay']).distinctOn('pay').all();
+		expect(
+			salaries.sort((left, right) => left.pay.localeCompare(right.pay)),
+		).toStrictEqual([
+			{ pay: '9007199254740992.00' },
+			{ pay: '9007199254740993.00' },
+		]);
+		const byDepartmentAndValue = read
+			.columns(['id'])
+			.distinctOn('department', 'value');
+		await expect(
+			byDepartmentAndValue
+				.orderBy('id')
+				.orderBy('department')
+				.orderBy('value')
+				.all(),
+		).rejects.toThrow('Place the DISTINCT ON columns first in ORDER BY.');
+		expect(
+			await byDepartmentAndValue
+				.orderBy('value', 'desc', { nulls: 'last' })
+				.orderBy('department')
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([{ id: 2 }, { id: 5 }, { id: 3 }, { id: 1 }, { id: 6 }]);
+		const partialOrder = await read
+			.columns(['department', 'value'])
+			.distinctOn('department', 'value')
+			.orderBy('department')
+			.all();
+		expect(partialOrder.map((row) => row.department)).toStrictEqual([
+			'A',
+			'A',
+			'B',
+			null,
+			null,
+		]);
+		expect(partialOrder).toEqual(
+			expect.arrayContaining([
+				{ department: 'A', value: 4 },
+				{ department: 'A', value: 7 },
+				{ department: 'B', value: 5 },
+				{ department: null, value: 6 },
+				{ department: null, value: null },
+			]),
+		);
+		expect(await ranked.columns(['id']).offset(1).all()).toStrictEqual([
+			{ id: 4 },
+			{ id: 5 },
+		]);
+		const shadow = {
+			type: 'select',
+			from: 'bids',
+			select: {
+				type: 'expressions',
+				columns: [{ kind: 'columnAlias', column: 'id', alias: 'department' }],
+			},
+			where: eq('active', true),
+		} as const;
+		const byAlias = adapter.compile(
+			plan(
+				{
+					...shadow,
+					distinctOn: ['department'],
+					orderBy: [{ field: 'department', direction: 'asc' }],
+				},
+				definition.model,
+			),
+			{ model: definition.model },
+		);
+		expect(await adapter.execute(byAlias)).toStrictEqual([
+			{ department: 1 },
+			{ department: 2 },
+			{ department: 3 },
+			{ department: 4 },
+			{ department: 5 },
+			{ department: 6 },
+		]);
+		const byColumn = adapter.compile(
+			plan(
+				{
+					...shadow,
+					distinctOn: ['bids.department'],
+					orderBy: [
+						{ field: 'bids.department', direction: 'asc' },
+						{ field: 'id', direction: 'desc' },
+					],
+				},
+				definition.model,
+			),
+			{ model: definition.model },
+		);
+		expect(await adapter.execute(byColumn)).toStrictEqual([
+			{ department: 2 },
+			{ department: 4 },
+			{ department: 6 },
+		]);
+		const prepare = vi.spyOn(database, 'prepare');
+		expect(() =>
+			read
+				.distinctOn('department', 'value')
+				.orderBy('department')
+				.orderBy('id')
+				.dump(),
+		).toThrow('Place the DISTINCT ON columns first in ORDER BY.');
+		expect(() =>
+			read.distinctOn('department').orderBy(literal(1)).dump(),
+		).toThrow('Expression ordering');
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('requires named DISTINCT ON outputs if a ranked view field loses its public name', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const score = vi.fn((id: unknown) => BigInt(Number(id)) + 3n);
+		database.function('score', score);
+		database.exec(`
+			CREATE TABLE bids (id INTEGER, project TEXT);
+			INSERT INTO bids VALUES (1, 'sun'), (2, 'sun');
+			CREATE VIEW totals AS SELECT id, project, score(id) AS "__dbsp_rank" FROM bids;
+			CREATE VIEW labeled AS SELECT id, project, score(id) AS "__dbsp_rank:1" FROM bids;
+			CREATE VIEW scored AS SELECT id, project, score(id) AS score FROM bids;
+			CREATE VIEW suffixed AS SELECT id, project, score(id) AS "score:1" FROM bids;
+		`);
+		const orm = createOrm({
+			schema: schema({
+				totals: { id: 'integer', project: 'text', __dbsp_rank: 'integer' },
+				labeled: { id: 'integer', project: 'text', '__dbsp_rank:1': 'integer' },
+				scored: { id: 'integer', project: 'text', score: 'integer' },
+				suffixed: { id: 'integer', project: 'text', 'score:1': 'integer' },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const totals = orm.select('totals');
+		expect(await totals.where(eq('id', 1)).all()).toStrictEqual([
+			{ id: 1, project: 'sun', __dbsp_rank: 4 },
+		]);
+		const ranked = totals
+			.distinctOn('project')
+			.orderBy('project')
+			.orderBy('id');
+		score.mockClear();
+		await expect(ranked.all()).rejects.toThrow(
+			'Select named columns with .columns(...)',
+		);
+		const labeled = orm
+			.select('labeled')
+			.distinctOn('project')
+			.orderBy('project')
+			.orderBy('id');
+		await expect(labeled.all()).rejects.toThrow(
+			'Select named columns with .columns(...)',
+		);
+		const mixed = orm
+			.select('suffixed')
+			.columns(['score:1', '*'])
+			.distinctOn('project')
+			.orderBy('project')
+			.orderBy('id');
+		await expect(mixed.all()).rejects.toThrow(
+			'Select named columns with .columns(...)',
+		);
+		expect(score).not.toHaveBeenCalled();
+		expect(await ranked.columns(['id', '__dbsp_rank']).all()).toStrictEqual([
+			{ id: 1, __dbsp_rank: 4 },
+		]);
+		expect(await labeled.columns(['id', '__dbsp_rank:1']).all()).toStrictEqual([
+			{ id: 1, '__dbsp_rank:1': 4 },
+		]);
+		expect(
+			await orm
+				.select('scored')
+				.distinctOn('project')
+				.orderBy('project')
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([{ id: 1, project: 'sun', score: 4 }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses DISTINCT ON keys whose stored SQLite values cannot group as declared', () => {
+	const database = openSqliteDatabase();
+	try {
+		const orm = createOrm({
+			schema: schema({
+				bids: {
+					id: 'integer',
+					pay: 'decimal',
+					fixed: { type: 'decimal', dbType: 'numeric(8,2)' },
+					document: 'json',
+					data: 'jsonb',
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		for (const field of ['pay', 'document', 'data', 'tags'] as const) {
+			expect(() =>
+				orm.select('bids').columns(['id']).distinctOn(field).dump(),
+			).toThrow(
+				`Use a scalar grouping column with a supported SQLite equality in place of "${field}".`,
+			);
+		}
+		const read = orm.select('bids').distinctOn('id');
+		expect(() => read.orderBy('id').orderBy('fixed').dump()).toThrow(
+			'ordering of decimal column "fixed"',
+		);
+		expect(() => read.forUpdate().dump()).toThrow(
+			'Use forUpdate() without DISTINCT or DISTINCT ON.',
+		);
+		expect(() =>
+			read
+				.columns([op('->>', exprRef('data'), literal('v')).as('value')])
+				.orderBy('id')
+				.orderBy('value')
+				.dump(),
+		).toThrow('Expression ordering');
+		expect(prepare).not.toHaveBeenCalled();
 	} finally {
 		database.close();
 	}
@@ -976,6 +1733,7 @@ test('keeps SQLite helpers distinct from declared names and other function signa
 			'dbsp_unicode_lower',
 			(left, right) => `${left}:${right}`,
 		);
+		database.function('dbsp_jsonb_text', (value) => String(value));
 		const orm = createOrm({
 			schema: schema({
 				json_each: { id: 'integer', name: 'text', false: 'integer' },
@@ -1003,7 +1761,63 @@ test('keeps SQLite helpers distinct from declared names and other function signa
 			database.prepare("SELECT dbsp_unicode_lower('A', 'B') AS value").get()
 				?.value,
 		).toBe('A:B');
+		expect(
+			database.prepare("SELECT dbsp_jsonb_text('arity one') AS value").get()
+				?.value,
+		).toBe('arity one');
+		const functions = database.prepare('PRAGMA function_list').all();
+		for (const name of [
+			'dbsp_jsonb_text',
+			'dbsp_jsonb_extract',
+			'dbsp_jsonb_contains',
+		]) {
+			const signature = functions.find(
+				(fn) => fn.name === name && fn.narg === 2,
+			);
+			expect(signature).toBeDefined();
+			const deterministic = 0x800;
+			expect((Number(signature?.flags) & deterministic) !== 0).toBe(true);
+			database.exec(
+				`CREATE VIEW result AS SELECT ${name}('{}', '{}') AS value`,
+			);
+			expect(() => database.prepare('SELECT value FROM result').get()).toThrow(
+				'unsafe use',
+			);
+			database.exec('DROP VIEW result');
+		}
 	} finally {
 		database.close();
 	}
 });
+
+test.each([false, true])(
+	'refuses a conflicting SQLite JSONB function with varargs = %s',
+	(varargs) => {
+		const database = openSqliteDatabase();
+		try {
+			database.function(
+				'dbsp_jsonb_contains',
+				{ varargs },
+				(source, operand) => `${source}:${operand}`,
+			);
+			expect(() => createSqliteAdapter(database)).toThrow(
+				'already defines dbsp_jsonb_contains()',
+			);
+			expect(
+				database
+					.prepare(
+						"SELECT dbsp_jsonb_contains('original', 'function') AS value",
+					)
+					.get()?.value,
+			).toBe('original:function');
+			expect(
+				database
+					.prepare('PRAGMA function_list')
+					.all()
+					.some(({ name }) => name === 'dbsp_jsonb_text'),
+			).toBe(false);
+		} finally {
+			database.close();
+		}
+	},
+);

@@ -6,6 +6,16 @@ type BindValue = (value: unknown) => Node;
 
 export interface CompilerDialect {
 	readonly render: (statement: Node) => string;
+	readonly compileJsonOperator?: (
+		operator: string,
+		left: Node,
+		right: Node,
+		parameters: unknown[],
+	) => Node | undefined;
+	readonly compileDistinctOnAlias?: (
+		column: string,
+		targets: readonly Node[],
+	) => Node | undefined;
 	readonly encodeComparison?: (column: ColumnIR, value: unknown) => unknown;
 	readonly compileLike?: (
 		left: Node,

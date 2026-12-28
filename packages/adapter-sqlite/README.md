@@ -283,6 +283,52 @@ with a zero-row write before the first locking read of a table on a connection.
 Use a writable connection and a table that accepts that check. A queue must
 change a selected job's eligibility before committing the claim.
 
+## JSONB filters and one row per group
+
+On a declared JSONB column, `->` extracts JSON and `->>` extracts text.
+A text selector addresses one key, and an integer literal selects an array
+element. Use `@>` with a bound JSONB value to test containment. Compare `->>`
+with a literal or bound text value. JSONB operators use SQLite's limit of
+1,000 nested containers. Store list elements in a related table to filter on
+them.
+
+`distinctOn()` keeps the first row in each group after filtering. Use supported
+root columns or their projected aliases for grouping and ordering. Start the
+order with the grouping columns, and add a tie breaker when the selected row
+must be predictable. Limit and offset apply to the selected rows. Grouping by
+decimals requires a declared scale, and external writes must use the adapter's
+canonical fixed-scale text. JSON, JSONB and lists cannot serve as group keys.
+For ordering, use a sortable scalar such as an integer or text column.
+Booleans, UUIDs, binary values, decimals, documents and lists cannot serve as
+sort keys.
+
+```js
+import { cast, createOrm, exprRef, literal, op, param, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE employees (id INTEGER PRIMARY KEY, department TEXT, points INTEGER, details jsonb_text);
+    INSERT INTO employees VALUES (1, 'sales', 9, '{"active":true,"label":"Ada"}'),
+      (2, 'sales', 5, '{"active":true,"label":"Bo"}');
+  `);
+  const definition = schema({ employees: {
+    id: 'integer', department: 'text', points: 'integer', details: 'jsonb',
+  } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.select('employees')
+    .columns(['id', op('->>', exprRef('details'), literal('label')).as('label')])
+    .where(op('@>', exprRef('details'), cast(param('{"active":true}'), 'jsonb')))
+    .distinctOn('department')
+    .orderBy('department').orderBy('points', 'desc').orderBy('id')
+    .all();
+  console.log(JSON.stringify(rows)); // [{"id":1,"label":"Ada"}]
+} finally {
+  database.close();
+}
+```
+
 ## Join related rows
 
 Use a declared relation to join its target and alias any related columns you

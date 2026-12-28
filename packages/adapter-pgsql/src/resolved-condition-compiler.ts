@@ -800,7 +800,10 @@ function comparison(
 		if (nullResult) return nullResult;
 	}
 	if (operator === 'like' || operator === 'ilike') {
-		if (ctx.compilerDialect?.compileLike && right.kind === 'parameter') {
+		if (
+			ctx.compilerDialect?.compileLike &&
+			(right.kind === 'parameter' || right.kind === 'literal')
+		) {
 			return ctx.compilerDialect.compileLike(
 				left,
 				right.value,
@@ -1103,6 +1106,16 @@ function compileResolvedExpressionUnchecked(
 					expr.syntax === 'unary' ? { allowWords: ['NOT'] } : undefined,
 				);
 			const nodes = expr.operands.map(compile);
+			const json =
+				nodes.length === 2
+					? ctx.compilerDialect?.compileJsonOperator?.(
+							expr.operator,
+							nodes[0]!,
+							nodes[1]!,
+							state.parameters,
+						)
+					: undefined;
+			if (json) return json;
 			const nativeType = commonKnownArrayType(
 				expr.operands.map((operand) =>
 					resolvedKnownArrayType(operand, ctx, state),
@@ -1245,6 +1258,40 @@ function compileResolvedConditionUnchecked(
 		(c: ResolvedLeftOperand, inList = false) =>
 		() =>
 			jsonOperand(c, ctx, state, inList);
+	const jsonDialect = ctx.compilerDialect?.compileJsonOperator;
+	const jsonOperator = (left: Node, right: Node, operator: string): Node => {
+		if (jsonDialect) {
+			const lowered = jsonDialect(operator, left, right, state.parameters);
+			if (lowered) return lowered;
+			assertDialectCapability(
+				ctx.dialectCapabilities,
+				'supportsJsonOperators',
+				'JSON operators are',
+			);
+		}
+		return compileJsonOperator(left, right, operator);
+	};
+	const jsonPath = (
+		root: Node,
+		path: readonly ResolvedParameter[],
+		text: boolean,
+	): Node => {
+		if (!jsonDialect)
+			assertDialectCapability(
+				ctx.dialectCapabilities,
+				'supportsJsonOperators',
+				'JSON operators are',
+			);
+		return path.reduce(
+			(node, key, index) =>
+				jsonOperator(
+					node,
+					parameter(key, ctx, state),
+					text && index === path.length - 1 ? '->>' : '->',
+				),
+			root,
+		);
+	};
 	/** A HAVING alias compiles as its aggregate call, its FILTER bound first. */
 	const left = (c: ResolvedLeftOperand): Node =>
 		c.kind !== 'aggregate'
@@ -1291,22 +1338,8 @@ function compileResolvedConditionUnchecked(
 		case 'comparison': {
 			assertComparisonOperator(tree.operator);
 			let leftNode = left(tree.left);
-			if (tree.jsonPath?.length) {
-				assertDialectCapability(
-					ctx.dialectCapabilities,
-					'supportsJsonOperators',
-					'JSON operators are',
-				);
-				tree.jsonPath.forEach((p, i) => {
-					leftNode = compileJsonOperator(
-						leftNode,
-						parameter(p, ctx, state),
-						i === tree.jsonPath!.length - 1 && tree.jsonMode !== 'json'
-							? '->>'
-							: '->',
-					);
-				});
-			}
+			if (tree.jsonPath?.length)
+				leftNode = jsonPath(leftNode, tree.jsonPath, tree.jsonMode !== 'json');
 			return comparison(
 				tree.operator,
 				leftNode,
@@ -1325,20 +1358,7 @@ function compileResolvedConditionUnchecked(
 		}
 		case 'like': {
 			let left = col(tree.left);
-			if (tree.jsonPath?.length) {
-				assertDialectCapability(
-					ctx.dialectCapabilities,
-					'supportsJsonOperators',
-					'JSON operators are',
-				);
-				tree.jsonPath.forEach((p, i) => {
-					left = compileJsonOperator(
-						left,
-						parameter(p, ctx, state),
-						i === tree.jsonPath!.length - 1 ? '->>' : '->',
-					);
-				});
-			}
+			if (tree.jsonPath?.length) left = jsonPath(left, tree.jsonPath, true);
 			if (!tree.pattern.bound) {
 				const n = compileLiteralNullComparison(
 					tree.caseInsensitive ? 'ilike' : 'like',
@@ -1531,13 +1551,16 @@ function compileResolvedConditionUnchecked(
 			);
 		}
 		case 'jsonContains':
-		case 'jsonExists':
-			assertDialectCapability(
-				ctx.dialectCapabilities,
-				'supportsJsonOperators',
-				'JSON operators are',
-			);
-			return compileJsonOperator(
+		case 'jsonExists': {
+			const operator =
+				tree.kind === 'jsonExists' ? '?' : tree.reversed ? '<@' : '@>';
+			if (!jsonDialect || operator !== '@>')
+				assertDialectCapability(
+					ctx.dialectCapabilities,
+					'supportsJsonOperators',
+					'JSON operators are',
+				);
+			return jsonOperator(
 				col(tree.left),
 				parameter(
 					tree.kind === 'jsonContains'
@@ -1549,8 +1572,9 @@ function compileResolvedConditionUnchecked(
 					ctx,
 					state,
 				),
-				tree.kind === 'jsonExists' ? '?' : tree.reversed ? '<@' : '@>',
+				operator,
 			);
+		}
 		case 'expression': {
 			if (tree.comparison) assertComparisonOperator(tree.comparison.operator);
 			const reference =

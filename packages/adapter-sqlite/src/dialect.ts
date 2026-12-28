@@ -12,36 +12,83 @@ import {
 } from '@dbsp/adapter-pgsql/internal';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeSqliteOperand } from './values/encode.js';
-import { isWellFormedText } from './values/json.js';
+import { encodeJson, isWellFormedText } from './values/json.js';
+import {
+	containsSqliteJsonb,
+	extractSqliteJsonb,
+} from './values/jsonb-read.js';
 
 const unicodeLowerName = 'dbsp_unicode_lower';
+export const sqliteJsonbFunctions = {
+	extract: 'dbsp_jsonb_extract',
+	text: 'dbsp_jsonb_text',
+	contains: 'dbsp_jsonb_contains',
+} as const;
 
 export function registerSqliteReadFunctions(database: DatabaseSync): void {
-	if (
-		database
-			.prepare('PRAGMA function_list')
-			.all()
-			.some(
-				({ name, narg }) =>
-					typeof name === 'string' &&
-					name.toLowerCase() === unicodeLowerName &&
-					(narg === 1 || narg === -1),
-			)
-	) {
-		throw new Error(
-			`The borrowed database already defines ${unicodeLowerName}().`,
-		);
-	}
-	database.function(
-		unicodeLowerName,
-		{ deterministic: true, directOnly: true },
-		(value) => {
+	const functions = {
+		[unicodeLowerName]: (value: unknown) => {
 			if (value === null) return null;
 			if (typeof value !== 'string')
 				throw new TypeError('SQLite case-insensitive LIKE requires text.');
 			return value.toLowerCase();
 		},
-	);
+		[sqliteJsonbFunctions.extract]: (value: unknown, key: unknown) =>
+			extractSqliteJsonb(value, key, false),
+		[sqliteJsonbFunctions.text]: (value: unknown, key: unknown) =>
+			extractSqliteJsonb(value, key, true),
+		[sqliteJsonbFunctions.contains]: containsSqliteJsonb,
+	};
+	const registered = database.prepare('PRAGMA function_list').all();
+	for (const [functionName, callback] of Object.entries(functions)) {
+		if (
+			registered.some(
+				({ name, narg }) =>
+					typeof name === 'string' &&
+					name.toLowerCase() === functionName &&
+					(narg === callback.length || narg === -1),
+			)
+		) {
+			throw new Error(
+				`The borrowed database already defines ${functionName}().`,
+			);
+		}
+	}
+	for (const [functionName, callback] of Object.entries(functions)) {
+		database.function(
+			functionName,
+			{ deterministic: true, directOnly: true },
+			callback,
+		);
+	}
+}
+
+export function sqliteJsonbKey(value: unknown): string | null {
+	if (value === null || value === undefined) return null;
+	if (
+		typeof value !== 'string' &&
+		typeof value !== 'number' &&
+		typeof value !== 'bigint' &&
+		typeof value !== 'boolean'
+	) {
+		throw new TypeError(
+			'Use a text key or a literal integer to read a SQLite JSONB field.',
+		);
+	}
+	const key = String(value);
+	if (!isWellFormedText(key))
+		throw new TypeError('Use a well-formed SQLite JSONB key without NUL.');
+	return key;
+}
+
+export function sqliteJsonbOperand(value: unknown): string | null {
+	if (value === null || value === undefined) return null;
+	const document = encodeJson(value, true);
+	if (document === undefined)
+		throw new TypeError(
+			'Use valid JSONB data or JSON document text for SQLite containment.',
+		);
+	return document;
 }
 
 function globLiteral(character: string): string {
@@ -98,6 +145,41 @@ export const sqliteCompilerDialect: CompilerDialect = {
 	render: deparseSqlite,
 	encodeComparison: encodeSqliteOperand,
 	emitRowLocks: false,
+	compileDistinctOnAlias(column, targets) {
+		if (
+			!column.includes('.') &&
+			targets.some(
+				(target) => 'ResTarget' in target && target.ResTarget.name === column,
+			)
+		) {
+			return sqlColumnRef(queryLocal(column));
+		}
+	},
+	compileJsonOperator(operator, left, right, parameters) {
+		if (operator === '->' || operator === '->>') {
+			const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
+			if (bound !== undefined) {
+				const index = bound - 1;
+				parameters[index] = sqliteJsonbKey(parameters[index]);
+			}
+			return funcCall(
+				operator === '->'
+					? sqliteJsonbFunctions.extract
+					: sqliteJsonbFunctions.text,
+				[left, right],
+			);
+		}
+		if (operator !== '@>') return;
+		const operand = 'TypeCast' in right ? right.TypeCast.arg : right;
+		if (!operand)
+			throw new Error('SQLite JSONB containment requires a document.');
+		const bound = 'ParamRef' in operand ? operand.ParamRef.number : undefined;
+		if (bound !== undefined) {
+			const index = bound - 1;
+			parameters[index] = sqliteJsonbOperand(parameters[index]);
+		}
+		return funcCall(sqliteJsonbFunctions.contains, [left, operand]);
+	},
 	compileLike(
 		left,
 		pattern,

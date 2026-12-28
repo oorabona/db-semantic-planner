@@ -3376,7 +3376,15 @@ export class PlanCompiler {
 	 * Mirrors GROUP BY relation-alias resolution while preserving unqualified
 	 * DISTINCT ON columns as unqualified references.
 	 */
-	private compileDistinctOnColumn(column: string): Node {
+	private compileDistinctOnColumn(
+		column: string,
+		targets: readonly Node[],
+	): Node {
+		const alias = this.compilerDialect.compileDistinctOnAlias?.(
+			column,
+			targets,
+		);
+		if (alias) return alias;
 		return column.includes('.')
 			? this.compileFieldRef(column, undefined)
 			: expressionUnqualifiedColumnRef(column, this.handlerCtx());
@@ -4006,7 +4014,7 @@ export class PlanCompiler {
 				case 'distinctOn':
 					if (decision.columns && decision.columns.length > 0) {
 						distinct = decision.columns.map((col) =>
-							this.compileDistinctOnColumn(col as string),
+							this.compileDistinctOnColumn(col as string, targetList),
 						);
 					}
 					break;
