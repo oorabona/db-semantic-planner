@@ -223,6 +223,18 @@ describe('SQLite migration', () => {
 				),
 			);
 		}
+		const priority = authored({ ...catalog[0], ...partition[0] });
+		const [, field, guidance] = partition;
+		for (const mode of ['check', 'apply'] as const) {
+			await expect(
+				migrateSqlite(database, { schema: priority }, { mode }),
+			).rejects.toMatchObject({
+				code: 'unsupported-change',
+				message: `SQLite table "employees": unsupported "${field}" field. ${guidance}`,
+			});
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		}
 		const admitted = authored({ rlsEnabled: false, policies: [] });
 		expect(generateDDL(admitted.model)).toStrictEqual([
 			`CREATE TABLE "main"."employees" (

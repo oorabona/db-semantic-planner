@@ -701,8 +701,10 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Relations `exists`, `some`, `none`, `every` | Correlated `EXISTS` / `NOT EXISTS` | Same witness and SQL NULL rules for the admitted direct relations | Direct forms available |
 | `existsSubquery`, `inSubquery`, `outerRef` | `EXISTS (SELECT …)` / `IN (SELECT …)` | Same forms over declared ranges with scope and typed parameter checks | Available by body |
 | Computed filters inside membership/presence queries | Computed predicates in correlated or detached subqueries | Typed scalar predicates on the body's own declared table, with ordinary column correlations | Available by body |
+| Computed membership/presence filters in writes | Computed predicates in mutation subqueries | Use a declared-column predicate in the write's subquery body | Refused |
 | Scalar subqueries | Scalar aggregate or named `SELECT`. Multi-row scalar input can raise | Scoped aggregate reads. SQLite takes the first row of a general scalar query, so admitting one requires a cardinality proof or explicit enforcement | Aggregate scalar subset available |
 | `withCte()` and derived joins | `WITH name AS (SELECT …)` with CTE output names | One ordinary named SELECT and a receiver with named outputs. Joins may read named outputs in admitted positions | Single binding available |
+| JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite supports hints, whose forcing/evaluation semantics require a separate check | Refused |
 | Recursive queries, paths, cycles, depth | `WITH RECURSIVE`, `CYCLE`, path tracking | Recursive CTE with a represented visited path and proven NULL/cycle behavior | Refused |
 | `.include()` to-one | Join plus negotiated typed hydration | Reuse declared joins and positional result shape for hydration | Refused |

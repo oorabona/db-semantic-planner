@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import {
+	aggOrderBy,
 	array,
 	avg,
 	batchValues,
@@ -119,6 +120,10 @@ test('checks UNION ALL arm shape, issued scope and positional decoding before pr
 			],
 			[
 				ids.unionAll(read.columns([op('+', exprRef('id'), 1)])),
+				'Select named columns and give expressions an alias',
+			],
+			[
+				ids.unionAll(read.columns([fn('coalesce', exprRef('id'))])),
 				'Select named columns and give expressions an alias',
 			],
 			[
@@ -434,6 +439,20 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Comparison or ordering of decimal column "pay"',
 			],
 			[
+				read.columns([fn('upper', invalidLabel).as('value')]),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(eq('team', fn('upper', invalidLabel))),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.columns([
+					caseWhen(eq('id', 0), literal(false)).else(literal(1)).as('value'),
+				]),
+				'Use one result type',
+			],
+			[
 				read.columns([
 					caseWhen(existsSubquery(subquery('departments')), 1).as('value'),
 				]),
@@ -603,6 +622,10 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
 			],
 			[
+				read.columns([op('*', exprRef('wide'), literal(2)).as('value')]),
+				'Use a declared int32, text or Boolean column in this expression.',
+			],
+			[
 				read.columns([fn('nullif', param(true), param(false)).as('value')]),
 				'to type its Boolean arguments.',
 			],
@@ -622,6 +645,18 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([fn('lower', distinct('team')).as('value')]),
+				'Use lower() without aggregate or window modifiers.',
+			],
+			[
+				read.columns([
+					fn('lower', exprRef('team')).filter(gt('units', 0)).as('value'),
+				]),
+				'Use lower() without aggregate or window modifiers.',
+			],
+			[
+				read.columns([
+					fn('lower', exprRef('team'), aggOrderBy('id')).as('value'),
+				]),
 				'Use lower() without aggregate or window modifiers.',
 			],
 			[
@@ -673,6 +708,55 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 		database.close();
 	}
 });
+
+test.each(['bound Boolean key', 'CTE document'] as const)(
+	'refuses a scalar JSONB extraction from a %s before preparing SQL',
+	async (input) => {
+		const database = openSqliteDatabase();
+		try {
+			database.exec(`
+				CREATE TABLE employees (detail jsonb_text);
+				INSERT INTO employees VALUES ('{"true":"Bound","nested":{"name":"Local"}}');
+			`);
+			const orm = createOrm({
+				schema: schema({ employees: { detail: 'jsonb' } }),
+				adapter: createSqliteAdapter(database),
+			});
+			const read = orm.select('employees');
+			const bound = op('->>', exprRef('detail'), param(true));
+			const named = orm
+				.withCte('picked')
+				.as(
+					read.columns([
+						op('->', exprRef('detail'), literal('nested')).as('item'),
+					]),
+				);
+			const local = op('->>', exprRef('item'), literal('name'));
+			const query =
+				input === 'bound Boolean key'
+					? read.columns([fn('lower', bound).as('name')])
+					: named.query((from) =>
+							from.select('picked').columns([fn('lower', local).as('name')]),
+						);
+			const prepare = vi.spyOn(database, 'prepare');
+			const refusal =
+				'Apply any resulting filters or sorting before pagination.';
+			expect(() => query.dump()).toThrow(refusal);
+			await expect(query.all()).rejects.toThrow(refusal);
+			expect(prepare).not.toHaveBeenCalled();
+			expect(await read.columns([bound.as('name')]).all()).toStrictEqual([
+				{ name: 'Bound' },
+			]);
+			expect(
+				await named
+					.query((from) => from.select('picked').columns([local.as('name')]))
+					.all(),
+			).toStrictEqual([{ name: 'Local' }]);
+		} finally {
+			database.close();
+		}
+	},
+);
 
 test('refuses ambiguous aggregate scalars and named reads before preparing SQL', async () => {
 	const database = openSqliteDatabase();
@@ -1760,10 +1844,12 @@ test('validates the predicates of mutations and conflict actions before preparin
 				amount: { type: 'decimal', dbType: 'numeric(4,2)' },
 				label: 'text',
 			},
+			approvals: { label: 'text' },
 		});
 		for (const statement of generateDDL(definition.model))
 			database.exec(statement);
 		database.exec("INSERT INTO invoices VALUES (1, '10.00', 'Original')");
+		database.exec("INSERT INTO approvals VALUES ('Open')");
 		const orm = createOrm({
 			schema: definition,
 			adapter: createSqliteAdapter(database),
@@ -1788,6 +1874,19 @@ test('validates the predicates of mutations and conflict actions before preparin
 				.doUpdate({ label: 'Changed' }, orderedDecimal)
 				.execute(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+		const computed = existsSubquery(
+			subquery('approvals').where(
+				fn('coalesce', exprRef('label'), 55).eq('Open'),
+			),
+		);
+		const update = orm
+			.update('invoices')
+			.set({ label: 'Changed' })
+			.where(computed);
+		expect(() => update.dump()).toThrow('Use a declared-column predicate here');
+		await expect(update.execute()).rejects.toThrow(
+			'Use a declared-column predicate here',
+		);
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await orm.select('invoices').all()).toStrictEqual([
 			{ id: 1, amount: '10.00', label: 'Original' },
@@ -1850,6 +1949,18 @@ test('refuses target reads in multi-row conflict predicates before preparing SQL
 					.execute(),
 			).rejects.toThrow(refusal);
 		}
+		const computed = writes.doUpdate(
+			{ label: 'Changed' },
+			existsSubquery(
+				subquery('assignments').where(fn('coalesce', exprRef('id'), 0).gt(0)),
+			),
+		);
+		expect(() => computed.dump()).toThrow(
+			'Use a declared-column predicate here',
+		);
+		await expect(computed.execute()).rejects.toThrow(
+			'Use a declared-column predicate here',
+		);
 		await expect(
 			orm
 				.upsert('excluded')

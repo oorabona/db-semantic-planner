@@ -238,7 +238,7 @@ function admitComputedFilter(
 	allowComputed: boolean,
 	scope?: SubqueryScope,
 ): void {
-	if (!allowComputed)
+	if (!allowComputed || (scope?.computedRange && !scope.recordComputedRange))
 		deferredRead(
 			'Computed predicate in this filter',
 			'Use a declared-column predicate here, or compute the predicate in a separate read.',
@@ -1547,21 +1547,25 @@ function prepareSqliteRead(
 						name === undefined ? undefined : columnFromTable(name, table),
 					);
 				}
+				// The native operator normalizes bound keys before returning its node.
+				const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
+				const key = bound === undefined ? undefined : parameters[bound - 1];
+				const scalarText =
+					!local &&
+					operator === '->>' &&
+					(fields?.length === 1 ||
+						(fields?.length === 2 &&
+							outputName(fields[0]) === rootQualifier)) &&
+					(bound !== undefined
+						? key === null || typeof key === 'string'
+						: admitJsonbLiteralKey(literalValue(right)));
 				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
 					operator,
 					left,
 					right,
 					parameters,
 				);
-				if (
-					compiled &&
-					operator === '->>' &&
-					(fields?.length === 1 ||
-						(fields?.length === 2 &&
-							outputName(fields[0]) === rootQualifier)) &&
-					('ParamRef' in right || admitJsonbLiteralKey(literalValue(right)))
-				)
-					jsonText.add(compiled);
+				if (compiled && scalarText) jsonText.add(compiled);
 				return compiled;
 			},
 			render(node, parameters = []) {

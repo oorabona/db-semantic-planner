@@ -148,7 +148,7 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 					fn('upper', exprRef('title')).as('raised'),
 					fn(
 						'nullif',
-						op('->>', exprRef('detail'), literal('short')),
+						op('->>', exprRef('detail'), param('short')),
 						literal(''),
 					).as('detailText'),
 					caseWhen(eq('id', 2), param(true))
@@ -158,12 +158,12 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 				])
 				.orderBy('id'),
 		[
-			`SELECT employees.id, COALESCE(employees.title) AS one, COALESCE(lower(title), NULL, 'fallback') AS label, upper(title) AS raised, nullif(detail ->> 'short', '') AS "detailText", CASE WHEN employees.id = $1 THEN $2 ELSE enabled END AS visible, (units + $3) * -2 AS product FROM pg_temp.employees ORDER BY employees.id ASC`,
-			[2, true, 1],
+			`SELECT employees.id, COALESCE(employees.title) AS one, COALESCE(lower(title), NULL, 'fallback') AS label, upper(title) AS raised, nullif(detail ->> $1, '') AS "detailText", CASE WHEN employees.id = $2 THEN $3 ELSE enabled END AS visible, (units + $4) * -2 AS product FROM pg_temp.employees ORDER BY employees.id ASC`,
+			['short', 2, true, 1],
 		],
 		[
-			`SELECT "employees"."id", "employees"."title" AS "one", COALESCE("lower"("employees"."title"), NULL, 'fallback') AS "label", "upper"("employees"."title") AS "raised", "nullif"("dbsp_jsonb_text"("detail", 'short'), '') AS "detailText", CASE WHEN "employees"."id" = $1 THEN $2 ELSE "employees"."enabled" END AS "visible", ("employees"."units" + $3) * -2 AS "product" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`,
-			[2n, 1n, 1n],
+			`SELECT "employees"."id", "employees"."title" AS "one", COALESCE("lower"("employees"."title"), NULL, 'fallback') AS "label", "upper"("employees"."title") AS "raised", "nullif"("dbsp_jsonb_text"("detail", $1), '') AS "detailText", CASE WHEN "employees"."id" = $2 THEN $3 ELSE "employees"."enabled" END AS "visible", ("employees"."units" + $4) * -2 AS "product" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`,
+			['short', 2n, 1n, 1n],
 		],
 		[
 			{
@@ -239,19 +239,27 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 				.columns([
 					'id',
 					fn('coalesce', exprRef('enabled'), param(true)).as('enabled'),
-					fn('coalesce', exprRef('units'), param(3)).as('effective'),
+					fn(
+						'coalesce',
+						caseWhen(eq('id', 4), literal(null)).else(exprRef('units')),
+						param(3),
+					).as('effective'),
 					fn('nullif', exprRef('enabled'), param(true)).as('exceptTrue'),
 					fn('nullif', param(2), exprRef('units')).as('exceptTwo'),
-					caseWhen(eq('id', 2), param(true)).else(literal(false)).as('visible'),
+					fn('nullif', exprRef('units'), literal(null)).as('present'),
+					caseWhen(eq('id', 2), param(false))
+						.when(eq('id', 3), literal(null))
+						.else(literal(true))
+						.as('visible'),
 				])
 				.orderBy('id'),
 		[
-			'SELECT employees.id, COALESCE(enabled, $1) AS enabled, COALESCE(units, $2) AS effective, nullif(enabled, $3) AS "exceptTrue", nullif($4, units) AS "exceptTwo", CASE WHEN employees.id = $5 THEN $6 ELSE false END AS visible FROM pg_temp.employees ORDER BY employees.id ASC',
-			[true, 3, true, 2, 2, true],
+			'SELECT employees.id, COALESCE(enabled, $1) AS enabled, COALESCE(CASE WHEN employees.id = $2 THEN NULL ELSE units END, $3) AS effective, nullif(enabled, $4) AS "exceptTrue", nullif($5, units) AS "exceptTwo", nullif(units, NULL) AS present, CASE WHEN employees.id = $6 THEN $7 WHEN employees.id = $8 THEN NULL ELSE true END AS visible FROM pg_temp.employees ORDER BY employees.id ASC',
+			[true, 4, 3, true, 2, 2, false, 3],
 		],
 		[
-			'SELECT "employees"."id", COALESCE("employees"."enabled", $1) AS "enabled", COALESCE("employees"."units", $2) AS "effective", "nullif"("employees"."enabled", $3) AS "exceptTrue", "nullif"($4, "employees"."units") AS "exceptTwo", CASE WHEN "employees"."id" = $5 THEN $6 ELSE 0 END AS "visible" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
-			[1n, 3n, 1n, 2n, 2n, 1n],
+			'SELECT "employees"."id", COALESCE("employees"."enabled", $1) AS "enabled", COALESCE(CASE WHEN "employees"."id" = $2 THEN NULL ELSE "employees"."units" END, $3) AS "effective", "nullif"("employees"."enabled", $4) AS "exceptTrue", "nullif"($5, "employees"."units") AS "exceptTwo", "nullif"("employees"."units", NULL) AS "present", CASE WHEN "employees"."id" = $6 THEN $7 WHEN "employees"."id" = $8 THEN NULL ELSE 1 END AS "visible" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+			[1n, 4n, 3n, 1n, 2n, 2n, 0n, 3n],
 		],
 		[
 			{
@@ -260,7 +268,8 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 				effective: 1,
 				exceptTrue: null,
 				exceptTwo: 2,
-				visible: false,
+				present: 1,
+				visible: true,
 			},
 			{
 				id: 2,
@@ -268,7 +277,8 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 				effective: 3,
 				exceptTrue: false,
 				exceptTwo: 2,
-				visible: true,
+				present: 3,
+				visible: false,
 			},
 			{
 				id: 3,
@@ -276,15 +286,17 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 				effective: 2,
 				exceptTrue: null,
 				exceptTwo: null,
-				visible: false,
+				present: 2,
+				visible: null,
 			},
 			{
 				id: 4,
 				enabled: true,
-				effective: -3,
+				effective: 3,
 				exceptTrue: null,
 				exceptTwo: 2,
-				visible: false,
+				present: -3,
+				visible: true,
 			},
 		],
 	);
@@ -433,22 +445,54 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 		(orm) =>
 			employees(orm)
 				.columns([
-					'departmentId',
-					min('hired').filter(gt('id', 1)).as('earliest'),
+					'units',
+					min('hired').filter(lt('id', 3)).as('earliest'),
 					max('hired').as('latest'),
 				])
-				.groupBy(['departmentId'])
+				.groupBy(['units'])
 				.having(gt('earliest', threshold))
 				.orderBy('latest', 'desc'),
 		[
-			'SELECT employees."departmentId", min(employees.hired) FILTER (WHERE employees.id > $1) AS earliest, max(employees.hired) AS latest FROM pg_temp.employees GROUP BY employees."departmentId" HAVING min(employees.hired) FILTER (WHERE employees.id > $2) > $3 ORDER BY latest DESC',
-			[1, 1, threshold],
+			'SELECT employees.units, min(employees.hired) FILTER (WHERE employees.id < $1) AS earliest, max(employees.hired) AS latest FROM pg_temp.employees GROUP BY employees.units HAVING min(employees.hired) FILTER (WHERE employees.id < $2) > $3 ORDER BY latest DESC',
+			[3, 3, threshold],
 		],
 		[
-			'SELECT "employees"."departmentId", "min"("employees"."hired") FILTER (WHERE "employees"."id" > $1) AS "earliest", "max"("employees"."hired") AS "latest" FROM "main"."employees" GROUP BY "employees"."departmentId" HAVING "min"("employees"."hired") FILTER (WHERE "employees"."id" > $2) > $3 ORDER BY "max"("employees"."hired") DESC NULLS FIRST',
-			[1n, 1n, '1950-01-01'],
+			'SELECT "employees"."units", "min"("employees"."hired") FILTER (WHERE "employees"."id" < $1) AS "earliest", "max"("employees"."hired") AS "latest" FROM "main"."employees" GROUP BY "employees"."units" HAVING "min"("employees"."hired") FILTER (WHERE "employees"."id" < $2) > $3 ORDER BY "max"("employees"."hired") DESC NULLS FIRST',
+			[3n, 3n, '1950-01-01'],
 		],
-		[{ departmentId: 1, earliest: lastHire, latest: lastHire }],
+		[
+			{ units: 3, earliest: lastHire, latest: lastHire },
+			{ units: 1, earliest: firstHire, latest: firstHire },
+		],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.withCte('dates')
+				.as(
+					employees(orm)
+						.columns(['units', max('hired').as('latest')])
+						.groupBy(['units'])
+						.having(gt('latest', threshold)),
+				)
+				.query((from) =>
+					from
+						.select('dates')
+						.columns(['units', 'latest'])
+						.orderBy('latest', 'desc'),
+				),
+		[
+			'WITH dates AS (SELECT employees.units, max(employees.hired) AS latest FROM pg_temp.employees GROUP BY employees.units HAVING max(employees.hired) > $1) SELECT dates.units, dates.latest FROM dates ORDER BY dates.latest DESC',
+			[threshold],
+		],
+		[
+			'WITH "dates" AS (SELECT "employees"."units", "max"("employees"."hired") AS "latest" FROM "main"."employees" GROUP BY "employees"."units" HAVING "max"("employees"."hired") > $1) SELECT "dates"."units", "dates"."latest" FROM "dates" ORDER BY "dates"."latest" DESC NULLS FIRST',
+			['1950-01-01'],
+		],
+		[
+			{ units: 3, latest: lastHire },
+			{ units: 1, latest: firstHire },
+		],
 	);
 	await compare(
 		(orm) =>
@@ -501,26 +545,27 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 		(orm) =>
 			employees(orm)
 				.columns(['id'])
-				.where(gt('id', 1))
+				.where(gt('id', 0))
 				.where(
 					existsSubquery(
-						subquery('employees')
+						orm
+							.select('employees')
 							.where(eq('departmentId', outerRef('departmentId')))
-							.where(greaterThan(8, 8).eq(true)),
+							.where(lt('units', fn('coalesce', literal(2)))),
 					),
 				)
 				.orderBy('id'),
 		[
-			'SELECT employees.id FROM pg_temp.employees WHERE employees.id > $1 AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = employees."departmentId" AND ((COALESCE(employees_sq.units) + $2) > 8) = $3) ORDER BY employees.id ASC',
-			[1, 8, true],
+			'SELECT employees.id FROM pg_temp.employees WHERE employees.id > $1 AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE employees_sq."departmentId" = employees."departmentId" AND employees_sq.units < COALESCE(2) AND ((COALESCE(employees_sq.units) + $2) > 4) = $3) ORDER BY employees.id ASC',
+			[0, 4, true],
 		],
 		[
-			'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "employees"."departmentId" AND (("employees_sq"."units" + $2) > 8) = $3) ORDER BY "employees"."id" ASC NULLS LAST',
-			[1n, 8n, 1n],
+			'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE "employees_sq"."departmentId" = "employees"."departmentId" AND "employees_sq"."units" < 2 AND (("employees_sq"."units" + $2) > 4) = $3) ORDER BY "employees"."id" ASC NULLS LAST',
+			[0n, 4n, 1n],
 		],
-		[{ id: 2 }, { id: 3 }],
+		[{ id: 1 }, { id: 2 }],
 	);
-	const body = greaterThan(8, 0);
+	const body = op('<', op('+', fn('coalesce', exprRef('units')), param(8)), 10);
 	const departments = (orm: typeof sqlite) =>
 		orm.select('departments').columns(['id']).where(gt('id', 0));
 	await compare(
@@ -534,14 +579,14 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 				)
 				.orderBy('id'),
 		[
-			'SELECT departments.id FROM pg_temp.departments WHERE departments.id > $1 AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_exists_0 WHERE departments.id = employees_exists_0."departmentId" AND ((COALESCE(employees_exists_0.units) + $4) > 4) = $5 AND ((COALESCE(employees_exists_0.units) + $2) > 0) = $3) ORDER BY departments.id ASC',
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id > $1 AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_exists_0 WHERE departments.id = employees_exists_0."departmentId" AND ((COALESCE(employees_exists_0.units) + $4) > 4) = $5 AND ((COALESCE(employees_exists_0.units) + $2) < 10) = $3) ORDER BY departments.id ASC',
 			[0, 8, true, 4, true],
 		],
 		[
-			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_exists_0" WHERE "departments"."id" = "employees_exists_0"."departmentId" AND (("employees_exists_0"."units" + $4) > 4) = $5 AND (("employees_exists_0"."units" + $2) > 0) = $3) ORDER BY "departments"."id" ASC NULLS LAST',
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_exists_0" WHERE "departments"."id" = "employees_exists_0"."departmentId" AND (("employees_exists_0"."units" + $4) > 4) = $5 AND (("employees_exists_0"."units" + $2) < 10) = $3) ORDER BY "departments"."id" ASC NULLS LAST',
 			[0n, 8n, 1n, 4n, 1n],
 		],
-		[{ id: 1 }, { id: 2 }],
+		[{ id: 1 }],
 	);
 	await compare(
 		(orm) =>
@@ -554,14 +599,38 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 				)
 				.orderBy('id'),
 		[
-			'SELECT departments.id FROM pg_temp.departments WHERE departments.id > $1 AND departments.id = ANY (SELECT employees_subq_0."departmentId" FROM pg_temp.employees AS employees_subq_0 WHERE (COALESCE(employees_subq_0.units) + $2) > 0 AND ((COALESCE(employees_subq_0.units) + $3) > 4) = $4) ORDER BY departments.id ASC',
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id > $1 AND departments.id = ANY (SELECT employees_subq_0."departmentId" FROM pg_temp.employees AS employees_subq_0 WHERE (COALESCE(employees_subq_0.units) + $2) < 10 AND ((COALESCE(employees_subq_0.units) + $3) > 4) = $4) ORDER BY departments.id ASC',
 			[0, 8, 4, true],
 		],
 		[
-			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND "departments"."id" IN (SELECT "employees_subq_0"."departmentId" FROM "main"."employees" AS "employees_subq_0" WHERE ("employees_subq_0"."units" + $2) > 0 AND (("employees_subq_0"."units" + $3) > 4) = $4) ORDER BY "departments"."id" ASC NULLS LAST',
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" > $1 AND "departments"."id" IN (SELECT "employees_subq_0"."departmentId" FROM "main"."employees" AS "employees_subq_0" WHERE ("employees_subq_0"."units" + $2) < 10 AND (("employees_subq_0"."units" + $3) > 4) = $4) ORDER BY "departments"."id" ASC NULLS LAST',
 			[0n, 8n, 4n, 1n],
 		],
-		[{ id: 1 }, { id: 2 }],
+		[{ id: 1 }],
+	);
+	const innermost = existsSubquery(
+		subquery('employees').where(
+			gt('units', fn('coalesce', literal(2), param(9))),
+		),
+	);
+	const nested = existsSubquery(subquery('employees').where(innermost));
+	await compare(
+		(orm) =>
+			orm
+				.withoutDefaultFilters()
+				.select('departments')
+				.columns(['id'])
+				.where(eq('id', 1))
+				.where(existsSubquery(subquery('employees').where(nested))),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE departments.id = $1 AND EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq_1 WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq_2 WHERE employees_sq_2.units > COALESCE(2, $2))))',
+			[1, 9],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" = $1 AND EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq_1" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq_2" WHERE "employees_sq_2"."units" > COALESCE(2, $2))))',
+			[1n, 9n],
+		],
+		[{ id: 1 }],
 	);
 	for (const [kind, pgSql, liteSql] of [
 		[
