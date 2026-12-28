@@ -13,6 +13,7 @@ import {
 	referenceFields,
 	sqliteAggregate,
 } from './aggregate-read.js';
+import { sqliteInt32Result } from './dialect.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeInteger } from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
@@ -25,6 +26,7 @@ type Scalar = {
 	readonly type: ScalarFamily | 'null';
 	/** Integer width established in SQL, independent of bound values. */
 	readonly integerBits?: IntegerBits;
+	readonly columnName?: string | undefined;
 };
 
 const comparisons = new Set(['=', '<>', '!=', '<', '>', '<=', '>=']);
@@ -336,7 +338,12 @@ export function sqliteComputedRead(
 				queryLocal(qualifier ?? rootQualifier),
 			);
 			if (type.kind === 'integer' && (comparison || type.bits === 32))
-				return { node: reference, type: 'integer', integerBits: type.bits };
+				return {
+					node: reference,
+					type: 'integer',
+					integerBits: type.bits,
+					columnName: declaration.name,
+				};
 			if (type.kind === 'text' || type.kind === 'boolean')
 				return { node: reference, type: type.kind };
 			return refuse(
@@ -455,6 +462,7 @@ export function sqliteComputedRead(
 				node: binaryExpr('%', argument.node, divisor),
 				type: 'integer',
 				integerBits: 32,
+				columnName: argument.columnName,
 			};
 		}
 		const name = 'CoalesceExpr' in node ? 'coalesce' : callName(node);
@@ -518,6 +526,7 @@ export function sqliteComputedRead(
 							),
 				type,
 				...(type === 'integer' && { integerBits: 32 }),
+				columnName: first?.columnName,
 			};
 		}
 		if (options.allowAggregateOperands) {
@@ -561,10 +570,17 @@ export function sqliteComputedRead(
 					return refuse(
 						'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
 					);
+				const columnName = left.columnName ?? right.columnName;
 				return {
-					node: binaryExpr(name, left.node, right.node),
+					node: funcCall(sqliteInt32Result, [
+						binaryExpr(name, left.node, right.node),
+						columnName === undefined
+							? { A_Const: { isnull: true } }
+							: { A_Const: { sval: { sval: columnName } } },
+					]),
 					type: 'integer',
 					integerBits: 32,
+					columnName,
 				};
 			}
 			if (

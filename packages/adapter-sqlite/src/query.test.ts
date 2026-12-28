@@ -3332,9 +3332,9 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 			.update('invoices')
 			.set({ label: 'Changed' })
 			.where(computed);
-		expect(() => update.dump()).toThrow('Use a declared-column predicate here');
+		expect(() => update.dump()).toThrow('Use one type, int32, text or Boolean');
 		await expect(update.execute()).rejects.toThrow(
-			'Use a declared-column predicate here',
+			'Use one type, int32, text or Boolean',
 		);
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await orm.select('invoices').all()).toStrictEqual([
