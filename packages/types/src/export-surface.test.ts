@@ -69,6 +69,8 @@ const rootNames = [
 	...brandExports,
 	...names(before.root.declarations).filter((name) => !excluded.has(name)),
 	'IncludePayloadShape',
+	'IncludeStrategyDecision',
+	'IncludeStrategyRequest',
 	'RangeId',
 	'ResolvedRange',
 	'ResolvedIncludeNode',
