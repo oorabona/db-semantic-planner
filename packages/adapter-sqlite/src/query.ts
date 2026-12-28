@@ -2,9 +2,7 @@ import {
 	type AdapterCompilerDeps,
 	compileInsert,
 	compileSelect,
-	createDeclaredNameResolver,
 	defaultFkDerivation,
-	getCachedPgPhysicalModel,
 	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
 import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
@@ -19,8 +17,10 @@ import {
 	type TableIR,
 } from '@dbsp/types';
 import { isIssuedValue } from '@dbsp/types/internal';
+import { sqliteCompilerDialect } from './dialect.js';
+import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
 import { classifySqliteColumn } from './values/column-type.js';
-import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
+import { encodeSqliteValue } from './values/encode.js';
 
 export function deferredRead(construct: string): never {
 	throw new NotYetSupportedError(construct, 'SQLite read', 2222);
@@ -40,13 +40,7 @@ function compilerInput(options: CompileOptions | undefined, tableName: string) {
 	if (options?.schemaName !== undefined && options.schemaName !== 'main') {
 		deferredRead('Schema selection');
 	}
-	const physicalModel = getCachedPgPhysicalModel(model, 'main', 'preserve');
-	const declaredNames = createDeclaredNameResolver(physicalModel);
-	if (declaredNames.table(tableName) !== tableName) {
-		throw new Error(
-			`The shared compiler cannot preserve SQLite table "${tableName}".`,
-		);
-	}
+	const declaredNames = sqliteDeclaredNames(model);
 
 	const column = (field: string, projectedColumn?: ColumnIR): ColumnIR => {
 		const prefix = `${tableName}.`;
@@ -62,34 +56,22 @@ function compilerInput(options: CompileOptions | undefined, tableName: string) {
 			return deferredRead(
 				`Reference to "${field}" outside the declared root columns`,
 			);
-		if (
-			declaredNames.column(tableName, declaration.name) !== declaration.name
-		) {
-			throw new Error(
-				`The shared compiler cannot preserve SQLite column "${tableName}.${declaration.name}".`,
-			);
-		}
 		return declaration;
 	};
 	const deps: AdapterCompilerDeps = {
 		model,
-		physicalModel,
 		declaredNames,
 		schemaName: 'main',
 		dbCasing: 'preserve',
 		defaultPk: 'id',
 		deriveFk: defaultFkDerivation,
 		dialectCapabilities: SQLITE_CAPABILITIES,
-		encodeComparison: encodeSqliteOperand,
+		compilerDialect: sqliteCompilerDialect,
 	};
 	return { table, column, deps };
 }
 
 type ColumnLookup = (field: string) => ColumnIR;
-
-function foldSqliteIdentifier(name: string): string {
-	return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-}
 
 function checkComparison(column: ColumnIR, ordered: boolean): void {
 	const { kind } = classifySqliteColumn(column);
@@ -120,6 +102,24 @@ function checkCondition(
 		case 'not':
 			checkCondition(condition.condition, column, rootId);
 			return;
+		case 'like': {
+			const { left } = condition;
+			if (left.range.id !== rootId || condition.jsonPath?.length)
+				deferredRead('LIKE outside a declared root text column');
+			if (classifySqliteColumn(column(left.column)).kind !== 'text')
+				deferredRead('LIKE on a non-text column');
+			return;
+		}
+		case 'any':
+		case 'in': {
+			const { left } = condition;
+			if (left.kind !== 'column' || left.range.id !== rootId)
+				deferredRead('Membership outside a declared root column');
+			if (condition.kind === 'in' && condition.operand.kind === 'subquery')
+				deferredRead('Membership in a subquery');
+			checkComparison(column(left.column), false);
+			return;
+		}
 		case 'null':
 		case 'comparison': {
 			const { left } = condition;
@@ -127,9 +127,15 @@ function checkCondition(
 				deferredRead('Condition outside the root table');
 			const declaration = column(left.column);
 			if (condition.kind === 'null') return;
-			const { operator, right } = condition;
+			const { right } = condition;
+			const operator = condition.operator as string;
 			if (condition.jsonPath || right.kind !== 'parameter') {
 				deferredRead('Expression in a comparison');
+			}
+			if (operator === 'like' || operator === 'ilike') {
+				if (classifySqliteColumn(declaration).kind !== 'text')
+					deferredRead('LIKE on a non-text column');
+				return;
 			}
 			if (
 				'bound' in right &&
@@ -194,9 +200,15 @@ export function compileSqliteRead<T>(
 ): {
 	query: CompiledQuery<T>;
 	table: TableIR;
+	requiresWriter: boolean;
 } {
 	const { table, column, deps } = compilerInput(options, plan.rootTable);
 	const { intent, execution } = plan;
+	const requiresWriter = intent.lock !== undefined;
+	if (intent.lock && intent.lock.strength !== 'forUpdate')
+		throw new Error('Use forUpdate() for locking reads on SQLite.');
+	if (requiresWriter && (intent.distinct || intent.distinctOn))
+		throw new Error('Use forUpdate() without DISTINCT or DISTINCT ON.');
 	if ((execution?.joins.length ?? 0) || (execution?.includes.length ?? 0))
 		deferredRead('Relation read');
 	if (
@@ -246,8 +258,6 @@ export function compileSqliteRead<T>(
 		) {
 			deferredRead(`Ordering with an ambiguous alias "${order.field}"`);
 		}
-		if (declaration.nullable && order.nulls === undefined)
-			deferredRead('Implicit NULL ordering');
 		if (
 			intent.distinct &&
 			!outputs.some((item) => item.column === declaration)
@@ -258,7 +268,11 @@ export function compileSqliteRead<T>(
 		}
 		checkComparison(declaration, true);
 	}
-	return { query: compileSelect<T>(plan, options, deps), table };
+	return {
+		query: compileSelect<T>(plan, options, deps),
+		table,
+		requiresWriter,
+	};
 }
 
 export function compileSqliteInsert(

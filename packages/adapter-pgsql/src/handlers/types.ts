@@ -62,7 +62,7 @@ export type IncludeHandlerStrategy = (typeof INCLUDE_STRATEGIES)[number];
  * Immutable context passed to all handlers during compilation.
  */
 export interface CompilerContext {
-	readonly encodeComparison?: AdapterCompilerDeps['encodeComparison'];
+	readonly compilerDialect?: AdapterCompilerDeps['compilerDialect'];
 	/** The plan's conditions were resolved by core at plan(); compile them through the resolved route. */
 	readonly resolvedExecution?: boolean;
 	/** Core resolved every HAVING, CASE WHEN and FILTER root. */

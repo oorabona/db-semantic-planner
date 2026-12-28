@@ -11,6 +11,16 @@ export { compileInsert } from './adapter-compiler-mutations.js';
 export { compileSelect } from './adapter-compiler-select.js';
 export { defaultFkDerivation } from './assert-field.js';
 export {
+	booleanConstNode,
+	funcCall,
+	notExpr,
+	selectStmt,
+	sqlColumnRef,
+	sqlResTarget,
+	typeCast,
+} from './ast-helpers.js';
+export type { CompilerDialect } from './compiler-dialect.js';
+export {
 	type GenerateDDLOptions,
 	generateDDL,
 } from './ddl/ddl-generator.js';
@@ -50,11 +60,13 @@ export {
 } from './ddl/schema-diff.js';
 export {
 	createDeclaredNameResolver,
+	type DeclaredNameResolver,
 	getCachedPgPhysicalModel,
 } from './declared-name-resolver.js';
 export { includedValueShapes, showIncludedValues } from './included-values.js';
 export { unwrapIssuedParamIntent } from './param-intent.js';
 export { poolClientTransactionOpen } from './pgsql-adapter.js';
+export { deparseSqlite } from './pgsql-deparser.js';
 export { truncatePgIdentifier } from './physical-model/automatic-indexes.js';
 export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export {
@@ -65,6 +77,7 @@ export {
 	releasePgCheckout,
 } from './pool-checkout.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
+export { queryLocal } from './sql-identifier.js';
 export type {
 	PgApplicationStepTx,
 	PgMigrateApplicationStep,

@@ -1164,7 +1164,7 @@ export function compileSelectEnvelope<T = unknown>(
 			: withRanges(deps.scope, batchBindings);
 	const compilerOptions: CompilerOptions = {
 		dbCasing: deps.dbCasing ?? 'preserve',
-		...(deps.encodeComparison && { encodeComparison: deps.encodeComparison }),
+		...(deps.compilerDialect && { compilerDialect: deps.compilerDialect }),
 		...(deps.declaredNames !== undefined && {
 			declaredNames: deps.declaredNames,
 		}),

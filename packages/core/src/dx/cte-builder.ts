@@ -40,6 +40,7 @@ import {
 } from './mutation-builders.js';
 import { QueryBuilderImpl } from './query-builder.js';
 import type { GivenQuery, QueryBuilder } from './query-builder-types.js';
+import { assertExpressionSupport } from './query-capabilities.js';
 import {
 	readHooksOf,
 	runStatementRead,
@@ -724,6 +725,7 @@ export class CteQueryBuilder<TResult = unknown> {
 		const intent = this.buildIntent();
 		const compileOptions = this.compileOptions();
 
+		assertExpressionSupport(adapter, intent, true);
 		const compiled: CompiledQuery = adapter.compileCteQuery(
 			intent,
 			compileOptions,
@@ -750,7 +752,10 @@ export class CteQueryBuilder<TResult = unknown> {
 			rawIntent: intent.query,
 			resultType: 'all',
 			schemaName: this.schemaName,
-			compile: () => adapter.compileCteQuery<TResult>(intent, compileOptions),
+			compile: () => {
+				assertExpressionSupport(adapter, intent, true);
+				return adapter.compileCteQuery<TResult>(intent, compileOptions);
+			},
 			execute: (compiled) =>
 				executeCompiledQuery(adapter, compiled, 'withCte().all()'),
 			finish: (rows, compiled) => {

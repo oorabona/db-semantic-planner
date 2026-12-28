@@ -1,6 +1,7 @@
 import type { SQLOutputValue, StatementSync } from 'node:sqlite';
 import type { ColumnIR, CompiledQuery, TableIR } from '@dbsp/types';
 import { convertDeclaredNumericReadValue } from '@dbsp/types/internal';
+import { foldSqliteIdentifier } from './names.js';
 import {
 	classifySqliteColumn,
 	type SqliteColumnType,
@@ -96,19 +97,25 @@ export function readSqliteRows<T>(
 	table: TableIR,
 	rows: readonly unknown[],
 ): T[] {
-	const columns = new Map(table.columns.map((column) => [column.name, column]));
+	const tableIdentity = foldSqliteIdentifier(table.name);
+	const columns = new Map(
+		table.columns.map((column) => [foldSqliteIdentifier(column.name), column]),
+	);
 	const outputs = statement.columns().map((origin) => {
 		const column =
 			origin.database === 'main' &&
-			origin.table === table.name &&
+			origin.table !== null &&
+			foldSqliteIdentifier(origin.table) === tableIdentity &&
 			origin.column !== null
-				? columns.get(origin.column)
+				? columns.get(foldSqliteIdentifier(origin.column))
 				: undefined;
 		if (!column)
 			throw new Error(
 				`SQLite did not identify a declared origin for "${origin.name}".`,
 			);
-		const outputKey = query.outputKeyMap?.get(origin.name) ?? origin.name;
+		const outputKey =
+			query.outputKeyMap?.get(origin.name) ??
+			(origin.name === origin.column ? column.name : origin.name);
 		return {
 			column,
 			type: classifySqliteColumn(column),

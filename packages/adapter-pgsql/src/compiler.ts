@@ -43,7 +43,6 @@ import {
 	PARAM_INTENT_IDENTITY,
 } from '@dbsp/types/internal';
 import type { Node, RangeVar } from '@pgsql/types';
-import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
 	DEFAULT_PK_COLUMN,
 	defaultFkDerivation,
@@ -90,6 +89,10 @@ import {
 	guardArrayFamilyBranchValue,
 	guardInferredArrayValue,
 } from './column-array-null-guard.js';
+import {
+	type CompilerDialect,
+	POSTGRES_COMPILER_DIALECT,
+} from './compiler-dialect.js';
 import { compileCondition } from './condition-compiler.js';
 import {
 	canonicalDbTypeParts,
@@ -103,7 +106,6 @@ import {
 } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import { declaredColumnName } from './declared-name-resolver.js';
-import { deparseQuoted } from './deparse.js';
 import { assertDialectCapability } from './dialect-capabilities.js';
 import {
 	compileExpressionIntent,
@@ -823,7 +825,7 @@ function maxParamRefNumber(value: unknown): number {
 const CURSOR_PAGE = queryLocal('__dbsp_page');
 
 export interface CompilerOptions {
-	readonly encodeComparison?: AdapterCompilerDeps['encodeComparison'];
+	readonly compilerDialect?: CompilerDialect;
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly dbCasing?: import('@dbsp/types').DbCasing;
 	readonly schema?: string;
@@ -843,7 +845,7 @@ export interface CompilerOptions {
 }
 
 export class PlanCompiler {
-	private readonly encodeComparison: AdapterCompilerDeps['encodeComparison'];
+	private readonly compilerDialect: CompilerDialect;
 	private readonly declaredNames: DeclaredNameResolver | undefined;
 	private readonly dbCasing: import('@dbsp/types').DbCasing;
 	private readonly schema: string | undefined;
@@ -917,7 +919,7 @@ export class PlanCompiler {
 	private targetRecordByNode = new WeakMap<object, CompiledTargetRecord>();
 
 	constructor(options: CompilerOptions = {}) {
-		this.encodeComparison = options.encodeComparison;
+		this.compilerDialect = options.compilerDialect ?? POSTGRES_COMPILER_DIALECT;
 		this.declaredNames = options.declaredNames;
 		this.dbCasing = options.dbCasing ?? 'preserve';
 		this.schema = options.schema ?? undefined;
@@ -1263,7 +1265,7 @@ export class PlanCompiler {
 			ast = this.wrapSelectInCount(ast);
 		}
 
-		const sql = deparseQuoted(ast);
+		const sql = this.compilerDialect.render(ast);
 
 		return {
 			sql,
@@ -1325,7 +1327,7 @@ export class PlanCompiler {
 			...(this.declaredNames !== undefined && {
 				declaredNames: this.declaredNames,
 			}),
-			...(this.encodeComparison && { encodeComparison: this.encodeComparison }),
+			compilerDialect: this.compilerDialect,
 			rootTable: plan.rootTable,
 			dbCasing: this.dbCasing,
 			...(plan.enclosingRanges && {
@@ -3419,7 +3421,7 @@ export class PlanCompiler {
 		}
 
 		// Row-level locking (E15: FOR UPDATE/SHARE/etc.)
-		if (plan.lock) {
+		if (plan.lock && this.compilerDialect.emitRowLocks !== false) {
 			assertDialectCapability(
 				this.dialectCapabilities,
 				'supportsRowLevelLocks',

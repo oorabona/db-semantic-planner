@@ -15,7 +15,7 @@ import {
 } from './physical-model/index.js';
 
 export interface DeclaredNameResolver {
-	readonly physicalModel: PgPhysicalModel;
+	readonly physicalModel?: PgPhysicalModel;
 	table(name: string): string | undefined;
 	column(table: string, name: string): string | undefined;
 	/** Restores the declared logical column key for one emitted physical column. */
@@ -30,6 +30,10 @@ export interface DeclaredNameResolver {
 		name: string,
 	): { readonly name: string; readonly table: string } | undefined;
 }
+
+type PgDeclaredNameResolver = DeclaredNameResolver & {
+	readonly physicalModel: PgPhysicalModel;
+};
 
 function requireResolver(
 	resolver: DeclaredNameResolver | undefined,
@@ -80,7 +84,10 @@ export function declaredColumnName(
  */
 type PerModelPhysicalCache = Map<string, PgPhysicalModel>;
 const physicalModels = new WeakMap<ModelIR, PerModelPhysicalCache>();
-const declaredResolvers = new WeakMap<PgPhysicalModel, DeclaredNameResolver>();
+const declaredResolvers = new WeakMap<
+	PgPhysicalModel,
+	PgDeclaredNameResolver
+>();
 
 /**
  * Cache physical models by logical-model identity, effective schema and
@@ -112,7 +119,7 @@ export function getCachedPgPhysicalModel(
 
 export function createDeclaredNameResolver(
 	physicalModel: PgPhysicalModel,
-): DeclaredNameResolver {
+): PgDeclaredNameResolver {
 	const cached = declaredResolvers.get(physicalModel);
 	if (cached !== undefined) return cached;
 	const { inventory } = physicalModel;

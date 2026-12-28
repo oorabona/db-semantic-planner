@@ -75,7 +75,14 @@ function walk(
 		return;
 	}
 	const kind = own(value, 'kind');
-	if (kind === 'literal' || kind === 'param') {
+	if (kind === 'literal' || kind === 'param' || kind === 'parameter') {
+		path.delete(value);
+		return;
+	}
+	const nestedExecution = own(value, 'execution');
+	if (isObject(nestedExecution) && Array.isArray(own(value, 'enclosing'))) {
+		// A resolved subselect also retains its authored intent.
+		walk(nestedExecution, inBody, path, matches, onHit, opaqueDataArgs);
 		path.delete(value);
 		return;
 	}
@@ -139,6 +146,24 @@ function walkQuery(
 		path.delete(query);
 		return;
 	}
+	if (own(query, 'kind') === 'cteQuery') {
+		const outer = own(query, 'query');
+		if (isObject(outer))
+			walkQuery(outer, inBody, path, matches, onHit, opaqueDataArgs);
+		const ctes = own(query, 'ctes');
+		if (Array.isArray(ctes))
+			for (const cte of items(ctes)) {
+				if (!isObject(cte)) continue;
+				if (inBody && matches(cte)) onHit(cte);
+				for (const key of ['query', 'base', 'step']) {
+					const body = own(cte, key);
+					if (isObject(body))
+						walkQuery(body, inBody, path, matches, onHit, opaqueDataArgs);
+				}
+			}
+		path.delete(query);
+		return;
+	}
 	visit(own(query, 'where'));
 	visit(own(query, 'having'));
 	const joins = own(query, 'joins');
@@ -196,6 +221,39 @@ export function forEachTypedFunctionArgs(
 		own(node, 'kind') === 'function' &&
 		issuedValueMark(node, EXPRESSION_BRAND) !== true;
 	const onHit = (node: Node): void => visit(own(node, 'args'));
+	if (isQuery && isObject(value))
+		walkQuery(value, true, new Set(), matches, onHit, true);
+	else walk(value, true, new Set(), matches, onHit, true);
+}
+
+/** Visit authored and resolved capability expressions, excluding bound data. */
+export function forEachCapabilityExpression(
+	value: unknown,
+	isQuery: boolean,
+	visit: (kind: 'array' | 'window') => void,
+): void {
+	const feature = (node: Node): 'array' | 'window' | undefined => {
+		const kind = own(node, 'kind');
+		if (kind === 'window') return 'window';
+		const name = own(node, 'name');
+		const typeName = own(node, 'typeName');
+		if (
+			kind === 'array' ||
+			kind === 'unnestCte' ||
+			(kind === 'cast' &&
+				typeof typeName === 'string' &&
+				typeName.endsWith('[]')) ||
+			((kind === 'customFn' || kind === 'call') &&
+				typeof name === 'string' &&
+				['array_agg', 'pg_catalog.array_agg'].includes(name.toLowerCase()))
+		)
+			return 'array';
+	};
+	const matches = (node: Node) => feature(node) !== undefined;
+	const onHit = (node: Node) => {
+		const kind = feature(node);
+		if (kind !== undefined) visit(kind);
+	};
 	if (isQuery && isObject(value))
 		walkQuery(value, true, new Set(), matches, onHit, true);
 	else walk(value, true, new Set(), matches, onHit, true);

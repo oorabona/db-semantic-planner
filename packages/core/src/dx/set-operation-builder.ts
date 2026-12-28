@@ -29,6 +29,7 @@ import { ExecutionError, InvalidOperationError } from './errors.js';
 import { hasAfterQueryHooks, hasHooks, type QueryResultType } from './hooks.js';
 import { validateLimit } from './limit-validation.js';
 import type { GivenQuery } from './query-builder-types.js';
+import { assertExpressionSupport } from './query-capabilities.js';
 import {
 	leftmostOperand,
 	type ReadHookRuntime,
@@ -348,6 +349,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 
 	dump(): Dump {
 		const adapter = this.requireAdapter();
+		assertExpressionSupport(adapter, this.intent, true);
 		const compiled = adapter.compileSetOperation(this.intent, this.model);
 		// Each builder leaf retains its plan; the set envelope has no combined PlanReport.
 		// compiledAt is always included so observability hooks that read
@@ -401,7 +403,10 @@ export class SetOperationBuilderImpl<TResult = unknown>
 			resultType,
 			schemaName: this.schemaName,
 			explain,
-			compile: () => adapter.compileSetOperation<TResult>(intent, this.model),
+			compile: () => {
+				assertExpressionSupport(adapter, intent, true);
+				return adapter.compileSetOperation<TResult>(intent, this.model);
+			},
 			execute: (compiled) =>
 				executeCompiledQuery(
 					adapter,

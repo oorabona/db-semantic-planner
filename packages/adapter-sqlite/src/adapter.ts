@@ -30,6 +30,7 @@ import type { SqliteValue } from './values/encode.js';
 type BoundStatement = {
 	readonly parameters: Record<string, SqliteValue>;
 	readonly table?: TableIR;
+	readonly lockTable?: string;
 };
 
 const capabilities: AdapterCapabilities = {
@@ -74,6 +75,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	private capture<T>(
 		query: CompiledQuery<T>,
 		table?: TableIR,
+		lockTable?: string,
 	): CompiledQuery<T> {
 		const parameters = Object.fromEntries(
 			query.parameters.map((value, index) => [
@@ -81,7 +83,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				snapshotBinding(value),
 			]),
 		);
-		this.statements.set(query, { parameters, ...(table && { table }) });
+		this.statements.set(query, {
+			parameters,
+			...(lockTable !== undefined && { lockTable }),
+			...(table && { table }),
+		});
 		return query;
 	}
 
@@ -90,8 +96,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery<T> {
 		if (!('rootTable' in plan)) return deferredWrite('NQL');
-		const { query, table } = compileSqliteRead<T>(plan, options);
-		return this.capture(query, table);
+		const { query, table, requiresWriter } = compileSqliteRead<T>(
+			plan,
+			options,
+		);
+		return this.capture(query, table, requiresWriter ? table.name : undefined);
 	}
 
 	compileInsert(intent: InsertIntent, options?: CompileOptions): CompiledQuery {
@@ -121,8 +130,8 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	private run<T>(
 		query: CompiledQuery<T>,
 	): Promise<{ rows: T[]; rowCount: number }> {
-		return this.connection.execute(this.scope, () => {
-			const prepared = this.statements.get(query);
+		const prepared = this.statements.get(query);
+		const statementWork = () => {
 			if (!prepared)
 				return deferredWrite('Execution of SQL compiled outside this adapter');
 			const statement = this.connection.database.prepare(query.sql);
@@ -139,7 +148,14 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				statement.all(prepared.parameters),
 			);
 			return { rows, rowCount: rows.length };
-		});
+		};
+		return prepared?.lockTable !== undefined
+			? this.connection.executeWithWriter(
+					this.scope,
+					prepared.lockTable,
+					statementWork,
+				)
+			: this.connection.execute(this.scope, statementWork);
 	}
 
 	async execute<T>(query: CompiledQuery<T>): Promise<T[]> {

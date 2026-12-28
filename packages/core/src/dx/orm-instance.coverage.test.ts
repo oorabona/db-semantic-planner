@@ -338,6 +338,20 @@ describe('orm-instance coverage', () => {
 			expect(withSchemaSpy).toHaveBeenCalledWith('tenant_123');
 		});
 
+		it('refuses schema selection before calling the adapter when declared false', () => {
+			const adapter = createMockAdapter();
+			adapter.capabilities.supportsSchemas = false;
+			const withSchema = vi.spyOn(adapter, 'withSchema');
+			const orm = createOrmInstance(model, {}, adapter);
+			expect(() => orm.withSchema('tenant_123')).toThrow(
+				'Schema selection is not supported by this adapter.',
+			);
+			expect(withSchema).not.toHaveBeenCalled();
+			delete adapter.capabilities.supportsSchemas;
+			orm.withSchema('tenant_123');
+			expect(withSchema).toHaveBeenCalledExactlyOnceWith('tenant_123');
+		});
+
 		it('should propagate all options to scoped ORM', () => {
 			const adapter = createMockAdapter();
 			const hookStore = new Map();
