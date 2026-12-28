@@ -178,6 +178,46 @@ const TABLE_CONSTRAINTS = new Set([
 	'unique',
 ]);
 
+/** Definitions can use SQLite's legacy single-quoted spelling for names. */
+export function sqlMentionsName(sql: string, name: string): boolean {
+	const key = sqliteName(name);
+	return tokenize(sql).some(
+		(token) => token.kind !== 'punctuation' && sqliteName(token.value) === key,
+	);
+}
+
+export function tableColumnDefinitions(
+	sql: string,
+): ReadonlyMap<string, string> {
+	const tokens = tokenize(sql);
+	const definitions = new Map<string, string>();
+	let start =
+		tokens.findIndex((token) => token.depth === 0 && punctuation(token, '(')) +
+		1;
+	if (start === 0) return definitions;
+	for (let index = start; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (
+			token?.depth !== 1 ||
+			(!punctuation(token, ',') && !punctuation(token, ')'))
+		)
+			continue;
+		const name = tokens[start];
+		if (
+			name &&
+			(name.kind !== 'word' || !TABLE_CONSTRAINTS.has(sqliteName(name.value)))
+		) {
+			definitions.set(
+				sqliteName(name.value),
+				trimSqliteWhitespace(sql.slice(name.start, token.start)),
+			);
+		}
+		start = index + 1;
+		if (punctuation(token, ')')) break;
+	}
+	return definitions;
+}
+
 export function readTableSql(sql: string) {
 	const tokens = tokenize(sql);
 	const checks: ObservedCheck[] = [];

@@ -75,6 +75,15 @@ export function compareSchemata(
 	observed: SqliteIntrospectedModel,
 ): SqliteSchemaDiff {
 	generateDDL(desired);
+	return compareSqliteCatalogue(desired, observed);
+}
+
+/** Compare a validated authored model with migration-specific retained addresses. */
+export function compareSqliteCatalogue(
+	desired: ModelIR,
+	observed: SqliteIntrospectedModel,
+	retain: readonly string[] = [],
+): SqliteSchemaDiff {
 	const objects = new Map(
 		observed.objects.map((object) => [sqliteName(object.name), object]),
 	);
@@ -195,7 +204,7 @@ export function compareSchemata(
 			),
 		);
 	}
-	const external = [...(desired.externalTables ?? [])].map(
+	const external = [...(desired.externalTables ?? []), ...retain].map(
 		(name) => addressOf(addresses, name).name,
 	);
 	const compare = () => {
