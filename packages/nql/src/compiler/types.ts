@@ -60,6 +60,8 @@ export interface ColumnValidatorSchema {
 		| {
 				readonly columns: readonly ColumnValidatorTableColumn[];
 				readonly pseudoColumns?: readonly ColumnValidatorPseudoColumn[];
+				/** The declared primary key: the key that a foreign key refers to when a relation names none, unless the relation is recursive. */
+				readonly primaryKey?: string | readonly string[];
 		  }
 		| undefined;
 	getRelationsFrom(sourceTable: string): readonly ColumnValidatorRelation[];
@@ -116,14 +118,45 @@ export interface ReturningColumnInfo {
 	readonly aliased: boolean;
 }
 
+/** A relation quantifier whose body is being compiled. */
+export interface QuantifierScope {
+	/** The table it starts from; undefined without schema metadata. */
+	readonly source: string | undefined;
+	/** The table it reaches; undefined without schema metadata. */
+	readonly target: string | undefined;
+	readonly alias: string | undefined;
+}
+
+/** A row that a name in a condition can read. */
+export interface ConditionRow {
+	/** Undefined without schema metadata. */
+	readonly table: string | undefined;
+	readonly alias?: string | undefined;
+	/** The row of a query, not one that a quantifier reaches. */
+	readonly ofQuery?: true;
+}
+
 export interface CompilerContext {
 	currentFromTable: string | undefined;
+	/**
+	 * The row of `currentFromTable` is the table an update, a delete or an
+	 * upsert writes, which a binding of the same name does not replace.
+	 */
+	currentFromWritten?: boolean | undefined;
 	currentRelationTarget: string | undefined;
+	/** The quantifiers around the current position, innermost last. */
+	quantifiers?: readonly QuantifierScope[] | undefined;
+	/** In a subquery, the rows of the queries around it, the nearest first. */
+	enclosingRows?: readonly ConditionRow[] | undefined;
 	currentHavingAliases?: ReadonlySet<string> | undefined;
 	readonly pseudoColumnKeywords: ReadonlySet<string>;
 	readonly recursiveKeywords: ReadonlySet<string>;
 	readonly validator: ColumnValidator | null;
+	/** The queries a condition can read by name: bound by `bind` or by `with`. */
+	namedQueries: ReadonlyMap<string, QueryIntent>;
 	readonly bindingOutputColumns: Map<string, readonly string[] | undefined>;
+	/** Whether the rows of a bind are kept: a write, or a read before one. */
+	keptBinding: (name: string) => boolean;
 	readonly bindingRelationFilters: Map<
 		string,
 		NqlBindingRelationFilterMetadata
@@ -167,8 +200,6 @@ export interface CompilerFns {
 		expr: NqlExpression,
 		ctx: CompilerContext,
 		fns: CompilerFns,
-		aliasContext?: string,
-		outerAliases?: string[],
 	) => WhereIntent;
 }
 

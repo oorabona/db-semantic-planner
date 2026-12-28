@@ -17,11 +17,14 @@ import type {
 	ParamIntent,
 } from '@dbsp/types';
 import type { JsonAggOrderByEntry } from '@dbsp/types/internal';
+import { unknownColumnMessage } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
+import type { AdapterCompilerDeps } from '../adapter-compiler-deps.js';
 import type { FkColumnDerivation } from '../assert-field.js';
 import { sqlColumnRef, sqlColumnRefStar } from '../ast-helpers.js';
 import {
 	type BindingNameRegistry,
+	localColumnSource,
 	type QueryScope,
 	type RelationBinding,
 	rangeFor,
@@ -59,6 +62,7 @@ export type IncludeHandlerStrategy = (typeof INCLUDE_STRATEGIES)[number];
  * Immutable context passed to all handlers during compilation.
  */
 export interface CompilerContext {
+	readonly compilerDialect?: AdapterCompilerDeps['compilerDialect'];
 	/** The plan's conditions were resolved by core at plan(); compile them through the resolved route. */
 	readonly resolvedExecution?: boolean;
 	/** Core resolved every HAVING, CASE WHEN and FILTER root. */
@@ -165,7 +169,6 @@ export interface CompilerContext {
 	 * Optional ModelIR for declarations that parameter transport or guards need.
 	 */
 	readonly model?: ModelIR;
-	readonly typeLookupModel?: ModelIR | undefined;
 }
 
 /**
@@ -181,12 +184,17 @@ const NO_RANGES = new StatementRanges([]);
 export function namedColumn(
 	name: string,
 	ctx: ExpressionCompilerContext,
-): { readonly binding: RelationBinding; readonly column: string } {
-	const { binding, column } = (ctx.statementRanges ?? NO_RANGES).read(
+): {
+	readonly binding: RelationBinding;
+	readonly column: string;
+	/** The model that declares the range, when it is not the one of `ctx`. */
+	readonly model?: ModelIR | undefined;
+} {
+	const { binding, column, model } = (ctx.statementRanges ?? NO_RANGES).read(
 		name,
 		ctx.enclosingRanges,
 	);
-	return { binding: binding ?? currentExpressionBinding(ctx), column };
+	return { binding: binding ?? currentExpressionBinding(ctx), column, model };
 }
 
 /** Native-array authority carried by a visible modeled or CTE column. */
@@ -194,7 +202,7 @@ export function expressionNativeArrayType(
 	column: string,
 	ctx: ExpressionCompilerContext,
 	/** Where the column was found, when its name is not one to resolve. */
-	{ binding, column: nameInBinding } = namedColumn(column, ctx),
+	{ binding, column: nameInBinding, model } = namedColumn(column, ctx),
 ): string | undefined {
 	const output =
 		binding.outputs?.get(queryLocal(nameInBinding)) ??
@@ -214,7 +222,7 @@ export function expressionNativeArrayType(
 		output?.producerColumn ??
 		(table === undefined
 			? undefined
-			: (ctx.typeLookupModel ?? ctx.model)
+			: (model ?? ctx.model)
 					?.getTable(table)
 					?.columns.find((item) => item.name === name));
 	if (metadata?.originalDbType === undefined) return undefined;
@@ -289,7 +297,7 @@ export function expressionColumnIdentifier(
 	if (output === undefined) {
 		if (binding.openOutputs) return queryLocal(column);
 		throw new MissingColumnError(
-			`Local relation '${binding.qualifier}' does not project expression column '${column}'.`,
+			unknownColumnMessage(localColumnSource(binding), column),
 		);
 	}
 	return output.outputKey;
@@ -480,8 +488,8 @@ export interface CompilerState {
 	requiresUnnamedExecution?: true;
 	/** Addressed metadata shared across contexts for this compilation. */
 	addressedColumns?: Map<
-		string,
-		Map<string, import('@dbsp/types').ColumnIR | undefined>
+		ModelIR,
+		Map<string, Map<string, import('@dbsp/types').ColumnIR | undefined>>
 	>;
 	/** Collected parameters in order */
 	parameters: unknown[];

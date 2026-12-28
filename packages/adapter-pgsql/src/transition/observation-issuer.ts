@@ -30,7 +30,10 @@ import {
 	canonicalizationScope,
 	canonicalizeIndexPredicate,
 	deparseIndexPredicate,
+	deparseWithCatalogSearchPath,
 	type PgsqlCanonicalizationScope,
+	renderedChecksAgree,
+	renderedExpressionsAgree,
 } from '../expression-canonicalizer.js';
 import { validateCheckExpression } from '../validate.js';
 import { stampedClaim, stampedClaimForRequest } from './claim-stamping.js';
@@ -1079,7 +1082,26 @@ function observationScratchScope(
 	const scope: Parameters<typeof canonicalizationScope>[0] = {
 		executeRaw: async <T>(sql: string, parameters?: readonly unknown[]) =>
 			(await executor.query(sql, parameters)).rows as T[],
-		transaction: (fn) => fn(scope),
+		transaction: async (fn) => {
+			const savepoint = quoteIdent(
+				`_dbsp_observation_${++observationSequence}`,
+				'table',
+			);
+			await executor.query(`SAVEPOINT ${savepoint}`);
+			try {
+				const result = await fn(scope);
+				await executor.query(`RELEASE SAVEPOINT ${savepoint}`);
+				return result;
+			} catch (error) {
+				try {
+					await executor.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+					await executor.query(`RELEASE SAVEPOINT ${savepoint}`);
+				} catch (cleanupError) {
+					throw observationDeparseAndCleanupFailure(error, cleanupError);
+				}
+				throw error;
+			}
+		},
 	};
 	return canonicalizationScope(scope);
 }
@@ -1190,7 +1212,7 @@ async function observeIndexPredicateDeparse(
 		}
 		const scope = observationScratchScope(executor);
 		const relation = `${quoteIdent(target.schema, 'schema')}.${quoteIdent(target.table, 'table')}`;
-		const desiredCanonical = await canonicalizeIndexPredicate(scope, {
+		const renderedDesired = await canonicalizeIndexPredicate(scope, {
 			table: target.table,
 			predicate: request.detail.expression,
 			likeTable: relation,
@@ -1203,6 +1225,15 @@ async function observeIndexPredicateDeparse(
 			target.index,
 			{ schemaName: target.schema },
 		);
+		const desiredCanonical =
+			catalogCanonical !== undefined &&
+			(await renderedExpressionsAgree(
+				scope,
+				{ text: renderedDesired, table: `${tempPrefix}_table` },
+				{ text: catalogCanonical, table: `${tempPrefix}_table` },
+			))
+				? catalogCanonical
+				: renderedDesired;
 		observation = evidenceObservation({
 			request: normalizedRequest,
 			context,
@@ -1250,6 +1281,35 @@ async function observeIndexPredicateDeparse(
 		throw new Error('index-predicate deparse completed without an observation');
 	}
 	return observation;
+}
+
+/**
+ * Whether the scratch CHECK and the live one stand for the same condition. The
+ * observation keeps the texts of the session path; these are rendered again
+ * under the path that reading them back uses.
+ */
+async function observedChecksAgree(
+	executor: Queryable,
+	scope: PgsqlCanonicalizationScope,
+	target: ReturnType<typeof tableCheckDetail>['target'],
+	tempTable: string,
+): Promise<boolean> {
+	const [desired, live] = await deparseWithCatalogSearchPath(
+		scope,
+		async () => [
+			await readTempCheckCanonical(executor, tempTable, target.constraint),
+			await readCatalogCheckCanonical(executor, target),
+		],
+	);
+	return (
+		desired !== undefined &&
+		live !== undefined &&
+		renderedChecksAgree(
+			scope,
+			{ text: desired.expression, table: tempTable },
+			{ text: live.expression, table: tempTable },
+		)
+	);
 }
 
 async function observeTableCheckDeparse(
@@ -1301,11 +1361,16 @@ async function observeTableCheckDeparse(
 			`ALTER TABLE ${quoteIdent(tempTable, 'table')} ` +
 				`ADD CONSTRAINT ${quoteIdent(target.constraint, 'alias')} ${desiredClause}`,
 		);
-		const desiredCanonical = await readTempCheckCanonical(
+		const renderedDesired = await readTempCheckCanonical(
 			executor,
 			tempTable,
 			target.constraint,
 		);
+		const desiredCanonical =
+			catalogCanonical !== undefined &&
+			(await observedChecksAgree(executor, scope, target, tempTable))
+				? catalogCanonical
+				: renderedDesired;
 		const equivalentToCatalog =
 			catalogCanonical === undefined
 				? undefined

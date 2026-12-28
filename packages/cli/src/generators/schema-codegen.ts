@@ -6,36 +6,28 @@
  */
 
 import {
-	canGenerateCreateIndex,
-	generateCreateIndex,
+	escapeDiagnosticText,
 	getNamingPluginForDbCasing,
 } from '@dbsp/adapter-pgsql';
 import {
 	assertPgExportedForeignKeyNames,
-	observedPgUniqueConstraintsByTable,
-	pgUniqueConstraintName,
+	pgSchemaTranslationAnswers,
+	truncatePgIdentifier,
 } from '@dbsp/adapter-pgsql/internal';
-import type { ModelIR, TableIR } from '@dbsp/core';
+import { isRef, type ModelIR, type TableIR } from '@dbsp/core';
 import {
-	readForeignKeyName,
-	statedForeignKeyAttributes,
-	validateSchemaIndexOptions,
+	casingChanges,
+	exportedPrimaryKey,
+	introspectionWarnings,
+	notExpressedMessage,
+	type RefDefinition,
+	schemaName,
+	type TranslatedSchema,
+	translateIntrospectedModel,
+	withoutTemporalForeignKeys,
 } from '@dbsp/core/internal';
-import type {
-	ColumnIR,
-	ForeignKeyIR,
-	IndexIR,
-	UniqueConstraintIR,
-} from '@dbsp/types';
+import type { DbCasing } from '@dbsp/types';
 import { redactDbUrl } from '../utils/db-utils.js';
-
-/**
- * Convert a snake_case string to camelCase.
- * @example 'author_id' → 'authorId'
- */
-function snakeToCamelCase(name: string): string {
-	return name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-}
 
 /**
  * Options for schema code generation.
@@ -53,11 +45,13 @@ export interface SchemaCodegenOptions {
 	readonly schemaName?: string;
 	/**
 	 * Database column casing convention.
-	 * When set to 'snake_case', column names are converted to camelCase
-	 * and a `dbCasing: 'snake_case'` comment is added to the generated code.
+	 * When set to 'snake_case', column names are converted to camelCase.
+	 * The generated code exports it as `dbCasing`, for the commands that load the file.
 	 * @default 'preserve'
 	 */
 	readonly dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
+	/** The columns of each relation of the database schema, exported or not. */
+	readonly catalogColumns?: ReadonlyMap<string, readonly string[]>;
 }
 
 export type SchemaCodegenDiagnosticsOptions = SchemaCodegenOptions;
@@ -121,6 +115,8 @@ function blockCommentText(s: string): string {
  * letters, digits, underscores, or $.
  */
 function quoteKey(name: string): string {
+	// A plain __proto__ key would set the prototype.
+	if (name === '__proto__') return "['__proto__']";
 	if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)) {
 		return name;
 	}
@@ -141,826 +137,192 @@ function emitDefault(d: unknown): string {
 	) {
 		return `{ sql: ${singleQuoteEscape((d as { sql: string }).sql)} }`;
 	}
+	if (
+		typeof d === 'object' &&
+		'sequence' in d &&
+		typeof d.sequence === 'string'
+	)
+		return `{ sequence: ${singleQuoteEscape(d.sequence)} }`;
 	throw new Error(
 		`[schema-codegen] Unrecognized default shape: ${JSON.stringify(d)}`,
 	);
 }
 
-function hasGeneratedSequence(
-	column: TableIR['columns'][number] | undefined,
-): boolean {
-	return column?.autoIncrement === true && column.default === undefined;
-}
-
-function foreignKeyAttributeOptions(
-	fk: ForeignKeyIR,
-	options: SchemaCodegenOptions,
-): readonly string[] {
-	const { match, onDeleteColumns, ...flags } = statedForeignKeyAttributes(fk);
-	return [
-		...(match === undefined ? [] : [`match: ${singleQuoteEscape(match)}`]),
-		...(onDeleteColumns === undefined
-			? []
-			: [
-					`onDeleteColumns: ${stringArrayLiteral(onDeleteColumns.map((column) => generatedName(column, options)))}`,
-				]),
-		...Object.keys(flags).map((flag) => `${flag}: true`),
-	];
-}
-
-/**
- * Generate column definition object code.
- */
-interface ColumnForeignKey {
-	table: string;
-	column?: string;
-	nullable?: boolean;
-	unique?: boolean;
-	onDelete?: string;
-	onUpdate?: string;
-	name?: string;
-	/** The options of `ref()` for the attributes that are not at their default. */
-	attributes: readonly string[];
-	relationNames?: ForeignKeyRelationNames;
-}
-
-function generateColumnCode(
-	column: TableIR['columns'][number],
-	isPrimaryKey: boolean,
-	fkInfo: ColumnForeignKey | undefined,
-	options: SchemaCodegenOptions,
-): string {
-	// CODEX-13: FK + PK overlap — a column can be both FK and PK (e.g. shared-PK 1:1).
-	// We must preserve isPrimaryKey even when fkInfo is present.
-	if (fkInfo) {
-		return generateRefCode(column, fkInfo, isPrimaryKey, options);
-	}
-
-	// Check if we can use short form (just 'type' string)
-	const canUseShortForm =
-		!isPrimaryKey &&
-		!column.nullable &&
-		column.default === undefined &&
-		!hasGeneratedSequence(column) &&
-		!column.unique;
-
-	if (canUseShortForm) {
-		// Short form: 'type'
-		let code = singleQuoteEscape(column.type);
-		if (options.includeDbTypeComments && column.originalDbType) {
-			code += ` /* from: ${blockCommentText(column.originalDbType)} */`;
-		}
-		return code;
-	}
-
-	// Long form: { type, primaryKey?, nullable?, autoIncrement?, default?, unique? }
-	const props: string[] = [];
-	props.push(`type: ${singleQuoteEscape(column.type)}`);
-
-	if (isPrimaryKey) {
-		props.push('primaryKey: true');
-	}
-
-	if (column.nullable) {
-		props.push('nullable: true');
-	}
-
-	if (hasGeneratedSequence(column)) {
-		props.push('autoIncrement: true');
-	}
-
-	if (column.default !== undefined) {
-		props.push(`default: ${emitDefault(column.default)}`);
-	}
-
-	if (column.unique) {
-		props.push('unique: true');
-	}
-
-	let code = `{ ${props.join(', ')} }`;
-
-	if (options.includeDbTypeComments && column.originalDbType) {
-		code += ` /* from: ${blockCommentText(column.originalDbType)} */`;
-	}
-
-	return code;
-}
-
-/**
- * Generate ref() call for a foreign key column.
- * ARCH-005: Use ref() instead of references: { table, column }
- */
-function generateRefCode(
-	column: TableIR['columns'][number],
-	fkInfo: ColumnForeignKey,
-	isPrimaryKey: boolean,
-	options: SchemaCodegenOptions,
-): string {
-	const refOptions: string[] = [];
-	if (fkInfo.name !== undefined)
-		refOptions.push(`name: ${singleQuoteEscape(fkInfo.name)}`);
-	refOptions.push(...fkInfo.attributes);
-	const names = fkInfo.relationNames;
-	if (names && 'local' in names) {
-		refOptions.push(`as: ${singleQuoteEscape(names.local)}`);
-		refOptions.push(`inverse: ${singleQuoteEscape(names.inverse)}`);
-	}
-
-	// C2: emit references option for non-PK FK target columns.
-	// Now that buildRefColumn plumbs options.references into ModelIR,
-	// emitting ref('table', { references: ['col'] }) round-trips correctly.
-	// L1-followup-4: apply snake→camel transform to the target column name when
-	// dbCasing='snake_case' so the generated references array round-trips correctly.
-	if (fkInfo.column) {
-		const refColName =
-			options.dbCasing === 'snake_case'
-				? snakeToCamelCase(fkInfo.column)
-				: fkInfo.column;
-		refOptions.push(`references: [${singleQuoteEscape(refColName)}]`);
-	}
-
-	// CODEX-13: FK column that is also PK — emit isPrimaryKey inside ref() options
-	if (isPrimaryKey) {
-		refOptions.push('isPrimaryKey: true');
-	}
-
-	if (hasGeneratedSequence(column)) {
-		refOptions.push(`type: ${singleQuoteEscape(column.type)}`);
-		refOptions.push('autoIncrement: true');
-	}
-
-	// Nullable FK
-	if (fkInfo.nullable || column.nullable) {
-		refOptions.push('nullable: true');
-	}
-
-	// Unique FK → hasOne (1:1 relation)
-	if (fkInfo.unique || column.unique) {
-		refOptions.push('unique: true');
-	}
-
-	// onDelete action
-	if (fkInfo.onDelete && fkInfo.onDelete !== 'NO ACTION') {
-		refOptions.push(`onDelete: ${singleQuoteEscape(fkInfo.onDelete)}`);
-	}
-
-	// CODEX-12: onUpdate action
-	if (fkInfo.onUpdate && fkInfo.onUpdate !== 'NO ACTION') {
-		refOptions.push(`onUpdate: ${singleQuoteEscape(fkInfo.onUpdate)}`);
-	}
-
-	// Self-referential FK needs roles
-	if (names && 'parent' in names) {
-		const { parent, children } = names;
-		refOptions.push(
-			`roles: { parent: ${singleQuoteEscape(parent)}, children: ${singleQuoteEscape(children)} }`,
-		);
-	}
-
-	// Build the ref() call — table name converted if dbCasing applies.
-	// Route through singleQuoteEscape so a table name containing a single quote,
-	// backslash, or newline produces valid TypeScript instead of a syntax error.
-	const refTable =
-		options.dbCasing === 'snake_case'
-			? snakeToCamelCase(fkInfo.table)
-			: fkInfo.table;
-	let code: string;
-	if (refOptions.length === 0) {
-		code = `ref(${singleQuoteEscape(refTable)})`;
-	} else {
-		code = `ref(${singleQuoteEscape(refTable)}, { ${refOptions.join(', ')} })`;
-	}
-
-	// Add comment for original DB type if requested
-	if (options.includeDbTypeComments && column.originalDbType) {
-		code += ` /* from: ${blockCommentText(column.originalDbType)} */`;
-	}
-
-	return code;
-}
-
-/**
- * Generate table definition code.
- */
-function generateTableCode(
-	table: TableIR,
-	options: SchemaCodegenOptions,
-	relationNames: ReadonlyMap<
-		TableIR['foreignKeys'][number],
-		ForeignKeyRelationNames
-	>,
-): string {
-	// ARCH-005: Build FK info map with extended properties
-	const fkMap = new Map<string, ColumnForeignKey>();
-	const tableLevel = new Set(tableLevelForeignKeys(table));
-
-	for (const fk of table.foreignKeys) {
-		if (tableLevel.has(fk)) continue;
-		const localCol = fk.columns[0];
-		const refCol = fk.references.columns[0];
-		if (
-			fk.columns.length === 1 &&
-			fk.references.columns.length === 1 &&
-			fk.references.schema === undefined &&
-			localCol &&
-			refCol
-		) {
-			// Find the column to check nullable/unique
-			// FK column names may be snake_case (from raw SQL) while column.name
-			// is camelCase (when CamelCasePlugin is active)
-			const colDef = table.columns.find(
-				(c) => c.name === localCol || c.name === snakeToCamelCase(localCol),
+function stringRecord(value: object): string {
+	const entries = Object.entries(value).map(([key, item]) => {
+		if (typeof item !== 'string')
+			throw new Error(
+				`[schema-codegen] Unrecognized value of ${key}: ${String(item)}`,
 			);
-
-			const fkName = readForeignKeyName(fk)?.name ?? fk.name;
-			const names = relationNames.get(fk);
-			const entry: ColumnForeignKey = {
-				table: fk.references.table,
-				...(fkName === undefined ? {} : { name: fkName }),
-				attributes: foreignKeyAttributeOptions(fk, options),
-				...(names ? { relationNames: names } : {}),
-			};
-
-			// Only include column if not 'id' (the default)
-			if (refCol !== 'id') {
-				entry.column = refCol;
-			}
-
-			// Include nullable if true
-			if (colDef?.nullable) {
-				entry.nullable = true;
-			}
-
-			// Include unique if true
-			if (colDef?.unique) {
-				entry.unique = true;
-			}
-
-			// Include onDelete if not the default
-			if (fk.onDelete && fk.onDelete !== 'NO ACTION') {
-				entry.onDelete = fk.onDelete;
-			}
-
-			// CODEX-12: Include onUpdate if not the default
-			if (fk.onUpdate && fk.onUpdate !== 'NO ACTION') {
-				entry.onUpdate = fk.onUpdate;
-			}
-
-			// Store under both snake_case and camelCase keys so fkMap.get(col.name) works
-			// regardless of naming convention
-			fkMap.set(localCol, entry);
-			const camelCol = snakeToCamelCase(localCol);
-			if (camelCol !== localCol) {
-				fkMap.set(camelCol, entry);
-			}
-		}
-	}
-
-	const shouldCamelCase = options.dbCasing === 'snake_case';
-
-	const columnLines = table.columns.map((col) => {
-		const isPrimaryKey = table.primaryKey
-			? typeof table.primaryKey === 'string'
-				? col.name === table.primaryKey
-				: table.primaryKey.includes(col.name)
-			: false;
-		const fkInfo = fkMap.get(col.name);
-		const code = generateColumnCode(col, isPrimaryKey, fkInfo, options);
-		const rawColName = shouldCamelCase ? snakeToCamelCase(col.name) : col.name;
-		// C7: quote the key if it's not a valid JS identifier (e.g. contains hyphens)
-		const colKey = quoteKey(rawColName);
-		return `\t\t${colKey}: ${code}`;
+		return `[${singleQuoteEscape(key)}]: ${singleQuoteEscape(item)}`;
 	});
-
-	const rawTableName = shouldCamelCase
-		? snakeToCamelCase(table.name)
-		: table.name;
-	// C7: quote the table key if it's not a valid JS identifier
-	const tableKey = quoteKey(rawTableName);
-	if (columnLines.length === 0) return `\t${tableKey}: {}`;
-	return `\t${tableKey}: {\n${columnLines.join(',\n')},\n\t}`;
+	return `{ ${entries.join(', ')} }`;
 }
 
-function generatedName(name: string, options: SchemaCodegenOptions): string {
-	return options.dbCasing === 'snake_case' ? snakeToCamelCase(name) : name;
-}
-
-function hierarchyRoles(column: string) {
-	const parent = column.replace(/_?[iI]d$/, '');
-	return { parent, children: parent === 'parent' ? 'children' : `${parent}s` };
-}
-
-type ForeignKeyRelationNames =
-	| { local: string; inverse: string }
-	| { parent: string; children: string };
-
-function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
-	const tables = [...model.tables.values()].sort((a, b) =>
-		a.name.localeCompare(b.name),
+/** Print a value of the definition. Another kind of value has no known text. */
+function emitValue(key: string, value: unknown): string {
+	if (key === 'default') return emitDefault(value);
+	if (typeof value === 'string') return singleQuoteEscape(value);
+	if (typeof value === 'boolean') return String(value);
+	if (Array.isArray(value))
+		return `[${value.map((item) => emitValue('', item)).join(', ')}]`;
+	if (typeof value === 'object' && value !== null)
+		// The keys of these two are names of the database.
+		return key === 'opclass' || key === 'with'
+			? stringRecord(value)
+			: emitObject(value);
+	throw new Error(
+		`[schema-codegen] Unrecognized value of ${key}: ${String(value)}`,
 	);
-	// These spellings were skipped only by the FK alias allocator.
-	const aliasReservations = new Set(['prototype', '_type']);
-	type NamePool = { used: Set<string>; nextSuffix: Map<string, number> };
-	const scopes = new Map(
-		tables.map((table) => {
-			const reserved = [
-				'*',
-				...Object.getOwnPropertyNames(Object.prototype),
-				...table.columns.map(({ name }) => generatedName(name, options)),
-			];
-			return [
-				table.name,
-				{
-					table: generatedName(table.name, options),
-					previous: {
-						used: new Set([...reserved, ...aliasReservations]),
-						nextSuffix: new Map<string, number>(),
-					},
-					used: new Set([
-						...reserved,
-						'truncate',
-						'vacuum',
-						'storageSize',
-						'alterColumn',
-						'indexes',
-					]),
-					nextSuffix: new Map<string, number>(),
-					shortcuts: new Set<string>(),
-				},
-			];
-		}),
-	);
-	type Scope = NonNullable<ReturnType<typeof scopes.get>>;
-	const relationKeys = new Set<string>();
-	const reserve = (scope: Scope, name: string) => {
-		scope.used.add(name);
-		relationKeys.add(`${scope.table}.${name}`);
-	};
-	const occupied = (scope: Scope, name: string) =>
-		scope.used.has(name) || relationKeys.has(`${scope.table}.${name}`);
-	const availableName = (
-		pool: NamePool,
-		base: string,
-		isTaken: (name: string) => boolean,
-	): string => {
-		if (!isTaken(base)) return base;
-		let suffix = pool.nextSuffix.get(base) ?? 1;
-		let name: string;
-		do {
-			name = `${base}_ref${suffix === 1 ? '' : suffix}`;
-			suffix++;
-		} while (isTaken(name));
-		pool.nextSuffix.set(base, suffix);
-		return name;
-	};
-	const previousName = (scope: Scope, base: string): string => {
-		const pool = scope.previous;
-		const name = availableName(pool, base, (value) => pool.used.has(value));
-		pool.used.add(name);
-		return name;
-	};
-	const names = new Map<
-		TableIR['foreignKeys'][number],
-		ForeignKeyRelationNames
-	>();
-	const hierarchyForeignKeys: {
-		fk: TableIR['foreignKeys'][number];
-		source: Scope;
-		column: string;
-	}[] = [];
-	const namedForeignKeys: {
-		fk: TableIR['foreignKeys'][number];
-		source: Scope;
-		target: Scope;
-		base: string;
-	}[] = [];
-	for (const table of tables) {
-		const source = scopes.get(table.name);
-		if (!source) continue;
-		const counts = new Map<string, number>();
-		const constraints = new Set(tableLevelForeignKeys(table));
-		const foreignKeys = table.foreignKeys.map((fk) => ({
-			fk,
-			name: readForeignKeyName(fk)?.name ?? fk.name,
-		}));
-		for (const { fk, name } of foreignKeys.sort((a, b) =>
-			(a.name ?? '').localeCompare(b.name ?? ''),
-		)) {
-			if (fk.references.schema !== undefined) continue;
-			const target = scopes.get(fk.references.table);
-			const column = fk.columns[0];
-			if (!target || column === undefined) continue;
-			counts.set(
-				fk.references.table,
-				(counts.get(fk.references.table) ?? 0) + 1,
-			);
-			const base = generatedName(column, options).replace(/(?:Id|_id)$/, '');
-			const self = fk.references.table === table.name;
-			if (self && !constraints.has(fk)) {
-				const { parent, children } = hierarchyRoles(column);
-				for (const role of [parent, children, 'ancestors', 'descendants']) {
-					source.previous.used.add(role);
-				}
-				reserve(source, 'ancestors');
-				reserve(source, 'descendants');
-				hierarchyForeignKeys.push({ fk, source, column });
-			} else if (name && !self) {
-				namedForeignKeys.push({ fk, source, target, base });
-			} else if (fk.columns.length > 1 || fk.references.columns.length > 1) {
-				// Core reloads a composite constraint without aliases using the
-				// logical first column and source table for its two names.
-				reserve(source, base);
-				reserve(target, source.table);
-			} else if (!constraints.has(fk)) {
-				reserve(source, base);
-				reserve(target, `${base}_${source.table}`);
-			}
-		}
-		for (const [target, count] of counts) {
-			if (target !== table.name && count > 1) {
-				source.shortcuts.add(generatedName(target, options));
-				scopes.get(target)?.shortcuts.add(source.table);
-			}
-		}
-	}
-	for (const scope of scopes.values()) {
-		for (const shortcut of scope.shortcuts) scope.previous.used.add(shortcut);
-	}
-
-	// Reserve every admissible name the generator used to emit before repairing
-	// any others. Shortcuts guide allocation, while only real claims can force
-	// a hierarchy role to change.
-	const repairs: (() => void)[] = [];
-	const retain = (
-		scope: Scope,
-		previous: string,
-		assign: (name: string) => void,
-		reserved?: ReadonlySet<string>,
-	) => {
-		if (previous && !previous.includes('.') && !occupied(scope, previous)) {
-			reserve(scope, previous);
-			return;
-		}
-		repairs.push(() => {
-			const base = previous.replaceAll('.', '_') || 'relation';
-			const name = availableName(
-				scope,
-				base,
-				(value) => occupied(scope, value) || (reserved?.has(value) ?? false),
-			);
-			reserve(scope, name);
-			assign(name);
-		});
-	};
-	for (const { fk, source, column } of hierarchyForeignKeys) {
-		const roles = hierarchyRoles(column);
-		names.set(fk, roles);
-		retain(source, roles.parent, (name) => {
-			roles.parent = name;
-		});
-		retain(source, roles.children, (name) => {
-			roles.children = name;
-		});
-	}
-	for (const { fk, source, target, base } of namedForeignKeys) {
-		const aliases = {
-			local: previousName(source, base),
-			inverse: previousName(target, `${base}_${source.table}`),
-		};
-		names.set(fk, aliases);
-		retain(
-			source,
-			aliases.local,
-			(name) => {
-				aliases.local = name;
-			},
-			aliasReservations,
-		);
-		retain(
-			target,
-			aliases.inverse,
-			(name) => {
-				aliases.inverse = name;
-			},
-			aliasReservations,
-		);
-	}
-	for (const scope of scopes.values()) {
-		for (const shortcut of scope.shortcuts) scope.used.add(shortcut);
-	}
-	for (const repair of repairs) repair();
-	return names;
 }
 
-function stringArrayLiteral(values: readonly string[]): string {
-	return `[${values.map(singleQuoteEscape).join(', ')}]`;
-}
-
-/**
- * Emit a strict boolean literal. Interpolating the value itself would run a
- * foreign object's toString into the generated source, which is later imported.
- */
-function booleanLiteral(value: unknown): 'true' | 'false' {
-	return value === true ? 'true' : 'false';
-}
-
-function stringRecordLiteral(
-	values: Readonly<Record<string, string>>,
-	keyName: (name: string) => string = (name) => name,
-): string {
-	const entries = Object.entries(values).map(
-		([key, value]) =>
-			`[${singleQuoteEscape(keyName(key))}]: ${singleQuoteEscape(value)}`,
+function emitObject(value: object): string {
+	const entries = Object.entries(value).map(
+		([key, item]) => `${key}: ${emitValue(key, item)}`,
 	);
 	return `{ ${entries.join(', ')} }`;
 }
 
-function tableLevelForeignKeys(table: TableIR): TableIR['foreignKeys'] {
-	const localCounts = new Map<string, number>();
-	for (const fk of table.foreignKeys) {
-		const column = fk.columns[0];
-		if (
-			column !== undefined &&
-			fk.columns.length === 1 &&
-			fk.references.columns.length === 1 &&
-			fk.references.schema === undefined
-		) {
-			localCounts.set(column, (localCounts.get(column) ?? 0) + 1);
-		}
-	}
-	return table.foreignKeys.filter(
-		(fk) =>
-			fk.references.schema !== undefined ||
-			fk.columns.length > 1 ||
-			fk.references.columns.length > 1 ||
-			(localCounts.get(fk.columns[0] ?? '') ?? 0) > 1,
-	);
+function emitRef({ target, options }: RefDefinition): string {
+	return Object.keys(options).length === 0
+		? `ref(${singleQuoteEscape(target)})`
+		: `ref(${singleQuoteEscape(target)}, ${emitObject(options)})`;
 }
 
-function withGeneratedPrimaryKey(
+/** One warning on one printable line, for the terminal and for a comment. */
+export function warningLine(warning: string): string {
+	return escapeDiagnosticText(warning);
+}
+
+const RELATION_COMMENTS = {
+	view: 'This is a view in the database.',
+	foreignTable: 'This is a foreign table in the database.',
+} as const;
+
+function relationComment(table: TableIR, { unsaid }: TranslatedSchema): string {
+	const fact = unsaid.find(
+		({ kind, relation }) =>
+			relation === table.name && (kind === 'view' || kind === 'foreignTable'),
+	);
+	return fact === undefined
+		? ''
+		: `\t// ${RELATION_COMMENTS[fact.kind as keyof typeof RELATION_COMMENTS]} \`dbsp generate ddl\` creates an ordinary table.\n`;
+}
+
+function emitTable(
 	table: TableIR,
-	options: SchemaCodegenOptions,
-): TableIR {
-	if (table.primaryKey !== undefined) return table;
-	if (table.columns.some(({ name }) => generatedName(name, options) === 'id'))
-		return { ...table, primaryKey: 'id' };
-	// The DSL infers its fallback key from column refs only.
-	const constraints = new Set(tableLevelForeignKeys(table));
-	const columns = table.foreignKeys.flatMap((fk) =>
-		constraints.has(fk) ? [] : fk.columns,
-	);
-	return columns.length ? { ...table, primaryKey: columns } : table;
+	translated: TranslatedSchema,
+	casing: DbCasing,
+	dbTypeComments: boolean,
+): string {
+	const tableName = schemaName(table.name, casing);
+	const columns = translated.definition[tableName] ?? {};
+	const comment = relationComment(table, translated);
+	const lines = table.columns.map(({ name, originalDbType }) => {
+		const columnName = schemaName(name, casing);
+		const column = columns[columnName];
+		if (column === undefined)
+			throw new Error(`[schema-codegen] No column ${tableName}.${columnName}`);
+		const code =
+			typeof column === 'string'
+				? singleQuoteEscape(column)
+				: isRef(column)
+					? emitRef(column)
+					: emitObject(column);
+		const typeComment =
+			dbTypeComments && originalDbType
+				? ` /* from: ${blockCommentText(originalDbType)} */`
+				: '';
+		return `\t\t${quoteKey(columnName)}: ${code}${typeComment}`;
+	});
+	return lines.length === 0
+		? `${comment}\t${quoteKey(tableName)}: {}`
+		: `${comment}\t${quoteKey(tableName)}: {\n${lines.join(',\n')},\n\t}`;
 }
 
-function hasExpressions(idx: IndexIR): boolean {
-	return (idx.expressions?.length ?? 0) > 0;
-}
-
-function tableLevelIndexes(table: TableIR): readonly IndexIR[] {
-	return table.indexes.filter(
-		(idx) => indexRepresentationWarning(table.name, idx) === undefined,
-	);
-}
-
-function warningName(name: string | undefined): string {
-	return name === undefined ? '<unnamed>' : JSON.stringify(name);
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
-function indexRepresentationWarning(
-	tableName: string,
-	idx: IndexIR,
-): string | undefined {
-	if (hasExpressions(idx)) {
-		return `Expression index ${warningName(idx.name)} on table ${warningName(tableName)} cannot be represented in the schema. It may be reported as destructive drift; list it in externalIndexes to keep it.`;
-	}
-	const schemaWarning = schemaIndexRepresentationWarning(tableName, idx);
-	const ddlWarning = ddlIndexRepresentationWarning(tableName, idx);
-	return schemaWarning ?? ddlWarning;
-}
-
-function ddlIndexRepresentationWarning(
-	tableName: string,
-	idx: IndexIR,
-): string | undefined {
-	if (canGenerateCreateIndex(tableName, idx, undefined)) {
-		return undefined;
-	}
-	try {
-		generateCreateIndex(tableName, idx, undefined);
-	} catch (error) {
-		return `Index ${warningName(idx.name)} on table ${warningName(tableName)} cannot be represented in the schema because the DDL emitter rejected it: ${errorMessage(error)}. It may be reported as destructive drift; list it in externalIndexes to keep it.`;
-	}
-	return undefined;
-}
-
-function schemaIndexRepresentationWarning(
-	tableName: string,
-	idx: IndexIR,
-): string | undefined {
-	try {
-		validateSchemaIndexOptions(tableName, idx);
-	} catch (error) {
-		return `Index ${warningName(idx.name)} on table ${warningName(tableName)} cannot be represented in the schema because schema() rejected it: ${errorMessage(error)}. It may be reported as destructive drift; list it in externalIndexes to keep it.`;
-	}
-	return undefined;
-}
-
-/**
- * The column whose UNIQUE constraint gets, by dbsp's computation, the name that another constraint has.
- * The schema cannot declare both (#1881).
- */
-function columnWithUniqueName(
+function emitTableConstraints(
 	table: TableIR,
-	constraintName: string,
-): ColumnIR | undefined {
-	return table.columns.find(
-		(column) =>
-			column.unique === true &&
-			pgUniqueConstraintName(table.name, column.name) === constraintName,
+	{ constraints }: TranslatedSchema,
+	casing: DbCasing,
+): string[] {
+	const tableName = schemaName(table.name, casing);
+	const options = Object.hasOwn(constraints, tableName)
+		? constraints[tableName]
+		: undefined;
+	if (options === undefined) return [];
+	const lists = [
+		['indexes', options.indexes?.map(emitObject)],
+		['uniqueConstraints', options.uniqueConstraints?.map(emitObject)],
+		['foreignKeys', options.foreignKeys?.map(emitRef)],
+		['checkConstraints', options.checkConstraints?.map(emitObject)],
+	] as const;
+	const blocks = lists.flatMap(([key, items]) =>
+		items === undefined
+			? []
+			: [
+					`\t\t${key}: [\n${items.map((item) => `\t\t\t${item}`).join(',\n')}\n\t\t]`,
+				],
 	);
-}
-
-function schemaCodegenWarnings(model: ModelIR): string[] {
-	const warnings: string[] = [];
-	const observedUnique = observedPgUniqueConstraintsByTable(model);
-	for (const table of model.tables.values()) {
-		for (const { name } of observedUnique.get(table.name) ?? []) {
-			const column = columnWithUniqueName(table, name);
-			if (column !== undefined)
-				warnings.push(
-					`UNIQUE constraint ${warningName(name)} on table ${warningName(table.name)} is left out of the schema: dbsp computes the same name for the UNIQUE constraint of column ${warningName(column.name)}. Rename it in the database and export again to keep it.`,
-				);
-		}
-		for (const idx of table.indexes) {
-			const warning = indexRepresentationWarning(table.name, idx);
-			if (warning !== undefined) {
-				warnings.push(warning);
-			}
-		}
-	}
-	return warnings;
-}
-
-function modelWarnings(model: ModelIR): readonly string[] {
-	const warnings = (model as ModelIR & { readonly warnings?: unknown })
-		.warnings;
-	return Array.isArray(warnings) && warnings.every((w) => typeof w === 'string')
-		? warnings
-		: [];
-}
-
-function generateIndexCode(
-	idx: IndexIR,
-	options: SchemaCodegenOptions,
-): string {
-	const indexOptions = [
-		`columns: ${stringArrayLiteral(idx.columns.map((col) => generatedName(col, options)))}`,
-	];
-	if (idx.unique !== undefined) {
-		indexOptions.push(`unique: ${booleanLiteral(idx.unique)}`);
-	}
-	if (idx.name !== undefined) {
-		indexOptions.push(`name: ${singleQuoteEscape(idx.name)}`);
-	}
-	if (idx.method !== undefined) {
-		indexOptions.push(`method: ${singleQuoteEscape(idx.method)}`);
-	}
-	if (idx.where !== undefined) {
-		indexOptions.push(`where: ${singleQuoteEscape(idx.where)}`);
-	}
-	if (idx.opclass !== undefined) {
-		indexOptions.push(
-			`opclass: ${stringRecordLiteral(idx.opclass, (key) => generatedName(key, options))}`,
+	if (options.primaryKey !== undefined)
+		blocks.unshift(
+			`\t\tprimaryKey: ${options.primaryKey === false ? 'false' : emitObject(options.primaryKey)}`,
 		);
-	}
-	if (idx.with !== undefined) {
-		indexOptions.push(`with: ${stringRecordLiteral(idx.with)}`);
-	}
-	if (idx.include !== undefined) {
-		indexOptions.push(
-			`include: ${stringArrayLiteral(idx.include.map((col) => generatedName(col, options)))}`,
-		);
-	}
-	if (idx.nullsNotDistinct !== undefined) {
-		indexOptions.push(
-			`nullsNotDistinct: ${booleanLiteral(idx.nullsNotDistinct)}`,
-		);
-	}
-	return `\t\t\t{ ${indexOptions.join(', ')} }`;
+	return [`\t${quoteKey(tableName)}: {\n${blocks.join(',\n')}\n\t}`];
 }
 
-function generateUniqueConstraintCode(
-	constraint: UniqueConstraintIR,
-	options: SchemaCodegenOptions,
-): string {
-	const columnNames = (columns: readonly string[]) =>
-		stringArrayLiteral(columns.map((col) => generatedName(col, options)));
-	const constraintOptions = [
-		`name: ${singleQuoteEscape(constraint.name)}`,
-		`columns: ${columnNames(constraint.columns)}`,
-		...(constraint.include?.length
-			? [`include: ${columnNames(constraint.include)}`]
-			: []),
-		...(constraint.nullsNotDistinct ? ['nullsNotDistinct: true'] : []),
-		...(constraint.deferrable ? ['deferrable: true'] : []),
-		...(constraint.initiallyDeferred ? ['initiallyDeferred: true'] : []),
-	];
-	return `\t\t\t{ ${constraintOptions.join(', ')} }`;
-}
-
-function generateTableConstraintCode(
-	model: ModelIR,
-	options: SchemaCodegenOptions,
-	relationNames: ReadonlyMap<
-		TableIR['foreignKeys'][number],
-		ForeignKeyRelationNames
-	>,
-): string | undefined {
-	const tableBlocks: string[] = [];
-	const observedUnique = observedPgUniqueConstraintsByTable(model);
-	for (const table of model.tables.values()) {
-		const fks = tableLevelForeignKeys(table);
-		const indexes = tableLevelIndexes(table);
-		const uniqueConstraints = [
-			...(table.uniqueConstraints ?? []),
-			...(observedUnique.get(table.name) ?? []).filter(
-				({ name }) => columnWithUniqueName(table, name) === undefined,
-			),
-		];
-		if (
-			fks.length === 0 &&
-			indexes.length === 0 &&
-			uniqueConstraints.length === 0
-		)
-			continue;
-		const tableOptions: string[] = [];
-		if (indexes.length > 0) {
-			const indexLines = indexes.map((idx) => generateIndexCode(idx, options));
-			tableOptions.push(`\t\tindexes: [\n${indexLines.join(',\n')}\n\t\t]`);
-		}
-		if (uniqueConstraints.length > 0) {
-			const constraintLines = uniqueConstraints.map((constraint) =>
-				generateUniqueConstraintCode(constraint, options),
-			);
-			tableOptions.push(
-				`\t\tuniqueConstraints: [\n${constraintLines.join(',\n')}\n\t\t]`,
-			);
-		}
-		if (fks.length > 0) {
-			const fkLines = fks.map((fk) => {
-				const fkName = readForeignKeyName(fk)?.name ?? fk.name;
-				const aliases = relationNames.get(fk);
-				const refOptions = [
-					...(fkName === undefined
-						? []
-						: [`name: ${singleQuoteEscape(fkName)}`]),
-					...foreignKeyAttributeOptions(fk, options),
-					...(aliases && 'local' in aliases
-						? [
-								`as: ${singleQuoteEscape(aliases.local)}`,
-								`inverse: ${singleQuoteEscape(aliases.inverse)}`,
-							]
-						: []),
-					...(fk.references.schema !== undefined
-						? [`schema: ${singleQuoteEscape(fk.references.schema)}`]
-						: []),
-					`columns: ${stringArrayLiteral(fk.columns.map((col) => generatedName(col, options)))}`,
-					`references: ${stringArrayLiteral(fk.references.columns.map((col) => generatedName(col, options)))}`,
-				];
-				if (fk.onDelete && fk.onDelete !== 'NO ACTION') {
-					refOptions.push(`onDelete: ${singleQuoteEscape(fk.onDelete)}`);
-				}
-				if (fk.onUpdate && fk.onUpdate !== 'NO ACTION') {
-					refOptions.push(`onUpdate: ${singleQuoteEscape(fk.onUpdate)}`);
-				}
-				return `\t\t\tref(${singleQuoteEscape(generatedName(fk.references.table, options))}, { ${refOptions.join(', ')} })`;
-			});
-			tableOptions.push(`\t\tforeignKeys: [\n${fkLines.join(',\n')}\n\t\t]`);
-		}
-		tableBlocks.push(
-			`\t${quoteKey(generatedName(table.name, options))}: {\n${tableOptions.join(',\n')}\n\t}`,
-		);
-	}
-	if (tableBlocks.length === 0) return undefined;
-	return `{\n${tableBlocks.join(',\n\n')}\n}`;
-}
-
-/** A schema cannot declare a temporal key; introspection warns about each one. */
-function withoutTemporalForeignKeys(model: ModelIR): ModelIR {
-	const tables = new Map(
-		[...model.tables].map(([name, table]) => [
-			name,
-			{
-				...table,
-				foreignKeys: table.foreignKeys.filter((fk) => fk.period !== true),
-			},
-		]),
+/** The enums and sequences, as the fourth argument of schema(). */
+function emitExtras({ extras }: TranslatedSchema): string | undefined {
+	if (extras === undefined) return undefined;
+	const lists = [extras.enums, extras.sequences].map((items) =>
+		Object.entries(items ?? {}).map(
+			([name, value]) => `\t\t${quoteKey(name)}: ${emitValue('', value)}`,
+		),
 	);
-	return { ...model, tables, getTable: (name) => tables.get(name) };
+	const blocks = ['enums', 'sequences'].flatMap((key, index) => {
+		const items = lists[index] ?? [];
+		return items.length === 0
+			? []
+			: [`\t${key}: {\n${items.join(',\n')},\n\t}`];
+	});
+	if (extras.boundTo !== undefined) {
+		const { schema, uses } = extras.boundTo;
+		blocks.push(
+			[
+				`\t// These items still use objects of the schema that was read. dbsp refuses to`,
+				`\t// create another schema from this file while the list names them.`,
+				`\tboundTo: {`,
+				`\t\tschema: ${singleQuoteEscape(schema)},`,
+				`\t\tuses: [`,
+				...uses.map((use) => `\t\t\t${emitObject(use)},`),
+				`\t\t],`,
+				`\t}`,
+			].join('\n'),
+		);
+	}
+	return `{\n${blocks.join(',\n')},\n}`;
+}
+
+/** Refuse a name that dbCasing turns into the name of something else. */
+function dbCasingWarnings(
+	tables: readonly TableIR[],
+	casing: DbCasing,
+	catalog: SchemaCodegenOptions['catalogColumns'],
+): string[] {
+	const { refused, lost } = casingChanges(
+		{ tables, catalog },
+		casing,
+		pgSchemaTranslationAnswers,
+	);
+	const subject = `dbCasing ${JSON.stringify(casing)}`;
+	if (refused.length > 0)
+		throw new Error(
+			`${subject} gives two names of the database one name: ${refused.join('; ')}. Export with --db-casing preserve, or rename one of them in the database.`,
+		);
+	return lost.length === 0
+		? []
+		: [
+				`${subject} does not give back these names, so a query cannot read them: ${lost.join('; ')}. Export with --db-casing preserve to use them, or leave a table out with --exclude.`,
+			];
 }
 
 /**
@@ -975,15 +337,51 @@ export function generateSchemaFileWithDiagnostics(
 	options: SchemaCodegenDiagnosticsOptions = {},
 ): SchemaCodegenResult {
 	const model = withoutTemporalForeignKeys(source);
-	const naming = getNamingPluginForDbCasing(options.dbCasing ?? 'preserve');
-	assertPgExportedForeignKeyNames(
-		[...model.tables.values()].map((table) =>
-			withGeneratedPrimaryKey(table, options),
-		),
-		options.schemaName ?? 'public',
-		(name) => naming.toDatabase(generatedName(name, options)),
+	const casing = options.dbCasing ?? 'preserve';
+	const naming = getNamingPluginForDbCasing(casing);
+	const databaseName = (name: string) =>
+		truncatePgIdentifier(naming.toDatabase(schemaName(name, casing)));
+	const tables = [...model.tables.values()];
+	const casingWarnings = dbCasingWarnings(
+		tables,
+		casing,
+		options.catalogColumns,
 	);
-	const warnings = [...modelWarnings(model), ...schemaCodegenWarnings(model)];
+	const translated = translateIntrospectedModel(
+		model,
+		casing,
+		pgSchemaTranslationAnswers,
+	);
+	assertPgExportedForeignKeyNames(
+		tables.map((source) => {
+			const table = {
+				...source,
+				foreignKeys: source.foreignKeys.filter(
+					(fk) => !translated.unreadForeignKeys.has(fk),
+				),
+			};
+			// The key that schema() infers depends on the foreign keys of the file.
+			const { primaryKey: _, primaryKeyName: __, ...others } = table;
+			const { columns, name } = exportedPrimaryKey(model, table, casing);
+			return columns.length === 0
+				? others
+				: {
+						...others,
+						primaryKey: columns,
+						...(name !== undefined && { primaryKeyName: name }),
+					};
+		}),
+		options.schemaName ?? 'public',
+		databaseName,
+	);
+	const warnings = [
+		...new Set([
+			...introspectionWarnings(model),
+			...translated.notExpressed.map(notExpressedMessage),
+			...casingWarnings,
+			...translated.unsaid.map(({ text }) => text),
+		]),
+	];
 	for (const warning of warnings) {
 		options.onWarning?.(warning);
 	}
@@ -1001,14 +399,24 @@ export function generateSchemaFileWithDiagnostics(
 		lines.push(` * Generated: ${options.introspectedAt.toISOString()}`);
 	}
 	lines.push(' *');
-	lines.push(' * Review before using in production.');
+	lines.push(
+		' * This file is a starting point to complete. `dbsp verify` can report what it',
+	);
+	lines.push(
+		' * does not declare, and `dbsp apply` can change or remove it: run `dbsp verify`',
+	);
+	lines.push(' * before `dbsp apply`.');
+	if (warnings.length > 0) {
+		lines.push(' *');
+		lines.push(' * Warnings of the export:');
+		for (const warning of warnings)
+			lines.push(` * - ${warningLine(warning).replaceAll('*/', '*\\/')}`);
+	}
 	lines.push(' */');
 	lines.push('');
 
 	// ARCH-005: Check if any table has FKs to determine imports
-	const hasForeignKeys = Array.from(model.tables.values()).some(
-		(table) => table.foreignKeys.length > 0,
-	);
+	const hasForeignKeys = tables.some((table) => table.foreignKeys.length > 0);
 
 	// Imports for the live schema() + ref() authoring API.
 	const coreImports = ['schema'];
@@ -1025,23 +433,34 @@ export function generateSchemaFileWithDiagnostics(
 	lines.push('export const dbSchema = schema({');
 
 	// Generate each table
-	const tables = Array.from(model.tables.values());
-	const relationNames = allocateRelationNames(model, options);
-	const tableLines = tables.map((table) =>
-		generateTableCode(table, options, relationNames),
+	lines.push(
+		tables
+			.map((table) =>
+				emitTable(
+					table,
+					translated,
+					casing,
+					options.includeDbTypeComments === true,
+				),
+			)
+			.join(',\n\n'),
 	);
-	lines.push(tableLines.join(',\n\n'));
 
-	const tableConstraints = generateTableConstraintCode(
-		model,
-		options,
-		relationNames,
+	const constraintBlocks = tables.flatMap((table) =>
+		emitTableConstraints(table, translated, casing),
 	);
-	if (tableConstraints) {
-		lines.push(`}, ${tableConstraints});`);
-	} else {
-		lines.push('});');
-	}
+	const constraintsCode =
+		constraintBlocks.length > 0
+			? `{\n${constraintBlocks.join(',\n\n')}\n}`
+			: undefined;
+	const extrasCode = emitExtras(translated);
+	lines.push(
+		extrasCode !== undefined
+			? `}, ${constraintsCode ?? 'undefined'}, undefined, ${extrasCode});`
+			: constraintsCode !== undefined
+				? `}, ${constraintsCode});`
+				: '});',
+	);
 	lines.push('');
 
 	// Add a default export so schema-loader can load generated files directly.
@@ -1071,9 +490,11 @@ export function generateSchemaFileWithDiagnostics(
 		lines.push(' * });');
 		lines.push(' * ```');
 		lines.push(' */');
-		lines.push(`export const dbCasing = '${options.dbCasing}' as const;`);
-		lines.push('');
 	}
+	// Without it, `generate ddl` takes snake_case and the other commands preserve.
+	// No `as const`: the file can be JavaScript.
+	lines.push(`export const dbCasing = '${casing}';`);
+	lines.push('');
 
 	return {
 		code: lines.join('\n'),

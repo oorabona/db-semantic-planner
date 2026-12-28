@@ -71,7 +71,10 @@ describe('introspect command warnings', () => {
 		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
 		mocks.poolEnd.mockResolvedValue(undefined);
 		mocks.createDbConnection.mockResolvedValue({
-			pool: { end: mocks.poolEnd },
+			pool: {
+				end: mocks.poolEnd,
+				query: vi.fn().mockResolvedValue({ rows: [] }),
+			},
 		});
 		mocks.introspect.mockResolvedValue(makeIntrospectedModel());
 
@@ -100,4 +103,44 @@ describe('introspect command warnings', () => {
 		expect(error).not.toHaveBeenCalled();
 		expect(mocks.poolEnd).toHaveBeenCalledOnce();
 	});
+
+	it.each([
+		['snake_case', true],
+		['camelCase', false],
+		['preserve', false],
+	])(
+		'reads the names of the catalogue only when %s maps them',
+		async (casing, reads) => {
+			const tmpDir = mkdtempSync(
+				join(process.cwd(), '.tmp-introspect-command-'),
+			);
+			vi.spyOn(console, 'log').mockImplementation(() => {});
+			mocks.poolEnd.mockResolvedValue(undefined);
+			mocks.createDbConnection.mockResolvedValue({
+				pool: { end: mocks.poolEnd },
+			});
+			mocks.introspect.mockResolvedValue(makeIntrospectedModel());
+			try {
+				await introspectCommand.parseAsync(
+					[
+						'node',
+						'introspect',
+						'--db',
+						'postgres://user:pass@localhost/db',
+						'--db-casing',
+						casing,
+						'--out',
+						join(tmpDir, 'dbsp.schema.ts'),
+					],
+					{ from: 'node' },
+				);
+			} finally {
+				rmSync(tmpDir, { recursive: true, force: true });
+			}
+			expect(mocks.introspect).toHaveBeenLastCalledWith(
+				expect.anything(),
+				expect.objectContaining({ catalogNames: reads }),
+			);
+		},
+	);
 });

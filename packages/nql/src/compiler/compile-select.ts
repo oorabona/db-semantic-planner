@@ -8,7 +8,6 @@ import {
 	type AggregateFunction,
 	type AggregateWindowIntent,
 	EXPRESSION_BRAND,
-	type ExactNumber,
 	type ExpressionIntent,
 	isNqlSelectWindowFunctionAllowed,
 	isParamIntent,
@@ -20,7 +19,6 @@ import {
 	type OffsetWindowIntent,
 	type ParamIntent,
 	type PseudoColumnTraversal,
-	type QueryIntent,
 	type RankingWindowIntent,
 	type SelectIntent,
 	type WindowFunction,
@@ -31,7 +29,12 @@ import {
 	NQL_EXPRESSION_IDENTITY,
 } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
-import { lowerNumber, wholeCount } from '../number-literal.js';
+import {
+	constantNumber,
+	type LoweredNumber,
+	lowerNumber,
+	wholeCount,
+} from '../number-literal.js';
 import type {
 	NqlBooleanLiteral,
 	NqlCaseExpression,
@@ -46,17 +49,18 @@ import type {
 	NqlUnaryExpression,
 	NqlWindowExpression,
 } from '../parser/ast.js';
-import { compileNestedQuery } from './compile-query.js';
+import { compileSubquery } from './compile-query.js';
 import {
+	assertDepthHint,
 	assertNoBindingRelationConstruct,
 	assertNoBindingRelationPath,
 	coerceToStringKey,
 	expressionToField,
-	expressionToSql,
 	expressionToValue,
 	isAggregateFunction,
 	isBindingTable,
 	negatedNumberLiteral,
+	refuseExpressionIn,
 	refuseValueExpression,
 	resolveBindingRecursiveRelationColumn,
 	resolveBindingRelationColumn,
@@ -91,7 +95,7 @@ function literalExpressionIntent(
 function literalValue(
 	expr: NqlStringLiteral | NqlNumberLiteral | NqlBooleanLiteral,
 ): LiteralExpressionIntent['value'] {
-	return expr.type === 'number' ? lowerNumber(expr.value) : expr.value;
+	return expr.type === 'number' ? constantNumber(expr.value) : expr.value;
 }
 
 function resolveLagLeadOffset(
@@ -283,7 +287,7 @@ function expressionToSelectValue(
 	}
 	if (valueExpr.type === 'number') {
 		const value = lowerNumber(valueExpr.value);
-		return typeof value === 'number' ? value : exactNumberOperand(value);
+		return typeof value === 'number' ? value : numberOperand(value);
 	}
 	if (valueExpr.type === 'string' || valueExpr.type === 'boolean') {
 		return valueExpr.value;
@@ -300,15 +304,20 @@ function expressionToSelectValue(
 	);
 }
 
-/** An exact number where an expression goes: a constant, never a parameter. */
-function exactNumberOperand(value: ExactNumber): unknown {
+/**
+ * A number where an expression goes: a constant, never a parameter.
+ * PostgreSQL gives a parameter the type of its neighbours, and a constant the
+ * type its digits have.
+ */
+function numberOperand(value: LoweredNumber): unknown {
 	return issueValue(literalExpressionIntent(value), NQL_EXPRESSION_IDENTITY);
 }
 
 /**
  * Lower an operand of an arithmetic intent. The intent reads a plain string
- * operand as a column, so a string literal is passed as a literal intent: in
- * `salary + 'bonus'`, `'bonus'` is text, never the column `bonus`.
+ * operand as a column and binds a plain number, so both literals are passed as
+ * literal intents: in `salary + 'bonus'`, `'bonus'` is text, never the column
+ * `bonus`, and in `salary * 1.1`, `1.1` is a numeric constant.
  */
 function arithmeticOperand(
 	operand: NqlExpression,
@@ -317,6 +326,8 @@ function arithmeticOperand(
 ): unknown {
 	const field = expressionToValidatedField(operand, ctx);
 	if (field) return field;
+	const number = negatedNumberLiteral(operand, constantNumber);
+	if (number !== undefined) return numberOperand(number);
 	if (operand.type === 'string') {
 		return issueValue(
 			literalExpressionIntent(operand.value),
@@ -419,7 +430,15 @@ function compileSelectExpression(
 				} else if (firstArg.type === 'namedParam') {
 					firstArgAsExtraArg = [expressionToValue(firstArg, ctx)];
 				} else {
-					field = expressionToSql(firstArg);
+					// An expression argument: the aggregate is a function of it (#2009).
+					if (expr.distinct)
+						refuseExpressionIn(`${fn}(distinct ...)`, firstArg);
+					return {
+						kind: 'function',
+						name: fn,
+						args: expr.args.map((a) => expressionToFunctionArg(a, ctx, fns)),
+						...(exprItem.alias !== undefined && { as: exprItem.alias }),
+					};
 				}
 			}
 			const extraArgs =
@@ -474,7 +493,10 @@ function compileSelectExpression(
 		if (windowExpr.args.length > 0) {
 			field =
 				expressionToValidatedField(windowExpr.args[0]!, ctx) ??
-				expressionToSql(windowExpr.args[0]!);
+				refuseExpressionIn(
+					`The argument of ${fn}() over (...)`,
+					windowExpr.args[0]!,
+				);
 		}
 
 		// Extract offset and defaultValue for lag/lead (args[1] and args[2])
@@ -486,10 +508,10 @@ function compileSelectExpression(
 			}
 			if (windowExpr.args.length > 2) {
 				const written = windowExpr.args[2]!;
-				const number = negatedNumberLiteral(written);
+				const number = negatedNumberLiteral(written, constantNumber);
 				defaultValue =
-					typeof number === 'object'
-						? exactNumberOperand(number)
+					number !== undefined
+						? numberOperand(number)
 						: expressionToValue(written, ctx);
 			}
 		}
@@ -497,7 +519,9 @@ function compileSelectExpression(
 		const partitionBy =
 			windowExpr.partitionBy.length > 0
 				? windowExpr.partitionBy.map((e) => {
-						const f = expressionToValidatedField(e, ctx) ?? expressionToSql(e);
+						const f =
+							expressionToValidatedField(e, ctx) ??
+							refuseExpressionIn('partition by of a window', e);
 						if (ctx.currentFromTable && !f.includes('.') && !f.includes('(')) {
 							validateColumnForTable(ctx, ctx.currentFromTable, f);
 						}
@@ -510,7 +534,7 @@ function compileSelectExpression(
 				? windowExpr.orderBy.map((o) => {
 						const f =
 							expressionToValidatedField(o.expression, ctx) ??
-							expressionToSql(o.expression);
+							refuseExpressionIn('order by of a window', o.expression);
 						if (ctx.currentFromTable && !f.includes('.') && !f.includes('(')) {
 							validateColumnForTable(ctx, ctx.currentFromTable, f);
 						}
@@ -560,7 +584,7 @@ function compileSelectExpression(
 	if (expr.type === 'subquery') {
 		return {
 			kind: 'subquery',
-			query: compileNestedQuery(expr.query, ctx, fns) as QueryIntent,
+			query: compileSubquery(expr.query, ctx, fns),
 			...(exprItem.alias !== undefined && { as: exprItem.alias }),
 		};
 	}
@@ -606,8 +630,8 @@ function compileSelectExpression(
 	if (expr.type === 'unary') {
 		const unary = expr as NqlUnaryExpression;
 		if (unary.operator === '-') {
-			const number = negatedNumberLiteral(unary);
-			if (typeof number === 'object') {
+			const number = negatedNumberLiteral(unary, constantNumber);
+			if (number !== undefined) {
 				return literalExpressionIntent(number, exprItem.alias);
 			}
 			return {
@@ -681,6 +705,47 @@ function compileMultiSegmentPath(
 	const segments = expr.segments;
 	const firstSegmentLower = (segments[0] as string).toLowerCase();
 
+	// After a binding, the relation read decides: a keyword that another table
+	// declares takes neither its depth nor the name of its column.
+	const hierarchyColumn = segments[1]!;
+	const bindingHierarchy =
+		segments.length === 2
+			? resolveBindingRecursiveRelationColumn(
+					ctx,
+					ctx.currentFromTable,
+					segments[0]!,
+					hierarchyColumn,
+					expr.depthHint,
+				)
+			: undefined;
+	if (bindingHierarchy) {
+		const relationColumnIntent: ExpressionIntent = {
+			kind: 'relationColumn',
+			relationColumnLabelOrigin: 'nql',
+			relation: bindingHierarchy.relation,
+			column: hierarchyColumn,
+			as: item.alias ?? `${bindingHierarchy.relation}.${hierarchyColumn}`,
+			...(item.alias === undefined && { defaultRelationColumnLabel: true }),
+		};
+		return markNqlTrustedRelationFilter(relationColumnIntent, {
+			relation: bindingHierarchy.relation,
+			targetTable: bindingHierarchy.targetTable,
+			sourceColumn: bindingHierarchy.sourceColumn,
+			targetColumn: bindingHierarchy.targetColumn,
+			hops: bindingHierarchy.hops,
+			selectedColumn: hierarchyColumn,
+			...(bindingHierarchy.cardinality !== undefined && {
+				cardinality: bindingHierarchy.cardinality,
+			}),
+			...(bindingHierarchy.relationType !== undefined && {
+				relationType: bindingHierarchy.relationType,
+			}),
+			...(bindingHierarchy.recursive !== undefined && {
+				recursive: bindingHierarchy.recursive,
+			}),
+		});
+	}
+
 	// Check for pseudo-column traversal
 	if (ctx.pseudoColumnKeywords.has(firstSegmentLower)) {
 		const firstSegment: string = firstSegmentLower;
@@ -693,13 +758,7 @@ function compileMultiSegmentPath(
 						`Only recursive traversals support depth hints.`,
 				);
 			}
-			/* v8 ignore start — defensive: parser produces valid finite integers for depth hints -- @preserve */
-			if (!Number.isFinite(depthHint) || depthHint < 1 || depthHint > 100) {
-				throw new Error(
-					`Invalid depth hint [${depthHint}]: must be an integer between 1 and 100.`,
-				);
-			}
-			/* v8 ignore stop -- @preserve */
+			assertDepthHint(depthHint);
 		}
 
 		const traversals: string[] = [firstSegment];
@@ -720,43 +779,6 @@ function compileMultiSegmentPath(
 		}
 		/* v8 ignore stop -- @preserve */
 		const targetColumn = segments[i]!;
-		const bindingRelation =
-			traversals.length === 1
-				? resolveBindingRecursiveRelationColumn(
-						ctx,
-						ctx.currentFromTable,
-						firstSegment,
-						targetColumn,
-						depthHint,
-					)
-				: undefined;
-		if (bindingRelation) {
-			const relationColumnIntent: ExpressionIntent = {
-				kind: 'relationColumn',
-				relationColumnLabelOrigin: 'nql',
-				relation: bindingRelation.relation,
-				column: targetColumn,
-				as: item.alias ?? `${bindingRelation.relation}.${targetColumn}`,
-				...(item.alias === undefined && { defaultRelationColumnLabel: true }),
-			};
-			return markNqlTrustedRelationFilter(relationColumnIntent, {
-				relation: bindingRelation.relation,
-				targetTable: bindingRelation.targetTable,
-				sourceColumn: bindingRelation.sourceColumn,
-				targetColumn: bindingRelation.targetColumn,
-				hops: bindingRelation.hops,
-				selectedColumn: targetColumn,
-				...(bindingRelation.cardinality !== undefined && {
-					cardinality: bindingRelation.cardinality,
-				}),
-				...(bindingRelation.relationType !== undefined && {
-					relationType: bindingRelation.relationType,
-				}),
-				...(bindingRelation.recursive !== undefined && {
-					recursive: bindingRelation.recursive,
-				}),
-			});
-		}
 		assertNoBindingRelationConstruct(
 			ctx,
 			ctx.currentFromTable,
@@ -795,6 +817,7 @@ function compileMultiSegmentPath(
 		ctx.currentFromTable,
 		segments.slice(0, -1),
 		column,
+		expr.depthHint,
 	);
 	if (!bindingRelation) {
 		assertNoBindingRelationConstruct(
@@ -911,9 +934,10 @@ function compileCaseExpression(
 }
 
 /**
- * Compile an NqlExpression to ExpressionIntent for use in CASE results.
+ * Compile an NqlExpression to ExpressionIntent for use in CASE results and in
+ * the expression of an ORDER BY.
  */
-function compileExpressionToIntent(
+export function compileExpressionToIntent(
 	expr: NqlExpression,
 	ctx: CompilerContext,
 	fns: CompilerFns,
@@ -973,11 +997,10 @@ function compileExpressionToIntent(
  * value core compiles as an expression: a comparison's right side, a CASE
  * condition value, a mutation assignment (#1815).
  *
- * Arithmetic, a function call, a unary minus over a non-literal and a CASE
- * are lowered to the ExpressionIntent a SELECT item compiles to, wrapped as
- * an expression value; everything else goes through `expressionToValue`,
- * which returns a literal or a parameter, carries a path as a binding
- * reference and refuses the rest.
+ * A column, arithmetic, a function call, a unary minus over a non-literal and
+ * a CASE are lowered to the ExpressionIntent a SELECT item compiles to, wrapped
+ * as an expression value; everything else goes through `expressionToValue`,
+ * which returns a literal or a parameter and refuses the rest.
  * A JSON extraction anywhere inside the expression is refused: value
  * positions do not resolve it.
  */
@@ -987,6 +1010,7 @@ export function expressionToOperand(
 	fns: CompilerFns,
 ): unknown {
 	const compiles =
+		expr.type === 'path' ||
 		(expr.type === 'binary' && !['and', 'or'].includes(expr.operator)) ||
 		(expr.type === 'unary' &&
 			expr.operator === '-' &&

@@ -1123,8 +1123,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 							]),
 					),
 			{
-				error:
-					"Local relation 'posts' does not project expression column 'authorId'.",
+				error: "CTE 'posts' does not project column 'authorId'.",
 			},
 		],
 		[
@@ -2650,9 +2649,7 @@ describe('a chain ending with an insert (#1212)', () => {
 					db.insert('archive').from('recent', { columns: ['id', 'authorId'] }),
 				)
 				.dump(),
-		).toThrow(
-			"Local relation 'recent' does not project expression column 'authorId'.",
-		);
+		).toThrow("CTE 'recent' does not project column 'authorId'.");
 		const a = orm
 			.withCte('a')
 			.fromUnnest({ id: [1], title: ['x'] }, { id: 'int4', title: 'text' });
@@ -2682,7 +2679,7 @@ describe('a chain ending with an insert (#1212)', () => {
 					db.insert('archive').from('c', { columns: ['id', 'lower' as 'id'] }),
 				)
 				.dump(),
-		).toThrow("Local relation 'c' does not project expression column 'lower'.");
+		).toThrow("CTE 'c' does not project column 'lower'.");
 		expect(
 			a
 				.withCte('c')
@@ -2700,9 +2697,7 @@ describe('a chain ending with an insert (#1212)', () => {
 					db.insert('archive').from('c', { columns: ['id', 'body'] }),
 				)
 				.dump(),
-		).toThrow(
-			"Declared column 'archive.body' is missing from the physical inventory.",
-		);
+		).toThrow("Table 'archive' has no column 'body'.");
 	});
 
 	it('refuses a lock on a CTE read', () => {
@@ -2847,7 +2842,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 				)
 				.query((q) => q.select('c').columns(['id', 'lower']))
 				.dump(),
-		).toThrow("Local relation 'c' does not project expression column 'lower'.");
+		).toThrow("CTE 'c' does not project column 'lower'.");
 	});
 
 	it('deduplicates the same emitted field over a CTE (#1239)', () => {
@@ -2925,11 +2920,10 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 							cast(param(1), 'integer'),
 						]),
 				)
+				// @ts-expect-error the cast has no name in the CTE
 				.query((q) => q.select('body').columns(['int4']))
 				.dump(),
-		).toThrow(
-			"Local relation 'body' does not project expression column 'int4'.",
-		);
+		).toThrow("CTE 'body' does not project column 'int4'.");
 	});
 
 	it('refuses a CASE over a table read by its ELSE column (#1237)', () => {
@@ -2943,9 +2937,10 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 							caseWhen(eq('seed.title', 'x'), literal('Y')).else('title'),
 						]),
 				)
+				// @ts-expect-error the CASE has no name in the CTE
 				.query((q) => q.select('c').columns(['title']))
 				.dump(),
-		).toThrow("Local relation 'c' does not project expression column 'title'.");
+		).toThrow("CTE 'c' does not project column 'title'.");
 	});
 
 	it('requires an alias before reading a CASE over a CTE', () => {
@@ -2963,7 +2958,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 				)
 				.query((q) => q.select('c').columns(['title']))
 				.dump(),
-		).toThrow("Local relation 'c' does not project expression column 'title'.");
+		).toThrow("CTE 'c' does not project column 'title'.");
 	});
 
 	it('requires an alias before reading an expression through a star relay', () => {
@@ -2973,11 +2968,10 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 				.as(lowerBody(orm))
 				.withCte('relay')
 				.as((q) => q.select('b'))
+				// @ts-expect-error the call has no name in the CTE
 				.query((q) => q.select('relay').columns(['lower']))
 				.dump(),
-		).toThrow(
-			"Local relation 'relay' does not project expression column 'lower'.",
-		);
+		).toThrow("CTE 'relay' does not project column 'lower'.");
 	});
 
 	it('requires an alias before a join predicate reads a CTE expression', () => {
@@ -2990,6 +2984,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 						.select('posts')
 						.join('b', {
 							as: 'x',
+							// @ts-expect-error the call has no name in the CTE
 							on: and(
 								eq('posts.authorId', exprRef('x.id')),
 								eq('x.lower', 'ada'),
@@ -2999,7 +2994,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 						.columns(['id', exprRef('x.lower')]),
 				)
 				.dump(),
-		).toThrow("Local relation 'x' does not project expression column 'lower'.");
+		).toThrow("CTE 'b' does not project column 'lower'.");
 	});
 
 	it('reads a body with no named target by star but requires an alias for its name', () => {
@@ -3012,9 +3007,10 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 		).toBe('WITH c AS (SELECT lower(users.name) FROM users) SELECT c.* FROM c');
 		expect(() =>
 			body()
+				// @ts-expect-error the call has no name in the CTE
 				.query((q) => q.select('c').columns(['lower']))
 				.dump(),
-		).toThrow("Local relation 'c' does not project expression column 'lower'.");
+		).toThrow("CTE 'c' does not project column 'lower'.");
 	});
 
 	it('names a column a recursive CTE over a declared star does not return, in a following body (#1237)', () => {

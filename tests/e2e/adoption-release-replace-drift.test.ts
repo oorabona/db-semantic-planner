@@ -25,6 +25,7 @@ import { REFUSAL_VOCABULARY } from '@dbsp/types/internal';
 import pg from 'pg';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	formatApplyHuman,
 	runApply,
 	runNoArgumentApply,
 } from '../../packages/cli/src/commands/apply.js';
@@ -632,6 +633,12 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			outcome: 'adoption-refused',
 			detail:
 				'declared adoption for shape_mismatch refuses live shape mismatch',
+			refusal: {
+				address: expect.objectContaining({
+					kind: 'table',
+					name: 'shape_mismatch',
+				}),
+			},
 		});
 		await pool.query(`DROP TABLE ${quote(schema)}.shape_mismatch`);
 		await pool.query(
@@ -650,6 +657,12 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			outcome: 'adoption-refused',
 			detail:
 				'declared adoption for identity_mismatch refuses live identity mismatch',
+			refusal: {
+				address: expect.objectContaining({
+					kind: 'table',
+					name: 'identity_mismatch',
+				}),
+			},
 		});
 		await expect(
 			pool.query(
@@ -864,7 +877,20 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				pool,
 			),
 		);
-		expect(applied.result).toMatchObject({ outcome: 'adoption-refused' });
+		const orders = expect.objectContaining({ kind: 'table', name: 'orders' });
+		expect(applied.result).toMatchObject({
+			outcome: 'adoption-refused',
+			result: {
+				detail: 'declared adoption for orders refuses live shape mismatch',
+				refusal: { address: orders },
+			},
+			refusal: { address: orders },
+		});
+		const printed = formatApplyHuman(applied.result).split('\n');
+		expect(printed[2]).toMatch(/^address: \{.*"name":"orders"/);
+		expect(printed.at(-1)).toBe(
+			'detail: declared adoption for orders refuses live shape mismatch',
+		);
 		expect(applied.reads).toBe(1);
 		await expect(
 			pool.query(
@@ -2180,6 +2206,8 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				'replacement requires a named --replace selector from the reviewed plan',
 			refusal: {
 				withheldAuthority: 'destructive declaration authority',
+				address: expect.objectContaining({ kind: 'table', name: 'replace_me' }),
+				state: 'managed',
 			},
 		});
 		await expect(
@@ -2261,6 +2289,189 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			'intent',
 			'observed',
 		]);
+	});
+
+	it.each(['managed', 'unknown'] as const)(
+		'names the first table to replace in a refusal, not the first object of the plan, with the state %s (#1782)',
+		async (state) => {
+			const { pool, database: databaseId, schemas: names } = await fixture();
+			const schema = names[0]!;
+			const file = `${process.cwd()}/.unit13-${unique('replace-second')}.mjs`;
+			schemaFiles.push(file);
+			const declare = (text: string) =>
+				writeFile(
+					file,
+					`import { schema } from '@dbsp/core';\nexport default schema(${text});\n`,
+				);
+			const apply = () =>
+				runNoArgumentApply(
+					{
+						db: process.env.DATABASE_URL!,
+						schemaFile: file,
+						schema,
+						yes: true,
+					},
+					async () => true,
+					(runId, options) => runApply(runId, options, pool),
+				);
+			const tables =
+				"replace_me: { id: 'integer' }, replace_too: { id: 'integer' }";
+			for (const name of ['replace_me', 'replace_too']) {
+				await pool.query(`CREATE TABLE ${quote(schema)}.${name} (id integer)`);
+				// Only one of the two is managed.
+				if ((state === 'managed') === (name === 'replace_me'))
+					await adopt(address(schema, databaseId, name));
+			}
+			await declare(
+				`{ added: { id: 'integer' }, ${tables} }, { replace_me: { replace: true }, replace_too: { replace: true } }`,
+			);
+			const planned = await runGeneratorPlan({
+				db: process.env.DATABASE_URL!,
+				schema,
+				schemaFile: file,
+			});
+			generatorSchemaFiles.set(planned, file);
+			const reviewed = generatorPlan(planned);
+			expect(
+				(reviewed.plan.steps[0] as { address?: LedgerAddress }).address?.name,
+			).toBe('added');
+			const result = await apply();
+			if (!('result' in result)) throw new Error(result.outcome);
+			expect(result.result).toMatchObject({
+				outcome: 'destructive-authority-refused',
+				refusal: {
+					address: { kind: 'table', schema, name: 'replace_me' },
+					refusal: {
+						state,
+						withheldAuthority: 'destructive declaration authority',
+					},
+				},
+			});
+			const printed = formatApplyHuman(result.result).split('\n');
+			expect(printed[2]).toMatch(/^address: \{.*"name":"replace_me"/);
+			expect(printed).toContain(`state: ${state}`);
+		},
+	);
+
+	it('creates a replaced table again with a default that takes its numbers from the declared sequence', async () => {
+		const { pool, database: databaseId, schemas: names } = await fixture();
+		const schema = names[0]!;
+		const at = (sql: string) => sql.replaceAll('$S', quote(schema));
+		for (const sql of [
+			'CREATE SEQUENCE $S.badge_no START 41',
+			`CREATE TABLE $S.replace_me (id integer NOT NULL, badge bigint NOT NULL DEFAULT nextval('$S.badge_no'::regclass))`,
+			'INSERT INTO $S.replace_me (id) VALUES (1)',
+		])
+			await pool.query(at(sql));
+		await adopt(address(schema, databaseId, 'replace_me'));
+		const file = `${process.cwd()}/.unit13-${unique('replace-sequence')}.mjs`;
+		await writeFile(
+			file,
+			`import { schema } from '@dbsp/core';
+export const dbCasing = 'snake_case';
+export default schema(
+  { replace_me: { id: 'integer', badge: { type: 'bigint', default: { sequence: 'badgeNo' } } } },
+  { replace_me: { replace: true } },
+  undefined,
+  { sequences: { badgeNo: { startWith: '41' } } },
+);
+`,
+		);
+		schemaFiles.push(file);
+		const plan = await runGeneratorPlan({
+			db: process.env.DATABASE_URL!,
+			schema,
+			schemaFile: file,
+		});
+		generatorSchemaFiles.set(plan, file);
+		const reviewed = generatorPlan(plan);
+		expect(reviewed.plan.generator.changes.map(({ kind }) => kind)).toEqual([
+			'replace_table',
+		]);
+		await expect(
+			applyReviewedReplacement(reviewed, schema, {
+				replaces: ['replace_me'],
+				accepts: true,
+			}),
+		).resolves.toEqual({ outcome: 'completed' });
+		// Neither the creation nor its check takes a number.
+		await expect(
+			pool.query(at('SELECT last_value::text, is_called FROM $S.badge_no')),
+		).resolves.toMatchObject({ rows: [{ last_value: '41', is_called: true }] });
+		await pool.query(at('INSERT INTO $S.replace_me (id) VALUES (2)'));
+		await expect(
+			pool.query(at('SELECT id, badge::text FROM $S.replace_me')),
+		).resolves.toMatchObject({ rows: [{ id: 2, badge: '42' }] });
+	});
+
+	it('creates a declared sequence, then sets the default that takes its numbers from it', async () => {
+		const { pool, database: databaseId, schemas: names } = await fixture();
+		const schema = names[0]!;
+		const at = (sql: string) => sql.replaceAll('$S', quote(schema));
+		for (const sql of [
+			'CREATE SEQUENCE $S.first_no',
+			`CREATE TABLE $S.people (id integer CONSTRAINT pk_people PRIMARY KEY, badge bigint DEFAULT nextval('$S.first_no'::regclass))`,
+		])
+			await pool.query(at(sql));
+		await adopt(address(schema, databaseId, 'people'));
+		const file = `${process.cwd()}/.unit13-${unique('default-sequence')}.mjs`;
+		await writeFile(
+			file,
+			`import { schema } from '@dbsp/core';
+export const dbCasing = 'snake_case';
+export default schema(
+  { people: { id: 'integer', badge: { type: 'bigint', nullable: true, default: { sequence: 'secondNo' } } } },
+  undefined,
+  undefined,
+  { sequences: { firstNo: {}, secondNo: { startWith: '7' } } },
+);
+`,
+		);
+		schemaFiles.push(file);
+		const plan = await runGeneratorPlan({
+			db: process.env.DATABASE_URL!,
+			schema,
+			schemaFile: file,
+		});
+		generatorSchemaFiles.set(plan, file);
+		const reviewed = generatorPlan(plan);
+		expect(reviewed.plan.generator.changes.map(({ kind }) => kind)).toEqual([
+			'create_sequence',
+			'alter_column_default',
+		]);
+		// The instruction and the check of the result name the same sequence.
+		const expression = `nextval('${quote(schema)}."second_no"'::regclass)`;
+		expect(reviewed.plan).toMatchObject({
+			steps: [
+				{},
+				{
+					statementBundle: {
+						statements: [
+							{
+								sql: `ALTER TABLE ${quote(schema)}."people" ALTER COLUMN "badge" SET DEFAULT ${expression};`,
+							},
+						],
+					},
+					expectedDeclaration: {
+						value: {
+							declaration: {
+								column: { default: { defaultExpression: { sql: expression } } },
+							},
+						},
+					},
+				},
+			],
+		});
+		await expect(
+			applyReviewedReplacement(reviewed, schema, { accepts: true }),
+		).resolves.toEqual({ outcome: 'completed' });
+		await expect(
+			pool.query(at('SELECT last_value::text, is_called FROM $S.second_no')),
+		).resolves.toMatchObject({ rows: [{ last_value: '7', is_called: false }] });
+		await pool.query(at('INSERT INTO $S.people (id) VALUES (1)'));
+		await expect(
+			pool.query(at('SELECT id, badge::text FROM $S.people')),
+		).resolves.toMatchObject({ rows: [{ id: 1, badge: '7' }] });
 	});
 
 	it('SC-62: an out-of-band SET SCHEMA is drift in both reviewed scopes and neither adoption proceeds while the source claim stands', async () => {

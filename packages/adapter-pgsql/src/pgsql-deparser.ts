@@ -23,6 +23,7 @@ import type {
 	A_Indirection,
 	Alias,
 	BoolExpr,
+	BooleanTest,
 	CaseExpr,
 	CaseWhen,
 	ClosePortalStmt,
@@ -64,7 +65,43 @@ import { sqlStringLiteral } from './sql-string-literal.js';
 // Entry point
 // ---------------------------------------------------------------------------
 
+interface SqlPrinter {
+	readonly node: (node: Node) => string;
+	readonly identifier: (name: string) => string;
+	readonly literal: (value: string) => string;
+	readonly explicitNullOrder?: true;
+	readonly offsetWithoutLimit?: string;
+	readonly membershipSubquery?: true;
+	readonly numericBooleans?: true;
+	readonly flatUnionAll?: true;
+}
+
+const postgresPrinter: SqlPrinter = {
+	node: deparse,
+	identifier: quoteIdent,
+	literal: sqlStringLiteral,
+};
+
+const sqlitePrinter: SqlPrinter = {
+	node: deparseSqlite,
+	identifier: (name) => `"${name.replaceAll('"', '""')}"`,
+	literal: (value) => `'${value.replaceAll("'", "''")}'`,
+	explicitNullOrder: true,
+	offsetWithoutLimit: 'LIMIT -1',
+	membershipSubquery: true,
+	numericBooleans: true,
+	flatUnionAll: true,
+};
+
 export function deparse(node: Node): string {
+	return deparseNode(node, postgresPrinter);
+}
+
+export function deparseSqlite(node: Node): string {
+	return deparseNode(node, sqlitePrinter);
+}
+
+function deparseNode(node: Node, printer: SqlPrinter): string {
 	if (node === null || node === undefined) {
 		return 'NULL';
 	}
@@ -78,115 +115,120 @@ export function deparse(node: Node): string {
 		case 'SetToDefault':
 			return 'DEFAULT';
 		case 'SelectStmt':
-			return deparseSelectStmt(inner as SelectStmt);
+			return deparseSelectStmt(inner as SelectStmt, printer);
 		case 'InsertStmt':
-			return deparseInsertStmt(inner as InsertStmt);
+			return deparseInsertStmt(inner as InsertStmt, printer);
 		case 'UpdateStmt':
-			return deparseUpdateStmt(inner as UpdateStmt);
+			return deparseUpdateStmt(inner as UpdateStmt, printer);
 		case 'DeleteStmt':
-			return deparseDeleteStmt(inner as DeleteStmt);
+			return deparseDeleteStmt(inner as DeleteStmt, printer);
 		case 'ColumnRef':
-			return deparseColumnRef(inner as ColumnRef);
+			return deparseColumnRef(inner as ColumnRef, printer);
 		case 'RangeVar':
-			return deparseRangeVar(inner as RangeVar);
+			return deparseRangeVar(inner as RangeVar, printer);
 		case 'A_Star':
 			return '*';
 		case 'ResTarget':
-			return deparseResTarget(inner as ResTarget);
+			return deparseResTarget(inner as ResTarget, printer);
 		case 'A_Expr':
-			return deparseAExpr(inner as A_Expr);
+			return deparseAExpr(inner as A_Expr, printer);
 		case 'BoolExpr':
-			return deparseBoolExpr(inner as BoolExpr);
+			return deparseBoolExpr(inner as BoolExpr, printer);
 		case 'FuncCall':
-			return deparseFuncCall(inner as FuncCall);
+			return deparseFuncCall(inner as FuncCall, printer);
 		case 'RowExpr':
-			return `ROW(${((inner as { args?: Node[] }).args ?? []).map(deparse).join(', ')})`;
+			return `ROW(${((inner as { args?: Node[] }).args ?? []).map(printer.node).join(', ')})`;
 		case 'CoalesceExpr':
-			return deparseCoalesceExpr(inner as CoalesceExpr);
+			return deparseCoalesceExpr(inner as CoalesceExpr, printer);
 		case 'NullIfExpr':
-			return deparseNullIfExpr(inner as { args?: Node[] });
+			return deparseNullIfExpr(inner as { args?: Node[] }, printer);
 		case 'MinMaxExpr':
-			return deparseMinMaxExpr(inner as { op?: string; args?: Node[] });
+			return deparseMinMaxExpr(
+				inner as { op?: string; args?: Node[] },
+				printer,
+			);
 		case 'CaseExpr':
-			return deparseCaseExpr(inner as CaseExpr);
+			return deparseCaseExpr(inner as CaseExpr, printer);
 		case 'CaseWhen':
-			return deparseCaseWhen(inner as CaseWhen);
+			return deparseCaseWhen(inner as CaseWhen, printer);
 		case 'TypeCast':
-			return deparseTypeCast(inner as TypeCast);
+			return deparseTypeCast(inner as TypeCast, printer);
 		case 'TypeName':
-			return deparseTypeName(inner as TypeName);
+			return deparseTypeName(inner as TypeName, printer);
 		case 'NullTest':
-			return deparseNullTest(inner as NullTest);
+			return deparseNullTest(inner as NullTest, printer);
+		case 'BooleanTest':
+			return deparseBooleanTest(inner as BooleanTest, printer);
 		case 'SubLink':
-			return deparseSubLink(inner as SubLink);
+			return deparseSubLink(inner as SubLink, printer);
 		case 'ParamRef':
 			return deparseParamRef(inner as ParamRef);
 		case 'A_Const':
-			return deparseAConst(inner as A_Const);
+			return deparseAConst(inner as A_Const, printer);
 		case 'String':
-			return deparseStringNode(inner as PgString);
+			return deparseStringNode(inner as PgString, printer);
 		case 'Integer':
 			return deparseIntegerNode(inner as Integer);
 		case 'Float':
 			return deparseFloatNode(inner as Float);
 		case 'JoinExpr':
-			return deparseJoinExpr(inner as JoinExpr);
+			return deparseJoinExpr(inner as JoinExpr, printer);
 		case 'SortBy':
-			return deparseSortBy(inner as SortBy);
+			return deparseSortBy(inner as SortBy, printer);
 		case 'WindowDef':
-			return deparseWindowDef(inner as WindowDef);
+			return deparseWindowDef(inner as WindowDef, printer);
 		case 'CommonTableExpr':
-			return deparseCommonTableExpr(inner as CommonTableExpr);
+			return deparseCommonTableExpr(inner as CommonTableExpr, printer);
 		case 'WithClause':
-			return deparseWithClause(inner as WithClause);
+			return deparseWithClause(inner as WithClause, printer);
 		case 'CTECycleClause':
-			return deparseCTECycleClause(inner as CTECycleClause);
+			return deparseCTECycleClause(inner as CTECycleClause, printer);
 		case 'OnConflictClause':
-			return deparseOnConflictClause(inner as OnConflictClause);
+			return deparseOnConflictClause(inner as OnConflictClause, printer);
 		case 'LockingClause':
-			return deparseLockingClause(inner as LockingClause);
+			return deparseLockingClause(inner as LockingClause, printer);
 		case 'List':
-			return deparseListNode(inner as { items?: Node[] });
+			return deparseListNode(inner as { items?: Node[] }, printer);
 		case 'Alias':
-			return deparseAlias(inner as Alias);
+			return deparseAlias(inner as Alias, printer);
 		case 'ClosePortalStmt':
-			return deparseClosePortalStmt(inner as ClosePortalStmt);
+			return deparseClosePortalStmt(inner as ClosePortalStmt, printer);
 		case 'Null':
 			return 'NULL';
 		case 'InferClause':
-			return deparseInferClause(inner as InferClause);
+			return deparseInferClause(inner as InferClause, printer);
 		case 'A_ArrayExpr':
-			return deparseArrayExpr(inner as A_ArrayExpr);
+			return deparseArrayExpr(inner as A_ArrayExpr, printer);
 		case 'DeclareCursorStmt':
-			return deparseDeclareCursorStmt(inner as DeclareCursorStmt);
+			return deparseDeclareCursorStmt(inner as DeclareCursorStmt, printer);
 		case 'FetchStmt':
-			return deparseFetchStmt(inner as FetchStmt);
+			return deparseFetchStmt(inner as FetchStmt, printer);
 		case 'IndexElem':
-			return deparseIndexElem(inner as IndexElem);
+			return deparseIndexElem(inner as IndexElem, printer);
 		case 'RangeFunction':
-			return deparseRangeFunction(inner as Record<string, unknown>);
+			return deparseRangeFunction(inner as Record<string, unknown>, printer);
 		case 'NamedArgExpr': {
 			const nae = inner as { arg: Node; name: string };
-			return `${nae.name} => ${deparse(nae.arg)}`;
+			return `${nae.name} => ${printer.node(nae.arg)}`;
 		}
 		case 'RawSQL': {
 			// Custom node: verbatim SQL passthrough (used by raw() escape hatch)
 			return (inner as { sql: string }).sql;
 		}
 		case 'RangeSubselect':
-			return deparseRangeSubselect(inner as Record<string, unknown>);
+			return deparseRangeSubselect(inner as Record<string, unknown>, printer);
 		case 'A_Indirection': {
 			const { arg, indirection: path = [] } = inner as A_Indirection;
-			const base = arg ? deparse(arg) : '';
+			const base = arg ? printer.node(arg) : '';
 			const first = path[0];
 			const suffix = path.map((step) => {
 				if ('A_Indices' in step) {
 					const { is_slice, lidx, uidx } = step.A_Indices;
 					if (!arg || is_slice || lidx || !uidx)
 						throw new Error('deparse: unsupported array indirection');
-					return `[${deparse(uidx)}]`;
+					return `[${printer.node(uidx)}]`;
 				}
-				return `.${'A_Star' in step ? '*' : nodeToStr(step)}`;
+				return `.${'A_Star' in step ? '*' : printer.node(step)}`;
 			});
 			return `${arg && 'ColumnRef' in arg && first && 'A_Indices' in first ? base : `(${base})`}${suffix.join('')}`;
 		}
@@ -320,10 +362,6 @@ function quoteIdent(name: string): string {
 	return `"${name.replace(/"/g, '""')}"`;
 }
 
-function nodeToStr(n: Node): string {
-	return deparse(n);
-}
-
 function strNodeVal(n: Node): string {
 	const r = n as Record<string, unknown>;
 	const k = Object.keys(r)[0]!;
@@ -337,9 +375,9 @@ function strNodeVal(n: Node): string {
 // Leaf nodes
 // ---------------------------------------------------------------------------
 
-function deparseStringNode(node: PgString): string {
+function deparseStringNode(node: PgString, printer: SqlPrinter): string {
 	// String nodes are used as identifiers — double-quote them
-	return quoteIdent(node.sval ?? '');
+	return printer.identifier(node.sval ?? '');
 }
 
 function deparseIntegerNode(node: Integer): string {
@@ -354,7 +392,7 @@ function deparseFloatNode(node: Float): string {
 // A_Const (literal constant)
 // ---------------------------------------------------------------------------
 
-function deparseAConst(node: A_Const): string {
+function deparseAConst(node: A_Const, printer: SqlPrinter): string {
 	if ('isnull' in node && (node as Record<string, unknown>).isnull) {
 		return 'NULL';
 	}
@@ -373,13 +411,14 @@ function deparseAConst(node: A_Const): string {
 	if ('boolval' in rec && rec.boolval !== undefined) {
 		const bv = rec.boolval as Record<string, unknown> | boolean;
 		const val = typeof bv === 'object' ? (bv.boolval as boolean) : bv;
+		if (printer.numericBooleans) return val ? '1' : '0';
 		return val ? 'true' : 'false';
 	}
 	// string: { sval: { sval: "..." } } or { sval: "..." }
 	if ('sval' in rec && rec.sval !== undefined) {
 		const sv = rec.sval as Record<string, unknown> | string;
 		const s = typeof sv === 'object' ? String(sv.sval ?? '') : sv;
-		return sqlStringLiteral(s);
+		return printer.literal(s);
 	}
 	return 'NULL';
 }
@@ -407,7 +446,7 @@ function deparseParamRef(
 // ColumnRef
 // ---------------------------------------------------------------------------
 
-function deparseColumnRef(node: ColumnRef): string {
+function deparseColumnRef(node: ColumnRef, printer: SqlPrinter): string {
 	const fields = node.fields ?? [];
 	const parts = fields.map((f) => {
 		const r = f as Record<string, unknown>;
@@ -415,7 +454,7 @@ function deparseColumnRef(node: ColumnRef): string {
 		if (k === 'A_Star') return '*';
 		// String node → identifier
 		const inner = r[k] as Record<string, unknown>;
-		return quoteIdent(String(inner.sval ?? ''));
+		return printer.identifier(String(inner.sval ?? ''));
 	});
 	return parts.join('.');
 }
@@ -424,14 +463,14 @@ function deparseColumnRef(node: ColumnRef): string {
 // RangeVar
 // ---------------------------------------------------------------------------
 
-function deparseRangeVar(node: RangeVar): string {
+function deparseRangeVar(node: RangeVar, printer: SqlPrinter): string {
 	let result = '';
 	if (node.schemaname) {
-		result += `${quoteIdent(node.schemaname)}.`;
+		result += `${printer.identifier(node.schemaname)}.`;
 	}
-	result += quoteIdent(node.relname ?? '');
+	result += printer.identifier(node.relname ?? '');
 	if (node.alias) {
-		result += ` AS ${quoteIdent(node.alias.aliasname ?? '')}`;
+		result += ` AS ${printer.identifier(node.alias.aliasname ?? '')}`;
 	}
 	return result;
 }
@@ -440,24 +479,24 @@ function deparseRangeVar(node: RangeVar): string {
 // Alias
 // ---------------------------------------------------------------------------
 
-function deparseAlias(node: Alias): string {
-	return quoteIdent(node.aliasname ?? '');
+function deparseAlias(node: Alias, printer: SqlPrinter): string {
+	return printer.identifier(node.aliasname ?? '');
 }
 
 // ---------------------------------------------------------------------------
 // ResTarget
 // ---------------------------------------------------------------------------
 
-function deparseResTarget(node: ResTarget): string {
+function deparseResTarget(node: ResTarget, printer: SqlPrinter): string {
 	if (node.val) {
-		const val = deparse(node.val);
+		const val = printer.node(node.val);
 		if (node.name) {
-			return `${val} AS ${quoteIdent(node.name)}`;
+			return `${val} AS ${printer.identifier(node.name)}`;
 		}
 		return val;
 	}
 	if (node.name) {
-		return quoteIdent(node.name);
+		return printer.identifier(node.name);
 	}
 	return '';
 }
@@ -466,26 +505,26 @@ function deparseResTarget(node: ResTarget): string {
 // A_Expr
 // ---------------------------------------------------------------------------
 
-function getOpName(node: A_Expr): string {
+function getOpName(node: A_Expr, printer: SqlPrinter): string {
 	if (!node.name || node.name.length === 0) return '';
 	const op = strNodeVal(node.name[node.name.length - 1]!);
 	if (node.name.length === 1) return op;
 	const qualifier = node.name
 		.slice(0, -1)
-		.map((part) => quoteIdent(strNodeVal(part)));
+		.map((part) => printer.identifier(strNodeVal(part)));
 	return `OPERATOR(${qualifier.join('.')}.${op})`;
 }
 
-function deparseAExpr(node: A_Expr): string {
+function deparseAExpr(node: A_Expr, printer: SqlPrinter): string {
 	const kind = node.kind;
-	const op = getOpName(node);
+	const op = getOpName(node, printer);
 
 	if (kind === 'AEXPR_OP') {
 		// Parenthesize nested A_Expr operands to preserve operator precedence.
 		// Custom operators have unknown precedence — wrap nested binary
 		// expressions to guarantee correct SQL semantics.
-		const leftRaw = node.lexpr ? deparse(node.lexpr) : '';
-		const rightRaw = node.rexpr ? deparse(node.rexpr) : '';
+		const leftRaw = node.lexpr ? printer.node(node.lexpr) : '';
+		const rightRaw = node.rexpr ? printer.node(node.rexpr) : '';
 		const left =
 			node.lexpr && 'A_Expr' in node.lexpr ? `(${leftRaw})` : leftRaw;
 		const right =
@@ -497,20 +536,20 @@ function deparseAExpr(node: A_Expr): string {
 	}
 
 	if (kind === 'AEXPR_OP_ANY') {
-		const left = node.lexpr ? deparse(node.lexpr) : '';
-		const right = node.rexpr ? deparse(node.rexpr) : '';
+		const left = node.lexpr ? printer.node(node.lexpr) : '';
+		const right = node.rexpr ? printer.node(node.rexpr) : '';
 		return `${left} ${op} ANY (${right})`;
 	}
 
 	if (kind === 'AEXPR_OP_ALL') {
-		const left = node.lexpr ? deparse(node.lexpr) : '';
-		const right = node.rexpr ? deparse(node.rexpr) : '';
+		const left = node.lexpr ? printer.node(node.lexpr) : '';
+		const right = node.rexpr ? printer.node(node.rexpr) : '';
 		return `${left} ${op} ALL (${right})`;
 	}
 
 	if (kind === 'AEXPR_DISTINCT') {
-		const leftRaw = node.lexpr ? deparse(node.lexpr) : '';
-		const rightRaw = node.rexpr ? deparse(node.rexpr) : '';
+		const leftRaw = node.lexpr ? printer.node(node.lexpr) : '';
+		const rightRaw = node.rexpr ? printer.node(node.rexpr) : '';
 		const left =
 			node.lexpr && 'A_Expr' in node.lexpr ? `(${leftRaw})` : leftRaw;
 		const right =
@@ -519,41 +558,41 @@ function deparseAExpr(node: A_Expr): string {
 	}
 
 	if (kind === 'AEXPR_BETWEEN' || kind === 'AEXPR_NOT_BETWEEN') {
-		const left = node.lexpr ? deparse(node.lexpr) : '';
+		const left = node.lexpr ? printer.node(node.lexpr) : '';
 		const listRec = node.rexpr as Record<string, unknown>;
 		const listInner = listRec.List as { items: Node[] } | undefined;
 		const items = listInner?.items ?? [];
-		const low = items[0] ? deparse(items[0]) : '';
-		const high = items[1] ? deparse(items[1]) : '';
+		const low = items[0] ? printer.node(items[0]) : '';
+		const high = items[1] ? printer.node(items[1]) : '';
 		const betweenOp = kind === 'AEXPR_BETWEEN' ? 'BETWEEN' : 'NOT BETWEEN';
 		return `${left} ${betweenOp} ${low} AND ${high}`;
 	}
 
 	if (kind === 'AEXPR_LIKE') {
-		const left = node.lexpr ? deparse(node.lexpr) : '';
-		const right = node.rexpr ? deparse(node.rexpr) : '';
+		const left = node.lexpr ? printer.node(node.lexpr) : '';
+		const right = node.rexpr ? printer.node(node.rexpr) : '';
 		const base =
 			op === '!~~' ? `${left} NOT LIKE ${right}` : `${left} LIKE ${right}`;
 		const escapeNode = (node as unknown as Record<string, unknown>).escape as
 			| import('@pgsql/types').Node
 			| undefined;
 		if (escapeNode) {
-			return `${base} ESCAPE ${deparse(escapeNode)}`;
+			return `${base} ESCAPE ${printer.node(escapeNode)}`;
 		}
 		return base;
 	}
 
 	if (kind === 'AEXPR_ILIKE') {
-		const left = node.lexpr ? deparse(node.lexpr) : '';
-		const right = node.rexpr ? deparse(node.rexpr) : '';
+		const left = node.lexpr ? printer.node(node.lexpr) : '';
+		const right = node.rexpr ? printer.node(node.rexpr) : '';
 		return op === '!~~*'
 			? `${left} NOT ILIKE ${right}`
 			: `${left} ILIKE ${right}`;
 	}
 
 	if (kind === 'AEXPR_IN') {
-		const left = node.lexpr ? deparse(node.lexpr) : '';
-		const right = node.rexpr ? deparse(node.rexpr) : '';
+		const left = node.lexpr ? printer.node(node.lexpr) : '';
+		const right = node.rexpr ? printer.node(node.rexpr) : '';
 		// Wrap List in parentheses for proper IN (...) syntax
 		const rightWrapped =
 			node.rexpr && 'List' in node.rexpr ? `(${right})` : right;
@@ -563,14 +602,14 @@ function deparseAExpr(node: A_Expr): string {
 	}
 
 	if (kind === 'AEXPR_NULLIF') {
-		const left = node.lexpr ? deparse(node.lexpr) : '';
-		const right = node.rexpr ? deparse(node.rexpr) : '';
+		const left = node.lexpr ? printer.node(node.lexpr) : '';
+		const right = node.rexpr ? printer.node(node.rexpr) : '';
 		return `NULLIF(${left}, ${right})`;
 	}
 
 	// Fallback
-	const left = node.lexpr ? deparse(node.lexpr) : '';
-	const right = node.rexpr ? deparse(node.rexpr) : '';
+	const left = node.lexpr ? printer.node(node.lexpr) : '';
+	const right = node.rexpr ? printer.node(node.rexpr) : '';
 	if (!left) return `${op} ${right}`;
 	return `${left} ${op} ${right}`;
 }
@@ -579,11 +618,11 @@ function deparseAExpr(node: A_Expr): string {
 // BoolExpr
 // ---------------------------------------------------------------------------
 
-function deparseBoolExpr(node: BoolExpr): string {
+function deparseBoolExpr(node: BoolExpr, printer: SqlPrinter): string {
 	const args = node.args ?? [];
 
 	if (node.boolop === 'NOT_EXPR') {
-		const arg = args[0] ? deparse(args[0]) : '';
+		const arg = args[0] ? printer.node(args[0]) : '';
 		return `NOT (${arg})`;
 	}
 
@@ -596,9 +635,9 @@ function deparseBoolExpr(node: BoolExpr): string {
 			'BoolExpr' in arg &&
 			(arg as { BoolExpr: { boolop: string } }).BoolExpr.boolop === 'OR_EXPR'
 		) {
-			return `(${nodeToStr(arg)})`;
+			return `(${printer.node(arg)})`;
 		}
-		return nodeToStr(arg);
+		return printer.node(arg);
 	});
 	return parts.join(sep);
 }
@@ -607,19 +646,47 @@ function deparseBoolExpr(node: BoolExpr): string {
 // FuncCall
 // ---------------------------------------------------------------------------
 
-function deparseFuncCall(node: FuncCall): string {
+function deparseFuncCall(node: FuncCall, printer: SqlPrinter): string {
+	// An unqualified coalesce(...) is the COALESCE expression of SQL's grammar,
+	// not a catalog function: "coalesce" quoted calls none (#1109). A name in
+	// another case is a quoted name of its own, and COALESCE takes one value
+	// or more, none of them named or `*`.
+	const only = node.funcname?.length === 1 ? node.funcname[0] : undefined;
+	if (
+		only !== undefined &&
+		'String' in only &&
+		only.String.sval === 'coalesce' &&
+		(node.args?.length ?? 0) > 0 &&
+		!(node.args ?? []).some(
+			(arg) =>
+				'NamedArgExpr' in arg ||
+				('ColumnRef' in arg &&
+					(arg.ColumnRef.fields ?? []).some((field) => 'A_Star' in field)),
+		) &&
+		!node.agg_star &&
+		!node.agg_distinct &&
+		!node.agg_order?.length &&
+		!node.agg_filter &&
+		!node.over
+	)
+		return deparseCoalesceExpr(
+			{ args: node.args ?? [] } as CoalesceExpr,
+			printer,
+		);
 	const nameParts = (node.funcname ?? []).map((n) => {
 		const r = n as Record<string, unknown>;
 		const k = Object.keys(r)[0]!;
 		if (k === 'String') {
-			return quoteIdent(String((r[k] as Record<string, unknown>).sval ?? ''));
+			return printer.identifier(
+				String((r[k] as Record<string, unknown>).sval ?? ''),
+			);
 		}
-		return deparse(n);
+		return printer.node(n);
 	});
 	const name = nameParts.join('.');
 
 	const overClause = node.over
-		? ` OVER (${deparseWindowDef(node.over as WindowDef)})`
+		? ` OVER (${deparseWindowDef(node.over as WindowDef, printer)})`
 		: '';
 
 	let argStr: string;
@@ -628,11 +695,11 @@ function deparseFuncCall(node: FuncCall): string {
 	} else {
 		const args = node.args ?? [];
 		const distinct = node.agg_distinct ? 'DISTINCT ' : '';
-		const argParts = args.map(nodeToStr);
+		const argParts = args.map(printer.node);
 
 		let orderByClause = '';
 		if (node.agg_order && node.agg_order.length > 0) {
-			orderByClause = ` ORDER BY ${node.agg_order.map(nodeToStr).join(', ')}`;
+			orderByClause = ` ORDER BY ${node.agg_order.map(printer.node).join(', ')}`;
 		}
 
 		argStr = `${distinct}${argParts.join(', ')}${orderByClause}`;
@@ -640,7 +707,7 @@ function deparseFuncCall(node: FuncCall): string {
 
 	let filterClause = '';
 	if (node.agg_filter) {
-		filterClause = ` FILTER (WHERE ${deparse(node.agg_filter)})`;
+		filterClause = ` FILTER (WHERE ${printer.node(node.agg_filter)})`;
 	}
 
 	return `${name}(${argStr})${filterClause}${overClause}`;
@@ -650,23 +717,29 @@ function deparseFuncCall(node: FuncCall): string {
 // CoalesceExpr
 // ---------------------------------------------------------------------------
 
-function deparseCoalesceExpr(node: CoalesceExpr): string {
-	const args = (node.args ?? []).map(nodeToStr);
+function deparseCoalesceExpr(node: CoalesceExpr, printer: SqlPrinter): string {
+	const args = (node.args ?? []).map(printer.node);
 	return `COALESCE(${args.join(', ')})`;
 }
 
-function deparseNullIfExpr(node: { args?: Node[] }): string {
+function deparseNullIfExpr(
+	node: { args?: Node[] },
+	printer: SqlPrinter,
+): string {
 	const args = node.args ?? [];
 	if (args.length !== 2) {
 		throw new Error(
 			`NullIfExpr requires exactly 2 arguments, got ${args.length}`,
 		);
 	}
-	return `NULLIF(${deparse(args[0]!)}, ${deparse(args[1]!)})`;
+	return `NULLIF(${printer.node(args[0]!)}, ${printer.node(args[1]!)})`;
 }
 
-function deparseMinMaxExpr(node: { op?: string; args?: Node[] }): string {
-	const args = (node.args ?? []).map(nodeToStr);
+function deparseMinMaxExpr(
+	node: { op?: string; args?: Node[] },
+	printer: SqlPrinter,
+): string {
+	const args = (node.args ?? []).map(printer.node);
 	const fn = node.op === 'IS_GREATEST' ? 'GREATEST' : 'LEAST';
 	return `${fn}(${args.join(', ')})`;
 }
@@ -675,20 +748,20 @@ function deparseMinMaxExpr(node: { op?: string; args?: Node[] }): string {
 // CaseExpr / CaseWhen
 // ---------------------------------------------------------------------------
 
-function deparseCaseExpr(node: CaseExpr): string {
+function deparseCaseExpr(node: CaseExpr, printer: SqlPrinter): string {
 	const parts: string[] = ['CASE'];
-	if (node.arg) parts.push(deparse(node.arg));
+	if (node.arg) parts.push(printer.node(node.arg));
 	for (const w of node.args ?? []) {
-		parts.push(deparse(w));
+		parts.push(printer.node(w));
 	}
-	if (node.defresult) parts.push(`ELSE ${deparse(node.defresult)}`);
+	if (node.defresult) parts.push(`ELSE ${printer.node(node.defresult)}`);
 	parts.push('END');
 	return parts.join(' ');
 }
 
-function deparseCaseWhen(node: CaseWhen): string {
-	const expr = node.expr ? deparse(node.expr) : '';
-	const result = node.result ? deparse(node.result) : '';
+function deparseCaseWhen(node: CaseWhen, printer: SqlPrinter): string {
+	const expr = node.expr ? printer.node(node.expr) : '';
+	const result = node.result ? printer.node(node.result) : '';
 	return `WHEN ${expr} THEN ${result}`;
 }
 
@@ -696,9 +769,9 @@ function deparseCaseWhen(node: CaseWhen): string {
 // TypeCast — always CAST(arg AS type) form
 // ---------------------------------------------------------------------------
 
-function deparseTypeCast(node: TypeCast): string {
-	const arg = node.arg ? deparse(node.arg) : '';
-	const typeName = node.typeName ? deparseTypeName(node.typeName) : '';
+function deparseTypeCast(node: TypeCast, printer: SqlPrinter): string {
+	const arg = node.arg ? printer.node(node.arg) : '';
+	const typeName = node.typeName ? deparseTypeName(node.typeName, printer) : '';
 	// Use :: shorthand for A_Const (string/int/bool literals) — matches pgsql-deparser
 	if (node.arg && 'A_Const' in (node.arg as Record<string, unknown>)) {
 		return `${arg}::${typeName}`;
@@ -706,7 +779,7 @@ function deparseTypeCast(node: TypeCast): string {
 	return `CAST(${arg} AS ${typeName})`;
 }
 
-function deparseTypeName(node: TypeName): string {
+function deparseTypeName(node: TypeName, printer: SqlPrinter): string {
 	const names = (node.names ?? [])
 		.map((n) => {
 			const r = n as Record<string, unknown>;
@@ -716,7 +789,7 @@ function deparseTypeName(node: TypeName): string {
 				if (sval === 'pg_catalog') return null;
 				return sval;
 			}
-			return deparse(n);
+			return printer.node(n);
 		})
 		.filter((v): v is string => v !== null && v !== undefined);
 
@@ -733,20 +806,26 @@ function deparseTypeName(node: TypeName): string {
 // NullTest
 // ---------------------------------------------------------------------------
 
-function deparseNullTest(node: NullTest): string {
-	const arg = node.arg ? deparse(node.arg) : '';
+function deparseNullTest(node: NullTest, printer: SqlPrinter): string {
+	const arg = node.arg ? printer.node(node.arg) : '';
 	if (node.nulltesttype === 'IS_NULL') {
 		return `${arg} IS NULL`;
 	}
 	return `${arg} IS NOT NULL`;
 }
 
+/** `IS` binds tighter than `NOT`, `AND` and `OR`: the operand is in parentheses. */
+function deparseBooleanTest(node: BooleanTest, printer: SqlPrinter): string {
+	const arg = node.arg ? printer.node(node.arg) : '';
+	return `(${arg}) ${node.booltesttype!.replaceAll('_', ' ')}`;
+}
+
 // ---------------------------------------------------------------------------
 // SubLink
 // ---------------------------------------------------------------------------
 
-function deparseSubLink(node: SubLink): string {
-	const subquery = node.subselect ? deparse(node.subselect) : '';
+function deparseSubLink(node: SubLink, printer: SqlPrinter): string {
+	const subquery = node.subselect ? printer.node(node.subselect) : '';
 
 	if (node.subLinkType === 'EXISTS_SUBLINK') {
 		return `EXISTS (${subquery})`;
@@ -754,8 +833,10 @@ function deparseSubLink(node: SubLink): string {
 
 	if (node.subLinkType === 'ANY_SUBLINK') {
 		if (node.testexpr && node.operName && node.operName.length > 0) {
-			const testExpr = deparse(node.testexpr);
+			const testExpr = printer.node(node.testexpr);
 			const op = strNodeVal(node.operName[0]!);
+			if (printer.membershipSubquery && op === '=')
+				return `${testExpr} IN (${subquery})`;
 			return `${testExpr} ${op} ANY (${subquery})`;
 		}
 		return `ANY (${subquery})`;
@@ -763,7 +844,7 @@ function deparseSubLink(node: SubLink): string {
 
 	if (node.subLinkType === 'ALL_SUBLINK') {
 		if (node.testexpr && node.operName && node.operName.length > 0) {
-			const testExpr = deparse(node.testexpr);
+			const testExpr = printer.node(node.testexpr);
 			const op = strNodeVal(node.operName[0]!);
 			return `${testExpr} ${op} ALL (${subquery})`;
 		}
@@ -791,22 +872,22 @@ const JOIN_TYPE_MAP: Record<string, string> = {
 	JOIN_ANTI: 'ANTI JOIN',
 };
 
-function deparseJoinExpr(node: JoinExpr): string {
-	const left = node.larg ? deparse(node.larg) : '';
+function deparseJoinExpr(node: JoinExpr, printer: SqlPrinter): string {
+	const left = node.larg ? printer.node(node.larg) : '';
 	const joinType = node.jointype
 		? (JOIN_TYPE_MAP[node.jointype] ?? 'JOIN')
 		: 'JOIN';
-	const right = node.rarg ? deparse(node.rarg) : '';
+	const right = node.rarg ? printer.node(node.rarg) : '';
 
 	let result = `${left} ${joinType} ${right}`;
 
 	if (node.quals) {
-		result += ` ON ${deparse(node.quals)}`;
+		result += ` ON ${printer.node(node.quals)}`;
 	}
 
 	if (node.alias) {
 		// When a JoinExpr has an outer alias, wrap the whole join in parens
-		result = `(${result}) ${quoteIdent(node.alias.aliasname ?? '')}`;
+		result = `(${result}) ${printer.identifier(node.alias.aliasname ?? '')}`;
 	}
 
 	return result;
@@ -816,8 +897,8 @@ function deparseJoinExpr(node: JoinExpr): string {
 // SortBy
 // ---------------------------------------------------------------------------
 
-function deparseSortBy(node: SortBy): string {
-	let result = node.node ? deparse(node.node) : '';
+function deparseSortBy(node: SortBy, printer: SqlPrinter): string {
+	let result = node.node ? printer.node(node.node) : '';
 
 	if (node.sortby_dir === 'SORTBY_ASC') {
 		result += ' ASC';
@@ -829,6 +910,9 @@ function deparseSortBy(node: SortBy): string {
 		result += ' NULLS FIRST';
 	} else if (node.sortby_nulls === 'SORTBY_NULLS_LAST') {
 		result += ' NULLS LAST';
+	} else if (printer.explicitNullOrder) {
+		result +=
+			node.sortby_dir === 'SORTBY_DESC' ? ' NULLS FIRST' : ' NULLS LAST';
 	}
 
 	return result;
@@ -897,17 +981,17 @@ function deparseFrameOptions(frameOptions: number): string {
 	return parts.join(' ');
 }
 
-function deparseWindowDef(node: WindowDef): string {
+function deparseWindowDef(node: WindowDef, printer: SqlPrinter): string {
 	const parts: string[] = [];
 
 	if (node.partitionClause && node.partitionClause.length > 0) {
 		parts.push(
-			`PARTITION BY ${node.partitionClause.map(nodeToStr).join(', ')}`,
+			`PARTITION BY ${node.partitionClause.map(printer.node).join(', ')}`,
 		);
 	}
 
 	if (node.orderClause && node.orderClause.length > 0) {
-		parts.push(`ORDER BY ${node.orderClause.map(nodeToStr).join(', ')}`);
+		parts.push(`ORDER BY ${node.orderClause.map(printer.node).join(', ')}`);
 	}
 
 	if (node.frameOptions !== undefined && node.frameOptions !== 0) {
@@ -922,25 +1006,30 @@ function deparseWindowDef(node: WindowDef): string {
 // CTEs
 // ---------------------------------------------------------------------------
 
-function deparseCommonTableExpr(node: CommonTableExpr): string {
+function deparseCommonTableExpr(
+	node: CommonTableExpr,
+	printer: SqlPrinter,
+): string {
 	const rec = node as unknown as Record<string, unknown>;
 	const cteName = String(rec.ctename ?? '');
 	const ctequery = rec.ctequery as Node | undefined;
 	const cteCols = node.aliascolnames;
 	const cycleClause = rec.cycle_clause as CTECycleClause | undefined;
 
-	let result = `${quoteIdent(cteName)} AS `;
+	let result = `${printer.identifier(cteName)} AS `;
 
 	if (cteCols && cteCols.length > 0) {
 		const cols = cteCols.map((c) => {
 			const r = c as Record<string, unknown>;
 			const k = Object.keys(r)[0]!;
 			if (k === 'String') {
-				return quoteIdent(String((r[k] as Record<string, unknown>).sval ?? ''));
+				return printer.identifier(
+					String((r[k] as Record<string, unknown>).sval ?? ''),
+				);
 			}
-			return deparse(c);
+			return printer.node(c);
 		});
-		result = `${quoteIdent(cteName)}(${cols.join(', ')}) AS `;
+		result = `${printer.identifier(cteName)}(${cols.join(', ')}) AS `;
 	}
 
 	if (node.ctematerialized === 'CTEMaterializeAlways')
@@ -948,16 +1037,16 @@ function deparseCommonTableExpr(node: CommonTableExpr): string {
 	else if (node.ctematerialized === 'CTEMaterializeNever')
 		result += 'NOT MATERIALIZED ';
 
-	result += `(${ctequery ? deparse(ctequery) : ''})`;
+	result += `(${ctequery ? printer.node(ctequery) : ''})`;
 
 	if (cycleClause) {
-		result += ` ${deparseCTECycleClause(cycleClause)}`;
+		result += ` ${deparseCTECycleClause(cycleClause, printer)}`;
 	}
 
 	return result;
 }
 
-function deparseWithClause(node: WithClause): string {
+function deparseWithClause(node: WithClause, printer: SqlPrinter): string {
 	const anyRecursiveCte = (node.ctes ?? []).some(
 		(cte) =>
 			(cte as { CommonTableExpr?: CommonTableExpr }).CommonTableExpr
@@ -965,11 +1054,14 @@ function deparseWithClause(node: WithClause): string {
 	);
 	const recursive =
 		node.recursive || anyRecursiveCte ? 'WITH RECURSIVE ' : 'WITH ';
-	const ctes = (node.ctes ?? []).map(nodeToStr).join(', ');
+	const ctes = (node.ctes ?? []).map(printer.node).join(', ');
 	return `${recursive}${ctes}`;
 }
 
-function deparseCTECycleClause(node: CTECycleClause): string {
+function deparseCTECycleClause(
+	node: CTECycleClause,
+	printer: SqlPrinter,
+): string {
 	const rec = node as unknown as Record<string, unknown>;
 	const colList = (rec.cycle_col_list ?? []) as Node[];
 	const markColumn = String(rec.cycle_mark_column ?? '');
@@ -980,13 +1072,15 @@ function deparseCTECycleClause(node: CTECycleClause): string {
 			const r = c as Record<string, unknown>;
 			const k = Object.keys(r)[0]!;
 			if (k === 'String') {
-				return quoteIdent(String((r[k] as Record<string, unknown>).sval ?? ''));
+				return printer.identifier(
+					String((r[k] as Record<string, unknown>).sval ?? ''),
+				);
 			}
-			return deparse(c);
+			return printer.node(c);
 		})
 		.join(', ');
 
-	return `CYCLE ${cols} SET ${quoteIdent(markColumn)} USING ${quoteIdent(pathColumn)}`;
+	return `CYCLE ${cols} SET ${printer.identifier(markColumn)} USING ${printer.identifier(pathColumn)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,7 +1095,12 @@ function deparseCTECycleClause(node: CTECycleClause): string {
 function setOperandNeedsParentheses(node: SelectStmt): boolean {
 	const op = (node as { op?: string }).op;
 	return (
-		(op !== undefined && op !== 'SETOP_NONE') ||
+		(op !== undefined && op !== 'SETOP_NONE') || setOperandHasLocalClauses(node)
+	);
+}
+
+function setOperandHasLocalClauses(node: SelectStmt): boolean {
+	return (
 		(node.sortClause?.length ?? 0) > 0 ||
 		Boolean(node.limitCount) ||
 		Boolean(node.limitOffset) ||
@@ -1010,12 +1109,25 @@ function setOperandNeedsParentheses(node: SelectStmt): boolean {
 	);
 }
 
-function deparseSetOperand(node: SelectStmt): string {
-	const sql = deparseSelectStmt(node);
+function isPlainUnionAll(node: SelectStmt): boolean {
+	return (
+		node.op === 'SETOP_UNION' &&
+		node.all === true &&
+		!setOperandHasLocalClauses(node)
+	);
+}
+
+function deparseSetOperand(
+	node: SelectStmt,
+	printer: SqlPrinter,
+	flattenUnionAll: boolean,
+): string {
+	const sql = deparseSelectStmt(node, printer);
+	if (flattenUnionAll && isPlainUnionAll(node)) return sql;
 	return setOperandNeedsParentheses(node) ? `(${sql})` : sql;
 }
 
-function deparseSelectStmt(node: SelectStmt): string {
+function deparseSelectStmt(node: SelectStmt, printer: SqlPrinter): string {
 	const rec = node as unknown as Record<string, unknown>;
 	const op = rec.op as string | undefined;
 
@@ -1024,8 +1136,10 @@ function deparseSelectStmt(node: SelectStmt): string {
 		const larg = rec.larg as SelectStmt | undefined;
 		const rarg = rec.rarg as SelectStmt | undefined;
 		const all = rec.all as boolean | undefined;
-		const left = larg ? deparseSetOperand(larg) : '';
-		const right = rarg ? deparseSetOperand(rarg) : '';
+		const flattenUnionAll =
+			printer.flatUnionAll === true && isPlainUnionAll(node);
+		const left = larg ? deparseSetOperand(larg, printer, flattenUnionAll) : '';
+		const right = rarg ? deparseSetOperand(rarg, printer, flattenUnionAll) : '';
 		let setOp: string;
 		switch (op) {
 			case 'SETOP_UNION':
@@ -1044,11 +1158,13 @@ function deparseSelectStmt(node: SelectStmt): string {
 		const tail: string[] = [];
 		const setSort = node.sortClause ?? [];
 		if (setSort.length > 0)
-			tail.push(`ORDER BY ${setSort.map(nodeToStr).join(', ')}`);
-		if (node.limitCount) tail.push(`LIMIT ${deparse(node.limitCount)}`);
-		if (node.limitOffset) tail.push(`OFFSET ${deparse(node.limitOffset)}`);
+			tail.push(`ORDER BY ${setSort.map(printer.node).join(', ')}`);
+		if (node.limitCount) tail.push(`LIMIT ${printer.node(node.limitCount)}`);
+		else if (node.limitOffset && printer.offsetWithoutLimit)
+			tail.push(printer.offsetWithoutLimit);
+		if (node.limitOffset) tail.push(`OFFSET ${printer.node(node.limitOffset)}`);
 		const body = [`${left} ${setOp} ${right}`, ...tail].join(' ');
-		return setWith ? `${deparseWithClause(setWith)} ${body}` : body;
+		return setWith ? `${deparseWithClause(setWith, printer)} ${body}` : body;
 	}
 
 	// VALUES clause
@@ -1057,7 +1173,7 @@ function deparseSelectStmt(node: SelectStmt): string {
 		const rows = valuesLists.map((row) => {
 			const rowRec = row as Record<string, unknown>;
 			const items = (rowRec.List as { items: Node[] } | undefined)?.items ?? [];
-			return `(${items.map(nodeToStr).join(', ')})`;
+			return `(${items.map(printer.node).join(', ')})`;
 		});
 		return `VALUES ${rows.join(', ')}`;
 	}
@@ -1067,7 +1183,7 @@ function deparseSelectStmt(node: SelectStmt): string {
 	// WITH clause
 	const withClause = rec.withClause as WithClause | undefined;
 	if (withClause) {
-		parts.push(deparseWithClause(withClause));
+		parts.push(deparseWithClause(withClause, printer));
 	}
 
 	// SELECT [DISTINCT]
@@ -1075,7 +1191,7 @@ function deparseSelectStmt(node: SelectStmt): string {
 	let selectKeyword = 'SELECT';
 	if (distinctClause !== undefined) {
 		if (Array.isArray(distinctClause) && distinctClause.length > 0) {
-			const cols = distinctClause.map(nodeToStr).join(', ');
+			const cols = distinctClause.map(printer.node).join(', ');
 			selectKeyword = `SELECT DISTINCT ON (${cols})`;
 		} else {
 			selectKeyword = 'SELECT DISTINCT';
@@ -1086,51 +1202,53 @@ function deparseSelectStmt(node: SelectStmt): string {
 	// Target list
 	const targetList = node.targetList ?? [];
 	if (targetList.length > 0) {
-		parts.push(targetList.map(nodeToStr).join(', '));
+		parts.push(targetList.map(printer.node).join(', '));
 	}
 
 	// FROM clause
 	const fromClause = node.fromClause ?? [];
 	if (fromClause.length > 0) {
-		parts.push(`FROM ${fromClause.map(nodeToStr).join(', ')}`);
+		parts.push(`FROM ${fromClause.map(printer.node).join(', ')}`);
 	}
 
 	// WHERE
 	if (node.whereClause) {
-		parts.push(`WHERE ${deparse(node.whereClause)}`);
+		parts.push(`WHERE ${printer.node(node.whereClause)}`);
 	}
 
 	// GROUP BY
 	const groupClause = node.groupClause ?? [];
 	if (groupClause.length > 0) {
-		parts.push(`GROUP BY ${groupClause.map(nodeToStr).join(', ')}`);
+		parts.push(`GROUP BY ${groupClause.map(printer.node).join(', ')}`);
 	}
 
 	// HAVING
 	if (node.havingClause) {
-		parts.push(`HAVING ${deparse(node.havingClause)}`);
+		parts.push(`HAVING ${printer.node(node.havingClause)}`);
 	}
 
 	// ORDER BY
 	const sortClause = node.sortClause ?? [];
 	if (sortClause.length > 0) {
-		parts.push(`ORDER BY ${sortClause.map(nodeToStr).join(', ')}`);
+		parts.push(`ORDER BY ${sortClause.map(printer.node).join(', ')}`);
 	}
 
 	// LIMIT
 	if (node.limitCount) {
-		parts.push(`LIMIT ${deparse(node.limitCount)}`);
+		parts.push(`LIMIT ${printer.node(node.limitCount)}`);
+	} else if (node.limitOffset && printer.offsetWithoutLimit) {
+		parts.push(printer.offsetWithoutLimit);
 	}
 
 	// OFFSET
 	if (node.limitOffset) {
-		parts.push(`OFFSET ${deparse(node.limitOffset)}`);
+		parts.push(`OFFSET ${printer.node(node.limitOffset)}`);
 	}
 
 	// FOR UPDATE / SHARE locking clause
 	const lockingClause = node.lockingClause ?? [];
 	for (const lc of lockingClause) {
-		parts.push(deparse(lc));
+		parts.push(printer.node(lc));
 	}
 
 	return parts.join(' ');
@@ -1140,13 +1258,13 @@ function deparseSelectStmt(node: SelectStmt): string {
 // InsertStmt
 // ---------------------------------------------------------------------------
 
-function deparseInsertStmt(node: InsertStmt): string {
+function deparseInsertStmt(node: InsertStmt, printer: SqlPrinter): string {
 	const parts: string[] = node.withClause
-		? [deparseWithClause(node.withClause), 'INSERT INTO']
+		? [deparseWithClause(node.withClause, printer), 'INSERT INTO']
 		: ['INSERT INTO'];
 
 	if (node.relation) {
-		parts.push(deparseRangeVar(node.relation));
+		parts.push(deparseRangeVar(node.relation, printer));
 	}
 
 	if (node.cols && node.cols.length > 0) {
@@ -1155,14 +1273,14 @@ function deparseInsertStmt(node: InsertStmt): string {
 			// Format 1: { ResTarget: { name: "col" } }  (ast-helpers.ts)
 			if ('ResTarget' in r) {
 				const rt = r.ResTarget as ResTarget | undefined;
-				return quoteIdent(rt?.name ?? '');
+				return printer.identifier(rt?.name ?? '');
 			}
 			// Format 2: { String: { sval: "col" } }  (upsert.ts)
 			if ('String' in r) {
 				const s = r.String as Record<string, unknown> | undefined;
-				return quoteIdent(String(s?.sval ?? ''));
+				return printer.identifier(String(s?.sval ?? ''));
 			}
-			return deparse(c);
+			return printer.node(c);
 		});
 		parts.push(`(${cols.join(', ')})`);
 	}
@@ -1176,16 +1294,18 @@ function deparseInsertStmt(node: InsertStmt): string {
 	}
 
 	if (node.selectStmt) {
-		parts.push(deparse(node.selectStmt));
+		parts.push(printer.node(node.selectStmt));
 	}
 
 	if (node.onConflictClause) {
-		parts.push(`ON CONFLICT ${deparseOnConflictClause(node.onConflictClause)}`);
+		parts.push(
+			`ON CONFLICT ${deparseOnConflictClause(node.onConflictClause, printer)}`,
+		);
 	}
 
 	const returningExprs = node.returningClause?.exprs ?? [];
 	if (returningExprs.length > 0) {
-		parts.push(`RETURNING ${returningExprs.map(nodeToStr).join(', ')}`);
+		parts.push(`RETURNING ${returningExprs.map(printer.node).join(', ')}`);
 	}
 
 	return parts.join(' ');
@@ -1195,13 +1315,13 @@ function deparseInsertStmt(node: InsertStmt): string {
 // UpdateStmt
 // ---------------------------------------------------------------------------
 
-function deparseUpdateStmt(node: UpdateStmt): string {
+function deparseUpdateStmt(node: UpdateStmt, printer: SqlPrinter): string {
 	const parts: string[] = node.withClause
-		? [deparseWithClause(node.withClause), 'UPDATE']
+		? [deparseWithClause(node.withClause, printer), 'UPDATE']
 		: ['UPDATE'];
 
 	if (node.relation) {
-		parts.push(deparseRangeVar(node.relation));
+		parts.push(deparseRangeVar(node.relation, printer));
 	}
 
 	const setItems = (node.targetList ?? []).map((t) => {
@@ -1209,23 +1329,23 @@ function deparseUpdateStmt(node: UpdateStmt): string {
 			| ResTarget
 			| undefined;
 		const name = rt?.name ?? '';
-		const val = rt?.val ? deparse(rt.val) : '';
-		return `${quoteIdent(name)} = ${val}`;
+		const val = rt?.val ? printer.node(rt.val) : '';
+		return `${printer.identifier(name)} = ${val}`;
 	});
 	parts.push(`SET ${setItems.join(',')}`);
 
 	const fromClause = node.fromClause ?? [];
 	if (fromClause.length > 0) {
-		parts.push(`FROM ${fromClause.map(nodeToStr).join(', ')}`);
+		parts.push(`FROM ${fromClause.map(printer.node).join(', ')}`);
 	}
 
 	if (node.whereClause) {
-		parts.push(`WHERE ${deparse(node.whereClause)}`);
+		parts.push(`WHERE ${printer.node(node.whereClause)}`);
 	}
 
 	const returningExprs = node.returningClause?.exprs ?? [];
 	if (returningExprs.length > 0) {
-		parts.push(`RETURNING ${returningExprs.map(nodeToStr).join(', ')}`);
+		parts.push(`RETURNING ${returningExprs.map(printer.node).join(', ')}`);
 	}
 
 	return parts.join(' ');
@@ -1235,28 +1355,28 @@ function deparseUpdateStmt(node: UpdateStmt): string {
 // DeleteStmt
 // ---------------------------------------------------------------------------
 
-function deparseDeleteStmt(node: DeleteStmt): string {
+function deparseDeleteStmt(node: DeleteStmt, printer: SqlPrinter): string {
 	const parts: string[] = node.withClause
-		? [deparseWithClause(node.withClause), 'DELETE FROM']
+		? [deparseWithClause(node.withClause, printer), 'DELETE FROM']
 		: ['DELETE FROM'];
 
 	if (node.relation) {
-		parts.push(deparseRangeVar(node.relation));
+		parts.push(deparseRangeVar(node.relation, printer));
 	}
 
 	const usingClause = (node as unknown as Record<string, unknown>)
 		.usingClause as Node[] | undefined;
 	if (usingClause && usingClause.length > 0) {
-		parts.push(`USING ${usingClause.map(nodeToStr).join(', ')}`);
+		parts.push(`USING ${usingClause.map(printer.node).join(', ')}`);
 	}
 
 	if (node.whereClause) {
-		parts.push(`WHERE ${deparse(node.whereClause)}`);
+		parts.push(`WHERE ${printer.node(node.whereClause)}`);
 	}
 
 	const returningExprs = node.returningClause?.exprs ?? [];
 	if (returningExprs.length > 0) {
-		parts.push(`RETURNING ${returningExprs.map(nodeToStr).join(', ')}`);
+		parts.push(`RETURNING ${returningExprs.map(printer.node).join(', ')}`);
 	}
 
 	return parts.join(' ');
@@ -1266,11 +1386,14 @@ function deparseDeleteStmt(node: DeleteStmt): string {
 // OnConflictClause
 // ---------------------------------------------------------------------------
 
-function deparseOnConflictClause(node: OnConflictClause): string {
+function deparseOnConflictClause(
+	node: OnConflictClause,
+	printer: SqlPrinter,
+): string {
 	const parts: string[] = [];
 
 	if (node.infer) {
-		parts.push(deparseInferClause(node.infer));
+		parts.push(deparseInferClause(node.infer, printer));
 	}
 
 	if (node.action === 'ONCONFLICT_NOTHING') {
@@ -1281,13 +1404,13 @@ function deparseOnConflictClause(node: OnConflictClause): string {
 				| ResTarget
 				| undefined;
 			const name = rt?.name ?? '';
-			const val = rt?.val ? deparse(rt.val) : '';
-			return `${quoteIdent(name)} = ${val}`;
+			const val = rt?.val ? printer.node(rt.val) : '';
+			return `${printer.identifier(name)} = ${val}`;
 		});
 		parts.push(`DO UPDATE SET ${setItems.join(', ')}`);
 
 		if (node.whereClause) {
-			parts.push(`WHERE ${deparse(node.whereClause)}`);
+			parts.push(`WHERE ${printer.node(node.whereClause)}`);
 		}
 	}
 
@@ -1299,9 +1422,9 @@ function deparseOnConflictClause(node: OnConflictClause): string {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-function deparseInferClause(node: InferClause): string {
+function deparseInferClause(node: InferClause, printer: SqlPrinter): string {
 	if (node.conname) {
-		return `ON CONSTRAINT ${quoteIdent(node.conname)}`;
+		return `ON CONSTRAINT ${printer.identifier(node.conname)}`;
 	}
 	const indexElems = node.indexElems ?? [];
 	let result = '';
@@ -1310,14 +1433,14 @@ function deparseInferClause(node: InferClause): string {
 			const ie = (e as Record<string, unknown>).IndexElem as
 				| IndexElem
 				| undefined;
-			return ie ? deparseIndexElem(ie) : deparse(e);
+			return ie ? deparseIndexElem(ie, printer) : printer.node(e);
 		});
 		result = `(${cols.join(', ')})`;
 	}
 	// Partial-index predicate for ON CONFLICT: emit WHERE <expr> after the column list.
 	// e.g. ON CONFLICT (col) WHERE active = true DO UPDATE ...
 	if (node.whereClause) {
-		const where = deparse(node.whereClause as Node);
+		const where = printer.node(node.whereClause as Node);
 		result = result ? `${result} WHERE ${where}` : `WHERE ${where}`;
 	}
 	return result;
@@ -1327,12 +1450,12 @@ function deparseInferClause(node: InferClause): string {
 // IndexElem
 // ---------------------------------------------------------------------------
 
-function deparseIndexElem(node: IndexElem): string {
+function deparseIndexElem(node: IndexElem, printer: SqlPrinter): string {
 	if (node.name) {
-		return quoteIdent(node.name);
+		return printer.identifier(node.name);
 	}
 	if (node.expr) {
-		return deparse(node.expr);
+		return printer.node(node.expr);
 	}
 	return '';
 }
@@ -1341,7 +1464,10 @@ function deparseIndexElem(node: IndexElem): string {
 // RangeFunction  (e.g. unnest(...) [WITH ORDINALITY] AS alias(col1, col2))
 // ---------------------------------------------------------------------------
 
-function deparseRangeFunction(node: Record<string, unknown>): string {
+function deparseRangeFunction(
+	node: Record<string, unknown>,
+	printer: SqlPrinter,
+): string {
 	const functions = (node.functions ?? []) as Node[];
 	const ordinality = node.ordinality as boolean | undefined;
 	const alias = node.alias as Record<string, unknown> | undefined;
@@ -1355,9 +1481,9 @@ function deparseRangeFunction(node: Record<string, unknown>): string {
 				| undefined;
 			// First item is the function call, rest are def elements
 			const funcNode = items?.[0];
-			return funcNode ? deparse(funcNode) : '';
+			return funcNode ? printer.node(funcNode) : '';
 		}
-		return deparse(f);
+		return printer.node(f);
 	});
 
 	let result = funcParts.join(', ');
@@ -1370,26 +1496,26 @@ function deparseRangeFunction(node: Record<string, unknown>): string {
 	if (definitions.length > 0) {
 		const columns = definitions.map(
 			({ ColumnDef: column }) =>
-				`${quoteIdent(column.colname ?? '')} ${deparseTypeName(column.typeName!)}`,
+				`${printer.identifier(column.colname ?? '')} ${deparseTypeName(column.typeName!, printer)}`,
 		);
-		const name = alias ? quoteIdent(String(alias.aliasname ?? '')) : '';
+		const name = alias ? printer.identifier(String(alias.aliasname ?? '')) : '';
 		return `${result} AS ${name}(${columns.join(', ')})`;
 	}
 
 	if (alias) {
 		const aliasname = String(alias.aliasname ?? '');
-		result += ` AS ${quoteIdent(aliasname)}`;
+		result += ` AS ${printer.identifier(aliasname)}`;
 
 		const colnames = (alias.colnames ?? []) as Node[];
 		if (colnames.length > 0) {
 			const cols = colnames.map((c) => {
 				const cr = c as Record<string, unknown>;
 				if ('String' in cr) {
-					return quoteIdent(
+					return printer.identifier(
 						String((cr.String as Record<string, unknown>).sval ?? ''),
 					);
 				}
-				return deparse(c);
+				return printer.node(c);
 			});
 			result += `(${cols.join(', ')})`;
 		}
@@ -1402,18 +1528,21 @@ function deparseRangeFunction(node: Record<string, unknown>): string {
 // RangeSubselect  (e.g. LATERAL (SELECT ...) AS alias)
 // ---------------------------------------------------------------------------
 
-function deparseRangeSubselect(node: Record<string, unknown>): string {
+function deparseRangeSubselect(
+	node: Record<string, unknown>,
+	printer: SqlPrinter,
+): string {
 	const lateral = node.lateral as boolean | undefined;
 	const subquery = node.subquery as Node | undefined;
 	const alias = node.alias as Record<string, unknown> | undefined;
 
 	const prefix = lateral ? 'LATERAL ' : '';
-	const subStr = subquery ? deparse(subquery) : '';
+	const subStr = subquery ? printer.node(subquery) : '';
 	let result = `${prefix}(${subStr})`;
 
 	if (alias) {
 		const aliasname = String(alias.aliasname ?? '');
-		result += ` AS ${quoteIdent(aliasname)}`;
+		result += ` AS ${printer.identifier(aliasname)}`;
 	}
 
 	return result;
@@ -1437,7 +1566,10 @@ const WAIT_POLICY_MAP: Record<string, string> = {
 	LockWaitError: 'NOWAIT',
 };
 
-function deparseLockingClause(node: LockingClause): string {
+function deparseLockingClause(
+	node: LockingClause,
+	printer: SqlPrinter,
+): string {
 	const parts: string[] = [];
 
 	const strength = node.strength
@@ -1447,7 +1579,7 @@ function deparseLockingClause(node: LockingClause): string {
 
 	const lockedRels = node.lockedRels ?? [];
 	if (lockedRels.length > 0) {
-		const tables = lockedRels.map(nodeToStr).join(', ');
+		const tables = lockedRels.map(printer.node).join(', ');
 		parts.push(`OF ${tables}`);
 	}
 
@@ -1463,11 +1595,14 @@ function deparseLockingClause(node: LockingClause): string {
 // ClosePortalStmt
 // ---------------------------------------------------------------------------
 
-function deparseClosePortalStmt(node: ClosePortalStmt): string {
+function deparseClosePortalStmt(
+	node: ClosePortalStmt,
+	printer: SqlPrinter,
+): string {
 	const rec = node as unknown as Record<string, unknown>;
 	const portalname = rec.portalname as string | undefined;
 	if (portalname) {
-		return `CLOSE ${quoteIdent(portalname)}`;
+		return `CLOSE ${printer.identifier(portalname)}`;
 	}
 	return 'CLOSE ALL';
 }
@@ -1476,16 +1611,19 @@ function deparseClosePortalStmt(node: ClosePortalStmt): string {
 // List (used in BETWEEN rexpr etc.)
 // ---------------------------------------------------------------------------
 
-function deparseListNode(node: { items?: Node[] }): string {
-	return (node.items ?? []).map(nodeToStr).join(', ');
+function deparseListNode(
+	node: { items?: Node[] },
+	printer: SqlPrinter,
+): string {
+	return (node.items ?? []).map(printer.node).join(', ');
 }
 
 // ---------------------------------------------------------------------------
 // A_ArrayExpr (ARRAY[...])
 // ---------------------------------------------------------------------------
 
-function deparseArrayExpr(node: A_ArrayExpr): string {
-	const elements = (node.elements ?? []).map(nodeToStr);
+function deparseArrayExpr(node: A_ArrayExpr, printer: SqlPrinter): string {
+	const elements = (node.elements ?? []).map(printer.node);
 	return `ARRAY[${elements.join(', ')}]`;
 }
 
@@ -1493,13 +1631,16 @@ function deparseArrayExpr(node: A_ArrayExpr): string {
 // DeclareCursorStmt
 // ---------------------------------------------------------------------------
 
-function deparseDeclareCursorStmt(node: DeclareCursorStmt): string {
+function deparseDeclareCursorStmt(
+	node: DeclareCursorStmt,
+	printer: SqlPrinter,
+): string {
 	const rec = node as unknown as Record<string, unknown>;
 	const portalname = String(rec.portalname ?? '');
 	const query = rec.query as Node | undefined;
 	const opts = (rec.options as number | undefined) ?? 0;
 
-	const parts: string[] = ['DECLARE', quoteIdent(portalname)];
+	const parts: string[] = ['DECLARE', printer.identifier(portalname)];
 
 	if (opts & 0x0001) parts.push('BINARY');
 	if (opts & 0x0002) parts.push('SCROLL');
@@ -1510,7 +1651,7 @@ function deparseDeclareCursorStmt(node: DeclareCursorStmt): string {
 	if (opts & 0x0010) parts.push('WITH HOLD');
 
 	parts.push('FOR');
-	if (query) parts.push(deparse(query));
+	if (query) parts.push(printer.node(query));
 
 	return parts.join(' ');
 }
@@ -1526,7 +1667,7 @@ const FETCH_DIR_MAP: Record<string, string> = {
 	FETCH_RELATIVE: 'RELATIVE',
 };
 
-function deparseFetchStmt(node: FetchStmt): string {
+function deparseFetchStmt(node: FetchStmt, printer: SqlPrinter): string {
 	const rec = node as unknown as Record<string, unknown>;
 	const direction = String(rec.direction ?? '');
 	const howMany = rec.howMany;
@@ -1567,7 +1708,7 @@ function deparseFetchStmt(node: FetchStmt): string {
 			}
 	}
 
-	parts.push(`FROM ${quoteIdent(portalname)}`);
+	parts.push(`FROM ${printer.identifier(portalname)}`);
 
 	return parts.join(' ');
 }

@@ -134,6 +134,51 @@ describe('verify (via compareSchemata)', () => {
 		).toEqual([[type, severity, change.details]]);
 	});
 
+	it.each([
+		[
+			undefined,
+			'Column "users"."id" is an identity column, which a schema file cannot declare',
+		],
+		['always', 'Change identity of "id" to always'],
+	] as const)(
+		'reports a live identity without suggesting its removal (declared: %s)',
+		(identity, message) => {
+			const users = (live: 'always' | 'byDefault' | undefined) =>
+				makeModel([
+					[
+						'users',
+						makeTable({
+							name: 'users',
+							columns: [
+								{
+									name: 'id',
+									type: 'integer',
+									nullable: false,
+									...(live === undefined ? {} : { identity: live }),
+								},
+							],
+							primaryKey: 'id',
+						}),
+					],
+				]);
+			const result = verifyFromDiff(
+				compareSchemata(users(identity), users('byDefault')),
+				[],
+				[],
+			);
+			expect(result.valid).toBe(true);
+			expect(result.issues).toEqual([
+				{
+					type: 'identity_mismatch',
+					severity: 'warning',
+					table: 'users',
+					column: 'id',
+					message,
+				},
+			]);
+		},
+	);
+
 	describe('table-level drift', () => {
 		it('should detect missing table in database', () => {
 			const schemaModel = makeModel([
@@ -842,7 +887,7 @@ describe('formatVerifyResult', () => {
 
 		const output = formatVerifyResult(result);
 
-		expect(output).toContain('✅ Schema matches database');
+		expect(output.split('\n')[0]).toBe('✅ Schema matches database');
 		expect(output).toContain('Tables in schema: 2');
 		expect(output).toContain('Tables in database: 2');
 	});
@@ -859,7 +904,7 @@ describe('formatVerifyResult', () => {
 
 		const output = formatVerifyResult(result);
 
-		expect(output).toContain('❌ Schema drift detected');
+		expect(output.split('\n')[0]).toBe('❌ Schema drift detected');
 		expect(output).toContain('1 error(s)');
 	});
 
@@ -875,7 +920,8 @@ describe('formatVerifyResult', () => {
 
 		const output = formatVerifyResult(result);
 
-		expect(output).toContain('✅ Schema matches database');
+		expect(result.valid).toBe(true);
+		expect(output.split('\n')[0]).toBe('⚠️  Schema drift detected (no errors)');
 		expect(output).toContain('1 warning(s)');
 	});
 });

@@ -67,7 +67,7 @@ params.equals: [true]
 # ─────────────────────────────────────────
 --- query: 7
 success: true
-sql.equals: SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'email', __t__.email, 'bio', __t__.bio, 'createdAt', __t__.created_at) ORDER BY __t__.id ASC NULLS LAST) FROM authors AS __t__ WHERE __t__.id = posts.author_id), '[]'::json) AS author_json FROM posts
+sql.equals: SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'email', __t__.email, 'bio', __t__.bio, 'createdAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.created_at, NULL)) AS oid), __t__.created_at) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM authors AS __t__ WHERE __t__.id = posts.author_id), '[]'::json) AS author_json FROM posts
 
 # ─────────────────────────────────────────
 # Query 8: posts | select *, author.* | flat

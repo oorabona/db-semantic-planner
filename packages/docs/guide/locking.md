@@ -179,8 +179,8 @@ Two transactions can deadlock if they each hold a lock the other wants. Rules to
 `LockIntent` carries only `strength` and `waitPolicy`; there is no `OF table` parameter in the builder. The
 adapter decides the scope from the query's FROM:
 
-- **With an include rendered as a join** — `include(rel, { join: 'left' })` or `'inner'`, or the `lateral` and
-  `cte` include strategies — on a table root, the lock names the root table alone (`FOR UPDATE OF jobs`): neither
+- **With an include rendered as a join** — `include(rel, { join: 'left' })` or `'inner'`, or the `lateral`
+  include strategy — on a table root, the lock names the root table alone (`FOR UPDATE OF jobs`): neither
   the included rows nor any other joined table, manual joins included, are locked. The name is unqualified, also
   under `withSchema()`. When the root is a batch, the lock is refused, whatever else is joined. A default include
   read through a `json_agg` subquery adds no join and follows the rules below.
@@ -194,6 +194,12 @@ A table that stays on the nullable side of a manual `LEFT JOIN` cannot be locked
 or has no `OF` at all. A `WHERE` condition that rejects NULL on that table (`u.id = 2`) lets PostgreSQL plan the
 join as an inner one, and the lock is then taken on both tables. To lock only some of the tables of a join, restructure the query: issue a separate locking `SELECT`
 on the target table first, then join the already-locked IDs.
+
+### Locks in an NQL program that writes
+
+A read that an NQL program binds before a write, and reads again after it, cannot have an array column, an `order by`
+and a row lock together. The program is refused and rolled back: see
+[the example and what to write](../nql/index.md#an-array-in-an-ordered-and-locked-binding).
 
 ### Locks and set operations
 

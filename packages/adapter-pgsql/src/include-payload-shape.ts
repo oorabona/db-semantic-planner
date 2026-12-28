@@ -15,11 +15,13 @@ import {
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import { truncateIdentifier } from './column-metadata.js';
 import { chosenRelationColumnAlias } from './handlers/include/json-agg.js';
+import { keepsValueInJson } from './included-values.js';
 import {
 	jsonAggContainerShape,
 	resolveJsonAggColumnReadHandling,
 } from './json-agg-read-handling.js';
 import type { PlanDecision } from './plan-decision.js';
+import { resultSlotForOutput } from './projection-envelope.js';
 import {
 	assertProjectedJsonContainerCanBeAggregated,
 	requireRelationTargetColumn,
@@ -292,7 +294,7 @@ export function resolveIncludePayloadShapes(
 			!flatPaths.has(path)
 		)
 			throw new Error(
-				`Include ${d.intentPath ?? path}(${path}) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.`,
+				`Include ${d.intentPath ?? path}(${path}) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.`,
 			);
 		const intent = plan.executableIntent ?? plan.intent;
 		if (
@@ -411,6 +413,29 @@ export function resolveIncludePayloadShapes(
 				descriptor?.requestedRead?.option === undefined
 					? { ...handling, outputKey: publicKey }
 					: undefined;
+			// Inside JSON, the declaration decides how the value travels.
+			const producer = descriptor
+				? descriptor.source.kind === 'modelColumn' &&
+					descriptor.shape.kind === 'scalar'
+					? (descriptor.producerColumn ??
+						model
+							?.getTable(descriptor.source.table)
+							?.columns.find(
+								({ name }) =>
+									name === (descriptor.source as { column: string }).column,
+							))
+					: undefined
+				: declared;
+			const typedCell =
+				(strategy === 'json_agg' || strategy === 'cte') &&
+				readHandling === undefined &&
+				(descriptor?.requestedRead !== undefined ||
+					producer === undefined ||
+					!keepsValueInJson(producer))
+					? descriptor
+						? resultSlotForOutput(descriptor)
+						: {}
+					: undefined;
 			columns.push({
 				logicalName,
 				physicalName,
@@ -424,6 +449,7 @@ export function resolveIncludePayloadShapes(
 									: `${path}.${publicKey}`,
 							),
 				...(readHandling && { readHandling }),
+				...(typedCell && { typedCell }),
 			});
 		}
 		const children: IncludePayloadShape[] = [];
@@ -454,20 +480,26 @@ export function resolveIncludePayloadShapes(
 			!flatPaths.has(path) &&
 			(d.emptyProjection || columns.length > 0 || children.length > 0)
 		) {
-			const key = toColumnList(table?.primaryKey)[0];
+			// The rows of a CTE owe nothing to the table's primary key. The column
+			// that joins them is not null in a row that is there.
+			const key = toColumnList(
+				target.cteName === undefined ? table?.primaryKey : d.targetColumn,
+			)[0];
 			const physicalName = key
 				? identifierText(
 						requireRelationTargetColumn(
 							target,
 							queryLocal(key),
-							'presence key',
+							target.cteName === undefined ? 'presence key' : 'join key',
 							path,
 						)?.outputKey ??
-							resolveDeclaredIdentifier(
-								deps.declaredNames,
-								deps.dbCasing ?? 'preserve',
-								{ kind: 'column', table: tableName, column: key },
-							),
+							(target.cteName === undefined
+								? resolveDeclaredIdentifier(
+										deps.declaredNames,
+										deps.dbCasing ?? 'preserve',
+										{ kind: 'column', table: tableName, column: key },
+									)
+								: queryLocal(key)),
 					)
 				: undefined;
 			presence = { outputLabel: '', ...(physicalName && { physicalName }) };
@@ -540,6 +572,7 @@ export function resolveIncludePayloadShapes(
 			),
 			columns,
 			children,
+			valuesRead: true,
 			...(presence && { presence }),
 		};
 		resolved.set(path, shape);

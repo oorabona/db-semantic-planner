@@ -2536,7 +2536,7 @@ update users set active = ${true} where id in (new_user) | select id`.all();
 		expect(() => {
 			nql`insert into users set name = ${'Alice'} | bind new_user
 users | select id`.dump();
-		}).toThrow(/must include a `returning` clause/);
+		}).toThrow(/but returns no rows\. Add '\| select <columns>' before/);
 	});
 
 	it('fails loud when a later statement references a non-projected mutation binding column', () => {

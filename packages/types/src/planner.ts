@@ -30,6 +30,7 @@ export type DecisionType =
 	| 'filter-strategy'
 	| 'join-type'
 	| 'include-strategy'
+	/** Not produced: no relation is lifted into a CTE. */
 	| 'cte-extraction'
 	| 'ambiguity'
 	| 'recursive-cte'
@@ -130,7 +131,7 @@ export interface PlanWarning {
 // ============================================================================
 
 export interface CTEDefinition {
-	/** CTE name (used in WITH clause) */
+	/** Name in the report; the statement names its CTEs itself */
 	readonly name: string;
 
 	/** Purpose of this CTE */
@@ -163,6 +164,8 @@ export interface IncludePayloadShape {
 	readonly table: string;
 	readonly isToOne: boolean;
 	readonly outputLabel: string;
+	/** The adapter returns the values already read: hydration only places them. */
+	readonly valuesRead?: true;
 	/** Private null-extension witness; never a public payload key. */
 	readonly presence?: {
 		readonly outputLabel: string;
@@ -174,6 +177,8 @@ export interface IncludePayloadShape {
 		readonly publicKey: string;
 		readonly outputLabel: string;
 		readonly readHandling?: NestedOutputReadHandling;
+		/** Adapter-owned: the value travels with its database type, read this way. */
+		readonly typedCell?: Readonly<Record<string, unknown>>;
 	}[];
 	readonly privateFields?: readonly {
 		readonly role: 'node' | 'parent' | 'depth';
@@ -207,7 +212,7 @@ export interface PlanReport {
 	/** Warnings about the plan */
 	readonly warnings: readonly PlanWarning[];
 
-	/** CTEs to be extracted */
+	/** One entry for each self-referential relation that recursive includes read */
 	readonly ctes: readonly CTEDefinition[];
 
 	/** Original intent (for reference) */
@@ -252,14 +257,16 @@ export interface PlanOptions {
 	forceJoinType?: 'left' | 'inner';
 
 	/**
-	 * Enable CTE extraction for repeated subqueries
-	 * @default true
+	 * Changes neither the plan nor the SQL: a relation that several conditions read is
+	 * not lifted into a CTE. Like every plan option, it bypasses the compile cache.
+	 * @deprecated Remove it.
 	 */
 	enableCTEs?: boolean;
 
 	/**
-	 * Threshold for CTE extraction (min references)
-	 * @default 2
+	 * Changes neither the plan nor the SQL: a relation that several conditions read is
+	 * not lifted into a CTE. Like every plan option, it bypasses the compile cache.
+	 * @deprecated Remove it.
 	 */
 	cteThreshold?: number;
 
@@ -272,8 +279,13 @@ export interface PlanOptions {
 	/**
 	 * Default include strategy for relations when set to 'auto'.
 	 * - 'join': Use JOIN (single query, database optimizes) - RECOMMENDED for to-one
-	 * - 'cte': Use CTE-based include (good for recursive/hierarchical)
-	 * - 'lateral': Use LATERAL JOIN (PostgreSQL) / CROSS APPLY (MSSQL)
+	 * - 'cte': refused when it is the strategy selected for a non-recursive
+	 *   include (an explicit join or a relation hint is selected before this
+	 *   default); an include node whose own strategy is 'flat' does not apply
+	 *   it (NQL `| flat` marks every node), and recursive includes use 'cte'
+	 *   regardless
+	 * - 'lateral': Use LATERAL JOIN (PostgreSQL) / CROSS APPLY (MSSQL); a nested
+	 *   to-many include repeats the root row (#1987)
 	 * - 'json_agg': Use JSON aggregation (PostgreSQL/MySQL/DuckDB)
 	 * - 'auto': Smart selection based on relation type + dialect capabilities
 	 * Applies only to non-recursive includes. Recursive includes always use 'cte',

@@ -53,14 +53,14 @@ describe('#877 recursive include boundaries', () => {
 					children_json: [
 						{
 							id: '2',
-							parentId: '1',
+							parentId: 1n,
 							__dbsp_node: '2',
 							__dbsp_parent: '1',
 							__dbsp_depth: 1,
 						},
 						{
 							id: '3',
-							parentId: '2',
+							parentId: 2n,
 							__dbsp_node: '3',
 							__dbsp_parent: '2',
 							__dbsp_depth: 2,

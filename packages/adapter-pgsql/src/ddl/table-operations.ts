@@ -9,7 +9,7 @@ import type {
 	TruncateOptions,
 	VacuumOptions,
 } from '@dbsp/core';
-import { validateDbTypeName, validateSqlExpression } from '../validate.js';
+import { validateDbTypeName, validateSchemaExpression } from '../validate.js';
 import { formatSqlDefault, quoteIdent } from './phases/utils.js';
 
 // S-2: quoteIdentifier now delegates to quoteIdent (validates + double-quotes).
@@ -48,8 +48,8 @@ export function generateVacuumSQL(
 
 // M-6: formatDefault is now a thin alias for the shared formatSqlDefault from phases/utils.
 // The duplicate implementations have been consolidated.
-function formatDefault(value: unknown): string {
-	return formatSqlDefault(value, 'table-operations default');
+function formatDefault(value: unknown, schema: string): string {
+	return formatSqlDefault(value, 'table-operations default', schema);
 }
 
 export function generateAlterColumnSQL(
@@ -75,7 +75,7 @@ export function generateAlterColumnSQL(
 					`ALTER COLUMN USING: expression must be a plain string, got ${typeof using}.`,
 				);
 			}
-			validateSqlExpression(using, 'ALTER COLUMN USING expression');
+			validateSchemaExpression(using, 'ALTER COLUMN USING expression');
 			statements.push(`${prefix} TYPE ${safeType} USING ${using}`);
 		} else {
 			statements.push(`${prefix} TYPE ${safeType}`);
@@ -88,7 +88,7 @@ export function generateAlterColumnSQL(
 	}
 	if (options.setDefault !== undefined) {
 		statements.push(
-			`${prefix} SET DEFAULT ${formatDefault(options.setDefault)}`,
+			`${prefix} SET DEFAULT ${formatDefault(options.setDefault, schemaName)}`,
 		);
 	}
 	if (options.dropDefault === true) {

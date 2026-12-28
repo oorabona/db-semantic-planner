@@ -31,6 +31,7 @@ const {
 	const instance = {
 		init: vi.fn().mockResolvedValue(undefined),
 		destroy: vi.fn().mockResolvedValue(undefined),
+		mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 		submit: vi.fn().mockResolvedValue(undefined),
 		on: vi.fn().mockReturnValue(vi.fn()),
 		getState: vi.fn().mockReturnValue({ outputMode: 'json' }),
@@ -380,10 +381,7 @@ describe('[CODEX-4] continuation lines do not inflate results', () => {
 		mockEngineInstance.getState.mockReturnValue({ outputMode: 'json' });
 	});
 
-	it('3-line input where line 1 is continuation → 2 results not 3', async () => {
-		// Line 'from users \\' is a backslash-continuation line.
-		// The engine accumulates it without emitting any events.
-		// Lines 2 and 3 emit query-result events.
+	it('submits a continued statement once, as one text', async () => {
 		let callIdx = 0;
 		let storedCb: ((event: unknown) => void) | undefined;
 		mockEngineInstance.on.mockImplementation((cb) => {
@@ -392,15 +390,11 @@ describe('[CODEX-4] continuation lines do not inflate results', () => {
 			return vi.fn();
 		});
 
-		mockEngineInstance.submit.mockImplementation(async (query) => {
-			if (query === 'from users \\') {
-				// Continuation line: no events emitted (engine accumulates internally)
-			} else {
-				storedCb?.({
-					type: 'query-result',
-					result: { sql: 'SELECT 1', params: [] },
-				});
-			}
+		mockEngineInstance.submit.mockImplementation(async () => {
+			storedCb?.({
+				type: 'query-result',
+				result: { sql: 'SELECT 1', params: [] },
+			});
 		});
 
 		const result = await executeBatch(
@@ -409,10 +403,12 @@ describe('[CODEX-4] continuation lines do not inflate results', () => {
 			}),
 		);
 
-		// 'from users \\' emits 0 events → skipped (no synthetic result)
-		// 'where id = 1' and 'from posts' each emit 1 event → 2 results
 		expect(result.results).toHaveLength(2);
-		expect(result.results[0]!.query).toBe('where id = 1');
+		expect(result.results[0]!.query).toBe('from users \nwhere id = 1');
+		expect(mockEngineInstance.submit.mock.calls).toEqual([
+			['from users \nwhere id = 1'],
+			['from posts'],
+		]);
 		expect(result.results[1]!.query).toBe('from posts');
 	});
 
@@ -457,7 +453,7 @@ describe('[CODEX-5] .exit/.quit terminates batch loop', () => {
 		mockEngineInstance.getState.mockReturnValue({ outputMode: 'json' });
 	});
 
-	it('SELECT 1 → .exit → SELECT 2: second SELECT never runs', async () => {
+	it('reports the statement after .exit as not run', async () => {
 		let callIdx = 0;
 		let storedCb: ((event: unknown) => void) | undefined;
 		mockEngineInstance.on.mockImplementation((cb) => {
@@ -484,8 +480,11 @@ describe('[CODEX-5] .exit/.quit terminates batch loop', () => {
 
 		// SELECT 2 must never have been submitted
 		expect(mockEngineInstance.submit).not.toHaveBeenCalledWith('SELECT 2');
-		// Results: SELECT 1 + .exit = 2 (no SELECT 2)
-		expect(result.results).toHaveLength(2);
+		expect(result.results.map(({ query, status }) => [query, status])).toEqual([
+			['SELECT 1', 'compiled'],
+			['.exit', 'executed'],
+			['SELECT 2', 'not-run'],
+		]);
 	});
 
 	it('.quit also terminates the batch loop', async () => {
@@ -512,7 +511,10 @@ describe('[CODEX-5] .exit/.quit terminates batch loop', () => {
 		);
 
 		expect(mockEngineInstance.submit).not.toHaveBeenCalledWith('SELECT 1');
-		expect(result.results).toHaveLength(1); // .quit result only
+		expect(result.results.map(({ query, status }) => [query, status])).toEqual([
+			['.quit', 'executed'],
+			['SELECT 1', 'not-run'],
+		]);
 	});
 });
 
@@ -712,12 +714,7 @@ describe('[M3] text output: labels use result.query (not queries array index)', 
 		consoleErrorSpy.mockRestore();
 	});
 
-	it('label shows result.query not queries[i] when continuation line precedes normal query', async () => {
-		// Regression for M3: queries = ['from users \\', 'where id = 1', 'from posts']
-		// After CODEX-4, the continuation line emits no events → results array has
-		// 2 entries (not 3). The old loop `queries[i]` at i=0 would label the first
-		// result with 'from users \\' instead of the actual coalesced query text
-		// stored in result.query.
+	it('labels a continued statement with its whole text', async () => {
 		let callIdx = 0;
 		let storedCb: ((event: unknown) => void) | undefined;
 		mockEngineInstance.on.mockImplementation((cb) => {
@@ -726,16 +723,11 @@ describe('[M3] text output: labels use result.query (not queries array index)', 
 			return vi.fn();
 		});
 
-		// Simulate: continuation line emits nothing; following lines emit their query text
-		mockEngineInstance.submit.mockImplementation(async (query: string) => {
-			if (query === 'from users \\') {
-				// no events — continuation accumulation
-			} else {
-				storedCb?.({
-					type: 'query-result',
-					result: { sql: 'SELECT 1', params: [] },
-				});
-			}
+		mockEngineInstance.submit.mockImplementation(async () => {
+			storedCb?.({
+				type: 'query-result',
+				result: { sql: 'SELECT 1', params: [] },
+			});
 		});
 
 		await runBatchMode(
@@ -749,18 +741,10 @@ describe('[M3] text output: labels use result.query (not queries array index)', 
 		const logLines = consoleLogSpy.mock.calls.flat() as string[];
 		const labelLines = logLines.filter((l) => l.startsWith('\n> '));
 
-		// Must have exactly 2 labels (the 2 executable queries, not 3)
-		expect(labelLines).toHaveLength(2);
-
-		// Labels must reflect the actual query text from the result, not the
-		// queries array. result.query for these two results is 'where id = 1'
-		// and 'from posts' (as returned by mapEventsToBatchResult which receives
-		// the query param from the executeBatch loop).
-		expect(labelLines[0]).toBe('\n> where id = 1');
-		expect(labelLines[1]).toBe('\n> from posts');
-
-		// The continuation line text must NOT appear as a label
-		expect(labelLines.join(' ')).not.toContain('from users \\');
+		expect(labelLines).toEqual([
+			'\n> from users \nwhere id = 1',
+			'\n> from posts',
+		]);
 	});
 
 	it.each([

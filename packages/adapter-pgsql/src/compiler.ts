@@ -89,10 +89,15 @@ import {
 	guardArrayFamilyBranchValue,
 	guardInferredArrayValue,
 } from './column-array-null-guard.js';
+import {
+	type CompilerDialect,
+	POSTGRES_COMPILER_DIALECT,
+} from './compiler-dialect.js';
 import { compileCondition } from './condition-compiler.js';
 import {
 	canonicalDbTypeParts,
 	catalogTypeFromDeclaration,
+	isDeclaredEnumType,
 	normalizeIdentifierForComparison,
 	renderColumnDbType,
 	serialTransportType,
@@ -101,7 +106,6 @@ import {
 } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import { declaredColumnName } from './declared-name-resolver.js';
-import { deparseQuoted } from './deparse.js';
 import { assertDialectCapability } from './dialect-capabilities.js';
 import {
 	compileExpressionIntent,
@@ -110,6 +114,7 @@ import {
 import {
 	exactNumberNode,
 	isExactNumber,
+	numericLiteralNode,
 } from './handlers/expression/numeric-literal.js';
 import { bindParameter } from './handlers/expression/param-value.js';
 import { buildRecursiveScalarSubquery } from './handlers/expression/pseudo.js';
@@ -147,6 +152,7 @@ import {
 } from './handlers/types.js';
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { compileValue } from './handlers/where/utils.js';
+import { emitsJsonDocument } from './json-array-cells.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { inheritedOutput } from './projection-envelope.js';
@@ -512,6 +518,7 @@ export type CompiledTargetRecord = {
 		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
+		readonly jsonDocument?: true;
 	};
 	readonly unnamed?: true;
 	readonly transportName?: string;
@@ -569,6 +576,24 @@ function fieldRead(
 	return js === undefined ? {} : { bigint: js, decimal: js };
 }
 
+function payloadColumnByLabel(
+	shape: IncludePayloadShape,
+	label: string,
+):
+	| {
+			readonly table: string;
+			readonly column: IncludePayloadShape['columns'][number];
+	  }
+	| undefined {
+	const column = shape.columns.find(({ outputLabel }) => outputLabel === label);
+	if (column !== undefined) return { table: shape.table, column };
+	for (const child of shape.children) {
+		const found = payloadColumnByLabel(child, label);
+		if (found !== undefined) return found;
+	}
+	return undefined;
+}
+
 function nestedIncludeSlots(
 	children: readonly IncludePayloadShape[],
 ): readonly import('./result-projection.js').NestedIncludeSlot[] {
@@ -618,6 +643,8 @@ function cursorTransport(
 			keepsDistinctness?: true;
 	  }
 	| undefined {
+	// A declared enum can share its name with a built-in type.
+	if (isDeclaredEnumType(declaration)) return undefined;
 	const physical = renderColumnDbType(declaration);
 	const { base, isArray } = splitDbType(physical);
 	if (isArray) return undefined;
@@ -798,6 +825,7 @@ function maxParamRefNumber(value: unknown): number {
 const CURSOR_PAGE = queryLocal('__dbsp_page');
 
 export interface CompilerOptions {
+	readonly compilerDialect?: CompilerDialect;
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly dbCasing?: import('@dbsp/types').DbCasing;
 	readonly schema?: string;
@@ -808,7 +836,6 @@ export interface CompilerOptions {
 	readonly deriveFkColumnName?: FkColumnDerivation;
 	/** ModelIR for type-aware parameter casting in WHERE clauses */
 	readonly model?: import('@dbsp/types').ModelIR;
-	readonly typeLookupModel?: import('@dbsp/types').ModelIR | undefined;
 	/** Query-local CTE/binding names that must not be schema-qualified. */
 	readonly bindingNames?: BindingNameRegistry;
 	readonly scope?: QueryScope;
@@ -818,13 +845,13 @@ export interface CompilerOptions {
 }
 
 export class PlanCompiler {
+	private readonly compilerDialect: CompilerDialect;
 	private readonly declaredNames: DeclaredNameResolver | undefined;
 	private readonly dbCasing: import('@dbsp/types').DbCasing;
 	private readonly schema: string | undefined;
 	private readonly defaultPk: string;
 	private readonly deriveFk: FkColumnDerivation;
 	private readonly model: import('@dbsp/types').ModelIR | undefined;
-	private readonly typeLookupModel: import('@dbsp/types').ModelIR | undefined;
 	private readonly dialectCapabilities: DialectCapabilities | undefined;
 	private readonly bindingNames: BindingNameRegistry | undefined;
 	private readonly scope: QueryScope | undefined;
@@ -858,6 +885,8 @@ export class PlanCompiler {
 	private keylessJoinProjections = new Map<string, Node[]>();
 	/** CTE nodes from include handlers (e.g., CTE strategy) */
 	private pendingCtes: Node[] = [];
+	/** Targets whose value is a JSON list of related rows built by this compiler. */
+	private readonly relatedListTargets = new WeakSet<Node>();
 	/** Local aliases for binding relation-column scalar subqueries. */
 	private bindingRelationColumnSubqueryIndex = 0;
 	/**
@@ -890,13 +919,13 @@ export class PlanCompiler {
 	private targetRecordByNode = new WeakMap<object, CompiledTargetRecord>();
 
 	constructor(options: CompilerOptions = {}) {
+		this.compilerDialect = options.compilerDialect ?? POSTGRES_COMPILER_DIALECT;
 		this.declaredNames = options.declaredNames;
 		this.dbCasing = options.dbCasing ?? 'preserve';
 		this.schema = options.schema ?? undefined;
 		this.defaultPk = options.defaultPkColumnName ?? DEFAULT_PK_COLUMN;
 		this.deriveFk = options.deriveFkColumnName ?? defaultFkDerivation;
 		this.model = options.model ?? undefined;
-		this.typeLookupModel = options.typeLookupModel;
 		this.dialectCapabilities = options.dialectCapabilities;
 		this.bindingNames = options.bindingNames;
 		this.scope = options.scope;
@@ -927,7 +956,6 @@ export class PlanCompiler {
 				relationTargetProjections: this.relationTargetProjections,
 			}),
 			...(this.model != null && { model: this.model }),
-			typeLookupModel: this.typeLookupModel,
 			compileCustomFnFilter: buildCustomFnFilter,
 		} as HandlerCompilerContext;
 	}
@@ -1237,7 +1265,7 @@ export class PlanCompiler {
 			ast = this.wrapSelectInCount(ast);
 		}
 
-		const sql = deparseQuoted(ast);
+		const sql = this.compilerDialect.render(ast, this.state.parameters);
 
 		return {
 			sql,
@@ -1299,6 +1327,7 @@ export class PlanCompiler {
 			...(this.declaredNames !== undefined && {
 				declaredNames: this.declaredNames,
 			}),
+			compilerDialect: this.compilerDialect,
 			rootTable: plan.rootTable,
 			dbCasing: this.dbCasing,
 			...(plan.enclosingRanges && {
@@ -1338,7 +1367,6 @@ export class PlanCompiler {
 				relationTargetProjections: this.relationTargetProjections,
 			}),
 			...(this.model != null && { model: this.model }),
-			typeLookupModel: this.typeLookupModel,
 			...(plan.rootsResolved && { rootsResolved: true }),
 			...this.conditionIndexes(plan),
 			...(this.nestedSelectCompiler !== undefined && {
@@ -1766,9 +1794,13 @@ export class PlanCompiler {
 						table: fields.through!,
 					})
 				: undefined;
-			const junctionSchema = hasCompleteManyToManyProof
-				? this.schemaForRangeVar(plan, fields.through!)
-				: undefined;
+			// The junction is written by its physical name: a binding of its name
+			// in the model alone does not stand in its place.
+			const junctionSchema =
+				junctionTable === undefined
+					? undefined
+					: (this.schemaForRangeVar(plan, fields.through!) ??
+						this.schemaForRangeVar(plan, identifierText(junctionTable)));
 			if (hasCompleteManyToManyProof) {
 				const throughTarget = resolveRelationTarget(
 					queryLocal(fields.through!),
@@ -1974,8 +2006,9 @@ export class PlanCompiler {
 					if (!('value' in record)) {
 						throw new Error('NQL literal expression requires a value');
 					}
-					return isExactNumber(record.value)
-						? exactNumberNode(record.value)
+					if (isExactNumber(record.value)) return exactNumberNode(record.value);
+					return typeof record.value === 'number'
+						? numericLiteralNode(record.value)
 						: compileValue(record.value, state);
 
 				case 'function': {
@@ -2297,6 +2330,7 @@ export class PlanCompiler {
 				}),
 				...requestedReadOf(inherited),
 				...(inherited.arrayFamily && { arrayFamily: true }),
+				...(inherited.jsonDocument && { jsonDocument: true }),
 			};
 		}
 		if (binding.logicalTable === undefined) return undefined;
@@ -2423,6 +2457,7 @@ export class PlanCompiler {
 							shape: { kind: 'scalar', cardinality: 'one' },
 							...(nativeArrayType !== undefined && { nativeArrayType }),
 							...(arrayFamily && { arrayFamily: true }),
+							...(emitsJsonDocument(value) && { jsonDocument: true }),
 						},
 					};
 		if (fields?.at(-1) && 'A_Star' in fields.at(-1)!) {
@@ -2761,12 +2796,15 @@ export class PlanCompiler {
 							plan,
 							this.dialectCapabilities,
 						);
-						targetList.push({
+						const target: Node = {
 							ResTarget: {
 								val: node,
 								...(decision.alias ? { name: decision.alias } : {}),
 							},
-						});
+						};
+						if (trusted.cardinality === 'many')
+							this.relatedListTargets.add(target);
+						targetList.push(target);
 						break;
 					}
 					if (this.isNqlBindingRoot(plan)) {
@@ -2860,6 +2898,7 @@ export class PlanCompiler {
 			precompiled ?? this.compileIncludeViaHandler(decision, plan);
 		if (includeResult.targets) {
 			for (const target of includeResult.targets) {
+				if (decision.choice === 'json_agg') this.relatedListTargets.add(target);
 				targetList.push(target);
 				const fields = (
 					target as {
@@ -2945,15 +2984,15 @@ export class PlanCompiler {
 				const name = (target as { ResTarget?: { name?: string } }).ResTarget
 					?.name;
 				if (name !== undefined) {
-					const column = shape?.columns.find(
-						(candidate) => candidate.outputLabel === name,
-					);
+					// A lateral include also emits the columns of its nested includes.
+					const owned = shape && payloadColumnByLabel(shape, name);
+					const column = owned?.column;
 					const handling = column?.readHandling;
 					const sourceTarget =
-						shape === undefined
+						owned === undefined
 							? undefined
 							: resolveRelationTarget(
-									queryLocal(shape.table),
+									queryLocal(owned.table),
 									this.createHandlerContext(plan),
 								);
 					const inherited =
@@ -2964,7 +3003,7 @@ export class PlanCompiler {
 					const physical =
 						sourceTarget?.cteName === undefined && column !== undefined
 							? this.model
-									?.getTable(shape!.table)
+									?.getTable(owned!.table)
 									?.columns.find(
 										(candidate) => candidate.name === column.logicalName,
 									)
@@ -2979,6 +3018,9 @@ export class PlanCompiler {
 										shape: inherited.shape,
 										...(inherited.producerColumn && {
 											producerColumn: inherited.producerColumn,
+										}),
+										...(inherited.jsonDocument && {
+											jsonDocument: true as const,
 										}),
 										...(inherited.agreedConversion && {
 											agreedConversion: inherited.agreedConversion,
@@ -2996,7 +3038,7 @@ export class PlanCompiler {
 								? {
 										descriptor: {
 											outputKey: name,
-											source: modelColumnReadSource(shape!.table, physical),
+											source: modelColumnReadSource(owned!.table, physical),
 											shape: { kind: 'scalar', cardinality: 'one' },
 											producerColumn: physical,
 										},
@@ -3312,7 +3354,10 @@ export class PlanCompiler {
 	 * range core gave the decision, when there is one.
 	 */
 	private compileFieldRef(field: string, table: string | undefined): Node {
-		const ctx = this.handlerCtx();
+		const own = this.handlerCtx();
+		const fields = own.statementRanges?.fields;
+		const ctx = fields ? { ...own, statementRanges: fields } : own;
+		if (field.includes('.')) fields?.refuseSourceName(field);
 		return table === undefined || field.includes('.')
 			? expressionNamedColumnRef(field, ctx)
 			: expressionQualifiedColumnRef(field, table, ctx);
@@ -3331,7 +3376,15 @@ export class PlanCompiler {
 	 * Mirrors GROUP BY relation-alias resolution while preserving unqualified
 	 * DISTINCT ON columns as unqualified references.
 	 */
-	private compileDistinctOnColumn(column: string): Node {
+	private compileDistinctOnColumn(
+		column: string,
+		targets: readonly Node[],
+	): Node {
+		const alias = this.compilerDialect.compileDistinctOnAlias?.(
+			column,
+			targets,
+		);
+		if (alias) return alias;
 		return column.includes('.')
 			? this.compileFieldRef(column, undefined)
 			: expressionUnqualifiedColumnRef(column, this.handlerCtx());
@@ -3376,7 +3429,7 @@ export class PlanCompiler {
 		}
 
 		// Row-level locking (E15: FOR UPDATE/SHARE/etc.)
-		if (plan.lock) {
+		if (plan.lock && this.compilerDialect.emitRowLocks !== false) {
 			assertDialectCapability(
 				this.dialectCapabilities,
 				'supportsRowLevelLocks',
@@ -3753,6 +3806,72 @@ export class PlanCompiler {
 		};
 	}
 
+	/**
+	 * Read the lists of related rows as `jsonb`: SELECT DISTINCT compares every
+	 * value of a row, and PostgreSQL has no equality for `json`.
+	 */
+	private compareRelatedLists(targets: readonly Node[]): void {
+		for (const target of targets) {
+			if (!this.relatedListTargets.has(target)) continue;
+			const { ResTarget } = target as { ResTarget: { val: Node } };
+			ResTarget.val = typeCast(ResTarget.val, 'pg_catalog.jsonb');
+		}
+	}
+
+	/**
+	 * A relation of a binding is read through the binding's column that keys
+	 * it. Under a group by, PostgreSQL refuses that column unless it is
+	 * grouped, and a binding has no key that decides it; the reader did not
+	 * write it, so the refusal names it (#2178).
+	 */
+	private refuseUngroupedBindingRelations(
+		plan: SimplifiedPlanReport,
+		decisions: readonly PlanDecision[],
+		groupBy: readonly Node[],
+	): void {
+		if (groupBy.length === 0 || !this.isNqlBindingRoot(plan)) return;
+		for (const decision of decisions) {
+			let relation: string | undefined;
+			let columns: readonly string[] = [];
+			if (decision.type === 'selectRelationColumn') {
+				const trusted = getTrustedNqlRelationFilterFields(decision);
+				if (trusted?.selectedColumn === undefined) continue;
+				relation = Array.isArray(trusted.relation)
+					? trusted.relation[0]
+					: (trusted.relation as string);
+				columns = trusted.sourceColumn;
+			} else if (
+				decision.type === 'includeStrategy' &&
+				decision.choice !== 'join' &&
+				decision.sourceTable === plan.rootTable
+			) {
+				// A join reads the key in its ON clause, not in a subquery.
+				relation = decision.relationName;
+				const key = decision.sourceColumn ?? [];
+				columns = typeof key === 'string' ? [key] : key;
+			} else continue;
+			for (const column of columns) {
+				// The correlation reads this exact column of the binding's range.
+				const grouped = groupBy.some((group) => {
+					const address = columnAddress(group);
+					return (
+						address.length === 2 &&
+						address[0] === plan.rootTable &&
+						address[1] === column
+					);
+				});
+				if (grouped) continue;
+				// A group by reads a dot as a path, so a dotted name needs a new one.
+				const advice = column.includes('.')
+					? 'Bind it under a name without a dot, and add that name to the group by.'
+					: `Add ${/^[A-Za-z_][A-Za-z0-9_]*$/.test(column) ? column : `"${column.replaceAll('"', '""')}"`} to the group by.`;
+				throw new Error(
+					`'${relation}' of the binding '${plan.rootTable}' is read by '${column}', which is not in the group by. ${advice}`,
+				);
+			}
+		}
+	}
+
 	private compileSelect(plan: SimplifiedPlanReport): Node {
 		const decisions = mergeDuplicateJoinIncludeDecisions(
 			plan.decisions,
@@ -3895,7 +4014,7 @@ export class PlanCompiler {
 				case 'distinctOn':
 					if (decision.columns && decision.columns.length > 0) {
 						distinct = decision.columns.map((col) =>
-							this.compileDistinctOnColumn(col as string),
+							this.compileDistinctOnColumn(col as string, targetList),
 						);
 					}
 					break;
@@ -3903,6 +4022,8 @@ export class PlanCompiler {
 		}
 
 		flushRootWhere();
+		this.refuseUngroupedBindingRelations(plan, decisions, groupBy);
+		if (distinct === true) this.compareRelatedLists(targetList);
 
 		const having = plan.rawHaving
 			? this.compilePositionCondition(

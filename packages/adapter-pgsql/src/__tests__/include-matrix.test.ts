@@ -107,18 +107,25 @@ function makeModel(composite: boolean) {
 	).model;
 }
 const models = [makeModel(false), makeModel(true)];
-/** A fake driver returns the actual transport labels, including presence and conversions. */
+/** Rows as the adapter returns them: transport labels, presence, values already read. */
 function fakeRows(shapes: readonly IncludePayloadShape[]) {
 	const row: Record<string, unknown> = { id: 1 };
-	const value = (column: IncludePayloadShape['columns'][number]) =>
+	// The shards hold the text form of the outputs that hydration leaves alone.
+	const value = (
+		column: IncludePayloadShape['columns'][number],
+		shape: IncludePayloadShape,
+	) =>
 		column.logicalName === 'amount'
-			? '42'
+			? shape.outputMode === 'flat' ||
+				(shape.strategy === 'cte' && !shape.recursive)
+				? '42'
+				: 42
 			: column.logicalName === 'name'
 				? 'child'
 				: 2;
 	const json = (shape: IncludePayloadShape): Record<string, unknown> => {
 		const object: Record<string, unknown> = Object.fromEntries(
-			shape.columns.map((column) => [column.publicKey, value(column)]),
+			shape.columns.map((column) => [column.publicKey, value(column, shape)]),
 		);
 		for (const field of shape.privateFields ?? [])
 			object[field.jsonKey] =
@@ -131,13 +138,19 @@ function fakeRows(shapes: readonly IncludePayloadShape[]) {
 			row[shape.outputLabel] = JSON.stringify([json(shape)]);
 		else {
 			for (const column of shape.columns)
-				row[column.outputLabel] = value(column);
+				row[column.outputLabel] = value(column, shape);
 			if (shape.presence) row[shape.presence.outputLabel] = 2;
 			for (const child of shape.children) populate(child);
 		}
 	};
 	for (const shape of shapes) populate(shape);
 	return [row];
+}
+/** The shards omit the flag that every payload of this adapter carries. */
+function recordedPayload(shape: IncludePayloadShape): IncludePayloadShape {
+	const { valuesRead, ...recorded } = shape;
+	if (!valuesRead) throw new Error(`Payload '${shape.path}' is not read`);
+	return { ...recorded, children: shape.children.map(recordedPayload) };
 }
 type Entry = {
 	case: string;
@@ -235,8 +248,9 @@ const record = (
 		}
 		sql = compiled.sql;
 		params = compiled.parameters;
-		payloads = compiled.hydrationPlan?.includePayloads ?? [];
-		rows = fakeRows(payloads);
+		const shapes = compiled.hydrationPlan?.includePayloads ?? [];
+		payloads = shapes.map(recordedPayload);
+		rows = fakeRows(shapes);
 		const hydrator = new ResultHydrator(model, p.rootTable);
 		hydrator.hydrateJsonAggIncludes(rows, p, compiled);
 		hydrator.hydrateJoinIncludes(rows, p, compiled);

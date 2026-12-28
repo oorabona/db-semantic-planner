@@ -36,6 +36,7 @@ import {
 	pgPrimaryKeyName,
 	pgUniqueConstraintName,
 } from '../physical-model/index.js';
+import type { PgObservedKeyOptions } from '../physical-model/observed-constraints.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import { sqlStringLiteral } from '../sql-string-literal.js';
 import {
@@ -45,7 +46,7 @@ import {
 	validateCheckExpression,
 	validateDbTypeName,
 	validateIdentifier,
-	validateSqlExpression,
+	validateSchemaExpression,
 } from '../validate.js';
 import { assertPartitionStrategy } from './ddl-generator.js';
 import {
@@ -78,7 +79,7 @@ import {
 	validateEnumLabel,
 } from './phases/utils.js';
 import { renderPolicyClauses } from './policy-clauses.js';
-import { escapeCanonicalSqlLiterals } from './rendered-sql.js';
+import { escapeCanonicalSqlLiterals, writableSql } from './rendered-sql.js';
 import {
 	collectReferencedKeyRemovalConflicts,
 	DataMigrationRequiredError,
@@ -88,6 +89,7 @@ import {
 	type LiveForeignKeyState,
 	needsDataMigration,
 	orderPartitionTrees,
+	PolicyRolesUndeclaredError,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
 	type SchemaDiff,
@@ -98,7 +100,7 @@ import {
 	createSchemaScopeAccumulator,
 	MIGRATION_SCHEMA_SCOPE_SUBJECT,
 } from './schema-scope.js';
-import { mapColumnType } from './type-mapping.js';
+import { impliesNotNull, mapColumnType } from './type-mapping.js';
 import {
 	addUniqueConstraintSQL,
 	dropUniqueConstraintSQL,
@@ -256,7 +258,7 @@ function buildPolicySQL(
 				`RLS policy USING: expression must be a plain string, got ${typeof usingExpr}.`,
 			);
 		}
-		validateSqlExpression(usingExpr, 'USING expression');
+		validateSchemaExpression(usingExpr, 'USING expression');
 	}
 	const withCheckExpr = policy.withCheck;
 	if (
@@ -269,7 +271,7 @@ function buildPolicySQL(
 				`RLS policy WITH CHECK: expression must be a plain string, got ${typeof withCheckExpr}.`,
 			);
 		}
-		validateSqlExpression(withCheckExpr, 'WITH CHECK expression');
+		validateSchemaExpression(withCheckExpr, 'WITH CHECK expression');
 	}
 	const usingClause = usingExpr ? ` USING (${usingExpr})` : '';
 	const withCheckClause = withCheckExpr ? ` WITH CHECK (${withCheckExpr})` : '';
@@ -396,6 +398,7 @@ function isChangeSupported(
 		case 'create_enum':
 		case 'drop_enum':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'alter_enum_add_value':
 			return caps.supportsDDLEnumTypes === true;
 		case 'create_extension':
@@ -412,8 +415,11 @@ function isChangeSupported(
 			return isValidateConstraintSupported(change, caps);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 		case 'drop_unique_constraint':
 			return true;
 		case 'extension_schema_mismatch':
@@ -431,6 +437,7 @@ function isChangeSupported(
 		case 'disable_rls':
 		case 'create_policy':
 		case 'drop_policy':
+		case 'policy_roles_undeclared':
 			return caps.supportsDDLRowLevelSecurity === true;
 		default:
 			return true;
@@ -574,6 +581,13 @@ function assertNoDataMigration(
 	if (changes.length > 0) throw new DataMigrationRequiredError(changes);
 }
 
+function assertPolicyRolesDeclared(changes: readonly SchemaChange[]): void {
+	const undeclared = changes.filter(
+		({ kind }) => kind === 'policy_roles_undeclared',
+	);
+	if (undeclared.length > 0) throw new PolicyRolesUndeclaredError(undeclared);
+}
+
 function changesAppliedByUp(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
@@ -594,10 +608,20 @@ function changesAppliedByUp(
 			);
 	}
 	const includeDestructive = options?.includeDestructive ?? true;
+	// `disable_rls` is left out together with the policies of the same table.
+	const policyRolesUndeclared = new Set(
+		diff.changes
+			.filter(({ kind }) => kind === 'policy_roles_undeclared')
+			.map(({ table }) => table),
+	);
 	const filteredChanges = includeDestructive
 		? diff.changes
 		: diff.changes.filter(
-				(c) => !c.destructive && c.meta?.followsDestructiveChange !== true,
+				(c) =>
+					!c.destructive &&
+					c.meta?.followsDestructiveChange !== true &&
+					c.kind !== 'policy_roles_undeclared' &&
+					!(c.kind === 'disable_rls' && policyRolesUndeclared.has(c.table)),
 			);
 
 	const caps = options?.dialectCapabilities;
@@ -653,6 +677,20 @@ function changesAppliedByUp(
 			`Cannot add partial index ${escapeDiagnosticText(name)} on ${escapeDiagnosticText(conflict.table)}: an index of that name already exists; give the new partial index a distinct name`,
 		);
 	}
+	for (const { details, meta } of supportedChanges) {
+		const key = (
+			(meta?.namedKeys ?? []) as readonly {
+				name: string;
+				table: string;
+				removed: boolean;
+			}[]
+		).find(({ removed }) => !(removed && includeDestructive));
+		if (key === undefined) continue;
+		throw new Error(
+			`${escapeDiagnosticText(details)}: the primary key of table ${escapeDiagnosticText(key.table)} has the name ${escapeDiagnosticText(key.name)} in the database. ${key.removed ? 'Its removal is destructive and is left out of this SQL: include the destructive changes, or give one of the two another name.' : 'A comparison does not rename a key: rename its constraint in the database first, then compare again.'}`,
+		);
+	}
+
 	if (options?.managedStep) return supportedChanges;
 	const pairedDrops = new Set(
 		[...indexReplacementPairs(supportedChanges).values()].flat(),
@@ -817,6 +855,7 @@ export function generateMigrationSQL(
 	assertNoAutoIncrementTransitions(diff, 'up');
 	const schemaName = options?.schemaName;
 	const changes = changesAppliedByUp(diff, options);
+	assertPolicyRolesDeclared(changes);
 	const referencedKeyConflicts = collectReferencedKeyRemovalConflicts(changes);
 	if (referencedKeyConflicts.length > 0)
 		throw new ReferencedKeyRemovalError(referencedKeyConflicts);
@@ -966,12 +1005,17 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 17;
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'partition_change':
 		case 'undeclared_partition':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
+		case 'policy_roles_undeclared':
 			return 17;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -1251,7 +1295,7 @@ function enumTransitionSQL(
 		...(column.default === undefined || column.default === null
 			? []
 			: [
-					`ALTER TABLE ONLY ${target} ALTER COLUMN ${name} SET DEFAULT ${formatDefault(column.default)};`,
+					`ALTER TABLE ONLY ${target} ALTER COLUMN ${name} SET DEFAULT ${formatDefault(column.default, schemaName)};`,
 				]),
 	];
 }
@@ -1271,12 +1315,11 @@ function upAddColumn(
 	const col = change.meta?.column as ColumnIR | undefined;
 	if (!col) return undefined;
 	const typeName = mapColumnType(col, schemaName);
-	const notNull =
-		!col.nullable && typeName !== 'SERIAL' && typeName !== 'BIGSERIAL'
-			? ' NOT NULL'
-			: '';
+	const notNull = !col.nullable && !impliesNotNull(typeName) ? ' NOT NULL' : '';
 	const def =
-		col.default !== undefined ? ` DEFAULT ${formatDefault(col.default)}` : '';
+		col.default !== undefined
+			? ` DEFAULT ${formatDefault(col.default, schemaName)}`
+			: '';
 	const unique = col.unique ? ' UNIQUE' : '';
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD COLUMN ${quoteIdent(col.name, 'alias')} ${typeName}${notNull}${def}${unique};`;
 }
@@ -1311,7 +1354,53 @@ function upAlterColumnDefault(
 	if (def === undefined || def === null) {
 		return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} DROP DEFAULT;`;
 	}
-	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def)};`;
+	return `ALTER TABLE ${only}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(def, schemaName)};`;
+}
+
+/**
+ * The definition of a key, with the NULLS NOT DISTINCT, WITHOUT OVERLAPS, INCLUDE and
+ * DEFERRABLE that a removed one had in the database.
+ */
+function keyClause(
+	kind: 'PRIMARY KEY' | 'UNIQUE',
+	columns: readonly string[],
+	live?: PgObservedKeyOptions,
+): string {
+	const options = new Set(live?.options.split(', '));
+	const nulls = options.delete('NULLS NOT DISTINCT')
+		? ' NULLS NOT DISTINCT'
+		: '';
+	const overlaps = options.delete('WITHOUT OVERLAPS')
+		? ' WITHOUT OVERLAPS'
+		: '';
+	const include = options.delete('INCLUDE')
+		? ` INCLUDE (${(live?.include ?? []).map(quoteCatalogIdentifier).join(', ')})`
+		: '';
+	// What is left is the deferrability, which PostgreSQL reads last.
+	const rest = [...options]
+		.map((option) => {
+			if (!/^DEFERRABLE( INITIALLY DEFERRED)?$/.test(option))
+				throw new Error(`Unknown option of a removed key: ${option}`);
+			return ` ${option}`;
+		})
+		.join('');
+	return `${kind}${nulls} (${columns.map((column) => quoteIdent(column, 'alias')).join(', ')}${overlaps})${include}${rest}`;
+}
+
+function removedKeyOptions(
+	change: SchemaChange,
+): PgObservedKeyOptions | undefined {
+	return change.meta?.keyOptions as PgObservedKeyOptions | undefined;
+}
+
+/** A key cannot be added back once the migration also removes a column of its INCLUDE. */
+function irreversibleKey(change: SchemaChange): DownChangeSQL | undefined {
+	const lost = change.meta?.droppedColumns;
+	if (!Array.isArray(lost)) return undefined;
+	return {
+		sql: `-- WARNING: Cannot reverse ${change.kind} "${sanitizeCommentText(change.table)}"."${sanitizeCommentText(removedKeyOptions(change)?.name)}" -- this migration also removes ${lost.map((column) => `"${sanitizeCommentText(String(column))}"`).join(', ')}`,
+		destructive: true,
+	};
 }
 
 function addColumnUniqueSQL(
@@ -1319,6 +1408,7 @@ function addColumnUniqueSQL(
 	column: string,
 	schemaName?: string,
 	constraintName?: string,
+	live?: PgObservedKeyOptions,
 ): string {
 	const name = requiredName(
 		constraintName,
@@ -1327,7 +1417,7 @@ function addColumnUniqueSQL(
 	);
 	validateIdentifier(name, 'alias');
 	const quotedConstraintName = quoteIdent(name, 'alias');
-	return `ALTER TABLE ${qualifyTable(table, schemaName)} ADD CONSTRAINT ${quotedConstraintName} UNIQUE (${quoteIdent(column, 'alias')});`;
+	return `ALTER TABLE ${qualifyTable(table, schemaName)} ADD CONSTRAINT ${quotedConstraintName} ${keyClause('UNIQUE', [column], live)};`;
 }
 
 function dropColumnUniqueSQL(
@@ -1370,15 +1460,19 @@ function upAlterColumnUnique(
 			);
 }
 
+/** The name can come from the catalogue, so it is quoted as PostgreSQL holds it. */
+function primaryKeyConstraint(table: string, name: string | undefined): string {
+	return quoteCatalogIdentifier(name ?? pgPrimaryKeyName(table));
+}
+
 function upAddPrimaryKey(change: SchemaChange, schemaName?: string): string {
 	const columns = change.meta?.columns as string[];
 	const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
-	const name = requiredName(
+	const name = primaryKeyConstraint(
+		change.table,
 		change.meta?.name as string | undefined,
-		`primary key for ${change.table}`,
-		() => pgPrimaryKeyName(change.table),
 	);
-	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${quoteIdent(name, 'alias')} PRIMARY KEY (${pkCols});`;
+	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${name} PRIMARY KEY (${pkCols});`;
 }
 
 function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
@@ -1389,12 +1483,7 @@ function liveForeignKey(change: SchemaChange): LiveForeignKeyState | undefined {
 function foreignKeyAddress(change: SchemaChange, fk: ForeignKeyIR): string {
 	const live = liveForeignKey(change);
 	return live === undefined
-		? quoteIdent(
-				requiredName(fk.name, `foreign key for ${change.table}`, () =>
-					pgForeignKeyName(change.table, fk.columns),
-				),
-				'alias',
-			)
+		? declaredForeignKeyAddress(change.table, fk)
 		: quoteCatalogIdentifier(live.name);
 }
 
@@ -1435,7 +1524,7 @@ function upDropForeignKey(
 	const fk = change.meta?.fk as ForeignKeyIR;
 	if (!fk) return undefined;
 	const constraintName = foreignKeyAddress(change, fk);
-	// Without a live name, the derived one can name an absent constraint (#319).
+	// Without a live name, the derived one can name an absent constraint.
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
 }
 
@@ -1557,12 +1646,19 @@ function upAlterEnumAddValue(
 	const enumDef = change.meta?.enum as EnumIR;
 	const value = change.meta?.value as string;
 	const after = change.meta?.after as string | undefined;
-	if (!enumDef || !value) return undefined;
+	const before = change.meta?.before as string | undefined;
+	if (!enumDef || value === undefined) return undefined;
 	// Enum identifiers are safely quoted; enum labels are validated against control-char injection
 	const enumName = qualifyEnumType(enumDef, schemaName);
 	validateEnumLabel(value, 'enum value');
 	if (after !== undefined) validateEnumLabel(after, 'enum AFTER position');
-	const position = after ? ` AFTER ${sqlStringLiteral(after)}` : '';
+	if (before !== undefined) validateEnumLabel(before, 'enum BEFORE position');
+	const position =
+		after !== undefined
+			? ` AFTER ${sqlStringLiteral(after)}`
+			: before !== undefined
+				? ` BEFORE ${sqlStringLiteral(before)}`
+				: '';
 	return `ALTER TYPE ${enumName} ADD VALUE IF NOT EXISTS ${sqlStringLiteral(value)}${position};`;
 }
 
@@ -1657,6 +1753,7 @@ function changeToUpSQL(
 			return `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)};`;
 		case 'partition_change':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 			throw new DataMigrationRequiredError([change]);
 		case 'undeclared_partition':
 			return undefined;
@@ -1680,14 +1777,7 @@ function changeToUpSQL(
 			return upAddPrimaryKey(change, schemaName);
 		case 'drop_primary_key':
 			// An earlier DROP COLUMN can remove the constraint through a key column.
-			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(
-				requiredName(
-					change.meta?.name as string | undefined,
-					`primary key for ${change.table}`,
-					() => pgPrimaryKeyName(change.table),
-				),
-				'alias',
-			)};`;
+			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)};`;
 		case 'add_foreign_key': {
 			const fk = change.meta?.fk as ForeignKeyIR;
 			return fk ? generateAddFKSQL(change.table, fk, schemaName) : undefined;
@@ -1714,9 +1804,12 @@ function changeToUpSQL(
 			return upValidateConstraint(change, schemaName);
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 			// Diagnostic only: the repair is the operator's, no SQL is rendered.
 			return undefined;
 		case 'drop_check_constraint': {
@@ -1805,6 +1898,8 @@ function changeToUpSQL(
 				? `DROP POLICY IF EXISTS ${quoteIdent(policy.name, 'alias')} ON ${qualifyTable(change.table, schemaName)};`
 				: undefined;
 		}
+		case 'policy_roles_undeclared':
+			throw new PolicyRolesUndeclaredError([change]);
 	}
 }
 
@@ -1831,6 +1926,7 @@ function changeToDownSQL(
 
 		case 'partition_change':
 		case 'enum_value_removal':
+		case 'enum_value_order':
 			throw new DataMigrationRequiredError([change]);
 		case 'undeclared_partition':
 			return { sql: undefined, destructive: false };
@@ -1918,7 +2014,7 @@ function changeToDownSQL(
 				};
 			}
 			return {
-				sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault)};`,
+				sql: `ALTER TABLE ${onlyWithoutPartitions(change)}${qualifyTable(change.table, schemaName)} ALTER COLUMN ${quoteIdent(change.column!, 'alias')} SET DEFAULT ${formatDefault(oldDefault, schemaName)};`,
 				// Allowlisted: restores the recorded prior default value.
 				destructive: false,
 			};
@@ -1932,6 +2028,8 @@ function changeToDownSQL(
 					destructive: true,
 				};
 			}
+			const irreversible = irreversibleKey(change);
+			if (irreversible) return irreversible;
 			const constraintName = change.meta?.constraintName as string | undefined;
 			return {
 				sql: unique
@@ -1946,6 +2044,7 @@ function changeToDownSQL(
 							change.column,
 							schemaName,
 							constraintName,
+							removedKeyOptions(change),
 						),
 				destructive: unique === true,
 			};
@@ -1954,14 +2053,7 @@ function changeToDownSQL(
 		case 'add_primary_key': {
 			// A partial UP may leave the table without the new primary key.
 			return {
-				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(
-					requiredName(
-						change.meta?.name as string | undefined,
-						`primary key for ${change.table}`,
-						() => pgPrimaryKeyName(change.table),
-					),
-					'alias',
-				)};`,
+				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)};`,
 				destructive: true,
 			};
 		}
@@ -1969,16 +2061,10 @@ function changeToDownSQL(
 		case 'drop_primary_key': {
 			const columns = change.meta?.columns as readonly string[] | undefined;
 			if (Array.isArray(columns) && columns.length > 0) {
-				const pkCols = columns.map((n) => quoteIdent(n, 'alias')).join(', ');
+				const irreversible = irreversibleKey(change);
+				if (irreversible) return irreversible;
 				return {
-					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${quoteIdent(
-						requiredName(
-							change.meta?.name as string | undefined,
-							`primary key for ${change.table}`,
-							() => pgPrimaryKeyName(change.table),
-						),
-						'alias',
-					)} PRIMARY KEY (${pkCols});`,
+					sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} ADD CONSTRAINT ${primaryKeyConstraint(change.table, change.meta?.name as string | undefined)} ${keyClause('PRIMARY KEY', columns, removedKeyOptions(change))};`,
 					// Allowlisted: re-adds the dropped primary-key constraint from metadata.
 					destructive: false,
 				};
@@ -2137,9 +2223,8 @@ function changeToDownSQL(
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR | undefined;
 			if (!check) return { sql: undefined, destructive: true };
-			const canonicalCheck = isEngineCanonicalCheck(check);
-			const expression = renderCheckConstraintClause(check);
-			if (!canonicalCheck) {
+			const expression = writableSql(renderCheckConstraintClause(check));
+			if (!isEngineCanonicalCheck(check)) {
 				validateCheckExpression(
 					expression,
 					'migration check constraint (down)',
@@ -2152,9 +2237,7 @@ function changeToDownSQL(
 						' ADD CONSTRAINT ' +
 						quoteIdent(check.name, 'alias') +
 						' ' +
-						(canonicalCheck
-							? escapeCanonicalSqlLiterals(expression)
-							: expression) +
+						expression +
 						'; EXCEPTION WHEN duplicate_object THEN NULL; END',
 				),
 				// Allowlisted: re-adds the dropped CHECK constraint from metadata.
@@ -2401,9 +2484,12 @@ function changeToDownSQL(
 
 		case 'foreign_key_not_enforced':
 		case 'foreign_key_name_mismatch':
+		case 'foreign_key_name_taken':
+		case 'foreign_key_ambiguous':
 		case 'undeclared_temporal_foreign_key':
 		case 'extension_schema_mismatch':
 		case 'unique_constraint_mismatch':
+		case 'key_option_mismatch':
 			return { sql: undefined, destructive: false };
 		case 'validate_constraint':
 			// DOWN: VALIDATE CONSTRAINT cannot be reversed in PostgreSQL
@@ -2447,6 +2533,8 @@ function changeToDownSQL(
 				destructive: false,
 			};
 		}
+		case 'policy_roles_undeclared':
+			throw new PolicyRolesUndeclaredError([change]);
 
 		default:
 			return failSafeUnknownDownChange(change.kind);
@@ -2496,6 +2584,7 @@ export function generateDownMigrationSQL(
 		changesAppliedByUp(diff, options),
 		'down',
 	);
+	assertPolicyRolesDeclared(changes);
 	const indexContext = indexContextFromOptions(options);
 
 	const phases = groupByPhase(changes);
@@ -2552,10 +2641,9 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 	for (const col of table.columns) {
 		const typeName = mapColumnType(col, schemaName);
 		const parts: string[] = [quoteIdent(col.name, 'alias'), typeName];
-		if (!col.nullable && typeName !== 'SERIAL' && typeName !== 'BIGSERIAL')
-			parts.push('NOT NULL');
+		if (!col.nullable && !impliesNotNull(typeName)) parts.push('NOT NULL');
 		if (col.default !== undefined)
-			parts.push(`DEFAULT ${formatDefault(col.default)}`);
+			parts.push(`DEFAULT ${formatDefault(col.default, schemaName)}`);
 		if (col.unique) parts.push('UNIQUE');
 		// S-2: validate collation name before quoting — uses quoteCollation which
 		// accepts locale strings like `en_US.utf8`, `en-US-x-icu`, `C.UTF-8`
@@ -2576,14 +2664,7 @@ function generateCreateTableSQL(table: TableIR, schemaName?: string): string {
 			.map((n) => quoteIdent(n, 'alias'))
 			.join(', ');
 		elements.push(
-			`CONSTRAINT ${quoteIdent(
-				requiredName(
-					table.primaryKeyName,
-					`primary key for ${table.name}`,
-					() => pgPrimaryKeyName(table.name),
-				),
-				'alias',
-			)} PRIMARY KEY (${pkCols})`,
+			`CONSTRAINT ${primaryKeyConstraint(table.name, table.primaryKeyName)} PRIMARY KEY (${pkCols})`,
 		);
 	}
 
@@ -2649,6 +2730,6 @@ function addForeignKeyClause(
 // M-6: formatDefault is now a thin alias for the shared formatSqlDefault from phases/utils.
 // The duplicate implementations in migration-sql.ts, table-operations.ts, and ddl-generator.ts
 // have been consolidated. See formatSqlDefault in packages/adapter-pgsql/src/ddl/phases/utils.ts.
-function formatDefault(value: unknown): string {
-	return formatSqlDefault(value, 'migration-sql default');
+function formatDefault(value: unknown, schema: string | undefined): string {
+	return formatSqlDefault(value, 'migration-sql default', schema);
 }

@@ -8,9 +8,8 @@
  *   strategy=cte duplication guard
  * - determineJoinType: forceJoinType, joinDefault hint, required vs optional,
  *   optional+filter
- * - extractCTEs: threshold, json_agg skip, CTE already exists skip
  * - determineIncludeStrategy: UnsupportedStrategyError for lateral/json_agg/cte
- * - plan: enableCTEs=false, batchValuesSource skip root validation,
+ * - plan: batchValuesSource skip root validation,
  *   ambiguousDecision in metadata
  */
 
@@ -24,6 +23,7 @@ import {
 import type { QueryIntent } from '../../index.js';
 import { ModelIRImpl } from '../../model-impl.js';
 import { plan } from '../../planner.js';
+import { InvalidOperationError } from '../errors.js';
 import { ref, schema } from '../schema.js';
 
 /**
@@ -410,20 +410,25 @@ describe('planner: recursive flag on non-self-referential relation', () => {
 // ============================================================================
 
 describe('planner: CTE deduplication', () => {
-	it('does not create duplicate CTEs for same recursive relation', () => {
+	it('reports the CTE of the recursive children, and none for two conditions on parent', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'categories',
+			where: {
+				kind: 'and',
+				conditions: [
+					{ kind: 'exists', relation: 'parent' },
+					{ kind: 'exists', relation: 'parent' },
+				],
+			},
 			include: [{ relation: 'children', recursive: {} }],
 		};
 		const report = plan(intent, selfRefSchema, {
 			dialectCapabilities: POSTGRESQL_CAPABILITIES,
 		});
-		const ctes = report.ctes.filter((c) =>
-			c.name.startsWith('cte_categories_'),
-		);
-		const uniqueNames = new Set(ctes.map((c) => c.name));
-		expect(ctes.length).toBe(uniqueNames.size);
+		expect(report.ctes.map(({ name }) => name)).toEqual([
+			'cte_categories_children',
+		]);
 	});
 });
 
@@ -541,77 +546,6 @@ describe('planner: LEFT JOIN ancestor cascade', () => {
 });
 
 // ============================================================================
-// extractCTEs branches
-// ============================================================================
-
-describe('planner: extractCTEs branches', () => {
-	it('does not extract CTE when enableCTEs=false', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'author' }],
-		};
-		const report = plan(intent, simpleSchema, {
-			enableCTEs: false,
-			cteThreshold: 1,
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
-		expect(
-			report.decisions.filter((d) => d.type === 'cte-extraction').length,
-		).toBe(0);
-	});
-
-	it('skips CTE creation for relation already in ctes list (no duplicate)', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'categories',
-			include: [{ relation: 'children', recursive: {} }],
-		};
-		const report = plan(intent, selfRefSchema, {
-			cteThreshold: 1,
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
-		});
-		const ctes = report.ctes.filter((c) => c.name.includes('categories'));
-		expect(ctes.length).toBe(new Set(ctes.map((c) => c.name)).size);
-	});
-
-	it('extracts CTE when relation accessed >= cteThreshold times', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'author' }],
-		};
-		const report = plan(intent, simpleSchema, {
-			cteThreshold: 1,
-			dialectCapabilities: SQLITE_CAPABILITIES,
-			enableCTEs: true,
-		});
-		const cteDecision = report.decisions.find(
-			(d) => d.type === 'cte-extraction',
-		);
-		expect(cteDecision).toBeDefined();
-		expect(cteDecision?.choice).toBe('cte_posts_author');
-	});
-
-	it('skips CTE extraction for json_agg strategy (SPEC-002)', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'author' }],
-		};
-		const report = plan(intent, simpleSchema, {
-			cteThreshold: 1,
-			dialectCapabilities: POSTGRESQL_CAPABILITIES, // json_agg → skip extraction
-			enableCTEs: true,
-		});
-		const cteDecision = report.decisions.find(
-			(d) => d.type === 'cte-extraction',
-		);
-		expect(cteDecision).toBeUndefined();
-	});
-});
-
-// ============================================================================
 // UnsupportedStrategyError branches
 // ============================================================================
 
@@ -667,7 +601,7 @@ describe('planner: UnsupportedStrategyError branches', () => {
 		expect(() =>
 			plan(intent, simpleSchema, { dialectCapabilities: SQLITE_CAPABILITIES }),
 		).toThrow(
-			"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.",
+			"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.",
 		);
 	});
 });
@@ -711,22 +645,6 @@ describe('planner: plan() top-level edge cases', () => {
 		expect(Object.isFrozen(report.decisions)).toBe(true);
 		expect(Object.isFrozen(report.warnings)).toBe(true);
 		expect(Object.isFrozen(report.ctes)).toBe(true);
-	});
-
-	it('enableCTEs=false skips extraction even above threshold', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'author' }],
-		};
-		const report = plan(intent, simpleSchema, {
-			enableCTEs: false,
-			cteThreshold: 1,
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
-		expect(
-			report.decisions.filter((d) => d.type === 'cte-extraction').length,
-		).toBe(0);
 	});
 
 	it('metadata.planningTimeMs is a non-negative number', () => {
@@ -812,27 +730,75 @@ describe('planner: determineJoinType — relation.joinDefault hint (L1392)', () 
 // generateIncludeReasoning: CTE selected by planner default
 // ============================================================================
 
-describe('planner: generateIncludeReasoning — cte default', () => {
-	it('produces CTE reasoning string for non-recursive cte include strategy', () => {
-		// defaultIncludeStrategy: 'cte' with a dialect that supports recursive CTE
-		// → determineIncludeStrategy resolves the default and validates its capability
-		// → isRecursiveInclude=false (non-self-referential relation)
-		// → generateIncludeReasoning records the resolved strategy and its authority
+describe('planner: cte default on an ordinary include', () => {
+	it('refuses cte for an include that is not recursive (#1776)', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'posts',
 			include: [{ relation: 'author' }],
 		};
-		const report = plan(intent, simpleSchema, {
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
-			defaultIncludeStrategy: 'cte',
+		expect(() =>
+			plan(intent, simpleSchema, {
+				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				defaultIncludeStrategy: 'cte',
+			}),
+		).toThrow(
+			"Invalid include: Include include[0](author) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.",
+		);
+	});
+
+	const refusal = (run: () => unknown, message: string) => {
+		expect(run).toThrow(InvalidOperationError);
+		expect(run).toThrow(new InvalidOperationError('include', message));
+	};
+
+	describe.each([
+		['a join', { join: 'left' }],
+		['a flat', { strategy: 'flat' }],
+	] as const)('under %s parent', (_parent, parent) => {
+		const nested: QueryIntent = {
+			type: 'select',
+			from: 'comments',
+			include: [
+				{ relation: 'post', ...parent, include: [{ relation: 'author' }] },
+			],
+		};
+
+		it('refuses a cte default on a child include', () => {
+			refusal(
+				() =>
+					plan(nested, simpleSchema, {
+						dialectCapabilities: POSTGRESQL_CAPABILITIES,
+						defaultIncludeStrategy: 'cte',
+					}),
+				"Include include[0].include[0](post.author) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.",
+			);
 		});
-		const stratDecision = report.decisions.find(
-			(d) => d.type === 'include-strategy',
-		);
-		expect(stratDecision?.choice).toBe('cte');
-		expect(stratDecision?.reasoning).toBe(
-			'Relation posts.author (belongsTo, cardinality: one) - using cte selected by defaultIncludeStrategy',
-		);
+
+		it('refuses the cte hint of a child relation, with or without a cte default', () => {
+			const hinted = schema({
+				users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+				posts: {
+					id: { type: 'integer', primaryKey: true },
+					authorId: ref('users', { as: 'author', inverse: 'posts' }),
+				},
+				comments: {
+					id: { type: 'integer', primaryKey: true },
+					postId: ref('posts', { as: 'post', inverse: 'comments' }),
+				},
+			});
+			const relation = hinted.model.getRelation('posts.author');
+			if (!relation) throw new Error('Missing posts.author relation');
+			Object.assign(relation, { includeStrategy: 'cte' });
+			for (const defaultIncludeStrategy of [undefined, 'cte'] as const)
+				refusal(
+					() =>
+						plan(nested, hinted.model, {
+							dialectCapabilities: POSTGRESQL_CAPABILITIES,
+							...(defaultIncludeStrategy && { defaultIncludeStrategy }),
+						}),
+					"Include include[0].include[0](post.author) cannot use 'cte', the includeStrategy hint of relation 'author': only a recursive include reads its relation through a CTE. Change that hint.",
+				);
+		});
 	});
 });

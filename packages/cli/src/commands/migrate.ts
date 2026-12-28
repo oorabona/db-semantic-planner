@@ -10,6 +10,7 @@ import {
 	PgMigrateRefusalError,
 	type PgMigrateResult,
 	type PgPhysicalModel,
+	PgSchemaBindingError,
 } from '@dbsp/adapter-pgsql';
 import { Command } from 'commander';
 import type { Pool } from 'pg';
@@ -131,6 +132,8 @@ export interface MigrateResult {
 	readonly busyRunIds?: readonly string[];
 	readonly executionIds?: readonly string[];
 	readonly error?: string;
+	/** The error as it was thrown, for the text output only. */
+	readonly thrown?: unknown;
 	readonly cleanupError?: string;
 	readonly result?: PgMigrateResult;
 }
@@ -237,6 +240,7 @@ function failureResult(
 		schema,
 		schemaFile,
 		error: describeThrown(error),
+		...(error instanceof PgSchemaBindingError && { thrown: error }),
 	};
 }
 
@@ -346,10 +350,19 @@ function redactDiagnostic(value: string, db: string): string {
 		const match = /:\/\/[^/:]+:([^@]+)@/.exec(db);
 		if (match?.[1]) sensitive.add(match[1]);
 	}
-	return [...sensitive]
-		.filter((entry) => entry.length > 0)
-		.sort((left, right) => right.length - left.length)
-		.reduce((text, entry) => text.replaceAll(entry, '<redacted>'), value);
+	return (
+		[...sensitive]
+			.filter((entry) => entry.length > 0)
+			// A message can hold a name as JSON or as an SQL identifier, escaped for a terminal.
+			.flatMap((entry) => [
+				entry,
+				escapeDiagnosticText(entry),
+				escapeDiagnosticText(JSON.stringify(entry).slice(1, -1)),
+				escapeDiagnosticText(entry.replaceAll('"', '""')),
+			])
+			.sort((left, right) => right.length - left.length)
+			.reduce((text, entry) => text.replaceAll(entry, '<redacted>'), value)
+	);
 }
 
 function redactedMaintenance(
@@ -425,7 +438,7 @@ function redactedResult(result: MigrateResult, db: string): MigrateResult {
 
 export function formatMigrateJson(result: MigrateResult, db: string) {
 	const safe = redactedResult(result, db);
-	const { schemaFile: _schemaFile, ...document } = safe;
+	const { schemaFile: _schemaFile, thrown: _thrown, ...document } = safe;
 	return document;
 }
 
@@ -481,7 +494,9 @@ export function formatMigrateHuman(result: MigrateResult, db: string): string {
 				...maintenanceLines(safe.result.ledgerMaintenance, diagnostic),
 			);
 	}
-	if (safe.error !== undefined) lines.push(diagnostic(safe.error));
+	if (safe.error !== undefined)
+		// The list of what still uses another schema has a line per item, escaped already.
+		lines.push(safe.thrown === undefined ? diagnostic(safe.error) : safe.error);
 	if (safe.cleanupError !== undefined)
 		lines.push(`Connection cleanup failed: ${diagnostic(safe.cleanupError)}`);
 	return lines.join('\n');

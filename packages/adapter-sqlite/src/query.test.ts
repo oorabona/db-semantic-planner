@@ -1,0 +1,3650 @@
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout } from 'node:timers/promises';
+import {
+	array,
+	avg,
+	batchValues,
+	caseWhen,
+	cast,
+	coalesce,
+	col,
+	count,
+	createHookManager,
+	createOrm,
+	distinct,
+	eq,
+	exists,
+	existsSubquery,
+	exprRef,
+	fn,
+	gt,
+	InvalidOperationError,
+	inArray,
+	inSubquery,
+	isDistinctFrom,
+	like,
+	literal,
+	lt,
+	ModelIRImpl,
+	max,
+	min,
+	not,
+	op,
+	outerRef,
+	param,
+	plan,
+	ref,
+	rowNumber,
+	schema,
+	star,
+	subquery,
+	sum,
+} from '@dbsp/core';
+import type { QueryIntent } from '@dbsp/types';
+import { expect, test, vi } from 'vitest';
+import {
+	createSqliteAdapter,
+	generateDDL,
+	openSqliteDatabase,
+} from './index.js';
+import {
+	borrowedIntegerReadModes,
+	supportsConnectionReadModes,
+} from './test-support.js';
+
+const nativeArrayRefusal = expect.objectContaining({
+	constructor: InvalidOperationError,
+	message:
+		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
+});
+
+test('checks UNION ALL arm shape, issued scope and positional decoding before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`CREATE TABLE employees (id INTEGER, small INTEGER, total BIGINT, textTotal BIGINT,
+			amount TEXT, wideAmount TEXT, scaledAmount TEXT, note TEXT, data BLOB);
+			INSERT INTO employees VALUES (1, 1, 9007199254740993, 9007199254740993, '2.50', '2.50', '2.500', 'Ada', X'0102');`);
+		const definition = schema({
+			employees: {
+				id: 'integer',
+				small: { type: 'integer', dbType: 'smallint' },
+				total: 'bigint',
+				textTotal: { type: 'bigint', js: 'string' },
+				amount: { type: 'decimal', dbType: 'numeric(5,2)' },
+				wideAmount: { type: 'decimal', dbType: 'numeric(6,2)' },
+				scaledAmount: { type: 'decimal', dbType: 'numeric(5,3)' },
+				note: 'text',
+				data: { type: 'string', dbType: 'bytea' },
+			},
+		});
+		const adapter = createSqliteAdapter(database);
+		const orm = createOrm({ schema: definition, adapter });
+		const foreign = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const otherModel = createOrm({
+			schema: schema(definition.definition),
+			adapter,
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		const read = orm.select('employees');
+		const ids = read.columns(['id']);
+		const total = read.columns([exprRef('total').as('value')]);
+		const asBigint = read.columns([
+			exprRef('total').as('other', { js: 'bigint' }),
+		]);
+		const asText = read.columns([
+			exprRef('total').as('other', { js: 'string' }),
+		]);
+		const ordinary = ids.unionAll(ids);
+		const scopeRefusal = 'Build all arms from the same ORM scope';
+		const shapeRefusal = 'Remove the modifier or run that read separately.';
+		const tailRefusal =
+			'Sort or page the result of .all() in your application.';
+		const codecRefusal = 'Select matching types and numeric read options';
+		const arityRefusal = 'Select the same number of named outputs';
+		const operationRefusal =
+			'Run the reads separately and deduplicate, intersect or subtract the rows in your application.';
+		const cases = [
+			[ids.unionAll(foreign.select('employees').columns(['id'])), scopeRefusal],
+			[
+				ids.unionAll(otherModel.select('employees').columns(['id'])),
+				scopeRefusal,
+			],
+			[ids.unionAll(read.columns(['id', 'note'])), arityRefusal],
+			[read.columns(['id', 'note']).unionAll(ids), arityRefusal],
+			[
+				ids.unionAll(read),
+				'Select named columns and give expressions an alias',
+			],
+			[
+				ids.unionAll(read.columns([op('+', exprRef('id'), 1)])),
+				'Select named columns and give expressions an alias',
+			],
+			[
+				ids.unionAll(
+					read.columns([exprRef('id').as('same'), exprRef('total').as('same')]),
+				),
+				"conflicting public key 'same'",
+			],
+			[total.unionAll(asText), codecRefusal],
+			[
+				read.columns(['total']).unionAll(read.columns(['textTotal'])),
+				codecRefusal,
+			],
+			[ids.unionAll(read.columns(['note'])), codecRefusal],
+			[ids.unionAll(read.columns(['small'])), codecRefusal],
+			[
+				read.columns(['amount']).unionAll(read.columns(['wideAmount'])),
+				codecRefusal,
+			],
+			[
+				read
+					.columns(['id', 'amount'])
+					.unionAll(read.columns(['id', 'scaledAmount'])),
+				'incompatible storage or read options at output 2',
+			],
+			[
+				read
+					.columns(['amount'])
+					.unionAll(
+						read.columns([exprRef('amount').as('a', { js: 'number' })]),
+					),
+				codecRefusal,
+			],
+			[ids.union(ids), operationRefusal],
+			[ids.union(ids).unionAll(ids), operationRefusal],
+			[ids.intersect(ids), operationRefusal],
+			[ids.intersectAll(ids), operationRefusal],
+			[ids.except(ids), operationRefusal],
+			[ids.exceptAll(ids), operationRefusal],
+		] as const;
+		for (const [query, message] of cases)
+			expect(() => query.dump(), message).toThrow(message);
+		for (const arm of [
+			ids.orderBy('id'),
+			ids.limit(0),
+			ids.offset(0),
+			ids.forUpdate(),
+			ids.distinctOn('id'),
+		]) {
+			expect(() => ids.unionAll(arm).dump()).toThrow(shapeRefusal);
+			expect(() => arm.unionAll(ids).dump()).toThrow(shapeRefusal);
+		}
+		for (const addTail of [
+			() => ordinary.orderBy('id'),
+			() => ordinary.limit(0),
+			() => ordinary.offset(0),
+		])
+			expect(addTail).toThrow('does not declare supportsSetOperationTail');
+		for (const tail of [
+			{ orderBy: [{ field: 'id', direction: 'asc' }] },
+			{ limit: 0 },
+			{ offset: 0 },
+		] as const) {
+			const issued = { ...ordinary.intent, ...tail };
+			expect(() =>
+				adapter.compileSetOperation(issued, definition.model),
+			).toThrow(tailRefusal);
+			for (const side of ['left', 'right'] as const)
+				expect(() =>
+					adapter.compileSetOperation(
+						{ ...ordinary.intent, [side]: issued },
+						definition.model,
+					),
+				).toThrow(tailRefusal);
+		}
+		const scalar = ids.asExpr('unplanned').intent;
+		if (scalar.kind !== 'subquery')
+			throw new Error('Expected the query body of a scalar expression.');
+		const namedScope = (
+			ids as typeof ids & {
+				buildRelationalReadIntent(
+					path: string,
+					names: readonly string[],
+				): QueryIntent;
+			}
+		).buildRelationalReadIntent('set operation', ['named']);
+		for (const right of [
+			{ ...ordinary.intent.right },
+			scalar.query,
+			namedScope,
+		])
+			expect(() =>
+				adapter.compileSetOperation(
+					{ ...ordinary.intent, right },
+					definition.model,
+				),
+			).toThrow(scopeRefusal);
+		expect(prepare).not.toHaveBeenCalled();
+		await orm.transaction(async (tx) => {
+			const txRead = tx.select('employees').columns(['id']);
+			expect(() => ids.unionAll(txRead).dump()).toThrow(scopeRefusal);
+			await tx.transaction(async (savepoint) => {
+				const nested = savepoint.select('employees').columns(['id']);
+				expect(() => txRead.unionAll(nested).dump()).toThrow(scopeRefusal);
+				expect(await nested.unionAll(nested).all()).toStrictEqual([
+					{ id: 1 },
+					{ id: 1 },
+				]);
+			});
+		});
+		const equivalent = total.unionAll(asBigint);
+		expect([equivalent.dump().sql, equivalent.dump().params]).toStrictEqual([
+			'SELECT "total" AS "value" FROM "main"."employees" UNION ALL SELECT "total" AS "other" FROM "main"."employees"',
+			[],
+		]);
+		expect(await equivalent.all()).toStrictEqual([
+			{ value: 9007199254740993n },
+			{ value: 9007199254740993n },
+		]);
+		const repeated = read.columns(['id', 'id']).unionAll(ids);
+		expect([repeated.dump().sql, repeated.dump().params]).toStrictEqual([
+			'SELECT "employees"."id" FROM "main"."employees" UNION ALL SELECT "employees"."id" FROM "main"."employees"',
+			[],
+		]);
+		expect(await repeated.all()).toStrictEqual([{ id: 1 }, { id: 1 }]);
+		const decimal = read
+			.columns(['amount'])
+			.unionAll(read.columns([exprRef('amount').as('a', { js: 'string' })]));
+		expect([decimal.dump().sql, decimal.dump().params]).toStrictEqual([
+			'SELECT "employees"."amount" FROM "main"."employees" UNION ALL SELECT "amount" AS "a" FROM "main"."employees"',
+			[],
+		]);
+		expect(await decimal.all()).toStrictEqual([
+			{ amount: '2.50' },
+			{ amount: '2.50' },
+		]);
+		const caseDistinct = read
+			.columns([exprRef('id').as('name'), exprRef('total').as('Name')])
+			.unionAll(read.columns(['id', 'total']));
+		expect([caseDistinct.dump().sql, caseDistinct.dump().params]).toStrictEqual(
+			[
+				'SELECT "id" AS "name", "total" AS "Name" FROM "main"."employees" UNION ALL SELECT "employees"."id", "employees"."total" FROM "main"."employees"',
+				[],
+			],
+		);
+		expect(await caseDistinct.all()).toStrictEqual([
+			{ name: 1, Name: 9007199254740993n },
+			{ name: 1, Name: 9007199254740993n },
+		]);
+		const membership = ids.unionAll(
+			ids.where(inSubquery('id', foreign.select('employees').columns(['id']))),
+		);
+		expect([membership.dump().sql, membership.dump().params]).toStrictEqual([
+			'SELECT "employees"."id" FROM "main"."employees" UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" IN (SELECT "employees_subq_0"."id" FROM "main"."employees" AS "employees_subq_0")',
+			[],
+		]);
+		expect(await membership.all()).toStrictEqual([{ id: 1 }, { id: 1 }]);
+		const binary = ids.where(eq('data', param(Uint8Array.from([1, 2]))));
+		const right = binary.unionAll(ids.where(eq('id', 1)));
+		const captured = adapter.compileSetOperation(
+			{ ...ordinary.intent, right: right.intent },
+			definition.model,
+		);
+		expect([captured.sql, captured.parameters]).toStrictEqual([
+			'SELECT "employees"."id" FROM "main"."employees" UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."data" = $1 UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $2',
+			[Uint8Array.from([1, 2]), 1n],
+		]);
+		const bytes = captured.parameters[0];
+		if (!(bytes instanceof Uint8Array))
+			throw new Error('Expected the published byte binding.');
+		bytes.fill(0);
+		expect(await adapter.execute(captured)).toStrictEqual([
+			{ id: 1 },
+			{ id: 1 },
+			{ id: 1 },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('lets SQLite enforce its compound SELECT term limit', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE employees(id INTEGER); INSERT INTO employees VALUES (1)',
+		);
+		const nativeLimit = database
+			.prepare('PRAGMA compile_options')
+			.all()
+			.map(({ compile_options }) => String(compile_options))
+			.find((option) => option.startsWith('MAX_COMPOUND_SELECT='));
+		const limit = Number(nativeLimit?.split('=')[1] ?? 0);
+		if (limit < 2)
+			throw new Error(
+				'Expected the finite compound SELECT limit of the test SQLite build.',
+			);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const arm = orm.select('employees').columns(['id']).where(eq('id', 1));
+		let combined = arm.unionAll(arm);
+		for (let size = 2; size < limit; size++) combined = combined.unionAll(arm);
+		const rows = await combined.all();
+		expect(rows).toHaveLength(limit);
+		for (const row of rows) expect(row).toStrictEqual({ id: 1 });
+		const aboveLimit = combined.unionAll(arm);
+		expect(aboveLimit.dump().params).toHaveLength(limit + 1);
+		await expect(aboveLimit.all()).rejects.toThrow(
+			'too many terms in compound SELECT',
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses unsupported computed reads before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: 'integer',
+					team: 'text',
+					units: 'integer',
+					pay: 'decimal',
+					hired: 'date',
+					departmentId: ref('departments', { as: 'department' }),
+				},
+				departments: { id: 'integer' },
+			}),
+			adapter,
+		});
+		const read = orm.select('employees');
+		const span = op('+', exprRef('units'), 1);
+		const invalidCase = caseWhen(gt('pay', 2), 1).else(0);
+		const grouped = read.columns(['team', count().as('n')]).groupBy(['team']);
+		const cases = [
+			[
+				read.columns([
+					caseWhen(eq('id', 0), literal(1))
+						.when(eq('id', 0), literal('other'))
+						.else(literal(0))
+						.as('value'),
+				]),
+				'Use one result type',
+			],
+			[
+				read.columns([caseWhen(eq('id', 0), null).as('value')]),
+				'Give at least one CASE branch a non-NULL int32 or text result.',
+			],
+			[
+				read.columns([
+					caseWhen(eq('id', 0), param(2)).else(param(10)).as('value'),
+				]),
+				'Give a numeric CASE one branch with an int32 column or literal.',
+			],
+			[
+				read.columns([op('+', param(1), param(2)).as('value')]),
+				'Use an int32 column or literal when adding or subtracting bound values.',
+			],
+			[
+				read.where(
+					op('=', op('>', param(10), param(2)), op('>', exprRef('units'), 0)),
+				),
+				'Use a typed integer expression or literal in a numeric comparison.',
+			],
+			[
+				read.columns([caseWhen(gt('pay', 2), 1).as('value')]),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(invalidCase.eq(1)),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.orderBy(invalidCase),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.where(fn('mod', invalidCase, 2).eq(1)),
+				'Comparison or ordering of decimal column "pay"',
+			],
+			[
+				read.columns([
+					caseWhen(existsSubquery(subquery('departments')), 1).as('value'),
+				]),
+				/predicate subquery/i,
+			],
+			[
+				read.columns([
+					caseWhen(exists('department'), literal(1))
+						.else(literal(0))
+						.as('value'),
+				]),
+				'Use a direct relation predicate or filter explicitly joined columns.',
+			],
+			[
+				read.columns(['id']).distinct().orderBy(span),
+				'Computed ordering with DISTINCT',
+			],
+			[
+				read
+					.columns([span.as('value')])
+					.distinct()
+					.orderBy('value'),
+				'Computed ordering with DISTINCT',
+			],
+			[
+				read
+					.columns(['team', 'id'])
+					.distinctOn('team')
+					.orderBy('team')
+					.orderBy(span),
+				'Read the candidate rows and sort them in your application, then keep the first row for each group before applying pagination.',
+			],
+			[
+				read.columns(['team', op('+', span, 1).as('value')]).groupBy(['team']),
+				'Include "units" in groupBy()',
+			],
+			[grouped.having(span.gt(2)), 'Include "units" in groupBy()'],
+			[
+				grouped.having(op('+', count(), 1).gt(2)),
+				'Use int32 operands with addition and subtraction.',
+			],
+			[
+				read
+					.columns(['team', caseWhen(gt('units', 2), literal(1)).as('value')])
+					.groupBy(['team']),
+				'Include "units" in groupBy()',
+			],
+			[
+				read.where(
+					inSubquery(
+						'id',
+						subquery('employees').select('id').where(span.gt(2)),
+					),
+				),
+				'Use a declared-column predicate in the subquery',
+			],
+			[
+				read.where(
+					existsSubquery(subquery('employees').where(lt('units', span))),
+				),
+				'Use a declared-column predicate in the subquery',
+			],
+			[read.where(span.eq('2')), 'Compare integer values with integers'],
+			[read.where(span.eq(1.5)), /signed 32-bit integer/],
+			[
+				read.where(op('>=', exprRef('units'), param(1.5)).eq(null)),
+				/signed 32-bit integer/,
+			],
+			[
+				read.where(op('>=', exprRef('units'), literal(1.5))),
+				/signed 32-bit integer/,
+			],
+			[
+				read.columns([fn('mod', exprRef('units'), 0).as('value')]),
+				'nonzero signed 32-bit integer literal divisor',
+			],
+			[
+				read.columns([fn('mod', exprRef('units'), param(2)).as('value')]),
+				'nonzero signed 32-bit integer literal divisor',
+			],
+			[
+				read.columns(['id', cast(count(), 'int').as('n')]),
+				'Include "id" in groupBy()',
+			],
+			[
+				read.columns(['id', cast(fn('count', literal(1)), 'int').as('n')]),
+				'Include "id" in groupBy()',
+			],
+			[
+				read.columns([cast(count().filter(gt('units', 1)), 'int').as('n')]),
+				'Cast COUNT(*) or COUNT(1) without modifiers to int.',
+			],
+			[
+				read.columns([cast(count('units'), 'int').as('n')]),
+				'Cast COUNT(*) or COUNT(1) without modifiers to int.',
+			],
+			[
+				read.columns([fn('count', literal(1)).as('n')]),
+				'Use one declared column, or COUNT(*) for a row count.',
+			],
+			[
+				read.columns([cast(exprRef('hired'), 'TEXT').as('value')]),
+				'Use a separate revision for an exact temporal version.',
+			],
+			...[
+				coalesce(['team'], 'value'),
+				fn('coalesce', exprRef('team'), literal('all')).as('value'),
+				fn('nullif', exprRef('team'), literal('all')).as('value'),
+				fn('lower', exprRef('team')).as('value'),
+				fn('pg_catalog.lower', exprRef('team')).as('value'),
+				fn('upper', exprRef('team')).as('value'),
+				op('*', exprRef('units'), 2).as('value'),
+			].map(
+				(expression) =>
+					[
+						read.columns([expression]),
+						'Apply any resulting filters or sorting before pagination.',
+					] as const,
+			),
+		] as const;
+		for (const [query, message] of cases) {
+			expect(() => query.dump(), String(message)).toThrow(message);
+			await expect(query.all(), String(message)).rejects.toThrow(message);
+		}
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses ambiguous aggregate scalars and named reads before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE departments (id INT, team INT);
+			CREATE TABLE employees (id INT, departmentId INT, label TEXT);
+			INSERT INTO departments VALUES (1, 1), (2, 1), (3, 2);
+			INSERT INTO employees VALUES (1, 1, '1'), (2, 1, '2'), (3, 2, '2');
+		`);
+		const adapter = createSqliteAdapter(database);
+		const definition = schema({
+			departments: {
+				id: { type: 'integer', primaryKey: true },
+				team: 'integer',
+			},
+			employees: {
+				id: 'integer',
+				departmentId: ref('departments', {
+					as: 'department',
+					inverse: 'employees',
+				}),
+				label: { type: 'text', nullable: true },
+			},
+		});
+		const filtered = adapter.compileCteQuery<{ id: number }>(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'simpleCte',
+						name: 'picked',
+						query: {
+							type: 'select',
+							from: 'employees',
+							select: { type: 'fields', fields: ['id'] },
+						},
+					},
+				],
+				query: {
+					type: 'select',
+					from: 'picked',
+					select: { type: 'fields', fields: ['id'] },
+				},
+			},
+			{ model: definition.model, defaultFilters: { employees: gt('id', 1) } },
+		);
+		expect([filtered.sql, filtered.parameters]).toStrictEqual([
+			'WITH "picked" AS (SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1) SELECT "picked"."id" FROM "picked"',
+			[1n],
+		]);
+		expect(
+			(await adapter.execute(filtered)).sort(
+				(left, right) => left.id - right.id,
+			),
+		).toStrictEqual([{ id: 2 }, { id: 3 }]);
+		const orm = createOrm({ schema: definition, adapter });
+		const departments = orm.select('departments');
+		const employees = orm.select('employees');
+		const receipt = vi.fn();
+		const named = (replace: boolean) => {
+			const hooks = createHookManager().beforeQuery((context) => {
+				receipt(context.intent.from, context.fixed, context.statement?.kind);
+				if (replace)
+					return {
+						...context,
+						intent: { ...context.intent, where: eq('id', 99) },
+					};
+			});
+			const hooked = createOrm({ schema: definition, adapter, hooks });
+			return hooked
+				.withCte('picked')
+				.as(hooked.select('departments').columns(['id']).where(eq('id', 1)))
+				.query((db) => db.select('picked').columns(['id']));
+		};
+		expect(await named(false).all()).toStrictEqual([{ id: 1 }]);
+		expect(receipt).toHaveBeenCalledExactlyOnceWith('picked', true, 'cteQuery');
+		receipt.mockClear();
+		const prepare = vi.spyOn(database, 'prepare');
+		const exec = vi.spyOn(database, 'exec');
+		await expect(named(true).all()).rejects.toThrow(
+			'beforeQuery cannot replace intent on a fixed CTE read.',
+		);
+		expect(receipt).toHaveBeenCalledExactlyOnceWith('picked', true, 'cteQuery');
+		const relation = eq('departmentId', outerRef('id'));
+		const correlated = subquery('employees').where(relation);
+		const scalarWhere = eq('id', subquery('employees').max('id'));
+		const rewritten = departments.where(
+			inSubquery(
+				'id',
+				subquery('employees').select('departmentId').where(scalarWhere),
+			),
+		);
+		expect(rewritten.plan().execution?.where?.kind).toBe('relation');
+		const other = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter,
+		});
+		const cases = [
+			[
+				departments.columns([employees.columns([count().as('n')]).asExpr('n')]),
+				'Scalar subquery with an expression projection',
+			],
+			[
+				departments.columns([other.select('employees').count().asExpr('n')]),
+				'Aggregate scalar subquery from a different declaring model',
+			],
+			[
+				departments
+					.where(eq('id', 3))
+					.columns([correlated.avg('id').asExpr('mean', { js: 'bigint' })]),
+				'Invalid numeric read option for SQLite aggregate output "mean".',
+			],
+			[
+				departments.columns([
+					employees.count({ as: 'n' }).count({ as: 'n' }).asExpr('n'),
+				]),
+				'Aggregate scalar subquery with read modifiers',
+			],
+			[
+				departments.columns([
+					'id',
+					subquery('employees').max('departments.id').asExpr('n'),
+				]),
+				'Aggregate scalar argument from an enclosing read',
+			],
+			[
+				departments.columns(['id', employees.count().limit(0).asExpr('n')]),
+				'Aggregate scalar subquery with read modifiers',
+			],
+			[
+				departments.columns([
+					'id',
+					employees.count({ as: 'n' }).having(gt('n', 1)).asExpr('n'),
+				]),
+				'Aggregate scalar subquery with read modifiers',
+			],
+			[
+				departments
+					.columns([
+						'team',
+						count().as('groups'),
+						correlated.count().asExpr('n'),
+					])
+					.groupBy(['team']),
+				'Correlated scalar projection in an aggregating read',
+			],
+			[
+				departments.where(eq('id', subquery('employees').max('label'))),
+				'Columns "id" and "max" use different SQLite value types',
+			],
+			[
+				employees
+					.join('departments', {
+						as: 'EMPLOYEES_1',
+						on: eq('employees.departmentId', exprRef('EMPLOYEES_1.id')),
+					})
+					.columns([
+						exprRef('employees.id').as('id'),
+						subquery('employees')
+							.where(eq('departmentId', outerRef('EMPLOYEES_1.id')))
+							.count()
+							.asExpr('n'),
+					]),
+				'Qualifiers "EMPLOYEES_1" and "employees_1" compare equal',
+			],
+			[
+				departments.where(
+					inSubquery(
+						'id',
+						subquery('employees').select('id').where(scalarWhere),
+					),
+				),
+				'Aggregate scalar subquery in this filter',
+			],
+			[rewritten, 'Aggregate scalar subquery in this filter'],
+			[
+				orm
+					.withCte('picked')
+					.as(employees.columns(['id']).forUpdate())
+					.query((db) => db.select('picked').columns(['id'])),
+				'Locking in a named read',
+			],
+			[
+				orm
+					.withCte('picked')
+					.as(employees)
+					.query((db) => db.select('picked').columns(['id'])),
+				'Wildcard in a named read producer',
+			],
+			[
+				orm
+					.withCte('totals')
+					.as(
+						employees
+							.columns(['departmentId', count()])
+							.groupBy(['departmentId']),
+					)
+					.query((db) => db.select('totals').columns(['departmentId'])),
+				'Unnamed expression in a named read producer',
+			],
+			[
+				orm
+					.withCte('picked')
+					.as(employees.columns(['id']))
+					.query((db) => db.select('picked')),
+				'Wildcard in a named read receiver',
+			],
+			[
+				orm
+					.withCte('counts')
+					.as(employees.columns([count().as('n'), count('label').as('N')]))
+					.query((db) => db.select('counts').columns(['n', 'N'])),
+				'Named read output "N" collides after folding',
+			],
+		] as const;
+		for (const [query, message] of cases)
+			await expect(query.all()).rejects.toThrow(message);
+		expect(prepare).not.toHaveBeenCalled();
+		expect(exec).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses unsupported grouped reads before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const exec = vi.spyOn(database, 'exec');
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: 'integer',
+					team: 'text',
+					label: 'text',
+					units: 'integer',
+					quota: 'bigint',
+					rate: { type: 'number', dbType: 'double precision' },
+					pay: 'decimal',
+					details: 'jsonb',
+					tags: { type: 'text', dbType: 'text[]' },
+					departmentId: ref('departments', { as: 'department' }),
+				},
+				departments: { id: 'integer', label: 'text' },
+			}),
+			adapter,
+		});
+		const read = orm.select('employees');
+		const grouped = read.columns(['team', count().as('n')]).groupBy(['team']);
+		const cases = [
+			[
+				read.groupBy(['team']),
+				'List the grouped outputs explicitly with .columns(...).',
+			],
+			[
+				read.columns(['team', 'id', count().as('n')]).groupBy(['team']),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.having(gt('id', 1)),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.having(eq('team', exprRef('label'))),
+				'Include "label" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.having(gt('n', exprRef('id'))),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.having(lt('id', exprRef('n'))),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[
+				grouped.having(gt('n', exprRef('team'))),
+				'Compare two integer values or two text values.',
+			],
+			[
+				grouped.orderBy('id'),
+				'Include "id" in groupBy() or select it through an aggregate.',
+			],
+			[grouped.having(gt('n', '0.5')), 'expected a valid bigint assignment'],
+			[
+				read.columns(['details', count().as('n')]).groupBy(['details']),
+				'Use a column with a supported SQLite equality in place of "details".',
+			],
+			[
+				read.columns([count(distinct('pay')).as('n')]),
+				'Use a column with a supported SQLite equality in place of "pay".',
+			],
+			[
+				read.columns([count(distinct('tags')).as('n')]),
+				'Use a column with a supported SQLite equality in place of "tags".',
+			],
+			[
+				read.columns([count(distinct('details')).as('n')]),
+				'Use a column with a supported SQLite equality in place of "details".',
+			],
+			...(['tags', 'pay'] as const).map(
+				(field) =>
+					[
+						read.columns([field, count().as('n')]).groupBy([field]),
+						`Use a column with a supported SQLite equality in place of "${field}".`,
+					] as const,
+			),
+			...[
+				fn('count', literal(1)).as('n'),
+				fn('count').as('n'),
+				fn('count', 'units', 'id').as('n'),
+				fn('sum', star()).as('n'),
+			].map(
+				(fold) =>
+					[
+						read.columns([fold]),
+						'Use one declared column, or COUNT(*) for a row count.',
+					] as const,
+			),
+			[
+				read.columns([fn('avg', 'units').as('n')]),
+				'Computed projection in a SQLite read is not supported yet',
+			],
+			[grouped.having(count().gt(literal(1.5))), /integer/i],
+			[grouped.having(literal(1.5).lt(count())), /integer/i],
+			[
+				read.columns([fn('count', star()).as('n')]).having(gt('n', 1)),
+				/["']n["']/,
+			],
+			[
+				read.columns([fn('count', star()), fn('count', exprRef('units'))]),
+				'Duplicate SQLite output "count".',
+			],
+			[
+				read.columns([count().filter(eq('department.label', 'Ops')).as('n')]),
+				/relation filter/i,
+			],
+			[
+				read.columns([
+					count()
+						.filter(existsSubquery(subquery('departments')))
+						.as('n'),
+				]),
+				/subquery/i,
+			],
+			[
+				read.columns([sum('pay').as('total')]),
+				'Use an integer column, or use MIN and MAX with a text column.',
+			],
+			...[
+				avg('pay').as('value'),
+				min('pay').as('value'),
+				max('pay').as('value'),
+				sum('rate').as('value'),
+				avg('rate').as('value'),
+			].map(
+				(fold) =>
+					[
+						read.columns([fold]),
+						'Use an integer column, or use MIN and MAX with a text column.',
+					] as const,
+			),
+			[
+				read.columns([avg('units').as('mean')]).having(gt('mean', 2)),
+				'Comparison or ordering of decimal column "avg"',
+			],
+			[
+				read.columns([avg('units').as('mean')]).having(gt('mean', param(null))),
+				'Comparison or ordering of decimal column "avg"',
+			],
+			[
+				read.columns([avg('units').as('mean')]).orderBy('mean'),
+				'Comparison or ordering of decimal column "mean"',
+			],
+			[
+				grouped.having(literal(10).lt(avg('units'))),
+				'Comparison or ordering of decimal column "avg"',
+			],
+			[
+				read.columns([sum('quota').as('total')]).having(gt('total', 2)),
+				'Comparison or ordering of decimal column "sum"',
+			],
+			[
+				read.columns([sum('quota').as('total')]).orderBy('total'),
+				'Comparison or ordering of decimal column "total"',
+			],
+			[grouped.having(eq('department.label', 'Ops')), /relation filter/i],
+			[grouped.having(existsSubquery(subquery('departments'))), /subquery/i],
+			[
+				read
+					.where(eq('id', 0))
+					.columns([min('label').as('low', { js: 'number' })]),
+				'Invalid numeric read option for SQLite aggregate output "low".',
+			],
+			[
+				read
+					.where(eq('id', 0))
+					.columns([avg('units').as('mean', { js: 'bigint' })]),
+				'Invalid numeric read option for SQLite aggregate output "mean".',
+			],
+			[
+				read.count().forUpdate(),
+				'Use forUpdate() without grouping or aggregates.',
+			],
+			[grouped.forUpdate(), 'FOR UPDATE/SHARE is incompatible with GROUP BY'],
+		] as const;
+		for (const [query, message] of cases) {
+			expect(() => query.dump()).toThrow(message);
+			await expect(query.all()).rejects.toThrow(message);
+		}
+		expect(prepare).not.toHaveBeenCalled();
+		expect(exec).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('preserves narrow extrema and uses the type of an explicit integer literal', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE employees (id INTEGER, units INTEGER); INSERT INTO employees VALUES (1,-32768), (2,1), (3,32767), (4,NULL), (5,1)',
+		);
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: 'integer',
+					units: { type: 'integer', dbType: 'smallint', nullable: true },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const aggregate = read.columns([max('units').as('high')]);
+		const signedText = aggregate.having(gt('high', '+32766'));
+		const literalBoundary = aggregate.having(max('units').gt(literal(40000)));
+		for (const [query, parameters, rows] of [
+			[signedText, [32766n], [{ high: 32767 }]],
+			[literalBoundary, [40000n], []],
+		] as const) {
+			expect(query.dump().sql).toBe(
+				'SELECT "max"("employees"."units") AS "high" FROM "main"."employees" HAVING "max"("employees"."units") > $1',
+			);
+			expect(query.dump().params).toStrictEqual(parameters);
+			expect(await query.all()).toStrictEqual(rows);
+		}
+		expect(() => aggregate.having(gt('high', 40000)).dump()).toThrow(
+			'expected a valid smallint assignment',
+		);
+		expect(() =>
+			read
+				.columns([min('units').as('low')])
+				.having(gt('low', 40000))
+				.dump(),
+		).toThrow('expected a valid smallint assignment');
+		const exactOne = read.avg('units', 'mean').where(eq('id', 2));
+		expect(exactOne.dump().sql).toBe(
+			'SELECT "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees" WHERE "employees"."id" = $1',
+		);
+		expect(exactOne.dump().params).toStrictEqual([2n]);
+		expect(await exactOne.all()).toStrictEqual([
+			{ mean: '1.00000000000000000000' },
+		]);
+		const wideSum = read
+			.columns([
+				sum('units').as('total'),
+				fn('sum', distinct('units')).as('uniqueTotal'),
+				avg('units').as('mean'),
+			])
+			.where(gt('id', 1));
+		expect(wideSum.dump().sql).toBe(
+			'SELECT "sum"("employees"."units") AS "total", "sum"(DISTINCT "units") AS "uniqueTotal", "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees" WHERE "employees"."id" > $1',
+		);
+		expect(wideSum.dump().params).toStrictEqual([1n]);
+		expect(await wideSum.all()).toStrictEqual([
+			{ total: 32769n, uniqueTotal: 32768n, mean: '10923.0000000000000000' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses unsupported joins and orders before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const execute = vi.spyOn(adapter, 'execute');
+		const definition = schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				departmentId: ref('departments', { as: 'department' }),
+			},
+			departments: {
+				id: { type: 'integer', primaryKey: true },
+				name: 'text',
+				amount: { type: 'decimal', dbType: 'numeric(8,2)' },
+			},
+		});
+		const orm = createOrm({ schema: definition, adapter });
+		const aliases = orm
+			.select('employees')
+			.join('departments', { as: 'D', on: eq('departmentId', exprRef('D.id')) })
+			.join('departments', {
+				as: 'd',
+				on: eq('departmentId', exprRef('d.id')),
+			});
+		const aliasError = new InvalidOperationError(
+			'SQLite qualifier',
+			'Qualifiers "D" and "d" compare equal. Choose a different join alias.',
+		);
+		expect(() => aliases.dump()).toThrow(aliasError);
+		await expect(aliases.all()).rejects.toThrow(aliasError);
+		const compared = orm.select('employees').join('departments', {
+			as: 'department',
+			on: eq('departmentId', exprRef('department.name')),
+		});
+		const comparisonError = new InvalidOperationError(
+			'SQLite comparison',
+			'Columns "departmentId" and "name" use different SQLite value types. Compare columns of the same declared type.',
+		);
+		expect(() => compared.dump()).toThrow(comparisonError);
+		await expect(compared.all()).rejects.toThrow(comparisonError);
+		const ordered = orm
+			.select('employees')
+			.join('department', { type: 'left' })
+			.orderBy('department.amount')
+			.columns(['id'])
+			.limit(1);
+		const orderingError = expect.objectContaining({
+			name: 'NotYetSupportedError',
+			issue: 2222,
+			message:
+				'Comparison or ordering of decimal column "amount" in a SQLite read is not supported yet (#2222). Project the decimal values and sort them in your application, or order by a different column.',
+		});
+		expect(() => ordered.dump()).toThrow(orderingError);
+		await expect(ordered.all()).rejects.toThrow(orderingError);
+		const distinct = orm
+			.select('employees')
+			.join('employees', {
+				as: 'colleague',
+				on: eq('departmentId', exprRef('colleague.departmentId')),
+			})
+			.columns(['id'])
+			.distinct()
+			.orderBy('colleague.id');
+		const distinctError =
+			'Include the ORDER BY column in the SELECT DISTINCT projection.';
+		expect(() => distinct.dump()).toThrow(distinctError);
+		await expect(distinct.all()).rejects.toThrow(distinctError);
+		const joined = orm.select('employees').join('department');
+		const allRanges = joined.columns([]);
+		const wildcardError =
+			'Select the root wildcard explicitly with columns(["*"]).';
+		expect(() => allRanges.dump()).toThrow(wildcardError);
+		await expect(allRanges.all()).rejects.toThrow(wildcardError);
+		const ambiguous = joined.columns([exprRef('id').as('rootId')]);
+		const ambiguityError = 'Qualify the column with its table or join alias.';
+		expect(() => ambiguous.dump()).toThrow(ambiguityError);
+		await expect(ambiguous.all()).rejects.toThrow(ambiguityError);
+		const replacement = ordered.plan().intent;
+		const receipt = vi.fn();
+		const hooks = createHookManager().beforeQuery((context) => {
+			receipt(context.intent.from);
+			return { ...context, intent: replacement };
+		});
+		const hooked = createOrm({ schema: definition, adapter, hooks });
+		await expect(hooked.select('employees').all()).rejects.toThrow(
+			orderingError,
+		);
+		expect(receipt).toHaveBeenCalledExactlyOnceWith('employees');
+		expect(execute).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses SQL expression syntax in the adapter compiler and through the ORM', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const definition = schema({
+			employees: { id: 'integer', tags: { type: 'text', dbType: 'text[]' } },
+		});
+		const orm = createOrm({ schema: definition, adapter });
+		const ids = array(literal(1));
+		const read = orm.select('employees').columns([ids.as('ids')]);
+		expect(() =>
+			adapter.compile(read.plan(), { model: definition.model }),
+		).toThrow(nativeArrayRefusal);
+		expect(() => read.dump()).toThrow(nativeArrayRefusal);
+		await expect(read.all()).rejects.toThrow(nativeArrayRefusal);
+		for (const type of ['integer[]', '_int4']) {
+			expect(() =>
+				orm
+					.select('employees')
+					.columns([cast(literal('{1}'), type).as('ids')])
+					.dump(),
+			).toThrow(nativeArrayRefusal);
+		}
+		expect(() =>
+			orm
+				.select('employees')
+				.columns([fn('pg_catalog.array_agg', exprRef('id')).as('ids')])
+				.dump(),
+		).toThrow(nativeArrayRefusal);
+		const aggregate = plan(
+			{
+				type: 'select',
+				from: 'employees',
+				select: {
+					type: 'aggregate',
+					aggregates: [{ function: 'array_agg', field: 'id' }],
+				},
+			},
+			definition.model,
+		);
+		expect(() =>
+			adapter.compile(aggregate, { model: definition.model }),
+		).toThrow(nativeArrayRefusal);
+		const tags = subquery('employees')
+			.select(array(literal('staff')))
+			.build();
+		await expect(
+			orm.insert('employees').values({ id: 1, tags }).execute(),
+		).rejects.toThrow(nativeArrayRefusal);
+		expect(() =>
+			orm
+				.insert('employees')
+				.values({ tags: array(literal('staff')) })
+				.dump(),
+		).toThrow(nativeArrayRefusal);
+		const readTags = vi.fn(() => array(literal('staff')));
+		expect(() =>
+			orm
+				.insert('employees')
+				.values({
+					get tags() {
+						return readTags();
+					},
+				})
+				.dump(),
+		).toThrow(nativeArrayRefusal);
+		expect(readTags).toHaveBeenCalledTimes(1);
+		readTags.mockClear();
+		expect(() =>
+			orm
+				.insert('employees')
+				.values([
+					{
+						id: 1,
+						get tags() {
+							return readTags();
+						},
+					},
+					{ id: 2, tags: [] },
+				])
+				.dump(),
+		).toThrow(nativeArrayRefusal);
+		expect(readTags).toHaveBeenCalledTimes(1);
+		const window = orm
+			.select('employees')
+			.columns([rowNumber().as('position')]);
+		const windowRefusal = expect.objectContaining({
+			constructor: InvalidOperationError,
+			message:
+				'Invalid window expression: Window expressions are not supported by this adapter. Project the input columns and compute the result in your application.',
+		});
+		expect(() =>
+			adapter.compile(window.plan(), { model: definition.model }),
+		).toThrow(windowRefusal);
+		await expect(window.all()).rejects.toThrow(windowRefusal);
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses unavailable streaming and NQL before compiling their queries', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const compile = vi.spyOn(adapter, 'compile');
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter,
+		});
+		const stream = orm
+			.select('employees')
+			.columns([rowNumber().as('position')])
+			.stream();
+		await expect(stream.next()).rejects.toThrow('Cannot execute stream()');
+		expect(() => orm.nql`employees | select id`.dump()).toThrow(
+			'NQL in a SQLite query or write is not supported yet (#2223).',
+		);
+		expect(compile).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses unsupported predicate and scalar subqueries before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`CREATE TABLE departments (id INTEGER PRIMARY KEY);
+			CREATE TABLE employees (id INTEGER, "departmentId" INTEGER REFERENCES departments);
+			CREATE TABLE labels (name TEXT);
+			INSERT INTO departments VALUES (1);
+			INSERT INTO employees VALUES (1, 1), (2, 1);
+			INSERT INTO labels VALUES ('1');`);
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const execute = vi.spyOn(adapter, 'execute');
+		const definition = schema({
+			departments: { id: { type: 'integer', primaryKey: true } },
+			employees: {
+				id: 'integer',
+				departmentId: ref('departments', { inverse: 'employees' }),
+			},
+			labels: { name: 'text' },
+		});
+		const orm = createOrm({ schema: definition, adapter });
+		const foreign = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter,
+		});
+		const otherModel = orm
+			.select('departments')
+			.where(existsSubquery(foreign.select('employees')));
+		await expect(otherModel.all()).rejects.toThrow(
+			'Predicate subquery from a different declaring model in a SQLite read is not supported yet (#2222). Build the body with the same ORM or use a detached subquery().',
+		);
+		const folded = orm
+			.select('departments')
+			.join('employees', {
+				as: 'EMPLOYEES_SQ',
+				on: eq('id', exprRef('EMPLOYEES_SQ.id')),
+			})
+			.where(
+				existsSubquery(
+					subquery('employees').where(eq('id', outerRef('EMPLOYEES_SQ.id'))),
+				),
+			);
+		await expect(folded.all()).rejects.toThrow(
+			'Invalid SQLite qualifier: Qualifiers "EMPLOYEES_SQ" and "employees_sq" compare equal. Choose a different join alias.',
+		);
+
+		const wrongType = orm.select('departments').where(
+			inSubquery(
+				'id',
+				subquery('employees')
+					.select('id')
+					.where(inSubquery('id', subquery('labels').select('name'))),
+			),
+		);
+		await expect(wrongType.all()).rejects.toThrow(
+			'use different SQLite value types',
+		);
+
+		const projection = orm
+			.select('departments')
+			.columns(['id', subquery('employees').select('id').asExpr('firstId')]);
+		const scalarRefusal =
+			'Scalar subquery without a declared aggregate in a SQLite read is not supported yet (#2222). SQLite takes the first row if the body returns several. Run a separate read or compute the minimum or maximum of the matching rows.';
+		expect(() => projection.dump()).toThrow(scalarRefusal);
+		const membership = inSubquery(
+			'id',
+			subquery('employees').select('departmentId'),
+		);
+		if (!membership.subquery) throw new Error('Missing membership body.');
+		const wrapped = {
+			...orm.select('departments').plan().intent,
+			where: {
+				...membership,
+				subquery: { ...membership.subquery, countWrap: true },
+			},
+		};
+		for (const [replacement, refusal] of [
+			[projection.plan().intent, scalarRefusal],
+			[
+				wrapped,
+				'Invalid SQLite predicate subquery: A count-wrapped query cannot be a subquery body. Count the rows from a separate read.',
+			],
+		] as const) {
+			const receipt = vi.fn();
+			const failed = vi.fn();
+			const hooks = createHookManager()
+				.beforeQuery((context) => {
+					receipt(context.intent.from);
+					return { ...context, intent: replacement };
+				})
+				.onError(({ error, phase }) => failed(error, phase));
+			const hooked = createOrm({ schema: definition, adapter, hooks });
+			await expect(hooked.select('departments').all()).rejects.toThrow(refusal);
+			expect(receipt).toHaveBeenCalledExactlyOnceWith('departments');
+			expect(failed).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ message: refusal }),
+				'prepare',
+			);
+		}
+		const explicit = orm.select('departments').where(
+			exists('employees', {
+				where: inSubquery('id', subquery('employees').select('id')),
+			}),
+		);
+		await expect(explicit.all()).rejects.toThrow(
+			'Predicate subquery in this filter in a SQLite read is not supported yet (#2222). Use the root WHERE, an IN or EXISTS body, or a separate read.',
+		);
+		expect(execute).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses a native array from a nested default filter and a before-query hook', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const ids = array(literal(1));
+		const definition = schema(
+			{ departments: { id: 'integer' }, employees: { id: 'integer' } },
+			undefined,
+			{
+				defaultFilters: {
+					employees: { kind: 'expression', expr: op('=', ids, ids).intent },
+				},
+			},
+		);
+		const orm = createOrm({ schema: definition, adapter });
+		const nested = orm
+			.select('departments')
+			.where(existsSubquery(orm.select('employees')));
+		expect(() =>
+			adapter.compile(nested.plan(), { model: definition.model }),
+		).toThrow(nativeArrayRefusal);
+		expect(() => nested.dump()).toThrow(nativeArrayRefusal);
+		await expect(nested.all()).rejects.toThrow(nativeArrayRefusal);
+		const bound = orm
+			.withCte('picked')
+			.as(nested.columns(['id']))
+			.query((from) => from.select('picked'));
+		expect(() => bound.dump()).toThrow(nativeArrayRefusal);
+		const combined = orm
+			.select('departments')
+			.columns(['id'])
+			.unionAll(nested.columns(['id']));
+		await expect(combined.all()).rejects.toThrow(nativeArrayRefusal);
+		const replacement = orm
+			.select('departments')
+			.columns([ids.as('ids')])
+			.plan().intent;
+		const receipt = vi.fn();
+		const onError = vi.fn();
+		const hooks = createHookManager()
+			.beforeQuery((context) => {
+				receipt(context.intent.from);
+				return { ...context, intent: replacement };
+			})
+			.onError(({ error, phase }) => {
+				onError(error, phase);
+			});
+		const hooked = createOrm({ schema: definition, adapter, hooks });
+		await expect(hooked.select('departments').all()).rejects.toThrow(
+			nativeArrayRefusal,
+		);
+		expect(receipt).toHaveBeenCalledExactlyOnceWith('departments');
+		expect(onError).toHaveBeenCalledExactlyOnceWith(
+			nativeArrayRefusal,
+			'prepare',
+		);
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('validates the final multi-row conflict keys before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema({
+			employees: {
+				id: { type: 'integer', autoIncrement: true, primaryKey: true },
+				label: 'text',
+			},
+		});
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec("INSERT INTO employees VALUES (1, 'Original')");
+		const adapter = createSqliteAdapter(database);
+		const orm = createOrm({ schema: definition, adapter });
+		const hook = vi.fn();
+		const hooked = createOrm({
+			schema: definition,
+			adapter,
+			hooks: createHookManager().beforeMutation((context) => {
+				hook(context.data);
+				if (!Array.isArray(context.data)) return;
+				return {
+					...context,
+					data: context.data.map((row, index) =>
+						index === 0 ? row : { ...row, id: '1' },
+					),
+				};
+			}),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(
+			hooked
+				.upsert('employees')
+				.values([
+					{ id: 1, label: 'First' },
+					{ id: 2, label: 'Second' },
+				])
+				.onConflict(['id'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow('repeat a conflict key');
+		expect(hook).toHaveBeenCalledExactlyOnceWith([
+			{ id: 1, label: 'First' },
+			{ id: 2, label: 'Second' },
+		]);
+		await expect(
+			orm
+				.upsert('employees')
+				.values([{ label: 'First' }, { label: 'Second' }])
+				.onConflict(['id'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow('explicit non-null value');
+		await expect(
+			orm
+				.upsert('employees')
+				.values([
+					{ id: 1, label: 'First' },
+					{ id: 2, label: 'Second' },
+				])
+				.onConflict(['id'])
+				.doUpdate({ id: 3 })
+				.execute(),
+		).rejects.toThrow('cannot assign a conflict key column');
+		await expect(
+			orm
+				.upsert('employees')
+				.values({ id: 1 })
+				.onConflict(['id'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow('DO UPDATE has nothing to assign');
+		const readLabel = vi.fn(() => 'Mixed');
+		const capped = [
+			{ id: 2, label: 'First' },
+			{
+				id: 3,
+				get label() {
+					return readLabel();
+				},
+			},
+		];
+		expect(() =>
+			orm.insert('employees').values(capped).dump({ maxBatchSize: 1 }),
+		).toThrow('Batch size 2 exceeds maxBatchSize 1');
+		expect(() =>
+			orm
+				.upsert('employees')
+				.values(capped)
+				.onConflict(['id'])
+				.doNothing()
+				.dump({ maxBatchSize: 1 }),
+		).toThrow('Batch size 2 exceeds maxBatchSize 1');
+		await expect(
+			orm
+				.insert('employees')
+				.values([
+					{
+						id: 2,
+						get label() {
+							return readLabel();
+						},
+					},
+					{ id: 3 },
+				])
+				.execute(),
+		).rejects.toThrow('Use the same fields in each row');
+		expect(readLabel).not.toHaveBeenCalled();
+		await expect(
+			orm
+				.insert('employees')
+				// @ts-expect-error Exercise a JavaScript caller passing explicit undefined.
+				.values({ id: undefined, label: 'No allocation' })
+				.execute(),
+		).rejects.toThrow('omit the generated column');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(await orm.select('employees').all()).toStrictEqual([
+			{ id: 1, label: 'Original' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses a multi-row conflict update whose assignment can cascade through another table', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema(
+			{
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					team: { type: 'integer', nullable: true },
+					code: { type: 'integer', unique: true },
+				},
+				assignments: { code: 'integer', team: 'integer' },
+			},
+			{
+				employees: {
+					foreignKeys: [
+						ref('assignments', {
+							columns: ['id', 'team'],
+							references: ['code', 'team'],
+							onUpdate: 'CASCADE',
+						}),
+					],
+				},
+				assignments: {
+					uniqueConstraints: [
+						{ name: 'assignment_key', columns: ['code', 'team'] },
+					],
+					foreignKeys: [
+						ref('employees', {
+							columns: ['code'],
+							references: ['code'],
+							onUpdate: 'CASCADE',
+						}),
+					],
+				},
+			},
+		);
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec(`
+			INSERT INTO employees VALUES (1, NULL, 2), (2, NULL, 4);
+			INSERT INTO assignments VALUES (2, 1);
+			UPDATE employees SET team = 1 WHERE id = 2;
+		`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(
+			orm
+				.upsert('employees')
+				.values([
+					{ id: 1, code: 3 },
+					{ id: 3, code: 5 },
+				])
+				.onConflict(['id'])
+				.doUpdate()
+				.returning(['id', 'team', 'code'])
+				.execute(),
+		).rejects.toThrow('referenced by a value-changing ON UPDATE action');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+			{ id: 1, team: null, code: 2 },
+			{ id: 2, team: 1, code: 4 },
+		]);
+		expect(await orm.select('assignments').all()).toStrictEqual([
+			{ code: 2, team: 1 },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('validates the predicates of mutations and conflict actions before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema({
+			invoices: {
+				id: { type: 'integer', primaryKey: true },
+				amount: { type: 'decimal', dbType: 'numeric(4,2)' },
+				label: 'text',
+			},
+		});
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec("INSERT INTO invoices VALUES (1, '10.00', 'Original')");
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		const orderedDecimal = gt('amount', '9.00');
+		await expect(
+			orm
+				.update('invoices')
+				.set({ label: 'Update' })
+				.where(orderedDecimal)
+				.execute(),
+		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+		await expect(
+			orm.delete('invoices').where(orderedDecimal).execute(),
+		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+		await expect(
+			orm
+				.upsert('invoices')
+				.values({ id: 1, amount: '10.00', label: 'Conflict' })
+				.onConflict(['id'])
+				.doUpdate({ label: 'Changed' }, orderedDecimal)
+				.execute(),
+		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(await orm.select('invoices').all()).toStrictEqual([
+			{ id: 1, amount: '10.00', label: 'Original' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses target reads in multi-row conflict predicates before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const definition = schema({
+			employees: {
+				id,
+				label: 'text',
+				manager: ref('employees', {
+					roles: { parent: 'supervisor', children: 'reports' },
+					nullable: true,
+				}),
+			},
+			assignments: { id },
+			excluded: { id, label: 'text' },
+		});
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec(`
+			INSERT INTO employees(id, label) VALUES (2, 'Old');
+			INSERT INTO assignments VALUES (1);
+			INSERT INTO excluded VALUES (1, 'Old');
+		`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		const writes = orm
+			.upsert('employees')
+			.values([
+				{ id: 1, label: 'New' },
+				{ id: 2, label: 'Candidate' },
+			])
+			.onConflict(['id']);
+		const targetExists = existsSubquery(
+			subquery('employees').where(eq('id', 1)),
+		);
+		const refusal =
+			'Use one statement per row if later rows should see earlier changes';
+		for (const predicate of [
+			targetExists,
+			existsSubquery(subquery('assignments').where(targetExists)),
+			eq('id', subquery('employees').max('id')),
+			exists('reports'),
+		]) {
+			await expect(
+				writes
+					.doUpdate({ label: 'Updated' }, predicate)
+					.returning(['id'])
+					.execute(),
+			).rejects.toThrow(refusal);
+		}
+		await expect(
+			orm
+				.upsert('excluded')
+				.values({ id: 1, label: 'New' })
+				.onConflict(['id'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow('excluded also names the proposed row');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(
+			await orm.select('employees').columns(['id', 'label']).all(),
+		).toStrictEqual([{ id: 2, label: 'Old' }]);
+		const eligible = writes
+			.doUpdate(
+				{ label: 'External' },
+				existsSubquery(subquery('assignments').where(eq('id', 1))),
+			)
+			.returning(['id', 'label']);
+		const { sql, params } = eligible.dump();
+		expect([sql, params]).toStrictEqual([
+			'INSERT INTO "main"."employees" ("id", "label") VALUES ($1, $2), ($3, $4) ON CONFLICT ("id") DO UPDATE SET "label" = $5 WHERE EXISTS (SELECT 1 FROM "main"."assignments" AS "assignments_sq" WHERE "assignments_sq"."id" = $6) RETURNING "employees"."id" AS "id", "employees"."label" AS "label"',
+			[1n, 'New', 2n, 'Candidate', 'External', 1n],
+		]);
+		expect(
+			(await eligible.execute()).sort((a, b) => a.id - b.id),
+		).toStrictEqual([
+			{ id: 1, label: 'New' },
+			{ id: 2, label: 'External' },
+		]);
+		expect(
+			await orm
+				.upsert('employees')
+				.values({ id: 2, label: 'Candidate' })
+				.onConflict(['id'])
+				.doUpdate({ label: 'Later' }, targetExists)
+				.returning(['id', 'label'])
+				.execute(),
+		).toStrictEqual([{ id: 2, label: 'Later' }]);
+		expect(
+			await orm
+				.select('employees')
+				.columns(['id', 'label'])
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([
+			{ id: 1, label: 'New' },
+			{ id: 2, label: 'Later' },
+		]);
+		expect(await orm.select('excluded').all()).toStrictEqual([
+			{ id: 1, label: 'Old' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('uses binary equality for a declared BINARY conflict key', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema({
+			choices: {
+				id: { type: 'integer', primaryKey: true },
+				label: { type: 'text', unique: true },
+				note: 'text',
+			},
+		});
+		const table = definition.model.tables.get('choices')!;
+		const model = new ModelIRImpl(
+			new Map([
+				[
+					'choices',
+					{
+						...table,
+						columns: table.columns.map((column) =>
+							column.name === 'label'
+								? { ...column, collation: 'BiNaRy' }
+								: column,
+						),
+					},
+				],
+			]),
+			new Map(),
+		);
+		for (const statement of generateDDL(model)) database.exec(statement);
+		database.exec(
+			"INSERT INTO choices VALUES (1, 'a', 'Old'), (2, 'A', 'Upper')",
+		);
+		const orm = createOrm({
+			model,
+			adapter: createSqliteAdapter(database),
+			unsupportedFeatures: 'ignore',
+		});
+		const write = orm
+			.upsert('choices')
+			.values([
+				{ id: 3, label: 'a', note: 'Lower candidate' },
+				{ id: 4, label: 'A', note: 'Upper candidate' },
+			])
+			.onConflict(['label'])
+			.doUpdate({ note: 'Batch update' })
+			.returning(['id', 'note']);
+		const { sql, params } = write.dump();
+		expect([sql, params]).toStrictEqual([
+			'INSERT INTO "main"."choices" ("id", "label", "note") VALUES ($1, $2, $3), ($4, $5, $6) ON CONFLICT ("label") DO UPDATE SET "note" = $7 RETURNING "choices"."id" AS "id", "choices"."note" AS "note"',
+			[3n, 'a', 'Lower candidate', 4n, 'A', 'Upper candidate', 'Batch update'],
+		]);
+		expect(
+			(await write.execute()).sort((a, b) => Number(a.id) - Number(b.id)),
+		).toStrictEqual([
+			{ id: 1, note: 'Batch update' },
+			{ id: 2, note: 'Batch update' },
+		]);
+		expect(await orm.select('choices').orderBy('id').all()).toStrictEqual([
+			{ id: 1, label: 'a', note: 'Batch update' },
+			{ id: 2, label: 'A', note: 'Batch update' },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('applies the subquery scan policy in multi-row conflict predicates', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const definition = schema(
+			{ employees: { id, label: 'text' }, assignments: { id } },
+			undefined,
+			{ defaultFilters: { assignments: eq('id', 99) } },
+		);
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec(`
+			INSERT INTO employees VALUES (2, 'Old');
+			INSERT INTO assignments VALUES (1);
+		`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const writes = orm
+			.upsert('employees')
+			.values([
+				{ id: 1, label: 'New' },
+				{ id: 2, label: 'Candidate' },
+			])
+			.onConflict(['id']);
+		const hidden = writes
+			.doUpdate({ label: 'Updated' }, existsSubquery(orm.select('assignments')))
+			.returning(['id', 'label']);
+		const visible = writes
+			.doUpdate(
+				{ label: 'Visible' },
+				existsSubquery(
+					orm.withoutDefaultFilters().select('assignments').where(eq('id', 1)),
+				),
+			)
+			.returning(['id', 'label']);
+		const expectedSql =
+			'INSERT INTO "main"."employees" ("id", "label") VALUES ($1, $2), ($3, $4) ON CONFLICT ("id") DO UPDATE SET "label" = $5 WHERE EXISTS (SELECT 1 FROM "main"."assignments" AS "assignments_sq" WHERE "assignments_sq"."id" = $6) RETURNING "employees"."id" AS "id", "employees"."label" AS "label"';
+		const hiddenStatement = hidden.dump();
+		expect([hiddenStatement.sql, hiddenStatement.params]).toStrictEqual([
+			expectedSql,
+			[1n, 'New', 2n, 'Candidate', 'Updated', 99n],
+		]);
+		expect(await hidden.execute()).toStrictEqual([{ id: 1, label: 'New' }]);
+		const visibleStatement = visible.dump();
+		expect([visibleStatement.sql, visibleStatement.params]).toStrictEqual([
+			expectedSql,
+			[1n, 'New', 2n, 'Candidate', 'Visible', 1n],
+		]);
+		expect((await visible.execute()).sort((a, b) => a.id - b.id)).toStrictEqual(
+			[
+				{ id: 1, label: 'Visible' },
+				{ id: 2, label: 'Visible' },
+			],
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('stores the same statement clock for defaults and explicit now assignments', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const definition = schema({
+			times: {
+				id: { type: 'integer', primaryKey: true },
+				civil: { type: 'timestamp', dbType: 'timestamp' },
+				instant: { type: 'timestamp', dbType: 'timestamptz' },
+				civilDefault: {
+					type: 'timestamp',
+					dbType: 'timestamp',
+					default: 'now()',
+				},
+				instantDefault: {
+					type: 'timestamp',
+					dbType: 'timestamptz',
+					default: 'now()',
+				},
+			},
+		});
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+		});
+		const insert = (db: typeof orm) =>
+			db
+				.insert('times')
+				.values([
+					{ id: 1, civil: fn('now'), instant: fn('now') },
+					{ id: 2, civil: fn('now'), instant: fn('now') },
+				])
+				.returning(['id']);
+		const { sql, params } = insert(orm).dump();
+		expect([sql, params]).toStrictEqual([
+			`INSERT INTO "main"."times" ("id", "civil", "instant") VALUES ($1, "strftime"('%Y-%m-%dT%H:%M:%f000', 'now', 'localtime'), "strftime"('%Y-%m-%dT%H:%M:%f000Z', 'now')), ($2, "strftime"('%Y-%m-%dT%H:%M:%f000', 'now', 'localtime'), "strftime"('%Y-%m-%dT%H:%M:%f000Z', 'now')) RETURNING "times"."id" AS "id"`,
+			[1n, 2n],
+		]);
+		await orm.transaction(async (tx) => {
+			expect(
+				(await insert(tx).execute()).sort((a, b) => a.id - b.id),
+			).toStrictEqual([{ id: 1 }, { id: 2 }]);
+			const [first, second] = database
+				.prepare('SELECT id, instant, instantDefault FROM times ORDER BY id')
+				.all();
+			expect(second).toEqual({
+				id: 2,
+				instant: first?.instant,
+				instantDefault: first?.instant,
+			});
+			await setTimeout(20);
+			await tx
+				.update('times')
+				.where(eq('id', 2))
+				.set({ instant: fn('now') })
+				.execute();
+		});
+		const [one, two] = database
+			.prepare('SELECT * FROM times ORDER BY id')
+			.all();
+		const utc = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/;
+		expect(one).toEqual({
+			id: 1,
+			civil: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}$/),
+			instant: expect.stringMatching(utc),
+			civilDefault: one?.civil,
+			instantDefault: one?.instant,
+		});
+		expect(two).toEqual({
+			id: 2,
+			civil: one?.civil,
+			instant: expect.stringMatching(utc),
+			civilDefault: one?.civil,
+			instantDefault: one?.instant,
+		});
+		expect(Date.parse(String(two?.instant))).toBeGreaterThan(
+			Date.parse(String(one?.instant)),
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('keeps returned columns, schema selection, and unavailable batch sources at adapter entry points', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const prepare = vi.spyOn(database, 'prepare');
+		const definition = schema({
+			employees: { id: { type: 'integer', primaryKey: true } },
+		});
+		const orm = createOrm({ schema: definition, adapter });
+		const insert = orm.insert('employees').values({ id: 1 });
+		expect(() => insert.returning(['id'], { matchInput: true }).dump()).toThrow(
+			'Invalid insert: returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput',
+		);
+		const aliased = adapter.compileInsert(
+			{
+				type: 'insert',
+				table: 'employees',
+				values: [{ id: 1 }],
+				returning: ['employeeId'],
+				returningItems: [{ source: 'id', output: 'employeeId' }],
+			},
+			{ model: definition.model },
+		);
+		expect([aliased.sql, aliased.parameters]).toStrictEqual([
+			'INSERT INTO "main"."employees" ("id") VALUES ($1) RETURNING "employees"."id" AS "employeeId"',
+			[1n],
+		]);
+		const schemaRefusal = expect.objectContaining({
+			constructor: InvalidOperationError,
+			message:
+				'Invalid withSchema(): Schema selection is not supported by this adapter. Use its default schema.',
+		});
+		expect(() => orm.withSchema('main')).toThrow(schemaRefusal);
+		expect(() => adapter.withSchema('archive')).toThrow(schemaRefusal);
+		expect(() => insert.dump({ schemaName: 'archive' })).toThrow(schemaRefusal);
+		expect(() =>
+			adapter.compile(orm.select('employees').plan(), {
+				model: definition.model,
+				schemaName: 'archive',
+			}),
+		).toThrow(schemaRefusal);
+		const { sql, params } = insert.dump({ schemaName: 'main' });
+		expect({ sql, params }).toStrictEqual({
+			sql: 'INSERT INTO "main"."employees" ("id") VALUES ($1)',
+			params: [1n],
+		});
+		const row = { id: 1 };
+		Object.defineProperty(row, 'tags', { value: array(literal('staff')) });
+		const compiled = adapter.compileInsert(
+			{ type: 'insert', table: 'employees', values: [row] },
+			{ model: definition.model },
+		);
+		expect({ sql: compiled.sql, params: compiled.parameters }).toStrictEqual({
+			sql: 'INSERT INTO "main"."employees" ("id") VALUES ($1)',
+			params: [1n],
+		});
+		const batch = batchValues([[1]], ['id'], ['integer'], { alias: 'batch' });
+		const fromBatch = orm.from(batch);
+		expect(() =>
+			adapter.compile(fromBatch.plan(), {
+				model: definition.model,
+				schemaName: 'archive',
+			}),
+		).toThrow(schemaRefusal);
+		expect(() => fromBatch.dump()).toThrow(
+			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
+		);
+		const joined = orm
+			.select('employees')
+			.join(batch, { on: eq('employees.id', exprRef('batch.id')) });
+		expect(() => joined.dump()).toThrow(
+			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
+		);
+		const bound = orm
+			.withCte('picked')
+			.as(joined)
+			.query((from) => from.select('picked'));
+		expect(() => bound.dump()).toThrow(
+			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
+		);
+		expect(prepare).not.toHaveBeenCalled();
+		database.exec('CREATE TABLE employees(id INT PRIMARY KEY)');
+		expect(await adapter.execute(aliased)).toStrictEqual([{ employeeId: 1 }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('keeps bound JSON with expression-shaped keys and list cells opaque', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE employees (id INTEGER, data jsonb_text, tags text_array)',
+		);
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: 'integer',
+					data: 'jsonb',
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const data = { kind: 'window', args: [{ kind: 'array' }] };
+		await orm
+			.insert('employees')
+			.values({ id: 1, data: param(data), tags: ['staff'] })
+			.execute();
+		const query = orm.select('employees').where(inArray('id', [1, 2]));
+		expect(await query.all()).toStrictEqual([{ id: 1, data, tags: ['staff'] }]);
+		expect(() => orm.select('employees').distinct().dump()).toThrow(
+			'DISTINCT on jsonb output "data"',
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('reads JSONB fields and matches exact documents through SQLite queries', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE profiles (id INTEGER, data jsonb_text, tags TEXT)',
+		);
+		const insert = database.prepare(
+			'INSERT INTO profiles (id, data) VALUES (?, ?)',
+		);
+		insert.run(
+			1,
+			'{"flag":true,"a.b":3,"n":9007199254740993,"parts":[{"x":1,"y":2}],"nothing":null,"tags":["one","two"],"compound":{"bbbb":2,"aa":1,"n":1.2300e2,"é":5,"z":4}}',
+		);
+		insert.run(
+			2,
+			'{"flag":false,"n":9007199254740992,"parts":[{"x":1},{"y":2}],"nothing":"null"}',
+		);
+		insert.run(3, null);
+		insert.run(4, '[1,2]');
+		insert.run(5, '{"k":1,"k":2,"n":-0.00}');
+		insert.run(
+			6,
+			'{"selectors":{"0":"text zero","chosen":{"leaf":"Éclair"}},"label":"Ada","scalar":"visible","null":"named null"}',
+		);
+		const orm = createOrm({
+			schema: schema({
+				profiles: {
+					id: 'integer',
+					data: 'jsonb',
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('profiles');
+		const ids = read.columns(['id']).orderBy('id');
+		const data = exprRef('data');
+		const text = (key: string) => op('->>', data, literal(key));
+		const doc = (key: string) => op('->', data, literal(key));
+		const contains = (rhs: string) => op('@>', data, cast(param(rhs), 'jsonb'));
+		const projection = read
+			.columns([
+				'id',
+				text('flag').as('flag'),
+				text('n').as('exact'),
+				text('compound').as('compound'),
+				text('tags').as('arrayText'),
+				doc('a.b').as('dotted'),
+				doc('parts').as('parts'),
+				op('->', doc('tags'), literal(0)).as('first'),
+				op('->', doc('tags'), literal(2147483647)).as('beyond'),
+				op('->', doc('tags'), literal(-1)),
+			])
+			.where(eq('id', 1));
+		expect(await projection.all()).toStrictEqual([
+			{
+				id: 1,
+				flag: 'true',
+				exact: '9007199254740993',
+				compound: '{"n": 123.00, "z": 4, "aa": 1, "é": 5, "bbbb": 2}',
+				arrayText: '["one", "two"]',
+				dotted: 3,
+				parts: [{ x: 1, y: 2 }],
+				first: 'one',
+				beyond: null,
+				'?column?': 'two',
+			},
+		]);
+		const selectors = read
+			.where(eq('id', 6))
+			.columns([
+				op('->>', doc('selectors'), param(0)).as('bound'),
+				op('->>', data, literal(null)).as('literalNull'),
+				op('->>', data, param(null)).as('boundNull'),
+				op('->>', doc('scalar'), literal(0)).as('scalarZero'),
+				op('->>', doc('scalar'), literal(-1)).as('scalarLast'),
+				op('->>', doc('scalar'), literal(-2147483648)).as('scalarBeyond'),
+			]);
+		expect(selectors.dump().params).toStrictEqual(['0', null, 6n]);
+		expect(await selectors.all()).toStrictEqual([
+			{
+				bound: 'text zero',
+				literalNull: null,
+				boundNull: null,
+				scalarZero: 'visible',
+				scalarLast: 'visible',
+				scalarBeyond: null,
+			},
+		]);
+		expect(
+			await ids.where(op('=', text('flag'), param('true'))).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(await ids.where(text('flag').eq('false')).all()).toStrictEqual([
+			{ id: 2 },
+		]);
+		expect(await ids.where(doc('nothing').neq(null)).all()).toStrictEqual([
+			{ id: 1 },
+			{ id: 2 },
+		]);
+		expect(
+			await ids.where(isDistinctFrom(doc('nothing'), null)).all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		expect(
+			await ids
+				.where({
+					kind: 'comparison',
+					field: 'data',
+					operator: 'isDistinctFrom',
+					value: null,
+					jsonPath: ['nothing'],
+					jsonMode: 'json',
+				})
+				.all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		expect(await ids.where(text('nothing').neq(null)).all()).toStrictEqual([
+			{ id: 2 },
+		]);
+		expect(await ids.where(doc('nothing').eq(null)).all()).toStrictEqual([
+			{ id: 3 },
+			{ id: 4 },
+			{ id: 5 },
+			{ id: 6 },
+		]);
+		expect(await ids.where(text('nothing').eq(null)).all()).toStrictEqual([
+			{ id: 1 },
+			{ id: 3 },
+			{ id: 4 },
+			{ id: 5 },
+			{ id: 6 },
+		]);
+		const missing = (jsonMode: 'json' | 'text') =>
+			ids.where({
+				kind: 'comparison',
+				field: 'data',
+				operator: 'eq',
+				value: null,
+				jsonPath: ['nothing'],
+				jsonMode,
+			});
+		expect(await missing('json').all()).toStrictEqual([
+			{ id: 3 },
+			{ id: 4 },
+			{ id: 5 },
+			{ id: 6 },
+		]);
+		expect(await missing('text').all()).toStrictEqual([
+			{ id: 1 },
+			{ id: 3 },
+			{ id: 4 },
+			{ id: 5 },
+			{ id: 6 },
+		]);
+		const jsonLike = ids.where({
+			kind: 'like',
+			field: 'data',
+			pattern: 'écl%',
+			caseInsensitive: true,
+			jsonPath: ['selectors', 'chosen', 'leaf'],
+		});
+		expect(await jsonLike.all()).toStrictEqual([{ id: 6 }]);
+		expect(
+			await ids.where(contains('{"n":9.007199254740993e15}')).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(
+			await ids.where(contains('{"parts":[{"x":1,"y":2}]}')).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(await ids.where(contains('1')).all()).toStrictEqual([{ id: 4 }]);
+		expect(
+			await ids.where(contains('{"parts":[{"x":1}]}')).all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		expect(
+			await ids.where(contains('{"n":9007199254740992}')).all(),
+		).toStrictEqual([{ id: 2 }]);
+		expect(
+			await ids.where(contains('{"n":9007199254740993}')).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(await ids.where(contains('{"k":2,"n":0e5}')).all()).toStrictEqual([
+			{ id: 5 },
+		]);
+		expect(
+			await ids
+				.where({
+					kind: 'jsonContains',
+					field: 'data',
+					reversed: false,
+					value: '{"flag":true}',
+				})
+				.all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(
+			await ids
+				.where({
+					kind: 'comparison',
+					field: 'data',
+					operator: 'eq',
+					value: 'true',
+					jsonPath: ['flag'],
+					jsonMode: 'text',
+				})
+				.all(),
+		).toStrictEqual([{ id: 1 }]);
+		for (const [operator, value] of [
+			['eq', 'Éclair'],
+			['like', 'Écl%'],
+			['ilike', 'écl%'],
+		] as const) {
+			const path = ids.where({
+				kind: 'comparison',
+				field: 'data',
+				operator,
+				value,
+				jsonPath: ['selectors', 'chosen', 'leaf'],
+				jsonMode: 'text',
+			});
+			expect(path.dump().params).toStrictEqual([
+				'selectors',
+				'chosen',
+				'leaf',
+				operator === 'like' ? 'Écl*' : operator === 'ilike' ? 'écl*' : 'Éclair',
+			]);
+			expect(await path.all()).toStrictEqual([{ id: 6 }]);
+		}
+		for (const [operator, rows] of [
+			['like', []],
+			['ilike', [{ id: 6 }]],
+		] as const) {
+			const pattern = literal('a%');
+			const path = ids.where({
+				kind: 'comparison',
+				field: 'data',
+				operator,
+				value: pattern,
+				jsonPath: ['label'],
+				jsonMode: 'text',
+			});
+			const expression = ids.where({
+				kind: 'expression',
+				expr: text('label').intent,
+				operator,
+				value: pattern,
+			});
+			expect(await path.all()).toStrictEqual(rows);
+			expect(await expression.all()).toStrictEqual(rows);
+		}
+		const filtered = ids.where(contains('{"n":9007199254740993}'));
+		expect(filtered.dump().params).toStrictEqual(['{"n":9007199254740993}']);
+		expect(filtered.dump().sql).toBe(
+			'SELECT "profiles"."id" FROM "main"."profiles" WHERE "dbsp_jsonb_contains"("profiles"."data", $1) ORDER BY "profiles"."id" ASC NULLS LAST',
+		);
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(
+			read.columns([op('->>', data, param({ key: 'flag' })).as('value')]).all(),
+		).rejects.toThrow('Use a text key or a literal integer');
+		await expect(
+			ids.where(op('@>', data, cast(param({ n: Infinity }), 'jsonb'))).all(),
+		).rejects.toThrow('Use valid JSONB data');
+		await expect(
+			ids.where(op('&&', data, exprRef('tags'))).all(),
+		).rejects.toThrow('Use a related table');
+		await expect(ids.where(contains('{')).all()).rejects.toThrow(
+			'Use valid JSONB data',
+		);
+		await expect(ids.where(contains('1e131072')).all()).rejects.toThrow(
+			'Use valid JSONB data',
+		);
+		await expect(ids.where(op('@>', data, param('{}'))).all()).rejects.toThrow(
+			'Use cast(param(value)',
+		);
+		await expect(
+			ids.where(op('<@', data, cast(param('{}'), 'jsonb'))).all(),
+		).rejects.toThrow('Put the JSONB column on the left of @>');
+		await expect(
+			ids.where(op('=', data, cast(param('{}'), 'jsonb'))).all(),
+		).rejects.toThrow('Use ->> to extract and compare');
+		await expect(
+			ids.where(op('&&', exprRef('tags'), param(['x']))).all(),
+		).rejects.toThrow('Use a related table');
+		await expect(
+			ids.where(op('<@', exprRef('tags'), param(['x']))).all(),
+		).rejects.toThrow('Use a related table');
+		await expect(
+			read.columns([op('->>', exprRef('id'), literal('x')).as('value')]).all(),
+		).rejects.toThrow('Use a declared JSONB column');
+		await expect(
+			ids.where(text('flag').eq(param(false))).all(),
+		).rejects.toThrow('Compare the extracted JSONB text with a text value');
+		for (const value of [literal(-2147483649), literal(0.5), param('\uD800')]) {
+			await expect(
+				read.columns([op('->>', data, value).as('value')]).all(),
+			).rejects.toThrow(/signed integer literal|well-formed SQLite JSONB key/);
+		}
+		expect(() => ids.where(eq('data', '{"flag":true}')).dump()).toThrow(
+			'Use ->> to extract and compare a scalar field',
+		);
+		expect(() =>
+			ids
+				.where({
+					kind: 'jsonContains',
+					field: 'data',
+					value: '{}',
+					reversed: true,
+				})
+				.dump(),
+		).toThrow('Put the JSONB column on the left of @>');
+		expect(() =>
+			ids
+				.where(op('=', op('->>', data, param('bad\0key')), param('true')))
+				.dump(),
+		).toThrow('Use a well-formed SQLite JSONB key without NUL');
+		expect(prepare).not.toHaveBeenCalled();
+		expect(await filtered.all()).toStrictEqual([{ id: 1 }]);
+		expect(prepare).toHaveBeenCalledWith(filtered.dump().sql);
+	} finally {
+		database.close();
+	}
+});
+
+test('projects JSONB containment as a Boolean and preserves SQL NULL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE profiles (id INTEGER, data jsonb_text);
+			INSERT INTO profiles VALUES (1, '[1,2]'), (2, '{"items":[1,2]}'), (3, NULL), (4, 'null');
+		`);
+		const orm = createOrm({
+			schema: schema({ profiles: { id: 'integer', data: 'jsonb' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const contains = (rhs: unknown) =>
+			op('@>', exprRef('data'), cast(param(rhs), 'jsonb'));
+		const query = orm
+			.select('profiles')
+			.columns([
+				'id',
+				contains([2, 1, 2]).as('reordered'),
+				contains({ items: 1 }).as('nestedScalar'),
+				contains(null).as('absent'),
+				contains('null').as('jsonNull'),
+			])
+			.orderBy('id');
+		expect(await query.all()).toStrictEqual([
+			{
+				id: 1,
+				reordered: true,
+				nestedScalar: false,
+				absent: null,
+				jsonNull: false,
+			},
+			{
+				id: 2,
+				reordered: false,
+				nestedScalar: false,
+				absent: null,
+				jsonNull: false,
+			},
+			{
+				id: 3,
+				reordered: null,
+				nestedScalar: null,
+				absent: null,
+				jsonNull: null,
+			},
+			{
+				id: 4,
+				reordered: false,
+				nestedScalar: false,
+				absent: null,
+				jsonNull: true,
+			},
+		]);
+		const ranked = orm
+			.select('profiles')
+			.columns(['*', contains('null').as('matches')])
+			.distinctOn('id')
+			.orderBy('id');
+		expect(await ranked.all()).toStrictEqual([
+			{ id: 1, data: [1, 2], matches: false },
+			{ id: 2, data: { items: [1, 2] }, matches: false },
+			{ id: 3, data: null, matches: null },
+			{ id: 4, data: null, matches: true },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('uses SQLite’s JSON depth limit for stored and bound operator documents', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec('CREATE TABLE profiles (id INTEGER, data jsonb_text)');
+		const maximum = `{"items":${'['.repeat(999)}"["${']'.repeat(999)}}`;
+		const tooDeep = `[${maximum}]`;
+		const insert = database.prepare('INSERT INTO profiles VALUES (?, ?)');
+		insert.run(1, maximum);
+		insert.run(2, tooDeep);
+		const orm = createOrm({
+			schema: schema({ profiles: { id: 'integer', data: 'jsonb' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const ids = orm.select('profiles').columns(['id']);
+		const contains = (document: string) =>
+			op('@>', exprRef('data'), cast(param(document), 'jsonb'));
+		expect(
+			await ids.where(eq('id', 1)).where(contains(maximum)).all(),
+		).toStrictEqual([{ id: 1 }]);
+		const limit =
+			'SQLite JSON supports up to 1000 nested containers. Use a shallower JSONB document.';
+		await expect(
+			ids.where(eq('id', 1)).where(contains(tooDeep)).all(),
+		).rejects.toThrow(limit);
+		await expect(
+			ids.where(eq('id', 2)).where(contains(maximum)).all(),
+		).rejects.toThrow(limit);
+		for (const operator of ['->', '->>'] as const) {
+			await expect(
+				ids
+					.where(eq('id', 2))
+					.columns([op(operator, exprRef('data'), literal(0)).as('result')])
+					.all(),
+			).rejects.toThrow(limit);
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test('ranks filtered DISTINCT ON candidates before ordering and paging the winners', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE bids (
+				id INTEGER, department TEXT, value INTEGER, active INTEGER,
+				pay decimal_text(18,2), "__dbsp_rank" TEXT, "__dbsp_order_0" TEXT, "__dbsp_rank:1" TEXT
+			);
+			INSERT INTO bids VALUES
+				(1, 'A', 4, 1, '9007199254740992.00', 'A first', null, null),
+				(2, 'A', 7, 1, '9007199254740992.00', 'A winner', 'order field', 'suffixed field'),
+				(3, 'B', 5, 1, '9007199254740992.00', 'B first', null, null),
+				(4, 'B', 5, 1, '9007199254740993.00', 'B winner', null, null),
+				(5, NULL, 6, 1, '9007199254740993.00', 'No department', null, null),
+				(6, NULL, NULL, 1, '9007199254740993.00', 'No score', null, null),
+				(7, 'A', 100, 0, '9007199254740993.00', 'Inactive', null, null);
+		`);
+		const definition = schema({
+			bids: {
+				id: 'integer',
+				department: 'text',
+				value: 'integer',
+				active: 'boolean',
+				pay: { type: 'decimal', dbType: 'numeric(18,2)' },
+			},
+		});
+		const adapter = createSqliteAdapter(database);
+		const orm = createOrm({ schema: definition, adapter });
+		const read = orm.select('bids').where(eq('active', true));
+		const ranked = read
+			.distinct()
+			.distinctOn('department')
+			.orderBy('department')
+			.orderBy('value', 'desc', { nulls: 'last' })
+			.orderBy('id', 'desc');
+		const paged = ranked.columns(['id', 'value']).limit(2).offset(1);
+		expect(await paged.all()).toStrictEqual([
+			{ id: 4, value: 5 },
+			{ id: 5, value: 6 },
+		]);
+		expect(paged.dump().params).toStrictEqual([1n]);
+		expect(paged.dump().sql).toBe(
+			'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "bids"."department" ORDER BY "bids"."department" ASC NULLS LAST, "bids"."value" DESC NULLS LAST, "bids"."id" DESC NULLS FIRST) AS "__dbsp_rank", "bids"."department" AS "__dbsp_order_0", "bids"."value" AS "__dbsp_order_1", "bids"."id" AS "__dbsp_order_2", "bids"."id", "bids"."value" FROM "main"."bids" WHERE "bids"."active" = $1) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS LAST, "__dbsp_ranked"."__dbsp_order_2" DESC NULLS FIRST LIMIT 2 OFFSET 1',
+		);
+		const { department, id } = orm.tables.bids;
+		const star = ranked.columns(['*', id.as('selected')]).limit(1);
+		expect(await star.all()).toStrictEqual([
+			{
+				id: 2,
+				department: 'A',
+				value: 7,
+				active: true,
+				pay: '9007199254740992.00',
+				__dbsp_rank: 'A winner',
+				__dbsp_order_0: 'order field',
+				'__dbsp_rank:1': 'suffixed field',
+				selected: 2,
+			},
+		]);
+		const aliased = read
+			.columns([department.as('team'), 'id'])
+			.distinctOn('department')
+			.orderBy('team')
+			.orderBy('id', 'desc');
+		expect(await aliased.all()).toStrictEqual([
+			{ team: 'A', id: 2 },
+			{ team: 'B', id: 4 },
+			{ team: null, id: 6 },
+		]);
+		const aliasReport = plan(
+			{
+				type: 'select',
+				from: 'bids',
+				select: {
+					type: 'expressions',
+					columns: [
+						{ kind: 'columnAlias', column: 'department', alias: 'team' },
+						{ kind: 'column', column: 'id' },
+					],
+				},
+				where: eq('active', true),
+				distinctOn: ['team'],
+				orderBy: [
+					{ field: 'team', direction: 'asc' },
+					{ field: 'id', direction: 'desc' },
+				],
+			},
+			definition.model,
+		);
+		const aliasQuery = adapter.compile(aliasReport, {
+			model: definition.model,
+		});
+		const aliasSql =
+			'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER (PARTITION BY "bids"."department" ORDER BY "bids"."department" ASC NULLS LAST, "bids"."id" DESC NULLS FIRST) AS "__dbsp_rank", "bids"."department" AS "__dbsp_order_0", "bids"."id" AS "__dbsp_order_1", "bids"."department" AS "team", "bids"."id" FROM "main"."bids" WHERE "bids"."active" = $1) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST';
+		expect(aliasQuery.sql).toBe(aliasSql);
+		expect(aliased.dump().sql).toBe(aliasSql);
+		expect(aliasQuery.parameters).toStrictEqual([1n]);
+		expect(await adapter.execute(aliasQuery)).toStrictEqual([
+			{ team: 'A', id: 2 },
+			{ team: 'B', id: 4 },
+			{ team: null, id: 6 },
+		]);
+		const salaries = await read.columns(['pay']).distinctOn('pay').all();
+		expect(
+			salaries.sort((left, right) => left.pay.localeCompare(right.pay)),
+		).toStrictEqual([
+			{ pay: '9007199254740992.00' },
+			{ pay: '9007199254740993.00' },
+		]);
+		const byDepartmentAndValue = read
+			.columns(['id'])
+			.distinctOn('department', 'value');
+		await expect(
+			byDepartmentAndValue
+				.orderBy('id')
+				.orderBy('department')
+				.orderBy('value')
+				.all(),
+		).rejects.toThrow('Place the DISTINCT ON columns first in ORDER BY.');
+		expect(
+			await byDepartmentAndValue
+				.orderBy('value', 'desc', { nulls: 'last' })
+				.orderBy('department')
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([{ id: 2 }, { id: 5 }, { id: 3 }, { id: 1 }, { id: 6 }]);
+		const partialOrder = await read
+			.columns(['department', 'value'])
+			.distinctOn('department', 'value')
+			.orderBy('department')
+			.all();
+		expect(partialOrder.map((row) => row.department)).toStrictEqual([
+			'A',
+			'A',
+			'B',
+			null,
+			null,
+		]);
+		expect(partialOrder).toEqual(
+			expect.arrayContaining([
+				{ department: 'A', value: 4 },
+				{ department: 'A', value: 7 },
+				{ department: 'B', value: 5 },
+				{ department: null, value: 6 },
+				{ department: null, value: null },
+			]),
+		);
+		expect(await ranked.columns(['id']).offset(1).all()).toStrictEqual([
+			{ id: 4 },
+			{ id: 5 },
+		]);
+		const shadow = {
+			type: 'select',
+			from: 'bids',
+			select: {
+				type: 'expressions',
+				columns: [{ kind: 'columnAlias', column: 'id', alias: 'department' }],
+			},
+			where: eq('active', true),
+		} as const;
+		const byAlias = adapter.compile(
+			plan(
+				{
+					...shadow,
+					distinctOn: ['department'],
+					orderBy: [{ field: 'department', direction: 'asc' }],
+				},
+				definition.model,
+			),
+			{ model: definition.model },
+		);
+		expect(await adapter.execute(byAlias)).toStrictEqual([
+			{ department: 1 },
+			{ department: 2 },
+			{ department: 3 },
+			{ department: 4 },
+			{ department: 5 },
+			{ department: 6 },
+		]);
+		const byColumn = adapter.compile(
+			plan(
+				{
+					...shadow,
+					distinctOn: ['bids.department'],
+					orderBy: [
+						{ field: 'bids.department', direction: 'asc' },
+						{ field: 'id', direction: 'desc' },
+					],
+				},
+				definition.model,
+			),
+			{ model: definition.model },
+		);
+		expect(await adapter.execute(byColumn)).toStrictEqual([
+			{ department: 2 },
+			{ department: 4 },
+			{ department: 6 },
+		]);
+		const prepare = vi.spyOn(database, 'prepare');
+		expect(() =>
+			read
+				.distinctOn('department', 'value')
+				.orderBy('department')
+				.orderBy('id')
+				.dump(),
+		).toThrow('Place the DISTINCT ON columns first in ORDER BY.');
+		expect(() =>
+			read.distinctOn('department').orderBy(literal(1)).dump(),
+		).toThrow('Expression ordering');
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('requires named DISTINCT ON outputs if a ranked view field loses its public name', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const score = vi.fn((id: unknown) => BigInt(Number(id)) + 3n);
+		database.function('score', score);
+		database.exec(`
+			CREATE TABLE bids (id INTEGER, project TEXT);
+			INSERT INTO bids VALUES (1, 'sun'), (2, 'sun');
+			CREATE VIEW totals AS SELECT id, project, score(id) AS "__dbsp_rank" FROM bids;
+			CREATE VIEW labeled AS SELECT id, project, score(id) AS "__dbsp_rank:1" FROM bids;
+			CREATE VIEW scored AS SELECT id, project, score(id) AS score FROM bids;
+			CREATE VIEW suffixed AS SELECT id, project, score(id) AS "score:1" FROM bids;
+		`);
+		const orm = createOrm({
+			schema: schema({
+				totals: { id: 'integer', project: 'text', __dbsp_rank: 'integer' },
+				labeled: { id: 'integer', project: 'text', '__dbsp_rank:1': 'integer' },
+				scored: { id: 'integer', project: 'text', score: 'integer' },
+				suffixed: { id: 'integer', project: 'text', 'score:1': 'integer' },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const totals = orm.select('totals');
+		expect(await totals.where(eq('id', 1)).all()).toStrictEqual([
+			{ id: 1, project: 'sun', __dbsp_rank: 4 },
+		]);
+		const ranked = totals
+			.distinctOn('project')
+			.orderBy('project')
+			.orderBy('id');
+		score.mockClear();
+		await expect(ranked.all()).rejects.toThrow(
+			'Select named columns with .columns(...)',
+		);
+		const labeled = orm
+			.select('labeled')
+			.distinctOn('project')
+			.orderBy('project')
+			.orderBy('id');
+		await expect(labeled.all()).rejects.toThrow(
+			'Select named columns with .columns(...)',
+		);
+		const mixed = orm
+			.select('suffixed')
+			.columns(['score:1', '*'])
+			.distinctOn('project')
+			.orderBy('project')
+			.orderBy('id');
+		await expect(mixed.all()).rejects.toThrow(
+			'Select named columns with .columns(...)',
+		);
+		expect(score).not.toHaveBeenCalled();
+		expect(await ranked.columns(['id', '__dbsp_rank']).all()).toStrictEqual([
+			{ id: 1, __dbsp_rank: 4 },
+		]);
+		expect(await labeled.columns(['id', '__dbsp_rank:1']).all()).toStrictEqual([
+			{ id: 1, '__dbsp_rank:1': 4 },
+		]);
+		expect(
+			await orm
+				.select('scored')
+				.distinctOn('project')
+				.orderBy('project')
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([{ id: 1, project: 'sun', score: 4 }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses DISTINCT ON keys whose stored SQLite values cannot group as declared', () => {
+	const database = openSqliteDatabase();
+	try {
+		const orm = createOrm({
+			schema: schema({
+				bids: {
+					id: 'integer',
+					pay: 'decimal',
+					fixed: { type: 'decimal', dbType: 'numeric(8,2)' },
+					document: 'json',
+					data: 'jsonb',
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		for (const field of ['pay', 'document', 'data', 'tags'] as const) {
+			expect(() =>
+				orm.select('bids').columns(['id']).distinctOn(field).dump(),
+			).toThrow(
+				`Use a scalar grouping column with a supported SQLite equality in place of "${field}".`,
+			);
+		}
+		const read = orm.select('bids').distinctOn('id');
+		expect(() => read.orderBy('id').orderBy('fixed').dump()).toThrow(
+			'ordering of decimal column "fixed"',
+		);
+		expect(() => read.forUpdate().dump()).toThrow(
+			'Use forUpdate() without DISTINCT or DISTINCT ON.',
+		);
+		expect(() =>
+			read
+				.columns([op('->>', exprRef('data'), literal('v')).as('value')])
+				.orderBy('id')
+				.orderBy('value')
+				.dump(),
+		).toThrow('Expression ordering');
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test.each(borrowedIntegerReadModes)(
+	'refuses disabled foreign keys and UTF-16 on a borrowed handle with readBigInts = %s',
+	async (readBigInts) => {
+		const database = new DatabaseSync(':memory:', { readBigInts });
+		try {
+			database.exec('PRAGMA foreign_keys = OFF');
+			expect(() => createSqliteAdapter(database)).toThrow(
+				'Run PRAGMA foreign_keys = ON',
+			);
+			expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
+				readBigInts ? 0n : 0,
+			);
+			database.exec('PRAGMA foreign_keys = ON');
+			const orm = createOrm({
+				schema: schema({ employees: { name: 'text' } }),
+				adapter: createSqliteAdapter(database),
+			});
+			database.exec(`
+			PRAGMA encoding = 'UTF-16le';
+			CREATE TABLE employees (name TEXT);
+			INSERT INTO employees VALUES ('é'), ('Ā');
+		`);
+			await expect(
+				orm.select('employees').orderBy('name').all(),
+			).rejects.toThrow('Use a UTF-8 SQLite database');
+		} finally {
+			database.close();
+		}
+	},
+);
+
+test('reads actual star columns and keeps adjacent named outputs aligned', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (note TEXT, ticket INTEGER, id INTEGER, Name TEXT);
+			INSERT INTO employees VALUES ('extra', 9007199254740993, 1, 'Ada');
+		`);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer', name: 'text' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const { id } = orm.tables.employees;
+		const row = {
+			note: 'extra',
+			ticket: 9007199254740993n,
+			id: 1,
+			name: 'Ada',
+		};
+		const empty = read.columns([]);
+		const repeated = read.columns(['*', '*']);
+		const before = read.columns([id.as('employeeId'), '*']);
+		const after = read.columns(['*', id.as('employeeId')]);
+		expect(read.dump().sql).toBe(
+			'SELECT "employees".* FROM "main"."employees"',
+		);
+		expect(empty.dump().sql).toBe('SELECT * FROM "main"."employees"');
+		expect(repeated.dump().sql).toBe(
+			'SELECT "employees".* FROM "main"."employees"',
+		);
+		expect(before.dump().sql).toBe(
+			'SELECT "employees"."id" AS "employeeId", "employees".* FROM "main"."employees"',
+		);
+		expect(after.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "employeeId" FROM "main"."employees"',
+		);
+		for (const query of [read, empty, repeated, before, after]) {
+			expect(query.dump().params).toStrictEqual([]);
+		}
+		expect(await read.all()).toStrictEqual([row]);
+		expect(await empty.all()).toStrictEqual([row]);
+		expect(await repeated.all()).toStrictEqual([row]);
+		const uniqueRows = read.distinct().orderBy('id');
+		expect(uniqueRows.dump().sql).toBe(
+			'SELECT DISTINCT "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(uniqueRows.dump().params).toStrictEqual([]);
+		expect(await uniqueRows.all()).toStrictEqual([row]);
+		const beforeRows = await before.all();
+		const afterRows = await after.all();
+		expect(beforeRows).toStrictEqual([{ employeeId: 1, ...row }]);
+		expect(afterRows).toStrictEqual([{ ...row, employeeId: 1 }]);
+		expect(Object.keys(beforeRows[0]!)).toStrictEqual([
+			'employeeId',
+			'note',
+			'ticket',
+			'id',
+			'name',
+		]);
+		expect(Object.keys(afterRows[0]!)).toStrictEqual([
+			'note',
+			'ticket',
+			'id',
+			'name',
+			'employeeId',
+		]);
+		const duplicate = read.columns(['*', id.as('note')]);
+		await expect(duplicate.all()).rejects.toThrow(
+			'Duplicate SQLite output "note". Use a different column alias.',
+		);
+		await expect(duplicate.where(eq('id', 99)).all()).rejects.toThrow(
+			'Duplicate SQLite output "note". Use a different column alias.',
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('decodes named view outputs by position without a declared SQLite origin', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE start_dates (hire_date TEXT);
+			INSERT INTO start_dates VALUES ('2026-12-28');
+			CREATE VIEW employee_summary AS
+			SELECT CAST(9007199254740993 AS INTEGER) AS id, (2 > 1) AS active, hire_date AS hired FROM start_dates;
+		`);
+		const orm = createOrm({
+			schema: schema({
+				employee_summary: { id: 'bigint', active: 'boolean', hired: 'date' },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const { id, hired } = orm.tables.employee_summary;
+		const read = orm
+			.select('employee_summary')
+			.columns([
+				hired.as('startDate'),
+				'active',
+				id.as('employeeId'),
+				id.as('employeeId'),
+			]);
+		expect(read.dump().sql).toBe(
+			'SELECT "employee_summary"."hired" AS "startDate", "employee_summary"."active", "employee_summary"."id" AS "employeeId" FROM "main"."employee_summary"',
+		);
+		expect(read.dump().params).toStrictEqual([]);
+		expect(await read.all()).toStrictEqual([
+			{
+				startDate: new Date(2026, 11, 28),
+				active: true,
+				employeeId: 9007199254740993n,
+			},
+		]);
+		const mixed = orm
+			.select('employee_summary')
+			.columns([
+				col('hired', 'startDate'),
+				'*',
+				'*',
+				id.as('employeeId'),
+				id.as('employeeNumber'),
+			]);
+		expect(mixed.dump().sql).toBe(
+			'SELECT "employee_summary"."hired" AS "startDate", "employee_summary".*, "employee_summary"."id" AS "employeeId", "employee_summary"."id" AS "employeeNumber" FROM "main"."employee_summary"',
+		);
+		expect(mixed.dump().params).toStrictEqual([]);
+		expect(await mixed.all()).toStrictEqual([
+			{
+				startDate: new Date(2026, 11, 28),
+				id: 9007199254740993n,
+				active: true,
+				hired: new Date(2026, 11, 28),
+				employeeId: 9007199254740993n,
+				employeeNumber: 9007199254740993n,
+			},
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('rejects duplicate keys visible when preparing the read', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const observe = vi.fn(() => 'extra');
+		database.function('observe_note', observe);
+		database.exec(
+			'CREATE VIEW employees AS SELECT 1 AS id, observe_note() AS note',
+		);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm
+			.select('employees')
+			.columns(['*', orm.tables.employees.id.as('note')]);
+		await expect(read.all()).rejects.toThrow('Duplicate SQLite output "note".');
+		expect(observe).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('decodes the source and alias emitted for a named output', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (name TEXT, "employees.name" TEXT);
+			INSERT INTO employees VALUES ('2026-12-28', '2026-12-31');
+		`);
+		const model = schema({
+			employees: { name: 'text', 'employees.name': 'date' },
+		});
+		const orm = createOrm({
+			schema: model,
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const qualified = read.columns([orm.tables.employees.name.as('shown')]);
+		const bare = read.columns([exprRef('name').as('')]);
+		const dotted = read.columns(['employees.name']);
+		expect(qualified.dump().sql).toBe(
+			'SELECT "employees"."name" AS "shown" FROM "main"."employees"',
+		);
+		expect(bare.dump().sql).toBe('SELECT "name" FROM "main"."employees"');
+		expect(dotted.dump().sql).toBe(
+			'SELECT "employees"."employees.name" FROM "main"."employees"',
+		);
+		for (const query of [qualified, bare, dotted]) {
+			expect(query.dump().params).toStrictEqual([]);
+		}
+		expect(await qualified.all()).toStrictEqual([{ shown: '2026-12-28' }]);
+		expect(await bare.all()).toStrictEqual([{ name: '2026-12-28' }]);
+		expect(await dotted.all()).toStrictEqual([
+			{ 'employees.name': new Date(2026, 11, 31) },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('reads the implicit wildcard emitted for an empty expression list', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE employees (id INTEGER); INSERT INTO employees VALUES (1)',
+		);
+		const { model } = schema({ employees: { id: 'integer' } });
+		const adapter = createSqliteAdapter(database);
+		const report = plan(
+			{
+				type: 'select',
+				from: 'employees',
+				select: { type: 'expressions', columns: [] },
+			},
+			model,
+		);
+		const query = adapter.compile(report, { model });
+		expect(query.sql).toBe('SELECT * FROM "main"."employees"');
+		expect(query.parameters).toStrictEqual([]);
+		expect(await adapter.execute(query)).toStrictEqual([{ id: 1 }]);
+
+		const repeated = plan(
+			{
+				type: 'select',
+				from: 'employees',
+				select: {
+					type: 'expressions',
+					columns: [
+						{ kind: 'column', column: '*' },
+						{ kind: 'column', column: '*', as: '' },
+					],
+				},
+			},
+			model,
+		);
+		expect(() => adapter.compile(repeated, { model })).toThrow(
+			'More than one SQLite wildcard target. Select * once.',
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('orders a projected alias by its own column on either side of a wildcard', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (note INTEGER, id INTEGER);
+			INSERT INTO employees VALUES (1, 20), (2, 10);
+		`);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const alias = orm.tables.employees.id.as('Note');
+		const before = read.columns([alias, '*']).orderBy('Note');
+		const after = read.columns(['*', alias]).orderBy('Note');
+		expect(await before.all()).toStrictEqual([
+			{ Note: 10, note: 2n, id: 10 },
+			{ Note: 20, note: 1n, id: 20 },
+		]);
+		expect(await after.all()).toStrictEqual([
+			{ note: 2n, id: 10, Note: 10 },
+			{ note: 1n, id: 20, Note: 20 },
+		]);
+		expect(before.dump().sql).toBe(
+			'SELECT "employees"."id" AS "Note", "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(after.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "Note" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(before.dump().params).toStrictEqual([]);
+		expect(after.dump().params).toStrictEqual([]);
+	} finally {
+		database.close();
+	}
+});
+
+test('orders a mixed projection by either of two differently cased declared outputs', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (note INTEGER, id INTEGER);
+			INSERT INTO employees VALUES (1, 20), (2, 10);
+		`);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer', note: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const { id, note } = orm.tables.employees;
+		const before = read.columns([id.as('Note'), '*']).orderBy('Note');
+		const after = read.columns(['*', id.as('Note')]).orderBy('Note');
+		const physical = read.columns(['*', id.as('Note')]).orderBy(note);
+		const byAlias = [
+			{ Note: 10, note: 2, id: 10 },
+			{ Note: 20, note: 1, id: 20 },
+		];
+		expect(await before.all()).toStrictEqual(byAlias);
+		expect(await after.all()).toStrictEqual(byAlias);
+		expect(await physical.all()).toStrictEqual([
+			{ note: 1, id: 20, Note: 20 },
+			{ note: 2, id: 10, Note: 10 },
+		]);
+		expect(before.dump().sql).toBe(
+			'SELECT "employees"."id" AS "Note", "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(after.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "Note" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(physical.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "Note" FROM "main"."employees" ORDER BY "employees"."note" ASC NULLS LAST',
+		);
+		for (const query of [before, after, physical]) {
+			expect(query.dump().params).toStrictEqual([]);
+		}
+		const dotted = read
+			.columns(['*', exprRef('id').as('employees.note')])
+			.orderBy(note);
+		expect(dotted.dump().sql).toBe(
+			'SELECT "employees".*, "id" AS "employees.note" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(dotted.dump().params).toStrictEqual([]);
+		expect(await dotted.all()).toStrictEqual([
+			{ note: 2, id: 10, 'employees.note': 10 },
+			{ note: 1, id: 20, 'employees.note': 20 },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('preserves a SQLite name past the PostgreSQL identifier length', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const short = 'x'.repeat(63);
+		const long = 'x'.repeat(64);
+		database.exec(`
+			CREATE TABLE "${short}" (id INTEGER);
+			CREATE TABLE "${long}" (id INTEGER);
+			INSERT INTO "${short}" VALUES (63);
+			INSERT INTO "${long}" VALUES (64);
+		`);
+		const orm = createOrm({
+			schema: schema({ [long]: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const query = orm.select(long);
+		expect(query.dump().sql).toBe(`SELECT "${long}".* FROM "main"."${long}"`);
+		expect(await query.all()).toStrictEqual([{ id: 64 }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('refuses folded table and column collisions before compiling a partial projection', () => {
+	const database = openSqliteDatabase();
+	try {
+		const adapter = createSqliteAdapter(database);
+		const tables = createOrm({
+			schema: schema({ Staff: { id: 'integer' }, staff: { id: 'integer' } }),
+			adapter,
+		});
+		const columns = createOrm({
+			schema: schema({ staff: { Rank: 'integer', rank: 'integer' } }),
+			adapter,
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		expect(() => tables.select('Staff').columns(['id']).dump()).toThrow(
+			'SQLite names "Staff" and "staff" collide in main.',
+		);
+		expect(() => columns.select('staff').columns(['Rank']).dump()).toThrow(
+			'SQLite names "Rank" and "rank" collide in staff.',
+		);
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('orders by the source column and refuses DISTINCT ordering outside its projection', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (id INTEGER, rank INTEGER, name TEXT);
+			INSERT INTO employees VALUES (1, 2, 'Ada'), (2, 1, 'Ada');
+		`);
+		const orm = createOrm({
+			schema: schema({
+				employees: { id: 'integer', rank: 'integer', name: 'text' },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const { id, rank } = orm.tables.employees;
+		const ordered = orm
+			.select('employees')
+			.columns([id.as('Rank'), rank])
+			.orderBy('rank')
+			.limit(1);
+		expect(ordered.dump().sql).toBe(
+			'SELECT "employees"."id" AS "Rank", "employees"."rank" FROM "main"."employees" ORDER BY "employees"."rank" ASC NULLS LAST LIMIT 1',
+		);
+		expect(ordered.dump().params).toEqual([]);
+		expect(await ordered.all()).toEqual([{ Rank: 2, rank: 1 }]);
+		const prepare = vi.spyOn(database, 'prepare');
+		await expect(
+			orm.select('employees').columns(['name']).distinct().orderBy('id').all(),
+		).rejects.toThrow(
+			'Include the ORDER BY column in the SELECT DISTINCT projection',
+		);
+		expect(prepare).not.toHaveBeenCalled();
+		const row = await orm
+			.select('employees')
+			.where(eq('id', 1))
+			.columns([id.as('__proto__')])
+			.first();
+		expect(Object.hasOwn(row ?? {}, '__proto__')).toBe(true);
+		expect(Object.getPrototypeOf(row)).toBe(Object.prototype);
+		expect(Object.getOwnPropertyDescriptor(row, '__proto__')?.value).toBe(1);
+	} finally {
+		database.close();
+	}
+});
+
+test('quotes a SQLite keyword identifier for reading and writing', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec('CREATE TABLE "autoincrement" ("select" TEXT)');
+		const orm = createOrm({
+			schema: schema({ autoincrement: { select: 'text' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const value = "cost $1 ' and \\";
+		const insert = orm.insert('autoincrement').values({ select: value });
+		expect(insert.dump().sql).toBe(
+			'INSERT INTO "main"."autoincrement" ("select") VALUES ($1)',
+		);
+		expect(insert.dump().params).toStrictEqual([value]);
+		await insert.execute();
+		const query = orm
+			.select('autoincrement')
+			.columns(['select'])
+			.where(eq('select', value));
+		expect(query.dump().sql).toBe(
+			'SELECT "autoincrement"."select" FROM "main"."autoincrement" WHERE "autoincrement"."select" = $1',
+		);
+		expect(query.dump().params).toStrictEqual([value]);
+		expect(await query.all()).toStrictEqual([{ select: value }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('binds a whole membership list on a handle with one SQL variable', async () => {
+	const database = new DatabaseSync(':memory:', {
+		limits: { variableNumber: 1 },
+	});
+	try {
+		database.exec(
+			'CREATE TABLE jobs (id INTEGER); INSERT INTO jobs VALUES (1), (2), (3)',
+		);
+		const orm = createOrm({
+			schema: schema({ jobs: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = () => orm.select('jobs').orderBy('id');
+		const query = read().where(inArray('id', [1, 3]));
+		expect(query.dump().sql).toBe(
+			'SELECT "jobs".* FROM "main"."jobs" WHERE "jobs"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) ORDER BY "jobs"."id" ASC NULLS LAST',
+		);
+		expect(query.dump().params).toStrictEqual(['["1","3"]']);
+		expect(await query.all()).toStrictEqual([{ id: 1 }, { id: 3 }]);
+		const withNulls = Array<number | null | undefined>(4);
+		withNulls[0] = 1;
+		withNulls[2] = undefined;
+		withNulls[3] = null;
+		const excludes = read().where(not(inArray('id', withNulls)));
+		expect(excludes.dump().sql).toBe(
+			'SELECT "jobs".* FROM "main"."jobs" WHERE NOT ("jobs"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1))) ORDER BY "jobs"."id" ASC NULLS LAST',
+		);
+		expect(excludes.dump().params).toStrictEqual(['["1",null,null,null]']);
+		expect(await excludes.all()).toStrictEqual([]);
+		expect(
+			await read()
+				.where(not(inArray('id', [])))
+				.all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+	} finally {
+		database.close();
+	}
+});
+
+test('keeps SQLite helpers distinct from declared names and other function signatures', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE "pragma_function_list" (id INTEGER);
+			CREATE TABLE "json_each" (id INTEGER, name TEXT, "false" INTEGER);
+			INSERT INTO "json_each" VALUES (1, 'Éric', 1);
+		`);
+		database.function(
+			'dbsp_unicode_lower',
+			(left, right) => `${left}:${right}`,
+		);
+		database.function('dbsp_jsonb_text', (value) => String(value));
+		const orm = createOrm({
+			schema: schema({
+				json_each: { id: 'integer', name: 'text', false: 'integer' },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('json_each').columns(['id']);
+		const empty = read.where(inArray('id', []));
+		expect(empty.dump().sql).toBe(
+			'SELECT "json_each"."id" FROM "main"."json_each" WHERE 0',
+		);
+		expect(empty.dump().params).toStrictEqual([]);
+		expect(await empty.all()).toStrictEqual([]);
+
+		const members = read.where(inArray('id', [1]));
+		expect(members.dump().sql).toBe(
+			'SELECT "json_each"."id" FROM "main"."json_each" WHERE "json_each"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1))',
+		);
+		expect(members.dump().params).toStrictEqual(['["1"]']);
+		expect(await members.all()).toStrictEqual([{ id: 1 }]);
+		expect(
+			await read.where(like('name', 'é%', { caseInsensitive: true })).all(),
+		).toStrictEqual([{ id: 1 }]);
+		expect(
+			database.prepare("SELECT dbsp_unicode_lower('A', 'B') AS value").get()
+				?.value,
+		).toBe('A:B');
+		expect(
+			database.prepare("SELECT dbsp_jsonb_text('arity one') AS value").get()
+				?.value,
+		).toBe('arity one');
+		const functions = database.prepare('PRAGMA function_list').all();
+		for (const name of [
+			'dbsp_jsonb_text',
+			'dbsp_jsonb_extract',
+			'dbsp_jsonb_contains',
+		]) {
+			const signature = functions.find(
+				(fn) => fn.name === name && fn.narg === 2,
+			);
+			expect(signature).toBeDefined();
+			const deterministic = 0x800;
+			expect((Number(signature?.flags) & deterministic) !== 0).toBe(true);
+			database.exec(
+				`CREATE VIEW result AS SELECT ${name}('{}', '{}') AS value`,
+			);
+			expect(() => database.prepare('SELECT value FROM result').get()).toThrow(
+				'unsafe use',
+			);
+			database.exec('DROP VIEW result');
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test.each([false, true])(
+	'refuses a conflicting SQLite JSONB function with varargs = %s',
+	(varargs) => {
+		const database = openSqliteDatabase();
+		try {
+			database.function(
+				'dbsp_jsonb_contains',
+				{ varargs },
+				(source, operand) => `${source}:${operand}`,
+			);
+			expect(() => createSqliteAdapter(database)).toThrow(
+				'already defines dbsp_jsonb_contains()',
+			);
+			expect(
+				database
+					.prepare(
+						"SELECT dbsp_jsonb_contains('original', 'function') AS value",
+					)
+					.get()?.value,
+			).toBe('original:function');
+			expect(
+				database
+					.prepare('PRAGMA function_list')
+					.all()
+					.some(({ name }) => name === 'dbsp_jsonb_text'),
+			).toBe(false);
+		} finally {
+			database.close();
+		}
+	},
+);
+
+test.skipIf(!supportsConnectionReadModes).each([false, true])(
+	'preserves a borrowed BigInt connection’s read-only setting from query_only = %s',
+	async (queryOnly) => {
+		const database = new DatabaseSync(':memory:', {
+			readBigInts: true,
+			timeout: 125,
+		});
+		try {
+			database.exec(
+				"CREATE TABLE employees (id INTEGER, name TEXT); INSERT INTO employees VALUES (1, 'Ada')",
+			);
+			if (queryOnly) database.exec('PRAGMA query_only = ON');
+			const initialQueryOnly = queryOnly ? 1n : 0n;
+			const orm = createOrm({
+				schema: schema({ employees: { id: 'integer', name: 'text' } }),
+				adapter: createSqliteAdapter(database),
+			});
+			const locked = orm.select('employees').where(eq('id', 1)).forUpdate();
+			expect([locked.dump().sql, locked.dump().params]).toStrictEqual([
+				'SELECT "employees".* FROM "main"."employees" WHERE "employees"."id" = $1',
+				[1n],
+			]);
+			if (queryOnly) {
+				await expect(locked.all()).rejects.toThrow(
+					'Use a writable SQLite connection for forUpdate().',
+				);
+			}
+			await expect(
+				orm.transaction(
+					async (tx) => {
+						expect(
+							database.prepare('PRAGMA query_only').get()?.query_only,
+						).toBe(1n);
+						await expect(
+							tx.insert('employees').values({ id: 2, name: 'Bea' }).execute(),
+						).rejects.toThrow();
+						return tx.select('employees').all();
+					},
+					{ readOnly: true },
+				),
+			).resolves.toStrictEqual([{ id: 1, name: 'Ada' }]);
+			expect(database.prepare('PRAGMA query_only').get()?.query_only).toBe(
+				initialQueryOnly,
+			);
+			await expect(
+				orm.transaction(
+					async () => {
+						expect(
+							database.prepare('PRAGMA query_only').get()?.query_only,
+						).toBe(1n);
+						throw new Error('transaction body');
+					},
+					{ readOnly: true },
+				),
+			).rejects.toThrow('transaction body');
+			expect(database.prepare('PRAGMA query_only').get()?.query_only).toBe(
+				initialQueryOnly,
+			);
+			if (queryOnly) database.exec('PRAGMA query_only = OFF');
+			await expect(locked.all()).resolves.toStrictEqual([
+				{ id: 1, name: 'Ada' },
+			]);
+			await orm.insert('employees').values({ id: 2, name: 'Bea' }).execute();
+			expect(database.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(125n);
+			expect(
+				database
+					.prepare('SELECT id FROM employees ORDER BY id')
+					.all()
+					.map(({ id }) => id),
+			).toStrictEqual([1n, 2n]);
+		} finally {
+			database.close();
+		}
+	},
+);
+
+test.skipIf(!supportsConnectionReadModes).each([false, true])(
+	'refuses to borrow returnArrays with readBigInts = %s',
+	(readBigInts) => {
+		const database = new DatabaseSync(':memory:', {
+			readBigInts,
+			returnArrays: true,
+		});
+		try {
+			expect(() => createSqliteAdapter(database)).toThrow(
+				'Use returnArrays: false before lending this SQLite connection.',
+			);
+			expect(database.prepare('PRAGMA foreign_keys').get()).toStrictEqual([
+				readBigInts ? 1n : 1,
+			]);
+		} finally {
+			database.close();
+		}
+	},
+);
+
+test.each(borrowedIntegerReadModes)(
+	'preserves aggregate helper signatures on a borrowed connection with readBigInts = %s',
+	async (readBigInts) => {
+		const database = new DatabaseSync(':memory:', { readBigInts });
+		try {
+			database.exec(
+				'CREATE TABLE employees (units INTEGER); INSERT INTO employees VALUES (2), (3)',
+			);
+			database.function(
+				'dbsp_integer_avg',
+				(left, right) => `${left}:${right}`,
+			);
+			const orm = createOrm({
+				schema: schema({ employees: { units: 'integer' } }),
+				adapter: createSqliteAdapter(database),
+			});
+			const query = orm.select('employees').avg('units', 'mean');
+			expect(query.dump().sql).toBe(
+				'SELECT "dbsp_integer_avg"("employees"."units") AS "mean" FROM "main"."employees"',
+			);
+			expect(query.dump().params).toStrictEqual([]);
+			expect(await query.all()).toStrictEqual([{ mean: '2.5000000000000000' }]);
+			expect({
+				...database.prepare('SELECT dbsp_integer_avg(2, 3) AS v').get(),
+			}).toStrictEqual({ v: '2:3' });
+			database.exec(
+				'CREATE VIEW hidden_mean AS SELECT dbsp_integer_avg(units) AS v FROM employees',
+			);
+			expect(() => database.prepare('SELECT v FROM hidden_mean')).toThrow(
+				'unsafe use',
+			);
+		} finally {
+			database.close();
+		}
+	},
+);
+
+test.each(
+	borrowedIntegerReadModes.flatMap(
+		(readBigInts) =>
+			[
+				[readBigInts, false],
+				[readBigInts, true],
+			] as const,
+	),
+)(
+	'refuses a conflicting integer aggregate with readBigInts = %s and varargs = %s',
+	(readBigInts, varargs) => {
+		const database = new DatabaseSync(':memory:', { readBigInts });
+		try {
+			database.function(
+				'dbsp_integer_sum',
+				{ varargs },
+				(_value) => 'borrowed',
+			);
+			expect(() => createSqliteAdapter(database)).toThrow(
+				'already defines dbsp_integer_sum()',
+			);
+			expect({
+				...database.prepare('SELECT dbsp_integer_sum(2) AS v').get(),
+			}).toStrictEqual({ v: 'borrowed' });
+			expect(
+				database
+					.prepare('PRAGMA function_list')
+					.all()
+					.some(({ name }) => name === 'dbsp_integer_avg'),
+			).toBe(false);
+		} finally {
+			database.close();
+		}
+	},
+);

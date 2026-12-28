@@ -8,13 +8,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A push to a pull request cancels the run of the head it replaces. On main a
+  # run that has started finishes, and only the newest waiting run is kept.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -31,6 +37,7 @@ jobs:
       - run: pnpm -C packages/nql build
       - run: pnpm -C packages/core build
       - run: pnpm -C packages/adapter-pgsql build
+      - run: pnpm -C packages/adapter-sqlite build
       - run: pnpm biome check
       - run: pnpm typecheck
       # Workspace-wide, never a hand-written list of packages: this step used to
@@ -65,7 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - name: Cache Rust
@@ -102,7 +109,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -127,11 +134,13 @@ jobs:
           overwrite: true
 
   # `e2e` is a required check, and GitHub counts a skipped required job as
-  # passed. This job therefore always runs, and fails unless every job it needs
-  # passed.
+  # passed. This job therefore also runs after a failure, and fails unless every
+  # job it needs passed. In a cancelled run GitHub reports it as cancelled, which
+  # does not pass. With `always()` it would wait for a runner there, and the run
+  # that replaces the cancelled one would wait for it.
   e2e:
     needs: [test, e2e-shard]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Require every job this one needs to have passed
@@ -146,7 +155,7 @@ jobs:
           # commit of main whose coverage baseline applies.
           fetch-depth: 2
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -156,6 +165,7 @@ jobs:
       - run: pnpm -C packages/nql build
       - run: pnpm -C packages/core build
       - run: pnpm -C packages/adapter-pgsql build
+      - run: pnpm -C packages/adapter-sqlite build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: coverage-unit
@@ -182,23 +192,24 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD' }}
 
   # The compile cache check runs every unit and E2E suite again with each cache
-  # hit compared with a fresh statement, on the lowest Node major the packages
-  # support; the other jobs use .nvmrc. The unit suites and the E2E shards run
-  # apart, and the last job checks their receipts together.
+  # hit compared with a fresh statement, on Node.js 24, the lowest major that the
+  # next major release supports; the other jobs use .nvmrc. The unit suites and
+  # the E2E shards run apart, and the last job checks their receipts together.
   compile-cache-unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm -C packages/types build
       - run: pnpm -C packages/nql build
       - run: pnpm -C packages/core build
       - run: pnpm -C packages/adapter-pgsql build
+      - run: pnpm -C packages/adapter-sqlite build
       - name: Run the unit suites with cache verification
         run: |
           export DBSP_COMPILE_CACHE_RECEIPTS="$RUNNER_TEMP/receipts"
@@ -226,9 +237,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm -C packages/types build
@@ -252,7 +263,7 @@ jobs:
 
   compile-cache-verification:
     needs: [compile-cache-unit, compile-cache-e2e]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Require every job this one needs to have passed

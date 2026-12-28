@@ -15,6 +15,7 @@ NQL (Natural Query Language) is a pipe-based query language that compiles to par
 - [Basic Queries](#basic-queries)
 - [Named Parameters and Template Binding](#named-parameters-and-template-binding)
 - [Number Literals](#number-literals)
+- [Names and Texts](#names-and-texts)
 - [Filtering (WHERE)](#filtering-where)
 - [Sorting and Pagination](#sorting-and-pagination)
 - [Relations and Includes](#relations-and-includes)
@@ -82,6 +83,8 @@ A local CTE or read binding exposes the columns its SQL actually emits. Give a c
 `orm.nql` applies schema `defaultFilters` to physical table reads, including roots, relation includes and predicates, joins, subqueries, read bindings, CTE bodies and set-operation leaves. An insert or upsert applies the filter of its selected physical source within PostgreSQL's bind limit, including when a CTE uses the table's SQL name. Mutation targets and reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy. Use `orm.withoutDefaultFilters().nql` to opt out.
 
 Applicable filters on pseudo-column projections, binding relation-column projections and relation reads from projected CTEs are refused with the table name and query path. Many-to-many junction filters remain unsupported until #787.
+
+Default filters belong to the ORM. `adapter.compile()` applies those of its `defaultFilters` option, and none without it. With the option, it also refuses a binding relation-column projection of a filtered table and names the table, even when a binding has the name of that table. `dbsp repl` applies no default filter, with or without `--db`.
 
 ### Pipe Syntax
 
@@ -238,14 +241,34 @@ if (constant.sql !== 'SELECT 9007199254740993 AS n FROM users' || constant.param
 }
 ```
 
-- A whole number from -9007199254740991 to 9007199254740991 (`Number.MAX_SAFE_INTEGER`), and a decimal that JavaScript prints with the same value, are sent as a JavaScript number: `007` is sent as `7`, `1.50` as `1.5`.
-- Any other number keeps its digits. On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, it is a parameter. Inside an expression, as in a `select`, arithmetic, an argument of a function that is not an aggregate, a `case` result, or the default of `lag` and `lead`, it is written into the SQL text, and PostgreSQL types it `bigint` or `numeric` from its digits.
-- A number inside an expression, whether selected, filtered on or assigned, can therefore appear in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) covers parameters, not that text: pass a sensitive number as a parameter (`:name` or `${value}`).
-- A function that takes text needs the digits of such a number quoted: `lower('9007199254740993')`. PostgreSQL refuses `lower(9007199254740993)`, because it has no `lower(bigint)`.
+- On its own, as in `where id = …`, `in (…)`, `between`, or `set amount = …`, a number is a parameter. A whole number from -9007199254740991 to 9007199254740991 (`Number.MAX_SAFE_INTEGER`), and a decimal that JavaScript prints with the same value, are sent as a JavaScript number: `007` is sent as `7`, `1.50` as `1.5`. Any other number is sent as its digits.
+- Inside an expression, as in a `select`, arithmetic, an argument of a function that is not an aggregate, a `case` result, or the default of `lag` and `lead`, a number is a constant written into the SQL text, and PostgreSQL types it `integer`, `bigint` or `numeric` from its digits. `salary * 1.1` is `numeric` even when `salary` is an integer. The point and the zeros after it count: `salary / 7` is an integer division, `salary / 7.0` is not, and `100 * 1.50` is `150.00`.
+- A number inside an expression, whether selected, filtered on or assigned, therefore appears in the SQL text. [Parameter redaction](../guide/production.md#logging-redaction) masks a parameter that is itself a string and matches one of its patterns. It leaves the SQL text, the numbers and the contents of a list as they are. Do not log a query that holds a sensitive number, or log its SQL alone and pass the number as a parameter (`:name` or `${value}`).
+- A number that changes from one run to the next is better passed as a parameter: the SQL text then stays the same, and a [prepared statement](../guide/production.md#prepared-statements) can be reused. PostgreSQL types a parameter from the expression around it. When the other side of `+`, `-`, `*` or `/` is an integer column, the parameter is an integer: `salary / ${7.0}` is an integer division, and PostgreSQL refuses `salary * ${1.5}`. Write `salary * (0.0 + ${1.5})` to calculate with a `numeric`.
+- Where text goes in an expression, quote the digits: `lower('42')`, `coalesce(name, '0')`, `lag(name, 1, '0')`. PostgreSQL refuses `lower(42)`, because it has no `lower(integer)`, and `coalesce(name, 0)`, because `name` is text.
 - After `->` or `->>`, a number names the key made of its text: `meta->>007` reads the key `7`.
-- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991. A depth written on a recursive traversal in a `select` is from 1 to 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
+- `limit`, `offset`, a depth such as `descendant[3].name`, and the offset of `lag` and `lead` take a whole number, at most 9007199254740991; PostgreSQL refuses an offset of `lag` or `lead` above 2147483647. A depth written on a recursive traversal in a `select` is from 1 to 100. `limit 1.9` is refused; `limit 1.0` is `limit 1`.
 
 ---
+
+## Names and Texts
+
+A word is a column, a text is between single quotes. Double quotes around a word, as in `"bonus"`, also make a name.
+
+| Written | Meaning |
+|---------|---------|
+| `where salary > bonus` | compares two columns of the row |
+| `where salary > "bonus"` | the same |
+| `where salary in (bonus, 7)` | compares with the column `bonus` and with 7 |
+| `update employees set salary = bonus where id = 1` | copies the column `bonus` |
+| `where name = 'bonus'` | compares with the text `bonus` |
+| `where id in (vip)` | reads the query that `bind` or `with` names `vip`, or else the column |
+
+A list reads a named query only when it holds nothing else. The query must name its one column in a `select`. In a quantifier with an alias, such as `some(staff as s, …)`, the word is always a column: write `s.id in (vip | select id)` there.
+
+Some positions take only a text: the pattern of `like`, the key of `?` and the keys of `json_exists()`, `json_extract()` and `json_path()`. They read a word without quotes, or in double quotes, as that text and not as a column. Write single quotes there too: `name like 'bonus'`.
+
+`insert` and `upsert` refuse a column as a value: the new row has none to read. A bound of `between`, the value of `@>`, `<@`, `json_contains()` and `json_contained_by()`, and the default of `lag()` and `lead()` are sent as data, so a column is refused there too. Write `salary >= bonus and salary <= 9` instead of `salary between bonus and 9`.
 
 ## Filtering (WHERE)
 
@@ -410,7 +433,7 @@ WHERE employees.name LIKE $1
 
 ### IN (Value List)
 
-Check membership against a list of values. The list is bound as one array parameter.
+Check membership against a list of values. The values are bound as one array parameter, an empty list has no parameter, and each column in the list is compared on its own. On a column that dbsp knows to be an array, each element is one parameter: see [queries](../guide/queries.md). Texts that name a period, such as `'2025-Q1'`, are the exception: each stands for its range of dates, and such a list can hold nothing else.
 
 ```nql
 employees | where departmentId in (1, 2, 3)
@@ -474,7 +497,9 @@ WHERE NOT (employees.department_id = ANY ($1))
 
 ### ORDER BY
 
-Sort results by any column. Defaults to `asc`; specify `desc` for descending order.
+Sort results by any column. Defaults to `asc`; specify `desc` for descending order. An expression there is refused,
+as in `group by`: the message shows the expression when it can print it, and its kind otherwise. Over a `bind`, the
+checks of the bind come first: a column it does not project, a JSON operator or a window function is reported instead.
 
 ```nql
 posts | order by viewCount desc
@@ -573,7 +598,7 @@ customers | select *, orders.*
 <details><summary>SQL</summary>
 
 ```sql
-SELECT customers.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'orderNumber', __t__.order_number, 'customerId', __t__.customer_id, 'status', __t__.status, 'total', __t__.total, 'shippingAddressId', __t__.shipping_address_id, 'billingAddressId', __t__.billing_address_id, 'createdAt', __t__.created_at, 'updatedAt', __t__.updated_at) ORDER BY __t__.id ASC NULLS LAST) FROM ch5_ecommerce.orders AS __t__ WHERE __t__.customer_id = customers.id), '[]'::json) AS orders_json FROM ch5_ecommerce.customers
+SELECT customers.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'orderNumber', __t__.order_number, 'customerId', __t__.customer_id, 'status', __t__.status, 'total', CAST(__t__.total AS text), 'shippingAddressId', __t__.shipping_address_id, 'billingAddressId', __t__.billing_address_id, 'createdAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.created_at, NULL)) AS oid), __t__.created_at) AS text), 'updatedAt', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.updated_at, NULL)) AS oid), __t__.updated_at) AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM ch5_ecommerce.orders AS __t__ WHERE __t__.customer_id = customers.id), '[]'::json) AS orders_json FROM ch5_ecommerce.customers
 ```
 </details>
 
@@ -721,6 +746,11 @@ SELECT role_edges.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id
 *Schema: ecommerce*
 
 Aggregate functions combine with `group by` for per-group statistics. Here we count orders per customer.
+An aggregate also takes an expression of the row, such as `sum(price * quantity)`, except under `distinct`.
+`group by` takes columns: an expression there is refused, so compute it as a named output of a query, `| bind` it,
+and group the next query by that name. The message shows the expression when it can print it, and its kind
+otherwise. Over a `bind`, the checks of the bind come first: a column it does not project, a JSON operator or a window
+function is reported instead.
 
 ```nql
 orders | group by customerId | select count(*)
@@ -858,6 +888,8 @@ SELECT count(DISTINCT comments.author_name)
 ### RANK with PARTITION BY
 
 Rank products by price within each category. `PARTITION BY` creates independent ranking groups — NQL mirrors the SQL window function syntax exactly.
+The items of the `partition by` and `order by` of a window, and the value that a window function reads, are columns: an
+expression there is refused, as in `group by`. The offset of `lag` and `lead` is a non-negative integer, and their default a value, not a column.
 
 ```nql
 products | select *, rank() over (partition by categoryId order by price desc) as priceRank
@@ -1180,6 +1212,58 @@ WHERE EXISTS (
 
 *(3 rows — only departments that have at least one active employee)*
 
+A period such as `'2024-Q1'` is one value, from its first day up to the first day after it. Through a relation, one
+related row holds both of its bounds. The first query keeps the departments that hired someone in that quarter, and
+`not in` keeps those that hired nobody then:
+
+```nql
+departments | where employees.hireDate in '2024-Q1'
+```
+
+Two comparisons joined by `and` are two conditions, and each one asks whether some related row meets it, so the first
+query below also keeps a department that hired one person before the quarter and another after it. To test both on the
+same row, put them in a quantifier: the second query is the test the period makes.
+
+```nql
+departments | where employees.hireDate >= '2024-01-01' and employees.hireDate < '2024-04-01'
+departments | where some(employees, hireDate >= '2024-01-01' and hireDate < '2024-04-01')
+```
+
+`some(relation, condition)`, `none(…)` and `every(…)` write the same test with a condition of several columns or a
+nested quantifier. This keeps the departments that pay one of their employees more than their own budget:
+
+```nql
+departments | where some(employees as e, e.salary > budget)
+```
+
+Each name in the condition reads one row, and its first word says which one:
+
+| First word | Row |
+|---|---|
+| an alias | the row of the nearest quantifier with that alias, before a table or a relation of the same name |
+| the name of a table or a binding with a row around the condition | the nearest row of it without an alias; if its only row has an alias, that row |
+| anything else, in a quantifier without an alias | the related row |
+| anything else, in a quantifier with an alias | the row the quantifier starts from |
+
+What follows the first word is a column, or relations and a column: `e.department.name`. In the last two rows of the
+table the name can also start with a relation, `department.name`.
+
+- In a quantifier without an alias, the first word is the related row's own table, or else one of its relations, or else
+  the name of a table around it.
+- In a quantifier with an alias, `e.badges.name` follows the relation `badges` and `badges.name` is the table `badges`.
+  Where quantifiers are nested, the nearest one decides.
+- A quantifier inside another one starts from the row the outer one reached, and it can name every row around it. In a
+  subquery, a quantifier can also name the rows around the subquery.
+- As in SQL, an alias takes the place of the table's name. Where several rows of a table have an alias and none is
+  without one, the name of the table is refused, and the error lists the aliases, or asks for
+  different ones where two rows share an alias. Where the only row of the table has an
+  alias, SQL refuses the name and NQL reads that row: in
+  `departments | where some(employees as e, employees.salary > 10)`, `employees.salary` is `e.salary`.
+- In a quantifier with an alias, the right side of a comparison and the members of an `in (…)` list can be columns too.
+  In a quantifier without one they can too, and a name without a qualifier is a column of the related row:
+  `departments | where some(staff, salary > bonus)`. It is a column of one row: a relation path stays on the left. `like` patterns, `between` bounds and JSON values are data.
+- The condition tests one related row at a time, so an aggregate such as `count(*)` is refused there.
+
 ---
 
 ## Set Operations
@@ -1362,6 +1446,15 @@ recent_users | select username, createdAt
 
 - CTE names are reserved: they act as table references in the outer query
 - Duplicate CTE names are a semantic error
+- A CTE cannot take the name that an earlier statement of the same program is bound to. Rename one of the two, with every use of it, to a name that no table and no other query has. With two tables `products` and `archive` that both have `id` and `price`, this program is refused, because `src` names two queries:
+
+  ```text
+  products | where price > 9 | select id, price | bind src
+  insert into archive from src | select id | bind added
+  with src as (added | select id) src | select id
+  ```
+
+  With `with copied as (added | select id) copied | select id` as the last line, `dbsp repl` accepts it when it gets the three lines as one program: in one `--eval`, or in an `--input` file with ` \` at the end of the first two lines. With `--db`, add `!` at the end to run the write. Both `orm.nql` and `dbsp repl` run the program one statement after the other in one transaction, so a last `with` or set operation sees what the program wrote.
 - A set operation (`| union`, `| intersect`, `| except`) as a CTE body or as the outer query of a `with` is not supported yet (#1080): `compile()` reports it with the code `ERR-NOTYET-001` and the fields `construct`, `position` and `issue`, and `orm.nql` throws `NotYetSupportedError`
 - `with` is now a **reserved keyword** — identifiers named `with` require quoting
 
@@ -1417,7 +1510,7 @@ employees | select name, managementChain.*
 <details><summary>SQL</summary>
 
 ```sql
-SELECT employees.name, COALESCE((WITH RECURSIVE "managementChain_walk" AS (SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.id = employees.manager_id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, "managementChain_walk".__depth + 1 AS __depth, "managementChain_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "managementChain_walk" JOIN hierarchy.employees AS __n ON __n.id = "managementChain_walk".manager_id WHERE "managementChain_walk".__depth < 10 AND __n.id <> ALL ("managementChain_walk".__visited)) SELECT json_agg(json_build_object('id', "managementChain_walk".id, 'name', "managementChain_walk".name, 'email', "managementChain_walk".email, 'title', "managementChain_walk".title, 'departmentId', "managementChain_walk".department_id, 'managerId', "managementChain_walk".manager_id, 'hireDate', "managementChain_walk".hire_date, 'salary', "managementChain_walk".salary, '__dbsp_node', "managementChain_walk".__node_text, '__dbsp_parent', "managementChain_walk".__parent_text, '__dbsp_depth', "managementChain_walk".__depth) ORDER BY "managementChain_walk".__depth, "managementChain_walk".id) FROM "managementChain_walk"), '[]'::json) AS "managementChain_json" FROM hierarchy.employees
+SELECT employees.name, COALESCE((WITH RECURSIVE "managementChain_walk" AS (SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.id = employees.manager_id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, "managementChain_walk".__depth + 1 AS __depth, "managementChain_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "managementChain_walk" JOIN hierarchy.employees AS __n ON __n.id = "managementChain_walk".manager_id WHERE "managementChain_walk".__depth < 10 AND __n.id <> ALL ("managementChain_walk".__visited)) SELECT json_agg(json_build_object('id', "managementChain_walk".id, 'name', "managementChain_walk".name, 'email', "managementChain_walk".email, 'title', "managementChain_walk".title, 'departmentId', "managementChain_walk".department_id, 'managerId', "managementChain_walk".manager_id, 'hireDate', CAST(ROW(CAST(pg_typeof(COALESCE("managementChain_walk".hire_date, NULL)) AS oid), "managementChain_walk".hire_date) AS text), 'salary', CAST("managementChain_walk".salary AS text), '__dbsp_node', "managementChain_walk".__node_text, '__dbsp_parent', "managementChain_walk".__parent_text, '__dbsp_depth', "managementChain_walk".__depth) ORDER BY "managementChain_walk".__depth, "managementChain_walk".id) FROM "managementChain_walk"), '[]'::json) AS "managementChain_json" FROM hierarchy.employees
 ```
 </details>
 
@@ -1432,9 +1525,14 @@ employees | select name, allReports.*
 <details><summary>SQL</summary>
 
 ```sql
-SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.manager_id = employees.id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, "allReports_walk".__depth + 1 AS __depth, "allReports_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "allReports_walk" JOIN hierarchy.employees AS __n ON __n.manager_id = "allReports_walk".id WHERE "allReports_walk".__depth < 10 AND __n.id <> ALL ("allReports_walk".__visited)) SELECT json_agg(json_build_object('id', "allReports_walk".id, 'name', "allReports_walk".name, 'email', "allReports_walk".email, 'title', "allReports_walk".title, 'departmentId', "allReports_walk".department_id, 'managerId', "allReports_walk".manager_id, 'hireDate', "allReports_walk".hire_date, 'salary', "allReports_walk".salary, '__dbsp_node', "allReports_walk".__node_text, '__dbsp_parent', "allReports_walk".__parent_text, '__dbsp_depth', "allReports_walk".__depth) ORDER BY "allReports_walk".__depth, "allReports_walk".id) FROM "allReports_walk"), '[]'::json) AS "allReports_json" FROM hierarchy.employees
+SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.manager_id = employees.id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.id AS id, __n.name AS name, __n.email AS email, __n.title AS title, __n.department_id AS department_id, __n.manager_id AS manager_id, __n.hire_date AS hire_date, __n.salary AS salary, "allReports_walk".__depth + 1 AS __depth, "allReports_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "allReports_walk" JOIN hierarchy.employees AS __n ON __n.manager_id = "allReports_walk".id WHERE "allReports_walk".__depth < 10 AND __n.id <> ALL ("allReports_walk".__visited)) SELECT json_agg(json_build_object('id', "allReports_walk".id, 'name', "allReports_walk".name, 'email', "allReports_walk".email, 'title', "allReports_walk".title, 'departmentId', "allReports_walk".department_id, 'managerId', "allReports_walk".manager_id, 'hireDate', CAST(ROW(CAST(pg_typeof(COALESCE("allReports_walk".hire_date, NULL)) AS oid), "allReports_walk".hire_date) AS text), 'salary', CAST("allReports_walk".salary AS text), '__dbsp_node', "allReports_walk".__node_text, '__dbsp_parent', "allReports_walk".__parent_text, '__dbsp_depth', "allReports_walk".__depth) ORDER BY "allReports_walk".__depth, "allReports_walk".id) FROM "allReports_walk"), '[]'::json) AS "allReports_json" FROM hierarchy.employees
 ```
 </details>
+
+In a column of the list, a depth after the name stops the walk there: `allReports[2].name` returns the first two levels.
+It is a whole number from 1 to 100, and it replaces the relation's `maxDepth`. The star takes no depth. In a query
+that reads a table, the columns of one hierarchy are read from the same rows, so each of them writes the same depth: `allReports[2].name, allReports.title`
+is refused.
 
 Selected pseudo-column fields use the same payload resolver and private traversal keys:
 
@@ -1448,6 +1546,22 @@ employees | select name, allReports.name
 SELECT employees.name, COALESCE((WITH RECURSIVE "allReports_walk" AS (SELECT __n.name AS name, __n.id AS id, __n.manager_id AS manager_id, 1 AS __depth, array_remove(ARRAY[employees.id, __n.id], NULL) AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM hierarchy.employees AS __n WHERE __n.manager_id = employees.id AND __n.id IS DISTINCT FROM employees.id AND __n.id IS NOT NULL UNION ALL SELECT __n.name AS name, __n.id AS id, __n.manager_id AS manager_id, "allReports_walk".__depth + 1 AS __depth, "allReports_walk".__visited || __n.id AS __visited, CAST(__n.id AS text) AS __node_text, CAST(__n.manager_id AS text) AS __parent_text FROM "allReports_walk" JOIN hierarchy.employees AS __n ON __n.manager_id = "allReports_walk".id WHERE "allReports_walk".__depth < 10 AND __n.id <> ALL ("allReports_walk".__visited)) SELECT json_agg(json_build_object('name', "allReports_walk".name, '__dbsp_node', "allReports_walk".__node_text, '__dbsp_parent', "allReports_walk".__parent_text, '__dbsp_depth', "allReports_walk".__depth) ORDER BY "allReports_walk".__depth, "allReports_walk".id) FROM "allReports_walk"), '[]'::json) AS "allReports_json" FROM hierarchy.employees
 ```
 </details>
+
+### A Hierarchy after `bind`
+
+A role also reads the hierarchy of each row of a binding, in a column of the `select`:
+
+```nql
+employees | select id, name, managerId | bind staff
+staff | select name, allReports.name
+```
+
+- The column holds the values alone, nearest level first and without `depth`: `{ "name": "Ada", "allReports.name": ["Grace", "Linus"] }`. `allReports[1].name` stops at the first level.
+- The values are JSON values: a `bigint` or a `decimal` in the list is a number and can lose digits. Read such a column without the `bind` to keep them.
+- The binding must select the column that the walk starts from: the foreign key (`managerId`) for `managementChain`, the key it references (`id`) for `allReports`.
+- `ascendant` and `descendant` stand for the two directions without the name of a role. When the table has several hierarchies, they follow the first one of the schema whose column the binding selects. Write the name of the role there. A hierarchy that is itself called `ascendant` or `descendant` is read under that name.
+- In a cycle, a walk that comes back to its starting row returns that row too, once. Without a binding, the starting row is left out.
+- A hierarchy is refused elsewhere in a query that reads a binding, such as `where` or `order by`. `orm.nql` also refuses it on a table where a default filter applies.
 
 ---
 
@@ -1622,9 +1736,9 @@ update products set price = price * 1.1, name = upper(name) where stock > 0!
 
 ```sql
 UPDATE ch5_ecommerce.products
-SET price = products.price * $1, name = upper(products.name)
-WHERE products.stock > $2
--- params: [1.1, 0]
+SET price = products.price * 1.1, name = upper(products.name)
+WHERE products.stock > $1
+-- params: [0]
 ```
 </details>
 
@@ -1637,8 +1751,8 @@ products | where price > stock * 2 | select sku
 ```sql
 SELECT products.sku
 FROM ch5_ecommerce.products
-WHERE products.price > (products.stock * $1)
--- params: [2]
+WHERE products.price > (products.stock * 2)
+-- params: []
 ```
 </details>
 
@@ -1802,7 +1916,7 @@ When composing a direct bundle with a final `WITH`, give each CTE a name that no
 
 If the source filter takes an otherwise admissible statement over PostgreSQL's 65,535 bind parameters, compilation refuses it. A statement that already exceeds that limit can retain its original SQL and parameters in `.dump()` for compatibility.
 
-A tag program can also contain ordered mutations. A non-final mutation may end with `| bind <name>` when it includes a `| select ...` returning projection. During execution, each mutation runs in source order inside one adapter transaction; each mutation fires its own `beforeMutation` and `afterMutation` hooks. Rows returned by a bound mutation feed later statements as a standard SQL CTE, for example `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false UNION ALL VALUES (...))`. Each column is cast to its type from the model schema, so the CTE stays correctly typed even when zero rows come back. This is not a PostgreSQL writable CTE; NQL executes the mutation first, then materializes its returned rows for subsequent statements.
+A tag program can also contain ordered mutations. A non-final mutation may end with `| bind <name>` when it includes a `| select ...` returning projection. During execution, each mutation runs in source order inside one adapter transaction; each mutation fires its own `beforeMutation` and `afterMutation` hooks. Rows returned by a bound mutation feed later statements as a standard SQL CTE, for example `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false UNION ALL SELECT nql_binding_input.c0 AS c0 FROM pg_catalog.json_to_recordset(CAST($1 AS pg_catalog.json)) AS nql_binding_input(c0 uuid))`. Each column is read as its type from the model schema, so the CTE stays correctly typed even when zero rows come back. This is not a PostgreSQL writable CTE; NQL executes the mutation first, then materializes its returned rows for subsequent statements.
 
 Use `.dump()` to inspect the compile-only statement sequence. Each step in `sequence` has its own `sql` and `params`, numbered from `$1`. The top-level `sql` and `params` describe the last statement, whose result the program returns. Since `.dump()` does not execute the bound mutation, each empty runtime binding is emitted as a typed empty relation such as `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false)`:
 
@@ -1931,7 +2045,7 @@ users | where id in (created_user)`.dump();
   missingReturning = error instanceof Error ? error.message : String(error);
 }
 
-if (!missingReturning.includes('must include a `returning` clause')) {
+if (!missingReturning.includes("returns no rows. Add '| select <columns>' before '| bind created_user'")) {
   throw new Error(missingReturning || 'expected missing RETURNING failure');
 }
 
@@ -1966,12 +2080,16 @@ if (!nonProjectedColumn.includes("Column 'email' is not projected by NQL binding
 Constraints to rely on:
 
 - Every non-final statement in a multi-statement tag template must end with `| bind <name>`.
-- Binding names must be unique within one NQL program.
-- A bound mutation must include `| select ...` / `RETURNING` so it produces a referenceable result.
+- Binding names must be unique within one NQL program, and a later `with` clause cannot reuse one.
+- A bound mutation must include `| select ...`, which becomes `RETURNING`, so that later statements have rows to read.
 - Later statements may reference only columns projected by the bound query or mutation.
-- Bound mutation rows are materialized for later statements as standard SQL CTEs: runtime rows use `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false UNION ALL VALUES (...)`, while compile-only empty bindings use only the typed `SELECT CAST(NULL AS <type>) AS "<column>", ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.
+- Bound rows, those of a mutation and those of an earlier read, are materialized for later statements as standard SQL CTEs: runtime rows use a typed `SELECT ... WHERE false UNION ALL SELECT ... FROM pg_catalog.json_to_recordset(...)`, while compile-only empty bindings use only the typed `SELECT ... WHERE false` branch. Column types come from the model schema, so the CTE is correctly typed even with zero rows. They are not PostgreSQL writable CTEs.
+- The rows of a binding are one parameter, whatever their number, and a binding without rows has none: a JSON text that holds, for each cell, the text that PostgreSQL returned. A later statement reads this exact text: every digit of a `numeric` inside a `jsonb`, the microseconds of a `timestamptz`. A model type `json` without `dbType` is read as `jsonb`, which keeps one of two repeated keys. What a hook or a client type parser does to the rows does not change it. This text is one JavaScript string, which Node.js limits to about 536 million UTF-16 code units: above it the statement is refused and the program is rolled back. Bind fewer columns or rows, or copy the rows with one `insert into ... from` statement.
+- A `date`, a `timestamp` or a `timestamptz` must be returned in ISO form, the default `DateStyle` of PostgreSQL. When the session had another style at that moment, a statement that reads the binding is refused and the program is rolled back. Run `SET datestyle = 'ISO'`, or leave the column out of the binding. `infinity` and NULL are accepted in every style, and an array of dates is checked by its binary form instead.
+- PostgreSQL reads the text of a cell with the settings of the session. A program that changes `search_path`, `IntervalStyle` or `lc_monetary` between two statements, or a session with `extra_float_digits` at 0 or less, can change a `regclass`, an `interval`, a `money` or a floating-point value. When the style is not ISO, a range or a composite that contains dates can also change, because several time zones share one abbreviation. With `array_nulls` off, a NULL in a domain over an array becomes the text `NULL`.
 - Where-less NQL `update` and `delete` fail unless the compiler is explicitly configured with `allowUnfilteredMutations`.
 - A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows.
+- A read that is bound before a mutation and read after it cannot have, together, an array column, an `order by` and a row lock: see [below](#an-array-in-an-ordered-and-locked-binding).
 
 #### Snapshot semantics across an intervening mutation
 
@@ -2020,6 +2138,30 @@ if (!unsupportedSnapshotShape.includes('unsupported snapshot shape (#186)')) {
   throw new Error(unsupportedSnapshotShape || 'expected the sum snapshot to fail loud');
 }
 ```
+
+#### An array in an ordered and locked binding
+
+A program is refused and rolled back when a statement after a mutation reads a binding whose read comes before that mutation and has these three things together: an array column, an `order by`, and a row lock such as `for update`. This holds in `orm.nql` and in `dbsp repl`, even when the later statement does not read the array. Here `skills` is a `text[]`:
+
+```text
+employees | where status = 'waiting' | select id, skills | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+picked | select id, skills
+```
+
+```text
+Invalid NQL binding picked.skills: cannot preserve the result order of a row-locking producer
+```
+
+Bind only the key, under the same order and lock, and read the array from the table afterwards:
+
+```text
+employees | where status = 'waiting' | select id | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+employees | where id in (picked | select id) | select id, skills
+```
+
+The same row is locked and updated, and its `skills` are returned. The last statement reads the table after the mutation, so it returns the new value of a column that the program changes. When several rows are bound, give the last statement its own `order by`. If you do not need the order or the lock, remove it from the binding instead.
 
 ---
 
@@ -2104,6 +2246,24 @@ WITH active_users AS (SELECT users.id, users.username FROM iam_example.users WHE
 | 1  | alice    |
 
 *(1 row — the final query reads from the `active_users` binding)*
+
+**A named query that has the name of a table replaces that table** in the statements after it, as `WITH` does in SQL. This holds for a source you write and for a relation that reaches the table: a condition such as `some()`, a `flat` join, a relation in a `select`, and the condition of an `update` or a `delete`. The table that a write changes is always the table itself. Use the rule to narrow a table on purpose:
+
+```text
+employees | where active = true | bind employees
+departments | where some(staff, salary > 100) | select id
+```
+
+`staff` reads the active employees only.
+
+Do not give the name of one table to the rows of another. Nothing refuses it, and a write then changes the wrong rows:
+
+```text
+logs | select id | bind departments
+delete from employees where some(department, id = 3) | select id
+```
+
+`department` looks for the key of the employee among the ids of `logs`: when a log has the id 3, the employees of department 3 are deleted, whether that department exists or not. Choose a name that no table has, such as `recent_logs`.
 
 **Related subquery usage** — parenthesized queries can also feed `IN`:
 
@@ -2231,6 +2391,27 @@ employees | select name, salary, \
        when salary > 50000 then 'mid' \
        else 'junior' end as level
 ```
+
+The continued line must follow directly. In a batch, a statement whose last line ends with `\` and is followed by a blank line, a comment or the end of the input is an error: the batch executes nothing and exits with code 1. In the interactive REPL, a submitted text that ends with `\` is refused, and pasted lines are joined in the same way.
+
+### Batch Results
+
+With `--input` or `--eval`, every statement has one of four outcomes. The text report names the statements that were compiled only, failed or not run, and its last line gives the counts:
+
+```text
+Statements: 2 executed, 1 compiled only, 0 failed, 1 not run
+```
+
+| Outcome | `status` in JSON | Meaning |
+|---------|------------------|---------|
+| executed | `executed` | The database ran the statement, or the REPL ran the dot command |
+| compiled only | `compiled` | The statement was not sent to the database: no `--db`, execution turned off, or an NQL mutation without its final `!` |
+| failed | `failed` | The statement could not be read, compiled or executed |
+| not run | `not-run` | The batch ended before the statement, after `.exit` or because the input holds an unfinished statement |
+
+With `--format json`, every statement has its `status`, and the counts are in `summary`.
+
+The exit code is 1 when a statement failed, when an assertion failed or targets a statement that did not run, or when the input ends in an open transaction that wrote or locked rows. PostgreSQL rolls its writes back, so end the transaction: with `.commit` or `.rollback` after `.begin`, with `!COMMIT` or `!ROLLBACK` after `!BEGIN`. Statements that were compiled only or not run after `.exit` leave the exit code at 0: read the counts to know whether a write was executed.
 
 ---
 

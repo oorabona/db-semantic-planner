@@ -41,6 +41,7 @@ import {
 	schema,
 	star,
 	subquery,
+	type WhereIntent,
 } from '@dbsp/core';
 import { compile as compileNql } from '@dbsp/nql';
 import type {
@@ -82,6 +83,539 @@ const nodeRelations = schema({
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
+});
+
+describe('compiler choices for ordinary relation reads', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const model = schema({
+		users: { id },
+		posts: {
+			id,
+			authorId: ref('users', { unique: true, as: 'author', inverse: 'posts' }),
+		},
+		comments: {
+			id,
+			postId: ref('posts', { unique: true, as: 'post', inverse: 'comments' }),
+		},
+		notes: { id: 'integer', authorId: 'integer' },
+		incoming: { id: 'integer' },
+	});
+	let client: PoolClient;
+	beforeAll(async () => {
+		client = await (await getTestPool()).connect();
+		await client.query(`BEGIN;
+			CREATE TEMP TABLE users (id integer primary key);
+			CREATE TEMP TABLE posts (id integer primary key, "authorId" integer);
+			CREATE TEMP TABLE comments (id integer primary key, "postId" integer);
+			CREATE TEMP TABLE notes (id integer, author_id integer);
+			CREATE TEMP TABLE incoming (id integer);
+			INSERT INTO users VALUES (1), (2);
+			INSERT INTO posts VALUES (10, 1), (11, 2);
+			INSERT INTO comments VALUES (20, 10);
+			INSERT INTO notes VALUES (30, 2);`);
+	});
+	afterAll(async () => {
+		if (client) {
+			try {
+				await client.query('ROLLBACK');
+			} finally {
+				client.release();
+			}
+		}
+	});
+
+	const adapter = () =>
+		createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' });
+	const preferJoin = (pg: ReturnType<typeof adapter>) =>
+		vi
+			.spyOn(pg, 'resolveIncludeStrategy')
+			.mockImplementation(({ requested }) => ({
+				strategy: requested?.strategy ?? 'join',
+				reason: requested?.reason ?? 'compiler preference',
+				alternatives: ['json_agg', 'lateral', 'join'],
+			}));
+	const jsonAuthor = `SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.users AS __t__ WHERE __t__.id = posts."authorId"), '[]'::json) AS author_json FROM pg_temp.posts WHERE posts.id = $1`;
+	const joinAuthor =
+		'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1';
+	const authoredRow = [{ id: 10, authorId: 1, author: { id: 1 } }];
+
+	it('keeps the root when an automatically joined author is filtered out', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const orm = createOrm({
+			schema: schema(model.definition, undefined, {
+				defaultFilters: { users: eq('id', 2) },
+			}),
+			adapter: pg,
+		});
+		const query = orm
+			.select('posts')
+			.include('author', {
+				select: { type: 'fields', fields: ['id'] },
+			})
+			.orderBy('id');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts LEFT JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+		expect(answer).toHaveBeenCalledTimes(1);
+		expect(answer.mock.calls[0]?.[0]).toMatchObject({
+			relation: {
+				source: 'posts',
+				target: 'users',
+				type: 'belongsTo',
+				cardinality: 'one',
+				foreignKey: 'authorId',
+				targetKey: ['id'],
+			},
+			include: {
+				relation: 'author',
+				select: { type: 'fields', fields: ['id'] },
+			},
+			output: 'nested',
+			defaultFilter: {
+				kind: 'comparison',
+				field: 'id',
+				operator: 'eq',
+				value: 2,
+			},
+		});
+		expect(await query.all()).toEqual([
+			{ id: 10, authorId: 1, author: null },
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+		const imposed = query.withPlanOptions({ defaultIncludeStrategy: 'join' });
+		const authored = imposed.dump();
+		expect([authored.sql, authored.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+		expect(await imposed.all()).toEqual([
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+
+		answer.mockClear();
+		answer.mockImplementation(({ hasPerParentLimit }) => ({
+			strategy: hasPerParentLimit ? 'json_agg' : 'join',
+			reason: 'limited read',
+			alternatives: [],
+		}));
+		const limited = orm
+			.select('posts')
+			.include('author', {
+				select: { type: 'fields', fields: ['id'] },
+				include: [
+					{
+						relation: 'posts',
+						limit: 1,
+						orderBy: [{ field: 'id', direction: 'desc' }],
+						select: { type: 'fields', fields: ['id'] },
+					},
+				],
+			})
+			.orderBy('id');
+		const limitedDump = limited.dump();
+		expect([limitedDump.sql, limitedDump.params]).toEqual([
+			`SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) || jsonb_build_object('posts', COALESCE((SELECT json_agg(__lim.__row ORDER BY __lim.__key0 DESC) FROM (SELECT jsonb_build_object('id', __t1__.id) AS __row, __t1__.id AS __key0 FROM pg_temp.posts AS __t1__ WHERE __t1__."authorId" = __t__.id ORDER BY __t1__.id DESC LIMIT 1) AS __lim), '[]'::json)) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.users AS __t__ WHERE __t__.id = posts."authorId" AND __t__.id = $1), '[]'::json) AS author_json FROM pg_temp.posts ORDER BY posts.id ASC`,
+			[2],
+		]);
+		expect(
+			answer.mock.calls.map(([request]) => ({
+				path: request.relationPath,
+				limited: request.hasPerParentLimit,
+				limit: request.include.limit,
+				orderBy: request.include.orderBy,
+			})),
+		).toEqual([
+			{ path: 'author', limited: true, limit: undefined, orderBy: undefined },
+			{
+				path: 'author.posts',
+				limited: true,
+				limit: 1,
+				orderBy: [{ field: 'id', direction: 'desc' }],
+			},
+		]);
+		expect(await limited.all()).toEqual([
+			{ id: 10, authorId: 1, author: null },
+			{ id: 11, authorId: 2, author: { id: 2, posts: { id: 11 } } },
+		]);
+	});
+
+	it('preserves filtered roots under an override that leaves the strategy free', async () => {
+		const filtered = schema(model.definition, undefined, {
+			defaultFilters: { users: eq('id', 2) },
+		});
+		const select = (pg: ReturnType<typeof adapter>) =>
+			createOrm({ schema: filtered, adapter: pg })
+				.select('posts')
+				.include('author', { select: { type: 'fields', fields: ['id'] } })
+				.orderBy('id');
+		const stock = adapter();
+		const imposed = select(stock).withPlanOptions({
+			dialectCapabilities: {
+				...stock.dialectCapabilities,
+				supportsJsonAgg: false,
+			},
+		});
+		const authored = imposed.dump();
+		expect([authored.sql, authored.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+		expect(await imposed.all()).toEqual([
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+
+		const pg = adapter();
+		preferJoin(pg);
+		const query = select(pg).withPlanOptions({
+			dialectCapabilities: { ...pg.dialectCapabilities },
+		});
+		expect(await query.all()).toEqual([
+			{ id: 10, authorId: 1, author: null },
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+		const free = query.dump();
+		expect([free.sql, free.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts LEFT JOIN pg_temp.users AS author ON posts."authorId" = author.id AND author.id = $1 ORDER BY posts.id ASC',
+			[2],
+		]);
+	});
+
+	it('explains the LEFT JOIN cascade when a required target has a default filter', async () => {
+		const pg = adapter();
+		preferJoin(pg);
+		const orm = createOrm({
+			schema: schema(model.definition, undefined, {
+				defaultFilters: { posts: eq('id', 11) },
+			}),
+			adapter: pg,
+		});
+		const query = orm.select('comments').include('post.author').orderBy('id');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT comments.*, post.id AS "post.id", post."authorId" AS "post.authorId", post.id AS __dbsp_presence_post, author.id AS "post.author.id", author.id AS "__dbsp_presence_post.author" FROM pg_temp.comments LEFT JOIN pg_temp.posts AS post ON comments."postId" = post.id AND post.id = $1 LEFT JOIN pg_temp.users AS author ON post."authorId" = author.id ORDER BY comments.id ASC',
+			[11],
+		]);
+		expect(await query.all()).toEqual([{ id: 20, postId: 10, post: null }]);
+		expect(
+			dump.plan?.decisions
+				.filter((decision) => decision.type === 'join-type')
+				.map((decision) => decision.reasoning),
+		).toEqual([
+			'Relation comments.post has a default filter - using LEFT JOIN to preserve parent rows without matches',
+			'Relation posts.author inherits a LEFT JOIN from a default-filtered ancestor to preserve parent rows without matches',
+		]);
+	});
+
+	it('keeps inherited flat output through three includes', async () => {
+		const pg = adapter();
+		const answer = vi
+			.spyOn(pg, 'resolveIncludeStrategy')
+			.mockImplementation(({ output }) => ({
+				strategy: output === 'flat' ? 'join' : 'json_agg',
+				reason: 'requested output',
+				alternatives: [],
+			}));
+		const query: QueryIntent = {
+			type: 'select',
+			from: 'users',
+			orderBy: [{ field: 'id', direction: 'asc' }],
+			include: [
+				{
+					relation: 'posts',
+					strategy: 'flat',
+					include: [{ relation: 'comments', include: [{ relation: 'post' }] }],
+				},
+			],
+		};
+		const read = pg.compile({ query }, { model: model.model });
+		expect([read.sql, read.parameters]).toEqual([
+			'SELECT users.*, posts.id AS "posts.id", comments.id AS "posts.comments.id", post.id AS "posts.comments.post.id" FROM pg_temp.users LEFT JOIN pg_temp.posts AS posts ON users.id = posts."authorId" LEFT JOIN pg_temp.comments AS comments ON posts.id = comments."postId" LEFT JOIN pg_temp.posts AS post ON comments."postId" = post.id ORDER BY users.id ASC',
+			[],
+		]);
+		expect((await client.query(read.sql)).rows).toEqual([
+			{
+				id: 1,
+				'posts.id': 10,
+				'posts.comments.id': 20,
+				'posts.comments.post.id': 10,
+			},
+			{
+				id: 2,
+				'posts.id': 11,
+				'posts.comments.id': null,
+				'posts.comments.post.id': null,
+			},
+		]);
+		expect(
+			answer.mock.calls.map(([request]) => [
+				request.output,
+				request.parent?.output,
+			]),
+		).toEqual([
+			['flat', undefined],
+			['flat', 'flat'],
+			['flat', 'flat'],
+		]);
+	});
+
+	it('uses the strategy in an ordinary NQL plan, dump and execution', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const orm = createOrm({ schema: model, adapter: pg });
+		const query = orm.nql`posts | select *, author.* | order by id`;
+		expect(
+			query.plan().decisions.find((entry) => entry.type === 'include-strategy')
+				?.choice,
+		).toBe('join');
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id ORDER BY posts.id ASC',
+			[],
+		]);
+		expect(await query.all()).toEqual([
+			{ id: 10, authorId: 1, author: { id: 1 } },
+			{ id: 11, authorId: 2, author: { id: 2 } },
+		]);
+		expect(answer.mock.calls.map(([request]) => request.relationPath)).toEqual([
+			'author',
+			'author',
+			'author',
+		]);
+	});
+
+	it('uses the strategy once per nested include in a dump and a hooked read', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const observed = vi.fn();
+		const orm = createOrm({
+			schema: model,
+			adapter: pg,
+			hooks: createHookManager().afterQuery(({ sql, parameters }) =>
+				observed(sql, parameters),
+			),
+		});
+		const query = orm.select('users').include('posts.comments').orderBy('id');
+		const expectedSql =
+			'SELECT users.*, posts.id AS "posts.id", posts."authorId" AS "posts.authorId", posts.id AS __dbsp_presence_posts, comments.id AS "posts.comments.id", comments."postId" AS "posts.comments.postId", comments.id AS "__dbsp_presence_posts.comments" FROM pg_temp.users LEFT JOIN pg_temp.posts AS posts ON users.id = posts."authorId" LEFT JOIN pg_temp.comments AS comments ON posts.id = comments."postId" ORDER BY users.id ASC';
+		const expectedRequests = [
+			['include[0]', 'posts', undefined],
+			[
+				'include[0].include[0]',
+				'posts.comments',
+				{ strategy: 'join', output: 'nested' },
+			],
+		];
+		const requests = () =>
+			answer.mock.calls.map(([request]) => [
+				request.intentPath,
+				request.relationPath,
+				request.parent,
+			]);
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([expectedSql, []]);
+		expect(
+			dump.plan?.decisions.filter((entry) => entry.type === 'include-strategy'),
+		).toEqual([
+			{
+				id: 'includestrategy-001',
+				type: 'include-strategy',
+				choice: 'join',
+				reasoning:
+					'Relation users.posts (hasOne, cardinality: one) - using join selected by compiler preference',
+				alternatives: [],
+				context: { intentPath: 'include[0]', nodeId: 'include[0]' },
+			},
+			{
+				id: 'includestrategy-002',
+				type: 'include-strategy',
+				choice: 'join',
+				reasoning:
+					'Relation posts.comments (hasOne, cardinality: one) - using join selected by compiler preference',
+				alternatives: [],
+				context: {
+					intentPath: 'include[0].include[0]',
+					nodeId: 'include[0].include[0]',
+				},
+			},
+		]);
+		expect(requests()).toEqual(expectedRequests);
+		answer.mockClear();
+		expect(await query.all()).toEqual([
+			{
+				id: 1,
+				posts: { id: 10, authorId: 1, comments: { id: 20, postId: 10 } },
+			},
+			{ id: 2, posts: { id: 11, authorId: 2, comments: null } },
+		]);
+		expect(observed.mock.calls).toEqual([[expectedSql, []]]);
+		expect(requests()).toEqual(expectedRequests);
+	});
+
+	it('reuses a supplied plan and asks the receiving compiler in a CTE scope', async () => {
+		const issuer = adapter();
+		const issuingOrm = createOrm({ schema: model, adapter: issuer });
+		const receiver = adapter();
+		const answer = preferJoin(receiver);
+		const receivingOrm = createOrm({ schema: model, adapter: receiver });
+		const read = issuingOrm
+			.select('posts')
+			.include('author')
+			.where(eq('id', 10));
+		const plan = read.plan();
+		const stored = receiver.compile(plan, { model: model.model });
+		expect([stored.sql, stored.parameters]).toEqual([jsonAuthor, [10]]);
+		expect(answer).not.toHaveBeenCalled();
+		const dialectCapabilities = {
+			...issuer.dialectCapabilities,
+			supportsJsonAgg: false,
+		};
+		expect(() =>
+			receiver.compile(plan, { model: model.model, dialectCapabilities }),
+		).toThrow(
+			new Error(
+				'JSON aggregation for relation includes not supported by this adapter',
+			),
+		);
+		expect(answer).not.toHaveBeenCalled();
+		expect(await read.all()).toEqual(authoredRow);
+
+		const cte = receivingOrm
+			.withCte('ids')
+			.fromUnnest({ id: [10] }, { id: 'int4' })
+			.query(read);
+		const expectedSql =
+			'WITH ids AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $2';
+		const dump = cte.dump();
+		expect([dump.sql, dump.params]).toEqual([expectedSql, [[10], 10]]);
+		expect(answer).toHaveBeenCalledTimes(1);
+		answer.mockClear();
+		expect(await cte.execute()).toEqual(authoredRow);
+		expect(answer).toHaveBeenCalledTimes(1);
+
+		const override = read.withPlanOptions({ dialectCapabilities });
+		const overridden = override.dump();
+		expect([overridden.sql, overridden.params]).toEqual([joinAuthor, [10]]);
+		expect(await override.all()).toEqual(authoredRow);
+
+		if (!plan.intent) throw new Error('Expected the authored read');
+		answer.mockClear();
+		const direct = receiver.compile(
+			{ query: plan.intent },
+			{ model: model.model },
+		);
+		expect([direct.sql, direct.parameters]).toEqual([joinAuthor, [10]]);
+		const directWithOverride = receiver.compile(
+			{ query: plan.intent },
+			{ model: model.model, dialectCapabilities },
+		);
+		expect([directWithOverride.sql, directWithOverride.parameters]).toEqual([
+			joinAuthor,
+			[10],
+		]);
+		expect(answer.mock.calls.map(([, override]) => override)).toEqual([
+			undefined,
+			dialectCapabilities,
+		]);
+	});
+
+	it('asks for strategies in flat set operands and a write source compiled from an intent', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		answer.mockReturnValueOnce({
+			strategy: 'lateral',
+			reason: 'compiler preference',
+			alternatives: [],
+		});
+		const flat = (id: number): QueryIntent => ({
+			type: 'select',
+			from: 'posts',
+			select: { type: 'fields', fields: ['id', 'authorId'] },
+			include: [{ relation: 'author', strategy: 'flat' }],
+			where: eq('id', id),
+		});
+		const set = pg.compileSetOperation(
+			{
+				kind: 'setOperation',
+				op: 'union',
+				all: true,
+				left: flat(10),
+				right: flat(11),
+				orderBy: [{ field: 'id', direction: 'asc' }],
+			},
+			model.model,
+		);
+		expect([set.sql, set.parameters]).toEqual([
+			'SELECT posts.id, posts."authorId", users_lat_0.id AS "author.id" FROM pg_temp.posts LEFT JOIN LATERAL (SELECT users_inner_0.id FROM pg_temp.users AS users_inner_0 WHERE users_inner_0.id = posts."authorId") AS users_lat_0 ON true WHERE posts.id = $1 UNION ALL SELECT posts.id, posts."authorId", author.id AS "author.id" FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $2 ORDER BY id ASC',
+			[10, 11],
+		]);
+		expect((await client.query(set.sql, [...set.parameters])).rows).toEqual([
+			{ id: 10, authorId: 1, 'author.id': 1 },
+			{ id: 11, authorId: 2, 'author.id': 2 },
+		]);
+		expect(
+			answer.mock.calls.map(([request]) => request.include.strategy),
+		).toEqual(['flat', 'flat']);
+		answer.mockClear();
+		const source: QueryIntent = {
+			...flat(10),
+			select: { type: 'fields', fields: ['id'] },
+			include: [{ relation: 'author' }],
+		};
+		const write = pg.compileInsertFrom(
+			{
+				type: 'insert_from',
+				table: 'incoming',
+				source: 'picked',
+				columns: ['id'],
+				sourceQuery: source,
+			},
+			{ model: model.model },
+		);
+		expect([write.sql, write.parameters]).toEqual([
+			'WITH __dbsp_write_source_1 AS (SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1) INSERT INTO pg_temp.incoming (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
+			[10],
+		]);
+		await client.query(write.sql, [...write.parameters]);
+		expect((await client.query('SELECT id FROM incoming')).rows).toEqual([
+			{ id: 10 },
+		]);
+		expect(answer).toHaveBeenCalledTimes(1);
+	});
+
+	it('uses the issuing compiler casing in a composed read regardless of the dialect name', async () => {
+		const pg = createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+			dbCasing: 'snake_case',
+		});
+		Object.defineProperty(pg, 'dialectCapabilities', {
+			value: { ...pg.dialectCapabilities, name: 'another-dialect' },
+		});
+		const issuer = createOrm({ model: model.model, adapter: pg });
+		const receiver = createOrm({ model: model.model, adapter: adapter() });
+		const condition = existsSubquery(
+			issuer.select('notes').where(eq('authorId', 2)),
+		);
+		const read = (orm: typeof issuer) =>
+			orm.select('users').columns(['id']).where(condition).orderBy('id');
+		const query = read(issuer);
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT users.id FROM pg_temp.users WHERE EXISTS (SELECT 1 FROM pg_temp.notes AS notes_sq WHERE notes_sq.author_id = $1) ORDER BY users.id ASC',
+			[2],
+		]);
+		expect(await query.all()).toEqual([{ id: 1 }, { id: 2 }]);
+		expect(() => read(receiver).dump()).toThrow(
+			expect.objectContaining({
+				name: 'InvalidOperationError',
+				message:
+					'Invalid query composition: the issued builder adapter casing must match the statement adapter casing',
+			}),
+		);
+	});
 });
 
 it('keeps the issuing composite type through an NQL binding (#1441)', async () => {
@@ -179,6 +713,112 @@ it('keeps the issuing composite type through an NQL binding (#1441)', async () =
 			'DROP TABLE IF EXISTS pg_temp.pm_widgets, pg_temp.pm_pair_source; DROP TYPE IF EXISTS pg_temp.pm_blue, pg_temp.pm_red',
 		);
 		client.release();
+	}
+});
+
+it('reads the column types of the model that issued a nested query (#2044)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TYPE pg_temp.nq_price AS (n int4, amount numeric);
+			CREATE TYPE pg_temp.nq_rounded AS (n int4, amount numeric(3,0));
+			CREATE TEMP TABLE nq_docs (id integer PRIMARY KEY, tags text[]);
+			CREATE TEMP TABLE nq_notes (
+				id integer PRIMARY KEY, doc_id integer, span int4range, price pg_temp.nq_price
+			);
+			INSERT INTO nq_docs VALUES (1, ARRAY['blue', NULL]), (2, ARRAY['red']), (3, NULL);
+			INSERT INTO nq_notes VALUES
+				(1, 1, '[1,5)', '(7,1.4)'), (2, 2, '[8,9)', '(7,1)'), (3, 3, NULL, NULL);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const notes = (span: 'int4range' | 'daterange', dbType: string) => ({
+			id,
+			doc_id: 'integer' as const,
+			span,
+			price: { type: 'text', dbType, dbTypeKind: 'composite' } as const,
+		});
+		const adapter = createPgAdapter(client, { borrowedClient: true });
+		const issuer = createOrm({
+			schema: schema({ nq_notes: notes('int4range', 'pg_temp.nq_price') }),
+			adapter,
+		});
+		const lacking = createOrm({ schema: schema({ nq_docs: { id } }), adapter });
+		const differing = createOrm({
+			schema: schema({
+				nq_docs: { id },
+				nq_notes: notes('daterange', 'pg_temp.nq_rounded'),
+			}),
+			adapter,
+		});
+		const correlated = () =>
+			issuer.select('nq_notes').where(eq('doc_id', outerRef('id')));
+		// numeric(3,0) reads 1.4 as 1, which is the price of the second note.
+		const priced = () => correlated().where(eq('price', '(7,1.4)'));
+		const overlapping = () =>
+			correlated().where(rangeOverlaps('span', { lower: 1, upper: 3 }));
+		for (const read of [
+			(where: WhereIntent) =>
+				lacking
+					.select('nq_docs')
+					.columns(['id'])
+					.where(where)
+					.orderBy('id')
+					.all(),
+			(where: WhereIntent) =>
+				differing
+					.select('nq_docs')
+					.columns(['id'])
+					.where(where)
+					.orderBy('id')
+					.all(),
+		]) {
+			expect(await read(existsSubquery(overlapping()))).toStrictEqual([
+				{ id: 1 },
+			]);
+			expect(await read(existsSubquery(priced()))).toStrictEqual([{ id: 1 }]);
+		}
+		// 'blue' is no integer: a cast to the type of the inner model would fail.
+		const tagged = (dbType: 'text[]' | 'int4[]') => ({
+			id,
+			tags: { type: 'text', dbType } as const,
+		});
+		const inner = createOrm({
+			schema: schema({
+				nq_docs: tagged('int4[]'),
+				nq_notes: notes('int4range', 'pg_temp.nq_price'),
+			}),
+			adapter,
+		});
+		const same = op('=', exprRef('nq_docs.tags'), param(['blue', null]));
+		expect(
+			await createOrm({
+				schema: schema({ nq_docs: tagged('text[]') }),
+				adapter,
+			})
+				.select('nq_docs')
+				.columns([
+					'id',
+					inner
+						.select('nq_notes')
+						.columns([same.as('v')])
+						.where(eq('id', 1))
+						.asExpr('found'),
+				])
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([
+			{ id: 1, found: true },
+			{ id: 2, found: false },
+			{ id: 3, found: null },
+		]);
+	} finally {
+		try {
+			await client.query(
+				'DROP TABLE IF EXISTS pg_temp.nq_docs, pg_temp.nq_notes; DROP TYPE IF EXISTS pg_temp.nq_price, pg_temp.nq_rounded',
+			);
+		} finally {
+			client.release();
+		}
 	}
 });
 
@@ -1096,7 +1736,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							and(eq('score', 20), eq('score', outerRef('p05_targets.score'))),
 						),
 				);
-				let replacement = projected;
+				let replacement: WhereIntent = projected;
 				let guardFixed = false;
 				const hook = vi.fn((context: QueryHookContext) =>
 					guardFixed && context.fixed
@@ -1429,7 +2069,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			]);
 		});
 
-		it('keeps type lookup in the containing model when the issuer adds a range column', async () => {
+		it('reads a range column that only the issuing model declares', async () => {
 			const outer = schema({ range_widgets: { id } });
 			const inner = schema({
 				range_widgets: { id, period: { type: 'daterange' } },
@@ -1452,9 +2092,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				.columns(['id'])
 				.where(eq('id', 8))
 				.where(existsSubquery(body));
-			await expect(query.all()).rejects.toThrow(
-				"'period' has no declared type",
-			);
+			expect(await query.all()).toStrictEqual([{ id: 8 }]);
 		});
 
 		it.each(['missing field', 'scalar star'] as const)(
@@ -1467,10 +2105,11 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					}).withSchema(SCHEMA);
 					const missing = source
 						.select('widgets')
+						// @ts-expect-error label is not a column of this schema's widgets
 						.where(eq('label', 'label-9'));
 					const diagnostic =
 						form === 'missing field'
-							? "Declared column 'widgets.label' is absent from the physical model."
+							? "Table 'widgets' has no column 'label'."
 							: 'scalar subquery body projects 2 columns; a scalar subquery yields one value.';
 					const query =
 						form === 'missing field'
@@ -2049,7 +2688,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			]);
 		});
 
-		it('keeps native array guards on the containing model of an issued read', async () => {
+		it('guards a native array with the type of the issuing model', async () => {
 			await withBorrowed(async (client, adapter) => {
 				await client.query(`
 					CREATE TEMP TABLE native_seed (id int4, tags text[]) ON COMMIT DROP;
@@ -2058,10 +2697,11 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				const definition = schema({
 					native_seed: { id, tags: { type: 'text', dbType: 'text[]' } },
 				});
+				const containing = schema({
+					native_seed: { id, tags: { type: 'integer', dbType: 'int4[]' } },
+				});
 				const issuer = createOrm({
-					schema: schema({
-						native_seed: { id, tags: { type: 'integer', dbType: 'int4[]' } },
-					}),
+					schema: definition,
 					adapter: compileOnly(),
 				});
 				const parsed = compileNql(
@@ -2091,7 +2731,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							select: { type: 'fields', fields: ['v'] },
 						},
 					},
-					{ model: definition.model },
+					{ model: containing.model },
 				);
 				expect(compiled.sql).toContain(
 					arrayNullGuard('$1', 'text[]', 'coalesce'),
@@ -2110,53 +2750,67 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			});
 		});
 
-		it('keeps enum comparison inference on the containing model', async () => {
-			await withBorrowed(async (client, adapter) => {
-				await client.query(`
+		it.each(['issuing', 'containing'] as const)(
+			'compares an enum with the declaration of the issuing model when the %s one lists it',
+			async (listed) => {
+				await withBorrowed(async (client, adapter) => {
+					await client.query(`
 					CREATE TYPE ${SCHEMA}.stage AS ENUM ('ready', 'deleted');
 					CREATE TABLE ${SCHEMA}.jobs (id int4, stage ${SCHEMA}.stage);
 					INSERT INTO ${SCHEMA}.jobs VALUES (1, 'ready'), (2, 'deleted');
 				`);
-				const tables = {
-					jobs: { id, stage: { type: 'text', dbType: `${SCHEMA}.stage` } },
-				} as const;
-				const executingModel = Object.assign(schema(tables).model, {
-					enums: new Map([
-						[
-							'stage',
-							{ schema: SCHEMA, name: 'stage', values: ['ready', 'deleted'] },
-						],
-					]),
-				});
-				const issuer = createOrm({
-					schema: schema(tables),
-					adapter: compileOnly(),
-				}).withSchema(SCHEMA);
-				const issued = issuer
-					.select('jobs')
-					.columns(['id'])
-					.where(eq('stage', 'ready'))
-					.asExpr('read').intent;
-				if (issued.kind !== 'subquery')
-					throw new Error('Expected the issued read.');
-				const compiled = adapter.compile(
-					{
-						bindings: new Map([['early', issued.query]]),
-						query: {
-							type: 'select',
-							from: 'early',
-							select: { type: 'fields', fields: ['id'] },
+					const tables = {
+						jobs: { id, stage: { type: 'text', dbType: `${SCHEMA}.stage` } },
+					} as const;
+					const issuing = schema(tables);
+					const containing = schema(tables);
+					const [right, wrong] =
+						listed === 'issuing'
+							? [issuing, containing]
+							: [containing, issuing];
+					Object.assign(right.model, {
+						enums: new Map([
+							[
+								'stage',
+								{ schema: SCHEMA, name: 'stage', values: ['ready', 'deleted'] },
+							],
+						]),
+					});
+					Object.assign(wrong.model, {
+						enums: new Map([
+							['stage', { schema: 'other', name: 'stage', values: ['ready'] }],
+						]),
+					});
+					const issuer = createOrm({
+						schema: issuing,
+						adapter: compileOnly(),
+					}).withSchema(SCHEMA);
+					const issued = issuer
+						.select('jobs')
+						.columns(['id'])
+						.where(eq('stage', 'ready'))
+						.asExpr('read').intent;
+					if (issued.kind !== 'subquery')
+						throw new Error('Expected the issued read.');
+					const compiled = adapter.compile(
+						{
+							bindings: new Map([['early', issued.query]]),
+							query: {
+								type: 'select',
+								from: 'early',
+								select: { type: 'fields', fields: ['id'] },
+							},
 						},
-					},
-					{ model: executingModel, schemaName: SCHEMA },
-				);
-				expect(compiled.sql).toBe(
-					'WITH early AS (SELECT jobs.id FROM one_ast_composition_e2e.jobs WHERE jobs.stage = $1) SELECT early.id FROM early',
-				);
-				expect(compiled.parameters).toStrictEqual(['ready']);
-				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
-			});
-		});
+						{ model: containing.model, schemaName: SCHEMA },
+					);
+					expect(compiled.sql).toBe(
+						`WITH early AS (SELECT jobs.id FROM one_ast_composition_e2e.jobs WHERE jobs.stage = ${listed === 'issuing' ? '$1' : 'CASE WHEN false THEN jobs.stage ELSE $1 END'}) SELECT early.id FROM early`,
+					);
+					expect(compiled.parameters).toStrictEqual(['ready']);
+					expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
+				});
+			},
+		);
 
 		it.each(['immediate', 'deferred'] as const)(
 			'keeps main’s %s UUID proof on a conflicting issued source',
@@ -2840,7 +3494,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						from,
 						select: { type: 'fields', fields },
 					});
-					const keys =
+					const keys: ('valueKey' | 'rowIndex')[] =
 						layout === 'unnest producer'
 							? ['valueKey', 'rowIndex']
 							: ['valueKey'];
@@ -3255,7 +3909,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						select: { type: 'fields', fields },
 					});
 					const ids = ['id'];
-					const cols = ['id', 'title'];
+					const cols: ('id' | 'title')[] = ['id', 'title'];
 					const local = [
 						{ id: 1, title: 'local one' },
 						{ id: 2, title: 'local two' },
@@ -3407,7 +4061,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							scopeName === undefined ? issuer : issuer.withSchema(scopeName);
 						const builder = scoped
 							.select('eligibleItems')
-							.columns(badProjection ? ['id', 'missingTitle'] : cols);
+							.columns(
+								(badProjection ? ['id', 'missingTitle'] : cols) as typeof cols,
+							);
 						const source = (
 							optOut ? builder.withoutDefaultFilters() : builder
 						).asExpr('read');
@@ -3640,10 +4296,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					schema: model,
 					adapter: createPgAdapter(client, { borrowedClient: true }),
 				}).withSchema(SCHEMA);
-				const portable = createOrm({
+				const otherDialect = createOrm({
 					schema: model,
 					adapter: createMockAdapter({
-						dialectCapabilities: SQLITE_CAPABILITIES,
+						dbCasing: 'snake_case',
+						dialectCapabilities: {
+							...SQLITE_CAPABILITIES,
+							supportsSchemas: true,
+						},
 					}),
 				}).withSchema(SCHEMA);
 				const body = (issuer: typeof source) =>
@@ -3663,7 +4323,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					params: [1, 1],
 				});
 				expect(await scalar.all()).toStrictEqual([{ copy: 'snake value' }]);
-				expect(await select(compatible, portable).all()).toStrictEqual([
+				expect(await select(compatible, otherDialect).all()).toStrictEqual([
 					{ copy: 'snake value' },
 				]);
 
@@ -4275,8 +4935,7 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 		);
 		const originalQuery = pg.Client.prototype.query;
 		await withStatementCount(async (count) => {
-			const message =
-				"Local relation 'walk' does not project expression column 'nope'.";
+			const message = "CTE 'walk' does not project column 'nope'.";
 			await expect(
 				walk().columns(['id']).distinctOn('nope').all(),
 			).rejects.toMatchObject({ message });

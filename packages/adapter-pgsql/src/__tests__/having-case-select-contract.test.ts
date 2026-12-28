@@ -281,7 +281,7 @@ it('CASE outside HAVING refuses an aggregate alias', () => {
 				caseWhen(eq('n', 1), literal(true)).else(literal(false)).as('flag'),
 			)
 			.dump(),
-	).toThrow("Declared column 'symbols.n' is absent from the physical model.");
+	).toThrow("Table 'symbols' has no column 'n'.");
 });
 for (const position of ['HAVING', 'CASE WHEN'] as const) {
 	it(`${position} recursive condition refusal names its position`, () => {
@@ -1463,7 +1463,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 		// AC9: an operand qualifier naming no visible range is refused in HAVING,
 		// CASE WHEN and FILTER; a visible join alias keeps its SQL.
 		const posts = () => editedOrm.select('posts');
-		for (const name of ['nope.name', 'users.name']) {
+		for (const name of ['nope.name', 'users.name'] as const) {
 			const qualifier = name.split('.')[0];
 			const operand = () => eq('title', exprRef(name));
 			expect(() => posts().groupBy(['id']).having(operand()).dump()).toThrow(
@@ -1744,8 +1744,8 @@ describe('#891 slice 5c: every HAVING, CASE WHEN and FILTER root through core', 
 				o.nql`posts | select coalesce(case when score = 1 then 1 else 0 end, 0) as c`.dump(),
 			),
 		).toEqual({
-			sql: 'SELECT COALESCE(CASE WHEN posts.score = $1 THEN $2 ELSE $3 END, $4) AS c FROM posts',
-			params: [1, 1, 0, 0],
+			sql: 'SELECT COALESCE(CASE WHEN posts.score = $1 THEN 1 ELSE 0 END, 0) AS c FROM posts',
+			params: [1],
 		});
 	});
 

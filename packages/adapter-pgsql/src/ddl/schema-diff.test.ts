@@ -3105,7 +3105,7 @@ describe('compareSchemata', () => {
 			);
 		});
 
-		it('should preserve referenced physical schema while normalizing FK casing', () => {
+		it('should keep the names of a target in another schema while normalizing FK casing', () => {
 			const schema = makeModel(
 				[
 					makeTable({
@@ -3116,7 +3116,7 @@ describe('compareSchemata', () => {
 								columns: ['tenantUserId'],
 								references: {
 									schema: 'authData',
-									table: 'tenantUsers',
+									table: 'tenant_users',
 									columns: ['id'],
 								},
 							},
@@ -3150,6 +3150,66 @@ describe('compareSchemata', () => {
 			expect(diff.changes).toEqual([]);
 		});
 
+		it('should diff a target in another schema whose table name needs the casing (#1522)', () => {
+			const model = (table: string, column: string, target: string) =>
+				makeModel([
+					makeTable({
+						name: table,
+						columns: [makeCol({ name: column, type: 'uuid' })],
+						foreignKeys: [
+							{
+								columns: [column],
+								references: {
+									schema: 'auth',
+									table: target,
+									columns: ['id'],
+								},
+							},
+						],
+					}),
+				]);
+
+			const diff = compareSnakeCase(
+				model('apiTokens', 'tenantUserId', 'tenantUsers'),
+				model('api_tokens', 'tenant_user_id', 'tenant_users'),
+			);
+
+			expect(diff.changes.map(({ kind }) => kind).sort()).toEqual([
+				'add_foreign_key',
+				'drop_foreign_key',
+			]);
+		});
+
+		it('should diff a target in another schema whose column needs the casing (#1522)', () => {
+			const model = (table: string, column: string, target: string) =>
+				makeModel([
+					makeTable({
+						name: table,
+						columns: [makeCol({ name: column, type: 'uuid' })],
+						foreignKeys: [
+							{
+								columns: [column],
+								references: {
+									schema: 'auth',
+									table: 'users',
+									columns: [target],
+								},
+							},
+						],
+					}),
+				]);
+
+			const diff = compareSnakeCase(
+				model('apiTokens', 'userId', 'AccountID'),
+				model('api_tokens', 'user_id', 'account_id'),
+			);
+
+			expect(diff.changes.map(({ kind }) => kind).sort()).toEqual([
+				'add_foreign_key',
+				'drop_foreign_key',
+			]);
+		});
+
 		it('should diff when only referenced physical schema casing differs', () => {
 			const schema = makeModel([
 				makeTable({
@@ -3160,7 +3220,7 @@ describe('compareSchemata', () => {
 							columns: ['tenantUserId'],
 							references: {
 								schema: 'authData',
-								table: 'tenantUsers',
+								table: 'tenant_users',
 								columns: ['id'],
 							},
 						},
@@ -4430,6 +4490,173 @@ describe('ENUM types', () => {
 				meta: { enum: live, removedValues: ['inactive', 'banned'] },
 			},
 		]);
+	});
+
+	describe('label order and position (#1831, #1846)', () => {
+		const compareEnum = (declared: string[], live: string[]) => {
+			const declaredEnum: EnumIR = { name: 'status', values: declared };
+			const liveEnum: EnumIR = { name: 'status', values: live };
+			return {
+				declaredEnum,
+				liveEnum,
+				diff: compareSchemata(
+					makeModelWithEnums([], new Map([['status', declaredEnum]])),
+					makeModelWithEnums([], new Map([['status', liveEnum]])),
+				),
+			};
+		};
+		const reorder = (dbOrder: string, declaredOrder: string) =>
+			`Cannot reorder enum "status": the labels that the database and the schema both hold are in the order (${dbOrder}) in the database and (${declaredOrder}) in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`;
+
+		it('reports labels held in another order as one destructive change that counts nothing', () => {
+			const { liveEnum, diff } = compareEnum(['blue', 'red'], ['red', 'blue']);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'enum_value_order',
+					table: '',
+					destructive: true,
+					details: reorder("'red', 'blue'", "'blue', 'red'"),
+					meta: {
+						enum: liveEnum,
+						declaredOrder: ['blue', 'red'],
+						dbOrder: ['red', 'blue'],
+					},
+				},
+			]);
+			expect(diff.hasDestructive).toBe(true);
+			expect(diff.summary).toEqual({
+				tables: { added: 0, dropped: 0 },
+				columns: { added: 0, dropped: 0, altered: 0 },
+				indexes: { added: 0, dropped: 0 },
+				constraints: { added: 0, dropped: 0, altered: 0 },
+			});
+		});
+
+		it('reports only the removal when the first label is removed and the others keep their order', () => {
+			const { liveEnum, diff } = compareEnum(
+				['red', 'blue'],
+				['old', 'red', 'blue'],
+			);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'enum_value_removal',
+					table: '',
+					destructive: true,
+					details: `Cannot remove 'old' from enum "status": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+					meta: { enum: liveEnum, removedValues: ['old'] },
+				},
+			]);
+		});
+
+		it('reports both the order and the removal when a removed label sits between labels held in another order', () => {
+			const { liveEnum, diff } = compareEnum(
+				['blue', 'red'],
+				['red', 'old', 'blue'],
+			);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'enum_value_order',
+					table: '',
+					destructive: true,
+					details: reorder("'red', 'blue'", "'blue', 'red'"),
+					meta: {
+						enum: liveEnum,
+						declaredOrder: ['blue', 'red'],
+						dbOrder: ['red', 'blue'],
+					},
+				},
+				{
+					kind: 'enum_value_removal',
+					table: '',
+					destructive: true,
+					details: `Cannot remove 'old' from enum "status": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+					meta: { enum: liveEnum, removedValues: ['old'] },
+				},
+			]);
+		});
+
+		it('reports a reorder that keeps the first shared label in place', () => {
+			const { liveEnum, diff } = compareEnum(
+				['red', 'green', 'blue'],
+				['red', 'blue', 'green'],
+			);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'enum_value_order',
+					table: '',
+					destructive: true,
+					details: reorder("'red', 'blue', 'green'", "'red', 'green', 'blue'"),
+					meta: {
+						enum: liveEnum,
+						declaredOrder: ['red', 'green', 'blue'],
+						dbOrder: ['red', 'blue', 'green'],
+					},
+				},
+			]);
+		});
+
+		it('keeps the boundaries of a label that contains quotes, a comma or a backslash', () => {
+			const { diff } = compareEnum(
+				["x', 'x", 'x', 'a"b\\c'],
+				['a"b\\c', 'x', "x', 'x"],
+			);
+			expect(diff.changes.map(({ details }) => details)).toEqual([
+				reorder(`'a"b\\c', 'x', 'x'', ''x'`, `'x'', ''x', 'x', 'a"b\\c'`),
+			]);
+		});
+
+		it('names an empty label among the labels held in another order', () => {
+			const { diff } = compareEnum(['red', ''], ['', 'red']);
+			expect(diff.changes.map(({ details }) => details)).toEqual([
+				reorder("'', 'red'", "'red', ''"),
+			]);
+		});
+
+		it('adds a first label before an existing empty label', () => {
+			const { declaredEnum, diff } = compareEnum(['a', '', 'b'], ['', 'b']);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'alter_enum_add_value',
+					table: '',
+					destructive: false,
+					details: `Add value 'a' to enum "status" before ''`,
+					meta: { enum: declaredEnum, value: 'a', before: '' },
+				},
+			]);
+		});
+
+		it('adds a label after an existing empty label', () => {
+			const { declaredEnum, diff } = compareEnum(['', 'b'], ['']);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'alter_enum_add_value',
+					table: '',
+					destructive: false,
+					details: `Add value 'b' to enum "status" after ''`,
+					meta: { enum: declaredEnum, value: 'b', after: '' },
+				},
+			]);
+		});
+
+		it('adds a first label without a position when the database holds no declared label', () => {
+			const { declaredEnum, liveEnum, diff } = compareEnum(['a'], ['x']);
+			expect(diff.changes).toEqual([
+				{
+					kind: 'alter_enum_add_value',
+					table: '',
+					destructive: false,
+					details: `Add value 'a' to enum "status"`,
+					meta: { enum: declaredEnum, value: 'a' },
+				},
+				{
+					kind: 'enum_value_removal',
+					table: '',
+					destructive: true,
+					details: `Cannot remove 'x' from enum "status": PostgreSQL has no statement for it, and the columns that use the type would have to be converted to a new one`,
+					meta: { enum: liveEnum, removedValues: ['x'] },
+				},
+			]);
+		});
 	});
 
 	it('should detect no changes for identical enums', () => {

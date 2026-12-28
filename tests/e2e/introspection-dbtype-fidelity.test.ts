@@ -198,7 +198,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
   "history" "${TENANT_SCHEMA}".status[] NOT NULL,
   "public_state" "public".${PUBLIC_ENUM_TYPE} NOT NULL,
   "public_history" "public".${PUBLIC_ENUM_TYPE}[] NOT NULL,
-  CONSTRAINT "pk_enum_identity" PRIMARY KEY ("id")
+  CONSTRAINT "enum_identity_pkey" PRIMARY KEY ("id")
 );`;
 		expect(
 			generateDDL(tenantModel, { schemaName: TENANT_SCHEMA }).filter(
@@ -237,7 +237,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
   "history" "tenant_2".status[] NOT NULL,
   "public_state" "public".${PUBLIC_ENUM_TYPE} NOT NULL,
   "public_history" "public".${PUBLIC_ENUM_TYPE}[] NOT NULL,
-  CONSTRAINT "pk_enum_identity" PRIMARY KEY ("id")
+  CONSTRAINT "enum_identity_pkey" PRIMARY KEY ("id")
 );`;
 		expect(
 			generateDDL(tenantModel, { schemaName: 'tenant_2' }).filter(
@@ -266,7 +266,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
   "id" INT4 NOT NULL,
   "state" "public".${PUBLIC_ENUM_TYPE} NOT NULL,
   "history" "public".${PUBLIC_ENUM_TYPE}[] NOT NULL,
-  CONSTRAINT "pk_${PUBLIC_TABLE}" PRIMARY KEY ("id")
+  CONSTRAINT "${PUBLIC_TABLE}_pkey" PRIMARY KEY ("id")
 );`;
 		expect(() => generateDDL(publicModel)).toThrow(
 			'generateDDL requires an explicit schemaName',
@@ -281,6 +281,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 	it('casts a batch to the public type of its column, named with or without its schema', async () => {
 		const pool = await getTestPool();
 		const target = 'dbsp_285_batch_target';
+		const table = 'dbsp_285BatchTarget';
 		const shadow = 'dbsp_285_batch_shadow';
 		const reset = `DROP TABLE IF EXISTS public.${target}; DROP DOMAIN IF EXISTS public.dbsp_285_short; DROP SCHEMA IF EXISTS ${shadow} CASCADE;`;
 		await pool.query(`${reset}
@@ -309,13 +310,9 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 					['integer', ...types],
 				);
 			const insert = (id: number, types: readonly string[]) =>
-				orm.insert(target).from(batch(id, types));
+				orm.insert(table).from(batch(id, types));
 			const upsert = (id: number, types: readonly string[]) =>
-				orm
-					.upsert(target)
-					.from(batch(id, types))
-					.onConflict(['id'])
-					.doNothing();
+				orm.upsert(table).from(batch(id, types)).onConflict(['id']).doNothing();
 			const bare = [PUBLIC_ENUM_TYPE, 'dbsp_285_short'];
 			const qualified = bare.map((type) => `public.${type}`);
 			const body = (schema: string) =>
@@ -333,13 +330,13 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 				'dbsp_285_other',
 			]) {
 				const types = [PUBLIC_ENUM_TYPE, foreign];
-				const refusal = `the batch column 'code' has type ${foreign}, but ${target}.code is public.dbsp_285_short`;
+				const refusal = `the batch column 'code' has type ${foreign}, but ${table}.code is public.dbsp_285_short`;
 				expect(() => insert(9, types).dump()).toThrow(refusal);
 				expect(() => upsert(9, types).dump()).toThrow(refusal);
 			}
 			await insert(1, bare).execute();
 			await orm
-				.insert(target)
+				.insert(table)
 				.from(
 					orm.batchValues(
 						[
@@ -402,7 +399,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 				}),
 			});
 			const query = orm
-				.select(target)
+				.select('dbsp_285Ranges')
 				.columns(['id'])
 				.where(rangeOverlaps('span', { lower: 4, upper: 6 }));
 			expect(query.dump().sql).toBe(

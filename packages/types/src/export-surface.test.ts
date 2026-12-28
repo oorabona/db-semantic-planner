@@ -44,6 +44,9 @@ const brandExports = [
 	'brandValue',
 ];
 const rootNames = [
+	// The items of a model that use the schema that was read (#2104).
+	'SchemaBinding',
+	'SchemaUse',
 	// An extension with its installation schema (#1681).
 	'ExtensionIR',
 	'ColumnReadFamily',
@@ -66,6 +69,8 @@ const rootNames = [
 	...brandExports,
 	...names(before.root.declarations).filter((name) => !excluded.has(name)),
 	'IncludePayloadShape',
+	'IncludeStrategyDecision',
+	'IncludeStrategyRequest',
 	'RangeId',
 	'ResolvedRange',
 	'ResolvedIncludeNode',
@@ -84,6 +89,10 @@ const rootNames = [
 	'ExplainReadOptions',
 	// The declared UNIQUE constraint over several columns (#1763).
 	'UniqueConstraintIR',
+	// The row a condition's field is read from (#1874).
+	'WhereFieldRow',
+	// The creation digest a managed step records (#1998).
+	'ManagedStepCreationDigest',
 ];
 const rootRuntime = [
 	'RangeAllocator',
@@ -96,12 +105,22 @@ const joinIncludeExports = [
 	'belongsToManyTraversalRefusal',
 	'dropsJoinIncludeData',
 ];
+// The one rule for the UNIQUE objects of a model that order rows (#2172).
+const uniqueOrderExports = ['isUniqueOrder'];
 // The one lookup of a relation name, and its refusal (#1688).
 const relationNameExports = [
 	'describeUnknownRelation',
 	'escapeDiagnosticText',
 	'findDeclaredRelation',
 	'listRelationNames',
+];
+// The refusal of a column name its source does not have (#1729).
+const unknownColumnExports = ['unknownColumnMessage'];
+// The tables a nested condition can name, for the readers of an intent (#1874).
+const predicateScopeExports = [
+	'namedRow',
+	'predicateFieldPath',
+	'predicateScopes',
 ];
 // The resolved relation path contract (#787, #891 step 5).
 const relationPathTypes = ['ResolvedRelationPath'];
@@ -126,11 +145,14 @@ const internalRuntimeBrands = [
 	'NQL_BINDING_ARRAY_CELLS',
 	'NQL_BINDING_JSON_NULLS',
 	'NQL_BINDING_PRODUCER',
+	'NQL_BINDING_ROW_TEXT',
 	'NQL_BINDING_SUBMITTED_SQL',
 	'NQL_EXPRESSION_IDENTITY',
+	'NQL_PROGRAM_STATEMENTS',
 	'OUTER_REF_BRAND',
 	'PARAM_EXPRESSION_IDENTITY',
 	'PARAM_INTENT_IDENTITY',
+	'SERVER_TEXT_ANSWER',
 	'SQL_RAW_MARKER',
 	'SUBQUERY_EXPRESSION_BRAND',
 	'brandIssuedValue',
@@ -152,11 +174,26 @@ const cursorReadExports = [
 	'takeCursorCells',
 ];
 const internalNames = [
+	// The answer of a program as PostgreSQL sent it (#2174).
+	'ServerTextAnswer',
+	'ServerTextReceiver',
+	// What the database says of a default (#2104).
+	'ColumnDefaultFact',
+	'ColumnDefaultFacts',
 	'CursorCell',
 	'CursorRead',
 	'CursorReadSlot',
 	'NqlBindingProducer',
+	'NqlProgramStatements',
+	'PredicateScope',
+	// What core asks the adapter to translate an introspected model (#1904).
+	'IntrospectedCheckConstraint',
+	'UnsaidFact',
+	'UnsaidFactKind',
+	'SchemaTranslationAnswers',
 	'TableCatalogIR',
+	'ColumnSource',
+	...unknownColumnExports,
 	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
 	...namingRuntime,
@@ -164,8 +201,10 @@ const internalNames = [
 	'NamingPlugin',
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
+	...uniqueOrderExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
+	...predicateScopeExports,
 	...relationPathTypes,
 	...rootNames,
 	...names(before.internal.declarations).filter(
@@ -179,14 +218,17 @@ const movedRuntime = before.root.runtime.filter((name) =>
 	names(moved).includes(name),
 );
 const internalRuntime = [
+	...unknownColumnExports,
 	'convertDeclaredNumericReadValue',
 	...cursorReadExports,
 	...namingRuntime,
 	...internalRuntimeBrands,
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
+	...uniqueOrderExports,
 	...relationNameExports,
 	...resolvedIncludeExports,
+	...predicateScopeExports,
 	...rootRuntime,
 	...before.internal.runtime.filter(
 		(name) => !before.root.runtime.includes(name) && !replaced.includes(name),

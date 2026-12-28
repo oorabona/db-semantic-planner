@@ -2,6 +2,7 @@ import type {
 	ColumnIR,
 	CompiledQuery,
 	ModelIR,
+	NqlBindingRelationFilterMetadata,
 	OutputDescriptor,
 	OutputValueShape,
 	PlanReport,
@@ -34,6 +35,10 @@ import {
 import { renderColumnDbType } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import {
+	isCatalogJsonTypeName,
+	jsonArrayDisposition,
+} from './json-array-cells.js';
+import {
 	annotateArrayInputSql,
 	arrayInputSites,
 	captureArrayInputSites,
@@ -65,6 +70,10 @@ export type ProjectionEnvelope<T = unknown> = {
 	readonly resultProjection?: ResultProjection;
 	/** Completed local CTE projections retained only inside the adapter compiler. */
 	readonly localCteProjections?: ReadonlyMap<string, ProjectionEnvelope>;
+	/** The relations that an NQL binding keeps, for the reads of its rows. */
+	readonly bindingRelations?: NqlBindingRelationFilterMetadata;
+	/** The statement that reads the binding also writes, and reads its tables as they were before. */
+	readonly besideWrite?: true;
 	/** Explicit names available before a forward producer is emitted. */
 	readonly pendingOutputNames?: ReadonlySet<string>;
 	/** A recursive source lacks a completed issuing target record at this boundary. */
@@ -107,6 +116,8 @@ export type OutputProjection = OutputDescriptor & {
 	readonly requestedRead?: RequestedRead;
 	/** Every proven producer is an array, even when its exact SQL type is unknown. */
 	readonly arrayFamily?: true;
+	/** The output holds one JSON document, whatever expression computes it. */
+	readonly jsonDocument?: true;
 };
 export type { OutputDescriptor, OutputValueShape } from '@dbsp/types';
 export type { OutputSource } from '@dbsp/types/internal';
@@ -133,6 +144,7 @@ export type FromAstProjectionOptions = {
 			readonly agreedConversion?: CompiledColumnMetadata;
 			readonly requestedRead?: RequestedRead;
 			readonly nativeArrayType?: string;
+			readonly jsonDocument?: true;
 		};
 		readonly unnamed?: true;
 		readonly transportName?: string;
@@ -302,7 +314,26 @@ function provenArrayFamily(
 	return undefined;
 }
 
-function resultSlotForOutput(output: OutputProjection): ResultSlot {
+/** Whether an output holds one JSON document, whatever produces it. */
+export function provenJsonDocument(output: {
+	readonly source: OutputSource;
+	readonly producerColumn?: ColumnIR;
+	readonly jsonDocument?: true;
+}): boolean {
+	if (output.jsonDocument) return true;
+	if (output.source.kind === 'expression')
+		return (
+			output.source.declaredType !== undefined &&
+			isCatalogJsonTypeName(output.source.declaredType)
+		);
+	const column = output.producerColumn;
+	return (
+		(column?.type === 'json' || column?.type === 'jsonb') &&
+		jsonArrayDisposition(column) === 'serialise'
+	);
+}
+
+export function resultSlotForOutput(output: OutputProjection): ResultSlot {
 	const handling = resolveOutputReadHandling(output);
 	return {
 		name: output.outputKey,
@@ -372,6 +403,7 @@ function withOutputKey(
 			provenArrayFamily(output),
 			output.agreedConversion,
 		),
+		...(output.jsonDocument && { jsonDocument: true }),
 		...(output.numericCandidates !== undefined && {
 			numericCandidates: output.numericCandidates,
 		}),
@@ -781,6 +813,7 @@ function outputDescriptorWithEmittedKey(
 		readonly everyCandidateIsString?: true;
 		readonly requestedRead?: RequestedRead;
 		readonly nativeArrayType?: string;
+		readonly jsonDocument?: true;
 	},
 	emittedKey?: string,
 	logicalKey?: string,
@@ -801,6 +834,7 @@ function outputDescriptorWithEmittedKey(
 		...(output.nativeArrayType !== undefined && {
 			nativeArrayType: output.nativeArrayType,
 		}),
+		...(output.jsonDocument && { jsonDocument: true }),
 		...(output.numericCandidates !== undefined && {
 			numericCandidates: output.numericCandidates,
 		}),
@@ -1381,6 +1415,7 @@ function mergedDeclaredOutput(
 		);
 	const withCandidates = (output: OutputProjection): OutputProjection => ({
 		...output,
+		...(inputs.every(provenJsonDocument) && { jsonDocument: true }),
 		...(candidates.length > 0 && { numericCandidates: candidates }),
 		...(everyCandidateIsString && { everyCandidateIsString: true }),
 	});

@@ -9,6 +9,7 @@ import {
 import type { IncludePayloadShape } from '@dbsp/types';
 import { expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
+import { unreadIncludes } from './helpers/unread-includes.js';
 
 const manyModel = schema({
 	roots: { id: { type: 'integer', primaryKey: true } },
@@ -47,7 +48,7 @@ function compiled(
 		.withPlanOptions({ defaultIncludeStrategy: strategy })
 		.include(relation)
 		.plan();
-	const query = adapter.compile(report, { model });
+	const query = unreadIncludes(adapter.compile(report, { model }));
 	return {
 		report,
 		query,
@@ -410,7 +411,7 @@ it('exotic declared scalar keys retain exact bigint values', () => {
 		.select('roots')
 		.include('children')
 		.plan();
-	const query = adapter.compile(report, { model: exotic });
+	const query = unreadIncludes(adapter.compile(report, { model: exotic }));
 	const rows = [
 		{
 			children_json: [
@@ -470,7 +471,7 @@ for (const strategy of ['json_agg', 'join', 'lateral'] as const) {
 				relationColumn('children', 'amount', 'b'),
 			])
 			.plan();
-		const query = adapter.compile(report, { model });
+		const query = unreadIncludes(adapter.compile(report, { model }));
 		const rows: unknown[] =
 			strategy === 'json_agg'
 				? [{ children_json: [{ a: '42', b: '42' }] }]

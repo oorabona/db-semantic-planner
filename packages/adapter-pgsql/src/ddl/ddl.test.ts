@@ -1887,7 +1887,7 @@ describe('FK enhancements in DDL', () => {
 
 		expect(fkStmt).toContain('ALTER TABLE "api_tokens"');
 		expect(fkStmt).toContain('FOREIGN KEY ("tenant_user_id")');
-		expect(fkStmt).toContain('REFERENCES "authData"."tenant_users" ("id")');
+		expect(fkStmt).toContain('REFERENCES "authData"."tenantUsers" ("id")');
 		expect(fkStmt).not.toContain('"auth_data"');
 	});
 });

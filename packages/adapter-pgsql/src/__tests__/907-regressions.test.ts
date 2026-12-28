@@ -13,6 +13,7 @@ import {
 } from '@dbsp/core';
 import { expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
+import { unreadIncludes } from './helpers/unread-includes.js';
 
 const model = schema({
 	users: { id: { type: 'integer', primaryKey: true } },
@@ -67,8 +68,12 @@ it('907 item 1 duplicate wildcard keeps exact SQL shape and hydrated rows', () =
 			const hydrate = (query: typeof single) => {
 				const rows = [structuredClone(row)];
 				const hydrator = new ResultHydrator(model, 'users');
-				hydrator.hydrateJsonAggIncludes(rows, base.plan(), query);
-				hydrator.hydrateJoinIncludes(rows, base.plan(), query);
+				hydrator.hydrateJsonAggIncludes(
+					rows,
+					base.plan(),
+					unreadIncludes(query),
+				);
+				hydrator.hydrateJoinIncludes(rows, base.plan(), unreadIncludes(query));
 				return rows;
 			};
 			const expectedCall = {
@@ -142,7 +147,7 @@ it('907 item 3 compile without a model is refused before include read authority'
 	new ResultHydrator(model, 'users').hydrateJsonAggIncludes(
 		rows,
 		report,
-		query,
+		unreadIncludes(query),
 	);
 	expect(rows).toEqual([{ calls: [{ amount: 9007199254740993n }] }]);
 	const wildcard = orm

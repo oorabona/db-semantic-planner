@@ -45,7 +45,9 @@ function getExprIntent(expr: ReturnType<typeof fn>): CustomFnExpressionIntent {
 	return (expr as unknown as { intent: CustomFnExpressionIntent }).intent;
 }
 
-function compileUsersColumns(columns: readonly (string | ExpressionRef)[]) {
+function compileUsersColumns(
+	columns: readonly ('id' | 'name' | 'active' | ExpressionRef)[],
+) {
 	const { sql, params } = orm.select('users').columns(columns).dump();
 	return { sql, params };
 }

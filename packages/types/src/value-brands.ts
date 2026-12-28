@@ -37,14 +37,19 @@ export const FLUENT_BATCH_ROW_IDENTITY = Symbol.for(
 export const NQL_BINDING_ARRAY_CELLS = Symbol.for(
 	'dbsp:brand:nql-binding-array-cells:v1',
 );
+/** Unused here. Published adapters that accept this version import it. */
 export const NQL_BINDING_JSON_NULLS = Symbol.for(
 	'dbsp:brand:nql-binding-json-nulls:v1',
+);
+export const NQL_BINDING_ROW_TEXT = Symbol.for(
+	'dbsp:brand:nql-binding-row-text:v1',
 );
 
 /** Evidence kept with a returned row. The row is still caller data. */
 const ROW_EVIDENCE = new Set<symbol>([
 	NQL_BINDING_ARRAY_CELLS,
 	NQL_BINDING_JSON_NULLS,
+	NQL_BINDING_ROW_TEXT,
 ]);
 
 /** Issue an identity without altering the public properties of the value. */

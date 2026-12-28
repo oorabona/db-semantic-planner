@@ -254,13 +254,7 @@ describe('compile-select: unary minus in SELECT', () => {
 	it('compiles unary minus on number literal', () => {
 		const cols = getSelectColumns(compileNql('orders | select -100 as neg'));
 
-		const col = cols[0]!;
-		expect(col.kind).toBe('arithmetic');
-		if (col.kind === 'arithmetic') {
-			expect(col.left).toBe(-1);
-			expect(col.operator).toBe('*');
-			expect(col.right).toBe(100);
-		}
+		expect(cols[0]).toEqual({ kind: 'literal', value: -100, as: 'neg' });
 	});
 });
 
@@ -853,7 +847,7 @@ describe('compile-select: lag/lead window functions', () => {
 		expect(win.function).toBe('lag');
 		expect(win.field).toBe('amount');
 		expect(win.offset).toBe(1);
-		expect(win.defaultValue).toBe(0);
+		expect(win.defaultValue).toEqual({ kind: 'literal', value: 0 });
 		expect(win.alias).toBe('prev_amt');
 	});
 

@@ -144,24 +144,6 @@ describe('planner coverage', () => {
 		expect(explosionWarning).toBeUndefined();
 	});
 
-	it('should skip CTE extraction when enableCTEs is false', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			where: {
-				kind: 'and',
-				conditions: [
-					{ kind: 'exists', relation: 'author' },
-					{ kind: 'exists', relation: 'author' },
-				],
-			},
-		};
-
-		const report = plan(intent, testSchema, { enableCTEs: false });
-
-		expect(report.ctes.length).toBe(0);
-	});
-
 	it('should optimize IN subquery to EXISTS', () => {
 		const intent: QueryIntent = {
 			type: 'select',
@@ -436,46 +418,6 @@ describe('planner coverage', () => {
 		expect(report.rootTable).toBe('users');
 	});
 
-	it('should handle CTE extraction when relation accessed multiple times', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			where: {
-				kind: 'and',
-				conditions: [
-					{
-						kind: 'relationFilter',
-						relation: 'author',
-						where: {
-							kind: 'comparison',
-							field: 'name',
-							operator: 'eq',
-							value: 'Alice',
-						},
-					},
-					{
-						kind: 'relationFilter',
-						relation: 'author',
-						where: {
-							kind: 'comparison',
-							field: 'active',
-							operator: 'eq',
-							value: true,
-						},
-					},
-				],
-			},
-		};
-
-		const report = plan(intent, testSchema, {
-			enableCTEs: true,
-			cteThreshold: 2,
-		});
-
-		// The author relation is accessed 2 times, should produce CTE extraction
-		expect(report.ctes.length).toBeGreaterThanOrEqual(1);
-	});
-
 	it('should handle include with strategy override (flat + limit → lateral)', () => {
 		const intent: QueryIntent = {
 			type: 'select',
@@ -671,28 +613,35 @@ describe('planner coverage', () => {
 		).toThrow(UnsupportedStrategyError);
 	});
 
-	it('should provide alternatives based on dialect capabilities', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'users',
-			include: [{ relation: 'posts' }],
-		};
+	it.each([
+		['nested', { relation: 'posts' }, 'json_agg', []],
+		['nested with a limit', { relation: 'posts', limit: 2 }, 'json_agg', []],
+		['flat', { relation: 'posts', strategy: 'flat' }, 'join', ['lateral']],
+	] as const)(
+		'lists the alternatives of a %s to-many include (#1987)',
+		(_shape, include, choice, alternatives) => {
+			const intent: QueryIntent = {
+				type: 'select',
+				from: 'users',
+				include: [include],
+			};
 
-		const report = plan(intent, testSchema, {
-			dialectCapabilities: {
-				name: 'PostgreSQL',
-				supportsJsonAgg: true,
-				supportsLateralJoin: true,
-				supportsRecursiveCTE: true,
-			},
-		});
+			const report = plan(intent, testSchema, {
+				dialectCapabilities: {
+					name: 'PostgreSQL',
+					supportsJsonAgg: true,
+					supportsLateralJoin: true,
+					supportsRecursiveCTE: true,
+				},
+			});
 
-		const includeDecision = report.decisions.find(
-			(d) => d.type === 'include-strategy',
-		);
-		expect(includeDecision?.alternatives).toBeDefined();
-		expect(includeDecision?.alternatives?.length).toBeGreaterThan(0);
-	});
+			const includeDecision = report.decisions.find(
+				(d) => d.type === 'include-strategy',
+			);
+			expect(includeDecision?.choice).toBe(choice);
+			expect(includeDecision?.alternatives).toEqual(alternatives);
+		},
+	);
 
 	it('should handle alternatives without capabilities', () => {
 		const intent: QueryIntent = {
@@ -1217,58 +1166,6 @@ describe('planner coverage', () => {
 
 		const joinDecision = report.decisions.find((d) => d.type === 'join-type');
 		expect(joinDecision?.choice).toBe('inner');
-	});
-
-	// ==================================================================
-	// NEW: CTE extraction skip for json_agg strategy
-	// ==================================================================
-
-	it('should skip CTE extraction when include strategy is json_agg', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			where: {
-				kind: 'and',
-				conditions: [
-					{
-						kind: 'relationFilter',
-						relation: 'author',
-						where: {
-							kind: 'comparison',
-							field: 'name',
-							operator: 'eq',
-							value: 'Alice',
-						},
-					},
-					{
-						kind: 'relationFilter',
-						relation: 'author',
-						where: {
-							kind: 'comparison',
-							field: 'name',
-							operator: 'eq',
-							value: 'Bob',
-						},
-					},
-				],
-			},
-			include: [{ relation: 'author' }],
-		};
-
-		const report = plan(intent, testSchema, {
-			enableCTEs: true,
-			cteThreshold: 2,
-			dialectCapabilities: {
-				name: 'PostgreSQL',
-				supportsJsonAgg: true,
-				supportsLateralJoin: true,
-				supportsRecursiveCTE: true,
-			},
-		});
-
-		// json_agg strategy for include means CTE extraction should be skipped
-		// for that relation path
-		expect(report.rootTable).toBe('posts');
 	});
 
 	// ==================================================================

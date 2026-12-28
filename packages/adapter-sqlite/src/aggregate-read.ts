@@ -1,0 +1,198 @@
+import {
+	type CompilerDialect,
+	funcCall,
+	queryLocal,
+	sqlColumnRef,
+} from '@dbsp/adapter-pgsql/internal';
+import { InvalidOperationError } from '@dbsp/core';
+import type { ColumnIR } from '@dbsp/types';
+import { classifySqliteColumn } from './values/column-type.js';
+import { sqliteIntegerAggregates } from './values/integer-aggregates.js';
+
+type SqlNode = Parameters<CompilerDialect['render']>[0];
+
+export type ColumnLookup = (
+	field: string,
+	qualifier?: string,
+) => { column: ColumnIR; sourceTable?: string; js?: ColumnIR['js'] };
+
+export function referenceFields(
+	node: SqlNode | undefined,
+): readonly SqlNode[] | undefined {
+	return node && 'ColumnRef' in node ? node.ColumnRef.fields : undefined;
+}
+
+export function outputName(node: SqlNode | undefined): string | undefined {
+	return node && 'String' in node ? node.String.sval : undefined;
+}
+
+function referencedColumn(node: SqlNode | undefined, lookup: ColumnLookup) {
+	const fields = referenceFields(node);
+	const name = outputName(fields?.at(-1));
+	return name === undefined
+		? undefined
+		: lookup(name, outputName(fields?.at(-2))).column;
+}
+
+export function qualifySqliteAggregateArgument(
+	node: SqlNode,
+	rootQualifier: string,
+): SqlNode {
+	if (!('FuncCall' in node)) return node;
+	const fields = referenceFields(node.FuncCall.args?.[0]);
+	const name = outputName(fields?.[0]);
+	if (!name || fields?.length !== 1) return node;
+	return {
+		FuncCall: {
+			...node.FuncCall,
+			args: [sqlColumnRef(queryLocal(name), queryLocal(rootQualifier))],
+		},
+	};
+}
+
+export function sqliteAggregateName(name: string | undefined) {
+	switch (name) {
+		case 'count':
+		case 'sum':
+		case 'avg':
+		case 'min':
+		case 'max':
+			return name;
+	}
+}
+
+export function requireSqliteGrouping(column: ColumnIR): void {
+	const type = classifySqliteColumn(column);
+	if (
+		type.kind === 'integer' ||
+		type.kind === 'boolean' ||
+		type.kind === 'text' ||
+		(type.kind === 'decimal' && type.scale !== undefined)
+	)
+		return;
+	throw new InvalidOperationError(
+		'SQLite grouping',
+		`Use a column with a supported SQLite equality in place of "${column.name}".`,
+	);
+}
+
+export function sqliteAggregate(
+	node: SqlNode | undefined,
+	lookup: ColumnLookup,
+): { result: ColumnIR; node: SqlNode } | undefined {
+	if (!node || !('FuncCall' in node)) return;
+	const call = node.FuncCall;
+	const name =
+		call.funcname?.length === 1 &&
+		sqliteAggregateName(outputName(call.funcname[0]));
+	if (!name) return;
+	const args = call.args ?? [];
+	const fields = referenceFields(args[0]);
+	const field = fields?.at(-1);
+	const star =
+		call.agg_star || (fields?.length === 1 && field && 'A_Star' in field);
+	const columnName = outputName(field);
+	if (
+		call.agg_order?.length ||
+		call.over ||
+		(star
+			? name !== 'count' ||
+				call.agg_distinct ||
+				args.length !== (call.agg_star ? 0 : 1)
+			: args.length !== 1 || columnName === undefined)
+	)
+		throw new InvalidOperationError(
+			'SQLite aggregate',
+			'Use one declared column, or COUNT(*) for a row count.',
+		);
+	const column = star ? undefined : referencedColumn(args[0], lookup);
+	if (call.agg_distinct && column) requireSqliteGrouping(column);
+	let resultType: ColumnIR['type'] = 'bigint';
+	let originalDbType: 'smallint' | undefined;
+	let sqlName: string = name;
+	if (name !== 'count') {
+		const type = column && classifySqliteColumn(column);
+		if (
+			!type ||
+			(type.kind !== 'integer' &&
+				!(type.kind === 'text' && (name === 'min' || name === 'max')))
+		)
+			throw new InvalidOperationError(
+				'SQLite aggregate',
+				'Use an integer column, or use MIN and MAX with a text column.',
+			);
+		if (name === 'min' || name === 'max') {
+			resultType =
+				type.kind === 'text' ? 'text' : type.bits === 64 ? 'bigint' : 'integer';
+			if (type.kind === 'integer' && type.bits === 16)
+				originalDbType = 'smallint';
+		} else if (
+			name === 'avg' ||
+			(type.kind === 'integer' && type.bits === 64)
+		) {
+			resultType = 'decimal';
+			sqlName = sqliteIntegerAggregates[name];
+		}
+	}
+	return {
+		result: {
+			name,
+			type: resultType,
+			...(originalDbType && { originalDbType }),
+			nullable: name !== 'count',
+		},
+		node: funcCall(sqlName, star ? [] : args, {
+			...(star && { star: true }),
+			...(call.agg_distinct && { distinct: true }),
+			...(call.agg_filter && { filter: call.agg_filter }),
+		}),
+	};
+}
+
+export function lowerSqliteAggregateCondition(
+	node: SqlNode,
+	lookup: ColumnLookup,
+): SqlNode {
+	if ('A_Expr' in node && node.A_Expr.lexpr) {
+		const left = sqliteAggregate(node.A_Expr.lexpr, lookup);
+		const right = sqliteAggregate(node.A_Expr.rexpr, lookup);
+		if (!left && !right) return node;
+		const leftColumn =
+			left?.result ?? referencedColumn(node.A_Expr.lexpr, lookup);
+		const rightColumn =
+			right?.result ?? referencedColumn(node.A_Expr.rexpr, lookup);
+		if (leftColumn && rightColumn) {
+			const kind = classifySqliteColumn(leftColumn).kind;
+			if (
+				(kind !== 'integer' && kind !== 'text') ||
+				classifySqliteColumn(rightColumn).kind !== kind
+			)
+				throw new InvalidOperationError(
+					'SQLite HAVING',
+					'Compare two integer values or two text values.',
+				);
+		}
+		return {
+			A_Expr: {
+				...node.A_Expr,
+				...(left && { lexpr: left.node }),
+				...(right && { rexpr: right.node }),
+			},
+		};
+	}
+	if ('NullTest' in node && node.NullTest.arg) {
+		const aggregate = sqliteAggregate(node.NullTest.arg, lookup);
+		if (aggregate)
+			return { NullTest: { ...node.NullTest, arg: aggregate.node } };
+	}
+	if ('BoolExpr' in node && node.BoolExpr.args)
+		return {
+			BoolExpr: {
+				...node.BoolExpr,
+				args: node.BoolExpr.args.map((arg) =>
+					lowerSqliteAggregateCondition(arg, lookup),
+				),
+			},
+		};
+	return node;
+}

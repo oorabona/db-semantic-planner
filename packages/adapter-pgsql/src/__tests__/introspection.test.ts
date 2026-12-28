@@ -233,6 +233,32 @@ describe('introspect', () => {
 		expect(users!.columns[0]!.type).toBe('integer');
 	});
 
+	it('escapes the table name of a key that the role cannot read whole', async () => {
+		const pool = createMockPool([
+			[
+				{
+					table_name: 'line\nbreak\u202e',
+					column_name: 'id',
+					data_type: 'integer',
+					udt_name: 'int4',
+					is_nullable: 'NO',
+					column_default: null,
+				},
+			],
+			[{ table_name: 'line\nbreak\u202e', column_name: 'id', visible: false }],
+			[],
+		]);
+
+		const result = await introspect(pool);
+
+		const table = result.tables.get('line\nbreak\u202e');
+		expect(table?.columns.map((column) => column.name)).toEqual(['id']);
+		expect(table?.primaryKey).toBeUndefined();
+		expect(result.warnings).toEqual([
+			'Table "line\\nbreak\\u202e" has a primary key that this role cannot read whole, so the schema gives it none',
+		]);
+	});
+
 	it('does not synthesize bigint js read type metadata', async () => {
 		const pool = createMockPool([
 			[
@@ -344,6 +370,7 @@ describe('introspect', () => {
 			[
 				[usersPostsColumns[0]!],
 				[{ table_name: 'users', column_name: 'id' }],
+				[],
 				[],
 				[],
 				[],
@@ -982,7 +1009,7 @@ describe('introspect', () => {
 			async (sql: string): Promise<QueryResult<Record<string, unknown>>> => {
 				const normalized = sql.replace(/\s+/g, ' ').trim();
 
-				if (normalized.includes('information_schema.columns')) {
+				if (normalized.includes('is_generated_sequence_default')) {
 					const rows = [
 						{
 							table_name: 'jobQueue',
@@ -1004,7 +1031,7 @@ describe('introspect', () => {
 					return queryResult(rows);
 				}
 
-				if (normalized.includes('FROM information_schema.table_constraints')) {
+				if (normalized.includes("pk.contype = 'p'")) {
 					const rows = [{ table_name: 'jobQueue', column_name: 'id' }];
 					return queryResult(rows);
 				}
@@ -1019,6 +1046,10 @@ describe('introspect', () => {
 							expression: 'CHECK ((n > 0))',
 							not_valid: false,
 							raw_table: readsBareRelname ? 'jobQueue' : 'tenant."jobQueue"',
+							predicate: '(n > 0)',
+							no_inherit: false,
+							enforced: true,
+							columns: ['n'],
 						},
 					];
 					return queryResult(rows);
@@ -1118,15 +1149,16 @@ describe('introspect', () => {
 			['tenant_1'], // Policies
 			['tenant_1'], // Formatted column types
 			['tenant_1'], // Multi-column unique constraints
+			['tenant_1'], // Uses of the objects of the schema
 			['"dbsp_meta"."dbsp_logical_identity"'], // Logical-identity carrier
 		]);
 		const uniqueConstraintQuery = mockQuery.mock.calls.find((call) =>
-			String(call[0]).includes('array_length(c.conkey, 1) = 1'),
+			String(call[0]).includes('array_length(k.conkey, 1) = 1'),
 		);
 		expect(uniqueConstraintQuery?.[0]).toContain(
-			'c.conname AS constraint_name',
+			'k.conname AS constraint_name',
 		);
-		expect(uniqueConstraintQuery?.[0]).toContain("c.contype = 'u'");
+		expect(uniqueConstraintQuery?.[0]).toContain("k.contype = 'u'");
 	});
 
 	it('should handle FK onDelete rules', async () => {

@@ -1294,7 +1294,7 @@ describe('schema coverage', () => {
 
 	describe('getSchemaFromDb', () => {
 		it('should create schema from introspected model', async () => {
-			const { getSchemaFromDb } = await import('./schema.js');
+			const { getSchemaFromDb } = await import('./schema-from-db.js');
 
 			const mockModel = {
 				tables: new Map([
@@ -1333,7 +1333,7 @@ describe('schema coverage', () => {
 		});
 
 		it('should handle FK columns via introspection', async () => {
-			const { getSchemaFromDb } = await import('./schema.js');
+			const { getSchemaFromDb } = await import('./schema-from-db.js');
 
 			const mockModel = {
 				tables: new Map([
@@ -1381,12 +1381,13 @@ describe('schema coverage', () => {
 
 			const result = await getSchemaFromDb(adapter);
 			// FK column should be a ref definition
-			const postsDef = result.definition.posts;
-			expect(postsDef).toBeDefined();
+			expect(result.definition.posts.authorId).toEqual(
+				ref('users', { nullable: true }),
+			);
 		});
 
 		it('round-trips same-schema FK references and actions from introspection', async () => {
-			const { getSchemaFromDb } = await import('./schema.js');
+			const { getSchemaFromDb } = await import('./schema-from-db.js');
 
 			const mockModel = {
 				tables: new Map([
@@ -1457,7 +1458,6 @@ describe('schema coverage', () => {
 			expect(isRef(authorEmail)).toBe(true);
 			expect(authorEmail.options).toMatchObject({
 				nullable: true,
-				unique: false,
 				references: ['email'],
 				onDelete: 'SET NULL',
 				onUpdate: 'CASCADE',
@@ -1479,7 +1479,7 @@ describe('schema coverage', () => {
 		});
 
 		it('round-trips cross-schema FK from introspection as table-level constraint', async () => {
-			const { getSchemaFromDb } = await import('./schema.js');
+			const { getSchemaFromDb } = await import('./schema-from-db.js');
 
 			const mockModel = {
 				tables: new Map([
@@ -1524,7 +1524,7 @@ describe('schema coverage', () => {
 			const result = await getSchemaFromDb(adapter);
 			const customerColumn = result.definition.invoices.customerKey;
 			expect(customerColumn).toEqual({
-				type: 'string',
+				type: 'text',
 				nullable: true,
 				unique: true,
 			});
@@ -1562,7 +1562,7 @@ describe('schema coverage', () => {
 		});
 
 		it('round-trips composite cross-schema FK from introspection as one table-level constraint', async () => {
-			const { getSchemaFromDb } = await import('./schema.js');
+			const { getSchemaFromDb } = await import('./schema-from-db.js');
 
 			const mockModel = {
 				tables: new Map([
@@ -1600,8 +1600,8 @@ describe('schema coverage', () => {
 			const adapter = { introspect: async () => mockModel };
 
 			const result = await getSchemaFromDb(adapter);
-			expect(result.definition.memberships.tenantKey).toBe('string');
-			expect(result.definition.memberships.userKey).toBe('string');
+			expect(result.definition.memberships.tenantKey).toBe('text');
+			expect(result.definition.memberships.userKey).toBe('uuid');
 			expect(isRef(result.definition.memberships.tenantKey)).toBe(false);
 			expect(isRef(result.definition.memberships.userKey)).toBe(false);
 
@@ -1631,7 +1631,7 @@ describe('schema coverage', () => {
 		});
 
 		it('should pass options to adapter introspect', async () => {
-			const { getSchemaFromDb } = await import('./schema.js');
+			const { getSchemaFromDb } = await import('./schema-from-db.js');
 			let capturedOptions: unknown;
 
 			const adapter = {
@@ -1658,8 +1658,8 @@ describe('schema coverage', () => {
 			expect(capturedOptions.exclude).toEqual(['_migrations']);
 		});
 
-		it('should not set dbCasing or introspectedAt when not provided', async () => {
-			const { getSchemaFromDb } = await import('./schema.js');
+		it('gives dbCasing preserve and nothing else that the adapter does not say', async () => {
+			const { getSchemaFromDb } = await import('./schema-from-db.js');
 
 			const adapter = {
 				introspect: async () => ({
@@ -1672,82 +1672,45 @@ describe('schema coverage', () => {
 			};
 
 			const result = await getSchemaFromDb(adapter);
-			expect(result.dbCasing).toBeUndefined();
-			expect(result.introspectedAt).toBeUndefined();
+			expect(Object.keys(result)).toEqual([
+				'definition',
+				'model',
+				'tableNames',
+				'tables',
+				'dbCasing',
+			]);
+			expect(result.dbCasing).toBe('preserve');
 		});
 	});
 
-	describe('columnTypeToJsType branches', () => {
-		it('should cover integer/bigint/decimal → number via getSchemaFromDb', async () => {
-			const { getSchemaFromDb } = await import('./schema.js');
-
-			const mockModel = {
-				tables: new Map([
-					[
-						'nums',
-						{
-							name: 'nums',
-							columns: [
-								{ name: 'a', type: 'integer', nullable: false },
-								{ name: 'b', type: 'bigint', nullable: false },
-								{ name: 'c', type: 'decimal', nullable: false },
-							],
-							primaryKey: 'a',
-							foreignKeys: [],
-							indexes: [],
-						},
-					],
-				]),
-				relations: new Map(),
-				getTable: (name) => mockModel.tables.get(name),
-				getRelation: () => undefined,
-				getRelationsFrom: () => [],
-			};
-
-			const adapter = { introspect: async () => mockModel };
-			const result = await getSchemaFromDb(adapter);
-
-			// integer, bigint, decimal → 'number'
-			expect(result.definition.nums.a).toBe('number');
-			expect(result.definition.nums.b).toBe('number');
-			expect(result.definition.nums.c).toBe('number');
+	it('keeps the types of the model in the definition of getSchemaFromDb', async () => {
+		const { getSchemaFromDb } = await import('./schema-from-db.js');
+		const types = ['integer', 'bigint', 'decimal', 'text', 'uuid', 'json'];
+		const tables = new Map([
+			[
+				'kinds',
+				{
+					name: 'kinds',
+					columns: types.map((type) => ({ name: type, type, nullable: false })),
+					primaryKey: 'integer',
+					foreignKeys: [],
+					indexes: [],
+				},
+			],
+		]);
+		const { definition } = await getSchemaFromDb({
+			introspect: async () => ({ tables, relations: new Map() }),
 		});
 
-		it('should cover text/uuid → string and default passthrough', async () => {
-			const { getSchemaFromDb } = await import('./schema.js');
-
-			const mockModel = {
-				tables: new Map([
-					[
-						'strings',
-						{
-							name: 'strings',
-							columns: [
-								{ name: 'a', type: 'text', nullable: false },
-								{ name: 'b', type: 'uuid', nullable: false },
-								{ name: 'c', type: 'boolean', nullable: false },
-								{ name: 'd', type: 'json', nullable: false },
-							],
-							primaryKey: 'a',
-							foreignKeys: [],
-							indexes: [],
-						},
-					],
-				]),
-				relations: new Map(),
-				getTable: (name) => mockModel.tables.get(name),
-				getRelation: () => undefined,
-				getRelationsFrom: () => [],
-			};
-
-			const adapter = { introspect: async () => mockModel };
-			const result = await getSchemaFromDb(adapter);
-
-			// text, uuid → 'string'; boolean, json → passthrough
-			expect(result.definition.strings.a).toBe('string');
-			expect(result.definition.strings.b).toBe('string');
-			expect(result.definition.strings.c).toBe('boolean');
-			expect(result.definition.strings.d).toBe('json');
+		expect(definition).toEqual({
+			kinds: {
+				integer: { type: 'integer', primaryKey: true },
+				bigint: 'bigint',
+				decimal: 'decimal',
+				text: 'text',
+				uuid: 'uuid',
+				json: 'json',
+			},
 		});
 	});
 });

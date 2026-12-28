@@ -3,7 +3,8 @@ import React from 'react';
  * DX-030: REPL Help Display Component
  */
 
-import { Box, Text } from 'ink';
+import { Box } from 'ink';
+import { Text } from './Text.js';
 
 const DOT_COMMANDS = [
 	{ command: '.help', description: 'Show this help' },

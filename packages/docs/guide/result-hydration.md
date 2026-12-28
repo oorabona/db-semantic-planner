@@ -45,7 +45,7 @@ Hydration requires `CompiledQuery.hydrationPlan.includePayloads` (or the compile
 | `hasMany` (to-many) | `json_agg` | Avoids row explosion |
 | Non-recursive include without explicit join + relation `includeStrategy` hint | Requested compatible strategy | The hint is honoured; flat output accepts only `join` or `lateral`, otherwise planning fails |
 
-These defaults apply to non-recursive includes with nested output. Recursive includes always compile as `cte`, require recursive CTE support, ignore `defaultIncludeStrategy`, and accept only `auto` or `cte` as the relation hint. For flat output (`| flat` or `strategy: 'flat'`), a relation hint of `join` or `lateral` is honoured, while `json_agg` or `cte` is refused. A `defaultIncludeStrategy` of `join` or `lateral` applies to flat output; `json_agg`, `cte`, and `auto` do not apply to that branch. If no compatible hint or default applies, the planner selects `lateral` when the include or any nested include has a per-parent limit, and `join` otherwise. When flat output with a limit requires `lateral`, planning fails if `join` was selected or the dialect does not support lateral joins; the planner never silently drops the limit or replaces a selected strategy. Selected strategies remain subject to dialect capabilities and existing operation constraints. Mixed parent/child strategies and includes nested under a `cte` include are refused before SQL is generated.
+These defaults apply to non-recursive includes with nested output. Recursive includes always compile as `cte`, require recursive CTE support, ignore `defaultIncludeStrategy`, and accept only `auto` or `cte` as the relation hint. A non-recursive include with nested output refuses `cte` from a relation hint or a default. For flat output (`| flat` or `strategy: 'flat'`), a relation hint of `join` or `lateral` is honoured, while `json_agg` or `cte` is refused. A `defaultIncludeStrategy` of `join` or `lateral` applies to flat output; `json_agg`, `cte`, and `auto` do not apply to an include node marked flat (`strategy: 'flat'` on that node; NQL `| flat` marks every node). If no compatible hint or default applies, the planner selects `lateral` when the include or any nested include has a per-parent limit, and `join` otherwise. When flat output with a limit requires `lateral`, planning fails if `join` was selected or the dialect does not support lateral joins; the planner never silently drops the limit or replaces a selected strategy. Selected strategies remain subject to dialect capabilities and existing operation constraints. Mixed parent/child strategies and includes nested under a `cte` include are refused before SQL is generated.
 
 For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
 
@@ -64,7 +64,16 @@ only those owned labels; unrelated row keys remain untouched.
 Pass the compiled query to `hydrateJoinIncludes(rows, report, compiled)` or
 `hydrateJsonAggIncludes(rows, report, compiled)`. JSON values may arrive as parsed
 values or strings. To-one payloads become an object or `null`; to-many JSON
-payloads become arrays. Read conversions use public payload keys.
+payloads become arrays.
+
+The PostgreSQL adapter reads the values of included rows before it returns them, so hydration only places them. Inside the JSON of an include, the compiler chooses the form of each value from the declaration of its column. The declarations listed in [Values of included columns](./includes.md#values-of-included-columns) stay plain JSON. A declared `bigint` or `decimal` can travel as its exact text alone. The others, and the computed outputs of a named query, travel as text that holds the type and the value:
+
+```sql
+jsonb_build_object('id', __t__.id, 'day', CAST(ROW(CAST(pg_typeof(COALESCE(__t__.day, NULL)) AS oid), __t__.day) AS text))
+-- {"id": 1, "day": "(1082,2026-01-02)"}
+```
+
+A query that you copy from `dump()` and run on your own connection returns this text. `ResultHydrator` does not decode it: run the query through the adapter to read the values. See [Values of included columns](./includes.md#values-of-included-columns).
 
 Hydration is atomic per row: if a read conversion fails, that row retains its
 original keys and values.
@@ -102,7 +111,7 @@ No deduplication is needed in the hydrator.
 
 ### Explicit JOIN for hasMany
 
-`hasMany` join includes are refused by `plan()`, whether selected explicitly, by a relation hint, or by a default. Use `.join()` or NQL `| flat` for a flat rowset, or use a `json_agg`/`lateral` include.
+`hasMany` join includes are refused by `plan()`, whether selected explicitly, by a relation hint, or by a default. Use `.join()` or NQL `| flat` for a flat rowset, or a `json_agg` include for nested rows. A nested `lateral` include of a `hasMany` relation repeats the root row (#1987).
 
 ## Recursive Include Depth
 
@@ -188,7 +197,7 @@ foreign keys and measure the query cost for your workload.
 | `packages/adapter-pgsql/src/handlers/include/json-agg.ts` | SQL compilation for `json_agg` strategy |
 | `packages/adapter-pgsql/src/handlers/include/join.ts` | SQL compilation for `join` strategy + dot-alias emission |
 | `packages/adapter-pgsql/src/handlers/include/lateral.ts` | SQL compilation for `lateral` strategy |
-| `packages/adapter-pgsql/src/handlers/include/cte.ts` | SQL compilation for `cte` strategy |
+| `packages/adapter-pgsql/src/handlers/include/cte.ts` | SQL compilation for recursive includes (`cte` strategy) |
 | `packages/types/src/planner.ts` | `maxIncludeDepth` config field |
 
 ## Gotchas
@@ -196,7 +205,18 @@ foreign keys and measure the query cost for your workload.
 Include options are honoured or refused at every depth. Limits must be non-negative
 safe integers. `json_agg` honours field-only `orderBy` with or without a limit;
 its array follows that order, with primary-key tie-breakers last. Ordered includes
-require a provable total order. JSON aggregation limits ordered rows per parent
+require keys that say which row comes first: a primary key, or an `orderBy` that holds a
+`unique` column that is not nullable, or every key column of a UNIQUE constraint or
+unique index. The key columns are not nullable, unless the constraint or index is
+`NULLS NOT DISTINCT`; the constraint is not deferrable; the index is
+on plain columns and without a `where`, and the model does not mark it as not valid or not
+ready (a schema rebuilt from its definition has no such mark). A constraint over several columns counts in
+a schema that declares it or that `getSchemaFromDb()` read, not in the model that
+`adapter.introspect()` returns. The check reads the schema, not the rows. Two rows
+can still be equal in the order when a table inherits from the target (`INHERITS`),
+when a primary key or a constraint on one column is deferrable, when a `NOT NULL`
+is `NOT VALID`, or when an index compares its columns in another way than the
+order. JSON aggregation limits ordered rows per parent
 before aggregation, independently at each nested depth. Omitted null placement uses PostgreSQL defaults
 (ASC: NULLS LAST; DESC: NULLS FIRST); explicit `first`/`last` is preserved.
 Lateral limits order rows inside the subquery before limiting each parent;

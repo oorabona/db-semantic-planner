@@ -10,23 +10,13 @@ import { Command } from 'commander';
 import {
 	generateSchemaFileWithDiagnostics,
 	type SchemaCodegenOptions,
+	warningLine,
 } from '../generators/schema-codegen.js';
 import { createDbConnection, redactDbUrl } from '../utils/db-utils.js';
 
-function uniqueWarnings(warnings: readonly string[]): string[] {
-	const seen = new Set<string>();
-	const unique: string[] = [];
-	for (const warning of warnings) {
-		if (seen.has(warning)) continue;
-		seen.add(warning);
-		unique.push(warning);
-	}
-	return unique;
-}
-
 function reportWarnings(warnings: readonly string[]): void {
 	for (const warning of warnings) {
-		console.log(`   ⚠️  ${warning}`);
+		console.log(`   ⚠️  ${warningLine(warning)}`);
 	}
 }
 
@@ -87,6 +77,9 @@ export const introspectCommand = new Command('introspect')
 						schema: options.schemaName,
 						...(excludePatterns ? { exclude: excludePatterns } : {}),
 						...(includePatterns ? { include: includePatterns } : {}),
+						catalogNames: options.dbCasing === 'snake_case',
+						allColumns: true,
+						unsaid: true,
 					});
 
 					// Report what we found
@@ -105,16 +98,16 @@ export const introspectCommand = new Command('introspect')
 						introspectedAt: model.introspectedAt,
 						schemaName: options.schemaName,
 						dbCasing: options.dbCasing,
+						...(model.catalogNames && {
+							catalogColumns: model.catalogNames,
+						}),
 					};
 
 					const generated = generateSchemaFileWithDiagnostics(
 						model,
 						codegenOptions,
 					);
-					const warnings = uniqueWarnings(generated.warnings);
-					if (warnings.length > 0) {
-						reportWarnings(warnings);
-					}
+					reportWarnings(generated.warnings);
 					console.log('');
 
 					// Write output file

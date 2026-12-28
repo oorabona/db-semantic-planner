@@ -8,6 +8,7 @@
  */
 
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+import { showIncludedValues } from '@dbsp/adapter-pgsql/internal';
 import {
 	type AssertionQueryResult,
 	type AssertionSummary,
@@ -162,6 +163,8 @@ interface CompileQueryResult {
 	sql: string;
 	params: readonly unknown[];
 	intent: IntentSummary;
+	/** How the compiled SQL returns included rows. */
+	includes?: Parameters<typeof showIncludedValues>[1];
 	error?: undefined;
 }
 
@@ -199,6 +202,7 @@ function compileQuery(
 			return {
 				sql: compiledQuery.sql,
 				params: compiledQuery.parameters,
+				includes: compiledQuery.hydrationPlan?.includePayloads,
 				intent: extractIntentSummary(compiled, 'query'),
 			};
 		}
@@ -275,10 +279,12 @@ async function executeQuery(
 	pool: Pool,
 	sql: string,
 	params: readonly unknown[],
+	includes: CompileQueryResult['includes'],
 ): Promise<ExecutionResult | ExecutionError> {
 	try {
 		const result = await pool.query(sql, [...params]);
 		const rows = (result.rows ?? []) as Record<string, unknown>[];
+		showIncludedValues(rows, includes);
 		const columns = result.fields?.map((f) => f.name) ?? [];
 		return {
 			rows,
@@ -386,7 +392,7 @@ export async function handleRunAssertions(
 		}
 
 		// Narrowed to CompileQueryResult after error check
-		const { sql, params, intent } = compiled as CompileQueryResult;
+		const { sql, params, intent, includes } = compiled as CompileQueryResult;
 
 		const result: AssertionQueryResult = {
 			query: nql,
@@ -398,7 +404,7 @@ export async function handleRunAssertions(
 
 		// Execute on DB if requested and pool available
 		if (pool && execute) {
-			const execResult = await executeQuery(pool, sql, params);
+			const execResult = await executeQuery(pool, sql, params, includes);
 
 			if (execResult.error) {
 				result.dbSuccess = false;

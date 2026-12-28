@@ -392,6 +392,11 @@ export function resolveReportIncludes(
 	options: {
 		defaultFilters?: Readonly<Record<string, WhereIntent>>;
 		skipRootDefaultFilter?: boolean;
+		/**
+		 * The root is a binding, whose name may be that of any table. The decisions
+		 * hold its relations, with the keys under the names that the binding gives.
+		 */
+		rootIsBinding?: boolean;
 		whereReservedNames?: readonly string[];
 		defaultPk?: string;
 		deriveFk?: (table: string, pk: string) => string;
@@ -557,6 +562,27 @@ export function resolveReportIncludes(
 			};
 		});
 	};
+	const targetOf = (table: string, relation: string): string | undefined =>
+		model?.getRelation(`${table}.${relation}`)?.target;
+	const followedByJoins = (
+		joined: readonly Pick<ResolvedJoin, 'range' | 'sourceRange' | 'path'>[],
+	): RelationRange[] =>
+		joined.flatMap(({ range, sourceRange, path }) =>
+			path
+				? [
+						{
+							source: sourceRange,
+							relation: path.logicalSegments.at(-1)!,
+							range,
+							path: path.logicalSegments.join('.'),
+						},
+					]
+				: [],
+		);
+	const joinsSoFar: Pick<
+		ResolvedJoin,
+		'kind' | 'range' | 'sourceRange' | 'path'
+	>[] = [];
 	const joins: ResolvedJoin[] = (intent.joins ?? []).flatMap(
 		(join, intentIndex) => {
 			const hops =
@@ -577,6 +603,18 @@ export function resolveReportIncludes(
 				);
 				allocator.reserve(range.alias);
 				visibleJoinRanges.push(range);
+				const kind =
+					join.relation !== undefined
+						? 'relation'
+						: join.batchValues
+							? 'values'
+							: 'table';
+				joinsSoFar.push({
+					kind,
+					range,
+					sourceRange,
+					...(hop.path && { path: hop.path }),
+				});
 				const defaultFilter = join.batchValues
 					? undefined
 					: resolveScanDefaultFilter(options.defaultFilters, range, model);
@@ -596,17 +634,22 @@ export function resolveReportIncludes(
 							: 'Subquery in JOIN ON condition is not supported.',
 						firstJoinByQualifier,
 						intentIndex,
+						joinedSoFar: () =>
+							new RelationRanges(
+								rootRange,
+								[],
+								followedByJoins(joinsSoFar),
+								joinsSoFar
+									.filter((joined) => joined.kind === 'table')
+									.map((joined) => joined.range),
+								targetOf,
+							),
 					},
 				);
 				const resolvedJoin: ResolvedJoin = {
 					intentPath: `join[${intentIndex}]`,
 					intentIndex,
-					kind:
-						join.relation !== undefined
-							? 'relation'
-							: join.batchValues
-								? 'values'
-								: 'table',
+					kind,
 					type: join.type,
 					range,
 					sourceRange,
@@ -664,7 +707,9 @@ export function resolveReportIncludes(
 			const context = decision?.context;
 			const name = context?.relation ?? include.via ?? include.relation;
 			const relation =
-				model && findDeclaredRelation(model, sourceRange.table, name);
+				model && !(options.rootIsBinding && sourceRange === rootRange)
+					? findDeclaredRelation(model, sourceRange.table, name)
+					: undefined;
 			const targetTable = relation?.target ?? context?.target;
 			if (!targetTable)
 				throw new Error(`Include ${intentPath} has no resolved target`);
@@ -790,7 +835,7 @@ export function resolveReportIncludes(
 			const depth = intentParent.split('include[').length - 1;
 			const rootPath = intentPath.match(/^include\[\d+\]/)![0];
 			const aliasIndex = generatedAliases.get(rootPath) ?? 0;
-			if (strategy === 'lateral' || (strategy === 'cte' && !recursion))
+			if (strategy === 'lateral')
 				generatedAliases.set(rootPath, aliasIndex + 1);
 			// Include range aliases are derived from relation paths, not caller-authored AS names.
 			const targetRange =
@@ -803,7 +848,7 @@ export function resolveReportIncludes(
 							? depth === 0
 								? '__t__'
 								: `__t${depth}__`
-							: strategy === 'lateral' || strategy === 'cte'
+							: strategy === 'lateral'
 								? `${targetTable}_inner_${aliasIndex}`
 								: name,
 					strategy === 'join' ? 'query' : intentPath,
@@ -818,27 +863,7 @@ export function resolveReportIncludes(
 							'query',
 							'local',
 						)
-					: strategy === 'cte' && !recursion
-						? allocator.allocate(
-								targetTable,
-								`${name}_ref_${aliasIndex}`,
-								'query',
-								'local',
-							)
-						: targetRange);
-			// These two strategies read the declared table, while a target the
-			// scope classifies as local takes no filter: refuse the pair (#1196).
-			if (
-				!recursion &&
-				(strategy === 'cte' || strategy === 'lateral') &&
-				targetRange.source === 'local' &&
-				getDefaultFilter(options.defaultFilters, targetTable)
-			)
-				throw new NotYetSupportedError(
-					'a default-filtered include of a CTE-shadowed target with the cte or lateral strategy',
-					'include',
-					1196,
-				);
+					: targetRange);
 			if (!recursion)
 				rangesByPath.set(relationPath, {
 					target: targetRange,
@@ -870,15 +895,6 @@ export function resolveReportIncludes(
 				hopRanges: [{ from: sourceRange, to: targetRange }],
 				targetRange,
 				outputRange,
-				...(strategy === 'cte' &&
-					!recursion && {
-						cteRange: allocator.allocate(
-							targetTable,
-							`${name}_cte`,
-							'query',
-							'local',
-						),
-					}),
 				relationType,
 				cardinality:
 					relationType === 'belongsTo' || relationType === 'hasOne'
@@ -949,20 +965,9 @@ export function resolveReportIncludes(
 	const relations = new RelationRanges(
 		rootRange,
 		includedRelations.filter(({ range }) => includeIds.has(range.id)),
-		joins.flatMap(({ range, sourceRange, path }) =>
-			path
-				? [
-						{
-							source: sourceRange,
-							relation: path.logicalSegments.at(-1)!,
-							range,
-							path: path.logicalSegments.join('.'),
-						},
-					]
-				: [],
-		),
+		followedByJoins(joins),
 		joins.filter(({ kind }) => kind === 'table').map(({ range }) => range),
-		(table, relation) => model?.getRelation(`${table}.${relation}`)?.target,
+		targetOf,
 	);
 	/** The range of an include, then its sources up to the root. */
 	const lineOf = (node: ResolvedIncludeNode): readonly ResolvedRange[] => {
@@ -1192,6 +1197,21 @@ export function resolveReportIncludes(
 		}
 		const node = value as Record<string, unknown>;
 		if (node.kind === 'literal' || node.kind === 'param') return;
+		if (node.kind === 'relationColumn') {
+			// Over a binding, the column is a scan of its own that takes no filter.
+			const trusted = getTrustedNqlRelationFilterFields(node);
+			for (const table of trusted && rootRange.source === 'local'
+				? [
+						...(trusted.through ? [trusted.through] : []),
+						...trusted.hops.map(({ target }) => target),
+						trusted.targetTable,
+					]
+				: [])
+				if (getDefaultFilter(options.defaultFilters, table))
+					throw new Error(
+						`Default filter for table '${table}' is not supported at expression.relationColumn.`,
+					);
+		}
 		if (node.kind === 'pseudoColumn') {
 			if (getDefaultFilter(options.defaultFilters, rootRange.table))
 				throw new Error(

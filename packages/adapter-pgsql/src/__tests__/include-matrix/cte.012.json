@@ -4,8 +4,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](payload0) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -109,8 +109,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](payload0) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](children) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -214,8 +214,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "Error",
-      "message": "Nested include at include[0](payload0).include[0](payload1) has parent strategy cte and child strategy cte; mixed strategies and includes under cte are refused (oorabona/db-semantic-planner#894)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -317,7 +317,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) select is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -383,7 +383,7 @@
     "params": [],
     "error": {
       "class": "_InvalidOperationError",
-      "message": "Invalid include: Include include[0](compositeChildren) limit is not supported by 'cte' strategy."
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -528,8 +528,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](payload0) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -633,8 +633,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](payload0) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []
@@ -738,8 +738,8 @@
     "sql": null,
     "params": [],
     "error": {
-      "class": "NotYetSupportedError",
-      "message": "include where in a cte include at include[0](payload0) is not supported yet (#892)."
+      "class": "_InvalidOperationError",
+      "message": "Invalid include: Include include[0](compositeChildren) cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default."
     },
     "payloads": [],
     "rows": []

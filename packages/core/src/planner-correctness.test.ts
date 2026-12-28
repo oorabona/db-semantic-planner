@@ -325,7 +325,7 @@ describe('FIND-014: include.limit with join strategy throws InvalidOperationErro
 			include: [{ relation: 'posts', join: 'inner' }],
 		};
 		expect(() => plan(intent, simpleSchema.model)).toThrow(
-			"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg/lateral include.",
+			"Include include[0](posts) cannot use 'join' for a to-many relation. Use .join(), NQL | flat, or a json_agg include.",
 		);
 	});
 });
@@ -1216,6 +1216,7 @@ describe('#900 flat strategy precedence', () => {
 		expect(decision.reasoning).toBe(
 			'Relation users.posts (hasOne, cardinality: one) - using json_agg selected by nested output',
 		);
+		expect(decision.alternatives).toEqual(['join', 'lateral']);
 	});
 	it('flat alternatives respect dialect capabilities', () => {
 		const decision = resolve('auto', 'auto', {}, NO_CTE_CAPS).decisions.find(

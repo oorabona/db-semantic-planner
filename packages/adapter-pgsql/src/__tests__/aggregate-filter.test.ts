@@ -637,8 +637,8 @@ describe('an aggregate inside an expression keeps its FILTER (#1003, #891 slice 
 				as: 'n',
 			}),
 		).toEqual({
-			sql: 'SELECT COALESCE(count(*) FILTER (WHERE users.score = $1), $2) AS n FROM users',
-			params: [1, 0],
+			sql: 'SELECT COALESCE(count(*) FILTER (WHERE users.score = $1), 0) AS n FROM users',
+			params: [1],
 		});
 	});
 
@@ -655,8 +655,8 @@ describe('an aggregate inside an expression keeps its FILTER (#1003, #891 slice 
 				as: 'n',
 			}),
 		).toEqual({
-			sql: 'SELECT count(*) FILTER (WHERE posts.score = $1) + $2 AS n FROM posts',
-			params: [1, 1],
+			sql: 'SELECT count(*) FILTER (WHERE posts.score = $1) + 1 AS n FROM posts',
+			params: [1],
 		});
 	});
 	it.each([
@@ -720,8 +720,8 @@ describe('an aggregate inside an expression keeps its FILTER (#1003, #891 slice 
 				as: 'n',
 			}),
 		).toEqual({
-			sql: 'SELECT COALESCE(count(DISTINCT posts.score) FILTER (WHERE posts.score = $1), $2) AS n FROM posts',
-			params: [1, 0],
+			sql: 'SELECT COALESCE(count(DISTINCT posts.score) FILTER (WHERE posts.score = $1), 0) AS n FROM posts',
+			params: [1],
 		});
 	});
 });

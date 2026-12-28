@@ -89,7 +89,7 @@ plans have the same content digest.
 
 - **REPL with completion** — Tab-complete table names, columns, NQL keywords, and relation paths
 - **Query history** — Persistent history across sessions
-- **Batch mode** — Use `repl --eval` for single queries or `repl --input` for batch files
+- **Batch mode** — Use `repl --eval` for single queries or `repl --input` for batch files; the report ends with the number of statements executed, compiled only, failed and not run
 - **Managed apply** — `plan` records a reviewed transition and `apply` executes it
 - **Destructive-change safety** — managed removal requires recorded authority
 - **Drift detection** — `verify` compares live introspection against declared schema

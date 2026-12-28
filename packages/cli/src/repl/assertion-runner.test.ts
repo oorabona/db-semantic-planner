@@ -11,6 +11,7 @@ import type { BatchResult } from './batch.js';
 function createResult(overrides: Partial<BatchResult>): BatchResult {
 	return {
 		query: 'test query',
+		status: 'executed',
 		success: true,
 		type: 'query',
 		...overrides,
@@ -460,7 +461,7 @@ describe('assertion-runner', () => {
 				expect(summary.passed).toBe(1);
 			});
 
-			it('skips blocks with invalid query index', () => {
+			it('fails blocks with an invalid query index', () => {
 				const results = [createResult({})];
 				const blocks = [
 					createBlock({
@@ -470,8 +471,7 @@ describe('assertion-runner', () => {
 				];
 
 				const summary = runAssertions(blocks, results, ['query']);
-				expect(summary.total).toBe(0);
-				expect(summary.results).toHaveLength(0);
+				expect(summary.failed).toBe(1);
 			});
 		});
 

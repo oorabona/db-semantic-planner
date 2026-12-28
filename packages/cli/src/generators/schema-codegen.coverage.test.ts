@@ -96,6 +96,80 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 	// multi-column FK
 	// -----------------------------------------------------------------------
 	describe('multi-column foreign keys', () => {
+		it('keeps the names of a composite key without a constraint name from other foreign keys', () => {
+			const integer = (name: string) => ({
+				name,
+				type: 'integer' as const,
+				nullable: false,
+			});
+			const tables = new Map<string, TableIR>(
+				[
+					{
+						name: 'kinds',
+						columns: [integer('id')],
+						primaryKey: 'id',
+						foreignKeys: [],
+						indexes: [],
+					},
+					{
+						name: 'orders',
+						columns: [
+							integer('orderId'),
+							integer('lineId'),
+							integer('items_id'),
+						],
+						primaryKey: ['orderId', 'lineId'],
+						foreignKeys: [
+							{
+								name: 'z_items',
+								columns: ['items_id'],
+								references: { table: 'kinds', columns: ['id'] },
+							},
+						],
+						indexes: [],
+					},
+					{
+						name: 'items',
+						columns: [
+							integer('id'),
+							integer('orderId'),
+							integer('lineId'),
+							integer('order_id'),
+						],
+						primaryKey: 'id',
+						foreignKeys: [
+							{
+								columns: ['orderId', 'lineId'],
+								references: {
+									table: 'orders',
+									columns: ['orderId', 'lineId'],
+								},
+							},
+							{
+								name: 'z_order',
+								columns: ['order_id'],
+								references: { table: 'kinds', columns: ['id'] },
+							},
+						],
+						indexes: [],
+					},
+				].map((table) => [table.name, table]),
+			);
+			const result = generateSchemaCode({
+				tables,
+				relations: new Map(),
+				getTable: (n) => tables.get(n),
+				getRelation: () => undefined,
+				getRelationsFrom: () => [],
+				getRelationsTo: () => [],
+				isAmbiguous: () => ({ ambiguous: false, options: [] }),
+			});
+			expect(result.match(/\bas: '\w+'/g)).toEqual([
+				"as: 'items_ref'",
+				"as: 'order_ref'",
+			]);
+		});
+
 		it('emits loadable table-level ref() constraints for composite relations', async () => {
 			const tables = new Map<string, TableIR>([
 				[
@@ -536,7 +610,7 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 			expect(result).toContain(
 				"import { createPgAdapter } from '@dbsp/adapter-pgsql'",
 			);
-			expect(result).toContain("export const dbCasing = 'camelCase' as const");
+			expect(result).toContain("export const dbCasing = 'camelCase';");
 			// Column names stay as-is (no conversion needed)
 			expect(result).toContain('firstName:');
 		});
@@ -545,10 +619,8 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 	// -----------------------------------------------------------------------
 	// FK column name lookup with camelCase conversion
 	// -----------------------------------------------------------------------
-	describe('FK column name with snake_case lookup', () => {
-		it('finds FK info when FK column is snake_case but model column is camelCase', () => {
-			// Simulate introspection: FK references use snake_case (author_id)
-			// but columns in TableIR are already camelCase (authorId) via CamelCasePlugin
+	describe('FK column that the model does not have', () => {
+		it('leaves the key out and gives it to no column with a similar name', () => {
 			const tables = new Map<string, TableIR>([
 				[
 					'posts',
@@ -561,7 +633,7 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 						primaryKey: 'id',
 						foreignKeys: [
 							{
-								columns: ['author_id'], // snake_case from raw DB
+								columns: ['author_id'],
 								references: { table: 'users', columns: ['id'] },
 							},
 						],
@@ -579,10 +651,66 @@ describe('generateSchemaFileWithDiagnostics — coverage', () => {
 				isAmbiguous: () => ({ ambiguous: false, options: [] }),
 			};
 
-			const result = generateSchemaCode(model);
+			const { code, warnings } = generateSchemaFileWithDiagnostics(model);
 
-			// Should match via snakeToCamelCase fallback
-			expect(result).toContain("authorId: ref('users')");
+			expect(code).not.toContain('ref(');
+			expect(warnings).toEqual([
+				'Foreign key <unnamed> on table "posts" is left out of the schema: column "author_id" of table "posts" was not read. The role of the connection needs a privilege on it.',
+			]);
+		});
+
+		it('checks the constraint names of the keys that the file declares', () => {
+			const table = (
+				name: string,
+				columns: readonly string[],
+				foreignKeys: TableIR['foreignKeys'],
+			): [string, TableIR] => [
+				name,
+				{
+					name,
+					columns: columns.map((column) => ({
+						name: column,
+						type: 'integer',
+						nullable: false,
+					})),
+					foreignKeys,
+					indexes: [],
+				},
+			];
+			const tables = new Map<string, TableIR>([
+				table('areas', ['region', 'code'], []),
+				// Without the key that was not read, schema() infers no primary key,
+				// so nothing else is named pk_sites.
+				table(
+					'sites',
+					['region', 'code', 'areaId'],
+					[
+						{
+							name: 'hidden',
+							columns: ['area_id'],
+							references: { table: 'areas', columns: ['code'] },
+						},
+						{
+							name: 'pk_sites',
+							columns: ['region', 'code'],
+							references: { table: 'areas', columns: ['region', 'code'] },
+						},
+					],
+				),
+			]);
+			const model: ModelIR = {
+				tables,
+				relations: new Map(),
+				getTable: (n) => tables.get(n),
+				getRelation: () => undefined,
+				getRelationsFrom: () => [],
+				getRelationsTo: () => [],
+				isAmbiguous: () => ({ ambiguous: false, options: [] }),
+			};
+
+			expect(generateSchemaFileWithDiagnostics(model).code).toContain(
+				"name: 'pk_sites'",
+			);
 		});
 	});
 
@@ -817,6 +945,27 @@ describe('CODEX-11: SQL-expression defaults round-trip', () => {
 		// Apostrophes inside sql expr are escaped as \'
 		expect(result).toContain("{ sql: 'nextval(\\'seq\\'::regclass)' }");
 		expect(result).not.toContain('[object Object]');
+	});
+
+	it('refuses a default whose shape has no known text', () => {
+		const { model } = schema({
+			employees: { id: { type: 'integer', primaryKey: true } },
+		});
+		const employees = model.getTable('employees') as TableIR;
+		const [id] = employees.columns;
+		const broken = {
+			...model,
+			tables: new Map([
+				[
+					'employees',
+					{ ...employees, columns: [{ ...id, default: { sql: 42 } }] },
+				],
+			]),
+		};
+
+		expect(() => generateSchemaCode(broken)).toThrow(
+			'[schema-codegen] Unrecognized default shape: {"sql":42}',
+		);
 	});
 });
 

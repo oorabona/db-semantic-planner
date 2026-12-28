@@ -15,10 +15,7 @@ import {
 import { NotYetSupportedError } from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
 import { createPlanReportForQuery } from '../adapter-compiler-recursive.js';
-import {
-	createNqlBindingSelectPlan,
-	createPgCompileOnlyAdapter,
-} from '../pgsql-adapter.js';
+import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { conditionMatrix } from './condition-matrix.cases.js';
 
 const tripwire = vi.hoisted(() => ({ active: false }));
@@ -278,30 +275,26 @@ describe('resolved include predicates', () => {
 		expect(qualified.sql).toBe(plain.sql);
 		expect(qualified.params).toEqual(plain.params);
 	});
-	for (const construct of [
-		createNqlBindingSelectPlan,
-		createPlanReportForQuery,
-	])
-		it(`refuses include predicates during ${construct.name} report construction`, () => {
-			expect(() =>
-				construct(
-					{
-						type: 'select',
-						from: 'posts',
-						include: [
-							{ relation: 'author', join: 'left', where: exists('nope') },
-						],
-					},
-					model,
-				),
-			).toThrow(
-				new NotYetSupportedError(
-					'relation predicate exists()',
-					'include where at include[0](author)',
-					892,
-				),
-			);
-		});
+	it('refuses include predicates during createPlanReportForQuery report construction', () => {
+		expect(() =>
+			createPlanReportForQuery(
+				{
+					type: 'select',
+					from: 'posts',
+					include: [
+						{ relation: 'author', join: 'left', where: exists('nope') },
+					],
+				},
+				model,
+			),
+		).toThrow(
+			new NotYetSupportedError(
+				'relation predicate exists()',
+				'include where at include[0](author)',
+				892,
+			),
+		);
+	});
 	it('refuses relation predicates before resolving nonexistent relations or columns during planning', () => {
 		expect(() =>
 			orm

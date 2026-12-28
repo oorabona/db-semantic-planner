@@ -12,8 +12,6 @@ import {
 	COMPARISON_OPERATORS,
 	clearHandlers,
 	createCompilerState,
-	cteIncludeHandler,
-	type Decision,
 	type ExpressionHandler,
 	ensureExpressionHandlersRegistered,
 	ensureIncludeHandlersRegistered,
@@ -31,7 +29,6 @@ import {
 	registerExpressionHandler,
 } from '../handlers/index.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
-import { includeHandlerFixture } from './include-handler-fixture.js';
 
 function expectOneLineError(fn: () => unknown, expected: string): void {
 	expect(fn).toThrow(expected);
@@ -290,30 +287,6 @@ describe("handlers refuse a condition without core's resolution (#1105)", () => 
 			),
 		).toThrow(
 			"CASE WHEN condition reached the adapter without core's resolution.",
-		);
-	});
-
-	it('AC6b cte-include: an include decision carrying conditions is refused', () => {
-		const ctx = { rootTable: 'users', maxRecursiveDepth: 100 } as never;
-		const decision = {
-			type: 'includeStrategy',
-			relation: 'posts',
-			targetTable: 'posts',
-			sourceColumn: 'id',
-			targetColumn: 'user_id',
-			strategy: 'cte',
-			conditions: [
-				{ type: 'where', column: 'published', operator: '=', value: true },
-			],
-		} as Decision;
-		expect(() =>
-			cteIncludeHandler.compile(
-				includeHandlerFixture(decision, ctx),
-				ctx,
-				createCompilerState(),
-			),
-		).toThrow(
-			"An include condition reached the adapter without core's resolution.",
 		);
 	});
 });

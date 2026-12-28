@@ -151,7 +151,11 @@ describe('#245 introspection index intent round-trip (real PG)', () => {
 		expect(generatedCode).toContain("where: '(deleted_at IS NULL)'");
 		expect(generatedCode).toContain("name: 'idx_rt_users_note_literal'");
 		expect(generatedCode).toContain("note = \\'a;b\\'");
-		expect(generatedCode).not.toContain('idx_rt_users_lower_email');
+		// The header of the file names the index in its warning; the declaration does not.
+		const [header, declaration] = generatedCode.split('export const dbSchema');
+		expect(header).toContain('idx_rt_users_lower_email');
+		expect(declaration).toContain("name: 'my_lookup_idx'");
+		expect(declaration).not.toContain('idx_rt_users_lower_email');
 		const tmpDir = mkdtempSync(join(process.cwd(), '.tmp-index-roundtrip-'));
 
 		try {
@@ -233,7 +237,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			`);
 			return await createPgAdapter(client, {
 				borrowedClient: true,
-			}).introspect({ schema: SOURCE });
+			}).introspect({ schema: SOURCE, allColumns: true });
 		} finally {
 			try {
 				await client.query('ROLLBACK');
@@ -347,7 +351,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 		expect(
 			statements.filter((statement) => statement.startsWith('CREATE TABLE')),
 		).toEqual([
-			`CREATE TABLE "${COPY}"."employees" (\n  "id" INT4 NOT NULL,\n  "area" INT4 UNIQUE,\n  "code" INT4,\n  "note" TEXT,\n  "badge" INT4,\n  CONSTRAINT "pk_employees" PRIMARY KEY ("id")\n);`,
+			`CREATE TABLE "${COPY}"."employees" (\n  "id" INT4 NOT NULL,\n  "area" INT4 UNIQUE,\n  "code" INT4,\n  "note" TEXT,\n  "badge" INT4,\n  CONSTRAINT "employees_pkey" PRIMARY KEY ("id")\n);`,
 		]);
 		await apply(statements);
 		const composite = [
@@ -411,7 +415,16 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			 CREATE TABLE $s.events_1 PARTITION OF $s.events FOR VALUES IN (1) PARTITION BY LIST (kind);
 			 CREATE TABLE $s.events_1_1 PARTITION OF $s.events_1 FOR VALUES IN (1)`,
 		);
-		await apply(render(await introspectSource()));
+		const model = await introspectSource();
+		const pair = (name: string) => [{ name, columns: ['tenant', 'kind'] }];
+		expect(model.uniqueConstraints).toEqual(
+			new Map([
+				['events', pair('events_pair')],
+				['events_1', pair('events_1_tenant_kind_key')],
+				['events_1_1', pair('events_1_1_tenant_kind_key')],
+			]),
+		);
+		await apply(render(model));
 		const expected = [
 			'events | events_pair | UNIQUE (tenant, kind)',
 			'events_1 | events_1_tenant_kind_key | UNIQUE (tenant, kind)',
@@ -468,12 +481,75 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 		]);
 	});
 
-	it('leaves out a constraint on a column the role cannot read', async () => {
+	it('lists the multi-column constraints beside the tables', async () => {
+		await createSource(
+			`CREATE TABLE $s.employees (
+				area integer, code integer, note text, badge integer,
+				CONSTRAINT employees_pair UNIQUE NULLS NOT DISTINCT (code, area) INCLUDE (note),
+				CONSTRAINT employees_deferred UNIQUE (area, badge) DEFERRABLE INITIALLY DEFERRED,
+				CONSTRAINT employees_badge UNIQUE (badge) INCLUDE (area)
+			);
+			 CREATE UNIQUE INDEX employees_lookup ON $s.employees (code, note);
+			 CREATE TABLE $s.offices (code integer, area integer, CONSTRAINT offices_pair UNIQUE (code, area))`,
+		);
+		const all = await introspectSource({ exclude: ['offices'] });
+		expect(all.uniqueConstraints).toEqual(
+			new Map([
+				[
+					'employees',
+					[
+						{
+							name: 'employees_deferred',
+							columns: ['area', 'badge'],
+							deferrable: true,
+							initiallyDeferred: true,
+						},
+						{
+							name: 'employees_pair',
+							columns: ['code', 'area'],
+							include: ['note'],
+							nullsNotDistinct: true,
+						},
+					],
+				],
+			]),
+		);
+		expect(all.getTable('employees')).toBeDefined();
+		expect(all.getTable('employees')?.uniqueConstraints).toBeUndefined();
+		// A role that may select some columns only still reads every constraint.
+		for (const columns of ['area', 'area, code', 'area, badge'])
+			expect(
+				(await introspectAsReader(columns, 'employees')).uniqueConstraints,
+			).toEqual(
+				new Map([
+					[
+						'employees',
+						[
+							{
+								name: 'employees_deferred',
+								columns: ['area', 'badge'],
+								deferrable: true,
+								initiallyDeferred: true,
+							},
+							{
+								name: 'employees_pair',
+								columns: ['code', 'area'],
+								include: ['note'],
+								nullsNotDistinct: true,
+							},
+						],
+					],
+				]),
+			);
+	});
+
+	it('keeps a constraint on a column the role cannot select', async () => {
 		await createSource(
 			`CREATE TABLE $s.employees (area integer, code integer, CONSTRAINT employees_pair UNIQUE (area, code))`,
 		);
 		expect(render(await introspectAsReader('area', 'employees'))).toEqual([
-			`CREATE TABLE "${COPY}"."employees" (\n  "area" INT4\n);`,
+			`CREATE TABLE "${COPY}"."employees" (\n  "area" INT4,\n  "code" INT4\n);`,
+			`ALTER TABLE "${COPY}"."employees" ADD CONSTRAINT "employees_pair" UNIQUE ("area", "code");`,
 		]);
 	});
 
@@ -520,11 +596,6 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 
 	it.each([
 		{
-			other: 'primary key',
-			name: 'pk_employees',
-			sql: 'ALTER TABLE $s.employees ADD CONSTRAINT employees_pkey PRIMARY KEY (id)',
-		},
-		{
 			other: 'table',
 			name: 'office_pair',
 			sql: 'CREATE TABLE $s."officePair" (id integer)',
@@ -567,19 +638,16 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			`CREATE TABLE $s.employees (id integer CONSTRAINT employees_pkey PRIMARY KEY, area integer, code integer, CONSTRAINT pk_employees UNIQUE (area, code))`,
 		);
 		const model = await introspectSource();
-		const physical = createPgPhysicalModel({
-			mode: 'physical',
-			model,
-			schema: COPY,
-		});
-		expect(() => generateDDL(physical)).toThrow(
+		const employees = {
+			...model.tables.get('employees')!,
+			primaryKeyName: 'pk_employees',
+		};
+		(model.tables as Map<string, unknown>).set('employees', employees);
+		expect(() => render(model)).toThrow(
 			'UNIQUE constraint "pk_employees" on table "employees" has the name of another table or index in the generated DDL',
 		);
-		const { primaryKey: _, ...employees } = model.tables.get('employees')!;
-		(model.tables as Map<string, unknown>).set('employees', {
-			...employees,
-			primaryKeyName: 'pk_employees',
-		});
+		const { primaryKey: _, ...withoutKey } = employees;
+		(model.tables as Map<string, unknown>).set('employees', withoutKey);
 		await apply(render(model));
 		expect(await constraints(COPY, 'u')).toEqual([
 			'employees | pk_employees | UNIQUE (area, code)',
@@ -669,6 +737,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 				'Table "room" has no primary key',
 				warning,
 			]);
+			expect(model.uniqueConstraints).toEqual(new Map());
 			expect(render(model)).toEqual([
 				`CREATE TABLE "${COPY}"."room" (\n  "r" INT4RANGE,\n  "valid" DATERANGE\n);`,
 			]);
@@ -678,6 +747,7 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 
 			expect((await introspectAsReader('r', 'room')).warnings).toEqual([
 				'Table "room" has no primary key',
+				'Table "room" has columns this role cannot select: "valid"',
 				warning,
 			]);
 		});
@@ -801,8 +871,8 @@ describe('#1531 a snapshot recreates its multi-column UNIQUE constraints (real P
 			);
 
 			const rest = [
-				`CREATE TABLE "${COPY}"."building" (\n  "id" INT4 NOT NULL,\n  CONSTRAINT "pk_building" PRIMARY KEY ("id")\n);`,
-				`CREATE TABLE "${COPY}"."floor" (\n  "id" INT4 NOT NULL,\n  "building_id" INT4,\n  CONSTRAINT "pk_floor" PRIMARY KEY ("id")\n);`,
+				`CREATE TABLE "${COPY}"."building" (\n  "id" INT4 NOT NULL,\n  CONSTRAINT "building_pkey" PRIMARY KEY ("id")\n);`,
+				`CREATE TABLE "${COPY}"."floor" (\n  "id" INT4 NOT NULL,\n  "building_id" INT4,\n  CONSTRAINT "floor_pkey" PRIMARY KEY ("id")\n);`,
 				`CREATE TABLE "${COPY}"."roomCatalog" (\n  "roomNo" INT4RANGE,\n  "valid" DATERANGE\n);`,
 				`ALTER TABLE "${COPY}"."roomCatalog" ADD CONSTRAINT "room_pair" UNIQUE ("roomNo", "valid");`,
 				`ALTER TABLE "${COPY}"."floor" ADD CONSTRAINT "floor_building_id_fkey" FOREIGN KEY ("building_id") REFERENCES "${COPY}"."building" ("id");`,

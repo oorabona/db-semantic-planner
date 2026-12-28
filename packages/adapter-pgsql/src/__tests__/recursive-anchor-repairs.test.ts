@@ -233,7 +233,7 @@ describe('#891 recursive anchor review repairs', () => {
 				),
 				() => escaped,
 			),
-			postsSql('NOT (posts_exists_0.name LIKE $1 ESCAPE $2)', true),
+			postsSql('(posts_exists_0.name LIKE $1 ESCAPE $2) IS NOT TRUE', true),
 			['a!%', '!'],
 		],
 	] as const) {
@@ -1317,6 +1317,26 @@ describe('a relation-path ColumnRef in a recursive start.where (#991)', () => {
 			'WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM nodes AS __n WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE __n.parent_id = nodes_exists_0.id AND nodes_exists_0.label = $1) UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree JOIN nodes AS __n ON __n.parent_id = tree.id WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree',
 		);
 		expect(result.parameters).toEqual(['x']);
+	});
+
+	it('a typed path of another table is refused in a recursive start.where (#1939)', () => {
+		const { leaves } = createOrm({
+			schema: schema({
+				nodes: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+				leaves: {
+					id: { type: 'integer', primaryKey: true },
+					parent_id: ref('nodes', { as: 'parent' }),
+				},
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		}).tables;
+		expect(() =>
+			planRecursive(walk(eq(leaves.parent.label, 'x')), nodeDb.model),
+		).toThrow(
+			new Error(
+				"ColumnRef 'parent.label' starts at table 'leaves', which no query in scope reads. The query reads '__n'.",
+			),
+		);
 	});
 
 	it('AC30 top-level-unchanged recursive start.where', () => {

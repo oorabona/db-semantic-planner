@@ -521,6 +521,56 @@ p | select *, author.*`.all();
 			.all();
 		expect(unfiltered.map((row) => row.id)).toEqual([1, 2, 3]);
 	});
+
+	it('the where of an update or a delete tests the filtered children too', async () => {
+		// User 3 has one post, filtered out and not 'live': a read keeps the
+		// user, a write does not reach it. User 4 has no post.
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		try {
+			await client.query('BEGIN');
+			const orm = createOrm({
+				schema: db,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					dbCasing: 'snake_case',
+				}),
+			}).withSchema(SCHEMA);
+			const live = {
+				kind: 'relationFilter',
+				relation: 'authored',
+				mode: 'every',
+				where: eq('title', 'live'),
+			} as const;
+			const ids = (rows: readonly unknown[]) =>
+				rows.map((row) => (row as { id: number }).id).sort();
+			expect(ids(await orm.select('users').where(live).all())).toEqual([
+				1, 3, 4,
+			]);
+			expect(
+				ids(
+					await orm
+						.update('users')
+						.set({ deletedAt: null })
+						.where(live)
+						.returning(['id'])
+						.execute(),
+				),
+			).toEqual([2, 4]);
+			expect(
+				ids(
+					await orm
+						.delete('users')
+						.where(and(live, gt('id', 2)))
+						.returning(['id'])
+						.execute(),
+				),
+			).toEqual([4]);
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
 });
 
 describe('scalar subquery bodies select the rows a hand-written query selects (#891 slice 5b)', () => {
@@ -729,6 +779,11 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 		staging: { id: { type: 'integer', primaryKey: true } },
 		chain: { id: { type: 'integer', primaryKey: true } },
 		userProfiles: { id: { type: 'integer', primaryKey: true } },
+		// No table of this name exists: only a CTE provides its rows.
+		badges: {
+			id: { type: 'integer', primaryKey: true },
+			userId: ref('users', { as: 'holder', inverse: 'badge', unique: true }),
+		},
 	} as const;
 	const scoped = schema(scopedTables, undefined, {
 		defaultFilters: { users: isNull('deletedAt') },
@@ -1048,6 +1103,84 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 						.all(),
 				),
 			).toEqual([2]);
+		});
+		it('a lateral include whose target the CTE shadows', async () => {
+			const o = await scopedOrm();
+			// Group 2's owner is user 2: the CTE holds it, the filtered table
+			// does not. Group 1's owner is in the table alone.
+			expect(
+				await shadow(o, (x) =>
+					x
+						.select('groups')
+						.columns(['id'])
+						.include('owner')
+						.orderBy('id')
+						.withPlanOptions({ defaultIncludeStrategy: 'lateral' }),
+				),
+			).toEqual([
+				{ id: 1, owner: null },
+				{ id: 2, owner: { id: 2 } },
+			]);
+		});
+		it.each(['lateral', 'join'] as const)(
+			'a %s include keeps the rows of a CTE whose key is null or absent',
+			async (strategy) => {
+				const o = await scopedOrm(postsFiltered);
+				const body = o
+					.select('users')
+					.columns(['id'])
+					.include('badge')
+					.orderBy('id')
+					.withPlanOptions({ defaultIncludeStrategy: strategy });
+				expect(
+					await o
+						.withCte('badges')
+						.fromUnnest(
+							{ id: [null], userId: [1] },
+							{ id: 'int4', userId: 'int4' },
+						)
+						.query(body)
+						.all(),
+				).toEqual([
+					{ id: 1, badge: { id: null, userId: 1 } },
+					{ id: 2, badge: null },
+				]);
+				expect(
+					await o
+						.withCte('badges')
+						.fromUnnest({ userId: [1] }, { userId: 'int4' })
+						.query(body)
+						.all(),
+				).toEqual([
+					{ id: 1, badge: { userId: 1 } },
+					{ id: 2, badge: null },
+				]);
+			},
+		);
+		it('a join include keeps a CTE row whose only selected column is null', async () => {
+			const o = await scopedOrm(postsFiltered);
+			expect(
+				await o
+					.withCte('badges')
+					.fromUnnest(
+						{ id: [null], userId: [1] },
+						{ id: 'int4', userId: 'int4' },
+					)
+					.query(
+						o
+							.select('users')
+							.columns(['id'])
+							.include('badge', {
+								join: 'left',
+								select: { type: 'fields', fields: ['id'] },
+							})
+							.orderBy('id'),
+					)
+					.all(),
+			).toEqual([
+				{ id: 1, badge: { id: null } },
+				{ id: 2, badge: null },
+			]);
 		});
 		it('an ORM-issued body in an include filter reads the CTE (#1182)', async () => {
 			const o = await scopedOrm();

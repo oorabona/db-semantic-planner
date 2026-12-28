@@ -22,6 +22,7 @@ import {
 	rangeBinding,
 	withRanges,
 } from '../../binding-registry.js';
+import { includedValueNode } from '../../included-values.js';
 import {
 	jsonAggContainerShape,
 	resolveJsonAggColumnReadHandling,
@@ -350,18 +351,13 @@ function compileJsonAggRecursive(
 		? new Map(
 				decision.payloadShape.columns.map((column) => [
 					column.publicKey,
-					column.readHandling
-						? typeCast(
-								sqlColumnRef(
-									queryLocal(column.physicalName),
-									queryLocal(innerAlias),
-								),
-								'text',
-							)
-						: sqlColumnRef(
-								queryLocal(column.physicalName),
-								queryLocal(innerAlias),
-							),
+					includedValueNode(
+						sqlColumnRef(
+							queryLocal(column.physicalName),
+							queryLocal(innerAlias),
+						),
+						column,
+					),
 				]),
 			)
 		: buildJsonAggColumnValueOverrides(

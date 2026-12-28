@@ -1,22 +1,31 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
+	batchValues,
+	col,
 	createOrm,
 	eq,
 	exists,
+	existsSubquery,
+	exprRef,
+	fn,
 	gt,
 	ModelIRImpl,
+	outerRef,
 	plan,
 	planRecursive,
+	RelationNotFoundError,
 	ref,
 	schema,
+	subquery,
+	type WhereIntent,
 } from '@dbsp/core';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { emittedBindName } from '../binding-registry.js';
 import type { InsertConfig } from '../mutations/mutation-compiler.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
-import { queryLocal } from '../sql-identifier.js';
+import { MissingColumnError, queryLocal } from '../sql-identifier.js';
 
 const sourceRoot = fileURLToPath(new URL('..', import.meta.url));
 /** Catches static imports from paths ending `/naming-plugin.js` or `/naming.js`; property or string-element calls named `resolve`, `model`, `toDatabase`, or `toModel` (except `Promise.resolve()`); and bare identifier calls with those same four literal names. It does not resolve aliases and is not semantic proof. */
@@ -508,9 +517,7 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 				} as never,
 				{ model },
 			),
-		).toThrow(
-			"Declared column 'userProfiles.missingColumn' is missing from the physical inventory.",
-		);
+		).toThrow("Table 'userProfiles' has no column 'missingColumn'.");
 		expect(() =>
 			adapter.compileInsert(
 				{ type: 'insert', table: 'missingTable', values: [{ id: 1 }] } as never,
@@ -530,9 +537,7 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 				} as never,
 				{ model },
 			),
-		).toThrow(
-			"Declared column 'userProfiles.missingColumn' is missing from the physical inventory.",
-		);
+		).toThrow("Table 'userProfiles' has no column 'missingColumn'.");
 		expect(() =>
 			adapter.compile(
 				plan(
@@ -545,9 +550,332 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 				),
 				{ model },
 			),
-		).toThrow(
-			"Declared column 'userProfiles.missingColumn' is missing from the physical inventory.",
+		).toThrow("Table 'userProfiles' has no column 'missingColumn'.");
+	});
+
+	describe('one sentence per kind of source for a name it does not have (#1729)', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const { model } = schema({
+			customers: { id, name: 'text' },
+			orders: {
+				id,
+				total: 'integer',
+				customerId: ref('customers', { as: 'customer', inverse: 'orders' }),
+			},
+		});
+		// Without a typed schema every string compiles, so the library decides.
+		const orm = createOrm({ model, adapter: createPgCompileOnlyAdapter() });
+		const orders = () => orm.select('orders');
+		const joined = () =>
+			orders().join('customers', {
+				as: 'c',
+				on: eq('orders.customerId', exprRef('c.id')),
+			});
+		const ORDERS = "Table 'orders' has no column 'nope'.";
+		const CUSTOMERS = "Table 'customers' has no column 'nope'.";
+		const message = (run: () => unknown) => {
+			try {
+				run();
+			} catch (error) {
+				return (error as Error).message;
+			}
+			return 'not refused';
+		};
+
+		it.each([
+			['where', () => orders().where(eq('nope', 1)), ORDERS],
+			[
+				'where, for the name of the table itself',
+				() => orders().where(eq('orders', 1)),
+				"Table 'orders' has no column 'orders'.",
+			],
+			[
+				'an empty groupBy name with an aggregate',
+				() => orders().groupBy(['']).count(),
+				"Table 'orders' has no column ''.",
+			],
+			[
+				'having, for the alias of an expression',
+				() =>
+					orders()
+						.columns([fn('abs', exprRef('total')).as('x')])
+						.groupBy(['total'])
+						.having(gt('x', 1)),
+				"Table 'orders' has no column 'x'.",
+			],
+			['orderBy', () => orders().orderBy('nope'), ORDERS],
+			['groupBy', () => orders().columns(['id']).groupBy(['nope']), ORDERS],
+			['having', () => orders().count().having(eq('nope', 1)), ORDERS],
+			['columns', () => orders().columns(['nope']), ORDERS],
+			['an aggregate', () => orders().sum('nope'), ORDERS],
+			['distinctOn', () => orders().distinctOn('nope'), ORDERS],
+			[
+				'outerRef',
+				() =>
+					orders().where(
+						existsSubquery(
+							subquery('customers').where(eq('id', outerRef('nope'))),
+						),
+					),
+				ORDERS,
+			],
+			[
+				'update',
+				() => orm.update('orders').set({ total: 1 }).where(eq('nope', 1)),
+				ORDERS,
+			],
+			['delete', () => orm.delete('orders').where(eq('nope', 1)), ORDERS],
+			[
+				'on',
+				() => orders().join('customers', { as: 'c', on: eq('nope', 1) }),
+				ORDERS,
+			],
+			[
+				'doUpdate',
+				() =>
+					orm
+						.upsert('orders')
+						.values({ id: 1, total: 1 })
+						.onConflict(['id'])
+						.doUpdate({ total: 2 }, eq('nope', 1)),
+				ORDERS,
+			],
+			[
+				'a dotted name of groupBy',
+				() => joined().columns(['id']).groupBy(['c.nope']),
+				CUSTOMERS,
+			],
+			[
+				'a joined alias in where',
+				() => joined().where(eq('c.nope', 1)),
+				CUSTOMERS,
+			],
+		] as const)('names the declared table in %s', (_, query, expected) => {
+			expect(message(() => query().dump())).toBe(expected);
+		});
+
+		it.each([
+			[
+				'groupBy',
+				() => joined().columns(['id']).groupBy(['x.name']),
+				"Qualifier 'x' is not visible in this query. The query reads 'c', 'orders'.",
+			],
+			[
+				'where',
+				() => joined().where(eq('x.name', 1)),
+				"condition 'x.name': 'x' is not a relation of table 'orders'. Its only relation is 'customer' (customerId -> customers).",
+			],
+			[
+				'an expression',
+				() => joined().columns([exprRef('x.total').as('v')]),
+				"Qualifier 'x' is not visible in this query. The query reads 'c', 'orders'.",
+			],
+		] as const)(
+			'reports an unknown qualifier of %s as a qualifier',
+			(_, query, expected) => {
+				expect(message(() => query().dump())).toBe(expected);
+			},
 		);
+
+		it('adds the qualified name when a joined table has the column', () => {
+			expect(message(() => joined().orderBy(exprRef('name')).dump())).toBe(
+				"Table 'orders' has no column 'name'. The query reads it as 'c.name'.",
+			);
+		});
+
+		it('reads the nearest query for an unqualified outerRef() two bodies deep', () => {
+			const nested = (name: string) =>
+				orders()
+					.columns(['id'])
+					.where(
+						existsSubquery(
+							subquery('customers').where(
+								existsSubquery(
+									subquery('orders').where(eq('id', outerRef(name))),
+								),
+							),
+						),
+					)
+					.dump().sql;
+			expect(nested('id')).toBe(
+				'SELECT orders.id FROM orders WHERE EXISTS (SELECT 1 FROM customers AS customers_sq WHERE EXISTS (SELECT 1 FROM orders AS orders_sq WHERE orders_sq.id = customers_sq.id))',
+			);
+			expect(message(() => nested('total'))).toBe(
+				"Table 'customers' has no column 'total'.",
+			);
+		});
+
+		it('prefers the alias of an aggregate to the joined column of its name', () => {
+			expect(
+				joined().sum('total', 'c.name').having(gt('c.name', 1)).dump().sql,
+			).toBe(
+				'SELECT sum(orders.total) AS "c.name" FROM orders JOIN customers AS c ON orders."customerId" = c.id HAVING sum(orders.total) > $1',
+			);
+		});
+
+		it('keeps the sentence of an unknown qualifier in an aggregate', () => {
+			expect(message(() => joined().sum('x.total').dump())).toBe(
+				"Qualifier 'x' is not visible in this query. The query reads 'c', 'orders'.",
+			);
+		});
+
+		// A CTE lists its columns even on this ORM; a condition typed WhereIntent has no names.
+		const wrong = (name: string): WhereIntent => eq(name, 1);
+		it('keeps the class of each refusal', () => {
+			const name = (run: () => unknown) => {
+				try {
+					run();
+				} catch (error) {
+					return (error as Error).constructor;
+				}
+				return 'not refused';
+			};
+			expect(name(() => orders().where(eq('nope', 1)).dump())).toBe(
+				MissingColumnError,
+			);
+			expect(
+				name(() =>
+					orders()
+						.columns([exprRef('nope').as('v')])
+						.dump(),
+				),
+			).toBe(MissingColumnError);
+			expect(
+				name(() =>
+					paid()
+						.query((q) => q.select('paid').where(wrong('nope')))
+						.dump(),
+				),
+			).toBe(MissingColumnError);
+			expect(name(() => joined().where(eq('x.name', 1)).dump())).toBe(
+				RelationNotFoundError,
+			);
+		});
+
+		const paid = () => orm.withCte('paid').as(orders().columns(['id']));
+		const PAID = "CTE 'paid' does not project column 'nope'.";
+		it.each([
+			[
+				'where',
+				() => paid().query((q) => q.select('paid').where(wrong('nope'))),
+			],
+			[
+				'where under an alias',
+				() =>
+					paid().query((q) =>
+						q
+							.select('orders')
+							.join('paid', { as: 'p', on: eq('p.id', exprRef('orders.id')) })
+							.where(wrong('p.nope')),
+					),
+			],
+			[
+				'a nested body, whose range the library renames',
+				() =>
+					paid().query((q) =>
+						q
+							.select('paid')
+							.where(existsSubquery(q.select('paid').where(wrong('nope')))),
+					),
+			],
+		] as const)('names the CTE in %s', (_, query) => {
+			expect(message(() => query().dump())).toBe(PAID);
+		});
+
+		it('lets through a name of a CTE whose columns are not all known', () => {
+			const open = orm
+				.withCte('b')
+				.as(orders().columns(['*', col('id', 'n')]))
+				.query((q) => q.select('b').where(eq('b.other', 1)));
+			expect(open.dump().sql).toBe(
+				'WITH b AS (SELECT orders.*, orders.id AS n FROM orders) SELECT b.* FROM b WHERE b.other = $1',
+			);
+		});
+
+		const v = (alias: string) =>
+			batchValues([[1], [2]], ['id', 'total'], ['int4', 'int4'], { alias });
+		const BATCH = "Batch 'v' has no column 'nope'.";
+		it.each([
+			['insert', () => orm.insert('orders').from(v('v')).where(eq('nope', 1))],
+			[
+				'upsert',
+				() =>
+					orm
+						.upsert('orders')
+						.from(v('v'))
+						.where(eq('nope', 1))
+						.onConflict(['id'])
+						.doNothing(),
+			],
+			[
+				'a join under an alias',
+				() =>
+					orders()
+						.join(v('v'), { as: 'w', on: eq('w.id', exprRef('orders.id')) })
+						.where(eq('w.nope', 1)),
+			],
+		] as const)('names the batch in %s', (_, query) => {
+			expect(message(() => query().dump())).toBe(BATCH);
+		});
+
+		it('reads the condition of doUpdate in the target, not in the batch', () => {
+			expect(
+				message(() =>
+					orm
+						.upsert('orders')
+						.from(v('v'))
+						.onConflict(['id'])
+						.doUpdate({ total: 1 }, eq('nope', 1))
+						.dump(),
+				),
+			).toBe(ORDERS);
+		});
+
+		it('refuses in doUpdate a column that only the batch returns', () => {
+			const batch = batchValues([[1], [5]], ['id', 'total'], ['int4', 'int4'], {
+				alias: 'v',
+				ordinality: true,
+			});
+			const from = orm
+				.upsert('orders')
+				.from(batch, { columns: ['id', 'total'] })
+				.where(gt('ord', 0))
+				.onConflict(['id']);
+			expect(from.doNothing().dump().sql).toBe(
+				'INSERT INTO orders (id, total) SELECT v.id, v.total FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS total, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS int4[])), pg_catalog.cardinality(CAST($2 AS int4[])))) AS g ORDER BY g)) AS ord) AS v WHERE v.ord > $3 ON CONFLICT (id) DO NOTHING',
+			);
+			expect(
+				message(() => from.doUpdate({ total: 1 }, gt('ord', 0)).dump()),
+			).toBe("Table 'orders' has no column 'ord'.");
+		});
+
+		it('leaves out of the SQL the projection that count() drops', () => {
+			const dropped = subquery('customers').select('nope').count();
+			expect(orders().where(eq('id', dropped)).dump().sql).toBe(
+				'SELECT orders.* FROM orders WHERE orders.id = (SELECT count(*) FROM customers)',
+			);
+		});
+
+		it('shows a control character escaped, on one line', () => {
+			expect(message(() => orders().where(eq('a\nb', 1)).dump())).toBe(
+				"Table 'orders' has no column 'a\\nb'.",
+			);
+			expect(
+				message(() =>
+					paid()
+						.query((q) => q.select('paid').where(wrong('a\nb')))
+						.dump(),
+				),
+			).toBe("CTE 'paid' does not project column 'a\\nb'.");
+			expect(
+				message(() =>
+					orm.insert('orders').from(v('v')).where(eq('a\nb', 1)).dump(),
+				),
+			).toBe("Batch 'v' has no column 'a\\nb'.");
+			expect(message(() => orders().sum('a\nb.total').dump())).toBe(
+				"Qualifier 'a\\nb' is not visible in this query. The query reads 'orders'.",
+			);
+		});
 	});
 
 	it('resolves declared conflict constraints and rejects catalog-only constraints', () => {

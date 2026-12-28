@@ -53,5 +53,7 @@ MIT
 Adapters compiling hydratable `json_agg`, `join` or `lateral` includes must provide
 `CompiledQuery.hydrationPlan.includePayloads`. Resolve final public keys and read
 conversions before SQL handlers; hydration consumes those shapes without renaming.
+An adapter that returns rows whose included values are already read sets
+`valuesRead: true` on each shape; hydration then applies no read conversion.
 Direct `ResultHydrator` callers must pass the compiled query or its hydration plan.
 Missing shapes throw `MissingIncludePayloadShapeError`, including for empty rows.

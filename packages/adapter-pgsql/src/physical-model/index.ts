@@ -15,10 +15,12 @@ import type {
 	ModelIR,
 	PolicyIR,
 	RelationIR,
+	SchemaBinding,
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
 import {
+	type ColumnDefaultFacts,
 	createPhysicalNameInventory,
 	type PhysicalNameEntry,
 	type PhysicalNameInventory,
@@ -30,6 +32,11 @@ import {
 	identityNaming,
 	type NamingPlugin,
 } from '../naming-plugin.js';
+import {
+	assertModelTarget,
+	defaultFactsOf,
+	sequenceOfDefault,
+} from '../schema-binding.js';
 import {
 	physicalizeDeclaredSequences,
 	SequenceNameMapKeyMismatchError,
@@ -44,7 +51,7 @@ import {
 	pgIndexInventory,
 } from './automatic-indexes.js';
 import {
-	assertPgUniqueConstraintName,
+	assertPgKeyConstraintName,
 	pgObservedConstraints,
 	physicalizeObservedPgConstraints,
 } from './observed-constraints.js';
@@ -302,9 +309,28 @@ export function logicalIndexSources(physical: PgPhysicalModel | undefined) {
 	return authored;
 }
 
+/** The name that the database gives to a table or a column of a schema. */
+export function pgDatabaseName(name: string, casing: DbCasing): string {
+	return truncateIdentifier(
+		getNamingPluginForDbCasing(casing).toDatabase(name),
+	);
+}
+
 /** The only PostgreSQL templates for dbsp-selected constraint names. */
 export function pgPrimaryKeyName(table: string): string {
 	return truncateIdentifier(`pk_${table}`);
+}
+/**
+ * The name that a primary key with a declared name had before: a table created
+ * then can still have it, so an upsert may name it.
+ */
+export function pgReplacedPrimaryKeyName(
+	physical: PgPhysicalModel,
+	physicalTable: string,
+): string | undefined {
+	return physical.model.getTable(physicalTable)?.primaryKeyName === undefined
+		? undefined
+		: pgPrimaryKeyName(physicalTable);
 }
 export function pgForeignKeyName(
 	table: string,
@@ -340,7 +366,7 @@ export function assertPgExportedForeignKeyNames(
 			);
 		}
 		if (names.size === 0) continue;
-		const pk = pgPrimaryKeyName(physicalTable);
+		const pk = table.primaryKeyName ?? pgPrimaryKeyName(physicalTable);
 		if (table.primaryKey !== undefined && names.has(pk)) {
 			claims.add(
 				'constraint',
@@ -419,6 +445,15 @@ export function createPgPhysicalModel(
 	input: PgPhysicalModelInput,
 ): PgPhysicalModel {
 	assertInput(input);
+	assertModelTarget(input.model, input.schema);
+	return buildPgPhysicalModel(input);
+}
+
+/** The physical model for queries, which read the tables of any schema that has them. */
+export function buildPgPhysicalModel(
+	input: PgPhysicalModelInput,
+): PgPhysicalModel {
+	assertInput(input);
 	const physical = input.mode === 'logical';
 	const naming = physical
 		? (input.naming ??
@@ -446,6 +481,10 @@ export function createPgPhysicalModel(
 		names.add(constraint);
 		catalogueConstraintNames.set(table, names);
 	};
+	/** The index of a primary key has the name declared for its constraint. */
+	const catalogueIndexNames = new Set<string>();
+	const indexAddress = (schema: string, index: string) =>
+		`${schema}\u0000${index}`;
 	const tableNames = new Map<string, string>();
 	for (const table of input.model.tables.values())
 		tableNames.set(table.name, name(table.name));
@@ -551,7 +590,12 @@ export function createPgPhysicalModel(
 					`generated sequence ${table.name}.${column.name}`,
 				);
 			}
-			return physicalizeColumn(column, physicalColumn, uniqueConstraintName);
+			return physicalizeColumn(
+				column,
+				physicalColumn,
+				uniqueConstraintName,
+				name,
+			);
 		});
 
 		const primaryKey = mapColumnList(table.primaryKey, columnNames, name);
@@ -559,10 +603,15 @@ export function createPgPhysicalModel(
 			primaryKey !== undefined &&
 			(physical || table.primaryKeyName !== undefined)
 		) {
-			const logicalPk = physical ? `pk_${table.name}` : table.primaryKeyName!;
-			const physicalPk = physical
-				? pgPrimaryKeyName(physicalTable)
-				: table.primaryKeyName!;
+			// A declared name is the database's as written.
+			const declaredPk = table.primaryKeyName;
+			if (physical && declaredPk !== undefined) {
+				assertPgKeyConstraintName('PRIMARY KEY', table.name, declaredPk);
+				keepCatalogueName(physicalTable, declaredPk);
+				catalogueIndexNames.add(indexAddress(tableSchema, declaredPk));
+			}
+			const logicalPk = declaredPk ?? `pk_${table.name}`;
+			const physicalPk = declaredPk ?? pgPrimaryKeyName(physicalTable);
 			entries.push(
 				entry('constraint', tableSchema, table.name, logicalPk, physicalPk),
 			);
@@ -634,10 +683,15 @@ export function createPgPhysicalModel(
 				columns: Object.freeze(columnsForFk),
 				references: Object.freeze({
 					...cloneRecord(foreignKey.references),
-					table:
-						tableNames.get(foreignKey.references.table) ??
-						name(foreignKey.references.table),
-					columns: Object.freeze(foreignKey.references.columns.map(name)),
+					// A target with its schema is outside the model: its names are the database's.
+					...(foreignKey.references.schema === undefined
+						? {
+								table:
+									tableNames.get(foreignKey.references.table) ??
+									name(foreignKey.references.table),
+								columns: Object.freeze(foreignKey.references.columns.map(name)),
+							}
+						: {}),
 				}),
 				...(foreignKey.onDeleteColumns === undefined
 					? {}
@@ -704,7 +758,7 @@ export function createPgPhysicalModel(
 		});
 		// The name is the database's as written.
 		const uniqueConstraints = table.uniqueConstraints?.map((constraint) => {
-			assertPgUniqueConstraintName(table.name, constraint.name);
+			assertPgKeyConstraintName('UNIQUE', table.name, constraint.name);
 			keepCatalogueName(physicalTable, constraint.name);
 			claims.add(
 				'constraint',
@@ -795,9 +849,8 @@ export function createPgPhysicalModel(
 			(!physical && table.primaryKeyName === undefined)
 				? {}
 				: {
-						primaryKeyName: physical
-							? pgPrimaryKeyName(physicalTable)
-							: table.primaryKeyName,
+						primaryKeyName:
+							table.primaryKeyName ?? pgPrimaryKeyName(physicalTable),
 					}),
 			...(checkConstraints === undefined
 				? {}
@@ -926,9 +979,13 @@ export function createPgPhysicalModel(
 		validateIdentifier(input.schema, 'schema');
 		for (const claim of claims.values) {
 			if (
-				claim.namespace === 'constraint' &&
-				claim.table !== undefined &&
-				catalogueConstraintNames.get(claim.table)?.has(claim.physicalName)
+				claim.namespace === 'constraint'
+					? claim.table !== undefined &&
+						catalogueConstraintNames.get(claim.table)?.has(claim.physicalName)
+					: claim.namespace === 'pg_class' &&
+						catalogueIndexNames.has(
+							indexAddress(claim.schema, claim.physicalName),
+						)
 			)
 				continue;
 			validateIdentifier(claim.physicalName, 'alias');
@@ -1073,10 +1130,15 @@ function physicalizeColumn(
 	column: ColumnIR,
 	name: string,
 	uniqueConstraintName: string | undefined,
+	map: (value: string) => string,
 ): ColumnIR {
+	const sequence = sequenceOfDefault(column.default);
 	return Object.freeze({
 		...cloneRecord(column),
 		name,
+		...(sequence !== undefined && {
+			default: Object.freeze({ sequence: map(sequence) }),
+		}),
 		...(uniqueConstraintName === undefined ? {} : { uniqueConstraintName }),
 	});
 }
@@ -1144,6 +1206,27 @@ export function recordedIndexSpellings(
 	return results;
 }
 
+function physicalizeBinding(
+	{ schema, uses }: SchemaBinding,
+	map: (value: string) => string,
+): SchemaBinding {
+	return Object.freeze({
+		schema,
+		uses: Object.freeze(
+			uses.map((use) =>
+				Object.freeze({
+					...cloneRecord(use),
+					table: map(use.table),
+					...('default' in use && { default: map(use.default) }),
+					...('type' in use && { type: map(use.type) }),
+					...('check' in use && { check: map(use.check) }),
+					...('index' in use && { index: map(use.index) }),
+				}),
+			),
+		),
+	});
+}
+
 function mapColumnList(
 	primaryKey: TableIR['primaryKey'],
 	columns: ReadonlyMap<string, string>,
@@ -1208,7 +1291,9 @@ function createModel(
 		);
 	const indexInventory = observedPgIndexes(model);
 	const constraints = physicalizeObservedPgConstraints(model, map);
+	const defaultFacts = defaultFactsOf(model);
 	const copied: ModelIR & {
+		defaultFacts?: ColumnDefaultFacts;
 		[pgIndexInventory]?: typeof indexInventory;
 		[pgObservedConstraints]?: typeof constraints;
 	} = {
@@ -1220,6 +1305,23 @@ function createModel(
 		...(constraints === undefined
 			? {}
 			: { [pgObservedConstraints]: constraints }),
+		...(defaultFacts === undefined
+			? {}
+			: {
+					defaultFacts: readOnlyMap(
+						new Map(
+							[...defaultFacts].map(([table, facts]) => [
+								map(table),
+								readOnlyMap(
+									new Map([...facts].map(([key, fact]) => [map(key), fact])),
+								),
+							]),
+						),
+					),
+				}),
+		...(model.boundTo === undefined
+			? {}
+			: { boundTo: physicalizeBinding(model.boundTo, map) }),
 		...(extensions === undefined ||
 		(extensions.length === 0 && model.extensions?.length !== 0)
 			? {}

@@ -75,7 +75,14 @@ function walk(
 		return;
 	}
 	const kind = own(value, 'kind');
-	if (kind === 'literal' || kind === 'param') {
+	if (kind === 'literal' || kind === 'param' || kind === 'parameter') {
+		path.delete(value);
+		return;
+	}
+	const nestedExecution = own(value, 'execution');
+	if (isObject(nestedExecution) && Array.isArray(own(value, 'enclosing'))) {
+		// A resolved subselect also retains its authored intent.
+		walk(nestedExecution, inBody, path, matches, onHit, opaqueDataArgs);
 		path.delete(value);
 		return;
 	}
@@ -130,12 +137,31 @@ function walkQuery(
 ): void {
 	if (path.has(query)) return;
 	path.add(query);
+	if (inBody && matches(query)) onHit(query);
 	const visit = (child: unknown) =>
 		walk(child, inBody, path, matches, onHit, opaqueDataArgs);
 	if (own(query, 'kind') === 'setOperation') {
 		for (const side of [own(query, 'left'), own(query, 'right')])
 			if (isObject(side))
 				walkQuery(side, inBody, path, matches, onHit, opaqueDataArgs);
+		path.delete(query);
+		return;
+	}
+	if (own(query, 'kind') === 'cteQuery') {
+		const outer = own(query, 'query');
+		if (isObject(outer))
+			walkQuery(outer, inBody, path, matches, onHit, opaqueDataArgs);
+		const ctes = own(query, 'ctes');
+		if (Array.isArray(ctes))
+			for (const cte of items(ctes)) {
+				if (!isObject(cte)) continue;
+				if (inBody && matches(cte)) onHit(cte);
+				for (const key of ['query', 'base', 'step']) {
+					const body = own(cte, key);
+					if (isObject(body))
+						walkQuery(body, inBody, path, matches, onHit, opaqueDataArgs);
+				}
+			}
 		path.delete(query);
 		return;
 	}
@@ -150,9 +176,13 @@ function walkQuery(
 		const columns = own(select, 'columns');
 		if (Array.isArray(columns)) visit(columns);
 		const aggregates = own(select, 'aggregates');
-		if (Array.isArray(aggregates))
-			for (const aggregate of items(aggregates))
-				if (isObject(aggregate)) visit(own(aggregate, 'filter'));
+		if (Array.isArray(aggregates)) {
+			for (const aggregate of items(aggregates)) {
+				if (!isObject(aggregate)) continue;
+				if (inBody && matches(aggregate)) onHit(aggregate);
+				visit(own(aggregate, 'filter'));
+			}
+		}
 	}
 	const orderBy = own(query, 'orderBy');
 	if (Array.isArray(orderBy))
@@ -192,13 +222,26 @@ export function forEachTypedFunctionArgs(
 	isQuery: boolean,
 	visit: (args: unknown) => void,
 ): void {
-	const matches = (node: Node): boolean =>
-		own(node, 'kind') === 'function' &&
-		issuedValueMark(node, EXPRESSION_BRAND) !== true;
-	const onHit = (node: Node): void => visit(own(node, 'args'));
+	forEachIntentNode(value, isQuery, (node) => {
+		if (
+			own(node, 'kind') === 'function' &&
+			issuedValueMark(node, EXPRESSION_BRAND) !== true
+		) {
+			visit(own(node, 'args'));
+		}
+	});
+}
+
+/** Visit authored or resolved syntax with bound values kept opaque. */
+export function forEachIntentNode(
+	value: unknown,
+	isQuery: boolean,
+	visit: OnHit,
+): void {
+	const matches = () => true;
 	if (isQuery && isObject(value))
-		walkQuery(value, true, new Set(), matches, onHit, true);
-	else walk(value, true, new Set(), matches, onHit, true);
+		walkQuery(value, true, new Set(), matches, visit, true);
+	else walk(value, true, new Set(), matches, visit, true);
 }
 
 /** A node core resolves from its origin: a `pathRef` leaf or quantifier, or a callback node. */

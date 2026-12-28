@@ -345,6 +345,11 @@ describe('every level of the hierarchy is tested', () => {
 		] as Any);
 		expect(forms(query)).toEqual(['recursive-per-row']);
 		expect(await ids(query)).toEqual([1, 2]);
+		const like = orm.nql([
+			"employees | where some(allReports, data->>'a' like '2%')",
+		] as Any);
+		expect(forms(like)).toEqual(['recursive-per-row']);
+		expect(await ids(like)).toEqual([1, 2]);
 	});
 
 	it('A4, A5: every() and none() see a row two levels below', async () => {
@@ -377,13 +382,13 @@ describe('every level of the hierarchy is tested', () => {
 				.columns(['id'])
 				.join('reports', { as: 'allReports' })
 				.where(where) as Any;
-		for (const where of [
-			eq('allReports.id', 3),
-			eq((orm.tables.employees as Any).allReports.id, 3),
-		]) {
-			expect(forms(joined(where))).toEqual([]);
-			expect(await ids(joined(where))).toEqual([2]);
-		}
+		const named = joined(eq('allReports.id', 3));
+		expect(forms(named)).toEqual([]);
+		expect(await ids(named)).toEqual([2]);
+		// A typed reference names the role, and the join follows another one.
+		const typed = joined(eq((orm.tables.employees as Any).allReports.id, 3));
+		expect(forms(typed)).toEqual(['recursive-set']);
+		expect(await ids(typed)).toEqual([1, 2]);
 	});
 
 	it('A7: an NQL condition, also when it selects the rows an insert copies', async () => {
@@ -467,6 +472,17 @@ describe('every level of the hierarchy is tested', () => {
 		expect(forms(query)).toEqual(['recursive-per-row']);
 		expect(await ids(query)).toEqual([1]);
 	});
+});
+
+it('refuses a oneRow condition that tests nothing under every on a recursive relation (#2011)', () => {
+	const tested = quantified('every', 'allReports', {
+		kind: 'and',
+		oneRow: true,
+		conditions: [{ kind: 'and', conditions: [] }],
+	});
+	expect(() => orm.select('employees').where(tested).dump()).toThrow(
+		'A oneRow condition needs comparisons on columns named through the same relation path; write some(relation, condition) to test several conditions on one related row.',
+	);
 });
 
 describe('cycles, filters and paths', () => {
@@ -697,7 +713,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 		{ id: 1, name: 'p' },
 		{ id: 2, manager: 1, name: null },
 		{ id: 3, manager: 2, name: 'p' },
-		{ id: 4, manager: 1, name: 'q' },
+		{ id: 4, manager: 1, name: 'p' },
 	];
 	const FILTERED: Row[] = [
 		{ id: 1, name: 'p' },
@@ -720,7 +736,7 @@ describe('A19: named graphs, both forms, both directions', () => {
 		['two-row cycle', PAIR, false, 'allReports', [2], [3], [1, 3]],
 		['two-row cycle', PAIR, false, 'chain', [2, 3], [2], [1]],
 		['NULL condition', UNKNOWN, false, 'allReports', [1, 2], [2, 3, 4], [3, 4]],
-		['NULL condition', UNKNOWN, false, 'chain', [2, 3, 4], [1, 2, 3, 4], [1]],
+		['NULL condition', UNKNOWN, false, 'chain', [2, 3, 4], [1, 2, 4], [1]],
 		['filtered row', FILTERED, true, 'allReports', [3], [1, 3, 4], [1, 4]],
 		['filtered row', FILTERED, true, 'chain', [4], [1, 3, 4], [1, 3]],
 	];

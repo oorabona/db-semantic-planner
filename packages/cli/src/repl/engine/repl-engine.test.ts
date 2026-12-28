@@ -1,12 +1,12 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { schema } from '@dbsp/core';
+import { ref, schema } from '@dbsp/core';
 import { describe, expect, it, vi } from 'vitest';
 import { executeBatch } from '../batch.js';
 import { createDbConnection, type DbConnection } from '../db-connection.js';
 import type { EngineEvent } from './engine-types.js';
-import { isInsideStringLiteral, ReplEngine } from './repl-engine.js';
+import { ReplEngine } from './repl-engine.js';
 
 vi.mock('../db-connection.js', async (importOriginal) => ({
 	...(await importOriginal<typeof import('../db-connection.js')>()),
@@ -58,6 +58,49 @@ describe('ReplEngine', () => {
 		return events;
 	}
 
+	it('shows the text of an included date', async () => {
+		const definition = {
+			shops: { id: { type: 'integer', primaryKey: true } },
+			sales: {
+				id: { type: 'integer', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				day: 'date',
+			},
+		} as const;
+		vi.mocked(createDbConnection).mockResolvedValueOnce({
+			executeRaw: vi.fn().mockResolvedValue({
+				rows: [{ id: 1, sales_json: [{ day: '(1082,2026-01-02)' }] }],
+				columns: ['id', 'sales_json'],
+				rowCount: 1,
+				executionTimeMs: 1,
+			}),
+			executeProgram: vi.fn(),
+			ping: vi.fn().mockResolvedValue(true),
+			close: vi.fn().mockResolvedValue(undefined),
+			getPool: vi.fn(),
+			beginTransaction: vi.fn(),
+			commitTransaction: vi.fn(),
+			rollbackTransaction: vi.fn(),
+			inTransaction: false,
+			mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
+		});
+		const batch = await executeBatch({
+			schema: {
+				definition,
+				model: schema(definition).model,
+				tableNames: ['shops', 'sales'],
+			},
+			schemaPath: 'shops.schema.ts',
+			databaseUrl: 'postgres://localhost/shops',
+			queries: ['shops | select id, sales.day'],
+			format: 'json',
+		});
+		expect(batch.results[0]).toMatchObject({
+			dbSuccess: true,
+			rows: [{ id: 1, sales_json: [{ day: '2026-01-02' }] }],
+		});
+	});
+
 	it('reports a rejected .begin as an attempted database failure in batch assertions', async () => {
 		const definition = {
 			users: { id: { type: 'integer', primaryKey: true } },
@@ -67,8 +110,10 @@ describe('ReplEngine', () => {
 			.mockRejectedValue(new Error('pool exhausted'));
 		vi.mocked(createDbConnection).mockResolvedValueOnce({
 			executeRaw: vi.fn(),
+			executeProgram: vi.fn(),
 			ping: vi.fn().mockResolvedValue(true),
 			close: vi.fn().mockResolvedValue(undefined),
+			mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 			getPool: vi.fn(),
 			beginTransaction,
 			commitTransaction: vi.fn(),
@@ -125,10 +170,20 @@ describe('ReplEngine', () => {
 				rowCount: 1,
 				executionTimeMs: 1,
 			});
+			const executeProgram = vi
+				.fn<DbConnection['executeProgram']>()
+				.mockResolvedValue({
+					rows: [{ id: 1 }],
+					columns: ['id'],
+					rowCount: 1,
+					executionTimeMs: 1,
+				});
 			vi.mocked(createDbConnection).mockResolvedValue({
 				executeRaw,
+				executeProgram,
 				ping: vi.fn().mockResolvedValue(true),
 				close: vi.fn().mockResolvedValue(undefined),
+				mayHoldUncommittedWrites: vi.fn().mockResolvedValue(false),
 				getPool: vi.fn(),
 				beginTransaction: vi.fn(),
 				commitTransaction: vi.fn(),
@@ -143,14 +198,23 @@ describe('ReplEngine', () => {
 			const write =
 				'insert into target_rows from source_rows | select id | bind copied\ncopied | select id';
 			const writeSql =
-				'WITH copied AS (INSERT INTO target_rows (id) SELECT id AS id FROM source_rows RETURNING target_rows.id AS id) SELECT copied.id FROM copied';
+				'WITH copied(id) AS (SELECT NULL::integer AS id WHERE false) SELECT copied.id FROM copied';
 			const read = 'source_rows | select id';
 			const readSql = 'SELECT source_rows.id FROM source_rows';
 			const shadowedWrite =
 				'insert into target_rows from source_rows | select id | bind copied\nwith copied as (source_rows | select id) copied | select id';
-			const shadowedWriteSql =
-				'WITH copied AS (SELECT source_rows.id FROM source_rows) SELECT copied.id FROM copied';
-			const explainedWriteSql = `EXPLAIN ${writeSql}`;
+			const renamedWrite =
+				'insert into target_rows from source_rows | select id | bind copied\nwith kept as (copied | select id) kept | select id';
+			const renamedWriteSql =
+				'WITH copied(id) AS (SELECT NULL::integer AS id WHERE false), kept AS (SELECT copied.id FROM copied) SELECT kept.id FROM kept';
+			const withRead =
+				'source_rows | select id | bind picked\nwith kept as (picked | select id) kept | select id';
+			const withReadSql =
+				'WITH picked AS (SELECT source_rows.id FROM source_rows), kept AS (SELECT picked.id FROM picked) SELECT kept.id FROM kept';
+			const nameError =
+				"NQL name 'copied' is used by the bind of statement 1 and by the with clause of statement 2. Rename one of them, and every use of it: '| bind <other name>' or 'with <other name> as (...)'.";
+			const noPlan =
+				'The statements of this program run one after the other, so there is no single plan for them. For the plan of one of them, on PostgreSQL 16 or later: turn explain mode off with .explain off, enter the program without ! to see its SQL, then send EXPLAIN (GENERIC_PLAN) and the SQL of that statement as raw SQL, after ! or in .sql mode.';
 			const commentBang = `${write} # confirm later!`;
 
 			if (mode === 'batch') {
@@ -162,6 +226,10 @@ describe('ReplEngine', () => {
 						`${write}!`,
 						read,
 						shadowedWrite,
+						`${shadowedWrite}!`,
+						renamedWrite,
+						`${renamedWrite}!`,
+						withRead,
 						'.explain on',
 						`${write}!`,
 					],
@@ -173,26 +241,39 @@ describe('ReplEngine', () => {
 					{ success: true, type: 'mutation', sql: writeSql, dbSuccess: true },
 					{ success: true, type: 'query', sql: readSql, dbSuccess: true },
 					{
-						success: true,
-						type: 'query',
-						sql: shadowedWriteSql,
-						dbSuccess: true,
+						success: false,
+						error: expect.stringContaining(nameError),
 					},
-					{ success: true, type: 'command' },
+					{
+						success: false,
+						error: expect.stringContaining(nameError),
+					},
 					{
 						success: true,
 						type: 'mutation',
-						sql: explainedWriteSql,
+						sql: renamedWriteSql,
+						requiresConfirmation: true,
+					},
+					{
+						success: true,
+						type: 'mutation',
+						sql: renamedWriteSql,
 						dbSuccess: true,
 					},
+					{ success: true, type: 'query', sql: withReadSql, dbSuccess: true },
+					{ success: true, type: 'command' },
+					{ success: false, error: noPlan },
 				]);
 				expect.soft(executeRaw.mock.calls).toStrictEqual([
-					[writeSql, []],
 					[readSql, []],
-					[shadowedWriteSql, []],
-					[explainedWriteSql, []],
+					[withReadSql, []],
+				]);
+				expect.soft(executeProgram.mock.calls).toStrictEqual([
+					[write, loaded.model, {}],
+					[renamedWrite, loaded.model, {}],
 				]);
 				executeRaw.mockClear();
+				executeProgram.mockClear();
 				const preview = await executeBatch({
 					schema: loaded,
 					schemaPath: options.schemaPath,
@@ -203,6 +284,7 @@ describe('ReplEngine', () => {
 					.soft(preview.results[0]?.output)
 					.toContain('[MUTATION - COMPILE-ONLY]');
 				expect.soft(executeRaw).not.toHaveBeenCalled();
+				expect.soft(executeProgram).not.toHaveBeenCalled();
 
 				const directory = await mkdtemp(
 					join(tmpdir(), 'dbsp-repl-confirmation-'),
@@ -240,9 +322,9 @@ describe('ReplEngine', () => {
 							},
 						],
 					});
-					expect(executeRaw.mock.calls).toStrictEqual([
-						[writeSql, []],
-						[readSql, []],
+					expect(executeRaw.mock.calls).toStrictEqual([[readSql, []]]);
+					expect(executeProgram.mock.calls).toStrictEqual([
+						[write, loaded.model, {}],
 					]);
 					executeRaw.mockClear();
 
@@ -283,19 +365,80 @@ describe('ReplEngine', () => {
 					);
 					await engine.submit(commentBang);
 					expect.soft(executeRaw).not.toHaveBeenCalled();
+					expect.soft(executeProgram).not.toHaveBeenCalled();
 					await engine.submit(`${write}!`);
 					await engine.submit(read);
-					await engine.submit(shadowedWrite);
+					const sent = executeRaw.mock.calls.length;
+					for (const refused of [shadowedWrite, `${shadowedWrite}!`]) {
+						events.length = 0;
+						await engine.submit(refused);
+						expect(events).toContainEqual(
+							expect.objectContaining({
+								type: 'query-result',
+								result: expect.objectContaining({
+									error: expect.stringContaining(nameError),
+								}),
+							}),
+						);
+					}
+					await engine.submit(renamedWrite);
+					expect(events).toContainEqual(
+						expect.objectContaining({
+							type: 'query-result',
+							result: expect.objectContaining({ sql: renamedWriteSql }),
+						}),
+					);
+					expect.soft(executeRaw).toHaveBeenCalledTimes(sent);
+					expect.soft(executeProgram).toHaveBeenCalledTimes(1);
+					await engine.submit(`${renamedWrite}!`);
+					await engine.submit(withRead);
 					await engine.submit('.explain on');
+					events.length = 0;
 					await engine.submit(`${write}!`);
+					expect(events).toEqual([
+						{
+							type: 'query-result',
+							result: expect.objectContaining({
+								error: noPlan,
+							}),
+						},
+					]);
+					for (const refused of [
+						write,
+						`${write.split('\n')[0]}\ntarget_rows | select id | union (copied | select id)!`,
+						`${write.split('\n')[0]}\nwith t as (target_rows | select id) t | select id!`,
+					]) {
+						events.length = 0;
+						await engine.submit(refused);
+						expect(events).toEqual([
+							{
+								type: 'query-result',
+								result: expect.objectContaining({ error: noPlan }),
+							},
+						]);
+					}
+					const single = 'insert into target_rows set id = 1!';
+					const [bindingLine] = write.split('\n');
+					await engine.submit(single);
+					await engine.submit(`${bindingLine}\n${single}`);
+					await engine.submit(read);
 				} finally {
 					await engine.destroy();
 				}
 				expect(executeRaw.mock.calls).toStrictEqual([
-					[writeSql, []],
 					[readSql, []],
-					[shadowedWriteSql, []],
-					[explainedWriteSql, []],
+					[withReadSql, []],
+					['INSERT INTO target_rows (id) VALUES ($1)', [1]],
+					[`EXPLAIN ${readSql}`, []],
+				]);
+				expect(executeProgram.mock.calls).toStrictEqual([
+					[write, loaded.model, {}],
+					[renamedWrite, loaded.model, {}],
+					[
+						'insert into target_rows from source_rows | select id | bind copied\ninsert into target_rows set id = 1',
+						loaded.model,
+						{},
+					],
 				]);
 			}
 		},
@@ -737,6 +880,32 @@ describe('ReplEngine', () => {
 		expect(engine.getState().planVerbosity).toBe('verbose');
 	});
 
+	it('names each table on the relation paths of the main where (#2182)', async () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const { model } = schema({
+			companies: { id, active: 'boolean' },
+			departments: { id, companyId: ref('companies', { as: 'company' }) },
+			authors: { id, departmentId: ref('departments', { as: 'department' }) },
+			articles: { id, authorId: ref('authors', { as: 'author' }) },
+		});
+		const engine = createEngine({
+			schema: { ...createTestSchema(), model, tableNames: ['articles'] },
+		});
+		const events = collectEvents(engine);
+		await engine.submit(
+			'articles | where all author.department.company.active = true and all author.department.company.id = 1',
+		);
+		const event = events.find((e) => e.type === 'query-result');
+		if (event?.type !== 'query-result') throw new Error('no result');
+		expect([...(event.result.plan?.tables ?? [])].sort()).toEqual([
+			'articles',
+			'authors',
+			'companies',
+			'departments',
+		]);
+		expect(event.result.plan?.cteCount).toBe(0);
+	});
+
 	it('handleNql produces plan with strategy and structure', async () => {
 		const engine = createEngine();
 		const events = collectEvents(engine);
@@ -797,52 +966,6 @@ describe('ReplEngine', () => {
 				}
 			}
 		}
-	});
-});
-
-describe('isInsideStringLiteral', () => {
-	it('should return false for bang outside string', () => {
-		expect(isInsideStringLiteral("insert into users set name = 'John'!")).toBe(
-			false,
-		);
-	});
-
-	it('should return true for bang inside string literal', () => {
-		expect(isInsideStringLiteral("insert into users set name = 'John!'")).toBe(
-			true,
-		);
-	});
-
-	it('should return false for bang after closed string with bang inside', () => {
-		expect(isInsideStringLiteral("insert into users set name = 'John!'!")).toBe(
-			false,
-		);
-	});
-
-	it('should return false for no string literals', () => {
-		expect(isInsideStringLiteral('update users set active = true!')).toBe(
-			false,
-		);
-	});
-
-	it('should handle escaped quotes (doubled single quotes)', () => {
-		expect(
-			isInsideStringLiteral("insert into users set name = 'O''Brien'!"),
-		).toBe(false);
-	});
-
-	it('should return true when bang is inside string with escaped quotes', () => {
-		expect(
-			isInsideStringLiteral("insert into users set name = 'O''Brien!'"),
-		).toBe(true);
-	});
-
-	it('should handle multiple string literals', () => {
-		expect(
-			isInsideStringLiteral(
-				"insert into users set name = 'Alice', email = 'alice@test.com'!",
-			),
-		).toBe(false);
 	});
 });
 

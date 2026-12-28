@@ -5,6 +5,7 @@
  */
 
 import { resolveJsonAggOrderKey, toColumnList } from '@dbsp/types';
+import { isUniqueOrder } from '@dbsp/types/internal';
 import type { CompilerContext, Decision } from '../types.js';
 
 export function includeRequestsWildcard(decision: Decision): boolean {
@@ -131,28 +132,7 @@ export function resolveIncludeOrder(
 			: [];
 	const pk = modelKey.length ? modelKey : decisionKey;
 	const ordered = new Set(order.map((entry) => entry.field));
-	const unique =
-		table?.columns.some(
-			(column) => column.unique && !column.nullable && ordered.has(column.name),
-		) ||
-		table?.indexes.some(
-			(index) =>
-				index.unique &&
-				index.valid !== false &&
-				index.ready !== false &&
-				index.where === undefined &&
-				!index.expressions?.length &&
-				index.columns.length > 0 &&
-				index.columns.every(
-					(column) =>
-						ordered.has(column) &&
-						(index.nullsNotDistinct ||
-							table.columns.some(
-								(entry) => entry.name === column && !entry.nullable,
-							)),
-				),
-		);
-	if (!pk.length && !unique)
+	if (!pk.length && !(table && isUniqueOrder(table, ordered)))
 		throw new Error(
 			`Include ${path} ${decision.limit !== undefined ? 'limit' : 'orderBy'} requires a primary key or unique ordering for a total order`,
 		);
