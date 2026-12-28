@@ -12,11 +12,8 @@ import {
 	type SqliteColumnType,
 } from '../values/column-type.js';
 import { renderDefault } from './defaults.js';
-import {
-	decimalKeyWarning,
-	hasUniqueKey,
-	primaryColumns,
-} from './introspect.js';
+import { hasUniqueKey, primaryColumns } from './introspect.js';
+import { keyColumnProblem, keyColumns } from './keys.js';
 import {
 	expressionSql,
 	keySignature,
@@ -83,9 +80,12 @@ export function schemaStatements(model: ModelIR) {
 	for (const { definition: table, types } of tables.values()) {
 		const name = quoteIdentifier(table.name);
 		checkTableFeatures(table);
-		const decimalKey = decimalKeyWarning(table);
-		if (decimalKey)
-			fail(decimalKey.table, decimalKey.object, decimalKey.reason);
+		const keyed = keyColumns(table);
+		for (const column of table.columns) {
+			if (!keyed.has(sqliteName(column.name))) continue;
+			const reason = keyColumnProblem(column);
+			if (reason) fail(table.name, column.name, reason);
+		}
 		const primary = primaryColumns(table);
 		const parts = renderColumns(table, types, primary);
 		const constraints = constraintNames(table);

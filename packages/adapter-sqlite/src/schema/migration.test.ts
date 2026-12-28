@@ -292,13 +292,18 @@ describe('SQLite migration', () => {
 				{ onTestFinished },
 				{ empty: true, readBigInts },
 			);
-			const previous = schema({ prices: { id, amount: 'decimal' } });
+			const previous = schema({
+				prices: {
+					id,
+					amount: { type: 'decimal', default: { sql: "'1.'||'004'" } },
+				},
+			});
 			for (const sql of generateDDL(previous.model)) database.exec(sql);
 			const orm = createOrm({
 				schema: previous,
 				adapter: createSqliteAdapter(database),
 			});
-			await orm.insert('prices').values({ id: 1, amount: '1.004' }).execute();
+			await orm.insert('prices').values({ id: 1 }).execute();
 			await orm.insert('prices').values({ id: 2, amount: '1.015' }).execute();
 			const target = schema(
 				{ prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } } },
@@ -320,19 +325,377 @@ describe('SQLite migration', () => {
 		},
 	);
 
+	it('converts an ordinary decimal column when its declared scale changes', async (test) => {
+		const database = fixture(test, { empty: true });
+		const pricesAt = (dbType: string) =>
+			schema({ prices: { id, amount: { type: 'decimal', dbType } } });
+		const prior = pricesAt('numeric(4,2)');
+		for (const sql of generateDDL(prior.model)) database.exec(sql);
+		const orm = createOrm({
+			schema: prior,
+			adapter: createSqliteAdapter(database),
+		});
+		await orm.insert('prices').values({ id: 1, amount: '1.04' }).execute();
+		await orm.insert('prices').values({ id: 2, amount: '1.05' }).execute();
+		await orm.insert('prices').values({ id: 3, amount: '-1.05' }).execute();
+		expect(
+			(await migrateSqlite(database, { schema: pricesAt('numeric(4,1)') }))
+				.kind,
+		).toBe('applied');
+		expect(rows(database, 'prices')).toStrictEqual([
+			{ id: 1, amount: '1.0' },
+			{ id: 2, amount: '1.1' },
+			{ id: 3, amount: '-1.1' },
+		]);
+	});
+
+	it.each([false, true])(
+		'checks retained values when narrowing decimal precision with a key = %s',
+		async (unique) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const pricesAt = (dbType: string) =>
+				schema({ prices: { id, amount: { type: 'decimal', dbType, unique } } });
+			const prior = pricesAt('numeric(6,2)');
+			for (const sql of generateDDL(prior.model)) database.exec(sql);
+			const orm = createOrm({
+				schema: prior,
+				adapter: createSqliteAdapter(database),
+			});
+			await orm.insert('prices').values({ id: 1, amount: '12.34' }).execute();
+			await orm.insert('prices').values({ id: 2, amount: '1234.56' }).execute();
+			const before = catalogue(database);
+			const desired = pricesAt('numeric(4,2)');
+			await expect(
+				migrateSqlite(database, { schema: desired }),
+			).rejects.toThrow('retained decimal: expected a valid');
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(await orm.select('prices').orderBy('id').all()).toStrictEqual([
+				{ id: 1, amount: '12.34' },
+				{ id: 2, amount: '1234.56' },
+			]);
+			await orm.delete('prices').where(eq('id', 2)).execute();
+			expect((await migrateSqlite(database, { schema: desired })).kind).toBe(
+				'applied',
+			);
+			const narrowed = createOrm({
+				schema: desired,
+				adapter: createSqliteAdapter(database),
+			});
+			expect(await narrowed.select('prices').all()).toStrictEqual([
+				{ id: 1, amount: '12.34' },
+			]);
+		},
+	);
+
+	it.each([
+		{
+			before: { type: 'bigint' },
+			after: { type: 'integer' },
+			control: '12',
+			input: '2147483648',
+			stored: '2147483648',
+			error: 'CHECK constraint failed: dbsp_val_type',
+		},
+		{
+			before: { type: 'string', dbType: 'varchar(20)' },
+			after: { type: 'string', dbType: 'varchar(3)' },
+			control: "'abc'",
+			input: "'abcdef'",
+			stored: "'abcdef'",
+			error: 'CHECK constraint failed: dbsp_val_type',
+		},
+		{
+			before: { type: 'integer', dbType: 'int4[]' },
+			after: { type: 'integer', dbType: 'int2[]' },
+			control: "'[12,null]'",
+			input: "'[32768]'",
+			stored: "'[32768]'",
+			error: 'Invalid SQLite list storage for "items.val".',
+		},
+		{
+			before: { type: 'bigint', dbType: 'int8[]' },
+			after: { type: 'integer', dbType: 'int4[]' },
+			control: `'["12",null]'`,
+			input: `'["2147483648"]'`,
+			stored: `'["2147483648"]'`,
+			error: 'Invalid SQLite list storage for "items.val".',
+		},
+	] as const)(
+		'rolls back narrowing $before to $after if a copied value does not fit',
+		async ({ before, after, control, input, stored, error }) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const previous = schema({ items: { id, val: before } });
+			for (const sql of generateDDL(previous.model)) database.exec(sql);
+			database.exec(`INSERT INTO items VALUES (1, ${control}), (2, ${input})`);
+			const original = catalogue(database);
+			const wanted = schema({ items: { id, val: after } });
+			const preview = await migrateSqlite(
+				database,
+				{ schema: wanted },
+				{ mode: 'check' },
+			);
+			expect(preview).toMatchObject({
+				kind: 'would-apply',
+				steps: [{ kind: 'rebuild_table', table: 'items' }],
+			});
+			expect(catalogue(database)).toStrictEqual(original);
+			await expect(migrateSqlite(database, { schema: wanted })).rejects.toThrow(
+				error,
+			);
+			expect(catalogue(database)).toStrictEqual(original);
+			expect(
+				database
+					.prepare('SELECT id, quote(val) AS val FROM items ORDER BY id')
+					.all(),
+			).toEqual([
+				{ id: 1, val: control },
+				{ id: 2, val: stored },
+			]);
+		},
+	);
+
+	it('converts an existing decimal when only the precision widens', async (test) => {
+		const database = fixture(test, { empty: true });
+		const prior = schema({
+			prices: {
+				id,
+				amount: {
+					type: 'decimal',
+					dbType: 'numeric(4,2)',
+					default: { sql: "'1.0'" },
+				},
+			},
+		});
+		for (const sql of generateDDL(prior.model)) database.exec(sql);
+		database.exec('INSERT INTO prices (id) VALUES (1)');
+		expect(rows(database, 'prices')).toStrictEqual([{ id: 1, amount: '1.0' }]);
+		const desired = schema({
+			prices: { id, amount: { type: 'decimal', dbType: 'numeric(6,2)' } },
+		});
+		expect((await migrateSqlite(database, { schema: desired })).kind).toBe(
+			'applied',
+		);
+		const orm = createOrm({
+			schema: desired,
+			adapter: createSqliteAdapter(database),
+		});
+		expect(await orm.select('prices').all()).toStrictEqual([
+			{ id: 1, amount: '1.00' },
+		]);
+	});
+
+	it.each([false, true])(
+		'retains compatible list elements when narrowing with a key = %s',
+		async (unique) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const schemaAt = (dbType: 'int4[]' | 'int2[]') =>
+				schema({ items: { id, val: { type: 'integer', dbType, unique } } });
+			const prior = schemaAt('int4[]');
+			for (const sql of generateDDL(prior.model)) database.exec(sql);
+			const orm = createOrm({
+				schema: prior,
+				adapter: createSqliteAdapter(database),
+			});
+			await orm
+				.insert('items')
+				.values({ id: 1, val: [12, null] })
+				.execute();
+			const desired = schemaAt('int2[]');
+			expect((await migrateSqlite(database, { schema: desired })).kind).toBe(
+				'applied',
+			);
+			const narrowed = createOrm({
+				schema: desired,
+				adapter: createSqliteAdapter(database),
+			});
+			expect(await narrowed.select('items').all()).toStrictEqual([
+				{ id: 1, val: [12, null] },
+			]);
+			if (unique)
+				await expect(
+					narrowed
+						.insert('items')
+						.values({ id: 2, val: [12, null] })
+						.execute(),
+				).rejects.toThrow('UNIQUE constraint failed: items.val');
+			expect(rows(database, 'items')).toStrictEqual([
+				{ id: 1, val: '[12,null]' },
+			]);
+		},
+	);
+
+	it('adds an exact fractional default without rebuilding rows whose rowid spellings are hidden', async (test) => {
+		const database = fixture(test, { empty: true });
+		const fields = { id, rowid: 'text', _rowid_: 'text', oid: 'text' } as const;
+		const before = schema({ items: fields });
+		for (const sql of generateDDL(before.model)) database.exec(sql);
+		database.exec("INSERT INTO items VALUES (1, 'one', 'two', 'three')");
+		const wanted = schema({
+			items: {
+				...fields,
+				ratio: { type: 'number', dbType: 'double precision', default: 0.5 },
+			},
+		});
+		const preview = await migrateSqlite(
+			database,
+			{ schema: wanted },
+			{ mode: 'check' },
+		);
+		if (preview.kind !== 'would-apply')
+			throw new Error('Expected to add a column');
+		expect(preview.steps).toMatchObject([
+			{ kind: 'add_column', table: 'items' },
+		]);
+		expect((await migrateSqlite(database, { schema: wanted })).kind).toBe(
+			'applied',
+		);
+		expect(rows(database, 'items')).toStrictEqual([
+			{ id: 1, rowid: 'one', _rowid_: 'two', oid: 'three', ratio: 0.5 },
+		]);
+		database.exec(
+			'CREATE TEMP TRIGGER audit_items AFTER INSERT ON items BEGIN SELECT 1; END',
+		);
+		expect(
+			(await migrateSqlite(database, { schema: wanted }, { mode: 'check' }))
+				.kind,
+		).toBe('no-drift');
+	});
+
+	it('compares a commented exact REAL expression to its equivalent literal key default', async (test) => {
+		const database = fixture(test, { empty: true });
+		const key = {
+			type: 'number',
+			dbType: 'double precision',
+			unique: true,
+		} as const;
+		const prior = schema({
+			items: {
+				id,
+				ratio: {
+					...key,
+					default: {
+						sql: 'CAST(4503599627370496 AS REAL) /* half */ / 9007199254740992',
+					},
+				},
+			},
+		});
+		for (const sql of generateDDL(prior.model)) database.exec(sql);
+		database.exec(
+			'INSERT INTO items(id) VALUES(1); CREATE TEMP TRIGGER audit_items AFTER INSERT ON items BEGIN SELECT 1; END;',
+		);
+		const desired = schema({ items: { id, ratio: { ...key, default: 0.5 } } });
+		expect(
+			(await migrateSqlite(database, { schema: desired }, { mode: 'check' }))
+				.kind,
+		).toBe('no-drift');
+		const orm = createOrm({
+			schema: desired,
+			adapter: createSqliteAdapter(database),
+		});
+		await expect(
+			orm.insert('items').values({ id: 2, ratio: 0.5 }).execute(),
+		).rejects.toThrow('UNIQUE constraint failed: items.ratio');
+		expect(await orm.select('items').all()).toStrictEqual([
+			{ id: 1, ratio: 0.5 },
+		]);
+	});
+
+	it.each(['authored', 'observed'] as const)(
+		'keeps an exact signed float key with a comment after the sign when %s',
+		async (source) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const sql = '- /* sign */ 0.5';
+			const schemaAt = (value: number | { sql: string }) =>
+				schema({
+					items: {
+						id,
+						ratio: {
+							type: 'number',
+							dbType: 'double precision',
+							unique: true,
+							nullable: true,
+							default: value,
+						},
+					},
+				});
+			if (source === 'authored') {
+				for (const statement of generateDDL(schemaAt({ sql }).model))
+					database.exec(statement);
+			} else {
+				database.exec(`CREATE TABLE items (
+					id INT NOT NULL PRIMARY KEY,
+					ratio REAL UNIQUE DEFAULT (${sql}),
+					CONSTRAINT dbsp_id_type CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
+					CONSTRAINT dbsp_ratio_type CHECK ("ratio" IS NULL OR (typeof("ratio") = 'real' AND abs("ratio") <= 1.7976931348623157e308))
+				)`);
+			}
+			const desired = schemaAt(-0.5);
+			const diff = compareSchemata(desired.model, introspect(database));
+			expect(diff.refusals).toStrictEqual([]);
+			expect(diff.changes).toStrictEqual([]);
+			const orm = createOrm({
+				schema: desired,
+				adapter: createSqliteAdapter(database),
+			});
+			await orm.insert('items').values({ id: 1 }).execute();
+			await expect(
+				orm.insert('items').values({ id: 2, ratio: -0.5 }).execute(),
+			).rejects.toThrow('UNIQUE constraint failed: items.ratio');
+			expect(await orm.select('items').all()).toStrictEqual([
+				{ id: 1, ratio: -0.5 },
+			]);
+		},
+	);
+
+	it('preserves a line comment after an equivalent UUID default during rebuild', async (test) => {
+		const database = fixture(test, { empty: true });
+		const uuid = '01234567-89ab-cdef-0123-456789abcdef';
+		database.exec(`CREATE TABLE items(id INT NOT NULL PRIMARY KEY, token uuid_text NOT NULL UNIQUE DEFAULT (('${uuid}')) -- retained
+			, note TEXT NOT NULL); INSERT INTO items(id,note) VALUES(1,'Ada');`);
+		const target = schema({
+			items: {
+				id,
+				token: { type: 'uuid', unique: true, default: uuid },
+				note: { type: 'text', unique: true },
+			},
+		});
+		expect((await migrateSqlite(database, { schema: target })).kind).toBe(
+			'applied',
+		);
+		const orm = createOrm({
+			schema: target,
+			adapter: createSqliteAdapter(database),
+		});
+		await expect(
+			orm
+				.insert('items')
+				.values({
+					id: 2,
+					token: '01234567-89ab-cdef-0123-456789abcdee',
+					note: 'Ada',
+				})
+				.execute(),
+		).rejects.toThrow('UNIQUE constraint failed: items.note');
+		expect(await orm.select('items').all()).toStrictEqual([
+			{ id: 1, token: uuid, note: 'Ada' },
+		]);
+	});
+
 	it('rolls back a decimal scale change when two values collide in the new key', async (test) => {
 		const database = fixture(test, { empty: true });
-		const previous = schema({ prices: { id, amount: 'decimal' } });
+		const previous = schema({
+			prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } },
+		});
 		for (const sql of generateDDL(previous.model)) database.exec(sql);
 		const orm = createOrm({
 			schema: previous,
 			adapter: createSqliteAdapter(database),
 		});
-		await orm.insert('prices').values({ id: 1, amount: '1.0' }).execute();
-		await orm.insert('prices').values({ id: 2, amount: '1.00' }).execute();
+		await orm.insert('prices').values({ id: 1, amount: '1.01' }).execute();
+		await orm.insert('prices').values({ id: 2, amount: '1.04' }).execute();
 		const before = catalogue(database);
 		const target = schema(
-			{ prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,2)' } } },
+			{ prices: { id, amount: { type: 'decimal', dbType: 'numeric(4,1)' } } },
 			{
 				prices: {
 					indexes: [
@@ -346,8 +709,8 @@ describe('SQLite migration', () => {
 		);
 		expect(catalogue(database)).toStrictEqual(before);
 		expect(rows(database, 'prices')).toStrictEqual([
-			{ id: 1, amount: '1.0' },
-			{ id: 2, amount: '1.00' },
+			{ id: 1, amount: '1.01' },
+			{ id: 2, amount: '1.04' },
 		]);
 	});
 
@@ -387,22 +750,77 @@ describe('SQLite migration', () => {
 		},
 	);
 
+	it('keeps canonical UUID and list key defaults aligned without rebuilding', async (test) => {
+		const database = fixture(test, { empty: true });
+		const token = { type: 'uuid', unique: true } as const;
+		const tags = { type: 'string', dbType: 'text[]', unique: true } as const;
+		const uuid = '01234567-89ab-cdef-0123-456789abcdef';
+		const previous = schema({
+			items: {
+				id,
+				token: { ...token, default: { sql: `((/* key */ '${uuid}'))` } },
+				tags: { ...tags, default: { sql: `((/* key */ '["a",null]'))` } },
+			},
+		});
+		const target = schema({
+			items: {
+				id,
+				token: { ...token, default: uuid },
+				tags: { ...tags, default: ['a', null] },
+			},
+		});
+		for (const sql of generateDDL(previous.model)) database.exec(sql);
+		database.exec(
+			'CREATE TEMP TRIGGER audit_items AFTER INSERT ON items BEGIN SELECT 1; END',
+		);
+		const before = catalogue(database);
+		expect(
+			(await migrateSqlite(database, { schema: target }, { mode: 'check' }))
+				.kind,
+		).toBe('no-drift');
+		expect(catalogue(database)).toStrictEqual(before);
+	});
+
+	it('does not translate an observed native clock default as if it were authored', async (test) => {
+		const database = fixture(test, { empty: true });
+		database.exec(
+			'CREATE TABLE meetings(id INT PRIMARY KEY, created timestamptz_text UNIQUE DEFAULT CURRENT_TIMESTAMP)',
+		);
+		const wanted = schema({
+			meetings: {
+				id,
+				created: {
+					type: 'timestamp',
+					dbType: 'timestamptz',
+					unique: true,
+					default: 'now()',
+				},
+			},
+		});
+		expect(
+			compareSchemata(wanted.model, introspect(database)).refusals,
+		).toStrictEqual([
+			{
+				table: 'meetings',
+				object: 'created',
+				reason:
+					'A key SQL default must use the same storage representation as a bound value. Use a typed default or a canonical literal.',
+			},
+		]);
+		await expect(migrateSqlite(database, { schema: wanted })).rejects.toThrow(
+			'A key SQL default must use the same storage representation',
+		);
+	});
+
 	it.each([
+		{ declaration: 'decimal_text NOT NULL', rescales: true },
 		{
-			name: 'unscaled decimal key',
-			declaration: 'decimal_text NOT NULL',
-			reason:
-				'A decimal key needs a declared scale. Declare a scale such as numeric(12,2).',
-		},
-		{
-			name: 'decimal key with a noncanonical SQL default',
 			declaration: "decimal_text(4,2) NOT NULL DEFAULT '1.0'",
-			reason:
-				'A decimal key SQL default must be canonical fixed-scale text. Use a decimal value as the default.',
+			rescales: false,
 		},
 	])(
-		'reports an existing $name during check',
-		async ({ declaration, reason }) => {
+		'handles an existing decimal key with $declaration',
+		async ({ declaration, rescales }) => {
 			const database = fixture({ onTestFinished }, { empty: true });
 			database.exec(`CREATE TABLE prices (id INT NOT NULL PRIMARY KEY, amount ${declaration});
 			CREATE UNIQUE INDEX unique_price ON prices (amount);
@@ -422,9 +840,20 @@ describe('SQLite migration', () => {
 					},
 				),
 			};
-			await expect(
-				migrateSqlite(database, program, { mode: 'check' }),
-			).rejects.toThrow(reason);
+			if (rescales) {
+				expect(
+					(await migrateSqlite(database, program, { mode: 'check' })).kind,
+				).toBe('would-apply');
+				await expect(migrateSqlite(database, program)).rejects.toThrow(
+					'UNIQUE constraint failed',
+				);
+			} else {
+				await expect(
+					migrateSqlite(database, program, { mode: 'check' }),
+				).rejects.toThrow(
+					'A decimal key SQL default must be canonical fixed-scale text. Use a decimal value as the default.',
+				);
+			}
 			expect(catalogue(database)).toStrictEqual(before);
 			expect(rows(database, 'prices')).toStrictEqual([
 				{ id: 1, amount: '1.0' },
@@ -432,6 +861,112 @@ describe('SQLite migration', () => {
 			]);
 		},
 	);
+
+	it('removes the last key on a formerly keyed unscaled decimal', async (test) => {
+		const database = fixture(test, { empty: true });
+		const target = schema({ prices: { id, amount: 'decimal' } });
+		for (const sql of generateDDL(target.model)) database.exec(sql);
+		database.exec(`CREATE UNIQUE INDEX unique_price ON prices (amount);
+			INSERT INTO prices VALUES (1, '1.0'), (2, '1.00');`);
+		expect((await migrateSqlite(database, { schema: target })).kind).toBe(
+			'applied',
+		);
+		expect(introspect(database).tables.get('prices')?.indexes).toStrictEqual(
+			[],
+		);
+		expect(rows(database, 'prices')).toStrictEqual([
+			{ id: 1, amount: '1.0' },
+			{ id: 2, amount: '1.00' },
+		]);
+	});
+
+	it.each([false, true])(
+		'refuses an unsafe stored default with an existing key = %s',
+		async (wasKeyed) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const previous = schema({
+				items: {
+					id,
+					Tags: {
+						type: 'string',
+						dbType: 'text[]',
+						default: { sql: `'["a", null]'` },
+					},
+					region: 'text',
+				},
+			});
+			for (const sql of generateDDL(previous.model)) database.exec(sql);
+			if (wasKeyed)
+				database.exec('CREATE UNIQUE INDEX item_tags ON items (region, Tags)');
+			database.exec(`INSERT INTO items (id, region) VALUES (1, 'North');
+			INSERT INTO items VALUES (2, '["a",null]', 'North');`);
+			const before = catalogue(database);
+			const target = schema(
+				{
+					items: {
+						id,
+						tags: { type: 'string', dbType: 'text[]', default: ['a', null] },
+						region: 'text',
+					},
+				},
+				{
+					items: {
+						indexes: [
+							{ name: 'item_tags', columns: ['region', 'tags'], unique: true },
+						],
+					},
+				},
+			);
+			expect(
+				compareSchemata(target.model, introspect(database)).refusals,
+			).toStrictEqual([
+				{
+					table: 'items',
+					object: 'Tags',
+					reason:
+						'A key SQL default must use the same storage representation as a bound value. Use a typed default or a canonical literal.',
+				},
+			]);
+			await expect(migrateSqlite(database, { schema: target })).rejects.toThrow(
+				'A key SQL default must use the same storage representation',
+			);
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(rows(database, 'items')).toStrictEqual([
+				{ id: 1, Tags: '["a", null]', region: 'North' },
+				{ id: 2, Tags: '["a",null]', region: 'North' },
+			]);
+		},
+	);
+
+	it('refuses copying text values into a UUID key without an explicit repair', async (test) => {
+		const database = fixture(test, { empty: true });
+		const previous = schema({ items: { id, token: 'text' } });
+		for (const sql of generateDDL(previous.model)) database.exec(sql);
+		database.exec(
+			"INSERT INTO items VALUES (1, '01234567-89AB-CDEF-0123-456789ABCDEF')",
+		);
+		const target = schema({
+			items: { id, token: { type: 'uuid', unique: true } },
+		});
+		const before = catalogue(database);
+		expect(
+			compareSchemata(target.model, introspect(database)).refusals,
+		).toStrictEqual([
+			{
+				table: 'items',
+				object: 'token',
+				reason:
+					'The existing values may use a different key representation. Normalize the values and change the type without the key, then install the key.',
+			},
+		]);
+		await expect(migrateSqlite(database, { schema: target })).rejects.toThrow(
+			'The existing values may use a different key representation',
+		);
+		expect(catalogue(database)).toStrictEqual(before);
+		expect(rows(database, 'items')).toStrictEqual([
+			{ id: 1, token: '01234567-89AB-CDEF-0123-456789ABCDEF' },
+		]);
+	});
 
 	it('checks and installs the native additions as planned, with data intact', async (test) => {
 		const database = fixture(test, { file: true });

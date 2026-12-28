@@ -27,7 +27,8 @@ import { deferredWrite, sqliteMutationCompiler } from './query.js';
 import type { SqliteReadProjection } from './read.js';
 import { checkSqliteAssignment, checkSqliteExpressions } from './refusals.js';
 import { renderDefault } from './schema/defaults.js';
-import { decimalKeyWarning, hasUniqueKey } from './schema/introspect.js';
+import { hasUniqueKey } from './schema/introspect.js';
+import { keyColumnProblem } from './schema/keys.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeSqliteValue } from './values/encode.js';
 
@@ -127,22 +128,17 @@ function validateConflictTarget(
 	const columns = target.columns.map((name) =>
 		writeColumn(table, name, 'upsert'),
 	);
-	const decimalWarning = decimalKeyWarning({ ...table, columns });
-	if (decimalWarning)
-		throw new InvalidOperationError('upsert', decimalWarning.reason);
 	for (const column of columns) {
-		const { kind } = classifySqliteColumn(column);
 		if (
-			(column.collation !== undefined &&
-				foldSqliteIdentifier(column.collation) !== 'binary') ||
-			kind === 'json' ||
-			kind === 'jsonb' ||
-			kind === 'list'
+			column.collation !== undefined &&
+			foldSqliteIdentifier(column.collation) !== 'binary'
 		)
 			throw new InvalidOperationError(
 				'upsert',
 				'Use a conflict key whose columns have the same equality rules on SQLite and PostgreSQL.',
 			);
+		const problem = keyColumnProblem(column);
+		if (problem) throw new InvalidOperationError('upsert', problem);
 	}
 	return columns;
 }

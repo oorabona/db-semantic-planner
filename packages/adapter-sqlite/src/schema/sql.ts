@@ -688,7 +688,7 @@ export function portableDefault(sql: string): string | undefined {
 	return undefined;
 }
 
-export function textOrNullDefault(sql: string): string | null | undefined {
+function defaultTokens(sql: string): Token[] {
 	const tokens = tokenize(sql);
 	let start = 0;
 	let end = tokens.length - 1;
@@ -700,10 +700,69 @@ export function textOrNullDefault(sql: string): string | null | undefined {
 		start++;
 		end--;
 	}
-	if (start !== end) return;
-	const literal = tokens[start];
+	return tokens.slice(start, end + 1);
+}
+
+export function defaultExpression(sql: string): string {
+	const tokens = defaultTokens(sql);
+	const first = tokens[0];
+	return first ? sql.slice(first.start, tokens.at(-1)?.end) : '';
+}
+
+export function signedDefaultExpression(sql: string): string {
+	const tokens = defaultTokens(sql);
+	const [first, second] = tokens;
+	if (!first) return '';
+	const end = tokens.at(-1)?.end;
+	if (second && (punctuation(first, '+') || punctuation(first, '-')))
+		return first.value + sql.slice(second.start, end);
+	return sql.slice(first.start, end);
+}
+
+export function defaultTokenText(sql: string): string {
+	return defaultTokens(sql)
+		.map(({ start, end }) => sql.slice(start, end))
+		.join(' ');
+}
+
+export function textOrNullDefault(sql: string): string | null | undefined {
+	const tokens = defaultTokens(sql);
+	if (tokens.length !== 1) return;
+	const literal = tokens[0];
 	if (literal?.kind === 'string') return literal.value;
 	if (word(literal, 'null')) return null;
+}
+
+export function keyDefaultLiteral(
+	sql: string,
+): string | bigint | boolean | Uint8Array | null | undefined {
+	const tokens = defaultTokens(sql);
+	const [first, second] = tokens;
+	if (tokens.length === 1) {
+		if (first?.kind === 'string') return first.value;
+		if (word(first, 'null')) return null;
+		if (word(first, 'true')) return true;
+		if (word(first, 'false')) return false;
+		return keyIntegerLiteral(first);
+	}
+	if (tokens.length !== 2) return;
+	if (punctuation(first, '+') || punctuation(first, '-')) {
+		const integer = keyIntegerLiteral(second);
+		if (integer !== undefined) return first?.value === '-' ? -integer : integer;
+	}
+	if (
+		word(first, 'x') &&
+		second?.kind === 'string' &&
+		first?.end === second.start &&
+		/^(?:[\da-f]{2})*$/i.test(second.value)
+	)
+		return Buffer.from(second.value, 'hex');
+}
+
+function keyIntegerLiteral(token: Token | undefined): bigint | undefined {
+	if (token?.kind !== 'word') return;
+	const digits = /^0*(\d{1,19})$/.exec(token.value)?.[1];
+	if (digits !== undefined) return BigInt(digits);
 }
 
 /** Limit an authored fragment to one expression without interpreting its SQL. */

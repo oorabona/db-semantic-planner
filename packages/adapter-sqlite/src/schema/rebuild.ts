@@ -1,7 +1,17 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { CheckConstraintIR, ForeignKeyIR, TableIR } from '@dbsp/types';
+import type {
+	CheckConstraintIR,
+	ColumnIR,
+	ForeignKeyIR,
+	TableIR,
+} from '@dbsp/types';
 import { sqliteDecimalAtScale } from '../dialect.js';
 import { prepareSqliteMetadata } from '../metadata-statement.js';
+import { verifySqliteStorage } from '../read.js';
+import {
+	classifySqliteColumn,
+	type SqliteColumnType,
+} from '../values/column-type.js';
 import type { SqliteSchemaDiff } from './compare.js';
 import {
 	type ColumnRow,
@@ -11,6 +21,7 @@ import {
 	type SqliteTableFacts,
 	type TableRow,
 } from './introspect.js';
+import { changesDecimalDeclaration } from './keys.js';
 import type { CatalogObject } from './migration-plan.js';
 import { SqliteMigrateRefusalError } from './migration-types.js';
 import {
@@ -19,6 +30,7 @@ import {
 } from './rebuild-dependencies.js';
 import {
 	columnClauses,
+	expressionSql,
 	keySignature,
 	qualifySchemaDefinition,
 	quoteIdentifier,
@@ -227,8 +239,8 @@ function renderTableParts(
 			type,
 			definition: [
 				quoteIdentifier(name),
-				type,
-				...[...original, ...extra].map(({ sql }) => sql),
+				type && expressionSql(type),
+				...[...original, ...extra].map(({ sql }) => expressionSql(sql)),
 			]
 				.filter(Boolean)
 				.join(' '),
@@ -279,7 +291,7 @@ function renderTableParts(
 		...columns.map(({ definition }) => definition),
 		...constraints.map(({ sql }) => sql),
 		...targetConstraints.filter(isNew).map(({ sql }) => sql),
-	];
+	].map(expressionSql);
 	return {
 		definition: `(\n  ${parts.join(',\n  ')}\n)${modes.length ? ` ${modes.join(', ')}` : ''};`,
 		columns,
@@ -511,26 +523,76 @@ function multiset(table: string, columns: readonly string[]) {
 	return `SELECT ${terms.join(', ')}, count(*) FROM ${table} GROUP BY ${terms.join(', ')}`;
 }
 
-function rescaledColumns(
+type RetainedStorage = { column: ColumnIR; type: SqliteColumnType };
+
+function changedColumnCopies(
+	table: string,
 	source: readonly ColumnRow[],
 	target: readonly ColumnRow[],
-): ReadonlyMap<string, string> {
-	const unscaled = new Set(
-		source
-			.filter(({ type }) => readColumnType(type)?.originalDbType === 'numeric')
-			.map(({ name }) => name),
+) {
+	const originals = new Map(
+		source.map(({ name, type }) => [sqliteName(name), type]),
 	);
-	const columns = new Map<string, string>();
-	for (const { name, type } of target) {
-		const declaration = readColumnType(type)?.originalDbType;
-		if (!unscaled.has(name) || !declaration?.startsWith('numeric(')) continue;
-		const field = quoteIdentifier(name);
-		columns.set(
-			field,
-			`${sqliteDecimalAtScale}(${field}, ${quoteText(declaration)}) AS ${field}`,
-		);
+	const converted = new Map<string, string>();
+	const verified: RetainedStorage[] = [];
+	for (const { name, type, notnull } of target) {
+		const original = originals.get(sqliteName(name));
+		if (original === undefined || sqliteName(original) === sqliteName(type))
+			continue;
+		const before = readColumnType(original);
+		const after = readColumnType(type);
+		if (!after)
+			refuse(table, name, 'the new SQLite column type cannot be verified');
+		if (
+			before?.type === after.type &&
+			before.originalDbType === after.originalDbType
+		)
+			continue;
+		const column = { ...after, name, nullable: notnull === 0 };
+		const targetType = classifySqliteColumn(column);
+		if (
+			before?.type === 'decimal' &&
+			after.originalDbType &&
+			changesDecimalDeclaration(
+				classifySqliteColumn({ ...column, ...before }),
+				targetType,
+			)
+		) {
+			const field = quoteIdentifier(name);
+			converted.set(
+				field,
+				`${sqliteDecimalAtScale}(${field}, ${quoteText(after.originalDbType)}) AS ${field}`,
+			);
+		} else {
+			verified.push({ column, type: targetType });
+		}
 	}
-	return columns;
+	return { converted, verified };
+}
+
+function verifyChangedStorage(
+	database: DatabaseSync,
+	table: string,
+	scratch: string,
+	columns: readonly RetainedStorage[],
+) {
+	if (columns.length === 0) return;
+	const outputs = columns
+		.map(({ column }) => quoteIdentifier(column.name))
+		.join(', ');
+	const statement = database.prepare(
+		`SELECT ${outputs} FROM ${mainAddress(scratch)}`,
+	);
+	statement.setReadBigInts(true);
+	statement.setReturnArrays(false);
+	for (const row of statement.iterate()) {
+		for (const { column, type } of columns) {
+			const value = row[column.name];
+			if (value === undefined)
+				refuse(table, column.name, 'the copied SQLite value is unreadable');
+			verifySqliteStorage(table, column, type, value);
+		}
+	}
 }
 
 function copyAndVerify(
@@ -574,14 +636,19 @@ function copyAndVerify(
 			plan.table,
 			'there is no retained row address or value to copy',
 		);
-	const rescaled = rescaledColumns(source.fields, copy.fields);
+	const { converted, verified } = changedColumnCopies(
+		plan.table,
+		source.fields,
+		copy.fields,
+	);
 	const original = mainAddress(plan.table);
-	const sourceRows = rescaled.size
-		? `(SELECT ${input.map((field) => rescaled.get(field) ?? `${field} AS ${field}`).join(', ')} FROM ${original})`
+	const sourceRows = converted.size
+		? `(SELECT ${input.map((field) => converted.get(field) ?? `${field} AS ${field}`).join(', ')} FROM ${original})`
 		: original;
 	database.exec(
 		`INSERT OR ABORT INTO ${mainAddress(scratch)} (${output.join(', ')}) SELECT ${input.join(', ')} FROM ${sourceRows}`,
 	);
+	verifyChangedStorage(database, plan.table, scratch, verified);
 	let mismatch: string;
 	if (key.length) {
 		const match = [...key, ...plan.retained.map(valueMatch)].join(' AND ');
