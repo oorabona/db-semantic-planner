@@ -141,6 +141,8 @@ parent key while a child still needs one of those actions or `RESTRICT`.
 Write the child effects first. A step that depends on immediate foreign-key
 behavior can run in a preceding migration. The migration checks all
 references before committing the rebuild.
+Foreign-key actions across different child tables of the same parent can run
+in a different order after a rebuild.
 
 Use the callback's `tx` for all database work during a migration. The caller
 owns the database and closes it when finished. A check or migration ends the effect of

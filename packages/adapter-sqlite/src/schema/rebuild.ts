@@ -370,6 +370,37 @@ export function prepareTableRebuild(
 	};
 }
 
+function replacementIndexes(
+	database: DatabaseSync,
+	plan: TableRebuild,
+): readonly CatalogObject[] {
+	const current = database
+		.prepare(
+			`SELECT name, tbl_name, sql FROM main.sqlite_schema
+		 WHERE type = 'index' AND tbl_name = ? COLLATE NOCASE AND sql IS NOT NULL ORDER BY rowid`,
+		)
+		.all(plan.table);
+	const byName = new Map(current.map((index) => [index.name, index]));
+	for (const expected of plan.indexes) {
+		const found = byName.get(expected.name);
+		if (found?.sql !== expected.sql || found?.tbl_name !== expected.tbl_name)
+			refuse(
+				plan.table,
+				expected.name,
+				'the retained index changed after planning',
+			);
+	}
+	return current.map(({ name, tbl_name, sql }) => {
+		if (
+			typeof name !== 'string' ||
+			typeof tbl_name !== 'string' ||
+			typeof sql !== 'string'
+		)
+			refuse(plan.table, plan.table, 'an index ready for replay is unread');
+		return { type: 'index', scope: 'main', name, tbl_name, sql };
+	});
+}
+
 function relatedForeignKeys(database: DatabaseSync, plan: TableRebuild) {
 	const catalog = pragma<TableRow>(database, 'table_list');
 	if (!catalog)
@@ -588,6 +619,8 @@ export function executeTableRebuild(
 			: undefined;
 		operation = 'read retained foreign keys';
 		const previousKeys = relatedForeignKeys(database, plan);
+		operation = 'read retained indexes';
+		const indexes = replacementIndexes(database, plan);
 		operation = 'create replacement';
 		database.exec(`CREATE TABLE ${mainAddress(scratch)} ${plan.definition}`);
 		operation = 'copy and verify rows';
@@ -598,7 +631,7 @@ export function executeTableRebuild(
 		database.exec(
 			`ALTER TABLE ${mainAddress(scratch)} RENAME TO ${quoteIdentifier(plan.table)}`,
 		);
-		for (const object of [...plan.indexes, ...plan.triggers]) {
+		for (const object of [...indexes, ...plan.triggers]) {
 			const { type, name, sql } = object;
 			operation = `restore ${type} ${quoteIdentifier(name)}`;
 			if (!sql || (type !== 'index' && type !== 'trigger'))

@@ -1732,17 +1732,21 @@ describe('SQLite table replacement', () => {
 			},
 		};
 		const current = schema({ employees: { id, name: oldName } }, options);
-		for (const sql of generateDDL(current.model)) database.exec(sql);
+		for (const sql of generateDDL(current.model))
+			database.exec(
+				sql.replace(/^CREATE INDEX /, 'CREATE INDEX IF NOT EXISTS '),
+			);
 		database.exec(`
 			INSERT INTO employees(rowid, id, name) VALUES (91,9,'Ada');
 			CREATE TABLE badges(id INT, employee_id INT REFERENCES employees(id) ON DELETE CASCADE);
 			INSERT INTO badges VALUES (1,9);
 			CREATE TABLE employee_log(id INT, name TEXT);
-			CREATE TRIGGER remember AFTER INSERT ON employees BEGIN
+			CREATE TRIGGER IF NOT EXISTS remember AFTER INSERT ON employees BEGIN
 				INSERT INTO employee_log VALUES (NEW.id, NEW.name);
 			END;
 			CREATE VIEW roster AS SELECT id AS employee_id, name FROM employees;
 			CREATE VIEW report AS SELECT * FROM roster;
+			CREATE TEMP TABLE employees(id INT, name TEXT);
 		`);
 		const kept = catalogue(database).filter(({ name }) =>
 			['by_name', 'remember', 'roster', 'report', 'badges'].includes(
@@ -1793,7 +1797,7 @@ describe('SQLite table replacement', () => {
 				.map((row) => ({ ...row })),
 		).toStrictEqual([{ employee_id: 9, name: 'Ada' }]);
 		database.exec(
-			"INSERT INTO employees VALUES(10, 'Bea'); DELETE FROM employees WHERE id = 9;",
+			"INSERT INTO main.employees VALUES(10, 'Bea'); DELETE FROM main.employees WHERE id = 9;",
 		);
 		expect(rows(database, 'badges')).toStrictEqual([]);
 		expect(rows(database, 'employee_log')).toStrictEqual([
@@ -1802,11 +1806,18 @@ describe('SQLite table replacement', () => {
 		expect(
 			database
 				.prepare(
-					"SELECT id, name FROM employees INDEXED BY by_name WHERE name <> ''",
+					"SELECT id, name FROM main.employees INDEXED BY by_name WHERE name <> ''",
 				)
 				.all()
 				.map((row) => ({ ...row })),
 		).toStrictEqual([{ id: 10, name: 'Bea' }]);
+		expect(
+			database
+				.prepare(
+					"SELECT name FROM temp.sqlite_schema WHERE type IN ('index', 'trigger')",
+				)
+				.all(),
+		).toStrictEqual([]);
 	});
 
 	it('rolls back when a copy would coerce a retained value', async (test) => {
@@ -1854,11 +1865,162 @@ describe('SQLite table replacement', () => {
 		).toBe(1);
 	});
 
+	it('keeps cascades working across sibling tables after replacing one child', async (test) => {
+		const database = fixture(test, { empty: true });
+		const child = {
+			id,
+			parent_id: ref('parents', { onDelete: 'CASCADE' }),
+			note: 'text',
+		} as const;
+		const source = schema({
+			parents: { id },
+			children: child,
+			siblings: child,
+		});
+		for (const sql of generateDDL(source.model)) database.exec(sql);
+		database.exec(`
+			CREATE TABLE activity(id INTEGER PRIMARY KEY, label TEXT);
+			CREATE TRIGGER child_log AFTER DELETE ON children BEGIN INSERT INTO activity(label) VALUES ('children'); END;
+			CREATE TRIGGER sibling_log AFTER DELETE ON siblings BEGIN INSERT INTO activity(label) VALUES ('siblings'); END;
+			INSERT INTO parents VALUES(1);
+			INSERT INTO children VALUES(1,1,'original');
+			INSERT INTO siblings VALUES(1,1,'original');
+		`);
+		const program = {
+			schema: schema({
+				parents: { id },
+				children: { ...child, note: { type: 'text', default: 'New' } },
+				siblings: child,
+			}),
+		};
+		expect(await migrateSqlite(database, program)).toStrictEqual({
+			kind: 'applied',
+			applied: ['rebuild_table:children'],
+			unmanagedTables: ['activity'],
+		});
+		expect(rows(database, 'children')).toStrictEqual([
+			{ id: 1, parent_id: 1, note: 'original' },
+		]);
+		database.exec('DELETE FROM parents WHERE id=1');
+		expect(rows(database, 'children')).toStrictEqual([]);
+		expect(rows(database, 'siblings')).toStrictEqual([]);
+		expect(
+			database
+				.prepare('SELECT label FROM activity ORDER BY label')
+				.all()
+				.map((row) => ({ ...row })),
+		).toStrictEqual([{ label: 'children' }, { label: 'siblings' }]);
+	});
+
+	it('preserves the observed foreign-key action order within one child table', async (test) => {
+		const database = fixture(test, { empty: true });
+		const cascade_id = ref('departments', {
+			as: 'cascade_department',
+			nullable: true,
+			onDelete: 'CASCADE',
+		});
+		const clear_id = ref('departments', {
+			as: 'clear_department',
+			nullable: true,
+			onDelete: 'SET NULL',
+		});
+		const source = schema({
+			departments: { id },
+			employees: { id, cascade_id, clear_id, note: 'text' },
+		});
+		for (const sql of generateDDL(source.model)) database.exec(sql);
+		database.exec(`
+			CREATE TABLE activity(label TEXT);
+			CREATE TRIGGER before_clear BEFORE UPDATE OF clear_id ON employees BEGIN INSERT INTO activity VALUES ('clear'); END;
+			CREATE TRIGGER before_cascade BEFORE DELETE ON employees BEGIN INSERT INTO activity VALUES ('delete'); END;
+			INSERT INTO departments VALUES(1);
+			INSERT INTO employees VALUES(1,1,1,'copied');
+		`);
+		const program = {
+			schema: schema({
+				departments: { id },
+				employees: {
+					id,
+					clear_id,
+					cascade_id,
+					note: { type: 'text', default: 'New' },
+				},
+			}),
+		};
+		expect(await migrateSqlite(database, program)).toStrictEqual({
+			kind: 'applied',
+			unmanagedTables: ['activity'],
+			applied: ['rebuild_table:employees'],
+		});
+		database.exec('DELETE FROM departments WHERE id=1');
+		expect(rows(database)).toStrictEqual([]);
+		expect(
+			database
+				.prepare('SELECT label FROM activity ORDER BY rowid')
+				.all()
+				.map((row) => ({ ...row })),
+		).toStrictEqual([{ label: 'clear' }, { label: 'delete' }]);
+	});
+
+	it('keeps a new index through a replacement scheduled after the application phase', async (test) => {
+		const database = fixture(test, { empty: true });
+		const source = schema({
+			employees: {
+				id,
+				name: 'text',
+				obsolete: { type: 'text', nullable: true, unique: true },
+			},
+		});
+		for (const sql of generateDDL(source.model)) database.exec(sql);
+		database.exec("INSERT INTO employees VALUES(1,'Ada','legacy')");
+		const program = {
+			schema: schema(
+				{ employees: { id, name: 'text' } },
+				{
+					employees: { indexes: [{ name: 'by_name', columns: ['name'] }] },
+				},
+			),
+		};
+		const options = {
+			allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+		};
+		const plan = await migrateSqlite(database, program, {
+			...options,
+			mode: 'check',
+		});
+		if (plan.kind !== 'would-apply')
+			throw new Error('Expected the new index and replacement.');
+		expect(plan.steps).toMatchObject([
+			{ kind: 'create_index', table: 'employees', object: 'by_name' },
+			{ kind: 'rebuild_table', table: 'employees' },
+		]);
+		expect(
+			await migrateSqlite(database, program, {
+				...options,
+				acceptedPlanDigest: plan.planDigest,
+			}),
+		).toStrictEqual({
+			kind: 'applied',
+			unmanagedTables: [],
+			applied: ['create_index:employees.by_name', 'rebuild_table:employees'],
+		});
+		expect(
+			database
+				.prepare('SELECT * FROM employees INDEXED BY by_name')
+				.all()
+				.map((row) => ({ ...row })),
+		).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		expect(
+			await migrateSqlite(database, program, { ...options, mode: 'check' }),
+		).toStrictEqual({ kind: 'no-drift', unmanagedTables: [] });
+	});
+
 	it('keeps strict storage, conflict priority and SQLite trigger order', async (test) => {
 		const database = fixture(test, { empty: true });
 		database.exec(`
 			CREATE TABLE employees(id INT NOT NULL PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL,
 				UNIQUE(b) ON CONFLICT FAIL, UNIQUE(a) ON CONFLICT IGNORE,
+				CONSTRAINT not_empty CHECK (length(a) > 0) ON CONFLICT IGNORE,
 				CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))) STRICT;
 			INSERT INTO employees VALUES(1,'same','B1'),(2,'A2','same');
 			CREATE TABLE events(seq INT);
@@ -1866,13 +2028,22 @@ describe('SQLite table replacement', () => {
 			CREATE TRIGGER a_second AFTER INSERT ON employees BEGIN INSERT INTO events VALUES(2); END;
 		`);
 		const program = {
-			schema: schema({
-				employees: {
-					id,
-					a: { type: 'text', unique: true, default: 'new' },
-					b: { type: 'text', unique: true },
+			schema: schema(
+				{
+					employees: {
+						id,
+						a: { type: 'text', unique: true, default: 'new' },
+						b: { type: 'text', unique: true },
+					},
 				},
-			}),
+				{
+					employees: {
+						checkConstraints: [
+							{ name: 'not_empty', expression: 'length(a) > 0' },
+						],
+					},
+				},
+			),
 		};
 		expect(await migrateSqlite(database, program)).toStrictEqual({
 			kind: 'applied',
@@ -1885,6 +2056,19 @@ describe('SQLite table replacement', () => {
 		expect(
 			database.prepare("PRAGMA main.table_list('employees')").get()?.strict,
 		).toBe(1);
+		expect(
+			database
+				.prepare("SELECT sql FROM main.sqlite_schema WHERE name='employees'")
+				.get()?.sql,
+		).toBe(`CREATE TABLE "employees" (
+  "id" INT NOT NULL PRIMARY KEY,
+  "a" TEXT NOT NULL DEFAULT 'new',
+  "b" TEXT NOT NULL,
+  UNIQUE(b) ON CONFLICT FAIL,
+  UNIQUE(a) ON CONFLICT IGNORE,
+  CONSTRAINT not_empty CHECK (length(a) > 0),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+) STRICT`);
 		database.exec(
 			"INSERT INTO employees VALUES(3,'same','same'); INSERT INTO employees VALUES(4,'A4','B4');",
 		);
@@ -1958,11 +2142,19 @@ describe('SQLite table replacement', () => {
 
 	it('retains the old column in an early replacement and retires it natively after the step', async (test) => {
 		const database = fixture(test);
+		let intermediate: unknown;
+		database.function('observe_retirement', () => {
+			intermediate = rows(database);
+			return null;
+		});
+		for (const sql of generateDDL(schema({ events: { id } }).model))
+			database.exec(sql);
 		database.exec(
-			"ALTER TABLE employees ADD COLUMN obsolete TEXT; UPDATE employees SET obsolete = 'legacy'; CREATE VIEW roster AS SELECT id, name FROM employees;",
+			"ALTER TABLE employees ADD COLUMN obsolete TEXT; UPDATE employees SET obsolete = 'legacy'; CREATE VIEW roster AS SELECT id, name FROM employees; CREATE TRIGGER observe_step AFTER INSERT ON events BEGIN SELECT observe_retirement(); END;",
 		);
 		const definition = schema({
 			employees: { id, name: { type: 'text', default: 'New' } },
+			events: { id },
 		});
 		const migration: SqliteMigrateProgram<typeof definition.definition> = {
 			schema: definition,
@@ -1972,10 +2164,12 @@ describe('SQLite table replacement', () => {
 					phase: 'after-generated-ddl',
 					id: 'verify-shift',
 					digest: 'v1',
-					apply: async (tx) =>
+					apply: async (tx) => {
 						expect(
 							await tx.select('employees').columns(['id', 'name']).all(),
-						).toStrictEqual([{ id: 1, name: 'Ada' }]),
+						).toStrictEqual([{ id: 1, name: 'Ada' }]);
+						await tx.insert('events').values({ id: 1 }).execute();
+					},
 				},
 			],
 		};
@@ -2008,6 +2202,9 @@ describe('SQLite table replacement', () => {
 			],
 		});
 		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		expect(intermediate).toStrictEqual([
+			{ id: 1, name: 'Ada', obsolete: 'legacy' },
+		]);
 		expect(
 			database
 				.prepare('SELECT * FROM roster')
@@ -2435,6 +2632,12 @@ describe('SQLite table replacement', () => {
 		['restore sequence', constants.SQLITE_DELETE, 'sqlite_sequence', true],
 		['verify retained view', constants.SQLITE_READ, 'roster', true],
 		['foreign_key_check', constants.SQLITE_PRAGMA, 'foreign_key_check', true],
+		[
+			'foreign_key_check without result columns',
+			constants.SQLITE_PRAGMA,
+			'foreign_key_check',
+			true,
+		],
 	] as const)(
 		'rolls back the replacement when SQLite denies %s',
 		async (step, code, name, afterRename) => {
@@ -2464,7 +2667,9 @@ describe('SQLite table replacement', () => {
 				if (action !== code || object !== name || (afterRename && !renaming))
 					return constants.SQLITE_OK;
 				denied++;
-				return constants.SQLITE_DENY;
+				return step === 'foreign_key_check without result columns'
+					? constants.SQLITE_IGNORE
+					: constants.SQLITE_DENY;
 			});
 			try {
 				await expect(migrateSqlite(database, target)).rejects.toMatchObject({
@@ -2528,6 +2733,18 @@ describe('SQLite table replacement', () => {
 		});
 		await Promise.race([entered, migrating]);
 		let observed = false;
+		let settingReads = 0;
+		database.setAuthorizer((action, name, value) => {
+			if (
+				action === constants.SQLITE_PRAGMA &&
+				name === 'foreign_keys' &&
+				value === null
+			)
+				settingReads++;
+			return constants.SQLITE_OK;
+		});
+		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(0);
+		expect(settingReads).toBe(1);
 		const queued = migrateSqlite(
 			database,
 			{ schema: target },
@@ -2537,11 +2754,16 @@ describe('SQLite table replacement', () => {
 		});
 		const completed = Promise.all([migrating, queued]);
 		try {
-			await Promise.resolve();
+			await new Promise<void>((resolve) => setImmediate(resolve));
 			expect(observed).toBe(false);
+			expect(settingReads).toBe(1);
 		} finally {
 			release();
-			await completed;
+			try {
+				await completed;
+			} finally {
+				database.setAuthorizer(null);
+			}
 		}
 		expect(await completed).toStrictEqual([
 			{
@@ -2570,12 +2792,15 @@ describe('SQLite table replacement', () => {
 			employees: { id, name: { type: 'text', default: 'New' } },
 		});
 		const events: string[] = [];
+		let mode = 'native';
+		database.exec('PRAGMA defer_foreign_keys = ON');
 		database.setAuthorizer((action, name, value) => {
 			if (
 				action === constants.SQLITE_PRAGMA &&
 				name === 'foreign_keys' &&
 				value === '0'
 			) {
+				mode = 'replacement';
 				events.push('other writer');
 				writer.exec(
 					'BEGIN IMMEDIATE; ALTER TABLE employees RENAME TO previous_employees;',
@@ -2585,6 +2810,12 @@ describe('SQLite table replacement', () => {
 					'INSERT INTO employees SELECT * FROM previous_employees; DROP TABLE previous_employees; COMMIT;',
 				);
 			}
+			if (
+				action === constants.SQLITE_PRAGMA &&
+				name === 'foreign_keys' &&
+				value === '1'
+			)
+				mode = 'native';
 			return constants.SQLITE_OK;
 		});
 		try {
@@ -2598,7 +2829,7 @@ describe('SQLite table replacement', () => {
 							id: 'inspect-current',
 							digest: 'v1',
 							inspect: async (tx) => {
-								events.push('inspect');
+								events.push(`inspect ${mode}`);
 								expect(await tx.select('employees').all()).toStrictEqual([
 									{ id: 1, name: 'Ada' },
 								]);
@@ -2614,7 +2845,10 @@ describe('SQLite table replacement', () => {
 		} finally {
 			database.setAuthorizer(null);
 		}
-		expect(events).toStrictEqual(['other writer', 'inspect']);
+		expect(events).toStrictEqual(['other writer', 'inspect native']);
+		expect(
+			database.prepare('PRAGMA defer_foreign_keys').get()?.defer_foreign_keys,
+		).toBe(0);
 		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(1);
 		expect(
 			database.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table,

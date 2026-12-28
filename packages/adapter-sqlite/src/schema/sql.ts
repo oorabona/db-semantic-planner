@@ -335,17 +335,21 @@ export function tableClause(sql: string, column?: string): TableClause {
 				: kind === 'unique'
 					? keyColumns(tokens, start + 1, undefined)
 					: [];
+	const policy = tokens.find(
+		(token, index) =>
+			token.depth === 0 &&
+			word(token, 'on') &&
+			word(tokens[index + 1], 'conflict'),
+	);
 	return {
 		kind,
 		columns,
 		...(named && tokens[1] && { name: tokens[1].value }),
-		sql,
-		hasConflictPolicy: tokens.some(
-			(token, index) =>
-				token.depth === 0 &&
-				word(token, 'on') &&
-				word(tokens[index + 1], 'conflict'),
-		),
+		sql:
+			kind === 'check' && policy
+				? trimSqliteWhitespace(sql.slice(0, policy.start))
+				: sql,
+		hasConflictPolicy: policy !== undefined,
 	};
 }
 
