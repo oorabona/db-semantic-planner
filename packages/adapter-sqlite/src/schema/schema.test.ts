@@ -49,6 +49,12 @@ it('runs the JSONB and DISTINCT ON README example using the package exports', ()
 	);
 });
 
+it('runs the aggregate README example using the package exports', () => {
+	expect(runReadmeExample('Group rows and compute aggregates')).toStrictEqual([
+		{ team: 'sales', members: 2 },
+	]);
+});
+
 describe('SQLite schema', () => {
 	const decimal = { type: 'decimal' } as const;
 	const scaled = { type: 'decimal', dbType: 'numeric(4,2)' } as const;

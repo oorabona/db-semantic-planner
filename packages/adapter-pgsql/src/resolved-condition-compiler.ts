@@ -786,6 +786,7 @@ function comparison(
 	operand?: ResolvedLeftOperand,
 	arrayType?: string,
 	jsonOperandOf = () => jsonOperand(operand, ctx, state),
+	leftThreshold?: ResolvedExpression,
 ): Node {
 	if (right.kind === 'parameter') {
 		const value = jsonDocument(right.value, jsonOperandOf);
@@ -813,7 +814,33 @@ function comparison(
 		}
 		return compileLike(left, rhs(right, ctx, state), operator === 'ilike');
 	}
-	const rightNode = rhs(right, ctx, state, operand);
+	const encodeAggregateThreshold = (
+		call: Node,
+		threshold: ResolvedRhs | undefined,
+	) =>
+		(threshold?.kind === 'parameter' || threshold?.kind === 'literal') &&
+		'FuncCall' in call
+			? ctx.compilerDialect?.encodeAggregateComparison?.(
+					call,
+					threshold.value,
+					{
+						literal: threshold.kind === 'literal',
+						operator,
+					},
+				)
+			: undefined;
+	const encoded = encodeAggregateThreshold(left, right);
+	const rightNode =
+		encoded === undefined
+			? rhs(right, ctx, state, operand)
+			: parameter({ value: encoded, bound: true }, ctx, state);
+	const encodedLeft = encodeAggregateThreshold(rightNode, leftThreshold);
+	if (encodedLeft !== undefined) {
+		// A resolved parameter on the left already owns its binding slot.
+		if ('ParamRef' in left && left.ParamRef.number !== undefined)
+			state.parameters[left.ParamRef.number - 1] = encodedLeft;
+		else left = parameter({ value: encodedLeft, bound: true }, ctx, state);
+	}
 	const result = compileComparison(
 		op(operator),
 		left,
@@ -1612,6 +1639,7 @@ function compileResolvedConditionUnchecked(
 											arrayIsDocument: true,
 										}
 									: undefined,
+						tree.expression,
 					)
 				: left;
 		}
