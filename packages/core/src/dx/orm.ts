@@ -1,4 +1,5 @@
 import type {
+	DialectCapabilities,
 	FeatureBehaviorConfig,
 	UnsupportedFeatureBehavior,
 } from '@dbsp/types';
@@ -35,6 +36,25 @@ import type {
 } from './schema.js';
 import { createTablesProxy } from './table-ref-factory.js';
 import type { OrmInstance } from './types.js';
+
+type OptionalProfile<Operations> = Omit<Operations, 'dialectCapabilities'> & {
+	readonly dialectCapabilities?: DialectCapabilities | undefined;
+};
+
+type AdapterCompiler = NonNullable<
+	ReturnType<NonNullable<Adapter['captureCompiler']>>
+>;
+
+type OrmConstructionOptions<T extends SchemaDefinition> = Omit<
+	SimplifiedOrmOptions<T>,
+	'adapter'
+> & {
+	readonly adapter: OptionalProfile<Omit<Adapter, 'captureCompiler'>> & {
+		captureCompiler?(
+			captureModel: (source: ModelIR) => ModelIR | undefined,
+		): OptionalProfile<AdapterCompiler> | undefined;
+	};
+};
 
 // ============================================================================
 // ARCH-006: Simplified ORM Entry Point
@@ -227,20 +247,19 @@ function tablesForSnapshot(model: ModelIR): object {
  * ```
  */
 export function createOrm<T extends SchemaDefinition>(
-	options: Omit<SimplifiedOrmOptions<T>, 'schema'> & {
+	options: Omit<OrmConstructionOptions<T>, 'schema'> & {
 		readonly schema: Schema<T>;
 	},
 ): OrmInstance<InferDB<T>, InferDBInput<T>, T>;
 export function createOrm<T extends SchemaDefinition>(
-	options: SimplifiedOrmOptions<T>,
+	options: OrmConstructionOptions<T>,
 ): OrmInstance<InferDB<T>, InferDBInput<T>>;
 export function createOrm<T extends SchemaDefinition>(
-	options: SimplifiedOrmOptions<T>,
+	options: OrmConstructionOptions<T>,
 ): OrmInstance<InferDB<T>, InferDBInput<T>> {
 	const {
 		schema: schemaObj,
 		model: modelDirect,
-		adapter,
 		planOptions: globalPlanOptions,
 		hooks: hookManager,
 		onHookError,
@@ -248,6 +267,8 @@ export function createOrm<T extends SchemaDefinition>(
 		unsupportedFeatures,
 		compileCache,
 	} = options;
+	// The ORM already treats an absent live or captured profile as unavailable.
+	const adapter = options.adapter as Adapter<unknown>;
 	const cacheLimits = compileCacheLimits(compileCache);
 
 	// ARCH-006: Either schema or model is required
@@ -277,6 +298,7 @@ export function createOrm<T extends SchemaDefinition>(
 				'from the adapter (e.g. adapter.introspect()).',
 		);
 	}
+	if (!adapter) throw new TypeError('createOrm requires an adapter.');
 	const sourceModel = model;
 	const staged = stageModelSnapshots();
 	try {
@@ -336,7 +358,7 @@ export function createOrm<T extends SchemaDefinition>(
 			{}, // relationHints removed in ARCH-006
 			executionAdapter,
 			undefined, // schemaName
-			executionAdapter.dialectCapabilities,
+			profile,
 			schemaDefinition,
 			globalPlanOptions,
 			defaultFilters,

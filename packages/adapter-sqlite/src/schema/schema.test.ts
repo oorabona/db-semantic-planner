@@ -11,6 +11,7 @@ import {
 	createSqliteAdapter,
 	generateDDL,
 	introspect,
+	migrateSqlite,
 	openSqliteDatabase,
 } from '../index.js';
 
@@ -99,6 +100,130 @@ describe('SQLite schema feature admission', () => {
 			]),
 			new Map(),
 		);
+
+	it('names its schema diagnostics when a decorator omits the SQLite profile', (test) => {
+		const adapter = Object.create(createSqliteAdapter(open(test)), {
+			dialectCapabilities: { value: undefined },
+		});
+		expect(
+			createOrm({ schema: definition, adapter, unsupportedFeatures: 'error' }),
+		).toBeDefined();
+		const model = modelWithEmployee({
+			...employee,
+			columns: employee.columns.map((column) =>
+				column.name === 'label' ? { ...column, collation: 'NOCASE' } : column,
+			),
+		});
+		expect(() =>
+			createOrm({ model, adapter, unsupportedFeatures: 'error' }),
+		).toThrow(
+			'Unsupported feature "collation" on adapter "sqlite" for "employees.label"',
+		);
+	});
+
+	it('preserves a CHECK expression provider failure during admission', (test) => {
+		const adapter = createSqliteAdapter(open(test));
+		const failure = new RangeError('Schema provider unavailable.');
+		const model = modelWithEmployee({
+			...employee,
+			checkConstraints: [
+				{
+					name: 'unavailable_check',
+					get expression(): string {
+						throw failure;
+					},
+				},
+			],
+		});
+		expect(() =>
+			createOrm({
+				model,
+				adapter,
+				unsupportedFeatures: {
+					default: 'error',
+					overrides: { checkConstraint: 'ignore' },
+				},
+			}),
+		).toThrow(failure);
+	});
+
+	it.each([
+		['ordinary CHECK', {}],
+		['explicit valid CHECK', { notValid: false }],
+		['CHECK with no enum label requirements', { requiresEnumLabels: [] }],
+	] as const)(
+		'admits %s with an ordinary mixed-case BTREE index',
+		(_name, options) => {
+			const database = open({ onTestFinished });
+			const model = modelWithEmployee({
+				...employee,
+				checkConstraints: [{ ...check, ...options }],
+				indexes: [
+					{ name: 'employee_labels', columns: ['label'], method: 'BtReE' },
+				],
+			});
+			for (const statement of generateDDL(model)) database.exec(statement);
+			const orm = createOrm({
+				model,
+				adapter: createSqliteAdapter(database),
+				unsupportedFeatures: 'error',
+			});
+			expect(orm).toBeDefined();
+		},
+	);
+
+	it.each([
+		['NO ACTION', true, 1],
+		['RESTRICT', true, 1],
+		['SET NULL', false, null],
+		['SET DEFAULT', false, 3],
+	] as const)(
+		'admits ON UPDATE %s and observes its effect on stored children',
+		async (onUpdate, rejected, departmentId) => {
+			const database = open({ onTestFinished });
+			const definition = schema(
+				{
+					departments: { id },
+					employees: {
+						id,
+						department_id: { type: 'integer', nullable: true, default: 3 },
+					},
+				},
+				{
+					employees: {
+						foreignKeys: [
+							ref('departments', {
+								columns: ['department_id'],
+								references: ['id'],
+								onUpdate,
+							}),
+						],
+					},
+				},
+			);
+			for (const statement of generateDDL(definition.model))
+				database.exec(statement);
+			database.exec(
+				'INSERT INTO departments VALUES (1), (3); INSERT INTO employees VALUES (1, 1)',
+			);
+			const orm = createOrm({
+				schema: definition,
+				adapter: createSqliteAdapter(database),
+				unsupportedFeatures: 'error',
+			});
+			const update = orm
+				.update('departments')
+				.set({ id: 2 })
+				.where(eq('id', 1))
+				.execute();
+			if (rejected)
+				await expect(update).rejects.toThrow('FOREIGN KEY constraint failed');
+			else await update;
+			expect(await orm.select('employees').all()).toStrictEqual([
+				{ id: 1, department_id: departmentId },
+			]);
+		},
+	);
 
 	it('admits native constraint and index forms and enforces them on SQLite', async (test) => {
 		const database = open(test);
@@ -209,8 +334,101 @@ describe('SQLite schema feature admission', () => {
 					element,
 				}),
 			);
+			expect(() => generateDDL(model)).toThrow();
 		},
 	);
+
+	it.each([
+		['ordinary BTREE', { method: 'BTREE', where: undefined }, 'indexMethod'],
+		[
+			'partial default index',
+			{ method: undefined, where: 'id > 0' },
+			'partialIndex',
+		],
+		['partial btree', { method: 'btree', where: 'id > 0' }, 'partialIndex'],
+	] as const)(
+		'reports the existing diagnostic for %s storage options',
+		(_name, options, feature) => {
+			const adapter = createSqliteAdapter(open({ onTestFinished }));
+			const { name, columns, unique } = partial;
+			const model = modelWithEmployee({
+				...employee,
+				indexes: [
+					{
+						name,
+						columns,
+						unique,
+						...(options.method === undefined ? {} : { method: options.method }),
+						...(options.where === undefined ? {} : { where: options.where }),
+						with: { fillfactor: '70' },
+					},
+				],
+			});
+			expect(() =>
+				createOrm({ model, adapter, unsupportedFeatures: 'error' }),
+			).toThrow(
+				`Unsupported feature "${feature}" on adapter "sqlite" for "active_label"`,
+			);
+		},
+	);
+
+	it.each([
+		['deferred', { deferred: true }],
+		['not valid', { notValid: true }],
+		['not enforced', { notEnforced: true }],
+		[
+			'foreign schema',
+			{ references: { ...cascade.references, schema: 'temp' } },
+		],
+		[
+			'partial delete action',
+			{ onDelete: 'SET NULL', onDeleteColumns: ['label'] },
+		],
+	] as const)(
+		'retains the cascade diagnostic with a %s foreign-key option',
+		(_name, options) => {
+			const adapter = createSqliteAdapter(open({ onTestFinished }));
+			const model = modelWithEmployee({
+				...employee,
+				foreignKeys: [{ ...cascade, ...options }],
+			});
+			expect(() =>
+				createOrm({ model, adapter, unsupportedFeatures: 'error' }),
+			).toThrow(
+				'Unsupported feature "onUpdateFK" on adapter "sqlite" for "employees FK → departments"',
+			);
+			expect(() => generateDDL(model)).toThrow();
+		},
+	);
+
+	it('keeps index storage validation in DDL, comparison and migration', async (test) => {
+		const database = open(test);
+		for (const statement of generateDDL(definition.model))
+			database.exec(statement);
+		database.exec(
+			"INSERT INTO departments VALUES (1); INSERT INTO employees VALUES (1, 1, 'Ada')",
+		);
+		const schemaSql = () =>
+			database
+				.prepare('SELECT name, sql FROM main.sqlite_schema ORDER BY name')
+				.all();
+		const before = schemaSql();
+		const index = { ...partial, method: 'btree', with: { fillfactor: '70' } };
+		const model = modelWithEmployee({ ...employee, indexes: [index] });
+		const message =
+			'SQLite table "employees", "active_label": SQLite supports ordinary column indexes without NULLS NOT DISTINCT, INCLUDE, operator classes or storage options';
+		expect(() => generateDDL(model)).toThrow(message);
+		expect(() => compareSchemata(model, introspect(database))).toThrow(message);
+		for (const mode of ['check', 'apply'] as const) {
+			await expect(
+				migrateSqlite(database, { schema: { ...definition, model } }, { mode }),
+			).rejects.toMatchObject({ code: 'unsupported-change', message });
+		}
+		expect(schemaSql()).toStrictEqual(before);
+		expect(
+			database.prepare('SELECT id, department_id, label FROM employees').all(),
+		).toEqual([{ id: 1, department_id: 1, label: 'Ada' }]);
+	});
 
 	it('reports unsupported SQLite feature uses in family and model order', (test) => {
 		const adapter = createSqliteAdapter(open(test));
@@ -222,7 +440,22 @@ describe('SQLite schema feature admission', () => {
 					'departments',
 					{
 						...department,
-						columns: [{ ...department.columns[0]!, collation: 'NOCASE' }],
+						columns: [
+							{
+								...department.columns[0]!,
+								name: 'zone',
+								collation: 'NOCASE',
+								comment: 'Department zone',
+							},
+							{ ...department.columns[0]!, collation: 'RTRIM' },
+						],
+						policies: [
+							{
+								name: 'department_readers',
+								command: 'SELECT',
+								using: 'id > 0',
+							},
+						],
 					},
 				],
 				[
@@ -270,6 +503,9 @@ describe('SQLite schema feature admission', () => {
 				'[dbsp] Unsupported feature "partition" on adapter "sqlite" for "employees"',
 			],
 			[
+				'[dbsp] Unsupported feature "comment" on adapter "sqlite" for "departments.zone (column)"',
+			],
+			[
 				'[dbsp] Unsupported feature "comment" on adapter "sqlite" for "employees (table)"',
 			],
 			[
@@ -283,6 +519,9 @@ describe('SQLite schema feature admission', () => {
 			],
 			[
 				'[dbsp] Unsupported feature "identity" on adapter "sqlite" for "employees.id"',
+			],
+			[
+				'[dbsp] Unsupported feature "collation" on adapter "sqlite" for "departments.zone"',
 			],
 			[
 				'[dbsp] Unsupported feature "collation" on adapter "sqlite" for "departments.id"',
@@ -304,6 +543,9 @@ describe('SQLite schema feature admission', () => {
 			],
 			[
 				'[dbsp] Unsupported feature "indexNullsNotDistinct" on adapter "sqlite" for "active_label"',
+			],
+			[
+				'[dbsp] Unsupported feature "rowLevelSecurity" on adapter "sqlite" for "departments"',
 			],
 			[
 				'[dbsp] Unsupported feature "rowLevelSecurity" on adapter "sqlite" for "employees"',

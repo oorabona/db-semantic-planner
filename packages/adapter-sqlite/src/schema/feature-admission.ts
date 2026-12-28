@@ -81,8 +81,9 @@ function* unsupportedDeclarations(
 						yield `${tableName}.${check.name}`;
 						continue;
 					}
+					const expression = check.expression;
 					try {
-						renderCheck(check.expression);
+						renderCheck(expression);
 					} catch {
 						yield `${tableName}.${check.name}`;
 					}

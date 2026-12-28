@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
 import { isNull } from './filters.js';
 import { createHookManager } from './hooks.js';
+import { UnsupportedFeatureError } from './negotiate-features.js';
 import { createOrm } from './orm.js';
 import { schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
@@ -208,6 +209,103 @@ describe('dialectCapabilities', () => {
 			expect(admission).toHaveBeenCalledWith(
 				model,
 				adapter.dialectCapabilities,
+			);
+		});
+
+		it('admits a schema through a legacy adapter without a profile', () => {
+			const { dialectCapabilities: _profile, ...operations } =
+				createMockAdapter();
+			expect(
+				createOrm({ model, adapter: operations, unsupportedFeatures: 'error' }),
+			).toBeDefined();
+		});
+
+		it('uses the root admission for derived scopes and reads the live profile once', async (test) => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			test.onTestFinished(() => warn.mockRestore());
+			const custom = createMockAdapter();
+			const readProfile = vi.fn(() => POSTGRESQL_CAPABILITIES);
+			Object.defineProperty(custom, 'dialectCapabilities', {
+				get: readProfile,
+			});
+			const admission = vi.fn(() => ({
+				adapter: 'custom',
+				unsupported: [{ feature: 'extension', element: 'vector' }],
+			}));
+			const transactionScope = Object.create(custom, {
+				inTransaction: { value: true },
+			});
+			Object.assign(custom, {
+				capabilities: {
+					...custom.capabilities,
+					supportsTransactions: true,
+					supportsPinnedConnections: true,
+				},
+				schemaFeatureAdmission: admission,
+				withSchema: () => custom,
+				transaction: (callback) => callback(transactionScope),
+				withPinnedConnection: (callback) => callback(custom),
+			});
+			const orm = createOrm({ model, adapter: custom });
+			expect(orm.withSchema('tenant')).toBeDefined();
+			expect(
+				await orm.transaction(async (scoped) => scoped.inTransaction),
+			).toBe(true);
+			expect(
+				await orm.withPinnedConnection(async (scoped) => scoped.inTransaction),
+			).toBe(false);
+			expect(readProfile).toHaveBeenCalledTimes(1);
+			expect(admission).toHaveBeenCalledTimes(1);
+			expect(warn.mock.calls).toStrictEqual([
+				[
+					'[dbsp] Unsupported feature "extension" on adapter "custom" for "vector"',
+				],
+			]);
+		});
+
+		it('does not publish warning overrides until an adapter iterable succeeds', (test) => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			test.onTestFinished(() => warn.mockRestore());
+			const failure = new RangeError('Schema provider unavailable.');
+			let fail = true;
+			const unsupported = {
+				*[Symbol.iterator]() {
+					yield { feature: 'extension', element: 'vector' };
+					expect(warn).not.toHaveBeenCalled();
+					if (fail) throw failure;
+				},
+			};
+			const adapter = Object.assign(createMockAdapter(), {
+				schemaFeatureAdmission: () => ({ adapter: 'custom', unsupported }),
+			});
+			const options = {
+				model,
+				adapter,
+				unsupportedFeatures: {
+					default: 'error',
+					overrides: { extension: 'warning' },
+				},
+			};
+			expect(() => createOrm(options)).toThrow(failure);
+			expect(warn).not.toHaveBeenCalled();
+			expect(
+				createOrm({ model, adapter, unsupportedFeatures: 'ignore' }),
+			).toBeDefined();
+			expect(warn).not.toHaveBeenCalled();
+			fail = false;
+			createOrm(options);
+			expect(warn.mock.calls).toStrictEqual([
+				[
+					'[dbsp] Unsupported feature "extension" on adapter "custom" for "vector"',
+				],
+			]);
+			expect(() =>
+				createOrm({ model, adapter, unsupportedFeatures: 'error' }),
+			).toThrow(UnsupportedFeatureError);
+			expect(() =>
+				createOrm({ model, adapter, unsupportedFeatures: 'error' }),
+			).toThrow(
+				'Unsupported feature "extension" on adapter "custom" for "vector"',
 			);
 		});
 

@@ -72,6 +72,7 @@ it.each(['live', 'captured', 'live without a captured'])(
 		const restricted = {
 			supportsDDLEnumTypes: false,
 			supportsDDLExtensions: false,
+			name: 'RestrictedPg',
 		};
 		const adapter =
 			mode === 'captured'
@@ -106,21 +107,60 @@ it.each(['live', 'captured', 'live without a captured'])(
 		).toThrow(
 			expect.objectContaining({
 				name: 'UnsupportedFeatureError',
-				adapter: 'postgresql',
+				adapter: 'RestrictedPg',
 				feature: 'enum',
 				element: 'mood',
 			}),
 		);
 		expect(warn).not.toHaveBeenCalled();
-		createOrm({ schema: definition, adapter });
+		const orm = createOrm({ schema: definition, adapter });
 		expect(warn.mock.calls).toStrictEqual([
-			['[dbsp] Unsupported feature "enum" on adapter "postgresql" for "mood"'],
 			[
-				'[dbsp] Unsupported feature "extension" on adapter "postgresql" for "hstore"',
+				'[dbsp] Unsupported feature "enum" on adapter "RestrictedPg" for "mood"',
 			],
+			[
+				'[dbsp] Unsupported feature "extension" on adapter "RestrictedPg" for "hstore"',
+			],
+		]);
+		const { sql, params } = orm.select('employees').where(eq('id', 11)).dump();
+		expect([sql, params]).toStrictEqual([
+			'SELECT employees.* FROM employees WHERE employees.id = $1',
+			[11],
 		]);
 	},
 );
+
+it('uses a permissive captured PostgreSQL profile over a restrictive live one', () => {
+	const definition = schema(
+		{ employees: { id: 'integer' } },
+		undefined,
+		undefined,
+		{
+			enums: { mood: ['ok'] },
+			extensions: [{ name: 'hstore', schema: 'public' }],
+		},
+	);
+	const original = createPgCompileOnlyAdapter({ model: definition.model });
+	const adapter = Object.assign(
+		withDialect(original, {
+			supportsDDLEnumTypes: false,
+			supportsDDLExtensions: false,
+		}),
+		{
+			captureCompiler: (captureModel) => original.captureCompiler(captureModel),
+		},
+	);
+	const orm = createOrm({
+		schema: definition,
+		adapter,
+		unsupportedFeatures: 'error',
+	});
+	const { sql, params } = orm.select('employees').where(eq('id', 11)).dump();
+	expect([sql, params]).toStrictEqual([
+		'SELECT employees.* FROM employees WHERE employees.id = $1',
+		[11],
+	]);
+});
 
 const coverageDb = schema({
 	jobs: { id: 'integer' },

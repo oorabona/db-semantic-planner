@@ -92,10 +92,12 @@ fractional places with SQLite's millisecond precision.
 ## Check schema features in strict mode
 
 Pass `unsupportedFeatures: 'error'` to `createOrm` to stop on the first
-unsupported declaration. SQLite accepts ordinary table CHECK constraints,
-explicit BINARY collations, ordinary BTREE and partial indexes, and native
-foreign-key update actions. For example, open an ORM with a partial unique
-index that applies to employees with a positive ID.
+feature diagnostic from the adapter. `generateDDL` also checks DDL declarations
+and expression shape. SQLite validates the generated SQL when it executes.
+SQLite accepts ordinary table
+CHECK constraints, explicit BINARY collations, ordinary BTREE and partial
+indexes, and native foreign-key update actions. For example, open an ORM with
+a partial unique index that applies to employees with a positive ID.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';

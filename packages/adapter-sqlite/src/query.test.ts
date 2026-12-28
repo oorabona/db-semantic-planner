@@ -2017,33 +2017,35 @@ test('refuses target reads in multi-row conflict predicates before preparing SQL
 	}
 });
 
+function collatedChoiceModel(collation: string) {
+	const definition = schema({
+		choices: {
+			id: { type: 'integer', primaryKey: true },
+			label: { type: 'text', unique: true },
+			note: 'text',
+		},
+	});
+	const table = definition.model.tables.get('choices')!;
+	return new ModelIRImpl(
+		new Map([
+			[
+				'choices',
+				{
+					...table,
+					columns: table.columns.map((column) =>
+						column.name === 'label' ? { ...column, collation } : column,
+					),
+				},
+			],
+		]),
+		new Map(),
+	);
+}
+
 test('uses binary equality for a declared BINARY conflict key', async () => {
 	const database = openSqliteDatabase();
 	try {
-		const definition = schema({
-			choices: {
-				id: { type: 'integer', primaryKey: true },
-				label: { type: 'text', unique: true },
-				note: 'text',
-			},
-		});
-		const table = definition.model.tables.get('choices')!;
-		const model = new ModelIRImpl(
-			new Map([
-				[
-					'choices',
-					{
-						...table,
-						columns: table.columns.map((column) =>
-							column.name === 'label'
-								? { ...column, collation: 'BiNaRy' }
-								: column,
-						),
-					},
-				],
-			]),
-			new Map(),
-		);
+		const model = collatedChoiceModel('BiNaRy');
 		for (const statement of generateDDL(model)) database.exec(statement);
 		database.exec(
 			"INSERT INTO choices VALUES (1, 'a', 'Old'), (2, 'A', 'Upper')",
@@ -2080,6 +2082,32 @@ test('uses binary equality for a declared BINARY conflict key', async () => {
 	} finally {
 		database.close();
 	}
+});
+
+test('refuses a declared NOCASE conflict key even if schema diagnostics are ignored', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		"CREATE TABLE choices (id INTEGER PRIMARY KEY, label TEXT COLLATE NOCASE UNIQUE NOT NULL, note TEXT); INSERT INTO choices VALUES (1, 'a', 'Old');",
+	);
+	const orm = createOrm({
+		model: collatedChoiceModel('NOCASE'),
+		adapter: createSqliteAdapter(database),
+		unsupportedFeatures: 'ignore',
+	});
+	await expect(
+		orm
+			.upsert('choices')
+			.values({ id: 2, label: 'A', note: 'New' })
+			.onConflict(['label'])
+			.doUpdate({ note: 'New' })
+			.execute(),
+	).rejects.toThrow(
+		'Use a conflict key whose columns have the same equality rules on SQLite and PostgreSQL.',
+	);
+	expect(await orm.select('choices').all()).toStrictEqual([
+		{ id: 1, label: 'a', note: 'Old' },
+	]);
 });
 
 test('requires a complete and safely encoded conflict target before preparing SQL', async () => {

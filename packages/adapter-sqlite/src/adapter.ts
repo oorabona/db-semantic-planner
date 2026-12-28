@@ -8,6 +8,7 @@ import type {
 	CompileOptions,
 	CteQueryIntent,
 	DeleteIntent,
+	DialectCapabilities,
 	Dump,
 	DumpMeta,
 	InsertIntent,
@@ -72,9 +73,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	readonly capabilities = capabilities;
 	readonly dialectCapabilities = SQLITE_CAPABILITIES;
 
-	schemaFeatureAdmission(model: ModelIR) {
+	schemaFeatureAdmission(model: ModelIR, profile?: DialectCapabilities) {
 		return {
-			adapter: this.dialectCapabilities.name,
+			adapter: profile?.name ?? SQLITE_CAPABILITIES.name,
 			unsupported: unsupportedSqliteSchemaFeatures(model),
 		};
 	}
