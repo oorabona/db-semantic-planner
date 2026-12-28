@@ -1459,6 +1459,7 @@ it('executes typed writes and membership above the SQLite host parameter limit',
 
 it('preserves typed JSONB and list predicates across both engines', async (test) => {
 	const definition = schema({
+		document_archive: { id: 'integer', document: 'jsonb' },
 		documents: {
 			id: { type: 'integer', primaryKey: true },
 			document: { type: 'jsonb', nullable: true },
@@ -1478,7 +1479,8 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 	test.onTestFinished(() => client.release(true));
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
-	await client.query(`CREATE TEMP TABLE documents (
+	await client.query(`CREATE TEMP TABLE document_archive (id integer, document jsonb);
+	CREATE TEMP TABLE documents (
 		id integer PRIMARY KEY, document jsonb, raw json, items text[], desired text[],
 		counts bigint[], numbers integer[], small smallint[], uuids uuid[],
 		key text, active boolean, amount numeric(30,4)
@@ -1969,6 +1971,22 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		await expect(nullKey.columns([object.as('value')]).all()).rejects.toThrow(
 			orm === pg ? /field name must not be null/ : /labels must be TEXT/,
 		);
+		const archived = orm
+			.withCte('picked')
+			.as(
+				read
+					.columns(['id', 'document'])
+					.where(and(same, rangeContains('items', param(['A'])))),
+			)
+			.query((from) =>
+				from
+					.insert('document_archive')
+					.from('picked', { columns: ['id', 'document'] })
+					.returning(['id']),
+			);
+		expect(
+			(await archived.execute()).sort((left, right) => left.id - right.id),
+		).toStrictEqual(rows(1, 6));
 		const update = orm
 			.update('documents')
 			.set({ key: 'updated' })
