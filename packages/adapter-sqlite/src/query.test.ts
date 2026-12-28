@@ -3,6 +3,7 @@ import {
 	array,
 	batchValues,
 	cast,
+	col,
 	createHookManager,
 	createOrm,
 	eq,
@@ -338,6 +339,9 @@ test('keeps bound JSON with expression-shaped keys and list cells opaque', async
 			.execute();
 		const query = orm.select('employees').where(inArray('id', [1, 2]));
 		expect(await query.all()).toStrictEqual([{ id: 1, data, tags: ['staff'] }]);
+		expect(() => orm.select('employees').distinct().dump()).toThrow(
+			'DISTINCT on jsonb output "data"',
+		);
 	} finally {
 		database.close();
 	}
@@ -364,6 +368,340 @@ test('refuses a borrowed handle with foreign keys disabled and a later UTF-16 se
 		await expect(orm.select('employees').orderBy('name').all()).rejects.toThrow(
 			'Use a UTF-8 SQLite database',
 		);
+	} finally {
+		database.close();
+	}
+});
+
+test('reads actual star columns and keeps adjacent named outputs aligned', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (note TEXT, ticket INTEGER, id INTEGER, Name TEXT);
+			INSERT INTO employees VALUES ('extra', 9007199254740993, 1, 'Ada');
+		`);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer', name: 'text' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const { id } = orm.tables.employees;
+		const row = {
+			note: 'extra',
+			ticket: 9007199254740993n,
+			id: 1,
+			name: 'Ada',
+		};
+		const empty = read.columns([]);
+		const repeated = read.columns(['*', '*']);
+		const before = read.columns([id.as('employeeId'), '*']);
+		const after = read.columns(['*', id.as('employeeId')]);
+		expect(read.dump().sql).toBe(
+			'SELECT "employees".* FROM "main"."employees"',
+		);
+		expect(empty.dump().sql).toBe('SELECT * FROM "main"."employees"');
+		expect(repeated.dump().sql).toBe(
+			'SELECT "employees".* FROM "main"."employees"',
+		);
+		expect(before.dump().sql).toBe(
+			'SELECT "employees"."id" AS "employeeId", "employees".* FROM "main"."employees"',
+		);
+		expect(after.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "employeeId" FROM "main"."employees"',
+		);
+		for (const query of [read, empty, repeated, before, after]) {
+			expect(query.dump().params).toStrictEqual([]);
+		}
+		expect(await read.all()).toStrictEqual([row]);
+		expect(await empty.all()).toStrictEqual([row]);
+		expect(await repeated.all()).toStrictEqual([row]);
+		const uniqueRows = read.distinct().orderBy('id');
+		expect(uniqueRows.dump().sql).toBe(
+			'SELECT DISTINCT "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(uniqueRows.dump().params).toStrictEqual([]);
+		expect(await uniqueRows.all()).toStrictEqual([row]);
+		const beforeRows = await before.all();
+		const afterRows = await after.all();
+		expect(beforeRows).toStrictEqual([{ employeeId: 1, ...row }]);
+		expect(afterRows).toStrictEqual([{ ...row, employeeId: 1 }]);
+		expect(Object.keys(beforeRows[0]!)).toStrictEqual([
+			'employeeId',
+			'note',
+			'ticket',
+			'id',
+			'name',
+		]);
+		expect(Object.keys(afterRows[0]!)).toStrictEqual([
+			'note',
+			'ticket',
+			'id',
+			'name',
+			'employeeId',
+		]);
+		const duplicate = read.columns(['*', id.as('note')]);
+		await expect(duplicate.all()).rejects.toThrow(
+			'Duplicate SQLite output "note". Use a different column alias.',
+		);
+		await expect(duplicate.where(eq('id', 99)).all()).rejects.toThrow(
+			'Duplicate SQLite output "note". Use a different column alias.',
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('decodes named view outputs by position without a declared SQLite origin', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE start_dates (hire_date TEXT);
+			INSERT INTO start_dates VALUES ('2026-12-28');
+			CREATE VIEW employee_summary AS
+			SELECT CAST(9007199254740993 AS INTEGER) AS id, (2 > 1) AS active, hire_date AS hired FROM start_dates;
+		`);
+		const orm = createOrm({
+			schema: schema({
+				employee_summary: { id: 'bigint', active: 'boolean', hired: 'date' },
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const { id, hired } = orm.tables.employee_summary;
+		const read = orm
+			.select('employee_summary')
+			.columns([
+				hired.as('startDate'),
+				'active',
+				id.as('employeeId'),
+				id.as('employeeId'),
+			]);
+		expect(read.dump().sql).toBe(
+			'SELECT "employee_summary"."hired" AS "startDate", "employee_summary"."active", "employee_summary"."id" AS "employeeId" FROM "main"."employee_summary"',
+		);
+		expect(read.dump().params).toStrictEqual([]);
+		expect(await read.all()).toStrictEqual([
+			{
+				startDate: new Date(2026, 11, 28),
+				active: true,
+				employeeId: 9007199254740993n,
+			},
+		]);
+		const mixed = orm
+			.select('employee_summary')
+			.columns([
+				col('hired', 'startDate'),
+				'*',
+				'*',
+				id.as('employeeId'),
+				id.as('employeeNumber'),
+			]);
+		expect(mixed.dump().sql).toBe(
+			'SELECT "employee_summary"."hired" AS "startDate", "employee_summary".*, "employee_summary"."id" AS "employeeId", "employee_summary"."id" AS "employeeNumber" FROM "main"."employee_summary"',
+		);
+		expect(mixed.dump().params).toStrictEqual([]);
+		expect(await mixed.all()).toStrictEqual([
+			{
+				startDate: new Date(2026, 11, 28),
+				id: 9007199254740993n,
+				active: true,
+				hired: new Date(2026, 11, 28),
+				employeeId: 9007199254740993n,
+				employeeNumber: 9007199254740993n,
+			},
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('rejects duplicate keys visible when preparing the read', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const observe = vi.fn(() => 'extra');
+		database.function('observe_note', observe);
+		database.exec(
+			'CREATE VIEW employees AS SELECT 1 AS id, observe_note() AS note',
+		);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm
+			.select('employees')
+			.columns(['*', orm.tables.employees.id.as('note')]);
+		await expect(read.all()).rejects.toThrow('Duplicate SQLite output "note".');
+		expect(observe).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+test('decodes the source and alias emitted for a named output', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (name TEXT, "employees.name" TEXT);
+			INSERT INTO employees VALUES ('2026-12-28', '2026-12-31');
+		`);
+		const model = schema({
+			employees: { name: 'text', 'employees.name': 'date' },
+		});
+		const orm = createOrm({
+			schema: model,
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const qualified = read.columns([orm.tables.employees.name.as('shown')]);
+		const bare = read.columns([exprRef('name').as('')]);
+		const dotted = read.columns(['employees.name']);
+		expect(qualified.dump().sql).toBe(
+			'SELECT "employees"."name" AS "shown" FROM "main"."employees"',
+		);
+		expect(bare.dump().sql).toBe('SELECT "name" FROM "main"."employees"');
+		expect(dotted.dump().sql).toBe(
+			'SELECT "employees"."employees.name" FROM "main"."employees"',
+		);
+		for (const query of [qualified, bare, dotted]) {
+			expect(query.dump().params).toStrictEqual([]);
+		}
+		expect(await qualified.all()).toStrictEqual([{ shown: '2026-12-28' }]);
+		expect(await bare.all()).toStrictEqual([{ name: '2026-12-28' }]);
+		expect(await dotted.all()).toStrictEqual([
+			{ 'employees.name': new Date(2026, 11, 31) },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('reads the implicit wildcard emitted for an empty expression list', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(
+			'CREATE TABLE employees (id INTEGER); INSERT INTO employees VALUES (1)',
+		);
+		const { model } = schema({ employees: { id: 'integer' } });
+		const adapter = createSqliteAdapter(database);
+		const report = plan(
+			{
+				type: 'select',
+				from: 'employees',
+				select: { type: 'expressions', columns: [] },
+			},
+			model,
+		);
+		const query = adapter.compile(report, { model });
+		expect(query.sql).toBe('SELECT * FROM "main"."employees"');
+		expect(query.parameters).toStrictEqual([]);
+		expect(await adapter.execute(query)).toStrictEqual([{ id: 1 }]);
+
+		const repeated = plan(
+			{
+				type: 'select',
+				from: 'employees',
+				select: {
+					type: 'expressions',
+					columns: [
+						{ kind: 'column', column: '*' },
+						{ kind: 'column', column: '*', as: '' },
+					],
+				},
+			},
+			model,
+		);
+		expect(() => adapter.compile(repeated, { model })).toThrow(
+			'More than one SQLite wildcard target. Select * once.',
+		);
+	} finally {
+		database.close();
+	}
+});
+
+test('orders a projected alias by its own column on either side of a wildcard', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (note INTEGER, id INTEGER);
+			INSERT INTO employees VALUES (1, 20), (2, 10);
+		`);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const alias = orm.tables.employees.id.as('Note');
+		const before = read.columns([alias, '*']).orderBy('Note');
+		const after = read.columns(['*', alias]).orderBy('Note');
+		expect(await before.all()).toStrictEqual([
+			{ Note: 10, note: 2n, id: 10 },
+			{ Note: 20, note: 1n, id: 20 },
+		]);
+		expect(await after.all()).toStrictEqual([
+			{ note: 2n, id: 10, Note: 10 },
+			{ note: 1n, id: 20, Note: 20 },
+		]);
+		expect(before.dump().sql).toBe(
+			'SELECT "employees"."id" AS "Note", "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(after.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "Note" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(before.dump().params).toStrictEqual([]);
+		expect(after.dump().params).toStrictEqual([]);
+	} finally {
+		database.close();
+	}
+});
+
+test('orders a mixed projection by either of two differently cased declared outputs', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE employees (note INTEGER, id INTEGER);
+			INSERT INTO employees VALUES (1, 20), (2, 10);
+		`);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer', note: 'integer' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('employees');
+		const { id, note } = orm.tables.employees;
+		const before = read.columns([id.as('Note'), '*']).orderBy('Note');
+		const after = read.columns(['*', id.as('Note')]).orderBy('Note');
+		const physical = read.columns(['*', id.as('Note')]).orderBy(note);
+		const byAlias = [
+			{ Note: 10, note: 2, id: 10 },
+			{ Note: 20, note: 1, id: 20 },
+		];
+		expect(await before.all()).toStrictEqual(byAlias);
+		expect(await after.all()).toStrictEqual(byAlias);
+		expect(await physical.all()).toStrictEqual([
+			{ note: 1, id: 20, Note: 20 },
+			{ note: 2, id: 10, Note: 10 },
+		]);
+		expect(before.dump().sql).toBe(
+			'SELECT "employees"."id" AS "Note", "employees".* FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(after.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "Note" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(physical.dump().sql).toBe(
+			'SELECT "employees".*, "employees"."id" AS "Note" FROM "main"."employees" ORDER BY "employees"."note" ASC NULLS LAST',
+		);
+		for (const query of [before, after, physical]) {
+			expect(query.dump().params).toStrictEqual([]);
+		}
+		const dotted = read
+			.columns(['*', exprRef('id').as('employees.note')])
+			.orderBy(note);
+		expect(dotted.dump().sql).toBe(
+			'SELECT "employees".*, "id" AS "employees.note" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+		);
+		expect(dotted.dump().params).toStrictEqual([]);
+		expect(await dotted.all()).toStrictEqual([
+			{ note: 2, id: 10, 'employees.note': 10 },
+			{ note: 1, id: 20, 'employees.note': 20 },
+		]);
 	} finally {
 		database.close();
 	}

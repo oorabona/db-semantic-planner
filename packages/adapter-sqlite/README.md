@@ -58,6 +58,33 @@ A translated `now()` uses SQLite's statement clock, so two writes in one
 transaction can receive different times. Generated clock values use six
 fractional places with SQLite's millisecond precision.
 
+## Read rows
+
+A wildcard returns the columns SQLite includes in `SELECT *`. The adapter
+matches values to columns by position, and JavaScript determines the
+enumeration order of the returned object's keys. Fields absent from the ORM
+schema keep their native SQLite values, including `bigint` for integers. Use
+`columns(['id', 'name'])` to return only the named fields. If the adapter reports
+that a table changed while a read was starting, run the read again.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec("CREATE TABLE employees (note TEXT, id INTEGER, name TEXT); INSERT INTO employees VALUES ('new', 1, 'Ada');");
+  const orm = createOrm({
+    schema: schema({ employees: { id: 'integer', name: 'text' } }),
+    adapter: createSqliteAdapter(database),
+  });
+  console.log(await orm.select('employees').first());
+  // { note: 'new', id: 1, name: 'Ada' }
+} finally {
+  database.close();
+}
+```
+
 ## Migrate a database
 
 Use `migrateSqlite` with the definition you pass to `createOrm`. Check reads
@@ -107,7 +134,8 @@ table, pass its exact physical name in `allowDropTables`. For a retired column o
 a declared table, pass its exact `table` and `column` in `allowDropColumns`.
 For operations that remove rows or column values, review the reported losses,
 then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
-Apply refuses if the plan with data losses has changed.
+Use the same adapter build for check and apply, and check again after
+rebuilding or upgrading. Apply refuses if the plan with data losses has changed.
 On an existing table, adding or removing a column named `rowid`, `oid`, or
 `_rowid_` is refused because it can change which field an existing definition
 reads.
