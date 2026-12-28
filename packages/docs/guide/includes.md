@@ -4,7 +4,7 @@ title: Relations & Includes
 
 # Relations and Includes
 
-Includes are the mechanism for eager-loading related records in a single round-trip. You declare which relations to load; the planner chooses the optimal SQL strategy automatically.
+Includes load related records in a single round trip. You declare which relations to load, and the adapter chooses how to read them.
 
 ---
 
@@ -314,11 +314,13 @@ To act on the latest hierarchy and keep it unchanged until the transaction ends,
 
 ---
 
-## How the Planner Chooses a Strategy
+<a id="how-the-planner-chooses-a-strategy"></a>
+
+## How PostgreSQL Chooses a Strategy
 
 Nested includes keep their parent's resolved strategy; mixed strategies and includes nested under a CTE are refused (#894).
 
-The planner picks the SQL strategy from the query shape by default:
+PostgreSQL picks the SQL strategy from the requested shape by default:
 
 | Strategy | When used | Notes |
 |----------|-----------|-------|
@@ -330,8 +332,8 @@ Inspect the chosen strategy at any time with `dump()`:
 
 ```typescript
 const dump = orm.select('users').include('posts').dump();
-console.log(dump.plan?.decisions);
-// [{ type: 'include-strategy', context: { relation: 'posts', ... }, choice: 'json_agg', reasoning: '...', ... }]
+const include = dump.plan?.decisions.find((decision) => decision.type === 'include-strategy');
+console.log(include?.choice); // json_agg
 ```
 
 If the planner emits a performance warning (e.g., potential N+1), it appears in `dump.plan?.warnings`.

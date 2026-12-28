@@ -141,6 +141,7 @@ export {
 	type PlanScope,
 	planInScope,
 	type RecursivePlanReport,
+	selectDeclaredIncludeStrategy,
 	validateIncludeInput,
 	validateIncludeOptions,
 	validateIncludeOrdering,

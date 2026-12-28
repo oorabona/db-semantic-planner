@@ -85,6 +85,281 @@ const nodeRelations = schema({
 	},
 });
 
+describe('compiler choices for ordinary relation reads', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const model = schema({
+		users: { id },
+		posts: {
+			id,
+			authorId: ref('users', { unique: true, as: 'author', inverse: 'posts' }),
+		},
+		comments: {
+			id,
+			postId: ref('posts', { unique: true, as: 'post', inverse: 'comments' }),
+		},
+		notes: { id: 'integer', authorId: 'integer' },
+		incoming: { id: 'integer' },
+	});
+	let client: PoolClient;
+	beforeAll(async () => {
+		client = await (await getTestPool()).connect();
+		await client.query(`BEGIN;
+			CREATE TEMP TABLE users (id integer primary key);
+			CREATE TEMP TABLE posts (id integer primary key, "authorId" integer);
+			CREATE TEMP TABLE comments (id integer primary key, "postId" integer);
+			CREATE TEMP TABLE notes (id integer, author_id integer);
+			CREATE TEMP TABLE incoming (id integer);
+			INSERT INTO users VALUES (1), (2);
+			INSERT INTO posts VALUES (10, 1), (11, 2);
+			INSERT INTO comments VALUES (20, 10);
+			INSERT INTO notes VALUES (30, 2);`);
+	});
+	afterAll(async () => {
+		if (client) {
+			try {
+				await client.query('ROLLBACK');
+			} finally {
+				client.release();
+			}
+		}
+	});
+
+	const adapter = () =>
+		createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' });
+	const preferJoin = (pg: ReturnType<typeof adapter>) =>
+		vi
+			.spyOn(pg, 'resolveIncludeStrategy')
+			.mockImplementation(({ requested }) => ({
+				strategy: requested?.strategy ?? 'join',
+				reason: requested?.reason ?? 'compiler preference',
+				alternatives: ['json_agg', 'lateral', 'join'],
+			}));
+	const jsonAuthor = `SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.users AS __t__ WHERE __t__.id = posts."authorId"), '[]'::json) AS author_json FROM pg_temp.posts WHERE posts.id = $1`;
+	const joinAuthor =
+		'SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1';
+	const authoredRow = [{ id: 10, authorId: 1, author: { id: 1 } }];
+
+	it('uses the strategy once per nested include in a dump and a hooked read', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const observed = vi.fn();
+		const orm = createOrm({
+			schema: model,
+			adapter: pg,
+			hooks: createHookManager().afterQuery(({ sql, parameters }) =>
+				observed(sql, parameters),
+			),
+		});
+		const query = orm.select('users').include('posts.comments').orderBy('id');
+		const expectedSql =
+			'SELECT users.*, posts.id AS "posts.id", posts."authorId" AS "posts.authorId", posts.id AS __dbsp_presence_posts, comments.id AS "posts.comments.id", comments."postId" AS "posts.comments.postId", comments.id AS "__dbsp_presence_posts.comments" FROM pg_temp.users LEFT JOIN pg_temp.posts AS posts ON users.id = posts."authorId" LEFT JOIN pg_temp.comments AS comments ON posts.id = comments."postId" ORDER BY users.id ASC';
+		const expectedRequests = [
+			['include[0]', 'posts', undefined],
+			[
+				'include[0].include[0]',
+				'posts.comments',
+				{ strategy: 'join', output: 'nested' },
+			],
+		];
+		const requests = () =>
+			answer.mock.calls.map(([request]) => [
+				request.intentPath,
+				request.relationPath,
+				request.parent,
+			]);
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([expectedSql, []]);
+		expect(
+			dump.plan?.decisions.filter((entry) => entry.type === 'include-strategy'),
+		).toEqual([
+			{
+				id: 'includestrategy-001',
+				type: 'include-strategy',
+				choice: 'join',
+				reasoning:
+					'Relation users.posts (hasOne, cardinality: one) - using join selected by compiler preference',
+				alternatives: [],
+				context: { intentPath: 'include[0]', nodeId: 'include[0]' },
+			},
+			{
+				id: 'includestrategy-002',
+				type: 'include-strategy',
+				choice: 'join',
+				reasoning:
+					'Relation posts.comments (hasOne, cardinality: one) - using join selected by compiler preference',
+				alternatives: [],
+				context: {
+					intentPath: 'include[0].include[0]',
+					nodeId: 'include[0].include[0]',
+				},
+			},
+		]);
+		expect(requests()).toEqual(expectedRequests);
+		answer.mockClear();
+		expect(await query.all()).toEqual([
+			{
+				id: 1,
+				posts: { id: 10, authorId: 1, comments: { id: 20, postId: 10 } },
+			},
+			{ id: 2, posts: { id: 11, authorId: 2, comments: null } },
+		]);
+		expect(observed.mock.calls).toEqual([[expectedSql, []]]);
+		expect(requests()).toEqual(expectedRequests);
+	});
+
+	it('reuses a supplied plan and asks the receiving compiler in a CTE scope', async () => {
+		const issuer = adapter();
+		const issuingOrm = createOrm({ schema: model, adapter: issuer });
+		const receiver = adapter();
+		const answer = preferJoin(receiver);
+		const receivingOrm = createOrm({ schema: model, adapter: receiver });
+		const read = issuingOrm
+			.select('posts')
+			.include('author')
+			.where(eq('id', 10));
+		const plan = read.plan();
+		const stored = receiver.compile(plan, { model: model.model });
+		expect([stored.sql, stored.parameters]).toEqual([jsonAuthor, [10]]);
+		expect(answer).not.toHaveBeenCalled();
+		const dialectCapabilities = {
+			...issuer.dialectCapabilities,
+			supportsJsonAgg: false,
+		};
+		expect(() =>
+			receiver.compile(plan, { model: model.model, dialectCapabilities }),
+		).toThrow(
+			'JSON aggregation for relation includes not supported by this adapter',
+		);
+		expect(answer).not.toHaveBeenCalled();
+		expect(await read.all()).toEqual(authoredRow);
+
+		const cte = receivingOrm
+			.withCte('ids')
+			.fromUnnest({ id: [10] }, { id: 'int4' })
+			.query(read);
+		const expectedSql =
+			'WITH ids AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.*, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $2';
+		const dump = cte.dump();
+		expect([dump.sql, dump.params]).toEqual([expectedSql, [[10], 10]]);
+		expect(answer).toHaveBeenCalledTimes(1);
+		answer.mockClear();
+		expect(await cte.execute()).toEqual(authoredRow);
+		expect(answer).toHaveBeenCalledTimes(1);
+
+		const override = read.withPlanOptions({ dialectCapabilities });
+		const overridden = override.dump();
+		expect([overridden.sql, overridden.params]).toEqual([joinAuthor, [10]]);
+		expect(await override.all()).toEqual(authoredRow);
+
+		if (!plan.intent) throw new Error('Expected the authored read');
+		answer.mockClear();
+		const direct = receiver.compile(
+			{ query: plan.intent },
+			{ model: model.model },
+		);
+		expect([direct.sql, direct.parameters]).toEqual([joinAuthor, [10]]);
+		const directWithOverride = receiver.compile(
+			{ query: plan.intent },
+			{ model: model.model, dialectCapabilities },
+		);
+		expect([directWithOverride.sql, directWithOverride.parameters]).toEqual([
+			joinAuthor,
+			[10],
+		]);
+		expect(answer.mock.calls.map(([, override]) => override)).toEqual([
+			undefined,
+			dialectCapabilities,
+		]);
+	});
+
+	it('asks for strategies in flat set operands and a write source compiled from an intent', async () => {
+		const pg = adapter();
+		const answer = preferJoin(pg);
+		const flat = (id: number): QueryIntent => ({
+			type: 'select',
+			from: 'posts',
+			select: { type: 'fields', fields: ['id', 'authorId'] },
+			include: [{ relation: 'author', strategy: 'flat' }],
+			where: eq('id', id),
+		});
+		const set = pg.compileSetOperation(
+			{
+				kind: 'setOperation',
+				op: 'union',
+				all: true,
+				left: flat(10),
+				right: flat(11),
+				orderBy: [{ field: 'id', direction: 'asc' }],
+			},
+			model.model,
+		);
+		expect([set.sql, set.parameters]).toEqual([
+			'SELECT posts.id, posts."authorId", author.id AS "author.id" FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1 UNION ALL SELECT posts.id, posts."authorId", author.id AS "author.id" FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $2 ORDER BY id ASC',
+			[10, 11],
+		]);
+		expect((await client.query(set.sql, [...set.parameters])).rows).toEqual([
+			{ id: 10, authorId: 1, 'author.id': 1 },
+			{ id: 11, authorId: 2, 'author.id': 2 },
+		]);
+		expect(
+			answer.mock.calls.map(([request]) => request.include.strategy),
+		).toEqual(['flat', 'flat']);
+		answer.mockClear();
+		const source: QueryIntent = {
+			...flat(10),
+			select: { type: 'fields', fields: ['id'] },
+			include: [{ relation: 'author' }],
+		};
+		const write = pg.compileInsertFrom(
+			{
+				type: 'insert_from',
+				table: 'incoming',
+				source: 'picked',
+				columns: ['id'],
+				sourceQuery: source,
+			},
+			{ model: model.model },
+		);
+		expect([write.sql, write.parameters]).toEqual([
+			'WITH __dbsp_write_source_1 AS (SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author FROM pg_temp.posts JOIN pg_temp.users AS author ON posts."authorId" = author.id WHERE posts.id = $1) INSERT INTO pg_temp.incoming (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
+			[10],
+		]);
+		await client.query(write.sql, [...write.parameters]);
+		expect((await client.query('SELECT id FROM incoming')).rows).toEqual([
+			{ id: 10 },
+		]);
+		expect(answer).toHaveBeenCalledTimes(1);
+	});
+
+	it('uses the issuing compiler casing in a composed read regardless of the dialect name', async () => {
+		const pg = createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+			dbCasing: 'snake_case',
+		});
+		Object.defineProperty(pg, 'dialectCapabilities', {
+			value: { ...pg.dialectCapabilities, name: 'another-dialect' },
+		});
+		const issuer = createOrm({ model: model.model, adapter: pg });
+		const receiver = createOrm({ model: model.model, adapter: adapter() });
+		const condition = existsSubquery(
+			issuer.select('notes').where(eq('authorId', 2)),
+		);
+		const read = (orm: typeof issuer) =>
+			orm.select('users').columns(['id']).where(condition).orderBy('id');
+		const query = read(issuer);
+		const dump = query.dump();
+		expect([dump.sql, dump.params]).toEqual([
+			'SELECT users.id FROM pg_temp.users WHERE EXISTS (SELECT 1 FROM pg_temp.notes AS notes_sq WHERE notes_sq.author_id = $1) ORDER BY users.id ASC',
+			[2],
+		]);
+		expect(await query.all()).toEqual([{ id: 1 }, { id: 2 }]);
+		expect(() => read(receiver).dump()).toThrow(
+			'Invalid query composition: the issued builder adapter casing must match the statement adapter casing',
+		);
+	});
+});
+
 it('keeps the issuing composite type through an NQL binding (#1441)', async () => {
 	const client = await (await getTestPool()).connect();
 	try {

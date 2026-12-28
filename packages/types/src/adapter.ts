@@ -13,6 +13,7 @@ import type {
 	CteQueryIntent,
 	DeleteIntent,
 	ExpressionIntent,
+	IncludeIntent,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -38,13 +39,18 @@ import type {
 	ModelIR,
 	NqlBindingRelationType,
 	PartitionIR,
+	RelationIR,
 	SchemaBinding,
 	SequenceIR,
 	TableIR,
 	UniqueConstraintIR,
 } from './model-ir.js';
 import type { OutputDescriptor } from './output-provenance.js';
-import type { PlanReport, RecursivePlanReport } from './planner.js';
+import type {
+	PlanReport,
+	RecursivePlanReport,
+	ResolvedIncludeStrategy,
+} from './planner.js';
 
 declare const compiledQueryBrand: unique symbol;
 
@@ -556,10 +562,43 @@ export interface BaseAdapter {
 	validateIdentifier(value: string, type: string): void;
 }
 
+/** A resolved relation and its authored result shape, before the compiler chooses SQL. */
+export interface IncludeStrategyRequest {
+	readonly relation: RelationIR;
+	/** Selection, filter, order and limits, including those of descendant includes. */
+	readonly include: IncludeIntent;
+	readonly intentPath: string;
+	readonly relationPath: string;
+	readonly parent:
+		| {
+				readonly strategy: ResolvedIncludeStrategy;
+				readonly output: 'flat' | 'nested';
+		  }
+		| undefined;
+	readonly joinDropsData: boolean;
+	/** Binding choice from the explicit join, relation hint or applicable planner default. */
+	readonly requested:
+		| Pick<IncludeStrategyDecision, 'strategy' | 'reason'>
+		| undefined;
+}
+
+/** The chosen SQL strategy, its cause and other candidates in preference order. */
+export interface IncludeStrategyDecision {
+	readonly strategy: ResolvedIncludeStrategy;
+	readonly reason: string;
+	readonly alternatives: readonly ResolvedIncludeStrategy[];
+}
+
 /**
  * Compiling adapter - can compile plans to SQL queries.
  */
 export interface CompilingAdapter extends BaseAdapter {
+	/** Choose how to realize an ordinary include. Returning a choice commits the compiler to that strategy. */
+	resolveIncludeStrategy?(
+		request: IncludeStrategyRequest,
+		dialectCapabilitiesOverride?: DialectCapabilities,
+	): IncludeStrategyDecision;
+
 	/** Compile a plan to executable SQL. */
 	compile<T = unknown>(
 		plan: PlanReport | CompiledNqlQuery,

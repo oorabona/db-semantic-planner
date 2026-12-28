@@ -35,6 +35,8 @@ export type {
 	FeatureBehaviorConfig,
 	FeatureTranslator,
 	FeatureWarning,
+	IncludeStrategyDecision,
+	IncludeStrategyRequest,
 	IndexColumnDef,
 	IndexInfo,
 	IntrospectingAdapter,

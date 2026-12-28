@@ -71,16 +71,13 @@ The planner reads `QueryIntent` + `ModelIR` (schema) and produces a `PlanReport`
 
 #### Strategy Selection Algorithm
 
-For each `IncludeIntent`, the planner selects an include strategy:
+The planner resolves each ordinary include's relation and asks the compiler how to produce the requested result.
+The compiler receives the shape and options and any strategy required by an explicit join, a relation hint, or an
+applicable default. The planner records the compiler's choice, cause, compatible alternatives, and include path.
 
-1. **Recursive relations** → `cte` (WITH RECURSIVE)
-2. **Explicit override** → use specified strategy (validated against dialect capabilities)
-3. **Auto-detection** (default path):
-   - Dialect supports `json_agg`? → `json_agg` (nested JSON subqueries, no row explosion)
-   - Dialect supports `LATERAL`? → `lateral` (flat joins with LIMIT support)
-   - Fallback → `join` (LEFT JOIN, database optimizer handles row explosion)
-
-Each decision records: chosen strategy, reasoning, available alternatives, and context.
+PostgreSQL's default is `json_agg` for nested output and `join` for flat output. A flat include with a limit on it
+or on a descendant uses `lateral`. Recursive includes use `cte`. Standalone planning and adapters without an
+include strategy resolver use the published dialect declarations. See [ADR 0010](docs/adr/0010-core-models-the-intent-language.md).
 
 #### PlanReport
 

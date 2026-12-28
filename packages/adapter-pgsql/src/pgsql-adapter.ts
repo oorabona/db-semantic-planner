@@ -2,6 +2,7 @@ import {
 	planInScope,
 	requireServerBoolean,
 	resolveFromlessExpression,
+	selectDeclaredIncludeStrategy,
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
 import {
@@ -59,6 +60,7 @@ import type {
 	ExplainReadOptions,
 	ExpressionIntent,
 	IncludePayloadShape,
+	IncludeStrategyRequest,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -124,7 +126,10 @@ import type {
 } from 'pg';
 import pg from 'pg';
 
-import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	type AdapterCompilerDeps,
+	includeStrategyForCompile,
+} from './adapter-compiler-deps.js';
 import {
 	compileBatchUpdate as compileBatchUpdateImpl,
 	compileDelete as compileDeleteImpl,
@@ -4950,6 +4955,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		};
 	}
 
+	resolveIncludeStrategy(
+		request: IncludeStrategyRequest,
+		dialectCapabilitiesOverride?: DialectCapabilities,
+	) {
+		return selectDeclaredIncludeStrategy(
+			request,
+			dialectCapabilitiesOverride ?? this.dialectCapabilities,
+		);
+	}
+
 	private buildCompileDeps(
 		options: CompileOptions | undefined,
 		model: ModelIR,
@@ -4979,6 +4994,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				relationTargetProjections,
 				pendingNames,
 			);
+		const compiler: Adapter<DB> = this;
+		const resolveIncludeStrategy = compiler.resolveIncludeStrategy?.bind(this);
 		return {
 			...(options?.defaultFilters && {
 				defaultFilters: options.defaultFilters,
@@ -4991,6 +5008,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			declaredNames,
 			dialectCapabilities:
 				options?.dialectCapabilities ?? this.dialectCapabilities,
+			...(options?.dialectCapabilities !== undefined && {
+				dialectCapabilitiesOverride: options.dialectCapabilities,
+			}),
+			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
 			defaultPk: this.defaultPk,
 			deriveFk: this.deriveFk,
 			...(bindingNames !== undefined && { bindingNames }),
@@ -5223,8 +5244,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
 			const issued = issuedReadPlan(
 				bundle.query,
-				bindingNames,
-				deps.scope,
+				deps,
 				options?.defaultFilters,
 			);
 			const suppliedPlan =
@@ -5253,7 +5273,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 										dialectCapabilities:
 											options?.dialectCapabilities ?? this.dialectCapabilities,
 									},
-									{ classifySource },
+									{
+										classifySource,
+										resolveIncludeStrategy: includeStrategyForCompile(deps),
+									},
 								)));
 			const compiled = compileSelectEnvelope<T>(planReport, options, deps);
 			return compiled;
@@ -6412,12 +6435,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			const queryFromBinding = hasBindingName(bindingNames, query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
-			const issued = issuedReadPlan(
-				query,
-				bindingNames,
-				deps.scope,
-				options?.defaultFilters,
-			);
+			const issued = issuedReadPlan(query, deps, options?.defaultFilters);
 			const planReport =
 				'report' in issued
 					? issued.report
@@ -6439,7 +6457,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									dialectCapabilities:
 										options?.dialectCapabilities ?? this.dialectCapabilities,
 								},
-								{ classifySource },
+								{
+									classifySource,
+									resolveIncludeStrategy: includeStrategyForCompile(deps),
+								},
 							);
 			const compiled = compileSelectEnvelope(planReport, options, deps);
 			return compiled;

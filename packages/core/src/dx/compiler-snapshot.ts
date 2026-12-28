@@ -81,7 +81,11 @@ export function captureAdapter(
 			const method = memberDescriptor(compiler, name)?.value;
 			if (typeof method !== 'function' || isProxy(method)) return;
 		}
-		for (const name of ['compileInsertSelect', 'compileUpsertSelect']) {
+		for (const name of [
+			'compileInsertSelect',
+			'compileUpsertSelect',
+			'resolveIncludeStrategy',
+		]) {
 			const original = memberDescriptor(adapter, name);
 			const captured = memberDescriptor(compiler, name);
 			if (
@@ -160,6 +164,9 @@ export function withCapturedCompiler<DB>(
 		withSchema: (name) =>
 			withCapturedCompiler(adapter.withSchema(name), compiler, name),
 	};
+	Object.defineProperty(overrides, 'resolveIncludeStrategy', {
+		value: compiler.resolveIncludeStrategy?.bind(compiler),
+	});
 	const insertSelect = compiler.compileInsertSelect;
 	const upsertSelect = compiler.compileUpsertSelect;
 	if (insertSelect)
