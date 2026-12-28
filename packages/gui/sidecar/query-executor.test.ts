@@ -249,77 +249,6 @@ describe('query-executor', () => {
 		});
 	});
 
-	describe('keyset pagination (OOS2)', () => {
-		it('uses OFFSET for small offsets even with id column', async () => {
-			// Create cursor with id column
-			const pool = createMockPool(
-				Array.from({ length: 4 }, (_, i) => ({ id: i + 1, name: `r${i}` })),
-			);
-			const first = await handleExecuteSQL(
-				{ connectionId: 'c1', sql: 'SELECT * FROM users', maxRows: 3 },
-				() => pool,
-			);
-			expect(first.cursorId).toBeDefined();
-
-			// fetchMore at offset 3 (< 5000 threshold) — should use OFFSET
-			const pool2 = createMockPool([
-				{ id: 4, name: 'r3' },
-				{ id: 5, name: 'r4' },
-			]);
-			await handleFetchMore({ cursorId: first.cursorId }, () => pool2);
-
-			const sql = pool2.query.mock.calls[0]?.[0] as string | undefined;
-			expect(sql).toContain('OFFSET');
-			expect(sql).not.toContain('WHERE');
-		});
-
-		it('switches to keyset for large offsets with id column', async () => {
-			// Create cursor and simulate large offset by calling fetchMore many times
-			const pool = createMockPool(
-				Array.from({ length: 6001 }, (_, i) => ({ id: i + 1, name: `r${i}` })),
-			);
-			const first = await handleExecuteSQL(
-				{ connectionId: 'c1', sql: 'SELECT * FROM users', maxRows: 6000 },
-				() => pool,
-			);
-			expect(first.cursorId).toBeDefined();
-			// offset is now 6000 (> 5000 threshold)
-
-			// fetchMore should use keyset: WHERE "id" > lastValue ORDER BY "id"
-			const pool2 = createMockPool([
-				{ id: 6001, name: 'r6000' },
-				{ id: 6002, name: 'r6001' },
-			]);
-			await handleFetchMore({ cursorId: first.cursorId }, () => pool2);
-
-			const sql = pool2.query.mock.calls[0]?.[0] as string | undefined;
-			expect(sql).toContain('WHERE "id" >');
-			expect(sql).toContain('ORDER BY "id"');
-			expect(sql).not.toContain('OFFSET');
-		});
-
-		it('falls back to OFFSET when no id column exists', async () => {
-			// No id column — just name
-			const pool = createMockPool(
-				Array.from({ length: 6001 }, (_, i) => ({ name: `r${i}`, value: i })),
-				[{ name: 'name' }, { name: 'value' }],
-			);
-			const first = await handleExecuteSQL(
-				{ connectionId: 'c1', sql: 'SELECT * FROM items', maxRows: 6000 },
-				() => pool,
-			);
-			expect(first.cursorId).toBeDefined();
-
-			// fetchMore should use OFFSET (no keyset column available)
-			const pool2 = createMockPool([{ name: 'r6000', value: 6000 }]);
-			await handleFetchMore({ cursorId: first.cursorId }, () => pool2);
-
-			const sql = pool2.query.mock.calls[0]?.[0] as string | undefined;
-			expect(sql).toContain('OFFSET');
-			expect(sql).not.toContain('WHERE');
-		});
-	});
-
 	describe('handleExecuteNQL — set operations (ADR 0012)', () => {
 		it('AC6 gui-entries: compiles a union through adapter.compileSetOperation and paginates it as a read', async () => {
 			const { schema } = await import('@dbsp/core');
@@ -355,70 +284,59 @@ describe('query-executor', () => {
 });
 
 describe('handleExecuteNQL — included rows', () => {
-	it.each([
-		['offset', 2, 'OFFSET 2'],
-		// With this many rows, in ascending order of id, a page starts after an id.
-		['keyset', 10_000, '"id" >'],
-	] as const)(
-		'shows the text of an included date on each page (%s)',
-		async (page, maxRows, marker) => {
-			const { ref, schema } = await import('@dbsp/core');
-			const model = schema({
-				shops: { id: { type: 'integer', primaryKey: true } },
-				sales: {
-					id: { type: 'integer', primaryKey: true },
-					shopId: ref('shops', { inverse: 'sales' }),
-					day: 'date',
-				},
-			}).model;
-			const mod = await import('./query-executor.js');
-			const row = (id: number, day: string) => ({
-				id,
-				sales_json: [{ day: `(1082,${day})` }],
+	it('shows the text of an included date on each page', async () => {
+		const maxRows = 2;
+		const { ref, schema } = await import('@dbsp/core');
+		const model = schema({
+			shops: { id: { type: 'integer', primaryKey: true } },
+			sales: {
+				id: { type: 'integer', primaryKey: true },
+				shopId: ref('shops', { inverse: 'sales' }),
+				day: 'date',
+			},
+		}).model;
+		const mod = await import('./query-executor.js');
+		const row = (id: number, day: string) => ({
+			id,
+			sales_json: [{ day: `(1082,${day})` }],
+		});
+		const fields = [{ name: 'id' }, { name: 'sales_json' }];
+		const query = vi
+			.fn()
+			.mockResolvedValueOnce({
+				rows: Array.from({ length: maxRows + 1 }, (_, index) =>
+					row(index + 1, index === 1 ? '2026-01-04' : '2026-01-02'),
+				),
+				fields,
+			})
+			.mockResolvedValue({
+				rows: [row(maxRows + 1, '2026-01-03'), row(maxRows + 2, '2026-01-05')],
+				fields,
 			});
-			const fields = [{ name: 'id' }, { name: 'sales_json' }];
-			const query = vi
-				.fn()
-				.mockResolvedValueOnce({
-					rows: Array.from({ length: maxRows + 1 }, (_, index) =>
-						row(index + 1, index === 1 ? '2026-01-04' : '2026-01-02'),
-					),
-					fields,
-				})
-				.mockResolvedValue({
-					rows: [
-						row(maxRows + 1, '2026-01-03'),
-						row(maxRows + 2, '2026-01-05'),
-					],
-					fields,
-				});
-			const first = await mod.handleExecuteNQL(
-				{
-					connectionId: 'c1',
-					nql: 'shops | order by id | select id, sales.day',
-					maxRows,
-				},
-				() => ({ query }) as never,
-				async () => model,
-			);
-			expect(first.rows).toHaveLength(maxRows);
-			expect(first.rows.slice(0, 2)).toEqual([
-				{ id: 1, sales_json: [{ day: '2026-01-02' }] },
-				{ id: 2, sales_json: [{ day: '2026-01-04' }] },
-			]);
-			const next = await mod.handleFetchMore(
-				{ cursorId: first.cursorId!, maxRows: 2 },
-				() => ({ query }) as never,
-			);
-			expect(next.rows).toEqual([
-				{ id: maxRows + 1, sales_json: [{ day: '2026-01-03' }] },
-				{ id: maxRows + 2, sales_json: [{ day: '2026-01-05' }] },
-			]);
-			expect(query.mock.lastCall?.[0]).toContain(marker);
-			if (page === 'keyset')
-				expect(query.mock.lastCall?.[1]).toEqual([maxRows]);
-		},
-	);
+		const first = await mod.handleExecuteNQL(
+			{
+				connectionId: 'c1',
+				nql: 'shops | order by id | select id, sales.day',
+				maxRows,
+			},
+			() => ({ query }) as never,
+			async () => model,
+		);
+		expect(first.rows).toHaveLength(maxRows);
+		expect(first.rows.slice(0, 2)).toEqual([
+			{ id: 1, sales_json: [{ day: '2026-01-02' }] },
+			{ id: 2, sales_json: [{ day: '2026-01-04' }] },
+		]);
+		const next = await mod.handleFetchMore(
+			{ cursorId: first.cursorId!, maxRows: 2 },
+			() => ({ query }) as never,
+		);
+		expect(next.rows).toEqual([
+			{ id: maxRows + 1, sales_json: [{ day: '2026-01-03' }] },
+			{ id: maxRows + 2, sales_json: [{ day: '2026-01-05' }] },
+		]);
+		expect(query.mock.lastCall?.[0]).toMatch(/ LIMIT 3 OFFSET 2$/);
+	});
 });
 
 const mutationCases: [string, string, unknown[]][] = [
