@@ -1,4 +1,4 @@
-import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { ModelIRImpl } from '@dbsp/core';
 import type {
 	ColumnIR,
@@ -8,6 +8,7 @@ import type {
 	OnDeleteAction,
 	TableIR,
 } from '@dbsp/types';
+import { prepareSqliteMetadata } from '../metadata-statement.js';
 import { classifySqliteColumn } from '../values/column-type.js';
 import { encodeDecimal } from '../values/decimal.js';
 import { readDefault } from './defaults.js';
@@ -109,7 +110,7 @@ export function introspect(
 	requireMain(options);
 	const restoreDeferred =
 		!database.isTransaction &&
-		catalogueStatement(database, 'PRAGMA defer_foreign_keys').get()
+		prepareSqliteMetadata(database, 'PRAGMA defer_foreign_keys').get()
 			?.defer_foreign_keys === 1;
 	// Refuse before entering a transaction if the caller's authorizer would
 	// prevent re-enabling a setting that the outermost RELEASE resets.
@@ -146,16 +147,6 @@ export function introspect(
 
 const SQLITE_AUTH = 23;
 
-function catalogueStatement(
-	database: DatabaseSync,
-	sql: string,
-): StatementSync {
-	const statement = database.prepare(sql);
-	statement.setReturnArrays(false);
-	statement.setReadBigInts(false);
-	return statement;
-}
-
 export function pragma<Row>(
 	database: DatabaseSync,
 	name:
@@ -170,7 +161,7 @@ export function pragma<Row>(
 	// named pragma_table_xinfo can shadow the table-valued alternative.
 	const argument = object === undefined ? '' : `(${quoteText(object)})`;
 	try {
-		const statement = catalogueStatement(
+		const statement = prepareSqliteMetadata(
 			database,
 			`PRAGMA main.${name}${argument}`,
 		);
@@ -192,7 +183,7 @@ export function pragma<Row>(
 function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 	const objects: SqliteCatalogueObject[] = [];
 	const sql = new Map<string, string>();
-	for (const { type, name, tbl_name, sql: definition } of catalogueStatement(
+	for (const { type, name, tbl_name, sql: definition } of prepareSqliteMetadata(
 		database,
 		"SELECT type, name, tbl_name, sql FROM main.sqlite_schema WHERE type IN ('table', 'view', 'index') ORDER BY name",
 	).all()) {

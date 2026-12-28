@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { constants, type DatabaseSync } from 'node:sqlite';
+import { constants, DatabaseSync } from 'node:sqlite';
 import { createOrm, eq, ref, schema } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, type TestContext } from 'vitest';
 import {
@@ -23,14 +23,19 @@ const initial = { schema: initialSchema };
 
 function fixture(
 	test: Pick<TestContext, 'onTestFinished'>,
-	options: { readonly empty?: boolean; readonly file?: boolean } = {},
+	options: {
+		readonly empty?: boolean;
+		readonly file?: boolean;
+		readonly readBigInts?: boolean;
+	} = {},
 ): DatabaseSync {
 	const directory = options.file
 		? mkdtempSync(join(tmpdir(), 'dbsp-native-migration-'))
 		: undefined;
-	const database = openSqliteDatabase(
-		directory && join(directory, 'employees.sqlite'),
-	);
+	const path = directory && join(directory, 'employees.sqlite');
+	const database = options.readBigInts
+		? new DatabaseSync(path ?? ':memory:', { readBigInts: true })
+		: openSqliteDatabase(path);
 	test.onTestFinished(() => {
 		database.close();
 		if (directory) rmSync(directory, { recursive: true, force: true });
@@ -836,10 +841,14 @@ describe('SQLite migration', () => {
 		]);
 	});
 
-	it.each(['unknown', 'name'] as const)(
-		'names an unresolved inbound FK to %s before proposing a column removal',
-		async (parentColumn) => {
-			const database = fixture({ onTestFinished });
+	it.each([
+		['unknown', false],
+		['name', false],
+		['unknown', true],
+	] as const)(
+		'names an unresolved inbound FK to %s with readBigInts = %s',
+		async (parentColumn, readBigInts) => {
+			const database = fixture({ onTestFinished }, { readBigInts });
 			database.exec(
 				`ALTER TABLE employees ADD COLUMN obsolete TEXT; CREATE TABLE child(value TEXT REFERENCES employees(${parentColumn}));`,
 			);
@@ -854,7 +863,7 @@ describe('SQLite migration', () => {
 				message: expect.stringContaining(`("${parentColumn}")`),
 			});
 			expect(rows(database)).toStrictEqual([
-				{ id: 1, name: 'Ada', obsolete: null },
+				{ id: readBigInts ? 1n : 1, name: 'Ada', obsolete: null },
 			]);
 		},
 	);
@@ -2482,6 +2491,50 @@ describe('SQLite table replacement', () => {
 	const guardProgram = schema({
 		employees: { id: auto, name: { type: 'text', default: 'New' } },
 		events: { id },
+	});
+
+	it('rebuilds with a borrowed BigInt handle and restores its foreign-key settings', async (test) => {
+		const database = fixture(test, { empty: true, readBigInts: true });
+		for (const sql of generateDDL(oldGuard.model)) database.exec(sql);
+		database.exec(`
+			INSERT INTO employees VALUES(1,'Ada');
+			CREATE TABLE badges(id INT, employee_id INT REFERENCES employees(id) ON DELETE CASCADE);
+			INSERT INTO badges VALUES(1,1);
+		`);
+		await expect(
+			migrateSqlite(database, {
+				schema: guardProgram,
+				steps: [
+					{
+						kind: 'once',
+						phase: 'before-generated-ddl',
+						id: 'record-event',
+						digest: 'v1',
+						apply: async (tx) => {
+							await tx.insert('events').values({ id: 2 }).execute();
+						},
+					},
+				],
+			}),
+		).resolves.toStrictEqual({
+			kind: 'applied',
+			applied: ['application-step:record-event', 'rebuild_table:employees'],
+			unmanagedTables: ['badges'],
+		});
+		expect(rows(database)).toStrictEqual([{ id: 1n, name: 'Ada' }]);
+		expect(rows(database, 'badges')).toStrictEqual([
+			{ id: 1n, employee_id: 1n },
+		]);
+		expect(rows(database, 'events')).toStrictEqual([{ id: 2n }]);
+		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
+			1n,
+		);
+		expect(
+			database.prepare('PRAGMA recursive_triggers').get()?.recursive_triggers,
+		).toBe(0n);
+		expect(
+			database.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table,
+		).toBe(0n);
 	});
 
 	it.each([null, 9007199254740993n] as const)(
