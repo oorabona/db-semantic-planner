@@ -735,9 +735,10 @@ ordering, pagination, a lock or `distinctOn()`. Compound sorts, other read
 sorts and scalar comparisons accept Boolean, canonical UUID and BLOB values.
 BLOBs compare their bytes in unsigned order. Use binary collations for
 compound equality, compound sort keys and inclusive `BETWEEN`.
-Supply both `BETWEEN` bounds. Exact decimal predicates and sorts require
-application processing. `.first()` limits the native statement
-when it can, and gives after-query hooks the full result when such hooks apply.
+Supply both `BETWEEN` bounds. Use SQL NULL tests on exact decimals. Compare
+their values or sort them in the application. `.first()` limits the native
+statement when it can, and gives after-query hooks the full result when such
+hooks apply.
 
 ```js
 import { createOrm, eq, schema } from '@dbsp/core';
