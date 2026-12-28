@@ -34,6 +34,11 @@ const program = { schema: definition, steps: [{
 }] };
 try {
   if (role === 'second') {
+    const check = await migrateSqlite(database, program, { mode: 'check' });
+    process.send({ kind: 'concurrent-check', result: {
+      kind: check.kind,
+      rows: database.prepare('SELECT * FROM employees ORDER BY id').all(),
+    } });
     try { await migrateSqlite(database, program, { lockTimeoutMs: 0, mode: 'unknown' }); }
     catch (error) { process.send({ kind: 'invalid-options', message: error.code }); }
     try { await migrateSqlite(database, program, { lockTimeoutMs: 0 }); }
@@ -109,6 +114,8 @@ it('holds one writer until a second process retries and observes the committed r
 				(message: { kind: string; message?: string; result?: unknown }) => {
 					if (message.kind === 'error') reject(new Error(message.message));
 					if (message.kind === 'writer-held') launch('second');
+					if (message.kind === 'concurrent-check')
+						messages.check = message.result;
 					if (message.kind === 'invalid-options')
 						messages.invalid = message.message;
 					if (message.kind === 'immediate-refusal')
@@ -128,6 +135,7 @@ it('holds one writer until a second process retries and observes the committed r
 		[0, null],
 	]);
 	expect(messages).toStrictEqual({
+		check: { kind: 'would-apply', rows: [{ id: 1, name: 'Ada' }] },
 		invalid: 'invalid-options',
 		immediate: expect.stringContaining(
 			'Could not acquire the SQLite writer within lockTimeoutMs (0)',

@@ -46,6 +46,23 @@ function invalid(message: string): never {
 	throw new SqliteMigrateRefusalError('invalid-options', message);
 }
 
+function removalName(
+	name: string,
+	option: 'allowDropTables' | 'allowDropColumns',
+): string {
+	try {
+		quoteIdentifier(name);
+	} catch (cause) {
+		throw new SqliteMigrateRefusalError(
+			'invalid-options',
+			`Invalid SQLite removal name ${JSON.stringify(name)} in ${option}.`,
+			undefined,
+			{ cause },
+		);
+	}
+	return name;
+}
+
 function admitKeys<T extends object>(
 	value: T,
 	keys: ReadonlySet<string>,
@@ -104,15 +121,13 @@ function admitOptions(options: SqliteMigrateOptions): SqliteMigrateOptions {
 		invalid(
 			'SQLite allowDropColumns must be a list of table and column names.',
 		);
-	const tables = Array.from(allowDropTables ?? [], (name) => {
-		quoteIdentifier(name);
-		return name;
-	});
-	const columns = Array.from(allowDropColumns ?? [], ({ table, column }) => {
-		quoteIdentifier(table);
-		quoteIdentifier(column);
-		return { table, column };
-	});
+	const tables = Array.from(allowDropTables ?? [], (name) =>
+		removalName(name, 'allowDropTables'),
+	);
+	const columns = Array.from(allowDropColumns ?? [], ({ table, column }) => ({
+		table: removalName(table, 'allowDropColumns'),
+		column: removalName(column, 'allowDropColumns'),
+	}));
 	if (
 		new Set(tables.map(sqliteName)).size !== tables.length ||
 		new Set(

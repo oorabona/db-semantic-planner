@@ -98,8 +98,9 @@ try {
 Check and apply report undeclared tables in `unmanagedTables`. To remove one,
 pass its exact physical name in `allowDropTables`. For a retired column on
 a declared table, pass its exact `table` and `column` in `allowDropColumns`.
-Review the reported losses, then pass the accepted `planDigest` as
-`acceptedPlanDigest` to apply. Apply refuses if the plan with data losses has
+For operations that remove rows or column values, review the reported losses,
+then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
+Apply refuses if the plan with data losses has
 changed. Changes that require recreating a table throw a named
 `SqliteMigrateRefusalError` with the affected table or object.
 

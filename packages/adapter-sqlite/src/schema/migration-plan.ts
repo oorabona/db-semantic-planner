@@ -387,6 +387,11 @@ export function planNativeMigration(
 ): NativePlan {
 	const observed = introspect(database);
 	const objects = migrationObjects(database);
+	const occupied = fromNames(
+		objects.filter(
+			(object) => object.scope === 'main' && object.type !== 'trigger',
+		),
+	);
 	const live = fromNames(
 		objects.filter(
 			(object) => object.scope === 'main' && object.type === 'table',
@@ -449,14 +454,28 @@ export function planNativeMigration(
 					'SQLite migration could not resolve the index name.',
 				);
 			const object = index.name;
-			if (kind === 'drop_index')
+			if (kind === 'drop_index') {
+				const lost = occupied.get(sqliteName(object));
+				if (
+					lost?.type !== 'index' ||
+					sqliteName(lost.tbl_name) !== key ||
+					lost.sql === null
+				)
+					unsupported(
+						table,
+						'SQLite migration could not verify the index definition for removal.',
+						object,
+					);
 				indexDrops.push({
 					kind,
 					table,
-					object,
-					sql: `DROP INDEX ${mainAddress(object)};`,
+					object: lost.name,
+					sql: `DROP INDEX ${mainAddress(lost.name)};`,
+					losses: [
+						{ type: 'index', table, name: lost.name, definition: lost.sql },
+					],
 				});
-			else {
+			} else {
 				const sql = ddl.indexes.get(sqliteName(object));
 				if (!sql)
 					unsupported(
@@ -560,11 +579,6 @@ export function planNativeMigration(
 		...additions,
 		...createIndexes,
 	];
-	const occupied = fromNames(
-		objects.filter(
-			(object) => object.scope === 'main' && object.type !== 'trigger',
-		),
-	);
 	for (const step of [...createTables, ...createIndexes]) {
 		const object = occupied.get(sqliteName(step.object ?? step.table));
 		if (object && dropping.has(sqliteName(object.tbl_name)))

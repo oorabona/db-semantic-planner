@@ -1,11 +1,17 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { eq, ref, schema } from '@dbsp/core';
+import { createOrm, eq, ref, schema } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, type TestContext } from 'vitest';
 import {
+	createSqliteAdapter,
 	generateDDL,
 	migrateSqlite,
 	openSqliteDatabase,
+	type SqliteMigrateApplicationStep,
 	type SqliteMigrateProgram,
+	SqliteMigrateRefusalError,
 } from '../index.js';
 
 const id = { type: 'integer', primaryKey: true } as const;
@@ -14,11 +20,19 @@ const initial = { schema: initialSchema };
 
 function fixture(
 	test: Pick<TestContext, 'onTestFinished'>,
-	withEmployees = true,
+	options: { readonly empty?: boolean; readonly file?: boolean } = {},
 ): DatabaseSync {
-	const database = openSqliteDatabase();
-	test.onTestFinished(() => database.close());
-	if (withEmployees) {
+	const directory = options.file
+		? mkdtempSync(join(tmpdir(), 'dbsp-native-migration-'))
+		: undefined;
+	const database = openSqliteDatabase(
+		directory && join(directory, 'employees.sqlite'),
+	);
+	test.onTestFinished(() => {
+		database.close();
+		if (directory) rmSync(directory, { recursive: true, force: true });
+	});
+	if (!options.empty) {
 		for (const sql of generateDDL(initialSchema.model)) database.exec(sql);
 		database.exec("INSERT INTO employees VALUES (1, 'Ada')");
 	}
@@ -64,7 +78,7 @@ async function preview(
 
 describe('SQLite migration', () => {
 	it('checks and installs the native additions as planned, with data intact', async (test) => {
-		const database = fixture(test);
+		const database = fixture(test, { file: true });
 		database.exec(
 			'CREATE TABLE retained(id INT); INSERT INTO retained VALUES(10);',
 		);
@@ -150,8 +164,8 @@ describe('SQLite migration', () => {
 	});
 
 	it('requires and revalidates the consent for the exact lost definitions', async (test) => {
-		const database = fixture(test);
-		const replica = fixture(test);
+		const database = fixture(test, { file: true });
+		const replica = fixture(test, { file: true });
 		for (const handle of [database, replica])
 			handle.exec(`
 			CREATE TABLE retired (id INT, code TEXT);
@@ -161,6 +175,7 @@ describe('SQLite migration', () => {
 		`);
 		const options = { allowDropTables: ['retired'] };
 		const plan = await preview(database, options);
+		replica.exec("INSERT INTO retired VALUES (21, 'different row')");
 		expect(plan.steps).toStrictEqual([
 			{
 				kind: 'drop_table',
@@ -218,17 +233,73 @@ describe('SQLite migration', () => {
 		).toStrictEqual({ kind: 'no-drift', unmanagedTables: [] });
 	});
 
+	it('invalidates consent if the same standalone index acquired a different definition', async (test) => {
+		const database = fixture(test, { file: true });
+		database.exec(`ALTER TABLE employees ADD COLUMN old_name TEXT DEFAULT 'old';
+			CREATE INDEX old_name_idx ON employees(old_name);`);
+		const options = {
+			allowDropColumns: [{ table: 'employees', column: 'old_name' }],
+		};
+		const checked = await preview(database, options);
+		expect(checked.steps).toStrictEqual([
+			{
+				kind: 'drop_index',
+				table: 'employees',
+				object: 'old_name_idx',
+				sql: 'DROP INDEX "main"."old_name_idx";',
+				losses: [
+					{
+						type: 'index',
+						table: 'employees',
+						name: 'old_name_idx',
+						definition: 'CREATE INDEX old_name_idx ON employees(old_name)',
+					},
+				],
+			},
+			{
+				kind: 'drop_column',
+				table: 'employees',
+				column: 'old_name',
+				sql: 'ALTER TABLE "main"."employees" DROP COLUMN "old_name";',
+				losses: [
+					{
+						type: 'column',
+						table: 'employees',
+						name: 'old_name',
+						definition: "old_name TEXT DEFAULT 'old'",
+					},
+				],
+			},
+		]);
+		database.exec(
+			`DROP INDEX old_name_idx; CREATE INDEX old_name_idx ON employees(name);`,
+		);
+		const changed = catalogue(database);
+		await expect(
+			migrateSqlite(database, initial, {
+				...options,
+				acceptedPlanDigest: checked.planDigest,
+			}),
+		).rejects.toMatchObject({
+			code: 'destructive-plan-not-accepted',
+		});
+		expect(catalogue(database)).toStrictEqual(changed);
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, name: 'Ada', old_name: 'old' },
+		]);
+	});
+
 	it('retires tables in FK order and removes a column after dropping its index', async (test) => {
-		const database = fixture(test);
+		const database = fixture(test, { file: true });
 		database.exec(`
-			CREATE TABLE parent (id INT PRIMARY KEY);
-			CREATE TABLE child (id INT REFERENCES parent(id) ON DELETE CASCADE);
-			INSERT INTO parent VALUES (9); INSERT INTO child VALUES (9);
+			CREATE TABLE a_parent (id INT PRIMARY KEY);
+			CREATE TABLE z_child (id INT REFERENCES a_parent(id) ON DELETE RESTRICT);
+			INSERT INTO a_parent VALUES (9); INSERT INTO z_child VALUES (9);
 			ALTER TABLE employees ADD COLUMN old_name TEXT DEFAULT 'old';
 			CREATE INDEX old_name_idx ON employees(old_name);
 		`);
 		const options = {
-			allowDropTables: ['parent', 'child'],
+			allowDropTables: ['a_parent', 'z_child'],
 			allowDropColumns: [{ table: 'employees', column: 'old_name' }],
 		};
 		const checked = await preview(database, options);
@@ -236,8 +307,8 @@ describe('SQLite migration', () => {
 			checked.steps.map((step) => 'sql' in step && step.sql),
 		).toStrictEqual([
 			'DROP INDEX "main"."old_name_idx";',
-			'DROP TABLE "main"."child";',
-			'DROP TABLE "main"."parent";',
+			'DROP TABLE "main"."z_child";',
+			'DROP TABLE "main"."a_parent";',
 			'ALTER TABLE "main"."employees" DROP COLUMN "old_name";',
 		]);
 		expect(
@@ -250,8 +321,8 @@ describe('SQLite migration', () => {
 			unmanagedTables: [],
 			applied: [
 				'drop_index:employees.old_name_idx',
-				'drop_table:child',
-				'drop_table:parent',
+				'drop_table:z_child',
+				'drop_table:a_parent',
 				'drop_column:employees.old_name',
 			],
 		});
@@ -643,6 +714,102 @@ describe('SQLite migration', () => {
 		expect(rows(database, 'Retired')).toStrictEqual([{ id: 9 }]);
 	});
 
+	it.each([
+		{ key: 'allowDropTables', options: { allowDropTables: [''] } },
+		{
+			key: 'allowDropColumns',
+			options: {
+				allowDropColumns: [{ table: 'employees', column: 'old\0name' }],
+			},
+		},
+	])(
+		'reports malformed removal names in $key through the public refusal',
+		async ({ key, options }) => {
+			const database = fixture({ onTestFinished });
+			const result = migrateSqlite(database, initial, options);
+			await expect(result).rejects.toBeInstanceOf(SqliteMigrateRefusalError);
+			await expect(result).rejects.toMatchObject({
+				code: 'invalid-options',
+				message: expect.stringContaining(key),
+			});
+			expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		},
+	);
+
+	it('captures removal options, step descriptors and target model before a queued writer', async (test) => {
+		const database = fixture(test, { file: true });
+		const definition = schema({
+			employees: { id, name: 'text', note: { type: 'text', nullable: true } },
+		});
+		const earlier = createOrm({
+			schema: initialSchema,
+			adapter: createSqliteAdapter(database),
+		});
+		const steps: SqliteMigrateApplicationStep<typeof definition.definition>[] =
+			[
+				{
+					kind: 'once',
+					phase: 'after-generated-ddl',
+					id: 'backfill',
+					digest: 'original',
+					apply: async (tx) => {
+						await tx
+							.insert('employees')
+							.values({ id: 2, name: 'Bea', note: 'kept' })
+							.execute();
+					},
+				},
+			];
+		const options = { allowDropTables: ['already_absent'] };
+		let enter = () => {};
+		const entered = new Promise<void>((resolve) => {
+			enter = resolve;
+		});
+		let release = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const pending = earlier.transaction(async () => {
+			enter();
+			await held;
+		});
+		try {
+			await Promise.race([pending, entered]);
+			const migration = migrateSqlite(
+				database,
+				{ schema: definition, steps },
+				options,
+			);
+			options.allowDropTables[0] = 'employees';
+			Object.assign(steps[0]!, {
+				digest: 'modified',
+				apply: () => {
+					throw Error('modified callback ran');
+				},
+			});
+			const tables = definition.model.tables;
+			if (!(tables instanceof Map))
+				throw Error('Expected the authored SQLite model map.');
+			tables.delete('employees');
+			release();
+			expect(await migration).toStrictEqual({
+				kind: 'applied',
+				unmanagedTables: [],
+				applied: ['add_column:employees.note', 'application-step:backfill'],
+			});
+		} finally {
+			release();
+			await pending;
+		}
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, name: 'Ada', note: null },
+			{ id: 2, name: 'Bea', note: 'kept' },
+		]);
+		expect(receipts(database)).toStrictEqual([
+			{ id: 'backfill', digest: 'original' },
+		]);
+	});
+
 	it('refuses to remove an inline check on the retained row identity', async (test) => {
 		const database = fixture(test);
 		database.exec(
@@ -665,7 +832,7 @@ describe('SQLite migration', () => {
 	});
 
 	it('refuses a declared affinity that cannot be added to a retained STRICT table', async (test) => {
-		const database = fixture(test, false);
+		const database = fixture(test, { empty: true });
 		database.exec(
 			"CREATE TABLE employees(id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL) STRICT; INSERT INTO employees VALUES ('1', 'Ada');",
 		);
@@ -709,7 +876,7 @@ describe('SQLite migration', () => {
 	});
 
 	it('rolls back a native addition when a later unique index fails', async (test) => {
-		const database = fixture(test);
+		const database = fixture(test, { file: true });
 		database.exec("INSERT INTO employees VALUES (2, 'Ada')");
 		const before = catalogue(database);
 		const definition = schema(
@@ -736,7 +903,7 @@ describe('SQLite migration', () => {
 	});
 
 	it('checks the whole main FK inventory and rolls back an unrelated change', async (test) => {
-		const database = fixture(test);
+		const database = fixture(test, { file: true });
 		database.exec(`PRAGMA foreign_keys = OFF;
 			CREATE TABLE parent(id INT PRIMARY KEY); CREATE TABLE orphan(id INT REFERENCES parent(id));
 			INSERT INTO orphan VALUES (10); PRAGMA foreign_keys = ON;`);
@@ -744,12 +911,31 @@ describe('SQLite migration', () => {
 		const definition = schema({
 			employees: { id, name: 'text', note: { type: 'text', nullable: true } },
 		});
+		let entered = false;
 		await expect(
-			migrateSqlite(database, { schema: definition }),
+			migrateSqlite(database, {
+				schema: definition,
+				steps: [
+					{
+						kind: 'once',
+						phase: 'after-generated-ddl',
+						id: 'add-employee',
+						digest: 'v1',
+						apply: async (tx) => {
+							entered = true;
+							await tx
+								.insert('employees')
+								.values({ id: 2, name: 'Bea', note: null })
+								.execute();
+						},
+					},
+				],
+			}),
 		).rejects.toMatchObject({
 			code: 'migration-failed',
 			address: { table: 'orphan' },
 		});
+		expect(entered).toBe(true);
 		expect(catalogue(database)).toStrictEqual(before);
 		expect(rows(database, 'orphan')).toStrictEqual([{ id: 10 }]);
 		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
