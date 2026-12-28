@@ -74,7 +74,9 @@ export interface AdapterLogger {
 export interface AdapterCapabilities {
 	/** Withhold this adapter's NQL path before planning. */
 	readonly nqlRefusal?: { readonly position: string; readonly issue: number };
+	/** Describes support for returned mutation columns. The mutation compiler decides. */
 	readonly supportsReturning: boolean;
+	/** Describes schema support. The adapter's `withSchema()` method decides. */
 	readonly supportsSchemas: boolean;
 	readonly supportsStreaming: boolean;
 	readonly supportsTransactions: boolean;
@@ -107,7 +109,9 @@ export interface AdapterCapabilities {
 	 */
 	readonly supportsSetOperationTail?: boolean;
 	readonly supportsRecursiveCTE: boolean;
+	/** Describes window support. The SQL compiler decides which expressions it accepts. */
 	readonly supportsWindowFunctions: boolean;
+	/** Describes native array support. The SQL compiler decides which syntax it accepts. */
 	readonly supportsArrayType: boolean;
 }
 

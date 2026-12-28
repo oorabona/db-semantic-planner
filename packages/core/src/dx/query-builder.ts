@@ -93,7 +93,6 @@ import type { WhereFilter } from './object-filter.js';
 import * as paginationImpl from './pagination-impl.js';
 import type { QueryBuilderContext } from './query-builder-context.js';
 import type { DumpMetaInput } from './query-builder-types.js';
-import { compileReadIntent } from './query-capabilities.js';
 import { readCondition } from './read-condition.js';
 import { type PreparedRead, runReadWithHooks } from './read-with-hooks.js';
 import { relationJoinHops } from './relation-join-path.js';
@@ -865,7 +864,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		const planRead = (intent: QueryIntent) =>
 			this.planWith(undefined, true, intent);
 		const compile = (report: PlanReport) =>
-			compileReadIntent(adapter, report, compileOptions);
+			adapter.compile(report, compileOptions);
 		if (shape && typeof shape !== 'string' && cache && compiler && candidate) {
 			return cache.read(
 				shape,
@@ -1079,7 +1078,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			? this.planWith(undefined, true, intent)
 			: this.plan();
 
-		const compiled = compileReadIntent(adapter, planReport, compileOptions);
+		const compiled = adapter.compile(planReport, compileOptions);
 
 		// Build DumpMeta: adapter-level schema + caller-supplied queryName/correlationId
 		const dumpMeta: DumpMetaInput = {
@@ -1156,7 +1155,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			compileOptions.schemaName = this.ctx.schemaName;
 		}
 
-		const compiled = compileReadIntent(adapter, planReport, compileOptions);
+		const compiled = adapter.compile(planReport, compileOptions);
 		const rows = await executeCompiledQuery(adapter, compiled, 'exists()');
 		return (
 			rows.length > 0 &&
@@ -1194,7 +1193,7 @@ export class QueryBuilderImpl<TResult = unknown>
 						...this.ctx.planOptionsOverride,
 					},
 				);
-				const compiled = compileReadIntent(adapter, planReport, {
+				const compiled = adapter.compile(planReport, {
 					model: this.ctx.model,
 					...(this.ctx.schemaName !== undefined && {
 						schemaName: this.ctx.schemaName,
@@ -1239,7 +1238,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			compileOptions.schemaName = this.ctx.schemaName;
 		}
 
-		const compiled = compileReadIntent(adapter, planReport, compileOptions);
+		const compiled = adapter.compile(planReport, compileOptions);
 		const dump = adapter.createDump(planReport, compiled);
 
 		if (dump.meta?.schema === undefined && this.ctx.schemaName !== undefined) {
@@ -1587,11 +1586,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			}),
 			...this.ctx.planOptionsOverride,
 		});
-		const compiled = compileReadIntent(
-			adapter,
-			planReport,
-			this.compileOptions(),
-		);
+		const compiled = adapter.compile(planReport, this.compileOptions());
 		return {
 			intent,
 			compiled,
@@ -1650,7 +1645,7 @@ export class QueryBuilderImpl<TResult = unknown>
 				backward: page.backward,
 			});
 		}
-		const compiled = compileReadIntent(adapter, planReport, compileOptions);
+		const compiled = adapter.compile(planReport, compileOptions);
 		const slots = page === undefined ? undefined : cursorSlotsOf(compiled);
 		if (page !== undefined && !slots?.length) {
 			throw new InvalidOperationError(

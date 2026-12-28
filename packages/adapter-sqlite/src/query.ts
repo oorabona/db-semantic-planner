@@ -19,6 +19,11 @@ import {
 import { isIssuedValue } from '@dbsp/types/internal';
 import { sqliteCompilerDialect } from './dialect.js';
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
+import {
+	checkSqliteCompileSchema,
+	checkSqliteExpressions,
+	checkSqliteMutation,
+} from './refusals.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import { encodeSqliteValue } from './values/encode.js';
 
@@ -31,15 +36,13 @@ export function deferredWrite(construct: string): never {
 }
 
 function compilerInput(options: CompileOptions | undefined, tableName: string) {
+	checkSqliteCompileSchema(options?.schemaName);
 	const model = options?.model;
 	const table = model?.getTable(tableName);
 	if (!model || !table)
 		throw new Error(
 			'Compile SQLite queries through an ORM with a declared table.',
 		);
-	if (options?.schemaName !== undefined && options.schemaName !== 'main') {
-		deferredRead('Schema selection');
-	}
 	const declaredNames = sqliteDeclaredNames(model);
 
 	const column = (field: string, projectedColumn?: ColumnIR): ColumnIR => {
@@ -202,8 +205,17 @@ export function compileSqliteRead<T>(
 	table: TableIR;
 	requiresWriter: boolean;
 } {
-	const { table, column, deps } = compilerInput(options, plan.rootTable);
 	const { intent, execution } = plan;
+	checkSqliteExpressions(intent, true);
+	// Execution includes predicates introduced by planning, such as default filters.
+	checkSqliteExpressions(execution);
+	if (
+		intent.batchValuesSource ||
+		execution?.joins.some((join) => join.kind === 'values')
+	) {
+		deferredWrite('Batch values used as a table');
+	}
+	const { table, column, deps } = compilerInput(options, plan.rootTable);
 	const requiresWriter = intent.lock !== undefined;
 	if (intent.lock && intent.lock.strength !== 'forUpdate')
 		throw new Error('Use forUpdate() for locking reads on SQLite.');
@@ -215,8 +227,7 @@ export function compileSqliteRead<T>(
 		intent.groupBy?.length ||
 		intent.having ||
 		intent.existsWrap ||
-		intent.countWrap ||
-		intent.batchValuesSource
+		intent.countWrap
 	) {
 		deferredRead('Derived read');
 	}
@@ -279,14 +290,10 @@ export function compileSqliteInsert(
 	intent: InsertIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
+	checkSqliteMutation(intent);
 	const { column, deps } = compilerInput(options, intent.table);
 	const row = intent.values[0];
-	if (
-		!row ||
-		intent.values.length !== 1 ||
-		intent.matchInput ||
-		intent.returning?.length
-	) {
+	if (!row || intent.values.length !== 1 || intent.matchInput) {
 		return deferredWrite('Insert beyond one row of scalar assignments');
 	}
 	const fields = Object.entries(row);

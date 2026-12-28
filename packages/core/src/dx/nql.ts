@@ -71,7 +71,6 @@ import {
 	type CompiledQuery,
 	type CompileOnlyAdapter,
 	type CompileOptions,
-	type CompilingAdapter,
 	type DecodedJsonColumns,
 	type Dump,
 	type DumpMeta,
@@ -110,11 +109,6 @@ import {
 	runMutationWithHooks,
 } from './mutation-builders.js';
 import type { DumpMetaInput } from './query-builder-types.js';
-import {
-	assertExpressionSupport,
-	assertMutationSupport,
-	compileReadIntent,
-} from './query-capabilities.js';
 import {
 	type FixedRead,
 	leftmostOperand,
@@ -968,33 +962,6 @@ function queryLocalDefaultFilters(
 	return copyDefaultFilters(filters, (table) => !bundle.bindings?.has(table));
 }
 
-function compileNqlStatement<T>(
-	adapter: CompilingAdapter,
-	statement: CompiledNqlQuery | PlanReport,
-	options: CompileOptions,
-): CompiledQuery<T> {
-	if ('intent' in statement)
-		return compileReadIntent<T>(adapter, statement, options);
-	const capabilities = adapter.capabilities;
-	if (
-		capabilities?.supportsWindowFunctions !== false &&
-		capabilities?.supportsArrayType !== false &&
-		capabilities?.supportsReturning !== false
-	)
-		return adapter.compile<T>(statement, options);
-	assertExpressionSupport(
-		adapter,
-		statement.query ?? statement.cteQuery ?? statement.setOperation,
-		true,
-	);
-	if (statement.mutation) assertMutationSupport(adapter, statement.mutation);
-	for (const read of statement.bindings?.values() ?? [])
-		assertExpressionSupport(adapter, read, true);
-	for (const mutation of statement.mutationBindings?.values() ?? [])
-		assertMutationSupport(adapter, mutation);
-	return adapter.compile<T>(statement, options);
-}
-
 /** Plan a final NQL query before compiling its binding/include bundle. */
 export function compileNqlRead<T = unknown>(
 	bundle: CompiledNqlQuery & { query: QueryIntent },
@@ -1042,15 +1009,10 @@ export function compileNqlRead<T = unknown>(
 			? planReport
 			: undefined,
 	);
-	const compiled = adapter
-		? compileNqlStatement<T>(
-				adapter,
-				bindingFinalQuery || hasNqlBindings(finalBundle)
-					? finalBundle
-					: planReport,
-				{ ...options, model },
-			)
-		: undefined;
+	const compiled = adapter?.compile<T>(
+		bindingFinalQuery || hasNqlBindings(finalBundle) ? finalBundle : planReport,
+		{ ...options, model },
+	);
 	return { planReport, compiled };
 }
 
@@ -2083,8 +2045,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			};
 		}
 
-		const compiled = compileNqlStatement<T>(
-			this.adapter,
+		const compiled = this.adapter.compile<T>(
 			bundle,
 			this.nqlBundleCompileOptions(),
 		);
@@ -2187,8 +2148,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			model: this.model,
 			nql: true,
 			prepare: (executedIntent) => {
-				const compiled = compileNqlStatement<unknown[]>(
-					adapter,
+				const compiled = adapter.compile<unknown[]>(
 					{ ...bundle, mutation: executedIntent },
 					this.mutationCompileOptions(),
 				);
@@ -2357,8 +2317,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						'all',
 						true,
 						(intent) => {
-							const compiled = compileNqlStatement<unknown[]>(
-								txAdapter,
+							const compiled = txAdapter.compile<unknown[]>(
 								createNqlStatementBundle(
 									{ query: intent },
 									priorBindings,
@@ -2432,8 +2391,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 											step.bindingDependencies,
 										)
 									: undefined;
-							const compiled = compileNqlStatement<T>(
-								txAdapter,
+							const compiled = txAdapter.compile<T>(
 								createNqlStatementBundle(
 									{ query: intent },
 									priorBindings,
@@ -2518,8 +2476,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					this.model,
 					step.bindingDependencies,
 				);
-				const compiled = compileNqlStatement(
-					adapter,
+				const compiled = adapter.compile(
 					statementBundle,
 					this.mutationCompileOptions(),
 				);
@@ -2536,8 +2493,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					);
 				}
 			} else if (step.kind === 'unplannedRead') {
-				const compiled = compileNqlStatement(
-					adapter,
+				const compiled = adapter.compile(
 					createNqlStatementBundle(
 						unplannedReadStatement(step.intent),
 						priorBindings,
@@ -2578,8 +2534,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						? planReport
 						: undefined,
 				);
-				const compiled = compileNqlStatement(
-					adapter,
+				const compiled = adapter.compile(
 					statementBundle,
 					this.nqlBundleCompileOptions(),
 				);
@@ -2668,11 +2623,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		meta?: DumpMetaInput,
 	): MutationDump {
 		const adapter = this.requireAdapter('dump');
-		const compiled = compileNqlStatement(
-			adapter,
-			bundle,
-			this.mutationCompileOptions(meta),
-		);
+		const compiled = adapter.compile(bundle, this.mutationCompileOptions(meta));
 
 		const dumpMeta: DumpMeta = {
 			compiledAt: new Date(),
@@ -2810,8 +2761,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			resultType,
 			inTransaction,
 			() => {
-				const compiled = compileNqlStatement<T>(
-					adapter,
+				const compiled = adapter.compile<T>(
 					bundle,
 					this.nqlBundleCompileOptions(),
 				);
@@ -2893,13 +2843,10 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			compiledIntent,
 			bindingFinalPlanHasIncludes(planReport) ? planReport : undefined,
 		);
-		const compiled = compileNqlStatement<T>(
-			adapter,
+		const compiled =
 			isBindingFinalQuery(compiledIntent.bundle) || hasNqlBindings(finalBundle)
-				? finalBundle
-				: planReport,
-			this.nqlBundleCompileOptions(),
-		);
+				? adapter.compile<T>(finalBundle, this.nqlBundleCompileOptions())
+				: adapter.compile<T>(planReport, this.nqlBundleCompileOptions());
 		return {
 			intent: this.filteredRootIntent(compiledIntent),
 			compiled,
