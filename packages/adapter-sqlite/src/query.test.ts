@@ -25,7 +25,7 @@ import { createSqliteAdapter, openSqliteDatabase } from './index.js';
 const nativeArrayRefusal = expect.objectContaining({
 	constructor: InvalidOperationError,
 	message:
-		'Invalid array(): Native array expressions are not supported by this adapter. Use a scalar membership filter for a list of values.',
+		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
 });
 
 test('refuses SQL expression syntax in the adapter compiler and through the ORM', async () => {
@@ -59,6 +59,18 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 				.values({ tags: array(literal('staff')) })
 				.dump(),
 		).toThrow(nativeArrayRefusal);
+		const readTags = vi.fn(() => array(literal('staff')));
+		expect(() =>
+			orm
+				.insert('employees')
+				.values({
+					get tags() {
+						return readTags();
+					},
+				})
+				.dump(),
+		).toThrow(nativeArrayRefusal);
+		expect(readTags).toHaveBeenCalledTimes(1);
 		const named = orm
 			.withCte('picked')
 			.as(read)
@@ -78,7 +90,7 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 		const windowRefusal = expect.objectContaining({
 			constructor: InvalidOperationError,
 			message:
-				'Invalid window expression: Window expressions are not supported by this adapter. Use an ordinary projection or GROUP BY.',
+				'Invalid window expression: Window expressions are not supported by this adapter. Project the input columns and compute the result in your application.',
 		});
 		expect(() =>
 			adapter.compile(window.plan(), { model: definition.model }),
@@ -134,6 +146,16 @@ test('refuses a native array from a nested default filter and a before-query hoo
 		).toThrow(nativeArrayRefusal);
 		expect(() => nested.dump()).toThrow(nativeArrayRefusal);
 		await expect(nested.all()).rejects.toThrow(nativeArrayRefusal);
+		const bound = orm
+			.withCte('picked')
+			.as(nested.columns(['id']))
+			.query((from) => from.select('picked'));
+		expect(() => bound.dump()).toThrow(nativeArrayRefusal);
+		const combined = orm
+			.select('departments')
+			.columns(['id'])
+			.union(nested.columns(['id']));
+		await expect(combined.all()).rejects.toThrow(nativeArrayRefusal);
 		const replacement = orm
 			.select('departments')
 			.columns([ids.as('ids')])
@@ -199,15 +221,27 @@ test('keeps returned columns, schema selection, and unavailable batch sources at
 			params: [1n],
 		});
 		const batch = batchValues([[1]], ['id'], ['integer'], { alias: 'batch' });
-		expect(() => orm.from(batch).dump()).toThrow(
+		const fromBatch = orm.from(batch);
+		expect(() =>
+			adapter.compile(fromBatch.plan(), {
+				model: definition.model,
+				schemaName: 'archive',
+			}),
+		).toThrow(schemaRefusal);
+		expect(() => fromBatch.dump()).toThrow(
 			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
 		);
-		expect(() =>
-			orm
-				.select('employees')
-				.join(batch, { on: eq('employees.id', exprRef('batch.id')) })
-				.dump(),
-		).toThrow(
+		const joined = orm
+			.select('employees')
+			.join(batch, { on: eq('employees.id', exprRef('batch.id')) });
+		expect(() => joined.dump()).toThrow(
+			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
+		);
+		const bound = orm
+			.withCte('picked')
+			.as(joined)
+			.query((from) => from.select('picked'));
+		expect(() => bound.dump()).toThrow(
 			'Batch values used as a table in a SQLite operation is not supported yet (#2223).',
 		);
 		expect(prepare).not.toHaveBeenCalled();

@@ -137,6 +137,7 @@ function walkQuery(
 ): void {
 	if (path.has(query)) return;
 	path.add(query);
+	if (inBody && matches(query)) onHit(query);
 	const visit = (child: unknown) =>
 		walk(child, inBody, path, matches, onHit, opaqueDataArgs);
 	if (own(query, 'kind') === 'setOperation') {

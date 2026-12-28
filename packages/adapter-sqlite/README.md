@@ -166,9 +166,9 @@ change a selected job's eligibility before committing the claim.
 Use the default `main` schema. The SQLite adapter refuses `withSchema()`
 when you select a schema. Compilation refuses returned mutation columns,
 authored window expressions and native array expressions. Run mutations
-without `.returning()`, use an ordinary projection or grouping in place of
-a window, and use a scalar membership filter for a list of values. List
-columns and JSON documents support assignments and projections.
+without `.returning()`. For a window, project the input columns and compute
+the result in your application. For membership, use a scalar membership
+filter. List columns and JSON documents support assignments and projections.
 
 ```js
 import { createOrm, inArray, schema } from '@dbsp/core';

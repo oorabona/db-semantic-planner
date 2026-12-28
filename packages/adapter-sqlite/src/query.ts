@@ -20,6 +20,7 @@ import { isIssuedValue } from '@dbsp/types/internal';
 import { sqliteCompilerDialect } from './dialect.js';
 import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
 import {
+	checkSqliteAssignment,
 	checkSqliteCompileSchema,
 	checkSqliteExpressions,
 	checkSqliteMutation,
@@ -36,7 +37,6 @@ export function deferredWrite(construct: string): never {
 }
 
 function compilerInput(options: CompileOptions | undefined, tableName: string) {
-	checkSqliteCompileSchema(options?.schemaName);
 	const model = options?.model;
 	const table = model?.getTable(tableName);
 	if (!model || !table)
@@ -205,16 +205,11 @@ export function compileSqliteRead<T>(
 	table: TableIR;
 	requiresWriter: boolean;
 } {
+	checkSqliteCompileSchema(options?.schemaName);
 	const { intent, execution } = plan;
 	checkSqliteExpressions(intent, true);
 	// Execution includes predicates introduced by planning, such as default filters.
 	checkSqliteExpressions(execution);
-	if (
-		intent.batchValuesSource ||
-		execution?.joins.some((join) => join.kind === 'values')
-	) {
-		deferredWrite('Batch values used as a table');
-	}
 	const { table, column, deps } = compilerInput(options, plan.rootTable);
 	const requiresWriter = intent.lock !== undefined;
 	if (intent.lock && intent.lock.strength !== 'forUpdate')
@@ -290,6 +285,7 @@ export function compileSqliteInsert(
 	intent: InsertIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
+	checkSqliteCompileSchema(options?.schemaName);
 	checkSqliteMutation(intent);
 	const { column, deps } = compilerInput(options, intent.table);
 	const row = intent.values[0];
@@ -302,8 +298,10 @@ export function compileSqliteInsert(
 	const encoded = Object.fromEntries(
 		fields.map(([field, value]) => {
 			const input = unwrapIssuedParamIntent(value);
-			if (input === value && isIssuedValue(input))
+			if (input === value && isIssuedValue(input)) {
+				checkSqliteAssignment(input);
 				return deferredWrite('An insert expression');
+			}
 			return [field, encodeSqliteValue(column(field), input)];
 		}),
 	);

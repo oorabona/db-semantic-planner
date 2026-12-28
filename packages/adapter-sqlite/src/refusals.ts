@@ -1,17 +1,45 @@
 import { InvalidOperationError } from '@dbsp/core';
-import { forEachIntentNode } from '@dbsp/core/internal';
-import { EXPRESSION_BRAND, type MutationIntent } from '@dbsp/types';
+import {
+	forEachIntentNode,
+	getRelationalReadPolicy,
+} from '@dbsp/core/internal';
+import {
+	EXPRESSION_BRAND,
+	type MutationIntent,
+	NotYetSupportedError,
+	type QueryIntent,
+} from '@dbsp/types';
 import { issuedValueMark } from '@dbsp/types/internal';
 
 export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 	forEachIntentNode(intent, isQuery, (node) => {
 		const read = (key: string): unknown =>
 			Object.getOwnPropertyDescriptor(node, key)?.value;
+		if (read('type') === 'select') {
+			const query = node as unknown as QueryIntent;
+			const joins = read('joins');
+			if (
+				read('batchValuesSource') ||
+				(Array.isArray(joins) &&
+					joins.some(
+						(join) =>
+							Object.getOwnPropertyDescriptor(join, 'batchValues')?.value,
+					))
+			) {
+				throw new NotYetSupportedError(
+					'Batch values used as a table',
+					'SQLite operation',
+					2223,
+				);
+			}
+			// Compound readers can carry an issued plan with resolved filters.
+			checkSqliteExpressions(getRelationalReadPolicy(query)?.report?.execution);
+		}
 		const kind = read('kind');
 		if (kind === 'window') {
 			throw new InvalidOperationError(
 				'window expression',
-				'Window expressions are not supported by this adapter. Use an ordinary projection or GROUP BY.',
+				'Window expressions are not supported by this adapter. Project the input columns and compute the result in your application.',
 			);
 		}
 		const name = read('name');
@@ -28,10 +56,17 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 		) {
 			throw new InvalidOperationError(
 				'array()',
-				'Native array expressions are not supported by this adapter. Use a scalar membership filter for a list of values.',
+				'Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
 			);
 		}
 	});
+}
+
+export function checkSqliteAssignment(value: unknown): void {
+	if (issuedValueMark(value, EXPRESSION_BRAND) === true)
+		checkSqliteExpressions(
+			Object.getOwnPropertyDescriptor(value, 'intent')?.value,
+		);
 }
 
 export function checkSqliteMutation(intent: MutationIntent): void {
@@ -52,10 +87,7 @@ export function checkSqliteMutation(intent: MutationIntent): void {
 		for (const { value } of Object.values(
 			Object.getOwnPropertyDescriptors(row),
 		)) {
-			if (issuedValueMark(value, EXPRESSION_BRAND) === true)
-				checkSqliteExpressions(
-					Object.getOwnPropertyDescriptor(value, 'intent')?.value,
-				);
+			checkSqliteAssignment(value);
 		}
 	};
 	if ('values' in intent) for (const row of intent.values) checkRow(row);
