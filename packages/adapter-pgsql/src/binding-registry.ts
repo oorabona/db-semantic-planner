@@ -6,7 +6,10 @@
  * ranges are local SQL vocabulary and must retain their spelling verbatim.
  */
 import type { ColumnIR, OutputDescriptor } from '@dbsp/types';
-import type { CompiledColumnMetadata } from '@dbsp/types/internal';
+import type {
+	ColumnSource,
+	CompiledColumnMetadata,
+} from '@dbsp/types/internal';
 import type { RequestedRead } from './result-projection.js';
 import {
 	identifierText,
@@ -29,6 +32,8 @@ export type RelationBindingOutput = OutputDescriptor & {
 	readonly nativeArrayType?: string;
 	/** The emitting target proves an array family without proving an exact type. */
 	readonly arrayFamily?: true;
+	/** The output holds one JSON document, whatever expression computes it. */
+	readonly jsonDocument?: true;
 	/** The issuing declaration of a directly relayed model column. */
 	readonly producerColumn?: ColumnIR;
 	/** Agreed scalar read conversion without an exact common producer type. */
@@ -106,6 +111,7 @@ export function relationBinding(binding: {
 	readonly qualifier: SqlIdentifier;
 	readonly kind: RelationBindingKind;
 	readonly logicalTable?: string;
+	readonly reads?: string;
 	readonly outputs?: ReadonlyMap<SqlIdentifier, RelationBindingOutput>;
 	readonly openOutputs?: true;
 	readonly openPhysicalRow?: true;
@@ -127,6 +133,16 @@ export function relationBinding(binding: {
 	return {
 		...binding,
 		outputsByLogicalKey: localOutputIndex(binding.outputs)!,
+	};
+}
+
+/** The CTE or batch a query-local binding reads, under its own name. */
+export function localColumnSource(
+	binding: Pick<RelationBinding, 'kind' | 'qualifier' | 'reads'>,
+): ColumnSource {
+	return {
+		kind: binding.kind === 'batch-values' ? 'batch' : 'cte',
+		name: binding.reads ?? identifierText(binding.qualifier),
 	};
 }
 

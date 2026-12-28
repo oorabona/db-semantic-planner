@@ -418,6 +418,51 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		});
 	});
 
+	it('pages by the relation that has the SQL name of the root (#2130)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			// The relation sorts the rows in the reverse order of the root.
+			await client.query(`
+				CREATE TEMP TABLE people (id integer PRIMARY KEY, score integer);
+				CREATE TEMP TABLE user_profiles (
+					id integer PRIMARY KEY,
+					score integer,
+					person_id integer
+				);
+				INSERT INTO people VALUES (1, 30), (2, 20), (3, 10);
+				INSERT INTO user_profiles VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
+			`);
+			const read = createOrm({
+				schema: schema({
+					people: { id, score: 'integer' },
+					userProfiles: {
+						id,
+						score: 'integer',
+						personId: ref('people', { as: 'user_profiles' }),
+					},
+				}),
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					dbCasing: 'snake_case',
+				}),
+			})
+				.select('userProfiles')
+				.columns(['id'])
+				.join('user_profiles', { as: 'p' })
+				.orderBy('user_profiles.score')
+				.orderBy('id');
+			const first = await read.cursorPaginate({ limit: 2 });
+			const second = await read.cursorPaginate({
+				limit: 2,
+				cursor: first.nextCursor,
+			});
+			expect(first.data).toEqual([{ id: 3 }, { id: 2 }]);
+			expect(second.data).toEqual([{ id: 1 }]);
+		} finally {
+			client.release(true);
+		}
+	});
+
 	it('resolves a bare order that has only one source in a declared join', async () => {
 		const db = await orm();
 		const read = db
@@ -877,10 +922,9 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			).rejects.toThrow("Use orderBy(exprRef('table.column'))");
 		}
 		await expect(
+			// @ts-expect-error not a column of posts
 			db.select('posts').orderBy('undeclared').cursorPaginate(),
-		).rejects.toThrow(
-			"Declared column 'posts.undeclared' is absent from the physical model",
-		);
+		).rejects.toThrow("Table 'posts' has no column 'undeclared'");
 		expect(submitted).toEqual([]);
 		await db.transaction(async (tx) => {
 			const single = tx.select('posts').columns(['id']).orderBy('id');

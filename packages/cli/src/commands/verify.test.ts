@@ -299,6 +299,7 @@ describe('verify command live diff integration', () => {
 	it.each([
 		['partition_change', 'partition_mismatch', 'warning'],
 		['enum_value_removal', 'enum_value_mismatch', 'warning'],
+		['enum_value_order', 'enum_value_mismatch', 'warning'],
 		['undeclared_partition', 'undeclared_partition', 'info'],
 	] as const)('reports %s and exits 0', async (kind, type, severity) => {
 		mockComparePgsqlDatabaseSchema.mockResolvedValue(
@@ -314,8 +315,32 @@ describe('verify command live diff integration', () => {
 		expect(process.exitCode).toBe(0);
 	});
 
+	it('reports an enum reorder as the comparison gives it, without a table', async () => {
+		const details = `Cannot reorder enum "stage": the labels that the database and the schema both hold are in the order ('qa', 'dev"test') in the database and ('dev"test', 'qa') in the schema, and PostgreSQL has no statement that moves a label. Write a data migration that replaces the type with one in the declared order; the schema versioning guide shows it for a column with a default and an index`;
+		mockComparePgsqlDatabaseSchema.mockResolvedValue(
+			makeDiff([
+				{ kind: 'enum_value_order', table: '', destructive: true, details },
+			]),
+		);
+
+		await runVerify(['--json']);
+		expect(JSON.parse(readStdout(logSpy)).issues).toEqual([
+			{
+				type: 'enum_value_mismatch',
+				severity: 'warning',
+				table: '',
+				message: details,
+			},
+		]);
+
+		logSpy.mockClear();
+		await runVerify();
+		expect(readStdout(logSpy).split('\n')).toContain(`   ${details}`);
+	});
+
 	it.each([
 		'enum_value_removal',
+		'enum_value_order',
 		'partition_change',
 		'undeclared_partition',
 	] as const)(

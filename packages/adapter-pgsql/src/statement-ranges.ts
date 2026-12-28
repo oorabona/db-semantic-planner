@@ -7,6 +7,7 @@ import {
 	invisibleQualifierMessage,
 	severalBranchesMessage,
 } from '@dbsp/core/internal';
+import type { ModelIR } from '@dbsp/types';
 import type { RelationBinding } from './binding-registry.js';
 import { identifierText } from './sql-identifier.js';
 
@@ -19,6 +20,8 @@ export interface StatementRange {
 	readonly included?: true;
 	/** In an enclosing query: its alias in that FROM, or its table without one. */
 	readonly emittedAs?: string;
+	/** In an enclosing query: the model that declares it, when it is another one. */
+	readonly model?: ModelIR | undefined;
 }
 
 const aliasOf = (range: StatementRange): string =>
@@ -42,14 +45,22 @@ function push<T>(index: Map<string, T[]>, key: string, value: T): void {
 	else index.set(key, [value]);
 }
 
-function indexRanges(ranges: readonly StatementRange[]) {
+function indexRanges(ranges: readonly StatementRange[], callerNames: boolean) {
 	const written = new Map<string, StatementRange>();
 	const generated = new Map<string, StatementRange>();
 	const paths = new Map<string, StatementRange[]>();
 	const includes = new Map<string, StatementRange[]>();
 	const reads = new Map<string, StatementRange[]>();
-	for (const range of ranges)
-		(range.included ? generated : written).set(aliasOf(range), range);
+	for (const range of ranges) {
+		const alias = aliasOf(range);
+		if (
+			callerNames &&
+			range.written.length > 0 &&
+			!range.written.includes(alias)
+		)
+			continue;
+		(range.included ? generated : written).set(alias, range);
+	}
 	for (const range of ranges) {
 		// An alias keeps its range when it is also the logical name of the root.
 		for (const name of range.written)
@@ -65,12 +76,25 @@ function indexRanges(ranges: readonly StatementRange[]) {
 
 export class StatementRanges {
 	private built: ReturnType<typeof indexRanges> | undefined;
+	private direct: StatementRanges | undefined;
 
 	constructor(
 		/** In FROM order; the root, when there is one, comes first. */
 		readonly ranges: readonly StatementRange[],
 		readonly root: StatementRange | undefined = ranges[0],
+		/** Leave out an alias that the compiler chose in place of a written name. */
+		private readonly callerNames = false,
 	) {}
+
+	/**
+	 * The ranges as ORDER BY, GROUP BY and DISTINCT ON name them: an alias that
+	 * the compiler gave the root, such as `user_profiles` for `userProfiles`,
+	 * does not hide the relation of that name.
+	 */
+	get fields(): StatementRanges {
+		this.direct ??= new StatementRanges(this.ranges, this.root, true);
+		return this.direct;
+	}
 
 	/** Ranges known only by their alias, the root first. */
 	static of(bindings: readonly RelationBinding[]): StatementRanges {
@@ -87,7 +111,7 @@ export class StatementRanges {
 	}
 
 	private get index() {
-		this.built ??= indexRanges(this.ranges);
+		this.built ??= indexRanges(this.ranges, this.callerNames);
 		return this.built;
 	}
 
@@ -138,6 +162,25 @@ export class StatementRanges {
 			this.only(qualifier, [], this.readers(qualifier)) ??
 			this.branch(qualifier)
 		);
+	}
+
+	/**
+	 * Refuse in ORDER BY, GROUP BY and DISTINCT ON a qualifier that is only the
+	 * table or the CTE that one range reads under another alias. A typed ref
+	 * through a relation arrives there as text: this name may be its relation.
+	 */
+	refuseSourceName(name: string): void {
+		const { qualifier } = this.split(name);
+		if (
+			qualifier !== undefined &&
+			this.readers(qualifier).length === 1 &&
+			!this.index.written.has(qualifier) &&
+			!this.atPath(qualifier) &&
+			!this.include(qualifier)
+		)
+			throw new Error(
+				`${invisibleQualifierMessage('Qualifier', qualifier, this.names)} A table or a CTE joined under an alias is read by that alias.`,
+			);
 	}
 
 	/** Whether an include of this statement joins that name. */
@@ -215,6 +258,7 @@ export class StatementRanges {
 	): {
 		readonly binding: RelationBinding | undefined;
 		readonly column: string;
+		readonly model?: ModelIR | undefined;
 	} {
 		const own = this.split(name);
 		if (own.qualifier === undefined)
@@ -224,8 +268,11 @@ export class StatementRanges {
 		const isPath = (binding: RelationBinding, column: string) =>
 			column.includes('.') && binding.kind === 'declared-table';
 		const local = this.find(own.qualifier);
-		let first = local && { binding: local.binding, column: own.column };
-		if (first && !isPath(first.binding, first.column)) return first;
+		let first: ReturnType<StatementRanges['read']> | undefined = local && {
+			binding: local.binding,
+			column: own.column,
+		};
+		if (first && !isPath(local!.binding, own.column)) return first;
 		for (const lookup of [
 			(statement: StatementRanges, qualifier: string) =>
 				statement.ranges.find(
@@ -238,10 +285,11 @@ export class StatementRanges {
 		])
 			for (const statement of enclosing) {
 				const { qualifier, column } = statement.split(name);
-				const binding = lookup(statement, qualifier!)?.binding;
-				if (!binding) continue;
-				if (!isPath(binding, column)) return { binding, column };
-				first ??= { binding, column };
+				const range = lookup(statement, qualifier!);
+				if (!range) continue;
+				const { binding, model } = range;
+				if (!isPath(binding, column)) return { binding, column, model };
+				first ??= { binding, column, model };
 			}
 		if (first) return first;
 		throw new Error(

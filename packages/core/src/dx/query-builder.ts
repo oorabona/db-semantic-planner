@@ -1,4 +1,3 @@
-import type { RowSource } from './types.js';
 /* biome-ignore-all lint/style/noNonNullAssertion: Builder internals use non-null assertions on validated state */
 
 import type { Mutable } from '@dbsp/types/internal';
@@ -36,7 +35,11 @@ import {
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions, PlanReport } from '../planner.js';
-import { planInScope, validateIncludeStrategy } from '../planner.js';
+import {
+	includeStrategyOf,
+	planInScope,
+	validateIncludeStrategy,
+} from '../planner.js';
 import {
 	issuingReadContext,
 	registerRelationalReadPlan,
@@ -131,8 +134,6 @@ import {
 	type OrderBySpec,
 	type PaginatedResult,
 	type PaginateOptions,
-	type ProjectedRow,
-	type ProjectionEntry,
 	type QueryBuilder,
 	type RelationHints,
 	type SortDirection,
@@ -243,19 +244,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder;
 	}
 
-	// Overload: names, expressions and references → one key per entry
-	columns<const T extends readonly ProjectionEntry<TResult>[]>(
-		columns: T,
-	): QueryBuilder<
-		ProjectedRow<RowSource<string, TResult>, T>,
-		TResult,
-		RowSource<string, TResult>
-	>;
-	// Implementation — cast to TResult to match the most general overload signature.
-	// The overloads above refine the type; the implementation signature is intentionally
-	// broad to satisfy every overload (TypeScript requires an assignable
-	// implementation signature).
-	// biome-ignore lint/suspicious/noExplicitAny: implementation signature accepts erased type — public overloads above guarantee the correct narrowed return type for callers
+	// biome-ignore lint/suspicious/noExplicitAny: the interface types the row
 	columns(columns: readonly unknown[]): QueryBuilder<any> {
 		const builder = this.clone();
 
@@ -340,7 +329,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			| ColumnRef<string, string, unknown>
 			| DistinctField,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 
 		let field: string | undefined;
@@ -395,7 +384,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	sum(
 		field: string | ColumnRef<string, string, unknown> | DistinctField,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const isDistinct = isDistinctField(field);
 		const fieldName = isDistinct
@@ -414,7 +403,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	avg(
 		field: string | ColumnRef<string, string, unknown> | DistinctField,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const isDistinct = isDistinctField(field);
 		const fieldName = isDistinct
@@ -433,7 +422,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	min(
 		field: string | ColumnRef<string, string, unknown>,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const agg: AggregateIntent = {
 			function: 'min',
@@ -447,7 +436,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	max(
 		field: string | ColumnRef<string, string, unknown>,
 		as?: string,
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		const builder = this.clone();
 		const agg: AggregateIntent = {
 			function: 'max',
@@ -652,16 +641,11 @@ export class QueryBuilderImpl<TResult = unknown>
 		return builder;
 	}
 
-	where(
-		condition:
-			| WhereIntent
-			| PredicateRef
-			| WhereFilter<
-					[TResult] extends [never] ? Record<string, unknown> : TResult
-			  >,
-	): QueryBuilder<TResult> {
+	where(condition: object): QueryBuilder<any, any, any> {
 		const builder = this.clone();
-		builder.whereIntents.push(readCondition(condition));
+		builder.whereIntents.push(
+			readCondition(condition as WhereIntent | PredicateRef | WhereFilter),
+		);
 		return builder;
 	}
 
@@ -669,10 +653,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		relationOrTableOrBatch: string | BatchValuesRef,
 		opts?: {
 			type?: 'inner' | 'left';
-			on?: WhereIntent;
+			on?: any;
 			as?: string | readonly string[];
 		},
-	): QueryBuilder<TResult> {
+	): QueryBuilder<any, any, any> {
 		if (isQueryBuilderSource(relationOrTableOrBatch))
 			throw new InvalidOperationError(
 				'join',
@@ -799,6 +783,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		classifySource: SourceClassifier | undefined,
 		warnOnLock = false,
 		builtIntent?: QueryIntent,
+		compiler?: Pick<Adapter, 'resolveIncludeStrategy'>,
 	): PlanReport {
 		const localRoot =
 			!this.batchValuesSource && classifySource?.(this.from) === 'local';
@@ -809,7 +794,12 @@ export class QueryBuilderImpl<TResult = unknown>
 		}
 
 		// E15: Warn when lock is used outside a transaction context
-		if (warnOnLock && intent.lock && !this.ctx.inTransaction) {
+		if (
+			warnOnLock &&
+			intent.lock &&
+			!this.ctx.inTransaction &&
+			this.ctx.dialectCapabilities?.supportsRowLevelLocks !== false
+		) {
 			emitWarning(
 				'[dbsp] Row-level lock (FOR UPDATE/SHARE) used outside a transaction. ' +
 					'Locks are only effective within a transaction.',
@@ -830,6 +820,9 @@ export class QueryBuilderImpl<TResult = unknown>
 
 		return planInScope(intentWithHints, this.ctx.model, planOptions, {
 			classifySource,
+			resolveIncludeStrategy: includeStrategyOf(compiler ?? this.ctx.adapter),
+			dialectCapabilitiesOverride:
+				this.ctx.planOptionsOverride?.dialectCapabilities,
 		});
 	}
 
@@ -1747,7 +1740,11 @@ export class QueryBuilderImpl<TResult = unknown>
 	/** @internal — called by stream-impl */
 	planBuiltIntent(intent: QueryIntent, planOptions: PlanOptions): PlanReport {
 		planOptions = this.withDefaultFilterPlanOptions(planOptions);
-		return planInScope(intent, this.ctx.model, planOptions, {});
+		return planInScope(intent, this.ctx.model, planOptions, {
+			resolveIncludeStrategy: includeStrategyOf(this.ctx.adapter),
+			dialectCapabilitiesOverride:
+				this.ctx.planOptionsOverride?.dialectCapabilities,
+		});
 	}
 
 	/**
@@ -1844,8 +1841,10 @@ export class QueryBuilderImpl<TResult = unknown>
 			this.ctx.schemaName,
 			this.ctx.adapter,
 		);
-		const planIn = (classifySource: SourceClassifier) =>
-			this.planWith(classifySource);
+		const planIn = (
+			classifySource: SourceClassifier,
+			compiler?: Pick<Adapter, 'resolveIncludeStrategy'>,
+		) => this.planWith(classifySource, false, undefined, compiler);
 		// A root that names no model table, or a VALUES occurrence, has no plan of
 		// its own here: the compile scope that declares it plans it.
 		if (

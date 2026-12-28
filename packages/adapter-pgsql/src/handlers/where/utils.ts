@@ -121,15 +121,20 @@ export function resolveAddressedColumnMetadata(
 	state: CompilerState,
 ): import('@dbsp/types').ColumnIR | undefined {
 	if (logicalTable === undefined || columnName === '*') return undefined;
+	const model = ctx.model;
+	if (model === undefined) return undefined;
 	if (!state.addressedColumns) state.addressedColumns = new Map();
-	let columns = state.addressedColumns.get(logicalTable);
+	let tables = state.addressedColumns.get(model);
+	if (!tables) {
+		tables = new Map();
+		state.addressedColumns.set(model, tables);
+	}
+	let columns = tables.get(logicalTable);
 	if (!columns) {
 		columns = new Map(
-			(ctx.typeLookupModel ?? ctx.model)
-				?.getTable(logicalTable)
-				?.columns.map((col) => [col.name, col]),
+			model.getTable(logicalTable)?.columns.map((col) => [col.name, col]),
 		);
-		state.addressedColumns.set(logicalTable, columns);
+		tables.set(logicalTable, columns);
 	}
 	return columns.get(columnName);
 }

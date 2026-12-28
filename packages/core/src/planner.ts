@@ -28,9 +28,12 @@ import {
  */
 
 import type {
+	CompilingAdapter,
 	CTEDefinition,
 	DecisionType,
 	DialectCapabilities,
+	IncludeStrategyDecision,
+	IncludeStrategyRequest,
 	PlanDecision,
 	PlanOptions,
 	PlanReport,
@@ -46,6 +49,7 @@ import {
 	belongsToManyTraversalRefusal,
 	dropsJoinIncludeData,
 	findDeclaredRelation,
+	isUniqueOrder,
 	markPlannedReport,
 	resolveDeclaredRelationKeys,
 } from '@dbsp/types/internal';
@@ -90,14 +94,6 @@ import { getRelationalReadPolicy } from './relational-read-plans.js';
 
 /**
  * A warning about the query plan
- */
-
-// ============================================================================
-// CTE Types
-// ============================================================================
-
-/**
- * CTE definition for extracted subqueries
  */
 
 // ============================================================================
@@ -240,14 +236,23 @@ export function validateRecursiveShape(intent: RecursiveIntent): void {
 // Planner State (Internal)
 // ============================================================================
 
+/** Every option that the planner reads, with its default. */
+type ResolvedPlanOptions = Required<
+	Omit<PlanOptions, 'enableCTEs' | 'cteThreshold'>
+>;
+
 interface PlannerState {
 	decisions: PlanDecision[];
 	warnings: PlanWarning[];
 	ctes: CTEDefinition[];
 	relationsAnalyzed: number;
 	decisionCounters: Record<DecisionType, number>;
-	relationAccessCounts: Map<string, string[]>; // relation path -> intent paths
 	visitedIncludes: Set<string>; // For circular detection
+	readonly includesAs?: PlanScope['includesAs'];
+	readonly resolveIncludeStrategy?: PlanScope['resolveIncludeStrategy'];
+	readonly dialectCapabilitiesOverride?: DialectCapabilities | undefined;
+	readonly joinDropsData?: boolean;
+	readonly includeLimits?: WeakMap<IncludeIntent, boolean>;
 }
 
 // ============================================================================
@@ -271,6 +276,12 @@ export interface PlanScope {
 	readonly classifySource?:
 		| ((name: string) => ResolvedRange['source'])
 		| undefined;
+	/** The one strategy that the caller compiles nested includes with, whatever a hint or a default asks for. */
+	readonly includesAs?: 'json_agg';
+	/** The compiler that will emit ordinary includes in this scope. */
+	readonly resolveIncludeStrategy?: CompilingAdapter['resolveIncludeStrategy'];
+	/** The author's capability override for that compiler's policy. */
+	readonly dialectCapabilitiesOverride?: DialectCapabilities | undefined;
 	/** A scalar subquery body: ranges are allocated by the enclosing query's allocator. */
 	readonly nested?: {
 		readonly allocator: RangeAllocator;
@@ -348,18 +359,22 @@ export function planInScope(
 			'recursive-cte': 0,
 			'bidirectional-edges': 0,
 		},
-		relationAccessCounts: new Map(),
 		visitedIncludes: new Set(),
+		...(scope.includesAs && { includesAs: scope.includesAs }),
+		resolveIncludeStrategy: scope.resolveIncludeStrategy,
+		dialectCapabilitiesOverride: scope.dialectCapabilitiesOverride,
+		...(intent.include?.length && {
+			joinDropsData: dropsJoinIncludeData(intent),
+			includeLimits: new WeakMap<IncludeIntent, boolean>(),
+		}),
 	};
 
-	const opts: Required<PlanOptions> = {
+	const opts: ResolvedPlanOptions = {
 		whereReservedNames: options.whereReservedNames ?? [],
 		defaultFilters: copyDefaultFilters(
 			options.defaultFilters ?? Object.create(null),
 		),
 		forceJoinType: options.forceJoinType as 'left' | 'inner',
-		enableCTEs: options.enableCTEs ?? true,
-		cteThreshold: options.cteThreshold ?? 2,
 		maxIncludeDepth: options.maxIncludeDepth ?? 5,
 		defaultIncludeStrategy: options.defaultIncludeStrategy ?? 'auto',
 		dialectCapabilities: options.dialectCapabilities as DialectCapabilities,
@@ -408,7 +423,10 @@ export function planInScope(
 
 	// Process where clause
 	if (optimizedWhere) {
-		processWhere(optimizedWhere, intent.from, model, state, opts, 'where');
+		processWhere(optimizedWhere, intent.from, model, state, opts, 'where', {
+			...TOP_SCOPE,
+			typedOrigin: true,
+		});
 	}
 
 	// Process includes
@@ -424,7 +442,7 @@ export function planInScope(
 					opts,
 					`include[${i}]`,
 					0,
-					false,
+					undefined,
 					'',
 					intent,
 				);
@@ -471,11 +489,6 @@ export function planInScope(
 			),
 		};
 	});
-
-	// Extract CTEs if enabled
-	if (opts.enableCTEs) {
-		extractCTEs(state, opts.cteThreshold);
-	}
 
 	// Detect raw SQL usage and add security warnings
 	detectRawSqlUsage(intent, state);
@@ -643,7 +656,6 @@ export function planRecursive(
 			'recursive-cte': 0,
 			'bidirectional-edges': 0,
 		},
-		relationAccessCounts: new Map(),
 		visitedIncludes: new Set(),
 	};
 
@@ -1032,6 +1044,8 @@ function optimizeInToExists(
 
 		case 'and': {
 			const andWhere = where as WhereAndIntent;
+			// A `oneRow` condition reaches the resolver as written, which checks it.
+			if (andWhere.oneRow) return where;
 			const optimized = andWhere.conditions.map((c) =>
 				optimizeInToExists(c, sourceTable, model, classifySource, negated),
 			);
@@ -1085,17 +1099,17 @@ function optimizeInToExists(
  * so a quantifier the resolver anchors by origin is decided from that table.
  */
 interface DecisionScope {
-	readonly inBody: boolean;
+	readonly typedOrigin: boolean;
 	readonly tokens: ReadonlyMap<object, string>;
 }
-const TOP_SCOPE: DecisionScope = { inBody: false, tokens: new Map() };
+const TOP_SCOPE: DecisionScope = { typedOrigin: false, tokens: new Map() };
 
 function processWhere(
 	where: WhereIntent,
 	sourceTable: string,
 	model: ModelIR,
 	state: PlannerState,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	scope: DecisionScope = TOP_SCOPE,
 ): void {
@@ -1117,13 +1131,13 @@ function processWhere(
 
 		case 'relationFilter': {
 			// A callback relation starts at its quantifier's target table; a
-			// table-rooted one below a body at its own table (#1014 O1, O2).
+			// table-rooted one at its own table (#1014 O1, O2).
 			const token = (where as { readonly [CALLBACK_SCOPE]?: object })[
 				CALLBACK_SCOPE
 			];
 			const source =
 				(token !== undefined ? scope.tokens.get(token) : undefined) ??
-				(scope.inBody && where.pathRef && where.pathTable !== undefined
+				(scope.typedOrigin && where.pathRef && where.pathTable !== undefined
 					? where.pathTable
 					: sourceTable);
 			processRelationFilter(
@@ -1242,7 +1256,7 @@ function processRelationFilter(
 	sourceTable: string,
 	model: ModelIR,
 	state: PlannerState,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	nestedWhere?: WhereIntent,
 	mode?: 'some' | 'every' | 'none',
@@ -1272,12 +1286,6 @@ function processRelationFilter(
 
 		// Validate traversal even for plan() callers; compilation resolves physical pairs.
 		resolveDeclaredRelationKeys(model, currentSource, relation);
-
-		// Track relation access for CTE extraction
-		const relPath = `${currentSource}.${relation.name}`;
-		const paths = state.relationAccessCounts.get(relPath) ?? [];
-		paths.push(chainPath);
-		state.relationAccessCounts.set(relPath, paths);
 
 		// Determine filter strategy (only for last relation in chain)
 		if (isLastInChain) {
@@ -1312,7 +1320,7 @@ function processRelationFilter(
 					opts,
 					`${intentPath}.where`,
 					{
-						inBody: true,
+						typedOrigin: true,
 						tokens:
 							token === undefined
 								? scope.tokens
@@ -1336,14 +1344,15 @@ function processInclude(
 	sourceTable: string,
 	model: ModelIR,
 	state: PlannerState,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	depth: number,
-	ancestorIsLeftJoin = false,
+	ancestorLeftJoin?: 'left' | 'default-filter',
 	parentIncludePath = '',
 	queryIntent?: QueryIntent,
 	/** The names the caller gave the parents, for a refusal. */
 	writtenParents: readonly string[] = [],
+	parent?: IncludeStrategyRequest['parent'],
 ): void {
 	state.relationsAnalyzed++;
 	const pathSegment = include.via || include.relation;
@@ -1390,12 +1399,6 @@ function processInclude(
 	}
 	if (!isSelfReferentialRelation) state.visitedIncludes.add(includePath);
 
-	// Track relation access for CTE extraction
-	const relationPath = `${sourceTable}.${relation.name}`;
-	const paths = state.relationAccessCounts.get(relationPath) ?? [];
-	paths.push(intentPath);
-	state.relationAccessCounts.set(relationPath, paths);
-
 	const isRecursiveInclude = validateRecursiveIncludeStrategy(
 		include,
 		relation,
@@ -1416,30 +1419,29 @@ function processInclude(
 		);
 	}
 	// Validate runtime strategy inputs before recursive/join shortcuts can discard them.
-	if (include.strategy !== undefined && include.strategy !== 'flat') {
+	if (
+		include.strategy !== undefined &&
+		include.strategy !== 'flat' &&
+		include.strategy !== 'auto'
+	) {
 		validateIncludeStrategy(include.strategy, opts.dialectCapabilities);
 	}
-	let resolution: IncludeStrategyResolution;
-	if (isRecursiveInclude) {
-		resolution = { strategy: 'cte', source: 'recursive' };
-	} else {
-		resolution =
-			include.strategy === 'flat'
-				? determineFlatIncludeStrategy(
-						relation,
-						include,
-						opts,
-						intentPath,
-						fullPath,
-					)
-				: determineIncludeStrategy(
-						relation,
-						include,
-						opts,
-						intentPath,
-						fullPath,
-					);
-	}
+	const output =
+		parent?.output === 'flat' || include.strategy === 'flat'
+			? 'flat'
+			: 'nested';
+	const resolution: PlannedIncludeStrategy = isRecursiveInclude
+		? { strategy: 'cte', reason: 'recursive', alternatives: [] }
+		: planOrdinaryInclude(
+				include,
+				relation,
+				intentPath,
+				fullPath,
+				output,
+				parent,
+				state,
+				opts,
+			);
 	const includeStrategy = resolution.strategy;
 	const optionPath = `${intentPath}(${fullPath})`;
 	// An ordinary CTE include joins its target and projects none of it (#1776).
@@ -1448,9 +1450,11 @@ function processInclude(
 	if (includeStrategy === 'cte' && !isRecursiveInclude)
 		throw new InvalidOperationError(
 			'include',
-			resolution.source === 'relation hint'
+			resolution.reason === 'relation hint'
 				? `Include ${optionPath} cannot use 'cte', the includeStrategy hint of relation '${relation.name}': only a recursive include reads its relation through a CTE. Change that hint.`
-				: `Include ${optionPath} cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.`,
+				: resolution.reason === 'defaultIncludeStrategy'
+					? `Include ${optionPath} cannot use 'cte', the defaultIncludeStrategy: only a recursive include reads its relation through a CTE. Remove that default.`
+					: `Include ${optionPath} cannot use 'cte': only a recursive include reads its relation through a CTE.`,
 		);
 
 	validateIncludeOptions(include, includeStrategy, intentPath, fullPath);
@@ -1467,7 +1471,7 @@ function processInclude(
 	if (
 		includeStrategy === 'join' &&
 		include.strategy !== 'flat' &&
-		dropsJoinIncludeData(queryIntent)
+		state.joinDropsData
 	)
 		throw new InvalidOperationError(
 			'include',
@@ -1478,11 +1482,19 @@ function processInclude(
 	// When an ancestor used LEFT JOIN (optional relation), cascade LEFT to preserve
 	// parent rows — even for relations that would normally be INNER (required).
 	// An explicit join: 'inner' override on THIS hop resets the cascade for children.
-	const autoJoinType = determineJoinType(relation, opts, !!include.where);
-	const cascadedJoinType: 'inner' | 'left' =
-		ancestorIsLeftJoin && include.join === undefined ? 'left' : autoJoinType;
+	const autoJoinType = resolution.preserveParent
+		? 'left'
+		: determineJoinType(relation, opts, !!include.where);
+	const inheritsLeftJoin =
+		ancestorLeftJoin !== undefined && include.join === undefined;
+	const cascadedJoinType = inheritsLeftJoin ? 'left' : autoJoinType;
 	const explicitJoinType: 'inner' | 'left' | undefined =
 		includeStrategy === 'join' ? (include.join ?? cascadedJoinType) : undefined;
+	const leftJoinCause = resolution.preserveParent
+		? 'default-filter'
+		: inheritsLeftJoin && ancestorLeftJoin === 'default-filter'
+			? 'ancestor-default-filter'
+			: undefined;
 
 	const includeDecisionId = generateDecisionId(state, 'include-strategy');
 	const parentKey =
@@ -1526,15 +1538,7 @@ function processInclude(
 		// Embed joinType so the adapter's join handler can use it directly
 		...(explicitJoinType !== undefined && { joinType: explicitJoinType }),
 		reasoning: generateIncludeReasoning(relation, resolution),
-		alternatives: isRecursiveInclude
-			? []
-			: getAlternativeStrategies(
-					includeStrategy,
-					opts.dialectCapabilities,
-					include,
-					relation,
-					queryIntent,
-				),
+		alternatives: resolution.alternatives,
 	});
 
 	// CLI-012/CLI-012c: a recursive include reads its relation through a CTE.
@@ -1573,7 +1577,7 @@ function processInclude(
 			reasoning: generateJoinReasoning(
 				relation,
 				explicitJoinType,
-				!!include.where,
+				leftJoinCause,
 			),
 			alternatives: explicitJoinType === 'left' ? ['inner'] : ['left'],
 		});
@@ -1597,8 +1601,13 @@ function processInclude(
 		// - If this hop emits LEFT JOIN → children inherit the cascade
 		// - If this hop emits INNER JOIN (explicit or auto) → cascade resets
 		// When strategy is not 'join' (json_agg, lateral, cte), explicitJoinType is
-		// undefined → false → no cascade (non-join strategies don't affect the chain).
-		const nextAncestorIsLeftJoin = explicitJoinType === 'left';
+		// undefined and no cascade (non-join strategies don't affect the chain).
+		const nextAncestorLeftJoin =
+			explicitJoinType === 'left'
+				? leftJoinCause === undefined
+					? 'left'
+					: 'default-filter'
+				: undefined;
 		for (let i = 0; i < include.include.length; i++) {
 			const nestedInc = include.include[i];
 			if (nestedInc) {
@@ -1610,10 +1619,14 @@ function processInclude(
 					opts,
 					`${intentPath}.include[${i}]`,
 					depth + 1,
-					nextAncestorIsLeftJoin,
+					nextAncestorLeftJoin,
 					fullPath,
 					queryIntent,
 					[...writtenParents, include.relation],
+					{
+						strategy: includeStrategy,
+						output,
+					},
 				);
 			}
 		}
@@ -1691,27 +1704,34 @@ function validateStrategy(
 	return strategy === 'auto' ? 'join' : (strategy as ResolvedIncludeStrategy);
 }
 
-type IncludeStrategySource =
-	| 'explicit join'
-	| 'relation hint'
-	| 'defaultIncludeStrategy'
-	| 'per-parent limit'
-	| 'nested output'
-	| 'flat output'
-	| 'recursive';
-interface IncludeStrategyResolution {
-	strategy: ResolvedIncludeStrategy;
-	source: IncludeStrategySource;
+type IncludeStrategyChoice = Pick<
+	IncludeStrategyDecision,
+	'strategy' | 'reason'
+>;
+type PlannedIncludeStrategy = IncludeStrategyDecision & {
+	readonly preserveParent?: boolean;
+};
+
+/** Use the same compiler instance for planning and emission. */
+export function includeStrategyOf(
+	compiler: Pick<CompilingAdapter, 'resolveIncludeStrategy'> | undefined,
+): CompilingAdapter['resolveIncludeStrategy'] {
+	const choose = compiler?.resolveIncludeStrategy;
+	return (
+		choose &&
+		((request, override) =>
+			Reflect.apply(choose, compiler, [request, override]))
+	);
 }
 
 /** Shared precedence for non-recursive includes, before branch selection. */
 function resolveIncludeAuthority(
 	relation: RelationIR,
 	include: IncludeIntent,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	intentPath: string,
 	fullPath = include.relation,
-): IncludeStrategyResolution | undefined {
+): IncludeStrategyChoice | undefined {
 	if (include.join !== undefined) {
 		if (
 			relation.includeStrategy !== 'auto' &&
@@ -1721,10 +1741,10 @@ function resolveIncludeAuthority(
 				`Include at ${intentPath}(${fullPath}) cannot use explicit join because relation '${relation.name}' declares includeStrategy '${relation.includeStrategy}'. Use 'auto' or 'join', or remove include.join.`,
 			);
 		}
-		return { strategy: 'join', source: 'explicit join' };
+		return { strategy: 'join', reason: 'explicit join' };
 	}
 	if (relation.includeStrategy !== 'auto') {
-		return { strategy: relation.includeStrategy, source: 'relation hint' };
+		return { strategy: relation.includeStrategy, reason: 'relation hint' };
 	}
 	const strategy = opts.defaultIncludeStrategy;
 	if (
@@ -1734,95 +1754,156 @@ function resolveIncludeAuthority(
 			strategy === 'join' ||
 			strategy === 'lateral')
 	) {
-		return { strategy, source: 'defaultIncludeStrategy' };
+		return { strategy, reason: 'defaultIncludeStrategy' };
 	}
 	return undefined;
 }
 
-function determineIncludeStrategy(
-	relation: RelationIR,
+function planOrdinaryInclude(
 	include: IncludeIntent,
-	opts: Required<PlanOptions>,
+	relation: RelationIR,
 	intentPath: string,
-	fullPath = include.relation,
-): IncludeStrategyResolution {
-	const resolution = resolveIncludeAuthority(
+	relationPath: string,
+	output: IncludeStrategyRequest['output'],
+	parent: IncludeStrategyRequest['parent'],
+	state: PlannerState,
+	opts: ResolvedPlanOptions,
+): PlannedIncludeStrategy {
+	const forced = include.strategy !== 'flat' ? state.includesAs : undefined;
+	const request: IncludeStrategyRequest = {
 		relation,
 		include,
-		opts,
+		output,
+		hasPerParentLimit: hasPerParentLimit(include, state.includeLimits),
+		defaultFilter: getDefaultFilter(opts.defaultFilters, relation.target),
 		intentPath,
-		fullPath,
-	) ?? {
-		strategy: selectNestedOutputStrategy(opts.dialectCapabilities),
-		source: 'nested output' as const,
+		relationPath,
+		parent,
+		joinDropsData: state.joinDropsData === true,
+		requested: forced
+			? undefined
+			: resolveIncludeAuthority(
+					relation,
+					include,
+					opts,
+					intentPath,
+					relationPath,
+				),
 	};
-	validateIncludeStrategy(resolution.strategy, opts.dialectCapabilities);
-	return resolution;
+	let decision: IncludeStrategyDecision;
+	let preserveParent = false;
+	if (forced) {
+		// NQL compiles includes on a binding as JSON regardless of ordinary preferences.
+		decision = {
+			strategy: forced,
+			reason: 'nested output',
+			alternatives: declaredIncludeAlternatives(opts.dialectCapabilities),
+		};
+	} else if (state.resolveIncludeStrategy) {
+		decision = state.resolveIncludeStrategy(
+			request,
+			state.dialectCapabilitiesOverride,
+		);
+		if (request.requested && decision.strategy !== request.requested.strategy) {
+			throw new UnsupportedStrategyError(
+				`Include at ${intentPath}(${relationPath}) requires strategy '${request.requested.strategy}' selected by ${request.requested.reason}, but the adapter chose '${decision.strategy}'.`,
+			);
+		}
+		if (request.requested) {
+			decision = { ...decision, reason: request.requested.reason };
+		} else if (output === 'nested') {
+			if (decision.strategy === 'lateral' && isToManyInclude(relation)) {
+				throw new InvalidOperationError(
+					'include',
+					`Include ${intentPath}(${relationPath}) cannot use 'lateral' for a nested to-many relation. Use NQL | flat or choose a strategy that returns one array per parent.`,
+				);
+			}
+			preserveParent =
+				decision.strategy === 'join' &&
+				request.defaultFilter !== undefined &&
+				include.where === undefined &&
+				relation.joinDefault === 'auto' &&
+				opts.forceJoinType === undefined &&
+				!(
+					state.dialectCapabilitiesOverride &&
+					decision.chosenByCapabilityOverride
+				);
+		}
+		if (include.strategy === 'flat') checkFlatStrategy(request, decision);
+	} else {
+		decision = selectDeclaredIncludeStrategy(request, opts.dialectCapabilities);
+	}
+	return {
+		...decision,
+		preserveParent,
+		alternatives: filterIncludeAlternatives(request, decision),
+	};
 }
 
-/** Resolve applicable authority inputs before validating flat output and limits. */
-function determineFlatIncludeStrategy(
-	relation: RelationIR,
-	include: IncludeIntent,
-	opts: Required<PlanOptions>,
-	intentPath: string,
-	fullPath = include.relation,
-): IncludeStrategyResolution {
-	const needsLateral = include.limit != null || hasNestedLimit(include);
-	const resolution = resolveIncludeAuthority(
-		relation,
-		include,
-		opts,
-		intentPath,
-		fullPath,
-	) ?? {
-		strategy: needsLateral ? ('lateral' as const) : ('join' as const),
-		source: needsLateral
-			? ('per-parent limit' as const)
-			: ('flat output' as const),
-	};
-	const { strategy: selected, source } = resolution;
-	if (selected === 'json_agg' || selected === 'cte') {
+/** Compatibility policy for standalone plans and adapters that still use the published declarations. */
+export function selectDeclaredIncludeStrategy(
+	request: IncludeStrategyRequest,
+	capabilities: DialectCapabilities | undefined,
+): IncludeStrategyDecision {
+	const flat = request.include.strategy === 'flat';
+	const choice: IncludeStrategyChoice =
+		request.requested ??
+		(flat
+			? request.hasPerParentLimit
+				? { strategy: 'lateral', reason: 'per-parent limit' }
+				: { strategy: 'join', reason: 'flat output' }
+			: {
+					strategy: capabilities?.supportsJsonAgg ? 'json_agg' : 'join',
+					reason: 'nested output',
+				});
+	if (flat) {
+		checkFlatStrategy(request, choice);
+		if (choice.strategy === 'lateral' && !capabilities?.supportsLateralJoin) {
+			throw new UnsupportedStrategyError(
+				`Flat output for relation '${request.relationPath}' requires a dialect with supportsLateralJoin; current dialect (${capabilities?.name ?? 'no capabilities'}) does not support it. Accepted strategies for flat output: 'join', 'lateral'.`,
+			);
+		}
+	}
+	validateIncludeStrategy(choice.strategy, capabilities);
+	return { ...choice, alternatives: declaredIncludeAlternatives(capabilities) };
+}
+
+function checkFlatStrategy(
+	{ hasPerParentLimit, relationPath }: IncludeStrategyRequest,
+	{ strategy, reason }: IncludeStrategyChoice,
+): void {
+	if (strategy === 'json_agg' || strategy === 'cte') {
+		const choice =
+			reason === 'relation hint'
+				? `relation includeStrategy hint '${strategy}'`
+				: `'${strategy}' selected by ${reason}`;
 		throw new UnsupportedStrategyError(
-			`Flat output for relation '${fullPath}' cannot use relation includeStrategy hint '${selected}'. Use 'auto', 'join', or 'lateral'.`,
+			`Flat output for relation '${relationPath}' cannot use ${choice}. Use 'auto', 'join', or 'lateral'.`,
 		);
 	}
-	if (selected === 'join' && needsLateral) {
+	if (strategy === 'join' && hasPerParentLimit) {
 		throw new InvalidOperationError(
 			'include',
-			`Flat output for relation '${fullPath}' cannot use 'join' selected by ${source === 'relation hint' ? 'relation includeStrategy hint' : source} because the include or a nested include has a per-parent limit. Accepted strategies for flat output: 'join', 'lateral'; per-parent limits require 'lateral' with a dialect that supports lateral joins.`,
+			`Flat output for relation '${relationPath}' cannot use 'join' selected by ${reason === 'relation hint' ? 'relation includeStrategy hint' : reason} because the include or a nested include has a per-parent limit. Accepted strategies for flat output: 'join', 'lateral'; per-parent limits require 'lateral' with a dialect that supports lateral joins.`,
 		);
 	}
-	if (
-		selected === 'lateral' &&
-		!opts.dialectCapabilities?.supportsLateralJoin
-	) {
-		throw new UnsupportedStrategyError(
-			`Flat output for relation '${fullPath}' requires a dialect with supportsLateralJoin; current dialect (${opts.dialectCapabilities?.name ?? 'no capabilities'}) does not support it. Accepted strategies for flat output: 'join', 'lateral'.`,
-		);
-	}
-	validateIncludeStrategy(selected, opts.dialectCapabilities);
-	return resolution;
 }
 
 /**
- * Check if any nested include (recursively) has a limit set.
- * Used to determine if an intermediate ancestor needs LATERAL for cascade.
+ * A flat ancestor must preserve its own limit and any descendant's limit.
+ * Remember the result so strategy selection and validation share one traversal.
  */
-function hasNestedLimit(include: IncludeIntent): boolean {
-	if (!include.include || include.include.length === 0) return false;
-	for (const child of include.include) {
-		if (child.limit != null) return true;
-		if (hasNestedLimit(child)) return true;
-	}
-	return false;
-}
-
-/** Select nested output when no applicable authority overrides it. */
-function selectNestedOutputStrategy(
-	capabilities: DialectCapabilities | undefined,
-): ResolvedIncludeStrategy {
-	return capabilities?.supportsJsonAgg ? 'json_agg' : 'join';
+function hasPerParentLimit(
+	include: IncludeIntent,
+	limits: WeakMap<IncludeIntent, boolean> | undefined,
+): boolean {
+	const known = limits?.get(include);
+	if (known !== undefined) return known;
+	const limited =
+		include.limit != null ||
+		include.include?.some((child) => hasPerParentLimit(child, limits)) === true;
+	limits?.set(include, limited);
+	return limited;
 }
 
 /**
@@ -1941,26 +2022,32 @@ function isToManyInclude(relation: RelationIR): boolean {
 	return relation.type === 'hasMany' || relation.type === 'belongsToMany';
 }
 
-/** Get alternatives that honour the include options and dialect capabilities. */
-function getAlternativeStrategies(
-	strategy: ResolvedIncludeStrategy,
+function declaredIncludeAlternatives(
 	capabilities: DialectCapabilities | undefined,
-	include: IncludeIntent,
-	relation: RelationIR,
-	queryIntent: QueryIntent | undefined,
-): string[] {
-	const allStrategies: ResolvedIncludeStrategy[] =
-		include.strategy === 'flat'
-			? ['join', 'lateral']
-			: ['join', 'lateral', 'json_agg'];
+): ResolvedIncludeStrategy[] {
+	const strategies: ResolvedIncludeStrategy[] = ['join'];
+	if (capabilities?.supportsLateralJoin) strategies.push('lateral');
+	if (capabilities?.supportsJsonAgg) strategies.push('json_agg');
+	return strategies;
+}
 
-	// Filter out current strategy and unsupported ones
-	return allStrategies.filter((s) => {
-		if (s === strategy) return false;
+/** An adapter's alternatives still have to honor the authored result shape. */
+function filterIncludeAlternatives(
+	{
+		include,
+		relation,
+		joinDropsData,
+		hasPerParentLimit,
+	}: IncludeStrategyRequest,
+	{ strategy, alternatives }: IncludeStrategyDecision,
+): ResolvedIncludeStrategy[] {
+	return alternatives.filter((s) => {
+		if (s === strategy || s === 'cte') return false;
+		if (include.strategy === 'flat' && s === 'json_agg') return false;
 		if (
 			s === 'join' &&
 			include.strategy !== 'flat' &&
-			(isToManyInclude(relation) || dropsJoinIncludeData(queryIntent))
+			(isToManyInclude(relation) || joinDropsData)
 		)
 			return false;
 		if (include.join !== undefined && s !== 'join') return false;
@@ -1977,7 +2064,7 @@ function getAlternativeStrategies(
 			s === 'join'
 		)
 			return false;
-		if (include.strategy === 'flat' && hasNestedLimit(include) && s === 'join')
+		if (include.strategy === 'flat' && hasPerParentLimit && s === 'join')
 			return false;
 		if (s === 'lateral') {
 			if (include.orderBy !== undefined && include.limit === undefined)
@@ -1990,16 +2077,13 @@ function getAlternativeStrategies(
 		)
 			return false;
 		if (s === 'lateral' && !selectsWholeIncludeRow(include)) return false;
-		if (!capabilities) return s === 'join'; // No capabilities = only basic strategies
-		if (s === 'lateral' && !capabilities.supportsLateralJoin) return false;
-		if (s === 'json_agg' && !capabilities.supportsJsonAgg) return false;
 		return true;
 	});
 }
 
 function determineJoinType(
 	relation: RelationIR,
-	opts: Required<PlanOptions>,
+	opts: ResolvedPlanOptions,
 	hasFilter: boolean,
 ): 'left' | 'inner' {
 	// Forced join type takes precedence
@@ -2057,71 +2141,6 @@ function detectRawSqlUsage(intent: QueryIntent, state: PlannerState): void {
 }
 
 // ============================================================================
-// CTE Extraction
-// ============================================================================
-
-function extractCTEs(state: PlannerState, threshold: number): void {
-	// PERF (FIND-053): build O(1) lookup structures once before the R-relation loop,
-	// replacing O(R×D) linear scans (decisions.find + ctes.some) inside the loop.
-	const decisionByTableRelation = new Map<string, PlanDecision>();
-	for (const d of state.decisions) {
-		if (d.type === 'include-strategy') {
-			const k = `${d.context?.sourceTable ?? ''}:${d.context?.relation ?? ''}`;
-			// Keep first match (earliest decision wins)
-			if (!decisionByTableRelation.has(k)) {
-				decisionByTableRelation.set(k, d);
-			}
-		}
-	}
-	const cteNameSet = new Set(state.ctes.map((c) => c.name));
-
-	for (const [relationPath, intentPaths] of state.relationAccessCounts) {
-		if (intentPaths.length >= threshold) {
-			const parts = relationPath.split('.');
-			const table = parts[0] ?? 'unknown';
-			const relation = parts[1] ?? 'unknown';
-			const cteName = `cte_${table}_${relation}`;
-
-			// SPEC-002: Skip CTE extraction if the include strategy is 'json_agg'.
-			// json_agg uses a subquery that doesn't benefit from CTEs and would conflict.
-			// Other strategies (join, cte, separate) can still use CTE extraction.
-			const includeStrategyDecision = decisionByTableRelation.get(
-				`${table}:${relation}`,
-			);
-			if (includeStrategyDecision?.choice === 'json_agg') {
-				// json_agg strategy uses its own subquery - CTE extraction not needed
-				continue;
-			}
-
-			// Skip if CTE already exists (from include processing)
-			if (cteNameSet.has(cteName)) {
-				continue;
-			}
-
-			state.ctes.push({
-				name: cteName,
-				purpose: `${relation} relation accessed ${intentPaths.length} times`,
-				referencedBy: Object.freeze(intentPaths.slice()),
-				sourceIntent: relationPath,
-			});
-
-			const decisionId = generateDecisionId(state, 'cte-extraction');
-			state.decisions.push({
-				id: decisionId,
-				type: 'cte-extraction',
-				context: {
-					sourceTable: table,
-					relation,
-				},
-				choice: cteName,
-				reasoning: `Extracting ${relationPath} to CTE "${cteName}" because it is accessed ${intentPaths.length} times (threshold: ${threshold})`,
-				alternatives: ['inline'],
-			});
-		}
-	}
-}
-
-// ============================================================================
 // Utilities
 // ============================================================================
 
@@ -2147,19 +2166,19 @@ function generateFilterReasoning(
 
 function generateIncludeReasoning(
 	relation: RelationIR,
-	resolution: IncludeStrategyResolution,
+	resolution: IncludeStrategyChoice,
 ): string {
-	if (resolution.source === 'recursive') {
+	if (resolution.strategy === 'cte' && resolution.reason === 'recursive') {
 		return `Recursive include on self-referential relation "${relation.name}" → forced CTE strategy`;
 	}
 	const prefix = `Relation ${relation.source}.${relation.name} (${relation.type}, cardinality: ${relation.cardinality})`;
-	return `${prefix} - using ${resolution.strategy} selected by ${resolution.source}`;
+	return `${prefix} - using ${resolution.strategy} selected by ${resolution.reason}`;
 }
 
 function generateJoinReasoning(
 	relation: RelationIR,
 	joinType: 'left' | 'inner',
-	_hasFilter: boolean,
+	leftJoinCause?: 'default-filter' | 'ancestor-default-filter',
 ): string {
 	if (joinType === 'inner') {
 		if (relation.optionality === 'required') {
@@ -2174,6 +2193,12 @@ function generateJoinReasoning(
 		);
 	}
 
+	if (leftJoinCause === 'default-filter') {
+		return `Relation ${relation.source}.${relation.name} has a default filter - using LEFT JOIN to preserve parent rows without matches`;
+	}
+	if (leftJoinCause === 'ancestor-default-filter') {
+		return `Relation ${relation.source}.${relation.name} inherits a LEFT JOIN from a default-filtered ancestor to preserve parent rows without matches`;
+	}
 	return (
 		`Relation ${relation.source}.${relation.name} is optional without filter - ` +
 		`using LEFT JOIN to preserve parent rows without matches`
@@ -2347,30 +2372,13 @@ export function validateIncludeOrdering(
 			...entries.map((entry) => entry.field),
 			...(targetOrder?.fallback ? [] : (targetOrder?.columns ?? [])),
 		]);
+		const keyed = toColumnList(targetTable?.primaryKey).length > 0;
 		const unique =
-			targetTable?.columns.some(
-				(column) =>
-					column.unique && !column.nullable && ordered.has(column.name),
-			) ||
-			targetTable?.indexes.some(
-				(index) =>
-					index.unique &&
-					index.valid !== false &&
-					index.ready !== false &&
-					index.where === undefined &&
-					!index.expressions?.length &&
-					index.columns.length > 0 &&
-					index.columns.every(
-						(column) =>
-							ordered.has(column) &&
-							(index.nullsNotDistinct ||
-								targetTable.columns.some(
-									(entry) => entry.name === column && !entry.nullable,
-								)),
-					),
-			);
+			targetTable !== undefined &&
+			!keyed &&
+			isUniqueOrder(targetTable, ordered);
 		if (
-			!toColumnList(targetTable?.primaryKey).length &&
+			!keyed &&
 			(targetTable !== undefined || !recordedKey?.length) &&
 			!unique
 		)
@@ -2449,7 +2457,9 @@ export function normalizeRecursiveIncludeOptions(
 				? relation?.recursive.direction === 'up'
 					? 'ancestors'
 					: 'descendants'
-				: relation?.type === 'belongsTo' || relation?.type === 'hasOne'
+				: relation?.type === 'belongsTo' ||
+						// The inverse of a UNIQUE column has a sourceKey, and goes down.
+						(relation?.type === 'hasOne' && relation.sourceKey === undefined)
 					? 'ancestors'
 					: 'descendants'),
 		maxDepth: options?.maxDepth ?? relation?.recursive?.maxDepth ?? 100,

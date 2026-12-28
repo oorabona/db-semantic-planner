@@ -57,6 +57,7 @@ import { Command } from 'commander';
 import type { Pool, PoolClient } from 'pg';
 import { createDbConnection } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
+import { printedError } from '../utils/printed-error.js';
 import { type LoadedSchema, loadSchema } from '../utils/schema-loader.js';
 
 export type PlanFormat = 'sql' | 'json';
@@ -83,6 +84,12 @@ export interface PlanResult {
 	readonly sql?: string;
 	readonly pendingExplicitAdoption?: true;
 	readonly pendingAdoptionIdentityTransition?: string;
+	/** The schema declares a re-address: only generator planning proves its move. */
+	readonly declaredReaddress?: true;
+	/** The tables a generator plan re-addresses, under their new names. */
+	readonly readdressedTables?: readonly string[];
+	/** What the database has, the schema file cannot declare and the plan leaves alone. */
+	readonly warnings?: readonly string[];
 }
 
 function logicalIdentityTransition(
@@ -432,7 +439,11 @@ const defaultPlanDeps: PlanDeps = {
 			}
 			return await createPgAdapter(lease.client, {
 				borrowedClient: true,
-			}).introspect(schema === undefined ? {} : { schema });
+			}).introspect(
+				schema === undefined
+					? { allColumns: true }
+					: { schema, allColumns: true },
+			);
 		} finally {
 			lease.release();
 		}
@@ -548,6 +559,12 @@ export async function runPlan(
 			const pending =
 				options.routeExplicitAdoption === true &&
 				(await hasPendingTableAdoption(pool, physical));
+			const declaredReaddress =
+				options.routeExplicitAdoption === true &&
+				[...loaded.model.tables.values()].some(
+					(table) => table.readdress !== undefined,
+				);
+			const inspect = pending || declaredReaddress;
 			let pendingAdoptionIdentityTransition: string | undefined;
 			const lifecycle = await planPhysicalPgTransitionRun(
 				physical,
@@ -557,7 +574,11 @@ export async function runPlan(
 						{
 							borrowedClient: true,
 						},
-					).introspect(schema === undefined ? {} : { schema });
+					).introspect(
+						schema === undefined
+							? { allColumns: true }
+							: { schema, allColumns: true },
+					);
 					if (pending)
 						pendingAdoptionIdentityTransition ??= logicalIdentityTransition(
 							physical.model,
@@ -567,8 +588,8 @@ export async function runPlan(
 				},
 				pool,
 				{
-					persist: options.dryRun !== true && !pending,
-					...(pending ? { inspectOnly: true } : {}),
+					persist: options.dryRun !== true && !inspect,
+					...(inspect ? { inspectOnly: true } : {}),
 					beforePersist: async (plan, proofContext) => {
 						renderedSql = deps.createPlanner().render(plan, proofContext);
 					},
@@ -581,13 +602,14 @@ export async function runPlan(
 					compareKind: lifecycle.compare.kind,
 					proveKind: 'proven',
 					assessment: lifecycle.assessment,
-					persisted: options.dryRun !== true && !pending,
+					persisted: options.dryRun !== true && !inspect,
 					runId:
-						options.dryRun === true || pending ? null : lifecycle.run.runId,
+						options.dryRun === true || inspect ? null : lifecycle.run.runId,
 					planDigest: lifecycle.run.planDigest,
 					plan: lifecycle.plan,
 					sql: renderedSql,
 					...(pending ? { pendingExplicitAdoption: true } : {}),
+					...(declaredReaddress ? { declaredReaddress: true } : {}),
 				};
 			} else {
 				result = {
@@ -601,6 +623,7 @@ export async function runPlan(
 					...(pendingAdoptionIdentityTransition === undefined
 						? {}
 						: { pendingAdoptionIdentityTransition }),
+					...(declaredReaddress ? { declaredReaddress: true } : {}),
 				};
 			}
 		} else {
@@ -783,6 +806,7 @@ export function formatPlanJson(result: PlanResult, dryRun: boolean) {
 		planDigest: result.planDigest,
 		...(result.plan ? { plan: result.plan } : {}),
 		...(result.sql ? { sql: result.sql } : {}),
+		...(result.warnings ? { warnings: result.warnings } : {}),
 		...(dryRun && result.proveKind === 'proven'
 			? { preview: 'non-executable; no durable dbsp record' }
 			: {}),
@@ -790,6 +814,15 @@ export function formatPlanJson(result: PlanResult, dryRun: boolean) {
 }
 
 export function formatPlanHuman(result: PlanResult, dryRun: boolean): string {
+	return [
+		formatPlanOutcomeHuman(result, dryRun),
+		...(result.warnings ?? []).map(
+			(warning) => `Warning: ${escapeDiagnosticText(warning)}`,
+		),
+	].join('\n');
+}
+
+function formatPlanOutcomeHuman(result: PlanResult, dryRun: boolean): string {
 	if (result.proveKind === 'proven') {
 		return [
 			dryRun
@@ -886,7 +919,7 @@ function formatPlanFailureHuman(error: unknown, fallback?: PlanResult): string {
 		: [];
 	const cleanupError = cleanupFailure(error);
 	return [
-		`❌ ${escapeDiagnosticText(describeThrown(primaryPlanError(error)))}`,
+		`❌ ${printedError(primaryPlanError(error))}`,
 		...fields,
 		...(cleanupError.kind === 'not-failed'
 			? []

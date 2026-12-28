@@ -2,7 +2,7 @@
  * Merge the raw profiles of the unit and E2E runs into one line and branch
  * count per package, written to coverage/measured.json.
  *
- * What is measured: every source that the four packages ship, read from the
+ * What is measured: every source that the measured packages build, read from the
  * source maps of their builds. Type-only modules and test helpers emit nothing
  * into a bundle, so there is no exclusion list to maintain.
  */
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { CoverageReport } from 'monocart-coverage-reports';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const packages = ['types', 'nql', 'core', 'adapter-pgsql'];
+const packages = ['types', 'nql', 'core', 'adapter-pgsql', 'adapter-sqlite'];
 // The unit runs that scripts/run-unit-tests.mjs collects, and the E2E suite:
 // one directory e2e, or one e2e-<shard> per shard.
 const profileRoot = resolve(root, 'coverage/profiles');

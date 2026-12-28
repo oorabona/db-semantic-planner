@@ -27,6 +27,7 @@ import {
 	typeCast,
 } from './ast-helpers.js';
 import {
+	isDeclaredEnumType,
 	isPgKeywordType,
 	quoteTypeSchemaIdentifier,
 	splitDbType,
@@ -92,6 +93,7 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	if (declared === '') return logicalJson ? 'serialise' : 'keep';
 	const parts = splitDbType(declared);
 	if (parts.isArray) return 'keep';
+	if (isDeclaredEnumType(column)) return 'describe';
 	const identity = typeIdentity(parts.base);
 	const schema = structural ?? identity.schema;
 	if (logicalJson && isCatalogSchema(schema) && isCatalogJsonTypeName(declared))
@@ -105,6 +107,46 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	)
 		return 'keep';
 	return 'describe';
+}
+
+const jsonDocumentNodes = new WeakSet<Node>();
+
+/** Record that an emitted node reads a JSON document out of another one. */
+export function markJsonDocument(node: Node): Node {
+	jsonDocumentNodes.add(node);
+	return node;
+}
+
+/** Whether an emitted node is a cast to JSON or a marked JSON extraction. */
+export function emitsJsonDocument(node: Node | undefined): boolean {
+	if (node === undefined) return false;
+	if (jsonDocumentNodes.has(node)) return true;
+	if (!('TypeCast' in node)) return false;
+	const type = node.TypeCast.typeName;
+	if (type === undefined || type.arrayBounds?.length) return false;
+	const names = type.names?.map((part) =>
+		'String' in part ? part.String.sval : undefined,
+	);
+	return (
+		names?.every((name) => name !== undefined) === true &&
+		isCatalogJsonTypeName(names.join('.'))
+	);
+}
+
+/**
+ * Bind an array in a cast to JSON as one document. The cast names the type, so
+ * no column is needed to know it.
+ */
+export function bindJsonCastDocument(
+	argument: Node,
+	typeName: string,
+	parameters: unknown[],
+): void {
+	if (!('ParamRef' in argument) || !isCatalogJsonTypeName(typeName)) return;
+	const index = argument.ParamRef.number! - 1;
+	const value = parameters[index];
+	if (Array.isArray(value))
+		parameters[index] = serialiseJsonArray(value, typeName, 'cast', 'type');
 }
 
 /** The reason a serialiser threw, readable whatever was thrown. */
@@ -122,13 +164,14 @@ function thrownReason(thrown: unknown): string {
  */
 export function serialiseJsonArray(
 	array: readonly unknown[],
-	column: string,
+	target: string,
 	operation: string,
+	targetKind: 'column' | 'type' = 'column',
 ): string {
 	const refuse = (reason: string): never => {
 		throw new InvalidOperationError(
 			operation,
-			`column '${column}': the array cannot be serialised as JSON (${reason}); pass JSON text`,
+			`${targetKind} '${target}': the array cannot be serialised as JSON (${reason}); pass JSON text`,
 		);
 	};
 	let text: unknown;
@@ -169,8 +212,9 @@ const canDetectProxy = Function.prototype.toString
 /** Use the intrinsic collection brand even when the value has no prototype. */
 export function validateJsonCollection(
 	value: unknown,
-	column: string,
+	target: string,
 	operation: string,
+	targetKind: 'column' | 'type' = 'column',
 ): void {
 	if (
 		!canDetectProxy ||
@@ -208,7 +252,7 @@ export function validateJsonCollection(
 		}
 		throw new InvalidOperationError(
 			operation,
-			`column '${column}' requires JSON data. ${brand} has no JSON representation. ${advice}`,
+			`${targetKind} '${target}' requires JSON data. ${brand} has no JSON representation. ${advice}`,
 		);
 	}
 }
@@ -232,46 +276,6 @@ export function decodedJsonKind(
 	return undefined;
 }
 
-/** A JSON null the driver decoded to null or undefined. */
-class JsonNullCell {
-	constructor(
-		readonly text: string,
-		readonly value: null | undefined,
-	) {}
-}
-
-/**
- * Wrap the parser of a json/jsonb field. pg parses only a cell that is not
- * SQL NULL, so a JSON null is known here and nowhere after.
- */
-export function markJsonNullCells<TWire>(
-	parser: (wire: TWire) => unknown,
-	textOf: (wire: TWire) => string,
-): (wire: TWire) => unknown {
-	return (wire) => {
-		const value = parser(wire);
-		if (value !== null && value !== undefined) return value;
-		const text = textOf(wire);
-		return text.trim() === 'null' ? new JsonNullCell(text, value) : value;
-	};
-}
-
-/** Give marked cells back as decoded and return their JSON text by column. */
-export function takeJsonNullCells(
-	row: unknown[],
-	jsonFields: readonly { readonly index: number; readonly key: string }[],
-): ReadonlyMap<string, string> | undefined {
-	let texts: Map<string, string> | undefined;
-	for (const { index, key } of jsonFields) {
-		const cell = row[index];
-		if (!(cell instanceof JsonNullCell)) continue;
-		row[index] = cell.value;
-		texts ??= new Map();
-		texts.set(key, cell.text);
-	}
-	return texts;
-}
-
 const jsonTexts = (value: unknown): unknown =>
 	Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype
 		? value.map((item) =>
@@ -280,8 +284,8 @@ const jsonTexts = (value: unknown): unknown =>
 		: value;
 
 /**
- * The fallback for a runtime binding receiving a driver's decoded cell
- * (#1171, #1181). The driver decodes a json/jsonb cell into its JSON value and
+ * The fallback for a runtime binding whose rows carry no PostgreSQL text: it
+ * receives a cell that the driver decoded (#1171, #1181). The driver decodes a json/jsonb cell into its JSON value and
  * a json[]/jsonb[] cell into an array of JSON values; sent back unchanged, a
  * JavaScript array would travel as a PostgreSQL array literal. So a cell the
  * driver decoded from JSON goes back as its JSON text, and each element of a
@@ -297,16 +301,12 @@ const jsonTexts = (value: unknown): unknown =>
  * reports no result metadata) the cast type decides, and it cannot tell a
  * domain over json from another type: there a returned array of such a domain
  * still travels as a PostgreSQL array.
- *
- * `jsonNull` is the text of a json/jsonb cell that held a JSON null.
  */
 export function rebindReturnedCell(
 	decoded: 'json' | 'jsonArray' | undefined | 'unreported',
 	pgType: string | undefined,
 	value: unknown,
-	jsonNull?: string,
 ): unknown {
-	if (jsonNull !== undefined) return jsonNull;
 	if (value === null || value === undefined) return value;
 	if (decoded !== 'unreported') {
 		if (decoded === 'json') return JSON.stringify(value);
@@ -492,14 +492,6 @@ export function nqlArrayTypeCatalog(): Node {
 					[
 						typeCast(sqlColumnRef(arrayOid, chain), 'pg_catalog.text'),
 						jsonArray(
-							orExpr(
-								...['date', 'timestamp', 'timestamptz'].map((name) =>
-									equal(
-										sqlColumnRef(oid, chain),
-										typeOid(typeCast(nullConstNode(), `pg_catalog.${name}`)),
-									),
-								),
-							),
 							equal(
 								typeCast(sqlColumnRef(sender, chain), 'pg_catalog.oid'),
 								zeroOid,
@@ -541,7 +533,7 @@ export function encodeReturnedArrayEvidence(
 	);
 	const isBuiltIn = (type: Node) =>
 		equal(
-			typeCast(arrayEvidencePath(type, 4), 'pg_catalog.oid'),
+			typeCast(arrayEvidencePath(type, 3), 'pg_catalog.oid'),
 			catalogNamespace,
 		);
 	const widening: Node =
@@ -578,8 +570,8 @@ export function encodeReturnedArrayEvidence(
 											typeOid(typeCast(nullConstNode(), admittedTypes.replay)),
 											'pg_catalog.int8',
 										),
+										arrayEvidencePath(catalogType, 1),
 										arrayEvidencePath(catalogType, 2),
-										arrayEvidencePath(catalogType, 3),
 									),
 								},
 							},
@@ -597,17 +589,8 @@ export function encodeReturnedArrayEvidence(
 				},
 				{
 					CaseWhen: {
-						expr: andExpr(
-							{ NullTest: { arg: cell, nulltesttype: 'IS_NOT_NULL' } },
-							typeCast(arrayEvidencePath(catalogType, 0), 'pg_catalog.bool'),
-						),
-						result: jsonArray(stringConstNode('temporal')),
-					},
-				},
-				{
-					CaseWhen: {
 						expr: typeCast(
-							arrayEvidencePath(catalogType, 1),
+							arrayEvidencePath(catalogType, 0),
 							'pg_catalog.bool',
 						),
 						result: jsonArray(stringConstNode('missingSender')),

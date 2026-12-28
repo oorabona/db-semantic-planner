@@ -8,9 +8,8 @@
  *   strategy=cte duplication guard
  * - determineJoinType: forceJoinType, joinDefault hint, required vs optional,
  *   optional+filter
- * - extractCTEs: threshold, json_agg skip, CTE already exists skip
  * - determineIncludeStrategy: UnsupportedStrategyError for lateral/json_agg/cte
- * - plan: enableCTEs=false, batchValuesSource skip root validation,
+ * - plan: batchValuesSource skip root validation,
  *   ambiguousDecision in metadata
  */
 
@@ -411,20 +410,25 @@ describe('planner: recursive flag on non-self-referential relation', () => {
 // ============================================================================
 
 describe('planner: CTE deduplication', () => {
-	it('does not create duplicate CTEs for same recursive relation', () => {
+	it('reports the CTE of the recursive children, and none for two conditions on parent', () => {
 		const intent: QueryIntent = {
 			type: 'select',
 			from: 'categories',
+			where: {
+				kind: 'and',
+				conditions: [
+					{ kind: 'exists', relation: 'parent' },
+					{ kind: 'exists', relation: 'parent' },
+				],
+			},
 			include: [{ relation: 'children', recursive: {} }],
 		};
 		const report = plan(intent, selfRefSchema, {
 			dialectCapabilities: POSTGRESQL_CAPABILITIES,
 		});
-		const ctes = report.ctes.filter((c) =>
-			c.name.startsWith('cte_categories_'),
-		);
-		const uniqueNames = new Set(ctes.map((c) => c.name));
-		expect(ctes.length).toBe(uniqueNames.size);
+		expect(report.ctes.map(({ name }) => name)).toEqual([
+			'cte_categories_children',
+		]);
 	});
 });
 
@@ -542,77 +546,6 @@ describe('planner: LEFT JOIN ancestor cascade', () => {
 });
 
 // ============================================================================
-// extractCTEs branches
-// ============================================================================
-
-describe('planner: extractCTEs branches', () => {
-	it('does not extract CTE when enableCTEs=false', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'author' }],
-		};
-		const report = plan(intent, simpleSchema, {
-			enableCTEs: false,
-			cteThreshold: 1,
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
-		expect(
-			report.decisions.filter((d) => d.type === 'cte-extraction').length,
-		).toBe(0);
-	});
-
-	it('skips CTE creation for relation already in ctes list (no duplicate)', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'categories',
-			include: [{ relation: 'children', recursive: {} }],
-		};
-		const report = plan(intent, selfRefSchema, {
-			cteThreshold: 1,
-			dialectCapabilities: POSTGRESQL_CAPABILITIES,
-		});
-		const ctes = report.ctes.filter((c) => c.name.includes('categories'));
-		expect(ctes.length).toBe(new Set(ctes.map((c) => c.name)).size);
-	});
-
-	it('extracts CTE when relation accessed >= cteThreshold times', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'author' }],
-		};
-		const report = plan(intent, simpleSchema, {
-			cteThreshold: 1,
-			dialectCapabilities: SQLITE_CAPABILITIES,
-			enableCTEs: true,
-		});
-		const cteDecision = report.decisions.find(
-			(d) => d.type === 'cte-extraction',
-		);
-		expect(cteDecision).toBeDefined();
-		expect(cteDecision?.choice).toBe('cte_posts_author');
-	});
-
-	it('skips CTE extraction for json_agg strategy (SPEC-002)', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'author' }],
-		};
-		const report = plan(intent, simpleSchema, {
-			cteThreshold: 1,
-			dialectCapabilities: POSTGRESQL_CAPABILITIES, // json_agg → skip extraction
-			enableCTEs: true,
-		});
-		const cteDecision = report.decisions.find(
-			(d) => d.type === 'cte-extraction',
-		);
-		expect(cteDecision).toBeUndefined();
-	});
-});
-
-// ============================================================================
 // UnsupportedStrategyError branches
 // ============================================================================
 
@@ -712,22 +645,6 @@ describe('planner: plan() top-level edge cases', () => {
 		expect(Object.isFrozen(report.decisions)).toBe(true);
 		expect(Object.isFrozen(report.warnings)).toBe(true);
 		expect(Object.isFrozen(report.ctes)).toBe(true);
-	});
-
-	it('enableCTEs=false skips extraction even above threshold', () => {
-		const intent: QueryIntent = {
-			type: 'select',
-			from: 'posts',
-			include: [{ relation: 'author' }],
-		};
-		const report = plan(intent, simpleSchema, {
-			enableCTEs: false,
-			cteThreshold: 1,
-			dialectCapabilities: SQLITE_CAPABILITIES,
-		});
-		expect(
-			report.decisions.filter((d) => d.type === 'cte-extraction').length,
-		).toBe(0);
 	});
 
 	it('metadata.planningTimeMs is a non-negative number', () => {

@@ -255,7 +255,9 @@ function compilerContextForValidator(
 		pseudoColumnKeywords: new Set(),
 		recursiveKeywords: new Set(),
 		validator,
+		namedQueries: new Map(),
 		bindingOutputColumns: new Map(),
+		keptBinding: () => false,
 		bindingRelationFilters: new Map(),
 		params: {},
 		maxAnyItems: 10_000,
@@ -742,6 +744,12 @@ describe('binding-final query sources', () => {
 		expect(() =>
 			compileWithReusableCompiler(compiler, 'projected_users | select id'),
 		).toThrow(/Table 'projected_users' does not exist/);
+		expect(() =>
+			compileWithReusableCompiler(
+				compiler,
+				'users | where id in (projected_users)',
+			),
+		).toThrow(/Column 'projected_users' does not exist on table 'users'/);
 	});
 
 	it('clears virtual binding tables when a reused compiler compile throws', () => {
@@ -758,6 +766,12 @@ describe('binding-final query sources', () => {
 		expect(() =>
 			compileWithReusableCompiler(compiler, 'projected_users | select id'),
 		).toThrow(/Table 'projected_users' does not exist/);
+		expect(() =>
+			compileWithReusableCompiler(
+				compiler,
+				'users | where id in (projected_users)',
+			),
+		).toThrow(/Column 'projected_users' does not exist on table 'users'/);
 	});
 
 	it('accepts a final query FROM that references a declared bind name with schema validation enabled', () => {
@@ -2388,6 +2402,17 @@ projected_posts | where some(author).email = 'alice@example.com' | select id`,
 		});
 	});
 
+	it.each([
+		'categories | select descendant[0].name',
+		'categories | select descendant[101].name',
+		'categories | select id, parentId | bind c\nc | select descendant[0].name',
+		'categories | select id, parentId | bind c\nc | select descendant[101].name',
+	])('gives a depth out of range the code of a syntax error: %s', (nql) => {
+		expect(compile(nql, schema).errors.map(({ code }) => code)).toEqual([
+			'ERR-SEM-007',
+		]);
+	});
+
 	it('allows recursive relation columns from a bind source when the proven seed columns are projected', () => {
 		const result = compile(
 			'categories | select id, parentId | bind c\nc | select id, ascendant.name, descendant.name',
@@ -3412,14 +3437,43 @@ describe('flat mode with pre-existing includes', () => {
 // ============================================================================
 
 describe('ORDER BY edge cases', () => {
-	it('ORDER BY with expression falls through to expressionToSql', () => {
-		const result = compileNql('orders | order by price + tax desc');
-		expect(result.ast?.query).toBeDefined();
-		expect(result.ast?.query?.orderBy).toBeDefined();
-		expect(result.ast?.query?.orderBy?.[0]?.direction).toBe('desc');
-		// The field should be a SQL-like expression string
-		expect(typeof result.ast?.query?.orderBy?.[0]?.field).toBe('string');
-	});
+	it.each([
+		[
+			'orders | order by total + id desc',
+			"Compile error: order by takes a column, and 'total + id' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by upper(name) desc',
+			"Compile error: order by takes a column, and 'upper(name)' is a function call. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by 2',
+			"Compile error: order by takes a column, and '2' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			"users | order by 'name'",
+			"Compile error: order by takes a column, and ''name'' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by true',
+			"Compile error: order by takes a column, and 'true' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by null',
+			"Compile error: order by takes a column, and 'NULL' is a constant. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+		[
+			'users | order by id, lower(name)',
+			"Compile error: order by takes a column, and 'lower(name)' is a function call. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+		],
+	])(
+		'ORDER BY refuses the expression of %s by naming it (#2009)',
+		(text, message) => {
+			expect(() => compileNql(text)).toThrow(
+				expect.objectContaining({ message }),
+			);
+		},
+	);
 });
 
 // ============================================================================
@@ -3486,12 +3540,11 @@ describe('set operation column count validation', () => {
 // ============================================================================
 
 describe('GROUP BY edge cases', () => {
-	it('GROUP BY with expression falls through to expressionToSql (line 329)', () => {
+	it('GROUP BY a column gives its name', () => {
 		const result = compileNql(
 			'users | select department, count(id) | group by department',
 		);
-		expect(result.ast?.query?.groupBy).toBeDefined();
-		expect(result.ast?.query?.groupBy).toContain('department');
+		expect(result.ast?.query?.groupBy).toEqual(['department']);
 	});
 
 	it('GROUP BY with validator validates column (line 324)', () => {
@@ -3510,12 +3563,6 @@ describe('GROUP BY edge cases', () => {
 // ============================================================================
 
 describe('ORDER BY with non-field expression', () => {
-	it('ORDER BY with function falls to expressionToSql (line 352)', () => {
-		const result = compileNql('users | order by upper(name) desc');
-		expect(result.ast?.query?.orderBy?.[0]?.direction).toBe('desc');
-		expect(typeof result.ast?.query?.orderBy?.[0]?.field).toBe('string');
-	});
-
 	it('ORDER BY with schema validates field (line 352)', () => {
 		const result = compile('users | order by name desc', schema);
 		expect(result.success).toBe(true);

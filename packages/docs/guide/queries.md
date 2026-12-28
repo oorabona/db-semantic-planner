@@ -6,6 +6,11 @@ title: Queries
 
 `@dbsp/core` provides a fluent, immutable query builder that compiles your intent into optimized PostgreSQL SQL. Every method returns a new builder instance — you can safely branch and reuse partial queries.
 
+The adapter handles schema selection and decides how to compile features
+such as returned mutation columns, window functions, and native array
+expressions. Scalar membership filters use the adapter's representation
+for lists of values.
+
 ---
 
 ## Basic Select
@@ -47,6 +52,8 @@ const user2 = await orm.select('users')
   .where(eq('id', someId))
   .dump();
 ```
+
+With a typed schema, a name that is not a column of the table is a compile error. See [Column names](./column-names.md) for what the compiler checks and what is checked when the SQL is built.
 
 `all()` returns `Promise<T[]>`. `first()` returns `Promise<T | undefined>`. `firstOrThrow()` throws `NotFoundError` when no row matches.
 
@@ -127,6 +134,26 @@ List elements follow the same admission rule in `inArray`, `$in`, `any`
 and typed `in` and `any` intents. A list carrier refuses an issued
 expression it cannot support.
 
+On a column that is an array, each element of the list is one array: `inArray('tags', [['a', 'b'], ['c']])`
+finds the rows whose `tags` is `{a,b}` or `{c}`. It compiles to `tags IN ($1, $2)`, with one parameter per
+array, so each array counts toward PostgreSQL's limit of 65,535 parameters in one query. On any other column a list
+that has elements is one parameter: `status = ANY ($1)`.
+
+An empty list finds no row. It compiles to the constant `false` and has no parameter, except in `any` on a column that
+dbsp does not know to be an array: the empty list is then the parameter.
+
+A single `param()` gives the whole list to `inArray` and `$in`: `inArray('id', [param([1, 2])])` is
+`inArray('id', [1, 2])`. On an array column, `inArray('tags', [param(['a', 'b'])])` thus lists `'a'` and `'b'`, which
+are not arrays, and PostgreSQL refuses them. Write `[['a', 'b']]` to look for the array `{a,b}`.
+
+dbsp must know that the column is an array. Its `dbType` says so, as `text[]` does, and an output that passes such a
+column on or casts to such a type keeps it. dbsp does not know it for a domain over an array, nor for every computed
+output, such as the result of most functions. A list of arrays is then one parameter, and PostgreSQL refuses it. Cast
+the output, for example `cast(ref('computed'), 'text[]')`.
+
+In NQL, `tags in (${['a', 'b']})` gives the whole list, so its elements are `'a'` and `'b'`, and PostgreSQL refuses them. To look for the
+array `{a,b}`, write the list around it: `tags in (${[['a', 'b']]})`.
+
 A query builder (`orm.select(...)`, `subquery('t').select('col')`) is a scalar subquery: `eq('id', builder)`,
 `{ id: builder }` and `{ id: { $gt: builder } }` compare with `(SELECT …)`, the object-filter operators compiling as
 the matching filter helpers do. See [Subqueries](./subqueries#scalar-subqueries-used-as-expressions) for the filter
@@ -140,6 +167,54 @@ Two value positions cannot hold an expression yet and refuse one with `NotYetSup
 
 - a `like()` pattern, or `$like`/`$ilike` (#1066). Strings and `param()` are bound;
 - an element of `inArray()`, `any()` or `$in` (#1064). `param(v)` elements bind `v`.
+
+#### The right side of a condition
+
+A relation path on the left moves only the left side. The right side is read from the row the condition is
+written on, as it is beside a plain column:
+
+```typescript
+import { schema, createOrm, eq, exists, outerRef, ref } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  departments: { id: { type: 'integer', primaryKey: true }, name: 'text', code: 'text' },
+  employees: {
+    id: { type: 'integer', primaryKey: true },
+    name: 'text',
+    department_id: ref('departments', { as: 'department', inverse: 'staff' }),
+  },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter({ model: db.model }) });
+
+// Employees who have the name of their department
+orm.select('employees').where(eq('department.name', ref('name'))).dump();
+// WHERE EXISTS (SELECT 1 FROM departments AS departments_exists_0
+//   WHERE employees.department_id = departments_exists_0.id AND departments_exists_0.name = employees.name)
+
+// Two columns of the department: write the condition on the department
+orm.select('employees').where(exists('department', { where: eq('name', ref('code')) })).dump();
+// ... AND departments_exists_0.name = departments_exists_0.code)
+```
+
+| Condition written | `ref('name')` | `outerRef('name')` |
+|---|---|---|
+| in a statement's own `where`, `having`, `caseWhen()` or `filter()` | the row of the statement | refused: no query is around |
+| in the `where` of `exists()`, `some()`, `every()`, `none()` | the related row | the row the predicate is written on |
+| in the same places of a subquery | the subquery's row | the row of the enclosing query |
+| in the `on` of a join | the row of the first table | the joined row |
+
+A condition inside the right side, in a `caseWhen()` or a subquery, does not see the row that the path on the left
+reached either: `orm.tables.employees.department.name` opens a department of its own there. After
+`.join('department')`, it reads the joined row in a `caseWhen()`; in a subquery, `outerRef('department.name')` does. To
+test one related row on both sides, write the condition in `exists()`.
+
+The `where` of a query does not see an included relation by name: `ref('profile.id')` needs `.join('profile')` there.
+Inside a body, `outerRef('profile.id')` reads a relation included with a join.
+
+In `having`, the alias of an aggregate can be compared with a relation path when the aggregate reads a column of the
+group: `count('id', 'total')`. The path is an `EXISTS`, and PostgreSQL refuses in it an aggregate that names no such
+column, neither in its argument nor in its `filter()`: a plain `count(*)`.
 
 ### Object filters and a `kind` column
 
@@ -328,6 +403,10 @@ if (
 }
 ```
 
+`.distinct()` compares the values that the SQL query returns for a row. The list of related rows that `.include()` reads by default is one of them: two root rows are merged only when their lists are equal as well. Select the primary key to keep the root rows apart.
+
+PostgreSQL has no equality for the type `json`. dbsp reads as `jsonb` the lists that a `.distinct()` query builds, so a list of `json` values selected in NQL holds them as `jsonb` keeps them, without the order of the keys of an object. PostgreSQL refuses a selected column of type `json`: declare the column `jsonb`, or leave it out.
+
 ---
 
 ## Table-Ref `from()`
@@ -366,6 +445,9 @@ orm.select('posts').count(distinct('authorId'), 'authors').dump();
 orm.select('users').max('createdAt', 'latestSignup').dump();
 // SQL: SELECT max(users."createdAt") AS "latestSignup" FROM users
 ```
+
+Give the alias as a literal. With an alias that may be absent, the type of the row is wrong: see
+[The row of an aggregate](./column-names.md#the-row-of-an-aggregate).
 
 To add a count of related rows to each row of another table, see
 [Counting: aggregate or scalar subquery](./subqueries#counting-aggregate-or-scalar-subquery).
@@ -431,6 +513,7 @@ declared column of that type:
 |---|---|---|
 | `bigint` | `bigint` | `count()`, `sum()` over an `integer` column |
 | `numeric` | string, the exact text | `avg()` over an `integer` column, `sum()` over a `bigint` column |
+| `bigint[]`, `numeric[]` | an array of these values | `array_agg()` over a `bigint` column: `[1n, 2n]` |
 | another type | what the driver returns | `max()` over an `integer` column: a `number` |
 
 `JSON.stringify()` refuses a `bigint`. To get another type for one output, write the aggregate in `.columns()` and set

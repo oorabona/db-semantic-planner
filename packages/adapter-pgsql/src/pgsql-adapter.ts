@@ -1,13 +1,14 @@
 import {
-	copyDefaultFilters,
+	includeStrategyOf,
 	planInScope,
 	requireServerBoolean,
 	resolveFromlessExpression,
-	resolveReportIncludes,
+	selectDeclaredIncludeStrategy,
 	validateRecursiveSetOperation,
 } from '@dbsp/core/internal';
 import {
 	connectPgCheckout,
+	isExclusivePgCheckout,
 	lostPgCheckout,
 	notePgCheckoutError,
 	queryPgCheckout,
@@ -60,6 +61,8 @@ import type {
 	ExplainReadOptions,
 	ExpressionIntent,
 	IncludePayloadShape,
+	IncludeStrategyDecision,
+	IncludeStrategyRequest,
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
@@ -88,6 +91,7 @@ import {
 	compiledQueryFromProjection,
 	requiresUnnamedCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
+import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import {
 	type ConnectionAvailability,
 	cursorSlotsOf,
@@ -98,14 +102,19 @@ import {
 	isNqlBindingRef,
 	issuedValueMark,
 	issueValue,
-	markPlannedReport,
 	NQL_BINDING_ARRAY_CELLS,
-	NQL_BINDING_JSON_NULLS,
 	NQL_BINDING_PRODUCER,
+	NQL_BINDING_ROW_TEXT,
 	NQL_BINDING_SUBMITTED_SQL,
 	type NqlBindingProducer,
+	type PredicateScope,
+	predicateFieldPath,
+	predicateScopes,
 	recordCursorCells,
 	resolveDeclaredRelationPath,
+	SERVER_TEXT_ANSWER,
+	type ServerTextReceiver,
+	unknownColumnMessage,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type {
@@ -119,7 +128,10 @@ import type {
 } from 'pg';
 import pg from 'pg';
 
-import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	type AdapterCompilerDeps,
+	includePlanningScope,
+} from './adapter-compiler-deps.js';
 import {
 	compileBatchUpdate as compileBatchUpdateImpl,
 	compileDelete as compileDeleteImpl,
@@ -140,9 +152,11 @@ import {
 	type WriteFromSource,
 } from './adapter-compiler-mutations.js';
 import {
+	bindingOf,
 	compileCteQueryEnvelope,
 	compileCteQuery as compileCteQueryImpl,
 	compileRecursive as compileRecursiveImpl,
+	createPlanReportForQuery,
 	explicitCteOutputNames,
 	explicitSelectNames,
 	issuedReadPlan,
@@ -198,6 +212,7 @@ import {
 import {
 	dbTypeCastTarget,
 	fixedWidthArrayCastTarget,
+	isDeclaredEnumType,
 	renderColumnDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -220,6 +235,7 @@ import {
 } from './declared-name-resolver.js';
 import { deparseQuoted } from './deparse.js';
 import { describeArrayInput } from './describe-array-input.js';
+import { registerPgGroupedTextSender } from './grouped-text.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
 import {
 	includedValueShapes,
@@ -234,12 +250,11 @@ import {
 import {
 	decodedJsonKind,
 	encodeReturnedArrayEvidence,
-	markJsonNullCells,
+	isCatalogJsonTypeName,
 	nqlArrayTypeCatalog,
 	type ReturnedArrayCell,
 	type ReturnedArrayEvidence,
 	rebindReturnedCell,
-	takeJsonNullCells,
 	verifyReturnedArray,
 } from './json-array-cells.js';
 import {
@@ -321,6 +336,16 @@ type NqlArrayCapture = {
 	readonly arrayInput: readonly ArrayInputSite[] | undefined;
 	readonly mutationCommand?: 'INSERT' | 'UPDATE' | 'DELETE';
 	readonly recordSql: (sql: string) => void;
+};
+/** Where a consumed binding finds each of its columns in a returned row. */
+type ReturnedTextColumns = ReadonlyMap<
+	string,
+	{ readonly index: number; readonly typeOid: number }
+>;
+/** The cells of a returned row as PostgreSQL sent them, before any parser. */
+type ReturnedRowText = {
+	readonly columns: ReturnedTextColumns;
+	readonly cells: readonly unknown[];
 };
 type NqlArrayObservation =
 	| { readonly rows: readonly (readonly ReturnedArrayEvidence[])[] }
@@ -429,8 +454,6 @@ function observeNqlArrayResult<T extends QueryResultRow>(
 						if (status === 'scalar')
 							reason =
 								'PostgreSQL returned a scalar where a native array was declared';
-						else if (status === 'temporal')
-							reason = 'replaying a non-null temporal array is unsupported';
 						else if (status === 'missingSender')
 							reason =
 								'the PostgreSQL array element type lacks a binary send function';
@@ -491,13 +514,47 @@ function parseDeferredRow(
 	}
 }
 
+/**
+ * An array of numbers as JSON texts. PostgreSQL quotes no element of such an
+ * array, and writes the bounds first when they do not start at 1.
+ */
+function arrayTextAsJson(value: string | Buffer): string {
+	return String(value)
+		.replace(/^.*=/, '')
+		.replace(/[^{},]+/g, (item) => (item === 'NULL' ? 'null' : `"${item}"`))
+		.replaceAll('{', '[')
+		.replaceAll('}', ']');
+}
+
+/** Read a `numeric[]` with the exact text of each element. */
+function readNumericArray(value: string | Buffer): unknown {
+	return JSON.parse(arrayTextAsJson(value));
+}
+
+/** Read an `int8[]` with a `bigint` for each element, like an `int8` column. */
+function readInt8Array(value: string | Buffer): unknown {
+	return JSON.parse(arrayTextAsJson(value), (_key, item) =>
+		typeof item === 'string' ? BigInt(item) : item,
+	);
+}
+
+/** The arrays that dbsp reads itself, by type OID. */
+const exactArrayReaders: ReadonlyMap<
+	number,
+	(value: string | Buffer) => unknown
+> = new Map([
+	[1016, readInt8Array],
+	[1231, readNumericArray],
+]);
+
 /** The text parsers of a client, or the driver's when it has none of its own. */
 function textParserOf(client: object): TextParserOf {
 	const own = client as Partial<Pick<PoolClient, 'getTypeParser'>>;
 	return (oid) =>
-		typeof own.getTypeParser === 'function'
+		exactArrayReaders.get(oid) ??
+		(typeof own.getTypeParser === 'function'
 			? own.getTypeParser(oid, 'text')
-			: pg.types.getTypeParser(oid, 'text');
+			: pg.types.getTypeParser(oid, 'text'));
 }
 
 /** Why the included values of a result could not be read. */
@@ -564,6 +621,7 @@ function materializeExecutedResultRow(
 	}
 }
 
+import { pgSchemaTranslationAnswers } from './schema-translation.js';
 import {
 	compileSetOperationEnvelope as compileSetOperationEnvelopeImpl,
 	type SetOperationLeafCompiler,
@@ -821,6 +879,8 @@ type StatementExecutionOptions = {
 	readonly protectBorrowedClientTransaction?: boolean;
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
+	/** Set only for dbsp's own grouped scratch text: several results are expected. */
+	readonly severalCommands?: (ran: number) => void;
 	readonly positional?: boolean;
 	/** Ask for text results whatever the binary setting of the client. */
 	readonly textResults?: true;
@@ -831,8 +891,6 @@ type StatementExecutionOptions = {
 	readonly rawSqlStatement?: boolean;
 	readonly arrayInput?: ArrayInputCheck;
 	readonly nqlArrayCapture?: NqlArrayCapture;
-	/** Tell a JSON null from SQL NULL in the rows of a consumed NQL binding. */
-	readonly markJsonNulls?: boolean;
 	/** Includes whose values are read with the parsers of the executing client. */
 	readonly includes?: readonly IncludePayloadShape[] | undefined;
 };
@@ -984,9 +1042,8 @@ export class PgAdvisoryLockOptionsError extends Error {
  * not the cause: `55P03` is also raised by `FOR UPDATE NOWAIT`, and `57014` is also
  * raised by an external cancel (e.g. `pg_cancel_backend`). There is no locale-stable
  * structured field that separates the timeout from the other cause, so the message
- * text is deliberately NOT parsed. dbsp never emits `NOWAIT` itself, so a `55P03`
- * here is the configured `lock_timeout` unless the caller's own raw SQL used
- * `NOWAIT`; a `57014` is the configured `statement_timeout` unless the backend was
+ * text is deliberately NOT parsed. A `55P03` here is the configured `lock_timeout`
+ * unless the statement used `NOWAIT` (the `noWait()` of a query, or raw SQL); a `57014` is the configured `statement_timeout` unless the backend was
  * cancelled from outside. Inspect `cause` when that distinction matters.
  */
 export class PgTransactionTimeoutError extends Error {
@@ -1063,11 +1120,29 @@ function isPoolClientLike(
 	);
 }
 
-function poolClientTransactionOpen(client: PoolClient): boolean | undefined {
+/**
+ * Whether PostgreSQL's last answer on this client left a transaction open, a
+ * failed one included. `undefined` when the driver does not record it.
+ */
+export function poolClientTransactionOpen(
+	client: PoolClient,
+): boolean | undefined {
 	const status = (client as { readonly _txStatus?: unknown })._txStatus;
 	if (status === 'T' || status === 'E') return true;
 	if (status === 'I') return false;
 	return undefined;
+}
+
+/**
+ * Whether a savepoint could only be refused, as no transaction is open. The
+ * status is the one of the last answer, so a `BEGIN` still without answer does
+ * not show: the operation that keeps the client awaits its own, and a client
+ * lent by a caller never qualifies.
+ */
+function isOutsideTransaction(client: PoolClient): boolean {
+	return (
+		isExclusivePgCheckout(client) && poolClientTransactionOpen(client) === false
+	);
 }
 
 function isPgErrorWithCode(error: unknown, code: string): boolean {
@@ -1727,6 +1802,17 @@ function transactionTimeoutErrorOrOriginal(
 	return classifyPgsqlTransactionTimeout(error, options) ?? error;
 }
 
+/** Reads a setting as PostgreSQL sent it, whatever parsers the application set. */
+const SERVER_TEXT = { positional: true, serverText: true } as const;
+
+function shownSetting(result: QueryResult): string {
+	const row = result.rows[0] as unknown as readonly unknown[] | undefined;
+	const value = row?.[0];
+	if (typeof value !== 'string')
+		throw new Error('SHOW did not return a string value');
+	return value;
+}
+
 const transactionTimeoutSupport = new WeakMap<PoolClient, boolean>();
 const transactionSessions = new WeakMap<PoolClient, PgTransactionSession>();
 
@@ -2117,6 +2203,21 @@ function resolvePgAdvisoryLockKey(
 	);
 }
 
+/** Whether `target` is already among the causes of `error`. */
+function hasErrorCause(error: unknown, target: unknown): boolean {
+	const seen = new Set<unknown>();
+	const pending: unknown[] = [error];
+	while (pending.length > 0) {
+		const item = pending.pop();
+		if (item === target) return true;
+		if (typeof item !== 'object' || item === null || seen.has(item)) continue;
+		seen.add(item);
+		pending.push((item as { readonly cause?: unknown }).cause);
+		if (item instanceof AggregateError) pending.push(...item.errors);
+	}
+	return false;
+}
+
 function isRawSqlTransactionControlError(error: unknown): boolean {
 	return (
 		typeof error === 'object' &&
@@ -2328,15 +2429,19 @@ function* legacyPredicateSources(
 	where: WhereIntent | undefined,
 	source: string,
 	model: ModelIR,
+	scopes: readonly PredicateScope[] = [{ table: source }],
 ): Iterable<string> {
 	if (where === undefined) return;
-	const relationPath = (segments: readonly string[]) =>
-		resolveDeclaredRelationPath(model, source, segments);
-	if ('field' in where && where.field.includes('.')) {
-		const segments = where.field.split('.');
-		if (segments[0] === source) segments.shift();
-		if (segments.length > 1) {
-			const path = relationPath(segments.slice(0, -1));
+	const relationPath = (segments: readonly string[], from = source) =>
+		resolveDeclaredRelationPath(model, from, segments);
+	if ('field' in where) {
+		const { table, relations } = predicateFieldPath(
+			where,
+			scopes,
+			(table, name) => relationPath([name], table).ok,
+		);
+		if (relations.length > 0) {
+			const path = relationPath(relations, table);
 			if (path.ok) for (const hop of path.hops) yield hop.toTable;
 		}
 	}
@@ -2344,16 +2449,17 @@ function* legacyPredicateSources(
 		case 'and':
 		case 'or':
 			for (const condition of where.conditions)
-				yield* legacyPredicateSources(condition, source, model);
+				yield* legacyPredicateSources(condition, source, model, scopes);
 			break;
 		case 'not':
-			yield* legacyPredicateSources(where.condition, source, model);
+			yield* legacyPredicateSources(where.condition, source, model, scopes);
 			break;
 		case 'in':
 		case 'existsSubquery':
 		case 'notExistsSubquery':
 		case 'subquery':
-			if (where.subquery) yield* legacyReadSources(where.subquery, model);
+			if (where.subquery)
+				yield* legacyReadSources(where.subquery, model, scopes);
 			break;
 		case 'comparison':
 		case 'expression': {
@@ -2361,9 +2467,10 @@ function* legacyPredicateSources(
 				issuedValueMark(where.value, EXPRESSION_BRAND) === true
 					? (where.value as { intent: ExpressionIntent }).intent
 					: undefined;
-			if (emitted) yield* legacyExpressionSources(emitted, source, model);
+			if (emitted)
+				yield* legacyExpressionSources(emitted, source, model, scopes);
 			if (where.kind === 'expression')
-				yield* legacyExpressionSources(where.expr, source, model);
+				yield* legacyExpressionSources(where.expr, source, model, scopes);
 			break;
 		}
 		case 'relationFilter':
@@ -2373,7 +2480,12 @@ function* legacyPredicateSources(
 			if (trusted !== undefined) {
 				for (const hop of trusted.hops) yield hop.target;
 				yield trusted.targetTable;
-				yield* legacyPredicateSources(where.where, trusted.targetTable, model);
+				yield* legacyPredicateSources(
+					where.where,
+					trusted.targetTable,
+					model,
+					predicateScopes(where, trusted.targetTable, scopes),
+				);
 				break;
 			}
 			const segments =
@@ -2383,7 +2495,12 @@ function* legacyPredicateSources(
 			const path = relationPath(segments);
 			if (path.ok) {
 				for (const hop of path.hops) yield hop.toTable;
-				yield* legacyPredicateSources(where.where, path.targetTable, model);
+				yield* legacyPredicateSources(
+					where.where,
+					path.targetTable,
+					model,
+					predicateScopes(where, path.targetTable, scopes),
+				);
 			}
 			break;
 		}
@@ -2394,51 +2511,54 @@ function* legacyExpressionSources(
 	expression: ExpressionIntent,
 	source: string,
 	model: ModelIR,
+	scopes: readonly PredicateScope[],
 ): Iterable<string> {
 	switch (expression.kind) {
 		case 'subquery':
-			yield* legacyReadSources(expression.query, model);
+			yield* legacyReadSources(expression.query, model, scopes);
 			return;
 		case 'customFn':
 			for (const argument of expression.args)
-				yield* legacyExpressionSources(argument, source, model);
-			yield* legacyPredicateSources(expression.filter, source, model);
+				yield* legacyExpressionSources(argument, source, model, scopes);
+			yield* legacyPredicateSources(expression.filter, source, model, scopes);
 			return;
 		case 'customOp':
-			yield* legacyExpressionSources(expression.left, source, model);
-			yield* legacyExpressionSources(expression.right, source, model);
+			yield* legacyExpressionSources(expression.left, source, model, scopes);
+			yield* legacyExpressionSources(expression.right, source, model, scopes);
 			return;
 		case 'cast':
-			yield* legacyExpressionSources(expression.expr, source, model);
+			yield* legacyExpressionSources(expression.expr, source, model, scopes);
 			return;
 		case 'unary':
-			yield* legacyExpressionSources(expression.operand, source, model);
+			yield* legacyExpressionSources(expression.operand, source, model, scopes);
 			return;
 		case 'namedArg':
-			yield* legacyExpressionSources(expression.value, source, model);
+			yield* legacyExpressionSources(expression.value, source, model, scopes);
 			return;
 		case 'array':
 			for (const element of expression.elements)
-				yield* legacyExpressionSources(element, source, model);
+				yield* legacyExpressionSources(element, source, model, scopes);
 			return;
 		case 'case':
 			for (const { condition, result } of expression.when) {
-				yield* legacyPredicateSources(condition, source, model);
-				yield* legacyExpressionSources(result, source, model);
+				yield* legacyPredicateSources(condition, source, model, scopes);
+				yield* legacyExpressionSources(result, source, model, scopes);
 			}
 			if (expression.else)
-				yield* legacyExpressionSources(expression.else, source, model);
+				yield* legacyExpressionSources(expression.else, source, model, scopes);
 	}
 }
 
 function* legacyReadSources(
 	query: QueryIntent,
 	model: ModelIR,
+	enclosing: readonly PredicateScope[] = [],
 ): Iterable<string> {
 	const source = query.from;
+	const scopes = [{ table: source }, ...enclosing];
 	yield source;
-	yield* legacyPredicateSources(query.where, source, model);
-	yield* legacyPredicateSources(query.having, source, model);
+	yield* legacyPredicateSources(query.where, source, model, scopes);
+	yield* legacyPredicateSources(query.having, source, model, scopes);
 	for (const join of query.joins ?? []) {
 		if (join.table !== undefined) yield join.table;
 		if (join.relation !== undefined) {
@@ -2449,11 +2569,11 @@ function* legacyReadSources(
 			);
 			if (path.ok) for (const hop of path.hops) yield hop.toTable;
 		}
-		yield* legacyPredicateSources(join.on, source, model);
+		yield* legacyPredicateSources(join.on, source, model, scopes);
 	}
 	if (query.select?.type === 'expressions') {
 		for (const expression of query.select.columns)
-			yield* legacyExpressionSources(expression, source, model);
+			yield* legacyExpressionSources(expression, source, model, scopes);
 	}
 }
 
@@ -3477,9 +3597,10 @@ function nqlArrayCaptureQuery(
 function declaredNativeArray(column: {
 	readonly originalDbType?: string;
 	readonly originalDbTypeSchema?: string;
+	readonly originalDbTypeSchemaScope?: 'target' | 'absolute';
 }): boolean {
 	const type = column.originalDbType?.trim();
-	if (type === undefined) return false;
+	if (type === undefined || isDeclaredEnumType(column)) return false;
 	return (
 		isKnownNativeArrayType(type) ||
 		(column.originalDbTypeSchema === 'pg_catalog' &&
@@ -3540,75 +3661,261 @@ function replayNativeArray(encoded: Node, type: string): Node {
 	};
 }
 
-function verifiedArrayBindingRows(
-	valuesLists: Node[],
-	binding: NqlRuntimeBinding,
-	rowTypes: readonly (string | undefined)[],
-	arrayTypes: ReadonlyMap<number, ReturnedArrayCell>,
+/** The rows of a bind, and the parameters that they bring. */
+type BindingRows = {
+	readonly relation: Node;
+	readonly parameters: readonly unknown[];
+};
+
+/** How the statement that reads a bind reads one column of its rows. */
+type ReturnedColumn = {
+	/** The type the relation gives the column, when dbsp knows it. */
+	readonly type: string | undefined;
+	/** The type the parameter gives the cell, before the relation casts it. */
+	readonly cellType: string;
+	/** What PostgreSQL proved of a returned array, checked when it is read. */
+	readonly array?: ReturnedArrayCell;
+};
+
+const MISSING_ROW_TEXT = 'the text that PostgreSQL returned is missing';
+
+/** The text of every row of a bind, or nothing when no row carries any. */
+function returnedRowTexts(
 	name: string,
-): Node {
-	const input = queryLocal('nql_binding_input');
-	const replayed = queryLocal('nql_binding_replayed');
-	const positions = binding.columns.map((_, index) =>
-		queryLocal(`cell_${index}`),
+	binding: NqlRuntimeBinding,
+): readonly ReturnedRowText[] | undefined {
+	const texts = binding.rows.flatMap(
+		(row) =>
+			(issuedValueMark(row, NQL_BINDING_ROW_TEXT) as
+				| ReturnedRowText
+				| undefined) ?? [],
 	);
+	if (texts.length === 0) return undefined;
+	if (texts.length < binding.rows.length)
+		throw new InvalidOperationError(`NQL binding ${name}`, MISSING_ROW_TEXT);
+	return texts;
+}
+
+/** PostgreSQL's date, timestamp and timestamptz. A domain reports its base. */
+const DATE_TYPE_OIDS = new Set([1082, 1114, 1184]);
+const ISO_DATE = /^(?:\d{4,}-\d\d-\d\d|-?infinity$)/;
+
+/** One cell as JSON: PostgreSQL's text, or null for an SQL NULL. */
+function returnedCell(
+	label: string,
+	column: string,
+	{ columns, cells }: ReturnedRowText,
+): string | null {
+	const position = columns.get(column);
+	const text = position === undefined ? undefined : cells[position.index];
+	if (position === undefined || (text !== null && typeof text !== 'string'))
+		throw new InvalidOperationError(label, MISSING_ROW_TEXT);
+	if (
+		text !== null &&
+		DATE_TYPE_OIDS.has(position.typeOid) &&
+		!ISO_DATE.test(text)
+	)
+		throw new InvalidOperationError(
+			label,
+			"the DateStyle of the session is not ISO, so a later statement can read another date. Run SET datestyle = 'ISO', or leave this column out of the bind",
+		);
+	return text;
+}
+
+/**
+ * The rows of a bind as one parameter: a JSON array with one object for each
+ * row, and in it the text that PostgreSQL returned for each cell. The function
+ * that reads it gives each text to the input function of the column's type.
+ */
+function returnedRowsRelation(
+	name: string,
+	binding: NqlRuntimeBinding,
+	parameterOffset: number,
+	rowTypes: readonly (string | undefined)[],
+	texts: readonly ReturnedRowText[],
+): BindingRows {
+	const arrays = new Map<number, ReturnedArrayCell>();
+	const isArray = rowTypes.map(
+		(type) => type !== undefined && isKnownNativeArrayType(type),
+	);
+	const labels = binding.columns.map(
+		(column) => `NQL binding ${name}.${column}`,
+	);
+	const rows = texts.map((text, rowIndex) =>
+		Object.fromEntries(
+			binding.columns.map((column, index) => {
+				const key = `c${index}`;
+				if (!isArray[index])
+					return [key, returnedCell(labels[index]!, column, text)];
+				const cell = returnedArrayCell(
+					labels[index]!,
+					binding.rows[rowIndex]!,
+					column,
+					arrays.get(index),
+				);
+				arrays.set(index, cell);
+				return [key, [cell.textBase64, cell.binaryBase64, cell.encoding]];
+			}),
+		),
+	);
+	const columns = binding.columns.map((column, index): ReturnedColumn => {
+		const type = rowTypes[index];
+		const array = arrays.get(index);
+		if (array !== undefined)
+			return { type, cellType: 'pg_catalog.text', array };
+		const typeOid = texts[0]!.columns.get(column)!.typeOid;
+		// A JSON column would read the text of a document as a JSON string.
+		const isJson =
+			decodedJsonKind(typeOid) === 'json' ||
+			(type !== undefined && isCatalogJsonTypeName(type));
+		return {
+			type,
+			cellType: type === undefined || isJson ? 'pg_catalog.text' : type,
+		};
+	});
+	const input = queryLocal('nql_binding_input');
+	const source: Node = {
+		RangeFunction: {
+			functions: [
+				{
+					List: {
+						items: [
+							funcCall(
+								['pg_catalog', 'json_to_recordset'],
+								[
+									typeCast(
+										createParamRef(parameterOffset + 1),
+										'pg_catalog.json',
+									),
+								],
+							),
+						],
+					},
+				},
+			],
+			alias: { aliasname: identifierText(input) },
+			coldeflist: columns.map(({ cellType }, index) => ({
+				ColumnDef: {
+					colname: `c${index}`,
+					typeName: { names: [stringNode(cellType)], typemod: -1 },
+				},
+			})),
+		},
+	};
+	const cells = columns.map((column, index) => {
+		const position = queryLocal(`c${index}`);
+		const value = sqlColumnRef(position, input);
+		return {
+			column,
+			position,
+			value,
+			target: sqlResTarget(
+				column.array !== undefined
+					? replayNativeArray(value, column.type!)
+					: column.type === undefined || column.type === column.cellType
+						? value
+						: runtimeBindingCast(value, column.type),
+				position,
+			),
+		};
+	});
+	return {
+		relation:
+			arrays.size === 0
+				? selectStmt({
+						targetList: cells.map(({ target }) => target),
+						from: [source],
+					})
+				: verifiedArrayRows(source, cells, labels),
+		parameters: [boundRowsText(name, rows)],
+	};
+}
+
+function boundRowsText(name: string, rows: readonly object[]): string {
+	try {
+		return JSON.stringify(rows);
+	} catch (error) {
+		// The only failure on plain texts: the longest string of the engine.
+		if (!(error instanceof RangeError)) throw error;
+		throw new InvalidOperationError(
+			`NQL binding ${name}`,
+			'its rows are longer than one JavaScript string, about 536 million UTF-16 code units. Bind fewer columns or rows, or copy rows with one insert ... from statement',
+		);
+	}
+}
+
+function returnedArrayCell(
+	label: string,
+	row: object,
+	column: string,
+	prior: ReturnedArrayCell | undefined,
+): ReturnedArrayCell {
+	const cells = issuedValueMark(row, NQL_BINDING_ARRAY_CELLS) as
+		| ReadonlyMap<string, ReturnedArrayCell>
+		| undefined;
+	const cell = cells?.get(column);
+	if (
+		cell === undefined ||
+		(prior !== undefined &&
+			(prior.typeOid !== cell.typeOid ||
+				prior.widening?.replayOid !== cell.widening?.replayOid ||
+				prior.widening?.sourceSchema !== cell.widening?.sourceSchema ||
+				prior.widening?.sourceType !== cell.widening?.sourceType))
+	)
+		return refuseMissingArrayText(label);
+	return cell;
+}
+
+function refuseMissingArrayText(label: string): never {
+	throw new InvalidOperationError(
+		label,
+		'PostgreSQL array text evidence is missing or inconsistent',
+	);
+}
+
+/** Read the arrays of a bind back, and compare each with PostgreSQL's proof. */
+function verifiedArrayRows(
+	source: Node,
+	cells: readonly {
+		readonly column: ReturnedColumn;
+		readonly position: SqlIdentifier;
+		readonly value: Node;
+		readonly target: Node;
+	}[],
+	labels: readonly string[],
+): Node {
+	const replayed = queryLocal('nql_binding_replayed');
 	const proofs = queryLocal('cell_proofs');
-	const arrayPositions = positions.filter((_, index) => arrayTypes.has(index));
+	const arrays = cells.filter(({ column }) => column.array !== undefined);
 	const castRows = selectStmt({
 		targetList: [
-			...positions.map((position, index) => {
-				const value = sqlColumnRef(position, input);
-				return sqlResTarget(
-					arrayTypes.has(index)
-						? replayNativeArray(value, rowTypes[index]!)
-						: value,
-					position,
-				);
-			}),
+			...cells.map(({ target }) => target),
 			sqlResTarget(
 				funcCall(
 					['pg_catalog', 'jsonb_object'],
 					[
 						{
 							A_ArrayExpr: {
-								elements: arrayPositions.map((position) =>
+								elements: arrays.map(({ position }) =>
 									stringConstNode(identifierText(position)),
 								),
 							},
 						},
-						{
-							A_ArrayExpr: {
-								elements: arrayPositions.map((position) =>
-									sqlColumnRef(position, input),
-								),
-							},
-						},
+						{ A_ArrayExpr: { elements: arrays.map(({ value }) => value) } },
 					],
 				),
 				proofs,
 			),
 		],
-		withClause: {
-			ctes: [
-				commonTableExpression(
-					identifierText(input),
-					{ SelectStmt: { valuesLists } },
-					{
-						columns: positions.map(identifierText),
-					},
-				),
-			],
-		},
-		from: [sqlRangeVar(input)],
+		from: [source],
 		// Keep the cast once per cell, even when both the proof and result use it.
 		offset: integerNode(0),
 	});
 	return selectStmt({
-		targetList: positions.map((position, index) => {
+		targetList: cells.map(({ column, position }, index) => {
 			const value = sqlColumnRef(position, replayed);
-			const source = arrayTypes.get(index);
 			return sqlResTarget(
-				source === undefined
+				column.array === undefined
 					? value
 					: verifyReturnedArray(
 							value,
@@ -3622,8 +3929,8 @@ function verifiedArrayBindingRows(
 								),
 								'pg_catalog.jsonb',
 							),
-							source,
-							`NQL binding ${name}.${binding.columns[index]}`,
+							column.array,
+							labels[index]!,
 						),
 			);
 		}),
@@ -3639,9 +3946,11 @@ function verifiedArrayBindingRows(
 }
 
 /**
- * The runtime binding's CTE: `name (columns) AS (anchor [UNION ALL VALUES
- * rows])`. Each row cell is a `ParamRef` numbered after `parameterOffset`,
- * the parameters of the CTEs before it, cast when its type is known.
+ * The runtime binding's CTE: `name (columns) AS (anchor [UNION ALL rows])`.
+ * The rows that PostgreSQL returned travel as their text, in one parameter.
+ * Rows without that text (a caller's own, or those of an adapter that does not
+ * report it) are a VALUES list with a parameter for each cell. The parameters
+ * are numbered after `parameterOffset`, those of the CTEs before it.
  */
 function runtimeBindingCteNode(
 	name: string,
@@ -3659,107 +3968,69 @@ function runtimeBindingCteNode(
 			parameters: [],
 		};
 	}
-	assertRuntimeBindingValuesParameterCount(name, binding, parameterOffset);
-	const parameters: unknown[] = [];
 	const hasProducer =
 		issuedValueMark(binding, NQL_BINDING_PRODUCER) !== undefined;
-	const arrayTypes = new Map<number, ReturnedArrayCell>();
-	let nextParam = parameterOffset + 1;
-	const valuesLists: Node[] = binding.rows.map((row) => {
-		const jsonNulls = hasProducer
-			? (issuedValueMark(row, NQL_BINDING_JSON_NULLS) as
-					| ReadonlyMap<string, string>
-					| undefined)
-			: undefined;
-		return {
-			List: {
-				items: binding.columns.map((column, columnIndex) => {
-					const pgType = rowTypes[columnIndex];
-					const value = row[column];
-					if (
-						hasProducer &&
-						pgType !== undefined &&
-						isKnownNativeArrayType(pgType)
-					) {
-						const cells = issuedValueMark(row, NQL_BINDING_ARRAY_CELLS) as
-							| ReadonlyMap<string, ReturnedArrayCell>
-							| undefined;
-						const cell = cells?.get(column);
-						const prior = arrayTypes.get(columnIndex);
-						if (
-							cell === undefined ||
-							(prior !== undefined &&
-								(prior.typeOid !== cell.typeOid ||
-									prior.widening?.replayOid !== cell.widening?.replayOid ||
-									prior.widening?.sourceSchema !==
-										cell.widening?.sourceSchema ||
-									prior.widening?.sourceType !== cell.widening?.sourceType))
-						) {
-							throw new InvalidOperationError(
-								`NQL binding ${name}.${column}`,
-								'PostgreSQL array text evidence is missing or inconsistent',
-							);
-						}
-						arrayTypes.set(columnIndex, cell);
-						parameters.push(
-							JSON.stringify([
-								cell.textBase64,
-								cell.binaryBase64,
-								cell.encoding,
-							]),
-						);
-						return typeCast(createParamRef(nextParam++), 'pg_catalog.text');
-					}
-					// The driver decoded a returned JSON cell into its JSON value; it
-					// goes back as JSON text, or the driver would send an array as a
-					// PostgreSQL array (#1171, #1181). This reads the values pg's default
-					// json/jsonb parsers return.
-					const rebound = rebindReturnedCell(
-						binding.decodedJsonColumns === undefined
-							? 'unreported'
-							: Object.hasOwn(binding.decodedJsonColumns, column)
-								? binding.decodedJsonColumns[column]
-								: undefined,
-						pgType,
-						value,
-						jsonNulls?.get(column),
-					);
-					parameters.push(rebound);
-					const paramRef = createParamRef(nextParam++);
-					if (pgType === undefined) return paramRef;
-					const cast = runtimeBindingCast(paramRef, pgType);
-					return isKnownNativeArrayType(pgType)
-						? guardTypedArrayValue(
-								rebound,
-								cast,
-								`NQL binding ${name}.${column}`,
-							)
-						: cast;
-				}),
-			},
-		};
-	});
+	const texts = hasProducer ? returnedRowTexts(name, binding) : undefined;
+	const { relation, parameters } =
+		texts === undefined
+			? callerRowsRelation(
+					name,
+					binding,
+					parameterOffset,
+					rowTypes,
+					hasProducer,
+				)
+			: returnedRowsRelation(name, binding, parameterOffset, rowTypes, texts);
 	return {
 		cte: commonTableExpression(
 			cteName,
-			setOperationStatement(
-				'union',
-				true,
-				{ SelectStmt: anchor },
-				arrayTypes.size === 0
-					? { SelectStmt: { valuesLists } }
-					: verifiedArrayBindingRows(
-							valuesLists,
-							binding,
-							rowTypes,
-							arrayTypes,
-							name,
-						),
-			),
+			setOperationStatement('union', true, { SelectStmt: anchor }, relation),
 			header,
 		),
 		parameters,
 	};
+}
+
+/** A VALUES list with one parameter for each JavaScript value. */
+function callerRowsRelation(
+	name: string,
+	binding: NqlRuntimeBinding,
+	parameterOffset: number,
+	rowTypes: readonly (string | undefined)[],
+	hasProducer: boolean,
+): BindingRows {
+	assertRuntimeBindingValuesParameterCount(name, binding, parameterOffset);
+	const parameters: unknown[] = [];
+	let nextParam = parameterOffset + 1;
+	const valuesLists: Node[] = binding.rows.map((row) => ({
+		List: {
+			items: binding.columns.map((column, columnIndex) => {
+				const pgType = rowTypes[columnIndex];
+				const label = `NQL binding ${name}.${column}`;
+				const isArray = pgType !== undefined && isKnownNativeArrayType(pgType);
+				if (hasProducer && isArray) return refuseMissingArrayText(label);
+				// The driver decoded a returned JSON cell into its JSON value; it
+				// goes back as JSON text, or the driver would send an array as a
+				// PostgreSQL array (#1171, #1181). This reads the values pg's default
+				// json/jsonb parsers return.
+				const rebound = rebindReturnedCell(
+					binding.decodedJsonColumns === undefined
+						? 'unreported'
+						: Object.hasOwn(binding.decodedJsonColumns, column)
+							? binding.decodedJsonColumns[column]
+							: undefined,
+					pgType,
+					row[column],
+				);
+				parameters.push(rebound);
+				const paramRef = createParamRef(nextParam++);
+				if (pgType === undefined) return paramRef;
+				const cast = runtimeBindingCast(paramRef, pgType);
+				return isArray ? guardTypedArrayValue(rebound, cast, label) : cast;
+			}),
+		},
+	}));
+	return { relation: { SelectStmt: { valuesLists } }, parameters };
 }
 
 const falseConstant: Node = { A_Const: { boolval: { boolval: false } } };
@@ -3972,9 +4243,6 @@ function compileNqlRuntimeBindingCte(
 		],
 		whereClause: falseConstant,
 	};
-	if (binding.rows.length > 0) {
-		assertRuntimeBindingValuesParameterCount(name, binding, parameterOffset);
-	}
 	const columnTypes =
 		binding.rows.length === 0
 			? []
@@ -4014,35 +4282,6 @@ function compileNqlRuntimeBindingCte(
 			),
 		}),
 	};
-}
-
-export function createNqlBindingSelectPlan(
-	query: QueryIntent,
-	model: ModelIR | undefined,
-	defaultFilters?: CompileOptions['defaultFilters'],
-	classifySource?: (name: string) => 'local' | 'declared',
-): PlanReport {
-	const resolution = resolveReportIncludes(query, [], model, {
-		...(defaultFilters && { defaultFilters }),
-		skipRootDefaultFilter: true,
-		classifySource,
-	});
-	return markPlannedReport({
-		rootTable: query.from,
-		decisions: [],
-		warnings: [],
-		ctes: [],
-		intent: query,
-		...(resolution.intent !== query && {
-			executableIntent: resolution.intent,
-		}),
-		execution: resolution.execution,
-		metadata: {
-			planningTimeMs: 0,
-			relationsAnalyzed: 0,
-			isAmbiguous: false,
-		},
-	});
 }
 
 type NqlBindingProjectionRegistry = ReadonlyMap<string, ProjectionEnvelope>;
@@ -4718,6 +4957,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		};
 	}
 
+	resolveIncludeStrategy(
+		request: IncludeStrategyRequest,
+		dialectCapabilitiesOverride?: DialectCapabilities,
+	): IncludeStrategyDecision {
+		const decision = selectDeclaredIncludeStrategy(
+			request,
+			dialectCapabilitiesOverride ?? this.dialectCapabilities,
+		);
+		if (
+			dialectCapabilitiesOverride !== undefined &&
+			request.requested === undefined &&
+			request.output === 'nested' &&
+			decision.strategy === 'join' &&
+			selectDeclaredIncludeStrategy(request, this.dialectCapabilities)
+				.strategy !== 'join'
+		) {
+			return { ...decision, chosenByCapabilityOverride: true };
+		}
+		return decision;
+	}
+
 	private buildCompileDeps(
 		options: CompileOptions | undefined,
 		model: ModelIR,
@@ -4747,6 +5007,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				relationTargetProjections,
 				pendingNames,
 			);
+		const resolveIncludeStrategy = includeStrategyOf(this);
+		const dialectCapabilitiesOverride = options?.dialectCapabilities;
 		return {
 			...(options?.defaultFilters && {
 				defaultFilters: options.defaultFilters,
@@ -4758,7 +5020,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			physicalModel,
 			declaredNames,
 			dialectCapabilities:
-				options?.dialectCapabilities ?? this.dialectCapabilities,
+				dialectCapabilitiesOverride ?? this.dialectCapabilities,
+			...(dialectCapabilitiesOverride !== undefined && {
+				dialectCapabilitiesOverride,
+			}),
+			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
 			defaultPk: this.defaultPk,
 			deriveFk: this.deriveFk,
 			...(bindingNames !== undefined && { bindingNames }),
@@ -4989,17 +5255,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			const queryFromBinding = hasBindingName(bindingNames, bundle.query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
-			const scanFilters = options?.defaultFilters
-				? copyDefaultFilters(
-						options.defaultFilters,
-						(table) => !hasBindingName(bindingNames, table),
-					)
-				: undefined;
 			const issued = issuedReadPlan(
 				bundle.query,
-				bindingNames,
-				deps.scope,
-				scanFilters,
+				deps,
+				options?.defaultFilters,
 			);
 			const suppliedPlan =
 				getRelationalReadPolicy(bundle.query) === undefined
@@ -5010,11 +5269,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? issued.report
 					: (suppliedPlan ??
 						(queryFromBinding
-							? createNqlBindingSelectPlan(
+							? createPlanReportForQuery(
 									bundle.query as QueryIntent,
 									deps.model,
 									issued.filters,
 									classifySource,
+									bindingOf(bundle.query, deps),
 								)
 							: planInScope(
 									bundle.query,
@@ -5026,7 +5286,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 										dialectCapabilities:
 											options?.dialectCapabilities ?? this.dialectCapabilities,
 									},
-									{ classifySource },
+									{
+										classifySource,
+										...includePlanningScope(deps),
+									},
 								)));
 			const compiled = compileSelectEnvelope<T>(planReport, options, deps);
 			return compiled;
@@ -5217,6 +5480,20 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const bindingProjections = new Map<string, ProjectionEnvelope>(
 			resolvedLocalProjections,
 		);
+		const besideWrite = [...(bundle.mutationBindings?.keys() ?? [])].some(
+			(name) => !bundle.runtimeBindings?.has(name),
+		);
+		const bindingRelationsOf = (
+			name: string,
+		): Pick<ProjectionEnvelope, 'bindingRelations' | 'besideWrite'> => {
+			const relations = bundle.bindingOutputSchemas?.get(name)?.relationFilters;
+			return relations === undefined
+				? {}
+				: {
+						bindingRelations: relations,
+						...(besideWrite && { besideWrite }),
+					};
+		};
 		const selectedSources = new Set<string>();
 		const fallbackSources = new Map<number, string>();
 		const declaredWrites = new Set<number>();
@@ -5339,6 +5616,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								pendingOutputNames: explicit,
 							}
 						: {}),
+					...bindingRelationsOf(name),
 				});
 				previewed.add(name);
 			} finally {
@@ -5415,6 +5693,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					}),
 					effectiveUuidOutputs:
 						compiledRuntimeBinding.materializedUuidOutputs ?? new Set(),
+					...bindingRelationsOf(name),
 				});
 				builtBindings.add(name);
 				writableBindings.add(name);
@@ -5464,12 +5743,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			parameters.push(...compiled.parameters);
 			const effectiveUuidOutputs = compiled.effectiveUuidOutputs;
-			bindingProjections.set(
-				name,
-				effectiveUuidOutputs === undefined
-					? bindingProjection
-					: { ...bindingProjection, effectiveUuidOutputs },
-			);
+			bindingProjections.set(name, {
+				...bindingProjection,
+				...(effectiveUuidOutputs !== undefined && { effectiveUuidOutputs }),
+				...bindingRelationsOf(name),
+			});
 			builtBindings.add(name);
 			if (mutation !== undefined) writableBindings.add(name);
 		}
@@ -5653,6 +5931,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/** PostgreSQL dialect capabilities for planner strategy selection */
 	get dialectCapabilities(): DialectCapabilities {
 		return POSTGRESQL_CAPABILITIES;
+	}
+
+	/** What a schema made from the introspected model asks of PostgreSQL. */
+	get schemaTranslation(): SchemaTranslationAnswers {
+		return pgSchemaTranslationAnswers;
 	}
 
 	/**
@@ -6165,21 +6448,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			const queryFromBinding = hasBindingName(bindingNames, query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
-			const issued = issuedReadPlan(
-				query,
-				bindingNames,
-				deps.scope,
-				options?.defaultFilters,
-			);
+			const issued = issuedReadPlan(query, deps, options?.defaultFilters);
 			const planReport =
 				'report' in issued
 					? issued.report
 					: queryFromBinding
-						? createNqlBindingSelectPlan(
+						? createPlanReportForQuery(
 								query,
 								deps.model,
 								issued.filters,
 								classifySource,
+								bindingOf(query, deps),
 							)
 						: planInScope(
 								query,
@@ -6191,7 +6470,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									dialectCapabilities:
 										options?.dialectCapabilities ?? this.dialectCapabilities,
 								},
-								{ classifySource },
+								{
+									classifySource,
+									...includePlanningScope(deps),
+								},
 							);
 			const compiled = compileSelectEnvelope(planReport, options, deps);
 			return compiled;
@@ -6314,6 +6596,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				: nqlArrayCapture.arrayInput,
 			parameters ?? [],
 		);
+		const receiveText = issuedValueMark(guardedQuery, SERVER_TEXT_ANSWER) as
+			| ServerTextReceiver
+			| undefined;
+		if (receiveText !== undefined) {
+			const answer = await this.executeQueryProtectingOpenTransaction<
+				(string | null)[]
+			>(guardedQuery.sql, parameters, {
+				positional: true,
+				serverText: true,
+				...(arrayInput !== undefined && { arrayInput }),
+				prepareEligible: !requiresUnnamedCompiledQuery(guardedQuery),
+			});
+			const { rowCount, command } = queryResultMetadata(answer);
+			const { fields, rows } = answer;
+			receiveText({ fields, rows, rowCount: rowCount ?? rows.length });
+			return {
+				rows: [],
+				rowCount: rowCount ?? rows.length,
+				...(command !== undefined && { command }),
+			};
+		}
 		const result = await this.executeQueryProtectingOpenTransaction<unknown[]>(
 			nqlArrayCapture?.sql ?? guardedQuery.sql,
 			parameters,
@@ -6322,12 +6625,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				textResults: true,
 				...(arrayInput !== undefined && { arrayInput }),
 				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
-				...(producer !== undefined && { markJsonNulls: true }),
 				includes: includedValueShapes(
 					guardedQuery.hydrationPlan?.includePayloads,
 				),
-				// dbsp reads the private positions of these results itself.
-				...((cursorSlots !== undefined || matchInput !== undefined) && {
+				// dbsp reads the private positions of these results itself, and
+				// keeps the text of the rows that a later statement reads.
+				...((cursorSlots !== undefined ||
+					matchInput !== undefined ||
+					producer !== undefined) && {
 					deferParsers: true as const,
 				}),
 				prepareEligible:
@@ -6428,25 +6733,28 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			});
 			rowCount = aligned.rowCount;
 		} else {
-			const jsonFields =
+			const textColumns: ReturnedTextColumns | undefined =
 				producer === undefined
 					? undefined
-					: slots.flatMap(({ key }, index) =>
-							decodedJsonKind(fields[index]?.dataTypeID ?? 0) === 'json'
-								? [{ index, key }]
-								: [],
+					: new Map(
+							slots.map(({ key }, index) => [
+								key,
+								{ index, typeOid: fields[index]!.dataTypeID },
+							]),
 						);
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
 				: result.rows.map((row, index) => {
 						if (cursorSlots === undefined) {
-							const jsonNulls =
-								jsonFields === undefined
+							// The parsers replace each text of the row by its value.
+							const text: ReturnedRowText | undefined =
+								textColumns === undefined
 									? undefined
-									: takeJsonNullCells(row, jsonFields);
+									: { columns: textColumns, cells: [...row] };
+							if (text !== undefined) parseRow(row);
 							const data = materializeExecutedResultRow(row, slots);
-							if (jsonNulls !== undefined)
-								issueValue(data, NQL_BINDING_JSON_NULLS, jsonNulls);
+							if (text !== undefined)
+								issueValue(data, NQL_BINDING_ROW_TEXT, text);
 							if (arraySlots !== undefined && arrayRows !== undefined) {
 								const cells = new Map<string, ReturnedArrayCell>();
 								for (const [
@@ -6746,6 +7054,54 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/**
 	 * Internal: Stream with an existing client using cursors.
 	 */
+	/** Runs one cursor statement under the stream's own limits, if it has any. */
+	private async executeStreamStatement(
+		limits: ResolvedPgsqlTransactionBeginOptions | undefined,
+		client: PoolClient,
+		sql: string,
+		parameters: readonly unknown[] | undefined,
+		options: StatementExecutionOptions,
+	): Promise<QueryResult> {
+		const scopeToken = options.allowedScopeToken ?? this.scopeToken;
+		const scope = this.findClientScope(client, scopeToken);
+		if (limits === undefined || limits.timeoutStatements.length === 0 || !scope)
+			return this.executeConnectionStatement(client, sql, parameters, options);
+
+		this.assertCanUseClient(client, scopeToken);
+		const run = (
+			text: string,
+			values?: readonly unknown[],
+			statementOptions: StatementExecutionOptions = {},
+		) =>
+			this.executeConnectionStatementUnlocked(
+				client,
+				text,
+				values,
+				{ ...statementOptions, allowClosingScope: true },
+				scopeToken,
+			);
+		// One lock for the group: no other query of dbsp runs under these limits.
+		return this.runWithScopeStatementLock(scope.state, async () => {
+			const previous: string[] = [];
+			for (const { parameter } of limits.timeoutStatements) {
+				const shown = await run(`SHOW ${parameter}`, undefined, SERVER_TEXT);
+				// statement_timeout is set last and restored first.
+				previous.unshift(
+					setLocalTransactionTimeoutSql(parameter, shownSetting(shown)),
+				);
+			}
+			try {
+				for (const limit of limits.timeoutStatements) await run(limit.sql);
+				const result = await run(sql, parameters, options);
+				for (const statement of previous) await run(statement);
+				return result;
+			} catch (error) {
+				// The rollback that must follow also restores the limits.
+				throw transactionTimeoutErrorOrOriginal(error, limits);
+			}
+		});
+	}
+
 	private async *streamWithClient<T>(
 		client: PoolClient,
 		sql: string,
@@ -6754,6 +7110,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		mapRows: StreamRowMapper<T>,
 		allowedScopeToken?: DbspScopeToken,
 		recoverFromFetchFailure?: () => Promise<void>,
+		limits?: ResolvedPgsqlTransactionBeginOptions,
 	): AsyncIterableIterator<T> {
 		// Generate unique cursor name
 		const cursorName = generateCursorName();
@@ -6769,7 +7126,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			parameters,
 			declaration.length,
 		);
-		await this.executeConnectionStatement(
+		await this.executeStreamStatement(
+			limits,
 			client,
 			declaration + sql,
 			parameters as unknown[],
@@ -6785,7 +7143,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			// Fetch in batches
 			while (true) {
 				fetching = true;
-				const result = await this.executeConnectionStatement(
+				const result = await this.executeStreamStatement(
+					limits,
 					client,
 					`FETCH FORWARD ${chunkSize} FROM ${cursorName}`,
 					undefined,
@@ -6885,21 +7244,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		if (this.adapterManagedTransaction) {
 			this.assertCanUseClient(client, this.scopeToken);
-			if (
-				options.isolationLevel !== undefined ||
-				options.readOnly !== undefined ||
-				options.timeoutStatements.length > 0
-			) {
-				yield* this.streamWithManagedClientSavepointScope<T>(
-					client,
-					sql,
-					parameters,
-					chunkSize,
-					mapRows,
-					options,
-				);
-				return;
+			for (const option of ['isolationLevel', 'readOnly'] as const) {
+				if (options[option] !== undefined)
+					throw new PgTransactionOptionsError(
+						`The stream option ${option} applies to a whole transaction, and this stream runs inside transaction(). Set ${option} on the top-level transaction.`,
+					);
 			}
+			// No savepoint: the caller can use the transaction between two rows.
 			yield* this.streamWithClient<T>(
 				client,
 				sql,
@@ -6908,6 +7259,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				mapRows,
 				this.scopeToken,
 				this.scopeState?.streamFailureRecovery,
+				options,
 			);
 			return;
 		}
@@ -7846,7 +8198,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		scopeState: DbspScopeState,
 		rollbackOnlyScope = false,
 	): PgAdapter<DB> {
-		return createPgsqlAdapterFromConstructionOptions<DB>(
+		const scoped = createPgsqlAdapterFromConstructionOptions<DB>(
 			client,
 			this.cloneOptions({
 				borrowedClient: true,
@@ -7857,6 +8209,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				dbspScopeState: scopeState,
 			}),
 		);
+		if (rollbackOnlyScope)
+			registerPgGroupedTextSender(scoped, async (sql) => {
+				let commands = 0;
+				await scoped.executeQueryProtectingOpenTransaction(sql, undefined, {
+					severalCommands: (ran) => {
+						commands = ran;
+					},
+				});
+				return commands;
+			});
+		return scoped;
 	}
 
 	private createPinnedConnectionAdapter(
@@ -7963,6 +8326,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		successAction: SavepointTransactionSuccessAction = 'release',
 		options?: ResolvedPgsqlTransactionOptions,
 	): Promise<T> {
+		if (isOutsideTransaction(client))
+			return this.transactionWithClientTransaction(
+				client,
+				fn,
+				childObserver,
+				successAction === 'rollback' ? 'rollback' : 'commit',
+				options,
+			);
 		return this.transactionWithManagedClientSavepointScope(
 			client,
 			fn,
@@ -8282,14 +8653,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				scopeToken,
 				scopeState,
 				`SHOW ${statement.parameter}`,
+				SERVER_TEXT,
 			);
-			const value = result.rows[0]?.[statement.parameter];
-			if (typeof value !== 'string') {
-				throw new Error(
-					`SHOW ${statement.parameter} did not return a string value`,
-				);
-			}
-			snapshot.push({ parameter: statement.parameter, value });
+			snapshot.push({
+				parameter: statement.parameter,
+				value: shownSetting(result),
+			});
 		}
 
 		await this.applyTransactionTimeouts(
@@ -9136,7 +9505,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const poison = scopeState?.poisoned;
 		if (poison === undefined || poison.error === error) return error;
 		if (poison.origin === 'cleanup') {
-			if (error instanceof Error && !Object.hasOwn(error, 'cause')) {
+			if (
+				error instanceof Error &&
+				!Object.hasOwn(error, 'cause') &&
+				!hasErrorCause(poison.error, error)
+			) {
 				Object.defineProperty(error, 'cause', {
 					value: poison.error,
 					configurable: true,
@@ -9147,10 +9520,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		if (!isRawSqlTransactionControlError(poison.error)) {
 			return error;
 		}
-		Object.defineProperty(poison.error, 'cause', {
-			value: error,
-			configurable: true,
-		});
+		// The caller may have wrapped this very error: a loop would never end.
+		if (!hasErrorCause(error, poison.error))
+			Object.defineProperty(poison.error, 'cause', {
+				value: error,
+				configurable: true,
+			});
 		return poison.error;
 	}
 
@@ -9430,7 +9805,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return (
 			this.client !== undefined &&
 			!this.adapterManagedTransaction &&
-			!this.adapterManagedPinnedConnection
+			!this.adapterManagedPinnedConnection &&
+			!isOutsideTransaction(this.client)
 		);
 	}
 
@@ -9561,7 +9937,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.textResults ?? false,
 				options.arrayInput,
 				options.nqlArrayCapture,
-				options.markJsonNulls,
 				options.deferParsers,
 				options.serverText,
 				options.includes,
@@ -9576,11 +9951,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					rawResult,
 					allowedScopeToken,
 				);
-				this.assertNoMultiCommandRawCall(
-					executor,
-					rawResult,
-					allowedScopeToken,
-				);
+				if (options.severalCommands !== undefined)
+					options.severalCommands(
+						Array.isArray(rawResult) ? rawResult.length : 1,
+					);
+				else
+					this.assertNoMultiCommandRawCall(
+						executor,
+						rawResult,
+						allowedScopeToken,
+					);
 			}
 			result = lastQueryResult(rawResult);
 		} catch (error) {
@@ -9745,7 +10125,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		textResults = false,
 		arrayInput?: ArrayInputCheck,
 		nqlArrayCapture?: NqlArrayCapture,
-		markJsonNulls = false,
 		deferParsers = false,
 		serverText = false,
 		includes?: readonly IncludePayloadShape[],
@@ -9807,6 +10186,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								if (deferParsers) deferredParsers.push(asReceived);
 								return asReceived;
 							}
+							const readArray =
+								format === 'text' ? exactArrayReaders.get(oid) : undefined;
+							if (readArray !== undefined) {
+								if (!deferParsers) return readArray;
+								deferredParsers.push(readArray);
+								return asReceived;
+							}
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
@@ -9819,9 +10205,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								return asReceived;
 							}
 							if (format === 'binary') return parse;
-							return markJsonNulls && decodedJsonKind(oid) === 'json'
-								? markJsonNullCells(parser, String)
-								: parser;
+							return parser;
 						},
 					};
 				}
@@ -10193,7 +10577,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (column === '*') continue;
 			if (names.column(table, column) === undefined) {
 				throw new Error(
-					`Declared column '${table}.${column}' is missing from the physical inventory.`,
+					unknownColumnMessage({ kind: 'table', name: table }, column),
 				);
 			}
 		}
@@ -10229,7 +10613,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (column === '*') continue;
 			if (names.column(rootTable, column) === undefined) {
 				throw new Error(
-					`Declared column '${rootTable}.${column}' is missing from the physical inventory.`,
+					unknownColumnMessage({ kind: 'table', name: rootTable }, column),
 				);
 			}
 		}
@@ -10246,7 +10630,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (table !== rootTable) continue;
 			if (names.column(rootTable, column) === undefined) {
 				throw new Error(
-					`Declared column '${rootTable}.${column}' is missing from the physical inventory.`,
+					unknownColumnMessage({ kind: 'table', name: rootTable }, column),
 				);
 			}
 		}
@@ -10274,7 +10658,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const physical = names.column(table, column);
 		if (physical === undefined) {
 			throw new Error(
-				`Declared column "${table}.${column}" is missing from the physical inventory`,
+				unknownColumnMessage({ kind: 'table', name: table }, column),
 			);
 		}
 		return physical;

@@ -8,14 +8,15 @@ const mockConnect = vi.fn();
 const mockRelease = vi.fn();
 const mockClientQuery = vi.fn();
 
-vi.mock('pg', () => {
+vi.mock('pg', async (importOriginal) => {
+	const { types } = (await importOriginal()).default;
 	class MockPool {
 		query = mockQuery;
 		end = mockEnd;
 		on = vi.fn();
 		connect = mockConnect;
 	}
-	return { default: { Pool: MockPool } };
+	return { default: { Pool: MockPool, types } };
 });
 
 import { createDbConnection, getDatabaseName } from './db-connection.js';
@@ -79,9 +80,12 @@ describe('createDbConnection', () => {
 	describe('executeRaw', () => {
 		it('returns rows, columns, rowCount on success', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockResolvedValueOnce({
-				rows: [{ id: 1, name: 'Alice' }],
-				fields: [{ name: 'id' }, { name: 'name' }],
+			mockClientQuery.mockResolvedValueOnce({
+				rows: [['1', 'Alice']],
+				fields: [
+					{ name: 'id', dataTypeID: 23 },
+					{ name: 'name', dataTypeID: 25 },
+				],
 				rowCount: 1,
 			});
 
@@ -93,9 +97,57 @@ describe('createDbConnection', () => {
 			expect(result.executionTimeMs).toBeGreaterThanOrEqual(0);
 		});
 
+		it('gives the value of the driver and the text of PostgreSQL', async () => {
+			const conn = await createDbConnection('postgres://localhost/testdb');
+			const sent = [
+				['hired', 1184, '2026-01-02 03:04:05.678901+00'],
+				['active', 16, 'f'],
+				['level', 23, '0'],
+				['note', 25, ''],
+				['code', 23, '1'],
+				['code', 25, '001'],
+			] as const;
+			// Like the driver, read each value with the parser that the query gives.
+			mockClientQuery.mockImplementationOnce(async ({ types }) => ({
+				rows: [
+					[
+						...sent.map(([, type, text]) => types.getTypeParser(type)(text)),
+						null,
+					],
+				],
+				fields: [
+					...sent.map(([name, dataTypeID]) => ({ name, dataTypeID })),
+					{ name: 'left', dataTypeID: 1184 },
+				],
+				rowCount: 1,
+			}));
+
+			const result = await conn.executeRaw('SELECT * FROM users');
+			expect(result.rows).toEqual([
+				{
+					hired: new Date('2026-01-02T03:04:05.678Z'),
+					active: false,
+					level: 0,
+					note: '',
+					code: '001',
+					left: null,
+				},
+			]);
+			expect(result.texts).toEqual([
+				{
+					hired: '2026-01-02 03:04:05.678901+00',
+					active: 'f',
+					level: '0',
+					note: '',
+					code: '001',
+					left: null,
+				},
+			]);
+		});
+
 		it('returns error on query failure', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockRejectedValueOnce(new Error('syntax error'));
+			mockClientQuery.mockRejectedValueOnce(new Error('syntax error'));
 
 			const result = await conn.executeRaw('INVALID SQL');
 			expect(result.error).toBe('syntax error');
@@ -106,43 +158,29 @@ describe('createDbConnection', () => {
 
 		it('handles non-Error throw in executeRaw', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockRejectedValueOnce('raw string error');
+			mockClientQuery.mockRejectedValueOnce('raw string error');
 
 			const result = await conn.executeRaw('SELECT 1');
 			expect(result.error).toBe('raw string error');
 		});
 
-		it('truncates when rows exceed MAX_ROWS (100)', async () => {
+		it('returns every row of a large result', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			const manyRows = Array.from({ length: 150 }, (_, i) => ({
-				id: i,
-			}));
-			mockQuery.mockResolvedValueOnce({
+			const manyRows = Array.from({ length: 150 }, (_, i) => [String(i)]);
+			mockClientQuery.mockResolvedValueOnce({
 				rows: manyRows,
-				fields: [{ name: 'id' }],
+				fields: [{ name: 'id', dataTypeID: 23 }],
 				rowCount: 150,
 			});
 
 			const result = await conn.executeRaw('SELECT * FROM big_table');
-			expect(result.truncated).toBe(true);
-			expect(result.rows).toHaveLength(100);
-		});
-
-		it('does not truncate when rows <= MAX_ROWS', async () => {
-			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockResolvedValueOnce({
-				rows: [{ id: 1 }],
-				fields: [{ name: 'id' }],
-				rowCount: 1,
-			});
-
-			const result = await conn.executeRaw('SELECT 1');
-			expect(result.truncated).toBe(false);
+			expect(result.rows).toHaveLength(150);
+			expect(result.rows[149]).toEqual({ id: 149 });
 		});
 
 		it('handles null/undefined fields gracefully', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockResolvedValueOnce({
+			mockClientQuery.mockResolvedValueOnce({
 				rows: [],
 				fields: undefined,
 				rowCount: 0,
@@ -154,9 +192,9 @@ describe('createDbConnection', () => {
 
 		it('handles null rowCount', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockResolvedValueOnce({
-				rows: [{ id: 1 }],
-				fields: [{ name: 'id' }],
+			mockClientQuery.mockResolvedValueOnce({
+				rows: [['1']],
+				fields: [{ name: 'id', dataTypeID: 23 }],
 				rowCount: null,
 			});
 
@@ -167,32 +205,35 @@ describe('createDbConnection', () => {
 
 		it('passes params to query', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockResolvedValueOnce({
+			mockClientQuery.mockResolvedValueOnce({
 				rows: [],
 				fields: [],
 				rowCount: 0,
 			});
 
 			await conn.executeRaw('SELECT $1', [42]);
-			// Second call (first is SELECT 1 for connection test)
-			expect(mockQuery).toHaveBeenCalledWith('SELECT $1', [42]);
+			expect(mockClientQuery).toHaveBeenCalledWith(
+				expect.objectContaining({ text: 'SELECT $1', values: [42] }),
+			);
 		});
 
 		it('defaults params to empty array', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockResolvedValueOnce({
+			mockClientQuery.mockResolvedValueOnce({
 				rows: [],
 				fields: [],
 				rowCount: 0,
 			});
 
 			await conn.executeRaw('SELECT 1');
-			expect(mockQuery).toHaveBeenCalledWith('SELECT 1', []);
+			expect(mockClientQuery).toHaveBeenCalledWith(
+				expect.objectContaining({ text: 'SELECT 1', values: [] }),
+			);
 		});
 
 		it('handles null rows in response', async () => {
 			const conn = await createDbConnection('postgres://localhost/testdb');
-			mockQuery.mockResolvedValueOnce({
+			mockClientQuery.mockResolvedValueOnce({
 				rows: null,
 				fields: [],
 				rowCount: 0,
@@ -207,14 +248,16 @@ describe('createDbConnection', () => {
 			await conn.beginTransaction();
 
 			mockClientQuery.mockResolvedValueOnce({
-				rows: [{ id: 1 }],
-				fields: [{ name: 'id' }],
+				rows: [['1']],
+				fields: [{ name: 'id', dataTypeID: 23 }],
 				rowCount: 1,
 			});
 
 			const result = await conn.executeRaw('SELECT 1');
 			// Should use client query, not pool query
-			expect(mockClientQuery).toHaveBeenCalledWith('SELECT 1', []);
+			expect(mockClientQuery).toHaveBeenCalledWith(
+				expect.objectContaining({ text: 'SELECT 1', values: [] }),
+			);
 			expect(result.rows).toEqual([{ id: 1 }]);
 
 			await conn.rollbackTransaction();

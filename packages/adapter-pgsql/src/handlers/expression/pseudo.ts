@@ -43,6 +43,23 @@ import { emittedRange, expressionColumnIdentifier } from '../types.js';
 // ============================================================================
 
 /**
+ * The schema of the table that a traversal walks. A binding that has the name
+ * of the table in the model leaves it out only when the physical name, which
+ * is the one written, is the name of a visible binding too.
+ */
+function traversalSchema(
+	table: string,
+	dbTable: SqlIdentifier,
+	ctx: ExpressionCompilerContext,
+): SqlIdentifier | undefined {
+	return ctx.schema === undefined ||
+		(sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined &&
+			sourceBindingFor(ctx.scope, dbTable) !== undefined)
+		? undefined
+		: queryLocal(ctx.schema);
+}
+
+/**
  * A qualifier is either a query-local range variable/CTE or a declared table.
  * Only the latter crosses the physical-name boundary.  Keeping this decision
  * here prevents pseudo traversals from silently changing a binding such as
@@ -145,11 +162,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		outerAlias,
 		outerSeedColumn ?? (isAncestors ? fkColumn : pkColumn),
 	);
-	const schemaName =
-		ctx.schema === undefined ||
-		sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
-			? undefined
-			: queryLocal(ctx.schema);
+	const schemaName = traversalSchema(table, dbTable, ctx);
 
 	// Inner alias for CTE iterations
 	const innerAlias = '__n';
@@ -240,6 +253,34 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 						},
 					},
 				),
+	};
+
+	// A referenced UNIQUE key can be null: that row has no descendant, and is one.
+	const keyMayBeNull =
+		!isAncestors &&
+		ctx.model?.getTable(table)?.columns.find(({ name }) => name === pkColumn)
+			?.nullable === true;
+	const notVisited: Node = {
+		A_Expr: {
+			kind: 'AEXPR_OP_ALL',
+			name: [{ String: { sval: '<>' } }],
+			lexpr: {
+				ColumnRef: {
+					fields: [
+						{ String: { sval: innerAlias } },
+						{ String: { sval: dbPk } },
+					],
+				},
+			},
+			rexpr: {
+				ColumnRef: {
+					fields: [
+						{ String: { sval: cteAlias } },
+						{ String: { sval: '__visited' } },
+					],
+				},
+			},
+		},
 	};
 
 	// Build recursive SELECT
@@ -376,28 +417,29 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 						integerNode(maxDepth),
 					),
 					// pk <> ALL(__visited) - cycle detection
-					{
-						A_Expr: {
-							kind: 'AEXPR_OP_ALL',
-							name: [{ String: { sval: '<>' } }],
-							lexpr: {
-								ColumnRef: {
-									fields: [
-										{ String: { sval: innerAlias } },
-										{ String: { sval: dbPk } },
+					keyMayBeNull
+						? {
+								BoolExpr: {
+									boolop: 'OR_EXPR',
+									args: [
+										{
+											NullTest: {
+												arg: {
+													ColumnRef: {
+														fields: [
+															{ String: { sval: innerAlias } },
+															{ String: { sval: dbPk } },
+														],
+													},
+												},
+												nulltesttype: 'IS_NULL',
+											},
+										},
+										notVisited,
 									],
 								},
-							},
-							rexpr: {
-								ColumnRef: {
-									fields: [
-										{ String: { sval: cteAlias } },
-										{ String: { sval: '__visited' } },
-									],
-								},
-							},
-						},
-					},
+							}
+						: notVisited,
 				],
 			},
 		},
@@ -595,11 +637,7 @@ export const singleHopPseudoHandler: ExpressionHandler = {
 			ctx.dbCasing ?? 'preserve',
 			{ kind: 'column', table, column: pkColumn },
 		);
-		const schemaName =
-			ctx.schema === undefined ||
-			sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
-				? undefined
-				: queryLocal(ctx.schema);
+		const schemaName = traversalSchema(table, dbTable, ctx);
 		const dbCol = resolveDeclaredIdentifier(
 			ctx.declaredNames,
 			ctx.dbCasing ?? 'preserve',
@@ -750,11 +788,7 @@ export const chainedPseudoHandler: ExpressionHandler = {
 			ctx.dbCasing ?? 'preserve',
 			{ kind: 'column', table, column: fkColumn },
 		);
-		const schemaName =
-			ctx.schema === undefined ||
-			sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
-				? undefined
-				: queryLocal(ctx.schema);
+		const schemaName = traversalSchema(table, dbTable, ctx);
 
 		// Build from innermost to outermost
 		// Start with the final column selection

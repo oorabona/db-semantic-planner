@@ -9,6 +9,7 @@ import { REF_BRAND } from '@dbsp/types';
  * @since DX-040
  */
 
+import type { DbTypeReadType, WritableReadType } from './db-type-read-type.js';
 import type { JsonValue } from './schema.js';
 import type {
 	ColumnRef,
@@ -57,13 +58,13 @@ type ColumnDef =
 	| SchemaColumnType
 	| {
 			type: SchemaColumnType;
-			dbType?: string;
+			dbType?: string | { readonly enum: string; readonly array?: true };
 			js?: ColumnJsReadType;
 			nullable?: boolean;
 			unique?: boolean;
 			primaryKey?: boolean;
 			autoIncrement?: boolean;
-			/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. */
+			/** Default value (optional). `{ sql: string }` and a string ending in `()` are emitted as SQL text; column names in that text are database names after `dbCasing`, which does not rewrite them. `{ sequence: string }` is the next value of a sequence of `sequences`. */
 			default?: unknown;
 			index?: boolean;
 	  };
@@ -91,6 +92,8 @@ interface RefOptionsShape {
 	nullable?: boolean;
 	unique?: boolean;
 	js?: ColumnJsReadType;
+	dbType?: string | { readonly enum: string; readonly array?: true };
+	default?: unknown;
 	references?: readonly string[];
 	onDelete?: string;
 	onUpdate?: string;
@@ -121,7 +124,7 @@ type ExtractColumnType<C> = C extends SchemaColumnType
 		: never;
 
 /** What an option can hold over every branch; `undefined` when it may be absent. */
-type Held<Options, Key extends PropertyKey> = Options extends unknown
+export type Held<Options, Key extends PropertyKey> = Options extends unknown
 	? Key extends keyof Options
 		? [Options[Key]] extends [never]
 			? undefined
@@ -154,68 +157,21 @@ export type JsReadOr<Options, Default> = JsReadType<
 	Default
 >;
 
-type TrimDbType<S extends string> = S extends ` ${infer Rest}`
-	? TrimDbType<Rest>
-	: S extends `${infer Rest} `
-		? TrimDbType<Rest>
-		: S;
+/** The read type a `dbType` gives, one part per choice; `Unknown` without one. */
+export type StorageReadType<C, Unknown> =
+	Held<C, 'dbType'> extends infer D
+		? D extends string
+			? DbTypeReadType<D, Unknown>
+			: Unknown
+		: never;
 
-type UnquoteDbType<S extends string> = S extends `${infer Left}"${infer Right}`
-	? Right extends `${infer Name}"${infer Tail}`
-		? Name extends 'pg_catalog' | 'numeric' | 'int8' | 'float8' | 'float4'
-			? UnquoteDbType<`${Left}${Name}${Tail}`>
-			: S
-		: S
-	: S;
-
-type CollapseDbTypeSpaces<S extends string> =
-	S extends `${infer Left}  ${infer Right}`
-		? CollapseDbTypeSpaces<`${Left} ${Right}`>
-		: S;
-
-type BuiltinDbTypeBase<S extends string> =
-	Lowercase<
-		TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
-	> extends `pg_catalog.${infer Name}`
-		? BuiltinDbTypeBase<Name>
-		: Lowercase<
-					TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
-				> extends `${infer Name}(${string})`
-			? TrimDbType<Name>
-			: Lowercase<TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>>;
-
-/** A domain or widened storage spelling does not establish a driver read type. */
-export type DecimalStorageReadType<D extends string> = string extends D
-	? string | number
-	: BuiltinDbTypeBase<D> extends
-				| 'real'
-				| 'float4'
-				| 'double precision'
-				| 'float8'
-				| 'float'
-		? number
-		: BuiltinDbTypeBase<D> extends 'numeric' | 'decimal'
-			? string
-			: string | number;
-
-type DecimalColumnStorageReadType<C> = 'dbType' extends keyof C
-	? C extends { readonly dbType: infer D extends string }
-		? DecimalStorageReadType<D>
-		: C extends { readonly dbType?: infer D extends string }
-			? string | DecimalStorageReadType<D>
+/** An exact decimal is read as text; a storage dbsp does not know, as either. */
+export type DecimalStorageReadType<C> =
+	Held<C, 'dbType'> extends infer D
+		? D extends string
+			? DbTypeReadType<D, string | number>
 			: string
-	: string;
-
-/** Preserve every read type permitted by an optional storage or js override. */
-export type DecimalColumnReadType<C> = C extends { readonly js: 'number' }
-	? number
-	: 'js' extends keyof C
-		? C extends { readonly js?: infer J }
-			? 'number' extends J
-				? number | DecimalColumnStorageReadType<C>
-				: DecimalColumnStorageReadType<C>
-			: DecimalColumnStorageReadType<C>
-		: DecimalColumnStorageReadType<C>;
+		: never;
 
 /**
  * Map schema column types to TypeScript types.
@@ -239,7 +195,7 @@ type MapColumnTypeToTS<T extends SchemaColumnType> =
 						: // JSON types
 							T extends 'json' | 'jsonb'
 							? unknown
-							: // Range types
+							: // A range is read as its text, `[1,3)`
 								T extends
 										| 'daterange'
 										| 'tsrange'
@@ -247,16 +203,16 @@ type MapColumnTypeToTS<T extends SchemaColumnType> =
 										| 'int4range'
 										| 'int8range'
 										| 'numrange'
-								? unknown
+								? string
 								: // Fallback
 									unknown;
 
 type ColumnReadOfType<Type, C> = Type extends 'bigint'
-	? JsReadOr<C, bigint>
+	? JsReadOr<C, StorageReadType<C, bigint>>
 	: Type extends 'decimal'
-		? DecimalColumnReadType<C>
+		? JsReadOr<C, DecimalStorageReadType<C>>
 		: Type extends SchemaColumnType
-			? MapColumnTypeToTS<Type>
+			? StorageReadType<C, MapColumnTypeToTS<Type>>
 			: never;
 
 /**
@@ -332,6 +288,13 @@ type ResolveRef<
 		>
 	: never;
 
+/** The schema type of a ref, or why it is not known. */
+export type RefTypeFromSchema<
+	S extends SchemaDefinition,
+	Target,
+	Options,
+> = ResolveRef<S, Target, Options, []>;
+
 type TargetReadOfType<Type, Json> = Type extends 'bigint'
 	? bigint
 	: Type extends 'decimal'
@@ -361,9 +324,32 @@ type DeclaredReadOr<Declared, Default> = Declared extends 'decimal'
 		? MapColumnTypeToTS<Declared>
 		: Default;
 
+/**
+ * With a `dbType`, a ref is read as a plain column of its type. `Default` when
+ * the `dbType` may be absent, or the type is not known.
+ */
+type RefStorageReadType<Options, Type, Default, Json> =
+	Held<Options, 'dbType'> extends infer D
+		? D extends string
+			? Type extends 'json' | 'jsonb'
+				? DbTypeReadType<D, Json>
+				: Type extends 'missing' | 'unresolved' | undefined
+					? DbTypeReadType<D, Default>
+					: ColumnReadOfType<Type, { readonly dbType: D }>
+			: Default
+		: never;
+
 /** The read type of a ref whose schema is not known. */
 export type InferRefOptionsReadType<Options> = Options extends unknown
-	? JsReadOr<Options, DeclaredReadOr<Held<Options, 'type'>, number | string>>
+	? JsReadOr<
+			Options,
+			RefStorageReadType<
+				Options,
+				Held<Options, 'type'>,
+				DeclaredReadOr<Held<Options, 'type'>, number | string>,
+				JsonValue
+			>
+		>
 	: never;
 
 type ReadOfRefOptions<
@@ -374,12 +360,17 @@ type ReadOfRefOptions<
 > = Options extends unknown
 	? JsReadOr<
 			Options,
-			DeclaredReadOr<
-				Held<Options, 'type'>,
-				TargetReadOfType<
-					ResolveTarget<S, Target, Held<Options, 'references'>, []>,
-					Json
-				>
+			RefStorageReadType<
+				Options,
+				ResolveRef<S, Target, Options, []>,
+				DeclaredReadOr<
+					Held<Options, 'type'>,
+					TargetReadOfType<
+						ResolveTarget<S, Target, Held<Options, 'references'>, []>,
+						Json
+					>
+				>,
+				Json
 			>
 		>
 	: never;
@@ -448,12 +439,35 @@ type InferColumnReadType<
 		? ColumnReadOfType<ExtractColumnType<C>, C> | NullOf<C>
 		: never;
 
+/** The values of `type`, and those read from `dbType` that can be sent back. */
 type ColumnSqlOfType<Type, C> = Type extends 'decimal'
-	? number
-	: ColumnReadOfType<Type, C> | NullOf<C>;
+	? number | Extract<WritableReadType<StorageReadType<C, never>>, object>
+	:
+			| (Type extends 'bigint'
+					? JsReadOr<C, bigint>
+					: Type extends SchemaColumnType
+						? MapColumnTypeToTS<Type>
+						: never)
+			| WritableReadType<StorageReadType<C, never>>
+			| NullOf<C>;
+
+/** With a `dbType`, a ref is compared as a plain column of its type. */
+type RefSqlOfChoice<
+	S extends SchemaDefinition,
+	Target extends string,
+	Options,
+> = Options extends RefDefinition['options']
+	?
+			| (undefined extends Held<Options, 'dbType'>
+					? InferRefSqlTypeFromSchema<S, RefDefinition<Target, Options>>
+					: never)
+			| ([Held<Options, 'dbType'>] extends [undefined]
+					? never
+					: ColumnSqlOfType<ResolveRef<S, Target, Options, []>, Options>)
+	: never;
 
 type InferColumnSqlType<S extends SchemaDefinition, C> = C extends RefDefinition
-	? InferRefSqlTypeFromSchema<S, C>
+	? RefSqlOfChoice<S, C['target'], C['options']>
 	: C extends ColumnDef
 		? ColumnSqlOfType<ExtractColumnType<C>, C>
 		: never;

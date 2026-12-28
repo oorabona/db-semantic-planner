@@ -4,6 +4,8 @@ import {
 	canonicalJsonDigest,
 	mintDurablyLoadedRun,
 	projectLedgerChain,
+	readForeignKeyName,
+	recordForeignKeyName,
 	validateDeclarationModel,
 	validateNormalizedManagedStepManifest,
 } from '@dbsp/core/internal';
@@ -22,6 +24,7 @@ import type {
 	TransitionRunMetadata,
 } from '@dbsp/types';
 import type { Pool, PoolClient } from 'pg';
+import { isDeclaredEnumType } from '../db-type.js';
 import { hasDeclaredFkIndexAdmission } from '../ddl/fk-index-coverage.js';
 import {
 	createPgGeneratedManagedStep,
@@ -37,6 +40,7 @@ import {
 	modelForDeclaredAdoption,
 	type PgAdoptionCatalogRead,
 	pgsqlSurfaceKey,
+	planPgDeclaredAdoptionSchema,
 	resolvePgsqlDeclaredIndexName,
 } from '../ddl/live-diff.js';
 import {
@@ -51,6 +55,7 @@ import {
 	indexReplacementPairs,
 } from '../ddl/migration-sql.js';
 import {
+	fkKey,
 	isLocalReference,
 	type LiveForeignKeyState,
 	needsDataMigration,
@@ -65,7 +70,11 @@ import {
 	PgPhysicalModelInputError,
 } from '../physical-model/index.js';
 import { declaredPgUniqueConstraints } from '../physical-model/observed-constraints.js';
-import { connectPgCheckout, releasePgCheckout } from '../pool-checkout.js';
+import {
+	connectPgCheckout,
+	keepPgCheckoutExclusive,
+	releasePgCheckout,
+} from '../pool-checkout.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import { escapeDiagnosticText } from '../validate.js';
 import {
@@ -77,8 +86,14 @@ import {
 	runPgApplicationSteps,
 	validatePgMigrateApplicationSteps,
 } from './application-step.js';
-import { readPgCatalogueIdentity } from './catalogue-identity.js';
-import { readPgLedgerAddressChain } from './chain-reader.js';
+import {
+	pgCatalogueIdentityRead,
+	readPgCatalogueIdentity,
+} from './catalogue-identity.js';
+import {
+	pgLedgerAddressChainRead,
+	readPgLedgerAddressChain,
+} from './chain-reader.js';
 import {
 	columnDropKey,
 	createConvergeColumnDropManifest,
@@ -103,7 +118,10 @@ import {
 import { classifyPgDatabaseWritability } from './database-writability.js';
 import { readPgGeneratedDdlSettings } from './generated-ddl-settings.js';
 import { executeGeneratorPlan } from './generator-execution.js';
-import { readTransitionRunIdsForExecutionIds } from './journal.js';
+import {
+	readTransitionRunIdsForExecutionIds,
+	type TransitionJournalQueryable,
+} from './journal.js';
 import {
 	acquirePgLedgerSessionLock,
 	ensurePgLedgerStorageVersion,
@@ -118,6 +136,7 @@ import {
 	type PgLockedRun,
 	readPgOutcomeSessionCompromise,
 } from './outcome-protocol.js';
+import { pgPhaseReads } from './phase-reads.js';
 import {
 	type PgLedgerScopeCurrency,
 	readPgLedgerScopeCurrency,
@@ -1010,14 +1029,22 @@ async function compareConvergeMaskedSchema(input: {
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 	readonly catalogRead?: PgAdoptionCatalogRead;
+	/** Set for the plan of the whole model only: nothing else is grouped. */
+	readonly planning?: true;
 }) {
+	const compare =
+		input.planning === true
+			? planPgDeclaredAdoptionSchema
+			: comparePgDeclaredAdoptionSchema;
 	try {
-		return await comparePgDeclaredAdoptionSchema({
+		return await compare({
 			executor: input.executor,
 			model: input.model ?? input.physical.model,
 			schema: input.physical.schema,
 			dbCasing: 'preserve',
 			physical: input.physical,
+			// Convergence compares the columns information_schema shows the role.
+			informationSchemaView: true,
 			externalIndexMask: input.externalIndexes,
 			...(input.ownership === undefined
 				? {}
@@ -1051,14 +1078,20 @@ function startupSafeAddColumn(change: SchemaChange): boolean {
 	// cannot become startup DDL until this list is deliberately reconsidered.
 	if (
 		!Object.keys(record).every((key) =>
-			['name', 'type', 'nullable', 'js', 'originalDbType', 'default'].includes(
-				key,
-			),
+			[
+				'name',
+				'type',
+				'nullable',
+				'js',
+				'originalDbType',
+				'default',
+				// An enum that the schema declares, by its name.
+				...(isDeclaredEnumType(record) ? ['originalDbTypeSchemaScope'] : []),
+			].includes(key),
 		) ||
 		[
 			'logicalIdentity',
 			'originalDbTypeSchema',
-			'originalDbTypeSchemaScope',
 			'unique',
 			'uniqueConstraintName',
 			'autoIncrement',
@@ -1345,14 +1378,14 @@ type DeclaredAdoptionAdmission =
 
 /** Read one catalogue identity and classify its corresponding ledger terminal. */
 async function isManagedCurrent(
-	client: PoolClient,
+	client: TransitionJournalQueryable,
 	address: LedgerAddress,
 ): Promise<ManagedCurrent> {
 	return (await readCurrentOwnership(client, address)).state;
 }
 
 async function readCurrentOwnership(
-	client: PoolClient,
+	client: TransitionJournalQueryable,
 	address: LedgerAddress,
 ): Promise<{
 	readonly state: ManagedCurrent;
@@ -1388,7 +1421,7 @@ async function readCurrentOwnership(
  * ownership: adopt-intent opens only from a projected unknown ledger state.
  */
 async function declaredAdoptionAdmission(
-	client: PoolClient,
+	client: TransitionJournalQueryable,
 	address: LedgerAddress,
 ): Promise<DeclaredAdoptionAdmission> {
 	const live = await readPgCatalogueIdentity(client, address);
@@ -1425,6 +1458,76 @@ function declaredAdoptionTable(
 			`converge adoption step for ${address.name} has no declared table`,
 		);
 	return table;
+}
+
+/** Whether an adoption accepts this difference: the call adds the part, as on a managed table. */
+function adoptionAddition(
+	change: SchemaChange,
+	database: string,
+	schema: string,
+	existingTableIndexes: boolean,
+): boolean {
+	return (
+		(change.kind === 'add_column' ||
+			change.kind === 'create_index' ||
+			change.kind === 'add_foreign_key') &&
+		additiveChange(change, database, schema, new Set(), existingTableIndexes)
+	);
+}
+
+/** One key per difference of a table, to compare the plan with what the claim reads. */
+function adoptionDifferenceKeys(
+	changes: readonly SchemaChange[],
+	schema: string,
+): readonly string[] {
+	return changes
+		.map((change) => {
+			const foreignKey = foreignKeyForChange(change);
+			return JSON.stringify([
+				change.kind,
+				change.column ?? null,
+				indexForChange(change)?.name ?? null,
+				foreignKey === undefined ? null : fkKey(foreignKey, schema),
+				change.details,
+			]);
+		})
+		.sort();
+}
+
+/** The declaration of a table without the parts that the call adds after its adoption. */
+function declarationWithout(
+	table: TableIR,
+	additions: readonly SchemaChange[],
+	schema: string,
+): TableIR {
+	if (additions.length === 0) return table;
+	const columns = new Set(
+		additions.flatMap(({ kind, column }) =>
+			kind === 'add_column' && column !== undefined ? [column] : [],
+		),
+	);
+	const indexes = additions.flatMap((change) => indexForChange(change) ?? []);
+	const foreignKeys = new Set(
+		additions.flatMap((change) => {
+			const foreignKey = foreignKeyForChange(change);
+			return foreignKey === undefined ? [] : [fkKey(foreignKey, schema)];
+		}),
+	);
+	return {
+		...table,
+		columns: table.columns.filter(({ name }) => !columns.has(name)),
+		indexes: table.indexes.filter(
+			(index) =>
+				!indexes.some((added) =>
+					index.name === undefined && added.name === undefined
+						? isDeepStrictEqual(index, added)
+						: index.name === added.name,
+				),
+		),
+		foreignKeys: table.foreignKeys.filter(
+			(key) => !foreignKeys.has(fkKey(key, schema)),
+		),
+	};
 }
 
 async function assertOwnedChange(
@@ -1563,21 +1666,26 @@ async function assertExistingDeclaredTablesManaged(
 	model: ModelIR,
 	createdTables: ReadonlySet<string>,
 	adoptedTables: ReadonlySet<string>,
+	check: boolean,
 ): Promise<void> {
-	for (const table of model.tables.values()) {
-		const address: LedgerAddress = {
-			scope: 'schema',
-			engine: 'postgresql',
-			database,
-			schema,
-			kind: 'table',
-			name: table.name,
-		};
-		// An absent table has a create_table change and is admitted as fresh work;
-		// an adoption step separately owns the sole unmanaged-table exception.
-		if (createdTables.has(address.name) || adoptedTables.has(address.name))
-			continue;
-		const managed = await isManagedCurrent(client, address);
+	// An absent table has a create_table change and is admitted as fresh work;
+	// an adoption step separately owns the sole unmanaged-table exception.
+	const addresses = [...model.tables.values()]
+		.filter(({ name }) => !createdTables.has(name) && !adoptedTables.has(name))
+		.map(
+			({ name }): LedgerAddress => ({
+				scope: 'schema',
+				engine: 'postgresql',
+				database,
+				schema,
+				kind: 'table',
+				name,
+			}),
+		);
+	const together = pgPhaseReads(client, check);
+	await together?.askOwnership(addresses, addressHome);
+	for (const address of addresses) {
+		const managed = await isManagedCurrent(together ?? client, address);
 		if (managed === 'absent')
 			throw refusal(
 				'concurrent-drift',
@@ -1600,25 +1708,31 @@ async function assertExistingDeclaredSequencesManaged(
 	sequences: ReadonlyMap<string, SequenceIR>,
 	createdSequenceAddresses: ReadonlySet<string>,
 	adoptedSequenceAddresses: ReadonlySet<string>,
+	check: boolean,
 ): Promise<void> {
-	for (const sequence of sequences.values()) {
-		const address = generatedAddress(
-			{
-				kind: 'create_sequence',
-				table: '',
-				destructive: false,
-				details: `Create sequence ${sequence.name}`,
-				meta: { sequence },
-			},
-			database,
-			schema,
-		);
-		if (
-			createdSequenceAddresses.has(canonicalJsonDigest(address)) ||
-			adoptedSequenceAddresses.has(canonicalJsonDigest(address))
+	const addresses = [...sequences.values()]
+		.map((sequence) =>
+			generatedAddress(
+				{
+					kind: 'create_sequence',
+					table: '',
+					destructive: false,
+					details: `Create sequence ${sequence.name}`,
+					meta: { sequence },
+				},
+				database,
+				schema,
+			),
 		)
-			continue;
-		const managed = await isManagedCurrent(client, address);
+		.filter(
+			(address) =>
+				!createdSequenceAddresses.has(canonicalJsonDigest(address)) &&
+				!adoptedSequenceAddresses.has(canonicalJsonDigest(address)),
+		);
+	const together = pgPhaseReads(client, check);
+	await together?.askOwnership(addresses, addressHome);
+	for (const address of addresses) {
+		const managed = await isManagedCurrent(together ?? client, address);
 		if (managed === 'absent')
 			throw refusal(
 				'concurrent-drift',
@@ -2004,7 +2118,6 @@ async function assertExistingTableAdmissions(input: {
 	readonly database: string;
 	readonly schema: string;
 	readonly createdTableAddresses: ReadonlySet<string>;
-	readonly adoptedTables: ReadonlySet<string>;
 }): Promise<void> {
 	const { client, changes, model, database, schema, createdTableAddresses } =
 		input;
@@ -2126,12 +2239,6 @@ async function assertExistingTableAdmissions(input: {
 					'unsupported-change',
 					[change],
 					'converge refuses change add_foreign_key',
-				);
-			if (input.adoptedTables.has(referenced.name))
-				throw refusal(
-					'unsupported-change',
-					[change],
-					`${head}: it references ${referenced.name}, which this call adopts`,
 				);
 			if (
 				partitioned(change.table) ||
@@ -2829,6 +2936,7 @@ export async function convergePgPhysical(
 		}
 	}
 	const client = await connectPgCheckout(pool);
+	keepPgCheckoutExclusive(client);
 	let destroyReason:
 		| 'converge could not determine ledger lock acquisition'
 		| 'converge could not confirm ledger lock release'
@@ -2918,6 +3026,7 @@ export async function convergePgPhysical(
 						database,
 						schema,
 						guardedTables,
+						check,
 					);
 		const standingAdoptionRelations =
 			initialization === 'adopt-existing'
@@ -2931,17 +3040,38 @@ export async function convergePgPhysical(
 				: undefined;
 		const toleratedLookups = new Set(standingAdoptionRelations?.tables ?? []);
 		const withdrawnIndexes = new Set<string>();
+		const addressOf = <Kind extends 'table' | 'sequence'>(
+			kind: Kind,
+			name: string,
+		) => ({
+			scope: 'schema' as const,
+			engine: 'postgresql',
+			database,
+			schema,
+			kind,
+			name,
+		});
+
+		const hasSingleColumnKey = (table: TableIR) =>
+			table.foreignKeys.some((fk) => fk.columns.length === 1);
+		const keyed = [...model.tables.values()]
+			.filter(hasSingleColumnKey)
+			.map(({ name }) => addressOf('table', name));
+		const recordedReads = pgPhaseReads(client, check);
+		await recordedReads?.ask(
+			keyed.map((address) =>
+				pgLedgerAddressChainRead(schemaHome(schema), address),
+			),
+		);
+		await recordedReads?.ask(keyed.map(pgCatalogueIdentityRead));
 		for (const table of model.tables.values()) {
 			if (table.adopt === true) toleratedLookups.add(table.name);
-			if (!table.foreignKeys.some((fk) => fk.columns.length === 1)) continue;
-			const recorded = await recordedAdoptionIndexes(client, schema, {
-				scope: 'schema',
-				engine: 'postgresql',
-				kind: 'table',
-				database,
+			if (!hasSingleColumnKey(table)) continue;
+			const recorded = await recordedAdoptionIndexes(
+				recordedReads ?? client,
 				schema,
-				name: table.name,
-			});
+				addressOf('table', table.name),
+			);
 			if (recorded === undefined) continue;
 			toleratedLookups.add(table.name);
 			for (const index of recorded.flat())
@@ -2957,6 +3087,7 @@ export async function convergePgPhysical(
 			tolerateAdoptedLookups: toleratedLookups,
 			withdrawnIndexNames: withdrawnIndexes,
 			catalogRead: plannedCatalogRead,
+			planning: true,
 			...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 		});
 		const diff = compared;
@@ -2970,23 +3101,39 @@ export async function convergePgPhysical(
 				'converge refuses a column removal while replacing an index that depends on the column',
 			);
 		const adoptionSteps: NormalizedManagedStep[] = [];
-		for (const table of model.tables.values()) {
+		const plannedDifferences = new Map<string, string>();
+		// The plan of the whole model adds an inherited column on the parent only, so a
+		// partition that also lacks it shows no difference there.
+		const liveTables = (await plannedCatalogRead.introspected)?.tables;
+		const widenedTables = new Set(
+			diff.changes.flatMap(({ kind, table }) =>
+				kind === 'add_column' ? [table] : [],
+			),
+		);
+		const inheritsAddedColumn = (name: string) =>
+			liveTables
+				?.get(name)
+				?.catalog?.ancestors.some(
+					(ancestor) =>
+						ancestor.schema === schema && widenedTables.has(ancestor.name),
+				) === true;
+		const adoptableTables = [...model.tables.values()].filter((table) =>
+			standingAdoptionRelations === undefined
+				? table.adopt === true
+				: standingAdoptionRelations.tables.has(table.name),
+		);
+		const adoptableTableReads = pgPhaseReads(client, check);
+		await adoptableTableReads?.askOwnership(
+			adoptableTables.map(({ name }) => addressOf('table', name)),
+			addressHome,
+		);
+		for (const table of adoptableTables) {
 			const physicalName = table.name;
-			if (
-				standingAdoptionRelations === undefined
-					? table.adopt !== true
-					: !standingAdoptionRelations.tables.has(physicalName)
-			)
-				continue;
-			const address = {
-				scope: 'schema' as const,
-				engine: 'postgresql',
-				database,
-				schema,
-				kind: 'table' as const,
-				name: physicalName,
-			};
-			const admission = await declaredAdoptionAdmission(client, address);
+			const address = addressOf('table', physicalName);
+			const admission = await declaredAdoptionAdmission(
+				adoptableTableReads ?? client,
+				address,
+			);
 			if (admission.kind === 'managed') continue;
 			if (admission.kind !== 'unknown')
 				throw refusal(
@@ -2995,62 +3142,91 @@ export async function convergePgPhysical(
 					`declared adoption for ${physicalName} refuses ledger admission`,
 				);
 			// The adoption compares the table alone, so a partition declared without its
-			// primary key cannot rely there on the declaration of its parent.
-			const alone =
-				table.primaryKey === undefined || table.primaryKey.length === 0
-					? await compareConvergeMaskedSchema({
-							executor: client,
-							catalogRead: plannedCatalogRead,
-							physical,
-							model: modelForDeclaredAdoption(table),
-							externalIndexes,
-							declaredSequenceNames,
-							...(ownershipMask === undefined
-								? {}
-								: { ownership: ownershipMask }),
-						})
-					: diff;
-			const adoptionChanges = alone.changes.filter(
+			// primary key cannot rely there on the declaration of its parent. The parts
+			// that a table lacks are also read alone, as the claim reads them.
+			const ownChanges = diff.changes.filter(
 				(change) => change.table === physicalName,
 			);
-			if (adoptionChanges.length > 0)
+			const differences =
+				ownChanges.length > 0 ||
+				inheritsAddedColumn(physicalName) ||
+				table.primaryKey === undefined ||
+				table.primaryKey.length === 0
+					? (
+							await compareConvergeMaskedSchema({
+								executor: client,
+								catalogRead: plannedCatalogRead,
+								physical,
+								model: modelForDeclaredAdoption(table),
+								externalIndexes,
+								declaredSequenceNames,
+								...(ownershipMask === undefined
+									? {}
+									: { ownership: ownershipMask }),
+							})
+						).changes.filter((change) => change.table === physicalName)
+					: ownChanges;
+			const differenceKeys = adoptionDifferenceKeys(differences, schema);
+			// A difference that only the whole plan shows is not one the claim can prove.
+			const unproven = ownChanges.filter(
+				(change) =>
+					!differenceKeys.includes(
+						adoptionDifferenceKeys([change], schema)[0]!,
+					),
+			);
+			if (
+				unproven.length > 0 ||
+				!differences.every((change) =>
+					adoptionAddition(change, database, schema, existingTableIndexes),
+				)
+			) {
+				const refused = [...differences, ...unproven];
 				throw refusal(
 					'adoption-refused',
-					adoptionChanges,
-					`declared adoption for ${physicalName} refuses live shape mismatch`,
+					refused,
+					[
+						`declared adoption for ${physicalName} refuses live shape mismatch`,
+						...refused
+							.filter(({ kind }) => kind === 'policy_roles_undeclared')
+							.map(({ details }) => details),
+					].join('; '),
 				);
+			}
+			plannedDifferences.set(physicalName, JSON.stringify(differenceKeys));
 			adoptionSteps.push(
 				createPgDeclaredAdoptionStep({
 					address,
-					table,
+					table: declarationWithout(table, differences, schema),
 					stepKey: `converge:${adoptionSteps.length}:adoption`,
 					order: adoptionSteps.length,
 					catalogueIdentity: admission.catalogueIdentity,
 				}),
 			);
 		}
-		for (const [physicalName, sequence] of declaredSequences) {
-			if (
+
+		const adoptableSequences = [...declaredSequences].filter(
+			([physicalName, sequence]) =>
 				standingAdoptionRelations === undefined
-					? sequence.adopt !== true
-					: !standingAdoptionRelations.sequences.has(physicalName)
-			)
-				continue;
+					? sequence.adopt === true
+					: standingAdoptionRelations.sequences.has(physicalName),
+		);
+		const adoptableSequenceReads = pgPhaseReads(client, check);
+		await adoptableSequenceReads?.askOwnership(
+			adoptableSequences.map(([name]) => addressOf('sequence', name)),
+			addressHome,
+		);
+		for (const [physicalName, sequence] of adoptableSequences) {
 			if (sequence.schema !== undefined && sequence.schema !== schema)
 				throw refusal(
 					'adoption-refused',
 					[],
 					`declared sequence adoption for ${physicalName} refuses declared schema ${sequence.schema}; converge target schema is ${schema}`,
 				);
-			const address = {
-				scope: 'schema' as const,
-				engine: 'postgresql',
-				database,
-				schema,
-				kind: 'sequence' as const,
-				name: physicalName,
-			};
-			const admission = await declaredAdoptionAdmission(client, address);
+			const address = addressOf('sequence', physicalName);
+			const admission = await declaredAdoptionAdmission(
+				adoptableSequenceReads ?? client,
+				address,
+			);
 			if (admission.kind === 'managed') continue;
 			if (admission.kind !== 'unknown')
 				throw refusal(
@@ -3123,6 +3299,7 @@ export async function convergePgPhysical(
 						: [],
 				),
 			),
+			check,
 		);
 		const adoptedTableNames = new Set(
 			adoptionSteps
@@ -3156,9 +3333,11 @@ export async function convergePgPhysical(
 			const isDiagnostic = (change: SchemaChange) =>
 				change.kind === 'alter_foreign_key' ||
 				change.kind === 'foreign_key_not_enforced' ||
-				change.kind === 'foreign_key_name_mismatch' ||
+				change.kind === 'foreign_key_name_taken' ||
+				change.kind === 'foreign_key_ambiguous' ||
 				change.kind === 'extension_schema_mismatch' ||
 				change.kind === 'unique_constraint_mismatch' ||
+				change.kind === 'policy_roles_undeclared' ||
 				change.kind === 'drop_unique_constraint' ||
 				needsDataMigration(change);
 			const liveName = (change: SchemaChange) =>
@@ -3243,7 +3422,6 @@ export async function convergePgPhysical(
 			database,
 			schema,
 			createdTableAddresses,
-			adoptedTables: adoptedTableNames,
 		});
 		await assertDefaultedColumnsUseBuiltInBaseTypesOrEnums(
 			client,
@@ -3303,6 +3481,7 @@ export async function convergePgPhysical(
 					.map((step) => step.address?.name)
 					.filter((name): name is string => name !== undefined),
 			),
+			check,
 		);
 		const declaredIndexWork = await planDeclaredIndexAdoptions({
 			client,
@@ -3412,7 +3591,13 @@ export async function convergePgPhysical(
 				return [change];
 			const addition: SchemaChange = {
 				...change,
-				meta: { ...change.meta, fk: { ...fk, notValid: true } },
+				meta: {
+					...change.meta,
+					fk: recordForeignKeyName(
+						{ ...fk, notValid: true },
+						readForeignKeyName(fk),
+					),
+				},
 			};
 			const validation: SchemaChange = {
 				kind: 'validate_constraint',
@@ -3678,7 +3863,12 @@ export async function convergePgPhysical(
 		const atomicCreationGroup = assembled
 			.filter(({ change }) => atomicCreationChanges.has(change))
 			.map(({ step }) => step.stepKey);
-		const previouslyCreatedAddresses = new Set<string>();
+		// Every adoption precedes the generated steps, so an adopted table is managed there.
+		const previouslyCreatedAddresses = new Set(
+			adoptionSteps.flatMap(({ address }) =>
+				address?.kind === 'table' ? [canonicalJsonDigest(address)] : [],
+			),
+		);
 		const laterCreatedAddresses = new Set(createdTableAddresses);
 		for (const { change, step } of assembled) {
 			if (change.kind === 'create_table' && step.address)
@@ -3945,8 +4135,17 @@ export async function convergePgPhysical(
 					...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 					...(catalogRead === undefined ? {} : { catalogRead }),
 				});
-				return !compared.changes.some(
-					(change) => change.table === address.name,
+				// Exactly the parts that the plan adds: one that appeared since is refused.
+				return (
+					plannedDifferences.get(address.name) ===
+					JSON.stringify(
+						adoptionDifferenceKeys(
+							compared.changes.filter(
+								(change) => change.table === address.name,
+							),
+							schema,
+						),
+					)
 				);
 			},
 			...(atomicCreationGroup.length === 0 ? {} : { atomicCreationGroup }),

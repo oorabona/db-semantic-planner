@@ -388,6 +388,35 @@ describe('@dbsp/adapter-pgsql public API', () => {
 		).rejects.toBeInstanceOf(PgRawSqlTransactionControlError);
 	});
 
+	it.each([
+		['an error', (cause: unknown) => new Error('the step failed', { cause })],
+		['an object', (cause: unknown) => ({ step: 1, cause })],
+	])(
+		'keeps a finite list of causes when the caller wraps the refusal in %s',
+		async (_name, wrap) => {
+			const client = makeClient(async (sql: string) => ({
+				rows: [],
+				rowCount: 0,
+				command: sql === 'SAVEPOINT s' ? 'SAVEPOINT' : 'SELECT',
+			}));
+			const adapter = new PgAdapter(makePool({ rows: [] }, client));
+
+			const error = await adapter
+				.transaction(async (tx) => {
+					try {
+						await (tx as unknown as PgAdapter).executeRaw('SAVEPOINT s');
+					} catch (cause) {
+						throw wrap(cause);
+					}
+				})
+				.catch((caught: unknown) => caught);
+
+			expect(error).toBeInstanceOf(PgRawSqlTransactionControlError);
+			const { cause } = error as Error;
+			expect(cause).toMatchObject({ command: 'SAVEPOINT' });
+		},
+	);
+
 	it('throws the aborted-commit error the entry point publishes', async () => {
 		const client = makeClient(async (sql: string) =>
 			sql === 'COMMIT'
@@ -6447,7 +6476,7 @@ describe('PgAdapter.listIndexes — schema fallback', () => {
 		});
 		const query = vi.fn(async (input: MockQueryInput) => {
 			const sql = queryText(input);
-			if (sql.includes('information_schema.columns')) throw pgError;
+			if (sql.includes('is_generated_sequence_default')) throw pgError;
 			return { rows: [], rowCount: 0 } satisfies MockQueryResult;
 		});
 		const client = { query, release: vi.fn() } as unknown as PoolClient;
@@ -6466,7 +6495,7 @@ describe('PgAdapter.listIndexes — schema fallback', () => {
 		).toBeUndefined();
 		expect(queryCalls(query)).toEqual([
 			expect.stringMatching(/^SAVEPOINT dbsp_savepoint_/),
-			expect.stringContaining('information_schema.columns'),
+			expect.stringContaining('is_generated_sequence_default'),
 			expect.stringMatching(/^ROLLBACK TO SAVEPOINT dbsp_savepoint_/),
 			expect.stringMatching(/^RELEASE SAVEPOINT dbsp_savepoint_/),
 		]);

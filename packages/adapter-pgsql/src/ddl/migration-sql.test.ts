@@ -534,6 +534,40 @@ describe('generateMigrationSQL', () => {
 				'ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "pk_users";',
 			);
 		});
+
+		it.each([
+			[
+				'DEFERRABLE',
+				'ALTER TABLE "users" ADD CONSTRAINT "users_id" PRIMARY KEY ("id") DEFERRABLE;',
+			],
+			['DEFERRABLE; DROP TABLE users', undefined],
+		])('reads the option %s of a removed key in DOWN', (options, expected) => {
+			const down = () =>
+				generateDownSQL(
+					makeDiff([
+						{
+							kind: 'drop_primary_key',
+							table: 'users',
+							destructive: true,
+							details: '',
+							meta: {
+								columns: ['id'],
+								name: 'users_id',
+								keyOptions: {
+									table: 'users',
+									name: 'users_id',
+									options,
+									include: [],
+								},
+							},
+						},
+					]),
+					{ includeDestructive: true },
+				);
+			if (expected === undefined)
+				expect(down).toThrow(`Unknown option of a removed key: ${options}`);
+			else expect(down()).toEqual([expected]);
+		});
 	});
 
 	describe('FOREIGN KEY', () => {
@@ -1216,7 +1250,7 @@ describe('generateMigrationSQL', () => {
 					conflicts,
 				);
 				const advice =
-					'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#319). ' +
+					'may depend on it. dbsp cannot tell because the key that backs that foreign key is not modeled (#1869). ' +
 					'Keep the key unchanged, or run a reviewed manual migration that drops the foreign key, changes the key and recreates the foreign key, then plan again. ' +
 					'Do not retry with CASCADE.';
 				expect((error as Error).message).toBe(
@@ -3509,6 +3543,19 @@ describe('ENUM types', () => {
 			`CREATE TYPE "public"."status" AS ENUM ('active', 'inactive');`,
 			`ALTER TYPE "public"."status" ADD VALUE IF NOT EXISTS 'inactive' AFTER 'active';`,
 		]);
+		expect(
+			generateMigrationSQL(
+				makeDiff([
+					change('alter_enum_add_value', { value: 'first', before: '' }),
+					change('alter_enum_add_value', { value: "o'clock", before: "it's" }),
+					change('alter_enum_add_value', { value: 'last', after: '' }),
+				]),
+			),
+		).toEqual([
+			`ALTER TYPE "public"."status" ADD VALUE IF NOT EXISTS 'first' BEFORE '';`,
+			`ALTER TYPE "public"."status" ADD VALUE IF NOT EXISTS 'o''clock' BEFORE 'it''s';`,
+			`ALTER TYPE "public"."status" ADD VALUE IF NOT EXISTS 'last' AFTER '';`,
+		]);
 		const dropped = makeDiff([change('drop_enum')]);
 		expect(generateMigrationSQL(dropped)).toEqual([
 			'DROP TYPE "public"."status";',
@@ -3952,6 +3999,12 @@ describe('changes that need a data migration', () => {
 			table: '',
 			destructive: true,
 			details: 'Cannot remove a value from enum "mood"',
+		},
+		{
+			kind: 'enum_value_order',
+			table: '',
+			destructive: true,
+			details: 'Cannot reorder enum "mood"',
 		},
 	];
 	const others: readonly SchemaChange[] = [

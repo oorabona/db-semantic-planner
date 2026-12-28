@@ -62,7 +62,10 @@ import type {
 } from '@dbsp/types';
 import { isParamIntent, RangeAllocator } from '@dbsp/types';
 import type { Node, OnConflictClause } from '@pgsql/types';
-import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	type AdapterCompilerDeps,
+	includePlanningScope,
+} from './adapter-compiler-deps.js';
 import {
 	compileCteQueryEnvelope,
 	createPlanReportForQuery,
@@ -89,6 +92,7 @@ import {
 } from './column-array-null-guard.js';
 import { buildResultTargets, physicalResultRange } from './column-metadata.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
+import { POSTGRES_COMPILER_DIALECT } from './compiler-dialect.js';
 import {
 	inferPgArrayType,
 	parseRawExpression,
@@ -102,6 +106,7 @@ import {
 	catalogTypeFromDeclaration,
 	columnArrayTransport,
 	dbTypeCastTarget,
+	isDeclaredEnumType,
 	nonCommaDelimiterType,
 	normalizeIdentifierForComparison,
 	quoteTypeIdentifier,
@@ -336,12 +341,7 @@ function compileSourceQueryCte(
 			};
 		}
 	}
-	const issued = issuedReadPlan(
-		sourceQuery,
-		readDeps.bindingNames,
-		readDeps.scope,
-		undefined,
-	);
+	const issued = issuedReadPlan(sourceQuery, readDeps, undefined);
 	const sourcePlan =
 		'report' in issued
 			? issued.report
@@ -355,7 +355,10 @@ function compileSourceQueryCte(
 							defaultFilters: issued.filters,
 						}),
 					},
-					issuedBody ? { classifySource } : {},
+					{
+						...(issuedBody && { classifySource }),
+						...includePlanningScope(readDeps),
+					},
 				);
 	const source = compileSelectEnvelope(sourcePlan, options, readDeps);
 	return {
@@ -385,7 +388,7 @@ function compileMutationEnvelope(
 	returning?: readonly string[],
 	returningItems?: readonly MutationReturningItem[],
 ): ProjectionEnvelope {
-	const sql = deparseQuoted(ast);
+	const sql = (deps.compilerDialect ?? POSTGRES_COMPILER_DIALECT).render(ast);
 	const starOutputs = returning?.includes('*')
 		? new Map(
 				(deps.model.getTable(rootTable)?.columns ?? []).map((column) => [
@@ -570,10 +573,16 @@ function mutationBinding(
 	deps: AdapterCompilerDeps,
 	table: string,
 	source?: WriteFromSource,
+	/**
+	 * `table` is the table the statement writes: PostgreSQL resolves the target
+	 * of INSERT, UPDATE and DELETE, and its name in the statement, to the table
+	 * even when a CTE of the WITH has that name.
+	 */
+	written = false,
 ) {
 	if (
 		source === undefined
-			? hasBindingName(deps.bindingNames, table) ||
+			? (!written && hasBindingName(deps.bindingNames, table)) ||
 				(deps.declaredNames !== undefined &&
 					deps.declaredNames.table(table) === undefined)
 			: source.kind !== 'declared'
@@ -626,12 +635,20 @@ function mutationContext(
 	deps: AdapterCompilerDeps,
 	rootTable: string,
 	maxRecursiveDepth: number,
+	written = true,
 ): CompilerContext {
-	const binding = mutationBinding(deps, rootTable);
+	const binding = mutationBinding(deps, rootTable, undefined, written);
 	return {
 		...deps,
 		rootTable,
-		scope: deps.scope ?? queryScope([binding]),
+		// The written table hides a source of its name from the statement's own
+		// ranges; a FROM in a subquery still reads that source.
+		scope:
+			deps.scope === undefined
+				? queryScope([binding])
+				: written && binding.kind === 'declared-table'
+					? withRanges(deps.scope, [binding])
+					: deps.scope,
 		statementRanges: StatementRanges.of([binding]),
 		...(deps.schemaName !== undefined && { schema: deps.schemaName }),
 		maxRecursiveDepth,
@@ -716,6 +733,7 @@ function getColumnTypes(
 				isKnownNativeArrayType(castTarget) &&
 				targetSchema === undefined &&
 				columnIR.originalDbTypeSchema === undefined &&
+				!isDeclaredEnumType(columnIR) &&
 				splitQualifiedIdentifier(splitDbType(renderedType).base) === null;
 			const describeAssignment = jsonArrayDisposition(columnIR) === 'describe';
 			result[physicalName] = {
@@ -736,6 +754,7 @@ function getColumnTypes(
 				...(authored !== undefined &&
 					targetSchema !== undefined &&
 					columnIR.originalDbTypeSchema === undefined &&
+					!isDeclaredEnumType(columnIR) &&
 					splitDbType(authored).isArray &&
 					splitQualifiedIdentifier(splitDbType(authored).base) === null &&
 					!castTarget.startsWith('pg_catalog.') && {
@@ -866,6 +885,7 @@ function mutationValuePreparer(
 	const { write: writeJsonAssignment, validate: validateJsonAssignments } =
 		jsonAssignmentWriter(deps, table, operation);
 	let jsonArrayInValues = false;
+	let valueContext: CompilerContext | undefined;
 	const valueScope = () => {
 		const allocator = new RangeAllocator();
 		const root = allocator.bind(table, table);
@@ -929,10 +949,12 @@ function mutationValuePreparer(
 				...(position === 'VALUES' && { unreadableRoot: refuseRead }),
 			},
 		);
-		const ctx = {
+		// One context for every cell: it depends on the statement only.
+		valueContext ??= {
 			...mutationContext(deps, table, MAX_DEPTH_LIMIT),
 			currentAlias: declaredMutationTable(deps, table),
 		};
+		const ctx = valueContext;
 		return issueValue(
 			{
 				[COMPILED_MUTATION_VALUE]: true,
@@ -1465,7 +1487,12 @@ export function compileInsertFrom(
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
 	const { bindingNames } = sourceDeps;
 
-	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
+	const ctx = mutationContext(
+		sourceDeps,
+		intent.source,
+		MAX_DEPTH_LIMIT,
+		false,
+	);
 	const state = createCompilerState();
 	const sourceBinding = mutationBinding(sourceDeps, intent.source, source);
 	const bindingColumns =
@@ -1602,6 +1629,7 @@ function resolvedMutationWhere(
 			`Internal error: the mutation WHERE on '${table}' resolved to nothing.`,
 		);
 	}
+	deps.validateMutationWhere?.(resolved, root);
 	return (ctx, state) =>
 		compileResolvedCondition(
 			resolved,
@@ -2384,7 +2412,12 @@ export function compileUpsertFrom(
 			: undefined;
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
 
-	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
+	const ctx = mutationContext(
+		sourceDeps,
+		intent.source,
+		MAX_DEPTH_LIMIT,
+		false,
+	);
 	const state = createCompilerState();
 	const sourceBinding = mutationBinding(sourceDeps, intent.source, source);
 	// The source CTE is a local source of the WHERE, as in its compile context.
@@ -2959,7 +2992,8 @@ function matchInputCell(
 	}
 }
 
-function declaresArrayForMatchInput(declared: string): boolean {
+/** Array type syntax and the known catalog array spellings. */
+export function declaresPostgresArray(declared: string): boolean {
 	const { base, isArray } = splitDbType(declared);
 	if (isArray) return true;
 	const qualified = splitQualifiedIdentifier(base);
@@ -3039,9 +3073,10 @@ function compileMatchInput(
 		const constraint = config.conflictTarget.constraint;
 		if (constraint !== undefined) {
 			const physicalTable =
-				deps.declaredNames?.physicalModel.model.getTable(tableName);
+				deps.declaredNames?.physicalModel?.model.getTable(tableName);
 			if (
-				constraint === physicalTable?.primaryKeyName ||
+				('constraint' in target &&
+					deps.declaredNames?.isPrimaryKey(table, target.constraint)) ||
 				constraint ===
 					physicalTable?.columns.find(
 						(column) => column.name === columnName(key.name),
@@ -3087,7 +3122,7 @@ function compileMatchInput(
 			refuse(
 				`cannot carry column '${column}': ${reason}; remove matchInput to keep it`,
 			);
-		if (declaresArrayForMatchInput(declared))
+		if (declaresPostgresArray(declared))
 			return rejectColumn('it is array-typed');
 		const delimiter = nonCommaDelimiterType(declared);
 		if (delimiter !== undefined)
@@ -3324,12 +3359,7 @@ export function prepareBatchSelect(
 	if (intent.ctes !== undefined)
 		return prepareCteSelect(operation, intent, options, deps);
 	const readDeps = withIssuedReadDeps(intent.select, deps);
-	const issued = issuedReadPlan(
-		intent.select,
-		deps.bindingNames,
-		deps.scope,
-		deps.defaultFilters,
-	);
+	const issued = issuedReadPlan(intent.select, readDeps, deps.defaultFilters);
 	const report =
 		'report' in issued
 			? issued.report

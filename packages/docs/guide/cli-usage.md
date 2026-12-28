@@ -35,6 +35,21 @@ digest printed by `plan` or `apply`: a recorded `apply <run-id>` is available
 only for replayable runs. A declined removal is not replayable; re-plan it when
 you are ready to proceed. `--yes` accepts the presentation step.
 
+A replay skips a creation when dbsp recorded the same creation at its address, and still checks the object's identity
+and, for indexes, columns, CHECK constraints and table columns, its definition; a change made by hand to another kind
+of object is not seen: `dbsp plan` and `dbsp verify` compare the schema with the database. When another declaration
+created the object, the replay refuses the address as occupied: plan again, and a new plan does nothing where the
+database already matches. Two declarations that generate different statements are two declarations, even when
+PostgreSQL ends in the same state, such as a sequence with and without `incrementBy: 1`. Only what is recorded at the
+object's own address counts: a constraint added later to a column is recorded at the constraint, so the column's
+creation is still compared. When the two creations cannot be compared (a plan stored or an object created before dbsp
+recorded creations, a plan and an object recorded under different digest formats, an object created by `dbsp migrate`
+or `migratePg`, or one whose own address records an alteration, an adoption or a re-addressing since dbsp created
+it), the replay keeps its identity and definition checks, and when they pass, a line names each creation it skipped;
+`--format json` lists them in `result.unverified`. A foreign key index that dbsp adds by itself in a step of its own
+records nothing to compare: its checks alone decide, without a line. One created with its table is part of the
+table's creation, and is compared with it.
+
 A table declared `replace: true` is replaced by a reviewed `DROP TABLE` then
 `CREATE TABLE` from its declaration: run no-argument `apply` with
 `--replace <table>` and `--accept destructive-plan-accepted:<digest>` from the
@@ -49,6 +64,26 @@ and one of a table another declared table has a foreign key to, since
 `DROP TABLE` would break it. `apply` does not create comments, row-level
 security or policies on any table.
 
+A table declared with `readdress: { from: { name: 'employees' }, to: { name: 'staff' } }`
+under its new name `staff` is renamed by no-argument `apply`, with its rows. The run
+holds nothing else: `apply` refuses, before it changes anything, a run that also changes
+another object, a directive whose source is still declared, a second re-address
+(rename two tables with one `apply` each; a directive whose target is present and source
+absent, as after a completed move, is named, to be removed or applied alone first), a target that is not the table the directive is declared on, and a move to
+another database. A re-address handles the address only. The declared columns are
+checked against the table (names, order, types, nullability, defaults, identity, and
+collation where the declaration names one) and a difference is refused; other differences of the table are not compared: the
+result says so in one line, in the text and as `notice` in the JSON. Remove the
+directive and run `apply` again to compare them. The table keeps the names of its
+indexes and constraints. For a foreign key's index created with the table, which dbsp
+does not record on its own, that next `apply` creates `idx_staff_area`, then stops
+before removing `idx_employees_area` and does not remove it: drop the old index
+yourself once the new one exists. An index dbsp records on its own (one `migratePg`
+adopted, for instance) moves with the table and stays recorded under its name. Its
+record at the new name observes only its kind and name, so after a `REINDEX CONCURRENTLY`,
+a `migratePg` apply that reaches its re-record proof lists it as not re-recorded, its recorded
+projection being incomplete (see [Concurrent reindex](./migrate#concurrent-reindex)).
+
 No-argument `apply` refuses, before it changes any table, a plan that removes
 or replaces a foreign key the database has, and names the constraint: run a
 reviewed manual migration for it, then plan again. A change of its match type,
@@ -56,14 +91,54 @@ of the columns `ON DELETE` changes, of its timing or of its enforcement counts a
 a replacement. `dbsp verify` names both values of each: its issue has the type
 `fk_on_delete_mismatch` when `ON DELETE` differs, `fk_definition_mismatch`
 otherwise. An ordinary foreign key that the database does not enforce and the
-schema does is reported only as `fk_not_enforced`, with the statement that
-repairs it; verify again after it to read the other differences. A temporal
+schema does is reported as `fk_not_enforced`, with the statement that
+repairs it, and as `fk_name_mismatch` if its name differs too; verify again after the
+repair to read the other differences. A temporal
 foreign key (`PERIOD`) that the schema does not declare, on a table it declares,
 is no change to apply; `verify` gives it a warning, `fk_temporal_undeclared`.
 
+`verify` also gives an error, `fk_name_mismatch`, for a foreign key whose name in the
+database is not the [declared one](/guide/schema-versioning#keys-and-foreign-keys). It gives the statement
+that renames it, or says that another constraint of the table has the declared name. `plan` and `apply` ignore that difference. The text output doubles
+each backslash of a name; copy the statement from the `--json` output then.
+When another constraint of the table has the name of a foreign key to add,
+`verify` gives the error `fk_name_taken` and `apply` refuses the plan. Both do the same, with the error
+`fk_ambiguous`, when several foreign keys that differ have the columns and the reference of the declared
+one and none has its name.
+
+A schema cannot declare the options of a primary key, or of a UNIQUE constraint on one column:
+`DEFERRABLE`, `INCLUDE`, `NULLS NOT DISTINCT` and `WITHOUT OVERLAPS`. When the schema declares
+the key and the database has it with some of these options, `verify` gives the warning `key_option_mismatch`.
+`plan` and `apply` ignore this difference.
+
 `dbsp introspect` writes the
 [attributes of each foreign key](/guide/schema#foreign-key-attributes), except a
-temporal one, which it leaves out with a warning.
+temporal one, which it leaves out with a warning. It also writes the exact type of the
+columns, the CHECK constraints, the enums and the sequences that no column owns. A
+warning names each of them that
+[the schema does not declare](/guide/schema#names-in-an-introspected-schema).
+Read the warnings before `apply`: some say that a comparison with the file proposes to
+remove an object that is left out. Others name what the file cannot say, such as triggers,
+policies, partitions, generated columns or a view. `generate ddl` creates an ordinary
+table for each view that the file declares: [the whole list](/guide/schema#names-in-an-introspected-schema).
+
+The file is a starting point to complete. Its first lines repeat all the warnings of the
+export. `verify` can report what the file does not declare, and `apply` can change or
+remove it, so run `verify` before `apply`. Export with a role that can read all the facts,
+such as the owner: a warning does not name a table on which the role has no privilege.
+
+You can create the tables in another PostgreSQL schema from this file, with their enums and
+sequences. That schema must exist. Some items can still use the schema that was read, such as a default that calls a
+function of it. The file lists them in `boundTo`, and the commands refuse another schema until
+[you have handled each one](/guide/schema#names-in-an-introspected-schema).
+
+`introspect` reads columns and keys from the PostgreSQL catalogue, so a role with privileges on
+some columns of a table gets every column of it, its whole primary key, and its foreign keys to
+the tables that are read too. It
+warns for each table with columns that the role cannot select, and names them. A table stays out
+when the role neither owns it nor holds `SELECT`, `INSERT`, `UPDATE` or `REFERENCES` on it or on
+one of its columns. When the server refuses a catalogue, `introspect` stops
+with PostgreSQL's message, which names it (`permission denied for table pg_attribute`).
 
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and
@@ -85,6 +160,24 @@ and one that is the replica identity of its table. `verify` reports it as inform
 write the schema with `dbsp introspect`, or add the constraints you want to keep to
 `uniqueConstraints`.
 
+PostgreSQL removes the partitions of a table with it. `apply` refuses, before it changes any
+table, a plan that removes a table with partitions when dbsp does not manage it, or when the plan
+does not remove each of its partitions first, or dbsp does not manage one of them. The refusal
+names the table with partitions when dbsp does not manage it; otherwise it names the partition and
+gives the statement that detaches it. The text output doubles each backslash of a name; copy the
+statement from the output of `--format json` then. To keep the partition, detach it, keep it in the
+schema file if it is in the same PostgreSQL schema, without `replace: true`, then run `apply` again.
+`apply` reads the partitions again just before it removes the table: when it finds a new one, it
+stops there, and the changes already made stay. Do not attach partitions while `apply` runs: one
+that is attached after that last read goes with the table.
+
+A column removed from a table also goes from its partitions, and from a table that has the column
+only because it inherits it. `apply` refuses the removal, and names the object, when such a table
+has on that column its own index or its own constraint other than `NOT NULL`, or when a view reads
+the column by its name from that table. Remove that object first. `apply` also refuses the removal
+when the column is in a partition key, or when a generated column reads it. It reads all this just
+before it removes the column: do not change these tables while `apply` runs.
+
 By default, `introspect` writes `user_name` as `userName`, and `dbCasing: 'snake_case'`
 gives `user_name` back. Some database names do not come back: `"userName"` also
 becomes `user_name`, `"Accounts"` becomes `accounts`, and `account_i_d` becomes
@@ -100,9 +193,12 @@ Both take another one, built from all the columns, the table or the constraint n
 when you export again after adding a foreign key, a name can disappear from the file, but
 it does not move to another foreign key. In the rare case where no name is left, `introspect`
 writes no file and lists the names that it tried.
+[`getSchemaFromDb()`](/guide/schema#names-in-an-introspected-schema) gives the same names.
 
-A file written by `introspect --db-casing preserve` keeps the database's column
-names. Pass `--casing none` to `generate ddl` so that it renders them unchanged.
+An exported file says its casing: `export const dbCasing = 'preserve'` when you exported with
+`--db-casing preserve`. The commands use it. For a file without this line, `generate ddl` takes
+`snake_case` and the other commands take the names as they are. If you exported such a file with
+`--db-casing preserve`, add the line, or pass `--casing none` to `generate ddl`.
 
 ## Which schema the commands use
 
@@ -169,6 +265,121 @@ exploration and validation tools.
 Commands that support JSON emit one JSON document to stdout. Human diagnostics
 escape control and terminal-control sequences in database-controlled names;
 SQL text, credentials, and declarations are not logged by default.
+
+In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant, such as
+`2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
+infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
+column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
+
+The reports write a number inside a JSON value or a `numeric[]` with the digits that PostgreSQL sent,
+also when JavaScript cannot hold it, unless the value is nested thousands of levels deep.
+In `db.value.equals` and the `rows` of `--format json`, such a number can be rounded, or `null` in
+`rows` when it is too large. The rest of such a value can change in a report: `NaN`
+can be `null`, a key written twice can have one value, and an array can lose its bounds. Cast the
+column to text to get exactly what PostgreSQL holds.
+
+When columns of a result have the same name, the CSV and table reports write each of them, in the
+order of the query, if the result has rows. The JSON report and the assertions `db.value.equals` and
+`db.output` read a value by its name, and get the last one. Give each column its own name with `AS`
+to read them all.
+
+`dbsp repl` applies none of the schema's default filters, with or without `--db`. A query that it runs can return rows that `orm.nql` would hide.
+
+On a terminal, a control character in a value, a name or an error of the database has the form
+`\u001b`. Tabs and line ends stay, but an interactive table that cuts its lines writes a space for a
+line end. SQL shown on a terminal has the same form: do not copy SQL with such a character from there.
+The reports of `--input` and the other commands do not change the characters that they write to a file
+or a pipe in this way. The interactive session always uses this form, except in the line that you type,
+and a narrow table can cut it in two.
+
+## NQL programs that write
+
+In `dbsp repl`, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
+a statement comes after one that writes, the statements run one after the other, as with `orm.nql`, and each sees what
+the earlier ones wrote:
+
+```text
+insert into employees set id = 9, name = 'Eve' | select id | bind added
+employees | select id, name | order by id!
+```
+
+In an `--input` file, end each line but the last with ` \`. The `!` at the end confirms the run; without it, the program
+is only shown. When only the last statement writes, and has no bind of its own, the program is sent as one SQL statement
+and has no `sequence`. One statement that is an `insert into ... from` or an `upsert into ... from` is refused: use
+`orm.nql`.
+
+- **Transaction.** The program runs in one transaction: when a statement fails, nothing that the program wrote stays. After
+  `.begin` or `!BEGIN`, it runs in your transaction, and you commit it. The result of a program without your
+  transaction is shown after PostgreSQL has confirmed the commit. If the connection is lost during the commit, the error
+  is shown, but the commit may have succeeded: look at your data before you run the program again.
+- **Result.** The rows shown are those of the last statement. When it is a write that returns no
+  columns, a session shows how many rows all the writes changed.
+- **SQL.** The reports and the views show each statement of the program, with its bind. The JSON report has them in
+  `sequence`; its `sql` and `params`, and the assertions on them, are those of the last statement. A bound read that is
+  neither the last statement nor kept from before a write is in the list too, but it is not sent alone: a later
+  statement can hold it as a `WITH` clause. The rows of a write, and of a read kept from before a write, are not known before the run, so the SQL shown reads
+  them from an empty list, also after the run.
+- **Plan.** With `.explain on`, a program that writes and ends with a read is refused, because it has no single plan. On
+  PostgreSQL 16 or later, turn explain mode off, enter the program without `!`, and send `EXPLAIN (GENERIC_PLAN)` with
+  the SQL of one statement, after `!` or in `.sql` mode. For a statement that reads the rows of a write, this is the plan
+  for an empty list.
+
+A program is refused and rolled back when a later statement reads the rows of a write, or of a read kept from before a
+write, and these rows have one of the following, even in a column that the statement does not use:
+
+- a `date`, a `timestamp` or a `timestamptz`, when the `DateStyle` of the session is not ISO (NULL and `infinity`
+  are accepted); add
+  `options=-c%20datestyle%3DISO` to the connection URL, because the session loses a `SET` when its connection closes,
+  after an error or a pause of 30 seconds;
+- an array that contains NULL, after `SET array_nulls = off`, but only when the statement uses it;
+- an array whose elements have no binary form in PostgreSQL, such as `aclitem[]`: leave it out of the bind;
+- a bind of more than about 536 million UTF-16 code units once written as JSON, the longest string of Node.js: bind
+  fewer columns or rows;
+- an array in a bind that is read before a write with both `order by` and a row lock such as `for update`: see below.
+
+Some settings of the session can also change a value of such a bind without an error: a floating-point number when
+`extra_float_digits` is 0 or less, a NULL in a domain over an array when `array_nulls` is off, and a `regclass`, an
+`interval` or a `money` when the program changes `search_path`, `IntervalStyle` or `lc_monetary`. The default settings
+keep every value. See [the rows of a binding](../nql/index.md#typescript-tag-mutations).
+
+### An array in an ordered and locked bind
+
+The last case above needs no special setting. `dbsp repl` ran such a program up to `@dbsp/cli` 9.1.0; it now refuses it,
+as `orm.nql` does. Here `skills` is a `text[]`:
+
+```text
+employees | where status = 'waiting' | select id, skills | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+picked | select id, skills
+```
+
+```text
+Invalid NQL binding picked.skills: cannot preserve the result order of a row-locking producer
+```
+
+Nothing is written. The program is refused even if its last statement is `picked | select id`. Bind only the key, with
+the same order and lock, and read the array from the table afterwards:
+
+```text
+employees | where status = 'waiting' | select id | order by id | limit 1 | for update | bind picked
+update employees set status = 'assigned' where id in (picked | select id) | select id | bind assigned
+employees | where id in (picked | select id) | select id, skills
+```
+
+The same row is locked and updated, and its `skills` are shown. The last statement reads the table after the write, so
+it shows the new value of a column that the program changes. When several rows are bound, give the last statement its
+own `order by`. If you do not need the order or the lock, remove it from the bind instead.
+
+## `.dump` and `.load` do not copy a table
+
+In `dbsp repl`, `.dump` writes the rows of a table to a CSV file, and `.load` inserts the rows of a
+CSV file. Use `pg_dump` or `COPY` to copy a table: `.dump` then `.load` can lose, change or refuse
+
+- a date, a `bytea`, an interval, a point or an array;
+- a large number inside a JSON value;
+- a `NULL`, which comes back as an empty text, or stops `.load` in a column of another type;
+- a text that holds an apostrophe;
+- a `NULL` or blank row, in a table of one column.
 
 ## Published internal adapter export
 

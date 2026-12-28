@@ -8,17 +8,18 @@
  * Closed by: .close, Esc
  */
 
-import { Box, Text } from 'ink';
+import { Box } from 'ink';
 import React from 'react';
 import type { PanelView } from '../engine/engine-types.js';
 import { ExecutionResultDisplay } from '../result-formatter.js';
 import type { ExecutionResult, QueryResult } from '../types.js';
 import {
+	MainSqlOutput,
 	ParseTreeOutput,
 	PlanOutput,
 	SeparateQueriesOutput,
-	SqlOutput,
 } from './OutputDisplay.js';
+import { Text } from './Text.js';
 
 interface InspectionPanelProps {
 	view: PanelView;
@@ -85,11 +86,7 @@ function PanelContent({
 			if (!queryResult) return <Text color="gray">No SQL available.</Text>;
 			return (
 				<Box flexDirection="column">
-					<SqlOutput
-						sql={queryResult.sql}
-						params={queryResult.params}
-						label="Main SQL:"
-					/>
+					<MainSqlOutput result={queryResult} label="Main SQL:" />
 					{queryResult.separateQueries &&
 						queryResult.separateQueries.length > 0 && (
 							<SeparateQueriesOutput queries={queryResult.separateQueries} />
@@ -143,11 +140,7 @@ function PanelContent({
 				<Box flexDirection="column">
 					{queryResult && (
 						<>
-							<SqlOutput
-								sql={queryResult.sql}
-								params={queryResult.params}
-								label="Main SQL:"
-							/>
+							<MainSqlOutput result={queryResult} label="Main SQL:" />
 							{queryResult.separateQueries &&
 								queryResult.separateQueries.length > 0 && (
 									<SeparateQueriesOutput

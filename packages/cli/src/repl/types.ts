@@ -4,7 +4,9 @@ import type React from 'react';
  */
 
 import type { IntentSummary } from '@dbsp/core';
+import type { DumpSequenceStep } from '@dbsp/types';
 import type { LoadedSchema } from '../utils/schema-loader.js';
+import type { RepeatedColumns } from './db-connection.js';
 
 /**
  * REPL Configuration passed from CLI command
@@ -113,9 +115,14 @@ export interface SeparateQueryResult {
 export interface QueryResult {
 	sql: string;
 	params: readonly unknown[];
-	/** The composed NQL statement contains a write. */
+	/** The NQL program writes, and has several statements. */
 	hasWrites?: true;
-	/** Execution of the composed NQL statement is awaiting a trailing bang. */
+	/**
+	 * The statements of such a program, in order. `sql` and `params` are those
+	 * of the last one.
+	 */
+	sequence?: readonly DumpSequenceStep[];
+	/** Execution of the NQL program is awaiting a trailing bang. */
 	requiresConfirmation?: true;
 	/** Additional queries for SEPARATE strategy relations (manyToMany, hasMany) */
 	separateQueries?: SeparateQueryResult[];
@@ -168,14 +175,24 @@ export interface QueryResult {
 export interface ExecutionResult {
 	/** Result rows from database */
 	rows: Record<string, unknown>[];
+	/** The text that PostgreSQL sent for each value of `rows`. */
+	texts?: Record<string, string | null>[];
+	/** The values of every column by position, when columns have the same name. */
+	repeated?: RepeatedColumns;
 	/** Column names in order */
 	columns: string[];
+	/** The PostgreSQL type (OID) of each of `columns`. */
+	types?: number[];
 	/** Row count */
 	rowCount: number;
+	/**
+	 * Sum of the counts of the INSERT, UPDATE, DELETE and MERGE statements sent,
+	 * 0 included. Absent when none of them was sent: a DO block, CREATE TABLE AS
+	 * or COPY can write rows without a count here.
+	 */
+	affectedRows?: number;
 	/** Execution time in milliseconds */
 	executionTimeMs: number;
 	/** Error message if execution failed */
 	error?: string;
-	/** Was result truncated? */
-	truncated?: boolean;
 }

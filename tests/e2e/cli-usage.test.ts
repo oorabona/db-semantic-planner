@@ -5,8 +5,15 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
-import { Pool } from 'pg';
-import { afterEach, describe, expect, it } from 'vitest';
+import { ref, schema } from '@dbsp/core';
+import pg, { Pool } from 'pg';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+	createDbConnection,
+	type ExecutionResult,
+} from '../../packages/cli/src/repl/db-connection.js';
+import type { EngineEvent } from '../../packages/cli/src/repl/engine/engine-types.js';
+import { ReplEngine } from '../../packages/cli/src/repl/engine/repl-engine.js';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
 const schemas: string[] = [];
@@ -21,15 +28,32 @@ function quoteIdent(value: string): string {
 	return `"${value.replaceAll('"', '""')}"`;
 }
 
-function execute(directory: string, args: readonly string[]) {
+function execute(
+	directory: string,
+	args: readonly string[],
+	timeZone?: string,
+	terminals: readonly ('stdout' | 'stderr')[] = [],
+) {
 	const cliPath = fileURLToPath(
 		new URL('../../packages/cli/src/index.ts', import.meta.url),
 	);
-	return spawnSync(process.execPath, ['--import', 'tsx', cliPath, ...args], {
-		cwd: directory,
-		encoding: 'utf8',
-		env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: undefined },
-	});
+	const imports = ['tsx'];
+	for (const stream of terminals)
+		imports.push(`data:text/javascript,process.${stream}.isTTY=true`);
+	return spawnSync(
+		process.execPath,
+		[...imports.flatMap((name) => ['--import', name]), cliPath, ...args],
+		{
+			cwd: directory,
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				FORCE_COLOR: '0',
+				NO_COLOR: undefined,
+				...(timeZone && { TZ: timeZone }),
+			},
+		},
+	);
 }
 
 afterEach(async () => {
@@ -116,6 +140,803 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 		expect(json.status).toBe(1);
 		expect(JSON.parse(json.stdout)).toMatchObject({ error: refusal });
 	}, 120_000);
+
+	it('counts the rows that raw SQL writes, and keeps an empty error', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const table = `${quoteIdent(schema)}.employees`;
+		await (await getTestPool()).query(
+			`CREATE TABLE ${table} (id integer PRIMARY KEY)`,
+		);
+
+		const connection = await createDbConnection(databaseUrl);
+		try {
+			const run = async (sql: string) => {
+				const { executionTimeMs: _, ...result } =
+					await connection.executeRaw(sql);
+				return result;
+			};
+			expect(await run(`INSERT INTO ${table} VALUES (1), (2)`)).toMatchObject({
+				rows: [],
+				columns: [],
+				affectedRows: 2,
+			});
+			expect(
+				(await run(`DO $$ BEGIN DELETE FROM ${table} WHERE id = 2; END $$`))
+					.affectedRows,
+			).toBeUndefined();
+			expect(
+				await run(`UPDATE ${table} SET id = id + 10 WHERE id = 1`),
+			).toMatchObject({ affectedRows: 1 });
+			expect(
+				await run(
+					`MERGE INTO ${table} t USING (VALUES (11, 1)) AS v(old, new) ON t.id = v.old WHEN MATCHED THEN UPDATE SET id = v.new`,
+				),
+			).toMatchObject({ affectedRows: 1 });
+			// The rows of the read do not stay when the last statement returns none.
+			expect(
+				await run(
+					`SELECT id FROM ${table}; UPDATE ${table} SET id = id WHERE id = 9`,
+				),
+			).toMatchObject({ rows: [], columns: [], affectedRows: 0 });
+			expect(await run(`SELECT id FROM ${table} WHERE id = 9`)).toMatchObject({
+				rows: [],
+				columns: ['id'],
+				rowCount: 0,
+			});
+			expect(
+				await run(
+					`INSERT INTO ${table} VALUES (3), (4); DELETE FROM ${table} WHERE id = 1; SELECT id FROM ${table} ORDER BY id`,
+				),
+			).toMatchObject({
+				rows: [{ id: 3 }, { id: 4 }],
+				columns: ['id'],
+				rowCount: 2,
+				affectedRows: 3,
+			});
+			expect(
+				await run("DO $$ BEGIN RAISE EXCEPTION USING MESSAGE = ''; END $$"),
+			).toEqual({ rows: [], columns: [], rowCount: 0, error: '' });
+		} finally {
+			await connection.close();
+		}
+
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: { type: 'integer', primaryKey: true } } });\n",
+		);
+		await writeFile(
+			join(directory, 'rows.sql'),
+			'INSERT INTO employees VALUES (5), (6);\nINSERT INTO employees VALUES (7);\n',
+		);
+		await writeFile(
+			join(directory, 'none.sql'),
+			'DELETE FROM employees WHERE id = 9;\n',
+		);
+		await writeFile(
+			join(directory, 'table.sql'),
+			'CREATE TABLE projects (id integer);\n',
+		);
+		const imported = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--use',
+			schema,
+			'--import',
+			'rows.sql',
+			'none.sql',
+			'table.sql',
+			'--eval',
+			'.tables',
+		]);
+		expect(imported.status, imported.stderr).toBe(0);
+		expect(
+			imported.stdout.split('\n').filter((line) => line.includes('Imported:')),
+		).toEqual([
+			`✅ Imported: rows.sql (3 rows affected) (schema: ${schema})`,
+			`✅ Imported: none.sql (0 rows affected) (schema: ${schema})`,
+			`✅ Imported: table.sql (schema: ${schema})`,
+		]);
+	}, 60_000);
+
+	describe('a transaction opened by a raw BEGIN (#2184)', () => {
+		async function open(setting?: string) {
+			if (!process.env.DATABASE_URL)
+				throw new Error('DATABASE_URL is required for CLI E2E');
+			const databaseUrl = new URL(process.env.DATABASE_URL);
+			if (setting) databaseUrl.searchParams.set('query_timeout', setting);
+			const scope = testSchema();
+			schemas.push(scope);
+			await createSchema(scope);
+			const observer = await getTestPool();
+			const table = `${quoteIdent(scope)}.employees`;
+			await observer.query(`CREATE TABLE ${table} (id integer PRIMARY KEY)`);
+
+			const model = schema({
+				employees: { id: { type: 'integer', primaryKey: true } },
+			});
+			const engine = new ReplEngine({
+				schema: { definition: model, model: model.model } as never,
+				schemaPath: 'dbsp.schema.ts',
+				databaseUrl: databaseUrl.href,
+				initialExecMode: true,
+			});
+			const results: ExecutionResult[] = [];
+			const messages: string[] = [];
+			engine.on((event) => {
+				if (event.type === 'execution-result') results.push(event.result);
+				if (event.type === 'error' || event.type === 'info')
+					messages.push(event.message);
+			});
+			await engine.init();
+			return {
+				engine,
+				table,
+				insert: `!INSERT INTO ${table} VALUES (1)`,
+				submit: async (input: string) => {
+					const before = results.length;
+					await engine.submit(input);
+					expect(results).toHaveLength(before + 1);
+					return results[before] as ExecutionResult;
+				},
+				command: async (input: string) => {
+					const before = messages.length;
+					await engine.submit(input);
+					expect(messages).toHaveLength(before + 1);
+					return messages[before];
+				},
+				stored: async () =>
+					(await observer.query(`SELECT id FROM ${table}`)).rows,
+				observer,
+			};
+		}
+
+		it.each([
+			['!COMMIT', [{ id: 1 }]],
+			['!ROLLBACK', []],
+		])('holds its write over a pause, until %s', async (end, kept) => {
+			const { engine, insert, submit, stored } = await open();
+			try {
+				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+				try {
+					await submit('!BEGIN');
+					await vi.advanceTimersByTimeAsync(3_600_000);
+					expect((await submit(insert)).affectedRows).toBe(1);
+					await vi.advanceTimersByTimeAsync(3_600_000);
+				} finally {
+					vi.useRealTimers();
+				}
+				expect(await stored()).toEqual([]);
+				expect((await submit(end)).error).toBeUndefined();
+				expect(await stored()).toEqual(kept);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('says that a COMMIT after an error rolled the transaction back (#2188)', async () => {
+			const { engine, insert, submit, stored } = await open();
+			const reason =
+				'PostgreSQL rolled the transaction back because one of its statements failed';
+			try {
+				for (const [end, error] of [
+					['!COMMIT', reason],
+					[
+						`!COMMIT; ${insert.slice(1)}`,
+						`${reason}. The statements after it in the same text ran`,
+					],
+				] as const) {
+					await submit('!BEGIN');
+					await submit(insert);
+					expect((await submit('!SELECT nope')).error).toBe(
+						'column "nope" does not exist',
+					);
+					expect((await submit(end)).error).toBe(error);
+				}
+				expect(await stored()).toEqual([{ id: 1 }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it('refuses every statement once its connection is lost, until .rollback', async () => {
+			const { engine, insert, submit, stored, observer } = await open();
+			try {
+				await submit('!BEGIN');
+				const { rows } = await submit('!SELECT pg_backend_pid() AS pid');
+				await observer.query('SELECT pg_terminate_backend($1::integer, 5000)', [
+					rows[0]?.pid,
+				]);
+				// The loss is seen before the first statement or by it. The second
+				// one is refused without being sent.
+				expect((await submit(insert)).error).toMatch(
+					/terminating connection due to administrator command\. The transaction is lost: no statement runs before \.rollback\.$/,
+				);
+				expect((await submit(insert)).error).toBe(
+					'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command. The transaction is lost: no statement runs before .rollback.',
+				);
+				expect(await stored()).toEqual([]);
+				await engine.submit('.rollback');
+				expect((await submit(insert)).affectedRows).toBe(1);
+				expect(await stored()).toEqual([{ id: 1 }]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+
+		it.each([
+			['its first statement', []],
+			['a later statement', ['!BEGIN']],
+		])(
+			'closes while %s runs, and refuses the one that waits',
+			async (_, before) => {
+				const { engine, table, submit, stored, observer, insert } =
+					await open();
+				const lock = 2184;
+				let running: Promise<unknown> | undefined;
+				const holder = await observer.connect();
+				await holder.query('SELECT pg_advisory_lock($1)', [lock]);
+				try {
+					for (const text of before) await submit(text);
+					const text = `${before.length ? '' : 'BEGIN; '}INSERT INTO ${table} VALUES (2); SELECT pg_advisory_lock(${lock})`;
+					running = submit(`!${text}`).then(() => submit(insert));
+					await vi.waitFor(async () => {
+						const { rows } = await observer.query(
+							"SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query = $1",
+							[text],
+						);
+						expect(rows).toHaveLength(1);
+					});
+				} finally {
+					const closed = engine.destroy();
+					await holder.query('SELECT pg_advisory_unlock($1)', [lock]);
+					holder.release();
+					await closed;
+					await running;
+				}
+				expect(await stored()).toEqual([]);
+			},
+			10_000,
+		);
+
+		it('ends the transaction when .commit gets no answer in time', async () => {
+			const { engine, table, submit, command, stored, observer } =
+				await open('300');
+			const refusal = table.replace('employees', 'refusal');
+			try {
+				await observer.query(`
+					CREATE FUNCTION ${refusal}() RETURNS trigger LANGUAGE plpgsql AS
+						$$ BEGIN PERFORM pg_sleep(1); RAISE EXCEPTION 'refused'; END $$;
+					CREATE CONSTRAINT TRIGGER slow_refusal AFTER INSERT ON ${table}
+						DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${refusal}()`);
+				await submit('!BEGIN');
+				await submit(`!INSERT INTO ${table} VALUES (1)`);
+				expect(await command('.commit')).toMatch(/Query read timeout/);
+				expect(await command('.commit')).toMatch(/No active transaction/);
+				expect(await stored()).toEqual([]);
+			} finally {
+				await engine.destroy();
+			}
+		});
+	});
+
+	it('exports and reports every row of a table larger than the interactive display', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${quoteIdent(schema)}.employees AS SELECT i AS id FROM generate_series(1, 150) AS i`,
+		);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: { type: 'integer', primaryKey: true } } });\n",
+		);
+		const ids = Array.from({ length: 150 }, (_, i) => String(i + 1));
+		const read = `!SELECT id FROM ${quoteIdent(schema)}.employees ORDER BY id`;
+		const run = async (lines: string[], ...options: string[]) => {
+			await writeFile(join(directory, 'input.dbsp'), lines.join('\n'));
+			const result = execute(directory, [
+				'repl',
+				'--db',
+				databaseUrl,
+				'--input',
+				'input.dbsp',
+				...options,
+			]);
+			expect(result.status, result.stderr).toBe(0);
+			return result.stdout;
+		};
+
+		expect(await run([`.use ${schema}`, '.dump employees rows.csv'])).toContain(
+			'✅ Dumped 150 rows from employees to rows.csv',
+		);
+		const csv = await readFile(join(directory, 'rows.csv'), 'utf8');
+		const [header, ...exported] = csv.trimEnd().split('\n');
+		expect(header).toBe('id');
+		// The export has no declared order.
+		expect(exported.sort((a, b) => Number(a) - Number(b))).toEqual(ids);
+
+		// The second read goes through NQL.
+		const report = JSON.parse(
+			await run(
+				[`.use ${schema}`, read, 'employees | order by id'],
+				'--format',
+				'json',
+			),
+		);
+		const rows = ids.map((id) => ({ id: Number(id) }));
+		const reads = report.queries.filter(
+			({ rowCount }: { rowCount?: number }) => rowCount !== undefined,
+		);
+		expect(reads).toHaveLength(2);
+		for (const { rowCount, rows: reported, output } of reads) {
+			expect(rowCount).toBe(150);
+			expect(reported).toEqual(rows);
+			// The rows follow the text of the statement.
+			const start = output.search(/^\[$/m);
+			expect(JSON.parse(output.slice(start))).toEqual(rows);
+		}
+
+		for (const [mode, lines] of [
+			['csv', ['id', ...ids]],
+			['table', ['id', '---', ...ids]],
+		] as const) {
+			const shown = (await run([`.output ${mode}`, read]))
+				.split('\n')
+				.map((line) => line.trim());
+			const start = shown.indexOf('id');
+			const end = shown.indexOf('', start);
+			expect(shown.slice(start, end === -1 ? undefined : end)).toEqual(lines);
+		}
+	}, 120_000);
+
+	it('reports the values of an included row as PostgreSQL wrote them (#2075)', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${quoteIdent(schema)}.departments (id integer PRIMARY KEY, attributes jsonb, opened date);
+			CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY, "departmentId" integer, amounts numeric[], department_json numeric[]);
+			INSERT INTO ${quoteIdent(schema)}.departments VALUES (1, '{"n":9007199254740993}', '2025-01-02');
+			INSERT INTO ${quoteIdent(schema)}.employees VALUES (7, 1, '{9007199254740993,1.50}', '{5}');
+		`);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			`import { ref, schema } from '@dbsp/core';
+export default schema({
+	departments: { id: { type: 'integer', primaryKey: true }, attributes: 'jsonb', opened: 'date' },
+	employees: { id: { type: 'integer', primaryKey: true }, departmentId: ref('departments', { inverse: 'employees' }), amounts: 'numeric[]' },
+});
+`,
+		);
+		const read =
+			'employees | select id, department.opened, department.attributes';
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			[
+				`.use ${schema}`,
+				'.output csv',
+				read,
+				// This column has the name that an included relation would have.
+				'employees | select id, amounts as department_json, department.opened | flat',
+				'.output table',
+				read,
+				'.output json',
+				read,
+				// The table has a column of this name, which the schema does not declare.
+				'employees | select *, department.opened, department.attributes',
+				'.output csv',
+				'employees | select *, department.opened, department.attributes',
+			].join('\n'),
+		);
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--input',
+			'input.dbsp',
+		]);
+		expect(result.status, result.stderr).toBe(0);
+		expect(result.stdout).toContain(
+			'\nid,department_json\n7,"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
+		);
+		expect(result.stdout).toContain(
+			'\nid,department_json,department.opened\n7,"[9007199254740993,1.50]",2025-01-02\n',
+		);
+		expect(result.stdout).toContain(
+			'\n7  | [{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]\n',
+		);
+		expect(result.stdout.replace(/\s/g, '')).toContain(
+			'[{"id":7,"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
+		);
+		expect(result.stdout.replace(/\s/g, '')).toContain(
+			'"amounts":[9007199254740993,1.50],"department_json":[{"opened":"2025-01-02","attributes":{"n":9007199254740993}}]}]',
+		);
+		expect(result.stdout).toContain(
+			'\nid,departmentId,amounts,department_json,department_json\n7,1,"[9007199254740993,1.50]",[5],"[{""opened"":""2025-01-02"",""attributes"":{""n"":9007199254740993}}]"\n',
+		);
+	}, 60_000);
+
+	describe.each(['Europe/Paris', 'America/New_York'])(
+		'the values of PostgreSQL, with the time zone %s',
+		(timeZone) => {
+			// name, type, value, and the cells of a report by the name of their column
+			const values: [string, string, string, Record<string, string>][] = [
+				['day', 'date', '2026-01-02', { day: '2026-01-02' }],
+				['no_end', 'date', 'infinity', { no_end: 'infinity' }],
+				[
+					'local',
+					'timestamp',
+					'2026-01-02 00:00:00.123456',
+					{ local: '2026-01-02 00:00:00.123456' },
+				],
+				[
+					'instant',
+					'timestamptz',
+					'2026-01-02 03:04:05.678901+00',
+					{ instant: '2026-01-02 03:04:05.678901+00' },
+				],
+				['no_start', 'timestamptz', '-infinity', { no_start: '-infinity' }],
+				['badge', 'bytea', '\\x00ff', { badge: '\\x00ff' }],
+				[
+					'leave',
+					'interval',
+					'1 day 02:00:00',
+					{ leave_days: '1', leave_hours: '2' },
+				],
+				['no_leave', 'interval', '00:00:00', { no_leave: '00:00:00' }],
+				['desk', 'point', '(1,2)', { desk_x: '1', desk_y: '2' }],
+				['teams', 'integer[]', '{1,2}', { teams: '[1,2]' }],
+				['names', 'text[]', '{a,"b,c"}', { names: '["a","b,c"]' }],
+				[
+					'days',
+					'date[]',
+					'{2026-01-02,infinity}',
+					{ days: '{2026-01-02,infinity}' },
+				],
+				['badges', 'bytea[]', '{"\\\\x00ff"}', { badges: '{"\\\\x00ff"}' }],
+				['active', 'boolean', 'true', { active: 'true' }],
+				[
+					'salary',
+					'numeric',
+					'12345678901234567890.10',
+					{ salary: '12345678901234567890.10' },
+				],
+				['ratio', 'float8', 'Infinity', { ratio: 'Infinity' }],
+				['attributes_tier', 'text', 'gold', { attributes_tier: 'gold' }],
+				['attributes', 'jsonb', '{"tier": 1}', { attributes: '{"tier": 1}' }],
+				['note', 'jsonb', '"text"', { note: 'text' }],
+				['nothing', 'jsonb', '{}', { nothing: '{}' }],
+				['unset', 'jsonb', 'null', { unset: 'null' }],
+			];
+			const run = async (lines: string[]) => {
+				const databaseUrl = process.env.DATABASE_URL;
+				if (!databaseUrl)
+					throw new Error('DATABASE_URL is required for CLI E2E');
+				const directory = await mkdtemp(
+					join(repositoryRoot, '.dbsp-cli-usage-'),
+				);
+				directories.push(directory);
+				await writeFile(
+					join(directory, 'dbsp.schema.ts'),
+					"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: 'integer' } });\n",
+				);
+				await writeFile(join(directory, 'input.dbsp'), lines.join('\n'));
+				const result = execute(
+					directory,
+					['repl', '--db', databaseUrl, '--input', 'input.dbsp'],
+					timeZone,
+				);
+				expect(result.status, result.stderr).toBe(0);
+				return result.stdout;
+			};
+
+			it('are all in a CSV and in a table report', async () => {
+				const read = `!SELECT ${values
+					.map(([name, type, value]) => `'${value}'::${type} AS ${name}`)
+					.join(', ')}`;
+				const lines = (
+					await run([
+						'!SET TIME ZONE 0',
+						'.output csv',
+						read,
+						'.output table',
+						read,
+					])
+				).split('\n');
+				const expected = Object.assign(
+					{},
+					...values.map(([, , , cells]) => cells),
+				) as Record<string, string>;
+
+				const cells = (line = '') => line.split('|').map((c) => c.trim());
+				const table = lines.findIndex((line) => /^day +\|/.test(line));
+				const header = cells(lines[table]);
+				expect([...header].sort()).toEqual(Object.keys(expected).sort());
+				const shown = cells(lines[table + 2]);
+				expect(shown).toHaveLength(header.length);
+				expect(
+					Object.fromEntries(header.map((name, i) => [name, shown[i]])),
+				).toEqual(expected);
+
+				const csv = lines.indexOf(
+					'day,no_end,local,instant,no_start,badge,no_leave,teams,names,days,badges,active,salary,ratio,attributes_tier,attributes,note,nothing,unset,leave_days,leave_hours,desk_x,desk_y',
+				);
+				expect(lines[csv + 1]).toBe(
+					String.raw`2026-01-02,infinity,2026-01-02 00:00:00.123456,2026-01-02 03:04:05.678901+00,-infinity,\x00ff,00:00:00,"[1,2]","[""a"",""b,c""]","{2026-01-02,infinity}","{""\\x00ff""}",true,12345678901234567890.10,Infinity,gold,"{""tier"": 1}",text,{},null,1,2,1,2`,
+				);
+			}, 60_000);
+
+			it('are all in the reports when columns have the same name (#2055)', async () => {
+				const read = (sql: string) => [
+					'.output csv',
+					`!${sql}`,
+					'.output table',
+					`!${sql}`,
+				];
+				const report = await run([
+					...read(
+						"SELECT 1 AS id, DATE '2026-01-02' AS day, NULL AS id, 'infinity'::date AS day, true AS id",
+					),
+					...read(
+						`SELECT '{"x":1}'::json AS id, 'hi' AS note, 2 AS id, NULL AS note`,
+					),
+					...read(`SELECT '{"a":1}'::json AS tag, 9 AS tag_a, 2 AS tag`),
+					...read(
+						`SELECT '{"ab\\u0000cd":1,"ab":2}'::json AS payload, 3 AS id, 4 AS id`,
+					),
+					...read(
+						`SELECT 1 AS tag, 9 AS tag_a, '{"a":9007199254740993}'::json AS tag`,
+					),
+					...read("SELECT ARRAY['infinity'::date] AS list, ARRAY[1,2] AS list"),
+					...read('SELECT 1 AS nothing, 2 AS nothing WHERE false'),
+					'.output json',
+					'!SELECT 1 AS "__proto__", 2 AS "__proto__"',
+					"!SELECT 1 AS id, 'x' AS note, 2 AS id",
+					'!SELECT 1 AS id, NULL AS id',
+				]);
+				for (const [csv, table] of [
+					[
+						['id,day,id,day,id', '1,2026-01-02,null,infinity,true'],
+						[
+							'id | day        | id   | day      | id  ',
+							'---+------------+------+----------+-----',
+							'1  | 2026-01-02 | null | infinity | true',
+						],
+					],
+					[
+						['id_x,note,id,note', '1,hi,2,null'],
+						[
+							'id_x | note | id | note',
+							'-----+------+----+-----',
+							'1    | hi   | 2  | null',
+						],
+					],
+					[
+						['tag,tag_a,tag', '"{""a"":1}",9,2'],
+						[
+							'tag     | tag_a | tag',
+							'--------+-------+----',
+							'{"a":1} | 9     | 2  ',
+						],
+					],
+					[
+						['payload_ab\0cd,payload_ab,id,id', '1,2,3,4'],
+						[
+							'payload_ab\0cd | payload_ab | id | id',
+							'--------------+------------+----+---',
+							'1             | 2          | 3  | 4 ',
+						],
+					],
+					[
+						['tag,tag_a,tag', '1,9,"{""a"":9007199254740993}"'],
+						[
+							'tag | tag_a | tag                   ',
+							'----+-------+-----------------------',
+							'1   | 9     | {"a":9007199254740993}',
+						],
+					],
+					[
+						['list,list', '{infinity},"[1,2]"'],
+						['list       | list ', '-----------+------', '{infinity} | [1,2]'],
+					],
+				] as const) {
+					expect(report).toContain(`\n${csv.join('\n')}\n`);
+					expect(report).toContain(`\n${table.join('\n')}\n`);
+				}
+				expect(report).toContain(
+					'[\n  {\n    "id": 2,\n    "note": "x"\n  }\n]',
+				);
+				expect(report).toContain('[\n  {\n    "id": null\n  }\n]');
+				expect(report).toContain('[\n  {\n    "__proto__": 2\n  }\n]');
+				expect(report).toContain('\n(empty result set)\n');
+				expect(report).not.toMatch(/^nothing/m);
+			}, 60_000);
+
+			it('keep the numbers inside a JSON value or an array (#2075)', async () => {
+				const read = `!SELECT '{"n":9007199254740993,"list":[1.50,{"x":-1e400}]}'::json AS a, '0.1234567890123456789'::jsonb AS b, ARRAY[[9007199254740993, NULL], [0.1234567890123456789, 2.50]] AS amounts, ARRAY['{"n": 9007199254740993}', NULL]::jsonb[] AS items, 1.5::float8 AS ratio`;
+				const report = await run([
+					'.output csv',
+					read,
+					'!SELECT 9007199254740993::numeric AS id, \'{"x":9007199254740993}\'::json AS id',
+					"!SELECT ARRAY['NaN', 9007199254740993]::numeric[] AS unknown",
+					"!SELECT i AS id, CASE WHEN i < 3 THEN ARRAY[9007199254740992 + i, 0.5] END AS amounts, ARRAY[json_build_object('n', 9007199254740992 + i)] AS items FROM generate_series(1, 3) AS i ORDER BY i",
+					'.output table',
+					read,
+					"!SELECT ARRAY['Infinity', 9007199254740993]::numeric[] AS unknown",
+					'.output json',
+					'!SELECT \'{"x":1}\'::json AS id, 5 AS id',
+					"!SELECT i AS id, ARRAY[json_build_object('n', 9007199254740992 + i, 's', '00123')] AS items, CASE WHEN i = 1 THEN ARRAY[]::numeric[] END AS amounts FROM generate_series(1, 2) AS i ORDER BY i",
+					'!SELECT 5 AS id, \'{"x":9007199254740993}\'::json AS id',
+					read,
+				]);
+				expect(report).toContain(
+					`\n${[
+						'id,amounts,items',
+						'1,"[9007199254740993,0.5]","[{""n"":9007199254740993}]"',
+						'2,"[9007199254740994,0.5]","[{""n"":9007199254740994}]"',
+						'3,null,"[{""n"":9007199254740995}]"',
+					].join('\n')}\n`,
+				);
+				expect(report).toMatch(
+					/\nunknown +\n-+\n\{Infinity,9007199254740993\}\n/,
+				);
+				expect(report).toContain('[\n  {\n    "id": 5\n  }\n]');
+				expect(report).toContain(
+					'[\n  {\n    "id": {\n      "x": 9007199254740993\n    }\n  }\n]',
+				);
+				expect(report).toContain(
+					`\n${[
+						'b,amounts,items,ratio,a_n,a_list',
+						'0.1234567890123456789,"[[9007199254740993,null],[0.1234567890123456789,2.50]]","[{""n"":9007199254740993},null]",1.5,9007199254740993,"[1.50,{""x"":-1e400}]"',
+					].join('\n')}\n`,
+				);
+				expect(report).toContain(
+					'\nid,id_x\n9007199254740993,9007199254740993\n',
+				);
+				expect(report).toContain('\nunknown\n"{NaN,9007199254740993}"\n');
+				expect(report).toContain(
+					'\n0.1234567890123456789 | [[9007199254740993,null],[0.1234567890123456789,2.50]] | [{"n":9007199254740993},null] | 1.5   | 9007199254740993 | [1.50,{"x":-1e400}]\n',
+				);
+				expect(report.replace(/\s/g, '')).toContain(
+					'[{"id":1,"items":[{"n":9007199254740993,"s":"00123"}],"amounts":[]},{"id":2,"items":[{"n":9007199254740994,"s":"00123"}],"amounts":null}]',
+				);
+				const json = report.slice(report.lastIndexOf('[\n  {\n    "a"'));
+				expect(json.slice(0, json.indexOf('\n]') + 2).replace(/\s/g, '')).toBe(
+					'[{"a":{"n":9007199254740993,"list":[1.50,{"x":-1e400}]},"b":0.1234567890123456789,"amounts":[[9007199254740993,null],[0.1234567890123456789,2.50]],"items":[{"n":9007199254740993},null],"ratio":1.5}]',
+				);
+			}, 60_000);
+
+			it('are all in the reports after the first 100 rows (#2055)', async () => {
+				const report = await run([
+					'.begin',
+					'.output csv',
+					'!SELECT i AS id, -i AS id FROM generate_series(1, 101) AS i ORDER BY i',
+					'.output table',
+					'!SELECT i AS id, -i AS id FROM generate_series(1, 101) AS i ORDER BY i',
+					'.rollback',
+				]);
+				const numbers = Array.from({ length: 101 }, (_, i) => i + 1);
+				expect(report).toContain(
+					`\nid,id\n${numbers.map((i) => `${i},-${i}`).join('\n')}\n`,
+				);
+				expect(report).toContain(
+					`\n${numbers.map((i) => `${`${i}`.padEnd(3)} | ${`-${i}`.padEnd(4)}`).join('\n')}\n`,
+				);
+			}, 60_000);
+
+			it('keep the form of the driver in a JSON report', async () => {
+				const report = await run([
+					"!SELECT DATE '2026-01-02' AS day, 'infinity'::date AS no_end",
+				]);
+				const day = {
+					'Europe/Paris': '2026-01-01T23:00:00.000Z',
+					'America/New_York': '2026-01-02T05:00:00.000Z',
+				}[timeZone];
+				expect(report).toContain(
+					`[\n  {\n    "day": "${day}",\n    "no_end": null\n  }\n]`,
+				);
+			}, 60_000);
+
+			it('are the same for a read in a transaction, in another DateStyle, and past the 100th row', async () => {
+				const dates = `!SELECT DATE '2026-01-02' - i AS day, CASE WHEN i = 1 THEN '{}' ELSE ARRAY[DATE '2026-01-02'] END AS days FROM generate_series(0, 101) AS i`;
+				const lines = (
+					await run([
+						'.output csv',
+						'.begin',
+						dates,
+						'.rollback',
+						"!SET DateStyle TO 'SQL, DMY'",
+						"!SET TIME ZONE 'UTC'",
+						"!SELECT DATE '2026-01-02' AS british, ARRAY[DATE '2026-01-02'] AS list, ARRAY[TIMESTAMP '2026-01-02 03:04'] AS local, ARRAY[TIMESTAMPTZ '2026-01-02 03:04Z'] AS instant, ARRAY[NULL::date] AS unset",
+					])
+				).split('\n');
+				const start = lines.indexOf('day,days');
+				expect(lines.slice(start + 1, start + 3)).toEqual([
+					'2026-01-02,{2026-01-02}',
+					'2026-01-01,{}',
+				]);
+				expect(lines[start + 102]).toBe('2025-09-23,{2026-01-02}');
+				expect(
+					lines[lines.indexOf('british,list,local,instant,unset') + 1],
+				).toBe(
+					'02/01/2026,{02/01/2026},"{""02/01/2026 03:04:00""}","{""02/01/2026 03:04:00 UTC""}",{NULL}',
+				);
+			}, 60_000);
+		},
+	);
+
+	it('writes control characters in a printable form on a terminal only', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		await (await getTestPool()).query(
+			`CREATE TABLE ${quoteIdent(schema)}."t\u001b[2J" (id integer)`,
+		);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({});\n",
+		);
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			[
+				'.output csv',
+				"!SELECT chr(27) || '[2J' || chr(155) || chr(9) || 'x' AS v",
+				"!SELECT 'a' || chr(13) || 'b' || chr(127) || 'é' AS w",
+				'.output json',
+				"!SELECT chr(27) || '[2J' || chr(155) || chr(9) || 'x' AS v",
+				"!DO $$ BEGIN RAISE EXCEPTION 'refused%', chr(27) || '[2J'; END $$",
+			].join('\n'),
+		);
+		const repl = ['repl', '--db', databaseUrl, '--input', 'input.dbsp'];
+		const shown = execute(directory, repl, undefined, ['stdout']);
+		expect(shown.stdout).toContain('\nv\n\\u001b[2J\\u009b\tx\n');
+		expect(shown.stdout).toContain('"v": "\\u001b[2J\\u009b\\tx"');
+		expect(shown.stdout).toContain('a\\u000db\\u007fé');
+		expect(shown.stdout).toContain('refused\\u001b[2J\n');
+		expect(shown.stdout).not.toMatch(/[^\P{Cc}\n\t]/u);
+		const piped = execute(directory, repl);
+		expect(piped.stdout).toContain('\nv\n\u001b[2J\u009b\tx\n');
+		expect(piped.stdout).toContain('"v": "\\u001b[2J\u009b\\tx"');
+		expect(piped.stdout).toContain('a\rb\u007fé');
+		expect(piped.stdout).toContain('refused\u001b[2J\n');
+
+		const verify = ['verify', '--db', databaseUrl, '--schema-name', schema];
+		const drift = execute(directory, verify, undefined, ['stdout']).stdout;
+		expect(drift).toContain('Drop table "t\\u001b[2J"\n');
+		expect(drift).not.toContain('\u001b');
+		expect(execute(directory, verify, undefined, ['stderr']).stdout).toContain(
+			'Drop table "t\u001b[2J"\n',
+		);
+
+		const missing = ['repl', '--input', 'none\u001b[2J.dbsp'];
+		const refused = execute(directory, missing, undefined, ['stderr']);
+		expect(refused.stderr).toContain('none\\u001b[2J.dbsp');
+		expect(refused.stderr).not.toContain('\u001b');
+		expect(execute(directory, missing, undefined, ['stdout']).stderr).toContain(
+			'none\u001b[2J.dbsp',
+		);
+	}, 60_000);
 
 	it('keeps the existing CLI target when the session defaults to a different schema', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
@@ -388,6 +1209,79 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 		}
 	}, 240_000);
 
+	it('uses the exact file path, with its repeated spaces', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${quoteIdent(schema)}.employees (id integer PRIMARY KEY)`,
+		);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ employees: { id: { type: 'integer', primaryKey: true } } });\n",
+		);
+		// The file with one space holds the ids that must not be stored.
+		const insert = (id: number) => `INSERT INTO employees VALUES (${id});`;
+		await writeFile(join(directory, 'by  option.sql'), insert(1));
+		await writeFile(join(directory, 'by option.sql'), insert(91));
+		await writeFile(join(directory, 'by  command.sql'), insert(2));
+		await writeFile(join(directory, 'by command.sql'), insert(92));
+		await writeFile(join(directory, 'on two  lines.sql'), insert(4));
+		await writeFile(join(directory, 'on two lines.sql'), insert(94));
+		await writeFile(join(directory, 'line\nbreak.sql'), insert(5));
+		await writeFile(join(directory, 'line break.sql'), insert(95));
+		await writeFile(join(directory, 'some  rows.csv'), 'id\n3\n');
+		await writeFile(join(directory, 'some rows.csv'), 'id\n93\n');
+		await writeFile(join(directory, 'all rows.csv'), 'untouched');
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			[
+				'.import   by  command.sql  ',
+				'.import on two  \\',
+				'lines.sql',
+				'.load  employees \t some  rows.csv',
+				'.dump employees all  rows.csv',
+			].join('\n'),
+		);
+
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--use',
+			schema,
+			'--import',
+			'by  option.sql',
+			'line\nbreak.sql',
+			'--input',
+			'input.dbsp',
+		]);
+
+		expect(result.status, result.stderr).toBe(0);
+		const { rows } = await pool.query(
+			`SELECT id FROM ${quoteIdent(schema)}.employees ORDER BY id`,
+		);
+		expect(rows).toEqual([1, 2, 3, 4, 5].map((id) => ({ id })));
+		expect(result.stdout).toContain('Imported: by  command.sql');
+		expect(result.stdout).toContain('rows from employees to all  rows.csv');
+		const [header, ...exported] = (
+			await readFile(join(directory, 'all  rows.csv'), 'utf8')
+		)
+			.trimEnd()
+			.split('\n');
+		expect(header).toBe('id');
+		// The export has no declared order.
+		expect(exported.sort()).toEqual(['1', '2', '3', '4', '5']);
+		expect(await readFile(join(directory, 'all rows.csv'), 'utf8')).toBe(
+			'untouched',
+		);
+	}, 60_000);
+
 	it('executes every managed-workflow example as written', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
@@ -464,4 +1358,1801 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 			address: { schema, kind: 'table', name: 'users' },
 		});
 	});
+
+	describe('relations that are not tables (#1722)', () => {
+		const wrapper = `cli_usage_fdw_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+		afterEach(async () => {
+			const pool = await getTestPool();
+			await pool.query(
+				`DROP FOREIGN DATA WRAPPER IF EXISTS ${wrapper} CASCADE`,
+			);
+		});
+
+		async function prepare(create: (schema: string) => readonly string[]) {
+			const databaseUrl = process.env.DATABASE_URL;
+			if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+			const schema = testSchema();
+			const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+			const pool = await getTestPool();
+			schemas.push(schema);
+			directories.push(directory);
+			await createSchema(schema);
+			await runPgReinitializePreflight({
+				pool,
+				schemas: [schema],
+				declarations: {
+					version: 1,
+					digest: `relation-${schema}`,
+					declarations: [],
+				},
+				writeAdoptionFile: async () => {},
+			});
+			for (const sql of create(quoteIdent(schema))) await pool.query(sql);
+			return { databaseUrl, schema, directory, pool };
+		}
+
+		const plan = (directory: string, databaseUrl: string, schema: string) =>
+			execute(directory, [
+				'plan',
+				'./schema.ts',
+				'--db',
+				databaseUrl,
+				'--schema',
+				schema,
+				'--dry-run',
+				'--format',
+				'json',
+			]);
+
+		const relations = [
+			{
+				name: 'a view',
+				create: (s: string) => [`CREATE VIEW ${s}.other AS SELECT 1 AS x`],
+			},
+			{
+				name: 'a foreign table',
+				create: (s: string) => [
+					`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
+					`CREATE SERVER ${wrapper}_server FOREIGN DATA WRAPPER ${wrapper}`,
+					`CREATE FOREIGN TABLE ${s}.other (x integer) SERVER ${wrapper}_server`,
+				],
+			},
+		];
+
+		it.each(relations)(
+			'plans, verifies and applies nothing for $name the schema does not declare',
+			async ({ create }) => {
+				const { databaseUrl, schema, directory, pool } = await prepare(create);
+				await writeFile(
+					join(directory, 'schema.ts'),
+					"import { schema } from '@dbsp/core';\nexport default schema({});\n",
+					'utf8',
+				);
+
+				const planned = plan(directory, databaseUrl, schema);
+				expect(planned.status, `${planned.stdout}\n${planned.stderr}`).toBe(0);
+				expect(JSON.parse(planned.stdout)).toMatchObject({
+					compareKind: 'no-drift',
+					proveKind: 'no-drift',
+				});
+
+				const verified = execute(directory, [
+					'verify',
+					'--db',
+					databaseUrl,
+					'--schema',
+					'./schema.ts',
+					'--schema-name',
+					schema,
+					'--json',
+				]);
+				expect(verified.status, `${verified.stdout}\n${verified.stderr}`).toBe(
+					0,
+				);
+				expect(JSON.parse(verified.stdout)).toMatchObject({ issues: [] });
+
+				const applied = execute(directory, [
+					'apply',
+					'--db',
+					databaseUrl,
+					'--schema-file',
+					'./schema.ts',
+					'--schema',
+					schema,
+					'--yes',
+					'--format',
+					'json',
+				]);
+				expect(applied.status, `${applied.stdout}\n${applied.stderr}`).toBe(0);
+				expect(JSON.parse(applied.stdout)).toMatchObject({
+					outcome: 'not-executable',
+					exitCode: 0,
+				});
+				await expect(
+					pool.query('SELECT to_regclass($1) IS NOT NULL AS kept', [
+						`${quoteIdent(schema)}.other`,
+					]),
+				).resolves.toMatchObject({ rows: [{ kept: true }] });
+			},
+		);
+
+		it.each(relations)(
+			'still compares $name the schema declares',
+			async ({ create }) => {
+				const { databaseUrl, schema, directory } = await prepare(create);
+				await writeFile(
+					join(directory, 'schema.ts'),
+					"import { schema } from '@dbsp/core';\nexport default schema({ other: { x: { type: 'string', nullable: true } } });\n",
+					'utf8',
+				);
+				const planned = plan(directory, databaseUrl, schema);
+				expect(JSON.parse(planned.stdout)).toMatchObject({
+					compareKind: expect.not.stringMatching(/^no-drift$/),
+					assessment: {
+						reasons: [
+							{
+								changes: expect.arrayContaining([
+									expect.objectContaining({ kind: 'column', name: 'x' }),
+								]),
+							},
+						],
+					},
+				});
+			},
+		);
+
+		it('still compares a foreign table that inherits from a declared table', async () => {
+			const { databaseUrl, schema, directory } = await prepare((s) => [
+				`CREATE TABLE ${s}.kept (x integer)`,
+				`CREATE FOREIGN DATA WRAPPER ${wrapper}`,
+				`CREATE SERVER ${wrapper}_server FOREIGN DATA WRAPPER ${wrapper}`,
+				`CREATE FOREIGN TABLE ${s}.kept_remote () INHERITS (${s}.kept) SERVER ${wrapper}_server`,
+			]);
+			await writeFile(
+				join(directory, 'schema.ts'),
+				"import { schema } from '@dbsp/core';\nexport default schema({ kept: { x: { type: 'int', nullable: true } } });\n",
+				'utf8',
+			);
+			const planned = plan(directory, databaseUrl, schema);
+			expect(JSON.parse(planned.stdout)).toMatchObject({
+				compareKind: expect.not.stringMatching(/^no-drift$/),
+				assessment: {
+					reasons: [
+						{
+							changes: expect.arrayContaining([
+								expect.objectContaining({ kind: 'table', name: 'kept_remote' }),
+							]),
+						},
+					],
+				},
+			});
+		});
+	});
+});
+
+describe('dbsp repl batch: the outcome of every statement', () => {
+	const write = 'insert into final_rows set id = 1!';
+	const unfinished = (followedBy: string) =>
+		`Unfinished statement: its last line ends with "\\", then ${followedBy}.`;
+	const uncommitted =
+		'The input ended in an open transaction: PostgreSQL rolled back any write it held. End it with .commit or .rollback, or with !COMMIT or !ROLLBACK if !BEGIN opened it.';
+
+	type Row = {
+		name: string;
+		/** The lines of the --input file. */
+		input?: string;
+		/** The text of --eval. */
+		evaluated?: string;
+		/** `status: statement`, in order. */
+		outcomes: string[];
+		exit: 0 | 1;
+		/** The ids PostgreSQL holds once the command has ended. */
+		stored: number[];
+		error?: string;
+		/** The note of the only row stored. */
+		note?: string;
+		/** Error of the first failed statement. */
+		failure?: string;
+	};
+
+	const rows: Row[] = [
+		{
+			name: 'a complete write',
+			input: write,
+			outcomes: [`executed: ${write}`],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a continued write',
+			input: 'insert into final_rows \\\nset id = 1!\n',
+			outcomes: ['executed: insert into final_rows \nset id = 1!'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a continued write with CRLF line ends',
+			input: 'insert into final_rows \\\r\nset id = 1!\r\n',
+			outcomes: ['executed: insert into final_rows \nset id = 1!'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a last line ending with a backslash',
+			input: `${write}\ninsert into final_rows set id = 2! \\`,
+			outcomes: [
+				`not-run: ${write}`,
+				'failed: insert into final_rows set id = 2!',
+			],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a backslash, a newline and the end of the file',
+			input: 'insert into final_rows set id = 2! \\\n',
+			outcomes: ['failed: insert into final_rows set id = 2!'],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a continuation cut by a blank line',
+			input: `insert into final_rows set id = 2!\ndelete from final_rows \\\n\n${write}`,
+			outcomes: [
+				'not-run: insert into final_rows set id = 2!',
+				'failed: delete from final_rows',
+				`not-run: ${write}`,
+			],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a continuation cut by a comment',
+			input: `delete from final_rows \\\n# all of them\n${write}`,
+			outcomes: ['failed: delete from final_rows', `not-run: ${write}`],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a comment follows'),
+		},
+		{
+			name: '--eval ending with a backslash',
+			evaluated: `${write} \\`,
+			outcomes: [`failed: ${write}`],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: '--eval with a comment first',
+			evaluated: `# copy\n\n${write}`,
+			outcomes: [`executed: ${write}`],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: '--eval with a comment before raw SQL',
+			evaluated: '# copy\n!INSERT INTO final_rows VALUES (1)',
+			outcomes: ['executed: !INSERT INTO final_rows VALUES (1)'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: '--eval with a comment only',
+			evaluated: '# nothing',
+			outcomes: [],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a write that is not confirmed',
+			input: 'insert into final_rows set id = 1',
+			outcomes: ['compiled: insert into final_rows set id = 1'],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a bang inside a comment',
+			input: 'insert into final_rows set id = 1 # go!',
+			outcomes: ['compiled: insert into final_rows set id = 1 # go!'],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'an apostrophe in a comment before the bang',
+			evaluated: "insert into final_rows # it's one\nset id = 1!",
+			outcomes: ["executed: insert into final_rows # it's one\nset id = 1!"],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'an apostrophe in the comment of a continued write',
+			input: "insert into final_rows set id = 1 # don't skip \\\n| select id!",
+			outcomes: [
+				"executed: insert into final_rows set id = 1 # don't skip \n| select id!",
+			],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a bang and a doubled quote inside a string',
+			input: "insert into final_rows set id = 1, note = 'it''s!'!",
+			outcomes: [
+				"executed: insert into final_rows set id = 1, note = 'it''s!'!",
+			],
+			exit: 0,
+			stored: [1],
+			note: "it's!",
+		},
+		{
+			name: 'a dollar-quoted body on one line',
+			input: '!DO $tag$ BEGIN INSERT INTO final_rows VALUES (1); END $tag$;',
+			outcomes: [
+				'executed: !DO $tag$ BEGIN INSERT INTO final_rows VALUES (1); END $tag$;',
+			],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a dollar-quoted body cut by a blank line',
+			input: `!DO $tag$ BEGIN \\\n\nEND $tag$;\n${write}`,
+			outcomes: [
+				'failed: !DO $tag$ BEGIN',
+				'not-run: END $tag$;',
+				`not-run: ${write}`,
+			],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a statement after .exit',
+			input: `.exit\n${write}`,
+			outcomes: ['executed: .exit', `not-run: ${write}`],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'an unfinished text after .quit',
+			input: `${write}\n.QUIT\nnotes \\\n`,
+			outcomes: [`executed: ${write}`, 'executed: .QUIT', 'not-run: notes'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'an empty line continued by .exit, then an unfinished text',
+			input: `${write}\n\\\n.exit\nnotes \\\n# end`,
+			outcomes: [`executed: ${write}`, 'executed: \n.exit', 'not-run: notes'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'an empty --eval',
+			evaluated: '',
+			outcomes: [],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: '--eval, then --input',
+			evaluated: write,
+			input: 'insert into final_rows set id = 2!',
+			outcomes: [
+				`executed: ${write}`,
+				'executed: insert into final_rows set id = 2!',
+			],
+			exit: 0,
+			stored: [1, 2],
+		},
+		{
+			name: 'an unfinished --eval, then --input',
+			evaluated: 'delete from final_rows \\',
+			input: write,
+			outcomes: ['failed: delete from final_rows', `not-run: ${write}`],
+			exit: 1,
+			stored: [],
+			failure: unfinished('a blank line or the end of the text follows'),
+		},
+		{
+			name: 'a write after a database error',
+			input: `!SELECT nope\n${write}`,
+			outcomes: ['failed: !SELECT nope', `executed: ${write}`],
+			exit: 1,
+			stored: [1],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a transaction left open',
+			input: `.begin\n${write}`,
+			outcomes: ['executed: .begin', `executed: ${write}`],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+		},
+		{
+			name: 'a transaction left open by .exit',
+			input: `.begin\n${write}\n.exit`,
+			outcomes: ['executed: .begin', `executed: ${write}`, 'executed: .exit'],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+		},
+		{
+			name: 'a raw transaction left open',
+			input: '!BEGIN; INSERT INTO final_rows VALUES (1)',
+			outcomes: ['executed: !BEGIN; INSERT INTO final_rows VALUES (1)'],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+		},
+		{
+			name: 'a raw transaction in which a statement failed',
+			input: `!BEGIN\n!SELECT nope\n${write}\n!ROLLBACK`,
+			outcomes: [
+				'executed: !BEGIN',
+				'failed: !SELECT nope',
+				`failed: ${write}`,
+				'executed: !ROLLBACK',
+			],
+			exit: 1,
+			stored: [],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction that goes back to a savepoint',
+			input: `!BEGIN\n${write}\n!SAVEPOINT s\n!SELECT nope\n!ROLLBACK TO SAVEPOINT s\n!COMMIT`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: !SAVEPOINT s',
+				'failed: !SELECT nope',
+				'executed: !ROLLBACK TO SAVEPOINT s',
+				'executed: !COMMIT',
+			],
+			exit: 1,
+			stored: [1],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		...['COMMIT', '/* COMMIT is refused */ end'].map(
+			(end): Row => ({
+				name: `a raw ${end} after an error`,
+				input: `!BEGIN\n${write}\n!SELECT nope\n!${end}`,
+				outcomes: [
+					'executed: !BEGIN',
+					`executed: ${write}`,
+					'failed: !SELECT nope',
+					`failed: !${end}`,
+				],
+				exit: 1,
+				stored: [],
+				failure: 'Database error: column "nope" does not exist',
+			}),
+		),
+		{
+			name: 'a raw COMMIT after an error, then a write in the same text',
+			input: `.begin\n${write}\n!SELECT nope\n!COMMIT; INSERT INTO final_rows VALUES (2)`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+				'failed: !COMMIT; INSERT INTO final_rows VALUES (2)',
+			],
+			exit: 1,
+			stored: [2],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw ROLLBACK after a comment, in a transaction without an error',
+			input: `!BEGIN\n${write}\n!/* COMMIT is refused */ rollback`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: !/* COMMIT is refused */ rollback',
+			],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a raw transaction whose first text fails',
+			input: `!BEGIN; SELECT nope\n${write}\n!ROLLBACK`,
+			outcomes: [
+				'failed: !BEGIN; SELECT nope',
+				`failed: ${write}`,
+				'executed: !ROLLBACK',
+			],
+			exit: 1,
+			stored: [],
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction left open after an error',
+			input: `!BEGIN\n${write}\n!SELECT nope`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+			],
+			exit: 1,
+			stored: [],
+			error: uncommitted,
+			failure: 'Database error: column "nope" does not exist',
+		},
+		{
+			name: 'a raw transaction committed by a dot command',
+			input: `!BEGIN\n${write}\n.commit`,
+			outcomes: ['executed: !BEGIN', `executed: ${write}`, 'executed: .commit'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a raw transaction rolled back by a dot command',
+			input: `!BEGIN\n${write}\n.rollback`,
+			outcomes: [
+				'executed: !BEGIN',
+				`executed: ${write}`,
+				'executed: .rollback',
+			],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'two transactions, the first ended by a raw ROLLBACK',
+			input: `.begin\n${write}\n!ROLLBACK\n.begin\n${write}\n.commit`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: !ROLLBACK',
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: .commit',
+			],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a raw transaction committed',
+			input: '!BEGIN; INSERT INTO final_rows VALUES (1)\n!COMMIT',
+			outcomes: [
+				'executed: !BEGIN; INSERT INTO final_rows VALUES (1)',
+				'executed: !COMMIT',
+			],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'an open transaction that wrote nothing',
+			input: '.begin\nfinal_rows | select id',
+			outcomes: ['executed: .begin', 'executed: final_rows | select id'],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a committed transaction',
+			input: `.begin\n${write}\n.commit`,
+			outcomes: ['executed: .begin', `executed: ${write}`, 'executed: .commit'],
+			exit: 0,
+			stored: [1],
+		},
+		{
+			name: 'a transaction rolled back on purpose',
+			input: `.begin\n${write}\n.rollback`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'executed: .rollback',
+			],
+			exit: 0,
+			stored: [],
+		},
+		{
+			name: 'a commit after an error, then a new transaction',
+			input: `.begin\n${write}\n!SELECT nope\n.commit\n.begin\ninsert into final_rows set id = 2!\n.commit`,
+			outcomes: [
+				'executed: .begin',
+				`executed: ${write}`,
+				'failed: !SELECT nope',
+				'failed: .commit',
+				'executed: .begin',
+				'executed: insert into final_rows set id = 2!',
+				'executed: .commit',
+			],
+			exit: 1,
+			stored: [2],
+			failure: 'Database error: column "nope" does not exist',
+		},
+	];
+
+	async function prepare(): Promise<{
+		directory: string;
+		schema: string;
+		databaseUrl: string;
+	}> {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const schema = testSchema();
+		schemas.push(schema);
+		await createSchema(schema);
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${quoteIdent(schema)}.final_rows (id integer PRIMARY KEY, note text)`,
+		);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			"import { schema } from '@dbsp/core';\nexport default schema({ final_rows: { id: { type: 'integer', primaryKey: true }, note: { type: 'text', nullable: true } } });\n",
+		);
+		const url = new URL(databaseUrl);
+		url.searchParams.set('options', `-c search_path=${schema}`);
+		return { directory, schema, databaseUrl: url.toString() };
+	}
+
+	async function storedIds(schema: string): Promise<number[]> {
+		const pool = await getTestPool();
+		const { rows } = await pool.query<{ id: number }>(
+			`SELECT id FROM ${quoteIdent(schema)}.final_rows ORDER BY id`,
+		);
+		return rows.map(({ id }) => id);
+	}
+
+	it.each(rows)(
+		'$name',
+		async (row) => {
+			const { directory, schema, databaseUrl } = await prepare();
+			await writeFile(join(directory, 'input.dbsp'), row.input ?? '');
+			const result = execute(directory, [
+				'repl',
+				'--db',
+				databaseUrl,
+				'--format',
+				'json',
+				...(row.evaluated === undefined ? [] : ['--eval', row.evaluated]),
+				...(row.input === undefined ? [] : ['--input', 'input.dbsp']),
+			]);
+			const report = JSON.parse(result.stdout) as {
+				queries: { query: string; status: string; error?: string }[];
+				summary: Record<string, number>;
+				error?: string;
+			};
+			expect(
+				report.queries.map(({ query, status }) => `${status}: ${query}`),
+			).toEqual(row.outcomes);
+			const count = (status: string) =>
+				row.outcomes.filter((outcome) => outcome.startsWith(`${status}:`))
+					.length;
+			expect(report.summary).toEqual({
+				executed: count('executed'),
+				compiled: count('compiled'),
+				failed: count('failed'),
+				notRun: count('not-run'),
+			});
+			expect(report.error).toBe(row.error);
+			expect(
+				report.queries.find(({ status }) => status === 'failed')?.error,
+			).toBe(row.failure);
+			expect(result.status).toBe(row.exit);
+			expect(await storedIds(schema)).toEqual(row.stored);
+			if (row.note !== undefined) {
+				const pool = await getTestPool();
+				const { rows } = await pool.query<{ note: string }>(
+					`SELECT note FROM ${quoteIdent(schema)}.final_rows`,
+				);
+				expect(rows).toEqual([{ note: row.note }]);
+			}
+		},
+		60_000,
+	);
+
+	it('names the open transaction in the text report', async () => {
+		const { directory, databaseUrl } = await prepare();
+		await writeFile(join(directory, 'input.dbsp'), `.begin\n${write}`);
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--input',
+			'input.dbsp',
+		]);
+		expect(result.status).toBe(1);
+		expect(result.stderr.trim()).toBe(`❌ ${uncommitted}`);
+	}, 60_000);
+
+	it('reads a pipe and ends the text report with the counts', async () => {
+		const { directory, schema, databaseUrl } = await prepare();
+		await writeFile(
+			join(directory, 'input.dbsp'),
+			`${write}\ninsert into final_rows set id = 2\n!SELECT nope\n.exit\ninsert into final_rows set id = 3!\n`,
+		);
+		const cliPath = fileURLToPath(
+			new URL('../../packages/cli/src/index.ts', import.meta.url),
+		);
+		const result = spawnSync(
+			'sh',
+			[
+				'-c',
+				'cat input.dbsp | "$0" --import tsx "$1" repl --db "$2" --input /dev/stdin',
+				process.execPath,
+				cliPath,
+				databaseUrl,
+			],
+			{ cwd: directory, encoding: 'utf8' },
+		);
+		const lines = result.stdout.trimEnd().split('\n');
+		expect(lines.at(-1)).toBe(
+			'Statements: 2 executed, 1 compiled only, 1 failed, 1 not run',
+		);
+		expect(lines).toContain('Compiled only: not sent to the database.');
+		expect(
+			lines.slice(lines.indexOf('> insert into final_rows set id = 3!')),
+		).toEqual([
+			'> insert into final_rows set id = 3!',
+			'Not run: the batch ended before this statement.',
+			'',
+			'Statements: 2 executed, 1 compiled only, 1 failed, 1 not run',
+		]);
+		expect(result.status).toBe(1);
+		expect(await storedIds(schema)).toEqual([1]);
+	}, 60_000);
+
+	it('compiles without a database and executes nothing', async () => {
+		const { directory } = await prepare();
+		const result = execute(directory, ['repl', '--eval', write]);
+		expect(result.status, result.stderr).toBe(0);
+		expect(result.stdout.trimEnd().split('\n').at(-1)).toBe(
+			'Statements: 0 executed, 1 compiled only, 0 failed, 0 not run',
+		);
+	}, 60_000);
+
+	it('fails an assertion whose statement did not run', async () => {
+		const { directory } = await prepare();
+		await writeFile(join(directory, 'input.dbsp'), '.exit\n!SELECT 1\n');
+		await writeFile(
+			join(directory, 'input.assert.dbsp'),
+			'--- query: 1\nsuccess: false\n',
+		);
+		const args = [
+			'repl',
+			'--input',
+			'input.dbsp',
+			'--assert',
+			'input.assert.dbsp',
+		];
+		const text = execute(directory, args);
+		expect(text.status).toBe(1);
+		expect(text.stdout).toContain('Summary: 0/1 passed');
+		expect(text.stdout).toContain('Not evaluated: the statement did not run');
+		const json = execute(directory, [...args, '--format', 'json']);
+		expect(json.status).toBe(1);
+		expect(JSON.parse(json.stdout).assertions).toMatchObject({
+			total: 1,
+			passed: 0,
+			failed: 1,
+			results: [
+				{
+					assertions: [
+						{
+							type: 'success',
+							passed: false,
+							message: 'Not evaluated: the statement did not run',
+						},
+					],
+				},
+			],
+		});
+	}, 60_000);
+});
+
+describe('dbsp repl: a program that writes (#2174)', () => {
+	const definition = {
+		departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		employees: {
+			id: { type: 'integer', primaryKey: true },
+			name: { type: 'text', nullable: true },
+			dept_id: ref('departments', { inverse: 'staff' }),
+			tags: { type: 'text', dbType: 'text[]', nullable: true },
+			hired: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
+			doc: { type: 'json', dbType: 'jsonb', nullable: true },
+		},
+		arrivals: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			dept_id: 'integer',
+			tags: { type: 'text', dbType: 'text[]', nullable: true },
+			hired: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
+			doc: { type: 'json', dbType: 'jsonb', nullable: true },
+		},
+		many: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		copies: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		people: { id: { type: 'integer', primaryKey: true }, homeTown: 'text' },
+		rights: {
+			id: { type: 'integer', primaryKey: true },
+			acl: { type: 'text', dbType: 'aclitem[]' },
+		},
+	} as const;
+	const source = `import { ref, schema } from '@dbsp/core';
+export default schema({
+	departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+	employees: {
+		id: { type: 'integer', primaryKey: true },
+		name: { type: 'text', nullable: true },
+		dept_id: ref('departments', { inverse: 'staff' }),
+		tags: { type: 'text', dbType: 'text[]', nullable: true },
+		hired: { type: 'timestamp', dbType: 'timestamptz', nullable: true },
+		doc: { type: 'json', dbType: 'jsonb', nullable: true },
+	},
+});
+`;
+	const WRITE =
+		"insert into employees set id = 9, name = 'new', dept_id = 1 | select id | bind w";
+	const PROGRAM = `${WRITE}\nemployees | select id | order by id`;
+	/** Its last statement reads the rows that a bind kept from before the write. */
+	const KEPT = `employees | select id, name | where id < 3 | bind e\n${WRITE}\ne | select id, name | where id > 1`;
+	const REFUSED = `${WRITE}\ninsert into employees set id = 1, dept_id = 1`;
+	const UNKNOWN_KEY =
+		'insert into employees set id = 9, dept_id = 99 | select id | bind w\nemployees | select id | order by id';
+	const open: (() => Promise<void>)[] = [];
+
+	afterEach(async () => {
+		for (const close of open.splice(0).reverse()) await close();
+	});
+
+	/** Each insert into employees counts one call, then waits for the gate. */
+	async function tables(): Promise<{ scope: string; databaseUrl: string }> {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const scope = testSchema();
+		schemas.push(scope);
+		await createSchema(scope);
+		await (await getTestPool()).query(`
+			CREATE TABLE ${scope}.departments (id integer PRIMARY KEY, name text);
+			CREATE TABLE ${scope}.employees (
+				id integer PRIMARY KEY, name text,
+				dept_id integer REFERENCES ${scope}.departments DEFERRABLE INITIALLY DEFERRED,
+				tags text[], hired timestamptz, doc jsonb
+			);
+			INSERT INTO ${scope}.departments VALUES (1, 'sales'), (2, 'research');
+			INSERT INTO ${scope}.employees (id, name, dept_id, tags) VALUES (1, 'Ada', 1, '{a}'), (2, 'Bob', 1, '{b}');
+			CREATE TABLE ${scope}.arrivals (id integer PRIMARY KEY, name text, dept_id integer, tags text[], hired timestamptz, doc jsonb);
+			INSERT INTO ${scope}.arrivals VALUES (7, 'Eve', 2);
+			CREATE TABLE ${scope}.many (id integer PRIMARY KEY, name text);
+			CREATE TABLE ${scope}.copies (id integer PRIMARY KEY, name text);
+			CREATE TABLE ${scope}.people (id integer PRIMARY KEY, home_town text);
+			CREATE TABLE ${scope}.rights (id integer PRIMARY KEY, acl aclitem[]);
+			INSERT INTO ${scope}.rights VALUES (1, ARRAY[makeaclitem(0, current_user::regrole, 'SELECT', false)]);
+			CREATE SEQUENCE ${scope}.calls;
+			CREATE FUNCTION ${scope}.gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+				IF TG_ARGV[0] = 'statement' THEN PERFORM nextval('${scope}.calls'); END IF;
+				PERFORM pg_advisory_xact_lock_shared(hashtext('${scope}.' || TG_ARGV[0]));
+				RETURN NEW;
+			END $$;
+			CREATE TRIGGER statement_gate BEFORE INSERT ON ${scope}.employees FOR EACH ROW EXECUTE FUNCTION ${scope}.gate('statement');
+			CREATE CONSTRAINT TRIGGER commit_gate AFTER INSERT ON ${scope}.employees DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${scope}.gate('commit');
+		`);
+		return { scope, databaseUrl };
+	}
+
+	async function session(
+		config: { casing?: 'snake_case'; settings?: string } = {},
+	) {
+		const { scope, databaseUrl } = await tables();
+		const url = new URL(databaseUrl);
+		if (config.settings) url.searchParams.set('options', config.settings);
+		const engine = new ReplEngine({
+			schema: {
+				definition,
+				model: schema(definition).model,
+				tableNames: Object.keys(definition),
+			},
+			schemaPath: 'dbsp.schema.ts',
+			initialSchemaName: scope,
+			initialExecMode: true,
+			...(config.casing && { dbCasing: config.casing }),
+			databaseUrl: url.toString(),
+		});
+		open.push(() => engine.destroy());
+		await engine.init();
+		let events: EngineEvent[] = [];
+		engine.on((event) => events.push(event));
+		const send = async (input: string) => {
+			events = [];
+			await engine.submit(input);
+			return events;
+		};
+		const pool = await getTestPool();
+		const read = async (sql: string) =>
+			(await pool.query({ text: sql, rowMode: 'array' })).rows;
+		return {
+			engine,
+			scope,
+			send,
+			/** The one result of an input that runs. */
+			async run(input: string) {
+				const seen = await send(input);
+				const [shown, ran] = seen;
+				if (
+					seen.length !== 2 ||
+					shown?.type !== 'query-result' ||
+					ran?.type !== 'execution-result'
+				)
+					throw new Error(`Expected one result: ${JSON.stringify(seen)}`);
+				return { shown: shown.result, ran: ran.result };
+			},
+			read,
+			events: () => events.map(({ type }) => type),
+			ids: async () =>
+				(await read(`SELECT id FROM ${scope}.employees ORDER BY id`)).flat(),
+			calls: async () =>
+				(
+					await read(
+						`SELECT CASE WHEN is_called THEN last_value::int ELSE 0 END FROM ${scope}.calls`,
+					)
+				)[0]?.[0],
+			/** Holds back an insert, or the commit, until the answer is called. */
+			async hold(gate: 'statement' | 'commit') {
+				const client = await pool.connect();
+				const key = `hashtext('${scope}.${gate}')`;
+				await client.query(`SELECT pg_advisory_lock(${key})`);
+				let held = true;
+				const release = async () => {
+					if (!held) return;
+					held = false;
+					await client.query(`SELECT pg_advisory_unlock(${key})`);
+					client.release();
+				};
+				open.push(release);
+				const waiting = async () => {
+					const { rows } = await pool.query<{ pid: number }>(
+						`SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid::bigint = (${key}::bigint & 4294967295)`,
+					);
+					expect(rows).toHaveLength(1);
+					return rows[0]?.pid;
+				};
+				return { release, waiting: () => vi.waitFor(waiting, 10_000) };
+			},
+		};
+	}
+
+	/** What the session sends about the employees while the action runs. */
+	async function sentDuring(action: () => Promise<unknown>) {
+		const query = vi.spyOn(pg.Client.prototype, 'query');
+		try {
+			await action();
+			return query.mock.calls
+				.map(([body]) => {
+					const text: unknown = body;
+					return typeof text === 'string'
+						? text
+						: (text as { text: string }).text;
+				})
+				.filter((sql) => /\.employees|json_to_recordset|^WITH /.test(sql));
+		} finally {
+			query.mockRestore();
+		}
+	}
+
+	/** Runs the command line itself on the same tables. */
+	async function commandLine(
+		format: 'json' | 'text',
+		write: (scope: string) => string[],
+		assertions?: string,
+	) {
+		const input = 'input.dbsp';
+		const { scope, databaseUrl } = await tables();
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		await writeFile(join(directory, 'dbsp.schema.ts'), source);
+		await writeFile(
+			join(directory, input),
+			[`.use ${scope}`, ...write(scope)].join('\n'),
+		);
+		if (assertions)
+			await writeFile(join(directory, 'program.assert.dbsp'), assertions);
+		const result = execute(directory, [
+			'repl',
+			'--db',
+			databaseUrl,
+			'--input',
+			input,
+			...(format === 'json' ? ['--format', 'json'] : []),
+			...(assertions ? ['--assert', 'program.assert.dbsp'] : []),
+		]);
+		return { scope, result };
+	}
+
+	it.each([
+		{
+			name: 'the row of an insert',
+			nql: `${PROGRAM}!`,
+			rows: [{ id: 1 }, { id: 2 }, { id: 9 }],
+		},
+		{
+			name: 'the rows of a first insert from a table',
+			nql: 'insert into employees from arrivals | select id | bind w\nemployees | select id, name | order by id!',
+			rows: [
+				{ id: 1, name: 'Ada' },
+				{ id: 2, name: 'Bob' },
+				{ id: 7, name: 'Eve' },
+			],
+		},
+		{
+			name: 'the new value after a first upsert from a table',
+			setup: "INSERT INTO arrivals VALUES (1, 'Adele', 2)",
+			nql: 'upsert into employees on id from arrivals | select id | bind w\nemployees | select id, name | order by id!',
+			rows: [
+				{ id: 1, name: 'Adele' },
+				{ id: 2, name: 'Bob' },
+				{ id: 7, name: 'Eve' },
+			],
+		},
+		{
+			name: 'the rows that a first upsert from a table returns',
+			setup: "INSERT INTO arrivals VALUES (1, 'Adele', 2)",
+			nql: 'upsert into employees on id from arrivals | select id, name | bind w\nw | select id, name | order by id!',
+			rows: [
+				{ id: 1, name: 'Adele' },
+				{ id: 7, name: 'Eve' },
+			],
+		},
+		{
+			name: 'a with after the write',
+			nql: `${WRITE}\nwith e as (employees | select id, name) e | select name | order by name!`,
+			rows: [{ name: 'Ada' }, { name: 'Bob' }, { name: 'new' }],
+		},
+		{
+			name: 'a set operation after the write',
+			nql: `${WRITE}\nemployees | select id | where id > 1 | intersect (w | select id)!`,
+			rows: [{ id: 9 }],
+		},
+		{
+			name: 'the relation of a bind after the write',
+			nql: `departments | select id | where id = 1 | bind d\n${WRITE}\nd | select id, staff.*!`,
+			rows: [
+				{
+					id: 1,
+					staff_json: [
+						{
+							id: 1,
+							name: 'Ada',
+							dept_id: 1,
+							tags: '{a}',
+							hired: null,
+							doc: null,
+						},
+						{
+							id: 2,
+							name: 'Bob',
+							dept_id: 1,
+							tags: '{b}',
+							hired: null,
+							doc: null,
+						},
+						{
+							id: 9,
+							name: 'new',
+							dept_id: 1,
+							tags: null,
+							hired: null,
+							doc: null,
+						},
+					],
+				},
+			],
+		},
+	])('shows $name', async ({ nql, rows, setup }) => {
+		const { run, read, scope, ids } = await session();
+		if (setup) await read(setup.replace('INTO ', `INTO ${scope}.`));
+		const before = (await ids()).length;
+		const { ran } = await run(nql);
+		expect(ran.error).toBeUndefined();
+		expect(ran.rows).toEqual(rows);
+		expect((await ids()).length).toBe(before + 1);
+	});
+
+	it('shows the rows of a last write that reads a bind', async () => {
+		const { run, read, scope } = await session();
+		const chained = await run(
+			"insert into employees set id = 9, name = 'new', dept_id = 1 | select id, name | bind w\ninsert into copies from w | select id, name!",
+		);
+		expect(chained.ran).toMatchObject({
+			rows: [{ id: 9, name: 'new' }],
+			affectedRows: 2,
+		});
+		expect(chained.shown.sequence).toHaveLength(2);
+		await read(`INSERT INTO ${scope}.employees VALUES (3, 'Cleo', 2)`);
+		const single = await run(
+			"departments | select id | where id = 1 | bind d\nupdate employees set name = 'x' where dept_id in (d) and id in (2, 3) | select id, name!",
+		);
+		expect(single.ran).toMatchObject({
+			rows: [{ id: 2, name: 'x' }],
+			affectedRows: 1,
+		});
+		expect(single.shown).not.toHaveProperty('sequence');
+		expect(single.shown).not.toHaveProperty('hasWrites');
+		expect(
+			await read(`SELECT id, name FROM ${scope}.employees ORDER BY id`),
+		).toEqual([
+			[1, 'Ada'],
+			[2, 'x'],
+			[3, 'Cleo'],
+			[9, 'new'],
+		]);
+		expect(await read(`SELECT id, name FROM ${scope}.copies`)).toEqual([
+			[9, 'new'],
+		]);
+	});
+
+	it('keeps the text, the type and the place of each value', async () => {
+		const { run, read, scope } = await session();
+		await read(
+			`UPDATE ${scope}.employees SET hired = '2026-01-02 03:04:05.678901+00', doc = '{"n": 9007199254740993}' WHERE id = 1`,
+		);
+		const { ran } = await run(
+			"update employees set name = 'Ann' where id = 1 | select id, hired, doc | bind w\nw | select id, hired, doc!",
+		);
+		expect(ran.texts).toEqual([
+			{
+				id: '1',
+				hired: '2026-01-02 03:04:05.678901+00',
+				doc: '{"n": 9007199254740993}',
+			},
+		]);
+		expect(ran.rows).toEqual([
+			{
+				id: 1,
+				hired: new Date('2026-01-02T03:04:05.678Z'),
+				doc: { n: 9007199254740992 },
+			},
+		]);
+		expect(ran.types).toEqual([23, 1184, 3802]);
+		expect(ran.columns).toEqual(['id', 'hired', 'doc']);
+
+		const alias = 'a'.repeat(63);
+		const twice = await run(
+			`${WRITE}\nwith q as (employees | select id, name | where id = 9) q | select id as ${alias}x, name as ${alias}y!`,
+		);
+		expect(twice.ran.columns).toEqual([alias, alias]);
+		expect(twice.ran.types).toEqual([23, 25]);
+		expect(twice.ran.repeated).toEqual({
+			rows: [[9, 'new']],
+			texts: [['9', 'new']],
+		});
+	});
+
+	it('reports every statement, before and after the run', async () => {
+		const { send, run, scope } = await session();
+		const expected = {
+			sql: `SELECT employees.id FROM ${scope}.employees ORDER BY employees.id ASC`,
+			params: [],
+			hasWrites: true,
+			sequence: [
+				{
+					kind: 'mutation',
+					bindName: 'w',
+					sql: `INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id`,
+					params: [9, 'new', 1],
+				},
+				{
+					kind: 'query',
+					sql: `SELECT employees.id FROM ${scope}.employees ORDER BY employees.id ASC`,
+					params: [],
+				},
+			],
+			intent: { type: 'query', table: 'employees', hasOrderBy: true },
+		};
+		const [preview] = await send(PROGRAM);
+		expect(preview).toMatchObject({
+			type: 'query-result',
+			result: { ...expected, requiresConfirmation: true },
+		});
+		const { shown, ran } = await run(`${PROGRAM}!`);
+		expect(shown).toMatchObject(expected);
+		expect(ran).toMatchObject({ rowCount: 3, affectedRows: 1 });
+	});
+
+	it('shows a kept bind as an empty list, before and after the run', async () => {
+		const { send, scope } = await session();
+		const last = {
+			sql: 'WITH e(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false) SELECT e.id, e.name FROM e WHERE e.id > $1',
+			params: [1],
+		};
+		const expected = {
+			...last,
+			sequence: [
+				{
+					kind: 'query',
+					bindName: 'e',
+					sql: `SELECT employees.id, employees.name FROM ${scope}.employees WHERE employees.id < $1`,
+					params: [3],
+				},
+				{
+					kind: 'mutation',
+					bindName: 'w',
+					sql: `INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id`,
+					params: [9, 'new', 1],
+				},
+				{ kind: 'query', ...last },
+			],
+			intent: { type: 'query', table: 'e', hasWhere: true },
+		};
+		expect(await send(KEPT)).toMatchObject([
+			{ type: 'query-result', result: expected },
+		]);
+		expect(await send(`${KEPT}!`)).toMatchObject([
+			{ type: 'query-result', result: expected },
+			{
+				type: 'execution-result',
+				result: { rows: [{ id: 2, name: 'Bob' }] },
+				query: expected,
+			},
+		]);
+	});
+
+	it.each([
+		[
+			'a write',
+			"update employees set name = 'x' where id = 2",
+			{ type: 'update', table: 'employees', hasWhere: true },
+		],
+		[
+			'a set operation',
+			'employees | select id | intersect (w | select id)',
+			{ type: 'setOperation' },
+		],
+		[
+			'a with',
+			'with d as (departments | select id) employees | select id | where id > 1',
+			{ type: 'query', table: 'employees', hasWhere: true },
+		],
+	])('describes %s as the last statement', async (_name, last, intent) => {
+		const { send } = await session();
+		expect(await send(`${WRITE}\n${last}`)).toMatchObject([
+			{ type: 'query-result', result: { intent } },
+		]);
+	});
+
+	it('gives every statement in a report, and the next input its own index', async () => {
+		const { scope, result } = await commandLine(
+			'json',
+			() => [
+				`${KEPT.replaceAll('\n', ' \\\n')}!`,
+				PROGRAM.replace('\n', ' \\\n'),
+				'departments | select id | order by id',
+			],
+			'--- query: 1\ndb.success: true\n--- query: 3\ndb.success: true\nsql.matches: ^SELECT departments.id\n',
+		);
+		expect(result.status, result.stderr).toBe(0);
+		const report = JSON.parse(result.stdout);
+		expect(report.queries).toHaveLength(4);
+		expect(report.queries[1]).toMatchObject({
+			status: 'executed',
+			sql: 'WITH e(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false) SELECT e.id, e.name FROM e WHERE e.id > $1',
+			params: [1],
+			sequence: [
+				{
+					kind: 'query',
+					bindName: 'e',
+					sql: `SELECT employees.id, employees.name FROM ${scope}.employees WHERE employees.id < $1`,
+					params: [3],
+				},
+				{
+					kind: 'mutation',
+					bindName: 'w',
+					sql: `INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id`,
+					params: [9, 'new', 1],
+				},
+				{
+					kind: 'query',
+					sql: 'WITH e(id, name) AS (SELECT NULL::integer AS id, NULL::text AS name WHERE false) SELECT e.id, e.name FROM e WHERE e.id > $1',
+					params: [1],
+				},
+			],
+			rows: [{ id: 2, name: 'Bob' }],
+		});
+		expect(report.queries[2]).toMatchObject({
+			status: 'compiled',
+			sequence: [
+				{
+					kind: 'mutation',
+					bindName: 'w',
+					sql: `INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id`,
+					params: [9, 'new', 1],
+				},
+				{
+					kind: 'query',
+					sql: `SELECT employees.id FROM ${scope}.employees ORDER BY employees.id ASC`,
+					params: [],
+				},
+			],
+		});
+		expect(report.queries[2]).not.toHaveProperty('rows');
+		expect(report.queries[3]).toMatchObject({
+			status: 'executed',
+			rows: [{ id: 1 }, { id: 2 }],
+		});
+		expect(report.assertions).toMatchObject({ passed: 3, failed: 0 });
+	}, 60_000);
+
+	it('prints every statement, the empty list and the exact values', async () => {
+		const { scope, result } = await commandLine('text', (scope) => [
+			`!UPDATE ${scope}.employees SET doc = '{"n": 9007199254740993}' WHERE id = 1`,
+			PROGRAM.replace('\n', ' \\\n'),
+			KEPT.replaceAll('\n', ' \\\n'),
+			'.output csv',
+			"update employees set name = 'Ann' where id = 1 | select id, doc | bind w \\\nw | select id, doc!",
+		]);
+		expect(result.status, result.stderr).toBe(0);
+		expect(result.stdout).toContain(
+			`SQL:
+Statement 1 of 2, bind w:
+INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id
+
+Parameters: [9, "new", 1]
+
+Statement 2 of 2:
+SELECT employees.id FROM ${scope}.employees ORDER BY employees.id ASC
+
+The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.`,
+		);
+		expect(result.stdout).toContain(
+			`SQL:
+Statement 1 of 3, bind e:
+SELECT employees.id, employees.name FROM ${scope}.employees WHERE employees.id < $1
+
+Parameters: [3]
+
+Statement 2 of 3, bind w:
+INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id
+
+Parameters: [9, "new", 1]
+
+Statement 3 of 3:
+`,
+		);
+		expect(result.stdout).toContain(
+			`SQL:
+Statement 1 of 2, bind w:
+UPDATE ${scope}.employees SET name = $1 WHERE employees.id = $2 RETURNING employees.id AS id, employees.doc AS doc
+
+Parameters: ["Ann", 1]
+
+Statement 2 of 2:
+WITH w(id, doc) AS (SELECT NULL::integer AS id, NULL::jsonb AS doc WHERE false) SELECT w.id, w.doc FROM w
+
+The rows of a write, and of a bind kept from before a write, are not known before the run: the SQL shown reads them from an empty list.
+
+Rows: 1
+id,doc_n
+1,9007199254740993
+`,
+		);
+	}, 60_000);
+
+	it('prints the error of a program that fails', async () => {
+		const { result } = await commandLine('text', () => [
+			`${REFUSED.replace('\n', ' \\\n')}!`,
+		]);
+		expect(result.status).toBe(1);
+		expect(result.stdout).toContain(
+			'❌ Error: Database error: duplicate key value violates unique constraint "employees_pkey"',
+		);
+	}, 60_000);
+
+	it('counts the rows of every write of the program', async () => {
+		const { run, read, scope } = await session();
+		await read(`INSERT INTO ${scope}.many VALUES (1, 'a'), (2, 'b'), (3, 'c')`);
+		const { ran } = await run(
+			"update employees set name = 'x' where id < 3 | select id, tags | bind w\nmany | select id, name | where id = 3 or id in (w | select id) | bind s\ninsert into copies from s!",
+		);
+		expect(ran.error).toBeUndefined();
+		expect(ran).toMatchObject({
+			rows: [],
+			columns: [],
+			rowCount: 3,
+			affectedRows: 5,
+		});
+	});
+
+	it('reads more than 32 000 values of one bind, or of two', async () => {
+		const { run, read, scope } = await session();
+		await read(
+			`INSERT INTO ${scope}.many SELECT n, 'row ' || n FROM generate_series(1, 20000) n`,
+		);
+		const one = await run(
+			'insert into copies from many | select id, name | bind w\nw | select id, name!',
+		);
+		expect(one.ran.error).toBeUndefined();
+		expect(one.ran.rows).toHaveLength(20_000);
+		expect(one.ran.rows.filter(({ id, name }) => name !== `row ${id}`)).toEqual(
+			[],
+		);
+		const copied = one.ran.rows
+			.map(({ id }) => id)
+			.sort((a, b) => Number(a) - Number(b));
+		expect(copied.findIndex((id, index) => id !== index + 1)).toBe(-1);
+		await read(`UPDATE ${scope}.many SET id = id + 20000`);
+		const two = await run(
+			"update copies set name = 'x' where id > 0 | select id | bind a\nupdate many set name = 'y' where id > 0 | select id | bind b\na | select id | union all (b | select id)!",
+		);
+		expect(two.ran.error).toBeUndefined();
+		expect(two.ran.rows).toHaveLength(40_000);
+		const seen = two.ran.rows
+			.map(({ id }) => id)
+			.sort((a, b) => Number(a) - Number(b));
+		expect(seen.findIndex((id, index) => id !== index + 1)).toBe(-1);
+	});
+
+	it('sends a read bind inside the statement that reads it', async () => {
+		const { run, scope } = await session();
+		const insert = `INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id`;
+		const last = `WITH e AS (SELECT employees.id FROM ${scope}.employees WHERE employees.id = $1) SELECT e.id FROM e`;
+		const sent = await sentDuring(async () => {
+			const { shown, ran } = await run(
+				`${WRITE}\nemployees | select id | where id = 9 | bind e\ne | select id!`,
+			);
+			expect(ran.rows).toEqual([{ id: 9 }]);
+			expect(shown.sequence).toEqual([
+				{ kind: 'mutation', bindName: 'w', sql: insert, params: [9, 'new', 1] },
+				{
+					kind: 'query',
+					bindName: 'e',
+					sql: `SELECT employees.id FROM ${scope}.employees WHERE employees.id = $1`,
+					params: [9],
+				},
+				{ kind: 'query', sql: last, params: [9] },
+			]);
+		});
+		expect(sent).toEqual([insert, last]);
+	});
+
+	it('lists a read bind that nothing reads, and does not send it', async () => {
+		const { run, scope } = await session();
+		const sent = await sentDuring(async () => {
+			const { shown, ran } = await run(
+				`${WRITE}\nemployees | select id | bind e\ndepartments | select id | order by id!`,
+			);
+			expect(ran.rows).toEqual([{ id: 1 }, { id: 2 }]);
+			expect(shown.sequence?.map(({ bindName }) => bindName)).toEqual([
+				'w',
+				'e',
+				undefined,
+			]);
+		});
+		expect(sent).toEqual([
+			`INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id`,
+			`WITH e AS (SELECT employees.id FROM ${scope}.employees) SELECT departments.id FROM ${scope}.departments ORDER BY departments.id ASC`,
+		]);
+	});
+
+	it('uses the casing of the session for the preview and the run', async () => {
+		const { run, scope } = await session({ casing: 'snake_case' });
+		const { shown, ran } = await run(
+			"insert into people set id = 1, homeTown = 'Lyon' | select id | bind w\npeople | select homeTown!",
+		);
+		expect(shown.sql).toBe(`SELECT people.home_town FROM ${scope}.people`);
+		expect(ran.error).toBeUndefined();
+		expect(ran.rows).toEqual([{ home_town: 'Lyon' }]);
+		expect((await run('people | select homeTown')).ran.rows).toEqual(ran.rows);
+	});
+
+	it('sends nothing without the mark, or when execution is off', async () => {
+		const { send, events } = await session();
+		const sent = await sentDuring(async () => {
+			await send(KEPT);
+			expect(events()).toEqual(['query-result']);
+			await send('.exec off');
+			await send(`${KEPT}!`);
+			expect(events()).toEqual(['query-result']);
+		});
+		expect(sent).toEqual([]);
+	});
+
+	it('shows a program refused before the run once', async () => {
+		const { send, calls } = await session();
+		expect(await send(`${WRITE}\nemployees | select nope!`)).toEqual([
+			{
+				type: 'query-result',
+				result: expect.objectContaining({
+					error: expect.stringContaining("'nope'"),
+				}),
+			},
+		]);
+		expect(await calls()).toBe(0);
+	});
+
+	it('shows the rows once PostgreSQL has confirmed the commit', async () => {
+		const { send, events, ids, hold } = await session();
+		const commit = await hold('commit');
+		const run = send(`${PROGRAM}!`);
+		await commit.waiting();
+		expect(events()).toEqual(['query-result']);
+		expect(await ids()).toEqual([1, 2]);
+		await commit.release();
+		await run;
+		expect(events()).toEqual(['query-result', 'execution-result']);
+		expect(await ids()).toEqual([1, 2, 9]);
+	});
+
+	it.each([
+		[
+			'write',
+			REFUSED,
+			'duplicate key value violates unique constraint "employees_pkey"',
+			2,
+		],
+		[
+			'read',
+			`${WRITE}\nemployees | select id / (id - id) as ratio`,
+			'division by zero',
+			1,
+		],
+	])(
+		'undoes a program whose last %s fails, and runs the next',
+		async (_name, nql, error, writes) => {
+			const { run, ids, calls } = await session();
+			const { ran } = await run(`${nql}!`);
+			expect(ran).toMatchObject({ error, rows: [] });
+			expect(await calls()).toBe(writes);
+			expect(await ids()).toEqual([1, 2]);
+			expect((await run(`${PROGRAM}!`)).ran.rows).toEqual([
+				{ id: 1 },
+				{ id: 2 },
+				{ id: 9 },
+			]);
+		},
+	);
+
+	it.each([
+		['.begin', '.rollback', '.commit'],
+		['!BEGIN', '!ROLLBACK', '!COMMIT'],
+	])(
+		'runs in the transaction that %s opened',
+		async (begin, rollback, commit) => {
+			const { send, run, read, ids, scope } = await session();
+			const departments = () =>
+				read(`SELECT id FROM ${scope}.departments ORDER BY id`);
+			const earlier = `!INSERT INTO ${scope}.departments VALUES (3, 'new')`;
+			await send(begin);
+			await send(earlier);
+			expect((await run(`${PROGRAM}!`)).ran.rows).toHaveLength(3);
+			expect(await ids()).toEqual([1, 2]);
+			await send(rollback);
+			expect(await ids()).toEqual([1, 2]);
+			expect(await departments()).toEqual([[1], [2]]);
+
+			await send(begin);
+			await send(earlier);
+			expect((await run(`${REFUSED}!`)).ran.error).toBe(
+				'duplicate key value violates unique constraint "employees_pkey"',
+			);
+			await send(commit);
+			expect(await ids()).toEqual([1, 2]);
+			expect(await departments()).toEqual([[1], [2], [3]]);
+
+			await send(begin);
+			await send('!SELECT nope');
+			const sent = await sentDuring(async () =>
+				expect((await run(`${PROGRAM}!`)).ran.error).toBe(
+					'current transaction is aborted, commands ignored until end of transaction block',
+				),
+			);
+			expect(sent).toEqual([]);
+			expect((await run('departments | select id')).ran.error).toBe(
+				'current transaction is aborted, commands ignored until end of transaction block',
+			);
+			await send(rollback);
+			expect((await run(`${PROGRAM}!`)).ran.rows).toHaveLength(3);
+		},
+	);
+
+	it('leaves the transaction failed when a program of one statement fails', async () => {
+		const { send, run } = await session();
+		await send('.begin');
+		const { shown, ran } = await run(
+			'departments | select id | bind d\nupdate employees set id = 1 where id = 2 and dept_id in (d) | select id!',
+		);
+		expect(shown).not.toHaveProperty('sequence');
+		expect(ran.error).toBe(
+			'duplicate key value violates unique constraint "employees_pkey"',
+		);
+		expect((await run('departments | select id')).ran.error).toBe(
+			'current transaction is aborted, commands ignored until end of transaction block',
+		);
+		await send('.rollback');
+	});
+
+	it('refuses the program after the connection of the transaction is lost', async () => {
+		const { send, run, read, calls } = await session();
+		await send('.begin');
+		const { ran } = await run('!SELECT pg_backend_pid() AS pid');
+		await read(`SELECT pg_terminate_backend(${ran.rows[0]?.pid})`);
+		await run('!SELECT 1');
+		const refused = await run(`${PROGRAM}!`);
+		expect(refused.ran.error).toBe(
+			'PostgreSQL connection lost while dbsp held it: terminating connection due to administrator command. The transaction is lost: no statement runs before .rollback.',
+		);
+		expect(await calls()).toBe(0);
+		await send('.rollback');
+		expect((await run(`${PROGRAM}!`)).ran.rows).toHaveLength(3);
+	});
+
+	it('shows an error when PostgreSQL refuses the commit', async () => {
+		const { send, run, ids } = await session();
+		const { ran } = await run(`${UNKNOWN_KEY}!`);
+		expect(ran).toMatchObject({
+			error:
+				'insert or update on table "employees" violates foreign key constraint "employees_dept_id_fkey"',
+			rows: [],
+		});
+		expect(await ids()).toEqual([1, 2]);
+		await send('.begin');
+		const inside = await run(`${UNKNOWN_KEY}!`);
+		expect(inside.ran.error).toBeUndefined();
+		expect(inside.ran.rows).toEqual([{ id: 1 }, { id: 2 }, { id: 9 }]);
+		await send('.rollback');
+	});
+
+	it('shows an error when the connection is lost at the commit', async () => {
+		const { send, read, hold } = await session();
+		const commit = await hold('commit');
+		const run = send(`${PROGRAM}!`);
+		await read(`SELECT pg_terminate_backend(${await commit.waiting()})`);
+		expect((await run)[1]).toMatchObject({
+			type: 'execution-result',
+			result: {
+				error: 'terminating connection due to administrator command',
+				rows: [],
+			},
+		});
+	});
+
+	it.each([
+		['its own transaction', 'write', []],
+		['its own transaction', 'read', []],
+		['its own transaction', 'with', []],
+		['its own transaction', 'kept read', []],
+		['its own transaction', 'read of the bind', []],
+		['its own transaction', 'commit', []],
+		['the transaction of the user', 'write', ['.begin']],
+		['the transaction of the user', 'read', ['.begin']],
+	] as const)(
+		'stops a program in %s before its %s when the session is closed',
+		async (_name, last, before) => {
+			const { engine, send, ids, hold, scope } = await session();
+			for (const input of before) await send(input);
+			const following = {
+				write: 'insert into employees set id = 10, dept_id = 1',
+				read: 'employees | select id | order by id',
+				with: 'with e as (employees | select id) e | select id',
+				'kept read':
+					"employees | select id | bind e\nupdate employees set name = 'x' where id = 1 | select id | bind x\ne | select id",
+				'read of the bind': 'w | select id',
+				commit: undefined,
+			}[last];
+			const program =
+				following === undefined
+					? `departments | select id | bind d\n${WRITE}`
+					: `${WRITE}\n${following}`;
+			const statement = await hold('statement');
+			const sent = await sentDuring(async () => {
+				const run = send(`${program}!`);
+				await statement.waiting();
+				const closed = engine.destroy();
+				await statement.release();
+				await closed;
+				expect((await run)[1]).toMatchObject({
+					result: { error: 'The connection is closed' },
+				});
+			});
+			expect(sent).toEqual([
+				`${last === 'commit' ? `WITH d AS (SELECT departments.id FROM ${scope}.departments) ` : ''}INSERT INTO ${scope}.employees (id, name, dept_id) VALUES ($1, $2, $3) RETURNING employees.id AS id`,
+			]);
+			expect(await ids()).toEqual([1, 2]);
+		},
+	);
+
+	it.each([
+		[
+			'before the write',
+			`arrivals | select id | bind a\n${WRITE}\na | select id`,
+			0,
+		],
+		['after the write', `${WRITE}\narrivals | select id`, 1],
+	])(
+		'keeps nothing when the session is closed during a read %s',
+		async (_name, program, writes) => {
+			const { engine, send, read, ids, calls, scope } = await session();
+			const other = await (await getTestPool()).connect();
+			try {
+				await other.query(`BEGIN; LOCK TABLE ${scope}.arrivals`);
+				const sent = await sentDuring(async () => {
+					const run = send(`${program}!`);
+					await vi.waitFor(
+						async () =>
+							expect(
+								await read(
+									`SELECT 1 FROM pg_locks WHERE NOT granted AND relation = '${scope}.arrivals'::regclass`,
+								),
+							).toHaveLength(1),
+						10_000,
+					);
+					const closed = engine.destroy();
+					await other.query('ROLLBACK');
+					await closed;
+					expect((await run)[1]).toMatchObject({
+						result: { error: 'The connection is closed' },
+					});
+				});
+				expect(sent).toHaveLength(writes);
+				expect(await calls()).toBe(writes);
+				expect(await ids()).toEqual([1, 2]);
+			} finally {
+				other.release();
+			}
+		},
+	);
+
+	it('gives the plan of one statement as its refusal says', async () => {
+		const { send, run, calls } = await session();
+		await send('.explain on');
+		expect(await send(`${PROGRAM}!`)).toHaveLength(1);
+		await send('.explain off');
+		const [shown] = await send(PROGRAM);
+		if (shown?.type !== 'query-result') throw new Error('Expected a result');
+		const plan = `EXPLAIN (GENERIC_PLAN) ${shown.result.sequence?.[0]?.sql}`;
+		expect((await run(`!${plan}`)).ran.rows[0]).toEqual({
+			'QUERY PLAN': expect.stringMatching(/^Insert on employees /),
+		});
+		await send('.sql');
+		expect((await run(plan)).ran.rows[0]).toEqual({
+			'QUERY PLAN': expect.stringMatching(/^Insert on employees /),
+		});
+		expect(await calls()).toBe(0);
+	});
+
+	it.each([
+		{
+			name: 'an array with a NULL under array_nulls = off',
+			settings: '-c array_nulls=off',
+			nql: "update employees set name = 'x' where id = 1 | select id, tags | bind w\nw | select id, tags!",
+			error:
+				'invalid input syntax for type integer: "NQL binding w.tags: PostgreSQL did not replay the returned native array; array_nulls=off; bytes=8"',
+		},
+		{
+			name: 'a date in another style than ISO',
+			settings: '-c DateStyle=SQL',
+			nql: "update employees set name = 'x' where id = 1 | select id, hired | bind w\nw | select id, hired!",
+			error:
+				"Invalid NQL binding w.hired: the DateStyle of the session is not ISO, so a later statement can read another date. Run SET datestyle = 'ISO', or leave this column out of the bind",
+		},
+		{
+			name: 'an array read before a write with an order and a lock',
+			settings: '',
+			nql: "update employees set name = 'x' where id = 1 | select id | bind w\nemployees | select id, tags | order by id | limit 1 | for update | bind e\nupdate employees set name = 'y' where id = 2 | select id | bind x\ne | select id, tags!",
+			error:
+				'Invalid NQL binding e.tags: cannot preserve the result order of a row-locking producer',
+		},
+		{
+			name: 'an array without a binary form',
+			settings: '',
+			nql: "update employees set name = 'x' where id = 1 | select id | bind n\nupdate rights set id = 2 where id = 1 | select id, acl | bind w\nw | select id, acl!",
+			error:
+				'Invalid NQL binding w.acl: the PostgreSQL array element type lacks a binary send function',
+		},
+	])(
+		'refuses $name and undoes the program',
+		async ({ settings, nql, error }) => {
+			const { run, read, scope } = await session({ settings });
+			await read(
+				`UPDATE ${scope}.employees SET tags = ARRAY['a', NULL], hired = '2026-01-02 03:04:05+00' WHERE id = 1`,
+			);
+			const { ran } = await run(nql);
+			expect(ran.error).toBe(error);
+			expect(ran.rows).toEqual([]);
+			expect(
+				await read(`SELECT name FROM ${scope}.employees WHERE id = 1`),
+			).toEqual([['Ada']]);
+			expect(await read(`SELECT id FROM ${scope}.rights`)).toEqual([[1]]);
+		},
+	);
 });

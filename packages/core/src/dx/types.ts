@@ -45,7 +45,11 @@ export type {
 	PaginateOptions,
 	StreamOptions,
 } from './pagination-types.js';
-export type { DumpMetaInput, QueryBuilder } from './query-builder-types.js';
+export type {
+	AnyQueryBuilder,
+	DumpMetaInput,
+	QueryBuilder,
+} from './query-builder-types.js';
 
 // ============================================================================
 // Expression & Column Types
@@ -72,6 +76,7 @@ export interface ExpressionSpec {
  *
  * @typeParam TAlias - The string literal type of the alias
  * @typeParam TValue - The value type (defaults to unknown)
+ * @internal
  */
 export interface AliasedExprColumn<TAlias extends string, TValue = unknown>
 	extends ExpressionSpec {
@@ -89,14 +94,47 @@ export type ProjectionEntry<TResult> =
 	| ColumnRef<string, string, unknown>
 	| RefDefinition;
 
+/** `all`: not called; `none`: `columns([])`; `some`: columns or expressions. */
+/** `'star'`: outputs that the type cannot list, from a star or an alias in a variable. `'every'`: a list that names each column of the table. */
+export type Projection = 'all' | 'none' | 'some' | 'every' | 'star';
+
 /**
  * What a query reads: the name of its table and the full row of that table.
  * A projection replaces the row of the result, never the source.
+ * @internal
  */
-export type RowSource<TTable extends string = string, TRow = unknown> = {
+export interface RowSource<
+	TTable extends string = string,
+	TRow = unknown,
+	TNames extends string = string,
+	TRanges = any,
+	TDb = unknown,
+	TProjection extends Projection = any,
+	TOuter = unknown,
+	TOutputs extends string = string,
+	TAliases extends string = any,
+	TGrouped = any,
+	TAggregates = any,
+> {
 	readonly table: TTable;
 	readonly row: TRow;
-};
+	/** The unqualified names of the table read. */
+	readonly names: TNames;
+	/** The qualified names of the ranges this type knows. */
+	readonly ranges: TRanges;
+	readonly db: TDb;
+	/** Which columns `columns()` chose. */
+	readonly projection: TProjection;
+	readonly outer: TOuter;
+	/** The names the projection gives to its outputs. */
+	readonly outputs: TOutputs;
+	/** The table and aliases, each readable as a whole row. */
+	readonly aliases: TAliases;
+	/** The columns given to `groupBy()`, names or references. */
+	readonly grouped: TGrouped;
+	/** The keys the aggregates add to the row. */
+	readonly aggregates: TAggregates;
+}
 
 /** `T` when it is one known name; `never` for `string`, a pattern or a union. */
 type OneName<T> = [T] extends [string]
@@ -137,7 +175,11 @@ type EveryColumn = typeof EVERY_COLUMN;
  */
 type EntryKey<TSource extends RowSource, E> = E extends string
 	? E extends keyof TSource['row']
-		? E
+		? E extends '*'
+			? string extends keyof TSource['row']
+				? EveryColumn
+				: E
+			: E
 		: KnownName<E> extends null
 			? EveryColumn | null
 			: EveryColumn
@@ -282,6 +324,9 @@ type CoalescedValue<
 > = TFields extends unknown
 	?
 			| NonNullable<TRow[TFields[number] & keyof TRow]>
+			| ([Exclude<TFields[number], keyof TRow>] extends [never]
+					? never
+					: unknown)
 			| (number extends TFields['length']
 					? null extends TRow[TFields[number] & keyof TRow]
 						? null

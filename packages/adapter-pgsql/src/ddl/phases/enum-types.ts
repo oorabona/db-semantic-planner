@@ -8,6 +8,7 @@
  */
 
 import { assertDeclaredEnumMapIdentity } from '@dbsp/core/internal';
+import type { EnumIR } from '@dbsp/types';
 import { sqlStringLiteral } from '../../sql-string-literal.js';
 import { type PhaseContext, sup } from './types.js';
 import { qualifyEnumType, validateEnumLabel } from './utils.js';
@@ -29,15 +30,19 @@ export function generateEnumTypesPhase(ctx: PhaseContext): string[] {
 	assertDeclaredEnumMapIdentity(schema.enums);
 	const statements: string[] = [];
 	for (const [, enumDef] of schema.enums) {
-		const enumName = qualifyEnumType(enumDef, schemaName);
-		// Validate each enum value against NUL/control-char injection before emission
-		const values = enumDef.values
-			.map((v) => {
-				validateEnumLabel(v, 'enum value');
-				return sqlStringLiteral(v);
-			})
-			.join(', ');
-		statements.push(`CREATE TYPE ${enumName} AS ENUM (${values});`);
+		statements.push(createEnumSQL(enumDef, schemaName));
 	}
 	return statements;
+}
+
+export function createEnumSQL(enumDef: EnumIR, schemaName?: string): string {
+	const enumName = qualifyEnumType(enumDef, schemaName);
+	// Validate each enum value against NUL/control-char injection before emission
+	const values = enumDef.values
+		.map((v) => {
+			validateEnumLabel(v, 'enum value');
+			return sqlStringLiteral(v);
+		})
+		.join(', ');
+	return `CREATE TYPE ${enumName} AS ENUM (${values});`;
 }

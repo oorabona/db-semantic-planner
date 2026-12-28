@@ -1376,17 +1376,11 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 
 		it('refuses a column that only the table has', () => {
 			expect(() => ranked(eq('score', 7))).toThrow(
-				new Error(
-					"Local relation 'author' does not project expression column 'score'.",
-				),
+				new Error("CTE 'users' does not project column 'score'."),
 			);
 			expect(() =>
 				ranked(inSubquery('id', subquery('users').select('score'))),
-			).toThrow(
-				new Error(
-					"Local relation 'users_subq_1' does not project expression column 'score'.",
-				),
-			);
+			).toThrow(new Error("CTE 'users' does not project column 'score'."));
 		});
 
 		it('refuses in plan() a column that the declared table lacks', () => {
@@ -1396,11 +1390,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 					.columns(['id'])
 					.include('author', author(eq('rank', 7)))
 					.plan(),
-			).toThrow(
-				new Error(
-					"Declared column 'users.rank' is absent from the physical model.",
-				),
-			);
+			).toThrow(new Error("Table 'users' has no column 'rank'."));
 		});
 
 		it('sends the column of a joined SELECT * as written', () => {
@@ -1464,9 +1454,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				params: [7, [1], [7]],
 			});
 			expect(() => read(eq('batch.score', 7))).toThrow(
-				new Error(
-					"Local relation 'batch' does not project expression column 'score'.",
-				),
+				new Error("Batch 'batch' has no column 'score'."),
 			);
 		});
 	});

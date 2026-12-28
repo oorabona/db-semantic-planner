@@ -38,6 +38,7 @@ import {
 	isKnownNativeArrayType,
 } from '../../column-array-null-guard.js';
 import { arrayAssignmentBaseType } from '../../db-type.js';
+import { bindJsonCastDocument } from '../../json-array-cells.js';
 import { createParamRef } from '../../param-ref.js';
 import { escapeDiagnosticText, validateIdentifier } from '../../validate.js';
 import type {
@@ -190,6 +191,13 @@ export function compileSelectedExpression(
 						? expressionWholeRowRef(leftColumn.slice(0, -2), ctx, true)
 						: compileExpressionIntent(i.left, ctx, state);
 			const rightNode = compileExpressionIntent(i.right, ctx, state);
+			const json = ctx.compilerDialect?.compileJsonOperator?.(
+				operator,
+				leftNode,
+				rightNode,
+				state.parameters,
+			);
+			if (json) return json;
 			const wholeRow =
 				leftColumn !== undefined &&
 				(!leftColumn.includes('.') || leftColumn.endsWith('.*'));
@@ -328,6 +336,7 @@ export function compileSelectedExpression(
 			// are not yet supported and will be rejected.
 			validateTypeName(typeName);
 			const argNode = compileExpressionIntent(i.expr, ctx, state);
+			bindJsonCastDocument(argNode, typeName, state.parameters);
 			const cast = typeCast(argNode, typeName);
 			return 'ParamRef' in argNode && isKnownNativeArrayType(typeName)
 				? guardTypedArrayValue(

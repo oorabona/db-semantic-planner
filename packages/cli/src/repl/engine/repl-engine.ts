@@ -5,15 +5,20 @@
  * No React/Ink dependency — usable by interactive REPL, batch mode, tests.
  */
 
-import { showIncludedValues } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR } from '@dbsp/core';
 import { NqlLexer } from '@dbsp/nql';
+import type { ResolvedCondition } from '@dbsp/types';
 import { getResolvedIncludeNode } from '@dbsp/types/internal';
 import {
 	config as appConfig,
 	isValidTableOption,
 	TABLE_OPTIONS,
 } from '../../config.js';
+import {
+	dropLeadingComments,
+	NO_LINE,
+	unfinishedStatementError,
+} from '../batch-internals.js';
 import {
 	CompletionProvider,
 	enhanceErrorWithSuggestion,
@@ -24,6 +29,7 @@ import {
 	getDatabaseName,
 } from '../db-connection.js';
 import { type BatchState, processDotCommand } from '../dot-commands.js';
+import { showIncluded } from '../exact-values.js';
 import { getModeWarning, parseInputMode } from '../mode-escape.js';
 import { compileNqlToSql } from '../nql-executor.js';
 import type { QueryResult } from '../types.js';
@@ -49,23 +55,11 @@ const DIALECT_STRATEGIES: Record<string, readonly string[]> = {
 	duckdb: ['auto', 'join', 'cte', 'json_agg'],
 };
 
-/**
- * Check if the last character of the input is inside a single-quoted string literal.
- * NQL uses SQL-style single quotes; escaped quotes are '' (doubled).
- */
-export function isInsideStringLiteral(input: string): boolean {
-	let inString = false;
-	for (let i = 0; i < input.length - 1; i++) {
-		if (input[i] === "'") {
-			if (inString && i + 1 < input.length - 1 && input[i + 1] === "'") {
-				i++; // skip escaped quote ''
-			} else {
-				inString = !inString;
-			}
-		}
-	}
-	return inString;
-}
+const NO_PLAN_OF_A_PROGRAM =
+	'The statements of this program run one after the other, so there is no single plan for them. ' +
+	'For the plan of one of them, on PostgreSQL 16 or later: turn explain mode off with .explain off, ' +
+	'enter the program without ! to see its SQL, then send EXPLAIN (GENERIC_PLAN) and the SQL of that statement ' +
+	'as raw SQL, after ! or in .sql mode.';
 
 type TableConfigKey = keyof typeof TABLE_OPTIONS;
 
@@ -123,7 +117,6 @@ export class ReplEngine {
 	private dbConnection: DbConnection | null = null;
 	private completionProvider: CompletionProvider;
 	private databaseUrl: string | undefined;
-	private continuationBuffer = '';
 	private readonly engineDotHandlers: Map<string, (arg: string) => void>;
 
 	constructor(config: EngineConfig) {
@@ -236,36 +229,26 @@ export class ReplEngine {
 	 * Handles dot commands, raw SQL, and NQL queries.
 	 */
 	async submit(input: string): Promise<void> {
-		const trimmed = input.trim();
+		const statement = dropLeadingComments(input);
+		if (!statement) return;
 
-		// Blank line or comment — flush continuation buffer (separator) and skip
-		if (!trimmed || trimmed.startsWith('#')) {
-			this.continuationBuffer = '';
+		if (statement.endsWith('\\')) {
+			this.emit({
+				type: 'error',
+				message: unfinishedStatementError(NO_LINE),
+			});
 			return;
 		}
-
-		// Backslash continuation: accumulate and wait for next line
-		if (trimmed.endsWith('\\')) {
-			this.continuationBuffer +=
-				(this.continuationBuffer ? '\n' : '') + trimmed.slice(0, -1);
-			return;
-		}
-
-		// Merge continuation buffer with current line
-		const merged = this.continuationBuffer
-			? `${this.continuationBuffer}\n${trimmed}`
-			: trimmed;
-		this.continuationBuffer = '';
 
 		// --- Dot commands ---
-		if (merged.startsWith('.')) {
-			await this.processDotCommand(merged);
+		if (statement.startsWith('.')) {
+			await this.processDotCommand(statement);
 			return;
 		}
 
 		// --- Query execution ---
 		const { content, isRawSql, escaped } = parseInputMode(
-			merged,
+			statement,
 			this.state.mode,
 		);
 
@@ -285,6 +268,11 @@ export class ReplEngine {
 		} else {
 			await this.handleNql(content);
 		}
+	}
+
+	/** Whether closing now could lose writes that no COMMIT has kept. */
+	async mayHoldUncommittedWrites(): Promise<boolean> {
+		return (await this.dbConnection?.mayHoldUncommittedWrites()) ?? false;
 	}
 
 	/** Cleanup resources. */
@@ -694,19 +682,20 @@ export class ReplEngine {
 
 		try {
 			const trimmed = content.trim();
-			// A terminal bang must be outside NQL strings and comments.
+			// The lexer reads a bang inside a string or a comment as part of it, and
+			// reports one outside of them, because NQL has no such token.
 			const hasBangSuffix =
 				trimmed.endsWith('!') &&
-				!isInsideStringLiteral(trimmed) &&
 				NqlLexer.tokenize(trimmed).errors.some(
 					({ offset }) => offset === trimmed.length - 1,
 				);
 			const nqlContent = hasBangSuffix ? trimmed.slice(0, -1).trim() : content;
 
-			const result = await compileNqlToSql(nqlContent, this.model, {
+			const options = {
 				...(this.state.schemaName ? { schemaName: this.state.schemaName } : {}),
 				...(this.state.dbCasing ? { dbCasing: this.state.dbCasing } : {}),
-			});
+			};
+			const result = await compileNqlToSql(nqlContent, this.model, options);
 
 			const endsWithRead =
 				result.intentType === 'query' || result.intentType === 'setOperation';
@@ -714,6 +703,8 @@ export class ReplEngine {
 			const isDryRun = isMutation && !hasBangSuffix;
 
 			const explain = endsWithRead && this.state.explainMode;
+			if (explain && result.sequence !== undefined)
+				throw new Error(NO_PLAN_OF_A_PROGRAM);
 			const finalSql = explain ? `EXPLAIN ${result.sql}` : result.sql;
 
 			let planInfo = '';
@@ -738,11 +729,16 @@ export class ReplEngine {
 			this.emit({ type: 'query-result', result: queryResult });
 
 			if (this.shouldExecuteQuery(isMutation, isDryRun) && this.dbConnection) {
-				const execResult = await this.dbConnection.executeRaw(
-					finalSql,
-					result.params,
-				);
-				showIncludedValues(execResult.rows, result.includePayloads);
+				const execResult =
+					result.sequence === undefined
+						? await this.dbConnection.executeRaw(finalSql, result.params)
+						: await this.dbConnection.executeProgram(
+								nqlContent,
+								this.model,
+								options,
+							);
+				if (result.sequence === undefined)
+					showIncluded(execResult, result.includePayloads);
 				this.emit({
 					type: 'execution-result',
 					result: execResult,
@@ -781,12 +777,36 @@ export class ReplEngine {
 				node.targetRange.table,
 				...includeTables(node.children),
 			]);
+		/** Adds the tables of the relation predicates of a condition, not those in its subqueries. */
+		const addConditionTables = (
+			condition: ResolvedCondition | undefined,
+			tables: Set<string>,
+		): Set<string> => {
+			switch (condition?.kind) {
+				case 'and':
+				case 'or':
+					for (const part of condition.conditions)
+						addConditionTables(part, tables);
+					break;
+				case 'not':
+					addConditionTables(condition.condition, tables);
+					break;
+				case 'relation':
+					for (const { from, to } of condition.hops)
+						tables.add(from.table).add(to.table);
+					for (const { range } of condition.joins) tables.add(range.table);
+					addConditionTables(condition.predicate, tables);
+					break;
+			}
+			return tables;
+		};
 		return {
 			sql: finalSql,
 			params: nqlResult.params,
 			intent: nqlResult.intent,
 			...(nqlResult.hasWrites && {
 				hasWrites: nqlResult.hasWrites,
+				...(nqlResult.sequence && { sequence: nqlResult.sequence }),
 				...(isDryRun && { requiresConfirmation: true }),
 			}),
 			plan: {
@@ -808,6 +828,7 @@ export class ReplEngine {
 							? [
 									pr.execution.rootRange.table,
 									...includeTables(pr.execution.includes),
+									...addConditionTables(pr.execution.where, new Set()),
 								]
 							: []),
 					]),

@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import {
+	caseWhen,
+	count,
 	createOrm,
 	eq,
 	exists,
 	existsSubquery,
+	literal,
 	not,
 	notExists,
 	type OrmInstance,
@@ -290,6 +293,59 @@ describe('a relation name reads the rows of its own foreign key', () => {
 				reviewer: { ...ann, department: sales },
 			},
 		]);
+	});
+
+	// Its table `employees` has the name of the relation that owns the project.
+	it('filters by the relation of a typed ref, whatever else joins its table', async () => {
+		const typed: any = createOrm({
+			schema: schema({
+				employees: { id, name: 'text' },
+				projects: {
+					id,
+					owner_id: ref('employees', { as: 'employees', inverse: 'owned' }),
+					reviewer_id: ref('employees', { as: 'reviewer', inverse: 'seen' }),
+				},
+			}),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const byAnn = eq(typed.tables.projects.employees.name, 'Ann');
+		// Ann owns project 1 and reviews project 2.
+		for (const join of [{}, { as: 'employees' }]) {
+			const read = () => typed.select('projects').join('reviewer', join);
+			expect(await read().columns(['id']).where(byAnn).all()).toEqual([
+				{ id: 1 },
+			]);
+			expect(
+				await read()
+					.columns(['id'])
+					.count('id', 'n')
+					.groupBy(['id'])
+					.having(byAnn)
+					.all(),
+			).toEqual([{ id: 1, n: 1n }]);
+			expect(
+				await read()
+					.columns([
+						'id',
+						caseWhen(byAnn, literal('yes')).else(literal('no')).as('own'),
+					])
+					.orderBy('id')
+					.all(),
+			).toEqual([
+				{ id: 1, own: 'yes' },
+				{ id: 2, own: 'no' },
+			]);
+			expect(
+				await read()
+					.columns(['id', count('id').filter(byAnn).as('n')])
+					.groupBy(['id'])
+					.orderBy('id')
+					.all(),
+			).toEqual([
+				{ id: 1, n: 1n },
+				{ id: 2, n: 0n },
+			]);
+		}
 	});
 
 	it('sends no write whose condition names no relation', async () => {

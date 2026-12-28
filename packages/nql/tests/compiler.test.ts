@@ -558,16 +558,13 @@ describe('NQL Compiler - ORDER BY Clauses', () => {
 		expect(query.orderBy![1]!.direction).toBe('desc');
 	});
 
-	it('compiles order by with expression (regression: bug 4)', () => {
-		const result = compileNql('products | order by price * qty desc');
-		const query = result.query!;
-
-		expect(query.orderBy).toHaveLength(1);
-		const orderBy = query.orderBy![0] as OrderByIntent;
-		// Expression should be compiled to SQL string, not empty
-		expect(orderBy.field).toBeTruthy();
-		expect(orderBy.field).toContain('*'); // contains the multiplication
-		expect(orderBy.direction).toBe('desc');
+	it('refuses an expression in order by by naming it (#2009)', () => {
+		expect(() => compileNql('products | order by price * qty desc')).toThrow(
+			expect.objectContaining({
+				message:
+					"Compile error: order by takes a column, and 'price * qty' is an arithmetic expression. Compute it as a named output of a query, bind it with '| bind <name>', and use its name in a following '<name> | ...'.",
+			}),
+		);
 	});
 });
 
@@ -913,16 +910,17 @@ describe('NQL Compiler - Bug Fixes', () => {
 		expect(select.type).toBe('expressions');
 		expect(select.columns.length).toBe(1);
 
-		const col = select.columns[0]!;
-		expect(col.kind).toBe('aggregate');
-		if (col.kind === 'aggregate') {
-			expect(col.function).toBe('sum');
-			// field should be the SQL expression "(price * qty)", not "*"
-			expect(col.field).not.toBe('*');
-			expect(col.field).toContain('price');
-			expect(col.field).toContain('qty');
-			expect(col.field).toContain('*'); // multiplication operator
-		}
+		// The aggregate is a function of the expression, not of a column (#2009).
+		expect(select.columns).toEqual([
+			{
+				kind: 'function',
+				name: 'sum',
+				args: [
+					{ kind: 'arithmetic', left: 'price', operator: '*', right: 'qty' },
+				],
+				as: 'total_value',
+			},
+		]);
 	});
 
 	it('keeps count() as COUNT(*)', () => {
@@ -1843,6 +1841,7 @@ describe('NQL Compiler - SPEC-002: Cross-Table Relation Filters', () => {
 				kind: 'fieldRef',
 				column: 'id',
 				scope: 'outer',
+				row: 1,
 			} satisfies FieldRef);
 		});
 
@@ -1872,7 +1871,52 @@ describe('NQL Compiler - SPEC-002: Cross-Table Relation Filters', () => {
 				kind: 'fieldRef',
 				column: 'id',
 				scope: 'outer',
-				alias: 't',
+				row: 1,
+			} satisfies FieldRef);
+		});
+
+		it.each([
+			// A quantifier without an alias counts as a row too.
+			['some(teams as t, some(members, t.id = 1))', { field: 'id', row: 1 }],
+			[
+				'some(teams as t, some(members, some(badges, t.id = 1)))',
+				{ field: 'id', row: 2 },
+			],
+			['some(teams as t, id = 1)', { field: 'id', row: 1 }],
+			['some(teams as t, t.id = 1)', { field: 'id' }],
+			['some(teams as t, t.owner.id = 1)', { field: 'owner.id', row: 0 }],
+			[
+				'some(teams as t, owner.id = 1)',
+				{ field: 'owner.id', row: 1, rowByName: true },
+			],
+		])(
+			'carries the row of the tested name, not its alias: %s',
+			(where, name) => {
+				let inner = compileNql(`departments | where ${where}`).query!.where as
+					| WhereRelationFilterIntent
+					| WhereComparisonIntent;
+				while (inner.kind === 'relationFilter')
+					inner = inner.where as typeof inner;
+				expect(inner).toEqual({
+					kind: 'comparison',
+					operator: 'eq',
+					value: 1,
+					...name,
+				});
+			},
+		);
+
+		it('counts the rows to a compared name through a quantifier without an alias', () => {
+			const outer = compileNql(
+				'departments | where some(teams as t, some(members, some(badges as b, b.id > t.id)))',
+			).query!.where as WhereRelationFilterIntent;
+			const members = outer.where as WhereRelationFilterIntent;
+			const badges = members.where as WhereRelationFilterIntent;
+			expect((badges.where as WhereComparisonIntent).value).toEqual({
+				kind: 'fieldRef',
+				column: 'id',
+				scope: 'outer',
+				row: 2,
 			} satisfies FieldRef);
 		});
 
@@ -1922,6 +1966,7 @@ describe('NQL Compiler - SPEC-002: Cross-Table Relation Filters', () => {
 				kind: 'fieldRef',
 				column: 'createdAt',
 				scope: 'outer',
+				row: 1,
 			} satisfies FieldRef);
 		});
 	});

@@ -1,0 +1,1809 @@
+import { isDeepStrictEqual } from 'node:util';
+import {
+	type AdapterCompilerDeps,
+	type CompilerDialect,
+	compileCteQueryEnvelope,
+	compileSelect,
+	defaultFkDerivation,
+	finalizeEnvelope,
+	funcCall,
+	queryLocal,
+	sqlColumnRef,
+} from '@dbsp/adapter-pgsql/internal';
+import { InvalidOperationError } from '@dbsp/core';
+import {
+	getRelationalReadPolicy,
+	isRewrittenSubqueryPredicate,
+	SQLITE_CAPABILITIES,
+} from '@dbsp/core/internal';
+import {
+	type ColumnIR,
+	type CompiledQuery,
+	type CompileOptions,
+	type CteQueryIntent,
+	type ModelIR,
+	NotYetSupportedError,
+	type PlanReport,
+	type QueryIntent,
+	type ResolvedColumnOperand,
+	type ResolvedCondition,
+	type ResolvedExpression,
+	type ResolvedNestedSelect,
+	type ResolvedProjection,
+	type ResolvedRange,
+	type ResolvedRhs,
+	type ResolvedSubqueryBody,
+	type SelectExecution,
+} from '@dbsp/types';
+import type { ResolvedRelationPath } from '@dbsp/types/internal';
+import {
+	type ColumnLookup,
+	lowerSqliteAggregateCondition,
+	outputName,
+	qualifySqliteAggregateArgument,
+	referenceFields,
+	requireSqliteGrouping,
+	sqliteAggregate,
+	sqliteAggregateName,
+} from './aggregate-read.js';
+import {
+	hasResolvedComputedValue,
+	isComputedReadIntent,
+	isInt32CountCast,
+	sqliteComputedRead,
+} from './computed-read.js';
+import {
+	sqliteCompilerDialect,
+	sqliteJsonbFunctions,
+	sqliteJsonbKey,
+	sqliteJsonbOperand,
+} from './dialect.js';
+import {
+	checkJsonExpressionCondition,
+	checkJsonTextOperand,
+	isJsonSqlNullTest,
+	jsonExpressionType,
+	refuseJsonDocumentComparison,
+	refuseListPredicate,
+} from './json-expressions.js';
+import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
+import { rankSqliteSelect } from './ranked-read.js';
+import {
+	type SqliteReadOutput,
+	type SqliteReadProjection,
+	withSqliteReadOptions,
+} from './read.js';
+import {
+	checkSqliteCompileSchema,
+	checkSqliteExpressions,
+} from './refusals.js';
+import {
+	classifySqliteColumn,
+	type SqliteColumnType,
+} from './values/column-type.js';
+import { encodeSqliteOperand } from './values/encode.js';
+
+export function deferredRead(construct: string, rewrite?: string): never {
+	const error = new NotYetSupportedError(construct, 'SQLite read', 2222);
+	if (rewrite) error.message += ` ${rewrite}`;
+	throw error;
+}
+
+export function deferredWrite(construct: string): never {
+	throw new NotYetSupportedError(construct, 'SQLite operation', 2223);
+}
+
+function columnFromTable(
+	field: string,
+	source: SqliteReadProjection['table'],
+): ColumnIR {
+	const prefix = `${source.name}.`;
+	const declaration =
+		source.columns.find((entry) => entry.name === field) ??
+		(field.startsWith(prefix)
+			? source.columns.find(
+					(entry) => entry.name === field.slice(prefix.length),
+				)
+			: undefined);
+	return (
+		declaration ??
+		deferredRead(
+			`Reference to "${field}" outside the declared columns of "${source.name}"`,
+		)
+	);
+}
+
+function compilerDeps(
+	options: CompileOptions | undefined,
+): AdapterCompilerDeps {
+	const model = options?.model;
+	if (!model)
+		throw new Error(
+			'Compile SQLite queries through an ORM with a declared table.',
+		);
+	return {
+		model,
+		declaredNames: sqliteDeclaredNames(model),
+		...(options?.defaultFilters && { defaultFilters: options.defaultFilters }),
+		schemaName: 'main',
+		dbCasing: 'preserve',
+		defaultPk: 'id',
+		deriveFk: defaultFkDerivation,
+		dialectCapabilities: SQLITE_CAPABILITIES,
+		compilerDialect: sqliteCompilerDialect,
+	};
+}
+
+type ResolveColumn = (operand: ResolvedColumnOperand) => ColumnIR;
+
+function computedPredicateValue(
+	expression: ResolvedRhs | undefined,
+	resolveColumn: ResolveColumn,
+): boolean {
+	return hasResolvedComputedValue(expression, (value) => {
+		const operand = value.kind === 'ref' ? value.operand : value;
+		if (operand.kind !== 'column' && operand.kind !== 'outerRef') return false;
+		const type = classifySqliteColumn(resolveColumn(operand));
+		return type.kind === 'integer' && type.bits === 32;
+	});
+}
+
+function refuseComputedSubquery(): never {
+	return deferredRead(
+		'Computed predicate in a subquery body',
+		'Use a declared-column predicate in the subquery, or compute the predicate in a separate read.',
+	);
+}
+
+function checkComparison(
+	column: ColumnIR,
+	ordered: boolean,
+): SqliteColumnType['kind'] {
+	const { kind } = classifySqliteColumn(column);
+	if (kind === 'json' || kind === 'jsonb') refuseJsonDocumentComparison();
+	if (kind === 'list') refuseListPredicate();
+	if (kind === 'decimal') {
+		deferredRead(
+			`Comparison or ordering of decimal column "${column.name}"`,
+			ordered
+				? 'Project the decimal values and sort them in your application, or order by a different column.'
+				: 'Project the decimal values and compare them in your application, or compare a different column.',
+		);
+	}
+	if (ordered && (kind === 'bytes' || kind === 'boolean' || kind === 'uuid')) {
+		deferredRead(`Ordering of ${kind} column "${column.name}"`);
+	}
+	return kind;
+}
+
+function checkColumnComparison(
+	left: ColumnIR,
+	right: ColumnIR,
+	ordered: boolean,
+): void {
+	if (checkComparison(left, ordered) !== checkComparison(right, ordered)) {
+		throw new InvalidOperationError(
+			'SQLite comparison',
+			`Columns "${left.name}" and "${right.name}" use different SQLite value types. Compare columns of the same declared type.`,
+		);
+	}
+}
+
+function addQualifier(
+	ranges: Map<string, ResolvedRange>,
+	range: ResolvedRange,
+): void {
+	const key = foldSqliteIdentifier(range.alias);
+	const existing = ranges.get(key);
+	if (existing && existing.id !== range.id) {
+		throw new InvalidOperationError(
+			'SQLite qualifier',
+			`Qualifiers "${existing.alias}" and "${range.alias}" compare equal. Choose a different join alias.`,
+		);
+	}
+	ranges.set(key, range);
+}
+
+function checkRelationKeys(
+	pairs: ResolvedRelationPath['hops'][number]['pairs'],
+	from: ResolvedRange,
+	to: ResolvedRange,
+	resolveColumn: ResolveColumn,
+): void {
+	for (const { fromColumn, toColumn } of pairs) {
+		checkColumnComparison(
+			resolveColumn({ kind: 'column', range: from, column: fromColumn }),
+			resolveColumn({ kind: 'column', range: to, column: toColumn }),
+			false,
+		);
+	}
+}
+
+function requireJsonbColumn(column: ColumnIR | undefined): void {
+	const kind = column && classifySqliteColumn(column).kind;
+	if (kind === 'jsonb') return;
+	if (kind === 'list') refuseListPredicate();
+	throw new InvalidOperationError(
+		'SQLite JSONB read',
+		'Use a declared JSONB column or a -> extraction.',
+	);
+}
+
+type SubqueryScope = {
+	readonly model: ModelIR;
+	readonly depth: number;
+	readonly scalar: boolean;
+	readonly upsertTarget?: string;
+};
+
+function checkConflictRead(
+	range: ResolvedRange,
+	scope: SubqueryScope | undefined,
+): void {
+	if (range.source === 'declared' && range.table === scope?.upsertTarget)
+		throw new InvalidOperationError(
+			'upsert',
+			'SQLite reads earlier changes when a multi-row conflict predicate reads the target table. Use one statement per row if later rows should see earlier changes.',
+		);
+}
+
+function refuseScalarSubquery(
+	kind:
+		| NonNullable<QueryIntent['select']>['type']
+		| ResolvedProjection['kind']
+		| undefined,
+): never {
+	if (kind === 'aggregate')
+		deferredRead('Aggregate scalar subquery', 'Run the aggregate separately.');
+	if (kind === 'expressions' || kind === 'expression')
+		deferredRead(
+			'Scalar subquery with an expression projection',
+			'Run the inner query separately.',
+		);
+	deferredRead(
+		'Scalar subquery without a declared aggregate',
+		'SQLite takes the first row if the body returns several. Run a separate read or compute the minimum or maximum of the matching rows.',
+	);
+}
+
+function refuseScalarExpression(
+	expression: Extract<ResolvedExpression, { kind: 'subquery' }>,
+): never {
+	return refuseScalarSubquery(
+		'select' in expression
+			? expression.select.intent.select?.type
+			: expression.body.select.kind,
+	);
+}
+
+function checkPredicateSubquery(
+	body: Extract<ResolvedSubqueryBody, { use: 'exists' | 'in' }>,
+	resolveColumn: ResolveColumn,
+	ranges: ReadonlyMap<string, ResolvedRange>,
+	rootId: string,
+	scope: SubqueryScope | undefined,
+): void {
+	if (!scope)
+		deferredRead(
+			'Predicate subquery in this filter',
+			'Use the root WHERE, an IN or EXISTS body, or a separate read.',
+		);
+	if (scope.depth >= 3)
+		deferredRead(
+			'More than three nested predicate subqueries',
+			'Run an inner query separately.',
+		);
+	const issued = getRelationalReadPolicy(body);
+	if (issued && issued.model !== scope.model)
+		deferredRead(
+			'Predicate subquery from a different declaring model',
+			'Build the body with the same ORM or use a detached subquery().',
+		);
+	if (body.range.source !== 'declared')
+		deferredRead(
+			'Predicate subquery over a query-local range',
+			'Read a declared table.',
+		);
+	checkConflictRead(body.range, scope);
+	if (!scope.model.getTable(body.range.table))
+		deferredRead(
+			`Predicate subquery over undeclared table "${body.range.table}"`,
+			'Declare the table in the ORM schema.',
+		);
+	if (body.use === 'in' && (body.orderBy.length || body.limit !== undefined))
+		deferredRead(
+			'Ordering or pagination in a membership subquery',
+			'Remove the order and limit, or run the inner query separately.',
+		);
+	const inner = new Map(ranges);
+	addQualifier(inner, body.range);
+	const nested = {
+		...scope,
+		depth: scope.depth + 1,
+		scalar: scope.scalar && body.use === 'exists',
+	};
+	if (body.where)
+		checkCondition(body.where, resolveColumn, inner, rootId, true, nested);
+	if (body.defaultFilter)
+		checkCondition(
+			body.defaultFilter,
+			resolveColumn,
+			inner,
+			rootId,
+			true,
+			nested,
+		);
+}
+
+function checkScalarRead(
+	select: ResolvedNestedSelect,
+	resolveColumn: ResolveColumn,
+	scope: SubqueryScope | undefined,
+	uncorrelated = false,
+): ColumnIR {
+	if (!scope?.scalar)
+		deferredRead(
+			'Aggregate scalar subquery in this filter',
+			'Use a direct comparison in the root WHERE or an EXISTS body.',
+		);
+	if (scope.depth >= 3)
+		deferredRead(
+			'More than three nested read bodies',
+			'Run an inner read separately.',
+		);
+	const { intent, execution } = select;
+	const policy = getRelationalReadPolicy(intent);
+	if (policy && policy.model !== scope.model)
+		deferredRead(
+			'Aggregate scalar subquery from a different declaring model',
+			'Build the body with the same ORM or use a detached subquery().',
+		);
+	const { rootRange, where } = execution;
+	checkConflictRead(rootRange, scope);
+	if (intent.select?.type !== 'aggregate')
+		return refuseScalarSubquery(intent.select?.type);
+	const aggregate = intent.select.aggregates[0];
+	if (!aggregate || !sqliteAggregateName(aggregate.function))
+		return refuseScalarSubquery(intent.select?.type);
+	if (
+		intent.select.aggregates.length !== 1 ||
+		intent.select.fields?.length ||
+		aggregate.filter ||
+		intent.groupBy?.length ||
+		intent.having ||
+		intent.distinct ||
+		intent.distinctOn?.length ||
+		intent.orderBy?.length ||
+		intent.limit !== undefined ||
+		intent.offset !== undefined ||
+		intent.lock ||
+		intent.countWrap ||
+		intent.existsWrap ||
+		execution.joins.length ||
+		execution.includes.length
+	)
+		deferredRead(
+			'Aggregate scalar subquery with read modifiers',
+			'Use one ungrouped aggregate without read modifiers, or run the body separately.',
+		);
+	const field = aggregate.field ?? '*';
+	const qualifier = [rootRange.alias, rootRange.table].find((name) =>
+		field.startsWith(`${name}.`),
+	);
+	if (qualifier === undefined && field.includes('.'))
+		deferredRead(
+			'Aggregate scalar argument from an enclosing read',
+			'Qualify a column with the inner read’s table name or alias.',
+		);
+	const name =
+		qualifier === undefined ? field : field.slice(qualifier.length + 1);
+	const qualifiers = new Map<string, ResolvedRange>();
+	for (const enclosing of select.enclosing)
+		for (const range of enclosing) addQualifier(qualifiers, range);
+	addQualifier(qualifiers, rootRange);
+	if (where) {
+		checkCondition(
+			where,
+			(operand) => {
+				if (uncorrelated && operand.range.id !== rootRange.id)
+					deferredRead(
+						'Correlated scalar projection in an aggregating read',
+						'Use an independent scalar or run the correlated read separately.',
+					);
+				return resolveColumn(operand);
+			},
+			qualifiers,
+			rootRange.id,
+			false,
+		);
+	}
+	const star = name === '*';
+	const compiled = sqliteAggregate(
+		funcCall(aggregate.function, star ? [] : [sqlColumnRef(queryLocal(name))], {
+			star,
+			...(aggregate.distinct !== undefined && { distinct: aggregate.distinct }),
+		}),
+		(column) => ({
+			column: resolveColumn({ kind: 'column', range: rootRange, column }),
+		}),
+	);
+	if (!compiled) throw new Error('Missing SQLite scalar aggregate type.');
+	return compiled.result;
+}
+
+function checkCondition(
+	condition: ResolvedCondition,
+	resolveColumn: ResolveColumn,
+	ranges: ReadonlyMap<string, ResolvedRange>,
+	rootId: string,
+	allowRelation = true,
+	subqueries?: SubqueryScope,
+	allowComputed = false,
+): void {
+	switch (condition.kind) {
+		case 'and':
+		case 'or':
+			for (const item of condition.conditions)
+				checkCondition(
+					item,
+					resolveColumn,
+					ranges,
+					rootId,
+					allowRelation,
+					subqueries,
+					allowComputed,
+				);
+			return;
+		case 'not':
+			checkCondition(
+				condition.condition,
+				resolveColumn,
+				ranges,
+				rootId,
+				allowRelation,
+				subqueries,
+				allowComputed,
+			);
+			return;
+		case 'expression': {
+			if (
+				checkJsonExpressionCondition(condition, rootId, (operand) => {
+					if (operand.range.id !== rootId) return;
+					return classifySqliteColumn(resolveColumn(operand)).kind;
+				})
+			)
+				return;
+			const { comparison, expression } = condition;
+			if (expression.kind === 'subquery') refuseScalarExpression(expression);
+			const computed =
+				computedPredicateValue(expression, resolveColumn) ||
+				computedPredicateValue(comparison?.right, resolveColumn);
+			if (computed && subqueries && subqueries.depth > 0)
+				refuseComputedSubquery();
+			if (allowComputed && computed) {
+				if (
+					comparison
+						? ![
+								'eq',
+								'neq',
+								'gt',
+								'gte',
+								'lt',
+								'lte',
+								'isDistinctFrom',
+							].includes(comparison.operator)
+						: expression.kind !== 'operator' ||
+							!['=', '<>', '!=', '>', '>=', '<', '<='].includes(
+								expression.operator,
+							)
+				)
+					deferredRead(
+						'Computed predicate',
+						'Compare the computed value with a scalar value.',
+					);
+				const checkWhen = (predicate: ResolvedCondition) =>
+					checkCondition(
+						predicate,
+						resolveColumn,
+						ranges,
+						rootId,
+						false,
+						undefined,
+						true,
+					);
+				checkComputedWhen(expression, checkWhen);
+				checkComputedWhen(comparison?.right, checkWhen);
+				return;
+			}
+			if (
+				!comparison ||
+				expression.kind !== 'ref' ||
+				expression.operand.kind !== 'column'
+			) {
+				deferredRead(`${condition.kind} condition`);
+			}
+			checkCondition(
+				{ kind: 'comparison', left: expression.operand, ...comparison },
+				resolveColumn,
+				ranges,
+				rootId,
+				allowRelation,
+				subqueries,
+				allowComputed,
+			);
+			return;
+		}
+		case 'like': {
+			const { left } = condition;
+			if (condition.jsonPath?.length) {
+				if (left.range.id !== rootId)
+					deferredRead('JSONB path outside the root table');
+				requireJsonbColumn(resolveColumn(left));
+				for (const key of condition.jsonPath) sqliteJsonbKey(key.value);
+				return;
+			}
+			if (classifySqliteColumn(resolveColumn(left)).kind !== 'text')
+				deferredRead('LIKE on a non-text column');
+			return;
+		}
+		case 'any':
+		case 'in': {
+			const { left } = condition;
+			if (left.kind === 'aggregate') deferredRead('Membership of an aggregate');
+			if (condition.kind === 'in' && condition.operand.kind === 'subquery') {
+				const { body } = condition.operand;
+				checkPredicateSubquery(body, resolveColumn, ranges, rootId, subqueries);
+				if (
+					body.select.range.id !== body.range.id ||
+					body.select.column === '*'
+				)
+					deferredRead(
+						'Membership subquery projection',
+						'Select one declared column of the inner table.',
+					);
+				checkColumnComparison(
+					resolveColumn(left),
+					resolveColumn(body.select),
+					false,
+				);
+				return;
+			}
+			checkComparison(resolveColumn(left), false);
+			return;
+		}
+		case 'subquery':
+			if (condition.use === 'scalar')
+				refuseScalarSubquery(condition.body.select.kind);
+			checkPredicateSubquery(
+				condition.body,
+				resolveColumn,
+				ranges,
+				rootId,
+				subqueries,
+			);
+			return;
+		case 'null':
+		case 'comparison': {
+			const { left } = condition;
+			if (left.kind === 'aggregate') deferredRead('Condition on an aggregate');
+			const declaration = resolveColumn(left);
+			if (condition.kind === 'null') return;
+			const { right } = condition;
+			const computed =
+				!condition.jsonPath && computedPredicateValue(right, resolveColumn);
+			if (computed && subqueries && subqueries.depth > 0)
+				refuseComputedSubquery();
+			if (allowComputed && computed) {
+				if (
+					!['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'isDistinctFrom'].includes(
+						condition.operator,
+					)
+				)
+					deferredRead(
+						'Computed predicate',
+						'Compare the computed value with a scalar value.',
+					);
+				checkComputedWhen(right, (predicate) =>
+					checkCondition(
+						predicate,
+						resolveColumn,
+						ranges,
+						rootId,
+						false,
+						undefined,
+						true,
+					),
+				);
+				return;
+			}
+			const operator = condition.operator as string;
+			const ordered =
+				operator !== 'eq' &&
+				operator !== 'neq' &&
+				operator !== 'isDistinctFrom';
+			if (right.kind === 'subquery') {
+				if (
+					!('select' in right) ||
+					condition.jsonPath ||
+					operator === 'like' ||
+					operator === 'ilike'
+				)
+					refuseScalarExpression(right);
+				checkColumnComparison(
+					declaration,
+					checkScalarRead(right.select, resolveColumn, subqueries),
+					ordered,
+				);
+				return;
+			}
+			if (condition.jsonPath?.length) {
+				if (left.range.id !== rootId)
+					deferredRead('JSONB path outside the root table');
+				requireJsonbColumn(declaration);
+				for (const key of condition.jsonPath) sqliteJsonbKey(key.value);
+				if (right.kind !== 'parameter' && right.kind !== 'literal')
+					deferredRead('Expression in a JSONB path comparison');
+				if (condition.jsonMode === 'json') {
+					if (isJsonSqlNullTest(operator, right)) return;
+					refuseJsonDocumentComparison();
+				}
+				checkJsonTextOperand(right.value);
+				return;
+			}
+			if (condition.jsonPath) deferredRead('Comparison on a JSON path');
+			if (right.kind !== 'parameter') {
+				const operand =
+					right.kind === 'ref'
+						? right.operand
+						: right.kind === 'column' || right.kind === 'outerRef'
+							? right
+							: undefined;
+				if (!operand || operator === 'like' || operator === 'ilike')
+					deferredRead('Expression in a comparison');
+				checkColumnComparison(declaration, resolveColumn(operand), ordered);
+				return;
+			}
+			if (operator === 'like' || operator === 'ilike') {
+				if (classifySqliteColumn(declaration).kind !== 'text')
+					deferredRead('LIKE on a non-text column');
+				return;
+			}
+			if (
+				'bound' in right &&
+				!right.bound &&
+				right.value === null &&
+				(operator === 'eq' || operator === 'neq')
+			)
+				return;
+			checkComparison(declaration, ordered);
+			return;
+		}
+		case 'relation': {
+			const hop = condition.hops[0];
+			const path = condition.path.hops[0];
+			if (
+				!allowRelation ||
+				condition.hops.length !== 1 ||
+				!hop ||
+				!path ||
+				hop.recursion ||
+				condition.joins.length
+			) {
+				throw new InvalidOperationError(
+					'SQLite relation filter',
+					'Use a direct relation predicate or filter explicitly joined columns.',
+				);
+			}
+			checkConflictRead(hop.to, subqueries);
+			checkRelationKeys(path.pairs, hop.from, hop.to, resolveColumn);
+			const inner = new Map(ranges);
+			addQualifier(inner, hop.to);
+			// An inverse-FK IN may already be a direct relation filter in this plan.
+			const nested =
+				subqueries && isRewrittenSubqueryPredicate(condition)
+					? {
+							...subqueries,
+							depth: subqueries.depth + 1,
+							scalar: false,
+						}
+					: undefined;
+			if (hop.defaultFilter)
+				checkCondition(
+					hop.defaultFilter,
+					resolveColumn,
+					inner,
+					rootId,
+					false,
+					nested,
+				);
+			if (condition.predicate)
+				checkCondition(
+					condition.predicate,
+					resolveColumn,
+					inner,
+					rootId,
+					false,
+					nested,
+				);
+			return;
+		}
+		case 'jsonContains':
+			if (condition.left.range.id !== rootId)
+				deferredRead('JSONB containment outside the root table');
+			requireJsonbColumn(resolveColumn(condition.left));
+			if (condition.reversed) {
+				throw new InvalidOperationError(
+					'SQLite JSONB read',
+					'Put the JSONB column on the left of @> and bind the document on the right.',
+				);
+			}
+			sqliteJsonbOperand(condition.value.value);
+			return;
+		case 'range':
+			if (
+				condition.left.range.id === rootId &&
+				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
+			) {
+				refuseListPredicate();
+			}
+			break;
+		case 'jsonExists':
+			if (
+				condition.left.range.id === rootId &&
+				classifySqliteColumn(resolveColumn(condition.left)).kind === 'list'
+			)
+				refuseListPredicate();
+			throw new InvalidOperationError(
+				'SQLite JSONB read',
+				'For an object key, test the result of -> for SQL NULL.',
+			);
+	}
+	deferredRead(`${condition.kind} condition`);
+}
+
+function checkComputedWhen(
+	expression: ResolvedRhs | undefined,
+	check: (condition: ResolvedCondition) => void,
+): void {
+	if (expression?.kind === 'case') {
+		for (const { condition, result } of expression.branches) {
+			check(condition);
+			checkComputedWhen(result, check);
+		}
+		checkComputedWhen(expression.fallback, check);
+	} else if (expression?.kind === 'operator') {
+		for (const operand of expression.operands)
+			checkComputedWhen(operand, check);
+	} else if (expression?.kind === 'call' && expression.name === 'mod') {
+		for (const argument of expression.args) checkComputedWhen(argument, check);
+	}
+}
+
+function checkReadConditions(
+	execution: SelectExecution | undefined,
+	resolveColumn: ResolveColumn,
+	model: ModelIR,
+): ReadonlyMap<string, ResolvedRange> {
+	const ranges = new Map<string, ResolvedRange>();
+	if (!execution) return ranges;
+	addQualifier(ranges, execution.rootRange);
+	const rootId = execution.rootRange.id;
+	for (const join of execution.joins) {
+		if (join.range.source !== 'declared')
+			deferredRead('Join on a query-local range');
+		addQualifier(ranges, join.range);
+		const path = join.path?.hops.at(-1);
+		if (path)
+			checkRelationKeys(
+				path.pairs,
+				join.sourceRange,
+				join.range,
+				resolveColumn,
+			);
+		if (join.on) checkCondition(join.on, resolveColumn, ranges, rootId);
+		if (join.defaultFilter)
+			checkCondition(join.defaultFilter, resolveColumn, ranges, rootId);
+	}
+	if (execution.where)
+		checkCondition(
+			execution.where,
+			resolveColumn,
+			ranges,
+			rootId,
+			true,
+			{
+				model,
+				depth: 0,
+				scalar: true,
+			},
+			true,
+		);
+	return ranges;
+}
+
+type SqlNode = Parameters<CompilerDialect['render']>[0];
+type SelectStatement = Extract<SqlNode, { SelectStmt: unknown }>['SelectStmt'];
+
+type CheckGrouped = (field: string, qualifier?: string) => void;
+
+function groupedColumns(
+	keys: readonly SqlNode[],
+	column: ColumnLookup,
+	rootQualifier: string,
+): CheckGrouped {
+	const byRange = new Map<string, Set<ColumnIR>>();
+	for (const node of keys) {
+		const fields = referenceFields(node);
+		const field = outputName(fields?.at(-1));
+		if (!field) deferredRead('Expression grouping');
+		const qualifier = outputName(fields?.at(-2));
+		const { column: declaration } = column(field, qualifier);
+		requireSqliteGrouping(declaration);
+		const range = foldSqliteIdentifier(qualifier ?? rootQualifier);
+		const grouped = byRange.get(range) ?? new Set();
+		grouped.add(declaration);
+		byRange.set(range, grouped);
+	}
+	return (field, qualifier) => {
+		const { column: declaration } = column(field, qualifier);
+		if (
+			!byRange
+				.get(foldSqliteIdentifier(qualifier ?? rootQualifier))
+				?.has(declaration)
+		)
+			throw new InvalidOperationError(
+				'SQLite aggregate',
+				`Include "${field}" in groupBy() or select it through an aggregate.`,
+			);
+	};
+}
+
+function checkHaving(
+	condition: ResolvedCondition,
+	resolveColumn: ResolveColumn,
+	ranges: ReadonlyMap<string, ResolvedRange>,
+	rootId: string,
+	checkGrouped: CheckGrouped,
+): void {
+	if (condition.kind === 'and' || condition.kind === 'or') {
+		for (const item of condition.conditions)
+			checkHaving(item, resolveColumn, ranges, rootId, checkGrouped);
+		return;
+	}
+	if (condition.kind === 'not') {
+		checkHaving(
+			condition.condition,
+			resolveColumn,
+			ranges,
+			rootId,
+			checkGrouped,
+		);
+		return;
+	}
+	const operands =
+		condition.kind === 'comparison'
+			? [condition.left, condition.right]
+			: condition.kind === 'null'
+				? [condition.left]
+				: condition.kind === 'expression'
+					? [condition.expression, condition.comparison?.right]
+					: [];
+	const resolveGroupedColumn: ResolveColumn = (operand) => {
+		checkGrouped(operand.column, operand.range.alias);
+		return resolveColumn(operand);
+	};
+	if (
+		operands.some(
+			(operand) =>
+				operand?.kind === 'aggregate' ||
+				(operand?.kind === 'call' &&
+					sqliteAggregateName(operand.name) !== undefined),
+		)
+	) {
+		if (condition.kind === 'expression' && !condition.comparison)
+			deferredRead('Aggregate without a comparison in HAVING');
+		for (const operand of operands) {
+			if (
+				!operand ||
+				operand.kind === 'parameter' ||
+				operand.kind === 'literal'
+			)
+				continue;
+			if (
+				operand.kind !== 'aggregate' &&
+				computedPredicateValue(operand, resolveColumn)
+			) {
+				checkComputedWhen(operand, (predicate) =>
+					checkCondition(
+						predicate,
+						resolveGroupedColumn,
+						ranges,
+						rootId,
+						false,
+						undefined,
+						true,
+					),
+				);
+				continue;
+			}
+			if (operand.kind === 'call' || operand.kind === 'aggregate') {
+				const name = sqliteAggregateName(
+					operand.kind === 'aggregate' ? operand.function : operand.name,
+				);
+				if (
+					!name ||
+					(name === 'avg' && operand.kind === 'call' && !operand.aggregate)
+				)
+					deferredRead('Function in HAVING');
+				if (operand.filter)
+					checkCondition(operand.filter, resolveColumn, ranges, rootId, false);
+				continue;
+			}
+			const column = operand.kind === 'ref' ? operand.operand : operand;
+			if (column.kind !== 'column' && column.kind !== 'outerRef')
+				deferredRead('Comparison of an aggregate with an expression');
+			checkGrouped(column.column, column.range.alias);
+		}
+		return;
+	}
+	checkCondition(
+		condition,
+		resolveGroupedColumn,
+		ranges,
+		rootId,
+		false,
+		undefined,
+		true,
+	);
+}
+
+function jsonOutputType(
+	node: SqlNode | undefined,
+): 'jsonb' | 'text' | 'boolean' | undefined {
+	if (!node || !('FuncCall' in node)) return;
+	switch (outputName(node.FuncCall.funcname?.[0])) {
+		case sqliteJsonbFunctions.extract:
+			return 'jsonb';
+		case sqliteJsonbFunctions.text:
+			return 'text';
+		case sqliteJsonbFunctions.contains:
+			return 'boolean';
+	}
+}
+
+function prepareReadTargets(
+	statement: SelectStatement,
+	column: ColumnLookup,
+	rootQualifier: string,
+	joined: boolean,
+	computed: ReturnType<typeof sqliteComputedRead>,
+	scalars: ReadonlyMap<string, ColumnIR>,
+	checkGrouped?: CheckGrouped,
+) {
+	const outputs: SqliteReadOutput[] = [];
+	const targetList = (statement.targetList ?? []).map((target) => {
+		if (!('ResTarget' in target)) return deferredRead('Computed projection');
+		const item = target.ResTarget;
+		if (item.val && 'SubLink' in item.val && item.name) {
+			const scalar = scalars.get(item.name);
+			if (scalar) {
+				outputs.push({
+					kind: 'value',
+					output: item.name,
+					column: scalar,
+					computed: 'scalar',
+				});
+				return target;
+			}
+		}
+		const aggregate = checkGrouped && sqliteAggregate(item.val, column);
+		if (aggregate) {
+			const output = item.name || aggregate.result.name;
+			outputs.push({
+				kind: 'value',
+				output,
+				column: { ...aggregate.result, name: output },
+				computed: 'aggregate',
+			});
+			return { ResTarget: { ...item, val: aggregate.node } };
+		}
+		const jsonType = jsonOutputType(item.val);
+		if (jsonType) {
+			if (checkGrouped) deferredRead('JSONB output in a grouped projection');
+			const output = item.name || '?column?';
+			outputs.push({
+				kind: 'value',
+				output,
+				column: { name: output, type: jsonType, nullable: true },
+				computed: 'json',
+			});
+			return target;
+		}
+		const scalar = computed.output(item.val);
+		if (scalar) {
+			const output = item.name || scalar.name;
+			outputs.push({
+				kind: 'value',
+				output,
+				column: { name: output, type: scalar.type, nullable: true },
+				computed: 'expression',
+			});
+			return { ResTarget: { ...item, val: scalar.node } };
+		}
+		const fields = referenceFields(item.val);
+		const qualifier = outputName(fields?.at(-2));
+		const field = fields?.at(-1);
+		if (field && 'A_Star' in field) {
+			if (checkGrouped)
+				deferredRead(
+					'Wildcard in a grouped projection',
+					'List the grouped outputs explicitly with .columns(...).',
+				);
+			if (qualifier !== rootQualifier && (joined || qualifier !== undefined))
+				deferredRead(
+					'Wildcard across joined ranges',
+					'Select the root wildcard explicitly with columns(["*"]).',
+				);
+			if (outputs.some(({ kind }) => kind === 'star'))
+				throw new Error('More than one SQLite wildcard target. Select * once.');
+			outputs.push({ kind: 'star' });
+			return target;
+		}
+		const name = outputName(field);
+		if (name === undefined) return deferredRead('Computed projection');
+		checkGrouped?.(name, qualifier);
+		const source = column(name, qualifier);
+		outputs.push({
+			kind: 'value',
+			...source,
+			output: item.name || source.column.name,
+		});
+		if (!joined || qualifier !== undefined) return target;
+		return {
+			ResTarget: {
+				...item,
+				val: sqlColumnRef(queryLocal(name), queryLocal(rootQualifier)),
+			},
+		};
+	});
+	if (checkGrouped || scalars.size) {
+		const names = new Set<string>();
+		for (const item of outputs) {
+			if (item.kind !== 'value') continue;
+			if (names.has(item.output))
+				throw new Error(
+					`Duplicate SQLite output "${item.output}". Use a different column alias.`,
+				);
+			names.add(item.output);
+		}
+	}
+	return { outputs, targetList };
+}
+
+function resolveDistinctOnColumn(
+	node: SqlNode | undefined,
+	{ outputs }: SqliteReadProjection,
+	column: ColumnLookup,
+) {
+	const fields = referenceFields(node);
+	const name = outputName(fields?.at(-1));
+	if (name === undefined)
+		return deferredRead('Expression ordering or grouping');
+	const alias =
+		fields?.length === 1
+			? outputs.find((item) => item.kind === 'value' && item.output === name)
+			: undefined;
+	if (alias?.kind === 'value' && alias.computed)
+		deferredRead('Expression ordering or grouping');
+	return alias?.kind === 'value'
+		? alias.column
+		: column(name, outputName(fields?.at(-2))).column;
+}
+
+function lowerReadOrdering(
+	statement: SelectStatement,
+	{ table, outputs }: SqliteReadProjection,
+	column: ColumnLookup,
+	rootQualifier: string,
+	distinct: boolean,
+	computed: ReturnType<typeof sqliteComputedRead>,
+	checkGrouped?: CheckGrouped,
+): SelectStatement {
+	const knownOutputs = outputs.flatMap((item) =>
+		item.kind === 'star'
+			? table.columns.map((column) => ({ column, output: column.name }))
+			: [item],
+	);
+	for (const item of knownOutputs) {
+		const { kind } = classifySqliteColumn(item.column);
+		if (
+			distinct &&
+			(kind === 'decimal' ||
+				kind === 'json' ||
+				kind === 'jsonb' ||
+				kind === 'list')
+		) {
+			deferredRead(`DISTINCT on ${kind} output "${item.output}"`);
+		}
+	}
+	if (!statement.sortClause?.length) return statement;
+	const hasStar = outputs.some(({ kind }) => kind === 'star');
+	const sortClause = statement.sortClause.map((node) => {
+		if (!('SortBy' in node)) return deferredRead('Expression ordering');
+		const sort = node.SortBy;
+		const fields = referenceFields(sort.node);
+		const label = outputName(fields?.at(-1));
+		const aliasIndex =
+			fields?.length === 1
+				? outputs.findIndex(
+						(item) => item.kind === 'value' && item.output === label,
+					)
+				: -1;
+		// Only a bare sort name can refer to an output. The target's AST retains
+		// the specific range even when two ranges read the same declared table.
+		const target = statement.targetList?.[aliasIndex];
+		const sourceNode =
+			target && 'ResTarget' in target ? target.ResTarget.val : sort.node;
+		if (!sourceNode) return deferredRead('Expression ordering');
+		const output = outputs[aliasIndex];
+		const scalar =
+			output?.kind === 'value' && output.computed === 'expression'
+				? { node: sourceNode }
+				: computed.output(sourceNode, false);
+		if (scalar) {
+			if (statement.distinctClause?.length)
+				deferredRead(
+					'Computed ordering with DISTINCT ON',
+					'Read the candidate rows and sort them in your application, then keep the first row for each group before applying pagination.',
+				);
+			if (distinct)
+				deferredRead(
+					'Computed ordering with DISTINCT',
+					'Sort the output rows in your application before applying pagination.',
+				);
+			return { SortBy: { ...sort, node: scalar.node } };
+		}
+		if (output?.kind === 'value' && output.computed === 'scalar') {
+			checkComparison(output.column, true);
+			const folded = foldSqliteIdentifier(output.output);
+			const ambiguous =
+				knownOutputs.filter(
+					({ output: name }) => foldSqliteIdentifier(name) === folded,
+				).length > 1;
+			const ranked = !distinct && statement.distinctClause?.length;
+			return hasStar || ambiguous || ranked
+				? { SortBy: { ...sort, node: sourceNode } }
+				: node;
+		}
+		if (checkGrouped) {
+			const aggregate =
+				output?.kind === 'value' && output.computed === 'aggregate'
+					? { result: output.column, node: sourceNode }
+					: sqliteAggregate(sourceNode, column);
+			if (aggregate) {
+				if (
+					distinct &&
+					aliasIndex === -1 &&
+					!statement.targetList?.some(
+						(target) =>
+							'ResTarget' in target &&
+							target.ResTarget.val !== undefined &&
+							isDeepStrictEqual(
+								qualifySqliteAggregateArgument(
+									target.ResTarget.val,
+									rootQualifier,
+								),
+								qualifySqliteAggregateArgument(aggregate.node, rootQualifier),
+							),
+					)
+				)
+					throw new Error(
+						'Include the ORDER BY aggregate in the SELECT DISTINCT projection.',
+					);
+				checkComparison(aggregate.result, true);
+				return { SortBy: { ...sort, node: aggregate.node } };
+			}
+		}
+		const source = referenceFields(sourceNode);
+		const name = outputName(source?.at(-1));
+		if (name === undefined) return deferredRead('Expression ordering');
+		const sourceQualifier = outputName(source?.at(-2));
+		const qualifier = sourceQualifier ?? rootQualifier;
+		const wildcardColumn =
+			aliasIndex === -1 && fields?.length === 1 && hasStar
+				? table.columns.find((column) => column.name === name)
+				: undefined;
+		const declaration = wildcardColumn ?? column(name, sourceQualifier).column;
+		checkGrouped?.(name, sourceQualifier);
+		if (
+			distinct &&
+			aliasIndex === -1 &&
+			!(hasStar && qualifier === rootQualifier) &&
+			!statement.targetList?.some((target) => {
+				const selected = referenceFields(
+					'ResTarget' in target ? target.ResTarget.val : undefined,
+				);
+				return (
+					outputName(selected?.at(-1)) === name &&
+					(outputName(selected?.at(-2)) ?? rootQualifier) === qualifier
+				);
+			})
+		) {
+			throw new Error(
+				'Include the ORDER BY column in the SELECT DISTINCT projection.',
+			);
+		}
+		if (!checkGrouped || classifySqliteColumn(declaration).kind !== 'boolean')
+			checkComparison(declaration, true);
+		return {
+			SortBy: {
+				...sort,
+				node: sqlColumnRef(queryLocal(declaration.name), queryLocal(qualifier)),
+			},
+		};
+	});
+	return { ...statement, sortClause };
+}
+
+function distinctOnPartitions(
+	statement: SelectStatement,
+	projection: SqliteReadProjection,
+	column: ColumnLookup,
+	rootQualifier: string,
+): SqlNode[] {
+	const groups = new Set(
+		(statement.distinctClause ?? []).map((node) => {
+			const declaration = resolveDistinctOnColumn(node, projection, column);
+			const type = classifySqliteColumn(declaration);
+			if (
+				type.kind === 'json' ||
+				type.kind === 'jsonb' ||
+				type.kind === 'list' ||
+				(type.kind === 'decimal' && type.scale === undefined)
+			) {
+				throw new InvalidOperationError(
+					'distinctOn()',
+					`Use a scalar grouping column with a supported SQLite equality in place of "${declaration.name}".`,
+				);
+			}
+			return declaration;
+		}),
+	);
+	const remaining = new Set(groups);
+	for (const node of statement.sortClause ?? []) {
+		if (remaining.size === 0) break;
+		if (!('SortBy' in node)) return deferredRead('Expression ordering');
+		const declaration = resolveDistinctOnColumn(
+			node.SortBy.node,
+			projection,
+			column,
+		);
+		if (!groups.has(declaration)) {
+			throw new InvalidOperationError(
+				'distinctOn()',
+				'Place the DISTINCT ON columns first in ORDER BY.',
+			);
+		}
+		remaining.delete(declaration);
+	}
+	return Array.from(groups, ({ name }) =>
+		sqlColumnRef(queryLocal(name), queryLocal(rootQualifier)),
+	);
+}
+
+type NamedReadOutput = Extract<SqliteReadOutput, { kind: 'value' }>;
+type ReadBinding = {
+	readonly table: SqliteReadProjection['table'];
+	readonly outputs: ReadonlyMap<string, NamedReadOutput>;
+};
+
+function prepareSqliteRead(
+	plan: PlanReport,
+	deps: AdapterCompilerDeps,
+	bindings: ReadonlyMap<string, ReadBinding> | undefined,
+	statementRead: boolean,
+	onProjection: (projection: SqliteReadProjection, statement: SqlNode) => void,
+): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
+	const { intent, execution } = plan;
+	checkSqliteExpressions(intent, true);
+	// Execution includes predicates introduced by planning, such as default filters.
+	checkSqliteExpressions(execution);
+	const local = execution?.rootRange.source === 'local';
+	const binding = local ? bindings?.get(plan.rootTable) : undefined;
+	const table = local ? binding?.table : deps.model.getTable(plan.rootTable);
+	if (!table) deferredRead(`Read of undeclared source "${plan.rootTable}"`);
+	const bindingOutput = (source: string, field: string) =>
+		bindings?.get(source)?.outputs.get(field);
+	const distinctOn = (intent.distinctOn?.length ?? 0) > 0;
+	const aggregateRead =
+		!!intent.groupBy?.length ||
+		intent.having !== undefined ||
+		intent.select?.type === 'aggregate' ||
+		(intent.select?.type === 'expressions' &&
+			intent.select.columns.some(
+				(expression) =>
+					expression.kind === 'aggregate' ||
+					isInt32CountCast(expression) ||
+					(expression.kind === 'customFn' &&
+						sqliteAggregateName(expression.name) !== undefined),
+			));
+	const requiresWriter = intent.lock !== undefined;
+	if (intent.lock && intent.lock.strength !== 'forUpdate')
+		throw new Error('Use forUpdate() for locking reads on SQLite.');
+	if (requiresWriter && (intent.distinct || intent.distinctOn))
+		throw new Error('Use forUpdate() without DISTINCT or DISTINCT ON.');
+	if (requiresWriter && aggregateRead)
+		throw new Error('Use forUpdate() without grouping or aggregates.');
+	if (execution?.includes.length || (requiresWriter && execution?.joins.length))
+		deferredRead('Relation read');
+	if (distinctOn && execution?.joins.length)
+		deferredRead(
+			'DISTINCT ON over joined ranges',
+			'Select one root table when using distinctOn().',
+		);
+	if (aggregateRead && distinctOn)
+		deferredRead('DISTINCT ON over grouped rows');
+	if (intent.existsWrap || intent.countWrap) {
+		deferredRead('Derived read');
+	}
+	if (intent.where && !execution?.where) deferredRead('Unresolved condition');
+	const resolveColumn: ResolveColumn = ({ column: name, range }) => {
+		if (range.source === 'local') {
+			const output = bindingOutput(range.table, name);
+			if (!output)
+				deferredRead(
+					`Reference to "${name}" outside the named outputs of "${range.table}"`,
+				);
+			return output.column;
+		}
+		const source =
+			range.source === 'declared' && deps.model.getTable(range.table);
+		if (!source) return deferredRead('Reference to a query-local range');
+		return columnFromTable(name, source);
+	};
+	const ranges = checkReadConditions(execution, resolveColumn, deps.model);
+	const scalars = new Map<string, ColumnIR>();
+	const selected = (plan.executableIntent ?? intent).select;
+	for (const { intentPath, select } of execution?.expressionSubqueries ?? []) {
+		const index = /^select\.columns\[(\d+)\]$/.exec(intentPath)?.[1];
+		const target =
+			selected?.type === 'expressions' && index !== undefined
+				? selected.columns[Number(index)]
+				: undefined;
+		if (target?.kind !== 'subquery' || !target.as)
+			refuseScalarSubquery(select.intent.select?.type);
+		scalars.set(
+			target.as,
+			checkScalarRead(
+				select,
+				resolveColumn,
+				{
+					model: deps.model,
+					depth: 0,
+					scalar: true,
+				},
+				aggregateRead,
+			),
+		);
+	}
+	const rootQualifier = execution?.rootRange.alias ?? table.name;
+	const outputColumn: ColumnLookup = (field, qualifier) => {
+		if (
+			qualifier === undefined &&
+			execution?.joins.some(
+				({ range }) =>
+					deps.declaredNames?.column(range.table, field) !== undefined,
+			)
+		)
+			deferredRead(
+				`Ambiguous column reference "${field}"`,
+				'Qualify the column with its table or join alias.',
+			);
+		if (qualifier === undefined || qualifier === rootQualifier) {
+			const output = binding?.outputs.get(field);
+			if (output)
+				return { column: output.column, ...(output.js && { js: output.js }) };
+			return { column: columnFromTable(field, table) };
+		}
+		const range = ranges.get(foldSqliteIdentifier(qualifier));
+		if (!range)
+			return deferredRead(`Reference to unknown qualifier "${qualifier}"`);
+		return {
+			column: resolveColumn({ kind: 'column', column: field, range }),
+			sourceTable: range.table,
+		};
+	};
+	for (const value of [intent.limit, intent.offset]) {
+		if (
+			value !== undefined &&
+			(typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+		) {
+			deferredRead('Pagination without a nonnegative integer literal');
+		}
+	}
+	if (
+		intent.select?.type === 'expressions' &&
+		intent.select.columns.some(
+			(expression) =>
+				expression.kind !== 'column' &&
+				expression.kind !== 'columnAlias' &&
+				expression.kind !== 'ref' &&
+				expression.kind !== 'relationColumn' &&
+				expression.kind !== 'aggregate' &&
+				!isComputedReadIntent(expression) &&
+				expression.kind !== 'subquery' &&
+				!(
+					expression.kind === 'customFn' &&
+					expression.name !== 'avg' &&
+					sqliteAggregateName(expression.name)
+				) &&
+				jsonExpressionType(expression) === undefined,
+		)
+	) {
+		deferredRead('Computed projection');
+	}
+	let projection: SqliteReadProjection | undefined;
+	let lowered: SqlNode | undefined;
+	return {
+		dialect: {
+			...sqliteCompilerDialect,
+			localColumn: (source, field) => bindingOutput(source, field)?.column,
+			encodeAggregateComparison(call, value, { literal, operator }) {
+				const aggregate = sqliteAggregate(call, outputColumn);
+				if (!aggregate) return;
+				if (value === null && operator === 'isDistinctFrom') return null;
+				const kind = checkComparison(aggregate.result, false);
+				// Explicit numeric literals have their own width in PostgreSQL.
+				if (literal && kind === 'integer' && typeof value === 'number')
+					return encodeSqliteOperand(
+						{ ...aggregate.result, type: 'bigint', originalDbType: 'bigint' },
+						value,
+					);
+				return encodeSqliteOperand(aggregate.result, value);
+			},
+			compileJsonOperator(operator, left, right, parameters) {
+				if (operator !== '->' && operator !== '->>' && operator !== '@>')
+					return;
+				if (ranges.size > 1)
+					deferredRead(
+						'JSONB operators over joined ranges',
+						'Select from one root table when using a JSONB operator.',
+					);
+				if (jsonOutputType(left) !== 'jsonb') {
+					const name = outputName(referenceFields(left)?.at(-1));
+					requireJsonbColumn(
+						name === undefined ? undefined : columnFromTable(name, table),
+					);
+				}
+				return sqliteCompilerDialect.compileJsonOperator?.(
+					operator,
+					left,
+					right,
+					parameters,
+				);
+			},
+			render(node, parameters = []) {
+				if (!('SelectStmt' in node)) return deferredRead('Derived read');
+				const statement = node.SelectStmt;
+				const checkGrouped = aggregateRead
+					? groupedColumns(
+							statement.groupClause ?? [],
+							outputColumn,
+							rootQualifier,
+						)
+					: undefined;
+				if (execution) {
+					for (const {
+						intentPath,
+						condition,
+					} of execution.expressionConditions ?? []) {
+						if (intentPath === 'having' && checkGrouped)
+							checkHaving(
+								condition,
+								resolveColumn,
+								ranges,
+								execution.rootRange.id,
+								checkGrouped,
+							);
+						else if (
+							intentPath.endsWith('.filter') ||
+							/\.when\[\d+\]\.condition$/.test(intentPath)
+						)
+							checkCondition(
+								condition,
+								intentPath.endsWith('.filter')
+									? resolveColumn
+									: (operand) => {
+											checkGrouped?.(operand.column, operand.range.alias);
+											return resolveColumn(operand);
+										},
+								ranges,
+								execution.rootRange.id,
+								false,
+								undefined,
+								!intentPath.endsWith('.filter'),
+							);
+					}
+				}
+				const computed = sqliteComputedRead(
+					outputColumn,
+					rootQualifier,
+					parameters,
+					checkGrouped,
+				);
+				// A scalar body was checked with its enclosing ranges. Its WHERE
+				// uses ordinary predicates, whose compiled references are already scoped.
+				const whereComputed = statementRead
+					? checkGrouped
+						? sqliteComputedRead(outputColumn, rootQualifier, parameters)
+						: computed
+					: undefined;
+				const havingComputed =
+					checkGrouped && statement.havingClause
+						? sqliteComputedRead(
+								outputColumn,
+								rootQualifier,
+								parameters,
+								checkGrouped,
+								true,
+							)
+						: undefined;
+				const { outputs, targetList } = prepareReadTargets(
+					statement,
+					outputColumn,
+					rootQualifier,
+					ranges.size > 1,
+					computed,
+					scalars,
+					checkGrouped,
+				);
+				projection = { table, outputs };
+				const ordered = lowerReadOrdering(
+					{
+						...statement,
+						targetList,
+						...(whereComputed &&
+							statement.whereClause && {
+								whereClause: whereComputed.predicate(statement.whereClause),
+							}),
+						...(havingComputed &&
+							statement.havingClause && {
+								havingClause: lowerSqliteAggregateCondition(
+									havingComputed.predicate(statement.havingClause),
+									outputColumn,
+								),
+							}),
+					},
+					projection,
+					outputColumn,
+					rootQualifier,
+					intent.distinct === true && !distinctOn,
+					computed,
+					checkGrouped,
+				);
+				computed.bind();
+				if (whereComputed !== computed) whereComputed?.bind();
+				havingComputed?.bind();
+				lowered = { SelectStmt: ordered };
+				if (distinctOn) {
+					const partition = distinctOnPartitions(
+						ordered,
+						projection,
+						outputColumn,
+						rootQualifier,
+					);
+					const { ast, privatePrefix } = rankSqliteSelect(ordered, partition);
+					projection = { ...projection, privatePrefix };
+					lowered = ast;
+				}
+				return sqliteCompilerDialect.render(lowered);
+			},
+		},
+		complete(envelope) {
+			if (!projection || !lowered)
+				throw new Error('Missing compiled SQLite read projection.');
+			if (
+				intent.select?.type === 'expressions' &&
+				intent.select.columns.some(
+					(column) => 'js' in column && column.js !== undefined,
+				)
+			) {
+				projection = withSqliteReadOptions(
+					envelope.resultProjection,
+					projection,
+				);
+			}
+			onProjection(projection, lowered);
+			return { ...envelope, ast: lowered };
+		},
+	};
+}
+
+export function compileSqliteRead<T>(
+	plan: PlanReport,
+	options?: CompileOptions,
+): {
+	query: CompiledQuery<T>;
+	projection: SqliteReadProjection;
+	ast: { SelectStmt: SelectStatement };
+	requiresWriter: boolean;
+} {
+	checkSqliteCompileSchema(options?.schemaName);
+	const deps = compilerDeps(options);
+	let lowered:
+		| { projection: SqliteReadProjection; ast: { SelectStmt: SelectStatement } }
+		| undefined;
+	const query = compileSelect<T>(plan, options, {
+		...deps,
+		prepareRead: (read) =>
+			prepareSqliteRead(
+				read,
+				deps,
+				undefined,
+				read === plan,
+				(projection, ast) => {
+					if (read === plan && 'SelectStmt' in ast)
+						lowered = { projection, ast };
+				},
+			),
+	});
+	if (!lowered) throw new Error('Missing compiled SQLite read projection.');
+	return { query, ...lowered, requiresWriter: plan.intent?.lock !== undefined };
+}
+
+function readBinding(
+	name: string,
+	projection: SqliteReadProjection,
+	statement: SqlNode,
+): ReadBinding {
+	const outputs = new Map<string, NamedReadOutput>();
+	const names = new Set<string>();
+	const targets =
+		'SelectStmt' in statement ? statement.SelectStmt.targetList : undefined;
+	for (const [index, output] of projection.outputs.entries()) {
+		if (output.kind === 'star')
+			deferredRead(
+				'Wildcard in a named read producer',
+				'Select its named columns explicitly.',
+			);
+		const target = targets?.[index];
+		if (!target || !('ResTarget' in target))
+			throw new Error('Missing SQLite named read target.');
+		if (!target.ResTarget.name && !referenceFields(target.ResTarget.val))
+			deferredRead(
+				'Unnamed expression in a named read producer',
+				'Give the expression a column alias.',
+			);
+		const folded = foldSqliteIdentifier(output.output);
+		if (names.has(folded))
+			deferredRead(
+				`Named read output "${output.output}" collides after folding`,
+				'Choose distinctly spelled column aliases.',
+			);
+		names.add(folded);
+		outputs.set(output.output, {
+			...output,
+			column: { ...output.column, name: output.output },
+		});
+	}
+	return {
+		table: { name, columns: [...outputs.values()].map(({ column }) => column) },
+		outputs,
+	};
+}
+
+export function compileSqliteCteRead<T>(
+	intent: CteQueryIntent,
+	options?: CompileOptions,
+): {
+	query: CompiledQuery<T>;
+	projection: SqliteReadProjection;
+} {
+	checkSqliteCompileSchema(options?.schemaName);
+	const cte = intent.ctes[0];
+	if (
+		intent.ctes.length !== 1 ||
+		cte?.kind !== 'simpleCte' ||
+		cte.materialized !== undefined
+	)
+		deferredRead(
+			'Common table expression',
+			'Use one ordinary named SELECT without a materialization option.',
+		);
+	checkSqliteExpressions(cte.query, true);
+	const deps = compilerDeps(options);
+	const bindings = new Map<string, ReadBinding>();
+	let producer: PlanReport | undefined;
+	let receiver: PlanReport | undefined;
+	let projection: SqliteReadProjection | undefined;
+	const envelope = compileCteQueryEnvelope<T>(
+		intent,
+		options,
+		{
+			...deps,
+			prepareRead: (read) =>
+				prepareSqliteRead(
+					read,
+					deps,
+					bindings,
+					read === producer || read === receiver,
+					(result, statement) => {
+						if (read === producer)
+							bindings.set(cte.name, readBinding(cte.name, result, statement));
+						if (read === receiver) {
+							if (
+								read.execution?.rootRange.source === 'local' &&
+								result.outputs.some(({ kind }) => kind === 'star')
+							)
+								deferredRead(
+									'Wildcard in a named read receiver',
+									'Select its named columns explicitly.',
+								);
+							projection = result;
+						}
+					},
+				),
+		},
+		undefined,
+		(report, name) => {
+			if (report.intent?.lock)
+				deferredRead(
+					'Locking in a named read',
+					'Run the locking read separately.',
+				);
+			if (report.intent?.distinctOn?.length)
+				deferredRead(
+					'DISTINCT ON in a named read',
+					'Run the ranked read separately.',
+				);
+			if (name === undefined) {
+				receiver = report;
+			} else {
+				if (report.execution?.joins.length)
+					deferredRead(
+						'Join in a named read producer',
+						'Select from one declared table.',
+					);
+				producer = report;
+			}
+		},
+	);
+	if (!projection)
+		throw new Error('Missing compiled SQLite named read projection.');
+	return { query: finalizeEnvelope<T>(envelope), projection };
+}
+
+export function sqliteMutationCompiler(
+	options: CompileOptions | undefined,
+	upsertTarget?: string,
+): AdapterCompilerDeps {
+	checkSqliteCompileSchema(options?.schemaName);
+	const deps = compilerDeps(options);
+	return {
+		...deps,
+		prepareRead: (read) =>
+			prepareSqliteRead(read, deps, undefined, false, () => {}),
+		validateMutationWhere(condition, root) {
+			const ranges = new Map<string, ResolvedRange>();
+			addQualifier(ranges, root);
+			checkCondition(
+				condition,
+				({ column, range }) => {
+					const table = deps.model.getTable(range.table);
+					if (range.source !== 'declared' || !table)
+						return deferredRead('Reference to an undeclared mutation range');
+					return columnFromTable(column, table);
+				},
+				ranges,
+				root.id,
+				true,
+				{
+					model: deps.model,
+					depth: 0,
+					scalar: true,
+					...(upsertTarget !== undefined && { upsertTarget }),
+				},
+			);
+		},
+	};
+}

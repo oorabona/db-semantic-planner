@@ -47,7 +47,7 @@ import {
 	orderingOf,
 	type QueryBuilderImpl,
 } from './query-builder.js';
-import type { QueryBuilder } from './query-builder-types.js';
+import type { AnyQueryBuilder } from './query-builder-types.js';
 import { explicitWhereCondition } from './read-condition.js';
 import { readHooksOf, runStatementRead } from './read-with-hooks.js';
 import type { DefaultFilters, RefDefinition } from './schema.js';
@@ -60,9 +60,9 @@ import type { ColumnSpec } from './types.js';
  */
 export interface RecursiveOptions {
 	/** Base (anchor) query — produces the starting rows. */
-	readonly base: QueryBuilder<unknown>;
+	readonly base: AnyQueryBuilder;
 	/** Recursive step query — references the CTE name as its FROM table. */
-	readonly step: QueryBuilder<unknown>;
+	readonly step: AnyQueryBuilder;
 	/** Maximum recursion depth (guards against infinite loops). */
 	readonly maxDepth?: number;
 	/**

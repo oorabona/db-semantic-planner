@@ -38,6 +38,7 @@ export {
 	createPgsqlAdapterForSchema,
 	createSchema,
 	dropSchema,
+	dropTestDatabase,
 	execInSchema,
 	getPgsqlAdapter,
 	getTestAdapter,

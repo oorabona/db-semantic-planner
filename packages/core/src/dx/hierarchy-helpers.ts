@@ -38,13 +38,14 @@ export type SelfRefLookup =
  *
  * Candidates are the single-column self-referencing foreign keys with a
  * relation in that direction. A `parentId` that is missing or names none of
- * them is refused with the candidates to write. When several relations share
- * the column, the first declared is taken; the planner refuses what it cannot
- * walk.
+ * them is refused with the candidates to write. A column with two foreign keys
+ * that reference different columns is refused too: each one is another
+ * hierarchy.
  *
  * @param model - The model IR
  * @param table - The table name
- * @param direction - 'ancestors' (needs belongsTo/hasOne) or 'descendants' (needs hasMany)
+ * @param direction - 'ancestors' (needs belongsTo/hasOne) or 'descendants' (needs hasMany, or the
+ *   hasOne that a UNIQUE column gives to the referenced row)
  * @param parentId - The column referencing the parent node, as declared in the model
  * @returns The relation, a refusal, or null when the table has no candidate in that direction
  */
@@ -54,24 +55,54 @@ export function findSelfRefRelation(
 	direction: 'ancestors' | 'descendants',
 	parentId: unknown,
 ): SelfRefLookup | null {
-	const byColumn = new Map<string, { name: string; type: string }>();
+	const byColumn = new Map<
+		string,
+		{ name: string; type: string; key: string }
+	>();
+	const shared = new Map<string, string[]>();
 	for (const relation of model.getRelationsFrom(table) ?? []) {
 		if (relation.source !== relation.target) continue;
-		const key = relation.foreignKey;
+		if (relation.type === 'belongsToMany') continue;
+		const { foreignKey } = relation;
 		const column =
-			typeof key === 'string' ? key : key?.length === 1 ? key[0] : undefined;
+			typeof foreignKey === 'string'
+				? foreignKey
+				: foreignKey?.length === 1
+					? foreignKey[0]
+					: undefined;
 		if (column === undefined) continue;
-		const matches =
-			direction === 'ancestors'
-				? relation.type === 'belongsTo' || relation.type === 'hasOne'
-				: relation.type === 'hasMany';
-		if (matches && !byColumn.has(column))
-			byColumn.set(column, { name: relation.name, type: relation.type });
+		// Only the side of the referenced row has a sourceKey.
+		const inverse =
+			relation.type === 'hasMany' ||
+			(relation.type === 'hasOne' && relation.sourceKey !== undefined);
+		if (inverse !== (direction === 'descendants')) continue;
+		const key = JSON.stringify(
+			[
+				(direction === 'ancestors' ? relation.targetKey : relation.sourceKey) ??
+					model.getTable(table)?.primaryKey ??
+					[],
+			].flat(),
+		);
+		const first = byColumn.get(column);
+		if (first === undefined)
+			byColumn.set(column, { name: relation.name, type: relation.type, key });
+		else if (first.key !== key)
+			shared.set(column, [
+				...(shared.get(column) ?? [first.name]),
+				relation.name,
+			]);
 	}
 	if (byColumn.size === 0) return null;
 	const found =
 		typeof parentId === 'string' ? byColumn.get(parentId) : undefined;
-	if (found) return { relation: found };
+	if (found) {
+		const names = shared.get(parentId as string);
+		return names === undefined
+			? { relation: { name: found.name, type: found.type } }
+			: {
+					refusal: `column '${parentId}' of table '${table}' has several foreign keys to the table; include one of these relations by its name: ${names.map((name) => `'${name}'`).join(', ')}`,
+				};
+	}
 	const columns = [...byColumn.keys()].map((column) => `'${column}'`);
 	const write =
 		columns.length === 1

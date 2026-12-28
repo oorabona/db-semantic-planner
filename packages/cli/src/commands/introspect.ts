@@ -10,23 +10,13 @@ import { Command } from 'commander';
 import {
 	generateSchemaFileWithDiagnostics,
 	type SchemaCodegenOptions,
+	warningLine,
 } from '../generators/schema-codegen.js';
 import { createDbConnection, redactDbUrl } from '../utils/db-utils.js';
 
-function uniqueWarnings(warnings: readonly string[]): string[] {
-	const seen = new Set<string>();
-	const unique: string[] = [];
-	for (const warning of warnings) {
-		if (seen.has(warning)) continue;
-		seen.add(warning);
-		unique.push(warning);
-	}
-	return unique;
-}
-
 function reportWarnings(warnings: readonly string[]): void {
 	for (const warning of warnings) {
-		console.log(`   ⚠️  ${warning}`);
+		console.log(`   ⚠️  ${warningLine(warning)}`);
 	}
 }
 
@@ -87,22 +77,10 @@ export const introspectCommand = new Command('introspect')
 						schema: options.schemaName,
 						...(excludePatterns ? { exclude: excludePatterns } : {}),
 						...(includePatterns ? { include: includePatterns } : {}),
+						catalogNames: options.dbCasing === 'snake_case',
+						allColumns: true,
+						unsaid: true,
 					});
-
-					// Every relation and column a query could read, exported or not
-					const relations =
-						options.dbCasing === 'snake_case'
-							? await pool.query<{ relation: string; columns: string[] }>(
-									`SELECT relname::text AS relation, ARRAY(
-							SELECT attname::text FROM pg_catalog.pg_attribute
-							WHERE attrelid = pg_class.oid AND NOT attisdropped
-						) AS columns
-						FROM pg_catalog.pg_class
-						WHERE relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1)
-							AND relkind IN ('r', 'p', 'v', 'm', 'f', 'S')`,
-									[options.schemaName],
-								)
-							: undefined;
 
 					// Report what we found
 					const tableCount = model.tables.size;
@@ -120,13 +98,8 @@ export const introspectCommand = new Command('introspect')
 						introspectedAt: model.introspectedAt,
 						schemaName: options.schemaName,
 						dbCasing: options.dbCasing,
-						...(relations && {
-							catalogColumns: new Map(
-								relations.rows.map(({ relation, columns }) => [
-									relation,
-									columns,
-								]),
-							),
+						...(model.catalogNames && {
+							catalogColumns: model.catalogNames,
 						}),
 					};
 
@@ -134,10 +107,7 @@ export const introspectCommand = new Command('introspect')
 						model,
 						codegenOptions,
 					);
-					const warnings = uniqueWarnings(generated.warnings);
-					if (warnings.length > 0) {
-						reportWarnings(warnings);
-					}
+					reportWarnings(generated.warnings);
 					console.log('');
 
 					// Write output file

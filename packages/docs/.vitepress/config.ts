@@ -103,6 +103,7 @@ export default withMermaid(
 						items: [
 							{ text: 'Schema Definition', link: '/guide/schema' },
 							{ text: 'Queries', link: '/guide/queries' },
+							{ text: 'Column Names', link: '/guide/column-names' },
 							{ text: 'Pagination', link: '/guide/pagination' },
 							{ text: 'Relations & Includes', link: '/guide/includes' },
 							{ text: 'Result Hydration', link: '/guide/result-hydration' },
@@ -156,6 +157,10 @@ export default withMermaid(
 					{
 						text: 'Migration',
 						items: [
+							{
+								text: 'Upgrading to core 12 and adapter-pgsql 14',
+								link: '/guide/upgrading',
+							},
 							{ text: 'From Prisma', link: '/guide/migrating-from-prisma' },
 							{ text: 'From Drizzle', link: '/guide/migrating-from-drizzle' },
 							{ text: 'From Kysely', link: '/guide/migrating-from-kysely' },

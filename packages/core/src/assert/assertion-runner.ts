@@ -67,13 +67,23 @@ export function runAssertions(
 	for (const block of blocks) {
 		const queryIndex = resolveQueryIndex(block, queries);
 
-		// Skip if query index couldn't be resolved (validation should catch this earlier)
-		if (queryIndex === -1 || queryIndex >= results.length) {
-			continue;
-		}
-
 		const result = results[queryIndex];
 		if (!result) {
+			// The statement never ran, so none of its assertions can pass.
+			totalFailed += block.assertions.length;
+			queryResults.push({
+				queryIndex,
+				query: queries[queryIndex] ?? block.queryMatch ?? '',
+				querySuccess: false,
+				assertions: block.assertions.map(({ type, value }) => ({
+					type,
+					expected: value,
+					actual: undefined,
+					passed: false,
+					message: 'Not evaluated: the statement did not run',
+				})),
+				passed: false,
+			});
 			continue;
 		}
 

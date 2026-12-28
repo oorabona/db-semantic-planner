@@ -1416,7 +1416,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			'Invalid upsert: ON CONFLICT DO UPDATE has nothing to assign: the explicit set is empty, or every column this statement inserts is a conflict column; use doNothing() or name a column to update',
 		);
 		expect(() => base().onConflict(['nope']).doNothing().dump()).toThrow(
-			"Declared column 'archive.nope' is missing from the physical inventory.",
+			"Table 'archive' has no column 'nope'.",
 		);
 	});
 
