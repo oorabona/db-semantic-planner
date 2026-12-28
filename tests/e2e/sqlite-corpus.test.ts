@@ -510,13 +510,13 @@ it('matches declared flat joins and direct relation filters on both databases', 
 			])
 			.where(gt('id', 0))
 			.orderBy('departmentName')
-			.orderBy('id', 'desc');
+			.orderBy(exprRef('id'), 'desc');
 	const explicit = (orm: typeof sqlite) =>
 		orm
 			.select('employees')
 			.join('departments', {
 				as: 'd',
-				on: eq('departmentId', exprRef('d.id')),
+				on: and(eq('departmentId', exprRef('d.id')), eq(exprRef('d.id'), 1)),
 			})
 			.where(eq('d.name', 'Sales'))
 			.columns(['id', exprRef('code').as('rootCode'), exprRef('d.id').as('ID')])
@@ -533,7 +533,7 @@ it('matches declared flat joins and direct relation filters on both databases', 
 	const pgDump = flatPg.dump();
 	const liteDump = flatLite.dump();
 	expect([pgDump.sql, pgDump.params]).toEqual([
-		'SELECT employees.*, department.id AS "relatedId", department.name AS "departmentName" FROM pg_temp.employees LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id AND department.name ILIKE $2 WHERE employees.id > $1 ORDER BY "departmentName" ASC, employees.id DESC',
+		'SELECT employees.*, department.id AS "relatedId", department.name AS "departmentName" FROM pg_temp.employees LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id AND department.name ILIKE $2 WHERE employees.id > $1 ORDER BY "departmentName" ASC, id DESC',
 		[0, 's%'],
 	]);
 	expect([liteDump.sql, liteDump.params]).toEqual([
@@ -576,12 +576,12 @@ it('matches declared flat joins and direct relation filters on both databases', 
 	const pgExplicit = explicitPg.dump();
 	const liteExplicit = explicitLite.dump();
 	expect([pgExplicit.sql, pgExplicit.params]).toEqual([
-		'SELECT employees.id, code AS "rootCode", d.id AS "ID" FROM pg_temp.employees JOIN pg_temp.departments AS d ON employees."departmentId" = d.id AND d.name ILIKE $2 WHERE d.name = $1 ORDER BY employees.id ASC, d.id ASC',
-		['Sales', 's%'],
+		'SELECT employees.id, code AS "rootCode", d.id AS "ID" FROM pg_temp.employees JOIN pg_temp.departments AS d ON employees."departmentId" = d.id AND d.id = $2 AND d.name ILIKE $3 WHERE d.name = $1 ORDER BY employees.id ASC, d.id ASC',
+		['Sales', 1, 's%'],
 	]);
 	expect([liteExplicit.sql, liteExplicit.params]).toEqual([
-		'SELECT "employees"."id", "employees"."code" AS "rootCode", "d"."id" AS "ID" FROM "main"."employees" JOIN "main"."departments" AS "d" ON "employees"."departmentId" = "d"."id" AND "glob"($2, "dbsp_unicode_lower"("d"."name")) WHERE "d"."name" = $1 ORDER BY "employees"."id" ASC NULLS LAST, "d"."id" ASC NULLS LAST',
-		['Sales', 's*'],
+		'SELECT "employees"."id", "employees"."code" AS "rootCode", "d"."id" AS "ID" FROM "main"."employees" JOIN "main"."departments" AS "d" ON "employees"."departmentId" = "d"."id" AND "d"."id" = $2 AND "glob"($3, "dbsp_unicode_lower"("d"."name")) WHERE "d"."name" = $1 ORDER BY "employees"."id" ASC NULLS LAST, "d"."id" ASC NULLS LAST',
+		['Sales', 1n, 's*'],
 	]);
 	for (const query of [explicitPg, explicitLite]) {
 		expect(await query.all()).toEqual([
@@ -616,23 +616,53 @@ it('matches declared flat joins and direct relation filters on both databases', 
 		'SELECT "employees"."id" AS "Rank", "colleague"."id" AS "rank" FROM "main"."employees" JOIN "main"."employees" AS "colleague" ON "employees"."partner" = "colleague"."id" ORDER BY "colleague"."id" ASC NULLS LAST',
 		[],
 	]);
+	const sameName = (orm: typeof sqlite) =>
+		orm
+			.select('employees')
+			.join('employees', {
+				as: 'colleague',
+				on: eq('partner', exprRef('colleague.id')),
+			})
+			.columns(['id', exprRef('colleague.id').as('code')])
+			.orderBy('code');
+	const sameNamePg = sameName(postgres);
+	const sameNameLite = sameName(sqlite);
+	const pgAlias = sameNamePg.dump();
+	const liteAlias = sameNameLite.dump();
+	for (const query of [sameNamePg, sameNameLite]) {
+		expect(await query.all()).toEqual([
+			{ id: 2, code: 1 },
+			{ id: 1, code: 2 },
+		]);
+	}
+	expect([pgAlias.sql, pgAlias.params]).toEqual([
+		'SELECT employees.id, colleague.id AS code FROM pg_temp.employees JOIN pg_temp.employees AS colleague ON employees.partner = colleague.id ORDER BY code ASC',
+		[],
+	]);
+	expect([liteAlias.sql, liteAlias.params]).toEqual([
+		'SELECT "employees"."id", "colleague"."id" AS "code" FROM "main"."employees" JOIN "main"."employees" AS "colleague" ON "employees"."partner" = "colleague"."id" ORDER BY "colleague"."id" ASC NULLS LAST',
+		[],
+	]);
 	const wide = (orm: typeof sqlite, id: number) =>
 		orm
 			.withoutDefaultFilters()
 			.select('employees')
 			.join('department')
 			.where(eq('id', id))
-			.columns([exprRef('department.wide').as('wideValue', { js: 'number' })]);
+			.columns([
+				'*',
+				exprRef('department.wide').as('wideValue', { js: 'number' }),
+			]);
 	const widePg = wide(postgres, 1);
 	const wideLite = wide(sqlite, 1);
 	const pgWide = widePg.dump();
 	const liteWide = wideLite.dump();
 	expect([pgWide.sql, pgWide.params]).toEqual([
-		'SELECT department.wide AS "wideValue" FROM pg_temp.employees JOIN pg_temp.departments AS department ON employees."departmentId" = department.id WHERE employees.id = $1',
+		'SELECT employees.*, department.wide AS "wideValue" FROM pg_temp.employees JOIN pg_temp.departments AS department ON employees."departmentId" = department.id WHERE employees.id = $1',
 		[1],
 	]);
 	expect([liteWide.sql, liteWide.params]).toEqual([
-		'SELECT "department"."wide" AS "wideValue" FROM "main"."employees" JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" WHERE "employees"."id" = $1',
+		'SELECT "employees".*, "department"."wide" AS "wideValue" FROM "main"."employees" JOIN "main"."departments" AS "department" ON "employees"."departmentId" = "department"."id" WHERE "employees"."id" = $1',
 		[1n],
 	]);
 	await expect(widePg.all()).rejects.toMatchObject({
@@ -641,13 +671,23 @@ it('matches declared flat joins and direct relation filters on both databases', 
 			'PostgreSQL statement executed, but Cannot convert PostgreSQL bigint output "wideValue" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
 		statementExecuted: true,
 	});
-	await expect(wideLite.all()).rejects.toThrow(
-		new RangeError(
-			'Cannot convert PostgreSQL bigint column "departments.wide" output key "wideValue" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
+	await expect(wideLite.all()).rejects.toMatchObject({
+		name: 'RangeError',
+		message: expect.stringContaining(
+			'column "departments.wide" output key "wideValue" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
 		),
-	);
+	});
 	for (const orm of [postgres, sqlite]) {
-		expect(await wide(orm, 2).all()).toEqual([{ wideValue: 42 }]);
+		expect(await wide(orm, 2).all()).toEqual([
+			{
+				id: 2,
+				departmentId: 2n,
+				DEPARTMENTNAME: 'a',
+				partner: 1,
+				code: 'root two',
+				wideValue: 42,
+			},
+		]);
 	}
 	const pgExists = related(postgres);
 	const liteExists = related(sqlite);

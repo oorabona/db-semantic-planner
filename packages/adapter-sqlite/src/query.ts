@@ -174,6 +174,23 @@ function checkCondition(
 		case 'not':
 			checkCondition(condition.condition, resolveColumn, ranges, allowRelation);
 			return;
+		case 'expression': {
+			const { comparison, expression } = condition;
+			if (
+				!comparison ||
+				expression.kind !== 'ref' ||
+				expression.operand.kind !== 'column'
+			) {
+				deferredRead(`${condition.kind} condition`);
+			}
+			checkCondition(
+				{ kind: 'comparison', left: expression.operand, ...comparison },
+				resolveColumn,
+				ranges,
+				allowRelation,
+			);
+			return;
+		}
 		case 'like': {
 			const { left } = condition;
 			if (condition.jsonPath?.length) deferredRead('LIKE on a JSON path');
@@ -388,7 +405,11 @@ function lowerReadOrdering(
 		if (name === undefined) return deferredRead('Expression ordering');
 		const sourceQualifier = outputName(source?.at(-2));
 		const qualifier = sourceQualifier ?? rootQualifier;
-		const { column: declaration } = column(name, sourceQualifier);
+		const wildcardColumn =
+			aliasIndex === -1 && fields?.length === 1 && hasStar
+				? table.columns.find((column) => column.name === name)
+				: undefined;
+		const declaration = wildcardColumn ?? column(name, sourceQualifier).column;
 		if (
 			distinct &&
 			aliasIndex === -1 &&
