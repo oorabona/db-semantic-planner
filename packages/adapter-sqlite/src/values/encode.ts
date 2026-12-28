@@ -7,7 +7,10 @@ import { encodeTemporal } from './temporal.js';
 
 export type SqliteValue = null | bigint | number | string | Uint8Array;
 
-function encodeInteger(value: unknown, bits: 16 | 32 | 64): bigint | undefined {
+export function encodeInteger(
+	value: unknown,
+	bits: 16 | 32 | 64,
+): bigint | undefined {
 	let integer: bigint;
 	if (typeof value === 'bigint') {
 		integer = value;

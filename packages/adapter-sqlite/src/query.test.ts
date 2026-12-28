@@ -151,7 +151,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 					.distinctOn('team')
 					.orderBy('team')
 					.orderBy(span),
-				'Sort the output rows in your application before applying pagination.',
+				'Read the candidate rows and sort them in your application, then keep the first row for each group before applying pagination.',
 			],
 			[
 				read.columns(['team', op('+', span, 1).as('value')]).groupBy(['team']),
@@ -183,10 +183,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				),
 				'Use a declared-column predicate in the subquery',
 			],
-			[
-				read.where(span.eq('2')),
-				'Compare an int32 expression with an int32 value',
-			],
+			[read.where(span.eq('2')), 'Compare integer values with integers'],
 			[read.where(span.eq(1.5)), /signed 32-bit integer/],
 			[
 				read.where(op('>=', exprRef('units'), param(1.5)).eq(null)),

@@ -999,7 +999,12 @@ function lowerReadOrdering(
 				? { node: sourceNode }
 				: computed.output(sourceNode, false);
 		if (scalar) {
-			if (distinct || statement.distinctClause?.length)
+			if (statement.distinctClause?.length)
+				deferredRead(
+					'Computed ordering with DISTINCT ON',
+					'Read the candidate rows and sort them in your application, then keep the first row for each group before applying pagination.',
+				);
+			if (distinct)
 				deferredRead(
 					'Computed ordering with DISTINCT',
 					'Sort the output rows in your application before applying pagination.',

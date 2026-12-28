@@ -2503,6 +2503,126 @@ it('matches computed CASE, int32 and count outputs on both databases', async () 
 	});
 });
 
+it('matches PostgreSQL integer operand types in computed HAVING comparisons', async () => {
+	const definition = schema({
+		employees: {
+			units: 'integer',
+			small: { type: 'integer', dbType: 'smallint' },
+			whole: 'bigint',
+		},
+	});
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const seed =
+		'INSERT INTO employees VALUES (1,32767,2147483649), (3,2,2147483650), (5,0,2147483648)';
+	await client.query(
+		'CREATE TEMP TABLE employees(units integer, small smallint, whole bigint)',
+	);
+	await client.query(seed);
+	database.exec(
+		'CREATE TABLE employees(units INTEGER, small INTEGER, whole INTEGER)',
+	);
+	database.exec(seed);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const grouped = (orm: typeof sqlite) =>
+		orm
+			.select('employees')
+			.columns(['units'])
+			.groupBy(['units'])
+			.orderBy('units');
+	const having = (orm: typeof sqlite, comparison: ReturnType<typeof op>) =>
+		grouped(orm).having(
+			op('=', comparison, op('>', op('+', exprRef('units'), 1), 2)).eq(true),
+		);
+	const valid = [
+		{
+			comparison: op('>', min('small'), literal(32768)),
+			pg: [
+				'SELECT employees.units FROM pg_temp.employees GROUP BY employees.units HAVING ((min(employees.small) > 32768) = ((employees.units + 1) > 2)) = $1 ORDER BY employees.units ASC',
+				[true],
+			],
+			sqlite: [
+				'SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (("min"("employees"."small") > 32768) = (("employees"."units" + 1) > 2)) = $1 ORDER BY "employees"."units" ASC NULLS LAST',
+				[1n],
+			],
+			rows: [{ units: 1 }],
+		},
+		{
+			comparison: op('>', max('whole'), param(2147483648)),
+			pg: [
+				'SELECT employees.units FROM pg_temp.employees GROUP BY employees.units HAVING ((max(employees.whole) > $1) = ((employees.units + 1) > 2)) = $2 ORDER BY employees.units ASC',
+				[2147483648, true],
+			],
+			sqlite: [
+				'SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (("max"("employees"."whole") > $1) = (("employees"."units" + 1) > 2)) = $2 ORDER BY "employees"."units" ASC NULLS LAST',
+				[2147483648n, 1n],
+			],
+			rows: [{ units: 3 }],
+		},
+		{
+			comparison: op('<', param(2147483648n), max('whole')),
+			pg: [
+				'SELECT employees.units FROM pg_temp.employees GROUP BY employees.units HAVING (($1 < max(employees.whole)) = ((employees.units + 1) > 2)) = $2 ORDER BY employees.units ASC',
+				[2147483648n, true],
+			],
+			sqlite: [
+				'SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (($1 < "max"("employees"."whole")) = (("employees"."units" + 1) > 2)) = $2 ORDER BY "employees"."units" ASC NULLS LAST',
+				[2147483648n, 1n],
+			],
+			rows: [{ units: 3 }],
+		},
+		{
+			comparison: op('>', max('whole'), literal(2147483648)),
+			pg: [
+				'SELECT employees.units FROM pg_temp.employees GROUP BY employees.units HAVING ((max(employees.whole) > 2147483648) = ((employees.units + 1) > 2)) = $1 ORDER BY employees.units ASC',
+				[true],
+			],
+			sqlite: [
+				'SELECT "employees"."units" FROM "main"."employees" GROUP BY "employees"."units" HAVING (("max"("employees"."whole") > 2147483648) = (("employees"."units" + 1) > 2)) = $1 ORDER BY "employees"."units" ASC NULLS LAST',
+				[1n],
+			],
+			rows: [{ units: 3 }],
+		},
+	];
+	for (const example of valid) {
+		for (const [engine, orm] of [
+			['pg', postgres],
+			['sqlite', sqlite],
+		] as const) {
+			const query = having(orm, example.comparison);
+			const { sql, params } = query.dump();
+			expect([sql, params]).toStrictEqual(example[engine]);
+			expect(await query.all()).toStrictEqual(example.rows);
+		}
+	}
+	const outOfRange = [
+		[op('>', min('small'), param(32768)), '16-bit'],
+		[op('<', param(32768), min('small')), '16-bit'],
+		[op('>', max('units'), param(2147483648)), '32-bit'],
+		[op('>', max('whole'), param(9223372036854775808n)), '64-bit'],
+	] as const;
+	for (const [comparison, width] of outOfRange) {
+		await expect(having(postgres, comparison).all()).rejects.toMatchObject({
+			code: '22003',
+		});
+		expect(() => having(sqlite, comparison).dump()).toThrow(
+			`Use an exact signed ${width} integer parameter for this comparison.`,
+		);
+	}
+});
+
 it('matches signed average rounding and UTF-8 extrema on both databases', async () => {
 	const definition = schema({
 		samples: { team: 'text', units: 'integer', label: 'text' },
