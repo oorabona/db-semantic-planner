@@ -1032,6 +1032,24 @@ it('matches grouped and implicit aggregates on both databases', async () => {
 				.columns(['team', count().as('n')])
 				.groupBy(['team'])
 				.having(fn('count', star()).gt(literal('2'))),
+			boolOrder: read
+				.columns(['active', count().as('n')])
+				.groupBy(['active'])
+				.orderBy('active'),
+			aggregateRight: read
+				.columns(['team', count().as('n'), sum('units').as('s')])
+				.groupBy(['team'])
+				.having(gt('n', exprRef('s'))),
+			nullArgument: read
+				.columns(['team', sum('quota').as('total')])
+				.groupBy(['team'])
+				.having(isDistinctFrom('total', param(null)))
+				.orderBy('team'),
+			distinctOrder: read
+				.columns(['team', count().as('n')])
+				.groupBy(['team'])
+				.distinct()
+				.orderBy(count(), 'desc'),
 			empty: empty.columns([
 				count().as('n'),
 				sum('units').as('total'),
@@ -1149,6 +1167,60 @@ it('matches grouped and implicit aggregates on both databases', async () => {
 				[2n],
 			],
 			rows: [{ team: 'alpha', n: 3n }],
+		},
+		boolOrder: {
+			pg: [
+				'SELECT employees.active, count(*) AS n FROM pg_temp.employees GROUP BY employees.active ORDER BY employees.active ASC',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."active", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."active" ORDER BY "employees"."active" ASC NULLS LAST',
+				[],
+			],
+			rows: [
+				{ active: false, n: 2n },
+				{ active: true, n: 4n },
+			],
+		},
+		aggregateRight: {
+			pg: [
+				'SELECT employees.team, count(*) AS n, sum(employees.units) AS s FROM pg_temp.employees GROUP BY employees.team HAVING count(*) > sum(employees.units)',
+				[],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "count"(*) AS "n", "sum"("employees"."units") AS "s" FROM "main"."employees" GROUP BY "employees"."team" HAVING "count"(*) > "sum"("employees"."units")',
+				[],
+			],
+			rows: [{ team: 'alpha', n: 3n, s: 1n }],
+		},
+		nullArgument: {
+			pg: [
+				'SELECT employees.team, sum(employees.quota) AS total FROM pg_temp.employees GROUP BY employees.team HAVING sum(employees.quota) IS DISTINCT FROM $1 ORDER BY employees.team ASC',
+				[null],
+			],
+			sqlite: [
+				'SELECT "employees"."team", "dbsp_integer_sum"("employees"."quota") AS "total" FROM "main"."employees" GROUP BY "employees"."team" HAVING "dbsp_integer_sum"("employees"."quota") IS DISTINCT FROM $1 ORDER BY "employees"."team" ASC NULLS LAST',
+				[null],
+			],
+			rows: [
+				{ team: 'Zulu', total: '18446744073709551613' },
+				{ team: 'alpha', total: '1' },
+			],
+		},
+		distinctOrder: {
+			pg: [
+				'SELECT DISTINCT employees.team, count(*) AS n FROM pg_temp.employees GROUP BY employees.team ORDER BY count(*) DESC',
+				[],
+			],
+			sqlite: [
+				'SELECT DISTINCT "employees"."team", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."team" ORDER BY "count"(*) DESC NULLS FIRST',
+				[],
+			],
+			rows: [
+				{ team: 'alpha', n: 3n },
+				{ team: 'Zulu', n: 2n },
+				{ team: 'empty', n: 1n },
+			],
 		},
 		empty: {
 			pg: [

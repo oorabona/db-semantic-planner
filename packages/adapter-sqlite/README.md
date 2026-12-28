@@ -298,9 +298,8 @@ order with the grouping columns, and add a tie breaker when the selected row
 must be predictable. Limit and offset apply to the selected rows. Grouping by
 decimals requires a declared scale, and external writes must use the adapter's
 canonical fixed-scale text. JSON, JSONB and lists cannot serve as group keys.
-For ordering, use a sortable scalar such as an integer or text column.
-Booleans, UUIDs, binary values, decimals, documents and lists cannot serve as
-sort keys.
+For `distinctOn()` ordering, use integer, floating-point, text or temporal
+columns.
 
 ```js
 import { cast, createOrm, exprRef, literal, op, param, schema } from '@dbsp/core';
@@ -394,7 +393,8 @@ a separate read when you need that scalar.
 
 Use `groupBy()` with named columns and `count`, `sum`, `avg`, `min` or
 `max`. You can group or aggregate columns from a flat join. A projected
-column outside an aggregate must appear in `groupBy()`. Grouping and aggregate
+column outside an aggregate must appear in `groupBy()`. List the grouped
+outputs in `.columns(...)`. Grouping and aggregate
 `DISTINCT` accept integers, booleans, binary text and canonical fixed-scale
 decimals.
 

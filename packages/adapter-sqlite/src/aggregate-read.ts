@@ -128,8 +128,27 @@ export function lowerSqliteAggregateCondition(
 	lookup: ColumnLookup,
 ): SqlNode {
 	if ('A_Expr' in node && node.A_Expr.lexpr) {
-		const aggregate = sqliteAggregate(node.A_Expr.lexpr, lookup);
-		if (aggregate) return { A_Expr: { ...node.A_Expr, lexpr: aggregate.node } };
+		const left = sqliteAggregate(node.A_Expr.lexpr, lookup);
+		if (!left) return node;
+		const right = sqliteAggregate(node.A_Expr.rexpr, lookup);
+		if (right) {
+			const kind = classifySqliteColumn(left.result).kind;
+			if (
+				(kind !== 'integer' && kind !== 'text') ||
+				classifySqliteColumn(right.result).kind !== kind
+			)
+				throw new InvalidOperationError(
+					'SQLite HAVING',
+					'Compare two integer aggregates or two text aggregates.',
+				);
+		}
+		return {
+			A_Expr: {
+				...node.A_Expr,
+				lexpr: left.node,
+				...(right && { rexpr: right.node }),
+			},
+		};
 	}
 	if ('NullTest' in node && node.NullTest.arg) {
 		const aggregate = sqliteAggregate(node.NullTest.arg, lookup);

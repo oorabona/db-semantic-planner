@@ -65,6 +65,10 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 		const grouped = read.columns(['team', count().as('n')]).groupBy(['team']);
 		const cases = [
 			[
+				read.groupBy(['team']),
+				'List the grouped outputs explicitly with .columns(...).',
+			],
+			[
 				read.columns(['team', 'id', count().as('n')]).groupBy(['team']),
 				'Include "id" in groupBy() or select it through an aggregate.',
 			],

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
 	type AdapterCompilerDeps,
 	type CompilerDialect,
@@ -642,12 +643,17 @@ function checkHaving(
 				: condition.kind === 'comparison'
 					? condition
 					: undefined;
-		if (
-			comparison &&
-			comparison.right.kind !== 'parameter' &&
-			comparison.right.kind !== 'literal'
-		)
+		const right = comparison?.right;
+		if (right?.kind === 'call' && sqliteAggregateName(right.name)) {
+			if (right.filter)
+				checkCondition(right.filter, resolveColumn, ranges, rootId, false);
+		} else if (
+			right &&
+			right.kind !== 'parameter' &&
+			right.kind !== 'literal'
+		) {
 			deferredRead('Comparison of an aggregate with an expression');
+		}
 		return;
 	}
 	checkCondition(
@@ -714,7 +720,11 @@ function prepareReadTargets(
 		const qualifier = outputName(fields?.at(-2));
 		const field = fields?.at(-1);
 		if (field && 'A_Star' in field) {
-			if (checkGrouped) deferredRead('Wildcard in a grouped projection');
+			if (checkGrouped)
+				deferredRead(
+					'Wildcard in a grouped projection',
+					'List the grouped outputs explicitly with .columns(...).',
+				);
 			if (qualifier !== rootQualifier && (joined || qualifier !== undefined))
 				deferredRead(
 					'Wildcard across joined ranges',
@@ -816,9 +826,17 @@ function lowerReadOrdering(
 					? { result: output.column, node: sourceNode }
 					: sqliteAggregate(sourceNode, column);
 			if (aggregate) {
-				if (distinct && aliasIndex === -1)
+				if (
+					distinct &&
+					aliasIndex === -1 &&
+					!statement.targetList?.some(
+						(target) =>
+							'ResTarget' in target &&
+							isDeepStrictEqual(target.ResTarget.val, aggregate.node),
+					)
+				)
 					throw new Error(
-						'Order SELECT DISTINCT by a projected aggregate alias.',
+						'Include the ORDER BY aggregate in the SELECT DISTINCT projection.',
 					);
 				checkComparison(aggregate.result, true);
 				return { SortBy: { ...sort, node: aggregate.node } };
@@ -853,7 +871,8 @@ function lowerReadOrdering(
 				'Include the ORDER BY column in the SELECT DISTINCT projection.',
 			);
 		}
-		checkComparison(declaration, true);
+		if (!checkGrouped || classifySqliteColumn(declaration).kind !== 'boolean')
+			checkComparison(declaration, true);
 		return {
 			SortBy: {
 				...sort,
@@ -1023,6 +1042,7 @@ export function compileSqliteRead<T>(
 			encodeAggregateComparison(call, value, literal) {
 				const aggregate = sqliteAggregate(call, outputColumn);
 				if (!aggregate) return;
+				if (value === null) return null;
 				const kind = checkComparison(aggregate.result, false);
 				// Explicit numeric literals have their own width in PostgreSQL.
 				if (literal && kind === 'integer' && typeof value === 'number')
