@@ -274,8 +274,8 @@ Set `lockTimeoutMs` to allow a bounded wait for another writer, or use
 `readOnly: true` for a read-only transaction. Isolation requests use SQLite's
 serializable isolation.
 
-The ORM supports column projections, scalar filters, flat joins and a single
-literal row insert. For the same page across engines,
+The ORM supports column projections, scalar filters, flat joins and ordinary
+inserts, updates, deletes and upserts. For the same page across engines,
 order by a total key such as a primary key. Decimals, JSON and lists support
 projection, assignment and null tests in this version. Use the native
 connection for schema setup before starting ORM work.
@@ -567,12 +567,62 @@ try {
 }
 ```
 
+## Write rows
+
+Use the insert, update, delete and upsert builders with scalar assignments.
+Ask for declared columns with `.returning(...)`, or use `.affectedRows()`
+to count the rows changed by the statement. Returned rows have no guaranteed
+order. If the adapter cannot decode returned values, it rolls back that statement.
+
+```js
+import { createOrm, eq, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec("CREATE TABLE employees (id INT PRIMARY KEY, label TEXT DEFAULT 'New')");
+  const definition = schema({ employees: {
+    id: { type: 'integer', primaryKey: true },
+    label: { type: 'text', nullable: true, default: 'New' },
+  } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const inserted = await orm.insert('employees').values([{ id: 1 }, { id: 2 }])
+    .returning(['id', 'label']).execute();
+  console.log(inserted.toSorted((a, b) => a.id - b.id));
+  console.log(await orm.update('employees').where(eq('id', 2))
+    .set({ label: undefined }).returning(['id', 'label']).execute());
+} finally {
+  database.close();
+}
+```
+
+Omit a field to use its default or let SQLite allocate a generated key. An
+explicitly present `undefined` is treated as SQL NULL. In a multi-row insert or
+upsert, give each row the same fields. To use different defaults, group rows by
+their field lists and write all groups in one transaction. This form uses one
+SQL statement for each group.
+
+Upsert takes the columns of a declared primary or complete unique key. For
+multiple `doUpdate()` rows, supply distinct, non-null integer, text or UUID
+key tuples. Use one row per statement when changing a conflict key or a column
+referenced by a value-changing `ON UPDATE` action. Use `.transaction(callback,
+{ lockTimeoutMs })` to set how long a writer may wait for a competing connection.
+A standalone write that returns rows uses a zero writer lock timeout.
+
+Use `fn('now')` with a timestamp field to store the statement time, as with a
+translated `now()` column default. SQLite can advance that time between
+statements in a transaction. PostgreSQL uses the transaction start time.
+
+| Write form | SQLite behavior |
+| --- | --- |
+| Multiple upsert rows with a conflict predicate that rereads the target table | Refused. Use one statement per row if later rows should see earlier changes. |
+| Upsert into a table named `excluded` | Refused. Use a different table name. |
+
 ## Unsupported SQL constructs
 
 Use the default `main` schema. The SQLite adapter refuses `withSchema()`
-when you select a schema. Compilation refuses returned mutation columns,
-authored window expressions and native array expressions. Run mutations
-without `.returning()`. For a window, project the input columns and compute
+when you select a schema. Compilation refuses authored window expressions and
+native array expressions. For a window, project the input columns and compute
 the result in your application. For membership, use a scalar membership
 filter. List columns and JSON documents support assignments and projections.
 

@@ -529,6 +529,7 @@ test('waits asynchronously for another connection and restores its native busy t
 	const path = join(directory, 'employees.sqlite');
 	let first: DatabaseSync | undefined;
 	let second: DatabaseSync | undefined;
+	let held: Promise<void> | undefined;
 	const release = latch();
 	try {
 		first = openSqliteDatabase(path);
@@ -545,7 +546,7 @@ test('waits asynchronously for another connection and restores its native busy t
 			adapter: createSqliteAdapter(second),
 		});
 		const began = latch();
-		const held = one.transaction(async (tx) => {
+		held = one.transaction(async (tx) => {
 			await tx.insert('employees').values({ id: 1, name: 'First' }).execute();
 			began.release();
 			await release.ready;
@@ -556,27 +557,37 @@ test('waits asynchronously for another connection and restores its native busy t
 			two.transaction(timeoutCallback, { lockTimeoutMs: 0 }),
 		).rejects.toThrow('lockTimeoutMs (0)');
 		expect(timeoutCallback).not.toHaveBeenCalled();
+		await expect(
+			two
+				.insert('employees')
+				.values({ id: 3, name: 'Blocked' })
+				.returning(['id'])
+				.execute(),
+		).rejects.toThrow('lockTimeoutMs (0)');
 		expect(second.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(750);
 		const releasing = setTimeout(20).then(release.release);
-		await two.transaction(
+		const returned = await two.transaction(
 			async (tx) => {
 				expect(contender.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(
 					750,
 				);
-				await tx
+				return tx
 					.insert('employees')
 					.values({ id: 2, name: 'Second' })
+					.returning(['id', 'name'])
 					.execute();
 			},
 			{ lockTimeoutMs: 500 },
 		);
 		await Promise.all([held, releasing]);
+		expect(returned).toStrictEqual([{ id: 2, name: 'Second' }]);
 		expect(second.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(750);
 		expect(
 			await two.select('employees').where(eq('id', 2)).all(),
 		).toStrictEqual([{ id: 2, name: 'Second' }]);
 	} finally {
 		release.release();
+		await held?.catch(() => {});
 		second?.close();
 		first?.close();
 		rmSync(directory, { recursive: true, force: true });
@@ -721,6 +732,97 @@ test('preserves both failures and stops using a handle after rollback cannot con
 			'Close this connection and create a new DatabaseSync',
 		);
 		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
+const returnedIntegers = schema({
+	employees: {
+		id: { type: 'integer', primaryKey: true },
+		amount: { type: 'bigint', js: 'number' },
+	},
+});
+
+test('rolls back a write if its returned rows cannot be decoded', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec('CREATE TABLE employees(id INT PRIMARY KEY, amount BIGINT)');
+		const orm = createOrm({
+			schema: returnedIntegers,
+			adapter: createSqliteAdapter(database),
+		});
+		const tooWide = 9223372036854775807n;
+		await expect(
+			orm
+				.insert('employees')
+				.values({ id: 1, amount: tooWide })
+				.returning(['amount'])
+				.execute(),
+		).rejects.toThrow('outside Number.MAX_SAFE_INTEGER');
+		expect(await orm.select('employees').all()).toStrictEqual([]);
+
+		await orm.transaction(async (tx) => {
+			await tx.insert('employees').values({ id: 1, amount: 3n }).execute();
+			await expect(
+				tx
+					.update('employees')
+					.where(eq('id', 1))
+					.set({ amount: tooWide })
+					.returning(['amount'])
+					.execute(),
+			).rejects.toThrow('outside Number.MAX_SAFE_INTEGER');
+			await tx.insert('employees').values({ id: 2, amount: 7n }).execute();
+		});
+		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+			{ id: 1, amount: 3 },
+			{ id: 2, amount: 7 },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
+test('rejects the root commit when cleanup of a failed returning write fails', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec('CREATE TABLE employees(id INT PRIMARY KEY, amount BIGINT)');
+		const orm = createOrm({
+			schema: returnedIntegers,
+			adapter: createSqliteAdapter(database),
+		});
+		const original = database.exec.bind(database);
+		const cleanupFailure = new Error('Savepoint rollback failed');
+		const exec = vi.spyOn(database, 'exec').mockImplementation((sql) => {
+			if (sql.startsWith('ROLLBACK TO ')) throw cleanupFailure;
+			original(sql);
+		});
+		const failure = {
+			message: 'SQLite savepoint cleanup failed.',
+			errors: [
+				expect.objectContaining({
+					message: expect.stringContaining('outside Number.MAX_SAFE_INTEGER'),
+				}),
+				cleanupFailure,
+			],
+		};
+		try {
+			await expect(
+				orm.transaction(async (tx) => {
+					await tx.insert('employees').values({ id: 1, amount: 5n }).execute();
+					await expect(
+						tx
+							.insert('employees')
+							.values({ id: 2, amount: 9223372036854775807n })
+							.returning(['amount'])
+							.execute(),
+					).rejects.toMatchObject(failure);
+				}),
+			).rejects.toMatchObject(failure);
+		} finally {
+			exec.mockRestore();
+		}
+		expect(await orm.select('employees').all()).toStrictEqual([]);
 	} finally {
 		database.close();
 	}
