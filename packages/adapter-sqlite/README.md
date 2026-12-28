@@ -95,8 +95,9 @@ When writing through native SQLite or retaining historical rows, preserve
 that encoding in the stored values. Use the typed default, or a SQL literal
 that already has the stored representation. A UUID literal uses
 lowercase text, and an integer uses plain decimal digits with an optional sign.
-Declare a scale for a decimal key and match it in SQL literals,
-such as `'1.00'` for `numeric(12,2)`. Use a scalar column as the key when
+Declare a scale for a decimal key. Use a typed default or canonical text in
+SQL defaults on every decimal column, such as `'1.00'` for `numeric(12,2)`
+or `'10'` for an unscaled decimal. Use a scalar column as the key when
 storing a JSON or JSONB document.
 A partial-index predicate runs in SQLite as written, so compare a UUID, date
 or decimal with the text DBSP stores.
@@ -504,8 +505,15 @@ SQLite sorts projected column aliases by their qualified sources. With
 `columns(['*'])`, `orderBy(exprRef('id'))` sorts by the root `id`.
 
 Use `.as('total', { js: 'number' })` to request a number for a named bigint or
-decimal output. The adapter refuses values that conversion would change. To
-sort exact decimals, select the values and sort them in your application.
+decimal output. The adapter refuses values that conversion would change.
+
+Use ordinary values or `param()` to compare declared decimals in a read.
+Pass strings for values beyond JavaScript number precision. Equality,
+inequality, ordering and inclusive `BETWEEN` compare the numeric values.
+Fixed-scale equality can use a declared index. Decimal range predicates and
+numeric sort keys use expressions over the stored text. Use `inArray()` with
+a fixed-scale decimal column. For a nullable decimal use `isNull()` or
+`isNotNull()`.
 
 Use `existsSubquery()` for presence and `inSubquery()` for membership in `WHERE`.
 You can nest up to three subquery levels, including aggregate scalars. Select one
@@ -524,15 +532,20 @@ outputs in `.columns(...)`. Grouping and aggregate
 `DISTINCT` accept integers, booleans, binary text and canonical fixed-scale
 decimals.
 
-`sum` and `avg` accept integer inputs. `min` and `max` accept integers, binary
-text and SQL `date`. Date extrema decode to JavaScript `Date` using the
-runtime's local time zone. Counts are bigint by default. Integer averages and
-sums of bigint columns are exact decimal text. Use count or a sum over a
-smallint or integer column to order groups numerically.
+`sum` and `avg` accept integers and decimals. `min` and `max` also accept
+binary text and SQL `date`. Date extrema decode to JavaScript `Date` using
+the runtime's local time zone. Counts are bigint by default. Decimal
+aggregates, integer averages and sums of bigint columns return decimal text
+by default. A decimal sum keeps the greatest input scale. An average uses
+PostgreSQL's numeric rounding and display scale. Equal decimal extrema may
+return either stored spelling.
 
 Use `having()` with a typed aggregate alias or a direct aggregate expression.
 Use safe JavaScript integers as numeric literals. Bind a bigint or integer
 text for exact thresholds beyond that range.
+`HAVING` accepts a finite decimal value compared with `SUM` of a declared
+decimal column. Use a typed named read to apply a decimal predicate to other
+aggregate outputs.
 `filter()` restricts the rows an aggregate reads. `fn()` supports count, sum,
 min and max with declared columns, and `fn('count', star())` counts rows.
 For a filtered aggregate in a `DISTINCT` projection, order by its projected alias.
@@ -577,8 +590,9 @@ PostgreSQL's default NULL order. Text order follows SQLite's binary collation
 on generated tables.
 
 `wCount()` counts rows and `wCount(column)` counts non-NULL input. Ranking and
-counts return bigint by default. `wSum()` and `wAvg()` accept integer columns.
-An average or a sum over a bigint column returns exact decimal text by default.
+counts return bigint by default. `wSum()` and `wAvg()` accept integer and
+decimal columns. A decimal sum, bigint sum or average returns exact decimal
+text by default.
 With a window order, a running aggregate includes the current row's peers.
 Without it, the frame is the whole partition. `wMin()` and `wMax()` accept
 integer, finite double, binary text, date, time and timestamp columns. `lag()`
@@ -587,10 +601,8 @@ with NULL at the edge. Bigint and exact decimal window outputs accept the
 existing numeric read options in `.as()`. Other results use the declared
 conversion.
 
-Use a named CTE to filter a window output. Project exact decimal window outputs
-or filter them with `isNull()` and `isNotNull()`. Use application comparisons or
-a different sort key for other predicates and orderings on those outputs. Run
-`distinctOn()` and locking reads separately.
+Order by a decimal window output in the selecting read. Use a named CTE to
+filter a window output. Run `distinctOn()` and locking reads separately.
 
 ```js
 import { createOrm, eq, rank, schema } from '@dbsp/core';
@@ -735,10 +747,9 @@ ordering, pagination, a lock or `distinctOn()`. Compound sorts, other read
 sorts and scalar comparisons accept Boolean, canonical UUID and BLOB values.
 BLOBs compare their bytes in unsigned order. Use binary collations for
 compound equality, compound sort keys and inclusive `BETWEEN`.
-Supply both `BETWEEN` bounds. Use SQL NULL tests on exact decimals. Compare
-their values or sort them in the application. `.first()` limits the native
-statement when it can, and gives after-query hooks the full result when such
-hooks apply.
+Supply both `BETWEEN` bounds. Compound ordering compares declared decimals
+by their numeric values. `.first()` limits the native statement when it can,
+and gives after-query hooks the full result when such hooks apply.
 
 ```js
 import { createOrm, eq, schema } from '@dbsp/core';
@@ -933,8 +944,9 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `sum`, `avg` on integers | SUM and AVG with PostgreSQL numeric widths and rounding | Native safe cases and exact adapter callbacks `dbsp_integer_sum` / `dbsp_integer_avg` for wider results | Available by input |
 | `min`, `max` | Native extrema, using type and collation | Native integer, binary text and SQL date extrema with typed decoding | Available by input |
 | `.groupBy()`, `.having()`, aggregate read options | `GROUP BY`, `HAVING`, aggregate output projection | Same clauses with typed restrictions, including computed integer predicates and width-aware parameter admission | Available by type |
-| Exact decimal comparison, sorting and index keys | `numeric` comparisons and ordering | Decimal text storage. An exact comparator with a sortable representation or collation for indexed operations | Read comparison/sort refused |
-| Exact decimal SUM/AVG and arithmetic | `sum(numeric)`, `avg(numeric)`, numeric operators | Native SQLite SUM coerces text and loses digits in the probe. Arbitrary-precision arithmetic with specified precision and rounding | Refused |
+| Exact decimal comparison and sorting | `numeric` comparisons and ordering | Exact ordering over canonical text. Fixed-scale equality can search an index | Available for declared read operands |
+| Exact decimal SUM, AVG, MIN and MAX | `sum(numeric)`, `avg(numeric)`, `min(numeric)`, `max(numeric)` | Exact adapter aggregates over canonical text | Available for declared columns |
+| Decimal arithmetic in a scalar expression | PostgreSQL numeric operators | Project the values and calculate in the application | Refused |
 | `.join()`, relation-column references, self-join aliases | `LEFT JOIN pg_temp.departments AS department ON employees."departmentId" = department.id` | Corresponding `LEFT JOIN "main"."departments" AS "department" ON …` using declared origins | INNER/LEFT portable shapes available |
 | Relations `exists`, `some`, `none`, `every` | Correlated `EXISTS` / `NOT EXISTS` | Same witness and SQL NULL rules for the admitted direct relations | Direct forms available |
 | `existsSubquery`, `inSubquery`, `outerRef` | `EXISTS (SELECT …)` / `IN (SELECT …)` | Same forms over declared ranges with scope and typed parameter checks | Available by body |
@@ -948,9 +960,9 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.include()` to-one | Join plus negotiated typed hydration | Reuse declared joins and positional result shape for hydration | Refused |
 | `.include()` to-many, nested, ordered/limited, recursive | PostgreSQL aggregate, subquery and LATERAL include strategies | Per-parent correlated query or ranking with lossless encoded values and explicit ordering | Refused |
 | `rowNumber`, `rank`, `denseRank` | `row_number()`, `rank()`, `dense_rank()` over column partitions and sorts | Native bigint results, peer groups and PostgreSQL default NULL placement | Available in named read projections |
-| `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer sums and averages preserve exact results through wider callbacks | Available by input. Floating and decimal SUM/AVG are refused |
+| `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input. Floating SUM/AVG and decimal window extrema are refused |
 | `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |
-| Ordering or predicates on exact decimal window outputs | Numeric ordering and predicates | Exact decimal outputs are stored as text. Project them or test SQL NULL | Order and comparison refused |
+| Ordering or predicates on exact decimal window outputs | Numeric ordering and predicates | Sort the decimal output or filter it in the receiver of a named read | Available for declared read operands |
 | Named window and `.distinctOn()` in one SELECT | The window is evaluated before rows are reduced by DISTINCT ON | Use a separate SELECT for the window | Refused |
 | `.unionAll()` | `SELECT … UNION ALL SELECT …`, preserving nested grouping | Native UNION ALL with matching positional storage and decoding and the first arm's keys | Available for named reads from one scope |
 | `.union()`, `.intersect()`, `.except()` | Native compound operators, including NULL equality at output positions | Native equivalents for integers, booleans, binary text and canonical fixed-scale decimals | Available by input type |

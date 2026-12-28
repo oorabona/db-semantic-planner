@@ -857,6 +857,48 @@ describe('SQLite schema', () => {
 		},
 	);
 
+	it.each([
+		{
+			dbType: 'numeric(5,2)',
+			sql: "'1'",
+			guidance: "Write '1.00' to keep the value.",
+		},
+		{
+			dbType: 'numeric',
+			sql: "'1e1'",
+			guidance: "Write '10' to keep the value.",
+		},
+		{
+			dbType: 'numeric(5,2)',
+			sql: '1.000',
+			guidance: "Write '1.00' to keep the value.",
+		},
+		{
+			dbType: 'numeric(5,2)',
+			sql: "'1.005'",
+			guidance: 'Applying the declared scale would round the value.',
+		},
+		{
+			dbType: 'numeric',
+			sql: "'1' || '0'",
+			guidance: 'Use a decimal value as the default.',
+		},
+	])(
+		'refuses noncanonical $dbType SQL default $sql without a key',
+		({ dbType, sql, guidance }) => {
+			const { model } = schema({
+				prices: {
+					id: priceId,
+					Amount: { type: 'decimal', dbType, default: { sql } },
+				},
+			});
+			expect(() => generateDDL(model)).toThrow(
+				'SQLite table "prices", "Amount": A decimal SQL default',
+			);
+			expect(() => generateDDL(model)).toThrow(guidance);
+		},
+	);
+
 	it('checks the default on a foreign key child independently of its canonical parent', () => {
 		const definition = schema(
 			{

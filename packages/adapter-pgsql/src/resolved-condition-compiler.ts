@@ -754,7 +754,9 @@ function parameter(
 	if (ctx.compilerDialect?.encodeComparison && left?.kind === 'column') {
 		const { col } = operandDeclaration(left, ctx, state);
 		if (!col) throw new Error('A typed comparison requires a declared column.');
-		state.parameters.push(ctx.compilerDialect.encodeComparison(col, p.value));
+		state.parameters.push(
+			ctx.compilerDialect.encodeComparison.parameter(col, p.value),
+		);
 		return createParamRef(index);
 	}
 	state.parameters.push(p.value);
@@ -843,6 +845,27 @@ function comparison(
 		if ('ParamRef' in left && left.ParamRef.number !== undefined)
 			state.parameters[left.ParamRef.number - 1] = encodedLeft;
 		else left = parameter({ value: encodedLeft, bound: true }, ctx, state);
+	}
+	const lower = ctx.compilerDialect?.encodeComparison?.predicate;
+	if (lower && operand && operand.kind !== 'aggregate') {
+		const reference =
+			'range' in right && 'column' in right
+				? right
+				: right.kind === 'ref'
+					? right.operand
+					: undefined;
+		const leftColumn = operandDeclaration(operand, ctx, state).col;
+		const rightColumn =
+			reference && operandDeclaration(reference, ctx, state).col;
+		const lowered = lower({
+			operator: op(operator),
+			left,
+			right: rightNode,
+			...(leftColumn && { leftColumn }),
+			...(rightColumn && { rightColumn }),
+			parameters: state.parameters,
+		});
+		if (lowered) return lowered;
 	}
 	const result = compileComparison(
 		op(operator),
@@ -1537,11 +1560,25 @@ function compileResolvedConditionUnchecked(
 				};
 				const lower = checkedBound(v.lower),
 					upper = checkedBound(v.upper);
+				const left = col(tree.left);
+				const predicate = ctx.compilerDialect?.encodeComparison?.predicate;
+				if (predicate) {
+					const leftColumn = operandDeclaration(tree.left, ctx, state).col;
+					const lowered = predicate({
+						operator: rangeOperator,
+						left,
+						right: lower,
+						upper,
+						...(leftColumn && { leftColumn }),
+						parameters: state.parameters,
+					});
+					if (lowered) return lowered;
+				}
 				return {
 					A_Expr: {
 						kind: 'AEXPR_BETWEEN',
 						name: [{ String: { sval: 'BETWEEN' } }],
-						lexpr: col(tree.left),
+						lexpr: left,
 						rexpr: { List: { items: [lower, upper] } },
 					},
 				};

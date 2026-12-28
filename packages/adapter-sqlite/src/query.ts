@@ -47,6 +47,7 @@ import {
 	requireSqliteGrouping,
 	sqliteAggregate,
 	sqliteAggregateName,
+	sqliteDecimalAggregateName,
 } from './aggregate-read.js';
 import {
 	hasResolvedComputedValue,
@@ -56,6 +57,11 @@ import {
 	literalValue,
 	sqliteComputedRead,
 } from './computed-read.js';
+import {
+	exactDecimalOperand,
+	orderSqliteDecimal,
+	sqliteDecimalReadComparison,
+} from './decimal-read.js';
 import {
 	sqliteCompilerDialect,
 	sqliteJsonbFunctions,
@@ -87,6 +93,7 @@ import {
 	classifySqliteColumn,
 	type SqliteColumnType,
 } from './values/column-type.js';
+import { sqliteDecimalAggregates } from './values/decimal-aggregates.js';
 import { encodeSqliteOperand } from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
 import { checkSqliteReadWindows, lowerSqliteWindow } from './window-read.js';
@@ -231,6 +238,7 @@ type SubqueryScope = {
 	readonly model: ModelIR;
 	readonly depth: number;
 	readonly scalar: boolean;
+	readonly decimalReads?: boolean;
 	readonly upsertTarget?: string;
 	readonly computedRange?: ResolvedRange;
 	readonly recordComputedRange?: (range: ResolvedRange) => void;
@@ -449,6 +457,15 @@ function checkScalarRead(
 			column: resolveColumn({ kind: 'column', range: rootRange, column }),
 		}),
 	);
+	if (
+		compiled &&
+		!scope.decimalReads &&
+		sqliteDecimalAggregateName(compiled.node)
+	)
+		deferredRead(
+			'Decimal aggregate in a nested read',
+			'Calculate the decimal aggregate in a separate read.',
+		);
 	if (!compiled) throw new Error('Missing SQLite scalar aggregate type.');
 	return compiled.result;
 }
@@ -589,7 +606,15 @@ function checkCondition(
 				);
 				return;
 			}
-			checkComparison(resolveColumn(left), false);
+			const declaration = resolveColumn(left);
+			if (subqueries?.decimalReads && condition.kind === 'in') {
+				const type = classifySqliteColumn(declaration);
+				if (type.kind === 'decimal' && type.scale !== undefined) {
+					checkDecimalCollation(declaration);
+					return;
+				}
+			}
+			checkComparison(declaration, false);
 			return;
 		}
 		case 'subquery':
@@ -680,7 +705,18 @@ function checkCondition(
 							: undefined;
 				if (!operand || operator === 'like' || operator === 'ilike')
 					deferredRead('Expression in a comparison');
-				checkColumnComparison(declaration, resolveColumn(operand), ordered);
+				const other = resolveColumn(operand);
+				if (
+					subqueries?.decimalReads &&
+					operator !== 'isDistinctFrom' &&
+					classifySqliteColumn(declaration).kind === 'decimal' &&
+					classifySqliteColumn(other).kind === 'decimal'
+				) {
+					checkDecimalCollation(declaration);
+					checkDecimalCollation(other);
+					return;
+				}
+				checkColumnComparison(declaration, other, ordered);
 				return;
 			}
 			if (operator === 'like' || operator === 'ilike') {
@@ -695,6 +731,14 @@ function checkCondition(
 				(operator === 'eq' || operator === 'neq')
 			)
 				return;
+			if (
+				subqueries?.decimalReads &&
+				classifySqliteColumn(declaration).kind === 'decimal' &&
+				(operator !== 'isDistinctFrom' || right.value === null)
+			) {
+				checkDecimalCollation(declaration);
+				return;
+			}
 			checkComparison(declaration, ordered);
 			return;
 		}
@@ -785,6 +829,11 @@ function checkCondition(
 						`BETWEEN on "${declaration.name}" with a non-binary collation`,
 						'Compare a binary-collated column or filter the values in your application.',
 					);
+				if (
+					subqueries?.decimalReads &&
+					classifySqliteColumn(declaration).kind === 'decimal'
+				)
+					return;
 				checkComparison(declaration, false);
 				return;
 			}
@@ -807,6 +856,14 @@ function checkCondition(
 			);
 	}
 	deferredRead(`${condition.kind} condition`);
+}
+
+function checkDecimalCollation(column: ColumnIR): void {
+	if (unsupportedCollation(column.collation))
+		deferredRead(
+			`Read of decimal column "${column.name}" with a non-binary collation`,
+			'Declare a binary collation for exact decimals.',
+		);
 }
 
 function checkComputedWhen(
@@ -835,6 +892,7 @@ function checkReadConditions(
 	resolveColumn: ResolveColumn,
 	model: ModelIR,
 	recordComputedRange: (range: ResolvedRange) => void,
+	decimalReads: boolean,
 ): ReadonlyMap<string, ResolvedRange> {
 	const ranges = new Map<string, ResolvedRange>();
 	if (!execution) return ranges;
@@ -867,6 +925,7 @@ function checkReadConditions(
 				model,
 				depth: 0,
 				scalar: true,
+				decimalReads,
 				recordComputedRange,
 			},
 			true,
@@ -876,6 +935,24 @@ function checkReadConditions(
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
 type SelectStatement = Extract<SqlNode, { SelectStmt: unknown }>['SelectStmt'];
+type Sort = Extract<SqlNode, { SortBy: unknown }>['SortBy'];
+
+function readOrderKeys(
+	sort: Sort,
+	column: ColumnIR,
+	decimalReads: boolean,
+): SqlNode[] {
+	if (
+		decimalReads &&
+		classifySqliteColumn(column).kind === 'decimal' &&
+		sort.node
+	) {
+		checkDecimalCollation(column);
+		return orderSqliteDecimal(sort, sort.node);
+	}
+	checkComparison(column, true);
+	return [{ SortBy: sort }];
+}
 
 type CheckGrouped = (field: string, qualifier?: string) => void;
 
@@ -1032,6 +1109,7 @@ function prepareReadTargets(
 	computed: ReturnType<typeof sqliteComputedRead>,
 	scalars: ReadonlyMap<string, ColumnIR>,
 	windows: ReadonlyMap<string, WindowIntent>,
+	decimalReads: boolean,
 	checkGrouped?: CheckGrouped,
 ) {
 	const outputs: SqliteReadOutput[] = [];
@@ -1046,7 +1124,7 @@ function prepareReadTargets(
 				item.val,
 				window,
 				column,
-				(key) => checkComparison(key, true),
+				(sort, key) => readOrderKeys(sort, key, decimalReads),
 				checkGrouped,
 			);
 			outputs.push({
@@ -1071,6 +1149,15 @@ function prepareReadTargets(
 			}
 		}
 		const aggregate = checkGrouped && sqliteAggregate(item.val, column);
+		if (
+			aggregate &&
+			!decimalReads &&
+			sqliteDecimalAggregateName(aggregate.node)
+		)
+			deferredRead(
+				'Decimal aggregate in a nested read',
+				'Calculate the decimal aggregate in a separate read.',
+			);
 		if (aggregate) {
 			const output = item.name || aggregate.result.name;
 			outputs.push({
@@ -1211,9 +1298,11 @@ function lowerReadOrdering(
 	column: ColumnLookup,
 	rootQualifier: string,
 	distinct: boolean,
+	distinctOn: boolean,
 	computed: ReturnType<typeof sqliteComputedRead>,
+	decimalReads: boolean,
 	checkGrouped?: CheckGrouped,
-): SelectStatement {
+) {
 	const knownOutputs = outputs.flatMap((item) =>
 		item.kind === 'star'
 			? table.columns.map((column) => ({ column, output: column.name }))
@@ -1231,9 +1320,15 @@ function lowerReadOrdering(
 			deferredRead(`DISTINCT on ${kind} output "${item.output}"`);
 		}
 	}
-	if (!statement.sortClause?.length) return statement;
 	const hasStar = outputs.some(({ kind }) => kind === 'star');
-	const sortClause = statement.sortClause.map((node) => {
+	const expanded = new Map<SqlNode, SqlNode[]>();
+	const order = (sort: Sort, declaration: ColumnIR): SqlNode => {
+		const keys = readOrderKeys(sort, declaration, decimalReads);
+		const logical = { SortBy: sort };
+		if (keys.length > 1) expanded.set(logical, keys);
+		return logical;
+	};
+	const sortClause = statement.sortClause?.map((node) => {
 		if (!('SortBy' in node)) return deferredRead('Expression ordering');
 		const sort = node.SortBy;
 		const fields = referenceFields(sort.node);
@@ -1252,9 +1347,12 @@ function lowerReadOrdering(
 		if (!sourceNode) return deferredRead('Expression ordering');
 		const output = outputs[aliasIndex];
 		if (output?.kind === 'value' && output.computed === 'window') {
-			checkComparison(output.column, true);
 			// A wildcard can expose a case-equivalent physical column before the alias.
-			return hasStar ? { SortBy: { ...sort, node: sourceNode } } : node;
+			const expand = classifySqliteColumn(output.column).kind === 'decimal';
+			return order(
+				hasStar || expand ? { ...sort, node: sourceNode } : sort,
+				output.column,
+			);
 		}
 		const scalar =
 			output?.kind === 'value' && output.computed === 'expression'
@@ -1289,16 +1387,19 @@ function lowerReadOrdering(
 			};
 		}
 		if (output?.kind === 'value' && output.computed === 'scalar') {
-			checkComparison(output.column, true);
 			const folded = foldSqliteIdentifier(output.output);
 			const ambiguous =
 				knownOutputs.filter(
 					({ output: name }) => foldSqliteIdentifier(name) === folded,
 				).length > 1;
 			const ranked = !distinct && statement.distinctClause?.length;
-			return hasStar || ambiguous || ranked
-				? { SortBy: { ...sort, node: sourceNode } }
-				: node;
+			const expand = classifySqliteColumn(output.column).kind === 'decimal';
+			return order(
+				hasStar || ambiguous || ranked || expand
+					? { ...sort, node: sourceNode }
+					: sort,
+				output.column,
+			);
 		}
 		if (checkGrouped) {
 			const aggregate =
@@ -1325,8 +1426,7 @@ function lowerReadOrdering(
 					throw new Error(
 						'Include the ORDER BY aggregate in the SELECT DISTINCT projection.',
 					);
-				checkComparison(aggregate.result, true);
-				return { SortBy: { ...sort, node: aggregate.node } };
+				return order({ ...sort, node: aggregate.node }, aggregate.result);
 			}
 		}
 		const source = referenceFields(sourceNode);
@@ -1358,15 +1458,30 @@ function lowerReadOrdering(
 				'Include the ORDER BY column in the SELECT DISTINCT projection.',
 			);
 		}
-		checkComparison(declaration, true);
-		return {
-			SortBy: {
+		return order(
+			{
 				...sort,
 				node: sqlColumnRef(queryLocal(declaration.name), queryLocal(qualifier)),
 			},
-		};
+			declaration,
+		);
 	});
-	return { ...statement, sortClause };
+	const logical = sortClause ? { ...statement, sortClause } : statement;
+	const partition = distinctOn
+		? distinctOnPartitions(logical, { table, outputs }, column, rootQualifier)
+		: undefined;
+	return {
+		ordered:
+			expanded.size && sortClause
+				? {
+						...logical,
+						sortClause: sortClause.flatMap(
+							(sort) => expanded.get(sort) ?? [sort],
+						),
+					}
+				: logical,
+		partition,
+	};
 }
 
 function distinctOnPartitions(
@@ -1427,6 +1542,7 @@ function prepareSqliteRead(
 	bindings: ReadonlyMap<string, ReadBinding> | undefined,
 	statementRead: boolean,
 	onProjection: (projection: SqliteReadProjection, statement: SqlNode) => void,
+	decimalReads = true,
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
 	const { intent, execution } = plan;
 	const authoredWindows = checkSqliteReadWindows(intent, statementRead);
@@ -1503,6 +1619,7 @@ function prepareSqliteRead(
 		resolveColumn,
 		deps.model,
 		(range) => computedRanges.add(range.id),
+		decimalReads,
 	);
 	const scalars = new Map<string, ColumnIR>();
 	const selected = targetIntent.select;
@@ -1523,6 +1640,7 @@ function prepareSqliteRead(
 					model: deps.model,
 					depth: 0,
 					scalar: true,
+					decimalReads,
 				},
 				aggregateRead,
 			),
@@ -1592,6 +1710,7 @@ function prepareSqliteRead(
 	return {
 		dialect: {
 			...sqliteCompilerDialect,
+			...(decimalReads && { encodeComparison: sqliteDecimalReadComparison }),
 			localColumn: (source, field) => bindingOutput(source, field)?.column,
 			lowerPredicateBody(range, predicate, parameters) {
 				if (!computedRanges.has(range.id)) return predicate;
@@ -1619,6 +1738,13 @@ function prepareSqliteRead(
 				const aggregate = sqliteAggregate(call, outputColumn);
 				if (!aggregate) return;
 				if (value === null && operator === 'isDistinctFrom') return null;
+				if (
+					decimalReads &&
+					operator !== 'isDistinctFrom' &&
+					sqliteDecimalAggregateName(aggregate.node) ===
+						sqliteDecimalAggregates.sum
+				)
+					return exactDecimalOperand(value);
 				const kind = checkComparison(aggregate.result, false);
 				// Explicit numeric literals have their own width in PostgreSQL.
 				if (literal && kind === 'integer' && typeof value === 'number')
@@ -1745,10 +1871,11 @@ function prepareSqliteRead(
 					computed,
 					scalars,
 					windows,
+					decimalReads,
 					checkGrouped,
 				);
 				projection = { table, outputs };
-				const ordered = lowerReadOrdering(
+				const { ordered, partition } = lowerReadOrdering(
 					{
 						...statement,
 						targetList,
@@ -1761,6 +1888,7 @@ function prepareSqliteRead(
 								havingClause: lowerSqliteAggregateCondition(
 									havingComputed.predicate(statement.havingClause),
 									outputColumn,
+									decimalReads,
 								),
 							}),
 					},
@@ -1768,20 +1896,16 @@ function prepareSqliteRead(
 					outputColumn,
 					rootQualifier,
 					intent.distinct === true && !distinctOn,
+					distinctOn,
 					computed,
+					decimalReads,
 					checkGrouped,
 				);
 				computed.bind();
 				if (whereComputed !== computed) whereComputed?.bind();
 				havingComputed?.bind();
 				lowered = { SelectStmt: ordered };
-				if (distinctOn) {
-					const partition = distinctOnPartitions(
-						ordered,
-						projection,
-						outputColumn,
-						rootQualifier,
-					);
+				if (partition) {
 					const { ast, privatePrefix } = rankSqliteSelect(ordered, partition);
 					projection = { ...projection, privatePrefix };
 					lowered = ast;
@@ -1975,7 +2099,7 @@ export function sqliteMutationCompiler(
 	return {
 		...deps,
 		prepareRead: (read) =>
-			prepareSqliteRead(read, deps, undefined, false, () => {}),
+			prepareSqliteRead(read, deps, undefined, false, () => {}, false),
 		validateMutationWhere(condition, root) {
 			const ranges = new Map<string, ResolvedRange>();
 			addQualifier(ranges, root);

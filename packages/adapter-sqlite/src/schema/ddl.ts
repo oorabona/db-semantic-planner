@@ -21,7 +21,7 @@ import {
 	unsupportedIndexMethod,
 } from './feature-admission.js';
 import { hasUniqueKey, primaryColumns } from './introspect.js';
-import { keyColumnProblem, keyColumns } from './keys.js';
+import { decimalDefaultProblem, keyColumnProblem, keyColumns } from './keys.js';
 import {
 	expressionSql,
 	keySignature,
@@ -90,8 +90,13 @@ export function schemaStatements(model: ModelIR) {
 		checkTableFeatures(table);
 		const keyed = keyColumns(table);
 		for (const column of table.columns) {
-			if (!keyed.has(sqliteName(column.name))) continue;
-			const reason = keyColumnProblem(column);
+			const name = sqliteName(column.name);
+			const type = types.get(name);
+			const reason = keyed.has(name)
+				? keyColumnProblem(column)
+				: type?.kind === 'decimal'
+					? decimalDefaultProblem(column, type)
+					: undefined;
 			if (reason) fail(table.name, column.name, reason);
 		}
 		const primary = primaryColumns(table);

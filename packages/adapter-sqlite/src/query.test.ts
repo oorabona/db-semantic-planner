@@ -810,8 +810,6 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 	const prepare = vi.spyOn(database, 'prepare');
 	const read = orm.select('employees');
 	const ranked = read.columns(['team', rowNumber().orderBy('id').as('line')]);
-	const numbers = read.columns([wAvg('units').as('mean', { js: 'number' })]);
-	const means = read.columns([wAvg('units').as('mean')]);
 	const sameName = read.columns([
 		rowNumber().orderBy('id').as('N'),
 		rowNumber().orderBy('id', 'desc').as('n'),
@@ -823,11 +821,7 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 		[read.columns([lead('units').as('following')]), 'Add .orderBy() to lead()'],
 		[
 			read.columns([wAvg('price').as('mean')]),
-			'Use an integer column for SUM or AVG',
-		],
-		[
-			read.columns([wSum('amount').as('total')]),
-			'Use an integer column for SUM or AVG',
+			'Use an integer or decimal column for SUM or AVG',
 		],
 		[
 			read.columns([wMax('amount').as('highest')]),
@@ -848,34 +842,6 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 		[
 			read.columns([rank().partitionBy('tags').as('n')]),
 			'Partition by a scalar column with supported equality',
-		],
-		[
-			read.columns([rank().orderBy('amount').as('n')]),
-			'ordering of decimal column',
-		],
-		[
-			read.columns([rank().orderBy('fixed').as('n')]),
-			'ordering of decimal column',
-		],
-		[numbers.orderBy('mean'), 'ordering of decimal column'],
-		[means.orderBy('mean'), 'ordering of decimal column'],
-		[
-			orm
-				.withCte('means')
-				.as(numbers)
-				.query((from) =>
-					from.select('means').columns(['mean']).where(gt('mean', 2)),
-				),
-			'Comparison or ordering of decimal column',
-		],
-		[
-			orm
-				.withCte('means')
-				.as(means)
-				.query((from) =>
-					from.select('means').columns(['mean']).where(gt('mean', 2)),
-				),
-			'Comparison or ordering of decimal column',
 		],
 		[sameName, 'Choose a distinct output name'],
 		[sameName.orderBy('n'), 'Choose a distinct output name'],
@@ -1052,6 +1018,10 @@ test('reuses the exact callbacks across windows, grouped reads and borrowed hand
 	).toStrictEqual([
 		['dbsp_integer_sum', true],
 		['dbsp_integer_avg', true],
+		['dbsp_decimal_sum', true],
+		['dbsp_decimal_avg', true],
+		['dbsp_decimal_min', true],
+		['dbsp_decimal_max', true],
 	]);
 	const native = database.prepare(`SELECT id,
 		dbsp_integer_sum(units) OVER step AS total, dbsp_integer_avg(units) OVER step AS mean
@@ -1080,6 +1050,59 @@ test('reuses the exact callbacks across windows, grouped reads and borrowed hand
 	);
 	expect(() => database.prepare('SELECT total FROM unsafe_sum')).toThrow(
 		'unsafe use of dbsp_integer_sum()',
+	);
+});
+
+test('preserves stored decimal extrema and drops a departed scale from a moving frame', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE prices (id INTEGER, value TEXT);
+		INSERT INTO prices VALUES (1, '1.000'), (2, '2.00'), (3, '10'), (4, NULL), (5, '0.0'),
+			(6, '1.0'), (7, '1.00'), (8, '0');`);
+	database
+		.prepare('INSERT INTO prices VALUES (9, ?)')
+		.run(`-0.${'0'.repeat(1001)}1`);
+	const orm = createOrm({
+		schema: schema({
+			prices: { id: 'integer', value: { type: 'decimal', nullable: true } },
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const moving = orm.sql(
+		`SELECT id, dbsp_decimal_sum(value) OVER step AS total, dbsp_decimal_avg(value) OVER step AS mean
+		FROM prices WHERE id < 6 WINDOW step AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id`,
+		[],
+		{ bigintReads: { id: 'number' } },
+	);
+	expect(await moving.all()).toStrictEqual([
+		{ id: 1, total: '1.000', mean: '1.00000000000000000000' },
+		{ id: 2, total: '3.000', mean: '1.5000000000000000' },
+		{ id: 3, total: '12.00', mean: '6.0000000000000000' },
+		{ id: 4, total: '10', mean: '10.0000000000000000' },
+		{ id: 5, total: '0.0', mean: '0.00000000000000000000' },
+	]);
+	const read = orm
+		.select('prices')
+		.columns([
+			min('value').as('low'),
+			max('value').as('high'),
+			avg('value').as('mean'),
+			sum('value').as('total'),
+		]);
+	const tied = await read.where(inArray('id', [6, 7])).first();
+	expect(tied?.total).toBe('2.00');
+	expect(['1.0', '1.00']).toContain(tied?.low);
+	expect(['1.0', '1.00']).toContain(tied?.high);
+	const tiny = await read.where(gt('id', 7)).first();
+	expect(tiny?.mean).toBe(`0.${'0'.repeat(1000)}`);
+	expect(await read.where(eq('id', 4)).all()).toStrictEqual([
+		{ low: null, high: null, mean: null, total: null },
+	]);
+	database.exec(
+		'CREATE VIEW decimal_totals AS SELECT dbsp_decimal_sum(value) AS total FROM prices',
+	);
+	expect(() => database.prepare('SELECT total FROM decimal_totals')).toThrow(
+		'unsafe use of dbsp_decimal_sum()',
 	);
 });
 
@@ -1690,10 +1713,6 @@ test('validates equality types and both written BETWEEN bounds before preparing'
 			`Set operation equality of "${field}"`,
 		);
 	}
-	const amounts = read.columns(['unscaled']);
-	await expect(
-		amounts.unionAll(amounts).orderBy('unscaled').all(),
-	).rejects.toThrow('Comparison or ordering of decimal column "unscaled"');
 	const range = { kind: 'range', operator: 'between' } as const;
 	for (const [field, value, message] of [
 		['id', 2, 'Supply both lower and upper bounds'],
@@ -1708,11 +1727,6 @@ test('validates equality types and both written BETWEEN bounds before preparing'
 			'id',
 			{ lower: 1, upper: param(undefined) },
 			'Supply both lower and upper bounds',
-		],
-		[
-			'unscaled',
-			{ lower: '1.0', upper: '2.0' },
-			'compare them in your application',
 		],
 		['json', { lower: '1', upper: '2' }, 'JSON'],
 		['jsonb', { lower: '1', upper: '2' }, 'JSON'],
@@ -2070,7 +2084,7 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 			],
 			[
 				read.columns([max('joinedAt').as('latest')]),
-				'Use an integer column, or use MIN and MAX with a text or date column.',
+				'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
 			],
 			[
 				read.columns([op('*', param(1), param(2)).as('value')]),
@@ -2558,21 +2572,11 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				]),
 				/subquery/i,
 			],
-			[
-				read.columns([sum('pay').as('total')]),
-				'Use an integer column, or use MIN and MAX with a text or date column.',
-			],
-			...[
-				avg('pay').as('value'),
-				min('pay').as('value'),
-				max('pay').as('value'),
-				sum('rate').as('value'),
-				avg('rate').as('value'),
-			].map(
+			...[sum('rate').as('value'), avg('rate').as('value')].map(
 				(fold) =>
 					[
 						read.columns([fold]),
-						'Use an integer column, or use MIN and MAX with a text or date column.',
+						'Use an integer or decimal column, or use MIN and MAX with a text or date column.',
 					] as const,
 			),
 			[
@@ -2584,20 +2588,12 @@ test('refuses unsupported grouped reads before preparing SQL', async () => {
 				'Comparison or ordering of decimal column "avg"',
 			],
 			[
-				read.columns([avg('units').as('mean')]).orderBy('mean'),
-				'Comparison or ordering of decimal column "mean"',
-			],
-			[
 				grouped.having(literal(10).lt(avg('units'))),
 				'Comparison or ordering of decimal column "avg"',
 			],
 			[
 				read.columns([sum('quota').as('total')]).having(gt('total', 2)),
 				'Comparison or ordering of decimal column "sum"',
-			],
-			[
-				read.columns([sum('quota').as('total')]).orderBy('total'),
-				'Comparison or ordering of decimal column "total"',
 			],
 			[grouped.having(eq('department.label', 'Ops')), /relation filter/i],
 			[grouped.having(existsSubquery(subquery('departments'))), /subquery/i],
@@ -2736,20 +2732,6 @@ test('refuses unsupported joins and orders before preparing SQL', async () => {
 		);
 		expect(() => compared.dump()).toThrow(comparisonError);
 		await expect(compared.all()).rejects.toThrow(comparisonError);
-		const ordered = orm
-			.select('employees')
-			.join('department', { type: 'left' })
-			.orderBy('department.amount')
-			.columns(['id'])
-			.limit(1);
-		const orderingError = expect.objectContaining({
-			name: 'NotYetSupportedError',
-			issue: 2222,
-			message:
-				'Comparison or ordering of decimal column "amount" in a SQLite read is not supported yet (#2222). Project the decimal values and sort them in your application, or order by a different column.',
-		});
-		expect(() => ordered.dump()).toThrow(orderingError);
-		await expect(ordered.all()).rejects.toThrow(orderingError);
 		const distinct = orm
 			.select('employees')
 			.join('employees', {
@@ -2773,7 +2755,7 @@ test('refuses unsupported joins and orders before preparing SQL', async () => {
 		const ambiguityError = 'Qualify the column with its table or join alias.';
 		expect(() => ambiguous.dump()).toThrow(ambiguityError);
 		await expect(ambiguous.all()).rejects.toThrow(ambiguityError);
-		const replacement = ordered.plan().intent;
+		const replacement = distinct.plan().intent;
 		const receipt = vi.fn();
 		const hooks = createHookManager().beforeQuery((context) => {
 			receipt(context.intent.from);
@@ -2781,7 +2763,7 @@ test('refuses unsupported joins and orders before preparing SQL', async () => {
 		});
 		const hooked = createOrm({ schema: definition, adapter, hooks });
 		await expect(hooked.select('employees').all()).rejects.toThrow(
-			orderingError,
+			distinctError,
 		);
 		expect(receipt).toHaveBeenCalledExactlyOnceWith('employees');
 		expect(execute).not.toHaveBeenCalled();
@@ -3299,12 +3281,15 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 				amount: { type: 'decimal', dbType: 'numeric(4,2)' },
 				label: 'text',
 			},
-			approvals: { label: 'text' },
+			approvals: {
+				label: 'text',
+				amount: { type: 'decimal', dbType: 'numeric(4,2)' },
+			},
 		});
 		for (const statement of generateDDL(definition.model))
 			database.exec(statement);
 		database.exec("INSERT INTO invoices VALUES (1, '10.00', 'Original')");
-		database.exec("INSERT INTO approvals VALUES ('Open')");
+		database.exec("INSERT INTO approvals VALUES ('Open', '10.00')");
 		const orm = createOrm({
 			schema: definition,
 			adapter: createSqliteAdapter(database),
@@ -3315,12 +3300,7 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 			orm
 				.select('invoices')
 				.columns(['id'])
-				.where({
-					kind: 'range',
-					operator: 'between',
-					field: 'amount',
-					value: { lower: '9.00', upper: '11.00' },
-				})
+				.where(isDistinctFrom('amount', param('10.00')))
 				.all(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 		await expect(
@@ -3332,6 +3312,13 @@ test('validates read, mutation and conflict predicates before preparing SQL', as
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 		await expect(
 			orm.delete('invoices').where(orderedDecimal).execute(),
+		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+		await expect(
+			orm
+				.update('invoices')
+				.set({ label: 'Update' })
+				.where(existsSubquery(subquery('approvals').where(orderedDecimal)))
+				.execute(),
 		).rejects.toThrow('Comparison or ordering of decimal column "amount"');
 		await expect(
 			orm
@@ -4748,9 +4735,6 @@ test('refuses DISTINCT ON keys whose stored SQLite values cannot group as declar
 			);
 		}
 		const read = orm.select('bids').distinctOn('id');
-		expect(() => read.orderBy('id').orderBy('fixed').dump()).toThrow(
-			'ordering of decimal column "fixed"',
-		);
 		expect(() => read.forUpdate().dump()).toThrow(
 			'Use forUpdate() without DISTINCT or DISTINCT ON.',
 		);
@@ -5561,3 +5545,17 @@ test.each(
 		}
 	},
 );
+
+test('preserves a borrowed decimal aggregate signature and refuses before registration', (test) => {
+	const database = new DatabaseSync(':memory:');
+	test.onTestFinished(() => database.close());
+	database.function('dbsp_decimal_avg', { varargs: true }, () => 'borrowed');
+	const register = vi.spyOn(database, 'aggregate');
+	expect(() => createSqliteAdapter(database)).toThrow(
+		'already defines dbsp_decimal_avg()',
+	);
+	expect(register).not.toHaveBeenCalled();
+	expect({
+		...database.prepare("SELECT dbsp_decimal_avg('1.00') AS value").get(),
+	}).toStrictEqual({ value: 'borrowed' });
+});

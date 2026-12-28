@@ -393,7 +393,7 @@ describe('SQLite migration', () => {
 			const previous = schema({
 				prices: {
 					id,
-					amount: { type: 'decimal', default: { sql: "'1.'||'004'" } },
+					amount: { type: 'decimal', default: { sql: "'1.004'" } },
 				},
 			});
 			for (const sql of generateDDL(previous.model)) database.exec(sql);
@@ -554,18 +554,8 @@ describe('SQLite migration', () => {
 
 	it('converts an existing decimal when only the precision widens', async (test) => {
 		const database = fixture(test, { empty: true });
-		const prior = schema({
-			prices: {
-				id,
-				amount: {
-					type: 'decimal',
-					dbType: 'numeric(4,2)',
-					default: { sql: "'1.0'" },
-				},
-			},
-		});
-		for (const sql of generateDDL(prior.model)) database.exec(sql);
-		database.exec('INSERT INTO prices (id) VALUES (1)');
+		database.exec(`CREATE TABLE prices (id INT NOT NULL PRIMARY KEY, amount decimal_text(4,2) NOT NULL);
+			INSERT INTO prices VALUES (1, '1.0')`);
 		expect(rows(database, 'prices')).toStrictEqual([{ id: 1, amount: '1.0' }]);
 		const desired = schema({
 			prices: { id, amount: { type: 'decimal', dbType: 'numeric(6,2)' } },
@@ -847,6 +837,73 @@ describe('SQLite migration', () => {
 			expect(catalogue(database)).toStrictEqual(before);
 		},
 	);
+
+	it('checks non-key decimal defaults before preparing SQLite statements', async (test) => {
+		const database = fixture(test, { empty: true });
+		const definition = (fixed: string, flexible: string) =>
+			schema({
+				prices: {
+					id,
+					fixed: {
+						type: 'decimal',
+						dbType: 'numeric(5,2)',
+						default: { sql: fixed },
+					},
+					flexible: { type: 'decimal', default: { sql: flexible } },
+					typed: { type: 'decimal', dbType: 'numeric(5,2)', default: '2' },
+				},
+			});
+		const prepare = vi.spyOn(database, 'prepare');
+		const exec = vi.spyOn(database, 'exec');
+		const apply = vi.fn(async () => {});
+		try {
+			for (const [fixed, flexible, guidance] of [
+				["'1'", "'10'", `Write '1.00' to keep the value.`],
+				["'1.00'", "'1e1'", `Write '10' to keep the value.`],
+			] as const) {
+				for (const mode of ['check', 'apply'] as const) {
+					await expect(
+						migrateSqlite(
+							database,
+							{
+								schema: definition(fixed, flexible),
+								steps: [
+									{
+										kind: 'once',
+										phase: 'before-generated-ddl',
+										id: 'seed-prices',
+										digest: 'first-seed',
+										apply,
+									},
+								],
+							},
+							{ mode },
+						),
+					).rejects.toMatchObject({
+						constructor: SqliteMigrateRefusalError,
+						code: 'unsupported-change',
+						message: expect.stringContaining(guidance),
+					});
+				}
+			}
+			expect(prepare).not.toHaveBeenCalled();
+			expect(exec).not.toHaveBeenCalled();
+			expect(apply).not.toHaveBeenCalled();
+		} finally {
+			prepare.mockRestore();
+			exec.mockRestore();
+		}
+		const source = { schema: definition("'1.00'", "'10'") };
+		await migrateSqlite(database, source, { mode: 'apply' });
+		database.exec('INSERT INTO prices (id) VALUES (1)');
+		expect(
+			database.prepare('SELECT fixed, flexible, typed FROM prices').get(),
+		).toEqual({
+			fixed: '1.00',
+			flexible: '10',
+			typed: '2.00',
+		});
+	});
 
 	it('keeps canonical UUID and list key defaults aligned without rebuilding', async (test) => {
 		const database = fixture(test, { empty: true });

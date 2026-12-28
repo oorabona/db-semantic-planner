@@ -16,7 +16,18 @@ export interface CompilerDialect {
 		column: string,
 		targets: readonly Node[],
 	) => Node | undefined;
-	readonly encodeComparison?: (column: ColumnIR, value: unknown) => unknown;
+	readonly encodeComparison?: {
+		readonly parameter: (column: ColumnIR, value: unknown) => unknown;
+		readonly predicate?: (comparison: {
+			readonly operator: string;
+			readonly left: Node;
+			readonly right: Node;
+			readonly upper?: Node;
+			readonly leftColumn?: ColumnIR;
+			readonly rightColumn?: ColumnIR;
+			readonly parameters: unknown[];
+		}) => Node | undefined;
+	};
 	readonly lowerPredicateBody?: (
 		range: ResolvedRange,
 		predicate: Node,

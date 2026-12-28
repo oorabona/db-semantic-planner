@@ -22,6 +22,7 @@ import type {
 } from '@dbsp/types';
 import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
 import { hasSqliteGroupingEquality } from './aggregate-read.js';
+import { orderSqliteDecimal } from './decimal-read.js';
 import { foldSqliteIdentifier } from './names.js';
 import { checkComparison, compileSqliteRead, deferredRead } from './query.js';
 import { unsupportedCollation } from './schema/feature-admission.js';
@@ -99,6 +100,25 @@ function derived(ast: SqlNode, alias: string): SqlNode {
 	return { RangeSubselect: { subquery: ast, alias: { aliasname: alias } } };
 }
 
+function positionName(index: number): string {
+	return `__dbsp_set_value_${index}`;
+}
+
+function positionalCte(
+	name: string,
+	ast: SqlNode,
+	columns: readonly string[],
+): SqlNode {
+	return {
+		CommonTableExpr: {
+			ctename: name,
+			// A derived SELECT can rename valid output names such as "true".
+			aliascolnames: columns.map((sval) => ({ String: { sval } })),
+			ctequery: ast,
+		},
+	};
+}
+
 function wrap(operand: Operand): SqlNode {
 	distinctNames(operand.outputs);
 	const alias = '__dbsp_operand';
@@ -142,7 +162,7 @@ function withTail(
 			);
 		distinctNames(outputs);
 	}
-	const sortClause: SqlNode[] = Array.from(orderBy ?? [], (key) => {
+	const keys = Array.from(orderBy ?? [], (key) => {
 		if ((key as { expression?: unknown } | undefined)?.expression !== undefined)
 			throw new Error(
 				'Order a SQLite set operation by a named output, not an expression.',
@@ -168,9 +188,12 @@ function withTail(
 				`Compound ordering of "${key.field}" with a non-binary collation`,
 				'Use a binary-collated output or sort the rows in your application.',
 			);
-		checkComparison(selected.output.column, true);
+		const decimal = selected.type.kind === 'decimal';
+		if (!decimal) checkComparison(selected.output.column, true);
 		return {
-			SortBy: {
+			position,
+			decimal,
+			sort: {
 				// Use the checked first-arm position. SQLite also searches later
 				// arms and may bind a name to a different position there.
 				node: integer(position + 1),
@@ -181,12 +204,36 @@ function withTail(
 						: key.nulls === 'last'
 							? 'SORTBY_NULLS_LAST'
 							: 'SORTBY_NULLS_DEFAULT',
-			},
+			} as const,
 		};
 	});
+	const columns = outputs.map((_, index) => positionName(index));
+	const source = '__dbsp_set_order';
+	const body = keys.some(({ decimal }) => decimal)
+		? selectStmt({
+				targetList: outputs.map(({ output }, position) =>
+					sqlResTarget(
+						sqlColumnRef(queryLocal(positionName(position))),
+						queryLocal(output.output),
+					),
+				),
+				from: [{ RangeVar: { relname: source } }],
+				withClause: { ctes: [positionalCte(source, ast, columns)] },
+			})
+		: ast;
+	if (!('SelectStmt' in body))
+		throw new Error('Missing SQLite ordered SELECT.');
+	const sortClause = keys.flatMap(({ decimal, position, sort }): SqlNode[] =>
+		decimal
+			? orderSqliteDecimal(
+					sort,
+					sqlColumnRef(queryLocal(positionName(position))),
+				)
+			: [{ SortBy: sort }],
+	);
 	return {
 		SelectStmt: {
-			...ast.SelectStmt,
+			...body.SelectStmt,
 			...(sortClause.length && { sortClause }),
 			...(limit !== undefined && {
 				limitCount: integer(limit),
@@ -206,8 +253,9 @@ function multiset(
 	distinctNames(right.outputs);
 	const columns = left.outputs.map(({ output }, index) => ({
 		visible: queryLocal(output.output),
-		keyName: `__dbsp_set_value_${index}`,
+		keyName: positionName(index),
 	}));
+	const keyNames = columns.map(({ keyName }) => keyName);
 	const keys = columns.map(({ keyName }) => sqlColumnRef(queryLocal(keyName)));
 	const sideName = queryLocal('__dbsp_set_side');
 	const occurrence = queryLocal('__dbsp_set_occurrence');
@@ -215,17 +263,6 @@ function multiset(
 	const side = sqlColumnRef(sideName);
 	const leftName = '__dbsp_set_left';
 	const rightName = '__dbsp_set_right';
-	// SQLite can rename valid output names such as "true" in derived queries.
-	// Name the operand columns explicitly before reading them by position.
-	const operandCte = (name: string, operand: Operand): SqlNode => ({
-		CommonTableExpr: {
-			ctename: name,
-			aliascolnames: columns.map(({ keyName }) => ({
-				String: { sval: keyName },
-			})),
-			ctequery: operand.ast,
-		},
-	});
 	const tag = (source: string, value: number): SqlNode =>
 		selectStmt({
 			targetList: [
@@ -267,7 +304,10 @@ function multiset(
 		],
 		from: [derived(tagged, '__dbsp_tagged')],
 		withClause: {
-			ctes: [operandCte(leftName, left), operandCte(rightName, right)],
+			ctes: [
+				positionalCte(leftName, left.ast, keyNames),
+				positionalCte(rightName, right.ast, keyNames),
+			],
 		},
 	});
 	return selectStmt({
