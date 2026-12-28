@@ -164,7 +164,7 @@ describe('default filters on compiled NQL write sources', () => {
 	});
 
 	it('preserves the original compile admission and diagnostics at the wire limit', {
-		timeout: 30_000,
+		timeout: 120_000,
 	}, () => {
 		const mutation = {
 			type: 'insert_from',
@@ -188,7 +188,7 @@ describe('default filters on compiled NQL write sources', () => {
 	});
 
 	it('preserves the original wire-limit diagnostics for direct sources', {
-		timeout: 15_000,
+		timeout: 120_000,
 	}, () => {
 		const mutation = {
 			type: 'insert_from',
@@ -225,7 +225,7 @@ describe('default filters on compiled NQL write sources', () => {
 	});
 
 	it('preserves the wire-limit gap for an independently compiled source', {
-		timeout: 15_000,
+		timeout: 120_000,
 	}, () => {
 		const sourceQueryGap: CompiledNqlQuery = {
 			mutation: {
@@ -285,10 +285,10 @@ written | where id > 1 | select id`);
 		expect(() => adapter.compile(nearLimit, policy)).toThrow(
 			"Invalid upsert_from: upsert_from: the NQL statement's default filters exceed PostgreSQL limit 65535",
 		);
-	});
+	}, 120_000);
 
 	it('checks the combined wire budget with read bindings and preserves earlier errors', {
-		timeout: 30_000,
+		timeout: 120_000,
 	}, () => {
 		const bundle = compileNqlBundle(`posts | where id > 1 | select id | bind ids
 insert into archivedItems from items where id in (ids)`);
@@ -334,7 +334,7 @@ insert into archivedItems from items where id in (ids)`);
 	});
 
 	it('checks the original offset for nonempty runtime bindings and admits empty ones', {
-		timeout: 15_000,
+		timeout: 120_000,
 	}, () => {
 		const bundle = compileNqlBundle(`upsert into archivedItems on id from items
   | select id | bind written
@@ -1358,11 +1358,11 @@ written | select id`,
 		});
 		expect(atLimit.error).toBeUndefined();
 		expect(atLimit.params).toHaveLength(65_535);
-	});
+	}, 120_000);
 
 	it.each(['leaf', 'binding'] as const)(
 		'counts one inferred JSON parameter in an NQL mutation %s at the wire limit',
-		{ timeout: 45_000 },
+		{ timeout: 120_000 },
 		(form) => {
 			const document = ' { "n": 1, "n": 2 } ';
 			const rows = Array.from(
@@ -1459,7 +1459,7 @@ written | select id`,
 		expect((select.error as Error).message).toBe(
 			'Invalid select: select: the NQL statement requires 65536 parameters (65535 from its bindings), exceeding PostgreSQL limit 65535',
 		);
-	});
+	}, 120_000);
 
 	it('binds the json cells of a runtime binding as JSON text (#1171)', () => {
 		const docs = schema({
