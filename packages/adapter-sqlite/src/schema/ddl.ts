@@ -105,8 +105,14 @@ export function schemaStatements(model: ModelIR) {
 			if (reason) fail(table.name, column.name, reason);
 		}
 		const primary = primaryColumns(table);
-		const parts = renderColumns(table, types, primary);
-		const constraints = constraintNames(table);
+		const emitted = {
+			...table,
+			columns: table.columns.map((column) =>
+				withoutImpliedColumnUnique(column, primary),
+			),
+		};
+		const parts = renderColumns(emitted, types, primary);
+		const constraints = constraintNames(emitted);
 		if (
 			primary.length !== 0 &&
 			!table.columns.some((column) => column.autoIncrement === true)
@@ -279,8 +285,7 @@ function renderColumns(
 		}
 		addUnique(unique.name, unique.columns);
 	}
-	return table.columns.map((declared) => {
-		const column = withoutImpliedColumnUnique(declared, primary);
+	return table.columns.map((column) => {
 		const type = columnType(table, types, column.name);
 		const primaryColumn = primary.some(
 			(item) => sqliteName(item) === sqliteName(column.name),

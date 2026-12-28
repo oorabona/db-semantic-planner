@@ -23,11 +23,13 @@ function open(test: {
 	return database;
 }
 
+const inferredForeignKeySchema = schema({
+	employees: { id: { type: 'integer', primaryKey: true } },
+	memos: { employeeId: ref('employees', { inverse: 'memo', unique: true }) },
+});
+
 it('round trips a unique foreign key inferred as the primary key', async (test) => {
-	const definition = schema({
-		employees: { id: { type: 'integer', primaryKey: true } },
-		memos: { employeeId: ref('employees', { inverse: 'memo', unique: true }) },
-	});
+	const definition = inferredForeignKeySchema;
 	const statements = generateDDL(definition.model);
 	expect(statements).toStrictEqual([
 		`CREATE TABLE "main"."employees" (
@@ -60,6 +62,94 @@ it('round trips a unique foreign key inferred as the primary key', async (test) 
 	const observed = introspect(database);
 	expect(observed.getTable('memos')?.primaryKey).toBe('employeeId');
 	const { changes, refusals } = compareSchemata(definition.model, observed);
+	expect([changes, refusals]).toStrictEqual([[], []]);
+});
+
+it('keeps an independent UNIQUE on one column of a composite primary key', (test) => {
+	const { model } = schema({
+		pairs: {
+			a: { type: 'integer', primaryKey: true, unique: true },
+			b: { type: 'integer', primaryKey: true },
+		},
+	});
+	const database = open(test);
+	for (const statement of generateDDL(model)) database.exec(statement);
+	database.exec('INSERT INTO pairs VALUES (1, 10), (2, 10)');
+	expect(() => database.exec('INSERT INTO pairs VALUES (1, 20)')).toThrow(
+		'UNIQUE constraint failed: pairs.a',
+	);
+	const { changes, refusals } = compareSchemata(model, introspect(database));
+	expect([changes, refusals]).toStrictEqual([[], []]);
+});
+
+it.each([
+	{ composite: true, names: ['repeated_primary'], refused: 'repeated_primary' },
+	{
+		composite: false,
+		names: ['first_unique', 'second_unique'],
+		refused: 'second_unique',
+	},
+])(
+	'refuses a duplicate table-level UNIQUE named $refused during DDL generation',
+	({ composite, names, refused }) => {
+		const { model } = schema(
+			{
+				pairs: {
+					id: { type: 'integer', primaryKey: !composite },
+					a: { type: 'integer', primaryKey: composite },
+					b: { type: 'integer', primaryKey: composite },
+				},
+			},
+			{
+				pairs: {
+					uniqueConstraints: names.map((name) => ({
+						name,
+						columns: ['a', 'b'],
+					})),
+				},
+			},
+		);
+		expect(() => generateDDL(model)).toThrow(
+			`SQLite table "pairs", "${refused}": UNIQUE duplicates another UNIQUE or primary key`,
+		);
+	},
+);
+
+it('plans the removal of an explicit index that shares a redundant column UNIQUE name', async (test) => {
+	const schema = inferredForeignKeySchema;
+	const database = open(test);
+	const [employees] = generateDDL(schema.model);
+	if (!employees) throw new Error('Missing employees DDL');
+	database.exec(employees);
+	database.exec(`CREATE TABLE memos("employeeId" INTEGER NOT NULL UNIQUE,
+		PRIMARY KEY("employeeId"), FOREIGN KEY("employeeId") REFERENCES employees(id));
+		CREATE UNIQUE INDEX memos_employeeId_key ON memos("employeeId");
+		INSERT INTO employees VALUES (1);
+		INSERT INTO memos VALUES (1);`);
+	const check = await migrateSqlite(database, { schema }, { mode: 'check' });
+	expect(check.kind).toBe('would-apply');
+	if (check.kind !== 'would-apply')
+		throw new Error('Expected to plan the legacy key migration');
+	expect(check.steps.map(({ kind }) => kind)).toStrictEqual([
+		'drop_index',
+		'rebuild_table',
+	]);
+	expect(check.steps[0]).toMatchObject({
+		table: 'memos',
+		object: 'memos_employeeId_key',
+		sql: 'DROP INDEX "main"."memos_employeeId_key";',
+	});
+	expect(await migrateSqlite(database, { schema })).toStrictEqual({
+		kind: 'applied',
+		unmanagedTables: [],
+		applied: ['drop_index:memos.memos_employeeId_key', 'rebuild_table:memos'],
+	});
+	const orm = createOrm({ schema, adapter: createSqliteAdapter(database) });
+	expect(await orm.select('memos').all()).toStrictEqual([{ employeeId: 1 }]);
+	const { changes, refusals } = compareSchemata(
+		schema.model,
+		introspect(database),
+	);
 	expect([changes, refusals]).toStrictEqual([[], []]);
 });
 

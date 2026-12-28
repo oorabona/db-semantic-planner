@@ -563,8 +563,12 @@ function projectObserved(
 	desired: TableIR | undefined,
 	requestedIndexes: readonly (IndexIR & { name: string })[],
 ): TableIR {
+	const primary = desired === undefined ? [] : primaryColumns(desired);
 	const desiredColumns = new Map(
-		desired?.columns.map((column) => [sqliteName(column.name), column]),
+		desired?.columns.map((column) => [
+			sqliteName(column.name),
+			withoutImpliedColumnUnique(column, primary),
+		]),
 	);
 	const keyed = desired && keyColumns(desired);
 	const requestedNames = new Set(
