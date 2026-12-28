@@ -12,8 +12,7 @@ const worker = `
 import { once } from 'node:events';
 import { constants } from 'node:sqlite';
 import { schema } from '@dbsp/core';
-import { openSqliteDatabase } from './src/index.ts';
-import { migrateSqlite } from './src/schema/migration.ts';
+import { migrateSqlite, openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const [, path, role] = process.argv;
 const database = openSqliteDatabase(path);
@@ -86,15 +85,7 @@ it('holds one writer until a second process retries and observes the committed r
 		const launch = (role: 'first' | 'second') => {
 			const child = spawn(
 				process.execPath,
-				[
-					'--import',
-					'tsx',
-					'--input-type=module',
-					'--eval',
-					worker,
-					file,
-					role,
-				],
+				['--input-type=module', '--eval', worker, file, role],
 				{
 					cwd: fileURLToPath(new URL('../../', import.meta.url)),
 					stdio: ['ignore', 'ignore', 'pipe', 'ipc'],

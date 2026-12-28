@@ -192,6 +192,7 @@ export async function applyApplicationSteps<T extends SchemaDefinition>(
 	tx: OrmOf<T>,
 	receipts: ReturnType<typeof migrationReceipts<T>>,
 	steps: readonly Step<T>[],
+	writeReceipt: (step: Step<T>) => Promise<void>,
 ): Promise<string[]> {
 	const applied: string[] = [];
 	for (const step of steps) {
@@ -214,7 +215,7 @@ export async function applyApplicationSteps<T extends SchemaDefinition>(
 				step.id,
 				new Error('The condition is still unhealthy after repair.'),
 			);
-		receipts.write(step);
+		await writeReceipt(step);
 		applied.push(`application-step:${step.id}`);
 	}
 	return applied;

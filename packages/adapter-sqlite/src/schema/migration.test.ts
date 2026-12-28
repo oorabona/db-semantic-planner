@@ -1,9 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { eq, ref, schema } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, type TestContext } from 'vitest';
-import { generateDDL, openSqliteDatabase } from '../index.js';
-import { migrateSqlite } from './migration.js';
-import type { SqliteMigrateProgram } from './migration-types.js';
+import {
+	generateDDL,
+	migrateSqlite,
+	openSqliteDatabase,
+	type SqliteMigrateProgram,
+} from '../index.js';
 
 const id = { type: 'integer', primaryKey: true } as const;
 const initialSchema = schema({ employees: { id, name: 'text' } });

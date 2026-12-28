@@ -21,29 +21,44 @@ function open(test: {
 	return database;
 }
 
+function runReadmeExample(heading: string): unknown {
+	const readme = readFileSync(
+		new URL('../../README.md', import.meta.url),
+		'utf8',
+	);
+	const section = readme.split(`## ${heading}\n`)[1]?.split('\n## ')[0];
+	const example = /^\x60{3}js\n([\s\S]*?)^\x60{3}/m.exec(section ?? '')?.[1];
+	if (!example)
+		throw new Error(`Missing JavaScript example in README section ${heading}.`);
+	const result = spawnSync(
+		process.execPath,
+		['--input-type=module', '--eval', example],
+		{
+			cwd: fileURLToPath(new URL('../../', import.meta.url)),
+			encoding: 'utf8',
+		},
+	);
+	expect(result.status, result.stderr).toBe(0);
+	return JSON.parse(result.stdout);
+}
+
 describe('SQLite schema', () => {
-	it('runs the README example using the package exports', () => {
-		const readme = readFileSync(
-			new URL('../../README.md', import.meta.url),
-			'utf8',
-		);
-		const example = /^\x60{3}js\n([\s\S]*?)^\x60{3}/m.exec(readme)?.[1];
-		expect(example).toBeDefined();
-		const result = spawnSync(
-			process.execPath,
-			['--input-type=module', '--eval', example!],
-			{
-				cwd: fileURLToPath(new URL('../../', import.meta.url)),
-				encoding: 'utf8',
-			},
-		);
-		expect(result.status, result.stderr).toBe(0);
-		expect(JSON.parse(result.stdout)).toStrictEqual({
+	it('runs the schema README example using the package exports', () => {
+		expect(runReadmeExample('Create and inspect a schema')).toStrictEqual({
 			columns: ['id', 'name'],
 			row: { id: 1, name: 'Ada' },
 			warnings: [],
 			changes: [],
 			refusals: [],
+		});
+	});
+
+	it('runs the migration README example using the package exports', () => {
+		expect(runReadmeExample('Migrate a database')).toStrictEqual({
+			plan: 'would-apply',
+			outcome: 'applied',
+			check: 'no-drift',
+			rows: [{ id: 1, name: 'Ada', note: null }],
 		});
 	});
 

@@ -8,7 +8,8 @@ import {
 } from '@dbsp/core';
 import { readForeignKeyName, recordForeignKeyName } from '@dbsp/core/internal';
 import type { ModelIR } from '@dbsp/types';
-import { createSqliteAdapter } from '../adapter.js';
+import { createScopedSqliteAdapter } from '../adapter.js';
+import { borrowSqliteConnection } from '../connection.js';
 import { schemaStatements } from './ddl.js';
 import {
 	executeNativeStep,
@@ -297,18 +298,31 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 	const before = steps.filter(({ phase }) => phase === 'before-generated-ddl');
 	const after = steps.filter(({ phase }) => phase === 'after-generated-ddl');
 	const check = admitted.mode === 'check';
+	const schema = { ...program.schema, model };
 	try {
-		const orm = createOrm<T>({
-			schema: { ...program.schema, model },
-			adapter: createSqliteAdapter(database),
-			unsupportedFeatures: 'ignore',
-		}) as OrmOf<T>;
-		return await orm.transaction(
-			async (scoped) => {
-				const tx = scoped as OrmOf<T>;
-				const plan = planNativeMigration(database, model, ddl, admitted);
+		const connection = borrowSqliteConnection(database);
+		return await connection.transaction(
+			undefined,
+			check
+				? { readOnly: true }
+				: { lockTimeoutMs: admitted.lockTimeoutMs ?? 5000 },
+			async (
+				scope,
+			): Promise<SqliteMigrateCheckResult | SqliteMigrateResult> => {
+				const tx = createOrm<T>({
+					schema,
+					adapter: createScopedSqliteAdapter(connection, scope),
+					unsupportedFeatures: 'ignore',
+				}) as OrmOf<T>;
+				const execute = <Result>(statement: () => Result) =>
+					connection.execute(scope, statement);
+				const readPlan = () =>
+					execute(() => planNativeMigration(database, model, ddl, admitted));
+				const plan = await readPlan();
 				const { unmanagedTables, ordinary, removals } = plan;
-				const receipts = migrationReceipts(database, steps);
+				const receipts = await execute(() =>
+					migrationReceipts(database, steps),
+				);
 				if (check) {
 					const early = await planApplicationSteps(
 						database,
@@ -348,29 +362,38 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 						'destructive-plan-not-accepted',
 						'This SQLite migration removes data. Run in check mode and pass its current planDigest as acceptedPlanDigest.',
 					);
-				assertSafeWrite(database);
+				await execute(() => assertSafeWrite(database));
+				const writeReceipt = (step: SqliteMigrateApplicationStep<T>) =>
+					execute(() => receipts.write(step));
 				const applied = await applyApplicationSteps(
 					database,
 					tx,
 					receipts,
 					before,
+					writeReceipt,
 				);
-				const apply = (changes: NativePlan['ordinary']) => {
+				const apply = async (changes: NativePlan['ordinary']) => {
 					for (const step of changes) {
-						executeNativeStep(database, step);
+						await execute(() => executeNativeStep(database, step));
 						applied.push(
 							`${step.kind}:${step.table}${step.column || step.object ? `.${step.column ?? step.object}` : ''}`,
 						);
 					}
 				};
-				apply(ordinary);
+				await apply(ordinary);
 				applied.push(
-					...(await applyApplicationSteps(database, tx, receipts, after)),
+					...(await applyApplicationSteps(
+						database,
+						tx,
+						receipts,
+						after,
+						writeReceipt,
+					)),
 				);
-				apply(removals);
+				await apply(removals);
 				if (applied.length === 0)
 					return { kind: 'no-drift', unmanagedTables, applied };
-				const remaining = planNativeMigration(database, model, ddl, admitted);
+				const remaining = await readPlan();
 				const unverified = remaining.ordinary[0] ?? remaining.removals[0];
 				if (unverified)
 					throw new SqliteMigrateRefusalError(
@@ -381,13 +404,12 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 							object: unverified.column ?? unverified.object,
 						},
 					);
-				receipts.verify();
-				verifyForeignKeys(database);
+				await execute(() => {
+					receipts.verify();
+					verifyForeignKeys(database);
+				});
 				return { kind: 'applied', unmanagedTables, applied };
 			},
-			check
-				? { readOnly: true }
-				: { lockTimeoutMs: admitted.lockTimeoutMs ?? 5000 },
 		);
 	} catch (cause) {
 		if (cause instanceof SqliteMigrateRefusalError) throw cause;

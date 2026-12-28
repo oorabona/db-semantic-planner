@@ -58,6 +58,66 @@ A translated `now()` uses SQLite's statement clock, so two writes in one
 transaction can receive different times. Generated clock values use six
 fractional places with SQLite's millisecond precision.
 
+## Migrate a database
+
+Use `migrateSqlite` with the definition you pass to `createOrm`. Check reads
+the live schema and returns `no-drift` or `would-apply` with the ordered plan.
+Apply, the default, rereads after acquiring the SQLite writer. It commits
+the native schema changes and application steps together. Set `lockTimeoutMs`
+to control the writer wait, which defaults to 5,000 milliseconds.
+
+```js
+import { schema } from '@dbsp/core';
+import { migrateSqlite, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+const id = { type: 'integer', primaryKey: true };
+try {
+  await migrateSqlite(database, { schema: schema({ employees: { id, name: 'text' } }) });
+  database.prepare('INSERT INTO employees (id, name) VALUES (?, ?)').run(1, 'Ada');
+
+  const program = {
+    schema: schema({
+      employees: { id, name: 'text', note: { type: 'text', nullable: true } },
+    }),
+  };
+  const plan = await migrateSqlite(database, program, { mode: 'check' });
+  const outcome = await migrateSqlite(database, program);
+  const check = await migrateSqlite(database, program, { mode: 'check' });
+  console.log(JSON.stringify({
+    plan: plan.kind,
+    outcome: outcome.kind,
+    check: check.kind,
+    rows: database.prepare('SELECT id, name, note FROM employees ORDER BY id').all(),
+  }));
+} finally {
+  database.close();
+}
+```
+
+Check and apply report undeclared tables in `unmanagedTables`. To remove one,
+pass its exact physical name in `allowDropTables`. For a retired column on
+a declared table, pass its exact `table` and `column` in `allowDropColumns`.
+Review the reported losses, then pass the accepted `planDigest` as
+`acceptedPlanDigest` to apply. Apply refuses if the plan with data losses has
+changed. Changes that require recreating a table throw a named
+`SqliteMigrateRefusalError` with the affected table or object.
+
+A step needs an `id`, a `digest`, and a `phase` of `before-generated-ddl`
+or `after-generated-ddl`. The `after-generated-ddl` phase runs before the
+opted-in removals. A `once` step supplies `apply(tx)`. An `assert` step also
+supplies read-only `inspect(tx)`, returning `healthy` or `unhealthy`. An
+unhealthy assertion runs its repair and is inspected again before commit.
+The table `__dbsp_migration_steps` is reserved for receipts. Use a new step
+ID when changing a recorded step's digest. The step's ORM sees the supplied
+schema. When a step needs data from a table or column being retired, transfer
+that data in a migration whose schema still declares the source, then retire
+the source in a separate migration.
+
+Use the callback's `tx` for all database work during a migration. The caller
+owns the database and closes it when finished. A check or migration ends the effect of
+`defer_foreign_keys` at commit or rollback, as any SQLite transaction does.
+
 ## Assignment values
 
 The internal assignment codec takes a logical column from `schema()`. The
@@ -126,6 +186,8 @@ try {
 Use the `main` database with UTF-8 encoding, binary text columns and foreign
 keys enabled. Give the adapter exclusive use of the borrowed handle while its
 operations are in progress. Use the callback's `tx` and await its operations.
+An authorizer installed on that handle must allow the adapter's transaction
+statements and PRAGMAs.
 Two transactions on the same connection run one at a time, and nested
 transactions use savepoints.
 

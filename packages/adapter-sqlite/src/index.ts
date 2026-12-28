@@ -12,6 +12,18 @@ export {
 	type SqliteSchemaWarning,
 	type SqliteTableFacts,
 } from './schema/introspect.js';
+export { migrateSqlite } from './schema/migration.js';
+export {
+	type SqliteMigrateApplicationStep,
+	type SqliteMigrateCheckResult,
+	type SqliteMigrateDdlStep,
+	type SqliteMigrateOptions,
+	type SqliteMigratePlannedStep,
+	type SqliteMigrateProgram,
+	SqliteMigrateRefusalError,
+	type SqliteMigrateResult,
+	type SqliteMigrationLoss,
+} from './schema/migration-types.js';
 export type { SqliteSchemaOptions } from './schema/sql.js';
 
 /** Open a database that the caller owns and closes. */
