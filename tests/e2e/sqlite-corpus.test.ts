@@ -3028,10 +3028,6 @@ it('matches PostgreSQL integer operand types in computed HAVING comparisons', as
 			.columns(['units'])
 			.groupBy(['units'])
 			.orderBy('units');
-	const having = (orm: typeof sqlite, comparison: ReturnType<typeof op>) =>
-		grouped(orm).having(
-			op('=', comparison, op('>', op('+', exprRef('units'), 1), 2)).eq(true),
-		);
 	const valid = [
 		{
 			comparison: op('>', min('small'), literal(32768)),
@@ -3082,6 +3078,21 @@ it('matches PostgreSQL integer operand types in computed HAVING comparisons', as
 			rows: [{ units: 3 }],
 		},
 	];
+	const outOfRange = [
+		[op('>', min('small'), param(32768)), '16-bit'],
+		[op('<', param(32768), min('small')), '16-bit'],
+		[op('>', max('units'), param(2147483648)), '32-bit'],
+		[op('>', max('whole'), param(9223372036854775808n)), '64-bit'],
+	] as const;
+	const having = (
+		orm: typeof sqlite,
+		comparison:
+			| (typeof valid)[number]['comparison']
+			| (typeof outOfRange)[number][0],
+	) =>
+		grouped(orm).having(
+			op('=', comparison, op('>', op('+', exprRef('units'), 1), 2)).eq(true),
+		);
 	for (const example of valid) {
 		for (const [engine, orm] of [
 			['pg', postgres],
@@ -3093,12 +3104,6 @@ it('matches PostgreSQL integer operand types in computed HAVING comparisons', as
 			expect(await query.all()).toStrictEqual(example.rows);
 		}
 	}
-	const outOfRange = [
-		[op('>', min('small'), param(32768)), '16-bit'],
-		[op('<', param(32768), min('small')), '16-bit'],
-		[op('>', max('units'), param(2147483648)), '32-bit'],
-		[op('>', max('whole'), param(9223372036854775808n)), '64-bit'],
-	] as const;
 	for (const [comparison, width] of outOfRange) {
 		await expect(having(postgres, comparison).all()).rejects.toMatchObject({
 			code: '22003',

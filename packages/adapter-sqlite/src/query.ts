@@ -1290,6 +1290,7 @@ function prepareSqliteRead(
 	plan: PlanReport,
 	deps: AdapterCompilerDeps,
 	bindings: ReadonlyMap<string, ReadBinding> | undefined,
+	statementRead: boolean,
 	onProjection: (projection: SqliteReadProjection, statement: SqlNode) => void,
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
 	const { intent, execution } = plan;
@@ -1519,9 +1520,13 @@ function prepareSqliteRead(
 					parameters,
 					checkGrouped,
 				);
-				const whereComputed = checkGrouped
-					? sqliteComputedRead(outputColumn, rootQualifier, parameters)
-					: computed;
+				// A scalar body was checked with its enclosing ranges. Its WHERE
+				// uses ordinary predicates, whose compiled references are already scoped.
+				const whereComputed = statementRead
+					? checkGrouped
+						? sqliteComputedRead(outputColumn, rootQualifier, parameters)
+						: computed
+					: undefined;
 				const havingComputed =
 					checkGrouped && statement.havingClause
 						? sqliteComputedRead(
@@ -1546,9 +1551,10 @@ function prepareSqliteRead(
 					{
 						...statement,
 						targetList,
-						...(statement.whereClause && {
-							whereClause: whereComputed.predicate(statement.whereClause),
-						}),
+						...(whereComputed &&
+							statement.whereClause && {
+								whereClause: whereComputed.predicate(statement.whereClause),
+							}),
 						...(havingComputed &&
 							statement.havingClause && {
 								havingClause: lowerSqliteAggregateCondition(
@@ -1565,7 +1571,7 @@ function prepareSqliteRead(
 					checkGrouped,
 				);
 				computed.bind();
-				if (whereComputed !== computed) whereComputed.bind();
+				if (whereComputed !== computed) whereComputed?.bind();
 				havingComputed?.bind();
 				lowered = { SelectStmt: ordered };
 				if (distinctOn) {
@@ -1616,7 +1622,7 @@ export function compileSqliteRead<T>(
 	const query = compileSelect<T>(plan, options, {
 		...deps,
 		prepareRead: (read) =>
-			prepareSqliteRead(read, deps, undefined, (result) => {
+			prepareSqliteRead(read, deps, undefined, read === plan, (result) => {
 				if (read === plan) projection = result;
 			}),
 	});
@@ -1695,21 +1701,27 @@ export function compileSqliteCteRead<T>(
 		{
 			...deps,
 			prepareRead: (read) =>
-				prepareSqliteRead(read, deps, bindings, (result, statement) => {
-					if (read === producer)
-						bindings.set(cte.name, readBinding(cte.name, result, statement));
-					if (read === receiver) {
-						if (
-							read.execution?.rootRange.source === 'local' &&
-							result.outputs.some(({ kind }) => kind === 'star')
-						)
-							deferredRead(
-								'Wildcard in a named read receiver',
-								'Select its named columns explicitly.',
-							);
-						projection = result;
-					}
-				}),
+				prepareSqliteRead(
+					read,
+					deps,
+					bindings,
+					read === producer || read === receiver,
+					(result, statement) => {
+						if (read === producer)
+							bindings.set(cte.name, readBinding(cte.name, result, statement));
+						if (read === receiver) {
+							if (
+								read.execution?.rootRange.source === 'local' &&
+								result.outputs.some(({ kind }) => kind === 'star')
+							)
+								deferredRead(
+									'Wildcard in a named read receiver',
+									'Select its named columns explicitly.',
+								);
+							projection = result;
+						}
+					},
+				),
 		},
 		undefined,
 		(report, name) => {
