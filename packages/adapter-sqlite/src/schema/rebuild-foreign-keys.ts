@@ -5,6 +5,7 @@ import {
 	pragma,
 	type TableRow,
 } from './introspect.js';
+import { prepareSqliteMetadata } from '../metadata-statement.js';
 import { SqliteMigrateRefusalError } from './migration-types.js';
 import { mainAddress, tableShape } from './rebuild.js';
 import {
@@ -270,7 +271,8 @@ export async function guardApplicationWrites(
 	const statements = guardStatements(database);
 	if (statements.length === 0) return apply();
 	const readRecursion = () =>
-		database.prepare('PRAGMA recursive_triggers').get()?.recursive_triggers;
+		prepareSqliteMetadata(database, 'PRAGMA recursive_triggers').get()
+			?.recursive_triggers;
 	const recursion = readRecursion();
 	if (recursion !== 0 && recursion !== 1)
 		cannotGuard(

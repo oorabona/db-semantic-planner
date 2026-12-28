@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CheckConstraintIR, ForeignKeyIR, TableIR } from '@dbsp/types';
 import { sqliteDecimalAtScale } from '../dialect.js';
+import { prepareSqliteMetadata } from '../metadata-statement.js';
 import type { SqliteSchemaDiff } from './compare.js';
 import {
 	type ColumnRow,
@@ -590,12 +591,13 @@ function copyAndVerify(
 		const after = multiset(mainAddress(scratch), plan.retained);
 		mismatch = `SELECT 1 WHERE EXISTS (${before} EXCEPT ${after}) OR EXISTS (${after} EXCEPT ${before})`;
 	}
-	const proof = database
-		.prepare(`
+	const proof = prepareSqliteMetadata(
+		database,
+		`
 		SELECT (SELECT count(*) FROM ${mainAddress(plan.table)}) =
 			(SELECT count(*) FROM ${mainAddress(scratch)}) AND NOT EXISTS (${mismatch}) AS identical
-	`)
-		.get();
+	`,
+	).get();
 	if (proof?.identical !== 1)
 		refuse(
 			plan.table,

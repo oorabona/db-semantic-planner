@@ -1585,31 +1585,36 @@ test('refuses DISTINCT ON keys whose stored SQLite values cannot group as declar
 	}
 });
 
-test('refuses a borrowed handle with foreign keys disabled and a later UTF-16 setup', async () => {
-	const database = openSqliteDatabase();
-	try {
-		database.exec('PRAGMA foreign_keys = OFF');
-		expect(() => createSqliteAdapter(database)).toThrow(
-			'Run PRAGMA foreign_keys = ON',
-		);
-		expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(0);
-		database.exec('PRAGMA foreign_keys = ON');
-		const orm = createOrm({
-			schema: schema({ employees: { name: 'text' } }),
-			adapter: createSqliteAdapter(database),
-		});
-		database.exec(`
+test.each([false, true])(
+	'refuses disabled foreign keys and UTF-16 on a borrowed handle with readBigInts = %s',
+	async (readBigInts) => {
+		const database = new DatabaseSync(':memory:', { readBigInts });
+		try {
+			database.exec('PRAGMA foreign_keys = OFF');
+			expect(() => createSqliteAdapter(database)).toThrow(
+				'Run PRAGMA foreign_keys = ON',
+			);
+			expect(database.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(
+				readBigInts ? 0n : 0,
+			);
+			database.exec('PRAGMA foreign_keys = ON');
+			const orm = createOrm({
+				schema: schema({ employees: { name: 'text' } }),
+				adapter: createSqliteAdapter(database),
+			});
+			database.exec(`
 			PRAGMA encoding = 'UTF-16le';
 			CREATE TABLE employees (name TEXT);
 			INSERT INTO employees VALUES ('é'), ('Ā');
 		`);
-		await expect(orm.select('employees').orderBy('name').all()).rejects.toThrow(
-			'Use a UTF-8 SQLite database',
-		);
-	} finally {
-		database.close();
-	}
-});
+			await expect(
+				orm.select('employees').orderBy('name').all(),
+			).rejects.toThrow('Use a UTF-8 SQLite database');
+		} finally {
+			database.close();
+		}
+	},
+);
 
 test('reads actual star columns and keeps adjacent named outputs aligned', async () => {
 	const database = openSqliteDatabase();
@@ -2205,6 +2210,64 @@ test.each([false, true])(
 		}
 	},
 );
+
+test('preserves a borrowed connection’s integer read mode and transaction settings', async () => {
+	const database = new DatabaseSync(':memory:', {
+		readBigInts: true,
+		timeout: 125,
+	});
+	try {
+		database.exec(
+			"CREATE TABLE employees (id INTEGER, name TEXT); INSERT INTO employees VALUES (1, 'Ada'); PRAGMA query_only = ON",
+		);
+		const orm = createOrm({
+			schema: schema({ employees: { id: 'integer', name: 'text' } }),
+			adapter: createSqliteAdapter(database),
+		});
+		const locked = orm.select('employees').where(eq('id', 1)).forUpdate();
+		expect([locked.dump().sql, locked.dump().params]).toStrictEqual([
+			'SELECT "employees".* FROM "main"."employees" WHERE "employees"."id" = $1',
+			[1n],
+		]);
+		await expect(locked.all()).rejects.toThrow(
+			'Use a writable SQLite connection for forUpdate().',
+		);
+		await expect(
+			orm.transaction((tx) => tx.select('employees').all(), { readOnly: true }),
+		).resolves.toStrictEqual([{ id: 1, name: 'Ada' }]);
+		expect(database.prepare('PRAGMA query_only').get()?.query_only).toBe(1n);
+		await expect(
+			orm.transaction(
+				async () => {
+					throw new Error('transaction body');
+				},
+				{ readOnly: true },
+			),
+		).rejects.toThrow('transaction body');
+		expect(database.prepare('PRAGMA query_only').get()?.query_only).toBe(1n);
+		database.exec('PRAGMA query_only = OFF');
+		await expect(locked.all()).resolves.toStrictEqual([{ id: 1, name: 'Ada' }]);
+		expect(database.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(125n);
+		expect(database.prepare('SELECT id FROM employees').get()?.id).toBe(1n);
+	} finally {
+		database.close();
+	}
+});
+
+test('keeps installed function arity checks on borrowed BigInt reads', () => {
+	const database = new DatabaseSync(':memory:', { readBigInts: true });
+	try {
+		database.function('dbsp_integer_sum', (_value) => 'borrowed');
+		expect(() => createSqliteAdapter(database)).toThrow(
+			'already defines dbsp_integer_sum()',
+		);
+		expect(database.prepare('SELECT dbsp_integer_sum(2) AS v').get()?.v).toBe(
+			'borrowed',
+		);
+	} finally {
+		database.close();
+	}
+});
 
 test('preserves aggregate helper signatures on a borrowed connection', async () => {
 	const database = openSqliteDatabase();

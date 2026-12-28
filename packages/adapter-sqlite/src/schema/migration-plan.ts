@@ -7,6 +7,7 @@ import type {
 	TableIR,
 	UniqueConstraintIR,
 } from '@dbsp/types';
+import { prepareSqliteMetadata } from '../metadata-statement.js';
 import { compareSqliteCatalogue, type SqliteSchemaDiff } from './compare.js';
 import { addColumnDefinition, type schemaStatements } from './ddl.js';
 import {
@@ -505,9 +506,10 @@ function verifyColumnReferences(
 		if (targets && !targets.some((target) => sqliteName(target) === key))
 			continue;
 		if (targets) {
-			const keys = database
-				.prepare(`PRAGMA main.foreign_key_list(${quoteText(source)})`)
-				.all();
+			const keys = prepareSqliteMetadata(
+				database,
+				`PRAGMA main.foreign_key_list(${quoteText(source)})`,
+			).all();
 			const keysById = new Map<number, (string | null)[]>();
 			for (const fk of keys) {
 				if (
