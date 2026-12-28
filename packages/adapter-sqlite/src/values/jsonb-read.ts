@@ -174,15 +174,25 @@ export function extractSqliteJsonb(
 	return text && typeof value === 'string' ? value : format(value);
 }
 
-let lastOperand:
-	| { readonly text: string; readonly decoded: JsonbValue }
-	| undefined;
+interface ParsedOperand {
+	readonly text: string;
+	readonly decoded: JsonbValue;
+}
+
+let lastOperand: ParsedOperand | undefined;
+let previousOperand: ParsedOperand | undefined;
 
 function comparisonOperand(operand: unknown): JsonbValue {
 	if (typeof operand !== 'string')
 		throw new TypeError('Expected SQLite JSONB document text.');
-	if (lastOperand?.text !== operand)
-		lastOperand = { text: operand, decoded: document(operand) };
+	if (lastOperand?.text === operand) return lastOperand.decoded;
+	// Two predicates over the same row can alternate their bound documents.
+	const parsed =
+		previousOperand?.text === operand
+			? previousOperand
+			: { text: operand, decoded: document(operand) };
+	previousOperand = lastOperand;
+	lastOperand = parsed;
 	return lastOperand.decoded;
 }
 

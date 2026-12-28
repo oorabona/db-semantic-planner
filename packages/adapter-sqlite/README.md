@@ -458,10 +458,9 @@ try {
 
 Use `boolFn('jsonb_exists', exprRef('details'), param('label'))` to test a
 top-level key or a top-level string member. `jsonb_exists_any` and
-`jsonb_exists_all` take a text list and skip its NULL members. For the
-dedicated `jsonExists` condition, pass a string or use `param()` for its key.
-Compare two
-declared JSONB values with `eq` or `neq`. Use `cast(param(value), 'jsonb')`
+`jsonb_exists_all` take a text list and skip its NULL members. For the dedicated
+`jsonExists` condition, pass a string or use `param()` for its key.
+Compare two declared JSONB values with `eq` or `neq`. Use `cast(param(value), 'jsonb')`
 for a bound document. Equality compares exact numbers and the final values
 of object keys. Arrays preserve order and multiplicity. Plain `json` has no
 document equality operator.
@@ -625,8 +624,9 @@ For a filtered aggregate in a `DISTINCT` projection, order by its projected alia
 
 Use `fn('json_build_array', ...)`, `fn('json_build_object', ...)` and their
 `jsonb_` forms with typed values and text object keys. An ordinary text value
-stays a JSON string. Cast a bound document to `json` or `jsonb` to insert it
-as a nested value. Use `json_agg`, `jsonb_agg`, `json_object_agg` and
+stays a JSON string. Cast bound nested documents to `jsonb` for JSONB
+constructors and aggregates. Plain JSON assembly accepts nested documents
+cast to `json` or `jsonb`. Use `json_agg`, `jsonb_agg`, `json_object_agg` and
 `jsonb_object_agg` for row assembly. These aggregates support `filter()` and
 `aggOrderBy()` on declared columns. Use ordinary reads to order a JSON
 aggregate by a decimal. They return SQL NULL on zero input rows

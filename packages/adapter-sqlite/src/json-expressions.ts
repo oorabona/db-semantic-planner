@@ -145,8 +145,26 @@ export function refuseListPredicate(): never {
 
 export function refuseJsonDocumentComparison(): never {
 	return refuse(
-		'Use ->> to extract and compare a scalar field of the JSON document.',
+		'Use ->> on a declared JSONB value to extract and compare a scalar field.',
 	);
+}
+
+function refuseJsonEquality(
+	left: ResolvedRhs,
+	leftType: string | undefined,
+	right: ResolvedRhs,
+	rightType: string | undefined,
+): never {
+	if (leftType === 'json' || rightType === 'json')
+		return refuse('Plain JSON has no document equality operator.');
+	if (
+		(leftType === 'jsonb' && right.kind === 'parameter') ||
+		(rightType === 'jsonb' && left.kind === 'parameter')
+	)
+		return refuse(
+			"Cast a bound document to JSONB with cast(param(value), 'jsonb').",
+		);
+	return refuseJsonDocumentComparison();
 }
 
 function requireDocument(
@@ -303,13 +321,10 @@ export function checkJsonExpressionCondition(
 		const rightType = typeOf(right);
 		if (document(result) || document(rightType)) {
 			if (isJsonSqlNullTest(operator, right)) return true;
-			if (
-				typedPredicates &&
-				result === 'jsonb' &&
-				rightType === 'jsonb' &&
-				(operator === 'eq' || operator === 'neq')
-			)
-				return true;
+			if (typedPredicates && (operator === 'eq' || operator === 'neq')) {
+				if (result === 'jsonb' && rightType === 'jsonb') return true;
+				return refuseJsonEquality(expression, result, right, rightType);
+			}
 			return refuseJsonDocumentComparison();
 		}
 		if (
@@ -333,13 +348,10 @@ export function checkJsonExpressionCondition(
 	const leftType = typeOf(left);
 	const rightType = typeOf(right);
 	if (document(leftType) || document(rightType)) {
-		if (
-			typedPredicates &&
-			leftType === 'jsonb' &&
-			rightType === 'jsonb' &&
-			['=', '<>', '!='].includes(expression.operator)
-		)
-			return true;
+		if (typedPredicates && ['=', '<>', '!='].includes(expression.operator)) {
+			if (leftType === 'jsonb' && rightType === 'jsonb') return true;
+			return refuseJsonEquality(left, leftType, right, rightType);
+		}
 		return refuseJsonDocumentComparison();
 	}
 	if (

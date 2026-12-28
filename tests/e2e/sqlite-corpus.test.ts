@@ -671,8 +671,12 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 	const nonnegative = (value: string) => `"substr"(${value}, 1, 1) <> '-'`;
 	const magnitude = (value: string) =>
 		`"printf"('%06d', "instr"("ltrim"(${value}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${value}, '-'), '.', ''), '0')`;
-	const expectedComparison = (op: string, bound: '$1' | '$2') =>
-		`"iif"((${nonnegative(amount)}) <> (${nonnegative(bound)}), (${nonnegative(amount)}) ${op} (${nonnegative(bound)}), "iif"(${nonnegative(amount)}, (${magnitude(amount)}) ${op} (${magnitude(bound)}), (${magnitude(bound)}) ${op} (${magnitude(amount)})))`;
+	const expectedComparison = (
+		op: string,
+		bound: '$1' | '$2',
+		column = amount,
+	) =>
+		`"iif"((${nonnegative(column)}) <> (${nonnegative(bound)}), (${nonnegative(column)}) ${op} (${nonnegative(bound)}), "iif"(${nonnegative(column)}, (${magnitude(column)}) ${op} (${magnitude(bound)}), (${magnitude(bound)}) ${op} (${magnitude(column)})))`;
 	const fromPrices = 'SELECT "prices"."id" FROM "main"."prices"';
 	const rangeDump = range.dump();
 	expect([rangeDump.sql, rangeDump.params]).toStrictEqual([
@@ -761,10 +765,11 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		const candidates = orm
 			.select('prices')
 			.columns(['id', 'amount'])
-			.where(inArray('id', [5, 7, 8]));
-		const source = candidates.where(gt('wide', param('0.001')));
+			.where(inArray('id', [1, 7, 8]));
+		const bound = '9.99999999999999999999';
+		const source = candidates.where(gt('wide', param(bound)));
 		expect(await source.orderBy('id').all()).toStrictEqual([
-			{ id: 5, amount: '1.00' },
+			{ id: 1, amount: '1.00' },
 			{ id: 8, amount: '999.99' },
 		]);
 		expect(
@@ -783,6 +788,18 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 					.where(eq('amount', '999.9900'))
 					.returning(['id', 'amount']),
 			);
+		const compiled = insert.dump();
+		expect([compiled.sql, compiled.params]).toStrictEqual(
+			orm === pg
+				? [
+						'INSERT INTO pg_temp.peers (id, amount) WITH picked AS (SELECT prices.id, prices.amount FROM pg_temp.prices WHERE prices.id = ANY ($1) AND prices.wide > $2) SELECT picked.id, picked.amount FROM picked WHERE picked.amount = $3 RETURNING peers.id AS id, peers.amount AS amount',
+						[[1, 7, 8], bound, '999.9900'],
+					]
+				: [
+						`INSERT INTO "main"."peers" ("id", "amount") WITH "picked" AS (SELECT "prices"."id", ${amount} FROM "main"."prices" WHERE "prices"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) AND ${expectedComparison('>', '$2', wide)}) SELECT "picked"."id", "picked"."amount" FROM "picked" WHERE "picked"."amount" = $3 RETURNING "peers"."id" AS "id", "peers"."amount" AS "amount"`,
+						['["1","7","8"]', bound, '999.99'],
+					],
+		);
 		expect(await insert.execute()).toStrictEqual([{ id: 8, amount: '999.99' }]);
 	}
 	const prepare = vi.spyOn(database, 'prepare');
@@ -813,6 +830,29 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 			)
 			.execute(),
 	).rejects.toThrow('Comparison or ordering of decimal column "amount"');
+	for (const [source, message] of [
+		[
+			read.columns(['id', 'amount']).where(inArray('wide', ['1.00'])),
+			'Comparison or ordering of decimal column "wide"',
+		],
+		[
+			sqlite
+				.select('prices')
+				.columns(['id', sum('amount').as('amount')])
+				.groupBy(['id'])
+				.having(gt('amount', param('1.00'))),
+			/decimal/i,
+		],
+	] as const)
+		await expect(
+			sqlite
+				.withCte('picked')
+				.as(source)
+				.query((from) =>
+					from.insert('peers').from('picked', { columns: ['id', 'amount'] }),
+				)
+				.execute(),
+		).rejects.toThrow(message);
 	for (const [condition, message] of [
 		[
 			any('amount', ['1.00']),
@@ -1646,7 +1686,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		[
 			2,
 			'["a.b",2]',
-			['a', null],
+			['a', 'A ', null],
 			['A'],
 			[9007199254740992n],
 			[-2147483648],
@@ -1848,6 +1888,24 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 	const keyRequest = `EXISTS (SELECT 1 FROM "temp"."json_each"($1) AS "__dbsp_document_key" WHERE "__dbsp_document_key"."type" = 'text' AND`;
 	const keyValue = '"__dbsp_document_key"."value"';
 	const extracted = `"dbsp_jsonb_extract"(${docSql}, 'child')`;
+	expect(
+		database.prepare('SELECT id FROM documents WHERE document = ?').all(exact),
+	).toEqual([]);
+	expect(
+		database
+			.prepare(
+				"SELECT id FROM documents WHERE json_extract(document, '$.n') = json_extract(?, '$.n') ORDER BY id",
+			)
+			.all(exact),
+	).toEqual(rows(1, 6, 7, 8));
+	expect(
+		(
+			await client.query(
+				'SELECT id FROM documents WHERE document @> $1::jsonb AND document <@ $1::jsonb ORDER BY id',
+				['[1]'],
+			)
+		).rows,
+	).toStrictEqual(rows(10, 11));
 	for (const orm of [pg, sqlite]) {
 		const ids = orm.select('documents').columns(['id']).orderBy('id');
 		for (const [condition, postgres, lite, pgParams, liteParams, expected] of [
@@ -1877,6 +1935,14 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			],
 			[
 				{ kind: 'jsonExists', field: 'document', key: 'a.b' } as const,
+				'documents.document ? $1',
+				nullable(docSql, '$1', documentMatch(docSql, '$1')),
+				['a.b'],
+				['a.b'],
+				rows(1, 2, 3, 6, 7, 8, 9),
+			],
+			[
+				{ kind: 'jsonExists', field: 'document', key: param('a.b') } as const,
 				'documents.document ? $1',
 				nullable(docSql, '$1', documentMatch(docSql, '$1')),
 				['a.b'],
@@ -1918,7 +1984,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			[
 				boolFn('jsonb_exists', op('->', doc, literal('child')), literal('a.b')),
 				`jsonb_exists(documents.document -> 'child', 'a.b')`,
-				nullable(extracted, "'a.b'", documentMatch(extracted, "'a.b'")),
+				`(WITH "__dbsp_document_source" AS MATERIALIZED (SELECT ${extracted} AS "document") SELECT ${nullable('"__dbsp_document_source"."document"', "'a.b'", documentMatch('"__dbsp_document_source"."document"', "'a.b'"))} FROM "__dbsp_document_source")`,
 				[],
 				[],
 				rows(5),
@@ -1976,6 +2042,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			expect(await query.all()).toStrictEqual(expected);
 		}
 		for (const [condition, expected] of [
+			[or(same, doc.eq(typed('["a.b",2]'))), rows(1, 2, 6, 8)],
 			[doc.eq(typed('["a.b",2]')), rows(2)],
 			[doc.eq(typed('[1]')), rows(11)],
 			[doc.eq(typed('1')), rows(13)],
@@ -1998,6 +2065,10 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 				not(boolFn('jsonb_exists_any', doc, param([null]))),
 				rows(1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
 			],
+			[
+				not(boolFn('jsonb_exists_any', doc, param([]))),
+				rows(1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+			],
 			[not(boolFn('jsonb_exists_all', doc, param([]))), []],
 			[
 				boolFn('jsonb_exists_all', doc, param([])),
@@ -2005,6 +2076,8 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			],
 			[not(boolFn('jsonb_exists_any', doc, param(null))), []],
 			[boolFn('jsonb_exists_any', doc, param(null)), []],
+			[not(boolFn('jsonb_exists_all', doc, param(null))), []],
+			[boolFn('jsonb_exists_all', doc, param(null)), []],
 			[boolFn('jsonb_exists', doc, exprRef('key')), rows(15)],
 			[doc.eq(exprRef('candidate')), rows(10)],
 			[exprRef('candidate').eq(doc), rows(10)],
@@ -2013,6 +2086,8 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			[rangeContains('items', exprRef('desired')), rows(1, 3, 5, 6)],
 			[rangeContainedBy('items', param(['A'])), rows(3, 5)],
 			[rangeContains('items', param([null])), []],
+			[not(rangeContains('items', param([null]))), rows(1, 2, 3, 5, 6)],
+			[rangeOverlaps('items', param(['A '])), rows(2)],
 			[rangeContains('items', cast(param(null), 'text[]')), []],
 			[not(rangeContains('items', cast(param(null), 'text[]'))), []],
 			[rangeOverlaps('counts', param([9007199254740993n])), rows(1)],
@@ -2045,7 +2120,48 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		);
 		expect(await extractedKeys.all()).toStrictEqual(rows(5));
 		const read = orm.select('documents');
+		const namedExtraction = orm
+			.withCte('selected')
+			.as(read.columns(['id', op('->', doc, literal('child')).as('payload')]));
+		for (const condition of [
+			{ kind: 'jsonExists', field: 'payload', key: 'a.b' } as const,
+			boolFn('jsonb_exists_all', exprRef('payload'), param(['a.b', null])),
+		]) {
+			const query = namedExtraction.query((from) =>
+				from.select('selected').columns(['id']).where(condition).orderBy('id'),
+			);
+			expect(await query.all()).toStrictEqual(rows(5));
+			if (orm === sqlite) {
+				const dump = query.dump();
+				const plan = database
+					.prepare(`EXPLAIN ${dump.sql}`)
+					.all({ $1: dump.params[0] as SQLInputValue });
+				expect(
+					plan.filter(
+						({ p4, opcode }) =>
+							opcode === 'Function' && p4 === 'dbsp_jsonb_extract(2)',
+					),
+				).toHaveLength(1);
+			}
+		}
 		const oneDocument = read.where(eq('id', 1));
+		expect(
+			await oneDocument
+				.columns([
+					fn('json_build_array', doc),
+					fn(
+						'jsonb_build_array',
+						literal('{"v":1}'),
+						cast(param('{"v":1}'), 'jsonb'),
+					),
+				])
+				.all(),
+		).toStrictEqual([
+			{
+				json_build_array: [{ 'a.b': 'inside', n: 900719925474099300000 }],
+				jsonb_build_array: ['{"v":1}', { v: 1 }],
+			},
+		]);
 		expect(
 			await oneDocument
 				.columns([
@@ -2165,15 +2281,29 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		);
 		const named = orm
 			.withCte('selected')
-			.as(read.columns(['id', doc.as('payload'), 'key', 'desired']))
-			.query((from) =>
-				from
-					.select('selected')
-					.columns(['id'])
-					.where(boolFn('jsonb_exists', exprRef('payload'), exprRef('key')))
-					.orderBy('id'),
-			);
-		expect(await named.all()).toStrictEqual(rows(15));
+			.as(read.columns(['id', doc.as('payload'), 'key', 'desired']));
+		expect(
+			await named
+				.query((from) =>
+					from
+						.select('selected')
+						.columns(['id'])
+						.where(boolFn('jsonb_exists', exprRef('payload'), exprRef('key')))
+						.orderBy('id'),
+				)
+				.all(),
+		).toStrictEqual(rows(15));
+		expect(
+			await named
+				.query((from) =>
+					from
+						.select('selected')
+						.columns(['id'])
+						.where(exprRef('payload').eq(typed(exact)))
+						.orderBy('id'),
+				)
+				.all(),
+		).toStrictEqual(rows(1, 6, 8));
 		expect(
 			await ids
 				.where(boolFn('jsonb_exists_any', doc, exprRef('desired')))
@@ -2297,6 +2427,48 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			object.filter(eq('id', 99)).as('object'),
 		]);
 		expect(await filteredEmpty.all()).toStrictEqual([{ object: null }]);
+		for (const [query, expected] of [
+			[empties, { object: null, array: null }],
+			[filteredEmpty, { object: null }],
+		] as const) {
+			const { sql, params } = query.dump();
+			const raw =
+				orm === pg
+					? (await client.query(sql, [...params])).rows[0]
+					: {
+							...database.prepare(sql).get({ $1: params[0] as SQLInputValue }),
+						};
+			expect(raw).toStrictEqual(expected);
+		}
+		const preciseArray = read
+			.where(inArray('id', [1, 4, 9]))
+			.columns([fn('json_agg', doc, aggOrderBy('id')).as('value')]);
+		expect(await preciseArray.all()).toStrictEqual([
+			{
+				value: [
+					{ 'a.b': 'inside', n: 900719925474099300000 },
+					null,
+					[2, 'a.b'],
+				],
+			},
+		]);
+		const preciseArrayDump = preciseArray.dump();
+		const preciseArrayText =
+			orm === pg
+				? (
+						await client.query(
+							`SELECT value::text AS value FROM (${preciseArrayDump.sql}) AS assembled`,
+							[...preciseArrayDump.params],
+						)
+					).rows[0]?.value
+				: database
+						.prepare(preciseArrayDump.sql)
+						.get({ $1: preciseArrayDump.params[0] as SQLInputValue })?.value;
+		expect(preciseArrayText).toBe(
+			orm === pg
+				? '[{"n": 900719925474099300001.0010, "a.b": "inside"}, null, [2, "a.b"]]'
+				: '[{"n":900719925474099300001.0010,"a.b":"inside"},null,[2,"a.b"]]',
+		);
 		const orderedArray = read
 			.where(eq('key', 'same'))
 			.columns([
@@ -2328,7 +2500,12 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.as(
 				read
 					.columns(['id', 'document'])
-					.where(and(same, rangeContains('items', param(['A'])))),
+					.where(
+						or(
+							and(same, rangeContains('items', param(['A']))),
+							boolFn('jsonb_exists', doc, literal('escaped"key')),
+						),
+					),
 			)
 			.query((from) =>
 				from
@@ -2345,20 +2522,22 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			);
 		const idMembership = (binding: string) =>
 			`"documents"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"(${binding}))`;
+		const keyWhere = (key: string) =>
+			nullable(docSql, key, documentMatch(docSql, key));
 		expect([archiveDump.sql, archiveDump.params]).toStrictEqual(
 			orm === pg
 				? [
-						'INSERT INTO pg_temp.document_archive (id, document) WITH picked AS (SELECT documents.id, documents.document FROM pg_temp.documents WHERE documents.document = CAST($1 AS jsonb) AND documents.items @> $2) SELECT picked.id, picked.document FROM picked RETURNING document_archive.id AS id',
+						`INSERT INTO pg_temp.document_archive (id, document) WITH picked AS (SELECT documents.id, documents.document FROM pg_temp.documents WHERE documents.document = CAST($1 AS jsonb) AND documents.items @> $2 OR jsonb_exists(documents.document, 'escaped"key')) SELECT picked.id, picked.document FROM picked RETURNING document_archive.id AS id`,
 						[exact, ['A']],
 					]
 				: [
-						`INSERT INTO "main"."document_archive" ("id", "document") SELECT "__dbsp_input"."id" AS "id", CASE WHEN "__dbsp_input"."document" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."document", 'document', 'jsonb', 'required') ELSE "__dbsp_input"."document" END AS "document" FROM (WITH "picked" AS (SELECT "documents"."id", ${docSql} FROM "main"."documents" WHERE "dbsp_jsonb_equal"(${docSql}, $1) AND ${listWhere('$2')}) SELECT "picked"."id", "picked"."document" FROM "picked") AS "__dbsp_input" RETURNING "document_archive"."id" AS "id"`,
+						`INSERT INTO "main"."document_archive" ("id", "document") SELECT "__dbsp_input"."id" AS "id", CASE WHEN "__dbsp_input"."document" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."document", 'document', 'jsonb', 'required') ELSE "__dbsp_input"."document" END AS "document" FROM (WITH "picked" AS (SELECT "documents"."id", ${docSql} FROM "main"."documents" WHERE "dbsp_jsonb_equal"(${docSql}, $1) AND ${listWhere('$2')} OR ${keyWhere("'escaped\"key'")}) SELECT "picked"."id", "picked"."document" FROM "picked") AS "__dbsp_input" RETURNING "document_archive"."id" AS "id"`,
 						[exact, '["A"]'],
 					],
 		);
 		expect(
 			(await archived.execute()).sort((left, right) => left.id - right.id),
-		).toStrictEqual(rows(1, 6));
+		).toStrictEqual(rows(1, 6, 15));
 		const convertible = read
 			.where(eq('id', 5))
 			.columns([
@@ -2397,10 +2576,13 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.update('documents')
 			.set({ key: 'updated' })
 			.where(
-				and(
-					inArray('id', [1, 2, 5]),
-					rangeContains('items', param(['A'])),
-					boolFn('jsonb_exists', doc, literal('a.b')),
+				or(
+					and(
+						inArray('id', [1, 2, 5]),
+						rangeContains('items', param(['A'])),
+						boolFn('jsonb_exists', doc, literal('a.b')),
+					),
+					and(inArray('id', [6, 7]), same),
 				),
 			)
 			.returning(['id', 'key']);
@@ -2408,34 +2590,50 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		expect([updateDump.sql, updateDump.params]).toStrictEqual(
 			orm === pg
 				? [
-						"UPDATE pg_temp.documents SET key = $1 WHERE documents.id = ANY ($2) AND documents.items @> $3 AND jsonb_exists(documents.document, 'a.b') RETURNING documents.id AS id, documents.key AS key",
-						['updated', [1, 2, 5], ['A']],
+						"UPDATE pg_temp.documents SET key = $1 WHERE documents.id = ANY ($2) AND documents.items @> $3 AND jsonb_exists(documents.document, 'a.b') OR documents.id = ANY ($4) AND documents.document = CAST($5 AS jsonb) RETURNING documents.id AS id, documents.key AS key",
+						['updated', [1, 2, 5], ['A'], [6, 7], exact],
 					]
 				: [
-						`UPDATE "main"."documents" SET "key" = $1 WHERE ${idMembership('$2')} AND ${listWhere('$3')} AND ${nullable(docSql, "'a.b'", documentMatch(docSql, "'a.b'"))} RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
-						['updated', '["1","2","5"]', '["A"]'],
+						`UPDATE "main"."documents" SET "key" = $1 WHERE ${idMembership('$2')} AND ${listWhere('$3')} AND ${keyWhere("'a.b'")} OR ${idMembership('$4')} AND "dbsp_jsonb_equal"(${docSql}, $5) RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
+						['updated', '["1","2","5"]', '["A"]', '["6","7"]', exact],
 					],
 		);
-		expect(await update.execute()).toStrictEqual([{ id: 1, key: 'updated' }]);
+		expect(
+			(await update.execute()).sort((left, right) => left.id - right.id),
+		).toStrictEqual([
+			{ id: 1, key: 'updated' },
+			{ id: 6, key: 'updated' },
+		]);
 		const remove = orm
 			.delete('documents')
-			.where(and(inArray('id', [6, 7]), same))
+			.where(
+				or(
+					and(inArray('id', [6, 7]), same),
+					and(
+						inArray('id', [2, 3, 5]),
+						rangeOverlaps('items', param(['a', 'A'])),
+						boolFn('jsonb_exists', doc, literal('a.b')),
+					),
+				),
+			)
 			.returning(['id']);
 		const removeDump = remove.dump();
 		expect([removeDump.sql, removeDump.params]).toStrictEqual(
 			orm === pg
 				? [
-						'DELETE FROM pg_temp.documents WHERE documents.id = ANY ($1) AND documents.document = CAST($2 AS jsonb) RETURNING documents.id AS id',
-						[[6, 7], exact],
+						"DELETE FROM pg_temp.documents WHERE documents.id = ANY ($1) AND documents.document = CAST($2 AS jsonb) OR documents.id = ANY ($3) AND documents.items && $4 AND jsonb_exists(documents.document, 'a.b') RETURNING documents.id AS id",
+						[[6, 7], exact, [2, 3, 5], ['a', 'A']],
 					]
 				: [
-						`DELETE FROM "main"."documents" WHERE ${idMembership('$1')} AND "dbsp_jsonb_equal"(${docSql}, $2) RETURNING "documents"."id" AS "id"`,
-						['["6","7"]', exact],
+						`DELETE FROM "main"."documents" WHERE ${idMembership('$1')} AND "dbsp_jsonb_equal"(${docSql}, $2) OR ${idMembership('$3')} AND ${nullable(itemsSql, '$4', listRequest('$4', listMatch(itemsSql)))} AND ${keyWhere("'a.b'")} RETURNING "documents"."id" AS "id"`,
+						['["6","7"]', exact, '["2","3","5"]', '["a","A"]'],
 					],
 		);
-		expect(await remove.execute()).toStrictEqual([{ id: 6 }]);
+		expect(
+			(await remove.execute()).sort((left, right) => left.id - right.id),
+		).toStrictEqual(rows(2, 6));
 		expect(await ids.where(inArray('id', [2, 5, 6, 7])).all()).toStrictEqual(
-			rows(2, 5, 7),
+			rows(5, 7),
 		);
 	}
 	const depth = `${'['.repeat(1000)}0${']'.repeat(1000)}`;
@@ -2472,7 +2670,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 					.where(exprRef('document').eq(typed('{"k":2}'))),
 			)
 			.all(),
-	).rejects.toThrow('Use ->>');
+	).rejects.toThrow('Plain JSON has no document equality operator');
 	const invalidSource = op('->', exprRef('key'), literal('a'));
 	for (const query of [
 		sqlite
@@ -2491,6 +2689,23 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.columns([fn('json_build_array', cast(param(null), 'bogus')).as('value')])
 			.all(),
 	).rejects.toThrow('Unsupported SQLite type bogus');
+	for (const type of ['json', 'date'])
+		await expect(
+			sqliteRead
+				.columns([fn('jsonb_build_array', cast(param(null), type)).as('value')])
+				.all(),
+		).rejects.toThrow('Bind document data as JSONB');
+	await expect(
+		sqliteRead
+			.columns([
+				fn(
+					'jsonb_build_object',
+					cast(param(null), 'integer'),
+					literal('value'),
+				).as('value'),
+			])
+			.all(),
+	).rejects.toThrow('Use text JSON object keys');
 	await expect(
 		sqliteRead
 			.columns([fn('json_build_array', literal('bad\u0000text')).as('value')])
@@ -2509,6 +2724,12 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.where(rangeContains('numbers', cast(param([1]), 'smallint[]')))
 			.all(),
 	).rejects.toThrow('Use a related table');
+	await expect(
+		sqliteRead.where(rangeOverlaps('items', exprRef('uuids'))).all(),
+	).rejects.toThrow('Use a related table');
+	await expect(sqliteRead.where(doc.eq(param('{}'))).all()).rejects.toThrow(
+		'Cast a bound document to JSONB',
+	);
 	await expect(
 		sqliteRead
 			.where(boolFn('jsonb_exists', exprRef('raw'), param('a.b')))
@@ -2537,7 +2758,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.select('documents')
 			.where(exprRef('raw').eq(cast(param('{}'), 'json')))
 			.all(),
-	).rejects.toThrow('Use ->>');
+	).rejects.toThrow('Plain JSON has no document equality operator');
 	await expect(
 		sqlite
 			.select('documents')
@@ -2548,7 +2769,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		sqlite
 			.select('documents')
 			.columns([
-				fn('json_build_array', cast(param('{a:1}'), 'json')).as('value'),
+				fn('jsonb_build_array', cast(param('{a:1}'), 'jsonb')).as('value'),
 			])
 			.all(),
 	).rejects.toThrow('valid JSON');
@@ -2556,6 +2777,13 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		sqlite
 			.select('documents')
 			.columns([fn('jsonb_agg', distinct('active')).as('value')])
+			.all(),
+	).rejects.toThrow('without DISTINCT');
+	await expect(
+		sqliteRead
+			.columns([
+				fn('jsonb_object_agg', distinct('key'), exprRef('amount')).as('value'),
+			])
 			.all(),
 	).rejects.toThrow('without DISTINCT');
 	await expect(

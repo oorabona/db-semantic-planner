@@ -22,6 +22,7 @@ export type SqliteReadOutput =
 			readonly js?: ColumnIR['js'];
 			readonly output: string;
 			readonly sourceTable?: string;
+			readonly inlineJsonb?: true;
 			readonly computed?:
 				| 'json'
 				| 'aggregate'

@@ -1213,7 +1213,7 @@ function prepareReadTargets(
 			checkGrouped,
 		);
 		if (assembly) {
-			const output = item.name || '?column?';
+			const output = item.name || assembly.output;
 			outputs.push({
 				kind: 'value',
 				output,
@@ -1224,6 +1224,8 @@ function prepareReadTargets(
 					nullable: assembly.aggregate,
 				},
 				computed: assembly.aggregate ? 'aggregate' : 'json',
+				...(!assembly.aggregate &&
+					assembly.result === 'jsonb' && { inlineJsonb: true }),
 			});
 			return { ResTarget: { ...item, val: assembly.node } };
 		}
@@ -1293,6 +1295,7 @@ function prepareReadTargets(
 				output,
 				column: { name: output, type: jsonType, nullable: true },
 				computed: 'json',
+				...(jsonType === 'jsonb' && { inlineJsonb: true }),
 			});
 			return target;
 		}
@@ -1844,7 +1847,11 @@ function prepareSqliteRead(
 		if (qualifier === undefined || qualifier === rootQualifier) {
 			const output = binding?.outputs.get(field);
 			if (output)
-				return { column: output.column, ...(output.js && { js: output.js }) };
+				return {
+					column: output.column,
+					...(output.js && { js: output.js }),
+					...(output.inlineJsonb && { inlineJsonb: true }),
+				};
 			return { column: columnFromTable(field, table) };
 		}
 		const range = ranges.get(foldSqliteIdentifier(qualifier));
@@ -1896,6 +1903,7 @@ function prepareSqliteRead(
 			binding?.outputs.get(field)?.column ??
 			table.columns.find(({ name }) => name === field),
 		rootQualifier,
+		(field) => binding?.outputs.get(field)?.inlineJsonb === true,
 	);
 	return {
 		dialect: {

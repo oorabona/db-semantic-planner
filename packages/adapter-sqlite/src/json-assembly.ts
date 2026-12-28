@@ -107,11 +107,14 @@ export function lowerSqliteJsonAssembly(
 	orderKeys: (sort: Sort, declaration: ColumnIR) => Node[],
 	extractionType: (node: Node) => 'jsonb' | 'text' | undefined,
 	checkGrouped?: (name: string, qualifier?: string) => void,
-): { node: Node; result: 'json' | 'jsonb'; aggregate: boolean } | undefined {
+):
+	| { node: Node; output: string; result: 'json' | 'jsonb'; aggregate: boolean }
+	| undefined {
 	if (!node || !('FuncCall' in node)) return;
 	const call = node.FuncCall;
-	const assembly = jsonAssembly(call.funcname?.map(outputName).join('.'));
-	if (!assembly) return;
+	const name = call.funcname?.map(outputName).join('.').toLowerCase();
+	const assembly = jsonAssembly(name);
+	if (!name || !assembly) return;
 	const args = call.args ?? [];
 	if (
 		call.agg_distinct ||
@@ -207,7 +210,6 @@ export function lowerSqliteJsonAssembly(
 			nullable: true,
 		} as const;
 		const type = classifySqliteColumn(declaration);
-		if (raw === null) return { node: bound, type: { kind: 'null' } };
 		if (position !== undefined)
 			parameters[position - 1] = encodeSqliteOperand(declaration, raw);
 		else if (typeof raw === 'string') encodeSqliteOperand(declaration, raw);
@@ -271,6 +273,7 @@ export function lowerSqliteJsonAssembly(
 			assembly.result === 'jsonb' ? sqliteJsonbFunctions.normalize : 'json',
 			[result],
 		),
+		output: name.replace(/^pg_catalog\./, ''),
 		result: assembly.result,
 		aggregate: assembly.aggregate,
 	};

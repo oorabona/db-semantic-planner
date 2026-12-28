@@ -99,9 +99,10 @@ export function sqliteJsonbKeyPredicate(
 	document: Node,
 	keys: Node,
 	root?: string,
+	inlineJsonb = false,
 ): Node {
-	if (operator !== '?' && 'FuncCall' in document) {
-		// Evaluate an admitted JSONB extraction once before iterating the keys.
+	if (inlineJsonb || 'FuncCall' in document) {
+		// SQLite can inline named outputs and run the expression at each use.
 		const source = itemName('document_source', root);
 		const extracted = sqlColumnRef(queryLocal('document'), queryLocal(source));
 		return {

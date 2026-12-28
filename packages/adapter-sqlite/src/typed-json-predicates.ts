@@ -31,14 +31,23 @@ type Node = Parameters<CompilerDialect['render']>[0];
 export function typedJsonPredicates(
 	lookup: (field: string) => ColumnIR | undefined,
 	root: string,
+	isInlineJsonb?: (field: string) => boolean,
 ): Pick<CompilerDialect, 'compileJsonOperator' | 'compileJsonFunction'> {
-	const column = (node: Node) => {
+	const rootColumnName = (node: Node) => {
 		const fields = referenceFields(node);
 		const name = outputName(fields?.at(-1));
 		const qualifier = outputName(fields?.at(-2));
 		return name !== undefined && (qualifier === undefined || qualifier === root)
-			? lookup(name)
+			? name
 			: undefined;
+	};
+	const column = (node: Node) => {
+		const name = rootColumnName(node);
+		return name === undefined ? undefined : lookup(name);
+	};
+	const inlineJsonb = (node: Node) => {
+		const name = rootColumnName(node);
+		return name !== undefined && isInlineJsonb?.(name) === true;
 	};
 	const type = (node: Node) => {
 		const declaration = column(node);
@@ -88,6 +97,16 @@ export function typedJsonPredicates(
 				: undefined;
 	return {
 		compileJsonOperator(operator, left, right, parameters) {
+			if (operator === '?' && inlineJsonb(left)) {
+				const key = bound(right, parameters, sqliteJsonbTextKey);
+				return sqliteJsonbKeyPredicate(
+					operator,
+					qualify(left),
+					key ?? right,
+					root,
+					true,
+				);
+			}
 			if (isSqliteListOperator(operator)) {
 				const declaration = column(left);
 				if (!declaration) return;
@@ -136,6 +155,7 @@ export function typedJsonPredicates(
 				json,
 				encoded ?? qualify(keys),
 				root,
+				inlineJsonb(source),
 			);
 		},
 	};
