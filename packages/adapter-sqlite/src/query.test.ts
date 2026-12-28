@@ -3949,7 +3949,7 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 			}),
 		).toThrow(schemaRefusal);
 		const batchRange =
-			'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "json_each"($1) AS "__dbsp_batch_rows") AS "batch"';
+			'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "batch"';
 		const batchDump = fromBatch.dump();
 		expect([batchDump.sql, batchDump.params]).toStrictEqual([
 			`SELECT "batch".* FROM ${batchRange}`,
@@ -3970,7 +3970,8 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 			.query((from) => from.select('picked'));
 		expect(() => bound.dump()).toThrow('Join in a named read producer');
 		expect(prepare).not.toHaveBeenCalled();
-		database.exec('CREATE TABLE employees(id INT PRIMARY KEY)');
+		database.exec(`CREATE TABLE employees(id INT PRIMARY KEY);
+			CREATE TABLE json_each(id INT PRIMARY KEY);`);
 		expect(await adapter.execute(aliased)).toStrictEqual([{ employeeId: 1 }]);
 		expect(await fromBatch.all()).toStrictEqual([{ id: 1 }]);
 		expect(await joined.all()).toStrictEqual([{ id: 1 }]);
@@ -4153,9 +4154,13 @@ test('applies target conversions to proposals and refuses a generated key suppli
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
 	const definition = schema({
-		incoming: { amount: { type: 'decimal', dbType: 'numeric(12,3)' } },
+		incoming: {
+			amount: { type: 'decimal', dbType: 'numeric(12,3)' },
+			label: 'text',
+		},
 		archive: {
 			amount: { type: 'decimal', dbType: 'numeric(12,2)', unique: true },
+			label: 'text',
 		},
 		wide_input: { amount: 'bigint' },
 		wide_output: { amount: { type: 'decimal', dbType: 'numeric(20,0)' } },
@@ -4165,25 +4170,41 @@ test('applies target conversions to proposals and refuses a generated key suppli
 		},
 	});
 	for (const sql of generateDDL(definition.model)) database.exec(sql);
-	database.exec("INSERT INTO incoming VALUES ('1.001'), ('1.004')");
+	database.exec(
+		"INSERT INTO incoming VALUES ('1.001', 'source'), ('1.004', 'source')",
+	);
 	database.exec('INSERT INTO wide_input VALUES (9223372036854775807)');
 	const orm = createOrm({
 		schema: definition,
 		adapter: createSqliteAdapter(database),
 	});
-	const narrowed = orm
+	const amountFields = ['amount', 'label'] as const;
+	const narrowSource = orm
 		.withCte('picked')
-		.as(orm.select('incoming').columns(['amount']))
-		.query((db) =>
-			db
-				.upsert('archive')
-				.from('picked', { columns: ['amount'] })
-				.onConflict(['amount'])
-				.doNothing()
-				.returning(['amount']),
-		);
+		.as(orm.select('incoming').columns(amountFields));
+	const narrowed = narrowSource.query((db) =>
+		db
+			.upsert('archive')
+			.from('picked', { columns: amountFields })
+			.onConflict(['amount'])
+			.doNothing()
+			.returning(['amount']),
+	);
 	expect(await narrowed.execute()).toStrictEqual([{ amount: '1.00' }]);
-	expect(await orm.select('archive').all()).toStrictEqual([{ amount: '1.00' }]);
+	const repeatedKey = narrowSource.query((db) =>
+		db
+			.upsert('archive')
+			.from('picked', { columns: amountFields })
+			.onConflict(['amount'])
+			.doUpdate({ label: 'changed' }),
+	);
+	await expect(repeatedKey.execute()).rejects.toMatchObject({
+		message:
+			'SQLite upsert source repeats a conflict key (amount). Supply one row per key.',
+	});
+	expect(await orm.select('archive').all()).toStrictEqual([
+		{ amount: '1.00', label: 'source' },
+	]);
 	const exact = orm
 		.withCte('wide')
 		.as(orm.select('wide_input').columns(['amount']))
@@ -4344,7 +4365,7 @@ test('keeps the target and batch source aliases distinct under SQLite identifier
 		.returning(['id', 'label']);
 	const { sql, params } = update.dump();
 	expect([sql, params]).toStrictEqual([
-		'UPDATE "main"."T" SET "label" = "t1"."label" FROM (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "json_each"($1) AS "__dbsp_batch_rows") AS "t1" WHERE "T"."id" = "t1"."id" RETURNING "T"."id" AS "id", "T"."label" AS "label"',
+		'UPDATE "main"."T" SET "label" = "t1"."label" FROM (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "t1" WHERE "T"."id" = "t1"."id" RETURNING "T"."id" AS "id", "T"."label" AS "label"',
 		['[["1","new"]]'],
 	]);
 	expect(await update.execute()).toStrictEqual([{ id: 1, label: 'new' }]);
@@ -4397,6 +4418,50 @@ test('validates correlated and computed filters on a batch write source', async 
 	).toStrictEqual([{ id: 1, label: 'first' }]);
 	expect(await orm.select('employees').all()).toStrictEqual([
 		{ id: 1, label: 'first' },
+	]);
+});
+
+test('uses JSONB text extracted from a batch source in a write filter', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const definition = schema({
+		employees: { id: { type: 'integer', primaryKey: true }, data: 'jsonb' },
+	});
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const batch = batchValues(
+		[
+			[1, 2],
+			[{ label: 'Ada' }, { label: 'Bea' }],
+		],
+		['id', 'data'],
+		['integer', 'jsonb'],
+		{ alias: 'incoming' },
+	);
+	const label = fn(
+		'upper',
+		op('->>', exprRef('incoming.data'), literal('label')),
+	);
+	expect(
+		await orm
+			.from(batch)
+			.columns([label.as('label')])
+			.orderBy('id')
+			.all(),
+	).toStrictEqual([{ label: 'ADA' }, { label: 'BEA' }]);
+	expect(
+		await orm
+			.insert('employees')
+			.from(batch)
+			.where(eq(label, 'ADA'))
+			.returning(['id', 'data'])
+			.execute(),
+	).toStrictEqual([{ id: 1, data: { label: 'Ada' } }]);
+	expect(await orm.select('employees').all()).toStrictEqual([
+		{ id: 1, data: { label: 'Ada' } },
 	]);
 });
 

@@ -1695,7 +1695,7 @@ function prepareSqliteRead(
 				const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
 				const key = bound === undefined ? undefined : parameters[bound - 1];
 				const scalarText =
-					!local &&
+					(!local || targetIntent.batchValuesSource !== undefined) &&
 					operator === '->>' &&
 					(fields?.length === 1 ||
 						(fields?.length === 2 &&

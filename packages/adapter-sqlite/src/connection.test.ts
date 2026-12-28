@@ -1621,12 +1621,17 @@ test.each([
 );
 
 test.each(['direct', 'worker'] as const)(
-	'rolls back a %s update and delete after a later row fails',
+	'rolls back %s upserts, updates and deletes after a later row fails',
 	async (mode) => {
 		const fixture = await connectionFixture(mode, (database) =>
 			database.exec(`
 			CREATE TABLE employees (id INT PRIMARY KEY, code TEXT NOT NULL UNIQUE ON CONFLICT FAIL);
 			INSERT INTO employees VALUES (1, 'a'), (2, 'b'), (3, 'taken');
+			CREATE TRIGGER reject_insert BEFORE INSERT ON employees WHEN NEW.id = 2
+			BEGIN SELECT RAISE(FAIL, 'stop after first upsert'); END;
+			CREATE TRIGGER reject_update BEFORE UPDATE ON employees
+			WHEN NEW.id = 2 AND NEW.code = 'rejected'
+			BEGIN SELECT RAISE(FAIL, 'stop after first batch update'); END;
 			CREATE TRIGGER reject_second BEFORE DELETE ON employees WHEN OLD.id = 2
 			BEGIN SELECT RAISE(FAIL, 'stop after first delete'); END;
 		`),
@@ -1643,8 +1648,43 @@ test.each(['direct', 'worker'] as const)(
 			{ id: 2, code: 'b' },
 			{ id: 3, code: 'taken' },
 		];
+		const replacements = [
+			{ id: 1, code: 'changed' },
+			{ id: 2, code: 'rejected' },
+		];
+		const batch = batchValues(
+			[
+				[1, 2],
+				['changed', 'rejected'],
+			],
+			['id', 'code'],
+			['integer', 'text'],
+		);
 		try {
 			await orm.transaction(async (tx) => {
+				const storedRows = () => tx.select('employees').orderBy('id').all();
+				await expect(
+					tx
+						.upsert('employees')
+						.values(replacements)
+						.onConflict(['id'])
+						.doUpdate()
+						.execute(),
+				).rejects.toThrow('stop after first upsert');
+				expect(await storedRows()).toStrictEqual(original);
+				await expect(
+					tx
+						.upsert('employees')
+						.from(batch)
+						.onConflict(['id'])
+						.doUpdate()
+						.execute(),
+				).rejects.toThrow('stop after first upsert');
+				expect(await storedRows()).toStrictEqual(original);
+				await expect(
+					tx.update('employees').batchSet('id', replacements).execute(),
+				).rejects.toThrow('stop after first batch update');
+				expect(await storedRows()).toStrictEqual(original);
 				await expect(
 					tx
 						.update('employees')
@@ -1652,15 +1692,11 @@ test.each(['direct', 'worker'] as const)(
 						.where(gt('id', 0))
 						.execute(),
 				).rejects.toThrow('UNIQUE constraint failed: employees.code');
-				expect(await tx.select('employees').orderBy('id').all()).toStrictEqual(
-					original,
-				);
+				expect(await storedRows()).toStrictEqual(original);
 				await expect(
 					tx.delete('employees').where(gt('id', 0)).execute(),
 				).rejects.toThrow('stop after first delete');
-				expect(await tx.select('employees').orderBy('id').all()).toStrictEqual(
-					original,
-				);
+				expect(await storedRows()).toStrictEqual(original);
 				await tx.insert('employees').values({ id: 4, code: 'next' }).execute();
 			});
 			expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
@@ -1668,6 +1704,52 @@ test.each(['direct', 'worker'] as const)(
 				{ id: 2, code: 'b' },
 				{ id: 3, code: 'taken' },
 				{ id: 4, code: 'next' },
+			]);
+		} finally {
+			await fixture.dispose();
+		}
+	},
+);
+
+test.each(['direct', 'worker'] as const)(
+	'rolls back a %s counted insert when releasing the savepoint fails',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) =>
+			database.exec(`
+			CREATE TABLE departments(id INT PRIMARY KEY);
+			CREATE TABLE employees(
+				id INT PRIMARY KEY,
+				department INT REFERENCES departments(id) DEFERRABLE INITIALLY DEFERRED
+			);
+			INSERT INTO departments VALUES (1);
+		`),
+		);
+		const definition = schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				department: 'integer',
+			},
+		});
+		const orm = createOrm({ schema: definition, adapter: fixture.adapter });
+		try {
+			await expect(
+				orm
+					.insert('employees')
+					.values([
+						{ id: 1, department: 1 },
+						{ id: 2, department: 2 },
+					])
+					.execute(),
+			).rejects.toThrow('FOREIGN KEY constraint failed');
+			expect(await orm.select('employees').all()).toStrictEqual([]);
+			expect(
+				await orm
+					.insert('employees')
+					.values({ id: 3, department: 1 })
+					.affectedRows(),
+			).toBe(1);
+			expect(await orm.select('employees').all()).toStrictEqual([
+				{ id: 3, department: 1 },
 			]);
 		} finally {
 			await fixture.dispose();
@@ -1724,6 +1806,57 @@ test('makes a borrowed connection unusable when a write savepoint cannot roll ba
 	} finally {
 		database.close();
 	}
+});
+
+test('prepares counted write controls again when a borrowed handle is reopened', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	createTable(database);
+	const connect = () =>
+		createOrm({ schema: employees, adapter: createSqliteAdapter(database) });
+	const first = connect();
+	await first.insert('employees').values({ id: 1, name: 'first' }).execute();
+	expect(
+		await first
+			.update('employees')
+			.set({ name: 'changed' })
+			.where(eq('id', 1))
+			.affectedRows(),
+	).toBe(1);
+	database.close();
+	database.open();
+	createTable(database);
+	const second = connect();
+	await second.insert('employees').values({ id: 2, name: 'second' }).execute();
+	expect(
+		await second
+			.update('employees')
+			.set({ name: 'reopened' })
+			.where(eq('id', 2))
+			.affectedRows(),
+	).toBe(1);
+	expect(await second.select('employees').all()).toStrictEqual([
+		{ id: 2, name: 'reopened' },
+	]);
+	const batch = batchValues(
+		[[2], ['batch']],
+		['id', 'name'],
+		['integer', 'text'],
+	);
+	expect(
+		await second
+			.upsert('employees')
+			.from(batch)
+			.onConflict(['id'])
+			.doUpdate()
+			.affectedRows(),
+	).toBe(1);
+	expect(await second.select('employees').all()).toStrictEqual([
+		{ id: 2, name: 'batch' },
+	]);
+	await expect(first.select('employees').all()).rejects.toThrow(
+		'This borrowed SQLite connection was closed',
+	);
 });
 
 test('drains accepted SQLite work when closing an owned adapter', async () => {

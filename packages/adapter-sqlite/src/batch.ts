@@ -162,7 +162,10 @@ function sqliteJsonBatchRange(
 			{
 				RangeFunction: {
 					functions: [
-						funcCall('json_each', [{ ParamRef: { number: parameter } }]),
+						funcCall(
+							['temp', 'json_each'],
+							[{ ParamRef: { number: parameter } }],
+						),
 					],
 					alias: { aliasname: input },
 				},

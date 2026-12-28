@@ -10,6 +10,7 @@ import {
 	sqlColumnRef,
 	sqlResTarget,
 	stringConstNode,
+	typeCast,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
@@ -23,6 +24,19 @@ import {
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
 
+function assignmentCall(
+	value: SqlNode,
+	column: ColumnIR,
+	nullPolicy: string,
+): SqlNode {
+	return funcCall(sqliteBatchAssignment, [
+		value,
+		stringConstNode(column.name),
+		stringConstNode(sqliteColumnDeclaration(column)),
+		stringConstNode(nullPolicy),
+	]);
+}
+
 function assignBatchColumn(
 	target: ColumnIR,
 	source: ColumnIR,
@@ -31,7 +45,18 @@ function assignBatchColumn(
 	const from = classifySqliteColumn(source);
 	const to = classifySqliteColumn(target);
 	const integerToDecimal = from.kind === 'integer' && to.kind === 'decimal';
-	if ((from.kind !== to.kind && !integerToDecimal) || from.kind === 'list') {
+	const integerToFloat =
+		from.kind === 'integer' && from.bits < 64 && to.kind === 'float';
+	const dateToTimestamp = from.kind === 'date' && to.kind === 'timestamp';
+	const jsonToJsonb = from.kind === 'json' && to.kind === 'jsonb';
+	if (
+		(from.kind !== to.kind &&
+			!integerToDecimal &&
+			!integerToFloat &&
+			!dateToTimestamp &&
+			!jsonToJsonb) ||
+		from.kind === 'list'
+	) {
 		throw new InvalidOperationError(
 			'SQLite batch assignment',
 			`Column "${target.name}" expects ${sqliteColumnDeclaration(target)}. Select a value in that type.`,
@@ -41,7 +66,7 @@ function assignBatchColumn(
 		target.autoIncrement === true || target.identity !== undefined;
 	const requiresValue = generated || !target.nullable;
 	const needsAssignment =
-		integerToDecimal ||
+		from.kind !== to.kind ||
 		(from.kind === 'text' &&
 			to.kind === 'text' &&
 			to.maxLength !== undefined &&
@@ -52,14 +77,16 @@ function assignBatchColumn(
 			to.scale !== undefined &&
 			(from.scale !== to.scale || from.precision !== to.precision));
 	if (!needsAssignment && (!requiresValue || !source.nullable)) return value;
-	const assignment = funcCall(sqliteBatchAssignment, [
-		value,
-		stringConstNode(target.name),
-		stringConstNode(sqliteColumnDeclaration(target)),
-		stringConstNode(
-			generated ? 'generated' : requiresValue ? 'required' : 'nullable',
-		),
-	]);
+	const input = integerToFloat
+		? typeCast(assignmentCall(value, source, 'nullable'), 'REAL')
+		: dateToTimestamp
+			? binaryExpr('||', value, stringConstNode('T00:00:00.000000'))
+			: value;
+	const assignment = assignmentCall(
+		input,
+		target,
+		generated ? 'generated' : requiresValue ? 'required' : 'nullable',
+	);
 	return needsAssignment
 		? assignment
 		: {

@@ -69,6 +69,10 @@ const writeSavepoints = new WeakMap<
 	}
 >();
 
+export function forgetSqliteWriteSavepoints(database: DatabaseSync): void {
+	writeSavepoints.delete(database);
+}
+
 function stepProtectedWrite(
 	database: DatabaseSync,
 	request: SqliteStatement,

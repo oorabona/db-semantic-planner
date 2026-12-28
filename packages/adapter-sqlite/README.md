@@ -824,6 +824,7 @@ stays constant as the batch grows. The serialized rows must fit in Node and
 SQLite. Give every batch column the same nonzero number of values for a write.
 For `orm.from(batch)` reads, shorter columns are padded with SQL NULL. Use
 `ordinality: true` and order by `ord` to read rows in input order.
+Use the declared spelling of each batch column and range alias in the query.
 
 ```js
 import { batchValues, createOrm, eq, schema } from '@dbsp/core';
@@ -853,11 +854,13 @@ insert or upsert. For `doUpdate()`, select the conflict columns and supply
 one proposal per non-null conflict key. SQLite checks the proposals after the
 source `where()` and refuses repeated keys even when PostgreSQL would leave
 both proposed updates out because of the conflict predicate. `doNothing()`
-can omit the conflict columns. Source columns need the target's portable
-types or compatible storage and assignment conversions.
+can omit the conflict columns. Named sources can also assign 16- or 32-bit
+integers to double precision, dates to timestamps without a time zone at
+midnight, and portable JSON documents to JSONB.
 
 `batchSet()` accepts plain row values and distinct non-null match keys. Match
-values use the column's comparison rules. Scalar `.set()` and `.where()` apply
+values need a portable scalar comparison. Use another scalar match column
+for exact decimals. Scalar `.set()` and `.where()` apply
 to the target rows. For a large scalar filter on `.update()` or `.delete()`, use
 `any()` or `inArray()`. The optional `duplicateMatchCheck` is a PostgreSQL
 operation. A SQLite statement error rolls back the batch's changes, including

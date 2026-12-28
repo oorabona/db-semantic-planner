@@ -32,8 +32,9 @@ const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  *                                  raw type-name input (array-ness is handled by the
  *                                  batch-values layer which appends its own "[]").
  *   modifier    = "(" digits ")" | "(" digits "," digits ")"
- *                                — e.g. "(255)", "(10,2)"; any other parenthesised
- *                                  content is rejected.
+ *                                — e.g. "(255)", "(10,2)". Numeric and decimal
+ *                                  also allow a negative scale. A temporal
+ *                                  modifier precedes "with[out] time zone".
  *   base        = multiWordType | ident | ident "." ident
  *   multiWordType = one of: "timestamp with time zone",
  *                           "timestamp without time zone",
@@ -75,18 +76,29 @@ export function validateTypeName(typeName: string): void {
 		}
 	}
 
-	// ── Step 2: strip optional modifier "(N)" or "(N,M)" ─────────────────────
-	// Only digits inside parens; any other parenthesised content is rejected.
+	if (
+		/^(?:time|timestamp)\s*\(\d+\)\s+(?:with|without)\s+time\s+zone$/i.test(
+			rest,
+		)
+	) {
+		return;
+	}
+
+	// Strip the final modifier and keep negative scales restricted to numeric types.
 	const modifierMatch = rest.match(/\(([^)]*)\)$/);
 	if (modifierMatch) {
 		const inner = modifierMatch[1] ?? '';
-		if (!/^\d+(?:,\d+)?$/.test(inner)) {
+		const base = rest.slice(0, rest.length - modifierMatch[0].length).trimEnd();
+		const signedScale =
+			/^(?:(?:pg_catalog\.)?numeric|decimal)$/i.test(base) &&
+			/^\d+,-\d+$/.test(inner);
+		if (!/^\d+(?:,\d+)?$/.test(inner) && !signedScale) {
 			throw new Error(
 				`batchValues: invalid type name '${typeName}'. ` +
 					`Type modifier must be "(N)" or "(N,M)" with digits only; got "(${inner})".`,
 			);
 		}
-		rest = rest.slice(0, rest.length - modifierMatch[0].length).trimEnd();
+		rest = base;
 	}
 
 	// ── Step 3: validate the base type ───────────────────────────────────────

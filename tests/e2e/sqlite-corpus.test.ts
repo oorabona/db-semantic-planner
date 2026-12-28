@@ -95,11 +95,11 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 	);
 	const other = batchValues(
 		[
-			[1, 3],
+			[1n, 3n],
 			['Ada', 'Cid'],
 		],
 		['id', 'label'],
-		['int4', 'text'],
+		['bigint', 'text'],
 		{ alias: 'matching' },
 	);
 	const lookup = (orm: typeof pg) =>
@@ -111,6 +111,7 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 			})
 			.columns([
 				exprRef('requested.id').as('id'),
+				exprRef('chosen.id').as('wideId'),
 				exprRef('chosen.label').as('label'),
 				exprRef('requested.ord').as('ord'),
 			])
@@ -118,7 +119,7 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 	const pgSource =
 		'(SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS bigint[])) AS wide, pg_catalog.unnest(CAST($3 AS numeric[])) AS amount, pg_catalog.unnest(CAST($4 AS jsonb[])) AS document, pg_catalog.unnest(CAST($5 AS bytea[])) AS bytes, pg_catalog.unnest(CAST($6 AS date[])) AS hired, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS integer[])), pg_catalog.cardinality(CAST($2 AS bigint[])), pg_catalog.cardinality(CAST($3 AS numeric[])), pg_catalog.cardinality(CAST($4 AS jsonb[])), pg_catalog.cardinality(CAST($5 AS bytea[])), pg_catalog.cardinality(CAST($6 AS date[])))) AS g ORDER BY g)) AS ord) AS requested';
 	const sqliteSource =
-		'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "wide", "__dbsp_batch_rows"."value" ->> 2 AS "amount", "__dbsp_batch_rows"."value" ->> 3 AS "document", "unhex"("__dbsp_batch_rows"."value" ->> 4) AS "bytes", "__dbsp_batch_rows"."value" ->> 5 AS "hired", "__dbsp_batch_rows"."key" + 1 AS "ord" FROM "json_each"($1) AS "__dbsp_batch_rows") AS "requested"';
+		'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "wide", "__dbsp_batch_rows"."value" ->> 2 AS "amount", "__dbsp_batch_rows"."value" ->> 3 AS "document", "unhex"("__dbsp_batch_rows"."value" ->> 4) AS "bytes", "__dbsp_batch_rows"."value" ->> 5 AS "hired", "__dbsp_batch_rows"."key" + 1 AS "ord" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "requested"';
 	const pgParameters = [
 		[1, 2, 3],
 		[9223372036854775807n],
@@ -181,19 +182,111 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 	const pgJoin = lookup(pg);
 	const liteJoin = lookup(lite);
 	expect([pgJoin.dump().sql, pgJoin.dump().params]).toStrictEqual([
-		`SELECT requested.id AS id, chosen.label AS label, requested.ord AS ord FROM ${pgSource} JOIN (SELECT pg_catalog.unnest(CAST($7 AS int4[])) AS id, pg_catalog.unnest(CAST($8 AS text[])) AS label) AS chosen ON requested.id = chosen.id ORDER BY requested.ord ASC`,
-		[...pgParameters, [1, 3], ['Ada', 'Cid']],
+		`SELECT requested.id AS id, chosen.id AS "wideId", chosen.label AS label, requested.ord AS ord FROM ${pgSource} JOIN (SELECT pg_catalog.unnest(CAST($7 AS bigint[])) AS id, pg_catalog.unnest(CAST($8 AS text[])) AS label) AS chosen ON requested.id = chosen.id ORDER BY requested.ord ASC`,
+		[...pgParameters, [1n, 3n], ['Ada', 'Cid']],
 	]);
 	expect([liteJoin.dump().sql, liteJoin.dump().params]).toStrictEqual([
-		`SELECT "requested"."id" AS "id", "chosen"."label" AS "label", "requested"."ord" AS "ord" FROM ${sqliteSource} JOIN (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "json_each"($2) AS "__dbsp_batch_rows") AS "chosen" ON "requested"."id" = "chosen"."id" ORDER BY "requested"."ord" ASC NULLS LAST`,
+		`SELECT "requested"."id" AS "id", "chosen"."id" AS "wideId", "chosen"."label" AS "label", "requested"."ord" AS "ord" FROM ${sqliteSource} JOIN (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($2) AS "__dbsp_batch_rows") AS "chosen" ON "requested"."id" = "chosen"."id" ORDER BY "requested"."ord" ASC NULLS LAST`,
 		[...sqliteParameters, '[["1","Ada"],["3","Cid"]]'],
 	]);
 	const expected = [
-		{ id: 1, label: 'Ada', ord: 1n },
-		{ id: 3, label: 'Cid', ord: 3n },
+		{ id: 1, wideId: 1n, label: 'Ada', ord: 1n },
+		{ id: 3, wideId: 3n, label: 'Cid', ord: 3n },
 	];
 	expect(await pgJoin.all()).toStrictEqual(expected);
 	expect(await liteJoin.all()).toStrictEqual(expected);
+});
+
+it('matches precision-qualified temporal and decimal batch declarations', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const definition = schema({ employees: { id: 'integer' } });
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+	});
+	const lite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const source = batchValues(
+		[['2026-01-02T10:00:00Z'], ['04:05:06.123456'], ['1250']],
+		['instant', 'clock', 'amount'],
+		[
+			'timestamp(6) with time zone',
+			'time(6) without time zone',
+			'numeric(6,-2)',
+		],
+	);
+	const postgres = pg.from(source);
+	const sqlite = lite.from(source);
+	expect([postgres.dump().sql, postgres.dump().params]).toStrictEqual([
+		'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS timestamp(6) with time zone[])) AS instant, pg_catalog.unnest(CAST($2 AS time(6) without time zone[])) AS clock, pg_catalog.unnest(CAST($3 AS numeric(6,-2)[])) AS amount) AS batch',
+		[['2026-01-02T10:00:00Z'], ['04:05:06.123456'], ['1250']],
+	]);
+	expect([sqlite.dump().sql, sqlite.dump().params]).toStrictEqual([
+		'SELECT "batch".* FROM (SELECT "__dbsp_batch_rows"."value" ->> 0 AS "instant", "__dbsp_batch_rows"."value" ->> 1 AS "clock", "__dbsp_batch_rows"."value" ->> 2 AS "amount" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "batch"',
+		['[["2026-01-02T10:00:00.000000Z","04:05:06.123456","1300"]]'],
+	]);
+	const expected = [
+		{
+			instant: new Date('2026-01-02T10:00:00Z'),
+			clock: '04:05:06.123456',
+			amount: '1300',
+		},
+	];
+	expect(await postgres.all()).toStrictEqual(expected);
+	expect(await sqlite.all()).toStrictEqual(expected);
+});
+
+it('matches exact assignments from a named read to a different target type', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const definition = schema({
+		incoming: {
+			amount: 'integer',
+			hired: 'date',
+			document: { type: 'json', dbType: 'json' },
+		},
+		archive: {
+			amount: { type: 'number', dbType: 'double precision' },
+			hired: { type: 'datetime', dbType: 'timestamp without time zone' },
+			document: { type: 'json', dbType: 'jsonb' },
+		},
+	});
+	await client.query(`CREATE TEMP TABLE incoming (amount INTEGER, hired DATE, document JSON);
+		CREATE TEMP TABLE archive (amount DOUBLE PRECISION, hired TIMESTAMP WITHOUT TIME ZONE, document JSONB);
+		INSERT INTO incoming VALUES (25, '2026-01-02', '{"label":"Ada"}');`);
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	database.exec(
+		`INSERT INTO incoming VALUES (25, '2026-01-02', '{"label":"Ada"}');`,
+	);
+	const pg = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+	});
+	const lite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const columns = ['amount', 'hired', 'document'] as const;
+	for (const orm of [pg, lite]) {
+		const moved = orm
+			.withCte('picked')
+			.as(orm.select('incoming').columns(columns))
+			.query((db) =>
+				db.insert('archive').from('picked', { columns }).returning(columns),
+			);
+		const expected = [
+			{ amount: 25, hired: new Date(2026, 0, 2), document: { label: 'Ada' } },
+		];
+		expect(await moved.execute()).toStrictEqual(expected);
+		expect(await orm.select('archive').all()).toStrictEqual(expected);
+	}
 });
 
 it('matches typed batch writes, source predicates and retained rows on PostgreSQL and SQLite', async () => {
@@ -261,7 +354,7 @@ it('matches typed batch writes, source predicates and retained rows on PostgreSQ
 		);
 	const ordered = (rows: { id: number }[]) => rows.sort((a, b) => a.id - b.id);
 	const sourceRange =
-		'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "json_each"($1) AS "__dbsp_batch_rows") AS "incoming"';
+		'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "incoming"';
 	const picked =
 		'WITH "picked" AS (SELECT "employees"."id", "employees"."label" FROM "main"."employees" WHERE "employees"."id" > $1) SELECT "picked"."id", "picked"."label" FROM "picked"';
 	const guarded =
@@ -286,7 +379,7 @@ it('matches typed batch writes, source predicates and retained rows on PostgreSQ
 				[1, [1, 2], ['Fresh', 'Next'], 7],
 			],
 			lite: [
-				'UPDATE "main"."employees" SET "label" = "t"."label","score" = $3 FROM (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "json_each"($2) AS "__dbsp_batch_rows") AS "t" WHERE "employees"."id" = "t"."id" AND "employees"."id" = $1 RETURNING "employees"."id" AS "id", "employees"."label" AS "label", "employees"."score" AS "score"',
+				'UPDATE "main"."employees" SET "label" = "t"."label","score" = $3 FROM (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($2) AS "__dbsp_batch_rows") AS "t" WHERE "employees"."id" = "t"."id" AND "employees"."id" = $1 RETURNING "employees"."id" AS "id", "employees"."label" AS "label", "employees"."score" AS "score"',
 				[1n, '[["1","Fresh"],["2","Next"]]', 7n],
 			],
 			rows: [{ id: 1, label: 'Fresh', score: 7 }],
@@ -350,7 +443,18 @@ it('matches typed batch writes, source predicates and retained rows on PostgreSQ
 		UPDATE employees SET label = CASE WHEN id = 2 THEN 'new' ELSE 'old' END WHERE id < 3;`;
 	await client.query(orderedSetup);
 	database.exec(orderedSetup);
-	for (const orm of [pg, lite]) {
+	for (const [orm, filteredSql, filteredParams] of [
+		[
+			pg,
+			'INSERT INTO employees (id, label) SELECT incoming.id, incoming.label FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS incoming WHERE incoming.label = $3 ON CONFLICT (id) DO UPDATE SET score = $4 WHERE employees.score = $5 RETURNING employees.id AS id, employees.label AS label, employees.score AS score',
+			[[2, 2], ['Filter me', 'Accepted'], 'Accepted', 9, 2],
+		],
+		[
+			lite,
+			`INSERT INTO "main"."employees" ("id", "label") WITH "__dbsp_proposals" AS MATERIALIZED (SELECT "__dbsp_input"."id" AS "id", "__dbsp_input"."label" AS "label", "row_number"() OVER () AS "__dbsp_source_position" FROM (SELECT "incoming"."id", "incoming"."label" FROM ${sourceRange} WHERE "incoming"."label" = $2) AS "__dbsp_input") SELECT "__dbsp_proposals"."id", "__dbsp_proposals"."label" FROM "__dbsp_proposals" ${guarded} ON CONFLICT ("id") DO UPDATE SET "score" = $3 WHERE "employees"."score" = $4 RETURNING "employees"."id" AS "id", "employees"."label" AS "label", "employees"."score" AS "score"`,
+			['[["2","Filter me"],["2","Accepted"]]', 'Accepted', 9n, 2n],
+		],
+	] as const) {
 		const source = orm
 			.withCte('picked')
 			.as(
@@ -383,10 +487,15 @@ it('matches typed batch writes, source predicates and retained rows on PostgreSQ
 			.from(duplicate)
 			.where(eq('label', 'Accepted'))
 			.onConflict(['id'])
-			.doUpdate()
-			.returning(names);
+			.doUpdate({ score: 9 }, eq('score', 2))
+			.returning(['id', 'label', 'score']);
+		const filteredDump = filtered.dump();
+		expect([filteredDump.sql, filteredDump.params]).toStrictEqual([
+			filteredSql,
+			filteredParams,
+		]);
 		expect(await filtered.execute()).toStrictEqual([
-			{ id: 2, label: 'Accepted' },
+			{ id: 2, label: 'new', score: 9 },
 		]);
 	}
 });
