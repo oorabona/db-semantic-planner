@@ -244,7 +244,9 @@ try {
 
 For exact integers, use `bigint` or integer text if the value is outside
 JavaScript's safe integer range. Decimals round to the declared scale before
-being stored as text. Dates use `YYYY-MM-DD`. An explicit `timestamp` stores
+being stored as text. Typed assignments normalize a floating-point zero to
+positive zero. Typed reads return the sign already stored by SQLite.
+Dates use `YYYY-MM-DD`. An explicit `timestamp` stores
 civil time. The `timestamp` shorthand and explicit `timestamptz` store UTC
 instants. The codec preserves fractional seconds up to six digits in text.
 
@@ -470,6 +472,60 @@ try {
     .orderBy('members', 'desc')
     .all();
   console.log(JSON.stringify(rows)); // [{"team":"sales","members":2}]
+} finally {
+  database.close();
+}
+```
+
+## Rank rows and calculate windows
+
+Project `rowNumber()`, `rank()`, `denseRank()`, `lag()`, `lead()` and the window
+aggregates with `.as('name')`. A wildcard can accompany a window, and a live
+column with the same output name raises a duplicate-output error.
+Window arguments, partitions and sort keys name declared columns. Qualify an
+output name containing a dot with its CTE name inside a window. Partition keys
+may use canonical fixed-scale decimals.
+Choose a different partition key for JSON documents, lists and decimals without
+a declared scale. Use `.orderBy()` with row numbers and neighbours, with a tie
+breaker when individual positions matter. Rank and dense rank keep tied rows
+as peers. With no window order, each partition has one peer group. SQLite uses
+PostgreSQL's default NULL order. Text order follows SQLite's binary collation
+on generated tables.
+
+`wCount()` counts rows and `wCount(column)` counts non-NULL input. Ranking and
+counts return bigint by default. `wSum()` and `wAvg()` accept integer columns.
+An average or a sum over a bigint column returns exact decimal text by default.
+With a window order, a running aggregate includes the current row's peers.
+Without it, the frame is the whole partition. `wMin()` and `wMax()` accept
+integer, finite double, binary text, date, time and timestamp columns. `lag()`
+and `lead()` read a single previous or following value of the declared type,
+with NULL at the edge. Bigint and exact decimal window outputs accept the
+existing numeric read options in `.as()`. Other results use the declared
+conversion.
+
+Use a named CTE to filter a window output. Project exact decimal window outputs
+or filter them with `isNull()` and `isNotNull()`. Use application comparisons or
+a different sort key for other predicates and orderings on those outputs. Run
+`distinctOn()` and locking reads separately.
+
+```js
+import { createOrm, eq, rank, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE employees (id INTEGER, team TEXT, units INTEGER);
+    INSERT INTO employees VALUES (1, 'sales', 7), (2, 'sales', 7), (3, 'sales', 5);
+  `);
+  const definition = schema({ employees: { id: 'integer', team: 'text', units: 'integer' } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const ranked = orm.select('employees').columns([
+    'id', rank().partitionBy('team').orderBy('units', 'desc').as('position', { js: 'number' }),
+  ]);
+  const leaders = await orm.withCte('ranked').as(ranked).query((from) => from.select('ranked')
+    .columns(['id', 'position']).where(eq('position', 1)).orderBy('id')).all();
+  console.log(JSON.stringify(leaders)); // [{"id":1,"position":1},{"id":2,"position":1}]
 } finally {
   database.close();
 }
@@ -716,10 +772,10 @@ try {
 ## Unsupported SQL constructs
 
 Use the default `main` schema. The SQLite adapter refuses `withSchema()`
-when you select a schema. Compilation refuses authored window expressions and
-native array expressions. For a window, project the input columns and compute
-the result in your application. For membership, use a scalar membership
-filter. List columns and JSON documents support assignments and projections.
+when you select a schema. See [Rank rows and calculate windows](#rank-rows-and-calculate-windows)
+for supported window projections. Compilation refuses native array expressions.
+For membership, use a scalar membership filter. List columns and JSON documents
+support assignments and projections.
 
 ```js
 import { createOrm, inArray, schema } from '@dbsp/core';
@@ -787,9 +843,11 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Recursive queries, paths, cycles, depth | `WITH RECURSIVE`, `CYCLE`, path tracking | Recursive CTE with a represented visited path and proven NULL/cycle behavior | Refused |
 | `.include()` to-one | Join plus negotiated typed hydration | Reuse declared joins and positional result shape for hydration | Refused |
 | `.include()` to-many, nested, ordered/limited, recursive | PostgreSQL aggregate, subquery and LATERAL include strategies | Per-parent correlated query or ranking with lossless encoded values and explicit ordering | Refused |
-| `rowNumber`, rank and dense rank | `row_number()`, `rank()`, `dense_rank()` over a named partition/order | Native windows with consistent types, ties and PostgreSQL default NULL positions | Authored windows refused |
-| Window `wCount`, SUM, AVG and extrema | Window aggregates with frame and expression semantics | Native windows for admitted storage. Exact wider aggregation may need window callbacks and frame tests | Refused |
-| Window `lag`, `lead` | Native offset functions | Native functions with typed defaults and explicit NULL order | Refused |
+| `rowNumber`, `rank`, `denseRank` | `row_number()`, `rank()`, `dense_rank()` over column partitions and sorts | Native bigint results, peer groups and PostgreSQL default NULL placement | Available in named read projections |
+| `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer sums and averages preserve exact results through wider callbacks | Available by input. Floating and decimal SUM/AVG are refused |
+| `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |
+| Ordering or predicates on exact decimal window outputs | Numeric ordering and predicates | Exact decimal outputs are stored as text. Project them or test SQL NULL | Order and comparison refused |
+| Named window and `.distinctOn()` in one SELECT | The window is evaluated before rows are reduced by DISTINCT ON | Use a separate SELECT for the window | Refused |
 | `.unionAll()` | `SELECT … UNION ALL SELECT …`, preserving nested grouping | Flat SQLite UNION ALL with matching positional storage and decoding and the first arm's keys | Available for named reads from one scope |
 | `.union()`, `.intersect()`, `.except()` | Native compound operators, including NULL equality at output positions | Native equivalents for shapes with matching SQLite equality, collation, decimal normalization and JSON/list rules | Refused |
 | `.intersectAll()`, `.exceptAll()` | Native ALL variants | Position-based multiplicity matching using occurrence ranks and NULL-safe checks | Refused |

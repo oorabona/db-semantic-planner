@@ -72,6 +72,13 @@ it('runs the native SQL, plan and offline README example using the package expor
 	});
 });
 
+it('runs the window README example using the package exports', () => {
+	expect(runReadmeExample('Rank rows and calculate windows')).toStrictEqual([
+		{ id: 1, position: 1 },
+		{ id: 2, position: 1 },
+	]);
+});
+
 describe('SQLite schema', () => {
 	const decimal = { type: 'decimal' } as const;
 	const scaled = { type: 'decimal', dbType: 'numeric(4,2)' } as const;

@@ -18,7 +18,12 @@ export type SqliteReadOutput =
 			readonly js?: ColumnIR['js'];
 			readonly output: string;
 			readonly sourceTable?: string;
-			readonly computed?: 'json' | 'aggregate' | 'scalar' | 'expression';
+			readonly computed?:
+				| 'json'
+				| 'aggregate'
+				| 'scalar'
+				| 'expression'
+				| 'window';
 	  };
 
 export interface SqliteReadProjection {
@@ -48,7 +53,9 @@ export function withSqliteReadOptions(
 			if (!target.requestedRead) return output;
 			const type = classifySqliteColumn(output.column);
 			if (
-				(output.computed === 'aggregate' || output.computed === 'scalar') &&
+				(output.computed === 'aggregate' ||
+					output.computed === 'scalar' ||
+					output.computed === 'window') &&
 				target.requestedRead.option === 'written'
 			) {
 				if (
@@ -57,7 +64,7 @@ export function withSqliteReadOptions(
 					(type.kind === 'decimal' && target.requestedRead.decimal === 'bigint')
 				)
 					throw new TypeError(
-						`Invalid numeric read option for SQLite aggregate output "${output.output}".`,
+						`Invalid numeric read option for SQLite ${output.computed === 'window' ? 'window' : 'aggregate'} output "${output.output}".`,
 					);
 			}
 			const js =
@@ -78,9 +85,12 @@ function readValue(
 	outputKey: string,
 	js: ColumnIR['js'],
 	value: SQLOutputValue,
+	windowOutput = false,
 ): unknown {
 	if (value === null) return null;
-	const context = { table, column: column.name, outputKey };
+	const context = windowOutput
+		? { outputKey }
+		: { table, column: column.name, outputKey };
 	const fail = (cause?: unknown): never => {
 		throw new TypeError(
 			`Invalid SQLite ${type.kind} storage for "${table}.${column.name}".`,
@@ -91,11 +101,20 @@ function readValue(
 		case 'integer':
 			if (typeof value !== 'bigint') return fail();
 			if (type.bits === 64) {
-				return convertDeclaredNumericReadValue(
-					String(value),
-					{ js: js ?? 'bigint' },
-					context,
-				);
+				const target = js ?? 'bigint';
+				try {
+					return convertDeclaredNumericReadValue(
+						String(value),
+						{ js: target },
+						context,
+					);
+				} catch (cause) {
+					if (!windowOutput) throw cause;
+					throw new RangeError(
+						`Cannot convert SQLite bigint output "${outputKey}" to ${target}.`,
+						{ cause },
+					);
+				}
 			}
 			if (
 				value < (type.bits === 16 ? -32768n : -2147483648n) ||
@@ -181,6 +200,10 @@ function sqliteDecoders(
 	let offset = 0;
 	const outputs = projection.flatMap<{
 		readonly column?: ColumnIR;
+		readonly computed?: Extract<
+			SqliteReadOutput,
+			{ kind: 'value' }
+		>['computed'];
 		readonly js?: ColumnIR['js'];
 		readonly output: string;
 		readonly sourceTable?: string;
@@ -225,7 +248,7 @@ function sqliteDecoders(
 	if (starWidth < 1 || offset !== origins.length)
 		throw new Error('SQLite returned an unexpected positional row.');
 	const names = new Set<string>();
-	return outputs.map(({ column, js, output, sourceTable }) => {
+	return outputs.map(({ column, computed, js, output, sourceTable }) => {
 		if (names.has(output))
 			throw new Error(
 				`Duplicate SQLite output "${output}". Use a different column alias.`,
@@ -237,6 +260,7 @@ function sqliteDecoders(
 			js: js ?? column?.js,
 			sourceTable,
 			type: column && classifySqliteColumn(column),
+			windowOutput: computed === 'window',
 		};
 	});
 }
@@ -266,19 +290,22 @@ export function readSqliteRows<T>(
 			);
 		}
 		return Object.fromEntries(
-			decoders.map(({ column, js, type, output, sourceTable }, index) => [
-				output,
-				column && type
-					? readValue(
-							sourceTable ?? projection.table.name,
-							column,
-							type,
-							output,
-							js,
-							row[index + prefix],
-						)
-					: row[index + prefix],
-			]),
+			decoders.map(
+				({ column, js, type, output, sourceTable, windowOutput }, index) => [
+					output,
+					column && type
+						? readValue(
+								sourceTable ?? projection.table.name,
+								column,
+								type,
+								output,
+								js,
+								row[index + prefix],
+								windowOutput,
+							)
+						: row[index + prefix],
+				],
+			),
 		) as T;
 	});
 }

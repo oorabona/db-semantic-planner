@@ -34,6 +34,7 @@ import {
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
 	type SelectExecution,
+	type WindowIntent,
 } from '@dbsp/types';
 import type { ResolvedRelationPath } from '@dbsp/types/internal';
 import {
@@ -85,6 +86,8 @@ import {
 	type SqliteColumnType,
 } from './values/column-type.js';
 import { encodeSqliteOperand } from './values/encode.js';
+import { isWellFormedText } from './values/json.js';
+import { checkSqliteReadWindows, lowerSqliteWindow } from './window-read.js';
 
 export function deferredRead(construct: string, rewrite?: string): never {
 	const error = new NotYetSupportedError(construct, 'SQLite read', 2222);
@@ -1004,12 +1007,33 @@ function prepareReadTargets(
 	joined: boolean,
 	computed: ReturnType<typeof sqliteComputedRead>,
 	scalars: ReadonlyMap<string, ColumnIR>,
+	windows: ReadonlyMap<string, WindowIntent>,
 	checkGrouped?: CheckGrouped,
 ) {
 	const outputs: SqliteReadOutput[] = [];
 	const targetList = (statement.targetList ?? []).map((target) => {
 		if (!('ResTarget' in target)) return deferredRead('Computed projection');
 		const item = target.ResTarget;
+		if (item.val && 'FuncCall' in item.val && item.val.FuncCall.over) {
+			// The shared SELECT compiler can coalesce identical earlier targets.
+			const window = item.name && windows.get(item.name);
+			if (!window) throw new Error('Missing SQLite window output alias.');
+			const lowered = lowerSqliteWindow(
+				item.val,
+				window,
+				column,
+				(key) => checkComparison(key, true),
+				checkGrouped,
+			);
+			outputs.push({
+				kind: 'value',
+				output: window.alias,
+				column: { ...lowered.result, name: window.alias },
+				js: lowered.js,
+				computed: 'window',
+			});
+			return { ResTarget: { ...item, val: lowered.node } };
+		}
 		if (item.val && 'SubLink' in item.val && item.name) {
 			const scalar = scalars.get(item.name);
 			if (scalar) {
@@ -1092,6 +1116,26 @@ function prepareReadTargets(
 			},
 		};
 	});
+	if (windows.size) {
+		const names = new Map<string, boolean>();
+		for (const item of outputs) {
+			if (item.kind === 'star') continue;
+			if (!isWellFormedText(item.output))
+				throw new InvalidOperationError(
+					'SQLite window',
+					'Use well-formed Unicode output names without NUL.',
+				);
+			const name = foldSqliteIdentifier(item.output);
+			const window = item.computed === 'window';
+			const previous = names.get(name);
+			if (previous !== undefined && (previous || window))
+				throw new InvalidOperationError(
+					'SQLite window',
+					`Choose a distinct output name in place of "${item.output}".`,
+				);
+			names.set(name, window);
+		}
+	}
 	if (checkGrouped || scalars.size) {
 		const names = new Set<string>();
 		for (const item of outputs) {
@@ -1172,6 +1216,11 @@ function lowerReadOrdering(
 			target && 'ResTarget' in target ? target.ResTarget.val : sort.node;
 		if (!sourceNode) return deferredRead('Expression ordering');
 		const output = outputs[aliasIndex];
+		if (output?.kind === 'value' && output.computed === 'window') {
+			checkComparison(output.column, true);
+			// A wildcard can expose a case-equivalent physical column before the alias.
+			return hasStar ? { SortBy: { ...sort, node: sourceNode } } : node;
+		}
 		const scalar =
 			output?.kind === 'value' && output.computed === 'expression'
 				? { node: sourceNode }
@@ -1346,7 +1395,12 @@ function prepareSqliteRead(
 	onProjection: (projection: SqliteReadProjection, statement: SqlNode) => void,
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
 	const { intent, execution } = plan;
-	checkSqliteExpressions(intent, true);
+	const authoredWindows = checkSqliteReadWindows(intent, statementRead);
+	const targetIntent = plan.executableIntent ?? intent;
+	const windows =
+		targetIntent.select === intent.select
+			? authoredWindows
+			: checkSqliteReadWindows(targetIntent, statementRead);
 	// Execution includes predicates introduced by planning, such as default filters.
 	checkSqliteExpressions(execution);
 	const local = execution?.rootRange.source === 'local';
@@ -1369,6 +1423,13 @@ function prepareSqliteRead(
 						sqliteAggregateName(expression.name) !== undefined),
 			));
 	const requiresWriter = intent.lock !== undefined;
+	if (windows.size && distinctOn)
+		deferredRead(
+			'A window with DISTINCT ON in the same SELECT',
+			'Use a separate read for the window.',
+		);
+	if (windows.size && requiresWriter)
+		throw new Error('Use forUpdate() without window outputs.');
 	if (intent.lock && intent.lock.strength !== 'forUpdate')
 		throw new Error('Use forUpdate() for locking reads on SQLite.');
 	if (requiresWriter && (intent.distinct || intent.distinctOn))
@@ -1410,7 +1471,7 @@ function prepareSqliteRead(
 		(range) => computedRanges.add(range.id),
 	);
 	const scalars = new Map<string, ColumnIR>();
-	const selected = (plan.executableIntent ?? intent).select;
+	const selected = targetIntent.select;
 	for (const { intentPath, select } of execution?.expressionSubqueries ?? []) {
 		const index = /^select\.columns\[(\d+)\]$/.exec(intentPath)?.[1];
 		const target =
@@ -1477,6 +1538,7 @@ function prepareSqliteRead(
 				expression.kind !== 'ref' &&
 				expression.kind !== 'relationColumn' &&
 				expression.kind !== 'aggregate' &&
+				expression.kind !== 'window' &&
 				!isComputedReadIntent(expression) &&
 				expression.kind !== 'subquery' &&
 				!(
@@ -1648,6 +1710,7 @@ function prepareSqliteRead(
 					ranges.size > 1,
 					computed,
 					scalars,
+					windows,
 					checkGrouped,
 				);
 				projection = { table, outputs };
@@ -1806,7 +1869,7 @@ export function compileSqliteCteRead<T>(
 			'Common table expression',
 			'Use one ordinary named SELECT without a materialization option.',
 		);
-	checkSqliteExpressions(cte.query, true);
+	checkSqliteReadWindows(cte.query, true);
 	const deps = compilerDeps(options);
 	const bindings = new Map<string, ReadBinding>();
 	let producer: PlanReport | undefined;
