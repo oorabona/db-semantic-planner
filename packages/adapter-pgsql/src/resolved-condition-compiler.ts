@@ -432,7 +432,10 @@ function operandDeclaration(
 		binding.outputsByLogicalKey?.get(operand.column);
 	const source = output?.source;
 	const col =
-		source?.kind === 'modelColumn'
+		(operand.range.source === 'local'
+			? ctx.compilerDialect?.localColumn?.(operand.range.table, operand.column)
+			: undefined) ??
+		(source?.kind === 'modelColumn'
 			? (output?.producerColumn ??
 				resolveAddressedColumnMetadata(source.table, source.column, ctx, state))
 			: output === undefined &&
@@ -446,7 +449,7 @@ function operandDeclaration(
 						ctx,
 						state,
 					)
-				: undefined;
+				: undefined);
 	return { output, col };
 }
 

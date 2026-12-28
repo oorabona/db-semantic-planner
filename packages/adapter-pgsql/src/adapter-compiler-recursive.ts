@@ -991,7 +991,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 		cteNodes,
 		isRecursive,
 	);
-	const sql = deparseQuoted(ast);
+	const sql = deps.compilerDialect?.render(ast) ?? deparseQuoted(ast);
 	const parameters = [...allCteParams, ...outerCompiled.parameters];
 	return {
 		...preserveOneToOne<T>(outerCompiled, { sql, parameters, ast }),

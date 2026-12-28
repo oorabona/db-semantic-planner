@@ -49,6 +49,492 @@ import { closeTestDb, getTestPool } from './testkit/index.js';
 
 afterAll(closeTestDb);
 
+it('matches aggregate scalars and named reads on PostgreSQL and SQLite', async () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema(
+		{
+			departments: { id },
+			employees: {
+				id,
+				departmentId: 'integer',
+				salary: { type: 'integer', nullable: true },
+			},
+			quotas: {
+				id,
+				departmentId: 'integer',
+				amount: { type: 'bigint', js: 'string' },
+			},
+			assignments: {
+				id,
+				departmentId: 'integer',
+				slot: 'integer',
+				approved: 'integer',
+			},
+		},
+		undefined,
+		{ defaultFilters: { employees: gt('salary', 15) } },
+	);
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `
+		CREATE TEMP TABLE departments(id INTEGER PRIMARY KEY);
+		CREATE TEMP TABLE employees(id INTEGER PRIMARY KEY, "departmentId" INTEGER NOT NULL, salary INTEGER);
+		CREATE TEMP TABLE quotas(id INTEGER PRIMARY KEY, "departmentId" INTEGER NOT NULL, amount BIGINT NOT NULL);
+		CREATE TEMP TABLE totals("departmentId" INTEGER NOT NULL, n BIGINT, missing INTEGER);
+		CREATE TEMP TABLE assignments(id INTEGER PRIMARY KEY, "departmentId" INTEGER NOT NULL, slot INTEGER NOT NULL, approved INTEGER NOT NULL);
+		INSERT INTO departments VALUES (1), (2), (3);
+		INSERT INTO employees VALUES (1,1,10), (2,1,NULL), (3,1,30), (4,2,20);
+		INSERT INTO quotas VALUES (1,1,9223372036854775807), (2,1,1), (3,2,2);
+		INSERT INTO totals VALUES (99,99,456);
+		INSERT INTO assignments VALUES (1,1,1,0), (2,1,2,1), (3,2,1,1), (4,2,2,0);`;
+	await client.query(setup);
+	database.exec(setup.replaceAll('TEMP ', ''));
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const compare = async (
+		build: (orm: typeof sqlite) => {
+			dump(): { sql: string; params: readonly unknown[] };
+			all(): Promise<readonly unknown[]>;
+		},
+		pgExpected: [string, readonly unknown[]],
+		liteExpected: [string, readonly unknown[]],
+		rows: readonly unknown[],
+	) => {
+		for (const [orm, expected] of [
+			[postgres, pgExpected],
+			[sqlite, liteExpected],
+		] as const) {
+			const query = build(orm);
+			const { sql, params } = query.dump();
+			expect([sql, params]).toStrictEqual(expected);
+			expect(await query.all()).toStrictEqual(rows);
+		}
+	};
+	const correlation = eq('departmentId', outerRef('id'));
+	const related = () => subquery('employees').where(correlation);
+	await compare(
+		(orm) =>
+			orm
+				.withoutDefaultFilters()
+				.select('departments')
+				.columns([
+					'id',
+					related().count().asExpr('n'),
+					related().where(gt('salary', 15)).count().asExpr('high'),
+				])
+				.orderBy('id'),
+		[
+			'SELECT departments.id, (SELECT count(*) FROM pg_temp.employees WHERE employees."departmentId" = departments.id) AS n, (SELECT count(*) FROM pg_temp.employees AS employees_1 WHERE employees_1."departmentId" = departments.id AND employees_1.salary > $1) AS high FROM pg_temp.departments ORDER BY departments.id ASC',
+			[15],
+		],
+		[
+			'SELECT "departments"."id", (SELECT "count"(*) FROM "main"."employees" WHERE "employees"."departmentId" = "departments"."id") AS "n", (SELECT "count"(*) FROM "main"."employees" AS "employees_1" WHERE "employees_1"."departmentId" = "departments"."id" AND "employees_1"."salary" > $1) AS "high" FROM "main"."departments" ORDER BY "departments"."id" ASC NULLS LAST',
+			[15n],
+		],
+		[
+			{ id: 1, n: 3n, high: 1n },
+			{ id: 2, n: 1n, high: 1n },
+			{ id: 3, n: 0n, high: 0n },
+		],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.select('departments')
+				.columns([
+					'id',
+					related().count().asExpr('detached'),
+					orm.select('employees').where(correlation).count().asExpr('issued'),
+					orm
+						.withoutDefaultFilters()
+						.select('employees')
+						.where(correlation)
+						.count()
+						.asExpr('unfiltered'),
+				])
+				.orderBy('id'),
+		[
+			'SELECT departments.id, (SELECT count(*) FROM pg_temp.employees WHERE employees.salary > $1 AND employees."departmentId" = departments.id) AS detached, (SELECT count(*) FROM pg_temp.employees AS employees_1 WHERE employees_1.salary > $2 AND employees_1."departmentId" = departments.id) AS issued, (SELECT count(*) FROM pg_temp.employees AS employees_2 WHERE employees_2."departmentId" = departments.id) AS unfiltered FROM pg_temp.departments ORDER BY departments.id ASC',
+			[15, 15],
+		],
+		[
+			'SELECT "departments"."id", (SELECT "count"(*) FROM "main"."employees" WHERE "employees"."salary" > $1 AND "employees"."departmentId" = "departments"."id") AS "detached", (SELECT "count"(*) FROM "main"."employees" AS "employees_1" WHERE "employees_1"."salary" > $2 AND "employees_1"."departmentId" = "departments"."id") AS "issued", (SELECT "count"(*) FROM "main"."employees" AS "employees_2" WHERE "employees_2"."departmentId" = "departments"."id") AS "unfiltered" FROM "main"."departments" ORDER BY "departments"."id" ASC NULLS LAST',
+			[15n, 15n],
+		],
+		[
+			{ id: 1, detached: 1n, issued: 1n, unfiltered: 3n },
+			{ id: 2, detached: 1n, issued: 1n, unfiltered: 1n },
+			{ id: 3, detached: 0n, issued: 0n, unfiltered: 0n },
+		],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.withoutDefaultFilters()
+				.select('departments')
+				.columns([
+					'id',
+					related().count().asExpr('detached'),
+					orm.select('employees').where(correlation).count().asExpr('issued'),
+				])
+				.orderBy('id'),
+		[
+			'SELECT departments.id, (SELECT count(*) FROM pg_temp.employees WHERE employees."departmentId" = departments.id) AS detached, (SELECT count(*) FROM pg_temp.employees AS employees_1 WHERE employees_1.salary > $1 AND employees_1."departmentId" = departments.id) AS issued FROM pg_temp.departments ORDER BY departments.id ASC',
+			[15],
+		],
+		[
+			'SELECT "departments"."id", (SELECT "count"(*) FROM "main"."employees" WHERE "employees"."departmentId" = "departments"."id") AS "detached", (SELECT "count"(*) FROM "main"."employees" AS "employees_1" WHERE "employees_1"."salary" > $1 AND "employees_1"."departmentId" = "departments"."id") AS "issued" FROM "main"."departments" ORDER BY "departments"."id" ASC NULLS LAST',
+			[15n],
+		],
+		[
+			{ id: 1, detached: 3n, issued: 1n },
+			{ id: 2, detached: 1n, issued: 1n },
+			{ id: 3, detached: 0n, issued: 0n },
+		],
+	);
+	await compare(
+		(orm) => {
+			const members = related().count().asExpr('n');
+			return orm
+				.withoutDefaultFilters()
+				.select('departments')
+				.columns(['id', members, members])
+				.orderBy('n')
+				.orderBy('id');
+		},
+		[
+			'SELECT departments.id, (SELECT count(*) FROM pg_temp.employees WHERE employees."departmentId" = departments.id) AS n FROM pg_temp.departments ORDER BY n ASC, departments.id ASC',
+			[],
+		],
+		[
+			'SELECT "departments"."id", (SELECT "count"(*) FROM "main"."employees" WHERE "employees"."departmentId" = "departments"."id") AS "n" FROM "main"."departments" ORDER BY "n" ASC NULLS LAST, "departments"."id" ASC NULLS LAST',
+			[],
+		],
+		[
+			{ id: 3, n: 0n },
+			{ id: 2, n: 1n },
+			{ id: 1, n: 3n },
+		],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.withoutDefaultFilters()
+				.withCte('totals')
+				.as(
+					orm
+						.withoutDefaultFilters()
+						.select('employees')
+						.columns([exprRef('salary').as('pay.amount')]),
+				)
+				.query((db) =>
+					db
+						.select('totals')
+						.columns([
+							subquery('totals').max('totals.pay.amount').asExpr('highest'),
+						])
+						.limit(1),
+				),
+		[
+			'WITH totals AS (SELECT salary AS "pay.amount" FROM pg_temp.employees) SELECT (SELECT max(totals_1."pay.amount") FROM totals AS totals_1) AS highest FROM totals LIMIT 1',
+			[],
+		],
+		[
+			'WITH "totals" AS (SELECT "salary" AS "pay.amount" FROM "main"."employees") SELECT (SELECT "max"("totals_1"."pay.amount") FROM "totals" AS "totals_1") AS "highest" FROM "totals" LIMIT 1',
+			[],
+		],
+		[{ highest: 30 }],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.withoutDefaultFilters()
+				.select('employees')
+				.columns(['id', 'salary'])
+				.where(eq('salary', subquery('employees').max('salary')))
+				.orderBy('id'),
+		[
+			'SELECT employees.id, employees.salary FROM pg_temp.employees WHERE employees.salary = (SELECT max(employees_1.salary) FROM pg_temp.employees AS employees_1) ORDER BY employees.id ASC',
+			[],
+		],
+		[
+			'SELECT "employees"."id", "employees"."salary" FROM "main"."employees" WHERE "employees"."salary" = (SELECT "max"("employees_1"."salary") FROM "main"."employees" AS "employees_1") ORDER BY "employees"."id" ASC NULLS LAST',
+			[],
+		],
+		[{ id: 3, salary: 30 }],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.withoutDefaultFilters()
+				.select('departments')
+				.columns(['id', related().max('salary').asExpr('highest')])
+				.orderBy('id'),
+		[
+			'SELECT departments.id, (SELECT max(employees.salary) FROM pg_temp.employees WHERE employees."departmentId" = departments.id) AS highest FROM pg_temp.departments ORDER BY departments.id ASC',
+			[],
+		],
+		[
+			'SELECT "departments"."id", (SELECT "max"("employees"."salary") FROM "main"."employees" WHERE "employees"."departmentId" = "departments"."id") AS "highest" FROM "main"."departments" ORDER BY "departments"."id" ASC NULLS LAST',
+			[],
+		],
+		[
+			{ id: 1, highest: 30 },
+			{ id: 2, highest: 20 },
+			{ id: 3, highest: null },
+		],
+	);
+	const quotas = () => subquery('quotas').where(correlation);
+	await compare(
+		(orm) =>
+			orm
+				.select('departments')
+				.columns(['id', quotas().sum('amount').asExpr('total')])
+				.orderBy('id'),
+		[
+			'SELECT departments.id, (SELECT sum(quotas.amount) FROM pg_temp.quotas WHERE quotas."departmentId" = departments.id) AS total FROM pg_temp.departments ORDER BY departments.id ASC',
+			[],
+		],
+		[
+			'SELECT "departments"."id", (SELECT "dbsp_integer_sum"("quotas"."amount") FROM "main"."quotas" WHERE "quotas"."departmentId" = "departments"."id") AS "total" FROM "main"."departments" ORDER BY "departments"."id" ASC NULLS LAST',
+			[],
+		],
+		[
+			{ id: 1, total: '9223372036854775808' },
+			{ id: 2, total: '2' },
+			{ id: 3, total: null },
+		],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.select('departments')
+				.columns([
+					'id',
+					quotas().max('amount').asExpr('highest'),
+					quotas().max('amount').asExpr('printed', { js: 'string' }),
+				])
+				.orderBy('id'),
+		[
+			'SELECT departments.id, (SELECT max(quotas.amount) FROM pg_temp.quotas WHERE quotas."departmentId" = departments.id) AS highest, (SELECT max(quotas_1.amount) FROM pg_temp.quotas AS quotas_1 WHERE quotas_1."departmentId" = departments.id) AS printed FROM pg_temp.departments ORDER BY departments.id ASC',
+			[],
+		],
+		[
+			'SELECT "departments"."id", (SELECT "max"("quotas"."amount") FROM "main"."quotas" WHERE "quotas"."departmentId" = "departments"."id") AS "highest", (SELECT "max"("quotas_1"."amount") FROM "main"."quotas" AS "quotas_1" WHERE "quotas_1"."departmentId" = "departments"."id") AS "printed" FROM "main"."departments" ORDER BY "departments"."id" ASC NULLS LAST',
+			[],
+		],
+		[
+			{ id: 1, highest: 9223372036854775807n, printed: '9223372036854775807' },
+			{ id: 2, highest: 2n, printed: '2' },
+			{ id: 3, highest: null, printed: null },
+		],
+	);
+	await compare(
+		(orm) =>
+			orm
+				.withCte('totals')
+				.as(
+					orm
+						.select('quotas')
+						.columns(['departmentId', sum('amount').as('n')])
+						.groupBy(['departmentId']),
+				)
+				.query((db) =>
+					db
+						.select('totals')
+						.columns(['n', 'departmentId'])
+						.orderBy('departmentId'),
+				),
+		[
+			'WITH totals AS (SELECT quotas."departmentId", sum(quotas.amount) AS n FROM pg_temp.quotas GROUP BY quotas."departmentId") SELECT totals.n, totals."departmentId" FROM totals ORDER BY totals."departmentId" ASC',
+			[],
+		],
+		[
+			'WITH "totals" AS (SELECT "quotas"."departmentId", "dbsp_integer_sum"("quotas"."amount") AS "n" FROM "main"."quotas" GROUP BY "quotas"."departmentId") SELECT "totals"."n", "totals"."departmentId" FROM "totals" ORDER BY "totals"."departmentId" ASC NULLS LAST',
+			[],
+		],
+		[
+			{ n: '9223372036854775808', departmentId: 1 },
+			{ n: '2', departmentId: 2 },
+		],
+	);
+	const grouped = (orm: typeof sqlite) =>
+		orm
+			.withoutDefaultFilters()
+			.select('employees')
+			.columns(['departmentId', count().as('n')])
+			.groupBy(['departmentId']);
+	await compare(
+		(orm) =>
+			orm
+				.withCte('totals')
+				.as(grouped(orm).where(gt('id', 0)))
+				.query((db) =>
+					db
+						.select('totals')
+						.columns(['departmentId', 'n'])
+						.where(
+							and(
+								gt('n', 2n),
+								eq(
+									'n',
+									subquery('totals').where(gt('departmentId', -1)).max('n'),
+								),
+							),
+						)
+						.orderBy('departmentId'),
+				),
+		[
+			'WITH totals AS (SELECT employees."departmentId", count(*) AS n FROM pg_temp.employees WHERE employees.id > $1 GROUP BY employees."departmentId") SELECT totals."departmentId", totals.n FROM totals WHERE totals.n > $2 AND totals.n = (SELECT max(totals_1.n) FROM totals AS totals_1 WHERE totals_1."departmentId" > $3) ORDER BY totals."departmentId" ASC',
+			[0, 2n, -1],
+		],
+		[
+			'WITH "totals" AS (SELECT "employees"."departmentId", "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."id" > $1 GROUP BY "employees"."departmentId") SELECT "totals"."departmentId", "totals"."n" FROM "totals" WHERE "totals"."n" > $2 AND "totals"."n" = (SELECT "max"("totals_1"."n") FROM "totals" AS "totals_1" WHERE "totals_1"."departmentId" > $3) ORDER BY "totals"."departmentId" ASC NULLS LAST',
+			[0n, 2n, -1n],
+		],
+		[{ departmentId: 1, n: 3n }],
+	);
+	const textCount = (orm: typeof sqlite) =>
+		orm
+			.withoutDefaultFilters()
+			.select('employees')
+			.columns(['departmentId', count().as('n', { js: 'string' })])
+			.groupBy(['departmentId']);
+	for (const orm of [postgres, sqlite]) {
+		const read = orm
+			.withCte('totals')
+			.as(textCount(orm))
+			.query((db) =>
+				db.select('totals').columns(['departmentId', 'n']).where(gt('n', 2n)),
+			);
+		expect(await read.all()).toStrictEqual([{ departmentId: 1, n: '3' }]);
+	}
+	await compare(
+		(orm) =>
+			orm
+				.withCte('totals')
+				.as(textCount(orm))
+				.query((db) =>
+					db
+						.select('totals')
+						.columns([exprRef('n').as('n', { js: 'bigint' }), 'departmentId'])
+						.where(gt('n', 2n))
+						.orderBy('departmentId'),
+				),
+		[
+			'WITH totals AS (SELECT employees."departmentId", count(*) AS n FROM pg_temp.employees GROUP BY employees."departmentId") SELECT n AS n, totals."departmentId" FROM totals WHERE totals.n > $1 ORDER BY totals."departmentId" ASC',
+			[2n],
+		],
+		[
+			'WITH "totals" AS (SELECT "employees"."departmentId", "count"(*) AS "n" FROM "main"."employees" GROUP BY "employees"."departmentId") SELECT "n" AS "n", "totals"."departmentId" FROM "totals" WHERE "totals"."n" > $1 ORDER BY "totals"."departmentId" ASC NULLS LAST',
+			[2n],
+		],
+		[{ n: 3n, departmentId: 1 }],
+	);
+	await compare(
+		(orm) => {
+			const unfiltered = orm.withoutDefaultFilters();
+			const approvedLatest = unfiltered.select('assignments').where(
+				and(
+					eq('departmentId', outerRef('departmentId')),
+					eq(
+						'slot',
+						subquery('assignments')
+							.where(
+								and(
+									eq('departmentId', outerRef('departmentId')),
+									gt('slot', 0),
+								),
+							)
+							.max('slot'),
+					),
+					eq('approved', 1),
+				),
+			);
+			return unfiltered
+				.withCte('totals')
+				.as(grouped(orm).where(lt('id', 5)))
+				.query((db) =>
+					db
+						.select('totals')
+						.where(existsSubquery(approvedLatest))
+						.columns([
+							subquery('employees')
+								.where(isNull('salary'))
+								.count()
+								.asExpr('missing'),
+							fn('sum', exprRef('n')).as('approved'),
+						]),
+				);
+		},
+		[
+			'WITH totals AS (SELECT employees."departmentId", count(*) AS n FROM pg_temp.employees WHERE employees.id < $1 GROUP BY employees."departmentId") SELECT (SELECT count(*) FROM pg_temp.employees WHERE employees.salary IS NULL) AS missing, sum(n) AS approved FROM totals WHERE EXISTS (SELECT 1 FROM pg_temp.assignments AS assignments_sq WHERE assignments_sq."departmentId" = totals."departmentId" AND assignments_sq.slot = (SELECT max(assignments.slot) FROM pg_temp.assignments WHERE assignments."departmentId" = assignments_sq."departmentId" AND assignments.slot > $2) AND assignments_sq.approved = $3)',
+			[5, 0, 1],
+		],
+		[
+			'WITH "totals" AS (SELECT "employees"."departmentId", "count"(*) AS "n" FROM "main"."employees" WHERE "employees"."id" < $1 GROUP BY "employees"."departmentId") SELECT (SELECT "count"(*) FROM "main"."employees" WHERE "employees"."salary" IS NULL) AS "missing", "dbsp_integer_sum"("n") AS "approved" FROM "totals" WHERE EXISTS (SELECT 1 FROM "main"."assignments" AS "assignments_sq" WHERE "assignments_sq"."departmentId" = "totals"."departmentId" AND "assignments_sq"."slot" = (SELECT "max"("assignments"."slot") FROM "main"."assignments" WHERE "assignments"."departmentId" = "assignments_sq"."departmentId" AND "assignments"."slot" > $2) AND "assignments_sq"."approved" = $3)',
+			[5n, 0n, 1n],
+		],
+		[{ missing: 1n, approved: '3' }],
+	);
+	const maximum = eq('id', subquery('employees').max('id'));
+	const inner = existsSubquery(subquery('employees').where(maximum));
+	const depthThree = existsSubquery(subquery('employees').where(inner));
+	await compare(
+		(orm) =>
+			orm
+				.withoutDefaultFilters()
+				.select('departments')
+				.columns(['id'])
+				.where(depthThree)
+				.orderBy('id'),
+		[
+			'SELECT departments.id FROM pg_temp.departments WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq WHERE EXISTS (SELECT 1 FROM pg_temp.employees AS employees_sq_1 WHERE employees_sq_1.id = (SELECT max(employees.id) FROM pg_temp.employees))) ORDER BY departments.id ASC',
+			[],
+		],
+		[
+			'SELECT "departments"."id" FROM "main"."departments" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq" WHERE EXISTS (SELECT 1 FROM "main"."employees" AS "employees_sq_1" WHERE "employees_sq_1"."id" = (SELECT "max"("employees"."id") FROM "main"."employees"))) ORDER BY "departments"."id" ASC NULLS LAST',
+			[],
+		],
+		[{ id: 1 }, { id: 2 }, { id: 3 }],
+	);
+	const prepare = vi.spyOn(database, 'prepare');
+	const depthFour = existsSubquery(subquery('employees').where(depthThree));
+	await expect(
+		sqlite
+			.withoutDefaultFilters()
+			.select('departments')
+			.columns(['id'])
+			.where(depthFour)
+			.all(),
+	).rejects.toThrow('More than three nested read bodies');
+	const missingBindingColumn = sqlite
+		.withCte('totals')
+		.as(grouped(sqlite))
+		.query((db) =>
+			db
+				.select('totals')
+				.columns(['n'])
+				// @ts-expect-error Exercise runtime validation of an undeclared named output.
+				.where(eq('n', subquery('totals').max('missing'))),
+		);
+	await expect(missingBindingColumn.all()).rejects.toThrow(
+		'Reference to "missing" outside the named outputs of "totals"',
+	);
+	expect(prepare).not.toHaveBeenCalled();
+});
+
 const frontier = schema({
 	departments: {
 		id: { type: 'integer', primaryKey: true },
