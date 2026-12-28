@@ -56,14 +56,18 @@ storing a JSON or JSONB document.
 A partial-index predicate runs in SQLite as written, so compare a UUID, date
 or decimal with the text DBSP stores.
 
-A migration to a new declared decimal scale encodes retained values at that
-scale and rolls back if a unique key would contain duplicates. For another
-change of key encoding, remove the key and change the column first. Use the
-native SQLite connection in a separate transaction to normalize stored values
-and resolve duplicates, then install the key. Use the same repair sequence for
-an existing key with a noncanonical default, replacing the default in the first
-migration. Keep a primary key during the repair if the table uses `WITHOUT
-ROWID`.
+When a decimal declaration changes, a rebuild encodes retained values for the
+destination precision and scale. The migration rolls back if a value falls
+outside the new range, a unique key would contain duplicates, or a retained
+value does not fit another changed column type.
+
+For a different key encoding, remove the key first. Use the native SQLite
+connection in a separate transaction to normalize stored values and resolve
+duplicates. Then change the type without the key and install the new key. Use
+a replacement column if the existing type cannot hold the target encoding.
+Use the same repair sequence for a noncanonical default and replace that
+default when removing the key. Keep a primary key during the repair if the
+table uses `WITHOUT ROWID`.
 
 `compareSchemata` reports structural changes from an authored model and a
 snapshot produced by `introspect`. Check both `changes` and `refusals` before

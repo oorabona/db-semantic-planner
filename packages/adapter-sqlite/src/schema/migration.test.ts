@@ -183,6 +183,152 @@ describe('SQLite migration', () => {
 		]);
 	});
 
+	it.each([false, true])(
+		'checks retained values when narrowing decimal precision with a key = %s',
+		async (unique) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const pricesAt = (dbType: string) =>
+				schema({ prices: { id, amount: { type: 'decimal', dbType, unique } } });
+			const prior = pricesAt('numeric(6,2)');
+			for (const sql of generateDDL(prior.model)) database.exec(sql);
+			const orm = createOrm({
+				schema: prior,
+				adapter: createSqliteAdapter(database),
+			});
+			await orm.insert('prices').values({ id: 1, amount: '12.34' }).execute();
+			await orm.insert('prices').values({ id: 2, amount: '1234.56' }).execute();
+			const before = catalogue(database);
+			const desired = pricesAt('numeric(4,2)');
+			await expect(
+				migrateSqlite(database, { schema: desired }),
+			).rejects.toThrow('retained decimal: expected a valid');
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(await orm.select('prices').orderBy('id').all()).toStrictEqual([
+				{ id: 1, amount: '12.34' },
+				{ id: 2, amount: '1234.56' },
+			]);
+			await orm.delete('prices').where(eq('id', 2)).execute();
+			expect((await migrateSqlite(database, { schema: desired })).kind).toBe(
+				'applied',
+			);
+			const narrowed = createOrm({
+				schema: desired,
+				adapter: createSqliteAdapter(database),
+			});
+			expect(await narrowed.select('prices').all()).toStrictEqual([
+				{ id: 1, amount: '12.34' },
+			]);
+		},
+	);
+
+	it.each([
+		{
+			before: { type: 'bigint' },
+			after: { type: 'integer' },
+			input: '2147483648',
+			stored: '2147483648',
+			error: 'CHECK constraint failed: dbsp_val_type',
+		},
+		{
+			before: { type: 'string', dbType: 'varchar(20)' },
+			after: { type: 'string', dbType: 'varchar(3)' },
+			input: "'abcdef'",
+			stored: "'abcdef'",
+			error: 'CHECK constraint failed: dbsp_val_type',
+		},
+		{
+			before: { type: 'integer', dbType: 'int4[]' },
+			after: { type: 'integer', dbType: 'int2[]' },
+			input: "'[32768]'",
+			stored: "'[32768]'",
+			error: 'Invalid SQLite list storage for "items.val".',
+		},
+		{
+			before: { type: 'bigint', dbType: 'int8[]' },
+			after: { type: 'integer', dbType: 'int4[]' },
+			input: `'["2147483648"]'`,
+			stored: `'["2147483648"]'`,
+			error: 'Invalid SQLite list storage for "items.val".',
+		},
+	] as const)(
+		'rolls back narrowing $before to $after if a copied value does not fit',
+		async ({ before, after, input, stored, error }) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const previous = schema({ items: { id, val: before } });
+			for (const sql of generateDDL(previous.model)) database.exec(sql);
+			database.exec(`INSERT INTO items VALUES (1, ${input})`);
+			const original = catalogue(database);
+			const wanted = schema({ items: { id, val: after } });
+			await expect(migrateSqlite(database, { schema: wanted })).rejects.toThrow(
+				error,
+			);
+			expect(catalogue(database)).toStrictEqual(original);
+			expect(
+				database.prepare('SELECT id, quote(val) AS val FROM items').all(),
+			).toEqual([{ id: 1, val: stored }]);
+		},
+	);
+
+	it('converts an existing decimal when only the precision widens', async (test) => {
+		const database = fixture(test, { empty: true });
+		const prior = schema({
+			prices: {
+				id,
+				amount: {
+					type: 'decimal',
+					dbType: 'numeric(4,2)',
+					default: { sql: "'1.0'" },
+				},
+			},
+		});
+		for (const sql of generateDDL(prior.model)) database.exec(sql);
+		database.exec('INSERT INTO prices (id) VALUES (1)');
+		expect(rows(database, 'prices')).toStrictEqual([{ id: 1, amount: '1.0' }]);
+		const desired = schema({
+			prices: { id, amount: { type: 'decimal', dbType: 'numeric(6,2)' } },
+		});
+		expect((await migrateSqlite(database, { schema: desired })).kind).toBe(
+			'applied',
+		);
+		const orm = createOrm({
+			schema: desired,
+			adapter: createSqliteAdapter(database),
+		});
+		expect(await orm.select('prices').all()).toStrictEqual([
+			{ id: 1, amount: '1.00' },
+		]);
+	});
+
+	it('retains compatible values when narrowing the type of a list element', async (test) => {
+		const database = fixture(test, { empty: true });
+		const schemaAt = (dbType: 'int4[]' | 'int2[]') =>
+			schema({ items: { id, val: { type: 'integer', dbType } } });
+		const prior = schemaAt('int4[]');
+		for (const sql of generateDDL(prior.model)) database.exec(sql);
+		const orm = createOrm({
+			schema: prior,
+			adapter: createSqliteAdapter(database),
+		});
+		await orm
+			.insert('items')
+			.values({ id: 1, val: [12, null] })
+			.execute();
+		const desired = schemaAt('int2[]');
+		expect((await migrateSqlite(database, { schema: desired })).kind).toBe(
+			'applied',
+		);
+		const narrowed = createOrm({
+			schema: desired,
+			adapter: createSqliteAdapter(database),
+		});
+		expect(await narrowed.select('items').all()).toStrictEqual([
+			{ id: 1, val: [12, null] },
+		]);
+		expect(rows(database, 'items')).toStrictEqual([
+			{ id: 1, val: '[12,null]' },
+		]);
+	});
+
 	it('rolls back a decimal scale change when two values collide in the new key', async (test) => {
 		const database = fixture(test, { empty: true });
 		const previous = schema({
@@ -458,7 +604,7 @@ describe('SQLite migration', () => {
 				table: 'items',
 				object: 'token',
 				reason:
-					'The existing values may use a different key representation. Change the column without the key, normalize its values, then add the key.',
+					'The existing values may use a different key representation. Normalize the values and change the type without the key, then install the key.',
 			},
 		]);
 		await expect(migrateSqlite(database, { schema: target })).rejects.toThrow(

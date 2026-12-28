@@ -49,15 +49,14 @@ export function keyColumnProblem(
 	return 'A key SQL default must use the same storage representation as a bound value. Use a typed default or a canonical literal.';
 }
 
-export function changesDecimalScale(
+export function changesDecimalDeclaration(
 	source: SqliteColumnType,
 	target: SqliteColumnType,
 ): boolean {
 	return (
 		source.kind === 'decimal' &&
 		target.kind === 'decimal' &&
-		target.scale !== undefined &&
-		source.scale !== target.scale
+		(source.scale !== target.scale || source.precision !== target.precision)
 	);
 }
 

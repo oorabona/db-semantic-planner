@@ -23,7 +23,7 @@ import {
 	type SqliteTableFacts,
 } from './introspect.js';
 import {
-	changesDecimalScale,
+	changesDecimalDeclaration,
 	keyColumnProblem,
 	keyColumns,
 	sameKeyEncoding,
@@ -320,12 +320,12 @@ function retainedKeyProblem(
 		if (!previous || !keys.has(name)) continue;
 		const source = classifySqliteColumn(previous);
 		const target = classifySqliteColumn(column);
-		if (changesDecimalScale(source, target)) continue;
+		if (changesDecimalDeclaration(source, target)) continue;
 		if (!sameKeyEncoding(source, target)) {
 			return {
 				column: previous.name,
 				reason:
-					'The existing values may use a different key representation. Change the column without the key, normalize its values, then add the key.',
+					'The existing values may use a different key representation. Normalize the values and change the type without the key, then install the key.',
 			};
 		}
 		const reason = keyColumnProblem(
