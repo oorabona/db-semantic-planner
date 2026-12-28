@@ -30,7 +30,10 @@ export interface AdapterCompilerDeps {
 	readonly defaultFilters?: import('@dbsp/types').PlanOptions['defaultFilters'];
 	readonly compilerDialect?: CompilerDialect;
 	/** A dialect can prepare each SELECT in its own resolved scope. */
-	readonly prepareRead?: (plan: PlanReport) => {
+	readonly prepareRead?: (
+		plan: PlanReport,
+		enclosingDialect?: CompilerDialect,
+	) => {
 		readonly dialect: CompilerDialect;
 		complete<T>(envelope: ProjectionEnvelope<T>): ProjectionEnvelope<T>;
 	};

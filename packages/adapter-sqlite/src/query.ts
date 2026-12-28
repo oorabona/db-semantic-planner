@@ -18,6 +18,7 @@ import {
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import {
+	type BatchValuesJoinPayload,
 	type ColumnIR,
 	type CompiledQuery,
 	type CompileOptions,
@@ -48,6 +49,7 @@ import {
 	sqliteAggregate,
 	sqliteAggregateName,
 } from './aggregate-read.js';
+import { compileSqliteBatchRange, sqliteBatchFields } from './batch.js';
 import {
 	hasResolvedComputedValue,
 	isComputedReadFunction,
@@ -841,7 +843,7 @@ function checkReadConditions(
 	addQualifier(ranges, execution.rootRange);
 	const rootId = execution.rootRange.id;
 	for (const join of execution.joins) {
-		if (join.range.source !== 'declared')
+		if (join.range.source !== 'declared' && join.kind !== 'values')
 			deferredRead('Join on a query-local range');
 		addQualifier(ranges, join.range);
 		const path = join.path?.hops.at(-1);
@@ -1421,12 +1423,30 @@ type ReadBinding = {
 	readonly outputs: ReadonlyMap<string, NamedReadOutput>;
 };
 
+function sqliteBatchBinding(batch: BatchValuesJoinPayload): ReadBinding {
+	const columns = sqliteBatchFields(batch).map(({ column }) => column);
+	return {
+		table: { name: batch.alias, columns },
+		outputs: new Map(
+			columns.map((column) => [
+				column.name,
+				{
+					kind: 'value',
+					column,
+					output: column.name,
+				},
+			]),
+		),
+	};
+}
+
 function prepareSqliteRead(
 	plan: PlanReport,
 	deps: AdapterCompilerDeps,
 	bindings: ReadonlyMap<string, ReadBinding> | undefined,
 	statementRead: boolean,
 	onProjection: (projection: SqliteReadProjection, statement: SqlNode) => void,
+	enclosingDialect?: CompilerDialect,
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
 	const { intent, execution } = plan;
 	const authoredWindows = checkSqliteReadWindows(intent, statementRead);
@@ -1437,12 +1457,37 @@ function prepareSqliteRead(
 			: checkSqliteReadWindows(targetIntent, statementRead);
 	// Execution includes predicates introduced by planning, such as default filters.
 	checkSqliteExpressions(execution);
+	const batchBindings = new Map<ResolvedRange['id'], ReadBinding>();
+	for (const join of execution?.joins ?? []) {
+		if (join.kind !== 'values') continue;
+		const batch = targetIntent.joins?.[join.intentIndex]?.batchValues;
+		if (!batch) throw new Error('Missing SQLite batch join source.');
+		batchBindings.set(join.range.id, sqliteBatchBinding(batch));
+	}
+	if (execution && targetIntent.batchValuesSource) {
+		batchBindings.set(
+			execution.rootRange.id,
+			sqliteBatchBinding(targetIntent.batchValuesSource),
+		);
+	}
 	const local = execution?.rootRange.source === 'local';
-	const binding = local ? bindings?.get(plan.rootTable) : undefined;
+	const binding = local
+		? (batchBindings.get(execution.rootRange.id) ??
+			bindings?.get(plan.rootTable))
+		: undefined;
 	const table = local ? binding?.table : deps.model.getTable(plan.rootTable);
 	if (!table) deferredRead(`Read of undeclared source "${plan.rootTable}"`);
-	const bindingOutput = (source: string, field: string) =>
-		bindings?.get(source)?.outputs.get(field);
+	const bindingOutput = (range: ResolvedRange, field: string) =>
+		(batchBindings.get(range.id) ?? bindings?.get(range.table))?.outputs.get(
+			field,
+		);
+	const localColumn: NonNullable<CompilerDialect['localColumn']> = (
+		source,
+		field,
+		range,
+	) =>
+		bindingOutput(range, field)?.column ??
+		enclosingDialect?.localColumn?.(source, field, range);
 	const distinctOn = (intent.distinctOn?.length ?? 0) > 0;
 	const aggregateRead =
 		!!intent.groupBy?.length ||
@@ -1485,12 +1530,12 @@ function prepareSqliteRead(
 	if (intent.where && !execution?.where) deferredRead('Unresolved condition');
 	const resolveColumn: ResolveColumn = ({ column: name, range }) => {
 		if (range.source === 'local') {
-			const output = bindingOutput(range.table, name);
-			if (!output)
+			const column = localColumn(range.table, name, range);
+			if (!column)
 				deferredRead(
 					`Reference to "${name}" outside the named outputs of "${range.table}"`,
 				);
-			return output.column;
+			return column;
 		}
 		const source =
 			range.source === 'declared' && deps.model.getTable(range.table);
@@ -1534,7 +1579,9 @@ function prepareSqliteRead(
 			qualifier === undefined &&
 			execution?.joins.some(
 				({ range }) =>
-					deps.declaredNames?.column(range.table, field) !== undefined,
+					batchBindings.get(range.id)?.outputs.has(field) ||
+					(range.source === 'declared' &&
+						deps.declaredNames?.column(range.table, field) !== undefined),
 			)
 		)
 			deferredRead(
@@ -1592,7 +1639,8 @@ function prepareSqliteRead(
 	return {
 		dialect: {
 			...sqliteCompilerDialect,
-			localColumn: (source, field) => bindingOutput(source, field)?.column,
+			compileBatchRange: compileSqliteBatchRange,
+			localColumn,
 			lowerPredicateBody(range, predicate, parameters) {
 				if (!computedRanges.has(range.id)) return predicate;
 				const computed = sqliteComputedRead(
@@ -1647,7 +1695,7 @@ function prepareSqliteRead(
 				const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
 				const key = bound === undefined ? undefined : parameters[bound - 1];
 				const scalarText =
-					!local &&
+					(!local || targetIntent.batchValuesSource !== undefined) &&
 					operator === '->>' &&
 					(fields?.length === 1 ||
 						(fields?.length === 2 &&
@@ -1825,7 +1873,7 @@ export function compileSqliteRead<T>(
 		| undefined;
 	const query = compileSelect<T>(plan, options, {
 		...deps,
-		prepareRead: (read) =>
+		prepareRead: (read, enclosingDialect) =>
 			prepareSqliteRead(
 				read,
 				deps,
@@ -1835,6 +1883,7 @@ export function compileSqliteRead<T>(
 					if (read === plan && 'SelectStmt' in ast)
 						lowered = { projection, ast };
 				},
+				enclosingDialect,
 			),
 	});
 	if (!lowered) throw new Error('Missing compiled SQLite read projection.');
@@ -1876,7 +1925,11 @@ function readBinding(
 		names.add(folded);
 		outputs.set(output.output, {
 			...output,
-			column: { ...output.column, name: output.output },
+			column: {
+				...output.column,
+				name: output.output,
+				...(output.sourceTable !== undefined && { nullable: true }),
+			},
 		});
 	}
 	return {
@@ -1903,26 +1956,76 @@ export function compileSqliteCteRead<T>(
 			'Common table expression',
 			'Use one ordinary named SELECT without a materialization option.',
 		);
-	checkSqliteReadWindows(cte.query, true);
 	const deps = compilerDeps(options);
-	const bindings = new Map<string, ReadBinding>();
-	let producer: PlanReport | undefined;
-	let receiver: PlanReport | undefined;
-	let projection: SqliteReadProjection | undefined;
+	const prepared = prepareSqliteNamedReads(deps, intent.ctes, false);
 	const envelope = compileCteQueryEnvelope<T>(
 		intent,
 		options,
-		{
+		prepared.deps,
+		undefined,
+		prepared.checkPlan,
+	);
+	return {
+		query: finalizeEnvelope<T>(envelope),
+		projection: prepared.projection(),
+	};
+}
+
+export function prepareSqliteNamedReads(
+	deps: AdapterCompilerDeps,
+	ctes: CteQueryIntent['ctes'],
+	allowJoinedProducers: boolean,
+	wildcardHint?: (name: string) => string | undefined,
+): {
+	deps: AdapterCompilerDeps;
+	checkPlan: (report: PlanReport, name: string | undefined) => void;
+	projection: () => SqliteReadProjection;
+} {
+	const names = new Set<string>();
+	for (const cte of ctes) {
+		if (cte.kind !== 'simpleCte' || cte.materialized !== undefined)
+			deferredRead(
+				'Common table expression',
+				'Use an ordinary named SELECT without a materialization option.',
+			);
+		const folded = foldSqliteIdentifier(cte.name);
+		if (names.has(folded))
+			deferredRead(
+				`Named read "${cte.name}" collides after folding`,
+				'Choose a distinct name for each CTE.',
+			);
+		names.add(folded);
+		const select = cte.query.select;
+		if (
+			!select ||
+			select.type === 'all' ||
+			(select.type === 'fields' &&
+				select.fields.some((field) => field === '*' || field.endsWith('.*'))) ||
+			(select.type === 'expressions' &&
+				select.columns.some(({ kind }) => kind === 'star'))
+		) {
+			const hint = wildcardHint?.(cte.name);
+			if (hint) deferredRead('Wildcard in a named read producer', hint);
+		}
+		checkSqliteReadWindows(cte.query, true);
+	}
+	const bindings = new Map<string, ReadBinding>();
+	const producers = new Map<PlanReport, string>();
+	let receiver: PlanReport | undefined;
+	let projection: SqliteReadProjection | undefined;
+	return {
+		deps: {
 			...deps,
-			prepareRead: (read) =>
+			prepareRead: (read, enclosingDialect) =>
 				prepareSqliteRead(
 					read,
 					deps,
 					bindings,
-					read === producer || read === receiver,
+					producers.has(read) || read === receiver,
 					(result, statement) => {
-						if (read === producer)
-							bindings.set(cte.name, readBinding(cte.name, result, statement));
+						const name = producers.get(read);
+						if (name !== undefined)
+							bindings.set(name, readBinding(name, result, statement));
 						if (read === receiver) {
 							if (
 								read.execution?.rootRange.source === 'local' &&
@@ -1935,10 +2038,10 @@ export function compileSqliteCteRead<T>(
 							projection = result;
 						}
 					},
+					enclosingDialect,
 				),
 		},
-		undefined,
-		(report, name) => {
+		checkPlan(report: PlanReport, name: string | undefined) {
 			if (report.intent?.lock)
 				deferredRead(
 					'Locking in a named read',
@@ -1952,30 +2055,47 @@ export function compileSqliteCteRead<T>(
 			if (name === undefined) {
 				receiver = report;
 			} else {
-				if (report.execution?.joins.length)
+				if (!allowJoinedProducers && report.execution?.joins.length)
 					deferredRead(
 						'Join in a named read producer',
 						'Select from one declared table.',
 					);
-				producer = report;
+				producers.set(report, name);
 			}
 		},
-	);
-	if (!projection)
-		throw new Error('Missing compiled SQLite named read projection.');
-	return { query: finalizeEnvelope<T>(envelope), projection };
+		projection() {
+			if (!projection)
+				throw new Error('Missing compiled SQLite named read projection.');
+			return projection;
+		},
+	};
 }
 
 export function sqliteMutationCompiler(
 	options: CompileOptions | undefined,
 	upsertTarget?: string,
+	source?: {
+		isRoot: (plan: PlanReport) => boolean;
+		accept: (projection: SqliteReadProjection) => void;
+	},
 ): AdapterCompilerDeps {
 	checkSqliteCompileSchema(options?.schemaName);
 	const deps = compilerDeps(options);
 	return {
 		...deps,
-		prepareRead: (read) =>
-			prepareSqliteRead(read, deps, undefined, false, () => {}),
+		prepareRead: (read, enclosingDialect) => {
+			const isRoot = source?.isRoot(read) ?? false;
+			return prepareSqliteRead(
+				read,
+				deps,
+				undefined,
+				isRoot,
+				(projection) => {
+					if (isRoot) source?.accept(projection);
+				},
+				enclosingDialect,
+			);
+		},
 		validateMutationWhere(condition, root) {
 			const ranges = new Map<string, ResolvedRange>();
 			addQualifier(ranges, root);

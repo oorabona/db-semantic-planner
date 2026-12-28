@@ -1,7 +1,7 @@
 import { declaresPostgresArray } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import { forEachIntentNode } from '@dbsp/core/internal';
-import { EXPRESSION_BRAND, NotYetSupportedError } from '@dbsp/types';
+import { EXPRESSION_BRAND } from '@dbsp/types';
 import {
 	issuedValueMark,
 	SUBQUERY_EXPRESSION_BRAND,
@@ -17,21 +17,6 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 					'SQLite predicate subquery',
 					'A count-wrapped query cannot be a subquery body. Count the rows from a separate read.',
 				);
-			const joins = read('joins');
-			if (
-				read('batchValuesSource') ||
-				(Array.isArray(joins) &&
-					joins.some(
-						(join) =>
-							Object.getOwnPropertyDescriptor(join, 'batchValues')?.value,
-					))
-			) {
-				throw new NotYetSupportedError(
-					'Batch values used as a table',
-					'SQLite operation',
-					2223,
-				);
-			}
 		}
 		const kind = read('kind');
 		if (kind === 'window') {

@@ -123,10 +123,15 @@ function classifyBuiltin(spelling: string): SqliteColumnType | undefined {
 	}
 }
 
+export function sqliteColumnDeclaration(column: ColumnIR): string {
+	return (
+		column.originalDbType ?? fallbackDeclarations[column.type] ?? column.type
+	);
+}
+
 /** Classify a logical declaration for SQLite storage and assignment. */
 export function classifySqliteColumn(column: ColumnIR): SqliteColumnType {
-	const declared =
-		column.originalDbType ?? fallbackDeclarations[column.type] ?? column.type;
+	const declared = sqliteColumnDeclaration(column);
 	const spelling = declared.trim();
 	const array = /\[\s*\]$/.exec(spelling);
 	const base = array ? spelling.slice(0, array.index).trimEnd() : spelling;

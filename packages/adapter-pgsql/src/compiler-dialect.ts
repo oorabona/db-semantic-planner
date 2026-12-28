@@ -1,4 +1,8 @@
-import type { ColumnIR, ResolvedRange } from '@dbsp/types';
+import type {
+	BatchValuesJoinPayload,
+	ColumnIR,
+	ResolvedRange,
+} from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import { deparseQuoted } from './deparse.js';
 
@@ -6,6 +10,11 @@ type BindValue = (value: unknown) => Node;
 
 export interface CompilerDialect {
 	readonly render: (statement: Node, parameters?: unknown[]) => string;
+	readonly compileBatchRange?: (
+		batch: BatchValuesJoinPayload,
+		alias: string,
+		parameter: number,
+	) => { readonly rangeFunction: Node; readonly params: readonly unknown[] };
 	readonly compileJsonOperator?: (
 		operator: string,
 		left: Node,
@@ -25,6 +34,7 @@ export interface CompilerDialect {
 	readonly localColumn?: (
 		source: string,
 		field: string,
+		range: ResolvedRange,
 	) => ColumnIR | undefined;
 	readonly encodeAggregateComparison?: (
 		call: Node,

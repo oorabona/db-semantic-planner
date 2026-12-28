@@ -4,6 +4,7 @@ import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
 import type {
 	Adapter,
 	AdapterCapabilities,
+	BatchUpdateIntent,
 	CompiledNqlQuery,
 	CompiledQuery,
 	CompileOptions,
@@ -14,12 +15,14 @@ import type {
 	DumpMeta,
 	ExplainReadOptions,
 	InsertIntent,
+	InsertSelectIntent,
 	ModelIR,
 	PlanReport,
 	SetOperationIntent,
 	TransactionOptions,
 	UpdateIntent,
 	UpsertIntent,
+	UpsertSelectIntent,
 } from '@dbsp/types';
 import {
 	borrowSqliteConnection,
@@ -47,6 +50,7 @@ type BoundStatement = {
 	readonly projection?: SqliteReadProjection;
 	readonly lockTable?: string;
 	readonly atomicWrite?: true;
+	readonly savepoint?: true;
 };
 
 const capabilities: AdapterCapabilities = {
@@ -167,9 +171,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery {
 		const { query, projection } = compileSqliteWrite(intent, options);
+		const singleInsert = intent.type === 'insert' && intent.values.length === 1;
 		return this.capture(query, {
 			kind: 'write',
 			...(projection && { projection, atomicWrite: true }),
+			...(!projection && !singleInsert && { savepoint: true }),
 		});
 	}
 
@@ -185,8 +191,25 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	compileUpsert(intent: UpsertIntent, options?: CompileOptions): CompiledQuery {
 		return this.compileWrite(intent, options);
 	}
+	compileInsertSelect(
+		intent: InsertSelectIntent,
+		options?: CompileOptions,
+	): CompiledQuery {
+		return this.compileWrite(intent, options);
+	}
+	compileUpsertSelect(
+		intent: UpsertSelectIntent,
+		options?: CompileOptions,
+	): CompiledQuery {
+		return this.compileWrite(intent, options);
+	}
 	compileInsertFrom = () => deferredWrite('INSERT from a query');
-	compileBatchUpdate = () => deferredWrite('Batch UPDATE');
+	compileBatchUpdate(
+		intent: BatchUpdateIntent,
+		options?: CompileOptions,
+	): CompiledQuery {
+		return this.compileWrite(intent, options);
+	}
 	compileUpsertFrom = () => deferredWrite('UPSERT from a query');
 	compileRecursive = () => deferredRead('Recursive query');
 	compileCteQuery<T>(
@@ -238,6 +261,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				sql: query.sql,
 				parameters: prepared.parameters,
 				rows: prepared.projection !== undefined,
+				...(prepared.savepoint && { savepoint: true }),
 				...(wildcardGuard && { wildcardGuard }),
 			},
 			prepared,
