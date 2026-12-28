@@ -39,6 +39,7 @@ import { compileSqliteWrite } from './write.js';
 
 type BoundStatement = {
 	readonly kind: 'read' | 'write';
+	readonly issuer: symbol;
 	readonly parameters: Record<string, SqliteValue>;
 	readonly projection?: SqliteReadProjection;
 	readonly lockTable?: string;
@@ -84,6 +85,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	readonly dbCasing = 'preserve';
 	readonly capabilities = capabilities;
 	readonly dialectCapabilities = SQLITE_CAPABILITIES;
+	private readonly issuer = Symbol();
 
 	constructor(
 		private readonly connection?: SqliteConnection,
@@ -117,7 +119,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 
 	private capture<T>(
 		query: CompiledQuery<T>,
-		statement: Omit<BoundStatement, 'parameters'>,
+		statement: Omit<BoundStatement, 'issuer' | 'parameters'>,
 	): CompiledQuery<T> {
 		const parameters = Object.fromEntries(
 			query.parameters.map((value, index) => [
@@ -125,7 +127,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				snapshotBinding(value),
 			]),
 		);
-		this.statements.set(query, { ...statement, parameters });
+		this.statements.set(query, {
+			...statement,
+			issuer: this.issuer,
+			parameters,
+		});
 		return query;
 	}
 
@@ -254,7 +260,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		parameters: readonly unknown[] = [],
 	): Promise<T[]> {
 		const connection = this.requireConnection();
-		if (!this.allowRaw) return deferredWrite('Native SQL');
+		if (!this.allowRaw)
+			throw new Error(
+				'Native SQL is unavailable in SQLite migration callbacks. Use typed ORM operations.',
+			);
 		const result = await connection.runStatement<T>(this.scope, {
 			kind: 'raw',
 			sql,
@@ -277,7 +286,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		if (format !== 'text' && format !== 'json')
 			throw new Error("SQLite explain() requires format 'text' or 'json'.");
 		const prepared = this.statements.get(query);
-		if (prepared?.kind !== 'read')
+		if (prepared?.kind !== 'read' || prepared.issuer !== this.issuer)
 			throw new Error(
 				'SQLite explain() requires a read compiled by this adapter.',
 			);

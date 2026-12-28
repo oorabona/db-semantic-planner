@@ -46,6 +46,8 @@ export class SqliteScope {
 const connections = new WeakMap<DatabaseSync, SqliteConnection>();
 const readOnlyLockMessage =
 	'This SQLite connection is read-only. Use a writable SQLite connection for forUpdate().';
+const transactionEnded =
+	'SQLite ended this transaction before it could finish.';
 const rawTransactionEnded =
 	'Transaction control through raw SQL inside a scope dbsp is managing is unsupported. ' +
 	'The raw statement ended this SQLite transaction, and the data is already whatever your statement made it. ' +
@@ -199,9 +201,7 @@ export class SqliteConnection {
 	private checkTransaction(root: TransactionRoot): void {
 		if (root.failure) throw root.failure;
 		if (!this.database.isTransaction) {
-			root.failure = new Error(
-				'SQLite ended this transaction before it could finish.',
-			);
+			root.failure = new Error(transactionEnded);
 			throw root.failure;
 		}
 	}
@@ -222,23 +222,26 @@ export class SqliteConnection {
 		request: SqliteStatement,
 		options?: { readonly atomicWrite?: true; readonly lockTable?: string },
 	): Promise<SqliteStatementResult<T>> {
-		const work = () => {
+		const work = (activeScope: SqliteScope | undefined) => {
 			const outcome = executeSqliteStatement<T>(this.database, request);
-			if (scope && request.kind === 'raw' && !outcome.inTransaction) {
-				scope.root.failure = new Error(
-					rawTransactionEnded,
+			if (activeScope && !outcome.inTransaction) {
+				activeScope.root.failure = new Error(
+					request.kind === 'raw' ? rawTransactionEnded : transactionEnded,
 					'error' in outcome ? { cause: outcome.error } : undefined,
 				);
-				throw scope.root.failure;
+				if (request.kind === 'raw' || !('error' in outcome))
+					throw activeScope.root.failure;
 			}
 			if ('error' in outcome) throw outcome.error;
 			return outcome.result;
 		};
 		if (options?.atomicWrite)
-			return this.transaction(scope, undefined, async () => work());
+			return this.transaction(scope, undefined, async (child) => work(child));
 		if (options?.lockTable !== undefined)
-			return this.executeWithWriter(scope, options.lockTable, work);
-		return this.execute(scope, work);
+			return this.executeWithWriter(scope, options.lockTable, () =>
+				work(scope),
+			);
+		return this.execute(scope, () => work(scope));
 	}
 
 	async executeWithWriter<T>(
@@ -279,7 +282,11 @@ export class SqliteConnection {
 			this.checkedLockTables.clear();
 			this.checkedLockSchemaVersion = version;
 		}
-		if (this.checkedLockTables.has(table)) return;
+		if (this.checkedLockTables.has(table)) {
+			if (readFlag(this.database, 'query_only') === 1)
+				throw new Error(readOnlyLockMessage);
+			return;
+		}
 		try {
 			// A read-only WAL handle can accept BEGIN IMMEDIATE without a writer.
 			this.database

@@ -662,8 +662,9 @@ finite numbers, bigint or `Uint8Array` values. A missing bind is SQL NULL.
 column names and values, including rows from `RETURNING`. SQLite INTEGER values
 are bigint, REAL values are numbers, BLOB values are `Uint8Array`, and dates
 and JSON stored as text remain text. Use `bigintReads: { key: 'number' }` for a
-safe conversion or `CAST(value AS TEXT)` for decimal digits. `.execute()` runs
-the statement and discards its returned rows.
+safe conversion or `CAST(value AS TEXT)` for decimal digits. Conversion runs
+after the statement executes, so a failed conversion can follow a persisted
+write. `.execute()` runs the statement and discards its returned rows.
 
 Use `transaction()` for ORM transactions and savepoints. A raw statement that
 ends a managed transaction invalidates its scope and rejects queued work. The

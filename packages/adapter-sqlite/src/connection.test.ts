@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm';
 import { createHookManager, createOrm, eq, schema } from '@dbsp/core';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { createSqliteAdapter, openSqliteDatabase } from './index.js';
+import * as statementExecutor from './statement.js';
 
 const employees = schema({
 	employees: {
@@ -39,16 +40,20 @@ test('prepares raw SQL verbatim and returns native SQLite values', async (test) 
 	const orm = createOrm({ schema: employees, adapter });
 	const prepare = vi.spyOn(database, 'prepare');
 	const sql = ` -- keep spacing and this comment\n SELECT ?3 AS reordered, ';' AS punctuation,
-		?1 AS digits, ?2 AS data, ?5 AS missing, 1.25 AS real, 1 AS flag,
+		?1 AS digits, CAST(?1 AS TEXT) AS digitText, ?2 AS data, ?6 AS missing, ?5 AS real, 1 AS flag,
 		'2026-12-28' AS date, '{"active":true}' AS json, ?4 AS explicitNull;
 		INSERT INTO employees VALUES (99, 'Ignored')`;
 	const bytes = Uint8Array.of(1, 2);
-	const statement = orm.sql(sql, [9007199254740993n, bytes, 'Ada', null], {
-		bigintReads: { flag: 'number', digits: 'string' },
-	});
+	const statement = orm.sql(
+		sql,
+		[9007199254740993n, bytes, 'Ada', null, 1.25],
+		{
+			bigintReads: { flag: 'number', digits: 'string' },
+		},
+	);
 	expect(statement.dump()).toStrictEqual({
 		sql,
-		params: [9007199254740993n, Uint8Array.of(1, 2), 'Ada', null],
+		params: [9007199254740993n, Uint8Array.of(1, 2), 'Ada', null, 1.25],
 	});
 	expect(prepare).not.toHaveBeenCalled();
 	const result = statement.all();
@@ -58,6 +63,7 @@ test('prepares raw SQL verbatim and returns native SQLite values', async (test) 
 			reordered: 'Ada',
 			punctuation: ';',
 			digits: 9007199254740993n,
+			digitText: '9007199254740993',
 			data: Uint8Array.of(1, 2),
 			missing: null,
 			real: 1.25,
@@ -89,7 +95,14 @@ test('prepares raw SQL verbatim and returns native SQLite values', async (test) 
 			.all(),
 	).toEqual([{ first: '4142', second: '4344' }]);
 	prepare.mockClear();
-	for (const value of [true, new Date('2026-12-28'), undefined, Infinity]) {
+	for (const value of [
+		true,
+		new Date('2026-12-28'),
+		undefined,
+		Infinity,
+		-Infinity,
+		NaN,
+	]) {
 		await expect(orm.sql('SELECT ?', [value]).all()).rejects.toThrow(
 			'raw SQL parameters must be null, strings, finite numbers, bigint or Uint8Array',
 		);
@@ -112,6 +125,11 @@ test('prepares raw SQL verbatim and returns native SQLite values', async (test) 
 
 test.each([
 	{
+		sql: 'ROLLBACK',
+		rows: [],
+		cause: undefined,
+	},
+	{
 		sql: 'COMMIT',
 		rows: [{ id: 1n }],
 		cause: undefined,
@@ -133,7 +151,23 @@ test.each([
 			schema: employees,
 			adapter: createSqliteAdapter(database),
 		});
-		const prepare = vi.spyOn(database, 'prepare');
+		const nativePrepare = database.prepare.bind(database);
+		const causes: unknown[] = [];
+		const prepare = vi.spyOn(database, 'prepare').mockImplementation((text) => {
+			const statement = nativePrepare(text);
+			if (text === sql) {
+				const all = statement.all.bind(statement);
+				vi.spyOn(statement, 'all').mockImplementation((...params) => {
+					try {
+						return all(...params);
+					} catch (error) {
+						causes.push(error);
+						throw error;
+					}
+				});
+			}
+			return statement;
+		});
 		let lost: unknown;
 		let readAfterScope: (() => Promise<unknown>) | undefined;
 		const outer = await orm
@@ -154,6 +188,9 @@ test.each([
 							.sql('SELECT 5 AS queued')
 							.all()
 							.catch((error: unknown) => error);
+						const read = child.select('employees').columns(['name']);
+						const queuedRead = read.all().catch((error: unknown) => error);
+						const queuedPlan = read.explain().catch((error: unknown) => error);
 						lost = await ended;
 						expect(child.inTransaction).toBe(false);
 						expect(lost).toMatchObject({
@@ -162,7 +199,10 @@ test.each([
 							),
 						});
 						expect((lost as Error).cause).toEqual(cause);
+						expect((lost as Error).cause).toBe(causes[0]);
 						expect(await queued).toBe(lost);
+						expect(await queuedRead).toBe(lost);
+						expect(await queuedPlan).toBe(lost);
 					})
 					.catch((error: unknown) => error);
 				const sibling = tx
@@ -177,9 +217,14 @@ test.each([
 			})
 			.catch((error: unknown) => error);
 		expect(outer).toBe(lost);
+		expect(prepare).toHaveBeenCalledWith(sql);
+		expect(causes).toHaveLength(cause === undefined ? 0 : 1);
 		await expect(readAfterScope?.()).rejects.toBe(lost);
 		expect(prepare.mock.calls).not.toContainEqual(['SELECT 5 AS queued']);
 		expect(prepare.mock.calls).not.toContainEqual(['SELECT 6 AS sibling']);
+		const readSql = 'SELECT "employees"."name" FROM "main"."employees"';
+		expect(prepare).not.toHaveBeenCalledWith(readSql);
+		expect(prepare).not.toHaveBeenCalledWith(`EXPLAIN QUERY PLAN ${readSql}`);
 		expect(await orm.sql('SELECT id FROM employees').all()).toEqual(rows);
 	},
 );
@@ -213,6 +258,47 @@ test('reports raw transaction loss when the callback returns with work queued', 
 	expect(await queued).toBe(outer);
 	expect(await orm.select('employees').all()).toStrictEqual([]);
 });
+
+test.each([false, true])(
+	'closes the typed write scope after a native rollback (returning: %s)',
+	async (returning) => {
+		const database = openSqliteDatabase();
+		onTestFinished(() => database.close());
+		createTable(database);
+		database.exec(`CREATE TRIGGER stop_write BEFORE INSERT ON employees WHEN new.id = 2
+		BEGIN SELECT RAISE(ROLLBACK, 'typed rollback receipt'); END`);
+		const orm = createOrm({
+			schema: employees,
+			adapter: createSqliteAdapter(database),
+		});
+		let terminal: unknown;
+		const transaction = orm.transaction(async (tx) => {
+			await tx
+				.insert('employees')
+				.values({ id: 1, name: 'Rolled back' })
+				.execute();
+			const insert = tx.insert('employees').values({ id: 2, name: 'Trigger' });
+			const writing = returning
+				? insert.returning(['id']).execute()
+				: insert.execute();
+			const read = tx
+				.select('employees')
+				.all()
+				.catch((error: unknown) => error);
+			const nativeError = await writing.catch((error: unknown) => error);
+			expect(nativeError).toMatchObject({ message: 'typed rollback receipt' });
+			expect(tx.inTransaction).toBe(false);
+			terminal = await read;
+			expect(terminal).toMatchObject({
+				message: 'SQLite ended this transaction before it could finish.',
+			});
+			expect((terminal as Error).cause).toBe(nativeError);
+		});
+		const rejected = await transaction.catch((error: unknown) => error);
+		expect(rejected).toBe(terminal);
+		await expect(orm.select('employees').all()).resolves.toStrictEqual([]);
+	},
+);
 
 test('keeps callback failures and leaves root native transactions and settings with the caller', async (test) => {
 	const database = openSqliteDatabase();
@@ -284,6 +370,12 @@ test('keeps callback failures and leaves root native transactions and settings w
 		);
 		await tx.sql('PRAGMA query_only=OFF').execute();
 		expect(await locked.all()).toStrictEqual([{ id: 2, name: 'Allowed' }]);
+		await tx.sql('PRAGMA query_only=ON').execute();
+		await expect(locked.all()).rejects.toThrow(
+			'SQLite connection is read-only',
+		);
+		await tx.sql('PRAGMA query_only=OFF').execute();
+		expect(await locked.all()).toStrictEqual([{ id: 2, name: 'Allowed' }]);
 	});
 
 	const authorizer = vi.fn((action: number) =>
@@ -292,6 +384,18 @@ test('keeps callback failures and leaves root native transactions and settings w
 			: constants.SQLITE_OK,
 	);
 	database.setAuthorizer(authorizer);
+	await expect(orm.sql('DELETE FROM employees').execute()).rejects.toThrow(
+		'not authorized',
+	);
+	expect(authorizer.mock.calls).toContainEqual([
+		constants.SQLITE_DELETE,
+		'employees',
+		null,
+		'main',
+		null,
+	]);
+	authorizer.mockClear();
+	await orm.sql('SELECT 1').all();
 	await expect(orm.sql('DELETE FROM employees').execute()).rejects.toThrow(
 		'not authorized',
 	);
@@ -340,27 +444,149 @@ test('orders root transactions and standalone statements across adapters for one
 				.values({ id: 2, name: 'Committed' })
 				.execute();
 		});
-		const standalone = orm
-			.select('employees')
+		const read = orm.select('employees');
+		const standalone = read.all().then((rows) => {
+			events.push('standalone');
+			return rows;
+		});
+		const raw = orm
+			.sql('SELECT id FROM employees')
 			.all()
 			.then((rows) => {
-				events.push('standalone');
+				events.push('raw');
 				return rows;
 			});
+		const plan = read.explain().then((description) => {
+			events.push('plan');
+			return description;
+		});
+		let analysisRefusal: unknown;
+		const analysis = read.explain({ analyze: true }).catch((error: unknown) => {
+			analysisRefusal = error;
+		});
 		await setImmediate();
 		const beforeRelease = [...events];
+		const beforeReleaseRefusal = analysisRefusal;
 		release.release();
 		await expect(first).rejects.toThrow('Cancel first');
 		await second;
+		await analysis;
 		expect(await standalone).toStrictEqual([{ id: 2, name: 'Committed' }]);
+		expect(await raw).toEqual([{ id: 2n }]);
+		expect(await plan).toBe('SCAN main.employees');
 		expect(beforeRelease).toStrictEqual(['first']);
-		expect(events).toStrictEqual(['first', 'second', 'standalone']);
+		expect(beforeReleaseRefusal).toMatchObject({
+			message: expect.stringContaining('Omit analyze: true'),
+		});
+		expect(events).toStrictEqual([
+			'first',
+			'second',
+			'standalone',
+			'raw',
+			'plan',
+		]);
 		expect(database.prepare('SELECT id, name FROM employees').all()).toEqual([
 			{ id: 2, name: 'Committed' },
 		]);
 	} finally {
 		release.release();
 		database.close();
+	}
+});
+
+test('uses the caller’s foreign-key setting and restores the original read-only flag', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		'CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE child (id INTEGER PRIMARY KEY REFERENCES parent)',
+	);
+	const orm = createOrm({
+		schema: schema({ child: { id: { type: 'integer', primaryKey: true } } }),
+		adapter: createSqliteAdapter(database),
+	});
+	await orm.sql('PRAGMA foreign_keys=OFF').execute();
+	await orm.insert('child').values({ id: 1 }).execute();
+	await orm.sql('PRAGMA foreign_keys=ON').execute();
+	await expect(orm.insert('child').values({ id: 2 }).execute()).rejects.toThrow(
+		'FOREIGN KEY constraint failed',
+	);
+	expect(await orm.select('child').all()).toStrictEqual([{ id: 1 }]);
+	await orm.sql('PRAGMA query_only=ON').execute();
+	await orm.transaction(
+		async (tx) => {
+			await tx.sql('PRAGMA query_only=OFF').execute();
+			expect(await tx.sql('PRAGMA query_only').all()).toEqual([
+				{ query_only: 0n },
+			]);
+		},
+		{ readOnly: true },
+	);
+	expect(await orm.sql('PRAGMA query_only').all()).toEqual([
+		{ query_only: 1n },
+	]);
+});
+
+test('returns the affected rows of each queued write with or without a projection', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	createTable(database);
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(database),
+	});
+	const projected = orm
+		.insert('employees')
+		.values([
+			{ id: 1, name: 'A' },
+			{ id: 2, name: 'B' },
+		])
+		.returning(['id']);
+	const plain = orm.insert('employees').values({ id: 3, name: 'C' });
+	await expect(
+		Promise.all([projected.affectedRows(), plain.affectedRows()]),
+	).resolves.toStrictEqual([2, 1]);
+	await expect(
+		orm.select('employees').orderBy('id').all(),
+	).resolves.toStrictEqual([
+		{ id: 1, name: 'A' },
+		{ id: 2, name: 'B' },
+		{ id: 3, name: 'C' },
+	]);
+});
+
+test('consumes the native transaction receipt without reading the handle again', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	let transactionReads = 0;
+	const observed = new Proxy(database, {
+		get(target, property) {
+			if (property === 'isTransaction') transactionReads++;
+			const value: unknown = Reflect.get(target, property, target);
+			return typeof value === 'function' ? value.bind(target) : value;
+		},
+	});
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(observed),
+	});
+	const execute = statementExecutor.executeSqliteStatement;
+	let readsAtReceipt = 0;
+	const executor = vi
+		.spyOn(statementExecutor, 'executeSqliteStatement')
+		.mockImplementation((handle, request) => {
+			const receipt = execute(handle, request);
+			readsAtReceipt = transactionReads;
+			return receipt;
+		});
+	try {
+		await orm.transaction(async (tx) => {
+			transactionReads = 0;
+			expect(await tx.sql('SELECT 1 AS value').all()).toEqual([{ value: 1n }]);
+			expect(readsAtReceipt).toBe(2);
+			expect(transactionReads).toBe(readsAtReceipt);
+		});
+	} finally {
+		executor.mockRestore();
 	}
 });
 
@@ -1133,12 +1359,23 @@ test('keeps a compiled lock out of read-only scopes and releases the standalone 
 		).rejects.toThrow('Use a writable SQLite transaction for forUpdate()');
 		expect(prepare).not.toHaveBeenCalledWith(compiled.sql);
 
-		database.exec('PRAGMA query_only = ON');
-		const readOnlyExec = vi.spyOn(database, 'exec');
-		expect(await read.explain()).toBe('SCAN main.employees');
-		expect(prepare).toHaveBeenCalledWith(`EXPLAIN QUERY PLAN ${compiled.sql}`);
-		expect(readOnlyExec).not.toHaveBeenCalled();
-		readOnlyExec.mockRestore();
+		for (const queryOnly of [0, 1]) {
+			database.exec(`PRAGMA query_only = ${queryOnly}`);
+			const exec = vi.spyOn(database, 'exec');
+			prepare.mockClear();
+			try {
+				expect(await read.explain()).toBe('SCAN main.employees');
+				expect(prepare).toHaveBeenCalledWith(
+					`EXPLAIN QUERY PLAN ${compiled.sql}`,
+				);
+				expect(prepare).not.toHaveBeenCalledWith(
+					'DELETE FROM "main"."employees" WHERE 0',
+				);
+				expect(exec).not.toHaveBeenCalled();
+			} finally {
+				exec.mockRestore();
+			}
+		}
 		await expect(read.all()).rejects.toThrow(
 			'Use a writable SQLite connection for forUpdate()',
 		);

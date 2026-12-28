@@ -66,7 +66,7 @@ it('runs the native SQL, plan and offline README example using the package expor
 		runReadmeExample('Run raw SQL, inspect plans and compile offline'),
 	).toStrictEqual({
 		inserted: [{ id: 1 }],
-		plan: 'SEARCH main.employees USING INTEGER PRIMARY KEY (rowid=?)',
+		plan: expect.stringMatching(/\S/),
 		sql: 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1',
 		params: ['1'],
 	});

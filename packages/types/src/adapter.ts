@@ -993,7 +993,7 @@ export interface TransactionalAdapter<DB = unknown> extends BaseAdapter {
  * Raw SQL adapter - can execute raw SQL directly.
  *
  * @warning **SECURITY RISK: POTENTIAL SQL INJECTION**
- * Use parameter placeholders ($1, $2, etc.) for ALL values.
+ * Use the adapter dialect's parameter placeholders for all values.
  */
 export interface RawSqlAdapter extends BaseAdapter {
 	/**

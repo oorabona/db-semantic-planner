@@ -75,6 +75,7 @@ test('plans issued reads through SQLite with their captured binding values', asy
 	const sql =
 		'EXPLAIN QUERY PLAN SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1';
 	const compoundSql = `${sql} UNION ALL SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $2`;
+	const cteSql = `EXPLAIN QUERY PLAN WITH "picked" AS (${sql.slice('EXPLAIN QUERY PLAN '.length)}) SELECT "picked"."id" FROM "picked"`;
 	const blobSql =
 		'EXPLAIN QUERY PLAN SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."data" = $1';
 	const bindings: unknown[] = [];
@@ -90,12 +91,31 @@ test('plans issued reads through SQLite with their captured binding values', asy
 		}
 		return native;
 	});
-	const lookup = 'SEARCH main.employees USING INTEGER PRIMARY KEY (rowid=?)';
-	expect(await first.explain({ format: 'json' })).toEqual([
-		{ id: 2, parent: 0, notused: 33, detail: lookup },
-	]);
-	expect(await first.unionAll(other).explain()).toBe(
-		`COMPOUND QUERY\nLEFT-MOST SUBQUERY\n${lookup}\nUNION ALL\n${lookup}`,
+	function nativePlan(
+		text: string,
+		params: Record<string, bigint | Uint8Array>,
+	) {
+		const statement = nativePrepare(text);
+		statement.setReadBigInts(false);
+		return statement.all(params);
+	}
+	const lookup = nativePlan(sql, { $1: 1n });
+	expect(await first.explain({ format: 'json' })).toEqual(lookup);
+	const compound = first.unionAll(other);
+	const compoundPlan = nativePlan(compoundSql, { $1: 1n, $2: 2n });
+	expect(await compound.explain()).toBe(
+		compoundPlan.map(({ detail }) => detail).join('\n'),
+	);
+	expect(await compound.explain({ format: 'json' })).toEqual(compoundPlan);
+	const cte = orm
+		.withCte('picked')
+		.as(first)
+		.query((from) => from.select('picked').columns(['id']));
+	const compiledCte = adapter.compileCteQuery(cte.buildIntent(), {
+		model: definition.model,
+	});
+	expect(await adapter.explain?.(compiledCte, { format: 'json' })).toEqual(
+		nativePlan(cteSql, { $1: 1n }),
 	);
 	const binary = orm
 		.select('employees')
@@ -106,13 +126,19 @@ test('plans issued reads through SQLite with their captured binding values', asy
 	if (!(publicBytes instanceof Uint8Array))
 		throw new Error('Expected published bytes.');
 	publicBytes.fill(9);
-	expect(await adapter.explain?.(compiled)).toBe('SCAN main.employees');
+	expect(await adapter.explain?.(compiled)).toBe(
+		nativePlan(blobSql, { $1: Uint8Array.of(1, 2) })
+			.map(({ detail }) => detail)
+			.join('\n'),
+	);
 	expect(
 		prepare.mock.calls.filter(([text]) => text !== 'PRAGMA encoding'),
-	).toStrictEqual([[sql], [compoundSql], [blobSql]]);
+	).toStrictEqual([[sql], [compoundSql], [compoundSql], [cteSql], [blobSql]]);
 	expect(bindings).toStrictEqual([
 		[sql, { $1: 1n }],
 		[compoundSql, { $1: 1n, $2: 2n }],
+		[compoundSql, { $1: 1n, $2: 2n }],
+		[cteSql, { $1: 1n }],
 		[blobSql, { $1: Uint8Array.of(1, 2) }],
 	]);
 
@@ -128,6 +154,10 @@ test('plans issued reads through SQLite with their captured binding values', asy
 		},
 		{ model: definition.model },
 	);
+	const writeWithoutRows = adapter.compileInsert(
+		{ type: 'insert', table: 'employees', values: [{ id: 2 }] },
+		{ model: definition.model },
+	);
 	prepare.mockClear();
 	await expect(first.explain({ analyze: true })).rejects.toThrow(
 		'Omit analyze: true',
@@ -135,7 +165,7 @@ test('plans issued reads through SQLite with their captured binding values', asy
 	await expect(
 		adapter.explain?.(compiled, { format: 'yaml' as 'text' }),
 	).rejects.toThrow("format 'text' or 'json'");
-	for (const query of [foreign, write]) {
+	for (const query of [foreign, write, writeWithoutRows]) {
 		await expect(adapter.explain?.(query)).rejects.toThrow(
 			'a read compiled by this adapter',
 		);
@@ -175,6 +205,45 @@ test('runs the beforeQuery hook for a plan and steps the read only for execution
 	expect(await read.all()).toStrictEqual([{ name: 'Ada' }]);
 	expect(step).toHaveBeenCalledTimes(1);
 	expect(after.mock.calls).toStrictEqual([['employees']]);
+	before.mockClear();
+	after.mockClear();
+	step.mockClear();
+	await expect(
+		read.unionAll(read).explain({ format: 'json' }),
+	).resolves.toBeInstanceOf(Array);
+	expect(before.mock.calls).toStrictEqual([['employees']]);
+	expect(after).not.toHaveBeenCalled();
+	expect(step).not.toHaveBeenCalled();
+});
+
+test('only the issuing adapter can explain a read within a shared transaction', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(
+		'CREATE TABLE employees (id INTEGER PRIMARY KEY); INSERT INTO employees VALUES (1)',
+	);
+	const definition = schema({ employees: { id: 'integer' } });
+	const adapter = createSqliteAdapter(database);
+	const orm = createOrm({ schema: definition, adapter });
+	const plan = orm.select('employees').columns(['id']).plan();
+	const rootRead = adapter.compile(plan, { model: definition.model });
+	const prepare = vi.spyOn(database, 'prepare');
+	const scopedRead = await adapter.transaction(async (scoped) => {
+		const read = scoped.compile(plan, { model: definition.model });
+		await expect(scoped.explain?.(read)).resolves.toBe('SCAN main.employees');
+		prepare.mockClear();
+		await expect(scoped.explain?.(rootRead)).rejects.toThrow(
+			'a read compiled by this adapter',
+		);
+		expect(prepare).not.toHaveBeenCalled();
+		await expect(scoped.execute(rootRead)).resolves.toStrictEqual([{ id: 1 }]);
+		return read;
+	});
+	prepare.mockClear();
+	await expect(adapter.explain?.(scopedRead)).rejects.toThrow(
+		'a read compiled by this adapter',
+	);
+	expect(prepare).not.toHaveBeenCalled();
 });
 
 test('checks UNION ALL arm shape, issued scope and positional decoding before preparing SQL', async () => {

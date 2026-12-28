@@ -34,11 +34,24 @@ test('compiles the same read, named CTE, compound and write without a database',
 			.insert('employees')
 			.values({ id: 3, name: 'Ba' })
 			.returning(['id']);
+		const update = orm
+			.update('employees')
+			.set({ name: 'Be' })
+			.where(eq('id', 3));
+		const remove = orm.delete('employees').where(eq('id', 3));
+		const upsert = orm
+			.upsert('employees')
+			.values({ id: 3, name: 'Bo' })
+			.onConflict(['id'])
+			.doNothing();
 		const dumps = [
 			read.dump(),
 			cte.dump(),
 			read.unionAll(other).dump(),
 			insert.dump(),
+			update.dump(),
+			remove.dump(),
+			upsert.dump(),
 		];
 		expect(dumps.map(({ sql, params }) => [sql, params])).toStrictEqual([
 			[readSql, [1n]],
@@ -54,10 +67,24 @@ test('compiles the same read, named CTE, compound and write without a database',
 				'INSERT INTO "main"."employees" ("id", "name") VALUES ($1, $2) RETURNING "employees"."id" AS "id"',
 				[3n, 'Ba'],
 			],
+			[
+				'UPDATE "main"."employees" SET "name" = $1 WHERE "employees"."id" = $2',
+				['Be', 3n],
+			],
+			['DELETE FROM "main"."employees" WHERE "employees"."id" = $1', [3n]],
+			[
+				'INSERT INTO "main"."employees" ("id", "name") VALUES ($1, $2) ON CONFLICT ("id") DO NOTHING',
+				[3n, 'Bo'],
+			],
 		]);
 	}
 	const orm = createOrm({ schema: employees, adapter: compileOnly });
 	const read = orm.select('employees').columns(['id']).where(eq('id', 1));
+	const cte = orm
+		.withCte('picked')
+		.as(read)
+		.query((from) => from.select('picked').columns(['id']));
+	const compound = read.unionAll(read);
 	const raw = orm.sql(' SELECT ?; ', [2n]);
 	expect(raw.dump()).toStrictEqual({ sql: ' SELECT ?; ', params: [2n] });
 	expect(compileOnly.connectionAvailability).toMatchObject({
@@ -71,10 +98,21 @@ test('compiles the same read, named CTE, compound and write without a database',
 		'Use createSqliteAdapter(database) to execute database operations.';
 	await expect(read.all()).rejects.toThrow(refusal);
 	await expect(read.explain()).rejects.toThrow(refusal);
+	await expect(cte.all()).rejects.toThrow(refusal);
+	await expect(compound.all()).rejects.toThrow(refusal);
+	await expect(compound.explain()).rejects.toThrow(refusal);
+	await expect(
+		orm.insert('employees').values({ id: 1, name: 'A' }).execute(),
+	).rejects.toThrow(refusal);
 	await expect(raw.all()).rejects.toThrow(refusal);
 	await expect(raw.execute()).rejects.toThrow(refusal);
 	await expect(
 		orm.transaction(() => {
+			throw new Error('transaction callback ran');
+		}),
+	).rejects.toThrow(refusal);
+	await expect(
+		compileOnly.transaction(() => {
 			throw new Error('transaction callback ran');
 		}),
 	).rejects.toThrow(refusal);
@@ -94,16 +132,25 @@ test('the exported compile-only factory does not construct DatabaseSync', () => 
 			`
 		import assert from 'node:assert/strict';
 		import { createRequire, syncBuiltinESMExports } from 'node:module';
-		const sqlite = createRequire(import.meta.url)('node:sqlite');
-		sqlite.DatabaseSync = class { constructor() { throw new Error('DatabaseSync constructor probe'); } };
+		const require = createRequire(import.meta.url);
+		const sqlite = require('node:sqlite');
+		const threads = require('node:worker_threads');
+		let databaseAttempts = 0;
+		let workerAttempts = 0;
+		sqlite.DatabaseSync = class { constructor() { databaseAttempts++; throw new Error('DatabaseSync constructor probe'); } };
+		threads.Worker = class { constructor() { workerAttempts++; throw new Error('Worker constructor probe'); } };
 		syncBuiltinESMExports();
+		const { Worker } = await import('node:worker_threads');
+		assert.throws(() => new Worker(''), /Worker constructor probe/);
 		const { createSqliteCompileOnlyAdapter, openSqliteDatabase } = await import('@dbsp/adapter-sqlite');
 		const { createOrm, eq, schema } = await import('@dbsp/core');
 		assert.throws(() => openSqliteDatabase(), /DatabaseSync constructor probe/);
+		assert.deepEqual([databaseAttempts, workerAttempts], [1, 1]);
 		const orm = createOrm({ schema: schema({ employees: { id: 'integer' } }), adapter: createSqliteCompileOnlyAdapter() });
 		const { sql, params } = orm.select('employees').columns(['id']).where(eq('id', 1)).dump();
 		assert.equal(sql, 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1');
 		assert.deepEqual(params, [1n]);
+		assert.deepEqual([databaseAttempts, workerAttempts], [1, 1]);
 	`,
 		],
 		{ cwd: fileURLToPath(new URL('../', import.meta.url)), encoding: 'utf8' },
