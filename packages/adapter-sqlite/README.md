@@ -426,7 +426,7 @@ must be predictable. Limit and offset apply to the selected rows. Grouping by
 decimals requires a declared scale, and external writes must use the adapter's
 canonical fixed-scale text. JSON, JSONB and lists cannot serve as group keys.
 For `distinctOn()` ordering, use integer, floating-point, Boolean, UUID, BLOB,
-text or temporal columns.
+text, temporal or exact decimal columns.
 
 ```js
 import { cast, createOrm, exprRef, literal, op, param, schema } from '@dbsp/core';
@@ -511,9 +511,32 @@ Use ordinary values or `param()` to compare declared decimals in a read.
 Pass strings for values beyond JavaScript number precision. Equality,
 inequality, ordering and inclusive `BETWEEN` compare the numeric values.
 Fixed-scale equality can use a declared index. Decimal range predicates and
-numeric sort keys use expressions over the stored text. Use `inArray()` with
-a fixed-scale decimal column. For a nullable decimal use `isNull()` or
-`isNotNull()`.
+numeric sort keys use expressions over the stored text. Without another
+indexable filter, a full decimal range count or numeric sort scans the input.
+Use `inArray()` with a fixed-scale decimal column. For a nullable decimal
+use `isNull()` or `isNotNull()`.
+
+```js
+import { createOrm, gt, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE prices (id INTEGER, amount decimal_text(5,2));
+    INSERT INTO prices VALUES (1, '2.00'), (2, '10.00'), (3, '10.01');
+  `);
+  const definition = schema({ prices: {
+    id: 'integer', amount: { type: 'decimal', dbType: 'numeric(5,2)' },
+  } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.select('prices').where(gt('amount', '2.001'))
+    .orderBy('amount', 'desc').all();
+  console.log(rows); // [{ id: 3, amount: '10.01' }, { id: 2, amount: '10.00' }]
+} finally {
+  database.close();
+}
+```
 
 Use `existsSubquery()` for presence and `inSubquery()` for membership in `WHERE`.
 You can nest up to three subquery levels, including aggregate scalars. Select one

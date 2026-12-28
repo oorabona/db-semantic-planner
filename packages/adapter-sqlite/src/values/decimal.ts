@@ -76,11 +76,13 @@ export function encodeDecimal(
 
 /** Compare canonical spellings without imposing an output scale. */
 export function sameDecimalValue(left: string, right: string): boolean {
-	const insignificantZeros = /0+$/;
-	const trimFraction = (value: string) =>
-		value.includes('.')
-			? value.replace(insignificantZeros, '').replace(/\.$/, '')
-			: value;
+	const trimFraction = (value: string) => {
+		const point = value.indexOf('.');
+		if (point === -1) return value;
+		let end = value.length;
+		while (end > point + 1 && value[end - 1] === '0') end--;
+		return value.slice(0, end === point + 1 ? point : end);
+	};
 	return trimFraction(left) === trimFraction(right);
 }
 

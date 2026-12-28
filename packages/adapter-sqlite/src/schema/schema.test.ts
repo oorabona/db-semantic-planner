@@ -879,6 +879,11 @@ describe('SQLite schema', () => {
 			guidance: 'Applying the declared scale would round the value.',
 		},
 		{
+			dbType: 'numeric(5,2)',
+			sql: "'999.995'",
+			guidance: 'Applying the declared scale would round the value.',
+		},
+		{
 			dbType: 'numeric',
 			sql: "'1' || '0'",
 			guidance: 'Use a decimal value as the default.',

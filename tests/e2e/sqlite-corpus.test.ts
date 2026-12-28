@@ -76,6 +76,11 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 				bucket: { type: 'decimal', dbType: 'numeric(2,-3)', nullable: true },
 				active: 'boolean',
 				mirror: { type: 'decimal', dbType: 'numeric(6,3)', nullable: true },
+				peer_id: ref('peers', { as: 'peer' }),
+			},
+			peers: {
+				id: { type: 'integer', primaryKey: true },
+				amount: { type: 'decimal', dbType: 'numeric(5,2)' },
 			},
 		},
 		{ prices: { indexes: [{ columns: ['amount'] }] } },
@@ -84,14 +89,19 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 	test.onTestFinished(() => client.release(true));
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
-	await client.query(`CREATE TEMP TABLE prices (
+	await client.query(`CREATE TEMP TABLE peers (id integer PRIMARY KEY, amount numeric(5,2));
+		CREATE TEMP TABLE prices (
 		id integer PRIMARY KEY, band numeric(5,2), amount numeric(5,2),
-		wide numeric, bucket numeric(2,-3), active boolean, mirror numeric(6,3)
+		wide numeric, bucket numeric(2,-3), active boolean, mirror numeric(6,3),
+		peer_id integer REFERENCES peers(id)
 	)`);
 	for (const statement of generateDDL(definition.model))
 		database.exec(statement);
+	const peers = "INSERT INTO peers VALUES (1, '5.00'), (2, '500.00')";
+	await client.query(peers);
+	database.exec(peers);
 	const insert = database.prepare(
-		'INSERT INTO prices VALUES (?, ?, ?, ?, ?, ?, ?)',
+		'INSERT INTO prices VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
 	);
 	const mirrored = [
 		'1.000',
@@ -115,11 +125,12 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 	] as const) {
 		const [id, band, amount, wide, bucket, active] = row;
 		const mirror = mirrored[id - 1] ?? null;
+		const peer = id > 6 ? 2 : 1;
 		await client.query(
-			'INSERT INTO prices VALUES ($1, $2, $3, $4, $5, $6, $7)',
-			[...row, mirror],
+			'INSERT INTO prices VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+			[...row, mirror, peer],
 		);
-		insert.run(id, band, amount, wide, bucket, Number(active), mirror);
+		insert.run(id, band, amount, wide, bucket, Number(active), mirror, peer);
 	}
 	const pg = createOrm({
 		schema: definition,
@@ -294,6 +305,17 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		expect(
 			await read.columns(['id', scalar]).where(eq('id', 3)).all(),
 		).toStrictEqual([{ id: 3, selected: '1003.00' }]);
+		const positive = gt('amount', '100');
+		const largeTotal = read.where(positive).sum('amount').asExpr('large');
+		expect(
+			await read.columns(['id', largeTotal]).where(eq('id', 3)).all(),
+		).toStrictEqual([{ id: 3, large: '1999.98' }]);
+		expect(
+			await read.columns([sum('amount').filter(positive).as('large')]).all(),
+		).toStrictEqual([{ large: '1999.98' }]);
+		expect(
+			await ids.where(exists('peer', { where: positive })).all(),
+		).toStrictEqual(rows(7, 8));
 		const windows = read
 			.columns([
 				'id',
@@ -450,6 +472,13 @@ it('preserves exact decimal predicates, ordering and aggregate results on both e
 		],
 	] as const)
 		await expect(read.where(condition).all()).rejects.toThrow(message);
+	await expect(
+		sqlite
+			.select('prices')
+			.columns([sum('amount').as('total')])
+			.having(gt('total', param(null)))
+			.all(),
+	).rejects.toThrow('Comparison or ordering of decimal column "sum"');
 	expect(prepare).not.toHaveBeenCalled();
 });
 

@@ -445,6 +445,9 @@ function checkScalarRead(
 			qualifiers,
 			rootRange.id,
 			false,
+			undefined,
+			false,
+			scope.decimalReads,
 		);
 	}
 	const star = name === '*';
@@ -478,6 +481,7 @@ function checkCondition(
 	allowRelation = true,
 	subqueries?: SubqueryScope,
 	allowComputed = false,
+	decimalReads = subqueries?.decimalReads ?? false,
 ): void {
 	switch (condition.kind) {
 		case 'and':
@@ -491,6 +495,7 @@ function checkCondition(
 					allowRelation,
 					subqueries,
 					allowComputed,
+					decimalReads,
 				);
 			return;
 		case 'not':
@@ -502,6 +507,7 @@ function checkCondition(
 				allowRelation,
 				subqueries,
 				allowComputed,
+				decimalReads,
 			);
 			return;
 		case 'expression': {
@@ -568,6 +574,7 @@ function checkCondition(
 				allowRelation,
 				subqueries,
 				allowComputed,
+				decimalReads,
 			);
 			return;
 		}
@@ -607,7 +614,7 @@ function checkCondition(
 				return;
 			}
 			const declaration = resolveColumn(left);
-			if (subqueries?.decimalReads && condition.kind === 'in') {
+			if (decimalReads && condition.kind === 'in') {
 				const type = classifySqliteColumn(declaration);
 				if (type.kind === 'decimal' && type.scale !== undefined) {
 					checkDecimalCollation(declaration);
@@ -707,7 +714,7 @@ function checkCondition(
 					deferredRead('Expression in a comparison');
 				const other = resolveColumn(operand);
 				if (
-					subqueries?.decimalReads &&
+					decimalReads &&
 					operator !== 'isDistinctFrom' &&
 					classifySqliteColumn(declaration).kind === 'decimal' &&
 					classifySqliteColumn(other).kind === 'decimal'
@@ -732,7 +739,7 @@ function checkCondition(
 			)
 				return;
 			if (
-				subqueries?.decimalReads &&
+				decimalReads &&
 				classifySqliteColumn(declaration).kind === 'decimal' &&
 				(operator !== 'isDistinctFrom' || right.value === null)
 			) {
@@ -781,6 +788,7 @@ function checkCondition(
 					false,
 					nested,
 					nested !== undefined,
+					decimalReads,
 				);
 			if (condition.predicate)
 				checkCondition(
@@ -791,6 +799,7 @@ function checkCondition(
 					false,
 					nested,
 					nested !== undefined,
+					decimalReads,
 				);
 			return;
 		}
@@ -830,7 +839,7 @@ function checkCondition(
 						'Compare a binary-collated column or filter the values in your application.',
 					);
 				if (
-					subqueries?.decimalReads &&
+					decimalReads &&
 					classifySqliteColumn(declaration).kind === 'decimal'
 				)
 					return;
@@ -994,10 +1003,18 @@ function checkHaving(
 	ranges: ReadonlyMap<string, ResolvedRange>,
 	rootId: string,
 	checkGrouped: CheckGrouped,
+	decimalReads: boolean,
 ): void {
 	if (condition.kind === 'and' || condition.kind === 'or') {
 		for (const item of condition.conditions)
-			checkHaving(item, resolveColumn, ranges, rootId, checkGrouped);
+			checkHaving(
+				item,
+				resolveColumn,
+				ranges,
+				rootId,
+				checkGrouped,
+				decimalReads,
+			);
 		return;
 	}
 	if (condition.kind === 'not') {
@@ -1007,6 +1024,7 @@ function checkHaving(
 			ranges,
 			rootId,
 			checkGrouped,
+			decimalReads,
 		);
 		return;
 	}
@@ -1066,7 +1084,16 @@ function checkHaving(
 				)
 					deferredRead('Function in HAVING');
 				if (operand.filter)
-					checkCondition(operand.filter, resolveColumn, ranges, rootId, false);
+					checkCondition(
+						operand.filter,
+						resolveColumn,
+						ranges,
+						rootId,
+						false,
+						undefined,
+						false,
+						decimalReads,
+					);
 				continue;
 			}
 			const column = operand.kind === 'ref' ? operand.operand : operand;
@@ -1740,6 +1767,7 @@ function prepareSqliteRead(
 				if (value === null && operator === 'isDistinctFrom') return null;
 				if (
 					decimalReads &&
+					value !== null &&
 					operator !== 'isDistinctFrom' &&
 					sqliteDecimalAggregateName(aggregate.node) ===
 						sqliteDecimalAggregates.sum
@@ -1812,6 +1840,7 @@ function prepareSqliteRead(
 								ranges,
 								execution.rootRange.id,
 								checkGrouped,
+								decimalReads,
 							);
 						else if (
 							intentPath.endsWith('.filter') ||
@@ -1830,6 +1859,7 @@ function prepareSqliteRead(
 								false,
 								undefined,
 								!intentPath.endsWith('.filter'),
+								decimalReads && intentPath.endsWith('.filter'),
 							);
 					}
 				}

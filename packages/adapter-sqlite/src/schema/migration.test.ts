@@ -860,6 +860,11 @@ describe('SQLite migration', () => {
 			for (const [fixed, flexible, guidance] of [
 				["'1'", "'10'", `Write '1.00' to keep the value.`],
 				["'1.00'", "'1e1'", `Write '10' to keep the value.`],
+				[
+					"'999.995'",
+					"'10'",
+					'Applying the declared scale would round the value.',
+				],
 			] as const) {
 				for (const mode of ['check', 'apply'] as const) {
 					await expect(

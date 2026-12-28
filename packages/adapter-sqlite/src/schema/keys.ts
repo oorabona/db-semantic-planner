@@ -74,12 +74,16 @@ function defaultEncodingProblem(
 		if (type.kind === 'decimal' && observedSql === undefined) {
 			const literal = keyDefaultLiteral(sql) ?? signedDefaultExpression(sql);
 			const exact = encodeDecimal(literal, undefined, undefined);
-			const canonical = encodeDecimal(literal, type.precision, type.scale);
-			if (exact !== undefined && canonical !== undefined) {
-				if (sameDecimalValue(exact, canonical))
-					return `${reason} Write ${quoteText(canonical)} to keep the value.`;
+			const scaled = encodeDecimal(literal, undefined, type.scale);
+			if (
+				exact !== undefined &&
+				scaled !== undefined &&
+				!sameDecimalValue(exact, scaled)
+			)
 				return `${reason} Applying the declared scale would round the value.`;
-			}
+			const canonical = encodeDecimal(literal, type.precision, type.scale);
+			if (canonical !== undefined)
+				return `${reason} Write ${quoteText(canonical)} to keep the value.`;
 		}
 	} catch (error) {
 		return error instanceof Error ? error.message : String(error);
