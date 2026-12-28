@@ -371,8 +371,10 @@ test('executes and explains a three-leaf multiset with its original bindings in 
 		'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1 UNION ALL SELECT "contractors"."id" FROM "main"."contractors" WHERE "contractors"."id" = $2';
 	const right =
 		'SELECT "contractors"."id" FROM "main"."contractors" WHERE "contractors"."id" < $3';
-	const tagged = `SELECT "__dbsp_operand"."id" AS "__dbsp_set_value_0", 0 AS "__dbsp_set_side" FROM (${left}) AS "__dbsp_operand" UNION ALL SELECT "__dbsp_operand"."id" AS "__dbsp_set_value_0", 1 AS "__dbsp_set_side" FROM (${right}) AS "__dbsp_operand"`;
-	const numbered = `SELECT "__dbsp_set_value_0", "__dbsp_set_side", "row_number"() OVER (PARTITION BY "__dbsp_set_value_0", "__dbsp_set_side") AS "__dbsp_set_occurrence", "count"(*) FILTER (WHERE "__dbsp_set_side" = 1) OVER (PARTITION BY "__dbsp_set_value_0") AS "__dbsp_set_right_count" FROM (${tagged}) AS "__dbsp_tagged"`;
+	const ctes = `WITH "__dbsp_set_left"("__dbsp_set_value_0") AS (${left}), "__dbsp_set_right"("__dbsp_set_value_0") AS (${right})`;
+	const tagged =
+		'SELECT "__dbsp_set_value_0", 0 AS "__dbsp_set_side" FROM "__dbsp_set_left" UNION ALL SELECT "__dbsp_set_value_0", 1 AS "__dbsp_set_side" FROM "__dbsp_set_right"';
+	const numbered = `${ctes} SELECT "__dbsp_set_value_0", "__dbsp_set_side", "row_number"() OVER (PARTITION BY "__dbsp_set_value_0", "__dbsp_set_side") AS "__dbsp_set_occurrence", "count"(*) FILTER (WHERE "__dbsp_set_side" = 1) OVER (PARTITION BY "__dbsp_set_value_0") AS "__dbsp_set_right_count" FROM (${tagged}) AS "__dbsp_tagged"`;
 	const sql = `SELECT "__dbsp_set_value_0" AS "id" FROM (${numbered}) AS "__dbsp_numbered" WHERE "__dbsp_set_side" = 0 AND "__dbsp_set_occurrence" > "__dbsp_set_right_count" ORDER BY 1 ASC NULLS LAST LIMIT 2`;
 	const nativePrepare = database.prepare.bind(database);
 	const bindings = vi.fn();
@@ -1531,12 +1533,15 @@ test('orders exact left-arm names and applies equality rules only when rows are 
 			]),
 		)
 		.orderBy('id')
-		.limit(1);
+		.limit(2);
 	expect([joined.dump().sql, joined.dump().params]).toStrictEqual([
-		'SELECT "employees"."id", "employees"."score" FROM "main"."employees" JOIN "main"."contractors" AS "contractors" ON "employees"."score" = "contractors"."id" UNION ALL SELECT "id" AS "otherId", "score" AS "id" FROM "main"."contractors" WHERE "contractors"."id" = $1 ORDER BY 1 ASC NULLS LAST LIMIT 1',
+		'SELECT "employees"."id", "employees"."score" FROM "main"."employees" JOIN "main"."contractors" AS "contractors" ON "employees"."score" = "contractors"."id" UNION ALL SELECT "id" AS "otherId", "score" AS "id" FROM "main"."contractors" WHERE "contractors"."id" = $1 ORDER BY 1 ASC NULLS LAST LIMIT 2',
 		[1n],
 	]);
-	await expect(joined.all()).resolves.toStrictEqual([{ id: 1, score: 9 }]);
+	await expect(joined.all()).resolves.toStrictEqual([
+		{ id: 1, score: 9 },
+		{ id: 2, score: 3 },
+	]);
 	const repeated = read
 		.columns([exprRef('id').as('copy'), 'id'])
 		.where(eq('id', 2))
@@ -1552,6 +1557,21 @@ test('orders exact left-arm names and applies equality rules only when rows are 
 	await expect(
 		privateName.intersectAll(privateName).orderBy('__dbsp_set_side').all(),
 	).resolves.toStrictEqual([{ __dbsp_set_side: 1 }, { __dbsp_set_side: 2 }]);
+	const erasableName = read.columns([exprRef('id').as('true')]);
+	const secondErasableName = read
+		.columns([exprRef('id').as('FALSE')])
+		.where(eq('id', 1));
+	const common = erasableName.intersectAll(secondErasableName);
+	const remaining = erasableName.exceptAll(secondErasableName);
+	await expect(common.all()).resolves.toStrictEqual([{ true: 1 }]);
+	await expect(remaining.all()).resolves.toStrictEqual([{ true: 2 }]);
+	await expect(
+		secondErasableName.intersectAll(erasableName).all(),
+	).resolves.toStrictEqual([{ FALSE: 1 }]);
+	const matching = erasableName.where(eq('id', 1));
+	await expect(
+		matching.unionAll(matching).limit(1).intersectAll(secondErasableName).all(),
+	).resolves.toStrictEqual([{ true: 1 }]);
 	const rawDocuments = read.columns(['id', 'detail']);
 	const documents = rawDocuments
 		.where(eq('id', 2))
@@ -1593,7 +1613,10 @@ test('orders exact left-arm names and applies equality rules only when rows are 
 		"Cannot order a set operation by 'otherId'",
 	);
 	for (const query of [
-		rawDocuments.union(rawDocuments),
+		rawDocuments
+			.where(eq('id', 2))
+			.union(rawDocuments.where(eq('id', 1)))
+			.orderBy('id'),
 		rawDocuments.intersect(rawDocuments),
 		rawDocuments.except(rawDocuments),
 		rawDocuments.intersectAll(rawDocuments),
@@ -1677,6 +1700,16 @@ test('validates equality types and both written BETWEEN bounds before preparing'
 		['id', { lower: 1 }, 'Supply both lower and upper bounds'],
 		['id', { upper: 2 }, 'Supply both lower and upper bounds'],
 		[
+			'id',
+			{ lower: param(undefined), upper: 2 },
+			'Supply both lower and upper bounds',
+		],
+		[
+			'id',
+			{ lower: 1, upper: param(undefined) },
+			'Supply both lower and upper bounds',
+		],
+		[
 			'unscaled',
 			{ lower: '1.0', upper: '2.0' },
 			'compare them in your application',
@@ -1700,6 +1733,16 @@ test('validates equality types and both written BETWEEN bounds before preparing'
 		[null, 2n],
 	]);
 	await expect(explicitNull.all()).resolves.toStrictEqual([]);
+	const upperNull = read
+		.columns(['id'])
+		.where(
+			not({ ...range, field: 'id', value: { lower: 2, upper: param(null) } }),
+		);
+	expect([upperNull.dump().sql, upperNull.dump().params]).toStrictEqual([
+		'SELECT "employees"."id" FROM "main"."employees" WHERE NOT ("employees"."id" BETWEEN $1 AND $2)',
+		[2n, null],
+	]);
+	await expect(upperNull.all()).resolves.toStrictEqual([{ id: 1 }]);
 });
 
 test('lets SQLite enforce its compound SELECT term limit', async () => {
@@ -3489,6 +3532,8 @@ test('refuses declared non-binary collation only where the new compound and rang
 		{ note: 'ada' },
 	]);
 	const prepare = vi.spyOn(database, 'prepare');
+	const folded = read.columns([fn('coalesce', exprRef('label')).as('value')]);
+	const binaryAsValue = read.columns([exprRef('note').as('value')]);
 	for (const query of [
 		collated.union(binary),
 		binary.intersect(collated),
@@ -3496,6 +3541,9 @@ test('refuses declared non-binary collation only where the new compound and rang
 		combined.union(binary),
 		combined.orderBy('note'),
 		collated.unionAll(binary).orderBy('label'),
+		folded.union(binaryAsValue),
+		binaryAsValue.exceptAll(folded),
+		folded.unionAll(binaryAsValue).orderBy('value'),
 	])
 		await expect(query.all()).rejects.toThrow('with a non-binary collation');
 	await expect(

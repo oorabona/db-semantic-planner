@@ -2206,10 +2206,12 @@ it('matches native and emulated set operators with multiplicities and a whole-re
 		const right = orm
 			.select('contractors')
 			.columns([exprRef('value').as('renamed')]);
-		const tagged = `SELECT "__dbsp_operand"."value" AS "__dbsp_set_value_0", 0 AS "__dbsp_set_side" FROM (${liteLeft}) AS "__dbsp_operand" UNION ALL SELECT "__dbsp_operand"."renamed" AS "__dbsp_set_value_0", 1 AS "__dbsp_set_side" FROM (${liteRight}) AS "__dbsp_operand"`;
+		const ctes = `WITH "__dbsp_set_left"("__dbsp_set_value_0") AS (${liteLeft}), "__dbsp_set_right"("__dbsp_set_value_0") AS (${liteRight})`;
+		const tagged =
+			'SELECT "__dbsp_set_value_0", 0 AS "__dbsp_set_side" FROM "__dbsp_set_left" UNION ALL SELECT "__dbsp_set_value_0", 1 AS "__dbsp_set_side" FROM "__dbsp_set_right"';
 		const numberedColumns =
 			'SELECT "__dbsp_set_value_0", "__dbsp_set_side", "row_number"() OVER (PARTITION BY "__dbsp_set_value_0", "__dbsp_set_side") AS "__dbsp_set_occurrence", "count"(*) FILTER (WHERE "__dbsp_set_side" = 1) OVER (PARTITION BY "__dbsp_set_value_0") AS "__dbsp_set_right_count"';
-		const numbered = `${numberedColumns} FROM (${tagged}) AS "__dbsp_tagged"`;
+		const numbered = `${ctes} ${numberedColumns} FROM (${tagged}) AS "__dbsp_tagged"`;
 		const numberedLeft = `SELECT "__dbsp_set_value_0" AS "value" FROM (${numbered}) AS "__dbsp_numbered" WHERE "__dbsp_set_side" = 0 AND "__dbsp_set_occurrence"`;
 		for (const [query, operator, values, emulated] of [
 			[left.union(right), 'UNION', [1, 2, 3, null]],
@@ -2240,8 +2242,8 @@ it('matches native and emulated set operators with multiplicities and a whole-re
 			expect([dump.sql, dump.params]).toStrictEqual([`${body} ${order}`, []]);
 			await expect(sorted.all()).resolves.toStrictEqual(rowsFor(values));
 		}
-		const taggedReverse = `SELECT "__dbsp_operand"."renamed" AS "__dbsp_set_value_0", 0 AS "__dbsp_set_side" FROM (${liteRight}) AS "__dbsp_operand" UNION ALL SELECT "__dbsp_operand"."value" AS "__dbsp_set_value_0", 1 AS "__dbsp_set_side" FROM (${liteLeft}) AS "__dbsp_operand"`;
-		const reversed = `SELECT "__dbsp_set_value_0" AS "renamed" FROM (${numberedColumns} FROM (${taggedReverse}) AS "__dbsp_tagged") AS "__dbsp_numbered" WHERE "__dbsp_set_side" = 0 AND "__dbsp_set_occurrence"`;
+		const reversedCtes = `WITH "__dbsp_set_left"("__dbsp_set_value_0") AS (${liteRight}), "__dbsp_set_right"("__dbsp_set_value_0") AS (${liteLeft})`;
+		const reversed = `SELECT "__dbsp_set_value_0" AS "renamed" FROM (${reversedCtes} ${numberedColumns} FROM (${tagged}) AS "__dbsp_tagged") AS "__dbsp_numbered" WHERE "__dbsp_set_side" = 0 AND "__dbsp_set_occurrence"`;
 		for (const [query, operator, values, emulated] of [
 			[right.union(left), 'UNION', [1, 2, 3, null]],
 			[
@@ -2447,12 +2449,11 @@ it('matches compound equality for all positions, including Boolean and fixed-sca
 			'SELECT "employees"."id", "employees"."enabled", "employees"."name", "employees"."amount" FROM "main"."employees"';
 		const liteRight =
 			'SELECT "contractors"."id", "contractors"."enabled", "contractors"."name", "contractors"."amount" FROM "main"."contractors"';
-		const taggedColumns =
-			'SELECT "__dbsp_operand"."id" AS "__dbsp_set_value_0", "__dbsp_operand"."enabled" AS "__dbsp_set_value_1", "__dbsp_operand"."name" AS "__dbsp_set_value_2", "__dbsp_operand"."amount" AS "__dbsp_set_value_3"';
-		const tagged = `${taggedColumns}, 0 AS "__dbsp_set_side" FROM (${liteLeft}) AS "__dbsp_operand" UNION ALL ${taggedColumns}, 1 AS "__dbsp_set_side" FROM (${liteRight}) AS "__dbsp_operand"`;
 		const partition =
 			'"__dbsp_set_value_0", "__dbsp_set_value_1", "__dbsp_set_value_2", "__dbsp_set_value_3"';
-		const numbered = `SELECT ${partition}, "__dbsp_set_side", "row_number"() OVER (PARTITION BY ${partition}, "__dbsp_set_side") AS "__dbsp_set_occurrence", "count"(*) FILTER (WHERE "__dbsp_set_side" = 1) OVER (PARTITION BY ${partition}) AS "__dbsp_set_right_count" FROM (${tagged}) AS "__dbsp_tagged"`;
+		const ctes = `WITH "__dbsp_set_left"(${partition}) AS (${liteLeft}), "__dbsp_set_right"(${partition}) AS (${liteRight})`;
+		const tagged = `SELECT ${partition}, 0 AS "__dbsp_set_side" FROM "__dbsp_set_left" UNION ALL SELECT ${partition}, 1 AS "__dbsp_set_side" FROM "__dbsp_set_right"`;
+		const numbered = `${ctes} SELECT ${partition}, "__dbsp_set_side", "row_number"() OVER (PARTITION BY ${partition}, "__dbsp_set_side") AS "__dbsp_set_occurrence", "count"(*) FILTER (WHERE "__dbsp_set_side" = 1) OVER (PARTITION BY ${partition}) AS "__dbsp_set_right_count" FROM (${tagged}) AS "__dbsp_tagged"`;
 		const projected = `SELECT "__dbsp_set_value_0" AS "id", "__dbsp_set_value_1" AS "enabled", "__dbsp_set_value_2" AS "name", "__dbsp_set_value_3" AS "amount" FROM (${numbered}) AS "__dbsp_numbered" WHERE "__dbsp_set_side" = 0 AND "__dbsp_set_occurrence"`;
 		for (const [query, operator, comparison, rows] of [
 			[

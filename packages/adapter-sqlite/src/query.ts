@@ -9,6 +9,7 @@ import {
 	funcCall,
 	queryLocal,
 	sqlColumnRef,
+	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import {
@@ -769,9 +770,9 @@ function checkCondition(
 					!value ||
 					typeof value !== 'object' ||
 					!('lower' in value) ||
-					value.lower === undefined ||
+					unwrapIssuedParamIntent(value.lower) === undefined ||
 					!('upper' in value) ||
-					value.upper === undefined
+					unwrapIssuedParamIntent(value.upper) === undefined
 				) {
 					throw new InvalidOperationError(
 						'SQLite BETWEEN',
@@ -1095,10 +1096,21 @@ function prepareReadTargets(
 		const scalar = computed.output(item.val);
 		if (scalar) {
 			const output = item.name || scalar.name;
+			const fields = referenceFields(scalar.node);
+			const field = outputName(fields?.at(-1));
+			const collation =
+				field === undefined
+					? undefined
+					: column(field, outputName(fields?.at(-2))).column.collation;
 			outputs.push({
 				kind: 'value',
 				output,
-				column: { name: output, type: scalar.type, nullable: true },
+				column: {
+					name: output,
+					type: scalar.type,
+					nullable: true,
+					...(collation !== undefined && { collation }),
+				},
 				computed: 'expression',
 			});
 			return { ResTarget: { ...item, val: scalar.node } };

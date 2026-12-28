@@ -202,36 +202,43 @@ function multiset(
 	right: Operand,
 	op: 'intersect' | 'except',
 ): SqlNode {
+	distinctNames(left.outputs);
+	distinctNames(right.outputs);
 	const columns = left.outputs.map(({ output }, index) => ({
 		visible: queryLocal(output.output),
-		key: sqlColumnRef(queryLocal(`__dbsp_set_value_${index}`)),
+		keyName: `__dbsp_set_value_${index}`,
 	}));
-	const keys = columns.map(({ key }) => key);
+	const keys = columns.map(({ keyName }) => sqlColumnRef(queryLocal(keyName)));
 	const sideName = queryLocal('__dbsp_set_side');
 	const occurrence = queryLocal('__dbsp_set_occurrence');
 	const rightCount = queryLocal('__dbsp_set_right_count');
 	const side = sqlColumnRef(sideName);
-	const tag = (operand: Operand, value: number): SqlNode => {
-		distinctNames(operand.outputs);
-		const alias = '__dbsp_operand';
-		return selectStmt({
+	const leftName = '__dbsp_set_left';
+	const rightName = '__dbsp_set_right';
+	// SQLite can rename valid output names such as "true" in derived queries.
+	// Name the operand columns explicitly before reading them by position.
+	const operandCte = (name: string, operand: Operand): SqlNode => ({
+		CommonTableExpr: {
+			ctename: name,
+			aliascolnames: columns.map(({ keyName }) => ({
+				String: { sval: keyName },
+			})),
+			ctequery: operand.ast,
+		},
+	});
+	const tag = (source: string, value: number): SqlNode =>
+		selectStmt({
 			targetList: [
-				...operand.outputs.map(({ output }, index) =>
-					sqlResTarget(
-						sqlColumnRef(queryLocal(output.output), queryLocal(alias)),
-						queryLocal(`__dbsp_set_value_${index}`),
-					),
-				),
+				...keys.map((key) => sqlResTarget(key)),
 				sqlResTarget(integer(value), sideName),
 			],
-			from: [derived(operand.ast, alias)],
+			from: [{ RangeVar: { relname: source } }],
 		});
-	};
 	const tagged = setOperationStatement(
 		'union',
 		true,
-		tag(left, 0),
-		tag(right, 1),
+		tag(leftName, 0),
+		tag(rightName, 1),
 	);
 	const numbered = selectStmt({
 		targetList: [
@@ -259,9 +266,14 @@ function multiset(
 			),
 		],
 		from: [derived(tagged, '__dbsp_tagged')],
+		withClause: {
+			ctes: [operandCte(leftName, left), operandCte(rightName, right)],
+		},
 	});
 	return selectStmt({
-		targetList: columns.map(({ key, visible }) => sqlResTarget(key, visible)),
+		targetList: columns.map(({ keyName, visible }) =>
+			sqlResTarget(sqlColumnRef(queryLocal(keyName)), visible),
+		),
 		from: [derived(numbered, '__dbsp_numbered')],
 		where: {
 			BoolExpr: {
