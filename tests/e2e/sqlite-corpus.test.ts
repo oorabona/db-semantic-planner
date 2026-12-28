@@ -823,7 +823,10 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 	const definition = schema({ employees: { id: 'integer' } });
 	const pg = createOrm({
 		schema: definition,
-		adapter: createPgAdapter(client, { borrowedClient: true }),
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			managedTransactions: true,
+		}),
 	});
 	const lite = createOrm({
 		schema: definition,
@@ -865,6 +868,7 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 				exprRef('chosen.label').as('label'),
 				exprRef('requested.ord').as('ord'),
 			])
+			.where(eq('chosen.label', 'Cid'))
 			.orderBy('requested.ord');
 	const pgSource =
 		'(SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS bigint[])) AS wide, pg_catalog.unnest(CAST($3 AS numeric[])) AS amount, pg_catalog.unnest(CAST($4 AS jsonb[])) AS document, pg_catalog.unnest(CAST($5 AS bytea[])) AS bytes, pg_catalog.unnest(CAST($6 AS date[])) AS hired, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS integer[])), pg_catalog.cardinality(CAST($2 AS bigint[])), pg_catalog.cardinality(CAST($3 AS numeric[])), pg_catalog.cardinality(CAST($4 AS jsonb[])), pg_catalog.cardinality(CAST($5 AS bytea[])), pg_catalog.cardinality(CAST($6 AS date[])))) AS g ORDER BY g)) AS ord) AS requested';
@@ -881,17 +885,14 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 	const sqliteParameters = [
 		'[["1","9223372036854775807","1.00","{\\"note\\":\\"Ada\\"}","00ff","2026-01-02"],["2",null,null,"null",null,null],["3",null,null,null,null,null]]',
 	];
+	const sqliteSql = `SELECT "requested".* FROM ${sqliteSource} ORDER BY "requested"."ord" ASC NULLS LAST`;
 	for (const [orm, sql, parameters] of [
 		[
 			pg,
 			`SELECT requested.* FROM ${pgSource} ORDER BY requested.ord ASC`,
 			pgParameters,
 		],
-		[
-			lite,
-			`SELECT "requested".* FROM ${sqliteSource} ORDER BY "requested"."ord" ASC NULLS LAST`,
-			sqliteParameters,
-		],
+		[lite, sqliteSql, sqliteParameters],
 	] as const) {
 		expect(
 			await orm.from(batch).columns(['id']).where(isNull('document')).all(),
@@ -899,7 +900,7 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 		const query = orm.from(batch).orderBy('requested.ord');
 		const dump = query.dump();
 		expect([dump.sql, dump.params]).toStrictEqual([sql, parameters]);
-		expect(await query.all()).toStrictEqual([
+		const expected = [
 			{
 				id: 1,
 				wide: 9223372036854775807n,
@@ -927,24 +928,50 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 				hired: null,
 				ord: 3n,
 			},
-		]);
+		];
+		expect(await query.all()).toStrictEqual(expected);
+		const streamed = [];
+		const onStart = vi.fn();
+		for await (const row of query.stream({ chunkSize: 2, onStart }))
+			streamed.push(row);
+		expect(streamed).toStrictEqual(expected);
+		expect(onStart).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ sql, params: parameters }),
+		);
+		const empty = orm.from(batch).columns(['id']).where(eq('id', 99)).stream();
+		expect(await empty.next()).toStrictEqual({ done: true, value: undefined });
 	}
 	const pgJoin = lookup(pg);
 	const liteJoin = lookup(lite);
-	expect([pgJoin.dump().sql, pgJoin.dump().params]).toStrictEqual([
-		`SELECT requested.id AS id, chosen.id AS "wideId", chosen.label AS label, requested.ord AS ord FROM ${pgSource} JOIN (SELECT pg_catalog.unnest(CAST($7 AS bigint[])) AS id, pg_catalog.unnest(CAST($8 AS text[])) AS label) AS chosen ON requested.id = chosen.id ORDER BY requested.ord ASC`,
-		[...pgParameters, [1n, 3n], ['Ada', 'Cid']],
-	]);
-	expect([liteJoin.dump().sql, liteJoin.dump().params]).toStrictEqual([
-		`SELECT "requested"."id" AS "id", "chosen"."id" AS "wideId", "chosen"."label" AS "label", "requested"."ord" AS "ord" FROM ${sqliteSource} JOIN (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($2) AS "__dbsp_batch_rows") AS "chosen" ON "requested"."id" = "chosen"."id" ORDER BY "requested"."ord" ASC NULLS LAST`,
-		[...sqliteParameters, '[["1","Ada"],["3","Cid"]]'],
-	]);
-	const expected = [
-		{ id: 1, wideId: 1n, label: 'Ada', ord: 1n },
-		{ id: 3, wideId: 3n, label: 'Cid', ord: 3n },
+	const pgJoinSql = `SELECT requested.id AS id, chosen.id AS "wideId", chosen.label AS label, requested.ord AS ord FROM ${pgSource} JOIN (SELECT pg_catalog.unnest(CAST($8 AS bigint[])) AS id, pg_catalog.unnest(CAST($9 AS text[])) AS label) AS chosen ON requested.id = chosen.id WHERE chosen.label = $7 ORDER BY requested.ord ASC`;
+	const sqliteJoinSql = `SELECT "requested"."id" AS "id", "chosen"."id" AS "wideId", "chosen"."label" AS "label", "requested"."ord" AS "ord" FROM ${sqliteSource} JOIN (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($3) AS "__dbsp_batch_rows") AS "chosen" ON "requested"."id" = "chosen"."id" WHERE "chosen"."label" = $2 ORDER BY "requested"."ord" ASC NULLS LAST`;
+	const sqliteJoinParameters = [
+		...sqliteParameters,
+		'Cid',
+		'[["1","Ada"],["3","Cid"]]',
 	];
-	expect(await pgJoin.all()).toStrictEqual(expected);
-	expect(await liteJoin.all()).toStrictEqual(expected);
+	const expected = [{ id: 3, wideId: 3n, label: 'Cid', ord: 3n }];
+	for (const [joined, sql, params] of [
+		[pgJoin, pgJoinSql, [...pgParameters, 'Cid', [1n, 3n], ['Ada', 'Cid']]],
+		[liteJoin, sqliteJoinSql, sqliteJoinParameters],
+	] as const) {
+		expect([joined.dump().sql, joined.dump().params]).toStrictEqual([
+			sql,
+			params,
+		]);
+		expect(await joined.all()).toStrictEqual(expected);
+		const streamed = [];
+		const onStart = vi.fn();
+		for await (const row of joined.stream({ chunkSize: 1, onStart }))
+			streamed.push(row);
+		expect(streamed).toStrictEqual(expected);
+		expect(onStart).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ sql, params }),
+		);
+	}
+	await expect(
+		pgJoin.stream({ signal: AbortSignal.abort() }).next(),
+	).rejects.toThrow('stream() does not support signal');
 });
 
 it.each([

@@ -4,6 +4,7 @@ import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
 import type {
 	Adapter,
 	AdapterCapabilities,
+	AdapterTypedStreamOptions,
 	BatchUpdateIntent,
 	CompiledNqlQuery,
 	CompiledQuery,
@@ -39,6 +40,7 @@ import { type SqliteReadProjection, sqliteWildcardGuard } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { compileSqliteSetOperation } from './set-operations.js';
+import { streamSqliteRows, validateSqliteStreamOptions } from './stream.js';
 import type { SqliteValue } from './values/encode.js';
 import { SqliteWorkerPort } from './worker-port.js';
 import { compileSqliteWrite } from './write.js';
@@ -56,7 +58,7 @@ type BoundStatement = {
 const capabilities: AdapterCapabilities = {
 	supportsReturning: true,
 	supportsSchemas: false,
-	supportsStreaming: false,
+	supportsStreaming: true,
 	supportsTransactions: true,
 	supportsTransactionOptions: true,
 	supportsRecursiveCTE: false,
@@ -289,8 +291,38 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return row;
 	}
 
-	stream<T>(): AsyncIterableIterator<T> {
-		return deferredWrite('Streaming');
+	validateStreamOptions(options: AdapterTypedStreamOptions | undefined): void {
+		validateSqliteStreamOptions(options);
+	}
+
+	stream<T>(
+		query: CompiledQuery<T>,
+		options?: AdapterTypedStreamOptions,
+	): AsyncIterableIterator<T> {
+		this.validateStreamOptions(options);
+		const connection = this.requireConnection();
+		const prepared = this.statements.get(query);
+		if (
+			prepared?.kind !== 'read' ||
+			prepared.issuer !== this.issuer ||
+			!prepared.projection
+		)
+			throw new Error(
+				'SQLite stream() requires a read compiled by this adapter.',
+			);
+		const wildcardGuard = sqliteWildcardGuard(prepared.projection);
+		return streamSqliteRows<T>(
+			connection,
+			this.scope,
+			{
+				sql: query.sql,
+				parameters: prepared.parameters,
+				...(wildcardGuard && { wildcardGuard }),
+			},
+			prepared.projection,
+			prepared.lockTable,
+			options,
+		);
 	}
 
 	async executeRaw<T>(

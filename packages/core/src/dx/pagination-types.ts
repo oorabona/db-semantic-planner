@@ -18,8 +18,7 @@ import type { Dump } from '../adapter.js';
 export interface StreamOptions extends TransactionBeginOptions {
 	/**
 	 * Number of rows to fetch per batch from the database.
-	 * Only affects PostgreSQL with pg-cursor configured.
-	 * @default 100
+	 * The adapter determines the default and any maximum batch size.
 	 */
 	readonly chunkSize?: number;
 
@@ -29,8 +28,8 @@ export interface StreamOptions extends TransactionBeginOptions {
 	 */
 	readonly onStart?: (dump: Dump) => void;
 
-	/** AbortSignal is intentionally unsupported by stream-owned transactions. */
-	readonly signal?: never;
+	/** Stop the typed read and release its resources on adapters that accept a signal. */
+	readonly signal?: AbortSignal;
 }
 
 /**

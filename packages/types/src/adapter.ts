@@ -429,6 +429,12 @@ export interface AdapterStreamOptions extends TransactionBeginOptions {
 	readonly signal?: never;
 }
 
+/** Options for a typed read stream. Adapters validate the options they accept. */
+export interface AdapterTypedStreamOptions
+	extends Omit<AdapterStreamOptions, 'signal'> {
+	readonly signal?: AbortSignal;
+}
+
 /**
  * Alias mode for included relation columns.
  *
@@ -754,10 +760,17 @@ export interface ExplainReadOptions {
  * Streaming adapter - can stream query results.
  */
 export interface StreamingAdapter extends BaseAdapter {
+	/**
+	 * Validate typed stream options before preparing the stream or invoking
+	 * query hooks. Adapters implementing this method participate in typed
+	 * stream cancellation, including closure while a query hook is pending.
+	 */
+	validateStreamOptions?(options: AdapterTypedStreamOptions | undefined): void;
+
 	/** Stream query results as an async iterable iterator. */
 	stream<T>(
 		query: CompiledQuery<T>,
-		options?: AdapterStreamOptions,
+		options?: AdapterTypedStreamOptions,
 	): AsyncIterableIterator<T>;
 }
 
