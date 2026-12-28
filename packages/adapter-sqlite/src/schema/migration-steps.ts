@@ -1,6 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { OrmOf, SchemaDefinition } from '@dbsp/core';
-import { migrationObjects, RECEIPT_TABLE } from './migration-plan.js';
+import {
+	migrationObjects,
+	RECEIPT_TABLE,
+	triggerOwnsMainTable,
+} from './migration-plan.js';
 import {
 	type SqliteMigrateApplicationStep,
 	type SqliteMigratePlannedStep,
@@ -33,11 +37,7 @@ function readReceipts(database: DatabaseSync): Map<string, string> | undefined {
 	if (
 		object.type !== 'table' ||
 		object.sql !== STORED_SQL ||
-		objects.some(
-			(entry) =>
-				entry.type === 'trigger' &&
-				sqliteName(entry.tbl_name) === RECEIPT_TABLE,
-		)
+		objects.some((entry) => triggerOwnsMainTable(entry, RECEIPT_TABLE))
 	)
 		conflict(
 			`SQLite ${quoteIdentifier(RECEIPT_TABLE)} is reserved for migration receipts. Move the conflicting definition before migrating.`,
@@ -192,7 +192,10 @@ export async function applyApplicationSteps<T extends SchemaDefinition>(
 	tx: OrmOf<T>,
 	receipts: ReturnType<typeof migrationReceipts<T>>,
 	steps: readonly Step<T>[],
-	writeReceipt: (step: Step<T>) => Promise<void>,
+	writes: {
+		beforeWrite: () => Promise<void>;
+		writeReceipt: (step: Step<T>) => Promise<void>;
+	},
 ): Promise<string[]> {
 	const applied: string[] = [];
 	for (const step of steps) {
@@ -202,6 +205,7 @@ export async function applyApplicationSteps<T extends SchemaDefinition>(
 				: (await inspectStep(database, tx, step)) === 'healthy'
 		)
 			continue;
+		await writes.beforeWrite();
 		try {
 			await tx.transaction(async (scoped) => step.apply(scoped as OrmOf<T>));
 		} catch (cause) {
@@ -215,7 +219,7 @@ export async function applyApplicationSteps<T extends SchemaDefinition>(
 				step.id,
 				new Error('The condition is still unhealthy after repair.'),
 			);
-		await writeReceipt(step);
+		await writes.writeReceipt(step);
 		applied.push(`application-step:${step.id}`);
 	}
 	return applied;

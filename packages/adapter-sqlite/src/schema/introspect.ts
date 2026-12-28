@@ -187,6 +187,10 @@ function pragma<Row>(
 	return undefined;
 }
 
+export function sqliteNativeTables(database: DatabaseSync) {
+	return pragma<TableRow>(database, 'table_list');
+}
+
 function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 	const objects: SqliteCatalogueObject[] = [];
 	const sql = new Map<string, string>();
@@ -233,7 +237,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			...new Set(rows.map((row) => row.table)),
 		]);
 	}
-	const nativeTables = pragma<TableRow>(database, 'table_list');
+	const nativeTables = sqliteNativeTables(database);
 	const tables = new Map<string, TableIR>();
 	const keyTables = new Map<string, TableIR>();
 	const sqlite = new Map<string, SqliteTableFacts>();

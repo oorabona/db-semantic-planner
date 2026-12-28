@@ -51,7 +51,7 @@ function tokenize(sql: string): Token[] {
 	while (offset < sql.length) {
 		const start = offset;
 		const character = sql.charAt(offset);
-		if (/[\t\n\f\r ]/.test(character)) {
+		if (character === '\uFEFF' || /[\t\n\f\r ]/.test(character)) {
 			offset++;
 			continue;
 		}
@@ -184,6 +184,39 @@ export function sqlMentionsName(sql: string, name: string): boolean {
 	return tokenize(sql).some(
 		(token) => token.kind !== 'punctuation' && sqliteName(token.value) === key,
 	);
+}
+
+export function sqlUsesIndex(sql: string, name: string): boolean {
+	const tokens = tokenize(sql);
+	const key = sqliteName(name);
+	return tokens.some((token, index) => {
+		const identifier = tokens[index + 2];
+		return (
+			word(token, 'indexed') &&
+			word(tokens[index + 1], 'by') &&
+			identifier !== undefined &&
+			identifier.kind !== 'punctuation' &&
+			sqliteName(identifier.value) === key
+		);
+	});
+}
+
+/** Prove an explicitly qualified trigger owner and isolate its WHEN/body SQL. */
+export function qualifiedTriggerOwner(sql: string, table: string) {
+	const tokens = tokenize(sql);
+	const key = sqliteName(table);
+	for (let index = 0; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (word(token, 'when') || word(token, 'begin')) break;
+		if (!word(token, 'on') || !punctuation(tokens[index + 2], '.')) continue;
+		const schema = tokens[index + 1];
+		const target = tokens[index + 3];
+		if (schema && target && sqliteName(target.value) === key)
+			return {
+				schema: sqliteName(schema.value),
+				suffix: sql.slice(target.end),
+			};
+	}
 }
 
 export function tableColumnDefinitions(

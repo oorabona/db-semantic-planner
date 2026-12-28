@@ -6,6 +6,7 @@ import {
 	introspect,
 	primaryColumns,
 	type SqliteIntrospectedModel,
+	sqliteNativeTables,
 } from './introspect.js';
 import {
 	type SqliteMigrateDdlStep,
@@ -14,11 +15,13 @@ import {
 	type SqliteMigrationLoss,
 } from './migration-types.js';
 import {
+	qualifiedTriggerOwner,
 	quoteIdentifier,
 	quoteText,
 	readTableSql,
 	sqliteName,
 	sqlMentionsName,
+	sqlUsesIndex,
 	tableColumnDefinitions,
 } from './sql.js';
 
@@ -42,6 +45,7 @@ interface ColumnRemoval {
 
 interface NativeStep extends SqliteMigrateDdlStep {
 	readonly needsEmptyTable?: true;
+	readonly selfRestrictions?: readonly string[];
 }
 
 export interface NativePlan {
@@ -185,6 +189,23 @@ function columnRemovals(
 		if (definition === undefined)
 			rebuild(table, 'could not read the removed column definition', column);
 		const checks = readTableSql(`CREATE TABLE t (${definition})`).checks;
+		const retainedChecks = readTableSql(facts.sql).checks;
+		for (const removed of checks) {
+			const match = retainedChecks.findIndex(
+				(check) =>
+					check.name === removed.name &&
+					check.expression === removed.expression,
+			);
+			if (match !== -1) retainedChecks.splice(match, 1);
+		}
+		for (const check of retainedChecks) {
+			if (sqlMentionsName(check.expression.slice('CHECK ('.length, -1), column))
+				dependent(
+					table,
+					check.name ?? column,
+					`Retained SQLite CHECK ${quoteIdentifier(check.name ?? column)} refers to ${quoteIdentifier(column)}. Change the constraint before removing the column.`,
+				);
+		}
 		for (const check of checks) {
 			const expression = check.expression.slice('CHECK ('.length, -1);
 			if (
@@ -241,16 +262,56 @@ function verifyTableDependencies(
 			dropping.has(sqliteName(object.tbl_name))
 		)
 			continue;
+		const owner =
+			object.type === 'trigger' && object.sql
+				? qualifiedTriggerOwner(object.sql, object.tbl_name)
+				: undefined;
 		if (
 			object.sql === null ||
-			(object.type === 'trigger' &&
-				sqliteName(object.tbl_name) === sqliteName(table)) ||
-			sqlMentionsName(object.sql, table)
+			triggerOwnsMainTable(object, table) ||
+			sqlMentionsName(owner?.suffix ?? object.sql, table)
 		)
 			dependent(
 				table,
 				object.name,
 				`Cannot prove that SQLite ${object.scope} ${object.type} ${quoteIdentifier(object.name)} survives the change to ${quoteIdentifier(table)}. Move the dependent definition in a separate migration.`,
+			);
+	}
+}
+
+export function triggerOwnsMainTable(
+	object: CatalogObject,
+	table: string,
+): boolean {
+	if (
+		object.type !== 'trigger' ||
+		sqliteName(object.tbl_name) !== sqliteName(table)
+	)
+		return false;
+	if (object.scope === 'main' || object.sql === null) return true;
+	const owner = qualifiedTriggerOwner(object.sql, object.tbl_name);
+	return owner === undefined || owner.schema === 'main';
+}
+
+function verifyIndexDependencies(
+	objects: readonly CatalogObject[],
+	table: string,
+	index: string,
+	dropping: ReadonlySet<string>,
+) {
+	for (const object of objects) {
+		if (object.type !== 'view' && object.type !== 'trigger') continue;
+		if (
+			object.type === 'trigger' &&
+			object.scope === 'main' &&
+			dropping.has(sqliteName(object.tbl_name))
+		)
+			continue;
+		if (object.sql === null || sqlUsesIndex(object.sql, index))
+			dependent(
+				table,
+				object.name,
+				`SQLite ${object.type} ${quoteIdentifier(object.name)} may require index ${quoteIdentifier(index)}. Change the dependent definition before retiring or replacing the index.`,
 			);
 	}
 }
@@ -328,6 +389,9 @@ function verifyColumnReferences(
 	const primary = primaryColumns(table).some(
 		(name) => sqliteName(name) === column,
 	);
+	const parentColumns = new Set(
+		table.columns.map(({ name }) => sqliteName(name)),
+	);
 	for (const [source, targets] of observed.foreignKeyReferences) {
 		if (dropping.has(sqliteName(source))) continue;
 		if (targets && !targets.some((target) => sqliteName(target) === key))
@@ -336,17 +400,22 @@ function verifyColumnReferences(
 			const keys = database
 				.prepare(`PRAGMA main.foreign_key_list(${quoteText(source)})`)
 				.all();
-			if (
-				!keys.some(
-					(fk) =>
-						typeof fk.table === 'string' &&
-						sqliteName(fk.table) === key &&
-						(fk.to === null
-							? primary
-							: typeof fk.to === 'string' && sqliteName(fk.to) === column),
-				)
-			)
-				continue;
+			let referenced = false;
+			for (const fk of keys) {
+				if (typeof fk.table !== 'string' || sqliteName(fk.table) !== key)
+					continue;
+				if (typeof fk.to === 'string' && !parentColumns.has(sqliteName(fk.to)))
+					dependent(
+						removed.table,
+						source,
+						`SQLite table ${quoteIdentifier(source)} references unknown parent column ${quoteIdentifier(fk.to)} on ${quoteIdentifier(removed.table)}.`,
+					);
+				referenced ||=
+					fk.to === null
+						? primary
+						: typeof fk.to === 'string' && sqliteName(fk.to) === column;
+			}
+			if (!referenced) continue;
 		}
 		dependent(
 			removed.table,
@@ -409,6 +478,11 @@ export function planNativeMigration(
 	const retained = unmanaged
 		.filter(([key]) => !dropping.has(key))
 		.map(([, object]) => object.name);
+	const shadows = new Set(
+		(sqliteNativeTables(database) ?? [])
+			.filter(({ type }) => type === 'shadow')
+			.map(({ name }) => sqliteName(name)),
+	);
 	const diff = compareSqliteCatalogue(model, observed, [
 		...retained,
 		RECEIPT_TABLE,
@@ -466,6 +540,7 @@ export function planNativeMigration(
 						'SQLite migration could not verify the index definition for removal.',
 						object,
 					);
+				verifyIndexDependencies(objects, table, lost.name, dropping);
 				indexDrops.push({
 					kind,
 					table,
@@ -513,6 +588,22 @@ export function planNativeMigration(
 					field.name,
 				);
 			const definition = addColumnDefinition(table, field);
+			const facts = observed.sqlite.get(table);
+			if (
+				facts?.sql &&
+				!facts.withoutRowid &&
+				['rowid', '_rowid_', 'oid'].includes(sqliteName(field.name))
+			) {
+				const check = readTableSql(facts.sql).checks.find(({ expression }) =>
+					sqlMentionsName(expression, field.name),
+				);
+				if (check)
+					dependent(
+						table,
+						check.name ?? field.name,
+						`Adding ${quoteIdentifier(field.name)} would change a retained SQLite rowid CHECK. Change the constraint before adding the column.`,
+					);
+			}
 			if (
 				observed.sqlite.get(table)?.strict &&
 				!['int', 'integer', 'real', 'text', 'blob', 'any'].includes(
@@ -603,11 +694,22 @@ export function planNativeMigration(
 					? [{ type, table, name, definition: sql }]
 					: [],
 		);
+		const selfRestrictions = (observed.tables.get(table)?.foreignKeys ?? [])
+			.filter(
+				(key) =>
+					sqliteName(key.references.table) === sqliteName(table) &&
+					key.onDelete === 'RESTRICT',
+			)
+			.map(
+				(key) =>
+					`FOREIGN KEY (${key.columns.map(quoteIdentifier).join(', ')}) REFERENCES ${quoteIdentifier(table)} (${key.references.columns.map(quoteIdentifier).join(', ')}) ON DELETE RESTRICT`,
+			);
 		removals.push({
 			kind: 'drop_table',
 			table,
 			sql: `DROP TABLE ${mainAddress(table)};`,
 			losses,
+			...(selfRestrictions.length > 0 && { selfRestrictions }),
 		});
 	}
 	for (const removed of columns) {
@@ -622,7 +724,11 @@ export function planNativeMigration(
 			losses: [{ type: 'column', table, name: column, definition }],
 		});
 	}
-	return { ordinary, removals, unmanagedTables: retained };
+	return {
+		ordinary,
+		removals,
+		unmanagedTables: retained.filter((name) => !shadows.has(sqliteName(name))),
+	};
 }
 
 function isEmpty(database: DatabaseSync, table: string): boolean {
@@ -645,10 +751,17 @@ export function executeNativeStep(
 	try {
 		database.exec(step.sql);
 	} catch (cause) {
+		// SQLite implements RESTRICT with an internal trigger (extended code 1811).
+		const code =
+			cause instanceof Error && 'errcode' in cause ? cause.errcode : undefined;
+		const foreignKey =
+			step.selfRestrictions && (code === 787 || code === 1811)
+				? step.selfRestrictions.join(', ')
+				: undefined;
 		throw new SqliteMigrateRefusalError(
 			'migration-failed',
-			`SQLite ${step.kind} failed on ${quoteIdentifier(step.table)}: ${cause instanceof Error ? cause.message : String(cause)}`,
-			{ table: step.table, object: step.column ?? step.object },
+			`SQLite ${step.kind} failed on ${quoteIdentifier(step.table)}: ${cause instanceof Error ? cause.message : String(cause)}${foreignKey ? ` (${foreignKey})` : ''}`,
+			{ table: step.table, object: foreignKey ?? step.column ?? step.object },
 			{ cause },
 		);
 	}
@@ -656,6 +769,7 @@ export function executeNativeStep(
 
 export function publicDdlStep({
 	needsEmptyTable: _precondition,
+	selfRestrictions: _restrictions,
 	...step
 }: NativeStep): SqliteMigrateDdlStep {
 	return step;

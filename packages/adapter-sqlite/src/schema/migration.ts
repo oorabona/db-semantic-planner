@@ -4,9 +4,14 @@ import {
 	createOrm,
 	ModelIRImpl,
 	type OrmOf,
+	type Schema,
 	type SchemaDefinition,
 } from '@dbsp/core';
-import { readForeignKeyName, recordForeignKeyName } from '@dbsp/core/internal';
+import {
+	copyDefaultFilters,
+	readForeignKeyName,
+	recordForeignKeyName,
+} from '@dbsp/core/internal';
 import type { ModelIR } from '@dbsp/types';
 import { createScopedSqliteAdapter } from '../adapter.js';
 import { borrowSqliteConnection } from '../connection.js';
@@ -273,7 +278,7 @@ export function migrateSqlite<T extends SchemaDefinition>(
 export function migrateSqlite<T extends SchemaDefinition>(
 	database: DatabaseSync,
 	program: SqliteMigrateProgram<T>,
-	options: SqliteMigrateOptions,
+	options?: SqliteMigrateOptions,
 ): Promise<SqliteMigrateCheckResult | SqliteMigrateResult>;
 export async function migrateSqlite<T extends SchemaDefinition>(
 	database: DatabaseSync,
@@ -313,7 +318,19 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 	const before = steps.filter(({ phase }) => phase === 'before-generated-ddl');
 	const after = steps.filter(({ phase }) => phase === 'after-generated-ddl');
 	const check = admitted.mode === 'check';
-	const schema = { ...program.schema, model };
+	const {
+		tables: _liveTableReferences,
+		defaultFilters,
+		...sourceSchema
+	} = program.schema;
+	// Let createOrm build the table references from the captured model.
+	const schema = {
+		...sourceSchema,
+		model,
+		...(defaultFilters && {
+			defaultFilters: copyDefaultFilters(defaultFilters),
+		}),
+	} as Schema<T>;
 	try {
 		const connection = borrowSqliteConnection(database);
 		return await connection.transaction(
@@ -377,7 +394,12 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 						'destructive-plan-not-accepted',
 						'This SQLite migration removes data. Run in check mode and pass its current planDigest as acceptedPlanDigest.',
 					);
-				await execute(() => assertSafeWrite(database));
+				let writeAdmitted = false;
+				const beforeWrite = async () => {
+					if (writeAdmitted) return;
+					await execute(() => assertSafeWrite(database));
+					writeAdmitted = true;
+				};
 				const writeReceipt = (step: SqliteMigrateApplicationStep<T>) =>
 					execute(() => receipts.write(step));
 				const applied = await applyApplicationSteps(
@@ -385,25 +407,32 @@ export async function migrateSqlite<T extends SchemaDefinition>(
 					tx,
 					receipts,
 					before,
-					writeReceipt,
+					{ beforeWrite, writeReceipt },
 				);
 				const apply = async (changes: NativePlan['ordinary']) => {
 					for (const step of changes) {
+						await beforeWrite();
 						await execute(() => executeNativeStep(database, step));
-						applied.push(
-							`${step.kind}:${step.table}${step.column || step.object ? `.${step.column ?? step.object}` : ''}`,
-						);
+						const names = [
+							step.table,
+							...[step.column ?? step.object].filter(
+								(name) => name !== undefined,
+							),
+						];
+						const address = names
+							.map((name) =>
+								/^[\w]+$/.test(name) ? name : quoteIdentifier(name),
+							)
+							.join('.');
+						applied.push(`${step.kind}:${address}`);
 					}
 				};
 				await apply(ordinary);
 				applied.push(
-					...(await applyApplicationSteps(
-						database,
-						tx,
-						receipts,
-						after,
+					...(await applyApplicationSteps(database, tx, receipts, after, {
+						beforeWrite,
 						writeReceipt,
-					)),
+					})),
 				);
 				await apply(removals);
 				if (applied.length === 0)

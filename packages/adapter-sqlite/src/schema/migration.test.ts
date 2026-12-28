@@ -10,6 +10,7 @@ import {
 	migrateSqlite,
 	openSqliteDatabase,
 	type SqliteMigrateApplicationStep,
+	type SqliteMigrateOptions,
 	type SqliteMigrateProgram,
 	SqliteMigrateRefusalError,
 } from '../index.js';
@@ -428,6 +429,287 @@ describe('SQLite migration', () => {
 		});
 	});
 
+	it('captures the default filters used by an application callback', async (test) => {
+		const database = fixture(test);
+		database.exec("INSERT INTO employees VALUES (2, 'Bea')");
+		const definition = schema({ employees: { id, name: 'text' } }, undefined, {
+			defaultFilters: { employees: eq('id', 1) },
+		});
+		let selected: unknown;
+		const migrating = migrateSqlite(database, {
+			schema: definition,
+			steps: [
+				{
+					kind: 'once',
+					phase: 'after-generated-ddl',
+					id: 'keep-original-filter',
+					digest: 'v1',
+					apply: async (tx) => {
+						selected = await tx.select('employees').all();
+					},
+				},
+			],
+		});
+		Object.assign(definition.defaultFilters ?? {}, { employees: eq('id', 2) });
+		await migrating;
+		expect(selected).toStrictEqual([{ id: 1, name: 'Ada' }]);
+	});
+
+	it.each(['drop', 'replace'] as const)(
+		'protects a retained INDEXED BY view before an index %s',
+		async (kind) => {
+			const database = fixture({ onTestFinished });
+			database.exec(
+				'CREATE INDEX old_idx ON employees(name); CREATE VIEW roster AS SELECT * FROM employees INDEXED BY old_idx;',
+			);
+			const before = catalogue(database);
+			const target =
+				kind === 'drop'
+					? initialSchema
+					: schema(
+							{ employees: { id, name: 'text' } },
+							{
+								employees: {
+									indexes: [
+										{
+											name: 'old_idx',
+											columns: ['name'],
+											where: "name <> 'Hidden'",
+										},
+									],
+								},
+							},
+						);
+			await expect(
+				migrateSqlite(database, { schema: target }, { mode: 'check' }),
+			).rejects.toMatchObject({
+				code: 'unsupported-dependency',
+				address: { table: 'employees', object: 'roster' },
+			});
+			expect(catalogue(database)).toStrictEqual(before);
+			expect(
+				database
+					.prepare('SELECT * FROM roster')
+					.all()
+					.map((row) => ({ ...row })),
+			).toStrictEqual([{ id: 1, name: 'Ada' }]);
+		},
+	);
+
+	it('recognizes a SQLite BOM token boundary in a dependent view', async (test) => {
+		const database = fixture(test);
+		database.exec('CREATE VIEW roster AS SELECT * FROM \uFEFFemployees');
+		const definition = schema({
+			employees: { id, name: 'text', note: { type: 'text', nullable: true } },
+		});
+		await expect(
+			migrateSqlite(database, { schema: definition }, { mode: 'check' }),
+		).rejects.toMatchObject({
+			code: 'unsupported-dependency',
+			address: { table: 'employees', object: 'roster' },
+		});
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada' }]);
+	});
+
+	it.each(['add', 'drop'] as const)(
+		'preserves the meaning of a retained rowid CHECK on column %s',
+		async (operation) => {
+			const database = fixture({ onTestFinished }, { empty: true });
+			const constraints = {
+				employees: {
+					checkConstraints: [{ name: 'positive', expression: 'rowid > 0' }],
+				},
+			};
+			const before = schema({ employees: { id, name: 'text' } }, constraints);
+			const withAlias = schema(
+				{
+					employees: {
+						id,
+						name: 'text',
+						rowid: { type: 'text', nullable: true },
+					},
+				},
+				constraints,
+			);
+			const old = operation === 'add' ? before : withAlias;
+			for (const sql of generateDDL(old.model)) database.exec(sql);
+			if (operation === 'add')
+				database.exec("INSERT INTO employees (id, name) VALUES (1, 'Ada')");
+			else
+				database.exec(
+					"INSERT INTO employees (_rowid_, id, name, rowid) VALUES (-1, 1, 'Ada', 1)",
+				);
+			const catalogueBefore = catalogue(database);
+			const check =
+				operation === 'add'
+					? migrateSqlite(database, { schema: withAlias }, { mode: 'check' })
+					: migrateSqlite(
+							database,
+							{ schema: before },
+							{
+								mode: 'check',
+								allowDropColumns: [{ table: 'employees', column: 'rowid' }],
+							},
+						);
+			await expect(check).rejects.toMatchObject({
+				address: { table: 'employees', object: 'positive' },
+			});
+			expect(catalogue(database)).toStrictEqual(catalogueBefore);
+		},
+	);
+
+	it('keeps triggers on explicitly temp-owned names independent of main', async (test) => {
+		const database = fixture(test);
+		const program: SqliteMigrateProgram<typeof initialSchema.definition> = {
+			schema: initialSchema,
+			steps: [
+				{
+					kind: 'once',
+					phase: 'after-generated-ddl',
+					id: 'existing',
+					digest: 'v1',
+					apply: () => {},
+				},
+			],
+		};
+		await migrateSqlite(database, program);
+		database.exec(`CREATE TEMP TABLE employees(id INT); CREATE TEMP TABLE __dbsp_migration_steps(id TEXT);
+			CREATE TEMP TRIGGER temp_employee AFTER INSERT ON temp.employees BEGIN SELECT NEW.id; END;
+			CREATE TEMP TRIGGER temp_receipt AFTER INSERT ON temp.__dbsp_migration_steps BEGIN SELECT NEW.id; END;`);
+		const definition = schema({
+			employees: { id, name: 'text', note: { type: 'text', nullable: true } },
+		});
+		expect(await migrateSqlite(database, { schema: definition })).toStrictEqual(
+			{
+				kind: 'applied',
+				applied: ['add_column:employees.note'],
+				unmanagedTables: [],
+			},
+		);
+		expect(rows(database)).toStrictEqual([{ id: 1, name: 'Ada', note: null }]);
+		expect(
+			database.prepare('SELECT * FROM temp.employees').all(),
+		).toStrictEqual([]);
+	});
+
+	it('keeps dotted physical addresses distinguishable in the applied result', async (test) => {
+		const database = fixture(test, { empty: true });
+		const old = schema({ 'a.b': { id }, a: { id } });
+		await migrateSqlite(database, { schema: old });
+		const definition = schema({
+			'a.b': { id, c: { type: 'text', nullable: true } },
+			a: { id, 'b.c': { type: 'text', nullable: true } },
+		});
+		const applied = await migrateSqlite(database, { schema: definition });
+		expect(applied.applied).toStrictEqual([
+			'add_column:"a.b".c',
+			'add_column:a."b.c"',
+		]);
+	});
+
+	it('reports the unmanaged virtual table without its private shadow tables', async (test) => {
+		const database = fixture(test);
+		database.exec(
+			"CREATE VIRTUAL TABLE articles USING fts5(title); INSERT INTO articles VALUES('Ada'); CREATE TABLE ordinary_data(id INT);",
+		);
+		expect(
+			await migrateSqlite(database, initial, { mode: 'check' }),
+		).toStrictEqual({
+			kind: 'no-drift',
+			unmanagedTables: ['articles', 'ordinary_data'],
+		});
+	});
+
+	it('names a kept table CHECK before proposing removal of its column', async (test) => {
+		const database = fixture(test, { empty: true });
+		const constraints = {
+			employees: {
+				checkConstraints: [{ name: 'kept', expression: 'old_name IS NULL' }],
+			},
+		};
+		const old = schema(
+			{
+				employees: {
+					id,
+					name: 'text',
+					old_name: { type: 'text', nullable: true },
+				},
+			},
+			constraints,
+		);
+		for (const sql of generateDDL(old.model)) database.exec(sql);
+		database.exec("INSERT INTO employees VALUES (1, 'Ada', NULL)");
+		const definition = schema({ employees: { id, name: 'text' } }, constraints);
+		await expect(
+			migrateSqlite(
+				database,
+				{ schema: definition },
+				{
+					mode: 'check',
+					allowDropColumns: [{ table: 'employees', column: 'old_name' }],
+				},
+			),
+		).rejects.toMatchObject({
+			address: { table: 'employees', object: 'kept' },
+		});
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, name: 'Ada', old_name: null },
+		]);
+	});
+
+	it('names an unresolved inbound FK before proposing a column removal', async (test) => {
+		const database = fixture(test);
+		database.exec(
+			'ALTER TABLE employees ADD COLUMN obsolete TEXT; CREATE TABLE child(value TEXT REFERENCES employees(unknown));',
+		);
+		await expect(
+			migrateSqlite(database, initial, {
+				mode: 'check',
+				allowDropColumns: [{ table: 'employees', column: 'obsolete' }],
+			}),
+		).rejects.toMatchObject({
+			code: 'unsupported-dependency',
+			address: { table: 'employees', object: 'child' },
+			message: expect.stringContaining('unknown'),
+		});
+		expect(rows(database)).toStrictEqual([
+			{ id: 1, name: 'Ada', obsolete: null },
+		]);
+	});
+
+	it('names the self-referencing FK when a native retirement rolls back', async (test) => {
+		const database = fixture(test);
+		database.exec(
+			'CREATE TABLE retired(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES retired(id) ON DELETE RESTRICT); INSERT INTO retired VALUES(1,NULL),(2,1);',
+		);
+		const options = { allowDropTables: ['retired'] };
+		const plan = await preview(database, options);
+		await expect(
+			migrateSqlite(database, initial, {
+				...options,
+				acceptedPlanDigest: plan.planDigest,
+			}),
+		).rejects.toMatchObject({
+			address: { table: 'retired' },
+			message: expect.stringContaining('"parent"'),
+		});
+		expect(rows(database, 'retired')).toStrictEqual([
+			{ id: 1, parent: null },
+			{ id: 2, parent: 1 },
+		]);
+	});
+
+	it('accepts forwarded optional migration options', async (test) => {
+		const database = fixture(test);
+		const run = (options?: SqliteMigrateOptions) =>
+			migrateSqlite(database, initial, options);
+		expect(await run()).toStrictEqual({
+			kind: 'no-drift',
+			unmanagedTables: [],
+			applied: [],
+		});
+	});
+
 	it('blocks writes in inspections in both modes and leaves a healthy assert without storage', async (test) => {
 		const database = fixture(test);
 		const before = catalogue(database);
@@ -753,6 +1035,7 @@ describe('SQLite migration', () => {
 					id: 'backfill',
 					digest: 'original',
 					apply: async (tx) => {
+						expect(tx.tables.employees.note).toBeDefined();
 						await tx
 							.insert('employees')
 							.values({ id: 2, name: 'Bea', note: 'kept' })
@@ -1098,6 +1381,14 @@ describe('SQLite migration', () => {
 						?.ignore_check_constraints,
 				).toBe(1);
 			}
+			expect(
+				await migrateSqlite(database, initial, { mode: 'check' }),
+			).toStrictEqual({ kind: 'no-drift', unmanagedTables: [] });
+			expect(await migrateSqlite(database, initial)).toStrictEqual({
+				kind: 'no-drift',
+				unmanagedTables: [],
+				applied: [],
+			});
 			const before = catalogue(database);
 			const program = {
 				schema: schema({

@@ -65,6 +65,8 @@ the live schema and returns `no-drift` or `would-apply` with the ordered plan.
 Apply, the default, rereads after acquiring the SQLite writer. It commits
 the native schema changes and application steps together. Set `lockTimeoutMs`
 to control the writer wait, which defaults to 5,000 milliseconds.
+`no-drift` means the schema and steps have no pending work. Use
+`PRAGMA foreign_key_check` to inspect existing rows for foreign key violations.
 
 ```js
 import { schema } from '@dbsp/core';
@@ -95,8 +97,9 @@ try {
 }
 ```
 
-Check and apply report undeclared tables in `unmanagedTables`. To remove one,
-pass its exact physical name in `allowDropTables`. For a retired column on
+Check and apply list undeclared tables left in place in `unmanagedTables`.
+Proposed table removals appear in the check plan. To remove an undeclared
+table, pass its exact physical name in `allowDropTables`. For a retired column on
 a declared table, pass its exact `table` and `column` in `allowDropColumns`.
 For operations that remove rows or column values, review the reported losses,
 then pass the accepted `planDigest` as `acceptedPlanDigest` to apply.
