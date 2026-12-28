@@ -1834,6 +1834,78 @@ test('uses binary equality for a declared BINARY conflict key', async () => {
 	}
 });
 
+test('requires a complete and safely encoded conflict target before preparing SQL', async () => {
+	const database = openSqliteDatabase();
+	try {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const uuid = '01234567-89ab-cdef-0123-456789abcdef';
+		const definition = schema(
+			{
+				legacy: {
+					id,
+					token: {
+						type: 'uuid',
+						unique: true,
+						default: { sql: "'01234567-89AB-CDEF-0123-456789ABCDEF'" },
+					},
+				},
+				pending: { id, badge: 'integer' },
+			},
+			{
+				pending: {
+					indexes: [{ columns: ['badge'], unique: true, where: 'id > 0' }],
+				},
+			},
+		);
+		database.exec(`
+			CREATE TABLE legacy(id INT PRIMARY KEY, token uuid_text UNIQUE DEFAULT '01234567-89AB-CDEF-0123-456789ABCDEF');
+			INSERT INTO legacy(id) VALUES (1);
+			CREATE TABLE pending(id INT PRIMARY KEY, badge INT);
+			CREATE UNIQUE INDEX pending_badge ON pending(badge) WHERE id > 0;
+			INSERT INTO pending VALUES (1, 5);
+		`);
+		const orm = createOrm({
+			schema: definition,
+			adapter: createSqliteAdapter(database),
+			unsupportedFeatures: 'ignore',
+		});
+		const prepare = vi.spyOn(database, 'prepare');
+		try {
+			await expect(
+				orm
+					.upsert('legacy')
+					.values({ id: 2, token: uuid })
+					.onConflict(['token'])
+					.doNothing()
+					.execute(),
+			).rejects.toThrow(
+				'Invalid upsert: A key SQL default must use the same storage representation as a bound value.',
+			);
+			await expect(
+				orm
+					.upsert('pending')
+					.values({ id: 2, badge: 5 })
+					.onConflict(['badge'])
+					.doNothing()
+					.execute(),
+			).rejects.toThrow(
+				'Invalid upsert: Use onConflict() with the columns of one declared primary key or complete unique key.',
+			);
+			expect(prepare).not.toHaveBeenCalled();
+		} finally {
+			prepare.mockRestore();
+		}
+		expect(database.prepare('SELECT * FROM legacy ORDER BY id').all()).toEqual([
+			{ id: 1, token: '01234567-89AB-CDEF-0123-456789ABCDEF' },
+		]);
+		expect(await orm.select('pending').all()).toStrictEqual([
+			{ id: 1, badge: 5 },
+		]);
+	} finally {
+		database.close();
+	}
+});
+
 test('applies the subquery scan policy in multi-row conflict predicates', async () => {
 	const database = openSqliteDatabase();
 	try {
