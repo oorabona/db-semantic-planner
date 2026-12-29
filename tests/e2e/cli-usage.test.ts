@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
+	link,
 	mkdir,
 	mkdtemp,
 	readFile,
@@ -2351,6 +2352,21 @@ export function introspect(database, options) {
 		expect(await readFile(join(directory, 'written.sql'), 'utf8')).toBe(
 			expectedDdl,
 		);
+		const schemaFile = join(directory, 'dbsp.schema.ts');
+		await link(schemaFile, join(directory, 'input-alias.sql'));
+		const inputAlias = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--out',
+			'input-alias.sql',
+		]);
+		expect([inputAlias.status, inputAlias.stderr]).toStrictEqual([
+			1,
+			'❌ The DDL output refers to the input schema. Choose a different --out file.\n',
+		]);
+		expect(await readFile(schemaFile, 'utf8')).toBe(definition);
 		const invalidSwitch = execute(directory, [
 			'generate',
 			'ddl',
@@ -2384,6 +2400,18 @@ export function introspect(database, options) {
 			'❌ The schema output refers to the input SQLite database. Choose a different --out file.\n',
 		]);
 		expect(await readFile(source)).toStrictEqual(pristine);
+		const auxiliary = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			`${file}-wal`,
+		]);
+		expect([auxiliary.status, auxiliary.stderr]).toStrictEqual([
+			1,
+			'❌ The schema output refers to an auxiliary file of the input SQLite database. Choose a different --out file.\n',
+		]);
+		expect(existsSync(`${source}-wal`)).toBe(false);
 		const exported = execute(directory, [
 			'introspect',
 			'--db',
@@ -2395,6 +2423,23 @@ export function introspect(database, options) {
 		expect(
 			verifySqlite(directory, file, 0, ['--schema', 'recovered.ts']),
 		).toStrictEqual(clean);
+		if (process.platform !== 'win32') {
+			const inside = join(directory, 'physical', 'inside');
+			await mkdir(inside, { recursive: true });
+			await symlink(inside, join(directory, 'reference'), 'dir');
+			const placed = execute(directory, [
+				'introspect',
+				'--db',
+				`sqlite:${file}`,
+				'--out',
+				'reference/../placed.ts',
+			]);
+			expect(placed.status, placed.stderr).toBe(0);
+			expect(existsSync(join(directory, 'placed.ts'))).toBe(false);
+			expect(
+				await readFile(join(directory, 'physical', 'placed.ts')),
+			).toStrictEqual(await readFile(join(directory, 'recovered.ts')));
+		}
 		const regenerated = execute(directory, [
 			'generate',
 			'ddl',
@@ -2470,6 +2515,25 @@ export function introspect(database, options) {
 		expect(await readFile(join(directory, file))).toStrictEqual(pristine);
 		expect(await readFile(join(directory, 'receipt.log'), 'utf8')).toBe(
 			'ro: read-only\nobserved\nclosed\n'.repeat(3),
+		);
+		sqliteFile(
+			directory,
+			'mixed.db',
+			'CREATE TABLE Departments (id INT PRIMARY KEY); CREATE TABLE Employees (department TEXT REFERENCES Departments(id) ON UPDATE CASCADE);',
+		);
+		const incompatible = execute(directory, [
+			'introspect',
+			'--db',
+			'sqlite:mixed.db',
+			'--out',
+			'keep.ts',
+		]);
+		expect([incompatible.status, incompatible.stderr]).toStrictEqual([
+			1,
+			'❌ SQLite table "Employees", "department": foreign-key columns need compatible SQLite storage encodings\n',
+		]);
+		expect(await readFile(join(directory, 'keep.ts'), 'utf8')).toBe(
+			'keep this file\n',
 		);
 	}, 120_000);
 

@@ -77,7 +77,7 @@ export async function observeSqliteSchema(path: string) {
 		return {
 			driver,
 			observed: driver.introspect(database, { omitMigrationReceipts: true }),
-			identity: file.identity,
+			file,
 		};
 	} finally {
 		database.close();

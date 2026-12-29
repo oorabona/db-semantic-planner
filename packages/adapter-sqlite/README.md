@@ -81,12 +81,17 @@ JSON result. A recognized SQLite migration receipt table stays out of the
 comparison and the recovered DSL. A conflicting object at that address is
 reported by the adapter.
 
+Choose an output path separate from the input schema, the database and its
+SQLite auxiliary files. Output paths follow the filesystem, including symlinks
+in parent paths.
+
 Introspection recovers supported table declarations, including readable
 indexes, named checks and foreign key definitions. Views, triggers and the
 names of foreign key constraints are outside the DSL export. Use `verify` with
 the recovered schema to see differences before using it as a new declaration.
 DDL emission can add storage checks and lookup indexes or make primary key
-columns explicitly required. Use `--no-db-type-comments` to omit the observed
+columns explicitly required. Native `STRICT` and `WITHOUT ROWID` options appear
+as catalogue diagnostics. Use `--no-db-type-comments` to omit the observed
 type declarations from the generated comments.
 
 Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker

@@ -13,11 +13,12 @@
  * - kysely: Removed legacy Kysely generator
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { DbCasing, DialectCapabilities } from '@dbsp/types';
 import { Command } from 'commander';
 import { loadSchema, loadSchemaFromCwd } from '../utils/schema-loader.js';
+import { writeSqliteOutput } from '../utils/sqlite-database.js';
 import {
 	loadSqliteDriver,
 	requireMainSchema,
@@ -138,6 +139,7 @@ export const generateCommand = new Command('generate')
 						schema.tableNames.length,
 						'none',
 						options,
+						schemaPath,
 					);
 					return;
 				}
@@ -196,6 +198,7 @@ function outputDdl(
 		drop?: boolean;
 		schemaName?: string;
 	},
+	sqliteSchemaPath?: string,
 ): void {
 	const content = statements.join('\n\n');
 	const output = options.out ?? options.output;
@@ -203,11 +206,21 @@ function outputDdl(
 		console.log(content);
 		return;
 	}
-	const outPath = output.endsWith('.sql')
-		? resolve(process.cwd(), output)
-		: resolve(process.cwd(), output, 'schema.sql');
-	mkdirSync(dirname(outPath), { recursive: true });
-	writeFileSync(outPath, content, 'utf-8');
+	let outPath: string;
+	if (sqliteSchemaPath === undefined) {
+		outPath = output.endsWith('.sql')
+			? resolve(process.cwd(), output)
+			: resolve(process.cwd(), output, 'schema.sql');
+		mkdirSync(dirname(outPath), { recursive: true });
+		writeFileSync(outPath, content, 'utf-8');
+	} else {
+		const filename = output.endsWith('.sql') ? output : `${output}/schema.sql`;
+		outPath = writeSqliteOutput(filename, content, {
+			identity: statSync(resolve(sqliteSchemaPath), { bigint: true }),
+			message:
+				'The DDL output refers to the input schema. Choose a different --out file.',
+		});
+	}
 	console.log(`✅ Generated DDL: ${outPath}`);
 	console.log(`   Tables: ${tableCount}`);
 	console.log(`   Statements: ${statements.length}`);

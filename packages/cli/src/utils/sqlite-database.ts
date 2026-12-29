@@ -1,6 +1,17 @@
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	ftruncateSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	realpathSync,
+	statSync,
+	writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const SQLITE_ADAPTER_PACKAGE = '@dbsp/adapter-sqlite';
@@ -45,5 +56,51 @@ export function existingSqliteFile(path: string, mode: 'ro' | 'rw') {
 	}
 	const identity = statSync(absolute, { bigint: true, throwIfNoEntry: false });
 	if (!identity?.isFile()) throw new Error('unable to open database file');
-	return { uri: `${pathToFileURL(absolute).href}?mode=${mode}`, identity };
+	return {
+		path: absolute,
+		uri: `${pathToFileURL(absolute).href}?mode=${mode}`,
+		identity,
+	};
+}
+
+type FileIdentity = { readonly dev: bigint; readonly ino: bigint };
+
+export function writeSqliteOutput(
+	path: string,
+	content: string,
+	input: { readonly identity: FileIdentity; readonly message: string },
+	auxiliary: readonly string[] = [],
+): string {
+	if (path.endsWith('/') || path.endsWith(sep))
+		throw new Error('Use --out with a file path.');
+	const parent = dirname(path);
+	mkdirSync(parent, { recursive: true });
+	const out = join(realpathSync.native(parent), basename(path));
+	const auxiliaryMessage =
+		'The schema output refers to an auxiliary file of the input SQLite database. Choose a different --out file.';
+	if (auxiliary.includes(out)) throw new Error(auxiliaryMessage);
+	let output: number;
+	try {
+		output = openSync(out, constants.O_WRONLY);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+		output = openSync(out, 'wx');
+	}
+	try {
+		const destination = fstatSync(output, { bigint: true });
+		const matches = (file: FileIdentity | undefined) =>
+			file?.dev === destination.dev && file.ino === destination.ino;
+		if (matches(input.identity)) throw new Error(input.message);
+		if (
+			auxiliary.some((file) =>
+				matches(statSync(file, { bigint: true, throwIfNoEntry: false })),
+			)
+		)
+			throw new Error(auxiliaryMessage);
+		ftruncateSync(output, 0);
+		writeFileSync(output, content, 'utf-8');
+	} finally {
+		closeSync(output);
+	}
+	return out;
 }

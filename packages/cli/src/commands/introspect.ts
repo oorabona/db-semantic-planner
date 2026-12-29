@@ -4,15 +4,7 @@
  * dbsp introspect - Generate schema.ts from database introspection.
  */
 
-import {
-	closeSync,
-	constants,
-	fstatSync,
-	ftruncateSync,
-	mkdirSync,
-	openSync,
-	writeFileSync,
-} from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { IntrospectionResult } from '@dbsp/types';
 import { Command } from 'commander';
@@ -26,6 +18,7 @@ import {
 	redactDbUrl,
 	sqliteDatabasePath,
 } from '../utils/db-utils.js';
+import { writeSqliteOutput } from '../utils/sqlite-database.js';
 import {
 	observeSqliteSchema,
 	requireMainSchema,
@@ -39,32 +32,12 @@ function reportWarnings(warnings: readonly string[]): void {
 	}
 }
 
-function writeSqliteSchemaFile(
-	path: string,
-	code: string,
-	database: { readonly dev: bigint; readonly ino: bigint },
-): void {
-	mkdirSync(dirname(path), { recursive: true });
-	const output = openSync(path, constants.O_WRONLY | constants.O_CREAT);
-	try {
-		const destination = fstatSync(output, { bigint: true });
-		if (destination.dev === database.dev && destination.ino === database.ino)
-			throw new Error(
-				'The schema output refers to the input SQLite database. Choose a different --out file.',
-			);
-		ftruncateSync(output, 0);
-		writeFileSync(output, code, 'utf-8');
-	} finally {
-		closeSync(output);
-	}
-}
-
 async function introspectSqlite(
 	path: string,
 	out: string,
 	dbTypeComments: boolean,
 ): Promise<void> {
-	const { observed, identity } = await observeSqliteSchema(path);
+	const { driver, observed, file } = await observeSqliteSchema(path);
 	const refusals = sqliteSchemaRefusals(observed);
 	if (refusals.length > 0) {
 		throw new Error(
@@ -88,12 +61,25 @@ async function introspectSqlite(
 		checkConstraints: checks,
 	};
 	const generated = generateSchemaFileWithDiagnostics(exportable, {
-		sqliteColumns: observed.sqlite,
+		sqlite: {
+			tables: observed.sqlite,
+			validateModel(model) {
+				driver.generateDDL(model, { schema: 'main' });
+			},
+		},
 		includeDbTypeComments: dbTypeComments,
 	});
 	reportWarnings(generated.warnings);
-	const outPath = resolve(process.cwd(), out);
-	writeSqliteSchemaFile(outPath, generated.code, identity);
+	const outPath = writeSqliteOutput(
+		out,
+		generated.code,
+		{
+			identity: file.identity,
+			message:
+				'The schema output refers to the input SQLite database. Choose a different --out file.',
+		},
+		['-wal', '-shm', '-journal'].map((suffix) => file.path + suffix),
+	);
 	console.log(`✅ Generated schema: ${outPath}`);
 	console.log(`   Tables: ${observed.tables.size}`);
 	console.log(`   Relations: ${observed.relations.size}`);

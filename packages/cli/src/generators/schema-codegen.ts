@@ -14,7 +14,7 @@ import {
 	pgSchemaTranslationAnswers,
 	truncatePgIdentifier,
 } from '@dbsp/adapter-pgsql/internal';
-import { isRef, type ModelIR, type TableIR } from '@dbsp/core';
+import { isRef, type ModelIR, schema, type TableIR } from '@dbsp/core';
 import {
 	casingChanges,
 	exportedPrimaryKey,
@@ -35,12 +35,18 @@ import { redactDbUrl } from '../utils/db-utils.js';
  */
 export interface SchemaCodegenOptions {
 	/** Use the SQLite catalogue's names and declared storage types for this export. */
-	readonly sqliteColumns?: ReadonlyMap<
-		string,
-		{
-			readonly columns: ReadonlyMap<string, { readonly declaredType: string }>;
-		}
-	>;
+	readonly sqlite?: {
+		readonly tables: ReadonlyMap<
+			string,
+			{
+				readonly columns: ReadonlyMap<
+					string,
+					{ readonly declaredType: string }
+				>;
+			}
+		>;
+		validateModel(model: ModelIR): void;
+	};
 	/** Source database URL (for comment header) */
 	readonly sourceUrl?: string;
 	/** Include original DB types as comments */
@@ -238,9 +244,9 @@ function emitTable(
 					? emitRef(column)
 					: emitObject(column);
 		const declaredType =
-			options.sqliteColumns === undefined
+			options.sqlite === undefined
 				? originalDbType
-				: options.sqliteColumns.get(table.name)?.columns.get(name)
+				: options.sqlite.tables.get(table.name)?.columns.get(name)
 						?.declaredType;
 		const typeComment =
 			options.includeDbTypeComments === true && declaredType
@@ -356,7 +362,7 @@ export function generateSchemaFileWithDiagnostics(
 	options: SchemaCodegenDiagnosticsOptions = {},
 ): SchemaCodegenResult {
 	const model = withoutTemporalForeignKeys(source);
-	const sqlite = options.sqliteColumns !== undefined;
+	const sqlite = options.sqlite;
 	const casing = sqlite ? 'preserve' : (options.dbCasing ?? 'preserve');
 	const naming = getNamingPluginForDbCasing(casing);
 	const databaseName = (name: string) =>
@@ -376,6 +382,15 @@ export function generateSchemaFileWithDiagnostics(
 				.map(notExpressedMessage)
 				.map(warningLine)
 				.join('\n'),
+		);
+	if (sqlite)
+		sqlite.validateModel(
+			schema(
+				translated.definition,
+				translated.constraints,
+				undefined,
+				translated.extras,
+			).model,
 		);
 	if (!sqlite)
 		assertPgExportedForeignKeyNames(
