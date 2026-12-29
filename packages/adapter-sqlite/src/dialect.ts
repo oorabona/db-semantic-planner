@@ -34,7 +34,7 @@ import {
 	sqliteDecimalAggregates,
 } from './values/decimal-aggregates.js';
 import { encodeSqliteOperand, encodeSqliteValue } from './values/encode.js';
-import { sqliteEnumType } from './values/enum.js';
+import { sourceSqliteModel, sqliteEnumType } from './values/enum.js';
 import {
 	registerSqliteIntegerAggregates,
 	sqliteIntegerAggregates,
@@ -441,6 +441,7 @@ const sqliteIncludeOrder: NonNullable<CompilerDialect['includeJson']>['order'] =
 
 export const sqliteCompilerDialect: CompilerDialect = {
 	lowerScalarSubquery,
+	readModelIdentity: sourceSqliteModel,
 	render: deparseSqlite,
 	foldIdentifier: foldSqliteIdentifier,
 	recursiveIncludeCycle: {

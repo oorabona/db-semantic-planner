@@ -217,19 +217,21 @@ try {
 }
 ```
 
-In typed reads and NQL, ordering and the four ordered comparisons use the
-declared label order. Equality uses the label. Compare columns of the same
-declared enum. Use ordered comparisons for bounds, equality conditions for
+Ordering and the four ordered comparisons use the declared label order.
+Apply comparisons directly to declared table columns in typed reads and NQL.
+Equality uses the label. When comparing two columns, use the same declared
+enum. A captured NQL binding can carry enum labels and retain their ordering.
+Apply the enum filter before binding the rows. Use equality conditions for
 membership and another key for cursor pagination, set operations or
-`DISTINCT ON`. Use a scalar enum with at
-least one distinct label, and keep each name and label within 63 UTF-8 bytes.
-Use a literal label as a default. Keep CHECK enforcement enabled when writing
-through native SQLite.
+`DISTINCT ON`. Use a scalar enum with at least one distinct label, and keep
+each name and label within 63 UTF-8 bytes. Use a literal label as a default.
+Keep CHECK enforcement enabled when writing through native SQLite.
 
 `migrateSqlite()` can insert one new label after an existing one, including an
 append. It rebuilds all managed tables that use the changed enum together.
-Use the expanded model before writing the new label. The migration refuses
-label removal, rename, reordering and an addition before the first label.
+Deploy the expanded model to every typed reader and writer before writing the
+first row with the new label. The migration refuses label removal, rename,
+reordering and an addition before the first label.
 
 On a SQLite table whose schema and migrations you manage in native SQL, a
 matching expression index can serve enum ordering. Copy the CASE expression

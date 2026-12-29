@@ -479,22 +479,20 @@ function refuseEnumChanges(
 			!observed.sqlite.get(object.name)?.enumColumns,
 	);
 	for (const [name, next] of desired.enums) {
-		const users = [...authored.values()].filter(({ columns }) =>
-			columns.some((column) => sqliteEnumType(column)?.name === name),
-		);
 		const previous = observed.enums?.get(name);
+		const delta = previous ? enumAddDelta(next, previous) : undefined;
+		if (delta?.kind === 'none') continue;
 		const copies = [...observed.sqlite].filter(([, facts]) =>
 			[...(facts.enumColumns?.values() ?? [])].some(
 				(type) => type.name === name,
 			),
 		);
-		const delta = previous ? enumAddDelta(next, previous) : undefined;
 		let reason: string | undefined;
 		if (previous === undefined && copies.length > 0) {
 			reason = 'SQLite enum CHECKs disagree on the ordered label list';
 		} else if (delta?.kind === 'unsupported') {
 			reason = 'SQLite can only add one enum label after an existing label';
-		} else if (delta?.kind !== 'none') {
+		} else {
 			const inaccessible = copies.find(([table, facts]) => {
 				const key = sqliteName(table);
 				const columns = authored.get(key)?.columns;
@@ -517,8 +515,11 @@ function refuseEnumChanges(
 				reason = `The SQLite enum transition needs a readable managed declaration for "${table}"`;
 		}
 		if (reason !== undefined)
-			for (const user of users) {
-				if (!blocked.has(sqliteName(user.name)))
+			for (const user of authored.values()) {
+				if (
+					!blocked.has(sqliteName(user.name)) &&
+					user.columns.some((column) => sqliteEnumType(column)?.name === name)
+				)
 					refuse(user.name, reason, name);
 			}
 	}

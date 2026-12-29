@@ -249,6 +249,70 @@ test('preserves ordinary scopes and captured labels in a model with a declared e
 	]);
 });
 
+test('uses the declaring enum model for issued reads and write predicates', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const archive = `archived_tasks_${'n'.repeat(60)}` as const;
+	const shortArchive = archive.slice(0, 63);
+	const id = { type: 'integer', primaryKey: true } as const;
+	const phase = { type: 'text', dbType: { enum: 'status' } } as const;
+	const definition = schema(
+		{ tasks: { id, phase }, history: { id, phase }, [archive]: { id } },
+		undefined,
+		undefined,
+		{ enums: { status: ['queued', 'active', 'held', 'done'] } },
+	);
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	database.exec(`
+		CREATE TABLE "${shortArchive}" (id INTEGER PRIMARY KEY);
+		INSERT INTO "${shortArchive}" VALUES (1);
+		INSERT INTO tasks VALUES (1, 'active');
+		INSERT INTO history VALUES (1, 'held'), (2, 'queued');
+	`);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const update = orm
+		.update('tasks')
+		.set({ phase: 'done' })
+		.where(existsSubquery(orm.select(archive).where(eq('id', 1))))
+		.returning(['id', 'phase']);
+	expect(await update.execute()).toStrictEqual([]);
+	expect(await orm.select('tasks').all()).toStrictEqual([
+		{ id: 1, phase: 'active' },
+	]);
+	const alias =
+		'archived_tasks_nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn_sq';
+	expect(update.dump()).toMatchObject({
+		sql: `UPDATE "main"."tasks" SET "phase" = $1 WHERE EXISTS (SELECT 1 FROM "main"."${archive}" AS "${alias}" WHERE "${alias}"."id" = $2) RETURNING "tasks"."id" AS "id", "tasks"."phase" AS "phase"`,
+		params: ['done', 1n],
+	});
+
+	const history = orm.select('history').where(gt('phase', 'active'));
+	const cte = orm
+		.withCte('picked')
+		.as(history.columns(['phase']))
+		.query((base) => base.select('picked').columns(['phase']));
+	const rank = {
+		column: `CASE "history"."phase" WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'held' THEN 2 WHEN 'done' THEN 3 END`,
+		value: `CASE $1 WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'held' THEN 2 WHEN 'done' THEN 3 END`,
+	};
+	expect(await cte.all()).toStrictEqual([{ phase: 'held' }]);
+	expect(cte.dump()).toMatchObject({
+		sql: `WITH "picked" AS (SELECT "history"."phase" FROM "main"."history" WHERE ${rank.column} > ${rank.value}) SELECT "picked"."phase" FROM "picked"`,
+		params: ['active'],
+	});
+	const scalar = orm
+		.select('tasks')
+		.columns([history.columns(['id']).limit(1).asExpr('found')]);
+	expect(await scalar.all()).toStrictEqual([{ found: 1 }]);
+	expect(scalar.dump()).toMatchObject({
+		sql: `SELECT (SELECT "history"."id" FROM "main"."history" WHERE ${rank.column} > ${rank.value} LIMIT 1) AS "found" FROM "main"."tasks"`,
+		params: ['active'],
+	});
+});
+
 test('plans issued reads through SQLite with their captured binding values', async (test) => {
 	const database = new DatabaseSync(':memory:', { readBigInts: true });
 	test.onTestFinished(() => database.close());

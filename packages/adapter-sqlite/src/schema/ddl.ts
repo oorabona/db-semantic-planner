@@ -39,7 +39,7 @@ import {
 	type SqliteSchemaOptions,
 	sqliteName,
 } from './sql.js';
-import { columnStorage, guardName } from './storage.js';
+import { columnStorage, guardName, readEnumCheck } from './storage.js';
 
 type TableTypes = ReadonlyMap<string, SqliteColumnType>;
 
@@ -148,11 +148,12 @@ export function schemaStatements(model: ModelIR) {
 				if (unsupportedCheckOptions(check)) {
 					throw new Error('SQLite does not support this CHECK option');
 				}
-				if (sqliteName(check.name).startsWith('dbsp_enum:'))
+				const expression = renderCheck(check.expression);
+				if (readEnumCheck({ name: check.name, expression }))
 					throw new Error(
-						'The CHECK name uses the reserved SQLite enum prefix',
+						'The CHECK matches a generated SQLite enum constraint',
 					);
-				parts.push(`${named(check.name)}${renderCheck(check.expression)}`);
+				parts.push(`${named(check.name)}${expression}`);
 			} catch (error) {
 				throw new Error(
 					`SQLite table ${name}, CHECK ${JSON.stringify(check.name)}: ${errorText(error)}`,

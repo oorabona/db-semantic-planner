@@ -28,6 +28,36 @@ const inferredForeignKeySchema = schema({
 	memos: { employeeId: ref('employees', { inverse: 'memo', unique: true }) },
 });
 
+it('keeps ordinary named CHECKs that do not encode an enum', (test) => {
+	const database = open(test);
+	const definition = schema(
+		{ ordinary: { name: 'text' } },
+		{
+			ordinary: {
+				checkConstraints: [
+					{ name: 'dbsp_enum:manual', expression: "name <> ''" },
+					{ name: 'dbsp_enum:label:name', expression: 'length(name) < 70' },
+				],
+			},
+		},
+	);
+	const statements = generateDDL(definition.model);
+	expect(statements).toStrictEqual([
+		`CREATE TABLE "main"."ordinary" (
+  "name" TEXT NOT NULL,
+  CONSTRAINT "dbsp_enum:manual" CHECK (name <> ''),
+  CONSTRAINT "dbsp_enum:label:name" CHECK (length(name) < 70)
+);`,
+	]);
+	for (const statement of statements) database.exec(statement);
+	const observed = introspect(database);
+	expect(observed.enums).toBeUndefined();
+	expect(compareSchemata(definition.model, observed)).toMatchObject({
+		changes: [],
+		refusals: [],
+	});
+});
+
 it.each(['direct', 'worker'] as const)(
 	'round trips declared enum labels and column identities on %s',
 	async (mode) => {
