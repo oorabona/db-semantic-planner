@@ -1218,6 +1218,31 @@ function checkComputedWhen(
 	}
 }
 
+export function validateSqliteUpdateAssignment(
+	expression: ResolvedRhs,
+	root: ResolvedRange,
+	table: SqliteReadProjection['table'],
+): void {
+	const ranges = new Map<string, ResolvedRange>();
+	addQualifier(ranges, root);
+	checkComputedWhen(expression, (condition) =>
+		checkCondition(
+			condition,
+			({ column, range }) => {
+				if (range.id !== root.id)
+					return deferredWrite('An UPDATE condition outside its target table');
+				return columnFromTable(column, table);
+			},
+			ranges,
+			root.id,
+			false,
+			undefined,
+			true,
+			true,
+		),
+	);
+}
+
 function lowerSqliteIncludes(
 	plan: PlanReport,
 	execution: SelectExecution,

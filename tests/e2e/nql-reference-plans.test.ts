@@ -2039,7 +2039,6 @@ describe('SQLite NQL reference guide writes', () => {
 		{
 			table: 'categories' | 'products' | 'orders';
 			rows: readonly unknown[];
-			sqliteRefusal?: readonly unknown[];
 		}
 	>([
 		[
@@ -2061,7 +2060,6 @@ describe('SQLite NQL reference guide writes', () => {
 			{
 				table: 'products',
 				rows: [{ ...widget, price: '9.35', name: 'WIDGET' }, other],
-				sqliteRefusal: [widget, other],
 			},
 		],
 		[
@@ -2135,27 +2133,14 @@ describe('SQLite NQL reference guide writes', () => {
 					.orderBy('id')
 					.all(),
 			).toStrictEqual(result.rows);
-			const query = sqlite.nql`${nqlRaw(nql)}`;
-			if (result.sqliteRefusal) {
-				const prepare = vi.spyOn(database, 'prepare');
-				try {
-					await expect(query.all()).rejects.toThrow(
-						'Invalid SQLite assignment',
-					);
-					expect(prepare).not.toHaveBeenCalled();
-				} finally {
-					prepare.mockRestore();
-				}
-			} else {
-				expect(await query.all()).toStrictEqual([]);
-			}
+			expect(await sqlite.nql`${nqlRaw(nql)}`.all()).toStrictEqual([]);
 			expect(
 				await sqlite
 					.withoutDefaultFilters()
 					.select(result.table)
 					.orderBy('id')
 					.all(),
-			).toStrictEqual(result.sqliteRefusal ?? result.rows);
+			).toStrictEqual(result.rows);
 		},
 	);
 
@@ -2539,8 +2524,19 @@ it('runs a final NQL WITH or set operation after a write on both engines', async
 		expect(
 			(await setRead.all()).sort((left, right) => left.id - right.id),
 		).toStrictEqual([{ id: 1 }, { id: 2 }]);
-		expect(await orm.select('documents').all()).toStrictEqual([
+		const orderedCapture = orm.nql<{ id: number; label: string }>`
+			documents | select id, label | order by id desc | bind captured
+			update documents set label = 'renamed' where id = 2 | select id | bind written
+			captured | select id, label | union all (records | select id, label)
+		`;
+		expect(
+			(await orderedCapture.all()).sort((left, right) => left.id - right.id),
+		).toStrictEqual([
+			{ id: 1, label: 'existing' },
 			{ id: 2, label: 'updated' },
+		]);
+		expect(await orm.select('documents').all()).toStrictEqual([
+			{ id: 2, label: 'renamed' },
 		]);
 	}
 });

@@ -27,6 +27,7 @@ import {
 import { prepareSqliteMetadata } from './metadata-statement.js';
 import { foldSqliteIdentifier, isSqliteBooleanIdentifier } from './names.js';
 import { classifySqliteColumn } from './values/column-type.js';
+import { calculateDecimal } from './values/decimal.js';
 import {
 	registerSqliteDecimalAggregates,
 	sqliteDecimalAggregates,
@@ -49,6 +50,7 @@ type Node = Parameters<CompilerDialect['render']>[0];
 const unicodeLowerName = 'dbsp_unicode_lower';
 const scalarCardinalityError = 'dbsp_many_rows';
 export const sqliteDecimalAtScale = 'dbsp_decimal_at_scale';
+export const sqliteDecimalArithmetic = 'dbsp_decimal_arithmetic';
 export const sqliteInt32Result = 'dbsp_int32_result';
 export const sqliteBatchAssignment = 'dbsp_batch_assignment';
 export const sqliteUniqueBatchKeys = 'dbsp_unique_batch_keys';
@@ -142,6 +144,7 @@ export function registerSqliteReadFunctions(database: DatabaseSync): void {
 				value,
 			);
 		},
+		[sqliteDecimalArithmetic]: calculateDecimal,
 	};
 	const registered = prepareSqliteMetadata(
 		database,
