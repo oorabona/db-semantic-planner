@@ -2213,10 +2213,20 @@ test.each(['bound Boolean key', 'CTE document'] as const)(
 test('refuses computed JSONB chains without declared provenance or a supported text selector', async () => {
 	const database = openSqliteDatabase();
 	try {
-		database.exec(`
-			CREATE TABLE documents (id INTEGER, payload jsonb_text, plain json_text, selector TEXT);
-			INSERT INTO documents VALUES (1, '{"child":{"true":"Bound","label":"Nested"}}', '{"child":{"label":"Nested"}}', 'CHILD');
-		`);
+		database.exec(
+			'CREATE TABLE documents (id INTEGER, payload jsonb_text, plain json_text, selector TEXT)',
+		);
+		const storedPayload = JSON.stringify({
+			child: {
+				true: 'Bound',
+				label: 'Nested',
+				child: { label: 'Deep' },
+				embedded: '{"label":"Nested"}',
+			},
+		});
+		database
+			.prepare('INSERT INTO documents VALUES (1, ?, ?, ?)')
+			.run(storedPayload, '{"child":{"label":"Nested"}}', 'CHILD');
 		const orm = createOrm({
 			schema: schema({
 				documents: {
@@ -2250,6 +2260,18 @@ test('refuses computed JSONB chains without declared provenance or a supported t
 			'lower',
 			op('->>', computedKey, param('label')),
 		);
+		const laterIntermediate = fn(
+			'lower',
+			op(
+				'->>',
+				op('->', child, fn('lower', exprRef('selector'))),
+				param('label'),
+			),
+		);
+		const textDocument = fn(
+			'lower',
+			op('->>', op('->>', child, param('embedded')), param('label')),
+		);
 		const named = orm.withCte('picked').as(read.columns(['id', 'payload']));
 		const local = named.query((from) =>
 			from.select('picked').columns([computed.as('value')]),
@@ -2265,6 +2287,10 @@ test('refuses computed JSONB chains without declared provenance or a supported t
 				read.columns([computedIntermediate.as('value')]),
 				'Invalid SQLite computed read',
 			],
+			[
+				read.columns([laterIntermediate.as('value')]),
+				'Invalid SQLite computed read',
+			],
 			[read.columns([forged.as('value')]), 'Invalid SQLite computed read'],
 			[local, 'Invalid SQLite computed read'],
 		] as const) {
@@ -2273,6 +2299,8 @@ test('refuses computed JSONB chains without declared provenance or a supported t
 		}
 		for (const mutation of [
 			orm.delete('documents').where(forged.eq(param('nested'))),
+			orm.delete('documents').where(plain.eq(param('nested'))),
+			orm.delete('documents').where(textDocument.eq(param('nested'))),
 			orm.delete('documents').where(boolKey.eq(param('bound'))),
 			orm.delete('documents').where(computedIntermediate.eq(param('nested'))),
 		]) {

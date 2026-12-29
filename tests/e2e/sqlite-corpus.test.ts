@@ -3249,6 +3249,7 @@ it('computes chained JSONB text in reads and write filters on both engines', asy
 			? 'upper((payload -> $1) ->> $2)'
 			: '"upper"("dbsp_jsonb_text"("dbsp_jsonb_extract"("payload", $1), $2))';
 		const valueAlias = postgres ? 'value' : '"value"';
+		const projectedDocument = `SELECT ${documentId}, ${lowerSql} AS ${valueAlias} FROM ${documentsSql} WHERE ${documentId} = $3 ORDER BY ${documentId} ${order}`;
 		const arrayLabel = op(
 			'->>',
 			op('->', op('->', payload, literal('items')), literal(0)),
@@ -3293,8 +3294,19 @@ it('computes chained JSONB text in reads and write filters on both engines', asy
 						'id',
 						fn('lower', op('->>', child, param('absent'))).as('value'),
 					]),
-				`SELECT ${documentId}, ${lowerSql} AS ${valueAlias} FROM ${documentsSql} WHERE ${documentId} = $3 ORDER BY ${documentId} ${order}`,
+				projectedDocument,
 				['child', 'absent', postgres ? 11 : 11n],
+				[{ id: 11, value: null }],
+			],
+			[
+				docs
+					.where(eq('id', 11))
+					.columns([
+						'id',
+						fn('lower', op('->>', child, param(null))).as('value'),
+					]),
+				projectedDocument,
+				['child', null, postgres ? 11 : 11n],
 				[{ id: 11, value: null }],
 			],
 			[
@@ -3330,6 +3342,22 @@ it('computes chained JSONB text in reads and write filters on both engines', asy
 				postgres
 					? 'SELECT accounts.id FROM pg_temp.accounts WHERE EXISTS (SELECT 1 FROM pg_temp.documents AS documents_sq WHERE documents_sq.account_id = accounts.id AND lower((documents_sq.payload -> $1) ->> $2) = $3) ORDER BY accounts.id ASC'
 					: 'SELECT "accounts"."id" FROM "main"."accounts" WHERE EXISTS (SELECT 1 FROM "main"."documents" AS "documents_sq" WHERE "documents_sq"."account_id" = "accounts"."id" AND "lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents_sq"."payload", $1), $2)) = $3) ORDER BY "accounts"."id" ASC NULLS LAST',
+				['child', 'label', 'nested'],
+				[{ id: 1 }],
+			],
+			[
+				orm
+					.select('accounts')
+					.join('accounts', {
+						as: 'owner',
+						on: eq('accounts.id', exprRef('owner.id')),
+					})
+					.columns([exprRef('accounts.id').as('id')])
+					.where(correlated)
+					.orderBy('accounts.id'),
+				postgres
+					? 'SELECT accounts.id AS id FROM pg_temp.accounts JOIN pg_temp.accounts AS owner ON accounts.id = owner.id WHERE EXISTS (SELECT 1 FROM pg_temp.documents AS documents_sq WHERE documents_sq.account_id = accounts.id AND lower((documents_sq.payload -> $1) ->> $2) = $3) ORDER BY accounts.id ASC'
+					: 'SELECT "accounts"."id" AS "id" FROM "main"."accounts" JOIN "main"."accounts" AS "owner" ON "accounts"."id" = "owner"."id" WHERE EXISTS (SELECT 1 FROM "main"."documents" AS "documents_sq" WHERE "documents_sq"."account_id" = "accounts"."id" AND "lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents_sq"."payload", $1), $2)) = $3) ORDER BY "accounts"."id" ASC NULLS LAST',
 				['child', 'label', 'nested'],
 				[{ id: 1 }],
 			],
