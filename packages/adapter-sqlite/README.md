@@ -25,12 +25,16 @@ try {
   await migrateSqlite(adapter, { schema: definition });
   const orm = createOrm({ schema: definition, adapter });
   await orm.insert('employees').values({ id: 1, name: 'Ada' }).execute();
-  console.log(await orm.select('employees').all());
+  const id = 1;
+  console.log(await orm.nql`employees | where id = ${id} | select id, name`.all());
   console.log((await introspect(adapter)).getTable('employees').name);
 } finally {
   await adapter.close();
 }
 ```
+
+An ordinary NQL read can bind values through the template tag, as in the
+`id` filter above.
 
 Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
 file stays alongside the package. Node applications can use ESM `import`
@@ -1549,7 +1553,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
-| NQL parse, plan, compile and execute | Shared NQL grammar and planner, PostgreSQL SQL renderer | Parser and planner exist in the workspace. The SQLite execution port refuses NQL. Connect only forms whose read/write semantics are proved | Refused by adapter |
+| NQL single-statement reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct named bundles use the typed SQLite read compiler. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility) | Available for ordinary reads |
 | NQL named results, binding writes and multi-statement execution | Separate statements and composition through PostgreSQL AST, including data-changing sources | Typed statement staging under one writer transaction. Visible results, order and failure effects need a separate contract | Refused |
 
 ### Observability and execution

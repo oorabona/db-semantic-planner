@@ -610,6 +610,9 @@ export interface IncludeStrategyDecision {
  * Compiling adapter - can compile plans to SQL queries.
  */
 export interface CompilingAdapter extends BaseAdapter {
+	/** Validate the original NQL bundle before any planning or execution. */
+	validateNqlBundle?(bundle: CompiledNqlQuery): void;
+
 	/**
 	 * Choose how to realize an ordinary include. The compiler emits the chosen
 	 * strategy. A free choice for nested output must preserve root cardinality.
