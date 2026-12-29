@@ -26,7 +26,10 @@ import type {
 } from '@dbsp/types';
 import { Command } from 'commander';
 import type { Pool } from 'pg';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+} from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import {
 	authorizationDigest,
@@ -343,6 +346,7 @@ export async function runRecover(
 	options: { readonly db: string; readonly planDigest?: string },
 	pool?: Pool,
 ): Promise<RecoverRunResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	if (!options.planDigest) return { outcome: 'plan-digest-required', runId };
 	const expectedPlanDigest = options.planDigest;
 	const owned =

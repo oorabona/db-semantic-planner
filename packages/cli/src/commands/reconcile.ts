@@ -8,7 +8,10 @@ import {
 } from '@dbsp/adapter-pgsql';
 import type { ResourceAddress } from '@dbsp/types';
 import { Command } from 'commander';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+} from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import {
 	formatPreAppendRefusalHuman,
@@ -253,6 +256,7 @@ export async function runReconcile(
 	options: ReconcileOptions,
 	pool?: import('pg').Pool,
 ): Promise<ReconcileResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	let owned: import('pg').Pool;
 	try {
 		owned = pool ?? (await createDbConnection(options.db)).pool;

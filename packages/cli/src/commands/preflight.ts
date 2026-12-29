@@ -12,7 +12,10 @@ import { declarationSetFromModel } from '@dbsp/core/internal';
 import type { DeclarationSet } from '@dbsp/types';
 import type { ReinitializePreflightReport } from '@dbsp/types/internal';
 import { Command } from 'commander';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+} from '../utils/db-utils.js';
 import { loadSchema } from '../utils/schema-loader.js';
 
 export interface PreflightOptions {
@@ -163,6 +166,7 @@ export async function runPreflight(
 	options: PreflightOptions,
 	deps: PreflightDeps = defaultDeps,
 ): Promise<ReinitializePreflightReport> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	if (!options.reinitialize)
 		throw new Error('dbsp preflight requires --reinitialize');
 	if (!options.out)

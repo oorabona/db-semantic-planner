@@ -20,7 +20,7 @@ import {
 	createBindingFinalPlan,
 	createNqlProgram,
 } from '@dbsp/core/internal';
-import { type CompileResult, compile as compileNql } from '@dbsp/nql';
+import { type CompileResult, compile as compileNql, NqlLexer } from '@dbsp/nql';
 import type { DumpSequenceStep } from '@dbsp/types';
 
 /**
@@ -408,6 +408,44 @@ function compileNqlToIntent(nql: string, _model: ModelIR): CompileResult {
 	}
 
 	return result.ast;
+}
+
+/** A trailing bang confirms a write only when it is outside strings and comments. */
+export function readNqlConfirmation(input: string): {
+	source: string;
+	confirmed: boolean;
+} {
+	const trimmed = input.trim();
+	const confirmed =
+		trimmed.endsWith('!') &&
+		NqlLexer.tokenize(trimmed).errors.some(
+			({ offset }) => offset === trimmed.length - 1,
+		);
+	return { source: confirmed ? trimmed.slice(0, -1).trim() : input, confirmed };
+}
+
+export function describeNqlStatement(input: string, model: ModelIR) {
+	const compiled = compileNqlToIntent(input, model);
+	const intentType = compiled.mutation
+		? MUTATION_TYPES[compiled.mutation.type]
+		: compiled.setOperation
+			? 'setOperation'
+			: 'query';
+	const intent = extractIntentSummary(
+		compiled.cteQuery
+			? { ...compiled, query: compiled.cteQuery.query }
+			: compiled,
+		intentType,
+	);
+	intent.ctes = compiled.cteQuery?.ctes.map(({ name }) => name) ?? [
+		...(compiled.bindings?.keys() ?? []),
+	];
+	return {
+		intent,
+		writes:
+			compiled.mutation !== undefined ||
+			(compiled.mutationBindings?.size ?? 0) > 0,
+	};
 }
 
 /**

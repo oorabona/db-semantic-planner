@@ -1,9 +1,17 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+	mkdir,
+	mkdtemp,
+	readFile,
+	rm,
+	symlink,
+	writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
 import { ref, schema } from '@dbsp/core';
 import pg, { Pool } from 'pg';
@@ -1528,6 +1536,378 @@ CREATE INDEX "idx_employees_department_id" ON "${target}"."employees" ("departme
 			});
 		});
 	});
+});
+
+describe('SQLite NQL batches in dbsp repl', () => {
+	const filename = 'Project #%.db';
+	const select = 'employees | select id, active, wide | order by id';
+	const program = [
+		"insert into employees set id = 4, name = 'Dee', active = true | select id | bind written",
+		'update employees set active = false where id = 4 | select id | bind changed',
+		'written | select id',
+	];
+	const programSql =
+		'WITH "written" AS (SELECT NULL AS "id" WHERE 0) SELECT "written"."id" FROM "written"';
+	const sequence = [
+		{
+			kind: 'mutation',
+			bindName: 'written',
+			sql: 'INSERT INTO "main"."employees" ("id", "name", "active") VALUES ($1, $2, $3) RETURNING "employees"."id" AS "id"',
+			params: ['4', 'Dee', '1'],
+		},
+		{
+			kind: 'mutation',
+			bindName: 'changed',
+			sql: 'UPDATE "main"."employees" SET "active" = $1 WHERE "employees"."id" = $2 RETURNING "employees"."id" AS "id"',
+			params: ['0', '4'],
+		},
+		{ kind: 'query', sql: programSql, params: [] },
+	];
+	const complete = { executed: 1, compiled: 0, failed: 0, notRun: 0 };
+	const preview = { executed: 0, compiled: 1, failed: 0, notRun: 0 };
+
+	function seed(file: string, marker = 'Ada') {
+		const database = new DatabaseSync(file);
+		try {
+			database.exec(
+				'CREATE TABLE employees(id INTEGER PRIMARY KEY, name TEXT, active INTEGER, wide INTEGER)',
+			);
+			database
+				.prepare('INSERT INTO employees VALUES (1, ?, 1, 9007199254740993)')
+				.run(marker);
+			database.exec("INSERT INTO employees VALUES (2,'Ben',0,NULL)");
+		} finally {
+			database.close();
+		}
+	}
+
+	async function fixture(link = true) {
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			`import { schema, eq } from '@dbsp/core';
+			export default schema({ employees: { id: { type: 'integer', primaryKey: true }, name: 'text', active: 'boolean', wide: { type: 'bigint', nullable: true } } }, { defaultFilters: { employees: eq('active', true) } });`,
+		);
+		const packageParent = join(directory, 'node_modules', '@dbsp');
+		await mkdir(packageParent, { recursive: true });
+		const packagePath = join(packageParent, 'adapter-sqlite');
+		if (link)
+			await symlink(
+				join(repositoryRoot, 'packages', 'adapter-sqlite'),
+				packagePath,
+				'junction',
+			);
+		const file = join(directory, filename);
+		seed(file);
+		return { directory, file, packagePath };
+	}
+
+	function run(directory: string, args: string[], status = 0) {
+		const result = execute(directory, ['repl', ...args, '--format', 'json']);
+		expect(result.status, result.stderr || result.stdout).toBe(status);
+		return JSON.parse(result.stdout);
+	}
+
+	const db = ['--db', `sqlite:${filename}`];
+
+	it('reports the typed rows and exact SQL of ordinary and composed reads', async () => {
+		const { directory } = await fixture();
+		const read = run(directory, [...db, '--eval', select]);
+		expect(read.summary).toStrictEqual(complete);
+		expect(read.queries).toMatchObject([
+			{
+				sql: 'SELECT "employees"."id", "employees"."active", "employees"."wide" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+				params: [],
+				rowCount: 2,
+				rows: [
+					{ id: 1, active: true, wide: '9007199254740993' },
+					{ id: 2, active: false, wide: null },
+				],
+			},
+		]);
+		expect(read.queries[0]).not.toHaveProperty('affectedRows');
+		const composed = run(directory, [
+			...db,
+			'--eval',
+			'with picked as (employees | where id = 2 | select id, active)\npicked | select id, active',
+		]);
+		expect(composed.queries).toMatchObject([
+			{
+				sql: 'WITH "picked" AS (SELECT "employees"."id", "employees"."active" FROM "main"."employees" WHERE "employees"."id" = $1) SELECT "picked"."id", "picked"."active" FROM "picked"',
+				params: ['2'],
+				rows: [{ id: 2, active: false }],
+				rowCount: 1,
+			},
+		]);
+	}, 120_000);
+
+	it('previews unconfirmed writes and reports confirmed changes separately from the answer', async () => {
+		const { directory } = await fixture();
+		const dry = run(directory, [...db, '--eval', program.join('\n')]);
+		expect(dry.summary).toStrictEqual(preview);
+		expect(dry.queries).toMatchObject([
+			{ requiresConfirmation: true, sql: programSql, params: [], sequence },
+		]);
+		expect(dry.queries[0]).not.toHaveProperty('affectedRows');
+		const offline = run(directory, [
+			'--dialect',
+			'sqlite',
+			'--eval',
+			`${program.join('\n')}!`,
+		]);
+		expect(offline.summary).toStrictEqual(preview);
+		expect(offline.queries).toMatchObject([
+			{ sql: programSql, params: [], sequence },
+		]);
+		expect(offline.queries[0]).not.toHaveProperty('rows');
+		await writeFile(
+			join(directory, 'program.dbsp'),
+			`${program.join(' \\\n')}!\n`,
+		);
+		const written = run(directory, [...db, '--input', 'program.dbsp']);
+		expect(written.summary).toStrictEqual(complete);
+		const evaluated = run((await fixture()).directory, [
+			...db,
+			'--eval',
+			`${program.join('\n')}!`,
+		]);
+		expect(evaluated.summary).toStrictEqual(complete);
+		for (const result of [written, evaluated])
+			expect(result.queries).toMatchObject([
+				{ sequence, rows: [{ id: 4 }], rowCount: 1, affectedRows: 2 },
+			]);
+
+		const updateSql =
+			'UPDATE "main"."employees" SET "name" = $1 WHERE "employees"."id" = $2';
+		const update = "update employees set name = 'Bea' where id = 2!";
+		const text = execute(directory, ['repl', ...db, '--eval', update]);
+		expect(text.status, text.stderr).toBe(0);
+		expect(text.stdout).toContain(
+			`${updateSql}\n\nParameters: ["Bea", "2"]\n\nRows: 0\nAffected rows: 1\n[]`,
+		);
+		await writeFile(
+			join(directory, 'rollback.dbsp'),
+			[
+				"insert into employees set id = 5, name = 'Eve', active = true | select id | bind first \\",
+				"insert into employees set id = 4, name = 'Duplicate', active = false | select id | bind second \\",
+				'first | select id!',
+				"update employees set name = 'Nobody' where id = 99!",
+				'employees | select id, name, active | order by id',
+			].join('\n'),
+		);
+		const rollback = run(directory, [...db, '--input', 'rollback.dbsp'], 1);
+		expect(rollback.summary).toStrictEqual({
+			executed: 2,
+			compiled: 0,
+			failed: 1,
+			notRun: 0,
+		});
+		expect(rollback.queries).toMatchObject([
+			{
+				status: 'failed',
+				error: 'Database error: UNIQUE constraint failed: employees.id',
+			},
+			{
+				sql: updateSql,
+				params: ['Nobody', '99'],
+				rows: [],
+				rowCount: 0,
+				affectedRows: 0,
+			},
+			{
+				rows: [
+					{ id: 1, name: 'Ada', active: true },
+					{ id: 2, name: 'Bea', active: false },
+					{ id: 4, name: 'Dee', active: false },
+				],
+			},
+		]);
+		expect(rollback.queries[0]).not.toHaveProperty('affectedRows');
+	}, 120_000);
+
+	it('evaluates assertions only on observed database results', async () => {
+		const { directory } = await fixture();
+		const input = join(directory, 'asserted.dbsp');
+		const asserts = join(directory, 'asserted.assert.dbsp');
+		const args = [
+			'--input',
+			'asserted.dbsp',
+			'--assert',
+			'asserted.assert.dbsp',
+		];
+		await writeFile(input, `${select}\n`);
+		await writeFile(
+			asserts,
+			'--- query: 0\ndb.value.equals: {"row":0,"column":"active","value":true}\n',
+		);
+		expect(run(directory, [...db, ...args]).assertions).toMatchObject({
+			passed: 1,
+			failed: 0,
+			skipped: 0,
+		});
+		expect(
+			run(directory, ['--dialect', 'sqlite', ...args]).assertions,
+		).toMatchObject({ passed: 0, failed: 0, skipped: 1 });
+		await writeFile(
+			input,
+			"insert into employees set id = 7, name = 'Dry', active = true\n",
+		);
+		await writeFile(asserts, '--- query: 0\ndb.rows.equals: 0\n');
+		expect(run(directory, [...db, ...args], 1).assertions).toMatchObject({
+			passed: 0,
+			failed: 1,
+			skipped: 0,
+			results: [
+				{
+					assertions: [
+						{
+							passed: false,
+							message:
+								'Database assertions require execution. Add ! to confirm this mutation.',
+						},
+					],
+				},
+			],
+		});
+	}, 120_000);
+
+	it('refuses missing databases, raw SQL, ledger routes and a broken adapter entry', async () => {
+		const { directory, file, packagePath } = await fixture(false);
+		const args = ['--dialect', 'sqlite', '--eval', select];
+		// Vitest supplies the workspace's hoisted packages through NODE_PATH.
+		vi.stubEnv('NODE_PATH', undefined);
+		try {
+			expect(run(directory, args, 1)).toMatchObject({
+				error:
+					'SQLite batches require @dbsp/adapter-sqlite in the invoking project.',
+			});
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		await mkdir(packagePath);
+		await writeFile(join(packagePath, 'package.json'), '{"main":"index.mjs"}');
+		await writeFile(
+			join(packagePath, 'index.mjs'),
+			'throw new Error("SQLite fixture failed to initialize");',
+		);
+		expect(run(directory, args, 1)).toMatchObject({
+			error: 'SQLite fixture failed to initialize',
+		});
+		const conflict = execute(directory, [
+			'repl',
+			...db,
+			'--dialect',
+			'postgresql',
+			'--eval',
+			select,
+		]);
+		expect(conflict.status).toBe(1);
+		expect(conflict.stderr).toBe(
+			'❌ --dialect and --db select different databases.\n',
+		);
+		await rm(packagePath, { recursive: true });
+		await symlink(
+			join(repositoryRoot, 'packages', 'adapter-sqlite'),
+			packagePath,
+			'junction',
+		);
+		expect(
+			run(directory, ['--db', 'sqlite:missing.db', '--eval', select], 1),
+		).toMatchObject({ error: 'unable to open database file' });
+		expect(existsSync(join(directory, 'missing.db'))).toBe(false);
+		await writeFile(
+			join(directory, 'blocked.dbsp'),
+			'!SELECT 1\n.import anything.sql\n.exit\n',
+		);
+		const blocked = run(directory, [...db, '--input', 'blocked.dbsp'], 1);
+		expect(blocked.summary).toStrictEqual({
+			executed: 1,
+			compiled: 0,
+			failed: 2,
+			notRun: 0,
+		});
+		expect(
+			blocked.queries.slice(0, 2).map(({ error }: { error: string }) => error),
+		).toStrictEqual([
+			'SQLite batch mode accepts NQL and .exit or .quit. Confirm writes with a trailing !.',
+			'SQLite batch mode accepts NQL and .exit or .quit. Confirm writes with a trailing !.',
+		]);
+		const ledger = execute(directory, ['inspect', '--db', `sqlite:${file}`]);
+		expect(ledger.status).toBe(1);
+		expect(ledger.stderr).toContain(
+			'This command requires a PostgreSQL ledger. For SQLite, use introspect from @dbsp/adapter-sqlite.',
+		);
+	}, 120_000);
+
+	it.skipIf(process.platform === 'win32')(
+		'opens the literal symlink path and closes its handle on success or error',
+		async () => {
+			const { directory, packagePath } = await fixture(false);
+			const nested = join(directory, 'linked', 'inside');
+			await mkdir(nested, { recursive: true });
+			await symlink(nested, join(directory, 'ref'), 'dir');
+			seed(join(directory, 'linked', filename), 'Filesystem');
+			await mkdir(packagePath);
+			await writeFile(
+				join(packagePath, 'package.json'),
+				'{"main":"index.mjs"}',
+			);
+			const adapterUrl = pathToFileURL(
+				join(repositoryRoot, 'packages/adapter-sqlite/dist/index.js'),
+			).href;
+			await writeFile(
+				join(packagePath, 'index.mjs'),
+				`
+			import { appendFileSync } from 'node:fs';
+			import * as sqlite from ${JSON.stringify(adapterUrl)};
+			export const { createSqliteAdapter, createSqliteCompileOnlyAdapter } = sqlite;
+			export function openSqliteDatabase(uri) {
+				appendFileSync('handle.log', uri + '\\n');
+				const database = sqlite.openSqliteDatabase(uri);
+				const close = database.close.bind(database);
+				database.close = () => { close(); appendFileSync('handle.log', 'closed\\n'); };
+				return database;
+			}
+		`,
+			);
+			const path = `sqlite:ref/../${filename}`;
+			const query = 'employees | where id = 1 | select name';
+			expect(
+				run(directory, ['--db', path, '--eval', query]).queries,
+			).toMatchObject([
+				{
+					sql: 'SELECT "employees"."name" FROM "main"."employees" WHERE "employees"."id" = $1',
+					params: ['1'],
+					rows: [{ name: 'Filesystem' }],
+				},
+			]);
+			await writeFile(join(directory, 'input.dbsp'), query);
+			expect(
+				run(
+					directory,
+					[
+						'--db',
+						path,
+						'--input',
+						'input.dbsp',
+						'--assert',
+						'absent.assert.dbsp',
+					],
+					1,
+				),
+			).toMatchObject({
+				error: expect.stringContaining('Failed to read assertion file'),
+			});
+			const uri = `file://${directory}/ref/../Project%20%23%25.db?mode=rw`;
+			expect(
+				(await readFile(join(directory, 'handle.log'), 'utf8'))
+					.trim()
+					.split('\n'),
+			).toStrictEqual([uri, 'closed', uri, 'closed']);
+		},
+		120_000,
+	);
 });
 
 describe('dbsp repl batch: the outcome of every statement', () => {
