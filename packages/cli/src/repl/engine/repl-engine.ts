@@ -29,8 +29,12 @@ import {
 } from '../db-connection.js';
 import { type BatchState, processDotCommand } from '../dot-commands.js';
 import { showIncluded } from '../exact-values.js';
-import { getModeWarning, parseInputMode } from '../mode-escape.js';
-import { compileNqlToSql, readNqlConfirmation } from '../nql-executor.js';
+import {
+	getModeWarning,
+	parseInputMode,
+	readNqlConfirmation,
+} from '../mode-escape.js';
+import { compileNqlToSql } from '../nql-executor.js';
 import type { QueryResult } from '../types.js';
 import type {
 	EngineConfig,

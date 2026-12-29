@@ -6,6 +6,7 @@
  * - SQL mode (.sql): input is raw SQL, ! escapes to natural query
  */
 
+import { NqlLexer } from '@dbsp/nql';
 import type { QueryMode } from './types.js';
 
 export interface ModeEscapeResult {
@@ -41,6 +42,20 @@ export function parseInputMode(
 		(mode === 'natural' && escaped) || (mode === 'sql' && !escaped);
 
 	return { content, isRawSql, escaped };
+}
+
+/** A trailing bang confirms a write only when it is outside strings and comments. */
+export function readNqlConfirmation(input: string): {
+	source: string;
+	confirmed: boolean;
+} {
+	const trimmed = input.trim();
+	const confirmed =
+		trimmed.endsWith('!') &&
+		NqlLexer.tokenize(trimmed).errors.some(
+			({ offset }) => offset === trimmed.length - 1,
+		);
+	return { source: confirmed ? trimmed.slice(0, -1).trim() : input, confirmed };
 }
 
 /**

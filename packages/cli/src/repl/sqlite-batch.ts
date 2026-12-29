@@ -6,7 +6,8 @@ import { pathToFileURL } from 'node:url';
 import type { Adapter, ModelIR } from '@dbsp/types';
 import { isExitCommand } from './batch-internals.js';
 import type { EngineEvent } from './engine/engine-types.js';
-import { describeNqlStatement, readNqlConfirmation } from './nql-executor.js';
+import { readNqlConfirmation } from './mode-escape.js';
+import { describeNqlStatement } from './nql-executor.js';
 import type { QueryResult } from './types.js';
 
 const PACKAGE = '@dbsp/adapter-sqlite';
