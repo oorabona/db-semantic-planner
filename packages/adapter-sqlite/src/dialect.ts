@@ -424,6 +424,12 @@ function beginVisitedPath(key: Node): Node {
 	};
 }
 
+const sqliteIncludeOrder: NonNullable<CompilerDialect['includeJson']>['order'] =
+	(sort, column) =>
+		classifySqliteColumn(column).kind === 'decimal' && sort.SortBy.node
+			? orderSqliteDecimal(sort.SortBy, sort.SortBy.node)
+			: [sort];
+
 export const sqliteCompilerDialect: CompilerDialect = {
 	lowerScalarSubquery,
 	render: deparseSqlite,
@@ -455,11 +461,7 @@ export const sqliteCompilerDialect: CompilerDialect = {
 		embed: (value) => funcCall('json', [value]),
 		aggregate: 'json_group_array',
 		emptyArray: () => stringConstNode('[]'),
-		order(sort, column) {
-			return classifySqliteColumn(column).kind === 'decimal' && sort.SortBy.node
-				? orderSqliteDecimal(sort.SortBy, sort.SortBy.node)
-				: [sort];
-		},
+		order: sqliteIncludeOrder,
 		encodeValue(value, column) {
 			const kind = classifySqliteColumn(column);
 			switch (kind.kind) {
@@ -478,6 +480,44 @@ export const sqliteCompilerDialect: CompilerDialect = {
 				default:
 					return value;
 			}
+		},
+	},
+	includeFlat: {
+		order: sqliteIncludeOrder,
+		join(selection, alias, identity) {
+			const source = selection.fromClause?.[0];
+			const first = identity[0];
+			if (!source || !('RangeVar' in source) || first === undefined)
+				throw new Error('Flat includes require a declared target primary key.');
+			return {
+				JoinExpr: {
+					jointype: 'JOIN_LEFT',
+					rarg: {
+						RangeVar: { ...source.RangeVar, alias: { aliasname: alias } },
+					},
+					quals: {
+						SubLink: {
+							subLinkType: 'ANY_SUBLINK',
+							testexpr:
+								identity.length === 1
+									? first.outer
+									: {
+											RowExpr: {
+												args: identity.map(({ outer }) => outer),
+												row_format: 'COERCE_IMPLICIT_CAST',
+											},
+										},
+							operName: [{ String: { sval: '=' } }],
+							subselect: {
+								SelectStmt: {
+									...selection,
+									targetList: identity.map(({ inner }) => sqlResTarget(inner)),
+								},
+							},
+						},
+					},
+				},
+			};
 		},
 	},
 	encodeComparison: {
