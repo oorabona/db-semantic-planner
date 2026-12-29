@@ -8,13 +8,19 @@ import {
 	sqlColumnRefStar,
 	sqlResTarget,
 } from '@dbsp/adapter-pgsql/internal';
-import { outputName, referenceFields } from './aggregate-read.js';
 import { orderSqliteDecimal } from './decimal-read.js';
 import { foldSqliteIdentifier } from './names.js';
 import type { SqliteReadProjection } from './read.js';
 
 type SqlNode = Parameters<CompilerDialect['render']>[0];
 type SelectStatement = Extract<SqlNode, { SelectStmt: unknown }>['SelectStmt'];
+
+export type RankedColumnSlot = {
+	readonly key: string;
+	readonly range: string;
+	readonly name: string;
+	readonly value: SqlNode;
+};
 
 /** Evaluate selected values before ranking or expanding their decimal sort keys. */
 export function materializeSqliteOrdering(
@@ -24,11 +30,17 @@ export function materializeSqliteOrdering(
 	outputPositions: readonly number[],
 	partition: readonly SqlNode[] | undefined,
 	visibleNames: Iterable<string>,
-	rankedRoot?: string,
+	rank?: {
+		readonly root: string;
+		readonly projections: readonly (RankedColumnSlot | undefined)[];
+		readonly order: readonly (RankedColumnSlot | undefined)[];
+		readonly partition: readonly RankedColumnSlot[];
+	},
 ): {
 	ordered: SelectStatement;
 	partition: SqlNode[] | undefined;
 	privatePrefix: number;
+	wildcardPrivatePrefix?: number;
 } {
 	const {
 		distinctClause,
@@ -51,75 +63,55 @@ export function materializeSqliteOrdering(
 	].map(foldSqliteIdentifier);
 	let prefix = '__dbsp_order_value_';
 	while (publicNames.some((name) => name.startsWith(prefix))) prefix += '_';
-	const names = projection.outputs.map((output, index) =>
-		output.kind === 'value' ? queryLocal(`${prefix}${index}`) : undefined,
-	);
-	const hasStar = names.some((name) => name === undefined);
-	const wildcardRoot =
-		hasStar && rankedRoot !== undefined
-			? foldSqliteIdentifier(rankedRoot)
+	const hasStar = projection.outputs.some(({ kind }) => kind === 'star');
+	const slots = new Map<string, ReturnType<typeof queryLocal>>();
+	const wildcardSlot = (column: RankedColumnSlot) =>
+		hasStar && column.range === rank?.root
+			? queryLocal(column.name)
 			: undefined;
-	const hiddenTargets: {
-		node: SqlNode;
-		name: ReturnType<typeof queryLocal>;
-	}[] = [];
-	const root = rankedRoot && foldSqliteIdentifier(rankedRoot);
-	const rootColumns =
-		rankedRoot === undefined
-			? undefined
-			: new Set(
-					projection.table.columns.map(({ name }) =>
-						foldSqliteIdentifier(name),
-					),
-				);
-	const directIdentity = (node: SqlNode | undefined) => {
-		if (root === undefined) return undefined;
-		const fields = referenceFields(node);
-		const column = outputName(fields?.at(-1));
-		if (!fields || fields.length > 2 || column === undefined) return undefined;
-		const name = foldSqliteIdentifier(column);
-		const qualifier = outputName(fields.at(-2));
-		if (qualifier === undefined && !rootColumns?.has(name)) return undefined;
-		return JSON.stringify([
-			qualifier === undefined ? root : foldSqliteIdentifier(qualifier),
-			name,
-		]);
-	};
-	const sameCandidate = (left: SqlNode | undefined, right: SqlNode) => {
-		const identity = directIdentity(right);
-		return identity === undefined
-			? isDeepStrictEqual(left, right)
-			: identity === directIdentity(left);
-	};
-	const staged = (node: SqlNode): SqlNode => {
-		const position = targetList.findIndex(
-			(target, index) =>
-				names[index] !== undefined &&
-				'ResTarget' in target &&
-				sameCandidate(target.ResTarget.val, node),
-		);
-		const name = names[position];
-		if (name) return sqlColumnRef(name, materialized);
-		if (wildcardRoot !== undefined) {
-			const fields = referenceFields(node);
-			const qualifier = outputName(fields?.at(-2));
-			const field = outputName(fields?.at(-1));
-			if (
-				field !== undefined &&
-				qualifier !== undefined &&
-				foldSqliteIdentifier(qualifier) === wildcardRoot
-			)
-				return sqlColumnRef(queryLocal(field), materialized);
+	const selected: SqlNode[] = [];
+	let wildcardIndex = -1;
+	let projectWildcardAliases = false;
+	const names = projection.outputs.map((output, index) => {
+		const target = targetList[index];
+		if (!target || !('ResTarget' in target))
+			throw new Error('Missing SQLite read target.');
+		if (output.kind === 'star') {
+			wildcardIndex = selected.length;
+			selected.push(target);
+			return undefined;
 		}
-		const shared =
-			rankedRoot === undefined
-				? undefined
-				: hiddenTargets.find((target) => sameCandidate(target.node, node));
-		if (shared) return sqlColumnRef(shared.name, materialized);
+		const slot = rank?.projections[index];
+		const existing = slot && (wildcardSlot(slot) ?? slots.get(slot.key));
+		if (existing) {
+			projectWildcardAliases ||= hasStar;
+			return existing;
+		}
+		const name = queryLocal(`${prefix}${index}`);
+		if (slot) slots.set(slot.key, name);
+		selected.push({ ResTarget: { ...target.ResTarget, name } });
+		return name;
+	});
+	const hiddenTargets: SqlNode[] = [];
+	const staged = (node: SqlNode, column?: RankedColumnSlot): SqlNode => {
+		if (column) {
+			const name = wildcardSlot(column) ?? slots.get(column.key);
+			if (name) return sqlColumnRef(name, materialized);
+		} else if (!rank) {
+			const position = targetList.findIndex(
+				(target, index) =>
+					names[index] !== undefined &&
+					'ResTarget' in target &&
+					isDeepStrictEqual(target.ResTarget.val, node),
+			);
+			const name = names[position];
+			if (name) return sqlColumnRef(name, materialized);
+		}
 		const hidden = queryLocal(
 			`${prefix}${names.length + hiddenTargets.length}`,
 		);
-		hiddenTargets.push({ node, name: hidden });
+		if (column) slots.set(column.key, hidden);
+		hiddenTargets.push(sqlResTarget(node, hidden));
 		return sqlColumnRef(hidden, materialized);
 	};
 	const order = (sortClause ?? []).flatMap((node, index): SqlNode[] => {
@@ -128,39 +120,38 @@ export function materializeSqliteOrdering(
 		const selected = names[outputPositions[index] ?? -1];
 		const value = selected
 			? sqlColumnRef(selected, materialized)
-			: staged(node.SortBy.node);
+			: staged(node.SortBy.node, rank?.order[index]);
 		return decimalKeys.has(node)
 			? orderSqliteDecimal(node.SortBy, value)
 			: [{ SortBy: { ...node.SortBy, node: value } }];
 	});
-	const stagedPartition = partition?.map(staged);
-	const selected = targetList.map((target, index) => {
-		if (!('ResTarget' in target))
-			throw new Error('Missing SQLite read target.');
-		const name = names[index];
-		return name ? { ResTarget: { ...target.ResTarget, name } } : target;
-	});
+	const stagedPartition = rank
+		? rank.partition.map((column) => staged(column.value, column))
+		: partition?.map((node) => staged(node));
+	// Restore explicit output positions outside the candidate. Keep the candidate's
+	// private columns together so the wildcard expands them before the root fields.
+	if (projectWildcardAliases)
+		selected.push(...selected.splice(wildcardIndex, 1));
 	const candidates: SqlNode = {
 		SelectStmt: {
 			...body,
-			targetList: [
-				...hiddenTargets.map(({ node, name }) => sqlResTarget(node, name)),
-				...selected,
-			],
+			targetList: [...hiddenTargets, ...selected],
 		},
 	};
 	const ordered: SelectStatement = {
-		targetList: hasStar
-			? [sqlResTarget(sqlColumnRefStar(materialized))]
-			: projection.outputs.map((output, index) => {
-					const name = names[index];
-					if (output.kind !== 'value' || !name)
-						throw new Error('Missing named SQLite read target.');
-					return sqlResTarget(
-						sqlColumnRef(name, materialized),
-						queryLocal(output.output),
-					);
-				}),
+		targetList:
+			hasStar && !projectWildcardAliases
+				? [sqlResTarget(sqlColumnRefStar(materialized))]
+				: projection.outputs.map((output, index) => {
+						if (output.kind === 'star')
+							return sqlResTarget(sqlColumnRefStar(materialized));
+						const name = names[index];
+						if (!name) throw new Error('Missing named SQLite read target.');
+						return sqlResTarget(
+							sqlColumnRef(name, materialized),
+							queryLocal(output.output),
+						);
+					}),
 		fromClause: [{ RangeVar: { relname: materializedName } }],
 		withClause: {
 			ctes: [
@@ -182,7 +173,11 @@ export function materializeSqliteOrdering(
 	return {
 		ordered,
 		partition: stagedPartition,
-		privatePrefix: hasStar ? hiddenTargets.length : 0,
+		privatePrefix:
+			hasStar && !projectWildcardAliases ? hiddenTargets.length : 0,
+		...(projectWildcardAliases && {
+			wildcardPrivatePrefix: hiddenTargets.length + selected.length - 1,
+		}),
 	};
 }
 

@@ -5806,7 +5806,7 @@ function stagedDistinctOnSql(
 	candidate: string,
 	keys: readonly (number | string)[],
 	order: readonly (readonly [number | string, string])[],
-	outputs: readonly string[] | '*',
+	outputs: readonly (string | readonly [number | string, string])[] | '*',
 ): string {
 	const stage = '"__dbsp_order_values"';
 	const slot = (key: number | string) =>
@@ -5818,7 +5818,12 @@ function stagedDistinctOnSql(
 	const publicSlots =
 		outputs === '*'
 			? [`${stage}.*`]
-			: outputs.map((output, index) => `${slot(index)} AS "${output}"`);
+			: outputs.map((output, index) => {
+					if (output === '*') return `${stage}.*`;
+					const [key, name] =
+						typeof output === 'string' ? [index, output] : output;
+					return `${slot(key)} AS "${name}"`;
+				});
 	const rank = `"row_number"() OVER (PARTITION BY ${keys.map(slot).join(', ')} ORDER BY ${terms.join(', ')}) AS "__dbsp_rank"`;
 	const ranked = `WITH ${stage} AS MATERIALIZED (${candidate}) SELECT ${[rank, ...sortSlots, ...publicSlots].join(', ')} FROM ${stage}`;
 	const outerOrder = order.map(
@@ -6276,6 +6281,35 @@ it('ranks complete joined, windowed and grouped reads before paging representati
 			/DISTINCT ON cannot preserve representatives/,
 		);
 		if (sqlite) {
+			const homonymous = peers
+				.columns([
+					exprRef('events.id').as('rootId'),
+					exprRef('peer.id').as('id'),
+				])
+				.where(
+					and(
+						neq('events.id', exprRef('peer.id')),
+						inArray('events.id', [1, 2]),
+						inArray('peer.id', [1, 2]),
+					),
+				)
+				.distinctOn('events.id', 'peer.id')
+				.limit(1);
+			await expect(
+				homonymous.orderBy('id').orderBy(exprRef('events.id')).all(),
+			).rejects.toThrow(/Use orderBy\(exprRef/);
+			await expect(
+				homonymous
+					.orderBy(exprRef('events.id'))
+					.orderBy(exprRef('peer.id'))
+					.all(),
+			).resolves.toStrictEqual([{ rootId: 1, id: 2 }]);
+			await expect(
+				homonymous
+					.orderBy(exprRef('peer.id'))
+					.orderBy(exprRef('events.id'))
+					.all(),
+			).resolves.toStrictEqual([{ rootId: 2, id: 1 }]);
 			for (const alias of ['team', 'events.team']) {
 				const shadow = joined
 					.columns(['id', exprRef('bucket').as(alias)])
@@ -6381,6 +6415,12 @@ it('shares the completed view values across the rank, ordering and public projec
 		.distinctOn('observed.k')
 		.orderBy('observed.k')
 		.orderBy('observed.id');
+	const aliasedWildcard = wildcard.columns([
+		exprRef('observed.k').as('namedKey'),
+		'*',
+		exprRef('real.team').as('inputTeam'),
+		exprRef('observed.k').as('copiedKey'),
+	]);
 	const joinSql =
 		'FROM "main"."input" JOIN "main"."observed" AS "v" ON "input"."id" = "v"."id"';
 	const asc = 'ASC NULLS LAST';
@@ -6450,16 +6490,55 @@ it('shares the completed view values across the rank, ordering and public projec
 			[{ id: 1, team: 1, k: 0, score: 1 }],
 			{ ...keyCalls, ...scoreCalls },
 		],
+		[
+			aliasedWildcard,
+			stagedDistinctOnSql(
+				'SELECT "real"."team" AS "__dbsp_order_value_2", "observed".* FROM "main"."observed" JOIN "main"."input" AS "real" ON "observed"."id" = "real"."id"',
+				['k'],
+				[
+					['k', asc],
+					['id', asc],
+				],
+				[['k', 'namedKey'], '*', 'inputTeam', ['k', 'copiedKey']],
+			),
+			[
+				{
+					namedKey: 0,
+					id: 1,
+					team: 1,
+					k: 0,
+					score: 1,
+					inputTeam: 1,
+					copiedKey: 0,
+				},
+			],
+			{ ...keyCalls, ...scoreCalls },
+		],
 	] as const) {
 		calls.clear();
 		const dump = query.dump();
 		expect([dump.sql, dump.params]).toStrictEqual([sql, []]);
 		await expect(query.all()).resolves.toStrictEqual(rows);
 		expect(Object.fromEntries(calls)).toStrictEqual(expectedCalls);
+		if (query === aliasedWildcard) {
+			calls.clear();
+			const streamed = await Array.fromAsync(query.stream());
+			expect(streamed).toStrictEqual(rows);
+			expect(Object.keys(streamed[0] ?? {})).toStrictEqual([
+				'namedKey',
+				'id',
+				'team',
+				'k',
+				'score',
+				'inputTeam',
+				'copiedKey',
+			]);
+			expect(Object.fromEntries(calls)).toStrictEqual(expectedCalls);
+		}
 	}
 });
 
-it('reuses the selected root cell for equivalent bare and qualified ranking references', async () => {
+it('shares resolved rank columns across equivalent projections and sort keys', async () => {
 	const database = openSqliteDatabase();
 	onTestFinished(() => database.close());
 	const calls = new Map<number, number>();
@@ -6491,6 +6570,15 @@ it('reuses the selected root cell for equivalent bare and qualified ranking refe
 		{ key: 2, n: 2n },
 	]);
 	const ranked = grouped.distinctOn('k').orderBy('k').orderBy('n');
+	const projected = grouped
+		.columns([
+			exprRef('k').as('key'),
+			exprRef('observed.k').as('qualified'),
+			count().as('n'),
+		])
+		.distinctOn('observed.k')
+		.orderBy(exprRef('observed.k'))
+		.orderBy('n');
 	const sorted = orm
 		.select('scored')
 		.columns(['id', 'team', exprRef('k').as('shown'), count().as('n')])
@@ -6498,6 +6586,13 @@ it('reuses the selected root cell for equivalent bare and qualified ranking refe
 		.distinctOn('team')
 		.orderBy('team')
 		.orderBy('scored.k', 'desc');
+	const projectedSort = sorted.columns([
+		'id',
+		'team',
+		exprRef('k').as('shown'),
+		exprRef('scored.k').as('qualified'),
+		count().as('n'),
+	]);
 	for (const [query, sql, rows, observed] of [
 		[
 			ranked,
@@ -6513,6 +6608,28 @@ it('reuses the selected root cell for equivalent bare and qualified ranking refe
 			[
 				{ key: 1, n: 2n },
 				{ key: 2, n: 2n },
+			],
+			[
+				[1, 1],
+				[2, 1],
+				[3, 1],
+				[4, 1],
+			],
+		],
+		[
+			projected,
+			stagedDistinctOnSql(
+				'SELECT "k" AS "__dbsp_order_value_0", "count"(*) AS "__dbsp_order_value_2" FROM "main"."observed" GROUP BY "observed"."k"',
+				[0],
+				[
+					[0, 'ASC NULLS LAST'],
+					[2, 'ASC NULLS LAST'],
+				],
+				['key', [0, 'qualified'], 'n'],
+			),
+			[
+				{ key: 1, qualified: 1, n: 2n },
+				{ key: 2, qualified: 2, n: 2n },
 			],
 			[
 				[1, 1],
@@ -6538,10 +6655,27 @@ it('reuses the selected root cell for equivalent bare and qualified ranking refe
 				[2, 1],
 			],
 		],
+		[
+			projectedSort,
+			stagedDistinctOnSql(
+				'SELECT "scored"."id" AS "__dbsp_order_value_0", "scored"."team" AS "__dbsp_order_value_1", "k" AS "__dbsp_order_value_2", "count"(*) AS "__dbsp_order_value_4" FROM "main"."scored" GROUP BY "scored"."id", "scored"."team", "scored"."k"',
+				[1],
+				[
+					[1, 'ASC NULLS LAST'],
+					[2, 'DESC NULLS FIRST'],
+				],
+				['id', 'team', 'shown', [2, 'qualified'], 'n'],
+			),
+			[{ id: 2, team: 1, shown: 2, qualified: 2, n: 1n }],
+			[
+				[1, 1],
+				[2, 1],
+			],
+		],
 	] as const) {
 		calls.clear();
 		await expect(query.all()).resolves.toStrictEqual(rows);
-		expect([...calls]).toStrictEqual(observed);
+		expect(calls).toStrictEqual(new Map(observed));
 		const dump = query.dump();
 		expect([dump.sql, dump.params]).toStrictEqual([sql, []]);
 	}
