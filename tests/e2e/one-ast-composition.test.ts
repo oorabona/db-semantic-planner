@@ -10,6 +10,7 @@ import {
 import {
 	and,
 	any,
+	batchValues,
 	caseWhen,
 	cast,
 	col,
@@ -4441,6 +4442,224 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			params: [1, 4],
 		});
 		expect(await query.all()).toEqual([{ id: 5 }, { id: 6 }]);
+	});
+
+	it('bounds the recursive range when the joined table also has a depth column', async () => {
+		await execInSchema(
+			SCHEMA,
+			`CREATE TABLE depth_nodes (id integer PRIMARY KEY, parent_id integer, depth integer);
+			 INSERT INTO depth_nodes VALUES (1, NULL, -1), (2, 1, -1), (3, 2, -1), (4, 3, -1);`,
+		);
+		const definition = schema({
+			depthNodes: {
+				id: { type: 'integer', primaryKey: true },
+				parentId: { type: 'integer', nullable: true },
+				depth: 'integer',
+			},
+		});
+		const orm = createOrm({
+			schema: definition,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const query = orm
+			.recursive('walk', {
+				base: orm
+					.select('depthNodes')
+					.columns(['id', literal(0).as('depth')])
+					.where(eq('id', 1)),
+				step: orm
+					.select('depthNodes')
+					.join('walk', {
+						as: 'r',
+						on: eq('depthNodes.parentId', exprRef('r.id')),
+					})
+					.columns(['id', op('+', exprRef('r.depth'), literal(1)).as('depth')]),
+				maxDepth: 2,
+			})
+			.columns(['id', 'depth'])
+			.orderBy('depth');
+		expect.soft(query.dump()).toMatchObject({
+			sql: 'WITH RECURSIVE walk AS (SELECT depth_nodes.id, 0 AS depth FROM one_ast_composition_e2e.depth_nodes WHERE depth_nodes.id = $1 UNION ALL SELECT depth_nodes.id, r.depth + 1 AS depth FROM one_ast_composition_e2e.depth_nodes JOIN walk AS r ON depth_nodes.parent_id = r.id WHERE r.depth < $2) SELECT walk.id, walk.depth FROM walk ORDER BY walk.depth ASC',
+			params: [1, 2],
+		});
+		expect(await query.all()).toStrictEqual([
+			{ id: 1, depth: 0 },
+			{ id: 2, depth: 1 },
+			{ id: 3, depth: 2 },
+		]);
+	});
+
+	describe('resolved recursive depth bounds', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const depth = 'd'.repeat(63);
+		const longDepth = `${depth}_long`;
+		const definition = schema({
+			boundedNodes: {
+				id,
+				parentId: ref('walk', { as: 'parent' }),
+				depth: 'integer',
+			},
+			boundedEdges: {
+				id,
+				parentId: 'integer',
+				markerId: ref('boundedMarkers', { as: 'markerRow' }),
+			},
+			boundedMarkers: { id, depth: 'integer' },
+			boundedLongNodes: { id, parentId: 'integer', [depth]: 'integer' },
+			walk: { id, depth: 'integer' },
+		});
+		const rows = [{ id: 1 }, { id: 2 }, { id: 3 }];
+		const depthOrm = async () =>
+			createOrm({
+				schema: definition,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+		beforeAll(async () => {
+			await execInSchema(
+				SCHEMA,
+				`CREATE TABLE bounded_nodes(id INT PRIMARY KEY, parent_id INT, depth INT);
+				INSERT INTO bounded_nodes VALUES(1,0,-1),(2,1,-1),(3,2,-1),(4,3,-1);
+				CREATE TABLE bounded_markers(id INT PRIMARY KEY, depth INT);
+				INSERT INTO bounded_markers VALUES(1,-1);
+				CREATE TABLE bounded_edges(id INT PRIMARY KEY, parent_id INT, marker_id INT);
+				INSERT INTO bounded_edges VALUES(1,0,1),(2,1,1),(3,2,1),(4,3,1);
+				CREATE TABLE walk(id INT PRIMARY KEY, depth INT);
+				INSERT INTO walk VALUES(0,0);
+				CREATE TABLE bounded_long_nodes(id INT PRIMARY KEY, parent_id INT, "${depth}" INT);
+				INSERT INTO bounded_long_nodes VALUES(1,0,-1),(2,1,-1),(3,2,-1),(4,3,-1);`,
+			);
+		});
+
+		it('uses the recursive binding when a batch has the same name', async () => {
+			const orm = await depthOrm();
+			const batch = batchValues(
+				[
+					[2, 3, 4],
+					[-1, -1, -1],
+				],
+				['key', 'depth'],
+				['int4', 'int4'],
+				{ alias: 'walk' },
+			);
+			const query = orm
+				.recursive('walk', {
+					base: orm
+						.select('boundedNodes')
+						.columns(['id', literal(0).as('depth')])
+						.where(eq('id', 1)),
+					step: orm
+						.select('boundedNodes')
+						.join(batch, { on: eq('boundedNodes.id', exprRef('walk.key')) })
+						.join('walk', {
+							as: 'r',
+							on: eq('boundedNodes.parentId', exprRef('r.id')),
+						})
+						.columns([
+							'id',
+							op('+', exprRef('r.depth'), literal(1)).as('depth'),
+						]),
+					maxDepth: 2,
+				})
+				.columns(['id'])
+				.orderBy('id');
+			expect.soft(query.dump()).toMatchObject({
+				sql: 'WITH RECURSIVE walk AS (SELECT bounded_nodes.id, 0 AS depth FROM one_ast_composition_e2e.bounded_nodes WHERE bounded_nodes.id = $1 UNION ALL SELECT bounded_nodes.id, r.depth + 1 AS depth FROM one_ast_composition_e2e.bounded_nodes JOIN (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS key, pg_catalog.unnest(CAST($3 AS int4[])) AS depth) AS walk ON bounded_nodes.id = walk.key JOIN walk AS r ON bounded_nodes.parent_id = r.id WHERE r.depth < $4) SELECT walk.id FROM walk ORDER BY walk.id ASC',
+				params: [1, [2, 3, 4], [-1, -1, -1], 2],
+			});
+			expect(await query.all()).toStrictEqual(rows);
+		});
+
+		it('qualifies the bound when a joined include exposes a depth column', async () => {
+			const orm = await depthOrm();
+			const query = orm
+				.recursive('walk', {
+					base: orm
+						.select('boundedEdges')
+						.columns(['id', literal(0).as('depth')])
+						.where(eq('id', 1))
+						.include('markerRow', { join: 'left' }),
+					step: orm
+						.select('boundedEdges')
+						.join('walk', {
+							as: 'r',
+							on: eq('boundedEdges.parentId', exprRef('r.id')),
+						})
+						.columns([
+							'id',
+							op('+', exprRef('r.depth'), literal(1)).as('depth'),
+						])
+						.include('markerRow', { join: 'left' }),
+					maxDepth: 2,
+				})
+				.columns(['id'])
+				.orderBy('id');
+			expect.soft(query.dump()).toMatchObject({
+				sql: 'WITH RECURSIVE walk AS (SELECT bounded_edges.id, 0 AS depth, "markerRow".id AS "markerRow.id", "markerRow".depth AS "markerRow.depth", "markerRow".id AS "__dbsp_presence_markerRow" FROM one_ast_composition_e2e.bounded_edges LEFT JOIN one_ast_composition_e2e.bounded_markers AS "markerRow" ON bounded_edges.marker_id = "markerRow".id WHERE bounded_edges.id = $1 UNION ALL SELECT bounded_edges.id, r.depth + 1 AS depth, "markerRow".id AS "markerRow.id", "markerRow".depth AS "markerRow.depth", "markerRow".id AS "__dbsp_presence_markerRow" FROM one_ast_composition_e2e.bounded_edges JOIN walk AS r ON bounded_edges.parent_id = r.id LEFT JOIN one_ast_composition_e2e.bounded_markers AS "markerRow" ON bounded_edges.marker_id = "markerRow".id WHERE r.depth < $2) SELECT walk.id FROM walk ORDER BY walk.id ASC',
+				params: [1, 2],
+			});
+			expect(await query.all()).toStrictEqual(rows);
+		});
+
+		it('uses the alias of a recursive binding reached through a joined include', async () => {
+			const orm = await depthOrm();
+			const include = {
+				join: 'inner',
+				select: { type: 'fields', fields: ['id', 'depth'] },
+			} as const;
+			const query = orm
+				.recursive('walk', {
+					base: orm
+						.select('boundedNodes')
+						.columns(['id', literal(0).as('depth')])
+						.include('parent', include)
+						.where(eq('id', 1)),
+					step: orm
+						.select('boundedNodes')
+						.columns([
+							'id',
+							op('+', exprRef('parent.depth'), literal(1)).as('depth'),
+						])
+						.include('parent', include),
+					maxDepth: 2,
+				})
+				.columns(['id'])
+				.orderBy('id');
+			expect.soft(query.dump()).toMatchObject({
+				sql: 'WITH RECURSIVE walk AS (SELECT bounded_nodes.id, 0 AS depth, parent.id AS "parent.id", parent.depth AS "parent.depth", parent.id AS __dbsp_presence_parent FROM one_ast_composition_e2e.bounded_nodes JOIN one_ast_composition_e2e.walk AS parent ON bounded_nodes.parent_id = parent.id WHERE bounded_nodes.id = $1 UNION ALL SELECT bounded_nodes.id, parent.depth + 1 AS depth, parent.id AS "parent.id", parent.depth AS "parent.depth", parent.id AS __dbsp_presence_parent_1 FROM one_ast_composition_e2e.bounded_nodes JOIN walk AS parent ON bounded_nodes.parent_id = parent.id WHERE parent.depth < $2) SELECT walk.id FROM walk ORDER BY walk.id ASC',
+				params: [1, 2],
+			});
+			expect(await query.all()).toStrictEqual(rows);
+		});
+
+		it('qualifies a depth alias that PostgreSQL truncates to a declared column name', async () => {
+			const orm = await depthOrm();
+			const query = orm
+				.recursive('long_walk', {
+					base: orm
+						.select('boundedLongNodes')
+						.columns(['id', literal(0).as(longDepth)])
+						.where(eq('id', 1)),
+					step: orm
+						.select('boundedLongNodes')
+						.join('long_walk', {
+							as: 'r',
+							on: eq('boundedLongNodes.parentId', exprRef('r.id')),
+						})
+						.columns([
+							'id',
+							op('+', exprRef(`r.${longDepth}`), literal(1)).as(longDepth),
+						]),
+					maxDepth: 2,
+					depthColumn: longDepth,
+				})
+				.columns(['id'])
+				.orderBy('id');
+			expect.soft(query.dump()).toMatchObject({
+				sql: `WITH RECURSIVE long_walk AS (SELECT bounded_long_nodes.id, 0 AS ${longDepth} FROM one_ast_composition_e2e.bounded_long_nodes WHERE bounded_long_nodes.id = $1 UNION ALL SELECT bounded_long_nodes.id, r.${longDepth} + 1 AS ${longDepth} FROM one_ast_composition_e2e.bounded_long_nodes JOIN long_walk AS r ON bounded_long_nodes.parent_id = r.id WHERE r.${longDepth} < $2) SELECT long_walk.id FROM long_walk ORDER BY long_walk.id ASC`,
+				params: [1, 2],
+			});
+			expect(await query.all()).toStrictEqual(rows);
+		});
 	});
 
 	it('filters the root row after a beforeQuery hook copies the include predicate', async () => {

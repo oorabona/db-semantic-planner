@@ -57,7 +57,7 @@ orm.recursive<TResult>(name: string, options: RecursiveOptions): RawCteQueryBuil
 WITH RECURSIVE name AS (
   <base SELECT>
   UNION ALL          -- or UNION when unionAll: false
-  <step SELECT>      -- + WHERE depth < $N when maxDepth is set
+  <step SELECT>      -- with a depth predicate when maxDepth is set
 )
 SELECT [DISTINCT | DISTINCT ON (...)] name.* -- or projected columns
 FROM name
@@ -163,7 +163,7 @@ Generated SQL:
 WITH RECURSIVE cat_tree AS (
   SELECT categories.* FROM categories WHERE categories.parent_id = $1
   UNION ALL
-  SELECT cat_tree.* FROM cat_tree WHERE depth < $2
+  SELECT cat_tree.* FROM cat_tree WHERE cat_tree.depth < $2
 )
 SELECT cat_tree.id, cat_tree.name, cat_tree.parent_id
 FROM cat_tree
@@ -176,7 +176,7 @@ When the step already has a `.where()` clause, the depth guard is AND-ed in:
 
 ```sql
 -- step with existing WHERE + maxDepth:
-SELECT chain.* FROM chain WHERE chain.name = $2 AND depth < $3
+SELECT chain.* FROM chain WHERE chain.name = $2 AND chain.depth < $3
 ```
 
 ### 3. Graph walk with UNION (deduplication)
@@ -270,7 +270,7 @@ const callers = orm
 
 const expected = 'WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1 ' +
   'UNION SELECT calls.caller_id, walk.depth + 1 AS depth FROM calls JOIN walk AS walk ON calls.callee_id = walk.id ' +
-  'WHERE depth < $2) SELECT DISTINCT walk.id FROM walk';
+  'WHERE walk.depth < $2) SELECT DISTINCT walk.id FROM walk';
 if (callers.sql !== expected ||
     JSON.stringify(callers.params) !== JSON.stringify([42, 3])) {
   throw new Error(`Unexpected caller walk: ${callers.sql} ${JSON.stringify(callers.params)}`);
@@ -284,7 +284,7 @@ WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols
   UNION
   SELECT calls.caller_id, walk.depth + 1 AS depth
   FROM calls JOIN walk AS walk ON calls.callee_id = walk.id
-  WHERE depth < $2)
+  WHERE walk.depth < $2)
 SELECT DISTINCT walk.id FROM walk
 ```
 
@@ -322,7 +322,7 @@ const deepest = walk()
 const grouped = walk().columns(['id']).groupBy(['id']).dump();
 
 const body = 'WITH RECURSIVE walk AS (SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1 ' +
-  'UNION ALL SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2)';
+  'UNION ALL SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE walk.depth < $2)';
 const expectedDeepest = `${body} SELECT DISTINCT ON (id) walk.id, walk.depth FROM walk ORDER BY walk.id ASC, walk.depth DESC`;
 const expectedGrouped = `${body} SELECT walk.id FROM walk GROUP BY walk.id`;
 if (deepest.sql !== expectedDeepest || JSON.stringify(deepest.params) !== JSON.stringify([42, 3])) {
@@ -338,14 +338,14 @@ The two statements use parameters `[42, 3]`:
 ```sql
 WITH RECURSIVE walk AS (SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1
   UNION ALL
-  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2)
+  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE walk.depth < $2)
 SELECT DISTINCT ON (id) walk.id, walk.depth FROM walk ORDER BY walk.id ASC, walk.depth DESC
 ```
 
 ```sql
 WITH RECURSIVE walk AS (SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1
   UNION ALL
-  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2)
+  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE walk.depth < $2)
 SELECT walk.id FROM walk GROUP BY walk.id
 ```
 
@@ -421,9 +421,9 @@ console.log(params); // [7, 20]
   `orm.withSchema(…)` the base reads `<schema>.nodes`.
 
 - **The step must read the CTE.** It can use the CTE in `FROM` or join it from another source, as in the call edge example above.
-- **`maxDepth` requires the base and step to project a depth column.** Start at an initial depth in the base and increment it in the step. The ORM adds the `WHERE depth < $N` guard using the depth column in the step's source.
+- **`maxDepth` requires the base and step to project a depth column.** Start at an initial depth in the base and increment it in the step. The ORM adds `<depthColumn> < $N`. When the step reads the recursive binding in its FROM clause or a JOIN at the same query level, the predicate uses that range's alias. Otherwise the depth column is unqualified.
 - **`depthColumn` defaults to `'depth'`** — if your depth column has a different name (e.g. `level`), pass `depthColumn: 'level'` or the generated WHERE will be wrong.
-- **Step WHERE and `maxDepth` are AND-ed, not replaced.** If the step query has its own `.where()`, the depth guard is ANDed into that WHERE as `AND depth < $N`. Parameter numbering is adjusted automatically.
+- **Step WHERE and `maxDepth` are combined with AND.** If the step query has its own `.where()`, the ORM adds the depth predicate to it and adjusts parameter numbering.
 - **Parameter renumbering is automatic.** The base parameters come first, followed by step parameters, `maxDepth`
   if set, and any parameters from the outer query.
 - **`UNION ALL` (default) keeps duplicate rows.** Use `unionAll: false` to deduplicate complete CTE rows during the

@@ -35,6 +35,8 @@ import type {
 	QueryIntent,
 	RawCteIntent,
 	RecursivePlanReport,
+	ResolvedRange,
+	SelectExecution,
 	SimpleCteIntent,
 	UnnestCteIntent,
 } from '@dbsp/types';
@@ -48,12 +50,7 @@ import {
 	deduplicateRootProjection,
 	nestedSelectCompiler,
 } from './adapter-compiler-select.js';
-import {
-	binaryExpr,
-	integerNode,
-	sqlColumnRef,
-	stringNode,
-} from './ast-helpers.js';
+import { binaryExpr, integerNode, sqlColumnRef } from './ast-helpers.js';
 import {
 	emittedBindName,
 	hasBindingName,
@@ -1232,13 +1229,14 @@ function buildRawCte(
 	// Compile step (recursive) query
 	const stepQuery = cte.step as QueryIntent;
 	const issuedStepDeps = withIssuedReadDeps(stepQuery, scopedStepDeps);
+	const stepPlan = createPlanReportForCteQuery(
+		stepQuery,
+		issuedStepDeps,
+		getRegisteredProjection(stepProjectionRegistry, stepQuery.from) !==
+			undefined,
+	);
 	const rawStepCompiled = compileSelectEnvelope(
-		createPlanReportForCteQuery(
-			stepQuery,
-			issuedStepDeps,
-			getRegisteredProjection(stepProjectionRegistry, stepQuery.from) !==
-				undefined,
-		),
+		stepPlan,
 		options,
 		issuedStepDeps,
 	);
@@ -1260,13 +1258,18 @@ function buildRawCte(
 	];
 	let stepAst = shiftedStepAst;
 	if (cte.maxDepth !== undefined) {
-		// Depth guard: "depthColumn" < $N, ANDed with the step's own WHERE
+		const recursiveRange = recursiveStepRange(
+			stepPlan,
+			baseCompiled,
+			stepProjectionRegistry,
+		);
 		allParams.push(cte.maxDepth);
 		stepAst = withDepthGuard(
 			shiftedStepAst,
 			cte.depthColumn ?? 'depth',
 			allParams.length,
 			cte.name,
+			recursiveRange ? queryLocal(recursiveRange.alias) : undefined,
 		);
 	}
 	const stepSql = deparseQuoted(stepAst);
@@ -1302,12 +1305,46 @@ function buildRawCte(
 	};
 }
 
+function recursiveStepRange(
+	plan: PlanReport,
+	anchor: ProjectionEnvelope,
+	bindings: CteProjectionRegistry,
+): ResolvedRange | undefined {
+	const execution = plan.execution;
+	if (!execution) return;
+	const isRecursive = (range: ResolvedRange) =>
+		range.source === 'local' &&
+		getRegisteredProjection(bindings, range.table) === anchor;
+	// A batch can use the spelling of a CTE without reading that binding.
+	if (
+		!(plan.executableIntent ?? plan.intent)?.batchValuesSource &&
+		isRecursive(execution.rootRange)
+	)
+		return execution.rootRange;
+	const join = execution.joins.find(
+		({ kind, range }) => kind !== 'values' && isRecursive(range),
+	);
+	if (join) return join.range;
+	const findJoinedInclude = (
+		includes: SelectExecution['includes'],
+	): ResolvedRange | undefined => {
+		for (const include of includes) {
+			if (include.strategy !== 'join') continue;
+			if (isRecursive(include.targetRange)) return include.targetRange;
+			const child = findJoinedInclude(include.children);
+			if (child) return child;
+		}
+	};
+	return findJoinedInclude(execution.includes);
+}
+
 /** AND `"depthColumn" < $paramNumber` into a step's WHERE, read from its tree. */
 function withDepthGuard(
 	stepAst: Node,
 	depthColumn: string,
 	paramNumber: number,
 	cteName: string,
+	qualifier?: ReturnType<typeof queryLocal>,
 ): Node {
 	const step = (stepAst as { SelectStmt?: SelectStmt }).SelectStmt;
 	if (
@@ -1320,7 +1357,7 @@ function withDepthGuard(
 	}
 	const guard = binaryExpr(
 		'<',
-		{ ColumnRef: { fields: [stringNode(depthColumn)] } },
+		sqlColumnRef(queryLocal(depthColumn), qualifier),
 		createParamRef(paramNumber),
 	);
 	return {
