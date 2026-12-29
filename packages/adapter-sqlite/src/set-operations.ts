@@ -364,6 +364,11 @@ export function compileSqliteSetOperation<T>(
 				'Remove the modifier or run that read separately.',
 			);
 		}
+		if (issuer.report.execution?.includes.length)
+			deferredRead(
+				'Include in a set-operation arm',
+				'Read the relation in a separate typed SELECT.',
+			);
 		const arm = compileSqliteRead<T>(issuer.report, { ...options, model });
 		const outputs = outputContracts(arm);
 		first ??= arm;

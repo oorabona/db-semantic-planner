@@ -364,7 +364,9 @@ function column(
 	correlationRelation?: string,
 ): Node {
 	const { binding, identifier } = address(operand, ctx, correlationRelation);
-	return sqlColumnRef(identifier, binding.qualifier);
+	const node = sqlColumnRef(identifier, binding.qualifier);
+	ctx.compilerDialect?.recordResolvedColumn?.(node, operand);
+	return node;
 }
 function metadata(
 	operand: ResolvedColumnOperand,

@@ -54,6 +54,7 @@ import {
 import {
 	type CompilerOptions,
 	compilePlan,
+	PlanCompiler,
 	type PlanDecision,
 	type PrecompiledJoinDecision,
 	type SimplifiedPlanReport,
@@ -1224,8 +1225,8 @@ export function compileSelectEnvelope<T = unknown>(
 	// Includes consume execution nodes, independently of this intent view.
 	// buildSimplifiedPlanReport also uses it for batchValuesSource / existsWrap / lock.
 	const planForCompilation: PlanReport =
-		plan.executableIntent !== undefined
-			? { ...plan, intent: plan.executableIntent }
+		plan.executableIntent !== undefined || prepared?.includePlan
+			? { ...plan, ...prepared?.includePlan, intent: executable }
 			: plan;
 	let simplifiedPlan: SimplifiedPlanReport;
 
@@ -1302,38 +1303,38 @@ export function compileSelectEnvelope<T = unknown>(
 					if (d.children) relational.children = d.children.map(withoutPayload);
 					return relational;
 				};
-				const projection = compilePlan(
-					{
-						rootTable: plan.rootTable,
-						directConditions: true,
-						...(plan.execution !== undefined && { resolvedExecution: true }),
-						...(expressionConditions && { expressionConditions }),
-						...(rootsResolved && { rootsResolved: true }),
-						...(plan.execution?.expressionSubqueries && {
-							expressionSubqueries: bindExpressionSubqueries(
-								plan.executableIntent ?? plan.intent ?? execIntent,
-								plan.execution.expressionSubqueries,
-							),
-						}),
-						decisions: [
-							...intentToDecisions(
-								{
-									type: 'select',
-									from: plan.rootTable,
-									...(execIntent.select && { select: execIntent.select }),
-								},
-								plan.rootTable,
-							).filter(
-								(d) =>
-									d.type !== 'selectRelationColumn' ||
-									!includedRelations.has(d.relation ?? ''),
-							),
-							...enrichedUnifiedDecisions.map(withoutPayload),
-							...joinIntentDecisions,
-						],
-					},
-					compilerOptions,
-				);
+				const projectionPlan: SimplifiedPlanReport = {
+					rootTable: plan.rootTable,
+					directConditions: true,
+					...(plan.execution !== undefined && { resolvedExecution: true }),
+					...(expressionConditions && { expressionConditions }),
+					...(rootsResolved && { rootsResolved: true }),
+					...(plan.execution?.expressionSubqueries && {
+						expressionSubqueries: bindExpressionSubqueries(
+							plan.executableIntent ?? plan.intent ?? execIntent,
+							plan.execution.expressionSubqueries,
+						),
+					}),
+					decisions: [
+						...intentToDecisions(
+							{
+								type: 'select',
+								from: plan.rootTable,
+								...(execIntent.select && { select: execIntent.select }),
+							},
+							plan.rootTable,
+						).filter(
+							(d) =>
+								d.type !== 'selectRelationColumn' ||
+								!includedRelations.has(d.relation ?? ''),
+						),
+						...enrichedUnifiedDecisions.map(withoutPayload),
+						...joinIntentDecisions,
+					],
+				};
+				const projection = prepared?.dialect.includeJson
+					? new PlanCompiler(compilerOptions).compileAst(projectionPlan)
+					: compilePlan(projectionPlan, compilerOptions);
 				return compiledProjectionLabels(
 					projection.ast,
 					plan.rootTable,
@@ -1342,6 +1343,7 @@ export function compileSelectEnvelope<T = unknown>(
 				);
 			},
 		);
+		prepared?.includePayloads?.(includePayloads);
 		hydrationPlan =
 			includePayloads.length > 0
 				? markPlannedReport({
