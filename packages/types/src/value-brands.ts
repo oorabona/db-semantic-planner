@@ -44,12 +44,16 @@ export const NQL_BINDING_JSON_NULLS = Symbol.for(
 export const NQL_BINDING_ROW_TEXT = Symbol.for(
 	'dbsp:brand:nql-binding-row-text:v1',
 );
+export const NQL_BINDING_SQLITE_CELLS = Symbol.for(
+	'dbsp:brand:nql-binding-sqlite-cells:v1',
+);
 
 /** Evidence kept with a returned row. The row is still caller data. */
 const ROW_EVIDENCE = new Set<symbol>([
 	NQL_BINDING_ARRAY_CELLS,
 	NQL_BINDING_JSON_NULLS,
 	NQL_BINDING_ROW_TEXT,
+	NQL_BINDING_SQLITE_CELLS,
 ]);
 
 /** Issue an identity without altering the public properties of the value. */

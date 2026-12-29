@@ -9,6 +9,7 @@ import {
 	compileUpsertSelect,
 	deparseSqlite,
 	prepareBatchSelect,
+	resolvedMutationWhere,
 	shiftParameters,
 	unwrapIssuedParamIntent,
 	validateMutationRowCount,
@@ -20,6 +21,7 @@ import {
 	type ColumnIR,
 	type CompiledQuery,
 	type CompileOptions,
+	type CteQueryIntent,
 	type DeleteIntent,
 	EXPRESSION_BRAND,
 	type ExpressionIntent,
@@ -27,6 +29,7 @@ import {
 	type InsertSelectIntent,
 	type ModelIR,
 	type PlanReport,
+	REF_BRAND,
 	type TableIR,
 	type UpdateIntent,
 	type UpsertIntent,
@@ -42,6 +45,7 @@ import {
 	deferredWrite,
 	prepareSqliteNamedReads,
 	sqliteMutationCompiler,
+	validateSqliteUpdateAssignment,
 } from './query.js';
 import type { SqliteReadProjection } from './read.js';
 import { checkSqliteAssignment, checkSqliteExpressions } from './refusals.js';
@@ -101,6 +105,8 @@ function encodeAssignment(
 		}
 		if (computedUpdate) return value;
 	}
+	if (computedUpdate && issuedValueMark(value, REF_BRAND) === 'ref')
+		return value;
 	throw new InvalidOperationError(
 		'SQLite assignment',
 		"Supply a value or use fn('now') for a timestamp column.",
@@ -384,24 +390,50 @@ type MixedInsertStep = {
 	readonly parameterCount: number;
 };
 
+function sqliteWriteDeps(
+	intent: WriteIntent,
+	options: CompileOptions | undefined,
+	nqlCtes?: CteQueryIntent['ctes'],
+) {
+	const upsertTarget =
+		intent.type === 'upsert' && intent.values.length > 1
+			? intent.table
+			: undefined;
+	return sqliteMutationCompiler(
+		options,
+		upsertTarget,
+		undefined,
+		intent.type === 'update' || intent.type === 'delete',
+		nqlCtes,
+	);
+}
+
+export function preflightSqliteNqlWrite(
+	intent: ScalarWriteIntent,
+	options: CompileOptions,
+	ctes: CteQueryIntent['ctes'],
+): void {
+	const deps = sqliteWriteDeps(intent, options, ctes);
+	const where =
+		intent.type === 'update' || intent.type === 'delete'
+			? intent.where
+			: intent.type === 'upsert' && intent.action.type === 'doUpdate'
+				? intent.action.where
+				: undefined;
+	checkSqliteExpressions(where);
+	resolvedMutationWhere(where, intent.table, deps);
+}
+
 export function compileSqliteWrite(
 	intent: WriteIntent,
 	options?: CompileOptions,
+	nqlCtes?: CteQueryIntent['ctes'],
 ): {
 	query: CompiledQuery;
 	projection: SqliteReadProjection | undefined;
 	mixedInsert?: readonly MixedInsertStep[];
 } {
-	const upsertTarget =
-		intent.type === 'upsert' && intent.values.length > 1
-			? intent.table
-			: undefined;
-	const deps = sqliteMutationCompiler(
-		options,
-		upsertTarget,
-		undefined,
-		intent.type === 'update' || intent.type === 'delete',
-	);
+	const deps = sqliteWriteDeps(intent, options, nqlCtes);
 	const table = deps.model.getTable(intent.table);
 	if (!table)
 		throw new InvalidOperationError(
@@ -508,14 +540,18 @@ export function compileSqliteWrite(
 				},
 				options,
 				deps,
-				(name, expression, parameters) =>
-					lowerSqliteUpdateAssignment(
-						writeColumn(table, name, 'update'),
-						expression,
-						(field) => ({ column: writeColumn(table, field, 'update') }),
-						table.name,
-						parameters,
-					),
+				{
+					validate: (expression, root) =>
+						validateSqliteUpdateAssignment(expression, root, table),
+					lower: (name, expression, parameters) =>
+						lowerSqliteUpdateAssignment(
+							writeColumn(table, name, 'update'),
+							expression,
+							(field) => ({ column: writeColumn(table, field, 'update') }),
+							table.name,
+							parameters,
+						),
+				},
 			);
 			break;
 		case 'delete':

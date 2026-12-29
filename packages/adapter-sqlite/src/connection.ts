@@ -383,6 +383,7 @@ export class SqliteConnection {
 		request: SqliteStatement,
 		options?: {
 			readonly atomicWrite?: true;
+			readonly bindingColumns?: readonly string[];
 			readonly lockTable?: string;
 			readonly projection?: SqliteReadProjection;
 		},
@@ -450,7 +451,11 @@ export class SqliteConnection {
 				!options?.projection
 			)
 				throw new Error('SQLite returned rows without a projection.');
-			const rows = decodeSqliteRows<T>(result.data, options.projection);
+			const rows = decodeSqliteRows<T>(
+				result.data,
+				options.projection,
+				options.bindingColumns,
+			);
 			return { rows, rowCount: rows.length };
 		};
 		if (options?.atomicWrite)

@@ -53,14 +53,18 @@ import {
 	issuedValueMark,
 	issueValue,
 	markPlannedReport,
+	NQL_BINDING_ORDERED,
 	NQL_BINDING_PRODUCER,
 	NQL_BINDING_SUBMITTED_SQL,
+	NQL_COMPILED_READ_PLAN,
 	NQL_INTERNAL_COMPILER_OPTIONS,
 	NQL_PROGRAM_STATEMENTS,
+	NQL_PROGRAM_STEP,
 	type NqlBindingIncludeNodeShape,
 	type NqlBindingIncludeRelationShape,
 	type NqlBindingProducer,
 	type NqlProgramStatements,
+	type NqlProgramStepScope,
 	SERVER_TEXT_ANSWER,
 	type ServerTextAnswer,
 	type ServerTextReceiver,
@@ -909,7 +913,7 @@ function createNqlStatementBundle(
 		sourceBundle.mutationBindings,
 		bindingDependencies,
 	);
-	return {
+	const bundle = {
 		...statement,
 		...(planReport !== undefined && { plan: planReport }),
 		...(statementBindings.size > 0 && { bindings: statementBindings }),
@@ -923,6 +927,17 @@ function createNqlStatementBundle(
 			runtimeBindings: statementRuntimeBindings,
 		}),
 	};
+	const sourceSteps = sourceBundle.nqlProgramSequence;
+	return sourceSteps?.some(({ kind }) => kind === 'mutation')
+		? issueValue(bundle, NQL_PROGRAM_STEP, {
+				names: sourceSteps.flatMap(({ bindName }) =>
+					bindName === undefined ? [] : [bindName],
+				),
+				...(bindingDependencies !== undefined && {
+					dependencies: bindingDependencies,
+				}),
+			} satisfies NqlProgramStepScope)
+		: bundle;
 }
 
 /**
@@ -1282,6 +1297,7 @@ function createRuntimeBinding(
 	rows: readonly unknown[],
 	decodedJsonColumns: DecodedJsonColumns | undefined,
 	producer?: NqlBindingProducer,
+	ordered = false,
 ): NqlRuntimeBinding {
 	const columns = requireMutationBindingColumns(bundle, bindName);
 	const outputSchema = bundle.bindingOutputSchemas?.get(bindName);
@@ -1295,9 +1311,25 @@ function createRuntimeBinding(
 		// The adapter's answer about the rows it returned, carried as given.
 		...(decodedJsonColumns !== undefined && { decodedJsonColumns }),
 	};
+	if (ordered) issueValue(binding, NQL_BINDING_ORDERED);
 	return producer === undefined
 		? binding
 		: issueValue(binding, NQL_BINDING_PRODUCER, producer);
+}
+
+function previewNqlRuntimeBinding(
+	bundle: CompiledNqlQuery,
+	bindName: string,
+	ordered = false,
+): NqlRuntimeBinding {
+	return createRuntimeBinding(
+		bundle,
+		bindName,
+		[],
+		undefined,
+		undefined,
+		ordered,
+	);
 }
 
 type NqlProgramStep =
@@ -1480,6 +1512,13 @@ function assertNqlProgramSteps(
 			);
 		}
 		seenBindNames.add(step.bindName);
+		// The last read can retain its authored label without publishing a source.
+		if (
+			step.kind === 'query' &&
+			step.final &&
+			step.bindingDependencies !== undefined
+		)
+			continue;
 		if (!(compiledIntent.bundle.bindings?.has(step.bindName) ?? false)) {
 			throw new Error(
 				`NQL program sequence references unknown binding '${step.bindName}'.`,
@@ -2169,7 +2208,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			nql: true,
 			prepare: (executedIntent) => {
 				const compiled = adapter.compile<unknown[]>(
-					{ ...bundle, mutation: executedIntent },
+					inheritValueMarks(bundle, { ...bundle, mutation: executedIntent }),
 					this.mutationCompileOptions(),
 				);
 				if (producer !== undefined)
@@ -2391,6 +2430,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 							bindingRows,
 							decodedJsonColumns,
 							producer,
+							Boolean(step.intent.orderBy?.length),
 						),
 					);
 				} else if (step.final) {
@@ -2400,6 +2440,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						true,
 						(intent) => {
 							const planReport =
+								!txAdapter.preflightNqlProgramStep &&
 								isBindingFinalQuery(compiledIntent.bundle) &&
 								compiledIntent.kind === 'query'
 									? createBindingFinalPlan(
@@ -2473,18 +2514,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		const runtimeBindings = new Map<string, NqlRuntimeBinding>();
 		const sequence: DumpSequenceStep[] = [];
 		const steps = createNqlProgramSteps(compiledIntent);
-
-		const dumpRuntimeBindingPreview = (bindName: string): NqlRuntimeBinding => {
-			const outputSchema = sourceBundle.bindingOutputSchemas?.get(bindName);
-			const columnTypes = outputSchema?.columnTypes;
-			const declaredOutputs = outputSchema?.declaredOutputs;
-			return {
-				columns: requireMutationBindingColumns(sourceBundle, bindName),
-				rows: [],
-				...(declaredOutputs !== undefined && { declaredOutputs }),
-				...(columnTypes !== undefined && { columnTypes }),
-			};
-		};
+		let finalPlan: PlanReport | undefined;
 
 		for (const step of steps) {
 			if (step.kind === 'mutation') {
@@ -2509,7 +2539,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				if (step.bindName !== undefined) {
 					runtimeBindings.set(
 						step.bindName,
-						dumpRuntimeBindingPreview(step.bindName),
+						previewNqlRuntimeBinding(sourceBundle, step.bindName),
 					);
 				}
 			} else if (step.kind === 'unplannedRead') {
@@ -2532,6 +2562,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			} else {
 				const planReport =
 					step.final &&
+					!adapter.preflightNqlProgramStep &&
 					isBindingFinalQuery(compiledIntent.bundle) &&
 					compiledIntent.kind === 'query'
 						? createBindingFinalPlan(
@@ -2558,6 +2589,11 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					statementBundle,
 					this.nqlBundleCompileOptions(),
 				);
+				if (step.final)
+					finalPlan =
+						(issuedValueMark(compiled, NQL_COMPILED_READ_PLAN) as
+							| PlanReport
+							| undefined) ?? planReport;
 				sequence.push({
 					kind: 'query',
 					...(step.bindName !== undefined && { bindName: step.bindName }),
@@ -2567,7 +2603,11 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				if (step.snapshot === true && step.bindName !== undefined) {
 					runtimeBindings.set(
 						step.bindName,
-						dumpRuntimeBindingPreview(step.bindName),
+						previewNqlRuntimeBinding(
+							sourceBundle,
+							step.bindName,
+							Boolean(step.intent.orderBy?.length),
+						),
 					);
 				}
 			}
@@ -2585,16 +2625,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			const planReport =
 				finalStep.kind === 'unplannedRead'
 					? undefined
-					: isBindingFinalQuery(compiledIntent.bundle)
-						? createBindingFinalPlan(
-								finalStep.intent,
-								compiledIntent.bundle,
-								this.model,
-								this.adapter?.dialectCapabilities,
-								this.defaultFilters,
-								finalStep.bindingDependencies,
-							)
-						: this.planInternal();
+					: (finalPlan ?? this.planInternal());
 			const dumpMeta: DumpMeta = {
 				compiledAt: new Date(),
 				...(this._schemaName !== undefined && { schema: this._schemaName }),
@@ -2704,6 +2735,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			});
 		}
 		const explain = explainer?.(adapter);
+		this.preflightNqlProgram(compiledIntent, adapter);
 		if (hasExecutableNqlProgramSequence(compiledIntent.bundle)) {
 			return this.executeNqlProgramSequence(
 				compiledIntent,
@@ -2757,6 +2789,58 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			withBindings ? { kind: 'NQL read with bindings' } : undefined,
 			explain,
 		)) as T[];
+	}
+
+	private preflightNqlProgram(
+		intent: CompiledNqlIntent,
+		adapter: Adapter<unknown>,
+	): void {
+		const bundle = intent.bundle;
+		if (
+			!adapter.preflightNqlProgramStep ||
+			!bundle.nqlProgramSequence?.some(({ kind }) => kind === 'mutation')
+		)
+			return;
+		const prior = new Map<string, QueryIntent>();
+		const captures = new Map<string, NqlRuntimeBinding>();
+		const steps = createNqlProgramSteps(intent);
+		const consumed = new Set(
+			steps.flatMap(({ bindingDependencies }) => bindingDependencies ?? []),
+		);
+		const options = this.nqlBundleCompileOptions();
+		for (const step of steps) {
+			if (step.kind === 'unplannedRead') continue;
+			const snapshot = step.kind === 'query' && step.snapshot === true;
+			if (step.final || snapshot || step.kind === 'mutation') {
+				adapter.preflightNqlProgramStep(
+					createNqlStatementBundle(
+						step.kind === 'mutation'
+							? { mutation: step.intent }
+							: { query: step.intent },
+						prior,
+						captures,
+						bundle,
+						this.model,
+						step.bindingDependencies,
+					),
+					options,
+				);
+			}
+			const name = step.bindName;
+			if (name === undefined) continue;
+			if ((snapshot || step.kind === 'mutation') && consumed.has(name)) {
+				captures.set(
+					name,
+					previewNqlRuntimeBinding(
+						bundle,
+						name,
+						snapshot && Boolean(step.intent.orderBy?.length),
+					),
+				);
+			}
+			const read = bundle.bindings?.get(name);
+			if (read !== undefined) prior.set(name, read);
+		}
 	}
 
 	/**

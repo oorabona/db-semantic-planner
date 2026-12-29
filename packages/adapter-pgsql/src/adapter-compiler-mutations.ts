@@ -52,6 +52,8 @@ import type {
 	OutputDescriptor,
 	PlanReport,
 	QueryIntent,
+	ResolvedExpression,
+	ResolvedRange,
 	UpdateIntent,
 	UpsertConflictAction,
 	UpsertConflictTarget,
@@ -388,7 +390,13 @@ function compileMutationEnvelope(
 	returning?: readonly string[],
 	returningItems?: readonly MutationReturningItem[],
 ): ProjectionEnvelope {
-	const sql = (deps.compilerDialect ?? POSTGRES_COMPILER_DIALECT).render(ast);
+	const ctes = deps.mutationCtes;
+	const statement = ctes
+		? withLeadingCtes(shiftParameters(ast, ctes.parameters.length), ctes.nodes)
+		: ast;
+	const sql = (deps.compilerDialect ?? POSTGRES_COMPILER_DIALECT).render(
+		statement,
+	);
 	const starOutputs = returning?.includes('*')
 		? new Map(
 				(deps.model.getTable(rootTable)?.columns ?? []).map((column) => [
@@ -450,8 +458,10 @@ function compileMutationEnvelope(
 	});
 	return fromAstProjection({
 		sql,
-		parameters: state.parameters,
-		ast,
+		parameters: ctes
+			? [...ctes.parameters, ...state.parameters]
+			: state.parameters,
+		ast: statement,
 		rootTable,
 		model: deps.model,
 		targetRecords,
@@ -867,11 +877,10 @@ function valueExpressionIntent(leaf: unknown): ExpressionIntent | undefined {
 	return undefined;
 }
 
-type UpdateAssignmentLowerer = (
-	column: string,
-	expression: Node,
-	parameters: unknown[],
-) => Node;
+interface UpdateAssignmentCompiler {
+	validate(expression: ResolvedExpression, root: ResolvedRange): void;
+	lower(column: string, expression: Node, parameters: unknown[]): Node;
+}
 
 /**
  * The value preparer of one mutation statement (ADR 0011 delivery 4). Each
@@ -887,7 +896,7 @@ function mutationValuePreparer(
 	deps: AdapterCompilerDeps,
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
-	lowerAssignment?: UpdateAssignmentLowerer,
+	assignments?: UpdateAssignmentCompiler,
 ): MutationValuePreparer {
 	const { write: writeJsonAssignment, validate: validateJsonAssignments } =
 		jsonAssignmentWriter(deps, table, operation);
@@ -956,6 +965,7 @@ function mutationValuePreparer(
 				...(position === 'VALUES' && { unreadableRoot: refuseRead }),
 			},
 		);
+		assignments?.validate(resolved, root);
 		// One context for every cell: it depends on the statement only.
 		valueContext ??= {
 			...mutationContext(deps, table, MAX_DEPTH_LIMIT),
@@ -968,7 +978,7 @@ function mutationValuePreparer(
 				compile(state) {
 					const expression = compileResolvedExpression(resolved, ctx, state);
 					return (
-						lowerAssignment?.(column, expression, state.parameters) ??
+						assignments?.lower(column, expression, state.parameters) ??
 						expression
 					);
 				},
@@ -1602,7 +1612,7 @@ export function compileInsertFrom(
  * WHERE is, and return a compiler for it. Table reads within the condition
  * follow mutation policy. A builder nested in the WHERE keeps its own policy.
  */
-function resolvedMutationWhere(
+export function resolvedMutationWhere(
 	where: WhereIntent | undefined,
 	table: string,
 	deps: AdapterCompilerDeps,
@@ -1611,7 +1621,11 @@ function resolvedMutationWhere(
 	localWriteSource = false,
 ): ((ctx: CompilerContext, state: CompilerState) => Node) | undefined {
 	if (!where) return undefined;
-	const allocator = new RangeAllocator();
+	const classify = sourceClassifier(deps.bindingNames, deps.scope);
+	const allocator = new RangeAllocator(
+		[],
+		deps.mutationCtes ? classify : undefined,
+	);
 	const root = allocator.bind(
 		table,
 		table,
@@ -1634,7 +1648,7 @@ function resolvedMutationWhere(
 		deps.model,
 		0,
 		[],
-		sourceClassifier(deps.bindingNames, deps.scope),
+		classify,
 		localWriteSource ? root.id : undefined,
 	);
 	if (!resolved) {
@@ -1778,7 +1792,7 @@ export function compileUpdate(
 	intent: UpdateIntent,
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
-	lowerAssignment?: UpdateAssignmentLowerer,
+	assignments?: UpdateAssignmentCompiler,
 ): CompiledQuery {
 	const where = authorizedWhere(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
@@ -1799,7 +1813,7 @@ export function compileUpdate(
 		deps,
 		intent.table,
 		'update',
-		lowerAssignment,
+		assignments,
 	);
 	const config: UpdateConfig = {
 		table: declaredMutationTable(deps, intent.table),

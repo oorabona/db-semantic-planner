@@ -64,6 +64,10 @@ export interface AdapterCompilerDeps {
 		condition: ResolvedCondition,
 		root: ResolvedRange,
 	) => void;
+	readonly mutationCtes?: {
+		readonly nodes: readonly Node[];
+		readonly parameters: readonly unknown[];
+	};
 	readonly dbCasing?: DbCasing;
 	readonly schemaName: string | undefined;
 	readonly model: ModelIR;

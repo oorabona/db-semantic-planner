@@ -9,7 +9,14 @@ import {
 	type UpdateIntent,
 	type UpsertIntent,
 } from '@dbsp/types';
-import { getTrustedNqlRelationFilterFields } from '@dbsp/types/internal';
+import {
+	getTrustedNqlRelationFilterFields,
+	issuedValueMark,
+	NQL_PROGRAM_STATEMENTS,
+	NQL_PROGRAM_STEP,
+	type NqlProgramStatements,
+	type NqlProgramStepScope,
+} from '@dbsp/types/internal';
 import { deferredRead, deferredWrite } from './query.js';
 
 type NqlReadBundle = Omit<CompiledNqlQuery, 'mutation'>;
@@ -80,7 +87,7 @@ function withoutTerminalBinding(bundle: NqlReadBundle): NqlReadBundle {
 
 function checkQuery(
 	query: QueryIntent,
-	bindings: ReadonlyMap<string, QueryIntent> | undefined,
+	bindings: ReadonlyMap<string, QueryIntent> | ReadonlySet<string> | undefined,
 ): void {
 	if (query.type !== 'select') deferredWrite('NQL outside a read-only query');
 	if (bindings?.has(query.from) && query.include?.length)
@@ -119,6 +126,18 @@ export function prepareSqliteNqlBundle(
 	original: CompiledNqlQuery,
 ): SqliteNqlBundle {
 	const { query, cteQuery, setOperation, mutation } = original;
+	const step = issuedValueMark(original, NQL_PROGRAM_STEP) as
+		| NqlProgramStepScope
+		| undefined;
+	const local = step ? new Set(step.dependencies ?? step.names) : undefined;
+	if (local) {
+		for (const [name, binding] of original.bindings ?? []) {
+			if (local.has(name) && !original.runtimeBindings?.has(name)) {
+				if (binding.include?.length) refuseBindingRelation();
+				checkQuery(binding, local);
+			}
+		}
+	}
 	if (mutation !== undefined) {
 		if (
 			query ||
@@ -126,10 +145,11 @@ export function prepareSqliteNqlBundle(
 			setOperation ||
 			original.plan ||
 			original.returning?.length ||
-			original.bindings?.size ||
-			original.bindingOutputSchemas?.size ||
-			original.mutationBindings?.size ||
-			original.runtimeBindings?.size ||
+			(!step &&
+				(original.bindings?.size ||
+					original.bindingOutputSchemas?.size ||
+					original.mutationBindings?.size ||
+					original.runtimeBindings?.size)) ||
 			original.nqlProgramSequence?.length ||
 			(mutation.type !== 'insert' &&
 				mutation.type !== 'update' &&
@@ -137,7 +157,7 @@ export function prepareSqliteNqlBundle(
 				mutation.type !== 'upsert')
 		)
 			deferredWrite('NQL outside a standalone mutation');
-		return { ...original, mutation };
+		return original as SqliteNqlBundle;
 	}
 	if (
 		Number(query !== undefined) +
@@ -145,16 +165,19 @@ export function prepareSqliteNqlBundle(
 			Number(setOperation !== undefined) !==
 			1 ||
 		original.returning?.length ||
-		original.mutationBindings?.size ||
-		original.runtimeBindings?.size
+		(!step &&
+			(original.mutationBindings?.size || original.runtimeBindings?.size))
 	)
 		deferredWrite('NQL outside a read-only query');
 	const bundle = withoutTerminalBinding(original);
 	const bindings = bundle.bindings;
 	for (const name of bundle.bindingOutputSchemas?.keys() ?? []) {
-		if (!bindings?.has(name)) invalidSequence();
+		if (!bindings?.has(name) && !bundle.runtimeBindings?.has(name))
+			invalidSequence();
 	}
-	for (const binding of bindings?.values() ?? []) checkQuery(binding, bindings);
+	if (!step)
+		for (const binding of bindings?.values() ?? [])
+			checkQuery(binding, bindings);
 	if (cteQuery) {
 		for (const cte of cteQuery.ctes) {
 			if (cte.kind !== 'simpleCte')
@@ -165,6 +188,58 @@ export function prepareSqliteNqlBundle(
 	}
 	if (setOperation)
 		checkSet(setOperation, bindings, new Set(bindings?.values()));
-	if (query) checkQuery(query, bindings);
+	if (query) checkQuery(query, local ?? bindings);
 	return bundle;
+}
+
+export function validateSqliteNqlProgram(
+	original: CompiledNqlQuery,
+): CompiledNqlQuery {
+	const steps = original.nqlProgramSequence;
+	const composed = issuedValueMark(original, NQL_PROGRAM_STATEMENTS) as
+		| NqlProgramStatements
+		| undefined;
+	if (composed?.before.some(({ kind }) => kind === 'mutation'))
+		deferredWrite('NQL mutation program with a composed final read');
+	if (!steps?.some(({ kind }) => kind === 'mutation')) {
+		return prepareSqliteNqlBundle(original);
+	}
+	if (original.setOperation || original.cteQuery)
+		deferredWrite('NQL mutation program with a composed final read');
+	const consumed = new Set(
+		steps.flatMap(
+			(step) =>
+				(step as NqlProgramStatements['before'][number]).bindingDependencies ??
+				[],
+		),
+	);
+	for (const step of steps) {
+		if (step.kind === 'mutation') {
+			const { type } = step.mutation;
+			if (
+				type !== 'insert' &&
+				type !== 'update' &&
+				type !== 'delete' &&
+				type !== 'upsert'
+			)
+				deferredWrite('NQL write from a query source');
+			if (
+				step.bindName !== undefined &&
+				consumed.has(step.bindName) &&
+				(!step.mutation.returning?.length ||
+					step.mutation.returning.includes('*'))
+			)
+				deferredWrite('NQL binding with an unnamed RETURNING column');
+		}
+	}
+	const last = steps.at(-1);
+	if (last?.kind === 'query' && last.bindName !== undefined) {
+		const bindings = new Map(original.bindings);
+		const bindingOutputSchemas = new Map(original.bindingOutputSchemas);
+		// Keep the authored label in the dump. It cannot name a source in its own step.
+		bindings.delete(last.bindName);
+		bindingOutputSchemas.delete(last.bindName);
+		return { ...original, bindings, bindingOutputSchemas };
+	}
+	return original;
 }

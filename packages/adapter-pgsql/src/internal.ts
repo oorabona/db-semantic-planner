@@ -17,6 +17,7 @@ export {
 	compileUpsertSelect,
 	declaresPostgresArray,
 	prepareBatchSelect,
+	resolvedMutationWhere,
 	validateMutationRowCount,
 } from './adapter-compiler-mutations.js';
 export {

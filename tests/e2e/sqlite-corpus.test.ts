@@ -11146,7 +11146,7 @@ it('runs the portable frontier reads and a single insert through both public ORM
 		try {
 			await expect(
 				lite.nql`update employees set id = 4 where id = 3 | select id | bind written
-					employees | select id`.all(),
+					written | select id | union all (employees | select id)`.all(),
 			).rejects.toMatchObject({ issue: 2223 });
 			expect(prepare).not.toHaveBeenCalled();
 		} finally {
@@ -14027,7 +14027,7 @@ it('matches computed UPDATE assignments and their stored values on both database
 	] as const;
 	const wide = {
 		id: 1,
-		price: '9907919180215092.300110',
+		price: '9907919180215092.200110',
 		fixed: '1.25',
 		stock: 7,
 		reserve: 8,
@@ -14049,7 +14049,7 @@ it('matches computed UPDATE assignments and their stored values on both database
 		const update = orm
 			.update('products')
 			.set({
-				price: op('*', exprRef('price'), param('1.10')),
+				price: op('-', op('*', exprRef('price'), param('1.10')), literal(0.1)),
 				fixed: op(
 					'+',
 					op('+', exprRef('fixed'), literal(0.004)),
@@ -14065,14 +14065,14 @@ it('matches computed UPDATE assignments and their stored values on both database
 			orm === postgres
 				? {
 						sql:
-							'UPDATE pg_temp.products SET price = products.price * $1,fixed = (products.fixed + 0.004) + 0.004,stock = products.stock + $2,reserve = products.stock * 2,short_name = upper(products.name) WHERE products.id = $3' +
+							'UPDATE pg_temp.products SET price = (products.price * $1) - 0.1,fixed = (products.fixed + 0.004) + 0.004,stock = products.stock + $2,reserve = products.stock * 2,short_name = upper(products.name) WHERE products.id = $3' +
 							pgReturning,
 						params: ['1.10', 3, 1],
 					}
 				: {
 						sql: [
 							'UPDATE "main"."products" SET ',
-							`"price" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("products"."price", '*', $1), 'price', 'numeric', 'nullable'),`,
+							`"price" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("dbsp_decimal_arithmetic"("products"."price", '*', $1), '-', '0.1'), 'price', 'numeric', 'nullable'),`,
 							`"fixed" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("dbsp_decimal_arithmetic"("products"."fixed", '+', '0.004'), '+', '0.004'), 'fixed', 'numeric(5,2)', 'nullable'),`,
 							`"stock" = "dbsp_batch_assignment"("dbsp_int32_result"("products"."stock" + $2), 'stock', 'integer', 'nullable'),`,
 							`"reserve" = "dbsp_batch_assignment"("dbsp_int32_result"("products"."stock" * 2), 'reserve', 'integer', 'nullable'),`,
@@ -14127,8 +14127,9 @@ it('rounds maximum-scale UPDATE intermediates and rolls back invalid assignments
 	database.exec(`CREATE TABLE products (id INTEGER PRIMARY KEY, price TEXT,
 		fixed TEXT, shadow TEXT, stock INTEGER, name TEXT, short_name TEXT)`);
 	const scalePrefix = `0.${'0'.repeat(16_379)}`;
-	const seed = `INSERT INTO products VALUES (2,NULL,'-1.25','0',-3,NULL,'no'),
-		(3,'${scalePrefix}0005','999.99','0',2147483647,'long','ok')`;
+	const seed = `INSERT INTO products VALUES (2,'1.2500','1.24','0',-3,NULL,'no'),
+		(3,'${scalePrefix}0005','999.99','0',2147483647,'long','ok'),
+		(4,'-${scalePrefix}0005','0.00','0',5,'tiny','ok')`;
 	await client.query(seed);
 	database.exec(seed);
 	const definition = schema({
@@ -14154,11 +14155,15 @@ it('rounds maximum-scale UPDATE intermediates and rolls back invalid assignments
 		adapter: createSqliteAdapter(database),
 	});
 	const exact = { price: `${scalePrefix}0010`, shadow: `${scalePrefix}0005` };
+	const negative = {
+		price: `-${scalePrefix}0010`,
+		shadow: `-${scalePrefix}0005`,
+	};
 	const stored = [
 		{
 			id: 2,
-			price: null,
-			fixed: '-1.25',
+			price: '1.2500',
+			fixed: '1.24',
 			shadow: '0',
 			stock: -3,
 			name: null,
@@ -14172,27 +14177,40 @@ it('rounds maximum-scale UPDATE intermediates and rolls back invalid assignments
 			name: 'long',
 			short_name: 'ok',
 		},
+		{
+			id: 4,
+			...negative,
+			fixed: '0.00',
+			stock: 5,
+			name: 'tiny',
+			short_name: 'ok',
+		},
 	];
 	for (const orm of [postgres, sqlite]) {
-		const scale = orm.nql`update products set price = price * 0.1 * 10, shadow = price * (0.1 * 10)
-			where id = 3 | select price, shadow`;
-		expect(scale.dump()).toMatchObject(
-			orm === postgres
-				? {
-						sql: 'UPDATE pg_temp.products SET price = (products.price * 0.1) * 10,shadow = products.price * (0.1 * 10) WHERE products.id = $1 RETURNING products.price AS price, products.shadow AS shadow',
-						params: [3],
-					}
-				: {
-						sql: [
-							'UPDATE "main"."products" SET ',
-							`"price" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("dbsp_decimal_arithmetic"("products"."price", '*', '0.1'), '*', CAST(10 AS text)), 'price', 'numeric', 'nullable'),`,
-							`"shadow" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("products"."price", '*', "dbsp_decimal_arithmetic"('0.1', '*', CAST(10 AS text))), 'shadow', 'numeric', 'nullable')`,
-							' WHERE "products"."id" = $1 RETURNING "products"."price" AS "price", "products"."shadow" AS "shadow"',
-						].join(''),
-						params: [3n],
-					},
-		);
-		expect(await scale.all()).toStrictEqual([exact]);
+		for (const [id, sqliteId, expected] of [
+			[3, 3n, exact],
+			[4, 4n, negative],
+		] as const) {
+			const scale = orm.nql`update products set price = price * 0.1 * 10, shadow = price * (0.1 * 10)
+				where id = ${id} | select price, shadow`;
+			expect(scale.dump()).toMatchObject(
+				orm === postgres
+					? {
+							sql: 'UPDATE pg_temp.products SET price = (products.price * 0.1) * 10,shadow = products.price * (0.1 * 10) WHERE products.id = $1 RETURNING products.price AS price, products.shadow AS shadow',
+							params: [id],
+						}
+					: {
+							sql: [
+								'UPDATE "main"."products" SET ',
+								`"price" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("dbsp_decimal_arithmetic"("products"."price", '*', '0.1'), '*', CAST(10 AS text)), 'price', 'numeric', 'nullable'),`,
+								`"shadow" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("products"."price", '*', "dbsp_decimal_arithmetic"('0.1', '*', CAST(10 AS text))), 'shadow', 'numeric', 'nullable')`,
+								' WHERE "products"."id" = $1 RETURNING "products"."price" AS "price", "products"."shadow" AS "shadow"',
+							].join(''),
+							params: [sqliteId],
+						},
+			);
+			expect(await scale.all()).toStrictEqual([expected]);
+		}
 		const failures = [
 			[
 				orm.nql`update products set price = price + (stock * 2 - stock) where id >= 2 | select id`,
@@ -14217,6 +14235,165 @@ it('rounds maximum-scale UPDATE intermediates and rolls back invalid assignments
 				stored,
 			);
 		}
+	}
+});
+
+it('validates UPDATE CASE predicates and copies compatible declared columns', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const seed = `INSERT INTO products VALUES (1, 4, 8, '100.0000000000000001', 'long'),
+		(2, 5, 2, '1.2500', 'other')`;
+	await client.query(`CREATE TEMP TABLE products (id INTEGER PRIMARY KEY, stock INTEGER,
+		reserve SMALLINT, price NUMERIC, name TEXT); ${seed}`);
+	database.exec(`CREATE TABLE products (id INTEGER PRIMARY KEY, stock INTEGER,
+		reserve INTEGER, price TEXT, name TEXT); ${seed}`);
+	const definition = schema({
+		products: {
+			id: { type: 'integer', primaryKey: true },
+			stock: { type: 'integer', nullable: true },
+			reserve: { type: 'integer', dbType: 'smallint' },
+			price: 'decimal',
+			name: 'text',
+		},
+	});
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const unchecked = (
+		orm: typeof postgres,
+	) => orm.nql`update products set stock = case when price > 100 / 5 then 1 else 0 end
+		where id = 1 | select id, stock`;
+	const unsafeFluent = (orm: typeof postgres) =>
+		orm
+			.update('products')
+			.set({
+				stock: caseWhen(
+					gt('price', op('/', literal(100), literal(5))),
+					literal(1),
+				).else(literal(0)),
+			})
+			.where(eq('id', 1))
+			.returning(['id', 'stock']);
+	const unscaledMembership = (
+		orm: typeof postgres,
+	) => orm.nql`update products set stock = case when price in (1.25) then 1 else 0 end
+		where id = 2 | select id, stock`;
+	const rejecting = [
+		[
+			unchecked(sqlite),
+			() => unchecked(sqlite).all(),
+			'Expression in a comparison',
+		],
+		[
+			unsafeFluent(sqlite),
+			() => unsafeFluent(sqlite).execute(),
+			'Expression in a comparison',
+		],
+		[
+			unscaledMembership(sqlite),
+			() => unscaledMembership(sqlite).all(),
+			'Comparison or ordering of decimal column',
+		],
+	] as const;
+	const prepare = vi.spyOn(database, 'prepare');
+	try {
+		for (const [write, execute, problem] of rejecting) {
+			expect(() => write.dump()).toThrow(problem);
+			await expect(execute()).rejects.toThrow(problem);
+		}
+		const incompatible = sqlite
+			.update('products')
+			.set({ stock: ref('name') })
+			.where(eq('id', 1));
+		expect(() => incompatible.dump()).toThrow('Column "stock" expects integer');
+		await expect(incompatible.execute()).rejects.toThrow(
+			'Column "stock" expects integer',
+		);
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		prepare.mockRestore();
+	}
+	const initialFirst = {
+		id: 1,
+		stock: 4,
+		reserve: 8,
+		price: '100.0000000000000001',
+		name: 'long',
+	};
+	const initialSecond = {
+		id: 2,
+		stock: 5,
+		reserve: 2,
+		price: '1.2500',
+		name: 'other',
+	};
+	expect(await sqlite.select('products').orderBy('id').all()).toStrictEqual([
+		initialFirst,
+		initialSecond,
+	]);
+	expect(unchecked(postgres).dump()).toMatchObject({
+		sql: 'UPDATE pg_temp.products SET stock = CASE WHEN products.price > (100 / 5) THEN 1 ELSE 0 END WHERE products.id = $1 RETURNING products.id AS id, products.stock AS stock',
+		params: [1],
+	});
+	expect(await unchecked(postgres).all()).toStrictEqual([{ id: 1, stock: 1 }]);
+	expect(await unsafeFluent(postgres).execute()).toStrictEqual([
+		{ id: 1, stock: 1 },
+	]);
+	expect(unscaledMembership(postgres).dump()).toMatchObject({
+		sql: 'UPDATE pg_temp.products SET stock = CASE WHEN products.price = ANY ($1) THEN 1 ELSE 0 END WHERE products.id = $2 RETURNING products.id AS id, products.stock AS stock',
+		params: [[1.25], 2],
+	});
+	expect(await unscaledMembership(postgres).all()).toStrictEqual([
+		{ id: 2, stock: 1 },
+	]);
+	const valueSign = `"substr"("products"."price", 1, 1) <> '-'`;
+	const limitSign = `"substr"($1, 1, 1) <> '-'`;
+	const valueKey = `"printf"('%06d', "instr"("ltrim"("products"."price", '-') || '.', '.')) || "rtrim"("replace"("ltrim"("products"."price", '-'), '.', ''), '0')`;
+	const limitKey = `"printf"('%06d', "instr"("ltrim"($1, '-') || '.', '.')) || "rtrim"("replace"("ltrim"($1, '-'), '.', ''), '0')`;
+	for (const orm of [postgres, sqlite]) {
+		const typed = orm.nql`update products set stock = case when price > 20 then 1 else 0 end where id = 1 | select id, stock`;
+		expect(typed.dump()).toMatchObject(
+			orm === postgres
+				? {
+						sql: 'UPDATE pg_temp.products SET stock = CASE WHEN products.price > $1 THEN 1 ELSE 0 END WHERE products.id = $2 RETURNING products.id AS id, products.stock AS stock',
+						params: [20, 1],
+					}
+				: {
+						sql: `UPDATE "main"."products" SET "stock" = "dbsp_batch_assignment"(CASE WHEN "iif"((${valueSign}) <> (${limitSign}), (${valueSign}) > (${limitSign}), "iif"(${valueSign}, (${valueKey}) > (${limitKey}), (${limitKey}) > (${valueKey}))) THEN 1 ELSE 0 END, 'stock', 'integer', 'nullable') WHERE "products"."id" = $2 RETURNING "products"."id" AS "id", "products"."stock" AS "stock"`,
+						params: ['20', 1n],
+					},
+		);
+		expect(await typed.all()).toStrictEqual([{ id: 1, stock: 1 }]);
+		const copy = orm
+			.update('products')
+			.set({ stock: ref('reserve') })
+			.where(eq('id', 1))
+			.returning(['id', 'stock']);
+		expect(copy.dump()).toMatchObject(
+			orm === postgres
+				? {
+						sql: 'UPDATE pg_temp.products SET stock = products.reserve WHERE products.id = $1 RETURNING products.id AS id, products.stock AS stock',
+						params: [1],
+					}
+				: {
+						sql: 'UPDATE "main"."products" SET "stock" = "products"."reserve" WHERE "products"."id" = $1 RETURNING "products"."id" AS "id", "products"."stock" AS "stock"',
+						params: [1n],
+					},
+		);
+		expect(await copy.execute()).toStrictEqual([{ id: 1, stock: 8 }]);
+		expect(await orm.select('products').where(eq('id', 1)).all()).toStrictEqual(
+			[{ ...initialFirst, stock: 8 }],
+		);
 	}
 });
 
