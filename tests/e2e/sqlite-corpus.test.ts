@@ -112,6 +112,19 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 			});
 			return statement;
 		});
+	const pgResult = (sql: string, values: readonly number[]) => {
+		expect(pgQueries).toHaveBeenCalledWith(
+			expect.objectContaining({ text: sql, values }),
+		);
+		const submittedSelect = pgQueries.mock.calls.findIndex(
+			([query]: readonly unknown[]) =>
+				typeof query === 'object' &&
+				query !== null &&
+				'text' in query &&
+				query.text === sql,
+		);
+		return pgQueries.mock.results[submittedSelect]!.value;
+	};
 	for (const [postgres, adapter] of [
 		[
 			true,
@@ -164,23 +177,13 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 			? 'SELECT events.seq, CAST(events.score AS text) AS __dbsp_cursor_0, CAST(events.seq AS text) AS __dbsp_cursor_1 FROM pg_temp.events'
 			: 'SELECT "events"."score" AS "__dbsp_cursor_0", "events"."seq" AS "__dbsp_cursor_1", "events"."seq" FROM "main"."events"';
 		const forward = postgres
-			? `${select} WHERE ROW(events.score, events.seq) > ROW($1, $2) ORDER BY events.score ASC NULLS LAST, events.seq ASC NULLS LAST LIMIT 21`
+			? `${select} WHERE ROW(events.score, events.seq) > ROW($1, $2) AND (events.score > $1 OR events.score = $1 AND events.seq > $2) ORDER BY events.score ASC NULLS LAST, events.seq ASC NULLS LAST LIMIT 21`
 			: `${select} WHERE ("events"."score", "events"."seq") > ($1, $2) ORDER BY "events"."score" ASC NULLS LAST, "events"."seq" ASC NULLS LAST LIMIT 21`;
 		expect(receipt.mock.calls).toStrictEqual([
 			[forward, postgres ? [1, 95000] : [1n, 95000n]],
 		]);
 		if (postgres) {
-			expect(pgQueries).toHaveBeenCalledWith(
-				expect.objectContaining({ text: forward, values: [1, 95000] }),
-			);
-			const submittedSelect = pgQueries.mock.calls.findIndex(
-				([query]: readonly unknown[]) =>
-					typeof query === 'object' &&
-					query !== null &&
-					'text' in query &&
-					query.text === forward,
-			);
-			const stepped = await pgQueries.mock.results[submittedSelect]!.value;
+			const stepped = await pgResult(forward, [1, 95000]);
 			expect(stepped).toHaveProperty('rowCount', 21);
 			expect(stepped).toHaveProperty('rows.20', [95021, '1', '95021']);
 			const plan = await client.query<{
@@ -204,20 +207,37 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 			);
 		}
 		receipt.mockClear();
+		pgQueries.mockClear();
+		sqliteStepped.mockClear();
 		const previous = await read.cursorPaginate({
 			limit: 2,
 			cursor: page.prevCursor,
 			direction: 'backward',
 		});
 		expect(previous.data).toStrictEqual([{ seq: 94999 }, { seq: 95000 }]);
+		expect(previous.hasPrevPage).toBe(true);
+		expect(previous.prevCursor).toBe(
+			Buffer.from('{"score":1,"seq":94999}').toString('base64'),
+		);
 		const backward = postgres
-			? `${select} WHERE ROW(events.score, events.seq) < ROW($1, $2) ORDER BY events.score DESC NULLS FIRST, events.seq DESC NULLS FIRST LIMIT 3`
+			? `${select} WHERE ROW(events.score, events.seq) < ROW($1, $2) AND (events.score < $1 OR events.score = $1 AND events.seq < $2) ORDER BY events.score DESC NULLS FIRST, events.seq DESC NULLS FIRST LIMIT 3`
 			: `${select} WHERE ("events"."score", "events"."seq") < ($1, $2) ORDER BY "events"."score" DESC NULLS FIRST, "events"."seq" DESC NULLS FIRST LIMIT 3`;
 		expect(receipt.mock.calls).toStrictEqual([
 			[backward, postgres ? [1, 95001] : [1n, 95001n]],
 		]);
+		if (postgres) {
+			const stepped = await pgResult(backward, [1, 95001]);
+			expect(stepped).toHaveProperty('rowCount', 3);
+			expect(stepped).toHaveProperty('rows.2', [94998, '1', '94998']);
+		} else {
+			expect(sqliteStepped.mock.calls).toStrictEqual([
+				[backward, [{ $1: 1n, $2: 95001n }], 3, [1n, 94998n, 94998n]],
+			]);
+		}
 
 		receipt.mockClear();
+		pgQueries.mockClear();
+		sqliteStepped.mockClear();
 		reorder = true;
 		const changedOrder = await read
 			.orderBy('score')
@@ -225,11 +245,23 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 			.cursorPaginate({ limit: 2, cursor: seed.nextCursor });
 		expect(changedOrder.data).toStrictEqual([{ seq: 95001 }, { seq: 95002 }]);
 		const afterHook = postgres
-			? 'SELECT events.seq, CAST(events.seq AS text) AS __dbsp_cursor_0, CAST(events.score AS text) AS __dbsp_cursor_1 FROM pg_temp.events WHERE events.seq >= $1 AND ROW(events.seq, events.score) > ROW($2, $3) ORDER BY events.seq ASC NULLS LAST, events.score ASC NULLS LAST LIMIT 3'
+			? 'SELECT events.seq, CAST(events.seq AS text) AS __dbsp_cursor_0, CAST(events.score AS text) AS __dbsp_cursor_1 FROM pg_temp.events WHERE events.seq >= $1 AND ROW(events.seq, events.score) > ROW($2, $3) AND (events.seq > $2 OR events.seq = $2 AND events.score > $3) ORDER BY events.seq ASC NULLS LAST, events.score ASC NULLS LAST LIMIT 3'
 			: 'SELECT "events"."seq" AS "__dbsp_cursor_0", "events"."score" AS "__dbsp_cursor_1", "events"."seq" FROM "main"."events" WHERE "events"."seq" >= $1 AND ("events"."seq", "events"."score") > ($2, $3) ORDER BY "events"."seq" ASC NULLS LAST, "events"."score" ASC NULLS LAST LIMIT 3';
 		expect(receipt.mock.calls).toStrictEqual([
 			[afterHook, postgres ? [94990, 95000, 1] : [94990n, 95000n, 1n]],
 		]);
+		if (postgres) {
+			await pgResult(afterHook, [94990, 95000, 1]);
+		} else {
+			expect(sqliteStepped.mock.calls).toStrictEqual([
+				[
+					afterHook,
+					[{ $1: 94990n, $2: 95000n, $3: 1n }],
+					3,
+					[95003n, 1n, 95003n],
+				],
+			]);
+		}
 		reorder = false;
 		pgQueries.mockClear();
 		liteStatements.mockClear();
@@ -275,6 +307,78 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 			{ score: 1, seq: 1 },
 			{ score: 2, seq: 2 },
 		]);
+	}
+});
+
+it('resumes a three-key window and keeps a later nullable cursor key scalar on both engines', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `TABLE entries (id integer NOT NULL, score integer NOT NULL, lane integer NOT NULL, slot integer);
+		INSERT INTO entries VALUES (1,1,1,5),(2,1,1,7),(3,1,1,NULL),(4,1,2,NULL),(5,2,1,8);`;
+	await client.query(`CREATE TEMP ${setup}`);
+	database.exec(`CREATE ${setup}`);
+	const required = { type: 'integer', nullable: false } as const;
+	const definition = schema({
+		entries: {
+			id: required,
+			score: required,
+			lane: required,
+			slot: { type: 'integer', nullable: true },
+		},
+	});
+	for (const [postgres, adapter] of [
+		[
+			true,
+			createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+		],
+		[false, createSqliteAdapter(database)],
+	] as const) {
+		const receipt = vi.fn();
+		const hooks = createHookManager().afterQuery(({ sql, parameters }) => {
+			receipt(sql, parameters);
+		});
+		const orm = createOrm({ schema: definition, adapter, hooks });
+		const window = orm
+			.select('entries')
+			.columns(['id', rowNumber().orderBy('id').as('position')])
+			.orderBy('score')
+			.orderBy('lane')
+			.orderBy('id');
+		const first = await window.cursorPaginate({ limit: 1 });
+		const resumed = await window.cursorPaginate({
+			limit: 3,
+			cursor: first.nextCursor,
+		});
+		expect(resumed.data).toStrictEqual([
+			{ id: 2, position: 2n },
+			{ id: 3, position: 3n },
+			{ id: 4, position: 4n },
+		]);
+		expect(receipt).toHaveBeenLastCalledWith(
+			postgres
+				? 'SELECT __dbsp_page.* FROM (SELECT entries.id, row_number() OVER (ORDER BY entries.id ASC) AS position, CAST(entries.score AS text) AS __dbsp_cursor_0, CAST(entries.lane AS text) AS __dbsp_cursor_1, CAST(entries.id AS text) AS __dbsp_cursor_2, entries.score AS __dbsp_sort_0, entries.lane AS __dbsp_sort_1, entries.id AS __dbsp_sort_2 FROM pg_temp.entries) AS __dbsp_page WHERE ROW(__dbsp_page.__dbsp_sort_0, __dbsp_page.__dbsp_sort_1, __dbsp_page.__dbsp_sort_2) > ROW($1, $2, $3) AND (__dbsp_page.__dbsp_sort_0 > $1 OR __dbsp_page.__dbsp_sort_0 = $1 AND (__dbsp_page.__dbsp_sort_1 > $2 OR __dbsp_page.__dbsp_sort_1 = $2 AND __dbsp_page.__dbsp_sort_2 > $3)) ORDER BY __dbsp_page.__dbsp_sort_0 ASC NULLS LAST, __dbsp_page.__dbsp_sort_1 ASC NULLS LAST, __dbsp_page.__dbsp_sort_2 ASC NULLS LAST LIMIT 4'
+				: 'SELECT "__dbsp_page".* FROM (SELECT "entries"."score" AS "__dbsp_cursor_0", "entries"."lane" AS "__dbsp_cursor_1", "entries"."id" AS "__dbsp_cursor_2", "entries"."id", "row_number"() OVER (ORDER BY "entries"."id" ASC NULLS LAST) AS "position" FROM "main"."entries") AS "__dbsp_page" WHERE ("__dbsp_page"."__dbsp_cursor_0", "__dbsp_page"."__dbsp_cursor_1", "__dbsp_page"."__dbsp_cursor_2") > ($1, $2, $3) ORDER BY "__dbsp_page"."__dbsp_cursor_0" ASC NULLS LAST, "__dbsp_page"."__dbsp_cursor_1" ASC NULLS LAST, "__dbsp_page"."__dbsp_cursor_2" ASC NULLS LAST LIMIT 4',
+			postgres ? [1, 1, 1] : [1n, 1n, 1n],
+		);
+		const nullable = await orm
+			.select('entries')
+			.columns(['id'])
+			.orderBy('score')
+			.orderBy('slot')
+			.orderBy('id')
+			.cursorPaginate({
+				limit: 3,
+				cursor: Buffer.from('{"score":1,"slot":7,"id":2}').toString('base64'),
+			});
+		expect(nullable.data).toStrictEqual([{ id: 3 }, { id: 4 }, { id: 5 }]);
+		expect(receipt).toHaveBeenLastCalledWith(
+			postgres
+				? 'SELECT entries.id, CAST(entries.score AS text) AS __dbsp_cursor_0, CAST(entries.slot AS text) AS __dbsp_cursor_1, CAST(entries.id AS text) AS __dbsp_cursor_2 FROM pg_temp.entries WHERE entries.score > $1 OR entries.score = $1 AND (entries.slot > $2 OR entries.slot IS NULL OR entries.slot = $2 AND entries.id > $3) ORDER BY entries.score ASC NULLS LAST, entries.slot ASC NULLS LAST, entries.id ASC NULLS LAST LIMIT 4'
+				: 'SELECT "entries"."score" AS "__dbsp_cursor_0", "entries"."slot" AS "__dbsp_cursor_1", "entries"."id" AS "__dbsp_cursor_2", "entries"."id" FROM "main"."entries" WHERE "entries"."score" > $1 OR "entries"."score" = $1 AND ("entries"."slot" > $2 OR "entries"."slot" IS NULL OR "entries"."slot" = $2 AND "entries"."id" > $3) ORDER BY "entries"."score" ASC NULLS LAST, "entries"."slot" ASC NULLS LAST, "entries"."id" ASC NULLS LAST LIMIT 4',
+			postgres ? [1, 7, 2] : [1n, 7n, 2n],
+		);
 	}
 });
 

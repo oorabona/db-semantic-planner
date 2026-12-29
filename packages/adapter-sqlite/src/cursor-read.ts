@@ -96,15 +96,18 @@ function sqliteSeek(
 				),
 			},
 		}),
-		(operator, { column, declaration }, right) =>
-			sqliteDecimalReadComparison.predicate?.({
-				operator,
-				left: column,
-				right,
-				leftColumn: declaration,
-				parameters,
-			}) ?? binaryExpr(operator, column, right),
-		({ declaration }) => classifySqliteColumn(declaration).kind !== 'decimal',
+		{
+			comparison: (operator, { column, declaration }, right) =>
+				sqliteDecimalReadComparison.predicate?.({
+					operator,
+					left: column,
+					right,
+					leftColumn: declaration,
+					parameters,
+				}) ?? binaryExpr(operator, column, right),
+			hasNativeComparison: ({ declaration }) =>
+				classifySqliteColumn(declaration).kind !== 'decimal',
+		},
 	);
 }
 

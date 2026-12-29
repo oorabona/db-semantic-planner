@@ -740,15 +740,24 @@ export function compileCursorSeek(
 		value: Exclude<CursorRead['boundary'], null>[string],
 		key: CursorOrder,
 	) => Node,
-	comparison: (
-		operator: '=' | '>' | '<',
-		key: CursorOrder,
-		right: Node,
-	) => Node = (operator, { column }, right) =>
-		binaryExpr(operator, column, right),
-	hasNativeComparison: (key: CursorOrder) => boolean = () => true,
+	{
+		comparison = (operator, { column }, right) =>
+			binaryExpr(operator, column, right),
+		hasNativeComparison = () => true,
+		retainScalar = false,
+	}: {
+		readonly comparison?: (
+			operator: '=' | '>' | '<',
+			key: CursorOrder,
+			right: Node,
+		) => Node;
+		readonly hasNativeComparison?: (key: CursorOrder) => boolean;
+		readonly retainScalar?: boolean;
+	} = {},
 ): Node {
 	const ascending = keys[0]?.asc;
+	let rowSeek: Node | undefined;
+	let rowBindings: Node[] | undefined;
 	if (
 		keys.length > 1 &&
 		keys.every(
@@ -760,7 +769,8 @@ export function compileCursorSeek(
 				hasNativeComparison(key),
 		)
 	) {
-		return binaryExpr(
+		rowBindings = keys.map((key) => bind(boundary[key.slot.key]!, key));
+		rowSeek = binaryExpr(
 			ascending ? '>' : '<',
 			{
 				RowExpr: {
@@ -770,14 +780,15 @@ export function compileCursorSeek(
 			},
 			{
 				RowExpr: {
-					args: keys.map((key) => bind(boundary[key.slot.key]!, key)),
+					args: rowBindings,
 					row_format: 'COERCE_IMPLICIT_CAST',
 				},
 			},
 		);
+		if (!retainScalar) return rowSeek;
 	}
 
-	const terms = keys.map((key) => {
+	const terms = keys.map((key, index) => {
 		const { slot, column, asc, nullsFirst, nullable } = key;
 		if (!Object.hasOwn(boundary, slot.key)) {
 			throw new InvalidOperationError(
@@ -793,7 +804,7 @@ export function compileCursorSeek(
 				: undefined;
 			return { equal: isNull, later };
 		}
-		const param = bind(value, key);
+		const param = rowBindings?.[index] ?? bind(value, key);
 		const compare = comparison(asc ? '>' : '<', key, param);
 		return {
 			equal: comparison('=', key, param),
@@ -807,7 +818,8 @@ export function compileCursorSeek(
 			seek === undefined ? undefined : andExpr(equal, seek);
 		seek = later && tied ? orExpr(later, tied) : (later ?? tied);
 	}
-	return seek ?? booleanConstNode(false);
+	const scalarSeek = seek ?? booleanConstNode(false);
+	return rowSeek ? andExpr(rowSeek, scalarSeek) : scalarSeek;
 }
 
 // ============================================================================
@@ -3851,10 +3863,16 @@ export class PlanCompiler {
 			seek:
 				read.boundary === null
 					? undefined
-					: compileCursorSeek(keys, read.boundary, (value) => {
-							this.state.parameters.push(value);
-							return createParamRef(++this.state.paramIndex);
-						}),
+					: compileCursorSeek(
+							keys,
+							read.boundary,
+							(value) => {
+								this.state.parameters.push(value);
+								return createParamRef(++this.state.paramIndex);
+							},
+							// Keep the scalar branches usable for pruning and remote filters.
+							{ retainScalar: true },
+						),
 		};
 	}
 
