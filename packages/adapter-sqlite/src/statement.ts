@@ -53,6 +53,7 @@ function stepStatement(
 	statement.setReadBigInts(true);
 	statement.setReturnArrays(true);
 	const data = readSqliteRows(
+		database,
 		statement,
 		request.wildcardGuard,
 		request.parameters,

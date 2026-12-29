@@ -5,10 +5,29 @@ import type {
 	ResolvedColumnOperand,
 	ResolvedRange,
 } from '@dbsp/types';
+import type { CursorReadSlot } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import { deparseQuoted } from './deparse.js';
 
 type BindValue = (value: unknown) => Node;
+
+export type CursorOrder = {
+	slot: CursorReadSlot;
+	column: Node;
+	sortColumn: Node;
+	transport: Node;
+	declaration: ColumnIR;
+	asc: boolean;
+	nullsFirst: boolean;
+	nullable: boolean;
+	keepsDistinctness: boolean;
+};
+
+export type CursorTransport = {
+	readonly node: Node;
+	readonly encoding: CursorReadSlot['encoding'];
+	readonly keepsDistinctness?: true;
+};
 
 export interface IncludeJsonDialect {
 	readonly object: (pairs: Node[]) => Node;
@@ -25,6 +44,18 @@ export interface IncludeJsonDialect {
 export interface CompilerDialect {
 	readonly render: (statement: Node, parameters?: unknown[]) => string;
 	readonly foldIdentifier?: (identifier: string) => string;
+	/** A dialect may place private cells and apply the seek after lowering its read. */
+	readonly cursor?: {
+		readonly localDeclaration?: (
+			qualifier: string,
+			column: string,
+		) => ColumnIR | undefined;
+		readonly transport: (
+			column: Node,
+			declaration: ColumnIR,
+		) => CursorTransport | undefined;
+		readonly recordOrder: (keys: readonly CursorOrder[]) => void;
+	};
 	readonly compileBatchRange?: (
 		batch: BatchValuesJoinPayload,
 		alias: string,

@@ -79,6 +79,683 @@ import { closeTestDb, getTestPool } from './testkit/index.js';
 
 afterAll(closeTestDb);
 
+it('counts SQLite read shapes and resumes cursors with database values like PostgreSQL', async () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema(
+		{
+			posts: {
+				id,
+				score: { type: 'integer', nullable: true },
+				lane: { type: 'integer', nullable: true },
+				kept: 'boolean',
+				label: 'text',
+				__dbsp_cursor_rank: 'integer',
+			},
+			post_names: { id },
+			ranks: {
+				id,
+				post_id: ref('posts', { inverse: 'postRank', unique: true }),
+				weight: 'integer',
+			},
+		},
+		undefined,
+		{ defaultFilters: { posts: eq('kept', true) } },
+	);
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const setup = `CREATE TABLE posts(id integer PRIMARY KEY, score integer, lane integer, kept boolean, label text NOT NULL, __dbsp_cursor_rank integer NOT NULL);
+		CREATE TABLE ranks(id integer PRIMARY KEY, post_id integer NOT NULL UNIQUE REFERENCES posts, weight integer NOT NULL);
+		INSERT INTO posts VALUES (1,9,1,TRUE,'c',101),(2,9,1,TRUE,'a',102),(3,9,NULL,TRUE,'A',103),(4,7,2,TRUE,'b',104),
+			(5,NULL,1,TRUE,'B',105),(6,NULL,NULL,TRUE,'e',106),(7,10,1,FALSE,'f',107);
+		INSERT INTO ranks VALUES (1,1,1),(3,3,3);`;
+	await client.query(setup.replaceAll('CREATE TABLE', 'CREATE TEMP TABLE'));
+	database.exec(
+		setup.replace('label text NOT NULL', 'label text COLLATE NOCASE NOT NULL'),
+	);
+	database.exec(`ALTER TABLE posts ADD COLUMN "__DBSP_CURSOR_0" text;
+		UPDATE posts SET "__DBSP_CURSOR_0" = 'post ' || id;
+		CREATE VIEW post_names AS SELECT id, upper(label) AS "__DBSP_CURSOR_0", lower(label) AS "__dbsp_cursor_0:1" FROM posts`);
+	for (const [engine, adapter] of [
+		[
+			'PostgreSQL',
+			createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+		],
+		['SQLite', createSqliteAdapter(database)],
+	] as const) {
+		const postgres = engine === 'PostgreSQL';
+		const before = vi.fn();
+		const after = vi.fn();
+		const compile = vi.spyOn(adapter, 'compile');
+		const hookBarrier = new EventEmitter();
+		let reshape: 'count' | 'invalid count' | 'overlap' | undefined;
+		const hooks = createHookManager()
+			.beforeQuery((ctx) => {
+				before(ctx.intent.limit, ctx.intent.offset);
+				if (reshape !== 'count') return;
+				return ctx.intent.limit === undefined
+					? { ...ctx, intent: { ...ctx.intent, limit: 2, offset: 1 } }
+					: {
+							...ctx,
+							intent: {
+								...ctx.intent,
+								where: gt('id', 5),
+							},
+						};
+			})
+			.afterQuery(async (ctx, rows) => {
+				after(ctx.sql, rows);
+				if (ctx.intent.countWrap && reshape === 'count')
+					return [{ _count: 8n }] as typeof rows;
+				if (ctx.intent.countWrap && reshape === 'invalid count')
+					return [] as typeof rows;
+				if (reshape === 'overlap') {
+					const retained = rows as { id: number; position: bigint }[];
+					if (retained[0]?.id !== 3) return [] as typeof rows;
+					hookBarrier.emit('started');
+					await once(hookBarrier, 'resume');
+					return retained.map((row) => ({
+						...row,
+						id: -row.id,
+					})) as typeof rows;
+				}
+				return rows;
+			});
+		const orm = createOrm({ schema: definition, adapter, hooks });
+		const base = orm.select('posts');
+		const counted = await base
+			.columns([exprRef('score').as('_count')])
+			.distinct()
+			.orderBy('score')
+			.paginate({ page: 2, perPage: 2 });
+		expect(counted).toStrictEqual({
+			data: [{ _count: null }],
+			pagination: {
+				page: 2,
+				perPage: 2,
+				total: 3,
+				totalPages: 2,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		});
+		expect(before.mock.calls).toStrictEqual([
+			[2, 2],
+			[undefined, undefined],
+		]);
+		const countStatements = postgres
+			? [
+					[
+						'SELECT DISTINCT score AS _count FROM pg_temp.posts WHERE posts.kept = $1 ORDER BY posts.score ASC LIMIT 2 OFFSET 2',
+						[true],
+						[{ _count: null }],
+					],
+					[
+						'SELECT count(*) AS _count FROM (SELECT DISTINCT score AS _count FROM pg_temp.posts WHERE posts.kept = $1) AS _count_subq',
+						[true],
+						[{ _count: 3n }],
+					],
+				]
+			: [
+					[
+						'SELECT DISTINCT "score" AS "_count" FROM "main"."posts" WHERE "posts"."kept" = $1 ORDER BY "posts"."score" ASC NULLS LAST LIMIT 2 OFFSET 2',
+						[1n],
+						[{ _count: null }],
+					],
+					[
+						'SELECT "count"(*) AS "_count" FROM (SELECT DISTINCT "score" AS "_count" FROM "main"."posts" WHERE "posts"."kept" = $1) AS "_count_subq"',
+						[1n],
+						[{ _count: 3n }],
+					],
+				];
+		expect(
+			compile.mock.results.map(({ value }) => [value.sql, value.parameters]),
+		).toStrictEqual(countStatements.map(([sql, bindings]) => [sql, bindings]));
+		expect(after.mock.calls).toStrictEqual(
+			countStatements.map(([sql, , rows]) => [sql, rows]),
+		);
+		const sqliteRanked = [
+			'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER',
+			'(PARTITION BY "posts"."score" ORDER BY "posts"."score" ASC NULLS LAST, "posts"."id" ASC NULLS LAST) AS "__dbsp_rank",',
+			'"posts"."score" AS "__dbsp_order_0", "posts"."id" AS "__dbsp_order_1", "posts"."id", "posts"."score"',
+			'FROM "main"."posts" WHERE "posts"."kept" = $1) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1',
+			'ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" ASC NULLS LAST',
+		].join(' ');
+		const pgRanked =
+			'SELECT DISTINCT ON (score) posts.id, posts.score FROM pg_temp.posts WHERE posts.kept = $1 ORDER BY posts.score ASC, posts.id ASC';
+		const ordinaryInclude = postgres
+			? [
+					`SELECT posts.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'post_id', __t__.post_id, 'weight', __t__.weight)`,
+					`ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.ranks AS __t__ WHERE __t__.post_id = posts.id), '[]'::json)`,
+					'AS "postRank_json" FROM pg_temp.posts WHERE posts.kept = $1',
+				].join(' ')
+			: [
+					'SELECT "posts"."id", COALESCE((SELECT "json_group_array"("json_object"(',
+					`'id', CASE "typeof"("__t__"."id") WHEN 'null' THEN "__t__"."id" WHEN 'integer' THEN "__t__"."id" ELSE "json_array"() END, `,
+					`'post_id', CASE "typeof"("__t__"."post_id") WHEN 'null' THEN "__t__"."post_id" WHEN 'integer' THEN "__t__"."post_id" ELSE "json_array"() END, `,
+					`'weight', CASE "typeof"("__t__"."weight") WHEN 'null' THEN "__t__"."weight" WHEN 'integer' THEN "__t__"."weight" ELSE "json_array"() END) `,
+					`ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."ranks" AS "__t__" WHERE "__t__"."post_id" = "posts"."id"), '[]') `,
+					'AS "postRank_json" FROM "main"."posts" WHERE "posts"."kept" = $1',
+				].join('');
+		const byId = postgres
+			? ' ORDER BY posts.id ASC'
+			: ' ORDER BY "posts"."id" ASC NULLS LAST';
+		const byScore = postgres
+			? ' ORDER BY posts.score ASC'
+			: ' ORDER BY "posts"."score" ASC NULLS LAST';
+		const ordinaryBind = postgres ? [true] : [1n];
+		for (const [read, rows, total, inner, pageOrder, bounds] of [
+			[
+				base.columns(['id']).orderBy('id'),
+				[{ id: 2 }],
+				6,
+				postgres
+					? 'SELECT posts.id FROM pg_temp.posts WHERE posts.kept = $1'
+					: 'SELECT "posts"."id" FROM "main"."posts" WHERE "posts"."kept" = $1',
+				byId,
+				ordinaryBind,
+			],
+			[
+				base.columns([count().as('n')]),
+				[],
+				1,
+				postgres
+					? 'SELECT count(*) AS n FROM pg_temp.posts WHERE posts.kept = $1'
+					: 'SELECT "count"(*) AS "n" FROM "main"."posts" WHERE "posts"."kept" = $1',
+				'',
+				ordinaryBind,
+			],
+			[
+				base
+					.join('postRank', { type: 'inner' })
+					.columns(['id'])
+					.orderBy('posts.id'),
+				[{ id: 3 }],
+				2,
+				postgres
+					? 'SELECT posts.id FROM pg_temp.posts JOIN pg_temp.ranks AS "postRank" ON posts.id = "postRank".post_id WHERE posts.kept = $1'
+					: 'SELECT "posts"."id" FROM "main"."posts" JOIN "main"."ranks" AS "postRank" ON "posts"."id" = "postRank"."post_id" WHERE "posts"."kept" = $1',
+				byId,
+				ordinaryBind,
+			],
+			[
+				base
+					.columns(['id', 'score'])
+					.distinctOn('score')
+					.orderBy('score')
+					.orderBy('id'),
+				[{ id: 1, score: 9 }],
+				3,
+				postgres ? pgRanked : sqliteRanked,
+				'',
+				ordinaryBind,
+			],
+			[
+				base
+					.columns(['score', count().as('n')])
+					.groupBy(['score'])
+					.having(gt('n', 1))
+					.orderBy('score'),
+				[{ score: null, n: 2n }],
+				2,
+				postgres
+					? 'SELECT posts.score, count(*) AS n FROM pg_temp.posts WHERE posts.kept = $1 GROUP BY posts.score HAVING count(*) > $2'
+					: 'SELECT "posts"."score", "count"(*) AS "n" FROM "main"."posts" WHERE "posts"."kept" = $1 GROUP BY "posts"."score" HAVING "count"(*) > $2',
+				byScore,
+				postgres ? [true, 1] : [1n, 1n],
+			],
+			[
+				base.columns(['id']).include('postRank').orderBy('id'),
+				[{ id: 2, postRank: null }],
+				6,
+				ordinaryInclude,
+				byId,
+				ordinaryBind,
+			],
+		] as const) {
+			compile.mockClear();
+			const page = await read.paginate({ page: 2, perPage: 1 });
+			expect(page.data).toStrictEqual(rows);
+			expect(page.pagination.total).toBe(total);
+			expect(
+				compile.mock.results.map(({ value }) => [value.sql, value.parameters]),
+			).toStrictEqual([
+				[`${inner}${pageOrder} LIMIT 1 OFFSET 1`, bounds],
+				[
+					postgres
+						? `SELECT count(*) AS _count FROM (${inner}) AS _count_subq`
+						: `SELECT "count"(*) AS "_count" FROM (${inner}) AS "_count_subq"`,
+					bounds,
+				],
+			]);
+		}
+		before.mockClear();
+		after.mockClear();
+		compile.mockClear();
+		reshape = 'count';
+		const limited = await base
+			.columns(['id'])
+			.orderBy('id')
+			.paginate({ perPage: 2 });
+		expect(limited.data).toStrictEqual([{ id: 6 }]);
+		expect(limited.pagination.total).toBe(8);
+		expect(before.mock.calls).toStrictEqual([
+			[2, 0],
+			[undefined, undefined],
+		]);
+		expect(after.mock.calls.map(([, rows]) => rows)).toStrictEqual([
+			[{ id: 6 }],
+			[{ _count: 2n }],
+		]);
+		expect(
+			compile.mock.results.map(({ value }) => [value.sql, value.parameters]),
+		).toStrictEqual(
+			postgres
+				? [
+						[
+							'SELECT posts.id FROM pg_temp.posts WHERE posts.kept = $1 AND posts.id > $2 ORDER BY posts.id ASC LIMIT 2 OFFSET 0',
+							[true, 5],
+						],
+						[
+							'SELECT count(*) AS _count FROM (SELECT posts.id FROM pg_temp.posts WHERE posts.kept = $1 LIMIT 2 OFFSET 1) AS _count_subq',
+							[true],
+						],
+					]
+				: [
+						[
+							'SELECT "posts"."id" FROM "main"."posts" WHERE "posts"."kept" = $1 AND "posts"."id" > $2 ORDER BY "posts"."id" ASC NULLS LAST LIMIT 2 OFFSET 0',
+							[1n, 5n],
+						],
+						[
+							'SELECT "count"(*) AS "_count" FROM (SELECT "posts"."id" FROM "main"."posts" WHERE "posts"."kept" = $1 LIMIT 2 OFFSET 1) AS "_count_subq"',
+							[1n],
+						],
+					],
+		);
+		before.mockClear();
+		after.mockClear();
+		reshape = undefined;
+		const uncounted = await base
+			.columns(['id'])
+			.orderBy('id')
+			.paginate({ page: 3, perPage: 2, withCount: false });
+		expect(uncounted).toStrictEqual({
+			data: [{ id: 5 }, { id: 6 }],
+			pagination: {
+				page: 3,
+				perPage: 2,
+				hasNextPage: true,
+				hasPrevPage: true,
+			},
+		});
+		expect(before).toHaveBeenCalledOnce();
+		expect(after).toHaveBeenCalledOnce();
+		expect(
+			await base
+				.columns(['id'])
+				.orderBy('id')
+				.paginate({ page: 4, perPage: 2, withCount: false }),
+		).toStrictEqual({
+			data: [],
+			pagination: {
+				page: 4,
+				perPage: 2,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		});
+		reshape = 'invalid count';
+		await expect(base.paginate()).rejects.toThrow(
+			'did not return one row with a whole _count',
+		);
+		reshape = undefined;
+
+		const ordered = base
+			.columns(['id', rowNumber().orderBy('id').as('position')])
+			.orderBy('score', 'desc', { nulls: 'last' })
+			.orderBy('lane', 'asc', { nulls: 'first' })
+			.orderBy('id');
+		after.mockClear();
+		compile.mockClear();
+		const first = await ordered.cursorPaginate({ limit: 2 });
+		expect(first).toStrictEqual({
+			data: [
+				{ id: 3, position: 3n },
+				{ id: 1, position: 1n },
+			],
+			hasPrevPage: false,
+			hasNextPage: true,
+			prevCursor: null,
+			nextCursor: Buffer.from('{"score":9,"lane":1,"id":1}').toString('base64'),
+		});
+		const second = await ordered.cursorPaginate({
+			limit: 2,
+			cursor: first.nextCursor,
+		});
+		const resumedSql = postgres
+			? 'SELECT __dbsp_page.* FROM (SELECT posts.id, row_number() OVER (ORDER BY posts.id ASC) AS position, CAST(posts.score AS text) AS __dbsp_cursor_0, CAST(posts.lane AS text) AS __dbsp_cursor_1, CAST(posts.id AS text) AS __dbsp_cursor_2, posts.score AS __dbsp_sort_0, posts.lane AS __dbsp_sort_1, posts.id AS __dbsp_sort_2 FROM pg_temp.posts WHERE posts.kept = $1) AS __dbsp_page WHERE __dbsp_page.__dbsp_sort_0 < $2 OR __dbsp_page.__dbsp_sort_0 IS NULL OR __dbsp_page.__dbsp_sort_0 = $2 AND (__dbsp_page.__dbsp_sort_1 > $3 OR __dbsp_page.__dbsp_sort_1 = $3 AND __dbsp_page.__dbsp_sort_2 > $4) ORDER BY __dbsp_page.__dbsp_sort_0 DESC NULLS LAST, __dbsp_page.__dbsp_sort_1 ASC NULLS FIRST, __dbsp_page.__dbsp_sort_2 ASC NULLS LAST LIMIT 3'
+			: 'SELECT "__dbsp_page".* FROM (SELECT "posts"."score" AS "__dbsp_cursor_0", "posts"."lane" AS "__dbsp_cursor_1", "posts"."id" AS "__dbsp_cursor_2", "posts"."id", "row_number"() OVER (ORDER BY "posts"."id" ASC NULLS LAST) AS "position" FROM "main"."posts" WHERE "posts"."kept" = $1) AS "__dbsp_page" WHERE "__dbsp_page"."__dbsp_cursor_0" < $2 OR "__dbsp_page"."__dbsp_cursor_0" IS NULL OR "__dbsp_page"."__dbsp_cursor_0" = $2 AND ("__dbsp_page"."__dbsp_cursor_1" > $3 OR "__dbsp_page"."__dbsp_cursor_1" = $3 AND "__dbsp_page"."__dbsp_cursor_2" > $4) ORDER BY "__dbsp_page"."__dbsp_cursor_0" DESC NULLS LAST, "__dbsp_page"."__dbsp_cursor_1" ASC NULLS FIRST, "__dbsp_page"."__dbsp_cursor_2" ASC NULLS LAST LIMIT 3';
+		const { sql: windowSql, parameters: windowBindings } =
+			compile.mock.results[1]!.value;
+		expect([windowSql, windowBindings]).toStrictEqual([
+			resumedSql,
+			postgres ? [true, 9, 1, 1] : [1n, 9n, 1n, 1n],
+		]);
+		expect(second).toStrictEqual({
+			data: [
+				{ id: 2, position: 2n },
+				{ id: 4, position: 4n },
+			],
+			hasPrevPage: true,
+			hasNextPage: true,
+			prevCursor: Buffer.from('{"score":9,"lane":1,"id":2}').toString('base64'),
+			nextCursor: Buffer.from('{"score":7,"lane":2,"id":4}').toString('base64'),
+		});
+		expect(
+			await ordered.cursorPaginate({
+				limit: 2,
+				cursor: second.prevCursor,
+				direction: 'backward',
+			}),
+		).toStrictEqual(first);
+		expect(
+			(await ordered.cursorPaginate({ limit: 2, cursor: second.nextCursor }))
+				.data,
+		).toStrictEqual([
+			{ id: 6, position: 6n },
+			{ id: 5, position: 5n },
+		]);
+		expect(
+			after.mock.calls.map(([, rows]) =>
+				rows.map(({ id }: { id: number }) => id),
+			),
+		).toStrictEqual([
+			[3, 1],
+			[2, 4],
+			[3, 1],
+			[6, 5],
+		]);
+		reshape = 'overlap';
+		const firstHookStarted = once(hookBarrier, 'started');
+		const pending = ordered.cursorPaginate({ limit: 2 });
+		await Promise.race([
+			firstHookStarted,
+			pending.then(() => {
+				throw new Error('The first page completed before its afterQuery hook.');
+			}),
+		]);
+		try {
+			const emptied = await ordered.cursorPaginate({
+				limit: 2,
+				cursor: first.nextCursor,
+			});
+			expect(emptied).toStrictEqual({ ...second, data: [] });
+		} finally {
+			hookBarrier.emit('resume');
+		}
+		expect(await pending).toStrictEqual({
+			...first,
+			data: [
+				{ id: -3, position: 3n },
+				{ id: -1, position: 1n },
+			],
+		});
+		reshape = undefined;
+		const defaultNulls = base
+			.columns(['id'])
+			.orderBy('score', 'desc')
+			.orderBy('id');
+		const nullPage = await defaultNulls.cursorPaginate({ limit: 2 });
+		expect(nullPage.data).toStrictEqual([{ id: 5 }, { id: 6 }]);
+		expect(nullPage.nextCursor).toBe(
+			Buffer.from('{"score":null,"id":6}').toString('base64'),
+		);
+		expect(
+			(
+				await defaultNulls.cursorPaginate({
+					limit: 2,
+					cursor: nullPage.nextCursor,
+				})
+			).data,
+		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+
+		const shadows = base.columns([exprRef('score').as('id')]);
+		await expect(
+			shadows.orderBy('id').cursorPaginate({ limit: 1 }),
+		).rejects.toThrow('does not sort the requested source column');
+		const qualified = shadows.orderBy(exprRef('posts.id'));
+		const projected = await qualified.cursorPaginate({ limit: 1 });
+		expect(projected.data).toStrictEqual([{ id: 9 }]);
+		expect(projected.nextCursor).toBe(
+			Buffer.from('{"posts.id":1}').toString('base64'),
+		);
+		const repeated = base
+			.columns(['id'])
+			.orderBy('posts.id')
+			.orderBy(exprRef('posts.id'));
+		const repeatedFirst = await repeated.cursorPaginate({ limit: 1 });
+		expect(repeatedFirst.nextCursor).toBe(
+			Buffer.from('{"posts.id":1}').toString('base64'),
+		);
+		expect(
+			(
+				await repeated.cursorPaginate({
+					limit: 1,
+					cursor: repeatedFirst.nextCursor,
+				})
+			).data,
+		).toStrictEqual([{ id: 2 }]);
+		const joined = base
+			.join('postRank', { type: 'left' })
+			.columns(['id'])
+			.orderBy(exprRef('postRank.weight'), 'asc', { nulls: 'last' })
+			.orderBy(exprRef('posts.id'));
+		const rankedPage = await joined.cursorPaginate({ limit: 2 });
+		expect(rankedPage.data).toStrictEqual([{ id: 1 }, { id: 3 }]);
+		expect(rankedPage.nextCursor).toBe(
+			Buffer.from('{"postRank.weight":3,"posts.id":3}').toString('base64'),
+		);
+		expect(
+			(await joined.cursorPaginate({ limit: 2, cursor: rankedPage.nextCursor }))
+				.data,
+		).toStrictEqual([{ id: 2 }, { id: 4 }]);
+		if (!postgres) {
+			const view = orm
+				.select('post_names')
+				.columns(['*', rowNumber().orderBy('id').as('position')])
+				.orderBy('id');
+			const rootJoined = base
+				.join('postRank', { type: 'left' })
+				.columns(['*'])
+				.orderBy(exprRef('id'));
+			const rootJoinedFirst = await rootJoined.cursorPaginate({ limit: 1 });
+			expect(rootJoinedFirst.data.map(({ id }) => id)).toStrictEqual([1]);
+			expect(rootJoinedFirst.nextCursor).toBe(
+				Buffer.from('{"id":1}').toString('base64'),
+			);
+			expect(
+				(
+					await rootJoined.cursorPaginate({
+						limit: 1,
+						cursor: rootJoinedFirst.nextCursor,
+					})
+				).data.map(({ id }) => id),
+			).toStrictEqual([2]);
+			for (const [read, firstRow, secondRow, token] of [
+				[
+					base.columns([exprRef('label').as('ID')]).orderBy(exprRef('id')),
+					{ ID: 'c' },
+					{ ID: 'a' },
+					'{"id":1}',
+				],
+				[
+					base.columns([fn('lower', exprRef('label'))]).orderBy(exprRef('id')),
+					{ lower: 'c' },
+					{ lower: 'a' },
+					'{"id":1}',
+				],
+				[
+					base
+						.columns(['id', fn('lower', exprRef('label')).as('normalized')])
+						.distinct()
+						.orderBy('id'),
+					{ id: 1, normalized: 'c' },
+					{ id: 2, normalized: 'a' },
+					'{"id":1}',
+				],
+				[
+					base
+						.join('postRank', { type: 'left' })
+						.columns(['id'])
+						.orderBy(exprRef('__dbsp_cursor_rank')),
+					{ id: 1 },
+					{ id: 2 },
+					'{"__dbsp_cursor_rank":101}',
+				],
+				[
+					view,
+					{
+						id: 1,
+						__DBSP_CURSOR_0: 'C',
+						'__dbsp_cursor_0:1': 'c',
+						position: 1n,
+					},
+					{
+						id: 2,
+						__DBSP_CURSOR_0: 'A',
+						'__dbsp_cursor_0:1': 'a',
+						position: 2n,
+					},
+					'{"id":1}',
+				],
+				[
+					orm.select('post_names').orderBy('id'),
+					{ id: 1, __DBSP_CURSOR_0: 'C', '__dbsp_cursor_0:1': 'c' },
+					{ id: 2, __DBSP_CURSOR_0: 'A', '__dbsp_cursor_0:1': 'a' },
+					'{"id":1}',
+				],
+				[
+					view.columns([
+						exprRef('id').as('__dbsp_cursor_0'),
+						'*',
+						rowNumber().orderBy('id').as('position'),
+					]),
+					{
+						__dbsp_cursor_0: 1,
+						id: 1,
+						__DBSP_CURSOR_0: 'C',
+						'__dbsp_cursor_0:1': 'c',
+						position: 1n,
+					},
+					{
+						__dbsp_cursor_0: 2,
+						id: 2,
+						__DBSP_CURSOR_0: 'A',
+						'__dbsp_cursor_0:1': 'a',
+						position: 2n,
+					},
+					'{"id":1}',
+				],
+			] as const) {
+				const firstPage = await read.cursorPaginate({ limit: 1 });
+				expect(firstPage.data).toStrictEqual([firstRow]);
+				expect(firstPage.nextCursor).toBe(
+					Buffer.from(token).toString('base64'),
+				);
+				expect(
+					(
+						await read.cursorPaginate({
+							limit: 1,
+							cursor: firstPage.nextCursor,
+						})
+					).data,
+				).toStrictEqual([secondRow]);
+			}
+			const distinctWindow = base
+				.columns(['id', rowNumber().orderBy('id').as('position')])
+				.distinct()
+				.orderBy('id');
+			await expect(distinctWindow.cursorPaginate({ limit: 1 })).rejects.toThrow(
+				'Cannot prove that the cursor keys preserve DISTINCT',
+			);
+			const distinctScores = base
+				.columns(['score'])
+				.distinct()
+				.orderBy('score');
+			const firstScore = await distinctScores.cursorPaginate({ limit: 1 });
+			expect(firstScore.data).toStrictEqual([{ score: 7 }]);
+			expect(
+				(
+					await distinctScores.cursorPaginate({
+						limit: 2,
+						cursor: firstScore.nextCursor,
+					})
+				).data,
+			).toStrictEqual([{ score: 9 }, { score: null }]);
+			const shadowed = base
+				.columns([exprRef('score').as('posts.id'), 'id'])
+				.orderBy('posts.id')
+				.orderBy(exprRef('posts.id'));
+			await expect(shadowed.cursorPaginate({ limit: 1 })).rejects.toThrow(
+				/does not sort the requested source column|refers to different source columns/,
+			);
+			const wildcard = base
+				.columns(['*', rowNumber().orderBy('id').as('position')])
+				.orderBy('id');
+			const start = await wildcard.cursorPaginate({ limit: 1 });
+			const continued = await wildcard.cursorPaginate({
+				limit: 1,
+				cursor: start.nextCursor,
+			});
+			expect(continued.data).toStrictEqual([
+				{
+					id: 2,
+					score: 9,
+					lane: 1,
+					kept: true,
+					label: 'a',
+					__dbsp_cursor_rank: 102,
+					__DBSP_CURSOR_0: 'post 2',
+					position: 2n,
+				},
+			]);
+			const collated = base
+				.columns(['id', rowNumber().orderBy('id').as('position')])
+				.where(lte('id', 5))
+				.orderBy('label')
+				.orderBy('id');
+			const collatedFirst = await collated.cursorPaginate({ limit: 1 });
+			expect(collatedFirst.data).toStrictEqual([{ id: 2, position: 2n }]);
+			expect(
+				(
+					await collated.cursorPaginate({
+						limit: 3,
+						cursor: collatedFirst.nextCursor,
+					})
+				).data,
+			).toStrictEqual([
+				{ id: 3, position: 3n },
+				{ id: 4, position: 4n },
+				{ id: 5, position: 5n },
+			]);
+		}
+		await orm
+			.delete('posts')
+			.where(inArray('id', [4, 5, 6]))
+			.execute();
+		expect(
+			await ordered.cursorPaginate({ limit: 2, cursor: second.nextCursor }),
+		).toStrictEqual({
+			data: [],
+			hasNextPage: false,
+			hasPrevPage: true,
+			nextCursor: null,
+			prevCursor: null,
+		});
+	}
+});
+
 it('matches nested includes, root pagination and explicit to-one joins on both engines', async (test) => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const definition = schema(
@@ -1794,6 +2471,33 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 		['bigint', 'text'],
 		{ alias: 'matching' },
 	);
+	const cursorBatch = lite
+		.from(batch)
+		.columns([exprRef('requested.id').as('id')]);
+	const cursorJoin = cursorBatch.join(other, {
+		as: 'chosen',
+		on: eq('requested.id', exprRef('chosen.id')),
+	});
+	for (const [read, token, next] of [
+		[cursorBatch.orderBy('requested.id'), '{"requested.id":1}', { id: 2 }],
+		[
+			cursorBatch.orderBy('requested.ord'),
+			'["bigint-v1",{"requested.ord":"1"},["requested.ord"]]',
+			{ id: 2 },
+		],
+		[
+			cursorJoin.orderBy(exprRef('chosen.id')),
+			'["bigint-v1",{"chosen.id":"1"},["chosen.id"]]',
+			{ id: 3 },
+		],
+	] as const) {
+		const first = await read.cursorPaginate({ limit: 1 });
+		expect(first.data).toStrictEqual([{ id: 1 }]);
+		expect(first.nextCursor).toBe(Buffer.from(token).toString('base64'));
+		expect(
+			(await read.cursorPaginate({ limit: 1, cursor: first.nextCursor })).data,
+		).toStrictEqual([next]);
+	}
 	const lookup = (orm: typeof pg) =>
 		orm
 			.from(batch)
@@ -6404,6 +7108,49 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 			params: sqlite ? [1n] : [1],
 		});
 		expect(await limited.all()).toStrictEqual([{ last: 3, n: 1n }]);
+		const limitedToTwo = departments
+			.where(eq('id', 1))
+			.columns([
+				orm
+					.select('employees')
+					.columns(['id'])
+					.orderBy('id', 'desc')
+					.limit(2)
+					.asExpr('last'),
+			]);
+		expect(limitedToTwo.dump()).toMatchObject({
+			sql: sqlite
+				? `SELECT ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" ORDER BY "employees"."id" DESC NULLS FIRST LIMIT 2')} AS "last" FROM "main"."departments" WHERE "departments"."id" = $1`
+				: 'SELECT (SELECT employees.id FROM pg_temp.employees ORDER BY employees.id DESC LIMIT 2) AS last FROM pg_temp.departments WHERE departments.id = $1',
+			params: sqlite ? [1n] : [1],
+		});
+		await expect(limitedToTwo.all()).rejects.toMatchObject({ code: '21000' });
+		const filtered = createOrm({
+			schema: schema(
+				{ departments: { id }, employees: { id, dep: 'integer' } },
+				undefined,
+				{ defaultFilters: { employees: eq('id', 2) } },
+			),
+			adapter,
+		});
+		const issued = filtered
+			.withoutDefaultFilters()
+			.select('departments')
+			.where(eq('id', 3))
+			.columns([
+				filtered
+					.select('employees')
+					.where(eq('dep', outerRef('id')))
+					.columns(['id'])
+					.asExpr('employee'),
+			]);
+		expect(issued.dump()).toMatchObject({
+			sql: sqlite
+				? `SELECT ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1 AND "employees"."dep" = "departments"."id"')} AS "employee" FROM "main"."departments" WHERE "departments"."id" = $2`
+				: 'SELECT (SELECT employees.id FROM pg_temp.employees WHERE employees.id = $1 AND employees.dep = departments.id) AS employee FROM pg_temp.departments WHERE departments.id = $2',
+			params: sqlite ? [2n, 3n] : [2, 3],
+		});
+		expect(await issued.all()).toStrictEqual([{ employee: 2 }]);
 		const offset = departments.where(eq('id', 1)).columns([
 			orm
 				.select('employees')
@@ -6555,14 +7302,34 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 		expect(await orm.select('snapshots').all()).toStrictEqual([
 			{ id: 99, amount: 99n },
 		]);
-		const missing = orm
+		if (sqlite) {
+			const mutation = orm
+				.update('snapshots')
+				.set({ amount: 12n })
+				.where(eq('id', subquery('snapshots').select('id')));
+			const prepare = vi.spyOn(database, 'prepare');
+			try {
+				await expect(mutation.execute()).rejects.toThrow(
+					'Scalar field subquery in this comparison in a SQLite read is not supported yet (#2222). Use an equality or greater-than comparison in a read’s root WHERE, or read the scalar separately.',
+				);
+				expect(prepare).not.toHaveBeenCalled();
+			} finally {
+				prepare.mockRestore();
+			}
+			expect(await orm.select('snapshots').all()).toStrictEqual([
+				{ id: 99, amount: 99n },
+			]);
+		}
+		const missingSource = orm
 			.withCte('keys')
 			.as(
 				departments
 					.where(eq('id', 2))
 					.columns([related().select('id').asExpr('id')]),
-			)
-			.query((q) => q.insert('generated').from('keys', { columns: ['id'] }));
+			);
+		const missing = missingSource.query((q) =>
+			q.insert('generated').from('keys', { columns: ['id'] }),
+		);
 		expect(missing.dump()).toMatchObject({
 			sql: sqlite
 				? `INSERT INTO "main"."generated" ("id") SELECT CASE WHEN "__dbsp_input"."id" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."id", 'id', 'integer', 'generated') ELSE "__dbsp_input"."id" END AS "id" FROM (WITH "keys" AS (SELECT ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."dep" = "departments"."id"')} AS "id" FROM "main"."departments" WHERE "departments"."id" = $1) SELECT "keys"."id" FROM "keys") AS "__dbsp_input"`
@@ -6570,6 +7337,22 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 			params: sqlite ? [2n] : [2],
 		});
 		await expect(missing.execute()).rejects.toThrow(
+			sqlite ? /omit the generated column/ : /violates not-null constraint/,
+		);
+		const missingUpsert = missingSource.query((q) =>
+			q
+				.upsert('generated')
+				.from('keys', { columns: ['id'] })
+				.onConflict(['id'])
+				.doNothing(),
+		);
+		expect(missingUpsert.dump()).toMatchObject({
+			sql: sqlite
+				? `INSERT INTO "main"."generated" ("id") SELECT CASE WHEN "__dbsp_input"."id" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."id", 'id', 'integer', 'generated') ELSE "__dbsp_input"."id" END AS "id" FROM (WITH "keys" AS (SELECT ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."dep" = "departments"."id"')} AS "id" FROM "main"."departments" WHERE "departments"."id" = $1) SELECT "keys"."id" FROM "keys") AS "__dbsp_input" WHERE 1 ON CONFLICT ("id") DO NOTHING`
+				: 'INSERT INTO pg_temp.generated (id) WITH keys AS (SELECT (SELECT employees.id FROM pg_temp.employees WHERE employees.dep = departments.id) AS id FROM pg_temp.departments WHERE departments.id = $1) SELECT keys.id FROM keys ON CONFLICT (id) DO NOTHING',
+			params: sqlite ? [2n] : [2],
+		});
+		await expect(missingUpsert.execute()).rejects.toThrow(
 			sqlite ? /omit the generated column/ : /violates not-null constraint/,
 		);
 		expect(await orm.select('generated').all()).toStrictEqual([]);
@@ -11489,6 +12272,114 @@ it('preserves declared values and microsecond comparisons through typed writes a
 				{ id: 2 },
 			]);
 		}
+		for (const [db, postgres] of [
+			[pg, true],
+			[lite, false],
+		] as const) {
+			await db
+				.insert('payments')
+				.values({
+					...values,
+					id: 3,
+					active: true,
+					day: new Date('2026-03-08T07:00:00.000Z'),
+					civil: param('2026-03-08T02:30:00.123457'),
+					instant: param('2026-03-08T09:30:00.123457Z'),
+					clock: '23:59:59.999999',
+					highest: 9223372036854775806n,
+					amount: '12345678901234567890.1201',
+					uuid: 'b0a0a0a0-0000-0000-0000-000000000001',
+					remark: 'done',
+				})
+				.execute();
+			const payment = db
+				.select('payments')
+				.columns(['id'])
+				.where(inArray('id', [1, 3]));
+			for (const [key, direction, token, firstId, secondId] of [
+				['active', 'asc', { active: false, id: 1 }, 1, 3],
+				['day', 'asc', { day: '2026-03-07', id: 1 }, 1, 3],
+				['civil', 'asc', { civil: '2026-03-08T02:30:00.123456', id: 1 }, 1, 3],
+				[
+					'instant',
+					'asc',
+					{
+						instant: postgres
+							? '2026-03-08T09:30:00.123456+00:00'
+							: '2026-03-08T09:30:00.123456Z',
+						id: 1,
+					},
+					1,
+					3,
+				],
+				[
+					'clock',
+					'desc',
+					{ clock: postgres ? '24:00:00' : '24:00:00.000000', id: 1 },
+					1,
+					3,
+				],
+				[
+					'highest',
+					'desc',
+					['bigint-v1', { highest: '9223372036854775807', id: 1 }, ['highest']],
+					1,
+					3,
+				],
+				['amount', 'asc', { amount: '12345678901234567890.1200', id: 1 }, 1, 3],
+				[
+					'uuid',
+					'asc',
+					{ uuid: 'a0a0a0a0-0000-0000-0000-000000000001', id: 1 },
+					1,
+					3,
+				],
+				['remark', 'asc', { remark: 'done', id: 3 }, 3, 1],
+			] as const) {
+				const read = payment.orderBy(key, direction).orderBy('id', 'desc');
+				const first = await read.cursorPaginate({ limit: 1 });
+				expect(first.data, key).toStrictEqual([{ id: firstId }]);
+				expect(first.nextCursor, key).toBe(
+					Buffer.from(JSON.stringify(token)).toString('base64'),
+				);
+				if (key === 'instant') vi.stubEnv('TZ', 'UTC');
+				try {
+					const resumed = await read.cursorPaginate({
+						limit: 1,
+						cursor: first.nextCursor,
+					});
+					expect(resumed.data, key).toStrictEqual([{ id: secondId }]);
+				} finally {
+					if (key === 'instant') vi.stubEnv('TZ', 'America/New_York');
+				}
+			}
+			await db
+				.insert('measurements')
+				.values([
+					{ reading: 1.0000000000000002 },
+					{ reading: 1.0000000000000004 },
+				])
+				.execute();
+			const ordered = db
+				.select('measurements')
+				.where(gt('reading', 1))
+				.orderBy('reading');
+			const first = await ordered.cursorPaginate({ limit: 1 });
+			expect(first.data).toStrictEqual([{ reading: 1.0000000000000002 }]);
+			expect(first.nextCursor).toBe(
+				Buffer.from('{"reading":1.0000000000000002}').toString('base64'),
+			);
+			expect(
+				(await ordered.cursorPaginate({ limit: 1, cursor: first.nextCursor }))
+					.data,
+			).toStrictEqual([{ reading: 1.0000000000000004 }]);
+			await expect(payment.orderBy('bytes').cursorPaginate()).rejects.toThrow(
+				'No exact cursor transport',
+			);
+		}
+		await expect(
+			lite.select('payments').orderBy('doc').cursorPaginate(),
+		).rejects.toThrow('Use ->>');
 	} finally {
 		vi.unstubAllEnvs();
 		client.release(true);

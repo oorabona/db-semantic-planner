@@ -561,13 +561,53 @@ distinct under SQLite's ASCII case-insensitive identifier matching. An explicit
 SQLite sorts projected column aliases by their qualified sources. With
 `columns(['*'])`, `orderBy(exprRef('id'))` sorts by the root `id`.
 
+## Page a read
+
+Use `paginate()` when the caller needs the total. It reads the requested page
+and counts the rows of the complete query in a second statement. Both statements
+run their own query hooks. Use a transaction when both statements need the same
+SQLite snapshot. `withCount: false` reads up to `perPage` rows and sets
+`hasNextPage` when the page is full. A full last page can lead to an empty page.
+
+Use `cursorPaginate()` for a feed or a deep page. Order by declared source columns
+and finish with a unique tie breaker, such as a primary key. Use a qualified
+column reference when a projection alias shadows the source. Resume on the
+database that issued the cursor. A resumed window read compares the ordering
+values after computing the full window. Types supported for cursor order include
+integers, Booleans, finite floats, text, UUID, exact decimals and supported
+temporal columns. Cursor keys add private columns to the SELECT. Use a narrower
+projection when the result reaches SQLite's column limit.
+SQLite evaluates the SQL projection for the extra row used to detect another
+page. Only retained rows are decoded and passed to the hooks.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec('CREATE TABLE posts (id INTEGER PRIMARY KEY); INSERT INTO posts VALUES (1), (2), (3)');
+  const definition = schema({ posts: { id: { type: 'integer', primaryKey: true } } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const posts = orm.select('posts').orderBy('id');
+
+  const page = await posts.paginate({ page: 2, perPage: 1 });
+  const first = await posts.cursorPaginate({ limit: 1 });
+  const next = await posts.cursorPaginate({ limit: 1, cursor: first.nextCursor });
+  console.log(JSON.stringify({ total: page.pagination.total, page: page.data, next: next.data }));
+  // {"total":3,"page":[{"id":2}],"next":[{"id":2}]}
+} finally {
+  database.close();
+}
+```
+
 ## Include related records
 
 Use `.include()` to put related records under their public relation keys.
 An absent to-one relation is `null`, and an empty collection is `[]`. For a
 JSON include, SQLite reads the selected roots and their related records in a
 single statement. Each parent gets its own target default filter, order and
-limit. Root `first()`, `limit()`, `offset()` and pagination with `withCount: false`
+limit. Root `first()`, `limit()`, `offset()` and pagination
 select roots. The generated schema adds an index on an ordinary foreign key
 such as `employees.departmentId`. Declare a composite index if a query also
 needs to satisfy frequent child filtering and ordering from that index.
@@ -678,10 +718,11 @@ the same ORM.
 Use `.asExpr()` to project one field from a declared table or a closed named read.
 An empty result gives `null`, and two or more rows raise error `21000`. For a
 lookup that intentionally selects the first match, specify an order and use
-`.limit(1)`. To return all matching rows, use a separate query. The same field
-body can supply the right operand of `eq` or `gt` in a read's root `WHERE`, or
-an output of a named INSERT or UPSERT source. Decimal scalar comparisons are
-refused. Use a typed named read to apply a decimal predicate to its output.
+`.limit(1)`. To return all matching rows, use a separate query. A scalar
+projection can also supply an output of a named INSERT or UPSERT source.
+To compare a scalar with `eq` or `gt` in a read's root `WHERE`, select one
+field explicitly and omit `offset()` from the body. Use a typed named read
+to apply a decimal predicate to its output.
 
 ```js
 import { createOrm, eq, outerRef, schema, subquery } from '@dbsp/core';
@@ -1325,9 +1366,9 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `like`, case-insensitive `like` | `LIKE`, `ILIKE` with PostgreSQL collation rules | `GLOB` translation for binary matching and an adapter case-insensitive function. Locale rules can differ | Available with documented boundaries |
 | `inArray`, `not(inArray(...))`, scalar `any` | `IN`, negated membership, `= ANY` | Typed membership with `json_each` and preserved SQL NULL semantics | Available by operand shape |
 | `.orderBy()`, `.limit()`, `.offset()` | `ORDER BY employees.name DESC LIMIT 2 OFFSET 1` | SQLite ORDER/LIMIT/OFFSET with explicit NULL placement. An offset without a limit uses `LIMIT -1` | Available for admitted order expressions |
-| `.paginate({ withCount: false })` | Limited read with one extra row | Same limited read strategy | Available |
-| `.paginate()` with a total | Count the logical row source with `COUNT(*)` | The automatic page total is unavailable. Use `.paginate({ withCount: false })` | Counted shape refused |
-| `.cursorPaginate()` | Typed keyset predicate plus stable sort/limit | Capture typed ordering values and keep their storage semantics and NULL order through a keyset comparison | Refused |
+| `.paginate({ withCount: false })` | One limited read, with a possible next page when the requested page is full | Same behavior | Available |
+| `.paginate()` with a total | Count the logical row source with `COUNT(*)` | Count the result of the complete admitted read, including DISTINCT, grouping and includes | Available |
+| `.cursorPaginate()` | Typed keyset predicate plus stable sort/limit | Capture declared source cells and preserve their comparison, precision and NULL order | Available for admitted source orders |
 | `.distinct()` | `SELECT DISTINCT employees."departmentId"` | `SELECT DISTINCT "employees"."departmentId"` for comparable declared outputs | Available by type |
 | `.distinctOn()` | `DISTINCT ON (team)` with order selecting the representative | `row_number() OVER (PARTITION BY … ORDER BY …)` followed by a filter on the private rank | Available for one root and admitted grouping/sort columns |
 | Joined, grouped or computed `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the resolved source before reducing. Today, sort candidate rows and select the first per key in the application | Refused |
