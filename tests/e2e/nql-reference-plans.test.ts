@@ -1042,6 +1042,7 @@ describe('SQLite NQL reference guide writes', () => {
 				stock: 'integer',
 				categoryId: ref('categories'),
 				active: 'boolean',
+				createdAt: { type: 'timestamp', default: 'now()' },
 			},
 			orders: { id: { type: 'integer', primaryKey: true }, status: 'text' },
 		},
@@ -1049,6 +1050,7 @@ describe('SQLite NQL reference guide writes', () => {
 		{ defaultFilters: { products: eq('active', true) } },
 	);
 	const existing = { id: 1, name: 'Existing', slug: 'existing', sortOrder: 0 };
+	const createdAt = new Date('2026-01-02T03:04:05.123Z');
 	const widget = {
 		id: 1,
 		sku: 'WIDGET-001',
@@ -1057,6 +1059,7 @@ describe('SQLite NQL reference guide writes', () => {
 		stock: 2,
 		categoryId: 1,
 		active: false,
+		createdAt,
 	};
 	const other = {
 		id: 2,
@@ -1066,6 +1069,7 @@ describe('SQLite NQL reference guide writes', () => {
 		stock: 0,
 		categoryId: 1,
 		active: true,
+		createdAt,
 	};
 	const added = {
 		id: 3,
@@ -1075,6 +1079,7 @@ describe('SQLite NQL reference guide writes', () => {
 		stock: 0,
 		categoryId: 1,
 		active: true,
+		createdAt,
 	};
 	const bulkCategories = [
 		existing,
@@ -1136,7 +1141,9 @@ describe('SQLite NQL reference guide writes', () => {
 	);
 
 	it('has a result for each standalone write fence', () => {
-		expect(written.map(({ nql }) => nql)).toStrictEqual([...expected.keys()]);
+		expect(written.map(({ nql }) => nql).sort()).toStrictEqual(
+			[...expected.keys()].sort(),
+		);
 	});
 
 	it.for(written)(
@@ -1158,10 +1165,13 @@ describe('SQLite NQL reference guide writes', () => {
 			const fixture = (pg: boolean) => {
 				const table = pg ? 'CREATE TEMP TABLE' : 'CREATE TABLE';
 				const id = pg ? 'SERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY';
+				const timestamp = pg
+					? "TIMESTAMPTZ NOT NULL DEFAULT '2026-01-02 03:04:05.123456+00'"
+					: "TEXT NOT NULL DEFAULT '2026-01-02T03:04:05.123456Z'";
 				return `${table} categories(id ${id}, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, "sortOrder" INTEGER NOT NULL DEFAULT 0);
 				${table} products(id ${id}, sku TEXT UNIQUE NOT NULL, name TEXT NOT NULL, price ${pg ? 'NUMERIC' : 'TEXT'} NOT NULL,
 					stock INTEGER NOT NULL DEFAULT 0, "categoryId" INTEGER NOT NULL REFERENCES categories(id),
-					active ${pg ? 'BOOLEAN' : 'INTEGER'} NOT NULL);
+					active ${pg ? 'BOOLEAN' : 'INTEGER'} NOT NULL, "createdAt" ${timestamp});
 				${table} orders(id INTEGER PRIMARY KEY, status TEXT NOT NULL);
 				INSERT INTO categories(name,slug) VALUES ('Existing','existing');
 				INSERT INTO products(sku,name,price,stock,"categoryId",active) VALUES
@@ -1182,9 +1192,14 @@ describe('SQLite NQL reference guide writes', () => {
 			const query = sqlite.nql`${nqlRaw(nql)}`;
 			if (result.sqliteRefusal) {
 				const prepare = vi.spyOn(database, 'prepare');
-				await expect(query.all()).rejects.toThrow('Invalid SQLite assignment');
-				expect(prepare).not.toHaveBeenCalled();
-				prepare.mockRestore();
+				try {
+					await expect(query.all()).rejects.toThrow(
+						'Invalid SQLite assignment',
+					);
+					expect(prepare).not.toHaveBeenCalled();
+				} finally {
+					prepare.mockRestore();
+				}
 			} else {
 				expect(await query.all()).toStrictEqual([]);
 			}

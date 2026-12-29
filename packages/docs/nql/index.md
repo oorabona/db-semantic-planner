@@ -1814,10 +1814,8 @@ upsert into products on sku \
 INSERT INTO ch5_ecommerce.products (name, sku, price, category_id, active)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (sku) DO UPDATE
-SET name = excluded.name, sku = excluded.sku,
-    price = excluded.price, category_id = excluded.category_id,
-    active = excluded.active
--- params: ["New Widget", "WIDGET-NEW", 19.99, 1, true]
+SET name = $6, sku = $7, price = $8, category_id = $9, active = $10
+-- params: ["New Widget", "WIDGET-NEW", 19.99, 1, true, "New Widget", "WIDGET-NEW", 19.99, 1, true]
 ```
 </details>
 
@@ -1836,11 +1834,9 @@ upsert into products on sku \
 INSERT INTO ch5_ecommerce.products (name, sku, price, category_id, active)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (sku) DO UPDATE
-SET name = excluded.name, sku = excluded.sku,
-    price = excluded.price, category_id = excluded.category_id,
-    active = excluded.active
-WHERE products.active = $6
--- params: ["New Widget", "WIDGET-NEW", 19.99, 1, true, true]
+SET name = $6, sku = $7, price = $8, category_id = $9, active = $10
+WHERE products.active = $11
+-- params: ["New Widget", "WIDGET-NEW", 19.99, 1, true, "New Widget", "WIDGET-NEW", 19.99, 1, true, true]
 ```
 </details>
 
