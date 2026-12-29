@@ -3059,6 +3059,125 @@ test('refuses unsupported authored recursive arms before preparing SQL', async (
 	expect(prepare).not.toHaveBeenCalled();
 });
 
+test('keeps Boolean-named recursive include keys and fields through both traversal directions', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE nodes ("FaLsE" INTEGER PRIMARY KEY, "true" INTEGER, "__DBSP_WALK_COLUMN" TEXT);
+		INSERT INTO nodes VALUES (42,NULL,'root'),(91,42,'child'),(92,91,'grandchild');`);
+	const definition = schema({
+		nodes: {
+			FaLsE: { type: 'integer', primaryKey: true },
+			true: ref('nodes', {
+				references: ['FaLsE'],
+				nullable: true,
+				roles: { parent: 'parent', children: 'children' },
+			}),
+			__DBSP_WALK_COLUMN: 'text',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const select = {
+		type: 'fields',
+		fields: ['FaLsE', 'true', '__DBSP_WALK_COLUMN'],
+	} as const;
+	const descendants = orm
+		.select('nodes')
+		.columns(['FaLsE'])
+		.where(eq('FaLsE', 42))
+		.include('children', {
+			recursive: true,
+			direction: 'descendants',
+			maxDepth: 2,
+			flat: true,
+			select,
+		});
+	const ancestors = orm
+		.select('nodes')
+		.columns(['FaLsE'])
+		.where(eq('FaLsE', 92))
+		.include('parent', {
+			recursive: true,
+			direction: 'ancestors',
+			maxDepth: 2,
+			flat: true,
+			omitSelf: true,
+			select,
+		});
+	expect(await descendants.first()).toStrictEqual({
+		FaLsE: 42,
+		children: [
+			{ FaLsE: 42, true: null, __DBSP_WALK_COLUMN: 'root', depth: 0 },
+			{ FaLsE: 91, true: 42, __DBSP_WALK_COLUMN: 'child', depth: 1 },
+			{ FaLsE: 92, true: 91, __DBSP_WALK_COLUMN: 'grandchild', depth: 2 },
+		],
+	});
+	expect(await ancestors.first()).toStrictEqual({
+		FaLsE: 92,
+		parent: [
+			{ FaLsE: 91, true: 42, __DBSP_WALK_COLUMN: 'child', depth: 1 },
+			{ FaLsE: 42, true: null, __DBSP_WALK_COLUMN: 'root', depth: 2 },
+		],
+	});
+});
+
+test('refuses recursive includes with unsupported keys or a sibling JOIN before preparing SQL', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const roles = { parent: 'parent', children: 'children' } as const;
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema({
+		employees: {
+			id,
+			parentId: ref('employees', { nullable: true, roles }),
+			teamId: ref('teams', { as: 'team' }),
+		},
+		teams: { id },
+		tags: {
+			id: { type: 'uuid', primaryKey: true },
+			parentId: ref('tags', { nullable: true, roles }),
+		},
+	});
+	database.exec(`CREATE TABLE employees (id INTEGER PRIMARY KEY, "parentId" INTEGER, "teamId" INTEGER);
+		CREATE TABLE teams (id INTEGER PRIMARY KEY);
+		CREATE TABLE tags (id TEXT PRIMARY KEY, "parentId" TEXT);
+		INSERT INTO teams VALUES (1);
+		INSERT INTO employees VALUES (1,NULL,1),(2,1,1);
+		INSERT INTO tags VALUES ('00000000-0000-0000-0000-000000000001',NULL);`);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const root = orm.select('employees').columns(['id']).where(eq('id', 1));
+	const recursive = {
+		recursive: true,
+		direction: 'descendants',
+		flat: true,
+		omitSelf: true,
+		select: { type: 'fields', fields: ['id'] },
+	} as const;
+	const join = {
+		join: 'left',
+		select: { type: 'fields', fields: ['id'] },
+	} as const;
+	expect(await root.include('team', join).all()).toStrictEqual([
+		{ id: 1, team: { id: 1 } },
+	]);
+	expect(await root.include('children', recursive).all()).toStrictEqual([
+		{ id: 1, children: [{ id: 2, depth: 1 }] },
+	]);
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		root.include('children', recursive).include('team', join).all(),
+	).rejects.toThrow('Read the JOIN include in a separate typed SELECT.');
+	await expect(
+		orm.select('tags').include('children', recursive).all(),
+	).rejects.toThrow('Use matching signed integer keys or binary text keys.');
+	expect(prepare).not.toHaveBeenCalled();
+});
+
 test('refuses unsupported grouped reads before preparing SQL', async () => {
 	const database = openSqliteDatabase();
 	try {

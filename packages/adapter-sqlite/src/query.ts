@@ -42,6 +42,7 @@ import {
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
 	type SelectExecution,
+	toColumnList,
 	type UnnestCteIntent,
 	type WindowIntent,
 } from '@dbsp/types';
@@ -110,7 +111,11 @@ import {
 	requireSqliteNestedOutputName,
 	sqliteDeclaredNames,
 } from './names.js';
-import { materializeSqliteOrdering, rankSqliteSelect } from './ranked-read.js';
+import {
+	materializeSqliteOrdering,
+	type RankedColumnSlot,
+	rankSqliteSelect,
+} from './ranked-read.js';
 import {
 	resolveSqliteImplicitOutputs,
 	type SqliteReadOutput,
@@ -300,13 +305,22 @@ function checkRelationKeys(
 	from: ResolvedRange,
 	to: ResolvedRange,
 	resolveColumn: ResolveColumn,
+	recursiveRelation?: string,
 ): void {
 	for (const { fromColumn, toColumn } of pairs) {
-		checkColumnComparison(
-			resolveColumn({ kind: 'column', range: from, column: fromColumn }),
-			resolveColumn({ kind: 'column', range: to, column: toColumn }),
-			false,
-		);
+		const left = resolveColumn({
+			kind: 'column',
+			range: from,
+			column: fromColumn,
+		});
+		const right = resolveColumn({
+			kind: 'column',
+			range: to,
+			column: toColumn,
+		});
+		if (recursiveRelation === undefined)
+			checkColumnComparison(left, right, false);
+		else checkRecursiveIncludeKey(left, right, recursiveRelation);
 	}
 }
 
@@ -1160,7 +1174,6 @@ function lowerSqliteIncludes(
 		parentRange?: ResolvedRange,
 		emptyParent = false,
 	): ResolvedIncludeNode => {
-		if (include.recursion) deferredRead('Recursive include');
 		if (include.strategy !== 'lateral')
 			return {
 				...include,
@@ -1195,6 +1208,14 @@ function lowerSqliteIncludes(
 		};
 	};
 	const includes = execution.includes.map((include) => visit(include));
+	if (
+		includes.some(({ recursion }) => recursion) &&
+		includes.some(({ strategy }) => strategy === 'join')
+	)
+		deferredRead(
+			'Recursive include with a sibling JOIN include',
+			'Read the JOIN include in a separate typed SELECT.',
+		);
 	if (!lowered.size) return;
 	return {
 		execution: { ...execution, includes },
@@ -1211,6 +1232,29 @@ function lowerSqliteIncludes(
 				: decision,
 		),
 	};
+}
+
+function checkRecursiveIncludeKey(
+	left: ColumnIR,
+	right: ColumnIR,
+	relation: string,
+): void {
+	const leftStorage = classifySqliteColumn(left);
+	const rightStorage = classifySqliteColumn(right);
+	if (
+		(leftStorage.kind === 'integer' &&
+			rightStorage.kind === 'integer' &&
+			leftStorage.bits === rightStorage.bits) ||
+		(leftStorage.kind === 'text' &&
+			rightStorage.kind === 'text' &&
+			!unsupportedCollation(left.collation) &&
+			!unsupportedCollation(right.collation))
+	)
+		return;
+	deferredRead(
+		`Recursive include "${relation}" with these relation keys`,
+		'Use matching signed integer keys or binary text keys.',
+	);
 }
 
 function checkReadConditions(
@@ -1271,16 +1315,33 @@ function checkReadConditions(
 		for (const include of includes) {
 			const scope =
 				include.strategy === 'json_agg' ? new Map(visible) : visible;
-			addQualifier(scope, include.targetRange);
+			if (!include.recursion) addQualifier(scope, include.targetRange);
 			for (const [index, { pairs }] of include.path.hops.entries()) {
 				const hop = include.hopRanges[index];
-				if (hop) checkRelationKeys(pairs, hop.from, hop.to, resolveColumn);
+				if (hop)
+					checkRelationKeys(
+						pairs,
+						hop.from,
+						hop.to,
+						resolveColumn,
+						include.recursion ? include.relationPath : undefined,
+					);
 			}
-			if (include.strategy === 'json_agg' || include.limit !== undefined) {
-				const sort = new Set([
-					...(include.ordering.authored ?? []).map(({ field }) => field),
-					...include.ordering.fallback,
-				]);
+			if (
+				include.strategy === 'json_agg' ||
+				include.recursion ||
+				include.limit !== undefined
+			) {
+				const sort = new Set(
+					include.recursion
+						? toColumnList(
+								model.getTable(include.targetRange.table)?.primaryKey,
+							)
+						: [
+								...(include.ordering.authored ?? []).map(({ field }) => field),
+								...include.ordering.fallback,
+							],
+				);
 				for (const column of sort) {
 					const declaration = resolveColumn({
 						column,
@@ -1293,6 +1354,24 @@ function checkReadConditions(
 					)
 						checkDecimalCollation(declaration);
 					else checkComparison(declaration, true);
+				}
+			}
+			const recursive = include.recursiveRanges;
+			if (recursive) {
+				for (const [range, condition] of [
+					[include.targetRange, recursive.anchorDefaultFilter],
+					[recursive.next, recursive.stepDefaultFilter],
+				] as const) {
+					if (!condition) continue;
+					checkCondition(
+						condition,
+						resolveColumn,
+						new Map([[foldSqliteIdentifier(range.alias), range]]),
+						range.id,
+						true,
+						{ ...subqueries, computedRange: range },
+						true,
+					);
 				}
 			}
 			if (include.defaultFilter)
@@ -1777,6 +1856,7 @@ function lowerReadOrdering(
 	visibleNames: Iterable<string>,
 	checkGrouped?: CheckGrouped,
 	cursorOrder?: readonly CursorOrder[],
+	rankSources?: RankedReadSources,
 ) {
 	const { table, outputs } = projection;
 	const knownOutputs = outputs.flatMap((item) =>
@@ -1798,6 +1878,9 @@ function lowerReadOrdering(
 	}
 	const hasStar = outputs.some(({ kind }) => kind === 'star');
 	const generalRank = distinctOn === 'general';
+	const rank =
+		rankSources && rankedReadReferences(statement, projection, rankSources);
+	const rankOrder: (RankedSource | undefined)[] = [];
 	let materialize = generalRank;
 	const expanded = new Map<SqlNode, SqlNode[]>();
 	const outputPositions: number[] = [];
@@ -1812,12 +1895,15 @@ function lowerReadOrdering(
 		const sort = node.SortBy;
 		const fields = referenceFields(sort.node);
 		const label = outputName(fields?.at(-1));
+		const reference = rank?.sort(sort);
+		rankOrder.push(reference?.source);
 		const aliasIndex =
-			fields?.length === 1
+			reference?.position ??
+			(fields?.length === 1
 				? outputs.findIndex(
 						(item) => item.kind === 'value' && item.output === label,
 					)
-				: -1;
+				: -1);
 		outputPositions.push(aliasIndex);
 		// Only a bare sort name can refer to an output. The target's AST retains
 		// the specific range even when two ranges read the same declared table.
@@ -1829,6 +1915,11 @@ function lowerReadOrdering(
 		if (cursorKey)
 			checkSqliteCursorSource(sourceNode, cursorKey, rootQualifier);
 		const output = outputs[aliasIndex];
+		if (reference?.source) {
+			const source = reference.source;
+			checkGrouped?.(source.name, source.range);
+			return order({ ...sort, node: source.value }, source.column);
+		}
 		if (output?.kind === 'value' && output.computed === 'window') {
 			// A wildcard can expose a case-equivalent physical column before the alias.
 			const expand = classifySqliteColumn(output.column).kind === 'decimal';
@@ -1953,16 +2044,8 @@ function lowerReadOrdering(
 		);
 	});
 	const logical = sortClause ? { ...statement, sortClause } : statement;
-	const partition = generalRank
-		? distinctOnSourcePartitions(
-				logical,
-				statement.sortClause,
-				outputs,
-				column,
-				rootQualifier,
-				checkGrouped,
-			)
-		: distinctOn === 'plain'
+	const partition =
+		distinctOn === 'plain'
 			? distinctOnPartitions(logical, projection, column, rootQualifier)
 			: undefined;
 	if (materialize)
@@ -1973,7 +2056,12 @@ function lowerReadOrdering(
 			outputPositions,
 			partition,
 			visibleNames,
-			generalRank ? rootQualifier : undefined,
+			rank && {
+				root: rootQualifier,
+				projections: rank.targets,
+				order: rankOrder,
+				partition: rank.partition(rankOrder, checkGrouped),
+			},
 		);
 	return {
 		ordered:
@@ -2005,93 +2093,105 @@ function requireSqliteDistinctOnKey(declaration: ColumnIR): void {
 	}
 }
 
-function distinctOnSourcePartitions(
+type RankedSource = RankedColumnSlot & { readonly column: ColumnIR };
+
+type RankedReadSources = {
+	readonly root: string;
+	readonly lookup: (field: string, range?: string) => readonly RankedSource[];
+};
+
+function rankedReadReferences(
 	statement: SelectStatement,
-	ordering: SelectStatement['sortClause'],
-	outputs: SqliteReadProjection['outputs'],
-	column: ColumnLookup,
-	rootQualifier: string,
-	checkGrouped?: CheckGrouped,
-): SqlNode[] {
-	const identity = (qualifier: string, name: string) =>
-		JSON.stringify([
-			foldSqliteIdentifier(qualifier),
-			foldSqliteIdentifier(name),
-		]);
-	const groups = new Map<
-		string,
-		{ node: SqlNode; labels: readonly string[] }
-	>();
-	for (const node of statement.distinctClause ?? []) {
+	{ outputs }: SqliteReadProjection,
+	sources: RankedReadSources,
+) {
+	const targets = outputs.map((output, index) => {
+		if (output.kind === 'star' || output.computed) return undefined;
+		const target = statement.targetList?.[index];
+		const fields = referenceFields(
+			target && 'ResTarget' in target ? target.ResTarget.val : undefined,
+		);
+		const name = outputName(fields?.at(-1));
+		if (name === undefined) return undefined;
+		return sources.lookup(name, outputName(fields?.at(-2)) ?? sources.root)[0];
+	});
+	const labels = new Map<string, number[]>();
+	for (const [index, output] of outputs.entries()) {
+		if (output.kind === 'star') continue;
+		const positions = labels.get(output.output);
+		if (positions) positions.push(index);
+		else labels.set(output.output, [index]);
+	}
+	const resolve = (node: SqlNode | undefined, key: boolean) => {
 		const fields = referenceFields(node);
 		const name = outputName(fields?.at(-1));
-		if (name === undefined)
-			return deferredRead('Expression ordering or grouping');
+		if (name === undefined) return { position: -1 };
 		const qualifier = outputName(fields?.at(-2));
-		const { column: declaration } = column(name, qualifier);
-		requireSqliteDistinctOnKey(declaration);
-		checkGrouped?.(name, qualifier);
-		const range = qualifier ?? rootQualifier;
-		const key = identity(range, declaration.name);
-		if (qualifier === undefined) {
-			for (const [index, output] of outputs.entries()) {
-				if (
-					output.kind !== 'value' ||
-					foldSqliteIdentifier(output.output) !== foldSqliteIdentifier(name)
-				)
-					continue;
-				const target = statement.targetList?.[index];
-				const source = referenceFields(
-					target && 'ResTarget' in target ? target.ResTarget.val : undefined,
-				);
-				const sourceName = outputName(source?.at(-1));
-				const sourceRange = outputName(source?.at(-2)) ?? rootQualifier;
-				if (
-					sourceName === undefined ||
-					identity(sourceRange, sourceName) !== key
-				)
-					throw new InvalidOperationError(
-						'distinctOn()',
-						'Qualify the DISTINCT ON key that shares an output name and use orderBy(exprRef(...)) for its matching source column.',
-					);
-			}
-		}
-		groups.set(key, {
-			node: sqlColumnRef(queryLocal(declaration.name), queryLocal(range)),
-			labels: [declaration.name, `${range}.${declaration.name}`].map(
-				foldSqliteIdentifier,
-			),
-		});
-	}
-	const remaining = new Set(groups.keys());
-	for (const [index, node] of (statement.sortClause ?? []).entries()) {
-		if (remaining.size === 0) break;
-		if (!('SortBy' in node)) return deferredRead('Expression ordering');
-		const fields = referenceFields(node.SortBy.node);
-		const name = outputName(fields?.at(-1));
-		const qualifier = outputName(fields?.at(-2)) ?? rootQualifier;
-		const key = name === undefined ? undefined : identity(qualifier, name);
-		const sortedGroup = key === undefined ? undefined : groups.get(key);
-		const authored = ordering?.[index];
-		const authoredFields = referenceFields(
-			authored && 'SortBy' in authored ? authored.SortBy.node : undefined,
-		);
-		const alias =
-			authoredFields?.length === 1 ? outputName(authoredFields[0]) : undefined;
-		const label = alias && foldSqliteIdentifier(alias);
-		const redirects =
-			label &&
-			!sortedGroup?.labels.includes(label) &&
-			[...groups.values()].some(({ labels }) => labels.includes(label));
-		if (key === undefined || !sortedGroup || redirects) {
+		const bare = qualifier === undefined ? name : undefined;
+		const positions = bare === undefined ? undefined : labels.get(bare);
+		const position = positions?.[0] ?? -1;
+		const selected = targets[position];
+		const candidates =
+			bare === undefined
+				? sources.lookup(name, qualifier)
+				: sources.lookup(bare);
+		const dot = bare?.lastIndexOf('.') ?? -1;
+		const qualified =
+			bare !== undefined && dot >= 0
+				? sources.lookup(bare.slice(dot + 1), bare.slice(0, dot))
+				: [];
+		const source = candidates[0] ?? qualified[0];
+		if (
+			candidates.length > 1 ||
+			(candidates[0] &&
+				qualified[0] &&
+				candidates[0].key !== qualified[0].key) ||
+			(positions && source && source.key !== selected?.key) ||
+			positions?.some(
+				(index) =>
+					index !== position &&
+					(!selected || targets[index]?.key !== selected.key),
+			)
+		) {
 			throw new InvalidOperationError(
 				'distinctOn()',
-				'Place the DISTINCT ON columns first in ORDER BY. Qualify both the keys and the matching ORDER BY columns by their source. Use orderBy(exprRef(...)) to bypass an output alias.',
+				key && positions
+					? 'Qualify the DISTINCT ON key that shares an output name and use orderBy(exprRef(...)) for its matching source column.'
+					: 'Qualify both the keys and the matching ORDER BY columns by their source. Use orderBy(exprRef(...)) to bypass an output alias.',
 			);
 		}
-		remaining.delete(key);
-	}
-	return [...groups.values()].map(({ node }) => node);
+		return { position, source: key ? source : (selected ?? source) };
+	};
+	return {
+		targets,
+		sort(sort: Sort) {
+			return resolve(sort.node, false);
+		},
+		partition(
+			order: readonly (RankedSource | undefined)[],
+			checkGrouped?: CheckGrouped,
+		) {
+			const groups = new Map<string, RankedSource>();
+			for (const node of statement.distinctClause ?? []) {
+				const { source } = resolve(node, true);
+				if (!source) return deferredRead('Expression ordering or grouping');
+				requireSqliteDistinctOnKey(source.column);
+				checkGrouped?.(source.name, source.range);
+				groups.set(source.key, source);
+			}
+			const remaining = new Set(groups.keys());
+			for (const source of order) {
+				if (remaining.size === 0) break;
+				if (!source || !groups.has(source.key))
+					throw new InvalidOperationError(
+						'distinctOn()',
+						'Place the DISTINCT ON columns first in ORDER BY.',
+					);
+				remaining.delete(source.key);
+			}
+			return [...groups.values()];
+		},
+	};
 }
 
 function distinctOnPartitions(
@@ -2400,6 +2500,40 @@ function prepareSqliteRead(
 		);
 	}
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
+	const rankSources: RankedReadSources | undefined = generalDistinctOn
+		? {
+				root: rootQualifier,
+				lookup(field, qualifier) {
+					const candidates =
+						qualifier === undefined
+							? [...ranges.values()]
+							: [ranges.get(foldSqliteIdentifier(qualifier))];
+					return candidates.flatMap((range) => {
+						if (!range) return [];
+						const column =
+							bindingOutput(range, field)?.column ??
+							(range.source === 'declared'
+								? deps.model
+										.getTable(range.table)
+										?.columns.find(({ name }) => name === field)
+								: undefined);
+						if (!column) return [];
+						return [
+							{
+								key: JSON.stringify([range.id, column.name]),
+								range: range.alias,
+								name: column.name,
+								column,
+								value: sqlColumnRef(
+									queryLocal(column.name),
+									queryLocal(range.alias),
+								),
+							},
+						];
+					});
+				},
+			}
+		: undefined;
 	const checkUnqualifiedOutput = (field: string) => {
 		if (
 			execution?.joins.some(
@@ -2509,7 +2643,7 @@ function prepareSqliteRead(
 	const jsonTextOperand = { isJsonText: (node: SqlNode) => jsonText.has(node) };
 	const includeOutputs = new Map<string, NamedReadOutput>();
 	const collectInclude = (shape: IncludePayloadShape) => {
-		if (shape.strategy === 'json_agg') {
+		if (shape.strategy === 'json_agg' || shape.recursive) {
 			includeOutputs.set(shape.outputLabel, {
 				kind: 'value',
 				output: shape.outputLabel,
@@ -2850,34 +2984,36 @@ function prepareSqliteRead(
 							'composed ranked read',
 						).map(({ output }) => output)
 					: undefined;
-				const { ordered, partition, privatePrefix } = lowerReadOrdering(
-					{
-						...statement,
-						targetList,
-						...(whereComputed &&
-							statement.whereClause && {
-								whereClause: whereComputed.predicate(statement.whereClause),
-							}),
-						...(havingComputed &&
-							statement.havingClause && {
-								havingClause: lowerSqliteAggregateCondition(
-									havingComputed.predicate(statement.havingClause),
-									outputColumn,
-									decimalReads,
-								),
-							}),
-					},
-					projection,
-					outputColumn,
-					rootQualifier,
-					intent.distinct === true && !distinctOn,
-					distinctOn ? (generalDistinctOn ? 'general' : 'plain') : undefined,
-					computed,
-					decimalReads,
-					bindings?.keys() ?? [],
-					checkGrouped,
-					cursorOrder,
-				);
+				const { ordered, partition, privatePrefix, wildcardPrivatePrefix } =
+					lowerReadOrdering(
+						{
+							...statement,
+							targetList,
+							...(whereComputed &&
+								statement.whereClause && {
+									whereClause: whereComputed.predicate(statement.whereClause),
+								}),
+							...(havingComputed &&
+								statement.havingClause && {
+									havingClause: lowerSqliteAggregateCondition(
+										havingComputed.predicate(statement.havingClause),
+										outputColumn,
+										decimalReads,
+									),
+								}),
+						},
+						projection,
+						outputColumn,
+						rootQualifier,
+						intent.distinct === true && !distinctOn,
+						distinctOn ? (generalDistinctOn ? 'general' : 'plain') : undefined,
+						computed,
+						decimalReads,
+						bindings?.keys() ?? [],
+						checkGrouped,
+						cursorOrder,
+						rankSources,
+					);
 				computed.bind();
 				if (whereComputed !== computed) whereComputed?.bind();
 				havingComputed?.bind();
@@ -2892,6 +3028,7 @@ function prepareSqliteRead(
 					projection = {
 						...projection,
 						privatePrefix: privatePrefix + ranked.privatePrefix,
+						...(wildcardPrivatePrefix && { wildcardPrivatePrefix }),
 					};
 					lowered = ranked.ast;
 				}

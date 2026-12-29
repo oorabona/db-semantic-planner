@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
+	andExpr,
 	binaryExpr,
 	type CompilerDialect,
 	deparseSqlite,
@@ -391,10 +392,61 @@ const lowerScalarSubquery: NonNullable<
 	});
 };
 
+const notNull = (value: Node): Node => ({
+	NullTest: { arg: value, nulltesttype: 'IS_NOT_NULL' },
+});
+
+// Reuse the trailing separator so an empty token only comes from an empty key.
+const appendVisitedKey = (visited: Node, key: Node) =>
+	binaryExpr(
+		'||',
+		binaryExpr('||', visited, funcCall('hex', [key])),
+		stringConstNode('|'),
+	);
+
+function beginVisitedPath(key: Node): Node {
+	const delimiter = stringConstNode('|');
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: notNull(key),
+						result: appendVisitedKey(delimiter, key),
+					},
+				},
+			],
+			defresult: delimiter,
+		},
+	};
+}
+
 export const sqliteCompilerDialect: CompilerDialect = {
 	lowerScalarSubquery,
 	render: deparseSqlite,
 	foldIdentifier: foldSqliteIdentifier,
+	recursiveIncludeCycle: {
+		hasUnstableOutputName: isSqliteBooleanIdentifier,
+		seed(key, root) {
+			return root
+				? appendVisitedKey(beginVisitedPath(root), key)
+				: beginVisitedPath(key);
+		},
+		append: appendVisitedKey,
+		allows(visited, key) {
+			return andExpr(
+				notNull(key),
+				binaryExpr(
+					'=',
+					funcCall('instr', [
+						visited,
+						appendVisitedKey(stringConstNode('|'), key),
+					]),
+					integerNode(0),
+				),
+			);
+		},
+	},
 	includeJson: {
 		object: includeJsonObject,
 		embed: (value) => funcCall('json', [value]),

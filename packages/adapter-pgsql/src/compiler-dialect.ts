@@ -74,6 +74,12 @@ export interface CompilerDialect {
 		parameters: unknown[],
 	) => Node | undefined;
 	readonly includeJson?: IncludeJsonDialect;
+	readonly recursiveIncludeCycle?: {
+		readonly seed: (key: Node, root?: Node) => Node;
+		readonly append: (visited: Node, key: Node) => Node;
+		readonly allows: (visited: Node, key: Node) => Node;
+		readonly hasUnstableOutputName?: (name: string) => boolean;
+	};
 	readonly compileJsonFunction?: (
 		name: string,
 		args: readonly Node[],

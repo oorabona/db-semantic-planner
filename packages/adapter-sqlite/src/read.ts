@@ -57,6 +57,7 @@ interface SqliteIncludedRows {
 		{ column: ColumnIR; type: SqliteColumnType }
 	>;
 	readonly children: ReadonlyMap<string, SqliteIncludedRows>;
+	readonly privateFields?: readonly string[];
 }
 
 export function sqliteIncludedRows(
@@ -83,6 +84,9 @@ export function sqliteIncludedRows(
 				sqliteIncludedRows(child, model),
 			]),
 		),
+		...(shape.privateFields && {
+			privateFields: shape.privateFields.map(({ jsonKey }) => jsonKey),
+		}),
 	};
 }
 
@@ -96,6 +100,7 @@ interface SqliteOutputLayout<
 	};
 	readonly outputs: readonly ({ readonly kind: 'star' } | Named)[];
 	readonly privatePrefix?: number;
+	readonly wildcardPrivatePrefix?: number;
 	readonly originalWildcardNames?: true;
 	readonly publicProjectionSql?: string;
 }
@@ -126,6 +131,7 @@ export function sqliteWildcardGuard(
 		table,
 		outputs,
 		privatePrefix,
+		wildcardPrivatePrefix,
 		originalWildcardNames,
 		publicProjectionSql,
 	} = projection;
@@ -144,6 +150,7 @@ export function sqliteWildcardGuard(
 					},
 		),
 		...(privatePrefix === undefined ? {} : { privatePrefix }),
+		...(wildcardPrivatePrefix === undefined ? {} : { wildcardPrivatePrefix }),
 		...(originalWildcardNames && { originalWildcardNames }),
 		...(publicProjectionSql === undefined ? {} : { publicProjectionSql }),
 	};
@@ -321,7 +328,7 @@ function decodeIncludedRows(
 				`Invalid SQLite include record for "${include.table}".`,
 			);
 		const record = row as Record<string, unknown>;
-		return Object.fromEntries([
+		const decoded = Object.fromEntries([
 			...Array.from(include.fields, ([key, { column, type }]) => [
 				key,
 				readValue(
@@ -338,6 +345,10 @@ function decodeIncludedRows(
 				decodeIncludedRows(record[key], child),
 			]),
 		]);
+		if (include.privateFields) {
+			for (const key of include.privateFields) decoded[key] = record[key];
+		}
+		return decoded;
 	});
 }
 
@@ -380,10 +391,16 @@ function sqliteOutputs<
 		table,
 		outputs: projection,
 		privatePrefix = 0,
+		wildcardPrivatePrefix = 0,
 		originalWildcardNames,
 	}: SqliteOutputLayout<Column, Named>,
 ) {
 	const origins = physical.slice(privatePrefix);
+	if (wildcardPrivatePrefix)
+		origins.splice(
+			projection.findIndex(({ kind }) => kind === 'star'),
+			wildcardPrivatePrefix,
+		);
 	// Each named output occupies one position. The normalized root has at most one star.
 	const starWidth = origins.length - projection.length + 1;
 	const tableIdentity = foldSqliteIdentifier(table.name);
@@ -404,7 +421,7 @@ function sqliteOutputs<
 			privatePrefix && !originalWildcardNames
 				? new Set(
 						physical
-							.slice(0, privatePrefix + from)
+							.slice(0, privatePrefix + from + wildcardPrivatePrefix)
 							.map(({ name }) =>
 								foldSqliteIdentifier(disambiguatedBase(name) ?? name),
 							),
@@ -507,8 +524,9 @@ export function sqliteRowDecoder<T>(
 	columns: readonly StatementColumnMetadata[],
 	projection: SqliteReadProjection,
 ): (row: unknown) => T {
-	const hasWildcard = projection.outputs.some(({ kind }) => kind === 'star');
+	const wildcard = projection.outputs.findIndex(({ kind }) => kind === 'star');
 	const prefix = projection.privatePrefix ?? 0;
+	const wildcardPrivatePrefix = projection.wildcardPrivatePrefix ?? 0;
 	const cursor = projection.cursor?.keys.map(({ slot, declaration }) => ({
 		slot,
 		declaration,
@@ -526,9 +544,9 @@ export function sqliteRowDecoder<T>(
 	return (row: unknown) => {
 		if (!Array.isArray(row))
 			throw new Error('SQLite returned an unexpected positional row.');
-		if (row.length !== decoders.length + prefix) {
+		if (row.length !== decoders.length + prefix + wildcardPrivatePrefix) {
 			throw new Error(
-				hasWildcard
+				wildcard >= 0
 					? 'The SQLite table changed while the read was starting. Run the read again.'
 					: 'SQLite returned an unexpected positional row.',
 			);
@@ -539,7 +557,10 @@ export function sqliteRowDecoder<T>(
 					{ column, js, type, output, sourceTable, included, windowOutput },
 					index,
 				) => {
-					const value: unknown = row[index + prefix];
+					const value: unknown =
+						row[
+							index + prefix + (index >= wildcard ? wildcardPrivatePrefix : 0)
+						];
 					if (included) {
 						if (typeof value !== 'string')
 							throw new TypeError(`Invalid SQLite include output "${output}".`);
