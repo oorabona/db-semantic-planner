@@ -1,25 +1,25 @@
 import { forEachIntentNode } from '@dbsp/core/internal';
-import {
-	type CompiledNqlQuery,
-	type DeleteIntent,
-	type InsertFromIntent,
-	type InsertIntent,
-	type MutationIntent,
-	NotYetSupportedError,
-	type QueryIntent,
-	type SetOperationIntent,
-	type UpdateIntent,
-	type UpsertFromIntent,
-	type UpsertIntent,
+import type {
+	CompiledNqlQuery,
+	DeleteIntent,
+	InsertFromIntent,
+	InsertIntent,
+	ModelIR,
+	MutationIntent,
+	QueryIntent,
+	SetOperationIntent,
+	UpdateIntent,
+	UpsertFromIntent,
+	UpsertIntent,
 } from '@dbsp/types';
 import {
-	getTrustedNqlRelationFilterFields,
 	issuedValueMark,
 	NQL_PROGRAM_STATEMENTS,
 	NQL_PROGRAM_STEP,
 	type NqlProgramStatements,
 	type NqlProgramStepScope,
 } from '@dbsp/types/internal';
+import { checkSqliteNqlBindingRelations } from './nql-relation-scope.js';
 import { deferredRead, deferredWrite } from './query.js';
 
 type NqlReadBundle = Omit<CompiledNqlQuery, 'mutation'>;
@@ -41,16 +41,6 @@ export function isNqlBindingWrite(
 
 function invalidSequence(): never {
 	return deferredWrite('NQL read program with inconsistent bindings');
-}
-
-function refuseBindingRelation(): never {
-	const error = new NotYetSupportedError(
-		'Relation read from an NQL binding',
-		'SQLite read',
-		2223,
-	);
-	error.message += ' Read the relation from its declared table.';
-	throw error;
 }
 
 function withoutTerminalBinding(bundle: NqlReadBundle): NqlReadBundle {
@@ -100,33 +90,21 @@ function withoutTerminalBinding(bundle: NqlReadBundle): NqlReadBundle {
 	};
 }
 
-function checkQuery(
-	query: QueryIntent,
-	bindings: ReadonlyMap<string, QueryIntent> | ReadonlySet<string> | undefined,
-): void {
+function checkQuery(query: QueryIntent): void {
 	if (query.type !== 'select') deferredWrite('NQL outside a read-only query');
-	if (bindings?.has(query.from) && query.include?.length)
-		refuseBindingRelation();
 	forEachIntentNode(query, true, (node) => {
 		if ('batchValuesSource' in node && node.batchValuesSource !== undefined)
 			deferredWrite('NQL read with a batch-backed source');
-		if (
-			bindings?.size &&
-			(node.kind === 'relationColumn' || node.kind === 'relationFilter') &&
-			(getTrustedNqlRelationFilterFields(node) || bindings.has(query.from))
-		)
-			refuseBindingRelation();
 	});
 }
 
 function checkSet(
 	operand: QueryIntent | SetOperationIntent,
-	bindings: ReadonlyMap<string, QueryIntent> | ReadonlySet<string> | undefined,
 	bodies: ReadonlySet<QueryIntent>,
 ): void {
 	if ('kind' in operand) {
-		checkSet(operand.left, bindings, bodies);
-		checkSet(operand.right, bindings, bodies);
+		checkSet(operand.left, bodies);
+		checkSet(operand.right, bodies);
 		return;
 	}
 	if (bodies.has(operand))
@@ -134,12 +112,14 @@ function checkSet(
 			'Shorthand NQL binding in a set operation',
 			'Use an explicit operand such as (picked | select id).',
 		);
-	checkQuery(operand, bindings);
+	checkQuery(operand);
 }
 
 export function prepareSqliteNqlBundle(
 	original: CompiledNqlQuery,
+	model?: ModelIR,
 ): SqliteNqlBundle {
+	checkSqliteNqlBindingRelations(original, model);
 	const { query, cteQuery, setOperation, mutation } = original;
 	const step = issuedValueMark(original, NQL_PROGRAM_STEP) as
 		| NqlProgramStepScope
@@ -148,8 +128,7 @@ export function prepareSqliteNqlBundle(
 	if (local) {
 		for (const [name, binding] of original.bindings ?? []) {
 			if (local.has(name) && !original.runtimeBindings?.has(name)) {
-				if (binding.include?.length) refuseBindingRelation();
-				checkQuery(binding, local);
+				checkQuery(binding);
 			}
 		}
 	}
@@ -196,32 +175,32 @@ export function prepareSqliteNqlBundle(
 			invalidSequence();
 	}
 	if (!step)
-		for (const binding of bindings?.values() ?? [])
-			checkQuery(binding, bindings);
+		for (const binding of bindings?.values() ?? []) checkQuery(binding);
 	if (cteQuery) {
 		for (const cte of cteQuery.ctes) {
 			if (cte.kind !== 'simpleCte')
 				deferredWrite('NQL WITH containing a non-query producer');
-			checkQuery(cte.query, local ?? bindings);
+			checkQuery(cte.query);
 		}
-		checkQuery(cteQuery.query, local ?? bindings);
+		checkQuery(cteQuery.query);
 	}
-	if (setOperation)
-		checkSet(setOperation, local ?? bindings, new Set(bindings?.values()));
-	if (query) checkQuery(query, local ?? bindings);
+	if (setOperation) checkSet(setOperation, new Set(bindings?.values()));
+	if (query) checkQuery(query);
 	return bundle;
 }
 
 export function validateSqliteNqlProgram(
 	original: CompiledNqlQuery,
+	model?: ModelIR,
 ): CompiledNqlQuery {
 	const composed = issuedValueMark(original, NQL_PROGRAM_STATEMENTS) as
 		| NqlProgramStatements
 		| undefined;
 	const steps = composed?.before ?? original.nqlProgramSequence;
 	if (!steps?.some(({ kind }) => kind === 'mutation')) {
-		return prepareSqliteNqlBundle(original);
+		return prepareSqliteNqlBundle(original, model);
 	}
+	checkSqliteNqlBindingRelations(original, model);
 	const consumed = new Set(
 		steps.flatMap(
 			(step) =>

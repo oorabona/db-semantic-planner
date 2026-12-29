@@ -11,9 +11,11 @@ import {
 	sqliteWildcardGuard,
 } from './read.js';
 import type { SqliteValue } from './values/encode.js';
+import { isWellFormedText } from './values/json.js';
 
 type SqliteSingleStatement = { readonly sql: string } & (
 	| { readonly kind: 'raw'; readonly parameters: readonly SqliteValue[] }
+	| { readonly kind: 'ddl' }
 	| { readonly kind: 'plan'; readonly parameters: Record<string, SqliteValue> }
 	| {
 			readonly kind: 'compiled';
@@ -52,10 +54,43 @@ type StatementOutcome = { readonly inTransaction: boolean } & (
 	| { readonly error: unknown }
 );
 
+function afterStatementTrivia(sql: string, start = 0): number {
+	const trivia =
+		/[\t\n\f\r ;\uFEFF]+|--[^\n]*|\/\*(?=[\s\S])(?:[\s\S]*?\*\/|[\s\S]*)/y;
+	let offset = start;
+	trivia.lastIndex = offset;
+	while (trivia.test(sql)) offset = trivia.lastIndex;
+	return offset;
+}
+
+function executeDdl(database: DatabaseSync, sql: string): void {
+	const command = sql.slice(afterStatementTrivia(sql));
+	if (
+		!isWellFormedText(sql) ||
+		!/^(?:CREATE|ALTER|DROP)(?![\w$\u0080-\uFFFF])/i.test(command)
+	)
+		throw new Error('Use CREATE, ALTER or DROP for SQLite executeDDL().');
+	// Some SQLite commands change connection state during prepare. Only prepare
+	// the admitted statement and inspect its remaining text without preparing it.
+	const statement = database.prepare(sql);
+	const source = statement.sourceSQL;
+	if (
+		!sql.startsWith(source) ||
+		afterStatementTrivia(sql, source.length) !== sql.length
+	)
+		throw new Error('SQLite executeDDL() accepts one schema statement.');
+	statement.setReadBigInts(true);
+	statement.run();
+}
+
 function stepStatement(
 	database: DatabaseSync,
 	request: SqliteSingleStatement,
 ): NativeResult {
+	if (request.kind === 'ddl') {
+		executeDdl(database, request.sql);
+		return { kind: 'count', count: 0 };
+	}
 	if (request.kind === 'plan') {
 		const statement = prepareSqliteMetadata(database, request.sql);
 		return { kind: 'rows', rows: statement.all(request.parameters) };

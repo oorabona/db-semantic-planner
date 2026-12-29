@@ -613,8 +613,11 @@ export interface IncludeStrategyDecision {
  */
 export interface CompilingAdapter extends BaseAdapter {
 	/** Validate the original NQL bundle and optionally return its normalized form. */
-	// biome-ignore lint/suspicious/noConfusingVoidType: An adapter may validate the bundle without replacing it.
-	validateNqlBundle?(bundle: CompiledNqlQuery): CompiledNqlQuery | void;
+	validateNqlBundle?(
+		bundle: CompiledNqlQuery,
+		options?: CompileOptions,
+		// biome-ignore lint/suspicious/noConfusingVoidType: An adapter may validate the bundle without replacing it.
+	): CompiledNqlQuery | void;
 	/** Check a program step's read shape before execution opens a transaction or runs hooks. */
 	preflightNqlProgramStep?(
 		bundle: CompiledNqlQuery,
@@ -1100,7 +1103,7 @@ export type AlterColumnOptions = {
 
 /** Index metadata returned by listIndexes(). */
 export type IndexInfo = {
-	/** What the database identifies this index by. A recreated index has another one. */
+	/** Adapter identity for checked drops. PostgreSQL gives a recreated index a new identity. SQLite checks the table and definition. */
 	readonly id: string;
 	readonly name: string;
 	readonly definition: string;
@@ -1118,6 +1121,21 @@ export type IndexInfo = {
  * to these methods instead of generating SQL inline.
  */
 export interface TableDDLGeneratorAdapter {
+	/** Truncate a table when the adapter must check live state within the write. */
+	truncateTable?(
+		table: string,
+		schemaName: string,
+		options?: TruncateOptions,
+	): Promise<void>;
+
+	/** Alter a column when the adapter must check live state within the write. */
+	alterTableColumn?(
+		table: string,
+		schemaName: string,
+		column: string,
+		options: AlterColumnOptions,
+	): Promise<void>;
+
 	/**
 	 * Generate SQL for TRUNCATE TABLE.
 	 */
@@ -1162,10 +1180,9 @@ export interface TableDDLGeneratorAdapter {
 	 * Drop one index of `schemaName`, or one index of `table` in that schema.
 	 *
 	 * A string designates the live index of that exact name or the index that the
-	 * model declares under it. An entry that `listIndexes()` returned designates
-	 * the index of that `id` only, and is refused when that live index is on another
-	 * table or in another schema. The adapter reads the live indexes first and
-	 * refuses, before it removes anything, when the target designates two indexes,
+	 * model declares under it. With an entry from `listIndexes()`, the adapter
+	 * checks the live identity and refuses a different table or schema. The adapter
+	 * reads the live indexes first and refuses when the target designates two indexes,
 	 * or none and `ifExists` is not set.
 	 */
 	dropIndex?(

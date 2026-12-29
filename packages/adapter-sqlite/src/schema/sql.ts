@@ -15,10 +15,19 @@ export function sqliteAffinity(declaration: string, strict: boolean): string {
 }
 
 export function quoteIdentifier(name: string): string {
+	return quoteDelimitedIdentifier(name, '"');
+}
+
+/** A column term must never fall back to a SQL string on a borrowed handle. */
+export function quoteIndexColumn(name: string): string {
+	return quoteDelimitedIdentifier(name, '`');
+}
+
+function quoteDelimitedIdentifier(name: string, delimiter: '"' | '`'): string {
 	if (name.length === 0 || /[\0\p{Surrogate}]/u.test(name)) {
 		throw new Error(`Invalid SQLite identifier ${JSON.stringify(name)}`);
 	}
-	return `"${name.replaceAll('"', '""')}"`;
+	return `${delimiter}${name.replaceAll(delimiter, delimiter + delimiter)}${delimiter}`;
 }
 
 export function quoteText(value: string): string {
@@ -480,7 +489,14 @@ export function readTriggerEvent(sql: string) {
 		} while (punctuation(tokens[index], ','));
 	}
 	if (!word(tokens[index], 'on')) return;
-	return { type, columns } as const;
+	const ownerSchema = punctuation(tokens[index + 2], '.')
+		? tokens[index + 1]?.value
+		: undefined;
+	return {
+		type,
+		columns,
+		...(ownerSchema && { ownerSchema: sqliteName(ownerSchema) }),
+	} as const;
 }
 
 export function readTableSql(sql: string) {
@@ -662,6 +678,11 @@ export function readTableSql(sql: string) {
 		collatedColumns,
 		unreadForeignKeys,
 	};
+}
+
+export function isUniqueIndex(sql: string): boolean {
+	const tokens = tokenize(sql);
+	return word(tokens[0], 'create') && word(tokens[1], 'unique');
 }
 
 export function readPartialIndex(sql: string): string {

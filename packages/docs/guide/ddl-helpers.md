@@ -19,7 +19,7 @@ Helper arguments use the names declared by your schema. With PostgreSQL
 `indexes.create()` gives a declared index its database name and uses any other
 name as given.
 
-`indexes.drop()`, `indexes.exists()` and `orm.ddl.dropIndex()` read the live
+On PostgreSQL, `indexes.drop()`, `indexes.exists()` and `orm.ddl.dropIndex()` read the live
 indexes first. The table helpers look at the indexes of their table, and
 `orm.ddl.dropIndex()` at those of the schema. A name designates the index of
 that exact name, or the index that your schema declares under it:
@@ -35,8 +35,8 @@ that exact name, or the index that your schema declares under it:
   table that holds it.
 
 PostgreSQL removes the indexes attached to an index of a partitioned table with
-it, on every partition. `orm.ddl.dropIndex()` accepts plain identifiers only; use
-`indexes.drop()` for an index whose database name has spaces or quotes.
+it, on every partition. Its `orm.ddl.dropIndex()` accepts plain identifiers.
+Use `indexes.drop()` for an index whose database name has spaces or quotes.
 
 ## API
 
@@ -130,9 +130,8 @@ orm.ddl.dropIndex(name, options)  // name: string, options?: DropIndexOptions â†
 
 ### Schema Scoping
 
-All DDL methods are schema-scoped. They use the PostgreSQL adapter's configured
-schema; `orm.withSchema('public')` or a tenant schema overrides it. If neither
-supplies a schema, DDL uses `public`; it never relies on PostgreSQL `search_path`.
+PostgreSQL DDL methods use the adapter's configured schema.
+`orm.withSchema('public')` or a tenant schema overrides it. The default is `public`.
 
 ```typescript
 // doctest: skip â€” exec-only DDL operation; requires a real PostgreSQL connection and table bootstrap
@@ -140,6 +139,28 @@ const tenantOrm = orm.withSchema('tenant_42')
 tenantOrm.tables.users.truncate()
 // SQL: TRUNCATE "tenant_42"."users"
 ```
+
+### SQLite
+
+SQLite's table helpers operate on `main`. Use `indexes.create()` for column or
+expression indexes and `indexes.list()` or `indexes.exists()` to read the live
+catalogue. A listed entry can be dropped when its live table and SQL definition
+still match, including after recreation with the same definition. A by-name
+drop uses SQLite's identifier comparison. Drop the owning constraint to remove
+an implicit constraint index.
+
+`truncate()` clears an ordinary table in a write transaction. It refuses
+cascading, incoming foreign keys, and DELETE triggers on the table. A
+self-referencing `SET NULL` or `SET DEFAULT` requires explicit DELETE if the
+table has an UPDATE trigger. SQLite enforces the remaining column and foreign
+key constraints on the delete. `restartIdentity: true` resets its
+AUTOINCREMENT counter. `alterColumn()` supports `setNotNull: true` and
+`setNotNull: false`. Use `migrateSqlite()` for other column alterations.
+
+`storageSize()` returns table and index B-tree bytes when DBSTAT is accessible.
+Run file maintenance and statistics directly with `adapter.executeRaw()`.
+`adapter.executeDDL()` accepts one native `CREATE`, `ALTER` or `DROP`, including
+a complete trigger body.
 
 ## Examples
 

@@ -9,24 +9,29 @@ import type {
 	Adapter,
 	AdapterCapabilities,
 	AdapterTypedStreamOptions,
+	AlterColumnOptions,
 	BatchUpdateIntent,
 	CompiledNqlQuery,
 	CompiledQuery,
 	CompileOptions,
+	CreateIndexOptions,
 	CteQueryIntent,
 	DeleteIntent,
 	DialectCapabilities,
+	DropIndexOptions,
 	Dump,
 	DumpMeta,
 	ExplainReadOptions,
 	IncludeStrategyDecision,
 	IncludeStrategyRequest,
+	IndexInfo,
 	InsertIntent,
 	InsertSelectIntent,
 	ModelIR,
 	PlanReport,
 	SetOperationIntent,
 	TransactionOptions,
+	TruncateOptions,
 	UpdateIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
@@ -66,7 +71,10 @@ import {
 	sqliteWildcardGuard,
 } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
+import { generateTableIndex } from './schema/ddl.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
+import { requireMain } from './schema/sql.js';
+import type { SqliteTableWrite } from './schema/table-operations.js';
 import { compileSqliteSetOperation } from './set-operations.js';
 import type { SqliteStatement } from './statement.js';
 import { streamSqliteRows, validateSqliteStreamOptions } from './stream.js';
@@ -171,6 +179,15 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 	}
 
+	private requireNativeSql(): SqliteConnection {
+		const connection = this.requireConnection();
+		if (!this.allowRaw)
+			throw new Error(
+				'Native SQL is unavailable in SQLite migration callbacks. Use typed ORM operations.',
+			);
+		return connection;
+	}
+
 	get inTransaction(): boolean {
 		return this.scope?.open === true && this.scope.root.failure === undefined;
 	}
@@ -233,21 +250,25 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return query;
 	}
 
-	validateNqlBundle(bundle: CompiledNqlQuery): CompiledNqlQuery {
-		return validateSqliteNqlProgram(bundle);
+	validateNqlBundle(
+		bundle: CompiledNqlQuery,
+		options?: CompileOptions,
+	): CompiledNqlQuery {
+		return validateSqliteNqlProgram(bundle, options?.model);
 	}
 
 	preflightNqlProgramStep(
 		original: CompiledNqlQuery,
 		options: CompileOptions,
 	): void {
-		const bundle = prepareSqliteNqlBundle(original);
+		const model = requireSqliteModel(options);
+		const bundle = prepareSqliteNqlBundle(original, model);
 		const { mutation } = bundle;
 		if (mutation === undefined) {
 			this.compileNql(bundle, options);
 			return;
 		}
-		const ctes = sqliteNqlCtes(bundle, requireSqliteModel(options));
+		const ctes = sqliteNqlCtes(bundle, model);
 		if (isNqlBindingWrite(mutation)) {
 			const write = sqliteNqlSelectWrite(
 				mutation,
@@ -265,10 +286,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery<T> {
 		if (!('rootTable' in plan)) {
-			const bundle = prepareSqliteNqlBundle(plan);
+			const model = requireSqliteModel(options);
+			const bundle = prepareSqliteNqlBundle(plan, model);
 			if (bundle.mutation) {
 				const { mutation } = bundle;
-				const ctes = sqliteNqlCtes(bundle, requireSqliteModel(options));
+				const ctes = sqliteNqlCtes(bundle, model);
 				if (isNqlBindingWrite(mutation)) {
 					const write = sqliteNqlSelectWrite(
 						mutation,
@@ -336,9 +358,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				this,
 				options,
 				true,
+				bundle.cteQuery ? undefined : bundle.bindingOutputSchemas,
 			);
 			this.capture(query, { kind: 'read', projection });
-			return programStep
+			return programStep || plan.execution?.rootRange.source === 'local'
 				? issueValue(query, NQL_COMPILED_READ_PLAN, plan)
 				: query;
 		}
@@ -576,11 +599,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		sql: string,
 		parameters: readonly unknown[] = [],
 	): Promise<T[]> {
-		const connection = this.requireConnection();
-		if (!this.allowRaw)
-			throw new Error(
-				'Native SQL is unavailable in SQLite migration callbacks. Use typed ORM operations.',
-			);
+		const connection = this.requireNativeSql();
 		const result = await connection.runStatement<T>(this.scope, {
 			kind: 'raw',
 			sql,
@@ -589,6 +608,13 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			),
 		});
 		return result.rows;
+	}
+
+	async executeDDL(sql: string): Promise<void> {
+		await this.requireNativeSql().runStatement(this.scope, {
+			kind: 'ddl',
+			sql,
+		});
 	}
 
 	async explain(
@@ -624,10 +650,120 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		throw new Error('Use the separate SQLite schema introspection interface.');
 	}
 
-	generateCreateIndex(): never {
+	generateCreateIndex(
+		table: string,
+		schema: string,
+		options: CreateIndexOptions,
+	): string {
+		return generateTableIndex(table, schema, options);
+	}
+
+	generateVacuum(): never {
 		throw new Error(
-			'Use the separate SQLite schema interface to create indexes.',
+			'Use executeRaw() with VACUUM for SQLite maintenance or ANALYZE for statistics.',
 		);
+	}
+
+	async listIndexes(
+		table: string,
+		schema = 'main',
+		options?: { namePattern?: string },
+	): Promise<IndexInfo[]> {
+		requireMain({ schema });
+		const connection = this.requireConnection();
+		const pattern = options?.namePattern;
+		return connection.execute(this.scope, () =>
+			connection.port.call('tableIndexes', table, pattern),
+		);
+	}
+
+	async indexExists(
+		name: string,
+		table: string,
+		schema = 'main',
+	): Promise<boolean> {
+		requireMain({ schema });
+		const connection = this.requireConnection();
+		return connection.execute(this.scope, () =>
+			connection.port.call('indexExists', table, name),
+		);
+	}
+
+	async storageSize(table: string, schema = 'main'): Promise<number> {
+		requireMain({ schema });
+		const connection = this.requireConnection();
+		return connection.execute(this.scope, () =>
+			connection.port.call('storageSize', table),
+		);
+	}
+
+	private checkedTableWrite(action: SqliteTableWrite): Promise<void> {
+		const connection = this.requireNativeSql();
+		return connection.transaction(this.scope, undefined, (scope) =>
+			connection.execute(scope, () =>
+				connection.port.call('tableWrite', action),
+			),
+		);
+	}
+
+	async dropIndex(
+		index: string | IndexInfo,
+		schema: string,
+		options?: DropIndexOptions,
+		table?: string,
+	): Promise<void> {
+		requireMain({ schema });
+		if (options?.cascade || options?.concurrently)
+			throw new Error(
+				'SQLite DROP INDEX does not support CASCADE or CONCURRENTLY.',
+			);
+		await this.checkedTableWrite({
+			kind: 'drop-index',
+			index: typeof index === 'string' ? index : { ...index },
+			...(table !== undefined && { table }),
+			ifExists: options?.ifExists === true,
+		});
+	}
+
+	async truncateTable(
+		table: string,
+		schema: string,
+		options?: TruncateOptions,
+	): Promise<void> {
+		requireMain({ schema });
+		if (options?.cascade)
+			throw new Error('Use an explicit DELETE for cascading SQLite changes.');
+		await this.checkedTableWrite({
+			kind: 'truncate',
+			table,
+			restartIdentity: options?.restartIdentity === true,
+		});
+	}
+
+	async alterTableColumn(
+		table: string,
+		schema: string,
+		column: string,
+		options: AlterColumnOptions,
+	): Promise<void> {
+		requireMain({ schema });
+		const { setNotNull } = options;
+		if (
+			typeof setNotNull !== 'boolean' ||
+			options.type !== undefined ||
+			options.using !== undefined ||
+			'setDefault' in options ||
+			options.dropDefault
+		)
+			throw new Error(
+				'SQLite alterColumn() supports setNotNull. Use migrateSqlite() for other changes.',
+			);
+		await this.checkedTableWrite({
+			kind: 'nullability',
+			table,
+			column,
+			notNull: setNotNull,
+		});
 	}
 
 	async transaction<T>(
@@ -659,7 +795,12 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	}
 }
 
-export interface OwnedSqliteAdapter<DB = unknown> extends Adapter<DB> {
+type ConnectedSqliteAdapter<DB> = Adapter<DB> & {
+	executeDDL(sql: string): Promise<void>;
+};
+
+export interface OwnedSqliteAdapter<DB = unknown>
+	extends ConnectedSqliteAdapter<DB> {
 	close(): Promise<void>;
 }
 
@@ -681,11 +822,11 @@ export function createSqliteAdapter<DB = unknown>(
 export function createSqliteAdapter<DB = unknown>(
 	database: DatabaseSync,
 	options?: BorrowedSqliteAdapterOptions,
-): Adapter<DB>;
+): ConnectedSqliteAdapter<DB>;
 export function createSqliteAdapter<DB = unknown>(
 	database: DatabaseSync | string,
 	options?: BorrowedSqliteAdapterOptions,
-): Adapter<DB> | OwnedSqliteAdapter<DB> {
+): ConnectedSqliteAdapter<DB> | OwnedSqliteAdapter<DB> {
 	if (typeof database !== 'string')
 		return new SqliteAdapter<DB>(
 			borrowSqliteConnection(database),
