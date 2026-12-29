@@ -459,7 +459,7 @@ try {
 Use `boolFn('jsonb_exists', exprRef('details'), param('label'))` to test a
 top-level key or a top-level string member. `jsonb_exists_any` and
 `jsonb_exists_all` take a text list and skip its NULL members. For the dedicated
-`jsonExists` condition on the root table, pass a string or a plain object whose
+`jsonExists` condition, pass a string or a plain object whose
 only own properties are `kind: 'param'` and `value` set to a string or `null`.
 Both properties hold data directly.
 `orm.select(...).where(...)` also accepts `param('label')` in an inline
@@ -477,8 +477,12 @@ and NULL elements never match. These list predicates and the JSONB key and
 equality predicates scan stored JSON. Use them in reads and ordinary UPDATE
 and DELETE filters.
 
+Inside `EXISTS`, `IN` or a direct relation filter, SQLite resolves typed
+operands from the inner table's declared columns. Use ordinary column
+comparisons to link an inner row to its enclosing row.
+
 ```js
-import { boolFn, createOrm, exprRef, param, rangeContains, schema } from '@dbsp/core';
+import { and, createOrm, inSubquery, param, rangeContains, schema, subquery } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const database = openSqliteDatabase();
@@ -493,9 +497,11 @@ try {
     id: 'integer', details: 'jsonb', tags: { type: 'text', dbType: 'text[]' },
   } });
   const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const labeled = subquery('documents').select('id')
+    .where({ kind: 'jsonExists', field: 'details', key: { kind: 'param', value: 'label' } })
+    .where(and(rangeContains('tags', param(['published']))));
   const rows = await orm.select('documents').columns(['id'])
-    .where(boolFn('jsonb_exists', exprRef('details'), param('label')))
-    .where(rangeContains('tags', param(['published'])))
+    .where(inSubquery('id', labeled))
     .all();
   console.log(JSON.stringify(rows)); // [{"id":2}]
 } finally {

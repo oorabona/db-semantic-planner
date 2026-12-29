@@ -296,6 +296,13 @@ export function sqliteComputedRead(
 					args: node.BoolExpr.args.map(lowerPredicate),
 				},
 			};
+		if ('BooleanTest' in node && node.BooleanTest.arg)
+			return {
+				BooleanTest: {
+					...node.BooleanTest,
+					arg: lowerPredicate(node.BooleanTest.arg),
+				},
+			};
 		if (
 			'NullTest' in node &&
 			node.NullTest.arg &&
