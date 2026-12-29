@@ -127,7 +127,7 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | JSON extraction on a plain text column, in a joined read or in a grouped projection | Refused. Select the declared JSONB column from a single root table without grouping. |
 | `DISTINCT` on a decimal or JSONB output, or with a literal output as the sort key | Refused. A text extraction supports `DISTINCT` and follows the alias rules above when used for ordering. |
 | Decimal arithmetic and mixed decimal predicates with a bare int32 field or `IS DISTINCT FROM` | Refused. Compare the decimal column with a checked int32 computation using an ordinary comparison. |
-| Mixed decimal computations in writes or nested scopes and decimal `CASE` in a filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
+| Mixed decimal predicates in writes or nested scopes and decimal `CASE` in a filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
 | PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
 | A flat include with a per-parent limit | Refused. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
