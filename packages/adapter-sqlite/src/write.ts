@@ -41,7 +41,6 @@ import {
 	deferredWrite,
 	prepareSqliteNamedReads,
 	sqliteMutationCompiler,
-	sqliteNamedWildcard,
 } from './query.js';
 import type { SqliteReadProjection } from './read.js';
 import { checkSqliteAssignment, checkSqliteExpressions } from './refusals.js';
@@ -71,20 +70,6 @@ export type SqliteWriteScope = {
 	readonly nqlSource?: true;
 };
 
-function closedNqlSource(ctes: SelectWriteCtes, name: string): boolean {
-	let source = name;
-	for (let index = ctes.length - 1; index >= 0; index--) {
-		const cte = ctes[index];
-		if (cte?.name !== source) continue;
-		if (cte.kind === 'unnestCte') return true;
-		const wildcard = sqliteNamedWildcard(cte.query);
-		if (wildcard === undefined) return true;
-		if (wildcard === 'mixed') return false;
-		source = cte.query.from;
-	}
-	return false;
-}
-
 export function sqliteNqlSelectWrite(
 	intent: NqlBindingWrite,
 	ctes: SelectWriteCtes,
@@ -96,7 +81,7 @@ export function sqliteNqlSelectWrite(
 			operation,
 			`NQL binding "${intent.source}" is unavailable in this statement.`,
 		);
-	if (!schema?.columns.length || !closedNqlSource(ctes, intent.source))
+	if (!schema?.columns.length || schema.openPhysicalWildcard)
 		throw new InvalidOperationError(
 			operation,
 			`Select named columns of NQL binding "${intent.source}" before using it as a write source.`,

@@ -1213,6 +1213,12 @@ A final `WITH` or set read can use those bindings. To copy rows with `INSERT`
 or `UPSERT` from a binding, name the source columns as they appear in the
 destination. Omitted columns use the destination's defaults.
 
+A read binding followed by a single write can run as one SQL statement. On
+SQLite and PostgreSQL an `afterMutation` hook that throws after that statement
+commits rejects the NQL call with the write already stored. When the NQL program
+owns a transaction or runs inside a transaction, a hook error that propagates
+out of the transaction rolls it back.
+
 ```js
 import { createOrm, schema } from '@dbsp/core';
 import { createSqliteAdapter, migrateSqlite } from '@dbsp/adapter-sqlite';

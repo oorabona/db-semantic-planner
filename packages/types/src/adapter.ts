@@ -322,6 +322,8 @@ export type NqlBindingColumnUntypeableReason =
 
 export interface NqlBindingOutputSchema {
 	readonly columns: readonly string[];
+	/** The read forwards a wildcard whose physical columns can exceed the model. */
+	readonly openPhysicalWildcard?: true;
 	/**
 	 * Neutral output descriptors declared by the compiler for runtime/materialized
 	 * binding rows. Only scalar model-column descriptors are eligible for scalar

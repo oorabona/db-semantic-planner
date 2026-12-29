@@ -3880,6 +3880,13 @@ test('refuses unsupported NQL program shapes and used read filters before openin
 				'Select named columns of NQL binding "everything"',
 			],
 			[
+				orm.nql`employees | select * | bind everything
+				everything | select * | bind relayed
+				update employees set id = 2 where id = 1 | select id | bind written
+				insert into records from relayed | select id`,
+				'Select named columns of NQL binding "relayed"',
+			],
+			[
 				orm.nql`update employees set id = 2 where id = 1 | select id as extra | bind written
 				insert into records from written | select id`,
 				'Column "extra" is not declared on "records"',

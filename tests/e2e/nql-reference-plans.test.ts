@@ -2176,8 +2176,19 @@ it('runs a final NQL WITH or set operation after a write on both engines', async
 		expect(
 			(await setRead.all()).sort((left, right) => left.id - right.id),
 		).toStrictEqual([{ id: 1 }, { id: 2 }]);
-		expect(await orm.select('documents').all()).toStrictEqual([
+		const orderedCapture = orm.nql<{ id: number; label: string }>`
+			documents | select id, label | order by id desc | bind captured
+			update documents set label = 'renamed' where id = 2 | select id | bind written
+			captured | select id, label | union all (records | select id, label)
+		`;
+		expect(
+			(await orderedCapture.all()).sort((left, right) => left.id - right.id),
+		).toStrictEqual([
+			{ id: 1, label: 'existing' },
 			{ id: 2, label: 'updated' },
+		]);
+		expect(await orm.select('documents').all()).toStrictEqual([
+			{ id: 2, label: 'renamed' },
 		]);
 	}
 });
