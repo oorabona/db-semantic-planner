@@ -55,7 +55,6 @@ import {
 	coalesceExpr,
 	countStar,
 	emptyJsonArrayNode,
-	eqExpr,
 	funcCall,
 	innerJoin,
 	integerNode,
@@ -91,6 +90,8 @@ import {
 } from './column-array-null-guard.js';
 import {
 	type CompilerDialect,
+	type CursorOrder,
+	type CursorTransport,
 	POSTGRES_COMPILER_DIALECT,
 } from './compiler-dialect.js';
 import { compileCondition } from './condition-compiler.js';
@@ -608,17 +609,6 @@ function nestedIncludeSlots(
 	}));
 }
 
-type CursorOrder = {
-	slot: CursorReadSlot;
-	column: Node;
-	sortColumn: Node;
-	transport: Node;
-	asc: boolean;
-	nullsFirst: boolean;
-	nullable: boolean;
-	keepsDistinctness: boolean;
-};
-
 function columnAddress(node: Node | undefined): readonly string[] {
 	const fields = (node as { ColumnRef?: { fields?: Node[] } } | undefined)
 		?.ColumnRef?.fields;
@@ -636,13 +626,7 @@ function sameColumn(left: Node | undefined, right: Node): boolean {
 function cursorTransport(
 	column: Node,
 	declaration: ColumnIR,
-):
-	| {
-			node: Node;
-			encoding: CursorReadSlot['encoding'];
-			keepsDistinctness?: true;
-	  }
-	| undefined {
+): CursorTransport | undefined {
 	// A declared enum can share its name with a built-in type.
 	if (isDeclaredEnumType(declaration)) return undefined;
 	const physical = renderColumnDbType(declaration);
@@ -749,12 +733,22 @@ function hasWindow(value: unknown): boolean {
 	);
 }
 
-function cursorSeek(
+export function compileCursorSeek(
 	keys: readonly CursorOrder[],
 	boundary: NonNullable<CursorRead['boundary']>,
-	bind: (value: Exclude<CursorRead['boundary'], null>[string]) => Node,
+	bind: (
+		value: Exclude<CursorRead['boundary'], null>[string],
+		key: CursorOrder,
+	) => Node,
+	comparison: (
+		operator: '=' | '>' | '<',
+		key: CursorOrder,
+		right: Node,
+	) => Node = (operator, { column }, right) =>
+		binaryExpr(operator, column, right),
 ): Node {
-	const terms = keys.map(({ slot, column, asc, nullsFirst, nullable }) => {
+	const terms = keys.map((key) => {
+		const { slot, column, asc, nullsFirst, nullable } = key;
 		if (!Object.hasOwn(boundary, slot.key)) {
 			throw new InvalidOperationError(
 				'cursorPaginate',
@@ -769,10 +763,10 @@ function cursorSeek(
 				: undefined;
 			return { equal: isNull, later };
 		}
-		const param = bind(value);
-		const compare = binaryExpr(asc ? '>' : '<', column, param);
+		const param = bind(value, key);
+		const compare = comparison(asc ? '>' : '<', key, param);
 		return {
-			equal: eqExpr(column, param),
+			equal: comparison('=', key, param),
 			later: !nullsFirst && nullable ? orExpr(compare, isNull) : compare,
 		};
 	});
@@ -3530,10 +3524,7 @@ export class PlanCompiler {
 	}
 
 	/** Resolve a bare emitted column against the declared ranges of this SELECT. */
-	private unqualifiedCursorSource(
-		name: string,
-		plan: SimplifiedPlanReport,
-	): Node | undefined {
+	private unqualifiedCursorSource(name: string): Node | undefined {
 		if (this.rawJoins.length > 0) return undefined;
 		let source: Node | undefined;
 		for (const { binding } of this.statementScope().ranges.ranges) {
@@ -3565,13 +3556,12 @@ export class PlanCompiler {
 	private matchesCursorColumn(
 		projection: Node | undefined,
 		column: Node,
-		plan: SimplifiedPlanReport,
 	): boolean {
 		if (sameColumn(projection, column)) return true;
 		const selection = columnAddress(projection);
 		return (
 			selection.length === 1 &&
-			sameColumn(this.unqualifiedCursorSource(selection[0]!, plan), column)
+			sameColumn(this.unqualifiedCursorSource(selection[0]!), column)
 		);
 	}
 
@@ -3600,6 +3590,13 @@ export class PlanCompiler {
 			| undefined;
 		const actualOrder = sort?.SortBy?.node;
 		const actualAddress = columnAddress(actualOrder);
+		const dialectCursor = this.compilerDialect.cursor;
+		if (
+			dialectCursor &&
+			actualAddress.length !== 1 &&
+			actualAddress.length !== 2
+		)
+			return invalidKey('Cursor pagination requires a source column order');
 		const orderLabel =
 			actualAddress.length === 1 ? actualAddress[0] : undefined;
 		const projections =
@@ -3610,7 +3607,7 @@ export class PlanCompiler {
 								.ResTarget,
 					)
 				: [];
-		if (orderLabel !== undefined) {
+		if (orderLabel !== undefined && !dialectCursor) {
 			const labelBytes = Buffer.byteLength(orderLabel, 'utf8');
 			// A partial UTF-8 character can leave at most three bytes unused.
 			// Check only possible collisions, without computing a shortened label.
@@ -3627,8 +3624,8 @@ export class PlanCompiler {
 			}
 		}
 		const bareSource =
-			actualAddress.length === 1
-				? this.unqualifiedCursorSource(actualAddress[0]!, plan)
+			!dialectCursor && actualAddress.length === 1
+				? this.unqualifiedCursorSource(actualAddress[0]!)
 				: undefined;
 		// A direct expression uses the reference already resolved by the
 		// expression compiler, including the emitted alias of a joined table.
@@ -3651,8 +3648,8 @@ export class PlanCompiler {
 			return invalidKey(`Cannot resolve ordered source '${field}'`);
 		}
 
-		let sortColumn = column;
-		if (!sameColumn(actualOrder, column)) {
+		let sortColumn = dialectCursor ? actualOrder! : column;
+		if (!dialectCursor && !sameColumn(actualOrder, column)) {
 			const [label] = actualAddress;
 			const aliases = projections.filter(
 				(target) =>
@@ -3664,7 +3661,7 @@ export class PlanCompiler {
 			);
 			const sourceOrder =
 				aliases.length === 1
-					? this.matchesCursorColumn(aliases[0]?.val, column, plan)
+					? this.matchesCursorColumn(aliases[0]?.val, column)
 					: aliases.length === 0 &&
 						sameColumn(bareSource, column) &&
 						noUnknownLabels;
@@ -3691,8 +3688,14 @@ export class PlanCompiler {
 			undefined,
 			columnName,
 		);
-		const declaration = producer?.producerColumn;
-		const transport = declaration && cursorTransport(column, declaration);
+		const declaration =
+			producer?.producerColumn ??
+			dialectCursor?.localDeclaration?.(range, columnName);
+		const transport =
+			declaration &&
+			(dialectCursor
+				? dialectCursor.transport(column, declaration)
+				: cursorTransport(column, declaration));
 		if (!declaration || !transport)
 			return invalidKey(`No exact cursor transport for '${field}'`);
 		const forwardAsc = decision.direction !== 'DESC';
@@ -3705,6 +3708,7 @@ export class PlanCompiler {
 			column,
 			sortColumn,
 			transport: transport.node,
+			declaration,
 			keepsDistinctness: transport.keepsDistinctness === true,
 			asc: backward ? !forwardAsc : forwardAsc,
 			nullsFirst: backward ? !forwardNullsFirst : forwardNullsFirst,
@@ -3755,12 +3759,14 @@ export class PlanCompiler {
 		}
 		if (
 			distinct === true &&
-			(targets.some(
-				(target) =>
-					columnAddress(
-						(target as { ResTarget?: { val?: Node } }).ResTarget?.val,
-					).length === 0,
-			) ||
+			((this.compilerDialect.cursor
+				? hasWindow(targets)
+				: targets.some(
+						(target) =>
+							columnAddress(
+								(target as { ResTarget?: { val?: Node } }).ResTarget?.val,
+							).length === 0,
+					)) ||
 				keys.some(
 					({ column, keepsDistinctness }) =>
 						!keepsDistinctness ||
@@ -3771,7 +3777,7 @@ export class PlanCompiler {
 							return address.at(-1) === '*'
 								? address.length === 1 ||
 										address[0] === columnAddress(column)[0]
-								: this.matchesCursorColumn(projection, column, plan);
+								: this.matchesCursorColumn(projection, column);
 						}),
 				))
 		) {
@@ -3779,6 +3785,14 @@ export class PlanCompiler {
 				'cursorPaginate',
 				'Cannot prove that the cursor keys preserve DISTINCT',
 			);
+		}
+		const order = (entries: readonly CursorOrder[]) =>
+			entries.map(({ sortColumn, asc, nullsFirst }) =>
+				sortBy(sortColumn, asc ? 'ASC' : 'DESC', nullsFirst ? 'FIRST' : 'LAST'),
+			);
+		if (this.compilerDialect.cursor) {
+			this.compilerDialect.cursor.recordOrder(keys);
+			return { order: order(keys), seek: undefined, overWindow: false };
 		}
 
 		// PostgreSQL evaluates windows after WHERE. The seek must therefore apply
@@ -3803,13 +3817,11 @@ export class PlanCompiler {
 		this.cursorSlots = keys.map(({ slot }) => slot);
 		return {
 			overWindow,
-			order: keys.map(({ sortColumn, asc, nullsFirst }) =>
-				sortBy(sortColumn, asc ? 'ASC' : 'DESC', nullsFirst ? 'FIRST' : 'LAST'),
-			),
+			order: order(keys),
 			seek:
 				read.boundary === null
 					? undefined
-					: cursorSeek(keys, read.boundary, (value) => {
+					: compileCursorSeek(keys, read.boundary, (value) => {
 							this.state.parameters.push(value);
 							return createParamRef(++this.state.paramIndex);
 						}),

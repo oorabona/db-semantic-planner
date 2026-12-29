@@ -634,6 +634,37 @@ test.each(['direct', 'worker'] as const)(
 			{ id: 2, children: { ...second, detail: null } },
 			{ id: 3, children: null },
 		]);
+		await orm.transaction(async (tx) => {
+			const read = tx
+				.select('parents')
+				.orderBy('id')
+				.include('children.detail');
+			expect(await read.paginate({ page: 2, perPage: 1 })).toStrictEqual({
+				data: [{ id: 2, children: { ...second, detail: null } }],
+				pagination: {
+					page: 2,
+					perPage: 1,
+					total: 3,
+					totalPages: 3,
+					hasNextPage: true,
+					hasPrevPage: true,
+				},
+			});
+			const start = await read.cursorPaginate({ limit: 1 });
+			expect(start.data).toStrictEqual([
+				{ id: 1, children: { ...first, detail } },
+			]);
+			expect(start.nextCursor).toBe(Buffer.from('{"id":1}').toString('base64'));
+			expect(
+				await read.cursorPaginate({ cursor: start.nextCursor, limit: 1 }),
+			).toStrictEqual({
+				data: [{ id: 2, children: { ...second, detail: null } }],
+				nextCursor: Buffer.from('{"id":2}').toString('base64'),
+				prevCursor: Buffer.from('{"id":2}').toString('base64'),
+				hasNextPage: true,
+				hasPrevPage: true,
+			});
+		});
 		const streamed = [];
 		for await (const row of query.stream({ chunkSize: 1 })) streamed.push(row);
 		expect(streamed).toStrictEqual([
@@ -823,12 +854,6 @@ test.each(['direct', 'worker'] as const)(
 			await expect(query.stream().next()).rejects.toMatchObject(expected);
 		}
 		const typed = root.include('profile');
-		await expect(typed.paginate()).rejects.toThrow(
-			'This adapter does not count the rows of a read',
-		);
-		await expect(typed.orderBy('id').cursorPaginate()).rejects.toThrow(
-			'This adapter does not return the database values that order the page',
-		);
 		for (const query of [typed.unionAll(root), root.unionAll(typed)])
 			await expect(query.all()).rejects.toMatchObject({
 				construct: 'Include in a set-operation arm',
@@ -4178,6 +4203,234 @@ test('rejects the root commit when cleanup of a failed returning write fails', a
 	} finally {
 		database.close();
 	}
+});
+
+test.each(['direct', 'worker'] as const)(
+	'decodes included values only for retained %s cursor rows',
+	async (mode) => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const definition = schema({
+			parents: { id },
+			children: {
+				id,
+				parent_id: ref('parents', { inverse: 'children' }),
+				wide: { type: 'bigint', js: 'number' },
+			},
+		});
+		const fixture = await connectionFixture(mode, (database) => {
+			database.exec(`CREATE TABLE parents (id INTEGER PRIMARY KEY);
+			CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents, wide INTEGER);
+			INSERT INTO parents VALUES (1), (2);
+			INSERT INTO children VALUES (10, 1, 1), (20, 2, 9007199254740993);`);
+		});
+		onTestFinished(() => fixture.dispose());
+		const received = vi.fn();
+		let effectiveZero = false;
+		const orm = createOrm({
+			schema: definition,
+			adapter: fixture.adapter,
+			hooks: createHookManager()
+				.beforeQuery((context) => {
+					if (effectiveZero)
+						return { ...context, intent: { ...context.intent, limit: 0 } };
+				})
+				.afterQuery((_context, rows) => {
+					received(rows);
+				}),
+		});
+		const query = orm.select('parents').orderBy('id').include('children');
+		const zero = await query.where(eq('id', 2)).cursorPaginate({ limit: 0 });
+		expect(zero).toStrictEqual({
+			data: [],
+			hasPrevPage: false,
+			hasNextPage: true,
+			prevCursor: null,
+			nextCursor: null,
+		});
+		expect(await query.where(eq('id', 3)).cursorPaginate({ limit: 0 })).toEqual(
+			{
+				...zero,
+				hasNextPage: false,
+			},
+		);
+		expect(received.mock.calls).toStrictEqual([[[]], [[]]]);
+		received.mockClear();
+		effectiveZero = true;
+		for (const limit of [0, 2]) {
+			expect(await query.cursorPaginate({ limit })).toStrictEqual({
+				data: [],
+				hasPrevPage: false,
+				hasNextPage: false,
+				prevCursor: null,
+				nextCursor: null,
+			});
+		}
+		expect(received.mock.calls).toStrictEqual([[[]], [[]]]);
+		effectiveZero = false;
+		received.mockClear();
+		const first = await query.cursorPaginate({ limit: 1 });
+		expect(first).toStrictEqual({
+			data: [{ id: 1, children: [{ id: 10, parent_id: 1, wide: 1 }] }],
+			hasPrevPage: false,
+			hasNextPage: true,
+			prevCursor: null,
+			nextCursor: Buffer.from('{"id":1}').toString('base64'),
+		});
+		expect(received.mock.calls).toStrictEqual([[first.data]]);
+		await expect(
+			query.cursorPaginate({ limit: 1, cursor: first.nextCursor }),
+		).rejects.toThrow('outside Number.MAX_SAFE_INTEGER');
+		expect(received).toHaveBeenCalledOnce();
+	},
+);
+
+test('resumes across the decimal point-width boundary at both declared scales', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE prices (id INTEGER PRIMARY KEY, fixed decimal_text(8,2), exact decimal_text);
+		INSERT INTO prices VALUES (1, '2.00', '2'), (2, '10.00', '10'), (3, '11.00', '11');`);
+	const definition = schema({
+		prices: {
+			id: { type: 'integer', primaryKey: true },
+			fixed: { type: 'decimal', dbType: 'numeric(8,2)' },
+			exact: 'decimal',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	for (const [field, token] of [
+		['fixed', '{"fixed":"2.00","id":1}'],
+		['exact', '{"exact":"2","id":1}'],
+	] as const) {
+		const query = orm
+			.select('prices')
+			.columns(['id'])
+			.orderBy(field)
+			.orderBy('id');
+		const first = await query.cursorPaginate({ limit: 1 });
+		expect(first.data).toStrictEqual([{ id: 1 }]);
+		expect(first.nextCursor).toBe(Buffer.from(token).toString('base64'));
+		expect(
+			(await query.cursorPaginate({ limit: 1, cursor: first.nextCursor })).data,
+		).toStrictEqual([{ id: 2 }]);
+	}
+});
+
+test('seeks to a deep cursor using the SQLite primary-key index', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE events (id INTEGER PRIMARY KEY);
+		WITH RECURSIVE sequence(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM sequence WHERE id < 100000)
+		INSERT INTO events SELECT id FROM sequence;`);
+	const adapter = createSqliteAdapter(database);
+	const model = schema({
+		events: { id: { type: 'integer', primaryKey: true } },
+	});
+	const orm = createOrm({ schema: model, adapter });
+	const events = orm.select('events').columns(['id']).orderBy('id');
+	const prefix = await events.cursorPaginate({ limit: 19980 });
+	expect(prefix.data).toHaveLength(19980);
+	expect(prefix.data.at(-1)).toStrictEqual({ id: 19980 });
+	expect(prefix.nextCursor).toBe(
+		Buffer.from('{"id":19980}').toString('base64'),
+	);
+	const prepare = database.prepare.bind(database);
+	const stepped = vi.fn();
+	const prepared = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+		const statement = prepare(sql);
+		const run = statement.all.bind(statement);
+		vi.spyOn(statement, 'all').mockImplementation((...bindings) => {
+			const rows = Reflect.apply(run, undefined, bindings);
+			stepped(statement.sourceSQL, bindings, rows.at(-1));
+			return rows;
+		});
+		return statement;
+	});
+	test.onTestFinished(() => prepared.mockRestore());
+	const resumed = await events.cursorPaginate({
+		limit: 20,
+		cursor: prefix.nextCursor,
+	});
+	expect(resumed.data.map(({ id }) => id)).toStrictEqual([
+		19981, 19982, 19983, 19984, 19985, 19986, 19987, 19988, 19989, 19990, 19991,
+		19992, 19993, 19994, 19995, 19996, 19997, 19998, 19999, 20000,
+	]);
+	expect(resumed.hasNextPage).toBe(true);
+	expect(resumed.hasPrevPage).toBe(true);
+	const sql =
+		'SELECT "events"."id" AS "__dbsp_cursor_0", "events"."id" FROM "main"."events" WHERE "events"."id" > $1 ORDER BY "events"."id" ASC NULLS LAST LIMIT 21';
+	expect(stepped.mock.calls).toStrictEqual([
+		[sql, [{ $1: 19980n }], [20001n, 20001n]],
+	]);
+	const [submittedSql, bindings] = stepped.mock.calls[0]!;
+	const plan = prepare(`EXPLAIN QUERY PLAN ${submittedSql}`).all(bindings[0]);
+	expect(plan.map(({ detail }) => detail)).toStrictEqual([
+		'SEARCH main.events USING INTEGER PRIMARY KEY (rowid>?)',
+	]);
+});
+
+test('counts a locked page only after its standalone writer has been released', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	createTable(database);
+	database.exec("INSERT INTO employees VALUES (1, 'Ready'), (2, 'Done')");
+	const sawCount = vi.fn();
+	const steppedCount = vi.fn();
+	const prepare = database.prepare.bind(database);
+	const prepared = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+		const statement = prepare(sql);
+		if (sql.startsWith('SELECT "count"(*) AS "_count"')) {
+			const run = statement.all.bind(statement);
+			vi.spyOn(statement, 'all').mockImplementation((...bindings) => {
+				steppedCount(database.isTransaction);
+				return Reflect.apply(run, undefined, bindings);
+			});
+		}
+		return statement;
+	});
+	test.onTestFinished(() => prepared.mockRestore());
+	const hooks = createHookManager().beforeQuery(({ intent }) => {
+		if (intent.limit !== undefined) return;
+		sawCount(database.isTransaction);
+		database.exec('BEGIN IMMEDIATE; ROLLBACK;');
+	});
+	const orm = createOrm({
+		schema: employees,
+		adapter: createSqliteAdapter(database),
+		hooks,
+	});
+	await expect(
+		orm.transaction(
+			(tx) =>
+				tx
+					.select('employees')
+					.orderBy('id')
+					.forUpdate()
+					.paginate({ perPage: 1 }),
+			{ readOnly: true },
+		),
+	).rejects.toThrow('Use a writable SQLite transaction for forUpdate()');
+	expect(sawCount).not.toHaveBeenCalled();
+	const page = await orm
+		.select('employees')
+		.orderBy('id')
+		.forUpdate()
+		.paginate({ perPage: 1 });
+	expect(page).toStrictEqual({
+		data: [{ id: 1, name: 'Ready' }],
+		pagination: {
+			page: 1,
+			perPage: 1,
+			total: 2,
+			totalPages: 2,
+			hasNextPage: true,
+			hasPrevPage: false,
+		},
+	});
+	expect(sawCount.mock.calls).toStrictEqual([[false]]);
+	expect(steppedCount.mock.calls).toStrictEqual([[false]]);
 });
 
 test('keeps a compiled lock out of read-only scopes and releases the standalone writer', async () => {
