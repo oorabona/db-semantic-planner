@@ -2429,10 +2429,40 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 			],
 			[
 				orm
-					.withCte('picked')
-					.as(employees.columns(['id']))
-					.query((db) => db.select('picked')),
-				'Wildcard in a named read receiver',
+					.withCte('input')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.withIndex('position')
+					.query((db) => db.select('input')),
+				'withIndex() on a typed named source',
+			],
+			[
+				orm
+					.withCte('input')
+					.fromUnnest({ id: [1] }, {})
+					.query((db) => db.select('input')),
+				'Column "id" needs a declared source type',
+			],
+			[
+				orm
+					.withCte('input')
+					.fromUnnest(
+						{ id: { length: 1 } as unknown as number[] },
+						{ id: 'int4' },
+					)
+					.query((db) => db.select('input')),
+				'Column "id" of fromUnnest CTE "input" must be an array',
+			],
+			[
+				orm
+					.withCte('input')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query((db) =>
+						db
+							.select('employees')
+							.join('input', { on: eq('employees.id', exprRef('input.id')) })
+							.columns([exprRef('id').as('rootId')]),
+					),
+				'Ambiguous column reference "id"',
 			],
 			[
 				orm
@@ -3968,13 +3998,17 @@ test('compiles returned columns, schema selection and batch sources at adapter e
 			.withCte('picked')
 			.as(joined)
 			.query((from) => from.select('picked'));
-		expect(() => bound.dump()).toThrow('Join in a named read producer');
+		expect([bound.dump().sql, bound.dump().params]).toStrictEqual([
+			`WITH "picked" AS (SELECT "employees"."id" AS "id" FROM "main"."employees" JOIN ${batchRange} ON "employees"."id" = "batch"."id") SELECT "picked"."id" FROM "picked"`,
+			['[["1"]]'],
+		]);
 		expect(prepare).not.toHaveBeenCalled();
 		database.exec(`CREATE TABLE employees(id INT PRIMARY KEY);
 			CREATE TABLE json_each(id INT PRIMARY KEY);`);
 		expect(await adapter.execute(aliased)).toStrictEqual([{ employeeId: 1 }]);
 		expect(await fromBatch.all()).toStrictEqual([{ id: 1 }]);
 		expect(await joined.all()).toStrictEqual([{ id: 1 }]);
+		expect(await bound.all()).toStrictEqual([{ id: 1 }]);
 	} finally {
 		database.close();
 	}
@@ -4160,14 +4194,16 @@ test('uses source types and the issuer default filter when inserting a batch', a
 		'Named read "PICKED" collides after folding',
 	);
 	const unnest = orm
-		.withCte('legacy')
+		.withCte('input')
 		.fromUnnest({ id: [2], label: ['Bea'] }, { id: 'integer', label: 'text' })
 		.query((db) =>
-			db.insert('employees').from('legacy', { columns: ['id', 'label'] }),
+			db
+				.insert('employees')
+				.from('input', { columns: ['id', 'label'] })
+				.returning(['id', 'label']),
 		);
-	expect(() => unnest.dump()).toThrow(
-		'Use from(batchValues(...)) for a large typed write',
-	);
+	expect(unnest.dump().params).toStrictEqual(['[["2","Bea"]]']);
+	expect(await unnest.execute()).toStrictEqual([{ id: 2, label: 'Bea' }]);
 	const update = orm.update('employees').batchSet('id', [
 		{ id: 1, label: 'A' },
 		{ id: 2, label: 'B' },
@@ -4266,6 +4302,32 @@ test('applies target conversions to proposals and refuses a generated key suppli
 			.doUpdate()
 			.execute(),
 	).rejects.toThrow('id: omit the generated column to allocate a key');
+	expect(await orm.select('employees').all()).toStrictEqual([]);
+	database.exec("INSERT INTO incoming VALUES ('2.000', 'abc')");
+	const nullableJoin = orm
+		.withCte('keys')
+		.fromUnnest({ id: [7], label: ['no'] }, { id: 'int4', label: 'text' })
+		.withCte('picked')
+		.as((db) =>
+			db
+				.select('incoming')
+				.join('keys', {
+					as: 'k',
+					type: 'left',
+					on: eq('incoming.label', exprRef('k.label')),
+				})
+				.columns([
+					exprRef('k.id').as('id'),
+					exprRef('incoming.label').as('label'),
+				])
+				.where(eq('incoming.label', 'abc')),
+		)
+		.query((db) =>
+			db.insert('employees').from('picked', { columns: ['id', 'label'] }),
+		);
+	await expect(nullableJoin.execute()).rejects.toThrow(
+		'id: omit the generated column to allocate a key',
+	);
 	expect(await orm.select('employees').all()).toStrictEqual([]);
 	const label = batchValues(
 		[

@@ -852,9 +852,6 @@ out of the scalar body. Project an independent scalar when the enclosing read
 aggregates its rows. Count returns `0n` for an empty match. Order by the
 projected alias to sort on a count.
 
-Use `withCte()` to name one ordinary or grouped read. List the columns on both
-sides of the binding. Use a separate statement for a locking read.
-
 ```js
 import { count, createOrm, eq, schema, subquery } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
@@ -873,6 +870,44 @@ try {
       .where(eq('members', subquery('totals').max('members'))),
   ).all();
   console.log(rows); // [{ team: 'sales', members: 2n }]
+} finally {
+  database.close();
+}
+```
+
+## Read typed named sources
+
+Use `withCte()` to name one or more ordinary or grouped reads and typed input
+sources. List the output columns in SELECT producers. A receiver can read all
+columns of a closed binding. An earlier binding can supply an INNER or LEFT
+JOIN in a producer or receiver. Qualify projected columns from joined ranges.
+Use a separate statement for a locking read.
+
+`fromUnnest()` binds equal-length arrays with a declared scalar element type
+for each column. Empty typed arrays yield an empty source. Supply an explicit
+typed ordinal column when you need one. `withIndex()` is not yet available.
+The `materialized` option passes through to SQLite as `MATERIALIZED` or
+`NOT MATERIALIZED` on the named source.
+
+```js
+import { createOrm, eq, exprRef, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT);
+    INSERT INTO employees VALUES (1, 'Ada'), (2, 'Bea');`);
+  const definition = schema({ employees: { id: { type: 'integer', primaryKey: true }, name: 'text' } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm
+    .withCte('selected', { materialized: true })
+    .fromUnnest({ id: [2], priority: [4] }, { id: 'int4', priority: 'int4' })
+    .withCte('labeled', { materialized: false })
+    .as((db) => db.select('employees')
+      .join('selected', { as: 's', on: eq('employees.id', exprRef('s.id')) })
+      .columns([exprRef('employees.id').as('id'), 'name', exprRef('s.priority').as('priority')]))
+    .query((db) => db.select('labeled').orderBy('id')).all();
+  console.log(JSON.stringify(rows)); // [{"id":2,"name":"Bea","priority":4}]
 } finally {
   database.close();
 }
@@ -1018,8 +1053,9 @@ try {
 }
 ```
 
-A typed, explicitly projected `withCte().as(select)` can supply a named
-insert or upsert. For `doUpdate()`, select the conflict columns and supply
+A typed `withCte().fromUnnest()` or an explicitly projected
+`withCte().as(select)` can supply a named insert or upsert. For `doUpdate()`,
+select the conflict columns and supply
 one proposal per non-null conflict key. SQLite checks the proposals after the
 source `where()` and refuses repeated keys even when PostgreSQL would leave
 both proposed updates out because of the conflict predicate. `doNothing()`
@@ -1229,9 +1265,9 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Computed filters inside membership/presence queries | Computed predicates in correlated or detached subqueries | Typed scalar predicates on the body's own declared table, with ordinary column correlations | Available by body |
 | Computed membership/presence filters in writes | Computed predicates in mutation subqueries | Use a declared-column predicate in the write's subquery body | Refused |
 | Scalar subqueries | Scalar aggregate or named `SELECT`. Multi-row scalar input can raise | Scoped aggregate reads. SQLite takes the first row of a general scalar query, so admitting one requires a cardinality proof or explicit enforcement | Aggregate scalar subset available |
-| `withCte()` and derived joins | `WITH name AS (SELECT …)` with CTE output names | One ordinary named SELECT and a receiver with named outputs. Joins may read named outputs in admitted positions | Single binding available |
+| `withCte()` and derived joins | `WITH name AS (SELECT …)` with CTE output names | Chains of typed named reads and sources, with qualified named outputs in ordinary INNER and LEFT JOINs | Available for admitted reads |
 | JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |
-| Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite supports hints, whose forcing/evaluation semantics require a separate check | Refused |
+| Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite's native materialization hints on a named SELECT or typed source | Available |
 | Recursive queries, paths, cycles, depth | `WITH RECURSIVE`, `CYCLE`, path tracking | Recursive CTE with a represented visited path and proven NULL/cycle behavior | Refused |
 | Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads |
 | To-one LATERAL hint with equivalent JOIN output | LEFT JOIN LATERAL with dotted fields | LEFT JOIN preserves the root and dotted fields. A zero limit produces a null child | Available for equivalent to-one requests |
@@ -1279,7 +1315,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `ON CONSTRAINT name` conflict targeting | `ON CONFLICT ON CONSTRAINT name` | Resolve declared identity to a SQLite conflict key where unambiguous. SQLite lacks the PostgreSQL name syntax | Refused |
 | `.upsert().from(...)` with a named SELECT or batch source | INSERT from a query or batch with conflict clause | Typed assignment and a duplicate-key check for `DO UPDATE` proposals | Available for admitted sources |
 | `batchValues()` root and joined source | Typed batch source using `unnest` and ordinality | Typed `json_each` rows and bigint ordinality | Available for portable scalar types |
-| `withCte().fromUnnest()` | A CTE from typed arrays, with optional indexed staging | Use `batchValues()` for large writes | Not yet |
+| `withCte().fromUnnest()` | A CTE from typed arrays, with optional indexed staging | Named typed `json_each` rows for reads, inserts and upserts | Available for portable scalar types. `withIndex()` is not yet available |
 
 ### Transactions and connections
 

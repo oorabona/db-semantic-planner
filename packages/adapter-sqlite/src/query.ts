@@ -9,6 +9,7 @@ import {
 	funcCall,
 	queryLocal,
 	sqlColumnRef,
+	sqlResTarget,
 	unwrapIssuedParamIntent,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
@@ -37,6 +38,7 @@ import {
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
 	type SelectExecution,
+	type UnnestCteIntent,
 	type WindowIntent,
 } from '@dbsp/types';
 import type {
@@ -54,7 +56,11 @@ import {
 	sqliteAggregateName,
 	sqliteDecimalAggregateName,
 } from './aggregate-read.js';
-import { compileSqliteBatchRange, sqliteBatchFields } from './batch.js';
+import {
+	compileSqliteBatchRange,
+	compileSqliteBatchSelect,
+	sqliteBatchFields,
+} from './batch.js';
 import {
 	hasResolvedComputedValue,
 	isComputedReadFunction,
@@ -1029,6 +1035,7 @@ function checkReadConditions(
 	recordComputedRange: (range: ResolvedRange) => void,
 	decimalReads: boolean,
 	decimalWhere: boolean,
+	bindings: ReadonlyMap<string, ReadBinding> | undefined,
 ): ReadonlyMap<string, ResolvedRange> {
 	const ranges = new Map<string, ResolvedRange>();
 	if (!execution) return ranges;
@@ -1043,7 +1050,11 @@ function checkReadConditions(
 		decimalWhere,
 	};
 	for (const join of execution.joins) {
-		if (join.range.source !== 'declared' && join.kind !== 'values')
+		if (
+			join.range.source !== 'declared' &&
+			join.kind !== 'values' &&
+			!bindings?.has(join.range.table)
+		)
 			deferredRead('Join on a query-local range');
 		addQualifier(ranges, join.range);
 		const path = join.path?.hops.at(-1);
@@ -1814,10 +1825,12 @@ type ReadBinding = {
 	readonly outputs: ReadonlyMap<string, NamedReadOutput>;
 };
 
-function sqliteBatchBinding(batch: BatchValuesJoinPayload): ReadBinding {
-	const columns = sqliteBatchFields(batch).map(({ column }) => column);
+function bindingFromColumns(
+	name: string,
+	columns: readonly ColumnIR[],
+): ReadBinding {
 	return {
-		table: { name: batch.alias, columns },
+		table: { name, columns },
 		outputs: new Map(
 			columns.map((column) => [
 				column.name,
@@ -1831,6 +1844,54 @@ function sqliteBatchBinding(batch: BatchValuesJoinPayload): ReadBinding {
 	};
 }
 
+function sqliteBatchBinding(batch: BatchValuesJoinPayload): ReadBinding {
+	return bindingFromColumns(
+		batch.alias,
+		sqliteBatchFields(batch).map(({ column }) => column),
+	);
+}
+
+function sqliteUnnestBatch(cte: UnnestCteIntent): BatchValuesJoinPayload {
+	if (cte.indexColumn !== undefined)
+		deferredRead(
+			'withIndex() on a typed named source',
+			'Supply a typed ordinal column.',
+		);
+	const columns = Object.keys(cte.columns);
+	if (columns.length === 0)
+		throw new InvalidOperationError(
+			'withCte',
+			`fromUnnest CTE "${cte.name}" has no columns.`,
+		);
+	const data = columns.map((column) => {
+		const cells = cte.columns[column];
+		if (!Array.isArray(cells))
+			throw new InvalidOperationError(
+				'withCte',
+				`Column "${column}" of fromUnnest CTE "${cte.name}" must be an array.`,
+			);
+		return cells;
+	});
+	if (data.some((cells) => cells.length !== data[0]?.length))
+		throw new InvalidOperationError(
+			'withCte',
+			`fromUnnest CTE "${cte.name}" needs arrays of equal length.`,
+		);
+	const types = columns.map((column) => {
+		const type =
+			cte.types && Object.hasOwn(cte.types, column)
+				? cte.types[column]
+				: undefined;
+		if (typeof type !== 'string' || !type.trim())
+			throw new InvalidOperationError(
+				'withCte',
+				`Column "${column}" needs a declared source type.`,
+			);
+		return type;
+	});
+	return { alias: cte.name, columns, data, types, ordinality: false };
+}
+
 function prepareSqliteRead(
 	plan: PlanReport,
 	deps: AdapterCompilerDeps,
@@ -1842,10 +1903,12 @@ function prepareSqliteRead(
 		decimalReads = true,
 		decimalWhere = decimalReads,
 		ordinaryIncludes = false,
+		expandReceiverWildcard = false,
 	}: {
 		readonly decimalReads?: boolean;
 		readonly decimalWhere?: boolean;
 		readonly ordinaryIncludes?: boolean;
+		readonly expandReceiverWildcard?: boolean;
 	} = {},
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
 	const { intent, execution } = plan;
@@ -1878,9 +1941,10 @@ function prepareSqliteRead(
 	const table = local ? binding?.table : deps.model.getTable(plan.rootTable);
 	if (!table) deferredRead(`Read of undeclared source "${plan.rootTable}"`);
 	const bindingOutput = (range: ResolvedRange, field: string) =>
-		(batchBindings.get(range.id) ?? bindings?.get(range.table))?.outputs.get(
-			field,
-		);
+		(
+			batchBindings.get(range.id) ??
+			(range.source === 'local' ? bindings?.get(range.table) : undefined)
+		)?.outputs.get(field);
 	const localColumn: NonNullable<CompilerDialect['localColumn']> = (
 		source,
 		field,
@@ -1965,6 +2029,7 @@ function prepareSqliteRead(
 		(range) => computedRanges.add(range.id),
 		decimalReads,
 		decimalWhere,
+		bindings,
 	);
 	const scalars = new Map<string, ColumnIR>();
 	const selected = targetIntent.select;
@@ -1998,7 +2063,7 @@ function prepareSqliteRead(
 			qualifier === undefined &&
 			execution?.joins.some(
 				({ range }) =>
-					batchBindings.get(range.id)?.outputs.has(field) ||
+					bindingOutput(range, field) !== undefined ||
 					(range.source === 'declared' &&
 						deps.declaredNames?.column(range.table, field) !== undefined),
 			)
@@ -2020,9 +2085,14 @@ function prepareSqliteRead(
 		const range = ranges.get(foldSqliteIdentifier(qualifier));
 		if (!range)
 			return deferredRead(`Reference to unknown qualifier "${qualifier}"`);
+		const output = bindingOutput(range, field);
+		const source =
+			output?.column ?? resolveColumn({ kind: 'column', column: field, range });
 		return {
-			column: resolveColumn({ kind: 'column', column: field, range }),
+			column: source,
 			sourceTable: range.table,
+			...(output?.js && { js: output.js }),
+			...(output?.inlineJsonb && { inlineJsonb: true }),
 		};
 	};
 	for (const value of [intent.limit, intent.offset]) {
@@ -2244,7 +2314,31 @@ function prepareSqliteRead(
 			},
 			render(node, parameters = []) {
 				if (!('SelectStmt' in node)) return deferredRead('Derived read');
-				const statement = node.SelectStmt;
+				const statement =
+					expandReceiverWildcard && binding && node.SelectStmt.targetList
+						? {
+								...node.SelectStmt,
+								targetList: node.SelectStmt.targetList.flatMap((target) => {
+									const fields = referenceFields(
+										'ResTarget' in target ? target.ResTarget.val : undefined,
+									);
+									const field = fields?.at(-1);
+									const source = outputName(fields?.at(-2));
+									if (
+										!field ||
+										!('A_Star' in field) ||
+										(source !== rootQualifier &&
+											(source !== undefined || ranges.size > 1))
+									)
+										return [target];
+									return Array.from(binding.outputs.keys(), (name) =>
+										sqlResTarget(
+											sqlColumnRef(queryLocal(name), queryLocal(rootQualifier)),
+										),
+									);
+								}),
+							}
+						: node.SelectStmt;
 				const checkGrouped = aggregateRead
 					? groupedColumns(
 							statement.groupClause ?? [],
@@ -2506,18 +2600,8 @@ export function compileSqliteCteRead<T>(
 	projection: SqliteReadProjection;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
-	const cte = intent.ctes[0];
-	if (
-		intent.ctes.length !== 1 ||
-		cte?.kind !== 'simpleCte' ||
-		cte.materialized !== undefined
-	)
-		deferredRead(
-			'Common table expression',
-			'Use one ordinary named SELECT without a materialization option.',
-		);
 	const deps = compilerDeps(options);
-	const prepared = prepareSqliteNamedReads(deps, intent.ctes, false);
+	const prepared = prepareSqliteNamedReads(deps, intent.ctes);
 	const envelope = compileCteQueryEnvelope<T>(
 		intent,
 		options,
@@ -2534,7 +2618,6 @@ export function compileSqliteCteRead<T>(
 export function prepareSqliteNamedReads(
 	deps: AdapterCompilerDeps,
 	ctes: CteQueryIntent['ctes'],
-	allowJoinedProducers: boolean,
 	wildcardHint?: (name: string) => string | undefined,
 	decimalReads = true,
 	decimalWhere = decimalReads,
@@ -2545,11 +2628,7 @@ export function prepareSqliteNamedReads(
 } {
 	const names = new Set<string>();
 	for (const cte of ctes) {
-		if (cte.kind !== 'simpleCte' || cte.materialized !== undefined)
-			deferredRead(
-				'Common table expression',
-				'Use an ordinary named SELECT without a materialization option.',
-			);
+		if (cte.kind === 'rawCte') deferredRead('Authored recursive CTE');
 		const folded = foldSqliteIdentifier(cte.name);
 		if (names.has(folded))
 			deferredRead(
@@ -2557,6 +2636,7 @@ export function prepareSqliteNamedReads(
 				'Choose a distinct name for each CTE.',
 			);
 		names.add(folded);
+		if (cte.kind === 'unnestCte') continue;
 		const select = cte.query.select;
 		if (
 			!select ||
@@ -2578,6 +2658,27 @@ export function prepareSqliteNamedReads(
 	return {
 		deps: {
 			...deps,
+			compileUnnestSource(cte, parameter) {
+				const { statement, params, fields } = compileSqliteBatchSelect(
+					sqliteUnnestBatch(cte),
+					parameter,
+				);
+				const columns = fields.map(({ column }) => column);
+				bindings.set(cte.name, bindingFromColumns(cte.name, columns));
+				return {
+					statement,
+					parameters: params,
+					declaredOutputs: columns.map(({ name, originalDbType }) => ({
+						outputKey: name,
+						source: {
+							kind: 'expression',
+							reason: 'fromUnnest output',
+							...(originalDbType && { declaredType: originalDbType }),
+						},
+						shape: { kind: 'scalar', cardinality: 'one' },
+					})),
+				};
+			},
 			prepareRead: (read, enclosingDialect) =>
 				prepareSqliteRead(
 					read,
@@ -2601,7 +2702,11 @@ export function prepareSqliteNamedReads(
 						}
 					},
 					enclosingDialect,
-					{ decimalReads, decimalWhere },
+					{
+						decimalReads,
+						decimalWhere,
+						expandReceiverWildcard: read === receiver,
+					},
 				),
 		},
 		checkPlan(report: PlanReport, name: string | undefined) {
@@ -2618,11 +2723,6 @@ export function prepareSqliteNamedReads(
 			if (name === undefined) {
 				receiver = report;
 			} else {
-				if (!allowJoinedProducers && report.execution?.joins.length)
-					deferredRead(
-						'Join in a named read producer',
-						'Select from one declared table.',
-					);
 				producers.set(report, name);
 			}
 		},

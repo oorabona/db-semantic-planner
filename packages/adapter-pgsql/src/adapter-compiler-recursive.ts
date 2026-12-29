@@ -875,14 +875,23 @@ export function compileCteQueryEnvelope<T = unknown>(
 			// Unnest-backed CTE: its counter starts after the earlier CTEs' parameters
 			const beforeUnnestParamCount = state.parameters.length;
 			state.paramIndex = allCteParams.length;
-			const { node, declaredOutputs } = buildUnnestCte(
-				cte,
-				state,
-				assignmentSource?.name === cte.name
-					? assignmentSource.inputs
-					: undefined,
-			);
-			const cteParams = state.parameters.slice(beforeUnnestParamCount);
+			const source = deps.compileUnnestSource?.(cte, allCteParams.length + 1);
+			const { node, declaredOutputs } = source
+				? {
+						node: commonTableExpression(emittedCteName, source.statement, {
+							materialized: cte.materialized,
+						}),
+						declaredOutputs: source.declaredOutputs,
+					}
+				: buildUnnestCte(
+						cte,
+						state,
+						assignmentSource?.name === cte.name
+							? assignmentSource.inputs
+							: undefined,
+					);
+			const cteParams =
+				source?.parameters ?? state.parameters.slice(beforeUnnestParamCount);
 			allCteParams.push(...cteParams);
 			cteNodes.push(node);
 			cteProjectionByName.set(

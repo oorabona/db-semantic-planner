@@ -275,17 +275,11 @@ function compileSqliteSelectWrite(
 			},
 		},
 	);
-	if (intent.ctes?.some((cte) => cte.kind === 'unnestCte'))
-		throw new InvalidOperationError(
-			operation,
-			'A fromUnnest() CTE is not supported on SQLite. Use from(batchValues(...)) for a large typed write.',
-		);
 	const named =
 		intent.ctes &&
 		prepareSqliteNamedReads(
 			deps,
 			intent.ctes,
-			true,
 			(name) => {
 				if (name !== intent.select.from) return;
 				const fields = intent.columns.map((field) => {

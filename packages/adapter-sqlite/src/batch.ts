@@ -131,13 +131,12 @@ function transportCell(value: SqliteValue): string | number | null {
 	return typeof value === 'bigint' ? String(value) : value;
 }
 
-function sqliteJsonBatchRange(
+function sqliteJsonBatchSelect(
 	fields: readonly BatchField[],
 	rows: readonly (readonly SqliteValue[])[],
-	alias: string,
 	parameter: number,
 	ordinality = false,
-): { rangeFunction: SqlNode; params: readonly unknown[] } {
+): { statement: SqlNode; params: readonly unknown[] } {
 	const input = queryLocal('__dbsp_batch_rows');
 	const row = sqlColumnRef(queryLocal('value'), input);
 	const targets = fields.map(({ column, type }, index) => {
@@ -177,25 +176,48 @@ function sqliteJsonBatchRange(
 		],
 	});
 	return {
-		rangeFunction: {
-			RangeSubselect: { subquery, alias: { aliasname: queryLocal(alias) } },
-		},
+		statement: subquery,
 		params: [JSON.stringify(rows.map((cells) => cells.map(transportCell)))],
+	};
+}
+
+export function compileSqliteBatchSelect(
+	batch: BatchValuesJoinPayload,
+	parameter: number,
+) {
+	const fields = sqliteBatchFields(batch);
+	const valueFields = fields.slice(0, batch.columns.length);
+	const length = batchRowCount(batch);
+	const rows = Array.from({ length }, (_, row) =>
+		valueFields.map((field, column) =>
+			encodeRangeCell(field, batch.data[column]?.[row]),
+		),
+	);
+	return {
+		...sqliteJsonBatchSelect(valueFields, rows, parameter, batch.ordinality),
+		fields,
+	};
+}
+
+function asBatchRange(
+	selection: ReturnType<typeof sqliteJsonBatchSelect>,
+	alias: string,
+): { rangeFunction: SqlNode; params: readonly unknown[] } {
+	return {
+		rangeFunction: {
+			RangeSubselect: {
+				subquery: selection.statement,
+				alias: { aliasname: queryLocal(alias) },
+			},
+		},
+		params: selection.params,
 	};
 }
 
 export const compileSqliteBatchRange: NonNullable<
 	CompilerDialect['compileBatchRange']
-> = (batch, alias, parameter) => {
-	const fields = sqliteBatchFields(batch).slice(0, batch.columns.length);
-	const length = batchRowCount(batch);
-	const rows = Array.from({ length }, (_, row) =>
-		fields.map((field, column) =>
-			encodeRangeCell(field, batch.data[column]?.[row]),
-		),
-	);
-	return sqliteJsonBatchRange(fields, rows, alias, parameter, batch.ordinality);
-};
+> = (batch, alias, parameter) =>
+	asBatchRange(compileSqliteBatchSelect(batch, parameter), alias);
 
 export function compileSqliteUpdateRange(
 	columns: readonly ColumnIR[],
@@ -254,5 +276,5 @@ export function compileSqliteUpdateRange(
 		seen.set(key, row);
 		return cells;
 	});
-	return sqliteJsonBatchRange(fields, rows, alias, parameter);
+	return asBatchRange(sqliteJsonBatchSelect(fields, rows, parameter), alias);
 }
