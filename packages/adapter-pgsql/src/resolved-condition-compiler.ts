@@ -261,11 +261,30 @@ function physicalReadAuthority(
 	};
 }
 
+function readModelAuthority(
+	declared: ModelIR | undefined,
+	current: ModelIR | undefined,
+	schemaName: string | undefined,
+	dbCasing: DbCasing,
+	dialect: CompilerContext['compilerDialect'],
+) {
+	if (declared === undefined || declared === current) return;
+	const identity = dialect?.readModelIdentity;
+	if (
+		identity &&
+		current !== undefined &&
+		identity(declared) === identity(current)
+	)
+		return;
+	return physicalReadAuthority(declared, schemaName, dbCasing);
+}
+
 function issuedReadAuthority(
 	value: object,
 	model: ModelIR | undefined,
 	schemaName: string | undefined,
 	dbCasing: DbCasing = 'preserve',
+	dialect?: CompilerContext['compilerDialect'],
 ) {
 	const issued = getRelationalReadPolicy(value);
 	if (issued === undefined) return undefined;
@@ -279,8 +298,7 @@ function issuedReadAuthority(
 			'query composition',
 			'the issued builder adapter casing must match the statement adapter casing',
 		);
-	if (issued.model === model) return undefined;
-	return physicalReadAuthority(issued.model, schemaName, dbCasing);
+	return readModelAuthority(issued.model, model, schemaName, dbCasing, dialect);
 }
 
 export function withIssuedReadDeps(
@@ -292,6 +310,7 @@ export function withIssuedReadDeps(
 		deps.model,
 		deps.schemaName,
 		deps.dbCasing,
+		deps.compilerDialect,
 	);
 	return authority === undefined
 		? deps
@@ -305,16 +324,14 @@ export function withReadModel(
 	deps: AdapterCompilerDeps,
 	model: ModelIR | undefined,
 ): AdapterCompilerDeps {
-	return model === undefined || model === deps.model
-		? deps
-		: {
-				...deps,
-				...physicalReadAuthority(
-					model,
-					deps.schemaName,
-					deps.dbCasing ?? 'preserve',
-				),
-			};
+	const authority = readModelAuthority(
+		model,
+		deps.model,
+		deps.schemaName,
+		deps.dbCasing ?? 'preserve',
+		deps.compilerDialect,
+	);
+	return authority === undefined ? deps : { ...deps, ...authority };
 }
 
 /**
@@ -325,13 +342,14 @@ function declaringContext(
 	read: ResolvedColumnOperand | ResolvedRelationPredicate,
 	ctx: CompilerContext,
 ): CompilerContext {
-	const model = getDeclaringModel(read);
-	return model === undefined || model === ctx.model
-		? ctx
-		: {
-				...ctx,
-				...physicalReadAuthority(model, ctx.schema, ctx.dbCasing ?? 'preserve'),
-			};
+	const authority = readModelAuthority(
+		getDeclaringModel(read),
+		ctx.model,
+		ctx.schema,
+		ctx.dbCasing ?? 'preserve',
+		ctx.compilerDialect,
+	);
+	return authority === undefined ? ctx : { ...ctx, ...authority };
 }
 
 function address(
@@ -976,6 +994,7 @@ function compileResolvedSubqueryBodyUnchecked(
 		ctx.model,
 		ctx.schema,
 		ctx.dbCasing,
+		ctx.compilerDialect,
 	);
 	if (authority !== undefined)
 		ctx = {

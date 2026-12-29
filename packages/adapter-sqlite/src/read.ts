@@ -28,6 +28,7 @@ import {
 	type SqliteColumnType,
 } from './values/column-type.js';
 import { encodeSqliteValue, type SqliteValue } from './values/encode.js';
+import { sqliteEnumType, withSqliteEnum } from './values/enum.js';
 import { decodeSqliteJson, isWellFormedText } from './values/json.js';
 
 type NamedOutput = {
@@ -126,24 +127,28 @@ export type SqliteWildcardGuard = SqliteOutputLayout<
 export function captureSqliteMutationProjection(
 	projection: SqliteReadProjection,
 ): SqliteReadProjection {
-	const captureColumn = (column: ColumnIR): ColumnIR => ({
-		name: column.name,
-		type: column.type,
-		nullable: column.nullable,
-		...(column.js !== undefined && { js: column.js }),
-		...(column.originalDbType !== undefined && {
-			originalDbType: column.originalDbType,
-		}),
-		...(column.originalDbTypeSchema !== undefined && {
-			originalDbTypeSchema: column.originalDbTypeSchema,
-		}),
-		...(column.originalDbTypeSchemaScope !== undefined && {
-			originalDbTypeSchemaScope: column.originalDbTypeSchemaScope,
-		}),
-		...(column.originalDbTypeKind !== undefined && {
-			originalDbTypeKind: column.originalDbTypeKind,
-		}),
-	});
+	const captureColumn = (column: ColumnIR): ColumnIR => {
+		const writable: ColumnIR = {
+			name: column.name,
+			type: column.type,
+			nullable: column.nullable,
+			...(column.js !== undefined && { js: column.js }),
+			...(column.originalDbType !== undefined && {
+				originalDbType: column.originalDbType,
+			}),
+			...(column.originalDbTypeSchema !== undefined && {
+				originalDbTypeSchema: column.originalDbTypeSchema,
+			}),
+			...(column.originalDbTypeSchemaScope !== undefined && {
+				originalDbTypeSchemaScope: column.originalDbTypeSchemaScope,
+			}),
+			...(column.originalDbTypeKind !== undefined && {
+				originalDbTypeKind: column.originalDbTypeKind,
+			}),
+		};
+		const definition = sqliteEnumType(column);
+		return definition ? withSqliteEnum(writable, definition) : writable;
+	};
 	return {
 		table: {
 			name: projection.table.name,

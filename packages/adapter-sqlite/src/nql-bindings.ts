@@ -28,6 +28,7 @@ import {
 import { sqliteBindingCells } from './read.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import type { SqliteValue } from './values/encode.js';
+import { bindSqliteEnum } from './values/enum.js';
 
 const materialized = Symbol('SQLite materialized NQL binding');
 type MaterializedBinding = {
@@ -61,7 +62,7 @@ function bindingColumn(
 					?.columns.find(({ name }) => name === source.column)
 			: undefined;
 	return {
-		...original,
+		...(original && bindSqliteEnum(original, model.enums, false)),
 		name,
 		type: info.type,
 		nullable: true,

@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { ModelIRImpl } from '@dbsp/core';
 import type {
 	ColumnIR,
+	EnumIR,
 	ForeignKeyIR,
 	IndexIR,
 	ModelIR,
@@ -10,6 +11,7 @@ import type {
 } from '@dbsp/types';
 import { prepareSqliteMetadata } from '../metadata-statement.js';
 import { classifySqliteColumn } from '../values/column-type.js';
+import { enumDeclaration } from '../values/enum.js';
 import { readDefault } from './defaults.js';
 import {
 	keySignature,
@@ -20,7 +22,12 @@ import {
 	type SqliteSchemaOptions,
 	sqliteName,
 } from './sql.js';
-import { columnStorage, guardName, readColumnType } from './storage.js';
+import {
+	columnStorage,
+	guardName,
+	readColumnType,
+	readEnumCheck,
+} from './storage.js';
 
 export interface TableRow {
 	readonly name: string;
@@ -81,6 +88,8 @@ export interface SqliteTableFacts {
 	>;
 	readonly storageChecks: ReadonlyMap<string, string>;
 	readonly anonymousChecks: ReadonlySet<string>;
+	/** Absent when the table's enum declarations could not be inspected. */
+	readonly enumColumns?: ReadonlyMap<string, EnumIR>;
 	readonly rowidGeneration?: 'rowid' | 'autoincrement';
 }
 
@@ -96,6 +105,7 @@ export interface SqliteCatalogueObject {
 	readonly type: 'table' | 'view' | 'index';
 	readonly name: string;
 	readonly table: string;
+	readonly nativeTableKind?: 'virtual' | 'shadow';
 }
 
 const SAVEPOINT = 'dbsp_introspect_schema';
@@ -225,9 +235,15 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 		]);
 	}
 	const nativeTables = pragma<TableRow>(database, 'table_list');
+	const nativeKinds = new Map(
+		nativeTables?.map(({ name, type }) => [name, type]),
+	);
 	const tables = new Map<string, TableIR>();
 	const keyTables = new Map<string, TableIR>();
 	const sqlite = new Map<string, SqliteTableFacts>();
+	const enums = new Map<string, EnumIR>();
+	const enumTables = new Map<string, Set<string>>();
+	const inconsistentEnums = new Set<string>();
 	if (nativeTables === undefined) {
 		for (const { name, type } of objects) {
 			if (type === 'table' && !sqliteName(name).startsWith('sqlite_'))
@@ -267,7 +283,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			warn('SQLite did not expose the column inventory');
 			continue;
 		}
-		const facts: SqliteTableFacts = {
+		let facts: SqliteTableFacts = {
 			strict: table.strict === 1,
 			withoutRowid: table.wr === 1,
 			sql: text,
@@ -305,6 +321,33 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			continue;
 		}
 		for (const { reason, object } of clauses.unread) warn(reason, object);
+		const enumColumns = readEnumColumns(nativeColumns, clauses, warn);
+		facts = {
+			...facts,
+			...(enumColumns && {
+				enumColumns: new Map(
+					[...enumColumns].map(([column, { definition }]) => [
+						column,
+						definition,
+					]),
+				),
+			}),
+		};
+		sqlite.set(table.name, facts);
+		for (const { definition } of enumColumns?.values() ?? []) {
+			const seen = enumTables.get(definition.name) ?? new Set<string>();
+			seen.add(table.name);
+			enumTables.set(definition.name, seen);
+			const previous = enums.get(definition.name);
+			if (previous === undefined) enums.set(definition.name, definition);
+			else if (
+				previous.values.length !== definition.values.length ||
+				previous.values.some(
+					(label, index) => label !== definition.values[index],
+				)
+			)
+				inconsistentEnums.add(definition.name);
+		}
 		for (const { object, policy, ignored } of clauses.conflictPolicies)
 			warn(
 				ignored === 'CHECK'
@@ -376,25 +419,41 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 				rowid &&
 				column.pk === 1 &&
 				clauses.autoincrement;
+			const observedEnum = enumColumns?.get(column.name);
+			const enumType = observedEnum?.definition;
 			const definition: ColumnIR = {
 				name: column.name,
 				...read,
+				...(enumType && {
+					originalDbType: enumDeclaration(enumType.name),
+					originalDbTypeSchemaScope: 'target',
+				}),
 				nullable: column.notnull === 0 && !(rowid && column.pk === 1),
 				...(generated && { autoIncrement: true }),
 				...(result.uniqueColumns.has(column.name) && { unique: true }),
 			};
 			try {
-				const type = classifySqliteColumn(definition);
-				const guard = columnStorage(type, column.name).guard;
-				if (guard !== undefined)
+				const storageType = enumType
+					? { kind: 'enum' as const, definition: enumType }
+					: classifySqliteColumn(definition);
+				const guard = columnStorage(storageType, column.name).guard;
+				if (observedEnum)
 					expectedGuards.set(
-						sqliteName(guardName(column.name)),
+						sqliteName(observedEnum.name),
+						observedEnum.expression,
+					);
+				else if (guard !== undefined)
+					expectedGuards.set(
+						sqliteName(guardName(column.name, storageType)),
 						`CHECK (${guard})`,
 					);
 				columns.push(
 					column.dflt_value === null
 						? definition
-						: { ...definition, default: readDefault(column.dflt_value, type) },
+						: {
+								...definition,
+								default: readDefault(column.dflt_value, storageType),
+							},
 				);
 			} catch (error) {
 				warn(
@@ -452,11 +511,21 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			if (!tables.has(references.table)) external.add(references.table);
 		tables.set(name, { ...table, foreignKeys });
 	}
+	for (const name of inconsistentEnums) {
+		enums.delete(name);
+		for (const table of enumTables.get(name) ?? []) {
+			warnings.push({
+				table,
+				object: name,
+				reason: 'SQLite enum CHECKs disagree on the ordered label list',
+			});
+		}
+	}
 	return Object.assign(
 		new ModelIRImpl(
 			tables,
 			new Map(),
-			undefined,
+			enums.size === 0 ? undefined : enums,
 			undefined,
 			undefined,
 			external,
@@ -464,13 +533,64 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 		{
 			sqlite,
 			warnings,
-			objects,
+			objects: objects.map((object): SqliteCatalogueObject => {
+				const nativeTableKind = nativeKinds.get(object.name);
+				return object.type === 'table' &&
+					(nativeTableKind === 'virtual' || nativeTableKind === 'shadow')
+					? { ...object, nativeTableKind }
+					: object;
+			}),
 			foreignKeyReferences,
 		},
 	);
 }
 
 type Warn = (reason: string, object?: string) => void;
+
+type ObservedEnumColumn = {
+	readonly name: string;
+	readonly expression: string;
+	readonly definition: EnumIR;
+};
+
+function readEnumColumns(
+	columns: readonly ColumnRow[],
+	{ checks, collatedColumns }: ReturnType<typeof readTableSql>,
+	warn: Warn,
+): Map<string, ObservedEnumColumn> | undefined {
+	const byName = new Map<string, number>();
+	for (const { name } of checks) {
+		if (name === undefined) continue;
+		const key = sqliteName(name);
+		byName.set(key, (byName.get(key) ?? 0) + 1);
+	}
+	const text = new Map(
+		columns
+			.filter(
+				({ name, type }) =>
+					sqliteName(type) === 'text' && !collatedColumns.has(sqliteName(name)),
+			)
+			.map(({ name }) => [sqliteName(name), name]),
+	);
+	const enums = new Map<string, ObservedEnumColumn>();
+	for (const check of checks) {
+		const match = readEnumCheck(check);
+		if (!check.name || !match) continue;
+		const column = text.get(sqliteName(match.column));
+		if (column === undefined) continue;
+		if (byName.get(sqliteName(check.name)) !== 1) return;
+		if (enums.has(column)) {
+			warn('SQLite column has more than one declared enum CHECK', column);
+			return;
+		}
+		enums.set(column, {
+			name: check.name,
+			expression: check.expression,
+			definition: match.definition,
+		});
+	}
+	return enums;
+}
 
 interface TableKeyFacts {
 	readonly columns: ReadonlyMap<string, string>;

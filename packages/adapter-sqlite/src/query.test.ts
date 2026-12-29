@@ -68,6 +68,264 @@ const nativeArrayRefusal = expect.objectContaining({
 		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
 });
 
+test('validates nominal enum predicates and uses rank to select written rows', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const definition = schema(
+		{
+			tasks: {
+				id: { type: 'integer', primaryKey: true },
+				phase: { type: 'text', dbType: { enum: 'status' } },
+				other: { type: 'text', dbType: { enum: 'other_status' } },
+				caption: 'text',
+			},
+		},
+		undefined,
+		undefined,
+		{
+			enums: {
+				status: ['queued', 'active', 'done'],
+				other_status: ['queued', 'active', 'done'],
+			},
+		},
+	);
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	database.exec(`INSERT INTO tasks VALUES
+		(1, 'active', 'active', 'active'),
+		(2, 'done', 'done', 'done'),
+		(3, 'queued', 'queued', 'queued')`);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+		unsupportedFeatures: 'error',
+	});
+	const prepare = vi.spyOn(database, 'prepare');
+	const tasks = orm.select('tasks');
+	await expect(tasks.where(eq('phase', 'Active')).all()).rejects.toThrow(
+		'a label declared by the enum',
+	);
+	await expect(
+		orm
+			.insert('tasks')
+			.values({ id: 4, phase: 'Active', other: 'active', caption: 'active' })
+			.execute(),
+	).rejects.toThrow('a label declared by the enum');
+	await expect(tasks.where(eq('phase', ref('other'))).all()).rejects.toThrow(
+		'different SQLite value types',
+	);
+	await expect(tasks.where(eq('caption', ref('phase'))).all()).rejects.toThrow(
+		'different SQLite value types',
+	);
+	await expect(tasks.where(inArray('phase', ['active'])).all()).rejects.toThrow(
+		'Enum membership',
+	);
+	await expect(
+		tasks.orderBy('phase').cursorPaginate({ limit: 1 }),
+	).rejects.toThrow('Cursor order by an enum');
+	const phases = tasks.columns(['phase']);
+	await expect(phases.unionAll(phases).orderBy('phase').all()).rejects.toThrow(
+		'Compound ordering of a declared enum',
+	);
+	await expect(
+		phases.distinctOn('phase').orderBy('phase').all(),
+	).rejects.toThrow('DISTINCT ON ordered by a declared enum');
+	expect(prepare).not.toHaveBeenCalled();
+	const literalComparison = tasks
+		.columns(['id'])
+		.where(gt('phase', literal('active')));
+	expect(await literalComparison.all()).toStrictEqual([{ id: 2 }]);
+	expect(literalComparison.dump()).toMatchObject({
+		sql: `SELECT "tasks"."id" FROM "main"."tasks" WHERE CASE "tasks"."phase" WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'done' THEN 2 END > CASE 'active' WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'done' THEN 2 END`,
+		params: [],
+	});
+	prepare.mockClear();
+	await expect(
+		tasks.where(gt('phase', literal('Active'))).all(),
+	).rejects.toThrow('a label declared by the enum');
+	expect(prepare).not.toHaveBeenCalled();
+
+	expect(
+		await tasks
+			.columns(['phase', count().as('n')])
+			.groupBy(['phase'])
+			.orderBy('phase')
+			.all(),
+	).toStrictEqual([
+		{ phase: 'queued', n: 1n },
+		{ phase: 'active', n: 1n },
+		{ phase: 'done', n: 1n },
+	]);
+
+	const update = orm
+		.update('tasks')
+		.set({ caption: 'selected' })
+		.where(gt('phase', 'active'))
+		.returning(['id']);
+	const dump = update.dump();
+	expect([dump.sql, dump.params]).toStrictEqual([
+		`UPDATE "main"."tasks" SET "caption" = $1 WHERE CASE "tasks"."phase" WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'done' THEN 2 END > CASE $2 WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'done' THEN 2 END RETURNING "tasks"."id" AS "id"`,
+		['selected', 'active'],
+	]);
+	expect(await update.execute()).toStrictEqual([{ id: 2 }]);
+	expect(
+		await tasks.columns(['id', 'caption']).orderBy('id').all(),
+	).toStrictEqual([
+		{ id: 1, caption: 'active' },
+		{ id: 2, caption: 'selected' },
+		{ id: 3, caption: 'queued' },
+	]);
+	const inserted = await orm
+		.insert('tasks')
+		.values([
+			{ id: 4, phase: 'done', other: 'active', caption: 'queued' },
+			{ id: 5, phase: 'queued', other: 'queued', caption: 'done' },
+		])
+		.returning(['id', 'phase'])
+		.execute();
+	expect(inserted.sort((a, b) => a.id - b.id)).toStrictEqual([
+		{ id: 4, phase: 'done' },
+		{ id: 5, phase: 'queued' },
+	]);
+});
+
+test('preserves ordinary scopes and captured labels in a model with a declared enum', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema(
+		{
+			nodes: { id, parent: { type: 'integer', nullable: true } },
+			tasks: {
+				phase: { type: 'text', dbType: { enum: 'status' }, primaryKey: true },
+				caption: 'text',
+			},
+		},
+		undefined,
+		undefined,
+		{ enums: { status: ['queued', 'active', 'done'] } },
+	);
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	database.exec(`
+		INSERT INTO nodes VALUES (1, NULL), (2, 1);
+		INSERT INTO tasks VALUES ('queued', 'first'), ('done', 'later');
+	`);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const nodes = orm.select('nodes');
+	expect(
+		await nodes
+			.columns(['id'])
+			.where(existsSubquery(nodes.where(eq('id', 1))))
+			.orderBy('id')
+			.all(),
+	).toStrictEqual([{ id: 1 }, { id: 2 }]);
+	expect(
+		await orm
+			.recursive('walk', {
+				base: nodes.where(eq('id', 1)).columns(['id']),
+				step: nodes
+					.join('walk', {
+						as: 'previous',
+						on: eq('nodes.parent', exprRef('previous.id')),
+					})
+					.columns([exprRef('nodes.id').as('id')]),
+			})
+			.columns(['id'])
+			.orderBy('id')
+			.all(),
+	).toStrictEqual([{ id: 1 }, { id: 2 }]);
+
+	expect(
+		await orm.nql`
+		tasks | select phase, caption | order by phase | bind saved
+		update tasks set phase = 'active' where phase = 'done' | select phase | bind written
+		saved | select phase, caption
+	`.all(),
+	).toStrictEqual([
+		{ phase: 'queued', caption: 'first' },
+		{ phase: 'done', caption: 'later' },
+	]);
+	await orm
+		.upsert('tasks')
+		.values([
+			{ phase: 'queued', caption: 'next' },
+			{ phase: 'active', caption: 'now' },
+		])
+		.onConflict(['phase'])
+		.doUpdate()
+		.execute();
+	expect(await orm.select('tasks').orderBy('phase').all()).toStrictEqual([
+		{ phase: 'queued', caption: 'next' },
+		{ phase: 'active', caption: 'now' },
+	]);
+});
+
+test('uses the declaring enum model for issued reads and write predicates', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const archive = `archived_tasks_${'n'.repeat(60)}` as const;
+	const shortArchive = archive.slice(0, 63);
+	const id = { type: 'integer', primaryKey: true } as const;
+	const phase = { type: 'text', dbType: { enum: 'status' } } as const;
+	const definition = schema(
+		{ tasks: { id, phase }, history: { id, phase }, [archive]: { id } },
+		undefined,
+		undefined,
+		{ enums: { status: ['queued', 'active', 'held', 'done'] } },
+	);
+	for (const sql of generateDDL(definition.model)) database.exec(sql);
+	database.exec(`
+		CREATE TABLE "${shortArchive}" (id INTEGER PRIMARY KEY);
+		INSERT INTO "${shortArchive}" VALUES (1);
+		INSERT INTO tasks VALUES (1, 'active');
+		INSERT INTO history VALUES (1, 'held'), (2, 'queued');
+	`);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const update = orm
+		.update('tasks')
+		.set({ phase: 'done' })
+		.where(existsSubquery(orm.select(archive).where(eq('id', 1))))
+		.returning(['id', 'phase']);
+	expect(await update.execute()).toStrictEqual([]);
+	expect(await orm.select('tasks').all()).toStrictEqual([
+		{ id: 1, phase: 'active' },
+	]);
+	const alias =
+		'archived_tasks_nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn_sq';
+	expect(update.dump()).toMatchObject({
+		sql: `UPDATE "main"."tasks" SET "phase" = $1 WHERE EXISTS (SELECT 1 FROM "main"."${archive}" AS "${alias}" WHERE "${alias}"."id" = $2) RETURNING "tasks"."id" AS "id", "tasks"."phase" AS "phase"`,
+		params: ['done', 1n],
+	});
+
+	const history = orm.select('history').where(gt('phase', 'active'));
+	const cte = orm
+		.withCte('picked')
+		.as(history.columns(['phase']))
+		.query((base) => base.select('picked').columns(['phase']));
+	const rank = {
+		column: `CASE "history"."phase" WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'held' THEN 2 WHEN 'done' THEN 3 END`,
+		value: `CASE $1 WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'held' THEN 2 WHEN 'done' THEN 3 END`,
+	};
+	expect(await cte.all()).toStrictEqual([{ phase: 'held' }]);
+	expect(cte.dump()).toMatchObject({
+		sql: `WITH "picked" AS (SELECT "history"."phase" FROM "main"."history" WHERE ${rank.column} > ${rank.value}) SELECT "picked"."phase" FROM "picked"`,
+		params: ['active'],
+	});
+	const scalar = orm
+		.select('tasks')
+		.columns([history.columns(['id']).limit(1).asExpr('found')]);
+	expect(await scalar.all()).toStrictEqual([{ found: 1 }]);
+	expect(scalar.dump()).toMatchObject({
+		sql: `SELECT (SELECT "history"."id" FROM "main"."history" WHERE ${rank.column} > ${rank.value} LIMIT 1) AS "found" FROM "main"."tasks"`,
+		params: ['active'],
+	});
+});
+
 test('plans issued reads through SQLite with their captured binding values', async (test) => {
 	const database = new DatabaseSync(':memory:', { readBigInts: true });
 	test.onTestFinished(() => database.close());
@@ -5421,7 +5679,7 @@ test('requires a complete and safely encoded conflict target before preparing SQ
 					.doUpdate({ note: 'Updated' })
 					.execute(),
 			).rejects.toThrow(
-				'Multiple DO UPDATE rows require integer, text or UUID conflict keys.',
+				'Multiple DO UPDATE rows require integer, text, UUID, or declared enum conflict keys.',
 			);
 			expect(prepare).not.toHaveBeenCalled();
 		} finally {

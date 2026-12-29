@@ -1,14 +1,48 @@
-import type { ColumnIR } from '@dbsp/types';
+import type { ColumnIR, EnumIR } from '@dbsp/types';
 import type { SqliteColumnType } from '../values/column-type.js';
-import { quoteIdentifier, sqliteName } from './sql.js';
+import { validSqliteEnum } from '../values/enum.js';
+import {
+	type ObservedCheck,
+	quoteIdentifier,
+	quoteText,
+	readCheckTextList,
+	sqliteName,
+} from './sql.js';
 
 interface Storage {
 	readonly declaration: string;
 	readonly guard?: string;
 }
 
-export function guardName(column: string): string {
+export function guardName(column: string, type?: SqliteColumnType): string {
+	if (type?.kind === 'enum') {
+		const encodeName = (name: string) =>
+			name.replaceAll('%', '%25').replaceAll(':', '%3A');
+		return `dbsp_enum:${encodeName(type.definition.name)}:${encodeName(column)}`;
+	}
 	return `dbsp_${column}_type`;
+}
+
+export function readEnumCheck(
+	check: ObservedCheck,
+): { column: string; definition: EnumIR } | undefined {
+	if (check.originalExpression !== undefined) return;
+	const parts = /^dbsp_enum:([^:]+):([^:]+)$/.exec(check.name ?? '');
+	if (!parts) return;
+	const decode = (value: string) =>
+		value.replace(/%25|%3A/g, (code) => (code === '%25' ? '%' : ':'));
+	const name = decode(parts[1] ?? '');
+	const column = decode(parts[2] ?? '');
+	const values = readCheckTextList(check.expression, column);
+	if (values === undefined) return;
+	const definition = { name, values };
+	if (!validSqliteEnum(definition)) return;
+	const type = { kind: 'enum', definition } as const;
+	if (
+		guardName(column, type) === check.name &&
+		`CHECK (${columnStorage(type, column).guard})` === check.expression
+	)
+		return { column, definition };
 }
 
 export function columnStorage(type: SqliteColumnType, name: string): Storage {
@@ -40,6 +74,11 @@ export function columnStorage(type: SqliteColumnType, name: string): Storage {
 						`varchar(${type.maxLength})`,
 						`${is('text')} AND instr(${column}, char(0)) = 0 AND length(${column}) <= ${type.maxLength}`,
 					);
+		case 'enum':
+			return {
+				declaration: 'TEXT',
+				guard: `${column} IN (${type.definition.values.map(quoteText).join(', ')})`,
+			};
 		case 'float':
 			return guarded(
 				'REAL',

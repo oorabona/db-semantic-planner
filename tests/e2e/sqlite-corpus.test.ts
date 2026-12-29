@@ -80,6 +80,114 @@ import { closeTestDb, getTestPool } from './testkit/index.js';
 
 afterAll(closeTestDb);
 
+it('preserves declared enum order and comparisons in PostgreSQL and SQLite', async () => {
+	const postgres = await (await getTestPool()).connect();
+	onTestFinished(() => postgres.release(true));
+	const sqlite = openSqliteDatabase();
+	onTestFinished(() => sqlite.close());
+	const definition = schema(
+		{
+			tasks: {
+				id: { type: 'integer', primaryKey: true },
+				phase: { type: 'text', dbType: { enum: 'status' }, nullable: true },
+			},
+		},
+		undefined,
+		undefined,
+		{ enums: { status: ['queued', 'active', 'done', "a'b", '00', 'étude'] } },
+	);
+	await postgres.query(`
+		CREATE TEMP TABLE enum_session (id INT);
+		CREATE TYPE pg_temp.status AS ENUM ('queued', 'active', 'done', 'a''b', '00', 'étude');
+		CREATE TEMP TABLE tasks (id INT PRIMARY KEY, phase pg_temp.status);
+	`);
+	for (const sql of generateDDL(definition.model)) sqlite.exec(sql);
+	const seed =
+		"INSERT INTO tasks VALUES (1,'active'),(2,'done'),(3,'queued'),(4,NULL),(5,'a''b'),(6,'étude'),(7,'00');";
+	await postgres.query(seed);
+	sqlite.exec(seed);
+	const caseLabels =
+		"WHEN 'queued' THEN 0 WHEN 'active' THEN 1 WHEN 'done' THEN 2 WHEN 'a''b' THEN 3 WHEN '00' THEN 4 WHEN 'étude' THEN 5 END";
+	for (const [namespace, adapter] of [
+		[
+			'pg_temp',
+			createPgAdapter(postgres, {
+				borrowedClient: true,
+				schemaName: 'pg_temp',
+			}),
+		],
+		['main', createSqliteAdapter(sqlite)],
+	] as const) {
+		const orm = createOrm({
+			schema: definition,
+			adapter,
+			unsupportedFeatures: 'error',
+		});
+		const tasks = orm.select('tasks').columns(['id', 'phase']);
+		const lite = namespace === 'main';
+		const source = lite
+			? 'SELECT "tasks"."id", "tasks"."phase" FROM "main"."tasks"'
+			: 'SELECT tasks.id, tasks.phase FROM pg_temp.tasks';
+		const phase = lite ? '"tasks"."phase"' : 'tasks.phase';
+		const rank = lite ? `CASE ${phase} ${caseLabels}` : phase;
+		const nativeOperand = 'CASE WHEN false THEN tasks.phase ELSE $1 END';
+		const compare = lite ? `CASE $1 ${caseLabels}` : nativeOperand;
+		const asc = lite ? 'ASC NULLS LAST' : 'ASC';
+		const desc = lite ? 'DESC NULLS FIRST' : 'DESC';
+		const id = lite ? '"tasks"."id"' : 'tasks.id';
+		const ascending = tasks.orderBy('phase').orderBy('id');
+		expect([ascending.dump().sql, ascending.dump().params]).toStrictEqual([
+			`${source} ORDER BY ${rank} ${asc}, ${id} ${asc}`,
+			[],
+		]);
+		expect(await ascending.all()).toStrictEqual([
+			{ id: 3, phase: 'queued' },
+			{ id: 1, phase: 'active' },
+			{ id: 2, phase: 'done' },
+			{ id: 5, phase: "a'b" },
+			{ id: 7, phase: '00' },
+			{ id: 6, phase: 'étude' },
+			{ id: 4, phase: null },
+		]);
+		const descending = tasks.orderBy('phase', 'desc');
+		expect([descending.dump().sql, descending.dump().params]).toStrictEqual([
+			`${source} ORDER BY ${rank} ${desc}`,
+			[],
+		]);
+		expect(await descending.all()).toStrictEqual([
+			{ id: 4, phase: null },
+			{ id: 6, phase: 'étude' },
+			{ id: 7, phase: '00' },
+			{ id: 5, phase: "a'b" },
+			{ id: 2, phase: 'done' },
+			{ id: 1, phase: 'active' },
+			{ id: 3, phase: 'queued' },
+		]);
+		const equal = tasks.where(eq('phase', "a'b"));
+		expect([equal.dump().sql, equal.dump().params]).toStrictEqual([
+			`${source} WHERE ${phase} = ${lite ? '$1' : nativeOperand}`,
+			["a'b"],
+		]);
+		expect(await equal.all()).toStrictEqual([{ id: 5, phase: "a'b" }]);
+		for (const read of [
+			tasks.where(gt('phase', 'active')).orderBy('phase'),
+			orm.nql`tasks | where phase > 'active' | select id, phase | order by phase`,
+		]) {
+			const dump = await read.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([
+				`${source} WHERE ${rank} > ${compare} ORDER BY ${rank} ${asc}`,
+				['active'],
+			]);
+			expect(await read.all()).toStrictEqual([
+				{ id: 2, phase: 'done' },
+				{ id: 5, phase: "a'b" },
+				{ id: 7, phase: '00' },
+				{ id: 6, phase: 'étude' },
+			]);
+		}
+	}
+});
+
 it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 	const client = await (await getTestPool()).connect();
 	onTestFinished(() => client.release(true));

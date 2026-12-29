@@ -1,6 +1,7 @@
 import type {
 	BatchValuesJoinPayload,
 	ColumnIR,
+	ModelIR,
 	QueryIntent,
 	ResolvedColumnOperand,
 	ResolvedRange,
@@ -47,6 +48,8 @@ export interface IncludeJsonDialect {
 export interface CompilerDialect {
 	readonly render: (statement: Node, parameters?: unknown[]) => string;
 	readonly foldIdentifier?: (identifier: string) => string;
+	/** The declaring model for a dialect's compilation view. */
+	readonly readModelIdentity?: (model: ModelIR) => ModelIR;
 	/** A dialect may place private cells and apply the seek after lowering its read. */
 	readonly cursor?: {
 		readonly localDeclaration?: (
