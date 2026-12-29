@@ -4001,6 +4001,21 @@ it('uses the declaring range for typed predicates in reads and ordinary writes',
 		[exact],
 		[{ id: 1 }],
 	);
+	await assertRead(
+		existsSubquery(
+			subquery('documents').where(
+				and(
+					correlation,
+					fn('lower', op('->>', payload, param('n'))).eq(param(precise)),
+				),
+			),
+		),
+		pgExists('lower(documents_sq.payload ->> $1) = $2'),
+		sqliteExists(`"lower"("dbsp_jsonb_text"(${doc}, $1)) = $2`),
+		['n', precise],
+		['n', precise],
+		[{ id: 1 }],
+	);
 	const inverse = inSubquery(
 		'id',
 		subquery('documents').select('account_id').where(list),
@@ -4180,6 +4195,23 @@ it('uses the declaring range for typed predicates in reads and ordinary writes',
 			{ id: 3, status: 'old' },
 			{ id: 4, status: 'old' },
 		]);
+		const matching = orm
+			.delete('documents')
+			.where(
+				inSubquery('id', subquery('documents').select('id').where(extraction)),
+			)
+			.returning(['id']);
+		const matchingDump = matching.dump();
+		expect([matchingDump.sql, matchingDump.params]).toStrictEqual([
+			postgres
+				? "DELETE FROM pg_temp.documents WHERE documents.id = ANY (SELECT documents_subq_0.id FROM pg_temp.documents AS documents_subq_0 WHERE lower(documents_subq_0.payload ->> 'n') = $1) RETURNING documents.id AS id"
+				: `DELETE FROM "main"."documents" WHERE "documents"."id" IN (SELECT "documents_subq_0"."id" FROM "main"."documents" AS "documents_subq_0" WHERE "lower"("dbsp_jsonb_text"("documents_subq_0"."payload", 'n')) = $1) RETURNING "documents"."id" AS "id"`,
+			[precise],
+		]);
+		expect(await matching.execute()).toStrictEqual([{ id: 11 }]);
+		expect(
+			await orm.select('documents').columns(['id']).orderBy('id').all(),
+		).toStrictEqual([{ id: 22 }, { id: 33 }, { id: 44 }, { id: 55 }]);
 	}
 });
 
