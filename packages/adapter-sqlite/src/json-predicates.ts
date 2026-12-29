@@ -71,9 +71,16 @@ function unlessNull(left: Node, right: Node, result: Node): Node {
 	]);
 }
 
-function itemName(role: string, root: string | undefined): string {
-	const name = `__dbsp_${role}`;
-	return root?.toLowerCase() === name ? `${name}_` : name;
+function qualifier(node: Node): string | undefined {
+	const field = 'ColumnRef' in node ? node.ColumnRef.fields?.at(-2) : undefined;
+	return field && 'String' in field ? field.String.sval : undefined;
+}
+
+function itemName(role: string, ...visible: (string | undefined)[]): string {
+	const names = visible.map((name) => name?.toLowerCase());
+	let name = `__dbsp_${role}`;
+	while (names.includes(name)) name += '_';
+	return name;
 }
 
 export function sqliteListPredicate(
@@ -83,13 +90,16 @@ export function sqliteListPredicate(
 	root?: string,
 ): Node {
 	const [source, request] = operator === '<@' ? [right, left] : [left, right];
+	const visible = [root, qualifier(left), qualifier(right)];
 	const matches = (wanted: Item) =>
-		existsEach(source, itemName('list_item', root), (item) =>
+		existsEach(source, itemName('list_item', ...visible), (item) =>
 			eqExpr(item('value'), wanted('value')),
 		);
 	const overlap = operator === '&&';
-	const witness = existsEach(request, itemName('list_request', root), (item) =>
-		overlap ? matches(item) : notExpr(matches(item)),
+	const witness = existsEach(
+		request,
+		itemName('list_request', ...visible),
+		(item) => (overlap ? matches(item) : notExpr(matches(item))),
 	);
 	return unlessNull(left, right, overlap ? witness : notExpr(witness));
 }
@@ -101,9 +111,10 @@ export function sqliteJsonbKeyPredicate(
 	root?: string,
 	inlineJsonb = false,
 ): Node {
+	const visible = [root, qualifier(document), qualifier(keys)];
 	if (inlineJsonb || 'FuncCall' in document) {
 		// SQLite can inline named outputs and run the expression at each use.
-		const source = itemName('document_source', root);
+		const source = itemName('document_source', ...visible);
 		const extracted = sqlColumnRef(queryLocal('document'), queryLocal(source));
 		return {
 			SubLink: {
@@ -136,7 +147,7 @@ export function sqliteJsonbKeyPredicate(
 			},
 		};
 	}
-	const item = itemName('document_item', root);
+	const item = itemName('document_item', ...visible);
 	const isObject = eqExpr(funcCall('json_type', [document]), text('object'));
 	const matches = (key: Node) =>
 		when(
@@ -148,11 +159,14 @@ export function sqliteJsonbKeyPredicate(
 		);
 	if (operator === '?') return unlessNull(document, keys, matches(keys));
 	const any = operator === '?|';
-	const witness = existsEach(keys, itemName('document_key', root), (entry) =>
-		both(
-			eqExpr(entry('type'), text('text')),
-			any ? matches(entry('value')) : notExpr(matches(entry('value'))),
-		),
+	const witness = existsEach(
+		keys,
+		itemName('document_key', ...visible),
+		(entry) =>
+			both(
+				eqExpr(entry('type'), text('text')),
+				any ? matches(entry('value')) : notExpr(matches(entry('value'))),
+			),
 	);
 	return unlessNull(document, keys, any ? witness : notExpr(witness));
 }

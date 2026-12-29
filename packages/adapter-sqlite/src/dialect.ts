@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
+	binaryExpr,
 	type CompilerDialect,
 	deparseSqlite,
 	funcCall,
@@ -8,11 +9,13 @@ import {
 	selectStmt,
 	sqlColumnRef,
 	sqlResTarget,
+	stringConstNode,
 	typeCast,
 } from '@dbsp/adapter-pgsql/internal';
 import {
 	exactDecimalOperand,
 	fixedDecimalEqualityOperand,
+	orderSqliteDecimal,
 } from './decimal-read.js';
 import {
 	isSqliteListOperator,
@@ -20,6 +23,7 @@ import {
 	sqliteListPredicate,
 } from './json-predicates.js';
 import { prepareSqliteMetadata } from './metadata-statement.js';
+import { foldSqliteIdentifier } from './names.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import {
 	registerSqliteDecimalAggregates,
@@ -37,6 +41,8 @@ import {
 	extractSqliteJsonb,
 	normalizeSqliteJsonb,
 } from './values/jsonb-read.js';
+
+type Node = Parameters<CompilerDialect['render']>[0];
 
 const unicodeLowerName = 'dbsp_unicode_lower';
 export const sqliteDecimalAtScale = 'dbsp_decimal_at_scale';
@@ -253,8 +259,73 @@ function likePattern(
 	return glob;
 }
 
+function includeJsonObject(pairs: Node[]): Node {
+	// json_set takes the previous object plus these key/value arguments.
+	const batchSize = 998;
+	let result = funcCall('json_object', pairs.slice(0, batchSize));
+	for (let offset = batchSize; offset < pairs.length; offset += batchSize) {
+		const paths = pairs
+			.slice(offset, offset + batchSize)
+			.map((value, index) =>
+				index % 2 === 0
+					? binaryExpr(
+							'||',
+							stringConstNode('$.'),
+							funcCall('json_quote', [value]),
+						)
+					: value,
+			);
+		result = funcCall('json_set', [result, ...paths]);
+	}
+	return result;
+}
+
+function typedIncludeCell(value: Node, storage: string, encoded: Node): Node {
+	return {
+		CaseExpr: {
+			arg: funcCall('typeof', [value]),
+			args: [
+				{ CaseWhen: { expr: stringConstNode('null'), result: value } },
+				{ CaseWhen: { expr: stringConstNode(storage), result: encoded } },
+			],
+			defresult: funcCall('json_array', []),
+		},
+	};
+}
+
 export const sqliteCompilerDialect: CompilerDialect = {
 	render: deparseSqlite,
+	foldIdentifier: foldSqliteIdentifier,
+	includeJson: {
+		object: includeJsonObject,
+		embed: (value) => funcCall('json', [value]),
+		aggregate: 'json_group_array',
+		emptyArray: () => stringConstNode('[]'),
+		order(sort, column) {
+			return classifySqliteColumn(column).kind === 'decimal' && sort.SortBy.node
+				? orderSqliteDecimal(sort.SortBy, sort.SortBy.node)
+				: [sort];
+		},
+		encodeValue(value, column) {
+			const kind = classifySqliteColumn(column);
+			switch (kind.kind) {
+				case 'integer':
+					return typedIncludeCell(
+						value,
+						'integer',
+						kind.bits === 64 ? typeCast(value, 'text') : value,
+					);
+				case 'boolean':
+					return typedIncludeCell(value, 'integer', value);
+				case 'float':
+					return typedIncludeCell(value, 'real', value);
+				case 'bytes':
+					return typedIncludeCell(value, 'blob', funcCall('hex', [value]));
+				default:
+					return value;
+			}
+		},
+	},
 	encodeComparison: {
 		parameter: encodeSqliteOperand,
 		listPredicate(operator, left, column, value, bind) {
