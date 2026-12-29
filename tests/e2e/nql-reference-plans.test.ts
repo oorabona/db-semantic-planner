@@ -22,19 +22,26 @@ import type {
 	UpsertFromIntent,
 } from '@dbsp/core';
 import {
+	caseWhen,
 	createOrm,
+	eq,
+	exprRef,
+	gt,
 	isDeleteIntent,
+	isDistinctFrom,
 	isInsertIntent,
 	isUpdateIntent,
 	isUpsertIntent,
+	literal,
 	ModelIRImpl,
 	nqlRaw,
+	op,
 	POSTGRESQL_CAPABILITIES,
 	plan,
 	schema,
 } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, type TestContext, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
 	createSqliteAdapter,
@@ -547,6 +554,7 @@ const sqliteReferenceReads: Partial<Record<SchemaName, readonly string[]>> = {
 		'orders | select avg(total)',
 		'products | select *, rank() over (partition by categoryId order by price desc) as priceRank',
 		'orders | select orderNumber, total, sum(total) over (order by createdAt) as runningTotal',
+		'products | where price > stock * 2 | select sku',
 	],
 	hierarchy: [
 		'employees | select name, managementChain.*',
@@ -559,6 +567,7 @@ const sqliteReferenceReads: Partial<Record<SchemaName, readonly string[]>> = {
 		'roleEdges | select *, parentRole.*, childRole.*',
 		'userRoles | group by roleId | select roleId, count(*) as userCount',
 		"auditLog | where details ->> 'ip' = '10.0.0.1'",
+		"auditLog | where action = 'login' | select id, action, details -> 'ip' as ipJson",
 		`auditLog | where details @> '{"ip": "10.0.0.1"}'`,
 		"auditLog | where details ? 'ip'",
 		'roles | where id in (userRoles | where userId = 1 | select roleId)',
@@ -577,6 +586,7 @@ const sqliteReferenceReads: Partial<Record<SchemaName, readonly string[]>> = {
 		"employees | where name like 'A%'",
 		'employees | where departmentId in (1, 2, 3)',
 		'employees | where departmentId not in (4, 5)',
+		"employees | select name, case when salary > 80000 then 'senior' when salary > 50000 then 'mid' else 'junior' end as level",
 		"employees | select name, case departmentId when 1 then 'Engineering' when 2 then 'Marketing' else 'Other' end as dept",
 		'departments | where employees.active = true',
 		"departments | where employees.hireDate in '2024-Q1'",
@@ -612,8 +622,484 @@ function rowMultiset(rows: readonly unknown[]): unknown[] {
 		.map(({ row }) => row);
 }
 
+async function openReferenceScalars(test: TestContext) {
+	const definition = schema({
+		users: { id: 'bigint' },
+		employees: {
+			id: 'integer',
+			salary: { type: 'decimal', nullable: true },
+			fixed_salary: {
+				type: 'decimal',
+				dbType: 'numeric(18,2)',
+				nullable: true,
+			},
+			stock: { type: 'integer', nullable: true },
+			details: { type: 'jsonb', nullable: true },
+			details_text: { type: 'text', nullable: true },
+		},
+	});
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const seed = `INSERT INTO users VALUES (9007199254740993);
+		INSERT INTO employees (id, salary, fixed_salary, stock, details) VALUES
+		(1, '80000.00', '80000.00', 40000, '{"ip":"10.0.0.1"}'),
+		(2, '80000.01', '80000.01', 40000, '{"ip":{"region":"test"}}'),
+		(3, '50000.01', '50000.01', 25000, '{"ip":null}'),
+		(4, NULL, NULL, 5, '{}'),
+		(5, '-0.01', '-0.01', 0, NULL),
+		(6, '0.01', '0.01', 0, '{"ip":true}'),
+		(7, '80000.0000000000000001', '80000.00', 40000, '{"outer":{"inner":"leaf"}}'),
+		(8, '1', '1.00', NULL, '{"0":"object"}'),
+		(9, '0', '0.00', 0, '["array"]');
+		UPDATE employees SET details_text = CAST(details AS text) WHERE id = 1;`;
+	await client.query(`CREATE TEMP TABLE users(id BIGINT);
+		CREATE TEMP TABLE employees(id INTEGER, salary NUMERIC, fixed_salary NUMERIC(18,2),
+			stock INTEGER, details JSONB, details_text TEXT); ${seed}`);
+	database.exec(`CREATE TABLE users(id INTEGER);
+		CREATE TABLE employees(id INTEGER, salary TEXT, fixed_salary TEXT, stock INTEGER,
+			details TEXT, details_text TEXT); ${seed}`);
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	return { client, database, postgres, sqlite };
+}
+
+function expectedDecimalPredicate(
+	operator: string,
+	left: string,
+	right: string,
+) {
+	const sign = (value: string) => `"substr"(${value}, 1, 1) <> '-'`;
+	const key = (value: string) =>
+		`("printf"('%06d', "instr"("ltrim"(${value}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${value}, '-'), '.', ''), '0'))`;
+	const leftSign = sign(left);
+	const rightSign = sign(right);
+	const leftKey = key(left);
+	const rightKey = key(right);
+	const equality = `(${leftSign}) = (${rightSign}) AND ${leftKey} = ${rightKey}`;
+	if (operator === '=') return equality;
+	if (operator === '<>') return `NOT (${equality})`;
+	return `"iif"((${leftSign}) <> (${rightSign}), (${leftSign}) ${operator} (${rightSign}), "iif"(${leftSign}, ${leftKey} ${operator} ${rightKey}, ${rightKey} ${operator} ${leftKey}))`;
+}
+
 describe('SQLite NQL reference guide reads', () => {
 	afterAll(closeTestDb);
+	it('projects exact NQL and fluent scalar literals', async (test) => {
+		const { postgres, sqlite } = await openReferenceScalars(test);
+		const pgWide = postgres.nql`users | select 9007199254740993 as n`;
+		const liteWide = sqlite.nql`users | select 9007199254740993 as n`;
+		expect(pgWide.dump()).toMatchObject({
+			sql: 'SELECT 9007199254740993 AS n FROM pg_temp.users',
+			params: [],
+		});
+		expect(liteWide.dump()).toMatchObject({
+			sql: 'SELECT 9007199254740993 AS "n" FROM "main"."users"',
+			params: [],
+		});
+		const wide = [{ n: 9007199254740993n }];
+		expect(await pgWide.all()).toStrictEqual(wide);
+		expect(await liteWide.all()).toStrictEqual(wide);
+
+		const source =
+			nqlRaw(`employees | where id = 1 | select -2147483648 as min32,
+			2147483648 as first64, 9223372036854775807 as max64, -9223372036854775808 as min64,
+			9223372036854775808 as above64, 1.50 as scale, -0.00 as zero, [1, 5) as r,
+			'[1, 5)' as quoted`);
+		const pgLiterals = postgres.nql`${source}`;
+		const liteLiterals = sqlite.nql`${source}`;
+		expect(pgLiterals.dump()).toMatchObject({
+			sql: "SELECT -2147483648 AS min32, 2147483648 AS first64, 9223372036854775807 AS max64, -9223372036854775808 AS min64, 9223372036854775808 AS above64, 1.50 AS scale, -0.00 AS zero, '[1,5)' AS r, '[1, 5)' AS quoted FROM pg_temp.employees WHERE employees.id = $1",
+			params: [1],
+		});
+		expect(liteLiterals.dump()).toMatchObject({
+			sql: `SELECT -2147483648 AS "min32", 2147483648 AS "first64", 9223372036854775807 AS "max64", -9223372036854775808 AS "min64", '9223372036854775808' AS "above64", '1.50' AS "scale", '0.00' AS "zero", '[1,5)' AS "r", '[1, 5)' AS "quoted" FROM "main"."employees" WHERE "employees"."id" = $1`,
+			params: [1n],
+		});
+		const literals = [
+			{
+				min32: -2147483648,
+				first64: 2147483648n,
+				max64: 9223372036854775807n,
+				min64: -9223372036854775808n,
+				above64: '9223372036854775808',
+				scale: '1.50',
+				zero: '0.00',
+				r: '[1,5)',
+				quoted: '[1, 5)',
+			},
+		];
+		expect(await pgLiterals.all()).toStrictEqual(literals);
+		expect(await liteLiterals.all()).toStrictEqual(literals);
+
+		const fluent = (orm: typeof postgres) =>
+			orm
+				.select('employees')
+				.columns([
+					literal(2 ** 62).as('big'),
+					literal(-(2 ** 63)).as('decimal'),
+					literal("it's 007").as('quoted'),
+					literal('0007').as('digits'),
+					literal(true).as('enabled'),
+					literal(null).as('missing'),
+				])
+				.where(eq('id', 1));
+		const pgFluent = fluent(postgres);
+		const liteFluent = fluent(sqlite);
+		expect(pgFluent.dump()).toMatchObject({
+			sql: "SELECT 4611686018427388000 AS big, -9223372036854776000 AS decimal, 'it''s 007' AS quoted, '0007' AS digits, true AS enabled, NULL AS missing FROM pg_temp.employees WHERE employees.id = $1",
+			params: [1],
+		});
+		expect(liteFluent.dump()).toMatchObject({
+			sql: `SELECT 4611686018427388000 AS "big", '-9223372036854776000' AS "decimal", 'it''s 007' AS "quoted", '0007' AS "digits", 1 AS "enabled", NULL AS "missing" FROM "main"."employees" WHERE "employees"."id" = $1`,
+			params: [1n],
+		});
+		const fluentRows = [
+			{
+				big: 4611686018427388000n,
+				decimal: '-9223372036854776000',
+				quoted: "it's 007",
+				digits: '0007',
+				enabled: true,
+				missing: null,
+			},
+		];
+		expect(await pgFluent.all()).toStrictEqual(fluentRows);
+		expect(await liteFluent.all()).toStrictEqual(fluentRows);
+		const unaliased = [{ '?column?': 7 }];
+		expect(
+			await postgres.nql`employees | where id = 1 | select 7`.all(),
+		).toStrictEqual(unaliased);
+		expect(
+			await sqlite.nql`employees | where id = 1 | select 7`.all(),
+		).toStrictEqual(unaliased);
+		await expect(
+			sqlite.nql`employees | where id = 1 | select 7, 8`.all(),
+		).rejects.toThrow('Duplicate SQLite output "?column?"');
+	});
+
+	it('projects declared JSONB arrows with bound text keys in order', async (test) => {
+		const { postgres, sqlite } = await openReferenceScalars(test);
+		const arrows = nqlRaw(
+			"employees | where id <= 6 | select id, details -> 'ip' as document, details ->> 'ip' as textValue | order by id",
+		);
+		const pgArrows = postgres.nql`${arrows}`;
+		const liteArrows = sqlite.nql`${arrows}`;
+		expect(pgArrows.dump()).toMatchObject({
+			sql: 'SELECT employees.id, employees.details -> $1 AS document, employees.details ->> $2 AS "textValue" FROM pg_temp.employees WHERE employees.id <= $3 ORDER BY employees.id ASC',
+			params: ['ip', 'ip', 6],
+		});
+		expect(liteArrows.dump()).toMatchObject({
+			sql: 'SELECT "employees"."id", "dbsp_jsonb_extract"("employees"."details", $1) AS "document", "dbsp_jsonb_text"("employees"."details", $2) AS "textValue" FROM "main"."employees" WHERE "employees"."id" <= $3 ORDER BY "employees"."id" ASC NULLS LAST',
+			params: ['ip', 'ip', 6n],
+		});
+		const documents = [
+			{ id: 1, document: '10.0.0.1', textValue: '10.0.0.1' },
+			{ id: 2, document: { region: 'test' }, textValue: '{"region": "test"}' },
+			{ id: 3, document: null, textValue: null },
+			{ id: 4, document: null, textValue: null },
+			{ id: 5, document: null, textValue: null },
+			{ id: 6, document: true, textValue: 'true' },
+		];
+		expect(await pgArrows.all()).toStrictEqual(documents);
+		expect(await liteArrows.all()).toStrictEqual(documents);
+
+		const chained = (
+			orm: typeof postgres,
+		) => orm.nql`employees | where id = ${7}
+			| select json_extract_text(details, ${'outer'}, ${'inner'}) as x`;
+		const pgChain = chained(postgres);
+		const liteChain = chained(sqlite);
+		expect(pgChain.dump()).toMatchObject({
+			sql: 'SELECT (employees.details -> $1) ->> $2 AS x FROM pg_temp.employees WHERE employees.id = $3',
+			params: ['outer', 'inner', 7],
+		});
+		expect(liteChain.dump()).toMatchObject({
+			sql: 'SELECT "dbsp_jsonb_text"("dbsp_jsonb_extract"("employees"."details", $1), $2) AS "x" FROM "main"."employees" WHERE "employees"."id" = $3',
+			params: ['outer', 'inner', 7n],
+		});
+		expect(await pgChain.all()).toStrictEqual([{ x: 'leaf' }]);
+		expect(await liteChain.all()).toStrictEqual([{ x: 'leaf' }]);
+
+		const numericKey = nqlRaw(
+			'employees | where id >= 8 | select id, details -> 000 as x | order by id',
+		);
+		const pgKey = postgres.nql`${numericKey}`;
+		const liteKey = sqlite.nql`${numericKey}`;
+		expect(pgKey.dump()).toMatchObject({
+			sql: 'SELECT employees.id, employees.details -> $1 AS x FROM pg_temp.employees WHERE employees.id >= $2 ORDER BY employees.id ASC',
+			params: ['0', 8],
+		});
+		expect(liteKey.dump()).toMatchObject({
+			sql: 'SELECT "employees"."id", "dbsp_jsonb_extract"("employees"."details", $1) AS "x" FROM "main"."employees" WHERE "employees"."id" >= $2 ORDER BY "employees"."id" ASC NULLS LAST',
+			params: ['0', 8n],
+		});
+		const keys = [
+			{ id: 8, x: 'object' },
+			{ id: 9, x: null },
+		];
+		expect(await pgKey.all()).toStrictEqual(keys);
+		expect(await liteKey.all()).toStrictEqual(keys);
+	});
+
+	it('uses exact scalar decimal predicates in projected CASE', async (test) => {
+		const { postgres, sqlite } = await openReferenceScalars(test);
+		const source =
+			nqlRaw(`employees | select id, case when salary > 80000 then 'senior'
+			when salary > 50000 then 'mid' else 'junior' end as level | order by id`);
+		const pgCase = postgres.nql`${source}`;
+		const liteCase = sqlite.nql`${source}`;
+		const pgSql =
+			"SELECT employees.id, CASE WHEN employees.salary > $1 THEN 'senior' WHEN employees.salary > $2 THEN 'mid' ELSE 'junior' END AS level FROM pg_temp.employees ORDER BY employees.id ASC";
+		const salary = '"employees"."salary"';
+		const liteSql = `SELECT "employees"."id", CASE WHEN ${expectedDecimalPredicate('>', salary, '$1')} THEN 'senior' WHEN ${expectedDecimalPredicate('>', salary, '$2')} THEN 'mid' ELSE 'junior' END AS "level" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST`;
+		expect(pgCase.dump()).toMatchObject({ sql: pgSql, params: [80000, 50000] });
+		expect(liteCase.dump()).toMatchObject({
+			sql: liteSql,
+			params: ['80000', '50000'],
+		});
+		const fluent = (orm: typeof postgres) =>
+			orm
+				.select('employees')
+				.columns([
+					'id',
+					caseWhen(gt('salary', '80000'), literal('senior'))
+						.when(gt('salary', '50000'), literal('mid'))
+						.else(literal('junior'))
+						.as('level'),
+				])
+				.orderBy('id');
+		const pgFluent = fluent(postgres);
+		const liteFluent = fluent(sqlite);
+		expect(pgFluent.dump()).toMatchObject({
+			sql: pgSql,
+			params: ['80000', '50000'],
+		});
+		expect(liteFluent.dump()).toMatchObject({
+			sql: liteSql,
+			params: ['80000', '50000'],
+		});
+		const rows = [
+			{ id: 1, level: 'mid' },
+			{ id: 2, level: 'senior' },
+			{ id: 3, level: 'mid' },
+			{ id: 4, level: 'junior' },
+			{ id: 5, level: 'junior' },
+			{ id: 6, level: 'junior' },
+			{ id: 7, level: 'senior' },
+			{ id: 8, level: 'junior' },
+			{ id: 9, level: 'junior' },
+		];
+		for (const query of [pgCase, liteCase, pgFluent, liteFluent])
+			expect(await query.all()).toStrictEqual(rows);
+
+		const negated = nqlRaw(`employees | where id = 4
+			| select case when not salary > 80000 then 'low' else 'other' end as level`);
+		expect(await postgres.nql`${negated}`.all()).toStrictEqual([
+			{ level: 'other' },
+		]);
+		expect(await sqlite.nql`${negated}`.all()).toStrictEqual([
+			{ level: 'other' },
+		]);
+
+		const variants = nqlRaw(`employees | where id in (1, 4, 7)
+			| select id, case salary when 80000 then 'tie' else 'other' end as simple,
+				case when salary between 50000 and 80000 then 'inside' else 'outside' end as span,
+				case when fixed_salary in (80000, 0) then 'in' else 'out' end as member,
+				case when salary > fixed_salary then 'higher' else 'other' end as related
+			| order by id`);
+		const pgVariants = postgres.nql`${variants}`;
+		const liteVariants = sqlite.nql`${variants}`;
+		expect(pgVariants.dump()).toMatchObject({
+			sql: "SELECT employees.id, CASE WHEN employees.salary = $1 THEN 'tie' ELSE 'other' END AS simple, CASE WHEN employees.salary BETWEEN $2 AND $3 THEN 'inside' ELSE 'outside' END AS span, CASE WHEN employees.fixed_salary = ANY ($4) THEN 'in' ELSE 'out' END AS member, CASE WHEN employees.salary > employees.fixed_salary THEN 'higher' ELSE 'other' END AS related FROM pg_temp.employees WHERE employees.id = ANY ($5) ORDER BY employees.id ASC",
+			params: [80000, 50000, 80000, [80000, 0], [1, 4, 7]],
+		});
+		expect(liteVariants.dump()).toMatchObject({
+			sql: `SELECT "employees"."id", CASE WHEN ${expectedDecimalPredicate('=', salary, '$1')} THEN 'tie' ELSE 'other' END AS "simple", CASE WHEN ${expectedDecimalPredicate('>=', salary, '$2')} AND ${expectedDecimalPredicate('<=', salary, '$3')} THEN 'inside' ELSE 'outside' END AS "span", CASE WHEN "employees"."fixed_salary" IN (SELECT "value" FROM "temp"."json_each"($4)) THEN 'in' ELSE 'out' END AS "member", CASE WHEN ${expectedDecimalPredicate('>', salary, '"employees"."fixed_salary"')} THEN 'higher' ELSE 'other' END AS "related" FROM "main"."employees" WHERE "employees"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($5)) ORDER BY "employees"."id" ASC NULLS LAST`,
+			params: [
+				'80000',
+				'50000',
+				'80000',
+				'["80000.00","0.00"]',
+				'["1","4","7"]',
+			],
+		});
+		const shaped = [
+			{ id: 1, simple: 'tie', span: 'inside', member: 'in', related: 'other' },
+			{
+				id: 4,
+				simple: 'other',
+				span: 'outside',
+				member: 'out',
+				related: 'other',
+			},
+			{
+				id: 7,
+				simple: 'other',
+				span: 'outside',
+				member: 'in',
+				related: 'higher',
+			},
+		];
+		expect(await pgVariants.all()).toStrictEqual(shaped);
+		expect(await liteVariants.all()).toStrictEqual(shaped);
+	});
+
+	it('compares exact decimals with checked int32 WHERE computations', async (test) => {
+		const { client, database, postgres, sqlite } =
+			await openReferenceScalars(test);
+		const salary = '"employees"."salary"';
+		const checkedProduct =
+			'CAST("dbsp_int32_result"("employees"."stock" * 2) AS text)';
+		const liteRead = 'SELECT "employees"."id" FROM "main"."employees" WHERE ';
+		const liteOrder = ' ORDER BY "employees"."id" ASC NULLS LAST';
+		const pgRead = 'SELECT employees.id FROM pg_temp.employees WHERE ';
+		const pgOrder = ' ORDER BY employees.id ASC';
+		for (const [sourceOperator, sqlOperator, rows] of [
+			['>', '>', [{ id: 2 }, { id: 3 }, { id: 6 }, { id: 7 }]],
+			['<', '<', [{ id: 5 }]],
+			['<=', '<=', [{ id: 1 }, { id: 5 }, { id: 9 }]],
+			['=', '=', [{ id: 1 }, { id: 9 }]],
+			['!=', '<>', [{ id: 2 }, { id: 3 }, { id: 5 }, { id: 6 }, { id: 7 }]],
+			[
+				'>=',
+				'>=',
+				[{ id: 1 }, { id: 2 }, { id: 3 }, { id: 6 }, { id: 7 }, { id: 9 }],
+			],
+		] as const) {
+			const query = (orm: typeof postgres) =>
+				orm.nql`employees | where salary ${nqlRaw(sourceOperator)} stock * 2 | select id | order by id`;
+			const pgQuery = query(postgres);
+			const liteQuery = query(sqlite);
+			expect(await pgQuery.all(), sourceOperator).toStrictEqual(rows);
+			expect(await liteQuery.all(), sourceOperator).toStrictEqual(rows);
+			expect(pgQuery.dump()).toMatchObject({
+				sql: `${pgRead}employees.salary ${sqlOperator} (employees.stock * 2)${pgOrder}`,
+				params: [],
+			});
+			const liteWhere = expectedDecimalPredicate(
+				sqlOperator,
+				salary,
+				checkedProduct,
+			);
+			expect(liteQuery.dump()).toMatchObject({
+				sql: `${liteRead}${liteWhere}${liteOrder}`,
+				params: [],
+			});
+		}
+
+		const fluent = (orm: typeof postgres) =>
+			orm
+				.select('employees')
+				.columns(['id'])
+				.where(gt('salary', op('*', exprRef('stock'), literal(2))))
+				.orderBy('id');
+		const fluentRows = [{ id: 2 }, { id: 3 }, { id: 6 }, { id: 7 }];
+		expect(await fluent(postgres).all()).toStrictEqual(fluentRows);
+		expect(await fluent(sqlite).all()).toStrictEqual(fluentRows);
+
+		const bound = (orm: typeof postgres) =>
+			orm.nql`employees | where salary > stock * ${2} and salary > ${50000}
+				| select id | order by id`;
+		const pgBound = bound(postgres);
+		const liteBound = bound(sqlite);
+		expect(pgBound.dump()).toMatchObject({
+			sql: `${pgRead}employees.salary > (employees.stock * $1) AND employees.salary > $2${pgOrder}`,
+			params: [2, 50000],
+		});
+		const boundProduct =
+			'CAST("dbsp_int32_result"("employees"."stock" * $1) AS text)';
+		expect(liteBound.dump()).toMatchObject({
+			sql: `${liteRead}${expectedDecimalPredicate('>', salary, boundProduct)} AND ${expectedDecimalPredicate('>', salary, '$2')}${liteOrder}`,
+			params: [2n, '50000'],
+		});
+		const boundRows = [{ id: 2 }, { id: 3 }, { id: 7 }];
+		expect(await pgBound.all()).toStrictEqual(boundRows);
+		expect(await liteBound.all()).toStrictEqual(boundRows);
+
+		const negated = nqlRaw(
+			'employees | where not salary > stock * 2 | select id | order by id',
+		);
+		const negatedRows = [{ id: 1 }, { id: 5 }, { id: 9 }];
+		expect(await postgres.nql`${negated}`.all()).toStrictEqual(negatedRows);
+		expect(await sqlite.nql`${negated}`.all()).toStrictEqual(negatedRows);
+
+		const overflow =
+			"INSERT INTO employees (id, salary, stock) VALUES (10, '4294967295', 2147483647)";
+		await client.query(overflow);
+		database.exec(overflow);
+		const intermediate = nqlRaw(
+			'employees | where salary > stock * 2 - stock | select id',
+		);
+		await expect(postgres.nql`${intermediate}`.all()).rejects.toMatchObject({
+			code: '22003',
+		});
+		await expect(sqlite.nql`${intermediate}`.all()).rejects.toThrow(
+			'integer out of range',
+		);
+	});
+
+	it('retains the scalar projection and predicate boundaries before prepare', async (test) => {
+		const { database, sqlite } = await openReferenceScalars(test);
+		const employees = sqlite.select('employees');
+		const computed = op('*', exprRef('stock'), literal(2));
+		const prepare = vi.spyOn(database, 'prepare');
+		const excessFraction = nqlRaw(`0.${'0'.repeat(16_383)}1`);
+		for (const [run, reason] of [
+			[
+				() => sqlite.nql`employees | select details_text ->> 'ip' as x`.all(),
+				'Use a declared JSONB column',
+			],
+			[
+				() => employees.columns([literal('bad\0text').as('x')]).all(),
+				'without NUL or unpaired surrogates',
+			],
+			[
+				() => sqlite.nql`employees | select ${excessFraction} as x`.all(),
+				'PostgreSQL numeric domain',
+			],
+			[
+				() => sqlite.nql`employees | where salary > stock | select id`.all(),
+				'Comparison or ordering of decimal column',
+			],
+			[
+				() => employees.where(isDistinctFrom('salary', computed)).all(),
+				'Use a declared int32, text or Boolean column',
+			],
+			[
+				() =>
+					employees
+						.where(
+							caseWhen(gt('salary', computed), literal(true))
+								.else(literal(false))
+								.eq(literal(true)),
+						)
+						.all(),
+				'Use a declared int32, text or Boolean column',
+			],
+			[
+				() =>
+					sqlite
+						.update('employees')
+						.set({ stock: 0 })
+						.where(gt('salary', computed))
+						.execute(),
+				'Use a declared int32, text or Boolean column',
+			],
+		] as const)
+			await expect(run(), reason).rejects.toThrow(reason);
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
 	it('binds tag and direct named values, including the root limit and offset', async (test) => {
 		const definition = schema({
 			users: { id: 'integer', active: 'boolean' },

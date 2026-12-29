@@ -121,8 +121,14 @@ The private SQLite workspace adapter supports the NQL tag for a single ordinary 
 |----------|-----------------|
 | Ordinary `SELECT` | Uses the typed read compiler, including bound tag values, direct `:name` values and bound root `LIMIT` or `OFFSET`. |
 | Declared relation reads and includes | Supports the admitted typed relation shapes, including recursive includes on a declared self-reference. A recursive include whose target has an active default filter is refused. |
-| PostgreSQL range types and recursive relation predicates | Refused before SQL execution. |
-| Decimal comparisons in the documented `CASE` and mixed computed `WHERE` examples, JSON extraction or a literal in a projected field, and a flat include with a per-parent limit | Refused. The integer `CASE` and the correlated comparison of two declared decimal columns are supported. |
+| Projected scalar literals | Preserve the text, Boolean, NULL, integer or exact decimal result. A projected range literal is normalized by NQL and returned as text. |
+| Projected JSON extraction | Supports `->` and `->>` on a declared root JSONB column in a read without joins. |
+| Decimal predicates in ordinary reads | Supports existing scalar decimal predicates in directly projected `CASE` conditions, and ordinary `WHERE` comparisons of a declared decimal column with a checked int32 computation. |
+| JSON extraction on a plain text column, a joined range or a read with a flat join | Refused. Select the declared JSONB column from a single root table. |
+| Decimal arithmetic and mixed decimal predicates with a bare int32 field or `IS DISTINCT FROM` | Refused. Compare the decimal column with a checked int32 computation using an ordinary comparison. |
+| Mixed decimal computations in writes or nested scopes and decimal `CASE` in a filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
+| PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
+| A flat include with a per-parent limit | Refused. |
 | `WITH`, set operations, consumed bindings, and mutations or multi-statement programs | Refused before a query or transaction begins. Use an ordinary NQL read or the corresponding supported fluent query. |
 | `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
 | `FOR SHARE` | Refused. SQLite cannot acquire two writer locks for concurrent shared reads of the same row. |
@@ -244,7 +250,7 @@ Migration from earlier tag interpolation is behavior-compatible for strings, num
 
 ## Number Literals
 
-A number is written as digits, optionally with a decimal part and a leading minus: `42`, `-10.5`. PostgreSQL receives the number you wrote, also when a JavaScript number could round it, such as an integer above 9007199254740991 or a decimal with many digits:
+A number is written as digits, optionally with a decimal part and a leading minus: `42`, `-10.5`. PostgreSQL receives the number you wrote, also when a JavaScript number could round it, such as an integer above 9007199254740991 or a decimal with many digits. The dump assertions below use PostgreSQL. Both adapters return the written integer from the projection. SQLite binds the filter value as a JavaScript `bigint` when `users.id` is declared as bigint.
 
 ```typescript
 const byId = orm.nql`users | where id = 9007199254740993 | select id`.dump();

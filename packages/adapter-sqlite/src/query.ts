@@ -77,6 +77,7 @@ import {
 	isInt32CountCast,
 	literalValue,
 	sqliteComputedRead,
+	sqliteProjectedLiteral,
 } from './computed-read.js';
 import {
 	checkSqliteCursorKeys,
@@ -1618,7 +1619,7 @@ function prepareReadTargets(
 	extractionType: (node: SqlNode) => 'jsonb' | 'text' | undefined,
 	checkGrouped?: CheckGrouped,
 	includeOutputs?: ReadonlyMap<string, NamedReadOutput>,
-	allowRecursiveLiteral = false,
+	literalScope?: 'ordinary' | 'recursive',
 ) {
 	const outputs: SqliteReadOutput[] = [];
 	const targetList = (statement.targetList ?? []).map((target) => {
@@ -1630,7 +1631,7 @@ function prepareReadTargets(
 			return target;
 		}
 		if (
-			allowRecursiveLiteral &&
+			literalScope === 'recursive' &&
 			item.name &&
 			isRecursiveInt32(literalValue(item.val))
 		) {
@@ -1641,6 +1642,22 @@ function prepareReadTargets(
 				computed: 'expression',
 			});
 			return target;
+		}
+		const literal =
+			literalScope === 'ordinary' && sqliteProjectedLiteral(item.val);
+		if (literal) {
+			const output = item.name || '?column?';
+			outputs.push({
+				kind: 'value',
+				output,
+				column: {
+					name: output,
+					type: literal.type === 'null' ? 'text' : literal.type,
+					nullable: literal.type === 'null',
+				},
+				computed: 'expression',
+			});
+			return { ResTarget: { ...item, val: literal.node } };
 		}
 		const assembly = lowerSqliteJsonAssembly(
 			item.val,
@@ -2365,7 +2382,7 @@ function prepareSqliteRead(
 	{
 		decimalReads = true,
 		decimalWhere = decimalReads,
-		ordinaryIncludes = false,
+		ordinaryRead = false,
 		expandReceiverWildcard = false,
 		rankedComposition,
 		recursiveArm,
@@ -2373,7 +2390,7 @@ function prepareSqliteRead(
 	}: {
 		readonly decimalReads?: boolean;
 		readonly decimalWhere?: boolean;
-		readonly ordinaryIncludes?: boolean;
+		readonly ordinaryRead?: boolean;
 		readonly expandReceiverWildcard?: boolean;
 		readonly rankedComposition?: 'withCte' | 'unionAll';
 		readonly recursiveArm?: RecursiveArm;
@@ -2454,7 +2471,7 @@ function prepareSqliteRead(
 		throw new Error('Use forUpdate() without grouping or aggregates.');
 	if (requiresWriter && execution?.joins.length) deferredRead('Relation read');
 	if (execution?.includes.length) {
-		if (!ordinaryIncludes || local)
+		if (!ordinaryRead || local)
 			deferredRead(
 				bindings ? 'Include in a named read' : 'Include in a composed read',
 				'Read the relation in a separate typed SELECT.',
@@ -2630,6 +2647,10 @@ function prepareSqliteRead(
 				expression.kind !== 'aggregate' &&
 				expression.kind !== 'window' &&
 				!(closedReceiverStar && expression.kind === 'star') &&
+				!(
+					ordinaryRead &&
+					(expression.kind === 'literal' || expression.kind === 'jsonExtract')
+				) &&
 				!(
 					recursiveArm &&
 					expression.kind === 'literal' &&
@@ -2963,7 +2984,12 @@ function prepareSqliteRead(
 								false,
 								undefined,
 								!intentPath.endsWith('.filter'),
-								decimalReads && intentPath.endsWith('.filter'),
+								decimalReads &&
+									(intentPath.endsWith('.filter') ||
+										(ordinaryRead &&
+											/^select\.columns\[\d+\]\.when\[\d+\]\.condition$/.test(
+												intentPath,
+											))),
 							);
 					}
 				}
@@ -3010,7 +3036,7 @@ function prepareSqliteRead(
 					(node) => jsonExtraction.get(node)?.kind,
 					checkGrouped,
 					includeOutputs,
-					recursiveArm !== undefined,
+					ordinaryRead ? 'ordinary' : recursiveArm ? 'recursive' : undefined,
 				);
 				projection = { table, outputs };
 				const publicRankOutputs = rankOperation
@@ -3028,7 +3054,10 @@ function prepareSqliteRead(
 							targetList,
 							...(whereComputed &&
 								statement.whereClause && {
-									whereClause: whereComputed.predicate(statement.whereClause),
+									whereClause: whereComputed.predicate(
+										statement.whereClause,
+										ordinaryRead ? checkDecimalCollation : undefined,
+									),
 								}),
 							...(havingComputed &&
 								statement.havingClause && {
@@ -3149,7 +3178,7 @@ function prepareSqliteRead(
 export function compileSqliteRead<T>(
 	plan: PlanReport,
 	options?: CompileOptions,
-	ordinaryIncludes = false,
+	ordinaryRead = false,
 	composedRank = false,
 ): {
 	query: CompiledQuery<T>;
@@ -3177,7 +3206,7 @@ export function compileSqliteRead<T>(
 				},
 				enclosingDialect,
 				{
-					ordinaryIncludes: ordinaryIncludes && read === plan,
+					ordinaryRead: ordinaryRead && read === plan,
 					...(composedRank &&
 						read === plan && { rankedComposition: 'unionAll' }),
 					...(read === plan && cursorRead && { cursorRead }),
