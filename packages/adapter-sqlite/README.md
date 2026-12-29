@@ -1742,17 +1742,45 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 
 ### ORM table helpers
 
+On a borrowed connection, the helpers see the catalogue rows its authorizer exposes.
+
+Run one native `CREATE`, `ALTER` or `DROP` with `adapter.executeDDL()`.
+It accepts a complete trigger body and surrounding SQL comments. For other
+commands such as `VACUUM` and `ANALYZE`, use `adapter.executeRaw()`.
+Use `migrateSqlite()` when multiple schema and application steps must commit
+together.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter } from '@dbsp/adapter-sqlite';
+
+const adapter = createSqliteAdapter(':memory:');
+try {
+  await adapter.executeDDL('CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL)');
+  const definition = schema({ orders: { id: { type: 'integer', primaryKey: true, autoIncrement: true }, code: 'text' } });
+  const orm = createOrm({ schema: definition, adapter });
+  const orders = orm.tables.orders;
+  await orders.indexes.create({ name: 'orders_code', columns: ['code'] });
+  const indexes = await orders.indexes.list();
+  console.log(indexes.map(({ name }) => name)); // ['orders_code']
+  await orders.indexes.drop(indexes[0]);
+  await orders.truncate({ restartIdentity: true });
+} finally {
+  await adapter.close();
+}
+```
+
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
-| `orm.tables.x.truncate()` | `TRUNCATE`, identity and cascade options | `DELETE FROM` under a writer transaction. Sequence reset and cascading require an explicit policy | Helper refused |
+| `orm.tables.x.truncate()` | `TRUNCATE`, identity and cascade options | Clears an ordinary table in a writer transaction. Refuses cascading, incoming keys and DELETE triggers. A self-referencing `SET NULL` or `SET DEFAULT` requires explicit DELETE if an UPDATE trigger can fire. `restartIdentity` resets AUTOINCREMENT. | Available for admitted tables |
 | `orm.tables.x.vacuum()` | `VACUUM` / `VACUUM FULL`, optionally `ANALYZE` | Native `VACUUM` is file-scoped. `ANALYZE` or `PRAGMA optimize` covers planning statistics | File-level alternative, helper refused |
-| `orm.tables.x.storageSize()` | PostgreSQL relation size functions | `dbstat` when available and explicit page/index accounting | Helper unavailable |
-| `orm.tables.x.alterColumn()` | `ALTER TABLE … ALTER COLUMN` | `migrateSqlite` handles admitted changes by native support or rebuild. Native SET/DROP NOT NULL starts at 3.53 | Migration alternative, helper unavailable |
-| `orm.tables.x.indexes.create()` | `CREATE INDEX`, including PostgreSQL-only options | Managed SQLite index DDL. Reuse authorization and validation for the direct helper | Migration alternative, helper unavailable |
-| `orm.tables.x.indexes.drop()` and `orm.ddl.dropIndex()` | `DROP INDEX` and PostgreSQL concurrency options | Managed SQLite drops eligible indexes. A direct helper needs SQLite catalogue identity and appropriate approval | Migration alternative, helper unavailable |
-| `orm.tables.x.indexes.list()` | PostgreSQL index catalogue | SQLite `PRAGMA index_list`, `PRAGMA index_xinfo` and definition evidence already used by introspection | Helper unavailable |
-| `orm.tables.x.indexes.exists()` | PostgreSQL index catalogue existence check | Same SQLite identity rule as `.list()` | Helper unavailable |
-| ORM `executeDDL`, manual DDL | Direct guarded PostgreSQL DDL | Run native provisioning before borrowing the handle or use `migrateSqlite`. Direct helper would need the writer queue | Helper unavailable |
+| `orm.tables.x.storageSize()` | PostgreSQL relation size functions | Reports table and index B-tree bytes using DBSTAT. | Available when DBSTAT is accessible |
+| `orm.tables.x.alterColumn()` | `ALTER TABLE … ALTER COLUMN` | `setNotNull: true` or `false`. Use `migrateSqlite()` for other changes. | Available for nullability |
+| `orm.tables.x.indexes.create()` | `CREATE INDEX`, including PostgreSQL-only options | Ordinary column and expression indexes with optional `unique` and `ifNotExists`. | Available for SQLite options |
+| `orm.tables.x.indexes.drop()` and `orm.ddl.dropIndex()` | `DROP INDEX` and PostgreSQL concurrency options | Resolves the live index under a writer transaction. A listed entry must still match its table and definition. Change implicit indexes through their owning constraints. | Available for ordinary indexes |
+| `orm.tables.x.indexes.list()` | PostgreSQL index catalogue | Reads live indexes, including implicit constraint indexes. | Available |
+| `orm.tables.x.indexes.exists()` | PostgreSQL index catalogue existence check | Checks the live index name and owning table. | Available |
+| `adapter.executeDDL()` | Direct guarded PostgreSQL DDL | One native `CREATE`, `ALTER` or `DROP` through the adapter queue. | Available |
 
 ### NQL
 

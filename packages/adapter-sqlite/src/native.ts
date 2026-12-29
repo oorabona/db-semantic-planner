@@ -39,6 +39,13 @@ import {
 } from './schema/rebuild-foreign-keys.js';
 import { quoteIdentifier, type SqliteSchemaOptions } from './schema/sql.js';
 import {
+	executeTableWrite,
+	listTableIndexes,
+	type SqliteTableWrite,
+	tableIndexExists,
+	tableStorageBytes,
+} from './schema/table-operations.js';
+import {
 	executeSqliteStatement,
 	type SqliteMixedInsert,
 	type SqliteStatement,
@@ -99,6 +106,22 @@ export class SqliteNative {
 
 	catalogue(options: SqliteSchemaOptions) {
 		return captureCatalogueData(introspect(this.database, options));
+	}
+
+	tableIndexes(table: string, pattern?: string) {
+		return listTableIndexes(this.database, table, pattern);
+	}
+
+	indexExists(table: string, name: string) {
+		return tableIndexExists(this.database, table, name);
+	}
+
+	storageSize(table: string) {
+		return tableStorageBytes(this.database, table);
+	}
+
+	tableWrite(action: SqliteTableWrite): void {
+		executeTableWrite(this.database, action);
 	}
 
 	migrationPlan(

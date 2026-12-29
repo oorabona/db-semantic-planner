@@ -49,7 +49,7 @@ function checkPosition(
 	);
 	forEachIntentNode(value, isQuery, (node) => {
 		if (
-			(node !== finalRead &&
+			(!Object.is(node, finalRead) &&
 				node.type === 'select' &&
 				typeof node.from === 'string' &&
 				bindings.has(node.from) &&
