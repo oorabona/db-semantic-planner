@@ -228,7 +228,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		bundle: CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledNqlQuery {
-		return validateSqliteNqlProgram(bundle, requireSqliteModel(options));
+		return validateSqliteNqlProgram(bundle, options?.model);
 	}
 
 	preflightNqlProgramStep(
@@ -306,15 +306,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 		const bindings = sqliteNqlCtes(bundle, model);
 		if (bundle.setOperation) {
-			const sources = prepareSqliteNqlSetSources<T>(
-				bindings,
-				{
-					...options,
-					model,
-				},
-				this,
-				bundle.bindingOutputSchemas,
-			);
+			const sources = prepareSqliteNqlSetSources<T>(bindings, {
+				...options,
+				model,
+			});
 			const { query, projection } = compileSqliteSetOperation<T>(
 				bundle.setOperation,
 				model,
@@ -337,7 +332,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				this,
 				options,
 				true,
-				bundle.bindingOutputSchemas,
+				bundle.cteQuery ? undefined : bundle.bindingOutputSchemas,
 			);
 			this.capture(query, { kind: 'read', projection });
 			return programStep || plan.execution?.rootRange.source === 'local'

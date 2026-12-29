@@ -1,202 +1,179 @@
 import { forEachIntentNode } from '@dbsp/core/internal';
-import type {
-	CompiledNqlQuery,
-	IncludeIntent,
-	ModelIR,
-	QueryIntent,
+import {
+	type CompiledNqlQuery,
+	type IncludeIntent,
+	type ModelIR,
+	NotYetSupportedError,
+	type QueryIntent,
 } from '@dbsp/types';
 import {
 	findDeclaredRelation,
 	getTrustedNqlRelationFilterFields,
-	type PredicateScope,
-	predicateFieldPath,
+	issuedValueMark,
+	NQL_PROGRAM_STATEMENTS,
+	NQL_PROGRAM_STEP,
+	type NqlProgramStatements,
+	type NqlProgramStepScope,
 } from '@dbsp/types/internal';
 import { foldSqliteIdentifier } from './names.js';
 
-type BindingSchemas = CompiledNqlQuery['bindingOutputSchemas'];
+function refusePosition(): never {
+	const error = new NotYetSupportedError(
+		'Relation read from an NQL binding at this position',
+		'SQLite operation',
+		2223,
+	);
+	error.message +=
+		' Read the relation in the final statement, or in a separate call.';
+	throw error;
+}
 
-/** Whether these rows need a declared relation through a local read binding. */
-export function readsBindingRelation(
-	intent: unknown,
+function refuseShape(): never {
+	const error = new NotYetSupportedError(
+		'This relation output from an NQL binding',
+		'SQLite read',
+		2223,
+	);
+	error.message += ' Read the relation in a separate call.';
+	throw error;
+}
+
+function checkPosition(
+	value: unknown,
+	isQuery: boolean,
 	bindings: ReadonlySet<string>,
-): boolean {
-	let reads = false;
-	forEachIntentNode(intent, false, (node) => {
+	finalRead?: QueryIntent,
+): void {
+	const finalColumns = new Set<unknown>(
+		finalRead?.select?.type === 'expressions' ? finalRead.select.columns : [],
+	);
+	forEachIntentNode(value, isQuery, (node) => {
 		if (
-			getTrustedNqlRelationFilterFields(node) ||
-			(node.type === 'select' &&
+			(node !== finalRead &&
+				node.type === 'select' &&
 				typeof node.from === 'string' &&
 				bindings.has(node.from) &&
 				Array.isArray(node.include) &&
-				node.include.length > 0)
+				node.include.length > 0) ||
+			(getTrustedNqlRelationFilterFields(node) && !finalColumns.has(node))
 		)
-			reads = true;
+			refusePosition();
 	});
-	return reads;
 }
 
-export function checkSqliteNqlRelationNames(
-	bundle: CompiledNqlQuery,
+function addNestedTargets(
+	includes: readonly IncludeIntent[] | undefined,
+	from: string,
 	model: ModelIR,
-	names: ReadonlySet<string> | undefined,
+	targets: Set<string>,
 ): void {
-	const localNames = new Set(
+	for (const include of includes ?? []) {
+		const relation = findDeclaredRelation(
+			model,
+			from,
+			include.via ?? include.relation,
+		);
+		if (
+			!relation ||
+			relation.recursive ||
+			(relation.type !== 'belongsTo' && relation.type !== 'hasOne') ||
+			include.strategy === 'flat'
+		)
+			refuseShape();
+		targets.add(relation.target);
+		addNestedTargets(include.include, relation.target, model, targets);
+	}
+}
+
+function finalRelationTargets(
+	bundle: CompiledNqlQuery,
+	query: QueryIntent,
+	bindings: ReadonlySet<string>,
+	model: ModelIR | undefined,
+): Set<string> {
+	const targets = new Set<string>();
+	const fromBinding = bindings.has(query.from);
+	const metadata = bundle.bindingOutputSchemas?.get(
+		query.from,
+	)?.relationFilters;
+	for (const include of fromBinding ? (query.include ?? []) : []) {
+		const relation = metadata?.scalarRelations?.find(
+			({ relation }) => relation === include.relation,
+		);
+		if (
+			relation?.cardinality !== 'one' ||
+			relation.recursive ||
+			include.strategy === 'flat'
+		)
+			refuseShape();
+		targets.add(relation.targetTable);
+		if (model)
+			addNestedTargets(include.include, relation.targetTable, model, targets);
+	}
+	const columns =
+		query.select?.type === 'expressions' ? query.select.columns : [];
+	for (const column of columns) {
+		if (column.kind !== 'relationColumn' || column.column === '*') continue;
+		const proof = getTrustedNqlRelationFilterFields(column);
+		if (!proof && !fromBinding) continue;
+		if (
+			!proof?.selectedColumn ||
+			(proof.cardinality !== 'one' && !proof.recursive)
+		)
+			refuseShape();
+		targets.add(proof.targetTable);
+		for (const hop of proof.hops) targets.add(hop.target);
+	}
+	return targets;
+}
+
+export function checkSqliteNqlBindingRelations(
+	bundle: CompiledNqlQuery,
+	model?: ModelIR,
+): void {
+	const scope = issuedValueMark(bundle, NQL_PROGRAM_STEP) as
+		| NqlProgramStepScope
+		| undefined;
+	const composed = issuedValueMark(bundle, NQL_PROGRAM_STATEMENTS) as
+		| NqlProgramStatements
+		| undefined;
+	const sequence = composed?.before ?? bundle.nqlProgramSequence;
+	const finalRead = bundle.query;
+	const bindings = new Set(bundle.runtimeBindings?.keys());
+	// Producers see the bindings declared before them. The final statement's
+	// label belongs to program names but cannot serve as its own input.
+	for (const [name, producer] of bundle.bindings ?? []) {
+		if (producer === finalRead) continue;
+		checkPosition(producer, true, bindings);
+		bindings.add(name);
+	}
+	for (const step of sequence ?? []) {
+		if (step.kind === 'mutation') checkPosition(step.mutation, false, bindings);
+	}
+	if (bundle.mutation) checkPosition(bundle.mutation, false, bindings);
+	if (bundle.cteQuery) checkPosition(bundle.cteQuery, true, bindings);
+	if (bundle.setOperation) checkPosition(bundle.setOperation, true, bindings);
+	if (!finalRead) return;
+	checkPosition(finalRead, true, bindings, finalRead);
+	const targets = finalRelationTargets(bundle, finalRead, bindings, model);
+	if (!targets.size) return;
+
+	const names = new Set(
 		[
-			...(names ?? bundle.bindings?.keys() ?? []),
+			...(scope?.names ?? []),
+			...(bundle.bindings?.keys() ?? []),
+			...(bundle.mutationBindings?.keys() ?? []),
+			...(bundle.runtimeBindings?.keys() ?? []),
 			...(bundle.cteQuery?.ctes.map(({ name }) => name) ?? []),
+			...(sequence?.flatMap(({ bindName }) =>
+				bindName === undefined ? [] : [bindName],
+			) ?? []),
 		].map(foldSqliteIdentifier),
 	);
-	if (
-		localNames.size === 0 ||
-		![...model.tables.keys()].some((table) =>
-			localNames.has(foldSqliteIdentifier(table)),
-		)
-	)
-		return;
-
-	const check = (table: string | undefined) => {
-		if (table !== undefined && localNames.has(foldSqliteIdentifier(table)))
+	for (const target of targets) {
+		if (names.has(foldSqliteIdentifier(target)))
 			throw new Error(
-				`SQLite relation table "${table}" cannot share the name of a binding or WITH query. Give the binding another name.`,
+				`SQLite relation table "${target}" cannot share the name of a binding or WITH query. Give the binding another name.`,
 			);
-	};
-	const checkPath = (
-		from: string,
-		path: readonly string[],
-		bindings?: BindingSchemas,
-	): string | undefined => {
-		let table = from;
-		for (const [index, segment] of path.entries()) {
-			const metadata = index === 0 && bindings?.get(table)?.relationFilters;
-			const virtual = metadata
-				? metadata.relations.find(({ relation }) => relation === segment)
-				: undefined;
-			const declared = virtual
-				? undefined
-				: findDeclaredRelation(model, table, segment);
-			const target = virtual?.targetTable ?? declared?.target;
-			if (target === undefined) return undefined;
-			check(virtual?.through ?? declared?.through);
-			check(target);
-			table = target;
-		}
-		return table;
-	};
-	const visitIncludes = (
-		from: string,
-		includes: readonly IncludeIntent[] | undefined,
-		outer: readonly PredicateScope[],
-		bindings?: BindingSchemas,
-	) => {
-		for (const include of includes ?? []) {
-			const target = checkPath(
-				from,
-				(include.via ?? include.relation).split('.'),
-				bindings,
-			);
-			if (target === undefined) continue;
-			visit(
-				include.where,
-				[{ table: target }, { table: from }, ...outer],
-				false,
-			);
-			visitIncludes(target, include.include, [{ table: from }, ...outer]);
-		}
-	};
-	const visit = (
-		value: unknown,
-		scopes: readonly PredicateScope[],
-		isQuery: boolean,
-		qualifiers?: ReadonlySet<string>,
-	): void => {
-		forEachIntentNode(
-			value,
-			isQuery,
-			(node) => {
-				if (
-					node !== value &&
-					node.type === 'select' &&
-					typeof node.from === 'string'
-				) {
-					visitQuery(node as unknown as QueryIntent, scopes);
-					return false;
-				}
-				const source = scopes[0]?.table;
-				if (node.kind !== 'relationColumn' && node.kind !== 'relationFilter') {
-					if (
-						source &&
-						typeof node.field === 'string' &&
-						node.field.includes('.')
-					) {
-						const { table, relations } = predicateFieldPath(
-							{
-								field: node.field,
-								...(typeof node.row === 'number' && { row: node.row }),
-								...(node.rowByName === true && { rowByName: true }),
-							},
-							scopes,
-							(from, relation) =>
-								findDeclaredRelation(model, from, relation) !== undefined,
-						);
-						if (relations[0] && !qualifiers?.has(relations[0]))
-							checkPath(table, relations);
-					}
-					return;
-				}
-				const proof = getTrustedNqlRelationFilterFields(node);
-				const path =
-					typeof node.relation === 'string'
-						? node.relation.split('.')
-						: Array.isArray(node.relation)
-							? (node.relation as readonly string[])
-							: [];
-				const target =
-					proof?.targetTable ?? (source && checkPath(source, path));
-				if (proof) {
-					check(proof.through);
-					for (const hop of proof.hops) check(hop.target);
-					check(target);
-				}
-				if (node.kind === 'relationFilter' && target !== undefined) {
-					const alias = typeof node.alias === 'string' ? node.alias : undefined;
-					visit(node.where, [{ table: target, alias }, ...scopes], false);
-					return false;
-				}
-			},
-			{ prune: true },
-		);
-	};
-	const visitQuery = (
-		query: QueryIntent,
-		outer: readonly PredicateScope[] = [],
-	) => {
-		const qualifiers = new Set<string>();
-		for (const join of query.joins ?? []) {
-			if (join.relation) checkPath(query.from, join.relation.split('.'));
-			if (join.table) qualifiers.add(join.table);
-			if (typeof join.alias === 'string') qualifiers.add(join.alias);
-		}
-		visitIncludes(
-			query.from,
-			query.include,
-			outer,
-			bundle.bindingOutputSchemas,
-		);
-		visit(
-			{ ...query, include: undefined },
-			[{ table: query.from }, ...outer],
-			true,
-			qualifiers,
-		);
-	};
-
-	for (const [name, query] of bundle.bindings ?? []) {
-		if ((!names || names.has(name)) && !bundle.runtimeBindings?.has(name))
-			visitQuery(query);
 	}
-	if (bundle.query) visitQuery(bundle.query);
-	if (bundle.cteQuery) visit(bundle.cteQuery, [], true);
-	if (bundle.setOperation) visit(bundle.setOperation, [], true);
-	if (bundle.mutation)
-		visit(bundle.mutation, [{ table: bundle.mutation.table }], false);
 }

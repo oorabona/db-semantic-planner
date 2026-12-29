@@ -594,12 +594,6 @@ function createBindingIncludeDecision(
 			include.relation,
 			`strategy '${requested.strategy}' was requested by ${requested.reason}`,
 		);
-	if (choice && relationType === 'hasMany' && choice.strategy !== 'json_agg')
-		throw bindingFinalIncludeError(
-			intent.from,
-			include.relation,
-			'use the json_agg strategy for a nested to-many relation',
-		);
 
 	return {
 		id: `binding-include-${index}`,
@@ -942,15 +936,6 @@ export function createBindingFinalPlan(
 			isAmbiguous: false,
 		},
 	});
-}
-
-function compiledBindingIncludePlan(
-	compiled: CompiledQuery,
-): PlanReport | undefined {
-	const plan = issuedValueMark(compiled, NQL_COMPILED_READ_PLAN) as
-		| PlanReport
-		| undefined;
-	return plan && bindingFinalPlanHasIncludes(plan) ? plan : undefined;
 }
 
 function bindingFinalPlanHasIncludes(planReport: PlanReport): boolean {
@@ -2236,9 +2221,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			bundle,
 			this.nqlBundleCompileOptions(),
 		);
-		const plan = compiledBindingIncludePlan(compiled);
 		return {
-			...(plan && { plan }),
 			sql: compiled.sql,
 			params: compiled.parameters as readonly unknown[],
 			meta: {
@@ -2684,7 +2667,6 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					),
 					this.nqlBundleCompileOptions(),
 				);
-				finalPlan = compiledBindingIncludePlan(compiled);
 				sequence.push({
 					kind: 'query',
 					sql: compiled.sql,

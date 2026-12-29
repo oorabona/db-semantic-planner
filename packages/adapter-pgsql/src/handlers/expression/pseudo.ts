@@ -507,25 +507,19 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 	const order = sortBy(
 		sqlColumnRef(queryLocal(depthName), queryLocal(cteAlias)),
 	);
-	const aggregate = config.bindingScalar
-		? ctx.compilerDialect?.aggregateRelationColumn?.(
-				selected,
-				order,
-				ctx.model
-					?.getTable(table)
-					?.columns.find(({ name }) => name === selectColumn),
-			)
+	const dialectAggregate = config.bindingScalar
+		? ctx.compilerDialect?.includeJson?.aggregate
 		: undefined;
 	const finalSelect: SelectStmt = {
 		targetList: [
 			{
 				ResTarget: {
-					val:
-						aggregate ??
-						coalesceExpr([
-							funcCall('json_agg', [selected], { orderBy: [order] }),
-							emptyJsonArrayNode(),
-						]),
+					val: dialectAggregate
+						? funcCall(dialectAggregate, [selected], { orderBy: [order] })
+						: coalesceExpr([
+								funcCall('json_agg', [selected], { orderBy: [order] }),
+								emptyJsonArrayNode(),
+							]),
 				},
 			},
 		],

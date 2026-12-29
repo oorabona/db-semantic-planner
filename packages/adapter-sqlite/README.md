@@ -1252,22 +1252,17 @@ try {
 }
 ```
 
-A read binding retains a relation when its projection includes the relation
-key. Select a related field for a dotted scalar output. Use `relation.*` for a
-supported non-recursive nested result and a scalar such as `allReports.name`
-for a recursive relation read. Scalar arrays support text, UUID, Boolean and
-16- or 32-bit integer fields. For a filtered target or another column type,
-read supported nested or typed relation rows and project the field in the
-application.
+A read binding retains the relation key when its projection includes that
+key. In the program's final plain read, select a related scalar field, use
+`relation.*` for a nested to-one result, or select a recursive text field
+such as `allReports.name`. For a filtered target, use a nested to-one include
+and project the field in the application.
 
-Give a binding or `WITH` query a different name from each declared table
-that a relation reads in the same statement. SQLite compares these names
-without regard to ASCII letter case. To use a relation through a binding in
-a write, bind the read's named scalar output first, then write from that
-binding. For example, add `as label | bind picked` to the relation read below
-and follow it with `insert into archive from picked | select id, label` for
-an archive with those columns. SQLite captures `picked` in the same
-transaction before executing the write.
+Give each binding and `WITH` query in the program a different name from the
+declared tables those relations read. SQLite compares the names without
+regard to ASCII letter case. For a read inside a `WITH`, a set operation,
+a binding that a later statement consumes, or a write source or predicate,
+read the relation in the final statement or in a separate call.
 
 ```js
 import { createOrm, ref, schema } from '@dbsp/core';
@@ -1763,7 +1758,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
-| NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles use the typed SQLite compiler for ordinary reads, sets, `WITH`, and read bindings with proven relation keys. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
+| NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles support ordinary reads, sets and `WITH`. The final plain read can follow a proven relation key from a binding. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
 | NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar captures, `INSERT` and `UPSERT` from a binding, and ordinary, `WITH`, or set results in one writer transaction. A captured read can supply the key for a later relation read. | Available for scalar captures |
 | NQL writes directly from a declared table | Read a declared table when the source and target satisfy name and type checks | Use `SELECT` with a named projection, bind its output, and insert or upsert from that binding. | Available through a binding |
 

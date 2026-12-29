@@ -81,11 +81,6 @@ export interface CompilerDialect {
 		output: string,
 		fields: NonNullable<ReturnType<typeof getTrustedNqlRelationFilterFields>>,
 	) => void;
-	readonly aggregateRelationColumn?: (
-		value: Node,
-		order: Node,
-		column: ColumnIR | undefined,
-	) => Node;
 	readonly includeFlat?: {
 		readonly order: IncludeJsonDialect['order'];
 		readonly join: (

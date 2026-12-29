@@ -45,8 +45,6 @@ export type SqliteReadOutput =
 			readonly included?: SqliteIncludedRows;
 			readonly inlineJsonb?: true;
 			readonly aggregateScalar?: true;
-			/** JSON emitted by SQLite's scalar relation aggregate. */
-			readonly canonicalRelationArray?: true;
 			readonly computed?:
 				| 'json'
 				| 'aggregate'
