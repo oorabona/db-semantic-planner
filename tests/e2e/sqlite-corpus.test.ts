@@ -6525,6 +6525,244 @@ it('matches typed scalar functions, date extrema, and computed predicate subquer
 	await expect(pgOverflow.all()).rejects.toMatchObject({ code: '22003' });
 });
 
+it('matches typed named sources in reads, inserts and upserts', async (test) => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema({
+		employees: { id },
+		archive: { id, label: 'text' },
+	});
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	await client.query(
+		'CREATE TEMP TABLE employees(id INT PRIMARY KEY); CREATE TEMP TABLE archive(id INT PRIMARY KEY, label TEXT UNIQUE)',
+	);
+	database.exec(
+		'CREATE TABLE employees(id INT PRIMARY KEY); CREATE TABLE archive(id INT PRIMARY KEY, label TEXT UNIQUE ON CONFLICT FAIL)',
+	);
+	const seed = `INSERT INTO employees VALUES (1), (2), (3); INSERT INTO archive VALUES (2, 'old')`;
+	await client.query(seed);
+	database.exec(seed);
+	const pg = createPgAdapter(client, {
+		borrowedClient: true,
+		managedTransactions: true,
+		schemaName: 'pg_temp',
+	});
+	for (const [engine, adapter] of [
+		['PostgreSQL', pg],
+		['SQLite', createSqliteAdapter(database)],
+	] as const) {
+		const orm = createOrm({ schema: definition, adapter });
+		const sqlite = engine === 'SQLite';
+		const read = () =>
+			orm
+				.withCte('input', { materialized: true })
+				.fromUnnest(
+					{
+						id: [1, 2],
+						counter: [9007199254740992n, 9007199254740993n],
+						document: [null, 'null'],
+					},
+					{ id: 'int4', counter: 'int8', document: 'jsonb' },
+				)
+				.withCte('display')
+				.as((db) =>
+					db
+						.select('input')
+						.columns([
+							'id',
+							exprRef('input.counter').as('counter', { js: 'string' }),
+							'document',
+						]),
+				)
+				.withCte('picked', { materialized: false })
+				.as((db) =>
+					db
+						.select('employees')
+						.join('display', {
+							as: 'i',
+							type: 'left',
+							on: eq('employees.id', exprRef('i.id')),
+						})
+						.columns([
+							exprRef('employees.id').as('id'),
+							exprRef('i.counter').as('counter'),
+							exprRef('i.document').as('document'),
+						]),
+				);
+		const readSql = sqlite
+			? `WITH "input" AS MATERIALIZED (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "counter", "__dbsp_batch_rows"."value" ->> 2 AS "document" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows"), "display" AS (SELECT "input"."id", "input"."counter" AS "counter", "input"."document" FROM "input"), "picked" AS NOT MATERIALIZED (SELECT "employees"."id" AS "id", "i"."counter" AS "counter", "i"."document" AS "document" FROM "main"."employees" LEFT JOIN "display" AS "i" ON "employees"."id" = "i"."id")`
+			: `WITH input AS MATERIALIZED (SELECT t.id AS id, t.counter AS counter, t.document AS document FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int8[])) AS counter, pg_catalog.unnest(CAST($3 AS jsonb[])) AS document WHERE CASE WHEN NOT ((CAST($3 AS jsonb[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest input: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS jsonb[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t), display AS (SELECT input.id, input.counter AS counter, input.document FROM input), picked AS NOT MATERIALIZED (SELECT employees.id AS id, i.counter AS counter, i.document AS document FROM pg_temp.employees LEFT JOIN display AS i ON employees.id = i.id)`;
+		const readParams = sqlite
+			? ['[["1","9007199254740992",null],["2","9007199254740993","null"]]']
+			: [
+					[1, 2],
+					[9007199254740992n, 9007199254740993n],
+					[null, 'null'],
+				];
+		const all = read().query((db) => db.select('picked').orderBy('id'));
+		const explicit = read().query((db) =>
+			db.select('picked').columns([star()]).orderBy('id'),
+		);
+		const sqliteReceiver =
+			' SELECT "picked"."id", "picked"."counter", "picked"."document" FROM "picked" ORDER BY "picked"."id" ASC NULLS LAST';
+		const expectedRows = [
+			{ id: 1, counter: '9007199254740992', document: null },
+			{ id: 2, counter: '9007199254740993', document: null },
+			{ id: 3, counter: null, document: null },
+		];
+		for (const [query, pgReceiver] of [
+			[all, ' SELECT picked.* FROM picked ORDER BY picked.id ASC'],
+			[explicit, ' SELECT * FROM picked ORDER BY picked.id ASC'],
+		] as const) {
+			expect(query.dump().sql).toBe(
+				readSql + (sqlite ? sqliteReceiver : pgReceiver),
+			);
+			expect(query.dump().params).toStrictEqual(readParams);
+			expect(await query.all()).toStrictEqual(expectedRows);
+		}
+		const sqlNull = read().query((db) =>
+			db
+				.select('picked')
+				.columns(['id'])
+				.where(isNull('document'))
+				.orderBy('id'),
+		);
+		expect(sqlNull.dump().sql).toBe(
+			readSql +
+				(sqlite
+					? ' SELECT "picked"."id" FROM "picked" WHERE "picked"."document" IS NULL ORDER BY "picked"."id" ASC NULLS LAST'
+					: ' SELECT picked.id FROM picked WHERE picked.document IS NULL ORDER BY picked.id ASC'),
+		);
+		expect(sqlNull.dump().params).toStrictEqual(readParams);
+		expect(await sqlNull.all()).toStrictEqual([{ id: 1 }, { id: 3 }]);
+		const empty = orm
+			.withCte('input', { materialized: false })
+			.fromUnnest({ id: [] }, { id: 'int4[] ' })
+			.withCte('picked', { materialized: true })
+			.as((db) => db.select('input').columns(['id']))
+			.query((db) => db.select('picked'));
+		expect(empty.dump().sql).toBe(
+			sqlite
+				? `WITH "input" AS NOT MATERIALIZED (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows"), "picked" AS MATERIALIZED (SELECT "input"."id" FROM "input") SELECT "picked"."id" FROM "picked"`
+				: `WITH input AS NOT MATERIALIZED (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t), picked AS MATERIALIZED (SELECT input.id FROM input) SELECT picked.* FROM picked`,
+		);
+		expect(empty.dump().params).toStrictEqual(sqlite ? ['[]'] : [[]]);
+		expect(await empty.all()).toStrictEqual([]);
+		const earlier = orm
+			.withCte('prior')
+			.as(orm.select('employees').columns(['id']).where(gt('id', 1)))
+			.withCte('employees')
+			.fromUnnest({ id: [9] }, { id: 'int4' })
+			.query((db) => db.select('prior').orderBy('id'));
+		expect(earlier.dump().sql).toBe(
+			sqlite
+				? `WITH "prior" AS (SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" > $1), "employees" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "temp"."json_each"($2) AS "__dbsp_batch_rows") SELECT "prior"."id" FROM "prior" ORDER BY "prior"."id" ASC NULLS LAST`
+				: 'WITH prior AS (SELECT employees.id FROM pg_temp.employees WHERE employees.id > $1), employees AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS t) SELECT prior.* FROM prior ORDER BY prior.id ASC',
+		);
+		expect(earlier.dump().params).toStrictEqual(
+			sqlite ? [1n, '[["9"]]'] : [1, [9]],
+		);
+		expect(await earlier.all()).toStrictEqual([{ id: 2 }, { id: 3 }]);
+		const activeEmployees = orm
+			.withCte('input')
+			.fromUnnest(
+				{ id: [99, 98], employeeId: [1, 2], active: [false, true] },
+				{ id: 'int4', employeeId: 'int4', active: 'boolean' },
+			)
+			.query((db) =>
+				db
+					.select('employees')
+					.join('input', {
+						as: 'i',
+						on: and(
+							eq('employees.id', exprRef('i.employeeId')),
+							eq('i.active', true),
+						),
+					})
+					.columns([exprRef('employees.id').as('id')])
+					.where(eq('id', 2)),
+			);
+		expect(activeEmployees.dump().sql).toBe(
+			sqlite
+				? 'WITH "input" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "employeeId", CAST("__dbsp_batch_rows"."value" ->> 2 AS INTEGER) AS "active" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") SELECT "employees"."id" AS "id" FROM "main"."employees" JOIN "input" AS "i" ON "employees"."id" = "i"."employeeId" AND "i"."active" = $3 WHERE "employees"."id" = $2'
+				: 'WITH input AS (SELECT t.id AS id, t."employeeId" AS "employeeId", t.active AS active FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "employeeId", pg_catalog.unnest(CAST($3 AS boolean[])) AS active) AS t) SELECT employees.id AS id FROM pg_temp.employees JOIN input AS i ON employees.id = i."employeeId" AND i.active = $5 WHERE employees.id = $4',
+		);
+		expect(activeEmployees.dump().params).toStrictEqual(
+			sqlite
+				? ['[["99","1","0"],["98","2","1"]]', 2n, 1n]
+				: [[99, 98], [1, 2], [false, true], 2, true],
+		);
+		expect(await activeEmployees.all()).toStrictEqual([{ id: 2 }]);
+
+		const write = () =>
+			orm
+				.withCte('input', { materialized: false })
+				.fromUnnest(
+					{ id: [2, 3], label: ['updated', 'new'] },
+					{ id: 'int4', label: 'text' },
+				);
+		const insert = write().query((db) =>
+			db
+				.insert('archive')
+				.from('input', { columns: ['id', 'label'] })
+				.where(eq('id', 3))
+				.returning(['id', 'label']),
+		);
+		const upsert = write().query((db) =>
+			db
+				.upsert('archive')
+				.from('input', { columns: ['id', 'label'] })
+				.where(eq('id', 2))
+				.onConflict(['id'])
+				.doUpdate()
+				.returning(['id', 'label']),
+		);
+		const writeSql = sqlite
+			? `WITH "input" AS NOT MATERIALIZED (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "label" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") SELECT "input"."id", "input"."label" FROM "input" WHERE "input"."id" = $2`
+			: `WITH input AS NOT MATERIALIZED (SELECT t.id AS id, t.label AS label FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS t) SELECT input.id, input.label FROM input WHERE input.id = $3`;
+		const destination = sqlite
+			? 'INSERT INTO "main"."archive" ("id", "label")'
+			: 'INSERT INTO pg_temp.archive (id, label)';
+		const returning = sqlite
+			? 'RETURNING "archive"."id" AS "id", "archive"."label" AS "label"'
+			: 'RETURNING archive.id AS id, archive.label AS label';
+		expect(insert.dump().sql).toBe(`${destination} ${writeSql} ${returning}`);
+		expect(insert.dump().params).toStrictEqual(
+			sqlite
+				? ['[["2","updated"],["3","new"]]', 3n]
+				: [[2, 3], ['updated', 'new'], 3],
+		);
+		expect(await insert.execute()).toStrictEqual([{ id: 3, label: 'new' }]);
+		expect(upsert.dump().sql).toBe(
+			sqlite
+				? `${destination} WITH "__dbsp_proposals" AS MATERIALIZED (SELECT "__dbsp_input"."id" AS "id", "__dbsp_input"."label" AS "label", "row_number"() OVER () AS "__dbsp_source_position" FROM (${writeSql}) AS "__dbsp_input") SELECT "__dbsp_proposals"."id", "__dbsp_proposals"."label" FROM "__dbsp_proposals" WHERE (SELECT "dbsp_unique_batch_keys"(COALESCE((SELECT "count"(*) FROM "__dbsp_proposals" WHERE "__dbsp_proposals"."id" COLLATE "BINARY" IS NOT NULL GROUP BY "__dbsp_proposals"."id" COLLATE "BINARY" HAVING "count"(*) > 1 LIMIT 1), 1), 'id')) ORDER BY "__dbsp_proposals"."__dbsp_source_position" ON CONFLICT ("id") DO UPDATE SET "label" = "excluded"."label" ${returning}`
+				: `${destination} ${writeSql} ON CONFLICT (id) DO UPDATE SET label = excluded.label ${returning}`,
+		);
+		expect(upsert.dump().params).toStrictEqual(
+			sqlite
+				? ['[["2","updated"],["3","new"]]', 2n]
+				: [[2, 3], ['updated', 'new'], 2],
+		);
+		expect(await upsert.execute()).toStrictEqual([{ id: 2, label: 'updated' }]);
+		const rejected = orm
+			.withCte('input')
+			.fromUnnest(
+				{ id: [4, 5], label: ['valid', 'updated'] },
+				{ id: 'int4', label: 'text' },
+			)
+			.query((db) =>
+				db.insert('archive').from('input', { columns: ['id', 'label'] }),
+			);
+		await expect(rejected.execute()).rejects.toThrow(/unique constraint/i);
+		expect(await orm.select('archive').orderBy('id').all()).toStrictEqual([
+			{ id: 2, label: 'updated' },
+			{ id: 3, label: 'new' },
+		]);
+	}
+});
+
 it('matches aggregate scalars and named reads on PostgreSQL and SQLite', async () => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const definition = schema(

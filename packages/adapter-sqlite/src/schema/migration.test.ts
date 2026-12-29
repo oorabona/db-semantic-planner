@@ -86,6 +86,7 @@ async function migrationFixture(
 	const built = await import('@dbsp/adapter-sqlite');
 	const target = built.createSqliteAdapter(path);
 	closeOwned = () => target.close();
+	await target.executeRaw('SELECT 1');
 	return {
 		database,
 		target,

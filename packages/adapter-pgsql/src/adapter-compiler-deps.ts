@@ -11,10 +11,13 @@ import type {
 	DialectCapabilities,
 	IncludePayloadShape,
 	ModelIR,
+	OutputDescriptor,
 	PlanReport,
 	ResolvedCondition,
 	ResolvedRange,
+	UnnestCteIntent,
 } from '@dbsp/types';
+import type { Node } from '@pgsql/types';
 import type { FkColumnDerivation } from './assert-field.js';
 import type { BindingNameRegistry, QueryScope } from './binding-registry.js';
 import type { CompilerDialect } from './compiler-dialect.js';
@@ -39,6 +42,14 @@ export interface AdapterCompilerDeps {
 		readonly includePlan?: Pick<PlanReport, 'execution' | 'decisions'>;
 		readonly includePayloads?: (shapes: readonly IncludePayloadShape[]) => void;
 		complete<T>(envelope: ProjectionEnvelope<T>): ProjectionEnvelope<T>;
+	};
+	readonly compileUnnestSource?: (
+		cte: UnnestCteIntent,
+		firstParameter: number,
+	) => {
+		readonly statement: Node;
+		readonly parameters: readonly unknown[];
+		readonly declaredOutputs: readonly OutputDescriptor[];
 	};
 	readonly validateMutationWhere?: (
 		condition: ResolvedCondition,
