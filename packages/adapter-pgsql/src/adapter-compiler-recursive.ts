@@ -48,12 +48,7 @@ import {
 	deduplicateRootProjection,
 	nestedSelectCompiler,
 } from './adapter-compiler-select.js';
-import {
-	binaryExpr,
-	integerNode,
-	sqlColumnRef,
-	stringNode,
-} from './ast-helpers.js';
+import { binaryExpr, integerNode, sqlColumnRef } from './ast-helpers.js';
 import {
 	emittedBindName,
 	hasBindingName,
@@ -1223,13 +1218,14 @@ function buildRawCte(
 	// Compile step (recursive) query
 	const stepQuery = cte.step as QueryIntent;
 	const issuedStepDeps = withIssuedReadDeps(stepQuery, scopedStepDeps);
+	const stepPlan = createPlanReportForCteQuery(
+		stepQuery,
+		issuedStepDeps,
+		getRegisteredProjection(stepProjectionRegistry, stepQuery.from) !==
+			undefined,
+	);
 	const rawStepCompiled = compileSelectEnvelope(
-		createPlanReportForCteQuery(
-			stepQuery,
-			issuedStepDeps,
-			getRegisteredProjection(stepProjectionRegistry, stepQuery.from) !==
-				undefined,
-		),
+		stepPlan,
 		options,
 		issuedStepDeps,
 	);
@@ -1251,13 +1247,32 @@ function buildRawCte(
 	];
 	let stepAst = shiftedStepAst;
 	if (cte.maxDepth !== undefined) {
-		// Depth guard: "depthColumn" < $N, ANDed with the step's own WHERE
+		const depthColumn = cte.depthColumn ?? 'depth';
+		const execution = stepPlan.execution;
+		const ranges = execution
+			? [execution.rootRange, ...execution.joins.map(({ range }) => range)]
+			: [];
+		const recursiveRange = ranges.find(
+			({ source, table }) => source === 'local' && table === cte.name,
+		);
+		const ambiguousDepth =
+			baseCompiled.projection.kind === 'known' &&
+			baseCompiled.projection.outputs.has(depthColumn) &&
+			ranges.some(
+				({ source, table }) =>
+					source === 'declared' &&
+					issuedStepDeps.declaredNames?.logicalColumn(table, depthColumn) !==
+						undefined,
+			);
 		allParams.push(cte.maxDepth);
 		stepAst = withDepthGuard(
 			shiftedStepAst,
-			cte.depthColumn ?? 'depth',
+			depthColumn,
 			allParams.length,
 			cte.name,
+			ambiguousDepth && recursiveRange
+				? queryLocal(recursiveRange.alias)
+				: undefined,
 		);
 	}
 	const stepSql = deparseQuoted(stepAst);
@@ -1299,6 +1314,7 @@ function withDepthGuard(
 	depthColumn: string,
 	paramNumber: number,
 	cteName: string,
+	qualifier?: ReturnType<typeof queryLocal>,
 ): Node {
 	const step = (stepAst as { SelectStmt?: SelectStmt }).SelectStmt;
 	if (
@@ -1311,7 +1327,7 @@ function withDepthGuard(
 	}
 	const guard = binaryExpr(
 		'<',
-		{ ColumnRef: { fields: [stringNode(depthColumn)] } },
+		sqlColumnRef(queryLocal(depthColumn), qualifier),
 		createParamRef(paramNumber),
 	);
 	return {

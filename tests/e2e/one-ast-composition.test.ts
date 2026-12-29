@@ -4443,6 +4443,51 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 		expect(await query.all()).toEqual([{ id: 5 }, { id: 6 }]);
 	});
 
+	it('bounds the recursive range when the joined table also has a depth column', async () => {
+		await execInSchema(
+			SCHEMA,
+			`CREATE TABLE depth_nodes (id integer PRIMARY KEY, parent_id integer, depth integer);
+			 INSERT INTO depth_nodes VALUES (1, NULL, -1), (2, 1, -1), (3, 2, -1), (4, 3, -1);`,
+		);
+		const definition = schema({
+			depthNodes: {
+				id: { type: 'integer', primaryKey: true },
+				parentId: { type: 'integer', nullable: true },
+				depth: 'integer',
+			},
+		});
+		const orm = createOrm({
+			schema: definition,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const query = orm
+			.recursive('walk', {
+				base: orm
+					.select('depthNodes')
+					.columns(['id', literal(0).as('depth')])
+					.where(eq('id', 1)),
+				step: orm
+					.select('depthNodes')
+					.join('walk', {
+						as: 'r',
+						on: eq('depthNodes.parentId', exprRef('r.id')),
+					})
+					.columns(['id', op('+', exprRef('r.depth'), literal(1)).as('depth')]),
+				maxDepth: 2,
+			})
+			.columns(['id', 'depth'])
+			.orderBy('depth');
+		expect.soft(query.dump()).toMatchObject({
+			sql: 'WITH RECURSIVE walk AS (SELECT depth_nodes.id, 0 AS depth FROM one_ast_composition_e2e.depth_nodes WHERE depth_nodes.id = $1 UNION ALL SELECT depth_nodes.id, r.depth + 1 AS depth FROM one_ast_composition_e2e.depth_nodes JOIN walk AS r ON depth_nodes.parent_id = r.id WHERE r.depth < $2) SELECT walk.id, walk.depth FROM walk ORDER BY walk.depth ASC',
+			params: [1, 2],
+		});
+		expect(await query.all()).toStrictEqual([
+			{ id: 1, depth: 0 },
+			{ id: 2, depth: 1 },
+			{ id: 3, depth: 2 },
+		]);
+	});
+
 	it('filters the root row after a beforeQuery hook copies the include predicate', async () => {
 		let copies = 0;
 		const orm = createOrm({
