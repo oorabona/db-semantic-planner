@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import {
 	and,
 	any,
@@ -1741,6 +1742,10 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 			expect(Object.getOwnPropertyDescriptor(params[0], property)?.get).toBe(
 				get,
 			);
+			const sibling = property === 'kind' ? 'value' : 'kind';
+			expect(Object.getOwnPropertyDescriptor(params[0], sibling)?.value).toBe(
+				property === 'kind' ? 'x' : 'param',
+			);
 		},
 	);
 
@@ -1753,9 +1758,24 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 		]);
 	});
 
-	it('validates the JSON key carrier before extracting its value', () => {
-		const key = { kind: 'param', value: 'x' } as const;
-		Object.setPrototypeOf(key, { [EXPRESSION_BRAND]: true });
+	it('binds a plain JSON key from another realm or with no prototype', () => {
+		for (const key of [
+			runInNewContext("({ kind: 'param', value: 'x' })"),
+			Object.assign(Object.create(null), { kind: 'param', value: 'x' }),
+		]) {
+			const { sql, params } = where({ kind: 'jsonExists', field: 'data', key });
+			expect([sql, params]).toStrictEqual([
+				select('categories.data ? $1'),
+				['x'],
+			]);
+		}
+	});
+
+	it('validates an incompatible brand before extracting a plain JSON key', () => {
+		const key = runInNewContext(
+			"Object.prototype[brand] = true; ({ kind: 'param', value: 'x' })",
+			{ brand: EXPRESSION_BRAND },
+		);
 		expect(() => where({ kind: 'jsonExists', field: 'data', key })).toThrow(
 			'without a compatible DBSP brand',
 		);
@@ -1776,6 +1796,21 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 		});
 		expect(sql).toBe(select('categories.data ? $1'));
 		expect(params).toStrictEqual([new TaggedKey()]);
+		expect((params[0] as TaggedKey).toPostgres()).toBe('tagged');
+	});
+
+	it('keeps the existing native conversion of a proxied JSON key', () => {
+		const target = { kind: 'param', value: 'x' } as const;
+		const key = new Proxy(target, {
+			get(object, property, receiver) {
+				if (property === 'toPostgres') return () => 'tagged';
+				return Reflect.get(object, property, receiver);
+			},
+		});
+		const { sql, params } = where({ kind: 'jsonExists', field: 'data', key });
+		expect(sql).toBe(select('categories.data ? $1'));
+		expect(params).toEqual([{ kind: 'param', value: 'x' }]);
+		expect((params[0] as { toPostgres(): string }).toPostgres()).toBe('tagged');
 	});
 
 	it.each(['x', null])(

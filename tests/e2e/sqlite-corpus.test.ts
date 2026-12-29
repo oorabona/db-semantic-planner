@@ -2752,28 +2752,45 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		expect(await ids.where(inArray('id', [2, 5, 6, 7])).all()).toStrictEqual(
 			rows(5, 7),
 		);
+		if (orm === pg) {
+			const detached = ids.where(
+				existsSubquery(
+					subquery('documents')
+						.where(eq('id', outerRef('id')))
+						.where(authoredKey('escaped"key')),
+				),
+			);
+			const dump = detached.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([
+				'SELECT documents.id FROM pg_temp.documents WHERE EXISTS (SELECT 1 FROM pg_temp.documents AS documents_sq WHERE documents_sq.id = documents.id AND documents_sq.document ? $1) ORDER BY documents.id ASC',
+				['escaped"key'],
+			]);
+			expect(await detached.all()).toStrictEqual(rows(15));
+		}
+		const authoredWrite = (key: string) =>
+			and(authoredKey(key), or(eq('id', 15), eq('id', 14)));
 		const authoredUpdate = orm
 			.update('documents')
 			.set({ key: 'authored' })
-			.where(authoredKey('escaped"key'))
+			.where(authoredWrite('escaped"key'))
 			.returning(['id', 'key']);
 		const authoredDelete = orm
 			.delete('documents')
-			.where(authoredKey(''))
+			.where(authoredWrite(''))
 			.returning(['id']);
 		for (const [query, pgSql, sqliteSql, params, expected] of [
 			[
 				authoredUpdate,
-				'UPDATE pg_temp.documents SET key = $1 WHERE documents.document ? $2 RETURNING documents.id AS id, documents.key AS key',
-				`UPDATE "main"."documents" SET "key" = $1 WHERE ${keyWhere('$2')} RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
-				['authored', 'escaped"key'],
+				'UPDATE pg_temp.documents SET key = $1 WHERE documents.document ? $2 AND (documents.id = $3 OR documents.id = $4) RETURNING documents.id AS id, documents.key AS key',
+				`UPDATE "main"."documents" SET "key" = $1 WHERE ${keyWhere('$2')} AND ("documents"."id" = $3 OR "documents"."id" = $4) RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
+				['authored', 'escaped"key', ...(orm === pg ? [15, 14] : [15n, 14n])],
 				[{ id: 15, key: 'authored' }],
 			],
 			[
 				authoredDelete,
-				'DELETE FROM pg_temp.documents WHERE documents.document ? $1 RETURNING documents.id AS id',
-				`DELETE FROM "main"."documents" WHERE ${keyWhere('$1')} RETURNING "documents"."id" AS "id"`,
-				[''],
+				'DELETE FROM pg_temp.documents WHERE documents.document ? $1 AND (documents.id = $2 OR documents.id = $3) RETURNING documents.id AS id',
+				`DELETE FROM "main"."documents" WHERE ${keyWhere('$1')} AND ("documents"."id" = $2 OR "documents"."id" = $3) RETURNING "documents"."id" AS "id"`,
+				['', ...(orm === pg ? [15, 14] : [15n, 14n])],
 				rows(15),
 			],
 		] as const) {
@@ -2797,7 +2814,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.select('documents')
 			.where({ kind: 'jsonExists', field: 'document', key: new TaggedKey() })
 			.all(),
-	).rejects.toThrow('text');
+	).rejects.toThrow('Use a text argument for SQLite JSONB key existence.');
 	const depth = `${'['.repeat(1000)}0${']'.repeat(1000)}`;
 	await expect(
 		sqlite
