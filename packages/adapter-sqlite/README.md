@@ -971,6 +971,9 @@ sources. List the output columns in SELECT producers. A receiver can read all
 columns of a closed binding. An earlier binding can supply an INNER or LEFT
 JOIN in a producer or receiver. Qualify projected columns from joined ranges.
 Use a separate statement for a locking read.
+Choose another output name for `true` or `false` in any casing. SQLite renames
+these labels when building a named relation. This also applies to the anchor
+and step of a recursive read.
 
 `fromUnnest()` binds equal-length arrays with a declared scalar element type
 for each column. Empty typed arrays yield an empty source. Supply an explicit

@@ -2553,6 +2553,79 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 	}
 });
 
+test('refuses Boolean keywords before a named output can capture another label', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE nodes (id INTEGER, parent INTEGER, observed INTEGER, recorded INTEGER);
+		INSERT INTO nodes VALUES (1, NULL, 91, 42), (2, 1, 92, 43);`);
+	const definition = schema({
+		nodes: {
+			id: 'integer',
+			parent: { type: 'integer', nullable: true },
+			observed: 'integer',
+			recorded: 'integer',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const outputs = (alias: string) =>
+		[
+			exprRef('nodes.observed').as(alias),
+			exprRef('nodes.recorded').as('column1'),
+			exprRef('nodes.id').as('id'),
+		] as const;
+	const base = (alias: string) =>
+		orm.select('nodes').columns(outputs(alias)).where(eq('id', 1));
+	const recursive = (anchor: string, step: string) =>
+		orm
+			.recursive('walk', {
+				base: base(anchor),
+				step: orm
+					.select('nodes')
+					.join('walk', {
+						as: 'previous',
+						on: eq('nodes.parent', exprRef('previous.id')),
+					})
+					.columns(outputs(step)),
+			})
+			.columns(['column1'])
+			.orderBy('id');
+	const prepares = vi.spyOn(database, 'prepare');
+	for (const [query, label] of [
+		[
+			orm
+				.withCte('named')
+				.as(base('true'))
+				.query((q) => q.select('named').columns(['column1'])),
+			'true',
+		],
+		[
+			orm
+				.withCte('named')
+				.fromUnnest(
+					{ FaLsE: [91], column1: [42] },
+					{ FaLsE: 'int4', column1: 'int4' },
+				)
+				.query((q) => q.select('named').columns(['column1'])),
+			'FaLsE',
+		],
+		[recursive('TRUE', 'other'), 'TRUE'],
+		[recursive('other', 'false'), 'false'],
+	] as const) {
+		await expect(query.all()).rejects.toThrow(
+			`Boolean keyword "${label}" as a named output in a SQLite read is not supported yet (#2222). Choose another name for the output.`,
+		);
+	}
+	expect(prepares).not.toHaveBeenCalled();
+	prepares.mockRestore();
+	expect(await recursive('other', 'other').all()).toStrictEqual([
+		{ column1: 42 },
+		{ column1: 43 },
+	]);
+});
+
 test('refuses unsupported authored recursive arms before preparing SQL', async (test) => {
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());

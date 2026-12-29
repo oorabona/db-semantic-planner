@@ -2046,6 +2046,12 @@ function requireSqliteNamedColumn(name: string): void {
 			'withCte',
 			'Use nonempty, well-formed named columns without NUL characters.',
 		);
+	const folded = foldSqliteIdentifier(name);
+	if (folded === 'true' || folded === 'false')
+		deferredRead(
+			`Boolean keyword "${name}" as a named output`,
+			'Choose another name for the output.',
+		);
 }
 
 function sqliteUnnestBatch(cte: UnnestCteIntent): BatchValuesJoinPayload {
