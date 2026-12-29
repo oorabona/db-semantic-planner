@@ -2346,6 +2346,14 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 			],
 			[
 				departments.columns([
+					subquery('employees')
+						.select('id')
+						.asExpr('identifier', { js: 'string' }),
+				]),
+				'Invalid numeric read option for SQLite scalar output "identifier".',
+			],
+			[
+				departments.columns([
 					employees.count({ as: 'n' }).count({ as: 'n' }).asExpr('n'),
 				]),
 				'Aggregate scalar subquery with read modifiers',

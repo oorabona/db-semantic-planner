@@ -458,7 +458,10 @@ function checkPredicateSubquery(
 		);
 }
 
-type ScalarReadOutput = Pick<NamedReadOutput, 'column' | 'js' | 'inlineJsonb'>;
+type ScalarReadOutput = Pick<
+	NamedReadOutput,
+	'column' | 'js' | 'inlineJsonb' | 'aggregateScalar'
+>;
 
 function scalarFieldOutput(
 	intent: QueryIntent,
@@ -633,7 +636,7 @@ function checkScalarRead(
 			'Calculate the decimal aggregate in a separate read.',
 		);
 	if (!compiled) throw new Error('Missing SQLite scalar aggregate type.');
-	return { column: compiled.result };
+	return { column: compiled.result, aggregateScalar: true };
 }
 
 function checkCondition(
