@@ -103,12 +103,15 @@ export const replCommand = new Command('repl')
 			)
 				throw new Error('--dialect and --db select different databases.');
 			if (sqlite) {
-				if (options.eval === undefined && options.input === undefined)
-					throw new Error('SQLite requires --eval or --input.');
+				const batch = options.eval !== undefined || options.input !== undefined;
 				if (options.import !== undefined || options.use !== undefined)
 					throw new Error(
-						'SQLite NQL batches do not accept --import or --use.',
+						batch
+							? 'SQLite NQL batches do not accept --import or --use.'
+							: 'SQLite sessions do not accept --import or --use.',
 					);
+				if (!batch && options.parse)
+					throw new Error('--parse is not available in the SQLite REPL.');
 			}
 			// Load schema
 			let schemaPath: string;
@@ -220,7 +223,9 @@ export const replCommand = new Command('repl')
 			await startRepl({
 				schema,
 				schemaPath,
-				...(options.db && { databaseUrl: options.db }),
+				...(sqlite
+					? { sqlite: { path: sqlitePath } }
+					: options.db && { databaseUrl: options.db }),
 				...(options.use && { initialSchemaName: options.use }),
 				...(options.parse && { initialParseMode: true }),
 				...(options.exec && { initialExecMode: true }),

@@ -19,7 +19,7 @@ export const SQLITE_ADAPTER_PACKAGE = '@dbsp/adapter-sqlite';
 
 /** Resolve the private adapter relative to the invoking project for a SQLite command. */
 export async function loadProjectSqliteAdapter<Driver>(
-	operation: 'SQLite batches' | 'SQLite schema commands',
+	operation: 'SQLite batches' | 'SQLite schema commands' | 'SQLite sessions',
 ): Promise<{ driver: Driver; entry: URL }> {
 	const fromProject = createRequire(join(process.cwd(), 'package.json'));
 	let resolved: string;

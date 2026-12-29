@@ -8,10 +8,14 @@ import {
 	SQLITE_ADAPTER_PACKAGE,
 } from '../utils/sqlite-database.js';
 import { isExitCommand } from './batch-internals.js';
+import type { ExecutionResult } from './db-connection.js';
 import type { EngineEvent } from './engine/engine-types.js';
 import { readNqlConfirmation } from './mode-escape.js';
 import { describeNqlStatement } from './nql-executor.js';
-import { presentSqliteValue } from './sqlite-presentation.js';
+import {
+	presentSqliteValue,
+	sqliteErrorMessage,
+} from './sqlite-presentation.js';
 import type { QueryResult } from './types.js';
 
 interface SqliteBatchAdapter {
@@ -22,7 +26,26 @@ interface SqliteBatchAdapter {
 			readonly onEmptyResultColumns: (columns: readonly string[]) => void;
 		},
 	): Adapter;
+	createSqliteAdapter(
+		path: string,
+		options: {
+			readonly existingOnly: true;
+			readonly onEmptyResultColumns: (columns: readonly string[]) => void;
+		},
+	): SqliteSessionAdapter;
 	createSqliteCompileOnlyAdapter(): Adapter;
+}
+
+interface SqliteSessionAdapter extends Adapter {
+	close(): Promise<void>;
+	executeRawStatement<T>(
+		sql: string,
+		parameters?: readonly unknown[],
+	): Promise<{
+		rows: T[];
+		columns?: readonly string[];
+		columnValues?: unknown[][];
+	}>;
 }
 
 type SqliteBatchCore = Pick<
@@ -30,9 +53,11 @@ type SqliteBatchCore = Pick<
 	'createHookManager' | 'createOrm' | 'nqlRaw'
 >;
 
-async function loadSqliteBatchDependencies() {
+async function loadSqliteBatchDependencies(interactive: boolean) {
 	const { driver, entry: adapterUrl } =
-		await loadProjectSqliteAdapter<SqliteBatchAdapter>('SQLite batches');
+		await loadProjectSqliteAdapter<SqliteBatchAdapter>(
+			interactive ? 'SQLite sessions' : 'SQLite batches',
+		);
 	// An adapter accepts plans issued by the same installed copy of core.
 	const coreManifest = findPackageJSON('@dbsp/core', adapterUrl);
 	const corePackage = coreManifest
@@ -55,18 +80,24 @@ function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-export async function openSqliteBatch(
+export async function openSqliteSession(
 	path: string | undefined,
 	model: ModelIR,
+	mode: 'batch' | 'interactive',
 ) {
-	const uri =
-		path === undefined ? undefined : existingSqliteFile(path, 'rw').uri;
+	const errorMessage = mode === 'interactive' ? sqliteErrorMessage : message;
+	const file = path === undefined ? undefined : existingSqliteFile(path, 'rw');
 	const {
 		driver,
 		core: { createHookManager, createOrm, nqlRaw },
-	} = await loadSqliteBatchDependencies();
+	} = await loadSqliteBatchDependencies(mode === 'interactive');
 	const database =
-		uri === undefined ? undefined : driver.openSqliteDatabase(uri);
+		file && mode === 'batch' ? driver.openSqliteDatabase(file.uri) : undefined;
+	let worker: SqliteSessionAdapter | undefined;
+	async function close(): Promise<void> {
+		if (worker) await worker.close();
+		else database?.close();
+	}
 	try {
 		let affectedRows: number | undefined;
 		let emptyResultColumns: readonly string[] = [];
@@ -75,19 +106,51 @@ export async function openSqliteBatch(
 				affectedRows = (affectedRows ?? 0) + context.affectedRows;
 			return rows;
 		});
-		const adapter = database
-			? driver.createSqliteAdapter(database, {
-					onEmptyResultColumns: (columns) => {
-						emptyResultColumns = columns;
-					},
-				})
-			: driver.createSqliteCompileOnlyAdapter();
+		const onEmptyResultColumns = (columns: readonly string[]) => {
+			emptyResultColumns = columns;
+		};
+		if (file && mode === 'interactive') {
+			worker = driver.createSqliteAdapter(file.path, {
+				existingOnly: true,
+				onEmptyResultColumns,
+			});
+			await worker.executeRawStatement('SELECT 1');
+		}
+		const adapter =
+			worker ??
+			(database
+				? driver.createSqliteAdapter(database, { onEmptyResultColumns })
+				: driver.createSqliteCompileOnlyAdapter());
 		const orm = createOrm({ model, adapter, hooks });
 		return {
-			close() {
-				database?.close();
+			close,
+			async executeRaw(
+				sql: string,
+				parameters: readonly unknown[] = [],
+			): Promise<ExecutionResult> {
+				if (!worker) throw new Error('Use --db sqlite:<path> to execute SQL.');
+				const start = performance.now();
+				const raw = await worker.executeRawStatement<Record<string, unknown>>(
+					sql,
+					parameters,
+				);
+				const columns = [...(raw.columns ?? [])];
+				const repeated =
+					raw.columnValues && new Set(columns).size !== columns.length
+						? {
+								rows: raw.columnValues,
+								texts: [],
+							}
+						: undefined;
+				return {
+					rows: raw.rows,
+					columns,
+					rowCount: raw.rows.length,
+					executionTimeMs: performance.now() - start,
+					...(repeated && { repeated }),
+				};
 			},
-			async submit(input: string): Promise<EngineEvent[]> {
+			async submit(input: string, execute = true): Promise<EngineEvent[]> {
 				const statement = input.trimStart();
 				if (isExitCommand(statement)) return [{ type: 'exit' }];
 				if (statement.startsWith('.') || statement.startsWith('!'))
@@ -124,13 +187,12 @@ export async function openSqliteBatch(
 					return [
 						{
 							type: 'query-result',
-							result: { sql: '', params: [], error: message(error) },
+							result: { sql: '', params: [], error: errorMessage(error) },
 						},
 					];
 				}
 				const events: EngineEvent[] = [{ type: 'query-result', result }];
-				if (database === undefined || result.requiresConfirmation)
-					return events;
+				if (!file || !execute || result.requiresConfirmation) return events;
 				affectedRows = undefined;
 				emptyResultColumns = [];
 				const start = performance.now();
@@ -160,7 +222,7 @@ export async function openSqliteBatch(
 							rowCount: 0,
 							columns: [],
 							executionTimeMs: performance.now() - start,
-							error: message(error),
+							error: errorMessage(error),
 						},
 					});
 				}
@@ -169,7 +231,7 @@ export async function openSqliteBatch(
 		};
 	} catch (error) {
 		try {
-			database?.close();
+			await close();
 		} catch (closeError) {
 			throw new AggregateError(
 				[error, closeError],

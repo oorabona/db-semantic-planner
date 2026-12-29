@@ -11,6 +11,7 @@
 import { Box } from 'ink';
 import React from 'react';
 import type { PanelView } from '../engine/engine-types.js';
+import { describeStep } from '../program-statements.js';
 import { ExecutionResultDisplay } from '../result-formatter.js';
 import type { ExecutionResult, QueryResult } from '../types.js';
 import {
@@ -26,6 +27,7 @@ interface InspectionPanelProps {
 	queryResult: QueryResult | null;
 	executionResult: ExecutionResult | null;
 	execMode: boolean;
+	sqlite?: boolean;
 	onViewChange: (view: PanelView) => void;
 }
 
@@ -76,16 +78,22 @@ function PanelContent({
 	queryResult,
 	executionResult,
 	execMode,
+	sqlite,
 }: InspectionPanelProps) {
 	if (!queryResult && !executionResult) {
 		return <Text color="gray">No query result to inspect.</Text>;
 	}
+	const preview = sqlite && queryResult?.sequence !== undefined;
+	const previewLabel = preview && (
+		<Text color="gray">Preview SQL and parameters</Text>
+	);
 
 	switch (view) {
 		case 'sql': {
 			if (!queryResult) return <Text color="gray">No SQL available.</Text>;
 			return (
 				<Box flexDirection="column">
+					{previewLabel}
 					<MainSqlOutput result={queryResult} label="Main SQL:" />
 					{queryResult.separateQueries &&
 						queryResult.separateQueries.length > 0 && (
@@ -118,6 +126,22 @@ function PanelContent({
 		case 'params': {
 			if (!queryResult)
 				return <Text color="gray">No parameters available.</Text>;
+			const sequence = preview ? queryResult.sequence : undefined;
+			if (sequence !== undefined) {
+				return (
+					<Box flexDirection="column">
+						{previewLabel}
+						{sequence.map(({ params }, index) => {
+							const step = describeStep(sequence, index);
+							return (
+								<Text key={step}>
+									{step}: {JSON.stringify(params)}
+								</Text>
+							);
+						})}
+					</Box>
+				);
+			}
 			const params = queryResult.params;
 			if (params.length === 0) {
 				return <Text color="gray">No parameters (static query).</Text>;
@@ -140,6 +164,7 @@ function PanelContent({
 				<Box flexDirection="column">
 					{queryResult && (
 						<>
+							{previewLabel}
 							<MainSqlOutput result={queryResult} label="Main SQL:" />
 							{queryResult.separateQueries &&
 								queryResult.separateQueries.length > 0 && (

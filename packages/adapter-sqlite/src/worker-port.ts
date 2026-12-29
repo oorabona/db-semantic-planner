@@ -1,5 +1,6 @@
+import { realpathSync } from 'node:fs';
 import { isAbsolute, posix, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type {
 	SqliteCommand,
@@ -103,15 +104,22 @@ export class SqliteWorkerPort implements SqlitePort {
 	private closing = false;
 	failure: Error | undefined;
 
-	constructor(path: string, extensions: readonly string[] = []) {
+	constructor(
+		path: string,
+		extensions: readonly string[] = [],
+		existingOnly = false,
+	) {
 		const database = ownedDatabasePath(path);
+		const filename = existingOnly
+			? `${pathToFileURL(realpathSync.native(database)).href}?mode=rw`
+			: database;
 		const libraries = ownedExtensionPaths(extensions);
 		let worker: Worker;
 		try {
 			// A file worker cannot inherit flags such as --input-type=module.
 			worker = new Worker(workerUrl, {
 				execArgv: [],
-				workerData: { path: database, libraries },
+				workerData: { path: filename, libraries },
 			});
 		} catch (error) {
 			this.ended = Promise.resolve();

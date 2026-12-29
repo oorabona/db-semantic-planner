@@ -11,8 +11,9 @@
  * - Ctrl+Right / Alt+F: Move word forward
  */
 
-import { Box, Text, useInput, useStdin, useStdout } from 'ink';
+import { Box, Text, useInput, usePaste, useStdin, useStdout } from 'ink';
 import React, { useEffect, useRef, useState } from 'react';
+import { terminalText } from '../../utils/output.js';
 import { readPastedStatements } from '../batch-internals.js';
 
 interface EnhancedTextInputProps {
@@ -26,6 +27,8 @@ interface EnhancedTextInputProps {
 	onChange?: (value: string) => void;
 	/** Called when Enter is pressed */
 	onSubmit?: (value: string) => void;
+	/** Raw SQL keeps a pasted statement intact until the user presses Enter. */
+	isRawSqlInput?: (value: string) => boolean;
 	/** Whether input is disabled */
 	isDisabled?: boolean;
 	/** Focus state (for multi-input forms) */
@@ -80,11 +83,13 @@ export function EnhancedTextInput({
 	placeholder = '',
 	onChange,
 	onSubmit,
+	isRawSqlInput,
 	isDisabled = false,
 	isFocused = true,
 }: EnhancedTextInputProps) {
+	const sqliteEditor = isRawSqlInput !== undefined;
 	const [internalValue, setInternalValue] = useState(defaultValue);
-	const [cursor, setCursor] = useState(defaultValue.length);
+	const [cursorOffset, setCursor] = useState(defaultValue.length);
 
 	// Refs mirror state for synchronous access during paste batches.
 	// React batches useState updates, so within a single stdin chunk (paste),
@@ -114,7 +119,7 @@ export function EnhancedTextInput({
 	}, [stdin, isDisabled, isFocused]);
 
 	// Support both controlled and uncontrolled modes
-	const value = controlledValue ?? internalValue;
+	const inputValue = controlledValue ?? internalValue;
 
 	// Sync cursor when value changes externally
 	useEffect(() => {
@@ -128,13 +133,13 @@ export function EnhancedTextInput({
 
 	// Reset when defaultValue changes (for history navigation)
 	useEffect(() => {
-		if (controlledValue === undefined) {
+		if (controlledValue === undefined && !sqliteEditor) {
 			setInternalValue(defaultValue);
 			setCursor(defaultValue.length);
 			valueRef.current = defaultValue;
 			cursorRef.current = defaultValue.length;
 		}
-	}, [defaultValue, controlledValue]);
+	}, [defaultValue, controlledValue, sqliteEditor]);
 
 	const updateValue = (newValue: string, newCursor?: number) => {
 		const nc = newCursor ?? newValue.length;
@@ -148,6 +153,28 @@ export function EnhancedTextInput({
 		setCursor(nc);
 		onChange?.(newValue);
 	};
+
+	const insertInput = (input: string) => {
+		const val = valueRef.current;
+		const cur = cursorRef.current;
+		const fullText = val.slice(0, cur) + input + val.slice(cur);
+		if (!/[\n\r]/.test(input) || sqliteEditor) {
+			updateValue(fullText, cur + input.length);
+			return;
+		}
+		const statements = readPastedStatements(fullText);
+		if (statements.length === 0) {
+			updateValue('', 0);
+			return;
+		}
+		valueRef.current = '';
+		cursorRef.current = 0;
+		for (const statement of statements) onSubmit?.(statement);
+	};
+
+	usePaste(insertInput, {
+		isActive: sqliteEditor && isFocused && !isDisabled,
+	});
 
 	useInput(
 		(input, key) => {
@@ -166,7 +193,7 @@ export function EnhancedTextInput({
 					return;
 				}
 				// Backslash continuation: if line ends with \, replace \ with newline
-				if (val.endsWith('\\')) {
+				if (val.endsWith('\\') && !isRawSqlInput?.(val)) {
 					const newValue = `${val.slice(0, -1)}\n`;
 					updateValue(newValue, newValue.length);
 					return;
@@ -174,8 +201,11 @@ export function EnhancedTextInput({
 				// Normal Enter → submit, then reset refs immediately so next
 				// pasted line starts fresh (before React re-renders)
 				const submitted = val;
-				valueRef.current = '';
-				cursorRef.current = 0;
+				if (sqliteEditor) updateValue('', 0);
+				else {
+					valueRef.current = '';
+					cursorRef.current = 0;
+				}
 				onSubmit?.(submitted);
 				return;
 			}
@@ -328,34 +358,18 @@ export function EnhancedTextInput({
 			}
 
 			// Regular character input
-			if (input && !key.ctrl && !key.meta) {
-				// Detect multiline paste: input string contains line breaks.
-				// Submit every statement immediately — the user pasted
-				// a block of text and expects all of it to execute.
-				if (input.includes('\n') || input.includes('\r')) {
-					const fullText = val.slice(0, cur) + input + val.slice(cur);
-					const toSubmit = readPastedStatements(fullText);
-
-					if (toSubmit.length > 0) {
-						valueRef.current = '';
-						cursorRef.current = 0;
-						for (const statement of toSubmit) {
-							onSubmit?.(statement);
-						}
-						return;
-					}
-
-					// Nothing but blank lines and comments — clear buffer
-					updateValue('', 0);
-					return;
-				}
-				const newValue = val.slice(0, cur) + input + val.slice(cur);
-				updateValue(newValue, cur + input.length);
-			}
+			if (input && !key.ctrl && !key.meta) insertInput(input);
 		},
 		{ isActive: isFocused && !isDisabled },
 	);
 
+	// Escape the display only, including the text before the cursor.
+	const display = (input: string) =>
+		!sqliteEditor
+			? input
+			: terminalText(input.replaceAll('\r', '\\r').replaceAll('\t', '\\t'));
+	const value = display(inputValue);
+	const cursor = display(inputValue.slice(0, cursorOffset)).length;
 	// Render the input with cursor (supports multiline)
 	const showPlaceholder = value.length === 0;
 	const isMultiline = value.includes('\n');

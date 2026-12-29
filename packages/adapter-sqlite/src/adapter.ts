@@ -77,7 +77,7 @@ import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { requireMain } from './schema/sql.js';
 import type { SqliteTableWrite } from './schema/table-operations.js';
 import { compileSqliteSetOperation } from './set-operations.js';
-import type { SqliteStatement } from './statement.js';
+import type { SqliteStatement, SqliteStatementResult } from './statement.js';
 import { streamSqliteRows, validateSqliteStreamOptions } from './stream.js';
 import type { SqliteValue } from './values/encode.js';
 import { SqliteWorkerPort } from './worker-port.js';
@@ -104,6 +104,14 @@ type EmptyResultColumnsObserver = (columns: readonly string[]) => void;
 interface BorrowedSqliteAdapterOptions {
 	/** Observe projected column names after every typed statement that returned no rows. */
 	readonly onEmptyResultColumns?: EmptyResultColumnsObserver;
+}
+
+export interface OwnedSqliteAdapterOptions
+	extends BorrowedSqliteAdapterOptions {
+	/** Open an existing file without creating a database. */
+	readonly existingOnly?: boolean;
+	/** Absolute paths to trusted native libraries loaded during worker startup. */
+	readonly extensions?: readonly string[];
 }
 
 const capabilities: AdapterCapabilities = {
@@ -612,15 +620,30 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		sql: string,
 		parameters: readonly unknown[] = [],
 	): Promise<T[]> {
+		return (await this.runRaw<T>(sql, parameters)).rows;
+	}
+
+	executeRawStatement<T>(
+		sql: string,
+		parameters: readonly unknown[] = [],
+	): Promise<SqliteStatementResult<T>> {
+		return this.runRaw<T>(sql, parameters, true);
+	}
+
+	private runRaw<T>(
+		sql: string,
+		parameters: readonly unknown[],
+		describe?: true,
+	): Promise<SqliteStatementResult<T>> {
 		const connection = this.requireNativeSql();
-		const result = await connection.runStatement<T>(this.scope, {
+		return connection.runStatement<T>(this.scope, {
 			kind: 'raw',
 			sql,
+			...(describe && { describe }),
 			parameters: Array.from(parameters, (value) =>
 				snapshotBinding(value, true),
 			),
 		});
-		return result.rows;
 	}
 
 	async executeDDL(sql: string): Promise<void> {
@@ -818,11 +841,11 @@ type ConnectedSqliteAdapter<DB> = Adapter<DB> & {
 export interface OwnedSqliteAdapter<DB = unknown>
 	extends ConnectedSqliteAdapter<DB> {
 	close(): Promise<void>;
-}
-
-export interface OwnedSqliteAdapterOptions {
-	/** Absolute paths to trusted native libraries loaded during worker startup. */
-	readonly extensions?: readonly string[];
+	/** Execute one native statement and report its observed result columns. */
+	executeRawStatement<T>(
+		sql: string,
+		parameters?: readonly unknown[],
+	): Promise<SqliteStatementResult<T>>;
 }
 
 const ownedConnections = new WeakMap<object, SqliteConnection>();
@@ -847,7 +870,7 @@ export function createSqliteAdapter<DB = unknown>(
 ): ConnectedSqliteAdapter<DB>;
 export function createSqliteAdapter<DB = unknown>(
 	database: DatabaseSync | string,
-	options?: BorrowedSqliteAdapterOptions & OwnedSqliteAdapterOptions,
+	options?: OwnedSqliteAdapterOptions,
 ): ConnectedSqliteAdapter<DB> | OwnedSqliteAdapter<DB> {
 	if (typeof database !== 'string') {
 		if (options?.extensions !== undefined)
@@ -863,11 +886,18 @@ export function createSqliteAdapter<DB = unknown>(
 		);
 	}
 	const connection = new SqliteConnection(
-		new SqliteWorkerPort(database, options?.extensions),
+		new SqliteWorkerPort(database, options?.extensions, options?.existingOnly),
 	);
-	const adapter = Object.assign(new SqliteAdapter<DB>(connection), {
-		close: () => connection.close(),
-	});
+	const adapter = Object.assign(
+		new SqliteAdapter<DB>(
+			connection,
+			undefined,
+			undefined,
+			true,
+			options?.onEmptyResultColumns,
+		),
+		{ close: () => connection.close() },
+	);
 	ownedConnections.set(adapter, connection);
 	return adapter;
 }

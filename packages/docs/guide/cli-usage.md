@@ -21,7 +21,7 @@ and maintenance of managed indexes. There is no migration-file `apply` or `rollb
 | `dbsp reconcile <run-id>` | Classify a previously recorded run against live state. |
 | `dbsp release <address>` | Release managed authority when its safety checks permit it. |
 | `dbsp preflight --reinitialize` | Check and explicitly reinitialize a managed ledger when allowed. |
-| `dbsp migrate <schema-file>` | Apply startup schema changes on PostgreSQL. With `sqlite:<path>`, check by default and apply with `--apply`. |
+| `dbsp migrate <schema-file>` | Apply startup schema changes on PostgreSQL. |
 
 ```bash
 dbsp plan ./schema.ts --db "$DATABASE_URL" --schema "$DBSP_SCHEMA"
@@ -253,15 +253,6 @@ outcome with its own exit code, listed by `dbsp migrate --help`; `no-drift` and
 `applied` exit 0. A command-line syntax error, such as a missing `--db`, exits 1
 like every `dbsp` command.
 
-With a linked SQLite adapter and Node 24.22.3 or later, pass `--db sqlite:<path>`.
-The command checks an existing file by default (`--check`). It exits `0` for no
-drift, `2` with a plan, or `1` on failure. Use `--apply` to recalculate and apply
-the plan against the current database. Apply can create a missing database, and
-exits `0` on success or `1` on failure. SQLite uses `main` and the names as written
-in the schema. `--format json` includes the outcome and exit code. Use `migrateSqlite`
-in application code when a change requires explicit destructive allowances or a
-migration callback.
-
 ## Other local tools
 
 `dbsp generate ddl` renders SQL for review or caller-owned execution. It is an
@@ -275,7 +266,7 @@ Commands that support JSON emit one JSON document to stdout. Human diagnostics
 escape control and terminal-control sequences in database-controlled names;
 SQL text, credentials, and declarations are not logged by default.
 
-In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant, such as
+In the PostgreSQL REPL, the JSON report and `db.value.equals` hold a date as an instant, such as
 `2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
@@ -303,7 +294,7 @@ and a narrow table can cut it in two.
 
 ## NQL programs that write
 
-In `dbsp repl`, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
+In the PostgreSQL REPL, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
 a statement comes after one that writes, the statements run one after the other, as with `orm.nql`, and each sees what
 the earlier ones wrote:
 

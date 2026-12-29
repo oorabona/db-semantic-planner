@@ -364,7 +364,7 @@ export async function executeBatch(
 		options.sqlite &&
 		(await (
 			await import('./sqlite-batch.js')
-		).openSqliteBatch(options.sqlite.path, schema.model));
+		).openSqliteSession(options.sqlite.path, schema.model, 'batch'));
 	const engine =
 		sqlite === undefined ? await openPostgresBatch(options) : undefined;
 	let assertionBlocks: Parameters<typeof runAssertions>[0] | undefined;
@@ -411,7 +411,7 @@ export async function executeBatch(
 		}
 		uncommittedWrites = (await engine?.mayHoldUncommittedWrites()) ?? false;
 	} finally {
-		sqlite?.close();
+		await sqlite?.close();
 		await engine?.destroy();
 	}
 

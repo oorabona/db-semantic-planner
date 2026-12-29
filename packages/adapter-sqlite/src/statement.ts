@@ -13,11 +13,19 @@ import {
 	sqliteRowDecoder,
 	sqliteWildcardGuard,
 } from './read.js';
+import {
+	afterStatementTrivia,
+	configurationHasStatementTail,
+} from './schema/sql.js';
 import type { SqliteValue } from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
 
 type SqliteSingleStatement = { readonly sql: string } & (
-	| { readonly kind: 'raw'; readonly parameters: readonly SqliteValue[] }
+	| {
+			readonly kind: 'raw';
+			readonly parameters: readonly SqliteValue[];
+			readonly describe?: true;
+	  }
 	| { readonly kind: 'ddl' }
 	| {
 			readonly kind: 'plan';
@@ -50,10 +58,16 @@ export type SqliteStatementResult<T> = {
 	rows: T[];
 	rowCount: number;
 	columns?: readonly string[];
+	columnValues?: SQLOutputValue[][];
 };
 
 type NativeResult =
 	| { readonly kind: 'rows'; readonly rows: Record<string, SQLOutputValue>[] }
+	| {
+			readonly kind: 'described-raw';
+			readonly columns: readonly string[];
+			readonly rows: SQLOutputValue[][];
+	  }
 	| { readonly kind: 'positional'; readonly data: SqlitePositionalRows }
 	| { readonly kind: 'count'; readonly count: number };
 
@@ -61,15 +75,6 @@ type StatementOutcome = { readonly inTransaction: boolean } & (
 	| { readonly result: NativeResult }
 	| { readonly error: unknown }
 );
-
-function afterStatementTrivia(sql: string, start = 0): number {
-	const trivia =
-		/[\t\n\f\r ;\uFEFF]+|--[^\n]*|\/\*(?=[\s\S])(?:[\s\S]*?\*\/|[\s\S]*)/y;
-	let offset = start;
-	trivia.lastIndex = offset;
-	while (trivia.test(sql)) offset = trivia.lastIndex;
-	return offset;
-}
 
 function executeDdl(database: DatabaseSync, sql: string): void {
 	const command = sql.slice(afterStatementTrivia(sql));
@@ -107,13 +112,33 @@ function stepStatement(
 		);
 		return { kind: 'rows', rows: statement.all(request.parameters) };
 	}
+	const rawTailError = 'SQLite raw SQL accepts one statement at a time.';
+	if (request.kind === 'raw' && configurationHasStatementTail(request.sql))
+		throw new Error(rawTailError);
 	const statement = prepareSqliteStatement(
 		database,
 		request.sql,
 		request.kind === 'compiled' && request.usesVectorDistances,
 	);
 	if (request.kind === 'raw') {
+		const source = statement.sourceSQL;
+		if (
+			!request.sql.startsWith(source) ||
+			afterStatementTrivia(request.sql, source.length) !== request.sql.length
+		)
+			throw new Error(rawTailError);
 		statement.setReadBigInts(true);
+		if (request.describe) {
+			statement.setReturnArrays(true);
+			const rows = statement.all(
+				...request.parameters,
+			) as unknown as SQLOutputValue[][];
+			return {
+				kind: 'described-raw',
+				columns: statement.columns().map(({ name }) => name),
+				rows,
+			};
+		}
 		statement.setReturnArrays(false);
 		return { kind: 'rows', rows: statement.all(...request.parameters) };
 	}

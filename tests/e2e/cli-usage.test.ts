@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
@@ -13,7 +13,9 @@ import {
 } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
 import { ref, schema } from '@dbsp/core';
 import pg, { Pool } from 'pg';
@@ -1619,6 +1621,225 @@ describe('SQLite NQL batches in dbsp repl', () => {
 	}
 
 	const db = ['--db', `sqlite:${filename}`];
+
+	it.skipIf(process.platform !== 'linux')(
+		'drives SQLite preview, execution, and Ctrl-C through the interactive CLI',
+		async () => {
+			const { directory, file } = await fixture();
+			const preload = `data:text/javascript,${encodeURIComponent(`
+			import os from 'node:os';
+			import { syncBuiltinESMExports } from 'node:module';
+			os.homedir = () => process.env.DBSP_REPL_TEST_HOME;
+			syncBuiltinESMExports();
+		`)}`;
+			const terminal = spawn(
+				'script',
+				[
+					'--quiet',
+					'--return',
+					'--flush',
+					'--command',
+					`stty cols 150 rows 40 || exit 1
+					initial_mode=$(stty -g) || exit 1
+					"$DBSP_REPL_TEST_NODE" --import tsx --import "$DBSP_REPL_TEST_PRELOAD" "$DBSP_REPL_TEST_CLI" repl --db "$DBSP_REPL_TEST_DATABASE"
+					status=$?
+					current_mode=$(stty -g) || exit 1
+					test "$initial_mode" = "$current_mode" || exit 1
+					echo 'Terminal input mode restored'
+					exit "$status"`,
+					'/dev/null',
+				],
+				{
+					cwd: directory,
+					env: {
+						...process.env,
+						CI: undefined,
+						GITHUB_ACTIONS: undefined,
+						DBSP_REPL_TEST_NODE: process.execPath,
+						DBSP_REPL_TEST_CLI: fileURLToPath(
+							new URL('../../packages/cli/src/index.ts', import.meta.url),
+						),
+						DBSP_REPL_TEST_PRELOAD: preload,
+						DBSP_REPL_TEST_DATABASE: `sqlite:${filename}`,
+						DBSP_REPL_TEST_HOME: directory,
+					},
+				},
+			);
+			let output = '';
+			let consumed = 0;
+			let spawnError: Error | undefined;
+			const closed = new Promise<void>((resolve) =>
+				terminal.once('close', () => resolve()),
+			);
+			terminal.on('error', (error) => {
+				spawnError = error;
+			});
+			for (const stream of [terminal.stdout, terminal.stderr]) {
+				stream.setEncoding('utf8');
+				stream.on('data', (data: string) => {
+					output += data;
+				});
+			}
+			const waitForText = async (value: string) => {
+				await vi.waitFor(
+					() => {
+						if (spawnError) throw spawnError;
+						const plain = stripVTControlCharacters(output).replaceAll('\r', '');
+						const index = plain.indexOf(value, consumed);
+						expect(index, plain.slice(-8000)).toBeGreaterThanOrEqual(0);
+						consumed = index + value.length;
+					},
+					{ timeout: 8000, interval: 30 },
+				);
+			};
+			const submit = async (value: string) => {
+				const paste = value.startsWith('\x1b[200~')
+					? value
+					: `\x1b[200~${value}\x1b[201~`;
+				terminal.stdin.write(paste);
+				await delay(60);
+				terminal.stdin.write('\r');
+			};
+			const readRows = (database: DatabaseSync) =>
+				database
+					.prepare('SELECT id, name FROM employees ORDER BY id')
+					.all()
+					.map((row) => ({ ...row }));
+			const originalRows = [
+				{ id: 1, name: 'Ada' },
+				{ id: 2, name: 'Ben' },
+			];
+			const confirmedRows = [...originalRows, { id: 3, name: 'Cy' }];
+			const mutation =
+				"insert into employees set id = 3, name = 'Cy', active = false";
+			try {
+				await waitForText('Connected to SQLite: Project #%.db');
+				await submit('employees | select wide');
+				await waitForText('SELECT "employees"."wide" FROM "main"."employees"');
+				await submit('.exec on');
+				await waitForText('Execution mode: ON');
+				expect(output).not.toContain('9007199254740993');
+				await submit('employees | select wide');
+				await waitForText('9007199254740993');
+				await submit(mutation);
+				await waitForText('DRY-RUN (add ! to execute)');
+				const before = new DatabaseSync(file, { readOnly: true });
+				try {
+					expect(readRows(before)).toStrictEqual(originalRows);
+				} finally {
+					before.close();
+				}
+				await submit(`${mutation}!`);
+				await waitForText('1 row affected');
+				await submit('employees | where id = 999 | select name');
+				await waitForText('Columns: name');
+				await submit('.use main');
+				await waitForText('.use is not available in the SQLite REPL.');
+				await submit('.output csv');
+				await waitForText('.output is not available in the SQLite REPL.');
+				await submit(
+					'!SELECT name AS field, wide AS field FROM employees WHERE id = 1',
+				);
+				await waitForText('Ada');
+				await waitForText('9007199254740993');
+				await submit('.show results');
+				await waitForText('Tab↹ cycle');
+				await waitForText('9007199254740993');
+				await submit('.close');
+				await waitForText('❯ .close');
+				await submit(
+					"!SELECT 'A' || char(10) || 'B | C' || char(9) || 'D' AS cell",
+				);
+				await waitForText('A\\nB \\u007c C\\tD');
+				await submit('!SELECT 99 AS second, 10 + 423 AS scoped\u00a0');
+				await waitForText('second | scoped\\u00a0');
+				await waitForText('433');
+				await submit('!SELECT 1 AS "last, first", 2 AS id WHERE 0');
+				await waitForText('Columns: "last, first", id');
+				await submit(
+					'\x1b[200~# first line\r!SELECT 4100 + 15 AS recovered\x1b[201~',
+				);
+				await waitForText('4115');
+				await submit('\x1b[200~.sql\nSELECT 112000 + 23\x1b[201~');
+				await waitForText('Submit SQLite terminal commands one at a time.');
+				expect(output).not.toContain('112023');
+				await submit('.sql');
+				await waitForText('Switched to SQL mode');
+				terminal.stdin.write(
+					'\x1b[200~SELECT 314000\n+ 159 AS result -- trailing \\\x1b[201~',
+				);
+				await waitForText('+ 159 AS result -- trailing');
+				expect(output).not.toContain('314159');
+				terminal.stdin.write('\r');
+				await waitForText('314159');
+				await submit("UPDATE employees SET name = 'absent' WHERE id = 999");
+				await waitForText(
+					"❯ UPDATE employees SET name = 'absent' WHERE id = 999",
+				);
+				await waitForText('Completed');
+				await submit(
+					"CREATE TEMP TABLE saved_paths AS SELECT 'C:\\temp' AS path",
+				);
+				await waitForText('Completed');
+				await submit('SELECT path FROM saved_paths');
+				await waitForText('❯ SELECT path FROM saved_paths');
+				await waitForText('\n C:\\temp\n');
+				await submit('.natural');
+				await waitForText('Switched to natural query mode');
+				const observer = new DatabaseSync(file, { timeout: 0 });
+				try {
+					await submit(
+						"!WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<16000000) INSERT INTO employees (id,name,active,wide) SELECT 4,'Uncommitted',1,sum(i) FROM n",
+					);
+					await vi.waitFor(
+						() => {
+							let busy = false;
+							try {
+								observer.exec('BEGIN IMMEDIATE; ROLLBACK;');
+							} catch (error) {
+								if (
+									!(error instanceof Error) ||
+									!('errcode' in error) ||
+									error.errcode !== 5
+								)
+									throw error;
+								busy = true;
+							}
+							expect(busy).toBe(true);
+						},
+						{ timeout: 3000, interval: 20 },
+					);
+				} finally {
+					observer.close();
+				}
+				terminal.stdin.write('\x03');
+				await waitForText(
+					'Waiting for the current statement. Press Ctrl-C again to stop now.',
+				);
+				expect(terminal.exitCode).toBeNull();
+				terminal.stdin.write('x\x03');
+				await waitForText('Terminal input mode restored');
+				await vi.waitFor(
+					() => expect(terminal.exitCode, output.slice(-8000)).toBe(130),
+					{ timeout: 1800, interval: 30 },
+				);
+				const reopened = new DatabaseSync(file);
+				try {
+					expect(readRows(reopened)).toStrictEqual(confirmedRows);
+					expect(
+						reopened.prepare('PRAGMA integrity_check').get()?.integrity_check,
+					).toBe('ok');
+				} finally {
+					reopened.close();
+				}
+			} finally {
+				if (terminal.exitCode === null && terminal.signalCode === null)
+					terminal.kill('SIGTERM');
+				await closed;
+			}
+		},
+		60_000,
+	);
 
 	it('reports the typed rows and exact SQL of ordinary and composed reads', async () => {
 		const { directory } = await fixture();

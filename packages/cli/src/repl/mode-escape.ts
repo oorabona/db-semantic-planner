@@ -7,6 +7,7 @@
  */
 
 import { NqlLexer } from '@dbsp/nql';
+import { dropLeadingSqliteComments, trimSqliteSql } from './batch-internals.js';
 import type { QueryMode } from './types.js';
 
 export interface ModeEscapeResult {
@@ -28,10 +29,11 @@ export interface ModeEscapeResult {
 export function parseInputMode(
 	input: string,
 	mode: QueryMode,
+	trim = (value: string) => value.trim(),
 ): ModeEscapeResult {
-	const trimmed = input.trim();
+	const trimmed = trim(input);
 	const escaped = trimmed.startsWith('!');
-	const content = escaped ? trimmed.slice(1).trim() : trimmed;
+	const content = escaped ? trim(trimmed.slice(1)) : trimmed;
 
 	// Mode escape logic:
 	// - Natural mode + no escape = natural query
@@ -42,6 +44,15 @@ export function parseInputMode(
 		(mode === 'natural' && escaped) || (mode === 'sql' && !escaped);
 
 	return { content, isRawSql, escaped };
+}
+
+export function isRawSqlInput(input: string, mode: QueryMode): boolean {
+	const statement = dropLeadingSqliteComments(input);
+	return (
+		!!statement &&
+		!statement.startsWith('.') &&
+		parseInputMode(statement, mode, trimSqliteSql).isRawSql
+	);
 }
 
 /** A trailing bang confirms a write only when it is outside strings and comments. */

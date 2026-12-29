@@ -40,28 +40,48 @@ try {
 The NQL `WITH` read binds `id` through the template tag. Its named query
 exposes `id` and `name` to the final read.
 
-### Run an NQL batch from the CLI
+### Run NQL in the CLI
 
 With `@dbsp/cli`, its REPL peer `pg`, and a built or linked
 `@dbsp/adapter-sqlite` available in your project, run a batch against an
-existing SQLite file. The CLI loads the project's `dbsp.schema.ts` by default.
+existing SQLite file or open the interactive terminal attached to it. The CLI
+loads the project's `dbsp.schema.ts` by default.
 
 ```sh
 dbsp repl --db sqlite:team.db --eval 'employees | select id, name | order by id' --format json
 dbsp repl --dialect sqlite --eval 'employees | select id, name | order by id'
+dbsp repl --db sqlite:team.db --schema dbsp.schema.ts
+dbsp repl --dialect sqlite --schema dbsp.schema.ts
 ```
 
-The second command previews SQLite SQL without opening a file. Use `--input`
-for a batch file and `--assert` to check its results. Add a trailing `!` to
-execute a write against a connected file. For a confirmed write, `affectedRows`
-counts the changes and `rowCount` counts the final returned rows. JSON output
-keeps the projected column names when the last statement returns zero rows.
-The CLI displays typed `bigint` values as decimal strings. Use the physical
-table and column names in your schema file. `--casing none` selects those names
-explicitly.
-Batch input takes NQL and the
-`.exit` or `.quit` commands. Schema default filters are omitted, as in the
-PostgreSQL REPL.
+Use `--input` for a batch file and `--assert` to check its results. Batch input
+takes NQL and the `.exit` or `.quit` commands. For a confirmed NQL write,
+`affectedRows` counts the changes and `rowCount` counts the final returned rows.
+Batch JSON keeps projected column names when the last statement returns no
+rows and writes typed `bigint` values as decimal strings. Use physical table
+and column names in your schema file. `--casing none` selects them explicitly.
+Schema default filters are omitted, as in the PostgreSQL REPL.
+
+The `--dialect sqlite` selector previews SQL without opening a file. In a
+connected interactive session, type `.exec on` or start with `--exec` to run
+queries. An NQL write also needs a trailing `!`. `.tables`, `.schema` and
+`.relations` describe the loaded schema. Use `.sql` or a leading `!` to send
+one native SQLite statement, then use `.natural` to return to NQL from SQL mode.
+Pasted input stays in the editor until Enter. Submit terminal commands on their
+own.
+
+The interactive table shows the names of empty-result columns, the exact digits
+of large SQLite integers, and blobs as SQLite hex literals. Line breaks inside
+cells appear as escapes. A literal `\n` can look like an escaped line break.
+Native SQL reports completion and shows the returned rows. The inspection
+views label NQL program SQL and parameters from the compiler as a preview.
+
+Use `.quit` or Ctrl-C to leave. While a statement runs, the first Ctrl-C discards
+queued input and waits for the statement. A second Ctrl-C restores the
+terminal and ends the process. Reopen the database to check the outcome before
+retrying a write that had no result. SQLite runs each supported NQL program in
+the adapter's own transaction. Use the native SQLite shell for manual
+transactions or file import and export.
 
 ### Generate and inspect schema from the CLI
 
@@ -107,8 +127,11 @@ Check is the default. It requires an existing file, opens it read-only, and
 exits with status 2 when it has a plan, 0 when there is no drift, or 1 on error.
 SQLite may use its usual WAL sidecars during a check.
 Apply calculates the plan against the current file under the write lock. It can
-create a missing file and leaves unmanaged tables in place. Use `migrateSqlite`
-in application code for approved destructive changes or migration callbacks.
+create a missing file and leaves unmanaged tables in place. Apply exits with
+status 0 on success or 1 on failure. Migration uses `main` and the names as
+written in the schema. `--format json` reports the outcome and exit code.
+Use `migrateSqlite` in application code for approved destructive changes or
+migration callbacks.
 
 Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
 file stays alongside the package. Node applications can use ESM `import`
@@ -1826,8 +1849,9 @@ Memory is the sampled peak RSS increase during the read.
 ## Run raw SQL, inspect plans and compile offline
 
 `orm.sql(sql, params)` gives trusted, caller-authored SQL to SQLite's native
-prepare interface. Give each statement its own call: SQLite prepares the first
-statement in the text. Use `?` or `?NNN` placeholders and bind `null`, strings,
+prepare interface. Give each statement its own call. The adapter refuses a second
+statement and accepts trailing semicolons, whitespace and comments. Use `?` or
+`?NNN` placeholders and bind `null`, strings,
 finite numbers, bigint or `Uint8Array` values. Omitted trailing binds are SQL
 NULL. Use an explicit `null` for an unused position before another value.
 `.dump()` returns the original SQL and parameters. `.all()` returns column

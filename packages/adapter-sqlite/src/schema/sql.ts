@@ -1,3 +1,5 @@
+import { isWellFormedText } from '../values/json.js';
+
 export function sqliteName(name: string): string {
 	return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
@@ -70,7 +72,16 @@ function isWordCharacter(character: string): boolean {
 	return /[a-zA-Z0-9_$\u0080-\u{10ffff}]/u.test(character);
 }
 
-function tokenize(sql: string): Token[] {
+export function afterStatementTrivia(sql: string, start = 0): number {
+	const trivia =
+		/[\t\n\f\r ;\uFEFF]+|--[^\n]*|\/\*(?=[\s\S])(?:[\s\S]*?\*\/|[\s\S]*)/y;
+	trivia.lastIndex = start;
+	let offset = start;
+	while (trivia.test(sql)) offset = trivia.lastIndex;
+	return offset;
+}
+
+function tokenize(sql: string, stopAtSemicolon = false): Token[] {
 	const tokens: Token[] = [];
 	let depth = 0;
 	let offset = 0;
@@ -88,6 +99,7 @@ function tokenize(sql: string): Token[] {
 		}
 		if (sql.startsWith('/*', offset)) {
 			const end = sql.indexOf('*/', offset + 2);
+			if (end === -1 && stopAtSemicolon && offset + 2 < sql.length) break;
 			if (end === -1) throw new Error('Unclosed SQLite comment');
 			offset = end + 2;
 			continue;
@@ -143,6 +155,7 @@ function tokenize(sql: string): Token[] {
 			end: ++offset,
 			depth,
 		});
+		if (stopAtSemicolon && character === ';') return tokens;
 		if (character === '(') depth++;
 		if (character === ')' && --depth < 0) {
 			throw new Error('Unbalanced SQLite parentheses');
@@ -150,6 +163,34 @@ function tokenize(sql: string): Token[] {
 	}
 	if (depth !== 0) throw new Error('Unbalanced SQLite parentheses');
 	return tokens;
+}
+
+/** Configuration commands may change the handle during native preparation. */
+export function configurationHasStatementTail(sql: string): boolean {
+	const start = afterStatementTrivia(sql);
+	const keyword = /[a-zA-Z]+/y;
+	keyword.lastIndex = start;
+	const readWord = (): string | undefined => {
+		const match = keyword.exec(sql);
+		if (!match || isWordCharacter(sql.charAt(keyword.lastIndex)))
+			return undefined;
+		keyword.lastIndex = afterStatementTrivia(sql, keyword.lastIndex);
+		return sqliteName(match[0]);
+	};
+	let command = readWord();
+	if (command === 'explain') {
+		command = readWord();
+		if (command === 'query' && readWord() === 'plan') command = readWord();
+	}
+	if (command !== 'pragma') return false;
+	// Refuse input that native preparation could truncate or transcode.
+	if (!isWellFormedText(sql)) return true;
+	const end = tokenize(sql.slice(start), true).at(-1);
+	return (
+		end !== undefined &&
+		punctuation(end, ';') &&
+		afterStatementTrivia(sql, start + end.end) !== sql.length
+	);
 }
 
 function word(token: Token | undefined, spelling: string): boolean {

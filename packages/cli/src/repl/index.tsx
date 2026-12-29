@@ -15,6 +15,7 @@ import React, {
 	useRef,
 	useState,
 } from 'react';
+import { trimSqliteSql } from './batch-internals.js';
 import type { CompletionSuggestion } from './completion.js';
 import {
 	CompletionDisplay,
@@ -23,8 +24,10 @@ import {
 	InputPrompt,
 	InspectionPanel,
 } from './components/index.js';
+import { Text } from './components/Text.js';
+import { resultForDisplay } from './conversation/conversation-model.js';
 import { ConversationManager, ConversationView } from './conversation/index.js';
-import { getDatabaseName } from './db-connection.js';
+import { SQLITE_UNAVAILABLE_DOT_COMMANDS } from './dot-commands.js';
 import {
 	type EngineEvent,
 	type EngineState,
@@ -32,14 +35,17 @@ import {
 	ReplEngine,
 } from './engine/index.js';
 import { getHistory } from './history.js';
+import { isRawSqlInput } from './mode-escape.js';
 import type { ExecutionResult, QueryResult, ReplConfig } from './types.js';
 
 interface ReplAppProps {
 	config: ReplConfig;
+	onForcedExit: () => void;
 }
 
-function ReplApp({ config }: ReplAppProps) {
+function ReplApp({ config, onForcedExit }: ReplAppProps) {
 	const { exit } = useApp();
+	const sqlite = config.sqlite !== undefined;
 
 	// --- Engine (owns all business state) ---
 	const engineRef = useRef<ReplEngine | null>(null);
@@ -50,6 +56,7 @@ function ReplApp({ config }: ReplAppProps) {
 			...(config.databaseUrl !== undefined && {
 				databaseUrl: config.databaseUrl,
 			}),
+			...(config.sqlite !== undefined && { sqlite: config.sqlite }),
 			...(config.initialSchemaName !== undefined && {
 				initialSchemaName: config.initialSchemaName,
 			}),
@@ -63,6 +70,28 @@ function ReplApp({ config }: ReplAppProps) {
 		});
 	}
 	const engine = engineRef.current;
+	const submitQueueRef = useRef<string[]>([]);
+	const isProcessingRef = useRef(false);
+	const exitState = useRef<'open' | 'waiting' | 'closing'>('open');
+	const [waitingToExit, setWaitingToExit] = useState(false);
+	const [sqliteOpenFailed, setSqliteOpenFailed] = useState(false);
+	const finish = useCallback(() => {
+		if (!sqlite) {
+			exit();
+			return;
+		}
+		if (exitState.current === 'closing') return;
+		exitState.current = 'closing';
+		submitQueueRef.current.length = 0;
+		void engine.destroy().then(
+			() => exit(),
+			(error: unknown) =>
+				exit(error instanceof Error ? error : new Error(String(error))),
+		);
+	}, [engine, exit, sqlite]);
+	useEffect(() => {
+		if (sqliteOpenFailed) finish();
+	}, [sqliteOpenFailed, finish]);
 
 	// --- Conversation model (stacked entries) ---
 	const conversationRef = useRef<ConversationManager | null>(null);
@@ -103,9 +132,10 @@ function ReplApp({ config }: ReplAppProps) {
 	useEffect(() => {
 		engine.init();
 		return () => {
-			engine.destroy();
+			if (sqlite) void engine.destroy().catch(() => undefined);
+			else engine.destroy();
 		};
-	}, [engine]);
+	}, [engine, sqlite]);
 
 	// --- Engine event subscription ---
 	// Track the current entry being built
@@ -132,7 +162,7 @@ function ReplApp({ config }: ReplAppProps) {
 					break;
 
 				case 'exit':
-					exit();
+					finish();
 					break;
 
 				case 'clear':
@@ -156,6 +186,14 @@ function ReplApp({ config }: ReplAppProps) {
 					appendToCurrentOrCreate(event);
 					break;
 
+				case 'init-error':
+					if (sqlite) {
+						process.exitCode = 1;
+						appendToCurrentOrCreate({ type: 'error', message: event.message });
+						setSqliteOpenFailed(true);
+					}
+					break;
+
 				case 'query-result':
 					if (currentEntryIdRef.current !== null) {
 						conversation.appendEvent(currentEntryIdRef.current, event);
@@ -167,15 +205,20 @@ function ReplApp({ config }: ReplAppProps) {
 					// Auto-update panel if open
 					break;
 
-				case 'execution-result':
+				case 'execution-result': {
+					const result = sqlite ? resultForDisplay(event.result) : event.result;
 					if (currentEntryIdRef.current !== null) {
-						conversation.appendEvent(currentEntryIdRef.current, event);
+						conversation.appendEvent(currentEntryIdRef.current, {
+							...event,
+							result,
+						});
 						refreshEntries();
 					}
 					// Track for panel inspection
-					setLastExecResult(event.result);
+					setLastExecResult(result);
 					setLastQueryResult(event.query);
 					break;
+				}
 
 				case 'show-history': {
 					const recent = history.getRecent(20);
@@ -201,12 +244,30 @@ function ReplApp({ config }: ReplAppProps) {
 			}
 		});
 		return unsub;
-	}, [engine, conversation, exit]);
+	}, [engine, conversation, finish, history, sqlite]);
 
 	// --- Input handling ---
-	useInput((inputChar, key) => {
-		if (key.ctrl && inputChar === 'c') {
+	const interrupt = () => {
+		if (sqlite && exitState.current !== 'open') {
+			onForcedExit();
 			exit();
+		} else if (sqlite && isProcessingRef.current) {
+			exitState.current = 'waiting';
+			engine.stopAcceptingSqliteInput();
+			submitQueueRef.current.length = 0;
+			setWaitingToExit(true);
+		} else {
+			finish();
+		}
+	};
+	useInput((inputChar, key) => {
+		const embeddedInterrupts = sqlite ? inputChar.split('\x03').length - 1 : 0;
+		if ((key.ctrl && inputChar === 'c') || embeddedInterrupts > 0) {
+			const waitingAfterFirst =
+				exitState.current === 'open' && isProcessingRef.current;
+			interrupt();
+			if (embeddedInterrupts > 1 && waitingAfterFirst) interrupt();
+			return;
 		}
 		// Escape closes panel
 		if (key.escape && panelView !== null) {
@@ -238,12 +299,20 @@ function ReplApp({ config }: ReplAppProps) {
 			setSelectedCompletionIndex(-1);
 			if (engineState.mode === 'natural') {
 				const suggestions = completionProvider.complete(value);
-				setCompletions(suggestions);
+				setCompletions(
+					sqlite
+						? suggestions.filter(
+								({ text, type }) =>
+									type !== 'command' ||
+									!SQLITE_UNAVAILABLE_DOT_COMMANDS.has(text.trim()),
+							)
+						: suggestions,
+				);
 			} else {
 				setCompletions([]);
 			}
 		},
-		[completionProvider, engineState.mode],
+		[completionProvider, engineState.mode, sqlite],
 	);
 
 	const handleCompletionAccepted = useCallback(() => {
@@ -264,42 +333,44 @@ function ReplApp({ config }: ReplAppProps) {
 			: undefined;
 
 	// --- Submission queue (handles multiline paste safely) ---
-	const submitQueueRef = useRef<string[]>([]);
-	const isProcessingRef = useRef(false);
-
 	const processQueue = useCallback(async () => {
 		if (isProcessingRef.current) return;
 		isProcessingRef.current = true;
 
-		while (submitQueueRef.current.length > 0) {
-			const trimmed = submitQueueRef.current.shift();
-			if (trimmed === undefined) break;
-
-			// Save to command history (up/down navigation + .history)
-			history.add(trimmed);
-
-			// Create conversation entry BEFORE submitting to engine
-			const entry = conversation.addEntry(trimmed);
-			currentEntryIdRef.current = entry.id;
-			setEntries([...conversation.getEntries()]);
-
-			// Submit to engine (events flow back via subscription)
-			await engine.submit(trimmed);
-
-			// Clear current entry ref
+		try {
+			while (submitQueueRef.current.length > 0) {
+				const trimmed = submitQueueRef.current.shift();
+				if (trimmed === undefined) break;
+				history.add(trimmed, true, sqlite ? trimSqliteSql : undefined);
+				const entry = conversation.addEntry(trimmed);
+				currentEntryIdRef.current = entry.id;
+				setEntries([...conversation.getEntries()]);
+				try {
+					await engine.submit(trimmed);
+				} catch (error) {
+					if (!sqlite) throw error;
+					conversation.appendEvent(entry.id, {
+						type: 'error',
+						message: String(error),
+					});
+					setEntries([...conversation.getEntries()]);
+				}
+			}
+		} finally {
 			currentEntryIdRef.current = null;
+			isProcessingRef.current = false;
+			if (exitState.current === 'waiting') finish();
 		}
-
-		isProcessingRef.current = false;
-	}, [engine, conversation, history]);
+	}, [engine, conversation, history, finish, sqlite]);
 
 	const handleSubmit = useCallback(
 		(value: string) => {
-			const trimmed = value.trim();
+			if (exitState.current !== 'open') return;
+			const trimmed = sqlite ? trimSqliteSql(value) : value.trim();
 			if (!trimmed) return;
 
 			// Reset UI
-			setInputKey((k) => k + 1);
+			if (!sqlite) setInputKey((k) => k + 1);
 			setCompletions([]);
 			setShowHelp(false);
 
@@ -307,17 +378,18 @@ function ReplApp({ config }: ReplAppProps) {
 			submitQueueRef.current.push(trimmed);
 			processQueue();
 		},
-		[processQueue],
+		[processQueue, sqlite],
 	);
 
 	// --- Derived values for Header ---
 	const tableCount = config.schema.tableNames.length;
 	const relationCount = config.schema.model.relations.size;
+	const databaseName = engine.getDatabaseName();
 
 	// --- Render ---
 	const contentArea = (
 		<Box flexDirection="column">
-			{showHelp && <HelpDisplay />}
+			{showHelp && <HelpDisplay sqlite={sqlite} />}
 
 			{/* Conversation history */}
 			<ConversationView
@@ -337,9 +409,18 @@ function ReplApp({ config }: ReplAppProps) {
 				)}
 
 			{/* Input area */}
+			{waitingToExit && (
+				<Text color="yellow">
+					Waiting for the current statement. Press Ctrl-C again to stop now.
+				</Text>
+			)}
 			<InputPrompt
 				onSubmit={handleSubmit}
 				mode={engineState.mode}
+				{...(sqlite && {
+					isRawSqlInput: (value: string) =>
+						isRawSqlInput(value, engineState.mode),
+				})}
 				resetKey={inputKey}
 				history={history}
 				onInputChange={handleInputChange}
@@ -355,6 +436,7 @@ function ReplApp({ config }: ReplAppProps) {
 					queryResult={lastQueryResult}
 					executionResult={lastExecResult}
 					execMode={engineState.execMode}
+					sqlite={sqlite}
 					onViewChange={setPanelView}
 				/>
 			)}
@@ -376,9 +458,7 @@ function ReplApp({ config }: ReplAppProps) {
 				parseMode={engineState.parseMode}
 				explainMode={engineState.explainMode}
 				{...(engineState.schemaName && { schemaName: engineState.schemaName })}
-				{...(config.databaseUrl && {
-					databaseName: getDatabaseName(config.databaseUrl),
-				})}
+				{...(databaseName !== undefined && { databaseName })}
 			/>
 
 			{contentArea}
@@ -392,6 +472,19 @@ function ReplApp({ config }: ReplAppProps) {
 export async function startRepl(config: ReplConfig): Promise<void> {
 	console.log('Starting REPL...\n');
 
-	const instance = render(<ReplApp config={config} />);
+	let forcedExit = false;
+	const instance = render(
+		<ReplApp
+			config={config}
+			onForcedExit={() => {
+				forcedExit = true;
+			}}
+		/>,
+		config.sqlite ? { exitOnCtrlC: false } : undefined,
+	);
 	await instance.waitUntilExit();
+	if (forcedExit) {
+		process.removeAllListeners('SIGINT');
+		process.kill(process.pid, 'SIGINT');
+	}
 }
