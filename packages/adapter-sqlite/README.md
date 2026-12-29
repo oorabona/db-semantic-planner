@@ -227,7 +227,8 @@ connection.
 
 For a named CHECK, native `CHECK ( sku <> 'out  of stock' )` matches the
 declared predicate `sku <> 'out  of stock'`. Changing the literal to
-`'out of stock'` still reports drift.
+`'out of stock'` still reports drift. Whitespace at the end of a trailing line
+comment also counts as delimiter padding.
 
 Schema generation, comparison and migration name the first unsupported table
 field. Row-level security uses PostgreSQL's `rlsEnabled` and `policies` fields.
