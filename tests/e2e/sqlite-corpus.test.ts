@@ -44,6 +44,7 @@ import {
 	max,
 	min,
 	neq,
+	none,
 	not,
 	op,
 	or,
@@ -4518,23 +4519,63 @@ it('uses the declaring range for typed predicates in reads and ordinary writes',
 			postgres ? ['a.b', 0] : ['a.b', 0n],
 		]);
 		expect(await defaultRead.all()).toStrictEqual([{ id: 1 }, { id: 4 }]);
+		const relatedDefault = withDefaults
+			.select('accounts')
+			.columns(['id'])
+			.where(
+				none(withDefaults.tables.accounts.account_documents, () => gt('id', 1)),
+			)
+			.orderBy('id');
+		const relatedDump = relatedDefault.dump();
+		const relatedPayload = '"documents_exists_0"."payload"';
+		expect([relatedDump.sql, relatedDump.params]).toStrictEqual([
+			readSql(
+				postgres,
+				postgres
+					? `NOT (EXISTS (${pgRelation} AND jsonb_exists(documents_exists_0.payload, $2) AND documents_exists_0.id > $3 AND documents_exists_0.id > $1))`
+					: `NOT (EXISTS (${sqliteRelation} AND ${jsonKey(relatedPayload, '$2')} AND "documents_exists_0"."id" > $3 AND "documents_exists_0"."id" > $1))`,
+			),
+			postgres ? [1, 'a.b', 0] : [1n, 'a.b', 0n],
+		]);
+		expect(await relatedDefault.all()).toStrictEqual([{ id: 2 }, { id: 3 }]);
 		const update = orm
 			.update('accounts')
 			.set({ status: 'tagged' })
 			.where(
 				existsSubquery(
-					subquery('documents').where(and(correlation, extraction)),
+					subquery('documents').where(and(correlation, extraction, key('a.b'))),
 				),
 			)
 			.returning(['id', 'status']);
 		const updateDump = update.dump();
 		expect([updateDump.sql, updateDump.params]).toStrictEqual([
 			postgres
-				? `UPDATE pg_temp.accounts SET status = $1 WHERE ${pgExists("lower(documents_sq.payload ->> 'n') = $2")} RETURNING accounts.id AS id, accounts.status AS status`
-				: `UPDATE "main"."accounts" SET "status" = $1 WHERE ${sqliteExists(`"lower"("dbsp_jsonb_text"(${doc}, 'n')) = $2`)} RETURNING "accounts"."id" AS "id", "accounts"."status" AS "status"`,
-			['tagged', precise],
+				? `UPDATE pg_temp.accounts SET status = $1 WHERE ${pgExists("lower(documents_sq.payload ->> 'n') = $2 AND jsonb_exists(documents_sq.payload, $3)")} RETURNING accounts.id AS id, accounts.status AS status`
+				: `UPDATE "main"."accounts" SET "status" = $1 WHERE ${sqliteExists(`"lower"("dbsp_jsonb_text"(${doc}, 'n')) = $2 AND ${jsonKey(doc, '$3')}`)} RETURNING "accounts"."id" AS "id", "accounts"."status" AS "status"`,
+			['tagged', precise, 'a.b'],
 		]);
 		expect(await update.execute()).toStrictEqual([{ id: 1, status: 'tagged' }]);
+		const remove = orm
+			.delete('accounts')
+			.where(
+				not(
+					inSubquery(
+						'id',
+						subquery('documents')
+							.select('probe')
+							.where(or(extraction, isNull('payload'))),
+					),
+				),
+			)
+			.returning(['id']);
+		const deleteDump = remove.dump();
+		expect([deleteDump.sql, deleteDump.params]).toStrictEqual([
+			postgres
+				? "DELETE FROM pg_temp.accounts WHERE NOT (accounts.id = ANY (SELECT documents_subq_0.probe FROM pg_temp.documents AS documents_subq_0 WHERE lower(documents_subq_0.payload ->> 'n') = $1 OR documents_subq_0.payload IS NULL)) RETURNING accounts.id AS id"
+				: `DELETE FROM "main"."accounts" WHERE NOT ("accounts"."id" IN (SELECT "documents_subq_0"."probe" FROM "main"."documents" AS "documents_subq_0" WHERE "lower"("dbsp_jsonb_text"("documents_subq_0"."payload", 'n')) = $1 OR "documents_subq_0"."payload" IS NULL)) RETURNING "accounts"."id" AS "id"`,
+			[precise],
+		]);
+		expect(await remove.execute()).toStrictEqual([]);
 		expect(
 			await orm
 				.select('accounts')
