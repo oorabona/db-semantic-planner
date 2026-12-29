@@ -1,10 +1,26 @@
 import type { DeclaredNameResolver } from '@dbsp/adapter-pgsql/internal';
-import type { ModelIR } from '@dbsp/types';
+import { type ModelIR, NotYetSupportedError } from '@dbsp/types';
 
 const resolvers = new WeakMap<ModelIR, DeclaredNameResolver>();
 
 export function foldSqliteIdentifier(name: string): string {
 	return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+export function isSqliteBooleanIdentifier(name: string): boolean {
+	const folded = foldSqliteIdentifier(name);
+	return folded === 'true' || folded === 'false';
+}
+
+export function requireSqliteNestedOutputName(name: string): void {
+	if (!isSqliteBooleanIdentifier(name)) return;
+	const error = new NotYetSupportedError(
+		`Boolean keyword "${name}" as a named output`,
+		'SQLite read',
+		2222,
+	);
+	error.message += ' Choose another name for the output.';
+	throw error;
 }
 
 function namesByPhysicalIdentity(
