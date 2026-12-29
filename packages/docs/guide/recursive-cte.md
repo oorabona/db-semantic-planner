@@ -57,7 +57,7 @@ orm.recursive<TResult>(name: string, options: RecursiveOptions): RawCteQueryBuil
 WITH RECURSIVE name AS (
   <base SELECT>
   UNION ALL          -- or UNION when unionAll: false
-  <step SELECT>      -- + WHERE <recursive range>.depth < $N when maxDepth is set
+  <step SELECT>      -- with a depth predicate when maxDepth is set
 )
 SELECT [DISTINCT | DISTINCT ON (...)] name.* -- or projected columns
 FROM name
@@ -421,9 +421,9 @@ console.log(params); // [7, 20]
   `orm.withSchema(…)` the base reads `<schema>.nodes`.
 
 - **The step must read the CTE.** It can use the CTE in `FROM` or join it from another source, as in the call edge example above.
-- **`maxDepth` requires the base and step to project a depth column.** Start at an initial depth in the base and increment it in the step. The ORM applies the depth bound to the recursive range when the step reads it directly.
+- **`maxDepth` requires the base and step to project a depth column.** Start at an initial depth in the base and increment it in the step. The ORM adds `<depthColumn> < $N`. When the step reads the recursive binding in its FROM clause or a JOIN at the same query level, the predicate uses that range's alias. Otherwise the depth column is unqualified.
 - **`depthColumn` defaults to `'depth'`** — if your depth column has a different name (e.g. `level`), pass `depthColumn: 'level'` or the generated WHERE will be wrong.
-- **Step WHERE and `maxDepth` are AND-ed, not replaced.** If the step query has its own `.where()`, the depth guard is ANDed into that WHERE as `AND <recursive range>.depth < $N`. Parameter numbering is adjusted automatically.
+- **Step WHERE and `maxDepth` are combined with AND.** If the step query has its own `.where()`, the ORM adds the depth predicate to it and adjusts parameter numbering.
 - **Parameter renumbering is automatic.** The base parameters come first, followed by step parameters, `maxDepth`
   if set, and any parameters from the outer query.
 - **`UNION ALL` (default) keeps duplicate rows.** Use `unionAll: false` to deduplicate complete CTE rows during the

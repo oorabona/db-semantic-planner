@@ -1272,7 +1272,7 @@ describe('CTE composition keeps $-constants and $-identifiers (ADR 0012)', () =>
 		expect(filtered.params).toEqual(['root', 'k', 'Price: $1x', 3]);
 	});
 
-	it("AC2c recursive-step: a step with no WHERE and a 'WHERE' constant gets a valid depth guard", () => {
+	it("AC2c recursive-step: inserts the depth predicate beside a 'WHERE' string literal", () => {
 		const { orm } = dollarOrm();
 
 		const unfiltered = orm
