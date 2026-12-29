@@ -63,6 +63,7 @@ import {
 	assertNoOperandReadType,
 } from './dx/expression-read-options.js';
 import { validateLimit } from './dx/limit-validation.js';
+import { isPlainDocument } from './dx/mutation-capture.js';
 import {
 	CALLBACK_SCOPE,
 	QUANTIFIER_SCOPE,
@@ -2436,6 +2437,7 @@ export function resolveConditionContext(
 					!key.bound &&
 					typeof cell === 'object' &&
 					cell !== null &&
+					isPlainDocument(cell) &&
 					Reflect.ownKeys(cell).length === 2
 				) {
 					const kind = Object.getOwnPropertyDescriptor(cell, 'kind');

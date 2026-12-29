@@ -29,7 +29,7 @@ import {
 	star,
 	subquery,
 } from '@dbsp/core';
-import type { WhereIntent } from '@dbsp/types';
+import { EXPRESSION_BRAND, type WhereIntent } from '@dbsp/types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConditionCompilerCtx } from '../condition-context.js';
 import { createCompilerState } from '../handlers/types.js';
@@ -1704,16 +1704,78 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 	});
 
 	it.each([
-		{ kind: 'param', value: 'x', [Symbol('metadata')]: true } as const,
-		Object.defineProperty({ kind: 'param', value: 'x' } as const, 'metadata', {
-			value: true,
-			enumerable: false,
-		}),
-	])('binds the whole key when it carries additional metadata', (key) => {
-		const compiled = where({ kind: 'jsonExists', field: 'data', key });
-		expect(compiled.sql).toBe(select('categories.data ? $1'));
-		expect(compiled.params).toHaveLength(1);
-		expect(compiled.params[0]).toBe(key);
+		['symbol', Symbol('metadata'), true],
+		['non-enumerable property', 'metadata', false],
+	] as const)(
+		'binds the whole JSON key with a %s',
+		(_kind, name, enumerable) => {
+			const key = Object.defineProperty(
+				{ kind: 'param', value: 'x' } as const,
+				name,
+				{
+					value: true,
+					enumerable,
+				},
+			);
+			const { sql, params } = where({ kind: 'jsonExists', field: 'data', key });
+			expect(sql).toBe(select('categories.data ? $1'));
+			expect(params).toEqual([
+				{ kind: 'param', value: 'x', ...(enumerable && { [name]: true }) },
+			]);
+			expect(Object.getOwnPropertyDescriptor(params[0], name)).toMatchObject({
+				value: true,
+				enumerable,
+			});
+		},
+	);
+
+	it.each(['kind', 'value'] as const)(
+		'keeps an authored JSON key with a %s getter on the binding path',
+		(property) => {
+			const key = { kind: 'param', value: 'x' } as const;
+			const get = () => (property === 'kind' ? 'param' : 'x');
+			Object.defineProperty(key, property, { get, enumerable: true });
+			const { sql, params } = where({ kind: 'jsonExists', field: 'data', key });
+			expect(sql).toBe(select('categories.data ? $1'));
+			expect(params).toHaveLength(1);
+			expect(Object.getOwnPropertyDescriptor(params[0], property)?.get).toBe(
+				get,
+			);
+		},
+	);
+
+	it('binds the whole JSON key with a numeric parameter value', () => {
+		const key = { kind: 'param', value: 1 } as const;
+		const { sql, params } = where({ kind: 'jsonExists', field: 'data', key });
+		expect([sql, params]).toStrictEqual([
+			select('categories.data ? $1'),
+			[{ kind: 'param', value: 1 }],
+		]);
+	});
+
+	it('validates the JSON key carrier before extracting its value', () => {
+		const key = { kind: 'param', value: 'x' } as const;
+		Object.setPrototypeOf(key, { [EXPRESSION_BRAND]: true });
+		expect(() => where({ kind: 'jsonExists', field: 'data', key })).toThrow(
+			'without a compatible DBSP brand',
+		);
+	});
+
+	it('keeps a tagged JSON key instance on the binding path', () => {
+		class TaggedKey {
+			readonly kind = 'param';
+			readonly value = 'x';
+			toPostgres() {
+				return 'tagged';
+			}
+		}
+		const { sql, params } = where({
+			kind: 'jsonExists',
+			field: 'data',
+			key: new TaggedKey(),
+		});
+		expect(sql).toBe(select('categories.data ? $1'));
+		expect(params).toStrictEqual([new TaggedKey()]);
 	});
 
 	it.each(['x', null])(

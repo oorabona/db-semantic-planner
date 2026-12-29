@@ -2680,7 +2680,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 					and(
 						inArray('id', [1, 2, 5]),
 						rangeContains('items', param(['A'])),
-						authoredKey('a.b'),
+						boolFn('jsonb_exists', doc, literal('a.b')),
 					),
 					and(inArray('id', [6, 7]), same),
 				),
@@ -2690,12 +2690,12 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		expect([updateDump.sql, updateDump.params]).toStrictEqual(
 			orm === pg
 				? [
-						'UPDATE pg_temp.documents SET key = $1 WHERE documents.id = ANY ($2) AND documents.items @> $3 AND documents.document ? $4 OR documents.id = ANY ($5) AND documents.document = CAST($6 AS jsonb) RETURNING documents.id AS id, documents.key AS key',
-						['updated', [1, 2, 5], ['A'], 'a.b', [6, 7], exact],
+						"UPDATE pg_temp.documents SET key = $1 WHERE documents.id = ANY ($2) AND documents.items @> $3 AND jsonb_exists(documents.document, 'a.b') OR documents.id = ANY ($4) AND documents.document = CAST($5 AS jsonb) RETURNING documents.id AS id, documents.key AS key",
+						['updated', [1, 2, 5], ['A'], [6, 7], exact],
 					]
 				: [
-						`UPDATE "main"."documents" SET "key" = $1 WHERE ${idMembership('$2')} AND ${listWhere('$3')} AND ${keyWhere('$4')} OR ${idMembership('$5')} AND "dbsp_jsonb_equal"(${docSql}, $6) RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
-						['updated', '["1","2","5"]', '["A"]', 'a.b', '["6","7"]', exact],
+						`UPDATE "main"."documents" SET "key" = $1 WHERE ${idMembership('$2')} AND ${listWhere('$3')} AND ${keyWhere("'a.b'")} OR ${idMembership('$4')} AND "dbsp_jsonb_equal"(${docSql}, $5) RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
+						['updated', '["1","2","5"]', '["A"]', '["6","7"]', exact],
 					],
 		);
 		expect(
@@ -2712,7 +2712,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 					and(
 						inArray('id', [2, 3, 5]),
 						rangeOverlaps('items', param(['a', 'A'])),
-						authoredKey('a.b'),
+						boolFn('jsonb_exists', doc, literal('a.b')),
 					),
 				),
 			)
@@ -2721,12 +2721,12 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		expect([removeDump.sql, removeDump.params]).toStrictEqual(
 			orm === pg
 				? [
-						'DELETE FROM pg_temp.documents WHERE documents.id = ANY ($1) AND documents.document = CAST($2 AS jsonb) OR documents.id = ANY ($3) AND documents.items && $4 AND documents.document ? $5 RETURNING documents.id AS id',
-						[[6, 7], exact, [2, 3, 5], ['a', 'A'], 'a.b'],
+						"DELETE FROM pg_temp.documents WHERE documents.id = ANY ($1) AND documents.document = CAST($2 AS jsonb) OR documents.id = ANY ($3) AND documents.items && $4 AND jsonb_exists(documents.document, 'a.b') RETURNING documents.id AS id",
+						[[6, 7], exact, [2, 3, 5], ['a', 'A']],
 					]
 				: [
-						`DELETE FROM "main"."documents" WHERE ${idMembership('$1')} AND "dbsp_jsonb_equal"(${docSql}, $2) OR ${idMembership('$3')} AND ${nullable(itemsSql, '$4', listRequest('$4', listMatch(itemsSql)))} AND ${keyWhere('$5')} RETURNING "documents"."id" AS "id"`,
-						['["6","7"]', exact, '["2","3","5"]', '["a","A"]', 'a.b'],
+						`DELETE FROM "main"."documents" WHERE ${idMembership('$1')} AND "dbsp_jsonb_equal"(${docSql}, $2) OR ${idMembership('$3')} AND ${nullable(itemsSql, '$4', listRequest('$4', listMatch(itemsSql)))} AND ${keyWhere("'a.b'")} RETURNING "documents"."id" AS "id"`,
+						['["6","7"]', exact, '["2","3","5"]', '["a","A"]'],
 					],
 		);
 		expect(
@@ -2752,7 +2752,52 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		expect(await ids.where(inArray('id', [2, 5, 6, 7])).all()).toStrictEqual(
 			rows(5, 7),
 		);
+		const authoredUpdate = orm
+			.update('documents')
+			.set({ key: 'authored' })
+			.where(authoredKey('escaped"key'))
+			.returning(['id', 'key']);
+		const authoredDelete = orm
+			.delete('documents')
+			.where(authoredKey(''))
+			.returning(['id']);
+		for (const [query, pgSql, sqliteSql, params, expected] of [
+			[
+				authoredUpdate,
+				'UPDATE pg_temp.documents SET key = $1 WHERE documents.document ? $2 RETURNING documents.id AS id, documents.key AS key',
+				`UPDATE "main"."documents" SET "key" = $1 WHERE ${keyWhere('$2')} RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
+				['authored', 'escaped"key'],
+				[{ id: 15, key: 'authored' }],
+			],
+			[
+				authoredDelete,
+				'DELETE FROM pg_temp.documents WHERE documents.document ? $1 RETURNING documents.id AS id',
+				`DELETE FROM "main"."documents" WHERE ${keyWhere('$1')} RETURNING "documents"."id" AS "id"`,
+				[''],
+				rows(15),
+			],
+		] as const) {
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([
+				orm === pg ? pgSql : sqliteSql,
+				params,
+			]);
+			expect(await query.execute()).toStrictEqual(expected);
+		}
 	}
+	class TaggedKey {
+		readonly kind = 'param';
+		readonly value = 'a.b';
+		get tag() {
+			return 'document-key';
+		}
+	}
+	await expect(
+		sqlite
+			.select('documents')
+			.where({ kind: 'jsonExists', field: 'document', key: new TaggedKey() })
+			.all(),
+	).rejects.toThrow('text');
 	const depth = `${'['.repeat(1000)}0${']'.repeat(1000)}`;
 	await expect(
 		sqlite
