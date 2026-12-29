@@ -370,7 +370,7 @@ const departments = await orm.select('users')
   .dump();
 // SQL: SELECT DISTINCT "department" FROM "users"
 
-// DISTINCT ON — PostgreSQL-specific
+// DISTINCT ON — select the first row per key
 const latest = await orm.select('posts')
   .distinctOn('authorId')
   .orderBy('authorId')
@@ -387,7 +387,7 @@ orm.select('posts')
   .dump();
 // SQL: SELECT DISTINCT ON (posts."authorId") posts.* FROM posts ORDER BY posts."authorId" ASC, posts."createdAt" DESC
 
-// DISTINCT ON a joined relation column — compile-only inspection
+// PostgreSQL DISTINCT ON a joined include — compile-only inspection
 const latestPostPerAuthorEmail = orm.select('posts')
   .include('author', { join: 'inner' })
   .distinctOn('author.email')
@@ -404,6 +404,8 @@ if (
 ```
 
 `.distinct()` compares the values that the SQL query returns for a row. The list of related rows that `.include()` reads by default is one of them: two root rows are merged only when their lists are equal as well. Select the primary key to keep the root rows apart.
+
+On SQLite, joined, windowed or grouped `distinctOn()` reads rank the complete qualifying input to produce a page of representatives.
 
 PostgreSQL has no equality for the type `json`. dbsp reads as `jsonb` the lists that a `.distinct()` query builds, so a list of `json` values selected in NQL holds them as `jsonb` keeps them, without the order of the keys of an object. PostgreSQL refuses a selected column of type `json`: declare the column `jsonb`, or leave it out.
 

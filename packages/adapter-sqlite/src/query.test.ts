@@ -875,10 +875,6 @@ test('refuses unsupported window inputs and query clauses before prepare', async
 			]),
 			'Invalid window expression',
 		],
-		[
-			ranked.distinctOn('team').orderBy('team'),
-			'A window with DISTINCT ON in the same SELECT',
-		],
 		[ranked.forUpdate(), 'Use forUpdate() without window outputs'],
 		[
 			read.columns([wCount('units').as('c')]).groupBy(['team']),

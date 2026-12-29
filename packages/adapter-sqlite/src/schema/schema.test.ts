@@ -201,7 +201,7 @@ function runReadmeExample(heading: string): unknown {
 
 it('runs the JSONB and DISTINCT ON README example using the package exports', () => {
 	expect(runReadmeExample('JSONB filters and one row per group')).toStrictEqual(
-		[{ id: 1, label: 'Ada' }],
+		[{ id: 1, label: 'Ada', position: 2 }],
 	);
 });
 
