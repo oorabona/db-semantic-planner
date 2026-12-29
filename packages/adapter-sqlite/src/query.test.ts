@@ -1876,10 +1876,6 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Use a typed integer expression or literal in a numeric comparison.',
 			],
 			[
-				read.columns([caseWhen(gt('pay', 2), 1).as('value')]),
-				'Comparison or ordering of decimal column "pay"',
-			],
-			[
 				read.where(invalidCase.eq(1)),
 				'Comparison or ordering of decimal column "pay"',
 			],

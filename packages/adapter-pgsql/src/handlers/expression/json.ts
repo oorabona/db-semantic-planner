@@ -28,11 +28,6 @@ export const jsonExtractHandler: ExpressionHandler = {
 		ctx: ExpressionCompilerContext,
 		state: CompilerState,
 	): Node {
-		assertDialectCapability(
-			ctx.dialectCapabilities,
-			'supportsJsonOperators',
-			'JSON operators are',
-		);
 		const column = decision.column;
 		if (!column) {
 			throw new Error('JSON extract handler requires a column');
@@ -40,6 +35,13 @@ export const jsonExtractHandler: ExpressionHandler = {
 
 		const path = (decision.args ?? []) as readonly unknown[];
 		const mode = decision.jsonMode ?? 'text';
+		const assertNativeJsonOperators = () =>
+			assertDialectCapability(
+				ctx.dialectCapabilities,
+				'supportsJsonOperators',
+				'JSON operators are',
+			);
+		if (!path.length) assertNativeJsonOperators();
 
 		let node: Node = expressionColumnRef(column, ctx);
 
@@ -47,6 +49,17 @@ export const jsonExtractHandler: ExpressionHandler = {
 			const isLast = i === path.length - 1;
 			const op = isLast && mode === 'text' ? '->>' : '->';
 			const keyNode = compileValue(path[i]!, state);
+			const lowered = ctx.compilerDialect?.compileJsonOperator?.(
+				op,
+				node,
+				keyNode,
+				state.parameters,
+			);
+			if (lowered) {
+				node = lowered;
+				continue;
+			}
+			assertNativeJsonOperators();
 			node = {
 				A_Expr: {
 					kind: 'AEXPR_OP',
