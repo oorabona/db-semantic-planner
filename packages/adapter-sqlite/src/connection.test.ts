@@ -164,40 +164,56 @@ test('loads SQLite libraries during worker startup and leaves their functions av
 	).toStrictEqual(['D:/SQLite libraries/vec0.dll']);
 });
 
-test('rejects queued writes when a configured SQLite library fails during startup', async () => {
+test('denies later library loading and rejects writes when SQLite startup fails', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-vector-startup-'));
 	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
 	const path = join(directory, 'documents.sqlite');
 	const database = openSqliteDatabase(path);
 	try {
 		database.exec('CREATE TABLE documents (id INTEGER PRIMARY KEY);');
-		const { createSqliteAdapter: openOwned } = await import(
-			'@dbsp/adapter-sqlite'
-		);
-		const missing = join(directory, 'missing-first-library');
-		const other = join(directory, 'missing-second-library');
-		const reversedIterator = [other, missing];
-		reversedIterator[Symbol.iterator] = () => [missing, other].values();
-		const failures = [
-			{ extensions: [getLoadablePath(), missing], first: missing },
-			{ extensions: [missing, other], first: missing },
-			{ extensions: reversedIterator, first: other },
-		];
-		for (const { extensions, first } of failures) {
-			const adapter = openOwned(path, { extensions });
-			try {
-				await expect(
-					adapter.executeRaw('INSERT INTO documents VALUES (1)'),
-				).rejects.toThrow(basename(first));
-			} finally {
-				await expect(adapter.close()).rejects.toThrow(basename(first));
-			}
+	} finally {
+		database.close();
+	}
+	const { createSqliteAdapter: openOwned } = await import(
+		'@dbsp/adapter-sqlite'
+	);
+	const library = getLoadablePath();
+	const missing = join(directory, 'missing-first-library');
+	const other = join(directory, 'missing-second-library');
+	const reversedIterator = [other, missing];
+	reversedIterator[Symbol.iterator] = () => [missing, other].values();
+	const failures = [
+		{ extensions: [library, missing], first: missing },
+		{ extensions: [missing, other], first: missing },
+		{ extensions: reversedIterator, first: other },
+	];
+	for (const { extensions, first } of failures) {
+		const adapter = openOwned(path, { extensions });
+		try {
+			await expect(
+				adapter.executeRaw('INSERT INTO documents VALUES (1)'),
+			).rejects.toThrow(basename(first));
+		} finally {
+			await expect(adapter.close()).rejects.toThrow(basename(first));
 		}
-		expect(database.prepare('SELECT id FROM documents').all()).toStrictEqual(
+	}
+	const reopened = new DatabaseSync(path, { readOnly: true });
+	try {
+		expect(reopened.prepare('SELECT id FROM documents').all()).toStrictEqual(
 			[],
 		);
 	} finally {
-		database.close();
+		reopened.close();
+	}
+	for (const options of [undefined, { extensions: [] }]) {
+		const adapter = openOwned(':memory:', options);
+		try {
+			await expect(
+				adapter.executeRaw('SELECT load_extension(?)', [library]),
+			).rejects.toThrow('not authorized');
+		} finally {
+			await adapter.close();
+		}
 	}
 });
 

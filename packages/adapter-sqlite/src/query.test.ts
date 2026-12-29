@@ -305,23 +305,27 @@ test('orders exact SQLite vector distances with bound float32 values and defined
 			params: [Buffer.from('0000803f00000000', 'hex'), 'a'],
 		});
 		expect(await read.all()).toStrictEqual(rows);
-		expect(
-			await base
-				.columns(['id'])
-				.where(eq('team', 'a'))
-				.orderBy([{ column: score, direction, nulls: 'last' }])
-				.orderBy('id')
-				.limit(6)
-				.all(),
-		).toStrictEqual(rows.map(({ id }) => ({ id })));
+		const direct = base
+			.columns(['id'])
+			.where(eq('team', 'a'))
+			.orderBy([{ column: score, direction, nulls: 'last' }])
+			.orderBy('id')
+			.limit(6);
+		const directDump = direct.dump();
+		expect({ sql: directDump.sql, params: directDump.params }).toStrictEqual({
+			sql: `SELECT "documents"."id" FROM "main"."documents" WHERE "documents"."team" = $1 ORDER BY CASE WHEN "documents"."embedding" IS NOT NULL THEN ${expression.replace('$1', '$2')} ELSE NULL END ${direction.toUpperCase()} NULLS LAST, "documents"."id" ASC NULLS LAST LIMIT 6`,
+			params: ['a', Buffer.from('0000803f00000000', 'hex')],
+		});
+		expect(await direct.all()).toStrictEqual(rows.map(({ id }) => ({ id })));
 	}
 	for (const [helper, direction, first] of [
 		[rawDistance, 'asc', 0],
 		[cosineDistance, 'desc', 1],
 	] as const) {
-		const read = base
-			.columns(['id', helper('embedding', [1, 0]).as('score')])
-			.where(inArray('id', [1, 7, 8]))
+		const score = helper('embedding', [1, 0]);
+		const candidates = base.where(inArray('id', [1, 7, 8]));
+		const read = candidates
+			.columns(['id', score.as('score')])
 			.orderBy([{ column: 'score', direction, nulls: 'last' }])
 			.orderBy('id');
 		await expect(read.limit(1).all()).resolves.toStrictEqual([
@@ -330,6 +334,15 @@ test('orders exact SQLite vector distances with bound float32 values and defined
 		await expect(read.limit(2).offset(1).all()).resolves.toStrictEqual([
 			{ id: 7, score: null },
 			{ id: 8, score: null },
+		]);
+		const direct = candidates
+			.columns(['id'])
+			.orderBy([{ column: score, direction, nulls: 'last' }])
+			.orderBy('id');
+		await expect(direct.limit(1).all()).resolves.toStrictEqual([{ id: 1 }]);
+		await expect(direct.limit(2).offset(1).all()).resolves.toStrictEqual([
+			{ id: 7 },
+			{ id: 8 },
 		]);
 	}
 	expect(

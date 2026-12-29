@@ -845,9 +845,11 @@ transaction.
 
 Install `sqlite-vec` for the platform running your application. Pass its
 absolute library path to `createSqliteAdapter()` to load the library when the
-worker opens the database. The worker disables extension loading before it runs
-application SQL. A borrowed `DatabaseSync` uses the caller's setup. Create that
-connection with `allowExtension: true`, load the library, then call
+worker opens the database. Supply the complete filename, since SQLite may append
+a platform-specific suffix when looking up a library. The worker disables
+extension loading before it runs application SQL. A borrowed `DatabaseSync`
+uses the caller's setup. Create that connection with `allowExtension: true`,
+load the library, then call
 `enableLoadExtension(false)` before passing it to the adapter.
 
 Declare an embedding as `{ type: 'json', dbType: 'vector(384)' }`. The width
@@ -889,7 +891,7 @@ try {
 }
 ```
 
-| Helper | Score | Nearest rows |
+| Helper | Score | Order by score |
 | --- | --- | --- |
 | `l2Distance()` | Euclidean distance | Ascending |
 | `rawDistance()` | Cosine distance | Ascending |
@@ -900,10 +902,11 @@ aggregates. Sort by score in reads without `DISTINCT` or `DISTINCT ON`, and use
 a declared scalar column as a cursor key. Sort by the projected alias to reuse
 its score. The normal expression return type applies to the score alias. A
 missing vector or an undefined cosine score returns SQL `NULL`. The cosine
-score is also `NULL` when the float32 norm calculation underflows. `NULLS LAST`
-sorts these rows after defined scores. SQLite with sqlite-vec 0.1.9 rejects the
-PostgreSQL `innerProduct()` helper. Use native SQL for `vec0` lifecycle and
-queries.
+norm calculation in float32 can underflow or overflow, which can make a native
+cosine score undefined or change the ordering even when the score is finite.
+`NULLS LAST` sorts missing and undefined scores after defined scores. SQLite
+with sqlite-vec 0.1.9 rejects the PostgreSQL `innerProduct()` helper. Use native
+SQL for `vec0` lifecycle and queries.
 
 One exact L2 comparison on an AMD EPYC 9V74 host used the same deterministic
 100,000 384-coordinate float32 vectors in both databases. It selected 20 rows

@@ -102,9 +102,25 @@ it('round-trips the SQLite vector declaration, length guard and static defaults'
 			'fixed vector default',
 		);
 	expect(() => generateDDL(declare([1]).model)).toThrow('vector(2) assignment');
-	expect(generateDDL(declare(null).model)[0]).toContain(
-		'vector_blob(2) DEFAULT NULL',
-	);
+	const nullable = declare(null);
+	const nullableDdl = generateDDL(nullable.model).join('\n');
+	expect(nullableDdl).toContain('vector_blob(2) DEFAULT NULL');
+	for (const sql of ['((NULL))', '(/* before */ NULL /* after */)']) {
+		const native = open(test);
+		native.exec(nullableDdl.replace('DEFAULT NULL', `DEFAULT ${sql}`));
+		native.exec('INSERT INTO vectors (id) VALUES (1)');
+		const createStatement = native.prepare(
+			"SELECT sql FROM sqlite_schema WHERE name = 'vectors'",
+		);
+		const before = createStatement.get();
+		await expect(
+			migrateSqlite(native, { schema: nullable }, { mode: 'check' }),
+		).resolves.toMatchObject({ kind: 'no-drift' });
+		await expect(
+			migrateSqlite(native, { schema: nullable }),
+		).resolves.toMatchObject({ kind: 'no-drift' });
+		expect(createStatement.get()).toStrictEqual(before);
+	}
 });
 
 it('reads the native SQLite vector modifier and checks the declared width bounds', async (test) => {

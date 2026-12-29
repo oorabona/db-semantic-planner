@@ -46,10 +46,11 @@ export function readDefault(
 		const value = readExactRealDefault(sql);
 		if (value !== undefined) return value;
 	}
-	if (type.kind === 'vector')
-		return {
-			sql: vectorBlobDefault(keyDefaultLiteral(sql), type.dimensions) ?? sql,
-		};
+	if (type.kind === 'vector') {
+		const literal = keyDefaultLiteral(sql);
+		if (literal === null) return { sql: 'NULL' };
+		return { sql: vectorBlobDefault(literal, type.dimensions) ?? sql };
+	}
 	return { sql };
 }
 
