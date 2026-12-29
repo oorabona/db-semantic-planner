@@ -1587,7 +1587,7 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		await writeFile(
 			join(directory, 'dbsp.schema.ts'),
 			`import { schema, eq } from '@dbsp/core';
-			export default schema({ employees: { id: { type: 'integer', primaryKey: true }, name: 'text', active: 'boolean', wide: { type: 'bigint', nullable: true } } }, { defaultFilters: { employees: eq('active', true) } });`,
+			export default schema({ employees: { id: { type: 'integer', primaryKey: true }, name: 'text', active: 'boolean', wide: { type: 'bigint', nullable: true } } }, undefined, { defaultFilters: { employees: eq('active', true) } });`,
 		);
 		const packageParent = join(directory, 'node_modules', '@dbsp');
 		await mkdir(packageParent, { recursive: true });
