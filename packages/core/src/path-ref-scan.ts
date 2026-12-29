@@ -8,8 +8,10 @@ const RELATION_BODIES = new Set(['exists', 'notExists', 'relationFilter']);
 
 type Node = Readonly<Record<string | symbol, unknown>>;
 
-/** Called with the first matching node found below a body boundary. */
-type OnHit = (node: Node) => void;
+const SKIP_INTENT_CHILDREN = Symbol('skip-intent-children');
+
+/** Called with a matching node found below a body boundary. */
+type OnHit = (node: Node) => unknown;
 
 function isObject(value: unknown): value is Node {
 	return value !== null && typeof value === 'object';
@@ -86,7 +88,10 @@ function walk(
 		path.delete(value);
 		return;
 	}
-	if (inBody && matches(value)) onHit(value);
+	if (inBody && matches(value) && onHit(value) === SKIP_INTENT_CHILDREN) {
+		path.delete(value);
+		return;
+	}
 	const relationBody = RELATION_BODIES.has(String(kind));
 	const dotted = hasDottedField(value);
 	// Data properties only: an authored getter stays read once, by the resolver.
@@ -137,7 +142,10 @@ function walkQuery(
 ): void {
 	if (path.has(query)) return;
 	path.add(query);
-	if (inBody && matches(query)) onHit(query);
+	if (inBody && matches(query) && onHit(query) === SKIP_INTENT_CHILDREN) {
+		path.delete(query);
+		return;
+	}
 	const visit = (child: unknown) =>
 		walk(child, inBody, path, matches, onHit, opaqueDataArgs);
 	if (own(query, 'kind') === 'setOperation') {
@@ -155,7 +163,8 @@ function walkQuery(
 		if (Array.isArray(ctes))
 			for (const cte of items(ctes)) {
 				if (!isObject(cte)) continue;
-				if (inBody && matches(cte)) onHit(cte);
+				if (inBody && matches(cte) && onHit(cte) === SKIP_INTENT_CHILDREN)
+					continue;
 				for (const key of ['query', 'base', 'step']) {
 					const body = own(cte, key);
 					if (isObject(body))
@@ -179,7 +188,12 @@ function walkQuery(
 		if (Array.isArray(aggregates)) {
 			for (const aggregate of items(aggregates)) {
 				if (!isObject(aggregate)) continue;
-				if (inBody && matches(aggregate)) onHit(aggregate);
+				if (
+					inBody &&
+					matches(aggregate) &&
+					onHit(aggregate) === SKIP_INTENT_CHILDREN
+				)
+					continue;
 				visit(own(aggregate, 'filter'));
 			}
 		}
@@ -232,16 +246,23 @@ export function forEachTypedFunctionArgs(
 	});
 }
 
-/** Visit authored or resolved syntax with bound values kept opaque. */
+/**
+ * Visit authored or resolved syntax with bound values kept opaque.
+ * With `prune`, returning false skips the visited node's children.
+ */
 export function forEachIntentNode(
 	value: unknown,
 	isQuery: boolean,
 	visit: OnHit,
+	options?: { readonly prune?: boolean },
 ): void {
 	const matches = () => true;
+	const onHit = options?.prune
+		? (node: Node) => (visit(node) === false ? SKIP_INTENT_CHILDREN : undefined)
+		: visit;
 	if (isQuery && isObject(value))
-		walkQuery(value, true, new Set(), matches, visit, true);
-	else walk(value, true, new Set(), matches, visit, true);
+		walkQuery(value, true, new Set(), matches, onHit, true);
+	else walk(value, true, new Set(), matches, onHit, true);
 }
 
 /** A node core resolves from its origin: a `pathRef` leaf or quantifier, or a callback node. */

@@ -4,8 +4,11 @@ import {
 	type DeleteIntent,
 	type InsertFromIntent,
 	type InsertIntent,
+	type ModelIR,
 	type MutationIntent,
 	NotYetSupportedError,
+	type NqlBindingColumnTypeInfo,
+	type NqlBindingOutputSchema,
 	type QueryIntent,
 	type SetOperationIntent,
 	type UpdateIntent,
@@ -15,11 +18,16 @@ import {
 import {
 	getTrustedNqlRelationFilterFields,
 	issuedValueMark,
+	issueValue,
 	NQL_PROGRAM_STATEMENTS,
 	NQL_PROGRAM_STEP,
 	type NqlProgramStatements,
 	type NqlProgramStepScope,
 } from '@dbsp/types/internal';
+import {
+	checkSqliteNqlRelationNames,
+	readsBindingRelation,
+} from './nql-relation-scope.js';
 import { deferredRead, deferredWrite } from './query.js';
 
 type NqlReadBundle = Omit<CompiledNqlQuery, 'mutation'>;
@@ -53,6 +61,12 @@ function refuseBindingRelation(
 	);
 	error.message += ` ${rewrite}`;
 	throw error;
+}
+
+function refuseInlineWriteRelation(): never {
+	throw new Error(
+		'SQLite cannot yet read a relation through a binding inside a write. Bind the relation read first, then write from that binding.',
+	);
 }
 
 function withoutTerminalBinding(bundle: NqlReadBundle): NqlReadBundle {
@@ -160,15 +174,41 @@ function checkSet(
 
 export function prepareSqliteNqlBundle(
 	original: CompiledNqlQuery,
+	model: ModelIR,
 ): SqliteNqlBundle {
 	const { query, cteQuery, setOperation, mutation } = original;
 	const step = issuedValueMark(original, NQL_PROGRAM_STEP) as
 		| NqlProgramStepScope
 		| undefined;
 	const local = step ? new Set(step.dependencies ?? step.names) : undefined;
+	const checkedMutation =
+		mutation &&
+		isNqlBindingWrite(mutation) &&
+		original.runtimeBindings?.has(mutation.source)
+			? { ...mutation, sourceQuery: undefined }
+			: mutation;
+	if (checkedMutation) {
+		checkSqliteNqlRelationNames(
+			checkedMutation !== mutation
+				? { ...original, mutation: checkedMutation }
+				: original,
+			model,
+			local,
+		);
+	}
+	if (
+		checkedMutation &&
+		readsBindingRelation(
+			checkedMutation,
+			local ?? new Set(original.bindings?.keys()),
+		)
+	)
+		refuseInlineWriteRelation();
 	if (local) {
 		for (const [name, binding] of original.bindings ?? []) {
 			if (local.has(name) && !original.runtimeBindings?.has(name)) {
+				if (mutation && readsBindingRelation(binding, local))
+					refuseInlineWriteRelation();
 				checkQuery(binding, local, original.bindingOutputSchemas);
 			}
 		}
@@ -210,6 +250,7 @@ export function prepareSqliteNqlBundle(
 	)
 		deferredWrite('NQL outside a read-only query');
 	const bundle = withoutTerminalBinding(original);
+	checkSqliteNqlRelationNames(bundle, model, local);
 	const bindings = bundle.bindings;
 	for (const name of bundle.bindingOutputSchemas?.keys() ?? []) {
 		if (!bindings?.has(name) && !bundle.runtimeBindings?.has(name))
@@ -237,24 +278,59 @@ export function prepareSqliteNqlBundle(
 	return bundle;
 }
 
+function scalarSnapshotSchema(
+	schema: NqlBindingOutputSchema,
+	model: ModelIR,
+): NqlBindingOutputSchema | undefined {
+	if (schema.openPhysicalWildcard || !schema.columns.length) return undefined;
+	if (schema.columnTypes) return schema;
+	const outputs = new Map(
+		schema.declaredOutputs?.map((field) => [field.outputKey, field]),
+	);
+	const types = new Map<string, NqlBindingColumnTypeInfo>();
+	for (const key of schema.columns) {
+		const output = outputs.get(key);
+		if (output?.shape.kind !== 'scalar' || output.source.kind !== 'modelColumn')
+			return undefined;
+		const { table, column } = output.source;
+		const declaration = model
+			.getTable(table)
+			?.columns.find(({ name }) => name === column);
+		if (!declaration) return undefined;
+		const { type, originalDbType } = declaration;
+		types.set(key, {
+			kind: 'column',
+			type,
+			...(originalDbType && { originalDbType }),
+		});
+	}
+	const { columnTypesUnavailable: _unavailable, ...rest } = schema;
+	return { ...rest, columnTypes: Object.fromEntries(types) };
+}
+
 export function validateSqliteNqlProgram(
 	original: CompiledNqlQuery,
+	model: ModelIR,
 ): CompiledNqlQuery {
 	const composed = issuedValueMark(original, NQL_PROGRAM_STATEMENTS) as
 		| NqlProgramStatements
 		| undefined;
-	const steps = composed?.before ?? original.nqlProgramSequence;
-	if (!steps?.some(({ kind }) => kind === 'mutation')) {
-		return prepareSqliteNqlBundle(original);
+	const sequence = (composed?.before ?? original.nqlProgramSequence) as
+		| NqlProgramStatements['before']
+		| undefined;
+	if (!sequence?.some(({ kind }) => kind === 'mutation')) {
+		return prepareSqliteNqlBundle(original, model);
 	}
 	const consumed = new Set(
-		steps.flatMap(
-			(step) =>
-				(step as NqlProgramStatements['before'][number]).bindingDependencies ??
-				[],
+		sequence.flatMap((step) => step.bindingDependencies ?? []),
+	);
+	const writtenFrom = new Set(
+		sequence.flatMap((step) =>
+			step.kind === 'mutation' ? (step.bindingDependencies ?? []) : [],
 		),
 	);
-	for (const step of steps) {
+	const snapshots = new Map<string, NqlBindingOutputSchema>();
+	for (const step of sequence) {
 		if (step.kind === 'mutation') {
 			const { type } = step.mutation;
 			if (isNqlBindingWrite(step.mutation)) {
@@ -275,17 +351,48 @@ export function validateSqliteNqlProgram(
 					step.mutation.returning.includes('*'))
 			)
 				deferredWrite('NQL binding with an unnamed RETURNING column');
+		} else if (
+			step.bindName !== undefined &&
+			writtenFrom.has(step.bindName) &&
+			readsBindingRelation(step.query, new Set(step.bindingDependencies))
+		) {
+			const schema = original.bindingOutputSchemas?.get(step.bindName);
+			const snapshot = schema && scalarSnapshotSchema(schema, model);
+			if (!snapshot) refuseInlineWriteRelation();
+			snapshots.set(step.bindName, snapshot);
 		}
 	}
-	if (composed) return original;
+	// A named scalar relation read is evaluated as a read step. The writer
+	// consumes its rows, with no relation inlined into the mutation's SQL.
+	const steps = snapshots.size
+		? sequence.map((step) =>
+				step.kind === 'query' && step.bindName && snapshots.has(step.bindName)
+					? { ...step, snapshot: true as const }
+					: step,
+			)
+		: sequence;
+	const bindingOutputSchemas = snapshots.size
+		? new Map([...(original.bindingOutputSchemas ?? []), ...snapshots])
+		: undefined;
+	if (composed) {
+		if (!bindingOutputSchemas) return original;
+		return issueValue(
+			{ ...original, bindingOutputSchemas },
+			NQL_PROGRAM_STATEMENTS,
+			{ ...composed, before: steps },
+		);
+	}
 	const last = steps.at(-1);
+	const result = bindingOutputSchemas
+		? { ...original, bindingOutputSchemas, nqlProgramSequence: steps }
+		: original;
 	if (last?.kind === 'query' && last.bindName !== undefined) {
 		const bindings = new Map(original.bindings);
-		const bindingOutputSchemas = new Map(original.bindingOutputSchemas);
+		const visibleOutputSchemas = new Map(result.bindingOutputSchemas);
 		// Keep the authored label in the dump. It cannot name a source in its own step.
 		bindings.delete(last.bindName);
-		bindingOutputSchemas.delete(last.bindName);
-		return { ...original, bindings, bindingOutputSchemas };
+		visibleOutputSchemas.delete(last.bindName);
+		return { ...result, bindings, bindingOutputSchemas: visibleOutputSchemas };
 	}
-	return original;
+	return result;
 }

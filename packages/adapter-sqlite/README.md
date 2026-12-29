@@ -1260,6 +1260,15 @@ for a recursive relation read. Scalar arrays support text, UUID, Boolean and
 read supported nested or typed relation rows and project the field in the
 application.
 
+Give a binding or `WITH` query a different name from each declared table
+that a relation reads in the same statement. SQLite compares these names
+without regard to ASCII letter case. To use a relation through a binding in
+a write, bind the read's named scalar output first, then write from that
+binding. For example, add `as label | bind picked` to the relation read below
+and follow it with `insert into archive from picked | select id, label` for
+an archive with those columns. SQLite captures `picked` in the same
+transaction before executing the write.
+
 ```js
 import { createOrm, ref, schema } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';

@@ -224,21 +224,25 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return query;
 	}
 
-	validateNqlBundle(bundle: CompiledNqlQuery): CompiledNqlQuery {
-		return validateSqliteNqlProgram(bundle);
+	validateNqlBundle(
+		bundle: CompiledNqlQuery,
+		options?: CompileOptions,
+	): CompiledNqlQuery {
+		return validateSqliteNqlProgram(bundle, requireSqliteModel(options));
 	}
 
 	preflightNqlProgramStep(
 		original: CompiledNqlQuery,
 		options: CompileOptions,
 	): void {
-		const bundle = prepareSqliteNqlBundle(original);
+		const model = requireSqliteModel(options);
+		const bundle = prepareSqliteNqlBundle(original, model);
 		const { mutation } = bundle;
 		if (mutation === undefined) {
 			this.compileNql(bundle, options);
 			return;
 		}
-		const ctes = sqliteNqlCtes(bundle, requireSqliteModel(options));
+		const ctes = sqliteNqlCtes(bundle, model);
 		if (isNqlBindingWrite(mutation)) {
 			const write = sqliteNqlSelectWrite(
 				mutation,
@@ -256,10 +260,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery<T> {
 		if (!('rootTable' in plan)) {
-			const bundle = prepareSqliteNqlBundle(plan);
+			const model = requireSqliteModel(options);
+			const bundle = prepareSqliteNqlBundle(plan, model);
 			if (bundle.mutation) {
 				const { mutation } = bundle;
-				const ctes = sqliteNqlCtes(bundle, requireSqliteModel(options));
+				const ctes = sqliteNqlCtes(bundle, model);
 				if (isNqlBindingWrite(mutation)) {
 					const write = sqliteNqlSelectWrite(
 						mutation,

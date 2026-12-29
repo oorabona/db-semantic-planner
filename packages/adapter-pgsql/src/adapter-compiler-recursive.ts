@@ -197,7 +197,6 @@ export function bindingOf(query: QueryIntent, deps: AdapterCompilerDeps) {
 		resolveIncludeStrategy: deps.nqlBindingOutputSchemas
 			? deps.resolveIncludeStrategy
 			: undefined,
-		declaredBindingTargets: deps.nqlBindingOutputSchemas !== undefined,
 	};
 }
 
@@ -212,7 +211,6 @@ export function createPlanReportForQuery(
 		readonly besideWrite: true | undefined;
 		readonly dialectCapabilities: DialectCapabilities | undefined;
 		readonly resolveIncludeStrategy?: AdapterCompilerDeps['resolveIncludeStrategy'];
-		readonly declaredBindingTargets?: boolean;
 	},
 ): PlanReport {
 	// Only a binding keeps relations; another local name has none to include.
@@ -238,8 +236,6 @@ export function createPlanReportForQuery(
 		...(defaultFilters && { defaultFilters }),
 		skipRootDefaultFilter: true,
 		...(relations && { rootIsBinding: true }),
-		...(binding?.declaredBindingTargets &&
-			relations && { declaredBindingTargets: true }),
 		classifySource,
 	});
 	return markPlannedReport({

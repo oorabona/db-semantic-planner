@@ -77,7 +77,6 @@ export interface CompilerDialect {
 		parameters: unknown[],
 	) => Node | undefined;
 	readonly includeJson?: IncludeJsonDialect;
-	readonly declaredBindingTargets?: true;
 	readonly recordBindingRelationColumn?: (
 		output: string,
 		fields: NonNullable<ReturnType<typeof getTrustedNqlRelationFilterFields>>,

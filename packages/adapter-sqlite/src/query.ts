@@ -2537,7 +2537,7 @@ function prepareSqliteRead(
 		);
 	}
 	const local = execution?.rootRange.source === 'local';
-	const declaredBindingTargets =
+	const provenBindingIncludes =
 		local &&
 		deps.nqlBindingOutputSchemas?.get(plan.rootTable)?.relationFilters !==
 			undefined;
@@ -2592,7 +2592,7 @@ function prepareSqliteRead(
 		throw new Error('Use forUpdate() without grouping or aggregates.');
 	if (requiresWriter && execution?.joins.length) deferredRead('Relation read');
 	if (execution?.includes.length) {
-		if ((!ordinaryRead || local) && !declaredBindingTargets)
+		if ((!ordinaryRead || local) && !provenBindingIncludes)
 			deferredRead(
 				bindings ? 'Include in a named read' : 'Include in a composed read',
 				'Read the relation in a separate typed SELECT.',
@@ -2874,7 +2874,6 @@ function prepareSqliteRead(
 		},
 		dialect: {
 			...sqliteCompilerDialect,
-			...(declaredBindingTargets && { declaredBindingTargets: true as const }),
 			recordBindingRelationColumn(output, fields) {
 				if (!fields.selectedColumn) return;
 				const related = deps.model.getTable(

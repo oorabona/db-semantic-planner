@@ -916,10 +916,7 @@ function comparison(
 	return result;
 }
 function from(range: ResolvedRange, ctx: CompilerContext): Node {
-	const local =
-		range.source === 'declared' && ctx.compilerDialect?.declaredBindingTargets
-			? undefined
-			: sourceBindingFor(ctx.scope, queryLocal(range.table));
+	const local = sourceBindingFor(ctx.scope, queryLocal(range.table));
 	const name =
 		local?.qualifier ??
 		resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {

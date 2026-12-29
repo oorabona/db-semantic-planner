@@ -139,14 +139,11 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		selectColumn,
 		ctx,
 	} = config;
-	const physical =
-		config.bindingScalar && ctx.compilerDialect?.declaredBindingTargets;
-	if (!physical)
-		requireRelationTargetColumns(
-			resolveRelationTarget(queryLocal(table), ctx),
-			[pkColumn, fkColumn, selectColumn].map(queryLocal),
-			'traversal column',
-		);
+	requireRelationTargetColumns(
+		resolveRelationTarget(queryLocal(table), ctx),
+		[pkColumn, fkColumn, selectColumn].map(queryLocal),
+		'traversal column',
+	);
 	const dbTable = resolveDeclaredIdentifier(
 		ctx.declaredNames,
 		ctx.dbCasing ?? 'preserve',
@@ -173,10 +170,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		outerAlias,
 		outerSeedColumn ?? (isAncestors ? fkColumn : pkColumn),
 	);
-	const schemaName =
-		physical && ctx.schema
-			? queryLocal(ctx.schema)
-			: traversalSchema(table, dbTable, ctx);
+	const schemaName = traversalSchema(table, dbTable, ctx);
 
 	// Inner alias for CTE iterations
 	let innerAlias = '__n';
@@ -187,19 +181,32 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		? ctx.compilerDialect?.recursiveIncludeCycle
 		: undefined;
 	const inputColumns = [...new Set([dbPk, dbFk, dbSelectCol])];
-	const fold = ctx.compilerDialect?.foldIdentifier;
+	const used = new Set(foldName ? inputColumns.map(foldName) : []);
 	const privateName = (base: string) => {
 		let name = base;
-		while (inputColumns.some((column) => fold?.(column) === name)) name += '_';
+		while (used.has(name)) name += '_';
+		used.add(name);
 		return name;
 	};
 	const depthName = config.bindingScalar ? privateName('__depth') : '__depth';
 	const visitedName = config.bindingScalar
 		? privateName('__visited')
 		: '__visited';
+	const renamed = new Map(
+		inputColumns
+			.filter((column) => cycle?.hasUnstableOutputName?.(column))
+			.map(
+				(column) =>
+					[column, queryLocal(privateName('__dbsp_walk_column'))] as const,
+			),
+	);
+	const walkName = (column: SqlIdentifier) => renamed.get(column) ?? column;
 	const inputTargets = config.bindingScalar
 		? inputColumns.map((column) =>
-				sqlResTarget(sqlColumnRef(column, queryLocal(innerAlias))),
+				sqlResTarget(
+					sqlColumnRef(column, queryLocal(innerAlias)),
+					renamed.get(column),
+				),
 			)
 		: [sqlResTarget(sqlColumnRefStar(queryLocal(innerAlias)))];
 	const rowKey = sqlColumnRef(dbPk, queryLocal(innerAlias));
@@ -405,7 +412,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 									ColumnRef: {
 										fields: [
 											{ String: { sval: cteAlias } },
-											{ String: { sval: dbFk } },
+											{ String: { sval: walkName(dbFk) } },
 										],
 									},
 								},
@@ -424,7 +431,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 									ColumnRef: {
 										fields: [
 											{ String: { sval: cteAlias } },
-											{ String: { sval: dbPk } },
+											{ String: { sval: walkName(dbPk) } },
 										],
 									},
 								},
@@ -496,7 +503,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 	};
 
 	// Build final SELECT with json_agg
-	const selected = sqlColumnRef(dbSelectCol, queryLocal(cteAlias));
+	const selected = sqlColumnRef(walkName(dbSelectCol), queryLocal(cteAlias));
 	const order = sortBy(
 		sqlColumnRef(queryLocal(depthName), queryLocal(cteAlias)),
 	);

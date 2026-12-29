@@ -721,6 +721,7 @@ function createBindingTailIncludeDecisions(
 	firstHopRelation: NqlBindingVirtualRelation,
 	includeIndex: number,
 	model: ModelIR,
+	firstHopUsesJoin: boolean,
 	resolveStrategy?: CompileOnlyAdapter['resolveIncludeStrategy'],
 	defaultFilters?: CompileOptions['defaultFilters'],
 ): PlanDecision[] {
@@ -743,7 +744,15 @@ function createBindingTailIncludeDecisions(
 		model,
 		resolveStrategy && defaultFilters ? { defaultFilters } : {},
 		resolveStrategy
-			? { resolveIncludeStrategy: resolveStrategy }
+			? {
+					resolveIncludeStrategy: (request, override) =>
+						resolveStrategy(
+							firstHopUsesJoin && request.parent === undefined
+								? { ...request, parent: { strategy: 'join', output: 'nested' } }
+								: request,
+							override,
+						),
+				}
 			: { includesAs: 'json_agg' },
 	);
 
@@ -873,6 +882,7 @@ export function createBindingIncludeDecisions(
 				proven,
 				index,
 				model,
+				firstHopDecision.choice === 'join',
 				resolveStrategy,
 				defaultFilters,
 			),
@@ -2023,7 +2033,11 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		if (!original) {
 			throw new Error('NQL compilation failed: no query AST produced');
 		}
-		const bundle = this.adapter?.validateNqlBundle?.(original) ?? original;
+		const bundle =
+			this.adapter?.validateNqlBundle?.(
+				original,
+				this.nqlBundleCompileOptions(),
+			) ?? original;
 		assertNqlDefaultFilters(
 			bundle,
 			this.model,

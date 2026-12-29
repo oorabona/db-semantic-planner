@@ -81,7 +81,6 @@ import {
 	shadowedTableMessage,
 	sourceBindingFor,
 	sourceClassifier,
-	withoutSourceBindings,
 	withRanges,
 } from './binding-registry.js';
 import {
@@ -1022,18 +1021,13 @@ export class PlanCompiler {
 		alias: string,
 		table: string,
 		naming: Omit<StatementRange, 'binding'>,
-		declared?: boolean,
 	): void {
 		const own = rangeFor(this.scope, alias);
 		const binding =
 			// A VALUES range is already bound, under its own alias.
 			own?.kind === 'batch-values' && table === alias
 				? own
-				: rangeBinding(
-						queryLocal(alias),
-						table,
-						declared ? undefined : this.sourceScope(),
-					);
+				: rangeBinding(queryLocal(alias), table, this.sourceScope());
 		this.joinedRanges = new Map([
 			...this.joinedRanges,
 			[alias, { ...naming, binding }],
@@ -1219,38 +1213,16 @@ export class PlanCompiler {
 				}
 			}
 		}
-		const physical =
-			this.compilerDialect.declaredBindingTargets && decision.resolvedInclude;
 		if (decision.choice === 'join' && finalJoinAlias && decision.targetTable) {
-			this.registerRange(
-				finalJoinAlias,
-				decision.targetTable,
-				{
-					written: [],
-					included: true,
-					...(relationIdentityPath && { path: relationIdentityPath }),
-				},
-				Boolean(physical),
-			);
+			this.registerRange(finalJoinAlias, decision.targetTable, {
+				written: [],
+				included: true,
+				...(relationIdentityPath && { path: relationIdentityPath }),
+			});
 		}
 
-		const compilerContext = this.handlerCtx();
-		const targets = (
-			include: NonNullable<typeof decision.resolvedInclude>,
-		): string[] => [
-			include.targetRange.table,
-			...include.children.flatMap(targets),
-		];
-		const scope = physical
-			? withoutSourceBindings(
-					compilerContext.scope,
-					targets(physical),
-					this.compilerDialect.foldIdentifier,
-				)
-			: undefined;
 		const ctx = {
-			...compilerContext,
-			...(scope && { scope }),
+			...this.handlerCtx(),
 			compilerDialect: this.compilerDialect,
 			currentAlias: sourceAlias,
 		} as HandlerCompilerContext;
@@ -1548,7 +1520,7 @@ export class PlanCompiler {
 	private allocateBindingRelationAlias(plan: SimplifiedPlanReport): string {
 		let alias = `rc_${this.bindingRelationColumnSubqueryIndex++}`;
 		const fold = this.compilerDialect.foldIdentifier;
-		if (this.compilerDialect.declaredBindingTargets && fold) {
+		if (fold) {
 			const root = fold(plan.rootTable);
 			while (
 				root === alias ||
@@ -1558,35 +1530,6 @@ export class PlanCompiler {
 				alias = `rc_${this.bindingRelationColumnSubqueryIndex++}`;
 		}
 		return alias;
-	}
-
-	private bindingRelationTarget(table: string, ctx: HandlerCompilerContext) {
-		return resolveRelationTarget(
-			queryLocal(table),
-			ctx,
-			this.compilerDialect.declaredBindingTargets ? 'declared' : undefined,
-		);
-	}
-
-	private bindingRelationTable(
-		plan: SimplifiedPlanReport,
-		table: string,
-		alias: string,
-	): Node {
-		if (this.compilerDialect.declaredBindingTargets)
-			return sqlRangeVar(
-				resolveDeclaredIdentifier(this.declaredNames, this.dbCasing, {
-					kind: 'table',
-					table,
-				}),
-				queryLocal(alias),
-				this.schemaIdentifier(plan.schema ?? this.schema),
-			);
-		return sqlRangeVar(
-			this.tableIdentifier(table),
-			queryLocal(alias),
-			this.schemaIdentifier(this.schemaForRangeVar(plan, table)),
-		);
 	}
 
 	private buildCorrelatedRelationRefs(
@@ -1600,8 +1543,8 @@ export class PlanCompiler {
 		bodyRanges: RelationBinding[];
 	} {
 		const relatedAlias = this.allocateBindingRelationAlias(plan);
-		const target = this.bindingRelationTarget(
-			fields.targetTable,
+		const target = resolveRelationTarget(
+			queryLocal(fields.targetTable),
 			this.createHandlerContext(plan),
 		);
 		requireRelationTargetColumns(
@@ -1611,10 +1554,10 @@ export class PlanCompiler {
 			this.bindingRelationName(fields),
 		);
 		const bodyRanges = [this.bodyRange(relatedAlias, fields.targetTable)];
-		const relatedTable = this.bindingRelationTable(
-			plan,
-			fields.targetTable,
-			relatedAlias,
+		const relatedTable = sqlRangeVar(
+			this.tableIdentifier(fields.targetTable),
+			queryLocal(relatedAlias),
+			this.schemaIdentifier(this.schemaForRangeVar(plan, fields.targetTable)),
 		);
 		return {
 			relatedAlias,
@@ -1625,13 +1568,7 @@ export class PlanCompiler {
 	}
 
 	private bodyRange(alias: string, table: string): RelationBinding {
-		return rangeBinding(
-			queryLocal(alias),
-			table,
-			this.compilerDialect.declaredBindingTargets
-				? undefined
-				: this.sourceScope(),
-		);
+		return rangeBinding(queryLocal(alias), table, this.sourceScope());
 	}
 
 	/** The statement's context inside a relation-column body. */
@@ -1790,8 +1727,8 @@ export class PlanCompiler {
 						'join key',
 						this.bindingRelationName(fields),
 					);
-					const hopTarget = this.bindingRelationTarget(
-						hop.target,
+					const hopTarget = resolveRelationTarget(
+						queryLocal(hop.target),
 						this.bodyContext(plan, bodyRanges),
 					);
 					requireRelationTargetColumns(
@@ -1801,10 +1738,10 @@ export class PlanCompiler {
 						this.bindingRelationName(fields),
 					);
 					bodyRanges.push(this.bodyRange(hopAlias, hop.target));
-					const hopTable = this.bindingRelationTable(
-						plan,
-						hop.target,
-						hopAlias,
+					const hopTable = sqlRangeVar(
+						this.tableIdentifier(hop.target),
+						queryLocal(hopAlias),
+						this.schemaIdentifier(this.schemaForRangeVar(plan, hop.target)),
 					);
 					fromNode = innerJoin(
 						fromNode,
@@ -1931,13 +1868,11 @@ export class PlanCompiler {
 			const junctionSchema =
 				junctionTable === undefined
 					? undefined
-					: this.compilerDialect.declaredBindingTargets
-						? (plan.schema ?? this.schema)
-						: (this.schemaForRangeVar(plan, fields.through!) ??
-							this.schemaForRangeVar(plan, identifierText(junctionTable)));
+					: (this.schemaForRangeVar(plan, fields.through!) ??
+						this.schemaForRangeVar(plan, identifierText(junctionTable)));
 			if (hasCompleteManyToManyProof) {
-				const throughTarget = this.bindingRelationTarget(
-					fields.through!,
+				const throughTarget = resolveRelationTarget(
+					queryLocal(fields.through!),
 					this.bodyContext(plan, bodyRanges),
 				);
 				requireRelationTargetColumns(
@@ -3049,8 +2984,8 @@ export class PlanCompiler {
 					fields?.at(-1) &&
 					'A_Star' in fields.at(-1)!
 				) {
-					const sourceTarget = this.bindingRelationTarget(
-						shape.table,
+					const sourceTarget = resolveRelationTarget(
+						queryLocal(shape.table),
 						this.createHandlerContext(plan),
 					);
 					const aliasColumns = wildcardAliasColumns(decision);
@@ -3129,8 +3064,8 @@ export class PlanCompiler {
 					const sourceTarget =
 						owned === undefined
 							? undefined
-							: this.bindingRelationTarget(
-									owned.table,
+							: resolveRelationTarget(
+									queryLocal(owned.table),
 									this.createHandlerContext(plan),
 								);
 					const inherited =

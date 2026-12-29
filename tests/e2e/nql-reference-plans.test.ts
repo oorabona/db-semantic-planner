@@ -1600,16 +1600,15 @@ describe('SQLite NQL reference guide reads', () => {
 			params: [],
 		});
 		expect(await scalarRead.all()).toStrictEqual(scalarRows);
-		const sameName = lite.nql`
-			departments | where id = 2 | select id, name | bind departments
+		const internalAlias = lite.nql`
 			employees | select id, name, departmentId | bind rc_0
 			rc_0 | select id, name, department.name | order by id
 		`;
-		expect(sameName.dump()).toMatchObject({
-			sql: 'WITH "departments" AS (SELECT "departments"."id", "departments"."name" FROM "main"."departments" WHERE "departments"."id" = $1), "rc_0" AS (SELECT "employees"."id", "employees"."name", "employees"."departmentId" FROM "main"."employees") SELECT "rc_0"."id", "rc_0"."name", (SELECT "rc_1"."name" FROM "main"."departments" AS "rc_1" WHERE "rc_1"."id" = "rc_0"."departmentId") AS "department.name" FROM "rc_0" ORDER BY "rc_0"."id" ASC NULLS LAST',
-			params: [2n],
+		expect(internalAlias.dump()).toMatchObject({
+			sql: 'WITH "rc_0" AS (SELECT "employees"."id", "employees"."name", "employees"."departmentId" FROM "main"."employees") SELECT "rc_0"."id", "rc_0"."name", (SELECT "rc_1"."name" FROM "main"."departments" AS "rc_1" WHERE "rc_1"."id" = "rc_0"."departmentId") AS "department.name" FROM "rc_0" ORDER BY "rc_0"."id" ASC NULLS LAST',
+			params: [],
 		});
-		expect(await sameName.all()).toStrictEqual(scalarRows);
+		expect(await internalAlias.all()).toStrictEqual(scalarRows);
 
 		const model = new ModelIRImpl(
 			new Map(definition.model.tables),
@@ -1789,6 +1788,199 @@ describe('SQLite NQL reference guide reads', () => {
 		);
 		expect(prepare).not.toHaveBeenCalled();
 		expect(transaction).not.toHaveBeenCalled();
+	});
+
+	it('checks SQLite relation names and captures scalar relation reads before writes', async (test) => {
+		const definition = schema({
+			divisions: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			departments: {
+				id: { type: 'integer', primaryKey: true },
+				name: 'text',
+				divisionId: ref('divisions', { nullable: true }),
+			},
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				true: 'text',
+				departmentId: ref('departments', { nullable: true }),
+				managerId: ref('employees', {
+					nullable: true,
+					roles: {
+						parent: 'manager',
+						children: 'reports',
+						ancestors: 'managementChain',
+						descendants: 'allReports',
+					},
+				}),
+			},
+			archive: {
+				id: { type: 'integer', primaryKey: true },
+				label: { type: 'text', nullable: true },
+			},
+		});
+		const database = openSqliteDatabase();
+		test.onTestFinished(() => database.close());
+		database.exec(`
+			CREATE TABLE divisions(id INT PRIMARY KEY, name TEXT);
+			CREATE TABLE departments(id INT PRIMARY KEY, name TEXT, divisionId INT REFERENCES divisions(id));
+			CREATE TABLE employees(id INT PRIMARY KEY, "true" TEXT, departmentId INT REFERENCES departments(id), managerId INT REFERENCES employees(id));
+			CREATE TABLE archive(id INT PRIMARY KEY, label TEXT);
+			INSERT INTO divisions VALUES (1,'HQ');
+			INSERT INTO departments VALUES (1,'Sales',1),(2,'Empty',NULL);
+			INSERT INTO employees VALUES (1,'chief',1,NULL),(2,'direct',NULL,1),(3,'indirect',1,2);
+		`);
+		const adapter = createSqliteAdapter(database);
+		const model = new ModelIRImpl(
+			new Map(definition.model.tables),
+			new Map(
+				[...definition.model.relations].map(([key, relation]) => [
+					key,
+					relation.source === 'employees' && relation.name === 'department'
+						? { ...relation, includeStrategy: 'join' as const }
+						: relation,
+				]),
+			),
+		);
+		const orm = createOrm({ model, adapter });
+		const prepare = vi.spyOn(database, 'prepare');
+		const transaction = vi.spyOn(adapter, 'transaction');
+		const byBindName = orm.nql`
+			departments | select id | bind DEPARTMENTS
+			employees | select id, departmentId | bind staff
+			staff | select id, department.name
+		`;
+		const byWithName = orm.nql`
+			employees | select id, departmentId | bind staff
+			with DIVISIONS as (divisions | select id)
+			staff | select id, department.*, department.division.*
+		`;
+		const byDottedPredicate = orm.nql`
+			departments | select id | bind DEPARTMENTS
+			employees | where department.name = 'Sales' | select id
+		`;
+		for (const read of [byBindName, byWithName, byDottedPredicate]) {
+			expect(() => read.dump()).toThrow('Give the binding another name.');
+			await expect(read.all()).rejects.toThrow(
+				'Give the binding another name.',
+			);
+		}
+		const inlineWrite = orm.nql`
+			employees | select id, departmentId | bind staff
+			delete from archive where id in (staff | where some(department, name = 'Sales') | select id) | select id
+		`;
+		const bindFirst =
+			'Bind the relation read first, then write from that binding.';
+		expect(() => inlineWrite.dump()).toThrow(bindFirst);
+		await expect(inlineWrite.all()).rejects.toThrow(bindFirst);
+		expect(prepare).not.toHaveBeenCalled();
+		expect(transaction).not.toHaveBeenCalled();
+
+		expect(
+			await orm.nql`
+				departments | select id | bind DEPARTMENTS
+				employees | select id | order by id
+			`.all(),
+		).toStrictEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		const nestedJoin = orm.nql`
+			employees | select id, departmentId | bind staff
+			staff | select id, department.*, department.division.* | order by id
+		`;
+		expect(nestedJoin.dump()).toMatchObject({
+			sql: 'WITH "staff" AS (SELECT "employees"."id", "employees"."departmentId" FROM "main"."employees") SELECT "staff"."id", "department"."id" AS "department.id", "department"."name" AS "department.name", "department"."divisionId" AS "department.divisionId", "department"."id" AS "__dbsp_presence_department", "division"."id" AS "department.division.id", "division"."name" AS "department.division.name", "division"."id" AS "__dbsp_presence_department.division" FROM "staff" LEFT JOIN "main"."departments" AS "department" ON "staff"."departmentId" = "department"."id" LEFT JOIN "main"."divisions" AS "division" ON "department"."divisionId" = "division"."id" ORDER BY "staff"."id" ASC NULLS LAST',
+			params: [],
+		});
+		const department = {
+			id: 1,
+			name: 'Sales',
+			divisionId: 1,
+			division: { id: 1, name: 'HQ' },
+		};
+		expect(await nestedJoin.all()).toStrictEqual([
+			{ id: 1, department },
+			{ id: 2, department: null },
+			{ id: 3, department },
+		]);
+
+		const walk = orm.nql`
+			employees | select id, managerId | bind staff
+			staff | where id = 1 | select allReports."true" as vals
+		`;
+		expect(walk.dump()).toMatchObject({
+			sql: [
+				'WITH "staff" AS (SELECT "employees"."id", "employees"."managerId" FROM "main"."employees")',
+				'SELECT (WITH RECURSIVE "__rc_0" AS (SELECT "__n"."id", "__n"."managerId", "__n"."true" AS "__dbsp_walk_column", 1 AS "__depth",',
+				`CASE WHEN "__n"."id" IS NOT NULL THEN ('|' || "hex"("__n"."id")) || '|' ELSE '|' END AS "__visited" FROM "main"."employees" AS "__n" WHERE "__n"."managerId" = "staff"."id"`,
+				`UNION ALL SELECT "__n"."id", "__n"."managerId", "__n"."true" AS "__dbsp_walk_column", "__rc_0"."__depth" + 1 AS "__depth", ("__rc_0"."__visited" || "hex"("__n"."id")) || '|' AS "__visited"`,
+				`FROM "__rc_0" JOIN "main"."employees" AS "__n" ON "__n"."managerId" = "__rc_0"."id" WHERE "__rc_0"."__depth" < 10 AND "__n"."id" IS NOT NULL AND "instr"("__rc_0"."__visited", ('|' || "hex"("__n"."id")) || '|') = 0)`,
+				'SELECT "json_group_array"("__rc_0"."__dbsp_walk_column" ORDER BY "__rc_0"."__depth" NULLS LAST) FROM "__rc_0") AS "vals" FROM "staff" WHERE "staff"."id" = $1',
+			].join(' '),
+			params: [1n],
+		});
+		expect(await walk.all()).toStrictEqual([{ vals: ['direct', 'indirect'] }]);
+
+		const copy = orm.nql`
+			employees | select id, departmentId | bind staff
+			staff | select id, department.name as label | bind picked
+			insert into archive from picked | select id, label
+		`;
+		const copied = [
+			{ id: 1, label: 'Sales' },
+			{ id: 2, label: null },
+			{ id: 3, label: 'Sales' },
+		];
+		const readStaff = {
+			kind: 'query',
+			bindName: 'staff',
+			sql: 'SELECT "employees"."id", "employees"."departmentId" FROM "main"."employees"',
+			params: [],
+		};
+		expect(copy.dump()).toMatchObject({
+			sequence: [
+				readStaff,
+				{
+					kind: 'query',
+					bindName: 'picked',
+					sql: 'WITH "staff" AS (SELECT "employees"."id", "employees"."departmentId" FROM "main"."employees") SELECT "staff"."id", (SELECT "rc_0"."name" FROM "main"."departments" AS "rc_0" WHERE "rc_0"."id" = "staff"."departmentId") AS "label" FROM "staff"',
+					params: [],
+				},
+				{
+					kind: 'mutation',
+					sql: `INSERT INTO "main"."archive" ("id", "label") SELECT CASE WHEN "__dbsp_input"."id" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."id", 'id', 'integer', 'required') ELSE "__dbsp_input"."id" END AS "id", "__dbsp_input"."label" AS "label" FROM (WITH "staff" AS (SELECT "employees"."id", "employees"."departmentId" FROM "main"."employees"), "picked" AS (SELECT NULL AS "id", NULL AS "label" WHERE 0) SELECT "picked"."id", "picked"."label" FROM "picked") AS "__dbsp_input" RETURNING "archive"."id" AS "id", "archive"."label" AS "label"`,
+					params: [],
+				},
+			],
+		});
+		expect(rowMultiset(await copy.all())).toStrictEqual(rowMultiset(copied));
+		expect(await orm.select('archive').orderBy('id').all()).toStrictEqual(
+			copied,
+		);
+
+		const remove = orm.nql`
+			employees | select id, departmentId | bind staff
+			staff | where some(department, name = 'Sales') | select id | bind to_remove
+			delete from archive where id in (to_remove | select id) | select id
+		`;
+		expect(remove.dump()).toMatchObject({
+			sequence: [
+				readStaff,
+				{
+					kind: 'query',
+					bindName: 'to_remove',
+					sql: 'WITH "staff" AS (SELECT "employees"."id", "employees"."departmentId" FROM "main"."employees") SELECT "staff"."id" FROM "staff" WHERE EXISTS (SELECT 1 FROM "main"."departments" AS "departments_exists_0" WHERE "staff"."departmentId" = "departments_exists_0"."id" AND "departments_exists_0"."name" = $1)',
+					params: ['Sales'],
+				},
+				{
+					kind: 'mutation',
+					sql: 'WITH "staff" AS (SELECT "employees"."id", "employees"."departmentId" FROM "main"."employees"), "to_remove" AS (SELECT NULL AS "id" WHERE 0) DELETE FROM "main"."archive" WHERE "archive"."id" IN (SELECT "to_remove_subq_0"."id" FROM "to_remove" AS "to_remove_subq_0") RETURNING "archive"."id" AS "id"',
+					params: [],
+				},
+			],
+		});
+		expect(rowMultiset(await remove.all())).toStrictEqual(
+			rowMultiset([{ id: 1 }, { id: 3 }]),
+		);
+		expect(await orm.select('archive').all()).toStrictEqual([
+			{ id: 2, label: null },
+		]);
 	});
 
 	it('keeps the physical terminal page when an unused bind names its source (#2301)', async (test) => {

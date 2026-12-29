@@ -132,6 +132,8 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | A flat include with a per-parent limit | Supports direct relations to targets with declared non-null primary keys, including direct hops along a nested path. A parent without a selected child has null child fields. A query with `WITH` needs a separate read for this include. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Select the relation key before `bind`. A scalar uses its dotted label or explicit alias. A supported non-recursive `relation.*` retains its named object or array. For bound recursion, select a scalar such as `allReports.name`. Scalar arrays support text, UUID, Boolean and 16- or 32-bit integer fields. If a target has a default filter, use a supported nested include and project the field in the application. |
+| A binding or `WITH` name that matches a declared relation table, ignoring case | Not yet supported. Give the binding another name. |
+| A write that reads a relation through a binding inside its source or predicate | Not yet supported. Bind the read's named scalar output first, then write from that binding. The read and the write run in the same transaction. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. An INSERT uses live defaults for omitted fields. Use the same fields in every UPSERT row. A final `select` returns the declared columns. |
 | Computed UPDATE assignments | Supports addition, subtraction and multiplication with exact decimals and checked int32 operands, and typed text `lower`, `upper` and `coalesce`. A decimal operation can take a declared `smallint` column directly or an int32 result from `coalesce`. Use the admitted typed scalar predicates in `CASE` conditions. Each assignment reads the old row. An unused conditional branch can raise an error on one engine only. |
 | Ordered programs with scalar bindings | Run the statements in one transaction through the `orm.nql` tag. Use named columns for a consumed write result. A later statement can read captured columns or use them in `WHERE IN`. A read captured before a write keeps its earlier values. |
@@ -2277,7 +2279,7 @@ WITH active_users AS (SELECT users.id, users.username FROM iam_example.users WHE
 
 *(1 row — the final query reads from the `active_users` binding)*
 
-**A named query that has the name of a table replaces that table** in the statements after it, as `WITH` does in SQL. This holds for a source you write and for a relation that reaches the table: a condition such as `some()`, a `flat` join, a relation in a `select`, and the condition of an `update` or a `delete`. The table that a write changes is always the table itself. Use the rule to narrow a table on purpose:
+On PostgreSQL, a named query that has the name of a table can replace that table in later reads, as `WITH` does in SQL. This includes a named source or a relation that reaches the table in a condition, a join or a projection. The table that a write changes is always the declared table. For example, a named query can narrow the source of a relation:
 
 ```text
 employees | where active = true | bind employees
@@ -2286,7 +2288,7 @@ departments | where some(staff, salary > 100) | select id
 
 `staff` reads the active employees only.
 
-Do not give the name of one table to the rows of another. Nothing refuses it, and a write then changes the wrong rows:
+On PostgreSQL, giving one table's name to another table's rows can make a relational write predicate read the wrong source:
 
 ```text
 logs | select id | bind departments
@@ -2294,6 +2296,8 @@ delete from employees where some(department, id = 3) | select id
 ```
 
 `department` looks for the key of the employee among the ids of `logs`: when a log has the id 3, the employees of department 3 are deleted, whether that department exists or not. Choose a name that no table has, such as `recent_logs`.
+
+On SQLite, give a binding or `WITH` query another name when a relation in the same statement reads that declared table. The comparison ignores ASCII letter case.
 
 **Related subquery usage** — parenthesized queries can also feed `IN`:
 

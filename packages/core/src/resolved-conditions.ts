@@ -606,7 +606,6 @@ export function resolveConditionContext(
 		readonly entryDepth?: number;
 		/** Whether a FROM name is a visible query-local source (an NQL binding or a CTE). */
 		readonly classifySource?: (name: string) => ResolvedRange['source'];
-		readonly declaredBindingTargets?: true;
 		/** A write's local source can use only relations established by its projection. */
 		readonly localWriteRoot?: ResolvedRange['id'];
 		/** The caller already reserved every range of the root scope, names and tables. */
@@ -1510,19 +1509,12 @@ export function resolveConditionContext(
 				(testsNothing(nested) &&
 					path.hops.some((_, i) => recursiveDirection(path, i))));
 		const subqueryScope = `where-relation-${scopeIndex++}`;
-		const declaredTarget =
-			trusted && mode?.declaredBindingTargets ? 'declared' : undefined;
 		let from = source;
 		const hopRanges = path.hops.map((hop) => {
 			let alias = generated(hop.toTable, `_exists_${aliasCount++}`);
 			while (taken(alias))
 				alias = generated(hop.toTable, `_exists_${aliasCount++}`);
-			const to = allocator.allocate(
-				hop.toTable,
-				alias,
-				subqueryScope,
-				declaredTarget,
-			);
+			const to = allocator.allocate(hop.toTable, alias, subqueryScope);
 			allocator.reserve(to.alias);
 			const defaultFilter = resolveScanDefaultFilter(activeFilters, to, model);
 			const result = { from, to, ...(defaultFilter && { defaultFilter }) };
@@ -1550,7 +1542,6 @@ export function resolveConditionContext(
 					includePath.targetTable,
 					name,
 					subqueryScope,
-					declaredTarget,
 				);
 				allocator.reserve(range.alias);
 				includeQualifiers.set(name, range);

@@ -252,22 +252,6 @@ export function sourceBindingFor(
 	return scope?.sources.get(identifierText(name));
 }
 
-/** Use declared targets in a relation body while keeping its outer ranges. */
-export function withoutSourceBindings(
-	scope: QueryScope | undefined,
-	names: readonly string[],
-	fold: (name: string) => string = (name) => name,
-): QueryScope | undefined {
-	if (scope === undefined || scope.sources.size === 0) return scope;
-	const declared = new Set(names.map(fold));
-	return {
-		...scope,
-		sources: new Map(
-			[...scope.sources].filter(([name]) => !declared.has(fold(name))),
-		),
-	};
-}
-
 /** The range a FROM emits under `alias`, never a source that shares the name. */
 export function rangeFor(
 	scope: QueryScope | undefined,
