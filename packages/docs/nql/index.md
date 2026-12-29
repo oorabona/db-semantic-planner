@@ -2343,6 +2343,8 @@ SELECT users.*, "userRoles_lat_0".id AS "userRoles.id", "userRoles_lat_0".user_i
 
 Use a dotted path to limit a nested relation for each of its immediate parents. Each hop keeps the enclosing row if no related row is selected.
 
+On SQLite, a direct child under a limited flat include can remain unbounded, including when its relation has a `lateral` hint.
+
 ```nql
 users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1
 ```

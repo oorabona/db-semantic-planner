@@ -12024,11 +12024,72 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 	}
 });
 
-it('refuses a nullable SQLite target key for a limited flat include', async () => {
+it('limits a flat include with composite correlation and scalar decimal identity', async () => {
+	const definition = schema(
+		{
+			projects: {
+				accountId: { type: 'integer', primaryKey: true },
+				projectId: { type: 'integer', primaryKey: true },
+			},
+			tasks: {
+				id: { type: 'decimal', dbType: 'numeric(8,2)', primaryKey: true },
+				accountId: 'integer',
+				projectId: 'integer',
+				label: 'text',
+			},
+		},
+		{
+			tasks: {
+				foreignKeys: [
+					ref('projects', {
+						columns: ['accountId', 'projectId'],
+						references: ['accountId', 'projectId'],
+						inverse: 'tasks',
+					}),
+				],
+			},
+		},
+	);
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `CREATE TEMP TABLE projects ("accountId" INTEGER NOT NULL, "projectId" INTEGER NOT NULL, PRIMARY KEY ("accountId", "projectId"));
+		CREATE TEMP TABLE tasks (id NUMERIC(8,2) PRIMARY KEY NOT NULL, "accountId" INTEGER NOT NULL, "projectId" INTEGER NOT NULL, label TEXT NOT NULL, FOREIGN KEY ("accountId", "projectId") REFERENCES projects("accountId", "projectId"));
+		INSERT INTO projects VALUES (1, 1), (1, 2);
+		INSERT INTO tasks VALUES ('2.00', 1, 1, 'two'), ('10.00', 1, 1, 'ten'), ('1.00', 1, 2, 'one');`;
+	await client.query(setup);
+	database.exec(setup.replaceAll('TEMP ', '').replace('NUMERIC(8,2)', 'TEXT'));
+	const key = '"tasks_inner_0"."id"';
+	const sign = `"substr"(${key}, 1, 1) <> '-'`;
+	const magnitude = `"printf"('%06d', "instr"("ltrim"(${key}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${key}, '-'), '.', ''), '0')`;
+	const postgres =
+		'SELECT projects."projectId", tasks_lat_0.label AS selected FROM pg_temp.projects LEFT JOIN LATERAL (SELECT tasks_inner_0.label FROM pg_temp.tasks AS tasks_inner_0 WHERE tasks_inner_0."accountId" = projects."accountId" AND tasks_inner_0."projectId" = projects."projectId" ORDER BY tasks_inner_0.id ASC NULLS LAST LIMIT 1) AS tasks_lat_0 ON true ORDER BY projects."projectId" DESC';
+	const sqlite = `SELECT "projects"."projectId", "tasks_lat_0"."label" AS "selected" FROM "main"."projects" LEFT JOIN "main"."tasks" AS "tasks_lat_0" ON "tasks_lat_0"."id" IN (SELECT ${key} FROM "main"."tasks" AS "tasks_inner_0" WHERE "tasks_inner_0"."accountId" = "projects"."accountId" AND "tasks_inner_0"."projectId" = "projects"."projectId" ORDER BY ${sign} ASC NULLS LAST, "iif"(NOT (${sign}), ${magnitude}, NULL) DESC NULLS LAST, "iif"(${sign}, ${magnitude}, NULL) ASC NULLS LAST LIMIT 1) ORDER BY "projects"."projectId" DESC NULLS FIRST`;
+	for (const [adapter, expectedSql] of [
+		[
+			createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+			postgres,
+		],
+		[createSqliteAdapter(database), sqlite],
+	] as const) {
+		const orm = createOrm({ schema: definition, adapter });
+		const query = orm.nql`projects | select projectId, tasks.label as selected | limit tasks 1 | order by projectId desc`;
+		expect(await query.all()).toStrictEqual([
+			{ projectId: 2, selected: 'one' },
+			{ projectId: 1, selected: 'two' },
+		]);
+		const { sql, params } = query.dump();
+		expect([sql, params]).toStrictEqual([expectedSql, []]);
+	}
+});
+
+it('refuses a nullable component of a SQLite flat include key before preparing SQL', async () => {
 	const definition = schema({
 		parents: { id: { type: 'integer', primaryKey: true } },
 		children: {
-			id: { type: 'text', primaryKey: true, nullable: true },
+			id: { type: 'integer', primaryKey: true },
+			revision: { type: 'integer', primaryKey: true, nullable: true },
 			parentId: ref('parents', { inverse: 'children' }),
 			label: 'text',
 		},
@@ -12036,19 +12097,26 @@ it('refuses a nullable SQLite target key for a limited flat include', async () =
 	const database = openSqliteDatabase();
 	onTestFinished(() => database.close());
 	database.exec(`CREATE TABLE parents (id INTEGER PRIMARY KEY);
-		CREATE TABLE children (id TEXT PRIMARY KEY, "parentId" INTEGER NOT NULL REFERENCES parents(id), label TEXT NOT NULL);
+		CREATE TABLE children (id INTEGER NOT NULL, revision INTEGER, "parentId" INTEGER NOT NULL REFERENCES parents(id), label TEXT NOT NULL, PRIMARY KEY (id, revision));
 		INSERT INTO parents VALUES (1);
-		INSERT INTO children VALUES (NULL, 1, 'selected');`);
+		INSERT INTO children VALUES (7, NULL, 1, 'selected');`);
 	const orm = createOrm({
 		schema: definition,
 		adapter: createSqliteAdapter(database),
 	});
 	expect(await orm.nql`parents | select id, children.*`.all()).toStrictEqual([
-		{ id: 1, children: [{ id: null, parentId: 1, label: 'selected' }] },
+		{
+			id: 1,
+			children: [{ id: 7, revision: null, parentId: 1, label: 'selected' }],
+		},
 	]);
-	expect(() =>
-		orm.nql`parents | select id, children.* | limit children 1`.dump(),
-	).toThrow('Declare a non-null primary key on the direct target');
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		orm.nql`parents | select id, children.* | limit children 1`.all(),
+	).rejects.toThrow(
+		'Declare a non-null primary key on the direct target or use a separate typed SELECT',
+	);
+	expect(prepare).not.toHaveBeenCalled();
 });
 
 it('matches nested membership and correlated presence on both databases', async () => {
