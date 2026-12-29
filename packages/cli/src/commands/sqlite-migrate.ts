@@ -200,10 +200,16 @@ export async function runSqliteMigrateForJson(
 	...args: Parameters<typeof runSqliteMigrate>
 ): Promise<SqliteMigrateResult> {
 	const write = process.stdout.write;
+	const { log, info } = console;
 	process.stdout.write = process.stderr.write.bind(process.stderr);
+	// Use the console method protected for the destination stream at startup.
+	console.log = console.error;
+	console.info = console.error;
 	try {
 		return await runSqliteMigrate(...args);
 	} finally {
+		console.log = log;
+		console.info = info;
 		process.stdout.write = write;
 	}
 }

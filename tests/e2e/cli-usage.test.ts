@@ -48,6 +48,7 @@ function execute(
 	args: readonly string[],
 	timeZone?: string,
 	terminals: readonly ('stdout' | 'stderr')[] = [],
+	preload?: string,
 ) {
 	const cliPath = fileURLToPath(
 		new URL('../../packages/cli/src/index.ts', import.meta.url),
@@ -55,6 +56,7 @@ function execute(
 	const imports = ['tsx'];
 	for (const stream of terminals)
 		imports.push(`data:text/javascript,process.${stream}.isTTY=true`);
+	if (preload !== undefined) imports.push(preload);
 	return spawnSync(
 		process.execPath,
 		[...imports.flatMap((name) => ['--import', name]), cliPath, ...args],
@@ -2489,22 +2491,43 @@ export default schema({ employees: { id: { type: 'integer', primaryKey: true }, 
 		);
 		await writeFile(
 			join(directory, 'logging.ts'),
-			`console.log('schema diagnostic'); process.stdout.write('direct schema diagnostic\\n');\n${officeDefinition}`,
+			`console.log('schema diagnostic %s', 'log'); console.info('schema diagnostic %s', 'info'); process.stdout.write('direct schema diagnostic\\n');\n${officeDefinition}`,
 		);
-		const logged = execute(directory, [
-			'migrate',
-			'logging.ts',
-			'--db',
-			`sqlite:${file}`,
-			'--check',
-			'--format',
-			'json',
-		]);
-		expect([logged.status, logged.stderr]).toStrictEqual([
-			0,
-			'schema diagnostic\ndirect schema diagnostic\n',
-		]);
-		expect(JSON.parse(logged.stdout)).toStrictEqual(clean);
+		// The terminal guard formats arguments before calling the underlying console method.
+		const observeStderr = `data:text/javascript,${encodeURIComponent(`
+			const print = console.error;
+			console.error = (...args) => {
+				if (typeof args[0] === 'string' && args[0].startsWith('schema diagnostic ')) {
+					process.stderr.write(args.length === 1 ? 'formatted: ' : 'original: ');
+				}
+				print(...args);
+			};
+		`)}`;
+		for (const [terminal, route] of [
+			['stderr', 'formatted'],
+			['stdout', 'original'],
+		] as const) {
+			const logged = execute(
+				directory,
+				[
+					'migrate',
+					'logging.ts',
+					'--db',
+					`sqlite:${file}`,
+					'--check',
+					'--format',
+					'json',
+				],
+				undefined,
+				[terminal],
+				observeStderr,
+			);
+			expect([logged.status, logged.stderr]).toStrictEqual([
+				0,
+				`${route}: schema diagnostic log\n${route}: schema diagnostic info\ndirect schema diagnostic\n`,
+			]);
+			expect(JSON.parse(logged.stdout)).toStrictEqual(clean);
+		}
 	}, 120_000);
 
 	it('names the migration API if a foreign-key failure needs a transactional application step', async () => {
