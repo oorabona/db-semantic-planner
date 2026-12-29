@@ -516,16 +516,25 @@ function scalarFieldOutput(
 		);
 	const field = wildcard ? binding?.outputs.keys().next().value : selectedField;
 	if (field === undefined) return refuseScalarSubquery(selection?.type);
-	const qualifier = wildcard
-		? undefined
-		: [range.alias, range.table].find((name) => field.startsWith(`${name}.`));
-	if (!wildcard && qualifier === undefined && field.includes('.'))
-		deferredRead(
-			'Scalar projection of an enclosing field',
-			'Select a field from the inner read.',
-		);
-	const name =
-		qualifier === undefined ? field : field.slice(qualifier.length + 1);
+	// The shared SELECT compiler qualifies ref expressions. Fields and column
+	// aliases already name one column of the inner range, including any dots.
+	let name = field;
+	if (
+		!wildcard &&
+		selection?.type === 'expressions' &&
+		selection.columns[0]?.kind === 'ref' &&
+		field.includes('.')
+	) {
+		const qualifier = [range.alias, range.table]
+			.filter((candidate) => field.startsWith(`${candidate}.`))
+			.sort((left, right) => right.length - left.length)[0];
+		if (qualifier === undefined)
+			deferredRead(
+				'Scalar projection of an enclosing field',
+				'Select a field from the inner read.',
+			);
+		name = field.slice(qualifier.length + 1);
+	}
 	const output = binding?.outputs.get(name);
 	const column = resolveColumn({ kind: 'column', range, column: name });
 	return {
@@ -1007,6 +1016,7 @@ function checkCondition(
 				...subqueries,
 				depth: subqueries.depth + 1,
 				scalar: false,
+				scalarFieldComparison: false,
 				allowNestedPredicates: isRewrittenSubqueryPredicate(condition),
 				computedRange: hop.to,
 			};

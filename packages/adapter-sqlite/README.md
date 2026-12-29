@@ -720,8 +720,9 @@ An empty result gives `null`, and two or more rows raise error `21000`. For a
 lookup that intentionally selects the first match, specify an order and use
 `.limit(1)`. To return all matching rows, use a separate query. A scalar
 projection can also supply an output of a named INSERT or UPSERT source.
-To compare a scalar with `eq` or `gt` in a read's root `WHERE`, select one
-field explicitly and omit `offset()` from the body. Use a typed named read
+Use `eq` or `gt` to compare a scalar in a read's root `WHERE`. The body can
+select one field explicitly or use a wildcard on a closed named read with one
+output. Pagination uses nonnegative integer literals. Use a typed named read
 to apply a decimal predicate to its output.
 
 ```js
