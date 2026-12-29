@@ -447,7 +447,7 @@ try {
     id: 'integer', department: 'text', points: 'integer', details: 'jsonb',
   } });
   const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
-  const rows = await orm.select('employees')
+  const leaders = orm.select('employees')
     .columns([
       'id',
       op('->>', exprRef('details'), literal('label')).as('label'),
@@ -455,8 +455,10 @@ try {
     ])
     .where(op('@>', exprRef('details'), cast(param('{"active":true}'), 'jsonb')))
     .distinctOn('department')
-    .orderBy('department').orderBy('points', 'desc').orderBy('id')
-    .all();
+    .orderBy('department').orderBy('points', 'desc').orderBy('id');
+  const rows = await orm.withCte('leaders').as(leaders).query((from) =>
+    from.select('leaders').columns(['id', 'label', 'position']),
+  ).all();
   console.log(JSON.stringify(rows)); // [{"id":1,"label":"Ada","position":2}]
 } finally {
   database.close();
@@ -980,9 +982,10 @@ try {
 
 ## Read typed named sources
 
-Use `withCte()` to name one or more ordinary or grouped reads and typed input
-sources. List the output columns in SELECT producers. A receiver can read all
-columns of a closed binding. An earlier binding can supply an INNER or LEFT
+Use `withCte()` to name one or more ordinary, grouped or ranked reads and typed
+input sources. List the output columns in SELECT producers and ranked receivers.
+A receiver without `distinctOn()` can read all columns of a closed binding.
+An earlier binding can supply an INNER or LEFT
 JOIN in a producer or receiver. Qualify projected columns from joined ranges.
 Use a separate statement for a locking read.
 Choose another output name for `true` or `false` in any casing. SQLite renames
@@ -1080,9 +1083,10 @@ uses SQLite's native query-depth budget.
 Use `.orderBy()` with a visible first-arm name, and `.limit()` or `.offset()`
 on the whole compound. When sorting or when SQLite needs a derived projection,
 use well-formed output names without NUL that differ after SQLite folds case.
-A nested compound keeps its own tail. An ordinary
-arm uses its own filters and projection. Run it separately to use arm-local
-ordering, pagination, a lock or `distinctOn()`. Compound sorts, other read
+A nested compound keeps its own tail. A `unionAll()` arm with `distinctOn()`
+can apply its own ordering and pagination to its representatives. List the
+outputs of each ranked arm. Use a separate read for a lock, or to order and
+page an arm without `distinctOn()`. Compound sorts, other read
 sorts and scalar comparisons accept Boolean, canonical UUID and BLOB values.
 BLOBs compare their bytes in unsigned order. Use binary collations for
 compound equality, compound sort keys and inclusive `BETWEEN`.
@@ -1427,6 +1431,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Ordering or predicates on exact decimal window outputs | Numeric ordering and predicates | Sort the decimal output or filter it in the receiver of a named read | Available for declared read operands |
 | Window output and `.distinctOn()` in one SELECT | The window is evaluated before rows are reduced by DISTINCT ON | Evaluate the window over its complete input before keeping the representative rows | Available in ordinary SELECTs |
 | `.unionAll()` | `SELECT … UNION ALL SELECT …`, preserving nested grouping | Native UNION ALL with matching positional storage and decoding and the first arm's keys | Available for named reads from one scope |
+| `.distinctOn()` in named reads or `unionAll()` arms | Named or parenthesized SELECT with `DISTINCT ON` | Keep each rank and its bounds within its SELECT and expose the listed public fields | List the output columns of each ranked SELECT. Use `unionAll()` for every enclosing set operation. |
 | `.union()`, `.intersect()`, `.except()` | Native compound operators, including NULL equality at output positions | Native equivalents for integers, booleans, binary text and canonical fixed-scale decimals | Available by input type |
 | `.intersectAll()`, `.exceptAll()` | Native ALL variants | Counted occurrences in one native statement with the same typed equality | Available by input type |
 | Compound `.orderBy()`, `.limit()`, `.offset()` | Compound-tail clauses on visible left output names | Whole-result tail with explicit PostgreSQL NULL ordering. Nested compounds retain their own tail | Available for named output sorts and pagination |

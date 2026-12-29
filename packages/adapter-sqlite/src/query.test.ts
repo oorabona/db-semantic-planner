@@ -1315,7 +1315,6 @@ test('checks UNION ALL arm shape, issued scope and positional decoding before pr
 			ids.limit(0),
 			ids.offset(0),
 			ids.forUpdate(),
-			ids.distinctOn('id'),
 		]) {
 			expect(() => ids.unionAll(arm).dump()).toThrow(shapeRefusal);
 			expect(() => arm.unionAll(ids).dump()).toThrow(shapeRefusal);

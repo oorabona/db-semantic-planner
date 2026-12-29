@@ -407,6 +407,8 @@ if (
 
 On SQLite, joined, windowed or grouped `distinctOn()` reads rank the complete qualifying input to produce a page of representatives.
 
+A SQLite `withCte().query()` read can rank its producer or receiver. A ranked `unionAll()` operand can order and page its own representatives before the compound applies its ordering and bounds. List each ranked SELECT's output columns explicitly.
+
 PostgreSQL has no equality for the type `json`. dbsp reads as `jsonb` the lists that a `.distinct()` query builds, so a list of `json` values selected in NQL holds them as `jsonb` keeps them, without the order of the keys of an object. PostgreSQL refuses a selected column of type `json`: declare the column `jsonb`, or leave it out.
 
 ---

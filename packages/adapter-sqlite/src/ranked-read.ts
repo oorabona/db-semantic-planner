@@ -161,6 +161,7 @@ export function materializeSqliteOrdering(
 export function rankSqliteSelect(
 	statement: SelectStatement,
 	partition: SqlNode[],
+	publicOutputs?: readonly string[],
 ): { readonly ast: SqlNode; readonly privatePrefix: number } {
 	const {
 		distinctClause: _distinct,
@@ -172,11 +173,14 @@ export function rankSqliteSelect(
 	} = statement;
 	const rankedName = '__dbsp_ranked';
 	const ranked = queryLocal(rankedName);
-	const rank = queryLocal('__dbsp_rank');
+	const foldedOutputs = publicOutputs?.map(foldSqliteIdentifier);
+	let prefix = '__dbsp_';
+	while (foldedOutputs?.some((name) => name.startsWith(prefix))) prefix += '_';
+	const rank = queryLocal(`${prefix}rank`);
 	const order = (sortClause ?? []).map((node, index) => {
 		if (!('SortBy' in node) || !node.SortBy.node)
 			throw new Error('Missing SQLite DISTINCT ON sort expression.');
-		const key = queryLocal(`__dbsp_order_${index}`);
+		const key = queryLocal(`${prefix}order_${index}`);
 		return {
 			target: sqlResTarget(node.SortBy.node, key),
 			sort: { SortBy: { ...node.SortBy, node: sqlColumnRef(key, ranked) } },
@@ -205,7 +209,10 @@ export function rankSqliteSelect(
 		},
 	};
 	const ast = selectStmt({
-		targetList: [sqlResTarget(sqlColumnRefStar(ranked))],
+		targetList: publicOutputs?.map((output) => {
+			const name = queryLocal(output);
+			return sqlResTarget(sqlColumnRef(name, ranked), name);
+		}) ?? [sqlResTarget(sqlColumnRefStar(ranked))],
 		from: [
 			{
 				RangeSubselect: {
@@ -221,5 +228,8 @@ export function rankSqliteSelect(
 		...(limitCount && { limit: limitCount }),
 		...(limitOffset && { offset: limitOffset }),
 	});
-	return { ast, privatePrefix: order.length + 1 };
+	return {
+		ast,
+		privatePrefix: publicOutputs === undefined ? order.length + 1 : 0,
+	};
 }
