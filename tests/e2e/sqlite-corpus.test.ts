@@ -272,7 +272,7 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 	);
 	database.exec(`ALTER TABLE posts ADD COLUMN "__DBSP_CURSOR_0" text;
 		UPDATE posts SET "__DBSP_CURSOR_0" = 'post ' || id;
-		CREATE VIEW post_names AS SELECT id, upper(label) AS "__DBSP_CURSOR_0" FROM posts`);
+		CREATE VIEW post_names AS SELECT id, upper(label) AS "__DBSP_CURSOR_0", lower(label) AS "__dbsp_cursor_0:1" FROM posts`);
 	for (const [engine, adapter] of [
 		[
 			'PostgreSQL',
@@ -771,8 +771,24 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 				],
 				[
 					view,
-					{ id: 1, __DBSP_CURSOR_0: 'C', position: 1n },
-					{ id: 2, __DBSP_CURSOR_0: 'A', position: 2n },
+					{
+						id: 1,
+						__DBSP_CURSOR_0: 'C',
+						'__dbsp_cursor_0:1': 'c',
+						position: 1n,
+					},
+					{
+						id: 2,
+						__DBSP_CURSOR_0: 'A',
+						'__dbsp_cursor_0:1': 'a',
+						position: 2n,
+					},
+					'{"id":1}',
+				],
+				[
+					orm.select('post_names').orderBy('id'),
+					{ id: 1, __DBSP_CURSOR_0: 'C', '__dbsp_cursor_0:1': 'c' },
+					{ id: 2, __DBSP_CURSOR_0: 'A', '__dbsp_cursor_0:1': 'a' },
 					'{"id":1}',
 				],
 				[
@@ -781,8 +797,20 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 						'*',
 						rowNumber().orderBy('id').as('position'),
 					]),
-					{ __dbsp_cursor_0: 1, id: 1, __DBSP_CURSOR_0: 'C', position: 1n },
-					{ __dbsp_cursor_0: 2, id: 2, __DBSP_CURSOR_0: 'A', position: 2n },
+					{
+						__dbsp_cursor_0: 1,
+						id: 1,
+						__DBSP_CURSOR_0: 'C',
+						'__dbsp_cursor_0:1': 'c',
+						position: 1n,
+					},
+					{
+						__dbsp_cursor_0: 2,
+						id: 2,
+						__DBSP_CURSOR_0: 'A',
+						'__dbsp_cursor_0:1': 'a',
+						position: 2n,
+					},
 					'{"id":1}',
 				],
 			] as const) {

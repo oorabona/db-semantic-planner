@@ -95,6 +95,7 @@ interface SqliteOutputLayout<
 	};
 	readonly outputs: readonly ({ readonly kind: 'star' } | Named)[];
 	readonly privatePrefix?: number;
+	readonly originalWildcardNames?: true;
 	readonly publicProjectionSql?: string;
 }
 
@@ -120,7 +121,13 @@ export function sqliteWildcardGuard(
 		(projection.outputs.length === 1 && !projection.privatePrefix)
 	)
 		return;
-	const { table, outputs, privatePrefix, publicProjectionSql } = projection;
+	const {
+		table,
+		outputs,
+		privatePrefix,
+		originalWildcardNames,
+		publicProjectionSql,
+	} = projection;
 	return {
 		table: {
 			name: table.name,
@@ -136,6 +143,7 @@ export function sqliteWildcardGuard(
 					},
 		),
 		...(privatePrefix === undefined ? {} : { privatePrefix }),
+		...(originalWildcardNames && { originalWildcardNames }),
 		...(publicProjectionSql === undefined ? {} : { publicProjectionSql }),
 	};
 }
@@ -365,7 +373,7 @@ function sqliteOutputs<
 		table,
 		outputs: projection,
 		privatePrefix = 0,
-		publicProjectionSql,
+		originalWildcardNames,
 	}: SqliteOutputLayout<Column, Named>,
 ) {
 	const origins = physical.slice(privatePrefix);
@@ -386,7 +394,7 @@ function sqliteOutputs<
 		const from = offset;
 		offset += starWidth;
 		const preceding =
-			privatePrefix && publicProjectionSql === undefined
+			privatePrefix && !originalWildcardNames
 				? new Set(
 						physical
 							.slice(0, privatePrefix + from)
@@ -481,7 +489,7 @@ export function decodeSqliteRows<T>(
 	projection: SqliteReadProjection,
 ): T[] {
 	const decode = sqliteRowDecoder<T>(columns, projection);
-	if (rows.length === projection.cursor?.lookahead) {
+	if (rows.length > 0 && rows.length === projection.cursor?.lookahead) {
 		// Core uses this extra position to set the navigation flag, then discards it.
 		return [...rows.slice(0, -1).map(decode), {} as T];
 	}

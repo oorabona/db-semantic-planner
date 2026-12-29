@@ -2629,6 +2629,7 @@ function prepareSqliteRead(
 					projection = {
 						...projection,
 						privatePrefix: privateKeys.length,
+						originalWildcardNames: true,
 						...(cursorRead.boundary !== null &&
 							windows.size > 0 &&
 							projection.outputs.some(({ kind }) => kind === 'star') && {
