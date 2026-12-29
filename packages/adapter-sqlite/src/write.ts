@@ -277,10 +277,8 @@ function compileSqliteSelectWrite(
 	);
 	const named =
 		intent.ctes &&
-		prepareSqliteNamedReads(
-			deps,
-			intent.ctes,
-			(name) => {
+		prepareSqliteNamedReads(deps, intent.ctes, {
+			wildcardHint: (name) => {
 				if (name !== intent.select.from) return;
 				const fields = intent.columns.map((field) => {
 					const column = writeColumn(table, field, operation);
@@ -288,9 +286,9 @@ function compileSqliteSelectWrite(
 				});
 				return `Select these target columns explicitly: ${fields.join(', ')}.`;
 			},
-			false,
-			true,
-		);
+			decimalReads: false,
+			decimalWhere: true,
+		});
 	const prepared = prepareBatchSelect(
 		operation,
 		intent,

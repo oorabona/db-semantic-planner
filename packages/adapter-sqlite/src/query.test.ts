@@ -2545,6 +2545,99 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 	}
 });
 
+test('refuses unsupported authored recursive arms before preparing SQL', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const adapter = createSqliteAdapter(database);
+	const definition = schema({
+		nodes: { id: 'integer', parent: 'integer', label: 'text' },
+		walk: { id: 'integer' },
+	});
+	const orm = createOrm({ schema: definition, adapter });
+	const from = () => orm.select('nodes');
+	const base = from().columns(['id']);
+	const step = from()
+		.join('walk', {
+			as: 'previous',
+			on: eq('nodes.parent', exprRef('previous.id')),
+		})
+		.columns([exprRef('nodes.id').as('id')]);
+	const foreign = createOrm({
+		schema: schema({ nodes: { id: 'text' } }),
+		adapter,
+	});
+	const cases = [
+		[
+			orm.recursive('walk', {
+				base: foreign.select('nodes').columns(['id']),
+				step,
+			}),
+			'Build the anchor and step from the same ORM model and adapter scope',
+		],
+		[
+			orm.recursive('walk', {
+				base,
+				step: orm.from(batchValues([[1]], ['id'], ['int4'], { alias: 'walk' })),
+			}),
+			'Read the recursive binding exactly once',
+		],
+		[
+			orm.recursive('walk', {
+				base,
+				step: from()
+					.join('walk', {
+						as: 'previous',
+						type: 'left',
+						on: eq('nodes.parent', exprRef('previous.id')),
+					})
+					.columns([exprRef('nodes.id').as('id')]),
+			}),
+			'Read the recursive binding on the preserved side of a LEFT JOIN',
+		],
+		[
+			orm.recursive('walk', {
+				base,
+				step: step.columns([subquery('walk').select('id').asExpr('id')]),
+			}),
+			'Read the recursive binding only at the top level of the step',
+		],
+		[
+			orm.recursive('walk', { base: base.forUpdate(), step }),
+			'Locking in a named read',
+		],
+		[
+			orm.recursive('walk', { base, step: step.orderBy('id').limit(1) }),
+			'Use DISTINCT, ordering and pagination in the receiver',
+		],
+		[
+			orm.recursive('walk', {
+				base,
+				step: step.columns([rowNumber().orderBy('nodes.id').as('id')]),
+			}),
+			'Apply grouping, aggregates and windows in the receiver',
+		],
+		[
+			orm.recursive('walk', {
+				base,
+				step: step.columns([exprRef('nodes.label').as('id')]),
+			}),
+			'Select matching storage and read options at output 1',
+		],
+		[
+			orm.recursive('walk', { base, step, maxDepth: 1.5 }),
+			'Use a nonnegative signed 32-bit integer for maxDepth',
+		],
+		[
+			orm.recursive('walk', { base, step, maxDepth: 1 }),
+			'Project the depth column "depth" as a signed 32-bit integer in both arms',
+		],
+	] as const;
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const [walk, message] of cases)
+		await expect(walk.all()).rejects.toThrow(message);
+	expect(prepare).not.toHaveBeenCalled();
+});
+
 test('refuses unsupported grouped reads before preparing SQL', async () => {
 	const database = openSqliteDatabase();
 	try {

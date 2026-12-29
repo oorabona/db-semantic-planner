@@ -198,7 +198,7 @@
 		},
 		"packages/docs/guide/recursive-cte.md": {
 			"explicit-skip": 1,
-			"real-db-only": 0,
+			"real-db-only": 3,
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/result-hydration.md": {

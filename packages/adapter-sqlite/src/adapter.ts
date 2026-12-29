@@ -243,7 +243,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		intent: CteQueryIntent,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
-		const { query, projection } = compileSqliteCteRead<T>(intent, options);
+		const { query, projection } = compileSqliteCteRead<T>(
+			intent,
+			this,
+			options,
+		);
 		return this.capture(query, { kind: 'read', projection });
 	}
 	compileSetOperation<T>(

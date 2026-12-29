@@ -30,9 +30,9 @@ orm.recursive<TResult>(name: string, options: RecursiveOptions): RawCteQueryBuil
 |---|---|---|---|
 | `base` | `QueryBuilder` | required | Anchor query — the starting rows (e.g. root node) |
 | `step` | `QueryBuilder` | required | Recursive step that reads `name` (the CTE) in `FROM` or through a join |
-| `maxDepth` | `number` | none | Guard against infinite loops — injects `WHERE <depthColumn> < maxDepth` into the step |
+| `maxDepth` | `number` | none | Adds `<depthColumn> < maxDepth` to the step. The step must advance depth to bound the walk |
 | `depthColumn` | `string` | `'depth'` | Column name used by the depth guard (only matters when `maxDepth` is set) |
-| `unionAll` | `boolean` | `true` | `true` = `UNION ALL` (keeps duplicates, faster); `false` = `UNION` (deduplicates) |
+| `unionAll` | `boolean` | `true` | `true` uses `UNION ALL` and keeps duplicates. `false` uses `UNION` and deduplicates complete rows |
 
 ### `RawCteQueryBuilder` fluent methods
 
@@ -69,14 +69,15 @@ FROM name
 
 ## Examples
 
-### 1. Org hierarchy — find all ancestors of an employee
+### 1. Find an employee's managers
 
-Suppose an `employees` table with a `manager_id` self-reference:
+Start at employee 3 and join each row to its manager. In this example the manager chain is acyclic. The seed has depth 0, and a manager is one level farther away.
 
 ```typescript
-// Standalone example: define the schema and compile-only ORM used below.
-import { createOrm, eq, ref, schema } from '@dbsp/core';
-import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+// doctest: real-db-only — follows manager links in PostgreSQL
+import { createOrm, eq, exprRef, literal, op, ref, schema } from '@dbsp/core';
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
 
 const employeeDb = schema({
   employees: {
@@ -85,92 +86,103 @@ const employeeDb = schema({
     managerId: { type: ref('employees'), nullable: true },
   },
 } as const);
-const orm = createOrm({
-  schema: employeeDb,
-  adapter: createPgCompileOnlyAdapter({
-    model: employeeDb.model,
-    dbCasing: 'snake_case',
-  }),
-});
+const walkPool = new Pool({ connectionString: process.env.DATABASE_URL });
+const client = await walkPool.connect();
+try {
+  await client.query(`CREATE TEMP TABLE employees (
+    id integer PRIMARY KEY, name text NOT NULL, manager_id integer REFERENCES employees
+  );
+  INSERT INTO employees VALUES (1, 'Ada', NULL), (2, 'Bea', 1), (3, 'Cy', 2);`);
+  const orm = createOrm({
+    schema: employeeDb,
+    adapter: createPgAdapter(client, { borrowedClient: true, dbCasing: 'snake_case' }),
+  });
 
-const employeeId = 1;
+  const ancestors = await orm.recursive('ancestor_chain', {
+    base: orm.select('employees').where(eq('id', 3))
+      .columns(['id', 'name', 'managerId', literal(0).as('depth')]),
+    step: orm.select('employees').join('ancestor_chain', {
+      as: 'previous', on: eq('employees.id', exprRef('previous.managerId')),
+    }).columns(['id', 'name', 'managerId', op('+', exprRef('previous.depth'), literal(1)).as('depth')]),
+  }).columns(['id', 'name', 'depth']).orderBy('depth').all();
 
-type Employee = { id: number; name: string; managerId: number | null };
-
-const ancestors = await orm
-  .recursive<Employee>('ancestor_chain', {
-    base: orm.select('employees').where(eq('id', employeeId)),
-    step: orm.select('ancestor_chain'),
-  })
-  .columns(['id', 'name', 'managerId'])
-  .dump();
+  expect(ancestors).toEqual([
+    { id: 3, name: 'Cy', depth: 0 },
+    { id: 2, name: 'Bea', depth: 1 },
+    { id: 1, name: 'Ada', depth: 2 },
+  ]);
+} finally {
+  client.release();
+  await walkPool.end();
+}
 ```
 
-Generated SQL:
+### 2. Limit a category walk by depth
 
-```sql
-WITH RECURSIVE ancestor_chain AS (
-  SELECT employees.* FROM employees WHERE employees.id = $1
-  UNION ALL
-  SELECT ancestor_chain.* FROM ancestor_chain
-)
-SELECT ancestor_chain.id, ancestor_chain.name, ancestor_chain.manager_id
-FROM ancestor_chain
-```
-
-### 2. Category tree — depth-limited traversal
-
-When cycles are possible or the tree depth is unbounded, use `maxDepth` to prevent infinite recursion. The depth guard is injected automatically into the step query.
+Start at the root and join to its children. The step increments `depth`, and `maxDepth: 1` lets the seed produce its immediate children. It stops those children from producing another level.
 
 ```typescript
-// Standalone example: define the schema and compile-only ORM used below.
-import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { createOrm, eq, ref, schema } from '@dbsp/core';
+// doctest: real-db-only — follows child links with a bound on PostgreSQL
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createOrm, eq, exprRef, literal, op, ref, schema } from '@dbsp/core';
+import { Pool } from 'pg';
 
 const categoryDb = schema({
   categories: {
     id: { type: 'integer', primaryKey: true },
     name: 'string',
     parentId: { type: ref('categories'), nullable: true },
-    depth: 'integer',
   },
 } as const);
-const orm = createOrm({
-  schema: categoryDb,
-  adapter: createPgCompileOnlyAdapter({
-    model: categoryDb.model,
-    dbCasing: 'snake_case',
-  }),
-});
+const walkPool = new Pool({ connectionString: process.env.DATABASE_URL });
+const client = await walkPool.connect();
+try {
+  await client.query(`CREATE TEMP TABLE categories (
+    id integer PRIMARY KEY, name text NOT NULL, parent_id integer REFERENCES categories
+  );
+  INSERT INTO categories VALUES (1, 'Root', NULL), (2, 'Books', 1), (3, 'Maps', 1), (4, 'SQL', 2);`);
+  const orm = createOrm({
+    schema: categoryDb,
+    adapter: createPgAdapter(client, { borrowedClient: true, dbCasing: 'snake_case' }),
+  });
 
-const rootId = 1;
+  const subtree = orm.recursive('subtree', {
+    base: orm.select('categories').where(eq('id', 1))
+      .columns(['id', 'name', literal(0).as('depth')]),
+    step: orm.select('categories').join('subtree', {
+      as: 'parent', on: eq('categories.parentId', exprRef('parent.id')),
+    }).columns(['id', 'name', op('+', exprRef('parent.depth'), literal(1)).as('depth')]),
+    maxDepth: 1,
+  }).columns(['id', 'name', 'depth']).orderBy('depth').orderBy('id');
 
-const subtree = await orm
-  .recursive('cat_tree', {
-    base: orm.select('categories').where(eq('parentId', rootId)),
-    step: orm.select('cat_tree'),
-    maxDepth: 10,
-    depthColumn: 'depth',  // your query must track this column in base+step
-  })
-  .columns(['id', 'name', 'parentId'])
-  .orderBy('id')
-  .dump();
+  expect(subtree.dump().params).toEqual([1, 1]);
+  expect(await subtree.all()).toEqual([
+    { id: 1, name: 'Root', depth: 0 },
+    { id: 2, name: 'Books', depth: 1 },
+    { id: 3, name: 'Maps', depth: 1 },
+  ]);
+} finally {
+  client.release();
+  await walkPool.end();
+}
 ```
 
 Generated SQL:
 
 ```sql
-WITH RECURSIVE cat_tree AS (
-  SELECT categories.* FROM categories WHERE categories.parent_id = $1
+WITH RECURSIVE subtree AS (
+  SELECT categories.id, categories.name, 0 AS depth
+  FROM categories WHERE categories.id = $1
   UNION ALL
-  SELECT cat_tree.* FROM cat_tree WHERE cat_tree.depth < $2
+  SELECT categories.id, categories.name, parent.depth + 1 AS depth
+  FROM categories JOIN subtree AS parent ON categories.parent_id = parent.id
+  WHERE parent.depth < $2
 )
-SELECT cat_tree.id, cat_tree.name, cat_tree.parent_id
-FROM cat_tree
-ORDER BY cat_tree.id ASC
+SELECT subtree.id, subtree.name, subtree.depth
+FROM subtree ORDER BY subtree.depth ASC, subtree.id ASC
 ```
 
-Parameters: `[$1 = rootId, $2 = 10]`
+The parameters are `[1, 1]`, the root ID followed by the depth bound.
 
 When the step already has a `.where()` clause, the depth guard is AND-ed in:
 
@@ -179,54 +191,51 @@ When the step already has a `.where()` clause, the depth guard is AND-ed in:
 SELECT chain.* FROM chain WHERE chain.name = $2 AND chain.depth < $3
 ```
 
-### 3. Graph walk with UNION (deduplication)
+### 3. Find nodes reachable through graph edges
 
-Use `unionAll: false` to deduplicate complete rows across recursive iterations:
+The seed finds the nodes one edge from node 1. Each step follows an outgoing edge. The binding projects only node IDs, so `unionAll: false` visits each reachable ID once. This terminates even though nodes 2 and 4 form a cycle.
 
 ```typescript
-// Standalone example: define the schema and compile-only ORM used below.
-import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { createOrm, eq, schema } from '@dbsp/core';
+// doctest: real-db-only — follows and deduplicates a cyclic graph in PostgreSQL
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createOrm, eq, exprRef, schema } from '@dbsp/core';
+import { Pool } from 'pg';
 
 const graphDb = schema({
-  graphEdges: {
-    fromId: { type: 'integer', primaryKey: true },
-    toId: { type: 'integer', primaryKey: true },
+  edges: {
+    id: { type: 'integer', primaryKey: true },
+    fromId: 'integer',
+    toId: 'integer',
   },
 } as const);
-const orm = createOrm({
-  schema: graphDb,
-  adapter: createPgCompileOnlyAdapter({
-    model: graphDb.model,
-    dbCasing: 'snake_case',
-  }),
-});
+const walkPool = new Pool({ connectionString: process.env.DATABASE_URL });
+const client = await walkPool.connect();
+try {
+  await client.query(`CREATE TEMP TABLE edges (
+    id integer PRIMARY KEY, from_id integer NOT NULL, to_id integer NOT NULL
+  );
+  INSERT INTO edges VALUES (1, 1, 2), (2, 1, 3), (3, 2, 4), (4, 3, 4), (5, 4, 2);`);
+  const orm = createOrm({
+    schema: graphDb,
+    adapter: createPgAdapter(client, { borrowedClient: true, dbCasing: 'snake_case' }),
+  });
 
-const startId = 1;
+  const reachable = await orm.recursive('reachable', {
+    base: orm.select('edges').where(eq('fromId', 1)).columns([exprRef('edges.toId').as('id')]),
+    step: orm.select('edges').join('reachable', {
+      as: 'previous', on: eq('edges.fromId', exprRef('previous.id')),
+    }).columns([exprRef('edges.toId').as('id')]),
+    unionAll: false,
+  }).columns(['id']).orderBy('id').all();
 
-const reachable = await orm
-  .recursive('reachable_nodes', {
-    base: orm.select('graphEdges').where(eq('fromId', startId)),
-    step: orm.select('reachable_nodes'),
-    unionAll: false,   // UNION deduplicates across iterations
-  })
-  .columns(['fromId', 'toId'])
-  .dump();
+  expect(reachable).toEqual([{ id: 2 }, { id: 3 }, { id: 4 }]);
+} finally {
+  client.release();
+  await walkPool.end();
+}
 ```
 
-Generated SQL uses `UNION` instead of `UNION ALL`:
-
-```sql
-WITH RECURSIVE reachable_nodes AS (
-  SELECT graph_edges.* FROM graph_edges WHERE graph_edges.from_id = $1
-  UNION
-  SELECT reachable_nodes.* FROM reachable_nodes
-)
-SELECT reachable_nodes.from_id, reachable_nodes.to_id
-FROM reachable_nodes
-```
-
-Note: `UNION ALL` is the default and is faster — it avoids the deduplication pass. Use `UNION` only when you specifically need distinct rows across iterations.
+`UNION ALL` preserves multiple paths to the same node. `UNION` compares every projected column, so adding depth makes visits at different depths distinct.
 
 ### 4. Find callers through a call edge table
 
@@ -351,38 +360,7 @@ SELECT walk.id FROM walk GROUP BY walk.id
 
 ### 6. Dry-run / observability with `.dump()`
 
-Inspect the compiled SQL and parameters without running against the database:
-
-```typescript
-// Standalone example: define the schema and compile-only ORM used below.
-import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { createOrm, eq, ref, schema } from '@dbsp/core';
-
-const employeeDb = schema({
-  employees: {
-    id: { type: 'integer', primaryKey: true },
-    name: 'string',
-    managerId: { type: ref('employees'), nullable: true },
-  },
-} as const);
-const orm = createOrm({
-  schema: employeeDb,
-  adapter: createPgCompileOnlyAdapter({
-    model: employeeDb.model,
-    dbCasing: 'snake_case',
-  }),
-});
-
-const builder = orm.recursive('parent_chain', {
-  base: orm.select('employees').where(eq('id', 7)),
-  step: orm.select('parent_chain'),
-  maxDepth: 20,
-});
-
-const { sql, params, intent } = builder.columns(['id', 'name']).dump();
-console.log(sql);    // WITH RECURSIVE parent_chain AS (...)
-console.log(params); // [7, 20]
-```
+Call `subtree.dump()` on the category traversal above to inspect its `sql`, `params` and `intent` before execution. The parameter array contains `[1, 1]`, and the SQL uses the joined range's `parent.depth` to apply the bound.
 
 ## Key Files
 

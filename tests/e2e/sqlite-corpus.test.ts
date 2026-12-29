@@ -34,6 +34,7 @@ import {
 	inArray,
 	inSubquery,
 	isDistinctFrom,
+	isNotNull,
 	isNull,
 	lag,
 	lead,
@@ -6083,6 +6084,224 @@ it('matches typed named sources in reads, inserts and upserts', async (test) => 
 		expect(await orm.select('archive').orderBy('id').all()).toStrictEqual([
 			{ id: 2, label: 'updated' },
 			{ id: 3, label: 'new' },
+		]);
+	}
+});
+
+it('matches bounded recursive walks and complete-row deduplication on both engines', async (test) => {
+	const definition = schema(
+		{
+			categories: {
+				id: { type: 'integer', primaryKey: true },
+				parent: { type: 'integer', nullable: true },
+				level: 'integer',
+				tenant: 'integer',
+			},
+			edges: { source: 'integer', target: 'integer' },
+		},
+		undefined,
+		{ defaultFilters: { categories: eq('tenant', 7) } },
+	);
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const data = `TABLE categories (id INTEGER PRIMARY KEY, parent INTEGER, level INTEGER, tenant INTEGER);
+		INSERT INTO categories VALUES (10, NULL, 40, 8), (20, 10, 40, 7),
+			(21, 10, 40, 7), (22, 10, 40, 8), (30, 20, 40, 7), (40, 30, 40, 7);`;
+	const edges = `TABLE edges (source INTEGER, target INTEGER);
+		INSERT INTO edges VALUES (1, 2), (1, 3), (2, 4), (3, 4), (4, 2);`;
+	await client.query(`CREATE TEMP ${data} CREATE TEMP ${edges}`);
+	database.exec(`CREATE ${data} CREATE ${edges}`);
+	const pg = createPgAdapter(client, {
+		borrowedClient: true,
+		schemaName: 'pg_temp',
+	});
+	for (const [engine, adapter] of [
+		['PostgreSQL', pg],
+		['SQLite', createSqliteAdapter(database)],
+	] as const) {
+		const sqlite = engine === 'SQLite';
+		const orm = createOrm({ schema: definition, adapter });
+		const walk = orm
+			.recursive('tree', {
+				base: orm
+					.withoutDefaultFilters()
+					.select('categories')
+					.where(gte('id', 10))
+					.columns(['id', literal(0).as('level')])
+					.orderBy('id')
+					.limit(1),
+				step: orm
+					.select('categories')
+					.join('tree', {
+						as: 'previous',
+						on: eq('categories.parent', exprRef('previous.id')),
+					})
+					.columns([
+						exprRef('categories.id').as('id'),
+						op('+', exprRef('previous.level'), literal(1)).as('level'),
+					])
+					.where(neq('id', 21)),
+				maxDepth: 2,
+				depthColumn: 'level',
+			})
+			.columns(['id', 'level'])
+			.where(gt('id', 9))
+			.orderBy('level');
+		expect(walk.dump()).toMatchObject({
+			sql: sqlite
+				? 'WITH RECURSIVE "tree" AS (SELECT "__dbsp_recursive_anchor".* FROM (SELECT "categories"."id", 0 AS "level" FROM "main"."categories" WHERE "categories"."id" >= $1 ORDER BY "categories"."id" ASC NULLS LAST LIMIT 1) AS "__dbsp_recursive_anchor" UNION ALL SELECT "categories"."id" AS "id", "dbsp_int32_result"("previous"."level" + 1) AS "level" FROM "main"."categories" JOIN "tree" AS "previous" ON "categories"."parent" = "previous"."id" WHERE "categories"."tenant" = $2 AND "categories"."id" <> $3 AND "previous"."level" < $4) SELECT "tree"."id", "tree"."level" FROM "tree" WHERE "tree"."id" > $5 ORDER BY "tree"."level" ASC NULLS LAST'
+				: 'WITH RECURSIVE tree AS ((SELECT categories.id, 0 AS level FROM pg_temp.categories WHERE categories.id >= $1 ORDER BY categories.id ASC LIMIT 1) UNION ALL SELECT categories.id AS id, previous.level + 1 AS level FROM pg_temp.categories JOIN tree AS previous ON categories.parent = previous.id WHERE categories.tenant = $2 AND categories.id <> $3 AND previous.level < $4) SELECT tree.id, tree.level FROM tree WHERE tree.id > $5 ORDER BY tree.level ASC',
+			params: sqlite ? [10n, 7n, 21n, 2, 9n] : [10, 7, 21, 2, 9],
+		});
+		expect(await walk.all()).toStrictEqual([
+			{ id: 10, level: 0 },
+			{ id: 20, level: 1 },
+			{ id: 30, level: 2 },
+		]);
+		for (const unionAll of [false, true]) {
+			const reachable = () =>
+				orm.recursive('reach', {
+					base: orm
+						.withoutDefaultFilters()
+						.select('categories')
+						.where(eq('id', 10))
+						.columns([literal(1).as('id'), literal(0).as('depth')]),
+					step: orm
+						.select('reach')
+						.join('edges', {
+							type: 'left',
+							on: eq('reach.id', exprRef('edges.source')),
+						})
+						.where(isNotNull('edges.target'))
+						.columns([
+							exprRef('edges.target').as('id'),
+							op('+', exprRef('reach.depth'), literal(1)).as('depth'),
+						]),
+					maxDepth: 3,
+					unionAll,
+				});
+			const reached = reachable()
+				.columns(['id', 'depth'])
+				.orderBy('depth')
+				.orderBy('id');
+			const union = unionAll ? 'UNION ALL' : 'UNION';
+			const graphSql = sqlite
+				? `WITH RECURSIVE "reach" AS (SELECT 1 AS "id", 0 AS "depth" FROM "main"."categories" WHERE "categories"."id" = $1 ${union} SELECT "edges"."target" AS "id", "dbsp_int32_result"("reach"."depth" + 1) AS "depth" FROM "reach" LEFT JOIN "main"."edges" AS "edges" ON "reach"."id" = "edges"."source" WHERE "edges"."target" IS NOT NULL AND "reach"."depth" < $2)`
+				: `WITH RECURSIVE reach AS (SELECT 1 AS id, 0 AS depth FROM pg_temp.categories WHERE categories.id = $1 ${union} SELECT edges.target AS id, reach.depth + 1 AS depth FROM reach LEFT JOIN pg_temp.edges AS edges ON reach.id = edges.source WHERE edges.target IS NOT NULL AND reach.depth < $2)`;
+			expect(reached.dump()).toMatchObject({
+				sql: sqlite
+					? `${graphSql} SELECT "reach"."id", "reach"."depth" FROM "reach" ORDER BY "reach"."depth" ASC NULLS LAST, "reach"."id" ASC NULLS LAST`
+					: `${graphSql} SELECT reach.id, reach.depth FROM reach ORDER BY reach.depth ASC, reach.id ASC`,
+				params: sqlite ? [10n, 3] : [10, 3],
+			});
+			expect(await reached.all()).toStrictEqual(
+				unionAll
+					? [
+							{ id: 1, depth: 0 },
+							{ id: 2, depth: 1 },
+							{ id: 3, depth: 1 },
+							{ id: 4, depth: 2 },
+							{ id: 4, depth: 2 },
+							{ id: 2, depth: 3 },
+							{ id: 2, depth: 3 },
+						]
+					: [
+							{ id: 1, depth: 0 },
+							{ id: 2, depth: 1 },
+							{ id: 3, depth: 1 },
+							{ id: 4, depth: 2 },
+							{ id: 2, depth: 3 },
+						],
+			);
+			if (!unionAll) {
+				const grouped = reachable()
+					.columns(['id', cast(count(), 'int').as('total')])
+					.where(gt('id', 1))
+					.groupBy(['id', 'depth'])
+					.distinct()
+					.orderBy('id')
+					.limit(2)
+					.offset(1);
+				expect(grouped.dump()).toMatchObject({
+					sql: sqlite
+						? `${graphSql} SELECT DISTINCT "reach"."id", CAST("count"(*) AS int) AS "total" FROM "reach" WHERE "reach"."id" > $3 GROUP BY "reach"."id", "reach"."depth" ORDER BY "reach"."id" ASC NULLS LAST LIMIT 2 OFFSET 1`
+						: `${graphSql} SELECT DISTINCT reach.id, CAST(count(*) AS int) AS total FROM reach WHERE reach.id > $3 GROUP BY reach.id, reach.depth ORDER BY reach.id ASC LIMIT 2 OFFSET 1`,
+					params: sqlite ? [10n, 3, 1n] : [10, 3, 1],
+				});
+				expect(await grouped.all()).toStrictEqual([
+					{ id: 3, total: 1 },
+					{ id: 4, total: 1 },
+				]);
+			}
+		}
+	}
+});
+
+it('matches nullable typed recursive outputs and a correlated step scalar', async (test) => {
+	const definition = schema({
+		counters: {
+			id: { type: 'integer', primaryKey: true },
+			successor: { type: 'integer', nullable: true },
+			amount: { type: 'bigint', nullable: true },
+		},
+	});
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const data = `TABLE counters (id INTEGER PRIMARY KEY, successor INTEGER, amount BIGINT);
+		INSERT INTO counters VALUES (1, 2, 9007199254740993), (2, 3, NULL), (3, NULL, 9007199254740995);`;
+	await client.query(`CREATE TEMP ${data}`);
+	database.exec(`CREATE ${data}`);
+	const pg = createPgAdapter(client, {
+		borrowedClient: true,
+		schemaName: 'pg_temp',
+	});
+	for (const [engine, adapter] of [
+		['PostgreSQL', pg],
+		['SQLite', createSqliteAdapter(database)],
+	] as const) {
+		const sqlite = engine === 'SQLite';
+		const orm = createOrm({ schema: definition, adapter });
+		const walk = orm
+			.recursive('feedback', {
+				base: orm
+					.select('counters')
+					.where(eq('id', 1))
+					.columns([
+						'id',
+						'successor',
+						exprRef('counters.amount').as('value', { js: 'string' }),
+					]),
+				step: orm
+					.select('counters')
+					.join('feedback', {
+						as: 'previous',
+						on: eq('counters.id', exprRef('previous.successor')),
+					})
+					.columns([
+						exprRef('counters.id').as('stepId'),
+						exprRef('counters.successor').as('stepSuccessor'),
+						subquery('counters')
+							.where(eq('id', outerRef('previous.successor')))
+							.select('amount')
+							.asExpr('stepValue', { js: 'string' }),
+					]),
+			})
+			.columns(['id', 'value'])
+			.orderBy('id');
+		expect(walk.dump()).toMatchObject({
+			sql: sqlite
+				? 'WITH RECURSIVE "feedback" AS (SELECT "counters"."id", "counters"."successor", "counters"."amount" AS "value" FROM "main"."counters" WHERE "counters"."id" = $1 UNION ALL SELECT "counters"."id" AS "stepId", "counters"."successor" AS "stepSuccessor", (SELECT "amount" FROM (SELECT "amount", "count"(*) OVER () AS "__dbsp_scalar_count" FROM (SELECT "amount" FROM (SELECT "counters_1"."amount" FROM "main"."counters" AS "counters_1" WHERE "counters_1"."id" = "previous"."successor") LIMIT 2)) WHERE CASE WHEN "__dbsp_scalar_count" > 1 THEN "dbsp_many_rows"() ELSE 1 END) AS "stepValue" FROM "main"."counters" JOIN "feedback" AS "previous" ON "counters"."id" = "previous"."successor") SELECT "feedback"."id", "feedback"."value" FROM "feedback" ORDER BY "feedback"."id" ASC NULLS LAST'
+				: 'WITH RECURSIVE feedback AS (SELECT counters.id, counters.successor, counters.amount AS value FROM pg_temp.counters WHERE counters.id = $1 UNION ALL SELECT counters.id AS "stepId", counters.successor AS "stepSuccessor", (SELECT counters_1.amount FROM pg_temp.counters AS counters_1 WHERE counters_1.id = previous.successor) AS "stepValue" FROM pg_temp.counters JOIN feedback AS previous ON counters.id = previous.successor) SELECT feedback.id, feedback.value FROM feedback ORDER BY feedback.id ASC',
+			params: sqlite ? [1n] : [1],
+		});
+		expect(await walk.all()).toStrictEqual([
+			{ id: 1, value: '9007199254740993' },
+			{ id: 2, value: null },
+			{ id: 3, value: '9007199254740995' },
 		]);
 	}
 });
