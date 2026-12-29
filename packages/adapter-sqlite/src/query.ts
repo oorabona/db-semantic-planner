@@ -1797,7 +1797,8 @@ function lowerReadOrdering(
 		}
 	}
 	const hasStar = outputs.some(({ kind }) => kind === 'star');
-	let materialize = false;
+	const generalRank = distinctOn === 'general';
+	let materialize = generalRank;
 	const expanded = new Map<SqlNode, SqlNode[]>();
 	const outputPositions: number[] = [];
 	const order = (sort: Sort, declaration: ColumnIR): SqlNode => {
@@ -1832,10 +1833,9 @@ function lowerReadOrdering(
 			// A wildcard can expose a case-equivalent physical column before the alias.
 			const expand = classifySqliteColumn(output.column).kind === 'decimal';
 			// The rank must order by the selected window value outside its own window.
-			const ranked = distinctOn === 'general';
-			materialize ||= ranked || (expand && decimalReads);
+			materialize ||= expand && decimalReads;
 			return order(
-				ranked || hasStar || expand ? { ...sort, node: sourceNode } : sort,
+				generalRank || hasStar || expand ? { ...sort, node: sourceNode } : sort,
 				output.column,
 			);
 		}
@@ -1967,6 +1967,7 @@ function lowerReadOrdering(
 			outputPositions,
 			partition,
 			visibleNames,
+			generalRank ? rootQualifier : undefined,
 		);
 	return {
 		ordered:
@@ -2036,7 +2037,7 @@ function distinctOnSourcePartitions(
 		if (key === undefined || !groups.has(key)) {
 			throw new InvalidOperationError(
 				'distinctOn()',
-				'Place the DISTINCT ON columns first in ORDER BY.',
+				'Place the DISTINCT ON columns first in ORDER BY. Qualify both the keys and the matching ORDER BY columns by their source.',
 			);
 		}
 		remaining.delete(key);
@@ -2246,6 +2247,11 @@ function prepareSqliteRead(
 	const generalDistinctOn =
 		distinctOn &&
 		(windows.size > 0 || aggregateRead || !!execution?.joins.length);
+	if (generalDistinctOn && batchBindings.size)
+		deferredRead(
+			'DISTINCT ON over a batch value source in a joined, grouped or windowed read',
+			'Run the ranked read over declared tables.',
+		);
 	const requiresWriter = intent.lock !== undefined;
 	if (windows.size && requiresWriter)
 		throw new Error('Use forUpdate() without window outputs.');

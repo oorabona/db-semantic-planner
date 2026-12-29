@@ -8,6 +8,7 @@ import {
 	sqlColumnRefStar,
 	sqlResTarget,
 } from '@dbsp/adapter-pgsql/internal';
+import { outputName, referenceFields } from './aggregate-read.js';
 import { orderSqliteDecimal } from './decimal-read.js';
 import { foldSqliteIdentifier } from './names.js';
 import type { SqliteReadProjection } from './read.js';
@@ -23,6 +24,7 @@ export function materializeSqliteOrdering(
 	outputPositions: readonly number[],
 	partition: readonly SqlNode[] | undefined,
 	visibleNames: Iterable<string>,
+	rankedRoot?: string,
 ): {
 	ordered: SelectStatement;
 	partition: SqlNode[] | undefined;
@@ -52,7 +54,15 @@ export function materializeSqliteOrdering(
 	const names = projection.outputs.map((output, index) =>
 		output.kind === 'value' ? queryLocal(`${prefix}${index}`) : undefined,
 	);
-	const hiddenTargets: SqlNode[] = [];
+	const hasStar = names.some((name) => name === undefined);
+	const wildcardRoot =
+		hasStar && rankedRoot !== undefined
+			? foldSqliteIdentifier(rankedRoot)
+			: undefined;
+	const hiddenTargets: {
+		node: SqlNode;
+		name: ReturnType<typeof queryLocal>;
+	}[] = [];
 	const staged = (node: SqlNode): SqlNode => {
 		const position = targetList.findIndex(
 			(target, index) =>
@@ -62,10 +72,26 @@ export function materializeSqliteOrdering(
 		);
 		const name = names[position];
 		if (name) return sqlColumnRef(name, materialized);
+		if (wildcardRoot !== undefined) {
+			const fields = referenceFields(node);
+			const qualifier = outputName(fields?.at(-2));
+			const field = outputName(fields?.at(-1));
+			if (
+				field !== undefined &&
+				qualifier !== undefined &&
+				foldSqliteIdentifier(qualifier) === wildcardRoot
+			)
+				return sqlColumnRef(queryLocal(field), materialized);
+		}
+		const shared =
+			rankedRoot === undefined
+				? undefined
+				: hiddenTargets.find((target) => isDeepStrictEqual(target.node, node));
+		if (shared) return sqlColumnRef(shared.name, materialized);
 		const hidden = queryLocal(
 			`${prefix}${names.length + hiddenTargets.length}`,
 		);
-		hiddenTargets.push(sqlResTarget(node, hidden));
+		hiddenTargets.push({ node, name: hidden });
 		return sqlColumnRef(hidden, materialized);
 	};
 	const order = (sortClause ?? []).flatMap((node, index): SqlNode[] => {
@@ -80,7 +106,6 @@ export function materializeSqliteOrdering(
 			: [{ SortBy: { ...node.SortBy, node: value } }];
 	});
 	const stagedPartition = partition?.map(staged);
-	const hasStar = names.some((name) => name === undefined);
 	const selected = targetList.map((target, index) => {
 		if (!('ResTarget' in target))
 			throw new Error('Missing SQLite read target.');
@@ -88,7 +113,13 @@ export function materializeSqliteOrdering(
 		return name ? { ResTarget: { ...target.ResTarget, name } } : target;
 	});
 	const candidates: SqlNode = {
-		SelectStmt: { ...body, targetList: [...hiddenTargets, ...selected] },
+		SelectStmt: {
+			...body,
+			targetList: [
+				...hiddenTargets.map(({ node, name }) => sqlResTarget(node, name)),
+				...selected,
+			],
+		},
 	};
 	const ordered: SelectStatement = {
 		targetList: hasStar

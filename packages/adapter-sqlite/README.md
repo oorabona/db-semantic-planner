@@ -423,8 +423,8 @@ ordinary joined, windowed, or grouped read, use declared source columns as
 the distinct keys. A plain read can also use a projected alias of a root
 column. Start the order with the distinct keys, and add a tie breaker when
 the selected row must be predictable. Limit and offset apply to the selected
-rows. On SQLite, joined, windowed or grouped `distinctOn()`
-reads process the complete qualifying input regardless of the page size.
+rows. On SQLite, joined, windowed or grouped `distinctOn()` reads rank the
+complete qualifying input to produce a page of representatives.
 Grouping by decimals requires a declared scale, and external writes must use
 the adapter's canonical fixed-scale text. JSON, JSONB and lists cannot serve
 as group keys.
@@ -1388,7 +1388,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.cursorPaginate()` | Typed keyset predicate plus stable sort/limit | Capture declared source cells and preserve their comparison, precision and NULL order | Available for admitted source orders |
 | `.distinct()` | `SELECT DISTINCT employees."departmentId"` | `SELECT DISTINCT "employees"."departmentId"` for comparable declared outputs | Available by type |
 | `.distinctOn()` | `DISTINCT ON (team)` with order selecting the representative | `row_number() OVER (PARTITION BY … ORDER BY …)` followed by a filter on the private rank | Available for admitted grouping and sort columns |
-| Joined, windowed or grouped `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the complete candidate input before paging | Available in ordinary SELECTs with declared keys and supported operands |
+| Joined, windowed or grouped `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the complete candidate input before paging | Available in ordinary SELECTs with declared keys and supported operands. When an output alias shares a key's name, qualify both the key and its ORDER BY column by their source. |
 | `caseWhen()` text, int32 and Boolean | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available by type |
 | Wider CASE families | CASE with PostgreSQL common-type resolution | Require matching SQLite storage and decoding and a compatible common SQL type | Refused |
 | `op('+')`, `op('-')`, `op('*')`, `fn('mod')`, `cast(count(), 'int')` | Integer operators, `mod(units, 2)`, `CAST(count(*) AS int)` | INTEGER operations with a range check at each int32 arithmetic step, `%` and `CAST("count"(*) AS int)` | Available for int32 |
