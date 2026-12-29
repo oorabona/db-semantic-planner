@@ -43,7 +43,11 @@ import { relationJoinHops } from './dx/relation-join-path.js';
 import { RAW_SUBQUERY_WHERE } from './dx/symbols.js';
 import { isBoundPayload } from './intent-payload.js';
 import { containsOriginRefs } from './path-ref-scan.js';
-import { type RelationRange, RelationRanges } from './relation-ranges.js';
+import {
+	followedByJoins,
+	type RelationRange,
+	RelationRanges,
+} from './relation-ranges.js';
 import {
 	type HavingAggregate,
 	type OriginFrame,
@@ -567,21 +571,6 @@ export function resolveReportIncludes(
 	};
 	const targetOf = (table: string, relation: string): string | undefined =>
 		model?.getRelation(`${table}.${relation}`)?.target;
-	const followedByJoins = (
-		joined: readonly Pick<ResolvedJoin, 'range' | 'sourceRange' | 'path'>[],
-	): RelationRange[] =>
-		joined.flatMap(({ range, sourceRange, path }) =>
-			path
-				? [
-						{
-							source: sourceRange,
-							relation: path.logicalSegments.at(-1)!,
-							range,
-							path: path.logicalSegments.join('.'),
-						},
-					]
-				: [],
-		);
 	const joinsSoFar: Pick<
 		ResolvedJoin,
 		'kind' | 'range' | 'sourceRange' | 'path'

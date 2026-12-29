@@ -99,11 +99,12 @@ function checkWindow(window: WindowIntent): void {
 export function checkSqliteReadWindows(
 	intent: QueryIntent,
 	allowWindows: boolean,
+	fts5Read = false,
 ): ReadonlyMap<string, WindowIntent> {
 	const windows = new Map<string, WindowIntent>();
 	const { select } = intent;
 	if (!allowWindows || select?.type !== 'expressions') {
-		checkSqliteExpressions(intent, true);
+		checkSqliteExpressions(intent, true, fts5Read);
 		return windows;
 	}
 	const columns = select.columns.filter((expression) => {
@@ -116,6 +117,7 @@ export function checkSqliteReadWindows(
 	checkSqliteExpressions(
 		windows.size ? { ...intent, select: { ...select, columns } } : intent,
 		true,
+		fts5Read,
 	);
 	return windows;
 }

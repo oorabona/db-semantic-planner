@@ -52,6 +52,95 @@ const employees = schema({
 	},
 });
 
+test('shares worker and borrowed FTS5 results and rebuilds scores after indexed writes', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-fts5-'));
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+	const path = join(directory, 'search.sqlite');
+	const definition = schema({
+		documents: { id: { type: 'integer', primaryKey: true }, body: 'text' },
+	});
+	const borrowed = openSqliteDatabase(path);
+	try {
+		borrowed.exec(`
+			BEGIN;
+			CREATE TABLE documents (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+			INSERT INTO documents VALUES (1, 'ridge trail'), (2, 'city lake');
+			CREATE VIRTUAL TABLE documents_search USING fts5(body, content='documents', content_rowid='id');
+			CREATE TRIGGER documents_insert AFTER INSERT ON documents BEGIN
+				INSERT INTO documents_search(rowid, body) VALUES (new.id, new.body);
+			END;
+			CREATE TRIGGER documents_update AFTER UPDATE ON documents BEGIN
+				INSERT INTO documents_search(documents_search, rowid, body) VALUES ('delete', old.id, old.body);
+				INSERT INTO documents_search(rowid, body) VALUES (new.id, new.body);
+			END;
+			CREATE TRIGGER documents_delete AFTER DELETE ON documents BEGIN
+				INSERT INTO documents_search(documents_search, rowid, body) VALUES ('delete', old.id, old.body);
+			END;
+			INSERT INTO documents_search(documents_search) VALUES ('rebuild');
+			COMMIT;
+		`);
+		const built = await import('@dbsp/adapter-sqlite');
+		const { fts5Match, fts5Score } = built;
+		const worker = built.createSqliteAdapter(path);
+		try {
+			const orm = createOrm({ schema: definition, adapter: worker });
+			const local = createOrm({
+				schema: definition,
+				adapter: built.createSqliteAdapter(borrowed),
+			});
+			const options = {
+				table: 'documents_search',
+				key: 'id',
+				query: 'trail',
+			} as const;
+			const search = orm
+				.select('documents')
+				.columns(['id', fts5Score(options).as('rank')])
+				.where(fts5Match(options))
+				.orderBy('rank');
+			expect(await search.all()).toStrictEqual([{ id: 1, rank: -0.000001 }]);
+			expect(
+				await local
+					.select('documents')
+					.columns(['id', fts5Score(options).as('rank')])
+					.where(fts5Match(options))
+					.orderBy('rank')
+					.all(),
+			).toStrictEqual([{ id: 1, rank: -0.000001 }]);
+			await orm
+				.insert('documents')
+				.values({ id: 3, body: 'ridge trail trail' })
+				.execute();
+			const inserted = await search.all();
+			expect(inserted).toStrictEqual([
+				{ id: 3, rank: -0.0000012727272727272726 },
+				{ id: 1, rank: -0.0000010620689655172414 },
+			]);
+			await orm
+				.update('documents')
+				.set({ body: 'waterfront' })
+				.where(eq('id', 1))
+				.execute();
+			expect((await search.all()).map(({ id }) => id)).toStrictEqual([3]);
+			expect(
+				await orm
+					.select('documents')
+					.columns(['id'])
+					.where(fts5Match({ ...options, query: 'waterfront' }))
+					.all(),
+			).toStrictEqual([{ id: 1 }]);
+			await orm.delete('documents').where(eq('id', 3)).execute();
+			expect(await search.all()).toStrictEqual([]);
+			await orm.insert('documents').values({ id: 3, body: 'marsh' }).execute();
+			expect(await search.all()).toStrictEqual([]);
+		} finally {
+			await worker.close();
+		}
+	} finally {
+		borrowed.close();
+	}
+});
+
 function createTable(database: DatabaseSync) {
 	database.exec(
 		"CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT DEFAULT 'New')",

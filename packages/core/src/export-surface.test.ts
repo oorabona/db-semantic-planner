@@ -146,6 +146,8 @@ const internalAdditions = [
 	'requiresScalarDocumentTransport',
 	// The leaf rule of the adapter's extension helpers (ADR 0011, #1082).
 	'coerceReference',
+	'directColumnReference',
+	'resolveReadWhereColumn',
 	'isValueExpression',
 	'leafKind',
 	'copyDefaultFilters',

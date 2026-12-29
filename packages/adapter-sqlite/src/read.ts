@@ -51,6 +51,7 @@ export type SqliteReadOutput =
 				| 'aggregate'
 				| 'scalar'
 				| 'expression'
+				| 'fts5'
 				| 'window';
 	  });
 
@@ -107,6 +108,7 @@ interface SqliteOutputLayout<
 	readonly wildcardPrivatePrefix?: number;
 	readonly originalWildcardNames?: true;
 	readonly publicProjectionSql?: string;
+	readonly fts5Aliases?: readonly string[];
 }
 
 export type SqliteReadProjection = SqliteOutputLayout<
@@ -177,6 +179,7 @@ export function sqliteWildcardGuard(
 		wildcardPrivatePrefix,
 		originalWildcardNames,
 		publicProjectionSql,
+		fts5Aliases,
 	} = projection;
 	return {
 		table: {
@@ -196,6 +199,7 @@ export function sqliteWildcardGuard(
 		...(wildcardPrivatePrefix === undefined ? {} : { wildcardPrivatePrefix }),
 		...(originalWildcardNames && { originalWildcardNames }),
 		...(publicProjectionSql === undefined ? {} : { publicProjectionSql }),
+		...(fts5Aliases && { fts5Aliases }),
 	};
 }
 
@@ -436,6 +440,7 @@ function sqliteOutputs<
 		privatePrefix = 0,
 		wildcardPrivatePrefix = 0,
 		originalWildcardNames,
+		fts5Aliases,
 	}: SqliteOutputLayout<Column, Named>,
 ) {
 	const origins = physical.slice(privatePrefix);
@@ -502,6 +507,15 @@ function sqliteOutputs<
 				`Duplicate SQLite output "${output}". Use a different column alias.`,
 			);
 		names.add(output);
+	}
+	for (const alias of fts5Aliases ?? []) {
+		if (
+			resolved.filter(({ output }) => foldSqliteIdentifier(output) === alias)
+				.length > 1
+		)
+			throw new Error(
+				`Duplicate SQLite FTS5 score output "${alias}". Use a distinct output alias for the FTS5 score.`,
+			);
 	}
 	return resolved;
 }

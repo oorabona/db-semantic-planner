@@ -32,16 +32,17 @@ it.each([null, { sql: 'NULL' }] as const)(
 	'refuses a NULL enum default on a nonnullable column (%j)',
 	async (defaultValue) => {
 		const database = open({ onTestFinished });
-		const declare = (nullable: boolean) =>
+		const declare = (nullable: boolean, enumKey = false) =>
 			schema(
 				{
 					tasks: {
-						id: { type: 'integer', primaryKey: true },
+						id: { type: 'integer', primaryKey: !enumKey },
 						phase: {
 							type: 'text',
 							dbType: { enum: 'status' },
 							default: defaultValue,
 							nullable,
+							primaryKey: enumKey,
 						},
 					},
 				},
@@ -54,8 +55,37 @@ it.each([null, { sql: 'NULL' }] as const)(
 			migrateSqlite(database, { schema: nonnullable }),
 		).rejects.toThrow('NULL default requires a nullable SQLite enum column');
 		expect(introspect(database).tables.has('tasks')).toBe(false);
+		const inferredKey = schema(
+			{
+				tasks: {
+					id: {
+						type: 'text',
+						dbType: { enum: 'status' },
+						default: defaultValue,
+						nullable: true,
+					},
+					caption: 'text',
+				},
+			},
+			undefined,
+			undefined,
+			{ enums: { status: ['queued', 'done'] } },
+		);
+		await expect(
+			migrateSqlite(database, { schema: inferredKey }),
+		).rejects.toThrow('NULL default requires a nullable SQLite enum column');
+		expect(introspect(database).tables.has('tasks')).toBe(false);
+		await expect(
+			migrateSqlite(database, { schema: declare(true, true) }),
+		).rejects.toThrow('NULL default requires a nullable SQLite enum column');
+		expect(introspect(database).tables.has('tasks')).toBe(false);
 		const nullable = declare(true);
 		await migrateSqlite(database, { schema: nullable });
+		expect(
+			database
+				.prepare('SELECT dflt_value FROM pragma_table_info(?) WHERE name = ?')
+				.get('tasks', 'phase')?.dflt_value,
+		).toBe('NULL');
 		const orm = createOrm({
 			schema: nullable,
 			adapter: createSqliteAdapter(database),
@@ -419,6 +449,13 @@ function runReadmeExample(heading: string): unknown {
 	expect(result.status, result.stderr).toBe(0);
 	return JSON.parse(result.stdout);
 }
+
+it('runs the FTS5 README example using the package exports', () => {
+	expect(runReadmeExample('Search with FTS5')).toStrictEqual({
+		ids: [3, 1],
+		total: 2,
+	});
+});
 
 it('runs the JSONB and DISTINCT ON README example using the package exports', () => {
 	expect(runReadmeExample('JSONB filters and one row per group')).toStrictEqual(

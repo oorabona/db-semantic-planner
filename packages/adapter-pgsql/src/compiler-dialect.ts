@@ -1,6 +1,7 @@
 import type {
 	BatchValuesJoinPayload,
 	ColumnIR,
+	ExpressionIntent,
 	ModelIR,
 	QueryIntent,
 	ResolvedColumnOperand,
@@ -107,6 +108,8 @@ export interface CompilerDialect {
 		column: string,
 		targets: readonly Node[],
 	) => Node | undefined;
+	/** Skip a scalar order key that the dialect knows cannot change a row count. */
+	readonly omitCountSortExpression?: (expression: ExpressionIntent) => boolean;
 	readonly encodeComparison?: {
 		readonly parameter: (column: ColumnIR, value: unknown) => unknown;
 		readonly predicate?: (comparison: {

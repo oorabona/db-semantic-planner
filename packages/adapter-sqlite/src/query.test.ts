@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { constants, DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import {
 	aggOrderBy,
@@ -19,6 +19,7 @@ import {
 	existsSubquery,
 	exprRef,
 	fn,
+	fullTextSearch,
 	gt,
 	InvalidOperationError,
 	inArray,
@@ -37,6 +38,7 @@ import {
 	not,
 	nqlRaw,
 	op,
+	or,
 	outerRef,
 	param,
 	plan,
@@ -47,6 +49,7 @@ import {
 	star,
 	subquery,
 	sum,
+	textScore,
 	wAvg,
 	wCount,
 	wMax,
@@ -57,6 +60,9 @@ import type { QueryIntent } from '@dbsp/types';
 import { expect, test, vi } from 'vitest';
 import {
 	createSqliteAdapter,
+	type Fts5SearchOptions,
+	fts5Match,
+	fts5Score,
 	generateDDL,
 	openSqliteDatabase,
 } from './index.js';
@@ -66,6 +72,902 @@ const nativeArrayRefusal = expect.objectContaining({
 	constructor: InvalidOperationError,
 	message:
 		'Invalid array(): Native array expressions are not supported by this adapter. Use a list value for an assignment or a scalar membership filter.',
+});
+
+const fts5Schema = schema({
+	documents: {
+		id: { type: 'integer', primaryKey: true },
+		body: 'text',
+		rowid: 'integer',
+	},
+	folders: {
+		id: { type: 'integer', primaryKey: true },
+		documentId: ref('documents', { as: 'document', nullable: true }),
+		enabled: 'integer',
+	},
+});
+
+function fts5Fixture(test: { onTestFinished(callback: () => void): void }) {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`
+		CREATE TABLE documents (id INTEGER PRIMARY KEY, body TEXT NOT NULL, rowid INTEGER NOT NULL);
+		CREATE TABLE folders (id INTEGER PRIMARY KEY, documentId INTEGER, enabled INTEGER NOT NULL);
+		INSERT INTO documents VALUES
+			(1001, 'ridge trail trail', 1001), (1002, 'lake shore', 1002), (1003, 'trail along mountain road', 1003),
+			(1004, 'trails only', 1004), (1005, 'closed trail', 1005);
+		INSERT INTO folders VALUES (1, 1001, 1), (2, NULL, 1), (3, 1002, 1),
+			(4, 1003, 1), (5, 1005, 0), (6, 1004, 1);
+		CREATE VIRTUAL TABLE "docs.search" USING fts5(body, content='documents', content_rowid='id');
+		INSERT INTO "docs.search"("docs.search") VALUES ('rebuild');
+	`);
+	return database;
+}
+
+test('matches and ranks FTS5 rows through a declared join with an ordinary total', async (test) => {
+	const database = fts5Fixture(test);
+	const orm = createOrm({
+		schema: fts5Schema,
+		adapter: createSqliteAdapter(database),
+	});
+	const options = {
+		table: 'docs.search',
+		key: 'document.id',
+		query: 'trail',
+	} as const;
+	const joined = orm.select('folders').join('document', { type: 'left' });
+	const scoreSql = (parameter: number) =>
+		[
+			'(WITH "dbsp_fts5_scores" AS MATERIALIZED',
+			`(SELECT "docs.search"."rowid" AS "rowid", "bm25"("docs.search") AS "score" FROM "main"."docs.search" WHERE "docs.search" MATCH $${parameter})`,
+			'SELECT "dbsp_fts5_scores"."score" FROM "dbsp_fts5_scores" WHERE "dbsp_fts5_scores"."rowid" = "document"."id")',
+		].join(' ');
+	const matchSql = (parameter: number) =>
+		[
+			'"document"."id" IS NOT NULL AND "document"."id" IN',
+			`(SELECT "docs.search"."rowid" AS "rowid" FROM "main"."docs.search" WHERE "docs.search" MATCH $${parameter})`,
+		].join(' ');
+	const projectionSql = `SELECT "folders"."id", ${scoreSql(1)} AS "score"`;
+	const sourceSql =
+		'FROM "main"."folders" LEFT JOIN "main"."documents" AS "document" ON "folders"."documentId" = "document"."id"';
+	const selectionSql = `${projectionSql} ${sourceSql} WHERE "folders"."enabled" = $2 AND (${matchSql(3)} OR "folders"."id" = $4)`;
+	const expectedSql = `${selectionSql} ORDER BY "score" ASC NULLS LAST, "folders"."id" ASC NULLS LAST`;
+	const search = joined
+		.columns(['id', fts5Score(options).as('score')])
+		.where(
+			and(
+				eq('folders.enabled', 1),
+				or(fts5Match(options), eq('folders.id', 2)),
+			),
+		)
+		.orderBy('score')
+		.orderBy('id');
+	const expectedRows = [
+		{ id: 1, score: -0.000001317972350230415 },
+		{ id: 4, score: -8.194842406876792e-7 },
+		{ id: 2, score: null },
+	];
+	expect(search.dump()).toMatchObject({
+		sql: expectedSql,
+		params: ['trail', 1n, 'trail', 2n],
+	});
+	expect(await search.all()).toStrictEqual(expectedRows);
+	expect(await search.limit(1).all()).toStrictEqual([
+		{ id: 1, score: -0.000001317972350230415 },
+	]);
+	const prepare = database.prepare.bind(database);
+	const pageStatements = new Map<string, ReturnType<DatabaseSync['prepare']>>();
+	const prepareSpy = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+		const statement = prepare(sql);
+		if (
+			sql.startsWith('SELECT "folders".') ||
+			sql.startsWith('SELECT "count"(*) AS "_count"')
+		) {
+			vi.spyOn(statement, 'all');
+			pageStatements.set(sql, statement);
+		}
+		return statement;
+	});
+	const countSql = `SELECT "count"(*) AS "_count" FROM (${selectionSql}) AS "_count_subq"`;
+	expect(await search.limit(1).paginate({ page: 1, perPage: 2 })).toStrictEqual(
+		{
+			data: [
+				{ id: 1, score: -0.000001317972350230415 },
+				{ id: 4, score: -8.194842406876792e-7 },
+			],
+			pagination: {
+				page: 1,
+				perPage: 2,
+				total: 3,
+				totalPages: 2,
+				hasNextPage: true,
+				hasPrevPage: false,
+			},
+		},
+	);
+	const pageSql = `${expectedSql} LIMIT 2 OFFSET 0`;
+	expect([...pageStatements.keys()]).toStrictEqual([pageSql, countSql]);
+	for (const statement of pageStatements.values())
+		expect(statement.all).toHaveBeenCalledExactlyOnceWith({
+			$1: 'trail',
+			$2: 1n,
+			$3: 'trail',
+			$4: 2n,
+		});
+	pageStatements.clear();
+	const directlySorted = search.orderBy(
+		fts5Score({ ...options, query: 'ridge' }),
+	);
+	const directlySortedPage = await directlySorted
+		.limit(1)
+		.paginate({ page: 1, perPage: 2 });
+	expect(directlySortedPage.data).toStrictEqual([
+		{ id: 1, score: -0.000001317972350230415 },
+		{ id: 4, score: -8.194842406876792e-7 },
+	]);
+	expect(directlySortedPage.pagination.total).toBe(3);
+	const directPageSql = `${expectedSql}, ${scoreSql(5)} ASC NULLS LAST LIMIT 2 OFFSET 0`;
+	expect([...pageStatements.keys()]).toStrictEqual([directPageSql, countSql]);
+	expect(
+		pageStatements.get(directPageSql)?.all,
+	).toHaveBeenCalledExactlyOnceWith({
+		$1: 'trail',
+		$2: 1n,
+		$3: 'trail',
+		$4: 2n,
+		$5: 'ridge',
+	});
+	expect(pageStatements.get(countSql)?.all).toHaveBeenCalledExactlyOnceWith({
+		$1: 'trail',
+		$2: 1n,
+		$3: 'trail',
+		$4: 2n,
+	});
+	prepareSpy.mockRestore();
+	const narrowerScore = fts5Score({ ...options, query: 'trail AND ridge' });
+	const separate = joined
+		.columns(['id', narrowerScore.as('score')])
+		.where(or(fts5Match(options), fts5Match({ ...options, query: 'lake' })))
+		.orderBy(fts5Score({ ...options, query: 'trail OR ridge' }))
+		.orderBy('id');
+	expect(separate.dump()).toMatchObject({
+		sql: `${projectionSql} ${sourceSql} WHERE ${matchSql(2)} OR ${matchSql(3)} ORDER BY ${scoreSql(4)} ASC NULLS LAST, "folders"."id" ASC NULLS LAST`,
+		params: ['trail AND ridge', 'trail', 'lake', 'trail OR ridge'],
+	});
+	expect(await separate.all()).toStrictEqual([
+		{ id: 1, score: -1.0335641948114274 },
+		{ id: 5, score: null },
+		{ id: 4, score: null },
+		{ id: 3, score: null },
+	]);
+});
+
+test('matches native FTS5 ranking with and without a keyed score lookup', async (test) => {
+	const database = fts5Fixture(test);
+	const orm = createOrm({
+		schema: fts5Schema,
+		adapter: createSqliteAdapter(database),
+	});
+	for (const term of ['lake', 'trail']) {
+		const options = { table: 'docs.search', key: 'id', query: term };
+		const search = orm
+			.select('documents')
+			.columns(['id', fts5Score(options)])
+			.where(fts5Match(options))
+			.orderBy('score')
+			.orderBy('id')
+			.limit(2);
+		const native = database
+			.prepare(
+				'SELECT rowid AS id, bm25("docs.search") AS score FROM main."docs.search" WHERE "docs.search" MATCH ? ORDER BY score, id LIMIT 2',
+			)
+			.all(term)
+			.map((row) => ({ ...row }));
+		const indexed = await search.explain();
+		expect(indexed).toMatch(
+			/SEARCH (?:main\.)?documents USING INTEGER PRIMARY KEY/,
+		);
+		expect(indexed.match(/docs\.search VIRTUAL TABLE/g)).toHaveLength(2);
+		expect(indexed).toMatch(
+			/SEARCH dbsp_fts5_scores USING AUTOMATIC COVERING INDEX/,
+		);
+		expect(await search.all()).toStrictEqual(native);
+		database.exec('PRAGMA automatic_index=OFF');
+		const scanned = await search.explain();
+		expect(scanned).toMatch(/SCAN dbsp_fts5_scores/);
+		expect(await search.all()).toStrictEqual(native);
+		database.exec('PRAGMA automatic_index=ON');
+	}
+});
+
+test('negates FTS5 membership independently of unrelated matches', async (test) => {
+	const database = fts5Fixture(test);
+	const orm = createOrm({
+		schema: fts5Schema,
+		adapter: createSqliteAdapter(database),
+	});
+	const joined = orm
+		.select('folders')
+		.join('document', { type: 'left' })
+		.columns(['id'])
+		.orderBy('id');
+	for (const [query, expected] of [
+		['trail', [{ id: 2 }, { id: 3 }, { id: 6 }]],
+		[
+			'absent',
+			[{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }, { id: 6 }],
+		],
+	] as const) {
+		expect(
+			await joined
+				.where(
+					not(fts5Match({ table: 'docs.search', key: 'document.id', query })),
+				)
+				.all(),
+		).toStrictEqual(expected);
+	}
+});
+
+test('keeps FTS5 lookups in main and preserves the declared source key under SQLite name folding', async (test) => {
+	const database = fts5Fixture(test);
+	database.exec(`
+		CREATE VIRTUAL TABLE docs_search USING fts5(body, content='documents', content_rowid='id');
+		INSERT INTO docs_search(docs_search) VALUES ('rebuild');
+	`);
+	const orm = createOrm({
+		schema: fts5Schema,
+		adapter: createSqliteAdapter(database),
+	});
+	const name = 'DBSP_FTS5_SCORES';
+	const options = {
+		table: 'docs_search',
+		key: `${name}.rowid`,
+		query: 'trail',
+	} as const;
+	const scoped = orm
+		.withCte('DOCS_SEARCH')
+		.as(orm.select('documents').columns(['body']).limit(1))
+		.query((ctx) =>
+			ctx
+				.select('folders')
+				.join('document', { as: name, type: 'left' })
+				.columns([
+					exprRef('folders.id').as('id'),
+					fts5Score(options).as('rank'),
+				])
+				.where(or(fts5Match(options), eq('folders.id', 2)))
+				.orderBy(exprRef('folders.id')),
+		);
+	expect(await scoped.all()).toStrictEqual([
+		{ id: 1, rank: -0.000001317972350230415 },
+		{ id: 2, rank: null },
+		{ id: 4, rank: -8.194842406876792e-7 },
+		{ id: 5, rank: -0.0000011042471042471042 },
+	]);
+});
+
+test('refuses invalid FTS5 inputs and legacy search expressions before preparing SQLite', async (test) => {
+	const database = fts5Fixture(test);
+	const orm = createOrm({
+		schema: fts5Schema,
+		adapter: createSqliteAdapter(database),
+	});
+	const documents = orm.select('documents');
+	const options = { table: 'docs.search', key: 'documents.id', query: 'trail' };
+	const prepare = vi.spyOn(database, 'prepare');
+	expect(() => fts5Match({ ...options, query: 'trail\0 OR' })).toThrow(
+		'without NUL',
+	);
+	expect(() => fts5Match({ ...options, query: '\ud800' })).toThrow(
+		'well-formed',
+	);
+	expect(() =>
+		fts5Score({ ...options, query: 42 as unknown as string }),
+	).toThrow('well-formed');
+	expect(() => fts5Score({ ...options, table: 'RoWiD' })).toThrow(
+		'other than rowid',
+	);
+	for (const table of ['', 'docs\0search'])
+		expect(() => fts5Match({ ...options, table })).toThrow('other than rowid');
+	await expect(
+		documents.where(fts5Match({ ...options, key: 'documents.body' })).all(),
+	).rejects.toThrow('integer column');
+	await expect(
+		documents
+			.columns([fts5Score(options).as('rank')])
+			.groupBy(['body'])
+			.all(),
+	).rejects.toThrow('grouped or aggregate read');
+	await expect(
+		documents
+			.columns([fts5Score(options).filter(eq('id', 1002)).as('rank')])
+			.all(),
+	).rejects.toThrow('plain scalar call');
+	await expect(
+		documents
+			.columns([
+				fn(
+					'dbsp_fts5_score',
+					literal('docs.search'),
+					literal(null),
+					literal('id'),
+					param('trail'),
+					param(1),
+				).as('rank'),
+			])
+			.all(),
+	).rejects.toThrow('Use the FTS5 helper');
+	await expect(
+		documents
+			.columns([count('id').as('n'), fts5Score(options).as('rank')])
+			.all(),
+	).rejects.toThrow('grouped or aggregate read');
+	await expect(
+		documents
+			.columns([count('id').as('n')])
+			.orderBy(fts5Score(options))
+			.all(),
+	).rejects.toThrow('grouped or aggregate read');
+	await expect(
+		documents
+			.columns(['body', fts5Score(options).as('rank')])
+			.distinct()
+			.orderBy('rank')
+			.all(),
+	).rejects.toThrow('Computed ordering with DISTINCT');
+	await expect(
+		documents
+			.columns(['body', fts5Score(options).as('rank')])
+			.distinctOn('body')
+			.orderBy('body')
+			.orderBy('rank')
+			.all(),
+	).rejects.toThrow('Computed ordering with DISTINCT ON');
+	await expect(
+		documents.columns(['body']).distinct().orderBy(fts5Score(options)).all(),
+	).rejects.toThrow('Computed ordering with DISTINCT');
+	await expect(
+		documents
+			.columns(['body'])
+			.distinctOn('body')
+			.orderBy('body')
+			.orderBy(fts5Score(options))
+			.all(),
+	).rejects.toThrow('Computed ordering with DISTINCT ON');
+	await expect(
+		documents
+			.columns(['body'])
+			.groupBy(['body'])
+			.orderBy(fts5Score(options))
+			.all(),
+	).rejects.toThrow('grouped or aggregate read');
+	await expect(
+		orm.delete('documents').where(fts5Match(options)).execute(),
+	).rejects.toThrow('standalone typed read');
+	await expect(
+		orm
+			.update('documents')
+			.set({ body: fts5Score(options) })
+			.where(eq('id', 1001))
+			.execute(),
+	).rejects.toThrow('standalone typed read');
+	await expect(
+		orm
+			.withCte('saved')
+			.as(documents.columns(['id']).where(fts5Match(options)))
+			.query((ctx) => ctx.insert('folders').from('saved', { columns: ['id'] }))
+			.execute(),
+	).rejects.toThrow('standalone typed read');
+	await expect(
+		orm
+			.withCte('saved')
+			.as(documents.columns([fts5Score(options).as('id')]))
+			.query((ctx) => ctx.insert('folders').from('saved', { columns: ['id'] }))
+			.execute(),
+	).rejects.toThrow('standalone typed read');
+	await expect(
+		orm
+			.withCte('saved')
+			.as(documents.columns(['id']))
+			.query((ctx) =>
+				ctx.select('saved').where(fts5Match({ ...options, key: 'saved.id' })),
+			)
+			.all(),
+	).rejects.toThrow('declared integer column');
+	await expect(
+		orm
+			.withCte('saved')
+			.as(documents.columns(['id']))
+			.query((ctx) =>
+				ctx
+					.select('saved')
+					.columns([fts5Score({ ...options, key: 'saved.id' })]),
+			)
+			.all(),
+	).rejects.toThrow('declared integer column');
+	await expect(
+		orm
+			.withCte('saved')
+			.as(documents.columns(['id']).where(fts5Match(options)))
+			.query((ctx) => ctx.select('saved'))
+			.all(),
+	).rejects.toThrow('standalone typed read');
+	await expect(
+		documents.columns(['id', fts5Score(options).as('ID')]).all(),
+	).rejects.toThrow('Use a distinct output alias');
+	await expect(
+		documents
+			.columns([
+				exprRef('id').as('rank\ud800'),
+				fts5Score(options).as('rank\ufffd'),
+			])
+			.orderBy('rank\ufffd')
+			.all(),
+	).rejects.toThrow('well-formed Unicode output names');
+	await expect(
+		documents.columns([fts5Score(options).as('bad\0name')]).all(),
+	).rejects.toThrow('well-formed Unicode output names');
+	await expect(
+		documents
+			.where(
+				fullTextSearch({
+					tableAlias: 'documents',
+					query: 'trail',
+					fields: [{ name: 'body', boost: 1 }],
+				}),
+			)
+			.all(),
+	).rejects.toThrow('Use fts5Match()');
+	await expect(
+		documents.columns([textScore().as('rank')]).all(),
+	).rejects.toThrow('Use fts5Score()');
+	expect(prepare).not.toHaveBeenCalled();
+
+	await expect(
+		documents
+			.columns(['id'])
+			.where(fts5Match({ ...options, query: 'trail OR' }))
+			.all(),
+	).rejects.toMatchObject({
+		message: expect.stringContaining('fts5: syntax error'),
+		code: 'ERR_SQLITE_ERROR',
+		errcode: 1,
+	});
+	expect(prepare).toHaveBeenCalledWith(
+		'SELECT "documents"."id" FROM "main"."documents" WHERE "documents"."id" IS NOT NULL AND "documents"."id" IN (SELECT "docs.search"."rowid" AS "rowid" FROM "main"."docs.search" WHERE "docs.search" MATCH $1)',
+	);
+	expect(
+		await documents
+			.columns(['id'])
+			.where(fts5Match({ ...options, key: orm.tables.documents.id }))
+			.orderBy('id')
+			.all(),
+	).toStrictEqual([{ id: 1001 }, { id: 1003 }, { id: 1005 }]);
+	expect(
+		await documents
+			.columns(['*', fts5Score(options).as('rank')])
+			.where(eq('id', 1002))
+			.all(),
+	).toStrictEqual([{ id: 1002, body: 'lake shore', rowid: 1002, rank: null }]);
+	await expect(
+		documents.columns(['*', fts5Score(options).as('BODY')]).all(),
+	).rejects.toThrow('Use a distinct output alias');
+});
+
+test('rejects a physical wildcard column that would shadow an FTS5 score alias', async (test) => {
+	const database = fts5Fixture(test);
+	database.exec(
+		'ALTER TABLE documents ADD COLUMN "Rank" INTEGER; UPDATE documents SET "Rank" = -id;',
+	);
+	const orm = createOrm({
+		schema: fts5Schema,
+		adapter: createSqliteAdapter(database),
+	});
+	const options = { table: 'docs.search', key: 'id', query: 'trail' };
+	const matches = orm.select('documents').where(fts5Match(options)).limit(1);
+	const prepare = database.prepare.bind(database);
+	const step = vi.fn();
+	const prepareSpy = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+		const statement = prepare(sql);
+		if (sql.startsWith('SELECT "documents".*')) {
+			const all = statement.all.bind(statement);
+			vi.spyOn(statement, 'all').mockImplementation((...bindings) => {
+				step();
+				return all(...bindings);
+			});
+		}
+		return statement;
+	});
+	await expect(
+		matches
+			.columns(['*', fts5Score(options).as('rank')])
+			.orderBy('rank')
+			.all(),
+	).rejects.toThrow('Use a distinct output alias for the FTS5 score');
+	expect(step).not.toHaveBeenCalled();
+	prepareSpy.mockRestore();
+	expect(
+		await matches
+			.columns(['*', fts5Score(options).as('relevance')])
+			.orderBy('relevance')
+			.all(),
+	).toStrictEqual([
+		{
+			id: 1001,
+			body: 'ridge trail trail',
+			rowid: 1001,
+			Rank: -1001n,
+			relevance: -0.000001317972350230415,
+		},
+	]);
+});
+
+test('orders a projected FTS5 score under its implicit alias before a source column', async (test) => {
+	const database = fts5Fixture(test);
+	database.exec(
+		'ALTER TABLE documents ADD COLUMN score INTEGER NOT NULL DEFAULT 0; UPDATE documents SET score = -id;',
+	);
+	const definition = schema({
+		documents: { ...fts5Schema.definition.documents, score: 'integer' },
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const options = { table: 'docs.search', key: 'id', query: 'trail' };
+	const matches = orm
+		.select('documents')
+		.columns(['id', fts5Score(options)])
+		.where(fts5Match(options))
+		.limit(1);
+	expect(await matches.orderBy('score').all()).toStrictEqual([
+		{ id: 1001, score: -0.000001317972350230415 },
+	]);
+	expect(await matches.orderBy(exprRef('documents.score')).all()).toStrictEqual(
+		[{ id: 1005, score: -0.0000011042471042471042 }],
+	);
+});
+
+test('uses smallint and exact bigint FTS5 keys from declared columns', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`
+		CREATE TABLE readings (id INTEGER PRIMARY KEY, "smallKey" SMALLINT NOT NULL, "largeKey" BIGINT NOT NULL);
+		INSERT INTO readings VALUES (1, 1001, 9007199254740992), (2, 1002, 9007199254740993);
+		CREATE VIRTUAL TABLE readings_search USING fts5(body);
+		INSERT INTO readings_search(rowid, body) VALUES (1001, 'lake'), (9007199254740993, 'trail');
+	`);
+	const definition = schema({
+		readings: {
+			id: { type: 'integer', primaryKey: true },
+			smallKey: { type: 'integer', dbType: 'smallint' },
+			largeKey: 'bigint',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const small = {
+		table: 'readings_search',
+		key: orm.tables.readings.smallKey,
+		query: 'lake',
+	};
+	const large = {
+		table: 'readings_search',
+		key: orm.tables.readings.largeKey,
+		query: 'trail',
+	};
+	const readings = orm.select('readings');
+	expect(
+		await readings
+			.columns(['id', fts5Score(small)])
+			.where(fts5Match(small))
+			.all(),
+	).toStrictEqual([{ id: 1, score: -0.000001 }]);
+	expect(
+		await readings.columns(['id']).where(fts5Match(large)).all(),
+	).toStrictEqual([{ id: 2 }]);
+	expect(
+		await readings
+			.columns(['id', fts5Score(large)])
+			.orderBy('id')
+			.all(),
+	).toStrictEqual([
+		{ id: 1, score: null },
+		{ id: 2, score: -0.000001 },
+	]);
+});
+
+test('keeps an issued FTS5 key on its declared table when a join can also parse the name', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`
+		CREATE TABLE "app.documents" (id INTEGER PRIMARY KEY, categoryId INTEGER NOT NULL, body TEXT NOT NULL);
+		CREATE TABLE categories (id INTEGER PRIMARY KEY, "documents.id" INTEGER NOT NULL);
+		INSERT INTO "app.documents" VALUES (1, 1, 'ridge trail'), (2, 2, 'lake shore');
+		INSERT INTO categories VALUES (1, 2), (2, 1);
+		CREATE VIRTUAL TABLE idx USING fts5(body, content='app.documents', content_rowid='id');
+		INSERT INTO idx(idx) VALUES ('rebuild');
+	`);
+	const definition = schema({
+		'app.documents': {
+			id: { type: 'integer', primaryKey: true },
+			categoryId: ref('categories', { as: 'category' }),
+			body: 'text',
+		},
+		categories: {
+			id: { type: 'integer', primaryKey: true },
+			'documents.id': 'integer',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const options = {
+		table: 'idx',
+		key: orm.tables['app.documents'].id,
+		query: 'trail',
+	};
+	const root = orm.select('app.documents').columns(['id']);
+	const joined = orm
+		.select('app.documents')
+		.join('category', { as: 'app' })
+		.columns(['id']);
+	const match = joined.where(fts5Match(options));
+	expect(match.dump()).toMatchObject({
+		sql: 'SELECT "app.documents"."id" FROM "main"."app.documents" JOIN "main"."categories" AS "app" ON "app.documents"."categoryId" = "app"."id" WHERE "app.documents"."id" IS NOT NULL AND "app.documents"."id" IN (SELECT "idx"."rowid" AS "rowid" FROM "main"."idx" WHERE "idx" MATCH $1)',
+		params: ['trail'],
+	});
+	expect(await match.all()).toStrictEqual([{ id: 1 }]);
+	expect(
+		await joined
+			.columns(['id', fts5Score(options)])
+			.orderBy('id')
+			.all(),
+	).toStrictEqual([
+		{ id: 1, score: -0.000001 },
+		{ id: 2, score: null },
+	]);
+	expect(await root.where(fts5Match(options)).all()).toStrictEqual([{ id: 1 }]);
+	expect(
+		await root.where(fts5Match({ ...options, key: 'id' })).all(),
+	).toStrictEqual([{ id: 1 }]);
+	await expect(
+		joined.where(fts5Match({ ...options, key: 'app.documents.id' })).all(),
+	).rejects.toThrow(/documents.*(relation|categories)|relation.*documents/i);
+});
+
+test('resolves FTS5 qualifiers and joined paths as ordinary WHERE fields', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`
+		CREATE TABLE documents (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+		CREATE TABLE folders (id INTEGER PRIMARY KEY, docId INTEGER, tagId INTEGER, tagMirror INTEGER, "app.id" INTEGER);
+		CREATE TABLE tags (id INTEGER PRIMARY KEY, docId INTEGER);
+		CREATE TABLE labels (code INTEGER PRIMARY KEY);
+		INSERT INTO documents VALUES (1, 'trail'), (2, 'lake');
+		INSERT INTO folders VALUES (10, 1, 2, 2, 2), (20, 2, 1, 1, 1), (30, NULL, 1, 1, 1);
+		INSERT INTO tags VALUES (1, 2), (2, 1);
+		INSERT INTO labels VALUES (1), (2);
+		CREATE VIRTUAL TABLE idx USING fts5(body, content='documents', content_rowid='id');
+		INSERT INTO idx(idx) VALUES ('rebuild');
+	`);
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema({
+		documents: { id, body: 'text' },
+		folders: {
+			id,
+			docId: ref('documents', { as: 'document', nullable: true }),
+			tagId: ref('tags', { as: 'tag' }),
+			tagMirror: ref('tags', { as: 'documents' }),
+			'app.id': 'integer',
+		},
+		tags: { id, docId: ref('documents', { as: 'document' }) },
+		labels: { code: id },
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const folders = orm.select('folders');
+	const joined = folders.join('document', { as: 'doc', type: 'left' });
+	const twice = folders
+		.join('document', { as: 'documents' })
+		.join('documents', {
+			as: 'second',
+			on: eq('folders.tagId', exprRef('second.id')),
+		});
+	const direct = orm.tables.documents.id;
+	const table = 'idx';
+	const query = 'trail';
+	const nested = folders.join('tag.document', { as: 'nested' });
+	const collision = joined.join('documents', { as: 'tag' });
+	const literalDot = folders
+		.join('document', { as: 'app', type: 'left' })
+		.join('document', { as: 'other', type: 'left' });
+	const firstDocumentScores = [
+		{ id: 10, score: -0.000001 },
+		{ id: 20, score: null },
+		{ id: 30, score: null },
+	];
+	type SearchRead = {
+		all(): Promise<unknown>;
+		where(filter: ReturnType<typeof fts5Match>): SearchRead;
+		orderBy(column: 'id'): SearchRead;
+	};
+	type SearchSource = {
+		columns(
+			fields: readonly ['id'] | readonly ['id', ReturnType<typeof fts5Score>],
+		): SearchRead;
+	};
+	const cases: {
+		source: SearchSource;
+		key: Fts5SearchOptions['key'];
+		ordinary: () => Promise<unknown>;
+		matchingIds: { id: number }[];
+		scored: { id: number; score: number | null }[];
+	}[] = [
+		{
+			source: joined,
+			key: 'document.id',
+			ordinary: () =>
+				joined.columns(['id']).where(eq('document.id', 1)).orderBy('id').all(),
+			matchingIds: [{ id: 10 }],
+			scored: firstDocumentScores,
+		},
+		{
+			source: nested,
+			key: 'tag.document.id',
+			ordinary: () =>
+				nested
+					.columns(['id'])
+					.where(eq('tag.document.id', 1))
+					.orderBy('id')
+					.all(),
+			matchingIds: [{ id: 10 }],
+			scored: firstDocumentScores,
+		},
+		{
+			source: collision,
+			key: 'documents.id',
+			ordinary: () =>
+				collision
+					.columns(['id'])
+					.where(eq('documents.id', 1))
+					.orderBy('id')
+					.all(),
+			matchingIds: [{ id: 10 }],
+			scored: firstDocumentScores,
+		},
+		{
+			source: twice,
+			key: direct,
+			ordinary: () =>
+				twice.columns(['id']).where(eq(direct, 1)).orderBy('id').all(),
+			matchingIds: [{ id: 10 }],
+			scored: [
+				{ id: 10, score: -0.000001 },
+				{ id: 20, score: null },
+			],
+		},
+		{
+			source: twice,
+			key: 'second.id',
+			ordinary: () =>
+				twice.columns(['id']).where(eq('second.id', 1)).orderBy('id').all(),
+			matchingIds: [{ id: 20 }],
+			scored: [
+				{ id: 10, score: null },
+				{ id: 20, score: -0.000001 },
+			],
+		},
+		{
+			source: literalDot,
+			key: 'app.id',
+			ordinary: () =>
+				literalDot.columns(['id']).where(eq('app.id', 1)).orderBy('id').all(),
+			matchingIds: [{ id: 10 }],
+			scored: firstDocumentScores,
+		},
+	];
+	for (const { source, key, ordinary, matchingIds, scored } of cases) {
+		expect(await ordinary()).toStrictEqual(matchingIds);
+		expect(
+			await source
+				.columns(['id'])
+				.where(fts5Match({ table, key, query }))
+				.orderBy('id')
+				.all(),
+		).toStrictEqual(matchingIds);
+		expect(
+			await source
+				.columns(['id', fts5Score({ table, key, query })])
+				.orderBy('id')
+				.all(),
+		).toStrictEqual(scored);
+	}
+
+	const shadowed = joined.join('labels', {
+		as: 'documents',
+		on: eq('folders.tagId', exprRef('documents.code')),
+	});
+	const values = batchValues(
+		[
+			[10, 20, 30],
+			[2, 1, 1],
+		],
+		['fid', 'id'],
+		['integer', 'integer'],
+		{ alias: 'documents' },
+	);
+	const local = joined.join(values, {
+		on: eq('folders.id', exprRef('documents.fid')),
+	});
+	const key = 'documents.id';
+	// @ts-expect-error An untyped caller can name a column the alias does not own.
+	const missingColumn = shadowed.where(eq(key, 1));
+	await expect(missingColumn.all()).rejects.toThrow(
+		'outside the declared columns of "labels"',
+	);
+	expect(
+		await local.columns(['id']).where(eq(key, 1)).orderBy('id').all(),
+	).toStrictEqual([{ id: 20 }, { id: 30 }]);
+	const invalid: readonly SearchSource[] = [shadowed, local];
+	for (const source of invalid) {
+		await expect(
+			source.columns(['id']).where(fts5Match({ table, key, query })).all(),
+		).rejects.toThrow('visible declared integer column');
+		await expect(
+			source.columns(['id', fts5Score({ table, key, query })]).all(),
+		).rejects.toThrow('visible declared integer column');
+	}
+});
+
+test('runs FTS5 through query hooks and the native authorizer', async (test) => {
+	const database = fts5Fixture(test);
+	const options = { table: 'docs.search', key: 'documents.id', query: 'trail' };
+	const before = vi.fn();
+	const hooks = createHookManager().beforeQuery((context) => {
+		before(context.intent.from);
+		return {
+			...context,
+			intent: {
+				...context.intent,
+				where: {
+					kind: 'expression',
+					expr: fts5Match({ ...options, query: 'lake' }).intent,
+				},
+			},
+		};
+	});
+	const adapter = createSqliteAdapter(database);
+	const hooked = createOrm({ schema: fts5Schema, adapter, hooks });
+	expect(
+		await hooked
+			.select('documents')
+			.columns(['id'])
+			.where(fts5Match(options))
+			.all(),
+	).toStrictEqual([{ id: 1002 }]);
+	expect(before).toHaveBeenCalledExactlyOnceWith('documents');
+	const orm = createOrm({ schema: fts5Schema, adapter });
+	const receipt = vi.fn();
+	database.setAuthorizer((action, name) => {
+		if (action === constants.SQLITE_READ && name === 'docs.search') {
+			receipt(name);
+			return constants.SQLITE_DENY;
+		}
+		return constants.SQLITE_OK;
+	});
+	await expect(
+		orm.select('documents').where(fts5Match(options)).all(),
+	).rejects.toThrow(/prohibited|authorized/i);
+	expect(receipt).toHaveBeenCalledWith('docs.search');
+	expect(
+		await orm.select('documents').columns(['id']).where(eq('id', 1002)).all(),
+	).toStrictEqual([{ id: 1002 }]);
 });
 
 test('validates nominal enum predicates and uses rank to select written rows', async (test) => {

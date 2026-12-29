@@ -3393,13 +3393,15 @@ export class PlanCompiler {
 		plan: SimplifiedPlanReport,
 	): Node | undefined {
 		if (decision.expressionIntent) {
+			const expression = decision.expressionIntent as ExpressionIntent;
+			if (
+				plan.countWrap &&
+				this.compilerDialect.omitCountSortExpression?.(expression)
+			)
+				return;
 			const exprCtx = this.createHandlerContext(plan, plan.rootTable);
 			const exprState = this.createHandlerState();
-			const exprNode = compileExpressionIntent(
-				decision.expressionIntent as ExpressionIntent,
-				exprCtx,
-				exprState,
-			);
+			const exprNode = compileExpressionIntent(expression, exprCtx, exprState);
 			// parameters are shared by reference; only sync paramIndex
 			this.state.paramIndex = exprState.paramIndex;
 			return sortBy(

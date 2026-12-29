@@ -760,6 +760,87 @@ distinct under SQLite's ASCII case-insensitive identifier matching. An explicit
 SQLite sorts projected column aliases by their qualified sources. With
 `columns(['*'])`, `orderBy(exprRef('id'))` sorts by the root `id`.
 
+## Search with FTS5
+
+Use `fts5Match()` in the `WHERE` of a standalone typed read to filter through
+an FTS5 table in `main`. In an ungrouped, non-aggregate read, `fts5Score()`
+selects or sorts by SQLite's `bm25()` score. Bind an FTS5 query string and give
+each helper the integer key that maps to the index's `rowid`. Choose a name
+other than `rowid` for the FTS5 table.
+A string key follows the same names as a `WHERE` field and must identify a
+declared row in the read. A direct `ColumnRef` keeps the declared table and
+column names, including any dots. Use a join alias and its column to choose
+between joins that read the same table.
+Sort the projected score in ascending order to put the best matches first.
+The default score alias is `score`. A missing match gives a NULL score.
+Score ordering requires a read without `DISTINCT` or `DISTINCT ON`. Use
+`fts5Match()` and `fts5Score()` on SQLite in place of the ParadeDB search
+helpers.
+
+Create the external-content table, its maintenance triggers and its initial
+index in the same transaction. The example creates the index from existing
+documents and writes a new indexed document through the worker.
+
+```js
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, fts5Match, fts5Score, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const directory = mkdtempSync(join(tmpdir(), 'dbsp-fts5-'));
+const path = join(directory, 'documents.sqlite');
+try {
+  const setup = openSqliteDatabase(path);
+  try {
+    setup.exec(`
+      BEGIN;
+      CREATE TABLE documents (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+      INSERT INTO documents VALUES (1, 'ridge trail'), (2, 'city lake');
+      CREATE VIRTUAL TABLE documents_search USING fts5(body, content='documents', content_rowid='id');
+      CREATE TRIGGER documents_insert AFTER INSERT ON documents BEGIN
+        INSERT INTO documents_search(rowid, body) VALUES (new.id, new.body);
+      END;
+      CREATE TRIGGER documents_update AFTER UPDATE ON documents BEGIN
+        INSERT INTO documents_search(documents_search, rowid, body) VALUES ('delete', old.id, old.body);
+        INSERT INTO documents_search(rowid, body) VALUES (new.id, new.body);
+      END;
+      CREATE TRIGGER documents_delete AFTER DELETE ON documents BEGIN
+        INSERT INTO documents_search(documents_search, rowid, body) VALUES ('delete', old.id, old.body);
+      END;
+      INSERT INTO documents_search(documents_search) VALUES ('rebuild');
+      COMMIT;
+    `);
+  } finally {
+    setup.close();
+  }
+
+  const adapter = createSqliteAdapter(path);
+  try {
+    const definition = schema({ documents: { id: { type: 'integer', primaryKey: true }, body: 'text' } });
+    const orm = createOrm({ schema: definition, adapter });
+    await orm.insert('documents').values({ id: 3, body: 'ridge trail trail' }).execute();
+    const search = { table: 'documents_search', key: 'id', query: 'body : trail' };
+    const page = await orm.select('documents')
+      .columns(['id', 'body', fts5Score(search).as('score')])
+      .where(fts5Match(search))
+      .orderBy('score', 'asc')
+      .orderBy('id')
+      .paginate({ page: 1, perPage: 10 });
+    console.log(JSON.stringify({ ids: page.data.map(({ id }) => id), total: page.pagination.total }));
+  } finally {
+    await adapter.close();
+  }
+} finally {
+  rmSync(directory, { recursive: true, force: true });
+}
+```
+
+The same query runs through a borrowed connection. Keep the triggers and
+rebuild under application schema management. For a page and a total from the
+same snapshot during concurrent writes, run the pagination inside a read
+transaction.
+
 ## Page a read
 
 Use `paginate()` when the caller needs the total. It reads the requested page

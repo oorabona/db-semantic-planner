@@ -6,6 +6,7 @@ import {
 	issuedValueMark,
 	SUBQUERY_EXPRESSION_BRAND,
 } from '@dbsp/types/internal';
+import { isFts5Function } from './fts5.js';
 import { jsonAssembly } from './json-assembly.js';
 import { isSqliteListOperator } from './json-predicates.js';
 
@@ -24,7 +25,12 @@ function registerBoundCast(node: unknown, casts: WeakSet<object>): void {
 	if (kind === 'param' || kind === 'parameter') casts.add(node);
 }
 
-export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
+export function checkSqliteExpressions(
+	intent: unknown,
+	isQuery = false,
+	fts5Read = false,
+): boolean {
+	let usesFts5 = false;
 	const listCasts = new WeakSet<object>();
 	const jsonCasts = new WeakSet<object>();
 	forEachIntentNode(intent, isQuery, (node) => {
@@ -56,6 +62,24 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 			);
 		}
 		const name = read('name');
+		if (operator === '@@@')
+			throw new InvalidOperationError(
+				'fullTextSearch()',
+				'Use fts5Match() with a SQLite FTS5 table.',
+			);
+		if ((kind === 'customFn' || kind === 'call') && name === 'paradedb.score')
+			throw new InvalidOperationError(
+				'textScore()',
+				'Use fts5Score() with a SQLite FTS5 table.',
+			);
+		if ((kind === 'customFn' || kind === 'call') && isFts5Function(name)) {
+			if (!fts5Read)
+				throw new InvalidOperationError(
+					'SQLite FTS5',
+					'Use fts5Match() and fts5Score() in a standalone typed read.',
+				);
+			usesFts5 = true;
+		}
 		const typeName = read('typeName');
 		if (
 			(kind === 'customFn' || kind === 'call') &&
@@ -98,6 +122,7 @@ export function checkSqliteExpressions(intent: unknown, isQuery = false): void {
 			);
 		}
 	});
+	return usesFts5;
 }
 
 export function checkSqliteAssignment(value: unknown): void {
