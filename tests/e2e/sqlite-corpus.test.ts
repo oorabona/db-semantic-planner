@@ -174,7 +174,7 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 				expect.objectContaining({ text: forward, values: [1, 95000] }),
 			);
 			const submittedSelect = pgQueries.mock.calls.findIndex(
-				([query]) =>
+				([query]: readonly unknown[]) =>
 					typeof query === 'object' &&
 					query !== null &&
 					'text' in query &&
