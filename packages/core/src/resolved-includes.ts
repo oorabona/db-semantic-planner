@@ -426,7 +426,10 @@ export function resolveReportIncludes(
 		new Map(
 			decisions
 				.filter((d) => d.type === 'include-strategy')
-				.map((d) => [d.context.intentPath!, d.choice]),
+				.map((d) => [
+					d.context.intentPath!,
+					d.context.includeEquivalentTo ?? d.choice,
+				]),
 		),
 	);
 	const nested = options.nested;
@@ -787,8 +790,12 @@ export function resolveReportIncludes(
 							]
 						: declaredPath.hops,
 			};
-			const strategy = (decision?.choice ??
+			const strategy = (context?.includeEquivalentTo ??
+				decision?.choice ??
 				(include.join ? 'join' : undefined)) as ResolvedIncludeNode['strategy'];
+			const executionStrategy = context?.includeEquivalentTo
+				? (decision?.choice as ResolvedIncludeNode['strategy'])
+				: undefined;
 			if (!strategy)
 				throw new Error(
 					`Include ${intentPath} has no resolved include-strategy decision`,
@@ -851,7 +858,9 @@ export function resolveReportIncludes(
 							: strategy === 'lateral'
 								? `${targetTable}_inner_${aliasIndex}`
 								: name,
-					strategy === 'join' ? 'query' : intentPath,
+					strategy === 'join' || executionStrategy === 'join'
+						? 'query'
+						: intentPath,
 				);
 			const outputRange =
 				rangesByPath.get(relationPath)?.output ??
@@ -901,6 +910,7 @@ export function resolveReportIncludes(
 						? 'one'
 						: 'many',
 				strategy,
+				...(executionStrategy && { executionStrategy }),
 				...(decision?.joinType && { joinType: decision.joinType }),
 				...(include.join && !decision && { joinType: include.join }),
 				outputMode: flat ? 'flat' : 'nested',

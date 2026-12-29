@@ -93,13 +93,13 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 		}),
 	});
 	const body =
-		'WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, walk.depth + 1 AS depth FROM calls JOIN walk AS walk ON calls.callee_id = walk.id WHERE depth < $2)';
+		'WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, walk.depth + 1 AS depth FROM calls JOIN walk AS walk ON calls.callee_id = walk.id WHERE walk.depth < $2)';
 	const opaqueBody =
 		'WITH RECURSIVE walk AS (SELECT symbols.* FROM symbols WHERE symbols.id = $1 UNION ALL SELECT walk.* FROM walk WHERE walk.id = $2)';
 	const symbolsBody =
-		'WITH RECURSIVE symbols AS (SELECT calls.caller_id, 0 AS depth FROM calls WHERE calls.callee_id = $1 UNION SELECT calls.caller_id, symbols.depth + 1 AS depth FROM calls JOIN symbols AS symbols ON calls.callee_id = symbols.caller_id WHERE depth < $2)';
+		'WITH RECURSIVE symbols AS (SELECT calls.caller_id, 0 AS depth FROM calls WHERE calls.callee_id = $1 UNION SELECT calls.caller_id, symbols.depth + 1 AS depth FROM calls JOIN symbols AS symbols ON calls.callee_id = symbols.caller_id WHERE symbols.depth < $2)';
 	const scopedSymbolsBody =
-		'WITH RECURSIVE symbols AS (SELECT calls.caller_id, 0 AS depth FROM t1.calls WHERE calls.callee_id = $1 UNION SELECT calls.caller_id, symbols.depth + 1 AS depth FROM t1.calls JOIN symbols AS symbols ON calls.callee_id = symbols.caller_id WHERE depth < $2)';
+		'WITH RECURSIVE symbols AS (SELECT calls.caller_id, 0 AS depth FROM t1.calls WHERE calls.callee_id = $1 UNION SELECT calls.caller_id, symbols.depth + 1 AS depth FROM t1.calls JOIN symbols AS symbols ON calls.callee_id = symbols.caller_id WHERE symbols.depth < $2)';
 
 	function walk(db = orm, name = 'walk') {
 		return db.recursive(name, {
@@ -314,7 +314,7 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 	it('AC8 the walk itself remains unqualified under withSchema', () => {
 		expectDump(
 			walk(orm.withSchema('t1')).columns(['id']).distinct(),
-			'WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM t1.symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, walk.depth + 1 AS depth FROM t1.calls JOIN walk AS walk ON calls.callee_id = walk.id WHERE depth < $2) SELECT DISTINCT walk.id FROM walk',
+			'WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM t1.symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, walk.depth + 1 AS depth FROM t1.calls JOIN walk AS walk ON calls.callee_id = walk.id WHERE walk.depth < $2) SELECT DISTINCT walk.id FROM walk',
 		);
 
 		const adapterScoped = createOrm({
@@ -327,7 +327,7 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 		});
 		expectDump(
 			walk(adapterScoped).columns(['id']).distinctOn('id'),
-			'WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM t2.symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, walk.depth + 1 AS depth FROM t2.calls JOIN walk AS walk ON calls.callee_id = walk.id WHERE depth < $2) SELECT DISTINCT ON (id) walk.id FROM walk',
+			'WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM t2.symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, walk.depth + 1 AS depth FROM t2.calls JOIN walk AS walk ON calls.callee_id = walk.id WHERE walk.depth < $2) SELECT DISTINCT ON (id) walk.id FROM walk',
 		);
 	});
 
@@ -352,7 +352,7 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 				.orderBy('select.id')
 				.distinctOn('select.id')
 				.groupBy(['select.id']),
-			'WITH RECURSIVE "select" AS (SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, "select".depth + 1 AS depth FROM calls JOIN "select" AS "select" ON calls.callee_id = "select".id WHERE depth < $2) SELECT DISTINCT ON ("select".id) "select".id FROM "select" GROUP BY "select".id ORDER BY "select".id ASC',
+			'WITH RECURSIVE "select" AS (SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, "select".depth + 1 AS depth FROM calls JOIN "select" AS "select" ON calls.callee_id = "select".id WHERE "select".depth < $2) SELECT DISTINCT ON ("select".id) "select".id FROM "select" GROUP BY "select".id ORDER BY "select".id ASC',
 		);
 		const logicalAlias = () =>
 			symbols().columns([
@@ -1116,7 +1116,7 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 		expect(() => builder.dump()).toThrow(/requires an adapter/);
 	});
 
-	it('T12: maxDepth injects WHERE "depth" < $N in step query (no prior step WHERE)', () => {
+	it('T12: maxDepth adds a qualified depth bound to a step without WHERE', () => {
 		const orm = buildOrm() as any;
 
 		const dump = orm
@@ -1129,13 +1129,13 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 			.dump();
 
 		// base: $1=1 (parent_id), maxDepth: $2=10
-		// step has no WHERE → depth guard becomes: WHERE depth < $2
+		// step has no WHERE → depth guard becomes: WHERE chain.depth < $2
 		expect(dump.params).toEqual([1, 10]);
 		expect(ws(dump.sql)).toEqual(
 			'WITH RECURSIVE chain AS (' +
 				'SELECT categories.* FROM categories WHERE categories.parent_id = $1' +
 				' UNION ALL ' +
-				'SELECT chain.* FROM chain WHERE depth < $2' +
+				'SELECT chain.* FROM chain WHERE chain.depth < $2' +
 				') SELECT chain.* FROM chain',
 		);
 	});
@@ -1157,7 +1157,7 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 			'WITH RECURSIVE chain AS (' +
 				'SELECT categories.* FROM categories WHERE categories.parent_id = $1' +
 				' UNION ALL ' +
-				'SELECT chain.* FROM chain WHERE "binary" < $2' +
+				'SELECT chain.* FROM chain WHERE chain."binary" < $2' +
 				') SELECT chain.* FROM chain',
 		);
 	});
@@ -1175,9 +1175,9 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 			.dump();
 
 		// base: $1=1, step: $2='active', maxDepth: $3=5
-		// step already has WHERE → depth guard becomes: AND depth < $3
+		// step already has WHERE → depth guard becomes: AND chain.depth < $3
 		expect(dump.params).toEqual([1, 'active', 5]);
-		expect(ws(dump.sql)).toContain('WHERE chain.name = $2 AND depth < $3');
+		expect(ws(dump.sql)).toContain('WHERE chain.name = $2 AND chain.depth < $3');
 	});
 
 	it('T14: maxDepth without depthColumn defaults to "depth"', () => {
@@ -1193,7 +1193,7 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 			.dump();
 
 		expect(dump.params).toEqual([2, 7]);
-		expect(ws(dump.sql)).toContain('WHERE depth < $2');
+		expect(ws(dump.sql)).toContain('WHERE chain.depth < $2');
 	});
 });
 
@@ -1265,7 +1265,7 @@ describe('CTE composition keeps $-constants and $-identifiers (ADR 0012)', () =>
 			.dump();
 
 		expect(filtered.sql).toBe(
-			'WITH RECURSIVE chain AS (SELECT items.* FROM items WHERE items.name = $1 UNION ALL SELECT chain.* FROM chain WHERE chain."cost$1" = $2 AND concat(\'Price: $1\', chain.name) = $3 AND depth < $4) SELECT chain.* FROM chain',
+			'WITH RECURSIVE chain AS (SELECT items.* FROM items WHERE items.name = $1 UNION ALL SELECT chain.* FROM chain WHERE chain."cost$1" = $2 AND concat(\'Price: $1\', chain.name) = $3 AND chain.depth < $4) SELECT chain.* FROM chain',
 		);
 		expect(filtered.params).toEqual(['root', 'k', 'Price: $1x', 3]);
 	});
@@ -1290,7 +1290,7 @@ describe('CTE composition keeps $-constants and $-identifiers (ADR 0012)', () =>
 			.dump();
 
 		expect(unfiltered.sql).toBe(
-			"WITH RECURSIVE chain AS (SELECT items.id, items.name FROM items WHERE items.name = $1 UNION ALL SELECT chain.id, concat('a WHERE b $1', name) AS name FROM chain WHERE depth < $2) SELECT chain.* FROM chain",
+			"WITH RECURSIVE chain AS (SELECT items.id, items.name FROM items WHERE items.name = $1 UNION ALL SELECT chain.id, concat('a WHERE b $1', name) AS name FROM chain WHERE chain.depth < $2) SELECT chain.* FROM chain",
 		);
 		expect(unfiltered.params).toEqual(['root', 3]);
 		expect(parsedShape(unfiltered.sql)).toEqual({
@@ -1520,7 +1520,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 			maxDepth: 3,
 		});
 	const HEAD =
-		'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE depth < $2) ';
+		'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE chain.depth < $2) ';
 	const out = (d: { sql: string; params: readonly unknown[] }) => [
 		d.sql,
 		d.params,
@@ -1863,7 +1863,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.dump(),
 			),
 		).toEqual([
-			'WITH RECURSIVE users AS (SELECT categories.* FROM categories UNION ALL SELECT users.* FROM users WHERE depth < $1) SELECT users.* FROM users WHERE users.id = (SELECT max(users_1.id) FROM users AS users_1)',
+			'WITH RECURSIVE users AS (SELECT categories.* FROM categories UNION ALL SELECT users.* FROM users WHERE users.depth < $1) SELECT users.* FROM users WHERE users.id = (SELECT max(users_1.id) FROM users AS users_1)',
 			[2],
 		]);
 	});
@@ -1887,7 +1887,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.dump(),
 			),
 		).toEqual([
-			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories UNION ALL SELECT chain.* FROM chain WHERE depth < $1) SELECT chain.* FROM chain',
+			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories UNION ALL SELECT chain.* FROM chain WHERE chain.depth < $1) SELECT chain.* FROM chain',
 			[3],
 		]);
 		expect(
@@ -1901,7 +1901,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.dump(),
 			),
 		).toEqual([
-			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories UNION ALL SELECT chain.* FROM chain WHERE depth < $1) SELECT chain.* FROM chain',
+			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories UNION ALL SELECT chain.* FROM chain WHERE chain.depth < $1) SELECT chain.* FROM chain',
 			[3],
 		]);
 		expect(
@@ -1917,7 +1917,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.dump(),
 			),
 		).toEqual([
-			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE chain.id = (SELECT max(users.id) FROM users) AND depth < $2) SELECT chain.* FROM chain',
+			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE chain.id = (SELECT max(users.id) FROM users) AND chain.depth < $2) SELECT chain.* FROM chain',
 			[1, 3],
 		]);
 		// A filtered step filters its unissued scan.
@@ -1934,7 +1934,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.dump(),
 			),
 		).toEqual([
-			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE chain.id = (SELECT max(users.id) FROM users WHERE users.id = $2) AND depth < $3) SELECT chain.* FROM chain',
+			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE chain.id = (SELECT max(users.id) FROM users WHERE users.id = $2) AND chain.depth < $3) SELECT chain.* FROM chain',
 			[1, 7, 3],
 		]);
 	});

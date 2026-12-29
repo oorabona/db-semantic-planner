@@ -1442,7 +1442,7 @@ function processInclude(
 				state,
 				opts,
 			);
-	const includeStrategy = resolution.strategy;
+	const includeStrategy = resolution.equivalentTo ?? resolution.strategy;
 	const optionPath = `${intentPath}(${fullPath})`;
 	// An ordinary CTE include joins its target and projects none of it (#1776).
 	// The message names the setting to change, not a replacement strategy:
@@ -1516,6 +1516,9 @@ function processInclude(
 			relationType: relation.type,
 			includeAlias: include.relation,
 			intentPath,
+			...(resolution.equivalentTo && {
+				includeEquivalentTo: resolution.equivalentTo,
+			}),
 			...(isRecursiveInclude && {
 				recursiveInclude: normalizeRecursiveIncludeOptions(
 					include.recursive,
@@ -1534,7 +1537,7 @@ function processInclude(
 			...(targetOrder?.fallback && { orderByFallback: true }),
 			...(include.orderBy && { includeOrderBy: include.orderBy }),
 		},
-		choice: includeStrategy,
+		choice: resolution.strategy,
 		// Embed joinType so the adapter's join handler can use it directly
 		...(explicitJoinType !== undefined && { joinType: explicitJoinType }),
 		reasoning: generateIncludeReasoning(relation, resolution),
@@ -1804,7 +1807,8 @@ function planOrdinaryInclude(
 			request,
 			state.dialectCapabilitiesOverride,
 		);
-		if (request.requested && decision.strategy !== request.requested.strategy) {
+		const requestedStrategy = decision.equivalentTo ?? decision.strategy;
+		if (request.requested && requestedStrategy !== request.requested.strategy) {
 			throw new UnsupportedStrategyError(
 				`Include at ${intentPath}(${relationPath}) requires strategy '${request.requested.strategy}' selected by ${request.requested.reason}, but the adapter chose '${decision.strategy}'.`,
 			);
@@ -1812,7 +1816,7 @@ function planOrdinaryInclude(
 		if (request.requested) {
 			decision = { ...decision, reason: request.requested.reason };
 		} else if (output === 'nested') {
-			if (decision.strategy === 'lateral' && isToManyInclude(relation)) {
+			if (requestedStrategy === 'lateral' && isToManyInclude(relation)) {
 				throw new InvalidOperationError(
 					'include',
 					`Include ${intentPath}(${relationPath}) cannot use 'lateral' for a nested to-many relation. Use NQL | flat or choose a strategy that returns one array per parent.`,
@@ -1820,6 +1824,7 @@ function planOrdinaryInclude(
 			}
 			preserveParent =
 				decision.strategy === 'join' &&
+				decision.equivalentTo === undefined &&
 				request.defaultFilter !== undefined &&
 				include.where === undefined &&
 				relation.joinDefault === 'auto' &&

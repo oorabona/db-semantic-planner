@@ -9,6 +9,7 @@ import type {
 	CompilingAdapter,
 	DbCasing,
 	DialectCapabilities,
+	IncludePayloadShape,
 	ModelIR,
 	PlanReport,
 	ResolvedCondition,
@@ -35,6 +36,8 @@ export interface AdapterCompilerDeps {
 		enclosingDialect?: CompilerDialect,
 	) => {
 		readonly dialect: CompilerDialect;
+		readonly includePlan?: Pick<PlanReport, 'execution' | 'decisions'>;
+		readonly includePayloads?: (shapes: readonly IncludePayloadShape[]) => void;
 		complete<T>(envelope: ProjectionEnvelope<T>): ProjectionEnvelope<T>;
 	};
 	readonly validateMutationWhere?: (

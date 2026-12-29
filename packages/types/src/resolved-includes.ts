@@ -158,6 +158,10 @@ export interface ResolvedIncludeNode {
 	readonly relationType: RelationType;
 	readonly cardinality: 'one' | 'many';
 	readonly strategy: ResolvedIncludeStrategy;
+	/** An equivalent SQL strategy chosen by the adapter after receiving the authored strategy. */
+	readonly executionStrategy?: ResolvedIncludeStrategy;
+	/** The adapter can emit an empty range without reading this joined branch. */
+	readonly emptyJoinRange?: true;
 	readonly joinType?: 'inner' | 'left';
 	readonly outputMode: 'nested' | 'flat';
 	/** Projection requests captured at planning, including root relation-column aliases. */

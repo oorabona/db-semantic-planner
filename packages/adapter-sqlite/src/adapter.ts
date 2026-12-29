@@ -15,6 +15,8 @@ import type {
 	Dump,
 	DumpMeta,
 	ExplainReadOptions,
+	IncludeStrategyDecision,
+	IncludeStrategyRequest,
 	InsertIntent,
 	InsertSelectIntent,
 	ModelIR,
@@ -134,6 +136,28 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return 'main';
 	}
 
+	resolveIncludeStrategy(
+		request: IncludeStrategyRequest,
+	): IncludeStrategyDecision {
+		const strategy =
+			request.requested?.strategy ??
+			request.parent?.strategy ??
+			(request.output === 'flat' ? 'join' : 'json_agg');
+		const equivalentJoin =
+			strategy === 'lateral' &&
+			request.output === 'nested' &&
+			request.relation.cardinality === 'one';
+		return {
+			strategy: equivalentJoin ? 'join' : strategy,
+			...(equivalentJoin && { equivalentTo: 'lateral' as const }),
+			reason: request.requested?.reason ?? 'compiler preference',
+			alternatives:
+				request.relation.cardinality === 'one'
+					? ['json_agg', 'join']
+					: ['json_agg'],
+		};
+	}
+
 	private capture<T>(
 		query: CompiledQuery<T>,
 		statement: Omit<BoundStatement, 'issuer' | 'parameters'>,
@@ -160,6 +184,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		const { query, projection, requiresWriter } = compileSqliteRead<T>(
 			plan,
 			options,
+			true,
 		);
 		return this.capture(query, {
 			kind: 'read',
@@ -238,7 +263,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {
 		return {
-			plan,
+			plan: query.hydrationPlan ?? plan,
 			sql: query.sql,
 			params: query.parameters,
 			...(meta && { meta }),

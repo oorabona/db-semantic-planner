@@ -863,7 +863,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 
 	it('filters the outer where of a raw recursive CTE', () => {
 		const R =
-			'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE';
+			'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE w.depth < $1) SELECT w.* FROM w WHERE';
 		expect(dumped(walk(filtered, 'w').where(pathBody()))).toEqual({
 			sql: `${R} ${PATH_EXISTS('$3 AND users_exists_1.id = $2')}`,
 			params: [2, 1, 7],
@@ -890,7 +890,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		'filters a body in the step of a raw recursive CTE named %s',
 		(name) => {
 			expect(dumped(walk(filtered, name, pathBody()))).toEqual({
-				sql: `WITH RECURSIVE ${name} AS (SELECT entries.id FROM entries UNION ALL SELECT ${name}.id FROM ${name} WHERE ${PATH_EXISTS('$2 AND users_exists_1.id = $1')} AND depth < $3) SELECT ${name}.* FROM ${name}`,
+				sql: `WITH RECURSIVE ${name} AS (SELECT entries.id FROM entries UNION ALL SELECT ${name}.id FROM ${name} WHERE ${PATH_EXISTS('$2 AND users_exists_1.id = $1')} AND ${name}.depth < $3) SELECT ${name}.* FROM ${name}`,
 				params: [1, 7, 2],
 			});
 		},
@@ -953,7 +953,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				competing,
 			);
 			expect([compiled.sql, compiled.parameters]).toEqual([
-				'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq) AND depth < $1) SELECT w.* FROM w',
+				'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq) AND w.depth < $1) SELECT w.* FROM w',
 				[2],
 			]);
 		});
@@ -965,7 +965,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				competing,
 			);
 			expect([compiled.sql, compiled.parameters]).toEqual([
-				'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.id, (SELECT count(*) FROM users) AS n FROM w',
+				'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE w.depth < $1) SELECT w.id, (SELECT count(*) FROM users) AS n FROM w',
 				[2],
 			]);
 		});
@@ -1007,7 +1007,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 					),
 				),
 			).toEqual({
-				sql: 'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq) AND EXISTS (SELECT 1 FROM users AS users_sq_1 WHERE users_sq_1.id = $2)',
+				sql: 'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE w.depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq) AND EXISTS (SELECT 1 FROM users AS users_sq_1 WHERE users_sq_1.id = $2)',
 				params: [2, 7],
 			});
 		});
@@ -1572,7 +1572,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 			defaultFilters: tables.defaultFilters,
 		});
 		expect([compiled.sql, compiled.parameters]).toEqual([
-			'WITH RECURSIVE w AS (SELECT posts.id FROM posts UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE users_sq.active = $2)',
+			'WITH RECURSIVE w AS (SELECT posts.id FROM posts UNION ALL SELECT w.id FROM w WHERE w.depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE users_sq.active = $2)',
 			[2, true],
 		]);
 	});

@@ -4,7 +4,12 @@ import type {
 	StatementSync,
 } from 'node:sqlite';
 import type { resultProjectionFor } from '@dbsp/adapter-pgsql/internal';
-import type { ColumnIR, TableIR } from '@dbsp/types';
+import type {
+	ColumnIR,
+	IncludePayloadShape,
+	ModelIR,
+	TableIR,
+} from '@dbsp/types';
 import { convertDeclaredNumericReadValue } from '@dbsp/types/internal';
 import { foldSqliteIdentifier } from './names.js';
 import {
@@ -26,6 +31,7 @@ export type SqliteReadOutput =
 			readonly column: ColumnIR;
 			readonly js?: ColumnIR['js'];
 			readonly sourceTable?: string;
+			readonly included?: SqliteIncludedRows;
 			readonly inlineJsonb?: true;
 			readonly computed?:
 				| 'json'
@@ -34,6 +40,42 @@ export type SqliteReadOutput =
 				| 'expression'
 				| 'window';
 	  });
+
+interface SqliteIncludedRows {
+	readonly table: string;
+	readonly fields: ReadonlyMap<
+		string,
+		{ column: ColumnIR; type: SqliteColumnType }
+	>;
+	readonly children: ReadonlyMap<string, SqliteIncludedRows>;
+}
+
+export function sqliteIncludedRows(
+	shape: IncludePayloadShape,
+	model: ModelIR,
+): SqliteIncludedRows {
+	const table = model.getTable(shape.table);
+	if (!table) throw new Error(`Missing SQLite include table "${shape.table}".`);
+	return {
+		table: table.name,
+		fields: new Map(
+			shape.columns.map(({ publicKey, logicalName }) => {
+				const column = table.columns.find(({ name }) => name === logicalName);
+				if (!column)
+					throw new Error(
+						`Missing SQLite include column "${table.name}.${logicalName}".`,
+					);
+				return [publicKey, { column, type: classifySqliteColumn(column) }];
+			}),
+		),
+		children: new Map(
+			shape.children.map((child) => [
+				child.publicKey,
+				sqliteIncludedRows(child, model),
+			]),
+		),
+	};
+}
 
 interface SqliteOutputLayout<
 	Column extends Pick<ColumnIR, 'name'>,
@@ -135,7 +177,7 @@ function readValue(
 	type: SqliteColumnType,
 	outputKey: string,
 	js: ColumnIR['js'],
-	value: SQLOutputValue,
+	value: unknown,
 	windowOutput = false,
 ): unknown {
 	if (value === null) return null;
@@ -221,6 +263,52 @@ function readValue(
 		default:
 			return value;
 	}
+}
+
+function includeStorageValue(value: unknown, type: SqliteColumnType): unknown {
+	if (type.kind === 'integer' && type.bits === 64 && typeof value === 'string')
+		return BigInt(value);
+	if (
+		(type.kind === 'integer' || type.kind === 'boolean') &&
+		typeof value === 'number' &&
+		Number.isSafeInteger(value)
+	)
+		return BigInt(value);
+	if (type.kind === 'bytes' && typeof value === 'string')
+		return Buffer.from(value, 'hex');
+	return value;
+}
+
+function decodeIncludedRows(
+	rows: unknown,
+	include: SqliteIncludedRows,
+): unknown[] {
+	if (!Array.isArray(rows))
+		throw new TypeError(`Invalid SQLite include rows for "${include.table}".`);
+	return rows.map((row: unknown) => {
+		if (!row || typeof row !== 'object' || Array.isArray(row))
+			throw new TypeError(
+				`Invalid SQLite include record for "${include.table}".`,
+			);
+		const record = row as Record<string, unknown>;
+		return Object.fromEntries([
+			...Array.from(include.fields, ([key, { column, type }]) => [
+				key,
+				readValue(
+					include.table,
+					column,
+					type,
+					key,
+					column.js,
+					includeStorageValue(record[key], type),
+				),
+			]),
+			...Array.from(include.children, ([key, child]) => [
+				key,
+				decodeIncludedRows(record[key], child),
+			]),
+		]);
+	});
 }
 
 export function verifySqliteStorage(
@@ -368,6 +456,7 @@ export function sqliteRowDecoder<T>(
 		column: item.column,
 		js: ('js' in item ? item.js : undefined) ?? item.column?.js,
 		sourceTable: 'sourceTable' in item ? item.sourceTable : undefined,
+		included: 'included' in item ? item.included : undefined,
 		type: item.column && classifySqliteColumn(item.column),
 		windowOutput: 'computed' in item && item.computed === 'window',
 	}));
@@ -383,20 +472,31 @@ export function sqliteRowDecoder<T>(
 		}
 		return Object.fromEntries(
 			decoders.map(
-				({ column, js, type, output, sourceTable, windowOutput }, index) => [
-					output,
-					column && type
-						? readValue(
-								sourceTable ?? projection.table.name,
-								column,
-								type,
-								output,
-								js,
-								row[index + prefix],
-								windowOutput,
-							)
-						: row[index + prefix],
-				],
+				(
+					{ column, js, type, output, sourceTable, included, windowOutput },
+					index,
+				) => {
+					const value: unknown = row[index + prefix];
+					if (included) {
+						if (typeof value !== 'string')
+							throw new TypeError(`Invalid SQLite include output "${output}".`);
+						return [output, decodeIncludedRows(JSON.parse(value), included)];
+					}
+					return [
+						output,
+						column && type
+							? readValue(
+									sourceTable ?? projection.table.name,
+									column,
+									type,
+									output,
+									js,
+									value,
+									windowOutput,
+								)
+							: value,
+					];
+				},
 			),
 		) as T;
 	};

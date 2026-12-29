@@ -35,6 +35,8 @@ import type {
 	QueryIntent,
 	RawCteIntent,
 	RecursivePlanReport,
+	ResolvedRange,
+	SelectExecution,
 	SimpleCteIntent,
 	UnnestCteIntent,
 } from '@dbsp/types';
@@ -1247,32 +1249,18 @@ function buildRawCte(
 	];
 	let stepAst = shiftedStepAst;
 	if (cte.maxDepth !== undefined) {
-		const depthColumn = cte.depthColumn ?? 'depth';
-		const execution = stepPlan.execution;
-		const ranges = execution
-			? [execution.rootRange, ...execution.joins.map(({ range }) => range)]
-			: [];
-		const recursiveRange = ranges.find(
-			({ source, table }) => source === 'local' && table === cte.name,
+		const recursiveRange = recursiveStepRange(
+			stepPlan,
+			baseCompiled,
+			stepProjectionRegistry,
 		);
-		const ambiguousDepth =
-			baseCompiled.projection.kind === 'known' &&
-			baseCompiled.projection.outputs.has(depthColumn) &&
-			ranges.some(
-				({ source, table }) =>
-					source === 'declared' &&
-					issuedStepDeps.declaredNames?.logicalColumn(table, depthColumn) !==
-						undefined,
-			);
 		allParams.push(cte.maxDepth);
 		stepAst = withDepthGuard(
 			shiftedStepAst,
-			depthColumn,
+			cte.depthColumn ?? 'depth',
 			allParams.length,
 			cte.name,
-			ambiguousDepth && recursiveRange
-				? queryLocal(recursiveRange.alias)
-				: undefined,
+			recursiveRange ? queryLocal(recursiveRange.alias) : undefined,
 		);
 	}
 	const stepSql = deparseQuoted(stepAst);
@@ -1306,6 +1294,39 @@ function buildRawCte(
 			preserveHydrationPlan: false,
 		}),
 	};
+}
+
+function recursiveStepRange(
+	plan: PlanReport,
+	anchor: ProjectionEnvelope,
+	bindings: CteProjectionRegistry,
+): ResolvedRange | undefined {
+	const execution = plan.execution;
+	if (!execution) return;
+	const isRecursive = (range: ResolvedRange) =>
+		range.source === 'local' &&
+		getRegisteredProjection(bindings, range.table) === anchor;
+	// A batch can use the spelling of a CTE without reading that binding.
+	if (
+		!(plan.executableIntent ?? plan.intent)?.batchValuesSource &&
+		isRecursive(execution.rootRange)
+	)
+		return execution.rootRange;
+	const join = execution.joins.find(
+		({ kind, range }) => kind !== 'values' && isRecursive(range),
+	);
+	if (join) return join.range;
+	const findJoinedInclude = (
+		includes: SelectExecution['includes'],
+	): ResolvedRange | undefined => {
+		for (const include of includes) {
+			if (include.strategy !== 'join') continue;
+			if (isRecursive(include.targetRange)) return include.targetRange;
+			const child = findJoinedInclude(include.children);
+			if (child) return child;
+		}
+	};
+	return findJoinedInclude(execution.includes);
 }
 
 /** AND `"depthColumn" < $paramNumber` into a step's WHERE, read from its tree. */

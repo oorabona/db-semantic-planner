@@ -63,6 +63,8 @@ export interface PlanDecision {
 		readonly relationPath?: string;
 		/** User-provided include alias (e.g., 'author' from .include('author')) */
 		readonly includeAlias?: string;
+		/** The requested include strategy preserved by an equivalent adapter choice. */
+		readonly includeEquivalentTo?: Exclude<IncludeStrategy, 'auto'>;
 		/** Foreign key column(s) for include-strategy (Phase 3) */
 		readonly foreignKey?: string | readonly string[];
 		/** Parent/source key override for include-strategy correlation */

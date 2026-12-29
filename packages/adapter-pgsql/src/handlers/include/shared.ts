@@ -4,9 +4,30 @@
  * Extracted from lateral.ts and json-agg.ts to eliminate FK direction duplication.
  */
 
-import { resolveJsonAggOrderKey, toColumnList } from '@dbsp/types';
+import {
+	type ResolvedIncludeNode,
+	resolveJsonAggOrderKey,
+	toColumnList,
+} from '@dbsp/types';
 import { isUniqueOrder } from '@dbsp/types/internal';
-import type { CompilerContext, Decision } from '../types.js';
+import { compileResolvedCondition } from '../../resolved-condition-compiler.js';
+import type { CompilerContext, CompilerState, Decision } from '../types.js';
+
+export function compileIncludeDefaultFilter(
+	include: ResolvedIncludeNode | undefined,
+	ctx: CompilerContext,
+	state: CompilerState,
+) {
+	if (!include?.defaultFilter) return;
+	const condition = compileResolvedCondition(include.defaultFilter, ctx, state);
+	return (
+		ctx.compilerDialect?.lowerPredicateBody?.(
+			include.targetRange,
+			condition,
+			state.parameters,
+		) ?? condition
+	);
+}
 
 export function includeRequestsWildcard(decision: Decision): boolean {
 	if (decision.emptyProjection) return false;
