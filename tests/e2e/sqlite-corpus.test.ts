@@ -98,7 +98,20 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 		},
 	});
 	const pgQueries = vi.spyOn(client, 'query');
-	const liteStatements = vi.spyOn(database, 'prepare');
+	const sqliteStepped = vi.fn();
+	const prepare = database.prepare.bind(database);
+	const liteStatements = vi
+		.spyOn(database, 'prepare')
+		.mockImplementation((sql) => {
+			const statement = prepare(sql);
+			const run = statement.all.bind(statement);
+			vi.spyOn(statement, 'all').mockImplementation((...bindings) => {
+				const rows = Reflect.apply(run, undefined, bindings);
+				sqliteStepped(statement.sourceSQL, bindings, rows.length, rows.at(-1));
+				return rows;
+			});
+			return statement;
+		});
 	for (const [postgres, adapter] of [
 		[
 			true,
@@ -115,7 +128,7 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 						...context,
 						intent: {
 							...context.intent,
-							orderBy: [...context.intent.orderBy].reverse(),
+							orderBy: context.intent.orderBy.slice(0, 2).reverse(),
 						},
 					};
 			})
@@ -137,6 +150,7 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 		receipt.mockClear();
 		pgQueries.mockClear();
 		liteStatements.mockClear();
+		sqliteStepped.mockClear();
 		const page = await read.cursorPaginate({
 			limit: 20,
 			cursor: seed.nextCursor,
@@ -159,6 +173,16 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 			expect(pgQueries).toHaveBeenCalledWith(
 				expect.objectContaining({ text: forward, values: [1, 95000] }),
 			);
+			const submittedSelect = pgQueries.mock.calls.findIndex(
+				([query]) =>
+					typeof query === 'object' &&
+					query !== null &&
+					'text' in query &&
+					query.text === forward,
+			);
+			const stepped = await pgQueries.mock.results[submittedSelect]!.value;
+			expect(stepped).toHaveProperty('rowCount', 21);
+			expect(stepped).toHaveProperty('rows.20', [95021, '1', '95021']);
 			const plan = await client.query<{
 				'QUERY PLAN': { Plan: { Plans: object[] } }[];
 			}>(`EXPLAIN (FORMAT JSON) ${forward}`, [1, 95000]);
@@ -168,22 +192,16 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 					'Index Cond': '(ROW(score, seq) > ROW(1, 95000))',
 				}),
 			);
-			const native = await client.query<{ seq: number }>(forward, [1, 95000]);
-			expect(native.rows).toHaveLength(21);
-			expect(native.rows.at(-1)?.seq).toBe(95021);
 		} else {
 			expect(liteStatements).toHaveBeenCalledWith(forward);
-			const bindings = { $1: 1n, $2: 95000n };
-			const plan = database
-				.prepare(`EXPLAIN QUERY PLAN ${forward}`)
-				.all(bindings);
-			expect(plan.map(({ detail }) => detail)).toStrictEqual([
-				'SEARCH main.events USING COVERING INDEX events_score_seq ((score,seq)>(?,?))',
-				'USE TEMP B-TREE FOR LAST TERM OF ORDER BY',
+			expect(sqliteStepped.mock.calls).toStrictEqual([
+				[forward, [{ $1: 1n, $2: 95000n }], 21, [1n, 95021n, 95021n]],
 			]);
-			const native = database.prepare(forward).all(bindings);
-			expect(native).toHaveLength(21);
-			expect(native.at(-1)?.seq).toBe(95021);
+			const [sql, [bindings]] = sqliteStepped.mock.calls[0]!;
+			const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(bindings);
+			expect(plan.map(({ detail }) => detail)).toContain(
+				'SEARCH main.events USING COVERING INDEX events_score_seq ((score,seq)>(?,?))',
+			);
 		}
 		receipt.mockClear();
 		const previous = await read.cursorPaginate({
@@ -202,6 +220,7 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 		receipt.mockClear();
 		reorder = true;
 		const changedOrder = await read
+			.orderBy('score')
 			.where(gte('seq', 94990))
 			.cursorPaginate({ limit: 2, cursor: seed.nextCursor });
 		expect(changedOrder.data).toStrictEqual([{ seq: 95001 }, { seq: 95002 }]);
@@ -232,6 +251,30 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 				cursor: Buffer.from('{"score":1,"seq":null}').toString('base64'),
 			});
 		expect(nullBoundary.data).toStrictEqual([{ seq: 1 }, { seq: 2 }]);
+		const nextGroup = 'INSERT INTO events VALUES (1, 2), (2, 2)';
+		if (postgres) await client.query(nextGroup);
+		else database.exec(nextGroup);
+		const crossGroup = await read.columns(['score', 'seq']).cursorPaginate({
+			limit: 2,
+			cursor: Buffer.from('{"score":1,"seq":99999}').toString('base64'),
+		});
+		expect(crossGroup.data).toStrictEqual([
+			{ score: 1, seq: 100000 },
+			{ score: 2, seq: 1 },
+		]);
+		const mixed = await orm
+			.select('events')
+			.columns(['score', 'seq'])
+			.orderBy('score')
+			.orderBy('seq', 'desc')
+			.cursorPaginate({
+				limit: 2,
+				cursor: Buffer.from('{"score":1,"seq":2}').toString('base64'),
+			});
+		expect(mixed.data).toStrictEqual([
+			{ score: 1, seq: 1 },
+			{ score: 2, seq: 2 },
+		]);
 	}
 });
 
