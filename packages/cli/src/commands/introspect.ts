@@ -88,6 +88,7 @@ async function introspectSqlite(
 		out,
 		generated.code,
 		{
+			path: file.path,
 			identity: file.identity,
 			message:
 				'The schema output refers to the input SQLite database. Choose a different --out file.',
@@ -96,7 +97,11 @@ async function introspectSqlite(
 	);
 	console.log(`✅ Generated schema: ${outPath}`);
 	console.log(`   Tables: ${observed.tables.size}`);
-	console.log(`   Relations: ${observed.relations.size}`);
+	const foreignKeys = [...observed.tables.values()].reduce(
+		(count, table) => count + table.foreignKeys.length,
+		0,
+	);
+	console.log(`   Foreign keys: ${foreignKeys}`);
 }
 
 export const introspectCommand = new Command('introspect')

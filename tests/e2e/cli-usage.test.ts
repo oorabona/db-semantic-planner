@@ -2424,6 +2424,7 @@ export function introspect(database, options) {
 			'recovered.ts',
 		]);
 		expect(exported.status, exported.stderr).toBe(0);
+		expect(exported.stdout).toContain('   Foreign keys: 1\n');
 		expect(
 			verifySqlite(directory, file, 0, ['--schema', 'recovered.ts']),
 		).toStrictEqual(clean);
@@ -2460,6 +2461,21 @@ export function introspect(database, options) {
 			expect(
 				await readFile(join(directory, 'physical', 'newly-recovered.ts')),
 			).toStrictEqual(await readFile(join(directory, 'recovered.ts')));
+		}
+		const variant = file.toLowerCase();
+		if (variant !== file && !existsSync(join(directory, variant))) {
+			const distinctPath = `${variant}-wal/recovered.ts`;
+			const distinct = execute(directory, [
+				'introspect',
+				'--db',
+				`sqlite:${file}`,
+				'--out',
+				distinctPath,
+			]);
+			expect(distinct.status, distinct.stderr).toBe(0);
+			expect(await readFile(join(directory, distinctPath))).toStrictEqual(
+				await readFile(join(directory, 'recovered.ts')),
+			);
 		}
 		const regenerated = execute(directory, [
 			'generate',
@@ -2710,6 +2726,81 @@ CREATE INDEX "main"."Item index" ON "Catalog" ("label");
 			...clean,
 			schemaTables: ['tasks'],
 			dbTables: ['tasks'],
+		});
+		const regenerated = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'recovered.ts',
+		]);
+		expect(
+			[regenerated.status, regenerated.stdout],
+			regenerated.stderr,
+		).toStrictEqual([0, `${ddl}\n`]);
+	}, 120_000);
+
+	it('recovers two foreign keys to the same table with their distinct actions', async () => {
+		const directory = await project();
+		const ddl = `CREATE TABLE "main"."Accounts" (
+  "id" INT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+);
+
+CREATE TABLE "main"."Audit" (
+  "id" INT NOT NULL,
+  "created_by" INT NOT NULL,
+  "approved_by" INT,
+  PRIMARY KEY ("id"),
+  FOREIGN KEY ("created_by") REFERENCES "Accounts" ("id") ON UPDATE CASCADE,
+  FOREIGN KEY ("approved_by") REFERENCES "Accounts" ("id") ON DELETE SET NULL,
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
+  CONSTRAINT "dbsp_created_by_type" CHECK ("created_by" IS NULL OR (typeof("created_by") = 'integer' AND "created_by" BETWEEN -2147483648 AND 2147483647)),
+  CONSTRAINT "dbsp_approved_by_type" CHECK ("approved_by" IS NULL OR (typeof("approved_by") = 'integer' AND "approved_by" BETWEEN -2147483648 AND 2147483647))
+);
+
+CREATE INDEX "main"."idx_Audit_approved_by" ON "Audit" ("approved_by");
+
+CREATE INDEX "main"."idx_Audit_created_by" ON "Audit" ("created_by");`;
+		await writeFile(
+			join(directory, 'audit.ts'),
+			`import { schema, ref } from '@dbsp/core';
+export default schema({
+	Accounts: { id: { type: 'int', primaryKey: true } },
+	Audit: {
+		id: { type: 'int', primaryKey: true },
+		created_by: ref('Accounts', { as: 'creator', inverse: 'created_audits', onUpdate: 'CASCADE' }),
+		approved_by: ref('Accounts', { as: 'approver', inverse: 'approved_audits', nullable: true, onDelete: 'SET NULL' }),
+	},
+});`,
+		);
+		const authored = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'audit.ts',
+		]);
+		expect(authored.status, authored.stderr).toBe(0);
+		sqliteFile(directory, 'audit.db', authored.stdout);
+		const exported = execute(directory, [
+			'introspect',
+			'--db',
+			'sqlite:audit.db',
+			'--out',
+			'recovered.ts',
+		]);
+		expect(exported.status, exported.stderr).toBe(0);
+		expect(exported.stdout).toContain('   Foreign keys: 2\n');
+		expect(
+			verifySqlite(directory, 'audit.db', 0, ['--schema', 'recovered.ts']),
+		).toStrictEqual({
+			...clean,
+			schemaTables: ['Accounts', 'Audit'],
+			dbTables: ['Accounts', 'Audit'],
 		});
 		const regenerated = execute(directory, [
 			'generate',

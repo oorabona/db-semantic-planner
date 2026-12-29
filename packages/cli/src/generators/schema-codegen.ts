@@ -346,6 +346,7 @@ function dbCasingWarnings(
 
 const sqliteTranslationAnswers: SchemaTranslationAnswers = {
 	checkRefusal: () => undefined,
+	unnamedForeignKeyIdentity: ({ columns }) => JSON.stringify(columns),
 	columnType: ({ originalDbType, originalDbTypeSchemaScope }, enums) => {
 		if (originalDbType === undefined) return {};
 		if (originalDbTypeSchemaScope === 'target') {

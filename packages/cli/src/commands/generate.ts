@@ -215,8 +215,10 @@ function outputDdl(
 		writeFileSync(outPath, content, 'utf-8');
 	} else {
 		const filename = output.endsWith('.sql') ? output : `${output}/schema.sql`;
+		const inputPath = resolve(sqliteSchemaPath);
 		outPath = writeSqliteOutput(filename, content, {
-			identity: statSync(resolve(sqliteSchemaPath), { bigint: true }),
+			path: inputPath,
+			identity: statSync(inputPath, { bigint: true }),
 			message:
 				'The DDL output refers to the input schema. Choose a different --out file.',
 		});

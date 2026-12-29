@@ -968,6 +968,8 @@ export interface SchemaTranslationAnswers {
 	readonly primaryKeyName?: (table: string) => string;
 	/** The name computed for the UNIQUE constraint of a `unique: true` column. */
 	readonly uniqueConstraintName?: (table: string, column: string) => string;
+	/** A seed for relation aliases when the catalogue has multiple unnamed keys to one table. */
+	readonly unnamedForeignKeyIdentity?: (key: ForeignKeyIR) => string;
 	/** Why the adapter cannot create this index, or nothing. */
 	readonly indexRefusal?: (table: string, index: IndexIR) => string | undefined;
 	/** How to declare the type of a column, with the enums that are declared. */
