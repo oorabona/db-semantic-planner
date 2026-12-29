@@ -56,7 +56,7 @@ npx dbsp generate ddl --schema ./dbsp.schema.ts -o ./generated
 | `dbsp verify` | Report schema drift against a live database. Ignore undeclared extensions and exit with code 1 on errors. |
 | `dbsp plan` | Prove and record a managed schema transition |
 | `dbsp apply [run-id]` | Persist-and-present or execute exactly one recorded plan |
-| `dbsp migrate <schema-file>` | Apply startup-safe changes on PostgreSQL. With a linked SQLite adapter, check `sqlite:<path>` by default and write with `--apply`. SQLite exits `0` for success or no drift, `2` with a plan, or `1` on failure. |
+| `dbsp migrate <schema-file>` | Apply startup-safe changes on PostgreSQL. |
 | `dbsp generate ddl` | Generate SQL CREATE TABLE statements for provisioning |
 | `dbsp introspect` | Generate schema.ts from database introspection |
 
@@ -66,12 +66,6 @@ The PostgreSQL REPL refuses a final mutation preceded by NQL bindings, as well a
 `INSERT FROM` and `UPSERT FROM`, before submitting SQL. Run these statements or
 programs with the ORM's `orm.nql` tag. Use a trailing `!` to confirm a supported
 standalone mutation in a connected REPL with execution enabled.
-
-With the project's linked SQLite adapter, `dbsp repl --db sqlite:team.db` opens
-an existing file for interactive NQL and single-statement SQLite SQL. Use
-`.exec on` to execute and a trailing `!` to confirm an NQL write. See the
-[interactive SQLite guide](../docs/guide/cli-usage.md#interactive-sqlite-queries).
-A literal `\n` can look like an escaped line break in a displayed SQLite value.
 
 ## Durable transition review
 

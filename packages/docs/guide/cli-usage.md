@@ -21,7 +21,7 @@ and maintenance of managed indexes. There is no migration-file `apply` or `rollb
 | `dbsp reconcile <run-id>` | Classify a previously recorded run against live state. |
 | `dbsp release <address>` | Release managed authority when its safety checks permit it. |
 | `dbsp preflight --reinitialize` | Check and explicitly reinitialize a managed ledger when allowed. |
-| `dbsp migrate <schema-file>` | Apply startup schema changes on PostgreSQL. With `sqlite:<path>`, check by default and apply with `--apply`. |
+| `dbsp migrate <schema-file>` | Apply startup schema changes on PostgreSQL. |
 
 ```bash
 dbsp plan ./schema.ts --db "$DATABASE_URL" --schema "$DBSP_SCHEMA"
@@ -253,50 +253,12 @@ outcome with its own exit code, listed by `dbsp migrate --help`; `no-drift` and
 `applied` exit 0. A command-line syntax error, such as a missing `--db`, exits 1
 like every `dbsp` command.
 
-With a linked SQLite adapter and Node 24.22.3 or later, pass `--db sqlite:<path>`.
-The command checks an existing file by default (`--check`). It exits `0` for no
-drift, `2` with a plan, or `1` on failure. Use `--apply` to recalculate and apply
-the plan against the current database. Apply can create a missing database, and
-exits `0` on success or `1` on failure. SQLite uses `main` and the names as written
-in the schema. `--format json` includes the outcome and exit code. Use `migrateSqlite`
-in application code when a change requires explicit destructive allowances or a
-migration callback.
-
 ## Other local tools
 
 `dbsp generate ddl` renders SQL for review or caller-owned execution. It is an
 explicitly unmanaged API: it does not connect to a database, claim ledger
 authority, or apply SQL. `dbsp repl`, `introspect`, and `verify` remain local
 exploration and validation tools.
-
-## Interactive SQLite queries
-
-With a built or linked SQLite adapter in your project and Node 24.22.3 or later,
-open the project Schema DSL in the terminal. The file selector opens an existing
-SQLite database. The dialect selector previews SQL without opening a file.
-
-```sh
-dbsp repl --db sqlite:team.db --schema dbsp.schema.ts
-dbsp repl --dialect sqlite --schema dbsp.schema.ts
-```
-
-Enter NQL to see its SQL. Type `.exec on` in a connected session or start with
-`--exec` to run it. A write in NQL also needs a trailing `!`. `.tables`, `.schema`
-and `.relations` describe the loaded Schema DSL. Use `.sql` or a leading `!` to
-send one native SQLite statement when execution is enabled. Pasted input stays
-in the editor until you press Enter. Submit a terminal command on its own. Use `.natural` to
-return to NQL from SQL mode. The terminal keeps the column names of an empty
-result, prints large SQLite integers with their exact digits, and displays blobs
-as SQLite hex literals. The SQLite terminal uses a plain table and shows line breaks
-inside a cell as escapes. Native SQL reports completion and displays the rows it
-returned. For an NQL program, the inspection views label SQL and parameters from
-the compiler's preview.
-
-Use `.quit` or Ctrl-C to leave. While a statement runs, the first Ctrl-C waits
-for it and discards queued input. A second Ctrl-C restores the terminal and ends the process. Reopen the
-database to check the outcome before retrying a write that had no result.
-SQLite applies each supported NQL program using the adapter's own transaction.
-Use the native SQLite shell for manual transactions or file import and export.
 
 ## Output
 
