@@ -678,10 +678,11 @@ the same ORM.
 Use `.asExpr()` to project one field from a declared table or a closed named read.
 An empty result gives `null`, and two or more rows raise error `21000`. For a
 lookup that intentionally selects the first match, specify an order and use
-`.limit(1)`. To return all matching rows, use a separate query. The same field
-body can supply the right operand of `eq` or `gt` in a read's root `WHERE`, or
-an output of a named INSERT or UPSERT source. Decimal scalar comparisons are
-refused. Use a typed named read to apply a decimal predicate to its output.
+`.limit(1)`. To return all matching rows, use a separate query. A scalar
+projection can also supply an output of a named INSERT or UPSERT source.
+To compare a scalar with `eq` or `gt` in a read's root `WHERE`, select one
+field explicitly and omit `offset()` from the body. Use a typed named read
+to apply a decimal predicate to its output.
 
 ```js
 import { createOrm, eq, outerRef, schema, subquery } from '@dbsp/core';

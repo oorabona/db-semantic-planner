@@ -6185,6 +6185,49 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 			params: sqlite ? [1n] : [1],
 		});
 		expect(await limited.all()).toStrictEqual([{ last: 3, n: 1n }]);
+		const limitedToTwo = departments
+			.where(eq('id', 1))
+			.columns([
+				orm
+					.select('employees')
+					.columns(['id'])
+					.orderBy('id', 'desc')
+					.limit(2)
+					.asExpr('last'),
+			]);
+		expect(limitedToTwo.dump()).toMatchObject({
+			sql: sqlite
+				? `SELECT ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" ORDER BY "employees"."id" DESC NULLS FIRST LIMIT 2')} AS "last" FROM "main"."departments" WHERE "departments"."id" = $1`
+				: 'SELECT (SELECT employees.id FROM pg_temp.employees ORDER BY employees.id DESC LIMIT 2) AS last FROM pg_temp.departments WHERE departments.id = $1',
+			params: sqlite ? [1n] : [1],
+		});
+		await expect(limitedToTwo.all()).rejects.toMatchObject({ code: '21000' });
+		const filtered = createOrm({
+			schema: schema(
+				{ departments: { id }, employees: { id, dep: 'integer' } },
+				undefined,
+				{ defaultFilters: { employees: eq('id', 2) } },
+			),
+			adapter,
+		});
+		const issued = filtered
+			.withoutDefaultFilters()
+			.select('departments')
+			.where(eq('id', 3))
+			.columns([
+				filtered
+					.select('employees')
+					.where(eq('dep', outerRef('id')))
+					.columns(['id'])
+					.asExpr('employee'),
+			]);
+		expect(issued.dump()).toMatchObject({
+			sql: sqlite
+				? `SELECT ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1 AND "employees"."dep" = "departments"."id"')} AS "employee" FROM "main"."departments" WHERE "departments"."id" = $2`
+				: 'SELECT (SELECT employees.id FROM pg_temp.employees WHERE employees.id = $1 AND employees.dep = departments.id) AS employee FROM pg_temp.departments WHERE departments.id = $2',
+			params: sqlite ? [2n, 3n] : [2, 3],
+		});
+		expect(await issued.all()).toStrictEqual([{ employee: 2 }]);
 		const offset = departments.where(eq('id', 1)).columns([
 			orm
 				.select('employees')
@@ -6336,14 +6379,34 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 		expect(await orm.select('snapshots').all()).toStrictEqual([
 			{ id: 99, amount: 99n },
 		]);
-		const missing = orm
+		if (sqlite) {
+			const mutation = orm
+				.update('snapshots')
+				.set({ amount: 12n })
+				.where(eq('id', subquery('snapshots').select('id')));
+			const prepare = vi.spyOn(database, 'prepare');
+			try {
+				await expect(mutation.execute()).rejects.toThrow(
+					'Scalar field subquery in this comparison in a SQLite read is not supported yet (#2222). Use an equality or greater-than comparison in a read’s root WHERE, or read the scalar separately.',
+				);
+				expect(prepare).not.toHaveBeenCalled();
+			} finally {
+				prepare.mockRestore();
+			}
+			expect(await orm.select('snapshots').all()).toStrictEqual([
+				{ id: 99, amount: 99n },
+			]);
+		}
+		const missingSource = orm
 			.withCte('keys')
 			.as(
 				departments
 					.where(eq('id', 2))
 					.columns([related().select('id').asExpr('id')]),
-			)
-			.query((q) => q.insert('generated').from('keys', { columns: ['id'] }));
+			);
+		const missing = missingSource.query((q) =>
+			q.insert('generated').from('keys', { columns: ['id'] }),
+		);
 		expect(missing.dump()).toMatchObject({
 			sql: sqlite
 				? `INSERT INTO "main"."generated" ("id") SELECT CASE WHEN "__dbsp_input"."id" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."id", 'id', 'integer', 'generated') ELSE "__dbsp_input"."id" END AS "id" FROM (WITH "keys" AS (SELECT ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."dep" = "departments"."id"')} AS "id" FROM "main"."departments" WHERE "departments"."id" = $1) SELECT "keys"."id" FROM "keys") AS "__dbsp_input"`
@@ -6351,6 +6414,22 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 			params: sqlite ? [2n] : [2],
 		});
 		await expect(missing.execute()).rejects.toThrow(
+			sqlite ? /omit the generated column/ : /violates not-null constraint/,
+		);
+		const missingUpsert = missingSource.query((q) =>
+			q
+				.upsert('generated')
+				.from('keys', { columns: ['id'] })
+				.onConflict(['id'])
+				.doNothing(),
+		);
+		expect(missingUpsert.dump()).toMatchObject({
+			sql: sqlite
+				? `INSERT INTO "main"."generated" ("id") SELECT CASE WHEN "__dbsp_input"."id" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."id", 'id', 'integer', 'generated') ELSE "__dbsp_input"."id" END AS "id" FROM (WITH "keys" AS (SELECT ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."dep" = "departments"."id"')} AS "id" FROM "main"."departments" WHERE "departments"."id" = $1) SELECT "keys"."id" FROM "keys") AS "__dbsp_input" WHERE 1 ON CONFLICT ("id") DO NOTHING`
+				: 'INSERT INTO pg_temp.generated (id) WITH keys AS (SELECT (SELECT employees.id FROM pg_temp.employees WHERE employees.dep = departments.id) AS id FROM pg_temp.departments WHERE departments.id = $1) SELECT keys.id FROM keys ON CONFLICT (id) DO NOTHING',
+			params: sqlite ? [2n] : [2],
+		});
+		await expect(missingUpsert.execute()).rejects.toThrow(
 			sqlite ? /omit the generated column/ : /violates not-null constraint/,
 		);
 		expect(await orm.select('generated').all()).toStrictEqual([]);

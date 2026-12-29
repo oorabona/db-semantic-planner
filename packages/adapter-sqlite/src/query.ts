@@ -532,7 +532,7 @@ function checkScalarRead(
 	const policy = getRelationalReadPolicy(intent);
 	if (policy && policy.model !== scope.model)
 		deferredRead(
-			'Aggregate scalar subquery from a different declaring model',
+			`${intent.select?.type === 'aggregate' ? 'Aggregate scalar' : 'Scalar field'} subquery from a different declaring model`,
 			'Build the body with the same ORM or use a detached subquery().',
 		);
 	const { rootRange, where } = execution;

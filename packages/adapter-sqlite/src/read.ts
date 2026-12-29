@@ -163,7 +163,7 @@ export function withSqliteReadOptions(
 					(type.kind === 'decimal' && target.requestedRead.decimal === 'bigint')
 				)
 					throw new TypeError(
-						`Invalid numeric read option for SQLite ${output.computed === 'window' ? 'window' : 'aggregate'} output "${output.output}".`,
+						`Invalid numeric read option for SQLite ${output.computed} output "${output.output}".`,
 					);
 			}
 			const js =
