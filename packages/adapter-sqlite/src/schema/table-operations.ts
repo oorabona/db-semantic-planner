@@ -191,6 +191,7 @@ function deleteDependencies(database: DatabaseSync, table: string): void {
 		UNION ALL SELECT 'temp', name, sql FROM temp.sqlite_schema WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE
 	`,
 	).all(table, table) as { scope: string; name: string; sql: string | null }[];
+	let updateTrigger: string | undefined;
 	for (const trigger of triggers) {
 		const owner =
 			trigger.sql && trigger.scope === 'temp'
@@ -202,6 +203,7 @@ function deleteDependencies(database: DatabaseSync, table: string): void {
 			throw new Error(
 				`SQLite cannot truncate ${quoteIdentifier(table)} with DELETE trigger ${quoteIdentifier(trigger.name)}. Use an explicit DELETE.`,
 			);
+		if (event.type === 'update') updateTrigger ??= trigger.name;
 	}
 	const tables = pragma<TableRow>(database, 'table_list');
 	if (!tables)
@@ -213,15 +215,18 @@ function deleteDependencies(database: DatabaseSync, table: string): void {
 			throw new Error(
 				`SQLite did not expose foreign keys of ${quoteIdentifier(name)}.`,
 			);
-		if (
-			keys.some(
-				(key) =>
-					sqliteName(key.table) === normalized &&
-					(sqliteName(name) !== normalized || key.on_delete === 'RESTRICT'),
-			)
-		)
+		const incoming = keys.filter((key) => sqliteName(key.table) === normalized);
+		if (incoming.length && sqliteName(name) !== normalized)
 			throw new Error(
 				`SQLite cannot truncate ${quoteIdentifier(table)} with a foreign key from ${quoteIdentifier(name)}. Use an explicit DELETE.`,
+			);
+		if (updateTrigger === undefined) continue;
+		const updateAction = incoming.find(
+			(key) => key.on_delete === 'SET NULL' || key.on_delete === 'SET DEFAULT',
+		);
+		if (updateAction)
+			throw new Error(
+				`SQLite cannot truncate ${quoteIdentifier(table)} because ON DELETE ${updateAction.on_delete} can fire UPDATE trigger ${quoteIdentifier(updateTrigger)}. Use an explicit DELETE.`,
 			);
 	}
 }

@@ -378,8 +378,12 @@ test('truncates and verifies SQLite nullability through table helpers', async ()
 		database.exec('INSERT INTO redundant (id, code) VALUES (1, NULL)'),
 	).toThrow('NOT NULL constraint failed');
 	await expect(orm.tables.related.truncate()).rejects.toThrow(
-		'foreign key from "related"',
+		'FOREIGN KEY constraint failed',
 	);
+	expect(await orm.select('related').orderBy('id').all()).toStrictEqual([
+		{ id: 1, owner: null },
+		{ id: 2, owner: 1 },
+	]);
 	await expect(orders.vacuum()).rejects.toThrow('Use executeRaw() with VACUUM');
 	await expect(orders.truncate({ cascade: true })).rejects.toThrow(
 		'explicit DELETE',
@@ -430,6 +434,41 @@ test('truncates and verifies SQLite nullability through table helpers', async ()
 		{ id: 1, note: 'restarted', guarded: 'ok' },
 	]);
 });
+
+test.each(['SET NULL', 'SET DEFAULT'] as const)(
+	'refuses a self-referencing SQLite truncate with ON DELETE %s before an update can run',
+	async (action) => {
+		const { database, adapter, dispose } = await connectionFixture(
+			'direct',
+			(database) => {
+				database.exec(`CREATE TABLE employees (id INTEGER PRIMARY KEY, manager INTEGER REFERENCES employees(id) ON DELETE ${action});
+				CREATE TABLE audit (id INTEGER);
+				CREATE TRIGGER record_update AFTER UPDATE ON employees BEGIN INSERT INTO audit VALUES (new.id); END;
+				INSERT INTO employees VALUES (1, NULL), (2, 1);`);
+			},
+		);
+		onTestFinished(dispose);
+		const definition = schema({
+			employees: {
+				id: { type: 'integer', primaryKey: true },
+				manager: { type: 'integer', nullable: true },
+			},
+		});
+		const orm = createOrm({ schema: definition, adapter });
+		await expect(orm.tables.employees.truncate()).rejects.toThrow(
+			`ON DELETE ${action} can fire UPDATE trigger "record_update"`,
+		);
+		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+			{ id: 1, manager: null },
+			{ id: 2, manager: 1 },
+		]);
+		expect(database.prepare('SELECT id FROM audit').all()).toStrictEqual([]);
+		database.exec('DROP TRIGGER record_update');
+		await orm.tables.employees.truncate();
+		expect(await orm.select('employees').all()).toStrictEqual([]);
+		expect(database.prepare('SELECT id FROM audit').all()).toStrictEqual([]);
+	},
+);
 
 const rawTransactionEndings = [
 	{

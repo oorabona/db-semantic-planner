@@ -1725,7 +1725,7 @@ try {
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
-| `orm.tables.x.truncate()` | `TRUNCATE`, identity and cascade options | Clears an ordinary table in a writer transaction. Refuses cascading, DELETE triggers and incoming or self-RESTRICT foreign keys. `restartIdentity` resets AUTOINCREMENT. | Available for admitted tables |
+| `orm.tables.x.truncate()` | `TRUNCATE`, identity and cascade options | Clears an ordinary table in a writer transaction. Refuses cascading, incoming keys and DELETE triggers. A self-referencing `SET NULL` or `SET DEFAULT` requires explicit DELETE if an UPDATE trigger can fire. `restartIdentity` resets AUTOINCREMENT. | Available for admitted tables |
 | `orm.tables.x.vacuum()` | `VACUUM` / `VACUUM FULL`, optionally `ANALYZE` | Native `VACUUM` is file-scoped. `ANALYZE` or `PRAGMA optimize` covers planning statistics | File-level alternative, helper refused |
 | `orm.tables.x.storageSize()` | PostgreSQL relation size functions | Reports table and index B-tree bytes using DBSTAT. | Available when DBSTAT is accessible |
 | `orm.tables.x.alterColumn()` | `ALTER TABLE … ALTER COLUMN` | `setNotNull: true` or `false`. Use `migrateSqlite()` for other changes. | Available for nullability |

@@ -150,8 +150,10 @@ drop uses SQLite's identifier comparison. Drop the owning constraint to remove
 an implicit constraint index.
 
 `truncate()` clears an ordinary table in a write transaction. It refuses
-cascading, incoming foreign keys, self-referencing `ON DELETE RESTRICT` keys,
-and DELETE triggers on the table. `restartIdentity: true` resets its
+cascading, incoming foreign keys, and DELETE triggers on the table. A
+self-referencing `SET NULL` or `SET DEFAULT` requires explicit DELETE if the
+table has an UPDATE trigger. SQLite enforces the remaining column and foreign
+key constraints on the delete. `restartIdentity: true` resets its
 AUTOINCREMENT counter. `alterColumn()` supports `setNotNull: true` and
 `setNotNull: false`. Use `migrateSqlite()` for other column alterations.
 
