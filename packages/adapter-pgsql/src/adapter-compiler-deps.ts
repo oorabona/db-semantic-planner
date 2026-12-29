@@ -11,6 +11,7 @@ import type {
 	DialectCapabilities,
 	IncludePayloadShape,
 	ModelIR,
+	NqlBindingOutputSchema,
 	OutputDescriptor,
 	PlanReport,
 	RawCteIntent,
@@ -86,6 +87,11 @@ export interface AdapterCompilerDeps {
 	readonly scope?: QueryScope;
 	readonly bindingNames?: BindingNameRegistry;
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;
+	/** Output proof for named reads that originated in NQL. */
+	readonly nqlBindingOutputSchemas?: ReadonlyMap<
+		string,
+		NqlBindingOutputSchema
+	>;
 	/** The enclosing NQL bundle names fallback sources in the assembled tree. */
 	readonly deferWriteSourceNaming?: boolean;
 	/** The assembled recursive WITH supplies write-source type authority. */

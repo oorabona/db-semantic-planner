@@ -613,8 +613,11 @@ export interface IncludeStrategyDecision {
  */
 export interface CompilingAdapter extends BaseAdapter {
 	/** Validate the original NQL bundle and optionally return its normalized form. */
-	// biome-ignore lint/suspicious/noConfusingVoidType: An adapter may validate the bundle without replacing it.
-	validateNqlBundle?(bundle: CompiledNqlQuery): CompiledNqlQuery | void;
+	validateNqlBundle?(
+		bundle: CompiledNqlQuery,
+		options?: CompileOptions,
+		// biome-ignore lint/suspicious/noConfusingVoidType: An adapter may validate the bundle without replacing it.
+	): CompiledNqlQuery | void;
 	/** Check a program step's read shape before execution opens a transaction or runs hooks. */
 	preflightNqlProgramStep?(
 		bundle: CompiledNqlQuery,

@@ -19,6 +19,7 @@ import {
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	getRelationalReadPolicy,
+	includeStrategyOf,
 	isRewrittenSubqueryPredicate,
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
@@ -33,6 +34,7 @@ import {
 	isParamIntent,
 	type ModelIR,
 	NotYetSupportedError,
+	type NqlBindingOutputSchema,
 	type PlanReport,
 	type QueryIntent,
 	type RawCteIntent,
@@ -518,6 +520,23 @@ type ScalarReadOutput = Pick<
 	NamedReadOutput,
 	'column' | 'js' | 'inlineJsonb' | 'aggregateScalar'
 >;
+
+function recursiveBindingColumn(column: ColumnIR, output: string): ColumnIR {
+	if (
+		classifySqliteColumn(column).kind !== 'text' ||
+		unsupportedCollation(column.collation)
+	)
+		deferredRead(
+			'Recursive relation read of a non-text column from an NQL binding',
+			'Read the relation in a separate call.',
+		);
+	return {
+		name: output,
+		type: column.type,
+		originalDbType: 'text[]',
+		nullable: false,
+	};
+}
 
 function scalarFieldOutput(
 	intent: QueryIntent,
@@ -2497,6 +2516,10 @@ function prepareSqliteRead(
 		);
 	}
 	const local = execution?.rootRange.source === 'local';
+	const provenBindingIncludes =
+		local &&
+		deps.nqlBindingOutputSchemas?.get(plan.rootTable)?.relationFilters !==
+			undefined;
 	const binding = local
 		? (batchBindings.get(execution.rootRange.id) ??
 			bindings?.get(plan.rootTable))
@@ -2548,7 +2571,7 @@ function prepareSqliteRead(
 		throw new Error('Use forUpdate() without grouping or aggregates.');
 	if (requiresWriter && execution?.joins.length) deferredRead('Relation read');
 	if (execution?.includes.length) {
-		if (!ordinaryRead || local)
+		if ((!ordinaryRead || local) && !provenBindingIncludes)
 			deferredRead(
 				bindings ? 'Include in a named read' : 'Include in a composed read',
 				'Read the relation in a separate typed SELECT.',
@@ -2830,6 +2853,28 @@ function prepareSqliteRead(
 		},
 		dialect: {
 			...sqliteCompilerDialect,
+			recordBindingRelationColumn(output, fields) {
+				if (!fields.selectedColumn) return;
+				const related = deps.model.getTable(
+					fields.hops.at(-1)?.target ?? fields.targetTable,
+				);
+				if (!related) deferredRead('Scalar from an undeclared related table');
+				const declaration = columnFromTable(fields.selectedColumn, related);
+				if (fields.recursive)
+					checkRecursiveIncludeKey(
+						columnFromTable(fields.recursive.targetKeyColumn, related),
+						columnFromTable(fields.recursive.selfRefColumn, related),
+						typeof fields.relation === 'string'
+							? fields.relation
+							: fields.relation.join('.'),
+					);
+				scalars.set(
+					output,
+					fields.recursive
+						? { column: recursiveBindingColumn(declaration, output) }
+						: { column: { ...declaration, nullable: true } },
+				);
+			},
 			...(generalDistinctOn && { compileDistinctOnAlias: () => undefined }),
 			...(cursorRead && {
 				cursor: {
@@ -3411,13 +3456,21 @@ export function compileSqliteCteRead<T>(
 	adapter: Adapter,
 	options?: CompileOptions,
 	nql = false,
+	bindingSchemas?: ReadonlyMap<string, NqlBindingOutputSchema>,
 ): {
 	query: CompiledQuery<T>;
 	projection: SqliteReadProjection;
 	plan: PlanReport;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
-	const deps = compilerDeps(options);
+	const resolveIncludeStrategy = bindingSchemas
+		? includeStrategyOf(adapter)
+		: undefined;
+	const deps = {
+		...compilerDeps(options),
+		...(bindingSchemas && { nqlBindingOutputSchemas: bindingSchemas }),
+		...(resolveIncludeStrategy && { resolveIncludeStrategy }),
+	};
 	let plan: PlanReport | undefined;
 	const prepared = prepareSqliteNamedReads(deps, intent.ctes, {
 		recursiveAdapter: adapter,
