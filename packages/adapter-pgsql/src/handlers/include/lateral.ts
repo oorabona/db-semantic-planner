@@ -1,5 +1,4 @@
 import { andExpr } from '../../ast-helpers.js';
-import { compileResolvedCondition } from '../../resolved-condition-compiler.js';
 /**
  * LATERAL Include Strategy Handler
  *
@@ -43,6 +42,7 @@ import type {
 import { expressionQualifiedColumnRef } from '../types.js';
 import { buildKeyCorrelation } from '../where/exists.js';
 import {
+	compileIncludeDefaultFilter,
 	includeRequestsWildcard,
 	resolveIncludeOrder,
 	wildcardAliasColumns,
@@ -85,7 +85,7 @@ function buildLateralSubquery(
 	decision: Decision,
 	ctx: CompilerContext,
 	state: CompilerState,
-): Node {
+): SelectStmt {
 	const localTarget = resolveRelationTarget(
 		queryLocal(targetTable),
 		ctx,
@@ -114,12 +114,12 @@ function buildLateralSubquery(
 		ctx,
 	);
 
-	const defaultFilter = decision.resolvedInclude?.defaultFilter;
-	if (defaultFilter)
-		whereClause = andExpr(
-			whereClause,
-			compileResolvedCondition(defaultFilter, ctx, state),
-		);
+	const defaultFilter = compileIncludeDefaultFilter(
+		decision.resolvedInclude,
+		ctx,
+		state,
+	);
+	if (defaultFilter) whereClause = andExpr(whereClause, defaultFilter);
 
 	// Build target list
 	const targetList = buildLateralTargets(
@@ -149,7 +149,12 @@ function buildLateralSubquery(
 			),
 		);
 
-	const stmt: SelectStmt = {
+	const flatOrder =
+		decision.resolvedInclude?.outputMode === 'flat'
+			? ctx.compilerDialect?.includeFlat?.order
+			: undefined;
+	const flatOrderTable = flatOrder && ctx.model?.getTable(targetTable);
+	return {
 		targetList,
 		fromClause: [
 			sqlRangeVar(
@@ -162,21 +167,28 @@ function buildLateralSubquery(
 		],
 		whereClause,
 		...(limit !== undefined && {
-			sortClause: resolveIncludeOrder(decision, targetTable, ctx).entries.map(
-				(entry) =>
-					sortBy(
-						expressionQualifiedColumnRef(entry.field, innerAlias, ctx),
-						entry.direction,
-						entry.nulls,
-					),
-			),
+			sortClause: resolveIncludeOrder(
+				decision,
+				targetTable,
+				ctx,
+			).entries.flatMap((entry) => {
+				const sort = sortBy(
+					expressionQualifiedColumnRef(entry.field, innerAlias, ctx),
+					entry.direction,
+					entry.nulls,
+				);
+				const column = flatOrderTable?.columns.find(
+					({ name }) => name === entry.field,
+				);
+				return flatOrder && column && 'SortBy' in sort
+					? flatOrder(sort, column)
+					: [sort];
+			}),
 		}),
 		...(limit !== undefined && {
 			limitCount: { A_Const: { ival: { ival: limit } } },
 		}),
 	};
-
-	return { SelectStmt: stmt };
 }
 
 /**
@@ -284,8 +296,22 @@ function compileLateralCascade(
 		state,
 	);
 
-	// Build the JOIN LATERAL
-	const join = buildLateralJoin(subquery, lateralAlias);
+	const flatJoin =
+		decision.resolvedInclude?.outputMode === 'flat'
+			? scopedCtx.compilerDialect?.includeFlat?.join
+			: undefined;
+	const join = flatJoin
+		? flatJoin(
+				subquery,
+				lateralAlias,
+				toColumnList(ctx.model?.getTable(targetTable)?.primaryKey).map(
+					(field) => ({
+						inner: expressionQualifiedColumnRef(field, innerAlias, scopedCtx),
+						outer: expressionQualifiedColumnRef(field, lateralAlias, scopedCtx),
+					}),
+				),
+			)
+		: buildLateralJoin({ SelectStmt: subquery }, lateralAlias);
 	const joins: Node[] = [join];
 
 	// Build outer SELECT targets referencing the lateral alias

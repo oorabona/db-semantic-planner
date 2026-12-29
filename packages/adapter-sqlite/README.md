@@ -692,6 +692,11 @@ select roots. The generated schema adds an index on an ordinary foreign key
 such as `employees.departmentId`. Declare a composite index if a query also
 needs to satisfy frequent child filtering and ordering from that index.
 
+For a flat NQL include, `| limit employees 1` selects at most one related row
+per department. SQLite uses the declared primary key to join the selected
+rows, and preserves a parent with null child fields when no row matches.
+The outer `| order by` orders the returned rows.
+
 ```js
 import { createOrm, eq, ref, schema } from '@dbsp/core';
 import { createSqliteAdapter, generateDDL, openSqliteDatabase } from '@dbsp/adapter-sqlite';
@@ -721,6 +726,8 @@ try {
     })
     .all();
   console.log(JSON.stringify(rows)); // [{"id":1,"employees":[{"name":"Bea"}]},{"id":2,"employees":[]}]
+  const flat = await orm.nql`departments | select id, employees.* | limit employees 1 | order by id`.all();
+  console.log(JSON.stringify(flat.map(row => [row.id, row['employees.name']]))); // [[1,"Ada"],[2,null]]
 } finally {
   database.close();
 }
@@ -1622,6 +1629,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite's native materialization hints on a named SELECT or typed source | Available |
 | Authored `orm.recursive()` reads | `WITH RECURSIVE` with a caller-provided anchor and step | Native recursive UNION or UNION ALL with one direct recursive input, typed positional outputs and an optional int32 depth bound | Available for admitted arms and receivers |
 | Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads |
+| Flat NQL include with a per-parent limit | LEFT JOIN LATERAL with ordered child selection | Ordered selection of related primary keys followed by LEFT JOIN | Available on direct declared paths with non-null primary keys |
 | To-one LATERAL hint with equivalent JOIN output | LEFT JOIN LATERAL with dotted fields | LEFT JOIN preserves the root and dotted fields. A zero limit produces a null child | Available for equivalent to-one requests |
 | Recursive `.include()` on a self-reference | Correlated recursive CTE with an array of visited keys | Correlated recursive CTE with exact integer or binary text keys and typed JSON rows | Available in top-level typed `.all()` and `.first()` reads |
 | Many-to-many or authored `where` inside a JSON include | Shape-specific relation contracts and diagnostics | Shared refusals | Not yet |
