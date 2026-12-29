@@ -2319,46 +2319,49 @@ function refuseRankedWildcard(): never {
 }
 
 function checkSqliteRankedProjection(
-	select: QueryIntent['select'],
+	intent: QueryIntent,
 	hasColumn: (name: string) => boolean,
 ): void {
+	const { select } = intent;
 	if (!select || select.type === 'all') refuseRankedWildcard();
-	const fieldName = (name: string) => {
+	const checkField = (name: string) => {
 		if (name === '*' || (name.endsWith('.*') && !hasColumn(name)))
 			refuseRankedWildcard();
-		return name;
 	};
-	const names =
-		select.type === 'expressions'
-			? select.columns.map((expression) => {
-					if (expression.kind === 'star') refuseRankedWildcard();
-					if (expression.kind === 'columnAlias') {
-						fieldName(expression.column);
-						return expression.alias;
-					}
-					if (expression.kind === 'column' || expression.kind === 'ref') {
-						const field = fieldName(expression.column);
-						return 'as' in expression && typeof expression.as === 'string'
-							? expression.as
-							: field;
-					}
-					return 'as' in expression ? expression.as : undefined;
-				})
-			: (select.fields ?? []).map(fieldName);
-	if (!names.length && select.type !== 'aggregate') refuseRankedWildcard();
-	if (select.type === 'aggregate')
-		names.push(...select.aggregates.map(({ as }) => as));
-	const used = new Set<string>();
-	for (const name of names) {
-		if (typeof name !== 'string') continue;
-		const folded = foldSqliteIdentifier(name);
-		if (used.has(folded))
-			deferredRead(
-				`Output "${name}" collides after folding`,
-				'Choose distinctly spelled column aliases.',
-			);
-		used.add(folded);
+	if (select.type === 'expressions') {
+		if (!select.columns.length) refuseRankedWildcard();
+		for (const expression of select.columns) {
+			if (expression.kind === 'star') refuseRankedWildcard();
+			if (
+				expression.kind === 'column' ||
+				expression.kind === 'columnAlias' ||
+				expression.kind === 'ref'
+			)
+				checkField(expression.column);
+		}
+	} else {
+		if (select.type === 'fields' && select.fields.length === 0)
+			refuseRankedWildcard();
+		select.fields?.forEach(checkField);
 	}
+	const projectionSize = (input: QueryIntent['select']) => {
+		if (!input || input.type === 'all') return 0;
+		if (input.type === 'expressions') return input.columns.length;
+		return (
+			(input.fields?.length ?? 0) +
+			(input.type === 'aggregate' ? input.aggregates.length : 0)
+		);
+	};
+	// The shared compiler coalesces repeated requests. The rendered projection
+	// determines public labels, including unaliased references to qualified fields.
+	if (
+		projectionSize(select) !==
+		projectionSize(deduplicateRootProjection(intent)?.select)
+	)
+		deferredRead(
+			'Repeated projection in a composed ranked read',
+			'List each output once.',
+		);
 }
 
 function prepareSqliteRead(
@@ -2531,7 +2534,7 @@ function prepareSqliteRead(
 	}
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
 	if (namedRankOutputs) {
-		checkSqliteRankedProjection(intent.select, (name) => {
+		checkSqliteRankedProjection(intent, (name) => {
 			if (table.columns.some((column) => column.name === name)) return true;
 			for (const range of ranges.values()) {
 				const prefix = `${range.alias}.`;

@@ -7125,6 +7125,7 @@ async function rankedCompositionFixture() {
 
 it('composes ranked named producers and receivers with only public output columns', async () => {
 	const { client, database, definition } = await rankedCompositionFixture();
+	const prepares = vi.spyOn(database, 'prepare');
 	const outerOrder =
 		'"__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST, "__dbsp_ranked"."__dbsp_order_2" ASC NULLS LAST';
 	const rankEvents =
@@ -7140,6 +7141,8 @@ it('composes ranked named producers and receivers with only public output column
 		'WITH "__dbsp_order_values_" AS MATERIALIZED (SELECT "__DBSP_ORDER_VALUES"."amount" AS "__dbsp_order_value_3", "__DBSP_ORDER_VALUES"."team" AS "__dbsp_order_value_0", "__DBSP_ORDER_VALUES"."id" AS "__dbsp_order_value_1", "row_number"() OVER (ORDER BY "__DBSP_ORDER_VALUES"."id" ASC NULLS LAST) AS "__dbsp_order_value_2" FROM "__DBSP_ORDER_VALUES" WHERE "__DBSP_ORDER_VALUES"."team" <> $2)';
 	const sqliteWindowResult =
 		'SELECT "row_number"() OVER (PARTITION BY "__dbsp_order_values_"."__dbsp_order_value_0" ORDER BY "__dbsp_order_values_"."__dbsp_order_value_0" ASC NULLS LAST, "__dbsp_order_values_"."__dbsp_order_value_3" DESC NULLS FIRST, "__dbsp_order_values_"."__dbsp_order_value_1" ASC NULLS LAST) AS "__dbsp_rank", "__dbsp_order_values_"."__dbsp_order_value_0" AS "__dbsp_order_0", "__dbsp_order_values_"."__dbsp_order_value_3" AS "__dbsp_order_1", "__dbsp_order_values_"."__dbsp_order_value_1" AS "__dbsp_order_2", "__dbsp_order_values_"."__dbsp_order_value_0" AS "team", "__dbsp_order_values_"."__dbsp_order_value_1" AS "id", "__dbsp_order_values_"."__dbsp_order_value_2" AS "position" FROM "__dbsp_order_values_"';
+	const sqliteAggregate =
+		'WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "events"."team" AS "__dbsp_order_value_1", "count"(*) AS "__dbsp_order_value_0" FROM "main"."events" GROUP BY "events"."team") SELECT "row_number"() OVER (PARTITION BY "__dbsp_order_values"."__dbsp_order_value_1" ORDER BY "__dbsp_order_values"."__dbsp_order_value_1" ASC NULLS LAST) AS "__dbsp_rank", "__dbsp_order_values"."__dbsp_order_value_1" AS "__dbsp_order_0", "__dbsp_order_values"."__dbsp_order_value_0" AS "n" FROM "__dbsp_order_values"';
 	for (const [sqlite, adapter] of [
 		[
 			false,
@@ -7157,6 +7160,19 @@ it('composes ranked named producers and receivers with only public output column
 			.orderBy('amount', 'desc')
 			.orderBy('id');
 		const visible = columns.where(gt('amount', 1));
+		const aggregate = events
+			.columns([])
+			.groupBy(['team'])
+			.count({ as: 'n' })
+			.distinctOn('events.team')
+			.orderBy(exprRef('events.team'));
+		const qualified = events
+			.columns([exprRef('events.id'), exprRef('amount').as('events.id')])
+			.where(gte('amount', 5))
+			.distinctOn('events.team')
+			.orderBy(exprRef('events.team'))
+			.orderBy(exprRef('events.amount'), 'desc')
+			.orderBy(exprRef('events.id'));
 		const joined = events
 			.join('teams', { as: 'd', on: eq('events.team', exprRef('teams.id')) })
 			.columns([exprRef('events.id').as('id'), exprRef('d.label').as('label')])
@@ -7177,6 +7193,34 @@ it('composes ranked named producers and receivers with only public output column
 			.orderBy('amount', 'desc')
 			.orderBy('id');
 		for (const [query, sql, params, rows] of [
+			[
+				orm
+					.withCte('counts')
+					.as(aggregate)
+					.query((from) => from.select('counts').columns(['n']).orderBy('n')),
+				sqlite
+					? `WITH "counts" AS (${composedRankSql(sqliteAggregate, ['n'], '"__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST')}) SELECT "counts"."n" FROM "counts" ORDER BY "counts"."n" ASC NULLS LAST`
+					: 'WITH counts AS (SELECT DISTINCT ON (events.team) count(*) AS n FROM pg_temp.events GROUP BY events.team ORDER BY events.team ASC) SELECT counts.n FROM counts ORDER BY counts.n ASC',
+				[],
+				[{ n: 3n }, { n: 3n }, { n: 4n }],
+			],
+			[
+				orm
+					.withCte('winners')
+					.as(qualified)
+					.query((from) =>
+						from.select('winners').orderBy(exprRef('winners.events.id')),
+					),
+				sqlite
+					? `WITH "winners" AS (${composedRankSql(`${rankEvents}, "events"."id", "amount" AS "events.id" FROM "main"."events" WHERE "events"."amount" >= $1`, ['id', 'events.id'], outerOrder)}) SELECT "winners"."id", "winners"."events.id" FROM "winners" ORDER BY "winners"."events.id" ASC NULLS LAST`
+					: 'WITH winners AS (SELECT DISTINCT ON (events.team) events.id, amount AS "events.id" FROM pg_temp.events WHERE events.amount >= $1 ORDER BY events.team ASC, events.amount DESC, events.id ASC) SELECT winners.* FROM winners ORDER BY winners."events.id" ASC',
+				sqlite ? [5n] : [5],
+				[
+					{ id: 9, 'events.id': 9 },
+					{ id: 2, 'events.id': 12 },
+					{ id: 6, 'events.id': 20 },
+				],
+			],
 			[
 				orm
 					.withCte('winners')
@@ -7307,7 +7351,14 @@ it('composes ranked named producers and receivers with only public output column
 		] as const) {
 			const dump = query.dump();
 			expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
+			prepares.mockClear();
 			await expect(query.all()).resolves.toStrictEqual(rows);
+			if (sqlite)
+				expect(
+					prepares.mock.calls.filter(
+						([statement]) => statement !== 'PRAGMA encoding',
+					),
+				).toStrictEqual([[sql]]);
 		}
 	}
 });
@@ -7395,6 +7446,32 @@ it('preserves local ranks, global bounds and first-arm types when combining repr
 			{ team: 2, id: 4, exact: 9007199254740993n },
 			{ team: 3, id: 9, exact: 9007199254741001n },
 		]);
+		const twice = [
+			{ team: 1, id: 2, exact: 9007199254741004n },
+			{ team: 1, id: 2, exact: 9007199254741004n },
+			{ team: 2, id: 4, exact: 9007199254740993n },
+			{ team: 2, id: 4, exact: 9007199254740993n },
+		];
+		const identical = left.unionAll(left).orderBy([...ordered]);
+		const identicalDump = identical.dump();
+		expect([identicalDump.sql, identicalDump.params]).toStrictEqual([
+			`${leftSql} UNION ALL ${leftSql.replace('$1', '$2')} ORDER BY ${order}`,
+			sqlite ? [1n, 1n] : [1, 1],
+		]);
+		await expect(identical.all()).resolves.toStrictEqual(twice);
+		const nested = combined
+			.limit(2)
+			.unionAll(left)
+			.orderBy([...ordered]);
+		const nestedDump = nested.dump();
+		const inner = sqlite
+			? `SELECT "__dbsp_operand".* FROM (${combinedSql} LIMIT 2) AS "__dbsp_operand"`
+			: `(${combinedSql} LIMIT 2)`;
+		expect([nestedDump.sql, nestedDump.params]).toStrictEqual([
+			`${inner} UNION ALL ${leftSql.replace('$1', '$3')} ORDER BY ${order}`,
+			sqlite ? [1n, 9n, 1n] : [1, 9, 1],
+		]);
+		await expect(nested.all()).resolves.toStrictEqual(twice);
 		const reversed = right.unionAll(left).dump();
 		expect([reversed.sql, reversed.params]).toStrictEqual([
 			`${rightSql.replace('$2', '$1')} UNION ALL ${leftSql.replace('$1', '$2')}`,

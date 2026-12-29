@@ -2921,7 +2921,7 @@ test('validates composed rank names, output shapes and owners before preparing S
 		[duplicate.unionAll(duplicate), 'collides after folding'],
 		[
 			ids.columns(['id', 'id']).distinctOn('id').unionAll(ids),
-			'collides after folding',
+			'Repeated projection in a composed ranked read',
 		],
 		[unnamed.unionAll(unnamed), 'Unnamed expression in a composed ranked read'],
 		[
@@ -2929,7 +2929,12 @@ test('validates composed rank names, output shapes and owners before preparing S
 			'Remove the modifier or run that read separately',
 		],
 		[ranked.union(ids), forbiddenEquality],
+		[ids.union(ranked), forbiddenEquality],
 		[nestedEquality, forbiddenEquality],
+		[ids.unionAll(ranked).except(ids), forbiddenEquality],
+		[ranked.intersect(ids), forbiddenEquality],
+		[ids.intersectAll(ranked), forbiddenEquality],
+		[ranked.exceptAll(ids), forbiddenEquality],
 		[
 			ids.unionAll(foreign.select('nodes').columns(['id']).distinctOn('id')),
 			'Build all arms from the same ORM scope',
