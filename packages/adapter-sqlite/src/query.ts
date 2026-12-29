@@ -5,6 +5,7 @@ import {
 	type CursorOrder,
 	compileCteQueryEnvelope,
 	compileSelect,
+	deduplicateRootProjection,
 	defaultFkDerivation,
 	finalizeEnvelope,
 	funcCall,
@@ -335,6 +336,8 @@ type SubqueryScope = {
 	readonly depth: number;
 	readonly scalar: boolean;
 	readonly allowNestedPredicates?: boolean;
+	readonly scalarFieldComparison?: boolean;
+	readonly bindings?: ReadonlyMap<string, ReadBinding>;
 	readonly decimalReads?: boolean;
 	readonly upsertTarget?: string;
 	readonly computedRange?: ResolvedRange;
@@ -438,6 +441,7 @@ function checkPredicateSubquery(
 		...scope,
 		depth: scope.depth + 1,
 		scalar: scope.scalar && body.use === 'exists',
+		scalarFieldComparison: false,
 		computedRange: body.range,
 	};
 	const predicateRoot =
@@ -464,12 +468,78 @@ function checkPredicateSubquery(
 		);
 }
 
+type ScalarReadOutput = Pick<
+	NamedReadOutput,
+	'column' | 'js' | 'inlineJsonb' | 'aggregateScalar'
+>;
+
+function scalarFieldOutput(
+	intent: QueryIntent,
+	range: ResolvedRange,
+	resolveColumn: ResolveColumn,
+	bindings: SubqueryScope['bindings'],
+): ScalarReadOutput {
+	const selection = deduplicateRootProjection(intent)?.select;
+	const binding =
+		range.source === 'local' ? bindings?.get(range.table) : undefined;
+	const fields =
+		selection?.type === 'fields'
+			? selection.fields
+			: selection?.type === 'expressions'
+				? selection.columns.map((expression) => {
+						if (expression.kind === 'star') return '*';
+						if (
+							expression.kind === 'ref' ||
+							expression.kind === 'column' ||
+							expression.kind === 'columnAlias'
+						)
+							return expression.column;
+						return undefined;
+					})
+				: ['*'];
+	const [selectedField] = fields.length ? fields : ['*'];
+	const wildcard = selectedField === '*';
+	if (fields.length > 1 || (wildcard && binding?.outputs.size !== 1))
+		deferredRead(
+			'Scalar subquery without one known output',
+			'Select one field explicitly.',
+		);
+	const field = wildcard ? binding?.outputs.keys().next().value : selectedField;
+	if (field === undefined) return refuseScalarSubquery(selection?.type);
+	// The shared SELECT compiler qualifies ref expressions. Fields and column
+	// aliases already name one column of the inner range, including any dots.
+	let name = field;
+	if (
+		!wildcard &&
+		selection?.type === 'expressions' &&
+		selection.columns[0]?.kind === 'ref' &&
+		field.includes('.')
+	) {
+		const qualifier = [range.alias, range.table]
+			.filter((candidate) => field.startsWith(`${candidate}.`))
+			.sort((left, right) => right.length - left.length)[0];
+		if (qualifier === undefined)
+			deferredRead(
+				'Scalar projection of an enclosing field',
+				'Select a field from the inner read.',
+			);
+		name = field.slice(qualifier.length + 1);
+	}
+	const output = binding?.outputs.get(name);
+	const column = resolveColumn({ kind: 'column', range, column: name });
+	return {
+		column: { ...column, nullable: true },
+		...(output?.js && { js: output.js }),
+		...(output?.inlineJsonb && { inlineJsonb: true }),
+	};
+}
+
 function checkScalarRead(
 	select: ResolvedNestedSelect,
 	resolveColumn: ResolveColumn,
 	scope: SubqueryScope | undefined,
 	uncorrelated = false,
-): ColumnIR {
+): ScalarReadOutput {
 	if (!scope?.scalar)
 		deferredRead(
 			'Aggregate scalar subquery in this filter',
@@ -484,48 +554,51 @@ function checkScalarRead(
 	const policy = getRelationalReadPolicy(intent);
 	if (policy && policy.model !== scope.model)
 		deferredRead(
-			'Aggregate scalar subquery from a different declaring model',
+			`${intent.select?.type === 'aggregate' ? 'Aggregate scalar' : 'Scalar field'} subquery from a different declaring model`,
 			'Build the body with the same ORM or use a detached subquery().',
 		);
 	const { rootRange, where } = execution;
 	checkConflictRead(rootRange, scope);
-	if (intent.select?.type !== 'aggregate')
-		return refuseScalarSubquery(intent.select?.type);
-	const aggregate = intent.select.aggregates[0];
-	if (!aggregate || !sqliteAggregateName(aggregate.function))
-		return refuseScalarSubquery(intent.select?.type);
+	const selection = intent.select;
+	const aggregate =
+		selection?.type === 'aggregate' ? selection.aggregates[0] : undefined;
 	if (
-		intent.select.aggregates.length !== 1 ||
-		intent.select.fields?.length ||
-		aggregate.filter ||
+		selection?.type === 'aggregate' &&
+		(!aggregate || !sqliteAggregateName(aggregate.function))
+	)
+		return refuseScalarSubquery(selection.type);
+	if (
 		intent.groupBy?.length ||
 		intent.having ||
 		intent.distinct ||
 		intent.distinctOn?.length ||
-		intent.orderBy?.length ||
-		intent.limit !== undefined ||
-		intent.offset !== undefined ||
 		intent.lock ||
 		intent.countWrap ||
 		intent.existsWrap ||
 		execution.joins.length ||
-		execution.includes.length
+		execution.includes.length ||
+		intent.orderBy?.some(
+			({ expression }) =>
+				expression !== undefined &&
+				expression.kind !== 'ref' &&
+				expression.kind !== 'column',
+		) ||
+		(selection?.type === 'aggregate' &&
+			(selection.aggregates.length !== 1 ||
+				selection.fields?.length ||
+				aggregate?.filter ||
+				intent.orderBy?.length ||
+				intent.limit !== undefined ||
+				intent.offset !== undefined))
 	)
 		deferredRead(
-			'Aggregate scalar subquery with read modifiers',
-			'Use one ungrouped aggregate without read modifiers, or run the body separately.',
+			aggregate
+				? 'Aggregate scalar subquery with read modifiers'
+				: 'Scalar field subquery with unsupported read modifiers',
+			aggregate
+				? 'Use one ungrouped aggregate without read modifiers, or run the body separately.'
+				: 'Select one field from a simple read, or run the body separately.',
 		);
-	const field = aggregate.field ?? '*';
-	const qualifier = [rootRange.alias, rootRange.table].find((name) =>
-		field.startsWith(`${name}.`),
-	);
-	if (qualifier === undefined && field.includes('.'))
-		deferredRead(
-			'Aggregate scalar argument from an enclosing read',
-			'Qualify a column with the inner read’s table name or alias.',
-		);
-	const name =
-		qualifier === undefined ? field : field.slice(qualifier.length + 1);
 	const qualifiers = new Map<string, ResolvedRange>();
 	for (const enclosing of select.enclosing)
 		for (const range of enclosing) addQualifier(qualifiers, range);
@@ -549,6 +622,19 @@ function checkScalarRead(
 			scope.decimalWhere ?? scope.decimalReads,
 		);
 	}
+	if (!aggregate)
+		return scalarFieldOutput(intent, rootRange, resolveColumn, scope.bindings);
+	const field = aggregate.field ?? '*';
+	const qualifier = [rootRange.alias, rootRange.table].find((name) =>
+		field.startsWith(`${name}.`),
+	);
+	if (qualifier === undefined && field.includes('.'))
+		deferredRead(
+			'Aggregate scalar argument from an enclosing read',
+			'Qualify a column with the inner read’s table name or alias.',
+		);
+	const name =
+		qualifier === undefined ? field : field.slice(qualifier.length + 1);
 	const star = name === '*';
 	const compiled = sqliteAggregate(
 		funcCall(aggregate.function, star ? [] : [sqlColumnRef(queryLocal(name))], {
@@ -569,7 +655,7 @@ function checkScalarRead(
 			'Calculate the decimal aggregate in a separate read.',
 		);
 	if (!compiled) throw new Error('Missing SQLite scalar aggregate type.');
-	return compiled.result;
+	return { column: compiled.result, aggregateScalar: true };
 }
 
 function checkCondition(
@@ -808,9 +894,18 @@ function checkCondition(
 					operator === 'ilike'
 				)
 					refuseScalarExpression(right);
+				if (
+					right.select.intent.select?.type !== 'aggregate' &&
+					(!subqueries?.scalarFieldComparison ||
+						(operator !== 'eq' && operator !== 'gt'))
+				)
+					deferredRead(
+						'Scalar field subquery in this comparison',
+						'Use an equality or greater-than comparison in a read’s root WHERE, or read the scalar separately.',
+					);
 				checkColumnComparison(
 					declaration,
-					checkScalarRead(right.select, resolveColumn, subqueries),
+					checkScalarRead(right.select, resolveColumn, subqueries).column,
 					ordered,
 				);
 				return;
@@ -911,6 +1006,7 @@ function checkCondition(
 				...subqueries,
 				depth: subqueries.depth + 1,
 				scalar: false,
+				scalarFieldComparison: false,
 				allowNestedPredicates: isRewrittenSubqueryPredicate(condition),
 				computedRange: hop.to,
 			};
@@ -1118,6 +1214,8 @@ function checkReadConditions(
 		model,
 		depth: 0,
 		scalar: true,
+		scalarFieldComparison: true,
+		...(bindings && { bindings }),
 		recordComputedRange,
 		decimalReads,
 		decimalWhere,
@@ -1410,7 +1508,7 @@ function prepareReadTargets(
 	rootQualifier: string,
 	joined: boolean,
 	computed: ReturnType<typeof sqliteComputedRead>,
-	scalars: ReadonlyMap<string, ColumnIR>,
+	scalars: ReadonlyMap<string, ScalarReadOutput>,
 	windows: ReadonlyMap<string, WindowIntent>,
 	decimalReads: boolean,
 	parameters: unknown[],
@@ -1485,7 +1583,7 @@ function prepareReadTargets(
 				outputs.push({
 					kind: 'value',
 					output: item.name,
-					column: scalar,
+					...scalar,
 					computed: 'scalar',
 				});
 				return target;
@@ -2119,7 +2217,7 @@ function prepareSqliteRead(
 		decimalWhere,
 		bindings,
 	);
-	const scalars = new Map<string, ColumnIR>();
+	const scalars = new Map<string, ScalarReadOutput>();
 	const selected = targetIntent.select;
 	for (const { intentPath, select } of execution?.expressionSubqueries ?? []) {
 		const index = /^select\.columns\[(\d+)\]$/.exec(intentPath)?.[1];
@@ -2138,6 +2236,7 @@ function prepareSqliteRead(
 					model: deps.model,
 					depth: 0,
 					scalar: true,
+					...(bindings && { bindings }),
 					decimalReads,
 					decimalWhere,
 				},
@@ -2906,7 +3005,8 @@ export function prepareSqliteNamedReads(
 					{
 						decimalReads,
 						decimalWhere,
-						expandReceiverWildcard: read === receiver,
+						expandReceiverWildcard:
+							read === receiver || enclosingDialect !== undefined,
 					},
 				),
 		},

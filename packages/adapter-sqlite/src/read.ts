@@ -41,6 +41,7 @@ export type SqliteReadOutput =
 			readonly sourceTable?: string;
 			readonly included?: SqliteIncludedRows;
 			readonly inlineJsonb?: true;
+			readonly aggregateScalar?: true;
 			readonly computed?:
 				| 'json'
 				| 'aggregate'
@@ -166,7 +167,13 @@ export function withSqliteReadOptions(
 			const target = result.targets[index];
 			if (!target || 'range' in target)
 				throw new Error('Missing SQLite column read options.');
-			if (!target.requestedRead) return output;
+			if (
+				!target.requestedRead ||
+				(output.computed === 'scalar' &&
+					output.js &&
+					target.requestedRead.option !== 'written')
+			)
+				return output;
 			const type = classifySqliteColumn(output.column);
 			if (
 				(output.computed === 'aggregate' ||
@@ -180,7 +187,7 @@ export function withSqliteReadOptions(
 					(type.kind === 'decimal' && target.requestedRead.decimal === 'bigint')
 				)
 					throw new TypeError(
-						`Invalid numeric read option for SQLite ${output.computed === 'window' ? 'window' : 'aggregate'} output "${output.output}".`,
+						`Invalid numeric read option for SQLite ${output.aggregateScalar ? 'aggregate' : output.computed} output "${output.output}".`,
 					);
 			}
 			const js =

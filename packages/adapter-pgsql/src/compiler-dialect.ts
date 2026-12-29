@@ -1,6 +1,7 @@
 import type {
 	BatchValuesJoinPayload,
 	ColumnIR,
+	QueryIntent,
 	ResolvedColumnOperand,
 	ResolvedRange,
 } from '@dbsp/types';
@@ -65,6 +66,7 @@ export interface CompilerDialect {
 		node: Node,
 		operand: ResolvedColumnOperand,
 	) => void;
+	readonly lowerScalarSubquery?: (statement: Node, intent: QueryIntent) => Node;
 	readonly compileJsonOperator?: (
 		operator: string,
 		left: Node,

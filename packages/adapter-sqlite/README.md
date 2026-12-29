@@ -708,12 +708,48 @@ try {
 ```
 
 Use `existsSubquery()` for presence and `inSubquery()` for membership in `WHERE`.
-You can nest up to three subquery levels, including aggregate scalars. Select one
-declared column for membership and keep ordering and pagination out of its body. A NULL in the
-body can make negated membership unknown for a row with no match. Build issued
-bodies from the same ORM. SQLite takes the first row when a scalar subquery's
-body returns several. The adapter refuses nonaggregate scalar subqueries. Run
-a separate read when you need that scalar.
+You can nest up to three subquery levels. Select one declared column for membership
+and keep ordering and pagination out of its body. A NULL in the body can make
+negated membership unknown for a row with no match. Build issued bodies from
+the same ORM.
+
+## Read a scalar subquery
+
+Use `.asExpr()` to project one field from a declared table or a closed named read.
+An empty result gives `null`, and two or more rows raise error `21000`. For a
+lookup that intentionally selects the first match, specify an order and use
+`.limit(1)`. To return all matching rows, use a separate query. A scalar
+projection can also supply an output of a named INSERT or UPSERT source.
+Use `eq` or `gt` to compare a scalar in a read's root `WHERE`. The body can
+select one field explicitly or use a wildcard on a closed named read with one
+output. Pagination uses nonnegative integer literals. Use a typed named read
+to apply a decimal predicate to its output.
+
+```js
+import { createOrm, eq, outerRef, schema, subquery } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`
+    CREATE TABLE departments (id INTEGER PRIMARY KEY);
+    CREATE TABLE employees (id INTEGER PRIMARY KEY, department INTEGER, name TEXT);
+    INSERT INTO departments VALUES (1), (2);
+    INSERT INTO employees VALUES (1, 1, 'Bea');
+  `);
+  const definition = schema({
+    departments: { id: 'integer' },
+    employees: { id: 'integer', department: 'integer', name: 'text' },
+  });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const name = subquery('employees').select('name')
+    .where(eq('department', outerRef('id'))).asExpr('employee');
+  const rows = await orm.select('departments').columns(['id', name]).orderBy('id').all();
+  console.log(rows); // [{ id: 1, employee: 'Bea' }, { id: 2, employee: null }]
+} finally {
+  database.close();
+}
+```
 
 ## Group rows and compute aggregates
 
@@ -1318,7 +1354,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `existsSubquery`, `inSubquery`, `outerRef` | `EXISTS (SELECT …)` / `IN (SELECT …)` | Same forms over declared ranges with scope and typed parameter checks | Available by body |
 | Computed filters inside membership/presence queries | Computed predicates in correlated or detached subqueries | Typed scalar predicates on the body's own declared table, with ordinary column correlations | Available by body |
 | Computed membership/presence filters in writes | Computed predicates in mutation subqueries | Typed predicates on the body's declared table, with ordinary column correlations | Available in ordinary UPDATE and DELETE by body |
-| Scalar subqueries | Scalar aggregate or named `SELECT`. Multi-row scalar input can raise | Scoped aggregate reads. SQLite takes the first row of a general scalar query, so admitting one requires a cardinality proof or explicit enforcement | Aggregate scalar subset available |
+| Scalar subqueries | Scalar aggregate or one-column `SELECT`. More than one row raises `21000` | Scoped aggregates and one-field reads in typed projections, supported root comparisons and named write sources. Empty results yield NULL and multiple rows raise `21000` | Available for admitted positions |
 | `withCte()` and derived joins | `WITH name AS (SELECT …)` with CTE output names | Chains of typed named reads and sources, with qualified named outputs in ordinary INNER and LEFT JOINs | Available for admitted reads |
 | JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite's native materialization hints on a named SELECT or typed source | Available |
