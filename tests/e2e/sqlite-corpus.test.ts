@@ -6173,7 +6173,7 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 				orm
 					.select('employees')
 					.columns(['id'])
-					.orderBy('id', 'desc')
+					.orderBy(exprRef('employees.id'), 'desc')
 					.limit(1)
 					.asExpr('last'),
 				related().count().asExpr('n'),
@@ -6203,29 +6203,72 @@ it('matches guarded scalar reads and rejects partial named writes on both engine
 			params: sqlite ? [1n] : [1],
 		});
 		expect(await offset.all()).toStrictEqual([{ last: 3 }]);
-		const gtLookup = departments
-			.columns(['id'])
-			.where(lte('id', 2))
-			.where(gt('id', subquery('employees').where(eq('id', 2)).select('id')));
 		const eqLookup = departments
 			.columns(['id'])
 			.where(lte('id', 2))
 			.where(eq('id', subquery('employees').where(eq('id', 1)).select('id')));
-		for (const [query, operator, parameter, rows] of [
-			[eqLookup, '=', 1, [{ id: 1 }]],
-			[gtLookup, '>', 2, []],
+		expect(eqLookup.dump()).toMatchObject({
+			sql: sqlite
+				? `SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" <= $1 AND "departments"."id" = ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $2')}`
+				: 'SELECT departments.id FROM pg_temp.departments WHERE departments.id <= $1 AND departments.id = (SELECT employees.id FROM pg_temp.employees WHERE employees.id = $2)',
+			params: sqlite ? [2n, 1n] : [2, 1],
+		});
+		expect(await eqLookup.all()).toStrictEqual([{ id: 1 }]);
+		const gtLookup = orm
+			.withCte('criteria')
+			.fromUnnest(
+				{ id: [1, 2, 4], floor: [1, 9, 10] },
+				{ id: 'int4', floor: 'int4' },
+			)
+			.query((q) =>
+				q
+					.select('criteria')
+					.columns(['id'])
+					.where(
+						gt(
+							'floor',
+							subquery('employees')
+								.where(eq('id', outerRef('criteria.id')))
+								.select('dep'),
+						),
+					)
+					.orderBy('id'),
+			);
+		expect(gtLookup.dump()).toMatchObject({
+			sql: sqlite
+				? `WITH "criteria" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "floor" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") SELECT "criteria"."id" FROM "criteria" WHERE "criteria"."floor" > ${guard('dep', 'SELECT "employees"."dep" FROM "main"."employees" WHERE "employees"."id" = "criteria"."id"')} ORDER BY "criteria"."id" ASC NULLS LAST`
+				: 'WITH criteria AS (SELECT t.id AS id, t.floor AS floor FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS floor) AS t) SELECT criteria.id FROM criteria WHERE criteria.floor > (SELECT employees.dep FROM pg_temp.employees WHERE employees.id = criteria.id) ORDER BY criteria.id ASC',
+			params: sqlite
+				? ['[["1","1"],["2","9"],["4","10"]]']
+				: [
+						[1, 2, 4],
+						[1, 9, 10],
+					],
+		});
+		expect(await gtLookup.all()).toStrictEqual([{ id: 2 }]);
+		const dotted = orm.withCte('labeled').as(
+			orm
+				.select('employees')
+				.columns([exprRef('employees.id').as('pay.amount')])
+				.where(eq('id', 2)),
+		);
+		for (const [columns, pgProjection] of [
+			[['*'], 'labeled.*'],
+			[[], '*'],
 		] as const) {
-			expect(query.dump()).toMatchObject({
+			const closed = dotted.query((q) =>
+				q
+					.select('departments')
+					.where(eq('id', 1))
+					.columns([q.select('labeled').columns(columns).asExpr('amount')]),
+			);
+			expect(closed.dump()).toMatchObject({
 				sql: sqlite
-					? `SELECT "departments"."id" FROM "main"."departments" WHERE "departments"."id" <= $1 AND "departments"."id" ${operator} ${guard('id', 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $2')}`
-					: `SELECT departments.id FROM pg_temp.departments WHERE departments.id <= $1 AND departments.id ${operator} (SELECT employees.id FROM pg_temp.employees WHERE employees.id = $2)`,
-				params: sqlite
-					? parameter === 1
-						? [2n, 1n]
-						: [2n, 2n]
-					: [2, parameter],
+					? `WITH "labeled" AS (SELECT "employees"."id" AS "pay.amount" FROM "main"."employees" WHERE "employees"."id" = $1) SELECT ${guard('pay.amount', 'SELECT "labeled"."pay.amount" FROM "labeled"')} AS "amount" FROM "main"."departments" WHERE "departments"."id" = $2`
+					: `WITH labeled AS (SELECT employees.id AS "pay.amount" FROM pg_temp.employees WHERE employees.id = $1) SELECT (SELECT ${pgProjection} FROM labeled) AS amount FROM pg_temp.departments WHERE departments.id = $2`,
+				params: sqlite ? [2n, 1n] : [2, 1],
 			});
-			expect(await query.all()).toStrictEqual(rows);
+			expect(await closed.all()).toStrictEqual([{ amount: 2 }]);
 		}
 		const named = orm
 			.withCte('input')

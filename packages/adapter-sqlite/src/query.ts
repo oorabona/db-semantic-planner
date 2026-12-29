@@ -484,18 +484,19 @@ function scalarFieldOutput(
 						return undefined;
 					})
 				: ['*'];
-	if (fields.length !== 1 || (fields[0] === '*' && binding?.outputs.size !== 1))
+	const [selectedField] = fields.length ? fields : ['*'];
+	const wildcard = selectedField === '*';
+	if (fields.length > 1 || (wildcard && binding?.outputs.size !== 1))
 		deferredRead(
 			'Scalar subquery without one known output',
 			'Select one field explicitly.',
 		);
-	const field =
-		fields[0] === '*' ? binding?.outputs.keys().next().value : fields[0];
+	const field = wildcard ? binding?.outputs.keys().next().value : selectedField;
 	if (field === undefined) return refuseScalarSubquery(selection?.type);
-	const qualifier = [range.alias, range.table].find((name) =>
-		field.startsWith(`${name}.`),
-	);
-	if (qualifier === undefined && field.includes('.'))
+	const qualifier = wildcard
+		? undefined
+		: [range.alias, range.table].find((name) => field.startsWith(`${name}.`));
+	if (!wildcard && qualifier === undefined && field.includes('.'))
 		deferredRead(
 			'Scalar projection of an enclosing field',
 			'Select a field from the inner read.',
@@ -554,7 +555,12 @@ function checkScalarRead(
 		intent.existsWrap ||
 		execution.joins.length ||
 		execution.includes.length ||
-		intent.orderBy?.some(({ expression }) => expression !== undefined) ||
+		intent.orderBy?.some(
+			({ expression }) =>
+				expression !== undefined &&
+				expression.kind !== 'ref' &&
+				expression.kind !== 'column',
+		) ||
 		(selection?.type === 'aggregate' &&
 			(selection.aggregates.length !== 1 ||
 				selection.fields?.length ||
