@@ -78,6 +78,11 @@ export interface SqliteSchemaWarning {
 	readonly advisory?: true;
 }
 
+export interface SqliteIntrospectionOptions extends SqliteSchemaOptions {
+	/** Omit the adapter's recognized migration receipt inventory. */
+	readonly omitMigrationReceipts?: true;
+}
+
 export interface SqliteTableFacts {
 	readonly strict: boolean;
 	readonly withoutRowid: boolean;
@@ -114,6 +119,7 @@ const SAVEPOINT = 'dbsp_introspect_schema';
 export function introspect(
 	database: DatabaseSync,
 	options: SqliteSchemaOptions = {},
+	excludedTable?: () => string | undefined,
 ): SqliteIntrospectedModel {
 	requireMain(options);
 	const restoreDeferred =
@@ -126,7 +132,7 @@ export function introspect(
 	database.exec(`SAVEPOINT ${SAVEPOINT}`);
 	let result: SqliteIntrospectedModel;
 	try {
-		result = readCatalogue(database);
+		result = readCatalogue(database, excludedTable?.());
 		database.exec(`RELEASE ${SAVEPOINT}`);
 	} catch (error) {
 		const errors = [error];
@@ -188,7 +194,12 @@ export function pragma<Row>(
 	return undefined;
 }
 
-function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
+function readCatalogue(
+	database: DatabaseSync,
+	excludedTable?: string,
+): SqliteIntrospectedModel {
+	const excluded = (name: string) =>
+		excludedTable !== undefined && sqliteName(name) === excludedTable;
 	const objects: SqliteCatalogueObject[] = [];
 	const sql = new Map<string, string>();
 	for (const { type, name, tbl_name, sql: definition } of prepareSqliteMetadata(
@@ -204,6 +215,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 				'SQLite catalogue did not expose object names and owners',
 			);
 		}
+		if (excluded(tbl_name)) continue;
 		objects.push({ type, name, table: tbl_name });
 		if (typeof definition === 'string') sql.set(name, definition);
 	}
@@ -260,6 +272,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 		if (
 			table.type === 'view' ||
 			table.type === 'shadow' ||
+			excluded(table.name) ||
 			sqliteName(table.name).startsWith('sqlite_')
 		) {
 			continue;
@@ -305,14 +318,9 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 			warn(`Unsupported or unread SQLite table form: ${table.type}`);
 			continue;
 		}
-		if (facts.strict)
-			warn('This table is STRICT. dbsp leaves it STRICT.', undefined, true);
+		if (facts.strict) warn('This table is STRICT.', undefined, true);
 		if (facts.withoutRowid)
-			warn(
-				'This table is WITHOUT ROWID. dbsp leaves it WITHOUT ROWID.',
-				undefined,
-				true,
-			);
+			warn('This table is WITHOUT ROWID.', undefined, true);
 		let clauses: ReturnType<typeof readTableSql>;
 		try {
 			clauses = readTableSql(text);
@@ -354,7 +362,7 @@ function readCatalogue(database: DatabaseSync): SqliteIntrospectedModel {
 					? `This CHECK declares ON CONFLICT ${policy}. SQLite ignores it on CHECK constraints.`
 					: ignored === 'NULL'
 						? `This NULL clause declares ON CONFLICT ${policy}. SQLite ignores it on NULL clauses.`
-						: `This constraint uses ON CONFLICT ${policy}. dbsp leaves the policy in place.`,
+						: `This constraint uses ON CONFLICT ${policy}.`,
 				object,
 				true,
 			);

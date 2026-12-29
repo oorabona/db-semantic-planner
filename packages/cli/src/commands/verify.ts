@@ -12,9 +12,20 @@ import {
 	escapeDiagnosticText,
 } from '@dbsp/adapter-pgsql';
 import { Command } from 'commander';
-import { createDbConnection, redactDbUrl } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	redactDbUrl,
+	sqliteDatabasePath,
+} from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import { loadSchema } from '../utils/schema-loader.js';
+import {
+	observeSqliteSchema,
+	requireMainSchema,
+	requireSqliteCasing,
+	sqliteSchemaDiagnosticText,
+	sqliteSchemaRefusals,
+} from '../utils/sqlite-schema.js';
 import { formatVerifyResult, verifyFromDiff } from '../verifier.js';
 
 export const verifyCommand = new Command('verify')
@@ -23,8 +34,14 @@ export const verifyCommand = new Command('verify')
 		'-s, --schema <path>',
 		'Path to schema file (default: dbsp.schema.ts)',
 	)
-	.requiredOption('-d, --db <url>', 'Database connection URL (required)')
-	.option('--schema-name <name>', 'Database schema name (default: public)')
+	.requiredOption(
+		'-d, --db <url>',
+		'PostgreSQL connection URL or sqlite:<path> (required)',
+	)
+	.option(
+		'--schema-name <name>',
+		'Database schema name (default: public for PostgreSQL, main for SQLite)',
+	)
 	.option('--json', 'Output as JSON')
 	.action(
 		async (options: {
@@ -34,22 +51,78 @@ export const verifyCommand = new Command('verify')
 			json?: boolean;
 		}) => {
 			const schemaPath = options.schema ?? 'dbsp.schema.ts';
+			const sqlitePath = sqliteDatabasePath(options.db);
 
 			const redactedUrl = redactDbUrl(options.db);
 
 			if (!options.json) {
 				console.log(`🔍 Verifying schema: ${schemaPath}`);
 				console.log(`   Database: ${redactedUrl}`);
-				if (options.schemaName) {
-					console.log(`   Schema: ${escapeDiagnosticText(options.schemaName)}`);
+				const schemaName =
+					options.schemaName || (sqlitePath === undefined ? undefined : 'main');
+				if (schemaName !== undefined) {
+					console.log(`   Schema: ${escapeDiagnosticText(schemaName)}`);
 				}
 				console.log('');
 			}
 
 			try {
+				if (sqlitePath !== undefined) requireMainSchema(options.schemaName);
 				// Load schema from file → ModelIR
 				const loaded = await loadSchema(schemaPath);
 				const schemaModel = loaded.model;
+				if (sqlitePath !== undefined) {
+					requireSqliteCasing(loaded.dbCasing);
+					const { driver, observed } = await observeSqliteSchema(sqlitePath);
+					const diff = driver.compareSchemata(schemaModel, observed);
+					const refusals = sqliteSchemaRefusals(observed, diff.refusals);
+					const result = verifyFromDiff(
+						diff,
+						[...schemaModel.tables.keys()],
+						observed.objects
+							.filter(
+								({ type, name }) =>
+									type === 'table' && !name.toLowerCase().startsWith('sqlite_'),
+							)
+							.map(({ name }) => name),
+					);
+					result.valid = diff.changes.length === 0 && refusals.length === 0;
+					if (options.json) {
+						const { diff: _diff, ...jsonResult } = result;
+						printCliJson({
+							...jsonResult,
+							summary: diff.summary,
+							hasDestructive: diff.hasDestructive,
+							warnings: diff.warnings,
+							refusals,
+						});
+					} else {
+						if (refusals.length === 0 || result.issues.length > 0)
+							console.log(
+								formatVerifyResult(result, ({ message }) =>
+									message.replace(
+										/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+										escapeDiagnosticText,
+									),
+								),
+							);
+						for (const warning of diff.warnings.filter(
+							({ advisory }) => advisory,
+						))
+							console.warn(
+								`⚠️  ${escapeDiagnosticText(sqliteSchemaDiagnosticText(warning))}`,
+							);
+						if (refusals.length > 0) {
+							console.error('❌ SQLite schema comparison refused.');
+							for (const refusal of refusals)
+								console.error(
+									`   ${escapeDiagnosticText(sqliteSchemaDiagnosticText(refusal))}`,
+								);
+						}
+					}
+					process.exitCode = result.valid ? 0 : 1;
+					return;
+				}
 				const physical = createPgPhysicalModel({
 					mode: 'logical',
 					model: schemaModel,
@@ -112,7 +185,8 @@ export const verifyCommand = new Command('verify')
 				} else {
 					console.error(`❌ Error: ${message}`);
 				}
-				process.exit(1);
+				if (sqlitePath === undefined) process.exit(1);
+				else process.exitCode = 1;
 			}
 		},
 	);

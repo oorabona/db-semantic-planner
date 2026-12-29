@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
+	link,
 	mkdir,
 	mkdtemp,
 	readFile,
@@ -16,6 +17,11 @@ import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
 import { ref, schema } from '@dbsp/core';
 import pg, { Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+	introspect as introspectSqliteDatabase,
+	migrateSqlite,
+	openSqliteDatabase,
+} from '../../packages/adapter-sqlite/src/index.js';
 import {
 	createDbConnection,
 	type ExecutionResult,
@@ -2212,6 +2218,715 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		},
 		120_000,
 	);
+});
+
+describe('SQLite schema commands in dbsp', () => {
+	const definition = `import { schema, ref } from '@dbsp/core';
+export default schema({ Departments: { id: { type: 'integer', primaryKey: true }, title: 'text' }, Employees: { id: { type: 'integer', primaryKey: true }, displayName: 'text', departmentID: ref('Departments', { nullable: true }) } });`;
+	const expectedDdl = `CREATE TABLE "main"."Departments" (
+  "id" INT NOT NULL,
+  "title" TEXT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+);
+
+CREATE TABLE "main"."Employees" (
+  "id" INT NOT NULL,
+  "displayName" TEXT NOT NULL,
+  "departmentID" INT,
+  PRIMARY KEY ("id"),
+  FOREIGN KEY ("departmentID") REFERENCES "Departments" ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
+  CONSTRAINT "dbsp_departmentID_type" CHECK ("departmentID" IS NULL OR (typeof("departmentID") = 'integer' AND "departmentID" BETWEEN -2147483648 AND 2147483647))
+);
+
+CREATE INDEX "main"."idx_Employees_departmentID" ON "Employees" ("departmentID");`;
+	const tables = ['Departments', 'Employees'];
+	const noChanges = {
+		tables: { added: 0, dropped: 0 },
+		columns: { added: 0, dropped: 0, altered: 0 },
+		indexes: { added: 0, dropped: 0 },
+		constraints: { added: 0, dropped: 0, altered: 0 },
+	};
+	const clean = {
+		valid: true,
+		issues: [],
+		schemaTables: tables,
+		dbTables: tables,
+		summary: noChanges,
+		hasDestructive: false,
+		warnings: [],
+		refusals: [],
+	};
+	const adapterPath = join(repositoryRoot, 'packages', 'adapter-sqlite');
+	const adapterUrl = pathToFileURL(join(adapterPath, 'dist/index.js')).href;
+
+	async function project(instrumented = false) {
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		const local = join(directory, 'node_modules', '@dbsp', 'adapter-sqlite');
+		await mkdir(instrumented ? local : join(local, '..'), { recursive: true });
+		if (instrumented) {
+			await writeFile(join(local, 'package.json'), '{"main":"index.mjs"}');
+			await writeFile(
+				join(local, 'index.mjs'),
+				`
+import { appendFileSync } from 'node:fs';
+import * as sqlite from ${JSON.stringify(adapterUrl)};
+export const { compareSchemata, generateDDL } = sqlite;
+const note = (line) => appendFileSync('receipt.log', line + '\\n');
+export function openSqliteDatabase(uri) {
+	const database = sqlite.openSqliteDatabase(uri);
+	try { database.exec('CREATE TABLE guard_probe (id INT)'); }
+	catch (error) {
+		if (error.errcode !== 8) throw error;
+		note(new URL(uri).searchParams.get('mode') + ': read-only');
+	}
+	const close = database.close.bind(database);
+	database.close = () => { close(); note('closed'); };
+	return database;
+}
+export function introspect(database, options) {
+	note('observed');
+	return sqlite.introspect(database, options);
+}
+`,
+			);
+		} else {
+			await symlink(adapterPath, local, 'junction');
+		}
+		await writeFile(join(directory, 'dbsp.schema.ts'), definition);
+		return directory;
+	}
+
+	function sqliteFile(directory: string, name: string, sql: string): void {
+		const handle = new DatabaseSync(join(directory, name));
+		try {
+			handle.exec(sql);
+		} finally {
+			handle.close();
+		}
+	}
+
+	function verifySqlite(
+		directory: string,
+		file: string,
+		status = 0,
+		extra: string[] = [],
+	) {
+		const queried = execute(directory, [
+			'verify',
+			'--db',
+			`sqlite:${file}`,
+			'--json',
+			...extra,
+		]);
+		expect([queried.status, queried.stderr], queried.stdout).toStrictEqual([
+			status,
+			'',
+		]);
+		return JSON.parse(queried.stdout);
+	}
+
+	it('emits exact SQLite DDL and verifies the supported catalogue in one read-only observation', async () => {
+		const directory = await project(true);
+		const file = process.platform === 'win32' ? 'Team #%.db' : 'Team #?%.db';
+		const emitted = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+		]);
+		expect(emitted.status, emitted.stderr).toBe(0);
+		expect(emitted.stdout).toBe(`${expectedDdl}\n`);
+		const ddlFile = join(directory, 'written.sql');
+		const ordinaryAlias = join(directory, 'ordinary-alias.sql');
+		await writeFile(ddlFile, 'previous output\n'.repeat(100));
+		await link(ddlFile, ordinaryAlias);
+		const written = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema-name',
+			'main',
+			'--output',
+			'written.sql',
+		]);
+		expect(written.status, written.stderr).toBe(0);
+		expect(await readFile(ddlFile, 'utf8')).toBe(expectedDdl);
+		expect(await readFile(ordinaryAlias, 'utf8')).toBe(expectedDdl);
+		const schemaFile = join(directory, 'dbsp.schema.ts');
+		await link(schemaFile, join(directory, 'input-alias.sql'));
+		const inputAlias = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--out',
+			'input-alias.sql',
+		]);
+		expect([inputAlias.status, inputAlias.stderr]).toStrictEqual([
+			1,
+			'❌ The DDL output refers to the input schema. Choose a different --out file.\n',
+		]);
+		expect(await readFile(schemaFile, 'utf8')).toBe(definition);
+		const invalidSwitch = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--drop',
+			'--schema',
+			'absent.ts',
+		]);
+		expect([invalidSwitch.status, invalidSwitch.stderr]).toStrictEqual([
+			1,
+			'❌ SQLite DDL generation does not accept --drop or --postgresql-version.\n',
+		]);
+		sqliteFile(directory, file, emitted.stdout);
+		const source = join(directory, file);
+		const pristine = await readFile(source);
+		expect(verifySqlite(directory, file)).toStrictEqual(clean);
+		expect(await readFile(join(directory, 'receipt.log'), 'utf8')).toBe(
+			'ro: read-only\nobserved\nclosed\n',
+		);
+		await link(source, join(directory, 'alias.db'));
+		const alias = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			'alias.db',
+		]);
+		expect([alias.status, alias.stderr]).toStrictEqual([
+			1,
+			'❌ The schema output refers to the input SQLite database. Choose a different --out file.\n',
+		]);
+		expect(await readFile(source)).toStrictEqual(pristine);
+		const auxiliary = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			`${file}-wal`,
+		]);
+		expect([auxiliary.status, auxiliary.stderr]).toStrictEqual([
+			1,
+			'❌ The schema output refers to an auxiliary file of the input SQLite database. Choose a different --out file.\n',
+		]);
+		expect(existsSync(`${source}-wal`)).toBe(false);
+		const exported = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			'recovered.ts',
+		]);
+		expect(exported.status, exported.stderr).toBe(0);
+		expect(exported.stdout).toContain('   Foreign keys: 1\n');
+		expect(
+			verifySqlite(directory, file, 0, ['--schema', 'recovered.ts']),
+		).toStrictEqual(clean);
+		if (process.platform !== 'win32') {
+			const inside = join(directory, 'physical', 'inside');
+			await mkdir(inside, { recursive: true });
+			await symlink(inside, join(directory, 'reference'), 'dir');
+			const literalDdl = execute(directory, [
+				'generate',
+				'ddl',
+				'--dialect',
+				'sqlite',
+				'--out',
+				'reference/../placed.sql',
+			]);
+			expect(literalDdl.status, literalDdl.stderr).toBe(0);
+			expect(existsSync(join(directory, 'placed.sql'))).toBe(false);
+			expect(
+				await readFile(join(directory, 'physical', 'placed.sql'), 'utf8'),
+			).toBe(expectedDdl);
+			await symlink(
+				'newly-recovered.ts',
+				join(directory, 'physical', 'placed.ts'),
+			);
+			const placed = execute(directory, [
+				'introspect',
+				'--db',
+				`sqlite:${file}`,
+				'--out',
+				'reference/../placed.ts',
+			]);
+			expect(placed.status, placed.stderr).toBe(0);
+			expect(existsSync(join(directory, 'placed.ts'))).toBe(false);
+			expect(
+				await readFile(join(directory, 'physical', 'newly-recovered.ts')),
+			).toStrictEqual(await readFile(join(directory, 'recovered.ts')));
+		}
+		const variant = file.toLowerCase();
+		const databaseName = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			variant,
+		]);
+		expect([databaseName.status, databaseName.stderr]).toStrictEqual([
+			1,
+			'❌ The schema output refers to the input SQLite database. Choose a different --out file.\n',
+		]);
+		const auxiliaryName = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			`${variant}-WAL`,
+		]);
+		expect([auxiliaryName.status, auxiliaryName.stderr]).toStrictEqual([
+			1,
+			'❌ The schema output refers to an auxiliary file of the input SQLite database. Choose a different --out file.\n',
+		]);
+		expect(existsSync(join(directory, `${variant}-WAL`))).toBe(false);
+		expect(await readFile(source)).toStrictEqual(pristine);
+		const distinctPath = `exports/${variant}-WAL/recovered.ts`;
+		const distinct = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			distinctPath,
+		]);
+		expect(distinct.status, distinct.stderr).toBe(0);
+		expect(await readFile(join(directory, distinctPath))).toStrictEqual(
+			await readFile(join(directory, 'recovered.ts')),
+		);
+		const regenerated = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'recovered.ts',
+		]);
+		expect(
+			[regenerated.status, regenerated.stdout],
+			regenerated.stderr,
+		).toStrictEqual([0, `${expectedDdl}\n`]);
+		const missing = verifySqlite(directory, 'missing.db', 1);
+		expect(missing).toStrictEqual({
+			status: 'error',
+			error: 'unable to open database file',
+		});
+		expect(existsSync(join(directory, 'missing.db'))).toBe(false);
+	}, 120_000);
+
+	it('reports informational drift and an unread extra table without changing files', async () => {
+		const directory = await project(true);
+		const file = 'team.db';
+		sqliteFile(
+			directory,
+			file,
+			`${expectedDdl} ALTER TABLE Employees ADD COLUMN extra TEXT;`,
+		);
+		const drift = {
+			...clean,
+			valid: false,
+			issues: [
+				{
+					severity: 'info',
+					type: 'missing_column_in_schema',
+					table: 'Employees',
+					column: 'extra',
+					message: 'Drop column "extra"',
+				},
+			],
+			summary: { ...noChanges, columns: { added: 0, dropped: 1, altered: 0 } },
+			hasDestructive: true,
+		};
+		expect(verifySqlite(directory, file, 1)).toStrictEqual(drift);
+		sqliteFile(directory, file, 'CREATE TABLE Metadata (opaque HSTORE);');
+		const diagnostic = {
+			table: 'Metadata',
+			object: 'opaque',
+			reason: 'Unsupported declared SQLite type "HSTORE"',
+		};
+		expect(verifySqlite(directory, file, 1)).toStrictEqual({
+			...drift,
+			dbTables: [...tables, 'Metadata'],
+			warnings: [diagnostic],
+			refusals: [diagnostic],
+		});
+		const pristine = await readFile(join(directory, file));
+		await writeFile(join(directory, 'keep.ts'), 'keep this file\n');
+		const exported = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			'keep.ts',
+		]);
+		expect([exported.status, exported.stderr]).toStrictEqual([
+			1,
+			'❌ SQLite schema export refused.\n"Metadata"."opaque": Unsupported declared SQLite type "HSTORE"\n',
+		]);
+		expect(await readFile(join(directory, 'keep.ts'), 'utf8')).toBe(
+			'keep this file\n',
+		);
+		expect(await readFile(join(directory, file))).toStrictEqual(pristine);
+		expect(await readFile(join(directory, 'receipt.log'), 'utf8')).toBe(
+			'ro: read-only\nobserved\nclosed\n'.repeat(3),
+		);
+		sqliteFile(directory, file, 'ALTER TABLE Employees DROP COLUMN extra');
+		expect(
+			verifySqlite(directory, file, 1, ['--schema-name', 'main']),
+		).toStrictEqual({
+			...clean,
+			valid: false,
+			dbTables: [...tables, 'Metadata'],
+			warnings: [diagnostic],
+			refusals: [diagnostic],
+		});
+		sqliteFile(
+			directory,
+			'mixed.db',
+			'CREATE TABLE Departments (id INT PRIMARY KEY); CREATE TABLE Employees (department TEXT REFERENCES Departments(id) ON UPDATE CASCADE);',
+		);
+		const incompatible = execute(directory, [
+			'introspect',
+			'--db',
+			'sqlite:mixed.db',
+			'--out',
+			'keep.ts',
+		]);
+		expect([incompatible.status, incompatible.stderr]).toStrictEqual([
+			1,
+			'❌ SQLite table "Employees", "department": foreign-key columns need compatible SQLite storage encodings\n',
+		]);
+		expect(await readFile(join(directory, 'keep.ts'), 'utf8')).toBe(
+			'keep this file\n',
+		);
+	}, 120_000);
+
+	it('keeps native checks, index names and storage types in the recovered DSL', async () => {
+		const directory = await project();
+		sqliteFile(
+			directory,
+			'native.db',
+			`CREATE TABLE Catalog (id INTEGER PRIMARY KEY, label TEXT NOT NULL, payload BLOB, CONSTRAINT nonempty CHECK(label <> '')) STRICT;
+CREATE INDEX "Item index" ON Catalog (label);
+CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
+		);
+		const args = [
+			'introspect',
+			'--db',
+			'sqlite:native.db',
+			'--schema-name',
+			'main',
+			'--db-casing',
+			'preserve',
+		];
+		const withComments = execute(directory, [...args, '--out', 'recovered.ts']);
+		expect(withComments.status, withComments.stderr).toBe(0);
+		expect(withComments.stdout).toContain('"Catalog": This table is STRICT.');
+		const withoutComments = execute(directory, [
+			...args,
+			'--out',
+			'without-comments.ts',
+			'--no-db-type-comments',
+		]);
+		expect(withoutComments.status, withoutComments.stderr).toBe(0);
+		const withTypeComments = await readFile(
+			join(directory, 'recovered.ts'),
+			'utf8',
+		);
+		const withoutTypeComments = await readFile(
+			join(directory, 'without-comments.ts'),
+			'utf8',
+		);
+		expect(withTypeComments).not.toBe(withoutTypeComments);
+		expect(withoutTypeComments).toBe(
+			withTypeComments
+				.replace(' /* from: INTEGER */', '')
+				.replace(' /* from: TEXT */', '')
+				.replace(' /* from: BLOB */', ''),
+		);
+		const result = verifySqlite(directory, 'native.db', 1, [
+			'--schema',
+			'recovered.ts',
+		]);
+		expect(result).toStrictEqual({
+			valid: false,
+			issues: [
+				{
+					severity: 'warning',
+					type: 'missing_check_in_db',
+					table: 'Catalog',
+					message:
+						'Add CHECK constraint "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = \'integer\' AND "id" BETWEEN -2147483648 AND 2147483647))',
+				},
+				{
+					severity: 'warning',
+					type: 'missing_check_in_db',
+					table: 'Catalog',
+					message:
+						'Add CHECK constraint "dbsp_payload_type" CHECK ("payload" IS NULL OR (typeof("payload") = \'blob\'))',
+				},
+			],
+			schemaTables: ['Catalog'],
+			dbTables: ['Catalog'],
+			summary: {
+				...noChanges,
+				constraints: { added: 2, dropped: 0, altered: 0 },
+			},
+			hasDestructive: false,
+			warnings: [
+				{
+					table: 'Catalog',
+					reason: 'This table is STRICT.',
+					advisory: true,
+				},
+				{
+					table: 'Catalog',
+					object: 'id',
+					reason: 'This INTEGER PRIMARY KEY uses native rowid generation.',
+					advisory: true,
+				},
+			],
+			refusals: [],
+		});
+		expect(
+			verifySqlite(directory, 'native.db', 1, [
+				'--schema',
+				'without-comments.ts',
+			]),
+		).toStrictEqual(result);
+		const regenerated = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'recovered.ts',
+		]);
+		expect(
+			[regenerated.status, regenerated.stdout],
+			regenerated.stderr,
+		).toStrictEqual([
+			0,
+			`CREATE TABLE "main"."Catalog" (
+  "id" INT NOT NULL,
+  "label" TEXT NOT NULL,
+  "payload" BLOB,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "nonempty" CHECK (label <> ''),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
+  CONSTRAINT "dbsp_payload_type" CHECK ("payload" IS NULL OR (typeof("payload") = 'blob'))
+);
+
+CREATE INDEX "main"."Item index" ON "Catalog" ("label");
+`,
+		]);
+	}, 120_000);
+
+	it('round-trips a declared SQLite enum with its ordered labels', async () => {
+		const directory = await project();
+		const ddl = `CREATE TABLE "main"."tasks" (
+  "phase" TEXT NOT NULL,
+  CONSTRAINT "dbsp_enum:status:phase" CHECK ("phase" IN ('queued', 'done'))
+);`;
+		sqliteFile(directory, 'tasks.db', ddl);
+		const exported = execute(directory, [
+			'introspect',
+			'--db',
+			'sqlite:tasks.db',
+			'--out',
+			'recovered.ts',
+		]);
+		expect(exported.status, exported.stderr).toBe(0);
+		expect(
+			verifySqlite(directory, 'tasks.db', 0, ['--schema', 'recovered.ts']),
+		).toStrictEqual({
+			...clean,
+			schemaTables: ['tasks'],
+			dbTables: ['tasks'],
+		});
+		const regenerated = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'recovered.ts',
+		]);
+		expect(
+			[regenerated.status, regenerated.stdout],
+			regenerated.stderr,
+		).toStrictEqual([0, `${ddl}\n`]);
+	}, 120_000);
+
+	it('recovers two foreign keys to the same table with their distinct actions', async () => {
+		const directory = await project();
+		const ddl = `CREATE TABLE "main"."Accounts" (
+  "id" INT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+);
+
+CREATE TABLE "main"."Audit" (
+  "id" INT NOT NULL,
+  "created_by" INT NOT NULL,
+  "approved_by" INT,
+  PRIMARY KEY ("id"),
+  FOREIGN KEY ("created_by") REFERENCES "Accounts" ("id") ON UPDATE CASCADE,
+  FOREIGN KEY ("approved_by") REFERENCES "Accounts" ("id") ON DELETE SET NULL,
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
+  CONSTRAINT "dbsp_created_by_type" CHECK ("created_by" IS NULL OR (typeof("created_by") = 'integer' AND "created_by" BETWEEN -2147483648 AND 2147483647)),
+  CONSTRAINT "dbsp_approved_by_type" CHECK ("approved_by" IS NULL OR (typeof("approved_by") = 'integer' AND "approved_by" BETWEEN -2147483648 AND 2147483647))
+);
+
+CREATE INDEX "main"."idx_Audit_approved_by" ON "Audit" ("approved_by");
+
+CREATE INDEX "main"."idx_Audit_created_by" ON "Audit" ("created_by");`;
+		await writeFile(
+			join(directory, 'audit.ts'),
+			`import { schema, ref } from '@dbsp/core';
+export default schema({
+	Accounts: { id: { type: 'int', primaryKey: true } },
+	Audit: {
+		id: { type: 'int', primaryKey: true },
+		created_by: ref('Accounts', { as: 'creator', inverse: 'created_audits', onUpdate: 'CASCADE' }),
+		approved_by: ref('Accounts', { as: 'approver', inverse: 'approved_audits', nullable: true, onDelete: 'SET NULL' }),
+	},
+});`,
+		);
+		const authored = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'audit.ts',
+		]);
+		expect(authored.status, authored.stderr).toBe(0);
+		sqliteFile(directory, 'audit.db', authored.stdout);
+		const exported = execute(directory, [
+			'introspect',
+			'--db',
+			'sqlite:audit.db',
+			'--out',
+			'recovered.ts',
+		]);
+		expect(exported.status, exported.stderr).toBe(0);
+		expect(exported.stdout).toContain('   Foreign keys: 2\n');
+		expect(
+			verifySqlite(directory, 'audit.db', 0, ['--schema', 'recovered.ts']),
+		).toStrictEqual({
+			...clean,
+			schemaTables: ['Accounts', 'Audit'],
+			dbTables: ['Accounts', 'Audit'],
+		});
+		const regenerated = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'recovered.ts',
+		]);
+		expect(
+			[regenerated.status, regenerated.stdout],
+			regenerated.stderr,
+		).toStrictEqual([0, `${ddl}\n`]);
+	}, 120_000);
+
+	it('uses a migrated file with recognized receipts and refuses a conflicting address', async () => {
+		const directory = await project(true);
+		const definition = schema({
+			Items: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+		});
+		const migratedFile = join(directory, 'migrated.db');
+		const handle = openSqliteDatabase(migratedFile);
+		try {
+			const migrated = await migrateSqlite(handle, {
+				schema: definition,
+				steps: [
+					{
+						kind: 'once',
+						id: 'seed-data',
+						digest: 'first',
+						phase: 'after-generated-ddl',
+						apply: async (orm) => {
+							await orm
+								.insert('Items')
+								.values({ id: 1, label: 'First' })
+								.execute();
+						},
+					},
+				],
+			});
+			expect(migrated.applied).toStrictEqual([
+				'create_table:Items',
+				'application-step:seed-data',
+			]);
+			expect({
+				...handle.prepare('SELECT * FROM __dbsp_migration_steps').get(),
+			}).toStrictEqual({ id: 'seed-data', digest: 'first' });
+		} finally {
+			handle.close();
+		}
+		const original = await readFile(migratedFile);
+		const borrowed = new DatabaseSync(migratedFile, {
+			readOnly: true,
+			returnArrays: true,
+		});
+		try {
+			const observed = introspectSqliteDatabase(borrowed, {
+				omitMigrationReceipts: true,
+			});
+			expect([...observed.tables.keys()]).toStrictEqual(['Items']);
+		} finally {
+			borrowed.close();
+		}
+		const exported = execute(directory, [
+			'introspect',
+			'--db',
+			'sqlite:migrated.db',
+			'--out',
+			'migrated.ts',
+		]);
+		expect(exported.status, exported.stderr).toBe(0);
+		expect(
+			verifySqlite(directory, 'migrated.db', 0, ['--schema', 'migrated.ts']),
+		).toStrictEqual({ ...clean, schemaTables: ['Items'], dbTables: ['Items'] });
+		expect(await readFile(migratedFile)).toStrictEqual(original);
+		const exportFile = join(directory, 'migrated.ts');
+		const saved = await readFile(exportFile);
+		sqliteFile(
+			directory,
+			'conflicts.db',
+			'CREATE TABLE __dbsp_migration_steps (name TEXT NOT NULL);',
+		);
+		const refusal =
+			'SQLite "__dbsp_migration_steps" is reserved for migration receipts. Move the conflicting definition before migrating.';
+		expect(verifySqlite(directory, 'conflicts.db', 1)).toStrictEqual({
+			status: 'error',
+			error: refusal,
+		});
+		const rejected = execute(directory, [
+			'introspect',
+			'--db',
+			'sqlite:conflicts.db',
+			'--out',
+			'migrated.ts',
+		]);
+		expect([rejected.status, rejected.stderr]).toStrictEqual([
+			1,
+			`❌ ${refusal}\n`,
+		]);
+		expect(await readFile(exportFile)).toStrictEqual(saved);
+		expect(await readFile(join(directory, 'receipt.log'), 'utf8')).toBe(
+			'ro: read-only\nobserved\nclosed\n'.repeat(4),
+		);
+	}, 120_000);
 });
 
 describe('dbsp repl batch: the outcome of every statement', () => {

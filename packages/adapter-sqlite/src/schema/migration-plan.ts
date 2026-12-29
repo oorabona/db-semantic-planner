@@ -88,13 +88,14 @@ function mainAddress(name: string): string {
 }
 
 export function migrationObjects(database: DatabaseSync): CatalogObject[] {
-	return database
-		.prepare(`SELECT 'main' AS scope, type, name, tbl_name, sql
+	return prepareSqliteMetadata(
+		database,
+		`SELECT 'main' AS scope, type, name, tbl_name, sql
 		FROM main.sqlite_schema WHERE type IN ('table', 'index', 'view', 'trigger')
 		UNION ALL SELECT 'temp' AS scope, type, name, tbl_name, sql
 		FROM temp.sqlite_schema WHERE type IN ('view', 'trigger')
-		ORDER BY scope, type, name`)
-		.all() as unknown as CatalogObject[];
+		ORDER BY scope, type, name`,
+	).all() as unknown as CatalogObject[];
 }
 
 function fromNames<T extends { readonly name: string }>(

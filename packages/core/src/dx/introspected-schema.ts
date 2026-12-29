@@ -257,7 +257,11 @@ function hierarchyNames(
  * foreign key added later can take a name away from a relation, and never gives
  * that name to another one.
  */
-function allocateRelationNames(model: ModelIR, casing: DbCasing) {
+function allocateRelationNames(
+	model: ModelIR,
+	casing: DbCasing,
+	unnamedIdentity: SchemaTranslationAnswers['unnamedForeignKeyIdentity'],
+) {
 	type Claim = {
 		names: ReadonlySet<string>;
 		reserved: ReadonlySet<string>;
@@ -319,18 +323,23 @@ function allocateRelationNames(model: ModelIR, casing: DbCasing) {
 		const counts = new Map<string, number>();
 		const constraints = new Set(tableLevelForeignKeys(table));
 		for (const fk of table.foreignKeys) {
+			const { table: target, schema } = fk.references;
+			if (schema === undefined && scopes.has(target) && fk.columns.length > 0)
+				counts.set(target, (counts.get(target) ?? 0) + 1);
+		}
+		for (const fk of table.foreignKeys) {
 			if (fk.references.schema !== undefined) continue;
 			const target = scopes.get(fk.references.table);
 			const column = fk.columns[0];
 			if (!target || column === undefined) continue;
-			counts.set(
-				fk.references.table,
-				(counts.get(fk.references.table) ?? 0) + 1,
-			);
-			const constraint = readForeignKeyName(fk)?.name ?? fk.name;
+			const self = target === source;
+			const needsAlias = !self && (counts.get(target.name) ?? 0) > 1;
+			const constraint =
+				readForeignKeyName(fk)?.name ??
+				fk.name ??
+				(needsAlias ? unnamedIdentity?.(fk) : undefined);
 			const base = stemOf(column);
 			const stem = fk.columns.map(stemOf).join('_');
-			const self = target === source;
 			if (self && !constraints.has(fk)) {
 				const roles: HierarchyNames = hierarchyRoles(column);
 				names.set(fk, roles);
@@ -1118,7 +1127,11 @@ export function translateIntrospectedModel(
 		source,
 		(fk) => fk.period !== true && !unread.has(fk),
 	);
-	const relationNames = allocateRelationNames(model, casing);
+	const relationNames = allocateRelationNames(
+		model,
+		casing,
+		answers.unnamedForeignKeyIdentity,
+	);
 	const keep = <T>(
 		items: readonly T[],
 		refusal: (item: T) => NotExpressed | undefined,

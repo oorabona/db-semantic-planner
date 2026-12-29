@@ -9,6 +9,7 @@ export {
 export { generateDDL } from './schema/ddl.js';
 export type {
 	SqliteIntrospectedModel,
+	SqliteIntrospectionOptions,
 	SqliteSchemaWarning,
 	SqliteTableFacts,
 } from './schema/introspect.js';

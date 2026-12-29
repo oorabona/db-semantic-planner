@@ -63,6 +63,39 @@ Batch input takes NQL and the
 `.exit` or `.quit` commands. Schema default filters are omitted, as in the
 PostgreSQL REPL.
 
+### Generate and inspect schema from the CLI
+
+Use the same linked adapter to generate SQLite DDL, check an existing file for
+drift, or write a Schema DSL from its catalogue.
+
+```sh
+dbsp generate ddl --dialect sqlite --schema dbsp.schema.ts --out schema.sql
+dbsp verify --db sqlite:team.db --schema dbsp.schema.ts --json
+dbsp introspect --db sqlite:team.db --out recovered.schema.ts
+```
+
+These commands use physical names in `main`. Verification and introspection
+open the supplied file read-only. SQLite may use its usual WAL sidecars. Verify
+exits with status 1 for drift or for a catalogue refusal and reports both in its
+JSON result. A recognized SQLite migration receipt table stays out of the
+comparison and the recovered DSL. A conflicting object at that address stops
+the observation and returns a catalogue error.
+
+Choose an output path separate from the input schema, the database and its
+SQLite auxiliary files. Output paths follow the filesystem, including symlinks
+in parent paths.
+In the database directory, the database and auxiliary names are reserved
+regardless of letter case.
+
+Introspection recovers supported table declarations, including readable
+indexes, named checks and foreign key definitions. Views, triggers and the
+names of foreign key constraints are outside the DSL export. Use `verify` with
+the recovered schema to see differences before using it as a new declaration.
+DDL emission can add storage checks and lookup indexes or make primary key
+columns explicitly required. Native `STRICT` and `WITHOUT ROWID` options appear
+as catalogue diagnostics. Use `--no-db-type-comments` to omit the observed
+type declarations from the generated comments.
+
 Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
 file stays alongside the package. Node applications can use ESM `import`
 or CommonJS `require`.
@@ -1895,7 +1928,7 @@ try {
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
-| CLI generation, drift checks and migration commands | PostgreSQL-oriented dbsp CLI using public adapter/schema APIs | SQLite equivalents are available as package APIs for owned handles. Dedicated CLI admission, configuration and format support | CLI integration unavailable |
+| CLI generation, drift checks and migration commands | PostgreSQL-oriented dbsp CLI using public adapter/schema APIs | `generate ddl --dialect sqlite`, `verify --db sqlite:<path>` and `introspect --db sqlite:<path>` use the linked private adapter. Use `migrateSqlite` for migration. | Generation, verification and introspection available |
 | CLI export/import and REPL `COPY` | PostgreSQL `COPY`, CLI export and REPL execution | Validated file export/import using typed SQLite statements and a format parser. No PostgreSQL server `COPY` transport | Separate tool |
 
 ### PostgreSQL features and SQLite alternatives

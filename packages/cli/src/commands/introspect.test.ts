@@ -9,7 +9,8 @@ const mocks = vi.hoisted(() => ({
 	poolEnd: vi.fn(),
 }));
 
-vi.mock('../utils/db-utils.js', () => ({
+vi.mock('../utils/db-utils.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('../utils/db-utils.js')>()),
 	createDbConnection: (...args: unknown[]) => mocks.createDbConnection(...args),
 	redactDbUrl: (url: string) => url.replace(/:\/\/[^:]+:[^@]+@/, '://***:***@'),
 }));
