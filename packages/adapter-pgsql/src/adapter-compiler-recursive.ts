@@ -1200,6 +1200,7 @@ function buildRawCte(
 	// resolves an unqualified table of that name to it: the scope records the
 	// name so every declared scan of the anchor is checked against it.
 	const anchorScope = anchorDeps.scope ?? queryScope();
+	const authoredRead = anchorDeps.authoredRecursiveRead;
 	const baseCompiled = compileQueryEnvelope(
 		baseQuery,
 		options,
@@ -1211,6 +1212,7 @@ function buildRawCte(
 			},
 		},
 		registry,
+		authoredRead && ((report) => authoredRead.checkArm(cte, 'anchor', report)),
 	);
 	// The recursive name enters the step query with the anchor's projected
 	// labels. A name-only binding cannot safely resolve `chain.name`.
@@ -1235,6 +1237,7 @@ function buildRawCte(
 		getRegisteredProjection(stepProjectionRegistry, stepQuery.from) !==
 			undefined,
 	);
+	authoredRead?.checkArm(cte, 'step', stepPlan);
 	const rawStepCompiled = compileSelectEnvelope(
 		stepPlan,
 		options,
@@ -1281,7 +1284,12 @@ function buildRawCte(
 
 	const ast = commonTableExpression(
 		emittedBindName(queryLocal(cte.name)),
-		setOperationStatement('union', cte.unionAll === true, baseAst, stepAst),
+		setOperationStatement(
+			'union',
+			cte.unionAll === true,
+			authoredRead?.finishArms(cte, baseAst, stepAst) ?? baseAst,
+			stepAst,
+		),
 	);
 	const cteSql = deparseQuoted(ast);
 

@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import {
 	binaryExpr,
 	type CompilerDialect,
@@ -22,11 +21,10 @@ import type {
 } from '@dbsp/types';
 import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
 import { hasSqliteGroupingEquality } from './aggregate-read.js';
+import { compoundOutput, matchingCompoundType } from './compound-output.js';
 import { orderSqliteDecimal } from './decimal-read.js';
 import { foldSqliteIdentifier } from './names.js';
 import { checkComparison, compileSqliteRead, deferredRead } from './query.js';
-import { unsupportedCollation } from './schema/feature-admission.js';
-import { classifySqliteColumn } from './values/column-type.js';
 import { isWellFormedText } from './values/json.js';
 
 type Arm<T> = ReturnType<typeof compileSqliteRead<T>>;
@@ -53,20 +51,7 @@ function outputContracts({ ast, projection }: Arm<unknown>) {
 			);
 		}
 		names.add(output.output);
-		const type = classifySqliteColumn(output.column);
-		const js = output.js ?? output.column.js;
-		const read =
-			type.kind === 'decimal'
-				? (js ?? 'string')
-				: type.kind === 'integer' && type.bits === 64
-					? (js ?? 'bigint')
-					: undefined;
-		return {
-			output,
-			type,
-			read,
-			nonBinary: unsupportedCollation(output.column.collation),
-		};
+		return compoundOutput(output);
 	});
 }
 
@@ -388,12 +373,9 @@ export function compileSqliteSetOperation<T>(
 				'Set-operation arms with different numbers of outputs',
 				'Select the same number of named outputs in each arm.',
 			);
-		const mismatch = left.outputs.findIndex(({ type, read }, index) => {
-			const other = right.outputs[index];
-			return (
-				!other || !isDeepStrictEqual(type, other.type) || read !== other.read
-			);
-		});
+		const mismatch = left.outputs.findIndex(
+			(output, index) => !matchingCompoundType(output, right.outputs[index]),
+		);
 		if (mismatch !== -1)
 			return deferredRead(
 				`Set operation with incompatible storage or read options at output ${mismatch + 1}`,

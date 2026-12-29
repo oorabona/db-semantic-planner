@@ -21,6 +21,7 @@ import {
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import {
+	type Adapter,
 	type BatchValuesJoinPayload,
 	type ColumnIR,
 	type CompiledQuery,
@@ -31,6 +32,7 @@ import {
 	NotYetSupportedError,
 	type PlanReport,
 	type QueryIntent,
+	type RawCteIntent,
 	type ResolvedColumnOperand,
 	type ResolvedCondition,
 	type ResolvedExpression,
@@ -103,7 +105,11 @@ import {
 	refuseJsonDocumentComparison,
 	refuseListPredicate,
 } from './json-expressions.js';
-import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
+import {
+	foldSqliteIdentifier,
+	requireSqliteNestedOutputName,
+	sqliteDeclaredNames,
+} from './names.js';
 import { materializeSqliteOrdering, rankSqliteSelect } from './ranked-read.js';
 import {
 	resolveSqliteImplicitOutputs,
@@ -112,6 +118,14 @@ import {
 	sqliteIncludedRows,
 	withSqliteReadOptions,
 } from './read.js';
+import {
+	checkRecursiveIssuers,
+	checkRecursiveStep,
+	finishRecursiveArms,
+	isRecursiveInt32,
+	type RecursiveArm,
+	refuseRecursiveRead,
+} from './recursive-read.js';
 import {
 	checkSqliteCompileSchema,
 	checkSqliteExpressions,
@@ -1517,6 +1531,7 @@ function prepareReadTargets(
 	extractionType: (node: SqlNode) => 'jsonb' | 'text' | undefined,
 	checkGrouped?: CheckGrouped,
 	includeOutputs?: ReadonlyMap<string, NamedReadOutput>,
+	allowRecursiveLiteral = false,
 ) {
 	const outputs: SqliteReadOutput[] = [];
 	const targetList = (statement.targetList ?? []).map((target) => {
@@ -1525,6 +1540,19 @@ function prepareReadTargets(
 		const includeOutput = item.name && includeOutputs?.get(item.name);
 		if (includeOutput) {
 			outputs.push(includeOutput);
+			return target;
+		}
+		if (
+			allowRecursiveLiteral &&
+			item.name &&
+			isRecursiveInt32(literalValue(item.val))
+		) {
+			outputs.push({
+				kind: 'value',
+				output: item.name,
+				column: { name: item.name, type: 'integer', nullable: false },
+				computed: 'expression',
+			});
 			return target;
 		}
 		const assembly = lowerSqliteJsonAssembly(
@@ -2145,12 +2173,14 @@ function prepareSqliteRead(
 		decimalWhere = decimalReads,
 		ordinaryIncludes = false,
 		expandReceiverWildcard = false,
+		recursiveArm,
 		cursorRead,
 	}: {
 		readonly decimalReads?: boolean;
 		readonly decimalWhere?: boolean;
 		readonly ordinaryIncludes?: boolean;
 		readonly expandReceiverWildcard?: boolean;
+		readonly recursiveArm?: RecursiveArm;
 		readonly cursorRead?: CursorRead;
 	} = {},
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
@@ -2209,6 +2239,10 @@ function prepareSqliteRead(
 						(sqliteAggregateName(expression.name) !== undefined ||
 							jsonAssembly(expression.name)?.aggregate)),
 			));
+	if (recursiveArm === 'step' && (aggregateRead || windows.size))
+		refuseRecursiveRead(
+			'Apply grouping, aggregates and windows in the receiver of the recursive query.',
+		);
 	const generalDistinctOn =
 		distinctOn &&
 		(windows.size > 0 || aggregateRead || !!execution?.joins.length);
@@ -2363,6 +2397,12 @@ function prepareSqliteRead(
 				expression.kind !== 'aggregate' &&
 				expression.kind !== 'window' &&
 				!(closedReceiverStar && expression.kind === 'star') &&
+				!(
+					recursiveArm &&
+					expression.kind === 'literal' &&
+					expression.as &&
+					isRecursiveInt32(expression.value)
+				) &&
 				!isComputedReadIntent(expression) &&
 				expression.kind !== 'subquery' &&
 				!(
@@ -2727,6 +2767,7 @@ function prepareSqliteRead(
 					(node) => jsonExtraction.get(node)?.kind,
 					checkGrouped,
 					includeOutputs,
+					recursiveArm !== undefined,
 				);
 				projection = { table, outputs };
 				const { ordered, partition, privatePrefix } = lowerReadOrdering(
@@ -2918,6 +2959,7 @@ function readBinding(
 				'Give the expression a column alias.',
 			);
 		requireSqliteNamedColumn(output.output);
+		requireSqliteNestedOutputName(output.output);
 		const folded = foldSqliteIdentifier(output.output);
 		if (names.has(folded))
 			deferredRead(
@@ -2934,6 +2976,13 @@ function readBinding(
 			},
 		});
 	}
+	return readBindingFromOutputs(name, outputs);
+}
+
+function readBindingFromOutputs(
+	name: string,
+	outputs: ReadonlyMap<string, NamedReadOutput>,
+): ReadBinding {
 	return {
 		table: { name, columns: [...outputs.values()].map(({ column }) => column) },
 		outputs,
@@ -2942,6 +2991,7 @@ function readBinding(
 
 export function compileSqliteCteRead<T>(
 	intent: CteQueryIntent,
+	adapter: Adapter,
 	options?: CompileOptions,
 ): {
 	query: CompiledQuery<T>;
@@ -2949,7 +2999,9 @@ export function compileSqliteCteRead<T>(
 } {
 	checkSqliteCompileSchema(options?.schemaName);
 	const deps = compilerDeps(options);
-	const prepared = prepareSqliteNamedReads(deps, intent.ctes);
+	const prepared = prepareSqliteNamedReads(deps, intent.ctes, {
+		recursiveAdapter: adapter,
+	});
 	const envelope = compileCteQueryEnvelope<T>(
 		intent,
 		options,
@@ -2966,9 +3018,17 @@ export function compileSqliteCteRead<T>(
 export function prepareSqliteNamedReads(
 	deps: AdapterCompilerDeps,
 	ctes: CteQueryIntent['ctes'],
-	wildcardHint?: (name: string) => string | undefined,
-	decimalReads = true,
-	decimalWhere = decimalReads,
+	{
+		wildcardHint,
+		decimalReads = true,
+		decimalWhere = decimalReads,
+		recursiveAdapter,
+	}: {
+		wildcardHint?: (name: string) => string | undefined;
+		decimalReads?: boolean;
+		decimalWhere?: boolean;
+		recursiveAdapter?: Adapter;
+	} = {},
 ): {
 	deps: AdapterCompilerDeps;
 	checkPlan: (report: PlanReport, name: string | undefined) => void;
@@ -2976,7 +3036,6 @@ export function prepareSqliteNamedReads(
 } {
 	const names = new Set<string>();
 	for (const cte of ctes) {
-		if (cte.kind === 'rawCte') deferredRead('Authored recursive CTE');
 		const folded = foldSqliteIdentifier(cte.name);
 		if (names.has(folded))
 			deferredRead(
@@ -2985,6 +3044,16 @@ export function prepareSqliteNamedReads(
 			);
 		names.add(folded);
 		if (cte.kind === 'unnestCte') continue;
+		if (cte.kind === 'rawCte') {
+			if (!recursiveAdapter)
+				deferredRead(
+					'Authored recursive CTE in a write',
+					'Run the recursive read separately.',
+				);
+			checkRecursiveIssuers(cte, recursiveAdapter, deps.model);
+			checkSqliteReadWindows(cte.base, true);
+			continue;
+		}
 		const select = cte.query.select;
 		if (
 			!select ||
@@ -3001,11 +3070,62 @@ export function prepareSqliteNamedReads(
 	}
 	const bindings = new Map<string, ReadBinding>();
 	const producers = new Map<PlanReport, string>();
+	const recursiveArms = new Map<
+		PlanReport,
+		{ cte: RawCteIntent; arm: RecursiveArm }
+	>();
+	const armOutputs = new Map<
+		RawCteIntent,
+		Partial<Record<RecursiveArm, ReadBinding>>
+	>();
+	const checkNamedRead = (report: PlanReport) => {
+		if (report.intent?.lock)
+			deferredRead(
+				'Locking in a named read',
+				'Run the locking read separately.',
+			);
+		if (report.intent?.distinctOn?.length)
+			deferredRead(
+				'DISTINCT ON in a named read',
+				'Run the ranked read separately.',
+			);
+	};
 	let receiver: PlanReport | undefined;
 	let projection: SqliteReadProjection | undefined;
 	return {
 		deps: {
 			...deps,
+			...(recursiveAdapter && {
+				authoredRecursiveRead: {
+					checkArm(cte, arm, report) {
+						checkNamedRead(report);
+						if (arm === 'step') checkRecursiveStep(cte, report);
+						recursiveArms.set(report, { cte, arm });
+					},
+					finishArms(cte, anchor, step) {
+						const outputs = armOutputs.get(cte);
+						if (!outputs?.anchor || !outputs.step)
+							throw new Error('Missing compiled SQLite recursive outputs.');
+						const finished = finishRecursiveArms(
+							cte,
+							anchor,
+							step,
+							[...outputs.anchor.outputs.values()],
+							[...outputs.step.outputs.values()],
+						);
+						bindings.set(
+							cte.name,
+							readBindingFromOutputs(
+								cte.name,
+								new Map(
+									finished.outputs.map((output) => [output.output, output]),
+								),
+							),
+						);
+						return finished.anchor;
+					},
+				},
+			}),
 			compileUnnestSource(cte, parameter) {
 				const batch = sqliteUnnestBatch(cte);
 				try {
@@ -3037,13 +3157,39 @@ export function prepareSqliteNamedReads(
 					throw error;
 				}
 			},
-			prepareRead: (read, enclosingDialect) =>
-				prepareSqliteRead(
+			prepareRead: (read, enclosingDialect) => {
+				const recursive = recursiveArms.get(read);
+				return prepareSqliteRead(
 					read,
 					deps,
 					bindings,
-					producers.has(read) || read === receiver,
+					producers.has(read) || read === receiver || recursive !== undefined,
 					(result, statement) => {
+						if (recursive) {
+							const { cte, arm } = recursive;
+							const closed = readBinding(cte.name, result, statement);
+							const outputs = armOutputs.get(cte) ?? {};
+							outputs[arm] = closed;
+							armOutputs.set(cte, outputs);
+							if (arm === 'anchor') {
+								const possiblyNull = new Map(
+									// The anchor's JSON expression provenance describes only the seed.
+									[...closed.outputs].map(
+										([key, { inlineJsonb: _inlineJsonb, ...output }]) => [
+											key,
+											{
+												...output,
+												column: { ...output.column, nullable: true },
+											},
+										],
+									),
+								);
+								bindings.set(
+									cte.name,
+									readBindingFromOutputs(cte.name, possiblyNull),
+								);
+							}
+						}
 						const name = producers.get(read);
 						if (name !== undefined)
 							bindings.set(name, readBinding(name, result, statement));
@@ -3063,22 +3209,17 @@ export function prepareSqliteNamedReads(
 					{
 						decimalReads,
 						decimalWhere,
+						...(recursive && { recursiveArm: recursive.arm }),
 						expandReceiverWildcard:
-							read === receiver || enclosingDialect !== undefined,
+							read === receiver ||
+							recursive !== undefined ||
+							enclosingDialect !== undefined,
 					},
-				),
+				);
+			},
 		},
 		checkPlan(report: PlanReport, name: string | undefined) {
-			if (report.intent?.lock)
-				deferredRead(
-					'Locking in a named read',
-					'Run the locking read separately.',
-				);
-			if (report.intent?.distinctOn?.length)
-				deferredRead(
-					'DISTINCT ON in a named read',
-					'Run the ranked read separately.',
-				);
+			checkNamedRead(report);
 			if (name === undefined) {
 				receiver = report;
 			} else {

@@ -13,6 +13,7 @@ import type {
 	ModelIR,
 	OutputDescriptor,
 	PlanReport,
+	RawCteIntent,
 	ResolvedCondition,
 	ResolvedRange,
 	UnnestCteIntent,
@@ -50,6 +51,14 @@ export interface AdapterCompilerDeps {
 		readonly statement: Node;
 		readonly parameters: readonly unknown[];
 		readonly declaredOutputs: readonly OutputDescriptor[];
+	};
+	readonly authoredRecursiveRead?: {
+		checkArm(
+			cte: RawCteIntent,
+			arm: 'anchor' | 'step',
+			report: PlanReport,
+		): void;
+		finishArms(cte: RawCteIntent, anchor: Node, step: Node): Node;
 	};
 	readonly validateMutationWhere?: (
 		condition: ResolvedCondition,

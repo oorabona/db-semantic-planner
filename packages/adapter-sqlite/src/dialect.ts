@@ -24,7 +24,7 @@ import {
 	sqliteListPredicate,
 } from './json-predicates.js';
 import { prepareSqliteMetadata } from './metadata-statement.js';
-import { foldSqliteIdentifier } from './names.js';
+import { foldSqliteIdentifier, isSqliteBooleanIdentifier } from './names.js';
 import { classifySqliteColumn } from './values/column-type.js';
 import {
 	registerSqliteDecimalAggregates,
@@ -312,8 +312,10 @@ const lowerScalarSubquery: NonNullable<
 		intent.limit === 1
 	)
 		return statement;
-	const targets =
-		'SelectStmt' in statement ? statement.SelectStmt.targetList : undefined;
+	if (!('SelectStmt' in statement))
+		throw new Error('A SQLite scalar body must select one named column.');
+	const select = statement.SelectStmt;
+	const targets = select.targetList;
 	const node = targets?.length === 1 ? targets[0] : undefined;
 	const target = node && 'ResTarget' in node ? node.ResTarget : undefined;
 	const field =
@@ -323,17 +325,31 @@ const lowerScalarSubquery: NonNullable<
 	const name =
 		target?.name ??
 		(field && 'String' in field ? field.String.sval : undefined);
-	if (!name)
+	if (!target?.val || !name)
 		throw new Error('A SQLite scalar body must select one named column.');
 
-	const value = sqlColumnRef(queryLocal(name));
+	// SQLite can rename a Boolean label in a derived SELECT. The scalar guard
+	// owns the label on this internal target, including for a physical column.
+	const valueName = isSqliteBooleanIdentifier(name)
+		? '__dbsp_scalar_value'
+		: name;
+	const body =
+		valueName === name
+			? statement
+			: {
+					SelectStmt: {
+						...select,
+						targetList: [sqlResTarget(target.val, queryLocal(valueName))],
+					},
+				};
+	const value = sqlColumnRef(queryLocal(valueName));
 	const cardinality =
-		foldSqliteIdentifier(name) === '__dbsp_scalar_count'
+		foldSqliteIdentifier(valueName) === '__dbsp_scalar_count'
 			? '__dbsp_scalar_count_1'
 			: '__dbsp_scalar_count';
 	const capped = selectStmt({
 		targetList: [sqlResTarget(value)],
-		from: [{ RangeSubselect: { subquery: statement } }],
+		from: [{ RangeSubselect: { subquery: body } }],
 		limit: integerNode(2),
 	});
 	const counted = selectStmt({

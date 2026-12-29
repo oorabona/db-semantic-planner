@@ -17,7 +17,10 @@ import {
 	exactDecimalOperand,
 	fixedDecimalEqualityOperand,
 } from './decimal-read.js';
-import { foldSqliteIdentifier } from './names.js';
+import {
+	foldSqliteIdentifier,
+	requireSqliteNestedOutputName,
+} from './names.js';
 import { unsupportedCollation } from './schema/feature-admission.js';
 import {
 	classifySqliteColumn,
@@ -140,6 +143,7 @@ function sqliteJsonBatchSelect(
 	const input = queryLocal('__dbsp_batch_rows');
 	const row = sqlColumnRef(queryLocal('value'), input);
 	const targets = fields.map(({ column, type }, index) => {
+		requireSqliteNestedOutputName(column.name);
 		const cell = binaryExpr('->>', row, integerNode(index));
 		const value =
 			type.kind === 'integer' || type.kind === 'boolean'

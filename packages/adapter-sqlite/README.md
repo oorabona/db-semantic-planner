@@ -985,6 +985,9 @@ sources. List the output columns in SELECT producers. A receiver can read all
 columns of a closed binding. An earlier binding can supply an INNER or LEFT
 JOIN in a producer or receiver. Qualify projected columns from joined ranges.
 Use a separate statement for a locking read.
+Choose another output name for `true` or `false` in any casing. SQLite renames
+these labels when building a named relation. This applies to typed batch
+sources and to the anchor and step of a recursive read.
 
 `fromUnnest()` binds equal-length arrays with a declared scalar element type
 for each column. Empty typed arrays yield an empty source. Supply an explicit
@@ -1011,6 +1014,46 @@ try {
       .columns([exprRef('employees.id').as('id'), 'name', exprRef('s.priority').as('priority')]))
     .query((db) => db.select('labeled').orderBy('id')).all();
   console.log(JSON.stringify(rows)); // [{"id":2,"name":"Bea","priority":4}]
+} finally {
+  database.close();
+}
+```
+
+## Walk a hierarchy
+
+Use `orm.recursive()` with a named anchor and a step that reads the binding
+once in its `FROM` or through an INNER JOIN. Select matching named columns in
+both arms. To limit depth, seed an integer depth in the anchor, advance it in
+the step and pass a nonnegative signed 32-bit `maxDepth`. The guard compares
+the depth column from the recursive range. Order the final read where result
+order matters.
+
+`unionAll: false` deduplicates complete CTE rows using the same equality rules
+as `union()`. A node reached at two depths has two distinct rows. Apply
+grouping, DISTINCT, ordering and pagination to the receiver when they concern
+the completed walk. Use a separate typed read for includes.
+
+```js
+import { createOrm, eq, exprRef, literal, op, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`CREATE TABLE categories (id INTEGER PRIMARY KEY, parent INTEGER);
+    INSERT INTO categories VALUES (1, NULL), (2, 1), (3, 1), (4, 2);`);
+  const definition = schema({ categories: {
+    id: { type: 'integer', primaryKey: true },
+    parent: { type: 'integer', nullable: true },
+  } });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.recursive('tree', {
+    base: orm.select('categories').where(eq('id', 1)).columns(['id', literal(0).as('depth')]),
+    step: orm.select('categories').join('tree', {
+      as: 'previous', on: eq('categories.parent', exprRef('previous.id')),
+    }).columns([exprRef('categories.id').as('id'), op('+', exprRef('previous.depth'), literal(1)).as('depth')]),
+    maxDepth: 1,
+  }).columns(['id', 'depth']).orderBy('depth').orderBy('id').all();
+  console.log(JSON.stringify(rows)); // [{"id":1,"depth":0},{"id":2,"depth":1},{"id":3,"depth":1}]
 } finally {
   database.close();
 }
@@ -1371,7 +1414,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `withCte()` and derived joins | `WITH name AS (SELECT …)` with CTE output names | Chains of typed named reads and sources, with qualified named outputs in ordinary INNER and LEFT JOINs | Available for admitted reads |
 | JSONB documents from a CTE as scalar inputs | CTE output can supply a JSONB document to an extraction inside a scalar expression | Project `->>` as text in the producer before using it as a scalar argument in the receiver | Scalar extraction from CTE documents refused |
 | Materialization options | `AS MATERIALIZED` / `AS NOT MATERIALIZED` | SQLite's native materialization hints on a named SELECT or typed source | Available |
-| Recursive queries, paths, cycles, depth | `WITH RECURSIVE`, `CYCLE`, path tracking | Recursive CTE with a represented visited path and proven NULL/cycle behavior | Refused |
+| Authored `orm.recursive()` reads | `WITH RECURSIVE` with a caller-provided anchor and step | Native recursive UNION or UNION ALL with one direct recursive input, typed positional outputs and an optional int32 depth bound | Available for admitted arms and receivers |
 | Ordinary `.include()` to-one, to-many, nested, ordered or limited | Declared JOIN, correlated JSON or LATERAL selected by the planner | Correlated JSON with each parent's own filters, order and limit, or a declared to-one JOIN | Available for ordinary typed reads |
 | To-one LATERAL hint with equivalent JOIN output | LEFT JOIN LATERAL with dotted fields | LEFT JOIN preserves the root and dotted fields. A zero limit produces a null child | Available for equivalent to-one requests |
 | Many-to-many, authored `where` inside a JSON include, or recursive include | Shape-specific relation contracts and diagnostics | Many-to-many and authored JSON predicates use the shared refusals. Recursive include requires recursive path compilation | Not yet |
