@@ -13940,6 +13940,245 @@ it('matches computed update and delete filters and rolls back an overflowing upd
 	}
 });
 
+it('matches computed UPDATE assignments and their stored values on both databases', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	await client.query(`CREATE TEMP TABLE products (id INTEGER PRIMARY KEY, price NUMERIC,
+		fixed NUMERIC(5,2), stock INTEGER, reserve INTEGER, name TEXT, short_name VARCHAR(2))`);
+	database.exec(`CREATE TABLE products (id INTEGER PRIMARY KEY, price TEXT,
+		fixed TEXT, stock INTEGER, reserve INTEGER, name TEXT, short_name TEXT)`);
+	const rows = `INSERT INTO products VALUES
+		(1, '9007199254740993.0001', '1.24', 4, 0, 'a  ', 'ok'),
+		(2, NULL, '-1.25', -3, 0, NULL, 'no')`;
+	await client.query(rows);
+	database.exec(rows);
+	const definition = schema({
+		products: {
+			id: { type: 'integer', primaryKey: true },
+			price: 'decimal',
+			fixed: { type: 'decimal', dbType: 'numeric(5,2)' },
+			stock: 'integer',
+			reserve: 'integer',
+			name: 'text',
+			short_name: { type: 'text', dbType: 'varchar(2)' },
+		},
+	});
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const columns = [
+		'id',
+		'price',
+		'fixed',
+		'stock',
+		'reserve',
+		'short_name',
+	] as const;
+	const wide = {
+		id: 1,
+		price: '9907919180215092.300110',
+		fixed: '1.25',
+		stock: 7,
+		reserve: 8,
+		short_name: 'A ',
+	};
+	const nullable = {
+		id: 2,
+		price: null,
+		fixed: '-1.38',
+		stock: -5,
+		reserve: -6,
+		short_name: 'NA',
+	};
+	const pgReturning =
+		' RETURNING products.id AS id, products.price AS price, products.fixed AS fixed, products.stock AS stock, products.reserve AS reserve, products.short_name AS short_name';
+	const sqliteReturning =
+		' RETURNING "products"."id" AS "id", "products"."price" AS "price", "products"."fixed" AS "fixed", "products"."stock" AS "stock", "products"."reserve" AS "reserve", "products"."short_name" AS "short_name"';
+	for (const orm of [postgres, sqlite]) {
+		const update = orm
+			.update('products')
+			.set({
+				price: op('*', exprRef('price'), param('1.10')),
+				fixed: op(
+					'+',
+					op('+', exprRef('fixed'), literal(0.004)),
+					literal(0.004),
+				),
+				stock: op('+', exprRef('stock'), param(3)),
+				reserve: op('*', exprRef('stock'), literal(2)),
+				short_name: fn('upper', exprRef('name')),
+			})
+			.where(eq('id', 1))
+			.returning(columns);
+		expect(update.dump()).toMatchObject(
+			orm === postgres
+				? {
+						sql:
+							'UPDATE pg_temp.products SET price = products.price * $1,fixed = (products.fixed + 0.004) + 0.004,stock = products.stock + $2,reserve = products.stock * 2,short_name = upper(products.name) WHERE products.id = $3' +
+							pgReturning,
+						params: ['1.10', 3, 1],
+					}
+				: {
+						sql: [
+							'UPDATE "main"."products" SET ',
+							`"price" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("products"."price", '*', $1), 'price', 'numeric', 'nullable'),`,
+							`"fixed" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("dbsp_decimal_arithmetic"("products"."fixed", '+', '0.004'), '+', '0.004'), 'fixed', 'numeric(5,2)', 'nullable'),`,
+							`"stock" = "dbsp_batch_assignment"("dbsp_int32_result"("products"."stock" + $2), 'stock', 'integer', 'nullable'),`,
+							`"reserve" = "dbsp_batch_assignment"("dbsp_int32_result"("products"."stock" * 2), 'reserve', 'integer', 'nullable'),`,
+							`"short_name" = "dbsp_batch_assignment"("upper"("products"."name"), 'short_name', 'varchar(2)', 'nullable')`,
+							' WHERE "products"."id" = $3',
+							sqliteReturning,
+						].join(''),
+						params: ['1.10', 3n, 1n],
+					},
+		);
+		expect(await update.execute()).toStrictEqual([wide]);
+		const tagged = orm.nql`update products set price = price * 1.10, fixed = fixed * 1.1,
+			stock = stock - 2, reserve = stock * 2, short_name = upper(coalesce(name, 'na'))
+			where id = 2 | select id, price, fixed, stock, reserve, short_name`;
+		expect(tagged.dump()).toMatchObject(
+			orm === postgres
+				? {
+						sql:
+							"UPDATE pg_temp.products SET price = products.price * 1.10,fixed = products.fixed * 1.1,stock = products.stock - 2,reserve = products.stock * 2,short_name = upper(COALESCE(products.name, 'na')) WHERE products.id = $1" +
+							pgReturning,
+						params: [2],
+					}
+				: {
+						sql: [
+							'UPDATE "main"."products" SET ',
+							`"price" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("products"."price", '*', '1.10'), 'price', 'numeric', 'nullable'),`,
+							`"fixed" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("products"."fixed", '*', '1.1'), 'fixed', 'numeric(5,2)', 'nullable'),`,
+							`"stock" = "dbsp_batch_assignment"("dbsp_int32_result"("products"."stock" - 2), 'stock', 'integer', 'nullable'),`,
+							`"reserve" = "dbsp_batch_assignment"("dbsp_int32_result"("products"."stock" * 2), 'reserve', 'integer', 'nullable'),`,
+							`"short_name" = "dbsp_batch_assignment"("upper"(COALESCE("products"."name", 'na')), 'short_name', 'varchar(2)', 'nullable')`,
+							' WHERE "products"."id" = $1',
+							sqliteReturning,
+						].join(''),
+						params: [2n],
+					},
+		);
+		expect(await tagged.all()).toStrictEqual([nullable]);
+		expect(await orm.select('products').orderBy('id').all()).toStrictEqual([
+			{ ...wide, name: 'a  ' },
+			{ ...nullable, name: null },
+		]);
+	}
+});
+
+it('rounds maximum-scale UPDATE intermediates and rolls back invalid assignments', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	await client.query(`CREATE TEMP TABLE products (id INTEGER PRIMARY KEY, price NUMERIC,
+		fixed NUMERIC(5,2), shadow NUMERIC, stock INTEGER, name TEXT, short_name VARCHAR(2))`);
+	database.exec(`CREATE TABLE products (id INTEGER PRIMARY KEY, price TEXT,
+		fixed TEXT, shadow TEXT, stock INTEGER, name TEXT, short_name TEXT)`);
+	const scalePrefix = `0.${'0'.repeat(16_379)}`;
+	const seed = `INSERT INTO products VALUES (2,NULL,'-1.25','0',-3,NULL,'no'),
+		(3,'${scalePrefix}0005','999.99','0',2147483647,'long','ok')`;
+	await client.query(seed);
+	database.exec(seed);
+	const definition = schema({
+		products: {
+			id: { type: 'integer', primaryKey: true },
+			price: 'decimal',
+			fixed: { type: 'decimal', dbType: 'numeric(5,2)' },
+			shadow: 'decimal',
+			stock: 'integer',
+			name: 'text',
+			short_name: { type: 'text', dbType: 'varchar(2)' },
+		},
+	});
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const exact = { price: `${scalePrefix}0010`, shadow: `${scalePrefix}0005` };
+	const stored = [
+		{
+			id: 2,
+			price: null,
+			fixed: '-1.25',
+			shadow: '0',
+			stock: -3,
+			name: null,
+			short_name: 'no',
+		},
+		{
+			id: 3,
+			...exact,
+			fixed: '999.99',
+			stock: 2147483647,
+			name: 'long',
+			short_name: 'ok',
+		},
+	];
+	for (const orm of [postgres, sqlite]) {
+		const scale = orm.nql`update products set price = price * 0.1 * 10, shadow = price * (0.1 * 10)
+			where id = 3 | select price, shadow`;
+		expect(scale.dump()).toMatchObject(
+			orm === postgres
+				? {
+						sql: 'UPDATE pg_temp.products SET price = (products.price * 0.1) * 10,shadow = products.price * (0.1 * 10) WHERE products.id = $1 RETURNING products.price AS price, products.shadow AS shadow',
+						params: [3],
+					}
+				: {
+						sql: [
+							'UPDATE "main"."products" SET ',
+							`"price" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("dbsp_decimal_arithmetic"("products"."price", '*', '0.1'), '*', CAST(10 AS text)), 'price', 'numeric', 'nullable'),`,
+							`"shadow" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("products"."price", '*', "dbsp_decimal_arithmetic"('0.1', '*', CAST(10 AS text))), 'shadow', 'numeric', 'nullable')`,
+							' WHERE "products"."id" = $1 RETURNING "products"."price" AS "price", "products"."shadow" AS "shadow"',
+						].join(''),
+						params: [3n],
+					},
+		);
+		expect(await scale.all()).toStrictEqual([exact]);
+		const failures = [
+			[
+				orm.nql`update products set price = price + (stock * 2 - stock) where id >= 2 | select id`,
+				'integer out of range',
+			],
+			[
+				orm.nql`update products set fixed = fixed + 0.005 where id >= 2 | select id`,
+				orm === postgres
+					? 'numeric field overflow'
+					: 'fixed: expected a valid numeric(5,2) assignment',
+			],
+			[
+				orm.nql`update products set short_name = upper(coalesce(name, 'na')) where id >= 2 | select id`,
+				orm === postgres
+					? 'value too long for type character varying(2)'
+					: 'short_name: expected a valid varchar(2) assignment',
+			],
+		] as const;
+		for (const [write, message] of failures) {
+			await expect(write.all()).rejects.toThrow(message);
+			expect(await orm.select('products').orderBy('id').all()).toStrictEqual(
+				stored,
+			);
+		}
+	}
+});
+
 it('matches PostgreSQL integer operand types in computed HAVING comparisons', async () => {
 	const definition = schema({
 		employees: {

@@ -126,6 +126,7 @@ The private SQLite workspace adapter supports NQL reads and standalone writes wi
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |
+| Computed UPDATE assignments | Supports addition, subtraction and multiplication with exact decimals and checked int32 operands, and typed text `lower`, `upper` and `coalesce`. Each assignment reads the old row. |
 | Writes from query sources, mutation programs and read snapshots | Refused before a query or transaction begins. |
 | Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
 | `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
@@ -1749,7 +1750,7 @@ WHERE products.sku = $2
 ```
 </details>
 
-An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. Text in single quotes is always a string value, never a column: `salary + '5'` adds 5, and `salary + bonus` (no quotes) adds the column `bonus`. Computed assignments in NQL are not yet available on SQLite.
+An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. Text in single quotes is a string value: `salary + '5'` adds 5, and `salary + bonus` adds the column `bonus`. In SQLite UPDATE assignments, use `+`, `-`, and `*` with exact decimal and int32 operands, and `lower`, `upper`, or compatible `coalesce` for text. SQLite applies a declared destination scale after computing the expression.
 
 ```nql
 update products set price = price * 1.1, name = upper(name) where stock > 0!

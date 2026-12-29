@@ -867,6 +867,12 @@ function valueExpressionIntent(leaf: unknown): ExpressionIntent | undefined {
 	return undefined;
 }
 
+type UpdateAssignmentLowerer = (
+	column: string,
+	expression: Node,
+	parameters: unknown[],
+) => Node;
+
 /**
  * The value preparer of one mutation statement (ADR 0011 delivery 4). Each
  * value goes through core's `coerceValue`; an expression value is resolved
@@ -881,6 +887,7 @@ function mutationValuePreparer(
 	deps: AdapterCompilerDeps,
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
+	lowerAssignment?: UpdateAssignmentLowerer,
 ): MutationValuePreparer {
 	const { write: writeJsonAssignment, validate: validateJsonAssignments } =
 		jsonAssignmentWriter(deps, table, operation);
@@ -958,7 +965,13 @@ function mutationValuePreparer(
 		return issueValue(
 			{
 				[COMPILED_MUTATION_VALUE]: true,
-				compile: (state) => compileResolvedExpression(resolved, ctx, state),
+				compile(state) {
+					const expression = compileResolvedExpression(resolved, ctx, state);
+					return (
+						lowerAssignment?.(column, expression, state.parameters) ??
+						expression
+					);
+				},
 			} satisfies CompiledMutationValue,
 			COMPILED_MUTATION_VALUE,
 		);
@@ -1765,6 +1778,7 @@ export function compileUpdate(
 	intent: UpdateIntent,
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	lowerAssignment?: UpdateAssignmentLowerer,
 ): CompiledQuery {
 	const where = authorizedWhere(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
@@ -1781,7 +1795,12 @@ export function compileUpdate(
 	);
 	const whereCompiler = resolvedMutationWhere(where, intent.table, deps);
 
-	const prepare = mutationValuePreparer(deps, intent.table, 'update');
+	const prepare = mutationValuePreparer(
+		deps,
+		intent.table,
+		'update',
+		lowerAssignment,
+	);
 	const config: UpdateConfig = {
 		table: declaredMutationTable(deps, intent.table),
 		tableMetadata: declaredMutationTableMetadata(deps, intent.table),

@@ -32,6 +32,7 @@ import {
 import { isIssuedValue, issuedValueMark } from '@dbsp/types/internal';
 import { compileSqliteUpdateRange } from './batch.js';
 import { lowerSqliteWriteSource } from './batch-write.js';
+import { lowerSqliteUpdateAssignment } from './computed-update.js';
 import { foldSqliteIdentifier } from './names.js';
 import {
 	deferredWrite,
@@ -74,7 +75,11 @@ function writeColumn(
 	return column;
 }
 
-function encodeAssignment(column: ColumnIR, value: unknown): unknown {
+function encodeAssignment(
+	column: ColumnIR,
+	value: unknown,
+	computedUpdate = false,
+): unknown {
 	const input = unwrapIssuedParamIntent(value);
 	if (input !== value || (!isIssuedValue(value) && !isSqlRaw(value)))
 		return encodeSqliteValue(column, input ?? null);
@@ -90,6 +95,7 @@ function encodeAssignment(column: ColumnIR, value: unknown): unknown {
 		) {
 			return sql(renderDefault({ ...column, default: 'now()' }));
 		}
+		if (computedUpdate) return value;
 	}
 	throw new InvalidOperationError(
 		'SQLite assignment',
@@ -102,6 +108,7 @@ function encodeRow(
 	table: TableIR,
 	row: WriteRow,
 	columns: readonly string[],
+	computedUpdate = false,
 ): WriteRow {
 	return Object.fromEntries(
 		columns.map((name) => [
@@ -109,6 +116,7 @@ function encodeRow(
 			encodeAssignment(
 				writeColumn(table, name, operation),
 				readMutationCell(row, name, operation),
+				computedUpdate,
 			),
 		]),
 	);
@@ -441,10 +449,24 @@ export function compileSqliteWrite(
 			query = compileUpdate(
 				{
 					...intent,
-					set: encodeRow('update', table, intent.set, Object.keys(intent.set)),
+					set: encodeRow(
+						'update',
+						table,
+						intent.set,
+						Object.keys(intent.set),
+						true,
+					),
 				},
 				options,
 				deps,
+				(name, expression, parameters) =>
+					lowerSqliteUpdateAssignment(
+						writeColumn(table, name, 'update'),
+						expression,
+						(field) => ({ column: writeColumn(table, field, 'update') }),
+						table.name,
+						parameters,
+					),
 			);
 			break;
 		case 'delete':

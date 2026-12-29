@@ -1093,7 +1093,6 @@ describe('SQLite NQL reference guide writes', () => {
 		{
 			table: 'categories' | 'products' | 'orders';
 			rows: readonly unknown[];
-			sqliteRefusal?: readonly unknown[];
 		}
 	>([
 		[
@@ -1115,7 +1114,6 @@ describe('SQLite NQL reference guide writes', () => {
 			{
 				table: 'products',
 				rows: [{ ...widget, price: '9.35', name: 'WIDGET' }, other],
-				sqliteRefusal: [widget, other],
 			},
 		],
 		[
@@ -1189,27 +1187,14 @@ describe('SQLite NQL reference guide writes', () => {
 					.orderBy('id')
 					.all(),
 			).toStrictEqual(result.rows);
-			const query = sqlite.nql`${nqlRaw(nql)}`;
-			if (result.sqliteRefusal) {
-				const prepare = vi.spyOn(database, 'prepare');
-				try {
-					await expect(query.all()).rejects.toThrow(
-						'Invalid SQLite assignment',
-					);
-					expect(prepare).not.toHaveBeenCalled();
-				} finally {
-					prepare.mockRestore();
-				}
-			} else {
-				expect(await query.all()).toStrictEqual([]);
-			}
+			expect(await sqlite.nql`${nqlRaw(nql)}`.all()).toStrictEqual([]);
 			expect(
 				await sqlite
 					.withoutDefaultFilters()
 					.select(result.table)
 					.orderBy('id')
 					.all(),
-			).toStrictEqual(result.sqliteRefusal ?? result.rows);
+			).toStrictEqual(result.rows);
 		},
 	);
 

@@ -38,6 +38,14 @@ const computedFunctions = new Set([
 	'upper',
 ]);
 
+export function checkedInt32Arithmetic(
+	operator: string,
+	left: SqlNode,
+	right: SqlNode,
+): SqlNode {
+	return funcCall(sqliteInt32Result, [binaryExpr(operator, left, right)]);
+}
+
 export function isComputedReadFunction(name: string | undefined): boolean {
 	return name !== undefined && computedFunctions.has(name);
 }
@@ -574,9 +582,7 @@ export function sqliteComputedRead(
 						'Use an int32 column or literal when adding, subtracting or multiplying bound values.',
 					);
 				return {
-					node: funcCall(sqliteInt32Result, [
-						binaryExpr(name, left.node, right.node),
-					]),
+					node: checkedInt32Arithmetic(name, left.node, right.node),
 					type: 'integer',
 					integerBits: 32,
 				};
@@ -663,6 +669,7 @@ export function sqliteComputedRead(
 
 	return {
 		output,
+		assignment: lower,
 		predicate: lowerPredicate,
 		bind() {
 			for (const [index, value] of encoded) parameters[index] = value;

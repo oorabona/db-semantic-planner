@@ -1235,6 +1235,38 @@ statements in a transaction. PostgreSQL uses the transaction start time.
 | Multiple upsert rows with a conflict predicate that rereads the target table | Refused. Use one statement per row if later rows should see earlier changes. |
 | Upsert into a table named `excluded` | Refused. Use a different table name. |
 
+### Compute update values
+
+An ordinary UPDATE can add, subtract and multiply exact decimals and signed
+32-bit integers. Each assignment reads the row before the update. A declared
+decimal destination applies its precision and scale after the expression is
+evaluated. Each integer operation checks its own bounds. Text assignments can
+use `lower`, `upper` and compatible `coalesce`. Fluent updates also support
+`mod` with a nonzero int32 literal divisor and `nullif` with compatible text.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, migrateSqlite } from '@dbsp/adapter-sqlite';
+
+const definition = schema({ products: {
+  id: { type: 'integer', primaryKey: true },
+  price: 'decimal', stock: 'integer', label: 'text',
+} });
+const adapter = createSqliteAdapter(':memory:');
+try {
+  await migrateSqlite(adapter, { schema: definition });
+  const orm = createOrm({ schema: definition, adapter });
+  await orm.insert('products').values({ id: 1, price: '1.2500', stock: 4, label: 'ada' }).execute();
+  const rows = await orm.nql`
+    update products set price = price * 1.10, stock = stock + 1, label = upper(label)
+    where id = 1 | select id, price, stock, label
+  `.all();
+  console.log(JSON.stringify(rows)); // [{"id":1,"price":"1.375000","stock":5,"label":"ADA"}]
+} finally {
+  await adapter.close();
+}
+```
+
 ### Write a batch
 
 Pass a typed `batchValues()` ref to `.insert().from()` or `.upsert().from()`.
@@ -1525,7 +1557,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | `DO NOTHING` can yield no row and raw RETURNING order is arbitrary. Prove input identity or run bounded writes inside one transaction | Refused |
 | `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |
 | `insert(table).from(...)` | INSERT from a typed SELECT, with projection and assignment checks | `INSERT … SELECT` with typed JSON rows or named SELECT outputs | Available for admitted sources |
-| `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE plus the admitted filters and unrestricted-write protection | Available for admitted assignments and filters |
+| `.update().set()` | Native UPDATE with typed assignments and predicates | Native UPDATE with exact decimal, checked int32 and text assignments, typed filters and unrestricted-write protection | Available for admitted assignments and filters |
 | `.batchSet()` | `UPDATE … FROM` and optional duplicate-match checks | One JSON source in `UPDATE … FROM`, with distinct portable match keys | Available for ordinary `batchSet()` |
 | `.delete()` and related-row guards | DELETE with checked filters and relation predicates | Native DELETE with the admitted WHERE/EXISTS compiler and write guards | Available for admitted filters |
 | `.upsert().values(...)`, DO NOTHING/DO UPDATE, update-side filter | `ON CONFLICT (…) DO NOTHING` or `DO UPDATE … WHERE …` | Native `ON CONFLICT` on a declared primary or complete unique key with the admitted assignments and predicates | Available by input shape |
