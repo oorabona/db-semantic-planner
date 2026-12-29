@@ -11766,6 +11766,180 @@ it('matches declared flat joins and direct relation filters on both databases', 
 	}
 });
 
+it('limits flat include rows per parent across direct and nested NQL paths', async () => {
+	const definition = schema(
+		{
+			users: { id: { type: 'integer', primaryKey: true } },
+			roles: {
+				id: { type: 'integer', primaryKey: true },
+				title: 'text',
+				active: 'boolean',
+			},
+			userRoles: {
+				id: { type: 'integer', primaryKey: true },
+				revision: { type: 'integer', primaryKey: true },
+				userId: ref('users', { as: 'user', inverse: 'userRoles' }),
+				roleId: ref('roles', { as: 'role' }),
+			},
+		},
+		undefined,
+		{ defaultFilters: { roles: eq('active', true) } },
+	);
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `CREATE TEMP TABLE users (id INTEGER PRIMARY KEY);
+		CREATE TEMP TABLE roles (id INTEGER PRIMARY KEY, title TEXT NOT NULL, active BOOLEAN NOT NULL);
+		CREATE TEMP TABLE "userRoles" (id INTEGER NOT NULL, revision INTEGER NOT NULL,
+			"userId" INTEGER NOT NULL, "roleId" INTEGER NOT NULL, PRIMARY KEY (id, revision));
+		INSERT INTO users VALUES (1), (2);
+		INSERT INTO roles VALUES (1, 'Engineer', true), (2, 'Former engineer', false);
+		INSERT INTO "userRoles" VALUES (7, 1, 1, 1), (7, 2, 1, 2), (7, 3, 1, 1);`;
+	await client.query(setup);
+	database.exec(setup.replaceAll('TEMP ', ''));
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const pgFields =
+		'SELECT users.id, "userRoles_lat_0".id AS "userRoles.id", "userRoles_lat_0".revision AS "userRoles.revision", "userRoles_lat_0"."userId" AS "userRoles.userId", "userRoles_lat_0"."roleId" AS "userRoles.roleId"';
+	const sqliteFields =
+		'SELECT "users"."id", "userRoles_lat_0"."id" AS "userRoles.id", "userRoles_lat_0"."revision" AS "userRoles.revision", "userRoles_lat_0"."userId" AS "userRoles.userId", "userRoles_lat_0"."roleId" AS "userRoles.roleId"';
+	const pgRoleFields =
+		', roles_lat_1.id AS "userRoles.role.id", roles_lat_1.title AS "userRoles.role.title", roles_lat_1.active AS "userRoles.role.active"';
+	const sqliteRoleFields =
+		', "roles_lat_1"."id" AS "userRoles.role.id", "roles_lat_1"."title" AS "userRoles.role.title", "roles_lat_1"."active" AS "userRoles.role.active"';
+	const pgMemberships =
+		'FROM pg_temp.users LEFT JOIN LATERAL (SELECT "userRoles_inner_0".id, "userRoles_inner_0".revision, "userRoles_inner_0"."userId", "userRoles_inner_0"."roleId" FROM pg_temp."userRoles" AS "userRoles_inner_0" WHERE "userRoles_inner_0"."userId" = users.id';
+	const sqliteMemberships =
+		'FROM "main"."users" LEFT JOIN "main"."userRoles" AS "userRoles_lat_0" ON ("userRoles_lat_0"."id", "userRoles_lat_0"."revision") IN (SELECT "userRoles_inner_0"."id", "userRoles_inner_0"."revision" FROM "main"."userRoles" AS "userRoles_inner_0" WHERE "userRoles_inner_0"."userId" = "users"."id"';
+	const pgLimit =
+		' ORDER BY "userRoles_inner_0".id ASC NULLS LAST, "userRoles_inner_0".revision ASC NULLS LAST LIMIT';
+	const sqliteLimit =
+		' ORDER BY "userRoles_inner_0"."id" ASC NULLS LAST, "userRoles_inner_0"."revision" ASC NULLS LAST LIMIT';
+	const pgRoles =
+		'LEFT JOIN LATERAL (SELECT roles_inner_1.id, roles_inner_1.title, roles_inner_1.active FROM pg_temp.roles AS roles_inner_1 WHERE roles_inner_1.id = "userRoles_lat_0"."roleId" AND roles_inner_1.active = $1 ORDER BY roles_inner_1.id ASC NULLS LAST LIMIT 1) AS roles_lat_1 ON true';
+	const sqliteRoles =
+		'LEFT JOIN "main"."roles" AS "roles_lat_1" ON "roles_lat_1"."id" IN (SELECT "roles_inner_1"."id" FROM "main"."roles" AS "roles_inner_1" WHERE "roles_inner_1"."id" = "userRoles_lat_0"."roleId" AND "roles_inner_1"."active" = $1 ORDER BY "roles_inner_1"."id" ASC NULLS LAST LIMIT 1)';
+	const absence = {
+		'userRoles.id': null,
+		'userRoles.revision': null,
+		'userRoles.userId': null,
+		'userRoles.roleId': null,
+	};
+	const noRole = {
+		'userRoles.role.id': null,
+		'userRoles.role.title': null,
+		'userRoles.role.active': null,
+	};
+	const engineer = {
+		'userRoles.role.id': 1,
+		'userRoles.role.title': 'Engineer',
+		'userRoles.role.active': true,
+	};
+	const first = {
+		id: 1,
+		'userRoles.id': 7,
+		'userRoles.revision': 1,
+		'userRoles.userId': 1,
+		'userRoles.roleId': 1,
+		...engineer,
+	};
+	const second = {
+		id: 1,
+		'userRoles.id': 7,
+		'userRoles.revision': 2,
+		'userRoles.userId': 1,
+		'userRoles.roleId': 2,
+		...noRole,
+	};
+	const third = {
+		id: 1,
+		'userRoles.id': 7,
+		'userRoles.revision': 3,
+		'userRoles.userId': 1,
+		'userRoles.roleId': 1,
+		...engineer,
+	};
+	const empty = { id: 2, ...absence, ...noRole };
+	type FlatRow = { id: number; 'userRoles.revision': number | null };
+	const cases = [
+		{
+			build: (orm: typeof postgres) =>
+				orm.nql<FlatRow>`users | select id, userRoles.*, userRoles.role.* | limit userRoles 2 | limit userRoles.role 1 | order by id`,
+			pg: [
+				`${pgFields}${pgRoleFields} ${pgMemberships}${pgLimit} 2) AS "userRoles_lat_0" ON true ${pgRoles} ORDER BY users.id ASC`,
+				[true],
+			],
+			sqlite: [
+				`${sqliteFields}${sqliteRoleFields} ${sqliteMemberships}${sqliteLimit} 2) ${sqliteRoles} ORDER BY "users"."id" ASC NULLS LAST`,
+				[1n],
+			],
+			rootOrder: [1, 1, 2],
+			rows: [first, second, empty],
+		},
+		{
+			build: (orm: typeof postgres) =>
+				orm.nql<FlatRow>`users | select id, userRoles.*, userRoles.role.* | limit userRoles.role 1 | order by id`,
+			pg: [
+				`${pgFields}${pgRoleFields} ${pgMemberships}) AS "userRoles_lat_0" ON true ${pgRoles} ORDER BY users.id ASC`,
+				[true],
+			],
+			sqlite: [
+				`${sqliteFields}${sqliteRoleFields} ${sqliteMemberships}) ${sqliteRoles} ORDER BY "users"."id" ASC NULLS LAST`,
+				[1n],
+			],
+			rootOrder: [1, 1, 1, 2],
+			rows: [first, second, third, empty],
+		},
+		{
+			build: (orm: typeof postgres) =>
+				orm.nql<FlatRow>`users | select id, userRoles.* | limit userRoles 0 | order by id`,
+			pg: [
+				`${pgFields} ${pgMemberships}${pgLimit} 0) AS "userRoles_lat_0" ON true ORDER BY users.id ASC`,
+				[],
+			],
+			sqlite: [
+				`${sqliteFields} ${sqliteMemberships}${sqliteLimit} 0) ORDER BY "users"."id" ASC NULLS LAST`,
+				[],
+			],
+			rootOrder: [1, 2],
+			rows: [
+				{ id: 1, ...absence },
+				{ id: 2, ...absence },
+			],
+		},
+	];
+	for (const { build, pg, sqlite: lite, rootOrder, rows } of cases) {
+		for (const [orm, expected] of [
+			[postgres, pg],
+			[sqlite, lite],
+		] as const) {
+			const query = build(orm);
+			const result = await query.all();
+			expect(result.map(({ id }) => id)).toStrictEqual(rootOrder);
+			expect(
+				[...result].sort(
+					(left, right) =>
+						left.id - right.id ||
+						(left['userRoles.revision'] ?? 0) -
+							(right['userRoles.revision'] ?? 0),
+				),
+			).toStrictEqual(rows);
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual(expected);
+		}
+	}
+});
+
 it('matches nested membership and correlated presence on both databases', async () => {
 	const definition = schema(
 		{

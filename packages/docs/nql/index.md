@@ -129,7 +129,7 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | Decimal arithmetic in a read, and mixed decimal predicates with a bare int32 field or `IS DISTINCT FROM` | Refused. For a read predicate, compare the decimal column with a checked int32 computation in an ordinary comparison. |
 | Mixed decimal predicates in a write filter or nested read, and decimal `CASE` in a read filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
 | PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
-| A flat include with a per-parent limit | Refused. |
+| A flat include with a per-parent limit | Supports direct relations to declared primary-key targets, including direct hops along a nested path. A parent without a selected child has null child fields. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |
@@ -675,7 +675,7 @@ SELECT categories.*, products.id AS "products.id", products.sku AS "products.sku
 
 *Schema: iam*
 
-To limit the number of related rows *per parent*, use `| limit relation N`. This forces a LATERAL subquery — PostgreSQL's way of saying "for each parent row, run this subquery with a LIMIT".
+To limit related rows *per parent*, use `| limit relation N`. PostgreSQL uses a LATERAL subquery. SQLite selects the ordered target primary keys for each parent and joins the matching rows. The outer `| order by` orders the returned rows.
 
 ```nql
 users | select *, userRoles.* | limit userRoles 2
@@ -2327,7 +2327,7 @@ AND EXISTS (
 
 ### Per-Include LIMIT
 
-Limit the number of related rows *per parent row*. This forces the LATERAL strategy (see [Per-Include LIMIT (LATERAL)](#per-include-limit-lateral) above).
+Limit the number of related rows *per parent row*. The [per-include limit](#per-include-limit-lateral) returns flat rows on PostgreSQL and on supported SQLite relations.
 
 ```nql
 users | select *, userRoles.* | limit userRoles 2
@@ -2340,7 +2340,7 @@ SELECT users.*, "userRoles_lat_0".id AS "userRoles.id", "userRoles_lat_0".user_i
 ```
 </details>
 
-Supports dotted paths for nested relations — all ancestors in the path are automatically switched to LATERAL:
+Use a dotted path to limit a nested relation for each of its immediate parents. Each hop keeps the enclosing row if no related row is selected.
 
 ```nql
 users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1
@@ -2491,7 +2491,7 @@ table                              -- table scan
   | order by <col> [asc|desc]      -- sort results
   | limit N                        -- top-N rows
   | offset N                       -- skip rows
-  | limit <relation> N             -- per-include limit (LATERAL)
+  | limit <relation> N             -- per-include limit in flat output
   | select distinct                -- deduplicate rows
   | bind <name>                    -- capture result as CTE
   | for update [skip locked|nowait] -- row-level lock (E15)

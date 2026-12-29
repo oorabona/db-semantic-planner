@@ -1208,8 +1208,9 @@ function lowerSqliteIncludes(
 	plan: PlanReport,
 	execution: SelectExecution,
 	grouped: boolean,
+	model: ModelIR,
 ): Pick<PlanReport, 'execution' | 'decisions'> | undefined {
-	const lowered = new Set<string>();
+	const lowered = new Map<string, string>();
 	const visit = (
 		include: ResolvedIncludeNode,
 		parentRange?: ResolvedRange,
@@ -1220,7 +1221,7 @@ function lowerSqliteIncludes(
 				...include,
 				children: include.children.map((child) => visit(child)),
 			};
-		if (include.executionStrategy !== 'join')
+		if (include.outputMode !== 'flat' && include.executionStrategy !== 'join')
 			deferredRead(
 				`LATERAL include "${include.relationPath}"`,
 				'Use a to-one include or a strategy with equivalent output.',
@@ -1230,7 +1231,29 @@ function lowerSqliteIncludes(
 				`LATERAL include "${include.relationPath}" in a grouped read`,
 				'Use a JSON include with grouped correlation columns.',
 			);
-		lowered.add(include.intentPath);
+		if (include.outputMode === 'flat') {
+			const target = model.getTable(include.targetRange.table);
+			if (
+				include.path.hops.length !== 1 ||
+				!toColumnList(target?.primaryKey).length
+			)
+				deferredRead(
+					`Limited flat include "${include.relationPath}" without a direct primary-key target`,
+					'Use a separate typed SELECT for the related rows.',
+				);
+			lowered.set(
+				include.intentPath,
+				'SQLite LEFT JOIN selects the related target keys first.',
+			);
+			return {
+				...include,
+				children: include.children.map((child) => visit(child)),
+			};
+		}
+		lowered.set(
+			include.intentPath,
+			'SQLite LEFT JOIN preserves this to-one LATERAL include.',
+		);
 		const sourceRange = parentRange ?? include.sourceRange;
 		const emptyJoinRange = emptyParent || include.limit === 0;
 		return {
@@ -1251,7 +1274,9 @@ function lowerSqliteIncludes(
 	const includes = execution.includes.map((include) => visit(include));
 	if (
 		includes.some(({ recursion }) => recursion) &&
-		includes.some(({ strategy }) => strategy === 'join')
+		includes.some(
+			({ strategy }) => strategy === 'join' || strategy === 'lateral',
+		)
 	)
 		deferredRead(
 			'Recursive include with a sibling JOIN include',
@@ -1260,18 +1285,17 @@ function lowerSqliteIncludes(
 	if (!lowered.size) return;
 	return {
 		execution: { ...execution, includes },
-		decisions: plan.decisions.map((decision) =>
-			decision.type === 'include-strategy' &&
-			decision.context.intentPath !== undefined &&
-			lowered.has(decision.context.intentPath)
-				? {
-						...decision,
-						joinType: 'left',
-						reasoning:
-							'SQLite LEFT JOIN preserves this to-one LATERAL include.',
-					}
-				: decision,
-		),
+		decisions: plan.decisions.map((decision) => {
+			if (
+				decision.type !== 'include-strategy' ||
+				decision.context.intentPath === undefined
+			)
+				return decision;
+			const reasoning = lowered.get(decision.context.intentPath);
+			return reasoning === undefined
+				? decision
+				: { ...decision, joinType: 'left', reasoning };
+		}),
 	};
 }
 
@@ -1352,6 +1376,7 @@ function checkReadConditions(
 	const checkIncludes = (
 		includes: readonly ResolvedIncludeNode[],
 		visible: Map<string, ResolvedRange>,
+		flatParent?: ResolvedIncludeNode,
 	) => {
 		for (const include of includes) {
 			const scope =
@@ -1362,7 +1387,9 @@ function checkReadConditions(
 				if (hop)
 					checkRelationKeys(
 						pairs,
-						hop.from,
+						flatParent?.outputRange.id === hop.from.id
+							? flatParent.targetRange
+							: hop.from,
 						hop.to,
 						resolveColumn,
 						include.recursion ? include.relationPath : undefined,
@@ -1435,7 +1462,13 @@ function checkReadConditions(
 					subqueries,
 					true,
 				);
-			checkIncludes(include.children, scope);
+			checkIncludes(
+				include.children,
+				scope,
+				include.strategy === 'lateral' && include.outputMode === 'flat'
+					? include
+					: undefined,
+			);
 		}
 	};
 	checkIncludes(execution.includes, ranges);
@@ -2539,7 +2572,7 @@ function prepareSqliteRead(
 		return columnFromTable(name, source);
 	};
 	const includePlan = execution?.includes.length
-		? lowerSqliteIncludes(plan, execution, aggregateRead)
+		? lowerSqliteIncludes(plan, execution, aggregateRead, deps.model)
 		: undefined;
 	const computedRanges = new Set<ResolvedRange['id']>();
 	const ranges = checkReadConditions(
@@ -2723,7 +2756,11 @@ function prepareSqliteRead(
 	const resolvedColumns = resolvedColumnOrigins();
 	const joinedRoot = Boolean(
 		execution?.joins.length ||
-			execution?.includes.some(({ strategy }) => strategy === 'join'),
+			execution?.includes.some(
+				({ strategy, outputMode }) =>
+					strategy === 'join' ||
+					(strategy === 'lateral' && outputMode === 'flat'),
+			),
 	);
 	const jsonTextOperand = { isJsonText: (node: SqlNode) => jsonText.has(node) };
 	const includeOutputs = new Map<string, NamedReadOutput>();

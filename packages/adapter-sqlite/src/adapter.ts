@@ -165,7 +165,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		const strategy =
 			request.requested?.strategy ??
 			request.parent?.strategy ??
-			(request.output === 'flat' ? 'join' : 'json_agg');
+			(request.output === 'flat'
+				? request.hasPerParentLimit
+					? 'lateral'
+					: 'join'
+				: 'json_agg');
 		const equivalentJoin =
 			strategy === 'lateral' &&
 			request.output === 'nested' &&

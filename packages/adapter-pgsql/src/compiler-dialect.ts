@@ -6,7 +6,7 @@ import type {
 	ResolvedRange,
 } from '@dbsp/types';
 import type { CursorReadSlot } from '@dbsp/types/internal';
-import type { Node } from '@pgsql/types';
+import type { Node, SelectStmt } from '@pgsql/types';
 import { deparseQuoted } from './deparse.js';
 
 type BindValue = (value: unknown) => Node;
@@ -74,6 +74,14 @@ export interface CompilerDialect {
 		parameters: unknown[],
 	) => Node | undefined;
 	readonly includeJson?: IncludeJsonDialect;
+	readonly includeFlat?: {
+		readonly order: IncludeJsonDialect['order'];
+		readonly join: (
+			selection: SelectStmt,
+			alias: string,
+			identity: readonly { readonly inner: Node; readonly outer: Node }[],
+		) => Node;
+	};
 	readonly recursiveIncludeCycle?: {
 		readonly seed: (key: Node, root?: Node) => Node;
 		readonly append: (visited: Node, key: Node) => Node;
