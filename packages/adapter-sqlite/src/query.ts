@@ -3106,10 +3106,16 @@ export function prepareSqliteNamedReads(
 							armOutputs.set(cte, outputs);
 							if (arm === 'anchor') {
 								const possiblyNull = new Map(
-									[...closed.outputs].map(([key, output]) => [
-										key,
-										{ ...output, column: { ...output.column, nullable: true } },
-									]),
+									// The anchor's JSON expression provenance describes only the seed.
+									[...closed.outputs].map(
+										([key, { inlineJsonb: _inlineJsonb, ...output }]) => [
+											key,
+											{
+												...output,
+												column: { ...output.column, nullable: true },
+											},
+										],
+									),
 								);
 								bindings.set(
 									cte.name,

@@ -106,11 +106,15 @@ try {
     }).columns(['id', 'name', 'managerId', op('+', exprRef('previous.depth'), literal(1)).as('depth')]),
   }).columns(['id', 'name', 'depth']).orderBy('depth').all();
 
-  expect(ancestors).toEqual([
+  const expected = [
     { id: 3, name: 'Cy', depth: 0 },
     { id: 2, name: 'Bea', depth: 1 },
     { id: 1, name: 'Ada', depth: 2 },
-  ]);
+  ];
+  if (JSON.stringify(ancestors) !== JSON.stringify(expected)) {
+    throw new Error('Unexpected ancestor chain');
+  }
+  console.log(ancestors);
 } finally {
   client.release();
   await walkPool.end();
@@ -155,12 +159,17 @@ try {
     maxDepth: 1,
   }).columns(['id', 'name', 'depth']).orderBy('depth').orderBy('id');
 
-  expect(subtree.dump().params).toEqual([1, 1]);
-  expect(await subtree.all()).toEqual([
+  const rows = await subtree.all();
+  const expected = [
     { id: 1, name: 'Root', depth: 0 },
     { id: 2, name: 'Books', depth: 1 },
     { id: 3, name: 'Maps', depth: 1 },
-  ]);
+  ];
+  if (JSON.stringify(subtree.dump().params) !== '[1,1]' ||
+      JSON.stringify(rows) !== JSON.stringify(expected)) {
+    throw new Error('Unexpected bounded category walk');
+  }
+  console.log(rows);
 } finally {
   client.release();
   await walkPool.end();
@@ -228,7 +237,11 @@ try {
     unionAll: false,
   }).columns(['id']).orderBy('id').all();
 
-  expect(reachable).toEqual([{ id: 2 }, { id: 3 }, { id: 4 }]);
+  const expected = [{ id: 2 }, { id: 3 }, { id: 4 }];
+  if (JSON.stringify(reachable) !== JSON.stringify(expected)) {
+    throw new Error('Unexpected reachable nodes');
+  }
+  console.log(reachable);
 } finally {
   client.release();
   await walkPool.end();

@@ -6864,15 +6864,16 @@ it('matches bounded recursive walks and complete-row deduplication on both engin
 			{ id: 20, level: 1 },
 			{ id: 30, level: 2 },
 		]);
+		const graph = createOrm({ model: definition.model, adapter });
 		for (const unionAll of [false, true]) {
 			const reachable = () =>
-				orm.recursive('reach', {
-					base: orm
+				graph.recursive('reach', {
+					base: graph
 						.withoutDefaultFilters()
 						.select('categories')
 						.where(eq('id', 10))
 						.columns([literal(1).as('id'), literal(0).as('depth')]),
-					step: orm
+					step: graph
 						.select('reach')
 						.join('edges', {
 							type: 'left',
@@ -7006,6 +7007,92 @@ it('matches nullable typed recursive outputs and a correlated step scalar', asyn
 			{ id: 1, value: '9007199254740993' },
 			{ id: 2, value: null },
 			{ id: 3, value: '9007199254740995' },
+		]);
+	}
+});
+
+it('matches recursive reads over mixed JSONB outputs and locally scoped ordering', async (test) => {
+	const definition = schema({
+		nodes: {
+			id: 'integer',
+			parent: { type: 'integer', nullable: true },
+			document: 'jsonb',
+			price: { type: 'decimal', dbType: 'numeric(24,8)' },
+		},
+	});
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const seed = `INSERT INTO nodes VALUES (1, NULL, '{"seed":1}', '1.00000000'),
+		(2, 1, '{"seed":2}', '2.00000000');`;
+	await client.query(
+		`CREATE TEMP TABLE nodes(id INT, parent INT, document JSONB, price NUMERIC(24,8)); ${seed}`,
+	);
+	database.exec(
+		`CREATE TABLE nodes(id INT, parent INT, document TEXT, price TEXT); ${seed}`,
+	);
+	const pg = createPgAdapter(client, {
+		borrowedClient: true,
+		schemaName: 'pg_temp',
+	});
+	for (const adapter of [pg, createSqliteAdapter(database)]) {
+		const sqlite = adapter !== pg;
+		const orm = createOrm({ schema: definition, adapter });
+		const next = (binding: string) =>
+			orm.select('nodes').join(binding, {
+				as: 'previous',
+				on: eq('nodes.parent', exprRef('previous.id')),
+			});
+		const json = orm
+			.recursive('walk', {
+				base: orm
+					.select('nodes')
+					.where(eq('id', 1))
+					.columns(['id', 'document']),
+				step: next('walk').columns([
+					exprRef('nodes.id').as('id'),
+					fn('jsonb_build_object', literal('made'), literal(2)).as('document'),
+				]),
+			})
+			.columns(['id', 'document'])
+			.orderBy('id');
+		expect(json.dump()).toMatchObject({
+			sql: sqlite
+				? `WITH RECURSIVE "walk" AS (SELECT "nodes"."id", "nodes"."document" FROM "main"."nodes" WHERE "nodes"."id" = $1 UNION ALL SELECT "nodes"."id" AS "id", "dbsp_jsonb_normalize"("json_object"('made', 2)) AS "document" FROM "main"."nodes" JOIN "walk" AS "previous" ON "nodes"."parent" = "previous"."id") SELECT "walk"."id", "walk"."document" FROM "walk" ORDER BY "walk"."id" ASC NULLS LAST`
+				: `WITH RECURSIVE walk AS (SELECT nodes.id, nodes.document FROM pg_temp.nodes WHERE nodes.id = $1 UNION ALL SELECT nodes.id AS id, jsonb_build_object('made', 2) AS document FROM pg_temp.nodes JOIN walk AS previous ON nodes.parent = previous.id) SELECT walk.id, walk.document FROM walk ORDER BY walk.id ASC`,
+			params: sqlite ? [1n] : [1],
+		});
+		expect(await json.all()).toStrictEqual([
+			{ id: 1, document: { seed: 1 } },
+			{ id: 2, document: { made: 2 } },
+		]);
+		const name = '__dbsp_order_values';
+		const ordered = orm
+			.recursive(name, {
+				base: orm
+					.select('nodes')
+					.columns(['id', lag('price').orderBy('id').as('observed')])
+					.orderBy('observed')
+					.limit(1),
+				step: next(name).columns([
+					exprRef('nodes.id').as('id'),
+					exprRef('previous.observed').as('observed'),
+				]),
+			})
+			.columns(['id', 'observed'])
+			.orderBy('id');
+		const orderedValue = '"__dbsp_order_values"."__dbsp_order_value_1"';
+		const nonnegative = `"substr"(${orderedValue}, 1, 1) <> '-'`;
+		const magnitude = `"printf"('%06d', "instr"("ltrim"(${orderedValue}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${orderedValue}, '-'), '.', ''), '0')`;
+		expect(ordered.dump()).toMatchObject({
+			sql: sqlite
+				? `WITH RECURSIVE "__dbsp_order_values" AS (SELECT "__dbsp_recursive_anchor".* FROM (WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "nodes"."id" AS "__dbsp_order_value_0", "lag"("nodes"."price") OVER (ORDER BY "nodes"."id" ASC NULLS LAST) AS "__dbsp_order_value_1" FROM "main"."nodes") SELECT "__dbsp_order_values"."__dbsp_order_value_0" AS "id", ${orderedValue} AS "observed" FROM "__dbsp_order_values" ORDER BY ${nonnegative} ASC NULLS LAST, "iif"(NOT (${nonnegative}), ${magnitude}, NULL) DESC NULLS FIRST, "iif"(${nonnegative}, ${magnitude}, NULL) ASC NULLS LAST LIMIT 1) AS "__dbsp_recursive_anchor" UNION ALL SELECT "nodes"."id" AS "id", "previous"."observed" AS "observed" FROM "main"."nodes" JOIN "__dbsp_order_values" AS "previous" ON "nodes"."parent" = "previous"."id") SELECT "__dbsp_order_values"."id", "__dbsp_order_values"."observed" FROM "__dbsp_order_values" ORDER BY "__dbsp_order_values"."id" ASC NULLS LAST`
+				: 'WITH RECURSIVE __dbsp_order_values AS ((SELECT nodes.id, lag(nodes.price) OVER (ORDER BY nodes.id ASC) AS observed FROM pg_temp.nodes ORDER BY observed ASC LIMIT 1) UNION ALL SELECT nodes.id AS id, previous.observed AS observed FROM pg_temp.nodes JOIN __dbsp_order_values AS previous ON nodes.parent = previous.id) SELECT __dbsp_order_values.id, __dbsp_order_values.observed FROM __dbsp_order_values ORDER BY __dbsp_order_values.id ASC',
+			params: [],
+		});
+		expect(await ordered.all()).toStrictEqual([
+			{ id: 2, observed: '1.00000000' },
 		]);
 	}
 });

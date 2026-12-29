@@ -87,6 +87,22 @@ export function checkRecursiveStep(
 
 function recursiveScans(tree: unknown, name: string): number {
 	if (tree === null || typeof tree !== 'object') return 0;
+	if ('SelectStmt' in tree) {
+		const { SelectStmt: select } = tree as Extract<
+			Node,
+			{ SelectStmt: unknown }
+		>;
+		// A local WITH shadows the outer binding throughout this SQLite SELECT.
+		if (
+			select.withClause?.ctes?.some(
+				(cte) =>
+					'CommonTableExpr' in cte &&
+					typeof cte.CommonTableExpr.ctename === 'string' &&
+					foldSqliteIdentifier(cte.CommonTableExpr.ctename) === name,
+			)
+		)
+			return 0;
+	}
 	if ('RangeVar' in tree) {
 		const { RangeVar: range } = tree as Extract<Node, { RangeVar: unknown }>;
 		return Number(
@@ -130,10 +146,7 @@ export function finishRecursiveArms(
 		const other = stepOutputs[index]!;
 		const first = compoundOutput(output);
 		const next = compoundOutput(other);
-		if (
-			!matchingCompoundType(first, next) ||
-			output.inlineJsonb !== other.inlineJsonb
-		)
+		if (!matchingCompoundType(first, next))
 			refuseRecursiveRead(
 				`Select matching storage and read options at output ${index + 1} of the anchor and step.`,
 			);
@@ -146,8 +159,10 @@ export function finishRecursiveArms(
 			refuseRecursiveRead(
 				`Use UNION ALL or supply a comparable binary-collated value for "${output.output}" in both arms.`,
 			);
+		const { inlineJsonb, ...named } = output;
 		return {
-			...output,
+			...named,
+			...(inlineJsonb && other.inlineJsonb && { inlineJsonb: true as const }),
 			column: {
 				...output.column,
 				nullable: true,
