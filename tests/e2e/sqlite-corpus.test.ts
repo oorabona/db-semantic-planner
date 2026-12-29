@@ -2606,7 +2606,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		[12, '"1"'],
 		[13, '1'],
 		[14, 'null'],
-		[15, '{"escaped\\"key":"value"}'],
+		[15, '{"escaped\\"key":"value","":true}'],
 	] as const;
 	const seed = database.prepare(
 		'INSERT INTO documents (id, document, raw, items, desired, counts, numbers, small, uuids, key, active, amount) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -2748,6 +2748,24 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 	const keyRequest = `EXISTS (SELECT 1 FROM "temp"."json_each"($1) AS "__dbsp_document_key" WHERE "__dbsp_document_key"."type" = 'text' AND`;
 	const keyValue = '"__dbsp_document_key"."value"';
 	const extracted = `"dbsp_jsonb_extract"(${docSql}, 'child')`;
+	const authoredKey = (value: string | null) =>
+		({
+			kind: 'jsonExists',
+			field: 'document',
+			key: { kind: 'param', value },
+		}) as const;
+	const nqlKey = pg.nql`documents | where document ? ${'a.b'} | select id | order by id`;
+	expect(nqlKey.dump()).toMatchObject({
+		sql: 'SELECT documents.id FROM pg_temp.documents WHERE documents.document ? $1 ORDER BY documents.id ASC',
+		params: ['a.b'],
+	});
+	expect(await nqlKey.all()).toStrictEqual(rows(1, 2, 3, 6, 7, 8, 9));
+	const nqlPath = pg.nql`documents | where id = 5 | select json_path_text(document, ${'child'}, ${'a.b'}) as value`;
+	expect(nqlPath.dump()).toMatchObject({
+		sql: 'SELECT documents.document #>> $1 AS value FROM pg_temp.documents WHERE documents.id = $2',
+		params: [['child', 'a.b'], 5],
+	});
+	expect(await nqlPath.all()).toStrictEqual([{ value: '2' }]);
 	expect(
 		database.prepare('SELECT id FROM documents WHERE document = ?').all(exact),
 	).toEqual([]);
@@ -2808,6 +2826,30 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 				['a.b'],
 				['a.b'],
 				rows(1, 2, 3, 6, 7, 8, 9),
+			],
+			[
+				authoredKey('a.b'),
+				'documents.document ? $1',
+				nullable(docSql, '$1', documentMatch(docSql, '$1')),
+				['a.b'],
+				['a.b'],
+				rows(1, 2, 3, 6, 7, 8, 9),
+			],
+			[
+				authoredKey(''),
+				'documents.document ? $1',
+				nullable(docSql, '$1', documentMatch(docSql, '$1')),
+				[''],
+				[''],
+				rows(15),
+			],
+			[
+				not(authoredKey(null)),
+				'NOT (documents.document ? $1)',
+				`NOT (${nullable(docSql, '$1', documentMatch(docSql, '$1'))})`,
+				[null],
+				[null],
+				[],
 			],
 			[
 				keyed,
@@ -3547,10 +3589,89 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		expect(
 			(await remove.execute()).sort((left, right) => left.id - right.id),
 		).toStrictEqual(rows(2, 6));
+		const nullableDelete = orm
+			.delete('documents')
+			.where(not(authoredKey(null)))
+			.returning(['id']);
+		const nullableDump = nullableDelete.dump();
+		expect([nullableDump.sql, nullableDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						'DELETE FROM pg_temp.documents WHERE NOT (documents.document ? $1) RETURNING documents.id AS id',
+						[null],
+					]
+				: [
+						`DELETE FROM "main"."documents" WHERE NOT (${keyWhere('$1')}) RETURNING "documents"."id" AS "id"`,
+						[null],
+					],
+		);
+		expect(await nullableDelete.execute()).toStrictEqual([]);
 		expect(await ids.where(inArray('id', [2, 5, 6, 7])).all()).toStrictEqual(
 			rows(5, 7),
 		);
+		if (orm === pg) {
+			const detached = ids.where(
+				existsSubquery(
+					subquery('documents')
+						.where(eq('id', outerRef('id')))
+						.where(authoredKey('escaped"key')),
+				),
+			);
+			const dump = detached.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([
+				'SELECT documents.id FROM pg_temp.documents WHERE EXISTS (SELECT 1 FROM pg_temp.documents AS documents_sq WHERE documents_sq.id = documents.id AND documents_sq.document ? $1) ORDER BY documents.id ASC',
+				['escaped"key'],
+			]);
+			expect(await detached.all()).toStrictEqual(rows(15));
+		}
+		const authoredWrite = (key: string) =>
+			and(authoredKey(key), or(eq('id', 15), eq('id', 14)));
+		const authoredUpdate = orm
+			.update('documents')
+			.set({ key: 'authored' })
+			.where(authoredWrite('escaped"key'))
+			.returning(['id', 'key']);
+		const authoredDelete = orm
+			.delete('documents')
+			.where(authoredWrite(''))
+			.returning(['id']);
+		for (const [query, pgSql, sqliteSql, params, expected] of [
+			[
+				authoredUpdate,
+				'UPDATE pg_temp.documents SET key = $1 WHERE documents.document ? $2 AND (documents.id = $3 OR documents.id = $4) RETURNING documents.id AS id, documents.key AS key',
+				`UPDATE "main"."documents" SET "key" = $1 WHERE ${keyWhere('$2')} AND ("documents"."id" = $3 OR "documents"."id" = $4) RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
+				['authored', 'escaped"key', ...(orm === pg ? [15, 14] : [15n, 14n])],
+				[{ id: 15, key: 'authored' }],
+			],
+			[
+				authoredDelete,
+				'DELETE FROM pg_temp.documents WHERE documents.document ? $1 AND (documents.id = $2 OR documents.id = $3) RETURNING documents.id AS id',
+				`DELETE FROM "main"."documents" WHERE ${keyWhere('$1')} AND ("documents"."id" = $2 OR "documents"."id" = $3) RETURNING "documents"."id" AS "id"`,
+				['', ...(orm === pg ? [15, 14] : [15n, 14n])],
+				rows(15),
+			],
+		] as const) {
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([
+				orm === pg ? pgSql : sqliteSql,
+				params,
+			]);
+			expect(await query.execute()).toStrictEqual(expected);
+		}
 	}
+	class TaggedKey {
+		readonly kind = 'param';
+		readonly value = 'a.b';
+		get tag() {
+			return 'document-key';
+		}
+	}
+	await expect(
+		sqlite
+			.select('documents')
+			.where({ kind: 'jsonExists', field: 'document', key: new TaggedKey() })
+			.all(),
+	).rejects.toThrow('Use a text argument for SQLite JSONB key existence.');
 	const depth = `${'['.repeat(1000)}0${']'.repeat(1000)}`;
 	await expect(
 		sqlite
