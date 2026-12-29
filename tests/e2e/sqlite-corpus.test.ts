@@ -178,7 +178,7 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 			: 'SELECT "events"."score" AS "__dbsp_cursor_0", "events"."seq" AS "__dbsp_cursor_1", "events"."seq" FROM "main"."events"';
 		const forward = postgres
 			? `${select} WHERE ROW(events.score, events.seq) > ROW($1, $2) AND (events.score > $1 OR events.score = $1 AND events.seq > $2) ORDER BY events.score ASC NULLS LAST, events.seq ASC NULLS LAST LIMIT 21`
-			: `${select} WHERE ("events"."score", "events"."seq") > ($1, $2) ORDER BY "events"."score" ASC NULLS LAST, "events"."seq" ASC NULLS LAST LIMIT 21`;
+			: `${select} WHERE ("events"."score", "events"."seq") > ($1, $2) AND "events"."score" >= $1 ORDER BY "events"."score" ASC NULLS LAST, "events"."seq" ASC NULLS LAST LIMIT 21`;
 		expect(receipt.mock.calls).toStrictEqual([
 			[forward, postgres ? [1, 95000] : [1n, 95000n]],
 		]);
@@ -221,7 +221,7 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 		);
 		const backward = postgres
 			? `${select} WHERE ROW(events.score, events.seq) < ROW($1, $2) AND (events.score < $1 OR events.score = $1 AND events.seq < $2) ORDER BY events.score DESC NULLS FIRST, events.seq DESC NULLS FIRST LIMIT 3`
-			: `${select} WHERE ("events"."score", "events"."seq") < ($1, $2) ORDER BY "events"."score" DESC NULLS FIRST, "events"."seq" DESC NULLS FIRST LIMIT 3`;
+			: `${select} WHERE ("events"."score", "events"."seq") < ($1, $2) AND "events"."score" <= $1 ORDER BY "events"."score" DESC NULLS FIRST, "events"."seq" DESC NULLS FIRST LIMIT 3`;
 		expect(receipt.mock.calls).toStrictEqual([
 			[backward, postgres ? [1, 95001] : [1n, 95001n]],
 		]);
@@ -246,7 +246,7 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 		expect(changedOrder.data).toStrictEqual([{ seq: 95001 }, { seq: 95002 }]);
 		const afterHook = postgres
 			? 'SELECT events.seq, CAST(events.seq AS text) AS __dbsp_cursor_0, CAST(events.score AS text) AS __dbsp_cursor_1 FROM pg_temp.events WHERE events.seq >= $1 AND ROW(events.seq, events.score) > ROW($2, $3) AND (events.seq > $2 OR events.seq = $2 AND events.score > $3) ORDER BY events.seq ASC NULLS LAST, events.score ASC NULLS LAST LIMIT 3'
-			: 'SELECT "events"."seq" AS "__dbsp_cursor_0", "events"."score" AS "__dbsp_cursor_1", "events"."seq" FROM "main"."events" WHERE "events"."seq" >= $1 AND ("events"."seq", "events"."score") > ($2, $3) ORDER BY "events"."seq" ASC NULLS LAST, "events"."score" ASC NULLS LAST LIMIT 3';
+			: 'SELECT "events"."seq" AS "__dbsp_cursor_0", "events"."score" AS "__dbsp_cursor_1", "events"."seq" FROM "main"."events" WHERE "events"."seq" >= $1 AND ("events"."seq", "events"."score") > ($2, $3) AND "events"."seq" >= $2 ORDER BY "events"."seq" ASC NULLS LAST, "events"."score" ASC NULLS LAST LIMIT 3';
 		expect(receipt.mock.calls).toStrictEqual([
 			[afterHook, postgres ? [94990, 95000, 1] : [94990n, 95000n, 1n]],
 		]);
@@ -273,16 +273,22 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 		).rejects.toThrow("cursor is missing ordered key 'seq'");
 		expect(pgQueries).not.toHaveBeenCalled();
 		expect(liteStatements).not.toHaveBeenCalled();
+		const earlierGroup = 'INSERT INTO events VALUES (-1, 0)';
+		if (postgres) await client.query(earlierGroup);
+		else database.exec(earlierGroup);
 		const nullBoundary = await orm
 			.select('events')
-			.columns(['seq'])
+			.columns(['score', 'seq'])
 			.orderBy('score')
 			.orderBy('seq', 'asc', { nulls: 'first' })
 			.cursorPaginate({
 				limit: 2,
 				cursor: Buffer.from('{"score":1,"seq":null}').toString('base64'),
 			});
-		expect(nullBoundary.data).toStrictEqual([{ seq: 1 }, { seq: 2 }]);
+		expect(nullBoundary.data).toStrictEqual([
+			{ score: 1, seq: 1 },
+			{ score: 1, seq: 2 },
+		]);
 		const nextGroup = 'INSERT INTO events VALUES (1, 2), (2, 2)';
 		if (postgres) await client.query(nextGroup);
 		else database.exec(nextGroup);
@@ -307,6 +313,35 @@ it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
 			{ score: 1, seq: 1 },
 			{ score: 2, seq: 2 },
 		]);
+		if (!postgres) {
+			database.exec(`DROP INDEX events_score_seq;
+				CREATE INDEX events_present_score_seq ON events(score, seq) WHERE score IS NOT NULL;`);
+			sqliteStepped.mockClear();
+			const partialForward = await read.cursorPaginate({
+				limit: 20,
+				cursor: seed.nextCursor,
+			});
+			const partialBackward = await read.cursorPaginate({
+				limit: 2,
+				cursor: page.prevCursor,
+				direction: 'backward',
+			});
+			expect(partialForward).toStrictEqual(page);
+			expect(partialBackward).toStrictEqual(previous);
+			expect(sqliteStepped.mock.calls).toStrictEqual([
+				[forward, [{ $1: 1n, $2: 95000n }], 21, [1n, 95021n, 95021n]],
+				[backward, [{ $1: 1n, $2: 95001n }], 3, [1n, 94998n, 94998n]],
+			]);
+			for (const [[sql, [bindings]], operator] of [
+				[sqliteStepped.mock.calls[0]!, '>'],
+				[sqliteStepped.mock.calls[1]!, '<'],
+			] as const) {
+				const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(bindings);
+				expect(plan.map(({ detail }) => detail)).toContain(
+					`SEARCH main.events USING COVERING INDEX events_present_score_seq ((score,seq)${operator}(?,?))`,
+				);
+			}
+		}
 	}
 });
 
@@ -316,7 +351,7 @@ it('resumes a three-key window and keeps a later nullable cursor key scalar on b
 	const database = openSqliteDatabase();
 	onTestFinished(() => database.close());
 	const setup = `TABLE entries (id integer NOT NULL, score integer NOT NULL, lane integer NOT NULL, slot integer);
-		INSERT INTO entries VALUES (1,1,1,5),(2,1,1,7),(3,1,1,NULL),(4,1,2,NULL),(5,2,1,8);`;
+		INSERT INTO entries VALUES (1,10,20,5),(2,10,20,7),(3,10,20,NULL),(4,10,21,NULL),(5,11,20,8);`;
 	await client.query(`CREATE TEMP ${setup}`);
 	database.exec(`CREATE ${setup}`);
 	const required = { type: 'integer', nullable: false } as const;
@@ -359,8 +394,8 @@ it('resumes a three-key window and keeps a later nullable cursor key scalar on b
 		expect(receipt).toHaveBeenLastCalledWith(
 			postgres
 				? 'SELECT __dbsp_page.* FROM (SELECT entries.id, row_number() OVER (ORDER BY entries.id ASC) AS position, CAST(entries.score AS text) AS __dbsp_cursor_0, CAST(entries.lane AS text) AS __dbsp_cursor_1, CAST(entries.id AS text) AS __dbsp_cursor_2, entries.score AS __dbsp_sort_0, entries.lane AS __dbsp_sort_1, entries.id AS __dbsp_sort_2 FROM pg_temp.entries) AS __dbsp_page WHERE ROW(__dbsp_page.__dbsp_sort_0, __dbsp_page.__dbsp_sort_1, __dbsp_page.__dbsp_sort_2) > ROW($1, $2, $3) AND (__dbsp_page.__dbsp_sort_0 > $1 OR __dbsp_page.__dbsp_sort_0 = $1 AND (__dbsp_page.__dbsp_sort_1 > $2 OR __dbsp_page.__dbsp_sort_1 = $2 AND __dbsp_page.__dbsp_sort_2 > $3)) ORDER BY __dbsp_page.__dbsp_sort_0 ASC NULLS LAST, __dbsp_page.__dbsp_sort_1 ASC NULLS LAST, __dbsp_page.__dbsp_sort_2 ASC NULLS LAST LIMIT 4'
-				: 'SELECT "__dbsp_page".* FROM (SELECT "entries"."score" AS "__dbsp_cursor_0", "entries"."lane" AS "__dbsp_cursor_1", "entries"."id" AS "__dbsp_cursor_2", "entries"."id", "row_number"() OVER (ORDER BY "entries"."id" ASC NULLS LAST) AS "position" FROM "main"."entries") AS "__dbsp_page" WHERE ("__dbsp_page"."__dbsp_cursor_0", "__dbsp_page"."__dbsp_cursor_1", "__dbsp_page"."__dbsp_cursor_2") > ($1, $2, $3) ORDER BY "__dbsp_page"."__dbsp_cursor_0" ASC NULLS LAST, "__dbsp_page"."__dbsp_cursor_1" ASC NULLS LAST, "__dbsp_page"."__dbsp_cursor_2" ASC NULLS LAST LIMIT 4',
-			postgres ? [1, 1, 1] : [1n, 1n, 1n],
+				: 'SELECT "__dbsp_page".* FROM (SELECT "entries"."score" AS "__dbsp_cursor_0", "entries"."lane" AS "__dbsp_cursor_1", "entries"."id" AS "__dbsp_cursor_2", "entries"."id", "row_number"() OVER (ORDER BY "entries"."id" ASC NULLS LAST) AS "position" FROM "main"."entries") AS "__dbsp_page" WHERE ("__dbsp_page"."__dbsp_cursor_0", "__dbsp_page"."__dbsp_cursor_1", "__dbsp_page"."__dbsp_cursor_2") > ($1, $2, $3) AND "__dbsp_page"."__dbsp_cursor_0" >= $1 ORDER BY "__dbsp_page"."__dbsp_cursor_0" ASC NULLS LAST, "__dbsp_page"."__dbsp_cursor_1" ASC NULLS LAST, "__dbsp_page"."__dbsp_cursor_2" ASC NULLS LAST LIMIT 4',
+			postgres ? [10, 20, 1] : [10n, 20n, 1n],
 		);
 		const nullable = await orm
 			.select('entries')
@@ -370,14 +405,14 @@ it('resumes a three-key window and keeps a later nullable cursor key scalar on b
 			.orderBy('id')
 			.cursorPaginate({
 				limit: 3,
-				cursor: Buffer.from('{"score":1,"slot":7,"id":2}').toString('base64'),
+				cursor: Buffer.from('{"score":10,"slot":7,"id":2}').toString('base64'),
 			});
 		expect(nullable.data).toStrictEqual([{ id: 3 }, { id: 4 }, { id: 5 }]);
 		expect(receipt).toHaveBeenLastCalledWith(
 			postgres
 				? 'SELECT entries.id, CAST(entries.score AS text) AS __dbsp_cursor_0, CAST(entries.slot AS text) AS __dbsp_cursor_1, CAST(entries.id AS text) AS __dbsp_cursor_2 FROM pg_temp.entries WHERE entries.score > $1 OR entries.score = $1 AND (entries.slot > $2 OR entries.slot IS NULL OR entries.slot = $2 AND entries.id > $3) ORDER BY entries.score ASC NULLS LAST, entries.slot ASC NULLS LAST, entries.id ASC NULLS LAST LIMIT 4'
 				: 'SELECT "entries"."score" AS "__dbsp_cursor_0", "entries"."slot" AS "__dbsp_cursor_1", "entries"."id" AS "__dbsp_cursor_2", "entries"."id" FROM "main"."entries" WHERE "entries"."score" > $1 OR "entries"."score" = $1 AND ("entries"."slot" > $2 OR "entries"."slot" IS NULL OR "entries"."slot" = $2 AND "entries"."id" > $3) ORDER BY "entries"."score" ASC NULLS LAST, "entries"."slot" ASC NULLS LAST, "entries"."id" ASC NULLS LAST LIMIT 4',
-			postgres ? [1, 7, 2] : [1n, 7n, 2n],
+			postgres ? [10, 7, 2] : [10n, 7n, 2n],
 		);
 	}
 });
@@ -1049,7 +1084,7 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 					'SELECT "__dbsp_page".* FROM (SELECT "posts"."label" AS "__dbsp_cursor_0", "posts"."id" AS "__dbsp_cursor_1",',
 					'"posts"."id", "row_number"() OVER (ORDER BY "posts"."id" ASC NULLS LAST) AS "position"',
 					'FROM "main"."posts" WHERE "posts"."kept" = $1 AND "posts"."id" <= $2) AS "__dbsp_page"',
-					'WHERE ("__dbsp_page"."__dbsp_cursor_0", "__dbsp_page"."__dbsp_cursor_1") > ($3, $4)',
+					'WHERE ("__dbsp_page"."__dbsp_cursor_0", "__dbsp_page"."__dbsp_cursor_1") > ($3, $4) AND "__dbsp_page"."__dbsp_cursor_0" >= $3',
 					'ORDER BY "__dbsp_page"."__dbsp_cursor_0" ASC NULLS LAST, "__dbsp_page"."__dbsp_cursor_1" ASC NULLS LAST LIMIT 4',
 				].join(' '),
 				[1n, 5n, 'a', 2n],

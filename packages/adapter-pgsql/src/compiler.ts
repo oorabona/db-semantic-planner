@@ -744,7 +744,7 @@ export function compileCursorSeek(
 		comparison = (operator, { column }, right) =>
 			binaryExpr(operator, column, right),
 		hasNativeComparison = () => true,
-		retainScalar = false,
+		plannerBound = 'scalar',
 	}: {
 		readonly comparison?: (
 			operator: '=' | '>' | '<',
@@ -752,7 +752,7 @@ export function compileCursorSeek(
 			right: Node,
 		) => Node;
 		readonly hasNativeComparison?: (key: CursorOrder) => boolean;
-		readonly retainScalar?: boolean;
+		readonly plannerBound?: 'scalar' | 'leading';
 	} = {},
 ): Node {
 	const ascending = keys[0]?.asc;
@@ -785,7 +785,13 @@ export function compileCursorSeek(
 				},
 			},
 		);
-		if (!retainScalar) return rowSeek;
+		if (plannerBound === 'leading') {
+			// Put the row term first so SQLite can use the full composite range.
+			return andExpr(
+				rowSeek,
+				binaryExpr(ascending ? '>=' : '<=', keys[0]!.column, rowBindings[0]!),
+			);
+		}
 	}
 
 	const terms = keys.map((key, index) => {
@@ -3871,7 +3877,7 @@ export class PlanCompiler {
 								return createParamRef(++this.state.paramIndex);
 							},
 							// Keep the scalar branches usable for pruning and remote filters.
-							{ retainScalar: true },
+							{ plannerBound: 'scalar' },
 						),
 		};
 	}

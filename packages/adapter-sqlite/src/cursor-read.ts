@@ -97,6 +97,7 @@ function sqliteSeek(
 			},
 		}),
 		{
+			plannerBound: 'leading',
 			comparison: (operator, { column, declaration }, right) =>
 				sqliteDecimalReadComparison.predicate?.({
 					operator,
