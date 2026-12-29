@@ -2463,20 +2463,42 @@ export function introspect(database, options) {
 			).toStrictEqual(await readFile(join(directory, 'recovered.ts')));
 		}
 		const variant = file.toLowerCase();
-		if (variant !== file && !existsSync(join(directory, variant))) {
-			const distinctPath = `${variant}-wal/recovered.ts`;
-			const distinct = execute(directory, [
-				'introspect',
-				'--db',
-				`sqlite:${file}`,
-				'--out',
-				distinctPath,
-			]);
-			expect(distinct.status, distinct.stderr).toBe(0);
-			expect(await readFile(join(directory, distinctPath))).toStrictEqual(
-				await readFile(join(directory, 'recovered.ts')),
-			);
-		}
+		const databaseName = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			variant,
+		]);
+		expect([databaseName.status, databaseName.stderr]).toStrictEqual([
+			1,
+			'❌ The schema output refers to the input SQLite database. Choose a different --out file.\n',
+		]);
+		const auxiliaryName = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			`${variant}-WAL`,
+		]);
+		expect([auxiliaryName.status, auxiliaryName.stderr]).toStrictEqual([
+			1,
+			'❌ The schema output refers to an auxiliary file of the input SQLite database. Choose a different --out file.\n',
+		]);
+		expect(existsSync(join(directory, `${variant}-WAL`))).toBe(false);
+		expect(await readFile(source)).toStrictEqual(pristine);
+		const distinctPath = `exports/${variant}-WAL/recovered.ts`;
+		const distinct = execute(directory, [
+			'introspect',
+			'--db',
+			`sqlite:${file}`,
+			'--out',
+			distinctPath,
+		]);
+		expect(distinct.status, distinct.stderr).toBe(0);
+		expect(await readFile(join(directory, distinctPath))).toStrictEqual(
+			await readFile(join(directory, 'recovered.ts')),
+		);
 		const regenerated = execute(directory, [
 			'generate',
 			'ddl',

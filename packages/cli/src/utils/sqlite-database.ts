@@ -66,38 +66,6 @@ export function existingSqliteFile(path: string, mode: 'ro' | 'rw') {
 
 type FileIdentity = { readonly dev: bigint; readonly ino: bigint };
 
-/** Use the existing input name as a read-only witness of name lookup in its directory. */
-function auxiliaryPathSpelling(input: {
-	path: string;
-	identity: FileIdentity;
-}): (path: string) => string {
-	const name = basename(input.path);
-	const distinguishes = (variant: string) => {
-		if (variant === name) return false;
-		const found = statSync(join(dirname(input.path), variant), {
-			bigint: true,
-			throwIfNoEntry: false,
-		});
-		return (
-			found?.dev !== input.identity.dev || found.ino !== input.identity.ino
-		);
-	};
-	const caseSensitive = distinguishes(
-		name.replace(/[A-Za-z]/, (letter) =>
-			letter === letter.toLowerCase()
-				? letter.toUpperCase()
-				: letter.toLowerCase(),
-		),
-	);
-	const normalizationSensitive =
-		distinguishes(name.normalize('NFC')) ||
-		distinguishes(name.normalize('NFD'));
-	return (path) => {
-		const spelling = normalizationSensitive ? path : path.normalize('NFC');
-		return caseSensitive ? spelling : spelling.toLowerCase();
-	};
-}
-
 /** Resolve the existing path components before admitting each new directory. */
 function prepareOutputDirectory(
 	path: string,
@@ -157,19 +125,14 @@ export function writeSqliteOutput(
 		throw new Error('Use --out with a file path.');
 	const auxiliaryMessage =
 		'The schema output refers to an auxiliary file of the input SQLite database. Choose a different --out file.';
-	const spelling =
-		auxiliary.length > 0
-			? auxiliaryPathSpelling(input)
-			: (path: string) => path;
-	const reserved = auxiliary.map(spelling);
+	const inputDirectory = dirname(input.path);
+	const inputName = basename(input.path).toLowerCase();
+	const auxiliaryNames = auxiliary.map((file) => basename(file).toLowerCase());
 	const admit = (path: string) => {
-		const candidate = spelling(path);
-		if (
-			reserved.some(
-				(name) => candidate === name || candidate.startsWith(`${name}${sep}`),
-			)
-		)
-			throw new Error(auxiliaryMessage);
+		if (auxiliaryNames.length === 0 || dirname(path) !== inputDirectory) return;
+		const name = basename(path).toLowerCase();
+		if (name === inputName) throw new Error(input.message);
+		if (auxiliaryNames.includes(name)) throw new Error(auxiliaryMessage);
 	};
 	const identities = auxiliary.map((file) =>
 		statSync(file, { bigint: true, throwIfNoEntry: false }),

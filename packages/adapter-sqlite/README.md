@@ -84,6 +84,8 @@ the observation and returns a catalogue error.
 Choose an output path separate from the input schema, the database and its
 SQLite auxiliary files. Output paths follow the filesystem, including symlinks
 in parent paths.
+In the database directory, the database and auxiliary names are reserved
+regardless of letter case.
 
 Introspection recovers supported table declarations, including readable
 indexes, named checks and foreign key definitions. Views, triggers and the
