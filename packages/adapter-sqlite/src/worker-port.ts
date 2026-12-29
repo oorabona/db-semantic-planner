@@ -42,7 +42,11 @@ function pendingOutcome(
 	if (command !== 'statement') return;
 	const [inTransaction, statement] = args as SqliteRequest<'statement'>['args'];
 	if (statement.kind === 'raw') return 'statement';
-	if (statement.kind === 'compiled' && !inTransaction && !statement.rows)
+	if (
+		!inTransaction &&
+		((statement.kind === 'compiled' && !statement.rows) ||
+			statement.kind === 'mixed-insert')
+	)
 		return 'commit';
 }
 
