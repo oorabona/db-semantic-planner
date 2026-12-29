@@ -1887,7 +1887,7 @@ function sqliteUnnestBatch(cte: UnnestCteIntent): BatchValuesJoinPayload {
 				'withCte',
 				`Column "${column}" needs a declared source type.`,
 			);
-		return type;
+		return type.trim();
 	});
 	return { alias: cte.name, columns, data, types, ordinality: false };
 }
@@ -2058,9 +2058,8 @@ function prepareSqliteRead(
 		);
 	}
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
-	const outputColumn: ColumnLookup = (field, qualifier) => {
+	const checkUnqualifiedOutput = (field: string) => {
 		if (
-			qualifier === undefined &&
 			execution?.joins.some(
 				({ range }) =>
 					bindingOutput(range, field) !== undefined ||
@@ -2072,6 +2071,24 @@ function prepareSqliteRead(
 				`Ambiguous column reference "${field}"`,
 				'Qualify the column with its table or join alias.',
 			);
+	};
+	if (
+		selected?.type === 'fields' &&
+		bindings &&
+		((binding && !targetIntent.batchValuesSource) ||
+			execution?.joins.some(
+				({ kind, range }) =>
+					kind !== 'values' &&
+					range.source === 'local' &&
+					bindings.has(range.table),
+			))
+	) {
+		selected.fields.forEach(checkUnqualifiedOutput);
+	}
+	const closedReceiverStar =
+		expandReceiverWildcard && binding !== undefined && !execution?.joins.length;
+	const outputColumn: ColumnLookup = (field, qualifier) => {
+		if (qualifier === undefined) checkUnqualifiedOutput(field);
 		if (qualifier === undefined || qualifier === rootQualifier) {
 			const output = binding?.outputs.get(field);
 			if (output)
@@ -2113,6 +2130,7 @@ function prepareSqliteRead(
 				expression.kind !== 'relationColumn' &&
 				expression.kind !== 'aggregate' &&
 				expression.kind !== 'window' &&
+				!(closedReceiverStar && expression.kind === 'star') &&
 				!isComputedReadIntent(expression) &&
 				expression.kind !== 'subquery' &&
 				!(
@@ -2328,7 +2346,7 @@ function prepareSqliteRead(
 										!field ||
 										!('A_Star' in field) ||
 										(source !== rootQualifier &&
-											(source !== undefined || ranges.size > 1))
+											(source !== undefined || !closedReceiverStar))
 									)
 										return [target];
 									return Array.from(binding.outputs.keys(), (name) =>

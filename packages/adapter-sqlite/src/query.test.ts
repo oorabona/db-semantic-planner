@@ -2466,6 +2466,18 @@ test('refuses ambiguous aggregate scalars and named reads before preparing SQL',
 			],
 			[
 				orm
+					.withCte('input')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query((db) =>
+						db
+							.select('employees')
+							.join('input', { on: eq('employees.id', exprRef('input.id')) })
+							.columns(['id']),
+					),
+				'Ambiguous column reference "id"',
+			],
+			[
+				orm
 					.withCte('counts')
 					.as(employees.columns([count().as('n'), count('label').as('N')]))
 					.query((db) => db.select('counts').columns(['n', 'N'])),

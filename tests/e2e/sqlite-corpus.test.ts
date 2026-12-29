@@ -5568,18 +5568,26 @@ it('matches typed named sources in reads, inserts and upserts', async (test) => 
 					[null, 'null'],
 				];
 		const all = read().query((db) => db.select('picked').orderBy('id'));
-		expect(all.dump().sql).toBe(
-			readSql +
-				(sqlite
-					? ' SELECT "picked"."id", "picked"."counter", "picked"."document" FROM "picked" ORDER BY "picked"."id" ASC NULLS LAST'
-					: ' SELECT picked.* FROM picked ORDER BY picked.id ASC'),
+		const explicit = read().query((db) =>
+			db.select('picked').columns([star()]).orderBy('id'),
 		);
-		expect(all.dump().params).toStrictEqual(readParams);
-		expect(await all.all()).toStrictEqual([
+		const sqliteReceiver =
+			' SELECT "picked"."id", "picked"."counter", "picked"."document" FROM "picked" ORDER BY "picked"."id" ASC NULLS LAST';
+		const expectedRows = [
 			{ id: 1, counter: '9007199254740992', document: null },
 			{ id: 2, counter: '9007199254740993', document: null },
 			{ id: 3, counter: null, document: null },
-		]);
+		];
+		for (const [query, pgReceiver] of [
+			[all, ' SELECT picked.* FROM picked ORDER BY picked.id ASC'],
+			[explicit, ' SELECT * FROM picked ORDER BY picked.id ASC'],
+		] as const) {
+			expect(query.dump().sql).toBe(
+				readSql + (sqlite ? sqliteReceiver : pgReceiver),
+			);
+			expect(query.dump().params).toStrictEqual(readParams);
+			expect(await query.all()).toStrictEqual(expectedRows);
+		}
 		const sqlNull = read().query((db) =>
 			db
 				.select('picked')
@@ -5597,7 +5605,7 @@ it('matches typed named sources in reads, inserts and upserts', async (test) => 
 		expect(await sqlNull.all()).toStrictEqual([{ id: 1 }, { id: 3 }]);
 		const empty = orm
 			.withCte('input', { materialized: false })
-			.fromUnnest({ id: [] }, { id: 'int4' })
+			.fromUnnest({ id: [] }, { id: 'int4[] ' })
 			.withCte('picked', { materialized: true })
 			.as((db) => db.select('input').columns(['id']))
 			.query((db) => db.select('picked'));
@@ -5625,6 +5633,30 @@ it('matches typed named sources in reads, inserts and upserts', async (test) => 
 			{ id: 2 },
 			{ id: 3 },
 		]);
+		const activeEmployees = orm
+			.withCte('input')
+			.fromUnnest(
+				{ id: [1, 2], active: [true, false] },
+				{ id: 'int4', active: 'boolean' },
+			)
+			.query((db) =>
+				db
+					.select('employees')
+					.join('input', {
+						as: 'i',
+						on: and(eq('employees.id', exprRef('i.id')), eq('i.active', true)),
+					})
+					.columns([exprRef('employees.id').as('id')]),
+			);
+		expect(activeEmployees.dump().sql).toBe(
+			sqlite
+				? 'WITH "input" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "active" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") SELECT "employees"."id" AS "id" FROM "main"."employees" JOIN "input" AS "i" ON "employees"."id" = "i"."id" AND "i"."active" = $2'
+				: 'WITH input AS (SELECT t.id AS id, t.active AS active FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS boolean[])) AS active) AS t) SELECT employees.id AS id FROM pg_temp.employees JOIN input AS i ON employees.id = i.id AND i.active = $3',
+		);
+		expect(activeEmployees.dump().params).toStrictEqual(
+			sqlite ? ['[["1","1"],["2","0"]]', 1n] : [[1, 2], [true, false], true],
+		);
+		expect(await activeEmployees.all()).toStrictEqual([{ id: 1 }]);
 
 		const write = () =>
 			orm
