@@ -5637,27 +5637,33 @@ it('matches typed named sources in reads, inserts and upserts', async (test) => 
 		const activeEmployees = orm
 			.withCte('input')
 			.fromUnnest(
-				{ id: [1, 2], active: [true, false] },
-				{ id: 'int4', active: 'boolean' },
+				{ id: [99, 98], employeeId: [1, 2], active: [false, true] },
+				{ id: 'int4', employeeId: 'int4', active: 'boolean' },
 			)
 			.query((db) =>
 				db
 					.select('employees')
 					.join('input', {
 						as: 'i',
-						on: and(eq('employees.id', exprRef('i.id')), eq('i.active', true)),
+						on: and(
+							eq('employees.id', exprRef('i.employeeId')),
+							eq('i.active', true),
+						),
 					})
-					.columns([exprRef('employees.id').as('id')]),
+					.columns([exprRef('employees.id').as('id')])
+					.where(eq('id', 2)),
 			);
 		expect(activeEmployees.dump().sql).toBe(
 			sqlite
-				? 'WITH "input" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "active" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") SELECT "employees"."id" AS "id" FROM "main"."employees" JOIN "input" AS "i" ON "employees"."id" = "i"."id" AND "i"."active" = $2'
-				: 'WITH input AS (SELECT t.id AS id, t.active AS active FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS boolean[])) AS active) AS t) SELECT employees.id AS id FROM pg_temp.employees JOIN input AS i ON employees.id = i.id AND i.active = $3',
+				? 'WITH "input" AS (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "employeeId", CAST("__dbsp_batch_rows"."value" ->> 2 AS INTEGER) AS "active" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") SELECT "employees"."id" AS "id" FROM "main"."employees" JOIN "input" AS "i" ON "employees"."id" = "i"."employeeId" AND "i"."active" = $3 WHERE "employees"."id" = $2'
+				: 'WITH input AS (SELECT t.id AS id, t."employeeId" AS "employeeId", t.active AS active FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "employeeId", pg_catalog.unnest(CAST($3 AS boolean[])) AS active) AS t) SELECT employees.id AS id FROM pg_temp.employees JOIN input AS i ON employees.id = i."employeeId" AND i.active = $5 WHERE employees.id = $4',
 		);
 		expect(activeEmployees.dump().params).toStrictEqual(
-			sqlite ? ['[["1","1"],["2","0"]]', 1n] : [[1, 2], [true, false], true],
+			sqlite
+				? ['[["99","1","0"],["98","2","1"]]', 2n, 1n]
+				: [[99, 98], [1, 2], [false, true], 2, true],
 		);
-		expect(await activeEmployees.all()).toStrictEqual([{ id: 1 }]);
+		expect(await activeEmployees.all()).toStrictEqual([{ id: 2 }]);
 
 		const write = () =>
 			orm
