@@ -291,7 +291,12 @@ function includeJsonObject(pairs: Node[]): Node {
 	return result;
 }
 
-function typedIncludeCell(value: Node, storage: string, encoded: Node): Node {
+function typedIncludeCell(
+	value: Node,
+	storage: string,
+	encoded: Node,
+	invalid = funcCall('json_array', []),
+): Node {
 	return {
 		CaseExpr: {
 			arg: funcCall('typeof', [value]),
@@ -299,7 +304,7 @@ function typedIncludeCell(value: Node, storage: string, encoded: Node): Node {
 				{ CaseWhen: { expr: stringConstNode('null'), result: value } },
 				{ CaseWhen: { expr: stringConstNode(storage), result: encoded } },
 			],
-			defresult: funcCall('json_array', []),
+			defresult: invalid,
 		},
 	};
 }
@@ -426,33 +431,34 @@ export const sqliteCompilerDialect: CompilerDialect = {
 	render: deparseSqlite,
 	foldIdentifier: foldSqliteIdentifier,
 	aggregateRelationColumn(value, order, column) {
+		const invalid = stringConstNode('invalid boolean storage');
 		const cell: Node =
 			column && classifySqliteColumn(column).kind === 'boolean'
 				? funcCall('json', [
-						{
-							CaseExpr: {
-								args: [
-									{
-										CaseWhen: {
-											expr: binaryExpr('=', value, integerNode(0)),
-											result: stringConstNode('false'),
+						typedIncludeCell(
+							value,
+							'integer',
+							{
+								CaseExpr: {
+									args: [
+										{
+											CaseWhen: {
+												expr: binaryExpr('=', value, integerNode(0)),
+												result: stringConstNode('false'),
+											},
 										},
-									},
-									{
-										CaseWhen: {
-											expr: binaryExpr('=', value, integerNode(1)),
-											result: stringConstNode('true'),
+										{
+											CaseWhen: {
+												expr: binaryExpr('=', value, integerNode(1)),
+												result: stringConstNode('true'),
+											},
 										},
-									},
-									{
-										CaseWhen: {
-											expr: notNull(value),
-											result: stringConstNode('invalid boolean storage'),
-										},
-									},
-								],
+									],
+									defresult: invalid,
+								},
 							},
-						},
+							invalid,
+						),
 					])
 				: value;
 		return funcCall('json_group_array', [cell], { orderBy: [order] });

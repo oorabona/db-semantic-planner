@@ -1237,10 +1237,12 @@ try {
 ```
 
 A read binding retains a relation when its projection includes the relation
-key. Select a related field for a dotted scalar output or use `relation.*`
-for a nested result. A scalar array supports text, UUID, Boolean and 16- or
-32-bit integer fields. For other types, select the nested relation and project
-the field from its rows in the application.
+key. Select a related field for a dotted scalar output. Use `relation.*` for a
+supported non-recursive nested result and a scalar such as `allReports.name`
+for a recursive relation read. Scalar arrays support text, UUID, Boolean and
+16- or 32-bit integer fields. For a filtered target or another column type,
+read supported nested or typed relation rows and project the field in the
+application.
 
 ```js
 import { createOrm, ref, schema } from '@dbsp/core';

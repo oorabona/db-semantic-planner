@@ -397,6 +397,8 @@ export function resolveReportIncludes(
 		 * hold its relations, with the keys under the names that the binding gives.
 		 */
 		rootIsBinding?: boolean;
+		/** Proven relations of a binding use declared table scans. */
+		declaredBindingTargets?: boolean;
 		whereReservedNames?: readonly string[];
 		defaultPk?: string;
 		deriveFk?: (table: string, pk: string) => string;
@@ -468,6 +470,9 @@ export function resolveReportIncludes(
 			unreadableRange: nested.unreadableRange,
 		}),
 		...(options.classifySource && { classifySource: options.classifySource }),
+		...(options.declaredBindingTargets && {
+			declaredBindingTargets: true as const,
+		}),
 	};
 	const rootDefaultFilter =
 		options.skipRootDefaultFilter || intent.batchValuesSource
@@ -861,6 +866,7 @@ export function resolveReportIncludes(
 					strategy === 'join' || executionStrategy === 'join'
 						? 'query'
 						: intentPath,
+					options.declaredBindingTargets ? 'declared' : undefined,
 				);
 			const outputRange =
 				rangesByPath.get(relationPath)?.output ??

@@ -211,7 +211,9 @@ export function emittedColumnReference(
 export function resolveRelationTarget(
 	target: SqlIdentifier,
 	ctx: RelationTargetProjectionContext,
+	authority?: 'declared',
 ): ResolvedRelationTarget {
+	if (authority === 'declared') return { target };
 	const binding = sourceBindingFor(contextScope(ctx), target);
 	if (binding === undefined) return { target };
 	return {

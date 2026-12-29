@@ -5,7 +5,10 @@ import type {
 	ResolvedColumnOperand,
 	ResolvedRange,
 } from '@dbsp/types';
-import type { CursorReadSlot } from '@dbsp/types/internal';
+import type {
+	CursorReadSlot,
+	getTrustedNqlRelationFilterFields,
+} from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import { deparseQuoted } from './deparse.js';
 
@@ -74,6 +77,11 @@ export interface CompilerDialect {
 		parameters: unknown[],
 	) => Node | undefined;
 	readonly includeJson?: IncludeJsonDialect;
+	readonly declaredBindingTargets?: true;
+	readonly recordBindingRelationColumn?: (
+		output: string,
+		fields: NonNullable<ReturnType<typeof getTrustedNqlRelationFilterFields>>,
+	) => void;
 	readonly aggregateRelationColumn?: (
 		value: Node,
 		order: Node,

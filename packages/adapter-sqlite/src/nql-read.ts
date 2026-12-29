@@ -43,13 +43,15 @@ function invalidSequence(): never {
 	return deferredWrite('NQL read program with inconsistent bindings');
 }
 
-function refuseBindingRelation(): never {
+function refuseBindingRelation(
+	rewrite = 'Read the relation from its declared table.',
+): never {
 	const error = new NotYetSupportedError(
 		'Relation read from an NQL binding',
 		'SQLite read',
 		2223,
 	);
-	error.message += ' Read the relation from its declared table.';
+	error.message += ` ${rewrite}`;
 	throw error;
 }
 
@@ -128,7 +130,12 @@ function checkQuery(
 		)
 			return;
 		if (node.kind === 'relationFilter' && proof && !proof.recursive) return;
-		if (proof || bindings.has(query.from)) refuseBindingRelation();
+		if (proof || bindings.has(query.from))
+			refuseBindingRelation(
+				node.kind === 'relationFilter'
+					? 'Use a direct relation predicate or explicitly join the columns needed by the condition.'
+					: undefined,
+			);
 	});
 }
 

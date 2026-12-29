@@ -54,7 +54,6 @@ import {
 import {
 	type CursorRead,
 	cursorReadRequested,
-	getTrustedNqlRelationFilterFields,
 	type ResolvedIncludeNode,
 	type ResolvedRelationPath,
 	recordCursorSlots,
@@ -2474,6 +2473,10 @@ function prepareSqliteRead(
 		);
 	}
 	const local = execution?.rootRange.source === 'local';
+	const declaredBindingTargets =
+		local &&
+		deps.nqlBindingOutputSchemas?.get(plan.rootTable)?.relationFilters !==
+			undefined;
 	const binding = local
 		? (batchBindings.get(execution.rootRange.id) ??
 			bindings?.get(plan.rootTable))
@@ -2525,11 +2528,7 @@ function prepareSqliteRead(
 		throw new Error('Use forUpdate() without grouping or aggregates.');
 	if (requiresWriter && execution?.joins.length) deferredRead('Relation read');
 	if (execution?.includes.length) {
-		const provenBinding =
-			local &&
-			deps.nqlBindingOutputSchemas?.get(plan.rootTable)?.relationFilters !==
-				undefined;
-		if ((!ordinaryRead || local) && !provenBinding)
+		if ((!ordinaryRead || local) && !declaredBindingTargets)
 			deferredRead(
 				bindings ? 'Include in a named read' : 'Include in a composed read',
 				'Read the relation in a separate typed SELECT.',
@@ -2573,33 +2572,6 @@ function prepareSqliteRead(
 	);
 	const scalars = new Map<string, ScalarReadOutput>();
 	const selected = targetIntent.select;
-	if (selected?.type === 'expressions') {
-		for (const item of selected.columns) {
-			if (item.kind !== 'relationColumn' || item.as === undefined) continue;
-			const fields = getTrustedNqlRelationFilterFields(item);
-			if (!fields?.selectedColumn) continue;
-			const table = deps.model.getTable(
-				fields.hops.at(-1)?.target ?? fields.targetTable,
-			);
-			if (!table) deferredRead('Scalar from an undeclared related table');
-			const declaration = columnFromTable(fields.selectedColumn, table);
-			if (fields.recursive)
-				checkRecursiveIncludeKey(
-					columnFromTable(fields.recursive.targetKeyColumn, table),
-					columnFromTable(fields.recursive.selfRefColumn, table),
-					item.relation,
-				);
-			scalars.set(
-				item.as,
-				fields.cardinality === 'many'
-					? {
-							column: relationScalarArray(declaration, item.as),
-							canonicalRelationArray: true,
-						}
-					: { column: { ...declaration, nullable: true } },
-			);
-		}
-	}
 	for (const { intentPath, select } of execution?.expressionSubqueries ?? []) {
 		const index = /^select\.columns\[(\d+)\]$/.exec(intentPath)?.[1];
 		const target =
@@ -2834,6 +2806,32 @@ function prepareSqliteRead(
 		},
 		dialect: {
 			...sqliteCompilerDialect,
+			...(declaredBindingTargets && { declaredBindingTargets: true as const }),
+			recordBindingRelationColumn(output, fields) {
+				if (!fields.selectedColumn) return;
+				const related = deps.model.getTable(
+					fields.hops.at(-1)?.target ?? fields.targetTable,
+				);
+				if (!related) deferredRead('Scalar from an undeclared related table');
+				const declaration = columnFromTable(fields.selectedColumn, related);
+				if (fields.recursive)
+					checkRecursiveIncludeKey(
+						columnFromTable(fields.recursive.targetKeyColumn, related),
+						columnFromTable(fields.recursive.selfRefColumn, related),
+						typeof fields.relation === 'string'
+							? fields.relation
+							: fields.relation.join('.'),
+					);
+				scalars.set(
+					output,
+					fields.cardinality === 'many'
+						? {
+								column: relationScalarArray(declaration, output),
+								canonicalRelationArray: true,
+							}
+						: { column: { ...declaration, nullable: true } },
+				);
+			},
 			...(generalDistinctOn && { compileDistinctOnAlias: () => undefined }),
 			...(cursorRead && {
 				cursor: {

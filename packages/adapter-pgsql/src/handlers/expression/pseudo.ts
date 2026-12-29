@@ -139,11 +139,14 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		selectColumn,
 		ctx,
 	} = config;
-	requireRelationTargetColumns(
-		resolveRelationTarget(queryLocal(table), ctx),
-		[pkColumn, fkColumn, selectColumn].map(queryLocal),
-		'traversal column',
-	);
+	const physical =
+		config.bindingScalar && ctx.compilerDialect?.declaredBindingTargets;
+	if (!physical)
+		requireRelationTargetColumns(
+			resolveRelationTarget(queryLocal(table), ctx),
+			[pkColumn, fkColumn, selectColumn].map(queryLocal),
+			'traversal column',
+		);
 	const dbTable = resolveDeclaredIdentifier(
 		ctx.declaredNames,
 		ctx.dbCasing ?? 'preserve',
@@ -170,10 +173,16 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		outerAlias,
 		outerSeedColumn ?? (isAncestors ? fkColumn : pkColumn),
 	);
-	const schemaName = traversalSchema(table, dbTable, ctx);
+	const schemaName =
+		physical && ctx.schema
+			? queryLocal(ctx.schema)
+			: traversalSchema(table, dbTable, ctx);
 
 	// Inner alias for CTE iterations
-	const innerAlias = '__n';
+	let innerAlias = '__n';
+	const foldName = ctx.compilerDialect?.foldIdentifier;
+	if (config.bindingScalar && foldName)
+		while (foldName(dbOuter) === innerAlias) innerAlias += '_';
 	const cycle = config.bindingScalar
 		? ctx.compilerDialect?.recursiveIncludeCycle
 		: undefined;

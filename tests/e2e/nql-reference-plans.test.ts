@@ -1490,6 +1490,7 @@ describe('SQLite NQL reference guide reads', () => {
 				name: 'text',
 				active: 'boolean',
 				externalId: 'uuid',
+				salary: { type: 'decimal', dbType: 'numeric(10,2)', nullable: true },
 				departmentId: ref('departments', {
 					inverse: 'employees',
 					nullable: true,
@@ -1501,13 +1502,15 @@ describe('SQLite NQL reference guide reads', () => {
 		const database = openSqliteDatabase();
 		test.onTestFinished(() => database.close());
 		const seed = `CREATE TEMP TABLE departments(id INT PRIMARY KEY, name TEXT);
-			CREATE TEMP TABLE employees(id INT PRIMARY KEY, name TEXT, active BOOLEAN, "externalId" UUID, "departmentId" INT REFERENCES departments(id));
+			CREATE TEMP TABLE employees(id INT PRIMARY KEY, name TEXT, active BOOLEAN, "externalId" UUID, salary NUMERIC(10,2), "departmentId" INT REFERENCES departments(id));
 			INSERT INTO departments VALUES (1,'Sales'),(2,'Empty');
-			INSERT INTO employees VALUES (1,'Ada',TRUE,'00000000-0000-4000-8000-000000000002',1),
-			(2,'Ben',TRUE,'00000000-0000-4000-8000-000000000003',NULL),
-			(3,'Cy',FALSE,'00000000-0000-4000-8000-000000000001',1);`;
+			INSERT INTO employees VALUES (1,'Ada',TRUE,'00000000-0000-4000-8000-000000000002','12.30',1),
+			(2,'Ben',TRUE,'00000000-0000-4000-8000-000000000003',NULL,NULL),
+			(3,'Cy',FALSE,'00000000-0000-4000-8000-000000000001','0.01',1);`;
 		await client.query(seed);
-		database.exec(seed.replaceAll('TEMP ', ''));
+		database.exec(
+			seed.replaceAll('TEMP ', '').replace('NUMERIC(10,2)', 'TEXT'),
+		);
 		const pg = createOrm({
 			schema: definition,
 			adapter: createPgAdapter(client, {
@@ -1597,6 +1600,54 @@ describe('SQLite NQL reference guide reads', () => {
 			params: [],
 		});
 		expect(await scalarRead.all()).toStrictEqual(scalarRows);
+		const sameName = lite.nql`
+			departments | where id = 2 | select id, name | bind departments
+			employees | select id, name, departmentId | bind rc_0
+			rc_0 | select id, name, department.name | order by id
+		`;
+		expect(sameName.dump()).toMatchObject({
+			sql: 'WITH "departments" AS (SELECT "departments"."id", "departments"."name" FROM "main"."departments" WHERE "departments"."id" = $1), "rc_0" AS (SELECT "employees"."id", "employees"."name", "employees"."departmentId" FROM "main"."employees") SELECT "rc_0"."id", "rc_0"."name", (SELECT "rc_1"."name" FROM "main"."departments" AS "rc_1" WHERE "rc_1"."id" = "rc_0"."departmentId") AS "department.name" FROM "rc_0" ORDER BY "rc_0"."id" ASC NULLS LAST',
+			params: [2n],
+		});
+		expect(await sameName.all()).toStrictEqual(scalarRows);
+
+		const model = new ModelIRImpl(
+			new Map(definition.model.tables),
+			new Map(
+				[...definition.model.relations].map(([key, relation]) => [
+					key,
+					relation.source === 'employees' && relation.name === 'department'
+						? { ...relation, includeStrategy: 'join' as const }
+						: relation,
+				]),
+			),
+		);
+		const withJoin = createOrm({ model, adapter: sqliteAdapter }).nql`
+			employees | select id, name, departmentId | bind staff
+			with picked as (departments | select id)
+			staff | select id, name, department.* | order by id
+		`;
+		choose.mockClear();
+		const withDump = withJoin.dump();
+		expect(withDump).toMatchObject({
+			sql: 'WITH "staff" AS (SELECT "employees"."id", "employees"."name", "employees"."departmentId" FROM "main"."employees"), "picked" AS (SELECT "departments"."id" FROM "main"."departments") SELECT "staff"."id", "staff"."name", "department"."id" AS "department.id", "department"."name" AS "department.name", "department"."id" AS "__dbsp_presence_department" FROM "staff" LEFT JOIN "main"."departments" AS "department" ON "staff"."departmentId" = "department"."id" ORDER BY "staff"."id" ASC NULLS LAST',
+			params: [],
+		});
+		expect(choose).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				requested: { strategy: 'join', reason: 'relation hint' },
+			}),
+			undefined,
+		);
+		expect(withDump.plan?.decisions).toStrictEqual([
+			expect.objectContaining({
+				type: 'include-strategy',
+				choice: 'join',
+				reasoning: 'relation hint',
+			}),
+		]);
+		expect(await withJoin.all()).toStrictEqual(expected);
+
 		const many = `departments | select id, name | bind units
 			units | select id, employees.name, employees.id as employeeIds, employees.active, employees.externalId | order by id`;
 		const manyRows = [
@@ -1620,6 +1671,37 @@ describe('SQLite NQL reference guide reads', () => {
 		];
 		expect(await pg.nql`${nqlRaw(many)}`.all()).toStrictEqual(manyRows);
 		expect(await lite.nql`${nqlRaw(many)}`.all()).toStrictEqual(manyRows);
+		const nested = `departments | select id | bind units
+			units | select id, employees.*, employees.salary as pay | order by id`;
+		const nestedRows = [
+			{
+				id: 1,
+				employees: [
+					{
+						id: 1,
+						name: 'Ada',
+						active: true,
+						externalId: '00000000-0000-4000-8000-000000000002',
+						salary: '12.30',
+						pay: '12.30',
+						departmentId: 1,
+					},
+					{
+						id: 3,
+						name: 'Cy',
+						active: false,
+						externalId: '00000000-0000-4000-8000-000000000001',
+						salary: '0.01',
+						pay: '0.01',
+						departmentId: 1,
+					},
+				],
+			},
+			{ id: 2, employees: [] },
+		];
+		for (const orm of [pg, lite]) {
+			expect(await orm.nql`${nqlRaw(nested)}`.all()).toStrictEqual(nestedRows);
+		}
 		const predicate = `employees | select id, name, departmentId | bind staff
 			staff | where some(department, name = 'Sales') | select id | order by id`;
 		for (const orm of [pg, lite]) {
@@ -1646,17 +1728,31 @@ describe('SQLite NQL reference guide reads', () => {
 			sql: 'WITH "staff" AS (SELECT "employees"."id", "employees"."name", "employees"."departmentId" FROM "main"."employees") SELECT "staff"."id" FROM "staff" WHERE EXISTS (SELECT 1 FROM "main"."departments" AS "departments_exists_0" WHERE "staff"."departmentId" = "departments_exists_0"."id" AND "departments_exists_0"."name" = $1) ORDER BY "staff"."id" ASC NULLS LAST',
 			params: ['Sales'],
 		});
-		const snapshot = `employees | where id = 1 | select id, name, departmentId as sourceKey | bind staff
-			update employees set departmentId = 2 where id = 1 | select id | bind transferred
+		for (const orm of [pg, lite]) {
+			await orm
+				.insert('employees')
+				.values({
+					id: 7,
+					name: 'Eve',
+					active: true,
+					externalId: '00000000-0000-4000-8000-000000000004',
+					departmentId: 1,
+				})
+				.execute();
+		}
+		const snapshot = `employees | where id = 7 | select id, name, departmentId as sourceKey | bind staff
+			update employees set departmentId = 2 where id = 7 | select id | bind transferred
 			update departments set name = 'Sales now' where id = 1 | select id | bind renamed
 			staff | select id, name, department.*`;
 		const snapshotRows = [
-			{ id: 1, name: 'Ada', department: { id: 1, name: 'Sales now' } },
+			{ id: 7, name: 'Eve', department: { id: 1, name: 'Sales now' } },
 		];
 		expect(await pg.nql`${nqlRaw(snapshot)}`.all()).toStrictEqual(snapshotRows);
 		const snapshotRead = lite.nql`${nqlRaw(snapshot)}`;
 		choose.mockClear();
 		expect(snapshotRead.dump()).toMatchObject({
+			sql: `WITH "staff" AS (SELECT NULL AS "id", NULL AS "name", NULL AS "sourceKey" WHERE 0) SELECT "staff"."id", "staff"."name", COALESCE((SELECT "json_group_array"("json_object"('id', CASE "typeof"("__t__"."id") WHEN 'null' THEN "__t__"."id" WHEN 'integer' THEN "__t__"."id" ELSE "json_array"() END, 'name', "__t__"."name") ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."departments" AS "__t__" WHERE "__t__"."id" = "staff"."sourceKey"), '[]') AS "department_json" FROM "staff"`,
+			params: [],
 			plan: {
 				rootTable: 'staff',
 				decisions: [
@@ -1669,6 +1765,15 @@ describe('SQLite NQL reference guide reads', () => {
 		});
 		expect(choose).toHaveBeenCalledTimes(1);
 		expect(await snapshotRead.all()).toStrictEqual(snapshotRows);
+		for (const orm of [pg, lite]) {
+			expect(
+				await orm
+					.select('employees')
+					.columns(['id', 'departmentId'])
+					.where(eq('id', 7))
+					.all(),
+			).toStrictEqual([{ id: 7, departmentId: 2 }]);
+		}
 		const prepare = vi.spyOn(database, 'prepare');
 		const transaction = vi.spyOn(sqliteAdapter, 'transaction');
 		const missingProof = lite.nql`
@@ -1803,28 +1908,49 @@ describe('SQLite NQL reference guide reads', () => {
 						sql,
 						params: [],
 					});
-					const rows = [
-						{
-							name: 'Alice',
-							'allReports.name': [
-								'Bob',
-								'Carol',
-								'Dave',
-								'Eve',
-								'Frank',
-								'Grace',
-								'Heidi',
+					const byDepth = new Map([
+						[
+							'Alice',
+							[
+								['Bob', 'Carol'],
+								['Dave', 'Eve'],
+								['Frank', 'Grace', 'Heidi'],
 							],
-						},
-						{ name: 'Bob', 'allReports.name': ['Dave', 'Frank', 'Grace'] },
-						{ name: 'Carol', 'allReports.name': ['Eve', 'Heidi'] },
-						{ name: 'Dave', 'allReports.name': ['Frank', 'Grace'] },
-						{ name: 'Eve', 'allReports.name': ['Heidi'] },
-						{ name: 'Frank', 'allReports.name': [] },
-						{ name: 'Grace', 'allReports.name': [] },
-						{ name: 'Heidi', 'allReports.name': [] },
-					];
-					expect(rowMultiset(sqliteRows)).toStrictEqual(rowMultiset(rows));
+						],
+						['Bob', [['Dave'], ['Frank', 'Grace']]],
+						['Carol', [['Eve'], ['Heidi']]],
+						['Dave', [['Frank', 'Grace']]],
+						['Eve', [['Heidi']]],
+						['Frank', []],
+						['Grace', []],
+						['Heidi', []],
+					]);
+					for (const rows of [pgRows, sqliteRows]) {
+						const matches = rows as {
+							name: string;
+							'allReports.name': string[];
+						}[];
+						expect(matches.map(({ name }) => name).sort()).toStrictEqual([
+							...byDepth.keys(),
+						]);
+						for (const row of matches) {
+							const depths = byDepth.get(row.name) ?? [];
+							const reports = row['allReports.name'];
+							let start = 0;
+							const observed = depths.map((depth) => {
+								const names = reports.slice(start, start + depth.length).sort();
+								start += depth.length;
+								return names;
+							});
+							expect(row).toStrictEqual({
+								name: row.name,
+								'allReports.name': reports,
+							});
+							expect(reports).toHaveLength(start);
+							expect(observed).toStrictEqual(depths);
+						}
+					}
+					continue;
 				}
 				const { ast } = compile(nql, definition.model);
 				const finalOrder =

@@ -94,12 +94,18 @@ export function resolveAddressedColumn(
 	bound?: RelationBinding,
 ) {
 	const range = operand.range;
+	const declared =
+		range.source === 'declared' && ctx.compilerDialect?.declaredBindingTargets;
 	const binding =
 		bound ??
 		rangeFor(ctx.scope, range.alias) ??
 		// A body inside a condition is not in the scope: it binds from its table.
-		rangeBinding(queryLocal(range.alias), range.table, ctx.scope);
-	if (correlationRelation !== undefined)
+		rangeBinding(
+			queryLocal(range.alias),
+			range.table,
+			declared ? undefined : ctx.scope,
+		);
+	if (correlationRelation !== undefined && !declared)
 		requireRelationTargetColumn(
 			resolveRelationTarget(queryLocal(range.table), ctx),
 			queryLocal(operand.column),

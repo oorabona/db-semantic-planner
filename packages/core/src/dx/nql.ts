@@ -96,7 +96,11 @@ import type {
 } from '../intent-ast.js';
 import type { ModelIR, RelationIR } from '../model-ir.js';
 import type { PlanDecision, PlanReport } from '../planner.js';
-import { includeStrategyOf, planInScope } from '../planner.js';
+import {
+	includeStrategyOf,
+	planInScope,
+	resolveIncludeAuthority,
+} from '../planner.js';
 import { ExecutionError, InvalidOperationError } from './errors.js';
 import { and } from './filters.js';
 import {
@@ -553,11 +557,12 @@ function createBindingIncludeDecision(
 	const targetOrder = targetTable
 		? resolveJsonAggOrderKey(targetTable)
 		: undefined;
-	const declared = findModelRelation(
-		model,
-		relation.sourceTable,
-		relation.relation,
-	);
+	const declared =
+		resolveStrategy &&
+		findModelRelation(model, relation.sourceTable, relation.relation);
+	const intentPath = `include[${index}]`;
+	const requested =
+		declared && resolveIncludeAuthority(declared, include, {}, intentPath);
 	const choice =
 		resolveStrategy && declared
 			? resolveStrategy({
@@ -572,13 +577,29 @@ function createBindingIncludeDecision(
 					output: 'nested',
 					hasPerParentLimit: false,
 					defaultFilter: defaultFilters?.[relation.targetTable],
-					intentPath: `include[${index}]`,
+					intentPath,
 					relationPath: include.relation,
 					parent: undefined,
 					joinDropsData: false,
-					requested: undefined,
+					requested,
 				})
 			: undefined;
+	if (
+		choice &&
+		requested &&
+		requested.strategy !== (choice.equivalentTo ?? choice.strategy)
+	)
+		throw bindingFinalIncludeError(
+			intent.from,
+			include.relation,
+			`strategy '${requested.strategy}' was requested by ${requested.reason}`,
+		);
+	if (choice && relationType === 'hasMany' && choice.strategy !== 'json_agg')
+		throw bindingFinalIncludeError(
+			intent.from,
+			include.relation,
+			'use the json_agg strategy for a nested to-many relation',
+		);
 
 	return {
 		id: `binding-include-${index}`,
@@ -596,7 +617,8 @@ function createBindingIncludeDecision(
 				}),
 			...(targetOrder?.fallback && { orderByFallback: true }),
 			includeAlias: include.relation,
-			intentPath: `include[${index}]`,
+			intentPath,
+			...(choice?.equivalentTo && { includeEquivalentTo: choice.equivalentTo }),
 		},
 		choice: choice?.strategy ?? 'json_agg',
 		reasoning:
@@ -910,6 +932,15 @@ export function createBindingFinalPlan(
 			isAmbiguous: false,
 		},
 	});
+}
+
+function compiledBindingIncludePlan(
+	compiled: CompiledQuery,
+): PlanReport | undefined {
+	const plan = issuedValueMark(compiled, NQL_COMPILED_READ_PLAN) as
+		| PlanReport
+		| undefined;
+	return plan && bindingFinalPlanHasIncludes(plan) ? plan : undefined;
 }
 
 function bindingFinalPlanHasIncludes(planReport: PlanReport): boolean {
@@ -2191,7 +2222,9 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			bundle,
 			this.nqlBundleCompileOptions(),
 		);
+		const plan = compiledBindingIncludePlan(compiled);
 		return {
+			...(plan && { plan }),
 			sql: compiled.sql,
 			params: compiled.parameters as readonly unknown[],
 			meta: {
@@ -2637,6 +2670,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					),
 					this.nqlBundleCompileOptions(),
 				);
+				finalPlan = compiledBindingIncludePlan(compiled);
 				sequence.push({
 					kind: 'query',
 					sql: compiled.sql,
