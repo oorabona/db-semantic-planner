@@ -1273,7 +1273,11 @@ export function compileSelectEnvelope<T = unknown>(
 					deps,
 					execIntent.batchValuesSource,
 					execIntent.batchValuesSource ||
-						plan.execution?.joins.some((join) => join.kind === 'values')
+						plan.execution.rootRange.source === 'local' ||
+						plan.execution.joins.some(
+							({ kind, range }) =>
+								kind === 'values' || range.source === 'local',
+						)
 						? compilerDialect
 						: deps.compilerDialect,
 				)
