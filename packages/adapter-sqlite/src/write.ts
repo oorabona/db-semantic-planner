@@ -7,6 +7,7 @@ import {
 	compileUpsert,
 	compileUpsertSelect,
 	prepareBatchSelect,
+	resolvedMutationWhere,
 	unwrapIssuedParamIntent,
 	validateMutationRowCount,
 } from '@dbsp/adapter-pgsql/internal';
@@ -17,6 +18,7 @@ import {
 	type ColumnIR,
 	type CompiledQuery,
 	type CompileOptions,
+	type CteQueryIntent,
 	type DeleteIntent,
 	EXPRESSION_BRAND,
 	type ExpressionIntent,
@@ -366,20 +368,46 @@ function compileSqliteSelectWrite(
 		: compileInsertSelect(write, prepared, options, deps, lowerSource);
 }
 
-export function compileSqliteWrite(
+function sqliteWriteDeps(
 	intent: WriteIntent,
-	options?: CompileOptions,
-): { query: CompiledQuery; projection: SqliteReadProjection | undefined } {
+	options: CompileOptions | undefined,
+	nqlCtes?: CteQueryIntent['ctes'],
+) {
 	const upsertTarget =
 		intent.type === 'upsert' && intent.values.length > 1
 			? intent.table
 			: undefined;
-	const deps = sqliteMutationCompiler(
+	return sqliteMutationCompiler(
 		options,
 		upsertTarget,
 		undefined,
 		intent.type === 'update' || intent.type === 'delete',
+		nqlCtes,
 	);
+}
+
+export function preflightSqliteNqlWrite(
+	intent: ScalarWriteIntent,
+	options: CompileOptions,
+	ctes: CteQueryIntent['ctes'],
+): void {
+	const deps = sqliteWriteDeps(intent, options, ctes);
+	const where =
+		intent.type === 'update' || intent.type === 'delete'
+			? intent.where
+			: intent.type === 'upsert' && intent.action.type === 'doUpdate'
+				? intent.action.where
+				: undefined;
+	checkSqliteExpressions(where);
+	resolvedMutationWhere(where, intent.table, deps);
+}
+
+export function compileSqliteWrite(
+	intent: WriteIntent,
+	options?: CompileOptions,
+	nqlCtes?: CteQueryIntent['ctes'],
+): { query: CompiledQuery; projection: SqliteReadProjection | undefined } {
+	const deps = sqliteWriteDeps(intent, options, nqlCtes);
 	const table = deps.model.getTable(intent.table);
 	if (!table)
 		throw new InvalidOperationError(

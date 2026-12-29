@@ -79,6 +79,7 @@ import {
 	isInt32CountCast,
 	literalValue,
 	sqliteComputedRead,
+	sqliteProjectedLiteral,
 } from './computed-read.js';
 import {
 	checkSqliteCursorKeys,
@@ -114,6 +115,7 @@ import {
 	requireSqliteNestedOutputName,
 	sqliteDeclaredNames,
 } from './names.js';
+import { compileSqliteNqlRuntimeCte } from './nql-bindings.js';
 import {
 	materializeSqliteOrdering,
 	type RankedColumnSlot,
@@ -1624,7 +1626,7 @@ function prepareReadTargets(
 	extractionType: (node: SqlNode) => 'jsonb' | 'text' | undefined,
 	checkGrouped?: CheckGrouped,
 	includeOutputs?: ReadonlyMap<string, NamedReadOutput>,
-	allowRecursiveLiteral = false,
+	literalScope?: 'ordinary' | 'recursive',
 ) {
 	const outputs: SqliteReadOutput[] = [];
 	const targetList = (statement.targetList ?? []).map((target) => {
@@ -1636,7 +1638,7 @@ function prepareReadTargets(
 			return target;
 		}
 		if (
-			allowRecursiveLiteral &&
+			literalScope === 'recursive' &&
 			item.name &&
 			isRecursiveInt32(literalValue(item.val))
 		) {
@@ -1647,6 +1649,22 @@ function prepareReadTargets(
 				computed: 'expression',
 			});
 			return target;
+		}
+		const literal =
+			literalScope === 'ordinary' && sqliteProjectedLiteral(item.val);
+		if (literal) {
+			const output = item.name || '?column?';
+			outputs.push({
+				kind: 'value',
+				output,
+				column: {
+					name: output,
+					type: literal.type === 'null' ? 'text' : literal.type,
+					nullable: literal.type === 'null',
+				},
+				computed: 'expression',
+			});
+			return { ResTarget: { ...item, val: literal.node } };
 		}
 		const assembly = lowerSqliteJsonAssembly(
 			item.val,
@@ -2022,7 +2040,10 @@ function lowerReadOrdering(
 		}
 		const source = referenceFields(sourceNode);
 		const name = outputName(source?.at(-1));
-		if (name === undefined) return deferredRead('Expression ordering');
+		if (name === undefined)
+			return output?.kind === 'value' && distinctOn === undefined
+				? order({ ...sort, node: sourceNode }, output.column)
+				: deferredRead('Expression ordering');
 		const sourceQualifier = outputName(source?.at(-2));
 		const qualifier = sourceQualifier ?? rootQualifier;
 		const wildcardColumn =
@@ -2247,11 +2268,13 @@ type NamedReadOutput = Extract<SqliteReadOutput, { kind: 'value' }>;
 type ReadBinding = {
 	readonly table: SqliteReadProjection['table'];
 	readonly outputs: ReadonlyMap<string, NamedReadOutput>;
+	readonly ordinal?: string;
 };
 
 function bindingFromColumns(
 	name: string,
 	columns: readonly ColumnIR[],
+	ordinal?: string,
 ): ReadBinding {
 	return {
 		table: { name, columns },
@@ -2265,6 +2288,7 @@ function bindingFromColumns(
 				},
 			]),
 		),
+		...(ordinal && { ordinal }),
 	};
 }
 
@@ -2371,7 +2395,7 @@ function prepareSqliteRead(
 	{
 		decimalReads = true,
 		decimalWhere = decimalReads,
-		ordinaryIncludes = false,
+		ordinaryRead = false,
 		expandReceiverWildcard = false,
 		rankedComposition,
 		recursiveArm,
@@ -2379,7 +2403,7 @@ function prepareSqliteRead(
 	}: {
 		readonly decimalReads?: boolean;
 		readonly decimalWhere?: boolean;
-		readonly ordinaryIncludes?: boolean;
+		readonly ordinaryRead?: boolean;
 		readonly expandReceiverWildcard?: boolean;
 		readonly rankedComposition?: 'withCte' | 'unionAll';
 		readonly recursiveArm?: RecursiveArm;
@@ -2460,7 +2484,7 @@ function prepareSqliteRead(
 		throw new Error('Use forUpdate() without grouping or aggregates.');
 	if (requiresWriter && execution?.joins.length) deferredRead('Relation read');
 	if (execution?.includes.length) {
-		if (!ordinaryIncludes || local)
+		if (!ordinaryRead || local)
 			deferredRead(
 				bindings ? 'Include in a named read' : 'Include in a composed read',
 				'Read the relation in a separate typed SELECT.',
@@ -2636,6 +2660,10 @@ function prepareSqliteRead(
 				expression.kind !== 'aggregate' &&
 				expression.kind !== 'window' &&
 				!(closedReceiverStar && expression.kind === 'star') &&
+				!(
+					ordinaryRead &&
+					(expression.kind === 'literal' || expression.kind === 'jsonExtract')
+				) &&
 				!(
 					recursiveArm &&
 					expression.kind === 'literal' &&
@@ -2969,7 +2997,12 @@ function prepareSqliteRead(
 								false,
 								undefined,
 								!intentPath.endsWith('.filter'),
-								decimalReads && intentPath.endsWith('.filter'),
+								decimalReads &&
+									(intentPath.endsWith('.filter') ||
+										(ordinaryRead &&
+											/^select\.columns\[\d+\]\.when\[\d+\]\.condition$/.test(
+												intentPath,
+											))),
 							);
 					}
 				}
@@ -3016,7 +3049,7 @@ function prepareSqliteRead(
 					(node) => jsonExtraction.get(node)?.kind,
 					checkGrouped,
 					includeOutputs,
-					recursiveArm !== undefined,
+					ordinaryRead ? 'ordinary' : recursiveArm ? 'recursive' : undefined,
 				);
 				projection = { table, outputs };
 				const publicRankOutputs = rankOperation
@@ -3034,7 +3067,10 @@ function prepareSqliteRead(
 							targetList,
 							...(whereComputed &&
 								statement.whereClause && {
-									whereClause: whereComputed.predicate(statement.whereClause),
+									whereClause: whereComputed.predicate(
+										statement.whereClause,
+										ordinaryRead ? checkDecimalCollation : undefined,
+									),
 								}),
 							...(havingComputed &&
 								statement.havingClause && {
@@ -3057,6 +3093,27 @@ function prepareSqliteRead(
 						cursorOrder,
 						rankSources,
 					);
+				const ordinal = binding?.ordinal;
+				if (
+					ordinal &&
+					!ordered.sortClause?.length &&
+					!aggregateRead &&
+					!joinedRoot &&
+					!intent.distinct &&
+					!distinctOn &&
+					windows.size === 0
+				) {
+					ordered.sortClause = [
+						{
+							SortBy: {
+								node: sqlColumnRef(
+									queryLocal(ordinal),
+									queryLocal(rootQualifier),
+								),
+							},
+						},
+					];
+				}
 				computed.bind();
 				if (whereComputed !== computed) whereComputed?.bind();
 				havingComputed?.bind();
@@ -3155,7 +3212,7 @@ function prepareSqliteRead(
 export function compileSqliteRead<T>(
 	plan: PlanReport,
 	options?: CompileOptions,
-	ordinaryIncludes = false,
+	ordinaryRead = false,
 	{
 		named,
 		composedRank = false,
@@ -3192,7 +3249,7 @@ export function compileSqliteRead<T>(
 				},
 				enclosingDialect,
 				{
-					ordinaryIncludes: ordinaryIncludes && read === plan,
+					ordinaryRead: ordinaryRead && read === plan,
 					expandReceiverWildcard: named !== undefined,
 					...(composedRank &&
 						read === plan && { rankedComposition: 'unionAll' }),
@@ -3289,9 +3346,11 @@ export function compileSqliteCteRead<T>(
 ): {
 	query: CompiledQuery<T>;
 	projection: SqliteReadProjection;
+	plan: PlanReport;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
 	const deps = compilerDeps(options);
+	let plan: PlanReport | undefined;
 	const prepared = prepareSqliteNamedReads(deps, intent.ctes, {
 		recursiveAdapter: adapter,
 		nql,
@@ -3301,13 +3360,19 @@ export function compileSqliteCteRead<T>(
 		options,
 		prepared.deps,
 		undefined,
-		prepared.checkPlan,
+		(report, name) => {
+			prepared.checkPlan(report, name);
+			if (name === undefined) plan = report;
+		},
 		undefined,
 		nql ? prepared.prepareProducer : undefined,
 	);
+	if (plan === undefined)
+		throw new Error('Missing compiled SQLite named read plan.');
 	return {
 		query: finalizeEnvelope<T>(envelope),
 		projection: prepared.projection(),
+		plan,
 	};
 }
 
@@ -3397,12 +3462,14 @@ export function prepareSqliteNamedReads(
 		decimalWhere = decimalReads,
 		recursiveAdapter,
 		nql = false,
+		bindings = new Map<string, ReadBinding>(),
 	}: {
 		wildcardHint?: (name: string) => string | undefined;
 		decimalReads?: boolean;
 		decimalWhere?: boolean;
 		recursiveAdapter?: Adapter;
 		nql?: boolean;
+		bindings?: Map<string, ReadBinding>;
 	} = {},
 ): {
 	deps: AdapterCompilerDeps;
@@ -3441,7 +3508,6 @@ export function prepareSqliteNamedReads(
 		}
 		checkSqliteReadWindows(cte.query, true);
 	}
-	const bindings = new Map<string, ReadBinding>();
 	const openNames = new Set<string>();
 	const prepareProducer = (query: QueryIntent, name: string): QueryIntent => {
 		const wildcard = sqliteNamedWildcard(query);
@@ -3549,14 +3615,23 @@ export function prepareSqliteNamedReads(
 				},
 			}),
 			compileUnnestSource(cte, parameter) {
-				const batch = sqliteUnnestBatch(cte);
 				try {
-					const { statement, params, fields } = compileSqliteBatchSelect(
-						batch,
-						parameter,
+					const source =
+						compileSqliteNqlRuntimeCte(cte, parameter) ??
+						compileSqliteBatchSelect(sqliteUnnestBatch(cte), parameter);
+					const { statement, params } = source;
+					const columns =
+						'columns' in source
+							? source.columns
+							: source.fields.map(({ column }) => column);
+					bindings.set(
+						cte.name,
+						bindingFromColumns(
+							cte.name,
+							columns,
+							'ordinal' in source ? source.ordinal : undefined,
+						),
 					);
-					const columns = fields.map(({ column }) => column);
-					bindings.set(cte.name, bindingFromColumns(cte.name, columns));
 					return {
 						statement,
 						parameters: params,
@@ -3669,6 +3744,7 @@ export function sqliteMutationCompiler(
 		accept: (projection: SqliteReadProjection) => void;
 	},
 	typedPredicates = false,
+	nqlCtes?: CteQueryIntent['ctes'],
 ): AdapterCompilerDeps {
 	checkSqliteCompileSchema(options?.schemaName);
 	const deps = compilerDeps(options);
@@ -3678,13 +3754,19 @@ export function sqliteMutationCompiler(
 	const jsonExtraction = new WeakSet<SqlNode>();
 	const jsonText = new WeakSet<SqlNode>();
 	const resolvedColumns = resolvedColumnOrigins();
+	const bindings = nqlCtes?.length ? new Map<string, ReadBinding>() : undefined;
 	const resolveColumn: ResolveColumn = ({ column, range }) => {
-		const table = deps.model.getTable(range.table);
-		if (range.source !== 'declared' || !table)
+		const table =
+			range.source === 'local'
+				? bindings?.get(range.table)?.table
+				: range.source === 'declared'
+					? deps.model.getTable(range.table)
+					: undefined;
+		if (!table)
 			return deferredRead('Reference to an undeclared mutation range');
 		return columnFromTable(column, table);
 	};
-	return {
+	const mutationDeps: AdapterCompilerDeps = {
 		...deps,
 		prepareRead: (read, enclosingDialect) => {
 			const isRoot = source?.isRoot(read) ?? false;
@@ -3782,6 +3864,7 @@ export function sqliteMutationCompiler(
 					scalar: true,
 					typedJsonPredicates: typedPredicates,
 					decimalWhere: typedPredicates,
+					...(bindings && { bindings }),
 					...(typedPredicates && {
 						computedRange: root,
 						recordComputedRange: (range: ResolvedRange) =>
@@ -3792,5 +3875,27 @@ export function sqliteMutationCompiler(
 				typedPredicates,
 			);
 		},
+	};
+	if (!bindings || !nqlCtes) return mutationDeps;
+	const named = prepareSqliteNamedReads(mutationDeps, nqlCtes, {
+		nql: true,
+		bindings,
+		decimalReads: false,
+		decimalWhere: true,
+	});
+	const { cteNodes, allCteParams, visibleCteDeps, cteProjectionByName } =
+		compileCteDefinitions(
+			{ ctes: nqlCtes },
+			options,
+			named.deps,
+			undefined,
+			named.checkPlan,
+			undefined,
+			named.prepareProducer,
+		);
+	return {
+		...visibleCteDeps,
+		relationTargetProjections: cteProjectionByName,
+		mutationCtes: { nodes: cteNodes, parameters: allCteParams },
 	};
 }

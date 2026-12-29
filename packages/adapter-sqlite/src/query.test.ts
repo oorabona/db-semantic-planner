@@ -1876,10 +1876,6 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				'Use a typed integer expression or literal in a numeric comparison.',
 			],
 			[
-				read.columns([caseWhen(gt('pay', 2), 1).as('value')]),
-				'Comparison or ordering of decimal column "pay"',
-			],
-			[
 				read.where(invalidCase.eq(1)),
 				'Comparison or ordering of decimal column "pay"',
 			],
@@ -3835,11 +3831,11 @@ test('reports whether a standalone NQL upsert changed a row before result hooks'
 	]);
 });
 
-test('admits ordinary NQL reads and refuses write programs before opening a transaction', async () => {
+test('refuses unsupported NQL program shapes and used read filters before opening a transaction', async () => {
 	const database = openSqliteDatabase();
 	try {
 		database.exec(
-			'CREATE TABLE employees(id INT); INSERT INTO employees VALUES (1)',
+			'CREATE TABLE employees(id INT); CREATE TABLE records(id INT); INSERT INTO employees VALUES (1)',
 		);
 		const adapter = createSqliteAdapter(database);
 		const compile = vi.spyOn(adapter, 'compile');
@@ -3847,31 +3843,101 @@ test('admits ordinary NQL reads and refuses write programs before opening a tran
 		const prepare = vi.spyOn(database, 'prepare');
 		const beforeRead = vi.fn();
 		const beforeWrite = vi.fn();
+		const tables = {
+			employees: { id: 'integer' },
+			records: { id: 'integer' },
+		} as const;
 		const orm = createOrm({
-			schema: schema({ employees: { id: 'integer' } }),
+			schema: schema(tables),
 			adapter,
 			hooks: createHookManager()
 				.beforeQuery(beforeRead)
 				.beforeMutation(beforeWrite),
 		});
-		const refusal = 'in a SQLite operation is not supported yet (#2223).';
+		const filtered = createOrm({
+			schema: schema(tables, undefined, {
+				defaultFilters: {
+					employees: {
+						kind: 'expression',
+						expr: op('=', array(literal(1)), array(literal(1))).intent,
+					},
+				},
+			}),
+			adapter,
+			hooks: createHookManager()
+				.beforeQuery(beforeRead)
+				.beforeMutation(beforeWrite),
+		});
 		const programs = [
-			orm.nql`employees | select id | bind unused
-				update employees set id = 2 where id = 1`,
-			orm.nql`update employees set id = 2 where id = 1 | select id | bind written
+			[
+				orm.nql`update employees set id = 2 where id = 1 | select id | bind written
+				insert into records from written | select id`,
+				'NQL write from a query source',
+			],
+			[
+				orm.nql`update employees set id = 2 where id = 1 | select id | bind written
+				written | select id | union all (records | select id)`,
+				'NQL mutation program with a composed final read',
+			],
+			[
+				orm.nql`update employees set id = 2 where id = 1 | select * | bind written
+				written | select id`,
+				'NQL binding with an unnamed RETURNING column',
+			],
+			[
+				orm.nql`update employees set id = 2 where id = 1 | select id as picked, id as "Picked" | bind written
+				written | select picked`,
+				'Colliding output column',
+			],
+			[
+				orm.nql`update employees set id = 2 where id = 1 | select id | bind picked
+				employees | select id | bind "Picked"
+				picked | where id in ("Picked") | select id`,
+				'collides after folding',
+			],
+			[
+				filtered.nql`insert into records set id = 4 | select id | bind written
 				employees | select id`,
-		];
-		for (const program of programs) {
-			expect(() => program.plan()).toThrow(refusal);
-			expect(() => program.toIntentIR()).toThrow(refusal);
+				'Native array expressions are not supported',
+			],
+			[
+				filtered.nql`employees | select id | bind picked
+				insert into records set id = 4 | select id | bind written
+				picked | select id`,
+				'Native array expressions are not supported',
+			],
+		] as const;
+		for (const [program, refusal] of programs) {
 			expect(() => program.dump()).toThrow(refusal);
 			await expect(program.all()).rejects.toThrow(refusal);
 		}
-		expect(compile).not.toHaveBeenCalled();
 		expect(transaction).not.toHaveBeenCalled();
 		expect(prepare).not.toHaveBeenCalled();
 		expect(beforeRead).not.toHaveBeenCalled();
 		expect(beforeWrite).not.toHaveBeenCalled();
+		expect(
+			await filtered.nql`employees | select id | bind unused
+			insert into records set id = 5 | select id | bind written
+			written | select id`.all(),
+		).toStrictEqual([{ id: 5 }]);
+		expect(await orm.select('records').all()).toStrictEqual([{ id: 5 }]);
+		const repair = createOrm({
+			schema: schema(tables),
+			adapter,
+			hooks: createHookManager().beforeMutation((context) => {
+				const data = context.data as { id?: number } | undefined;
+				if (data?.id === 1.5) data.id = 6;
+				return context;
+			}),
+		});
+		const repaired = repair.nql`
+			insert into records set id = 1.5 | select id | bind written
+			written | select id
+		`;
+		expect(() => repaired.dump()).toThrow('integer assignment');
+		expect(await repaired.all()).toStrictEqual([{ id: 6 }]);
+		beforeRead.mockClear();
+		compile.mockClear();
 		expect(
 			await orm.nql`employees | select id | bind unused`.all(),
 		).toStrictEqual([{ id: 1 }]);
@@ -3899,6 +3965,169 @@ test('admits ordinary NQL reads and refuses write programs before opening a tran
 	} finally {
 		database.close();
 	}
+});
+
+test('carries exact SQLite binding values and distinguishes empty captures from NULL', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE documents(id INT PRIMARY KEY, amount TEXT, wide INTEGER, props TEXT, labels TEXT, token BLOB, stamp TEXT);
+		CREATE TABLE records(id INT PRIMARY KEY, code INTEGER);
+		INSERT INTO records VALUES (1, NULL), (2, 1);`);
+	database
+		.prepare(`INSERT INTO documents VALUES
+		(1, ?, ?, ?, ?, ?, ?), (3, NULL, NULL, 'null', NULL, NULL, NULL), (4, NULL, NULL, NULL, NULL, NULL, NULL)`)
+		.run(
+			'9007199254740993.000001',
+			9007199254740993n,
+			'{"n":9007199254740993,"nested":[null,"λ"]}',
+			'["λ","comma, inside",null]',
+			new Uint8Array([0, 255]),
+			'2026-01-02T03:04:05.123456',
+		);
+	const bindings = vi.fn();
+	const nativePrepare = database.prepare.bind(database);
+	vi.spyOn(database, 'prepare').mockImplementation((text) => {
+		const statement = nativePrepare(text);
+		if (text.startsWith('WITH')) {
+			const all = statement.all.bind(statement);
+			vi.spyOn(statement, 'all').mockImplementation((...params) => {
+				bindings(text, ...params);
+				return all(...params);
+			});
+		}
+		return statement;
+	});
+	const orm = createOrm({
+		schema: schema({
+			documents: {
+				id: { type: 'integer', primaryKey: true },
+				amount: { type: 'decimal', nullable: true },
+				wide: { type: 'bigint', nullable: true },
+				props: { type: 'json', dbType: 'jsonb', nullable: true },
+				labels: { type: 'text', dbType: 'text[]', nullable: true },
+				token: { type: 'string', dbType: 'bytea', nullable: true },
+				stamp: { type: 'timestamp', dbType: 'timestamp', nullable: true },
+			},
+			records: {
+				id: { type: 'integer', primaryKey: true },
+				code: { type: 'integer', nullable: true },
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+		hooks: createHookManager().afterMutation(({ table }, rows) => {
+			if (table !== 'documents') return;
+			for (const row of rows) {
+				const token = (row as { token?: Uint8Array }).token;
+				token?.fill(2);
+			}
+			return rows.map((row) => ({
+				...(row as object),
+				exact: '0',
+			})) as typeof rows;
+		}),
+	});
+	const returning = orm.nql`
+		update documents set id = 2 where id = 1 | select id, amount as exact, wide, props, labels, token, stamp | bind capture
+		capture | select id, exact, wide, props, labels, token, stamp
+	`;
+	const snapshot = orm.nql`
+		documents | select id, amount as exact, wide, props, labels, token, stamp | order by id | bind capture
+		update documents set amount = null where id = 2 | select id | bind written
+		capture | select id, exact, wide, props, labels, token, stamp
+	`;
+	const finalRead =
+		'SELECT "capture"."id", "capture"."exact", "capture"."wide", "capture"."props", "capture"."labels", "capture"."token", "capture"."stamp" FROM "capture"';
+	const empty =
+		'SELECT NULL AS "id", NULL AS "exact", NULL AS "wide", NULL AS "props", NULL AS "labels", NULL AS "token", NULL AS "stamp"';
+	const ord = 'ORDER BY "capture"."__dbsp_binding_order" NULLS LAST';
+	const targets =
+		'CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "exact", CAST("__dbsp_batch_rows"."value" ->> 2 AS INTEGER) AS "wide", "__dbsp_batch_rows"."value" ->> 3 AS "props", "__dbsp_batch_rows"."value" ->> 4 AS "labels", "unhex"("__dbsp_batch_rows"."value" ->> 5) AS "token", "__dbsp_batch_rows"."value" ->> 6 AS "stamp"';
+	const source = 'FROM "temp"."json_each"($1) AS "__dbsp_batch_rows"';
+	const row = {
+		id: 2,
+		exact: '9007199254740993.000001',
+		wide: 9007199254740993n,
+		props: { n: 9007199254740992, nested: [null, 'λ'] },
+		labels: ['λ', 'comma, inside', null],
+		token: Buffer.from([0, 255]),
+		stamp: new Date('2026-01-02T03:04:05.123Z'),
+	};
+	const raw = [
+		'2',
+		'9007199254740993.000001',
+		'9007199254740993',
+		'{"n":9007199254740993,"nested":[null,"λ"]}',
+		'["λ","comma, inside",null]',
+		'00ff',
+		'2026-01-02T03:04:05.123456',
+	];
+	const writeDump = returning.dump();
+	expect([writeDump.sql, writeDump.params]).toStrictEqual([
+		`WITH "capture" AS (${empty} WHERE 0) ${finalRead}`,
+		[],
+	]);
+	const readDump = snapshot.dump();
+	expect([readDump.sql, readDump.params]).toStrictEqual([
+		`WITH "capture" AS (${empty}, NULL AS "__dbsp_binding_order" WHERE 0) ${finalRead} ${ord}`,
+		[],
+	]);
+	expect(await returning.all()).toStrictEqual([row]);
+	expect(await snapshot.all()).toStrictEqual([
+		row,
+		{
+			id: 3,
+			exact: null,
+			wide: null,
+			props: null,
+			labels: null,
+			token: null,
+			stamp: null,
+		},
+		{
+			id: 4,
+			exact: null,
+			wide: null,
+			props: null,
+			labels: null,
+			token: null,
+			stamp: null,
+		},
+	]);
+	expect(bindings.mock.calls).toStrictEqual([
+		[
+			`WITH "capture" AS (SELECT ${targets} ${source}) ${finalRead}`,
+			{ $1: JSON.stringify([raw]) },
+		],
+		[
+			`WITH "capture" AS (SELECT ${targets}, "__dbsp_batch_rows"."key" + 1 AS "__dbsp_binding_order" ${source}) ${finalRead} ${ord}`,
+			{
+				$1: JSON.stringify([
+					raw,
+					['3', null, null, 'null', null, null, null],
+					['4', null, null, null, null, null, null],
+				]),
+			},
+		],
+	]);
+	expect(
+		await orm.nql`
+		update records set code = null where id = 7 | select code | bind absent
+		records | where code not in (absent) | select id | order by id
+	`.all(),
+	).toStrictEqual([{ id: 1 }, { id: 2 }]);
+	const namesake = orm.nql`
+		update records set code = null where id = 1 | select code | bind nullable
+		records | where code not in (nullable | select code) | select id | order by id | bind records
+	`;
+	const namesakeDump = namesake.dump();
+	expect(namesakeDump.sequence?.map(({ bindName }) => bindName)).toStrictEqual([
+		'nullable',
+		'records',
+	]);
+	expect(namesakeDump).toMatchObject({
+		plan: { execution: { rootRange: { source: 'declared' } } },
+	});
+	expect(await namesake.all()).toStrictEqual([]);
 });
 
 test('preserves NQL read hooks, default filters and first-result semantics', async (test) => {

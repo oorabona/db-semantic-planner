@@ -115,19 +115,27 @@ Each operator transforms the query progressively. The final result compiles to a
 
 ## SQLite Compatibility
 
-The private SQLite workspace adapter supports NQL reads and standalone writes with the same typed schema as a fluent query.
+The private SQLite workspace adapter supports NQL reads, writes and ordered programs with the same typed schema as a fluent query.
 
 | NQL form | SQLite behavior |
 |----------|-----------------|
 | Ordinary `SELECT` | Uses the typed read compiler, including bound tag values, direct `:name` values and bound root `LIMIT` or `OFFSET`. |
 | Declared relation reads and includes | Supports the admitted typed relation shapes, including recursive includes on a declared self-reference. A recursive include whose target has an active default filter is refused. |
-| PostgreSQL range types and recursive relation predicates | Refused before SQL execution. |
-| Decimal comparisons in the documented `CASE` and mixed computed `WHERE` examples, JSON extraction or a literal in a projected field, and a flat include with a per-parent limit | Refused. The integer `CASE` and the correlated comparison of two declared decimal columns are supported. |
+| Projected scalar literals | Preserve the text, Boolean, NULL, integer or exact decimal result. A projected range literal is normalized by NQL and returned as text. |
+| Projected JSON extraction | Supports `->` and `->>` on a declared root JSONB column in an ungrouped read without joins. To sort an ordinary NQL read by a selected text extract, use an alias that also names a declared source column. The fluent builder also accepts an alias defined only in the projection. |
+| Decimal predicates in ordinary reads | Supports existing scalar decimal predicates in directly projected `CASE` conditions, and ordinary `WHERE` comparisons of a declared decimal column with a checked int32 computation. |
+| JSON extraction on a plain text column, in a joined read or in a grouped projection | Refused. Select the declared JSONB column from a single root table without grouping. |
+| `DISTINCT` on a decimal or JSONB output, or with a literal output as the sort key | Refused. A text extraction supports `DISTINCT` and follows the alias rules above when used for ordering. |
+| Decimal arithmetic and mixed decimal predicates with a bare int32 field or `IS DISTINCT FROM` | Refused. Compare the decimal column with a checked int32 computation using an ordinary comparison. |
+| Mixed decimal computations in writes or nested scopes and decimal `CASE` in a filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
+| PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
+| A flat include with a per-parent limit | Refused. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |
 | Computed UPDATE assignments | Supports addition, subtraction and multiplication with exact decimals and checked int32 operands, and typed text `lower`, `upper` and `coalesce`. Each assignment reads the old row. |
-| Writes from query sources, mutation programs and read snapshots | Refused before a query or transaction begins. |
+| Ordered programs with scalar bindings | Run the statements in one transaction through the `orm.nql` tag. Use named columns for a consumed write result. A later statement can read captured columns or use them in `WHERE IN`. A read captured before a write keeps its earlier values. |
+| Writes from query sources and `WITH` or set results after a write | Refused before execution. |
 | Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
 | `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
 | `FOR SHARE` | Refused. SQLite cannot acquire two writer locks for concurrent shared reads of the same row. |
@@ -249,7 +257,7 @@ Migration from earlier tag interpolation is behavior-compatible for strings, num
 
 ## Number Literals
 
-A number is written as digits, optionally with a decimal part and a leading minus: `42`, `-10.5`. PostgreSQL receives the number you wrote, also when a JavaScript number could round it, such as an integer above 9007199254740991 or a decimal with many digits:
+A number is written as digits, optionally with a decimal part and a leading minus: `42`, `-10.5`. PostgreSQL receives the number you wrote, also when a JavaScript number could round it, such as an integer above 9007199254740991 or a decimal with many digits. The dump assertions below use PostgreSQL. Both adapters return the written integer from the projection. SQLite binds the filter value as a JavaScript `bigint` when `users.id` is declared as bigint.
 
 ```typescript
 const byId = orm.nql`users | where id = 9007199254740993 | select id`.dump();
@@ -2110,7 +2118,7 @@ Constraints to rely on:
 - PostgreSQL reads the text of a cell with the settings of the session. A program that changes `search_path`, `IntervalStyle` or `lc_monetary` between two statements, or a session with `extra_float_digits` at 0 or less, can change a `regclass`, an `interval`, a `money` or a floating-point value. When the style is not ISO, a range or a composite that contains dates can also change, because several time zones share one abbreviation. With `array_nulls` off, a NULL in a domain over an array becomes the text `NULL`.
 - Where-less NQL `update` and `delete` fail unless the compiler is explicitly configured with `allowUnfilteredMutations`.
 - A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows.
-- A read that is bound before a mutation and read after it cannot have, together, an array column, an `order by` and a row lock: see [below](#an-array-in-an-ordered-and-locked-binding).
+- On PostgreSQL, a read that is bound before a mutation and read after it cannot combine an array column, an `order by` and a row lock. See [the array restriction](#an-array-in-an-ordered-and-locked-binding).
 
 #### Snapshot semantics across an intervening mutation
 
@@ -2162,7 +2170,7 @@ if (!unsupportedSnapshotShape.includes('unsupported snapshot shape (#186)')) {
 
 #### An array in an ordered and locked binding
 
-A program is refused and rolled back when a statement after a mutation reads a binding whose read comes before that mutation and has these three things together: an array column, an `order by`, and a row lock such as `for update`. This holds in `orm.nql` and in `dbsp repl`, even when the later statement does not read the array. Here `skills` is a `text[]`:
+On PostgreSQL, a program is refused and rolled back when a statement after a mutation reads a binding whose read comes before that mutation and combines an array column, an `order by`, and a row lock such as `for update`. This holds in `orm.nql` and in `dbsp repl`, even when the later statement omits the array. Here `skills` is a `text[]`:
 
 ```text
 employees | where status = 'waiting' | select id, skills | order by id | limit 1 | for update | bind picked

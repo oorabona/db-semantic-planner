@@ -388,7 +388,13 @@ function compileMutationEnvelope(
 	returning?: readonly string[],
 	returningItems?: readonly MutationReturningItem[],
 ): ProjectionEnvelope {
-	const sql = (deps.compilerDialect ?? POSTGRES_COMPILER_DIALECT).render(ast);
+	const ctes = deps.mutationCtes;
+	const statement = ctes
+		? withLeadingCtes(shiftParameters(ast, ctes.parameters.length), ctes.nodes)
+		: ast;
+	const sql = (deps.compilerDialect ?? POSTGRES_COMPILER_DIALECT).render(
+		statement,
+	);
 	const starOutputs = returning?.includes('*')
 		? new Map(
 				(deps.model.getTable(rootTable)?.columns ?? []).map((column) => [
@@ -450,8 +456,10 @@ function compileMutationEnvelope(
 	});
 	return fromAstProjection({
 		sql,
-		parameters: state.parameters,
-		ast,
+		parameters: ctes
+			? [...ctes.parameters, ...state.parameters]
+			: state.parameters,
+		ast: statement,
 		rootTable,
 		model: deps.model,
 		targetRecords,
@@ -1602,7 +1610,7 @@ export function compileInsertFrom(
  * WHERE is, and return a compiler for it. Table reads within the condition
  * follow mutation policy. A builder nested in the WHERE keeps its own policy.
  */
-function resolvedMutationWhere(
+export function resolvedMutationWhere(
 	where: WhereIntent | undefined,
 	table: string,
 	deps: AdapterCompilerDeps,
@@ -1611,7 +1619,11 @@ function resolvedMutationWhere(
 	localWriteSource = false,
 ): ((ctx: CompilerContext, state: CompilerState) => Node) | undefined {
 	if (!where) return undefined;
-	const allocator = new RangeAllocator();
+	const classify = sourceClassifier(deps.bindingNames, deps.scope);
+	const allocator = new RangeAllocator(
+		[],
+		deps.mutationCtes ? classify : undefined,
+	);
 	const root = allocator.bind(
 		table,
 		table,
@@ -1634,7 +1646,7 @@ function resolvedMutationWhere(
 		deps.model,
 		0,
 		[],
-		sourceClassifier(deps.bindingNames, deps.scope),
+		classify,
 		localWriteSource ? root.id : undefined,
 	);
 	if (!resolved) {

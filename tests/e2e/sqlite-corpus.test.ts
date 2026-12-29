@@ -11146,7 +11146,7 @@ it('runs the portable frontier reads and a single insert through both public ORM
 		try {
 			await expect(
 				lite.nql`update employees set id = 4 where id = 3 | select id | bind written
-					employees | select id`.all(),
+					written | select id | union all (employees | select id)`.all(),
 			).rejects.toMatchObject({ issue: 2223 });
 			expect(prepare).not.toHaveBeenCalled();
 		} finally {

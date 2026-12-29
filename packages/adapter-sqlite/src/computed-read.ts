@@ -2,19 +2,24 @@ import {
 	binaryExpr,
 	type CompilerDialect,
 	funcCall,
+	integerNode,
 	queryLocal,
 	sqlColumnRef,
+	stringConstNode,
+	typeCast,
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
-import type { ExpressionIntent, ResolvedRhs } from '@dbsp/types';
+import type { ColumnIR, ExpressionIntent, ResolvedRhs } from '@dbsp/types';
 import {
 	type ColumnLookup,
 	outputName,
 	referenceFields,
 	sqliteAggregate,
 } from './aggregate-read.js';
+import { compareSqliteDecimals } from './decimal-read.js';
 import { sqliteInt32Result } from './dialect.js';
 import { classifySqliteColumn } from './values/column-type.js';
+import { encodeDecimal } from './values/decimal.js';
 import { encodeInteger } from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
 
@@ -194,6 +199,48 @@ export function literalValue(node: SqlNode | undefined): unknown {
 	return undefined;
 }
 
+export function sqliteProjectedLiteral(node: SqlNode | undefined):
+	| {
+			readonly node: SqlNode;
+			readonly type: ScalarFamily | 'bigint' | 'decimal' | 'null';
+	  }
+	| undefined {
+	if (!node) return;
+	const value = literalValue(node);
+	if (value === null) return { node, type: 'null' };
+	if (typeof value === 'boolean') return { node, type: 'boolean' };
+	if (typeof value === 'string') {
+		if (!isWellFormedText(value))
+			return refuse(
+				'Use a projected text literal without NUL or unpaired surrogates.',
+			);
+		return { node, type: 'text' };
+	}
+	const digits =
+		'Float' in node
+			? node.Float.fval
+			: 'A_Const' in node && node.A_Const.fval
+				? node.A_Const.fval.fval
+				: typeof value === 'number'
+					? String(value)
+					: undefined;
+	if (digits === undefined) return;
+	// Classify the digits emitted by the shared compiler, including for fluent
+	// numbers. Converting the original JavaScript number to bigint can change them.
+	const integer = encodeInteger(digits, 64);
+	if (integer !== undefined) {
+		if (int32(integer))
+			return { node: integerNode(Number(integer)), type: 'integer' };
+		return { node: { Float: { fval: String(integer) } }, type: 'bigint' };
+	}
+	const decimal = encodeDecimal(digits, undefined, undefined);
+	if (decimal === undefined)
+		return refuse(
+			'Use a projected numeric literal in the PostgreSQL numeric domain.',
+		);
+	return { node: stringConstNode(decimal), type: 'decimal' };
+}
+
 /** PostgreSQL gives integer literals their own type, independent of the other operand. */
 function comparisonLiteralBits(value: unknown): IntegerBits | undefined {
 	if (int32(value)) return 32;
@@ -296,19 +343,24 @@ export function sqliteComputedRead(
 		encoded.set(number - 1, integer);
 	}
 
-	function lowerPredicate(node: SqlNode): SqlNode {
+	function lowerPredicate(
+		node: SqlNode,
+		checkMixedDecimal?: (column: ColumnIR) => void,
+	): SqlNode {
 		if ('BoolExpr' in node && node.BoolExpr.args)
 			return {
 				BoolExpr: {
 					...node.BoolExpr,
-					args: node.BoolExpr.args.map(lowerPredicate),
+					args: node.BoolExpr.args.map((arg) =>
+						lowerPredicate(arg, checkMixedDecimal),
+					),
 				},
 			};
 		if ('BooleanTest' in node && node.BooleanTest.arg)
 			return {
 				BooleanTest: {
 					...node.BooleanTest,
-					arg: lowerPredicate(node.BooleanTest.arg),
+					arg: lowerPredicate(node.BooleanTest.arg, checkMixedDecimal),
 				},
 			};
 		if (
@@ -319,6 +371,44 @@ export function sqliteComputedRead(
 			return {
 				NullTest: { ...node.NullTest, arg: lower(node.NullTest.arg).node },
 			};
+		if (
+			checkMixedDecimal &&
+			'A_Expr' in node &&
+			node.A_Expr.kind === 'AEXPR_OP'
+		) {
+			const { lexpr, rexpr } = node.A_Expr;
+			const name = operator(node);
+			if (
+				name !== undefined &&
+				comparisons.has(name) &&
+				rexpr &&
+				hasComputedNode(rexpr)
+			) {
+				const source = readReference(lexpr);
+				if (
+					source &&
+					classifySqliteColumn(source.declaration).kind === 'decimal'
+				) {
+					checkMixedDecimal(source.declaration);
+					const right = lower(rexpr);
+					if (right.type !== 'integer' || right.integerBits !== 32)
+						return refuse(
+							'Compare a decimal column with an int32 computation.',
+						);
+					const left = sqlColumnRef(
+						queryLocal(source.declaration.name),
+						queryLocal(source.qualifier ?? rootQualifier),
+					);
+					const predicate = compareSqliteDecimals(
+						name,
+						left,
+						typeCast(right.node, 'text'),
+					);
+					if (!predicate) throw new Error('Missing SQLite decimal comparison.');
+					return predicate;
+				}
+			}
+		}
 		const lowered = needsLowering(node) ? lower(node).node : node;
 		if (
 			'A_Expr' in lowered &&
