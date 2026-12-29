@@ -9,10 +9,13 @@
  */
 
 import { Box } from 'ink';
-import React from 'react';
+import React, { useContext } from 'react';
 import type { PanelView } from '../engine/engine-types.js';
 import { describeStep } from '../program-statements.js';
-import { ExecutionResultDisplay } from '../result-formatter.js';
+import {
+	ExecutionResultDisplay,
+	ResultTableWidth,
+} from '../result-formatter.js';
 import type { ExecutionResult, QueryResult } from '../types.js';
 import {
 	MainSqlOutput,
@@ -190,6 +193,10 @@ function PanelContent({
 }
 
 export function InspectionPanel(props: InspectionPanelProps) {
+	const tableWidth = useContext(ResultTableWidth);
+	// The border and padding take two columns on each side.
+	const contentWidth =
+		tableWidth === undefined ? undefined : Math.max(1, tableWidth - 4);
 	return (
 		<Box
 			flexDirection="column"
@@ -200,7 +207,9 @@ export function InspectionPanel(props: InspectionPanelProps) {
 		>
 			<TabBar activeView={props.view} execMode={props.execMode} />
 			<Box flexDirection="column" marginTop={1}>
-				<PanelContent {...props} />
+				<ResultTableWidth value={contentWidth}>
+					<PanelContent {...props} />
+				</ResultTableWidth>
 			</Box>
 		</Box>
 	);

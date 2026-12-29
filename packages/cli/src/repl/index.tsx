@@ -7,7 +7,7 @@
  * Inspection panel anchored below input for detail views.
  */
 
-import { Box, render, useApp, useInput } from 'ink';
+import { Box, render, useApp, useInput, useWindowSize } from 'ink';
 import React, {
 	useCallback,
 	useEffect,
@@ -36,11 +36,22 @@ import {
 } from './engine/index.js';
 import { getHistory } from './history.js';
 import { isRawSqlInput } from './mode-escape.js';
+import { ResultTableWidth } from './result-formatter.js';
 import type { ExecutionResult, QueryResult, ReplConfig } from './types.js';
 
 interface ReplAppProps {
 	config: ReplConfig;
 	onForcedExit: () => void;
+}
+
+function PostgresTerminal({ children }: { children: React.ReactNode }) {
+	const { columns } = useWindowSize();
+	// The outer REPL box pads each side by one column.
+	return (
+		<ResultTableWidth value={Math.max(1, columns - 2)}>
+			{children}
+		</ResultTableWidth>
+	);
 }
 
 function ReplApp({ config, onForcedExit }: ReplAppProps) {
@@ -473,13 +484,16 @@ export async function startRepl(config: ReplConfig): Promise<void> {
 	console.log('Starting REPL...\n');
 
 	let forcedExit = false;
-	const instance = render(
+	const app = (
 		<ReplApp
 			config={config}
 			onForcedExit={() => {
 				forcedExit = true;
 			}}
-		/>,
+		/>
+	);
+	const instance = render(
+		config.sqlite ? app : <PostgresTerminal>{app}</PostgresTerminal>,
 		// The PostgreSQL table renderer temporarily patches the same console.
 		config.sqlite ? { exitOnCtrlC: false } : { patchConsole: false },
 	);

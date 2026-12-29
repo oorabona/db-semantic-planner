@@ -6,46 +6,113 @@ import { createElement } from 'react';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { config } from '../config.js';
 import type { ExecutionResult } from './db-connection.js';
-import { ExecutionResultDisplay } from './result-formatter.js';
+import {
+	ExecutionResultDisplay,
+	ResultTableWidth,
+} from './result-formatter.js';
 
 // Ink builds its own console, which the console of the test runner does not allow.
 beforeAll(() => vi.stubGlobal('console', nodeConsole));
 afterAll(() => vi.unstubAllGlobals());
 
-async function display(result: Partial<ExecutionResult>): Promise<string> {
+function resultView(result: ExecutionResult, width?: number) {
+	return createElement(
+		ResultTableWidth,
+		{ value: width },
+		createElement(ExecutionResultDisplay, { result }),
+	);
+}
+
+function renderResult(view: ReturnType<typeof resultView>) {
 	const stdout = new PassThrough();
 	let text = '';
 	stdout.setEncoding('utf8');
 	stdout.on('data', (chunk: string) => {
 		text += chunk;
 	});
-	const terminal = render(
-		createElement(ExecutionResultDisplay, {
-			result: {
-				rows: [],
-				columns: [],
-				rowCount: 0,
-				executionTimeMs: 5,
-				...result,
-			},
+	const terminal = render(view, {
+		stdout: stdout as unknown as NodeJS.WriteStream,
+		patchConsole: false,
+		debug: true,
+	});
+	const exited = terminal.waitUntilExit();
+	return {
+		async output() {
+			await terminal.waitUntilRenderFlush();
+			await setImmediate();
+			await terminal.waitUntilRenderFlush();
+			return text;
+		},
+		rerender: terminal.rerender,
+		async close() {
+			terminal.unmount();
+			await exited;
+		},
+	};
+}
+
+async function display(result: Partial<ExecutionResult>): Promise<string> {
+	const terminal = renderResult(
+		resultView({
+			rows: [],
+			columns: [],
+			rowCount: 0,
+			executionTimeMs: 5,
+			...result,
 		}),
-		{ stdout: stdout as unknown as NodeJS.WriteStream, patchConsole: false },
 	);
 	try {
-		await terminal.waitUntilRenderFlush();
-		await setImmediate();
-		await terminal.waitUntilRenderFlush();
+		return await terminal.output();
 	} finally {
-		terminal.unmount();
+		await terminal.close();
 	}
-	await terminal.waitUntilExit();
-	return text;
 }
 
 const rowsOf = (length: number) =>
 	Array.from({ length }, (_, i) => ({ code: `row-${i + 1}.` }));
 
 describe('ExecutionResultDisplay', () => {
+	it('replaces a PostgreSQL table when the result, style or width changes', async () => {
+		const first = {
+			rows: [{ a: 'before' }],
+			columns: ['a'],
+			rowCount: 1,
+			executionTimeMs: 5,
+		};
+		const second = {
+			rows: [{ a: 'abcdefghijklmno' }],
+			columns: ['a'],
+			rowCount: 1,
+			executionTimeMs: 5,
+		};
+		const style = vi.spyOn(config, 'getTable');
+		const options = { ...config.getTable(), borderStyle: 'all' as const };
+		style.mockReturnValue({ ...options, padding: 1, overflow: 'wrap' });
+		const terminal = renderResult(resultView(first, 40));
+		try {
+			const before = await terminal.output();
+			expect(before).toContain('│ before │');
+			terminal.rerender(resultView(second, 40));
+			const updated = await terminal.output();
+			expect(updated.slice(before.length)).toContain('│ abcdefghijklmno │');
+			expect(updated.slice(before.length)).not.toContain('│ before │');
+
+			style.mockReturnValue({ ...options, padding: 2, overflow: 'wrap' });
+			terminal.rerender(resultView(second, 40));
+			const padded = await terminal.output();
+			expect(padded.slice(updated.length)).toContain('│  abcdefghijklmno  │');
+
+			terminal.rerender(resultView(second, 14));
+			const narrowed = (await terminal.output()).slice(padded.length);
+			expect(narrowed).toContain('┌────────────┐');
+			expect(narrowed).toContain('│  abcdefgh  │');
+			expect(narrowed).toContain('│  ijklmno   │');
+		} finally {
+			style.mockRestore();
+			await terminal.close();
+		}
+	});
+
 	it('shows the first 100 rows of a larger result and says so', async () => {
 		const output = await display({
 			rows: rowsOf(101),

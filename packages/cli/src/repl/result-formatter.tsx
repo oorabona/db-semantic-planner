@@ -6,7 +6,7 @@
 
 import { makeTable } from '@oclif/table';
 import { Box, Text as InkText, useApp } from 'ink';
-import React, { useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 import { config, type TableConfig } from '../config.js';
 import { terminalText } from '../utils/output.js';
 import { Text } from './components/Text.js';
@@ -17,6 +17,7 @@ import { presentSqliteTerminalCell } from './sqlite-presentation.js';
 
 /** Rows the interactive table shows. This limit does not apply to exports and batch reports. */
 export const MAX_DISPLAYED_ROWS = 100;
+export const ResultTableWidth = createContext<number | undefined>(undefined);
 
 /** Format a cell value for display */
 function formatValue(value: unknown): string {
@@ -170,10 +171,12 @@ export function ExecutionResultDisplay({
 
 function PostgresResultTable({ result }: { result: ExecutionResult }) {
 	const options = config.getTable();
+	const width = useContext(ResultTableWidth);
 	const { exit } = useApp();
 	const [prepared, setPrepared] = useState<{
 		result: ExecutionResult;
 		options: TableConfig;
+		width: number | undefined;
 		text: string;
 	}>();
 	useEffect(() => {
@@ -183,15 +186,18 @@ function PostgresResultTable({ result }: { result: ExecutionResult }) {
 				setPrepared({
 					result,
 					options,
-					text: formatPostgresTable(result, options),
+					width,
+					text: formatPostgresTable(result, options, width),
 				});
 			} catch (error) {
 				exit(error instanceof Error ? error : new Error(String(error)));
 			}
 		});
 		return () => clearImmediate(task);
-	}, [result, options, exit]);
-	return prepared?.result === result && prepared.options === options ? (
+	}, [result, options, width, exit]);
+	return prepared?.result === result &&
+		prepared.options === options &&
+		prepared.width === width ? (
 		<InkText>{prepared.text}</InkText>
 	) : null;
 }
@@ -199,6 +205,7 @@ function PostgresResultTable({ result }: { result: ExecutionResult }) {
 function formatPostgresTable(
 	result: ExecutionResult,
 	tableConfig: TableConfig,
+	width: number | undefined,
 ): string {
 	const { repeated, texts, types } = result;
 	const shown = <T,>(rows: T[]) => rows.slice(0, MAX_DISPLAYED_ROWS);
@@ -236,6 +243,7 @@ function formatPostgresTable(
 	return makeTable({
 		data: formattedData,
 		columns: columnConfig,
+		...(width !== undefined && { maxWidth: width }),
 		borderStyle: tableConfig.borderStyle,
 		headerOptions: {
 			formatter: headerFormatter,
