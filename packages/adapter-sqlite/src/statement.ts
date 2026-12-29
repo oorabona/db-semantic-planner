@@ -75,6 +75,7 @@ function executeDdl(database: DatabaseSync, sql: string): void {
 		afterStatementTrivia(sql, source.length) !== sql.length
 	)
 		throw new Error('SQLite executeDDL() accepts one schema statement.');
+	statement.setReadBigInts(true);
 	statement.run();
 }
 

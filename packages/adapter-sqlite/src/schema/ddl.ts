@@ -592,12 +592,14 @@ export function generateTableIndex(
 	options: CreateIndexOptions,
 ): string {
 	requireMain({ schema });
-	if (options.columns.length === 0)
+	const { name, columns, dialectOptions, unique, ifNotExists } = options;
+	if (columns.length === 0)
 		throw new Error(
 			'Declare at least one column or expression for the SQLite index.',
 		);
 	if (
-		options.dialectOptions !== undefined ||
+		dialectOptions !== undefined ||
+		'where' in options ||
 		Object.keys(options).some(
 			(key) =>
 				![
@@ -612,7 +614,7 @@ export function generateTableIndex(
 		throw new Error(
 			'SQLite indexes.create() does not support dialect options.',
 		);
-	const terms = options.columns.map((term) => {
+	const terms = columns.map((term) => {
 		if (typeof term === 'string') return quoteIndexColumn(term);
 		if (
 			term.dialectOptions !== undefined ||
@@ -625,7 +627,10 @@ export function generateTableIndex(
 			);
 		return `(${expressionSql(term.expression)})`;
 	});
-	return renderIndexSql(table, options.name, terms.join(', '), options);
+	return renderIndexSql(table, name, terms.join(', '), {
+		unique: unique === true,
+		ifNotExists: ifNotExists === true,
+	});
 }
 
 function registerObject(

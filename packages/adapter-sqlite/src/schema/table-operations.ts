@@ -206,10 +206,14 @@ export function tableStorageBytes(
 		bytes = prepareSqliteMetadata(
 			database,
 			`
+			WITH names(name) AS (
+				SELECT ?
+				UNION ALL SELECT name FROM main.sqlite_schema WHERE type = 'index' AND tbl_name = ?
+			)
 			SELECT CASE WHEN EXISTS (SELECT 1 FROM main.sqlite_schema WHERE ${unreadIndex})
-				THEN NULL ELSE sum(pgsize) END AS bytes FROM ${address}('main', 1)
-			WHERE name = ? OR name IN
-				(SELECT name FROM main.sqlite_schema WHERE type = 'index' AND tbl_name = ?)
+				THEN NULL ELSE sum(stat.pgsize) END AS bytes
+			FROM names CROSS JOIN ${address}('main', 1) AS stat
+			WHERE stat.name = names.name
 		`,
 		).get(physical, physical)?.bytes;
 	} catch (error) {
@@ -317,11 +321,11 @@ function truncate(
 	).all(table);
 	if (rows.some(({ name }) => name === null))
 		throw new Error('SQLite could not read the sequence names.');
-	const { changes } = prepareSqliteMetadata(
-		database,
+	const reset = database.prepare(
 		'DELETE FROM main.sqlite_sequence WHERE name = ?',
-	).run(table);
-	if (changes !== rows.length)
+	);
+	reset.setReadBigInts(true);
+	if (BigInt(reset.run(table).changes) !== BigInt(rows.length))
 		throw new Error(
 			`SQLite could not reset the sequence for ${quoteIdentifier(table)}.`,
 		);

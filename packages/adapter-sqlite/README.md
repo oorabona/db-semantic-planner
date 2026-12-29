@@ -1705,6 +1705,8 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 
 ### ORM table helpers
 
+On a borrowed connection, the helpers see the catalogue rows its authorizer exposes.
+
 Run one native `CREATE`, `ALTER` or `DROP` with `adapter.executeDDL()`.
 It accepts a complete trigger body and surrounding SQL comments. For other
 commands such as `VACUUM` and `ANALYZE`, use `adapter.executeRaw()`.

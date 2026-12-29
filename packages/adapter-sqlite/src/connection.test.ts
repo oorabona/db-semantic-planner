@@ -165,9 +165,11 @@ test.each(['direct', 'worker'] as const)(
 	async (mode) => {
 		const { adapter, dispose } = await connectionFixture(mode, (database) => {
 			createTable(database);
-			database.exec('CREATE TABLE audit (id INTEGER)');
+			database.exec('CREATE TABLE audit (id INTEGER PRIMARY KEY)');
 		});
 		onTestFinished(dispose);
+		await adapter.executeRaw('INSERT INTO audit VALUES (9007199254740993)');
+		await adapter.executeRaw('DELETE FROM audit');
 		await adapter.executeDDL(
 			'\uFEFF;; /* before */ CREATE TABLE "élèves" ("key;🔑" INTEGER); -- after\n;',
 		);
@@ -362,6 +364,15 @@ test('truncates and verifies SQLite nullability through table helpers', async ()
 		database.setAuthorizer(null);
 	}
 	await orders.alterColumn('guarded', { setNotNull: true });
+	class DefaultChange {
+		readonly setNotNull = true;
+		get setDefault() {
+			return 'default note';
+		}
+	}
+	await expect(orders.alterColumn('note', new DefaultChange())).rejects.toThrow(
+		'migrateSqlite()',
+	);
 	database.exec("INSERT INTO orders (note, guarded) VALUES ('ignored', NULL)");
 	expect(await orm.select('orders').all()).toStrictEqual([
 		{ id: 1, note: 'first', guarded: 'ok' },
@@ -452,6 +463,10 @@ test('truncates and verifies SQLite nullability through table helpers', async ()
 	expect(await orm.select('orders').all()).toStrictEqual([
 		{ id: 4, note: 'continued', guarded: 'ok' },
 	]);
+	database.exec(`
+		CREATE TABLE high_key (id INTEGER PRIMARY KEY);
+		INSERT INTO high_key VALUES (9007199254740993);
+	`);
 	await orders.truncate({ restartIdentity: true });
 	await orm
 		.insert('orders')
@@ -542,6 +557,47 @@ test('requires readable index and sequence metadata on a borrowed connection', a
 	).toEqual([{ name: 'orders', seq: 1n }]);
 });
 
+test('reads storage one B-tree at a time for the requested SQLite table', async () => {
+	const { database, adapter, dispose } = await connectionFixture(
+		'direct',
+		(database) => {
+			database.exec(`PRAGMA page_size = 4096;
+			CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT);
+			CREATE INDEX order_code ON orders(code);
+			CREATE TABLE archive (contents BLOB);
+			INSERT INTO orders VALUES (1, 'active');
+			INSERT INTO archive VALUES (zeroblob(12000));`);
+		},
+	);
+	onTestFinished(dispose);
+	const orm = createOrm({
+		schema: schema({
+			orders: { id: { type: 'integer', primaryKey: true }, code: 'text' },
+		}),
+		adapter,
+	});
+	const prepare = vi.spyOn(database, 'prepare');
+	expect(await orm.tables.orders.storageSize()).toBe(8192);
+	const statement = prepare.mock.results.flatMap(({ type, value }) =>
+		type === 'return' && value.columns()[0]?.name === 'bytes'
+			? [value.sourceSQL as string]
+			: [],
+	)[0];
+	prepare.mockRestore();
+	if (!statement) throw new Error('Expected the SQLite storage statement.');
+	const plan = database
+		.prepare(`EXPLAIN QUERY PLAN ${statement}`)
+		.all('orders', 'orders');
+	expect(
+		plan
+			.map(({ detail }) => detail)
+			.filter(
+				(detail) =>
+					typeof detail === 'string' && detail.includes('VIRTUAL TABLE INDEX'),
+			),
+	).toStrictEqual(['SCAN stat VIRTUAL TABLE INDEX 0x7:']);
+});
+
 test('refuses ambiguous index inputs on a borrowed SQLite connection', async () => {
 	const database = new DatabaseSync(':memory:', {
 		enableDoubleQuotedStringLiterals: true,
@@ -572,6 +628,17 @@ test('refuses ambiguous index inputs on a borrowed SQLite connection', async () 
 		nullsNotDistinct: true,
 	};
 	await expect(indexes.create(legacy)).rejects.toThrow(
+		'does not support dialect options',
+	);
+	class PartialIndex {
+		readonly name = 'unexpected_partial';
+		readonly columns = ['code'];
+		readonly unique = true;
+		get where() {
+			return 'code IS NOT NULL';
+		}
+	}
+	await expect(indexes.create(new PartialIndex())).rejects.toThrow(
 		'does not support dialect options',
 	);
 	expect(await indexes.list()).toStrictEqual([]);

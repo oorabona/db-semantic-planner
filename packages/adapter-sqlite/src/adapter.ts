@@ -723,11 +723,12 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options: AlterColumnOptions,
 	): Promise<void> {
 		requireMain({ schema });
+		const { setNotNull } = options;
 		if (
-			typeof options.setNotNull !== 'boolean' ||
+			typeof setNotNull !== 'boolean' ||
 			options.type !== undefined ||
 			options.using !== undefined ||
-			Object.hasOwn(options, 'setDefault') ||
+			'setDefault' in options ||
 			options.dropDefault
 		)
 			throw new Error(
@@ -737,7 +738,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			kind: 'nullability',
 			table,
 			column,
-			notNull: options.setNotNull,
+			notNull: setNotNull,
 		});
 	}
 
