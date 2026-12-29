@@ -102,6 +102,13 @@ import {
 	sqliteJsonbTextKey,
 } from './dialect.js';
 import { compareSqliteEnum, sqliteEnumRank } from './enum-read.js';
+import {
+	type Fts5KeyResolver,
+	fts5MatchFunction,
+	fts5ScoreFunction,
+	lowerFts5Match,
+	lowerFts5Score,
+} from './fts5.js';
 import { jsonAssembly, lowerSqliteJsonAssembly } from './json-assembly.js';
 import {
 	admitJsonbLiteralKey,
@@ -389,6 +396,7 @@ function admitsJsonScalarKey(
 
 type SubqueryScope = {
 	readonly typedJsonPredicates?: boolean;
+	readonly fts5Read?: boolean;
 	readonly decimalWhere?: boolean;
 	readonly model: ModelIR;
 	readonly depth: number;
@@ -795,6 +803,14 @@ function checkCondition(
 			)
 				return;
 			const { comparison, expression } = condition;
+			if (expression.kind === 'call' && expression.name === fts5MatchFunction) {
+				if (!comparison && subqueries?.fts5Read && subqueries.depth === 0)
+					return;
+				deferredRead(
+					'FTS5 match in this filter',
+					'Use fts5Match() in the WHERE of a standalone typed read.',
+				);
+			}
 			if (expression.kind === 'subquery') refuseScalarExpression(expression);
 			const computed =
 				computedPredicateValue(expression, resolveColumn) ||
@@ -1414,6 +1430,7 @@ function checkReadConditions(
 	decimalReads: boolean,
 	decimalWhere: boolean,
 	bindings: ReadonlyMap<string, ReadBinding> | undefined,
+	fts5Read: boolean,
 ): ReadonlyMap<string, ResolvedRange> {
 	const ranges = new Map<string, ResolvedRange>();
 	if (!execution) return ranges;
@@ -1563,7 +1580,7 @@ function checkReadConditions(
 			ranges,
 			rootId,
 			true,
-			subqueries,
+			{ ...subqueries, fts5Read },
 			true,
 		);
 	return ranges;
@@ -1774,11 +1791,28 @@ function prepareReadTargets(
 	checkGrouped?: CheckGrouped,
 	includeOutputs?: ReadonlyMap<string, NamedReadOutput>,
 	literalScope?: 'ordinary' | 'recursive',
+	fts5Score?: (node: SqlNode | undefined) => SqlNode | undefined,
 ) {
 	const outputs: SqliteReadOutput[] = [];
 	const targetList = (statement.targetList ?? []).map((target) => {
 		if (!('ResTarget' in target)) return deferredRead('Computed projection');
 		const item = target.ResTarget;
+		const score = fts5Score?.(item.val);
+		if (score) {
+			const output = item.name ?? 'score';
+			outputs.push({
+				kind: 'value',
+				output,
+				column: {
+					name: output,
+					type: 'number',
+					originalDbType: 'double precision',
+					nullable: true,
+				},
+				computed: 'fts5',
+			});
+			return { ResTarget: { ...item, name: output, val: score } };
+		}
 		const includeOutput = item.name && includeOutputs?.get(item.name);
 		if (includeOutput) {
 			outputs.push(includeOutput);
@@ -2036,6 +2070,7 @@ function lowerReadOrdering(
 	checkGrouped?: CheckGrouped,
 	cursorOrder?: readonly CursorOrder[],
 	rankSources?: RankedReadSources,
+	fts5Score?: (node: SqlNode | undefined) => SqlNode | undefined,
 ) {
 	const { table, outputs } = projection;
 	const knownOutputs = outputs.flatMap((item) =>
@@ -2063,6 +2098,18 @@ function lowerReadOrdering(
 	let materialize = generalRank;
 	const expanded = new Map<SqlNode, SqlNode[]>();
 	const outputPositions: number[] = [];
+	const checkComputedOrdering = () => {
+		if (statement.distinctClause?.length)
+			deferredRead(
+				'Computed ordering with DISTINCT ON',
+				'Read the candidate rows and sort them in your application, then keep the first row for each group before applying pagination.',
+			);
+		if (distinct)
+			deferredRead(
+				'Computed ordering with DISTINCT',
+				'Sort the output rows in your application before applying pagination.',
+			);
+	};
 	const order = (sort: Sort, declaration: ColumnIR): SqlNode => {
 		if (distinctOn && sqliteEnumType(declaration))
 			deferredRead(
@@ -2099,6 +2146,15 @@ function lowerReadOrdering(
 		if (cursorKey)
 			checkSqliteCursorSource(sourceNode, cursorKey, rootQualifier);
 		const output = outputs[aliasIndex];
+		if (output?.kind === 'value' && output.computed === 'fts5') {
+			checkComputedOrdering();
+			return order(sort, output.column);
+		}
+		const score = fts5Score?.(sort.node);
+		if (score) {
+			checkComputedOrdering();
+			return { SortBy: { ...sort, node: score } };
+		}
 		if (reference?.source) {
 			const source = reference.source;
 			checkGrouped?.(source.name, source.range);
@@ -2119,16 +2175,7 @@ function lowerReadOrdering(
 				? { node: sourceNode }
 				: computed.output(sourceNode, false);
 		if (scalar) {
-			if (statement.distinctClause?.length)
-				deferredRead(
-					'Computed ordering with DISTINCT ON',
-					'Read the candidate rows and sort them in your application, then keep the first row for each group before applying pagination.',
-				);
-			if (distinct)
-				deferredRead(
-					'Computed ordering with DISTINCT',
-					'Sort the output rows in your application before applying pagination.',
-				);
+			checkComputedOrdering();
 			const value = scalar.node;
 			// SQLite renders Boolean literals as 0 or 1. In ORDER BY, a bare
 			// integer means an output position even when it came from an expression.
@@ -2548,6 +2595,7 @@ function prepareSqliteRead(
 		decimalReads = true,
 		decimalWhere = decimalReads,
 		ordinaryRead = false,
+		fts5Read = false,
 		expandReceiverWildcard = false,
 		rankedComposition,
 		recursiveArm,
@@ -2556,6 +2604,7 @@ function prepareSqliteRead(
 		readonly decimalReads?: boolean;
 		readonly decimalWhere?: boolean;
 		readonly ordinaryRead?: boolean;
+		readonly fts5Read?: boolean;
 		readonly expandReceiverWildcard?: boolean;
 		readonly rankedComposition?: 'withCte' | 'unionAll';
 		readonly recursiveArm?: RecursiveArm;
@@ -2563,14 +2612,18 @@ function prepareSqliteRead(
 	} = {},
 ): ReturnType<NonNullable<AdapterCompilerDeps['prepareRead']>> {
 	const { intent, execution } = plan;
-	const authoredWindows = checkSqliteReadWindows(intent, statementRead);
+	const authoredWindows = checkSqliteReadWindows(
+		intent,
+		statementRead,
+		fts5Read,
+	);
 	const targetIntent = plan.executableIntent ?? intent;
 	const windows =
 		targetIntent.select === intent.select
 			? authoredWindows
-			: checkSqliteReadWindows(targetIntent, statementRead);
+			: checkSqliteReadWindows(targetIntent, statementRead, fts5Read);
 	// Execution includes predicates introduced by planning, such as default filters.
-	checkSqliteExpressions(execution);
+	const fts5Predicate = checkSqliteExpressions(execution, false, fts5Read);
 	const batchBindings = new Map<ResolvedRange['id'], ReadBinding>();
 	for (const join of execution?.joins ?? []) {
 		if (join.kind !== 'values') continue;
@@ -2681,6 +2734,7 @@ function prepareSqliteRead(
 		decimalReads,
 		decimalWhere,
 		bindings,
+		fts5Read,
 	);
 	const scalars = new Map<string, ScalarReadOutput>();
 	const selected = targetIntent.select;
@@ -2710,6 +2764,25 @@ function prepareSqliteRead(
 		);
 	}
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
+	const resolveFts5Key: Fts5KeyResolver | undefined = fts5Read
+		? (field, qualifier, helper) => {
+				const range = ranges.get(
+					foldSqliteIdentifier(qualifier ?? rootQualifier),
+				);
+				if (!range || range.source !== 'declared')
+					throw new InvalidOperationError(
+						helper,
+						'Use a visible declared integer column as the FTS5 key.',
+					);
+				const column = resolveColumn({ kind: 'column', range, column: field });
+				if (classifySqliteColumn(column).kind !== 'integer')
+					throw new InvalidOperationError(
+						helper,
+						'Use a visible declared integer column as the FTS5 key.',
+					);
+				return { field: column.name, qualifier: range.alias };
+			}
+		: undefined;
 	if (rankOperation) checkSqliteRankedProjection(intent);
 	const rankSources: RankedReadSources | undefined = generalDistinctOn
 		? {
@@ -2832,7 +2905,8 @@ function prepareSqliteRead(
 					expression.kind === 'customFn' &&
 					((expression.name !== 'avg' &&
 						sqliteAggregateName(expression.name)) ||
-						jsonAssembly(expression.name))
+						jsonAssembly(expression.name) ||
+						(fts5Read && expression.name === fts5ScoreFunction))
 				) &&
 				jsonExpressionType(expression) === undefined,
 		)
@@ -3223,6 +3297,17 @@ function prepareSqliteRead(
 								{ allowAggregateOperands: true },
 							)
 						: undefined;
+				const fts5Score =
+					resolveFts5Key &&
+					((node: SqlNode | undefined) => {
+						const score = lowerFts5Score(node, resolveFts5Key, parameters);
+						if (score && aggregateRead)
+							deferredRead(
+								'FTS5 score in a grouped or aggregate read',
+								'Select or order FTS5 scores in an ungrouped read.',
+							);
+						return score;
+					});
 				const { outputs, targetList } = prepareReadTargets(
 					statement,
 					outputColumn,
@@ -3237,7 +3322,26 @@ function prepareSqliteRead(
 					checkGrouped,
 					includeOutputs,
 					ordinaryRead ? 'ordinary' : recursiveArm ? 'recursive' : undefined,
+					fts5Score,
 				);
+				for (const score of outputs) {
+					if (score.kind !== 'value' || score.computed !== 'fts5') continue;
+					const name = foldSqliteIdentifier(score.output);
+					if (
+						outputs.some((other) =>
+							other.kind === 'star'
+								? table.columns.some(
+										(column) => foldSqliteIdentifier(column.name) === name,
+									)
+								: other !== score &&
+									foldSqliteIdentifier(other.output) === name,
+						)
+					)
+						throw new InvalidOperationError(
+							'fts5Score()',
+							'Use a distinct output alias for the FTS5 score.',
+						);
+				}
 				projection = { table, outputs };
 				const publicRankOutputs = rankOperation
 					? explicitSqliteReadOutputs(
@@ -3247,18 +3351,25 @@ function prepareSqliteRead(
 							rankOperation,
 						).map(({ output }) => output)
 					: undefined;
+				const where = statement.whereClause;
+				const typedWhere =
+					whereComputed && where
+						? whereComputed.predicate(
+								where,
+								ordinaryRead ? checkDecimalCollation : undefined,
+							)
+						: where;
 				const { ordered, partition, privatePrefix, wildcardPrivatePrefix } =
 					lowerReadOrdering(
 						{
 							...statement,
 							targetList,
-							...(whereComputed &&
-								statement.whereClause && {
-									whereClause: whereComputed.predicate(
-										statement.whereClause,
-										ordinaryRead ? checkDecimalCollation : undefined,
-									),
-								}),
+							...(typedWhere && {
+								whereClause:
+									fts5Predicate && resolveFts5Key
+										? lowerFts5Match(typedWhere, resolveFts5Key, parameters)
+										: typedWhere,
+							}),
 							...(havingComputed &&
 								statement.havingClause && {
 									havingClause: lowerSqliteAggregateCondition(
@@ -3279,6 +3390,7 @@ function prepareSqliteRead(
 						checkGrouped,
 						cursorOrder,
 						rankSources,
+						fts5Score,
 					);
 				const ordinal = binding?.ordinal;
 				if (
@@ -3437,6 +3549,7 @@ export function compileSqliteRead<T>(
 				enclosingDialect,
 				{
 					ordinaryRead: ordinaryRead && read === plan,
+					fts5Read: ordinaryRead && read === plan && !named && !composedRank,
 					expandReceiverWildcard: named !== undefined,
 					...(composedRank &&
 						read === plan && { rankedComposition: 'unionAll' }),
@@ -3907,6 +4020,8 @@ export function prepareSqliteNamedReads(
 					{
 						decimalReads,
 						decimalWhere,
+						fts5Read:
+							recursiveAdapter !== undefined && !nql && read === receiver,
 						...(allowRankedNamed &&
 							(producers.has(read) || read === receiver) && {
 								rankedComposition: 'withCte',

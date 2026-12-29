@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { openNativeDatabase } from './native-open.js';
 
+export { type Fts5SearchOptions, fts5Match, fts5Score } from './fts5.js';
 export {
 	compareSchemata,
 	type SqliteSchemaDiff,

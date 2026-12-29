@@ -51,6 +51,7 @@ export type SqliteReadOutput =
 				| 'aggregate'
 				| 'scalar'
 				| 'expression'
+				| 'fts5'
 				| 'window';
 	  });
 
