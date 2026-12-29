@@ -285,13 +285,6 @@ export const sqliteCompilerDialect: CompilerDialect = {
 	render: deparseSqlite,
 	foldIdentifier: foldSqliteIdentifier,
 	includeJson: {
-		compileFilterOperator: (operator, left, right, parameters) =>
-			sqliteCompilerDialect.compileJsonOperator?.(
-				operator,
-				left,
-				right,
-				parameters,
-			),
 		object: includeJsonObject,
 		embed: (value) => funcCall('json', [value]),
 		aggregate: 'json_group_array',

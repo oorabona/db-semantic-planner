@@ -967,6 +967,7 @@ function lowerSqliteIncludes(
 	const visit = (
 		include: ResolvedIncludeNode,
 		parentRange?: ResolvedRange,
+		emptyParent = false,
 	): ResolvedIncludeNode => {
 		if (include.recursion) deferredRead('Recursive include');
 		if (include.strategy !== 'lateral')
@@ -986,6 +987,7 @@ function lowerSqliteIncludes(
 			);
 		lowered.add(include.intentPath);
 		const sourceRange = parentRange ?? include.sourceRange;
+		const emptyJoinRange = emptyParent || include.limit === 0;
 		return {
 			...include,
 			strategy: 'join',
@@ -995,8 +997,9 @@ function lowerSqliteIncludes(
 				index === 0 ? { ...hop, from: sourceRange } : hop,
 			),
 			outputRange: include.targetRange,
+			...(emptyJoinRange && { emptyJoinRange: true }),
 			children: include.children.map((child) =>
-				visit(child, include.targetRange),
+				visit(child, include.targetRange, emptyJoinRange),
 			),
 		};
 	};
@@ -2056,7 +2059,15 @@ function prepareSqliteRead(
 	let projection: SqliteReadProjection | undefined;
 	let lowered: SqlNode | undefined;
 	const jsonText = new WeakSet<SqlNode>();
-	const jsonExtraction = new WeakMap<SqlNode, 'jsonb' | 'text'>();
+	const jsonExtraction = new WeakMap<
+		SqlNode,
+		{ readonly kind: 'jsonb' | 'text'; readonly range?: ResolvedRange }
+	>();
+	const resolvedColumns = new WeakMap<SqlNode, ResolvedColumnOperand>();
+	const joinedRoot = Boolean(
+		execution?.joins.length ||
+			execution?.includes.some(({ strategy }) => strategy === 'join'),
+	);
 	const jsonTextOperand = { isJsonText: (node: SqlNode) => jsonText.has(node) };
 	const includeOutputs = new Map<string, NamedReadOutput>();
 	const collectInclude = (shape: IncludePayloadShape) => {
@@ -2101,6 +2112,16 @@ function prepareSqliteRead(
 			table.columns.find(({ name }) => name === field),
 		rootQualifier,
 		(field) => binding?.outputs.get(field)?.inlineJsonb === true,
+		(node) => {
+			const operand = resolvedColumns.get(node);
+			if (!operand) return;
+			return {
+				column: resolveColumn(operand),
+				inlineJsonb:
+					operand.range.source === 'local' &&
+					bindingOutput(operand.range, operand.column)?.inlineJsonb === true,
+			};
+		},
 	);
 	return {
 		...(includePlan && { includePlan }),
@@ -2113,6 +2134,9 @@ function prepareSqliteRead(
 			...jsonPredicates,
 			compileBatchRange: compileSqliteBatchRange,
 			localColumn,
+			recordResolvedColumn(node, operand) {
+				resolvedColumns.set(node, operand);
+			},
 			lowerPredicateBody(range, predicate, parameters) {
 				if (!computedRanges.has(range.id)) return predicate;
 				const computed = sqliteComputedRead(
@@ -2171,22 +2195,31 @@ function prepareSqliteRead(
 					operator !== '?'
 				)
 					return;
-				if (operator !== '?' && ranges.size > 1)
+				const fields = referenceFields(left);
+				const operand = resolvedColumns.get(left);
+				const range = operand?.range ?? jsonExtraction.get(left)?.range;
+				const fromRoot =
+					range === undefined || range.id === execution?.rootRange.id;
+				if (operator !== '?' && fromRoot && joinedRoot)
 					deferredRead(
 						'JSONB operators over joined ranges',
 						'Select from one root table when using a JSONB operator.',
 					);
-				const fields = referenceFields(left);
 				if (jsonOutputType(left) !== 'jsonb') {
 					const name = outputName(fields?.at(-1));
 					requireJsonbColumn(
-						name === undefined ? undefined : columnFromTable(name, table),
+						operand
+							? resolveColumn(operand)
+							: name === undefined
+								? undefined
+								: columnFromTable(name, table),
 					);
 				}
 				// The native operator normalizes bound keys before returning its node.
 				const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
 				const key = bound === undefined ? undefined : parameters[bound - 1];
 				const scalarText =
+					fromRoot &&
 					(!local || targetIntent.batchValuesSource !== undefined) &&
 					operator === '->>' &&
 					(fields?.length === 1 ||
@@ -2202,7 +2235,10 @@ function prepareSqliteRead(
 					parameters,
 				);
 				if (compiled && (operator === '->' || operator === '->>'))
-					jsonExtraction.set(compiled, operator === '->' ? 'jsonb' : 'text');
+					jsonExtraction.set(compiled, {
+						kind: operator === '->' ? 'jsonb' : 'text',
+						...(range && { range }),
+					});
 				if (compiled && scalarText) jsonText.add(compiled);
 				return compiled;
 			},
@@ -2311,7 +2347,7 @@ function prepareSqliteRead(
 					windows,
 					decimalReads,
 					parameters,
-					(node) => jsonExtraction.get(node),
+					(node) => jsonExtraction.get(node)?.kind,
 					checkGrouped,
 					includeOutputs,
 				);

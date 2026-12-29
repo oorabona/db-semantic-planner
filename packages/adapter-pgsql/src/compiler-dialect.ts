@@ -1,6 +1,7 @@
 import type {
 	BatchValuesJoinPayload,
 	ColumnIR,
+	ResolvedColumnOperand,
 	ResolvedRange,
 } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
@@ -14,9 +15,6 @@ export interface IncludeJsonDialect {
 	readonly aggregate: string;
 	readonly emptyArray: () => Node;
 	readonly encodeValue: (value: Node, column: ColumnIR) => Node;
-	readonly compileFilterOperator: NonNullable<
-		CompilerDialect['compileJsonOperator']
-	>;
 	readonly order: (
 		sort: Extract<Node, { SortBy: unknown }>,
 		column: ColumnIR,
@@ -31,6 +29,11 @@ export interface CompilerDialect {
 		alias: string,
 		parameter: number,
 	) => { readonly rangeFunction: Node; readonly params: readonly unknown[] };
+	/** Preserve the declaring range of a resolved column for dialect expressions. */
+	readonly recordResolvedColumn?: (
+		node: Node,
+		operand: ResolvedColumnOperand,
+	) => void;
 	readonly compileJsonOperator?: (
 		operator: string,
 		left: Node,

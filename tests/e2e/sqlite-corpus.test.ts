@@ -241,14 +241,14 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 							amount: '1234567890123456.12345678',
 							counter: 10,
 							bytes: Buffer.from([0, 255, 1]),
-							due: new Date('2026-01-03T00:00:00Z'),
+							due: new Date(2026, 0, 3),
 						},
 						{
 							id: 9007199254740992n,
 							amount: '1234567890123456.12345677',
 							counter: 9,
 							bytes: Buffer.alloc(0),
-							due: new Date('2026-01-02T00:00:00Z'),
+							due: new Date(2026, 0, 2),
 						},
 					],
 				},
@@ -266,7 +266,7 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 							amount: '0.00000001',
 							counter: 12,
 							bytes: null,
-							due: new Date('2026-01-05T00:00:00Z'),
+							due: new Date(2026, 0, 5),
 						},
 					],
 				},
@@ -486,9 +486,18 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 				.include('profiles', { via: 'profile', select: fields('note') })
 				.all(),
 		).toStrictEqual(joined);
-		const zero = query
+		const zero = orm
+			.select('assignments')
+			.columns(['id'])
+			.orderBy('id')
 			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
-			.include('profile', { limit: 0 });
+			.include('profile', { limit: 0, include: [{ relation: 'employee' }] });
+		expect(zero.dump().sql).toBe(
+			borrowedSql
+				? `SELECT "assignments"."id", "profiles_inner_0"."id" AS "profile.id", "profiles_inner_0"."employeeId" AS "profile.employeeId", "profiles_inner_0"."note" AS "profile.note", "profiles_inner_0"."visible" AS "profile.visible", "profiles_inner_0"."id" AS "__dbsp_presence_profile", "employees_inner_1"."id" AS "profile.employee.id", "employees_inner_1"."departmentId" AS "profile.employee.departmentId", "employees_inner_1"."id" AS "__dbsp_presence_profile.employee" FROM "main"."assignments" LEFT JOIN (SELECT NULL AS "id", NULL AS "employeeId", NULL AS "note", NULL AS "visible" WHERE 0) AS "profiles_inner_0" ON "assignments"."profileId" = "profiles_inner_0"."id" LEFT JOIN (SELECT NULL AS "id", NULL AS "departmentId" WHERE 0) AS "employees_inner_1" ON "profiles_inner_0"."employeeId" = "employees_inner_1"."id" ORDER BY "assignments"."id" ASC NULLS LAST`
+				: `SELECT assignments.id, profiles_lat_0.id AS "profile.id", profiles_lat_0."employeeId" AS "profile.employeeId", profiles_lat_0.note AS "profile.note", profiles_lat_0.visible AS "profile.visible", profiles_lat_0.__dbsp_presence_profile AS __dbsp_presence_profile, employees_lat_1.id AS "profile.employee.id", employees_lat_1."departmentId" AS "profile.employee.departmentId", employees_lat_1."__dbsp_presence_profile.employee" AS "__dbsp_presence_profile.employee" FROM pg_temp.assignments LEFT JOIN LATERAL (SELECT profiles_inner_0.id, profiles_inner_0."employeeId", profiles_inner_0.note, profiles_inner_0.visible, profiles_inner_0.id AS __dbsp_presence_profile FROM pg_temp.profiles AS profiles_inner_0 WHERE profiles_inner_0.id = assignments."profileId" AND profiles_inner_0.visible = $1 ORDER BY profiles_inner_0.id ASC NULLS LAST LIMIT 0) AS profiles_lat_0 ON true LEFT JOIN LATERAL (SELECT employees_inner_1.id, employees_inner_1."departmentId", employees_inner_1.id AS "__dbsp_presence_profile.employee" FROM pg_temp.employees AS employees_inner_1 WHERE employees_inner_1.id = profiles_lat_0."employeeId") AS employees_lat_1 ON true ORDER BY assignments.id ASC`,
+		);
+		expect(zero.dump().params).toStrictEqual(borrowedSql ? [] : [true]);
 		for (const read of [lateral, required, zero]) {
 			const strategy = read
 				.dump()
@@ -499,25 +508,24 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 		expect(await zero.all()).toStrictEqual([
 			{ id: 1, profile: null },
 			{ id: 2, profile: null },
-			{ id: 3, profile: null },
-			{ id: 4, profile: null },
 		]);
 		if (borrowedSql) {
 			const childPages = database
 				.prepare(
-					"SELECT rootpage FROM main.sqlite_schema WHERE tbl_name = 'profiles'",
+					"SELECT rootpage FROM main.sqlite_schema WHERE tbl_name IN ('profiles', 'employees')",
 				)
 				.all()
 				.map(({ rootpage }) => rootpage);
-			expect(childPages.length).toBeGreaterThan(0);
-			const childReads = database
-				.prepare(`EXPLAIN ${zero.dump().sql}`)
-				.all()
-				.filter(
-					({ opcode, p2, p3 }) =>
-						opcode === 'OpenRead' && p3 === 0 && childPages.includes(p2),
-				);
-			expect(childReads).toStrictEqual([]);
+			const childReads = (sql: string) =>
+				database
+					.prepare(`EXPLAIN ${sql}`)
+					.all()
+					.filter(
+						({ opcode, p2, p3 }) =>
+							opcode === 'OpenRead' && p3 === 0 && childPages.includes(p2),
+					);
+			expect(childReads(repeated.dump().sql).length).toBeGreaterThan(1);
+			expect(childReads(zero.dump().sql)).toStrictEqual([]);
 		}
 		const departmentRoot = orm.select('departments').orderBy('id');
 		const employeesInclude = {
@@ -611,7 +619,7 @@ it('matches nested includes, root pagination and explicit to-one joins on both e
 it('matches include predicates and reserves presence markers without changing selected values', async (test) => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const tables = {
-		employees: { id, team: 'text' },
+		employees: { id, team: 'text', data: 'jsonb' },
 		profiles: {
 			id,
 			employeeId: ref('employees', { inverse: 'profile', unique: true }),
@@ -620,6 +628,8 @@ it('matches include predicates and reserves presence markers without changing se
 			visible: 'boolean',
 			score: 'integer',
 			data: 'jsonb',
+			items: { type: 'string', dbType: 'text[]', nullable: true },
+			desired: { type: 'string', dbType: 'text[]', nullable: true },
 		},
 		memos: {
 			employeeId: ref('employees', {
@@ -646,21 +656,27 @@ it('matches include predicates and reserves presence markers without changing se
 	test.onTestFinished(() => client.release(true));
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
-	await client.query(`CREATE TEMP TABLE employees(id integer PRIMARY KEY, team text);
+	await client.query(`CREATE TEMP TABLE employees(id integer PRIMARY KEY, team text, data jsonb);
 		CREATE TEMP TABLE profiles(id integer PRIMARY KEY, "employeeId" integer UNIQUE REFERENCES employees,
-			name text, amount numeric(12,2), visible boolean, score integer, data jsonb);
+			name text, amount numeric(12,2), visible boolean, score integer, data jsonb, items text[], desired text[]);
 		CREATE TEMP TABLE memos("employeeId" integer UNIQUE REFERENCES employees, "__DBSP_PRESENCE_MEMO" text);
 		CREATE TEMP TABLE wide(id bigint PRIMARY KEY, "employeeId" integer UNIQUE REFERENCES employees, note text);`);
 	for (const statement of generateDDL(definition.model))
 		database.exec(statement);
-	const fixture = `INSERT INTO employees VALUES (1, 'a'), (2, 'a'), (3, 'a');
-		INSERT INTO profiles VALUES (1, 1, 'Ada', '10.00', true, 4, '{"state":"visible"}'),
+	const fixture = `INSERT INTO employees VALUES (1, 'a', '{"state":"other"}'),
+			(2, 'a', '{"state":"root"}'), (3, 'a', '{"state":"other"}');
+		INSERT INTO profiles (id, "employeeId", name, amount, visible, score, data)
+			VALUES (1, 1, 'Ada', '10.00', true, 4, '{"state":"visible"}'),
 			(2, 2, 'ada', '2.00', false, 3, '{"state":"hidden"}'),
 			(31, 3, 'Éclair', '1.00', false, 1, '{"state":"hidden"}');
 		INSERT INTO memos VALUES (1, NULL);
 		INSERT INTO wide VALUES (9007199254740993, 1, 'example');`;
 	await client.query(fixture);
 	database.exec(fixture);
+	await client.query(`UPDATE profiles SET items = ARRAY['A',NULL], desired = ARRAY['A',NULL] WHERE id = 1;
+		UPDATE profiles SET items = ARRAY['B'], desired = ARRAY['A'] WHERE id = 2`);
+	database.exec(`UPDATE profiles SET items = '["A",null]', desired = '["A",null]' WHERE id = 1;
+		UPDATE profiles SET items = '["B"]', desired = '["A"]' WHERE id = 2`);
 	const pg = createPgAdapter(client, {
 		borrowedClient: true,
 		managedTransactions: true,
@@ -673,6 +689,132 @@ it('matches include predicates and reserves presence markers without changing se
 	] as const) {
 		const orm = createOrm({ schema: definition, adapter });
 		const root = orm.select('employees').columns(['id']).orderBy('id');
+		const documentEquals = exprRef('data').eq(
+			cast(param('{"state":"visible"}'), 'jsonb'),
+		);
+		const profileId = { type: 'fields', fields: ['id'] } as const;
+		const ada = { id: 1, profile: { id: 1 } };
+		const other = { id: 2, profile: { id: 2 } };
+		const joinSql =
+			engine === 'SQLite'
+				? `SELECT "employees"."id", "profile"."id" AS "profile.id", "profile"."id" AS "__dbsp_presence_profile" FROM "main"."employees" LEFT JOIN "main"."profiles" AS "profile" ON "employees"."id" = "profile"."employeeId"`
+				: `SELECT employees.id, profile.id AS "profile.id", profile.id AS __dbsp_presence_profile FROM pg_temp.employees LEFT JOIN pg_temp.profiles AS profile ON employees.id = profile."employeeId"`;
+		const orderSql =
+			engine === 'SQLite'
+				? ' ORDER BY "employees"."id" ASC NULLS LAST'
+				: ' ORDER BY employees.id ASC';
+		const documentSql =
+			engine === 'SQLite'
+				? '"dbsp_jsonb_equal"("profile"."data", $1)'
+				: 'profile.data = CAST($1 AS jsonb)';
+		for (const [where, rows, sqliteWhere, pgWhere, sqliteParams, pgParams] of [
+			[
+				documentEquals,
+				[ada],
+				'"dbsp_jsonb_equal"("profile"."data", $1)',
+				'profile.data = CAST($1 AS jsonb)',
+				['{"state":"visible"}'],
+				['{"state":"visible"}'],
+			],
+			[
+				rangeContains('items', exprRef('desired')),
+				[],
+				`"iif"("profile"."items" IS NULL OR "profile"."desired" IS NULL, NULL, NOT (EXISTS (SELECT 1 FROM "temp"."json_each"("profile"."desired") AS "__dbsp_list_request" WHERE NOT (EXISTS (SELECT 1 FROM "temp"."json_each"("profile"."items") AS "__dbsp_list_item" WHERE "__dbsp_list_item"."value" = "__dbsp_list_request"."value")))))`,
+				'profile.items @> profile.desired',
+				[],
+				[],
+			],
+			[
+				rangeOverlaps('items', cast(param(['A']), 'text[]')),
+				[ada],
+				`"iif"("profile"."items" IS NULL OR $1 IS NULL, NULL, EXISTS (SELECT 1 FROM "temp"."json_each"($1) AS "__dbsp_list_request" WHERE EXISTS (SELECT 1 FROM "temp"."json_each"("profile"."items") AS "__dbsp_list_item" WHERE "__dbsp_list_item"."value" = "__dbsp_list_request"."value")))`,
+				'profile.items && CAST($1 AS text[])',
+				['["A"]'],
+				[['A']],
+			],
+			[
+				rangeContainedBy('items', cast(param(['A', 'B']), 'text[]')),
+				[other],
+				`"iif"("profile"."items" IS NULL OR $1 IS NULL, NULL, NOT (EXISTS (SELECT 1 FROM "temp"."json_each"("profile"."items") AS "__dbsp_list_request" WHERE NOT (EXISTS (SELECT 1 FROM "temp"."json_each"($1) AS "__dbsp_list_item" WHERE "__dbsp_list_item"."value" = "__dbsp_list_request"."value")))))`,
+				'profile.items <@ CAST($1 AS text[])',
+				['["A","B"]'],
+				[['A', 'B']],
+			],
+			[
+				boolFn('jsonb_exists', exprRef('data'), param('state')),
+				[ada, other, { id: 3, profile: { id: 31 } }],
+				`"iif"("profile"."data" IS NULL OR $1 IS NULL, NULL, CASE WHEN "json_type"("profile"."data") = 'object' THEN EXISTS (SELECT 1 FROM "temp"."json_each"("profile"."data") AS "__dbsp_document_item" WHERE "__dbsp_document_item"."key" = $1) ELSE EXISTS (SELECT 1 FROM "temp"."json_each"("profile"."data") AS "__dbsp_document_item" WHERE "__dbsp_document_item"."type" = 'text' AND "__dbsp_document_item"."value" = $1) END)`,
+				'jsonb_exists(profile.data, $1)',
+				['state'],
+				['state'],
+			],
+		] as const) {
+			const joined = root.include('profile', {
+				join: 'left',
+				select: profileId,
+				where,
+			});
+			const sql = engine === 'SQLite' ? sqliteWhere : pgWhere;
+			expect(joined.dump().sql).toBe(`${joinSql} WHERE ${sql}${orderSql}`);
+			expect(joined.dump().params).toStrictEqual(
+				engine === 'SQLite' ? sqliteParams : pgParams,
+			);
+			expect(await joined.all(), `${engine} ${pgWhere}`).toStrictEqual(rows);
+		}
+		const jsonDefault = schema(tables, constraints, {
+			defaultFilters: { profiles: documentEquals },
+		});
+		const filteredRoot = createOrm({ schema: jsonDefault, adapter })
+			.select('employees')
+			.columns(['id'])
+			.orderBy('id');
+		const jsonSql =
+			engine === 'SQLite'
+				? `SELECT "employees"."id", COALESCE((SELECT "json_group_array"("json_object"('id', CASE "typeof"("__t__"."id") WHEN 'null' THEN "__t__"."id" WHEN 'integer' THEN "__t__"."id" ELSE "json_array"() END) ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."profiles" AS "__t__" WHERE "__t__"."employeeId" = "employees"."id" AND "dbsp_jsonb_equal"("__t__"."data", $1)), '[]') AS "profile_json" FROM "main"."employees"`
+				: `SELECT employees.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id) ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.profiles AS __t__ WHERE __t__."employeeId" = employees.id AND __t__.data = CAST($1 AS jsonb)), '[]'::json) AS profile_json FROM pg_temp.employees`;
+		for (const [options, sql] of [
+			[{}, jsonSql],
+			[{ join: 'left' }, `${joinSql} AND ${documentSql}`],
+		] as const) {
+			const filtered = filteredRoot.include('profile', {
+				select: profileId,
+				...options,
+			});
+			expect(filtered.dump().sql).toBe(sql + orderSql);
+			expect(filtered.dump().params).toStrictEqual(['{"state":"visible"}']);
+			expect(await filtered.all()).toStrictEqual([
+				ada,
+				{ id: 2, profile: null },
+				{ id: 3, profile: null },
+			]);
+		}
+		const rootExtractor = root
+			.where(eq(op('->>', exprRef('employees.data'), literal('state')), 'root'))
+			.withPlanOptions({ defaultIncludeStrategy: 'lateral' })
+			.include('profile');
+		expect(rootExtractor.dump().sql).toBe(
+			(engine === 'SQLite'
+				? `SELECT "employees"."id", "profiles_inner_0"."id" AS "profile.id", "profiles_inner_0"."employeeId" AS "profile.employeeId", "profiles_inner_0"."name" AS "profile.name", "profiles_inner_0"."amount" AS "profile.amount", "profiles_inner_0"."visible" AS "profile.visible", "profiles_inner_0"."score" AS "profile.score", "profiles_inner_0"."data" AS "profile.data", "profiles_inner_0"."items" AS "profile.items", "profiles_inner_0"."desired" AS "profile.desired", "profiles_inner_0"."id" AS "__dbsp_presence_profile" FROM "main"."employees" LEFT JOIN "main"."profiles" AS "profiles_inner_0" ON "employees"."id" = "profiles_inner_0"."employeeId" WHERE "dbsp_jsonb_text"("employees"."data", 'state') = $1`
+				: `SELECT employees.id, profiles_lat_0.id AS "profile.id", profiles_lat_0."employeeId" AS "profile.employeeId", profiles_lat_0.name AS "profile.name", profiles_lat_0.amount AS "profile.amount", profiles_lat_0.visible AS "profile.visible", profiles_lat_0.score AS "profile.score", profiles_lat_0.data AS "profile.data", profiles_lat_0.items AS "profile.items", profiles_lat_0.desired AS "profile.desired", profiles_lat_0.__dbsp_presence_profile AS __dbsp_presence_profile FROM pg_temp.employees LEFT JOIN LATERAL (SELECT profiles_inner_0.id, profiles_inner_0."employeeId", profiles_inner_0.name, profiles_inner_0.amount, profiles_inner_0.visible, profiles_inner_0.score, profiles_inner_0.data, profiles_inner_0.items, profiles_inner_0.desired, profiles_inner_0.id AS __dbsp_presence_profile FROM pg_temp.profiles AS profiles_inner_0 WHERE profiles_inner_0."employeeId" = employees.id) AS profiles_lat_0 ON true WHERE (employees.data ->> 'state') = $1`) +
+				orderSql,
+		);
+		expect(rootExtractor.dump().params).toStrictEqual(['root']);
+		expect(await rootExtractor.all(), engine).toStrictEqual([
+			{
+				id: 2,
+				profile: {
+					id: 2,
+					employeeId: 2,
+					name: 'ada',
+					amount: '2.00',
+					visible: false,
+					score: 3,
+					data: { state: 'hidden' },
+					items: ['B'],
+					desired: ['A'],
+				},
+			},
+		]);
 		for (const [where, expected] of [
 			[gt('amount', '9.00'), [{ id: 1, profile: { name: 'Ada' } }]],
 			[like('name', 'a%'), [{ id: 2, profile: { name: 'ada' } }]],

@@ -181,7 +181,7 @@ export const joinIncludeHandler: IncludeHandler = {
 		);
 
 		const include = decision.resolvedInclude;
-		if (include?.executionStrategy === 'join' && include.limit === 0) {
+		if (include?.emptyJoinRange) {
 			const table = ctx.model?.getTable(targetTable);
 			if (!table) throw new Error('Empty JOIN include requires a model table');
 			join.JoinExpr.rarg = {

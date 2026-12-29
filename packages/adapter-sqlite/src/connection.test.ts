@@ -537,6 +537,12 @@ async function connectionFixture(
 test.each(['direct', 'worker'] as const)(
 	'decodes wide, deeply nested and nullable include values on a %s connection',
 	async (mode) => {
+		const previousZone = process.env.TZ;
+		process.env.TZ = 'America/New_York';
+		onTestFinished(() => {
+			if (previousZone === undefined) delete process.env.TZ;
+			else process.env.TZ = previousZone;
+		});
 		const id = { type: 'integer', primaryKey: true } as const;
 		const wide = Object.fromEntries(
 			Array.from({ length: 1010 }, (_, index) => [
@@ -619,8 +625,9 @@ test.each(['direct', 'worker'] as const)(
 		const detail = {
 			id: 7,
 			childId: 9007199254740992n,
-			due: new Date('2026-01-03T00:00:00Z'),
+			due: new Date('2026-01-03T05:00:00Z'),
 		};
+		expect(await orm.select('details').all()).toStrictEqual([detail]);
 		expect(await query.all()).toStrictEqual([
 			{ id: 1, children: { ...first, detail } },
 			{ id: 2, children: { ...second, detail: null } },

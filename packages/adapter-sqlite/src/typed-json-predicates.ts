@@ -32,6 +32,11 @@ export function typedJsonPredicates(
 	lookup: (field: string) => ColumnIR | undefined,
 	root: string,
 	isInlineJsonb?: (field: string) => boolean,
+	resolvedColumn?: (
+		node: Node,
+	) =>
+		| { readonly column: ColumnIR; readonly inlineJsonb?: boolean }
+		| undefined,
 ): Pick<CompilerDialect, 'compileJsonOperator' | 'compileJsonFunction'> {
 	const rootColumnName = (node: Node) => {
 		const fields = referenceFields(node);
@@ -42,10 +47,14 @@ export function typedJsonPredicates(
 			: undefined;
 	};
 	const column = (node: Node) => {
+		const resolved = resolvedColumn?.(node);
+		if (resolved) return resolved.column;
 		const name = rootColumnName(node);
 		return name === undefined ? undefined : lookup(name);
 	};
 	const inlineJsonb = (node: Node) => {
+		const resolved = resolvedColumn?.(node);
+		if (resolved) return resolved.inlineJsonb === true;
 		const name = rootColumnName(node);
 		return name !== undefined && isInlineJsonb?.(name) === true;
 	};

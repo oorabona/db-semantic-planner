@@ -123,10 +123,7 @@ import {
 	completeKeylessJoinProjection,
 	completeKeylessJoinProjections,
 } from './handlers/include/join.js';
-import {
-	compileIncludeCondition,
-	wildcardAliasColumns,
-} from './handlers/include/shared.js';
+import { wildcardAliasColumns } from './handlers/include/shared.js';
 import {
 	ensureExpressionHandlersRegistered,
 	ensureIncludeHandlersRegistered,
@@ -1184,9 +1181,7 @@ export class PlanCompiler {
 
 		const ctx = {
 			...this.handlerCtx(),
-			...(this.compilerDialect.includeJson && {
-				compilerDialect: this.compilerDialect,
-			}),
+			compilerDialect: this.compilerDialect,
 			currentAlias: sourceAlias,
 		} as HandlerCompilerContext;
 
@@ -3216,13 +3211,11 @@ export class PlanCompiler {
 	): Node | undefined {
 		if (decision.includePredicate) {
 			const predicate = decision.includePredicate;
-			const condition = compileIncludeCondition(
+			const condition = compileResolvedCondition(
 				predicate.condition,
 				{
 					...this.handlerCtx(),
-					...(this.compilerDialect.includeJson && {
-						compilerDialect: this.compilerDialect,
-					}),
+					compilerDialect: this.compilerDialect,
 					currentAlias: this.selectWhereQualifier(plan),
 				},
 				this.state,
