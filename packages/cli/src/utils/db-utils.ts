@@ -5,6 +5,27 @@
  * E09b: Shared display of a connection.
  */
 
+export function sqliteDatabasePath(connectionUrl?: string): string | undefined {
+	if (connectionUrl !== undefined && /^sqlite:/i.test(connectionUrl))
+		return connectionUrl.slice('sqlite:'.length);
+}
+
+export function requirePostgresLedgerUrl(
+	connectionUrl: string,
+	operation: 'migrateSqlite' | 'introspect',
+): void {
+	if (sqliteDatabasePath(connectionUrl) !== undefined)
+		throw new SqliteLedgerSelectionError(operation);
+}
+
+export class SqliteLedgerSelectionError extends Error {
+	constructor(operation: 'migrateSqlite' | 'introspect') {
+		super(
+			`This command requires a PostgreSQL ledger. For SQLite, use ${operation} from @dbsp/adapter-sqlite.`,
+		);
+	}
+}
+
 /**
  * Create a database connection pool.
  * pg is an optional peer dependency.

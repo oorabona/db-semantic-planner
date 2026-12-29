@@ -115,6 +115,8 @@ export interface SeparateQueryResult {
 export interface QueryResult {
 	sql: string;
 	params: readonly unknown[];
+	/** Original values for type assertions when params have been formatted. */
+	boundParameters?: readonly unknown[];
 	/** The NQL program writes, and has several statements. */
 	hasWrites?: true;
 	/**

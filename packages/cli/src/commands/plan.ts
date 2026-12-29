@@ -55,7 +55,10 @@ import type {
 import type { PostgreSqlObservationTargetIdentity } from '@dbsp/types/internal';
 import { Command } from 'commander';
 import type { Pool, PoolClient } from 'pg';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+} from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import { printedError } from '../utils/printed-error.js';
 import { type LoadedSchema, loadSchema } from '../utils/schema-loader.js';
@@ -531,6 +534,7 @@ export async function runPlan(
 	options: PlanOptions,
 	overrides?: Partial<PlanDeps>,
 ): Promise<PlanResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	const deps = resolvedDeps(overrides);
 	const format = options.format ?? 'sql';
 	if (format !== 'sql' && format !== 'json') {

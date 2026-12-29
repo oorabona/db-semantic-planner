@@ -410,6 +410,30 @@ function compileNqlToIntent(nql: string, _model: ModelIR): CompileResult {
 	return result.ast;
 }
 
+export function describeNqlStatement(input: string, model: ModelIR) {
+	const compiled = compileNqlToIntent(input, model);
+	const intentType = compiled.mutation
+		? MUTATION_TYPES[compiled.mutation.type]
+		: compiled.setOperation
+			? 'setOperation'
+			: 'query';
+	const intent = extractIntentSummary(
+		compiled.cteQuery
+			? { ...compiled, query: compiled.cteQuery.query }
+			: compiled,
+		intentType,
+	);
+	intent.ctes = compiled.cteQuery?.ctes.map(({ name }) => name) ?? [
+		...(compiled.bindings?.keys() ?? []),
+	];
+	return {
+		intent,
+		writes:
+			compiled.mutation !== undefined ||
+			(compiled.mutationBindings?.size ?? 0) > 0,
+	};
+}
+
 /**
  * Check if a string is valid NQL (does not start with REPL commands)
  *

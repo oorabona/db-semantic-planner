@@ -6,7 +6,6 @@
  */
 
 import type { ModelIR } from '@dbsp/core';
-import { NqlLexer } from '@dbsp/nql';
 import type { ResolvedCondition } from '@dbsp/types';
 import { getResolvedIncludeNode } from '@dbsp/types/internal';
 import {
@@ -30,7 +29,11 @@ import {
 } from '../db-connection.js';
 import { type BatchState, processDotCommand } from '../dot-commands.js';
 import { showIncluded } from '../exact-values.js';
-import { getModeWarning, parseInputMode } from '../mode-escape.js';
+import {
+	getModeWarning,
+	parseInputMode,
+	readNqlConfirmation,
+} from '../mode-escape.js';
 import { compileNqlToSql } from '../nql-executor.js';
 import type { QueryResult } from '../types.js';
 import type {
@@ -681,15 +684,8 @@ export class ReplEngine {
 		}
 
 		try {
-			const trimmed = content.trim();
-			// The lexer reads a bang inside a string or a comment as part of it, and
-			// reports one outside of them, because NQL has no such token.
-			const hasBangSuffix =
-				trimmed.endsWith('!') &&
-				NqlLexer.tokenize(trimmed).errors.some(
-					({ offset }) => offset === trimmed.length - 1,
-				);
-			const nqlContent = hasBangSuffix ? trimmed.slice(0, -1).trim() : content;
+			const { source: nqlContent, confirmed: hasBangSuffix } =
+				readNqlConfirmation(content);
 
 			const options = {
 				...(this.state.schemaName ? { schemaName: this.state.schemaName } : {}),

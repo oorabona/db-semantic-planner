@@ -51,7 +51,11 @@ import type {
 import { ledgerAddressKey, REFUSAL_VOCABULARY } from '@dbsp/types/internal';
 import { Command } from 'commander';
 import type { Pool } from 'pg';
-import { createDbConnection } from '../utils/db-utils.js';
+import {
+	createDbConnection,
+	requirePostgresLedgerUrl,
+	SqliteLedgerSelectionError,
+} from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import { printedError } from '../utils/printed-error.js';
 import {
@@ -1218,6 +1222,7 @@ export async function runNoArgumentApply(
 	execute: typeof runApply = runApply,
 	present: ApplyPlanPresenter = () => undefined,
 ): Promise<NoArgumentApplyResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	if (!options.schemaFile)
 		throw new Error('no-argument apply requires --schema-file <path>');
 	const plan = await runPlan({
@@ -1712,6 +1717,7 @@ export async function runApply(
 	options: ApplyOptions,
 	pool?: Pool,
 ): Promise<ApplyCommandResult> {
+	requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 	return runApplyInternal(runId, options, pool);
 }
 
@@ -1818,11 +1824,15 @@ export const applyCommand = new Command('apply')
 					readonly runId: string;
 					readonly error: string;
 			  };
+		let sqliteRefusal: string | undefined;
 		try {
+			requirePostgresLedgerUrl(options.db, 'migrateSqlite');
 			result = options.planDigest
 				? await runApply(runId, options)
 				: { outcome: 'plan-digest-required', runId };
 		} catch (error) {
+			if (error instanceof SqliteLedgerSelectionError)
+				sqliteRefusal = error.message;
 			result = {
 				outcome:
 					error instanceof SyntaxError ? 'policy-invalid' : 'apply-failed',
@@ -1839,6 +1849,7 @@ export const applyCommand = new Command('apply')
 		const exitCode = exitCodeForApplyOutcome(result.outcome);
 		const document = { ...result, exitCode };
 		if (options.format === 'json') printCliJson(document);
+		else if (sqliteRefusal !== undefined) console.error(sqliteRefusal);
 		else console.log(formatApplyHuman(result));
 		process.exitCode = exitCode;
 	})

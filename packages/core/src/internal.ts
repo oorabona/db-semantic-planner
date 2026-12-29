@@ -64,6 +64,7 @@ export {
 } from './dx/compile-cache-observation.js';
 export { assertNoOperandReadType } from './dx/expression-read-options.js';
 export { DEFAULT_FEATURE_CHECKERS } from './dx/feature-checkers.js';
+export { hydratedResultColumns } from './dx/include-payload-hydration.js';
 export {
 	countDistinctRelationPathsByName,
 	deriveRelationPathFromIntentPath,

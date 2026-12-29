@@ -46,7 +46,7 @@ export function dropLeadingComments(text: string): string {
 }
 
 /** Whether the statement ends the batch. */
-function isExitCommand(text: string): boolean {
+export function isExitCommand(text: string): boolean {
 	return /^\.(exit|quit)(\s|$)/i.test(text.trim());
 }
 

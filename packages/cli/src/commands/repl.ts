@@ -7,15 +7,18 @@
 
 import { readFileSync } from 'node:fs';
 import type { DbCasing } from '@dbsp/types';
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { config } from '../config.js';
+import { sqliteDatabasePath } from '../utils/db-utils.js';
 import { validateIdentifier } from '../utils/identifier-validation.js';
+import { printCliJson } from '../utils/output.js';
 import { loadSchema, loadSchemaFromCwd } from '../utils/schema-loader.js';
 
 export interface ReplOptions {
 	schema?: string;
 	/** CLI-020: Database connection URL for execution mode */
 	db?: string;
+	dialect?: 'postgresql' | 'sqlite';
 	/** CLI-022: Single query to evaluate (batch mode) */
 	eval?: string;
 	/** CLI-022: File containing queries to execute (batch mode, one per line) */
@@ -43,7 +46,13 @@ export const replCommand = new Command('repl')
 	.option('-s, --schema <path>', 'Path to schema file (default: auto-detect)')
 	.option(
 		'-d, --db <url>',
-		'PostgreSQL connection URL for execution mode (e.g., postgres://localhost/mydb)',
+		'PostgreSQL connection URL or sqlite:<path> for execution mode',
+	)
+	.addOption(
+		new Option('--dialect <name>', 'Dialect for NQL compilation').choices([
+			'postgresql',
+			'sqlite',
+		]),
 	)
 	.option('-e, --eval <query>', 'Execute a single query and exit (batch mode)')
 	.option(
@@ -78,6 +87,8 @@ export const replCommand = new Command('repl')
 		'Custom config file path (default: ~/.dbsp/config.json)',
 	)
 	.action(async (options: ReplOptions) => {
+		const sqlitePath = sqliteDatabasePath(options.db);
+		const sqlite = sqlitePath !== undefined || options.dialect === 'sqlite';
 		// Set custom config path if provided
 		if (options.config) {
 			config.setConfigPath(options.config);
@@ -85,6 +96,20 @@ export const replCommand = new Command('repl')
 		// Load config
 		config.load();
 		try {
+			if (
+				options.db !== undefined &&
+				options.dialect !== undefined &&
+				(options.dialect === 'sqlite') !== (sqlitePath !== undefined)
+			)
+				throw new Error('--dialect and --db select different databases.');
+			if (sqlite) {
+				if (options.eval === undefined && options.input === undefined)
+					throw new Error('SQLite requires --eval or --input.');
+				if (options.import !== undefined || options.use !== undefined)
+					throw new Error(
+						'SQLite NQL batches do not accept --import or --use.',
+					);
+			}
 			// Load schema
 			let schemaPath: string;
 			let schema: Awaited<ReturnType<typeof loadSchema>>;
@@ -124,6 +149,14 @@ export const replCommand = new Command('repl')
 
 			// CLI-CASING: explicit flag wins; otherwise use the schema declaration.
 			const dbCasing = mapReplCasingOption(options.casing) ?? schema.dbCasing;
+			if (
+				sqlite &&
+				((options.casing !== undefined && options.casing !== 'none') ||
+					(dbCasing !== undefined && dbCasing !== 'preserve'))
+			)
+				throw new Error(
+					'SQLite uses the schema names as written. Use --casing none.',
+				);
 
 			// CLI-022: Batch mode - execute queries without interactive UI
 			if (options.eval !== undefined || options.input !== undefined) {
@@ -171,7 +204,9 @@ export const replCommand = new Command('repl')
 					schema,
 					schemaPath,
 					format: options.format ?? 'text',
-					...(options.db && { databaseUrl: options.db }),
+					...(sqlite
+						? { sqlite: { path: sqlitePath } }
+						: options.db && { databaseUrl: options.db }),
 					...(options.assert && { assertFile: options.assert }),
 					...(dbCasing && { dbCasing }),
 				});
@@ -193,6 +228,11 @@ export const replCommand = new Command('repl')
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
+			if (sqlite && options.format === 'json') {
+				printCliJson({ error: message, status: 'error' });
+				process.exitCode = 1;
+				return;
+			}
 			console.error(`❌ ${message}`);
 			process.exit(1);
 		}

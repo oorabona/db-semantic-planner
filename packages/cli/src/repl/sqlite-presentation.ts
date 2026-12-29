@@ -1,0 +1,18 @@
+export function presentSqliteValue(value: unknown): unknown {
+	if (typeof value === 'bigint') return value.toString();
+	if (Array.isArray(value)) return value.map(presentSqliteValue);
+	if (value !== null && typeof value === 'object') {
+		const prototype: unknown = Object.getPrototypeOf(value);
+		if (prototype === Object.prototype || prototype === null)
+			return presentSqliteRow(value as Record<string, unknown>);
+	}
+	return value;
+}
+
+export function presentSqliteRow(
+	row: Record<string, unknown>,
+): Record<string, unknown> {
+	return Object.fromEntries(
+		Object.entries(row).map(([key, value]) => [key, presentSqliteValue(value)]),
+	);
+}

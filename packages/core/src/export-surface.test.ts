@@ -154,6 +154,7 @@ const internalAdditions = [
 	'copyDeclaredExtensions',
 	'assertNqlDefaultFilters',
 	'compileNqlRead',
+	'hydratedResultColumns',
 	'createBindingFinalPlan',
 	'createBindingIncludeDecisions',
 	'createNqlProgram',
