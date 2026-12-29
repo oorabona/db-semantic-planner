@@ -1878,6 +1878,166 @@ describe('SQLite NQL reference guide writes', () => {
 	});
 });
 
+it('executes the reference NQL program with two bound updates on both engines', async (test) => {
+	const id = '11111111-2222-4333-8444-555555555555';
+	const definition = schema({
+		users: {
+			id: { type: 'uuid', primaryKey: true },
+			name: 'text',
+			email: { type: 'text', unique: true },
+			active: 'boolean',
+		},
+	});
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	await client.query(`CREATE TEMP TABLE users (
+		id UUID PRIMARY KEY DEFAULT '${id}', name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+		active BOOLEAN NOT NULL DEFAULT false
+	)`);
+	database.exec(`CREATE TABLE users (
+		id TEXT PRIMARY KEY DEFAULT '${id}', name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+		active INTEGER NOT NULL DEFAULT 0
+	)`);
+	const postgres = createPgAdapter(client, {
+		borrowedClient: true,
+		managedTransactions: true,
+		schemaName: 'pg_temp',
+	});
+	for (const adapter of [postgres, createSqliteAdapter(database)]) {
+		const receipt = vi.fn();
+		const orm = createOrm({
+			schema: definition,
+			adapter,
+			hooks: createHookManager().afterMutation(
+				({ operation, inTransaction, affectedRows }, rows) => {
+					receipt(operation, inTransaction, affectedRows, rows);
+				},
+			),
+		});
+		const program = orm.nql`
+			insert into users set name = ${'Alice'}, email = ${'alice@example.com'} | select id | bind created_user
+			update users set active = ${true} where id in (created_user) | select id | bind activated_user
+			update users set active = ${false} where id in (activated_user) | select id
+		`;
+		expect(
+			program.dump().sequence?.map(({ kind, bindName }) => [kind, bindName]),
+		).toStrictEqual([
+			['mutation', 'created_user'],
+			['mutation', 'activated_user'],
+			['mutation', undefined],
+		]);
+		expect(await orm.select('users').all()).toStrictEqual([]);
+		expect(await program.all()).toStrictEqual([{ id }]);
+		expect(receipt.mock.calls).toStrictEqual([
+			['insert', true, 1, [{ id }]],
+			['update', true, 1, [{ id }]],
+			['update', true, 1, [{ id }]],
+		]);
+		expect(await orm.select('users').all()).toStrictEqual([
+			{ id, name: 'Alice', email: 'alice@example.com', active: false },
+		]);
+	}
+});
+
+it('reads ordered NQL snapshots from their source position on both engines', async (test) => {
+	const definition = schema({
+		employees: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+	});
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	await client.query(
+		'CREATE TEMP TABLE employees(id INT PRIMARY KEY, name TEXT)',
+	);
+	database.exec('CREATE TABLE employees(id INT PRIMARY KEY, name TEXT)');
+	const postgres = createPgAdapter(client, {
+		borrowedClient: true,
+		managedTransactions: true,
+		schemaName: 'pg_temp',
+	});
+	for (const adapter of [postgres, createSqliteAdapter(database)]) {
+		const snapshot = vi.fn();
+		const orm = createOrm({
+			schema: definition,
+			adapter,
+			hooks: createHookManager().afterQuery(
+				({ inTransaction, intent }, rows) => {
+					if (
+						inTransaction &&
+						intent.from === 'employees' &&
+						Array.isArray(rows)
+					) {
+						snapshot(rows);
+						return rows.map((row) => ({
+							...(row as object),
+							name: 'hook value',
+						})) as typeof rows;
+					}
+				},
+			),
+		});
+		await orm
+			.insert('employees')
+			.values([
+				{ id: 1, name: 'one' },
+				{ id: 2, name: 'two' },
+			])
+			.execute();
+		for (const [offset, expected] of [
+			[0, { id: 2, name: 'two' }],
+			[1, { id: 1, name: 'one' }],
+		] as const) {
+			await orm
+				.update('employees')
+				.set({ name: 'one' })
+				.where(eq('id', 1))
+				.execute();
+			snapshot.mockClear();
+			const program = orm.nql`
+				employees | select id, name | order by id desc | bind captured
+				update employees set name = 'new' where id = 1 | select id | bind written
+				captured | select id, name | offset ${offset} | limit 1
+			`;
+			const dump = program.dump();
+			expect(dump).toMatchObject({
+				plan: {
+					rootTable: 'captured',
+					execution: { rootRange: { source: 'local' } },
+				},
+			});
+			expect(
+				dump.sequence?.map(({ kind, bindName }) => [kind, bindName]),
+			).toStrictEqual([
+				['query', 'captured'],
+				['mutation', 'written'],
+				['query', undefined],
+			]);
+			expect(await program.all()).toStrictEqual([expected]);
+			expect(snapshot.mock.calls).toStrictEqual([
+				[
+					[
+						{ id: 2, name: 'two' },
+						{ id: 1, name: 'one' },
+					],
+				],
+			]);
+		}
+		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
+			{ id: 1, name: 'new' },
+			{ id: 2, name: 'two' },
+		]);
+		const count = orm.nql`
+			employees | select count(*) as total | bind captured
+			insert into employees set id = 3, name = 'three' | select id | bind written
+			captured | select total
+		`;
+		expect(await count.all()).toStrictEqual([{ total: 2n }]);
+	}
+});
+
 // Group by schema
 const blocksBySchema = new Map<SchemaName, NqlBlock[]>();
 for (const block of allBlocks) {

@@ -31,13 +31,26 @@ import type {
 	UpsertIntent,
 	UpsertSelectIntent,
 } from '@dbsp/types';
-import { enableCountReads, enableCursorReads } from '@dbsp/types/internal';
+import {
+	enableCountReads,
+	enableCursorReads,
+	issuedValueMark,
+	issueValue,
+	NQL_BINDING_PRODUCER,
+	NQL_COMPILED_READ_PLAN,
+	NQL_PROGRAM_STEP,
+	type NqlBindingProducer,
+} from '@dbsp/types/internal';
 import {
 	borrowSqliteConnection,
 	SqliteConnection,
 	type SqliteScope,
 } from './connection.js';
-import { prepareSqliteNqlBundle } from './nql-read.js';
+import { sqliteNqlCtes } from './nql-bindings.js';
+import {
+	prepareSqliteNqlBundle,
+	validateSqliteNqlProgram,
+} from './nql-read.js';
 import {
 	compileSqliteCteRead,
 	compileSqliteRead,
@@ -53,7 +66,7 @@ import { compileSqliteSetOperation } from './set-operations.js';
 import { streamSqliteRows, validateSqliteStreamOptions } from './stream.js';
 import type { SqliteValue } from './values/encode.js';
 import { SqliteWorkerPort } from './worker-port.js';
-import { compileSqliteWrite } from './write.js';
+import { compileSqliteWrite, preflightSqliteNqlWrite } from './write.js';
 
 type BoundStatement = {
 	readonly kind: 'read' | 'write';
@@ -187,7 +200,21 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	}
 
 	validateNqlBundle(bundle: CompiledNqlQuery): CompiledNqlQuery {
-		return prepareSqliteNqlBundle(bundle);
+		return validateSqliteNqlProgram(bundle);
+	}
+
+	preflightNqlProgramStep(
+		original: CompiledNqlQuery,
+		options: CompileOptions,
+	): void {
+		const bundle = prepareSqliteNqlBundle(original);
+		const { mutation } = bundle;
+		if (mutation === undefined) {
+			this.compileNql(bundle, options);
+			return;
+		}
+		const ctes = sqliteNqlCtes(bundle, requireSqliteModel(options));
+		preflightSqliteNqlWrite(mutation, options, ctes);
 	}
 
 	compile<T>(
@@ -197,7 +224,11 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		if (!('rootTable' in plan)) {
 			const bundle = prepareSqliteNqlBundle(plan);
 			if (bundle.mutation)
-				return this.compileWrite(bundle.mutation, options) as CompiledQuery<T>;
+				return this.compileWrite(
+					bundle.mutation,
+					options,
+					sqliteNqlCtes(bundle, requireSqliteModel(options)),
+				) as CompiledQuery<T>;
 			return this.compileNql<T>(bundle, options);
 		}
 		const { query, projection, requiresWriter } = compileSqliteRead<T>(
@@ -223,11 +254,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			options?.defaultFilters,
 			this.dialectCapabilities,
 		);
-		const bindings = Array.from(bundle.bindings ?? [], ([name, query]) => ({
-			kind: 'simpleCte' as const,
-			name,
-			query,
-		}));
+		const bindings = sqliteNqlCtes(bundle, model);
 		if (bundle.setOperation) {
 			const sources = prepareSqliteNqlSetSources<T>(bindings, {
 				...options,
@@ -244,8 +271,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		}
 		const outer = bundle.cteQuery?.query ?? bundle.query;
 		if (outer === undefined) throw new Error('Missing SQLite NQL read.');
+		const programStep = issuedValueMark(bundle, NQL_PROGRAM_STEP) !== undefined;
 		if (bundle.cteQuery || bindings.length) {
-			const { query, projection } = compileSqliteCteRead<T>(
+			const { query, projection, plan } = compileSqliteCteRead<T>(
 				{
 					kind: 'cteQuery',
 					ctes: [...bindings, ...(bundle.cteQuery?.ctes ?? [])],
@@ -255,9 +283,12 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				options,
 				true,
 			);
-			return this.capture(query, { kind: 'read', projection });
+			this.capture(query, { kind: 'read', projection });
+			return programStep
+				? issueValue(query, NQL_COMPILED_READ_PLAN, plan)
+				: query;
 		}
-		const { compiled } = compileNqlRead<T>(
+		const { compiled, planReport } = compileNqlRead<T>(
 			{ query: outer },
 			model,
 			this,
@@ -265,14 +296,17 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 		if (!compiled)
 			throw new Error('SQLite NQL did not produce a compiled read.');
-		return compiled;
+		return programStep
+			? issueValue(compiled, NQL_COMPILED_READ_PLAN, planReport)
+			: compiled;
 	}
 
 	private compileWrite(
 		intent: Parameters<typeof compileSqliteWrite>[0],
 		options?: CompileOptions,
+		ctes?: CteQueryIntent['ctes'],
 	): CompiledQuery {
-		const { query, projection } = compileSqliteWrite(intent, options);
+		const { query, projection } = compileSqliteWrite(intent, options, ctes);
 		const singleInsert = intent.type === 'insert' && intent.values.length === 1;
 		return this.capture(query, {
 			kind: 'write',
@@ -360,6 +394,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			);
 		const wildcardGuard =
 			prepared.projection && sqliteWildcardGuard(prepared.projection);
+		const producer = issuedValueMark(query, NQL_BINDING_PRODUCER) as
+			| NqlBindingProducer
+			| undefined;
 		return connection.runStatement<T>(
 			this.scope,
 			{
@@ -370,7 +407,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				...(prepared.savepoint && { savepoint: true }),
 				...(wildcardGuard && { wildcardGuard }),
 			},
-			prepared,
+			producer
+				? { ...prepared, bindingColumns: producer.schema.columns }
+				: prepared,
 		);
 	}
 

@@ -17,6 +17,9 @@ import type {
 } from '@dbsp/types';
 import {
 	convertDeclaredNumericReadValue,
+	issuedValueMark,
+	issueValue,
+	NQL_BINDING_SQLITE_CELLS,
 	recordCursorCells,
 } from '@dbsp/types/internal';
 import { foldSqliteIdentifier } from './names.js';
@@ -508,11 +511,20 @@ export interface SqlitePositionalRows {
 	readonly rows: readonly unknown[];
 }
 
+export function sqliteBindingCells(
+	row: Readonly<Record<string, unknown>>,
+): ReadonlyMap<string, SQLOutputValue> | undefined {
+	return issuedValueMark(row, NQL_BINDING_SQLITE_CELLS) as
+		| ReadonlyMap<string, SQLOutputValue>
+		| undefined;
+}
+
 export function decodeSqliteRows<T>(
 	{ rows, columns }: SqlitePositionalRows,
 	projection: SqliteReadProjection,
+	bindingColumns?: readonly string[],
 ): T[] {
-	const decode = sqliteRowDecoder<T>(columns, projection);
+	const decode = sqliteRowDecoder<T>(columns, projection, bindingColumns);
 	if (rows.length > 0 && rows.length === projection.cursor?.lookahead) {
 		// Core uses this extra position to set the navigation flag, then discards it.
 		return [...rows.slice(0, -1).map(decode), {} as T];
@@ -523,6 +535,7 @@ export function decodeSqliteRows<T>(
 export function sqliteRowDecoder<T>(
 	columns: readonly StatementColumnMetadata[],
 	projection: SqliteReadProjection,
+	bindingColumns?: readonly string[],
 ): (row: unknown) => T {
 	const wildcard = projection.outputs.findIndex(({ kind }) => kind === 'star');
 	const prefix = projection.privatePrefix ?? 0;
@@ -541,6 +554,14 @@ export function sqliteRowDecoder<T>(
 		type: item.column && classifySqliteColumn(item.column),
 		windowOutput: 'computed' in item && item.computed === 'window',
 	}));
+	const slot = (index: number) =>
+		index + prefix + (index >= wildcard ? wildcardPrivatePrefix : 0);
+	const bindingSlots = bindingColumns?.map((name) => {
+		const index = decoders.findIndex(({ output }) => output === name);
+		if (index === -1)
+			throw new Error(`SQLite binding did not return the column "${name}".`);
+		return [name, slot(index)] as const;
+	});
 	return (row: unknown) => {
 		if (!Array.isArray(row))
 			throw new Error('SQLite returned an unexpected positional row.');
@@ -557,10 +578,7 @@ export function sqliteRowDecoder<T>(
 					{ column, js, type, output, sourceTable, included, windowOutput },
 					index,
 				) => {
-					const value: unknown =
-						row[
-							index + prefix + (index >= wildcard ? wildcardPrivatePrefix : 0)
-						];
+					const value: unknown = row[slot(index)];
 					if (included) {
 						if (typeof value !== 'string')
 							throw new TypeError(`Invalid SQLite include output "${output}".`);
@@ -583,6 +601,20 @@ export function sqliteRowDecoder<T>(
 				},
 			),
 		);
+		if (bindingSlots)
+			issueValue(
+				result,
+				NQL_BINDING_SQLITE_CELLS,
+				new Map(
+					bindingSlots.map(([name, index]) => {
+						const value = row[index] as SQLOutputValue;
+						return [
+							name,
+							value instanceof Uint8Array ? new Uint8Array(value) : value,
+						];
+					}),
+				),
+			);
 		if (cursor) {
 			recordCursorCells(
 				result,

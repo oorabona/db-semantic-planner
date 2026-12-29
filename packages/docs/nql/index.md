@@ -115,7 +115,7 @@ Each operator transforms the query progressively. The final result compiles to a
 
 ## SQLite Compatibility
 
-The private SQLite workspace adapter supports NQL reads and standalone writes with the same typed schema as a fluent query.
+The private SQLite workspace adapter supports NQL reads, writes and ordered programs with the same typed schema as a fluent query.
 
 | NQL form | SQLite behavior |
 |----------|-----------------|
@@ -133,7 +133,8 @@ The private SQLite workspace adapter supports NQL reads and standalone writes wi
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |
-| Writes from query sources, mutation programs and read snapshots | Refused before a query or transaction begins. |
+| Ordered programs with scalar bindings | Run the statements in one transaction through the `orm.nql` tag. Use named columns for a consumed write result. A later statement can read captured columns or use them in `WHERE IN`. A read captured before a write keeps its earlier values. |
+| Writes from query sources and `WITH` or set results after a write | Refused before execution. |
 | Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
 | `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
 | `FOR SHARE` | Refused. SQLite cannot acquire two writer locks for concurrent shared reads of the same row. |
@@ -2116,7 +2117,7 @@ Constraints to rely on:
 - PostgreSQL reads the text of a cell with the settings of the session. A program that changes `search_path`, `IntervalStyle` or `lc_monetary` between two statements, or a session with `extra_float_digits` at 0 or less, can change a `regclass`, an `interval`, a `money` or a floating-point value. When the style is not ISO, a range or a composite that contains dates can also change, because several time zones share one abbreviation. With `array_nulls` off, a NULL in a domain over an array becomes the text `NULL`.
 - Where-less NQL `update` and `delete` fail unless the compiler is explicitly configured with `allowUnfilteredMutations`.
 - A read-only binding referenced **after** an intervening mutation is snapshotted: it executes once at its source position (before the mutation), and later references see the pre-mutation rows.
-- A read that is bound before a mutation and read after it cannot have, together, an array column, an `order by` and a row lock: see [below](#an-array-in-an-ordered-and-locked-binding).
+- On PostgreSQL, a read that is bound before a mutation and read after it cannot combine an array column, an `order by` and a row lock. See [the array restriction](#an-array-in-an-ordered-and-locked-binding).
 
 #### Snapshot semantics across an intervening mutation
 
@@ -2168,7 +2169,7 @@ if (!unsupportedSnapshotShape.includes('unsupported snapshot shape (#186)')) {
 
 #### An array in an ordered and locked binding
 
-A program is refused and rolled back when a statement after a mutation reads a binding whose read comes before that mutation and has these three things together: an array column, an `order by`, and a row lock such as `for update`. This holds in `orm.nql` and in `dbsp repl`, even when the later statement does not read the array. Here `skills` is a `text[]`:
+On PostgreSQL, a program is refused and rolled back when a statement after a mutation reads a binding whose read comes before that mutation and combines an array column, an `order by`, and a row lock such as `for update`. This holds in `orm.nql` and in `dbsp repl`, even when the later statement omits the array. Here `skills` is a `text[]`:
 
 ```text
 employees | where status = 'waiting' | select id, skills | order by id | limit 1 | for update | bind picked

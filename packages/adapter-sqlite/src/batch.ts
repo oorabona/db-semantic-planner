@@ -134,11 +134,11 @@ function transportCell(value: SqliteValue): string | number | null {
 	return typeof value === 'bigint' ? String(value) : value;
 }
 
-function sqliteJsonBatchSelect(
+export function sqliteJsonBatchSelect(
 	fields: readonly BatchField[],
 	rows: readonly (readonly SqliteValue[])[],
 	parameter: number,
-	ordinality = false,
+	ordinalColumn?: string,
 ): { statement: SqlNode; params: readonly unknown[] } {
 	const input = queryLocal('__dbsp_batch_rows');
 	const row = sqlColumnRef(queryLocal('value'), input);
@@ -155,11 +155,11 @@ function sqliteJsonBatchSelect(
 						: cell;
 		return sqlResTarget(value, queryLocal(column.name));
 	});
-	if (ordinality) {
+	if (ordinalColumn !== undefined) {
 		targets.push(
 			sqlResTarget(
 				binaryExpr('+', sqlColumnRef(queryLocal('key'), input), integerNode(1)),
-				queryLocal('ord'),
+				queryLocal(ordinalColumn),
 			),
 		);
 	}
@@ -198,7 +198,12 @@ export function compileSqliteBatchSelect(
 		),
 	);
 	return {
-		...sqliteJsonBatchSelect(valueFields, rows, parameter, batch.ordinality),
+		...sqliteJsonBatchSelect(
+			valueFields,
+			rows,
+			parameter,
+			batch.ordinality ? 'ord' : undefined,
+		),
 		fields,
 	};
 }

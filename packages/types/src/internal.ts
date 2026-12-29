@@ -121,6 +121,17 @@ export type NqlProgramStatements = {
 export const NQL_BINDING_PRODUCER = Symbol.for(
 	'dbsp:brand:nql-binding-producer:v1',
 );
+export const NQL_PROGRAM_STEP = Symbol.for('dbsp:brand:nql-program-step:v1');
+export const NQL_BINDING_ORDERED = Symbol.for(
+	'dbsp:brand:nql-binding-ordered:v1',
+);
+export const NQL_COMPILED_READ_PLAN = Symbol.for(
+	'dbsp:brand:nql-compiled-read-plan:v1',
+);
+export type NqlProgramStepScope = {
+	readonly names: readonly string[];
+	readonly dependencies?: readonly string[];
+};
 export const NQL_BINDING_SUBMITTED_SQL = Symbol.for(
 	'dbsp:brand:nql-binding-submitted-sql:v1',
 );
@@ -175,6 +186,7 @@ export {
 	NQL_BINDING_ARRAY_CELLS,
 	NQL_BINDING_JSON_NULLS,
 	NQL_BINDING_ROW_TEXT,
+	NQL_BINDING_SQLITE_CELLS,
 	NQL_EXPRESSION_IDENTITY,
 	OUTER_REF_BRAND,
 	PARAM_EXPRESSION_IDENTITY,
