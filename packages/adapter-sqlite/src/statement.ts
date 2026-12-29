@@ -36,7 +36,11 @@ export interface SqliteMixedInsert {
 
 export type SqliteStatement = SqliteSingleStatement | SqliteMixedInsert;
 
-export type SqliteStatementResult<T> = { rows: T[]; rowCount: number };
+export type SqliteStatementResult<T> = {
+	rows: T[];
+	rowCount: number;
+	columns?: readonly string[];
+};
 
 type NativeResult =
 	| { readonly kind: 'rows'; readonly rows: Record<string, SQLOutputValue>[] }

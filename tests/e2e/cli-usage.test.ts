@@ -1642,6 +1642,91 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		]);
 	}, 120_000);
 
+	it('keeps projected columns on an empty result and requires an observed row count', async () => {
+		const { directory } = await fixture();
+		await writeFile(
+			join(directory, 'observations.dbsp'),
+			[
+				'employees | where id = 999 | select id',
+				"insert into employees set id = 1, name = 'Duplicate', active = false!",
+			].join('\n'),
+		);
+		await writeFile(
+			join(directory, 'observations.assert.dbsp'),
+			[
+				'--- query: 0',
+				'db.column.exists: id',
+				'db.rows.equals: 0',
+				'--- query: 1',
+				'db.rows.equals: 0',
+				'db.rows.min: 0',
+				'db.rows.max: 0',
+			].join('\n'),
+		);
+		const observed = run(
+			directory,
+			[
+				...db,
+				'--input',
+				'observations.dbsp',
+				'--assert',
+				'observations.assert.dbsp',
+			],
+			1,
+		);
+		expect(observed.queries).toMatchObject([
+			{
+				sql: 'SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" = $1',
+				params: ['999'],
+				rows: [],
+				rowCount: 0,
+				columns: ['id'],
+			},
+			{
+				sql: 'INSERT INTO "main"."employees" ("id", "name", "active") VALUES ($1, $2, $3)',
+				params: ['1', 'Duplicate', '0'],
+				error: 'Database error: UNIQUE constraint failed: employees.id',
+			},
+		]);
+		expect(observed.queries[1]).not.toHaveProperty('rowCount');
+		expect(observed.assertions).toMatchObject({
+			total: 5,
+			passed: 2,
+			failed: 3,
+			skipped: 0,
+			results: [
+				{ passed: true },
+				{
+					passed: false,
+					assertions: ['equals', 'min', 'max'].map((comparison) => ({
+						type: `db.rows.${comparison}`,
+						expected: 0,
+						passed: false,
+						message: 'Database row count is unavailable.',
+					})),
+				},
+			],
+		});
+		const ordered = run(directory, [
+			...db,
+			'--eval',
+			[
+				...program.slice(0, 2),
+				'employees | where id = 999 | select name!',
+			].join('\n'),
+		]);
+		expect(ordered.queries).toMatchObject([
+			{
+				sql: 'SELECT "employees"."name" FROM "main"."employees" WHERE "employees"."id" = $1',
+				params: ['999'],
+				rows: [],
+				rowCount: 0,
+				columns: ['name'],
+				affectedRows: 2,
+			},
+		]);
+	}, 120_000);
+
 	it('previews unconfirmed writes and reports confirmed changes separately from the answer', async () => {
 		const { directory } = await fixture();
 		const dry = run(directory, [...db, '--eval', program.join('\n')]);
@@ -1806,6 +1891,25 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		expect(conflict.stderr).toBe(
 			'❌ --dialect and --db select different databases.\n',
 		);
+		for (const [options, error] of [
+			[
+				[...db, '--dialect', 'postgresql'],
+				'--dialect and --db select different databases.',
+			],
+			[
+				['--dialect', 'sqlite', '--use', ''],
+				'SQLite NQL batches do not accept --import or --use.',
+			],
+			[
+				[...db, '--casing', 'snake'],
+				'SQLite uses the schema names as written. Use --casing none.',
+			],
+		] as const) {
+			expect(run(directory, [...options, '--eval', select], 1)).toStrictEqual({
+				error,
+				status: 'error',
+			});
+		}
 		await rm(packagePath, { recursive: true });
 		await symlink(
 			join(repositoryRoot, 'packages', 'adapter-sqlite'),
@@ -1838,6 +1942,45 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		expect(ledger.stderr).toContain(
 			'This command requires a PostgreSQL ledger. For SQLite, use introspect from @dbsp/adapter-sqlite.',
 		);
+		const migration =
+			'This command requires a PostgreSQL ledger. For SQLite, use migrateSqlite from @dbsp/adapter-sqlite.';
+		const digest = '0'.repeat(64);
+		for (const [command, code, options] of [
+			['apply', 29, ['--plan-digest', digest]],
+			['apply', 29, []],
+			['recover', 53, ['--plan-digest', digest]],
+		] as const) {
+			const rejection = execute(directory, [
+				command,
+				'sample-run',
+				'--db',
+				`sqlite:${file}`,
+				...options,
+			]);
+			expect([
+				rejection.status,
+				rejection.stdout,
+				rejection.stderr,
+			]).toStrictEqual([code, '', `${migration}\n`]);
+		}
+		const reconciliation = execute(directory, [
+			'reconcile',
+			'sample-run',
+			'--db',
+			`sqlite:${file}`,
+			'--format',
+			'json',
+		]);
+		expect([reconciliation.status, reconciliation.stderr]).toStrictEqual([
+			1,
+			'',
+		]);
+		expect(JSON.parse(reconciliation.stdout)).toStrictEqual({
+			outcome: 'reconcile-run-unavailable',
+			runId: 'sample-run',
+			addresses: [],
+			detail: migration,
+		});
 	}, 120_000);
 
 	it.skipIf(process.platform === 'win32')(
@@ -1847,7 +1990,8 @@ describe('SQLite NQL batches in dbsp repl', () => {
 			const nested = join(directory, 'linked', 'inside');
 			await mkdir(nested, { recursive: true });
 			await symlink(nested, join(directory, 'ref'), 'dir');
-			seed(join(directory, 'linked', filename), 'Filesystem');
+			const punctuation = 'Project #?%.db';
+			seed(join(directory, 'linked', punctuation), 'Filesystem');
 			await mkdir(packagePath);
 			await writeFile(
 				join(packagePath, 'package.json'),
@@ -1871,8 +2015,15 @@ describe('SQLite NQL batches in dbsp repl', () => {
 			}
 		`,
 			);
-			const path = `sqlite:ref/../${filename}`;
+			const path = `sqlite:ref/../${punctuation}`;
 			const query = 'employees | where id = 1 | select name';
+			for (const invalid of [`missing-dir/../${filename}`, `${filename}/`])
+				expect(
+					run(directory, ['--db', `sqlite:${invalid}`, '--eval', query], 1),
+				).toStrictEqual({
+					error: 'unable to open database file',
+					status: 'error',
+				});
 			expect(
 				run(directory, ['--db', path, '--eval', query]).queries,
 			).toMatchObject([
@@ -1899,7 +2050,7 @@ describe('SQLite NQL batches in dbsp repl', () => {
 			).toMatchObject({
 				error: expect.stringContaining('Failed to read assertion file'),
 			});
-			const uri = `file://${directory}/ref/../Project%20%23%25.db?mode=rw`;
+			const uri = `file://${directory}/linked/Project%20%23%3F%25.db?mode=rw`;
 			expect(
 				(await readFile(join(directory, 'handle.log'), 'utf8'))
 					.trim()

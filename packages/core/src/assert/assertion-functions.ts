@@ -378,7 +378,15 @@ function createRowCountAssertion(
 	messageTemplate: (expected: number, actual: number) => string,
 ) {
 	return (result: AssertionQueryResult, expected: number): AssertionOutcome => {
-		const rowCount = result.rowCount ?? 0;
+		const { rowCount } = result;
+		if (rowCount === undefined)
+			return {
+				type: assertionType,
+				expected,
+				actual: undefined,
+				passed: false,
+				message: 'Database row count is unavailable.',
+			};
 		const passed = compare(rowCount, expected);
 		return {
 			type: assertionType,

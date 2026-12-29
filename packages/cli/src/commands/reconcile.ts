@@ -11,6 +11,7 @@ import { Command } from 'commander';
 import {
 	createDbConnection,
 	requirePostgresLedgerUrl,
+	SqliteLedgerSelectionError,
 } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import {
@@ -297,8 +298,21 @@ export const reconcileCommand = new Command('reconcile')
 	.requiredOption('-d, --db <url>', 'Database connection URL (required)')
 	.option('--format <format>', 'Output format: text or json', 'text')
 	.action(async (runId: string, options: ReconcileOptions) => {
-		const result = await runReconcile(runId, options);
-		if (options.format === 'json') printCliJson(result);
-		else console.log(formatReconcileHuman(result));
-		process.exitCode = result.outcome === 'reconcile-completed' ? 0 : 1;
+		try {
+			const result = await runReconcile(runId, options);
+			if (options.format === 'json') printCliJson(result);
+			else console.log(formatReconcileHuman(result));
+			process.exitCode = result.outcome === 'reconcile-completed' ? 0 : 1;
+		} catch (error) {
+			if (!(error instanceof SqliteLedgerSelectionError)) throw error;
+			if (options.format === 'json')
+				printCliJson({
+					outcome: 'reconcile-run-unavailable',
+					runId,
+					addresses: [],
+					detail: error.message,
+				} satisfies ReconcileResult);
+			else console.error(error.message);
+			process.exitCode = 1;
+		}
 	});

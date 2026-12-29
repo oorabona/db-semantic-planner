@@ -55,7 +55,10 @@ The second command previews SQLite SQL without opening a file. Use `--input`
 for a batch file and `--assert` to check its results. Add a trailing `!` to
 execute a write against a connected file. For a confirmed write, `affectedRows`
 counts the changes and `rowCount` counts the final returned rows. The CLI
-displays typed `bigint` values as decimal strings. Batch input takes NQL and the
+keeps the projected column names when the last statement returns zero rows and
+displays typed `bigint` values as decimal strings. Use the physical table and
+column names in your schema file. `--casing none` selects those names explicitly.
+Batch input takes NQL and the
 `.exit` or `.quit` commands. Schema default filters are omitted, as in the
 PostgreSQL REPL.
 

@@ -546,6 +546,13 @@ export interface SqlitePositionalRows {
 	readonly rows: readonly unknown[];
 }
 
+export function sqliteResultColumnNames(
+	columns: readonly StatementColumnMetadata[],
+	projection: SqliteReadProjection,
+): readonly string[] {
+	return sqliteOutputs(columns, projection).map(({ output }) => output);
+}
+
 export function sqliteBindingCells(
 	row: Readonly<Record<string, unknown>>,
 ): ReadonlyMap<string, SQLOutputValue> | undefined {

@@ -1,6 +1,6 @@
-import { lstatSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { createRequire, findPackageJSON } from 'node:module';
-import { isAbsolute, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import type { Adapter, ModelIR } from '@dbsp/types';
@@ -14,7 +14,12 @@ const PACKAGE = '@dbsp/adapter-sqlite';
 
 interface SqliteBatchAdapter {
 	openSqliteDatabase(path: string): DatabaseSync;
-	createSqliteAdapter(database: DatabaseSync): Adapter;
+	createSqliteAdapter(
+		database: DatabaseSync,
+		options: {
+			readonly onEmptyResultColumns: (columns: readonly string[]) => void;
+		},
+	): Adapter;
 	createSqliteCompileOnlyAdapter(): Adapter;
 }
 
@@ -67,12 +72,16 @@ async function loadSqliteBatchDependencies() {
 function existingDatabaseUri(path: string): string {
 	if (path === '' || path === ':memory:')
 		throw new Error('Use --db sqlite:<path> with an existing SQLite file.');
-	if (process.platform === 'win32')
-		return `${pathToFileURL(resolve(path)).href}?mode=rw`;
-	const absolute = isAbsolute(path) ? path : `${process.cwd()}/${path}`;
-	// Avoid normalizing parent segments before the filesystem follows symlinks.
-	const encoded = absolute.split('/').map(encodeURIComponent).join('/');
-	return `file://${encoded}?mode=rw`;
+	// Let the filesystem resolve symlinks and parent segments before SQLite opens it.
+	let absolute: string;
+	try {
+		absolute = realpathSync.native(path);
+	} catch (cause) {
+		throw new Error('unable to open database file', { cause });
+	}
+	if (!statSync(absolute, { throwIfNoEntry: false })?.isFile())
+		throw new Error('unable to open database file');
+	return `${pathToFileURL(absolute).href}?mode=rw`;
 }
 
 function presentValue(value: unknown): unknown {
@@ -109,13 +118,18 @@ export async function openSqliteBatch(
 		uri === undefined ? undefined : driver.openSqliteDatabase(uri);
 	try {
 		let affectedRows: number | undefined;
+		let emptyResultColumns: readonly string[] = [];
 		const hooks = createHookManager().afterMutation((context, rows) => {
 			if (context.affectedRows !== undefined)
 				affectedRows = (affectedRows ?? 0) + context.affectedRows;
 			return rows;
 		});
 		const adapter = database
-			? driver.createSqliteAdapter(database)
+			? driver.createSqliteAdapter(database, {
+					onEmptyResultColumns: (columns) => {
+						emptyResultColumns = columns;
+					},
+				})
 			: driver.createSqliteCompileOnlyAdapter();
 		const orm = createOrm({ model, adapter, hooks });
 		return {
@@ -165,16 +179,21 @@ export async function openSqliteBatch(
 				if (database === undefined || result.requiresConfirmation)
 					return events;
 				affectedRows = undefined;
+				emptyResultColumns = [];
 				const start = performance.now();
 				try {
 					const rows = (await read.all()).map(presentRow);
+					const first = rows[0];
 					events.push({
 						type: 'execution-result',
 						query: result,
 						result: {
 							rows,
 							rowCount: rows.length,
-							columns: Object.keys(rows[0] ?? {}),
+							columns:
+								first === undefined
+									? [...emptyResultColumns]
+									: Object.keys(first),
 							executionTimeMs: performance.now() - start,
 							...(writes && affectedRows !== undefined && { affectedRows }),
 						},

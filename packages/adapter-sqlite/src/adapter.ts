@@ -68,6 +68,7 @@ import {
 import { refuseSqliteSchema } from './refusals.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { compileSqliteSetOperation } from './set-operations.js';
+import type { SqliteStatement } from './statement.js';
 import { streamSqliteRows, validateSqliteStreamOptions } from './stream.js';
 import type { SqliteValue } from './values/encode.js';
 import { SqliteWorkerPort } from './worker-port.js';
@@ -88,6 +89,13 @@ type BoundStatement = {
 	readonly savepoint?: true;
 	readonly mixedInsert?: ReturnType<typeof compileSqliteWrite>['mixedInsert'];
 };
+
+type EmptyResultColumnsObserver = (columns: readonly string[]) => void;
+
+interface BorrowedSqliteAdapterOptions {
+	/** Observe projected column names after every typed statement that returned no rows. */
+	readonly onEmptyResultColumns?: EmptyResultColumnsObserver;
+}
 
 const capabilities: AdapterCapabilities = {
 	supportsReturning: true,
@@ -142,6 +150,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		private readonly scope?: SqliteScope,
 		private readonly statements = new WeakMap<CompiledQuery, BoundStatement>(),
 		private readonly allowRaw = true,
+		private readonly onEmptyResultColumns?: EmptyResultColumnsObserver,
 	) {
 		enableCountReads(this);
 		enableCursorReads(this);
@@ -453,9 +462,16 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		const producer = issuedValueMark(query, NQL_BINDING_PRODUCER) as
 			| NqlBindingProducer
 			| undefined;
-		const options = producer
-			? { ...prepared, bindingColumns: producer.schema.columns }
-			: prepared;
+		const observeColumns = this.onEmptyResultColumns;
+		const options =
+			producer || observeColumns
+				? {
+						...prepared,
+						...(producer && { bindingColumns: producer.schema.columns }),
+						...(observeColumns && { captureEmptyResultColumns: true as const }),
+					}
+				: prepared;
+		let statement: SqliteStatement;
 		if (prepared.mixedInsert) {
 			let parameterIndex = 0;
 			const steps = prepared.mixedInsert.map(({ sql, parameterCount }) => {
@@ -466,31 +482,33 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				}
 				return { sql, parameters };
 			});
-			return connection.runStatement<T>(
-				this.scope,
-				{
-					kind: 'mixed-insert',
-					sql: query.sql,
-					steps,
-					...(prepared.projection && { projection: prepared.projection }),
-				},
-				options,
-			);
-		}
-		const wildcardGuard =
-			prepared.projection && sqliteWildcardGuard(prepared.projection);
-		return connection.runStatement<T>(
-			this.scope,
-			{
+			statement = {
+				kind: 'mixed-insert',
+				sql: query.sql,
+				steps,
+				...(prepared.projection && { projection: prepared.projection }),
+			};
+		} else {
+			const wildcardGuard =
+				prepared.projection && sqliteWildcardGuard(prepared.projection);
+			statement = {
 				kind: 'compiled',
 				sql: query.sql,
 				parameters: prepared.parameters,
 				rows: prepared.projection !== undefined,
 				...(prepared.savepoint && { savepoint: true }),
 				...(wildcardGuard && { wildcardGuard }),
-			},
+			};
+		}
+		const execution = connection.runStatement<T>(
+			this.scope,
+			statement,
 			options,
 		);
+		if (!observeColumns) return execution;
+		const { rows, rowCount, columns } = await execution;
+		if (rows.length === 0) observeColumns(columns ?? []);
+		return { rows, rowCount };
 	}
 
 	async execute<T>(query: CompiledQuery<T>): Promise<T[]> {
@@ -624,6 +642,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 					scope,
 					this.statements,
 					this.allowRaw,
+					this.onEmptyResultColumns,
 				),
 			),
 		);
@@ -661,12 +680,20 @@ export function createSqliteAdapter<DB = unknown>(
 /** Create an adapter that borrows an open database from its caller. */
 export function createSqliteAdapter<DB = unknown>(
 	database: DatabaseSync,
+	options?: BorrowedSqliteAdapterOptions,
 ): Adapter<DB>;
 export function createSqliteAdapter<DB = unknown>(
 	database: DatabaseSync | string,
+	options?: BorrowedSqliteAdapterOptions,
 ): Adapter<DB> | OwnedSqliteAdapter<DB> {
 	if (typeof database !== 'string')
-		return new SqliteAdapter<DB>(borrowSqliteConnection(database));
+		return new SqliteAdapter<DB>(
+			borrowSqliteConnection(database),
+			undefined,
+			undefined,
+			true,
+			options?.onEmptyResultColumns,
+		);
 	const connection = new SqliteConnection(new SqliteWorkerPort(database));
 	const adapter = Object.assign(new SqliteAdapter<DB>(connection), {
 		close: () => connection.close(),

@@ -11,6 +11,7 @@ import { Command, Option } from 'commander';
 import { config } from '../config.js';
 import { sqliteDatabasePath } from '../utils/db-utils.js';
 import { validateIdentifier } from '../utils/identifier-validation.js';
+import { printCliJson } from '../utils/output.js';
 import { loadSchema, loadSchemaFromCwd } from '../utils/schema-loader.js';
 
 export interface ReplOptions {
@@ -86,6 +87,8 @@ export const replCommand = new Command('repl')
 		'Custom config file path (default: ~/.dbsp/config.json)',
 	)
 	.action(async (options: ReplOptions) => {
+		const sqlitePath = sqliteDatabasePath(options.db);
+		const sqlite = sqlitePath !== undefined || options.dialect === 'sqlite';
 		// Set custom config path if provided
 		if (options.config) {
 			config.setConfigPath(options.config);
@@ -93,8 +96,6 @@ export const replCommand = new Command('repl')
 		// Load config
 		config.load();
 		try {
-			const sqlitePath = sqliteDatabasePath(options.db);
-			const sqlite = sqlitePath !== undefined || options.dialect === 'sqlite';
 			if (
 				options.db !== undefined &&
 				options.dialect !== undefined &&
@@ -104,7 +105,7 @@ export const replCommand = new Command('repl')
 			if (sqlite) {
 				if (options.eval === undefined && options.input === undefined)
 					throw new Error('SQLite requires --eval or --input.');
-				if (options.import || options.use)
+				if (options.import !== undefined || options.use !== undefined)
 					throw new Error(
 						'SQLite NQL batches do not accept --import or --use.',
 					);
@@ -148,6 +149,14 @@ export const replCommand = new Command('repl')
 
 			// CLI-CASING: explicit flag wins; otherwise use the schema declaration.
 			const dbCasing = mapReplCasingOption(options.casing) ?? schema.dbCasing;
+			if (
+				sqlite &&
+				((options.casing !== undefined && options.casing !== 'none') ||
+					(dbCasing !== undefined && dbCasing !== 'preserve'))
+			)
+				throw new Error(
+					'SQLite uses the schema names as written. Use --casing none.',
+				);
 
 			// CLI-022: Batch mode - execute queries without interactive UI
 			if (options.eval !== undefined || options.input !== undefined) {
@@ -219,6 +228,11 @@ export const replCommand = new Command('repl')
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
+			if (sqlite && options.format === 'json') {
+				printCliJson({ error: message, status: 'error' });
+				process.exitCode = 1;
+				return;
+			}
 			console.error(`❌ ${message}`);
 			process.exit(1);
 		}

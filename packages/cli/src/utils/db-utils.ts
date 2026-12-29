@@ -15,9 +15,15 @@ export function requirePostgresLedgerUrl(
 	operation: 'migrateSqlite' | 'introspect',
 ): void {
 	if (sqliteDatabasePath(connectionUrl) !== undefined)
-		throw new Error(
+		throw new SqliteLedgerSelectionError(operation);
+}
+
+export class SqliteLedgerSelectionError extends Error {
+	constructor(operation: 'migrateSqlite' | 'introspect') {
+		super(
 			`This command requires a PostgreSQL ledger. For SQLite, use ${operation} from @dbsp/adapter-sqlite.`,
 		);
+	}
 }
 
 /**

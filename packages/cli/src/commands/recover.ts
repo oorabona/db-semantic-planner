@@ -29,6 +29,7 @@ import type { Pool } from 'pg';
 import {
 	createDbConnection,
 	requirePostgresLedgerUrl,
+	SqliteLedgerSelectionError,
 } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import {
@@ -469,9 +470,12 @@ export const recoverCommand = new Command('recover')
 						readonly runId: string;
 						readonly error: string;
 				  };
+			let sqliteRefusal: string | undefined;
 			try {
 				result = await runRecover(runId, options);
 			} catch (error) {
+				if (error instanceof SqliteLedgerSelectionError)
+					sqliteRefusal = error.message;
 				result = {
 					outcome: 'recovery-failed',
 					runId,
@@ -483,6 +487,7 @@ export const recoverCommand = new Command('recover')
 				exitCode: exitCodeForRecoverOutcome(result.outcome),
 			};
 			if (options.format === 'json') printCliJson(document);
+			else if (sqliteRefusal !== undefined) console.error(sqliteRefusal);
 			else console.log(`${result.outcome}: ${runId}`);
 			process.exitCode = document.exitCode;
 		},

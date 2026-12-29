@@ -9,7 +9,11 @@ import {
 } from './driver-errors.js';
 import { endedTransactionMessage, SqliteNative } from './native.js';
 import type { SqliteStreamRequest } from './native-stream.js';
-import { decodeSqliteRows, type SqliteReadProjection } from './read.js';
+import {
+	decodeSqliteRows,
+	type SqliteReadProjection,
+	sqliteResultColumnNames,
+} from './read.js';
 import { SqliteMigrateRefusalError } from './schema/migration-types.js';
 import {
 	forgetSqliteWriteSavepoints,
@@ -384,6 +388,7 @@ export class SqliteConnection {
 		options?: {
 			readonly atomicWrite?: true;
 			readonly bindingColumns?: readonly string[];
+			readonly captureEmptyResultColumns?: true;
 			readonly lockTable?: string;
 			readonly projection?: SqliteReadProjection;
 		},
@@ -456,7 +461,17 @@ export class SqliteConnection {
 				options.projection,
 				options.bindingColumns,
 			);
-			return { rows, rowCount: rows.length };
+			return {
+				rows,
+				rowCount: rows.length,
+				...(options.captureEmptyResultColumns &&
+					rows.length === 0 && {
+						columns: sqliteResultColumnNames(
+							result.data.columns,
+							options.projection,
+						),
+					}),
+			};
 		};
 		if (options?.atomicWrite)
 			return this.transaction(scope, undefined, (current) =>
