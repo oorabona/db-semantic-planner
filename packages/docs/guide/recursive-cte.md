@@ -89,7 +89,8 @@ const employeeDb = schema({
 const walkPool = new Pool({ connectionString: process.env.DATABASE_URL });
 const client = await walkPool.connect();
 try {
-  await client.query(`CREATE TEMP TABLE employees (
+  await client.query(`SET search_path TO pg_temp;
+  CREATE TEMP TABLE employees (
     id integer PRIMARY KEY, name text NOT NULL, manager_id integer REFERENCES employees
   );
   INSERT INTO employees VALUES (1, 'Ada', NULL), (2, 'Bea', 1), (3, 'Cy', 2);`);
@@ -141,7 +142,8 @@ const categoryDb = schema({
 const walkPool = new Pool({ connectionString: process.env.DATABASE_URL });
 const client = await walkPool.connect();
 try {
-  await client.query(`CREATE TEMP TABLE categories (
+  await client.query(`SET search_path TO pg_temp;
+  CREATE TEMP TABLE categories (
     id integer PRIMARY KEY, name text NOT NULL, parent_id integer REFERENCES categories
   );
   INSERT INTO categories VALUES (1, 'Root', NULL), (2, 'Books', 1), (3, 'Maps', 1), (4, 'SQL', 2);`);
@@ -220,7 +222,8 @@ const graphDb = schema({
 const walkPool = new Pool({ connectionString: process.env.DATABASE_URL });
 const client = await walkPool.connect();
 try {
-  await client.query(`CREATE TEMP TABLE edges (
+  await client.query(`SET search_path TO pg_temp;
+  CREATE TEMP TABLE edges (
     id integer PRIMARY KEY, from_id integer NOT NULL, to_id integer NOT NULL
   );
   INSERT INTO edges VALUES (1, 1, 2), (2, 1, 3), (3, 2, 4), (4, 3, 4), (5, 4, 2);`);

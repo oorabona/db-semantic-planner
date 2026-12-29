@@ -2709,7 +2709,7 @@ test('preserves physical Boolean-named columns in bounded scalar SQL and positio
 			orm
 				.select('nodes')
 				.columns([exprRef('nodes.id').as('true')])
-				.orderBy('true')
+				.orderBy('true', 'desc')
 				.offset(1)
 				.asExpr('seen'),
 		]);
@@ -2718,7 +2718,7 @@ test('preserves physical Boolean-named columns in bounded scalar SQL and positio
 		{ id: 1, seen: 0 },
 		{ id: 2, seen: 91 },
 	]);
-	expect(await ordered.all()).toStrictEqual([{ seen: 2 }]);
+	expect(await ordered.all()).toStrictEqual([{ seen: 1 }]);
 	const insert = orm.insert('nodes').values([
 		{ id: 3, parent: 2, true: 71 },
 		{ id: 4, parent: 3, true: 72 },
