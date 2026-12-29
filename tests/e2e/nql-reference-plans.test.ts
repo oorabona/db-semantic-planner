@@ -22,7 +22,11 @@ import type {
 	UpsertFromIntent,
 } from '@dbsp/core';
 import {
+	batchValues,
 	createOrm,
+	eq,
+	exprRef,
+	gt,
 	isDeleteIntent,
 	isInsertIntent,
 	isUpdateIntent,
@@ -715,6 +719,55 @@ describe('SQLite NQL reference guide reads', () => {
 		}
 	});
 
+	it('accepts a typed batch join in a direct NQL read bundle', async (test) => {
+		const definition = schema({ employees: { id: 'integer' } });
+		const client = await (await getTestPool()).connect();
+		test.onTestFinished(() => client.release(true));
+		const database = openSqliteDatabase();
+		test.onTestFinished(() => database.close());
+		const seed = 'INSERT INTO employees VALUES (1),(2),(3)';
+		await client.query(`CREATE TEMP TABLE employees(id INT); ${seed}`);
+		database.exec(`CREATE TABLE employees(id INTEGER); ${seed}`);
+		const pgAdapter = createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		});
+		const sqliteAdapter = createSqliteAdapter(database);
+		const picked = batchValues([[1, 2, 2, 3, 99]], ['id'], ['int4'], {
+			alias: 'picked',
+		});
+		for (const [adapter, sql, parameters] of [
+			[
+				pgAdapter,
+				'SELECT employees.id FROM pg_temp.employees JOIN (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS picked ON employees.id = picked.id WHERE employees.id > $1 ORDER BY employees.id ASC',
+				[1, [1, 2, 2, 3, 99]],
+			],
+			[
+				sqliteAdapter,
+				'SELECT "employees"."id" FROM "main"."employees" JOIN (SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id" FROM "temp"."json_each"($2) AS "__dbsp_batch_rows") AS "picked" ON "employees"."id" = "picked"."id" WHERE "employees"."id" > $1 ORDER BY "employees"."id" ASC NULLS LAST',
+				[1n, '[["1"],["2"],["2"],["3"],["99"]]'],
+			],
+		] as const) {
+			const orm = createOrm({ schema: definition, adapter });
+			const typed = orm
+				.select('employees')
+				.join(picked, { on: eq('employees.id', exprRef('picked.id')) })
+				.columns(['id'])
+				.where(gt('employees.id', 1))
+				.orderBy('employees.id');
+			const { intent } = typed.plan();
+			if (!intent) throw new Error('Expected the typed JOIN to plan');
+			const compiled = adapter.compile(
+				{ query: intent },
+				{ model: definition.model },
+			);
+			expect(compiled).toMatchObject({ sql, parameters });
+			const expected = [{ id: 2 }, { id: 2 }, { id: 3 }];
+			expect(await adapter.execute(compiled)).toStrictEqual(expected);
+			expect(await typed.all()).toStrictEqual(expected);
+		}
+	});
+
 	it('uses named output once in set arms and keeps private set names out of the binding scope', async (test) => {
 		const definition = schema({
 			employees: { id: 'integer' },
@@ -891,7 +944,12 @@ describe('SQLite NQL reference guide reads', () => {
 				const sqliteRows = locking
 					? await sqlite.transaction((tx) => tx.nql`${nqlRaw(nql)}`.all())
 					: await sqlite.nql`${nqlRaw(nql)}`.all();
-				if (/\|\s*order by\b/i.test(nql))
+				const { ast } = compile(nql, definition.model);
+				const finalOrder =
+					ast?.query?.orderBy ??
+					ast?.cteQuery?.query.orderBy ??
+					ast?.setOperation?.orderBy;
+				if (finalOrder?.length)
 					expect(sqliteRows, `Reference line ${lineNumber}`).toStrictEqual(
 						pgRows,
 					);
