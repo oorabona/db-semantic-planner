@@ -3364,6 +3364,97 @@ test.each(['direct', 'worker'] as const)(
 	},
 );
 
+test.each(['direct', 'worker'] as const)(
+	'rolls back whole NQL programs and keeps concurrent programs separate on a %s connection',
+	async (mode) => {
+		const fixture = await connectionFixture(mode, (database) => {
+			createTable(database);
+			database.exec("INSERT INTO employees VALUES (3, 'existing')");
+		});
+		const entered = latch();
+		const resume = latch();
+		const firstRows = vi.fn();
+		const secondSteps = vi.fn();
+		const first = createOrm({
+			schema: employees,
+			adapter: fixture.adapter,
+			hooks: createHookManager().afterMutation(
+				async ({ operation, inTransaction }, rows) => {
+					firstRows(operation, inTransaction, rows);
+					if (firstRows.mock.calls.length === 1) {
+						entered.release();
+						await resume.ready;
+					}
+					return rows;
+				},
+			),
+		});
+		const second = createOrm({
+			schema: employees,
+			adapter: fixture.adapter,
+			hooks: createHookManager().beforeMutation(
+				({ operation, inTransaction }) => {
+					secondSteps(operation, inTransaction);
+				},
+			),
+		});
+		const fail = (scope: typeof first) =>
+			scope.nql`
+			insert into employees set id = 1, name = 'pending' | select id | bind written
+			insert into employees set id = 3, name = 'duplicate' | select id
+		`.all();
+		try {
+			const failure = expect(fail(first)).rejects.toThrow(
+				'UNIQUE constraint failed: employees.id',
+			);
+			await Promise.race([entered.ready, failure]);
+			const success = second.nql`
+				insert into employees set id = 2, name = 'start' | select id | bind written
+				update employees set name = 'committed' where id in (written) | select id, name
+			`.all();
+			const completed = expect(success).resolves.toStrictEqual([
+				{ id: 2, name: 'committed' },
+			]);
+			await setImmediate();
+			try {
+				expect(firstRows.mock.calls).toStrictEqual([
+					['insert', true, [{ id: 1 }]],
+				]);
+				expect(secondSteps).not.toHaveBeenCalled();
+			} finally {
+				resume.release();
+				await Promise.all([failure, completed]);
+			}
+			expect(secondSteps.mock.calls).toStrictEqual([
+				['insert', true],
+				['update', true],
+			]);
+			const committed = [
+				{ id: 2, name: 'committed' },
+				{ id: 3, name: 'existing' },
+			];
+			expect(
+				await second.select('employees').orderBy('id').all(),
+			).toStrictEqual(committed);
+			await first.transaction(async (tx) => {
+				await expect(fail(tx)).rejects.toThrow(
+					'UNIQUE constraint failed: employees.id',
+				);
+				expect(await tx.select('employees').orderBy('id').all()).toStrictEqual(
+					committed,
+				);
+				await tx.nql`insert into employees set id = 4, name = 'parent' | select id`.run();
+			});
+			expect(
+				await second.select('employees').orderBy('id').all(),
+			).toStrictEqual([...committed, { id: 4, name: 'parent' }]);
+		} finally {
+			resume.release();
+			await fixture.dispose();
+		}
+	},
+);
+
 test.each([
 	['direct', 'batch'],
 	['worker', 'batch'],

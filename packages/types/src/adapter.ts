@@ -613,6 +613,11 @@ export interface CompilingAdapter extends BaseAdapter {
 	/** Validate the original NQL bundle and optionally return its normalized form. */
 	// biome-ignore lint/suspicious/noConfusingVoidType: An adapter may validate the bundle without replacing it.
 	validateNqlBundle?(bundle: CompiledNqlQuery): CompiledNqlQuery | void;
+	/** Check a program step's read shape before execution opens a transaction or runs hooks. */
+	preflightNqlProgramStep?(
+		bundle: CompiledNqlQuery,
+		options: CompileOptions,
+	): void;
 
 	/**
 	 * Choose how to realize an ordinary include. The compiler emits the chosen

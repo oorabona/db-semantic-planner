@@ -1167,8 +1167,9 @@ them. A one-row `.values()` insert without `RETURNING` uses SQLite's native
 statement rollback behavior. In a borrowed schema, an AFTER INSERT trigger
 that raises `FAIL` can leave that row stored.
 
-The NQL tag also supports a standalone insert, update, delete or upsert.
-End the write with `| select` to return columns from the written rows.
+The NQL tag supports inserts, updates, deletes and upserts. End a write with
+`| select` to return named columns. An ordered program runs in one transaction.
+Add `| bind name` to make the selected columns available to later statements.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';
@@ -1183,7 +1184,8 @@ try {
   const orm = createOrm({ schema: definition, adapter });
   const name = 'Ada';
   const rows = await orm.nql`
-    insert into employees set id = ${1}, name = ${name} | select id as written, name
+    insert into employees set id = ${1}, name = ${name} | select id as written, name | bind created
+    created | select written, name
   `.all();
   console.log(rows); // [{ written: 1, name: 'Ada' }]
 } finally {
@@ -1596,7 +1598,8 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
 | NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles use the typed SQLite compiler for ordinary reads, sets, `WITH`, and scalar read bindings. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
-| NQL named results, binding writes and multi-statement execution | Separate statements and composition through PostgreSQL AST, including data-changing sources | Typed statement staging under one writer transaction. Visible results, order and failure effects need a separate contract | Refused |
+| NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar bindings and ordinary final reads in one writer transaction. | Available for scalar bindings |
+| NQL writes from query sources and composed final reads after a write | Compose a write from a source or return a `WITH` or set operation after a write | The tag refuses these forms before execution. | Refused |
 
 ### Observability and execution
 

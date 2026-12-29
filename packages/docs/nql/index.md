@@ -115,7 +115,7 @@ Each operator transforms the query progressively. The final result compiles to a
 
 ## SQLite Compatibility
 
-The private SQLite workspace adapter supports NQL reads and standalone writes with the same typed schema as a fluent query.
+The private SQLite workspace adapter supports NQL reads, writes and ordered programs with the same typed schema as a fluent query.
 
 | NQL form | SQLite behavior |
 |----------|-----------------|
@@ -126,7 +126,8 @@ The private SQLite workspace adapter supports NQL reads and standalone writes wi
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |
-| Writes from query sources, mutation programs and read snapshots | Refused before a query or transaction begins. |
+| Ordered programs with scalar bindings | Run the statements in one transaction through the `orm.nql` tag. Use named columns for a consumed write result. A later statement can read captured columns or use them in `WHERE IN`. A read captured before a write keeps its earlier values. |
+| Writes from query sources and `WITH` or set results after a write | Refused before execution. |
 | Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
 | `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
 | `FOR SHARE` | Refused. SQLite cannot acquire two writer locks for concurrent shared reads of the same row. |
