@@ -175,6 +175,16 @@ function compilerDeps(
 
 type ResolveColumn = (operand: ResolvedColumnOperand) => ColumnIR;
 
+function resolvedColumnOrigins() {
+	const columns = new WeakMap<SqlNode, ResolvedColumnOperand>();
+	return {
+		get: (node: SqlNode) => columns.get(node),
+		record(node: SqlNode, operand: ResolvedColumnOperand) {
+			columns.set(node, operand);
+		},
+	};
+}
+
 function lowerSqlitePredicateBody(
 	range: ResolvedRange,
 	predicate: SqlNode,
@@ -315,6 +325,7 @@ type SubqueryScope = {
 	readonly model: ModelIR;
 	readonly depth: number;
 	readonly scalar: boolean;
+	readonly allowNestedPredicates?: boolean;
 	readonly scalarFieldComparison?: boolean;
 	readonly bindings?: ReadonlyMap<string, ReadBinding>;
 	readonly decimalReads?: boolean;
@@ -382,7 +393,7 @@ function checkPredicateSubquery(
 	rootId: string,
 	scope: SubqueryScope | undefined,
 ): void {
-	if (!scope)
+	if (!scope || scope.allowNestedPredicates === false)
 		deferredRead(
 			'Predicate subquery in this filter',
 			'Use the root WHERE, an IN or EXISTS body, or a separate read.',
@@ -423,12 +434,14 @@ function checkPredicateSubquery(
 		scalarFieldComparison: false,
 		computedRange: body.range,
 	};
+	const predicateRoot =
+		scope.typedJsonPredicates === false ? rootId : body.range.id;
 	if (body.where)
 		checkCondition(
 			body.where,
 			resolveColumn,
 			inner,
-			rootId,
+			predicateRoot,
 			true,
 			nested,
 			true,
@@ -438,7 +451,7 @@ function checkPredicateSubquery(
 			body.defaultFilter,
 			resolveColumn,
 			inner,
-			rootId,
+			predicateRoot,
 			true,
 			nested,
 			true,
@@ -960,22 +973,21 @@ function checkCondition(
 			checkRelationKeys(path.pairs, hop.from, hop.to, resolveColumn);
 			const inner = new Map(ranges);
 			addQualifier(inner, hop.to);
-			// An inverse-FK IN may already be a direct relation filter in this plan.
-			const nested =
-				subqueries && isRewrittenSubqueryPredicate(condition)
-					? {
-							...subqueries,
-							depth: subqueries.depth + 1,
-							scalar: false,
-							computedRange: hop.to,
-						}
-					: undefined;
+			// Rewritten inverse-FK IN keeps the predicate-body permissions of IN.
+			const nested = subqueries && {
+				...subqueries,
+				depth: subqueries.depth + 1,
+				scalar: false,
+				allowNestedPredicates: isRewrittenSubqueryPredicate(condition),
+				computedRange: hop.to,
+			};
+			const predicateRoot = typedPredicates ? hop.to.id : rootId;
 			if (hop.defaultFilter)
 				checkCondition(
 					hop.defaultFilter,
 					resolveColumn,
 					inner,
-					rootId,
+					predicateRoot,
 					false,
 					nested,
 					nested !== undefined,
@@ -986,7 +998,7 @@ function checkCondition(
 					condition.predicate,
 					resolveColumn,
 					inner,
-					rootId,
+					predicateRoot,
 					false,
 					nested,
 					nested !== undefined,
@@ -2288,7 +2300,7 @@ function prepareSqliteRead(
 		SqlNode,
 		{ readonly kind: 'jsonb' | 'text'; readonly range?: ResolvedRange }
 	>();
-	const resolvedColumns = new WeakMap<SqlNode, ResolvedColumnOperand>();
+	const resolvedColumns = resolvedColumnOrigins();
 	const joinedRoot = Boolean(
 		execution?.joins.length ||
 			execution?.includes.some(({ strategy }) => strategy === 'join'),
@@ -2359,9 +2371,7 @@ function prepareSqliteRead(
 			...jsonPredicates,
 			compileBatchRange: compileSqliteBatchRange,
 			localColumn,
-			recordResolvedColumn(node, operand) {
-				resolvedColumns.set(node, operand);
-			},
+			recordResolvedColumn: resolvedColumns.record,
 			lowerPredicateBody(range, predicate, parameters) {
 				if (!computedRanges.has(range.id)) return predicate;
 				return lowerSqlitePredicateBody(
@@ -2369,6 +2379,7 @@ function prepareSqliteRead(
 					predicate,
 					parameters,
 					resolveColumn,
+					jsonTextOperand.isJsonText,
 				);
 			},
 			encodeAggregateComparison(call, value, { literal, operator }) {
@@ -2429,11 +2440,17 @@ function prepareSqliteRead(
 				}
 				// The native operator normalizes bound keys before returning its node.
 				const scalarText =
-					fromRoot &&
-					(!local || targetIntent.batchValuesSource !== undefined) &&
 					operator === '->>' &&
-					jsonTextSourceColumn(left, right, parameters, rootQualifier) !==
-						undefined;
+					(fromRoot
+						? !local || targetIntent.batchValuesSource !== undefined
+						: operand?.range.source === 'declared' &&
+							computedRanges.has(operand.range.id)) &&
+					jsonTextSourceColumn(
+						left,
+						right,
+						parameters,
+						operand?.range.alias ?? rootQualifier,
+					) !== undefined;
 				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
 					operator,
 					left,
@@ -2897,6 +2914,7 @@ export function sqliteMutationCompiler(
 	let mutationRoot: ResolvedRange | undefined;
 	const computedRanges = new Set<string>();
 	const jsonText = new WeakSet<SqlNode>();
+	const resolvedColumns = resolvedColumnOrigins();
 	const resolveColumn: ResolveColumn = ({ column, range }) => {
 		const table = deps.model.getTable(range.table);
 		if (range.source !== 'declared' || !table)
@@ -2921,7 +2939,10 @@ export function sqliteMutationCompiler(
 		},
 		compilerDialect: {
 			...sqliteCompilerDialect,
-			...(typedPredicates && { encodeComparison: sqlitePredicateComparison }),
+			...(typedPredicates && {
+				encodeComparison: sqlitePredicateComparison,
+				recordResolvedColumn: resolvedColumns.record,
+			}),
 			lowerPredicateBody(range, predicate, parameters) {
 				if (!computedRanges.has(range.id)) return predicate;
 				return lowerSqlitePredicateBody(
@@ -2929,7 +2950,7 @@ export function sqliteMutationCompiler(
 					predicate,
 					parameters,
 					resolveColumn,
-					mutationRoot === range ? (node) => jsonText.has(node) : undefined,
+					(node) => jsonText.has(node),
 				);
 			},
 			compileJsonOperator(operator, left, right, parameters) {
@@ -2940,9 +2961,11 @@ export function sqliteMutationCompiler(
 					parameters,
 				);
 				if (predicate) return predicate;
+				const operand = resolvedColumns.get(left);
+				const range = operand?.range ?? mutationRoot;
 				const column =
-					mutationRoot && operator === '->>'
-						? jsonTextSourceColumn(left, right, parameters, mutationRoot.alias)
+					range && operator === '->>'
+						? jsonTextSourceColumn(left, right, parameters, range.alias)
 						: undefined;
 				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
 					operator,
@@ -2950,12 +2973,14 @@ export function sqliteMutationCompiler(
 					right,
 					parameters,
 				);
-				if (compiled && mutationRoot && column !== undefined) {
-					const source = resolveColumn({
-						kind: 'column',
-						range: mutationRoot,
-						column,
-					});
+				if (compiled && range && column !== undefined) {
+					const source = resolveColumn(
+						operand ?? {
+							kind: 'column',
+							range,
+							column,
+						},
+					);
 					if (classifySqliteColumn(source).kind === 'jsonb')
 						jsonText.add(compiled);
 				}
@@ -2972,6 +2997,11 @@ export function sqliteMutationCompiler(
 				jsonWhere = typedJsonPredicates(
 					(field) => table?.columns.find(({ name }) => name === field),
 					root.alias,
+					undefined,
+					(node) => {
+						const operand = resolvedColumns.get(node);
+						return operand && { column: resolveColumn(operand) };
+					},
 				);
 			}
 			const ranges = new Map<string, ResolvedRange>();
