@@ -20,9 +20,11 @@ export function requirePostgresLedgerUrl(
 
 export class SqliteLedgerSelectionError extends Error {
 	constructor(operation: 'migrateSqlite' | 'introspect') {
-		super(
-			`This command requires a PostgreSQL ledger. For SQLite, use ${operation} from @dbsp/adapter-sqlite.`,
-		);
+		const next =
+			operation === 'introspect'
+				? 'use dbsp introspect --db sqlite:<path> --out <new-schema-file> with a new output path.'
+				: 'use dbsp migrate <schema-file> --db sqlite:<path> and add --apply when ready.';
+		super(`This command requires a PostgreSQL ledger. For SQLite, ${next}`);
 	}
 }
 

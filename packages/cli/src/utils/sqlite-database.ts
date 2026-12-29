@@ -162,3 +162,34 @@ export function writeSqliteOutput(
 	}
 	return out;
 }
+
+/** Prepare a literal migration path. Only apply admits a missing main file. */
+export function sqliteMigrationUri(
+	path: string,
+	mode: 'check' | 'apply',
+): string {
+	const name = basename(path);
+	if (
+		path === '' ||
+		path === ':memory:' ||
+		path.endsWith('/') ||
+		path.endsWith(sep) ||
+		name === '.' ||
+		name === '..'
+	)
+		throw new Error('Use --db sqlite:<path> with a SQLite file path.');
+	if (mode === 'check') return existingSqliteFile(path, 'ro').uri;
+	try {
+		return existingSqliteFile(path, 'rw').uri;
+	} catch (error) {
+		if (
+			!(error instanceof Error) ||
+			(error.cause as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT'
+		)
+			throw error;
+	}
+	const absolute = join(realpathSync.native(dirname(path)), name);
+	// An existing path, including a dangling link or a concurrent creation, is refused.
+	closeSync(openSync(absolute, 'wx', 0o600));
+	return `${pathToFileURL(absolute).href}?mode=rw`;
+}

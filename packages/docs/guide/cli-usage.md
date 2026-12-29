@@ -21,7 +21,7 @@ and maintenance of managed indexes. There is no migration-file `apply` or `rollb
 | `dbsp reconcile <run-id>` | Classify a previously recorded run against live state. |
 | `dbsp release <address>` | Release managed authority when its safety checks permit it. |
 | `dbsp preflight --reinitialize` | Check and explicitly reinitialize a managed ledger when allowed. |
-| `dbsp migrate <schema-file>` | Apply startup schema changes without review through `migratePg`. |
+| `dbsp migrate <schema-file>` | Apply startup schema changes on PostgreSQL. With `sqlite:<path>`, check by default and apply with `--apply`. |
 
 ```bash
 dbsp plan ./schema.ts --db "$DATABASE_URL" --schema "$DBSP_SCHEMA"
@@ -240,7 +240,7 @@ For `verify` and `generate ddl`, `-s, --schema <path>` is the schema file.
 dbsp migrate ./schema.ts --db "$DATABASE_URL" --schema "$DBSP_SCHEMA" --format json
 ```
 
-`dbsp migrate` runs [`migratePg`](./migrate.md) once. The migration guide lists the
+On PostgreSQL, `dbsp migrate` runs [`migratePg`](./migrate.md) once. The migration guide lists the
 changes it admits before sending DDL, including declared adoptions, additions,
 eligible columns becoming nullable and managed index maintenance. `dbsp plan` and `dbsp apply`
 adopt tables only; they refuse a sequence marked `adopt: true`. It asks for no confirmation and has no dry
@@ -252,6 +252,15 @@ name; the table part cannot contain `:`. Every result and refusal is a named
 outcome with its own exit code, listed by `dbsp migrate --help`; `no-drift` and
 `applied` exit 0. A command-line syntax error, such as a missing `--db`, exits 1
 like every `dbsp` command.
+
+With a linked SQLite adapter and Node 24.22.3 or later, pass `--db sqlite:<path>`.
+The command checks an existing file by default (`--check`). It exits `0` for no
+drift, `2` with a plan, or `1` on failure. Use `--apply` to recalculate and apply
+the plan against the current database. Apply can create a missing database, and
+exits `0` on success or `1` on failure. SQLite uses `main` and the names as written
+in the schema. `--format json` includes the outcome and exit code. Use `migrateSqlite`
+in application code when a change requires explicit destructive allowances or a
+migration callback.
 
 ## Other local tools
 

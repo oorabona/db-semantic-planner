@@ -1,4 +1,4 @@
-/** Run the PostgreSQL startup migration program from a schema file. */
+/** Run migration from a Schema DSL file. */
 
 import {
 	createPgPhysicalModel,
@@ -14,9 +14,13 @@ import {
 } from '@dbsp/adapter-pgsql';
 import { Command } from 'commander';
 import type { Pool } from 'pg';
-import { createDbConnection } from '../utils/db-utils.js';
+import { createDbConnection, sqliteDatabasePath } from '../utils/db-utils.js';
 import { printCliJson } from '../utils/output.js';
 import { type LoadedSchema, loadSchema } from '../utils/schema-loader.js';
+import {
+	formatSqliteMigrateHuman,
+	runSqliteMigrate,
+} from './sqlite-migrate.js';
 
 export type MigrateFormat = 'text' | 'json';
 
@@ -26,6 +30,8 @@ export interface MigrateOptions {
 	readonly schema?: string;
 	readonly externalIndex?: readonly string[];
 	readonly format?: MigrateFormat | string;
+	readonly check?: boolean;
+	readonly apply?: boolean;
 }
 
 export const MIGRATE_OUTCOME_CONTRACT = [
@@ -252,6 +258,13 @@ export async function runMigrate(
 ): Promise<MigrateResult> {
 	const schema = options.schema ?? 'public';
 	const deps = resolvedDeps(overrides);
+	if (options.check || options.apply)
+		return failureResult(
+			'invalid-options',
+			new Error('--check and --apply are only supported for SQLite.'),
+			schema,
+			schemaPath,
+		);
 	if (
 		options.format !== undefined &&
 		options.format !== 'text' &&
@@ -504,11 +517,20 @@ export function formatMigrateHuman(result: MigrateResult, db: string): string {
 
 export const migrateCommand = new Command('migrate')
 	.description(
-		'Converge without confirmation. Applies startup-safe additions, drops NOT NULL on eligible managed columns, adopts declared objects, and manages indexes. An execution can be refused or partially applied. Use dbsp plan plus dbsp apply for reviewed changes.',
+		'Migrate from a Schema DSL file. PostgreSQL applies startup-safe additions, drops NOT NULL on eligible managed columns, adopts declared objects, and manages indexes without confirmation. Use dbsp plan and dbsp apply for reviewed PostgreSQL changes. SQLite checks by default and writes with --apply.',
 	)
 	.argument('<schema-file>', 'Schema DSL file')
-	.requiredOption('-d, --db <url>', 'Database connection URL (required)')
-	.option('--schema <name>', 'Database schema name', 'public')
+	.requiredOption(
+		'-d, --db <url>',
+		'PostgreSQL connection URL or sqlite:<path>',
+	)
+	.option(
+		'--schema <name>',
+		'Database schema name (SQLite uses main)',
+		'public',
+	)
+	.option('--check', 'Check for SQLite schema changes (SQLite default)')
+	.option('--apply', 'Apply changes to SQLite')
 	.option(
 		'--external-index <model-table:index>',
 		'Physical index to leave alone; the table is the model name (before dbCasing maps it), then the index by its exact PostgreSQL name; the table part cannot contain :; repeatable.',
@@ -520,12 +542,31 @@ export const migrateCommand = new Command('migrate')
 	.option('--format <format>', 'Output format: text or json', 'text')
 	.addHelpText(
 		'after',
-		`\nOutcome contract:\n${MIGRATE_OUTCOME_CONTRACT.map(([outcome, exitCode, description]) => `  ${outcome} (${exitCode}): ${description}`).join('\n')}\nCommand-line syntax errors (an unknown option, a missing --db or schema file) exit 1 with { status, error } under --format json, as for every dbsp command.`,
+		`\nSQLite outcomes: no-drift (0), applied (0), would-apply (2), failed (1).\nPostgreSQL outcomes:\n${MIGRATE_OUTCOME_CONTRACT.map(([outcome, exitCode, description]) => `  ${outcome} (${exitCode}): ${description}`).join('\n')}\nCommand-line syntax errors (an unknown option, a missing --db or schema file) exit 1 with { status, error } under --format json, as for every dbsp command.`,
 	)
 	.exitOverride()
 	.configureOutput({ writeErr: () => {} })
 	.action(
-		async (schemaFile: string, options: Omit<MigrateOptions, 'schemaFile'>) => {
+		async (
+			schemaFile: string,
+			options: Omit<MigrateOptions, 'schemaFile'>,
+			command: Command,
+		) => {
+			const sqlitePath = sqliteDatabasePath(options.db);
+			if (sqlitePath !== undefined) {
+				const { schema, ...migrationOptions } = options;
+				const result = await runSqliteMigrate(sqlitePath, schemaFile, {
+					...migrationOptions,
+					...(schema !== undefined &&
+						command.getOptionValueSource('schema') !== 'default' && { schema }),
+				});
+				if (options.format === 'json') printCliJson(result);
+				else if (result.outcome === 'failed')
+					console.error(formatSqliteMigrateHuman(result));
+				else console.log(formatSqliteMigrateHuman(result));
+				process.exitCode = result.exitCode;
+				return;
+			}
 			const result = await runMigrate(schemaFile, options);
 			if (options.format === 'json')
 				printCliJson(formatMigrateJson(result, options.db));
