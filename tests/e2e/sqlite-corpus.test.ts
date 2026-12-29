@@ -11136,10 +11136,15 @@ it('runs the portable frontier reads and a single insert through both public ORM
 		expect(
 			await lite.nql`employees | select id | order by id`.all(),
 		).toStrictEqual(nqlRows);
+		for (const db of [pg, lite]) {
+			expect(
+				await db.nql`with picked as (employees | select id)
+					picked | select id | order by id`.all(),
+			).toStrictEqual(nqlRows);
+		}
 		const prepare = vi.spyOn(sqlite, 'prepare');
 		await expect(
-			lite.nql`with picked as (employees | select id)
-				picked | select id`.all(),
+			lite.nql`update employees set id = 4 where id = 3`.all(),
 		).rejects.toMatchObject({ issue: 2223 });
 		expect(prepare).not.toHaveBeenCalled();
 		prepare.mockRestore();

@@ -26,15 +26,19 @@ try {
   const orm = createOrm({ schema: definition, adapter });
   await orm.insert('employees').values({ id: 1, name: 'Ada' }).execute();
   const id = 1;
-  console.log(await orm.nql`employees | where id = ${id} | select id, name`.all());
+  const rows = await orm.nql`
+    with picked as (employees | where id = ${id} | select id, name)
+    picked | select id, name
+  `.all();
+  console.log(rows);
   console.log((await introspect(adapter)).getTable('employees').name);
 } finally {
   await adapter.close();
 }
 ```
 
-An ordinary NQL read can bind values through the template tag, as in the
-`id` filter above.
+The NQL `WITH` read binds `id` through the template tag. Its named query
+exposes `id` and `name` to the final read.
 
 Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
 file stays alongside the package. Node applications can use ESM `import`
@@ -1606,7 +1610,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
-| NQL single-statement reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct named bundles use the typed SQLite read compiler. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility) | Available for ordinary reads |
+| NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles use the typed SQLite compiler for ordinary reads, sets, `WITH`, and scalar read bindings. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
 | NQL named results, binding writes and multi-statement execution | Separate statements and composition through PostgreSQL AST, including data-changing sources | Typed statement staging under one writer transaction. Visible results, order and failure effects need a separate contract | Refused |
 
 ### Observability and execution

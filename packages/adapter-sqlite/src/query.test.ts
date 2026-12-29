@@ -3719,7 +3719,7 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 	}
 });
 
-test('admits ordinary NQL reads and refuses programs before opening a transaction', async () => {
+test('admits ordinary NQL reads and refuses write programs before opening a transaction', async () => {
 	const database = openSqliteDatabase();
 	try {
 		database.exec(
@@ -3729,18 +3729,18 @@ test('admits ordinary NQL reads and refuses programs before opening a transactio
 		const compile = vi.spyOn(adapter, 'compile');
 		const transaction = vi.spyOn(adapter, 'transaction');
 		const prepare = vi.spyOn(database, 'prepare');
+		const beforeRead = vi.fn();
+		const beforeWrite = vi.fn();
 		const orm = createOrm({
 			schema: schema({ employees: { id: 'integer' } }),
 			adapter,
+			hooks: createHookManager()
+				.beforeQuery(beforeRead)
+				.beforeMutation(beforeWrite),
 		});
 		const refusal =
-			'NQL outside an ordinary read in a SQLite operation is not supported yet (#2223).';
+			'NQL outside a read-only query in a SQLite operation is not supported yet (#2223).';
 		const programs = [
-			orm.nql`employees | select id | bind unused
-				employees | select id`,
-			orm.nql`employees | select id | union (employees | select id)`,
-			orm.nql`with picked as (employees | select id)
-				picked | select id`,
 			orm.nql`update employees set id = 2 where id = 1`,
 			orm.nql`update employees set id = 2 where id = 1 | select id | bind written
 				employees | select id`,
@@ -3754,9 +3754,12 @@ test('admits ordinary NQL reads and refuses programs before opening a transactio
 		expect(compile).not.toHaveBeenCalled();
 		expect(transaction).not.toHaveBeenCalled();
 		expect(prepare).not.toHaveBeenCalled();
+		expect(beforeRead).not.toHaveBeenCalled();
+		expect(beforeWrite).not.toHaveBeenCalled();
 		expect(
 			await orm.nql`employees | select id | bind unused`.all(),
 		).toStrictEqual([{ id: 1 }]);
+		expect(beforeRead).toHaveBeenCalledTimes(1);
 		const stream = orm.select('employees').columns(['id']).stream();
 		expect(await stream.next()).toStrictEqual({
 			done: false,
@@ -3817,6 +3820,195 @@ test('preserves NQL read hooks, default filters and first-result semantics', asy
 		{ id: 1, label: 'Ada' },
 		{ id: 3, label: 'Cy' },
 	]);
+});
+
+test('requires a closed named output for terminal wildcards', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE employees (id INTEGER, hidden TEXT);
+		INSERT INTO employees VALUES (1,'x'),(1,'y'),(2,'z'),(2,'w');`);
+	const orm = createOrm({
+		schema: schema({ employees: { id: 'integer' } }),
+		adapter: createSqliteAdapter(database),
+	});
+	const named = orm.nql`with earlier as (employees), forwarded as (earlier)
+		forwarded | select id | order by id`;
+	const closed = orm.nql`with earlier as (employees | select id), forwarded as (earlier)
+		forwarded | select * | order by id`;
+	const expected = [{ id: 1 }, { id: 1 }, { id: 2 }, { id: 2 }];
+	expect(await named.all()).toStrictEqual(expected);
+	expect(await closed.all()).toStrictEqual(expected);
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		orm.nql`with earlier as (employees), forwarded as (earlier)
+			forwarded | select *`.all(),
+	).rejects.toThrow('Wildcard over an open named read');
+	await expect(
+		orm.nql`with earlier as (employees | select distinct *) earlier | select id`.all(),
+	).rejects.toThrow('DISTINCT or grouping over a physical wildcard');
+	await expect(
+		orm.nql`with earlier as (employees | select *, id as extra) earlier | select id`.all(),
+	).rejects.toThrow('Mixed or joined wildcard in a named read producer');
+	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('preserves fixed before-query hooks and refuses binding-only shapes before hooks or preparation', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE departments (id INTEGER, name TEXT);
+		CREATE TABLE employees (id INTEGER, departmentId INTEGER);
+		INSERT INTO departments VALUES (1,'Operations');
+		INSERT INTO employees VALUES (1,1);`);
+	const definition = schema({
+		departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		employees: { id: 'integer', departmentId: ref('departments') },
+	});
+	const adapter = createSqliteAdapter(database);
+	const before = vi.fn();
+	const orm = createOrm({
+		schema: definition,
+		adapter,
+		hooks: createHookManager().beforeQuery(({ fixed, statement }) => {
+			before(fixed, statement?.kind);
+		}),
+	});
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		orm.nql`employees | select id, departmentId | bind staff
+		staff | select department.name`.all(),
+	).rejects.toMatchObject({ issue: 2223 });
+	await expect(
+		orm.nql`employees | select id | bind staff
+		 employees | select id | union all staff`.all(),
+	).rejects.toThrow('Use an explicit operand such as (picked | select id).');
+	const receiver = { type: 'select', from: 'picked' } as const;
+	expect(() =>
+		adapter.compile(
+			{
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [{ kind: 'unnestCte', name: 'picked', columns: { id: [1] } }],
+					query: receiver,
+				},
+			},
+			{ model: definition.model },
+		),
+	).toThrow('NQL WITH containing a non-query producer');
+	expect(before).not.toHaveBeenCalled();
+	expect(prepare).not.toHaveBeenCalled();
+	expect(
+		await orm.nql`with picked as (employees | select id) picked | select id`.all(),
+	).toStrictEqual([{ id: 1 }]);
+	expect(before).toHaveBeenCalledExactlyOnceWith(true, 'cteQuery');
+	before.mockClear();
+	expect(await orm.nql`employees | select department.name`.all()).toStrictEqual(
+		[{ department: { name: 'Operations' } }],
+	);
+	expect(before).toHaveBeenCalledExactlyOnceWith(undefined, undefined);
+});
+
+test('keeps physical default filters when a read binding has the table name', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE departments (id INTEGER);
+		CREATE TABLE staff (id INTEGER, departmentId INTEGER, active INTEGER);
+		INSERT INTO departments VALUES (1),(2);
+		INSERT INTO staff VALUES (10,1,1),(20,2,0);`);
+	const orm = createOrm({
+		schema: schema(
+			{
+				departments: { id: { type: 'integer', primaryKey: true } },
+				staff: {
+					id: 'integer',
+					departmentId: ref('departments', { inverse: 'people' }),
+					active: 'boolean',
+				},
+			},
+			undefined,
+			{ defaultFilters: { staff: eq('active', true) } },
+		),
+		adapter: createSqliteAdapter(database),
+	});
+	const shadowed = orm.nql`staff | select id | bind staff
+		staff | select id | order by id`;
+	expect(shadowed.dump()).toMatchObject({
+		sql: 'WITH "staff" AS (SELECT "staff"."id" FROM "main"."staff" WHERE "staff"."active" = $1) SELECT "staff"."id" FROM "staff" ORDER BY "staff"."id" ASC NULLS LAST',
+		params: [1n],
+	});
+	expect(await shadowed.all()).toStrictEqual([{ id: 10 }]);
+	const related = orm.nql`departments | select id | bind picked
+		departments | where id in (picked | select id) and some(people, id > 0) | select id | bind staff`;
+	expect(await related.all()).toStrictEqual([{ id: 1 }]);
+});
+
+test('binds date-only text as midnight only for timestamps without time zone', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE readings (id INTEGER, civil TEXT, instant TEXT);
+		INSERT INTO readings VALUES
+		(1,'2025-12-31T23:59:59.999999','2025-12-31T23:59:59.999999Z'),
+		(2,'2026-01-01T00:00:00.000000','2026-01-01T00:00:00.000000Z'),
+		(3,'2026-01-01T00:00:00.000001','2026-01-01T00:00:00.000001Z');`);
+	const orm = createOrm({
+		schema: schema({
+			readings: {
+				id: 'integer',
+				civil: { type: 'timestamp', dbType: 'timestamp without time zone' },
+				instant: { type: 'timestamp', dbType: 'timestamptz' },
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const boundary = '2026-01-01';
+	for (const query of [
+		orm.select('readings').columns(['id']).where(gt('civil', boundary)),
+		orm.nql`readings | where civil > ${boundary} | select id`,
+	]) {
+		const { sql, params } = query.dump();
+		expect([sql, params]).toStrictEqual([
+			'SELECT "readings"."id" FROM "main"."readings" WHERE "readings"."civil" > $1',
+			['2026-01-01T00:00:00.000000'],
+		]);
+		expect(await query.all()).toStrictEqual([{ id: 3 }]);
+	}
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const query of [
+		orm.select('readings').columns(['id']).where(gt('instant', boundary)),
+		orm.nql`readings | where instant > ${boundary} | select id`,
+	]) {
+		await expect(query.all()).rejects.toThrow('a full ISO timestamp with time');
+	}
+	expect(prepare).not.toHaveBeenCalled();
+	expect(
+		await orm.nql`readings | where instant > ${'2026-01-01T00:00:00Z'} | select id`.all(),
+	).toStrictEqual([{ id: 3 }]);
+	await orm
+		.insert('readings')
+		.values({
+			id: 4,
+			civil: param(boundary),
+			instant: param('2026-01-01T00:00:00Z'),
+		})
+		.execute();
+	const withDefault = schema({
+		timestamps: {
+			civil: {
+				type: 'timestamp',
+				dbType: 'timestamp without time zone',
+				default: boundary,
+			},
+		},
+	});
+	for (const statement of generateDDL(withDefault.model))
+		database.exec(statement);
+	database.exec('INSERT INTO timestamps DEFAULT VALUES');
+	const midnight = { civil: '2026-01-01T00:00:00.000000' };
+	expect(
+		database.prepare('SELECT civil FROM readings WHERE id = 4').get(),
+	).toEqual(midnight);
+	expect(database.prepare('SELECT civil FROM timestamps').get()).toEqual(
+		midnight,
+	);
 });
 
 test('preserves the recursive NQL default-filter refusal for tags and direct bundles', async (test) => {
@@ -4001,14 +4193,13 @@ test('refuses a native array from a nested default filter and a before-query hoo
 		const adapter = createSqliteAdapter(database);
 		const prepare = vi.spyOn(database, 'prepare');
 		const ids = array(literal(1));
+		const defaultFilters = {
+			employees: { kind: 'expression', expr: op('=', ids, ids).intent },
+		} as const;
 		const definition = schema(
 			{ departments: { id: 'integer' }, employees: { id: 'integer' } },
 			undefined,
-			{
-				defaultFilters: {
-					employees: { kind: 'expression', expr: op('=', ids, ids).intent },
-				},
-			},
+			{ defaultFilters },
 		);
 		const orm = createOrm({ schema: definition, adapter });
 		const nested = orm
@@ -4022,6 +4213,48 @@ test('refuses a native array from a nested default filter and a before-query hoo
 		await expect(orm.nql`employees | select id`.all()).rejects.toThrow(
 			nativeArrayRefusal,
 		);
+		for (const query of [
+			orm.nql`with picked as (employees | select id) picked | select id`,
+			orm.nql`employees | select id | bind picked
+				picked | select id`,
+			orm.nql`departments | select id | union all (employees | select id)`,
+		]) {
+			expect(() => query.dump()).toThrow(nativeArrayRefusal);
+			await expect(query.all()).rejects.toThrow(nativeArrayRefusal);
+		}
+		const producer = {
+			type: 'select',
+			from: 'employees',
+			select: { type: 'fields', fields: ['id'] },
+		} as const;
+		const receiver = { ...producer, from: 'picked' } as const;
+		const options = { model: definition.model, defaultFilters };
+		expect(() =>
+			adapter.compile(
+				{
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [{ kind: 'simpleCte', name: 'picked', query: producer }],
+						query: receiver,
+					},
+				},
+				options,
+			),
+		).toThrow(nativeArrayRefusal);
+		expect(() =>
+			adapter.compile(
+				{
+					setOperation: {
+						kind: 'setOperation',
+						op: 'union',
+						all: true,
+						left: { ...producer, from: 'departments' },
+						right: producer,
+					},
+				},
+				options,
+			),
+		).toThrow(nativeArrayRefusal);
 		const bound = orm
 			.withCte('picked')
 			.as(nested.columns(['id']))
