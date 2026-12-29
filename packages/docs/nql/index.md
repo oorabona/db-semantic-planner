@@ -126,13 +126,14 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | Decimal predicates in ordinary reads | Supports existing scalar decimal predicates in directly projected `CASE` conditions, and ordinary `WHERE` comparisons of a declared decimal column with a checked int32 computation. |
 | JSON extraction on a plain text column, in a joined read or in a grouped projection | Refused. Select the declared JSONB column from a single root table without grouping. |
 | `DISTINCT` on a decimal or JSONB output, or with a literal output as the sort key | Refused. A text extraction supports `DISTINCT` and follows the alias rules above when used for ordering. |
-| Decimal arithmetic and mixed decimal predicates with a bare int32 field or `IS DISTINCT FROM` | Refused. Compare the decimal column with a checked int32 computation using an ordinary comparison. |
-| Mixed decimal computations in writes or nested scopes and decimal `CASE` in a filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
+| Decimal arithmetic in a read, and mixed decimal predicates with a bare int32 field or `IS DISTINCT FROM` | Refused. For a read predicate, compare the decimal column with a checked int32 computation in an ordinary comparison. |
+| Mixed decimal predicates in a write filter or nested read, and decimal `CASE` in a read filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
 | PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
 | A flat include with a per-parent limit | Refused. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |
+| Computed UPDATE assignments | Supports addition, subtraction and multiplication with exact decimals and checked int32 operands, and typed text `lower`, `upper` and `coalesce`. A decimal operation can take a declared `smallint` column directly or an int32 result from `coalesce`. Use the admitted typed scalar predicates in `CASE` conditions. Each assignment reads the old row. An unused conditional branch can raise an error on one engine only. |
 | Ordered programs with scalar bindings | Run the statements in one transaction through the `orm.nql` tag. Use named columns for a consumed write result. A later statement can read captured columns or use them in `WHERE IN`. A read captured before a write keeps its earlier values. |
 | Writes from query sources and `WITH` or set results after a write | Refused before execution. |
 | Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
@@ -1757,7 +1758,7 @@ WHERE products.sku = $2
 ```
 </details>
 
-An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. Text in single quotes is always a string value, never a column: `salary + '5'` adds 5, and `salary + bonus` (no quotes) adds the column `bonus`. Computed assignments in NQL are not yet available on SQLite.
+An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. PostgreSQL infers the numeric type of the string in `salary + '5'`, while `salary + bonus` adds the column `bonus`. In SQLite UPDATE assignments, use `+`, `-`, and `*` with exact decimal and int32 operands, and `lower`, `upper`, or compatible `coalesce` for text. Use integer literals or integer parameters for SQLite int32 arithmetic. SQLite applies a declared destination scale after computing the expression.
 
 ```nql
 update products set price = price * 1.1, name = upper(name) where stock > 0!

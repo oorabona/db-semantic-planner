@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
 	andExpr,
 	binaryExpr,
@@ -37,10 +38,11 @@ function assignmentCall(
 	]);
 }
 
-function assignBatchColumn(
+export function assignSqliteColumn(
 	target: ColumnIR,
 	source: ColumnIR,
 	value: SqlNode,
+	operation: 'batch' | 'update' = 'batch',
 ): SqlNode {
 	const from = classifySqliteColumn(source);
 	const to = classifySqliteColumn(target);
@@ -55,16 +57,18 @@ function assignBatchColumn(
 			!integerToFloat &&
 			!dateToTimestamp &&
 			!jsonToJsonb) ||
-		from.kind === 'list'
+		(from.kind === 'list' &&
+			(operation === 'batch' || !isDeepStrictEqual(from, to)))
 	) {
 		throw new InvalidOperationError(
-			'SQLite batch assignment',
+			operation === 'batch' ? 'SQLite batch assignment' : 'SQLite assignment',
 			`Column "${target.name}" expects ${sqliteColumnDeclaration(target)}. Select a value in that type.`,
 		);
 	}
 	const generated =
 		target.autoIncrement === true || target.identity !== undefined;
-	const requiresValue = generated || !target.nullable;
+	const requiresValue =
+		generated || (operation === 'batch' && !target.nullable);
 	const needsAssignment =
 		from.kind !== to.kind ||
 		(from.kind === 'text' &&
@@ -196,7 +200,7 @@ export function lowerSqliteWriteSource(
 				'Select named source columns explicitly.',
 			);
 		const reference = sqlColumnRef(queryLocal(source.output), input);
-		const assignment = assignBatchColumn(column, source.column, reference);
+		const assignment = assignSqliteColumn(column, source.column, reference);
 		transformed ||= reference !== assignment;
 		return sqlResTarget(assignment, queryLocal(column.name));
 	});

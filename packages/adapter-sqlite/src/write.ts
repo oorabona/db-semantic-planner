@@ -26,6 +26,7 @@ import {
 	type InsertSelectIntent,
 	type ModelIR,
 	type PlanReport,
+	REF_BRAND,
 	type TableIR,
 	type UpdateIntent,
 	type UpsertIntent,
@@ -34,11 +35,13 @@ import {
 import { isIssuedValue, issuedValueMark } from '@dbsp/types/internal';
 import { compileSqliteUpdateRange } from './batch.js';
 import { lowerSqliteWriteSource } from './batch-write.js';
+import { lowerSqliteUpdateAssignment } from './computed-update.js';
 import { foldSqliteIdentifier } from './names.js';
 import {
 	deferredWrite,
 	prepareSqliteNamedReads,
 	sqliteMutationCompiler,
+	validateSqliteUpdateAssignment,
 } from './query.js';
 import type { SqliteReadProjection } from './read.js';
 import { checkSqliteAssignment, checkSqliteExpressions } from './refusals.js';
@@ -76,7 +79,11 @@ function writeColumn(
 	return column;
 }
 
-function encodeAssignment(column: ColumnIR, value: unknown): unknown {
+function encodeAssignment(
+	column: ColumnIR,
+	value: unknown,
+	computedUpdate = false,
+): unknown {
 	const input = unwrapIssuedParamIntent(value);
 	if (input !== value || (!isIssuedValue(value) && !isSqlRaw(value)))
 		return encodeSqliteValue(column, input ?? null);
@@ -92,7 +99,10 @@ function encodeAssignment(column: ColumnIR, value: unknown): unknown {
 		) {
 			return sql(renderDefault({ ...column, default: 'now()' }));
 		}
+		if (computedUpdate) return value;
 	}
+	if (computedUpdate && issuedValueMark(value, REF_BRAND) === 'ref')
+		return value;
 	throw new InvalidOperationError(
 		'SQLite assignment',
 		"Supply a value or use fn('now') for a timestamp column.",
@@ -104,6 +114,7 @@ function encodeRow(
 	table: TableIR,
 	row: WriteRow,
 	columns: readonly string[],
+	computedUpdate = false,
 ): WriteRow {
 	return Object.fromEntries(
 		columns.map((name) => [
@@ -111,6 +122,7 @@ function encodeRow(
 			encodeAssignment(
 				writeColumn(table, name, operation),
 				readMutationCell(row, name, operation),
+				computedUpdate,
 			),
 		]),
 	);
@@ -469,10 +481,28 @@ export function compileSqliteWrite(
 			query = compileUpdate(
 				{
 					...intent,
-					set: encodeRow('update', table, intent.set, Object.keys(intent.set)),
+					set: encodeRow(
+						'update',
+						table,
+						intent.set,
+						Object.keys(intent.set),
+						true,
+					),
 				},
 				options,
 				deps,
+				{
+					validate: (expression, root) =>
+						validateSqliteUpdateAssignment(expression, root, table),
+					lower: (name, expression, parameters) =>
+						lowerSqliteUpdateAssignment(
+							writeColumn(table, name, 'update'),
+							expression,
+							(field) => ({ column: writeColumn(table, field, 'update') }),
+							table.name,
+							parameters,
+						),
+				},
 			);
 			break;
 		case 'delete':
