@@ -72,11 +72,22 @@ type MigrateFailure = {
 	readonly error: string;
 	readonly code?: string;
 	readonly address?: MigrationRefusal['address'];
+	readonly hint?: string;
 	readonly cleanupError?: string;
 	readonly result?: MigrateSuccess;
 };
 
 type SqliteMigrateResult = MigrateSuccess | MigrateFailure;
+
+const migrationProgramHint =
+	'For changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.';
+
+const migrationProgramRefusals = new Set([
+	'unsupported-change',
+	'table-rebuild-required',
+	'destructive-plan-not-accepted',
+	'migration-failed',
+]);
 
 function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -161,6 +172,10 @@ export async function runSqliteMigrate(
 			error: message(error),
 			...(code !== undefined && { code }),
 			...(refusal?.address !== undefined && { address: refusal.address }),
+			...(refusal &&
+				migrationProgramRefusals.has(refusal.code) && {
+					hint: migrationProgramHint,
+				}),
 		};
 	}
 	try {
@@ -180,17 +195,24 @@ export async function runSqliteMigrate(
 	return result;
 }
 
+/** Reserve stdout for the action's report while loading and running project code. */
+export async function runSqliteMigrateForJson(
+	...args: Parameters<typeof runSqliteMigrate>
+): Promise<SqliteMigrateResult> {
+	const write = process.stdout.write;
+	process.stdout.write = process.stderr.write.bind(process.stderr);
+	try {
+		return await runSqliteMigrate(...args);
+	} finally {
+		process.stdout.write = write;
+	}
+}
+
 export function formatSqliteMigrateHuman(result: SqliteMigrateResult): string {
 	const lines = [`SQLite migration: ${result.outcome}`];
 	if (result.outcome === 'failed') {
 		lines.push(result.code ? `${result.code}: ${result.error}` : result.error);
-		if (
-			result.code === 'destructive-plan-not-accepted' ||
-			result.code === 'unsupported-change'
-		)
-			lines.push(
-				'For changes that require explicit allowances, use migrateSqlite from @dbsp/adapter-sqlite.',
-			);
+		if (result.hint !== undefined) lines.push(result.hint);
 		if (result.cleanupError !== undefined)
 			lines.push(`Connection cleanup failed: ${result.cleanupError}`);
 		return [

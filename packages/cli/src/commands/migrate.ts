@@ -20,6 +20,7 @@ import { type LoadedSchema, loadSchema } from '../utils/schema-loader.js';
 import {
 	formatSqliteMigrateHuman,
 	runSqliteMigrate,
+	runSqliteMigrateForJson,
 } from './sqlite-migrate.js';
 
 export type MigrateFormat = 'text' | 'json';
@@ -555,12 +556,14 @@ export const migrateCommand = new Command('migrate')
 			const sqlitePath = sqliteDatabasePath(options.db);
 			if (sqlitePath !== undefined) {
 				const { schema, ...migrationOptions } = options;
-				const result = await runSqliteMigrate(sqlitePath, schemaFile, {
+				const json = options.format === 'json';
+				const run = json ? runSqliteMigrateForJson : runSqliteMigrate;
+				const result = await run(sqlitePath, schemaFile, {
 					...migrationOptions,
 					...(schema !== undefined &&
 						command.getOptionValueSource('schema') !== 'default' && { schema }),
 				});
-				if (options.format === 'json') printCliJson(result);
+				if (json) printCliJson(result);
 				else if (result.outcome === 'failed')
 					console.error(formatSqliteMigrateHuman(result));
 				else console.log(formatSqliteMigrateHuman(result));

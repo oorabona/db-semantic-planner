@@ -2466,6 +2466,7 @@ export default schema({ employees: { id: { type: 'integer', primaryKey: true }, 
 			address: { table: 'employees', object: 'office' },
 			error:
 				'To remove SQLite column "office", name it in allowDropColumns. To keep it, declare it in the target schema.',
+			hint: 'For changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.',
 		};
 		for (const mode of ['--check', '--apply'])
 			expect(sqliteMigrate(directory, file, 'base.ts', 1, mode)).toStrictEqual(
@@ -2486,6 +2487,57 @@ export default schema({ employees: { id: { type: 'integer', primaryKey: true }, 
 		expect(await readFile(receiptPath, 'utf8')).toBe(
 			'ro: read-only\nclosed\nrw\nclosed\nro: read-only\nclosed\nrw\nclosed\nro: read-only\nclosed\nrw\nclosed\n',
 		);
+		await writeFile(
+			join(directory, 'logging.ts'),
+			`console.log('schema diagnostic'); process.stdout.write('direct schema diagnostic\\n');\n${officeDefinition}`,
+		);
+		const logged = execute(directory, [
+			'migrate',
+			'logging.ts',
+			'--db',
+			`sqlite:${file}`,
+			'--check',
+			'--format',
+			'json',
+		]);
+		expect([logged.status, logged.stderr]).toStrictEqual([
+			0,
+			'schema diagnostic\ndirect schema diagnostic\n',
+		]);
+		expect(JSON.parse(logged.stdout)).toStrictEqual(clean);
+	}, 120_000);
+
+	it('names the migration API if a foreign-key failure needs a transactional application step', async () => {
+		const directory = await project();
+		const tables =
+			"{ Teams: { id: { type: 'integer', primaryKey: true } }, Badges: { id: { type: 'integer', primaryKey: true }, teamId: 'integer' } }";
+		const dsl = (definition: string) =>
+			`import { schema, ref } from '@dbsp/core'; export default schema(${definition});`;
+		await writeFile(join(directory, 'base.ts'), dsl(tables));
+		await writeFile(
+			join(directory, 'with-key.ts'),
+			dsl(tables.replace("teamId: 'integer'", "teamId: ref('Teams')")),
+		);
+		sqliteMigrate(directory, 'team.db', 'base.ts', 0, '--apply');
+		sqliteFile(
+			directory,
+			'team.db',
+			'INSERT INTO Teams VALUES (1); INSERT INTO Badges VALUES (7, 9);',
+		);
+		const before = await readFile(join(directory, 'team.db'));
+		const failed = execute(directory, [
+			'migrate',
+			'with-key.ts',
+			'--db',
+			'sqlite:team.db',
+			'--apply',
+		]);
+		expect([failed.status, failed.stdout, failed.stderr]).toStrictEqual([
+			1,
+			'',
+			'SQLite migration: failed\nmigration-failed: Foreign-key check failed on SQLite table "Badges" (foreign key 0 referencing "Teams"). Write the child effects explicitly before commit.\nFor changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.\n',
+		]);
+		expect(await readFile(join(directory, 'team.db'))).toStrictEqual(before);
 	}, 120_000);
 
 	it('refuses invalid SQLite migration options and paths before opening or creating a file', async () => {
