@@ -129,7 +129,7 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | Decimal arithmetic in a read, and mixed decimal predicates with a bare int32 field or `IS DISTINCT FROM` | Refused. For a read predicate, compare the decimal column with a checked int32 computation in an ordinary comparison. |
 | Mixed decimal predicates in a write filter or nested read, and decimal `CASE` in a read filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
 | PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
-| A flat include with a per-parent limit | Refused. |
+| A flat include with a per-parent limit | Supports direct relations to targets with declared non-null primary keys, including direct hops along a nested path. A parent without a selected child has null child fields. A query with `WITH` needs a separate read for this include. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Select the relation key before `bind`. A scalar uses its dotted label or explicit alias. A supported non-recursive `relation.*` retains its named object or array. For bound recursion, select a scalar such as `allReports.name`. Scalar arrays support text, UUID, Boolean and 16- or 32-bit integer fields. If a target has a default filter, use a supported nested include and project the field in the application. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. An INSERT uses live defaults for omitted fields. Use the same fields in every UPSERT row. A final `select` returns the declared columns. |
@@ -649,7 +649,7 @@ Each customer row contains an `orders_json` array with all their orders as neste
 
 ### flat output
 
-When you need denormalized rows (for CSV export, spreadsheets, or tools that don't handle nested JSON), append `| flat`. Flat output honours relation hints and applicable defaults of `join` or `lateral`, refuses `json_agg` or `cte` hints, and skips defaults of `json_agg`, `cte`, or `auto`. Without an applicable override, it selects `lateral` for direct or nested per-parent limits and `join` otherwise. A selected `join` with limits or a dialect without required lateral support fails planning. Selected strategies remain subject to existing operation constraints. See [result hydration](../guide/result-hydration.md) for the full strategy contract. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
+When you need denormalized rows (for CSV export, spreadsheets, or tools that don't handle nested JSON), append `| flat`. Flat output honours relation hints and applicable defaults of `join` or `lateral`, refuses `json_agg` or `cte` hints, and skips defaults of `json_agg`, `cte`, or `auto`. Without an applicable override, it selects `lateral` for direct or nested per-parent limits and `join` otherwise. A selected `join` with limits fails planning. See [Per-Include LIMIT](#per-include-limit-lateral) for how adapters implement `lateral` and [result hydration](../guide/result-hydration.md) for the full strategy contract. For every non-recursive include, explicit `include.join` takes precedence, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then shape selection; explicit join conflicts with concrete hints other than `join` (`json_agg`, `lateral`, `cte`) and is refused, while a plan-level default only fills the gap.
 
 ```nql
 categories | select *, products.* | flat
@@ -676,7 +676,7 @@ SELECT categories.*, products.id AS "products.id", products.sku AS "products.sku
 
 *Schema: iam*
 
-To limit the number of related rows *per parent*, use `| limit relation N`. This forces a LATERAL subquery — PostgreSQL's way of saying "for each parent row, run this subquery with a LIMIT".
+To limit related rows *per parent*, use `| limit relation N`. PostgreSQL uses a LATERAL subquery. SQLite selects the ordered target primary keys for each parent and joins the matching rows. The outer `| order by` orders the returned rows.
 
 ```nql
 users | select *, userRoles.* | limit userRoles 2
@@ -2328,7 +2328,7 @@ AND EXISTS (
 
 ### Per-Include LIMIT
 
-Limit the number of related rows *per parent row*. This forces the LATERAL strategy (see [Per-Include LIMIT (LATERAL)](#per-include-limit-lateral) above).
+Limit the number of related rows *per parent row*. The [per-include limit](#per-include-limit-lateral) returns flat rows on PostgreSQL and on supported SQLite relations.
 
 ```nql
 users | select *, userRoles.* | limit userRoles 2
@@ -2341,7 +2341,9 @@ SELECT users.*, "userRoles_lat_0".id AS "userRoles.id", "userRoles_lat_0".user_i
 ```
 </details>
 
-Supports dotted paths for nested relations — all ancestors in the path are automatically switched to LATERAL:
+Use a dotted path to limit a nested relation for each of its immediate parents. Each hop keeps the enclosing row if no related row is selected.
+
+On SQLite, a direct child under a limited flat include can remain unbounded, including when its relation has a `lateral` hint.
 
 ```nql
 users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1
@@ -2492,7 +2494,7 @@ table                              -- table scan
   | order by <col> [asc|desc]      -- sort results
   | limit N                        -- top-N rows
   | offset N                       -- skip rows
-  | limit <relation> N             -- per-include limit (LATERAL)
+  | limit <relation> N             -- per-include limit in flat output
   | select distinct                -- deduplicate rows
   | bind <name>                    -- capture result as CTE
   | for update [skip locked|nowait] -- row-level lock (E15)
@@ -2558,8 +2560,8 @@ On PostgreSQL, the example compiles to `INSERT INTO table (a, b) VALUES ($1, DEF
 | Output mode or operation | Trigger | Resolved SQL pattern |
 |----------|---------|-------------|
 | json_agg | `select *, rel.*` (default) | Correlated subquery with `json_agg` |
-| flat | `\| flat` | `join` (JOIN), or `lateral` (LEFT JOIN LATERAL) with a per-relation limit |
-| LATERAL | `\| limit rel N` | LEFT JOIN LATERAL with LIMIT |
+| flat | `\| flat` | `join`, or `lateral` with a per-relation limit |
+| LATERAL | `\| limit rel N` | Selects at most N related rows for each parent |
 | CTE | Recursive pseudo-columns | Correlated scalar WITH RECURSIVE JSON aggregate; one root row |
 
 ### Hierarchy Pseudo-Columns

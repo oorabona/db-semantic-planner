@@ -9,7 +9,7 @@ import type {
 	CursorReadSlot,
 	getTrustedNqlRelationFilterFields,
 } from '@dbsp/types/internal';
-import type { Node } from '@pgsql/types';
+import type { Node, SelectStmt } from '@pgsql/types';
 import { deparseQuoted } from './deparse.js';
 
 type BindValue = (value: unknown) => Node;
@@ -87,6 +87,14 @@ export interface CompilerDialect {
 		order: Node,
 		column: ColumnIR | undefined,
 	) => Node;
+	readonly includeFlat?: {
+		readonly order: IncludeJsonDialect['order'];
+		readonly join: (
+			selection: SelectStmt,
+			alias: string,
+			identity: readonly { readonly inner: Node; readonly outer: Node }[],
+		) => Node;
+	};
 	readonly recursiveIncludeCycle?: {
 		readonly seed: (key: Node, root?: Node) => Node;
 		readonly append: (visited: Node, key: Node) => Node;

@@ -42,6 +42,7 @@ import {
 	literal,
 	lt,
 	lte,
+	ModelIRImpl,
 	max,
 	min,
 	neq,
@@ -11807,6 +11808,315 @@ it('matches declared flat joins and direct relation filters on both databases', 
 	for (const query of [pgExists, liteExists]) {
 		expect(await query.all()).toEqual([{ id: 1 }]);
 	}
+});
+
+it('limits flat include rows per parent across direct and nested NQL paths', async () => {
+	const definition = schema(
+		{
+			users: { id: { type: 'integer', primaryKey: true } },
+			roles: {
+				id: { type: 'integer', primaryKey: true },
+				title: 'text',
+				active: 'boolean',
+			},
+			userRoles: {
+				id: { type: 'integer', primaryKey: true },
+				revision: { type: 'integer', primaryKey: true },
+				userId: ref('users', { as: 'user', inverse: 'userRoles' }),
+				roleId: ref('roles', { as: 'role' }),
+			},
+		},
+		undefined,
+		{
+			defaultFilters: {
+				roles: eq('active', true),
+				userRoles: op('+', 'revision', literal(1)).gt(1),
+			},
+		},
+	);
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `CREATE TEMP TABLE users (id INTEGER PRIMARY KEY);
+		CREATE TEMP TABLE roles (id INTEGER PRIMARY KEY, title TEXT NOT NULL, active BOOLEAN NOT NULL);
+		CREATE TEMP TABLE "userRoles" (id INTEGER NOT NULL, revision INTEGER NOT NULL,
+			"userId" INTEGER NOT NULL, "roleId" INTEGER NOT NULL, PRIMARY KEY (id, revision));
+		INSERT INTO users VALUES (1), (2), (3);
+		INSERT INTO roles VALUES (1, 'Engineer', true), (2, 'Former engineer', false);
+		INSERT INTO "userRoles" VALUES (7, 0, 1, 1), (7, 1, 1, 1), (7, 2, 1, 2), (7, 3, 1, 1), (8, 1, 3, 1);`;
+	await client.query(setup);
+	database.exec(setup.replaceAll('TEMP ', ''));
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const pgFields =
+		'SELECT users.id, "userRoles_lat_0".id AS "userRoles.id", "userRoles_lat_0".revision AS "userRoles.revision", "userRoles_lat_0"."userId" AS "userRoles.userId", "userRoles_lat_0"."roleId" AS "userRoles.roleId"';
+	const sqliteFields =
+		'SELECT "users"."id", "userRoles_lat_0"."id" AS "userRoles.id", "userRoles_lat_0"."revision" AS "userRoles.revision", "userRoles_lat_0"."userId" AS "userRoles.userId", "userRoles_lat_0"."roleId" AS "userRoles.roleId"';
+	const pgRoleFields =
+		', roles_lat_1.id AS "userRoles.role.id", roles_lat_1.title AS "userRoles.role.title", roles_lat_1.active AS "userRoles.role.active"';
+	const sqliteRoleFields =
+		', "roles_lat_1"."id" AS "userRoles.role.id", "roles_lat_1"."title" AS "userRoles.role.title", "roles_lat_1"."active" AS "userRoles.role.active"';
+	const pgMemberships =
+		'FROM pg_temp.users LEFT JOIN LATERAL (SELECT "userRoles_inner_0".id, "userRoles_inner_0".revision, "userRoles_inner_0"."userId", "userRoles_inner_0"."roleId" FROM pg_temp."userRoles" AS "userRoles_inner_0" WHERE "userRoles_inner_0"."userId" = users.id AND ("userRoles_inner_0".revision + 1) > $1';
+	const sqliteMemberships =
+		'FROM "main"."users" LEFT JOIN "main"."userRoles" AS "userRoles_lat_0" ON ("userRoles_lat_0"."id", "userRoles_lat_0"."revision") IN (SELECT "userRoles_inner_0"."id", "userRoles_inner_0"."revision" FROM "main"."userRoles" AS "userRoles_inner_0" WHERE "userRoles_inner_0"."userId" = "users"."id" AND "dbsp_int32_result"("userRoles_inner_0"."revision" + 1) > $1';
+	const pgLimit =
+		' ORDER BY "userRoles_inner_0".id ASC NULLS LAST, "userRoles_inner_0".revision ASC NULLS LAST LIMIT';
+	const sqliteLimit =
+		' ORDER BY "userRoles_inner_0"."id" ASC NULLS LAST, "userRoles_inner_0"."revision" ASC NULLS LAST LIMIT';
+	const pgRoles =
+		'LEFT JOIN LATERAL (SELECT roles_inner_1.id, roles_inner_1.title, roles_inner_1.active FROM pg_temp.roles AS roles_inner_1 WHERE roles_inner_1.id = "userRoles_lat_0"."roleId" AND roles_inner_1.active = $2 ORDER BY roles_inner_1.id ASC NULLS LAST LIMIT 1) AS roles_lat_1 ON true';
+	const sqliteRoles =
+		'LEFT JOIN "main"."roles" AS "roles_lat_1" ON "roles_lat_1"."id" IN (SELECT "roles_inner_1"."id" FROM "main"."roles" AS "roles_inner_1" WHERE "roles_inner_1"."id" = "userRoles_lat_0"."roleId" AND "roles_inner_1"."active" = $2 ORDER BY "roles_inner_1"."id" ASC NULLS LAST LIMIT 1)';
+	const absence = {
+		'userRoles.id': null,
+		'userRoles.revision': null,
+		'userRoles.userId': null,
+		'userRoles.roleId': null,
+	};
+	const noRole = {
+		'userRoles.role.id': null,
+		'userRoles.role.title': null,
+		'userRoles.role.active': null,
+	};
+	const engineer = {
+		'userRoles.role.id': 1,
+		'userRoles.role.title': 'Engineer',
+		'userRoles.role.active': true,
+	};
+	const first = {
+		id: 1,
+		'userRoles.id': 7,
+		'userRoles.revision': 1,
+		'userRoles.userId': 1,
+		'userRoles.roleId': 1,
+		...engineer,
+	};
+	const second = {
+		id: 1,
+		'userRoles.id': 7,
+		'userRoles.revision': 2,
+		'userRoles.userId': 1,
+		'userRoles.roleId': 2,
+		...noRole,
+	};
+	const third = {
+		id: 1,
+		'userRoles.id': 7,
+		'userRoles.revision': 3,
+		'userRoles.userId': 1,
+		'userRoles.roleId': 1,
+		...engineer,
+	};
+	const empty = { id: 2, ...absence, ...noRole };
+	const anotherParent = {
+		id: 3,
+		'userRoles.id': 8,
+		'userRoles.revision': 1,
+		'userRoles.userId': 3,
+		'userRoles.roleId': 1,
+		...engineer,
+	};
+	type FlatRow = { id: number; 'userRoles.revision': number | null };
+	const cases = [
+		{
+			build: (orm: typeof postgres) =>
+				orm.nql<FlatRow>`users | select id, userRoles.*, userRoles.role.* | limit userRoles 2 | limit userRoles.role 1 | order by id`,
+			pg: [
+				`${pgFields}${pgRoleFields} ${pgMemberships}${pgLimit} 2) AS "userRoles_lat_0" ON true ${pgRoles} ORDER BY users.id ASC`,
+				[1, true],
+			],
+			sqlite: [
+				`${sqliteFields}${sqliteRoleFields} ${sqliteMemberships}${sqliteLimit} 2) ${sqliteRoles} ORDER BY "users"."id" ASC NULLS LAST`,
+				[1n, 1n],
+			],
+			rootOrder: [1, 1, 2, 3],
+			rows: [first, second, empty, anotherParent],
+		},
+		{
+			build: (orm: typeof postgres) =>
+				orm.nql<FlatRow>`users | select id, userRoles.*, userRoles.role.* | limit userRoles.role 1 | order by id`,
+			pg: [
+				`${pgFields}${pgRoleFields} ${pgMemberships}) AS "userRoles_lat_0" ON true ${pgRoles} ORDER BY users.id ASC`,
+				[1, true],
+			],
+			sqlite: [
+				`${sqliteFields}${sqliteRoleFields} ${sqliteMemberships}) ${sqliteRoles} ORDER BY "users"."id" ASC NULLS LAST`,
+				[1n, 1n],
+			],
+			rootOrder: [1, 1, 1, 2, 3],
+			rows: [first, second, third, empty, anotherParent],
+		},
+		{
+			build: (orm: typeof postgres) =>
+				orm.nql<FlatRow>`users | select id, userRoles.* | limit userRoles 0 | order by id`,
+			pg: [
+				`${pgFields} ${pgMemberships}${pgLimit} 0) AS "userRoles_lat_0" ON true ORDER BY users.id ASC`,
+				[1],
+			],
+			sqlite: [
+				`${sqliteFields} ${sqliteMemberships}${sqliteLimit} 0) ORDER BY "users"."id" ASC NULLS LAST`,
+				[1n],
+			],
+			rootOrder: [1, 2, 3],
+			rows: [
+				{ id: 1, ...absence },
+				{ id: 2, ...absence },
+				{ id: 3, ...absence },
+			],
+		},
+	];
+	for (const { build, pg, sqlite: lite, rootOrder, rows } of cases) {
+		for (const [orm, expected] of [
+			[postgres, pg],
+			[sqlite, lite],
+		] as const) {
+			const query = build(orm);
+			const result = await query.all();
+			expect(result.map(({ id }) => id)).toStrictEqual(rootOrder);
+			expect(
+				[...result].sort(
+					(left, right) =>
+						left.id - right.id ||
+						(left['userRoles.revision'] ?? 0) -
+							(right['userRoles.revision'] ?? 0),
+				),
+			).toStrictEqual(rows);
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual(expected);
+		}
+	}
+	const hinted = new ModelIRImpl(
+		new Map(definition.model.tables),
+		new Map(
+			Array.from(definition.model.relations, ([name, relation]) => [
+				name,
+				name === 'users.userRoles'
+					? { ...relation, includeStrategy: 'lateral' as const }
+					: relation,
+			]),
+		),
+	);
+	const withHint = createOrm({
+		model: hinted,
+		adapter: createSqliteAdapter(database),
+	});
+	expect(() =>
+		withHint.nql`users | select id, userRoles.* | flat`.dump(),
+	).toThrow('Use a JOIN include for an unbounded flat relation.');
+	const overflow = 'UPDATE "userRoles" SET revision = 2147483647 WHERE id = 8';
+	await client.query(overflow);
+	database.exec(overflow);
+	for (const orm of [postgres, sqlite]) {
+		await expect(
+			orm.nql`users | select id, userRoles.* | limit userRoles 2`.all(),
+		).rejects.toThrow('integer out of range');
+	}
+});
+
+it('limits a flat include with composite correlation and scalar decimal identity', async () => {
+	const definition = schema(
+		{
+			projects: {
+				accountId: { type: 'integer', primaryKey: true },
+				projectId: { type: 'integer', primaryKey: true },
+			},
+			tasks: {
+				id: { type: 'decimal', dbType: 'numeric(8,2)', primaryKey: true },
+				accountId: 'integer',
+				projectId: 'integer',
+				label: 'text',
+			},
+		},
+		{
+			tasks: {
+				foreignKeys: [
+					ref('projects', {
+						columns: ['accountId', 'projectId'],
+						references: ['accountId', 'projectId'],
+						inverse: 'tasks',
+					}),
+				],
+			},
+		},
+	);
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `CREATE TEMP TABLE projects ("accountId" INTEGER NOT NULL, "projectId" INTEGER NOT NULL, PRIMARY KEY ("accountId", "projectId"));
+		CREATE TEMP TABLE tasks (id NUMERIC(8,2) PRIMARY KEY NOT NULL, "accountId" INTEGER NOT NULL, "projectId" INTEGER NOT NULL, label TEXT NOT NULL, FOREIGN KEY ("accountId", "projectId") REFERENCES projects("accountId", "projectId"));
+		INSERT INTO projects VALUES (1, 1), (1, 2);
+		INSERT INTO tasks VALUES ('2.00', 1, 1, 'two'), ('10.00', 1, 1, 'ten'), ('1.00', 1, 2, 'one');`;
+	await client.query(setup);
+	database.exec(setup.replaceAll('TEMP ', '').replace('NUMERIC(8,2)', 'TEXT'));
+	const key = '"tasks_inner_0"."id"';
+	const sign = `"substr"(${key}, 1, 1) <> '-'`;
+	const magnitude = `"printf"('%06d', "instr"("ltrim"(${key}, '-') || '.', '.')) || "rtrim"("replace"("ltrim"(${key}, '-'), '.', ''), '0')`;
+	const postgres =
+		'SELECT projects."projectId", tasks_lat_0.label AS selected FROM pg_temp.projects LEFT JOIN LATERAL (SELECT tasks_inner_0.label FROM pg_temp.tasks AS tasks_inner_0 WHERE tasks_inner_0."accountId" = projects."accountId" AND tasks_inner_0."projectId" = projects."projectId" ORDER BY tasks_inner_0.id ASC NULLS LAST LIMIT 1) AS tasks_lat_0 ON true ORDER BY projects."projectId" DESC';
+	const sqlite = `SELECT "projects"."projectId", "tasks_lat_0"."label" AS "selected" FROM "main"."projects" LEFT JOIN "main"."tasks" AS "tasks_lat_0" ON "tasks_lat_0"."id" IN (SELECT ${key} FROM "main"."tasks" AS "tasks_inner_0" WHERE "tasks_inner_0"."accountId" = "projects"."accountId" AND "tasks_inner_0"."projectId" = "projects"."projectId" ORDER BY ${sign} ASC NULLS LAST, "iif"(NOT (${sign}), ${magnitude}, NULL) DESC NULLS LAST, "iif"(${sign}, ${magnitude}, NULL) ASC NULLS LAST LIMIT 1) ORDER BY "projects"."projectId" DESC NULLS FIRST`;
+	for (const [adapter, expectedSql] of [
+		[
+			createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+			postgres,
+		],
+		[createSqliteAdapter(database), sqlite],
+	] as const) {
+		const orm = createOrm({ schema: definition, adapter });
+		const query = orm.nql`projects | select projectId, tasks.label as selected | limit tasks 1 | order by projectId desc`;
+		expect(await query.all()).toStrictEqual([
+			{ projectId: 2, selected: 'one' },
+			{ projectId: 1, selected: 'two' },
+		]);
+		const { sql, params } = query.dump();
+		expect([sql, params]).toStrictEqual([expectedSql, []]);
+	}
+});
+
+it('refuses a nullable component of a SQLite flat include key before preparing SQL', async () => {
+	const definition = schema({
+		parents: { id: { type: 'integer', primaryKey: true } },
+		children: {
+			id: { type: 'integer', primaryKey: true },
+			revision: { type: 'integer', primaryKey: true, nullable: true },
+			parentId: ref('parents', { inverse: 'children' }),
+			label: 'text',
+		},
+	});
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE parents (id INTEGER PRIMARY KEY);
+		CREATE TABLE children (id INTEGER NOT NULL, revision INTEGER, "parentId" INTEGER NOT NULL REFERENCES parents(id), label TEXT NOT NULL, PRIMARY KEY (id, revision));
+		INSERT INTO parents VALUES (1);
+		INSERT INTO children VALUES (7, NULL, 1, 'selected');`);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	expect(await orm.nql`parents | select id, children.*`.all()).toStrictEqual([
+		{
+			id: 1,
+			children: [{ id: 7, revision: null, parentId: 1, label: 'selected' }],
+		},
+	]);
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		orm.nql`parents | select id, children.* | limit children 1`.all(),
+	).rejects.toThrow(
+		'Declare a non-null primary key on the direct target or use a separate typed SELECT',
+	);
+	expect(prepare).not.toHaveBeenCalled();
 });
 
 it('matches nested membership and correlated presence on both databases', async () => {
