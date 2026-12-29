@@ -2114,14 +2114,14 @@ try {
 | Proxy/compile-only adapter | PostgreSQL compile-only and proxy surfaces | `createSqliteCompileOnlyAdapter()` generates SQL and binds offline | Compile-only available |
 | `orm.sql()` raw SQL | Native PostgreSQL SQL, parameters and explicit outputs | Native SQLite SQL with `?` or `?NNN` binds, native rows and the ORM transaction queue | Available outside managed migrations |
 | Typed `.stream()` | PostgreSQL cursor/FETCH and checked transaction cleanup | Statement iterator with bounded pulls, positional decoding and cancellation between native steps | Available for admitted reads |
-| Raw SQL streaming | PostgreSQL raw cursor/stream path | Iterator ownership and cancellation on the managed SQLite handle | Refused |
+| Raw SQL streaming | PostgreSQL raw cursor/stream path | Read the complete raw result with `.all()`. Use typed `.stream()` for supported reads. | No raw stream API |
 
 ### Command line
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
 | CLI generation, drift checks and migration commands | PostgreSQL-oriented dbsp CLI using public adapter/schema APIs | `generate ddl --dialect sqlite`, `verify --db sqlite:<path>`, `introspect --db sqlite:<path>` and `migrate --db sqlite:<path>` use the linked private adapter. | Generation, verification, introspection and migration available |
-| CLI export/import and REPL `COPY` | PostgreSQL `COPY`, CLI export and REPL execution | Validated file export/import using typed SQLite statements and a format parser. No PostgreSQL server `COPY` transport | Separate tool |
+| CLI export/import and REPL `COPY` | PostgreSQL `COPY`, CLI export and REPL execution | Use the native SQLite shell for file import and export. | No SQLite `COPY` command |
 
 ### PostgreSQL features and SQLite alternatives
 
