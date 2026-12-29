@@ -857,7 +857,8 @@ Schema generation, migrations and typed storage work without loading
 sqlite-vec. Typed writes take dense numeric arrays of the declared length with
 finite float32 values. Typed reads return number arrays, with `null` for SQL
 `NULL`. Schema inference uses the existing JSON type. Supply finite float32
-values when writing BLOBs through native SQL.
+values when writing BLOBs through native SQL. Use `values()` for multiple
+vectors supplied by the application.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';
@@ -909,11 +910,21 @@ runs after two warmups, including result decoding and SQLite worker transport.
 
 | Node.js | SQLite 3.54.1 with sqlite-vec 0.1.9 | PostgreSQL 18.7 with pgvector 0.8.7 |
 | --- | ---: | ---: |
-| 24.22.3 | 123 ms | 56 ms |
-| 26.15.1 | 145 ms | 61 ms |
+| 24.22.3 | 131 ms | 101 ms |
+| 26.15.1 | 160 ms | 93 ms |
 
 Both plans scanned the rows and sorted the candidates. The 20 ordered IDs
 matched exactly and the largest paired distance difference was `0.0000054`.
+To reproduce the inputs, number rows from 1 to 100,000 and coordinates from
+1 to 384, and use row 100,001 as the query vector.
+
+```js
+function coordinate(row, dimension) {
+  const first = row * (dimension + 51) * 131 % 104729;
+  const second = (row * row + dimension * dimension * 619) % 130363;
+  return ((row * 65537 + dimension * 17 + first + second) % 8191 - 4095) / 4096;
+}
+```
 
 ## Page a read
 

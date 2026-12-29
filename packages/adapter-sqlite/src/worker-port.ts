@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from 'node:path';
+import { isAbsolute, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type {
@@ -35,19 +35,33 @@ function ownedDatabasePath(path: string): string {
 	return (directory.endsWith('/') ? directory : `${directory}/`) + path;
 }
 
-function ownedExtensionPaths(paths: readonly string[]): readonly string[] {
+export function ownedExtensionPaths(
+	paths: readonly string[],
+	platform = process.platform,
+): readonly string[] {
 	if (!Array.isArray(paths))
 		throw new TypeError('SQLite extensions must be a list of library paths.');
-	return Array.from(paths, (path: unknown) => {
+	return Array.from({ length: paths.length }, (_, index) => {
+		const path: unknown = paths[index];
 		if (
 			typeof path !== 'string' ||
 			!isWellFormedText(path) ||
-			!isAbsolute(path) ||
-			(process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(path))
+			!(platform === 'win32'
+				? isWindowsLibraryPath(path)
+				: posix.isAbsolute(path))
 		)
 			throw new TypeError('Use absolute local paths for SQLite extensions.');
 		return path;
 	});
+}
+
+function isWindowsLibraryPath(path: string): boolean {
+	const components = path.slice(3);
+	return (
+		/^[a-z]:[\\/]/i.test(path) &&
+		!/[<>:"|?*]/.test(components) &&
+		![...components].some((character) => character.charCodeAt(0) < 32)
+	);
 }
 
 function pendingOutcome(

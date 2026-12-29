@@ -43,7 +43,8 @@ it('round-trips the SQLite vector declaration, length guard and static defaults'
 			},
 		});
 	const definition = declare([0.123456789, -0.5]);
-	expect(generateDDL(definition.model)).toStrictEqual([
+	const ddl = generateDDL(definition.model);
+	expect(ddl).toStrictEqual([
 		[
 			'CREATE TABLE "main"."vectors" (',
 			'  "id" INT NOT NULL,',
@@ -54,7 +55,10 @@ it('round-trips the SQLite vector declaration, length guard and static defaults'
 			');',
 		].join('\n'),
 	]);
-	await migrateSqlite(database, { schema: definition });
+	for (const statement of ddl)
+		database.exec(
+			statement.replace("X'ead6fc3d000000bf'", "X'EAD6FC3D000000BF'"),
+		);
 	const observed = introspect(database);
 	expect(observed.tables.get('vectors')?.columns[1]).toMatchObject({
 		name: 'embedding',

@@ -161,6 +161,7 @@ export function lowerSqliteWindow(
 			type.kind === 'json' ||
 			type.kind === 'jsonb' ||
 			type.kind === 'list' ||
+			type.kind === 'vector' ||
 			(type.kind === 'decimal' && type.scale === undefined)
 		)
 			invalidWindow(

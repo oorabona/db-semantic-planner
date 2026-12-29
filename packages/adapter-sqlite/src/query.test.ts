@@ -1,6 +1,5 @@
 import { constants, DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
-import { innerProduct } from '@dbsp/adapter-pgsql';
 import {
 	aggOrderBy,
 	and,
@@ -374,7 +373,11 @@ test('refuses unsupported typed SQLite vector distances and preserves native raw
 		documents.columns([l2Distance('embedding', [1]).as('rank')]).all(),
 	).rejects.toThrow('2 finite float32');
 	await expect(
-		documents.columns([innerProduct('embedding', [1, 0]).as('rank')]).all(),
+		documents
+			.columns([
+				op('<#>', 'embedding', cast(param('[1,0]'), 'vector')).as('rank'),
+			])
+			.all(),
 	).rejects.toThrow('innerProduct()');
 	await expect(documents.where(score.lt(0.5)).all()).rejects.toThrow(
 		'Vector distance in this filter',
@@ -382,6 +385,14 @@ test('refuses unsupported typed SQLite vector distances and preserves native raw
 	await expect(
 		documents.columns([count('id').as('n'), score.as('rank')]).all(),
 	).rejects.toThrow('grouped or aggregate read');
+	await expect(
+		documents
+			.columns([
+				'id',
+				rowNumber().partitionBy('embedding').orderBy('id').as('position'),
+			])
+			.all(),
+	).rejects.toThrow('Partition by a scalar column with supported equality');
 	await expect(
 		orm
 			.withCte('given')

@@ -24,6 +24,14 @@ const LOCAL_NOW = "strftime('%Y-%m-%dT%H:%M:%f000','now','localtime')";
 const UUID_V4 =
 	"lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)),2) || '-' || substr('89ab', 1+(random()&3), 1) || substr(hex(randomblob(2)),2) || '-' || hex(randomblob(6)))";
 
+function vectorBlobDefault(literal: unknown, dimensions: number) {
+	if (
+		literal instanceof Uint8Array &&
+		decodeSqliteVector(literal, dimensions) !== undefined
+	)
+		return `X'${Buffer.from(literal).toString('hex')}'`;
+}
+
 export function readDefault(
 	sql: string,
 	type: SqliteColumnType,
@@ -38,6 +46,10 @@ export function readDefault(
 		const value = readExactRealDefault(sql);
 		if (value !== undefined) return value;
 	}
+	if (type.kind === 'vector')
+		return {
+			sql: vectorBlobDefault(keyDefaultLiteral(sql), type.dimensions) ?? sql,
+		};
 	return { sql };
 }
 
@@ -55,12 +67,10 @@ export function renderDefault(
 				? keyDefaultLiteral(value.sql)
 				: value;
 		if (literal === null && nullable) return 'NULL';
-		if (
-			explicitSql &&
-			literal instanceof Uint8Array &&
-			decodeSqliteVector(literal, type.dimensions) !== undefined
-		)
-			return `X'${Buffer.from(literal).toString('hex')}'`;
+		const blob = explicitSql
+			? vectorBlobDefault(literal, type.dimensions)
+			: undefined;
+		if (blob !== undefined) return blob;
 		if (literal === null || explicitSql)
 			throw new TypeError(
 				'Use a fixed vector default, or NULL for a nullable vector column.',

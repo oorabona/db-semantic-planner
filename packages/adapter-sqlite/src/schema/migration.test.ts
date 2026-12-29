@@ -78,6 +78,16 @@ it('preserves rows when SQLite cannot add the missing vector storage guard', asy
 	expect(database.prepare('SELECT id, embedding FROM vectors').all()).toEqual([
 		{ id: 1, embedding: 'unguarded' },
 	]);
+	database.exec("UPDATE vectors SET embedding = X'0000803F000000BF'");
+	await expect(migrateSqlite(database, program)).resolves.toMatchObject({
+		kind: 'applied',
+	});
+	expect(
+		database.prepare('SELECT id, hex(embedding) AS bytes FROM vectors').all(),
+	).toEqual([{ id: 1, bytes: '0000803F000000BF' }]);
+	expect(() =>
+		database.exec("INSERT INTO vectors VALUES (2, X'0000803F')"),
+	).toThrow('CHECK constraint failed: dbsp_embedding_type');
 });
 
 it.each(['direct', 'worker'] as const)(

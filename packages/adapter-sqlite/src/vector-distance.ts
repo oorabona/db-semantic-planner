@@ -153,9 +153,9 @@ export function lowerVectorDistance(
 							expr: {
 								NullTest: { arg: reference, nulltesttype: 'IS_NOT_NULL' },
 							},
-						result: similarity
-							? binaryExpr('-', { A_Const: { ival: { ival: 1 } } }, native)
-							: native,
+							result: similarity
+								? binaryExpr('-', { A_Const: { ival: { ival: 1 } } }, native)
+								: native,
 						},
 					},
 				],

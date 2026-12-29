@@ -46,6 +46,7 @@ import {
 import { openNativeDatabase } from './native-open.js';
 import { assertNativeStreamClose } from './native-stream.js';
 import * as statementExecutor from './statement.js';
+import { ownedExtensionPaths } from './worker-port.js';
 
 const employees = schema({
 	employees: {
@@ -126,6 +127,20 @@ test('loads SQLite libraries during worker startup and leaves their functions av
 		expect(() =>
 			built.createSqliteAdapter(':memory:', { extensions: ['\\vec0.dll'] }),
 		).toThrow('absolute local paths');
+	for (const malformed of [
+		'C:vec0.dll',
+		'\\vec0.dll',
+		'\\\\server\\share\\vec0.dll',
+		'\\\\?\\C:\\SQLite\\vec0.dll',
+		'C:\\SQLite\\vec<0>.dll',
+		'C:\\SQLite\\vec\n0.dll',
+	])
+		expect(() => ownedExtensionPaths([malformed], 'win32')).toThrow(
+			'absolute local paths',
+		);
+	expect(
+		ownedExtensionPaths(['D:/SQLite libraries/vec0.dll'], 'win32'),
+	).toStrictEqual(['D:/SQLite libraries/vec0.dll']);
 });
 
 test('rejects queued writes when a configured SQLite library fails during startup', async () => {
@@ -139,10 +154,10 @@ test('rejects queued writes when a configured SQLite library fails during startu
 			'@dbsp/adapter-sqlite'
 		);
 		const missing = join(directory, 'missing-first-library');
-		const failures = [
-			[getLoadablePath(), missing],
-			[missing, join(directory, 'missing-second-library')],
-		];
+		const other = join(directory, 'missing-second-library');
+		const reversedIterator = [missing, other];
+		reversedIterator[Symbol.iterator] = () => [other, missing].values();
+		const failures = [[getLoadablePath(), missing], reversedIterator];
 		for (const extensions of failures) {
 			const adapter = openOwned(path, { extensions });
 			try {
@@ -191,6 +206,45 @@ test('preserves the cause of missing SQLite vector functions across the worker',
 			adapter.executeRaw('SELECT vec_distance_l2(NULL, NULL)'),
 		).rejects.toMatchObject(cause);
 		await expect(orm.select('documents').all()).resolves.toStrictEqual([]);
+	} finally {
+		await adapter.close();
+	}
+});
+
+test('scores the largest declared SQLite vectors through an owned worker', async () => {
+	const built = await import('@dbsp/adapter-sqlite');
+	const adapter = built.createSqliteAdapter(':memory:', {
+		extensions: [getLoadablePath()],
+	});
+	try {
+		const definition = schema({
+			documents: {
+				id: { type: 'integer', primaryKey: true },
+				embedding: { type: 'json', dbType: 'vector(16000)' },
+			},
+		});
+		await built.migrateSqlite(adapter, { schema: definition });
+		const orm = createOrm({ schema: definition, adapter });
+		const query = new Array<number>(16_000).fill(0);
+		const distant = query.slice();
+		distant[15_999] = 1;
+		await orm
+			.insert('documents')
+			.values([
+				{ id: 1, embedding: query },
+				{ id: 2, embedding: distant },
+			])
+			.execute();
+		expect(
+			await orm
+				.select('documents')
+				.columns(['id', built.l2Distance('embedding', query).as('distance')])
+				.orderBy('distance')
+				.all(),
+		).toStrictEqual([
+			{ id: 1, distance: 0 },
+			{ id: 2, distance: 1 },
+		]);
 	} finally {
 		await adapter.close();
 	}
