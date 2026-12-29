@@ -11793,9 +11793,9 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 		CREATE TEMP TABLE roles (id INTEGER PRIMARY KEY, title TEXT NOT NULL, active BOOLEAN NOT NULL);
 		CREATE TEMP TABLE "userRoles" (id INTEGER NOT NULL, revision INTEGER NOT NULL,
 			"userId" INTEGER NOT NULL, "roleId" INTEGER NOT NULL, PRIMARY KEY (id, revision));
-		INSERT INTO users VALUES (1), (2);
+		INSERT INTO users VALUES (1), (2), (3);
 		INSERT INTO roles VALUES (1, 'Engineer', true), (2, 'Former engineer', false);
-		INSERT INTO "userRoles" VALUES (7, 1, 1, 1), (7, 2, 1, 2), (7, 3, 1, 1);`;
+		INSERT INTO "userRoles" VALUES (7, 1, 1, 1), (7, 2, 1, 2), (7, 3, 1, 1), (8, 1, 3, 1);`;
 	await client.query(setup);
 	database.exec(setup.replaceAll('TEMP ', ''));
 	const postgres = createOrm({
@@ -11870,6 +11870,14 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 		...engineer,
 	};
 	const empty = { id: 2, ...absence, ...noRole };
+	const anotherParent = {
+		id: 3,
+		'userRoles.id': 8,
+		'userRoles.revision': 1,
+		'userRoles.userId': 3,
+		'userRoles.roleId': 1,
+		...engineer,
+	};
 	type FlatRow = { id: number; 'userRoles.revision': number | null };
 	const cases = [
 		{
@@ -11883,8 +11891,8 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 				`${sqliteFields}${sqliteRoleFields} ${sqliteMemberships}${sqliteLimit} 2) ${sqliteRoles} ORDER BY "users"."id" ASC NULLS LAST`,
 				[1n],
 			],
-			rootOrder: [1, 1, 2],
-			rows: [first, second, empty],
+			rootOrder: [1, 1, 2, 3],
+			rows: [first, second, empty, anotherParent],
 		},
 		{
 			build: (orm: typeof postgres) =>
@@ -11897,8 +11905,8 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 				`${sqliteFields}${sqliteRoleFields} ${sqliteMemberships}) ${sqliteRoles} ORDER BY "users"."id" ASC NULLS LAST`,
 				[1n],
 			],
-			rootOrder: [1, 1, 1, 2],
-			rows: [first, second, third, empty],
+			rootOrder: [1, 1, 1, 2, 3],
+			rows: [first, second, third, empty, anotherParent],
 		},
 		{
 			build: (orm: typeof postgres) =>
@@ -11911,10 +11919,11 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 				`${sqliteFields} ${sqliteMemberships}${sqliteLimit} 0) ORDER BY "users"."id" ASC NULLS LAST`,
 				[],
 			],
-			rootOrder: [1, 2],
+			rootOrder: [1, 2, 3],
 			rows: [
 				{ id: 1, ...absence },
 				{ id: 2, ...absence },
+				{ id: 3, ...absence },
 			],
 		},
 	];
@@ -11938,6 +11947,33 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 			expect([dump.sql, dump.params]).toStrictEqual(expected);
 		}
 	}
+});
+
+it('refuses a nullable SQLite target key for a limited flat include', async () => {
+	const definition = schema({
+		parents: { id: { type: 'integer', primaryKey: true } },
+		children: {
+			id: { type: 'text', primaryKey: true, nullable: true },
+			parentId: ref('parents', { inverse: 'children' }),
+			label: 'text',
+		},
+	});
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE parents (id INTEGER PRIMARY KEY);
+		CREATE TABLE children (id TEXT PRIMARY KEY, "parentId" INTEGER NOT NULL REFERENCES parents(id), label TEXT NOT NULL);
+		INSERT INTO parents VALUES (1);
+		INSERT INTO children VALUES (NULL, 1, 'selected');`);
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	expect(await orm.nql`parents | select id, children.*`.all()).toStrictEqual([
+		{ id: 1, children: [{ id: null, parentId: 1, label: 'selected' }] },
+	]);
+	expect(() =>
+		orm.nql`parents | select id, children.* | limit children 1`.dump(),
+	).toThrow('Declare a non-null primary key on the direct target');
 });
 
 it('matches nested membership and correlated presence on both databases', async () => {

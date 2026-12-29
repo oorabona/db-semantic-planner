@@ -1233,13 +1233,19 @@ function lowerSqliteIncludes(
 			);
 		if (include.outputMode === 'flat') {
 			const target = model.getTable(include.targetRange.table);
+			const identity = toColumnList(target?.primaryKey);
 			if (
 				include.path.hops.length !== 1 ||
-				!toColumnList(target?.primaryKey).length
+				identity.length === 0 ||
+				!identity.every((field) =>
+					target?.columns.some(
+						({ name, nullable }) => name === field && !nullable,
+					),
+				)
 			)
 				deferredRead(
-					`Limited flat include "${include.relationPath}" without a direct primary-key target`,
-					'Use a separate typed SELECT for the related rows.',
+					`Limited flat include "${include.relationPath}" without a direct non-null primary-key target`,
+					'Declare a non-null primary key on the direct target or use a separate typed SELECT for the related rows.',
 				);
 			lowered.set(
 				include.intentPath,

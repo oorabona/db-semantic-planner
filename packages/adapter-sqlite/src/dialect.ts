@@ -486,9 +486,9 @@ export const sqliteCompilerDialect: CompilerDialect = {
 		order: sqliteIncludeOrder,
 		join(selection, alias, identity) {
 			const source = selection.fromClause?.[0];
-			if (!source || !('RangeVar' in source) || identity.length === 0)
+			const first = identity[0];
+			if (!source || !('RangeVar' in source) || first === undefined)
 				throw new Error('Flat includes require a declared target primary key.');
-			const keys = identity.map(({ outer }) => outer);
 			return {
 				JoinExpr: {
 					jointype: 'JOIN_LEFT',
@@ -499,11 +499,11 @@ export const sqliteCompilerDialect: CompilerDialect = {
 						SubLink: {
 							subLinkType: 'ANY_SUBLINK',
 							testexpr:
-								keys.length === 1
-									? keys[0]
+								identity.length === 1
+									? first.outer
 									: {
 											RowExpr: {
-												args: keys,
+												args: identity.map(({ outer }) => outer),
 												row_format: 'COERCE_IMPLICIT_CAST',
 											},
 										},
