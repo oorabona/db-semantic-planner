@@ -740,14 +740,61 @@ export function compileCursorSeek(
 		value: Exclude<CursorRead['boundary'], null>[string],
 		key: CursorOrder,
 	) => Node,
-	comparison: (
-		operator: '=' | '>' | '<',
-		key: CursorOrder,
-		right: Node,
-	) => Node = (operator, { column }, right) =>
-		binaryExpr(operator, column, right),
+	{
+		comparison = (operator, { column }, right) =>
+			binaryExpr(operator, column, right),
+		hasNativeComparison = () => true,
+		plannerBound = 'scalar',
+	}: {
+		readonly comparison?: (
+			operator: '=' | '>' | '<',
+			key: CursorOrder,
+			right: Node,
+		) => Node;
+		readonly hasNativeComparison?: (key: CursorOrder) => boolean;
+		readonly plannerBound?: 'scalar' | 'leading';
+	} = {},
 ): Node {
-	const terms = keys.map((key) => {
+	const ascending = keys[0]?.asc;
+	let rowSeek: Node | undefined;
+	let rowBindings: Node[] | undefined;
+	if (
+		keys.length > 1 &&
+		keys.every(
+			(key) =>
+				key.asc === ascending &&
+				!key.nullable &&
+				Object.hasOwn(boundary, key.slot.key) &&
+				boundary[key.slot.key] !== null &&
+				hasNativeComparison(key),
+		)
+	) {
+		rowBindings = keys.map((key) => bind(boundary[key.slot.key]!, key));
+		rowSeek = binaryExpr(
+			ascending ? '>' : '<',
+			{
+				RowExpr: {
+					args: keys.map(({ column }) => column),
+					row_format: 'COERCE_IMPLICIT_CAST',
+				},
+			},
+			{
+				RowExpr: {
+					args: rowBindings,
+					row_format: 'COERCE_IMPLICIT_CAST',
+				},
+			},
+		);
+		if (plannerBound === 'leading') {
+			// Put the row term first so SQLite can use the full composite range.
+			return andExpr(
+				rowSeek,
+				binaryExpr(ascending ? '>=' : '<=', keys[0]!.column, rowBindings[0]!),
+			);
+		}
+	}
+
+	const terms = keys.map((key, index) => {
 		const { slot, column, asc, nullsFirst, nullable } = key;
 		if (!Object.hasOwn(boundary, slot.key)) {
 			throw new InvalidOperationError(
@@ -763,7 +810,7 @@ export function compileCursorSeek(
 				: undefined;
 			return { equal: isNull, later };
 		}
-		const param = bind(value, key);
+		const param = rowBindings?.[index] ?? bind(value, key);
 		const compare = comparison(asc ? '>' : '<', key, param);
 		return {
 			equal: comparison('=', key, param),
@@ -777,7 +824,8 @@ export function compileCursorSeek(
 			seek === undefined ? undefined : andExpr(equal, seek);
 		seek = later && tied ? orExpr(later, tied) : (later ?? tied);
 	}
-	return seek ?? booleanConstNode(false);
+	const scalarSeek = seek ?? booleanConstNode(false);
+	return rowSeek ? andExpr(rowSeek, scalarSeek) : scalarSeek;
 }
 
 // ============================================================================
@@ -3821,10 +3869,16 @@ export class PlanCompiler {
 			seek:
 				read.boundary === null
 					? undefined
-					: compileCursorSeek(keys, read.boundary, (value) => {
-							this.state.parameters.push(value);
-							return createParamRef(++this.state.paramIndex);
-						}),
+					: compileCursorSeek(
+							keys,
+							read.boundary,
+							(value) => {
+								this.state.parameters.push(value);
+								return createParamRef(++this.state.paramIndex);
+							},
+							// Keep the scalar branches usable for pruning and remote filters.
+							{ plannerBound: 'scalar' },
+						),
 		};
 	}
 

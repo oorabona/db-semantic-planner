@@ -4340,13 +4340,14 @@ test.each(['direct', 'worker'] as const)(
 test('resumes across the decimal point-width boundary at both declared scales', async (test) => {
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
-	database.exec(`CREATE TABLE prices (id INTEGER PRIMARY KEY, fixed decimal_text(8,2), exact decimal_text);
-		INSERT INTO prices VALUES (1, '2.00', '2'), (2, '10.00', '10'), (3, '11.00', '11');`);
+	database.exec(`CREATE TABLE prices (id INTEGER PRIMARY KEY, category INTEGER NOT NULL, fixed decimal_text(8,2) NOT NULL, exact decimal_text NOT NULL);
+		INSERT INTO prices VALUES (3, 1, '2.00', '2'), (2, 1, '10.00', '10'), (1, 1, '11.00', '11');`);
 	const definition = schema({
 		prices: {
 			id: { type: 'integer', primaryKey: true },
-			fixed: { type: 'decimal', dbType: 'numeric(8,2)' },
-			exact: 'decimal',
+			category: { type: 'integer', nullable: false },
+			fixed: { type: 'decimal', dbType: 'numeric(8,2)', nullable: false },
+			exact: { type: 'decimal', nullable: false },
 		},
 	});
 	const orm = createOrm({
@@ -4354,16 +4355,17 @@ test('resumes across the decimal point-width boundary at both declared scales', 
 		adapter: createSqliteAdapter(database),
 	});
 	for (const [field, token] of [
-		['fixed', '{"fixed":"2.00","id":1}'],
-		['exact', '{"exact":"2","id":1}'],
+		['fixed', '{"category":1,"fixed":"2.00","id":3}'],
+		['exact', '{"category":1,"exact":"2","id":3}'],
 	] as const) {
 		const query = orm
 			.select('prices')
 			.columns(['id'])
+			.orderBy('category')
 			.orderBy(field)
 			.orderBy('id');
 		const first = await query.cursorPaginate({ limit: 1 });
-		expect(first.data).toStrictEqual([{ id: 1 }]);
+		expect(first.data).toStrictEqual([{ id: 3 }]);
 		expect(first.nextCursor).toBe(Buffer.from(token).toString('base64'));
 		expect(
 			(await query.cursorPaginate({ limit: 1, cursor: first.nextCursor })).data,
