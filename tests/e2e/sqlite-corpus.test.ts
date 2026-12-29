@@ -6667,13 +6667,12 @@ it('ranks complete joined, windowed and grouped reads before paging representati
 		const assigned = batchValues([[1, 2]], ['team'], ['integer'], {
 			alias: 'assigned',
 		});
-		const inputs = [
-			[1, 1, 1, 2],
-			[0, 0, 1, 0],
-			[11, 12, 13, 14],
-		] as const;
 		const rankedInputs = batchValues(
-			inputs,
+			[
+				[1, 1, 1, 2],
+				[0, 0, 1, 0],
+				[11, 12, 13, 14],
+			],
 			['team', 'bucket', 'id'],
 			['integer', 'integer', 'integer'],
 			{ alias: 'assigned' },
@@ -6684,7 +6683,11 @@ it('ranks complete joined, windowed and grouped reads before paging representati
 			'(SELECT CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "team", CAST("__dbsp_batch_rows"."value" ->> 1 AS INTEGER) AS "bucket", CAST("__dbsp_batch_rows"."value" ->> 2 AS INTEGER) AS "id" FROM "temp"."json_each"($1) AS "__dbsp_batch_rows") AS "assigned"';
 		const batchParams = sqlite
 			? ['[["1","0","11"],["1","0","12"],["1","1","13"],["2","0","14"]]']
-			: inputs;
+			: [
+					[1, 1, 1, 2],
+					[0, 0, 1, 0],
+					[11, 12, 13, 14],
+				];
 		for (const [query, sql, params, rows] of [
 			[
 				events
