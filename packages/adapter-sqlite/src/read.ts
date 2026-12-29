@@ -1,16 +1,24 @@
 import type {
+	DatabaseSync,
 	SQLOutputValue,
 	StatementColumnMetadata,
 	StatementSync,
 } from 'node:sqlite';
-import type { resultProjectionFor } from '@dbsp/adapter-pgsql/internal';
+import { isDeepStrictEqual } from 'node:util';
+import type {
+	CursorOrder,
+	resultProjectionFor,
+} from '@dbsp/adapter-pgsql/internal';
 import type {
 	ColumnIR,
 	IncludePayloadShape,
 	ModelIR,
 	TableIR,
 } from '@dbsp/types';
-import { convertDeclaredNumericReadValue } from '@dbsp/types/internal';
+import {
+	convertDeclaredNumericReadValue,
+	recordCursorCells,
+} from '@dbsp/types/internal';
 import { foldSqliteIdentifier } from './names.js';
 import {
 	classifySqliteColumn,
@@ -88,12 +96,19 @@ interface SqliteOutputLayout<
 	};
 	readonly outputs: readonly ({ readonly kind: 'star' } | Named)[];
 	readonly privatePrefix?: number;
+	readonly originalWildcardNames?: true;
+	readonly publicProjectionSql?: string;
 }
 
 export type SqliteReadProjection = SqliteOutputLayout<
 	ColumnIR,
 	Extract<SqliteReadOutput, NamedOutput>
->;
+> & {
+	readonly cursor?: {
+		readonly keys: readonly Pick<CursorOrder, 'slot' | 'declaration'>[];
+		readonly lookahead: number;
+	};
+};
 export type SqliteWildcardGuard = SqliteOutputLayout<
 	Pick<ColumnIR, 'name'>,
 	NamedOutput
@@ -107,7 +122,13 @@ export function sqliteWildcardGuard(
 		(projection.outputs.length === 1 && !projection.privatePrefix)
 	)
 		return;
-	const { table, outputs, privatePrefix } = projection;
+	const {
+		table,
+		outputs,
+		privatePrefix,
+		originalWildcardNames,
+		publicProjectionSql,
+	} = projection;
 	return {
 		table: {
 			name: table.name,
@@ -123,6 +144,8 @@ export function sqliteWildcardGuard(
 					},
 		),
 		...(privatePrefix === undefined ? {} : { privatePrefix }),
+		...(originalWildcardNames && { originalWildcardNames }),
+		...(publicProjectionSql === undefined ? {} : { publicProjectionSql }),
 	};
 }
 
@@ -357,6 +380,7 @@ function sqliteOutputs<
 		table,
 		outputs: projection,
 		privatePrefix = 0,
+		originalWildcardNames,
 	}: SqliteOutputLayout<Column, Named>,
 ) {
 	const origins = physical.slice(privatePrefix);
@@ -376,15 +400,16 @@ function sqliteOutputs<
 		}
 		const from = offset;
 		offset += starWidth;
-		const preceding = privatePrefix
-			? new Set(
-					physical
-						.slice(0, privatePrefix + from)
-						.map(({ name }) =>
-							foldSqliteIdentifier(disambiguatedBase(name) ?? name),
-						),
-				)
-			: undefined;
+		const preceding =
+			privatePrefix && !originalWildcardNames
+				? new Set(
+						physical
+							.slice(0, privatePrefix + from)
+							.map(({ name }) =>
+								foldSqliteIdentifier(disambiguatedBase(name) ?? name),
+							),
+					)
+				: undefined;
 		return origins.slice(from, offset).map((origin) => {
 			const rootColumn =
 				origin.database === 'main' &&
@@ -422,10 +447,31 @@ function sqliteOutputs<
 }
 
 export function readSqliteRows(
+	database: DatabaseSync,
 	statement: StatementSync,
 	wildcardGuard: SqliteWildcardGuard | undefined,
 	parameters: Record<string, SqliteValue>,
 ): SqlitePositionalRows {
+	if (wildcardGuard?.publicProjectionSql !== undefined) {
+		// A subquery can rename a wildcard field with no usable origin, such as a view expression.
+		const wrappedColumns = statement.columns();
+		const originalColumns = database
+			.prepare(wildcardGuard.publicProjectionSql)
+			.columns();
+		const prefix = wildcardGuard.privatePrefix ?? 0;
+		if (wrappedColumns.length !== prefix + originalColumns.length)
+			throw new Error(
+				'The SQLite table changed while the read was starting. Run the read again.',
+			);
+		const columns = [...wrappedColumns.slice(0, prefix), ...originalColumns];
+		sqliteOutputs(columns, wildcardGuard);
+		const rows = statement.all(parameters);
+		if (!isDeepStrictEqual(statement.columns(), wrappedColumns))
+			throw new Error(
+				'The SQLite table changed while the read was starting. Run the read again.',
+			);
+		return { rows, columns };
+	}
 	checkSqliteWildcard(statement, wildcardGuard);
 	const rows = statement.all(parameters);
 	// SQLite can reprepare at the first step if another connection changed the schema.
@@ -449,7 +495,12 @@ export function decodeSqliteRows<T>(
 	{ rows, columns }: SqlitePositionalRows,
 	projection: SqliteReadProjection,
 ): T[] {
-	return rows.map(sqliteRowDecoder<T>(columns, projection));
+	const decode = sqliteRowDecoder<T>(columns, projection);
+	if (rows.length > 0 && rows.length === projection.cursor?.lookahead) {
+		// Core uses this extra position to set the navigation flag, then discards it.
+		return [...rows.slice(0, -1).map(decode), {} as T];
+	}
+	return rows.map(decode);
 }
 
 export function sqliteRowDecoder<T>(
@@ -458,6 +509,11 @@ export function sqliteRowDecoder<T>(
 ): (row: unknown) => T {
 	const hasWildcard = projection.outputs.some(({ kind }) => kind === 'star');
 	const prefix = projection.privatePrefix ?? 0;
+	const cursor = projection.cursor?.keys.map(({ slot, declaration }) => ({
+		slot,
+		declaration,
+		type: classifySqliteColumn(declaration),
+	}));
 	const decoders = sqliteOutputs(columns, projection).map((item) => ({
 		output: item.output,
 		column: item.column,
@@ -477,7 +533,7 @@ export function sqliteRowDecoder<T>(
 					: 'SQLite returned an unexpected positional row.',
 			);
 		}
-		return Object.fromEntries(
+		const result = Object.fromEntries(
 			decoders.map(
 				(
 					{ column, js, type, output, sourceTable, included, windowOutput },
@@ -505,6 +561,32 @@ export function sqliteRowDecoder<T>(
 					];
 				},
 			),
-		) as T;
+		);
+		if (cursor) {
+			recordCursorCells(
+				result,
+				cursor.map(({ slot, declaration, type }, index) => {
+					const value: unknown = row[index];
+					const decoded = readValue(
+						projection.table.name,
+						declaration,
+						type,
+						slot.key,
+						undefined,
+						value,
+					);
+					switch (type.kind) {
+						case 'date':
+						case 'time':
+						case 'timestamp':
+						case 'timestamptz':
+							return value;
+						default:
+							return decoded;
+					}
+				}),
+			);
+		}
+		return result as T;
 	};
 }
