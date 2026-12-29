@@ -307,8 +307,6 @@ function requireJsonbColumn(column: ColumnIR | undefined): void {
 
 function jsonTextSourceColumn(
 	left: SqlNode,
-	right: SqlNode,
-	parameters: unknown[],
 	rootQualifier: string,
 ): string | undefined {
 	const fields = referenceFields(left);
@@ -317,15 +315,14 @@ function jsonTextSourceColumn(
 		(fields?.length !== 2 || outputName(fields[0]) !== rootQualifier)
 	)
 		return;
-	const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
-	const key = bound === undefined ? undefined : parameters[bound - 1];
-	if (
-		bound === undefined
-			? !admitJsonbLiteralKey(literalValue(right))
-			: key !== null && typeof key !== 'string'
-	)
-		return;
 	return outputName(fields.at(-1));
+}
+
+function admitsJsonTextKey(right: SqlNode, parameters: unknown[]): boolean {
+	const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
+	if (bound === undefined) return admitJsonbLiteralKey(literalValue(right));
+	const key = parameters[bound - 1];
+	return key === null || typeof key === 'string';
 }
 
 type SubqueryScope = {
@@ -2235,7 +2232,11 @@ function prepareSqliteRead(
 	const jsonText = new WeakSet<SqlNode>();
 	const jsonExtraction = new WeakMap<
 		SqlNode,
-		{ readonly kind: 'jsonb' | 'text'; readonly range?: ResolvedRange }
+		{
+			readonly kind: 'jsonb' | 'text';
+			readonly range?: ResolvedRange;
+			readonly scalarTextSource: boolean;
+		}
 	>();
 	const resolvedColumns = resolvedColumnOrigins();
 	const joinedRoot = Boolean(
@@ -2383,7 +2384,8 @@ function prepareSqliteRead(
 					return;
 				const fields = referenceFields(left);
 				const operand = resolvedColumns.get(left);
-				const range = operand?.range ?? jsonExtraction.get(left)?.range;
+				const extraction = jsonExtraction.get(left);
+				const range = operand?.range ?? extraction?.range;
 				const fromRoot =
 					range === undefined || range.id === execution?.rootRange.id;
 				if (operator !== '?' && fromRoot && joinedRoot)
@@ -2401,31 +2403,33 @@ function prepareSqliteRead(
 								: columnFromTable(name, table),
 					);
 				}
-				// The native operator normalizes bound keys before returning its node.
-				const scalarText =
-					operator === '->>' &&
-					(fromRoot
-						? !local || targetIntent.batchValuesSource !== undefined
-						: operand?.range.source === 'declared' &&
-							computedRanges.has(operand.range.id)) &&
-					jsonTextSourceColumn(
-						left,
-						right,
-						parameters,
-						operand?.range.alias ?? rootQualifier,
-					) !== undefined;
+				// Check the terminal key before the native operator normalizes its bind.
+				const terminalTextKey =
+					operator === '->>' && admitsJsonTextKey(right, parameters);
 				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
 					operator,
 					left,
 					right,
 					parameters,
 				);
-				if (compiled && (operator === '->' || operator === '->>'))
-					jsonExtraction.set(compiled, {
-						kind: operator === '->' ? 'jsonb' : 'text',
-						...(range && { range }),
-					});
-				if (compiled && scalarText) jsonText.add(compiled);
+				if (!compiled || (operator !== '->' && operator !== '->>'))
+					return compiled;
+				const scalarTextSource =
+					extraction?.scalarTextSource === true ||
+					((fromRoot
+						? !local || targetIntent.batchValuesSource !== undefined
+						: operand?.range.source === 'declared' &&
+							computedRanges.has(operand.range.id)) &&
+						jsonTextSourceColumn(
+							left,
+							operand?.range.alias ?? rootQualifier,
+						) !== undefined);
+				jsonExtraction.set(compiled, {
+					kind: operator === '->' ? 'jsonb' : 'text',
+					...(range && { range }),
+					scalarTextSource: operator === '->' && scalarTextSource,
+				});
+				if (terminalTextKey && scalarTextSource) jsonText.add(compiled);
 				return compiled;
 			},
 			render(node, parameters = []) {
@@ -2949,6 +2953,7 @@ export function sqliteMutationCompiler(
 	let jsonWhere: ReturnType<typeof typedJsonPredicates> | undefined;
 	let mutationRoot: ResolvedRange | undefined;
 	const computedRanges = new Set<string>();
+	const jsonExtraction = new WeakSet<SqlNode>();
 	const jsonText = new WeakSet<SqlNode>();
 	const resolvedColumns = resolvedColumnOrigins();
 	const resolveColumn: ResolveColumn = ({ column, range }) => {
@@ -2997,28 +3002,29 @@ export function sqliteMutationCompiler(
 					parameters,
 				);
 				if (predicate) return predicate;
-				const operand = resolvedColumns.get(left);
-				const range = operand?.range ?? mutationRoot;
-				const column =
-					range && operator === '->>'
-						? jsonTextSourceColumn(left, right, parameters, range.alias)
-						: undefined;
+				const terminalTextKey =
+					operator === '->>' && admitsJsonTextKey(right, parameters);
 				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
 					operator,
 					left,
 					right,
 					parameters,
 				);
-				if (compiled && range && column !== undefined) {
-					const source = resolveColumn(
-						operand ?? {
-							kind: 'column',
-							range,
-							column,
-						},
-					);
-					if (classifySqliteColumn(source).kind === 'jsonb')
-						jsonText.add(compiled);
+				if (!compiled || (operator !== '->' && !terminalTextKey))
+					return compiled;
+				const operand = resolvedColumns.get(left);
+				const range = operand?.range ?? mutationRoot;
+				const column = range && jsonTextSourceColumn(left, range.alias);
+				const scalarTextSource =
+					jsonExtraction.has(left) ||
+					(range?.source === 'declared' &&
+						column !== undefined &&
+						classifySqliteColumn(
+							resolveColumn(operand ?? { kind: 'column', range, column }),
+						).kind === 'jsonb');
+				if (scalarTextSource) {
+					if (operator === '->') jsonExtraction.add(compiled);
+					else jsonText.add(compiled);
 				}
 				return compiled;
 			},

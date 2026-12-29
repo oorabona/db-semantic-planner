@@ -2211,6 +2211,68 @@ test.each(['bound Boolean key', 'CTE document'] as const)(
 	},
 );
 
+test('refuses computed JSONB chains without declared provenance or a supported text selector', async () => {
+	const database = openSqliteDatabase();
+	try {
+		database.exec(`
+			CREATE TABLE documents (id INTEGER, payload jsonb_text, plain json_text);
+			INSERT INTO documents VALUES (1, '{"child":{"true":"Bound","label":"Nested"}}', '{"child":{"label":"Nested"}}');
+		`);
+		const orm = createOrm({
+			schema: schema({
+				documents: {
+					id: 'integer',
+					payload: 'jsonb',
+					plain: { type: 'json', dbType: 'json' },
+				},
+			}),
+			adapter: createSqliteAdapter(database),
+		});
+		const read = orm.select('documents');
+		const payload = exprRef('payload');
+		const child = op('->', payload, param('child'));
+		const computed = fn('lower', op('->>', child, param('label')));
+		const forged = fn(
+			'lower',
+			op(
+				'->>',
+				fn('dbsp_jsonb_extract', payload, param('child')),
+				param('label'),
+			),
+		);
+		const plain = fn(
+			'lower',
+			op('->>', op('->', exprRef('plain'), param('child')), param('label')),
+		);
+		const boolKey = fn('lower', op('->>', child, param(true)));
+		const named = orm.withCte('picked').as(read.columns(['id', 'payload']));
+		const local = named.query((from) =>
+			from.select('picked').columns([computed.as('value')]),
+		);
+		const mutation = orm.delete('documents').where(forged.eq(param('nested')));
+		const prepare = vi.spyOn(database, 'prepare');
+		for (const [select, expected] of [
+			[
+				read.columns([plain.as('value')]),
+				'Use a declared JSONB column or a -> extraction.',
+			],
+			[read.columns([boolKey.as('value')]), 'Invalid SQLite computed read'],
+			[read.columns([forged.as('value')]), 'Invalid SQLite computed read'],
+			[local, 'Invalid SQLite computed read'],
+		] as const) {
+			expect(() => select.dump()).toThrow(expected);
+			await expect(select.all()).rejects.toThrow(expected);
+		}
+		expect(() => mutation.dump()).toThrow('Invalid SQLite computed read');
+		await expect(mutation.execute()).rejects.toThrow(
+			'Invalid SQLite computed read',
+		);
+		expect(prepare).not.toHaveBeenCalled();
+	} finally {
+		database.close();
+	}
+});
+
 test('refuses ambiguous aggregate scalars and named reads before preparing SQL', async () => {
 	const database = openSqliteDatabase();
 	try {
