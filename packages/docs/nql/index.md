@@ -125,7 +125,7 @@ The private SQLite workspace adapter supports NQL reads and standalone writes wi
 | Decimal comparisons in the documented `CASE` and mixed computed `WHERE` examples, JSON extraction or a literal in a projected field, and a flat include with a per-parent limit | Refused. The integer `CASE` and the correlated comparison of two declared decimal columns are supported. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
-| Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |
+| Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. An INSERT uses live defaults for omitted fields. Use the same fields in every UPSERT row. A final `select` returns the declared columns. |
 | Computed UPDATE assignments | Supports addition, subtraction and multiplication with exact decimals and checked int32 operands, and typed text `lower`, `upper` and `coalesce`. Each assignment reads the old row. |
 | Writes from query sources, mutation programs and read snapshots | Refused before a query or transaction begins. |
 | Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
@@ -1843,7 +1843,7 @@ WHERE products.active = $11
 
 ### Multi-Row INSERT
 
-Insert multiple rows in a single statement. Two syntaxes are available:
+Insert multiple rows in a single write. Two syntaxes are available:
 
 **Inline values syntax:**
 
@@ -1860,7 +1860,7 @@ insert into categories set name = 'Toys', slug = 'toys' \
   | set name = 'Sports', slug = 'sports'!
 ```
 
-Both produce a single `INSERT ... VALUES (...), (...)` statement. On PostgreSQL, an omitted field takes the column's default. On SQLite, use the same fields in each row.
+Both forms use the live column defaults for omitted fields. PostgreSQL uses a single statement. SQLite also uses a single statement when every row specifies the same fields. For different field lists, SQLite runs ordered statements atomically and returns the inserted rows in input order. For an immediate foreign key across those statements, put the parent row first or specify the same fields in every row.
 
 ### TypeScript Tag Mutations
 
@@ -2542,7 +2542,7 @@ table                              -- table scan
 | Tag mutation dump | ``orm.nql`insert into table set col = ${value}`.dump()`` |
 | Bound pipeline mutation | ``query-or-returning-mutation \| bind source`` then `insert into table from source` |
 
-The multi-row example compiles to `INSERT INTO table (a, b) VALUES ($1, DEFAULT), (DEFAULT, $2)` with parameters `[1, 2]`. Explicit NULL remains SQL NULL.
+On PostgreSQL, the example compiles to `INSERT INTO table (a, b) VALUES ($1, DEFAULT), (DEFAULT, $2)` with parameters `[1, 2]`. On SQLite, it compiles to ordered statements that omit the other column from each row. An explicit NULL is bound as NULL and follows the live constraint policy.
 
 ### Include Strategies
 

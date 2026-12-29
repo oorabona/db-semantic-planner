@@ -46,7 +46,11 @@ import {
 	prepareSqliteNqlSetSources,
 	requireSqliteModel,
 } from './query.js';
-import { type SqliteReadProjection, sqliteWildcardGuard } from './read.js';
+import {
+	captureSqliteMutationProjection,
+	type SqliteReadProjection,
+	sqliteWildcardGuard,
+} from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { compileSqliteSetOperation } from './set-operations.js';
@@ -63,6 +67,7 @@ type BoundStatement = {
 	readonly lockTable?: string;
 	readonly atomicWrite?: true;
 	readonly savepoint?: true;
+	readonly mixedInsert?: ReturnType<typeof compileSqliteWrite>['mixedInsert'];
 };
 
 const capabilities: AdapterCapabilities = {
@@ -272,7 +277,19 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		intent: Parameters<typeof compileSqliteWrite>[0],
 		options?: CompileOptions,
 	): CompiledQuery {
-		const { query, projection } = compileSqliteWrite(intent, options);
+		const { query, projection, mixedInsert } = compileSqliteWrite(
+			intent,
+			options,
+		);
+		if (mixedInsert) {
+			return this.capture(query, {
+				kind: 'write',
+				mixedInsert,
+				...(projection && {
+					projection: captureSqliteMutationProjection(projection),
+				}),
+			});
+		}
 		const singleInsert = intent.type === 'insert' && intent.values.length === 1;
 		return this.capture(query, {
 			kind: 'write',
@@ -358,6 +375,27 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			return connection.execute(this.scope, () =>
 				deferredWrite('Execution of SQL compiled outside this adapter'),
 			);
+		if (prepared.mixedInsert) {
+			let parameterIndex = 0;
+			const steps = prepared.mixedInsert.map(({ sql, parameterCount }) => {
+				const parameters: Record<string, SqliteValue> = {};
+				for (let index = 0; index < parameterCount; index++) {
+					const key = `$${++parameterIndex}`;
+					parameters[key] = prepared.parameters[key]!;
+				}
+				return { sql, parameters };
+			});
+			return connection.runStatement<T>(
+				this.scope,
+				{
+					kind: 'mixed-insert',
+					sql: query.sql,
+					steps,
+					...(prepared.projection && { projection: prepared.projection }),
+				},
+				prepared,
+			);
+		}
 		const wildcardGuard =
 			prepared.projection && sqliteWildcardGuard(prepared.projection);
 		return connection.runStatement<T>(

@@ -445,7 +445,10 @@ export class SqliteConnection {
 					: result.rows.map((row) => Object.assign(Object.create(null), row));
 				return { rows: rows as T[], rowCount: rows.length };
 			}
-			if (request.kind !== 'compiled' || !options?.projection)
+			if (
+				(request.kind !== 'compiled' && request.kind !== 'mixed-insert') ||
+				!options?.projection
+			)
 				throw new Error('SQLite returned rows without a projection.');
 			const rows = decodeSqliteRows<T>(result.data, options.projection);
 			return { rows, rowCount: rows.length };
