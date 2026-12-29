@@ -152,9 +152,9 @@ const assignmentShapes = {
 	date: 'a valid Date or YYYY-MM-DD text',
 	time: 'valid ISO clock text with up to six fractional digits',
 	timestamp:
-		'a valid Date or ISO timestamp text with up to six fractional digits',
+		'a valid Date, YYYY-MM-DD or ISO timestamp text with up to six fractional digits',
 	timestamptz:
-		'a valid Date or ISO timestamp text with up to six fractional digits',
+		'a valid Date or a full ISO timestamp with time and up to six fractional digits',
 } satisfies Record<SqliteColumnType['kind'], string>;
 
 /** Encode a bound assignment or a literal default from its logical column. */

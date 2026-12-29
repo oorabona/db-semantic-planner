@@ -1882,11 +1882,11 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				: '';
 			throw new Error(`NQL compilation failed: ${errors}${rawHint}`);
 		}
-		const bundle = result.ast;
-		if (!bundle) {
+		const original = result.ast;
+		if (!original) {
 			throw new Error('NQL compilation failed: no query AST produced');
 		}
-		this.adapter?.validateNqlBundle?.(bundle);
+		const bundle = this.adapter?.validateNqlBundle?.(original) ?? original;
 		assertNqlDefaultFilters(
 			bundle,
 			this.model,

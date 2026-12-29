@@ -1,0 +1,142 @@
+import { forEachIntentNode } from '@dbsp/core/internal';
+import {
+	type CompiledNqlQuery,
+	NotYetSupportedError,
+	type QueryIntent,
+	type SetOperationIntent,
+} from '@dbsp/types';
+import { getTrustedNqlRelationFilterFields } from '@dbsp/types/internal';
+import { deferredRead, deferredWrite } from './query.js';
+
+function invalidSequence(): never {
+	return deferredWrite('NQL read program with inconsistent bindings');
+}
+
+function refuseBindingRelation(): never {
+	const error = new NotYetSupportedError(
+		'Relation read from an NQL binding',
+		'SQLite read',
+		2223,
+	);
+	error.message += ' Read the relation from its declared table.';
+	throw error;
+}
+
+function withoutTerminalBinding(bundle: CompiledNqlQuery): CompiledNqlQuery {
+	const steps = bundle.nqlProgramSequence;
+	if (!steps?.length) return bundle;
+	const last = steps.at(-1);
+	if (
+		last?.kind !== 'query' ||
+		!last.final ||
+		last.snapshot ||
+		last.query !== bundle.query
+	)
+		return invalidSequence();
+	const bindings = [...(bundle.bindings ?? [])];
+	let index = 0;
+	for (const step of steps.slice(0, -1)) {
+		const binding = bindings[index++];
+		if (
+			step.kind !== 'query' ||
+			step.final ||
+			step.snapshot ||
+			step.bindName === undefined ||
+			binding?.[0] !== step.bindName ||
+			binding[1] !== step.query
+		)
+			return invalidSequence();
+	}
+	if (last.bindName === undefined) {
+		if (index !== bindings.length) return invalidSequence();
+		return bundle;
+	}
+	const terminal = bindings[index];
+	if (
+		bindings.length !== index + 1 ||
+		terminal?.[0] !== last.bindName ||
+		terminal[1] !== last.query
+	)
+		return invalidSequence();
+	const bindingOutputSchemas = new Map(bundle.bindingOutputSchemas);
+	bindingOutputSchemas.delete(last.bindName);
+	const { bindName: _unused, ...finalRead } = last;
+	return {
+		...bundle,
+		bindings: new Map(bindings.slice(0, -1)),
+		bindingOutputSchemas,
+		nqlProgramSequence: [...steps.slice(0, -1), finalRead],
+	};
+}
+
+function checkQuery(
+	query: QueryIntent,
+	bindings: ReadonlyMap<string, QueryIntent> | undefined,
+): void {
+	if (query.type !== 'select') deferredWrite('NQL outside a read-only query');
+	if (bindings?.has(query.from) && query.include?.length)
+		refuseBindingRelation();
+	forEachIntentNode(query, true, (node) => {
+		if ('batchValuesSource' in node && node.batchValuesSource !== undefined)
+			deferredWrite('NQL read with a batch-backed source');
+		if (
+			bindings?.size &&
+			(node.kind === 'relationColumn' || node.kind === 'relationFilter') &&
+			(getTrustedNqlRelationFilterFields(node) || bindings.has(query.from))
+		)
+			refuseBindingRelation();
+	});
+}
+
+function checkSet(
+	operand: QueryIntent | SetOperationIntent,
+	bindings: ReadonlyMap<string, QueryIntent> | undefined,
+	bodies: ReadonlySet<QueryIntent>,
+): void {
+	if ('kind' in operand) {
+		checkSet(operand.left, bindings, bodies);
+		checkSet(operand.right, bindings, bodies);
+		return;
+	}
+	if (bodies.has(operand))
+		deferredRead(
+			'Shorthand NQL binding in a set operation',
+			'Use an explicit operand such as (picked | select id).',
+		);
+	checkQuery(operand, bindings);
+}
+
+export function prepareSqliteNqlBundle(
+	original: CompiledNqlQuery,
+): CompiledNqlQuery {
+	const { query, cteQuery, setOperation } = original;
+	if (
+		Number(query !== undefined) +
+			Number(cteQuery !== undefined) +
+			Number(setOperation !== undefined) !==
+			1 ||
+		original.mutation ||
+		original.returning?.length ||
+		original.mutationBindings?.size ||
+		original.runtimeBindings?.size
+	)
+		deferredWrite('NQL outside a read-only query');
+	const bundle = withoutTerminalBinding(original);
+	const bindings = bundle.bindings;
+	for (const name of bundle.bindingOutputSchemas?.keys() ?? []) {
+		if (!bindings?.has(name)) invalidSequence();
+	}
+	for (const binding of bindings?.values() ?? []) checkQuery(binding, bindings);
+	if (cteQuery) {
+		for (const cte of cteQuery.ctes) {
+			if (cte.kind !== 'simpleCte')
+				deferredWrite('NQL WITH containing a non-query producer');
+			checkQuery(cte.query, bindings);
+		}
+		checkQuery(cteQuery.query, bindings);
+	}
+	if (setOperation)
+		checkSet(setOperation, bindings, new Set(bindings?.values()));
+	if (query) checkQuery(query, bindings);
+	return bundle;
+}

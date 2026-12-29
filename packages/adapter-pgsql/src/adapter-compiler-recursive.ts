@@ -743,8 +743,8 @@ export function compileCteQuery<T = unknown>(
 	);
 }
 
-export function compileCteQueryEnvelope<T = unknown>(
-	intent: CteQueryIntent,
+export function compileCteDefinitions(
+	intent: Pick<CteQueryIntent, 'ctes'>,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 	initialProjectionByName?: CteProjectionRegistry,
@@ -757,7 +757,8 @@ export function compileCteQueryEnvelope<T = unknown>(
 		readonly name: string;
 		readonly inputs: AssignmentInputs;
 	},
-): ProjectionEnvelope<T> {
+	prepareProducer?: (query: QueryIntent, name: string) => QueryIntent,
+) {
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const state = createCompilerState();
 
@@ -927,7 +928,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 			// Simple named subquery CTE: ctename AS (inner query tree)
 			const innerCte = cte as SimpleCteIntent;
 			const innerCompiled = compileQueryEnvelope(
-				innerCte.query,
+				prepareProducer?.(innerCte.query, cte.name) ?? innerCte.query,
 				options,
 				bodyScope(cte.name),
 				cteProjectionByName,
@@ -970,7 +971,42 @@ export function compileCteQueryEnvelope<T = unknown>(
 			cteProjectionByName,
 		);
 	}
+	return {
+		cteNodes,
+		allCteParams,
+		cteProjectionByName,
+		visibleCteDeps,
+		isRecursive,
+	};
+}
 
+export function compileCteQueryEnvelope<T = unknown>(
+	intent: CteQueryIntent,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+	initialProjectionByName?: CteProjectionRegistry,
+	checkPlan?: CtePlanCheck,
+	assignmentSource?: {
+		readonly name: string;
+		readonly inputs: AssignmentInputs;
+	},
+	prepareProducer?: (query: QueryIntent, name: string) => QueryIntent,
+): ProjectionEnvelope<T> {
+	const {
+		cteNodes,
+		allCteParams,
+		cteProjectionByName,
+		visibleCteDeps,
+		isRecursive,
+	} = compileCteDefinitions(
+		intent,
+		options,
+		deps,
+		initialProjectionByName,
+		checkPlan,
+		assignmentSource,
+		prepareProducer,
+	);
 	// 2. Compile outer query independently ($1, $2, ... relative to outer)
 	const outerRegisteredSource = getRegisteredProjection(
 		cteProjectionByName,

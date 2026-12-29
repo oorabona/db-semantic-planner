@@ -3,8 +3,10 @@ import {
 	type AdapterCompilerDeps,
 	type CompilerDialect,
 	type CursorOrder,
+	compileCteDefinitions,
 	compileCteQueryEnvelope,
 	compileSelect,
+	createPlanReportForCteQuery,
 	deduplicateRootProjection,
 	defaultFkDerivation,
 	finalizeEnvelope,
@@ -457,13 +459,17 @@ function checkPredicateSubquery(
 			'Predicate subquery from a different declaring model',
 			'Build the body with the same ORM or use a detached subquery().',
 		);
-	if (body.range.source !== 'declared')
+	const local =
+		body.range.source === 'local' &&
+		body.use === 'in' &&
+		scope.bindings?.has(body.range.table);
+	if (body.range.source !== 'declared' && !local)
 		deferredRead(
 			'Predicate subquery over a query-local range',
-			'Read a declared table.',
+			'Read a declared table or use IN with a named read in the current statement.',
 		);
 	checkConflictRead(body.range, scope);
-	if (!scope.model.getTable(body.range.table))
+	if (!local && !scope.model.getTable(body.range.table))
 		deferredRead(
 			`Predicate subquery over undeclared table "${body.range.table}"`,
 			'Declare the table in the ORM schema.',
@@ -3093,6 +3099,10 @@ export function compileSqliteRead<T>(
 	plan: PlanReport,
 	options?: CompileOptions,
 	ordinaryIncludes = false,
+	named?: {
+		deps: AdapterCompilerDeps;
+		bindings: ReadonlyMap<string, ReadBinding>;
+	},
 ): {
 	query: CompiledQuery<T>;
 	projection: SqliteReadProjection;
@@ -3100,7 +3110,7 @@ export function compileSqliteRead<T>(
 	requiresWriter: boolean;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
-	const deps = compilerDeps(options);
+	const deps = named?.deps ?? compilerDeps(options);
 	const cursorRead = cursorReadRequested(options);
 	let lowered:
 		| { projection: SqliteReadProjection; ast: { SelectStmt: SelectStatement } }
@@ -3111,7 +3121,7 @@ export function compileSqliteRead<T>(
 			prepareSqliteRead(
 				read,
 				deps,
-				undefined,
+				named?.bindings,
 				read === plan,
 				(projection, ast) => {
 					if (read === plan && 'SelectStmt' in ast)
@@ -3120,6 +3130,7 @@ export function compileSqliteRead<T>(
 				enclosingDialect,
 				{
 					ordinaryIncludes: ordinaryIncludes && read === plan,
+					expandReceiverWildcard: named !== undefined,
 					...(read === plan && cursorRead && { cursorRead }),
 				},
 			),
@@ -3194,6 +3205,7 @@ export function compileSqliteCteRead<T>(
 	intent: CteQueryIntent,
 	adapter: Adapter,
 	options?: CompileOptions,
+	nql = false,
 ): {
 	query: CompiledQuery<T>;
 	projection: SqliteReadProjection;
@@ -3202,6 +3214,7 @@ export function compileSqliteCteRead<T>(
 	const deps = compilerDeps(options);
 	const prepared = prepareSqliteNamedReads(deps, intent.ctes, {
 		recursiveAdapter: adapter,
+		nql,
 	});
 	const envelope = compileCteQueryEnvelope<T>(
 		intent,
@@ -3209,11 +3222,84 @@ export function compileSqliteCteRead<T>(
 		prepared.deps,
 		undefined,
 		prepared.checkPlan,
+		undefined,
+		nql ? prepared.prepareProducer : undefined,
 	);
 	return {
 		query: finalizeEnvelope<T>(envelope),
 		projection: prepared.projection(),
 	};
+}
+
+export function prepareSqliteNqlSetSources<T>(
+	ctes: CteQueryIntent['ctes'],
+	options: CompileOptions,
+): {
+	ctes: readonly SqlNode[];
+	parameters: readonly unknown[];
+	names: Iterable<string>;
+	planArm: (read: QueryIntent) => PlanReport;
+	compileArm: (plan: PlanReport) => ReturnType<typeof compileSqliteRead<T>>;
+} {
+	checkSqliteCompileSchema(options.schemaName);
+	const prepared = prepareSqliteNamedReads(compilerDeps(options), ctes, {
+		nql: true,
+	});
+	const { cteNodes, allCteParams, visibleCteDeps, cteProjectionByName } =
+		compileCteDefinitions(
+			{ ctes },
+			options,
+			prepared.deps,
+			undefined,
+			prepared.checkPlan,
+			undefined,
+			prepared.prepareProducer,
+		);
+	return {
+		ctes: cteNodes,
+		parameters: allCteParams,
+		names: prepared.bindings.keys(),
+		planArm(read: QueryIntent) {
+			const plan = createPlanReportForCteQuery(read, visibleCteDeps);
+			prepared.checkReceiver(plan);
+			return plan;
+		},
+		compileArm(plan: PlanReport) {
+			return compileSqliteRead<T>(plan, options, false, {
+				deps: {
+					...visibleCteDeps,
+					relationTargetProjections: cteProjectionByName,
+				},
+				bindings: prepared.bindings,
+			});
+		},
+	};
+}
+
+function sqliteNamedWildcard(query: QueryIntent): 'root' | 'mixed' | undefined {
+	const { select } = query;
+	if (!select || select.type === 'all') return 'root';
+	if (
+		select.type === 'fields' &&
+		select.fields.some((field) => field === '*' || field.endsWith('.*'))
+	)
+		return select.fields.length === 1 && select.fields[0] === '*'
+			? 'root'
+			: 'mixed';
+	if (select.type === 'expressions') {
+		const wildcard = select.columns.find(
+			(column) =>
+				column.kind === 'star' ||
+				(column.kind === 'column' &&
+					(column.column === '*' || column.column.endsWith('.*'))),
+		);
+		if (wildcard)
+			return select.columns.length === 1 &&
+				(wildcard.kind === 'star' ||
+					(wildcard.kind === 'column' && wildcard.column === '*'))
+				? 'root'
+				: 'mixed';
+	}
 }
 
 export function prepareSqliteNamedReads(
@@ -3224,16 +3310,21 @@ export function prepareSqliteNamedReads(
 		decimalReads = true,
 		decimalWhere = decimalReads,
 		recursiveAdapter,
+		nql = false,
 	}: {
 		wildcardHint?: (name: string) => string | undefined;
 		decimalReads?: boolean;
 		decimalWhere?: boolean;
 		recursiveAdapter?: Adapter;
+		nql?: boolean;
 	} = {},
 ): {
 	deps: AdapterCompilerDeps;
 	checkPlan: (report: PlanReport, name: string | undefined) => void;
 	projection: () => SqliteReadProjection;
+	prepareProducer: (query: QueryIntent, name: string) => QueryIntent;
+	checkReceiver: (report: PlanReport) => void;
+	bindings: ReadonlyMap<string, ReadBinding>;
 } {
 	const names = new Set<string>();
 	for (const cte of ctes) {
@@ -3255,21 +3346,59 @@ export function prepareSqliteNamedReads(
 			checkSqliteReadWindows(cte.base, true);
 			continue;
 		}
-		const select = cte.query.select;
-		if (
-			!select ||
-			select.type === 'all' ||
-			(select.type === 'fields' &&
-				select.fields.some((field) => field === '*' || field.endsWith('.*'))) ||
-			(select.type === 'expressions' &&
-				select.columns.some(({ kind }) => kind === 'star'))
-		) {
+		if (sqliteNamedWildcard(cte.query)) {
 			const hint = wildcardHint?.(cte.name);
 			if (hint) deferredRead('Wildcard in a named read producer', hint);
 		}
 		checkSqliteReadWindows(cte.query, true);
 	}
 	const bindings = new Map<string, ReadBinding>();
+	const openNames = new Set<string>();
+	const prepareProducer = (query: QueryIntent, name: string): QueryIntent => {
+		const wildcard = sqliteNamedWildcard(query);
+		if (!wildcard) return query;
+		if (wildcard === 'mixed' || query.joins?.length || query.include?.length)
+			deferredRead(
+				'Mixed or joined wildcard in a named read producer',
+				'Select its named columns explicitly.',
+			);
+		const source = bindings.get(query.from);
+		const open = source === undefined || openNames.has(query.from);
+		if (
+			open &&
+			(query.distinct ||
+				query.distinctOn?.length ||
+				query.groupBy?.length ||
+				query.having)
+		)
+			deferredRead(
+				'DISTINCT or grouping over a physical wildcard in a named read producer',
+				'Select its named columns explicitly.',
+			);
+		const columns = (source?.table ?? deps.model.getTable(query.from))?.columns;
+		if (!columns?.length)
+			deferredRead(
+				'Wildcard in a named read producer without declared columns',
+				'Select its named columns explicitly.',
+			);
+		if (open) openNames.add(name);
+		return {
+			...query,
+			select: { type: 'fields', fields: columns.map(({ name }) => name) },
+		};
+	};
+	const checkReceiver = (report: PlanReport) => {
+		if (
+			report.execution?.rootRange.source === 'local' &&
+			openNames.has(report.rootTable) &&
+			report.intent &&
+			sqliteNamedWildcard(report.intent)
+		)
+			deferredRead(
+				'Wildcard over an open named read',
+				'Select its named columns explicitly.',
+			);
+	};
 	const producers = new Map<PlanReport, string>();
 	const recursiveArms = new Map<
 		PlanReport,
@@ -3294,6 +3423,9 @@ export function prepareSqliteNamedReads(
 	let receiver: PlanReport | undefined;
 	let projection: SqliteReadProjection | undefined;
 	return {
+		bindings,
+		prepareProducer,
+		checkReceiver,
 		deps: {
 			...deps,
 			...(recursiveAdapter && {
@@ -3422,6 +3554,7 @@ export function prepareSqliteNamedReads(
 		checkPlan(report: PlanReport, name: string | undefined) {
 			checkNamedRead(report);
 			if (name === undefined) {
+				if (nql) checkReceiver(report);
 				receiver = report;
 			} else {
 				producers.set(report, name);

@@ -25,7 +25,6 @@ import type {
 	InsertSelectIntent,
 	ModelIR,
 	PlanReport,
-	QueryIntent,
 	SetOperationIntent,
 	TransactionOptions,
 	UpdateIntent,
@@ -38,11 +37,13 @@ import {
 	SqliteConnection,
 	type SqliteScope,
 } from './connection.js';
+import { prepareSqliteNqlBundle } from './nql-read.js';
 import {
 	compileSqliteCteRead,
 	compileSqliteRead,
 	deferredRead,
 	deferredWrite,
+	prepareSqliteNqlSetSources,
 	requireSqliteModel,
 } from './query.js';
 import { type SqliteReadProjection, sqliteWildcardGuard } from './read.js';
@@ -75,24 +76,6 @@ const capabilities: AdapterCapabilities = {
 	supportsSetOperationTail: true,
 	supportsArrayType: false,
 };
-
-function requireSqliteNqlRead(bundle: CompiledNqlQuery): QueryIntent {
-	const { query } = bundle;
-	if (
-		query?.type !== 'select' ||
-		bundle.mutation ||
-		bundle.cteQuery ||
-		bundle.setOperation ||
-		bundle.returning?.length ||
-		bundle.bindings?.size ||
-		bundle.bindingOutputSchemas?.size ||
-		bundle.mutationBindings?.size ||
-		bundle.runtimeBindings?.size ||
-		bundle.nqlProgramSequence?.length
-	)
-		deferredWrite('NQL outside an ordinary read');
-	return query;
-}
 
 const available = { status: 'available' } as const;
 const compileOnly = {
@@ -203,8 +186,8 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return query;
 	}
 
-	validateNqlBundle(bundle: CompiledNqlQuery): void {
-		requireSqliteNqlRead(bundle);
+	validateNqlBundle(bundle: CompiledNqlQuery): CompiledNqlQuery {
+		return prepareSqliteNqlBundle(bundle);
 	}
 
 	compile<T>(
@@ -212,18 +195,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 	): CompiledQuery<T> {
 		if (!('rootTable' in plan)) {
-			const bundle = { query: requireSqliteNqlRead(plan) };
-			const model = requireSqliteModel(options);
-			assertNqlDefaultFilters(
-				bundle,
-				model,
-				options?.defaultFilters,
-				this.dialectCapabilities,
-			);
-			const { compiled } = compileNqlRead<T>(bundle, model, this, options);
-			if (!compiled)
-				throw new Error('SQLite NQL did not produce a compiled read.');
-			return compiled;
+			return this.compileNql<T>(prepareSqliteNqlBundle(plan), options);
 		}
 		const { query, projection, requiresWriter } = compileSqliteRead<T>(
 			plan,
@@ -235,6 +207,62 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			projection,
 			...(requiresWriter && { lockTable: projection.table.name }),
 		});
+	}
+
+	private compileNql<T>(
+		bundle: CompiledNqlQuery,
+		options: CompileOptions | undefined,
+	): CompiledQuery<T> {
+		const model = requireSqliteModel(options);
+		assertNqlDefaultFilters(
+			bundle,
+			model,
+			options?.defaultFilters,
+			this.dialectCapabilities,
+		);
+		const bindings = Array.from(bundle.bindings ?? [], ([name, query]) => ({
+			kind: 'simpleCte' as const,
+			name,
+			query,
+		}));
+		if (bundle.setOperation) {
+			const sources = prepareSqliteNqlSetSources<T>(bindings, {
+				...options,
+				model,
+			});
+			const { query, projection } = compileSqliteSetOperation<T>(
+				bundle.setOperation,
+				model,
+				this,
+				options,
+				sources,
+			);
+			return this.capture(query, { kind: 'read', projection });
+		}
+		const outer = bundle.cteQuery?.query ?? bundle.query;
+		if (outer === undefined) throw new Error('Missing SQLite NQL read.');
+		if (bundle.cteQuery || bindings.length) {
+			const { query, projection } = compileSqliteCteRead<T>(
+				{
+					kind: 'cteQuery',
+					ctes: [...bindings, ...(bundle.cteQuery?.ctes ?? [])],
+					query: outer,
+				},
+				this,
+				options,
+				true,
+			);
+			return this.capture(query, { kind: 'read', projection });
+		}
+		const { compiled } = compileNqlRead<T>(
+			{ query: outer },
+			model,
+			this,
+			options,
+		);
+		if (!compiled)
+			throw new Error('SQLite NQL did not produce a compiled read.');
+		return compiled;
 	}
 
 	private compileWrite(

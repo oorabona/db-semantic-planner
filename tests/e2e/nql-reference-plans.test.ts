@@ -562,6 +562,13 @@ const sqliteReferenceReads: Partial<Record<SchemaName, readonly string[]>> = {
 		`auditLog | where details @> '{"ip": "10.0.0.1"}'`,
 		"auditLog | where details ? 'ip'",
 		'roles | where id in (userRoles | where userId = 1 | select roleId)',
+		'users | where active = true | select id, username | union (users | where active = false | select id, username)',
+		'users | where active = true | select id, username | intersect (users | select id, username)',
+		'users | where active = true | select id, username | except (users | where active = false | select id, username)',
+		'userRoles | where roleId = 1 | select userId, roleId | union all (userRoles | where roleId = 2 | select userId, roleId)',
+		'with active_users as (users | where active = true | select id, username) active_users | select *',
+		"with active_users as (users | where active = true), granted_roles as (userRoles | where grantedAt > '2026-01-01T00:00:00Z') granted_roles | where userId in (active_users | select id) | select userId, roleId, grantedAt",
+		'with recent_users as (users | where active = true | order by createdAt desc | limit 5) recent_users | select username, createdAt',
 		'users | where active = true | select id | bind activeUsers',
 		'roles | where id in (userRoles | where userId = 1 | select roleId)',
 	],
@@ -674,7 +681,7 @@ describe('SQLite NQL reference guide reads', () => {
 		if (!assignment) throw new Error('Expected an NQL mutation.');
 		expect(() =>
 			liteAdapter.compile({ ...bundle, mutation: assignment }, options),
-		).toThrow('NQL outside an ordinary read');
+		).toThrow('NQL outside a read-only query');
 
 		const selectPage = (orm: typeof postgres) => orm.nql`posts
 			| where id = ANY(${[1, 2, 3]})
@@ -706,6 +713,100 @@ describe('SQLite NQL reference guide reads', () => {
 				await orm.nql`posts | select id | order by id | limit ${0}`.all(),
 			).toStrictEqual([]);
 		}
+	});
+
+	it('uses named output once in set arms and keeps private set names out of the binding scope', async (test) => {
+		const definition = schema({
+			employees: { id: 'integer' },
+			excluded: { id: 'integer' },
+		});
+		const client = await (await getTestPool()).connect();
+		test.onTestFinished(() => client.release(true));
+		const database = openSqliteDatabase();
+		test.onTestFinished(() => database.close());
+		const seed = `INSERT INTO employees VALUES (1),(1),(2),(2);
+			INSERT INTO excluded VALUES (1),(2);`;
+		await client.query(`CREATE TEMP TABLE employees(id INT);
+			CREATE TEMP TABLE excluded(id INT); ${seed}`);
+		database.exec(`CREATE TABLE employees(id INTEGER);
+			CREATE TABLE excluded(id INTEGER); ${seed}`);
+		const pgAdapter = createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		});
+		const liteAdapter = createSqliteAdapter(database);
+		const pg = createOrm({ schema: definition, adapter: pgAdapter });
+		const lite = createOrm({ schema: definition, adapter: liteAdapter });
+		const expected = [{ id: 1 }, { id: 2 }];
+		const page = (orm: typeof pg) => orm.nql`
+			employees | where id >= ${1} | select id | order by id | limit ${1} | bind picked
+			picked | select id | union all (excluded | where id = ${2} | select id)`;
+		const pgPage =
+			'WITH picked AS (SELECT employees.id FROM pg_temp.employees WHERE employees.id >= $1 ORDER BY employees.id ASC LIMIT $2) SELECT picked.id FROM picked UNION ALL SELECT excluded.id FROM pg_temp.excluded WHERE excluded.id = $3';
+		const litePage =
+			'WITH "picked" AS (SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" >= $1 ORDER BY "employees"."id" ASC NULLS LAST LIMIT $2) SELECT "picked"."id" FROM "picked" UNION ALL SELECT "excluded"."id" FROM "main"."excluded" WHERE "excluded"."id" = $3';
+		for (const [orm, sql, params] of [
+			[pg, pgPage, [1, 1, 2]],
+			[lite, litePage, [1n, 1, 2n]],
+		] as const) {
+			const query = page(orm);
+			expect(query.dump()).toMatchObject({ sql, params });
+			expect(rowMultiset(await query.all())).toStrictEqual(expected);
+		}
+		const source = `employees | select id | bind __DBSP_SET_LEFT
+			__DBSP_SET_LEFT | select id | except all (excluded | select id)`;
+		const pgBag = pg.nql`${nqlRaw(source)}`;
+		const liteBag = lite.nql`${nqlRaw(source)}`;
+		expect(pgBag.dump()).toMatchObject({
+			sql: 'WITH "__DBSP_SET_LEFT" AS (SELECT employees.id FROM pg_temp.employees) SELECT "__DBSP_SET_LEFT".id FROM "__DBSP_SET_LEFT" EXCEPT ALL SELECT excluded.id FROM pg_temp.excluded',
+			params: [],
+		});
+		const bagSql = [
+			'WITH "__DBSP_SET_LEFT" AS (SELECT "employees"."id" FROM "main"."employees")',
+			'SELECT "__dbsp_set_value_0" AS "id" FROM (WITH "__dbsp_set_left_1"("__dbsp_set_value_0") AS (SELECT "__DBSP_SET_LEFT"."id" FROM "__DBSP_SET_LEFT"),',
+			'"__dbsp_set_right"("__dbsp_set_value_0") AS (SELECT "excluded"."id" FROM "main"."excluded")',
+			'SELECT "__dbsp_set_value_0", "__dbsp_set_side", "row_number"() OVER (PARTITION BY "__dbsp_set_value_0", "__dbsp_set_side") AS "__dbsp_set_occurrence",',
+			'"count"(*) FILTER (WHERE "__dbsp_set_side" = 1) OVER (PARTITION BY "__dbsp_set_value_0") AS "__dbsp_set_right_count"',
+			'FROM (SELECT "__dbsp_set_value_0", 0 AS "__dbsp_set_side" FROM "__dbsp_set_left_1" UNION ALL SELECT "__dbsp_set_value_0", 1 AS "__dbsp_set_side" FROM "__dbsp_set_right") AS "__dbsp_tagged") AS "__dbsp_numbered"',
+			'WHERE "__dbsp_set_side" = 0 AND "__dbsp_set_occurrence" > "__dbsp_set_right_count"',
+		].join(' ');
+		expect(rowMultiset(await pgBag.all())).toStrictEqual(expected);
+		expect(rowMultiset(await liteBag.all())).toStrictEqual(expected);
+		expect(liteBag.dump()).toMatchObject({ sql: bagSql, params: [] });
+		const parsed = compile(source, definition.model);
+		if (!parsed.success || !parsed.ast)
+			throw new Error('Expected a set with a binding.');
+		const direct = liteAdapter.compile(parsed.ast, { model: definition.model });
+		expect([direct.sql, direct.parameters]).toStrictEqual([bagSql, []]);
+		expect(rowMultiset(await liteAdapter.execute(direct))).toStrictEqual(
+			expected,
+		);
+	});
+
+	it('keeps the physical terminal page when an unused bind names its source (#2301)', async (test) => {
+		const definition = schema({ employees: { id: 'integer' } });
+		const database = openSqliteDatabase();
+		test.onTestFinished(() => database.close());
+		database.exec(
+			'CREATE TABLE employees(id INTEGER); INSERT INTO employees VALUES (1),(2),(3)',
+		);
+		const adapter = createSqliteAdapter(database);
+		const orm = createOrm({ schema: definition, adapter });
+		const source = `employees | select id | bind picked
+			employees | where id in (picked | select id) | select id | order by id | limit 2 | offset 1 | bind employees`;
+		const query = orm.nql`${nqlRaw(source)}`;
+		const sql =
+			'WITH "picked" AS (SELECT "employees"."id" FROM "main"."employees") SELECT "employees"."id" FROM "main"."employees" WHERE "employees"."id" IN (SELECT "picked_subq_0"."id" FROM "picked" AS "picked_subq_0") ORDER BY "employees"."id" ASC NULLS LAST LIMIT 2 OFFSET 1';
+		expect(query.plan().execution?.rootRange.source).toBe('declared');
+		expect(query.dump()).toMatchObject({ sql, params: [] });
+		expect(await query.all()).toStrictEqual([{ id: 2 }, { id: 3 }]);
+		expect(await query.first()).toStrictEqual({ id: 2 });
+		const parsed = compile(source, definition.model);
+		if (!parsed.success || !parsed.ast)
+			throw new Error('Expected a terminal read binding.');
+		const direct = adapter.compile(parsed.ast, { model: definition.model });
+		expect([direct.sql, direct.parameters]).toStrictEqual([sql, []]);
+		expect(await adapter.execute(direct)).toStrictEqual([{ id: 2 }, { id: 3 }]);
 	});
 
 	for (const name of SCHEMA_NAMES) {

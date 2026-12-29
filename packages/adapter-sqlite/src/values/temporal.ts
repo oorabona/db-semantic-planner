@@ -99,6 +99,8 @@ export function encodeTemporal(
 	if (kind === 'time') return parseTime(value)?.text;
 
 	const day = parseDay(value.slice(0, 10));
+	if (day && kind === 'timestamp' && value.length === 10)
+		return `${value}T00:00:00.000000`;
 	if (!day || !/^[T ]$/.test(value.charAt(10))) return;
 	const time = parseTime(value.slice(11));
 	if (!time) return;

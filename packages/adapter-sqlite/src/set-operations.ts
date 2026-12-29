@@ -10,12 +10,14 @@ import {
 	sqlColumnRef,
 	sqlColumnRefStar,
 	sqlResTarget,
+	withLeadingCtes,
 } from '@dbsp/adapter-pgsql/internal';
 import { getRelationalReadPolicy } from '@dbsp/core/internal';
 import type {
 	Adapter,
 	CompileOptions,
 	ModelIR,
+	PlanReport,
 	QueryIntent,
 	SetOperationIntent,
 } from '@dbsp/types';
@@ -126,6 +128,7 @@ function withTail(
 	ast: SqlNode,
 	outputs: Outputs,
 	{ orderBy, limit, offset }: SetOperationIntent,
+	privateName: (base: string) => string,
 ): SqlNode {
 	if (orderBy === undefined && limit === undefined && offset === undefined)
 		return ast;
@@ -193,7 +196,7 @@ function withTail(
 		};
 	});
 	const columns = outputs.map((_, index) => positionName(index));
-	const source = '__dbsp_set_order';
+	const source = privateName('__dbsp_set_order');
 	const body = keys.some(({ decimal }) => decimal)
 		? selectStmt({
 				targetList: outputs.map(({ output }, position) =>
@@ -233,6 +236,7 @@ function multiset(
 	left: Operand,
 	right: Operand,
 	op: 'intersect' | 'except',
+	privateName: (base: string) => string,
 ): SqlNode {
 	distinctNames(left.outputs);
 	distinctNames(right.outputs);
@@ -246,8 +250,8 @@ function multiset(
 	const occurrence = queryLocal('__dbsp_set_occurrence');
 	const rightCount = queryLocal('__dbsp_set_right_count');
 	const side = sqlColumnRef(sideName);
-	const leftName = '__dbsp_set_left';
-	const rightName = '__dbsp_set_right';
+	const leftName = privateName('__dbsp_set_left');
+	const rightName = privateName('__dbsp_set_right');
 	const tag = (source: string, value: number): SqlNode =>
 		selectStmt({
 			targetList: [
@@ -321,10 +325,26 @@ export function compileSqliteSetOperation<T>(
 	model: ModelIR,
 	adapter: Adapter,
 	options?: CompileOptions,
+	named?: {
+		planArm: (read: QueryIntent) => PlanReport;
+		compileArm: (plan: PlanReport) => Arm<T>;
+		ctes: readonly SqlNode[];
+		parameters: readonly unknown[];
+		names: Iterable<string>;
+	},
 ) {
-	const parameters: unknown[] = [];
+	const parameters = [...(named?.parameters ?? [])];
+	const visibleNames = new Set(
+		Array.from(named?.names ?? [], foldSqliteIdentifier),
+	);
+	const privateName = (base: string): string => {
+		let name = base;
+		let next = 1;
+		while (visibleNames.has(name)) name = `${base}_${next++}`;
+		return name;
+	};
 	let first: Arm<T> | undefined;
-	const compileArm = (read: QueryIntent) => {
+	const issuedPlan = (read: QueryIntent): PlanReport => {
 		const issuer = getRelationalReadPolicy(read);
 		if (
 			!issuer?.report ||
@@ -337,6 +357,10 @@ export function compileSqliteSetOperation<T>(
 				'Build all arms from the same ORM scope, including the same transaction or savepoint.',
 			);
 		}
+		return issuer.report;
+	};
+	const compileArm = (read: QueryIntent) => {
+		const plan = named ? named.planArm(read) : issuedPlan(read);
 		if (
 			read.orderBy?.length ||
 			read.limit !== undefined ||
@@ -349,12 +373,14 @@ export function compileSqliteSetOperation<T>(
 				'Remove the modifier or run that read separately.',
 			);
 		}
-		if (issuer.report.execution?.includes.length)
+		if (plan.execution?.includes.length)
 			deferredRead(
 				'Include in a set-operation arm',
 				'Read the relation in a separate typed SELECT.',
 			);
-		const arm = compileSqliteRead<T>(issuer.report, { ...options, model });
+		const arm = named
+			? named.compileArm(plan)
+			: compileSqliteRead<T>(plan, { ...options, model });
 		const outputs = outputContracts(arm);
 		first ??= arm;
 		const ast = shiftParameters(arm.ast, parameters.length);
@@ -403,7 +429,7 @@ export function compileSqliteSetOperation<T>(
 			operand.offset !== undefined;
 		const ast =
 			op !== 'union' && all
-				? multiset(left, right, op)
+				? multiset(left, right, op, privateName)
 				: setOperationStatement(
 						op,
 						all,
@@ -415,7 +441,7 @@ export function compileSqliteSetOperation<T>(
 							: right.ast,
 					);
 		return {
-			ast: withTail(ast, outputs, operand),
+			ast: withTail(ast, outputs, operand, privateName),
 			outputs,
 			flatUnionAll:
 				unionAll && !hasTail && left.flatUnionAll && right.flatUnionAll,
@@ -428,7 +454,7 @@ export function compileSqliteSetOperation<T>(
 	const { columnMetadata, outputKeyMap } = first.query;
 	return {
 		query: compiledQueryFromProjection<T>({
-			sql: deparseSqlite(ast),
+			sql: deparseSqlite(withLeadingCtes(ast, named?.ctes ?? [])),
 			parameters,
 			columnMetadata: columnMetadata ?? new Map(),
 			...(outputKeyMap && { outputKeyMap }),
