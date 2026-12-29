@@ -154,6 +154,21 @@ function runSingleAssertion(
 				'Database assertions require execution. Add ! to confirm this mutation.',
 		};
 	}
+	if (
+		result.dbSuccess === false &&
+		result.rowCount === undefined &&
+		(type === 'db.rows.equals' ||
+			type === 'db.rows.min' ||
+			type === 'db.rows.max')
+	) {
+		return {
+			type,
+			expected: value,
+			actual: undefined,
+			passed: false,
+			message: 'Database row count is unavailable.',
+		};
+	}
 
 	switch (type) {
 		// Output assertions
