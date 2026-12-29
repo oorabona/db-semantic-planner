@@ -1,14 +1,18 @@
 import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import { SqliteConnectionCleanupError } from './driver-errors.js';
 import { prepareSqliteMetadata } from './metadata-statement.js';
 import {
 	readSqliteRows,
 	type SqlitePositionalRows,
+	type SqliteReadProjection,
 	type SqliteWildcardGuard,
+	sqliteRowDecoder,
+	sqliteWildcardGuard,
 } from './read.js';
 import type { SqliteValue } from './values/encode.js';
 
-export type SqliteStatement = { readonly sql: string } & (
+type SqliteSingleStatement = { readonly sql: string } & (
 	| { readonly kind: 'raw'; readonly parameters: readonly SqliteValue[] }
 	| { readonly kind: 'plan'; readonly parameters: Record<string, SqliteValue> }
 	| {
@@ -19,6 +23,18 @@ export type SqliteStatement = { readonly sql: string } & (
 			readonly wildcardGuard?: SqliteWildcardGuard;
 	  }
 );
+
+export interface SqliteMixedInsert {
+	readonly kind: 'mixed-insert';
+	readonly sql: string;
+	readonly steps: readonly {
+		readonly sql: string;
+		readonly parameters: Record<string, SqliteValue>;
+	}[];
+	readonly projection?: SqliteReadProjection;
+}
+
+export type SqliteStatement = SqliteSingleStatement | SqliteMixedInsert;
 
 export type SqliteStatementResult<T> = { rows: T[]; rowCount: number };
 
@@ -34,7 +50,7 @@ type StatementOutcome = { readonly inTransaction: boolean } & (
 
 function stepStatement(
 	database: DatabaseSync,
-	request: SqliteStatement,
+	request: SqliteSingleStatement,
 ): NativeResult {
 	if (request.kind === 'plan') {
 		const statement = prepareSqliteMetadata(database, request.sql);
@@ -61,6 +77,43 @@ function stepStatement(
 	return { kind: 'positional', data };
 }
 
+function stepMixedInsert(
+	database: DatabaseSync,
+	request: SqliteMixedInsert,
+): NativeResult {
+	const { projection } = request;
+	if (!projection) {
+		let count = 0;
+		for (const { sql, parameters } of request.steps)
+			count += Number(database.prepare(sql).run(parameters).changes);
+		return { kind: 'count', count };
+	}
+	const wildcard = sqliteWildcardGuard(projection);
+	const rows: unknown[] = [];
+	let columns: SqlitePositionalRows['columns'] | undefined;
+	let decode: ReturnType<typeof sqliteRowDecoder> | undefined;
+	for (const { sql, parameters } of request.steps) {
+		const statement = database.prepare(sql);
+		statement.setReadBigInts(true);
+		statement.setReturnArrays(true);
+		const data = readSqliteRows(database, statement, wildcard, parameters);
+		if (columns && !isDeepStrictEqual(columns, data.columns))
+			throw new Error(
+				'The SQLite RETURNING columns changed during the insert.',
+			);
+		columns ??= data.columns;
+		decode ??= sqliteRowDecoder(columns, projection);
+		for (const row of data.rows) {
+			decode(row);
+			rows.push(row);
+		}
+	}
+	if (!columns)
+		throw new Error('A mixed SQLite insert requires at least one statement.');
+	// The caller decodes the positional cells again to produce its local value types.
+	return { kind: 'positional', data: { columns, rows } };
+}
+
 const writeSavepoints = new WeakMap<
 	DatabaseSync,
 	{
@@ -76,7 +129,7 @@ export function forgetSqliteWriteSavepoints(database: DatabaseSync): void {
 
 function stepProtectedWrite(
 	database: DatabaseSync,
-	request: SqliteStatement,
+	step: () => NativeResult,
 ): NativeResult {
 	let savepoint = writeSavepoints.get(database);
 	if (!savepoint) {
@@ -89,7 +142,7 @@ function stepProtectedWrite(
 	}
 	savepoint.begin.run();
 	try {
-		const result = stepStatement(database, request);
+		const result = step();
 		savepoint.release.run();
 		return result;
 	} catch (error) {
@@ -113,9 +166,11 @@ export function executeSqliteStatement(
 	let outcome: { result: NativeResult } | { error: unknown };
 	try {
 		const result =
-			request.kind === 'compiled' && request.savepoint
-				? stepProtectedWrite(database, request)
-				: stepStatement(database, request);
+			request.kind === 'mixed-insert'
+				? stepProtectedWrite(database, () => stepMixedInsert(database, request))
+				: request.kind === 'compiled' && request.savepoint
+					? stepProtectedWrite(database, () => stepStatement(database, request))
+					: stepStatement(database, request);
 		outcome = { result };
 	} catch (error) {
 		outcome = { error };

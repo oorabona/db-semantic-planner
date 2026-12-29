@@ -1,13 +1,16 @@
 import {
 	compileBatchUpdate,
 	compileDelete,
+	compiledStatementAst,
 	compileInsert,
 	compileInsertSelect,
 	compileUpdate,
 	compileUpsert,
 	compileUpsertSelect,
+	deparseSqlite,
 	prepareBatchSelect,
 	resolvedMutationWhere,
+	shiftParameters,
 	unwrapIssuedParamIntent,
 	validateMutationRowCount,
 } from '@dbsp/adapter-pgsql/internal';
@@ -33,6 +36,7 @@ import {
 	type UpsertIntent,
 	type UpsertSelectIntent,
 } from '@dbsp/types';
+import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
 import { isIssuedValue, issuedValueMark } from '@dbsp/types/internal';
 import { compileSqliteUpdateRange } from './batch.js';
 import { lowerSqliteWriteSource } from './batch-write.js';
@@ -184,21 +188,30 @@ function encodeRows(
 ) {
 	if (intent.matchInput)
 		return deferredWrite('Matching returned rows to input');
-	const { columns, heterogeneous } = inspectMutationRows(intent.values, {
-		operation: intent.type,
-	});
-	if (heterogeneous)
+	const { columns, heterogeneous, rowKeys } = inspectMutationRows(
+		intent.values,
+		{
+			operation: intent.type,
+		},
+	);
+	if (heterogeneous && intent.type === 'upsert')
 		throw new InvalidOperationError(
 			intent.type,
 			'Use the same fields in each row, or write each group of fields separately inside one transaction.',
 		);
 	validateMutationRowCount(intent.type, intent.values, options);
-	if (!columns.length)
+	if (!columns.length || (heterogeneous && rowKeys.some((keys) => !keys.size)))
 		return deferredWrite('An insert with no explicit assignments');
 	return {
 		columns,
-		values: intent.values.map((row) =>
-			encodeRow(intent.type, table, row, columns),
+		heterogeneous,
+		values: intent.values.map((row, index) =>
+			encodeRow(
+				intent.type,
+				table,
+				row,
+				heterogeneous ? [...rowKeys[index]!] : columns,
+			),
 		),
 	};
 }
@@ -426,6 +439,11 @@ function compileSqliteSelectWrite(
 		: compileInsertSelect(write, prepared, options, deps, lowerSource);
 }
 
+type MixedInsertStep = {
+	readonly sql: string;
+	readonly parameterCount: number;
+};
+
 function sqliteWriteDeps(
 	intent: WriteIntent,
 	options: CompileOptions | undefined,
@@ -464,7 +482,11 @@ export function compileSqliteWrite(
 	intent: WriteIntent,
 	options?: CompileOptions,
 	scope?: SqliteWriteScope,
-): { query: CompiledQuery; projection: SqliteReadProjection | undefined } {
+): {
+	query: CompiledQuery;
+	projection: SqliteReadProjection | undefined;
+	mixedInsert?: readonly MixedInsertStep[];
+} {
 	const deps = sqliteWriteDeps(intent, options, scope?.ctes);
 	const table = deps.model.getTable(intent.table);
 	if (!table)
@@ -531,7 +553,34 @@ export function compileSqliteWrite(
 			break;
 		}
 		case 'insert': {
-			const { values } = encodeRows(intent, table, options);
+			const { values, heterogeneous } = encodeRows(intent, table, options);
+			if (heterogeneous) {
+				const parameters: unknown[] = [];
+				let first: CompiledQuery | undefined;
+				const mixedInsert = values.map((value) => {
+					const compiled = compileInsert(
+						{ ...intent, values: [value] },
+						valuesOptions,
+						deps,
+					);
+					const ast = compiledStatementAst(compiled);
+					if (!ast) throw new Error('Missing SQLite INSERT statement.');
+					first ??= compiled;
+					const sql = deparseSqlite(shiftParameters(ast, parameters.length));
+					parameters.push(...compiled.parameters);
+					return { sql, parameterCount: compiled.parameters.length };
+				});
+				return {
+					query: compiledQueryFromProjection({
+						sql: mixedInsert.map(({ sql }) => sql).join(';\n'),
+						parameters,
+						columnMetadata: first?.columnMetadata ?? new Map(),
+						...(first?.outputKeyMap && { outputKeyMap: first.outputKeyMap }),
+					}),
+					projection,
+					mixedInsert,
+				};
+			}
 			query = compileInsert({ ...intent, values }, valuesOptions, deps);
 			break;
 		}

@@ -38,7 +38,11 @@ import {
 	removeApplicationWriteGuard,
 } from './schema/rebuild-foreign-keys.js';
 import { quoteIdentifier, type SqliteSchemaOptions } from './schema/sql.js';
-import { executeSqliteStatement, type SqliteStatement } from './statement.js';
+import {
+	executeSqliteStatement,
+	type SqliteMixedInsert,
+	type SqliteStatement,
+} from './statement.js';
 
 export const endedTransactionMessage =
 	'SQLite ended this transaction before it could finish.';
@@ -212,8 +216,34 @@ export class SqliteNative {
 			if (!this.isTransaction()) return { kind: 'transaction-ended' } as const;
 		} else {
 			this.checkRoot();
+			if (request.kind === 'mixed-insert' && request.projection)
+				return this.rootReturningInsert(request);
 		}
-		const outcome = executeSqliteStatement(this.database, request);
+		return this.statementReply(executeSqliteStatement(this.database, request));
+	}
+
+	private async rootReturningInsert(request: SqliteMixedInsert) {
+		try {
+			await this.beginWriter(0);
+			const outcome = executeSqliteStatement(this.database, request);
+			if ('error' in outcome) throw outcome.error;
+			if (!this.commit()) throw new Error(endedTransactionMessage);
+			return { inTransaction: false, result: outcome.result };
+		} catch (error) {
+			let failure = error;
+			try {
+				this.execInTransaction('ROLLBACK');
+			} catch (cleanup) {
+				failure = new SqliteConnectionCleanupError([error, cleanup]);
+			}
+			return this.statementReply({
+				inTransaction: this.isTransaction(),
+				error: failure,
+			});
+		}
+	}
+
+	private statementReply(outcome: ReturnType<typeof executeSqliteStatement>) {
 		if ('result' in outcome) return outcome;
 		return {
 			inTransaction: outcome.inTransaction,

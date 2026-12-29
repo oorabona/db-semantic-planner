@@ -24,7 +24,9 @@ orm.insert('users')
 
 ### Bulk Insert
 
-Pass an array to `.values()` to insert multiple rows in a single statement. Missing enumerable own keys use the column DEFAULT in that row. Explicit `undefined` or `null` uses SQL NULL on the VALUES path. Heterogeneous inserts and large batches whose cells a column array cannot carry use VALUES (see [Large batches](#large-batches)). Heterogeneous inserts are limited to 131,070 cells (rows × union columns, twice the PostgreSQL bind limit). Split larger batches by shape.
+Pass an array to `.values()` to insert multiple rows. On PostgreSQL, this uses a single statement. Missing enumerable own keys use the column DEFAULT in that row. Explicit `undefined` or `null` uses SQL NULL on the VALUES path. Heterogeneous inserts and large batches whose cells a column array cannot carry use VALUES (see [Large batches](#large-batches)). PostgreSQL limits heterogeneous inserts to 131,070 cells (rows × union columns, twice its bind limit). Split larger PostgreSQL batches by shape.
+
+SQLite uses one statement when every row specifies the same fields. With different field lists, SQLite runs ordered statements atomically, and omitted fields use their live defaults.
 
 ```typescript
 orm.insert('users')
@@ -47,7 +49,7 @@ const { sql: newUserSql } = orm.insert('users')
 
 ```
 
-Plain multi-row `returning(columns)` promises no order.
+Plain multi-row `returning(columns)` on a single statement promises no order. With `returning(columns)`, a SQLite mixed-field insert yields its rows in input order.
 
 #### Match returned rows to inputs
 
