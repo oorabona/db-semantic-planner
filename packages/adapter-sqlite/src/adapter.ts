@@ -1,6 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { isUint8Array } from 'node:util/types';
-import { SQLITE_CAPABILITIES } from '@dbsp/core/internal';
+import {
+	assertNqlDefaultFilters,
+	compileNqlRead,
+	SQLITE_CAPABILITIES,
+} from '@dbsp/core/internal';
 import type {
 	Adapter,
 	AdapterCapabilities,
@@ -21,6 +25,7 @@ import type {
 	InsertSelectIntent,
 	ModelIR,
 	PlanReport,
+	QueryIntent,
 	SetOperationIntent,
 	TransactionOptions,
 	UpdateIntent,
@@ -38,6 +43,7 @@ import {
 	compileSqliteRead,
 	deferredRead,
 	deferredWrite,
+	requireSqliteModel,
 } from './query.js';
 import { type SqliteReadProjection, sqliteWildcardGuard } from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
@@ -68,8 +74,25 @@ const capabilities: AdapterCapabilities = {
 	supportsWindowFunctions: true,
 	supportsSetOperationTail: true,
 	supportsArrayType: false,
-	nqlRefusal: { position: 'SQLite query or write', issue: 2223 },
 };
+
+function requireSqliteNqlRead(bundle: CompiledNqlQuery): QueryIntent {
+	const { query } = bundle;
+	if (
+		query?.type !== 'select' ||
+		bundle.mutation ||
+		bundle.cteQuery ||
+		bundle.setOperation ||
+		bundle.returning?.length ||
+		bundle.bindings?.size ||
+		bundle.bindingOutputSchemas?.size ||
+		bundle.mutationBindings?.size ||
+		bundle.runtimeBindings?.size ||
+		bundle.nqlProgramSequence?.length
+	)
+		deferredWrite('NQL outside an ordinary read');
+	return query;
+}
 
 const available = { status: 'available' } as const;
 const compileOnly = {
@@ -180,11 +203,28 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		return query;
 	}
 
+	validateNqlBundle(bundle: CompiledNqlQuery): void {
+		requireSqliteNqlRead(bundle);
+	}
+
 	compile<T>(
 		plan: PlanReport | CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
-		if (!('rootTable' in plan)) return deferredWrite('NQL');
+		if (!('rootTable' in plan)) {
+			const bundle = { query: requireSqliteNqlRead(plan) };
+			const model = requireSqliteModel(options);
+			assertNqlDefaultFilters(
+				bundle,
+				model,
+				options?.defaultFilters,
+				this.dialectCapabilities,
+			);
+			const { compiled } = compileNqlRead<T>(bundle, model, this, options);
+			if (!compiled)
+				throw new Error('SQLite NQL did not produce a compiled read.');
+			return compiled;
+		}
 		const { query, projection, requiresWriter } = compileSqliteRead<T>(
 			plan,
 			options,

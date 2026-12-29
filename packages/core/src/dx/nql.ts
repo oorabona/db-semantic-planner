@@ -962,6 +962,40 @@ function queryLocalDefaultFilters(
 	return copyDefaultFilters(filters, (table) => !bundle.bindings?.has(table));
 }
 
+/** Enforce the NQL default-filter boundaries before planning a bundle. */
+export function assertNqlDefaultFilters(
+	bundle: CompiledNqlQuery,
+	model: ModelIR,
+	defaultFilters: CompileOptions['defaultFilters'],
+	dialectCapabilities: DialectCapabilities | undefined,
+): void {
+	assertUnsupportedNqlDefaultFilters(bundle, model, defaultFilters, 'NQL');
+	const { query } = bundle;
+	if (!defaultFilters || !query) return;
+	const inspect = (includes: QueryIntent['include'], source: string): void => {
+		for (const include of includes ?? []) {
+			const relation = model.getRelation(
+				`${source}.${include.via ?? include.relation}`,
+			);
+			if (!relation) continue;
+			if (getDefaultFilter(defaultFilters, relation.target))
+				validateRecursiveIncludeStrategy(
+					include,
+					relation,
+					'include',
+					include.relation,
+					dialectCapabilities,
+					undefined,
+					query,
+					false,
+					true,
+				);
+			inspect(include.include, relation.target);
+		}
+	};
+	inspect(query.include, query.from);
+}
+
 /** Plan a final NQL query before compiling its binding/include bundle. */
 export function compileNqlRead<T = unknown>(
 	bundle: CompiledNqlQuery & { query: QueryIntent },
@@ -1852,38 +1886,14 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		if (!bundle) {
 			throw new Error('NQL compilation failed: no query AST produced');
 		}
-		assertUnsupportedNqlDefaultFilters(
+		this.adapter?.validateNqlBundle?.(bundle);
+		assertNqlDefaultFilters(
 			bundle,
 			this.model,
 			this.defaultFilters,
-			'NQL',
+			this.adapter?.dialectCapabilities,
 		);
 		if (bundle.query) {
-			const inspect = (
-				includes: QueryIntent['include'],
-				source: string,
-			): void => {
-				for (const include of includes ?? []) {
-					const relation = this.model.getRelation(
-						`${source}.${include.via ?? include.relation}`,
-					);
-					if (!relation) continue;
-					if (getDefaultFilter(this.defaultFilters, relation.target))
-						validateRecursiveIncludeStrategy(
-							include,
-							relation,
-							'include',
-							include.relation,
-							this.adapter?.dialectCapabilities,
-							undefined,
-							bundle.query,
-							false,
-							true,
-						);
-					inspect(include.include, relation.target);
-				}
-			};
-			inspect(bundle.query.include, bundle.query.from);
 			// Type assertion: NQL imports QueryIntent from @dbsp/types (ARCH-007),
 			// structurally identical to core's re-export.
 			this._compiled = {
