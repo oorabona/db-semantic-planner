@@ -346,8 +346,16 @@ function dbCasingWarnings(
 
 const sqliteTranslationAnswers: SchemaTranslationAnswers = {
 	checkRefusal: () => undefined,
-	columnType: ({ originalDbType }) =>
-		originalDbType === undefined ? {} : { dbType: originalDbType },
+	columnType: ({ originalDbType, originalDbTypeSchemaScope }, enums) => {
+		if (originalDbType === undefined) return {};
+		if (originalDbTypeSchemaScope === 'target') {
+			const declaration = enums.find(
+				({ name }) => `"${name.replaceAll('"', '""')}"` === originalDbType,
+			);
+			if (declaration) return { dbType: { enum: declaration.name } };
+		}
+		return { dbType: originalDbType };
+	},
 };
 
 /**
@@ -442,9 +450,10 @@ export function generateSchemaFileWithDiagnostics(
 	lines.push(' *');
 	if (sqlite) {
 		lines.push(
-			' * This file is a starting point. Run `dbsp verify --db sqlite:<path>` to see',
+			' * Run `dbsp verify --db sqlite:<path> --schema <recovered-file>` to compare',
 		);
-		lines.push(' * how its declarations compare with the existing database.');
+		lines.push(' * these declarations with the existing database.');
+		lines.push(' * Native storage options appear as catalogue observations.');
 	} else {
 		lines.push(
 			' * This file is a starting point to complete. `dbsp verify` can report what it',

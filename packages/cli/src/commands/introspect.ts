@@ -44,20 +44,34 @@ async function introspectSqlite(
 			`SQLite schema export refused.\n${refusals.map(sqliteSchemaDiagnosticText).map(warningLine).join('\n')}`,
 		);
 	}
+	const warnings = observed.warnings.map(sqliteSchemaDiagnosticText);
 	const checks: IntrospectionResult['checkConstraints'] = new Map(
-		[...observed.tables].map(([name, { checkConstraints = [] }]) => [
-			name,
-			// The reader returns CHECK (...). The DSL takes its condition and adds CHECK.
-			checkConstraints.map(({ name, expression }) => ({
-				name,
-				expression: expression.slice('CHECK ('.length, -1),
-				columns: [],
-			})),
+		[...observed.tables].map(([table, { checkConstraints = [] }]) => [
+			table,
+			checkConstraints.flatMap(({ name, expression }) => {
+				if (observed.sqlite.get(table)?.anonymousChecks.has(name)) {
+					warnings.push(
+						sqliteSchemaDiagnosticText({
+							table,
+							reason: `Unnamed ${expression} in the input catalogue.`,
+						}),
+					);
+					return [];
+				}
+				// The reader returns CHECK (...). The DSL takes its condition and adds CHECK.
+				return [
+					{
+						name,
+						expression: expression.slice('CHECK ('.length, -1),
+						columns: [],
+					},
+				];
+			}),
 		]),
 	);
 	const exportable = {
 		...observed,
-		warnings: observed.warnings.map(sqliteSchemaDiagnosticText),
+		warnings,
 		checkConstraints: checks,
 	};
 	const generated = generateSchemaFileWithDiagnostics(exportable, {
@@ -94,31 +108,32 @@ export const introspectCommand = new Command('introspect')
 	.option('-o, --out <file>', 'Output schema file', './dbsp.schema.ts')
 	.option(
 		'--schema-name <name>',
-		'Database schema name (SQLite uses main)',
-		'public',
+		'Database schema name (default: public for PostgreSQL, main for SQLite)',
 	)
 	.option(
 		'--exclude <patterns>',
-		'Tables to exclude (comma-separated glob patterns)',
+		'PostgreSQL table exclusions (comma-separated glob patterns)',
 		'_migrations,_prisma*,pg_*',
 	)
-	.option('--include <patterns>', 'Tables to include (comma-separated)')
+	.option(
+		'--include <patterns>',
+		'PostgreSQL table inclusions (comma-separated)',
+	)
 	.option('--no-db-type-comments', 'Omit original DB type comments')
 	.option(
 		'--db-casing <casing>',
-		'Database column casing (snake_case → camelCase in generated code)',
-		'snake_case',
+		'Database column casing (default: snake_case for PostgreSQL, preserve for SQLite)',
 	)
 	.action(
 		async (
 			options: {
 				db: string;
 				out: string;
-				schemaName: string;
+				schemaName?: string;
 				exclude: string;
 				include?: string;
 				dbTypeComments: boolean;
-				dbCasing: 'snake_case' | 'camelCase' | 'preserve';
+				dbCasing?: 'snake_case' | 'camelCase' | 'preserve';
 			},
 			command: Command,
 		) => {
@@ -150,9 +165,11 @@ export const introspectCommand = new Command('introspect')
 				return;
 			}
 			const redactedUrl = redactDbUrl(options.db);
+			const schemaName = options.schemaName ?? 'public';
+			const dbCasing = options.dbCasing ?? 'snake_case';
 
 			console.log(`🔍 Introspecting database: ${redactedUrl}`);
-			console.log(`   Schema: ${options.schemaName}`);
+			console.log(`   Schema: ${schemaName}`);
 			if (options.exclude) {
 				console.log(`   Excluding: ${options.exclude}`);
 			}
@@ -176,10 +193,10 @@ export const introspectCommand = new Command('introspect')
 
 					// Introspect the database directly (returns IntrospectedModelIR)
 					const model = await introspect(pool, {
-						schema: options.schemaName,
+						schema: schemaName,
 						...(excludePatterns ? { exclude: excludePatterns } : {}),
 						...(includePatterns ? { include: includePatterns } : {}),
-						catalogNames: options.dbCasing === 'snake_case',
+						catalogNames: dbCasing === 'snake_case',
 						allColumns: true,
 						unsaid: true,
 					});
@@ -198,8 +215,8 @@ export const introspectCommand = new Command('introspect')
 						sourceUrl: options.db,
 						includeDbTypeComments: options.dbTypeComments,
 						introspectedAt: model.introspectedAt,
-						schemaName: options.schemaName,
-						dbCasing: options.dbCasing,
+						schemaName,
+						dbCasing,
 						...(model.catalogNames && {
 							catalogColumns: model.catalogNames,
 						}),

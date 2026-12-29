@@ -6,12 +6,13 @@ import {
 	lstatSync,
 	mkdirSync,
 	openSync,
+	readlinkSync,
 	realpathSync,
 	statSync,
 	writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const SQLITE_ADAPTER_PACKAGE = '@dbsp/adapter-sqlite';
@@ -65,38 +66,93 @@ export function existingSqliteFile(path: string, mode: 'ro' | 'rw') {
 
 type FileIdentity = { readonly dev: bigint; readonly ino: bigint };
 
+/** Resolve the existing path components before admitting each new directory. */
+function prepareOutputDirectory(
+	path: string,
+	admit: (path: string) => void,
+): string {
+	let directory: string;
+	try {
+		directory = realpathSync.native(path);
+	} catch (error) {
+		const parent = dirname(path);
+		if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === path)
+			throw error;
+		const missing = join(prepareOutputDirectory(parent, admit), basename(path));
+		admit(missing);
+		mkdirSync(missing, { recursive: true });
+		directory = realpathSync.native(missing);
+	}
+	admit(directory);
+	return directory;
+}
+
+/** Follow output links, including links whose final file does not exist yet. */
+function resolveOutputLink(
+	path: string,
+	admit: (path: string) => void,
+): string {
+	const visited = new Set<string>();
+	let output = path;
+	for (;;) {
+		admit(output);
+		if (!lstatSync(output, { throwIfNoEntry: false })?.isSymbolicLink())
+			return output;
+		if (visited.has(output))
+			throw new Error('The output path contains a symbolic link loop.');
+		visited.add(output);
+		const target = readlinkSync(output);
+		const literal = isAbsolute(target)
+			? target
+			: `${dirname(output)}${sep}${target}`;
+		if (literal.endsWith('/') || literal.endsWith(sep))
+			throw new Error('Use --out with a file path.');
+		output = join(realpathSync.native(dirname(literal)), basename(literal));
+	}
+}
+
 export function writeSqliteOutput(
 	path: string,
 	content: string,
 	input: { readonly identity: FileIdentity; readonly message: string },
 	auxiliary: readonly string[] = [],
 ): string {
-	if (path.endsWith('/') || path.endsWith(sep))
+	if (path === '' || path.endsWith('/') || path.endsWith(sep))
 		throw new Error('Use --out with a file path.');
-	const parent = dirname(path);
-	mkdirSync(parent, { recursive: true });
-	const out = join(realpathSync.native(parent), basename(path));
 	const auxiliaryMessage =
 		'The schema output refers to an auxiliary file of the input SQLite database. Choose a different --out file.';
-	if (auxiliary.includes(out)) throw new Error(auxiliaryMessage);
+	const spelling = (path: string) => path.normalize('NFC').toLowerCase();
+	const reserved = auxiliary.map(spelling);
+	const admit = (path: string) => {
+		const candidate = spelling(path);
+		if (
+			reserved.some(
+				(name) => candidate === name || candidate.startsWith(`${name}${sep}`),
+			)
+		)
+			throw new Error(auxiliaryMessage);
+	};
+	const identities = auxiliary.map((file) =>
+		statSync(file, { bigint: true, throwIfNoEntry: false }),
+	);
+	const out = join(
+		prepareOutputDirectory(dirname(path), admit),
+		basename(path),
+	);
+	const destinationPath = resolveOutputLink(out, admit);
 	let output: number;
 	try {
-		output = openSync(out, constants.O_WRONLY);
+		output = openSync(destinationPath, constants.O_WRONLY);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-		output = openSync(out, 'wx');
+		output = openSync(destinationPath, 'wx');
 	}
 	try {
 		const destination = fstatSync(output, { bigint: true });
 		const matches = (file: FileIdentity | undefined) =>
 			file?.dev === destination.dev && file.ino === destination.ino;
 		if (matches(input.identity)) throw new Error(input.message);
-		if (
-			auxiliary.some((file) =>
-				matches(statSync(file, { bigint: true, throwIfNoEntry: false })),
-			)
-		)
-			throw new Error(auxiliaryMessage);
+		if (identities.some(matches)) throw new Error(auxiliaryMessage);
 		ftruncateSync(output, 0);
 		writeFileSync(output, content, 'utf-8');
 	} finally {

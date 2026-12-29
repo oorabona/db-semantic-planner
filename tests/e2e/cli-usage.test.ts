@@ -18,6 +18,7 @@ import { ref, schema } from '@dbsp/core';
 import pg, { Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	introspect as introspectSqliteDatabase,
 	migrateSqlite,
 	openSqliteDatabase,
 } from '../../packages/adapter-sqlite/src/index.js';
@@ -2338,6 +2339,10 @@ export function introspect(database, options) {
 		]);
 		expect(emitted.status, emitted.stderr).toBe(0);
 		expect(emitted.stdout).toBe(`${expectedDdl}\n`);
+		const ddlFile = join(directory, 'written.sql');
+		const ordinaryAlias = join(directory, 'ordinary-alias.sql');
+		await writeFile(ddlFile, 'previous output\n'.repeat(100));
+		await link(ddlFile, ordinaryAlias);
 		const written = execute(directory, [
 			'generate',
 			'ddl',
@@ -2349,9 +2354,8 @@ export function introspect(database, options) {
 			'written.sql',
 		]);
 		expect(written.status, written.stderr).toBe(0);
-		expect(await readFile(join(directory, 'written.sql'), 'utf8')).toBe(
-			expectedDdl,
-		);
+		expect(await readFile(ddlFile, 'utf8')).toBe(expectedDdl);
+		expect(await readFile(ordinaryAlias, 'utf8')).toBe(expectedDdl);
 		const schemaFile = join(directory, 'dbsp.schema.ts');
 		await link(schemaFile, join(directory, 'input-alias.sql'));
 		const inputAlias = execute(directory, [
@@ -2427,6 +2431,23 @@ export function introspect(database, options) {
 			const inside = join(directory, 'physical', 'inside');
 			await mkdir(inside, { recursive: true });
 			await symlink(inside, join(directory, 'reference'), 'dir');
+			const literalDdl = execute(directory, [
+				'generate',
+				'ddl',
+				'--dialect',
+				'sqlite',
+				'--out',
+				'reference/../placed.sql',
+			]);
+			expect(literalDdl.status, literalDdl.stderr).toBe(0);
+			expect(existsSync(join(directory, 'placed.sql'))).toBe(false);
+			expect(
+				await readFile(join(directory, 'physical', 'placed.sql'), 'utf8'),
+			).toBe(expectedDdl);
+			await symlink(
+				'newly-recovered.ts',
+				join(directory, 'physical', 'placed.ts'),
+			);
 			const placed = execute(directory, [
 				'introspect',
 				'--db',
@@ -2437,7 +2458,7 @@ export function introspect(database, options) {
 			expect(placed.status, placed.stderr).toBe(0);
 			expect(existsSync(join(directory, 'placed.ts'))).toBe(false);
 			expect(
-				await readFile(join(directory, 'physical', 'placed.ts')),
+				await readFile(join(directory, 'physical', 'newly-recovered.ts')),
 			).toStrictEqual(await readFile(join(directory, 'recovered.ts')));
 		}
 		const regenerated = execute(directory, [
@@ -2516,6 +2537,16 @@ export function introspect(database, options) {
 		expect(await readFile(join(directory, 'receipt.log'), 'utf8')).toBe(
 			'ro: read-only\nobserved\nclosed\n'.repeat(3),
 		);
+		sqliteFile(directory, file, 'ALTER TABLE Employees DROP COLUMN extra');
+		expect(
+			verifySqlite(directory, file, 1, ['--schema-name', 'main']),
+		).toStrictEqual({
+			...clean,
+			valid: false,
+			dbTables: [...tables, 'Metadata'],
+			warnings: [diagnostic],
+			refusals: [diagnostic],
+		});
 		sqliteFile(
 			directory,
 			'mixed.db',
@@ -2565,8 +2596,17 @@ CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
 			'--no-db-type-comments',
 		]);
 		expect(withoutComments.status, withoutComments.stderr).toBe(0);
-		expect(await readFile(join(directory, 'without-comments.ts'), 'utf8')).toBe(
-			(await readFile(join(directory, 'recovered.ts'), 'utf8'))
+		const withTypeComments = await readFile(
+			join(directory, 'recovered.ts'),
+			'utf8',
+		);
+		const withoutTypeComments = await readFile(
+			join(directory, 'without-comments.ts'),
+			'utf8',
+		);
+		expect(withTypeComments).not.toBe(withoutTypeComments);
+		expect(withoutTypeComments).toBe(
+			withTypeComments
 				.replace(' /* from: INTEGER */', '')
 				.replace(' /* from: TEXT */', '')
 				.replace(' /* from: BLOB */', ''),
@@ -2603,7 +2643,7 @@ CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
 			warnings: [
 				{
 					table: 'Catalog',
-					reason: 'This table is STRICT. dbsp leaves it STRICT.',
+					reason: 'This table is STRICT.',
 					advisory: true,
 				},
 				{
@@ -2621,10 +2661,72 @@ CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
 				'without-comments.ts',
 			]),
 		).toStrictEqual(result);
+		const regenerated = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'recovered.ts',
+		]);
+		expect(
+			[regenerated.status, regenerated.stdout],
+			regenerated.stderr,
+		).toStrictEqual([
+			0,
+			`CREATE TABLE "main"."Catalog" (
+  "id" INT NOT NULL,
+  "label" TEXT NOT NULL,
+  "payload" BLOB,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "nonempty" CHECK (label <> ''),
+  CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647)),
+  CONSTRAINT "dbsp_payload_type" CHECK ("payload" IS NULL OR (typeof("payload") = 'blob'))
+);
+
+CREATE INDEX "main"."Item index" ON "Catalog" ("label");
+`,
+		]);
+	}, 120_000);
+
+	it('round-trips a declared SQLite enum with its ordered labels', async () => {
+		const directory = await project();
+		const ddl = `CREATE TABLE "main"."tasks" (
+  "phase" TEXT NOT NULL,
+  CONSTRAINT "dbsp_enum:status:phase" CHECK ("phase" IN ('queued', 'done'))
+);`;
+		sqliteFile(directory, 'tasks.db', ddl);
+		const exported = execute(directory, [
+			'introspect',
+			'--db',
+			'sqlite:tasks.db',
+			'--out',
+			'recovered.ts',
+		]);
+		expect(exported.status, exported.stderr).toBe(0);
+		expect(
+			verifySqlite(directory, 'tasks.db', 0, ['--schema', 'recovered.ts']),
+		).toStrictEqual({
+			...clean,
+			schemaTables: ['tasks'],
+			dbTables: ['tasks'],
+		});
+		const regenerated = execute(directory, [
+			'generate',
+			'ddl',
+			'--dialect',
+			'sqlite',
+			'--schema',
+			'recovered.ts',
+		]);
+		expect(
+			[regenerated.status, regenerated.stdout],
+			regenerated.stderr,
+		).toStrictEqual([0, `${ddl}\n`]);
 	}, 120_000);
 
 	it('uses a migrated file with recognized receipts and refuses a conflicting address', async () => {
-		const directory = await project();
+		const directory = await project(true);
 		const definition = schema({
 			Items: { id: { type: 'integer', primaryKey: true }, label: 'text' },
 		});
@@ -2659,6 +2761,18 @@ CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
 			handle.close();
 		}
 		const original = await readFile(migratedFile);
+		const borrowed = new DatabaseSync(migratedFile, {
+			readOnly: true,
+			returnArrays: true,
+		});
+		try {
+			const observed = introspectSqliteDatabase(borrowed, {
+				omitMigrationReceipts: true,
+			});
+			expect([...observed.tables.keys()]).toStrictEqual(['Items']);
+		} finally {
+			borrowed.close();
+		}
 		const exported = execute(directory, [
 			'introspect',
 			'--db',
@@ -2696,6 +2810,9 @@ CREATE VIEW catalog_names AS SELECT label FROM Catalog;`,
 			`❌ ${refusal}\n`,
 		]);
 		expect(await readFile(exportFile)).toStrictEqual(saved);
+		expect(await readFile(join(directory, 'receipt.log'), 'utf8')).toBe(
+			'ro: read-only\nobserved\nclosed\n'.repeat(4),
+		);
 	}, 120_000);
 });
 

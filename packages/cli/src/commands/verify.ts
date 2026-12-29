@@ -98,7 +98,14 @@ export const verifyCommand = new Command('verify')
 						});
 					} else {
 						if (refusals.length === 0 || result.issues.length > 0)
-							console.log(formatVerifyResult(result));
+							console.log(
+								formatVerifyResult(result, ({ message }) =>
+									message.replace(
+										/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+										escapeDiagnosticText,
+									),
+								),
+							);
 						for (const warning of diff.warnings.filter(
 							({ advisory }) => advisory,
 						))

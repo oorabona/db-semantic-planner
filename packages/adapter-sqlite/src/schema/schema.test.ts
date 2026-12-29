@@ -1877,7 +1877,7 @@ describe('SQLite schema', () => {
 			},
 			{
 				table: 'strict_known',
-				reason: 'This table is STRICT. dbsp leaves it STRICT.',
+				reason: 'This table is STRICT.',
 				advisory: true,
 			},
 		]);
@@ -2129,7 +2129,7 @@ describe('SQLite schema', () => {
 			].map(([object, policy]) => ({
 				table: 'conflicts',
 				object,
-				reason: `This constraint uses ON CONFLICT ${policy}. dbsp leaves the policy in place.`,
+				reason: `This constraint uses ON CONFLICT ${policy}.`,
 				advisory: true,
 			})),
 			{

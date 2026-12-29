@@ -348,7 +348,10 @@ function issueText(issue: DriftIssue): string {
 		: issue.message;
 }
 
-export function formatVerifyResult(result: VerifyResult): string {
+export function formatVerifyResult(
+	result: VerifyResult,
+	formatIssue = issueText,
+): string {
 	const errors = result.issues.filter((i) => i.severity === 'error');
 	const warnings = result.issues.filter((i) => i.severity === 'warning');
 	const infos = result.issues.filter((i) => i.severity === 'info');
@@ -375,7 +378,7 @@ export function formatVerifyResult(result: VerifyResult): string {
 		if (errors.length > 0) {
 			lines.push(`❌ ${errors.length} error(s):`);
 			for (const issue of errors) {
-				lines.push(`   ${issueText(issue)}`);
+				lines.push(`   ${formatIssue(issue)}`);
 			}
 			lines.push('');
 		}
@@ -383,7 +386,7 @@ export function formatVerifyResult(result: VerifyResult): string {
 		if (warnings.length > 0) {
 			lines.push(`⚠️  ${warnings.length} warning(s):`);
 			for (const issue of warnings) {
-				lines.push(`   ${issueText(issue)}`);
+				lines.push(`   ${formatIssue(issue)}`);
 			}
 			lines.push('');
 		}
@@ -391,7 +394,7 @@ export function formatVerifyResult(result: VerifyResult): string {
 		if (infos.length > 0) {
 			lines.push(`ℹ️  ${infos.length} info:`);
 			for (const issue of infos) {
-				lines.push(`   ${issueText(issue)}`);
+				lines.push(`   ${formatIssue(issue)}`);
 			}
 			lines.push('');
 		}

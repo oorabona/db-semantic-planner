@@ -21,6 +21,7 @@ interface SqliteSchemaSnapshot extends ModelIR {
 	readonly sqlite: ReadonlyMap<
 		string,
 		{
+			readonly anonymousChecks: ReadonlySet<string>;
 			readonly columns: ReadonlyMap<string, { readonly declaredType: string }>;
 		}
 	>;

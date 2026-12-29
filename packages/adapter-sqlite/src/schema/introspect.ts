@@ -318,14 +318,9 @@ function readCatalogue(
 			warn(`Unsupported or unread SQLite table form: ${table.type}`);
 			continue;
 		}
-		if (facts.strict)
-			warn('This table is STRICT. dbsp leaves it STRICT.', undefined, true);
+		if (facts.strict) warn('This table is STRICT.', undefined, true);
 		if (facts.withoutRowid)
-			warn(
-				'This table is WITHOUT ROWID. dbsp leaves it WITHOUT ROWID.',
-				undefined,
-				true,
-			);
+			warn('This table is WITHOUT ROWID.', undefined, true);
 		let clauses: ReturnType<typeof readTableSql>;
 		try {
 			clauses = readTableSql(text);
@@ -367,7 +362,7 @@ function readCatalogue(
 					? `This CHECK declares ON CONFLICT ${policy}. SQLite ignores it on CHECK constraints.`
 					: ignored === 'NULL'
 						? `This NULL clause declares ON CONFLICT ${policy}. SQLite ignores it on NULL clauses.`
-						: `This constraint uses ON CONFLICT ${policy}. dbsp leaves the policy in place.`,
+						: `This constraint uses ON CONFLICT ${policy}.`,
 				object,
 				true,
 			);

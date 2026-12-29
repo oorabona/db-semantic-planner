@@ -1233,19 +1233,18 @@ describe('SQLite schema comparison', () => {
 		expect(diff.warnings).toStrictEqual([
 			{
 				table: 'rowless',
-				reason: 'This table is WITHOUT ROWID. dbsp leaves it WITHOUT ROWID.',
+				reason: 'This table is WITHOUT ROWID.',
 				advisory: true,
 			},
 			{
 				table: 'strict_table',
-				reason: 'This table is STRICT. dbsp leaves it STRICT.',
+				reason: 'This table is STRICT.',
 				advisory: true,
 			},
 			{
 				table: 'strict_table',
 				object: 'UNIQUE (label)',
-				reason:
-					'This constraint uses ON CONFLICT IGNORE. dbsp leaves the policy in place.',
+				reason: 'This constraint uses ON CONFLICT IGNORE.',
 				advisory: true,
 			},
 		]);
@@ -2125,15 +2124,13 @@ describe('SQLite schema comparison', () => {
 			{
 				table: 'items',
 				object: 'NOT NULL (x)',
-				reason:
-					'This constraint uses ON CONFLICT ABORT. dbsp leaves the policy in place.',
+				reason: 'This constraint uses ON CONFLICT ABORT.',
 				advisory: true,
 			},
 			{
 				table: 'items',
 				object: 'UNIQUE (y)',
-				reason:
-					'This constraint uses ON CONFLICT IGNORE. dbsp leaves the policy in place.',
+				reason: 'This constraint uses ON CONFLICT IGNORE.',
 				advisory: true,
 			},
 			{

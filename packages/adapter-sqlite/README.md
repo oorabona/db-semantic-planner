@@ -78,8 +78,8 @@ These commands use physical names in `main`. Verification and introspection
 open the supplied file read-only. SQLite may use its usual WAL sidecars. Verify
 exits with status 1 for drift or for a catalogue refusal and reports both in its
 JSON result. A recognized SQLite migration receipt table stays out of the
-comparison and the recovered DSL. A conflicting object at that address is
-reported by the adapter.
+comparison and the recovered DSL. A conflicting object at that address stops
+the observation and returns a catalogue error.
 
 Choose an output path separate from the input schema, the database and its
 SQLite auxiliary files. Output paths follow the filesystem, including symlinks
