@@ -63,6 +63,7 @@ import {
 	assertNoOperandReadType,
 } from './dx/expression-read-options.js';
 import { validateLimit } from './dx/limit-validation.js';
+import { isPlainDocument } from './dx/mutation-capture.js';
 import {
 	CALLBACK_SCOPE,
 	QUANTIFIER_SCOPE,
@@ -2427,8 +2428,37 @@ export function resolveConditionContext(
 					value: parameter(node.value),
 					reversed: node.reversed,
 				};
-			case 'jsonExists':
-				return { kind: 'jsonExists', left: left(), key: parameter(node.key) };
+			case 'jsonExists': {
+				const leftColumn = left();
+				const cell = node.key;
+				let key = parameter(cell);
+				// This text-only position also accepts an authored parameter cell.
+				if (
+					!key.bound &&
+					typeof cell === 'object' &&
+					cell !== null &&
+					isPlainDocument(cell) &&
+					Reflect.ownKeys(cell).length === 2
+				) {
+					const kind = Object.getOwnPropertyDescriptor(cell, 'kind');
+					const data = Object.getOwnPropertyDescriptor(cell, 'value');
+					const value: unknown =
+						data && Object.hasOwn(data, 'value') ? data.value : undefined;
+					if (
+						kind &&
+						Object.hasOwn(kind, 'value') &&
+						kind.value === 'param' &&
+						(typeof value === 'string' || value === null)
+					) {
+						key = { ...key, value, bound: true };
+					}
+				}
+				return {
+					kind: 'jsonExists',
+					left: leftColumn,
+					key,
+				};
+			}
 			case 'existsSubquery':
 			case 'notExistsSubquery':
 				if (subqueryRefusal || mode?.include) {

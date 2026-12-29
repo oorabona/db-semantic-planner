@@ -459,7 +459,11 @@ try {
 Use `boolFn('jsonb_exists', exprRef('details'), param('label'))` to test a
 top-level key or a top-level string member. `jsonb_exists_any` and
 `jsonb_exists_all` take a text list and skip its NULL members. For the dedicated
-`jsonExists` condition, pass a string or use `param()` for its key.
+`jsonExists` condition on the root table, pass a string or a plain object whose
+only own properties are `kind: 'param'` and `value` set to a string or `null`.
+Both properties hold data directly.
+`orm.select(...).where(...)` also accepts `param('label')` in an inline
+`jsonExists` condition.
 Compare two declared JSONB values with `eq` or `neq`. Use `cast(param(value), 'jsonb')`
 for a bound document. Equality compares exact numbers and the final values
 of object keys. Arrays preserve order and multiplicity. Plain `json` has no

@@ -4858,6 +4858,38 @@ test('reads JSONB fields and matches exact documents through SQLite queries', as
 		expect(prepare).not.toHaveBeenCalled();
 		expect(await filtered.all()).toStrictEqual([{ id: 1 }]);
 		expect(prepare).toHaveBeenCalledWith(filtered.dump().sql);
+		insert.run(7, '{"kind":"param","value":"1"}');
+		insert.run(8, '{"kind":"param","value":null}');
+		insert.run(9, '{"kind":"param","value":"1","tag":"kept"}');
+		for (const [value, bound, rows] of [
+			[
+				{ kind: 'param', value: '1' },
+				'{"kind":"param","value":"1"}',
+				[{ id: 7 }, { id: 9 }],
+			],
+			[
+				{ kind: 'param', value: null },
+				'{"kind":"param","value":null}',
+				[{ id: 8 }],
+			],
+			[
+				{ kind: 'param', value: '1', tag: 'kept' },
+				'{"kind":"param","value":"1","tag":"kept"}',
+				[{ id: 9 }],
+			],
+		] as const) {
+			const contained = ids.where({
+				kind: 'jsonContains',
+				field: 'data',
+				reversed: false,
+				value,
+			});
+			expect([contained.dump().sql, contained.dump().params]).toStrictEqual([
+				'SELECT "profiles"."id" FROM "main"."profiles" WHERE "dbsp_jsonb_contains"("profiles"."data", $1) ORDER BY "profiles"."id" ASC NULLS LAST',
+				[bound],
+			]);
+			expect(await contained.all()).toStrictEqual(rows);
+		}
 	} finally {
 		database.close();
 	}
