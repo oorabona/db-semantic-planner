@@ -255,11 +255,12 @@ export const preflightCommand = new Command('preflight')
 	.requiredOption('--schema-file <path>', 'Current Schema DSL file')
 	.requiredOption('--scope <schema...>', 'Explicit tenant schema scope list')
 	.action(async (options: CommanderPreflightOptions) => {
-		// This instruction deliberately precedes opening the database connection.
-		console.log(
-			'Before continuing, take a database dump. This reinitialize-preflight changes managed-ledger structures but appends no events.',
-		);
 		try {
+			requirePostgresLedgerUrl(options.db, 'migrateSqlite');
+			// This instruction deliberately precedes opening the database connection.
+			console.log(
+				'Before continuing, take a database dump. This reinitialize-preflight changes managed-ledger structures but appends no events.',
+			);
 			const report = await runPreflight({ ...options, scopes: options.scope });
 			for (const scope of report.scopes) console.log(formatScope(scope));
 			console.log(formatReinitializeSplit(report.scopes));

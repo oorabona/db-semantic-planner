@@ -7,6 +7,7 @@ import {
 	mkdtemp,
 	readFile,
 	rm,
+	stat,
 	symlink,
 	writeFile,
 } from 'node:fs/promises';
@@ -47,6 +48,7 @@ function execute(
 	args: readonly string[],
 	timeZone?: string,
 	terminals: readonly ('stdout' | 'stderr')[] = [],
+	preload?: string,
 ) {
 	const cliPath = fileURLToPath(
 		new URL('../../packages/cli/src/index.ts', import.meta.url),
@@ -54,6 +56,7 @@ function execute(
 	const imports = ['tsx'];
 	for (const stream of terminals)
 		imports.push(`data:text/javascript,process.${stream}.isTTY=true`);
+	if (preload !== undefined) imports.push(preload);
 	return spawnSync(
 		process.execPath,
 		[...imports.flatMap((name) => ['--import', name]), cliPath, ...args],
@@ -2099,10 +2102,10 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		const ledger = execute(directory, ['inspect', '--db', `sqlite:${file}`]);
 		expect(ledger.status).toBe(1);
 		expect(ledger.stderr).toContain(
-			'This command requires a PostgreSQL ledger. For SQLite, use introspect from @dbsp/adapter-sqlite.',
+			'This command requires a PostgreSQL ledger. For SQLite, use dbsp introspect --db sqlite:<path> --out <new-schema-file> with a new output path.',
 		);
 		const migration =
-			'This command requires a PostgreSQL ledger. For SQLite, use migrateSqlite from @dbsp/adapter-sqlite.';
+			'This command requires a PostgreSQL ledger. For SQLite, use dbsp migrate <schema-file> --db sqlite:<path> and add --apply when ready.';
 		const digest = '0'.repeat(64);
 		for (const [command, code, options] of [
 			['apply', 29, ['--plan-digest', digest]],
@@ -2140,6 +2143,30 @@ describe('SQLite NQL batches in dbsp repl', () => {
 			addresses: [],
 			detail: migration,
 		});
+		for (const command of [
+			['plan', 'missing.ts'],
+			['apply', '--schema-file', 'missing.ts'],
+			['release', 'sample-run'],
+			[
+				'preflight',
+				'--reinitialize',
+				'--schema-file',
+				'missing.ts',
+				'--scope',
+				'public',
+				'--out',
+				'adoption.json',
+			],
+		]) {
+			const rejection = execute(directory, [
+				...command,
+				'--db',
+				`sqlite:${file}`,
+			]);
+			expect(rejection.status).not.toBe(0);
+			expect(rejection.stdout).toBe('');
+			expect(rejection.stderr).toContain(migration);
+		}
 	}, 120_000);
 
 	it.skipIf(process.platform === 'win32')(
@@ -2273,17 +2300,26 @@ CREATE INDEX "main"."idx_Employees_departmentID" ON "Employees" ("departmentID")
 				`
 import { appendFileSync } from 'node:fs';
 import * as sqlite from ${JSON.stringify(adapterUrl)};
-export const { compareSchemata, generateDDL } = sqlite;
+export const { compareSchemata, generateDDL, migrateSqlite, SqliteMigrateRefusalError } = sqlite;
 const note = (line) => appendFileSync('receipt.log', line + '\\n');
 export function openSqliteDatabase(uri) {
 	const database = sqlite.openSqliteDatabase(uri);
-	try { database.exec('CREATE TABLE guard_probe (id INT)'); }
-	catch (error) {
-		if (error.errcode !== 8) throw error;
-		note(new URL(uri).searchParams.get('mode') + ': read-only');
+	const mode = new URL(uri).searchParams.get('mode');
+	if (mode === 'ro') {
+		try { database.exec('CREATE TABLE guard_probe (id INT)'); }
+		catch (error) {
+			if (error.errcode !== 8) throw error;
+			note('ro: read-only');
+		}
+	} else {
+		note(mode);
 	}
 	const close = database.close.bind(database);
-	database.close = () => { close(); note('closed'); };
+	database.close = () => {
+		close();
+		note('closed');
+		if (process.env.DBSP_TEST_SQLITE_CLOSE_FAILURE) throw new Error('test close failure');
+	};
 	return database;
 }
 export function introspect(database, options) {
@@ -2327,6 +2363,330 @@ export function introspect(database, options) {
 		]);
 		return JSON.parse(queried.stdout);
 	}
+
+	const simpleDefinition = `import { schema } from '@dbsp/core';
+export default schema({ employees: { id: { type: 'integer', primaryKey: true }, name: 'text' } });`;
+	const officeDefinition = `import { schema } from '@dbsp/core';
+export default schema({ employees: { id: { type: 'integer', primaryKey: true }, name: 'text', office: { type: 'text', nullable: true } } });`;
+
+	function sqliteMigrate(
+		directory: string,
+		file: string,
+		schemaFile: string,
+		status: number,
+		...options: string[]
+	) {
+		const result = execute(directory, [
+			'migrate',
+			schemaFile,
+			'--db',
+			`sqlite:${file}`,
+			'--format',
+			'json',
+			...options,
+		]);
+		expect([result.status, result.stderr], result.stdout).toStrictEqual([
+			status,
+			'',
+		]);
+		return JSON.parse(result.stdout);
+	}
+
+	it('checks and applies a SQLite migration while preserving existing rows and unmanaged tables', async () => {
+		const directory = await project(true);
+		const file = process.platform === 'win32' ? 'Team #%.db' : 'Team #?%.db';
+		const absolute = join(directory, file);
+		await writeFile(join(directory, 'base.ts'), simpleDefinition);
+		await writeFile(join(directory, 'office.ts'), officeDefinition);
+		expect(
+			sqliteMigrate(directory, file, 'base.ts', 0, '--apply'),
+		).toStrictEqual({
+			outcome: 'applied',
+			exitCode: 0,
+			unmanagedTables: [],
+			applied: ['create_table:employees'],
+		});
+		if (process.platform !== 'win32')
+			expect((await stat(absolute)).mode & 0o777).toBe(0o600);
+		sqliteFile(
+			directory,
+			file,
+			"INSERT INTO employees (id, name) VALUES (1, 'Ada'); CREATE TABLE unmanaged (id INT); INSERT INTO unmanaged VALUES (9);",
+		);
+		const before = await readFile(absolute);
+		const receiptPath = join(directory, 'receipt.log');
+		await writeFile(receiptPath, '');
+		expect(sqliteMigrate(directory, file, 'office.ts', 2)).toStrictEqual({
+			outcome: 'would-apply',
+			exitCode: 2,
+			unmanagedTables: ['unmanaged'],
+			planDigest:
+				'975342359fb98d7ce6906bdd6f590d921dbcd582bd00a60f75153c00446df91c',
+			steps: [
+				{
+					kind: 'add_column',
+					table: 'employees',
+					column: 'office',
+					sql: 'ALTER TABLE "main"."employees" ADD COLUMN "office" TEXT;',
+				},
+			],
+		});
+		expect(await readFile(absolute)).toStrictEqual(before);
+		expect(await readFile(receiptPath, 'utf8')).toBe('ro: read-only\nclosed\n');
+		expect(
+			sqliteMigrate(
+				directory,
+				file,
+				'office.ts',
+				0,
+				'--apply',
+				'--schema',
+				'main',
+			),
+		).toStrictEqual({
+			outcome: 'applied',
+			exitCode: 0,
+			unmanagedTables: ['unmanaged'],
+			applied: ['add_column:employees.office'],
+		});
+		const clean = {
+			outcome: 'no-drift',
+			exitCode: 0,
+			unmanagedTables: ['unmanaged'],
+		};
+		expect(
+			sqliteMigrate(directory, file, 'office.ts', 0, '--check'),
+		).toStrictEqual(clean);
+		expect(
+			sqliteMigrate(directory, file, 'office.ts', 0, '--apply'),
+		).toStrictEqual(clean);
+		const after = await readFile(absolute);
+		const refused = {
+			outcome: 'failed',
+			exitCode: 1,
+			code: 'unsupported-change',
+			address: { table: 'employees', object: 'office' },
+			error:
+				'To remove SQLite column "office", name it in allowDropColumns. To keep it, declare it in the target schema.',
+			hint: 'For changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.',
+		};
+		for (const mode of ['--check', '--apply'])
+			expect(sqliteMigrate(directory, file, 'base.ts', 1, mode)).toStrictEqual(
+				refused,
+			);
+		expect(await readFile(absolute)).toStrictEqual(after);
+		const handle = new DatabaseSync(absolute, { readOnly: true });
+		try {
+			expect({
+				...handle.prepare('SELECT * FROM employees').get(),
+			}).toStrictEqual({ id: 1, name: 'Ada', office: null });
+			expect({
+				...handle.prepare('SELECT * FROM unmanaged').get(),
+			}).toStrictEqual({ id: 9 });
+		} finally {
+			handle.close();
+		}
+		expect(await readFile(receiptPath, 'utf8')).toBe(
+			'ro: read-only\nclosed\nrw\nclosed\nro: read-only\nclosed\nrw\nclosed\nro: read-only\nclosed\nrw\nclosed\n',
+		);
+		await writeFile(
+			join(directory, 'logging.ts'),
+			`console.log('schema diagnostic %s', 'log'); console.info('schema diagnostic %s', 'info'); process.stdout.write('direct schema diagnostic\\n');\n${officeDefinition}`,
+		);
+		// The terminal guard formats arguments before calling the underlying console method.
+		const observeStderr = `data:text/javascript,${encodeURIComponent(`
+			const print = console.error;
+			console.error = (...args) => {
+				if (typeof args[0] === 'string' && args[0].startsWith('schema diagnostic ')) {
+					process.stderr.write(args.length === 1 ? 'formatted: ' : 'original: ');
+				}
+				print(...args);
+			};
+		`)}`;
+		for (const [terminal, route] of [
+			['stderr', 'formatted'],
+			['stdout', 'original'],
+		] as const) {
+			const logged = execute(
+				directory,
+				[
+					'migrate',
+					'logging.ts',
+					'--db',
+					`sqlite:${file}`,
+					'--check',
+					'--format',
+					'json',
+				],
+				undefined,
+				[terminal],
+				observeStderr,
+			);
+			expect([logged.status, logged.stderr]).toStrictEqual([
+				0,
+				`${route}: schema diagnostic log\n${route}: schema diagnostic info\ndirect schema diagnostic\n`,
+			]);
+			expect(JSON.parse(logged.stdout)).toStrictEqual(clean);
+		}
+	}, 120_000);
+
+	it('names the migration API if a foreign-key failure needs a transactional application step', async () => {
+		const directory = await project();
+		const tables =
+			"{ Teams: { id: { type: 'integer', primaryKey: true } }, Badges: { id: { type: 'integer', primaryKey: true }, teamId: 'integer' } }";
+		const dsl = (definition: string) =>
+			`import { schema, ref } from '@dbsp/core'; export default schema(${definition});`;
+		await writeFile(join(directory, 'base.ts'), dsl(tables));
+		await writeFile(
+			join(directory, 'with-key.ts'),
+			dsl(tables.replace("teamId: 'integer'", "teamId: ref('Teams')")),
+		);
+		sqliteMigrate(directory, 'team.db', 'base.ts', 0, '--apply');
+		sqliteFile(
+			directory,
+			'team.db',
+			'INSERT INTO Teams VALUES (1); INSERT INTO Badges VALUES (7, 9);',
+		);
+		const before = await readFile(join(directory, 'team.db'));
+		const failed = execute(directory, [
+			'migrate',
+			'with-key.ts',
+			'--db',
+			'sqlite:team.db',
+			'--apply',
+		]);
+		expect([failed.status, failed.stdout, failed.stderr]).toStrictEqual([
+			1,
+			'',
+			'SQLite migration: failed\nmigration-failed: Foreign-key check failed on SQLite table "Badges" (foreign key 0 referencing "Teams"). Write the child effects explicitly before commit.\nFor changes that require allowances or transactional application steps, use migrateSqlite from @dbsp/adapter-sqlite.\n',
+		]);
+		expect(await readFile(join(directory, 'team.db'))).toStrictEqual(before);
+	}, 120_000);
+
+	it('refuses invalid SQLite migration options and paths before opening or creating a file', async () => {
+		const directory = await project(true);
+		await writeFile(join(directory, 'base.ts'), simpleDefinition);
+		await writeFile(
+			join(directory, 'renaming.ts'),
+			`${simpleDefinition}\nexport const dbCasing = 'snake_case';`,
+		);
+		const fail = (error: string) => ({ outcome: 'failed', exitCode: 1, error });
+		expect(sqliteMigrate(directory, 'absent.db', 'base.ts', 1)).toStrictEqual(
+			fail('unable to open database file'),
+		);
+		for (const [options, error] of [
+			[['--check', '--apply'], 'Choose exactly one of --check and --apply.'],
+			[['--schema', 'aux'], 'SQLite schema "aux" is unsupported. Use main.'],
+			[
+				['--external-index', 'employees:outside'],
+				'--external-index is only supported for PostgreSQL.',
+			],
+		] as const) {
+			expect(
+				sqliteMigrate(directory, 'absent.db', 'base.ts', 1, ...options),
+			).toStrictEqual(fail(error));
+		}
+		expect(
+			sqliteMigrate(directory, 'absent.db', 'renaming.ts', 1, '--apply'),
+		).toStrictEqual(
+			fail(
+				'SQLite uses the schema names as written. Use a schema with dbCasing set to preserve.',
+			),
+		);
+		for (const invalid of ['', ':memory:', 'absent.db/']) {
+			expect(
+				sqliteMigrate(directory, invalid, 'base.ts', 1, '--apply'),
+			).toStrictEqual(fail('Use --db sqlite:<path> with a SQLite file path.'));
+		}
+		expect(
+			sqliteMigrate(directory, 'missing/absent.db', 'base.ts', 1, '--apply'),
+		).toMatchObject({
+			outcome: 'failed',
+			error: expect.stringContaining('ENOENT'),
+		});
+		expect(existsSync(join(directory, 'absent.db'))).toBe(false);
+		expect(existsSync(join(directory, ':memory:'))).toBe(false);
+		expect(existsSync(join(directory, 'receipt.log'))).toBe(false);
+		if (process.platform !== 'win32') {
+			const inside = join(directory, 'physical', 'inside');
+			await mkdir(inside, { recursive: true });
+			await symlink(inside, join(directory, 'reference'), 'dir');
+			await symlink(
+				join(directory, 'absent.db'),
+				join(directory, 'dangling.db'),
+			);
+			expect(
+				sqliteMigrate(directory, 'dangling.db', 'base.ts', 1, '--apply'),
+			).toMatchObject({
+				outcome: 'failed',
+				error: expect.stringContaining('EEXIST'),
+			});
+			expect(existsSync(join(directory, 'absent.db'))).toBe(false);
+			expect(
+				sqliteMigrate(
+					directory,
+					'reference/../new.db',
+					'base.ts',
+					0,
+					'--apply',
+				),
+			).toStrictEqual({
+				outcome: 'applied',
+				exitCode: 0,
+				unmanagedTables: [],
+				applied: ['create_table:employees'],
+			});
+			expect(existsSync(join(directory, 'new.db'))).toBe(false);
+			expect(existsSync(join(directory, 'physical', 'new.db'))).toBe(true);
+		}
+		await writeFile(
+			join(directory, 'node_modules', '@dbsp', 'adapter-sqlite', 'index.mjs'),
+			'export const openSqliteDatabase = () => {};',
+		);
+		expect(
+			sqliteMigrate(directory, 'absent.db', 'base.ts', 1, '--apply'),
+		).toStrictEqual(
+			fail('The linked SQLite adapter must export its migration API.'),
+		);
+		expect(existsSync(join(directory, 'absent.db'))).toBe(false);
+	}, 120_000);
+
+	it('preserves a committed SQLite migration result when closing the connection fails', async () => {
+		const directory = await project(true);
+		await writeFile(join(directory, 'base.ts'), simpleDefinition);
+		await writeFile(join(directory, 'office.ts'), officeDefinition);
+		vi.stubEnv('DBSP_TEST_SQLITE_CLOSE_FAILURE', '1');
+		try {
+			expect(
+				sqliteMigrate(directory, 'office.db', 'office.ts', 1, '--apply'),
+			).toStrictEqual({
+				outcome: 'failed',
+				exitCode: 1,
+				error: 'SQLite connection cleanup failed after migration returned.',
+				cleanupError: 'test close failure',
+				result: {
+					outcome: 'applied',
+					exitCode: 0,
+					unmanagedTables: [],
+					applied: ['create_table:employees'],
+				},
+			});
+			expect(
+				sqliteMigrate(directory, 'office.db', 'base.ts', 1, '--apply'),
+			).toMatchObject({
+				outcome: 'failed',
+				exitCode: 1,
+				code: 'unsupported-change',
+				address: { table: 'employees', object: 'office' },
+				cleanupError: 'test close failure',
+			});
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		expect(sqliteMigrate(directory, 'office.db', 'office.ts', 0)).toStrictEqual(
+			{ outcome: 'no-drift', exitCode: 0, unmanagedTables: [] },
+		);
+	}, 120_000);
 
 	it('emits exact SQLite DDL and verifies the supported catalogue in one read-only observation', async () => {
 		const directory = await project(true);

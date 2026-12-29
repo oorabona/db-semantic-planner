@@ -96,6 +96,20 @@ columns explicitly required. Native `STRICT` and `WITHOUT ROWID` options appear
 as catalogue diagnostics. Use `--no-db-type-comments` to omit the observed
 type declarations from the generated comments.
 
+### Check and apply SQLite migrations from the CLI
+
+```sh
+dbsp migrate ./dbsp.schema.ts --db sqlite:team.db --check --format json
+dbsp migrate ./dbsp.schema.ts --db sqlite:team.db --apply --format json
+```
+
+Check is the default. It requires an existing file, opens it read-only, and
+exits with status 2 when it has a plan, 0 when there is no drift, or 1 on error.
+SQLite may use its usual WAL sidecars during a check.
+Apply calculates the plan against the current file under the write lock. It can
+create a missing file and leaves unmanaged tables in place. Use `migrateSqlite`
+in application code for approved destructive changes or migration callbacks.
+
 Keep `@dbsp/adapter-sqlite` external in your bundler so its installed worker
 file stays alongside the package. Node applications can use ESM `import`
 or CommonJS `require`.
@@ -1928,7 +1942,7 @@ try {
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
-| CLI generation, drift checks and migration commands | PostgreSQL-oriented dbsp CLI using public adapter/schema APIs | `generate ddl --dialect sqlite`, `verify --db sqlite:<path>` and `introspect --db sqlite:<path>` use the linked private adapter. Use `migrateSqlite` for migration. | Generation, verification and introspection available |
+| CLI generation, drift checks and migration commands | PostgreSQL-oriented dbsp CLI using public adapter/schema APIs | `generate ddl --dialect sqlite`, `verify --db sqlite:<path>`, `introspect --db sqlite:<path>` and `migrate --db sqlite:<path>` use the linked private adapter. | Generation, verification, introspection and migration available |
 | CLI export/import and REPL `COPY` | PostgreSQL `COPY`, CLI export and REPL execution | Validated file export/import using typed SQLite statements and a format parser. No PostgreSQL server `COPY` transport | Separate tool |
 
 ### PostgreSQL features and SQLite alternatives
