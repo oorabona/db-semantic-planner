@@ -1639,13 +1639,17 @@ describe('SQLite NQL reference guide reads', () => {
 			}),
 			undefined,
 		);
-		expect(withDump.plan?.decisions).toStrictEqual([
-			expect.objectContaining({
-				type: 'include-strategy',
-				choice: 'join',
-				reasoning: 'relation hint',
-			}),
-		]);
+		expect(withDump).toMatchObject({
+			plan: {
+				decisions: [
+					{
+						type: 'include-strategy',
+						choice: 'join',
+						reasoning: 'relation hint',
+					},
+				],
+			},
+		});
 		expect(await withJoin.all()).toStrictEqual(expected);
 
 		const many = `departments | select id, name | bind units
