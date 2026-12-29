@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from 'node:path';
+import { isAbsolute, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type {
@@ -9,6 +9,7 @@ import type {
 	SqliteRequest,
 } from './driver.js';
 import { readDriverError } from './driver-errors.js';
+import { isWellFormedText } from './values/json.js';
 
 interface PendingCall {
 	readonly command: SqliteCommand;
@@ -32,6 +33,43 @@ function ownedDatabasePath(path: string): string {
 	const directory = process.cwd();
 	// Let SQLite and the filesystem resolve symlinks before parent segments.
 	return (directory.endsWith('/') ? directory : `${directory}/`) + path;
+}
+
+export function ownedExtensionPaths(
+	paths: readonly string[],
+	platform = process.platform,
+): readonly string[] {
+	if (!Array.isArray(paths))
+		throw new TypeError('SQLite extensions must be a list of library paths.');
+	return Array.from({ length: paths.length }, (_, index) => {
+		const path: unknown = paths[index];
+		if (
+			typeof path !== 'string' ||
+			!isWellFormedText(path) ||
+			!(platform === 'win32'
+				? isWindowsLibraryPath(path)
+				: posix.isAbsolute(path) && isLibraryFilename(path.split('/').at(-1)))
+		)
+			throw new TypeError('Use absolute local paths for SQLite extensions.');
+		return path;
+	});
+}
+
+function isLibraryFilename(component: string | undefined): boolean {
+	return Boolean(component) && component !== '.' && component !== '..';
+}
+
+function isWindowsLibraryPath(path: string): boolean {
+	const components = path.slice(3);
+	const parts = components.split(/[\\/]/);
+	const device = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
+	return (
+		/^[a-z]:[\\/]/i.test(path) &&
+		isLibraryFilename(parts.at(-1)) &&
+		!/[<>:"|?*]/.test(components) &&
+		![...components].some((character) => character.charCodeAt(0) < 32) &&
+		!parts.some((part) => device.test(part))
+	);
 }
 
 function pendingOutcome(
@@ -65,14 +103,15 @@ export class SqliteWorkerPort implements SqlitePort {
 	private closing = false;
 	failure: Error | undefined;
 
-	constructor(path: string) {
+	constructor(path: string, extensions: readonly string[] = []) {
 		const database = ownedDatabasePath(path);
+		const libraries = ownedExtensionPaths(extensions);
 		let worker: Worker;
 		try {
 			// A file worker cannot inherit flags such as --input-type=module.
 			worker = new Worker(workerUrl, {
 				execArgv: [],
-				workerData: { path: database },
+				workerData: { path: database, libraries },
 			});
 		} catch (error) {
 			this.ended = Promise.resolve();

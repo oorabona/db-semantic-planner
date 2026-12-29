@@ -24,7 +24,7 @@ import {
 	withSqliteEnum,
 } from '../values/enum.js';
 import { generateDDL, lookupIndexBase, schemaIndexes } from './ddl.js';
-import { canonicalKeyDefault, renderDefault } from './defaults.js';
+import { canonicalKeyDefault, readDefault, renderDefault } from './defaults.js';
 import {
 	primaryColumns,
 	type SqliteIntrospectedModel,
@@ -375,6 +375,7 @@ function defaultSql(
 	const text = trimSqliteWhitespace(sql);
 	if (sqliteName(text) === 'null') return { sql: 'NULL' };
 	const type = classifySqliteColumn(column);
+	if (type.kind === 'vector') return readDefault(text, type);
 	if (type.kind === 'enum') {
 		const literal = textOrNullDefault(text);
 		if (typeof literal === 'string') return { sql: quoteText(literal) };

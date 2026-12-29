@@ -100,11 +100,12 @@ export function checkSqliteReadWindows(
 	intent: QueryIntent,
 	allowWindows: boolean,
 	fts5Read = false,
+	vectorRead = false,
 ): ReadonlyMap<string, WindowIntent> {
 	const windows = new Map<string, WindowIntent>();
 	const { select } = intent;
 	if (!allowWindows || select?.type !== 'expressions') {
-		checkSqliteExpressions(intent, true, fts5Read);
+		checkSqliteExpressions(intent, true, fts5Read, vectorRead);
 		return windows;
 	}
 	const columns = select.columns.filter((expression) => {
@@ -118,6 +119,7 @@ export function checkSqliteReadWindows(
 		windows.size ? { ...intent, select: { ...select, columns } } : intent,
 		true,
 		fts5Read,
+		vectorRead,
 	);
 	return windows;
 }
@@ -159,6 +161,7 @@ export function lowerSqliteWindow(
 			type.kind === 'json' ||
 			type.kind === 'jsonb' ||
 			type.kind === 'list' ||
+			type.kind === 'vector' ||
 			(type.kind === 'decimal' && type.scale === undefined)
 		)
 			invalidWindow(

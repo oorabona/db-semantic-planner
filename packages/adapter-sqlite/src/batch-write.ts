@@ -58,7 +58,10 @@ export function assignSqliteColumn(
 			!dateToTimestamp &&
 			!jsonToJsonb) ||
 		(from.kind === 'list' &&
-			(operation === 'batch' || !isDeepStrictEqual(from, to)))
+			(operation === 'batch' || !isDeepStrictEqual(from, to))) ||
+		(from.kind === 'vector' &&
+			to.kind === 'vector' &&
+			from.dimensions !== to.dimensions)
 	) {
 		throw new InvalidOperationError(
 			operation === 'batch' ? 'SQLite batch assignment' : 'SQLite assignment',
