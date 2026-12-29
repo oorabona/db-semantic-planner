@@ -7,7 +7,7 @@ import {
 import {
 	type ColumnIR,
 	type CompiledNqlQuery,
-	type CteQueryIntent,
+	type InsertSelectIntent,
 	type ModelIR,
 	NotYetSupportedError,
 	type NqlRuntimeBinding,
@@ -161,7 +161,7 @@ export function compileSqliteNqlRuntimeCte(
 export function sqliteNqlCtes(
 	bundle: CompiledNqlQuery,
 	model: ModelIR,
-): CteQueryIntent['ctes'] {
+): NonNullable<InsertSelectIntent['ctes']> {
 	const step = issuedValueMark(bundle, NQL_PROGRAM_STEP) as
 		| NqlProgramStepScope
 		| undefined;
@@ -172,11 +172,13 @@ export function sqliteNqlCtes(
 			query,
 		}));
 	const dependencies = step.dependencies && new Set(step.dependencies);
-	return step.names.flatMap<CteQueryIntent['ctes'][number]>((name) => {
-		if (dependencies && !dependencies.has(name)) return [];
-		const captured = bundle.runtimeBindings?.get(name);
-		if (captured) return [sqliteNqlRuntimeCte(name, captured, model)];
-		const query = bundle.bindings?.get(name);
-		return query ? [{ kind: 'simpleCte', name, query }] : [];
-	});
+	return step.names.flatMap<NonNullable<InsertSelectIntent['ctes']>[number]>(
+		(name) => {
+			if (dependencies && !dependencies.has(name)) return [];
+			const captured = bundle.runtimeBindings?.get(name);
+			if (captured) return [sqliteNqlRuntimeCte(name, captured, model)];
+			const query = bundle.bindings?.get(name);
+			return query ? [{ kind: 'simpleCte', name, query }] : [];
+		},
+	);
 }

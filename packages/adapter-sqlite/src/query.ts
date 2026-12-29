@@ -3452,7 +3452,9 @@ export function prepareSqliteNqlSetSources<T>(
 	};
 }
 
-function sqliteNamedWildcard(query: QueryIntent): 'root' | 'mixed' | undefined {
+export function sqliteNamedWildcard(
+	query: QueryIntent,
+): 'root' | 'mixed' | undefined {
 	const { select } = query;
 	if (!select || select.type === 'all') return 'root';
 	if (

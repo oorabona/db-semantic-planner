@@ -3418,11 +3418,22 @@ export function prepareBatchSelect(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 	checkCtePlan?: (report: PlanReport, name: string | undefined) => void,
+	cteRead?: {
+		readonly allowLimit: true;
+		readonly prepareProducer: (query: QueryIntent, name: string) => QueryIntent;
+	},
 ): PreparedBatchSelect {
 	const label = intent.type;
 	const fail = (text: string) => new InvalidOperationError(operation, text);
 	if (intent.ctes !== undefined)
-		return prepareCteSelect(operation, intent, options, deps, checkCtePlan);
+		return prepareCteSelect(
+			operation,
+			intent,
+			options,
+			deps,
+			checkCtePlan,
+			cteRead,
+		);
 	const readDeps = withIssuedReadDeps(intent.select, deps);
 	const issued = issuedReadPlan(intent.select, readDeps, deps.defaultFilters);
 	const report =
@@ -3641,9 +3652,9 @@ export function prepareBatchSelect(
 /**
  * Check and compile a select-form intent that ends a `withCte` chain (#1212).
  * Its read is rooted at one of the chain's CTEs, lists exactly `columns`, in
- * order, and carries nothing else but a where; the checks run on the plan
- * that is compiled. The chain and the read are compiled as `WITH … SELECT`,
- * the INSERT's body.
+ * order. Typed chains admit a WHERE, and NQL sources also admit a LIMIT.
+ * The checks run on the plan that is compiled. The chain and the read are
+ * compiled as `WITH … SELECT`, the INSERT's body.
  */
 function prepareCteSelect(
 	operation: 'insert' | 'upsert',
@@ -3653,6 +3664,7 @@ function prepareCteSelect(
 	checkCtePlan:
 		| ((report: PlanReport, name: string | undefined) => void)
 		| undefined,
+	cteRead: Parameters<typeof prepareBatchSelect>[5],
 ): PreparedBatchSelect {
 	const label = intent.type;
 	const fail = (text: string) => new InvalidOperationError(operation, text);
@@ -3699,6 +3711,7 @@ function prepareCteSelect(
 			if (
 				typeof key === 'string' &&
 				!BATCH_SELECT_PROPERTIES.has(key) &&
+				!(cteRead?.allowLimit && key === 'limit') &&
 				presentProperty(Reflect.get(read, key))
 			)
 				throw fail(`${label} reads one CTE of its chain, with a where`);
@@ -3753,6 +3766,7 @@ function prepareCteSelect(
 		assignments === undefined
 			? undefined
 			: { name: readSource, inputs: assignments },
+		cteRead?.prepareProducer,
 	);
 	if (!planned) throw fail(`${label} read was not planned`);
 	const ast = requireStatementAst(compiled, `the read of ${label}`);
