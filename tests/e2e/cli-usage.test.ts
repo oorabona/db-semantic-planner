@@ -1642,25 +1642,43 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		]);
 	}, 120_000);
 
-	it('keeps projected columns on an empty result and requires an observed row count', async () => {
+	it('asserts original parameter types and requires observed database results', async () => {
 		const { directory, file } = await fixture();
 		await writeFile(
 			join(directory, 'observations.dbsp'),
 			[
 				'employees | where id = 999 | select id',
 				"insert into employees set id = 1, name = 'Duplicate', active = false!",
+				'employees | where id = 999 | select name',
+				'employees | select missingColumn',
+				'!SELECT 1',
 			].join('\n'),
 		);
 		await writeFile(
 			join(directory, 'observations.assert.dbsp'),
 			[
 				'--- query: 0',
+				'params.type: ["bigint"]',
+				'params.value: 999',
 				'db.column.exists: id',
 				'db.rows.equals: 0',
+				'db.output:',
+				'| id |',
 				'--- query: 1',
+				'db.success: false',
 				'db.rows.equals: 0',
 				'db.rows.min: 0',
 				'db.rows.max: 0',
+				'db.output:',
+				'| id |',
+				'db.output.contains: UNIQUE constraint failed',
+				'--- query: 2',
+				'db.output:',
+				'| missing |',
+				'--- query: 3',
+				'db.rows.equals: 0',
+				'--- query: 4',
+				'db.rows.equals: 0',
 			].join('\n'),
 		);
 		const observed = run(
@@ -1687,23 +1705,61 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				params: ['1', 'Duplicate', '0'],
 				error: 'Database error: UNIQUE constraint failed: employees.id',
 			},
+			{
+				sql: 'SELECT "employees"."name" FROM "main"."employees" WHERE "employees"."id" = $1',
+				params: ['999'],
+				rows: [],
+				rowCount: 0,
+				columns: ['name'],
+			},
+			{ status: 'failed', type: 'query' },
+			{ status: 'failed', type: 'command' },
 		]);
 		expect(observed.queries[1]).not.toHaveProperty('rowCount');
+		expect(observed.queries[0]).not.toHaveProperty('boundParameters');
 		expect(observed.assertions).toMatchObject({
-			total: 5,
-			passed: 2,
-			failed: 3,
+			total: 14,
+			passed: 6,
+			failed: 8,
 			skipped: 0,
 			results: [
 				{ passed: true },
 				{
 					passed: false,
-					assertions: ['equals', 'min', 'max'].map((comparison) => ({
-						type: `db.rows.${comparison}`,
-						expected: 0,
-						passed: false,
-						message: 'Database row count is unavailable.',
-					})),
+					assertions: [
+						{ type: 'success', expected: false, passed: true },
+						{ type: 'db.rows.equals', passed: false },
+						{ type: 'db.rows.min', passed: false },
+						{ type: 'db.rows.max', passed: false },
+						{ type: 'db.output', passed: false },
+						{ type: 'db.output.contains', passed: false },
+					],
+				},
+				{
+					passed: false,
+					assertions: [
+						{ type: 'db.output', passed: false, actual: 'columns: name' },
+					],
+				},
+				{
+					passed: false,
+					assertions: [
+						{
+							type: 'db.rows.equals',
+							passed: false,
+							message: 'Database assertions require successful execution.',
+						},
+					],
+				},
+				{
+					passed: false,
+					assertions: [
+						{
+							type: 'db.rows.equals',
+							passed: false,
+							message: 'Database assertions require successful execution.',
+						},
+					],
 				},
 			],
 		});
@@ -1752,6 +1808,61 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				columns: ['id', 'department'],
 			},
 		]);
+	}, 120_000);
+
+	it('reports the committed SQLite execution when its result cannot be shown', async () => {
+		const { directory, file } = await fixture();
+		await writeFile(
+			join(directory, 'dbsp.schema.ts'),
+			`import { schema } from '@dbsp/core';
+			export default schema({ employees: { id: { type: 'integer', primaryKey: true }, name: 'text', active: 'boolean' }, documents: { id: { type: 'integer', primaryKey: true }, payload: { type: 'json', dbType: 'json' } } });`,
+		);
+		const database = new DatabaseSync(file);
+		try {
+			database.exec(
+				'CREATE TABLE documents (id INT NOT NULL PRIMARY KEY, payload TEXT NOT NULL)',
+			);
+			database
+				.prepare('INSERT INTO documents VALUES (1, ?)')
+				.run(`${'['.repeat(3500)}0${']'.repeat(3500)}`);
+		} finally {
+			database.close();
+		}
+		await writeFile(
+			join(directory, 'display.dbsp'),
+			[
+				"insert into employees set id = 3, name = 'Cy', active = true | select id | bind added \\",
+				'documents | select id, payload!',
+				'employees | select id | order by id',
+			].join('\n'),
+		);
+		const result = run(directory, [...db, '--input', 'display.dbsp']);
+		expect(result.summary).toStrictEqual({
+			executed: 2,
+			compiled: 0,
+			failed: 0,
+			notRun: 0,
+		});
+		expect(result.queries).toMatchObject([
+			{
+				sql: 'SELECT "documents"."id", "documents"."payload" FROM "main"."documents"',
+				params: [],
+				status: 'executed',
+				dbSuccess: true,
+				rowCount: 1,
+				affectedRows: 1,
+				columns: ['id', 'payload'],
+				presentationError:
+					'Executed, the result cannot be shown: Maximum call stack size exceeded',
+			},
+			{
+				sql: 'SELECT "employees"."id" FROM "main"."employees" ORDER BY "employees"."id" ASC NULLS LAST',
+				params: [],
+				rows: [{ id: 1 }, { id: 2 }, { id: 3 }],
+			},
+		]);
+		expect(result.queries[0]).not.toHaveProperty('rows');
+		expect(result.queries[0]).not.toHaveProperty('error');
 	}, 120_000);
 
 	it('previews unconfirmed writes and reports confirmed changes separately from the answer', async () => {
@@ -1949,21 +2060,36 @@ describe('SQLite NQL batches in dbsp repl', () => {
 		expect(existsSync(join(directory, 'missing.db'))).toBe(false);
 		await writeFile(
 			join(directory, 'blocked.dbsp'),
-			'!SELECT 1\n.import anything.sql\n.exit\n',
+			[
+				'!SELECT 1',
+				'.import anything.sql',
+				'\\',
+				'.tables',
+				'\\',
+				'!SELECT 1',
+				'.exit',
+			].join('\n'),
 		);
 		const blocked = run(directory, [...db, '--input', 'blocked.dbsp'], 1);
 		expect(blocked.summary).toStrictEqual({
 			executed: 1,
 			compiled: 0,
-			failed: 2,
+			failed: 4,
 			notRun: 0,
 		});
 		expect(
-			blocked.queries.slice(0, 2).map(({ error }: { error: string }) => error),
-		).toStrictEqual([
-			'SQLite batch mode accepts NQL and .exit or .quit. Confirm writes with a trailing !.',
-			'SQLite batch mode accepts NQL and .exit or .quit. Confirm writes with a trailing !.',
-		]);
+			blocked.queries
+				.slice(0, 4)
+				.map(({ error, type }: { error: string; type: string }) => [
+					type,
+					error,
+				]),
+		).toStrictEqual(
+			Array.from({ length: 4 }, () => [
+				'command',
+				'SQLite batch mode accepts NQL and .exit or .quit. Confirm writes with a trailing !.',
+			]),
+		);
 		const ledger = execute(directory, ['inspect', '--db', `sqlite:${file}`]);
 		expect(ledger.status).toBe(1);
 		expect(ledger.stderr).toContain(
