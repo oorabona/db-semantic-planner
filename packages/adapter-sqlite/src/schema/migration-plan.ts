@@ -8,6 +8,7 @@ import type {
 	UniqueConstraintIR,
 } from '@dbsp/types';
 import { prepareSqliteMetadata } from '../metadata-statement.js';
+import { bindSqliteEnum } from '../values/enum.js';
 import { compareSqliteCatalogue, type SqliteSchemaDiff } from './compare.js';
 import { addColumnDefinition, type schemaStatements } from './ddl.js';
 import {
@@ -715,7 +716,10 @@ export function planNativeMigration(
 				addRebuild(early, change);
 				continue;
 			}
-			const definition = addColumnDefinition(table, field);
+			const definition = addColumnDefinition(
+				table,
+				bindSqliteEnum(field, model.enums),
+			);
 			if (
 				observed.sqlite.get(table)?.strict &&
 				!['int', 'integer', 'real', 'text', 'blob', 'any'].includes(

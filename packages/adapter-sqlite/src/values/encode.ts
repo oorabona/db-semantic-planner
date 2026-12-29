@@ -112,6 +112,10 @@ function encodeNonNull(
 			return encodeInteger(value, type.bits);
 		case 'text':
 			return encodeText(value, type.maxLength);
+		case 'enum':
+			return typeof value === 'string' && type.definition.values.includes(value)
+				? value
+				: undefined;
 		case 'uuid':
 			return encodeUuid(value);
 		case 'boolean':
@@ -141,6 +145,7 @@ function encodeNonNull(
 const assignmentShapes = {
 	integer: 'a safe integer, bigint or decimal integer text within range',
 	text: 'well-formed text without NUL and within the declared length',
+	enum: 'a label declared by the enum',
 	uuid: 'canonical hyphenated UUID text',
 	boolean: 'a JavaScript boolean',
 	float: 'a finite JavaScript number',
@@ -173,7 +178,10 @@ export function encodeSqliteValue(
 	}
 	const result = encodeNonNull(type, value);
 	if (result !== undefined) return result;
-	const declaration = column.originalDbType ?? column.type;
+	const declaration =
+		type.kind === 'enum'
+			? type.definition.name
+			: (column.originalDbType ?? column.type);
 	throw new TypeError(
 		`${column.name}: expected a valid ${declaration} assignment using ${assignmentShapes[type.kind]}`,
 	);

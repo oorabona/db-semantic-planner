@@ -148,7 +148,8 @@ function encodeAssignment(
 			intent.name.toLowerCase() === 'now' &&
 			intent.args.length === 0 &&
 			!intent.distinct &&
-			!intent.aggOrderBy?.length
+			!intent.aggOrderBy?.length &&
+			classifySqliteColumn(column).kind !== 'enum'
 		) {
 			return sql(renderDefault({ ...column, default: 'now()' }));
 		}
@@ -287,9 +288,14 @@ function validateMultipleConflictUpdates(
 	validateConflictAssignments(model, table, key, assigned);
 	for (const column of key) {
 		const { kind } = classifySqliteColumn(column);
-		if (kind !== 'integer' && kind !== 'text' && kind !== 'uuid')
+		if (
+			kind !== 'integer' &&
+			kind !== 'text' &&
+			kind !== 'uuid' &&
+			kind !== 'enum'
+		)
 			refuseConflictUpdate(
-				'Multiple DO UPDATE rows require integer, text or UUID conflict keys.',
+				'Multiple DO UPDATE rows require integer, text, UUID, or declared enum conflict keys.',
 			);
 	}
 	const seen = new Set<string>();

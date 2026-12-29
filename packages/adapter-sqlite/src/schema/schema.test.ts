@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { createOrm, eq, ModelIRImpl, ref, schema } from '@dbsp/core';
+import { createOrm, eq, fn, ModelIRImpl, ref, schema } from '@dbsp/core';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
 	compareSchemata,
@@ -27,6 +27,227 @@ const inferredForeignKeySchema = schema({
 	employees: { id: { type: 'integer', primaryKey: true } },
 	memos: { employeeId: ref('employees', { inverse: 'memo', unique: true }) },
 });
+
+it.each([null, { sql: 'NULL' }] as const)(
+	'refuses a NULL enum default on a nonnullable column (%j)',
+	async (defaultValue) => {
+		const database = open({ onTestFinished });
+		const declare = (nullable: boolean) =>
+			schema(
+				{
+					tasks: {
+						id: { type: 'integer', primaryKey: true },
+						phase: {
+							type: 'text',
+							dbType: { enum: 'status' },
+							default: defaultValue,
+							nullable,
+						},
+					},
+				},
+				undefined,
+				undefined,
+				{ enums: { status: ['queued', 'done'] } },
+			);
+		const nonnullable = declare(false);
+		await expect(
+			migrateSqlite(database, { schema: nonnullable }),
+		).rejects.toThrow('NULL default requires a nullable SQLite enum column');
+		expect(introspect(database).tables.has('tasks')).toBe(false);
+		const nullable = declare(true);
+		await migrateSqlite(database, { schema: nullable });
+		const orm = createOrm({
+			schema: nullable,
+			adapter: createSqliteAdapter(database),
+		});
+		expect(
+			await orm
+				.insert('tasks')
+				.values({ id: 1 })
+				.returning(['id', 'phase'])
+				.execute(),
+		).toStrictEqual([{ id: 1, phase: null }]);
+	},
+);
+
+it('preserves a clock-shaped enum label as a default and refuses a clock assignment', async (test) => {
+	const database = open(test);
+	const definition = schema(
+		{
+			tasks: {
+				id: { type: 'integer', primaryKey: true },
+				phase: { type: 'text', dbType: { enum: 'status' }, default: 'now()' },
+			},
+		},
+		undefined,
+		undefined,
+		{ enums: { status: ['queued', 'now()'] } },
+	);
+	await migrateSqlite(database, { schema: definition });
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	expect(
+		await orm
+			.insert('tasks')
+			.values({ id: 1 })
+			.returning(['id', 'phase'])
+			.execute(),
+	).toStrictEqual([{ id: 1, phase: 'now()' }]);
+	await expect(
+		orm
+			.insert('tasks')
+			.values({ id: 2, phase: fn('now') })
+			.execute(),
+	).rejects.toThrow('SQLite assignment');
+	expect(await orm.select('tasks').all()).toStrictEqual([
+		{ id: 1, phase: 'now()' },
+	]);
+});
+
+it('keeps ordinary named CHECKs that do not encode an enum', (test) => {
+	const database = open(test);
+	const definition = schema(
+		{ ordinary: { name: 'text' } },
+		{
+			ordinary: {
+				checkConstraints: [
+					{ name: 'dbsp_enum:manual', expression: "name <> ''" },
+					{ name: 'dbsp_enum:label:name', expression: 'length(name) < 70' },
+				],
+			},
+		},
+	);
+	const statements = generateDDL(definition.model);
+	expect(statements).toStrictEqual([
+		`CREATE TABLE "main"."ordinary" (
+  "name" TEXT NOT NULL,
+  CONSTRAINT "dbsp_enum:manual" CHECK (name <> ''),
+  CONSTRAINT "dbsp_enum:label:name" CHECK (length(name) < 70)
+);`,
+	]);
+	for (const statement of statements) database.exec(statement);
+	const observed = introspect(database);
+	expect(observed.enums).toBeUndefined();
+	expect(compareSchemata(definition.model, observed)).toMatchObject({
+		changes: [],
+		refusals: [],
+	});
+});
+
+it.each(['direct', 'worker'] as const)(
+	'round trips declared enum labels and column identities on %s',
+	async (mode) => {
+		const definition = schema(
+			{
+				tasks: {
+					phase: { type: 'text', dbType: { enum: 'status:phase%' } },
+					'future:phase': {
+						type: 'text',
+						dbType: { enum: 'status:phase%' },
+						nullable: true,
+						default: 'now()',
+					},
+				},
+			},
+			undefined,
+			undefined,
+			{ enums: { 'status:phase%': ['queued', "a'b", '00', 'étude', 'now()'] } },
+		);
+		const statements = generateDDL(definition.model);
+		expect(statements).toStrictEqual([
+			`CREATE TABLE "main"."tasks" (
+  "phase" TEXT NOT NULL,
+  "future:phase" TEXT DEFAULT 'now()',
+  CONSTRAINT "dbsp_enum:status%3Aphase%25:phase" CHECK ("phase" IN ('queued', 'a''b', '00', 'étude', 'now()')),
+  CONSTRAINT "dbsp_enum:status%3Aphase%25:future%3Aphase" CHECK ("future:phase" IN ('queued', 'a''b', '00', 'étude', 'now()'))
+);`,
+		]);
+		const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-enum-'));
+		onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+		const filename = join(directory, 'enums.sqlite');
+		const database = openSqliteDatabase(filename);
+		onTestFinished(() => database.close());
+		for (const statement of statements) database.exec(statement);
+		database.exec(`
+			CREATE TABLE native_tasks (phase TEXT,
+				CONSTRAINT "dbsp_enum:status%3Aphase%25:phase" CHECK ("phase" IN ('queued', 'a''b', '00', 'étude', 'now()'))
+			) STRICT;
+			CREATE TABLE plain (phase TEXT CHECK (phase IN ('queued')), other TEXT,
+				CONSTRAINT "dbsp_enum:status%3Aphase%25:phase" CHECK ("other" IN ('queued')),
+				CONSTRAINT "dbsp_enum:annotation:phase" CHECK /* note */ ("phase" IN ('queued'))
+			);`);
+		const read = async () => {
+			if (mode === 'direct') return introspect(database);
+			const built = await import('@dbsp/adapter-sqlite');
+			const owned = built.createSqliteAdapter(filename);
+			try {
+				return await built.introspect(owned);
+			} finally {
+				await owned.close();
+			}
+		};
+		const observed = await read();
+		expect(observed.enums).toStrictEqual(
+			new Map([
+				[
+					'status:phase%',
+					{
+						name: 'status:phase%',
+						values: ['queued', "a'b", '00', 'étude', 'now()'],
+					},
+				],
+			]),
+		);
+		for (const name of ['tasks', 'native_tasks']) {
+			expect(
+				observed
+					.getTable(name)
+					?.columns.map(
+						({ name, originalDbType, originalDbTypeSchemaScope }) => [
+							name,
+							originalDbType,
+							originalDbTypeSchemaScope,
+						],
+					),
+			).toStrictEqual(
+				name === 'tasks'
+					? [
+							['phase', '"status:phase%"', 'target'],
+							['future:phase', '"status:phase%"', 'target'],
+						]
+					: [['phase', '"status:phase%"', 'target']],
+			);
+		}
+		expect(observed.getTable('plain')?.checkConstraints).toStrictEqual([
+			{ name: 'sqlite_check_1', expression: "CHECK (phase IN ('queued'))" },
+			{
+				name: 'dbsp_enum:status%3Aphase%25:phase',
+				expression: `CHECK ("other" IN ('queued'))`,
+			},
+			{
+				name: 'dbsp_enum:annotation:phase',
+				expression: `CHECK ("phase" IN ('queued'))`,
+			},
+		]);
+		database.exec("INSERT INTO tasks (phase) VALUES ('00')");
+		expect(database.prepare('SELECT * FROM tasks').all()).toEqual([
+			{ phase: '00', 'future:phase': 'now()' },
+		]);
+		database.exec(`CREATE TABLE inconsistent (phase TEXT,
+			CONSTRAINT "dbsp_enum:status%3Aphase%25:phase" CHECK ("phase" IN ('00', 'queued'))
+		)`);
+		const conflicting = await read();
+		expect(conflicting.enums).toBeUndefined();
+		const compared = compareSchemata(definition.model, conflicting);
+		expect(compared.refusals).toContainEqual({
+			table: 'tasks',
+			object: 'status:phase%',
+			reason: 'SQLite enum CHECKs disagree on the ordered label list',
+		});
+	},
+);
 
 it('round trips a unique foreign key inferred as the primary key', async (test) => {
 	const definition = inferredForeignKeySchema;

@@ -84,6 +84,7 @@ export function hasSqliteGroupingEquality(type: SqliteColumnType): boolean {
 		type.kind === 'integer' ||
 		type.kind === 'boolean' ||
 		type.kind === 'text' ||
+		type.kind === 'enum' ||
 		(type.kind === 'decimal' && type.scale !== undefined)
 	);
 }

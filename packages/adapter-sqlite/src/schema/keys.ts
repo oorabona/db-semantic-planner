@@ -122,6 +122,8 @@ export function sameKeyEncoding(
 	source: SqliteColumnType,
 	target: SqliteColumnType,
 ): boolean {
+	if (source.kind === 'enum' && target.kind === 'enum')
+		return source.definition.name === target.definition.name;
 	if (source.kind === 'decimal' && target.kind === 'decimal')
 		return source.scale === target.scale;
 	if (source.kind === 'list' && target.kind === 'list') {

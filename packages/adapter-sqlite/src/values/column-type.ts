@@ -1,4 +1,5 @@
-import type { ColumnIR } from '@dbsp/types';
+import type { ColumnIR, EnumIR } from '@dbsp/types';
+import { sqliteEnumType } from './enum.js';
 
 type IntegerType = { kind: 'integer'; bits: 16 | 32 | 64 };
 type TextType = { kind: 'text'; maxLength?: number };
@@ -15,6 +16,7 @@ export type SqliteColumnType =
 	| TextType
 	| UuidType
 	| DecimalType
+	| { kind: 'enum'; definition: EnumIR }
 	| { kind: 'list'; element: ListElement }
 	| { [Kind in TemporalKind]: { kind: Kind; precision: 6 } }[TemporalKind]
 	| { [Kind in PlainKind]: { kind: Kind } }[PlainKind];
@@ -131,6 +133,8 @@ export function sqliteColumnDeclaration(column: ColumnIR): string {
 
 /** Classify a logical declaration for SQLite storage and assignment. */
 export function classifySqliteColumn(column: ColumnIR): SqliteColumnType {
+	const definition = sqliteEnumType(column);
+	if (definition !== undefined) return { kind: 'enum', definition };
 	const declared = sqliteColumnDeclaration(column);
 	const spelling = declared.trim();
 	const array = /\[\s*\]$/.exec(spelling);

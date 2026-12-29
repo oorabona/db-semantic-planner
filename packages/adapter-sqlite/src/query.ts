@@ -101,6 +101,7 @@ import {
 	sqliteJsonbOperand,
 	sqliteJsonbTextKey,
 } from './dialect.js';
+import { compareSqliteEnum, sqliteEnumRank } from './enum-read.js';
 import { jsonAssembly, lowerSqliteJsonAssembly } from './json-assembly.js';
 import {
 	admitJsonbLiteralKey,
@@ -150,12 +151,22 @@ import {
 } from './values/column-type.js';
 import { sqliteDecimalAggregates } from './values/decimal-aggregates.js';
 import { encodeSqliteOperand } from './values/encode.js';
+import {
+	sourceSqliteModel,
+	sqliteEnumModel,
+	sqliteEnumType,
+} from './values/enum.js';
 import { isWellFormedText } from './values/json.js';
 import { checkSqliteReadWindows, lowerSqliteWindow } from './window-read.js';
 
 const sqlitePredicateComparison = {
 	...sqliteCompilerDialect.encodeComparison,
 	...sqliteDecimalReadComparison,
+	predicate: ((comparison) =>
+		compareSqliteEnum(comparison) ??
+		sqliteDecimalReadComparison.predicate?.(comparison)) satisfies NonNullable<
+		NonNullable<CompilerDialect['encodeComparison']>['predicate']
+	>,
 };
 
 export function deferredRead(construct: string, rewrite?: string): never {
@@ -202,7 +213,7 @@ export function requireSqliteModel(
 function compilerDeps(
 	options: CompileOptions | undefined,
 ): AdapterCompilerDeps {
-	const model = requireSqliteModel(options);
+	const model = sqliteEnumModel(requireSqliteModel(options));
 	return {
 		model,
 		declaredNames: sqliteDeclaredNames(model),
@@ -291,7 +302,10 @@ function checkColumnComparison(
 	right: ColumnIR,
 	ordered: boolean,
 ): void {
-	if (checkComparison(left, ordered) !== checkComparison(right, ordered)) {
+	if (
+		checkComparison(left, ordered) !== checkComparison(right, ordered) ||
+		sqliteEnumType(left)?.name !== sqliteEnumType(right)?.name
+	) {
 		throw new InvalidOperationError(
 			'SQLite comparison',
 			`Columns "${left.name}" and "${right.name}" use different SQLite value types. Compare columns of the same declared type.`,
@@ -458,7 +472,10 @@ function checkPredicateSubquery(
 			'Run an inner query separately.',
 		);
 	const issued = getRelationalReadPolicy(body);
-	if (issued && issued.model !== scope.model)
+	if (
+		issued &&
+		sourceSqliteModel(issued.model) !== sourceSqliteModel(scope.model)
+	)
 		deferredRead(
 			'Predicate subquery from a different declaring model',
 			'Build the body with the same ORM or use a detached subquery().',
@@ -617,7 +634,10 @@ function checkScalarRead(
 		);
 	const { intent, execution } = select;
 	const policy = getRelationalReadPolicy(intent);
-	if (policy && policy.model !== scope.model)
+	if (
+		policy &&
+		sourceSqliteModel(policy.model) !== sourceSqliteModel(scope.model)
+	)
 		deferredRead(
 			`${intent.select?.type === 'aggregate' ? 'Aggregate scalar' : 'Scalar field'} subquery from a different declaring model`,
 			'Build the body with the same ORM or use a detached subquery().',
@@ -851,6 +871,12 @@ function checkCondition(
 		case 'in': {
 			const { left } = condition;
 			if (left.kind === 'aggregate') deferredRead('Membership of an aggregate');
+			const declaration = resolveColumn(left);
+			if (sqliteEnumType(declaration))
+				deferredRead(
+					'Enum membership',
+					'Compare each declared label with equality.',
+				);
 			if (condition.kind === 'in' && condition.operand.kind === 'subquery') {
 				const { body } = condition.operand;
 				checkPredicateSubquery(body, resolveColumn, ranges, rootId, subqueries);
@@ -869,7 +895,6 @@ function checkCondition(
 				);
 				return;
 			}
-			const declaration = resolveColumn(left);
 			if (decimalWhere && condition.kind === 'in') {
 				const type = classifySqliteColumn(declaration);
 				if (type.kind === 'decimal' && type.scale !== undefined) {
@@ -899,6 +924,35 @@ function checkCondition(
 			if (condition.kind === 'null') return;
 			const { right } = condition;
 			const leftType = classifySqliteColumn(declaration).kind;
+			if (leftType === 'enum') {
+				const { operator } = condition;
+				if (
+					condition.jsonPath ||
+					left.range.source !== 'declared' ||
+					!['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'isDistinctFrom'].includes(
+						operator,
+					)
+				)
+					deferredRead(
+						'Enum comparison',
+						'Compare a declared enum column directly.',
+					);
+				if (right.kind === 'parameter' || right.kind === 'literal') {
+					encodeSqliteOperand(declaration, right.value);
+					return;
+				}
+				const operand = right.kind === 'ref' ? right.operand : right;
+				if (
+					(operand.kind !== 'column' && operand.kind !== 'outerRef') ||
+					operand.range.source !== 'declared'
+				)
+					deferredRead(
+						'Enum comparison with an expression or unnamed enum range',
+						'Compare a label or a column of the same declared enum.',
+					);
+				checkColumnComparison(declaration, resolveColumn(operand), false);
+				return;
+			}
 			if (
 				!condition.jsonPath &&
 				(leftType === 'json' || leftType === 'jsonb')
@@ -1130,6 +1184,11 @@ function checkCondition(
 					);
 				}
 				const declaration = resolveColumn(condition.left);
+				if (sqliteEnumType(declaration))
+					deferredRead(
+						'Enum BETWEEN',
+						'Use two ordered comparisons on the declared enum.',
+					);
 				if (unsupportedCollation(declaration.collation))
 					deferredRead(
 						`BETWEEN on "${declaration.name}" with a non-binary collation`,
@@ -1519,6 +1578,11 @@ function readOrderKeys(
 	column: ColumnIR,
 	decimalReads: boolean,
 ): SqlNode[] {
+	const definition = sqliteEnumType(column);
+	if (definition && sort.node)
+		return [
+			{ SortBy: { ...sort, node: sqliteEnumRank(sort.node, definition) } },
+		];
 	if (
 		decimalReads &&
 		classifySqliteColumn(column).kind === 'decimal' &&
@@ -2000,10 +2064,15 @@ function lowerReadOrdering(
 	const expanded = new Map<SqlNode, SqlNode[]>();
 	const outputPositions: number[] = [];
 	const order = (sort: Sort, declaration: ColumnIR): SqlNode => {
+		if (distinctOn && sqliteEnumType(declaration))
+			deferredRead(
+				'DISTINCT ON ordered by a declared enum',
+				'Use a separate read ordered by the enum, or order the groups by another key.',
+			);
 		const keys = readOrderKeys(sort, declaration, decimalReads);
 		const logical = { SortBy: sort };
 		if (keys.length > 1) expanded.set(logical, keys);
-		return logical;
+		return keys.length === 1 ? (keys[0] ?? logical) : logical;
 	};
 	const sortClause = statement.sortClause?.map((node, index) => {
 		if (!('SortBy' in node)) return deferredRead('Expression ordering');
@@ -2886,6 +2955,11 @@ function prepareSqliteRead(
 					},
 					transport(node, column) {
 						const { kind } = classifySqliteColumn(column);
+						if (kind === 'enum')
+							deferredRead(
+								'Cursor order by an enum',
+								'Paginate using another declared key.',
+							);
 						if (kind === 'decimal' && decimalReads)
 							checkDecimalCollation(column);
 						else checkComparison(column, true);
@@ -3621,7 +3695,11 @@ export function prepareSqliteNamedReads(
 					'Authored recursive CTE in a write',
 					'Run the recursive read separately.',
 				);
-			checkRecursiveIssuers(cte, recursiveAdapter, deps.model);
+			checkRecursiveIssuers(
+				cte,
+				recursiveAdapter,
+				sourceSqliteModel(deps.model),
+			);
 			checkSqliteReadWindows(cte.base, true);
 			continue;
 		}

@@ -44,6 +44,21 @@ export function renderDefault(column: ColumnIR): string {
 	const value = column.default;
 	const explicitSql =
 		typeof value === 'object' && value !== null && 'sql' in value;
+	if (classifySqliteColumn(column).kind === 'enum') {
+		const label =
+			explicitSql && typeof value.sql === 'string'
+				? keyDefaultLiteral(value.sql)
+				: value;
+		const encoded = encodeSqliteValue(column, label);
+		if (encoded === null && column.nullable) return 'NULL';
+		if (encoded === null)
+			throw new TypeError(
+				'NULL default requires a nullable SQLite enum column',
+			);
+		if (typeof encoded !== 'string')
+			throw new TypeError('Expected a SQLite enum label as default');
+		return quoteText(encoded);
+	}
 	if (explicitSql || (typeof value === 'string' && value.endsWith('()'))) {
 		const sql = explicitSql ? value.sql : value;
 		if (typeof sql !== 'string')

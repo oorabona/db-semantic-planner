@@ -12,6 +12,7 @@ import {
 	classifySqliteColumn,
 	type SqliteColumnType,
 } from '../values/column-type.js';
+import { bindSqliteEnumColumns } from '../values/enum.js';
 import { renderDefault } from './defaults.js';
 import {
 	foreignKeyOptionProblem,
@@ -38,7 +39,7 @@ import {
 	type SqliteSchemaOptions,
 	sqliteName,
 } from './sql.js';
-import { columnStorage, guardName } from './storage.js';
+import { columnStorage, guardName, readEnumCheck } from './storage.js';
 
 type TableTypes = ReadonlyMap<string, SqliteColumnType>;
 
@@ -63,9 +64,9 @@ export function schemaStatements(model: ModelIR) {
 			'Use an authored model to generate SQLite DDL. The snapshot can contain unread catalogue facts',
 		);
 	}
-	if (model.enums?.size || model.sequences?.size || model.extensions?.length) {
+	if (model.sequences?.size || model.extensions?.length) {
 		throw new Error(
-			'SQLite schema DDL does not support enums, sequences or extensions',
+			'SQLite schema DDL does not support sequences or extensions',
 		);
 	}
 
@@ -83,11 +84,21 @@ export function schemaStatements(model: ModelIR) {
 	}
 	const indexes = schemaIndexes(model);
 	const tables = new Map<string, TypedTable>();
+	const usedEnums = new Set<string>();
 	for (const table of model.tables.values()) {
+		const definition = bindSqliteEnumColumns(table, model.enums);
+		const types = readTypes(definition);
+		for (const type of types.values()) {
+			if (type.kind === 'enum') usedEnums.add(type.definition.name);
+		}
 		tables.set(sqliteName(table.name), {
-			definition: table,
-			types: readTypes(table),
+			definition,
+			types,
 		});
+	}
+	for (const name of model.enums?.keys() ?? []) {
+		if (!usedEnums.has(name))
+			throw new Error(`SQLite enum "${name}" needs a declared column.`);
 	}
 
 	const createTables = new Map<string, string>();
@@ -137,7 +148,12 @@ export function schemaStatements(model: ModelIR) {
 				if (unsupportedCheckOptions(check)) {
 					throw new Error('SQLite does not support this CHECK option');
 				}
-				parts.push(`${named(check.name)}${renderCheck(check.expression)}`);
+				const expression = renderCheck(check.expression);
+				if (readEnumCheck({ name: check.name, expression }))
+					throw new Error(
+						'The CHECK matches a generated SQLite enum constraint',
+					);
+				parts.push(`${named(check.name)}${expression}`);
 			} catch (error) {
 				throw new Error(
 					`SQLite table ${name}, CHECK ${JSON.stringify(check.name)}: ${errorText(error)}`,
@@ -146,12 +162,10 @@ export function schemaStatements(model: ModelIR) {
 			}
 		}
 		for (const column of table.columns) {
-			const guard = columnStorage(
-				columnType(table, types, column.name),
-				column.name,
-			).guard;
+			const type = columnType(table, types, column.name);
+			const guard = columnStorage(type, column.name).guard;
 			if (guard !== undefined) {
-				const constraint = guardName(column.name);
+				const constraint = guardName(column.name, type);
 				if (constraints.has(sqliteName(constraint))) {
 					fail(
 						table.name,
@@ -357,7 +371,8 @@ export function addColumnDefinition(table: string, column: ColumnIR) {
 	const { declaration, guard } = columnStorage(type, column.name);
 	const defaultSql =
 		column.default === undefined ? undefined : renderDefault(column);
-	const ownGuard = guard === undefined ? undefined : guardName(column.name);
+	const ownGuard =
+		guard === undefined ? undefined : guardName(column.name, type);
 	const inline =
 		ownGuard === undefined ? '' : ` ${named(ownGuard)}CHECK (${guard})`;
 	return {
@@ -449,6 +464,9 @@ function equivalentKeys(
 	return (
 		(source.kind === 'integer' && target.kind === 'integer') ||
 		(source.kind === 'text' && target.kind === 'text') ||
+		(source.kind === 'enum' &&
+			target.kind === 'enum' &&
+			source.definition.name === target.definition.name) ||
 		(source.kind === 'uuid' && target.kind === 'uuid') ||
 		(source.kind === 'decimal' &&
 			target.kind === 'decimal' &&
