@@ -469,6 +469,9 @@ for a bound document. Equality compares exact numbers and the final values
 of object keys. Arrays preserve order and multiplicity. Plain `json` has no
 document equality operator.
 
+For a computed function such as `lower()`, apply `->>` directly to the
+declared JSONB column with a literal or bound text key.
+
 Use `rangeContains`, `rangeContainedBy` or `rangeOverlaps` for supported
 list columns. Supply a bound list or a declared list expression of the same
 element type. A matching cast can identify a bound value, including
@@ -1297,6 +1300,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | Compound `.orderBy()`, `.limit()`, `.offset()` | Compound-tail clauses on visible left output names | Whole-result tail with explicit PostgreSQL NULL ordering. Nested compounds retain their own tail | Available for named output sorts and pagination |
 | JSONB whole-document `eq` and `neq` | JSONB equality ignores object key order, compares exact numeric values and preserves array order and multiplicity | Exact parsed comparison for typed JSONB operands | Available for reads and ordinary UPDATE and DELETE |
 | JSONB `op('->')`, `op('->>')`, `op('@>')` | Native path operators and containment | `dbsp_jsonb_extract`, `dbsp_jsonb_text`, `dbsp_jsonb_contains` with exact parsing | Available for admitted predicates and root projections |
+| Computed functions over chained JSONB extraction | `lower(payload -> 'child' ->> 'label')` | Chained extraction can be projected as text | Not yet |
 | JSONB key existence | `?`, `?\|`, `?&` and the corresponding `jsonb_exists` functions | Native `json_each` over the top-level object or strings | Available for declared inputs in reads and ordinary UPDATE and DELETE |
 | Typed key, list and JSONB filters inside `EXISTS`, `IN` and direct relation filters | Predicates use the declarations of the inner range | Use the same inner declarations in reads and ordinary UPDATE and DELETE | Available by body |
 | JSON and JSONB constructors and aggregates | `json_build_object`, `jsonb_build_array`, `json_agg` and related functions | Native JSON assembly with typed tokens, aggregate order and JSONB normalization | Available for typed projections |
