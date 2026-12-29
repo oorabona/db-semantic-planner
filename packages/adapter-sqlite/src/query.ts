@@ -3413,7 +3413,7 @@ export function prepareSqliteNamedReads(
 	bindings: ReadonlyMap<string, ReadBinding>;
 } {
 	const allowRankedNamed =
-		recursiveAdapter !== undefined &&
+		(recursiveAdapter !== undefined || nql) &&
 		!ctes.some(({ kind }) => kind === 'rawCte');
 	const names = new Set<string>();
 	for (const cte of ctes) {

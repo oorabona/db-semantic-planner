@@ -768,6 +768,66 @@ describe('SQLite NQL reference guide reads', () => {
 		}
 	});
 
+	it('uses ranked named producers in a direct NQL UNION ALL', async (test) => {
+		const definition = schema({
+			employees: { id: 'integer', team: 'integer' },
+		});
+		const { model } = definition;
+		const client = await (await getTestPool()).connect();
+		test.onTestFinished(() => client.release(true));
+		const database = openSqliteDatabase();
+		test.onTestFinished(() => database.close());
+		const seed = 'INSERT INTO employees VALUES (1,1),(2,1),(3,2)';
+		await client.query(
+			`CREATE TEMP TABLE employees(id INT, team INT); ${seed}`,
+		);
+		database.exec(`CREATE TABLE employees(id INTEGER, team INTEGER); ${seed}`);
+		const pgAdapter = createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		});
+		const sqliteAdapter = createSqliteAdapter(database);
+		const sqlite = createOrm({ schema: definition, adapter: sqliteAdapter });
+		const ranked = sqlite
+			.select('employees')
+			.where(gt('id', 0))
+			.columns(['id', 'team'])
+			.distinctOn('team')
+			.orderBy('team')
+			.orderBy('id', 'desc');
+		const { intent } = ranked.plan();
+		const { ast } = compile(
+			'employees | select id, team | bind picked\npicked | select id, team | union all (employees | where id = 2 | select id, team)',
+			model,
+		);
+		if (!intent || !ast?.setOperation) throw new Error('Expected a ranked set');
+		const bundle = {
+			...ast,
+			bindings: new Map([['picked', intent]]),
+			setOperation: {
+				...ast.setOperation,
+				orderBy: [{ field: 'id', direction: 'asc' as const }],
+			},
+		};
+		const expected = [
+			{ id: 2, team: 1 },
+			{ id: 2, team: 1 },
+			{ id: 3, team: 2 },
+		];
+		const pg = pgAdapter.compile(bundle, { model });
+		expect(pg).toMatchObject({
+			sql: 'WITH picked AS (SELECT DISTINCT ON (team) employees.id, employees.team FROM pg_temp.employees WHERE employees.id > $1 ORDER BY employees.team ASC, employees.id DESC) SELECT picked.id, picked.team FROM picked UNION ALL SELECT employees.id, employees.team FROM pg_temp.employees WHERE employees.id = $2 ORDER BY id ASC',
+			parameters: [0, 2],
+		});
+		const lite = sqliteAdapter.compile(bundle, { model });
+		expect(lite).toMatchObject({
+			sql: 'WITH "picked" AS (SELECT "__dbsp_ranked"."id" AS "id", "__dbsp_ranked"."team" AS "team" FROM (SELECT "row_number"() OVER (PARTITION BY "employees"."team" ORDER BY "employees"."team" ASC NULLS LAST, "employees"."id" DESC NULLS FIRST) AS "__dbsp_rank", "employees"."team" AS "__dbsp_order_0", "employees"."id" AS "__dbsp_order_1", "employees"."id", "employees"."team" FROM "main"."employees" WHERE "employees"."id" > $1) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST) SELECT "picked"."id", "picked"."team" FROM "picked" UNION ALL SELECT "employees"."id", "employees"."team" FROM "main"."employees" WHERE "employees"."id" = $2 ORDER BY 1 ASC NULLS LAST',
+			parameters: [0n, 2n],
+		});
+		expect(await pgAdapter.execute(pg)).toStrictEqual(expected);
+		expect(await sqliteAdapter.execute(lite)).toStrictEqual(expected);
+	});
+
 	it('uses named output once in set arms and keeps private set names out of the binding scope', async (test) => {
 		const definition = schema({
 			employees: { id: 'integer' },
