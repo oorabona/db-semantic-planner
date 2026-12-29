@@ -55,6 +55,7 @@ export const SQLITE_UNAVAILABLE_DOT_COMMANDS: ReadonlySet<string> = new Set([
 	'.rollback',
 	'.split',
 	'.strategy',
+	'.table',
 	'.use',
 ]);
 

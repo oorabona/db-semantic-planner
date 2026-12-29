@@ -1639,7 +1639,14 @@ describe('SQLite NQL batches in dbsp repl', () => {
 					'--return',
 					'--flush',
 					'--command',
-					'stty cols 150 rows 40 && exec "$DBSP_REPL_TEST_NODE" --import tsx --import "$DBSP_REPL_TEST_PRELOAD" "$DBSP_REPL_TEST_CLI" repl --db "$DBSP_REPL_TEST_DATABASE"',
+					`stty cols 150 rows 40 || exit 1
+					initial_mode=$(stty -g) || exit 1
+					"$DBSP_REPL_TEST_NODE" --import tsx --import "$DBSP_REPL_TEST_PRELOAD" "$DBSP_REPL_TEST_CLI" repl --db "$DBSP_REPL_TEST_DATABASE"
+					status=$?
+					current_mode=$(stty -g) || exit 1
+					test "$initial_mode" = "$current_mode" || exit 1
+					echo 'Terminal input mode restored'
+					exit "$status"`,
 					'/dev/null',
 				],
 				{
@@ -1730,6 +1737,14 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				);
 				await waitForText('Ada');
 				await waitForText('9007199254740993');
+				await submit('.sql');
+				await waitForText('Switched to SQL mode');
+				await submit(
+					'\x1b[200~SELECT 314000\n+ 159 AS result -- trailing \\\x1b[201~',
+				);
+				await waitForText('314159');
+				await submit('.natural');
+				await waitForText('Switched to natural query mode');
 				const observer = new DatabaseSync(file, { timeout: 0 });
 				try {
 					await submit(
@@ -1762,6 +1777,7 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				);
 				expect(terminal.exitCode).toBeNull();
 				terminal.stdin.write('\x03');
+				await waitForText('Terminal input mode restored');
 				await vi.waitFor(
 					() => expect(terminal.exitCode, output.slice(-8000)).toBe(130),
 					{ timeout: 1800, interval: 30 },

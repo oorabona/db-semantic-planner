@@ -9,6 +9,17 @@ export function presentSqliteValue(value: unknown): unknown {
 	return value;
 }
 
+export function presentSqliteTerminalCell(value: unknown): unknown {
+	if (value instanceof Uint8Array)
+		return `X'${Buffer.from(value).toString('hex')}'`;
+	if (typeof value === 'number' && !Number.isFinite(value))
+		return String(value);
+	const presented = presentSqliteValue(value);
+	return presented !== null && typeof presented === 'object'
+		? JSON.stringify(presented)
+		: presented;
+}
+
 export function presentSqliteRow(
 	row: Record<string, unknown>,
 ): Record<string, unknown> {

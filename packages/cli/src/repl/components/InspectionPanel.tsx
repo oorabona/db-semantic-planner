@@ -11,6 +11,7 @@
 import { Box } from 'ink';
 import React from 'react';
 import type { PanelView } from '../engine/engine-types.js';
+import { describeStep } from '../program-statements.js';
 import { ExecutionResultDisplay } from '../result-formatter.js';
 import type { ExecutionResult, QueryResult } from '../types.js';
 import {
@@ -26,6 +27,7 @@ interface InspectionPanelProps {
 	queryResult: QueryResult | null;
 	executionResult: ExecutionResult | null;
 	execMode: boolean;
+	sqlite?: boolean;
 	onViewChange: (view: PanelView) => void;
 }
 
@@ -76,6 +78,7 @@ function PanelContent({
 	queryResult,
 	executionResult,
 	execMode,
+	sqlite,
 }: InspectionPanelProps) {
 	if (!queryResult && !executionResult) {
 		return <Text color="gray">No query result to inspect.</Text>;
@@ -118,6 +121,21 @@ function PanelContent({
 		case 'params': {
 			if (!queryResult)
 				return <Text color="gray">No parameters available.</Text>;
+			const sequence = sqlite ? queryResult.sequence : undefined;
+			if (sequence?.some(({ params }) => params.length > 0)) {
+				return (
+					<Box flexDirection="column">
+						{sequence.map(({ params }, index) => {
+							const step = describeStep(sequence, index);
+							return (
+								<Text key={step}>
+									{step}: {JSON.stringify(params)}
+								</Text>
+							);
+						})}
+					</Box>
+				);
+			}
 			const params = queryResult.params;
 			if (params.length === 0) {
 				return <Text color="gray">No parameters (static query).</Text>;

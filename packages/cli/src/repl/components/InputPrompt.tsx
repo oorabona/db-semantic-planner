@@ -15,6 +15,7 @@ import { Text } from './Text.js';
 interface InputPromptProps {
 	onSubmit: (value: string) => void;
 	mode: QueryMode;
+	isRawSqlInput?: (value: string) => boolean;
 	/** Key to reset the input (increment to clear) */
 	resetKey?: number;
 	/** Command history instance for up/down navigation */
@@ -32,6 +33,7 @@ interface InputPromptProps {
 export function InputPrompt({
 	onSubmit,
 	mode,
+	isRawSqlInput,
 	resetKey = 0,
 	history,
 	onInputChange,
@@ -233,6 +235,7 @@ export function InputPrompt({
 			<EnhancedTextInput
 				key={combinedKey}
 				defaultValue={historyValue ?? ''}
+				{...(isRawSqlInput && { isRawSqlInput })}
 				onSubmit={handleSubmit}
 				onChange={handleChange}
 				placeholder={

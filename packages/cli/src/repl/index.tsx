@@ -33,6 +33,7 @@ import {
 	ReplEngine,
 } from './engine/index.js';
 import { getHistory } from './history.js';
+import { isRawSqlInput } from './mode-escape.js';
 import type { ExecutionResult, QueryResult, ReplConfig } from './types.js';
 
 interface ReplAppProps {
@@ -180,8 +181,10 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 					break;
 
 				case 'init-error':
-					if (sqlite)
+					if (sqlite) {
+						process.exitCode = 1;
 						appendToCurrentOrCreate({ type: 'error', message: event.message });
+					}
 					break;
 
 				case 'query-result':
@@ -239,6 +242,7 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 				exit();
 			} else if (sqlite && isProcessingRef.current) {
 				exitState.current = 'waiting';
+				engine.stopAcceptingSqliteInput();
 				submitQueueRef.current.length = 0;
 				setWaitingToExit(true);
 			} else {
@@ -314,28 +318,31 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 		if (isProcessingRef.current) return;
 		isProcessingRef.current = true;
 
-		while (submitQueueRef.current.length > 0) {
-			const trimmed = submitQueueRef.current.shift();
-			if (trimmed === undefined) break;
-
-			// Save to command history (up/down navigation + .history)
-			history.add(trimmed);
-
-			// Create conversation entry BEFORE submitting to engine
-			const entry = conversation.addEntry(trimmed);
-			currentEntryIdRef.current = entry.id;
-			setEntries([...conversation.getEntries()]);
-
-			// Submit to engine (events flow back via subscription)
-			await engine.submit(trimmed);
-
-			// Clear current entry ref
+		try {
+			while (submitQueueRef.current.length > 0) {
+				const trimmed = submitQueueRef.current.shift();
+				if (trimmed === undefined) break;
+				history.add(trimmed);
+				const entry = conversation.addEntry(trimmed);
+				currentEntryIdRef.current = entry.id;
+				setEntries([...conversation.getEntries()]);
+				try {
+					await engine.submit(trimmed);
+				} catch (error) {
+					if (!sqlite) throw error;
+					conversation.appendEvent(entry.id, {
+						type: 'error',
+						message: String(error),
+					});
+					setEntries([...conversation.getEntries()]);
+				}
+			}
+		} finally {
 			currentEntryIdRef.current = null;
+			isProcessingRef.current = false;
+			if (exitState.current === 'waiting') finish();
 		}
-
-		isProcessingRef.current = false;
-		if (exitState.current === 'waiting') finish();
-	}, [engine, conversation, history, finish]);
+	}, [engine, conversation, history, finish, sqlite]);
 
 	const handleSubmit = useCallback(
 		(value: string) => {
@@ -367,7 +374,6 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 
 			{/* Conversation history */}
 			<ConversationView
-				showEmptyColumns={sqlite}
 				entries={entries}
 				outputLayout={engineState.outputLayout}
 				planVerbosity={engineState.planVerbosity}
@@ -392,6 +398,10 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 			<InputPrompt
 				onSubmit={handleSubmit}
 				mode={engineState.mode}
+				{...(sqlite && {
+					isRawSqlInput: (value: string) =>
+						isRawSqlInput(value, engineState.mode),
+				})}
 				resetKey={inputKey}
 				history={history}
 				onInputChange={handleInputChange}
@@ -407,6 +417,7 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 					queryResult={lastQueryResult}
 					executionResult={lastExecResult}
 					execMode={engineState.execMode}
+					sqlite={sqlite}
 					onViewChange={setPanelView}
 				/>
 			)}

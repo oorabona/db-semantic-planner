@@ -134,12 +134,8 @@ export async function openSqliteSession(
 				const repeated =
 					raw.columnValues && new Set(columns).size !== columns.length
 						? {
-								rows: raw.columnValues.map((row) =>
-									row.map(presentSqliteValue),
-								),
-								texts: raw.columnValues.map((row) =>
-									row.map((value) => (value === null ? null : String(value))),
-								),
+								rows: raw.columnValues,
+								texts: [],
 							}
 						: undefined;
 				return {

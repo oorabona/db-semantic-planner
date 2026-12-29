@@ -26,7 +26,6 @@ interface ConversationViewProps {
 	entries: readonly ConversationEntry[];
 	outputLayout: OutputLayout;
 	planVerbosity: PlanVerbosity;
-	showEmptyColumns?: boolean;
 }
 
 /** Compact one-line summary for a query result. */
@@ -89,12 +88,10 @@ function ConversationEntryView({
 	entry,
 	outputLayout,
 	planVerbosity,
-	showEmptyColumns,
 }: {
 	entry: ConversationEntry;
 	outputLayout: OutputLayout;
 	planVerbosity: PlanVerbosity;
-	showEmptyColumns: boolean;
 }) {
 	// Extract relevant events for display
 	let queryResult: QueryResult | null = null;
@@ -156,12 +153,7 @@ function ConversationEntryView({
 			{hasQueryOutput && outputLayout === 'results' && (
 				<Box flexDirection="column">
 					<QuerySummary queryResult={queryResult} execResult={execResult} />
-					{execResult && (
-						<ExecutionResultDisplay
-							result={execResult}
-							showEmptyColumns={showEmptyColumns}
-						/>
-					)}
+					{execResult && <ExecutionResultDisplay result={execResult} />}
 				</Box>
 			)}
 
@@ -170,12 +162,7 @@ function ConversationEntryView({
 					{queryResult && (
 						<OutputDisplay result={queryResult} planVerbosity={planVerbosity} />
 					)}
-					{execResult && (
-						<ExecutionResultDisplay
-							result={execResult}
-							showEmptyColumns={showEmptyColumns}
-						/>
-					)}
+					{execResult && <ExecutionResultDisplay result={execResult} />}
 				</Box>
 			)}
 		</Box>
@@ -186,7 +173,6 @@ export function ConversationView({
 	entries,
 	outputLayout,
 	planVerbosity,
-	showEmptyColumns = false,
 }: ConversationViewProps) {
 	if (entries.length === 0) return null;
 
@@ -198,7 +184,6 @@ export function ConversationView({
 					entry={entry}
 					outputLayout={outputLayout}
 					planVerbosity={planVerbosity}
-					showEmptyColumns={showEmptyColumns}
 				/>
 			))}
 		</Box>

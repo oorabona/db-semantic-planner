@@ -4448,13 +4448,19 @@ test('prepares counted write controls again when a borrowed handle is reopened',
 	);
 });
 
-test('describes one raw statement and preserves empty typed columns on an owned connection', async () => {
+test('describes one raw statement and preserves empty typed columns on an owned connection', async ({
+	onTestFinished,
+}) => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-owned-repl-'));
+	onTestFinished(() => rmSync(directory, { force: true, recursive: true }));
 	const filename = join(directory, 'team #1.db');
 	const file = openSqliteDatabase(filename);
-	createTable(file);
-	file.exec("INSERT INTO employees VALUES (1, 'Ada')");
-	file.close();
+	try {
+		createTable(file);
+		file.exec("INSERT INTO employees VALUES (1, 'Ada')");
+	} finally {
+		file.close();
+	}
 	const { createSqliteAdapter: createBuiltAdapter } = await import(
 		'@dbsp/adapter-sqlite'
 	);
@@ -4502,12 +4508,37 @@ test('describes one raw statement and preserves empty typed columns on an owned 
 		]);
 	} finally {
 		await owned.close();
-		rmSync(directory, { force: true, recursive: true });
 	}
 });
 
-test('an existing-only worker does not recreate a file lost after path validation', async () => {
+test('rejects a configuration statement with a tail before native preparation', async () => {
+	const database = openSqliteDatabase(':memory:');
+	const adapter = createSqliteAdapter(database);
+	const prepare = vi.spyOn(database, 'prepare');
+	try {
+		for (const sql of [
+			'PRAGMA foreign_keys; SELECT 1',
+			'; /* leading */ EXPLAIN QUERY PLAN PRAGMA foreign_keys; SELECT 1',
+		]) {
+			await expect(adapter.executeRaw(sql)).rejects.toThrow(
+				'SQLite raw SQL accepts one statement at a time.',
+			);
+			expect(prepare).not.toHaveBeenCalledWith(sql);
+		}
+		await expect(
+			adapter.executeRaw('PRAGMA foreign_keys; /* trailing */'),
+		).resolves.toEqual([{ foreign_keys: 1n }]);
+	} finally {
+		prepare.mockRestore();
+		database.close();
+	}
+});
+
+test('an existing-only worker does not recreate a file lost after path validation', async ({
+	onTestFinished,
+}) => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-existing-'));
+	onTestFinished(() => rmSync(directory, { force: true, recursive: true }));
 	const filename = join(directory, 'team.db');
 	openSqliteDatabase(filename).close();
 	const { createSqliteAdapter: createBuiltAdapter } = await import(
@@ -4521,17 +4552,21 @@ test('an existing-only worker does not recreate a file lost after path validatio
 		rmSync(resolved);
 		return resolved;
 	}) as typeof realpathSync.native);
+	const owned = (() => {
+		try {
+			return createBuiltAdapter(filename, { existingOnly: true });
+		} finally {
+			spy.mockRestore();
+		}
+	})();
 	try {
-		const owned = createBuiltAdapter(filename, { existingOnly: true });
-		spy.mockRestore();
 		await expect(owned.executeRaw('SELECT 1')).rejects.toThrow(
 			'unable to open database file',
 		);
 		await expect(owned.close()).rejects.toThrow('unable to open database file');
 		expect(existsSync(filename)).toBe(false);
 	} finally {
-		spy.mockRestore();
-		rmSync(directory, { force: true, recursive: true });
+		await owned.close().catch(() => undefined);
 	}
 });
 

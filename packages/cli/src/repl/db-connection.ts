@@ -75,6 +75,8 @@ export interface RepeatedColumns {
 }
 
 export interface ExecutionResult {
+	/** SQLite results use the terminal's plain table formatter. */
+	dialect?: 'sqlite';
 	/** The rows by column name. A repeated name holds the last of its columns. */
 	rows: Record<string, unknown>[];
 	/** The text that PostgreSQL sent for each value of `rows`. */

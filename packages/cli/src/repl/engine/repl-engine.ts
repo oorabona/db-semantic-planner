@@ -36,12 +36,12 @@ import {
 import { showIncluded } from '../exact-values.js';
 import {
 	getModeWarning,
+	isRawSqlInput,
 	parseInputMode,
 	readNqlConfirmation,
 } from '../mode-escape.js';
 import { compileNqlToSql } from '../nql-executor.js';
 import type { openSqliteSession } from '../sqlite-batch.js';
-import { presentSqliteRow } from '../sqlite-presentation.js';
 import type { QueryResult } from '../types.js';
 import type {
 	EngineConfig,
@@ -130,6 +130,7 @@ export class ReplEngine {
 		| Awaited<ReturnType<typeof openSqliteSession>>
 		| undefined;
 	private sqliteOpening: Promise<void> | undefined;
+	private sqliteAcceptingInput = true;
 	private sqliteClosing: Promise<void> | undefined;
 	private completionProvider: CompletionProvider;
 	private databaseUrl: string | undefined;
@@ -284,10 +285,13 @@ export class ReplEngine {
 		if (!statement) return;
 		if (this.sqlite) {
 			await this.init();
-			if (this.sqliteClosing) return;
+			if (this.sqliteClosing || !this.sqliteAcceptingInput) return;
 		}
 
-		if (statement.endsWith('\\')) {
+		if (
+			statement.endsWith('\\') &&
+			!(this.sqlite && isRawSqlInput(statement, this.state.mode))
+		) {
 			this.emit({
 				type: 'error',
 				message: unfinishedStatementError(NO_LINE),
@@ -323,6 +327,11 @@ export class ReplEngine {
 		} else {
 			await this.handleNql(content);
 		}
+	}
+
+	/** Cancel submissions still waiting to open the SQLite session. */
+	stopAcceptingSqliteInput(): void {
+		this.sqliteAcceptingInput = false;
 	}
 
 	/** Whether closing now could lose writes that no COMMIT has kept. */
@@ -729,7 +738,7 @@ export class ReplEngine {
 				this.emit({
 					type: 'execution-result',
 					result: this.sqlite
-						? { ...execResult, rows: execResult.rows.map(presentSqliteRow) }
+						? { ...execResult, dialect: 'sqlite' }
 						: execResult,
 					query: queryResult,
 				});
@@ -753,26 +762,31 @@ export class ReplEngine {
 				this.emit({ type: 'error', message: 'SQLite session is unavailable.' });
 				return;
 			}
-			for (const event of await this.sqliteSession.submit(
-				content,
-				this.state.execMode,
-			)) {
-				if (event.type === 'execution-result') {
-					this.emit({
-						...event,
-						result: {
-							...event.result,
-							rows: event.result.rows.map(presentSqliteRow),
-						},
-					});
-				} else {
-					this.emit(event);
-					if (
-						event.type === 'query-result' &&
-						event.result.requiresConfirmation
-					)
-						this.emit({ type: 'info', message: 'DRY-RUN (add ! to execute)' });
+			try {
+				for (const event of await this.sqliteSession.submit(
+					content,
+					this.state.execMode,
+				)) {
+					if (event.type === 'execution-result') {
+						this.emit({
+							...event,
+							result: { ...event.result, dialect: 'sqlite' },
+						});
+					} else {
+						this.emit(event);
+						if (
+							event.type === 'query-result' &&
+							event.result.requiresConfirmation
+						)
+							this.emit({
+								type: 'info',
+								message: 'DRY-RUN (add ! to execute)',
+							});
+					}
 				}
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.emit({ type: 'error', message });
 			}
 			return;
 		}

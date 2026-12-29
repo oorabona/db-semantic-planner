@@ -10,6 +10,10 @@ import {
 	sqliteRowDecoder,
 	sqliteWildcardGuard,
 } from './read.js';
+import {
+	afterStatementTrivia,
+	configurationHasStatementTail,
+} from './schema/sql.js';
 import type { SqliteValue } from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
 
@@ -64,15 +68,6 @@ type StatementOutcome = { readonly inTransaction: boolean } & (
 	| { readonly error: unknown }
 );
 
-function afterStatementTrivia(sql: string, start = 0): number {
-	const trivia =
-		/[\t\n\f\r ;\uFEFF]+|--[^\n]*|\/\*(?=[\s\S])(?:[\s\S]*?\*\/|[\s\S]*)/y;
-	let offset = start;
-	trivia.lastIndex = offset;
-	while (trivia.test(sql)) offset = trivia.lastIndex;
-	return offset;
-}
-
 function executeDdl(database: DatabaseSync, sql: string): void {
 	const command = sql.slice(afterStatementTrivia(sql));
 	if (
@@ -105,6 +100,9 @@ function stepStatement(
 		const statement = prepareSqliteMetadata(database, request.sql);
 		return { kind: 'rows', rows: statement.all(request.parameters) };
 	}
+	const rawTailError = 'SQLite raw SQL accepts one statement at a time.';
+	if (request.kind === 'raw' && configurationHasStatementTail(request.sql))
+		throw new Error(rawTailError);
 	const statement = database.prepare(request.sql);
 	if (request.kind === 'raw') {
 		const source = statement.sourceSQL;
@@ -112,7 +110,7 @@ function stepStatement(
 			!request.sql.startsWith(source) ||
 			afterStatementTrivia(request.sql, source.length) !== request.sql.length
 		)
-			throw new Error('SQLite raw SQL accepts one statement at a time.');
+			throw new Error(rawTailError);
 		statement.setReadBigInts(true);
 		if (request.describe) {
 			statement.setReturnArrays(true);

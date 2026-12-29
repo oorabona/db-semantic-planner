@@ -7,6 +7,7 @@
  */
 
 import { NqlLexer } from '@dbsp/nql';
+import { dropLeadingComments } from './batch-internals.js';
 import type { QueryMode } from './types.js';
 
 export interface ModeEscapeResult {
@@ -42,6 +43,15 @@ export function parseInputMode(
 		(mode === 'natural' && escaped) || (mode === 'sql' && !escaped);
 
 	return { content, isRawSql, escaped };
+}
+
+export function isRawSqlInput(input: string, mode: QueryMode): boolean {
+	const statement = dropLeadingComments(input);
+	return (
+		!!statement &&
+		!statement.startsWith('.') &&
+		parseInputMode(statement, mode).isRawSql
+	);
 }
 
 /** A trailing bang confirms a write only when it is outside strings and comments. */

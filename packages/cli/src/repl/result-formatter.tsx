@@ -11,7 +11,9 @@ import { config } from '../config.js';
 import { terminalText } from '../utils/output.js';
 import { Text } from './components/Text.js';
 import type { ExecutionResult } from './db-connection.js';
+import { formatOutput } from './output-formatter.js';
 import { printedTable } from './printed-rows.js';
+import { presentSqliteTerminalCell } from './sqlite-presentation.js';
 
 /** Rows the interactive table shows. This limit does not apply to exports and batch reports. */
 export const MAX_DISPLAYED_ROWS = 100;
@@ -44,22 +46,55 @@ const countRows = (count: number): string =>
 export function describeOutcome(result: ExecutionResult): string {
 	// A read has columns even when it finds nothing, and `SELECT FROM t` has rows
 	// without columns. Without either, a read looks like any other statement.
-	if (result.columns.length > 0 || result.rows.length > 0)
-		return countRows(result.rowCount);
+	if (result.columns.length > 0 || result.rows.length > 0) {
+		const returned = countRows(result.rowCount);
+		return result.dialect === 'sqlite' && result.affectedRows !== undefined
+			? `${returned}, ${countRows(result.affectedRows)} affected`
+			: returned;
+	}
 	return result.affectedRows === undefined
 		? 'Done'
 		: `${countRows(result.affectedRows)} affected`;
 }
 
-interface ExecutionResultDisplayProps {
-	result: ExecutionResult;
-	showEmptyColumns?: boolean;
+function formatSqliteTable(result: ExecutionResult): string {
+	const cell = (value: unknown) => {
+		const text = presentSqliteTerminalCell(value);
+		return typeof text === 'string'
+			? terminalText(text).replace(/[\r\n\t]/g, ' ')
+			: text;
+	};
+	const rows = result.rows.slice(0, MAX_DISPLAYED_ROWS);
+	const { columns, rows: positional } = result.repeated
+		? {
+				columns: result.columns,
+				rows: result.repeated.rows.slice(0, MAX_DISPLAYED_ROWS),
+			}
+		: printedTable({ rows, columns: result.columns });
+	// Keep column positions even when names look the same in the terminal.
+	return formatOutput(
+		rows,
+		columns.map((name) => String(cell(name))),
+		'table',
+		{ repeated: { rows: positional.map((row) => row.map(cell)), texts: [] } },
+	);
+}
+
+function SqliteResultTable({ result }: { result: ExecutionResult }) {
+	try {
+		return <Text>{formatSqliteTable(result)}</Text>;
+	} catch (error) {
+		return (
+			<Text color="red">Unable to display SQLite rows: {String(error)}</Text>
+		);
+	}
 }
 
 export function ExecutionResultDisplay({
 	result,
-	showEmptyColumns = false,
-}: ExecutionResultDisplayProps) {
+}: {
+	result: ExecutionResult;
+}) {
 	// Handle error
 	if (result.error !== undefined) {
 		return (
@@ -82,7 +117,7 @@ export function ExecutionResultDisplay({
 				<Text color="gray">
 					{describeOutcome(result)} ({result.executionTimeMs}ms)
 				</Text>
-				{showEmptyColumns && result.columns.length > 0 && (
+				{result.dialect === 'sqlite' && result.columns.length > 0 && (
 					<Text color="gray">Columns: {result.columns.join(', ')}</Text>
 				)}
 			</Box>
@@ -90,6 +125,27 @@ export function ExecutionResultDisplay({
 	}
 
 	const { rowCount, executionTimeMs } = result;
+	return (
+		<Box flexDirection="column" marginY={1}>
+			{result.dialect === 'sqlite' ? (
+				<SqliteResultTable result={result} />
+			) : (
+				<PostgresResultTable result={result} />
+			)}
+			<Text color="green">
+				{describeOutcome(result)} ({executionTimeMs}ms)
+				{rowCount > MAX_DISPLAYED_ROWS && (
+					<Text color="yellow">
+						{' '}
+						(truncated, showing first {MAX_DISPLAYED_ROWS})
+					</Text>
+				)}
+			</Text>
+		</Box>
+	);
+}
+
+function PostgresResultTable({ result }: { result: ExecutionResult }) {
 	const { repeated, texts, types } = result;
 	const shown = <T,>(rows: T[]) => rows.slice(0, MAX_DISPLAYED_ROWS);
 	const { columns, rows } = printedTable({
@@ -136,19 +192,5 @@ export function ExecutionResultDisplay({
 		padding: tableConfig.padding,
 	});
 
-	return (
-		<Box flexDirection="column" marginY={1}>
-			{/* The table has its own colors. */}
-			<InkText>{tableOutput}</InkText>
-			<Text color="green">
-				{rowCount} row{rowCount !== 1 ? 's' : ''} ({executionTimeMs}ms)
-				{rowCount > MAX_DISPLAYED_ROWS && (
-					<Text color="yellow">
-						{' '}
-						(truncated, showing first {MAX_DISPLAYED_ROWS})
-					</Text>
-				)}
-			</Text>
-		</Box>
-	);
+	return <InkText>{tableOutput}</InkText>;
 }
