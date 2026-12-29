@@ -27,3 +27,10 @@ export function presentSqliteRow(
 		Object.entries(row).map(([key, value]) => [key, presentSqliteValue(value)]),
 	);
 }
+export function sqliteErrorMessage(error: unknown): string {
+	if (!(error instanceof Error))
+		return String(error) || 'SQLite gave no message';
+	const detail =
+		'errstr' in error && typeof error.errstr === 'string' ? error.errstr : '';
+	return error.message || detail || 'SQLite gave no message';
+}

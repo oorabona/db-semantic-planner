@@ -1732,17 +1732,42 @@ describe('SQLite NQL batches in dbsp repl', () => {
 				await waitForText('Columns: name');
 				await submit('.use main');
 				await waitForText('.use is not available in the SQLite REPL.');
+				await submit('.output csv');
+				await waitForText('.output is not available in the SQLite REPL.');
 				await submit(
 					'!SELECT name AS field, wide AS field FROM employees WHERE id = 1',
 				);
 				await waitForText('Ada');
 				await waitForText('9007199254740993');
+				await submit('.show results');
+				await waitForText('Tab↹ cycle');
+				await waitForText('9007199254740993');
+				await submit('.close');
+				await waitForText('❯ .close');
+				await submit(
+					"!SELECT 'A' || char(10) || 'B | C' || char(9) || 'D' AS cell",
+				);
+				await waitForText('A\\nB \\u007c C\\tD');
+				await submit('!SELECT 99 AS second, 10 + 423 AS scoped\u00a0');
+				await waitForText('second | scoped\\u00a0');
+				await waitForText('433');
+				await submit('\x1b[200~.sql\nSELECT 112000 + 23\x1b[201~');
+				await waitForText('Submit SQLite terminal commands one at a time.');
+				expect(output).not.toContain('112023');
 				await submit('.sql');
 				await waitForText('Switched to SQL mode');
-				await submit(
+				terminal.stdin.write(
 					'\x1b[200~SELECT 314000\n+ 159 AS result -- trailing \\\x1b[201~',
 				);
+				await waitForText('+ 159 AS result -- trailing');
+				expect(output).not.toContain('314159');
+				terminal.stdin.write('\r');
 				await waitForText('314159');
+				await submit("UPDATE employees SET name = 'absent' WHERE id = 999");
+				await waitForText(
+					"❯ UPDATE employees SET name = 'absent' WHERE id = 999",
+				);
+				await waitForText('Completed');
 				await submit('.natural');
 				await waitForText('Switched to natural query mode');
 				const observer = new DatabaseSync(file, { timeout: 0 });

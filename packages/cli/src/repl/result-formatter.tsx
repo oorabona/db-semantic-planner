@@ -44,6 +44,7 @@ const countRows = (count: number): string =>
 
 /** What a successful statement did: rows returned, rows written, or neither. */
 export function describeOutcome(result: ExecutionResult): string {
+	if (result.rawSql) return 'Completed';
 	// A read has columns even when it finds nothing, and `SELECT FROM t` has rows
 	// without columns. Without either, a read looks like any other statement.
 	if (result.columns.length > 0 || result.rows.length > 0) {
@@ -57,12 +58,26 @@ export function describeOutcome(result: ExecutionResult): string {
 		: `${countRows(result.affectedRows)} affected`;
 }
 
+function sqliteCellText(text: string): string {
+	return terminalText(
+		text
+			.replaceAll('\\', '\\\\')
+			.replaceAll('\n', '\\n')
+			.replaceAll('\r', '\\r')
+			.replaceAll('\t', '\\t')
+			.replace(
+				/[^\S ]/gu,
+				(character) =>
+					`\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+			)
+			.replaceAll('|', '\\u007c'),
+	);
+}
+
 function formatSqliteTable(result: ExecutionResult): string {
 	const cell = (value: unknown) => {
 		const text = presentSqliteTerminalCell(value);
-		return typeof text === 'string'
-			? terminalText(text).replace(/[\r\n\t]/g, ' ')
-			: text;
+		return typeof text === 'string' ? sqliteCellText(text) : text;
 	};
 	const rows = result.rows.slice(0, MAX_DISPLAYED_ROWS);
 	const { columns, rows: positional } = result.repeated
@@ -118,7 +133,9 @@ export function ExecutionResultDisplay({
 					{describeOutcome(result)} ({result.executionTimeMs}ms)
 				</Text>
 				{result.dialect === 'sqlite' && result.columns.length > 0 && (
-					<Text color="gray">Columns: {result.columns.join(', ')}</Text>
+					<Text color="gray">
+						Columns: {result.columns.map(sqliteCellText).join(', ')}
+					</Text>
 				)}
 			</Box>
 		);

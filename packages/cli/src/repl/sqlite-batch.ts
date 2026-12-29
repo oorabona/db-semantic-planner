@@ -12,7 +12,10 @@ import type { ExecutionResult } from './db-connection.js';
 import type { EngineEvent } from './engine/engine-types.js';
 import { readNqlConfirmation } from './mode-escape.js';
 import { describeNqlStatement } from './nql-executor.js';
-import { presentSqliteValue } from './sqlite-presentation.js';
+import {
+	presentSqliteValue,
+	sqliteErrorMessage,
+} from './sqlite-presentation.js';
 import type { QueryResult } from './types.js';
 
 interface SqliteBatchAdapter {
@@ -82,6 +85,7 @@ export async function openSqliteSession(
 	model: ModelIR,
 	mode: 'batch' | 'interactive',
 ) {
+	const errorMessage = mode === 'interactive' ? sqliteErrorMessage : message;
 	const file = path === undefined ? undefined : existingSqliteFile(path, 'rw');
 	const {
 		driver,
@@ -183,7 +187,7 @@ export async function openSqliteSession(
 					return [
 						{
 							type: 'query-result',
-							result: { sql: '', params: [], error: message(error) },
+							result: { sql: '', params: [], error: errorMessage(error) },
 						},
 					];
 				}
@@ -218,7 +222,7 @@ export async function openSqliteSession(
 							rowCount: 0,
 							columns: [],
 							executionTimeMs: performance.now() - start,
-							error: message(error),
+							error: errorMessage(error),
 						},
 					});
 				}

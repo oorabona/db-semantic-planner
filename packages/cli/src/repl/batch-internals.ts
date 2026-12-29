@@ -36,13 +36,21 @@ function joinContinuation(pending: string, line: string): string {
  * Remove the blank lines and the `#` lines that precede a statement.
  * The result is empty when the text holds nothing else.
  */
-export function dropLeadingComments(text: string): string {
-	const lines = text.trim().split('\n');
+export function dropLeadingComments(
+	text: string,
+	trim = (value: string) => value.trim(),
+): string {
+	const lines = trim(text).split('\n');
 	const first = lines.findIndex((line) => {
-		const trimmed = line.trim();
+		const trimmed = trim(line);
 		return trimmed !== '' && !trimmed.startsWith('#');
 	});
-	return first === -1 ? '' : lines.slice(first).join('\n').trim();
+	return first === -1 ? '' : trim(lines.slice(first).join('\n'));
+}
+
+/** SQLite can use other Unicode space characters inside unquoted identifiers. */
+export function trimSqliteSql(sql: string): string {
+	return sql.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
 }
 
 /** Whether the statement ends the batch. */

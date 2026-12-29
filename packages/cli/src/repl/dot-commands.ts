@@ -50,6 +50,7 @@ export const SQLITE_UNAVAILABLE_DOT_COMMANDS: ReadonlySet<string> = new Set([
 	'.explain',
 	'.import',
 	'.load',
+	'.output',
 	'.parse',
 	'.plan',
 	'.rollback',

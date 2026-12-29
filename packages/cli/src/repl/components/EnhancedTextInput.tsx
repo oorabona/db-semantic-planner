@@ -13,6 +13,7 @@
 
 import { Box, Text, useInput, usePaste, useStdin, useStdout } from 'ink';
 import React, { useEffect, useRef, useState } from 'react';
+import { terminalText } from '../../utils/output.js';
 import { readPastedStatements } from '../batch-internals.js';
 
 interface EnhancedTextInputProps {
@@ -87,7 +88,7 @@ export function EnhancedTextInput({
 	isFocused = true,
 }: EnhancedTextInputProps) {
 	const [internalValue, setInternalValue] = useState(defaultValue);
-	const [cursor, setCursor] = useState(defaultValue.length);
+	const [cursorOffset, setCursor] = useState(defaultValue.length);
 
 	// Refs mirror state for synchronous access during paste batches.
 	// React batches useState updates, so within a single stdin chunk (paste),
@@ -117,7 +118,7 @@ export function EnhancedTextInput({
 	}, [stdin, isDisabled, isFocused]);
 
 	// Support both controlled and uncontrolled modes
-	const value = controlledValue ?? internalValue;
+	const inputValue = controlledValue ?? internalValue;
 
 	// Sync cursor when value changes externally
 	useEffect(() => {
@@ -156,7 +157,7 @@ export function EnhancedTextInput({
 		const val = valueRef.current;
 		const cur = cursorRef.current;
 		const fullText = val.slice(0, cur) + input + val.slice(cur);
-		if (!/[\n\r]/.test(input) || isRawSqlInput?.(fullText)) {
+		if (!/[\n\r]/.test(input) || isRawSqlInput !== undefined) {
 			updateValue(fullText, cur + input.length);
 			return;
 		}
@@ -199,8 +200,11 @@ export function EnhancedTextInput({
 				// Normal Enter → submit, then reset refs immediately so next
 				// pasted line starts fresh (before React re-renders)
 				const submitted = val;
-				valueRef.current = '';
-				cursorRef.current = 0;
+				if (isRawSqlInput !== undefined) updateValue('', 0);
+				else {
+					valueRef.current = '';
+					cursorRef.current = 0;
+				}
 				onSubmit?.(submitted);
 				return;
 			}
@@ -358,6 +362,13 @@ export function EnhancedTextInput({
 		{ isActive: isFocused && !isDisabled },
 	);
 
+	// Escape the display only, including the text before the cursor.
+	const display = (input: string) =>
+		isRawSqlInput === undefined
+			? input
+			: terminalText(input.replaceAll('\r', '\\r').replaceAll('\t', '\\t'));
+	const value = display(inputValue);
+	const cursor = display(inputValue.slice(0, cursorOffset)).length;
 	// Render the input with cursor (supports multiline)
 	const showPlaceholder = value.length === 0;
 	const isMultiline = value.includes('\n');

@@ -283,11 +283,14 @@ dbsp repl --dialect sqlite --schema dbsp.schema.ts
 Enter NQL to see its SQL. Type `.exec on` in a connected session or start with
 `--exec` to run it. A write in NQL also needs a trailing `!`. `.tables`, `.schema`
 and `.relations` describe the loaded Schema DSL. Use `.sql` or a leading `!` to
-send one native SQLite statement when execution is enabled. Pasted SQL stays
-in the input until you press Enter. Use `.natural` to
+send one native SQLite statement when execution is enabled. Pasted input stays
+in the editor until you press Enter. Submit a terminal command on its own. Use `.natural` to
 return to NQL from SQL mode. The terminal keeps the column names of an empty
 result, prints large SQLite integers with their exact digits, and displays blobs
-as SQLite hex literals. The SQLite terminal uses a plain table.
+as SQLite hex literals. The SQLite terminal uses a plain table and shows line breaks
+inside a cell as escapes. Native SQL reports completion and displays the rows it
+returned. For an NQL program, the inspection views label SQL and parameters from
+the compiler's preview.
 
 Use `.quit` or Ctrl-C to leave. While a statement runs, the first Ctrl-C waits
 for it and discards queued input. A second Ctrl-C restores the terminal and ends the process. Reopen the

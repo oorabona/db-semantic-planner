@@ -83,12 +83,17 @@ function PanelContent({
 	if (!queryResult && !executionResult) {
 		return <Text color="gray">No query result to inspect.</Text>;
 	}
+	const preview = sqlite && queryResult?.sequence !== undefined;
+	const previewLabel = preview && (
+		<Text color="gray">Preview SQL and parameters</Text>
+	);
 
 	switch (view) {
 		case 'sql': {
 			if (!queryResult) return <Text color="gray">No SQL available.</Text>;
 			return (
 				<Box flexDirection="column">
+					{previewLabel}
 					<MainSqlOutput result={queryResult} label="Main SQL:" />
 					{queryResult.separateQueries &&
 						queryResult.separateQueries.length > 0 && (
@@ -121,10 +126,11 @@ function PanelContent({
 		case 'params': {
 			if (!queryResult)
 				return <Text color="gray">No parameters available.</Text>;
-			const sequence = sqlite ? queryResult.sequence : undefined;
-			if (sequence?.some(({ params }) => params.length > 0)) {
+			const sequence = preview ? queryResult.sequence : undefined;
+			if (sequence !== undefined) {
 				return (
 					<Box flexDirection="column">
+						{previewLabel}
 						{sequence.map(({ params }, index) => {
 							const step = describeStep(sequence, index);
 							return (
@@ -158,6 +164,7 @@ function PanelContent({
 				<Box flexDirection="column">
 					{queryResult && (
 						<>
+							{previewLabel}
 							<MainSqlOutput result={queryResult} label="Main SQL:" />
 							{queryResult.separateQueries &&
 								queryResult.separateQueries.length > 0 && (

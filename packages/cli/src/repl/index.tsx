@@ -15,6 +15,7 @@ import React, {
 	useRef,
 	useState,
 } from 'react';
+import { trimSqliteSql } from './batch-internals.js';
 import type { CompletionSuggestion } from './completion.js';
 import {
 	CompletionDisplay,
@@ -24,6 +25,7 @@ import {
 	InspectionPanel,
 } from './components/index.js';
 import { Text } from './components/Text.js';
+import { resultForDisplay } from './conversation/conversation-model.js';
 import { ConversationManager, ConversationView } from './conversation/index.js';
 import { SQLITE_UNAVAILABLE_DOT_COMMANDS } from './dot-commands.js';
 import {
@@ -72,6 +74,7 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 	const isProcessingRef = useRef(false);
 	const exitState = useRef<'open' | 'waiting' | 'closing'>('open');
 	const [waitingToExit, setWaitingToExit] = useState(false);
+	const [sqliteOpenFailed, setSqliteOpenFailed] = useState(false);
 	const finish = useCallback(() => {
 		if (!sqlite) {
 			exit();
@@ -86,6 +89,9 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 				exit(error instanceof Error ? error : new Error(String(error))),
 		);
 	}, [engine, exit, sqlite]);
+	useEffect(() => {
+		if (sqliteOpenFailed) finish();
+	}, [sqliteOpenFailed, finish]);
 
 	// --- Conversation model (stacked entries) ---
 	const conversationRef = useRef<ConversationManager | null>(null);
@@ -184,6 +190,7 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 					if (sqlite) {
 						process.exitCode = 1;
 						appendToCurrentOrCreate({ type: 'error', message: event.message });
+						setSqliteOpenFailed(true);
 					}
 					break;
 
@@ -198,15 +205,20 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 					// Auto-update panel if open
 					break;
 
-				case 'execution-result':
+				case 'execution-result': {
+					const result = sqlite ? resultForDisplay(event.result) : event.result;
 					if (currentEntryIdRef.current !== null) {
-						conversation.appendEvent(currentEntryIdRef.current, event);
+						conversation.appendEvent(currentEntryIdRef.current, {
+							...event,
+							result,
+						});
 						refreshEntries();
 					}
 					// Track for panel inspection
-					setLastExecResult(event.result);
+					setLastExecResult(result);
 					setLastQueryResult(event.query);
 					break;
+				}
 
 				case 'show-history': {
 					const recent = history.getRecent(20);
@@ -235,19 +247,29 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 	}, [engine, conversation, finish, history, sqlite]);
 
 	// --- Input handling ---
+	const interrupt = () => {
+		if (sqlite && exitState.current !== 'open') {
+			onForcedExit();
+			exit();
+		} else if (sqlite && isProcessingRef.current) {
+			exitState.current = 'waiting';
+			engine.stopAcceptingSqliteInput();
+			submitQueueRef.current.length = 0;
+			setWaitingToExit(true);
+		} else {
+			finish();
+		}
+	};
 	useInput((inputChar, key) => {
-		if (key.ctrl && inputChar === 'c') {
-			if (sqlite && exitState.current !== 'open') {
-				onForcedExit();
-				exit();
-			} else if (sqlite && isProcessingRef.current) {
-				exitState.current = 'waiting';
-				engine.stopAcceptingSqliteInput();
-				submitQueueRef.current.length = 0;
-				setWaitingToExit(true);
-			} else {
-				finish();
-			}
+		const groupedInterrupts =
+			sqlite &&
+			inputChar.length > 1 &&
+			Array.from(inputChar).every((character) => character === '\x03');
+		if ((key.ctrl && inputChar === 'c') || groupedInterrupts) {
+			const waitingAfterFirst =
+				exitState.current === 'open' && isProcessingRef.current;
+			interrupt();
+			if (groupedInterrupts && waitingAfterFirst) interrupt();
 			return;
 		}
 		// Escape closes panel
@@ -322,7 +344,7 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 			while (submitQueueRef.current.length > 0) {
 				const trimmed = submitQueueRef.current.shift();
 				if (trimmed === undefined) break;
-				history.add(trimmed);
+				history.add(trimmed, true, sqlite ? trimSqliteSql : undefined);
 				const entry = conversation.addEntry(trimmed);
 				currentEntryIdRef.current = entry.id;
 				setEntries([...conversation.getEntries()]);
@@ -347,11 +369,11 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 	const handleSubmit = useCallback(
 		(value: string) => {
 			if (exitState.current !== 'open') return;
-			const trimmed = value.trim();
+			const trimmed = sqlite ? trimSqliteSql(value) : value.trim();
 			if (!trimmed) return;
 
 			// Reset UI
-			setInputKey((k) => k + 1);
+			if (!sqlite) setInputKey((k) => k + 1);
 			setCompletions([]);
 			setShowHelp(false);
 
@@ -359,7 +381,7 @@ function ReplApp({ config, onForcedExit }: ReplAppProps) {
 			submitQueueRef.current.push(trimmed);
 			processQueue();
 		},
-		[processQueue],
+		[processQueue, sqlite],
 	);
 
 	// --- Derived values for Header ---

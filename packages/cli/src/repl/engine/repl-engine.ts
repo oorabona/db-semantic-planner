@@ -17,6 +17,7 @@ import {
 import {
 	dropLeadingComments,
 	NO_LINE,
+	trimSqliteSql,
 	unfinishedStatementError,
 } from '../batch-internals.js';
 import {
@@ -42,6 +43,7 @@ import {
 } from '../mode-escape.js';
 import { compileNqlToSql } from '../nql-executor.js';
 import type { openSqliteSession } from '../sqlite-batch.js';
+import { sqliteErrorMessage } from '../sqlite-presentation.js';
 import type { QueryResult } from '../types.js';
 import type {
 	EngineConfig,
@@ -232,10 +234,9 @@ export class ReplEngine {
 			}
 		} catch (error) {
 			this.state.execMode = false;
-			const message = error instanceof Error ? error.message : String(error);
 			this.emit({
 				type: 'init-error',
-				message: `SQLite session failed: ${message}`,
+				message: `SQLite session failed: ${sqliteErrorMessage(error)}`,
 			});
 		}
 		this.emitStateChange();
@@ -281,7 +282,8 @@ export class ReplEngine {
 	 * Handles dot commands, raw SQL, and NQL queries.
 	 */
 	async submit(input: string): Promise<void> {
-		const statement = dropLeadingComments(input);
+		const trim = this.sqlite ? trimSqliteSql : undefined;
+		const statement = dropLeadingComments(input, trim);
 		if (!statement) return;
 		if (this.sqlite) {
 			await this.init();
@@ -301,6 +303,13 @@ export class ReplEngine {
 
 		// --- Dot commands ---
 		if (statement.startsWith('.')) {
+			if (this.sqlite && /[\r\n]/.test(statement)) {
+				this.emit({
+					type: 'error',
+					message: 'Submit SQLite terminal commands one at a time.',
+				});
+				return;
+			}
 			await this.processDotCommand(statement);
 			return;
 		}
@@ -309,6 +318,7 @@ export class ReplEngine {
 		const { content, isRawSql, escaped } = parseInputMode(
 			statement,
 			this.state.mode,
+			trim,
 		);
 
 		if (!content) {
@@ -738,12 +748,16 @@ export class ReplEngine {
 				this.emit({
 					type: 'execution-result',
 					result: this.sqlite
-						? { ...execResult, dialect: 'sqlite' }
+						? { ...execResult, dialect: 'sqlite', rawSql: true }
 						: execResult,
 					query: queryResult,
 				});
 			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
+				const message = this.sqlite
+					? sqliteErrorMessage(err)
+					: err instanceof Error
+						? err.message
+						: String(err);
 				this.emit({
 					type: 'query-result',
 					result: { sql: content, params: [], error: message },
@@ -785,8 +799,7 @@ export class ReplEngine {
 					}
 				}
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				this.emit({ type: 'error', message });
+				this.emit({ type: 'error', message: sqliteErrorMessage(error) });
 			}
 			return;
 		}

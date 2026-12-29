@@ -7,6 +7,7 @@ import React from 'react';
 
 import { Box, useInput } from 'ink';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { trimSqliteSql } from '../batch-internals.js';
 import type { CommandHistory } from '../history.js';
 import type { QueryMode } from '../types.js';
 import { EnhancedTextInput } from './EnhancedTextInput.js';
@@ -156,9 +157,8 @@ export function InputPrompt({
 				return;
 			}
 
-			if (history && value.trim()) {
-				history.add(value);
-			}
+			history?.add(value, true, isRawSqlInput ? trimSqliteSql : undefined);
+			if (isRawSqlInput) history?.resetIndex();
 			setCurrentInput('');
 			setHistoryValue(undefined);
 			onSubmit(value);
@@ -170,6 +170,7 @@ export function InputPrompt({
 			onCompletionAccepted,
 			onInputChange,
 			applyCompletion,
+			isRawSqlInput,
 		],
 	);
 
@@ -209,6 +210,7 @@ export function InputPrompt({
 					<EnhancedTextInput
 						key={`search-${combinedKey}`}
 						defaultValue={searchQuery}
+						{...(isRawSqlInput && { isRawSqlInput: () => false })}
 						onChange={handleSearchChange}
 						placeholder=""
 					/>
