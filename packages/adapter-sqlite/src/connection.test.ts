@@ -3078,6 +3078,26 @@ test('waits asynchronously for another connection and restores its native busy t
 				.execute(),
 		).rejects.toThrow('lockTimeoutMs (0)');
 		expect(second.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(750);
+		const mixed = createOrm({
+			schema: schema({
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					name: { type: 'text', default: "'New'" },
+				},
+			}),
+			adapter: createSqliteAdapter(second),
+		});
+		const mixedRows = [{ id: 4, name: 'Blocked' }, { id: 5 }];
+		await expect(
+			mixed.insert('employees').values(mixedRows).returning(['id']).execute(),
+		).rejects.toThrow('lockTimeoutMs (0)');
+		expect(second.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(750);
+		second.exec('PRAGMA busy_timeout = 37');
+		await expect(
+			mixed.insert('employees').values(mixedRows).affectedRows(),
+		).rejects.toThrow('database is locked');
+		expect(second.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(37);
+		second.exec('PRAGMA busy_timeout = 750');
 		const releasing = setTimeout(20).then(release.release);
 		const returned = await two.transaction(
 			async (tx) => {
@@ -4088,8 +4108,196 @@ test('rejects accepted and future SQLite operations after the worker exits durin
 	}
 });
 
+test('checks immediate self references at each native mixed INSERT statement', async () => {
+	const definition = schema({
+		nodes: {
+			id: { type: 'integer', primaryKey: true },
+			parent_id: { type: 'integer', nullable: true },
+			label: { type: 'text', nullable: true },
+		},
+	});
+	for (const mode of ['direct', 'worker'] as const) {
+		const fixture = await connectionFixture(mode, (database) =>
+			database.exec(`
+			CREATE TABLE nodes (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES nodes(id), label TEXT DEFAULT 'live');
+		`),
+		);
+		try {
+			const orm = createOrm({ schema: definition, adapter: fixture.adapter });
+			const child = { id: 2, parent_id: 1 };
+			const parent = { id: 1, label: 'parent' };
+			await expect(
+				orm.insert('nodes').values([child, parent]).execute(),
+			).rejects.toThrow('FOREIGN KEY constraint failed');
+			expect(await orm.select('nodes').all()).toStrictEqual([]);
+			const stored = [
+				{ id: 1, parent_id: null, label: 'parent' },
+				{ id: 2, parent_id: 1, label: 'live' },
+			];
+			expect(
+				await orm
+					.insert('nodes')
+					.values([parent, child])
+					.returning(['id', 'parent_id', 'label'])
+					.execute(),
+			).toStrictEqual(stored);
+			fixture.database.exec('DELETE FROM nodes');
+			await orm.insert('nodes').values([stored[1]!, stored[0]!]).execute();
+			expect(await orm.select('nodes').orderBy('id').all()).toStrictEqual(
+				stored,
+			);
+		} finally {
+			await fixture.dispose();
+		}
+	}
+});
+
+test('rolls mixed inserts back on invalid results and respects native rollback policy', async () => {
+	const definition = schema({
+		packets: {
+			id: { type: 'integer', primaryKey: true },
+			payload: { type: 'string', dbType: 'bytea', nullable: true },
+		},
+		hard: {
+			id: { type: 'integer', primaryKey: true },
+			note: { type: 'text', nullable: true },
+		},
+	});
+	for (const mode of ['direct', 'worker'] as const) {
+		const fixture = await connectionFixture(mode, (database) =>
+			database.exec(`
+			CREATE TABLE packets (id INTEGER PRIMARY KEY, payload BLOB DEFAULT 'bad');
+			CREATE TABLE hard (id INTEGER PRIMARY KEY ON CONFLICT ROLLBACK, note TEXT);
+		`),
+		);
+		try {
+			const orm = createOrm({ schema: definition, adapter: fixture.adapter });
+			await orm.transaction(async (tx) => {
+				await tx
+					.insert('packets')
+					.values({ id: 1, payload: Buffer.from([1]) })
+					.execute();
+				const malformed = tx
+					.insert('packets')
+					.values([{ id: 2, payload: Buffer.from([2]) }, { id: 3 }])
+					.returning(['id', 'payload']);
+				await expect(malformed.execute()).rejects.toThrow(
+					'Invalid SQLite bytes storage',
+				);
+				const duplicate = tx
+					.insert('packets')
+					.values([{ id: 4, payload: Buffer.from([4]) }, { id: 1 }]);
+				await expect(duplicate.execute()).rejects.toThrow(
+					'UNIQUE constraint failed',
+				);
+				expect(tx.inTransaction).toBe(true);
+				await tx
+					.insert('packets')
+					.values({ id: 5, payload: Buffer.from([5]) })
+					.execute();
+			});
+			expect(await orm.select('packets').orderBy('id').all()).toStrictEqual([
+				{ id: 1, payload: Buffer.from([1]) },
+				{ id: 5, payload: Buffer.from([5]) },
+			]);
+			await expect(
+				orm.transaction(async (tx) => {
+					await tx.insert('hard').values({ id: 1, note: 'outer' }).execute();
+					const abort = tx
+						.insert('hard')
+						.values([{ id: 2, note: 'first' }, { id: 1 }])
+						.returning(['id', 'note']);
+					await expect(abort.execute()).rejects.toThrow(
+						'UNIQUE constraint failed',
+					);
+					expect(tx.inTransaction).toBe(false);
+					await expect(tx.select('hard').all()).rejects.toThrow(
+						'SQLite ended this transaction',
+					);
+				}),
+			).rejects.toThrow('SQLite ended this transaction');
+			expect(await orm.select('hard').all()).toStrictEqual([]);
+		} finally {
+			await fixture.dispose();
+		}
+	}
+});
+
+test('executes a mixed insert with one worker exchange and preserves typed cells', async () => {
+	const definition = schema({
+		inventory: {
+			id: { type: 'integer', primaryKey: true },
+			tag: 'text',
+			note: { type: 'text', nullable: true },
+			attachment: { type: 'string', dbType: 'bytea', nullable: true },
+		},
+	});
+	for (const mode of ['direct', 'worker'] as const) {
+		const fixture = await connectionFixture(mode, (database) =>
+			database.exec(`
+			CREATE TABLE inventory (id INTEGER PRIMARY KEY, tag TEXT UNIQUE ON CONFLICT IGNORE,
+				note TEXT DEFAULT 'live', attachment BLOB);
+		`),
+		);
+		const orm = createOrm({ schema: definition, adapter: fixture.adapter });
+		const transport = vi.spyOn(Worker.prototype, 'postMessage');
+		try {
+			const rows = Array.from({ length: 1_000 }, (_, id) => ({
+				id,
+				tag: `row-${999 - id}`,
+				...(id % 2 ? { note: null, attachment: Buffer.from([42]) } : {}),
+			}));
+			const batch = orm
+				.insert('inventory')
+				.values(rows)
+				.returning(['id', 'tag', 'note', 'attachment']);
+			expect(await batch.execute()).toStrictEqual(
+				rows.map(({ id, tag }) => ({
+					id,
+					tag,
+					note: id % 2 ? null : 'live',
+					attachment: id % 2 ? Buffer.from([42]) : null,
+				})),
+			);
+			const exchanges = () =>
+				transport.mock.calls.map(([message]) => [
+					message.command,
+					message.args[1]?.kind,
+					message.args[1]?.steps?.length,
+				]);
+			expect(exchanges()).toStrictEqual(
+				mode === 'worker' ? [['statement', 'mixed-insert', 1_000]] : [],
+			);
+			transport.mockClear();
+			const counted = orm.insert('inventory').values([
+				{ id: 1000, tag: 'new' },
+				{ id: 1001, tag: 'row-999', note: null },
+				{ id: 1002, tag: 'other' },
+			]);
+			expect(await counted.affectedRows()).toBe(2);
+			expect(exchanges()).toStrictEqual(
+				mode === 'worker' ? [['statement', 'mixed-insert', 3]] : [],
+			);
+			expect(
+				await orm
+					.select('inventory')
+					.where(gte('id', 1000))
+					.orderBy('id')
+					.all(),
+			).toStrictEqual([
+				{ id: 1000, tag: 'new', note: 'live', attachment: null },
+				{ id: 1002, tag: 'other', note: 'live', attachment: null },
+			]);
+		} finally {
+			transport.mockRestore();
+			await fixture.dispose();
+		}
+	}
+});
+
 test.each([
 	'compiled write',
+	'mixed returning insert',
 	'managed commit',
 	'raw commit',
 	'raw read',
@@ -4097,7 +4305,15 @@ test.each([
 	'reports the unknown outcome when the worker loses the acknowledgement of a %s',
 	async (operation) => {
 		const fixture = await connectionFixture('worker', createTable);
-		const orm = createOrm({ schema: employees, adapter: fixture.adapter });
+		const orm = createOrm({
+			schema: schema({
+				employees: {
+					id: { type: 'integer', primaryKey: true },
+					name: { type: 'text', default: "'New'" },
+				},
+			}),
+			adapter: fixture.adapter,
+		});
 		const arrived = latch();
 		const readSql = 'SELECT id, name FROM employees';
 		const send = Worker.prototype.postMessage;
@@ -4110,6 +4326,8 @@ test.each([
 					(operation === 'managed commit' && message.command === 'commit') ||
 					(message.command === 'statement' &&
 						(operation === 'compiled write' ||
+							(operation === 'mixed returning insert' &&
+								message.args[1].kind === 'mixed-insert') ||
 							message.args[1].sql ===
 								(operation === 'raw read' ? readSql : 'COMMIT')))
 				) {
@@ -4132,19 +4350,24 @@ test.each([
 				return emit.call(this, event, ...args);
 			});
 		try {
-			const perform =
-				operation === 'compiled write'
-					? orm.insert('employees').values({ id: 1, name: 'Ada' }).execute()
-					: operation === 'raw read'
-						? orm.sql(readSql).all()
-						: orm.transaction(async (tx) => {
-								await tx
-									.insert('employees')
-									.values({ id: 1, name: 'Ada' })
-									.execute();
-								if (operation === 'raw commit')
-									await tx.sql('COMMIT').execute();
-							});
+			const row = { id: 1, name: 'Ada' };
+			const managed = (raw: boolean) =>
+				orm.transaction(async (tx) => {
+					await tx.insert('employees').values(row).execute();
+					if (raw) await tx.sql('COMMIT').execute();
+				});
+			const perform = {
+				'compiled write': () => orm.insert('employees').values(row).execute(),
+				'mixed returning insert': () =>
+					orm
+						.insert('employees')
+						.values([row, { id: 2 }])
+						.returning(['id', 'name'])
+						.execute(),
+				'managed commit': () => managed(false),
+				'raw commit': () => managed(true),
+				'raw read': () => orm.sql(readSql).all(),
+			}[operation]();
 			const result = Promise.allSettled([perform]);
 			const intercepted = await Promise.race([
 				arrived.ready.then(() => true),
@@ -4155,9 +4378,14 @@ test.each([
 				throw new Error('Expected the acknowledgement to be intercepted.');
 			if (!acknowledgement)
 				throw new Error('Expected a worker acknowledgement.');
-			expect(fixture.database.prepare(readSql).all()).toEqual(
-				operation === 'raw read' ? [] : [{ id: 1, name: 'Ada' }],
-			);
+			const stored = {
+				'compiled write': [row],
+				'mixed returning insert': [row, { id: 2, name: 'New' }],
+				'managed commit': [row],
+				'raw commit': [row],
+				'raw read': [],
+			}[operation];
+			expect(fixture.database.prepare(readSql).all()).toEqual(stored);
 			await acknowledgement.worker.terminate();
 			expect(await result).toEqual([
 				{

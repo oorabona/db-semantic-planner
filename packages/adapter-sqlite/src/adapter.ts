@@ -60,7 +60,11 @@ import {
 	prepareSqliteNqlSetSources,
 	requireSqliteModel,
 } from './query.js';
-import { type SqliteReadProjection, sqliteWildcardGuard } from './read.js';
+import {
+	captureSqliteMutationProjection,
+	type SqliteReadProjection,
+	sqliteWildcardGuard,
+} from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { compileSqliteSetOperation } from './set-operations.js';
@@ -82,6 +86,7 @@ type BoundStatement = {
 	readonly lockTable?: string;
 	readonly atomicWrite?: true;
 	readonly savepoint?: true;
+	readonly mixedInsert?: ReturnType<typeof compileSqliteWrite>['mixedInsert'];
 };
 
 const capabilities: AdapterCapabilities = {
@@ -338,7 +343,20 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		options?: CompileOptions,
 		scope?: SqliteWriteScope,
 	): CompiledQuery {
-		const { query, projection } = compileSqliteWrite(intent, options, scope);
+		const { query, projection, mixedInsert } = compileSqliteWrite(
+			intent,
+			options,
+			scope,
+		);
+		if (mixedInsert) {
+			return this.capture(query, {
+				kind: 'write',
+				mixedInsert,
+				...(projection && {
+					projection: captureSqliteMutationProjection(projection),
+				}),
+			});
+		}
 		const singleInsert = intent.type === 'insert' && intent.values.length === 1;
 		return this.capture(query, {
 			kind: 'write',
@@ -424,11 +442,35 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			return connection.execute(this.scope, () =>
 				deferredWrite('Execution of SQL compiled outside this adapter'),
 			);
-		const wildcardGuard =
-			prepared.projection && sqliteWildcardGuard(prepared.projection);
 		const producer = issuedValueMark(query, NQL_BINDING_PRODUCER) as
 			| NqlBindingProducer
 			| undefined;
+		const options = producer
+			? { ...prepared, bindingColumns: producer.schema.columns }
+			: prepared;
+		if (prepared.mixedInsert) {
+			let parameterIndex = 0;
+			const steps = prepared.mixedInsert.map(({ sql, parameterCount }) => {
+				const parameters: Record<string, SqliteValue> = {};
+				for (let index = 0; index < parameterCount; index++) {
+					const key = `$${++parameterIndex}`;
+					parameters[key] = prepared.parameters[key]!;
+				}
+				return { sql, parameters };
+			});
+			return connection.runStatement<T>(
+				this.scope,
+				{
+					kind: 'mixed-insert',
+					sql: query.sql,
+					steps,
+					...(prepared.projection && { projection: prepared.projection }),
+				},
+				options,
+			);
+		}
+		const wildcardGuard =
+			prepared.projection && sqliteWildcardGuard(prepared.projection);
 		return connection.runStatement<T>(
 			this.scope,
 			{
@@ -439,9 +481,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				...(prepared.savepoint && { savepoint: true }),
 				...(wildcardGuard && { wildcardGuard }),
 			},
-			producer
-				? { ...prepared, bindingColumns: producer.schema.columns }
-				: prepared,
+			options,
 		);
 	}
 

@@ -3818,16 +3818,78 @@ test('reports whether a standalone NQL upsert changed a row before result hooks'
 		[1, [{ written: 2 }]],
 		[1, [{ written: 3 }]],
 	]);
-	const prepare = vi.spyOn(database, 'prepare');
-	await expect(
-		orm.nql`insert into employees values (id = 4, name = 'Fixed', active = true),
-			(id = 5, name = 'Omitted')`.all(),
-	).rejects.toThrow('Use the same fields in each row');
-	expect(prepare).not.toHaveBeenCalled();
 	expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([
 		{ id: 1, name: 'Inactive', active: false },
 		{ id: 2, name: 'New', active: false },
 		{ id: 3, name: 'New', active: false },
+	]);
+});
+
+test('uses live defaults and returns mixed INSERT rows in input order', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT NOT NULL,
+		note TEXT DEFAULT 'live', qty INTEGER NOT NULL DEFAULT 13)`);
+	const orm = createOrm({
+		schema: schema({
+			inventory: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				tag: 'text',
+				note: { type: 'text', nullable: true, default: "'declared'" },
+				qty: { type: 'integer', default: '7' },
+			},
+		}),
+		adapter: createSqliteAdapter(database),
+	});
+	const insert = orm
+		.insert('inventory')
+		.values([
+			{ tag: 'Z' },
+			{ tag: 'B', note: null, qty: 11 },
+			{ tag: 'A' },
+			{ tag: 'C', note: 'written' },
+		])
+		.returning(['id', 'tag', 'note', 'qty']);
+	const returning =
+		' RETURNING "inventory"."id" AS "id", "inventory"."tag" AS "tag", "inventory"."note" AS "note", "inventory"."qty" AS "qty"';
+	expect(insert.dump()).toMatchObject({
+		sql: [
+			'INSERT INTO "main"."inventory" ("tag") VALUES ($1)',
+			'INSERT INTO "main"."inventory" ("tag", "note", "qty") VALUES ($2, NULL, $3)',
+			'INSERT INTO "main"."inventory" ("tag") VALUES ($4)',
+			'INSERT INTO "main"."inventory" ("tag", "note") VALUES ($5, $6)',
+		]
+			.map((sql) => sql + returning)
+			.join(';\n'),
+		params: ['Z', 'B', 11n, 'A', 'C', 'written'],
+	});
+	const fluentRows = [
+		{ id: 1, tag: 'Z', note: 'live', qty: 13 },
+		{ id: 2, tag: 'B', note: null, qty: 11 },
+		{ id: 3, tag: 'A', note: 'live', qty: 13 },
+		{ id: 4, tag: 'C', note: 'written', qty: 13 },
+	];
+	expect(await insert.execute()).toStrictEqual(fluentRows);
+	const valuesRows = [
+		{ id: 5, tag: 'V', note: 'live', qty: 13 },
+		{ id: 6, tag: 'W', note: null, qty: 13 },
+	];
+	const setRows = [
+		{ id: 7, tag: 'X', note: 'live', qty: 13 },
+		{ id: 8, tag: 'Y', note: 'set', qty: 13 },
+	];
+	expect(
+		await orm.nql`insert into inventory values (tag = 'V'), (tag = 'W', note = null)
+		| select id, tag, note, qty`.all(),
+	).toStrictEqual(valuesRows);
+	expect(
+		await orm.nql`insert into inventory set tag = 'X' | set tag = 'Y', note = 'set'
+		| select id, tag, note, qty`.all(),
+	).toStrictEqual(setRows);
+	expect(await orm.select('inventory').orderBy('id').all()).toStrictEqual([
+		...fluentRows,
+		...valuesRows,
+		...setRows,
 	]);
 });
 
@@ -4813,7 +4875,7 @@ test('validates the final multi-row conflict keys before preparing SQL', async (
 				.doNothing()
 				.dump({ maxBatchSize: 1 }),
 		).toThrow('Batch size 2 exceeds maxBatchSize 1');
-		await expect(
+		expect(() =>
 			orm
 				.insert('employees')
 				.values([
@@ -4825,8 +4887,8 @@ test('validates the final multi-row conflict keys before preparing SQL', async (
 					},
 					{ id: 3 },
 				])
-				.execute(),
-		).rejects.toThrow('Use the same fields in each row');
+				.dump({ maxBatchSize: 1 }),
+		).toThrow('Batch size 2 exceeds maxBatchSize 1');
 		expect(readLabel).not.toHaveBeenCalled();
 		await expect(
 			orm

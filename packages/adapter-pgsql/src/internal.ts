@@ -104,7 +104,10 @@ export {
 	queryPgCheckout,
 	releasePgCheckout,
 } from './pool-checkout.js';
-export { finalizeEnvelope } from './projection-envelope.js';
+export {
+	compiledStatementAst,
+	finalizeEnvelope,
+} from './projection-envelope.js';
 export { resultProjectionFor } from './result-projection.js';
 export { pgSchemaTranslationAnswers } from './schema-translation.js';
 export { queryLocal } from './sql-identifier.js';

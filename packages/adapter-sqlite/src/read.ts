@@ -124,6 +124,41 @@ export type SqliteWildcardGuard = SqliteOutputLayout<
 	NamedOutput
 >;
 
+/** A mutation projection carries storage declarations but no schema defaults. */
+export function captureSqliteMutationProjection(
+	projection: SqliteReadProjection,
+): SqliteReadProjection {
+	const captureColumn = (column: ColumnIR): ColumnIR => ({
+		name: column.name,
+		type: column.type,
+		nullable: column.nullable,
+		...(column.js !== undefined && { js: column.js }),
+		...(column.originalDbType !== undefined && {
+			originalDbType: column.originalDbType,
+		}),
+		...(column.originalDbTypeSchema !== undefined && {
+			originalDbTypeSchema: column.originalDbTypeSchema,
+		}),
+		...(column.originalDbTypeSchemaScope !== undefined && {
+			originalDbTypeSchemaScope: column.originalDbTypeSchemaScope,
+		}),
+		...(column.originalDbTypeKind !== undefined && {
+			originalDbTypeKind: column.originalDbTypeKind,
+		}),
+	});
+	return {
+		table: {
+			name: projection.table.name,
+			columns: projection.table.columns.map(captureColumn),
+		},
+		outputs: projection.outputs.map((output) =>
+			output.kind === 'star'
+				? output
+				: { ...output, column: captureColumn(output.column) },
+		),
+	};
+}
+
 export function sqliteWildcardGuard(
 	projection: SqliteReadProjection,
 ): SqliteWildcardGuard | undefined {
