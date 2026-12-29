@@ -2428,22 +2428,33 @@ export function resolveConditionContext(
 					reversed: node.reversed,
 				};
 			case 'jsonExists': {
-				const key = node.key;
+				const leftColumn = left();
+				const cell = node.key;
+				let key = parameter(cell);
 				// This text-only position also accepts an authored parameter cell.
-				const value: unknown =
-					typeof key === 'object' &&
-					key !== null &&
-					Reflect.ownKeys(key).length === 2 &&
-					Object.getOwnPropertyDescriptor(key, 'kind')?.value === 'param'
-						? Object.getOwnPropertyDescriptor(key, 'value')?.value
-						: undefined;
+				if (
+					!key.bound &&
+					typeof cell === 'object' &&
+					cell !== null &&
+					Reflect.ownKeys(cell).length === 2
+				) {
+					const kind = Object.getOwnPropertyDescriptor(cell, 'kind');
+					const data = Object.getOwnPropertyDescriptor(cell, 'value');
+					const value: unknown =
+						data && Object.hasOwn(data, 'value') ? data.value : undefined;
+					if (
+						kind &&
+						Object.hasOwn(kind, 'value') &&
+						kind.value === 'param' &&
+						(typeof value === 'string' || value === null)
+					) {
+						key = { ...key, value, bound: true };
+					}
+				}
 				return {
 					kind: 'jsonExists',
-					left: left(),
-					key:
-						typeof value === 'string' || value === null
-							? { ...parameter(value), bound: true }
-							: parameter(key),
+					left: leftColumn,
+					key,
 				};
 			}
 			case 'existsSubquery':

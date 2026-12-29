@@ -1703,6 +1703,19 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 		expect(compiled.params).toEqual([rawTextOperand]);
 	});
 
+	it.each([
+		{ kind: 'param', value: 'x', [Symbol('metadata')]: true } as const,
+		Object.defineProperty({ kind: 'param', value: 'x' } as const, 'metadata', {
+			value: true,
+			enumerable: false,
+		}),
+	])('binds the whole key when it carries additional metadata', (key) => {
+		const compiled = where({ kind: 'jsonExists', field: 'data', key });
+		expect(compiled.sql).toBe(select('categories.data ? $1'));
+		expect(compiled.params).toHaveLength(1);
+		expect(compiled.params[0]).toBe(key);
+	});
+
 	it.each(['x', null])(
 		'binds an authored JSON existence key of %s',
 		(value) => {
@@ -1720,7 +1733,7 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 			});
 			expect([contained.sql, contained.params]).toStrictEqual([
 				select('categories.data @> $1'),
-				[key],
+				[{ kind: 'param', value }],
 			]);
 		},
 	);

@@ -1749,7 +1749,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		[12, '"1"'],
 		[13, '1'],
 		[14, 'null'],
-		[15, '{"escaped\\"key":"value"}'],
+		[15, '{"escaped\\"key":"value","":true}'],
 	] as const;
 	const seed = database.prepare(
 		'INSERT INTO documents (id, document, raw, items, desired, counts, numbers, small, uuids, key, active, amount) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1891,6 +1891,12 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 	const keyRequest = `EXISTS (SELECT 1 FROM "temp"."json_each"($1) AS "__dbsp_document_key" WHERE "__dbsp_document_key"."type" = 'text' AND`;
 	const keyValue = '"__dbsp_document_key"."value"';
 	const extracted = `"dbsp_jsonb_extract"(${docSql}, 'child')`;
+	const authoredKey = (value: string | null) =>
+		({
+			kind: 'jsonExists',
+			field: 'document',
+			key: { kind: 'param', value },
+		}) as const;
 	const nqlKey = pg.nql`documents | where document ? ${'a.b'} | select id | order by id`;
 	expect(nqlKey.dump()).toMatchObject({
 		sql: 'SELECT documents.id FROM pg_temp.documents WHERE documents.document ? $1 ORDER BY documents.id ASC',
@@ -1965,11 +1971,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 				rows(1, 2, 3, 6, 7, 8, 9),
 			],
 			[
-				{
-					kind: 'jsonExists',
-					field: 'document',
-					key: { kind: 'param', value: 'a.b' },
-				} as const,
+				authoredKey('a.b'),
 				'documents.document ? $1',
 				nullable(docSql, '$1', documentMatch(docSql, '$1')),
 				['a.b'],
@@ -1977,11 +1979,15 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 				rows(1, 2, 3, 6, 7, 8, 9),
 			],
 			[
-				not({
-					kind: 'jsonExists',
-					field: 'document',
-					key: { kind: 'param', value: null },
-				}),
+				authoredKey(''),
+				'documents.document ? $1',
+				nullable(docSql, '$1', documentMatch(docSql, '$1')),
+				[''],
+				[''],
+				rows(15),
+			],
+			[
+				not(authoredKey(null)),
 				'NOT (documents.document ? $1)',
 				`NOT (${nullable(docSql, '$1', documentMatch(docSql, '$1'))})`,
 				[null],
@@ -2674,7 +2680,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 					and(
 						inArray('id', [1, 2, 5]),
 						rangeContains('items', param(['A'])),
-						boolFn('jsonb_exists', doc, literal('a.b')),
+						authoredKey('a.b'),
 					),
 					and(inArray('id', [6, 7]), same),
 				),
@@ -2684,12 +2690,12 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		expect([updateDump.sql, updateDump.params]).toStrictEqual(
 			orm === pg
 				? [
-						"UPDATE pg_temp.documents SET key = $1 WHERE documents.id = ANY ($2) AND documents.items @> $3 AND jsonb_exists(documents.document, 'a.b') OR documents.id = ANY ($4) AND documents.document = CAST($5 AS jsonb) RETURNING documents.id AS id, documents.key AS key",
-						['updated', [1, 2, 5], ['A'], [6, 7], exact],
+						'UPDATE pg_temp.documents SET key = $1 WHERE documents.id = ANY ($2) AND documents.items @> $3 AND documents.document ? $4 OR documents.id = ANY ($5) AND documents.document = CAST($6 AS jsonb) RETURNING documents.id AS id, documents.key AS key',
+						['updated', [1, 2, 5], ['A'], 'a.b', [6, 7], exact],
 					]
 				: [
-						`UPDATE "main"."documents" SET "key" = $1 WHERE ${idMembership('$2')} AND ${listWhere('$3')} AND ${keyWhere("'a.b'")} OR ${idMembership('$4')} AND "dbsp_jsonb_equal"(${docSql}, $5) RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
-						['updated', '["1","2","5"]', '["A"]', '["6","7"]', exact],
+						`UPDATE "main"."documents" SET "key" = $1 WHERE ${idMembership('$2')} AND ${listWhere('$3')} AND ${keyWhere('$4')} OR ${idMembership('$5')} AND "dbsp_jsonb_equal"(${docSql}, $6) RETURNING "documents"."id" AS "id", "documents"."key" AS "key"`,
+						['updated', '["1","2","5"]', '["A"]', 'a.b', '["6","7"]', exact],
 					],
 		);
 		expect(
@@ -2706,7 +2712,7 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 					and(
 						inArray('id', [2, 3, 5]),
 						rangeOverlaps('items', param(['a', 'A'])),
-						boolFn('jsonb_exists', doc, literal('a.b')),
+						authoredKey('a.b'),
 					),
 				),
 			)
@@ -2715,17 +2721,34 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		expect([removeDump.sql, removeDump.params]).toStrictEqual(
 			orm === pg
 				? [
-						"DELETE FROM pg_temp.documents WHERE documents.id = ANY ($1) AND documents.document = CAST($2 AS jsonb) OR documents.id = ANY ($3) AND documents.items && $4 AND jsonb_exists(documents.document, 'a.b') RETURNING documents.id AS id",
-						[[6, 7], exact, [2, 3, 5], ['a', 'A']],
+						'DELETE FROM pg_temp.documents WHERE documents.id = ANY ($1) AND documents.document = CAST($2 AS jsonb) OR documents.id = ANY ($3) AND documents.items && $4 AND documents.document ? $5 RETURNING documents.id AS id',
+						[[6, 7], exact, [2, 3, 5], ['a', 'A'], 'a.b'],
 					]
 				: [
-						`DELETE FROM "main"."documents" WHERE ${idMembership('$1')} AND "dbsp_jsonb_equal"(${docSql}, $2) OR ${idMembership('$3')} AND ${nullable(itemsSql, '$4', listRequest('$4', listMatch(itemsSql)))} AND ${keyWhere("'a.b'")} RETURNING "documents"."id" AS "id"`,
-						['["6","7"]', exact, '["2","3","5"]', '["a","A"]'],
+						`DELETE FROM "main"."documents" WHERE ${idMembership('$1')} AND "dbsp_jsonb_equal"(${docSql}, $2) OR ${idMembership('$3')} AND ${nullable(itemsSql, '$4', listRequest('$4', listMatch(itemsSql)))} AND ${keyWhere('$5')} RETURNING "documents"."id" AS "id"`,
+						['["6","7"]', exact, '["2","3","5"]', '["a","A"]', 'a.b'],
 					],
 		);
 		expect(
 			(await remove.execute()).sort((left, right) => left.id - right.id),
 		).toStrictEqual(rows(2, 6));
+		const nullableDelete = orm
+			.delete('documents')
+			.where(not(authoredKey(null)))
+			.returning(['id']);
+		const nullableDump = nullableDelete.dump();
+		expect([nullableDump.sql, nullableDump.params]).toStrictEqual(
+			orm === pg
+				? [
+						'DELETE FROM pg_temp.documents WHERE NOT (documents.document ? $1) RETURNING documents.id AS id',
+						[null],
+					]
+				: [
+						`DELETE FROM "main"."documents" WHERE NOT (${keyWhere('$1')}) RETURNING "documents"."id" AS "id"`,
+						[null],
+					],
+		);
+		expect(await nullableDelete.execute()).toStrictEqual([]);
 		expect(await ids.where(inArray('id', [2, 5, 6, 7])).all()).toStrictEqual(
 			rows(5, 7),
 		);

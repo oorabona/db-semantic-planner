@@ -9,9 +9,10 @@ PostgreSQL's `jsonb` type stores semi-structured data as a binary-parsed JSON do
 
 > **Note:** `op()` validates operator tokens against `OPERATOR_PATTERN = /^[a-zA-Z_<>=!@#%^&|~*+\-/.]+$/`. The `?` character is not in this set, so the `?`, `?|`, and `?&` key-existence operators are **not** available via `op()` — they throw `Error: Invalid operator`. Use the dedicated `jsonb_exists(field, key)` SQL function via `fn('jsonb_exists', ...)`, or rely on built-in `WhereJsonExistsIntent` (`{ kind: 'jsonExists', field, key }`) in your WHERE clause instead.
 
-In a `jsonExists` condition, pass the key as a string, `param('email')`, or
-an authored parameter such as `{ kind: 'param', value: 'email' }`. Use a
-bound SQL NULL key to produce SQL NULL.
+In a `WhereJsonExistsIntent`, use a key string or an authored parameter such
+as `{ kind: 'param', value: 'email' }`. An inline `jsonExists` condition
+passed to `.where()` also accepts `param('email')`. A bound SQL NULL key
+produces SQL NULL.
 
 ## Why this matters
 
