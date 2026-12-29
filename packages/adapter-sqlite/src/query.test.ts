@@ -2592,6 +2592,20 @@ test('refuses Boolean keywords before a named output can capture another label',
 			})
 			.columns(['column1'])
 			.orderBy('id');
+	const batch = (label: string) =>
+		batchValues(
+			[[91], [42], [1]],
+			[label, 'column1', 'seed'],
+			['int4', 'int4', 'int4'],
+			{ alias: 'input' },
+		);
+	const batchStep = orm
+		.from(batch('FaLsE'))
+		.join('walk', {
+			as: 'previous',
+			on: eq('input.seed', exprRef('previous.id')),
+		})
+		.columns([exprRef('input.column1').as('id')]);
 	const prepares = vi.spyOn(database, 'prepare');
 	for (const [query, label] of [
 		[
@@ -2613,6 +2627,20 @@ test('refuses Boolean keywords before a named output can capture another label',
 		],
 		[recursive('TRUE', 'other'), 'TRUE'],
 		[recursive('other', 'false'), 'false'],
+		[
+			orm.from(batch('true')).columns([exprRef('input.column1').as('id')]),
+			'true',
+		],
+		[
+			orm
+				.recursive('walk', {
+					base: orm.select('nodes').where(eq('id', 1)).columns(['id']),
+					step: batchStep,
+				})
+				.columns(['id'])
+				.orderBy('id'),
+			'FaLsE',
+		],
 	] as const) {
 		await expect(query.all()).rejects.toThrow(
 			`Boolean keyword "${label}" as a named output in a SQLite read is not supported yet (#2222). Choose another name for the output.`,
@@ -2623,6 +2651,88 @@ test('refuses Boolean keywords before a named output can capture another label',
 	expect(await recursive('other', 'other').all()).toStrictEqual([
 		{ column1: 42 },
 		{ column1: 43 },
+	]);
+	expect(
+		await orm
+			.select('nodes')
+			.where(eq('id', 1))
+			.columns([exprRef('nodes.observed').as('TrUe')])
+			.all(),
+	).toStrictEqual([{ TrUe: 91 }]);
+});
+
+test('preserves physical Boolean-named columns in bounded scalar SQL and positional writes', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE nodes (id INTEGER PRIMARY KEY, parent INTEGER, "true" INTEGER);
+		INSERT INTO nodes VALUES (1, NULL, 91), (2, 1, 92);`);
+	const definition = schema({
+		nodes: {
+			id: { type: 'integer', primaryKey: true },
+			parent: { type: 'integer', nullable: true },
+			true: 'integer',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const parentValue = (column: string) =>
+		subquery('nodes')
+			.where(eq('id', outerRef(column)))
+			.select('true')
+			.asExpr('seen');
+	const ordinary = orm
+		.select('nodes')
+		.columns(['id', parentValue('nodes.parent')])
+		.where(eq('id', 2));
+	const recursive = orm
+		.recursive('walk', {
+			base: orm
+				.select('nodes')
+				.where(eq('id', 1))
+				.columns(['id', literal(0).as('seen')]),
+			step: orm
+				.select('nodes')
+				.join('walk', {
+					as: 'previous',
+					on: eq('nodes.parent', exprRef('previous.id')),
+				})
+				.columns([exprRef('nodes.id').as('id'), parentValue('previous.id')]),
+		})
+		.columns(['id', 'seen'])
+		.orderBy('id');
+	const ordered = orm
+		.select('nodes')
+		.where(eq('id', 1))
+		.columns([
+			orm
+				.select('nodes')
+				.columns([exprRef('nodes.id').as('true')])
+				.orderBy('true')
+				.offset(1)
+				.asExpr('seen'),
+		]);
+	expect(await ordinary.all()).toStrictEqual([{ id: 2, seen: 91 }]);
+	expect(await recursive.all()).toStrictEqual([
+		{ id: 1, seen: 0 },
+		{ id: 2, seen: 91 },
+	]);
+	expect(await ordered.all()).toStrictEqual([{ seen: 2 }]);
+	const insert = orm.insert('nodes').values([
+		{ id: 3, parent: 2, true: 71 },
+		{ id: 4, parent: 3, true: 72 },
+	]);
+	expect(insert.dump()).toMatchObject({
+		sql: 'INSERT INTO "main"."nodes" ("id", "parent", "true") VALUES ($1, $2, $3), ($4, $5, $6)',
+		params: [3n, 2n, 71n, 4n, 3n, 72n],
+	});
+	await insert.execute();
+	expect(
+		await orm.select('nodes').where(gt('id', 2)).orderBy('id').all(),
+	).toStrictEqual([
+		{ id: 3, parent: 2, true: 71 },
+		{ id: 4, parent: 3, true: 72 },
 	]);
 });
 

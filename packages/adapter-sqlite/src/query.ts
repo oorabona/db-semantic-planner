@@ -105,7 +105,11 @@ import {
 	refuseJsonDocumentComparison,
 	refuseListPredicate,
 } from './json-expressions.js';
-import { foldSqliteIdentifier, sqliteDeclaredNames } from './names.js';
+import {
+	foldSqliteIdentifier,
+	requireSqliteNestedOutputName,
+	sqliteDeclaredNames,
+} from './names.js';
 import { materializeSqliteOrdering, rankSqliteSelect } from './ranked-read.js';
 import {
 	resolveSqliteImplicitOutputs,
@@ -2056,12 +2060,6 @@ function requireSqliteNamedColumn(name: string): void {
 			'withCte',
 			'Use nonempty, well-formed named columns without NUL characters.',
 		);
-	const folded = foldSqliteIdentifier(name);
-	if (folded === 'true' || folded === 'false')
-		deferredRead(
-			`Boolean keyword "${name}" as a named output`,
-			'Choose another name for the output.',
-		);
 }
 
 function sqliteUnnestBatch(cte: UnnestCteIntent): BatchValuesJoinPayload {
@@ -2903,6 +2901,7 @@ function readBinding(
 				'Give the expression a column alias.',
 			);
 		requireSqliteNamedColumn(output.output);
+		requireSqliteNestedOutputName(output.output);
 		const folded = foldSqliteIdentifier(output.output);
 		if (names.has(folded))
 			deferredRead(
