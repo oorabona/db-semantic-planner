@@ -18,7 +18,9 @@ import {
 	funcCall,
 	integerNode,
 	sortBy,
+	sqlColumnRef,
 	sqlColumnRefStar,
+	sqlResTarget,
 } from '../../ast-helpers.js';
 import { sourceBindingFor } from '../../binding-registry.js';
 import {
@@ -98,6 +100,7 @@ export interface RecursiveCteConfig {
 	maxDepth: number;
 	selectColumn: string;
 	ctx: ExpressionCompilerContext;
+	bindingScalar?: true;
 }
 
 /**
@@ -156,6 +159,11 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		ctx.dbCasing ?? 'preserve',
 		{ kind: 'column', table, column: fkColumn },
 	);
+	const dbSelectCol = resolveDeclaredIdentifier(
+		ctx.declaredNames,
+		ctx.dbCasing ?? 'preserve',
+		{ kind: 'column', table, column: selectColumn },
+	);
 	const dbOuter = emittedQualifier(ctx, outerAlias);
 	const dbOuterSeed = emittedQualifierColumn(
 		ctx,
@@ -166,25 +174,43 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 
 	// Inner alias for CTE iterations
 	const innerAlias = '__n';
+	const cycle = config.bindingScalar
+		? ctx.compilerDialect?.recursiveIncludeCycle
+		: undefined;
+	const inputColumns = [...new Set([dbPk, dbFk, dbSelectCol])];
+	const fold = ctx.compilerDialect?.foldIdentifier;
+	const privateName = (base: string) => {
+		let name = base;
+		while (inputColumns.some((column) => fold?.(column) === name)) name += '_';
+		return name;
+	};
+	const depthName = config.bindingScalar ? privateName('__depth') : '__depth';
+	const visitedName = config.bindingScalar
+		? privateName('__visited')
+		: '__visited';
+	const inputTargets = config.bindingScalar
+		? inputColumns.map((column) =>
+				sqlResTarget(sqlColumnRef(column, queryLocal(innerAlias))),
+			)
+		: [sqlResTarget(sqlColumnRefStar(queryLocal(innerAlias)))];
+	const rowKey = sqlColumnRef(dbPk, queryLocal(innerAlias));
+	const visited = sqlColumnRef(queryLocal(visitedName), queryLocal(cteAlias));
 
 	// Build anchor SELECT
 	const anchorSelect: SelectStmt = {
 		targetList: [
-			// Select all columns from inner table
-			{
-				ResTarget: { val: sqlColumnRefStar(queryLocal(innerAlias)) },
-			},
+			...inputTargets,
 			// __depth = 1
 			{
 				ResTarget: {
 					val: integerNode(1),
-					name: '__depth',
+					name: depthName,
 				},
 			},
 			// __visited = ARRAY[pk]
 			{
 				ResTarget: {
-					val: {
+					val: cycle?.seed(rowKey) ?? {
 						A_ArrayExpr: {
 							elements: [
 								{
@@ -198,7 +224,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 							],
 						},
 					},
-					name: '__visited',
+					name: visitedName,
 				},
 			},
 		],
@@ -260,7 +286,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		!isAncestors &&
 		ctx.model?.getTable(table)?.columns.find(({ name }) => name === pkColumn)
 			?.nullable === true;
-	const notVisited: Node = {
+	const notVisited: Node = cycle?.allows(visited, rowKey) ?? {
 		A_Expr: {
 			kind: 'AEXPR_OP_ALL',
 			name: [{ String: { sval: '<>' } }],
@@ -276,7 +302,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 				ColumnRef: {
 					fields: [
 						{ String: { sval: cteAlias } },
-						{ String: { sval: '__visited' } },
+						{ String: { sval: visitedName } },
 					],
 				},
 			},
@@ -286,10 +312,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 	// Build recursive SELECT
 	const recursiveSelect: SelectStmt = {
 		targetList: [
-			// Select all from new row
-			{
-				ResTarget: { val: sqlColumnRefStar(queryLocal(innerAlias)) },
-			},
+			...inputTargets,
 			// __depth + 1
 			{
 				ResTarget: {
@@ -299,38 +322,40 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 							ColumnRef: {
 								fields: [
 									{ String: { sval: cteAlias } },
-									{ String: { sval: '__depth' } },
+									{ String: { sval: depthName } },
 								],
 							},
 						},
 						integerNode(1),
 					),
-					name: '__depth',
+					name: depthName,
 				},
 			},
 			// __visited || pk (array concatenation)
 			{
 				ResTarget: {
-					val: binaryExpr(
-						'||',
-						{
-							ColumnRef: {
-								fields: [
-									{ String: { sval: cteAlias } },
-									{ String: { sval: '__visited' } },
-								],
+					val:
+						cycle?.append(visited, rowKey) ??
+						binaryExpr(
+							'||',
+							{
+								ColumnRef: {
+									fields: [
+										{ String: { sval: cteAlias } },
+										{ String: { sval: visitedName } },
+									],
+								},
 							},
-						},
-						{
-							ColumnRef: {
-								fields: [
-									{ String: { sval: innerAlias } },
-									{ String: { sval: dbPk } },
-								],
+							{
+								ColumnRef: {
+									fields: [
+										{ String: { sval: innerAlias } },
+										{ String: { sval: dbPk } },
+									],
+								},
 							},
-						},
-					),
-					name: '__visited',
+						),
+					name: visitedName,
 				},
 			},
 		],
@@ -410,7 +435,7 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 							ColumnRef: {
 								fields: [
 									{ String: { sval: cteAlias } },
-									{ String: { sval: '__depth' } },
+									{ String: { sval: depthName } },
 								],
 							},
 						},
@@ -462,44 +487,29 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 	};
 
 	// Build final SELECT with json_agg
-	const dbSelectCol = resolveDeclaredIdentifier(
-		ctx.declaredNames,
-		ctx.dbCasing ?? 'preserve',
-		{ kind: 'column', table, column: selectColumn },
+	const selected = sqlColumnRef(dbSelectCol, queryLocal(cteAlias));
+	const order = sortBy(
+		sqlColumnRef(queryLocal(depthName), queryLocal(cteAlias)),
 	);
+	const aggregate = config.bindingScalar
+		? ctx.compilerDialect?.aggregateRelationColumn?.(
+				selected,
+				order,
+				ctx.model
+					?.getTable(table)
+					?.columns.find(({ name }) => name === selectColumn),
+			)
+		: undefined;
 	const finalSelect: SelectStmt = {
 		targetList: [
 			{
 				ResTarget: {
-					val: coalesceExpr([
-						funcCall(
-							'json_agg',
-							[
-								{
-									ColumnRef: {
-										fields: [
-											{ String: { sval: cteAlias } },
-											{ String: { sval: dbSelectCol } },
-										],
-									},
-								},
-							],
-							{
-								orderBy: [
-									sortBy({
-										ColumnRef: {
-											fields: [
-												{ String: { sval: cteAlias } },
-												{ String: { sval: '__depth' } },
-											],
-										},
-									}),
-								],
-							},
-						),
-						// Empty array fallback: '[]'::json
-						emptyJsonArrayNode(),
-					]),
+					val:
+						aggregate ??
+						coalesceExpr([
+							funcCall('json_agg', [selected], { orderBy: [order] }),
+							emptyJsonArrayNode(),
+						]),
 				},
 			},
 		],

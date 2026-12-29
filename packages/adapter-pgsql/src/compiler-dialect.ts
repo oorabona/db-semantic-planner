@@ -74,6 +74,11 @@ export interface CompilerDialect {
 		parameters: unknown[],
 	) => Node | undefined;
 	readonly includeJson?: IncludeJsonDialect;
+	readonly aggregateRelationColumn?: (
+		value: Node,
+		order: Node,
+		column: ColumnIR | undefined,
+	) => Node;
 	readonly recursiveIncludeCycle?: {
 		readonly seed: (key: Node, root?: Node) => Node;
 		readonly append: (visited: Node, key: Node) => Node;

@@ -1622,11 +1622,12 @@ export class PlanCompiler {
 				`Recursive NQL binding relation columns require a dialect with supportsRecursiveCTE; current dialect (${dialectCapabilities.name}) declared it unsupported.`,
 			);
 		}
-		assertDialectCapability(
-			dialectCapabilities,
-			'supportsJsonAgg',
-			'JSON aggregation for NQL binding relation columns is',
-		);
+		if (!this.compilerDialect.aggregateRelationColumn)
+			assertDialectCapability(
+				dialectCapabilities,
+				'supportsJsonAgg',
+				'JSON aggregation for NQL binding relation columns is',
+			);
 		const seedColumn = fields.sourceColumn[0];
 		if (!seedColumn) {
 			throw new Error(
@@ -1645,6 +1646,9 @@ export class PlanCompiler {
 			maxDepth: recursive.maxDepth,
 			selectColumn: fields.selectedColumn!,
 			ctx: this.createHandlerContext(plan, plan.rootTable),
+			...(this.compilerDialect.aggregateRelationColumn && {
+				bindingScalar: true,
+			}),
 		});
 	}
 
@@ -1823,7 +1827,10 @@ export class PlanCompiler {
 					`NQL binding relation-column proof for '${plan.rootTable}' is manyToMany but missing complete junction proof (through, throughSourceColumn, throughTargetColumn) (ref-#192).`,
 				);
 			}
-			if (dialectCapabilities?.supportsJsonAgg === false) {
+			if (
+				!this.compilerDialect.aggregateRelationColumn &&
+				dialectCapabilities?.supportsJsonAgg === false
+			) {
 				throw new Error(
 					'JSON aggregation for NQL binding relation columns is not supported by this adapter',
 				);
@@ -1908,28 +1915,24 @@ export class PlanCompiler {
 						fields.sourceColumn,
 						handlerContext,
 					);
+			const order = sortBy(typeCast(relatedColumn, 'text'), 'DEFAULT', 'LAST');
+			const value =
+				this.compilerDialect.aggregateRelationColumn?.(
+					relatedColumn,
+					order,
+					this.model
+						?.getTable(fields.targetTable)
+						?.columns.find(({ name }) => name === fields.selectedColumn),
+				) ??
+				coalesceExpr([
+					funcCall('json_agg', [relatedColumn], { orderBy: [order] }),
+					emptyJsonArrayNode(),
+				]);
 			return {
 				SubLink: {
 					subLinkType: 'EXPR_SUBLINK',
 					subselect: selectStmt({
-						targetList: [
-							{
-								ResTarget: {
-									val: coalesceExpr([
-										funcCall('json_agg', [relatedColumn], {
-											orderBy: [
-												sortBy(
-													typeCast(relatedColumn, 'text'),
-													'DEFAULT',
-													'LAST',
-												),
-											],
-										}),
-										emptyJsonArrayNode(),
-									]),
-								},
-							},
-						],
+						targetList: [{ ResTarget: { val: value } }],
 						from: [fromNode],
 						where: whereNode,
 					}),
@@ -2853,7 +2856,10 @@ export class PlanCompiler {
 								...(decision.alias ? { name: decision.alias } : {}),
 							},
 						};
-						if (trusted.cardinality === 'many')
+						if (
+							trusted.cardinality === 'many' &&
+							!this.compilerDialect.aggregateRelationColumn
+						)
 							this.relatedListTargets.add(target);
 						targetList.push(target);
 						break;

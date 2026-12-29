@@ -282,10 +282,15 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 		);
 		const bindings = sqliteNqlCtes(bundle, model);
 		if (bundle.setOperation) {
-			const sources = prepareSqliteNqlSetSources<T>(bindings, {
-				...options,
-				model,
-			});
+			const sources = prepareSqliteNqlSetSources<T>(
+				bindings,
+				{
+					...options,
+					model,
+				},
+				this,
+				bundle.bindingOutputSchemas,
+			);
 			const { query, projection } = compileSqliteSetOperation<T>(
 				bundle.setOperation,
 				model,
@@ -308,9 +313,10 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				this,
 				options,
 				true,
+				bundle.bindingOutputSchemas,
 			);
 			this.capture(query, { kind: 'read', projection });
-			return programStep
+			return programStep || plan.execution?.rootRange.source === 'local'
 				? issueValue(query, NQL_COMPILED_READ_PLAN, plan)
 				: query;
 		}

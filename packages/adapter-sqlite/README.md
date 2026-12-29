@@ -1236,6 +1236,37 @@ try {
 }
 ```
 
+A read binding retains a relation when its projection includes the relation
+key. Select a related field for a dotted scalar output or use `relation.*`
+for a nested result. A scalar array supports text, UUID, Boolean and 16- or
+32-bit integer fields. For other types, select the nested relation and project
+the field from its rows in the application.
+
+```js
+import { createOrm, ref, schema } from '@dbsp/core';
+import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
+
+const database = openSqliteDatabase();
+try {
+  database.exec(`CREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE employees (id INTEGER PRIMARY KEY, departmentId INTEGER);
+    INSERT INTO departments VALUES (1, 'Sales');
+    INSERT INTO employees VALUES (1, 1);`);
+  const definition = schema({
+    departments: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+    employees: { id: { type: 'integer', primaryKey: true }, departmentId: ref('departments') },
+  });
+  const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const rows = await orm.nql`
+    employees | select id, departmentId | bind staff
+    staff | select id, department.name
+  `.all();
+  console.log(rows); // [{ id: 1, 'department.name': 'Sales' }]
+} finally {
+  database.close();
+}
+```
+
 ```js
 import { createOrm, eq, schema } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
@@ -1640,8 +1671,8 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
-| NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles use the typed SQLite compiler for ordinary reads, sets, `WITH`, and scalar read bindings. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
-| NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar bindings, `INSERT` and `UPSERT` from a binding, and ordinary, `WITH`, or set results in one writer transaction. | Available for scalar bindings |
+| NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles use the typed SQLite compiler for ordinary reads, sets, `WITH`, and read bindings with proven relation keys. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
+| NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar captures, `INSERT` and `UPSERT` from a binding, and ordinary, `WITH`, or set results in one writer transaction. A captured read can supply the key for a later relation read. | Available for scalar captures |
 | NQL writes directly from a declared table | Read a declared table when the source and target satisfy name and type checks | Use `SELECT` with a named projection, bind its output, and insert or upsert from that binding. | Available through a binding |
 
 ### Observability and execution

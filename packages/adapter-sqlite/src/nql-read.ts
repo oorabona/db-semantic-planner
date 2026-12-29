@@ -103,19 +103,32 @@ function withoutTerminalBinding(bundle: NqlReadBundle): NqlReadBundle {
 function checkQuery(
 	query: QueryIntent,
 	bindings: ReadonlyMap<string, QueryIntent> | ReadonlySet<string> | undefined,
+	outputSchemas: NqlReadBundle['bindingOutputSchemas'],
 ): void {
 	if (query.type !== 'select') deferredWrite('NQL outside a read-only query');
-	if (bindings?.has(query.from) && query.include?.length)
+	if (
+		bindings?.has(query.from) &&
+		query.include?.length &&
+		!outputSchemas?.get(query.from)?.relationFilters
+	)
 		refuseBindingRelation();
 	forEachIntentNode(query, true, (node) => {
 		if ('batchValuesSource' in node && node.batchValuesSource !== undefined)
 			deferredWrite('NQL read with a batch-backed source');
 		if (
-			bindings?.size &&
-			(node.kind === 'relationColumn' || node.kind === 'relationFilter') &&
-			(getTrustedNqlRelationFilterFields(node) || bindings.has(query.from))
+			!bindings?.size ||
+			(node.kind !== 'relationColumn' && node.kind !== 'relationFilter')
 		)
-			refuseBindingRelation();
+			return;
+		const proof = getTrustedNqlRelationFilterFields(node);
+		if (
+			node.kind === 'relationColumn' &&
+			((node.column === '*' && query.include?.length) ||
+				proof?.selectedColumn !== undefined)
+		)
+			return;
+		if (node.kind === 'relationFilter' && proof && !proof.recursive) return;
+		if (proof || bindings.has(query.from)) refuseBindingRelation();
 	});
 }
 
@@ -123,10 +136,11 @@ function checkSet(
 	operand: QueryIntent | SetOperationIntent,
 	bindings: ReadonlyMap<string, QueryIntent> | ReadonlySet<string> | undefined,
 	bodies: ReadonlySet<QueryIntent>,
+	outputSchemas: NqlReadBundle['bindingOutputSchemas'],
 ): void {
 	if ('kind' in operand) {
-		checkSet(operand.left, bindings, bodies);
-		checkSet(operand.right, bindings, bodies);
+		checkSet(operand.left, bindings, bodies, outputSchemas);
+		checkSet(operand.right, bindings, bodies, outputSchemas);
 		return;
 	}
 	if (bodies.has(operand))
@@ -134,7 +148,7 @@ function checkSet(
 			'Shorthand NQL binding in a set operation',
 			'Use an explicit operand such as (picked | select id).',
 		);
-	checkQuery(operand, bindings);
+	checkQuery(operand, bindings, outputSchemas);
 }
 
 export function prepareSqliteNqlBundle(
@@ -148,8 +162,7 @@ export function prepareSqliteNqlBundle(
 	if (local) {
 		for (const [name, binding] of original.bindings ?? []) {
 			if (local.has(name) && !original.runtimeBindings?.has(name)) {
-				if (binding.include?.length) refuseBindingRelation();
-				checkQuery(binding, local);
+				checkQuery(binding, local, original.bindingOutputSchemas);
 			}
 		}
 	}
@@ -197,18 +210,23 @@ export function prepareSqliteNqlBundle(
 	}
 	if (!step)
 		for (const binding of bindings?.values() ?? [])
-			checkQuery(binding, bindings);
+			checkQuery(binding, bindings, bundle.bindingOutputSchemas);
 	if (cteQuery) {
 		for (const cte of cteQuery.ctes) {
 			if (cte.kind !== 'simpleCte')
 				deferredWrite('NQL WITH containing a non-query producer');
-			checkQuery(cte.query, local ?? bindings);
+			checkQuery(cte.query, local ?? bindings, bundle.bindingOutputSchemas);
 		}
-		checkQuery(cteQuery.query, local ?? bindings);
+		checkQuery(cteQuery.query, local ?? bindings, bundle.bindingOutputSchemas);
 	}
 	if (setOperation)
-		checkSet(setOperation, local ?? bindings, new Set(bindings?.values()));
-	if (query) checkQuery(query, local ?? bindings);
+		checkSet(
+			setOperation,
+			local ?? bindings,
+			new Set(bindings?.values()),
+			bundle.bindingOutputSchemas,
+		);
+	if (query) checkQuery(query, local ?? bindings, bundle.bindingOutputSchemas);
 	return bundle;
 }
 

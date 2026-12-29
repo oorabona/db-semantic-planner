@@ -534,6 +534,8 @@ function createBindingIncludeDecision(
 	relation: NqlBindingVirtualRelation,
 	index: number,
 	model: ModelIR,
+	resolveStrategy?: CompileOnlyAdapter['resolveIncludeStrategy'],
+	defaultFilters?: CompileOptions['defaultFilters'],
 ): PlanDecision {
 	const relationType = relation.relationType as
 		| 'belongsTo'
@@ -551,6 +553,32 @@ function createBindingIncludeDecision(
 	const targetOrder = targetTable
 		? resolveJsonAggOrderKey(targetTable)
 		: undefined;
+	const declared = findModelRelation(
+		model,
+		relation.sourceTable,
+		relation.relation,
+	);
+	const choice =
+		resolveStrategy && declared
+			? resolveStrategy({
+					relation: {
+						...declared,
+						source: intent.from,
+						foreignKey,
+						sourceKey: relation.sourceColumn,
+						targetKey: relation.targetColumn,
+					},
+					include,
+					output: 'nested',
+					hasPerParentLimit: false,
+					defaultFilter: defaultFilters?.[relation.targetTable],
+					intentPath: `include[${index}]`,
+					relationPath: include.relation,
+					parent: undefined,
+					joinDropsData: false,
+					requested: undefined,
+				})
+			: undefined;
 
 	return {
 		id: `binding-include-${index}`,
@@ -570,10 +598,11 @@ function createBindingIncludeDecision(
 			includeAlias: include.relation,
 			intentPath: `include[${index}]`,
 		},
-		choice: 'json_agg',
+		choice: choice?.strategy ?? 'json_agg',
 		reasoning:
+			choice?.reason ??
 			'NQL binding-final include uses proven binding virtual relation metadata and the json_agg include pipeline.',
-		alternatives: [],
+		alternatives: choice?.alternatives ?? [],
 	};
 }
 
@@ -670,6 +699,8 @@ function createBindingTailIncludeDecisions(
 	firstHopRelation: NqlBindingVirtualRelation,
 	includeIndex: number,
 	model: ModelIR,
+	resolveStrategy?: CompileOnlyAdapter['resolveIncludeStrategy'],
+	defaultFilters?: CompileOptions['defaultFilters'],
 ): PlanDecision[] {
 	const nestedIncludes = include.include ?? [];
 	if (nestedIncludes.length === 0) return [];
@@ -688,8 +719,10 @@ function createBindingTailIncludeDecisions(
 			include: nestedIncludes,
 		},
 		model,
-		{},
-		{ includesAs: 'json_agg' },
+		resolveStrategy && defaultFilters ? { defaultFilters } : {},
+		resolveStrategy
+			? { resolveIncludeStrategy: resolveStrategy }
+			: { includesAs: 'json_agg' },
 	);
 
 	return tailPlan.decisions
@@ -742,10 +775,12 @@ function createBindingTailIncludeDecisions(
 			return {
 				...decision,
 				id: `binding-include-${includeIndex}-tail-${tailIndex}`,
-				choice: 'json_agg',
-				alternatives: [],
-				reasoning:
-					'NQL binding-final tail include uses real-table relation metadata and is forced through the json_agg include pipeline.',
+				...(!resolveStrategy && {
+					choice: 'json_agg',
+					alternatives: [],
+					reasoning:
+						'NQL binding-final tail include uses real-table relation metadata and is forced through the json_agg include pipeline.',
+				}),
 				context: {
 					...baseContext,
 					sourceTable: relation.source,
@@ -778,11 +813,13 @@ export function createBindingIncludeDecisions(
 	relations: NqlBindingRelationFilterMetadata | undefined,
 	model: ModelIR,
 	dialectCapabilities?: DialectCapabilities,
+	resolveStrategy?: CompileOnlyAdapter['resolveIncludeStrategy'],
+	defaultFilters?: CompileOptions['defaultFilters'],
 ): PlanDecision[] {
 	if (!intent.include?.length) return [];
 	const provenIncludes = getProvenBindingIncludes(intent, relations);
 	return intent.include.flatMap((include, index) => {
-		if (dialectCapabilities?.supportsJsonAgg === false) {
+		if (!resolveStrategy && dialectCapabilities?.supportsJsonAgg === false) {
 			throw bindingFinalIncludeError(
 				intent.from,
 				include.relation,
@@ -803,6 +840,8 @@ export function createBindingIncludeDecisions(
 			proven,
 			index,
 			model,
+			resolveStrategy,
+			defaultFilters,
 		);
 		return [
 			firstHopDecision,
@@ -812,6 +851,8 @@ export function createBindingIncludeDecisions(
 				proven,
 				index,
 				model,
+				resolveStrategy,
+				defaultFilters,
 			),
 		];
 	});
@@ -1024,15 +1065,29 @@ export function compileNqlRead<T = unknown>(
 		bundle,
 		intent: bundle.query,
 	}).at(-1);
+	const adapterPlansBinding =
+		bindingFinalQuery && adapter?.preflightNqlProgramStep !== undefined;
+	if (adapterPlansBinding) {
+		const visible = statementVisibleBundle(
+			bundle,
+			model,
+			finalStep?.bindingDependencies,
+		);
+		assertBindingFinalQueryCanUseSyntheticPlan(bundle.query, visible);
+	}
+	const legacyBindingPlan = () =>
+		createBindingFinalPlan(
+			bundle.query,
+			bundle,
+			model,
+			adapter?.dialectCapabilities,
+			options?.defaultFilters,
+			finalStep?.bindingDependencies,
+		);
 	const planReport = bindingFinalQuery
-		? createBindingFinalPlan(
-				bundle.query,
-				bundle,
-				model,
-				adapter?.dialectCapabilities,
-				options?.defaultFilters,
-				finalStep?.bindingDependencies,
-			)
+		? adapterPlansBinding
+			? undefined
+			: legacyBindingPlan()
 		: planInScope(
 				bundle.query,
 				model,
@@ -1059,15 +1114,27 @@ export function compileNqlRead<T = unknown>(
 		bundle,
 		model,
 		finalStep?.bindingDependencies,
-		!bindingFinalQuery || bindingFinalPlanHasIncludes(planReport)
+		planReport &&
+			(!bindingFinalQuery || bindingFinalPlanHasIncludes(planReport))
 			? planReport
 			: undefined,
 	);
 	const compiled = adapter?.compile<T>(
-		bindingFinalQuery || hasNqlBindings(finalBundle) ? finalBundle : planReport,
+		bindingFinalQuery || hasNqlBindings(finalBundle) || planReport === undefined
+			? finalBundle
+			: planReport,
 		{ ...options, model },
 	);
-	return { planReport, compiled };
+	const actualPlan =
+		compiled && adapterPlansBinding
+			? (issuedValueMark(compiled, NQL_COMPILED_READ_PLAN) as
+					| PlanReport
+					| undefined)
+			: undefined;
+	return {
+		planReport: actualPlan ?? planReport ?? legacyBindingPlan(),
+		compiled,
+	};
 }
 
 /**
@@ -2016,6 +2083,22 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		if (compiled.kind === 'unplannedRead') {
 			throw new Error(UNPLANNED_NQL_READ_PLAN_ERROR);
 		}
+		if (
+			isBindingFinalQuery(compiled.bundle) &&
+			this.adapter?.preflightNqlProgramStep
+		) {
+			if (hasExecutableNqlProgramSequence(compiled.bundle)) {
+				const dump = this.dumpNqlProgramSequence(compiled);
+				if ('plan' in dump && dump.plan) return dump.plan;
+			} else {
+				return compileNqlRead(
+					{ ...compiled.bundle, query: compiled.intent },
+					this.model,
+					this.adapter,
+					this.nqlBundleCompileOptions(),
+				).planReport;
+			}
+		}
 		return isBindingFinalQuery(compiled.bundle)
 			? createBindingFinalPlan(
 					compiled.intent,
@@ -2934,24 +3017,28 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		adapter: Adapter<unknown>,
 		hydrateRows: boolean,
 	): PreparedRead<T> {
-		const planReport = isBindingFinalQuery(compiledIntent.bundle)
-			? createBindingFinalPlan(
-					compiledIntent.intent,
-					compiledIntent.bundle,
-					this.model,
-					adapter.dialectCapabilities,
-					this.defaultFilters,
-					createNqlProgramSteps(compiledIntent).at(-1)?.bindingDependencies,
-				)
-			: this.planInternal(compiledIntent);
-		const finalBundle = this.createFinalNqlStatementBundle(
-			compiledIntent,
-			bindingFinalPlanHasIncludes(planReport) ? planReport : undefined,
-		);
-		const compiled =
-			isBindingFinalQuery(compiledIntent.bundle) || hasNqlBindings(finalBundle)
-				? adapter.compile<T>(finalBundle, this.nqlBundleCompileOptions())
-				: adapter.compile<T>(planReport, this.nqlBundleCompileOptions());
+		const options = this.nqlBundleCompileOptions();
+		let planReport: PlanReport;
+		let compiled: CompiledQuery<T> | undefined;
+		if (isBindingFinalQuery(compiledIntent.bundle)) {
+			({ compiled, planReport } = compileNqlRead<T>(
+				{ ...compiledIntent.bundle, query: compiledIntent.intent },
+				this.model,
+				adapter,
+				options,
+			));
+		} else {
+			planReport = this.planInternal(compiledIntent);
+			const finalBundle = this.createFinalNqlStatementBundle(
+				compiledIntent,
+				bindingFinalPlanHasIncludes(planReport) ? planReport : undefined,
+			);
+			compiled = adapter.compile<T>(
+				hasNqlBindings(finalBundle) ? finalBundle : planReport,
+				options,
+			);
+		}
+		if (!compiled) throw new Error('Missing compiled NQL read.');
 		return {
 			intent: this.filteredRootIntent(compiledIntent),
 			compiled,

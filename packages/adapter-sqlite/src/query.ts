@@ -19,6 +19,7 @@ import {
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	getRelationalReadPolicy,
+	includeStrategyOf,
 	isRewrittenSubqueryPredicate,
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
@@ -33,6 +34,7 @@ import {
 	isParamIntent,
 	type ModelIR,
 	NotYetSupportedError,
+	type NqlBindingOutputSchema,
 	type PlanReport,
 	type QueryIntent,
 	type RawCteIntent,
@@ -52,6 +54,7 @@ import {
 import {
 	type CursorRead,
 	cursorReadRequested,
+	getTrustedNqlRelationFilterFields,
 	type ResolvedIncludeNode,
 	type ResolvedRelationPath,
 	recordCursorSlots,
@@ -516,8 +519,45 @@ function checkPredicateSubquery(
 
 type ScalarReadOutput = Pick<
 	NamedReadOutput,
-	'column' | 'js' | 'inlineJsonb' | 'aggregateScalar'
+	'column' | 'js' | 'inlineJsonb' | 'aggregateScalar' | 'canonicalRelationArray'
 >;
+
+function relationScalarArray(column: ColumnIR, output: string): ColumnIR {
+	const type = classifySqliteColumn(column);
+	if (type.kind === 'boolean')
+		return {
+			name: output,
+			type: 'json',
+			originalDbType: 'json',
+			nullable: false,
+		};
+	if (type.kind === 'uuid')
+		return {
+			name: output,
+			type: column.type,
+			originalDbType: 'uuid[]',
+			nullable: false,
+		};
+	const dbType =
+		type.kind === 'text' && !unsupportedCollation(column.collation)
+			? 'text[]'
+			: type.kind === 'integer' && type.bits <= 32
+				? type.bits === 16
+					? 'smallint[]'
+					: 'integer[]'
+				: undefined;
+	if (dbType === undefined)
+		deferredRead(
+			'Relation scalar array of this column type',
+			'Read the typed relation rows and project the column in the application.',
+		);
+	return {
+		name: output,
+		type: column.type,
+		originalDbType: dbType,
+		nullable: false,
+	};
+}
 
 function scalarFieldOutput(
 	intent: QueryIntent,
@@ -1900,6 +1940,7 @@ function lowerReadOrdering(
 		const { kind } = classifySqliteColumn(item.column);
 		if (
 			distinct &&
+			!('canonicalRelationArray' in item && item.canonicalRelationArray) &&
 			(kind === 'decimal' ||
 				kind === 'json' ||
 				kind === 'jsonb' ||
@@ -2484,7 +2525,11 @@ function prepareSqliteRead(
 		throw new Error('Use forUpdate() without grouping or aggregates.');
 	if (requiresWriter && execution?.joins.length) deferredRead('Relation read');
 	if (execution?.includes.length) {
-		if (!ordinaryRead || local)
+		const provenBinding =
+			local &&
+			deps.nqlBindingOutputSchemas?.get(plan.rootTable)?.relationFilters !==
+				undefined;
+		if ((!ordinaryRead || local) && !provenBinding)
 			deferredRead(
 				bindings ? 'Include in a named read' : 'Include in a composed read',
 				'Read the relation in a separate typed SELECT.',
@@ -2528,6 +2573,33 @@ function prepareSqliteRead(
 	);
 	const scalars = new Map<string, ScalarReadOutput>();
 	const selected = targetIntent.select;
+	if (selected?.type === 'expressions') {
+		for (const item of selected.columns) {
+			if (item.kind !== 'relationColumn' || item.as === undefined) continue;
+			const fields = getTrustedNqlRelationFilterFields(item);
+			if (!fields?.selectedColumn) continue;
+			const table = deps.model.getTable(
+				fields.hops.at(-1)?.target ?? fields.targetTable,
+			);
+			if (!table) deferredRead('Scalar from an undeclared related table');
+			const declaration = columnFromTable(fields.selectedColumn, table);
+			if (fields.recursive)
+				checkRecursiveIncludeKey(
+					columnFromTable(fields.recursive.targetKeyColumn, table),
+					columnFromTable(fields.recursive.selfRefColumn, table),
+					item.relation,
+				);
+			scalars.set(
+				item.as,
+				fields.cardinality === 'many'
+					? {
+							column: relationScalarArray(declaration, item.as),
+							canonicalRelationArray: true,
+						}
+					: { column: { ...declaration, nullable: true } },
+			);
+		}
+	}
 	for (const { intentPath, select } of execution?.expressionSubqueries ?? []) {
 		const index = /^select\.columns\[(\d+)\]$/.exec(intentPath)?.[1];
 		const target =
@@ -3343,13 +3415,19 @@ export function compileSqliteCteRead<T>(
 	adapter: Adapter,
 	options?: CompileOptions,
 	nql = false,
+	bindingSchemas?: ReadonlyMap<string, NqlBindingOutputSchema>,
 ): {
 	query: CompiledQuery<T>;
 	projection: SqliteReadProjection;
 	plan: PlanReport;
 } {
 	checkSqliteCompileSchema(options?.schemaName);
-	const deps = compilerDeps(options);
+	const resolveIncludeStrategy = nql ? includeStrategyOf(adapter) : undefined;
+	const deps = {
+		...compilerDeps(options),
+		...(bindingSchemas && { nqlBindingOutputSchemas: bindingSchemas }),
+		...(resolveIncludeStrategy && { resolveIncludeStrategy }),
+	};
 	let plan: PlanReport | undefined;
 	const prepared = prepareSqliteNamedReads(deps, intent.ctes, {
 		recursiveAdapter: adapter,
@@ -3379,6 +3457,8 @@ export function compileSqliteCteRead<T>(
 export function prepareSqliteNqlSetSources<T>(
 	ctes: CteQueryIntent['ctes'],
 	options: CompileOptions,
+	adapter: Adapter,
+	bindingSchemas: ReadonlyMap<string, NqlBindingOutputSchema> | undefined,
 ): {
 	ctes: readonly SqlNode[];
 	parameters: readonly unknown[];
@@ -3390,9 +3470,16 @@ export function prepareSqliteNqlSetSources<T>(
 	) => ReturnType<typeof compileSqliteRead<T>>;
 } {
 	checkSqliteCompileSchema(options.schemaName);
-	const prepared = prepareSqliteNamedReads(compilerDeps(options), ctes, {
-		nql: true,
-	});
+	const resolveIncludeStrategy = includeStrategyOf(adapter);
+	const prepared = prepareSqliteNamedReads(
+		{
+			...compilerDeps(options),
+			...(bindingSchemas && { nqlBindingOutputSchemas: bindingSchemas }),
+			...(resolveIncludeStrategy && { resolveIncludeStrategy }),
+		},
+		ctes,
+		{ nql: true },
+	);
 	const { cteNodes, allCteParams, visibleCteDeps, cteProjectionByName } =
 		compileCteDefinitions(
 			{ ctes },

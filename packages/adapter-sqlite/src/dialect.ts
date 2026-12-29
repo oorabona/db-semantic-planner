@@ -425,6 +425,38 @@ export const sqliteCompilerDialect: CompilerDialect = {
 	lowerScalarSubquery,
 	render: deparseSqlite,
 	foldIdentifier: foldSqliteIdentifier,
+	aggregateRelationColumn(value, order, column) {
+		const cell: Node =
+			column && classifySqliteColumn(column).kind === 'boolean'
+				? funcCall('json', [
+						{
+							CaseExpr: {
+								args: [
+									{
+										CaseWhen: {
+											expr: binaryExpr('=', value, integerNode(0)),
+											result: stringConstNode('false'),
+										},
+									},
+									{
+										CaseWhen: {
+											expr: binaryExpr('=', value, integerNode(1)),
+											result: stringConstNode('true'),
+										},
+									},
+									{
+										CaseWhen: {
+											expr: notNull(value),
+											result: stringConstNode('invalid boolean storage'),
+										},
+									},
+								],
+							},
+						},
+					])
+				: value;
+		return funcCall('json_group_array', [cell], { orderBy: [order] });
+	},
 	recursiveIncludeCycle: {
 		hasUnstableOutputName: isSqliteBooleanIdentifier,
 		seed(key, root) {

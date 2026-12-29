@@ -194,6 +194,9 @@ export function bindingOf(query: QueryIntent, deps: AdapterCompilerDeps) {
 		relations: source?.bindingRelations,
 		besideWrite: source?.besideWrite,
 		dialectCapabilities: deps.dialectCapabilities,
+		resolveIncludeStrategy: deps.nqlBindingOutputSchemas
+			? deps.resolveIncludeStrategy
+			: undefined,
 	};
 }
 
@@ -207,6 +210,7 @@ export function createPlanReportForQuery(
 		readonly relations: NqlBindingRelationFilterMetadata | undefined;
 		readonly besideWrite: true | undefined;
 		readonly dialectCapabilities: DialectCapabilities | undefined;
+		readonly resolveIncludeStrategy?: AdapterCompilerDeps['resolveIncludeStrategy'];
 	},
 ): PlanReport {
 	// Only a binding keeps relations; another local name has none to include.
@@ -224,6 +228,8 @@ export function createPlanReportForQuery(
 					relations,
 					model,
 					binding.dialectCapabilities,
+					binding.resolveIncludeStrategy,
+					defaultFilters,
 				)
 			: [];
 	const resolution = resolveReportIncludes(query, decisions, model, {
@@ -963,6 +969,15 @@ export function compileCteDefinitions(
 				`PgAdapter.compileCteQuery: Unsupported CTE kind '${kind}'`,
 			);
 		}
+		const relationProof = deps.nqlBindingOutputSchemas?.get(
+			cte.name,
+		)?.relationFilters;
+		const projection = cteProjectionByName.get(emittedCteName);
+		if (relationProof && projection)
+			cteProjectionByName.set(emittedCteName, {
+				...projection,
+				bindingRelations: relationProof,
+			});
 		builtCtes.add(cte.name);
 
 		visibleCteDeps = withBindingProjectionScope(
