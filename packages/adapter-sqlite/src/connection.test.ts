@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { constants, DatabaseSync } from 'node:sqlite';
@@ -167,7 +167,7 @@ test('prepares raw SQL verbatim and returns native SQLite values', async (test) 
 	const sql = ` -- keep spacing and this comment\n SELECT ?3 AS reordered, ';' AS punctuation,
 		?1 AS digits, CAST(?1 AS TEXT) AS digitText, ?2 AS data, ?6 AS missing, ?5 AS real, 1 AS flag,
 		'2026-12-28' AS date, '{"active":true}' AS json, ?4 AS explicitNull;
-		INSERT INTO employees VALUES (99, 'Ignored')`;
+		-- keep this trailing comment`;
 	const bytes = Uint8Array.of(1, 2);
 	const statement = orm.sql(
 		sql,
@@ -204,6 +204,12 @@ test('prepares raw SQL verbatim and returns native SQLite values', async (test) 
 	expect(await adapter.executeRaw('SELECT ? AS missing, 1 AS flag')).toEqual([
 		{ missing: null, flag: 1n },
 	]);
+	await expect(
+		orm.sql("INSERT INTO employees VALUES (99, 'Ignored'); SELECT 1").all(),
+	).rejects.toThrow('SQLite raw SQL accepts one statement at a time.');
+	expect(
+		database.prepare('SELECT id FROM employees ORDER BY id').all(),
+	).toStrictEqual([]);
 	const foreignBytes: unknown = runInNewContext('Uint8Array.of(65, 66)');
 	const customIterator = Uint8Array.of(67, 68);
 	Object.defineProperty(customIterator, Symbol.iterator, {
@@ -4440,6 +4446,93 @@ test('prepares counted write controls again when a borrowed handle is reopened',
 	await expect(first.select('employees').all()).rejects.toThrow(
 		'This borrowed SQLite connection was closed',
 	);
+});
+
+test('describes one raw statement and preserves empty typed columns on an owned connection', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-owned-repl-'));
+	const filename = join(directory, 'team #1.db');
+	const file = openSqliteDatabase(filename);
+	createTable(file);
+	file.exec("INSERT INTO employees VALUES (1, 'Ada')");
+	file.close();
+	const { createSqliteAdapter: createBuiltAdapter } = await import(
+		'@dbsp/adapter-sqlite'
+	);
+	const observedColumns = vi.fn();
+	const owned = createBuiltAdapter(filename, {
+		existingOnly: true,
+		onEmptyResultColumns: observedColumns,
+	});
+	try {
+		const orm = createOrm({ schema: employees, adapter: owned });
+		await expect(
+			orm.select('employees').columns(['name']).where(eq('id', 99)).all(),
+		).resolves.toStrictEqual([]);
+		expect(observedColumns).toHaveBeenCalledExactlyOnceWith(['name']);
+		await expect(
+			owned.executeRawStatement(
+				'SELECT name AS label, id AS label FROM employees; -- trailing',
+			),
+		).resolves.toStrictEqual({
+			rows: [{ label: 1n }],
+			rowCount: 1,
+			columns: ['label', 'label'],
+			columnValues: [['Ada', 1n]],
+		});
+		await expect(
+			owned.executeRawStatement(
+				'SELECT name AS label FROM employees WHERE id = 99',
+			),
+		).resolves.toStrictEqual({
+			rows: [],
+			rowCount: 0,
+			columns: ['label'],
+			columnValues: [],
+		});
+		await expect(
+			owned.executeRaw("INSERT INTO employees VALUES (2, 'Bo'); SELECT 1"),
+		).rejects.toThrow('SQLite raw SQL accepts one statement at a time.');
+		await expect(
+			owned.executeRawStatement(
+				"INSERT INTO employees VALUES (3, 'Cy'); SELECT 1",
+			),
+		).rejects.toThrow('SQLite raw SQL accepts one statement at a time.');
+		await expect(orm.select('employees').all()).resolves.toStrictEqual([
+			{ id: 1, name: 'Ada' },
+		]);
+	} finally {
+		await owned.close();
+		rmSync(directory, { force: true, recursive: true });
+	}
+});
+
+test('an existing-only worker does not recreate a file lost after path validation', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-existing-'));
+	const filename = join(directory, 'team.db');
+	openSqliteDatabase(filename).close();
+	const { createSqliteAdapter: createBuiltAdapter } = await import(
+		'@dbsp/adapter-sqlite'
+	);
+	const lookup = realpathSync.native;
+	const spy = vi.spyOn(realpathSync, 'native').mockImplementationOnce(((
+		path: string,
+	) => {
+		const resolved = lookup(path);
+		rmSync(resolved);
+		return resolved;
+	}) as typeof realpathSync.native);
+	try {
+		const owned = createBuiltAdapter(filename, { existingOnly: true });
+		spy.mockRestore();
+		await expect(owned.executeRaw('SELECT 1')).rejects.toThrow(
+			'unable to open database file',
+		);
+		await expect(owned.close()).rejects.toThrow('unable to open database file');
+		expect(existsSync(filename)).toBe(false);
+	} finally {
+		spy.mockRestore();
+		rmSync(directory, { force: true, recursive: true });
+	}
 });
 
 test('drains accepted SQLite work when closing an owned adapter', async () => {

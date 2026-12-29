@@ -16,6 +16,7 @@ export interface ReplConfig {
 	schemaPath: string;
 	/** CLI-020: Optional database connection URL for execution mode */
 	databaseUrl?: string;
+	sqlite?: { readonly path: string | undefined };
 	/** CLI-MUT: Initial schema name for .use (--use flag) */
 	initialSchemaName?: string;
 	/** CLI-MUT: Initial parse mode for .parse (--parse flag) */

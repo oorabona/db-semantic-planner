@@ -451,6 +451,19 @@ export class SqliteConnection {
 					: result.rows.map((row) => Object.assign(Object.create(null), row));
 				return { rows: rows as T[], rowCount: rows.length };
 			}
+			if (result.kind === 'described-raw') {
+				const { columns, rows: columnValues } = result;
+				return {
+					rows: columnValues.map((row) =>
+						Object.fromEntries(
+							columns.map((name, index) => [name, row[index]]),
+						),
+					) as T[],
+					rowCount: columnValues.length,
+					columns,
+					columnValues,
+				};
+			}
 			if (
 				(request.kind !== 'compiled' && request.kind !== 'mixed-insert') ||
 				!options?.projection

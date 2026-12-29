@@ -269,13 +269,37 @@ explicitly unmanaged API: it does not connect to a database, claim ledger
 authority, or apply SQL. `dbsp repl`, `introspect`, and `verify` remain local
 exploration and validation tools.
 
+## Interactive SQLite queries
+
+With a built or linked SQLite adapter in your project and Node 24.22.3 or later,
+open the project Schema DSL in the terminal. The file selector opens an existing
+SQLite database. The dialect selector previews SQL without opening a file.
+
+```sh
+dbsp repl --db sqlite:team.db --schema dbsp.schema.ts
+dbsp repl --dialect sqlite --schema dbsp.schema.ts
+```
+
+Enter NQL to see its SQL. Type `.exec on` in a connected session or start with
+`--exec` to run it. A write in NQL also needs a trailing `!`. `.tables`, `.schema`
+and `.relations` describe the loaded Schema DSL. Use `.sql` or a leading `!` to
+send one native SQLite statement when execution is enabled. Use `.natural` to
+return to NQL from SQL mode. The terminal keeps the column names of an empty
+result and prints large SQLite integers with their exact digits.
+
+Use `.quit` or Ctrl-C to leave. While a statement runs, the first Ctrl-C waits
+for it. A second Ctrl-C restores the terminal and ends the process. Reopen the
+database to check the outcome before retrying a write that had no result.
+SQLite applies each supported NQL program using the adapter's own transaction.
+Use the native SQLite shell for manual transactions or file import and export.
+
 ## Output
 
 Commands that support JSON emit one JSON document to stdout. Human diagnostics
 escape control and terminal-control sequences in database-controlled names;
 SQL text, credentials, and declarations are not logged by default.
 
-In `dbsp repl`, the JSON report and `db.value.equals` hold a date as an instant, such as
+In the PostgreSQL REPL, the JSON report and `db.value.equals` hold a date as an instant, such as
 `2026-01-01T23:00:00.000Z` for the day `2026-01-02` read in Paris, and the JSON report writes an
 infinite date as `null`. It also writes `null` for a date in a `DateStyle` other than ISO. Cast the
 column to text to get the day that PostgreSQL holds. The CSV and table reports write that day.
@@ -303,7 +327,7 @@ and a narrow table can cut it in two.
 
 ## NQL programs that write
 
-In `dbsp repl`, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
+In the PostgreSQL REPL, a program is several NQL statements, where each statement but the last ends with `| bind <name>`. When
 a statement comes after one that writes, the statements run one after the other, as with `orm.nql`, and each sees what
 the earlier ones wrote:
 

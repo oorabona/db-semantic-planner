@@ -40,18 +40,21 @@ try {
 The NQL `WITH` read binds `id` through the template tag. Its named query
 exposes `id` and `name` to the final read.
 
-### Run an NQL batch from the CLI
+### Run NQL in the CLI
 
 With `@dbsp/cli`, its REPL peer `pg`, and a built or linked
 `@dbsp/adapter-sqlite` available in your project, run a batch against an
-existing SQLite file. The CLI loads the project's `dbsp.schema.ts` by default.
+existing SQLite file or open the interactive terminal attached to it. The CLI
+loads the project's `dbsp.schema.ts` by default.
 
 ```sh
 dbsp repl --db sqlite:team.db --eval 'employees | select id, name | order by id' --format json
 dbsp repl --dialect sqlite --eval 'employees | select id, name | order by id'
+dbsp repl --db sqlite:team.db
 ```
 
-The second command previews SQLite SQL without opening a file. Use `--input`
+The second command previews SQLite SQL without opening a file. In the interactive
+terminal, `.exec on` switches from preview to execution. Use `--input`
 for a batch file and `--assert` to check its results. Add a trailing `!` to
 execute a write against a connected file. For a confirmed write, `affectedRows`
 counts the changes and `rowCount` counts the final returned rows. JSON output
@@ -1734,8 +1737,9 @@ Memory is the sampled peak RSS increase during the read.
 ## Run raw SQL, inspect plans and compile offline
 
 `orm.sql(sql, params)` gives trusted, caller-authored SQL to SQLite's native
-prepare interface. Give each statement its own call: SQLite prepares the first
-statement in the text. Use `?` or `?NNN` placeholders and bind `null`, strings,
+prepare interface. Give each statement its own call. The adapter refuses a second
+statement and accepts trailing semicolons, whitespace and comments. Use `?` or
+`?NNN` placeholders and bind `null`, strings,
 finite numbers, bigint or `Uint8Array` values. Omitted trailing binds are SQL
 NULL. Use an explicit `null` for an unused position before another value.
 `.dump()` returns the original SQL and parameters. `.all()` returns column

@@ -22,6 +22,7 @@ import type { QueryMode } from './types.js';
 
 /** Shared state interface used by dot-commands and batch mode. */
 export interface BatchState {
+	connected?: boolean;
 	mode: QueryMode;
 	execEnabled: boolean;
 	schemaName: string | undefined;
@@ -39,6 +40,23 @@ export interface BatchState {
 	/** E16c: Whether a transaction is currently active */
 	inTransaction: boolean;
 }
+
+export const SQLITE_UNAVAILABLE_DOT_COMMANDS: ReadonlySet<string> = new Set([
+	'.aliasing',
+	'.begin',
+	'.commit',
+	'.dialect',
+	'.dump',
+	'.explain',
+	'.import',
+	'.load',
+	'.parse',
+	'.plan',
+	'.rollback',
+	'.split',
+	'.strategy',
+	'.use',
+]);
 
 // ============================================================================
 // Format Helpers
@@ -128,10 +146,11 @@ function handleBooleanToggle(
 	state: BatchState,
 ): { output: string; stateChange?: Partial<BatchState> } {
 	// execEnabled requires a live database connection
-	const requiresDb = key === 'execEnabled';
+	const missingDb =
+		key === 'execEnabled' && !(state.connected ?? !!state.dbConnection);
 
 	if (arg === 'on') {
-		if (requiresDb && !state.dbConnection) {
+		if (missingDb) {
 			return { output: '❌ No database connection. Use --db option.' };
 		}
 		return {
@@ -146,7 +165,7 @@ function handleBooleanToggle(
 		};
 	}
 	// Toggle (no argument)
-	if (requiresDb && !state.dbConnection) {
+	if (missingDb) {
 		return { output: '❌ No database connection. Use --db option.' };
 	}
 	const newValue = !state[key];

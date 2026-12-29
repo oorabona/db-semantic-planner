@@ -14,7 +14,11 @@ import type { SqliteValue } from './values/encode.js';
 import { isWellFormedText } from './values/json.js';
 
 type SqliteSingleStatement = { readonly sql: string } & (
-	| { readonly kind: 'raw'; readonly parameters: readonly SqliteValue[] }
+	| {
+			readonly kind: 'raw';
+			readonly parameters: readonly SqliteValue[];
+			readonly describe?: true;
+	  }
 	| { readonly kind: 'ddl' }
 	| { readonly kind: 'plan'; readonly parameters: Record<string, SqliteValue> }
 	| {
@@ -42,10 +46,16 @@ export type SqliteStatementResult<T> = {
 	rows: T[];
 	rowCount: number;
 	columns?: readonly string[];
+	columnValues?: SQLOutputValue[][];
 };
 
 type NativeResult =
 	| { readonly kind: 'rows'; readonly rows: Record<string, SQLOutputValue>[] }
+	| {
+			readonly kind: 'described-raw';
+			readonly columns: readonly string[];
+			readonly rows: SQLOutputValue[][];
+	  }
 	| { readonly kind: 'positional'; readonly data: SqlitePositionalRows }
 	| { readonly kind: 'count'; readonly count: number };
 
@@ -97,7 +107,24 @@ function stepStatement(
 	}
 	const statement = database.prepare(request.sql);
 	if (request.kind === 'raw') {
+		const source = statement.sourceSQL;
+		if (
+			!request.sql.startsWith(source) ||
+			afterStatementTrivia(request.sql, source.length) !== request.sql.length
+		)
+			throw new Error('SQLite raw SQL accepts one statement at a time.');
 		statement.setReadBigInts(true);
+		if (request.describe) {
+			statement.setReturnArrays(true);
+			const rows = statement.all(
+				...request.parameters,
+			) as unknown as SQLOutputValue[][];
+			return {
+				kind: 'described-raw',
+				columns: statement.columns().map(({ name }) => name),
+				rows,
+			};
+		}
 		statement.setReturnArrays(false);
 		return { kind: 'rows', rows: statement.all(...request.parameters) };
 	}

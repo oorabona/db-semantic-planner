@@ -53,10 +53,12 @@ export function describeOutcome(result: ExecutionResult): string {
 
 interface ExecutionResultDisplayProps {
 	result: ExecutionResult;
+	showEmptyColumns?: boolean;
 }
 
 export function ExecutionResultDisplay({
 	result,
+	showEmptyColumns = false,
 }: ExecutionResultDisplayProps) {
 	// Handle error
 	if (result.error !== undefined) {
@@ -80,6 +82,9 @@ export function ExecutionResultDisplay({
 				<Text color="gray">
 					{describeOutcome(result)} ({result.executionTimeMs}ms)
 				</Text>
+				{showEmptyColumns && result.columns.length > 0 && (
+					<Text color="gray">Columns: {result.columns.join(', ')}</Text>
+				)}
 			</Box>
 		);
 	}

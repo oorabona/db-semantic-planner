@@ -23,8 +23,9 @@ import {
 	InputPrompt,
 	InspectionPanel,
 } from './components/index.js';
+import { Text } from './components/Text.js';
 import { ConversationManager, ConversationView } from './conversation/index.js';
-import { getDatabaseName } from './db-connection.js';
+import { SQLITE_UNAVAILABLE_DOT_COMMANDS } from './dot-commands.js';
 import {
 	type EngineEvent,
 	type EngineState,
@@ -36,10 +37,12 @@ import type { ExecutionResult, QueryResult, ReplConfig } from './types.js';
 
 interface ReplAppProps {
 	config: ReplConfig;
+	onForcedExit: () => void;
 }
 
-function ReplApp({ config }: ReplAppProps) {
+function ReplApp({ config, onForcedExit }: ReplAppProps) {
 	const { exit } = useApp();
+	const sqlite = config.sqlite !== undefined;
 
 	// --- Engine (owns all business state) ---
 	const engineRef = useRef<ReplEngine | null>(null);
@@ -50,6 +53,7 @@ function ReplApp({ config }: ReplAppProps) {
 			...(config.databaseUrl !== undefined && {
 				databaseUrl: config.databaseUrl,
 			}),
+			...(config.sqlite !== undefined && { sqlite: config.sqlite }),
 			...(config.initialSchemaName !== undefined && {
 				initialSchemaName: config.initialSchemaName,
 			}),
@@ -63,6 +67,24 @@ function ReplApp({ config }: ReplAppProps) {
 		});
 	}
 	const engine = engineRef.current;
+	const submitQueueRef = useRef<string[]>([]);
+	const isProcessingRef = useRef(false);
+	const exitState = useRef<'open' | 'waiting' | 'closing'>('open');
+	const [waitingToExit, setWaitingToExit] = useState(false);
+	const finish = useCallback(() => {
+		if (!sqlite) {
+			exit();
+			return;
+		}
+		if (exitState.current === 'closing') return;
+		exitState.current = 'closing';
+		submitQueueRef.current.length = 0;
+		void engine.destroy().then(
+			() => exit(),
+			(error: unknown) =>
+				exit(error instanceof Error ? error : new Error(String(error))),
+		);
+	}, [engine, exit, sqlite]);
 
 	// --- Conversation model (stacked entries) ---
 	const conversationRef = useRef<ConversationManager | null>(null);
@@ -103,9 +125,10 @@ function ReplApp({ config }: ReplAppProps) {
 	useEffect(() => {
 		engine.init();
 		return () => {
-			engine.destroy();
+			if (sqlite) void engine.destroy().catch(() => undefined);
+			else engine.destroy();
 		};
-	}, [engine]);
+	}, [engine, sqlite]);
 
 	// --- Engine event subscription ---
 	// Track the current entry being built
@@ -132,7 +155,7 @@ function ReplApp({ config }: ReplAppProps) {
 					break;
 
 				case 'exit':
-					exit();
+					finish();
 					break;
 
 				case 'clear':
@@ -154,6 +177,11 @@ function ReplApp({ config }: ReplAppProps) {
 
 				case 'error':
 					appendToCurrentOrCreate(event);
+					break;
+
+				case 'init-error':
+					if (sqlite)
+						appendToCurrentOrCreate({ type: 'error', message: event.message });
 					break;
 
 				case 'query-result':
@@ -201,12 +229,22 @@ function ReplApp({ config }: ReplAppProps) {
 			}
 		});
 		return unsub;
-	}, [engine, conversation, exit]);
+	}, [engine, conversation, finish, history, sqlite]);
 
 	// --- Input handling ---
 	useInput((inputChar, key) => {
 		if (key.ctrl && inputChar === 'c') {
-			exit();
+			if (sqlite && exitState.current !== 'open') {
+				onForcedExit();
+				exit();
+			} else if (sqlite && isProcessingRef.current) {
+				exitState.current = 'waiting';
+				submitQueueRef.current.length = 0;
+				setWaitingToExit(true);
+			} else {
+				finish();
+			}
+			return;
 		}
 		// Escape closes panel
 		if (key.escape && panelView !== null) {
@@ -238,12 +276,20 @@ function ReplApp({ config }: ReplAppProps) {
 			setSelectedCompletionIndex(-1);
 			if (engineState.mode === 'natural') {
 				const suggestions = completionProvider.complete(value);
-				setCompletions(suggestions);
+				setCompletions(
+					sqlite
+						? suggestions.filter(
+								({ text, type }) =>
+									type !== 'command' ||
+									!SQLITE_UNAVAILABLE_DOT_COMMANDS.has(text.trim()),
+							)
+						: suggestions,
+				);
 			} else {
 				setCompletions([]);
 			}
 		},
-		[completionProvider, engineState.mode],
+		[completionProvider, engineState.mode, sqlite],
 	);
 
 	const handleCompletionAccepted = useCallback(() => {
@@ -264,9 +310,6 @@ function ReplApp({ config }: ReplAppProps) {
 			: undefined;
 
 	// --- Submission queue (handles multiline paste safely) ---
-	const submitQueueRef = useRef<string[]>([]);
-	const isProcessingRef = useRef(false);
-
 	const processQueue = useCallback(async () => {
 		if (isProcessingRef.current) return;
 		isProcessingRef.current = true;
@@ -291,10 +334,12 @@ function ReplApp({ config }: ReplAppProps) {
 		}
 
 		isProcessingRef.current = false;
-	}, [engine, conversation, history]);
+		if (exitState.current === 'waiting') finish();
+	}, [engine, conversation, history, finish]);
 
 	const handleSubmit = useCallback(
 		(value: string) => {
+			if (exitState.current !== 'open') return;
 			const trimmed = value.trim();
 			if (!trimmed) return;
 
@@ -313,14 +358,16 @@ function ReplApp({ config }: ReplAppProps) {
 	// --- Derived values for Header ---
 	const tableCount = config.schema.tableNames.length;
 	const relationCount = config.schema.model.relations.size;
+	const databaseName = engine.getDatabaseName();
 
 	// --- Render ---
 	const contentArea = (
 		<Box flexDirection="column">
-			{showHelp && <HelpDisplay />}
+			{showHelp && <HelpDisplay sqlite={sqlite} />}
 
 			{/* Conversation history */}
 			<ConversationView
+				showEmptyColumns={sqlite}
 				entries={entries}
 				outputLayout={engineState.outputLayout}
 				planVerbosity={engineState.planVerbosity}
@@ -337,6 +384,11 @@ function ReplApp({ config }: ReplAppProps) {
 				)}
 
 			{/* Input area */}
+			{waitingToExit && (
+				<Text color="yellow">
+					Waiting for the current statement. Press Ctrl-C again to stop now.
+				</Text>
+			)}
 			<InputPrompt
 				onSubmit={handleSubmit}
 				mode={engineState.mode}
@@ -376,9 +428,7 @@ function ReplApp({ config }: ReplAppProps) {
 				parseMode={engineState.parseMode}
 				explainMode={engineState.explainMode}
 				{...(engineState.schemaName && { schemaName: engineState.schemaName })}
-				{...(config.databaseUrl && {
-					databaseName: getDatabaseName(config.databaseUrl),
-				})}
+				{...(databaseName !== undefined && { databaseName })}
 			/>
 
 			{contentArea}
@@ -392,6 +442,19 @@ function ReplApp({ config }: ReplAppProps) {
 export async function startRepl(config: ReplConfig): Promise<void> {
 	console.log('Starting REPL...\n');
 
-	const instance = render(<ReplApp config={config} />);
+	let forcedExit = false;
+	const instance = render(
+		<ReplApp
+			config={config}
+			onForcedExit={() => {
+				forcedExit = true;
+			}}
+		/>,
+		config.sqlite ? { exitOnCtrlC: false } : undefined,
+	);
 	await instance.waitUntilExit();
+	if (forcedExit) {
+		process.removeAllListeners('SIGINT');
+		process.kill(process.pid, 'SIGINT');
+	}
 }
