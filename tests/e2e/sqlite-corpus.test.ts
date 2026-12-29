@@ -42,6 +42,7 @@ import {
 	literal,
 	lt,
 	lte,
+	ModelIRImpl,
 	max,
 	min,
 	neq,
@@ -11783,7 +11784,12 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 			},
 		},
 		undefined,
-		{ defaultFilters: { roles: eq('active', true) } },
+		{
+			defaultFilters: {
+				roles: eq('active', true),
+				userRoles: op('+', 'revision', literal(1)).gt(1),
+			},
+		},
 	);
 	const client = await (await getTestPool()).connect();
 	onTestFinished(() => client.release(true));
@@ -11795,7 +11801,7 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 			"userId" INTEGER NOT NULL, "roleId" INTEGER NOT NULL, PRIMARY KEY (id, revision));
 		INSERT INTO users VALUES (1), (2), (3);
 		INSERT INTO roles VALUES (1, 'Engineer', true), (2, 'Former engineer', false);
-		INSERT INTO "userRoles" VALUES (7, 1, 1, 1), (7, 2, 1, 2), (7, 3, 1, 1), (8, 1, 3, 1);`;
+		INSERT INTO "userRoles" VALUES (7, 0, 1, 1), (7, 1, 1, 1), (7, 2, 1, 2), (7, 3, 1, 1), (8, 1, 3, 1);`;
 	await client.query(setup);
 	database.exec(setup.replaceAll('TEMP ', ''));
 	const postgres = createOrm({
@@ -11818,17 +11824,17 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 	const sqliteRoleFields =
 		', "roles_lat_1"."id" AS "userRoles.role.id", "roles_lat_1"."title" AS "userRoles.role.title", "roles_lat_1"."active" AS "userRoles.role.active"';
 	const pgMemberships =
-		'FROM pg_temp.users LEFT JOIN LATERAL (SELECT "userRoles_inner_0".id, "userRoles_inner_0".revision, "userRoles_inner_0"."userId", "userRoles_inner_0"."roleId" FROM pg_temp."userRoles" AS "userRoles_inner_0" WHERE "userRoles_inner_0"."userId" = users.id';
+		'FROM pg_temp.users LEFT JOIN LATERAL (SELECT "userRoles_inner_0".id, "userRoles_inner_0".revision, "userRoles_inner_0"."userId", "userRoles_inner_0"."roleId" FROM pg_temp."userRoles" AS "userRoles_inner_0" WHERE "userRoles_inner_0"."userId" = users.id AND ("userRoles_inner_0".revision + 1) > $1';
 	const sqliteMemberships =
-		'FROM "main"."users" LEFT JOIN "main"."userRoles" AS "userRoles_lat_0" ON ("userRoles_lat_0"."id", "userRoles_lat_0"."revision") IN (SELECT "userRoles_inner_0"."id", "userRoles_inner_0"."revision" FROM "main"."userRoles" AS "userRoles_inner_0" WHERE "userRoles_inner_0"."userId" = "users"."id"';
+		'FROM "main"."users" LEFT JOIN "main"."userRoles" AS "userRoles_lat_0" ON ("userRoles_lat_0"."id", "userRoles_lat_0"."revision") IN (SELECT "userRoles_inner_0"."id", "userRoles_inner_0"."revision" FROM "main"."userRoles" AS "userRoles_inner_0" WHERE "userRoles_inner_0"."userId" = "users"."id" AND "dbsp_int32_result"("userRoles_inner_0"."revision" + 1) > $1';
 	const pgLimit =
 		' ORDER BY "userRoles_inner_0".id ASC NULLS LAST, "userRoles_inner_0".revision ASC NULLS LAST LIMIT';
 	const sqliteLimit =
 		' ORDER BY "userRoles_inner_0"."id" ASC NULLS LAST, "userRoles_inner_0"."revision" ASC NULLS LAST LIMIT';
 	const pgRoles =
-		'LEFT JOIN LATERAL (SELECT roles_inner_1.id, roles_inner_1.title, roles_inner_1.active FROM pg_temp.roles AS roles_inner_1 WHERE roles_inner_1.id = "userRoles_lat_0"."roleId" AND roles_inner_1.active = $1 ORDER BY roles_inner_1.id ASC NULLS LAST LIMIT 1) AS roles_lat_1 ON true';
+		'LEFT JOIN LATERAL (SELECT roles_inner_1.id, roles_inner_1.title, roles_inner_1.active FROM pg_temp.roles AS roles_inner_1 WHERE roles_inner_1.id = "userRoles_lat_0"."roleId" AND roles_inner_1.active = $2 ORDER BY roles_inner_1.id ASC NULLS LAST LIMIT 1) AS roles_lat_1 ON true';
 	const sqliteRoles =
-		'LEFT JOIN "main"."roles" AS "roles_lat_1" ON "roles_lat_1"."id" IN (SELECT "roles_inner_1"."id" FROM "main"."roles" AS "roles_inner_1" WHERE "roles_inner_1"."id" = "userRoles_lat_0"."roleId" AND "roles_inner_1"."active" = $1 ORDER BY "roles_inner_1"."id" ASC NULLS LAST LIMIT 1)';
+		'LEFT JOIN "main"."roles" AS "roles_lat_1" ON "roles_lat_1"."id" IN (SELECT "roles_inner_1"."id" FROM "main"."roles" AS "roles_inner_1" WHERE "roles_inner_1"."id" = "userRoles_lat_0"."roleId" AND "roles_inner_1"."active" = $2 ORDER BY "roles_inner_1"."id" ASC NULLS LAST LIMIT 1)';
 	const absence = {
 		'userRoles.id': null,
 		'userRoles.revision': null,
@@ -11885,11 +11891,11 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 				orm.nql<FlatRow>`users | select id, userRoles.*, userRoles.role.* | limit userRoles 2 | limit userRoles.role 1 | order by id`,
 			pg: [
 				`${pgFields}${pgRoleFields} ${pgMemberships}${pgLimit} 2) AS "userRoles_lat_0" ON true ${pgRoles} ORDER BY users.id ASC`,
-				[true],
+				[1, true],
 			],
 			sqlite: [
 				`${sqliteFields}${sqliteRoleFields} ${sqliteMemberships}${sqliteLimit} 2) ${sqliteRoles} ORDER BY "users"."id" ASC NULLS LAST`,
-				[1n],
+				[1n, 1n],
 			],
 			rootOrder: [1, 1, 2, 3],
 			rows: [first, second, empty, anotherParent],
@@ -11899,11 +11905,11 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 				orm.nql<FlatRow>`users | select id, userRoles.*, userRoles.role.* | limit userRoles.role 1 | order by id`,
 			pg: [
 				`${pgFields}${pgRoleFields} ${pgMemberships}) AS "userRoles_lat_0" ON true ${pgRoles} ORDER BY users.id ASC`,
-				[true],
+				[1, true],
 			],
 			sqlite: [
 				`${sqliteFields}${sqliteRoleFields} ${sqliteMemberships}) ${sqliteRoles} ORDER BY "users"."id" ASC NULLS LAST`,
-				[1n],
+				[1n, 1n],
 			],
 			rootOrder: [1, 1, 1, 2, 3],
 			rows: [first, second, third, empty, anotherParent],
@@ -11913,11 +11919,11 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 				orm.nql<FlatRow>`users | select id, userRoles.* | limit userRoles 0 | order by id`,
 			pg: [
 				`${pgFields} ${pgMemberships}${pgLimit} 0) AS "userRoles_lat_0" ON true ORDER BY users.id ASC`,
-				[],
+				[1],
 			],
 			sqlite: [
 				`${sqliteFields} ${sqliteMemberships}${sqliteLimit} 0) ORDER BY "users"."id" ASC NULLS LAST`,
-				[],
+				[1n],
 			],
 			rootOrder: [1, 2, 3],
 			rows: [
@@ -11946,6 +11952,32 @@ it('limits flat include rows per parent across direct and nested NQL paths', asy
 			const dump = query.dump();
 			expect([dump.sql, dump.params]).toStrictEqual(expected);
 		}
+	}
+	const hinted = new ModelIRImpl(
+		new Map(definition.model.tables),
+		new Map(
+			Array.from(definition.model.relations, ([name, relation]) => [
+				name,
+				name === 'users.userRoles'
+					? { ...relation, includeStrategy: 'lateral' as const }
+					: relation,
+			]),
+		),
+	);
+	const withHint = createOrm({
+		model: hinted,
+		adapter: createSqliteAdapter(database),
+	});
+	expect(() =>
+		withHint.nql`users | select id, userRoles.* | flat`.dump(),
+	).toThrow('Use a JOIN include for an unbounded flat relation.');
+	const overflow = 'UPDATE "userRoles" SET revision = 2147483647 WHERE id = 8';
+	await client.query(overflow);
+	database.exec(overflow);
+	for (const orm of [postgres, sqlite]) {
+		await expect(
+			orm.nql`users | select id, userRoles.* | limit userRoles 2`.all(),
+		).rejects.toThrow('integer out of range');
 	}
 });
 

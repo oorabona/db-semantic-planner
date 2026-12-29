@@ -1,5 +1,4 @@
 import { andExpr } from '../../ast-helpers.js';
-import { compileResolvedCondition } from '../../resolved-condition-compiler.js';
 /**
  * LATERAL Include Strategy Handler
  *
@@ -43,6 +42,7 @@ import type {
 import { expressionQualifiedColumnRef } from '../types.js';
 import { buildKeyCorrelation } from '../where/exists.js';
 import {
+	compileIncludeDefaultFilter,
 	includeRequestsWildcard,
 	resolveIncludeOrder,
 	wildcardAliasColumns,
@@ -114,12 +114,12 @@ function buildLateralSubquery(
 		ctx,
 	);
 
-	const defaultFilter = decision.resolvedInclude?.defaultFilter;
-	if (defaultFilter)
-		whereClause = andExpr(
-			whereClause,
-			compileResolvedCondition(defaultFilter, ctx, state),
-		);
+	const defaultFilter = compileIncludeDefaultFilter(
+		decision.resolvedInclude,
+		ctx,
+		state,
+	);
+	if (defaultFilter) whereClause = andExpr(whereClause, defaultFilter);
 
 	// Build target list
 	const targetList = buildLateralTargets(

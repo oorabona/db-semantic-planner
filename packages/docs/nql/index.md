@@ -129,7 +129,7 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | Decimal arithmetic in a read, and mixed decimal predicates with a bare int32 field or `IS DISTINCT FROM` | Refused. For a read predicate, compare the decimal column with a checked int32 computation in an ordinary comparison. |
 | Mixed decimal predicates in a write filter or nested read, and decimal `CASE` in a read filter, sort or nested expression | Refused. Use a directly projected `CASE` or an ordinary read filter as described above. |
 | PostgreSQL range columns and operators, and recursive relation predicates | Refused before SQL execution. |
-| A flat include with a per-parent limit | Supports direct relations to targets with declared non-null primary keys, including direct hops along a nested path. A parent without a selected child has null child fields. |
+| A flat include with a per-parent limit | Supports direct relations to targets with declared non-null primary keys, including direct hops along a nested path. A parent without a selected child has null child fields. A query with `WITH` needs a separate read for this include. |
 | `WITH`, set operations and scalar read bindings | Run as one read statement. Name the columns when reading an open named source. Use `union (picked \| select id)` to read a binding as a set operand. |
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |

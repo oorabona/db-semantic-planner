@@ -170,6 +170,16 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 					? 'lateral'
 					: 'join'
 				: 'json_agg');
+		if (
+			strategy === 'lateral' &&
+			request.output === 'flat' &&
+			!request.hasPerParentLimit &&
+			request.parent?.strategy !== 'lateral'
+		)
+			deferredRead(
+				`Flat LATERAL include "${request.relationPath}" without a per-parent limit`,
+				'Use a JOIN include for an unbounded flat relation.',
+			);
 		const equivalentJoin =
 			strategy === 'lateral' &&
 			request.output === 'nested' &&
