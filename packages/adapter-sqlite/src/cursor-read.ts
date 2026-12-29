@@ -104,6 +104,7 @@ function sqliteSeek(
 				leftColumn: declaration,
 				parameters,
 			}) ?? binaryExpr(operator, column, right),
+		({ declaration }) => classifySqliteColumn(declaration).kind !== 'decimal',
 	);
 }
 

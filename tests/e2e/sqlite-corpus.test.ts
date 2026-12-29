@@ -78,6 +78,163 @@ import { closeTestDb, getTestPool } from './testkit/index.js';
 
 afterAll(closeTestDb);
 
+it('seeks to both indexed cursor keys in PostgreSQL and SQLite', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	await client.query(`CREATE TEMP TABLE events (seq INTEGER NOT NULL, score INTEGER NOT NULL);
+		INSERT INTO events SELECT id, 1 FROM generate_series(1, 100000) AS id;
+		CREATE UNIQUE INDEX events_score_seq ON events (score, seq);`);
+	await client.query('VACUUM ANALYZE events');
+	database.exec(`CREATE TABLE events (seq INTEGER NOT NULL, score INTEGER NOT NULL);
+		WITH RECURSIVE seq(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM seq WHERE id < 100000)
+		INSERT INTO events SELECT id, 1 FROM seq;
+		CREATE UNIQUE INDEX events_score_seq ON events (score, seq);`);
+	const definition = schema({
+		events: {
+			seq: { type: 'integer', nullable: false },
+			score: { type: 'integer', nullable: false },
+		},
+	});
+	const pgQueries = vi.spyOn(client, 'query');
+	const liteStatements = vi.spyOn(database, 'prepare');
+	for (const [postgres, adapter] of [
+		[
+			true,
+			createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+		],
+		[false, createSqliteAdapter(database)],
+	] as const) {
+		const receipt = vi.fn();
+		let reorder = false;
+		const hooks = createHookManager()
+			.beforeQuery((context) => {
+				if (reorder && context.intent.orderBy)
+					return {
+						...context,
+						intent: {
+							...context.intent,
+							orderBy: [...context.intent.orderBy].reverse(),
+						},
+					};
+			})
+			.afterQuery(({ sql, parameters }) => {
+				receipt(sql, parameters);
+			});
+		const orm = createOrm({ schema: definition, adapter, hooks });
+		const read = orm
+			.select('events')
+			.columns(['seq'])
+			.orderBy('score')
+			.orderBy('seq');
+		const seed = await read
+			.where(gte('seq', 95000))
+			.cursorPaginate({ limit: 1 });
+		expect(seed.nextCursor).toBe(
+			Buffer.from('{"score":1,"seq":95000}').toString('base64'),
+		);
+		receipt.mockClear();
+		pgQueries.mockClear();
+		liteStatements.mockClear();
+		const page = await read.cursorPaginate({
+			limit: 20,
+			cursor: seed.nextCursor,
+		});
+		expect(page.data.map(({ seq }) => seq)).toStrictEqual([
+			95001, 95002, 95003, 95004, 95005, 95006, 95007, 95008, 95009, 95010,
+			95011, 95012, 95013, 95014, 95015, 95016, 95017, 95018, 95019, 95020,
+		]);
+		expect([page.hasPrevPage, page.hasNextPage]).toStrictEqual([true, true]);
+		const select = postgres
+			? 'SELECT events.seq, CAST(events.score AS text) AS __dbsp_cursor_0, CAST(events.seq AS text) AS __dbsp_cursor_1 FROM pg_temp.events'
+			: 'SELECT "events"."score" AS "__dbsp_cursor_0", "events"."seq" AS "__dbsp_cursor_1", "events"."seq" FROM "main"."events"';
+		const forward = postgres
+			? `${select} WHERE ROW(events.score, events.seq) > ROW($1, $2) ORDER BY events.score ASC NULLS LAST, events.seq ASC NULLS LAST LIMIT 21`
+			: `${select} WHERE ("events"."score", "events"."seq") > ($1, $2) ORDER BY "events"."score" ASC NULLS LAST, "events"."seq" ASC NULLS LAST LIMIT 21`;
+		expect(receipt.mock.calls).toStrictEqual([
+			[forward, postgres ? [1, 95000] : [1n, 95000n]],
+		]);
+		if (postgres) {
+			expect(pgQueries).toHaveBeenCalledWith(
+				expect.objectContaining({ text: forward, values: [1, 95000] }),
+			);
+			const plan = await client.query<{
+				'QUERY PLAN': { Plan: { Plans: object[] } }[];
+			}>(`EXPLAIN (FORMAT JSON) ${forward}`, [1, 95000]);
+			expect(plan.rows[0]!['QUERY PLAN'][0]!.Plan.Plans).toContainEqual(
+				expect.objectContaining({
+					'Index Name': 'events_score_seq',
+					'Index Cond': '(ROW(score, seq) > ROW(1, 95000))',
+				}),
+			);
+			const native = await client.query<{ seq: number }>(forward, [1, 95000]);
+			expect(native.rows).toHaveLength(21);
+			expect(native.rows.at(-1)?.seq).toBe(95021);
+		} else {
+			expect(liteStatements).toHaveBeenCalledWith(forward);
+			const bindings = { $1: 1n, $2: 95000n };
+			const plan = database
+				.prepare(`EXPLAIN QUERY PLAN ${forward}`)
+				.all(bindings);
+			expect(plan.map(({ detail }) => detail)).toStrictEqual([
+				'SEARCH main.events USING COVERING INDEX events_score_seq ((score,seq)>(?,?))',
+				'USE TEMP B-TREE FOR LAST TERM OF ORDER BY',
+			]);
+			const native = database.prepare(forward).all(bindings);
+			expect(native).toHaveLength(21);
+			expect(native.at(-1)?.seq).toBe(95021);
+		}
+		receipt.mockClear();
+		const previous = await read.cursorPaginate({
+			limit: 2,
+			cursor: page.prevCursor,
+			direction: 'backward',
+		});
+		expect(previous.data).toStrictEqual([{ seq: 94999 }, { seq: 95000 }]);
+		const backward = postgres
+			? `${select} WHERE ROW(events.score, events.seq) < ROW($1, $2) ORDER BY events.score DESC NULLS FIRST, events.seq DESC NULLS FIRST LIMIT 3`
+			: `${select} WHERE ("events"."score", "events"."seq") < ($1, $2) ORDER BY "events"."score" DESC NULLS FIRST, "events"."seq" DESC NULLS FIRST LIMIT 3`;
+		expect(receipt.mock.calls).toStrictEqual([
+			[backward, postgres ? [1, 95001] : [1n, 95001n]],
+		]);
+
+		receipt.mockClear();
+		reorder = true;
+		const changedOrder = await read
+			.where(gte('seq', 94990))
+			.cursorPaginate({ limit: 2, cursor: seed.nextCursor });
+		expect(changedOrder.data).toStrictEqual([{ seq: 95001 }, { seq: 95002 }]);
+		const afterHook = postgres
+			? 'SELECT events.seq, CAST(events.seq AS text) AS __dbsp_cursor_0, CAST(events.score AS text) AS __dbsp_cursor_1 FROM pg_temp.events WHERE events.seq >= $1 AND ROW(events.seq, events.score) > ROW($2, $3) ORDER BY events.seq ASC NULLS LAST, events.score ASC NULLS LAST LIMIT 3'
+			: 'SELECT "events"."seq" AS "__dbsp_cursor_0", "events"."score" AS "__dbsp_cursor_1", "events"."seq" FROM "main"."events" WHERE "events"."seq" >= $1 AND ("events"."seq", "events"."score") > ($2, $3) ORDER BY "events"."seq" ASC NULLS LAST, "events"."score" ASC NULLS LAST LIMIT 3';
+		expect(receipt.mock.calls).toStrictEqual([
+			[afterHook, postgres ? [94990, 95000, 1] : [94990n, 95000n, 1n]],
+		]);
+		reorder = false;
+		pgQueries.mockClear();
+		liteStatements.mockClear();
+		await expect(
+			read.cursorPaginate({
+				limit: 2,
+				cursor: Buffer.from('{"score":1}').toString('base64'),
+			}),
+		).rejects.toThrow("cursor is missing ordered key 'seq'");
+		expect(pgQueries).not.toHaveBeenCalled();
+		expect(liteStatements).not.toHaveBeenCalled();
+		const nullBoundary = await orm
+			.select('events')
+			.columns(['seq'])
+			.orderBy('score')
+			.orderBy('seq', 'asc', { nulls: 'first' })
+			.cursorPaginate({
+				limit: 2,
+				cursor: Buffer.from('{"score":1,"seq":null}').toString('base64'),
+			});
+		expect(nullBoundary.data).toStrictEqual([{ seq: 1 }, { seq: 2 }]);
+	}
+});
+
 it('counts SQLite read shapes and resumes cursors with database values like PostgreSQL', async () => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const definition = schema(
@@ -709,6 +866,18 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 				{ id: 3, position: 3n },
 				{ id: 4, position: 4n },
 				{ id: 5, position: 5n },
+			]);
+			const { sql: collatedSql, parameters: collatedBounds } =
+				compile.mock.results.at(-1)!.value;
+			expect([collatedSql, collatedBounds]).toStrictEqual([
+				[
+					'SELECT "__dbsp_page".* FROM (SELECT "posts"."label" AS "__dbsp_cursor_0", "posts"."id" AS "__dbsp_cursor_1",',
+					'"posts"."id", "row_number"() OVER (ORDER BY "posts"."id" ASC NULLS LAST) AS "position"',
+					'FROM "main"."posts" WHERE "posts"."kept" = $1 AND "posts"."id" <= $2) AS "__dbsp_page"',
+					'WHERE ("__dbsp_page"."__dbsp_cursor_0", "__dbsp_page"."__dbsp_cursor_1") > ($3, $4)',
+					'ORDER BY "__dbsp_page"."__dbsp_cursor_0" ASC NULLS LAST, "__dbsp_page"."__dbsp_cursor_1" ASC NULLS LAST LIMIT 4',
+				].join(' '),
+				[1n, 5n, 'a', 2n],
 			]);
 		}
 		await orm

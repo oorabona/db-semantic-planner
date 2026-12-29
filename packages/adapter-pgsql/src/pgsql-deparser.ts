@@ -51,6 +51,7 @@ import type {
 	String as PgString,
 	RangeVar,
 	ResTarget,
+	RowExpr,
 	SelectStmt,
 	SortBy,
 	SubLink,
@@ -75,6 +76,7 @@ interface SqlPrinter {
 	readonly membershipSubquery?: true;
 	readonly numericBooleans?: true;
 	readonly leftAssociatedSets?: true;
+	readonly implicitRowParentheses?: true;
 }
 
 const postgresPrinter: SqlPrinter = {
@@ -92,6 +94,7 @@ const sqlitePrinter: SqlPrinter = {
 	membershipSubquery: true,
 	numericBooleans: true,
 	leftAssociatedSets: true,
+	implicitRowParentheses: true,
 };
 
 export function deparse(node: Node): string {
@@ -137,8 +140,14 @@ function deparseNode(node: Node, printer: SqlPrinter): string {
 			return deparseBoolExpr(inner as BoolExpr, printer);
 		case 'FuncCall':
 			return deparseFuncCall(inner as FuncCall, printer);
-		case 'RowExpr':
-			return `ROW(${((inner as { args?: Node[] }).args ?? []).map(printer.node).join(', ')})`;
+		case 'RowExpr': {
+			const { args = [], row_format } = inner as RowExpr;
+			const prefix =
+				printer.implicitRowParentheses && row_format === 'COERCE_IMPLICIT_CAST'
+					? ''
+					: 'ROW';
+			return `${prefix}(${args.map(printer.node).join(', ')})`;
+		}
 		case 'CoalesceExpr':
 			return deparseCoalesceExpr(inner as CoalesceExpr, printer);
 		case 'NullIfExpr':

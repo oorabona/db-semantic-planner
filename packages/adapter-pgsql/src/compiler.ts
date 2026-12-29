@@ -746,7 +746,37 @@ export function compileCursorSeek(
 		right: Node,
 	) => Node = (operator, { column }, right) =>
 		binaryExpr(operator, column, right),
+	hasNativeComparison: (key: CursorOrder) => boolean = () => true,
 ): Node {
+	const ascending = keys[0]?.asc;
+	if (
+		keys.length > 1 &&
+		keys.every(
+			(key) =>
+				key.asc === ascending &&
+				!key.nullable &&
+				Object.hasOwn(boundary, key.slot.key) &&
+				boundary[key.slot.key] !== null &&
+				hasNativeComparison(key),
+		)
+	) {
+		return binaryExpr(
+			ascending ? '>' : '<',
+			{
+				RowExpr: {
+					args: keys.map(({ column }) => column),
+					row_format: 'COERCE_IMPLICIT_CAST',
+				},
+			},
+			{
+				RowExpr: {
+					args: keys.map((key) => bind(boundary[key.slot.key]!, key)),
+					row_format: 'COERCE_IMPLICIT_CAST',
+				},
+			},
+		);
+	}
+
 	const terms = keys.map((key) => {
 		const { slot, column, asc, nullsFirst, nullable } = key;
 		if (!Object.hasOwn(boundary, slot.key)) {
