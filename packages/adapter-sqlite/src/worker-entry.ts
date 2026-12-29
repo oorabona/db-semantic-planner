@@ -14,8 +14,8 @@ if (!port) throw new Error('The SQLite worker entry requires a parent port.');
 
 const send = (reply: SqliteReply) => port.postMessage(reply);
 
-function initialize(path: string): SqliteNative {
-	const database = openNativeDatabase(path, 250);
+function initialize(path: string, libraries: readonly string[]): SqliteNative {
+	const database = openNativeDatabase(path, 250, libraries);
 	try {
 		const native = new SqliteNative(database, true);
 		native.checkRoot();
@@ -36,7 +36,7 @@ function initialize(path: string): SqliteNative {
 }
 
 try {
-	const native = initialize(workerData.path);
+	const native = initialize(workerData.path, workerData.libraries);
 	port.on('message', async ({ id, command, args }: SqliteRequest) => {
 		try {
 			const value = await invokeSqliteCommand(native, command, args);

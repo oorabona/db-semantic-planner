@@ -486,6 +486,7 @@ export const sqliteCompilerDialect: CompilerDialect = {
 				case 'float':
 					return typedIncludeCell(value, 'real', value);
 				case 'bytes':
+				case 'vector':
 					return typedIncludeCell(value, 'blob', funcCall('hex', [value]));
 				default:
 					return value;

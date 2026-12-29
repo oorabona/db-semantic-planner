@@ -4,6 +4,7 @@ import type {
 	StatementSync,
 } from 'node:sqlite';
 import { SqliteConnectionCleanupError } from './driver-errors.js';
+import { prepareSqliteStatement } from './metadata-statement.js';
 import { checkSqliteWildcard, type SqliteWildcardGuard } from './read.js';
 import type { SqliteValue } from './values/encode.js';
 
@@ -13,6 +14,7 @@ export interface SqliteStreamRequest {
 	readonly sql: string;
 	readonly parameters: Record<string, SqliteValue>;
 	readonly wildcardGuard?: SqliteWildcardGuard;
+	readonly usesVectorDistances?: true;
 	readonly cancellation: Int32Array;
 }
 
@@ -35,7 +37,11 @@ export function prepareNativeStream(
 	database: DatabaseSync,
 	request: SqliteStreamRequest,
 ) {
-	const statement = database.prepare(request.sql);
+	const statement = prepareSqliteStatement(
+		database,
+		request.sql,
+		request.usesVectorDistances,
+	);
 	assertNativeStreamClose(statement);
 	try {
 		statement.setReadBigInts(true);

@@ -1,7 +1,10 @@
 import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { SqliteConnectionCleanupError } from './driver-errors.js';
-import { prepareSqliteMetadata } from './metadata-statement.js';
+import {
+	prepareSqliteMetadata,
+	prepareSqliteStatement,
+} from './metadata-statement.js';
 import {
 	readSqliteRows,
 	type SqlitePositionalRows,
@@ -24,13 +27,18 @@ type SqliteSingleStatement = { readonly sql: string } & (
 			readonly describe?: true;
 	  }
 	| { readonly kind: 'ddl' }
-	| { readonly kind: 'plan'; readonly parameters: Record<string, SqliteValue> }
+	| {
+			readonly kind: 'plan';
+			readonly parameters: Record<string, SqliteValue>;
+			readonly usesVectorDistances?: true;
+	  }
 	| {
 			readonly kind: 'compiled';
 			readonly parameters: Record<string, SqliteValue>;
 			readonly rows: boolean;
 			readonly savepoint?: true;
 			readonly wildcardGuard?: SqliteWildcardGuard;
+			readonly usesVectorDistances?: true;
 	  }
 );
 
@@ -97,13 +105,21 @@ function stepStatement(
 		return { kind: 'count', count: 0 };
 	}
 	if (request.kind === 'plan') {
-		const statement = prepareSqliteMetadata(database, request.sql);
+		const statement = prepareSqliteMetadata(
+			database,
+			request.sql,
+			request.usesVectorDistances,
+		);
 		return { kind: 'rows', rows: statement.all(request.parameters) };
 	}
 	const rawTailError = 'SQLite raw SQL accepts one statement at a time.';
 	if (request.kind === 'raw' && configurationHasStatementTail(request.sql))
 		throw new Error(rawTailError);
-	const statement = database.prepare(request.sql);
+	const statement = prepareSqliteStatement(
+		database,
+		request.sql,
+		request.kind === 'compiled' && request.usesVectorDistances,
+	);
 	if (request.kind === 'raw') {
 		const source = statement.sourceSQL;
 		if (

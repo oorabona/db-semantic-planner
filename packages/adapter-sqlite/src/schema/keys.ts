@@ -50,6 +50,8 @@ export function keyColumnProblem(
 	const type = classifySqliteColumn(column);
 	if (type.kind === 'json' || type.kind === 'jsonb')
 		return 'A JSON or JSONB column does not have portable key equality. Use a scalar column as the key.';
+	if (type.kind === 'vector')
+		return 'A vector column does not have typed key equality. Use a scalar column as the key.';
 	if (type.kind === 'decimal' && type.scale === undefined)
 		return 'A decimal key needs a declared scale. Declare a scale such as numeric(12,2).';
 	const reason =

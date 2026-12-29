@@ -32,6 +32,109 @@ const id = { type: 'integer', primaryKey: true } as const;
 const initialSchema = schema({ employees: { id, name: 'text' } });
 const initial = { schema: initialSchema };
 
+const vectorProgram = (dimensions: number) => ({
+	schema: schema({
+		vectors: {
+			id: { type: 'integer', primaryKey: true },
+			embedding: {
+				type: 'json',
+				dbType: `vector(${dimensions})`,
+				nullable: true,
+			},
+		},
+	}),
+});
+
+it('preserves rows when SQLite cannot add the missing vector storage guard', async (test) => {
+	const database = fixture(test, { empty: true });
+	database.exec(`
+		CREATE TABLE vectors (
+			id INT NOT NULL, embedding vector_blob(2), PRIMARY KEY (id),
+			CONSTRAINT "dbsp_id_type" CHECK ("id" IS NULL OR (typeof("id") = 'integer' AND "id" BETWEEN -2147483648 AND 2147483647))
+		);
+		INSERT INTO vectors VALUES (1, 'unguarded');
+	`);
+	const program = vectorProgram(2);
+	const observed = introspect(database);
+	expect(observed.tables.get('vectors')?.columns[1]).toMatchObject({
+		originalDbType: 'vector(2)',
+	});
+	const check = await migrateSqlite(database, program, { mode: 'check' });
+	expect(check).toMatchObject({
+		kind: 'would-apply',
+		steps: [{ kind: 'rebuild_table', table: 'vectors' }],
+	});
+	const original = database
+		.prepare("SELECT sql FROM sqlite_schema WHERE name = 'vectors'")
+		.get();
+	await expect(migrateSqlite(database, program)).rejects.toThrow(
+		'CHECK constraint failed: dbsp_embedding_type',
+	);
+	expect(
+		database
+			.prepare("SELECT sql FROM sqlite_schema WHERE name = 'vectors'")
+			.get(),
+	).toStrictEqual(original);
+	expect(database.prepare('SELECT id, embedding FROM vectors').all()).toEqual([
+		{ id: 1, embedding: 'unguarded' },
+	]);
+	database.exec("UPDATE vectors SET embedding = X'0000803F000000BF'");
+	await expect(migrateSqlite(database, program)).resolves.toMatchObject({
+		kind: 'applied',
+	});
+	expect(
+		database.prepare('SELECT id, hex(embedding) AS bytes FROM vectors').all(),
+	).toEqual([{ id: 1, bytes: '0000803F000000BF' }]);
+	expect(() =>
+		database.exec("INSERT INTO vectors VALUES (2, X'0000803F')"),
+	).toThrow('CHECK constraint failed: dbsp_embedding_type');
+});
+
+it.each(['direct', 'worker'] as const)(
+	'rolls back a SQLite vector width change with incompatible rows through the %s connection',
+	async (mode) => {
+		const { database, target, migrate, adapter } = await migrationFixture(
+			{ onTestFinished },
+			mode,
+			{ empty: true },
+		);
+		const original = vectorProgram(2);
+		await migrate(target, original);
+		const orm = createOrm({ schema: original.schema, adapter: adapter() });
+		await orm
+			.insert('vectors')
+			.values({ id: 1, embedding: [1, -0.5] })
+			.execute();
+		const changed = vectorProgram(3);
+		await expect(migrate(target, changed)).rejects.toThrow(
+			'CHECK constraint failed: dbsp_embedding_type',
+		);
+		expect(database.prepare('PRAGMA table_xinfo(vectors)').all()[1]?.type).toBe(
+			'vector_blob(2)',
+		);
+		expect(await orm.select('vectors').all()).toStrictEqual([
+			{ id: 1, embedding: [1, -0.5] },
+		]);
+	},
+);
+
+it('refuses adding a declared vector to a STRICT SQLite table', async (test) => {
+	const database = fixture(test, { empty: true });
+	database.exec(
+		'CREATE TABLE vectors (id INT NOT NULL PRIMARY KEY) STRICT; INSERT INTO vectors VALUES (1);',
+	);
+	await expect(migrateSqlite(database, vectorProgram(2))).rejects.toThrow(
+		/STRICT/i,
+	);
+	expect(database.prepare('SELECT id FROM vectors').all()).toEqual([{ id: 1 }]);
+	expect(
+		database
+			.prepare('PRAGMA table_xinfo(vectors)')
+			.all()
+			.map(({ name }) => name),
+	).toStrictEqual(['id']);
+});
+
 function fixture(
 	test: Pick<TestContext, 'onTestFinished'>,
 	options: {

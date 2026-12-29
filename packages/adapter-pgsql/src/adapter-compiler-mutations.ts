@@ -745,7 +745,9 @@ function getColumnTypes(
 				columnIR.originalDbTypeSchema === undefined &&
 				!isDeclaredEnumType(columnIR) &&
 				splitQualifiedIdentifier(splitDbType(renderedType).base) === null;
-			const describeAssignment = jsonArrayDisposition(columnIR) === 'describe';
+			const describeAssignment =
+				!deps.compilerDialect?.encodesAssignment?.(columnIR) &&
+				jsonArrayDisposition(columnIR) === 'describe';
 			result[physicalName] = {
 				logicalTable: tableName,
 				logicalColumn: col,
@@ -1939,6 +1941,18 @@ export function compileBatchUpdate(
 
 	const matchColumnSet = new Set(matchColumns);
 	const prepare = mutationValuePreparer(deps, intent.table, 'update');
+	const encode = deps.compilerDialect?.encodesAssignment;
+	const dialectEncoded =
+		compileRange && encode
+			? new Set(
+					deps.model
+						.getTable(intent.table)
+						?.columns.filter(
+							(column) => allColumns.includes(column.name) && encode(column),
+						)
+						.map(({ name }) => name),
+				)
+			: undefined;
 	const serializedArrays = new Map<number, Uint8Array>();
 	// Build the row-major values matrix: each cell is read once, checked, and
 	// that same value is transposed. A bare array in a json assignment column
@@ -1956,12 +1970,19 @@ export function compileBatchUpdate(
 							issuedValueMark(row, FLUENT_BATCH_ROW_IDENTITY) === true
 						? fluentBatchAssignment(read)
 						: read;
-			assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
-				unnestElementType(
-					declaredMutationColumn(deps, intent.table, col),
-					columnTypes,
-				),
-			);
+			if (
+				!(
+					Array.isArray(cell) &&
+					!matchColumnSet.has(col) &&
+					dialectEncoded?.has(col)
+				)
+			)
+				assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
+					unnestElementType(
+						declaredMutationColumn(deps, intent.table, col),
+						columnTypes,
+					),
+				);
 			if (
 				Array.isArray(read) &&
 				typeof cell === 'string' &&
@@ -2614,6 +2635,7 @@ function transposedJsonAssignments(
 		if (
 			columns.includes(column.name) &&
 			(column.type === 'json' || column.type === 'jsonb') &&
+			!deps.compilerDialect?.encodesAssignment?.(column) &&
 			jsonArrayDisposition(column) === 'describe'
 		) {
 			assignments ??= new Map();

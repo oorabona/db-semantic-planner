@@ -844,6 +844,98 @@ rebuild under application schema management. For a page and a total from the
 same snapshot during concurrent writes, run the pagination inside a read
 transaction.
 
+## Search by vector distance
+
+Install `sqlite-vec` for the platform running your application. Pass its
+absolute library path to `createSqliteAdapter()` to load the library when the
+worker opens the database. Supply the complete filename, since SQLite may append
+a platform-specific suffix when looking up a library. The worker disables
+extension loading before it runs application SQL. A borrowed `DatabaseSync`
+uses the caller's setup. Create that connection with `allowExtension: true`,
+load the library, then call
+`enableLoadExtension(false)` before passing it to the adapter.
+
+Declare an embedding as `{ type: 'json', dbType: 'vector(384)' }`. The width
+can be 1 to 16,000. SQLite stores little-endian float32 values in a BLOB with a
+class and width check. This declaration requires an ordinary SQLite table.
+Schema generation, migrations and typed storage work without loading
+sqlite-vec. Typed writes take dense numeric arrays of the declared length with
+finite float32 values. Typed reads return number arrays, with `null` for SQL
+`NULL`. Schema inference uses the existing JSON type. Supply finite float32
+values when writing BLOBs through native SQL. Use `values()` for multiple
+vectors supplied by the application.
+
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, l2Distance, migrateSqlite } from '@dbsp/adapter-sqlite';
+import { getLoadablePath } from 'sqlite-vec';
+
+const adapter = createSqliteAdapter(':memory:', { extensions: [getLoadablePath()] });
+try {
+  const definition = schema({ documents: {
+    id: { type: 'integer', primaryKey: true },
+    embedding: { type: 'json', dbType: 'vector(2)' },
+  } });
+  await migrateSqlite(adapter, { schema: definition });
+  const orm = createOrm({ schema: definition, adapter });
+  await orm.insert('documents').values([
+    { id: 1, embedding: [1, 0] },
+    { id: 2, embedding: [1, 1] },
+  ]).execute();
+  const rows = await orm.select('documents')
+    .columns(['id', l2Distance('embedding', [1, 0]).as('distance')])
+    .orderBy('distance', 'asc')
+    .orderBy('id')
+    .limit(2)
+    .all();
+  console.log(JSON.stringify(rows)); // [{"id":1,"distance":0},{"id":2,"distance":1}]
+} finally {
+  await adapter.close();
+}
+```
+
+| Helper | Score | Order by score |
+| --- | --- | --- |
+| `l2Distance()` | Euclidean distance | Ascending |
+| `rawDistance()` | Cosine distance | Ascending |
+| `cosineDistance()` | Cosine similarity | Descending |
+
+Use the helpers to select scores in a standalone read without grouping or
+aggregates. Sort by score in reads without `DISTINCT` or `DISTINCT ON`, and use
+a declared scalar column as a cursor key. Sort by the projected alias to reuse
+its score. The normal expression return type applies to the score alias. A
+missing vector or an undefined cosine score returns SQL `NULL`. The cosine
+norm calculation in float32 can underflow or overflow, which can make a native
+cosine score undefined or change the ordering even when the score is finite.
+`NULLS LAST` sorts missing and undefined scores after defined scores. SQLite
+with sqlite-vec 0.1.9 rejects the PostgreSQL `innerProduct()` helper. Use native
+SQL for `vec0` lifecycle and queries.
+
+One exact L2 comparison on an AMD EPYC 9V74 host used the same deterministic
+100,000 384-coordinate float32 vectors in both databases. It selected 20 rows
+and broke ties by `id`. SQLite used a warm temporary file and an owned worker.
+PostgreSQL used a warm temporary table and one local backend with parallel
+query and JIT disabled. The timings are median typed query times over seven
+runs after two warmups, including result decoding and SQLite worker transport.
+
+| Node.js | SQLite 3.54.1 with sqlite-vec 0.1.9 | PostgreSQL 18.7 with pgvector 0.8.7 |
+| --- | ---: | ---: |
+| 24.22.3 | 131 ms | 101 ms |
+| 26.15.1 | 160 ms | 93 ms |
+
+Both plans scanned the rows and sorted the candidates. The 20 ordered IDs
+matched exactly and the largest paired distance difference was `0.0000054`.
+To reproduce the inputs, number rows from 1 to 100,000 and coordinates from
+1 to 384, and use row 100,001 as the query vector.
+
+```js
+function coordinate(row, dimension) {
+  const first = row * (dimension + 51) * 131 % 104729;
+  const second = (row * row + dimension * dimension * 619) % 130363;
+  return ((row * 65537 + dimension * 17 + first + second) % 8191 - 4095) / 4096;
+}
+```
+
 ## Page a read
 
 Use `paginate()` when the caller needs the total. It reads the requested page

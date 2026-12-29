@@ -1,6 +1,7 @@
 import type { ColumnIR, EnumIR } from '@dbsp/types';
 import type { SqliteColumnType } from '../values/column-type.js';
 import { validSqliteEnum } from '../values/enum.js';
+import { vectorDimensions } from '../values/vector.js';
 import {
 	type ObservedCheck,
 	quoteIdentifier,
@@ -86,6 +87,11 @@ export function columnStorage(type: SqliteColumnType, name: string): Storage {
 			);
 		case 'bytes':
 			return guarded('BLOB', is('blob'));
+		case 'vector':
+			return guarded(
+				`vector_blob(${type.dimensions})`,
+				`${is('blob')} AND length(${column}) = ${type.dimensions * 4}`,
+			);
 		case 'decimal':
 			return text(
 				type.precision === undefined
@@ -148,6 +154,9 @@ export function readColumnType(declared: string): ReadType | undefined {
 	// inside a comment retained in the declared type of these encodings.
 	if (name.includes('int')) return undefined;
 	const modifiers = name.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, ' ');
+	const dimensions = vectorDimensions(modifiers, true);
+	if (dimensions !== undefined)
+		return { type: 'json', originalDbType: `vector(${dimensions})` };
 	const varchar = /^varchar\s*\(\s*(?:\+\s*)?(\d+)\s*\)$/.exec(modifiers);
 	if (varchar)
 		return { type: 'string', originalDbType: `varchar(${varchar[1]})` };

@@ -4,6 +4,7 @@ import {
 	type SqliteColumnType,
 } from '../values/column-type.js';
 import { encodeInteger, encodeSqliteValue } from '../values/encode.js';
+import { decodeSqliteVector } from '../values/vector.js';
 import {
 	exactRealDefault,
 	readExactRealDefault,
@@ -23,6 +24,14 @@ const LOCAL_NOW = "strftime('%Y-%m-%dT%H:%M:%f000','now','localtime')";
 const UUID_V4 =
 	"lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)),2) || '-' || substr('89ab', 1+(random()&3), 1) || substr(hex(randomblob(2)),2) || '-' || hex(randomblob(6)))";
 
+function vectorBlobDefault(literal: unknown, dimensions: number) {
+	if (
+		literal instanceof Uint8Array &&
+		decodeSqliteVector(literal, dimensions) !== undefined
+	)
+		return `X'${Buffer.from(literal).toString('hex')}'`;
+}
+
 export function readDefault(
 	sql: string,
 	type: SqliteColumnType,
@@ -37,6 +46,11 @@ export function readDefault(
 		const value = readExactRealDefault(sql);
 		if (value !== undefined) return value;
 	}
+	if (type.kind === 'vector') {
+		const literal = keyDefaultLiteral(sql);
+		if (literal === null) return { sql: 'NULL' };
+		return { sql: vectorBlobDefault(literal, type.dimensions) ?? sql };
+	}
 	return { sql };
 }
 
@@ -47,7 +61,23 @@ export function renderDefault(
 	const value = column.default;
 	const explicitSql =
 		typeof value === 'object' && value !== null && 'sql' in value;
-	if (classifySqliteColumn(column).kind === 'enum') {
+	const type = classifySqliteColumn(column);
+	if (type.kind === 'vector') {
+		const literal =
+			explicitSql && typeof value.sql === 'string'
+				? keyDefaultLiteral(value.sql)
+				: value;
+		if (literal === null && nullable) return 'NULL';
+		const blob = explicitSql
+			? vectorBlobDefault(literal, type.dimensions)
+			: undefined;
+		if (blob !== undefined) return blob;
+		if (literal === null || explicitSql)
+			throw new TypeError(
+				'Use a fixed vector default, or NULL for a nullable vector column.',
+			);
+	}
+	if (type.kind === 'enum') {
 		const label =
 			explicitSql && typeof value.sql === 'string'
 				? keyDefaultLiteral(value.sql)

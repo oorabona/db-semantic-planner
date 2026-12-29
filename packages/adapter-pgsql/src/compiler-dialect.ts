@@ -51,6 +51,8 @@ export interface CompilerDialect {
 	readonly foldIdentifier?: (identifier: string) => string;
 	/** The declaring model for a dialect's compilation view. */
 	readonly readModelIdentity?: (model: ModelIR) => ModelIR;
+	/** The adapter encodes assignments to this column for its own driver. */
+	readonly encodesAssignment?: (column: ColumnIR) => boolean;
 	/** A dialect may place private cells and apply the seek after lowering its read. */
 	readonly cursor?: {
 		readonly localDeclaration?: (

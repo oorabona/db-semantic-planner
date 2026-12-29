@@ -106,9 +106,12 @@ interface BorrowedSqliteAdapterOptions {
 	readonly onEmptyResultColumns?: EmptyResultColumnsObserver;
 }
 
-interface OwnedSqliteAdapterOptions extends BorrowedSqliteAdapterOptions {
+export interface OwnedSqliteAdapterOptions
+	extends BorrowedSqliteAdapterOptions {
 	/** Open an existing file without creating a database. */
 	readonly existingOnly?: boolean;
+	/** Absolute paths to trusted native libraries loaded during worker startup. */
+	readonly extensions?: readonly string[];
 }
 
 const capabilities: AdapterCapabilities = {
@@ -527,6 +530,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				rows: prepared.projection !== undefined,
 				...(prepared.savepoint && { savepoint: true }),
 				...(wildcardGuard && { wildcardGuard }),
+				...(prepared.projection?.usesVectorDistances && {
+					usesVectorDistances: true,
+				}),
 			};
 		}
 		const execution = connection.runStatement<T>(
@@ -600,6 +606,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				sql: query.sql,
 				parameters: prepared.parameters,
 				...(wildcardGuard && { wildcardGuard }),
+				...(prepared.projection.usesVectorDistances && {
+					usesVectorDistances: true,
+				}),
 			},
 			prepared.projection,
 			prepared.lockTable,
@@ -666,6 +675,9 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				kind: 'plan',
 				sql: `EXPLAIN QUERY PLAN ${query.sql}`,
 				parameters: prepared.parameters,
+				...(prepared.projection?.usesVectorDistances && {
+					usesVectorDistances: true,
+				}),
 			},
 		);
 		return format === 'json'
@@ -860,7 +872,11 @@ export function createSqliteAdapter<DB = unknown>(
 	database: DatabaseSync | string,
 	options?: OwnedSqliteAdapterOptions,
 ): ConnectedSqliteAdapter<DB> | OwnedSqliteAdapter<DB> {
-	if (typeof database !== 'string')
+	if (typeof database !== 'string') {
+		if (options?.extensions !== undefined)
+			throw new TypeError(
+				'Load SQLite extensions on the borrowed connection before passing it to the adapter.',
+			);
 		return new SqliteAdapter<DB>(
 			borrowSqliteConnection(database),
 			undefined,
@@ -868,8 +884,9 @@ export function createSqliteAdapter<DB = unknown>(
 			true,
 			options?.onEmptyResultColumns,
 		);
+	}
 	const connection = new SqliteConnection(
-		new SqliteWorkerPort(database, options?.existingOnly),
+		new SqliteWorkerPort(database, options?.extensions, options?.existingOnly),
 	);
 	const adapter = Object.assign(
 		new SqliteAdapter<DB>(

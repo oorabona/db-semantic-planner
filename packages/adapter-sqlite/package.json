@@ -30,6 +30,7 @@
 	},
 	"devDependencies": {
 		"@types/node": "catalog:",
+		"sqlite-vec": "catalog:",
 		"tsup": "catalog:",
 		"typescript": "catalog:",
 		"vitest": "catalog:"

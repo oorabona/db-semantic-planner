@@ -9,6 +9,7 @@ import {
 import { isFts5Function } from './fts5.js';
 import { jsonAssembly } from './json-assembly.js';
 import { isSqliteListOperator } from './json-predicates.js';
+import { isVectorDistanceFunction } from './vector-distance.js';
 
 function registerBoundCast(node: unknown, casts: WeakSet<object>): void {
 	if (
@@ -29,6 +30,7 @@ export function checkSqliteExpressions(
 	intent: unknown,
 	isQuery = false,
 	fts5Read = false,
+	vectorRead = false,
 ): boolean {
 	let usesFts5 = false;
 	const listCasts = new WeakSet<object>();
@@ -62,6 +64,20 @@ export function checkSqliteExpressions(
 			);
 		}
 		const name = read('name');
+		if (operator === '<#>')
+			throw new InvalidOperationError(
+				'innerProduct()',
+				'sqlite-vec 0.1.9 has no native inner-product distance. Use a supported metric or compute the score in your application.',
+			);
+		if (
+			!vectorRead &&
+			(kind === 'customFn' || kind === 'call') &&
+			isVectorDistanceFunction(name)
+		)
+			throw new InvalidOperationError(
+				'SQLite vector distance',
+				'Project or order by the distance in a standalone typed read.',
+			);
 		if (operator === '@@@')
 			throw new InvalidOperationError(
 				'fullTextSearch()',
