@@ -2809,14 +2809,15 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		);
 		const options = this.nqlBundleCompileOptions();
 		for (const step of steps) {
-			if (step.kind === 'unplannedRead') continue;
 			const snapshot = step.kind === 'query' && step.snapshot === true;
 			if (step.final || snapshot || step.kind === 'mutation') {
 				adapter.preflightNqlProgramStep(
 					createNqlStatementBundle(
 						step.kind === 'mutation'
 							? { mutation: step.intent }
-							: { query: step.intent },
+							: step.kind === 'query'
+								? { query: step.intent }
+								: unplannedReadStatement(step.intent),
 						prior,
 						captures,
 						bundle,

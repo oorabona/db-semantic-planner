@@ -48,6 +48,7 @@ import {
 } from './connection.js';
 import { sqliteNqlCtes } from './nql-bindings.js';
 import {
+	isNqlBindingWrite,
 	prepareSqliteNqlBundle,
 	validateSqliteNqlProgram,
 } from './nql-read.js';
@@ -59,14 +60,23 @@ import {
 	prepareSqliteNqlSetSources,
 	requireSqliteModel,
 } from './query.js';
-import { type SqliteReadProjection, sqliteWildcardGuard } from './read.js';
+import {
+	captureSqliteMutationProjection,
+	type SqliteReadProjection,
+	sqliteWildcardGuard,
+} from './read.js';
 import { refuseSqliteSchema } from './refusals.js';
 import { unsupportedSqliteSchemaFeatures } from './schema/feature-admission.js';
 import { compileSqliteSetOperation } from './set-operations.js';
 import { streamSqliteRows, validateSqliteStreamOptions } from './stream.js';
 import type { SqliteValue } from './values/encode.js';
 import { SqliteWorkerPort } from './worker-port.js';
-import { compileSqliteWrite, preflightSqliteNqlWrite } from './write.js';
+import {
+	compileSqliteWrite,
+	preflightSqliteNqlWrite,
+	type SqliteWriteScope,
+	sqliteNqlSelectWrite,
+} from './write.js';
 
 type BoundStatement = {
 	readonly kind: 'read' | 'write';
@@ -76,6 +86,7 @@ type BoundStatement = {
 	readonly lockTable?: string;
 	readonly atomicWrite?: true;
 	readonly savepoint?: true;
+	readonly mixedInsert?: ReturnType<typeof compileSqliteWrite>['mixedInsert'];
 };
 
 const capabilities: AdapterCapabilities = {
@@ -228,6 +239,15 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			return;
 		}
 		const ctes = sqliteNqlCtes(bundle, requireSqliteModel(options));
+		if (isNqlBindingWrite(mutation)) {
+			const write = sqliteNqlSelectWrite(
+				mutation,
+				ctes,
+				bundle.bindingOutputSchemas?.get(mutation.source),
+			);
+			compileSqliteWrite(write, options, { nqlSource: true });
+			return;
+		}
 		preflightSqliteNqlWrite(mutation, options, ctes);
 	}
 
@@ -237,12 +257,23 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	): CompiledQuery<T> {
 		if (!('rootTable' in plan)) {
 			const bundle = prepareSqliteNqlBundle(plan);
-			if (bundle.mutation)
-				return this.compileWrite(
-					bundle.mutation,
-					options,
-					sqliteNqlCtes(bundle, requireSqliteModel(options)),
-				) as CompiledQuery<T>;
+			if (bundle.mutation) {
+				const { mutation } = bundle;
+				const ctes = sqliteNqlCtes(bundle, requireSqliteModel(options));
+				if (isNqlBindingWrite(mutation)) {
+					const write = sqliteNqlSelectWrite(
+						mutation,
+						ctes,
+						bundle.bindingOutputSchemas?.get(mutation.source),
+					);
+					return this.compileWrite(write, options, {
+						nqlSource: true,
+					}) as CompiledQuery<T>;
+				}
+				return this.compileWrite(mutation, options, {
+					ctes,
+				}) as CompiledQuery<T>;
+			}
 			return this.compileNql<T>(bundle, options);
 		}
 		const { query, projection, requiresWriter } = compileSqliteRead<T>(
@@ -318,9 +349,22 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 	private compileWrite(
 		intent: Parameters<typeof compileSqliteWrite>[0],
 		options?: CompileOptions,
-		ctes?: CteQueryIntent['ctes'],
+		scope?: SqliteWriteScope,
 	): CompiledQuery {
-		const { query, projection } = compileSqliteWrite(intent, options, ctes);
+		const { query, projection, mixedInsert } = compileSqliteWrite(
+			intent,
+			options,
+			scope,
+		);
+		if (mixedInsert) {
+			return this.capture(query, {
+				kind: 'write',
+				mixedInsert,
+				...(projection && {
+					projection: captureSqliteMutationProjection(projection),
+				}),
+			});
+		}
 		const singleInsert = intent.type === 'insert' && intent.values.length === 1;
 		return this.capture(query, {
 			kind: 'write',
@@ -406,11 +450,35 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 			return connection.execute(this.scope, () =>
 				deferredWrite('Execution of SQL compiled outside this adapter'),
 			);
-		const wildcardGuard =
-			prepared.projection && sqliteWildcardGuard(prepared.projection);
 		const producer = issuedValueMark(query, NQL_BINDING_PRODUCER) as
 			| NqlBindingProducer
 			| undefined;
+		const options = producer
+			? { ...prepared, bindingColumns: producer.schema.columns }
+			: prepared;
+		if (prepared.mixedInsert) {
+			let parameterIndex = 0;
+			const steps = prepared.mixedInsert.map(({ sql, parameterCount }) => {
+				const parameters: Record<string, SqliteValue> = {};
+				for (let index = 0; index < parameterCount; index++) {
+					const key = `$${++parameterIndex}`;
+					parameters[key] = prepared.parameters[key]!;
+				}
+				return { sql, parameters };
+			});
+			return connection.runStatement<T>(
+				this.scope,
+				{
+					kind: 'mixed-insert',
+					sql: query.sql,
+					steps,
+					...(prepared.projection && { projection: prepared.projection }),
+				},
+				options,
+			);
+		}
+		const wildcardGuard =
+			prepared.projection && sqliteWildcardGuard(prepared.projection);
 		return connection.runStatement<T>(
 			this.scope,
 			{
@@ -421,9 +489,7 @@ class SqliteAdapter<DB> implements Adapter<DB> {
 				...(prepared.savepoint && { savepoint: true }),
 				...(wildcardGuard && { wildcardGuard }),
 			},
-			producer
-				? { ...prepared, bindingColumns: producer.schema.columns }
-				: prepared,
+			options,
 		);
 	}
 

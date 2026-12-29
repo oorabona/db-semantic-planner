@@ -11147,7 +11147,7 @@ it('runs the portable frontier reads and a single insert through both public ORM
 		try {
 			await expect(
 				lite.nql`update employees set id = 4 where id = 3 | select id | bind written
-					written | select id | union all (employees | select id)`.all(),
+					insert into employees from employees | select id`.all(),
 			).rejects.toMatchObject({ issue: 2223 });
 			expect(prepare).not.toHaveBeenCalled();
 		} finally {
@@ -11185,7 +11185,7 @@ it('matches ordinary writes, returned rows and stored rows on both databases', a
 	const definition = schema({
 		departments: {
 			id,
-			label: { type: 'text', nullable: true, default: 'Seed' },
+			label: { type: 'text', nullable: true, default: 'Declared' },
 		},
 		employees: {
 			id,
@@ -11263,6 +11263,46 @@ it('matches ordinary writes, returned rows and stored rows on both databases', a
 			{ id: 13, label: null },
 		],
 	);
+	const mixedRows = [
+		{ id: 16, label: 'Seed' },
+		{ id: 14, label: null },
+		{ id: 15, label: 'Mixed' },
+	];
+	const mixed = (orm: typeof pg) =>
+		orm
+			.insert('departments')
+			.values([
+				{ id: 16 },
+				{ id: 14, label: undefined },
+				{ id: 15, label: 'Mixed' },
+			])
+			.returning(['id', 'label']);
+	const pgMixed = mixed(pg);
+	const liteMixed = mixed(lite);
+	expect(pgMixed.dump()).toMatchObject({
+		sql: 'INSERT INTO pg_temp.departments (id, label) VALUES ($1, DEFAULT), ($2, NULL), ($3, $4) RETURNING departments.id AS id, departments.label AS label',
+		params: [16, 14, 15, 'Mixed'],
+	});
+	const departmentOutputs =
+		' RETURNING "departments"."id" AS "id", "departments"."label" AS "label"';
+	expect(liteMixed.dump()).toMatchObject({
+		sql: [
+			'INSERT INTO "main"."departments" ("id") VALUES ($1)',
+			'INSERT INTO "main"."departments" ("id", "label") VALUES ($2, NULL)',
+			'INSERT INTO "main"."departments" ("id", "label") VALUES ($3, $4)',
+		]
+			.map((sql) => sql + departmentOutputs)
+			.join(';\n'),
+		params: [16n, 14n, 15n, 'Mixed'],
+	});
+	expect(
+		[...(await pgMixed.execute())].sort((left, right) => left.id - right.id),
+	).toStrictEqual([
+		{ id: 14, label: null },
+		{ id: 15, label: 'Mixed' },
+		{ id: 16, label: 'Seed' },
+	]);
+	expect(await liteMixed.execute()).toStrictEqual(mixedRows);
 	await compareRows(
 		(orm) =>
 			orm
@@ -11427,6 +11467,9 @@ it('matches ordinary writes, returned rows and stored rows on both databases', a
 			{ id: 11, label: 'Seed' },
 			{ id: 12, label: null },
 			{ id: 13, label: null },
+			{ id: 14, label: null },
+			{ id: 15, label: 'Mixed' },
+			{ id: 16, label: 'Seed' },
 			{ id: 20, label: 'Ops' },
 		]);
 		expect(await orm.select('employees').orderBy('id').all()).toStrictEqual([

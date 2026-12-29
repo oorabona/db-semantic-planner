@@ -1205,9 +1205,12 @@ try {
 ## Write rows
 
 Use the insert, update, delete and upsert builders with scalar assignments.
-Ask for declared columns with `.returning(...)`, or use `.affectedRows()`
-to count the rows changed by the statement. Returned rows have no guaranteed
-order. If the adapter cannot decode returned values, it rolls back that statement.
+Ask for declared columns with `.returning(...)`. For a write with `RETURNING`,
+`.affectedRows()` counts the returned rows. Without `RETURNING`, it counts
+native changes, summed across the statements of a mixed-field insert. A
+mixed-field insert with `RETURNING` yields rows in input order. Other writes
+use SQLite's native return order. If the adapter cannot decode returned values,
+it rolls back the write.
 Counted writes run in a statement savepoint on the connection that executes
 them. A one-row `.values()` insert without `RETURNING` uses SQLite's native
 statement rollback behavior. In a borrowed schema, an AFTER INSERT trigger
@@ -1216,6 +1219,15 @@ that raises `FAIL` can leave that row stored.
 The NQL tag supports inserts, updates, deletes and upserts. End a write with
 `| select` to return named columns. An ordered program runs in one transaction.
 Add `| bind name` to make the selected columns available to later statements.
+A final `WITH` or set read can use those bindings. To copy rows with `INSERT`
+or `UPSERT` from a binding, name the source columns as they appear in the
+destination. Omitted columns use the destination's defaults.
+
+A read binding followed by a single write can run as one SQL statement. On
+SQLite and PostgreSQL an `afterMutation` hook that throws after that statement
+commits rejects the NQL call with the write already stored. When the NQL program
+owns a transaction or runs inside a transaction, a hook error that propagates
+out of the transaction rolls it back.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';
@@ -1223,6 +1235,7 @@ import { createSqliteAdapter, migrateSqlite } from '@dbsp/adapter-sqlite';
 
 const definition = schema({
   employees: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+  archive: { written: { type: 'integer', primaryKey: true }, name: 'text' },
 });
 const adapter = createSqliteAdapter(':memory:');
 try {
@@ -1231,7 +1244,7 @@ try {
   const name = 'Ada';
   const rows = await orm.nql`
     insert into employees set id = ${1}, name = ${name} | select id as written, name | bind created
-    created | select written, name
+    insert into archive from created | select written, name
   `.all();
   console.log(rows); // [{ written: 1, name: 'Ada' }]
 } finally {
@@ -1261,13 +1274,42 @@ try {
 }
 ```
 
-Omit a field to use its default or let SQLite allocate a generated key. An
-explicitly present `undefined` is treated as SQL NULL. In a multi-row insert or
-upsert, give each row the same fields. To use different defaults, group rows by
-their field lists and write all groups in one transaction. This form uses one
-SQL statement for each group.
+Omitted fields use the live database defaults, including its rules for
+evaluating time defaults. Each database allocates and rolls back generated
+identities according to its own rules. Omit a generated key to allocate it in
+SQLite. For ordinary columns, a present `null` or `undefined` binds SQL NULL
+and follows the live constraint policy. A multi-row INSERT with the
+same fields uses one statement. A mixed-field INSERT uses ordered statements in
+one atomic write and one worker request. Its `.dump()` exposes those statements
+with the parameters in order. A table's `ON CONFLICT ROLLBACK` policy can end
+the surrounding transaction. For an immediate foreign key within a mixed
+insert, put the parent first or specify the same fields in every row.
 
-Upsert takes the columns of a declared primary or complete unique key. For
+```js
+import { createOrm, schema } from '@dbsp/core';
+import { createSqliteAdapter, migrateSqlite } from '@dbsp/adapter-sqlite';
+
+const definition = schema({ products: {
+  id: { type: 'integer', primaryKey: true },
+  name: 'text',
+  note: { type: 'text', nullable: true, default: 'New' },
+} });
+const adapter = createSqliteAdapter(':memory:');
+try {
+  await migrateSqlite(adapter, { schema: definition });
+  const orm = createOrm({ schema: definition, adapter });
+  const rows = await orm.insert('products').values([
+    { id: 2, name: 'Pear' },
+    { id: 1, name: 'Apple', note: null },
+  ]).returning(['id', 'name', 'note']).execute();
+  console.log(JSON.stringify(rows)); // [{"id":2,"name":"Pear","note":"New"},{"id":1,"name":"Apple","note":null}]
+} finally {
+  await adapter.close();
+}
+```
+
+Upsert takes the columns of a declared primary or complete unique key. Use the
+same fields in each upsert row. For
 multiple `doUpdate()` rows, supply distinct, non-null integer, text or UUID
 key tuples. Use one row per statement when changing a conflict key or a column
 referenced by a value-changing `ON UPDATE` action. Use `.transaction(callback,
@@ -1602,9 +1644,9 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
 | `.insert().values()` for one row | `INSERT INTO pg_temp.employees (…) VALUES (…)` | `INSERT INTO "main"."employees" (…) VALUES (…)` with typed assignments | Available for one explicit row |
-| All defaults, generated and optional fields | `DEFAULT VALUES` or omitted target fields | Omit columns from explicit assignments. Native `DEFAULT VALUES` for an entirely defaulted row | Partial |
+| All defaults, generated and optional fields | `DEFAULT VALUES` or omitted target fields | Omit columns from explicit assignments. Native SQL supports `DEFAULT VALUES` for an entirely defaulted row | Partial |
 | Insert SQL expressions | Expressions in VALUES with target coercion | `fn('now')` evaluates statement time for a timestamp assignment | Available for admitted expressions |
-| Multi-row insert | Multi-row VALUES or typed array batching | One native VALUES statement for rows that specify the same fields | Available |
+| Multi-row insert | Multi-row VALUES or typed array batching | One native VALUES statement for rows with the same fields. Mixed fields use live defaults. With `RETURNING`, mixed inserts yield rows in input order | Available |
 | `.returning()` and typed conversions | Top-level `RETURNING` with target names, expressions and row images | Declared columns with typed decoding. SQLite returns the row image before AFTER triggers | Available for declared columns |
 | `.returning({ matchInput: true })` | Input-aligned rows under validated identity rules | `DO NOTHING` can yield no row and raw RETURNING order is arbitrary. Prove input identity or run bounded writes inside one transaction | Refused |
 | `RETURNING` as the source of another statement | DML in `WITH` with exposed rows | SQLite rejects data-changing WITH. Typed staging within one writer transaction where the public contract permits it | Refused |
@@ -1680,8 +1722,8 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
 | NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles use the typed SQLite compiler for ordinary reads, sets, `WITH`, and scalar read bindings. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
-| NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar bindings and ordinary final reads in one writer transaction. | Available for scalar bindings |
-| NQL writes from query sources and composed final reads after a write | Compose a write from a source or return a `WITH` or set operation after a write | The tag refuses these forms before execution. | Refused |
+| NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar bindings, `INSERT` and `UPSERT` from a binding, and ordinary, `WITH`, or set results in one writer transaction. | Available for scalar bindings |
+| NQL writes directly from a declared table | Read a declared table when the source and target satisfy name and type checks | Use `SELECT` with a named projection, bind its output, and insert or upsert from that binding. | Available through a binding |
 
 ### Observability and execution
 
