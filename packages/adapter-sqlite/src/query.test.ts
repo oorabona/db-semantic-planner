@@ -1975,22 +1975,6 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				]),
 				'Use a declared-column predicate here',
 			],
-			[
-				read.where(exists('department', { where: lt('units', span) })),
-				'Use a declared-column predicate here',
-			],
-			[
-				read.where(
-					existsSubquery(
-						subquery('employees').where(
-							fn('lower', op('->>', exprRef('detail'), literal('label'))).eq(
-								'here',
-							),
-						),
-					),
-				),
-				'Apply any resulting filters or sorting before pagination.',
-			],
 			[read.where(span.eq('2')), 'Compare integer values with integers'],
 			[read.where(span.eq(1.5)), /signed 32-bit integer/],
 			[

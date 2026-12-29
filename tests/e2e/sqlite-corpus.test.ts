@@ -24,6 +24,7 @@ import {
 	denseRank,
 	distinct,
 	eq,
+	every,
 	exists,
 	existsSubquery,
 	exprRef,
@@ -43,6 +44,7 @@ import {
 	max,
 	min,
 	neq,
+	none,
 	not,
 	op,
 	or,
@@ -65,7 +67,7 @@ import {
 	wMin,
 	wSum,
 } from '@dbsp/core';
-import type { Adapter } from '@dbsp/types';
+import type { Adapter, WhereIntent } from '@dbsp/types';
 import { afterAll, expect, it, onTestFinished, vi } from 'vitest';
 import {
 	createSqliteAdapter,
@@ -3786,17 +3788,6 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 		sqliteRead.where(isDistinctFrom('document', typed('{}'))).all(),
 	).rejects.toThrow('Use ->>');
 	await expect(
-		sqliteRead
-			.where(
-				existsSubquery(
-					sqlite
-						.select('documents')
-						.where(boolFn('jsonb_exists', exprRef('document'), param('a.b'))),
-				),
-			)
-			.all(),
-	).rejects.toThrow('Use a declared JSONB document');
-	await expect(
 		sqlite
 			.select('documents')
 			.where(exprRef('raw').eq(cast(param('{}'), 'json')))
@@ -3858,6 +3849,370 @@ it('preserves typed JSONB and list predicates across both engines', async (test)
 			.all(),
 	).rejects.toThrow('declared or explicitly cast JSON value');
 	expect(prepare).not.toHaveBeenCalled();
+});
+
+it('uses the declaring range for typed predicates in reads and ordinary writes', async () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const tables = {
+		accounts: { id, payload: 'text', status: 'text' },
+		documents: {
+			id,
+			account_id: ref('accounts', {
+				inverse: { name: 'account_documents', many: true },
+			}),
+			payload: { type: 'jsonb', nullable: true },
+			tags: { type: 'text', dbType: 'text[]', nullable: true },
+			probe: { type: 'integer', nullable: true },
+		},
+		labels: { id, account_id: ref('accounts'), payload: 'text' },
+	} as const;
+	const definition = schema(tables);
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const setup = `CREATE TABLE accounts (id integer PRIMARY KEY, payload text NOT NULL, status text NOT NULL);
+		CREATE TABLE documents (id integer PRIMARY KEY, account_id integer REFERENCES accounts, payload JSONB, tags TEXT[], probe integer);
+		CREATE TABLE labels (id integer PRIMARY KEY, account_id integer REFERENCES accounts, payload text NOT NULL);
+		INSERT INTO accounts VALUES (1,'{}','old'), (2,'{"a.b":true}','old'), (3,'{"a.b":true}','old'), (4,'{}','old');
+		INSERT INTO labels VALUES (11,1,'internal'), (44,4,'public');`;
+	await client.query(setup.replaceAll('CREATE TABLE', 'CREATE TEMP TABLE'));
+	database.exec(
+		setup.replace(
+			'payload JSONB, tags TEXT[]',
+			'payload jsonb_text, tags text',
+		),
+	);
+	const sqliteInsert = database.prepare(
+		'INSERT INTO documents VALUES (?, ?, ?, ?, ?)',
+	);
+	for (const [documentId, owner, payload, tags, probe] of [
+		[11, 1, '{"a.b":true,"n":900719925474099300001.0010}', ['A', null], 1],
+		[22, 2, '{"child":{"a.b":true},"n":900719925474099300002.001}', ['B'], 2],
+		[33, 3, null, null, null],
+		[44, 4, '{"a.b":true,"n":900719925474099300002.001}', ['B'], 4],
+		[55, 4, '["array-key"]', null, 4],
+	] as const) {
+		await client.query('INSERT INTO documents VALUES ($1,$2,$3,$4,$5)', [
+			documentId,
+			owner,
+			payload,
+			tags,
+			probe,
+		]);
+		sqliteInsert.run(
+			documentId,
+			owner,
+			payload,
+			tags === null ? null : JSON.stringify(tags),
+			probe,
+		);
+	}
+	const pgAdapter = createPgAdapter(client, {
+		borrowedClient: true,
+		schemaName: 'pg_temp',
+	});
+	const sqliteAdapter = createSqliteAdapter(database);
+	const pg = createOrm({ schema: definition, adapter: pgAdapter });
+	const sqlite = createOrm({ schema: definition, adapter: sqliteAdapter });
+	const payload = exprRef('payload');
+	const key = (value: string) => boolFn('jsonb_exists', payload, param(value));
+	const correlation = eq('account_id', outerRef('id'));
+	const exact = '{"n":900719925474099300001.001,"a.b":true}';
+	const precise = '900719925474099300001.0010';
+	const extractedText = op('->>', payload, literal('n'));
+	const list = and(rangeOverlaps('tags', param(['A'])));
+	const doc = '"documents_sq"."payload"';
+	const jsonKey = (column: string, marker: string) => {
+		const items = `FROM "temp"."json_each"(${column}) AS "__dbsp_document_item" WHERE "__dbsp_document_item"`;
+		return `"iif"(${column} IS NULL OR ${marker} IS NULL, NULL, CASE WHEN "json_type"(${column}) = 'object' THEN EXISTS (SELECT 1 ${items}."key" = ${marker}) ELSE EXISTS (SELECT 1 ${items}."type" = 'text' AND "__dbsp_document_item"."value" = ${marker}) END)`;
+	};
+	const listOverlap = (column: string) =>
+		`"iif"(${column} IS NULL OR $1 IS NULL, NULL, EXISTS (SELECT 1 FROM "temp"."json_each"($1) AS "__dbsp_list_request" WHERE EXISTS (SELECT 1 FROM "temp"."json_each"(${column}) AS "__dbsp_list_item" WHERE "__dbsp_list_item"."value" = "__dbsp_list_request"."value")))`;
+	const pgExists = (condition: string) =>
+		`EXISTS (SELECT 1 FROM pg_temp.documents AS documents_sq WHERE documents_sq.account_id = accounts.id AND ${condition})`;
+	const sqliteExists = (condition: string) =>
+		`EXISTS (SELECT 1 FROM "main"."documents" AS "documents_sq" WHERE "documents_sq"."account_id" = "accounts"."id" AND ${condition})`;
+	const pgRelation =
+		'SELECT 1 FROM pg_temp.documents AS documents_exists_0 WHERE accounts.id = documents_exists_0.account_id';
+	const sqliteRelation =
+		'SELECT 1 FROM "main"."documents" AS "documents_exists_0" WHERE "accounts"."id" = "documents_exists_0"."account_id"';
+	const readSql = (postgres: boolean, condition: string) =>
+		postgres
+			? `SELECT accounts.id FROM pg_temp.accounts WHERE ${condition} ORDER BY accounts.id ASC`
+			: `SELECT "accounts"."id" FROM "main"."accounts" WHERE ${condition} ORDER BY "accounts"."id" ASC NULLS LAST`;
+	const assertRead = async (
+		condition: WhereIntent,
+		pgWhere: string,
+		sqliteWhere: string,
+		pgParams: readonly unknown[],
+		sqliteParams: readonly unknown[],
+		rows: readonly { readonly id: number }[],
+	) => {
+		for (const orm of [pg, sqlite]) {
+			const query = orm
+				.select('accounts')
+				.columns(['id'])
+				.where(condition)
+				.orderBy('id');
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([
+				readSql(orm === pg, orm === pg ? pgWhere : sqliteWhere),
+				orm === pg ? pgParams : sqliteParams,
+			]);
+			expect(await query.all()).toStrictEqual(rows);
+		}
+	};
+	await assertRead(
+		existsSubquery(
+			subquery('documents')
+				.where(correlation)
+				.where({
+					kind: 'jsonExists',
+					field: 'payload',
+					key: { kind: 'param', value: 'a.b' },
+				}),
+		),
+		pgExists('documents_sq.payload ? $1'),
+		sqliteExists(jsonKey(doc, '$1')),
+		['a.b'],
+		['a.b'],
+		[{ id: 1 }, { id: 4 }],
+	);
+	await assertRead(
+		existsSubquery(
+			subquery('documents').where(and(correlation, key('array-key'))),
+		),
+		pgExists('jsonb_exists(documents_sq.payload, $1)'),
+		sqliteExists(jsonKey(doc, '$1')),
+		['array-key'],
+		['array-key'],
+		[{ id: 4 }],
+	);
+	await assertRead(
+		existsSubquery(
+			subquery('documents').where(
+				and(correlation, payload.eq(cast(param(exact), 'jsonb'))),
+			),
+		),
+		pgExists('documents_sq.payload = CAST($1 AS jsonb)'),
+		sqliteExists(`"dbsp_jsonb_equal"(${doc}, $1)`),
+		[exact],
+		[exact],
+		[{ id: 1 }],
+	);
+	await assertRead(
+		existsSubquery(
+			subquery('documents').where(
+				and(
+					correlation,
+					fn('lower', op('->>', payload, param('n'))).eq(param(precise)),
+				),
+			),
+		),
+		pgExists('lower(documents_sq.payload ->> $1) = $2'),
+		sqliteExists(`"lower"("dbsp_jsonb_text"(${doc}, $1)) = $2`),
+		['n', precise],
+		['n', precise],
+		[{ id: 1 }],
+	);
+	const inverse = inSubquery(
+		'id',
+		subquery('documents').select('account_id').where(list),
+	);
+	await assertRead(
+		inverse,
+		`EXISTS (${pgRelation} AND documents_exists_0.tags && $1)`,
+		`EXISTS (${sqliteRelation} AND ${listOverlap('"documents_exists_0"."tags"')})`,
+		[['A']],
+		['["A"]'],
+		[{ id: 1 }],
+	);
+	await assertRead(
+		not(inverse),
+		`NOT (EXISTS (${pgRelation} AND documents_exists_0.tags && $1))`,
+		`NOT (EXISTS (${sqliteRelation} AND ${listOverlap('"documents_exists_0"."tags"')}))`,
+		[['A']],
+		['["A"]'],
+		[{ id: 2 }, { id: 3 }, { id: 4 }],
+	);
+	await assertRead(
+		inSubquery('id', subquery('documents').select('probe').where(list)),
+		'accounts.id = ANY (SELECT documents_subq_0.probe FROM pg_temp.documents AS documents_subq_0 WHERE documents_subq_0.tags && $1)',
+		`"accounts"."id" IN (SELECT "documents_subq_0"."probe" FROM "main"."documents" AS "documents_subq_0" WHERE ${listOverlap('"documents_subq_0"."tags"')})`,
+		[['A']],
+		['["A"]'],
+		[{ id: 1 }],
+	);
+	await assertRead(
+		not(
+			inSubquery(
+				'id',
+				subquery('documents')
+					.select('probe')
+					.where(or(not(key('a.b')), isNull('payload'))),
+			),
+		),
+		'NOT (accounts.id = ANY (SELECT documents_subq_0.probe FROM pg_temp.documents AS documents_subq_0 WHERE NOT (jsonb_exists(documents_subq_0.payload, $1)) OR documents_subq_0.payload IS NULL))',
+		`NOT ("accounts"."id" IN (SELECT "documents_subq_0"."probe" FROM "main"."documents" AS "documents_subq_0" WHERE NOT (${jsonKey('"documents_subq_0"."payload"', '$1')}) OR "documents_subq_0"."payload" IS NULL))`,
+		['a.b'],
+		['a.b'],
+		[],
+	);
+	await assertRead(
+		every(pg.tables.accounts.account_documents, () =>
+			fn('coalesce', extractedText).eq(param(precise)),
+		),
+		`NOT (EXISTS (${pgRelation} AND (COALESCE(documents_exists_0.payload ->> 'n') = $1) IS NOT TRUE))`,
+		`NOT (EXISTS (${sqliteRelation} AND ("dbsp_jsonb_text"("documents_exists_0"."payload", 'n') = $1) IS NOT TRUE))`,
+		[precise],
+		[precise],
+		[{ id: 1 }],
+	);
+	await assertRead(
+		and(
+			existsSubquery(subquery('documents').where(and(correlation, key('a.b')))),
+			existsSubquery(
+				subquery('labels').where(and(correlation, eq('payload', 'public'))),
+			),
+		),
+		`${pgExists('jsonb_exists(documents_sq.payload, $1)')} AND EXISTS (SELECT 1 FROM pg_temp.labels AS labels_sq WHERE labels_sq.account_id = accounts.id AND labels_sq.payload = $2)`,
+		`${sqliteExists(jsonKey(doc, '$1'))} AND EXISTS (SELECT 1 FROM "main"."labels" AS "labels_sq" WHERE "labels_sq"."account_id" = "accounts"."id" AND "labels_sq"."payload" = $2)`,
+		['a.b', 'public'],
+		['a.b', 'public'],
+		[{ id: 4 }],
+	);
+	const wrongRange = existsSubquery(
+		subquery('accounts').where(
+			and(eq('id', outerRef('account_id')), key('a.b')),
+		),
+	);
+	await expect(
+		pg.select('documents').where(wrongRange).all(),
+	).rejects.toMatchObject({ code: '42883' });
+	const prepare = vi.spyOn(database, 'prepare');
+	await expect(
+		sqlite.select('documents').where(wrongRange).all(),
+	).rejects.toThrow('Use a declared JSONB document for key existence.');
+	expect(prepare).not.toHaveBeenCalled();
+	prepare.mockRestore();
+	const defaults = schema(tables, undefined, {
+		defaultFilters: { documents: and(key('a.b'), gt('id', 0)) },
+	});
+	const extraction = fn('lower', extractedText).eq(param(precise));
+	for (const [orm, adapter] of [
+		[pg, pgAdapter],
+		[sqlite, sqliteAdapter],
+	] as const) {
+		const postgres = orm === pg;
+		const withDefaults = createOrm({ schema: defaults, adapter });
+		const defaultRead = withDefaults
+			.select('accounts')
+			.columns(['id'])
+			.where(
+				existsSubquery(withDefaults.select('documents').where(correlation)),
+			)
+			.orderBy('id');
+		const defaultDump = defaultRead.dump();
+		expect([defaultDump.sql, defaultDump.params]).toStrictEqual([
+			readSql(
+				postgres,
+				postgres
+					? pgExists(
+							'jsonb_exists(documents_sq.payload, $1) AND documents_sq.id > $2',
+						)
+					: sqliteExists(`${jsonKey(doc, '$1')} AND "documents_sq"."id" > $2`),
+			),
+			postgres ? ['a.b', 0] : ['a.b', 0n],
+		]);
+		expect(await defaultRead.all()).toStrictEqual([{ id: 1 }, { id: 4 }]);
+		const relatedDefault = withDefaults
+			.select('accounts')
+			.columns(['id'])
+			.where(
+				none(withDefaults.tables.accounts.account_documents, () => gt('id', 1)),
+			)
+			.orderBy('id');
+		const relatedDump = relatedDefault.dump();
+		const relatedPayload = '"documents_exists_0"."payload"';
+		expect([relatedDump.sql, relatedDump.params]).toStrictEqual([
+			readSql(
+				postgres,
+				postgres
+					? `NOT (EXISTS (${pgRelation} AND jsonb_exists(documents_exists_0.payload, $2) AND documents_exists_0.id > $3 AND documents_exists_0.id > $1))`
+					: `NOT (EXISTS (${sqliteRelation} AND ${jsonKey(relatedPayload, '$2')} AND "documents_exists_0"."id" > $3 AND "documents_exists_0"."id" > $1))`,
+			),
+			postgres ? [1, 'a.b', 0] : [1n, 'a.b', 0n],
+		]);
+		expect(await relatedDefault.all()).toStrictEqual([{ id: 2 }, { id: 3 }]);
+		const update = orm
+			.update('accounts')
+			.set({ status: 'tagged' })
+			.where(
+				existsSubquery(
+					subquery('documents').where(and(correlation, extraction, key('a.b'))),
+				),
+			)
+			.returning(['id', 'status']);
+		const updateDump = update.dump();
+		expect([updateDump.sql, updateDump.params]).toStrictEqual([
+			postgres
+				? `UPDATE pg_temp.accounts SET status = $1 WHERE ${pgExists("lower(documents_sq.payload ->> 'n') = $2 AND jsonb_exists(documents_sq.payload, $3)")} RETURNING accounts.id AS id, accounts.status AS status`
+				: `UPDATE "main"."accounts" SET "status" = $1 WHERE ${sqliteExists(`"lower"("dbsp_jsonb_text"(${doc}, 'n')) = $2 AND ${jsonKey(doc, '$3')}`)} RETURNING "accounts"."id" AS "id", "accounts"."status" AS "status"`,
+			['tagged', precise, 'a.b'],
+		]);
+		expect(await update.execute()).toStrictEqual([{ id: 1, status: 'tagged' }]);
+		const remove = orm
+			.delete('accounts')
+			.where(
+				not(
+					inSubquery(
+						'id',
+						subquery('documents')
+							.select('probe')
+							.where(or(extraction, isNull('payload'))),
+					),
+				),
+			)
+			.returning(['id']);
+		const deleteDump = remove.dump();
+		expect([deleteDump.sql, deleteDump.params]).toStrictEqual([
+			postgres
+				? "DELETE FROM pg_temp.accounts WHERE NOT (accounts.id = ANY (SELECT documents_subq_0.probe FROM pg_temp.documents AS documents_subq_0 WHERE lower(documents_subq_0.payload ->> 'n') = $1 OR documents_subq_0.payload IS NULL)) RETURNING accounts.id AS id"
+				: `DELETE FROM "main"."accounts" WHERE NOT ("accounts"."id" IN (SELECT "documents_subq_0"."probe" FROM "main"."documents" AS "documents_subq_0" WHERE "lower"("dbsp_jsonb_text"("documents_subq_0"."payload", 'n')) = $1 OR "documents_subq_0"."payload" IS NULL)) RETURNING "accounts"."id" AS "id"`,
+			[precise],
+		]);
+		expect(await remove.execute()).toStrictEqual([]);
+		expect(
+			await orm
+				.select('accounts')
+				.columns(['id', 'status'])
+				.orderBy('id')
+				.all(),
+		).toStrictEqual([
+			{ id: 1, status: 'tagged' },
+			{ id: 2, status: 'old' },
+			{ id: 3, status: 'old' },
+			{ id: 4, status: 'old' },
+		]);
+		const matching = orm
+			.delete('documents')
+			.where(
+				inSubquery('id', subquery('documents').select('id').where(extraction)),
+			)
+			.returning(['id']);
+		const matchingDump = matching.dump();
+		expect([matchingDump.sql, matchingDump.params]).toStrictEqual([
+			postgres
+				? "DELETE FROM pg_temp.documents WHERE documents.id = ANY (SELECT documents_subq_0.id FROM pg_temp.documents AS documents_subq_0 WHERE lower(documents_subq_0.payload ->> 'n') = $1) RETURNING documents.id AS id"
+				: `DELETE FROM "main"."documents" WHERE "documents"."id" IN (SELECT "documents_subq_0"."id" FROM "main"."documents" AS "documents_subq_0" WHERE "lower"("dbsp_jsonb_text"("documents_subq_0"."payload", 'n')) = $1) RETURNING "documents"."id" AS "id"`,
+			[precise],
+		]);
+		expect(await matching.execute()).toStrictEqual([{ id: 11 }]);
+		expect(
+			await orm.select('documents').columns(['id']).orderBy('id').all(),
+		).toStrictEqual([{ id: 22 }, { id: 33 }, { id: 44 }, { id: 55 }]);
+	}
 });
 
 it('uses each engine’s native SQL parameters and raw result types', async () => {

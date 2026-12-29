@@ -459,7 +459,7 @@ try {
 Use `boolFn('jsonb_exists', exprRef('details'), param('label'))` to test a
 top-level key or a top-level string member. `jsonb_exists_any` and
 `jsonb_exists_all` take a text list and skip its NULL members. For the dedicated
-`jsonExists` condition on the root table, pass a string or a plain object whose
+`jsonExists` condition, pass a string or a plain object whose
 only own properties are `kind: 'param'` and `value` set to a string or `null`.
 Both properties hold data directly.
 `orm.select(...).where(...)` also accepts `param('label')` in an inline
@@ -469,6 +469,9 @@ for a bound document. Equality compares exact numbers and the final values
 of object keys. Arrays preserve order and multiplicity. Plain `json` has no
 document equality operator.
 
+For a computed function such as `lower()`, apply `->>` directly to the
+declared JSONB column with a literal or bound text key.
+
 Use `rangeContains`, `rangeContainedBy` or `rangeOverlaps` for supported
 list columns. Supply a bound list or a declared list expression of the same
 element type. A matching cast can identify a bound value, including
@@ -477,8 +480,12 @@ and NULL elements never match. These list predicates and the JSONB key and
 equality predicates scan stored JSON. Use them in reads and ordinary UPDATE
 and DELETE filters.
 
+Inside `EXISTS`, `IN` or a direct relation filter, SQLite resolves typed
+operands from the inner table's declared columns. Use ordinary column
+comparisons to link an inner row to its enclosing row.
+
 ```js
-import { boolFn, createOrm, exprRef, param, rangeContains, schema } from '@dbsp/core';
+import { and, createOrm, inSubquery, param, rangeContains, schema, subquery } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const database = openSqliteDatabase();
@@ -493,9 +500,11 @@ try {
     id: 'integer', details: 'jsonb', tags: { type: 'text', dbType: 'text[]' },
   } });
   const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
+  const labeled = subquery('documents').select('id')
+    .where({ kind: 'jsonExists', field: 'details', key: { kind: 'param', value: 'label' } })
+    .where(and(rangeContains('tags', param(['published']))));
   const rows = await orm.select('documents').columns(['id'])
-    .where(boolFn('jsonb_exists', exprRef('details'), param('label')))
-    .where(rangeContains('tags', param(['published'])))
+    .where(inSubquery('id', labeled))
     .all();
   console.log(JSON.stringify(rows)); // [{"id":2}]
 } finally {
@@ -1254,9 +1263,10 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.intersectAll()`, `.exceptAll()` | Native ALL variants | Counted occurrences in one native statement with the same typed equality | Available by input type |
 | Compound `.orderBy()`, `.limit()`, `.offset()` | Compound-tail clauses on visible left output names | Whole-result tail with explicit PostgreSQL NULL ordering. Nested compounds retain their own tail | Available for named output sorts and pagination |
 | JSONB whole-document `eq` and `neq` | JSONB equality ignores object key order, compares exact numeric values and preserves array order and multiplicity | Exact parsed comparison for typed JSONB operands | Available for reads and ordinary UPDATE and DELETE |
-| JSONB `op('->')`, `op('->>')`, `op('@>')` | Native path operators and containment | `dbsp_jsonb_extract`, `dbsp_jsonb_text`, `dbsp_jsonb_contains` with exact parsing | Available on admitted root shapes |
+| JSONB `op('->')`, `op('->>')`, `op('@>')` | Native path operators and containment | `dbsp_jsonb_extract`, `dbsp_jsonb_text`, `dbsp_jsonb_contains` with exact parsing | Available for admitted predicates and root projections |
+| Computed functions over chained JSONB extraction | `lower(payload -> 'child' ->> 'label')` | Chained extraction can be projected as text | Not yet |
 | JSONB key existence | `?`, `?\|`, `?&` and the corresponding `jsonb_exists` functions | Native `json_each` over the top-level object or strings | Available for declared inputs in reads and ordinary UPDATE and DELETE |
-| Typed key, list and JSONB filters inside `EXISTS` and `IN` bodies | Predicates use the declarations of the inner range | Filter an ordinary read or a supported named producer directly | Not yet |
+| Typed key, list and JSONB filters inside `EXISTS`, `IN` and direct relation filters | Predicates use the declarations of the inner range | Use the same inner declarations in reads and ordinary UPDATE and DELETE | Available by body |
 | JSON and JSONB constructors and aggregates | `json_build_object`, `jsonb_build_array`, `json_agg` and related functions | Native JSON assembly with typed tokens, aggregate order and JSONB normalization | Available for typed projections |
 | Joined JSON paths and JSONB grouping, sorting and set equality | Qualified JSONB operators and JSONB comparison | Read one root document or use a scalar key | Refused |
 | List assignment, read and NULL test | PostgreSQL one-dimensional array value | JSON text using a declared element codec | Available for supported element types |
