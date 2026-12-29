@@ -11143,11 +11143,15 @@ it('runs the portable frontier reads and a single insert through both public ORM
 			).toStrictEqual(nqlRows);
 		}
 		const prepare = vi.spyOn(sqlite, 'prepare');
-		await expect(
-			lite.nql`update employees set id = 4 where id = 3`.all(),
-		).rejects.toMatchObject({ issue: 2223 });
-		expect(prepare).not.toHaveBeenCalled();
-		prepare.mockRestore();
+		try {
+			await expect(
+				lite.nql`update employees set id = 4 where id = 3 | select id | bind written
+					employees | select id`.all(),
+			).rejects.toMatchObject({ issue: 2223 });
+			expect(prepare).not.toHaveBeenCalled();
+		} finally {
+			prepare.mockRestore();
+		}
 		const postgresVersion = (await client.query('SHOW server_version')).rows[0]
 			?.server_version;
 		const sqliteVersion = sqlite
