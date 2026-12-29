@@ -566,7 +566,8 @@ SQLite sorts projected column aliases by their qualified sources. With
 Use `paginate()` when the caller needs the total. It reads the requested page
 and counts the rows of the complete query in a second statement. Both statements
 run their own query hooks. Use a transaction when both statements need the same
-SQLite snapshot. `withCount: false` reads one extra row to determine `hasNextPage`.
+SQLite snapshot. `withCount: false` reads up to `perPage` rows and sets
+`hasNextPage` when the page is full. A full last page can lead to an empty page.
 
 Use `cursorPaginate()` for a feed or a deep page. Order by declared source columns
 and finish with a unique tie breaker, such as a primary key. Use a qualified
@@ -574,7 +575,8 @@ column reference when a projection alias shadows the source. Resume on the
 database that issued the cursor. A resumed window read compares the ordering
 values after computing the full window. Types supported for cursor order include
 integers, Booleans, finite floats, text, UUID, exact decimals and supported
-temporal columns.
+temporal columns. Cursor keys add private columns to the SELECT. Use a narrower
+projection when the result reaches SQLite's column limit.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';
@@ -1251,7 +1253,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `like`, case-insensitive `like` | `LIKE`, `ILIKE` with PostgreSQL collation rules | `GLOB` translation for binary matching and an adapter case-insensitive function. Locale rules can differ | Available with documented boundaries |
 | `inArray`, `not(inArray(...))`, scalar `any` | `IN`, negated membership, `= ANY` | Typed membership with `json_each` and preserved SQL NULL semantics | Available by operand shape |
 | `.orderBy()`, `.limit()`, `.offset()` | `ORDER BY employees.name DESC LIMIT 2 OFFSET 1` | SQLite ORDER/LIMIT/OFFSET with explicit NULL placement. An offset without a limit uses `LIMIT -1` | Available for admitted order expressions |
-| `.paginate({ withCount: false })` | Limited read with one extra row | Same limited read strategy, with next and previous page flags | Available |
+| `.paginate({ withCount: false })` | One limited read, with a possible next page when the requested page is full | Same behavior | Available |
 | `.paginate()` with a total | Count the logical row source with `COUNT(*)` | Count the result of the complete admitted read, including DISTINCT, grouping and includes | Available |
 | `.cursorPaginate()` | Typed keyset predicate plus stable sort/limit | Capture declared source cells and preserve their comparison, precision and NULL order | Available for admitted source orders |
 | `.distinct()` | `SELECT DISTINCT employees."departmentId"` | `SELECT DISTINCT "employees"."departmentId"` for comparable declared outputs | Available by type |

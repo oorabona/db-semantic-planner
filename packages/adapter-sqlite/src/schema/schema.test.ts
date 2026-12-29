@@ -223,6 +223,14 @@ it('runs the computed reads README example using the package exports', () => {
 	]);
 });
 
+it('runs the counted and cursor reads README example using the package exports', () => {
+	expect(runReadmeExample('Page a read')).toStrictEqual({
+		total: 3,
+		page: [{ id: 2 }],
+		next: [{ id: 2 }],
+	});
+});
+
 it('runs the strict schema admission README example', () => {
 	expect(
 		runReadmeExample('Check schema features in strict mode'),

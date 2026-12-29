@@ -90,7 +90,7 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 				label: 'text',
 				__dbsp_cursor_rank: 'integer',
 			},
-			post_names: { id, __DBSP_CURSOR_0: 'text' },
+			post_names: { id },
 			ranks: {
 				id,
 				post_id: ref('posts', { inverse: 'postRank', unique: true }),
@@ -107,7 +107,7 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 	const setup = `CREATE TABLE posts(id integer PRIMARY KEY, score integer, lane integer, kept boolean, label text NOT NULL, __dbsp_cursor_rank integer NOT NULL);
 		CREATE TABLE ranks(id integer PRIMARY KEY, post_id integer NOT NULL UNIQUE REFERENCES posts, weight integer NOT NULL);
 		INSERT INTO posts VALUES (1,9,1,TRUE,'c',101),(2,9,1,TRUE,'a',102),(3,9,NULL,TRUE,'A',103),(4,7,2,TRUE,'b',104),
-			(5,NULL,1,TRUE,'d',105),(6,NULL,NULL,TRUE,'e',106),(7,10,1,FALSE,'f',107);
+			(5,NULL,1,TRUE,'B',105),(6,NULL,NULL,TRUE,'e',106),(7,10,1,FALSE,'f',107);
 		INSERT INTO ranks VALUES (1,1,1),(3,3,3);`;
 	await client.query(setup.replaceAll('CREATE TABLE', 'CREATE TEMP TABLE'));
 	database.exec(
@@ -134,12 +134,12 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 				before(ctx.intent.limit, ctx.intent.offset);
 				if (reshape !== 'count') return;
 				return ctx.intent.limit === undefined
-					? { ...ctx, intent: { ...ctx.intent, limit: 2 } }
+					? { ...ctx, intent: { ...ctx.intent, limit: 2, offset: 1 } }
 					: {
 							...ctx,
 							intent: {
 								...ctx.intent,
-								where: gt('id', 2),
+								where: gt('id', 5),
 							},
 						};
 			})
@@ -214,68 +214,196 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 		expect(after.mock.calls).toStrictEqual(
 			countStatements.map(([sql, , rows]) => [sql, rows]),
 		);
-		const aggregate = await base
-			.columns([count().as('n')])
-			.paginate({ page: 2, perPage: 1 });
-		expect(aggregate.data).toStrictEqual([]);
-		expect(aggregate.pagination.total).toBe(1);
-		const innerJoin = await base
-			.join('postRank', { type: 'inner' })
-			.columns(['id'])
-			.orderBy('posts.id')
-			.paginate({ page: 2, perPage: 1 });
-		expect(innerJoin.data).toStrictEqual([{ id: 3 }]);
-		expect(innerJoin.pagination.total).toBe(2);
-		const distinctOn = await base
-			.columns(['id', 'score'])
-			.distinctOn('score')
-			.orderBy('score')
-			.orderBy('id')
-			.paginate({ page: 2, perPage: 1 });
-		expect(distinctOn.data).toStrictEqual([{ id: 1, score: 9 }]);
-		expect(distinctOn.pagination.total).toBe(3);
-		const grouped = await base
-			.columns(['score', count().as('n')])
-			.groupBy(['score'])
-			.having(gt('n', 1))
-			.orderBy('score')
-			.paginate({ page: 2, perPage: 1 });
-		expect(grouped.data).toStrictEqual([{ score: null, n: 2n }]);
-		expect(grouped.pagination.total).toBe(2);
+		const sqliteRanked = [
+			'SELECT "__dbsp_ranked".* FROM (SELECT "row_number"() OVER',
+			'(PARTITION BY "posts"."score" ORDER BY "posts"."score" ASC NULLS LAST, "posts"."id" ASC NULLS LAST) AS "__dbsp_rank",',
+			'"posts"."score" AS "__dbsp_order_0", "posts"."id" AS "__dbsp_order_1", "posts"."id", "posts"."score"',
+			'FROM "main"."posts" WHERE "posts"."kept" = $1) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1',
+			'ORDER BY "__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_1" ASC NULLS LAST',
+		].join(' ');
+		const pgRanked =
+			'SELECT DISTINCT ON (score) posts.id, posts.score FROM pg_temp.posts WHERE posts.kept = $1 ORDER BY posts.score ASC, posts.id ASC';
+		const ordinaryInclude = postgres
+			? [
+					`SELECT posts.id, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'post_id', __t__.post_id, 'weight', __t__.weight)`,
+					`ORDER BY __t__.id ASC NULLS LAST) FROM pg_temp.ranks AS __t__ WHERE __t__.post_id = posts.id), '[]'::json)`,
+					'AS "postRank_json" FROM pg_temp.posts WHERE posts.kept = $1',
+				].join(' ')
+			: [
+					'SELECT "posts"."id", COALESCE((SELECT "json_group_array"("json_object"(',
+					`'id', CASE "typeof"("__t__"."id") WHEN 'null' THEN "__t__"."id" WHEN 'integer' THEN "__t__"."id" ELSE "json_array"() END, `,
+					`'post_id', CASE "typeof"("__t__"."post_id") WHEN 'null' THEN "__t__"."post_id" WHEN 'integer' THEN "__t__"."post_id" ELSE "json_array"() END, `,
+					`'weight', CASE "typeof"("__t__"."weight") WHEN 'null' THEN "__t__"."weight" WHEN 'integer' THEN "__t__"."weight" ELSE "json_array"() END) `,
+					`ORDER BY "__t__"."id" ASC NULLS LAST) FROM "main"."ranks" AS "__t__" WHERE "__t__"."post_id" = "posts"."id"), '[]') `,
+					'AS "postRank_json" FROM "main"."posts" WHERE "posts"."kept" = $1',
+				].join('');
+		const byId = postgres
+			? ' ORDER BY posts.id ASC'
+			: ' ORDER BY "posts"."id" ASC NULLS LAST';
+		const byScore = postgres
+			? ' ORDER BY posts.score ASC'
+			: ' ORDER BY "posts"."score" ASC NULLS LAST';
+		const ordinaryBind = postgres ? [true] : [1n];
+		for (const [read, rows, total, inner, pageOrder, bounds] of [
+			[
+				base.columns(['id']).orderBy('id'),
+				[{ id: 2 }],
+				6,
+				postgres
+					? 'SELECT posts.id FROM pg_temp.posts WHERE posts.kept = $1'
+					: 'SELECT "posts"."id" FROM "main"."posts" WHERE "posts"."kept" = $1',
+				byId,
+				ordinaryBind,
+			],
+			[
+				base.columns([count().as('n')]),
+				[],
+				1,
+				postgres
+					? 'SELECT count(*) AS n FROM pg_temp.posts WHERE posts.kept = $1'
+					: 'SELECT "count"(*) AS "n" FROM "main"."posts" WHERE "posts"."kept" = $1',
+				'',
+				ordinaryBind,
+			],
+			[
+				base
+					.join('postRank', { type: 'inner' })
+					.columns(['id'])
+					.orderBy('posts.id'),
+				[{ id: 3 }],
+				2,
+				postgres
+					? 'SELECT posts.id FROM pg_temp.posts JOIN pg_temp.ranks AS "postRank" ON posts.id = "postRank".post_id WHERE posts.kept = $1'
+					: 'SELECT "posts"."id" FROM "main"."posts" JOIN "main"."ranks" AS "postRank" ON "posts"."id" = "postRank"."post_id" WHERE "posts"."kept" = $1',
+				byId,
+				ordinaryBind,
+			],
+			[
+				base
+					.columns(['id', 'score'])
+					.distinctOn('score')
+					.orderBy('score')
+					.orderBy('id'),
+				[{ id: 1, score: 9 }],
+				3,
+				postgres ? pgRanked : sqliteRanked,
+				'',
+				ordinaryBind,
+			],
+			[
+				base
+					.columns(['score', count().as('n')])
+					.groupBy(['score'])
+					.having(gt('n', 1))
+					.orderBy('score'),
+				[{ score: null, n: 2n }],
+				2,
+				postgres
+					? 'SELECT posts.score, count(*) AS n FROM pg_temp.posts WHERE posts.kept = $1 GROUP BY posts.score HAVING count(*) > $2'
+					: 'SELECT "posts"."score", "count"(*) AS "n" FROM "main"."posts" WHERE "posts"."kept" = $1 GROUP BY "posts"."score" HAVING "count"(*) > $2',
+				byScore,
+				postgres ? [true, 1] : [1n, 1n],
+			],
+			[
+				base.columns(['id']).include('postRank').orderBy('id'),
+				[{ id: 2, postRank: null }],
+				6,
+				ordinaryInclude,
+				byId,
+				ordinaryBind,
+			],
+		] as const) {
+			compile.mockClear();
+			const page = await read.paginate({ page: 2, perPage: 1 });
+			expect(page.data).toStrictEqual(rows);
+			expect(page.pagination.total).toBe(total);
+			expect(
+				compile.mock.results.map(({ value }) => [value.sql, value.parameters]),
+			).toStrictEqual([
+				[`${inner}${pageOrder} LIMIT 1 OFFSET 1`, bounds],
+				[
+					postgres
+						? `SELECT count(*) AS _count FROM (${inner}) AS _count_subq`
+						: `SELECT "count"(*) AS "_count" FROM (${inner}) AS "_count_subq"`,
+					bounds,
+				],
+			]);
+		}
 		before.mockClear();
 		after.mockClear();
+		compile.mockClear();
 		reshape = 'count';
 		const limited = await base
 			.columns(['id'])
 			.orderBy('id')
 			.paginate({ perPage: 2 });
-		expect(limited.data).toStrictEqual([{ id: 3 }, { id: 4 }]);
+		expect(limited.data).toStrictEqual([{ id: 6 }]);
 		expect(limited.pagination.total).toBe(8);
 		expect(before.mock.calls).toStrictEqual([
 			[2, 0],
 			[undefined, undefined],
 		]);
 		expect(after.mock.calls.map(([, rows]) => rows)).toStrictEqual([
-			[{ id: 3 }, { id: 4 }],
+			[{ id: 6 }],
 			[{ _count: 2n }],
 		]);
+		expect(
+			compile.mock.results.map(({ value }) => [value.sql, value.parameters]),
+		).toStrictEqual(
+			postgres
+				? [
+						[
+							'SELECT posts.id FROM pg_temp.posts WHERE posts.kept = $1 AND posts.id > $2 ORDER BY posts.id ASC LIMIT 2 OFFSET 0',
+							[true, 5],
+						],
+						[
+							'SELECT count(*) AS _count FROM (SELECT posts.id FROM pg_temp.posts WHERE posts.kept = $1 LIMIT 2 OFFSET 1) AS _count_subq',
+							[true],
+						],
+					]
+				: [
+						[
+							'SELECT "posts"."id" FROM "main"."posts" WHERE "posts"."kept" = $1 AND "posts"."id" > $2 ORDER BY "posts"."id" ASC NULLS LAST LIMIT 2 OFFSET 0',
+							[1n, 5n],
+						],
+						[
+							'SELECT "count"(*) AS "_count" FROM (SELECT "posts"."id" FROM "main"."posts" WHERE "posts"."kept" = $1 LIMIT 2 OFFSET 1) AS "_count_subq"',
+							[1n],
+						],
+					],
+		);
 		before.mockClear();
 		after.mockClear();
+		reshape = undefined;
 		const uncounted = await base
 			.columns(['id'])
 			.orderBy('id')
-			.paginate({ perPage: 2, withCount: false });
+			.paginate({ page: 3, perPage: 2, withCount: false });
 		expect(uncounted).toStrictEqual({
-			data: [{ id: 3 }, { id: 4 }],
+			data: [{ id: 5 }, { id: 6 }],
 			pagination: {
-				page: 1,
+				page: 3,
 				perPage: 2,
 				hasNextPage: true,
-				hasPrevPage: false,
+				hasPrevPage: true,
 			},
 		});
 		expect(before).toHaveBeenCalledOnce();
 		expect(after).toHaveBeenCalledOnce();
+		expect(
+			await base
+				.columns(['id'])
+				.orderBy('id')
+				.paginate({ page: 4, perPage: 2, withCount: false }),
+		).toStrictEqual({
+			data: [],
+			pagination: {
+				page: 4,
+				perPage: 2,
+				hasNextPage: false,
+				hasPrevPage: true,
+			},
+		});
 		reshape = 'invalid count';
 		await expect(base.paginate()).rejects.toThrow(
 			'did not return one row with a whole _count',
@@ -490,6 +618,16 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 					{ id: 2, __DBSP_CURSOR_0: 'A', position: 2n },
 					'{"id":1}',
 				],
+				[
+					view.columns([
+						exprRef('id').as('__dbsp_cursor_0'),
+						'*',
+						rowNumber().orderBy('id').as('position'),
+					]),
+					{ __dbsp_cursor_0: 1, id: 1, __DBSP_CURSOR_0: 'C', position: 1n },
+					{ __dbsp_cursor_0: 2, id: 2, __DBSP_CURSOR_0: 'A', position: 2n },
+					'{"id":1}',
+				],
 			] as const) {
 				const firstPage = await read.cursorPaginate({ limit: 1 });
 				expect(firstPage.data).toStrictEqual([firstRow]);
@@ -512,6 +650,20 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 			await expect(distinctWindow.cursorPaginate({ limit: 1 })).rejects.toThrow(
 				'Cannot prove that the cursor keys preserve DISTINCT',
 			);
+			const distinctScores = base
+				.columns(['score'])
+				.distinct()
+				.orderBy('score');
+			const firstScore = await distinctScores.cursorPaginate({ limit: 1 });
+			expect(firstScore.data).toStrictEqual([{ score: 7 }]);
+			expect(
+				(
+					await distinctScores.cursorPaginate({
+						limit: 2,
+						cursor: firstScore.nextCursor,
+					})
+				).data,
+			).toStrictEqual([{ score: 9 }, { score: null }]);
 			const shadowed = base
 				.columns([exprRef('score').as('posts.id'), 'id'])
 				.orderBy('posts.id')
@@ -541,7 +693,7 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 			]);
 			const collated = base
 				.columns(['id', rowNumber().orderBy('id').as('position')])
-				.where(lte('id', 4))
+				.where(lte('id', 5))
 				.orderBy('label')
 				.orderBy('id');
 			const collatedFirst = await collated.cursorPaginate({ limit: 1 });
@@ -556,7 +708,7 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 			).toStrictEqual([
 				{ id: 3, position: 3n },
 				{ id: 4, position: 4n },
-				{ id: 1, position: 1n },
+				{ id: 5, position: 5n },
 			]);
 		}
 		await orm
@@ -2290,6 +2442,33 @@ it('matches exact typed values and aliases from two batch ranges', async () => {
 		['bigint', 'text'],
 		{ alias: 'matching' },
 	);
+	const cursorBatch = lite
+		.from(batch)
+		.columns([exprRef('requested.id').as('id')]);
+	const cursorJoin = cursorBatch.join(other, {
+		as: 'chosen',
+		on: eq('requested.id', exprRef('chosen.id')),
+	});
+	for (const [read, token, next] of [
+		[cursorBatch.orderBy('requested.id'), '{"requested.id":1}', { id: 2 }],
+		[
+			cursorBatch.orderBy('requested.ord'),
+			'["bigint-v1",{"requested.ord":"1"},["requested.ord"]]',
+			{ id: 2 },
+		],
+		[
+			cursorJoin.orderBy(exprRef('chosen.id')),
+			'["bigint-v1",{"chosen.id":"1"},["chosen.id"]]',
+			{ id: 3 },
+		],
+	] as const) {
+		const first = await read.cursorPaginate({ limit: 1 });
+		expect(first.data).toStrictEqual([{ id: 1 }]);
+		expect(first.nextCursor).toBe(Buffer.from(token).toString('base64'));
+		expect(
+			(await read.cursorPaginate({ limit: 1, cursor: first.nextCursor })).data,
+		).toStrictEqual([next]);
+	}
 	const lookup = (orm: typeof pg) =>
 		orm
 			.from(batch)

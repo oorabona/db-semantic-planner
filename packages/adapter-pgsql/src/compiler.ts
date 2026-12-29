@@ -3688,7 +3688,9 @@ export class PlanCompiler {
 			undefined,
 			columnName,
 		);
-		const declaration = producer?.producerColumn;
+		const declaration =
+			producer?.producerColumn ??
+			dialectCursor?.localDeclaration?.(range, columnName);
 		const transport =
 			declaration &&
 			(dialectCursor

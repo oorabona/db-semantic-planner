@@ -2212,6 +2212,12 @@ function prepareSqliteRead(
 			...sqliteCompilerDialect,
 			...(cursorRead && {
 				cursor: {
+					localDeclaration(qualifier, column) {
+						const range = ranges.get(foldSqliteIdentifier(qualifier));
+						return range?.source === 'local'
+							? localColumn(range.table, column, range)
+							: undefined;
+					},
 					transport(node, column) {
 						const { kind } = classifySqliteColumn(column);
 						if (kind === 'decimal' && decimalReads)
@@ -2505,6 +2511,13 @@ function prepareSqliteRead(
 					projection = {
 						...projection,
 						privatePrefix: privateKeys.length,
+						...(cursorRead.boundary !== null &&
+							windows.size > 0 &&
+							projection.outputs.some(({ kind }) => kind === 'star') && {
+								publicProjectionSql: sqliteCompilerDialect.render({
+									SelectStmt: ordered,
+								}),
+							}),
 						cursor: {
 							keys: privateKeys.map(({ slot, declaration }) => ({
 								slot,

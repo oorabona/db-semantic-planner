@@ -45,6 +45,10 @@ export interface CompilerDialect {
 	readonly foldIdentifier?: (identifier: string) => string;
 	/** A dialect may place private cells and apply the seek after lowering its read. */
 	readonly cursor?: {
+		readonly localDeclaration?: (
+			qualifier: string,
+			column: string,
+		) => ColumnIR | undefined;
 		readonly transport: (
 			column: Node,
 			declaration: ColumnIR,

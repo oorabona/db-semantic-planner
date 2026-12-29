@@ -4233,6 +4233,22 @@ test.each(['direct', 'worker'] as const)(
 			}),
 		});
 		const query = orm.select('parents').orderBy('id').include('children');
+		const zero = await query.where(eq('id', 2)).cursorPaginate({ limit: 0 });
+		expect(zero).toStrictEqual({
+			data: [],
+			hasPrevPage: false,
+			hasNextPage: true,
+			prevCursor: null,
+			nextCursor: null,
+		});
+		expect(await query.where(eq('id', 3)).cursorPaginate({ limit: 0 })).toEqual(
+			{
+				...zero,
+				hasNextPage: false,
+			},
+		);
+		expect(received.mock.calls).toStrictEqual([[[]], [[]]]);
+		received.mockClear();
 		const first = await query.cursorPaginate({ limit: 1 });
 		expect(first).toStrictEqual({
 			data: [{ id: 1, children: [{ id: 10, parent_id: 1, wide: 1 }] }],
@@ -4290,7 +4306,6 @@ test('seeks to a deep cursor using the SQLite primary-key index', async (test) =
 		WITH RECURSIVE sequence(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM sequence WHERE id < 100000)
 		INSERT INTO events SELECT id FROM sequence;`);
 	const adapter = createSqliteAdapter(database);
-	const compile = vi.spyOn(adapter, 'compile');
 	const model = schema({
 		events: { id: { type: 'integer', primaryKey: true } },
 	});
@@ -4302,6 +4317,19 @@ test('seeks to a deep cursor using the SQLite primary-key index', async (test) =
 	expect(prefix.nextCursor).toBe(
 		Buffer.from('{"id":19980}').toString('base64'),
 	);
+	const prepare = database.prepare.bind(database);
+	const stepped = vi.fn();
+	const prepared = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+		const statement = prepare(sql);
+		const run = statement.all.bind(statement);
+		vi.spyOn(statement, 'all').mockImplementation((...bindings) => {
+			const rows = Reflect.apply(run, undefined, bindings);
+			stepped(statement.sourceSQL, bindings, rows.at(-1));
+			return rows;
+		});
+		return statement;
+	});
+	test.onTestFinished(() => prepared.mockRestore());
 	const resumed = await events.cursorPaginate({
 		limit: 20,
 		cursor: prefix.nextCursor,
@@ -4312,18 +4340,16 @@ test('seeks to a deep cursor using the SQLite primary-key index', async (test) =
 	]);
 	expect(resumed.hasNextPage).toBe(true);
 	expect(resumed.hasPrevPage).toBe(true);
-	const { sql, parameters } = compile.mock.results[1]!.value;
-	expect([sql, parameters]).toStrictEqual([
-		'SELECT "events"."id" AS "__dbsp_cursor_0", "events"."id" FROM "main"."events" WHERE "events"."id" > $1 ORDER BY "events"."id" ASC NULLS LAST LIMIT 21',
-		[19980n],
+	const sql =
+		'SELECT "events"."id" AS "__dbsp_cursor_0", "events"."id" FROM "main"."events" WHERE "events"."id" > $1 ORDER BY "events"."id" ASC NULLS LAST LIMIT 21';
+	expect(stepped.mock.calls).toStrictEqual([
+		[sql, [{ $1: 19980n }], [20001n, 20001n]],
 	]);
-	const plan = database
-		.prepare(`EXPLAIN QUERY PLAN ${sql}`)
-		.all({ $1: 19980n });
+	const [submittedSql, bindings] = stepped.mock.calls[0]!;
+	const plan = prepare(`EXPLAIN QUERY PLAN ${submittedSql}`).all(bindings[0]);
 	expect(plan.map(({ detail }) => detail)).toStrictEqual([
 		'SEARCH main.events USING INTEGER PRIMARY KEY (rowid>?)',
 	]);
-	expect(database.prepare(sql).all({ $1: 19980n }).at(-1)?.id).toBe(20001);
 });
 
 test('counts a locked page only after its standalone writer has been released', async (test) => {
@@ -4332,6 +4358,20 @@ test('counts a locked page only after its standalone writer has been released', 
 	createTable(database);
 	database.exec("INSERT INTO employees VALUES (1, 'Ready'), (2, 'Done')");
 	const sawCount = vi.fn();
+	const steppedCount = vi.fn();
+	const prepare = database.prepare.bind(database);
+	const prepared = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+		const statement = prepare(sql);
+		if (sql.startsWith('SELECT "count"(*) AS "_count"')) {
+			const run = statement.all.bind(statement);
+			vi.spyOn(statement, 'all').mockImplementation((...bindings) => {
+				steppedCount(database.isTransaction);
+				return Reflect.apply(run, undefined, bindings);
+			});
+		}
+		return statement;
+	});
+	test.onTestFinished(() => prepared.mockRestore());
 	const hooks = createHookManager().beforeQuery(({ intent }) => {
 		if (intent.limit !== undefined) return;
 		sawCount(database.isTransaction);
@@ -4371,6 +4411,7 @@ test('counts a locked page only after its standalone writer has been released', 
 		},
 	});
 	expect(sawCount.mock.calls).toStrictEqual([[false]]);
+	expect(steppedCount.mock.calls).toStrictEqual([[false]]);
 });
 
 test('keeps a compiled lock out of read-only scopes and releases the standalone writer', async () => {

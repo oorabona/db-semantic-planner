@@ -1,8 +1,10 @@
 import type {
+	DatabaseSync,
 	SQLOutputValue,
 	StatementColumnMetadata,
 	StatementSync,
 } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import type {
 	CursorOrder,
 	resultProjectionFor,
@@ -93,6 +95,7 @@ interface SqliteOutputLayout<
 	};
 	readonly outputs: readonly ({ readonly kind: 'star' } | Named)[];
 	readonly privatePrefix?: number;
+	readonly publicProjectionSql?: string;
 }
 
 export type SqliteReadProjection = SqliteOutputLayout<
@@ -117,7 +120,7 @@ export function sqliteWildcardGuard(
 		(projection.outputs.length === 1 && !projection.privatePrefix)
 	)
 		return;
-	const { table, outputs, privatePrefix } = projection;
+	const { table, outputs, privatePrefix, publicProjectionSql } = projection;
 	return {
 		table: {
 			name: table.name,
@@ -133,6 +136,7 @@ export function sqliteWildcardGuard(
 					},
 		),
 		...(privatePrefix === undefined ? {} : { privatePrefix }),
+		...(publicProjectionSql === undefined ? {} : { publicProjectionSql }),
 	};
 }
 
@@ -361,6 +365,7 @@ function sqliteOutputs<
 		table,
 		outputs: projection,
 		privatePrefix = 0,
+		publicProjectionSql,
 	}: SqliteOutputLayout<Column, Named>,
 ) {
 	const origins = physical.slice(privatePrefix);
@@ -380,15 +385,16 @@ function sqliteOutputs<
 		}
 		const from = offset;
 		offset += starWidth;
-		const preceding = privatePrefix
-			? new Set(
-					physical
-						.slice(0, privatePrefix + from)
-						.map(({ name }) =>
-							foldSqliteIdentifier(disambiguatedBase(name) ?? name),
-						),
-				)
-			: undefined;
+		const preceding =
+			privatePrefix && publicProjectionSql === undefined
+				? new Set(
+						physical
+							.slice(0, privatePrefix + from)
+							.map(({ name }) =>
+								foldSqliteIdentifier(disambiguatedBase(name) ?? name),
+							),
+					)
+				: undefined;
 		return origins.slice(from, offset).map((origin) => {
 			const rootColumn =
 				origin.database === 'main' &&
@@ -426,10 +432,31 @@ function sqliteOutputs<
 }
 
 export function readSqliteRows(
+	database: DatabaseSync,
 	statement: StatementSync,
 	wildcardGuard: SqliteWildcardGuard | undefined,
 	parameters: Record<string, SqliteValue>,
 ): SqlitePositionalRows {
+	if (wildcardGuard?.publicProjectionSql !== undefined) {
+		// A subquery can rename a wildcard field with no usable origin, such as a view expression.
+		const wrappedColumns = statement.columns();
+		const originalColumns = database
+			.prepare(wildcardGuard.publicProjectionSql)
+			.columns();
+		const prefix = wildcardGuard.privatePrefix ?? 0;
+		if (wrappedColumns.length !== prefix + originalColumns.length)
+			throw new Error(
+				'The SQLite table changed while the read was starting. Run the read again.',
+			);
+		const columns = [...wrappedColumns.slice(0, prefix), ...originalColumns];
+		sqliteOutputs(columns, wildcardGuard);
+		const rows = statement.all(parameters);
+		if (!isDeepStrictEqual(statement.columns(), wrappedColumns))
+			throw new Error(
+				'The SQLite table changed while the read was starting. Run the read again.',
+			);
+		return { rows, columns };
+	}
 	checkSqliteWildcard(statement, wildcardGuard);
 	const rows = statement.all(parameters);
 	// SQLite can reprepare at the first step if another connection changed the schema.
@@ -454,7 +481,7 @@ export function decodeSqliteRows<T>(
 	projection: SqliteReadProjection,
 ): T[] {
 	const decode = sqliteRowDecoder<T>(columns, projection);
-	if (rows.length > 1 && rows.length === projection.cursor?.lookahead) {
+	if (rows.length === projection.cursor?.lookahead) {
 		// Core uses this extra position to set the navigation flag, then discards it.
 		return [...rows.slice(0, -1).map(decode), {} as T];
 	}
