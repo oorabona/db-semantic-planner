@@ -1741,7 +1741,7 @@ function lowerReadOrdering(
 	column: ColumnLookup,
 	rootQualifier: string,
 	distinct: boolean,
-	distinctOn: boolean,
+	distinctOn: 'plain' | 'general' | undefined,
 	computed: ReturnType<typeof sqliteComputedRead>,
 	decimalReads: boolean,
 	visibleNames: Iterable<string>,
@@ -1801,9 +1801,11 @@ function lowerReadOrdering(
 		if (output?.kind === 'value' && output.computed === 'window') {
 			// A wildcard can expose a case-equivalent physical column before the alias.
 			const expand = classifySqliteColumn(output.column).kind === 'decimal';
-			materialize ||= expand && decimalReads;
+			// The rank must order by the selected window value outside its own window.
+			const ranked = distinctOn === 'general';
+			materialize ||= ranked || (expand && decimalReads);
 			return order(
-				hasStar || expand ? { ...sort, node: sourceNode } : sort,
+				ranked || hasStar || expand ? { ...sort, node: sourceNode } : sort,
 				output.column,
 			);
 		}
@@ -1921,9 +1923,12 @@ function lowerReadOrdering(
 		);
 	});
 	const logical = sortClause ? { ...statement, sortClause } : statement;
-	const partition = distinctOn
-		? distinctOnPartitions(logical, { table, outputs }, column, rootQualifier)
-		: undefined;
+	const partition =
+		distinctOn === 'general'
+			? distinctOnSourcePartitions(logical, column, rootQualifier, checkGrouped)
+			: distinctOn === 'plain'
+				? distinctOnPartitions(logical, projection, column, rootQualifier)
+				: undefined;
 	if (materialize)
 		return materializeSqliteOrdering(
 			logical,
@@ -1948,6 +1953,67 @@ function lowerReadOrdering(
 	};
 }
 
+function requireSqliteDistinctOnKey(declaration: ColumnIR): void {
+	const type = classifySqliteColumn(declaration);
+	if (
+		type.kind === 'json' ||
+		type.kind === 'jsonb' ||
+		type.kind === 'list' ||
+		(type.kind === 'decimal' && type.scale === undefined)
+	) {
+		throw new InvalidOperationError(
+			'distinctOn()',
+			`Use a scalar grouping column with a supported SQLite equality in place of "${declaration.name}".`,
+		);
+	}
+}
+
+function distinctOnSourcePartitions(
+	statement: SelectStatement,
+	column: ColumnLookup,
+	rootQualifier: string,
+	checkGrouped?: CheckGrouped,
+): SqlNode[] {
+	const identity = (qualifier: string, name: string) =>
+		JSON.stringify([
+			foldSqliteIdentifier(qualifier),
+			foldSqliteIdentifier(name),
+		]);
+	const groups = new Map<string, SqlNode>();
+	for (const node of statement.distinctClause ?? []) {
+		const fields = referenceFields(node);
+		const name = outputName(fields?.at(-1));
+		if (name === undefined)
+			return deferredRead('Expression ordering or grouping');
+		const qualifier = outputName(fields?.at(-2));
+		const { column: declaration } = column(name, qualifier);
+		requireSqliteDistinctOnKey(declaration);
+		checkGrouped?.(name, qualifier);
+		const range = qualifier ?? rootQualifier;
+		groups.set(
+			identity(range, declaration.name),
+			sqlColumnRef(queryLocal(declaration.name), queryLocal(range)),
+		);
+	}
+	const remaining = new Set(groups.keys());
+	for (const node of statement.sortClause ?? []) {
+		if (remaining.size === 0) break;
+		if (!('SortBy' in node)) return deferredRead('Expression ordering');
+		const fields = referenceFields(node.SortBy.node);
+		const name = outputName(fields?.at(-1));
+		const qualifier = outputName(fields?.at(-2)) ?? rootQualifier;
+		const key = name === undefined ? undefined : identity(qualifier, name);
+		if (key === undefined || !groups.has(key)) {
+			throw new InvalidOperationError(
+				'distinctOn()',
+				'Place the DISTINCT ON columns first in ORDER BY.',
+			);
+		}
+		remaining.delete(key);
+	}
+	return [...groups.values()];
+}
+
 function distinctOnPartitions(
 	statement: SelectStatement,
 	projection: SqliteReadProjection,
@@ -1957,18 +2023,7 @@ function distinctOnPartitions(
 	const groups = new Set(
 		(statement.distinctClause ?? []).map((node) => {
 			const declaration = resolveDistinctOnColumn(node, projection, column);
-			const type = classifySqliteColumn(declaration);
-			if (
-				type.kind === 'json' ||
-				type.kind === 'jsonb' ||
-				type.kind === 'list' ||
-				(type.kind === 'decimal' && type.scale === undefined)
-			) {
-				throw new InvalidOperationError(
-					'distinctOn()',
-					`Use a scalar grouping column with a supported SQLite equality in place of "${declaration.name}".`,
-				);
-			}
+			requireSqliteDistinctOnKey(declaration);
 			return declaration;
 		}),
 	);
@@ -2152,12 +2207,10 @@ function prepareSqliteRead(
 						(sqliteAggregateName(expression.name) !== undefined ||
 							jsonAssembly(expression.name)?.aggregate)),
 			));
+	const generalDistinctOn =
+		distinctOn &&
+		(windows.size > 0 || aggregateRead || !!execution?.joins.length);
 	const requiresWriter = intent.lock !== undefined;
-	if (windows.size && distinctOn)
-		deferredRead(
-			'A window with DISTINCT ON in the same SELECT',
-			'Use a separate read for the window.',
-		);
 	if (windows.size && requiresWriter)
 		throw new Error('Use forUpdate() without window outputs.');
 	if (intent.lock && intent.lock.strength !== 'forUpdate')
@@ -2179,13 +2232,6 @@ function prepareSqliteRead(
 				'Read the relation without DISTINCT.',
 			);
 	}
-	if (distinctOn && execution?.joins.length)
-		deferredRead(
-			'DISTINCT ON over joined ranges',
-			'Select one root table when using distinctOn().',
-		);
-	if (aggregateRead && distinctOn)
-		deferredRead('DISTINCT ON over grouped rows');
 	if (intent.existsWrap || (intent.countWrap && !statementRead)) {
 		deferredRead('Derived read');
 	}
@@ -2403,6 +2449,7 @@ function prepareSqliteRead(
 		},
 		dialect: {
 			...sqliteCompilerDialect,
+			...(generalDistinctOn && { compileDistinctOnAlias: () => undefined }),
 			...(cursorRead && {
 				cursor: {
 					localDeclaration(qualifier, column) {
@@ -2692,7 +2739,7 @@ function prepareSqliteRead(
 					outputColumn,
 					rootQualifier,
 					intent.distinct === true && !distinctOn,
-					distinctOn,
+					distinctOn ? (generalDistinctOn ? 'general' : 'plain') : undefined,
 					computed,
 					decimalReads,
 					bindings?.keys() ?? [],

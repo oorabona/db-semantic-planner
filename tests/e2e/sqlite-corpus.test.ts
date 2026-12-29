@@ -5599,6 +5599,348 @@ it('matches Boolean, UUID and BLOB ordering and bounds', async () => {
 	}
 });
 
+it('ranks complete joined, windowed and grouped reads before paging representatives', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const setup = `CREATE TABLE teams (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+		INSERT INTO teams VALUES (1, 'red'), (2, 'blue'), (3, 'green');
+		CREATE TABLE events (id INTEGER PRIMARY KEY, team INTEGER NOT NULL, bucket INTEGER NOT NULL, amount INTEGER NOT NULL, tag TEXT);
+		INSERT INTO events VALUES (1, 1, 0, 2, 'a'), (2, 1, 1, 12, NULL), (3, 1, 1, 10, NULL),
+			(4, 2, 0, 1, 'b'), (5, 2, 0, 1, 'b'), (6, 2, 1, 20, NULL),
+			(7, 3, 0, 4, NULL), (8, 3, 1, 8, 'c'), (9, 3, 1, 9, 'c');`;
+	await client.query(setup.replaceAll('CREATE TABLE', 'CREATE TEMP TABLE'));
+	database.exec(setup);
+	const required = { type: 'integer', nullable: false } as const;
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema({
+		events: {
+			id,
+			team: required,
+			bucket: required,
+			amount: required,
+			tag: { type: 'text', nullable: true },
+		},
+		teams: { id, label: 'text' },
+	});
+	const ranked = (sql: string, order: string) =>
+		`SELECT "__dbsp_ranked".* FROM (${sql}) AS "__dbsp_ranked" WHERE "__dbsp_ranked"."__dbsp_rank" = 1 ORDER BY ${order}`;
+	const ascending = '"__dbsp_ranked"."__dbsp_order_0" ASC NULLS LAST';
+	const descending = `${ascending}, "__dbsp_ranked"."__dbsp_order_1" DESC NULLS FIRST`;
+	const byScore = `${descending}, "__dbsp_ranked"."__dbsp_order_2" ASC NULLS LAST`;
+	const pgJoin =
+		'FROM pg_temp.events JOIN pg_temp.teams AS d ON events.team = d.id';
+	const sqliteJoin =
+		'FROM "main"."events" JOIN "main"."teams" AS "d" ON "events"."team" = "d"."id"';
+	const teamRank =
+		'SELECT "row_number"() OVER (PARTITION BY "events"."team" ORDER BY "events"."team" ASC NULLS LAST, "events"."amount" DESC NULLS FIRST, "events"."id" ASC NULLS LAST) AS "__dbsp_rank", "events"."team" AS "__dbsp_order_0", "events"."amount" AS "__dbsp_order_1", "events"."id" AS "__dbsp_order_2"';
+	const pgGroups =
+		'SELECT DISTINCT ON (team) events.team, events.bucket, count(*) AS n, sum(events.amount) AS total FROM pg_temp.events GROUP BY events.team, events.bucket';
+	const pgGroupOrder =
+		'ORDER BY events.team ASC, total DESC, events.bucket ASC';
+	const sqliteGroups =
+		'SELECT "row_number"() OVER (PARTITION BY "events"."team" ORDER BY "events"."team" ASC NULLS LAST, "sum"("events"."amount") DESC NULLS FIRST, "events"."bucket" ASC NULLS LAST) AS "__dbsp_rank", "events"."team" AS "__dbsp_order_0", "sum"("events"."amount") AS "__dbsp_order_1", "events"."bucket" AS "__dbsp_order_2", "events"."team", "events"."bucket", "count"(*) AS "n", "sum"("events"."amount") AS "total" FROM "main"."events" GROUP BY "events"."team", "events"."bucket"';
+	const sqliteWindowOrder = [
+		'WITH "__dbsp_order_values" AS MATERIALIZED (SELECT "events"."team" AS "__dbsp_order_value_0", "events"."id" AS "__dbsp_order_value_1",',
+		'"row_number"() OVER (PARTITION BY "events"."team" ORDER BY "events"."amount" DESC NULLS FIRST, "events"."id" ASC NULLS LAST) AS "__dbsp_order_value_2" FROM "main"."events")',
+		'SELECT "row_number"() OVER (PARTITION BY "__dbsp_order_values"."__dbsp_order_value_0" ORDER BY "__dbsp_order_values"."__dbsp_order_value_0" ASC NULLS LAST, "__dbsp_order_values"."__dbsp_order_value_2" DESC NULLS FIRST) AS "__dbsp_rank",',
+		'"__dbsp_order_values"."__dbsp_order_value_0" AS "__dbsp_order_0", "__dbsp_order_values"."__dbsp_order_value_2" AS "__dbsp_order_1",',
+		'"__dbsp_order_values"."__dbsp_order_value_0" AS "team", "__dbsp_order_values"."__dbsp_order_value_1" AS "id", "__dbsp_order_values"."__dbsp_order_value_2" AS "position" FROM "__dbsp_order_values"',
+	].join(' ');
+	for (const [sqlite, adapter] of [
+		[
+			false,
+			createPgAdapter(client, { borrowedClient: true, schemaName: 'pg_temp' }),
+		],
+		[true, createSqliteAdapter(database)],
+	] as const) {
+		const receipt = vi.fn();
+		let limitCount = false;
+		const hooks = createHookManager()
+			.beforeQuery((context) => {
+				if (limitCount)
+					return { ...context, intent: { ...context.intent, limit: 1 } };
+			})
+			.afterQuery(({ sql, parameters }) => {
+				receipt(sql, parameters);
+			});
+		const orm = createOrm({ schema: definition, adapter, hooks });
+		const events = orm.select('events');
+		const joined = events.join('teams', {
+			as: 'd',
+			on: eq('events.team', exprRef('teams.id')),
+		});
+		const peers = events.join('events', {
+			as: 'peer',
+			on: eq('events.team', exprRef('peer.team')),
+		});
+		const labels = joined
+			.columns(['id', exprRef('d.label').as('label')])
+			.distinctOn('d.label')
+			.orderBy('d.label')
+			.orderBy('events.amount', 'desc')
+			.orderBy('events.id');
+		const grouped = events
+			.columns(['team', 'bucket', count().as('n'), sum('amount').as('total')])
+			.groupBy(['team', 'bucket'])
+			.distinctOn('team')
+			.orderBy('team')
+			.orderBy('total', 'desc')
+			.orderBy('bucket');
+		const position = rowNumber()
+			.partitionBy('team')
+			.orderBy('amount', 'desc')
+			.orderBy('id')
+			.as('position');
+		const labelRows = [
+			{ id: 6, label: 'blue' },
+			{ id: 9, label: 'green' },
+			{ id: 2, label: 'red' },
+		];
+		const labelsSql = sqlite
+			? ranked(
+					`SELECT "row_number"() OVER (PARTITION BY "d"."label" ORDER BY "d"."label" ASC NULLS LAST, "events"."amount" DESC NULLS FIRST, "events"."id" ASC NULLS LAST) AS "__dbsp_rank", "d"."label" AS "__dbsp_order_0", "events"."amount" AS "__dbsp_order_1", "events"."id" AS "__dbsp_order_2", "events"."id", "d"."label" AS "label" ${sqliteJoin}`,
+					byScore,
+				)
+			: `SELECT DISTINCT ON (d.label) events.id, d.label AS label ${pgJoin} ORDER BY d.label ASC, events.amount DESC, events.id ASC`;
+		for (const [query, sql, params, rows] of [
+			[labels, labelsSql, [], labelRows],
+			[
+				joined
+					.columns(['team', 'id'])
+					.where(neq('d.label', 'red'))
+					.distinctOn('team')
+					.orderBy('team')
+					.orderBy('events.amount', 'desc')
+					.orderBy('events.id')
+					.limit(1),
+				sqlite
+					? `${ranked(`${teamRank}, "events"."team", "events"."id" ${sqliteJoin} WHERE "d"."label" <> $1`, byScore)} LIMIT 1`
+					: `SELECT DISTINCT ON (team) events.team, events.id ${pgJoin} WHERE d.label <> $1 ORDER BY events.team ASC, events.amount DESC, events.id ASC LIMIT 1`,
+				['red'],
+				[{ team: 2, id: 6 }],
+			],
+			[
+				peers
+					.columns(['id', exprRef('peer.id').as('peer_id')])
+					.distinctOn('peer.id')
+					.orderBy('peer.id')
+					.orderBy('events.id', 'desc')
+					.limit(3),
+				sqlite
+					? `${ranked('SELECT "row_number"() OVER (PARTITION BY "peer"."id" ORDER BY "peer"."id" ASC NULLS LAST, "events"."id" DESC NULLS FIRST) AS "__dbsp_rank", "peer"."id" AS "__dbsp_order_0", "events"."id" AS "__dbsp_order_1", "events"."id", "peer"."id" AS "peer_id" FROM "main"."events" JOIN "main"."events" AS "peer" ON "events"."team" = "peer"."team"', descending)} LIMIT 3`
+					: 'SELECT DISTINCT ON (peer.id) events.id, peer.id AS peer_id FROM pg_temp.events JOIN pg_temp.events AS peer ON events.team = peer.team ORDER BY peer.id ASC, events.id DESC LIMIT 3',
+				[],
+				[
+					{ id: 3, peer_id: 1 },
+					{ id: 3, peer_id: 2 },
+					{ id: 3, peer_id: 3 },
+				],
+			],
+			[
+				joined
+					.columns(['id', exprRef('bucket').as('team')])
+					.distinctOn('events.team')
+					.orderBy('events.team')
+					.orderBy('events.amount', 'desc')
+					.orderBy('events.id'),
+				sqlite
+					? ranked(
+							`${teamRank}, "events"."id", "events"."bucket" AS "team" ${sqliteJoin}`,
+							byScore,
+						)
+					: `SELECT DISTINCT ON (events.team) events.id, bucket AS team ${pgJoin} ORDER BY events.team ASC, events.amount DESC, events.id ASC`,
+				[],
+				[
+					{ id: 2, team: 1 },
+					{ id: 6, team: 1 },
+					{ id: 9, team: 1 },
+				],
+			],
+			[
+				events
+					.columns(['team', 'id', position])
+					.distinctOn('team')
+					.orderBy('team')
+					.orderBy('position', 'desc'),
+				sqlite
+					? ranked(sqliteWindowOrder, descending)
+					: 'SELECT DISTINCT ON (team) events.team, events.id, row_number() OVER (PARTITION BY events.team ORDER BY events.amount DESC, events.id ASC) AS position FROM pg_temp.events ORDER BY events.team ASC, position DESC',
+				[],
+				[
+					{ team: 1, id: 1, position: 3n },
+					{ team: 2, id: 5, position: 3n },
+					{ team: 3, id: 7, position: 3n },
+				],
+			],
+			[
+				grouped.offset(1).limit(1),
+				sqlite
+					? `${ranked(sqliteGroups, byScore)} LIMIT 1 OFFSET 1`
+					: `${pgGroups} ${pgGroupOrder} LIMIT 1 OFFSET 1`,
+				[],
+				[{ team: 2, bucket: 1, n: 1n, total: 20n }],
+			],
+			[
+				grouped.having(and(gt('n', 1), lte('total', 20))).limit(1),
+				sqlite
+					? `${ranked(`${sqliteGroups} HAVING "count"(*) > $1 AND "sum"("events"."amount") <= $2`, byScore)} LIMIT 1`
+					: `${pgGroups} HAVING count(*) > $1 AND sum(events.amount) <= $2 ${pgGroupOrder} LIMIT 1`,
+				sqlite ? [1n, 20n] : [1, 20],
+				[{ team: 2, bucket: 0, n: 2n, total: 2n }],
+			],
+			[
+				events
+					.columns(['team', 'tag', 'id'])
+					.distinctOn('team', 'tag')
+					.orderBy('team')
+					.orderBy('tag')
+					.orderBy('amount', 'desc')
+					.orderBy('id'),
+				sqlite
+					? ranked(
+							'SELECT "row_number"() OVER (PARTITION BY "events"."team", "events"."tag" ORDER BY "events"."team" ASC NULLS LAST, "events"."tag" ASC NULLS LAST, "events"."amount" DESC NULLS FIRST, "events"."id" ASC NULLS LAST) AS "__dbsp_rank", "events"."team" AS "__dbsp_order_0", "events"."tag" AS "__dbsp_order_1", "events"."amount" AS "__dbsp_order_2", "events"."id" AS "__dbsp_order_3", "events"."team", "events"."tag", "events"."id" FROM "main"."events"',
+							`${ascending}, "__dbsp_ranked"."__dbsp_order_1" ASC NULLS LAST, "__dbsp_ranked"."__dbsp_order_2" DESC NULLS FIRST, "__dbsp_ranked"."__dbsp_order_3" ASC NULLS LAST`,
+						)
+					: 'SELECT DISTINCT ON (team, tag) events.team, events.tag, events.id FROM pg_temp.events ORDER BY events.team ASC, events.tag ASC, events.amount DESC, events.id ASC',
+				[],
+				[
+					{ team: 1, tag: 'a', id: 1 },
+					{ team: 1, tag: null, id: 2 },
+					{ team: 2, tag: 'b', id: 4 },
+					{ team: 2, tag: null, id: 6 },
+					{ team: 3, tag: 'c', id: 9 },
+					{ team: 3, tag: null, id: 7 },
+				],
+			],
+		] as const) {
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([sql, params]);
+			await expect(query.all()).resolves.toStrictEqual(rows);
+		}
+		for (const [window, sqlitePartition, pgPartition, expected] of [
+			[
+				rowNumber().partitionBy('team').orderBy('id'),
+				'PARTITION BY "events"."team" ',
+				'PARTITION BY events.team ',
+				3n,
+			],
+			[rowNumber().orderBy('id'), '', '', 6n],
+		] as const) {
+			const query = events
+				.columns(['team', 'id', window.as('position')])
+				.distinctOn('team')
+				.orderBy('team')
+				.orderBy('amount', 'desc')
+				.orderBy('id')
+				.offset(1)
+				.limit(1);
+			const sql = sqlite
+				? `${ranked(`${teamRank}, "events"."team", "events"."id", "row_number"() OVER (${sqlitePartition}ORDER BY "events"."id" ASC NULLS LAST) AS "position" FROM "main"."events"`, byScore)} LIMIT 1 OFFSET 1`
+				: `SELECT DISTINCT ON (team) events.team, events.id, row_number() OVER (${pgPartition}ORDER BY events.id ASC) AS position FROM pg_temp.events ORDER BY events.team ASC, events.amount DESC, events.id ASC LIMIT 1 OFFSET 1`;
+			const dump = query.dump();
+			expect([dump.sql, dump.params]).toStrictEqual([sql, []]);
+			await expect(query.all()).resolves.toStrictEqual([
+				{ team: 2, id: 6, position: expected },
+			]);
+		}
+		const countSql = (sql: string) =>
+			sqlite
+				? `SELECT "count"(*) AS "_count" FROM (${sql}) AS "_count_subq"`
+				: `SELECT count(*) AS _count FROM (${sql}) AS _count_subq`;
+		const groupedCount = sqlite
+			? ranked(`${sqliteGroups} HAVING "count"(*) > $1`, byScore)
+			: `${pgGroups} HAVING count(*) > $1 ${pgGroupOrder}`;
+		const havingParams = sqlite ? [1n] : [1];
+		receipt.mockClear();
+		await expect(
+			grouped.having(gt('n', 1)).paginate({ page: 2, perPage: 1 }),
+		).resolves.toStrictEqual({
+			data: [{ team: 2, bucket: 0, n: 2n, total: 2n }],
+			pagination: {
+				page: 2,
+				perPage: 1,
+				total: 3,
+				totalPages: 3,
+				hasNextPage: true,
+				hasPrevPage: true,
+			},
+		});
+		expect(receipt.mock.calls).toStrictEqual([
+			[`${groupedCount} LIMIT 1 OFFSET 1`, havingParams],
+			[countSql(groupedCount), havingParams],
+		]);
+		const joinedCount = sqlite
+			? ranked(
+					`SELECT "row_number"() OVER (PARTITION BY "events"."team" ORDER BY "events"."team" ASC NULLS LAST, "events"."id" ASC NULLS LAST) AS "__dbsp_rank", "events"."team" AS "__dbsp_order_0", "events"."id" AS "__dbsp_order_1", "events"."team", "events"."id" ${sqliteJoin}`,
+					`${ascending}, "__dbsp_ranked"."__dbsp_order_1" ASC NULLS LAST`,
+				)
+			: `SELECT DISTINCT ON (team) events.team, events.id ${pgJoin} ORDER BY events.team ASC, events.id ASC`;
+		const countedJoin = joined
+			.columns(['team', 'id'])
+			.distinctOn('team')
+			.orderBy('team')
+			.orderBy('events.id');
+		limitCount = true;
+		receipt.mockClear();
+		await expect(
+			countedJoin.paginate({ page: 1, perPage: 1 }),
+		).resolves.toStrictEqual({
+			data: [{ team: 1, id: 1 }],
+			pagination: {
+				page: 1,
+				perPage: 1,
+				total: 1,
+				totalPages: 1,
+				hasNextPage: false,
+				hasPrevPage: false,
+			},
+		});
+		expect(receipt.mock.calls).toStrictEqual([
+			[`${joinedCount} LIMIT 1 OFFSET 0`, []],
+			[countSql(`${joinedCount} LIMIT 1`), []],
+		]);
+		limitCount = false;
+		const ungrouped = events
+			.columns(['bucket', count().as('n')])
+			.groupBy(['bucket'])
+			.distinctOn('team');
+		const wrongRange = peers
+			.columns(['id'])
+			.distinctOn('peer.id')
+			.orderBy('events.id');
+		const wrongWindowKey = events
+			.columns(['id', rowNumber().orderBy('id').as('team')])
+			.distinctOn('events.team')
+			.orderBy('team');
+		await expect(ungrouped.all()).rejects.toThrow(
+			sqlite
+				? /Include "team" in groupBy/
+				: /must appear in the GROUP BY clause/,
+		);
+		await expect(wrongRange.all()).rejects.toThrow(
+			sqlite ? /columns first in ORDER BY/ : /must match initial ORDER BY/,
+		);
+		await expect(wrongWindowKey.all()).rejects.toThrow(
+			sqlite ? /columns first in ORDER BY/ : /must match initial ORDER BY/,
+		);
+		await expect(countedJoin.cursorPaginate({ limit: 1 })).rejects.toThrow(
+			/DISTINCT ON cannot preserve representatives/,
+		);
+		if (sqlite) {
+			const streamed = [];
+			const onStart = vi.fn();
+			for await (const row of labels.stream({ chunkSize: 1, onStart }))
+				streamed.push(row);
+			expect(streamed).toStrictEqual(labelRows);
+			expect(onStart).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ sql: labelsSql, params: [] }),
+			);
+		}
+	}
+});
+
 it('binds ordered scalar BETWEEN bounds inclusively and preserves NULL under negation', async () => {
 	const definition = schema({
 		employees: {

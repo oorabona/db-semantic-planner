@@ -15,7 +15,7 @@ import type { SqliteReadProjection } from './read.js';
 type SqlNode = Parameters<CompilerDialect['render']>[0];
 type SelectStatement = Extract<SqlNode, { SelectStmt: unknown }>['SelectStmt'];
 
-/** Evaluate a selected decimal window or scalar once before expanding its sort key. */
+/** Evaluate selected values before ranking or expanding their decimal sort keys. */
 export function materializeSqliteOrdering(
 	statement: SelectStatement,
 	projection: SqliteReadProjection,

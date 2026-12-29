@@ -418,17 +418,22 @@ element. Use `@>` with a bound JSONB value to test containment. Compare `->>`
 with a literal or bound text value. JSONB operators use SQLite's limit of
 1,000 nested containers.
 
-`distinctOn()` keeps the first row in each group after filtering. Use supported
-root columns or their projected aliases for grouping and ordering. Start the
-order with the grouping columns, and add a tie breaker when the selected row
-must be predictable. Limit and offset apply to the selected rows. Grouping by
-decimals requires a declared scale, and external writes must use the adapter's
-canonical fixed-scale text. JSON, JSONB and lists cannot serve as group keys.
-For `distinctOn()` ordering, use integer, floating-point, Boolean, UUID, BLOB,
-text, temporal or exact decimal columns.
+`distinctOn()` keeps the first row in each group after filtering. For an
+ordinary joined, windowed, or grouped read, use declared source columns as
+the distinct keys. A plain read can also use a projected alias of a root
+column. Start the order with the distinct keys, and add a tie breaker when
+the selected row must be predictable. Limit and offset apply to the selected
+rows. On SQLite, joined, windowed or grouped `distinctOn()`
+reads process the complete qualifying input regardless of the page size.
+Grouping by decimals requires a declared scale, and external writes must use
+the adapter's canonical fixed-scale text. JSON, JSONB and lists cannot serve
+as group keys.
+For `distinctOn()` ordering, use supported integer, floating-point, Boolean,
+UUID, BLOB, text, temporal or exact decimal values. A read can also order by
+a supported window output or grouped aggregate.
 
 ```js
-import { cast, createOrm, exprRef, literal, op, param, schema } from '@dbsp/core';
+import { cast, createOrm, exprRef, literal, op, param, rowNumber, schema } from '@dbsp/core';
 import { createSqliteAdapter, openSqliteDatabase } from '@dbsp/adapter-sqlite';
 
 const database = openSqliteDatabase();
@@ -443,12 +448,16 @@ try {
   } });
   const orm = createOrm({ schema: definition, adapter: createSqliteAdapter(database) });
   const rows = await orm.select('employees')
-    .columns(['id', op('->>', exprRef('details'), literal('label')).as('label')])
+    .columns([
+      'id',
+      op('->>', exprRef('details'), literal('label')).as('label'),
+      rowNumber().partitionBy('department').orderBy('points').orderBy('id').as('position', { js: 'number' }),
+    ])
     .where(op('@>', exprRef('details'), cast(param('{"active":true}'), 'jsonb')))
     .distinctOn('department')
     .orderBy('department').orderBy('points', 'desc').orderBy('id')
     .all();
-  console.log(JSON.stringify(rows)); // [{"id":1,"label":"Ada"}]
+  console.log(JSON.stringify(rows)); // [{"id":1,"label":"Ada","position":2}]
 } finally {
   database.close();
 }
@@ -845,7 +854,7 @@ existing numeric read options in `.as()`. Other results use the declared
 conversion.
 
 Order by a decimal window output in the selecting read. Use a named CTE to
-filter a window output. Run `distinctOn()` and locking reads separately.
+filter a window output. Run locking reads separately from windows.
 
 ```js
 import { createOrm, eq, rank, schema } from '@dbsp/core';
@@ -1331,8 +1340,8 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `.paginate()` with a total | Count the logical row source with `COUNT(*)` | Count the result of the complete admitted read, including DISTINCT, grouping and includes | Available |
 | `.cursorPaginate()` | Typed keyset predicate plus stable sort/limit | Capture declared source cells and preserve their comparison, precision and NULL order | Available for admitted source orders |
 | `.distinct()` | `SELECT DISTINCT employees."departmentId"` | `SELECT DISTINCT "employees"."departmentId"` for comparable declared outputs | Available by type |
-| `.distinctOn()` | `DISTINCT ON (team)` with order selecting the representative | `row_number() OVER (PARTITION BY … ORDER BY …)` followed by a filter on the private rank | Available for one root and admitted grouping/sort columns |
-| Joined, grouped or computed `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the resolved source before reducing. Today, sort candidate rows and select the first per key in the application | Refused |
+| `.distinctOn()` | `DISTINCT ON (team)` with order selecting the representative | `row_number() OVER (PARTITION BY … ORDER BY …)` followed by a filter on the private rank | Available for admitted grouping and sort columns |
+| Joined, windowed or grouped `.distinctOn()` | `DISTINCT ON` on the resolved row source | Rank the complete candidate input before paging | Available in ordinary SELECTs with declared keys and supported operands |
 | `caseWhen()` text, int32 and Boolean | `CASE WHEN … THEN … END` | Same first-true-branch behavior and SQL NULL for an omitted else | Available by type |
 | Wider CASE families | CASE with PostgreSQL common-type resolution | Require matching SQLite storage and decoding and a compatible common SQL type | Refused |
 | `op('+')`, `op('-')`, `op('*')`, `fn('mod')`, `cast(count(), 'int')` | Integer operators, `mod(units, 2)`, `CAST(count(*) AS int)` | INTEGER operations with a range check at each int32 arithmetic step, `%` and `CAST("count"(*) AS int)` | Available for int32 |
@@ -1369,7 +1378,7 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | `wCount`, `wSum`, `wAvg`, `wMin`, `wMax` | Window aggregates with native default frames | Native count and typed extrema. Integer and decimal sums and averages preserve exact results through adapter callbacks | Available by input. Floating SUM/AVG and decimal window extrema are refused |
 | `lag`, `lead` | Native offset functions | One previous or next declared value, with typed decoding and explicit NULL placement | Available with a window order |
 | Ordering or predicates on exact decimal window outputs | Numeric ordering and predicates | Sort the decimal output or filter it in the receiver of a named read | Available for declared read operands |
-| Named window and `.distinctOn()` in one SELECT | The window is evaluated before rows are reduced by DISTINCT ON | Use a separate SELECT for the window | Refused |
+| Window output and `.distinctOn()` in one SELECT | The window is evaluated before rows are reduced by DISTINCT ON | Evaluate the window over its complete input before keeping the representative rows | Available in ordinary SELECTs |
 | `.unionAll()` | `SELECT … UNION ALL SELECT …`, preserving nested grouping | Native UNION ALL with matching positional storage and decoding and the first arm's keys | Available for named reads from one scope |
 | `.union()`, `.intersect()`, `.except()` | Native compound operators, including NULL equality at output positions | Native equivalents for integers, booleans, binary text and canonical fixed-scale decimals | Available by input type |
 | `.intersectAll()`, `.exceptAll()` | Native ALL variants | Counted occurrences in one native statement with the same typed equality | Available by input type |
