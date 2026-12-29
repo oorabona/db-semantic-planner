@@ -51,6 +51,7 @@ import type {
  * @param results - Query execution results
  * @param queries - Original query strings (for matching)
  * @param hasDb - Whether a database connection is available (for db.* assertions)
+ * @param options - Require observed execution and data for database assertions
  * @returns Summary with detailed results
  */
 export function runAssertions(
@@ -58,6 +59,9 @@ export function runAssertions(
 	results: AssertionQueryResult[],
 	queries: string[],
 	hasDb = false,
+	{
+		requireObservedDatabaseResult = false,
+	}: { requireObservedDatabaseResult?: boolean } = {},
 ): AssertionSummary {
 	const queryResults: QueryAssertionResult[] = [];
 	let totalPassed = 0;
@@ -91,7 +95,12 @@ export function runAssertions(
 		let allPassed = true;
 
 		for (const assertion of block.assertions) {
-			const outcome = runSingleAssertion(assertion, result, hasDb);
+			const outcome = runSingleAssertion(
+				assertion,
+				result,
+				hasDb,
+				requireObservedDatabaseResult,
+			);
 			outcomes.push(outcome);
 
 			if (outcome.skipped) {
@@ -129,11 +138,13 @@ function runSingleAssertion(
 	assertion: Assertion,
 	result: AssertionQueryResult,
 	hasDb: boolean,
+	requireObservedDatabaseResult: boolean,
 ): AssertionOutcome {
 	const { type, value } = assertion;
+	const isDatabaseAssertion = type.startsWith('db.');
 
 	// Skip db.* assertions when no database connection
-	if (type.startsWith('db.') && !hasDb) {
+	if (isDatabaseAssertion && !hasDb) {
 		return {
 			type,
 			expected: value,
@@ -144,7 +155,7 @@ function runSingleAssertion(
 			skipReason: 'No database connection (dry-run mode)',
 		};
 	}
-	if (type.startsWith('db.') && result.requiresConfirmation) {
+	if (isDatabaseAssertion && result.requiresConfirmation) {
 		return {
 			type,
 			expected: value,
@@ -155,19 +166,28 @@ function runSingleAssertion(
 		};
 	}
 	if (
-		result.dbSuccess === false &&
-		result.rowCount === undefined &&
-		(type === 'db.rows.equals' ||
-			type === 'db.rows.min' ||
-			type === 'db.rows.max')
+		requireObservedDatabaseResult &&
+		isDatabaseAssertion &&
+		type !== 'db.success'
 	) {
-		return {
-			type,
-			expected: value,
-			actual: undefined,
-			passed: false,
-			message: 'Database row count is unavailable.',
-		};
+		let message: string | undefined;
+		if (result.dbSuccess !== true)
+			message = 'Database assertions require successful execution.';
+		else if (
+			result.rows === undefined &&
+			(type === 'db.output' ||
+				type === 'db.output.contains' ||
+				type === 'db.value.equals')
+		)
+			message = 'Database rows are unavailable.';
+		if (message !== undefined)
+			return {
+				type,
+				expected: value,
+				actual: undefined,
+				passed: false,
+				message,
+			};
 	}
 
 	switch (type) {
@@ -205,7 +225,10 @@ function runSingleAssertion(
 			return assertParamsLength(result.params ?? [], value as number);
 
 		case 'params.type':
-			return assertParamsType(result.params ?? [], value as string[]);
+			return assertParamsType(
+				result.boundParameters ?? result.params ?? [],
+				value as string[],
+			);
 
 		case 'params.value':
 			return assertParamsValue(result.params ?? [], value as unknown);
@@ -236,12 +259,18 @@ function runSingleAssertion(
 			return assertSuccess(result.dbSuccess, value as boolean);
 
 		case 'db.output':
-			return assertDbOutput(result, value as TableAssertionData);
+			return assertDbOutput(
+				result,
+				value as TableAssertionData,
+				requireObservedDatabaseResult,
+			);
 
 		case 'db.output.contains':
 			return assertContains(
 				'output',
-				result.output ?? '',
+				requireObservedDatabaseResult
+					? JSON.stringify(result.rows ?? [], null, 2)
+					: (result.output ?? ''),
 				value as string,
 				'db.output.contains',
 			);

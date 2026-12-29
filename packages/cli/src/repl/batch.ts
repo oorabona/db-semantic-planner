@@ -18,6 +18,7 @@ import type { EngineEvent } from './engine/engine-types.js';
 import { ReplEngine } from './engine/repl-engine.js';
 import { formatOutput } from './output-formatter.js';
 import { describeStep, SEQUENCE_NOTE } from './program-statements.js';
+import { presentSqliteRow } from './sqlite-presentation.js';
 import type { QueryResult } from './types.js';
 
 export interface BatchModeOptions {
@@ -55,6 +56,8 @@ export interface BatchResult {
 	/** Every statement of a program that writes: `sql` is the last one. */
 	sequence?: QueryResult['sequence'];
 	error?: string;
+	/** The statement ran, but the result could not be formatted. */
+	presentationError?: string;
 	type: 'command' | 'query' | 'mutation';
 	/** Execution of the NQL program is awaiting a trailing bang. */
 	requiresConfirmation?: true;
@@ -175,6 +178,10 @@ export function mapEventsToBatchResult(
 			}),
 			...(qr.intent && { intent: qr.intent }),
 		};
+		if (qr.boundParameters !== undefined)
+			Object.defineProperty(base, 'boundParameters', {
+				value: qr.boundParameters,
+			});
 
 		// Augment with execution result if present
 		if (execResultEvent?.type === 'execution-result') {
@@ -190,19 +197,31 @@ export function mapEventsToBatchResult(
 				base.status = 'executed';
 				base.dbSuccess = true;
 				base.rowCount = er.rowCount;
-				base.rows = er.rows;
 				base.columns = er.columns;
 				if (reportAffectedRows && er.affectedRows !== undefined)
 					base.affectedRows = er.affectedRows;
-				base.output = [
+				const receiptLines = [
 					...outputLines,
 					'',
 					`Rows: ${er.rowCount}`,
 					...(base.affectedRows !== undefined
 						? [`Affected rows: ${base.affectedRows}`]
 						: []),
-					formatOutput(er.rows, er.columns, outputMode, er),
-				].join('\n');
+				];
+				try {
+					const rows = reportAffectedRows
+						? er.rows.map(presentSqliteRow)
+						: er.rows;
+					const rendered = formatOutput(rows, er.columns, outputMode, er);
+					base.rows = rows;
+					base.output = [...receiptLines, rendered].join('\n');
+				} catch (error) {
+					if (!reportAffectedRows) throw error;
+					const message =
+						error instanceof Error ? error.message : String(error);
+					base.presentationError = `Executed, the result cannot be shown: ${message}`;
+					base.output = [...receiptLines, base.presentationError].join('\n');
+				}
 			}
 		}
 
@@ -403,6 +422,7 @@ export async function executeBatch(
 				results,
 				assertionQueries,
 				!!databaseUrl || options.sqlite?.path !== undefined,
+				...(sqlite ? ([{ requireObservedDatabaseResult: true }] as const) : []),
 			)
 		: undefined;
 

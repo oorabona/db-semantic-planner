@@ -11,6 +11,7 @@ import { isExitCommand } from './batch-internals.js';
 import type { EngineEvent } from './engine/engine-types.js';
 import { readNqlConfirmation } from './mode-escape.js';
 import { describeNqlStatement } from './nql-executor.js';
+import { presentSqliteValue } from './sqlite-presentation.js';
 import type { QueryResult } from './types.js';
 
 interface SqliteBatchAdapter {
@@ -30,12 +31,12 @@ type SqliteBatchCore = Pick<
 >;
 
 async function loadSqliteBatchDependencies() {
-	const { driver, entry } =
+	const { driver, entry: adapterUrl } =
 		await loadProjectSqliteAdapter<SqliteBatchAdapter>('SQLite batches');
 	// An adapter accepts plans issued by the same installed copy of core.
-	const coreManifest = findPackageJSON('@dbsp/core', entry);
+	const coreManifest = findPackageJSON('@dbsp/core', adapterUrl);
 	const corePackage = coreManifest
-		? (createRequire(entry)(coreManifest) as {
+		? (createRequire(adapterUrl)(coreManifest) as {
 				readonly exports?: { readonly '.'?: { readonly import?: string } };
 			})
 		: undefined;
@@ -48,23 +49,6 @@ async function loadSqliteBatchDependencies() {
 		new URL(coreEntry, pathToFileURL(coreManifest)).href
 	)) as SqliteBatchCore;
 	return { driver, core };
-}
-
-function presentValue(value: unknown): unknown {
-	if (typeof value === 'bigint') return value.toString();
-	if (Array.isArray(value)) return value.map(presentValue);
-	if (value !== null && typeof value === 'object') {
-		const prototype: unknown = Object.getPrototypeOf(value);
-		if (prototype === Object.prototype || prototype === null)
-			return presentRow(value as Record<string, unknown>);
-	}
-	return value;
-}
-
-function presentRow(row: Record<string, unknown>): Record<string, unknown> {
-	return Object.fromEntries(
-		Object.entries(row).map(([key, value]) => [key, presentValue(value)]),
-	);
 }
 
 function message(error: unknown): string {
@@ -104,8 +88,9 @@ export async function openSqliteBatch(
 				database?.close();
 			},
 			async submit(input: string): Promise<EngineEvent[]> {
-				if (isExitCommand(input)) return [{ type: 'exit' }];
-				if (input.startsWith('.') || input.startsWith('!'))
+				const statement = input.trimStart();
+				if (isExitCommand(statement)) return [{ type: 'exit' }];
+				if (statement.startsWith('.') || statement.startsWith('!'))
 					return [
 						{
 							type: 'error',
@@ -113,7 +98,7 @@ export async function openSqliteBatch(
 								'SQLite batch mode accepts NQL and .exit or .quit. Confirm writes with a trailing !.',
 						},
 					];
-				const { source, confirmed } = readNqlConfirmation(input);
+				const { source, confirmed } = readNqlConfirmation(statement);
 				const read = orm.nql<Record<string, unknown>>`${nqlRaw(source)}`;
 				let result: QueryResult;
 				let writes: boolean;
@@ -123,14 +108,15 @@ export async function openSqliteBatch(
 					const { sql, params, sequence } = read.dump();
 					result = {
 						sql,
-						params: params.map(presentValue),
+						params: params.map(presentSqliteValue),
+						boundParameters: params,
 						intent: description.intent,
 						...(writes && { hasWrites: true }),
 						...(writes && !confirmed && { requiresConfirmation: true }),
 						...(sequence && {
 							sequence: sequence.map((step) => ({
 								...step,
-								params: step.params.map(presentValue),
+								params: step.params.map(presentSqliteValue),
 							})),
 						}),
 					};
@@ -149,7 +135,7 @@ export async function openSqliteBatch(
 				emptyResultColumns = [];
 				const start = performance.now();
 				try {
-					const rows = (await read.all()).map(presentRow);
+					const rows = await read.all();
 					const first = rows[0];
 					events.push({
 						type: 'execution-result',

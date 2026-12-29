@@ -500,12 +500,14 @@ export function assertDbValueEquals(
  * Assert db.output table: compare parsed markdown table against actual DB rows.
  * - Row count must match exactly
  * - Only listed columns are checked (extra actual columns ignored)
+ * - With checkProjection, listed columns must belong to the observed projection
  * - Values compared as trimmed strings
  * - "NULL" (case-sensitive) matches null/undefined actual values
  */
 export function assertDbOutput(
 	result: AssertionQueryResult,
 	tableData: TableAssertionData,
+	checkProjection = false,
 ): AssertionOutcome {
 	const { columns, rows: expectedRows } = tableData;
 	const actualRows = (result.rows ?? []) as Record<string, unknown>[];
@@ -545,19 +547,26 @@ export function assertDbOutput(
 		};
 	}
 
-	// Check expected columns exist in actual result (if any rows)
-	if (actualRows.length > 0) {
-		const firstRow = actualRows[0] as Record<string, unknown>;
+	const firstRow = actualRows[0];
+	if (firstRow || checkProjection) {
+		const projectedColumns = result.columns ?? [];
+		const available = (
+			checkProjection ? projectedColumns : Object.keys(firstRow ?? {})
+		).join(', ');
 		for (const col of columns) {
-			if (!(col in firstRow)) {
-				return {
-					type: 'db.output',
-					expected: `column "${col}" in results`,
-					actual: `columns: ${Object.keys(firstRow).join(', ')}`,
-					passed: false,
-					message: `Expected column "${col}" not found in results. Available: ${Object.keys(firstRow).join(', ')}\nActual data:\n${formatActualTable()}`,
-				};
-			}
+			if (
+				checkProjection
+					? projectedColumns.includes(col)
+					: firstRow && col in firstRow
+			)
+				continue;
+			return {
+				type: 'db.output',
+				expected: `column "${col}" in results`,
+				actual: `columns: ${available}`,
+				passed: false,
+				message: `Expected column "${col}" not found in results. Available: ${available}\nActual data:\n${formatActualTable()}`,
+			};
 		}
 	}
 
