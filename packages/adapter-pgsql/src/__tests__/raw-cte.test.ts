@@ -1177,7 +1177,9 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 		// base: $1=1, step: $2='active', maxDepth: $3=5
 		// step already has WHERE → depth guard becomes: AND chain.depth < $3
 		expect(dump.params).toEqual([1, 'active', 5]);
-		expect(ws(dump.sql)).toContain('WHERE chain.name = $2 AND chain.depth < $3');
+		expect(ws(dump.sql)).toContain(
+			'WHERE chain.name = $2 AND chain.depth < $3',
+		);
 	});
 
 	it('T14: maxDepth without depthColumn defaults to "depth"', () => {
