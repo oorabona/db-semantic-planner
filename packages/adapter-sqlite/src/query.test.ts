@@ -2120,7 +2120,6 @@ test('refuses unsupported computed reads before preparing SQL', async () => {
 				fn('dbsp_jsonb_text', exprRef('detail'), literal('label')),
 				extraction(literal(false)),
 				extraction(exprRef('bytes')),
-				op('->>', op('->', exprRef('detail'), literal('x')), literal('label')),
 				op(
 					'->>',
 					fn(
@@ -2215,8 +2214,8 @@ test('refuses computed JSONB chains without declared provenance or a supported t
 	const database = openSqliteDatabase();
 	try {
 		database.exec(`
-			CREATE TABLE documents (id INTEGER, payload jsonb_text, plain json_text);
-			INSERT INTO documents VALUES (1, '{"child":{"true":"Bound","label":"Nested"}}', '{"child":{"label":"Nested"}}');
+			CREATE TABLE documents (id INTEGER, payload jsonb_text, plain json_text, selector TEXT);
+			INSERT INTO documents VALUES (1, '{"child":{"true":"Bound","label":"Nested"}}', '{"child":{"label":"Nested"}}', 'CHILD');
 		`);
 		const orm = createOrm({
 			schema: schema({
@@ -2224,6 +2223,7 @@ test('refuses computed JSONB chains without declared provenance or a supported t
 					id: 'integer',
 					payload: 'jsonb',
 					plain: { type: 'json', dbType: 'json' },
+					selector: 'text',
 				},
 			}),
 			adapter: createSqliteAdapter(database),
@@ -2245,11 +2245,15 @@ test('refuses computed JSONB chains without declared provenance or a supported t
 			op('->>', op('->', exprRef('plain'), param('child')), param('label')),
 		);
 		const boolKey = fn('lower', op('->>', child, param(true)));
+		const computedKey = op('->', payload, fn('lower', exprRef('selector')));
+		const computedIntermediate = fn(
+			'lower',
+			op('->>', computedKey, param('label')),
+		);
 		const named = orm.withCte('picked').as(read.columns(['id', 'payload']));
 		const local = named.query((from) =>
 			from.select('picked').columns([computed.as('value')]),
 		);
-		const mutation = orm.delete('documents').where(forged.eq(param('nested')));
 		const prepare = vi.spyOn(database, 'prepare');
 		for (const [select, expected] of [
 			[
@@ -2257,16 +2261,26 @@ test('refuses computed JSONB chains without declared provenance or a supported t
 				'Use a declared JSONB column or a -> extraction.',
 			],
 			[read.columns([boolKey.as('value')]), 'Invalid SQLite computed read'],
+			[
+				read.columns([computedIntermediate.as('value')]),
+				'Invalid SQLite computed read',
+			],
 			[read.columns([forged.as('value')]), 'Invalid SQLite computed read'],
 			[local, 'Invalid SQLite computed read'],
 		] as const) {
 			expect(() => select.dump()).toThrow(expected);
 			await expect(select.all()).rejects.toThrow(expected);
 		}
-		expect(() => mutation.dump()).toThrow('Invalid SQLite computed read');
-		await expect(mutation.execute()).rejects.toThrow(
-			'Invalid SQLite computed read',
-		);
+		for (const mutation of [
+			orm.delete('documents').where(forged.eq(param('nested'))),
+			orm.delete('documents').where(boolKey.eq(param('bound'))),
+			orm.delete('documents').where(computedIntermediate.eq(param('nested'))),
+		]) {
+			expect(() => mutation.dump()).toThrow('Invalid SQLite computed read');
+			await expect(mutation.execute()).rejects.toThrow(
+				'Invalid SQLite computed read',
+			);
+		}
 		expect(prepare).not.toHaveBeenCalled();
 	} finally {
 		database.close();

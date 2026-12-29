@@ -3207,7 +3207,7 @@ it('computes chained JSONB text in reads and write filters on both engines', asy
 		CREATE TABLE documents(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts, payload JSONB);
 		INSERT INTO accounts VALUES (1,'old'),(2,'old'),(3,'old'),(4,'old');
 		INSERT INTO documents VALUES
-			(11,1,'{"child":{"label":"Nested","n":900719925474099300001.0010},"items":[{"label":"Nested"}],"words":["NESTED"]}'),
+			(11,1,'{"child":{"label":"Nested","n":900719925474099300001.0010},"items":[{"label":"Nested"}],"words":["FIRST","NESTED"]}'),
 			(22,2,'{"child":{"label":null},"items":[]}'),
 			(33,3,NULL),(44,4,'{"child":{"label":"Other"},"items":[{"label":"Other"}]}');`;
 	await client.query(setup.replaceAll('CREATE TABLE', 'CREATE TEMP TABLE'));
@@ -3257,7 +3257,7 @@ it('computes chained JSONB text in reads and write filters on both engines', asy
 		const arrayTerminal = op(
 			'->>',
 			op('->', payload, literal('words')),
-			literal(0),
+			literal(-1),
 		);
 		const selectDocs = `SELECT ${documentId} FROM ${documentsSql}`;
 		const whereMatches = postgres
@@ -3311,7 +3311,7 @@ it('computes chained JSONB text in reads and write filters on both engines', asy
 			],
 			[
 				docs.where(fn('lower', arrayTerminal).eq(param('nested'))),
-				`${selectDocs} WHERE ${postgres ? "lower((documents.payload -> 'words') ->> 0)" : `"lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents"."payload", 'words'), 0))`} = $1 ORDER BY ${documentId} ${order}`,
+				`${selectDocs} WHERE ${postgres ? "lower((documents.payload -> 'words') ->> -1)" : `"lower"("dbsp_jsonb_text"("dbsp_jsonb_extract"("documents"."payload", 'words'), -1))`} = $1 ORDER BY ${documentId} ${order}`,
 				['nested'],
 				[{ id: 11 }],
 			],

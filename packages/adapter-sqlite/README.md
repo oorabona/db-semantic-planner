@@ -470,9 +470,9 @@ of object keys. Arrays preserve order and multiplicity. Plain `json` has no
 document equality operator.
 
 Computed functions such as `lower()` take the text from `->>` on a declared
-JSONB column or a chain of `->` extractions from it. Use a literal key, a
-bound text key, or a literal integer array index for the final selector.
-A NULL selector gives SQL NULL.
+JSONB column or a chain of `->` extractions from it. Supply a literal or
+bound selector for each `->`. Use a literal key, a bound text key, or a
+literal integer array index for `->>`. A NULL selector gives SQL NULL.
 
 Use `rangeContains`, `rangeContainedBy` or `rangeOverlaps` for supported
 list columns. Supply a bound list or a declared list expression of the same

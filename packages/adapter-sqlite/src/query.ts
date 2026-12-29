@@ -318,9 +318,14 @@ function jsonTextSourceColumn(
 	return outputName(fields.at(-1));
 }
 
-function admitsJsonTextKey(right: SqlNode, parameters: unknown[]): boolean {
+function admitsJsonScalarKey(
+	right: SqlNode,
+	parameters: unknown[],
+	terminal: boolean,
+): boolean {
 	const bound = 'ParamRef' in right ? right.ParamRef.number : undefined;
 	if (bound === undefined) return admitJsonbLiteralKey(literalValue(right));
+	if (!terminal) return true;
 	const key = parameters[bound - 1];
 	return key === null || typeof key === 'string';
 }
@@ -2404,8 +2409,9 @@ function prepareSqliteRead(
 					);
 				}
 				// Check the terminal key before the native operator normalizes its bind.
-				const terminalTextKey =
-					operator === '->>' && admitsJsonTextKey(right, parameters);
+				const scalarKey =
+					(operator === '->' || operator === '->>') &&
+					admitsJsonScalarKey(right, parameters, operator === '->>');
 				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
 					operator,
 					left,
@@ -2427,9 +2433,10 @@ function prepareSqliteRead(
 				jsonExtraction.set(compiled, {
 					kind: operator === '->' ? 'jsonb' : 'text',
 					...(range && { range }),
-					scalarTextSource: operator === '->' && scalarTextSource,
+					scalarTextSource: operator === '->' && scalarKey && scalarTextSource,
 				});
-				if (terminalTextKey && scalarTextSource) jsonText.add(compiled);
+				if (operator === '->>' && scalarKey && scalarTextSource)
+					jsonText.add(compiled);
 				return compiled;
 			},
 			render(node, parameters = []) {
@@ -3002,16 +3009,16 @@ export function sqliteMutationCompiler(
 					parameters,
 				);
 				if (predicate) return predicate;
-				const terminalTextKey =
-					operator === '->>' && admitsJsonTextKey(right, parameters);
+				const scalarKey =
+					(operator === '->' || operator === '->>') &&
+					admitsJsonScalarKey(right, parameters, operator === '->>');
 				const compiled = sqliteCompilerDialect.compileJsonOperator?.(
 					operator,
 					left,
 					right,
 					parameters,
 				);
-				if (!compiled || (operator !== '->' && !terminalTextKey))
-					return compiled;
+				if (!compiled || !scalarKey) return compiled;
 				const operand = resolvedColumns.get(left);
 				const range = operand?.range ?? mutationRoot;
 				const column = range && jsonTextSourceColumn(left, range.alias);
