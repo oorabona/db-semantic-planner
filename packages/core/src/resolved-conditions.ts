@@ -20,6 +20,7 @@ import {
 	type ResolvedRelationPredicate,
 	type ResolvedRhs,
 	type ResolvedSubqueryBody,
+	type SelectExecution,
 	type WhereFieldRow,
 	type WhereIntent,
 } from '@dbsp/types';
@@ -78,7 +79,12 @@ import {
 	quotedNames,
 } from './range-refusals.js';
 import { recursionForm, testsNothing } from './recursive-predicates.js';
-import { type RelationRange, RelationRanges } from './relation-ranges.js';
+import {
+	followedByJoins,
+	joinedPathRange,
+	type RelationRange,
+	RelationRanges,
+} from './relation-ranges.js';
 import {
 	getRelationalReadPolicy,
 	registerDeclaringModel,
@@ -245,6 +251,46 @@ export function resolveSelectWhere(
 				}
 			: undefined,
 	);
+}
+
+/** Resolve a scalar key against the rows visible to the root WHERE. */
+export function resolveReadWhereColumn(
+	{ rootRange, joins }: SelectExecution,
+	model: ModelIR,
+	key: { readonly table: string | null; readonly column: string },
+): ResolvedColumnOperand | undefined {
+	const visible = [rootRange, ...joins.map(({ range }) => range)];
+	if (key.table !== null) {
+		const sameTable = visible.filter(
+			(range) => range.source === 'declared' && range.table === key.table,
+		);
+		const range = sameTable.includes(rootRange)
+			? rootRange
+			: (sameTable.find(({ alias }) => alias === key.table) ??
+				(sameTable.length === 1 ? sameTable[0] : undefined));
+		return range && { kind: 'column', range, column: key.column };
+	}
+
+	// A NULL predicate resolves the key exactly as a field written in WHERE.
+	const resolved = resolveSelectWhere(
+		{ kind: 'null', field: key.column, operator: 'isNotNull' },
+		rootRange,
+		visible,
+		new RangeAllocator(),
+		model,
+		joins.length,
+	);
+	const predicate =
+		resolved?.kind === 'relation' ? resolved.predicate : resolved;
+	if (predicate?.kind !== 'null' || predicate.left.kind !== 'column') return;
+	if (resolved?.kind !== 'relation') return predicate.left;
+	const range = joinedPathRange(
+		followedByJoins(joins),
+		resolved.source,
+		resolved.path.logicalSegments,
+		'WHERE qualifier',
+	);
+	return range && { ...predicate.left, range };
 }
 
 /** A range whose row cannot be read, and how a read of it is refused. */

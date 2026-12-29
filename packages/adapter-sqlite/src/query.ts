@@ -21,6 +21,7 @@ import {
 	getRelationalReadPolicy,
 	includeStrategyOf,
 	isRewrittenSubqueryPredicate,
+	resolveReadWhereColumn,
 	SQLITE_CAPABILITIES,
 } from '@dbsp/core/internal';
 import {
@@ -2764,62 +2765,28 @@ function prepareSqliteRead(
 		);
 	}
 	const rootQualifier = execution?.rootRange.alias ?? table.name;
-	const resolveFts5Key: Fts5KeyResolver | undefined = fts5Read
-		? ({ table: declaringTable, column: requested }, helper) => {
-				const root = ranges.get(foldSqliteIdentifier(rootQualifier));
-				const declared = [...ranges.values()].filter(
-					({ source }) => source === 'declared',
-				);
-				const scope =
-					declaringTable === null
-						? declared
-						: root?.source === 'declared' && root.table === declaringTable
-							? [root]
-							: declared.filter(({ table }) => table === declaringTable);
-				const matchesQualifier = (qualifier: string, field: string) => {
-					const end = qualifier.length;
-					return (
-						requested[end] === '.' &&
-						foldSqliteIdentifier(requested.slice(0, end)) ===
-							foldSqliteIdentifier(qualifier) &&
-						requested.slice(end + 1) === field
-					);
-				};
-				const candidates = (useTableName: boolean) =>
-					scope.flatMap((range) =>
-						(deps.model.getTable(range.table)?.columns ?? []).flatMap(
-							(column) => {
-								const matches =
-									declaringTable !== null
-										? column.name === requested
-										: (range === root && column.name === requested) ||
-											matchesQualifier(
-												useTableName ? range.table : range.alias,
-												column.name,
-											);
-								return matches ? [{ range, column }] : [];
-							},
-						),
-					);
-				const aliases = candidates(false);
-				const matches =
-					declaringTable === null && aliases.length === 0
-						? candidates(true)
-						: aliases;
-				if (matches.length > 1)
-					throw new InvalidOperationError(
-						helper,
-						'The FTS5 key is ambiguous. Use a distinct range alias or a direct column reference.',
-					);
-				const match = matches[0];
-				if (!match || classifySqliteColumn(match.column).kind !== 'integer')
-					throw new InvalidOperationError(
-						helper,
-						'Use a visible declared integer column as the FTS5 key.',
-					);
-				return { field: match.column.name, qualifier: match.range.alias };
-			}
-		: undefined;
+	const resolveFts5Key: Fts5KeyResolver | undefined =
+		fts5Read && execution
+			? (key, helper) => {
+					const operand = resolveReadWhereColumn(execution, deps.model, key);
+					const column =
+						operand?.range.source === 'declared'
+							? deps.model
+									.getTable(operand.range.table)
+									?.columns.find(({ name }) => name === operand.column)
+							: undefined;
+					if (
+						!operand ||
+						!column ||
+						classifySqliteColumn(column).kind !== 'integer'
+					)
+						throw new InvalidOperationError(
+							helper,
+							'Use a visible declared integer column as the FTS5 key.',
+						);
+					return { field: column.name, qualifier: operand.range.alias };
+				}
+			: undefined;
 	if (rankOperation) checkSqliteRankedProjection(intent);
 	const rankSources: RankedReadSources | undefined = generalDistinctOn
 		? {

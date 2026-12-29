@@ -168,6 +168,7 @@ export {
 export {
 	isRewrittenSubqueryPredicate,
 	resolveFromlessExpression,
+	resolveReadWhereColumn,
 	resolveSelectWhere,
 	resolveValueExpression,
 } from './resolved-conditions.js';

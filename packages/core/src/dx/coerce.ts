@@ -282,7 +282,7 @@ export function directColumnReference(
 ): { table: string; column: string } {
 	assertCompatibleValue(leaf, helper);
 	if (!isColumnRef(leaf))
-		return refuse(helper, 'a value other than a direct ColumnRef');
+		throw new InvalidOperationError(helper, 'Use a direct ColumnRef.');
 	checkDirectColumnRef(leaf, EXPRESSION_ARGUMENT, Reflect.get);
 	return { table: leaf[TABLE_META], column: leaf[COLUMN_META] };
 }

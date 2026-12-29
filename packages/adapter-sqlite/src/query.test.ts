@@ -60,6 +60,7 @@ import type { QueryIntent } from '@dbsp/types';
 import { expect, test, vi } from 'vitest';
 import {
 	createSqliteAdapter,
+	type Fts5SearchOptions,
 	fts5Match,
 	fts5Score,
 	generateDDL,
@@ -731,11 +732,197 @@ test('keeps an issued FTS5 key on its declared table when a join can also parse 
 	]);
 	expect(await root.where(fts5Match(options)).all()).toStrictEqual([{ id: 1 }]);
 	expect(
-		await root.where(fts5Match({ ...options, key: 'app.documents.id' })).all(),
+		await root.where(fts5Match({ ...options, key: 'id' })).all(),
 	).toStrictEqual([{ id: 1 }]);
 	await expect(
 		joined.where(fts5Match({ ...options, key: 'app.documents.id' })).all(),
-	).rejects.toThrow('FTS5 key is ambiguous');
+	).rejects.toThrow(/documents.*(relation|categories)|relation.*documents/i);
+});
+
+test('resolves FTS5 qualifiers and joined paths as ordinary WHERE fields', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`
+		CREATE TABLE documents (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+		CREATE TABLE folders (id INTEGER PRIMARY KEY, docId INTEGER, tagId INTEGER, tagMirror INTEGER, "app.id" INTEGER);
+		CREATE TABLE tags (id INTEGER PRIMARY KEY, docId INTEGER);
+		CREATE TABLE labels (code INTEGER PRIMARY KEY);
+		INSERT INTO documents VALUES (1, 'trail'), (2, 'lake');
+		INSERT INTO folders VALUES (10, 1, 2, 2, 2), (20, 2, 1, 1, 1), (30, NULL, 1, 1, 1);
+		INSERT INTO tags VALUES (1, 2), (2, 1);
+		INSERT INTO labels VALUES (1), (2);
+		CREATE VIRTUAL TABLE idx USING fts5(body, content='documents', content_rowid='id');
+		INSERT INTO idx(idx) VALUES ('rebuild');
+	`);
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema({
+		documents: { id, body: 'text' },
+		folders: {
+			id,
+			docId: ref('documents', { as: 'document', nullable: true }),
+			tagId: ref('tags', { as: 'tag' }),
+			tagMirror: ref('tags', { as: 'documents' }),
+			'app.id': 'integer',
+		},
+		tags: { id, docId: ref('documents', { as: 'document' }) },
+		labels: { code: id },
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const folders = orm.select('folders');
+	const joined = folders.join('document', { as: 'doc', type: 'left' });
+	const twice = folders
+		.join('document', { as: 'documents' })
+		.join('documents', {
+			as: 'second',
+			on: eq('folders.tagId', exprRef('second.id')),
+		});
+	const direct = orm.tables.documents.id;
+	const table = 'idx';
+	const query = 'trail';
+	const nested = folders.join('tag.document', { as: 'nested' });
+	const collision = joined.join('documents', { as: 'tag' });
+	const literalDot = folders
+		.join('document', { as: 'app', type: 'left' })
+		.join('document', { as: 'other', type: 'left' });
+	const firstDocumentScores = [
+		{ id: 10, score: -0.000001 },
+		{ id: 20, score: null },
+		{ id: 30, score: null },
+	];
+	type SearchRead = {
+		all(): Promise<unknown>;
+		where(filter: ReturnType<typeof fts5Match>): SearchRead;
+		orderBy(column: 'id'): SearchRead;
+	};
+	type SearchSource = {
+		columns(
+			fields: readonly ['id'] | readonly ['id', ReturnType<typeof fts5Score>],
+		): SearchRead;
+	};
+	const cases: {
+		source: SearchSource;
+		key: Fts5SearchOptions['key'];
+		ordinary: () => Promise<unknown>;
+		matchingIds: { id: number }[];
+		scored: { id: number; score: number | null }[];
+	}[] = [
+		{
+			source: joined,
+			key: 'document.id',
+			ordinary: () =>
+				joined.columns(['id']).where(eq('document.id', 1)).orderBy('id').all(),
+			matchingIds: [{ id: 10 }],
+			scored: firstDocumentScores,
+		},
+		{
+			source: nested,
+			key: 'tag.document.id',
+			ordinary: () =>
+				nested
+					.columns(['id'])
+					.where(eq('tag.document.id', 1))
+					.orderBy('id')
+					.all(),
+			matchingIds: [{ id: 10 }],
+			scored: firstDocumentScores,
+		},
+		{
+			source: collision,
+			key: 'documents.id',
+			ordinary: () =>
+				collision
+					.columns(['id'])
+					.where(eq('documents.id', 1))
+					.orderBy('id')
+					.all(),
+			matchingIds: [{ id: 10 }],
+			scored: firstDocumentScores,
+		},
+		{
+			source: twice,
+			key: direct,
+			ordinary: () =>
+				twice.columns(['id']).where(eq(direct, 1)).orderBy('id').all(),
+			matchingIds: [{ id: 10 }],
+			scored: [
+				{ id: 10, score: -0.000001 },
+				{ id: 20, score: null },
+			],
+		},
+		{
+			source: twice,
+			key: 'second.id',
+			ordinary: () =>
+				twice.columns(['id']).where(eq('second.id', 1)).orderBy('id').all(),
+			matchingIds: [{ id: 20 }],
+			scored: [
+				{ id: 10, score: null },
+				{ id: 20, score: -0.000001 },
+			],
+		},
+		{
+			source: literalDot,
+			key: 'app.id',
+			ordinary: () =>
+				literalDot.columns(['id']).where(eq('app.id', 1)).orderBy('id').all(),
+			matchingIds: [{ id: 10 }],
+			scored: firstDocumentScores,
+		},
+	];
+	for (const { source, key, ordinary, matchingIds, scored } of cases) {
+		expect(await ordinary()).toStrictEqual(matchingIds);
+		expect(
+			await source
+				.columns(['id'])
+				.where(fts5Match({ table, key, query }))
+				.orderBy('id')
+				.all(),
+		).toStrictEqual(matchingIds);
+		expect(
+			await source
+				.columns(['id', fts5Score({ table, key, query })])
+				.orderBy('id')
+				.all(),
+		).toStrictEqual(scored);
+	}
+
+	const shadowed = joined.join('labels', {
+		as: 'documents',
+		on: eq('folders.tagId', exprRef('documents.code')),
+	});
+	const values = batchValues(
+		[
+			[10, 20, 30],
+			[2, 1, 1],
+		],
+		['fid', 'id'],
+		['integer', 'integer'],
+		{ alias: 'documents' },
+	);
+	const local = joined.join(values, {
+		on: eq('folders.id', exprRef('documents.fid')),
+	});
+	const key = 'documents.id';
+	// @ts-expect-error An untyped caller can name a column the alias does not own.
+	const missingColumn = shadowed.where(eq(key, 1));
+	await expect(missingColumn.all()).rejects.toThrow(
+		'outside the declared columns of "labels"',
+	);
+	expect(
+		await local.columns(['id']).where(eq(key, 1)).orderBy('id').all(),
+	).toStrictEqual([{ id: 20 }, { id: 30 }]);
+	const invalid: readonly SearchSource[] = [shadowed, local];
+	for (const source of invalid) {
+		await expect(
+			source.columns(['id']).where(fts5Match({ table, key, query })).all(),
+		).rejects.toThrow('visible declared integer column');
+		await expect(
+			source.columns(['id', fts5Score({ table, key, query })]).all(),
+		).rejects.toThrow('visible declared integer column');
+	}
 });
 
 test('runs FTS5 through query hooks and the native authorizer', async (test) => {
