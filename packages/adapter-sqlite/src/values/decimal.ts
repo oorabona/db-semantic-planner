@@ -111,6 +111,50 @@ export function formatDecimalCoefficient(
 	);
 }
 
+export function calculateDecimal(
+	left: unknown,
+	operator: unknown,
+	right: unknown,
+): string | null {
+	if (left === null || right === null) return null;
+	const a = typeof left === 'string' && readDecimalCoefficient(left);
+	const b = typeof right === 'string' && readDecimalCoefficient(right);
+	if (!a || !b) throw new TypeError('Decimal arithmetic requires exact text.');
+
+	let coefficient: bigint;
+	let scale: number;
+	if (operator === '*') {
+		coefficient = a.coefficient * b.coefficient;
+		scale = a.scale + b.scale;
+		if (scale > maxFractionDigits) {
+			const divisor = 10n ** BigInt(scale - maxFractionDigits);
+			const magnitude = coefficient < 0n ? -coefficient : coefficient;
+			const rounded = (magnitude + divisor / 2n) / divisor;
+			coefficient = coefficient < 0n ? -rounded : rounded;
+			scale = maxFractionDigits;
+		}
+	} else if (operator === '+' || operator === '-') {
+		scale = Math.max(a.scale, b.scale);
+		const leftAligned = a.coefficient * 10n ** BigInt(scale - a.scale);
+		const rightAligned = b.coefficient * 10n ** BigInt(scale - b.scale);
+		coefficient =
+			operator === '+'
+				? leftAligned + rightAligned
+				: leftAligned - rightAligned;
+	} else {
+		throw new TypeError(
+			'Use addition, subtraction or multiplication for exact decimals.',
+		);
+	}
+	const result = formatDecimalCoefficient(coefficient, scale);
+	const point = result.indexOf('.');
+	const wholeLength =
+		(point === -1 ? result.length : point) - Number(coefficient < 0n);
+	if (wholeLength > maxIntegerDigits)
+		throw new RangeError('numeric value out of range');
+	return result;
+}
+
 function leadingGroup(value: bigint, scale: number) {
 	if (value === 0n) return { weight: 0, digit: 0 };
 	const digits = String(value);
