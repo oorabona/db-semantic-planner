@@ -239,6 +239,11 @@ identify native table modes, rowid generation and conflict policies the snapshot
 observed. The comparison uses the captured data and can run after closing the
 connection.
 
+For a named CHECK, native `CHECK ( sku <> 'out  of stock' )` matches the
+declared predicate `sku <> 'out  of stock'`. Changing the literal to
+`'out of stock'` still reports drift. Whitespace at the end of a trailing line
+comment also counts as delimiter padding.
+
 Schema generation, comparison and migration name the first unsupported table
 field. Row-level security uses PostgreSQL's `rlsEnabled` and `policies` fields.
 For SQLite, omit those fields. Use a default filter for query selection or

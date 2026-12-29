@@ -58,7 +58,12 @@ interface Token {
 }
 
 export function trimSqliteWhitespace(sql: string): string {
-	return sql.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+	const whitespace = '\t\n\f\r ';
+	let start = 0;
+	let end = sql.length;
+	while (start < end && whitespace.includes(sql.charAt(start))) start++;
+	while (end > start && whitespace.includes(sql.charAt(end - 1))) end--;
+	return sql.slice(start, end);
 }
 
 function isWordCharacter(character: string): boolean {
