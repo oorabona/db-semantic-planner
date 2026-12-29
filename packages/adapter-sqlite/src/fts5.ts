@@ -8,6 +8,7 @@ import {
 	sqlResTarget,
 } from '@dbsp/adapter-pgsql/internal';
 import {
+	type AliasedExprColumn,
 	boolFn,
 	type ColumnRef,
 	ExpressionRef,
@@ -61,8 +62,12 @@ export function fts5Match(options: Fts5SearchOptions): PredicateExpressionRef {
 }
 
 /** Return the native relevance score for one FTS5 row. Smaller scores rank first. */
-export function fts5Score(options: Fts5SearchOptions): ExpressionRef {
-	return fn(fts5ScoreFunction, ...searchArguments(options, 'fts5Score()'));
+export function fts5Score(
+	options: Fts5SearchOptions,
+): ExpressionRef & AliasedExprColumn<'score'> {
+	return fn(fts5ScoreFunction, ...searchArguments(options, 'fts5Score()')).as(
+		'score',
+	);
 }
 
 function checkTableName(
@@ -90,8 +95,10 @@ function scopeInput(
 	const call = node.FuncCall;
 	const { funcname, args } = call;
 	if (funcname?.length !== 1 || outputName(funcname[0]) !== name) return;
-	const [tableNode, key, query] = args ?? [];
 	const helper = name === fts5MatchFunction ? 'fts5Match()' : 'fts5Score()';
+	if (args?.length !== 3)
+		throw new InvalidOperationError(helper, 'Use exactly three arguments.');
+	const [tableNode, key, query] = args;
 	if (
 		call.agg_filter ||
 		call.agg_distinct ||

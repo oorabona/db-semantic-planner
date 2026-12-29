@@ -54,6 +54,7 @@ const employees = schema({
 
 test('shares worker and borrowed FTS5 results and rebuilds scores after indexed writes', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'dbsp-sqlite-fts5-'));
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
 	const path = join(directory, 'search.sqlite');
 	const definition = schema({
 		documents: { id: { type: 'integer', primaryKey: true }, body: 'text' },
@@ -130,12 +131,13 @@ test('shares worker and borrowed FTS5 results and rebuilds scores after indexed 
 			).toStrictEqual([{ id: 1 }]);
 			await orm.delete('documents').where(eq('id', 3)).execute();
 			expect(await search.all()).toStrictEqual([]);
+			await orm.insert('documents').values({ id: 3, body: 'marsh' }).execute();
+			expect(await search.all()).toStrictEqual([]);
 		} finally {
 			await worker.close();
 		}
 	} finally {
 		borrowed.close();
-		rmSync(directory, { recursive: true, force: true });
 	}
 });
 

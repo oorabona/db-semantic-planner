@@ -710,14 +710,16 @@ SQLite sorts projected column aliases by their qualified sources. With
 
 ## Search with FTS5
 
-Use `fts5Match()` to filter declared rows through an FTS5 table in `main` and
-`fts5Score()` to select or sort SQLite's `bm25()` score. Bind an FTS5 query
-string and give each helper the integer key that maps to the index's `rowid`.
-Choose a name other than `rowid` for the FTS5 table.
-Sort the projected score alias in ascending order to put the best matches
-first. A missing match gives a NULL score. To order by score, use an ungrouped
-read without `DISTINCT` or `DISTINCT ON`. Use `fts5Match()` and `fts5Score()`
-on SQLite in place of the ParadeDB search helpers.
+Use `fts5Match()` in the `WHERE` of a standalone typed read to filter through
+an FTS5 table in `main`. In an ungrouped, non-aggregate read, `fts5Score()`
+selects or sorts by SQLite's `bm25()` score. Bind an FTS5 query string and give
+each helper the integer key that maps to the index's `rowid`. Choose a name
+other than `rowid` for the FTS5 table.
+Sort the projected score in ascending order to put the best matches first.
+The default score alias is `score`. A missing match gives a NULL score.
+Score ordering requires a read without `DISTINCT` or `DISTINCT ON`. Use
+`fts5Match()` and `fts5Score()` on SQLite in place of the ParadeDB search
+helpers.
 
 Create the external-content table, its maintenance triggers and its initial
 index in the same transaction. The example creates the index from existing
@@ -769,7 +771,7 @@ try {
       .orderBy('score', 'asc')
       .orderBy('id')
       .paginate({ page: 1, perPage: 10 });
-    console.log(page.data.map(({ id }) => id), page.pagination.total); // [3, 1] 2
+    console.log(JSON.stringify({ ids: page.data.map(({ id }) => id), total: page.pagination.total }));
   } finally {
     await adapter.close();
   }

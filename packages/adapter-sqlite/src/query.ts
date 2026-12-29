@@ -2769,7 +2769,7 @@ function prepareSqliteRead(
 				const range = ranges.get(
 					foldSqliteIdentifier(qualifier ?? rootQualifier),
 				);
-				if (!range || range.source !== 'declared')
+				if (range?.source !== 'declared')
 					throw new InvalidOperationError(
 						helper,
 						'Use a visible declared integer column as the FTS5 key.',
@@ -2996,6 +2996,18 @@ function prepareSqliteRead(
 		},
 		dialect: {
 			...sqliteCompilerDialect,
+			...(fts5Read &&
+				!aggregateRead &&
+				!intent.distinct &&
+				!distinctOn && {
+					omitCountSortExpression: (expression) =>
+						expression.kind === 'customFn' &&
+						expression.name === fts5ScoreFunction &&
+						expression.args.length === 3 &&
+						expression.filter === undefined &&
+						!expression.distinct &&
+						!expression.aggOrderBy?.length,
+				}),
 			recordBindingRelationColumn(output, fields) {
 				if (!fields.selectedColumn) return;
 				const related = deps.model.getTable(
@@ -3324,8 +3336,20 @@ function prepareSqliteRead(
 					ordinaryRead ? 'ordinary' : recursiveArm ? 'recursive' : undefined,
 					fts5Score,
 				);
-				for (const score of outputs) {
-					if (score.kind !== 'value' || score.computed !== 'fts5') continue;
+				const scores = outputs.flatMap((output) =>
+					output.kind === 'value' && output.computed === 'fts5' ? [output] : [],
+				);
+				if (
+					scores.length &&
+					outputs.some(
+						(item) => item.kind === 'value' && !isWellFormedText(item.output),
+					)
+				)
+					throw new InvalidOperationError(
+						'fts5Score()',
+						'Use well-formed Unicode output names without NUL.',
+					);
+				for (const score of scores) {
 					const name = foldSqliteIdentifier(score.output);
 					if (
 						outputs.some((other) =>
@@ -3342,7 +3366,16 @@ function prepareSqliteRead(
 							'Use a distinct output alias for the FTS5 score.',
 						);
 				}
-				projection = { table, outputs };
+				projection = {
+					table,
+					outputs,
+					...(scores.length &&
+						outputs.some(({ kind }) => kind === 'star') && {
+							fts5Aliases: scores.map(({ output }) =>
+								foldSqliteIdentifier(output),
+							),
+						}),
+				};
 				const publicRankOutputs = rankOperation
 					? explicitSqliteReadOutputs(
 							projection,
