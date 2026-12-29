@@ -26,6 +26,7 @@ import {
 	type InsertSelectIntent,
 	type ModelIR,
 	type PlanReport,
+	REF_BRAND,
 	type TableIR,
 	type UpdateIntent,
 	type UpsertIntent,
@@ -40,6 +41,7 @@ import {
 	deferredWrite,
 	prepareSqliteNamedReads,
 	sqliteMutationCompiler,
+	validateSqliteUpdateAssignment,
 } from './query.js';
 import type { SqliteReadProjection } from './read.js';
 import { checkSqliteAssignment, checkSqliteExpressions } from './refusals.js';
@@ -99,6 +101,8 @@ function encodeAssignment(
 		}
 		if (computedUpdate) return value;
 	}
+	if (computedUpdate && issuedValueMark(value, REF_BRAND) === 'ref')
+		return value;
 	throw new InvalidOperationError(
 		'SQLite assignment',
 		"Supply a value or use fn('now') for a timestamp column.",
@@ -487,14 +491,18 @@ export function compileSqliteWrite(
 				},
 				options,
 				deps,
-				(name, expression, parameters) =>
-					lowerSqliteUpdateAssignment(
-						writeColumn(table, name, 'update'),
-						expression,
-						(field) => ({ column: writeColumn(table, field, 'update') }),
-						table.name,
-						parameters,
-					),
+				{
+					validate: (expression, root) =>
+						validateSqliteUpdateAssignment(expression, root, table),
+					lower: (name, expression, parameters) =>
+						lowerSqliteUpdateAssignment(
+							writeColumn(table, name, 'update'),
+							expression,
+							(field) => ({ column: writeColumn(table, field, 'update') }),
+							table.name,
+							parameters,
+						),
+				},
 			);
 			break;
 		case 'delete':

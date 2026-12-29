@@ -12,6 +12,7 @@ import {
 	outputName,
 	referenceFields,
 } from './aggregate-read.js';
+import { assignSqliteColumn } from './batch-write.js';
 import {
 	checkedInt32Arithmetic,
 	literalValue,
@@ -46,6 +47,16 @@ export function lowerSqliteUpdateAssignment(
 	root: string,
 	parameters: unknown[],
 ): SqlNode {
+	const fields = referenceFields(expression);
+	const source = outputName(fields?.at(-1));
+	if (source !== undefined) {
+		return assignSqliteColumn(
+			column,
+			lookup(source, outputName(fields?.at(-2))).column,
+			expression,
+			'update',
+		);
+	}
 	const destination = classifySqliteColumn(column).kind;
 	if (
 		destination !== 'integer' &&

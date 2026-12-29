@@ -1284,6 +1284,7 @@ decimal destination applies its precision and scale after the expression is
 evaluated. Each integer operation checks its own bounds. Text assignments can
 use `lower`, `upper` and compatible `coalesce`. Fluent updates also support
 `mod` with a nonzero int32 literal divisor and `nullif` with compatible text.
+Use `ref('column')` to copy a declared column into a compatible destination.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';

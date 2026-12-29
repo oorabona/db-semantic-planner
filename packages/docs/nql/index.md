@@ -1758,7 +1758,7 @@ WHERE products.sku = $2
 ```
 </details>
 
-An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. Text in single quotes is a string value: `salary + '5'` adds 5, and `salary + bonus` adds the column `bonus`. In SQLite UPDATE assignments, use `+`, `-`, and `*` with exact decimal and int32 operands, and `lower`, `upper`, or compatible `coalesce` for text. SQLite applies a declared destination scale after computing the expression.
+An assigned value can be an expression: arithmetic, a unary minus, a function call or a `case`. It is compiled into the statement and reads the row being updated, as in a `select`. The same holds for the value on the right of `=`, `!=`, `<`, `<=`, `>` and `>=` in `where`; `like` takes its pattern as a value, never as an expression. PostgreSQL infers the numeric type of the string in `salary + '5'`, while `salary + bonus` adds the column `bonus`. In SQLite UPDATE assignments, use `+`, `-`, and `*` with exact decimal and int32 operands, and `lower`, `upper`, or compatible `coalesce` for text. Use integer literals or integer parameters for SQLite int32 arithmetic. SQLite applies a declared destination scale after computing the expression.
 
 ```nql
 update products set price = price * 1.1, name = upper(name) where stock > 0!

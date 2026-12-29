@@ -52,6 +52,8 @@ import type {
 	OutputDescriptor,
 	PlanReport,
 	QueryIntent,
+	ResolvedExpression,
+	ResolvedRange,
 	UpdateIntent,
 	UpsertConflictAction,
 	UpsertConflictTarget,
@@ -875,11 +877,10 @@ function valueExpressionIntent(leaf: unknown): ExpressionIntent | undefined {
 	return undefined;
 }
 
-type UpdateAssignmentLowerer = (
-	column: string,
-	expression: Node,
-	parameters: unknown[],
-) => Node;
+interface UpdateAssignmentCompiler {
+	validate(expression: ResolvedExpression, root: ResolvedRange): void;
+	lower(column: string, expression: Node, parameters: unknown[]): Node;
+}
 
 /**
  * The value preparer of one mutation statement (ADR 0011 delivery 4). Each
@@ -895,7 +896,7 @@ function mutationValuePreparer(
 	deps: AdapterCompilerDeps,
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
-	lowerAssignment?: UpdateAssignmentLowerer,
+	assignments?: UpdateAssignmentCompiler,
 ): MutationValuePreparer {
 	const { write: writeJsonAssignment, validate: validateJsonAssignments } =
 		jsonAssignmentWriter(deps, table, operation);
@@ -964,6 +965,7 @@ function mutationValuePreparer(
 				...(position === 'VALUES' && { unreadableRoot: refuseRead }),
 			},
 		);
+		assignments?.validate(resolved, root);
 		// One context for every cell: it depends on the statement only.
 		valueContext ??= {
 			...mutationContext(deps, table, MAX_DEPTH_LIMIT),
@@ -976,7 +978,7 @@ function mutationValuePreparer(
 				compile(state) {
 					const expression = compileResolvedExpression(resolved, ctx, state);
 					return (
-						lowerAssignment?.(column, expression, state.parameters) ??
+						assignments?.lower(column, expression, state.parameters) ??
 						expression
 					);
 				},
@@ -1790,7 +1792,7 @@ export function compileUpdate(
 	intent: UpdateIntent,
 	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
-	lowerAssignment?: UpdateAssignmentLowerer,
+	assignments?: UpdateAssignmentCompiler,
 ): CompiledQuery {
 	const where = authorizedWhere(intent);
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
@@ -1811,7 +1813,7 @@ export function compileUpdate(
 		deps,
 		intent.table,
 		'update',
-		lowerAssignment,
+		assignments,
 	);
 	const config: UpdateConfig = {
 		table: declaredMutationTable(deps, intent.table),
