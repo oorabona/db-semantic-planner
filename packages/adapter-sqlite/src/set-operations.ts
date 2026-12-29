@@ -324,7 +324,7 @@ export function compileSqliteSetOperation<T>(
 ) {
 	const parameters: unknown[] = [];
 	let first: Arm<T> | undefined;
-	const compileArm = (read: QueryIntent) => {
+	const compileArm = (read: QueryIntent, allowRank: boolean): Operand => {
 		const issuer = getRelationalReadPolicy(read);
 		if (
 			!issuer?.report ||
@@ -337,15 +337,21 @@ export function compileSqliteSetOperation<T>(
 				'Build all arms from the same ORM scope, including the same transaction or savepoint.',
 			);
 		}
+		const ranked = !!read.distinctOn?.length;
+		if (ranked && !allowRank)
+			return deferredRead(
+				'DISTINCT ON under an equality-based set operation',
+				'Use UNION ALL throughout the composed read or run the ranked arm separately.',
+			);
 		if (
-			read.orderBy?.length ||
-			read.limit !== undefined ||
-			read.offset !== undefined ||
 			read.lock ||
-			read.distinctOn?.length
+			(!ranked &&
+				(read.orderBy?.length ||
+					read.limit !== undefined ||
+					read.offset !== undefined))
 		) {
 			return deferredRead(
-				'Set operation with ordering, pagination, a lock or DISTINCT ON in an arm',
+				'Set operation with a lock or an unranked arm with ordering or pagination',
 				'Remove the modifier or run that read separately.',
 			);
 		}
@@ -354,20 +360,31 @@ export function compileSqliteSetOperation<T>(
 				'Include in a set-operation arm',
 				'Read the relation in a separate typed SELECT.',
 			);
-		const arm = compileSqliteRead<T>(issuer.report, { ...options, model });
+		const arm = compileSqliteRead<T>(
+			issuer.report,
+			{ ...options, model },
+			false,
+			ranked,
+		);
 		const outputs = outputContracts(arm);
 		first ??= arm;
 		const ast = shiftParameters(arm.ast, parameters.length);
 		for (const value of arm.query.parameters) parameters.push(value);
-		return { ast, outputs, flatUnionAll: true, hasTail: false };
+		const operand = { ast, outputs, flatUnionAll: true, hasTail: false };
+		return ranked ? { ...operand, ast: wrap(operand) } : operand;
 	};
-	const compile = (operand: QueryIntent | SetOperationIntent): Operand => {
-		if (!('kind' in operand)) return compileArm(operand);
+	const compile = (
+		operand: QueryIntent | SetOperationIntent,
+		allowRank: boolean,
+	): Operand => {
+		if (!('kind' in operand)) return compileArm(operand, allowRank);
 		const { op, all } = operand;
 		if (op !== 'union' && op !== 'intersect' && op !== 'except')
 			return deferredRead('Unknown SQLite set operation');
-		const left = compile(operand.left);
-		const right = compile(operand.right);
+		const unionAll = op === 'union' && all;
+		const rankChildren = allowRank && unionAll;
+		const left = compile(operand.left, rankChildren);
+		const right = compile(operand.right, rankChildren);
 		if (left.outputs.length !== right.outputs.length)
 			return deferredRead(
 				'Set-operation arms with different numbers of outputs',
@@ -381,7 +398,6 @@ export function compileSqliteSetOperation<T>(
 				`Set operation with incompatible storage or read options at output ${mismatch + 1}`,
 				'Select matching types and numeric read options in each position.',
 			);
-		const unionAll = op === 'union' && all;
 		const outputs = left.outputs.map((output, index) =>
 			!output.nonBinary && right.outputs[index]?.nonBinary
 				? { ...output, nonBinary: true }
@@ -423,7 +439,7 @@ export function compileSqliteSetOperation<T>(
 		};
 	};
 
-	const { ast } = compile(intent);
+	const { ast } = compile(intent, true);
 	if (!first) throw new Error('Missing first SQLite compound arm.');
 	const { columnMetadata, outputKeyMap } = first.query;
 	return {
