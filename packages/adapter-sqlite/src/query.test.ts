@@ -3871,13 +3871,29 @@ test('refuses unsupported NQL program shapes and used read filters before openin
 		const programs = [
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select id | bind written
-				insert into records from written | select id`,
-				'NQL write from a query source',
+				insert into records from employees | select id`,
+				'NQL write from a declared table',
 			],
 			[
-				orm.nql`update employees set id = 2 where id = 1 | select id | bind written
-				written | select id | union all (records | select id)`,
-				'NQL mutation program with a composed final read',
+				orm.nql`employees | select * | bind everything
+				insert into records from everything | select id`,
+				'Select named columns of NQL binding "everything"',
+			],
+			[
+				orm.nql`update employees set id = 2 where id = 1 | select id as extra | bind written
+				insert into records from written | select id`,
+				'Column "extra" is not declared on "records"',
+			],
+			[
+				filtered.nql`insert into records set id = 4 | select id | bind written
+				with chosen as (employees | select id)
+				chosen | select id`,
+				'Native array expressions are not supported',
+			],
+			[
+				filtered.nql`insert into records set id = 4 | select id | bind written
+				written | select id | union all (employees | select id)`,
+				'Native array expressions are not supported',
 			],
 			[
 				orm.nql`update employees set id = 2 where id = 1 | select * | bind written
@@ -3971,6 +3987,7 @@ test('carries exact SQLite binding values and distinguishes empty captures from 
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
 	database.exec(`CREATE TABLE documents(id INT PRIMARY KEY, amount TEXT, wide INTEGER, props TEXT, labels TEXT, token BLOB, stamp TEXT);
+		CREATE TABLE archive(id INT PRIMARY KEY, exact TEXT, wide INTEGER, props TEXT, token BLOB, stamp TEXT);
 		CREATE TABLE records(id INT PRIMARY KEY, code INTEGER);
 		INSERT INTO records VALUES (1, NULL), (2, 1);`);
 	database
@@ -3988,7 +4005,10 @@ test('carries exact SQLite binding values and distinguishes empty captures from 
 	const nativePrepare = database.prepare.bind(database);
 	vi.spyOn(database, 'prepare').mockImplementation((text) => {
 		const statement = nativePrepare(text);
-		if (text.startsWith('WITH')) {
+		if (
+			text.startsWith('WITH') ||
+			text.startsWith('INSERT INTO "main"."archive"')
+		) {
 			const all = statement.all.bind(statement);
 			vi.spyOn(statement, 'all').mockImplementation((...params) => {
 				bindings(text, ...params);
@@ -3997,17 +4017,21 @@ test('carries exact SQLite binding values and distinguishes empty captures from 
 		}
 		return statement;
 	});
+	const carried = {
+		id: { type: 'integer', primaryKey: true },
+		wide: { type: 'bigint', nullable: true },
+		props: { type: 'json', dbType: 'jsonb', nullable: true },
+		token: { type: 'string', dbType: 'bytea', nullable: true },
+		stamp: { type: 'timestamp', dbType: 'timestamp', nullable: true },
+	} as const;
 	const orm = createOrm({
 		schema: schema({
 			documents: {
-				id: { type: 'integer', primaryKey: true },
+				...carried,
 				amount: { type: 'decimal', nullable: true },
-				wide: { type: 'bigint', nullable: true },
-				props: { type: 'json', dbType: 'jsonb', nullable: true },
 				labels: { type: 'text', dbType: 'text[]', nullable: true },
-				token: { type: 'string', dbType: 'bytea', nullable: true },
-				stamp: { type: 'timestamp', dbType: 'timestamp', nullable: true },
 			},
+			archive: { ...carried, exact: { type: 'decimal', nullable: true } },
 			records: {
 				id: { type: 'integer', primaryKey: true },
 				code: { type: 'integer', nullable: true },
@@ -4109,6 +4133,56 @@ test('carries exact SQLite binding values and distinguishes empty captures from 
 			},
 		],
 	]);
+	database
+		.prepare('UPDATE documents SET amount = ? WHERE id = 2')
+		.run('9007199254740993.000001');
+	bindings.mockClear();
+	const copy = orm.nql`
+		update documents set id = 2 where id = 2 | select id, amount as exact, wide, props, token, stamp | bind copied
+		insert into archive from copied | select id, exact, wide, props, token, stamp
+	`;
+	const copySql = (cte: string) =>
+		`INSERT INTO "main"."archive" ("id", "exact", "wide", "props", "token", "stamp") SELECT CASE WHEN "__dbsp_input"."id" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."id", 'id', 'integer', 'required') ELSE "__dbsp_input"."id" END AS "id", "__dbsp_input"."exact" AS "exact", "__dbsp_input"."wide" AS "wide", "__dbsp_input"."props" AS "props", "__dbsp_input"."token" AS "token", "__dbsp_input"."stamp" AS "stamp" FROM (WITH "copied" AS (${cte}) SELECT "copied"."id", "copied"."exact", "copied"."wide", "copied"."props", "copied"."token", "copied"."stamp" FROM "copied") AS "__dbsp_input" RETURNING "archive"."id" AS "id", "archive"."exact" AS "exact", "archive"."wide" AS "wide", "archive"."props" AS "props", "archive"."token" AS "token", "archive"."stamp" AS "stamp"`;
+	const dump = copy.dump();
+	expect([dump.sql, dump.params]).toStrictEqual([
+		copySql(
+			'SELECT NULL AS "id", NULL AS "exact", NULL AS "wide", NULL AS "props", NULL AS "token", NULL AS "stamp" WHERE 0',
+		),
+		[],
+	]);
+	const { labels: _labels, ...copyRow } = row;
+	expect(await copy.all()).toStrictEqual([copyRow]);
+	const copyTargets =
+		'CAST("__dbsp_batch_rows"."value" ->> 0 AS INTEGER) AS "id", "__dbsp_batch_rows"."value" ->> 1 AS "exact", CAST("__dbsp_batch_rows"."value" ->> 2 AS INTEGER) AS "wide", "__dbsp_batch_rows"."value" ->> 3 AS "props", "unhex"("__dbsp_batch_rows"."value" ->> 4) AS "token", "__dbsp_batch_rows"."value" ->> 5 AS "stamp"';
+	expect(bindings).toHaveBeenCalledExactlyOnceWith(
+		copySql(`SELECT ${copyTargets} ${source}`),
+		{
+			$1: JSON.stringify([
+				[
+					'2',
+					'9007199254740993.000001',
+					'9007199254740993',
+					'{"n":9007199254740993,"nested":[null,"λ"]}',
+					'00ff',
+					'2026-01-02T03:04:05.123456',
+				],
+			]),
+		},
+	);
+	expect({
+		...database
+			.prepare(
+				`SELECT id, exact, CAST(wide AS TEXT) AS wide, CAST(props ->> 'n' AS TEXT) AS n, hex(token) AS token, stamp FROM archive`,
+			)
+			.get(),
+	}).toStrictEqual({
+		id: 2,
+		exact: '9007199254740993.000001',
+		wide: '9007199254740993',
+		n: '9007199254740993',
+		token: '00FF',
+		stamp: '2026-01-02T03:04:05.123456',
+	});
 	expect(
 		await orm.nql`
 		update records set code = null where id = 7 | select code | bind absent

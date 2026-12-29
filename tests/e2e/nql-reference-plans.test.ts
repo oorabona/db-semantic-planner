@@ -2038,6 +2038,150 @@ it('reads ordered NQL snapshots from their source position on both engines', asy
 	}
 });
 
+it('copies NQL bindings into writes with target defaults on both engines', async (test) => {
+	const fields = {
+		id: { type: 'integer', primaryKey: true },
+		label: 'text',
+	} as const;
+	const definition = schema({
+		documents: fields,
+		records: { ...fields, retries: { type: 'integer', default: 7 } },
+		shadow: { id: 'integer', renamed: 'text' },
+	});
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const setup = `CREATE TEMP TABLE documents(id INT PRIMARY KEY, label TEXT NOT NULL);
+		CREATE TEMP TABLE records(id INT PRIMARY KEY, label TEXT NOT NULL, retries INT NOT NULL DEFAULT 7);
+		CREATE TEMP TABLE shadow(id INT, renamed TEXT);
+		INSERT INTO shadow VALUES (9, 'wrong physical source');
+		INSERT INTO records VALUES (1, 'existing', 3);`;
+	await client.query(setup);
+	database.exec(setup.replaceAll('TEMP ', ''));
+	const postgres = createPgAdapter(client, {
+		borrowedClient: true,
+		managedTransactions: true,
+		schemaName: 'pg_temp',
+	});
+	for (const adapter of [postgres, createSqliteAdapter(database)]) {
+		const orm = createOrm({ schema: definition, adapter });
+		expect(
+			await orm.nql`
+			records | select id, label as renamed | bind shadow
+			shadow | select id, renamed as label | bind projected
+			projected | select * | bind copied
+			insert into documents from copied | select id, label
+		`.all(),
+		).toStrictEqual([{ id: 1, label: 'existing' }]);
+		const copy = orm.nql`
+			insert into documents values (id = 2, label = 'copy'), (id = 3, label = 'skip') | select id, label | bind written
+			insert into records from written where label = ${'copy'} limit ${1} | select id, label, retries
+		`;
+		const dump = copy.dump();
+		expect(dump.sequence?.map(({ bindName }) => bindName)).toStrictEqual([
+			'written',
+			undefined,
+		]);
+		if (adapter !== postgres) {
+			expect(dump.sequence).toStrictEqual([
+				{
+					kind: 'mutation',
+					bindName: 'written',
+					sql: 'INSERT INTO "main"."documents" ("id", "label") VALUES ($1, $2), ($3, $4) RETURNING "documents"."id" AS "id", "documents"."label" AS "label"',
+					params: [2n, 'copy', 3n, 'skip'],
+				},
+				{
+					kind: 'mutation',
+					sql: `INSERT INTO "main"."records" ("id", "label") SELECT CASE WHEN "__dbsp_input"."id" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."id", 'id', 'integer', 'required') ELSE "__dbsp_input"."id" END AS "id", CASE WHEN "__dbsp_input"."label" IS NULL THEN "dbsp_batch_assignment"("__dbsp_input"."label", 'label', 'text', 'required') ELSE "__dbsp_input"."label" END AS "label" FROM (WITH "written" AS (SELECT NULL AS "id", NULL AS "label" WHERE 0) SELECT "written"."id", "written"."label" FROM "written" WHERE "written"."label" = $1 LIMIT $2) AS "__dbsp_input" RETURNING "records"."id" AS "id", "records"."label" AS "label", "records"."retries" AS "retries"`,
+					params: ['copy', 1],
+				},
+			]);
+		}
+		expect(await copy.all()).toStrictEqual([
+			{ id: 2, label: 'copy', retries: 7 },
+		]);
+		expect(
+			await orm.nql`
+			update documents set label = 'replacement' where id = 1 | select id, label | bind written
+			upsert into records on id from written | select id, label, retries
+		`.all(),
+		).toStrictEqual([{ id: 1, label: 'replacement', retries: 3 }]);
+		expect(
+			await orm.nql`
+			update documents set label = 'missed' where id = 9 | select id, label | bind absent
+			insert into records from absent | select id, label, retries
+		`.all(),
+		).toStrictEqual([]);
+		await expect(
+			orm.nql`
+			update documents set label = 'pending' where id = 1 | select id, label | bind written
+			insert into records from written | select id, retries
+		`.all(),
+		).rejects.toThrow();
+		expect(await orm.select('records').orderBy('id').all()).toStrictEqual([
+			{ id: 1, label: 'replacement', retries: 3 },
+			{ id: 2, label: 'copy', retries: 7 },
+		]);
+		expect(await orm.select('documents').orderBy('id').all()).toStrictEqual([
+			{ id: 1, label: 'replacement' },
+			{ id: 2, label: 'copy' },
+			{ id: 3, label: 'skip' },
+		]);
+	}
+});
+
+it('runs a final NQL WITH or set operation after a write on both engines', async (test) => {
+	const fields = {
+		id: { type: 'integer', primaryKey: true },
+		label: 'text',
+	} as const;
+	const definition = schema({ documents: fields, records: fields });
+	const client = await (await getTestPool()).connect();
+	test.onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	const setup = `CREATE TEMP TABLE documents(id INT PRIMARY KEY, label TEXT NOT NULL);
+		CREATE TEMP TABLE records(id INT PRIMARY KEY, label TEXT NOT NULL);
+		INSERT INTO records VALUES (1, 'existing');`;
+	await client.query(setup);
+	database.exec(setup.replaceAll('TEMP ', ''));
+	const postgres = createPgAdapter(client, {
+		borrowedClient: true,
+		managedTransactions: true,
+		schemaName: 'pg_temp',
+	});
+	for (const adapter of [postgres, createSqliteAdapter(database)]) {
+		const orm = createOrm({ schema: definition, adapter });
+		const withRead = orm.nql`
+			insert into documents set id = 2, label = 'captured' | select id, label | bind written
+			with chosen as (written | select id)
+			chosen | select id
+		`;
+		const setRead = orm.nql<{ id: number }>`
+			update documents set label = 'updated' where id = 2 | select id, label | bind written
+			written | select id | union all (records | where id = 1 | select id)
+		`;
+		for (const read of [withRead, setRead]) {
+			const dump = read.dump();
+			expect(
+				dump.sequence?.map(({ kind, bindName }) => [kind, bindName]),
+			).toStrictEqual([
+				['mutation', 'written'],
+				['query', undefined],
+			]);
+			expect(dump).not.toHaveProperty('plan');
+		}
+		expect(await withRead.all()).toStrictEqual([{ id: 2 }]);
+		expect(
+			(await setRead.all()).sort((left, right) => left.id - right.id),
+		).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		expect(await orm.select('documents').all()).toStrictEqual([
+			{ id: 2, label: 'updated' },
+		]);
+	}
+});
+
 // Group by schema
 const blocksBySchema = new Map<SchemaName, NqlBlock[]>();
 for (const block of allBlocks) {

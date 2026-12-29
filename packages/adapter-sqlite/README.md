@@ -1209,6 +1209,9 @@ that raises `FAIL` can leave that row stored.
 The NQL tag supports inserts, updates, deletes and upserts. End a write with
 `| select` to return named columns. An ordered program runs in one transaction.
 Add `| bind name` to make the selected columns available to later statements.
+A final `WITH` or set read can use those bindings. To copy rows with `INSERT`
+or `UPSERT` from a binding, name the source columns as they appear in the
+destination. Omitted columns use the destination's defaults.
 
 ```js
 import { createOrm, schema } from '@dbsp/core';
@@ -1216,6 +1219,7 @@ import { createSqliteAdapter, migrateSqlite } from '@dbsp/adapter-sqlite';
 
 const definition = schema({
   employees: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+  archive: { written: { type: 'integer', primaryKey: true }, name: 'text' },
 });
 const adapter = createSqliteAdapter(':memory:');
 try {
@@ -1224,7 +1228,7 @@ try {
   const name = 'Ada';
   const rows = await orm.nql`
     insert into employees set id = ${1}, name = ${name} | select id as written, name | bind created
-    created | select written, name
+    insert into archive from created | select written, name
   `.all();
   console.log(rows); // [{ written: 1, name: 'Ada' }]
 } finally {
@@ -1637,8 +1641,8 @@ could support an unavailable feature. The state applies to the SQLite adapter.
 | DBSP API | PostgreSQL | SQLite | State |
 | --- | --- | --- | --- |
 | NQL reads | Shared NQL grammar and planner, PostgreSQL SQL renderer | The NQL tag and direct bundles use the typed SQLite compiler for ordinary reads, sets, `WITH`, and scalar read bindings. See [SQLite compatibility](../docs/nql/index.md#sqlite-compatibility). | Available for typed reads |
-| NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar bindings and ordinary final reads in one writer transaction. | Available for scalar bindings |
-| NQL writes from query sources and composed final reads after a write | Compose a write from a source or return a `WITH` or set operation after a write | The tag refuses these forms before execution. | Refused |
+| NQL named results and multi-statement execution | Separate statements with read and write bindings, including writes from query sources | Run ordered programs with scalar bindings, `INSERT` and `UPSERT` from a binding, and ordinary, `WITH`, or set results in one writer transaction. | Available for scalar bindings |
+| NQL writes directly from a declared table | Read a declared table when the source and target satisfy name and type checks | Use `SELECT` with a named projection, bind its output, and insert or upsert from that binding. | Available through a binding |
 
 ### Observability and execution
 

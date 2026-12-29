@@ -25,6 +25,7 @@ import {
 	type InsertIntent,
 	type InsertSelectIntent,
 	type ModelIR,
+	type NqlBindingOutputSchema,
 	type PlanReport,
 	type TableIR,
 	type UpdateIntent,
@@ -35,10 +36,12 @@ import { isIssuedValue, issuedValueMark } from '@dbsp/types/internal';
 import { compileSqliteUpdateRange } from './batch.js';
 import { lowerSqliteWriteSource } from './batch-write.js';
 import { foldSqliteIdentifier } from './names.js';
+import type { NqlBindingWrite } from './nql-read.js';
 import {
 	deferredWrite,
 	prepareSqliteNamedReads,
 	sqliteMutationCompiler,
+	sqliteNamedWildcard,
 } from './query.js';
 import type { SqliteReadProjection } from './read.js';
 import { checkSqliteAssignment, checkSqliteExpressions } from './refusals.js';
@@ -61,6 +64,67 @@ type WriteOperation = ScalarWriteIntent['type'];
 type SelectWriteIntent = InsertSelectIntent | UpsertSelectIntent;
 type WriteIntent = ScalarWriteIntent | SelectWriteIntent | BatchUpdateIntent;
 type WriteRow = Readonly<Record<string, unknown>>;
+type SelectWriteCtes = NonNullable<InsertSelectIntent['ctes']>;
+
+export type SqliteWriteScope = {
+	readonly ctes?: CteQueryIntent['ctes'];
+	readonly nqlSource?: true;
+};
+
+function closedNqlSource(ctes: SelectWriteCtes, name: string): boolean {
+	let source = name;
+	for (let index = ctes.length - 1; index >= 0; index--) {
+		const cte = ctes[index];
+		if (cte?.name !== source) continue;
+		if (cte.kind === 'unnestCte') return true;
+		const wildcard = sqliteNamedWildcard(cte.query);
+		if (wildcard === undefined) return true;
+		if (wildcard === 'mixed') return false;
+		source = cte.query.from;
+	}
+	return false;
+}
+
+export function sqliteNqlSelectWrite(
+	intent: NqlBindingWrite,
+	ctes: SelectWriteCtes,
+	schema: NqlBindingOutputSchema | undefined,
+): SelectWriteIntent {
+	const operation = intent.type === 'upsert_from' ? 'upsert' : 'insert';
+	if (!ctes.some(({ name }) => name === intent.source))
+		throw new InvalidOperationError(
+			operation,
+			`NQL binding "${intent.source}" is unavailable in this statement.`,
+		);
+	if (!schema?.columns.length || !closedNqlSource(ctes, intent.source))
+		throw new InvalidOperationError(
+			operation,
+			`Select named columns of NQL binding "${intent.source}" before using it as a write source.`,
+		);
+	const columns = [...new Set(intent.columns ?? schema.columns)];
+	const write = {
+		table: intent.table,
+		columns,
+		ctes,
+		select: {
+			type: 'select' as const,
+			from: intent.source,
+			select: { type: 'fields' as const, fields: columns },
+			...(intent.where && { where: intent.where }),
+			...(intent.limit !== undefined && { limit: intent.limit }),
+		},
+		...(intent.returning && { returning: intent.returning }),
+		...(intent.returningItems && { returningItems: intent.returningItems }),
+	};
+	return intent.type === 'upsert_from'
+		? {
+				...write,
+				type: 'upsert_select',
+				onConflict: { columns: intent.conflictColumns },
+				action: { type: 'doUpdate' },
+			}
+		: { ...write, type: 'insert_select' };
+}
 
 function writeColumn(
 	table: TableIR,
@@ -259,6 +323,7 @@ function compileSqliteSelectWrite(
 	intent: SelectWriteIntent,
 	table: TableIR,
 	options: CompileOptions | undefined,
+	nql = false,
 ): CompiledQuery {
 	const upsert = intent.type === 'upsert_select';
 	const operation = upsert ? 'upsert' : 'insert';
@@ -281,7 +346,7 @@ function compileSqliteSelectWrite(
 		intent.ctes &&
 		prepareSqliteNamedReads(deps, intent.ctes, {
 			wildcardHint: (name) => {
-				if (name !== intent.select.from) return;
+				if (nql || name !== intent.select.from) return;
 				const fields = intent.columns.map((field) => {
 					const column = writeColumn(table, field, operation);
 					return `"${column.name}" (${sqliteColumnDeclaration(column)})`;
@@ -290,6 +355,7 @@ function compileSqliteSelectWrite(
 			},
 			decimalReads: false,
 			decimalWhere: true,
+			nql,
 		});
 	const prepared = prepareBatchSelect(
 		operation,
@@ -297,6 +363,9 @@ function compileSqliteSelectWrite(
 		options,
 		named?.deps ?? deps,
 		named?.checkPlan,
+		nql && named
+			? { allowLimit: true, prepareProducer: named.prepareProducer }
+			: undefined,
 	);
 	root = prepared.report;
 	const columns = prepared.columns.map((name) =>
@@ -397,9 +466,9 @@ export function preflightSqliteNqlWrite(
 export function compileSqliteWrite(
 	intent: WriteIntent,
 	options?: CompileOptions,
-	nqlCtes?: CteQueryIntent['ctes'],
+	scope?: SqliteWriteScope,
 ): { query: CompiledQuery; projection: SqliteReadProjection | undefined } {
-	const deps = sqliteWriteDeps(intent, options, nqlCtes);
+	const deps = sqliteWriteDeps(intent, options, scope?.ctes);
 	const table = deps.model.getTable(intent.table);
 	if (!table)
 		throw new InvalidOperationError(
@@ -424,7 +493,12 @@ export function compileSqliteWrite(
 	switch (intent.type) {
 		case 'insert_select':
 		case 'upsert_select':
-			query = compileSqliteSelectWrite(intent, table, options);
+			query = compileSqliteSelectWrite(
+				intent,
+				table,
+				options,
+				scope?.nqlSource,
+			);
 			break;
 		case 'batchUpdate': {
 			if (intent.duplicateMatchCheck)

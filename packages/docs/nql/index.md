@@ -134,7 +134,8 @@ The private SQLite workspace adapter supports NQL reads, writes and ordered prog
 | A relation read from a binding | Refused before SQL execution. Read the relation from its declared table. |
 | Standalone `INSERT`, `UPDATE`, `DELETE` and `UPSERT` | Use the typed write compiler with the `orm.nql` tag. Use the same fields in each inserted row. A final `select` returns the declared columns. |
 | Ordered programs with scalar bindings | Run the statements in one transaction through the `orm.nql` tag. Use named columns for a consumed write result. A later statement can read captured columns or use them in `WHERE IN`. A read captured before a write keeps its earlier values. |
-| Writes from query sources and `WITH` or set results after a write | Refused before execution. |
+| `INSERT` or `UPSERT` from a binding | Matches the binding's named output columns to the destination by name. Other destination columns use their defaults. Use an explicit read binding to copy from a declared table. |
+| Final `WITH` or set result after a write | Reads earlier scalar bindings in the same transaction. Use the `orm.nql` tag for the ordered program. |
 | Dates compared to timestamps | `YYYY-MM-DD` binds as midnight for `timestamp` without time zone. Use a full timestamp with an offset for `timestamptz`. |
 | `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
 | `FOR SHARE` | Refused. SQLite cannot acquire two writer locks for concurrent shared reads of the same row. |
