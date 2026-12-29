@@ -14356,6 +14356,130 @@ it('validates UPDATE CASE predicates and copies compatible declared columns', as
 	}
 });
 
+it('preserves integer types and NULL handling in decimal UPDATE operands', async () => {
+	const client = await (await getTestPool()).connect();
+	onTestFinished(() => client.release(true));
+	const database = openSqliteDatabase();
+	onTestFinished(() => database.close());
+	const seed = `INSERT INTO products VALUES (1, 7, 2, '1.2500'), (2, NULL, 2, '1.2500'),
+		(3, 4, 2, '1.2500'), (4, 4, 32767, '1.2500'), (5, 4, 2, '1.2500'), (6, 4, 2, '1.2500')`;
+	await client.query(`CREATE TEMP TABLE products (id INT PRIMARY KEY, stock INT,
+		reserve SMALLINT, price NUMERIC); ${seed}`);
+	database.exec(`CREATE TABLE products (id INT PRIMARY KEY, stock INT,
+		reserve INT, price TEXT); ${seed}`);
+	const definition = schema({
+		products: {
+			id: { type: 'integer', primaryKey: true },
+			stock: { type: 'integer', nullable: true },
+			reserve: { type: 'integer', dbType: 'smallint' },
+			price: { type: 'decimal', nullable: true },
+		},
+	});
+	const postgres = createOrm({
+		schema: definition,
+		adapter: createPgAdapter(client, {
+			borrowedClient: true,
+			schemaName: 'pg_temp',
+		}),
+	});
+	const sqlite = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	const nullif = (orm: typeof postgres, id: number) =>
+		orm
+			.update('products')
+			.set({
+				price: op(
+					'+',
+					exprRef('price'),
+					fn('nullif', exprRef('stock'), literal(7)),
+				),
+			})
+			.where(eq('id', id))
+			.returning(['id', 'price']);
+	const coalesced = (orm: typeof postgres, id: number) => orm.nql`
+		update products set price = price + coalesce(stock, 5) where id = ${id} | select id, price`;
+	const smallint = (orm: typeof postgres) => orm.nql`
+		update products set price = price + reserve where id = 3 | select id, price`;
+	const overflowing = (orm: typeof postgres) => orm.nql`
+		update products set price = price + (reserve + reserve) where id = 4 | select id, price`;
+	const cases = [
+		[
+			1,
+			1n,
+			null,
+			nullif,
+			'nullif(products.stock, 7)',
+			'"nullif"("products"."stock", 7)',
+		],
+		[
+			5,
+			5n,
+			'5.2500',
+			nullif,
+			'nullif(products.stock, 7)',
+			'"nullif"("products"."stock", 7)',
+		],
+		[
+			2,
+			2n,
+			'6.2500',
+			coalesced,
+			'COALESCE(products.stock, 5)',
+			'COALESCE("products"."stock", 5)',
+		],
+		[
+			6,
+			6n,
+			'5.2500',
+			coalesced,
+			'COALESCE(products.stock, 5)',
+			'COALESCE("products"."stock", 5)',
+		],
+		[3, 3n, '3.2500', smallint, 'products.reserve', '"products"."reserve"'],
+	] as const;
+	for (const [id, sqliteId, price, build, pgOperand, sqliteOperand] of cases) {
+		for (const orm of [postgres, sqlite]) {
+			const query = build(orm, id);
+			const { sql, params } = query.dump();
+			expect([sql, params]).toStrictEqual(
+				orm === postgres
+					? [
+							`UPDATE pg_temp.products SET price = products.price + ${pgOperand} WHERE products.id = $1 RETURNING products.id AS id, products.price AS price`,
+							[id],
+						]
+					: [
+							`UPDATE "main"."products" SET "price" = "dbsp_batch_assignment"("dbsp_decimal_arithmetic"("products"."price", '+', CAST(${sqliteOperand} AS text)), 'price', 'numeric', 'nullable') WHERE "products"."id" = $1 RETURNING "products"."id" AS "id", "products"."price" AS "price"`,
+							[sqliteId],
+						],
+			);
+			expect(
+				await ('execute' in query ? query.execute() : query.all()),
+			).toStrictEqual([{ id, price }]);
+		}
+	}
+	await expect(overflowing(postgres).all()).rejects.toMatchObject({
+		code: '22003',
+	});
+	expect(() => overflowing(sqlite).dump()).toThrow(
+		'Use exact decimal or integer operands',
+	);
+	await expect(overflowing(sqlite).all()).rejects.toThrow(
+		'Use exact decimal or integer operands',
+	);
+	for (const orm of [postgres, sqlite]) {
+		expect(await orm.select('products').orderBy('id').all()).toStrictEqual([
+			{ id: 1, stock: 7, reserve: 2, price: null },
+			{ id: 2, stock: null, reserve: 2, price: '6.2500' },
+			{ id: 3, stock: 4, reserve: 2, price: '3.2500' },
+			{ id: 4, stock: 4, reserve: 32767, price: '1.2500' },
+			{ id: 5, stock: 4, reserve: 2, price: '5.2500' },
+			{ id: 6, stock: 4, reserve: 2, price: '5.2500' },
+		]);
+	}
+});
+
 it('matches PostgreSQL integer operand types in computed HAVING comparisons', async () => {
 	const definition = schema({
 		employees: {
