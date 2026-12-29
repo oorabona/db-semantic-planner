@@ -6832,9 +6832,8 @@ it('matches bounded recursive walks and complete-row deduplication on both engin
 				base: orm
 					.withoutDefaultFilters()
 					.select('categories')
-					.where(gte('id', 10))
+					.where(eq('id', 10))
 					.columns(['id', literal(0).as('level')])
-					.orderBy('id')
 					.limit(1),
 				step: orm
 					.select('categories')
@@ -6855,8 +6854,8 @@ it('matches bounded recursive walks and complete-row deduplication on both engin
 			.orderBy('level');
 		expect(walk.dump()).toMatchObject({
 			sql: sqlite
-				? 'WITH RECURSIVE "tree" AS (SELECT "__dbsp_recursive_anchor".* FROM (SELECT "categories"."id", 0 AS "level" FROM "main"."categories" WHERE "categories"."id" >= $1 ORDER BY "categories"."id" ASC NULLS LAST LIMIT 1) AS "__dbsp_recursive_anchor" UNION ALL SELECT "categories"."id" AS "id", "dbsp_int32_result"("previous"."level" + 1) AS "level" FROM "main"."categories" JOIN "tree" AS "previous" ON "categories"."parent" = "previous"."id" WHERE "categories"."tenant" = $2 AND "categories"."id" <> $3 AND "previous"."level" < $4) SELECT "tree"."id", "tree"."level" FROM "tree" WHERE "tree"."id" > $5 ORDER BY "tree"."level" ASC NULLS LAST'
-				: 'WITH RECURSIVE tree AS ((SELECT categories.id, 0 AS level FROM pg_temp.categories WHERE categories.id >= $1 ORDER BY categories.id ASC LIMIT 1) UNION ALL SELECT categories.id AS id, previous.level + 1 AS level FROM pg_temp.categories JOIN tree AS previous ON categories.parent = previous.id WHERE categories.tenant = $2 AND categories.id <> $3 AND previous.level < $4) SELECT tree.id, tree.level FROM tree WHERE tree.id > $5 ORDER BY tree.level ASC',
+				? 'WITH RECURSIVE "tree" AS (SELECT "__dbsp_recursive_anchor".* FROM (SELECT "categories"."id", 0 AS "level" FROM "main"."categories" WHERE "categories"."id" = $1 LIMIT 1) AS "__dbsp_recursive_anchor" UNION ALL SELECT "categories"."id" AS "id", "dbsp_int32_result"("previous"."level" + 1) AS "level" FROM "main"."categories" JOIN "tree" AS "previous" ON "categories"."parent" = "previous"."id" WHERE "categories"."tenant" = $2 AND "categories"."id" <> $3 AND "previous"."level" < $4) SELECT "tree"."id", "tree"."level" FROM "tree" WHERE "tree"."id" > $5 ORDER BY "tree"."level" ASC NULLS LAST'
+				: 'WITH RECURSIVE tree AS ((SELECT categories.id, 0 AS level FROM pg_temp.categories WHERE categories.id = $1 LIMIT 1) UNION ALL SELECT categories.id AS id, previous.level + 1 AS level FROM pg_temp.categories JOIN tree AS previous ON categories.parent = previous.id WHERE categories.tenant = $2 AND categories.id <> $3 AND previous.level < $4) SELECT tree.id, tree.level FROM tree WHERE tree.id > $5 ORDER BY tree.level ASC',
 			params: sqlite ? [10n, 7n, 21n, 2, 9n] : [10, 7, 21, 2, 9],
 		});
 		expect(await walk.all()).toStrictEqual([

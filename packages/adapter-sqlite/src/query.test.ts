@@ -2747,15 +2747,22 @@ test('refuses unsupported authored recursive arms before preparing SQL', async (
 	const orm = createOrm({ schema: definition, adapter });
 	const from = () => orm.select('nodes');
 	const base = from().columns(['id']);
-	const step = from()
-		.join('walk', {
-			as: 'previous',
-			on: eq('nodes.parent', exprRef('previous.id')),
-		})
-		.columns([exprRef('nodes.id').as('id')]);
+	const recursiveStep = (scope: typeof orm) =>
+		scope
+			.select('nodes')
+			.join('walk', {
+				as: 'previous',
+				on: eq('nodes.parent', exprRef('previous.id')),
+			})
+			.columns([exprRef('nodes.id').as('id')]);
+	const step = recursiveStep(orm);
 	const foreign = createOrm({
 		schema: schema({ nodes: { id: 'text' } }),
 		adapter,
+	});
+	const foreignAdapter = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
 	});
 	const cases = [
 		[
@@ -2763,6 +2770,10 @@ test('refuses unsupported authored recursive arms before preparing SQL', async (
 				base: foreign.select('nodes').columns(['id']),
 				step,
 			}),
+			'Build the anchor and step from the same ORM model and adapter scope',
+		],
+		[
+			orm.recursive('walk', { base, step: recursiveStep(foreignAdapter) }),
 			'Build the anchor and step from the same ORM model and adapter scope',
 		],
 		[
@@ -2797,7 +2808,11 @@ test('refuses unsupported authored recursive arms before preparing SQL', async (
 			'Locking in a named read',
 		],
 		[
-			orm.recursive('walk', { base, step: step.orderBy('id').limit(1) }),
+			orm.recursive('walk', { base, step: step.orderBy('id') }),
+			'Use DISTINCT, ordering and pagination in the receiver',
+		],
+		[
+			orm.recursive('walk', { base, step: step.limit(1) }),
 			'Use DISTINCT, ordering and pagination in the receiver',
 		],
 		[
