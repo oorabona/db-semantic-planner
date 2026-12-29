@@ -99,7 +99,10 @@ export type SqliteReadProjection = SqliteOutputLayout<
 	ColumnIR,
 	Extract<SqliteReadOutput, NamedOutput>
 > & {
-	readonly cursor?: readonly Pick<CursorOrder, 'slot' | 'declaration'>[];
+	readonly cursor?: {
+		readonly keys: readonly Pick<CursorOrder, 'slot' | 'declaration'>[];
+		readonly lookahead: number;
+	};
 };
 export type SqliteWildcardGuard = SqliteOutputLayout<
 	Pick<ColumnIR, 'name'>,
@@ -450,7 +453,12 @@ export function decodeSqliteRows<T>(
 	{ rows, columns }: SqlitePositionalRows,
 	projection: SqliteReadProjection,
 ): T[] {
-	return rows.map(sqliteRowDecoder<T>(columns, projection));
+	const decode = sqliteRowDecoder<T>(columns, projection);
+	if (rows.length > 1 && rows.length === projection.cursor?.lookahead) {
+		// Core uses this extra position to set the navigation flag, then discards it.
+		return [...rows.slice(0, -1).map(decode), {} as T];
+	}
+	return rows.map(decode);
 }
 
 export function sqliteRowDecoder<T>(
@@ -459,7 +467,7 @@ export function sqliteRowDecoder<T>(
 ): (row: unknown) => T {
 	const hasWildcard = projection.outputs.some(({ kind }) => kind === 'star');
 	const prefix = projection.privatePrefix ?? 0;
-	const cursor = projection.cursor?.map(({ slot, declaration }) => ({
+	const cursor = projection.cursor?.keys.map(({ slot, declaration }) => ({
 		slot,
 		declaration,
 		type: classifySqliteColumn(declaration),

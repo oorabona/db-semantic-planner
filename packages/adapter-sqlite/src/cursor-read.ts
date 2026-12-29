@@ -12,14 +12,60 @@ import {
 } from '@dbsp/adapter-pgsql/internal';
 import { InvalidOperationError } from '@dbsp/core';
 import type { CursorRead } from '@dbsp/types/internal';
+import { outputName, referenceFields } from './aggregate-read.js';
 import {
 	orderSqliteDecimal,
 	sqliteDecimalReadComparison,
 } from './decimal-read.js';
+import { foldSqliteIdentifier } from './names.js';
+import type { SqliteReadProjection } from './read.js';
 import { classifySqliteColumn } from './values/column-type.js';
 
 type Node = Parameters<CompilerDialect['render']>[0];
 type SelectStatement = Extract<Node, { SelectStmt: unknown }>['SelectStmt'];
+
+export function checkSqliteCursorSource(
+	source: Node,
+	key: CursorOrder,
+	rootQualifier: string,
+): void {
+	const fields = referenceFields(source);
+	const name = outputName(fields?.at(-1));
+	const qualifier = outputName(fields?.at(-2)) ?? rootQualifier;
+	const expected = referenceFields(key.column);
+	const expectedName = outputName(expected?.at(-1));
+	const expectedQualifier = outputName(expected?.at(-2));
+	if (
+		name !== undefined &&
+		expectedName !== undefined &&
+		expectedQualifier !== undefined &&
+		foldSqliteIdentifier(name) === foldSqliteIdentifier(expectedName) &&
+		foldSqliteIdentifier(qualifier) === foldSqliteIdentifier(expectedQualifier)
+	)
+		return;
+	throw new InvalidOperationError(
+		'cursorPaginate',
+		`ORDER BY '${key.slot.key}' does not sort the requested source column. Use orderBy(exprRef('table.column')) with a supported source column`,
+	);
+}
+
+export function nameSqliteCursorOutputs(
+	keys: readonly CursorOrder[],
+	projection: SqliteReadProjection,
+): CursorOrder[] {
+	const visible = new Set([
+		...projection.table.columns.map(({ name }) => foldSqliteIdentifier(name)),
+		...projection.outputs.flatMap((item) =>
+			item.kind === 'value' ? [foldSqliteIdentifier(item.output)] : [],
+		),
+	]);
+	return keys.map((key) => {
+		let output = key.slot.output;
+		while (visible.has(foldSqliteIdentifier(output))) output += '_';
+		visible.add(foldSqliteIdentifier(output));
+		return { ...key, slot: { ...key.slot, output } };
+	});
+}
 
 export function checkSqliteCursorKeys(keys: readonly CursorOrder[]): void {
 	const sources = new Map<string, Node>();

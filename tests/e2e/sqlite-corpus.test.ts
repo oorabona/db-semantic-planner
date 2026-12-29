@@ -88,7 +88,9 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 				lane: { type: 'integer', nullable: true },
 				kept: 'boolean',
 				label: 'text',
+				__dbsp_cursor_rank: 'integer',
 			},
+			post_names: { id, __DBSP_CURSOR_0: 'text' },
 			ranks: {
 				id,
 				post_id: ref('posts', { inverse: 'postRank', unique: true }),
@@ -102,17 +104,18 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 	onTestFinished(() => database.close());
 	const client = await (await getTestPool()).connect();
 	onTestFinished(() => client.release(true));
-	const setup = `CREATE TABLE posts(id integer PRIMARY KEY, score integer, lane integer, kept boolean, label text NOT NULL);
+	const setup = `CREATE TABLE posts(id integer PRIMARY KEY, score integer, lane integer, kept boolean, label text NOT NULL, __dbsp_cursor_rank integer NOT NULL);
 		CREATE TABLE ranks(id integer PRIMARY KEY, post_id integer NOT NULL UNIQUE REFERENCES posts, weight integer NOT NULL);
-		INSERT INTO posts VALUES (1,9,1,TRUE,'c'),(2,9,1,TRUE,'a'),(3,9,NULL,TRUE,'A'),(4,7,2,TRUE,'b'),
-			(5,NULL,1,TRUE,'d'),(6,NULL,NULL,TRUE,'e'),(7,10,1,FALSE,'f');
+		INSERT INTO posts VALUES (1,9,1,TRUE,'c',101),(2,9,1,TRUE,'a',102),(3,9,NULL,TRUE,'A',103),(4,7,2,TRUE,'b',104),
+			(5,NULL,1,TRUE,'d',105),(6,NULL,NULL,TRUE,'e',106),(7,10,1,FALSE,'f',107);
 		INSERT INTO ranks VALUES (1,1,1),(3,3,3);`;
 	await client.query(setup.replaceAll('CREATE TABLE', 'CREATE TEMP TABLE'));
 	database.exec(
 		setup.replace('label text NOT NULL', 'label text COLLATE NOCASE NOT NULL'),
 	);
 	database.exec(`ALTER TABLE posts ADD COLUMN "__DBSP_CURSOR_0" text;
-		UPDATE posts SET "__DBSP_CURSOR_0" = 'post ' || id`);
+		UPDATE posts SET "__DBSP_CURSOR_0" = 'post ' || id;
+		CREATE VIEW post_names AS SELECT id, upper(label) AS "__DBSP_CURSOR_0" FROM posts`);
 	for (const [engine, adapter] of [
 		[
 			'PostgreSQL',
@@ -347,7 +350,12 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 		reshape = 'overlap';
 		const firstHookStarted = once(hookBarrier, 'started');
 		const pending = ordered.cursorPaginate({ limit: 2 });
-		await firstHookStarted;
+		await Promise.race([
+			firstHookStarted,
+			pending.then(() => {
+				throw new Error('The first page completed before its afterQuery hook.');
+			}),
+		]);
 		try {
 			const emptied = await ordered.cursorPaginate({
 				limit: 2,
@@ -424,6 +432,86 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 				.data,
 		).toStrictEqual([{ id: 2 }, { id: 4 }]);
 		if (!postgres) {
+			const view = orm
+				.select('post_names')
+				.columns(['*', rowNumber().orderBy('id').as('position')])
+				.orderBy('id');
+			const rootJoined = base
+				.join('postRank', { type: 'left' })
+				.columns(['*'])
+				.orderBy(exprRef('id'));
+			const rootJoinedFirst = await rootJoined.cursorPaginate({ limit: 1 });
+			expect(rootJoinedFirst.data.map(({ id }) => id)).toStrictEqual([1]);
+			expect(rootJoinedFirst.nextCursor).toBe(
+				Buffer.from('{"id":1}').toString('base64'),
+			);
+			expect(
+				(
+					await rootJoined.cursorPaginate({
+						limit: 1,
+						cursor: rootJoinedFirst.nextCursor,
+					})
+				).data.map(({ id }) => id),
+			).toStrictEqual([2]);
+			for (const [read, firstRow, secondRow, token] of [
+				[
+					base.columns([exprRef('label').as('ID')]).orderBy(exprRef('id')),
+					{ ID: 'c' },
+					{ ID: 'a' },
+					'{"id":1}',
+				],
+				[
+					base.columns([fn('lower', exprRef('label'))]).orderBy(exprRef('id')),
+					{ lower: 'c' },
+					{ lower: 'a' },
+					'{"id":1}',
+				],
+				[
+					base
+						.columns(['id', fn('lower', exprRef('label')).as('normalized')])
+						.distinct()
+						.orderBy('id'),
+					{ id: 1, normalized: 'c' },
+					{ id: 2, normalized: 'a' },
+					'{"id":1}',
+				],
+				[
+					base
+						.join('postRank', { type: 'left' })
+						.columns(['id'])
+						.orderBy(exprRef('__dbsp_cursor_rank')),
+					{ id: 1 },
+					{ id: 2 },
+					'{"__dbsp_cursor_rank":101}',
+				],
+				[
+					view,
+					{ id: 1, __DBSP_CURSOR_0: 'C', position: 1n },
+					{ id: 2, __DBSP_CURSOR_0: 'A', position: 2n },
+					'{"id":1}',
+				],
+			] as const) {
+				const firstPage = await read.cursorPaginate({ limit: 1 });
+				expect(firstPage.data).toStrictEqual([firstRow]);
+				expect(firstPage.nextCursor).toBe(
+					Buffer.from(token).toString('base64'),
+				);
+				expect(
+					(
+						await read.cursorPaginate({
+							limit: 1,
+							cursor: firstPage.nextCursor,
+						})
+					).data,
+				).toStrictEqual([secondRow]);
+			}
+			const distinctWindow = base
+				.columns(['id', rowNumber().orderBy('id').as('position')])
+				.distinct()
+				.orderBy('id');
+			await expect(distinctWindow.cursorPaginate({ limit: 1 })).rejects.toThrow(
+				'Cannot prove that the cursor keys preserve DISTINCT',
+			);
 			const shadowed = base
 				.columns([exprRef('score').as('posts.id'), 'id'])
 				.orderBy('posts.id')
@@ -446,6 +534,7 @@ it('counts SQLite read shapes and resumes cursors with database values like Post
 					lane: 1,
 					kept: true,
 					label: 'a',
+					__dbsp_cursor_rank: 102,
 					__DBSP_CURSOR_0: 'post 2',
 					position: 2n,
 				},

@@ -67,7 +67,12 @@ import {
 	literalValue,
 	sqliteComputedRead,
 } from './computed-read.js';
-import { checkSqliteCursorKeys, lowerSqliteCursorPage } from './cursor-read.js';
+import {
+	checkSqliteCursorKeys,
+	checkSqliteCursorSource,
+	lowerSqliteCursorPage,
+	nameSqliteCursorOutputs,
+} from './cursor-read.js';
 import {
 	exactDecimalOperand,
 	orderSqliteDecimal,
@@ -1632,6 +1637,7 @@ function lowerReadOrdering(
 	decimalReads: boolean,
 	visibleNames: Iterable<string>,
 	checkGrouped?: CheckGrouped,
+	cursorOrder?: readonly CursorOrder[],
 ) {
 	const { table, outputs } = projection;
 	const knownOutputs = outputs.flatMap((item) =>
@@ -1661,7 +1667,7 @@ function lowerReadOrdering(
 		if (keys.length > 1) expanded.set(logical, keys);
 		return logical;
 	};
-	const sortClause = statement.sortClause?.map((node) => {
+	const sortClause = statement.sortClause?.map((node, index) => {
 		if (!('SortBy' in node)) return deferredRead('Expression ordering');
 		const sort = node.SortBy;
 		const fields = referenceFields(sort.node);
@@ -1679,6 +1685,9 @@ function lowerReadOrdering(
 		const sourceNode =
 			target && 'ResTarget' in target ? target.ResTarget.val : sort.node;
 		if (!sourceNode) return deferredRead('Expression ordering');
+		const cursorKey = cursorOrder?.[index];
+		if (cursorKey)
+			checkSqliteCursorSource(sourceNode, cursorKey, rootQualifier);
 		const output = outputs[aliasIndex];
 		if (output?.kind === 'value' && output.computed === 'window') {
 			// A wildcard can expose a case-equivalent physical column before the alias.
@@ -2465,6 +2474,7 @@ function prepareSqliteRead(
 					decimalReads,
 					bindings?.keys() ?? [],
 					checkGrouped,
+					cursorOrder,
 				);
 				computed.bind();
 				if (whereComputed !== computed) whereComputed?.bind();
@@ -2480,10 +2490,13 @@ function prepareSqliteRead(
 					lowered = ranked.ast;
 				}
 				if (cursorRead && cursorOrder) {
+					if (typeof intent.limit !== 'number')
+						throw new Error('Missing SQLite cursor limit.');
+					const privateKeys = nameSqliteCursorOutputs(cursorOrder, projection);
 					lowered = {
 						SelectStmt: lowerSqliteCursorPage(
 							ordered,
-							cursorOrder,
+							privateKeys,
 							cursorRead.boundary,
 							windows.size > 0,
 							parameters,
@@ -2491,11 +2504,14 @@ function prepareSqliteRead(
 					};
 					projection = {
 						...projection,
-						privatePrefix: cursorOrder.length,
-						cursor: cursorOrder.map(({ slot, declaration }) => ({
-							slot,
-							declaration,
-						})),
+						privatePrefix: privateKeys.length,
+						cursor: {
+							keys: privateKeys.map(({ slot, declaration }) => ({
+								slot,
+								declaration,
+							})),
+							lookahead: intent.limit,
+						},
 					};
 				}
 				if (countSource) {
@@ -2581,7 +2597,7 @@ export function compileSqliteRead<T>(
 	if (lowered.projection.cursor)
 		recordCursorSlots(
 			query,
-			lowered.projection.cursor.map(({ slot }) => slot),
+			lowered.projection.cursor.keys.map(({ slot }) => slot),
 		);
 	return { query, ...lowered, requiresWriter: plan.intent?.lock !== undefined };
 }

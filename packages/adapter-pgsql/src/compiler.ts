@@ -3590,6 +3590,13 @@ export class PlanCompiler {
 			| undefined;
 		const actualOrder = sort?.SortBy?.node;
 		const actualAddress = columnAddress(actualOrder);
+		const dialectCursor = this.compilerDialect.cursor;
+		if (
+			dialectCursor &&
+			actualAddress.length !== 1 &&
+			actualAddress.length !== 2
+		)
+			return invalidKey('Cursor pagination requires a source column order');
 		const orderLabel =
 			actualAddress.length === 1 ? actualAddress[0] : undefined;
 		const projections =
@@ -3600,7 +3607,7 @@ export class PlanCompiler {
 								.ResTarget,
 					)
 				: [];
-		if (orderLabel !== undefined && !this.compilerDialect.cursor) {
+		if (orderLabel !== undefined && !dialectCursor) {
 			const labelBytes = Buffer.byteLength(orderLabel, 'utf8');
 			// A partial UTF-8 character can leave at most three bytes unused.
 			// Check only possible collisions, without computing a shortened label.
@@ -3617,7 +3624,7 @@ export class PlanCompiler {
 			}
 		}
 		const bareSource =
-			actualAddress.length === 1
+			!dialectCursor && actualAddress.length === 1
 				? this.unqualifiedCursorSource(actualAddress[0]!)
 				: undefined;
 		// A direct expression uses the reference already resolved by the
@@ -3641,19 +3648,13 @@ export class PlanCompiler {
 			return invalidKey(`Cannot resolve ordered source '${field}'`);
 		}
 
-		let sortColumn = column;
-		if (!sameColumn(actualOrder, column)) {
+		let sortColumn = dialectCursor ? actualOrder! : column;
+		if (!dialectCursor && !sameColumn(actualOrder, column)) {
 			const [label] = actualAddress;
-			const fold =
-				this.compilerDialect.cursor && this.compilerDialect.foldIdentifier;
-			const aliases = projections.filter((target) => {
-				const name = target?.name ?? columnAddress(target?.val).at(-1);
-				return (
-					label !== undefined &&
-					name !== undefined &&
-					(fold ? fold(name) === fold(label) : name === label)
-				);
-			});
+			const aliases = projections.filter(
+				(target) =>
+					(target?.name ?? columnAddress(target?.val).at(-1)) === label,
+			);
 			const noUnknownLabels = projections.every(
 				(target) =>
 					target?.name !== undefined || columnAddress(target?.val).length > 0,
@@ -3688,7 +3689,6 @@ export class PlanCompiler {
 			columnName,
 		);
 		const declaration = producer?.producerColumn;
-		const dialectCursor = this.compilerDialect.cursor;
 		const transport =
 			declaration &&
 			(dialectCursor
@@ -3757,12 +3757,14 @@ export class PlanCompiler {
 		}
 		if (
 			distinct === true &&
-			(targets.some(
-				(target) =>
-					columnAddress(
-						(target as { ResTarget?: { val?: Node } }).ResTarget?.val,
-					).length === 0,
-			) ||
+			((this.compilerDialect.cursor
+				? hasWindow(targets)
+				: targets.some(
+						(target) =>
+							columnAddress(
+								(target as { ResTarget?: { val?: Node } }).ResTarget?.val,
+							).length === 0,
+					)) ||
 				keys.some(
 					({ column, keepsDistinctness }) =>
 						!keepsDistinctness ||
@@ -3788,11 +3790,7 @@ export class PlanCompiler {
 			);
 		if (this.compilerDialect.cursor) {
 			this.compilerDialect.cursor.recordOrder(keys);
-			return {
-				order: order(keys.map((key) => ({ ...key, sortColumn: key.column }))),
-				seek: undefined,
-				overWindow: false,
-			};
+			return { order: order(keys), seek: undefined, overWindow: false };
 		}
 
 		// PostgreSQL evaluates windows after WHERE. The seek must therefore apply

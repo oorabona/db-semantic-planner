@@ -4205,6 +4205,84 @@ test('rejects the root commit when cleanup of a failed returning write fails', a
 	}
 });
 
+test.each(['direct', 'worker'] as const)(
+	'decodes included values only for retained %s cursor rows',
+	async (mode) => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const definition = schema({
+			parents: { id },
+			children: {
+				id,
+				parent_id: ref('parents', { inverse: 'children' }),
+				wide: { type: 'bigint', js: 'number' },
+			},
+		});
+		const fixture = await connectionFixture(mode, (database) => {
+			database.exec(`CREATE TABLE parents (id INTEGER PRIMARY KEY);
+			CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents, wide INTEGER);
+			INSERT INTO parents VALUES (1), (2);
+			INSERT INTO children VALUES (10, 1, 1), (20, 2, 9007199254740993);`);
+		});
+		onTestFinished(() => fixture.dispose());
+		const received = vi.fn();
+		const orm = createOrm({
+			schema: definition,
+			adapter: fixture.adapter,
+			hooks: createHookManager().afterQuery((_context, rows) => {
+				received(rows);
+			}),
+		});
+		const query = orm.select('parents').orderBy('id').include('children');
+		const first = await query.cursorPaginate({ limit: 1 });
+		expect(first).toStrictEqual({
+			data: [{ id: 1, children: [{ id: 10, parent_id: 1, wide: 1 }] }],
+			hasPrevPage: false,
+			hasNextPage: true,
+			prevCursor: null,
+			nextCursor: Buffer.from('{"id":1}').toString('base64'),
+		});
+		expect(received.mock.calls).toStrictEqual([[first.data]]);
+		await expect(
+			query.cursorPaginate({ limit: 1, cursor: first.nextCursor }),
+		).rejects.toThrow('outside Number.MAX_SAFE_INTEGER');
+		expect(received).toHaveBeenCalledOnce();
+	},
+);
+
+test('resumes across the decimal point-width boundary at both declared scales', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE prices (id INTEGER PRIMARY KEY, fixed decimal_text(8,2), exact decimal_text);
+		INSERT INTO prices VALUES (1, '2.00', '2'), (2, '10.00', '10'), (3, '11.00', '11');`);
+	const definition = schema({
+		prices: {
+			id: { type: 'integer', primaryKey: true },
+			fixed: { type: 'decimal', dbType: 'numeric(8,2)' },
+			exact: 'decimal',
+		},
+	});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+	});
+	for (const [field, token] of [
+		['fixed', '{"fixed":"2.00","id":1}'],
+		['exact', '{"exact":"2","id":1}'],
+	] as const) {
+		const query = orm
+			.select('prices')
+			.columns(['id'])
+			.orderBy(field)
+			.orderBy('id');
+		const first = await query.cursorPaginate({ limit: 1 });
+		expect(first.data).toStrictEqual([{ id: 1 }]);
+		expect(first.nextCursor).toBe(Buffer.from(token).toString('base64'));
+		expect(
+			(await query.cursorPaginate({ limit: 1, cursor: first.nextCursor })).data,
+		).toStrictEqual([{ id: 2 }]);
+	}
+});
+
 test('seeks to a deep cursor using the SQLite primary-key index', async (test) => {
 	const database = openSqliteDatabase();
 	test.onTestFinished(() => database.close());
