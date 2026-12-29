@@ -61,7 +61,6 @@ export function describeOutcome(result: ExecutionResult): string {
 function sqliteCellText(text: string): string {
 	return terminalText(
 		text
-			.replaceAll('\\', '\\\\')
 			.replaceAll('\n', '\\n')
 			.replaceAll('\r', '\\r')
 			.replaceAll('\t', '\\t')

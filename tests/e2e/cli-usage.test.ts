@@ -1774,6 +1774,13 @@ describe('SQLite NQL batches in dbsp repl', () => {
 					"❯ UPDATE employees SET name = 'absent' WHERE id = 999",
 				);
 				await waitForText('Completed');
+				await submit(
+					"CREATE TEMP TABLE saved_paths AS SELECT 'C:\\temp' AS path",
+				);
+				await waitForText('Completed');
+				await submit('SELECT path FROM saved_paths');
+				await waitForText('❯ SELECT path FROM saved_paths');
+				await waitForText('\n C:\\temp\n');
 				await submit('.natural');
 				await waitForText('Switched to natural query mode');
 				const observer = new DatabaseSync(file, { timeout: 0 });

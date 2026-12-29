@@ -367,12 +367,7 @@ export function EnhancedTextInput({
 	const display = (input: string) =>
 		!sqliteEditor
 			? input
-			: terminalText(
-					input
-						.replaceAll('\\', '\\\\')
-						.replaceAll('\r', '\\r')
-						.replaceAll('\t', '\\t'),
-				);
+			: terminalText(input.replaceAll('\r', '\\r').replaceAll('\t', '\\t'));
 	const value = display(inputValue);
 	const cursor = display(inputValue.slice(0, cursorOffset)).length;
 	// Render the input with cursor (supports multiline)

@@ -71,6 +71,7 @@ With the project's linked SQLite adapter, `dbsp repl --db sqlite:team.db` opens
 an existing file for interactive NQL and single-statement SQLite SQL. Use
 `.exec on` to execute and a trailing `!` to confirm an NQL write. See the
 [interactive SQLite guide](../docs/guide/cli-usage.md#interactive-sqlite-queries).
+A literal `\n` can look like an escaped line break in a displayed SQLite value.
 
 ## Durable transition review
 
