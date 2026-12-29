@@ -653,7 +653,8 @@ async function openReferenceScalars(test: TestContext) {
 		(7, '80000.0000000000000001', '80000.00', 40000, '{"outer":{"inner":"leaf"}}'),
 		(8, '1', '1.00', NULL, '{"0":"object"}'),
 		(9, '0', '0.00', 0, '["array"]');
-		UPDATE employees SET details_text = CAST(details AS text) WHERE id = 1;`;
+		UPDATE employees SET details_text = CAST(details AS text) WHERE id = 1;
+		UPDATE employees SET details_text = 'A' WHERE id = 2;`;
 	await client.query(`CREATE TEMP TABLE users(id BIGINT);
 		CREATE TEMP TABLE employees(id INTEGER, salary NUMERIC, fixed_salary NUMERIC(18,2),
 			stock INTEGER, details JSONB, details_text TEXT); ${seed}`);
@@ -849,6 +850,29 @@ describe('SQLite NQL reference guide reads', () => {
 		];
 		expect(await pgKey.all()).toStrictEqual(keys);
 		expect(await liteKey.all()).toStrictEqual(keys);
+
+		for (const modifier of ['', 'DISTINCT '] as const) {
+			const ordered = (orm: typeof postgres) =>
+				orm.nql`employees | where id <= 2
+					| select ${nqlRaw(modifier.toLowerCase())}id, details ->> 'ip' as details_text
+					| order by details_text`;
+			const pgOrdered = ordered(postgres);
+			const liteOrdered = ordered(sqlite);
+			expect(pgOrdered.dump()).toMatchObject({
+				sql: `SELECT ${modifier}employees.id, employees.details ->> $1 AS details_text FROM pg_temp.employees WHERE employees.id <= $2 ORDER BY details_text ASC`,
+				params: ['ip', 2],
+			});
+			expect(liteOrdered.dump()).toMatchObject({
+				sql: `SELECT ${modifier}"employees"."id", "dbsp_jsonb_text"("employees"."details", $1) AS "details_text" FROM "main"."employees" WHERE "employees"."id" <= $2 ORDER BY "dbsp_jsonb_text"("employees"."details", $1) ASC NULLS LAST`,
+				params: ['ip', 2n],
+			});
+			const projected = [
+				{ id: 1, details_text: '10.0.0.1' },
+				{ id: 2, details_text: '{"region": "test"}' },
+			];
+			expect(await pgOrdered.all()).toStrictEqual(projected);
+			expect(await liteOrdered.all()).toStrictEqual(projected);
+		}
 	});
 
 	it('uses exact scalar decimal predicates in projected CASE', async (test) => {
@@ -1026,6 +1050,23 @@ describe('SQLite NQL reference guide reads', () => {
 		expect(await pgBound.all()).toStrictEqual(boundRows);
 		expect(await liteBound.all()).toStrictEqual(boundRows);
 
+		const fixed = nqlRaw(
+			'employees | where fixed_salary > stock * 2 | select id | order by id',
+		);
+		const pgFixed = postgres.nql`${fixed}`;
+		const liteFixed = sqlite.nql`${fixed}`;
+		expect(pgFixed.dump()).toMatchObject({
+			sql: `${pgRead}employees.fixed_salary > (employees.stock * 2)${pgOrder}`,
+			params: [],
+		});
+		expect(liteFixed.dump()).toMatchObject({
+			sql: `${liteRead}${expectedDecimalPredicate('>', '"employees"."fixed_salary"', checkedProduct)}${liteOrder}`,
+			params: [],
+		});
+		const fixedRows = [{ id: 2 }, { id: 3 }, { id: 6 }];
+		expect(await pgFixed.all()).toStrictEqual(fixedRows);
+		expect(await liteFixed.all()).toStrictEqual(fixedRows);
+
 		const negated = nqlRaw(
 			'employees | where not salary > stock * 2 | select id | order by id',
 		);
@@ -1055,6 +1096,15 @@ describe('SQLite NQL reference guide reads', () => {
 		const prepare = vi.spyOn(database, 'prepare');
 		const excessFraction = nqlRaw(`0.${'0'.repeat(16_383)}1`);
 		for (const [run, reason] of [
+			[
+				() =>
+					sqlite.nql`employees | select details -> 'ip' as details_text | order by details_text`.all(),
+				'Use ->> on a declared JSONB value',
+			],
+			[
+				() => employees.columns([literal('\uD800').as('x')]).all(),
+				'without NUL or unpaired surrogates',
+			],
 			[
 				() => sqlite.nql`employees | select details_text ->> 'ip' as x`.all(),
 				'Use a declared JSONB column',

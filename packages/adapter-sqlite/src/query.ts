@@ -2033,7 +2033,10 @@ function lowerReadOrdering(
 		}
 		const source = referenceFields(sourceNode);
 		const name = outputName(source?.at(-1));
-		if (name === undefined) return deferredRead('Expression ordering');
+		if (name === undefined)
+			return output?.kind === 'value' && distinctOn === undefined
+				? order({ ...sort, node: sourceNode }, output.column)
+				: deferredRead('Expression ordering');
 		const sourceQualifier = outputName(source?.at(-2));
 		const qualifier = sourceQualifier ?? rootQualifier;
 		const wildcardColumn =
