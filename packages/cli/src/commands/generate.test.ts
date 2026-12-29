@@ -95,10 +95,10 @@ describe('generate helper exports', () => {
 		expect(mapCasingToDbCasing(undefined)).toBeUndefined();
 	});
 
-	it('recognizes the currently supported dialect', () => {
+	it('recognizes the currently supported dialects', () => {
 		expect(isDialectSupported('postgresql')).toBe(true);
 		expect(isDialectSupported('mysql')).toBe(false);
-		expect(isDialectSupported('sqlite')).toBe(false);
+		expect(isDialectSupported('sqlite')).toBe(true);
 		expect(isDialectSupported('mssql')).toBe(false);
 	});
 });
@@ -209,7 +209,7 @@ describe('generate: the command options reach the generator', () => {
 		expect(capturedLog()).not.toContain('DROP TABLE IF EXISTS');
 	});
 
-	it.each(['mysql', 'sqlite', 'mssql'])(
+	it.each(['mysql', 'mssql'])(
 		'warns that %s is unsupported and carries on with postgresql',
 		async (dialect) => {
 			loadSchema.mockResolvedValue(makeLoadedSchema());
@@ -220,7 +220,7 @@ describe('generate: the command options reach the generator', () => {
 			);
 
 			expect(console.error).toHaveBeenCalledWith(
-				expect.stringContaining("Only 'postgresql' dialect"),
+				`⚠️  Warning: ${JSON.stringify(dialect)} is unsupported. Using postgresql.`,
 			);
 			expect(capturedLog()).toContain('CREATE TABLE "public"."user_profiles"');
 		},

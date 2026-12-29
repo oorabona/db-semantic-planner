@@ -1,16 +1,17 @@
-import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { createRequire, findPackageJSON } from 'node:module';
-import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import type { Adapter, ModelIR } from '@dbsp/types';
+import {
+	existingSqliteFile,
+	loadProjectSqliteAdapter,
+	SQLITE_ADAPTER_PACKAGE,
+} from '../utils/sqlite-database.js';
 import { isExitCommand } from './batch-internals.js';
 import type { EngineEvent } from './engine/engine-types.js';
 import { readNqlConfirmation } from './mode-escape.js';
 import { describeNqlStatement } from './nql-executor.js';
 import type { QueryResult } from './types.js';
-
-const PACKAGE = '@dbsp/adapter-sqlite';
 
 interface SqliteBatchAdapter {
 	openSqliteDatabase(path: string): DatabaseSync;
@@ -29,59 +30,24 @@ type SqliteBatchCore = Pick<
 >;
 
 async function loadSqliteBatchDependencies() {
-	const cwd = process.cwd();
-	const fromProject = createRequire(join(cwd, 'package.json'));
-	let entry: string;
-	try {
-		entry = fromProject.resolve(PACKAGE);
-	} catch (error) {
-		if (
-			(error as NodeJS.ErrnoException).code === 'MODULE_NOT_FOUND' &&
-			!fromProject.resolve
-				.paths(PACKAGE)
-				?.some((directory) =>
-					lstatSync(join(directory, PACKAGE), { throwIfNoEntry: false }),
-				)
-		)
-			throw new Error(
-				`SQLite batches require ${PACKAGE} in the invoking project.`,
-				{ cause: error },
-			);
-		throw error;
-	}
-	const adapterUrl = pathToFileURL(entry);
-	const driver = (await import(adapterUrl.href)) as SqliteBatchAdapter;
+	const { driver, entry } =
+		await loadProjectSqliteAdapter<SqliteBatchAdapter>('SQLite batches');
 	// An adapter accepts plans issued by the same installed copy of core.
-	const coreManifest = findPackageJSON('@dbsp/core', adapterUrl);
+	const coreManifest = findPackageJSON('@dbsp/core', entry);
 	const corePackage = coreManifest
-		? (createRequire(adapterUrl)(coreManifest) as {
+		? (createRequire(entry)(coreManifest) as {
 				readonly exports?: { readonly '.'?: { readonly import?: string } };
 			})
 		: undefined;
 	const coreEntry = corePackage?.exports?.['.']?.import;
 	if (!coreManifest || !coreEntry)
 		throw new Error(
-			`The @dbsp/core dependency of ${PACKAGE} has no ESM entry.`,
+			`The @dbsp/core dependency of ${SQLITE_ADAPTER_PACKAGE} has no ESM entry.`,
 		);
 	const core = (await import(
 		new URL(coreEntry, pathToFileURL(coreManifest)).href
 	)) as SqliteBatchCore;
 	return { driver, core };
-}
-
-function existingDatabaseUri(path: string): string {
-	if (path === '' || path === ':memory:')
-		throw new Error('Use --db sqlite:<path> with an existing SQLite file.');
-	// Let the filesystem resolve symlinks and parent segments before SQLite opens it.
-	let absolute: string;
-	try {
-		absolute = realpathSync.native(path);
-	} catch (cause) {
-		throw new Error('unable to open database file', { cause });
-	}
-	if (!statSync(absolute, { throwIfNoEntry: false })?.isFile())
-		throw new Error('unable to open database file');
-	return `${pathToFileURL(absolute).href}?mode=rw`;
 }
 
 function presentValue(value: unknown): unknown {
@@ -109,7 +75,8 @@ export async function openSqliteBatch(
 	path: string | undefined,
 	model: ModelIR,
 ) {
-	const uri = path === undefined ? undefined : existingDatabaseUri(path);
+	const uri =
+		path === undefined ? undefined : existingSqliteFile(path, 'rw').uri;
 	const {
 		driver,
 		core: { createHookManager, createOrm, nqlRaw },

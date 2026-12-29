@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { OrmOf, SchemaDefinition } from '@dbsp/core';
 import type { SqlitePort } from '../driver.js';
+import { introspect, type SqliteIntrospectionOptions } from './introspect.js';
 import {
 	migrationObjects,
 	RECEIPT_TABLE,
@@ -27,7 +28,7 @@ function conflict(message: string): never {
 	});
 }
 
-function readReceipts(database: DatabaseSync): Map<string, string> | undefined {
+function hasReceiptTable(database: DatabaseSync): boolean {
 	const objects = migrationObjects(database);
 	const object = objects.find(
 		(object) =>
@@ -35,7 +36,7 @@ function readReceipts(database: DatabaseSync): Map<string, string> | undefined {
 			object.type !== 'trigger' &&
 			sqliteName(object.name) === RECEIPT_TABLE,
 	);
-	if (!object) return;
+	if (!object) return false;
 	if (
 		object.type !== 'table' ||
 		object.sql !== STORED_SQL ||
@@ -44,6 +45,11 @@ function readReceipts(database: DatabaseSync): Map<string, string> | undefined {
 		conflict(
 			`SQLite ${quoteIdentifier(RECEIPT_TABLE)} is reserved for migration receipts. Move the conflicting definition before migrating.`,
 		);
+	return true;
+}
+
+function readReceipts(database: DatabaseSync): Map<string, string> | undefined {
+	if (!hasReceiptTable(database)) return;
 	const receipts = new Map<string, string>();
 	for (const { id, digest } of database
 		.prepare(`SELECT id, digest FROM ${TABLE}`)
@@ -58,6 +64,19 @@ function readReceipts(database: DatabaseSync): Map<string, string> | undefined {
 		receipts.set(id, digest);
 	}
 	return receipts;
+}
+
+export function introspectWithReceiptOption(
+	database: DatabaseSync,
+	options?: SqliteIntrospectionOptions,
+) {
+	const findReceiptTable = () =>
+		hasReceiptTable(database) ? RECEIPT_TABLE : undefined;
+	return introspect(
+		database,
+		options,
+		options?.omitMigrationReceipts ? findReceiptTable : undefined,
+	);
 }
 
 export function migrationReceipts(

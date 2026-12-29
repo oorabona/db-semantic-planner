@@ -9,7 +9,7 @@ import {
 	prepareNativeStream,
 	type SqliteStreamRequest,
 } from './native-stream.js';
-import { introspect } from './schema/introspect.js';
+import type { SqliteIntrospectionOptions } from './schema/introspect.js';
 import {
 	assertSafeMigrationWrite,
 	verifyMigrationForeignKeys,
@@ -20,6 +20,7 @@ import {
 	planNativeMigration,
 } from './schema/migration-plan.js';
 import {
+	introspectWithReceiptOption,
 	migrationReceipts,
 	type ReceiptDeclaration,
 } from './schema/migration-steps.js';
@@ -37,7 +38,7 @@ import {
 	installApplicationWriteGuard,
 	removeApplicationWriteGuard,
 } from './schema/rebuild-foreign-keys.js';
-import { quoteIdentifier, type SqliteSchemaOptions } from './schema/sql.js';
+import { quoteIdentifier } from './schema/sql.js';
 import {
 	executeTableWrite,
 	listTableIndexes,
@@ -104,8 +105,10 @@ export class SqliteNative {
 		return this.database.isTransaction;
 	}
 
-	catalogue(options: SqliteSchemaOptions) {
-		return captureCatalogueData(introspect(this.database, options));
+	catalogue(options: SqliteIntrospectionOptions) {
+		return captureCatalogueData(
+			introspectWithReceiptOption(this.database, options),
+		);
 	}
 
 	tableIndexes(table: string, pattern?: string) {

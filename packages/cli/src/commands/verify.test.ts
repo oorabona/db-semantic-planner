@@ -21,7 +21,8 @@ vi.mock('@dbsp/adapter-pgsql', async (importOriginal) => {
 	};
 });
 
-vi.mock('../utils/db-utils.js', () => ({
+vi.mock('../utils/db-utils.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('../utils/db-utils.js')>()),
 	createDbConnection: (...args: unknown[]) => mockCreateDbConnection(...args),
 	redactDbUrl: (url: string) => url,
 }));

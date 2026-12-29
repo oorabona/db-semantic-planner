@@ -1,29 +1,32 @@
 import { DatabaseSync } from 'node:sqlite';
 import { type OwnedSqliteAdapter, ownedSqliteConnection } from '../adapter.js';
-import {
-	introspect as introspectNative,
-	type SqliteIntrospectedModel,
+import type {
+	SqliteIntrospectedModel,
+	SqliteIntrospectionOptions,
 } from './introspect.js';
+import { introspectWithReceiptOption } from './migration-steps.js';
 import { restoreCatalogueData } from './model-transfer.js';
-import type { SqliteSchemaOptions } from './sql.js';
 
 export function introspect(
 	database: DatabaseSync,
-	options?: SqliteSchemaOptions,
+	options?: SqliteIntrospectionOptions,
 ): SqliteIntrospectedModel;
 export function introspect<DB>(
 	adapter: OwnedSqliteAdapter<DB>,
-	options?: SqliteSchemaOptions,
+	options?: SqliteIntrospectionOptions,
 ): Promise<SqliteIntrospectedModel>;
 export function introspect<DB>(
 	database: DatabaseSync | OwnedSqliteAdapter<DB>,
-	options?: SqliteSchemaOptions,
+	options?: SqliteIntrospectionOptions,
 ): SqliteIntrospectedModel | Promise<SqliteIntrospectedModel> {
 	if (database instanceof DatabaseSync)
-		return introspectNative(database, options);
+		return introspectWithReceiptOption(database, options);
 	const connection = ownedSqliteConnection(database);
 	const schema = options?.schema;
-	const captured = schema === undefined ? {} : { schema };
+	const captured: SqliteIntrospectionOptions = {
+		...(schema !== undefined && { schema }),
+		...(options?.omitMigrationReceipts && { omitMigrationReceipts: true }),
+	};
 	return connection.execute(undefined, async () =>
 		restoreCatalogueData(await connection.port.call('catalogue', captured)),
 	);

@@ -27,12 +27,20 @@ import {
 	withoutTemporalForeignKeys,
 } from '@dbsp/core/internal';
 import type { DbCasing } from '@dbsp/types';
+import type { SchemaTranslationAnswers } from '@dbsp/types/internal';
 import { redactDbUrl } from '../utils/db-utils.js';
 
 /**
  * Options for schema code generation.
  */
 export interface SchemaCodegenOptions {
+	/** Use the SQLite catalogue's names and declared storage types for this export. */
+	readonly sqliteColumns?: ReadonlyMap<
+		string,
+		{
+			readonly columns: ReadonlyMap<string, { readonly declaredType: string }>;
+		}
+	>;
 	/** Source database URL (for comment header) */
 	readonly sourceUrl?: string;
 	/** Include original DB types as comments */
@@ -213,7 +221,7 @@ function emitTable(
 	table: TableIR,
 	translated: TranslatedSchema,
 	casing: DbCasing,
-	dbTypeComments: boolean,
+	options: SchemaCodegenOptions,
 ): string {
 	const tableName = schemaName(table.name, casing);
 	const columns = translated.definition[tableName] ?? {};
@@ -229,9 +237,14 @@ function emitTable(
 				: isRef(column)
 					? emitRef(column)
 					: emitObject(column);
+		const declaredType =
+			options.sqliteColumns === undefined
+				? originalDbType
+				: options.sqliteColumns.get(table.name)?.columns.get(name)
+						?.declaredType;
 		const typeComment =
-			dbTypeComments && originalDbType
-				? ` /* from: ${blockCommentText(originalDbType)} */`
+			options.includeDbTypeComments === true && declaredType
+				? ` /* from: ${blockCommentText(declaredType)} */`
 				: '';
 		return `\t\t${quoteKey(columnName)}: ${code}${typeComment}`;
 	});
@@ -325,6 +338,12 @@ function dbCasingWarnings(
 			];
 }
 
+const sqliteTranslationAnswers: SchemaTranslationAnswers = {
+	checkRefusal: () => undefined,
+	columnType: ({ originalDbType }) =>
+		originalDbType === undefined ? {} : { dbType: originalDbType },
+};
+
 /**
  * Generate a TypeScript schema file from ModelIR and return diagnostics.
  *
@@ -337,43 +356,50 @@ export function generateSchemaFileWithDiagnostics(
 	options: SchemaCodegenDiagnosticsOptions = {},
 ): SchemaCodegenResult {
 	const model = withoutTemporalForeignKeys(source);
-	const casing = options.dbCasing ?? 'preserve';
+	const sqlite = options.sqliteColumns !== undefined;
+	const casing = sqlite ? 'preserve' : (options.dbCasing ?? 'preserve');
 	const naming = getNamingPluginForDbCasing(casing);
 	const databaseName = (name: string) =>
 		truncatePgIdentifier(naming.toDatabase(schemaName(name, casing)));
 	const tables = [...model.tables.values()];
-	const casingWarnings = dbCasingWarnings(
-		tables,
-		casing,
-		options.catalogColumns,
-	);
+	const casingWarnings = sqlite
+		? []
+		: dbCasingWarnings(tables, casing, options.catalogColumns);
 	const translated = translateIntrospectedModel(
 		model,
 		casing,
-		pgSchemaTranslationAnswers,
+		sqlite ? sqliteTranslationAnswers : pgSchemaTranslationAnswers,
 	);
-	assertPgExportedForeignKeyNames(
-		tables.map((source) => {
-			const table = {
-				...source,
-				foreignKeys: source.foreignKeys.filter(
-					(fk) => !translated.unreadForeignKeys.has(fk),
-				),
-			};
-			// The key that schema() infers depends on the foreign keys of the file.
-			const { primaryKey: _, primaryKeyName: __, ...others } = table;
-			const { columns, name } = exportedPrimaryKey(model, table, casing);
-			return columns.length === 0
-				? others
-				: {
-						...others,
-						primaryKey: columns,
-						...(name !== undefined && { primaryKeyName: name }),
-					};
-		}),
-		options.schemaName ?? 'public',
-		databaseName,
-	);
+	if (sqlite && translated.notExpressed.length > 0)
+		throw new Error(
+			translated.notExpressed
+				.map(notExpressedMessage)
+				.map(warningLine)
+				.join('\n'),
+		);
+	if (!sqlite)
+		assertPgExportedForeignKeyNames(
+			tables.map((source) => {
+				const table = {
+					...source,
+					foreignKeys: source.foreignKeys.filter(
+						(fk) => !translated.unreadForeignKeys.has(fk),
+					),
+				};
+				// The key that schema() infers depends on the foreign keys of the file.
+				const { primaryKey: _, primaryKeyName: __, ...others } = table;
+				const { columns, name } = exportedPrimaryKey(model, table, casing);
+				return columns.length === 0
+					? others
+					: {
+							...others,
+							primaryKey: columns,
+							...(name !== undefined && { primaryKeyName: name }),
+						};
+			}),
+			options.schemaName ?? 'public',
+			databaseName,
+		);
 	const warnings = [
 		...new Set([
 			...introspectionWarnings(model),
@@ -399,13 +425,20 @@ export function generateSchemaFileWithDiagnostics(
 		lines.push(` * Generated: ${options.introspectedAt.toISOString()}`);
 	}
 	lines.push(' *');
-	lines.push(
-		' * This file is a starting point to complete. `dbsp verify` can report what it',
-	);
-	lines.push(
-		' * does not declare, and `dbsp apply` can change or remove it: run `dbsp verify`',
-	);
-	lines.push(' * before `dbsp apply`.');
+	if (sqlite) {
+		lines.push(
+			' * This file is a starting point. Run `dbsp verify --db sqlite:<path>` to see',
+		);
+		lines.push(' * how its declarations compare with the existing database.');
+	} else {
+		lines.push(
+			' * This file is a starting point to complete. `dbsp verify` can report what it',
+		);
+		lines.push(
+			' * does not declare, and `dbsp apply` can change or remove it: run `dbsp verify`',
+		);
+		lines.push(' * before `dbsp apply`.');
+	}
 	if (warnings.length > 0) {
 		lines.push(' *');
 		lines.push(' * Warnings of the export:');
@@ -424,7 +457,7 @@ export function generateSchemaFileWithDiagnostics(
 		coreImports.push('ref');
 	}
 	lines.push(`import { ${coreImports.join(', ')} } from '@dbsp/core';`);
-	if (options.dbCasing && options.dbCasing !== 'preserve') {
+	if (!sqlite && options.dbCasing && options.dbCasing !== 'preserve') {
 		lines.push("import { createPgAdapter } from '@dbsp/adapter-pgsql';");
 	}
 	lines.push('');
@@ -435,14 +468,7 @@ export function generateSchemaFileWithDiagnostics(
 	// Generate each table
 	lines.push(
 		tables
-			.map((table) =>
-				emitTable(
-					table,
-					translated,
-					casing,
-					options.includeDbTypeComments === true,
-				),
-			)
+			.map((table) => emitTable(table, translated, casing, options))
 			.join(',\n\n'),
 	);
 
@@ -471,7 +497,7 @@ export function generateSchemaFileWithDiagnostics(
 	lines.push('');
 
 	// Usage hint with dbCasing
-	if (options.dbCasing && options.dbCasing !== 'preserve') {
+	if (!sqlite && options.dbCasing && options.dbCasing !== 'preserve') {
 		lines.push('/**');
 		lines.push(
 			` * Usage: columns above are camelCase; the database uses ${options.dbCasing}.`,
