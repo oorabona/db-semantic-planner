@@ -12,6 +12,7 @@ NQL (Natural Query Language) is a pipe-based query language that compiles to par
 ## Table of Contents
 
 - [Getting Started](#getting-started)
+- [SQLite Compatibility](#sqlite-compatibility)
 - [Basic Queries](#basic-queries)
 - [Named Parameters and Template Binding](#named-parameters-and-template-binding)
 - [Number Literals](#number-literals)
@@ -109,6 +110,24 @@ Each operator transforms the query progressively. The final result compiles to a
 | `pimdam` | categories, products, assets, productImages | Soft-delete, multi-locale |
 | `iam` | users, roles, permissions, userRoles, rolePermissions, roleEdges, sodRules, resources, auditLog | JSONB, junction tables, edge hierarchy |
 | `test-strategies` | departments, employees, projects, assignments, tasks | All include strategies |
+
+---
+
+## SQLite Compatibility
+
+The private SQLite workspace adapter supports the NQL tag for a single ordinary read. Use the same typed schema as for a fluent query.
+
+| NQL form | SQLite behavior |
+|----------|-----------------|
+| Ordinary `SELECT` | Uses the typed read compiler, including bound tag values, direct `:name` values and bound root `LIMIT` or `OFFSET`. |
+| Declared relation reads and includes | Supports the admitted typed relation shapes, including recursive includes on a declared self-reference. A recursive include whose target has an active default filter is refused. |
+| PostgreSQL range types and recursive relation predicates | Refused before SQL execution. |
+| Decimal comparisons in the documented `CASE` and mixed computed `WHERE` examples, JSON extraction or a literal in a projected field, and a flat include with a per-parent limit | Refused. The integer `CASE` and the correlated comparison of two declared decimal columns are supported. |
+| `WITH`, set operations, consumed bindings, and mutations or multi-statement programs | Refused before a query or transaction begins. Use an ordinary NQL read or the corresponding supported fluent query. |
+| `FOR UPDATE`, `NOWAIT`, and `SKIP LOCKED` | Use SQLite writer admission. The transaction's `lockTimeoutMs` controls the wait. SQLite serializes writers and reads the rows available in that transaction. |
+| `FOR SHARE` | Refused. SQLite cannot acquire two writer locks for concurrent shared reads of the same row. |
+| `FOR NO KEY UPDATE` | Refused. SQLite's writer lock prevents the concurrent foreign-key insert that PostgreSQL permits. |
+| `FOR KEY SHARE` | Refused. SQLite's writer lock prevents the concurrent non-key update that PostgreSQL permits. |
 
 ---
 
@@ -2323,12 +2342,12 @@ users | select *, userRoles.*, userRoles.role.* | limit userRoles.role 1
 
 Row-level locks are used in transaction contexts to prevent concurrent modifications. The classic use case is the **job queue pattern**: claim a pending row atomically.
 
-**Portability:** Lock strengths require
+Native row locks require
 `DialectCapabilities.supportsRowLevelLocks`; `skip locked` and `nowait` also
 require `DialectCapabilities.supportsLockWaitPolicies`. Unsupported adapters
 throw before SQL emission. PostgreSQL supports the full surface; MySQL 8+ has
-partial locking-read support, and SQLite 3.38+ does not support row-level lock
-clauses.
+partial locking-read support. SQLite uses its [writer transaction](#sqlite-compatibility)
+to admit `FOR UPDATE` reads.
 
 **Lock strengths:**
 
@@ -2346,7 +2365,7 @@ jobs | for update skip locked     # Skip already-locked rows
 jobs | for update nowait          # Error immediately if locked
 ```
 
-**Job queue pattern** — select + lock + skip in one query:
+On PostgreSQL, this job queue query skips locked rows to claim the next available job. On SQLite, the same statement reads the pending row once the writer lock is acquired. SQLite does not skip rows locked by another writer.
 
 ```nql
 jobs | where status = 'pending' | order by priority desc | limit 1 | for update skip locked

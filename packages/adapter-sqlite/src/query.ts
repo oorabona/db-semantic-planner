@@ -28,6 +28,7 @@ import {
 	type CompileOptions,
 	type CteQueryIntent,
 	type IncludePayloadShape,
+	isParamIntent,
 	type ModelIR,
 	NotYetSupportedError,
 	type PlanReport,
@@ -181,14 +182,21 @@ function columnFromTable(
 	);
 }
 
-function compilerDeps(
+export function requireSqliteModel(
 	options: CompileOptions | undefined,
-): AdapterCompilerDeps {
+): ModelIR {
 	const model = options?.model;
 	if (!model)
 		throw new Error(
 			'Compile SQLite queries through an ORM with a declared table.',
 		);
+	return model;
+}
+
+function compilerDeps(
+	options: CompileOptions | undefined,
+): AdapterCompilerDeps {
+	const model = requireSqliteModel(options);
 	return {
 		model,
 		declaredNames: sqliteDeclaredNames(model),
@@ -2636,12 +2644,13 @@ function prepareSqliteRead(
 		};
 	};
 	for (const value of [intent.limit, intent.offset]) {
-		if (
-			value !== undefined &&
-			(typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
-		) {
-			deferredRead('Pagination without a nonnegative integer literal');
-		}
+		if (value === undefined) continue;
+		const count = isParamIntent(value) ? value.value : value;
+		if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0)
+			deferredRead(
+				'Pagination without a nonnegative integer',
+				'Use a nonnegative safe integer as a literal or bound value.',
+			);
 	}
 	if (
 		intent.select?.type === 'expressions' &&

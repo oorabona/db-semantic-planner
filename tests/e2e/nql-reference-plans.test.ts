@@ -10,19 +10,38 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { InsertFromIntent, UpsertFromIntent } from '@dbsp/core';
 import {
+	createPgAdapter,
+	createPgPhysicalModel,
+	generateDDL as generatePgDDL,
+} from '@dbsp/adapter-pgsql';
+import type {
+	InsertFromIntent,
+	Schema,
+	SchemaDefinition,
+	UpsertFromIntent,
+} from '@dbsp/core';
+import {
+	createOrm,
 	isDeleteIntent,
 	isInsertIntent,
 	isUpdateIntent,
 	isUpsertIntent,
+	ModelIRImpl,
+	nqlRaw,
 	POSTGRESQL_CAPABILITIES,
 	plan,
 	schema,
 } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
+import {
+	createSqliteAdapter,
+	generateDDL,
+	openSqliteDatabase,
+} from '../../packages/adapter-sqlite/src/index.js';
+import { closeTestDb, getTestPool } from './testkit/index.js';
 
 const ROOT_DIR = resolve(import.meta.dirname, '../..');
 const DOC_PATH = resolve(ROOT_DIR, 'packages/docs/nql/index.md');
@@ -121,7 +140,10 @@ interface NqlBlock {
  * Schema detection: uses `*Schema: X*` annotations that precede code blocks
  * in the document. Falls back to table-name heuristics if no annotation found.
  */
-function extractNqlBlocks(markdown: string): NqlBlock[] {
+function extractNqlBlocks(
+	markdown: string,
+	include = isCompilableNql,
+): NqlBlock[] {
 	const lines = markdown.split('\n');
 	const blocks: NqlBlock[] = [];
 	let currentSection = '';
@@ -173,7 +195,7 @@ function extractNqlBlocks(markdown: string): NqlBlock[] {
 			// Split multi-query blocks into individual queries
 			const queries = splitNqlQueries(content);
 			for (const q of queries) {
-				if (!isCompilableNql(q)) continue;
+				if (!include(q)) continue;
 
 				const isMutation = /^\s*(insert|update|delete|upsert)\b/i.test(q);
 
@@ -501,6 +523,286 @@ function compileMutation(
 
 const markdown = readFileSync(DOC_PATH, 'utf-8');
 const allBlocks = extractNqlBlocks(markdown);
+
+// Match the admitted examples exactly so a changed guide cannot drop a read.
+const sqliteReferenceReads: Partial<Record<SchemaName, readonly string[]>> = {
+	blog: [
+		'posts | select distinct *',
+		'comments | where approved = true | select count(distinct authorName)',
+	],
+	'blog-extended': [
+		'posts | where viewCount > 1000',
+		'posts | where featured = true and viewCount > 1500',
+		'posts | order by viewCount desc',
+		'posts | order by viewCount desc | limit 3',
+	],
+	ecommerce: [
+		'categories',
+		'customers',
+		'products | where active = true | limit 5',
+		'customers | select *, orders.*',
+		'categories | select *, products.* | flat',
+		'orders | group by customerId | select count(*)',
+		'orders | group by status | select sum(total)',
+		'orders | select avg(total)',
+		'products | select *, rank() over (partition by categoryId order by price desc) as priceRank',
+		'orders | select orderNumber, total, sum(total) over (order by createdAt) as runningTotal',
+	],
+	hierarchy: [
+		'employees | select name, managementChain.*',
+		'employees | select name, allReports.*',
+		'employees | select name, allReports.name',
+	],
+	iam: [
+		'resources | where parentId is null',
+		'users | where active = true | select *, userRoles.roleId, userRoles.role.rolePermissions.permission.*',
+		'roleEdges | select *, parentRole.*, childRole.*',
+		'userRoles | group by roleId | select roleId, count(*) as userCount',
+		"auditLog | where details ->> 'ip' = '10.0.0.1'",
+		`auditLog | where details @> '{"ip": "10.0.0.1"}'`,
+		"auditLog | where details ? 'ip'",
+		'roles | where id in (userRoles | where userId = 1 | select roleId)',
+		'users | where active = true | select id | bind activeUsers',
+		'roles | where id in (userRoles | where userId = 1 | select roleId)',
+	],
+	minimal: ['posts | limit 10', 'posts | limit 10 | offset 20'],
+	'test-locking': [
+		'jobs | for update',
+		'jobs | for update skip locked',
+		'jobs | for update nowait',
+		"jobs | where status = 'pending' | order by priority desc | limit 1 | for update skip locked",
+	],
+	'test-strategies': [
+		'employees | where salary between 50000 and 100000',
+		"employees | where name like 'A%'",
+		'employees | where departmentId in (1, 2, 3)',
+		'employees | where departmentId not in (4, 5)',
+		"employees | select name, case departmentId when 1 then 'Engineering' when 2 then 'Marketing' else 'Other' end as dept",
+		'departments | where employees.active = true',
+		"departments | where employees.hireDate in '2024-Q1'",
+		"departments | where employees.hireDate >= '2024-01-01' and employees.hireDate < '2024-04-01'",
+		"departments | where some(employees, hireDate >= '2024-01-01' and hireDate < '2024-04-01')",
+		'departments | where some(employees as e, e.salary > budget)',
+	],
+};
+
+const normalizedSource = ({ nql }: NqlBlock) => nql.replace(/\s+/g, ' ');
+const sqliteBlocks = extractNqlBlocks(markdown, (nql) =>
+	isCompilableNql(nql.replace(/\|\s*bind\s+\w+$/i, '').trim()),
+);
+
+function rowMultiset(rows: readonly unknown[]): unknown[] {
+	return rows
+		.map((row) => {
+			const key = JSON.stringify(row, (_name, value: unknown) => {
+				if (typeof value === 'bigint') return { bigint: String(value) };
+				if (value && typeof value === 'object' && !Array.isArray(value)) {
+					const fields = value as Record<string, unknown>;
+					return Object.fromEntries(
+						Object.keys(fields)
+							.sort()
+							.map((field) => [field, fields[field]]),
+					);
+				}
+				return value;
+			});
+			return { key, row };
+		})
+		.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+		.map(({ row }) => row);
+}
+
+describe('SQLite NQL reference guide reads', () => {
+	afterAll(closeTestDb);
+	it('binds tag and direct named values, including the root limit and offset', async (test) => {
+		const definition = schema({
+			users: { id: 'integer', active: 'boolean' },
+			posts: { id: 'integer', createdAt: 'integer', title: 'text' },
+		});
+		const client = await (await getTestPool()).connect();
+		test.onTestFinished(() => client.release(true));
+		const database = openSqliteDatabase();
+		test.onTestFinished(() => database.close());
+		await client.query(`CREATE TEMP TABLE users(id INT, active BOOLEAN);
+			INSERT INTO users VALUES (41,FALSE),(42,TRUE),(43,FALSE);
+			CREATE TEMP TABLE posts(id INT, "createdAt" INT, title TEXT);`);
+		database.exec(`CREATE TABLE users(id INT, active INT);
+			INSERT INTO users VALUES (41,0),(42,1),(43,0);
+			CREATE TABLE posts(id INT, "createdAt" INT, title TEXT);`);
+		const title = "O'Reilly | bind caption";
+		await client.query(
+			'INSERT INTO posts VALUES (1,100,$1),(2,300,$2),(3,200,$3)',
+			['First', 'Second', title],
+		);
+		database
+			.prepare('INSERT INTO posts VALUES (1,100,?),(2,300,?),(3,200,?)')
+			.run('First', 'Second', title);
+		const pgAdapter = createPgAdapter(client, { borrowedClient: true });
+		const liteAdapter = createSqliteAdapter(database);
+		const postgres = createOrm({ schema: definition, adapter: pgAdapter });
+		const sqlite = createOrm({ schema: definition, adapter: liteAdapter });
+		const options = { model: definition.model };
+		const parsed = compile(
+			'users | where id = :id and active = :active',
+			definition.model,
+			undefined,
+			{ params: { id: 42, active: true } },
+		);
+		if (!parsed.success || !parsed.ast?.query)
+			throw new Error('Expected an ordinary named-parameter NQL read.');
+		const bundle = parsed.ast;
+		const pg = pgAdapter.compile(bundle, options);
+		const lite = liteAdapter.compile(bundle, options);
+		expect(lite.sql).toBe(
+			'SELECT "users".* FROM "main"."users" WHERE "users"."id" = $1 AND "users"."active" = $2',
+		);
+		expect(lite.parameters).toStrictEqual([42n, 1n]);
+		expect(pg.sql).toBe(
+			'SELECT users.* FROM users WHERE users.id = $1 AND users.active = $2',
+		);
+		expect(pg.parameters).toStrictEqual([42, true]);
+		const user = [{ id: 42, active: true }];
+		expect(await pgAdapter.execute(pg)).toStrictEqual(user);
+		expect(await liteAdapter.execute(lite)).toStrictEqual(user);
+		expect(() => liteAdapter.compile(bundle)).toThrow(
+			'Compile SQLite queries through an ORM with a declared table.',
+		);
+		const assignment = compile(
+			'update users set active = false where id = 42',
+			definition.model,
+		).ast?.mutation;
+		if (!assignment) throw new Error('Expected an NQL mutation.');
+		expect(() =>
+			liteAdapter.compile({ ...bundle, mutation: assignment }, options),
+		).toThrow('NQL outside an ordinary read');
+
+		const selectPage = (orm: typeof postgres) => orm.nql`posts
+			| where id = ANY(${[1, 2, 3]})
+			| select id, createdAt
+			| ${nqlRaw('order by createdAt desc')}
+			| limit ${1} | offset ${1}`;
+		const page = [{ id: 3, createdAt: 200 }];
+		expect(selectPage(postgres).dump()).toMatchObject({
+			sql: 'SELECT posts.id, posts."createdAt" FROM posts WHERE posts.id = ANY ($1) ORDER BY posts."createdAt" DESC LIMIT $2 OFFSET $3',
+			params: [[1, 2, 3], 1, 1],
+		});
+		expect(selectPage(sqlite).dump()).toMatchObject({
+			sql: 'SELECT "posts"."id", "posts"."createdAt" FROM "main"."posts" WHERE "posts"."id" IN (SELECT CAST("value" AS integer) FROM "temp"."json_each"($1)) ORDER BY "posts"."createdAt" DESC NULLS FIRST LIMIT $2 OFFSET $3',
+			params: ['["1","2","3"]', 1, 1],
+		});
+		expect(await selectPage(postgres).all()).toStrictEqual(page);
+		expect(await selectPage(sqlite).all()).toStrictEqual(page);
+		const sqliteText = sqlite.nql`posts | where title = ${title} | select id`;
+		expect(sqliteText.dump()).toMatchObject({
+			sql: 'SELECT "posts"."id" FROM "main"."posts" WHERE "posts"."title" = $1',
+			params: [title],
+		});
+		expect(await sqliteText.all()).toStrictEqual([{ id: 3 }]);
+		for (const orm of [postgres, sqlite]) {
+			expect(
+				await orm.nql`posts | select id | order by id | offset ${1}`.all(),
+			).toStrictEqual([{ id: 2 }, { id: 3 }]);
+			expect(
+				await orm.nql`posts | select id | order by id | limit ${0}`.all(),
+			).toStrictEqual([]);
+		}
+	});
+
+	for (const name of SCHEMA_NAMES) {
+		const expected = sqliteReferenceReads[name];
+		if (!expected) continue;
+		it(`executes the reference reads for ${name} on both engines`, async (test) => {
+			const selected = sqliteBlocks.filter(
+				(block) =>
+					block.schema === name && expected.includes(normalizedSource(block)),
+			);
+			expect(selected.map(normalizedSource)).toStrictEqual(expected);
+			const definition: Schema<SchemaDefinition> =
+				await loadExampleSchema(name);
+			const client = await (await getTestPool()).connect();
+			test.onTestFinished(() => client.release(true));
+			const database = openSqliteDatabase();
+			test.onTestFinished(() => database.close());
+			await client.query('SET search_path TO pg_temp');
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'pg_temp',
+				dbCasing: 'snake_case',
+				model: definition.model,
+			});
+			for (const statement of generatePgDDL(physical))
+				await client.query(statement);
+			await client.query(
+				readFileSync(resolve(ROOT_DIR, `examples/${name}.seed.sql`), 'utf8'),
+			);
+			const postgres = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					schemaName: 'pg_temp',
+					dbCasing: 'snake_case',
+				}),
+			});
+			const sqlite = createOrm({
+				schema: definition,
+				adapter: createSqliteAdapter(database),
+			});
+			// Use PostgreSQL's seeded values for both engines, including its defaults.
+			const tables = new Map(
+				[...definition.model.tables].map(([key, table]) => [
+					key,
+					{
+						...table,
+						columns: table.columns.map(
+							({ default: _default, ...column }) => column,
+						),
+					},
+				]),
+			);
+			for (const statement of generateDDL(
+				new ModelIRImpl(tables, new Map(definition.model.relations)),
+			))
+				database.exec(statement);
+			database.exec('PRAGMA foreign_keys=OFF');
+			try {
+				for (const table of tables.keys()) {
+					const rows = await postgres
+						.withoutDefaultFilters()
+						.select(table)
+						.all();
+					if (rows.length) await sqlite.insert(table).values(rows).execute();
+				}
+			} finally {
+				database.exec('PRAGMA foreign_keys=ON');
+			}
+			expect(database.prepare('PRAGMA foreign_key_check').all()).toStrictEqual(
+				[],
+			);
+			for (const { lineNumber, nql } of selected) {
+				const locking = /\|\s*for update\b/i.test(nql);
+				if (locking) await client.query('BEGIN');
+				let pgRows: unknown[];
+				try {
+					pgRows = await postgres.nql`${nqlRaw(nql)}`.all();
+				} finally {
+					if (locking) await client.query('ROLLBACK');
+				}
+				const sqliteRows = locking
+					? await sqlite.transaction((tx) => tx.nql`${nqlRaw(nql)}`.all())
+					: await sqlite.nql`${nqlRaw(nql)}`.all();
+				if (/\|\s*order by\b/i.test(nql))
+					expect(sqliteRows, `Reference line ${lineNumber}`).toStrictEqual(
+						pgRows,
+					);
+				else
+					expect(
+						rowMultiset(sqliteRows),
+						`Reference line ${lineNumber}`,
+					).toStrictEqual(rowMultiset(pgRows));
+			}
+		});
+	}
+});
 
 // Group by schema
 const blocksBySchema = new Map<SchemaName, NqlBlock[]>();

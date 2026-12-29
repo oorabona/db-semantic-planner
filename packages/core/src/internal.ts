@@ -91,6 +91,7 @@ export {
 } from './dx/mutation-capture.js';
 export { unsupportedSchemaFeatures } from './dx/negotiate-features.js';
 export {
+	assertNqlDefaultFilters,
 	compileNqlRead,
 	createBindingFinalPlan,
 	createBindingIncludeDecisions,

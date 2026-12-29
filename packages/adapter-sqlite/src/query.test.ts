@@ -35,6 +35,7 @@ import {
 	max,
 	min,
 	not,
+	nqlRaw,
 	op,
 	outerRef,
 	param,
@@ -3671,32 +3672,166 @@ test('refuses SQL expression syntax in the adapter compiler and through the ORM'
 	}
 });
 
-test('still refuses NQL when typed streaming is available', async () => {
+test('admits ordinary NQL reads and refuses programs before opening a transaction', async () => {
 	const database = openSqliteDatabase();
 	try {
+		database.exec(
+			'CREATE TABLE employees(id INT); INSERT INTO employees VALUES (1)',
+		);
 		const adapter = createSqliteAdapter(database);
 		const compile = vi.spyOn(adapter, 'compile');
+		const transaction = vi.spyOn(adapter, 'transaction');
+		const prepare = vi.spyOn(database, 'prepare');
 		const orm = createOrm({
 			schema: schema({ employees: { id: 'integer' } }),
 			adapter,
 		});
-		expect(() => orm.nql`employees | select id`.dump()).toThrow(
-			'NQL in a SQLite query or write is not supported yet (#2223).',
-		);
+		const refusal =
+			'NQL outside an ordinary read in a SQLite operation is not supported yet (#2223).';
+		const programs = [
+			orm.nql`employees | select id | bind unused
+				employees | select id`,
+			orm.nql`employees | select id | union (employees | select id)`,
+			orm.nql`with picked as (employees | select id)
+				picked | select id`,
+			orm.nql`update employees set id = 2 where id = 1`,
+			orm.nql`update employees set id = 2 where id = 1 | select id | bind written
+				employees | select id`,
+		];
+		for (const program of programs) {
+			expect(() => program.plan()).toThrow(refusal);
+			expect(() => program.toIntentIR()).toThrow(refusal);
+			expect(() => program.dump()).toThrow(refusal);
+			await expect(program.all()).rejects.toThrow(refusal);
+		}
 		expect(compile).not.toHaveBeenCalled();
-		database.exec(
-			'CREATE TABLE employees(id INT); INSERT INTO employees VALUES (1)',
-		);
+		expect(transaction).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+		expect(
+			await orm.nql`employees | select id | bind unused`.all(),
+		).toStrictEqual([{ id: 1 }]);
 		const stream = orm.select('employees').columns(['id']).stream();
 		expect(await stream.next()).toStrictEqual({
 			done: false,
 			value: { id: 1 },
 		});
 		expect(await stream.next()).toStrictEqual({ done: true, value: undefined });
-		expect(compile).toHaveBeenCalledOnce();
+		expect(compile).toHaveBeenCalledTimes(2);
+		await orm.transaction(
+			async (tx) => {
+				expect(await tx.nql`employees | select id`.all()).toStrictEqual([
+					{ id: 1 },
+				]);
+				prepare.mockClear();
+				await expect(tx.nql`employees | for update`.all()).rejects.toThrow(
+					'Use a writable SQLite transaction for forUpdate().',
+				);
+				expect(prepare).not.toHaveBeenCalled();
+			},
+			{ readOnly: true },
+		);
 	} finally {
 		database.close();
 	}
+});
+
+test('preserves NQL read hooks, default filters and first-result semantics', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE employees (id INT, label TEXT, active INT);
+		INSERT INTO employees VALUES (1,'Ada',1),(2,'Hidden',0),(3,'Cy',1);`);
+	const definition = schema(
+		{ employees: { id: 'integer', label: 'text', active: 'boolean' } },
+		undefined,
+		{ defaultFilters: { employees: eq('active', true) } },
+	);
+	const after = vi.fn();
+	const hooks = createHookManager()
+		.beforeQuery((context) => ({
+			...context,
+			intent: {
+				...context.intent,
+				select: { type: 'fields', fields: ['id', 'label'] },
+			},
+		}))
+		.afterQuery(({ resultType }, rows) => {
+			after(resultType, rows);
+			return rows;
+		});
+	const orm = createOrm({
+		schema: definition,
+		adapter: createSqliteAdapter(database),
+		hooks,
+	});
+	expect(
+		await orm.nql`employees | select id | order by id`.first(),
+	).toStrictEqual({ id: 1, label: 'Ada' });
+	expect(after).toHaveBeenCalledExactlyOnceWith('first', [
+		{ id: 1, label: 'Ada' },
+		{ id: 3, label: 'Cy' },
+	]);
+});
+
+test('preserves the recursive NQL default-filter refusal for tags and direct bundles', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec(`CREATE TABLE nodes (id INTEGER PRIMARY KEY, parent INTEGER, visible INTEGER);
+		INSERT INTO nodes VALUES (1,NULL,0),(2,1,1);`);
+	const defaultFilters = { nodes: eq('visible', true) };
+	const definition = schema(
+		{
+			nodes: {
+				id: { type: 'integer', primaryKey: true },
+				parent: ref('nodes', {
+					nullable: true,
+					roles: {
+						parent: 'ancestor',
+						children: 'children',
+						ancestors: 'lineage',
+					},
+				}),
+				visible: 'boolean',
+			},
+		},
+		undefined,
+		{ defaultFilters },
+	);
+	const adapter = createSqliteAdapter(database);
+	const orm = createOrm({ schema: definition, adapter });
+	const unfiltered = createOrm({ model: definition.model, adapter });
+	const prepare = vi.spyOn(database, 'prepare');
+	const source = nqlRaw('nodes | where id = 2 | select id, lineage.*');
+	const refusal =
+		'a default filter on the traversed table in a recursive NQL relation column is not supported yet (#1081).';
+	await expect(orm.nql`${source}`.all()).rejects.toThrow(refusal);
+	const query = unfiltered.nql`${source}`.toIntentIR();
+	if (query.type !== 'select')
+		throw new Error('Expected a recursive NQL read.');
+	expect(() =>
+		adapter.compile({ query }, { model: definition.model, defaultFilters }),
+	).toThrow(refusal);
+	expect(prepare).not.toHaveBeenCalled();
+});
+
+test('refuses weaker NQL locking reads before preparing SQL', async (test) => {
+	const database = openSqliteDatabase();
+	test.onTestFinished(() => database.close());
+	database.exec('CREATE TABLE employees (id INTEGER)');
+	const orm = createOrm({
+		schema: schema({ employees: { id: 'integer' } }),
+		adapter: createSqliteAdapter(database),
+	});
+	const prepare = vi.spyOn(database, 'prepare');
+	for (const query of [
+		orm.nql`employees | for share`,
+		orm.nql`employees | for no key update`,
+		orm.nql`employees | for key share`,
+	]) {
+		await expect(query.all()).rejects.toThrow(
+			'Use forUpdate() for locking reads on SQLite.',
+		);
+	}
+	expect(prepare).not.toHaveBeenCalled();
 });
 
 test('refuses unsupported predicate and scalar subqueries before preparing SQL', async () => {
@@ -3837,6 +3972,9 @@ test('refuses a native array from a nested default filter and a before-query hoo
 		).toThrow(nativeArrayRefusal);
 		expect(() => nested.dump()).toThrow(nativeArrayRefusal);
 		await expect(nested.all()).rejects.toThrow(nativeArrayRefusal);
+		await expect(orm.nql`employees | select id`.all()).rejects.toThrow(
+			nativeArrayRefusal,
+		);
 		const bound = orm
 			.withCte('picked')
 			.as(nested.columns(['id']))

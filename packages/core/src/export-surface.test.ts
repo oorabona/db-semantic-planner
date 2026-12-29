@@ -152,6 +152,7 @@ const internalAdditions = [
 	'assertNoOperandReadType',
 	'requireServerBoolean',
 	'copyDeclaredExtensions',
+	'assertNqlDefaultFilters',
 	'compileNqlRead',
 	'createBindingFinalPlan',
 	'createBindingIncludeDecisions',
